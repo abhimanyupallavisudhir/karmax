@@ -4,7 +4,7 @@ import type { Message } from '../domain/types.js';
 import { sortTodos, type TodoRow } from '../domain/todos.js';
 import {
   briefingText, longRunningOn, meterText, notesPath, pageBodyOf, rolloverReason, upkeepText,
-  type RolloverReason, type SessionMeter,
+  type RenewalReason, type SessionMeter,
 } from '../domain/long-running.js';
 import type { AdapterTurn, SessionContext } from '../agent/types.js';
 
@@ -89,7 +89,7 @@ export function statusText(rows: readonly TodoRow[]): string {
 
 export interface LongRunningPlan {
   /** Why this turn replaces its session; absent: it resumes it (or had none). */
-  reason?: RolloverReason | 'switched';
+  reason?: RenewalReason;
   /** The upkeep step the old session gets first (absent: Notes are current). */
   upkeep?: string;
   /** The fresh session's first message. */
@@ -141,7 +141,8 @@ export async function planLongRunningTurn(store: Store, args: PlanArgs): Promise
   // date — unless it already wrote Notes during its last turn.
   const upkeep = args.session && reason && !(meter && !args.notesEmpty && written >= meter.turnStartedAt)
     ? upkeepText(reason, args.notesEmpty) : undefined;
-  return { reason: reason ?? 'switched', ...(upkeep ? { upkeep } : {}), boundary, number: (meter?.number ?? 0) + 1,
+  // No session although it had one (a meter): lost, e.g. to another login.
+  return { reason: reason ?? (meter ? 'lost' : 'switched'), ...(upkeep ? { upkeep } : {}), boundary, number: (meter?.number ?? 0) + 1,
     ...(meterNote ? { meter: meterNote } : {}) };
 }
 
@@ -202,7 +203,7 @@ export function addUsage(a: AdapterTurn['usage'], b: AdapterTurn['usage']): Adap
   if (!a) return b;
   if (!b) return a;
   const sum = (x?: number, y?: number) => x === undefined && y === undefined ? undefined : (x ?? 0) + (y ?? 0);
-  const models = { ...(a.models ?? {}) };
+  const models = { ...a.models };
   for (const [name, c] of Object.entries(b.models ?? {})) {
     const prev = models[name];
     models[name] = prev ? { inputTokens: prev.inputTokens + c.inputTokens, outputTokens: prev.outputTokens + c.outputTokens,

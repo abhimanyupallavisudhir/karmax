@@ -4,7 +4,7 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   IDLE_ROLL_CONTEXT_TOKENS, PROMPT_CACHE_TTL_MS, ROLL_CONTEXT_TOKENS, ROLL_TURNS, briefingText, clipped, fromPerson, longRunningOn,
-  meterText, notesPageContent, pageBodyOf, recentExchanges, rolloverReason, upkeepText, type SessionMeter,
+  meterText, notesPageContent, pageBodyOf, recentExchanges, rolloverReason, SESSION_RENEWED_TITLES, upkeepText, type SessionMeter,
 } from '../src/domain/long-running.js';
 import { addUsage, planLongRunningTurn, recordMeter, statusText, readMeter, notesWrittenKey } from '../src/activities/long-running.js';
 import { briefed, messagesToDeliver } from '../src/agent/history.js';
@@ -165,6 +165,16 @@ describe('the turn\'s plan and meter', () => {
       now: Date.now(), notesEmpty: false });
     expect(plan).toMatchObject({ reason: 'switched', boundary: 2, number: 1 });
     expect(plan?.upkeep).toBeUndefined();
+    // A session it had and lost (another Claude login took the turn: sessions
+    // are login-bound) is said as such, never as a switch to the mode, and
+    // starts the next fresh session (ceo #2, 3–4 Dec: two logins in turn).
+    await recordMeter(s, { taskId: 't', speaker: 'do', session: 's1', context: { tokens: 90_000 }, turnStartedAt: 1, now: Date.now() });
+    const lost = await planLongRunningTurn(s, { taskId: 't', speaker: 'do', params: { longRunning: true }, messages: conversation,
+      now: Date.now(), notesEmpty: false });
+    expect(lost).toMatchObject({ reason: 'lost', boundary: 2, number: 2 });
+    expect(lost?.upkeep).toBeUndefined();
+    expect(briefingText({ messages: conversation, boundary: 2, number: 2, reason: 'lost' })).toMatch(/your last session could not be resumed/);
+    expect(SESSION_RENEWED_TITLES.lost).toBe('New session — the last one could not be resumed');
     // A first turn has nothing to brief.
     expect(await planLongRunningTurn(s, { taskId: 't', speaker: 'do', params: { longRunning: true }, messages: [conversation[0]!],
       now: Date.now(), notesEmpty: true })).toBeUndefined();

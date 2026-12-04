@@ -93,6 +93,10 @@ export interface SessionMeter {
 }
 
 export type RolloverReason = 'size' | 'idle' | 'compacted';
+/** Why a turn starts a fresh session: a rollover; the task just switched to
+ *  the mode; or the session it had could not be resumed (it belongs to
+ *  another login — native sessions are login-bound — or was refused). */
+export type RenewalReason = RolloverReason | 'switched' | 'lost';
 
 /** Should the turn about to start replace `session` with a fresh one? Only
  *  ever at a turn boundary (the caller never asks mid-turn). No meter for this
@@ -114,7 +118,7 @@ export function rolloverReason(meter: SessionMeter | undefined, session: string 
 export function fromPerson(message: Message): boolean {
   if (message.role !== 'user') return false;
   if (message.author) return /^(user|avatar|task):/.test(message.author);
-  return message.id === 'm0' || /^u/.test(message.id);
+  return message.id === 'm0' || message.id.startsWith('u');
 }
 
 /** Bound one quoted message, keeping its start and end; the rest is one
@@ -161,17 +165,18 @@ export interface BriefingInput {
   boundary: number;
   /** Which fresh session this is, and why the last one ended. */
   number: number;
-  reason: RolloverReason | 'switched';
+  reason: RenewalReason;
   /** The old session's size, when known. */
   previousTokens?: number;
 }
 
 /** The conversation's marker where a fresh session began. */
-export const SESSION_RENEWED_TITLES: Record<RolloverReason | 'switched', string> = {
+export const SESSION_RENEWED_TITLES: Record<RenewalReason, string> = {
   size: 'New session — the last one had grown large',
   idle: 'New session — the last one sat idle',
   compacted: 'New session — the last one was compacted',
   switched: 'New session',
+  lost: 'New session — the last one could not be resumed',
 };
 
 const REASONS: Record<BriefingInput['reason'], string> = {
@@ -179,6 +184,7 @@ const REASONS: Record<BriefingInput['reason'], string> = {
   idle: 'your last session sat idle past its cache',
   compacted: 'your last session was compacted',
   switched: 'this task was just switched to long-running mode',
+  lost: 'your last session could not be resumed (it belongs to another login, or was refused)',
 };
 
 /** The first message of a fresh session: its memory. Followed by the messages
@@ -202,7 +208,7 @@ export function briefingText(input: BriefingInput): string {
 }
 
 /** The one short step an old session gets before it is replaced. */
-export function upkeepText(reason: RolloverReason | 'switched', notesEmpty: boolean): string {
+export function upkeepText(reason: RenewalReason, notesEmpty: boolean): string {
   return `(${BRAND}: this session is about to be replaced — ${REASONS[reason]}. Your next turn starts a fresh session that gets only `
     + 'your role and task prompt, your Notes, the to-do list, the last few exchanges with people word for word, and the new messages. '
     + (notesEmpty

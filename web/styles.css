@@ -5541,5 +5541,5 @@ pre.files-term-screen:focus { box-shadow: inset 0 0 0 2px var(--accent-weak); }
 .notes-card .notes-edit { width: 100%; font: inherit; font-size: var(--fs-13); resize: vertical; }
 .notes-card .notes-edit-actions { display: flex; justify-content: flex-end; gap: 6px; margin-top: 6px; }
 .notes-card .rail-h .tip { margin-left: 4px; color: var(--ink-3); cursor: help; }
-.notes-card .notes-body :is(h1, h2, h3, h4) { font-size: var(--fs-13); font-weight: 600; margin: 8px 0 2px; }
+.notes-card .notes-body.msg-text.md :is(h1, h2, h3, h4) { font-size: var(--fs-13); font-weight: 600; margin: 8px 0 2px; }
 .notes-card .notes-body > :first-child { margin-top: 0; }
