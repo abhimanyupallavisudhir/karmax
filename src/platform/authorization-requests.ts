@@ -162,6 +162,23 @@ export class AuthorizationRequests {
     });
   }
 
+  /** Ask more people: the summon an Avatār's undecided call leaves it to
+   * (KarmaxApi.settleAvatarCalls). Undefined when it no longer waits. */
+  async addRecipients(id: string, audience: string[], recipients: string[]): Promise<AuthorizationRequest | undefined> {
+    return this.store.transaction(async () => {
+      await this.locked();
+      const all = (await this.requests());
+      const request = all.find((candidate) => candidate.id === id);
+      if (!request || request.status !== 'pending' || request.dismissed) return undefined;
+      request.audience = [...new Set([...request.audience, ...audience])];
+      request.recipients = [...new Set([...request.recipients, ...recipients])];
+      (await this.save(all));
+      (await this.store.appendAudit({ principalId: 'system:avatar-call', action: 'authorization.request.rerouted',
+        scopeKey: `project:${request.projectId}`, detail: { requestId: id, audience, recipients } }));
+      return request;
+    });
+  }
+
   /** Withdraw a request nobody needs to decide any more. One being decided is
    * left to finish: returns undefined then, and when it was already settled. */
   async withdraw(id: string, by: string, reason: string): Promise<AuthorizationRequest | undefined> {

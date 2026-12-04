@@ -1,7 +1,7 @@
 import { createTaskWorld } from './world-setup.js';
 import { routeAgentSpec } from './route-agent.js';
 import { publishTaskView } from './view-publication.js';
-import { conversationPublisher } from '../domain/view-publication.js';
+import { conversationPublisher, OUT_OF_CREDITS } from '../domain/view-publication.js';
 import {
   CancellationScope,
   proxyActivities,
@@ -17,7 +17,9 @@ import { ActivityCancellationType, ApplicationFailure } from '@temporalio/common
 import type { coreActivities } from '../activities/core.js';
 import type { WorldHandle } from '../world/types.js';
 import type { coordinatorActivities } from '../activities/coordinator.js';
-import { isInfraFailure, INFRA_BACKOFF_MS } from './failures.js';
+import { isCapacityFailure, isInfraFailure, CAPACITY_WAIT_LIMIT_MS, CAPACITY_WAIT_MS, INFRA_BACKOFF_MS } from './failures.js';
+import { innermostMessage } from '../domain/failure-text.js';
+import { NO_MACHINE_FOR_A_DAY } from '../domain/escalation.js';
 import { confirmLayersOf } from '../domain/confirm.js';
 import { TaskInput, TaskView, Stage, Message, ReviewInfo, DeclaredAction, WorldHandleLike, ConfirmDecision, ConfirmLayer, AdoptedRepositories,
   releaseWorldOnCompletion, remoteWorldProvider } from './contract.js';
@@ -59,6 +61,11 @@ const cancellationAwareTurns = proxyActivities<coreActivities>({
   cancellationType: ActivityCancellationType.WAIT_CANCELLATION_COMPLETED,
 });
 const coord = proxyActivities<coordinatorActivities>({ startToCloseTimeout: '30s' });
+/** A full provider limit (`world-capacity`) at Setup or a turn waits for room,
+ * as software-dev's stages do (failures.ts CAPACITY_WAIT_MS), and asks a person
+ * once a day of it is spent, instead of failing the task at once: an Avatār's
+ * decide call failed so and left its request pending for good (#1208). */
+const JUST_DO_WAITS_FOR_CAPACITY = 'just-do-waits-for-capacity-v1';
 // Bounded-retry coordinator proxy. Temporal's default is `maximumAttempts: 0` =
 // UNLIMITED, so a deterministically failing requestAgentSlot / leaseAccount would
 // retry every ~100 s forever and freeze the task with no path to a human. Retry
@@ -76,6 +83,8 @@ export const resourceResolvedSignal = defineSignal(SIG.resourceResolved);
 export const connectionsChangedSignal = defineSignal(SIG.connectionsChanged);
 export const confirmSignal = defineSignal('confirm');
 export const cancelSignal = defineSignal('cancel');
+/** Try again now: a task waiting for a machine (the compute queue's waker, a person). */
+export const retrySignal = defineSignal('retry');
 export const viewQuery = defineQuery<TaskView>('view');
 /** Live follow-up feed for in-flight injection (SPEC §5.6): a running turn polls
  *  this to inject messages queued at/after `fromIndex` without waiting a full turn. */
@@ -125,7 +134,11 @@ export async function justDoV1(input: TaskInput): Promise<{ stage: Stage }> {
 }
 
 async function justDoImpl(
-  input: TaskInput,
+  input: TaskInput & {
+    /** How long it waits for room in a full provider limit before asking
+     * (CAPACITY_WAIT_LIMIT_MS, a day). Overridable so tests don't wait a day. */
+    capacityWaitLimitMs?: number;
+  },
   managedTurns: boolean,
   durableAdmission = false,
   awaitTurnCancellation = false,
@@ -149,6 +162,10 @@ async function justDoImpl(
   let finalizing = false;
   let confirmed = false;
   let cancelled = false;
+  let retryRequested = false;
+  /** When the provider first refused room (wall-clock: a Retry cuts rounds short), and the rounds waited. */
+  let capacitySince: number | undefined;
+  let capacityRounds = 0;
   let resourceResolutionEpoch = 0;
   let awaitingResourceDecision = false;
   let resourceReviewSequence = 0;
@@ -178,6 +195,8 @@ async function justDoImpl(
     const followUp: DeclaredAction = { name: 'followUp', kind: 'signal', label: 'Send follow-up', enabled: true, args: [{ name: 'text', type: 'text', required: true }] };
     const cancel: DeclaredAction = { name: 'cancel', kind: 'signal', label: 'Cancel', enabled: true, danger: true };
     const confirm: DeclaredAction = { name: 'confirm', kind: 'signal', label: 'Done', enabled: true };
+    const retry: DeclaredAction = { name: 'retry', kind: 'signal', label: 'Retry', enabled: true };
+    if (capacitySince !== undefined && status === 'waiting') return [retry, followUp, cancel];
     if (stage === 'review') return [...(awaitingResourceDecision ? [] : [confirm]), followUp, cancel];
     if (stage === 'do' || stage === 'setup') return [followUp, cancel];
     return [];
@@ -307,15 +326,58 @@ async function justDoImpl(
     if (awaitingResourceDecision) return;
     confirmed = true;
   });
+  setHandler(retrySignal, () => { retryRequested = true; });
   setHandler(cancelSignal, () => {
     cancelled = true;
     leaser?.cancelActive();
     activeStaging?.cancel();
   });
 
+  /**
+   * Wait for room after `err`, if it is a full provider limit: every 30 s to
+   * 5 min (each round ended early by Retry: the compute queue's waker, or a
+   * person), and once a day has passed since the first refusal, ask the
+   * task's people, saying so, until one of them answers (Retry or a message);
+   * then a new day begins. False when `err` is not one: the caller fails as before.
+   */
+  async function waitedForRoom(err: unknown): Promise<boolean> {
+    if (cancelled || !isCapacityFailure(err) || !patched(JUST_DO_WAITS_FOR_CAPACITY)) return false;
+    capacitySince ??= Date.now();
+    const spent = Date.now() - capacitySince >= (input.capacityWaitLimitMs ?? CAPACITY_WAIT_LIMIT_MS);
+    const detail = innermostMessage(err);
+    const wait = CAPACITY_WAIT_MS[Math.min(capacityRounds++, CAPACITY_WAIT_MS.length - 1)]!;
+    const asked = msgs.length;
+    status = 'waiting';
+    waitingFor = spent
+      ? { kind: 'human', audience: ['@creator'], detail: `${NO_MACHINE_FOR_A_DAY}: ${detail}` }
+      // Spent managed compute credit waits the same way (src/world/managed-compute.ts).
+      : { kind: 'retry', summary: OUT_OF_CREDITS.test(detail) ? 'Out of credits' : 'Waiting for a machine', detail, until: Date.now() + wait };
+    retryRequested = false;
+    await publish();
+    if (spent) await condition(() => cancelled || retryRequested || msgs.length > asked);
+    else await condition(() => cancelled || retryRequested, wait);
+    // Answered: a new day of waiting, should the limit still be full.
+    if (spent) { capacitySince = undefined; capacityRounds = 0; }
+    retryRequested = false;
+    status = 'active';
+    waitingFor = undefined;
+    await publish();
+    return true;
+  }
+  /** The provider had room: a later refusal starts its own day. */
+  const roomFound = () => { capacitySince = undefined; capacityRounds = 0; };
+
   await publish();
   const worldKind = input.project.worldProvider ?? 'worktree';
-  world = (await createTaskWorld(core, { taskId, ...(remoteWorldProvider(worldKind) ? { projectId: input.projectId } : {}), repos: input.project.repos, base, copyGlobs: input.project.copyGlobs, gitProfile: input.project.gitProfile, kind: worldKind })) as WorldHandleLike;
+  while (!cancelled) {
+    try {
+      world = (await createTaskWorld(core, { taskId, ...(remoteWorldProvider(worldKind) ? { projectId: input.projectId } : {}), repos: input.project.repos, base, copyGlobs: input.project.copyGlobs, gitProfile: input.project.gitProfile, kind: worldKind })) as WorldHandleLike;
+      roomFound();
+      break;
+    } catch (err) {
+      if (!(await waitedForRoom(err))) throw err;
+    }
+  }
   // A failed Do or Review releases the world as a finished run does: left
   // allocated, a cloud sandbox stays billed until the hibernation sweep. Once
   // the work is approved a failure retains the world instead, as a failed
@@ -374,6 +436,11 @@ async function justDoImpl(
         waitingFor = undefined;
         continue;
       }
+      // A full provider limit (a login's small cloud computer): wait for room.
+      if (!isCancellation(err) && await waitedForRoom(err)) {
+        if (cancelled) break;
+        continue;
+      }
       // Infrastructure outage that outlived the activity retries: park with
       // backoff and re-run the turn (which resumes its session) rather than
       // failing the task. Anything else propagates as before.
@@ -382,6 +449,7 @@ async function justDoImpl(
       continue;
     }
     infraRetries = 0;
+    roomFound();
     session = turn.session ?? session;
     // Advance past exactly what the turn delivered — the schedule snapshot plus any
     // follow-ups it injected in-flight (SPEC §5.6). Follow-ups that landed after the
