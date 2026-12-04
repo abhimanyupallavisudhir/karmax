@@ -54,7 +54,9 @@ import { worldLocationPath, type World, type WorldProvider, type WorldSpec } fro
 //   KARMAX_RUN_LIVE=1 E2B_API_KEY=… npx vitest run tests/ready-image-live.test.ts
 //   KARMAX_RUN_LIVE=1 KARMAX_LIVE_READY_IMAGE_PROVIDER=agent37 AGENT37_API_KEY=… npx vitest run tests/ready-image-live.test.ts
 //   KARMAX_LIVE_AGENT37_REGION (default eu)
-//   KARMAX_LIVE_READY_IMAGE_DATA_MB (default 2048 on E2B, 16384 on Agent37: a large-data project; 0 for none)
+//   KARMAX_LIVE_READY_IMAGE_DATA_MB (default 2048 on E2B, 8192 on Agent37: a large-data project; 0 for none).
+//     The runner holds about twice this on disk (importFiles' scratch copy plus the restic
+//     repository it serves), so 8 GB is the most a 29 GB task computer fits.
 //   KARMAX_LIVE_READY_IMAGE_INSTALL (default: this project's install commands)
 //   KARMAX_LIVE_READY_IMAGE_STARTS (default 3: worlds started each way, for a median)
 
@@ -101,7 +103,7 @@ async function publicUrl(port: number): Promise<string> {
 
 const INSTALL = process.env.KARMAX_LIVE_READY_IMAGE_INSTALL
   ?? 'NODE_OPTIONS=--max-old-space-size=450 npm ci --no-audit --no-fund --prefer-offline --maxsockets=3 && npm rebuild node-pty && npx playwright install --with-deps chromium';
-const DATA_MB = Number(process.env.KARMAX_LIVE_READY_IMAGE_DATA_MB ?? (PROVIDER === 'agent37' ? 16_384 : 2048));
+const DATA_MB = Number(process.env.KARMAX_LIVE_READY_IMAGE_DATA_MB ?? (PROVIDER === 'agent37' ? 8192 : 2048));
 const FILE_MB = 32;
 
 const cleanups: Array<() => Promise<void> | void> = [];
