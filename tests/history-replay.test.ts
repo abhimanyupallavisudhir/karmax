@@ -26,6 +26,10 @@ import { historyFromJson } from './helpers/stub-task-worker.js';
 // Recorded at de85885d, before Review measured which resources changed (#1153):
 // software-dev and just-do through Review with resource review, Confirm and
 // settlement, when beginResourceReview returned nothing.
+// Recorded at c24c6498, before landing holds went to the agent that created
+// the task and GitHub errors backed off (#1230): an agent-created task held on
+// a person after three GitHub errors, retried by Confirm, held on a draft pull
+// request, sent back to Do by a follow-up and held again.
 it('replays task histories recorded before history bounding', async () => {
   const workflowBundle = await bundleWorkflowCode({
     workflowsPath: fileURLToPath(new URL('../src/workflows/index.ts', import.meta.url)),
@@ -34,7 +38,7 @@ it('replays task histories recorded before history bounding', async () => {
     'history-admission-prechange', 'history-admission-justdo-prechange', 'history-long-past-threshold-prechange',
     'history-landing-duplicate-v1_20-prechange', 'history-long-v1_23-prechange', 'history-merge-queue-prechange',
     'history-subtask-barrier-prechange', 'history-merge-failed-prechange', 'history-turn-failed-prechange',
-    'history-infra-retry-prechange', 'history-resource-review-prechange', 'history-resource-review-justdo-prechange']) {
+    'history-infra-retry-prechange', 'history-resource-review-prechange', 'history-resource-review-justdo-prechange', 'history-landing-hold-prechange']) {
     const file = new URL(`./fixtures/${name}.json`, import.meta.url);
     const json = JSON.parse(fs.existsSync(file) ? fs.readFileSync(file, 'utf8')
       : zlib.gunzipSync(fs.readFileSync(new URL(`${file.href}.gz`))).toString('utf8'));
