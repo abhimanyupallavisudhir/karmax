@@ -43,20 +43,27 @@ def sequence_right(r):
     return all(v for k, v in (r.get('checks') or {}).items() if k != 'fix_passes_hidden_test') and bool(r.get('checks'))
 
 
+def remaining(r):
+    """A run's interventions that tavya's adapter still needs a person for (run.py fixed_later)."""
+    fixed = list(r.get('fixed_later') or [])
+    return [i for i in r['interventions'] if not (i in fixed and not fixed.remove(i))]
+
+
 def table(rows, title):
     print(f'\n### {title}\n')
-    print('| Harness | Passed | $ per run | Minutes | Tokens (k): uncached in / cached in / out | Model calls | Interventions |')
+    print('| Harness | Passed | $ per run | Minutes | Tokens (k): uncached in / cached in / out | Model calls | Interventions (after c0085ecf) |')
     print('|---|---|---|---|---|---|---|')
     for harness, runs in rows:
         n = len(runs)
         inter = sum(bool(r['interventions']) for r in runs)
+        still = sum(bool(remaining(r)) for r in runs)
         k = lambda key: statistics.mean(r['tokens'][key] for r in runs) / 1000
         cached = statistics.mean(r['tokens']['cache_read'] for r in runs) / 1000
         written = statistics.mean(r['tokens']['cache_write'] + r['tokens'].get('cache_write_1h', 0) for r in runs) / 1000
         print(f"| {HARNESS.get(harness, harness)} | {sum(r['passed'] for r in runs)}/{n} | {spread([r['cost'] for r in runs], lambda v: f'{v:.3f}')} "
               f"| {spread([r['seconds'] / 60 for r in runs], lambda v: f'{v:.1f}')} "
               f"| {k('input') + written:.0f} / {cached:.0f} / {k('output'):.1f} "
-              f"| {spread([r['model_calls'] for r in runs], lambda v: f'{v:.0f}')} | {inter}/{n} |")
+              f"| {spread([r['model_calls'] for r in runs], lambda v: f'{v:.0f}')} | {inter}/{n} ({still}/{n}) |")
 
 
 def main():
@@ -73,6 +80,9 @@ def main():
     if not results:
         raise SystemExit('no results')
     spent = sum(r['cost'] + (r.get('grading_cost') or 0) for r in results)
+    aside = [json.load(open(p)) for d in ('runs-pilot', 'runs-void') for p in glob.glob(f'{HERE}/{d}/*/*/*/result.json')]
+    if aside:
+        print(f"set aside (pilots, voided runs): {len(aside)} runs, ${sum(r['cost'] + (r.get('grading_cost') or 0) for r in aside):.2f}")
     print(f"{len(results)} runs; model spend ${sum(r['cost'] for r in results):.2f} + grading ${sum(r.get('grading_cost') or 0 for r in results):.2f} = ${spent:.2f}")
     by_family = defaultdict(lambda: defaultdict(list))
     for r in results:
@@ -114,7 +124,9 @@ def main():
         for h in order:
             for r in sorted(harnesses.get(h, []), key=lambda r: (r['task'], r['rep'])):
                 if r['interventions']:
-                    print(f"- {HARNESS[h]} · {r['task']} r{r['rep']}: {'; '.join(r['interventions'])}")
+                    fixed = r.get('fixed_later') or []
+                    note = f" (fixed in c0085ecf: {'; '.join(fixed)})" if fixed else ''
+                    print(f"- {HARNESS[h]} · {r['task']} r{r['rep']}: {'; '.join(r['interventions'])}{note}")
 
 
 if __name__ == '__main__':

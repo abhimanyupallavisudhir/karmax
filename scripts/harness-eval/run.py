@@ -487,6 +487,27 @@ def regrade(path):
     print(f"regraded {out}: {'PASS' if before[0] else 'fail'} -> {'PASS' if passed else 'fail'} (judge ${verdict.get('grading_cost') or 0:.3f})", flush=True)
 
 
+FIXED_IN = 'c0085ecf'  # tavya's fixes made after these runs, found by them
+
+
+def fixed_later(out, result):
+    """The interventions of a recorded run that tavya no longer needs a person for since FIXED_IN:
+    the prompt named connection_id as connectionId and let pause go without minutes, jobs or
+    needs_input (every bad call of these runs was one of those), and Freehand's adapter now ends a
+    turn normally on 'no assistant text or tool calls in N consecutive responses'."""
+    fixed = []
+    calls = [json.loads(l) for l in open(f'{out}/calls.jsonl')] if os.path.exists(f'{out}/calls.jsonl') else []
+    bad = [c for c in calls if c['errors']]
+    if bad and all('connectionId' in c['arguments'] or (c['tool'] == 'pause' and not c['arguments']) for c in bad):
+        fixed += [i for i in result['interventions'] if i.endswith('call(s) with invalid arguments')]
+    silent = result['harness'] == 'freehand' and any(
+        'consecutive responses' in l for i in range(len(result['turn_details']))
+        for l in open(f'{out}/turn-{i + 1}.jsonl', errors='replace') if '"type": "result"' in l)
+    if silent and not any(t.get('timed_out') for t in result['turn_details']):
+        fixed += [i for i in result['interventions'] if i in ('harness error or nonzero exit', 'empty final reply')]
+    return fixed
+
+
 def backfill(path):
     """Recount, from a recorded run's raw events, what an older run.py did not count (or miscounted)."""
     out = os.path.dirname(os.path.abspath(path))
@@ -501,6 +522,19 @@ def backfill(path):
                                       and re.search(r'\[exit [1-9]\d*, [\d.]+s\]\s*$', str(e.get('result', ''))))
     result['tavya_errors'] = sum(t['tavya_errors'] for t in result['turn_details'])
     result['tool_errors'] = sum(t['tool_errors'] for t in result['turn_details'])
+    result['fixed_later'] = fixed_later(out, result)
+    # A turn whose harness went silent for 5 minutes until it was stopped: OpenCode's events carry
+    # timestamps, and in every such run its log ends on a model request that never returned.
+    silent = []
+    for i, turn in enumerate(result['turn_details']):
+        stamps = [e['timestamp'] / 1000 for e in (json.loads(l) for l in open(f'{out}/turn-{i + 1}.jsonl', errors='replace')
+                  if l.strip().startswith('{')) if isinstance(e.get('timestamp'), (int, float))]
+        if turn['exit'] not in (0, None) and turn['ended'] - (stamps[-1] if stamps else turn['started']) >= 300:
+            silent.append(round(turn['ended'] - (stamps[-1] if stamps else turn['started'])))
+    result['stalled_s'] = max(silent) if silent else None
+    label = 'stalled: the model request never returned'
+    if silent and label not in result['interventions']:
+        result['interventions'].insert(0, label)
     with open(path, 'w') as f:
         json.dump(result, f, indent=1)
 
@@ -610,10 +644,13 @@ def run(name, task, spec, rep, args):
           f"{round(seconds)}s{' [' + ', '.join(interventions) + ']' if interventions else ''}  (spent ${state['spent']:.2f})", flush=True)
 
 
+SET_ASIDE = (f'{HERE}/runs-pilot', f'{HERE}/runs-void')  # see README § Voided runs
+
+
 def recorded_spend(runs_dir):
     """Model spend of every recorded run, the agent's and its grading judge's: also the pilots
-    set aside in runs-pilot/ (spent, but not results)."""
-    runs = [json.load(open(p)) for d in (runs_dir, f'{HERE}/runs-pilot') for p in glob.glob(f'{d}/*/*/*/result.json')]
+    set aside in runs-pilot/ and the runs voided in runs-void/ (spent, but not results)."""
+    runs = [json.load(open(p)) for d in (runs_dir, *SET_ASIDE) for p in glob.glob(f'{d}/*/*/*/result.json')]
     return sum(r.get('cost', 0) + (r.get('grading_cost') or 0) for r in runs)
 
 

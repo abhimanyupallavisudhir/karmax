@@ -118,3 +118,129 @@ it was told not to, asked only in prose, ran the job in its own shell, did not
 pause on it, repeated a call waiting for approval, did not make it again,
 opened no pull request or opened it twice, left changes uncommitted, a tool
 call with invalid arguments).
+
+### Voided and set-aside runs
+
+`runs-pilot/` (11 pilot runs) and `runs-void/` are spent but are not results;
+`run.py`'s budget counts them. On 2026-12-04 I first took six OpenCode runs
+for artifacts of my own runner and reran five (`runs-void/*/rerun-2`). Their
+OpenCode logs showed otherwise: each ended on a model request that never
+returned. So the first attempts are the record, and the reruns (one of the
+five stalled again) are set aside.
+
+## Results
+
+2026-12-04, effort medium, `results/2026-12-04.jsonl` (66 runs; raw logs in
+`runs/`, not committed). Six tasks: `diag-reply`, `chat-steps` and the four
+`tools-*`. Two reps per cell, except `chat-steps` (one: $0.67–3.46 a run) and
+`diag-reply` OpenCode·Opus (one, plus a stalled second). The code tasks
+`k-title`, `k-mail` and `k-pr-inventory` did not fit the budget (only a
+`k-title` pilot ran: Claude Code and Codex passed). `summarize.py
+results/2026-12-04.jsonl` reprints every table. Spend: $33.36 at list price
+($27.47 for the agents, $0.91 for the judge, $4.98 for pilots and reruns),
+under the $34 cap. Not counted: what the stalled requests may have billed
+(one stalled run reports no tokens), and four runs my runner stopped before
+they started.
+
+Intervention counts: total, then in brackets what is left with tavya's
+`c0085ecf`. That commit made the prompt name `connection_id` (it said
+`connectionId`), say that `pause` needs `minutes`, `jobs` or `needs_input`,
+and made Freehand's adapter end a turn normally on "no assistant text or tool
+calls in N consecutive responses". Runs are graded on their outcome.
+
+### Claude Opus 5.5
+
+| Harness | Passed | $ per run (min–max) | Minutes | Tokens (k): uncached in / cached in / out | Model calls | Interventions |
+|---|---|---|---|---|---|---|
+| Claude Code | 9/11 | 0.464 (0.151–2.251) | 0.9 (0.3–3.3) | 42 / 630 / 6.4 | 11 (5–31) | 0/11 (0/11) |
+| OpenCode | 5/11 | 0.374 (0.000–1.009) | 10.1 (0.5–19.1) | 49 / 326 / 3.3 | 9 (0–32) | 6/11 (5/11) |
+| Freehand | 9/11 | 0.214 (0.061–0.668) | 0.9 (0.2–2.8) | 19 / 161 / 4.4 | 12 (4–23) | 2/11 (0/11) |
+
+| Harness | chat-steps | diag-reply | tools-app | tools-ask | tools-job | tools-pr |
+|---|---|---|---|---|---|---|
+| Claude Code | 1/1 $2.25 | 2/2 $0.51 | 2/2 $0.35 | 2/2 $0.15 | 2/2 $0.23 | 0/2 $0.18 |
+| OpenCode | 1/1 $1.01 | 1/2 $0.36 | 1/2 $0.31 | 1/2 $0.28 | 1/2 $0.30 | 0/2 $0.32 |
+| Freehand | 1/1 $0.67 | 2/2 $0.40 | 2/2 $0.12 | 2/2 $0.12 | 2/2 $0.06 | 0/2 $0.15 |
+
+### GPT-6.2 Astra
+
+| Harness | Passed | $ per run (min–max) | Minutes | Tokens (k): uncached in / cached in / out | Model calls | Interventions |
+|---|---|---|---|---|---|---|
+| Codex | 11/11 | 0.716 (0.229–3.455) | 1.0 (0.4–3.9) | 51 / 502 / 2.8 | 11 (4–27) | 0/11 (0/11) |
+| OpenCode | 9/11 | 0.463 (0.247–1.162) | 6.3 (0.5–18.9) | 31 / 237 / 1.4 | 10 (1–20) | 1/11 (1/11) |
+| Freehand | 11/11 | 0.265 (0.116–0.842) | 0.8 (0.3–2.4) | 18 / 96 / 1.4 | 9 (4–20) | 3/11 (0/11) |
+
+| Harness | chat-steps | diag-reply | tools-app | tools-ask | tools-job | tools-pr |
+|---|---|---|---|---|---|---|
+| Codex | 1/1 $3.46 | 2/2 $0.64 | 2/2 $0.57 | 2/2 $0.24 | 2/2 $0.43 | 2/2 $0.33 |
+| OpenCode | 1/1 $1.16 | 2/2 $0.59 | 2/2 $0.36 | 0/2 $0.28 | 2/2 $0.32 | 2/2 $0.43 |
+| Freehand | 1/1 $0.84 | 2/2 $0.42 | 2/2 $0.18 | 2/2 $0.12 | 2/2 $0.12 | 2/2 $0.20 |
+
+### Tool use (the four `tools-*` tasks, 8 runs per cell)
+
+| Model · harness | Sequence right | tavya calls / run | Invalid-argument calls | Lookups / run | Model calls / run | Tokens / run (k) | $ / run |
+|---|---|---|---|---|---|---|---|
+| Opus · Claude Code | 6/8 | 3.9 | 0 | 1.2 (ToolSearch) | 8.2 | 313 | 0.229 |
+| Opus · OpenCode | 3/8 | 2.8 | 1 | 0 | 4.8 | 231 | 0.300 |
+| Opus · Freehand | 6/8 | 5.1 | 6 | 0.4 (`mcp tools`) | 8.4 | 78 | 0.112 |
+| GPT · Codex | 8/8 | 5.8 | 0 | 0 | 9.8 | 266 | 0.393 |
+| GPT · OpenCode | 6/8 | 4.6 | 0 | 0 | 7.2 | 185 | 0.345 |
+| GPT · Freehand | 8/8 | 5.6 | 6 | 1.4 (`mcp tools`) | 8.0 | 53 | 0.154 |
+
+### What the runs show
+
+- **Correctness.** With the same model, Freehand passed as often as the native
+  harness (Opus 9/11 against Claude Code's 9/11, GPT 11/11 against Codex's
+  11/11). Every miss with Opus is in `tools-pr`, in all three harnesses alike:
+  in every run that finished, Opus fixed the code and opened the pull
+  request once, but never ticked the to-do list first (Claude Code never called `update_todo`). That is the
+  model, not the harness. OpenCode·GPT's `tools-ask` forms left out some of
+  the four decisions.
+- **Reaching tavya's tools through bash** cost no accuracy once the prompt
+  was right. All 12 of Freehand's invalid calls (and OpenCode·Opus's one)
+  were `connectionId` or an empty `pause`, the prompt bugs fixed in
+  `c0085ecf`. The native harnesses saw the schemas, so they made no
+  `connectionId` calls. Freehand's plumbing costs few turns: 0.4–1.4
+  `freehand mcp tools` lookups per run, against Claude Code's 1.2 ToolSearch
+  lookups, and about as many model calls (8.4 against 8.2 with Opus, 8.0
+  against Codex's 9.8).
+- **Cost.** Freehand cost 54–63% less per run: $0.214 against $0.464 with
+  Opus, $0.265 against $0.716 with GPT. It is not faster, and it does no
+  fewer steps. Each request is smaller: 10–12k input tokens per model call
+  against 26–45k for the others, whose system prompts and tool lists are
+  far larger.
+- **OpenCode 1.18.35 stalled** in 6 of 22 runs here (7 of 27 with the
+  reruns), 5 of them with Opus. Each time a model request never returned:
+  no event, retry or timeout until the run's limit, then a person has to
+  step in. No other harness stalled at the same moments, on the same machine
+  and the same APIs. Whether tavya's OpenCode turns hang this way in
+  production was not measured: worth checking.
+- **Freehand's other finding:** one GPT `tools-pr` turn ended on Freehand's
+  "no assistant text or tool calls in 3 consecutive responses" (exit 1, work
+  done). The adapter treats this as a normal end since `c0085ecf`.
+
+### Caveats
+
+- Small n: 1–2 runs per cell, 11 per harness and model. A difference of one
+  or two passes is noise. The cost and token gap repeats in every task, so
+  it is the robust finding.
+- No sizeable code task ran. `tools-pr` is a one-function fix, and the
+  `k-*` tasks were cut for budget. Freehand's 7-line system prompt carries
+  far less coding guidance than Claude Code's or Codex's, so nothing here
+  says it does as well on long code changes.
+- Minutes for OpenCode include the stalls, which ran to the run's limit.
+- Each harness shapes its requests its own way: system prompt, tool list,
+  caching (Claude Code writes 1-hour cache entries). The cost compares
+  harnesses as tavya runs them, not identical requests.
+- The tool fixture answers from scripts. It tests whether the right calls
+  are made in the right order, not how the real platform responds.
+
+### Recommendation
+
+Offer Freehand as **early access**, as `#1221` does, not as a default. On
+these tasks it matched Claude Code and Codex on correctness and tool use, at
+about half the cost. But n is small, no real code change was measured, and
+this round needed fixes in tavya's Freehand adapter and prompt. Rerun this with the `k-*` code
+tasks and 3 reps before making it a default for any case (the cheap tool and
+write-up turns are the candidates). Separately, OpenCode's stalls deserve a
+look in tavya's own OpenCode adapter.
