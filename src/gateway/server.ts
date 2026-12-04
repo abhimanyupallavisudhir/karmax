@@ -163,7 +163,8 @@ import { ensureProjectWikiRemote, moveProjectWikiToGithub } from '../wiki/projec
 import { worldRepos, worldWorkingDirectory, worldWorkingRelativePath, type WorldHandle } from '../world/types.js';
 import { enumerateCredentials, normalizePolicy, resolveCredentials } from '../platform/credentials.js';
 import { clientWentAway, errorStatus } from './error-status.js';
-import { decidedText, decidingPrincipal, withDecisionMaker } from '../platform/decision-maker.js';
+import { avatarDecidedLine, decidedText, decidingPrincipal, withDecisionMaker } from '../platform/decision-maker.js';
+import { avatarDecision, recordAvatarDecision } from '../platform/avatar-calls.js';
 import { ELICITATION_POLICY_LABELS, elicitationPolicy, isElicitationPolicy, loosens, setElicitationPolicy } from '../platform/elicitation-policy.js';
 import { defaultAgentProfile, projectReadiness, usableAgentCredentials, type ReadinessDeps } from '../platform/readiness.js';
 import { ComputeQuoteChanged } from '../platform/computer-route.js';
@@ -1455,6 +1456,10 @@ export class Gateway {
     if (service && !service.elicitations) service.elicitations = this.elicitations();
     return service;
   }
+  /** " Decided by Avatār Atlas in task #16 (…)." for an agent's note, when an Avatār decided `requestId` (avatar-calls.ts). */
+  private async avatarDecisionLine(taskId: string | undefined, requestId: string, by?: string): Promise<string> {
+    return taskId ? avatarDecidedLine(this.deps.store, { taskId, requestId }, by).catch(() => '') : '';
+  }
   private elicitationService?: McpElicitations;
   /** MCP servers' questions to people (wiki features/mcp-elicitation): cards, answers, and telling the agent. */
   private elicitations(): McpElicitations | undefined {
@@ -1487,7 +1492,7 @@ export class Gateway {
         : unfinished
         ? `${c.label}: ${unfinished}. ${stays} Continue independent work, or tell the person what stops the sign-in.`
         : `${c.label} connection is ${c.status}. Continue without it or explain the remaining connection step.`;
-      const result = await this.deps.api.resumeAfterCredentialDecision(c.taskId!, message, c.role ?? 'do');
+      const result = await this.deps.api.resumeAfterCredentialDecision(c.taskId!, `${message}${await this.avatarDecisionLine(c.taskId, c.id)}`, c.role ?? 'do');
       if (result.resumed) (await this.emitTaskEvent({ taskId: c.taskId!, type: 'connection.resolved', ts: Date.now(),
         payload: { requestId: c.id, connectionId: c.id, status: c.status } }));
       return result.resumed;
@@ -6703,7 +6708,8 @@ export class Gateway {
               if (refusal) return this.json(res, 403, { error: refusal });
               const avatarRouted = !!agentReader.avatarId && record.route?.avatar === agentReader.avatarId;
               return this.json(res, 200, await service.answer(task.id, elicitationId,
-                avatarRouted ? { avatarId: agentReader.avatarId! } : { auto: true, requestedBy: decidingPrincipal(authRecord) }, b.action, content));
+                avatarRouted ? { avatarId: agentReader.avatarId!, taskId: agentReader.taskId, reason: b.reason }
+                  : { auto: true, requestedBy: decidingPrincipal(authRecord) }, b.action, content));
             }
             // A person decides only from a live session of one of the people it asks.
             const subject = requireInteractiveHuman(callerIdentity);
@@ -7668,7 +7674,7 @@ export class Gateway {
           return this.json(res, 400, { error: 'action must be approve | deny | dismiss' });
         try {
           return this.json(res, 200, await api.resolveAuthorizationRequest(token, {
-            organizationId, requestId: authorizationResolution[1]!, action: b.action,
+            organizationId, requestId: authorizationResolution[1]!, action: b.action, reason: b.reason,
           }));
         } catch (error) {
           return this.json(res, Number((error as any)?.status ?? 400), { error: error instanceof Error ? error.message : String(error) });
@@ -7734,6 +7740,7 @@ export class Gateway {
             organizationId,
             requestId: permissionResolution[1]!,
             action,
+            reason: b.reason,
           }));
         } catch (error) {
           // 403 not routed to you, 404 no such request, 409 already decided.
@@ -8810,7 +8817,7 @@ export class Gateway {
           return this.json(res, routed.status, routed.body);
         }
         const b = await this.body(req);
-        const decided = await this.decideSpend(token, caller, callerIdentity, request, paymentResolve[3] as 'approve' | 'deny', { always: b.always === true });
+        const decided = await this.decideSpend(token, caller, callerIdentity, request, paymentResolve[3] as 'approve' | 'deny', { always: b.always === true, reason: b.reason });
         const body = decided.body.result ? { ...(decided.body.result as object), resumed: decided.body.resumed,
           ...(decided.body.alreadyResolved ? { alreadyResolved: true } : {}) } : decided.body;
         return this.json(res, decided.status, body);
@@ -8872,7 +8879,10 @@ export class Gateway {
                 : (await store.userDisplayName(c.ownerId!)) ?? undefined);
               // Who answers its app's questions (wiki features/mcp-elicitation § Answer policy): an account's own setting.
               const answers = c.mcp && !c.grantedConnectionId && !c.instant && (c.ownerId || c.ownerProjectId) ? (await elicitationPolicy(store, c.id)).policy : undefined;
+              // An Avatār called in to decide it (avatar-calls.ts), for its card.
+              const decision = c.taskId ? await avatarDecision(store, { taskId: c.taskId, requestId: c.id }, { open: OPEN_CONNECTION.includes(c.status), declined: c.status === 'denied' }) : undefined;
               return { ...c, canManage, ...(waitingOn ? { waitingOn } : {}), ...(answers ? { elicitationPolicy: answers } : {}),
+                ...(decision ? { avatarDecision: decision } : {}),
                 // Whose it is, as an agent is told (wiki features/personal-items § Resolution).
                 ...(callerTaskId ? { owner: await this.connectionOwnerView(c, callerTaskId),
                   usable: c.status === 'active' && await service.usableBy(c as ServiceConnection, callerTaskId, projectId ?? '') } : {}) };
@@ -8947,6 +8957,7 @@ export class Gateway {
               const origin = process.env.KARMAX_PUBLIC_URL ?? (hostLocal() ? url.origin : undefined);
               const result = await service.connect(org, callerTaskId ? undefined : ownerId, { id: b.id, toolkit: b.toolkit, label: b.label, restart: b.restart === true,
                 ownerProjectId, redirect: origin ? new URL('/mcp-callback', origin).href : undefined });
+              if (target?.taskId) await recordAvatarDecision(store, authRecord, { taskId: target.taskId, requestId: target.id }, 'connect', b.reason).catch(() => false);
               if (result.connection.status === 'active') this.sweepConnections();
               return this.json(res, 200, result);
             }
@@ -9027,6 +9038,7 @@ export class Gateway {
               const by = decidingPrincipal(authRecord);
               const result = answer === 'deny' ? await service.declineOffer(org, id, account.id, by)
                 : await service.allow(org, id, account.id, { by, always: answer === 'always' });
+              if (c.taskId) await recordAvatarDecision(store, authRecord, { taskId: c.taskId, requestId: id }, String(answer), b.reason).catch(() => false);
               this.sweepConnections();
               return this.json(res, 200, result);
             }
@@ -9091,7 +9103,11 @@ export class Gateway {
               }
               if (action === 'refresh' && method === 'POST') { const result = await service.refresh(org, id); this.sweepConnections(); return this.json(res, 200, service.view(result)); }
               if (action === 'access' && method === 'PUT') return this.json(res, 200, await service.share(org, id, ownerId ?? '', []));
-              if (action === 'disconnect' && method === 'POST') { const result = await service.disconnect(org, id, actingPrincipal); this.sweepConnections(); return this.json(res, 200, result); }
+              if (action === 'disconnect' && method === 'POST') {
+                const result = await service.disconnect(org, id, actingPrincipal);
+                if (c.taskId) await recordAvatarDecision(store, authRecord, { taskId: c.taskId, requestId: id }, 'disconnect', b.reason).catch(() => false);
+                this.sweepConnections(); return this.json(res, 200, result);
+              }
               if (action === 'dismiss' && method === 'POST') {
                 const dismissed = (await service.dismiss(org, id, actingPrincipal ? (callerTaskId ? actingPrincipal : `user:${actingPrincipal}`) : 'system'));
                 if (dismissed.taskId) (await this.deps.api.connectionsChanged(dismissed.taskId).catch(() => undefined));
@@ -9105,7 +9121,11 @@ export class Gateway {
               && OPEN_CONNECTION.includes(c.status) && (await maintains((await store.getTask(c.taskId))?.projectId))) {
               // A request of a project's task is also its maintainers' to decline or ignore —
               // an autonomous project's Avatār among them (wiki features/autonomy).
-              if (action === 'disconnect') return this.json(res, 200, await service.disconnect(org, id, `task:${callerTaskId}`));
+              if (action === 'disconnect') {
+                const declined = await service.disconnect(org, id, `task:${callerTaskId}`);
+                if (c.taskId) await recordAvatarDecision(store, authRecord, { taskId: c.taskId, requestId: id }, 'disconnect', b.reason).catch(() => false);
+                return this.json(res, 200, declined);
+              }
               const dismissed = (await service.dismiss(org, id, `task:${callerTaskId}`));
               (await this.deps.api.connectionsChanged(c.taskId).catch(() => undefined));
               return this.json(res, 200, dismissed);
@@ -9706,11 +9726,13 @@ export class Gateway {
           }
           try {
             const resolved = (await vault.resolve(vres[1]!, { action: action as any, by: personalOwner && authRecord ? decidingPrincipal(authRecord) : principal, itemId: b.itemId ? String(b.itemId) : undefined }));
+            await recordAvatarDecision(store, authRecord, { taskId: resolved.taskId, requestId: resolved.id }, action, b.reason).catch(() => false);
             const item = resolved.itemId ? (await vault.decisionItem(resolved.itemId)) : undefined;
             const label = item?.label ?? resolved.domain ?? 'credential';
+            const decidedBy = await this.avatarDecisionLine(resolved.taskId, resolved.id, resolved.resolution?.by);
             const message = action === 'deny'
-              ? `[${(await this.siteName)} credential decision]\n\nAccess to "${label}" was denied. Do not request it again; continue without it or explain why the task cannot proceed.`
-              : `[${(await this.siteName)} credential decision]\n\nAccess to "${label}" was approved (${action}). Retry the blocked ${resolved.mode} operation now; the grant is already active.`;
+              ? `[${(await this.siteName)} credential decision]\n\nAccess to "${label}" was denied.${decidedBy} Do not request it again; continue without it or explain why the task cannot proceed.`
+              : `[${(await this.siteName)} credential decision]\n\nAccess to "${label}" was approved (${action}).${decidedBy} Retry the blocked ${resolved.mode} operation now; the grant is already active.`;
             const resume = await api.resumeAfterCredentialDecision(resolved.taskId, message);
             const task = (await store.getTask(resolved.taskId));
             if (task && (await store.getProject(task.projectId))?.organizationId === organizationId) {
@@ -12299,7 +12321,9 @@ export class Gateway {
    * person's card) lets the asking task's person pay with it from now on.
    */
   private async decideSpend(token: string, caller: ScopedToken, identity: CallerIdentity, request: any,
-    decision: 'approve' | 'deny', opts: { always?: boolean } = {}): Promise<{ status: number; body: Record<string, unknown> }> {
+    decision: 'approve' | 'deny', opts: { always?: boolean;
+      /** An Avatār's one-sentence reason (avatar-calls.ts); ignored from anyone else. */
+      reason?: unknown } = {}): Promise<{ status: number; body: Record<string, unknown> }> {
     const store = this.deps.store;
     if (!this.deps.paymentRegistry && !this.deps.payments) return { status: 503, body: { error: 'payments are unavailable' } };
     const { BudgetService } = await import('../autonomy/payments.js');
@@ -12340,9 +12364,10 @@ export class Gateway {
       throw error;
     }
     if (!waiting) return { status: 200, body: { result, resumed: false, alreadyResolved: true } };
+    await recordAvatarDecision(store, caller, { taskId: request.taskId, requestId: request.id }, decision === 'deny' ? 'deny' : opts.always ? 'always' : 'pay', opts.reason).catch(() => false);
     let resumed = false;
     if (result.status === 'granted') {
-      const text = `Payment request ${request.id} is approved and ready. Continue the purchase using the same request.`;
+      const text = `Payment request ${request.id} is approved and ready.${await this.avatarDecisionLine(request.taskId, request.id)} Continue the purchase using the same request.`;
       // The owner of a person's card need not be able to signal the task: tavya tells it.
       resumed = owner ? (await this.deps.api!.resumeAfterCredentialDecision(request.taskId, text)).resumed
         : await this.deps.api!.signalTask(token, request.taskId, 'followUp', text).then(() => true, () => false);

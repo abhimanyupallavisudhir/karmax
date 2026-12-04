@@ -4253,6 +4253,31 @@ html[data-theme="dark"] .github-signin-btn:active,
 .tf-judge-duties label { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; }
 .tf-judge-duties input { width: auto; margin: 0; padding: 0; }
 .avatar-chip { color: var(--accent); }
+/* An Avatār at work on a request (avatarDecisionHtml): its ✦ and a few words,
+   no pill — a status, its glyph coloured by whose move it is: accent while it
+   decides (nobody's: it carries on by itself), green or red once it has, amber
+   when the request is a person's again. The words link the task it decides in;
+   its reason is the ⓘ. */
+.avatar-decision { display: inline-flex; align-items: center; gap: 3px; vertical-align: middle; font-family: var(--font-ui);
+  font-size: var(--fs-11); line-height: 14px; font-weight: 600; color: var(--ink-2); white-space: nowrap; }
+.avatar-decision-link { display: inline-flex; align-items: center; gap: 4px; color: inherit; text-decoration: none; }
+a.avatar-decision-link:hover { color: var(--ink); text-decoration: underline; text-underline-offset: 2px; text-decoration-color: var(--line-strong); }
+a.avatar-decision-link:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 3px; }
+.avatar-decision-mark { display: inline-block; font-size: 12px; line-height: 1; color: var(--accent); }
+.avatar-decision[data-state="approved"] .avatar-decision-mark { color: var(--merged); }
+.avatar-decision[data-state="denied"] .avatar-decision-mark { color: var(--danger); }
+.avatar-decision[data-state="stopped"] .avatar-decision-mark { color: var(--working); }
+/* Deciding: the star turns, slowly, while the Avatār reads the task. */
+.avatar-decision[data-state="deciding"] .avatar-decision-mark { animation: avatar-deciding 2.4s ease-in-out infinite; }
+@keyframes avatar-deciding { 0%, 100% { transform: rotate(0deg) scale(1); opacity: 1; } 50% { transform: rotate(90deg) scale(.8); opacity: .55; } }
+@media (prefers-reduced-motion: reduce) { .avatar-decision[data-state="deciding"] .avatar-decision-mark { animation: none; } }
+.avatar-decision-scope { font-weight: 500; color: var(--ink-3); }
+/* In a list's narrow row: lighter, and never squeezed by the title beside it. */
+.avatar-decision.compact { flex: none; font-weight: 500; color: var(--ink-3); cursor: default; }
+/* In the narrow to-do card it takes its own line under the title (past the 14px mark and its 7px gap), so the title keeps the width. */
+.todo-item:has(> .avatar-decision) { flex-wrap: wrap; row-gap: 1px; }
+.todo-item > .avatar-decision.compact { flex-basis: 100%; padding-left: 21px; }
+.todo-ov-row .avatar-decision.compact { margin-top: 3px; }
 /* Permanent co-ordinator (wiki features/coordinator): the form's last row,
    shaped like the Avatār's; its interval sits on the same line. */
 .tf-coordinator .form-row { display: flex; flex-direction: column; gap: 10px; padding: 10px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface-2); }

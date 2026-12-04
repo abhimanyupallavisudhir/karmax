@@ -13,6 +13,7 @@
 import { BRAND } from '../domain/brand.js';
 import { isParticipantKey, MAIN_AGENT, participantLabel } from '../domain/participants.js';
 import type { Store } from '../store/db.js';
+import { avatarDecision, readAvatarCall, type AvatarDecision, type RequestRef } from './avatar-calls.js';
 import { actorPrincipal, legacyActor } from './identity.js';
 import type { ScopedToken } from './tokens.js';
 
@@ -38,19 +39,30 @@ export interface DecisionMaker {
   by: string;
   /** In words: "Ada Lovelace", "Task #1064's agent", "Avatār Bob", "tavya". */
   label: string;
-  /** The task whose agent decided, for a link. */
+  /** The task whose agent decided, for a link — for an Avatār called in to
+   * decide (avatar-calls.ts), the task it decided in. */
   taskId?: string;
   num?: number;
+  /** An Avatār's one-sentence reason (avatar-calls.ts). */
+  reason?: string;
 }
 
-/** What people (and agents) are told decided it. */
-export async function decisionMaker(store: Pick<Store, 'getTask' | 'userDisplayName' | 'getAvatar'>,
-  by: string | undefined): Promise<DecisionMaker | undefined> {
+type MakerStore = Pick<Store, 'getTask' | 'userDisplayName' | 'getAvatar'> & Partial<Pick<Store, 'kvGet'>>;
+
+/** What people (and agents) are told decided it. An Avatār called in for
+ * the request `ref` is linked to the task it decided in, with its reason. */
+export async function decisionMaker(store: MakerStore,
+  by: string | undefined, ref?: RequestRef): Promise<DecisionMaker | undefined> {
   if (!by) return undefined;
   if (by.startsWith('user:')) return { by, label: (await store.userDisplayName(by.slice(5))) ?? 'a person' };
   if (by.startsWith('avatar:')) {
     const name = (await store.getAvatar(by.slice(7)))?.name;
-    return { by, label: name ? `Avatār ${name}` : 'an Avatār' };
+    const call = ref?.taskId && store.kvGet ? await readAvatarCall(store as Pick<Store, 'kvGet'>, ref) : undefined;
+    const own = call && `avatar:${call.avatarId}` === by ? call : undefined;
+    const task = own?.taskId ? await store.getTask(own.taskId).catch(() => undefined) : undefined;
+    return { by, label: name ? `Avatār ${name}` : 'an Avatār',
+      ...(own?.taskId ? { taskId: own.taskId } : {}), ...(task?.num != null ? { num: task.num } : {}),
+      ...(own?.decided?.reason ? { reason: own.decided.reason } : {}) };
   }
   if (by.startsWith('system:')) return { by, label: BRAND };
   const taskId = principalTaskId(by);
@@ -65,19 +77,37 @@ export async function decisionMaker(store: Pick<Store, 'getTask' | 'userDisplayN
   return { by, label: `${name}'s ${agent}`, taskId, ...(task?.num != null ? { num: task.num } : {}) };
 }
 
-/** A request as a GET route answers it: with who decided it (or took it
- * back) in words, beside the recorded principal. */
-export async function withDecisionMaker<T extends { resolution?: { by: string }; withdrawn?: { by?: string } }>(
-  store: Pick<Store, 'getTask' | 'userDisplayName' | 'getAvatar'>, request: T): Promise<T & { decidedBy?: DecisionMaker }> {
-  const decidedBy = await decisionMaker(store, request.resolution?.by ?? request.withdrawn?.by);
-  return decidedBy ? { ...request, decidedBy } : request;
+/** A request's ref: the task that asked (an authorization request's target) and its id. */
+type Asking = { id?: string; taskId?: string; target?: { taskId?: string } };
+export function requestRef(request: Asking): RequestRef | undefined {
+  const taskId = request.taskId ?? request.target?.taskId;
+  return taskId && request.id ? { taskId, requestId: request.id } : undefined;
 }
 
-/** "denied by Task #1064's agent", for an answer or a notice. */
-export async function decidedText(store: Pick<Store, 'getTask' | 'userDisplayName' | 'getAvatar'>,
-  request: { status: string; resolution?: { by: string }; withdrawn?: { by?: string } }): Promise<string> {
-  const maker = await decisionMaker(store, request.resolution?.by ?? request.withdrawn?.by);
-  return `${request.status}${maker ? ` by ${maker.label}` : ''}`;
+/** A request as a GET route answers it: with who decided it (or took it
+ * back) in words, beside the recorded principal. */
+export async function withDecisionMaker<T extends Asking & { status?: string; resolution?: { by: string; action?: string }; withdrawn?: { by?: string } }>(
+  store: MakerStore, request: T): Promise<T & { decidedBy?: DecisionMaker; avatarDecision?: AvatarDecision }> {
+  const ref = requestRef(request);
+  const decidedBy = await decisionMaker(store, request.resolution?.by ?? request.withdrawn?.by, ref);
+  // An Avatār called in to decide it: deciding, what it decided, or that it stopped (avatar-calls.ts).
+  const called = ref && store.kvGet ? await avatarDecision(store as Pick<Store, 'kvGet' | 'getTask'>, ref, {
+    open: request.status === 'pending', by: request.resolution?.by, declined: request.resolution?.action === 'deny' }) : undefined;
+  return { ...request, ...(decidedBy ? { decidedBy } : {}), ...(called ? { avatarDecision: called } : {}) };
+}
+
+/** "denied by Task #1064's agent", for an answer or a notice; an Avatār's
+ * decision names the task it decided in and its reason. */
+export async function decidedText(store: MakerStore,
+  request: Asking & { status: string; resolution?: { by: string }; withdrawn?: { by?: string } }): Promise<string> {
+  const maker = await decisionMaker(store, request.resolution?.by ?? request.withdrawn?.by, requestRef(request));
+  return `${request.status}${maker ? ` by ${makerWords(maker)}` : ''}`;
+}
+
+/** Who decided, for an agent: an Avatār with the task it decided in and why. */
+export function makerWords(maker: DecisionMaker): string {
+  if (!maker.by.startsWith('avatar:') || !maker.taskId) return maker.label;
+  return `${maker.label} in task ${maker.num != null ? `#${maker.num}` : maker.taskId}${maker.reason ? ` (${JSON.stringify(maker.reason)})` : ''}`;
 }
 
 /**
@@ -101,4 +131,19 @@ export async function decidersText(store: Pick<Store, 'getTask' | 'userDisplayNa
   const rest = ordered.length - shown.length;
   if (rest) labels.push(`${rest} others`);
   return labels.length <= 1 ? labels[0] : `${labels.slice(0, -1).join(', ')} or ${labels.at(-1)}`;
+}
+
+/**
+ * " Decided by Avatār Atlas in task #16 ("It needs the login to deploy.")." —
+ * for the asking agent's note (task #1205), or "" when no Avatār called in for
+ * `requestId` decided it. `by` is the request's recorded decider, when it
+ * records one; else the Avatār call's own record says.
+ */
+export async function avatarDecidedLine(store: MakerStore & Pick<Store, 'kvGet'>, ref: RequestRef, by?: string): Promise<string> {
+  const call = await readAvatarCall(store, ref);
+  if (!call) return '';
+  const principal = by ?? (call.decided ? `avatar:${call.avatarId}` : undefined);
+  if (principal !== `avatar:${call.avatarId}`) return '';
+  const maker = await decisionMaker(store, principal, ref);
+  return maker ? ` Decided by ${makerWords(maker)}.` : '';
 }

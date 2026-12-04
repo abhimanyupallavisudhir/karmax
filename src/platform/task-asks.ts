@@ -10,6 +10,7 @@ import type { RequestKind } from '../domain/decision-kinds.js';
 import { ELICITATION_PREFIX, type McpElicitation } from './mcp-elicitations.js';
 import { personalAskText } from '../domain/personal-items.js';
 import { personalSpendAsk } from './personal-owner.js';
+import { avatarDecision } from './avatar-calls.js';
 
 /** A task's spend request as the to-do list reads it (Store.taskSpendRequests). */
 export interface SpendRequestRow { id: string; taskId?: string; cardId?: string; amount: number; currency: string; merchant?: string; why?: string;
@@ -48,7 +49,11 @@ export async function taskRequests(store: Store, organizationId: string, taskId:
     ? { decidedBy: actor(resolution.by), decidedAt: resolution.at, ...(resolution.action === 'deny' ? { declined: true } : {}) } : {};
   const read = async <T>(load: () => Promise<T[]>): Promise<T[]> => load().catch(() => []);
   const push = async (record: RequestRecord, raw: RawRequest) => {
-    records.push(record.state === 'open' && decide ? { ...record, ...(await decide(raw).catch(() => ({}))) } : record);
+    // An Avatār called in to decide it: its chip on the item (avatar-calls.ts, task #1205).
+    const avatar = record.state === 'closed' ? undefined : await avatarDecision(store, { taskId, requestId: record.id },
+      { open: record.state === 'open', ...(record.decidedBy ? { by: record.decidedBy } : {}), ...(record.declined ? { declined: true } : {}) }).catch(() => undefined);
+    const shown = avatar ? { ...record, avatarDecision: avatar } : record;
+    records.push(record.state === 'open' && decide ? { ...shown, ...(await decide(raw).catch(() => ({}))) } : shown);
   };
 
   for (const request of await read(() => new PermissionRequests(store, organizationId).requests({ taskId }))) {

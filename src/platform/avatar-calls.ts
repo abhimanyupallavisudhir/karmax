@@ -1,0 +1,171 @@
+/**
+ * An Avatār called in to decide a request, as the request remembers it
+ * (task #1205): which Avatār, the task it decides in, and — once it has — what
+ * it decided and why, in one sentence.
+ *
+ * Kept beside the request, under the asking task and the request's id
+ * (`avatar-call:<task>:<request>`, deleted with the task), rather than in each kind's own record
+ * (permission, authorization, vault, app connection, app question, payment):
+ * it is written by the platform when it calls the Avatār in, and by the
+ * Avatār's own decision, never by the request's store, so neither write can
+ * race the other's and every kind reads it the same way. Who decided stays
+ * where it always was (`resolution.by`, decision-maker.ts); this adds what
+ * only the call knows. It survives restarts: it is the store's.
+ *
+ * Read at every place a request shows (the GET routes, a task's "You" items,
+ * For me): `avatarDecision` turns it into the card's state —
+ * deciding, approved, denied, or stopped (the Avatār failed, or its task
+ * ended without deciding: the request is the people's again, as it always
+ * was, and the card keeps the link).
+ */
+import type { Store } from '../store/db.js';
+import type { ScopedToken } from './tokens.js';
+import type { AvatarDecision } from '../domain/avatar-decision.js';
+
+export interface AvatarCall {
+  requestId: string;
+  avatarId: string;
+  /** The task it decides in, once made. */
+  taskId?: string;
+  /** The asking task. */
+  forTaskId: string;
+  at: number;
+  /** Calling it in failed: the request waits for people. */
+  error?: string;
+  /** What it decided, recorded by its own decision (recordAvatarDecision). */
+  decided?: { action: string; reason?: string; at: number };
+  /** When its task ended (markAvatarCallEnded): the asking task's pages were told once. */
+  ended?: number;
+}
+
+export type { AvatarDecision } from '../domain/avatar-decision.js';
+
+/** Appended to every decision prompt: the reason the asking task's cards and agent show. */
+export const AVATAR_REASON_ASK = 'In the body of your decision, add "reason": one plain sentence saying why (for example "reason": "It needs this login to deploy the site it was asked to deploy."). '
+  + 'The asking task\'s people and agent see it beside your decision, so keep it short and never quote a secret.';
+
+/** A request, by the task that asked and its own id. */
+export interface RequestRef { taskId: string; requestId: string }
+/** Where a task's calls live: deleted with it (Store.deleteProjectTasks). */
+export const avatarCallPrefix = (taskId: string) => `avatar-call:${taskId}:`;
+const key = (ref: RequestRef) => `${avatarCallPrefix(ref.taskId)}${ref.requestId}`;
+/** One reason, one line: what the card's tooltip and the agent's note carry. */
+export const AVATAR_REASON_MAX = 280;
+
+type CallStore = Pick<Store, 'kvGet' | 'kvSet' | 'transaction'> & Partial<Pick<Store, 'lock'>>;
+
+export async function readAvatarCall(store: Pick<Store, 'kvGet'>, ref: RequestRef): Promise<AvatarCall | undefined> {
+  try {
+    const raw = await store.kvGet(key(ref));
+    return raw ? JSON.parse(raw) as AvatarCall : undefined;
+  } catch { return undefined; }
+}
+
+async function update(store: CallStore, ref: RequestRef, change: (current: AvatarCall | undefined) => AvatarCall | undefined): Promise<AvatarCall | undefined> {
+  return store.transaction(async () => {
+    await store.lock?.(`kv:${key(ref)}`);
+    const next = change(await readAvatarCall(store, ref));
+    if (next) await store.kvSet(key(ref), JSON.stringify(next));
+    return next;
+  });
+}
+
+/** The platform called `avatarId` in for `requestId`; `taskId` once its task exists. A
+ * decision it already recorded (its task can decide before this returns) is kept. */
+export async function recordAvatarCall(store: CallStore, call: Omit<AvatarCall, 'at' | 'decided'>): Promise<void> {
+  await update(store, { taskId: call.forTaskId, requestId: call.requestId }, (current) => ({
+    ...call, at: Date.now(),
+    ...(current?.decided && current.avatarId === call.avatarId ? { decided: current.decided } : {}),
+  }));
+}
+
+/** Its task ended: true the first time, so the asking task's pages are told once. */
+export async function markAvatarCallEnded(store: CallStore, ref: RequestRef): Promise<boolean> {
+  const next = await update(store, ref, (current) => current && !current.ended ? { ...current, ended: Date.now() } : undefined);
+  return !!next;
+}
+
+/** One sentence: the first line, trimmed and bounded. */
+export function oneLineReason(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const line = raw.replace(/\s+/g, ' ').trim();
+  if (!line) return undefined;
+  return line.length > AVATAR_REASON_MAX ? `${line.slice(0, AVATAR_REASON_MAX - 1).trimEnd()}…` : line;
+}
+
+/**
+ * Record what the Avatār called in for `ref` decided, when `caller` is
+ * that Avatār deciding in its own task: anyone else's decision (a person who
+ * answered first, another fork of it) is not its call's. Returns whether it
+ * was recorded.
+ */
+export async function recordAvatarDecision(store: CallStore, caller: Pick<ScopedToken, 'principal' | 'taskId' | 'kind'> | undefined,
+  ref: RequestRef | undefined, action: string, reason?: unknown): Promise<boolean> {
+  if (!ref?.taskId || !caller || caller.kind === 'human' || !caller.principal.startsWith('avatar:')) return false;
+  const avatarId = caller.principal.slice('avatar:'.length);
+  const recorded = await update(store, ref, (current) => {
+    if (!current || current.avatarId !== avatarId || current.decided) return undefined;
+    // Its own task only (before the call recorded its task, any fork of it the platform started is that task).
+    if (current.taskId ? current.taskId !== caller.taskId : !caller.taskId) return undefined;
+    const why = oneLineReason(reason);
+    return { ...current, taskId: current.taskId ?? caller.taskId, decided: { action, ...(why ? { reason: why } : {}), at: Date.now() } };
+  });
+  return !!recorded?.decided;
+}
+
+/** Actions that refuse, whatever the kind calls them. */
+const DENIES = new Set(['deny', 'decline', 'disconnect', 'denied', 'cancel']);
+/** Actions that leave it to people (an app's question deferred). */
+const LEAVES = new Set(['defer']);
+/** How far an approval reaches, in a few words. */
+const SCOPES: Record<string, string> = {
+  once: 'once', task: 'for this task', always: 'always', approve: 'for this task', accept: 'once', connect: "as the project's account",
+  pay: 'this payment',
+};
+
+/**
+ * The card's Avatār state for `ref`, or undefined when no Avatār was
+ * called in for it. `request` says what the request itself records: whether
+ * it is still open, and who decided it (a principal) if not.
+ */
+export async function avatarDecision(store: Pick<Store, 'kvGet' | 'getTask'>, ref: RequestRef | undefined,
+  request: { open: boolean; by?: string; declined?: boolean }): Promise<AvatarDecision | undefined> {
+  if (!ref?.taskId) return undefined;
+  const call = await readAvatarCall(store, ref);
+  if (!call) return undefined;
+  const task = call.taskId ? await store.getTask(call.taskId).catch(() => undefined) : undefined;
+  const base: AvatarDecision = { state: 'deciding', avatarId: call.avatarId,
+    ...(call.taskId ? { taskId: call.taskId } : {}), ...(task?.num != null ? { num: task.num } : {}),
+    ...(task?.projectId ? { projectId: task.projectId } : {}) };
+  const decided = call.decided;
+  if (decided && LEAVES.has(decided.action))
+    return { ...base, state: 'stopped', stopped: 'undecided', ...(decided.reason ? { reason: decided.reason } : {}) };
+  // Decided by it: by its own record (final, even while what it allowed is still
+  // being set up, such as an app's sign-in), or by the request's.
+  const byIt = !!decided || (!request.open && request.by === `avatar:${call.avatarId}`);
+  if (byIt) {
+    const denied = decided ? DENIES.has(decided.action) : !!request.declined;
+    const scope = decided && !denied ? SCOPES[decided.action] : undefined;
+    return { ...base, state: denied ? 'denied' : 'approved', ...(scope ? { scope } : {}), ...(decided?.reason ? { reason: decided.reason } : {}) };
+  }
+  // Someone else decided (or it was withdrawn): the card says who; the Avatār has nothing to add.
+  if (!request.open) return undefined;
+  if (call.error) return { ...base, state: 'stopped', stopped: 'failed', error: call.error };
+  const status = task?.lastView?.status;
+  if (!call.taskId || !task || status === 'done' || status === 'failed' || status === 'cancelled')
+    return { ...base, state: 'stopped', stopped: 'undecided' };
+  return base;
+}
+
+/** A decision task's title names what it decides (task #1205), so the
+ * Avatār's project lists them readably: "Avatār: #1190 may use general/apple_id?". */
+export function avatarTitle(question: string): string {
+  const line = question.replace(/\s+/g, ' ').trim();
+  const bounded = line.length > 140 ? `${line.slice(0, 139).trimEnd()}…` : line;
+  return `Avatār: ${bounded}`;
+}
+
+/** "#1190", or "a task" before it has a number. */
+export function taskRef(task: { num?: number | null }): string {
+  return task.num != null ? `#${task.num}` : 'a task';
+}

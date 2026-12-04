@@ -6,6 +6,7 @@ const actions = source.slice(source.indexOf('function connectionRows('), source.
 const callback = source.slice(source.indexOf('async function finishMcpCallback('), source.indexOf('function taskPaymentsHtml('));
 const helpers = `
   const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  const avatarDecisionHtml = () => ''; // (the Avatār chip: web/avatar-decision.test.cjs)
   const S = { user: { id: 'alice' }, projects: [] };
   const toast = message => { throw new Error(message); };
   window.requests = [];

@@ -7588,7 +7588,9 @@ export class Store {
       // turn's session checkpoint and journal.
       for (const value of [`session:${taskId}:`, `sessionmeta:${taskId}:`, `turnsession:${taskId}#`, `turnsession:${taskId}:`, `turnresult:${taskId}:`, `task-create:${taskId}:`,
         `turnend:${taskId}:`, `view-conversation:${taskId}:`, `view-publication-fence:${taskId}:`, `resource-checkpoint:${taskId}:`, `resource-stamp:${taskId}:`, `resource-changes:${taskId}:`,
-        `secretref:${taskId}:`]) await this.kvDeletePrefix(value);
+        `secretref:${taskId}:`,
+        // An Avatār called in to decide its requests (src/platform/avatar-calls.ts).
+        `avatar-call:${taskId}:`]) await this.kvDeletePrefix(value);
     }
   
     });
