@@ -8,8 +8,8 @@
 import { COMPUTE_PACK, COMPUTE_PRICE_MULTIPLIER, COMPUTE_TERMS, COMPUTE_TRIAL, HOSTED_PLANS, STORAGE_PACK } from '../domain/entitlements.js';
 import { DEFAULT_SITE_NAME } from '../domain/brand.js';
 
-export const POLICY_VERSION = '2026-12-03.1';
-export const POLICY_EFFECTIVE_DATE = 'December 3, 2026';
+export const POLICY_VERSION = '2026-12-04.1';
+export const POLICY_EFFECTIVE_DATE = 'December 4, 2026';
 export const POLICY_DRAFT_NOTICE = 'Launch draft: these terms take effect when the operator opens paid checkout. Not legal advice or a statement of completed legal review.';
 
 export type PolicySlug = 'terms' | 'acceptable-use' | 'privacy' | 'billing' | 'subprocessors' | 'security' | 'data' | 'dpa';
@@ -128,6 +128,7 @@ const docs: Record<PolicySlug, Omit<PolicyDocument, 'version' | 'effectiveDate'>
         'Dictation: the microphone is used only while you dictate, as described under Dictation.',
         'Available offline: files you keep offline are stored in the app’s folder on the computer and deleted when you remove them or sign out. Text you edit while offline is kept there too until it uploads; it stays after you sign out, never uploaded as anyone else, until you upload or discard it. tavya is not told which files you keep.',
         'Updates and downloads: the app asks tavya for its newest version when it starts and every few hours, and tavya sends it on to GitHub, where the app’s files are published. GitHub therefore sees the computer’s IP address and which file it fetches; downloading the app from the website works the same way.',
+        'Route agents’ browsing through this computer: only while you turn it on (in the app, or by running tavya relay in the tavya command-line tool), your computer opens the web connections that agents’ browsers ask for, for your own tasks and for other people’s tasks you allow, so the sites they visit see your computer’s IP address. It reaches only the public internet, never your home network unless you name a device on it. Where a site uses HTTPS the connection stays encrypted between the agent’s browser and the site: tavya and your computer pass its bytes on without reading them. tavya keeps, for 30 days, which task reached which host name and how much data it carried, and shows you this on your profile; never the addresses of pages or what they contain. Turning it off, or quitting the app, stops it at once.',
         'Launch at login and the Ask shortcut are settings kept on the computer. The app contains no advertising, analytics or crash-reporting code.',
       ] },
       { heading: 'Browser extension', paragraphs: [

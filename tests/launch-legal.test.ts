@@ -219,14 +219,14 @@ describe('paid-launch policies', () => {
     expect(privacy.version).toBe(POLICY_VERSION);
   });
 
-  it('says what the browser extension reads, keeps and asks first, as a new policy version (2026-12-03.1)', () => {
+  it('says what the browser extension reads, keeps and asks first, as a new policy version (2026-12-04.1)', () => {
     const privacy = policyDocument('privacy')!;
     const found = privacy.sections.find((entry) => entry.heading === 'Browser extension')!;
     const text = [...found.paragraphs, ...(found.bullets ?? [])].join(' ');
     expect(text).toContain('cannot read your other tabs, your history, bookmarks, saved passwords or cookies');
     expect(text).toContain('without the pages’ contents or what was typed');
     expect(text).toContain('tavya itself is never open to agents');
-    expect(privacy.version).toBe('2026-12-03.1');
+    expect(privacy.version).toBe('2026-12-04.1');
   });
 
   it('says what the desktop app and the apps’ offline copies keep, and names GitHub for desktop downloads (2026-11-28.2)', () => {
@@ -248,6 +248,11 @@ describe('paid-launch policies', () => {
     expect(desktop).toContain('no advertising, analytics or crash-reporting code');
     expect(desktop).toContain('Available offline');
     expect(desktop).not.toContain('read-only');
+    // Browsing through the person's computer (2026-12-03.1): what it does, and what tavya keeps of it.
+    expect(desktop).toContain('so the sites they visit see your computer’s IP address');
+    expect(desktop).toContain('never your home network unless you name a device on it');
+    expect(desktop).toContain('which task reached which host name');
+    expect(desktop).toContain('never the addresses of pages or what they contain');
     expect(desktop).toContain('until you upload or discard it');
     const github = (policyDocument('subprocessors')!.sections.flatMap((entry) => entry.bullets ?? [])).find((bullet) => bullet.startsWith('GitHub'))!;
     expect(github).toContain('the desktop app’s installers and updates');
