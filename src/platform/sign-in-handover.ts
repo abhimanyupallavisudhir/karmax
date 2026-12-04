@@ -302,9 +302,9 @@ export class SignInHandovers {
     finally { if (!computer) await open.release(); }
   }
 
-  /** Before a turn: sign-outs still owed to this task's browser (its world is open for the turn). */
-  async beforeTurn(taskId: string, computer: TaskComputer): Promise<void> {
-    if (await this.deps.store.kvGet(signOutKey(taskId))) await this.signOut(taskId, computer);
+  /** Before a turn: sign-outs still owed to this task's browser (its world is open for the turn; its browser looked up only when some are owed). */
+  async beforeTurn(taskId: string, computer: () => TaskComputer): Promise<void> {
+    if (await this.deps.store.kvGet(signOutKey(taskId))) await this.signOut(taskId, computer());
   }
 
   /** A task ended: the sign-ins given to it alone go with it. */

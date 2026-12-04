@@ -4574,8 +4574,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           catch (error) { throw capacityFailure(error) ?? error; }
         }
         // Sign-ins a person took back while this world slept: signed out before the agent works (wiki features/browser-extension § Sign-in handover).
-        if (!computerless) await taskHandovers().beforeTurn(args.taskId, { world, release: async () => {},
-          cdpUrl: isRemoteAgentWorld(world) ? WORLD_CDP_URL : (() => { try { return localTaskBrowserUrl(args.taskId); } catch { return 'http://127.0.0.1:0'; } })() })
+        if (!computerless) await taskHandovers().beforeTurn(args.taskId, () => ({ world, release: async () => {},
+          cdpUrl: isRemoteAgentWorld(world) ? WORLD_CDP_URL : (() => { try { return localTaskBrowserUrl(args.taskId); } catch { return 'http://127.0.0.1:0'; } })() }))
           .catch((error) => console.warn(`[handover] ${args.taskId}: sign-outs not done:`, error instanceof Error ? error.message : error));
         // Browsing through the task's person's computer (wiki features/browsing-relay): this turn's session for the proxy.
         let relayNote = '';
