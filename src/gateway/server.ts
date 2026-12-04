@@ -598,6 +598,8 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   if (p === '/api/agent/resource-candidates') return 'task:review:write';
   if (p === '/api/agent/escalate' || p === '/api/agent/escalation-targets'
     || p === '/api/agent/permission-requests' || /^\/api\/agent\/permission-requests\/[^/]+\/withdraw$/.test(p)) return 'task:escalate';
+  // A task takes back a question or request it asked (withdraw_ask).
+  if (/^\/api\/agent\/asks\/[^/]+\/withdraw$/.test(p)) return 'task:escalate';
   if (p === '/api/permission-requests' || /^\/api\/permission-requests\/[^/]+\/resolve$/.test(p)) return 'task:read';
   if (p === '/api/repository-access-requests' || /^\/api\/repository-access-requests\/[^/]+\/resolve$/.test(p)) return 'task:read';
   if (p === '/api/agent/notify') return 'task:conversation:message';
@@ -6730,6 +6732,13 @@ export class Gateway {
           return this.json(res, 201, await api.runStoreTask(token, storeMatch[1]!, storeMatch[2], overrides));
         }
       }
+      // withdraw_ask: the calling task takes back a question or request it asked.
+      const withdrawMatch = p.match(/^\/api\/agent\/asks\/([^/]+)\/withdraw$/);
+      if (withdrawMatch) {
+        if (method !== 'POST') return this.json(res, 405, { error: 'POST /api/agent/asks/:itemId/withdraw' });
+        const b = await this.body(req);
+        return this.json(res, 200, await api.withdrawAsk(token, decodeURIComponent(withdrawMatch[1]!), { reason: b.reason, replaced: b.replaced }));
+      }
       const todosMatch = p.match(/^\/api\/tasks\/([^/]+)\/todos(?:\/([^/]+))?(\/dismiss)?$/);
       if (todosMatch) {
         const taskId = todosMatch[1]!;
@@ -7653,6 +7662,7 @@ export class Gateway {
             audience: Array.isArray(b.audience) ? b.audience.map(String) : [],
             message: String(b.message ?? ''),
             ...(b.urgency ? { urgency: normalizeUrgency(b.urgency) } : {}),
+            ...(typeof b.replaces === 'string' && b.replaces ? { replaces: b.replaces } : {}),
           }));
         } catch (error) {
           return this.json(res, 409, { error: error instanceof Error ? error.message : String(error) });

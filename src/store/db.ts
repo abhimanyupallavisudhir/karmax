@@ -6442,7 +6442,8 @@ export class Store {
     // A question a person put aside ("Not now", wiki features/task-todos): off
     // For me, and kept off while the task waits on that same ask; asked again
     // (another question or deadline), it is an ask again.
-    if (ev.type === 'ask.dismissed') {
+    // …and one its asker withdrew or replaced (KarmaxApi.withdrawAsk): asks nobody now.
+    if (ev.type === 'ask.dismissed' || ev.type === 'ask.withdrawn') {
       if (ev.payload.wait) (await this.deleteInbox("taskId=? AND kind='escalated'", [task.id]));
       return;
     }

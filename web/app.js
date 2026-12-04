@@ -17179,15 +17179,29 @@ function withMessageForms(html, ctx, v = S.view) {
       || (target ? formSecretLeak(parsed.form, target) : '');
     if (problem) return formProblemHtml(problem, block, 'policy');
     const form = parsed.form;
+    // Its "You" item: one its asker replaced or withdrew folds, no longer answerable (wiki features/task-todos).
+    const askId = ctx?.askId || (ctx?.messageId ? `form:${ctx.messageId}:${at}` : '');
+    const closed = askClosedHtml(askId && (v?.todos?.items || []).find((item) => item.id === askId), () => KarmaxMarkdown.renderForm(form, { key, live: false, values: {} }));
+    if (closed) return closed;
     const live = !!ctx?.live && !ctx.answered?.has(at) && !S.answeredForms?.has(key);
     // What wireMessageForms submits: the form as read (and its source, for the
     // server to save from), by its key on the page — with what it asks, when the
     // conversation has moved on since it was asked.
-    if (live) (S.formSpecs ||= new Map()).set(key, { ...form, source, ...(ctx.moved ? { quote: formSubject(form) } : {}) });
+    if (live) (S.formSpecs ||= new Map()).set(key, { ...form, source, ...(askId ? { askId } : {}), ...(ctx.moved ? { quote: formSubject(form) } : {}) });
     const secret = form.fields.some((field) => field.type === 'secret');
     const note = target ? `${secret ? ICON.lock : ''}<span>${secret ? 'Saved to' : 'Saves to'} <b>${esc(target.label)}</b>${secret ? ', not into the conversation' : ''}</span>` : '';
     return KarmaxMarkdown.renderForm(form, { key, live, values: S.formDrafts?.[key] || {}, note, error: S.formErrors?.[key] || '' });
   });
+}
+
+/** Whether a derived ask was closed by its asker: replaced by a later copy, or withdrawn. */
+function todoAskClosed(item) { return !!item && (!!item.done || !!item.dismissed || !!item.replaced || !!item.withdrawn); }
+/** A form its asker replaced or withdrew: folded under what happened to it, read-only. */
+function askClosedHtml(item, formHtml) {
+  if (!item || item.done || !(item.replaced || item.withdrawn)) return '';
+  const label = item.replaced ? 'Replaced' : 'Withdrawn';
+  const tip = item.replaced ? 'Asked again below: answer the current one.' : item.withdrawn.reason || 'No longer needed.';
+  return `<details class="ask-form-closed"><summary title="${esc(tip)}">${label}</summary>${formHtml()}</details>`;
 }
 
 /**
@@ -17274,7 +17288,8 @@ function formEntryKey(entry) {
 }
 /** How an entry's forms are drawn (withMessageForms' `ctx`). */
 function formContext(entry) {
-  return { key: formEntryKey(entry), live: !!entry.formLive, answered: entry.forms?.answered, moved: !!entry.forms?.moved };
+  return { key: formEntryKey(entry), live: !!entry.formLive, answered: entry.forms?.answered, moved: !!entry.forms?.moved,
+    messageId: entry.message?.id || entry.messageId || '' };
 }
 
 /** The values a person entered, by field name, as the form's fields say. */
@@ -17310,6 +17325,26 @@ function messageFormAnswer(form, values, target) {
     .filter(([, text]) => text !== '')
     .map(([label, text, long]) => long && text.includes('\n') ? `- ${label}:\n\n${text.split('\n').map((line) => `  ${line}`).join('\n')}` : `- ${label}: ${text}`);
   return quoted(`${lines.join('\n')}${target ? `\n\nSaved to ${target.label}.` : ''}`);
+}
+
+/**
+ * Before an answer is sent: the question as the server has it now. One its
+ * asker replaced takes the answer if the current copy asks the same (an answer
+ * to one is an answer to the other); otherwise, and for one withdrawn, it
+ * says so instead of sending.
+ */
+async function checkFormStillAsked(v, form, text) {
+  if (!form.askId) return;
+  const items = await api(`/api/tasks/${v.taskId}/todos`).then((list) => list?.items || [], () => null);
+  const item = items?.find((candidate) => candidate.id === form.askId);
+  if (!item || !(item.replaced || item.withdrawn) || item.done) return;
+  if (item.withdrawn) throw Object.assign(new Error('Withdrawn'), { staleForm: true, formMessage: 'This question was withdrawn: it no longer needs an answer.' });
+  const current = items.find((candidate) => candidate.id === item.replaced.by);
+  const fits = current?.form && !todoAskClosed(current) && (() => {
+    const parsed = KarmaxMarkdown.parseForm(current.form).form;
+    return !!parsed && answersForm(parsed, text);
+  })();
+  if (!fits) throw Object.assign(new Error('Replaced'), { staleForm: true, formMessage: 'This question was replaced: answer the current one.' });
 }
 
 function wireMessageForms(root, v) {
@@ -17350,7 +17385,10 @@ function wireMessageForms(root, v) {
           }
         }
         const author = formEl.closest('[data-form-author]')?.dataset.formAuthor;
-        const result = await postReply(v, role, { text: messageFormAnswer(form, values, target), to: [author || defaultRecipientFor(v)] });
+        const text = messageFormAnswer(form, values, target);
+        // Asked again or withdrawn since this page read it (an old tab): the answer goes to the current copy if it fits it.
+        await checkFormStillAsked(v, form, text);
+        const result = await postReply(v, role, { text, to: [author || defaultRecipientFor(v)] });
         ok = true;
         S.answeredForms.add(key);
         delete S.formDrafts[key];
@@ -17360,6 +17398,8 @@ function wireMessageForms(root, v) {
         showSentReply(v, role, result);
       } catch (error) {
         S.formErrors[key] = error.formMessage || plainError(error);
+        // Asked again or withdrawn meanwhile: said here and as a toast, and the page re-reads the task to show the current copy.
+        if (error.staleForm) { toast(S.formErrors[key]); setTimeout(refreshTask, 0); }
         const box = formEl.querySelector('.ask-error') || formEl.querySelector('.ask-actions, .ask-quick')?.insertAdjacentElement('afterend', Object.assign(document.createElement('div'), { className: 'ask-error', role: 'alert' }));
         if (box) box.textContent = S.formErrors[key];
       } finally {
@@ -18876,8 +18916,11 @@ const TODO_KINDS = {
 const TODO_TITLE_MAX = 120;
 const todoIsDerived = (item) => !!item.kind;
 const todoIsReview = (item) => item.kind === 'review' || item.kind === 'review-named';
-// Done for the list's purposes: ticked, answered, or put off (Not now).
-const todoClosed = (item) => !!item.done || !!item.dismissed;
+// Done for the list's purposes: ticked, answered, put off (Not now), or taken back by its asker (Replaced, Withdrawn).
+const todoClosed = (item) => !!item.done || !!item.dismissed || !!item.replaced || !!item.withdrawn;
+// What a closed question's tag says, when it was not answered.
+const todoClosedTag = (item) => item.replaced ? 'Replaced' : item.withdrawn ? 'Withdrawn' : item.dismissed ? 'Not now' : '';
+const todoClosedTagHtml = (item) => !item.done && todoClosedTag(item) ? `<span class="todo-tag">${todoClosedTag(item)}</span>` : '';
 // A step the agent wrote for a person: ticking it says "I did it", and the agent hears.
 const todoAgentAsks = (item) => !todoIsDerived(item) && item.owner === 'you' && item.createdBy === 'agent';
 
@@ -18934,6 +18977,8 @@ function todoByline(item) {
   return [
     item.createdByLabel && !todoIsDerived(item) && `Added by ${item.createdByLabel}`,
     item.dismissed && `Not now${item.dismissed.byLabel ? `, ${item.dismissed.byLabel}` : ''}`,
+    item.replaced && 'Asked again',
+    item.withdrawn && `Withdrawn${item.withdrawn.reason ? `: ${item.withdrawn.reason}` : ''}`,
     item.done && item.doneByLabel && `Done by ${item.doneByLabel}${item.doneAt ? `, ${fmtWhen(item.doneAt)}` : ''}`,
     todoIsDerived(item) && item.mayDecide === false && item.waitingOn && `Waiting on ${item.waitingOn}`,
   ].filter(Boolean).join(' · ');
@@ -18956,7 +19001,7 @@ function todoItemHtml(item) {
   return `<li class="todo-item${todoClosed(item) ? ' done' : ''}${muted ? ' muted' : ''}" data-todo-id="${esc(item.id)}"${by ? ` title="${esc(by)}"` : ''}>
     ${todoMarkHtml(item, 'card')}
     <button type="button" class="todo-text" data-todo-open="${esc(item.id)}">${esc(item.title)}</button>
-    ${item.dismissed ? '<span class="todo-tag">Not now</span>' : ''}
+    ${todoClosedTagHtml(item)}
   </li>`;
 }
 
@@ -19020,7 +19065,7 @@ function todoSection(v) {
       <button type="button" class="todo-owner" id="todo-owner" data-owner="${adding.owner}" title="Who does it">${adding.owner === 'you' ? 'You' : 'Agent'}</button>
       <input class="todo-input" id="todo-new" value="${esc(adding.text || '')}" maxlength="${TODO_TITLE_MAX}" placeholder="Add a to-do" aria-label="New to-do">
     </div>` : '';
-  const key = JSON.stringify([items.map((item) => [item.id, item.title, item.done, item.dismissed?.at, item.owner, item.mayDecide, item.waitingOn]),
+  const key = JSON.stringify([items.map((item) => [item.id, item.title, item.done, todoClosedTag(item), item.owner, item.mayDecide, item.waitingOn]),
     targets, adding?.owner ?? null, showDone, S.todoPrsOpen === v.taskId]);
   return `<section class="rail-sec todo-card" id="task-todos" data-live-key="${esc(key)}">
     <div class="rail-h">To-do ${conceptTip('todo')}<span class="todo-h-tools">${items.length ? `<button type="button" class="todo-plus" id="todo-expand" title="Open the list" aria-label="Open the to-do list">${ICON.expand}</button>` : ''}<button type="button" class="todo-plus" id="todo-plus" title="Add a to-do" aria-label="Add a to-do">+</button></span></div>
@@ -19262,7 +19307,7 @@ function todoOverlayItemHtml(v, item, state) {
   if (expanded && editing) detail = todoEditorHtml('edit', state.edit);
   else if (expanded) {
     const form = derived && item.form && !todoClosed(item) && item.mayDecide !== false
-      ? withMessageForms(renderMarkdown(`\`\`\`form\n${item.form}\n\`\`\``), { key: `todo:${item.id}`, live: true }, v) : '';
+      ? withMessageForms(renderMarkdown(`\`\`\`form\n${item.form}\n\`\`\``), { key: `todo:${item.id}`, live: true, askId: item.id }, v) : '';
     const act = derived && !todoClosed(item) && item.mayDecide !== false && !form
       ? (item.kind === 'question' || item.kind === 'attention'
         ? '<button type="button" class="btn sm" data-todo-reply>Reply</button>'
@@ -19279,7 +19324,7 @@ function todoOverlayItemHtml(v, item, state) {
       <div class="todo-detail-foot">${act}${waiting}${meta}<span class="q-spacer"></span>${own}</div>
     </div>`;
   }
-  const key = JSON.stringify([item.id, item.title, item.body, item.done, item.dismissed?.at, item.mayDecide, item.waitingOn, item.form, item.mine,
+  const key = JSON.stringify([item.id, item.title, item.body, item.done, todoClosedTag(item), item.mayDecide, item.waitingOn, item.form, item.mine,
     item.doneByLabel, expanded, editing && `editing:${!!state.edit.preview}`, item.position]);
   return `<li class="todo-ov-item${todoClosed(item) ? ' done' : ''}${muted ? ' muted' : ''}${expanded ? ' open' : ''}" data-todo-id="${esc(item.id)}" data-owner="${esc(item.owner)}"
       data-key="${esc(key)}" tabindex="-1" role="treeitem" aria-expanded="${expanded}"${draggable ? ' data-draggable' : ''}>
@@ -19287,7 +19332,7 @@ function todoOverlayItemHtml(v, item, state) {
       ${draggable ? '<span class="todo-grip" title="Drag to reorder (Alt+↑/↓)" aria-hidden="true">⋮⋮</span>' : '<span class="todo-grip-gap"></span>'}
       ${todoMarkHtml(item, 'overlay')}
       <button type="button" class="todo-ov-title" data-todo-toggle="${esc(item.id)}" tabindex="-1"${muted && item.waitingOn ? ` title="${esc(`Waiting on ${item.waitingOn}`)}"` : ''}>${esc(item.title)}</button>
-      ${item.dismissed ? '<span class="todo-tag">Not now</span>' : ''}
+      ${todoClosedTagHtml(item)}
       ${dismiss}
       <span class="todo-chevron" aria-hidden="true">${expanded ? '▾' : '▸'}</span>
     </div>
@@ -19603,7 +19648,7 @@ function wireTodoOverlay(host) {
 // (Self-contained: the conversation's tests extract it alone.)
 function waitDismissHtml(v, match) {
   const item = (v?.todos?.items || []).find((candidate) => candidate.kind && match(candidate) && candidate.dismiss && candidate.dismissRoute
-    && !candidate.done && !candidate.dismissed && candidate.mayDecide !== false);
+    && !candidate.done && !candidate.dismissed && !candidate.replaced && !candidate.withdrawn && candidate.mayDecide !== false);
   if (!item) return '';
   const notNow = item.dismiss === 'not-now';
   return `<button type="button" class="btn sm ghost wait-dismiss" data-wait-dismiss="${esc(item.id)}" title="${esc(todoDismissTip(item.dismiss))}" aria-label="${notNow ? 'Not now' : 'Ignore'}">✕</button>`;

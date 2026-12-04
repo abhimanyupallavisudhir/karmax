@@ -76,6 +76,8 @@ export interface RelayRequest {
   createdAt: number;
   updatedAt: number;
   resolution?: { action: 'task' | 'always' | 'deny'; by: string; at: number };
+  /** Taken back by the asking task (withdraw_ask). */
+  withdrawn?: { by: string; reason: string };
 }
 
 export async function relayRequest(store: Pick<Store, 'kvGet'>, id: string): Promise<RelayRequest | undefined> {
@@ -102,6 +104,15 @@ export async function openRelayRequest(store: Kv, args: Omit<RelayRequest, 'id' 
   const request: RelayRequest = { ...args, id: `rrq_${randomUUID().replace(/-/g, '').slice(0, 20)}`, status: 'pending', createdAt: now, updatedAt: now };
   await store.kvSet(RELAY_REQUEST_PREFIX + request.id, JSON.stringify(request));
   return { request, created: true };
+}
+
+/** The asking task takes its request back (withdraw_ask): closed, never granted. A decided one stays as it is. */
+export async function withdrawRelayRequest(store: Kv, id: string, by: string, reason: string): Promise<RelayRequest | undefined> {
+  const request = await relayRequest(store, id);
+  if (!request || request.status !== 'pending') return undefined;
+  const next: RelayRequest = { ...request, status: 'withdrawn', updatedAt: Date.now(), withdrawn: { by, reason } };
+  await store.kvSet(RELAY_REQUEST_PREFIX + id, JSON.stringify(next));
+  return next;
 }
 
 /** Record an owner's answer (the caller has checked they may give it). */

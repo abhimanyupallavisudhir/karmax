@@ -97,6 +97,11 @@ export interface TodoItemView extends TodoItem {
   actions?: TodoAction[];
   /** Put aside without an answer ("Not now"): folded with the done ones. */
   dismissed?: { by: string; at: number; byLabel?: string };
+  /** A question asked again, the same or explicitly replaced: `by` is the item
+   *  that took its place. Closed (folded, not counted, not answerable). */
+  replaced?: { by?: string; at: number };
+  /** Taken back by whoever asked it: closed, as a replaced one. */
+  withdrawn?: { by: string; at: number; byLabel?: string; reason?: string };
 }
 
 /** `GET /api/tasks/:id/todos`, and `todos` on the task's view. */
