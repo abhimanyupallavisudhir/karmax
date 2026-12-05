@@ -4101,7 +4101,13 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       // Claude on an API key (the Messages loop) and Claude Code continue only
       // their own sessions: after a switch between them the agent starts a
       // fresh one with the whole conversation, as after a login change.
-      if (session && !fork && profile.provider === 'claude' && isMessagesSession(session) !== apiRail) {
+      // A Messages loop session this host no longer holds is as lost as a
+      // Claude Code transcript a login's home lacks: no session, so
+      // long-running mode briefs a fresh one ('lost') and any other task
+      // replays the conversation, rather than the adapter quietly replaying
+      // it while the meter believes the old session resumed.
+      if (session && !fork && profile.provider === 'claude' && (isMessagesSession(session) !== apiRail
+        || (apiRail && !messagesSessionExists(session)))) {
         session = undefined;
         messages = ownView;
         deliveredMessages = 0;
@@ -4824,6 +4830,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           deliveredMessages,
           fork,
           agent,
+          ...(longRunning ? { longRunning } : {}),
           systemPrompt: systemPrompt + diskPromptNotice + relayNote + skippedEnvNotice(skippedEnv) + (unreadyTools.length ? `\n\n${toolsUnavailableNotice(unreadyTools)}` : '') + (profile.mcpConnections?.some(id => id.startsWith('composio:')) ? '\nSelected app accounts (use list_connections and the connection tools; existing sharing permissions still apply): ' + profile.mcpConnections.filter(id => id.startsWith('composio:')).map(id => id.slice(9)).join(', ') : ''),
           role: args.role,
           maxTurns: profile.maxTurns,
@@ -5040,8 +5047,14 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         const withNotes = (prompt: string, text: string | undefined) => notesPin ? prompt.replace(NOTES_MARKER, text ?? notesPin.section(undefined)) : prompt;
         let pinnedText = notesPin ? await pinnedNotes(store, conversationTaskId, speaker, session) : undefined;
         if (longRunningPlan?.reason) {
+          // A retry of a turn whose fresh session never started (its first
+          // attempt failed after renewing) plans the renewal again: the old
+          // session's upkeep step and the conversation's marker happen once.
+          const renewalTurn = args.agentTurnId ?? legacyAgentTurnId;
+          const renewalKey = renewalTurn ? `session-renewal:${conversationTaskId}:${speaker}:${renewalTurn}` : undefined;
+          const renewedBefore = renewalKey ? !!(await store.kvGet(renewalKey).catch(() => undefined)) : false;
           // One short step for the old session to bring its Notes and the Status card up to date.
-          if (longRunningPlan.upkeep && session) {
+          if (longRunningPlan.upkeep && session && !renewedBefore) {
             const upkeep = await runRuntimeTurn({ version: KARMAX_RUNTIME_PROTOCOL, input: { ...turnInput,
               systemPrompt: withNotes(turnInput.systemPrompt, pinnedText ?? notesPin?.section(await notesPin.read())),
               messages: [{ id: `upkeep-${turnStartedAt}`, role: 'user', text: longRunningPlan.upkeep, ts: Date.now() }],
@@ -5062,16 +5075,19 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             ...(previousMeter?.contextTokens !== undefined ? { previousTokens: previousMeter.contextTokens } : {}) });
           pinnedText = notesPin?.section(await notesPin.read());
           // The conversation's marker where the new session began (one thread for people).
-          (await record(args.taskId, 'agent.activity', { id: 'session-renewed', kind: 'status', phase: 'completed',
-            title: SESSION_RENEWED_TITLES[longRunningPlan.reason],
-            detail: `Fresh session ${longRunningPlan.number}: it starts from the agent's Notes, the Status card, the last exchanges word for word and the new messages${
-              previousMeter?.contextTokens ? ` (the last session held about ${Math.round(previousMeter.contextTokens / 1000)}k tokens)` : ''}.`,
-            role: args.role, ...(sharedConversation ? { participant: speaker } : {}), attempt: activityAttempt, workflowRunId,
-            ...((args.agentTurnId ?? legacyAgentTurnId) ? { turnId: args.agentTurnId ?? legacyAgentTurnId } : {}) }));
-          (await record(args.taskId, 'session.renewed', { role: args.role, ...(sharedConversation ? { participant: speaker } : {}),
-            reason: longRunningPlan.reason, number: longRunningPlan.number, upkeep: !!longRunningPlan.upkeep,
-            ...(previousMeter?.contextTokens !== undefined ? { previousTokens: previousMeter.contextTokens } : {}),
-            briefingChars: turnInput.briefing.length, ...((args.agentTurnId ?? legacyAgentTurnId) ? { turnId: args.agentTurnId ?? legacyAgentTurnId } : {}) }));
+          if (!renewedBefore) {
+            if (renewalKey) await store.kvSet(renewalKey, String(turnStartedAt)).catch(() => undefined);
+            (await record(args.taskId, 'agent.activity', { id: 'session-renewed', kind: 'status', phase: 'completed',
+              title: SESSION_RENEWED_TITLES[longRunningPlan.reason],
+              detail: `Fresh session ${longRunningPlan.number}: it starts from the agent's Notes, the Status card, the last exchanges word for word and the new messages${
+                previousMeter?.contextTokens ? ` (the last session held about ${Math.round(previousMeter.contextTokens / 1000)}k tokens)` : ''}.`,
+              role: args.role, ...(sharedConversation ? { participant: speaker } : {}), attempt: activityAttempt, workflowRunId,
+              ...((args.agentTurnId ?? legacyAgentTurnId) ? { turnId: args.agentTurnId ?? legacyAgentTurnId } : {}) }));
+            (await record(args.taskId, 'session.renewed', { role: args.role, ...(sharedConversation ? { participant: speaker } : {}),
+              reason: longRunningPlan.reason, number: longRunningPlan.number, upkeep: !!longRunningPlan.upkeep,
+              ...(previousMeter?.contextTokens !== undefined ? { previousTokens: previousMeter.contextTokens } : {}),
+              briefingChars: turnInput.briefing.length, ...((args.agentTurnId ?? legacyAgentTurnId) ? { turnId: args.agentTurnId ?? legacyAgentTurnId } : {}) }));
+          }
         }
         if (notesPin) {
           pinnedText ??= notesPin.section(await notesPin.read());
