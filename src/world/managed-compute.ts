@@ -342,6 +342,33 @@ export async function topUpBalance(store: Store, organizationId: string, allowan
   return (await prepaidCredit(store, organizationId, allowanceMicros, now, close, false)).monthMicros;
 }
 
+/** Unused prepaid credit is a liability (owner, 2026-12-05): every
+ * organization's balance and when it expires, and what has expired
+ * (breakage), from the recorded ledger (GET /api/settings/prepaid-credit). */
+export async function prepaidCreditReport(store: Store, now = Date.now()): Promise<{
+  asOf: number;
+  totals: { liabilityMicros: number; neverExpiringMicros: number; expiringWithin90DaysMicros: number; expiredMicros: number; organizations: number };
+  organizations: Array<{ organizationId: string; name?: string; balanceMicros: number; nextExpiry?: { at: number; micros: number };
+    grants: PrepaidGrant[] }>;
+}> {
+  const organizations = [];
+  const totals = { liabilityMicros: 0, neverExpiringMicros: 0, expiringWithin90DaysMicros: 0, expiredMicros: 0, organizations: 0 };
+  for (const organizationId of await store.organizationsWithComputeTopUps()) {
+    const allowance = (await store.organizationEntitlements(organizationId)).computeCreditMicros ?? 0;
+    const ledger = await prepaidCredit(store, organizationId, allowance, now);
+    for (const grant of ledger.grants) {
+      totals.expiredMicros += grant.expiredMicros ?? 0;
+      if (grant.expiresAt === undefined) totals.neverExpiringMicros += grant.leftMicros;
+      else if (grant.expiresAt <= now + 90 * 24 * 60 * 60_000) totals.expiringWithin90DaysMicros += grant.leftMicros;
+    }
+    totals.liabilityMicros += ledger.balanceMicros;
+    if (ledger.balanceMicros > 0) totals.organizations++;
+    organizations.push({ organizationId, name: (await store.getOrganization(organizationId))?.name, balanceMicros: ledger.balanceMicros,
+      ...(ledger.nextExpiry ? { nextExpiry: ledger.nextExpiry } : {}), grants: ledger.grants });
+  }
+  return { asOf: now, totals, organizations: organizations.sort((a, b) => b.balanceMicros - a.balanceMicros) };
+}
+
 /** Hourly, for organizations with prepaid credit: record the running month's
  * credit, close the months that have settled and record expired credit. */
 export async function closeComputeMonths(store: Store, now = Date.now()): Promise<void> {

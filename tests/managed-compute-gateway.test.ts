@@ -67,6 +67,11 @@ describe('managed compute API', () => {
     expect(routeCapability('POST', '/api/settings/managed-compute/e2b/test')).toBe('settings:write');
     expect(routeCapability('POST', `/api/organizations/${organizationId}/subscription/gift-compute`)).toBe('subscription:gift');
     expect(routeCapability('POST', `/api/organizations/${organizationId}/subscription/compute-packs`)).toBe('payment:write');
+    for (const action of ['credit', 'credit-preview', 'credit-cancel', 'preview', 'pay'])
+      expect(routeCapability('POST', `/api/organizations/${organizationId}/subscription/${action}`)).toBe('payment:write');
+    expect(routeCapability('GET', `/api/organizations/${organizationId}/subscription/next-bill`)).toBe('organization:read');
+    expect(routeCapability('GET', '/api/settings/prepaid-credit')).toBe('settings:read');
+    expect(PLATFORM_API_CATALOG.installation.some((entry: string) => entry.startsWith('GET /api/settings/prepaid-credit '))).toBe(true);
     for (const prefix of ['GET /api/settings/managed-compute ', 'PUT|DELETE /api/settings/managed-compute/:provider ', 'POST /api/settings/managed-compute/:provider/test '])
       expect(PLATFORM_API_CATALOG.installation.some((entry: string) => entry.startsWith(prefix))).toBe(true);
   });
@@ -101,12 +106,26 @@ describe('managed compute API', () => {
     expect(entitlements).toMatchObject({ computeCreditMicros: 5_000_000, compute: { usedMicros: 2_000_000, providers: ['e2b'] },
       currentMonthlyPriceCents: 900 });
     const launch = await (await fetch(`${base}/api/launch`)).json();
-    expect(launch).toMatchObject({ managedCompute: ['e2b'], packs: { compute: { creditMicros: 10_000_000, monthlyPriceCents: 1_000 }, computePriceMultiplier: 2 } });
+    expect(launch).toMatchObject({ managedCompute: ['e2b'], packs: { compute: { creditMicros: 10_000_000, priceCents: 1_000, expiryMonths: 12 }, computePriceMultiplier: 2 } });
 
     expect((await call(tokenFor.operator!, 'PUT', '/api/settings/managed-compute/e2b', { enabled: false })).status).toBe(200);
     expect(await (await call(tokenFor.tenantOwner!, 'GET', `/api/organizations/${organizationId}/world-providers`)).json()).toEqual([]);
     expect(((await (await call(tokenFor.tenantOwner!, 'GET', `/api/organizations/${organizationId}/entitlements`)).json()) as { compute: unknown }).compute).toBeNull();
     expect((await call(tokenFor.operator!, 'DELETE', '/api/settings/managed-compute/e2b')).status).toBe(200);
+  });
+
+  it('reports unused prepaid credit, with its expiry, to installation operators only', async () => {
+    const settledAt = Date.now() - 1_000;
+    await store.createComputeTopUp({ id: 'topup_report', organizationId, creditMicros: 20_000_000, amountCents: 2_000, subscriptionId: 'sub_x',
+      requestedAt: settledAt, kind: 'manual', packs: 2 });
+    await store.updateComputeTopUp('topup_report', { state: 'paid', settledAt, expiresAt: settledAt + 365 * 86_400_000 });
+    expect((await call(tokenFor.tenantOwner!, 'GET', '/api/settings/prepaid-credit')).status).toBe(403);
+    const report = await (await call(tokenFor.reader!, 'GET', '/api/settings/prepaid-credit')).json();
+    expect(report.totals).toMatchObject({ organizations: 1, neverExpiringMicros: 0, expiredMicros: 0 });
+    expect(report.totals.liabilityMicros).toBeGreaterThan(0);
+    expect(report.organizations).toEqual([expect.objectContaining({ organizationId, name: 'Tenant',
+      nextExpiry: { at: settledAt + 365 * 86_400_000, micros: report.totals.liabilityMicros },
+      grants: [expect.objectContaining({ id: 'topup_report', kind: 'manual', packs: 2, creditMicros: 20_000_000, expiresAt: settledAt + 365 * 86_400_000 })] })]);
   });
 
   // An organization that moved to managed compute must be able to delete its own

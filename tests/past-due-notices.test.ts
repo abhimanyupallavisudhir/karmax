@@ -21,7 +21,6 @@ describe.each(storeBackends)('payment-failed notices ($name)', ({ open }) => {
     const store = await open({ hosted: true });
     cleanups.push(() => store.close());
     const organization = await store.createOrganization({ name: 'DharmaArtha Maxxer', ownerUserId: 'owner' });
-    await store.createUser?.({ id: 'owner', email: 'owner@example.test', name: 'Owner' } as any).catch(() => undefined);
     const items = [['pri_seat', 1], ['pri_storage', 2], ['pri_compute', 22]].map(([price, quantity]) => ({ price: { id: price, product_id: products[price as string] }, quantity }));
     const requests: string[] = [];
     const fetcher = vi.fn(async (url: any, init: any) => {

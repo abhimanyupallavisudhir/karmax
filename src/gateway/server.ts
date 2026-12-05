@@ -95,7 +95,7 @@ import { repositoryBranchDefaults } from '../platform/branch-defaults.js';
 import { projectRepositorySource, sameRepository } from '../world/repository-identity.js';
 import { QRY_AGENT_QUEUE, accountCoordinatorId, agentQueueId } from '../coordinators/names.js';
 import { COMPUTE_PRICE_MULTIPLIER, hostedMonthlyPriceCents } from '../domain/entitlements.js';
-import { computeCredit, computeMonth, prepaidCredit, startComputeTrial } from '../world/managed-compute.js';
+import { computeCredit, computeMonth, prepaidCredit, prepaidCreditReport, startComputeTrial } from '../world/managed-compute.js';
 import { MANAGED_COMPUTE } from '../world/connections.js';
 import { SIG as WORKFLOW_SIG } from '../workflows/names.js';
 import { findFreePortFrom } from '../util/ports.js';
@@ -3658,6 +3658,13 @@ export class Gateway {
         const identity = this.deps.identity as { userCreationTimes?: () => Promise<number[]> } | undefined;
         return this.json(res, 200, await siteAnalyticsReport(store, { from, to,
           ...(identity?.userCreationTimes ? { accountsCreated: () => identity.userCreationTimes!() } : {}) }));
+      }
+      // Prepaid credit as a liability (wiki features/managed-compute § Prepaid
+      // credit): each organization's unused credit packs and when they expire,
+      // and what expired unused. Installation operators (settings:read).
+      if (p === '/api/settings/prepaid-credit') {
+        if (method !== 'GET') return this.json(res, 405, { error: 'method not allowed' });
+        return this.json(res, 200, await prepaidCreditReport(store));
       }
       // Error reports (wiki features/error-reports): GET where they go and the
       // task that fixes them; PUT {projectId} sends them there and makes that
