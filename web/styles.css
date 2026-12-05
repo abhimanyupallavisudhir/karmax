@@ -4384,11 +4384,39 @@ a.avatar-decision-link:focus-visible { outline: 2px solid var(--accent); outline
 .notification-alert { display:flex; align-items:center; gap:12px; background:var(--surface); color:var(--ink); border:1px solid var(--line); border-left:4px solid #c62828; padding:12px; border-radius:8px; box-shadow:0 8px 28px #0003; }
 .notification-open { flex:1; min-width:0; display:grid; gap:6px; text-align:left; border:0; background:transparent; color:inherit; cursor:pointer; overflow-wrap:anywhere; }
 
-/* Review documents use the same Markdown typography as conversation messages. */
+/* The file viewer (showArtifactViewer): one header row of × · name · ‹ › · tools.
+   A desktop card shows every tool in the row, × last; a phone is a full-screen
+   sheet with × first and the tools folded into ⋯ (.artifact-reader-more).
+   Review documents use the same Markdown typography as conversation messages. */
 .artifact-reader { width: min(900px, calc(100vw - 32px)); max-height: calc(100dvh - 32px); padding: 0; color: var(--ink); }
 .artifact-reader::backdrop { background: rgba(0, 0, 0, .45); }
-.artifact-reader-header { display: flex; align-items: center; gap: 10px; padding: 16px 20px; border-bottom: 1px solid var(--line); }
-.artifact-reader-header h2 { flex: 1; min-width: 0; margin: 0; font-size: 16px; overflow-wrap: anywhere; }
+.artifact-reader-header { position: relative; display: flex; align-items: center; gap: 2px; min-height: 52px; padding: 8px 10px 8px 20px; border-bottom: 1px solid var(--line); }
+.artifact-reader-header .icon-btn { flex: none; }
+.artifact-reader-heading { order: 1; flex: 1; min-width: 0; display: flex; align-items: baseline; gap: 10px; margin-right: 8px; }
+.artifact-reader-heading h2 { min-width: 0; margin: 0; font-size: 15px; font-weight: 600; line-height: 1.35; }
+.artifact-reader-name { display: flex; max-width: 100%; padding: 0; border: 0; background: none; color: inherit; font: inherit; text-align: left; cursor: default; }
+.artifact-reader-name:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 3px; }
+.artifact-reader-name .mid-start { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.artifact-reader-name .mid-end { flex: none; white-space: pre; }
+/* Tapped: the whole name, wrapped. */
+.artifact-reader-heading h2.whole .artifact-reader-name { display: block; overflow-wrap: anywhere; }
+.artifact-reader-heading h2.whole :is(.mid-start, .mid-end) { white-space: normal; }
+.artifact-reader-count { flex: none; color: var(--ink-3); font-size: var(--fs-12); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.artifact-reader-tools { display: contents; }
+.artifact-reader-tools > * { order: 2; flex: none; }
+.artifact-reader-steps { order: 3; display: inline-flex; align-items: center; flex: none; }
+.artifact-reader-close { order: 4; }
+.artifact-reader-more { display: none; }
+/* A tool: quiet until hovered, like the toolbar's (.btn.tool); icon-only ones say themselves in a tooltip. */
+.artifact-tool { display: inline-flex; align-items: center; justify-content: center; gap: 6px; height: 34px; min-width: 34px; padding: 0 9px; border-radius: 8px; color: var(--ink-2); font-size: var(--fs-13); font-weight: 500; white-space: nowrap; text-decoration: none; }
+.artifact-tool:hover { background: var(--surface-2); color: var(--ink); }
+.artifact-tool:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.artifact-tool[hidden] { display: none; }
+.artifact-tool svg { flex: none; }
+.artifact-tool-detail { display: none; }
+.artifact-tool.icon-only { padding: 0; }
+.artifact-tool.icon-only .artifact-tool-label, .artifact-reader-tools .tex-toggle .artifact-tool-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.artifact-reader-tools .tex-toggle { min-height: 34px; margin: 0 2px; }
 .artifact-reader-content { padding: 20px; max-height: calc(100dvh - 150px); overflow: auto; }
 .artifact-reader-content > pre { margin: 0; font-family: var(--font-mono); font-size: var(--fs-13); line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }
 /* Media fills the viewer without scrolling: a video or image is shown whole. */
@@ -4403,12 +4431,49 @@ a.avatar-decision-link:focus-visible { outline: 2px solid var(--accent); outline
 .artifact-pdf .artifact-reader-content, .artifact-page .artifact-reader-content { padding: 0; overflow: hidden; }
 .artifact-reader-content > iframe { display: block; width: 100%; height: calc(100dvh - 120px); border: 0; background: #fff; }
 .artifact-reader-content > .artifact-error { margin: 0; padding: 20px; color: var(--ink); }
-.artifact-reader-tools:empty { display: none; }
-.artifact-reader-tools { display: contents; }
-.artifact-reader-steps { display: inline-flex; align-items: center; gap: 4px; }
-.artifact-reader-steps .btn.icon { width: 30px; padding: 4px 0; font-size: 17px; line-height: 1; }
-.artifact-reader-count { min-width: 44px; text-align: center; font-size: var(--fs-12); color: var(--ink-3); font-variant-numeric: tabular-nums; }
+/* A PDF where the browser shows none in a page: handed to the device's own viewer. */
+.artifact-reader-content > .artifact-handoff { display: grid; justify-items: center; align-content: center; gap: 14px; min-height: 260px; padding: 32px 20px; text-align: center; }
+.artifact-handoff-mark { display: grid; place-items: center; width: 64px; height: 80px; border: 1px solid var(--line-strong); border-radius: 8px; color: var(--ink-3); font-size: var(--fs-13); font-weight: 700; letter-spacing: .04em; }
+.artifact-handoff-name { max-width: 100%; color: var(--ink); font-weight: 600; overflow-wrap: anywhere; }
 .artifact-gallery { width: min(1100px, calc(100vw - 32px)); }
+
+/* A phone: the whole screen, a 48 px header inside the safe area, 44 px targets. */
+@media (max-width: 640px) {
+  .artifact-reader, .artifact-reader:is(.artifact-image, .artifact-video, .artifact-pdf, .artifact-page, .artifact-gallery) {
+    inset: 0; width: 100%; min-width: 0; max-width: none; height: 100dvh; max-height: none; margin: 0; border: 0; border-radius: 0; box-shadow: none; }
+  .artifact-reader[open] { display: flex; flex-direction: column; }
+  .artifact-reader-header { flex: none; gap: 0; min-height: calc(48px + env(safe-area-inset-top, 0px));
+    padding: env(safe-area-inset-top, 0px) max(2px, env(safe-area-inset-right, 0px)) 0 max(2px, env(safe-area-inset-left, 0px)); }
+  .artifact-reader-header .icon-btn { width: 44px; height: 44px; border-radius: 22px; }
+  .artifact-reader-close { order: 0; }
+  .artifact-reader-heading { flex-direction: column; align-items: stretch; gap: 0; margin: 0; padding: 4px 6px; }
+  .artifact-reader-heading h2 { font-size: var(--fs-14); }
+  .artifact-reader-heading h2:not(.whole) { line-height: 20px; }
+  .artifact-reader-count { font-size: var(--fs-10); line-height: 14px; }
+  .artifact-reader-steps { order: 2; }
+  .artifact-reader-more { order: 3; display: grid; }
+  .artifact-reader-more[hidden] { display: none; }
+  .artifact-reader-more[aria-expanded="true"] { background: var(--surface-2); color: var(--ink); }
+  /* ⋯ opens the tools as a menu under the header's right end. */
+  .artifact-reader-tools { display: none; }
+  .artifact-reader.menu-open .artifact-reader-tools { position: absolute; z-index: 2; top: calc(100% + 4px); right: max(8px, env(safe-area-inset-right, 0px));
+    display: flex; flex-direction: column; min-width: 220px; max-width: min(320px, calc(100vw - 16px)); padding: 6px; border: 1px solid var(--line-strong); border-radius: 12px;
+    background: var(--surface); box-shadow: 0 12px 32px rgb(0 0 0 / .28); }
+  .artifact-reader-tools > :is(.artifact-tool, .tex-toggle) { justify-content: flex-start; gap: 12px; width: 100%; height: 44px; min-height: 44px; margin: 0; padding: 0 12px; border: 0; border-radius: 8px; color: var(--ink); font-size: var(--fs-14); font-weight: 500; }
+  .artifact-reader-tools > :is(.artifact-tool, .tex-toggle) .artifact-tool-label { position: static; width: auto; height: auto; overflow: visible; clip-path: none; }
+  .artifact-reader-tools > .artifact-tool[hidden] { display: none; }
+  .artifact-reader-tools .artifact-tool-detail { display: block; min-width: 0; margin-left: -4px; overflow: hidden; text-overflow: ellipsis; color: var(--ink-3); }
+  .artifact-reader-tools > :is(.artifact-tool, .tex-toggle) > :is(svg, .tex-mark) { flex: none; width: 20px; display: inline-flex; justify-content: center; white-space: nowrap; }
+  .artifact-reader-tools > .tex-toggle[aria-pressed="true"]::after { content: "✓"; margin-left: auto; color: var(--accent); }
+  .artifact-reader-tools > .tex-toggle[aria-pressed="true"] { background: none; color: var(--ink); }
+  .artifact-reader-tools > .artifact-tool:active, .artifact-reader-tools > .tex-toggle:active { background: var(--surface-2); }
+  /* The content takes the rest of the height. */
+  .artifact-reader-content { position: relative; flex: 1; min-height: 0; max-height: none;
+    padding: 16px max(16px, env(safe-area-inset-right, 0px)) calc(24px + env(safe-area-inset-bottom, 0px)) max(16px, env(safe-area-inset-left, 0px)); overscroll-behavior: contain; }
+  .artifact-reader:is(.artifact-image, .artifact-video, .artifact-pdf, .artifact-page) .artifact-reader-content { display: block; padding: 0 0 env(safe-area-inset-bottom, 0px); }
+  .artifact-reader-content > :is(img, video) { position: absolute; inset: 0; margin: auto; max-width: 100%; max-height: 100%; }
+  .artifact-reader-content > iframe { height: 100%; }
+}
 
 .authz-editor .authz-description { margin: 0; line-height: 1.45; }
 .authz-warning { display: flex; align-items: center; gap: 6px; margin: 6px 0 0; padding: 6px 10px; border-radius: 8px;

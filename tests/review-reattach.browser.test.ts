@@ -110,7 +110,8 @@ describe('a file attached again', () => {
   /** The PDF the viewer frames, as this browser reads it (its HTTP cache included), and its URL. */
   const openPaper = async () => {
     await page.getByRole('button', { name: PAPER.label }).click();
-    const url = (await viewer().locator('iframe').getAttribute('src'))!;
+    // Framed, or handed to the device's own viewer where the browser shows no PDF in a page.
+    const url = await viewer().locator('.artifact-reader-content').locator('iframe, a').first().evaluate((el: any) => el.src || el.href);
     const text = await page.evaluate(async (src) => (await fetch(src)).text(), url);
     await closeViewer();
     return { url, text };
