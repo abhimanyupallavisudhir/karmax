@@ -351,6 +351,42 @@ describe('Computer defaults', () => {
     expect(signals).toHaveLength(0);
   });
 
+  // pramana#231: Parameters → Disk → Save on a parked VM world left the growth
+  // to the sweep, so a Retry pressed right after woke the full disk. The disk
+  // grows at Save now; and a task stopped Out of disk hears when tavya fixed
+  // its disk, which resumes it — no other task is woken for it.
+  it('grows a parked VM world\'s disk at Save, and resumes only a task stopped Out of disk when tavya fixes its disk', async () => {
+    const resized: unknown[] = [];
+    worlds.register({ kind: 'hetzner', parkable: true, async create() { throw new Error('unused'); }, async open() { throw new Error('unused'); },
+      async resize(_handle: unknown, to: { diskGb?: number }) {
+        resized.push(to); return { disk: 'grown', restart: false, machine: { cpu: 2, memoryMb: 2048, diskGb: to.diskGb! } };
+      } } as any);
+    ceilings.hetzner = { cpu: 16, memoryMb: 65_536, diskGb: 1024 };
+    const project = await store.createProject('Parked VM save', { worldProvider: 'hetzner', resources: { cpu: 2, memoryMb: 2048 } });
+    const task = await store.createTask({ projectId: project.id, title: 'Full', workflow: 'software-dev',
+      workflowVersion: '1.27.0', params: { prompt: 'x', computer: { diskGb: 1024 } } as any });
+    const handle = { version: 2, kind: 'hetzner', provider: 'hetzner', id: task.id, generation: 1, root: '/home/user/karmax', workspaceRoot: '/home/user/karmax',
+      branch: `tavya/${task.id}`, base: 'main', meta: { projectId: project.id, computer: { cpu: 2, memoryMb: 2048, diskGb: 217 } } } as any;
+    await store.registerWorld(handle, project.id);
+    await store.setWorldState(handle, 'parked');
+    await store.saveView(task.id, { taskId: task.id, workflow: 'software-dev', stage: 'do', status: 'blocked', outOfDisk: true,
+      error: "Out of disk: this task's computer filled its 213 GB disk, so its agent stopped.",
+      waitingFor: { kind: 'human', reason: 'error' }, actions: [], editableParams: [] } as any);
+    const editor = (await tokens.mintPrincipal('user:editor', ['task:edit', 'task:read'], project.id)).token;
+    await api.updateParams(editor, task.id, { computer: { diskGb: 250 } });
+    expect(resized).toEqual([{ cpu: 2, memoryMb: 2048, diskGb: 250 }]);
+    expect((await store.currentWorld(task.id))!.meta).toMatchObject({ computer: { diskGb: 250 }, machine: { diskGb: 250 } });
+
+    signals.length = 0;
+    expect(await api.resumeOutOfDisk(task.id, '[tavya bigger disk] The disk is now 250 GB, grown in place')).toBe(true);
+    expect(signals.map((signal) => (signal as [string, { text: string }])[1].text)).toEqual(['[tavya bigger disk] The disk is now 250 GB, grown in place']);
+    signals.length = 0;
+    await store.saveView(task.id, { taskId: task.id, workflow: 'software-dev', stage: 'review', status: 'waiting',
+      waitingFor: { kind: 'confirm' }, actions: [], editableParams: [] } as any);
+    expect(await api.resumeOutOfDisk(task.id, 'x')).toBe(false);
+    expect(signals).toHaveLength(0);
+  });
+
   // compute-disk items 3 and 5: the task shows its disk, and a full one is a
   // state with a one-click fix up to the account's ceiling.
   it('shows the computer\'s usage, and Bigger disk grows a full one to the account\'s ceiling', async () => {

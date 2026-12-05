@@ -42,6 +42,7 @@ function extractConst(name) {
     extractFn('accountWaitReason'),
     extractFn('waitDeadline'),
     extractFn('conversationPresence'),
+    extractFn('startingText'),
     // Stubbed: the real one walks the transcript list, which isn't what's under
     // test here — we only need it to agree that "do" is the live role.
     'function liveRoleFor() { return "do"; }',
@@ -72,6 +73,15 @@ function extractConst(name) {
   const detailed = ctx.conversationPresence(
     { waitingFor: { kind: 'human', detail: 'your approval' }, status: 'active', roles: ['do'] }, { role: 'do' });
   assert.strictEqual(detailed.label, 'Needs input');
+  // pramana#231: a Retry restoring 207 GB of data read "Starting agent" for 18
+  // minutes; the restore is what it waits on, and it says so.
+  const restoring = { waitingFor: { kind: 'agentSlot', summary: 'Restoring its computer', detail: 'A new machine…' },
+    agentTurn: { role: 'do', state: 'waiting-slot' }, status: 'waiting', stage: 'do', roles: ['do'] };
+  assert.strictEqual(ctx.conversationPresence(restoring, { role: 'do' }).label, 'Restoring its computer');
+  assert.strictEqual(ctx.conversationPresence({ ...restoring, participants: [{ key: 'do', label: 'Do agent', state: 'running' }] },
+    { role: 'do', shared: true }).label, 'Restoring its computer');
+  assert.strictEqual(ctx.conversationPresence({ ...restoring, waitingFor: { kind: 'agentSlot', detail: 'Starting agent' },
+    participants: [{ key: 'do', label: 'Do agent', state: 'running' }] }, { role: 'do', shared: true }).label, 'Starting agent');
   console.log('ok  waiting labels are human-readable in the check-in pane');
 }
 

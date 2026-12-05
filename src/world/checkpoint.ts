@@ -30,6 +30,8 @@ import { transferResourceChunk } from './resource-transfer.js';
 import { isPullRequestView, proposalCheckouts } from './pr-view.js';
 import { reachesTavya } from './tavya-reach.js';
 import { setupDataNeed } from './data-disk.js';
+import { settleDiskSetting, settledDiskLine } from './disk-settle.js';
+import { RESTORE_ENDED_EVENT, RESTORING_EVENT, clearRestoring, markRestoring } from './restoring.js';
 import { fitAutoFill, sizedTaskConfig } from './auto-size.js';
 import { isPlatformPath, PLATFORM_DIR } from '../domain/changed-files.js';
 
@@ -291,6 +293,34 @@ export class WorldCheckpointService {
    * and the agent and the task's events say why.
    */
   async restoreWhereTaskRuns(checkpointId: string, handle: WorldHandle): Promise<WorldHandle> {
+    // People see the restore, not "Starting agent" (restoring.ts).
+    const checkpoint = await this.store.getWorldCheckpoint(checkpointId).catch(() => undefined);
+    const data = checkpoint ? await setupDataNeed(this.store, checkpoint.projectId, checkpointRevisions(checkpoint)).catch(() => undefined) : undefined;
+    const current = ((await this.store.currentWorld(handle.id).catch(() => undefined)) ?? handle) as WorldHandleRef;
+    await markRestoring(this.store, handle.id, current.generation ?? 1, data?.bytes).catch(() => undefined);
+    const told = (type: string, payload: Record<string, unknown> = {}) =>
+      this.store.appendEvent({ taskId: handle.id, type, ts: Date.now(), payload }).then(() => undefined, () => undefined);
+    await told(RESTORING_EVENT, { checkpointId, ...(data ? { dataBytes: data.bytes } : {}) });
+    try {
+      try { return await this.restoreWhereTaskRunsAt(checkpointId, handle); }
+      catch (error) {
+        // A disk no computer gives (pramana#231: 1024 GB, set by Bigger disk
+        // before tavya sized it by need) comes down to what the task needs,
+        // once, and the restore tries again at that size (disk-settle.ts).
+        if (!diskSizeMayBeWhy(error)) throw error;
+        const refused = error instanceof Error ? error.message : String(error);
+        const settled = await settleDiskSetting(this.store, handle.id, refused).catch(() => undefined);
+        if (!settled) throw error;
+        await this.addNotice(handle.id, `${settledDiskLine(settled, refused)}.`);
+        return await this.restoreWhereTaskRunsAt(checkpointId, handle);
+      }
+    } finally {
+      await clearRestoring(this.store, handle.id).catch(() => undefined);
+      await told(RESTORE_ENDED_EVENT);
+    }
+  }
+
+  private async restoreWhereTaskRunsAt(checkpointId: string, handle: WorldHandle): Promise<WorldHandle> {
     const target = await taskProvider(this.store, handle.id);
     if (!target && this.router) {
       const routed = await this.restoreRouted(checkpointId, handle);
@@ -873,4 +903,17 @@ async function checkoutPinnedHead(world: World, root: string, branch: string, he
   const here = await world.exec('git', ['checkout', '-B', branch], { cwd: root });
   if (here.code !== 0) throw new Error(`checkpoint commit ${headSha} is unavailable and ${branch} cannot be recreated: ${here.stderr}`);
   return 'its base';
+}
+
+/** A refusal a smaller disk could end: an account with no room for it, none
+ * within the task's price limit, or none whose disks are that big. Not an
+ * outage, spent credit or a full concurrency budget. */
+function diskSizeMayBeWhy(error: unknown): boolean {
+  for (let cause = error, depth = 0; cause && depth < 8; cause = (cause as { cause?: unknown }).cause, depth++) {
+    const name = (cause as { name?: string }).name;
+    if (name === 'ProviderCapacityFull' || name === 'ComputeAboveCeiling' || name === 'ComputerUnfit') return true;
+    if (name === 'ManagedComputeBusy' || name === 'ComputeCreditExhausted' || name === 'MachineQueued') return false;
+    if (String((cause as { message?: string }).message ?? '').startsWith('No computer this organization can use fits this task')) return true;
+  }
+  return false;
 }

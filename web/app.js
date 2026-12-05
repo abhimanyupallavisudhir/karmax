@@ -6824,7 +6824,9 @@ function connectWs() {
       } else if (ev.type === 'session.started' || ev.type === 'review.updated' || ev.type.startsWith('connection.') || ev.type.endsWith('.approval-dismissed')
         // A draft sub-task saved, queued or started: only the server's summaries know it.
         || ev.type === 'subtask.created' || ev.type === 'subtask.queued' || ev.type === 'subtask.started'
-        || ev.type === 'conversation.pending' || ev.type === 'world.machine-wait') {
+        || ev.type === 'conversation.pending' || ev.type === 'world.machine-wait'
+        // Its world started or stopped coming back from its checkpoint, or tavya settled its disk (src/world/restoring.ts).
+        || ev.type === 'world.restoring' || ev.type === 'world.restore-ended' || ev.type === 'world.disk-settled') {
         // Mid-turn metadata changes must not clear output or patch lifecycle state.
         refreshTaskSoon(ev.type);
       } else if (ev.type !== 'agent.output') scheduleTaskPageRender(); // sub-task fan-out, pushes, PR/world events: sections derived from S.taskEvents
@@ -17645,7 +17647,7 @@ function wireExplainMessages(v) {
 function conversationPresence(v, t) {
   if (t.shared) {
     const running = v.participants.find((p) => p.state === 'running');
-    if (running) return { label: v.agentTurn?.state === 'running' || running.key !== 'do' ? `${running.label} working` : 'Starting agent', tone: 'working' };
+    if (running) return { label: v.agentTurn?.state === 'running' || running.key !== 'do' ? `${running.label} working` : startingText(v), tone: 'working' };
     const waiting = stoppableAgent(v);
     if (waiting) return { label: `${waiting.label} · ${v.waitingFor ? waitingText(v.waitingFor) : 'waiting'}`, tone: 'waiting' };
   }
@@ -18318,7 +18320,16 @@ function accountWaitReason(w) {
 // Short status used by the task-page wait card and conversation presence. The
 // workflow's detailed diagnostic remains in durable state/history; copying it
 // into a status label made normal polling look like a stream of new problems.
+// Before its agent runs: what it waits on, when that is said (its computer
+// being restored from its checkpoint, src/world/restoring.ts).
+function startingText(v) {
+  const w = v.waitingFor;
+  return w?.kind === 'agentSlot' && typeof w.summary === 'string' && w.summary.trim() ? waitingText(w) : 'Starting agent';
+}
+
 function waitingText(w) {
+  // A turn whose computer is being restored says so, not "Waiting for agent".
+  if (w?.kind === 'agentSlot' && typeof w.summary === 'string' && w.summary.trim()) return w.summary.trim().slice(0, 72);
   if (w?.kind === 'human' && typeof w.summary === 'string') {
     const summary = w.summary.replace(/\s+/g, ' ').trim();
     if (summary) return summary.slice(0, 72);
