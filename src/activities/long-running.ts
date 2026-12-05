@@ -3,7 +3,7 @@ import { readWikiPage, wikiRoot, pageRevision } from '../wiki/wiki.js';
 import type { Message } from '../domain/types.js';
 import { sortTodos, todoClosed, type TodoRow } from '../domain/todos.js';
 import {
-  WRITE_NOTES_NOW, briefingText, longRunningOn, longRunningSwitchedText, meterText, notesPath, pageBodyOf, rolloverReason, upkeepText,
+  WRITE_NOTES_NOW, briefingText, longRunningOn, longRunningSwitchedText, meterText, notesPath, notesSizeText, pageBodyOf, rolloverReason, upkeepText,
   type RenewalReason, type SessionMeter,
 } from '../domain/long-running.js';
 import type { AdapterTurn, SessionContext } from '../agent/types.js';
@@ -106,6 +106,8 @@ export interface LongRunningPlan {
   number: number;
   /** The context meter, for the newest message this turn reads. */
   meter?: string;
+  /** On a resumed turn: the Notes have grown past half their cap, and what to drop. */
+  notes?: string;
 }
 
 export interface PlanArgs {
@@ -119,6 +121,8 @@ export interface PlanArgs {
   now: number;
   /** The task's Notes are empty (none written yet). */
   notesEmpty: boolean;
+  /** Their length now, in characters. */
+  notesChars?: number;
 }
 
 /**
@@ -137,7 +141,9 @@ export async function planLongRunningTurn(store: Store, args: PlanArgs): Promise
   const meterNote = meterText(args.session && meter?.session === args.session ? meter.contextTokens : undefined, cost);
   const answered = lastAgentIndex(args.messages);
   // A session it resumes as it is.
-  if (args.session && !reason) return { boundary: args.deliveredMessages ?? 0, number: meter?.number ?? 1, ...(meterNote ? { meter: meterNote } : {}) };
+  const notesNote = notesSizeText(args.notesChars);
+  if (args.session && !reason) return { boundary: args.deliveredMessages ?? 0, number: meter?.number ?? 1, ...(meterNote ? { meter: meterNote } : {}),
+    ...(notesNote ? { notes: notesNote } : {}) };
   // No session and nothing the agent ever said: an ordinary first turn.
   if (!args.session && answered < 0) return undefined;
   const boundary = args.session ? Math.min(args.deliveredMessages ?? 0, args.messages.length)
@@ -171,13 +177,15 @@ export function sessionModeNote(args: { session?: string; pinned: boolean; meter
 
 /** The briefing, read after the upkeep step so it holds what that wrote (its
  *  Notes are in the system prompt's inlined wiki pages, pinned for the session). */
-export async function briefingFor(store: Store, args: { taskId: string; messages: Message[]; plan: LongRunningPlan; previousTokens?: number }): Promise<string> {
+export async function briefingFor(store: Store, args: { taskId: string; messages: Message[]; plan: LongRunningPlan; previousTokens?: number;
+  notesChars?: number }): Promise<string> {
   const rows = await store.todoRows(args.taskId);
   // Nothing left for the agent to hear about the Notes: the fresh session has them.
   await store.kvDelete(notesNoticeKey(args.taskId)).catch(() => undefined);
   return briefingText({ status: statusText(rows), messages: args.messages, boundary: args.plan.boundary,
     number: args.plan.number, reason: args.plan.reason ?? 'switched',
-    ...(args.previousTokens !== undefined ? { previousTokens: args.previousTokens } : {}) });
+    ...(args.previousTokens !== undefined ? { previousTokens: args.previousTokens } : {}),
+    ...(args.notesChars !== undefined ? { notesChars: args.notesChars } : {}) });
 }
 
 const lastAgentIndex = (messages: readonly Message[]) => {

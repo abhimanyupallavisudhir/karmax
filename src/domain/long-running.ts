@@ -13,6 +13,20 @@ import { BRAND } from './brand.js';
 
 /** The largest Notes may be: they are in every fresh session's context. */
 export const NOTES_MAX_CHARS = 64_000;
+/** Past this the agent is told, on every turn, how large its Notes are and
+ *  what to drop: half the cap, well before the refusal at the cap (mid-turn,
+ *  the worst moment to restructure). Notes only grow otherwise: ceo #2's went
+ *  from 33.5k to 42.5k characters in a day, two thirds of its open threads
+ *  finished, while the upkeep step (skipped when a turn wrote the Notes) never ran. */
+export const NOTES_PRUNE_CHARS = NOTES_MAX_CHARS / 2;
+
+/** The one line that asks a long-running agent to prune its Notes: on every
+ *  resumed turn and in a fresh session's briefing, once they pass
+ *  NOTES_PRUNE_CHARS. Paid on every turn: keep it short. */
+export function notesSizeText(chars: number | undefined): string {
+  if (chars === undefined || chars < NOTES_PRUNE_CHARS) return '';
+  return `Your Notes are ${Math.floor(chars / 1000)}k of ${NOTES_MAX_CHARS / 1000}k characters: drop finished threads and their detail (search_history finds them).`;
+}
 
 /**
  * A task's Notes are an ordinary page of its project's wiki, written straight
@@ -168,6 +182,8 @@ export interface BriefingInput {
   reason: RenewalReason;
   /** The old session's size, when known. */
   previousTokens?: number;
+  /** The Notes' length now (the fresh session's are pinned as they stand). */
+  notesChars?: number;
 }
 
 /** The conversation's marker where a fresh session began. */
@@ -200,7 +216,8 @@ export function briefingText(input: BriefingInput): string {
   return [
     `(${BRAND}: this is fresh session ${input.number} of this long-running task — ${REASONS[input.reason]}. `
       + 'Your earlier sessions are not in your context; your Notes (in your instructions) and what follows are your memory of them. '
-      + 'search_history and read_history find anything older: every message, your steps and tool output.)',
+      + 'search_history and read_history find anything older: every message, your steps and tool output.'
+      + `${notesSizeText(input.notesChars) ? ` ${notesSizeText(input.notesChars)}` : ''})`,
     `## The task's Status card\n${input.status?.trim() || '(empty)'}`,
     recent.length ? `## The last exchanges, word for word\n${quoted}` : '',
     '## New since your last turn\nThe messages below this one: answer what is asked there.',

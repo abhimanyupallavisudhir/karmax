@@ -4276,7 +4276,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       // its session began: editing them never invalidates a running session's
       // prompt cache. The marker is filled in just before the provider call.
       const notesPin = longRunning ? await notesPinFor(store, deps.contentDir ?? paths().content, args.taskId, args.task.projectId).catch(() => undefined) : undefined;
-      const notesEmpty = !!notesPin && !(await notesPin.read().catch(() => undefined))?.body;
+      const notesNow = notesPin ? await notesPin.read().catch(() => undefined) : undefined;
+      const notesEmpty = !!notesPin && !notesNow?.body;
       // A fork's first turn holds its source's whole conversation, whatever
       // carried it (a native fork, a converted history, the replayed text), and
       // is never renewed below: a briefing would keep only its last exchanges.
@@ -4284,7 +4285,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       const longRunningPlan = longRunning && !resumedActivityAttempt && !stoppedResumed && !fork && !forkNotice
         ? await planLongRunningTurn(store, { taskId: conversationTaskId, speaker, params: turnParams,
           messages, ...(session ? { session } : {}), ...(deliveredMessages !== undefined ? { deliveredMessages } : {}), now: turnStartedAt,
-          notesEmpty })
+          notesEmpty, ...(notesNow ? { notesChars: notesNow.body.length } : {}) })
           .catch((error) => { console.warn(`[karmax] ${args.taskId}: long-running plan failed, resuming as before:`, error instanceof Error ? error.message : error); return undefined; })
         : undefined;
       let projectInstructions: string | undefined;
@@ -4521,6 +4522,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       if (args.role === 'do' && !resumedActivityAttempt && messages.length > (deliveredMessages ?? 0)) {
         const notes: string[] = [];
         if (longRunningPlan?.meter && !longRunningPlan.reason && !deps.adapters.get(profile.provider)?.ownContextMeter) notes.push(longRunningPlan.meter);
+        // Notes past half their cap: what to drop (a harness's own meter never says).
+        if (longRunningPlan?.notes && !longRunningPlan.reason) notes.push(longRunningPlan.notes);
         // Long-running, in a session that began without it (switched on since,
         // or forked): how the mode works, once — a Codex thread keeps the
         // instructions it started with — unless the agent switched it on in
@@ -5166,9 +5169,12 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           turnInput.session = undefined;
           turnInput.fork = false;
           turnInput.deliveredMessages = longRunningPlan.boundary;
+          // The Notes as the upkeep step left them: pinned, and their size in the briefing.
+          const notesFresh = notesPin ? await notesPin.read() : undefined;
           turnInput.briefing = await briefingFor(store, { taskId: conversationTaskId, messages: turnInput.messages, plan: longRunningPlan,
-            ...(previousMeter?.contextTokens !== undefined ? { previousTokens: previousMeter.contextTokens } : {}) });
-          pinnedText = notesPin?.section(await notesPin.read());
+            ...(previousMeter?.contextTokens !== undefined ? { previousTokens: previousMeter.contextTokens } : {}),
+            ...(notesFresh ? { notesChars: notesFresh.body.length } : {}) });
+          pinnedText = notesPin?.section(notesFresh);
           // The conversation's marker where the new session began (one thread for people).
           if (!renewedBefore) {
             if (renewalKey) await store.kvSet(renewalKey, String(turnStartedAt)).catch(() => undefined);
