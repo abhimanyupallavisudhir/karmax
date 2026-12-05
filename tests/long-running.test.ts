@@ -4,7 +4,7 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   IDLE_ROLL_CONTEXT_TOKENS, LONG_RUNNING_GUIDE, PROMPT_CACHE_TTL_MS, WRITE_NOTES_NOW, longRunningSwitchedText, ROLL_CONTEXT_TOKENS, ROLL_TURNS, briefingText, clipped, fromPerson, longRunningOn,
-  meterText, notesPageContent, pageBodyOf, recentExchanges, rolloverReason, SESSION_RENEWED_TITLES, upkeepText, type SessionMeter,
+  meterText, NOTES_PRUNE_CHARS, notesSizeText, notesPageContent, pageBodyOf, recentExchanges, rolloverReason, SESSION_RENEWED_TITLES, upkeepText, type SessionMeter,
 } from '../src/domain/long-running.js';
 import { addUsage, planLongRunningTurn, recordMeter, statusText, readMeter, notesWrittenKey, sessionModeNote } from '../src/activities/long-running.js';
 import { briefed, messagesToDeliver } from '../src/agent/history.js';
@@ -111,6 +111,20 @@ describe('what a fresh session is handed', () => {
     expect(meterText(85_400, 12.345)).toBe('Context: this session holds about 85k tokens (a fresh session starts past 120k); this task has used about $12 of model tokens so far.');
     expect(meterText(undefined, undefined)).toBe('');
   });
+  it('says when the Notes have grown past half their cap, and what to drop', () => {
+    // ceo #2 (#1231): 33.5k → 42.5k characters in a day, two thirds of its
+    // open threads finished, and never asked to prune.
+    expect(NOTES_PRUNE_CHARS).toBe(32_000);
+    expect(notesSizeText(42_500)).toBe('Your Notes are 42k of 64k characters: drop finished threads and their detail (search_history finds them).');
+    expect(notesSizeText(NOTES_PRUNE_CHARS)).toMatch(/^Your Notes are 32k of 64k/);
+    expect(notesSizeText(NOTES_PRUNE_CHARS - 1)).toBe('');
+    expect(notesSizeText(undefined)).toBe('');
+    // A fresh session hears it in its briefing's first paragraph.
+    const brief = (notesChars?: number) => briefingText({ messages: [], boundary: 0, number: 2, reason: 'size', ...(notesChars !== undefined ? { notesChars } : {}) });
+    expect(brief(42_500).split('\n')[0]).toMatch(/tool output\. Your Notes are 42k of 64k characters: drop finished threads and their detail \(search_history finds them\)\.\)$/);
+    expect(brief(10_000)).not.toContain('Your Notes are');
+    expect(brief()).not.toContain('Your Notes are');
+  });
 });
 
 describe('the session size harnesses report', () => {
@@ -146,6 +160,12 @@ describe('the turn\'s plan and meter', () => {
       deliveredMessages: 2, now: Date.now(), notesEmpty: false });
     expect(plan).toEqual({ boundary: 2, number: 1, meter: expect.stringMatching(/^Context: this session holds about 50k tokens/) });
     expect(await planLongRunningTurn(s, { taskId: 't', speaker: 'do', params: {}, messages: conversation, session: 's1', now: Date.now(), notesEmpty: false })).toBeUndefined();
+    // Notes past half their cap: a line of its own (also for a harness that shows its own context meter).
+    const large = await planLongRunningTurn(s, { taskId: 't', speaker: 'do', params: { longRunning: true }, messages: conversation, session: 's1',
+      deliveredMessages: 2, now: Date.now(), notesEmpty: false, notesChars: 42_500 });
+    expect(large?.notes).toBe(notesSizeText(42_500));
+    expect(await planLongRunningTurn(s, { taskId: 't', speaker: 'do', params: { longRunning: true }, messages: conversation, session: 's1',
+      deliveredMessages: 2, now: Date.now(), notesEmpty: false, notesChars: 20_000 })).not.toHaveProperty('notes');
   });
 
   it('replaces a large session after an upkeep step, skipped when its last turn wrote the Notes', async () => {
