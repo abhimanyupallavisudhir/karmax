@@ -34,7 +34,7 @@
 (karmax_static) {
 	method GET HEAD
 	not path //*
-	path /app.js /markdown.js /file-view.js /shared-files.js /offline-files.js /site.js /totp-qr.js /register-service-worker.js /service-worker.js /shared-conversation.js /styles.css /shared-conversation.css /app.webmanifest /social-card.png /brand/* /fonts/* /vendor/* /media/*.jpg /media/badges/* /media/download/* /media/landing/* /api/attachments/*
+	path /app.js /markdown.js /file-view.js /shared-files.js /offline-files.js /site.js /totp-qr.js /release-check.js /register-service-worker.js /service-worker.js /shared-conversation.js /styles.css /shared-conversation.css /app.webmanifest /social-card.png /brand/* /fonts/* /vendor/* /media/*.jpg /media/badges/* /media/download/* /media/landing/* /api/attachments/*
 }
 
 # Registration is open to the internet, so the edge — not the app — is what

@@ -196,7 +196,7 @@ it('opens without a network into what the device keeps (the service worker’s o
   await page.locator('.files-row', { hasText: 'README.md' }).waitFor();
   await (await menuFor(page, 'README.md')).locator('[role="menuitemcheckbox"]', { hasText: 'Available offline' }).click();
   await mark(page, 'README.md').and(page.locator('[data-state="current"]')).waitFor();
-  await expect.poll(() => page.evaluate(async () => (await (await caches.open('tavya-shell-v1')).keys()).some((request: Request) => request.url.endsWith('/app.js'))), { timeout: 15_000 }).toBe(true);
+  await expect.poll(() => page.evaluate(async () => (await (await caches.open('tavya-shell-v2')).keys()).some((request: Request) => /\/app\.js\?v=[0-9a-f]{16}$/.test(request.url))), { timeout: 15_000 }).toBe(true);
 
   // No network: the app still opens, into Files with what it keeps.
   await context.setOffline(true);
