@@ -337,7 +337,7 @@ describe('hosted console journeys (real gateway, stubbed paid providers)', () =>
       expect(delivered.status).toBe(200);
       await page.reload();
       await step('the plan is active', () => page.locator('#org-plan .plan-name').filter({ hasText: 'Individual' }).waitFor());
-      expect(await page.locator('#org-plan .plan-head').innerText()).toMatch(/Individual\s+\$9\/month · renews/);
+      expect(await page.locator('#org-plan .plan-head').innerText()).toMatch(/Individual\s+\$9\/month \+ tax · renews/);
       expect(errors).toEqual([]);
     } finally { await context.close(); }
   }, 90_000);
@@ -373,7 +373,7 @@ describe('hosted console journeys (real gateway, stubbed paid providers)', () =>
         headers: { 'paddle-signature': notification.signature } })).status).toBe(200);
       await page.reload();
       await step('the seat is billed beside the gift', () => people.getByText('1 of 2 seats').waitFor());
-      expect(await plan.locator('.plan-head').innerText()).toMatch(/Team\s+Gifted\s+Seats \$5\/month · renews/);
+      expect(await plan.locator('.plan-head').innerText()).toMatch(/Team\s+Gifted\s+Seats \$5\/month \+ tax · renews/);
       if (process.env.KARMAX_REVIEW_SCREENSHOT_SEATS) await page.locator('#settings-billing').screenshot({ path: process.env.KARMAX_REVIEW_SCREENSHOT_SEATS });
       // Now someone can be invited into the free seat.
       await consoleRequest(context, g.url, 'POST', `/api/organizations/${organization.id}/invitations`, { email: 'second@example.test' });
@@ -381,7 +381,7 @@ describe('hosted console journeys (real gateway, stubbed paid providers)', () =>
       const patches = paddle.patches.length;
       await people.getByRole('button', { name: 'Add a seat' }).click();
       await step('the subscription is changed', () => expect.poll(() => paddle.patches.length).toBe(patches + 1));
-      expect(paddle.patches.at(-1)).toEqual({ items: [{ price_id: PADDLE.teamSeatPriceId, quantity: 2 }], proration_billing_mode: 'prorated_next_billing_period' });
+      expect(paddle.patches.at(-1)).toEqual({ items: [{ price_id: PADDLE.teamSeatPriceId, quantity: 2 }], proration_billing_mode: 'prorated_immediately', on_payment_failure: 'prevent_change' });
       expect(errors).toEqual([]);
     } finally { await context.close(); }
   }, 90_000);
@@ -421,7 +421,7 @@ describe('hosted console journeys (real gateway, stubbed paid providers)', () =>
         headers: { 'paddle-signature': notification.signature } })).status).toBe(200);
       await page.reload();
       await step('the pack is billed beside the gift', () => plan.locator('.plan-head').getByText('Packs $4/month', { exact: false }).waitFor());
-      expect(await plan.locator('.plan-head').innerText()).toMatch(/Team\s+Gifted\s+Packs \$4\/month · renews/);
+      expect(await plan.locator('.plan-head').innerText()).toMatch(/Team\s+Gifted\s+Packs \$4\/month \+ tax · renews/);
       expect(await plan.locator('[data-limit="storage"]').innerText()).toMatch(/of 200 GB\s+−\s+1\s+\+\s+100 GB pack/);
       if (process.env.KARMAX_REVIEW_SCREENSHOT) await page.locator('#settings-billing').screenshot({ path: process.env.KARMAX_REVIEW_SCREENSHOT });
 
@@ -429,7 +429,7 @@ describe('hosted console journeys (real gateway, stubbed paid providers)', () =>
       const checkouts = paddle.transactions.size, patches = paddle.patches.length;
       await plan.getByRole('button', { name: 'Add a 100 GB pack' }).click();
       await step('the subscription is changed', () => expect.poll(() => paddle.patches.length).toBe(patches + 1));
-      expect(paddle.patches.at(-1)).toEqual({ items: [{ price_id: PADDLE.storagePackPriceId, quantity: 2 }], proration_billing_mode: 'prorated_next_billing_period' });
+      expect(paddle.patches.at(-1)).toEqual({ items: [{ price_id: PADDLE.storagePackPriceId, quantity: 2 }], proration_billing_mode: 'prorated_immediately', on_payment_failure: 'prevent_change' });
       expect(paddle.transactions.size).toBe(checkouts);
       expect(errors).toEqual([]);
     } finally { await context.close(); }

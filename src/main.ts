@@ -696,6 +696,25 @@ async function main() {
     await pruneGatewayTokens(store); }, 10 * 60_000);
   computeNoticeTimer.unref();
   startupJobs.push(() => computeNoticeTimer.run());
+  // Payment failed (DB-5): tell the owners of a past-due subscription once,
+  // with Pay now and the date it stops; withdraw it once paid.
+  const { notifyPastDue } = await import('./billing/past-due.js');
+  const { retireMonthlyComputePacks } = await import('./billing/retired-packs.js');
+  const { creditsUrl } = await import('./world/managed-compute.js');
+  const planUrl = async (organizationId: string) => process.env.KARMAX_PUBLIC_URL ? creditsUrl(store, organizationId, process.env.KARMAX_PUBLIC_URL) : undefined;
+  const billingNoticeTimer = new AsyncInterval(async () => {
+    await notifyPastDue({ store, billing: subscriptionBilling, email: emailService, planUrl,
+      userEmail: async (userId) => (await identity.userById(userId))?.email ?? undefined,
+      siteName: async () => siteNameOf((await store.getSettings('global', 'appearance'))) });
+    // Monthly compute packs became one-time credit (wiki features/managed-compute
+    // § Retired monthly packs): notice, then removal before each holder's renewal.
+    await retireMonthlyComputePacks({ store, billing: subscriptionBilling, tell: computeTopUps.tellOwners,
+      buyUrl: async (organizationId) => (await planUrl(organizationId))?.replace('#settings-plan', '?buy=credit#settings-plan'),
+      siteName: async () => siteNameOf((await store.getSettings('global', 'appearance'))),
+      alert: (message) => { console.error(message); reportError({ kind: 'sweep', error: new Error(message), where: 'retired compute packs' }); } });
+  }, 10 * 60_000);
+  billingNoticeTimer.unref();
+  startupJobs.push(() => billingNoticeTimer.run());
   // Auto top-up: settle top-ups under way and buy one where credit runs low.
   const computeTopUpTimer = new AsyncInterval(async () => { await computeTopUps.run(); }, 60_000);
   computeTopUpTimer.unref();

@@ -72,7 +72,7 @@ describe('Paddle subscription billing', () => {
     const provider = new PaddleSubscriptionProvider(() => config, fetcher);
     await provider.updateSeats({ subscriptionId: 'sub_test', seats: 1, idempotencyKey: 'seats-test' });
     const request = JSON.parse(fetcher.mock.calls.find(([, init]) => init.method === 'PATCH')![1].body);
-    expect(request).toEqual({ items: [{ price_id: 'pri_team', quantity: 1 }], proration_billing_mode: 'prorated_next_billing_period' });
+    expect(request).toEqual({ items: [{ price_id: 'pri_team', quantity: 1 }], proration_billing_mode: 'prorated_immediately', on_payment_failure: 'prevent_change' });
   });
 
   it('binds only server-created transactions, handles replay and cancellation, and never trusts org metadata', async () => {
@@ -409,7 +409,7 @@ describe('Paddle provider operations', () => {
     expect(api.requests.map((r) => r.method)).toEqual(['GET']);
     await api.provider().changePlan({ subscriptionId: 'sub_1', plan: 'individual', seats: 1, items: {}, idempotencyKey: 'k' });
     expect(api.requests.at(-1)).toMatchObject({ method: 'PATCH',
-      body: { items: [{ price_id: 'pri_individual', quantity: 1 }], proration_billing_mode: 'prorated_next_billing_period' } });
+      body: { items: [{ price_id: 'pri_individual', quantity: 1 }], proration_billing_mode: 'prorated_immediately', on_payment_failure: 'prevent_change' } });
   });
 
   it('schedules cancellation once, at the end of the period', async () => {
@@ -583,5 +583,79 @@ describe('Paddle request reconciliation', () => {
     // What was asked for is already true at Paddle.
     expect(await provider.reconcileRequest({ kind: 'seats', subscriptionId: 'sub_1', plan: 'team', seats: 3 }, 'ref', Date.now())).toEqual({ id: 'sub_1' });
     expect(await provider.reconcileRequest({ kind: 'abandon', checkoutId: 'txn_1' }, 'ref', Date.now())).toEqual({ id: 'txn_1' });
+  });
+});
+
+// DB-1/2/3/6 (wiki reviews/2026-12-05-dharmaartha-billing): every change is
+// charged at once and its cost (with tax) can be read first; the next bill and
+// what a past-due subscription owes come from Paddle.
+describe('Paddle money shown before and after', () => {
+  const packConfig = { storagePackPriceId: 'pri_storage', computePackPriceId: 'pri_compute', computePackProductId: 'pro_compute' };
+  const totals = (subtotal: number, tax: number) => ({ subtotal: String(subtotal), tax: String(tax), total: String(subtotal + tax), currency_code: 'USD' });
+
+  it('previews a seat change with Paddle\'s own proration and tax, sending the write\'s exact body to /preview and nothing else', async () => {
+    const api = paddleApi({ 'GET /subscriptions/sub_1': { id: 'sub_1', items: teamItems(2) },
+      'PATCH /subscriptions/sub_1/preview': { id: 'sub_1', next_billed_at: '2027-01-03T13:34:00Z',
+        immediate_transaction: { details: { totals: totals(387, 70) } }, next_transaction: { details: { totals: totals(1_500, 270) } },
+        update_summary: { charge: { amount: '387' }, credit: { amount: '0' }, result: { action: 'charge', amount: '387' } } } });
+    const preview = await api.provider().updateSeats({ subscriptionId: 'sub_1', seats: 3, idempotencyKey: 'k', preview: true });
+    expect(preview).toEqual({ now: { subtotalCents: 387, taxCents: 70, totalCents: 457 }, creditCents: 0,
+      next: { subtotalCents: 1_500, taxCents: 270, totalCents: 1_770, at: Date.parse('2027-01-03T13:34:00Z') }, currency: 'USD' });
+    expect(api.requests.map((r) => `${r.method} ${new URL(r.url).pathname}`)).toEqual(['GET /subscriptions/sub_1', 'PATCH /subscriptions/sub_1/preview']);
+    expect(api.requests.at(-1)!.body).toEqual({ items: [{ price_id: 'pri_team', quantity: 1 }, { price_id: 'pri_seat', quantity: 2 }],
+      proration_billing_mode: 'prorated_immediately', on_payment_failure: 'prevent_change' });
+  });
+
+  it('previews a removal as a credit, and nothing for no change', async () => {
+    const api = paddleApi({ 'GET /subscriptions/sub_1': { id: 'sub_1', items: [{ price: { id: 'pri_individual' }, quantity: 1 }, { price: { id: 'pri_storage' }, quantity: 2 }] },
+      'PATCH /subscriptions/sub_1/preview': { id: 'sub_1', immediate_transaction: null, next_transaction: null,
+        update_summary: { result: { action: 'credit', amount: '196' } } } });
+    const provider = api.provider(packConfig);
+    expect(await provider.updateStoragePacks({ subscriptionId: 'sub_1', storagePacks: 1, idempotencyKey: 'k', preview: true }))
+      .toEqual({ now: null, creditCents: 196, next: null, currency: 'USD' });
+    expect(await provider.updateStoragePacks({ subscriptionId: 'sub_1', storagePacks: 2, idempotencyKey: 'k', preview: true }))
+      .toEqual({ now: null, creditCents: 0, next: null, currency: 'USD' });
+    expect(api.requests.filter((r) => r.method !== 'GET')).toHaveLength(1);
+  });
+
+  it('reads the next bill with its lines, prorations and tax', async () => {
+    const api = paddleApi({ 'GET /subscriptions/sub_1?include=next_transaction': { id: 'sub_1', status: 'active', next_billed_at: '2027-01-03T13:34:00Z',
+      next_transaction: { details: { totals: totals(500, 90), line_items: [
+        { product: { name: 'tavya Team' }, quantity: 1, totals: totals(500, 90) }] } } } });
+    expect(await api.provider().nextBill({ subscriptionId: 'sub_1' })).toEqual({ at: Date.parse('2027-01-03T13:34:00Z'), currency: 'USD',
+      subtotalCents: 500, taxCents: 90, totalCents: 590, lines: [{ name: 'tavya Team', quantity: 1, subtotalCents: 500, taxCents: 90, totalCents: 590 }] });
+    const ending = paddleApi({ 'GET /subscriptions/sub_1?include=next_transaction': { id: 'sub_1', status: 'active', next_billed_at: null, next_transaction: null } });
+    expect(await ending.provider().nextBill({ subscriptionId: 'sub_1' })).toBeNull();
+  });
+
+  it('finds what a past-due subscription owes, else the transaction that updates its payment method', async () => {
+    const owed = paddleApi({ 'GET /transactions?subscription_id=sub_1&status=past_due&per_page=10': new Response(JSON.stringify({ data: [
+      { id: 'txn_older', created_at: '2026-11-03T13:35:00Z' }, { id: 'txn_01m8y1va0jgg4gtrczjgam1khy', created_at: '2026-12-03T13:35:00Z' }] })) });
+    const provider = owed.provider();
+    expect(await provider.pastDueTransaction({ subscriptionId: 'sub_1' })).toBe('txn_01m8y1va0jgg4gtrczjgam1khy');
+    expect(provider.checkoutLink('txn_01m8y1va0jgg4gtrczjgam1khy', 'https://tavya.test/acme/settings?billing=paid#settings-plan'))
+      .toBe('https://tavya.test/billing/checkout?success=https%3A%2F%2Ftavya.test%2Facme%2Fsettings%3Fbilling%3Dpaid%23settings-plan&_ptxn=txn_01m8y1va0jgg4gtrczjgam1khy');
+    expect(owed.requests.every((r) => r.method === 'GET')).toBe(true);
+    const none = paddleApi({ 'GET /transactions?subscription_id=sub_1&status=past_due&per_page=10': new Response(JSON.stringify({ data: [] })),
+      'GET /subscriptions/sub_1/update-payment-method-transaction': { id: 'txn_update' } });
+    expect(await none.provider().pastDueTransaction({ subscriptionId: 'sub_1' })).toBe('txn_update');
+  });
+
+  it('removes the retired monthly compute pack line billing nothing, ends a subscription left empty, and changes nothing twice', async () => {
+    let items: any[] = [{ price: { id: 'pri_seat' }, quantity: 1 }, { price: { id: 'pri_compute' }, quantity: 22 }];
+    let scheduled: any = null;
+    const api = paddleApi({ 'GET /subscriptions/sub_1': () => ({ id: 'sub_1', status: 'past_due', items, scheduled_change: scheduled }),
+      'PATCH /subscriptions/sub_1': (body: any) => { items = body.items.map((i: any) => ({ price: { id: i.price_id }, quantity: i.quantity })); return { id: 'sub_1' }; },
+      'POST /subscriptions/sub_1/cancel': () => { scheduled = { action: 'cancel' }; return { id: 'sub_1' }; } });
+    const provider = api.provider(packConfig);
+    expect(await provider.removeMonthlyComputePacks({ subscriptionId: 'sub_1' })).toEqual({ removed: 22, ending: false });
+    expect(api.requests.at(-1)).toMatchObject({ method: 'PATCH', body: { items: [{ price_id: 'pri_seat', quantity: 1 }], proration_billing_mode: 'do_not_bill' } });
+    expect(await provider.removeMonthlyComputePacks({ subscriptionId: 'sub_1' })).toEqual({ removed: 0, ending: false });
+    // No transaction is ever touched: only the subscription's items.
+    expect(api.requests.some((r) => new URL(r.url).pathname.startsWith('/transactions'))).toBe(false);
+    items = [{ price: { id: 'pri_compute' }, quantity: 3 }];
+    expect(await provider.removeMonthlyComputePacks({ subscriptionId: 'sub_1' })).toEqual({ removed: 3, ending: true });
+    expect(api.requests.at(-1)).toMatchObject({ method: 'POST', body: { effective_from: 'next_billing_period' } });
+    expect(await provider.removeMonthlyComputePacks({ subscriptionId: 'sub_1' })).toEqual({ removed: 0, ending: true });
   });
 });

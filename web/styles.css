@@ -2465,6 +2465,10 @@ a.ins-task-title:hover { color: var(--accent); }
 .plan-checkout-dialog { width: min(400px, calc(100vw - 28px)); display: grid; gap: 12px; }
 .plan-checkout-dialog .modal-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .plan-checkout-dialog .plan-checkout-price { margin: 0; }
+/* Prices are before tax (DB-4); the tax is shown before any charge. */
+.plan-tax { color:var(--ink-3); font-size:.92em; cursor:help; }
+.credit-dialog .credit-count { display:flex; align-items:center; gap:10px; margin:0; }
+.credit-dialog .credit-total { font-variant-numeric:tabular-nums; font-weight:600; }
 .plan-checkout-dialog .plan-terms { margin-top: 0; }
 .plan-checkout-dialog .modal-actions { display: flex; gap: 8px; justify-content: flex-end; }
 .plan-operator { margin-top:12px; font-size:var(--fs-13); }

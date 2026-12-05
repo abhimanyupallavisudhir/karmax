@@ -44,7 +44,7 @@ describe('compute credit in the plan catalog', () => {
   it('gives paid plans monthly credit, adds packs and gifts, and prices packs', () => {
     expect(HOSTED_PLANS.free.computeCreditMicros).toBe(0);
     expect(HOSTED_PLANS.individual.computeCreditMicros).toBe(5_000_000);
-    expect(COMPUTE_PACK).toEqual({ creditMicros: 10_000_000, monthlyPriceCents: 1_000 });
+    expect(COMPUTE_PACK).toEqual({ creditMicros: 10_000_000, priceCents: 1_000, expiryMonths: 12 });
     // Team: $10 + $3 for each active user after the first.
     expect(hostedComputeCreditMicros('team', 3)).toBe(16_000_000);
     expect(hostedComputeCreditMicros('individual', 1, 2, 1)).toBe(35_000_000);

@@ -528,7 +528,8 @@ describe('subscription administration HTTP authorization', () => {
     vi.unstubAllEnvs();
   });
 
-  const post = (action: 'gift' | 'gift-storage' | 'checkout' | 'portal' | 'change' | 'cancel' | 'resume' | 'seats' | 'sync-seats' | 'storage-packs',
+  const post = (action: 'gift' | 'gift-storage' | 'checkout' | 'portal' | 'change' | 'cancel' | 'resume' | 'seats' | 'sync-seats' | 'storage-packs'
+    | 'credit' | 'credit-preview' | 'credit-cancel' | 'preview' | 'pay',
     organizationId: string, token: string, body: Record<string, unknown> = {}) => fetch(
     `${base}/api/organizations/${organizationId}/subscription/${action}`, {
       method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json',
@@ -536,7 +537,7 @@ describe('subscription administration HTTP authorization', () => {
         acceptedPolicies: true, policyVersions: policyVersions('checkout'), ...body }),
     });
 
-  it.each(['checkout', 'portal', 'change', 'cancel', 'resume', 'seats', 'sync-seats', 'storage-packs'] as const)(
+  it.each(['checkout', 'portal', 'change', 'cancel', 'resume', 'seats', 'sync-seats', 'storage-packs', 'credit', 'credit-preview', 'credit-cancel', 'preview', 'pay'] as const)(
     'rejects an agent without a verified owner subject from %s', async (action) => {
       const agent = (await tokens.mint({ taskId: `task_billing_attack_${action}`, profileId: 'developer', principal: 'agent:test',
         organizationId: memberOrganizationId, ceiling: ['payment:write'], grantorCaps: ['payment:write'] })).token;
@@ -612,7 +613,7 @@ describe('subscription administration HTTP authorization', () => {
     expect((await (await plans()).json() as any).organizations).toContainEqual(expect.objectContaining({ organizationId: mine.id, role: 'member', canManage: false }));
   });
 
-  it.each(['checkout', 'portal', 'change', 'cancel', 'resume', 'seats', 'sync-seats', 'storage-packs'] as const)(
+  it.each(['checkout', 'portal', 'change', 'cancel', 'resume', 'seats', 'sync-seats', 'storage-packs', 'credit', 'credit-preview', 'credit-cancel', 'preview', 'pay'] as const)(
     'rejects an interactive non-owner from %s', async (action) => {
       const response = await post(action, memberOrganizationId, browserToken);
       expect(response.status).toBe(403);

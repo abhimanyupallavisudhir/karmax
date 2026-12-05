@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
+import { publicSite } from '../src/gateway/public-pages.js';
 
 const source = fs.readFileSync(path.resolve('web/app.js'), 'utf8');
 
@@ -15,9 +16,10 @@ function extractFunction(name: string): string {
   throw new Error(`unterminated ${name}`);
 }
 
+const GLOSSARY = new Map(publicSite(path.resolve('web')).glossary.map((entry) => [entry.id, entry.tip]));
 const esc = (value: unknown) => String(value ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]!);
 const uiState: any = { launch: { paidLaunch: true, ready: true } };
-const markup = Function('esc', 'S', 'location', `
+const markup = Function('esc', 'S', 'location', 'conceptText', `
   const policyTip = (text) => '<i title="' + esc(text) + '">ⓘ</i>';
   const siteName = () => 'tavya';
   const policyAcceptanceMarkup = () => '<label class="policy-acceptance"></label>';
@@ -27,7 +29,9 @@ const markup = Function('esc', 'S', 'location', `
   const PLAN_ACTIVE = ['active', 'trialing', 'past_due'];
   ${extractFunction('planMoney')}; ${extractFunction('planDollars')}; ${extractFunction('planMeter')}; ${extractFunction('planPackName')}; ${extractFunction('planStepper')};
   ${extractFunction('planRow')}; ${extractFunction('planLines')}; ${extractFunction('planCreditUse')};
-  ${extractFunction('planBillingMarkup')}; return planBillingMarkup;`)(esc, uiState, { search: '' });
+  ${source.match(/^const PLAN_TAX = .*;$/m)![0]}
+  ${extractFunction('planCents')}; ${extractFunction('paymentProcessorNote')}; ${extractFunction('pastDueStops')}; ${extractFunction('planNextBillRow')};
+  ${extractFunction('planBillingMarkup')}; return planBillingMarkup;`)(esc, uiState, { search: '' }, (id: string) => GLOSSARY.get(id) ?? '');
 // The fold-out beneath a row (its ⓘ), as text.
 const info = (html: string, key: string) => {
   const at = html.indexOf(`id="plan-info-${key}"`);
@@ -49,7 +53,7 @@ const entitlements = (overrides: Record<string, unknown> = {}) => ({ deployment:
   computePacks: 0, giftedComputePacks: 0, computePackCreditMicros: 10_000_000, compute: null, ...overrides });
 const status = (overrides: Record<string, unknown> = {}): any => ({ managed: true, providerConfigured: true, plan: 'free', billedPlan: 'free',
   status: 'none', catalog, canManage: true, canGift: false, activeUsers: 1, storagePacks: 0, computePacks: 0,
-  storagePack: { bytes: 100 * GB, monthlyPriceCents: 400, available: true }, computePack: { creditMicros: 10_000_000, monthlyPriceCents: 1_000, available: true },
+  storagePack: { bytes: 100 * GB, monthlyPriceCents: 400, available: true }, computePack: { creditMicros: 10_000_000, priceCents: 1_000, expiryMonths: 12, available: true }, credit: { method: 'saved', maxPacks: 100 },
   ...overrides });
 const text = (html: string) => html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ');
 
@@ -80,20 +84,20 @@ describe('Plan & billing', () => {
       computeCreditMicros: 15_000_000, includedComputeCreditMicros: 5_000_000, computePacks: 1,
       compute: { usedMicros: 13_000_000, creditMicros: 15_000_000, from: Date.UTC(2026, 9, 1), to: Date.UTC(2026, 10, 1), providers: ['e2b'] } }),
     status({ plan: 'individual', billedPlan: 'individual', status: 'active', storagePacks: 1, computePacks: 1, currentPeriodEnd: Date.UTC(2026, 10, 3) }));
-    expect(text(html)).toMatch(/Individual \$23\/month · renews/);
+    expect(text(html)).toMatch(/Individual \$23\/month \+ tax · renews/);
     expect(text(html)).toMatch(/tavya credits ⓘ .*\$13\.00 of \$15\.00 this month/);
     expect(html).toMatch(/plan-meter near/);
     // Where the figures come from, folded out beneath the row by its ⓘ.
     expect(info(html, 'storage')).toMatch(/50 GB with Individual 100 GB 1 × 100 GB pack/);
-    expect(info(html, 'compute')).toMatch(/\$5\.00 with Individual \$10\.00 1 × \$10 pack/);
+    expect(info(html, 'compute')).toMatch(/\$5\.00 with Individual \$10\.00 1 × monthly \$10 pack/);
     expect(html).toContain('data-kind="storage"');
-    expect(html).toContain('data-kind="compute" data-packs="2"');
-    expect(html).toContain('Each $10 pack adds $10 of tavya credits a month for $10/month');
+    // Credit packs are bought once (no stepper): a Buy button, the price before tax.
+    expect(html).not.toContain('data-kind="compute"');
+    expect(text(html)).toContain('Buy $10 packs');
+    expect(info(html, 'compute')).toContain('Credits bought once: $10 of them for $10 + tax. Used after the month’s credits, oldest first; each lasts until used or 12 months.');
     // Packs are named by what they give, on their buttons and beside their count.
     expect(html).toContain('aria-label="Add a 100 GB pack"');
-    expect(html).toContain('aria-label="Remove a $10 pack"');
     expect(text(html)).toMatch(/− 1 \+ 100 GB pack\b/);
-    expect(text(html)).toMatch(/− 1 \+ \$10 pack\b/);
     expect(html).toContain('Upgrade to Team');
     expect(html).toContain('billing-cancel');
     expect(html).not.toContain('data-plan="team" disabled');
@@ -106,13 +110,13 @@ describe('Plan & billing', () => {
     const auto = { enabled: false, offered: true, capCents: 5_000, amountCents: 1_000, spentCents: 0 };
     const html = markup(entitlements(paid), status({ plan: 'individual', billedPlan: 'individual', status: 'active', autoTopUp: auto }));
     expect(text(html)).toMatch(/\$4\.00 of \$15\.00 this month/);
-    expect(info(html, 'compute')).toContain('$10.00 topped up · kept until used');
+    expect(info(html, 'compute')).toContain('$10.00 $10 packs');
     expect(info(html, 'compute')).toContain('$1.50 held for work running now');
     expect(html).toMatch(/aria-valuenow="5500000"/);
     const row = html.slice(html.indexOf('data-limit="auto-top-up"'));
     expect(row).toMatch(/class="toggle billing-auto-topup" type="checkbox" aria-label="Auto top-up"\s+>/);
     expect(row).toMatch(/id="billing-auto-cap"[^>]*value="50"/);
-    expect(info(row, 'auto-top-up')).toContain('When tavya credits run low, buy $10 more at once on the saved card, up to this much a month. Top-ups last until used.');
+    expect(info(row, 'auto-top-up')).toContain('Buys a $10 pack on the saved card when credits run low, up to a monthly limit you set. The limit is before tax.');
     // On, declined: says so; a member sees it but cannot change it.
     const declined = markup(entitlements(paid), status({ plan: 'individual', billedPlan: 'individual', status: 'active', canManage: false,
       autoTopUp: { ...auto, enabled: true, spentCents: 1_000, pausedUntil: Date.now() + 86_400_000, lastError: 'the payment was declined' } }));
@@ -157,7 +161,7 @@ describe('Plan & billing', () => {
     expect(text(giftedTeam)).toMatch(/^\s*Team Gifted\s+People/);
     // The first pack opens checkout; there is nothing to remove yet.
     expect(giftedTeam).toMatch(/billing-buy" data-kind="storage" data-packs="1" data-add aria-label="Add a 100 GB pack"/);
-    expect(giftedTeam).toMatch(/billing-buy" data-kind="compute" data-packs="1" data-add/);
+    expect(giftedTeam).toContain('class="btn sm billing-credit"');
     expect(giftedTeam).toMatch(/billing-packs" data-kind="storage" data-packs="-1" aria-label="Remove a 100 GB pack" disabled/);
     // No plan choices or cancel on a gift; no seat counts without its seats.
     expect(giftedTeam).not.toContain('Upgrade to Team');
@@ -177,7 +181,7 @@ describe('Plan & billing', () => {
     const packs = status({ plan: 'individual', gift: { plan: 'individual' }, billedPlan: 'free', status: 'active', storagePacks: 2,
       billedMonthlyPriceCents: 800, currentPeriodEnd: Date.UTC(2026, 10, 3) });
     const html = markup(entitlements({ plan: 'individual', planName: 'Individual', storagePacks: 2, storageQuotaBytes: 250 * GB }), packs);
-    expect(text(html)).toMatch(/Individual Gifted Packs \$8\/month · renews/);
+    expect(text(html)).toMatch(/Individual Gifted Packs \$8\/month \+ tax · renews/);
     expect(html).toMatch(/billing-packs" data-kind="storage" data-packs="3" data-add/);
     expect(html).toMatch(/billing-packs" data-kind="storage" data-packs="1" aria-label="Remove/);
     expect(html).not.toContain('billing-buy');
@@ -187,7 +191,7 @@ describe('Plan & billing', () => {
     expect(html).not.toContain('billing-cancel');
     // The last pack removed: the subscription ends with its period, and the steppers show none.
     const ending = markup(entitlements({ plan: 'individual', planName: 'Individual', storagePacks: 2 }), { ...packs, cancelAtPeriodEnd: true });
-    expect(text(ending)).toMatch(/Packs \$8\/month · end/);
+    expect(text(ending)).toMatch(/Packs \$8\/month \+ tax · end/);
     expect(ending).toMatch(/data-kind="storage" data-packs="1" data-add/);
     // Packs left after the gift was removed take a plan onto their subscription.
     const ungifted = markup(entitlements({ storagePacks: 2 }), { ...packs, plan: 'free', gift: null });
@@ -234,7 +238,7 @@ describe('Plan & billing', () => {
     expect(info(html, 'people')).toMatch(/1 gifted .*Each more \$5\/month/);
     const beside = markup(team, { ...gifted, billedPlan: 'free', status: 'active', billedMonthlyPriceCents: 900, storagePacks: 1,
       currentPeriodEnd: Date.UTC(2026, 10, 3), teamSeats: { ...gifted.teamSeats, total: 2, paid: 1, limit: 2 } });
-    expect(text(beside)).toMatch(/Team Gifted Seats &amp; packs \$9\/month · renews/);
+    expect(text(beside)).toMatch(/Team Gifted Seats &amp; packs \$9\/month \+ tax · renews/);
     expect(beside).toMatch(/billing-seats" data-kind="seats" data-packs="3" data-add/);
     expect(beside).not.toMatch(/billing-buy" data-kind="seats"/);
   });
@@ -254,7 +258,7 @@ describe('Plan & billing', () => {
       status({ canGift: true, gift: { plan: 'team', seats: 4 } }));
     expect(operator).toMatch(/id="billing-gift-seats"[^>]*value="4"/);
     expect(text(operator)).toContain('100 GB packs');
-    expect(text(operator)).toContain('$10 credit packs');
+    expect(text(operator)).toContain('Monthly credits');
     expect(markup(entitlements(), status({ canGift: true, gift: { plan: 'individual' } }))).toMatch(/id="billing-gift-seats"[^>]*hidden/);
   });
 
@@ -274,7 +278,7 @@ describe('Plan & billing', () => {
     // Credits pay for computers, agents on included models and what agents buy through tavya.
     const credits = info(html, 'compute');
     expect(credits).toMatch(/Pays for Computers tavya runs for you \(E2B\) Agents on tavya’s included models What agents buy through tavya: images, video, speech, apps/);
-    expect(credits).toMatch(/\$5\.00 with Individual \$10\.00 1 × \$10 pack \$10\.00 1 × \$10 pack · gifted/);
+    expect(credits).toMatch(/\$5\.00 with Individual \$10\.00 1 × monthly \$10 pack \$10\.00 gifted a month/);
     expect(credits).toMatch(/Used \$3\.00 computers \$2\.50 agents and models \$0\.50 apps and media \$0\.50 held for work running now/);
     expect(credits).toMatch(/Renews Dec 1/);
     expect(info(html, 'agents')).toContain('How many agents can work at the same time.');
@@ -325,5 +329,38 @@ describe('Plan & billing', () => {
     expect(pricing).toContain('Cancel online from Organization settings');
     expect(pricing).not.toContain('Simple subscription');
     expect(pricing).not.toContain('S.launch?.subscription');
+  });
+
+  it('shows a failed payment\'s date and Pay now beside a gift too (DB-6), the next bill (DB-2), packs left with their expiry, and names Paddle', () => {
+    const graceEndsAt = Date.UTC(2026, 11, 10, 13, 35);
+    const html = markup(entitlements({ plan: 'team', planName: 'Team', maxMembers: null, currentMemberCount: 2,
+      compute: { usedMicros: 0, topUpMicros: 18_000_000, creditMicros: 13_000_000, from: Date.UTC(2026, 11, 1), to: Date.UTC(2027, 0, 1), providers: ['e2b'] } }),
+    status({ plan: 'team', billedPlan: 'free', status: 'past_due', access: 'active', gift: { plan: 'team', seats: 2 }, graceEndsAt,
+      teamSeats: { total: 3, used: 2, gifted: 2, paid: 1, included: 2, limit: 3, autoBill: false, priceCents: 500 },
+      monthlyComputePacks: 22, monthlyComputePacksUntil: Date.UTC(2027, 0, 3, 13, 34), billedMonthlyPriceCents: 22_500,
+      prepaid: { balanceMicros: 18_000_000, nextExpiry: { at: Date.UTC(2027, 10, 9), micros: 8_000_000 } },
+      organizationId: 'org_1' }));
+    expect(text(html)).toContain(`Payment failed. 1 seat and 22 monthly $10 packs stop on ${new Date(graceEndsAt).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })} unless paid.`);
+    expect(html).toContain('class="btn sm primary billing-pay"');
+    expect(info(html, 'compute')).toMatch(/22 × monthly \$10 packs · until Jan 3/);
+    expect(info(html, 'compute')).toMatch(/Packs \$18\.00 left \$8\.00 expires Nov 9/);
+    expect(html).toContain('data-next-bill');
+    expect(html).toContain('Payments are handled by Paddle; your bank may show &quot;Paddle&quot;.');
+    const bill = { at: Date.UTC(2027, 0, 3, 13, 34), currency: 'USD', subtotalCents: 500, taxCents: 90, totalCents: 590,
+      lines: [{ name: 'Additional active user', quantity: 1, subtotalCents: 500, taxCents: 90, totalCents: 590 }] };
+    uiState.planNextBill = { org_1: bill };
+    try {
+      const withBill = markup(entitlements({ plan: 'team', planName: 'Team', maxMembers: null }),
+        status({ plan: 'team', billedPlan: 'free', status: 'active', gift: { plan: 'team', seats: 2 }, organizationId: 'org_1',
+          teamSeats: { total: 3, used: 1, gifted: 2, paid: 1, included: 2, limit: 3, autoBill: false, priceCents: 500 }, billedMonthlyPriceCents: 500 }));
+      expect(text(withBill)).toMatch(/Next bill ⓘ \$5\.90 on Jan 3, 2027 · \$0\.90 tax incl\./);
+      expect(info(withBill, 'next-bill')).toBe(' Lines $5.00 Additional active user Tax $0.90 Total $5.90 ');
+    } finally { delete uiState.planNextBill; }
+  });
+
+  it('prices every plan before tax, saying so', () => {
+    const html = markup(entitlements(), status());
+    expect(text(html)).toMatch(/Individual \$9 \/month \+ tax/);
+    expect(html).toContain('title="Tax depends on where you are. You see it before you pay."');
   });
 });

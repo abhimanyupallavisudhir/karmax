@@ -8,8 +8,8 @@
 import { COMPUTE_PACK, COMPUTE_PRICE_MULTIPLIER, COMPUTE_TERMS, COMPUTE_TRIAL, HOSTED_PLANS, STORAGE_PACK } from '../domain/entitlements.js';
 import { DEFAULT_SITE_NAME } from '../domain/brand.js';
 
-export const POLICY_VERSION = '2026-12-04.2';
-export const POLICY_EFFECTIVE_DATE = 'December 4, 2026';
+export const POLICY_VERSION = '2026-12-05.1';
+export const POLICY_EFFECTIVE_DATE = 'December 5, 2026';
 export const POLICY_DRAFT_NOTICE = 'Launch draft: these terms take effect when the operator opens paid checkout. Not legal advice or a statement of completed legal review.';
 
 export type PolicySlug = 'terms' | 'acceptable-use' | 'privacy' | 'billing' | 'subprocessors' | 'security' | 'data' | 'dpa';
@@ -26,7 +26,8 @@ export interface PolicyDocument {
 
 /** Cents as the terms write money: $10, $2.50. */
 const dollars = (cents: number) => `$${cents % 100 ? (cents / 100).toFixed(2) : cents / 100}`;
-const topUp = dollars(COMPUTE_TERMS.topUpCents);
+const pack = dollars(COMPUTE_PACK.priceCents);
+const packCredit = dollars(COMPUTE_PACK.creditMicros / 10_000);
 const gb = (bytes: number) => `${Math.round(bytes / 1024 ** 3)} GB`;
 
 const docs: Record<PolicySlug, Omit<PolicyDocument, 'version' | 'effectiveDate'>> = {
@@ -157,25 +158,30 @@ const docs: Record<PolicySlug, Omit<PolicyDocument, 'version' | 'effectiveDate'>
     sections: [
       { heading: 'Before a charge', paragraphs: [
         'Organization settings show the central plan catalog, current active-user total, currency, monthly billing frequency, renewal rule, and cancellation path before checkout. The payment provider shows the final summary before charge. Where checkout is provided by Paddle, Paddle is the merchant of record and reseller for that purchase, handles applicable customer sales taxes, and issues payment receipts. Paddle buyer terms and privacy information are presented at checkout.',
-        'A subscription renews automatically at the displayed interval until canceled. Applicable taxes may be added by the payment provider where required. Any future price change must be disclosed before it applies as required by law.',
+        'A subscription renews automatically at the displayed interval until canceled. Any future price change must be disclosed before it applies as required by law.',
+        'Every price tavya shows is before tax: the payment provider adds the tax due where the buyer is. Before an owner confirms a charge to a saved payment method, tavya shows its total with tax; a checkout shows it before payment. Payments are handled by Paddle, and bank statements and card confirmations may show “Paddle”.',
       ] },
       { heading: 'Cancellation and renewal', paragraphs: [
         'An organization owner can cancel online at any time from Organization settings → Plan & billing, without requiring email or a support call. The billing portal is also available online. Cancellation normally takes effect at the end of the current paid period and prevents the next renewal.',
         'Deleting an account does not silently replace subscription cancellation. The account-deletion flow directs customers to cancel first and support must resolve any active billing relationship as part of deletion.',
       ] },
       { heading: 'Packs and managed compute', paragraphs: [
-        `A paid plan includes managed storage and, where tavya offers it, a monthly amount of managed compute: cloud computers tavya runs for tasks of an organization that has not connected its own provider account. ${gb(STORAGE_PACK.bytes)} packs (${gb(STORAGE_PACK.bytes)} more storage each) and ${dollars(COMPUTE_PACK.creditMicros / 10_000)} packs (${dollars(COMPUTE_PACK.creditMicros / 10_000)} more managed compute a month each) add to them, billed monthly with the subscription and prorated on the next bill when added or removed. Packs end with the subscription.`,
-        `A plan the operator gifts is free until the operator removes it. A gifted Team covers the seats gifted with it; its owner can buy more seats, and an owner of a gifted plan can buy packs, at the prices above, on a subscription of their own beside the gift, billed and canceled like a paid plan's. Removing the last seat or pack from that subscription ends it at the end of the period paid for.`,
+        `A paid plan includes managed storage and, where tavya offers it, a monthly amount of managed compute: cloud computers tavya runs for tasks of an organization that has not connected its own provider account. ${gb(STORAGE_PACK.bytes)} packs (${gb(STORAGE_PACK.bytes)} more storage each) add to the storage, billed monthly with the subscription; they end with it.`,
+        'Adding a seat or a storage pack, or changing the plan, is charged at once for the rest of the current period (prorated), and removing one is credited the same way; if that payment is declined, nothing changes. The next bill is then the subscription’s monthly price.',
+        `${pack} packs add managed compute: ${packCredit} of managed compute for ${pack} plus any tax, bought once and charged at once, to the payment method saved for the organization’s subscription or, where it has none or the owner chooses, at a checkout, with its own receipt from the payment provider. Nothing is bought without an owner’s confirmation or auto top-up (below). Compute from packs is used after the month’s amount, packs bought earlier first, and lasts until used or ${COMPUTE_PACK.expiryMonths} months after its payment, whichever comes first: compute still in a pack ${COMPUTE_PACK.expiryMonths} months after its payment expires. Packs stay usable if the subscription ends. They are not money, and are not refunded or paid out except where the law requires.`,
+        'Compute top-ups bought before 5 December 2026 last until used. Monthly compute packs sold before that date stay until the subscription’s next renewal after it; they are removed before that renewal without charge, are not renewed, and owners are told a few days before.',
+        `A plan the operator gifts is free until the operator removes it. A gifted Team covers the seats gifted with it; its owner can buy more seats, and an owner of a gifted plan can buy storage packs, at the prices above, on a subscription of their own beside the gift, billed and canceled like a paid plan's. Removing the last seat or pack from that subscription ends it at the end of the period paid for. ${pack} packs need no subscription.`,
         `Where tavya offers it, a new organization gets a free trial of ${dollars(COMPUTE_TRIAL.creditMicros / 10_000)} of managed compute, usable for its first ${COMPUTE_TRIAL.days} days, once per person: only the first organization a person creates has one. The trial is used before any other compute, does not renew and expires unused at its end; it is not money and is not refunded or paid out.`,
         'Managed compute also covers the included model, where tavya offers one: an AI model tavya runs for an organization’s agents through OpenRouter, so they need no login or key of the organization’s own, and any other model on OpenRouter an organization chooses instead. Either is charged against the same amount at twice what the model’s provider charged tavya for it, as OpenRouter reports it; tavya shows, before a task starts, about how many times the included model’s cost a task on a chosen model costs. An organization’s own logins and API keys are billed by their providers, not by tavya.',
         'Managed compute is charged against the month’s amount at twice the provider’s list price for the computer’s size and running time (and, where the provider charges for it, its disk, including while the computer is paused), as shown in Organization settings. Unused compute of the month’s amount does not carry over to the next month and is not refunded. Computers on an organization’s own provider account are billed by that provider, not by tavya.',
         `Before work runs on a managed computer, tavya sets aside the cost of its next ${COMPUTE_TERMS.holdMinutes} minutes from the compute left, and renews that while the work runs. What is set aside is not a charge: once the provider reports the actual usage, only that is charged and the rest is released. Work starts only if at least ${COMPUTE_TERMS.minStartMinutes} minutes of its computer fit. When the compute left no longer covers the next minutes, the agent is told a few minutes ahead, its turn is stopped and its computer paused with its files kept, and the work waits until more compute is added or the next month begins; it then continues by itself. tavya does not charge for compute used beyond the amount.`,
-        `Auto top-up is off unless an organization owner turns it on in Plan & billing; it needs an active paid subscription. While it is on and the organization’s work needs more compute than is left, tavya buys a compute top-up: ${topUp} of managed compute for ${topUp}, a one-time charge made at once to the payment method saved for the subscription, with its own receipt from the payment provider. It buys as many as the work needs, but never more in a calendar month than the monthly limit the owner set. A top-up does not change the subscription or its renewal price. Top-up compute is used after the month’s amount, carries over from month to month until used, and stays usable if the subscription ends; it is not refunded except where the law requires. If a top-up payment is declined, auto top-up pauses for a day and the owners are told. An owner can turn it off or change the limit at any time, for later top-ups.`,
+        `Auto top-up is off unless an organization owner turns it on in Plan & billing; it needs an active paid subscription. While it is on and the organization’s work needs more compute than is left, tavya buys a ${pack} pack as above, charged at once to the payment method saved for the subscription. It buys as many as the work needs, but never more in a calendar month than the monthly limit the owner set (before tax). A pack does not change the subscription or its renewal price. If a payment is declined, auto top-up pauses for a day and the owners are told. An owner can turn it off or change the limit at any time, for later packs.`,
         `When an organization’s compute is used up and not topped up, its owners are told by email and in tavya. If it is still used up ${COMPUTE_TERMS.graceDays} days later — or sooner for very large disks, once their cost beyond the amount would reach ${dollars(COMPUTE_TERMS.overrunCapMicros / 10_000)} of compute, but never less than ${COMPUTE_TERMS.minGraceHours === 1 ? 'an hour' : `${COMPUTE_TERMS.minGraceHours} hours`} later — its paused managed computers are hibernated: each is saved and its machine and disk deleted. The files its repositories track and their uncommitted changes are kept in managed storage and restored when its task continues; files Git ignores (such as installed dependencies, build output and caches) and running processes are deleted and not restored. Owners are reminded a day before, when there is more than a day, and told when it is done.`,
       ] },
       { heading: 'Refunds and downgrades', paragraphs: [
         'Request refunds or report duplicate or erroneous charges through the configured billing contact or the payment provider. Paddle purchases are subject to Paddle’s buyer terms and refund decisions. Statutory consumer rights are not excluded. Approved Paddle refunds are processed through Paddle, not by a separate direct payment from tavya.',
-        'Plan and active-user changes take effect after confirmation by the payment provider. Prorated adjustments are added to the next bill; compute top-ups are charged when bought. A downgrade can reduce feature or usage limits when confirmed; cancellation at period end is a separate action.',
+        'Plan, seat and storage-pack changes take effect after confirmation by the payment provider, and are charged or credited at once, prorated; compute packs are charged when bought. A downgrade can reduce feature or usage limits when confirmed; cancellation at period end is a separate action.',
+        'If a subscription payment fails, the owners are told by email and in tavya, with a link to pay. What the subscription pays for (its plan, seats and storage packs) continues for 7 days, then stops until it is paid; compute packs already bought are not affected.',
       ] },
     ],
   },
@@ -298,6 +304,8 @@ export const CHECKOUT_DISCLOSURES = Object.freeze({
   renewalDisclosure: 'The subscription renews monthly until canceled.',
   cancellationDisclosure: 'Cancel online from Organization settings before renewal; cancellation normally takes effect at the end of the current paid period.',
   refundDisclosure: 'Refunds are subject to applicable law and the payment provider’s buyer terms. Request a refund through billing support or the payment provider.',
+  /** Said at checkout, in every confirm and e-mail about a payment (DB-7). */
+  processorDisclosure: 'Payments are handled by Paddle; your bank may show "Paddle".',
 });
 
 export function policyVersions(context: AcceptanceContext): Record<string, string> {
@@ -391,7 +399,7 @@ export function publicLaunchInfo(env: NodeJS.ProcessEnv = process.env, stored?: 
     acceptance: { signup: policyVersions('signup'), checkout: policyVersions('checkout') },
     pricingCatalog: Object.values(HOSTED_PLANS).map((plan) => ({ ...plan, currency: 'usd' as const,
       billingInterval: 'month' as const })),
-    packs: { storage: STORAGE_PACK, compute: COMPUTE_PACK, computePriceMultiplier: COMPUTE_PRICE_MULTIPLIER, computeTopUpCents: COMPUTE_TERMS.topUpCents },
+    packs: { storage: STORAGE_PACK, compute: COMPUTE_PACK, computePriceMultiplier: COMPUTE_PRICE_MULTIPLIER, computeTopUpCents: COMPUTE_PACK.priceCents },
     trial: COMPUTE_TRIAL,
     checkoutDisclosures: CHECKOUT_DISCLOSURES,
     // These are deliberately public operator fields, not private KYC details.

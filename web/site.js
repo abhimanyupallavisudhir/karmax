@@ -216,6 +216,11 @@
       ['artifact', 'Artifact', 'A file a task attached for review, such as a report, an image or a video. Files lists them under Artifacts.', 'review info, review files'],
       ['bookmark', 'Bookmark', 'A pin on a message, shared with everyone on the task and listed under Artifacts.'],
     ]],
+    ['Plan and billing', [
+      ['credits', 'tavya credits', 'What pays for tavya’s computers, its included models and what agents buy. Your plan gives some each month; packs add more.', 'compute credit, managed compute'],
+      ['credit-pack', '$10 pack', 'Credits bought once: $10 of them for $10 + tax. Used after the month’s credits, oldest first; each lasts until used or 12 months.', 'credit pack, compute pack, prepaid credit, POST …/subscription/credit'],
+      ['auto-top-up', 'Auto top-up', 'Buys a $10 pack on the saved card when credits run low, up to a monthly limit you set.', 'compute top-up'],
+    ]],
     ['Where to look', [
       ['for-me', 'For me', 'Tasks in this organization waiting on you: questions, reviews, approvals, assignments, mentions, and your drafts.', 'for:me'],
       ['inbox', 'Inbox', 'What needs you in every organization, plus notices. The bell counts what you haven’t read.', 'bell, notifications, /api/inbox'],

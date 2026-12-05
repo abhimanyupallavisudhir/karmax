@@ -286,7 +286,21 @@ export interface InboxItem {
   readAt?: number;
   /** Resource-backed asks use the inbox without manufacturing a task merely to
    * carry a notification. */
-  subject?: CredentialNotice | ComputeNotice;
+  subject?: CredentialNotice | ComputeNotice | BillingNotice;
+}
+
+/** A subscription's payment failed (src/billing/past-due.ts, DB-5). */
+export interface BillingNotice {
+  kind: 'billing';
+  stage: 'past_due';
+  /** When the payment first failed: one notice per episode. */
+  pastDueAt: number;
+  /** When what the subscription pays for stops unless it is paid. */
+  graceEndsAt: number;
+  /** What stops then, in words ("Team, 2 seats and 1 storage pack"). */
+  stops: string;
+  /** What is owed, when the provider said (cents, tax included). */
+  owedCents?: number;
 }
 
 /** An organization's managed compute credit is spent (src/world/compute-notices.ts). */
