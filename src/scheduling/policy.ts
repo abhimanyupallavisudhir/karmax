@@ -20,7 +20,8 @@ import type { SizeModel } from './size-model.js';
  *   price)]: a unit left in it keeps its weekly unit. A turn starts only on a
  *   login whose price its rank meets; near a reset the price falls to zero and
  *   what is left gets used.
- * - Where: the login whose quota is cheapest (least needed), then the one that
+ * - Where: the login holding the turn's session, when it can take the turn;
+ *   else the login whose quota is cheapest (least needed), then the one that
  *   served the tree last (its prompt cache is warm there), then the soonest reset.
  *
  * Times are minutes since the epoch; quota is in API-equivalent dollars (each
@@ -102,6 +103,9 @@ export interface TurnRequest {
   requestedAt: number;
   /** Logins it may use, in its credential order. */
   logins: string[];
+  /** The login holding this agent's session (its last turn ran there): its
+   *  prompt cache is warm there and its context needs no carrying over. */
+  sessionLogin?: string;
 }
 
 export interface Forecast {
@@ -317,9 +321,14 @@ export function schedule(input: ScheduleInput, cache?: DemandCache): ScheduleRes
     const open = affordable.filter((l) => l.running < (l.maxConcurrent ?? params.maxConcurrent));
     if (open.length) {
       const sessionEnd = (l: LoginState) => { const w = windowOf(l, 'session'); return w ? expiry(w, now) : Infinity; };
-      // The quota least needed by better work first (rounded: tiny differences are noise), then a warm cache, then the soonest reset.
+      // The login holding the turn's session first: the work has a price it meets
+      // there, and only there is its session's prompt cache warm (a turn rereads
+      // its whole context on every request, at a tenth of the price when cached).
+      // Then the quota least needed by better work (rounded: tiny differences are
+      // noise), then the tree's warm cache, then the soonest reset.
       const cost = (l: LoginState) => Math.round(priceOf(l, rank).session / Math.max(rank, 1e-12) * 100);
-      open.sort((a, b) => cost(a) - cost(b)
+      open.sort((a, b) => Number(b.id === request.sessionLogin) - Number(a.id === request.sessionLogin)
+        || cost(a) - cost(b)
         || Number(b.id === tree.lastLogin) - Number(a.id === tree.lastLogin)
         || sessionEnd(a) - sessionEnd(b));
       const login = open[0]!;

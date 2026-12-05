@@ -1438,6 +1438,37 @@ export function hostHoldsSession(root: string, provider: Provider, session: stri
   try { return hostHistoryFiles(root, provider, session).length > 0; } catch { return false; }
 }
 
+/**
+ * Carry a Claude Code session to another login: copy its transcript from the
+ * config home of the login that made it (`from`) into the one that will resume
+ * it (`to`), at the same path (the world's working directory names it), so
+ * `--resume` finds it there and a sandbox is seeded with it. Nothing in a
+ * transcript is the login's own: Opus thinking blocks are bound to the model
+ * and the conversation, and where a model binds them to the account (Sonnet
+ * and Haiku 5.5, Fable 5.2) the API drops another account's blocks and the
+ * request goes on with the text, tool calls and results. A session is
+ * append-only and `from` holds its last turn, so its copy replaces any other
+ * at `to`, except one that extends it (an earlier attempt of this very turn
+ * ran there), as a retry on the same login would resume that. False: `from`
+ * holds no such transcript.
+ */
+export function carryClaudeSession(from: string, to: string, session: string): boolean {
+  if (path.resolve(from) === path.resolve(to)) return hostHoldsSession(to, 'claude', session);
+  let files: Array<{ relative: string; content: Buffer }>;
+  try { files = hostHistoryFiles(from, 'claude', session); } catch { return false; }
+  if (!files.length) return false;
+  const root = path.resolve(to);
+  for (const file of files) {
+    const destination = path.resolve(root, file.relative);
+    if (!destination.startsWith(root + path.sep)) continue;
+    let held: Buffer | undefined;
+    try { held = fs.readFileSync(destination); } catch { held = undefined; }
+    if (held && held.length >= file.content.length && held.subarray(0, file.content.length).equals(file.content)) continue;
+    atomicPrivateWrite(destination, file.content);
+  }
+  return true;
+}
+
 function hostHistoryFiles(root: string, provider: Provider, session?: string): Array<{ relative: string; content: Buffer }> {
   const files: Array<{ relative: string; content: Buffer }> = [];
   if (session && provider === 'codex') {

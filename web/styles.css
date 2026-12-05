@@ -5763,12 +5763,6 @@ a.att-ex:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; 
   .ops-alert-t { white-space: normal; flex-basis: 100%; padding-left: 22px; }
 }
 
-/* Where a long-running task's agent started a fresh session (wiki features/long-running). */
-.session-marker { margin: 10px 0; font-size: var(--fs-12); color: var(--ink-3); display: flex; align-items: center; gap: 8px; cursor: default; }
-.session-marker::before, .session-marker::after { content: ''; flex: 1; border-top: 1px dashed var(--line); }
-.session-marker::after { order: 3; }
-.session-marker > span:first-child { white-space: nowrap; }
-
 /* The agent's Notes in the rail (wiki features/long-running). */
 .notes-card .notes-body { max-height: 320px; overflow: auto; font-size: var(--fs-13); padding-right: 4px; }
 .notes-card .notes-empty { font-size: var(--fs-12); color: var(--ink-3); }

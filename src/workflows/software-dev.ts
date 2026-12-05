@@ -3803,7 +3803,11 @@ async function softwareDevImpl(
         // (§2.5). When we do, the session already holds the first `seen` messages
         // (everything delivered on prior turns), so send only the delta after them —
         // a follow-up reaches the agent as a follow-up, not the whole conversation.
-        const resume = sessionMatchesHome(accountConfigHome) ? session : undefined;
+        // Another login's session is handed over with the home that made it: the
+        // turn carries it to this login (a Claude transcript), else starts afresh.
+        const matches = sessionMatchesHome(accountConfigHome);
+        const carryFrom = !matches && session && sessionHome && patched('software-dev-carry-session-v1') ? sessionHome : undefined;
+        const resume = matches || carryFrom ? session : undefined;
         deliveredNow = msgs.length; // everything queued up to this instant is delivered
         return agentTurns.runAgentTurn({
           taskId,
@@ -3812,6 +3816,7 @@ async function softwareDevImpl(
           worldHandle: world as any,
           ...turnMessages(msgs, 'do'),
           session: resume,
+          ...(carryFrom ? { sessionHome: carryFrom } : {}),
           deliveredMessages: resume ? seen : 0,
           ...(freshSessionCause && !resume ? { freshSessionCause } : {}),
           task: liveInput,
