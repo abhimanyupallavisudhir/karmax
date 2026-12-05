@@ -32263,6 +32263,7 @@ function inboxRowLabel(item) {
     if (item.subject.hibernateAt) return `Out of credits — ${computers} hibernate ${new Date(item.subject.hibernateAt).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}`;
     return item.subject.trial ? 'Free trial over — choose a plan' : `Out of credits — renew ${new Date(item.subject.renewsAt).toLocaleDateString()}`;
   }
+  if (item.subject?.kind === 'billing') return `Payment failed — pay by ${new Date(item.subject.graceEndsAt).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}`;
   if (item.subject?.kind === 'storage') return item.subject.stage === 'deleted'
     ? 'Stored data deleted to fit the limit'
     : `Over the storage limit — free space by ${new Date(item.subject.deleteAt).toLocaleDateString()}`;
@@ -32278,6 +32279,7 @@ function inboxTitle(item, fallback = item.kind) {
   if (item.subject?.kind === 'credential') return `${item.subject.provider}:${item.subject.account}`;
   if (item.subject?.kind === 'storage') return `Storage · ${formatBytes(item.subject.retainedBytes)} of ${formatBytes(item.subject.quotaBytes)}`;
   if (item.subject?.kind === 'compute') return `${siteName()} credits · $${(item.subject.usedMicros / 1e6).toFixed(2)} of $${(item.subject.creditMicros / 1e6).toFixed(2)}`;
+  if (item.subject?.kind === 'billing') return `Plan & billing · ${item.subject.stops} stop${/ and |s$/.test(item.subject.stops) ? '' : 's'} unless paid`;
   if (item.subject?.kind === 'service-limit') return item.subject.level === 'failed' ? `${item.subject.serviceName} · ${item.subject.error}`
     : `${item.subject.serviceName} · ${item.subject.label} ${limitAmount(item.subject.used, item.subject.unit)} of ${limitAmount(item.subject.limit, item.subject.unit, true)}`;
   return item.task?.title || item.resource?.name || fallback;
@@ -33495,7 +33497,7 @@ function markInboxItemRead(item) {
 function inboxItemRoute(item) {
   if (item?.subject?.kind === 'credential') return `${globalRoute('organization', organizationById(item.organizationId))}#settings-agents`;
   if (item?.subject?.kind === 'storage') return `${globalRoute('organization', organizationById(item.organizationId))}#settings-storage`;
-  if (item?.subject?.kind === 'compute') return `${globalRoute('organization', organizationById(item.organizationId))}#settings-plan`;
+  if (item?.subject?.kind === 'compute' || item?.subject?.kind === 'billing') return `${globalRoute('organization', organizationById(item.organizationId))}#settings-plan`;
   if (item?.subject?.kind === 'service-limit') return `${installationRoute()}#installation-limits`;
   const project = item?.task && projectById(item.task.projectId);
   if (!project) return null;
@@ -35345,6 +35347,46 @@ function planMoney(cents) {
   return `$${Number.isInteger(value) ? value : value.toFixed(2)}`;
 }
 function planDollars(micros) { return `$${(Number(micros || 0) / 1e6).toFixed(2)}`; }
+function planCents(cents) { return `$${(Number(cents || 0) / 100).toFixed(2)}`; }
+// Every price is before tax (DB-4): the tax depends on where the payer is, and
+// is shown, exactly, before any charge is confirmed.
+const PLAN_TAX = '<span class="plan-tax" title="Tax depends on where you are. You see it before you pay.">+ tax</span>';
+function paymentProcessorNote() {
+  return S.launch?.checkoutDisclosures?.processorDisclosure || 'Payments are handled by Paddle; your bank may show "Paddle".';
+}
+// A charge's confirm (DB-3): what it costs now with tax, then a month, from
+// Paddle's own preview; the price before tax when it can't say.
+function chargeConfirmText(what, preview, fallback) {
+  const day = (ms) => new Date(ms).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+  const lines = [what];
+  if (preview?.now) lines.push(`Now: ${planCents(preview.now.totalCents)} (${planCents(preview.now.subtotalCents)} + ${planCents(preview.now.taxCents)} tax).`);
+  else if (preview?.creditCents) lines.push(`Now: ${planCents(preview.creditCents)} credited for the rest of this period.`);
+  else if (!preview && fallback) lines.push(fallback);
+  if (preview?.next) lines.push(`Then ${planCents(preview.next.totalCents)} a month with tax, next on ${day(preview.next.at)}.`);
+  lines.push(paymentProcessorNote());
+  return lines.join('\n');
+}
+// What stops when a past-due subscription's grace ends (past-due.ts pastDueStops).
+function pastDueStops(state) {
+  const plural = (count, word) => `${count} ${word}${count === 1 ? '' : 's'}`;
+  const parts = [];
+  if (state.billedPlan && state.billedPlan !== 'free') parts.push(`${state.catalog?.find((plan) => plan.id === state.billedPlan)?.name || 'The'} plan`);
+  if (state.teamSeats?.paid) parts.push(plural(state.teamSeats.paid, state.billedPlan === 'team' ? 'extra seat' : 'seat'));
+  if (state.storagePacks) parts.push(plural(state.storagePacks, 'storage pack'));
+  if (state.monthlyComputePacks) parts.push(plural(state.monthlyComputePacks, 'monthly $10 pack'));
+  if (!parts.length) return 'What this subscription pays for stops';
+  const list = parts.length === 1 ? parts[0] : `${parts.slice(0, -1).join(', ')} and ${parts.at(-1)}`;
+  return `${list[0].toUpperCase()}${list.slice(1)} stop${parts.length === 1 && !/s$/.test(parts[0]) ? 's' : ''}`;
+}
+// DB-2: the next bill, its lines and tax (GET …/subscription/next-bill).
+function planNextBillRow(bill) {
+  if (!bill) return '';
+  const day = new Date(bill.at).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
+  const info = [['Lines', planLines(bill.lines.map((line) => [planCents(line.subtotalCents),
+      `${line.quantity > 1 ? `${line.quantity} × ` : ''}${line.name}${line.prorated ? ' · prorated' : ''}`]))],
+    ['Tax', esc(planCents(bill.taxCents))], ['Total', esc(planCents(bill.totalCents))]];
+  return planRow('next-bill', 'Next bill', info, `<span class="setting-value"><b>${esc(planCents(bill.totalCents))}</b><span class="setting-muted">on ${esc(day)} · ${esc(planCents(bill.taxCents))} tax incl.</span></span>`);
+}
 function planMeter(used, limit) {
   if (!limit) return '';
   const pct = Math.min(100, (Number(used) || 0) / limit * 100);
@@ -35410,6 +35452,7 @@ function openPlanCheckoutDialog(title, price, order, post) {
   overlay.innerHTML = `<div class="modal-card plan-checkout-dialog" role="dialog" aria-modal="true" aria-label="${esc(title)}">
     <div class="modal-head"><b>${esc(title)}</b><button class="icon-btn plan-checkout-close" type="button" aria-label="Close">×</button></div>
     <p class="plan-checkout-price">${esc(price)}</p>
+    <p class="setting-muted">${esc(paymentProcessorNote())}</p>
     <div class="plan-terms">${policyAcceptanceMarkup('checkout', 'checkout-policy-acceptance')} ${checkoutTermsTip()}</div>
     <div class="modal-actions"><button class="btn plan-checkout-cancel" type="button">Cancel</button><button class="btn primary plan-checkout-go" type="button">Checkout</button></div>
   </div>`;
@@ -35428,6 +35471,79 @@ function openPlanCheckoutDialog(title, price, order, post) {
   });
   document.body.appendChild(overlay); document.addEventListener('keydown', keydown);
   overlay.querySelector('#checkout-policy-acceptance').focus();
+}
+// Buy credit packs: how many, the total today with tax (Paddle's preview), then
+// one charge to the saved card — or a checkout where there is none, or when the
+// bank turns the saved card down.
+function openCreditDialog(state, post, reload) {
+  const pack = state.computePack;
+  const name = planPackName('compute', pack);
+  let packs = 1, checkout = state.credit?.method === 'checkout', seq = 0;
+  const overlay = document.createElement('div'); overlay.className = 'modal-overlay';
+  overlay.innerHTML = `<div class="modal-card plan-checkout-dialog credit-dialog" role="dialog" aria-modal="true" aria-label="Buy ${esc(name)} packs">
+    <div class="modal-head"><b>Buy ${esc(name)} packs</b><button class="icon-btn credit-close" type="button" aria-label="Close">×</button></div>
+    <p class="credit-count"><span class="pack-stepper"><button class="icon-btn credit-less" aria-label="One fewer">−</button><b class="credit-packs">1</b><button class="icon-btn credit-more" aria-label="One more">+</button></span>
+      <span class="setting-muted credit-what"></span></p>
+    <p class="plan-checkout-price credit-total" aria-live="polite"></p>
+    <p class="setting-muted"><span title="${esc(`Used after the month’s credits, oldest first. Each pack lasts until used or ${pack.expiryMonths ?? 12} months.`)}">Charged once · lasts until used or ${esc(pack.expiryMonths ?? 12)} months ⓘ</span><br>${esc(paymentProcessorNote())}</p>
+    <p class="plan-note danger credit-error" hidden></p>
+    <div class="plan-terms credit-terms" hidden>${policyAcceptanceMarkup('checkout', 'credit-policy-acceptance')} ${checkoutTermsTip()}</div>
+    <div class="modal-actions"><button class="btn credit-cancel" type="button">Cancel</button><button class="btn credit-checkout" type="button" hidden>Pay at checkout instead</button><button class="btn primary credit-go" type="button">Buy</button></div>
+  </div>`;
+  const $o = (selector) => overlay.querySelector(selector);
+  const close = () => { document.removeEventListener('keydown', keydown); overlay.remove(); reload(); };
+  const keydown = (event) => { if (event.key === 'Escape') close(); };
+  const render = async () => {
+    const mine = ++seq;
+    $o('.credit-packs').textContent = String(packs);
+    $o('.credit-less').disabled = packs <= 1;
+    $o('.credit-more').disabled = packs >= (state.credit?.maxPacks ?? 100);
+    $o('.credit-what').textContent = `× ${planMoney(pack.priceCents)} = ${planDollars(packs * pack.creditMicros)} of ${siteName()} credits`;
+    $o('.credit-terms').hidden = !checkout;
+    const go = $o('.credit-go');
+    const subtotal = planCents(packs * pack.priceCents);
+    if (checkout) {
+      $o('.credit-total').textContent = `${subtotal} + tax, shown at checkout`;
+      go.textContent = 'Checkout'; go.disabled = false;
+      return;
+    }
+    $o('.credit-total').textContent = `${subtotal} + tax…`;
+    go.disabled = true;
+    try {
+      const result = await post('credit-preview', { packs });
+      if (mine !== seq) return;
+      const now = result.preview?.now;
+      $o('.credit-total').textContent = now ? `Total today ${planCents(now.totalCents)} (${planCents(now.subtotalCents)} + ${planCents(now.taxCents)} tax)` : `${subtotal} + tax`;
+      go.textContent = now ? `Buy for ${planCents(now.totalCents)}` : 'Buy';
+      go.disabled = false;
+    } catch (error) { if (mine === seq) { $o('.credit-total').textContent = `${subtotal} + tax`; go.textContent = 'Buy'; go.disabled = false; } }
+  };
+  overlay.addEventListener('click', (event) => { if (event.target === overlay) close(); });
+  $o('.credit-close').addEventListener('click', close);
+  $o('.credit-cancel').addEventListener('click', close);
+  $o('.credit-less').addEventListener('click', () => { packs = Math.max(1, packs - 1); void render(); });
+  $o('.credit-more').addEventListener('click', () => { packs += 1; void render(); });
+  $o('.credit-checkout').addEventListener('click', (event) => { checkout = true; event.currentTarget.hidden = true; $o('.credit-error').hidden = true; void render(); });
+  $o('.credit-go').addEventListener('click', async (event) => {
+    const button = event.currentTarget; button.disabled = true;
+    $o('.credit-error').hidden = true;
+    try {
+      if (checkout && !$o('#credit-policy-acceptance')?.checked) throw new Error('Accept the current policies to continue.');
+      const acceptance = checkout ? { accepted: true, versions: S.launch?.acceptance?.checkout || {} } : undefined;
+      const purchase = await post('credit', { packs, ...(checkout ? { checkout: true, acceptedPolicies: acceptance.accepted, policyVersions: acceptance.versions } : {}) });
+      if (purchase.checkoutUrl) { location.assign(purchase.checkoutUrl); return; }
+      toast(purchase.state === 'paid' ? `${planDollars(purchase.creditMicros)} of credits added` : 'Payment sent. The credits are added once Paddle confirms it.');
+      close();
+    } catch (error) {
+      // A card the bank turned down off-session may still pay with the payer there.
+      $o('.credit-error').textContent = error.message; $o('.credit-error').hidden = false;
+      $o('.credit-checkout').hidden = checkout;
+      button.disabled = false;
+    }
+  });
+  document.body.appendChild(overlay); document.addEventListener('keydown', keydown);
+  void render();
+  $o('.credit-go').focus();
 }
 function planBillingMarkup(e, state) {
   if (!e) return '<span class="task-sub">Plan information is temporarily unavailable.</span>';
@@ -35457,7 +35573,7 @@ function planBillingMarkup(e, state) {
   // What rides beside a gift: its seats, its packs, or both.
   const addOns = (state?.teamSeats?.paid && billed === 'free' ? (state?.storagePacks || state?.computePacks ? 'Seats & packs' : 'Seats') : 'Packs');
   const price = packsOnly ? `${addOns} ${planMoney(state.billedMonthlyPriceCents)}/month`
-    : (state?.gift && !subscribed) || e.plan === 'free' ? '' : `${planMoney(e.currentMonthlyPriceCents)}/month`;
+    : (state?.gift && !subscribed) || e.plan === 'free' ? '' : `${planMoney(state?.billedMonthlyPriceCents ?? e.currentMonthlyPriceCents)}/month`;
   const renews = (paying || packsOnly) && state.currentPeriodEnd
     ? ending ? ` · end ${day(state.currentPeriodEnd)}` : !state.cancelAtPeriodEnd ? ` · renews ${day(state.currentPeriodEnd)}` : '' : '';
   // More people need Team: a paid Individual changes plan, a gifted one buys Team.
@@ -35466,7 +35582,7 @@ function planBillingMarkup(e, state) {
     : giftCheckout && state.gift.plan === 'individual' ? `<button class="btn sm billing-buy" data-plan="team" ${disabled}>Upgrade to Team</button>`
     : paying && billed === 'team' ? `<button class="btn sm billing-change" data-plan="individual" ${disabled || (e.activeUsers > 1 ? 'disabled title="Remove other members first"' : '')}>Switch to Individual</button>` : '';
   const head = `<div class="plan-head"><span class="plan-name">${esc(e.planName)}</span>${statusChip ? `<span class="chip${state?.status === 'past_due' || state?.status === 'unpaid' ? ' failed' : statusChip === 'Gifted' ? ' gifted' : ''}">${esc(statusChip)}</span>` : ''}
-    <span class="setting-muted plan-price">${esc(price + renews)}</span><span class="label-row-fill"></span>
+    <span class="setting-muted plan-price">${price ? `${esc(price)} ${PLAN_TAX}${esc(renews)}` : esc(renews)}</span><span class="label-row-fill"></span>
     ${change}${subscribed || packsOnly ? `<button class="btn sm billing-portal" ${owner ? '' : disabled} title="Payment method and invoices">Billing</button>` : ''}
     ${paying && !state.cancelAtPeriodEnd ? `<button class="btn sm ghost billing-cancel" ${owner ? '' : disabled}>Cancel plan</button>` : ''}
     ${paying && state.cancelAtPeriodEnd ? `<button class="btn sm billing-resume" ${disabled} title="Withdraw the cancellation: the plan renews as before">Keep plan</button>` : ''}</div>`;
@@ -35481,7 +35597,7 @@ function planBillingMarkup(e, state) {
   const seatInfo = !seats?.total ? '' : [
     ['Seats', planLines([seats.gifted ? [String(seats.gifted), 'gifted'] : [String(seats.included || 1), `included with ${e.planName}`],
       seats.paid ? [String(seats.paid), 'bought'] : null])],
-    ['Each more', esc(`${seatPrice}/month: 5 more agents at once, 10 GB of storage and $3 of ${siteName()} credits a month.`)],
+    ['Each more', esc(`${seatPrice}/month + tax, charged for the rest of this month when added: 5 more agents at once, 10 GB of storage and $3 of ${siteName()} credits a month.`)],
     seats.gifted ? null : ['Joining', 'Someone who joins without a free seat is billed one.']];
   const unused = seats?.total && seats.total > members ? `<span class="setting-muted">${seats.total - members} free</span>` : '';
   const seatsPending = state?.seatDeficit && seats?.autoBill
@@ -35490,7 +35606,7 @@ function planBillingMarkup(e, state) {
   // Seats change on a paid Team, beside a gifted Team's subscription, or (the first) at checkout.
   const seatCheckout = Boolean(seats?.gifted) && giftCheckout;
   const canSeats = owner && seats?.total != null && (seatCheckout || ((paying && billed === 'team') || (packsOnly && state.gift?.plan === 'team')) && !busy);
-  const seatStepper = canSeats ? planStepper('seats', seats.total, `Each seat is ${seatPrice}/month`, seatCheckout, 'seat', Math.max(members, seats.included)) : '';
+  const seatStepper = canSeats ? planStepper('seats', seats.total, `Each seat is ${seatPrice}/month + tax`, seatCheckout, 'seat', Math.max(members, seats.included)) : '';
   const peopleRow = planRow('people', 'People', seatInfo, `<span class="setting-value"><b>${esc(people)}</b>${unused}${seatsFull}${e.overMemberLimit ? '<span class="warn">over the limit: agents are paused</span>' : ''}${seatsPending}</span>
     ${seatsPending || seatStepper ? `<span class="setting-actions">${seatsPending ? `<button class="btn sm billing-sync" ${disabled}>Bill seats</button>` : seatStepper}</span>` : ''}`,
   '', ' data-limit="people"');
@@ -35508,45 +35624,49 @@ function planBillingMarkup(e, state) {
       e.storagePacks ? [formatBytes(e.storagePacks * packBytes), packsOf(e.storagePacks, storageUnit)] : null,
       e.giftedStoragePacks ? [formatBytes(e.giftedStoragePacks * packBytes), `${packsOf(e.giftedStoragePacks, storageUnit)} · gifted`] : null])],
     ['Counts', 'Project data, saved task workspaces and review files.'],
-    canStorage ? ['More', esc(`${planMoney(storagePack.monthlyPriceCents)}/month for each ${storageUnit}.`)] : null];
+    canStorage ? ['More', esc(`${planMoney(storagePack.monthlyPriceCents)}/month + tax for each ${storageUnit}, charged for the rest of this month when added.`)] : null];
   const storageRow = planRow('storage', 'Storage credits', storageInfo,
     `<span class="setting-value">${planMeter(e.storageUsedBytes, e.storageQuotaBytes)}<span><b>${esc(formatBytes(e.storageUsedBytes ?? 0))}</b> <span class="setting-muted">of ${esc(formatBytes(e.storageQuotaBytes))}</span></span></span>
-    ${canStorage ? `<span class="setting-actions">${planStepper('storage', ending ? 0 : Number(state.storagePacks || 0), `Each ${storageUnit} is ${planMoney(storagePack.monthlyPriceCents)}/month`, giftCheckout, storageUnit)}</span>` : ''}`,
+    ${canStorage ? `<span class="setting-actions">${planStepper('storage', ending ? 0 : Number(state.storagePacks || 0), `Each ${storageUnit} is ${planMoney(storagePack.monthlyPriceCents)}/month + tax`, giftCheckout, storageUnit)}</span>` : ''}`,
     'plan-limit', ' data-limit="storage"');
   // Compute: only where the installation runs computers itself.
   let computeRow = '', topUpRow = '';
   if (e.compute) {
-    // Top-up credit lasts until used; holds are what computers running now have reserved.
+    // Packs (credit bought once) last until used or 12 months; holds are what computers running now have reserved.
     const topUp = Number(e.compute.topUpMicros || 0), held = Number(e.compute.heldMicros || 0);
     // A new organization's free trial: drawn first, usable until it ends.
     const trial = e.compute.trial, trialLive = Number(trial?.leftMicros || 0) > 0;
     const credit = Number(e.computeCreditMicros || 0) + topUp + Number(trial?.monthMicros || 0);
-    const pack = state?.computePack || { creditMicros: e.computePackCreditMicros, monthlyPriceCents: 1000 };
+    const pack = state?.computePack || { creditMicros: e.computePackCreditMicros, priceCents: 1000, expiryMonths: 12 };
+    const packName = planPackName('compute', pack);
     const providers = (e.compute.providers || []).map((id) => COMPUTER_PROVIDERS[id]?.name || id).join(', ');
-    const computeUnit = `${planPackName('compute', pack)} pack`;
     const packMicros = Number(pack.creditMicros ?? e.computePackCreditMicros ?? 0);
+    const monthlyPacks = Number(state?.monthlyComputePacks ?? e.computePacks ?? 0);
+    const prepaid = state?.prepaid;
     // Credits pay for tavya's computers, agents on its included models (and
     // model gateways), and what agents buy through tavya (generations, apps).
     const use = planCreditUse(e.compute.byProvider);
-    const canCompute = canPacks && state?.computePack?.available;
+    const buyable = owner && state?.computePack?.available && state?.credit?.method;
     const computeInfo = [
       ['Pays for', `<ul class="plan-list"><li>${esc(`Computers ${siteName()} runs for you${providers ? ` (${providers})` : ''}`)}</li>`
         + `<li>${esc(`Agents on ${siteName()}’s included models`)}</li><li>${esc(`What agents buy through ${siteName()}: images, video, speech, apps`)}</li></ul>`],
       credit ? ['This month', planLines([trial ? [planDollars(trial.creditMicros), `free trial · ${trialLive ? 'until' : 'ended'} ${day(trial.endsAt)}`] : null,
         e.includedComputeCreditMicros || !trial ? [planDollars(e.includedComputeCreditMicros), `with ${e.planName}`] : null,
-        e.computePacks ? [planDollars(e.computePacks * packMicros), packsOf(e.computePacks, computeUnit)] : null,
-        e.giftedComputePacks ? [planDollars(e.giftedComputePacks * packMicros), `${packsOf(e.giftedComputePacks, computeUnit)} · gifted`] : null,
-        topUp ? [planDollars(topUp), 'topped up · kept until used'] : null])] : null,
+        monthlyPacks ? [planDollars(monthlyPacks * packMicros), `${packsOf(monthlyPacks, 'monthly $10 pack')}${state?.monthlyComputePacksUntil ? ` · until ${day(state.monthlyComputePacksUntil)}` : ''}`] : null,
+        e.giftedComputePacks ? [planDollars(e.giftedComputePacks * packMicros), 'gifted a month'] : null,
+        topUp ? [planDollars(topUp), `${packName} packs`] : null])] : null,
+      prepaid?.balanceMicros ? ['Packs', planLines([[planDollars(prepaid.balanceMicros), 'left'],
+        prepaid.nextExpiry ? [planDollars(prepaid.nextExpiry.micros), `expires ${day(prepaid.nextExpiry.at)}`] : null])] : null,
       use.computers || use.models || use.apps || held ? ['Used', planLines([use.computers ? [planDollars(use.computers), 'computers'] : null,
         use.models ? [planDollars(use.models), 'agents and models'] : null, use.apps ? [planDollars(use.apps), 'apps and media'] : null,
         held ? [planDollars(held), 'held for work running now'] : null])] : null,
       ['Price', esc('Twice what providers charge: a 2 CPU · 2 GB E2B computer is about $0.27 an hour. Your own accounts and logins cost nothing here.')],
-      credit && !(trialLive && !e.computeCreditMicros && !topUp) ? ['Renews', esc(day(e.compute.to))] : null,
-      canCompute ? ['More', esc(`${planMoney(pack.monthlyPriceCents)}/month for each ${computeUnit}${state?.autoTopUp?.offered ? ', or turn on auto top-up' : ''}.`)] : null];
+      credit && !(trialLive && !e.computeCreditMicros && !topUp) ? ['Renews', esc(`${day(e.compute.to)}; packs don’t renew`)] : null,
+      state?.computePack?.available ? ['Packs', esc(`${packName} of credits for ${planMoney(pack.priceCents)} + tax, charged once. Used after the month’s credits, oldest first; each lasts until used or ${pack.expiryMonths ?? 12} months.`)] : null];
     computeRow = planRow('compute', `${siteName()} credits`, computeInfo,
       `<span class="setting-value">${credit ? `${planMeter(Number(e.compute.usedMicros || 0) + held, credit)}<span><b>${esc(planDollars(e.compute.usedMicros))}</b> <span class="setting-muted">of ${esc(planDollars(credit))} ${trialLive && !e.computeCreditMicros && !topUp ? `· free until ${esc(day(trial.endsAt))}` : 'this month'}</span></span>`
         : '<span class="setting-muted">With a paid plan</span>'}</span>
-      ${canCompute ? `<span class="setting-actions">${planStepper('compute', ending ? 0 : Number(state.computePacks || 0), `Each ${computeUnit} adds ${planPackName('compute', pack)} of ${siteName()} credits a month for ${planMoney(pack.monthlyPriceCents)}/month`, giftCheckout, computeUnit)}</span>` : ''}`,
+      ${buyable ? `<span class="setting-actions"><button class="btn sm billing-credit" ${busy ? disabled : ''} title="${esc(`${packName} of credits for ${planMoney(pack.priceCents)} + tax`)}">Buy ${esc(packName)} packs</button></span>` : ''}`,
       'plan-limit', ' data-limit="compute"');
     // Auto top-up: once offered (its billing terms approved), or while on.
     const auto = state?.autoTopUp;
@@ -35556,7 +35676,7 @@ function planBillingMarkup(e, state) {
       const cap = Math.round(Number(auto.capCents || 0) / 100);
       const paused = auto.enabled && auto.pausedUntil > Date.now()
         ? `<span class="warn" title="${esc(auto.lastError || '')}">Card declined · retries ${esc(day(auto.pausedUntil))}</span>` : '';
-      topUpRow = planRow('auto-top-up', 'Auto top-up', `When ${siteName()} credits run low, buy ${amount} more at once on the saved card, up to this much a month. Top-ups last until used.`,
+      topUpRow = planRow('auto-top-up', 'Auto top-up', `When ${siteName()} credits run low, buy a ${amount} pack (+ tax) at once on the saved card, up to this much a month before tax.`,
         `<span class="setting-value"><input class="toggle billing-auto-topup" type="checkbox" aria-label="Auto top-up" ${auto.enabled ? 'checked' : ''} ${editable ? '' : disabled || 'disabled'}>
           <span class="setting-muted">up to $</span><input id="billing-auto-cap" class="plan-gift-count" type="number" min="${Math.ceil(auto.amountCents / 100)}" max="10000" step="${Math.ceil(auto.amountCents / 100)}" value="${esc(cap)}" aria-label="Monthly limit in dollars" ${editable ? '' : 'disabled'}><span class="setting-muted">/month${auto.spentCents ? ` · ${esc(planMoney(auto.spentCents))} this month` : ''}</span>${paused}</span>`, '', ' data-limit="auto-top-up"');
     }
@@ -35565,13 +35685,20 @@ function planBillingMarkup(e, state) {
   const notes = [];
   const returned = new URLSearchParams(location.search).get('billing');
   if (returned === 'success' && !subscribed && !packsOnly) notes.push(['ok', 'Payment received. It applies as soon as the payment provider confirms it.']);
-  if (['past_due', 'unpaid', 'paused', 'incomplete'].includes(state?.status)) {
-    const grace = state.access === 'grace' && state.graceEndsAt ? ` The plan continues until ${day(state.graceEndsAt)}.` : '';
-    notes.push(['danger', `${state.lastError || 'Update the payment method in Billing.'}${grace}`]);
-  }
+  if (returned === 'credit') notes.push(['ok', 'Payment received. The credits are added as soon as Paddle confirms it.']);
+  if (returned === 'paid' && state?.status === 'past_due') notes.push(['ok', 'Payment received. It shows here once Paddle confirms it.']);
+  // DB-6: the date it stops and Pay now, whatever a gift covers.
+  if (state?.status === 'past_due') {
+    notes.push(['danger-action', `Payment failed. ${esc(state.graceEndsAt && state.graceEndsAt > Date.now() ? `${pastDueStops(state)} on ${day(state.graceEndsAt)} unless paid.` : `${pastDueStops(state)} until it is paid.`)} <button class="btn sm primary billing-pay" ${owner ? '' : 'disabled title="Only an organization owner can pay"'}>Pay now</button>`]);
+  } else if (['unpaid', 'paused', 'incomplete'].includes(state?.status)) notes.push(['danger', state.lastError || 'Update the payment method in Billing.']);
+  // A credit-pack purchase under way: being paid, or a checkout still to pay.
+  const underWay = state?.credit?.underWay;
+  if (underWay?.checkoutUrl) notes.push(['', `A checkout for ${esc(underWay.packs)} ${esc(planPackName('compute', state.computePack))} pack${underWay.packs === 1 ? '' : 's'} is open. <a class="btn sm" href="${esc(underWay.checkoutUrl)}">Pay</a> <button class="btn sm ghost billing-credit-cancel" data-id="${esc(underWay.id)}" ${owner ? '' : 'disabled'}>Cancel</button>`]);
+  else if (underWay) notes.push(['warn', `Confirming the payment for ${esc(underWay.packs)} pack${underWay.packs === 1 ? '' : 's'}…`]);
   if (busy) notes.push(['warn', `A billing change is waiting for confirmation. <button class="btn sm billing-reconcile" ${owner ? '' : 'disabled'}>Check</button>`]);
   if (state?.pendingCheckout && !subscribed && !packsOnly) notes.push(['', `A checkout is still open. <button class="btn sm billing-cancel-checkout" ${owner ? '' : 'disabled'}>Cancel it</button>`]);
-  const noteHtml = notes.map(([tone, html]) => `<p class="plan-note ${tone}">${tone === 'warn' || tone === '' ? html : esc(html)}</p>`).join('');
+  const noteHtml = notes.map(([tone, html]) => tone === 'danger-action' ? `<p class="plan-note danger">${html}</p>`
+    : `<p class="plan-note ${tone}">${tone === 'warn' || tone === '' ? html : esc(html)}</p>`).join('');
   // Choosing a plan (Free, nothing gifted).
   let choices = '';
   if (state?.managed && !subscribed && !state.gift) {
@@ -35585,7 +35712,7 @@ function planBillingMarkup(e, state) {
         per(`${plan.maxActiveAgentRuns} agents at once`, plan.additionalActiveUserAgentRuns),
         per(`${formatBytes(plan.storageBytes)} storage`, plan.additionalActiveUserStorageBytes && formatBytes(plan.additionalActiveUserStorageBytes)),
         ...(e.compute ? [per(`${dollars(plan.computeCreditMicros)} ${siteName()} credits a month`, plan.additionalActiveUserComputeCreditMicros && dollars(plan.additionalActiveUserComputeCreditMicros))] : [])];
-      return `<div class="plan-choice" data-plan="${esc(plan.id)}"><div class="plan-choice-head"><b>${esc(plan.name)}</b><span>${esc(planMoney(plan.monthlyBasePriceCents))}<small>/month${team ? ` + ${planMoney(plan.monthlyAdditionalActiveUserPriceCents)}/person` : ''}</small></span></div>
+      return `<div class="plan-choice" data-plan="${esc(plan.id)}"><div class="plan-choice-head"><b>${esc(plan.name)}</b><span>${esc(planMoney(plan.monthlyBasePriceCents))}<small>/month${team ? ` + ${planMoney(plan.monthlyAdditionalActiveUserPriceCents)}/person` : ''} ${PLAN_TAX}</small></span></div>
         <ul>${items.map((item) => `<li>${esc(item)}</li>`).join('')}</ul>
         ${packsOnly ? `<button class="btn sm primary billing-change" data-plan="${esc(plan.id)}" ${disabled}>Choose ${esc(plan.name)}</button>`
           : `<button class="btn sm primary billing-checkout" data-plan="${esc(plan.id)}" ${ready && owner ? '' : `disabled title="${esc(!owner ? 'Only an organization owner can choose a plan' : 'Checkout isn’t open yet')}"`}>Choose ${esc(plan.name)}</button>`}</div>`;
@@ -35604,15 +35731,16 @@ function planBillingMarkup(e, state) {
     ${planRow('gift-storage', `${esc(planPackName('storage', storagePack))} packs`, `${formatBytes(storagePack.bytes)} of storage credits each, on any plan, until set to 0. Nothing is billed.`, `<span class="setting-value">
       <input id="billing-gift-packs" type="number" min="0" max="1000" step="1" value="${esc(state.giftedStoragePacks || 0)}" class="plan-gift-count" aria-label="Gifted storage packs"></span>
       <span class="setting-actions"><button class="btn sm billing-gift-packs" data-kind="storage">Save</button></span>`)}
-    ${planRow('gift-compute', `${esc(planPackName('compute', state.computePack ?? { creditMicros: e.computePackCreditMicros }))} credit packs`, `${planDollars(state.computePack?.creditMicros ?? e.computePackCreditMicros)} of ${siteName()} credits a month each, on any plan, until set to 0. Nothing is billed.`, `<span class="setting-value">
+    ${planRow('gift-compute', 'Monthly credits', `${planDollars(state.computePack?.creditMicros ?? e.computePackCreditMicros)} of ${siteName()} credits a month each, on any plan, until set to 0. Nothing is billed.`, `<span class="setting-value">
       <input id="billing-gift-compute" type="number" min="0" max="1000" step="1" value="${esc(state.giftedComputePacks || 0)}" class="plan-gift-count" aria-label="Gifted compute packs"></span>
       <span class="setting-actions"><button class="btn sm billing-gift-packs" data-kind="compute">Save</button></span>`)}
     ${computePrice ? planRow('markup', 'Markup', `Over what providers charge, for everything this organization's ${siteName()} credits pay for. Applies from now on. Empty: the default, ${computePrice.defaultMarkupPercent}%.`, `<span class="setting-value">
       <input id="billing-compute-markup" type="number" min="0" max="1000" step="1" value="${computePrice.markupPercent ?? ''}" placeholder="${esc(computePrice.defaultMarkupPercent)}" class="plan-gift-count" aria-label="Compute markup"><span class="setting-muted">%</span></span>
       <span class="setting-actions"><button class="btn sm billing-compute-markup">Save</button></span>`) : ''}
   </div></details>` : '';
-  return `${head}${noteHtml}<div class="setting-rows ruled plan-limits">${peopleRow}${agentsRow}${storageRow}${computeRow}${topUpRow}</div>${choices}${gifts}
-    ${subscribed || packsOnly ? `<p class="plan-foot setting-muted">Separate from the cards agents pay with. <a href="/legal/billing" data-public>Billing terms</a></p>` : ''}`;
+  const nextBill = (paying || packsOnly) && !ending ? `<div data-next-bill>${planNextBillRow(S.planNextBill?.[state.organizationId ?? ''])}</div>` : '';
+  return `${head}${noteHtml}<div class="setting-rows ruled plan-limits">${nextBill}${peopleRow}${agentsRow}${storageRow}${computeRow}${topUpRow}</div>${choices}${gifts}
+    ${subscribed || packsOnly || state?.computePack?.available ? `<p class="plan-foot setting-muted">${esc(paymentProcessorNote())} Separate from the cards agents pay with. <a href="/legal/billing" data-public>Billing terms</a></p>` : ''}`;
 }
 
 // Into Organization settings' card, or (profileBillingRow) an organization's
@@ -35625,6 +35753,7 @@ async function hydratePlanAndBilling(organizationId, box = $('#org-plan')) {
     storeApp() ? null : api(`${base}/subscription/status`).catch(() => null)]);
   if (!box.isConnected || (box.id === 'org-plan' && S.organizationId !== organizationId)) return;
   const giftsOpen = box.querySelector('.plan-operator')?.open;
+  if (state) state.organizationId = organizationId;
   box.innerHTML = planBillingMarkup(entitlements, state?.managed ? state : null);
   if (giftsOpen && box.querySelector('.plan-operator')) box.querySelector('.plan-operator').open = true;
   wirePlanInfo(box);
@@ -35642,11 +35771,16 @@ async function hydratePlanAndBilling(organizationId, box = $('#org-plan')) {
     location.assign(result.url);
   });
   act('.billing-portal', async () => { location.assign((await post('portal')).url); });
+  // What a change costs now, with tax (DB-3): Paddle's preview, read before the confirm.
+  const preview = async (change) => (await post('preview', change).catch(() => ({ preview: null }))).preview;
   act('.billing-change', async (button) => {
-    const name = state?.catalog?.find((plan) => plan.id === button.dataset.plan)?.name || button.dataset.plan;
-    if (!confirm(`Change to ${name}? The difference is prorated on your next bill.`)) return;
+    const plan = state?.catalog?.find((entry) => entry.id === button.dataset.plan);
+    const name = plan?.name || button.dataset.plan;
+    if (!confirm(chargeConfirmText(`Change to ${name}?`, await preview({ plan: button.dataset.plan }),
+      plan ? `${planMoney(plan.monthlyBasePriceCents)}/month + tax, the difference charged now for the rest of this month.` : ''))) return;
     await post('change', { plan: button.dataset.plan }); toast('Plan change sent. It applies once payment is confirmed.');
   });
+  act('.billing-pay', async () => { location.assign((await post('pay')).url); });
   act('.billing-cancel', async () => {
     if (!confirm('Cancel the plan at the end of this billing period?')) return;
     await post('cancel'); toast('Cancellation sent.');
@@ -35655,7 +35789,8 @@ async function hydratePlanAndBilling(organizationId, box = $('#org-plan')) {
   act('.billing-seats', async (button) => {
     const seats = Number(button.dataset.packs);
     const price = planMoney(state.teamSeats?.priceCents ?? 500);
-    if (!confirm('add' in button.dataset ? `Add a seat for ${price}/month?` : `Remove an unused seat (${price}/month)?`)) return;
+    if (!confirm(chargeConfirmText('add' in button.dataset ? 'Add a seat?' : 'Remove an unused seat?', await preview({ seats }),
+      `${price}/month + tax${'add' in button.dataset ? ', charged now for the rest of this month' : ''}.`))) return;
     await post('seats', { seats }); toast('Sent. It applies once payment is confirmed.');
   });
   act('.billing-cancel-checkout', async () => {
@@ -35678,25 +35813,44 @@ async function hydratePlanAndBilling(organizationId, box = $('#org-plan')) {
     const kind = button.dataset.kind;
     const next = Number(button.dataset.packs);
     const { pack, name } = packOffer(kind);
-    if (!confirm('add' in button.dataset ? `Add a ${name} for ${planMoney(pack.monthlyPriceCents)}/month?` : `Remove a ${name} (${planMoney(pack.monthlyPriceCents)}/month)?`)) return;
+    if (!confirm(chargeConfirmText('add' in button.dataset ? `Add a ${name}?` : `Remove a ${name}?`, kind === 'storage' ? await preview({ storagePacks: next }) : null,
+      `${planMoney(pack.monthlyPriceCents)}/month + tax${'add' in button.dataset ? ', charged now for the rest of this month' : ''}.`))) return;
     await post(`${kind}-packs`, { packs: next }); toast('Sent. It applies once payment is confirmed.');
   });
+  // Credit packs: bought once, charged at once (DB-3: the total with tax first).
+  box.querySelectorAll('.billing-credit').forEach((button) => button.addEventListener('click', () => openCreditDialog(state, post, reload)));
+  act('.billing-credit-cancel', async (button) => {
+    if (!confirm('Cancel the open checkout? Its payment link stops working.')) return;
+    await post('credit-cancel', { id: button.dataset.id }); toast('Checkout canceled.');
+  });
+  // The e-mail's "Buy a pack" link opens the purchase at once (…/settings?buy=credit).
+  const url = new URL(location.href);
+  if (url.searchParams.get('buy') === 'credit' && box.querySelector('.billing-credit')) {
+    url.searchParams.delete('buy'); history.replaceState(history.state, '', url.toString());
+    openCreditDialog(state, post, reload);
+  }
+  // DB-2: the next bill, read from Paddle (cached there) after the card shows.
+  const nextBillSlot = box.querySelector('[data-next-bill]');
+  if (nextBillSlot) api(`${base}/subscription/next-bill`).then((result) => {
+    S.planNextBill = { ...(S.planNextBill || {}), [organizationId]: result.nextBill };
+    if (nextBillSlot.isConnected) { nextBillSlot.innerHTML = planNextBillRow(result.nextBill); wirePlanInfo(nextBillSlot); }
+  }).catch(() => undefined);
   box.querySelectorAll('.billing-buy').forEach((button) => button.addEventListener('click', () => {
     if (button.dataset.plan) {
       const team = state.catalog.find((plan) => plan.id === button.dataset.plan);
       openPlanCheckoutDialog(`Upgrade to ${team.name}`,
-        `${planMoney(team.monthlyBasePriceCents)}/month + ${planMoney(team.monthlyAdditionalActiveUserPriceCents)} per extra person`, { plan: team.id }, post);
+        `${planMoney(team.monthlyBasePriceCents)}/month + ${planMoney(team.monthlyAdditionalActiveUserPriceCents)} per extra person, + tax`, { plan: team.id }, post);
       return;
     }
     const kind = button.dataset.kind;
     if (kind === 'seats') {
       const extra = Number(button.dataset.packs) - Number(state.teamSeats?.included || 0);
       openPlanCheckoutDialog(extra === 1 ? 'Add a seat' : `Add ${extra} seats`,
-        `${extra === 1 ? 'One more person' : `${extra} more people`} on Team for ${planMoney((state.teamSeats?.priceCents ?? 500) * extra)}/month`, { seats: extra }, post);
+        `${extra === 1 ? 'One more person' : `${extra} more people`} on Team for ${planMoney((state.teamSeats?.priceCents ?? 500) * extra)}/month + tax`, { seats: extra }, post);
       return;
     }
     const { pack, name, what } = packOffer(kind);
-    openPlanCheckoutDialog(`Add a ${name}`, `${what[0].toUpperCase()}${what.slice(1)} for ${planMoney(pack.monthlyPriceCents)}/month`,
+    openPlanCheckoutDialog(`Add a ${name}`, `${what[0].toUpperCase()}${what.slice(1)} for ${planMoney(pack.monthlyPriceCents)}/month + tax`,
       { [`${kind}Packs`]: 1 }, post);
   }));
   const autoTopUp = async (body) => {
@@ -35705,7 +35859,7 @@ async function hydratePlanAndBilling(organizationId, box = $('#org-plan')) {
   };
   box.querySelector('.billing-auto-topup')?.addEventListener('change', async (event) => {
     const auto = state.autoTopUp;
-    if (event.target.checked && !confirm(`Charge ${planMoney(auto.amountCents)} to the saved card each time ${siteName()} credits run low, up to ${planMoney(auto.capCents)} a month?`)) {
+    if (event.target.checked && !confirm(`Buy a ${planMoney(auto.amountCents)} pack (+ tax) on the saved card each time ${siteName()} credits run low, up to ${planMoney(auto.capCents)} a month before tax?\n${paymentProcessorNote()}`)) {
       event.target.checked = false; return;
     }
     await autoTopUp({ enabled: event.target.checked });
