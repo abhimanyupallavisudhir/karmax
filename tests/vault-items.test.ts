@@ -681,6 +681,61 @@ it('does not ambiently inject another agent task’s environment item (AU-13)', 
   expect(await items.envFor('other', [`use-credential:item:${item.id}`])).toHaveProperty('APP_TOKEN', 'value');
 });
 
+// #1274: the production agents' SSH key is reveal `never` and reaches a task only as its key
+// file, and it was made by a task. So every way a person deliberately lets a task use that item
+// must deliver the file. Before this, "Approve for this task" (an extension cap) silently gave
+// nothing, so a task approved that way had no access at all.
+describe('key files of an item a task created (#1274)', () => {
+  async function agentKey() {
+    const { items } = makeService();
+    const item = await items.save({ type: 'ssh-key', label: 'prod agents', envVar: 'TAVYA_PROD_SSH_KEY_FILE',
+      policy: { use: 'auto', reveal: 'never' }, secrets: { privateKey: 'PRIVATE' }, provenance: { source: 'agent', taskId: 'creator' } });
+    const keyFor = async (taskId: string, caps: string[]) => {
+      const turn = turnKeyDirectory();
+      try {
+        const file = (await items.envFor(taskId, caps, turn)).TAVYA_PROD_SSH_KEY_FILE;
+        return file === undefined ? undefined : fs.readFileSync(file, 'utf8');
+      } finally { await removeTurnKeys(turn); }
+    };
+    return { items, item, keyFor };
+  }
+
+  it('reaches a task granted the item itself, and the task that made it', async () => {
+    const { item, keyFor } = await agentKey();
+    expect(await keyFor('granted', [`use-credential:item:${item.id}`])).toBe('PRIVATE\n');
+    expect(await keyFor('creator', [])).toBe('PRIVATE\n');
+  });
+
+  it('reaches a task a person approved "for this task", and no other task', async () => {
+    const { items, item, keyFor } = await agentKey();
+    const asked = await items.request({ taskId: 'approved', caps: [], itemId: item.id, mode: 'use', why: 'ssh' });
+    expect(asked.status).toBe('needs_approval');
+    expect(await keyFor('approved', [])).toBeUndefined();
+    await items.resolve(asked.requestId!, { action: 'task', by: 'user:owner' });
+    expect(await keyFor('approved', [])).toBe('PRIVATE\n');
+    expect(await keyFor('bystander', [])).toBeUndefined();
+  });
+
+  it('does not reach a task a person approved only once: a one-shot pass never injects ambiently', async () => {
+    const { items, item, keyFor } = await agentKey();
+    const asked = await items.request({ taskId: 'once', caps: [], itemId: item.id, mode: 'use', why: 'ssh' });
+    await items.resolve(asked.requestId!, { action: 'once', by: 'user:owner' });
+    expect(await keyFor('once', [])).toBeUndefined();
+  });
+
+  it('does not reach a task holding only broad authority, nor one without coverage (AU-13)', async () => {
+    const { keyFor } = await agentKey();
+    expect(await keyFor('admin', ['use-credential:*'])).toBeUndefined();
+    expect(await keyFor('nobody', [])).toBeUndefined();
+    expect(await keyFor('other-item', ['use-credential:item:vi_other'])).toBeUndefined();
+  });
+
+  it('is never revealed, though its file is delivered', async () => {
+    const { items, item } = await agentKey();
+    expect((await items.access([`use-credential:item:${item.id}`], 'granted', item, 'reveal')).status).toBe('denied');
+  });
+});
+
 it('delivers SSH-key files inside the receiving remote world (AU-21)', async () => {
   const { items } = makeService();
   await items.save({ type: 'ssh-key', label: 'Remote key', envVar: 'APP_SSH_KEY', secrets: { privateKey: 'PRIVATE' } });

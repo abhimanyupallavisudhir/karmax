@@ -1362,10 +1362,18 @@ export class VaultItems {
   async envFor(taskId: string, caps: Capability[], keys?: World | string, skipped?: SkippedEnv[]): Promise<Record<string, string>> {
     const env: Record<string, string> = {};
     const items = this.reach ? await this.list() : [...(await this.list()), ...(await this.personalReach(taskId))];
+    // Grants a person made for this one task ("Approve for this task"): as deliberate as one made with it.
+    let extended: Capability[] | undefined;
     for (const item of items) {
       if (!['env', 'api-key', 'ssh-key'].includes(item.type)) continue;
-      if (item.provenance.taskId && item.provenance.taskId !== taskId
-        && !caps.includes(`use-credential:item:${item.id}`)) continue;
+      // Another task's item comes only by a grant naming it, never by broad authority
+      // (`use-credential:*`): its envVar and contents are that agent's choice (AU-13).
+      // Such an item may be reveal `never`, its file the only way in (#1274), so every
+      // grant naming it counts, the task's own and those approved for it.
+      if (item.provenance.taskId && item.provenance.taskId !== taskId) {
+        const named = `use-credential:item:${item.id}`;
+        if (!caps.includes(named) && !(extended ??= await this.extensionCaps(taskId)).includes(named)) continue;
+      }
       if ((await this.access(caps, taskId, item, 'use', { ambient: true })).status !== 'granted') continue;
       // One unusable entry must not block every turn granted to it: it is left
       // out, audited, and reported by the item's label (never its name or value).
