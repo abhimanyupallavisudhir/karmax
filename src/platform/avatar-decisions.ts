@@ -44,6 +44,23 @@ export type { AvatarDecision } from '../domain/avatar-decision.js';
 export const AVATAR_REASON_ASK = 'In the body of your decision, add "reason": one plain sentence saying why (for example "reason": "It needs this login to deploy the site it was asked to deploy."). '
   + 'The asking task\'s people and agent see it beside your decision, so keep it short and never quote a secret.';
 
+/**
+ * Which task a call to an Avatār is about, said so it cannot be mistaken: its
+ * id, and its number with the project that number belongs to. A task's number
+ * counts within its own project, and the Avatār's fork runs in the Avatār's
+ * project, where the same number is another task: the staging canary's
+ * Avatār, asked about sub-task B "#4" of a Shop project, read #4 of its own
+ * CEO project and denied B's request for being there (Deploy run
+ * 47475053895). Only ids and the number: names and titles are other people's
+ * words, quoted where a prompt needs them.
+ */
+export function askingTaskLine(task: { id: string; num?: number | null; projectId: string }, avatarProjectId: string): string {
+  const home = task.projectId === avatarProjectId;
+  const place = home ? 'this project' : `project ${task.projectId}`;
+  const named = task.num == null ? `in ${place}` : `#${task.num} of ${place}${home ? '' : `, not #${task.num} of your own project`}`;
+  return `The task this is about: ${task.id}, ${named}. Task numbers count per project, so read it by that id (get_task, get_conversation).`;
+}
+
 /** A request, by the task that asked and its own id. */
 export interface RequestRef { taskId: string; requestId: string }
 /** Where a task's calls live: deleted with it (Store.deleteProjectTasks). */

@@ -150,7 +150,7 @@ import { principalName, TaskHistoryService, type HistoryScope, type HistoryScope
 import type { HistoryKind } from '../store/task-history.js';
 import { CapabilityError, ConflictError, NotFoundError, TaskStartedError, ValidationError, WouldDisarmError } from './errors.js';
 import { decidedText, decidersText, decidingPrincipal, decisionMaker, makerWords, principalTaskId, requestRef, withDecisionMaker } from './decision-maker.js';
-import { AVATAR_REASON_ASK, avatarTitle, markAvatarCallEnded, recordAvatarCall, recordAvatarDecision, taskRef } from './avatar-decisions.js';
+import { AVATAR_REASON_ASK, askingTaskLine, avatarTitle, markAvatarCallEnded, recordAvatarCall, recordAvatarDecision, taskRef } from './avatar-decisions.js';
 import { CEO_PRINCIPAL, ensureCeo, untouchedCeoDraft } from './ceo.js';
 import { acceptsQueuedMessages, parsePending, pendingForView, pendingMessagesKey, PENDING_MESSAGES_PREFIX, QUEUED_FOLLOW_UP_ACTION, type PendingMessage, type SentMessage } from './pending-messages.js';
 import type { AccountLeaseAnswer, AccountQueueView } from '../coordinators/account.js';
@@ -7145,8 +7145,11 @@ When ready, call signal_task for task id ${task.id} with signal "followUp" and t
     const computerless = role === 'decide' && attempt === 1 && decidesWithoutComputer(avatar, opts.subject);
     // A decision ends in one sentence the asking task's cards and agent show (task #1205).
     const decides = role === 'decide' ? opts.subject : undefined;
-    const asked = decides ? `${prompt}\n\n${AVATAR_REASON_ASK}` : prompt;
     try {
+      // The task it is about, by id and with its project: its #number alone means another task in the Avatār's project.
+      const about = await this.deps.store.getTask(failure.taskId);
+      const asked = [prompt, ...(about ? [askingTaskLine(about, avatar.projectId)] : []),
+        ...(decides ? [AVATAR_REASON_ASK] : [])].join('\n\n');
       const { token } = await this.deps.tokens.mint({ taskId: failure.taskId, profileId: 'do', role: MAIN_AGENT,
         principal: 'system:avatar-call', projectId: avatar.projectId, organizationId: avatar.organizationId,
         ceiling: AVATAR_CALL_CAPABILITIES, grantorCaps: AVATAR_CALL_CAPABILITIES, ttlMs: 60_000 });
