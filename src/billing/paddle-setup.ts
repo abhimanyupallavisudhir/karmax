@@ -75,8 +75,10 @@ export async function provisionPaddle(config: PaddleRuntimeConfig, publicUrl: st
   const pack = `${STORAGE_PACK.bytes / 1024 ** 3} GB storage pack`;
   await price('storagePackPriceId', await product('storage', 'storagePackProductId', 'storage pack'),
     STORAGE_PACK.monthlyPriceCents, `${pack} monthly`);
-  await price('computePackPriceId', await product('compute', 'computePackProductId', 'compute pack'),
-    COMPUTE_PACK.monthlyPriceCents, `$${COMPUTE_PACK.creditMicros / 1e6} compute pack monthly`);
+  // Credit packs are one-time charges of a price made for each purchase on
+  // this product (paddle.ts creditPackItems): it needs no catalog price. The
+  // monthly pack price it once had is no longer sold, nor created.
+  await product('compute', 'computePackProductId', `$${COMPUTE_PACK.creditMicros / 1e6} credit pack`);
   if (!config.clientToken) {
     const name = `${origin} subscription checkout`;
     let token = one((await list('/client-tokens')).filter((t) => t.name === name && t.status === 'active'), 'client tokens');

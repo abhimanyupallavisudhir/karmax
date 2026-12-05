@@ -1047,6 +1047,13 @@ export class Store {
         organizationId TEXT NOT NULL, month TEXT NOT NULL, allowanceMicros INTEGER NOT NULL, drawnMicros INTEGER,
         PRIMARY KEY (organizationId, month)
       );
+      -- What each closed month drew from each prepaid credit purchase (wiki
+      -- features/managed-compute § Prepaid credit): the ledger behind every
+      -- balance, expiry and liability figure.
+      CREATE TABLE IF NOT EXISTS compute_credit_draws (
+        organizationId TEXT NOT NULL, month TEXT NOT NULL, topUpId TEXT NOT NULL, drawnMicros INTEGER NOT NULL,
+        PRIMARY KEY (organizationId, month, topUpId)
+      );
       CREATE TABLE IF NOT EXISTS promoted_artifacts (
         id TEXT PRIMARY KEY, organizationId TEXT NOT NULL, projectId TEXT NOT NULL,
         taskId TEXT NOT NULL, objectKey TEXT NOT NULL, sha256 TEXT NOT NULL,
@@ -1820,6 +1827,17 @@ export class Store {
       (await this.db.exec('ALTER TABLE subscription_billing_accounts ADD COLUMN storagePacks INTEGER NOT NULL DEFAULT 0'));
     if (!subscriptionBillingCols.some((c) => c.name === 'computePacks'))
       (await this.db.exec('ALTER TABLE subscription_billing_accounts ADD COLUMN computePacks INTEGER NOT NULL DEFAULT 0'));
+    // Compute packs became one-time prepaid credit (wiki features/managed-compute
+    // § Prepaid credit): a manual pack and an auto top-up are one kind of row;
+    // credit bought from then on expires a year after it was paid for. Rows
+    // from before keep no expiry (they were sold as lasting until used).
+    const topUpCols = (await this.db.prepare('PRAGMA table_info(compute_topups)').all()) as { name: string }[];
+    for (const [name, type] of [['kind', 'TEXT'], ['packs', 'INTEGER'], ['expiresAt', 'INTEGER'], ['requestKey', 'TEXT'],
+      ['requestedBy', 'TEXT'], ['method', 'TEXT'], ['checkoutUrl', 'TEXT'], ['taxCents', 'INTEGER'], ['totalCents', 'INTEGER'],
+      ['expiredMicros', 'INTEGER']] as const)
+      if (!topUpCols.some((c) => c.name === name)) (await this.db.exec(`ALTER TABLE compute_topups ADD COLUMN ${name} ${type}`));
+    (await this.db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_compute_topups_request
+      ON compute_topups(organizationId, requestKey) WHERE requestKey IS NOT NULL`));
     (await this.db.exec(`UPDATE subscription_billing_accounts SET lastEventRank=CASE status
       WHEN 'canceled' THEN 690 WHEN 'incomplete_expired' THEN 680
       WHEN 'unpaid' THEN 670 WHEN 'paused' THEN 660 WHEN 'incomplete' THEN 650
@@ -6169,6 +6187,39 @@ export class Store {
     });
   }
 
+  /** The payment-failed notice of a past-due subscription (DB-5;
+   * src/billing/past-due.ts): one item per owner and episode (`pastDueAt`),
+   * withdrawn once it is paid. Returns how many owners were newly told. */
+  async syncBillingInbox(organizationId: string, userIds: string[],
+    notice: Omit<import('../domain/types.js').BillingNotice, 'kind'> | undefined, createdAt = Date.now()): Promise<string[]> {
+    return this.db.transaction(async () => {
+      (await this.lockOrganization(organizationId));
+      const ids = new Map<string, string>();
+      if (notice) for (const userId of new Set(userIds)) ids.set(`inbox_billing_${crypto.createHash('sha256')
+        .update(JSON.stringify([organizationId, userId, notice.stage, notice.pastDueAt])).digest('hex').slice(0, 24)}`, userId);
+      const stale = ((await this.db.prepare(`SELECT id FROM inbox WHERE organizationId=? AND json_extract(subject, '$.kind')='billing'`)
+        .all(organizationId)) as Array<{ id: string }>).map((row) => String(row.id)).filter((id) => !ids.has(id));
+      if (stale.length) {
+        (await deleteRows(this.db, 'delivery_outbox', 'inboxId', stale));
+        (await deleteRows(this.db, 'inbox', 'id', stale));
+      }
+      if (!notice) return [];
+      const told: string[] = [];
+      for (const [id, userId] of ids) {
+        const inserted = (await this.db.prepare(`INSERT OR IGNORE INTO inbox
+          (id, organizationId, userId, eventSeq, taskId, kind, urgency, unread, actionable, createdAt, subject)
+          VALUES (?, ?, ?, ?, ?, 'escalated', ?, 1, 1, ?, ?)`).run(
+          id, organizationId, userId, createdAt * 1000, `billing:${organizationId}`, urgencyRank('critical'), createdAt,
+          JSON.stringify({ kind: 'billing', ...notice })));
+        if (!Number(inserted.changes)) continue;
+        told.push(userId);
+        // Email is the notifier's own (past-due.ts).
+        (await this.queueDeliveries(id, userId, (await this.getDeliveryPreferences(userId, organizationId)), 'critical', createdAt, { email: false }));
+      }
+      return told;
+    });
+  }
+
   async syncStorageInbox(organizationId: string, userIds: string[],
     notice: { stage: string; retainedBytes: number; quotaBytes: number; deleteAt: number } | undefined, createdAt = Date.now()): Promise<void> {
     return this.db.transaction(async () => {
@@ -10498,37 +10549,83 @@ export class Store {
     return out;
   }
 
-  /** Compute top-ups (wiki features/managed-compute § Auto top-up): one-time
-   * charges for credit that lasts until used. A row is written before the
-   * provider is asked (`charging`), so an uncertain charge is reconciled from
-   * the provider's records and never sent twice. */
+  /** Prepaid credit purchases (wiki features/managed-compute § Prepaid
+   * credit): credit packs bought by hand and auto top-ups, one-time charges
+   * for credit that lasts until used or until `expiresAt`. A row is written
+   * before the provider is asked (`charging`), so an uncertain charge is
+   * reconciled from the provider's records and never sent twice. */
   async createComputeTopUp(input: { id: string; organizationId: string; creditMicros: number; amountCents: number;
-    subscriptionId: string; requestedAt: number }): Promise<void> {
-    (await this.db.prepare(`INSERT INTO compute_topups (id, organizationId, state, creditMicros, amountCents, subscriptionId, requestedAt)
-      VALUES (?, ?, 'charging', ?, ?, ?, ?)`).run(input.id, input.organizationId, input.creditMicros, input.amountCents,
-      input.subscriptionId, input.requestedAt));
+    subscriptionId?: string; requestedAt: number; kind?: ComputeTopUp['kind']; packs?: number; requestKey?: string;
+    requestedBy?: string; method?: ComputeTopUp['method'] }): Promise<void> {
+    (await this.db.prepare(`INSERT INTO compute_topups (id, organizationId, state, creditMicros, amountCents, subscriptionId, requestedAt,
+      kind, packs, requestKey, requestedBy, method)
+      VALUES (?, ?, 'charging', ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(input.id, input.organizationId, input.creditMicros, input.amountCents,
+      input.subscriptionId ?? null, input.requestedAt, input.kind ?? 'auto', input.packs ?? (Math.round(input.amountCents / 1_000) || 1),
+      input.requestKey ?? null, input.requestedBy ?? null, input.method ?? 'saved'));
   }
 
-  async updateComputeTopUp(id: string, patch: { state: ComputeTopUp['state']; transactionId?: string; error?: string; settledAt?: number }): Promise<void> {
-    (await this.db.prepare(`UPDATE compute_topups SET state=?, transactionId=COALESCE(?, transactionId), error=?, settledAt=COALESCE(?, settledAt)
-      WHERE id=?`).run(patch.state, patch.transactionId ?? null, patch.error ?? null, patch.settledAt ?? null, id));
+  /** Moves a purchase on. Credit is given once, by the update that marks it
+   * `paid` (from any other state): its `expiresAt` is set then. */
+  async updateComputeTopUp(id: string, patch: { state: ComputeTopUp['state']; transactionId?: string; error?: string; settledAt?: number;
+    expiresAt?: number; checkoutUrl?: string; taxCents?: number; totalCents?: number }): Promise<void> {
+    (await this.db.prepare(`UPDATE compute_topups SET state=?, transactionId=COALESCE(?, transactionId), error=?, settledAt=COALESCE(?, settledAt),
+      expiresAt=COALESCE(?, expiresAt), checkoutUrl=COALESCE(?, checkoutUrl), taxCents=COALESCE(?, taxCents), totalCents=COALESCE(?, totalCents)
+      WHERE id=? AND state<>'paid'`).run(patch.state, patch.transactionId ?? null, patch.error ?? null, patch.settledAt ?? null,
+      patch.expiresAt ?? null, patch.checkoutUrl ?? null, patch.taxCents ?? null, patch.totalCents ?? null, id));
   }
 
-  /** An organization's top-ups, newest first; `organizationId` omitted lists every organization's unsettled ones. */
+  /** The purchase an Idempotency-Key already made, if any. */
+  async computeTopUpByRequest(organizationId: string, requestKey: string): Promise<ComputeTopUp | undefined> {
+    const row = await this.db.prepare('SELECT * FROM compute_topups WHERE organizationId=? AND requestKey=?').get(organizationId, requestKey);
+    return row ? computeTopUpRow(row as Record<string, unknown>) : undefined;
+  }
+
+  /** An organization's purchases, newest first; `organizationId` omitted lists every organization's unsettled ones. */
   async computeTopUps(organizationId?: string, since = 0): Promise<ComputeTopUp[]> {
     const rows = (await (organizationId
       ? this.db.prepare('SELECT * FROM compute_topups WHERE organizationId=? AND requestedAt>=? ORDER BY requestedAt DESC').all(organizationId, since)
       : this.db.prepare(`SELECT * FROM compute_topups WHERE state IN ('charging','uncertain','pending') ORDER BY requestedAt`).all())) as Array<Record<string, unknown>>;
-    return rows.map((row) => ({ id: String(row.id), organizationId: String(row.organizationId), state: String(row.state) as ComputeTopUp['state'],
-      creditMicros: Number(row.creditMicros), amountCents: Number(row.amountCents), subscriptionId: row.subscriptionId ? String(row.subscriptionId) : undefined,
-      transactionId: row.transactionId ? String(row.transactionId) : undefined, error: row.error ? String(row.error) : undefined,
-      requestedAt: Number(row.requestedAt), settledAt: row.settledAt != null ? Number(row.settledAt) : undefined }));
+    return rows.map(computeTopUpRow);
+  }
+
+  /** Records what an expired purchase still held when it expired (its
+   * breakage), once the month it expired in has closed. */
+  async setComputeTopUpExpired(id: string, expiredMicros: number): Promise<void> {
+    (await this.db.prepare('UPDATE compute_topups SET expiredMicros=? WHERE id=? AND expiredMicros IS NULL').run(expiredMicros, id));
   }
 
   /** Organizations with paid top-ups: their credit carries a balance across months. */
   async organizationsWithComputeTopUps(): Promise<string[]> {
     return ((await this.db.prepare(`SELECT DISTINCT organizationId FROM compute_topups WHERE state='paid'`).all()) as Array<{ organizationId: string }>)
       .map((row) => String(row.organizationId));
+  }
+
+  /** What closed months drew from each purchase, oldest month first. */
+  async computeCreditDraws(organizationId: string): Promise<Array<{ month: string; topUpId: string; drawnMicros: number }>> {
+    return ((await this.db.prepare('SELECT month, topUpId, drawnMicros FROM compute_credit_draws WHERE organizationId=? ORDER BY month, topUpId')
+      .all(organizationId)) as Array<Record<string, unknown>>)
+      .map((row) => ({ month: String(row.month), topUpId: String(row.topUpId), drawnMicros: Number(row.drawnMicros) }));
+  }
+
+  /** Closes a month for good: its allowance, its total draw and what it drew
+   * from each purchase, in one transaction. A month already closed stays as
+   * it was (a second closer changes nothing). */
+  async closeComputeCreditMonth(organizationId: string, month: string, value: { allowanceMicros: number;
+    draws: Array<{ topUpId: string; drawnMicros: number }> }): Promise<boolean> {
+    return this.db.transaction(async () => {
+      (await this.lockOrganization(organizationId));
+      const row = await this.db.prepare('SELECT drawnMicros FROM compute_credit_months WHERE organizationId=? AND month=?').get(organizationId, month) as
+        { drawnMicros: number | null } | undefined;
+      if (row?.drawnMicros != null) return false;
+      const total = value.draws.reduce((sum, draw) => sum + draw.drawnMicros, 0);
+      (await this.db.prepare(`INSERT INTO compute_credit_months (organizationId, month, allowanceMicros, drawnMicros) VALUES (?, ?, ?, ?)
+        ON CONFLICT(organizationId, month) DO UPDATE SET allowanceMicros=excluded.allowanceMicros, drawnMicros=excluded.drawnMicros`)
+        .run(organizationId, month, value.allowanceMicros, total));
+      for (const draw of value.draws.filter((entry) => entry.drawnMicros > 0))
+        (await this.db.prepare(`INSERT INTO compute_credit_draws (organizationId, month, topUpId, drawnMicros) VALUES (?, ?, ?, ?)
+          ON CONFLICT(organizationId, month, topUpId) DO NOTHING`).run(organizationId, month, draw.topUpId, draw.drawnMicros));
+      return true;
+    });
   }
 
   /** Per month: the included credit it had (recorded while it runs) and, once
@@ -12985,10 +13082,39 @@ export function isManagedComputePool(pool: { id: string; organizationId: string;
 export interface ComputeTopUp {
   id: string; organizationId: string;
   /** charging: written, the provider not yet answered; uncertain: the answer
-   * was lost; pending: charged, waiting for the payment; paid: credit given. */
+   * was lost; pending: charged (or a checkout opened), waiting for the
+   * payment; paid: credit given. */
   state: 'charging' | 'uncertain' | 'pending' | 'paid' | 'failed';
   creditMicros: number; amountCents: number; subscriptionId?: string; transactionId?: string; error?: string;
   requestedAt: number; settledAt?: number;
+  /** auto: bought by auto top-up; manual: credit packs an owner bought. */
+  kind: 'auto' | 'manual';
+  packs: number;
+  /** When its unused credit expires; none for credit bought before credit expired. */
+  expiresAt?: number;
+  requestKey?: string;
+  requestedBy?: string;
+  /** saved: charged to the subscription's saved payment method; checkout: paid at a checkout. */
+  method: 'saved' | 'checkout';
+  checkoutUrl?: string;
+  /** What the payment came to, once paid: tax and the total with it. */
+  taxCents?: number;
+  totalCents?: number;
+  /** Credit it still held when it expired (recorded once that month closed). */
+  expiredMicros?: number;
+}
+
+function computeTopUpRow(row: Record<string, unknown>): ComputeTopUp {
+  const optionalNumber = (value: unknown) => value != null ? Number(value) : undefined;
+  const optionalString = (value: unknown) => value != null && value !== '' ? String(value) : undefined;
+  return { id: String(row.id), organizationId: String(row.organizationId), state: String(row.state) as ComputeTopUp['state'],
+    creditMicros: Number(row.creditMicros), amountCents: Number(row.amountCents), subscriptionId: optionalString(row.subscriptionId),
+    transactionId: optionalString(row.transactionId), error: optionalString(row.error),
+    requestedAt: Number(row.requestedAt), settledAt: optionalNumber(row.settledAt),
+    kind: row.kind === 'manual' ? 'manual' : 'auto', packs: Number(row.packs ?? 0) || Math.max(1, Math.round(Number(row.amountCents) / 1_000)),
+    expiresAt: optionalNumber(row.expiresAt), requestKey: optionalString(row.requestKey), requestedBy: optionalString(row.requestedBy),
+    method: row.method === 'checkout' ? 'checkout' : 'saved', checkoutUrl: optionalString(row.checkoutUrl),
+    taxCents: optionalNumber(row.taxCents), totalCents: optionalNumber(row.totalCents), expiredMicros: optionalNumber(row.expiredMicros) };
 }
 
 /** How long after its end a compute hold still counts when the provider has

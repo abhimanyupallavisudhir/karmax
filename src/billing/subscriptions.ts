@@ -6,7 +6,7 @@ import { COMPUTE_MARKUP_MAX_PERCENT, COMPUTE_PACK, HOSTED_PLANS, STORAGE_PACK, h
 import { managedStorageLocationId } from '../store/storage-locations.js';
 import type { SubscriptionRuntimeConfig } from '../launch/settings.js';
 import { STRIPE_BILLING_API_VERSION } from './stripe-contract.js';
-import { BillingRequestRejected } from './paddle.js';
+import { BillingRequestRejected, type BillingPreview, type CreditPayment, type NextBill } from './paddle.js';
 import { BRAND } from '../domain/brand.js';
 
 export type PaidHostedPlanId = Exclude<HostedPlanId, 'free'>;
@@ -125,13 +125,25 @@ export interface SubscriptionProvider {
   updateAddOnSeats?(input: { subscriptionId: string; extraSeats: number; idempotencyKey: string }): Promise<{ id: string }>;
   /** Withdraws a cancellation scheduled for the end of the period. */
   resumeSubscription?(input: { subscriptionId: string; idempotencyKey: string }): Promise<{ id: string }>;
-  /** Charges a compute top-up once, now, to the subscription's saved payment
-   * method (wiki features/managed-compute § Auto top-up). */
-  chargeComputeTopUp?(input: { subscriptionId: string; topUpId: string; amountCents: number }): Promise<{ id: string }>;
-  /** Where a top-up charge stands, from the provider's records; `absent` when
+  /** Charges a credit-pack purchase (or an auto top-up) once, now, to the
+   * subscription's saved payment method (wiki features/managed-compute §
+   * Prepaid credit). */
+  chargeComputeTopUp?(input: { subscriptionId: string; topUpId: string; amountCents: number; packs?: number }): Promise<{ id: string }>;
+  /** Where such a charge stands, from the provider's records; `absent` when
    * a complete read finds no charge, null when the reads prove nothing. */
-  findComputeTopUp?(input: { subscriptionId: string; topUpId: string; since: number }): Promise<
-    { state: 'paid' | 'pending' | 'declined' | 'failed'; transactionId?: string } | { absent: true } | null>;
+  findComputeTopUp?(input: { subscriptionId: string; topUpId: string; since: number }): Promise<CreditPayment | { absent: true } | null>;
+  /** What a charge of `packs` would come to now, tax included. */
+  previewComputeTopUp?(input: { subscriptionId: string; packs: number; unitCents: number }): Promise<BillingPreview>;
+  /** A checkout of its own for credit packs (no subscription to charge). */
+  createCreditCheckout?(input: { topUpId: string; packs: number; unitCents: number; successUrl: string; customerId?: string }): Promise<{ id: string; url: string }>;
+  findCreditCheckout?(input: { transactionId: string; topUpId: string }): Promise<CreditPayment | { absent: true } | null>;
+  /** The subscription's next bill: date, lines and tax (DB-2). */
+  nextBill?(input: { subscriptionId: string }): Promise<NextBill | null>;
+  /** The transaction a past-due subscription owes (DB-5, DB-6). */
+  pastDueTransaction?(input: { subscriptionId: string }): Promise<string | null>;
+  checkoutLink?(transactionId: string, successUrl: string): string;
+  /** Removes the retired monthly compute pack line, billing nothing. */
+  removeMonthlyComputePacks?(input: { subscriptionId: string }): Promise<{ removed: number; ending: boolean }>;
   verifyWebhook(raw: Buffer, signature?: string): BillingEvent | Promise<BillingEvent>;
 }
 
@@ -391,7 +403,9 @@ export class SubscriptionBillingService {
     const catalog = await provider.catalog();
     const storagePack = { ...STORAGE_PACK, available: Boolean(catalog?.storagePackPriceId) };
     const storagePackGift = await this.store.storagePackGift(organizationId);
-    const computePack = { ...COMPUTE_PACK, available: Boolean(catalog?.computePackPriceId) };
+    // Credit packs are one-time charges on the compute pack product.
+    const computePack = { ...COMPUTE_PACK, available: Boolean(catalog?.computePackProductId) };
+    const retired = await retiredComputePacks(this.store, organizationId);
     const computePackGift = await this.store.computePackGift(organizationId);
     // What the subscription bills each month: its plan and seats, and its packs.
     const billedMonthlyPriceCents = account?.subscriptionId && ['active', 'trialing', 'past_due'].includes(status)
@@ -401,6 +415,11 @@ export class SubscriptionBillingService {
       billedMonthlyPriceCents,
       storagePacks: account?.storagePacks ?? 0, storagePack, storagePackGift, giftedStoragePacks: storagePackGift?.packs ?? 0,
       computePacks: account?.computePacks ?? 0, computePack, computePackGift, giftedComputePacks: computePackGift?.packs ?? 0,
+      // Monthly compute packs a subscription still carries (no longer sold),
+      // and when their credit stops: at the renewal that removes them.
+      monthlyComputePacks: Math.max(account?.computePacks ?? 0, retired && retired.until > Date.now() ? retired.packs : 0),
+      monthlyComputePacksUntil: retired && retired.until > Date.now() ? retired.until
+        : account?.computePacks && account.currentPeriodEnd ? account.currentPeriodEnd : undefined,
       computePrice: await this.store.computePrice(organizationId),
       activeUsers: members, teamSeats,
       // People a paid Team still has to bill seats for (Bill seats); none
@@ -563,6 +582,7 @@ export class SubscriptionBillingService {
       return packs;
     };
     const storagePacks = count('storage', order.storagePacks), computePacks = count('compute', order.computePacks);
+    if (computePacks) throw new Error('credit packs are one-time now: buy them with POST …/subscription/credit');
     if (order.seats !== undefined && (typeof order.seats !== 'number' || !Number.isSafeInteger(order.seats) || order.seats < 0 || order.seats > MAX_SEATS))
       throw new Error(`seats must be a whole number from 0 to ${MAX_SEATS}`);
     const seats = (order.seats as number | undefined) ?? 0;
@@ -760,8 +780,10 @@ export class SubscriptionBillingService {
     if (!account?.subscriptionId || !['active', 'trialing', 'past_due'].includes(account.status))
       throw new Error(await this.currentGift(organizationId) ? 'buy the first compute packs at checkout' : 'compute packs need a paid plan');
     if (!(await provider.catalog())?.computePackPriceId) throw new Error('compute packs are not available yet');
-    if (packs > account.computePacks && account.status === 'past_due')
-      throw new Error('update the payment method before adding compute packs');
+    // Monthly compute packs are no longer sold: credit packs are bought once
+    // (ComputeTopUps.buy). A subscription that still carries them may drop them.
+    if (packs > account.computePacks)
+      throw new Error('monthly compute packs are no longer sold: buy one-time credit packs instead (POST …/subscription/credit)');
     return this.idempotent(organizationId, `compute:${packs}`, key, () => provider.updateComputePacks({
       subscriptionId: account.subscriptionId!, computePacks: packs, idempotencyKey: `${key}:compute`,
     }), provider, { kind: 'compute', subscriptionId: account.subscriptionId, computePacks: packs });
@@ -779,6 +801,135 @@ export class SubscriptionBillingService {
     if (!provider.chargeComputeTopUp || !provider.findComputeTopUp || !(await provider.configured())
       || !(await provider.catalog())?.computePackProductId) return { reason: 'compute top-ups are not available yet' };
     return { subscriptionId: account.subscriptionId, provider };
+  }
+
+  /** How credit packs are bought for this organization (wiki
+   * features/managed-compute § Prepaid credit): charged to the saved payment
+   * method of its active subscription; else (a gifted plan without one, a
+   * subscription past due, or `checkout` asked for) at a checkout of their
+   * own. Buying needs a plan, paid or gifted, like every pack. */
+  async creditPurchaseTarget(organizationId: string, checkout = false): Promise<
+    { method: 'saved'; subscriptionId: string; provider: SubscriptionProvider }
+    | { method: 'checkout'; provider: SubscriptionProvider; customerId?: string; savedReason?: string } | { reason: string }> {
+    if (!this.hosted) return { reason: 'self-hosted installations have no compute billing' };
+    const organization = await this.store.getOrganization(organizationId);
+    if (!organization) return { reason: 'organization not found' };
+    if (organization.plan === 'free') return { reason: 'credit packs need a plan: choose Individual or Team first' };
+    const account = await this.account(organizationId);
+    const provider = await this.provider(account?.provider);
+    if (!(await provider.configured()) || !(await provider.catalog())?.computePackProductId)
+      return { reason: 'credit packs are not available yet' };
+    const saved = await this.computeTopUpTarget(organizationId);
+    if (!checkout && 'subscriptionId' in saved && saved.provider.chargeComputeTopUp) return { method: 'saved', ...saved };
+    if (!provider.createCreditCheckout || !provider.findCreditCheckout) return { reason: 'reason' in saved ? saved.reason : 'credit packs are not available yet' };
+    return { method: 'checkout', provider, ...(account?.customerId ? { customerId: account.customerId } : {}),
+      ...('reason' in saved ? { savedReason: saved.reason } : {}) };
+  }
+
+  /** The provider an organization's purchases were made with, to read them
+   * back whatever its subscription's state now. */
+  async creditProvider(organizationId: string): Promise<SubscriptionProvider | undefined> {
+    if (!this.hosted) return undefined;
+    const account = await this.account(organizationId);
+    return this.provider(account?.provider).catch(() => undefined);
+  }
+
+  /** What a change of seats, storage packs or plan would cost now (prorated,
+   * tax included) and on the next bill, read from the provider without
+   * changing anything (DB-3). Null when nothing would be charged or the
+   * provider cannot say (then the confirm names the price before tax). */
+  async preview(organizationId: string, change: { seats?: unknown; storagePacks?: unknown; plan?: unknown }): Promise<BillingPreview | null> {
+    const account = await this.account(organizationId);
+    if (!this.hosted || !account?.subscriptionId || !['active', 'trialing', 'past_due'].includes(account.status)) return null;
+    const provider = await this.provider(account.provider) as unknown as {
+      name: string; configured(): boolean | Promise<boolean>;
+      updateSeats(input: any): Promise<BillingPreview>; updateStoragePacks(input: any): Promise<BillingPreview>; changePlan(input: any): Promise<BillingPreview>;
+      updateAddOnSeats?(input: any): Promise<BillingPreview> };
+    if (!(await provider.configured()) || provider.name !== 'paddle-billing') return null;
+    const subscriptionId = account.subscriptionId;
+    const base = { subscriptionId, idempotencyKey: 'preview', preview: true };
+    if (change.plan !== undefined) {
+      if (!isPaidHostedPlanId(change.plan)) throw new Error('choose Individual or Team');
+      const seats = Math.max(HOSTED_PLANS[change.plan].includedActiveUsers, (await this.store.listOrganizationMemberships(organizationId)).length,
+        change.plan === 'team' && account.plan === 'team' ? account.seats : 0);
+      return provider.changePlan({ ...base, plan: change.plan, seats, items: account.items });
+    }
+    if (change.storagePacks !== undefined) {
+      if (typeof change.storagePacks !== 'number' || !Number.isSafeInteger(change.storagePacks) || change.storagePacks < 0) throw new Error('storage packs must be a whole number of 0 or more');
+      return provider.updateStoragePacks({ ...base, storagePacks: change.storagePacks });
+    }
+    if (change.seats !== undefined) {
+      if (typeof change.seats !== 'number' || !Number.isSafeInteger(change.seats) || change.seats < 1) throw new Error('seats must be a whole number from 1');
+      const members = (await this.store.listOrganizationMemberships(organizationId)).length;
+      const state = this.seatState('team', members, account, await this.currentGift(organizationId));
+      if (!state || state.total == null) return null;
+      const extra = Math.max(0, change.seats - state.included);
+      if (account.plan === 'team') return provider.updateSeats({ ...base, seatItemId: account.items.teamSeat, seats: HOSTED_PLANS.team.includedActiveUsers + extra });
+      return provider.updateAddOnSeats ? provider.updateAddOnSeats({ ...base, extraSeats: extra }) : null;
+    }
+    throw new Error('say what to preview: seats, storagePacks or plan');
+  }
+
+  /** The next bill (DB-2): when, how much, its lines and tax, from the
+   * provider, cached for ten minutes and dropped on every billing change. */
+  async nextBill(organizationId: string, now = Date.now()): Promise<NextBill | null> {
+    const account = await this.account(organizationId);
+    if (!this.hosted || !account?.subscriptionId || !['active', 'trialing', 'past_due'].includes(account.status)) return null;
+    const cacheKey = `billing-next:${organizationId}`;
+    try {
+      const cached = JSON.parse((await this.store.kvGet(cacheKey)) ?? 'null');
+      if (cached && cached.subscriptionId === account.subscriptionId && cached.lastEventAt === account.lastEventAt && now - cached.at < NEXT_BILL_CACHE_MS)
+        return cached.bill;
+    } catch { /* read it again */ }
+    const provider = await this.provider(account.provider);
+    if (!provider.nextBill) return null;
+    const bill = await provider.nextBill({ subscriptionId: account.subscriptionId });
+    (await this.store.kvSet(cacheKey, JSON.stringify({ at: now, subscriptionId: account.subscriptionId, lastEventAt: account.lastEventAt, bill })));
+    return bill;
+  }
+
+  /** Where an owner pays what a past-due subscription owes (DB-5, DB-6): the
+   * checkout of the transaction it owes, which also saves the payment method
+   * for later bills; else the provider's payment-method page. */
+  async payUrl(organizationId: string, returnUrl: string): Promise<{ url: string } | null> {
+    const account = await this.account(organizationId);
+    if (!this.hosted || !account?.subscriptionId || account.status !== 'past_due') return null;
+    const provider = await this.provider(account.provider);
+    const transaction = provider.pastDueTransaction ? await provider.pastDueTransaction({ subscriptionId: account.subscriptionId }) : null;
+    if (transaction && provider.checkoutLink) return { url: provider.checkoutLink(transaction, returnUrl) };
+    return provider.createPortal({ customerId: account.customerId ?? '', subscriptionId: account.subscriptionId, returnUrl,
+      idempotencyKey: `pay:${organizationId}:${Date.now()}` });
+  }
+
+  /** Subscriptions still carrying retired monthly compute packs, with when
+   * their period ends (retired-packs.ts). */
+  async monthlyComputePackAccounts(): Promise<Array<{ organizationId: string; subscriptionId: string; computePacks: number;
+    currentPeriodEnd?: number; status: SubscriptionStatus; provider: string }>> {
+    if (!this.hosted) return [];
+    const rows = (await this.store.db.prepare(`SELECT * FROM subscription_billing_accounts
+      WHERE computePacks > 0 AND subscriptionId IS NOT NULL AND status IN ('active','trialing','past_due')`).all()) as any[];
+    return rows.map((row) => rowAccount(row)!).map((account) => ({ organizationId: account.organizationId, subscriptionId: account.subscriptionId!,
+      computePacks: account.computePacks, ...(account.currentPeriodEnd ? { currentPeriodEnd: account.currentPeriodEnd } : {}),
+      status: account.status, provider: account.provider }));
+  }
+
+  /** Every billing account's state, for the payment-failed notices (past-due.ts). */
+  async billingStates(now = Date.now()): Promise<Array<{ organizationId: string; status: SubscriptionStatus; pastDueAt?: number;
+    graceEndsAt?: number }>> {
+    if (!this.hosted) return [];
+    const rows = (await this.store.db.prepare('SELECT * FROM subscription_billing_accounts').all()) as any[];
+    return rows.map((row) => rowAccount(row)!).map((account) => ({ organizationId: account.organizationId, status: account.status,
+      ...(account.pastDueAt ? { pastDueAt: account.pastDueAt, graceEndsAt: account.pastDueAt + this.pastDueGraceMs } : {}) }))
+      .filter((state) => state.status !== 'past_due' || (state.graceEndsAt ?? 0) > now - 30 * 24 * 60 * 60_000);
+  }
+
+  /** The provider a billing account uses (retired-packs.ts). */
+  async providerOf(name?: string): Promise<SubscriptionProvider> { return this.provider(name); }
+
+  /** Re-applies an organization's plan, packs and seats (after a retired
+   * monthly pack's credit window changes). */
+  async reapply(organizationId: string, now = Date.now()): Promise<void> {
+    if (this.hosted) await this.reconcileOrganization(organizationId, now);
   }
 
   /** Removing packs must not leave the organization's managed storage over quota. */
@@ -1028,7 +1179,10 @@ export class SubscriptionBillingService {
       // Paid packs count while their subscription is paid for, whatever the
       // plan: a gift never grants them, nor does removing it take them away.
       const storagePacks = paid ? account!.storagePacks : 0;
-      const computePacks = paid ? account!.computePacks : 0;
+      // Retired monthly compute packs keep the credit of the period they were
+      // paid for after their line is removed, until that period ends (retired-packs.ts).
+      const retired = await retiredComputePacks(this.store, organizationId);
+      const computePacks = paid ? Math.max(account!.computePacks, retired && retired.until > now ? retired.packs : 0) : 0;
       const organization = await this.store.getOrganization(organizationId);
       if (organization?.plan !== plan) await this.store.setOrganizationPlan(organizationId, plan);
       if ((organization?.storagePacks ?? 0) !== storagePacks)
@@ -1227,6 +1381,19 @@ export class FakeSubscriptionProvider implements SubscriptionProvider {
   async updateAddOnSeats(input: any) { this.calls.push({ method: 'updateAddOnSeats', input }); return { id: input.subscriptionId }; }
   async resumeSubscription(input: any) { this.calls.push({ method: 'resumeSubscription', input }); return { id: input.subscriptionId }; }
   verifyWebhook(raw: Buffer): BillingEvent { return JSON.parse(raw.toString('utf8')); }
+}
+
+/** How long a next bill read from the provider is shown before it is read again. */
+const NEXT_BILL_CACHE_MS = 10 * 60_000;
+
+/** Retired monthly compute packs whose line was removed before their
+ * renewal: their credit counts until `until` (the end of the period paid for). */
+export async function retiredComputePacks(store: Pick<Store, 'kvGet'>, organizationId: string): Promise<{ packs: number; until: number;
+  noticeAt?: number; removedAt?: number; subscriptionId?: string } | undefined> {
+  try {
+    const value = JSON.parse((await store.kvGet(`compute-packs-retired:${organizationId}`)) ?? 'null');
+    return value && Number.isFinite(Number(value.until)) ? { ...value, packs: Number(value.packs) || 0, until: Number(value.until) } : undefined;
+  } catch { return undefined; }
 }
 
 /** The most seats one Team may set at once. */

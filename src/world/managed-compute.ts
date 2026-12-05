@@ -42,8 +42,9 @@ export interface ComputeCredit {
   /** Monthly credit in USD micros at tavya's prices; null when unmetered
    * (a private installation). */
   creditMicros: number | null;
-  /** Top-up credit left from earlier months and bought this month: it lasts
-   * until used, and is used after the month's own credit. */
+  /** Prepaid credit (credit packs and auto top-ups) this month may draw on:
+   * used after the month's own credit, oldest first, each purchase until used
+   * or a year after it was paid for (prepaidCredit). */
   topUpMicros: number;
   /** The free trial, while it lasts and the month it ended in: what it adds
    * to this month (`monthMicros`), drawn before the month's own credit. */
@@ -134,49 +135,221 @@ export async function computeCredit(store: Store, organizationId: string, now = 
 }
 
 /** How long after a month ends its usage is taken as complete, so what it
- * drew from the top-up balance is written down for good. */
+ * drew from prepaid credit is written down for good. */
 const MONTH_SETTLE_MS = 6 * 60 * 60_000;
 
-/** Top-up credit left at `now`. A month uses its own credit first; what it
- * used beyond that it drew from the top-ups paid before it ended. A closed
- * month's draw is recorded (closeComputeMonths); an open one's is worked out
- * the same way, from the credit recorded for it while it ran. */
-export async function topUpBalance(store: Store, organizationId: string, allowanceMicros: number, now = Date.now(),
-  close = false): Promise<number> {
-  const paid = (await store.computeTopUps(organizationId)).filter((topUp) => topUp.state === 'paid' && topUp.settledAt! <= now);
-  if (!paid.length) return 0;
-  const months = new Map((await store.computeCreditMonths(organizationId)).map((row) => [row.month, row]));
-  const current = monthKey(now);
-  let drawn = 0;
-  for (let key = monthKey(Math.min(...paid.map((topUp) => topUp.settledAt!))); key < current;) {
-    const next = computeMonth(monthStart(key)).to;
-    const row = months.get(key);
-    let draw = row?.drawnMicros;
-    if (draw === undefined) {
-      const balance = paid.filter((topUp) => topUp.settledAt! < next).reduce((total, topUp) => total + topUp.creditMicros, 0) - drawn;
-      const used = (await store.managedComputeCosts(monthStart(key), next, organizationId))
-        .reduce((total, cost) => total + cost.chargedMicros, 0);
-      // What that month drew from the free trial is not the top-ups'.
-      const trial = await trialCredit(store, organizationId, { from: monthStart(key), to: next }, next);
-      draw = Math.max(0, Math.min(balance, used - (row?.allowanceMicros ?? allowanceMicros)
-        - (trial ? trial.monthMicros - trial.leftMicros : 0)));
-      if (close && now >= next + MONTH_SETTLE_MS)
-        (await store.setComputeCreditMonth(organizationId, key, { allowanceMicros: row?.allowanceMicros ?? allowanceMicros, drawnMicros: draw }));
-    }
-    drawn += draw;
-    key = monthKey(next);
-  }
-  return paid.reduce((total, topUp) => total + topUp.creditMicros, 0) - drawn;
+/** One prepaid credit purchase as the ledger sees it (wiki
+ * features/managed-compute § Prepaid credit). */
+export interface PrepaidGrant {
+  id: string;
+  kind: 'auto' | 'manual';
+  packs: number;
+  creditMicros: number;
+  amountCents: number;
+  settledAt: number;
+  /** None: bought before prepaid credit expired; it lasts until used. */
+  expiresAt?: number;
+  /** What it holds now: its credit less what months drew from it, this
+   * month's use beyond the month's own credit included. Nothing once expired. */
+  leftMicros: number;
+  /** What it still held when it expired. */
+  expiredMicros?: number;
 }
 
-/** Hourly, for organizations with top-ups: record the running month's credit
- * and close the months that have settled. */
+export interface PrepaidCredit {
+  grants: PrepaidGrant[];
+  /** Prepaid credit left now, across unexpired purchases. */
+  balanceMicros: number;
+  /** What prepaid credit adds to this month: what unexpired purchases held
+   * when it began (less earlier months' draws), and what purchases that
+   * expired during it covered before they expired. */
+  monthMicros: number;
+  /** The soonest expiry still to come, and what will be left then if nothing
+   * more is used. */
+  nextExpiry?: { at: number; micros: number };
+}
+
+/** A purchase's place in the spend order: the soonest to expire first (so
+ * expiry costs least), then the oldest; credit that never expires last. */
+function spendOrder(a: { expiresAt?: number; settledAt: number; id: string }, b: { expiresAt?: number; settledAt: number; id: string }): number {
+  return (a.expiresAt ?? Infinity) - (b.expiresAt ?? Infinity) || a.settledAt - b.settledAt || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+}
+
+/** One calendar year after `at` (UTC): when credit paid for at `at` expires. */
+export function prepaidExpiry(at: number): number {
+  const date = new Date(at);
+  return Date.UTC(date.getUTCFullYear() + 1, date.getUTCMonth(), date.getUTCDate(), date.getUTCHours(), date.getUTCMinutes(),
+    date.getUTCSeconds(), date.getUTCMilliseconds());
+}
+
+/** Charged use in [from, to). */
+async function usedBetween(store: Store, organizationId: string, from: number, to: number): Promise<number> {
+  if (to <= from) return 0;
+  return (await store.managedComputeCosts(from, to, organizationId)).reduce((total, row) => total + row.chargedMicros, 0);
+}
+
+/** What the free trial covered of use in [from, to): it is drawn first. */
+async function trialDrawn(store: Store, organizationId: string, from: number, to: number,
+  trial: { creditMicros: number; startsAt: number; endsAt: number } | undefined): Promise<number> {
+  if (!trial || to <= trial.startsAt || from >= trial.endsAt) return 0;
+  const drawnBy = async (at: number) => {
+    const end = Math.min(at, trial.endsAt);
+    return end <= trial.startsAt ? 0 : Math.min(trial.creditMicros, await usedBetween(store, organizationId, trial.startsAt, end));
+  };
+  return (await drawnBy(to)) - (await drawnBy(from));
+}
+
+type Ledger = Array<{ id: string; kind: 'auto' | 'manual'; packs: number; creditMicros: number; amountCents: number; settledAt: number;
+  expiresAt?: number; expiredMicros?: number; remaining: number }>;
+
+/** Draws a month's use beyond its own credit (`allowance`, after the trial)
+ * from `ledger`, in spend order, up to `to`. The month is cut at every expiry
+ * inside it, so a purchase covers only use made before it expired. Returns
+ * what each purchase covered; `ledger`'s remainders go down by as much. */
+async function drawMonth(store: Store, organizationId: string, ledger: Ledger, from: number, to: number, allowance: number,
+  trial: { creditMicros: number; startsAt: number; endsAt: number } | undefined): Promise<Map<string, number>> {
+  const drawn = new Map<string, number>();
+  // Purchases expired before the month began cover none of it.
+  const candidates = ledger.filter((grant) => grant.remaining > 0 && (grant.expiresAt === undefined || grant.expiresAt > from));
+  if (!candidates.length) return drawn;
+  const points = [...new Set(candidates.map((grant) => grant.expiresAt).filter((at): at is number => at !== undefined && at > from && at < to)), to]
+    .sort((a, b) => a - b);
+  let before = 0;
+  for (const point of points) {
+    const over = Math.max(0, (await usedBetween(store, organizationId, from, point)) - allowance
+      - (await trialDrawn(store, organizationId, from, point, trial)));
+    let need = Math.max(0, over - before);
+    before = over;
+    // Live for all of [previous point, point): paid before its end (a purchase
+    // made in a month pays for that month's use beyond its credit), unexpired.
+    for (const grant of candidates) {
+      if (!need) break;
+      if (grant.settledAt >= point || (grant.expiresAt !== undefined && grant.expiresAt < point) || grant.remaining <= 0) continue;
+      const take = Math.min(need, grant.remaining);
+      grant.remaining -= take; need -= take;
+      drawn.set(grant.id, (drawn.get(grant.id) ?? 0) + take);
+    }
+  }
+  return drawn;
+}
+
+/** The organization's prepaid credit at `now`: every paid purchase with what
+ * it holds. A month uses its own credit (the trial's, then the plan's)
+ * first; what it used beyond that it drew from purchases in spend order
+ * (spendOrder). A closed month's draws are recorded per purchase
+ * (compute_credit_draws); an open one's are worked out the same way. With
+ * `close`, months that have settled are closed, and a purchase that expired
+ * in one has what it still held recorded (its breakage). */
+export async function prepaidCredit(store: Store, organizationId: string, allowanceMicros: number, now = Date.now(),
+  close = false, detail = true): Promise<PrepaidCredit> {
+  const ledger: Ledger = (await store.computeTopUps(organizationId))
+    .filter((topUp) => topUp.state === 'paid' && topUp.settledAt !== undefined && topUp.settledAt <= now)
+    .map((topUp) => ({ id: topUp.id, kind: topUp.kind, packs: topUp.packs, creditMicros: topUp.creditMicros, amountCents: topUp.amountCents,
+      settledAt: topUp.settledAt!, ...(topUp.expiresAt !== undefined ? { expiresAt: topUp.expiresAt } : {}),
+      ...(topUp.expiredMicros !== undefined ? { expiredMicros: topUp.expiredMicros } : {}), remaining: topUp.creditMicros }))
+    .sort(spendOrder);
+  if (!ledger.length) return { grants: [], balanceMicros: 0, monthMicros: 0 };
+  const months = new Map((await store.computeCreditMonths(organizationId)).map((row) => [row.month, row]));
+  const recorded = new Map<string, Array<{ topUpId: string; drawnMicros: number }>>();
+  for (const draw of await store.computeCreditDraws(organizationId))
+    recorded.set(draw.month, [...(recorded.get(draw.month) ?? []), draw]);
+  const trial = await store.computeTrial(organizationId);
+  const current = monthKey(now);
+  for (let key = monthKey(Math.min(...ledger.map((grant) => grant.settledAt))); key < current;) {
+    const from = monthStart(key), next = computeMonth(from).to;
+    const row = months.get(key);
+    let closed = row?.drawnMicros !== undefined;
+    if (closed) {
+      const draws = recorded.get(key);
+      if (draws) {
+        for (const draw of draws) {
+          const grant = ledger.find((entry) => entry.id === draw.topUpId);
+          if (grant) grant.remaining = Math.max(0, grant.remaining - draw.drawnMicros);
+        }
+      } else {
+        // Closed before draws were kept per purchase: it drew its total in
+        // the order of the time (oldest first; nothing expired then).
+        let need = row!.drawnMicros!;
+        for (const grant of [...ledger].sort((a, b) => a.settledAt - b.settledAt || (a.id < b.id ? -1 : 1))) {
+          if (!need) break;
+          if (grant.settledAt >= next) continue;
+          const take = Math.min(need, grant.remaining);
+          grant.remaining -= take; need -= take;
+        }
+      }
+    } else {
+      const allowance = row?.allowanceMicros ?? allowanceMicros;
+      const drawn = await drawMonth(store, organizationId, ledger, from, next, allowance, trial);
+      if (close && now >= next + MONTH_SETTLE_MS)
+        closed = await store.closeComputeCreditMonth(organizationId, key, { allowanceMicros: allowance,
+          draws: [...drawn].map(([topUpId, drawnMicros]) => ({ topUpId, drawnMicros })) }) || closed;
+    }
+    // Breakage: what a purchase still held when it expired, once its month is closed.
+    if (close && closed) for (const grant of ledger)
+      if (grant.expiresAt !== undefined && grant.expiresAt >= from && grant.expiresAt < next && grant.expiredMicros === undefined) {
+        grant.expiredMicros = grant.remaining;
+        (await store.setComputeTopUpExpired(grant.id, grant.remaining));
+      }
+    key = monthKey(next);
+  }
+  // This month: purchases that expired during it covered its use up to then.
+  const month = computeMonth(now);
+  const expiring = ledger.filter((grant) => grant.expiresAt !== undefined && grant.expiresAt > month.from && grant.expiresAt <= now && grant.remaining > 0);
+  const live = (grant: Ledger[number]) => grant.expiresAt === undefined || grant.expiresAt > now;
+  const atStart = new Map(ledger.map((grant) => [grant.id, grant.remaining]));
+  let coveredByExpired = 0;
+  if (expiring.length) {
+    const last = Math.max(...expiring.map((grant) => grant.expiresAt!));
+    const drawn = await drawMonth(store, organizationId, ledger, month.from, last, allowanceMicros, trial);
+    for (const grant of expiring) coveredByExpired += drawn.get(grant.id) ?? 0;
+    // Live purchases keep what they held at the month's start: their share of
+    // this month's use is counted against the month as a whole.
+    for (const grant of ledger) if (live(grant)) grant.remaining = atStart.get(grant.id)!;
+  }
+  const monthMicros = ledger.filter(live).reduce((total, grant) => total + grant.remaining, 0) + coveredByExpired;
+  // The hot path (computeCredit, holds) needs only that.
+  if (!detail) return { grants: [], balanceMicros: 0, monthMicros };
+  // What is left now: this month's use beyond its own credit, less what the
+  // expired purchases covered, drawn from the live ones in spend order.
+  const usedNow = await usedBetween(store, organizationId, month.from, month.to);
+  const heldNow = computeChargeMicros(await store.computeHeldCostMicros(organizationId, now), await store.computePriceMultiplier(organizationId, now));
+  const trialNow = await trialCredit(store, organizationId, month, now);
+  let over = Math.max(0, usedNow + heldNow - allowanceMicros - (trialNow?.monthMicros ?? 0) - coveredByExpired);
+  const left = new Map<string, number>();
+  for (const grant of ledger) {
+    if (!live(grant)) { left.set(grant.id, 0); continue; }
+    const take = Math.min(over, grant.remaining);
+    over -= take;
+    left.set(grant.id, grant.remaining - take);
+  }
+  const grants = ledger.map((grant) => ({ id: grant.id, kind: grant.kind, packs: grant.packs, creditMicros: grant.creditMicros,
+    amountCents: grant.amountCents, settledAt: grant.settledAt, ...(grant.expiresAt !== undefined ? { expiresAt: grant.expiresAt } : {}),
+    leftMicros: left.get(grant.id) ?? 0,
+    ...(grant.expiredMicros !== undefined ? { expiredMicros: grant.expiredMicros }
+      : !live(grant) ? { expiredMicros: grant.remaining } : {}) }));
+  const upcoming = grants.filter((grant) => grant.expiresAt !== undefined && grant.expiresAt > now && grant.leftMicros > 0)
+    .sort((a, b) => a.expiresAt! - b.expiresAt!)[0];
+  return { grants, monthMicros, balanceMicros: grants.reduce((total, grant) => total + grant.leftMicros, 0),
+    ...(upcoming ? { nextExpiry: { at: upcoming.expiresAt!, micros: grants.filter((grant) => grant.expiresAt === upcoming.expiresAt)
+      .reduce((total, grant) => total + grant.leftMicros, 0) } } : {}) };
+}
+
+/** Prepaid credit this month adds to the organization's credit
+ * (prepaidCredit's monthMicros): what new work may draw on once the month's
+ * own credit is used. */
+export async function topUpBalance(store: Store, organizationId: string, allowanceMicros: number, now = Date.now(),
+  close = false): Promise<number> {
+  return (await prepaidCredit(store, organizationId, allowanceMicros, now, close, false)).monthMicros;
+}
+
+/** Hourly, for organizations with prepaid credit: record the running month's
+ * credit, close the months that have settled and record expired credit. */
 export async function closeComputeMonths(store: Store, now = Date.now()): Promise<void> {
   for (const organizationId of await store.organizationsWithComputeTopUps()) {
     const allowance = (await store.organizationEntitlements(organizationId)).computeCreditMicros;
     if (allowance == null) continue;
     (await store.setComputeCreditMonth(organizationId, monthKey(now), { allowanceMicros: allowance }));
-    (await topUpBalance(store, organizationId, allowance, now, true));
+    (await prepaidCredit(store, organizationId, allowance, now, true, false));
   }
 }
 

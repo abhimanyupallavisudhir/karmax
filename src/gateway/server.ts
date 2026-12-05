@@ -95,7 +95,7 @@ import { repositoryBranchDefaults } from '../platform/branch-defaults.js';
 import { projectRepositorySource, sameRepository } from '../world/repository-identity.js';
 import { QRY_AGENT_QUEUE, accountCoordinatorId, agentQueueId } from '../coordinators/names.js';
 import { COMPUTE_PRICE_MULTIPLIER, hostedMonthlyPriceCents } from '../domain/entitlements.js';
-import { computeCredit, computeMonth, startComputeTrial } from '../world/managed-compute.js';
+import { computeCredit, computeMonth, prepaidCredit, startComputeTrial } from '../world/managed-compute.js';
 import { MANAGED_COMPUTE } from '../world/connections.js';
 import { SIG as WORKFLOW_SIG } from '../workflows/names.js';
 import { findFreePortFrom } from '../util/ports.js';
@@ -393,9 +393,9 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   // Each project's artifacts are then filtered by task:read (and repository:read for their latest version).
   if (/^\/api\/organizations\/[^/]+\/artifacts$/.test(p)) return 'organization:read';
   if (/^\/api\/organizations\/[^/]+\/entitlements$/.test(p)) return 'organization:read';
-  if (/^\/api\/organizations\/[^/]+\/subscription\/status$/.test(p)) return 'organization:read';
+  if (/^\/api\/organizations\/[^/]+\/subscription\/(?:status|next-bill)$/.test(p)) return 'organization:read';
   if (/^\/api\/organizations\/[^/]+\/subscription\/(?:gift|gift-storage|gift-compute|compute-markup)$/.test(p)) return 'subscription:gift';
-  if (/^\/api\/organizations\/[^/]+\/subscription\/(?:checkout|portal|change|cancel|resume|seats|sync-seats|storage-packs|compute-packs|auto-top-up|reconcile)$/.test(p))
+  if (/^\/api\/organizations\/[^/]+\/subscription\/(?:checkout|portal|change|cancel|resume|seats|sync-seats|storage-packs|compute-packs|auto-top-up|reconcile|credit|credit-preview|credit-cancel|preview|pay)$/.test(p))
     return 'payment:write';
   if (/^\/api\/organizations\/[^/]+\/payments\/stripe\/platform$/.test(p)) return read ? 'settings:read' : 'settings:write';
   if (/^\/api\/organizations\/[^/]+\/payments(?:\/|$)/.test(p)) return read ? 'payment:read' : 'payment:write';
@@ -4111,7 +4111,7 @@ export class Gateway {
           queuedAgentRuns,
         });
       }
-      const subscription = p.match(/^\/api\/organizations\/([^/]+)\/subscription\/(status|checkout|portal|change|cancel|resume|seats|sync-seats|storage-packs|compute-packs|auto-top-up|reconcile|gift|gift-storage|gift-compute|compute-markup)$/);
+      const subscription = p.match(/^\/api\/organizations\/([^/]+)\/subscription\/(status|next-bill|checkout|portal|change|cancel|resume|seats|sync-seats|storage-packs|compute-packs|auto-top-up|reconcile|credit|credit-preview|credit-cancel|preview|pay|gift|gift-storage|gift-compute|compute-markup)$/);
       if (subscription) {
         const organizationId = subscription[1]!;
         const action = subscription[2]!;
@@ -4126,7 +4126,21 @@ export class Gateway {
             && (await store.organizationMembership(organizationId, billingUserId))?.role === 'owner');
           const canGift = (await this.authz.check(token, 'subscription:gift', { organizationId })).ok;
           const autoTopUp = (await this.deps.computeTopUps?.status(organizationId)) ?? null;
-          return this.json(res, 200, { ...(await billing.current(organizationId)), autoTopUp, canManage, canGift });
+          // Credit packs: how they are bought now, the purchase under way, and the prepaid balance with its next expiry.
+          const credit = canManage ? (await this.deps.computeTopUps?.purchaseStatus(organizationId)) ?? null : null;
+          const entitlementsNow = await store.organizationEntitlements(organizationId);
+          const prepaid = entitlementsNow.computeCreditMicros == null ? null
+            : await prepaidCredit(store, organizationId, entitlementsNow.computeCreditMicros);
+          return this.json(res, 200, { ...(await billing.current(organizationId)), autoTopUp, credit,
+            prepaid: prepaid ? { balanceMicros: prepaid.balanceMicros, ...(prepaid.nextExpiry ? { nextExpiry: prepaid.nextExpiry } : {}),
+              grants: prepaid.grants.filter((grant) => grant.leftMicros > 0).map(({ id, kind, packs, creditMicros, settledAt, expiresAt, leftMicros }) =>
+                ({ id, kind, packs, creditMicros, settledAt, ...(expiresAt ? { expiresAt } : {}), leftMicros })) } : null,
+            canManage, canGift });
+        }
+        if (action === 'next-bill') {
+          if (method !== 'GET') return this.json(res, 405, { error: 'method not allowed' });
+          try { return this.json(res, 200, { nextBill: await billing.nextBill(organizationId) }); }
+          catch (error) { return this.json(res, 502, { error: error instanceof Error ? error.message : String(error) }); }
         }
         if (method !== 'POST') return this.json(res, 405, { error: 'method not allowed' });
         if (action === 'compute-markup') {
@@ -4226,6 +4240,39 @@ export class Gateway {
             return this.json(res, 200, result);
           }
           if (action === 'reconcile') return this.json(res, 200, await billing.reconcilePending(organizationId));
+          // DB-3: what a change would cost now, tax included, and on the next bill. Changes nothing.
+          if (action === 'preview') return this.json(res, 200, { preview: await billing.preview(organizationId, await this.body(req)) });
+          // DB-6: pay what a past-due subscription owes, at its checkout.
+          if (action === 'pay') {
+            const result = await billing.payUrl(organizationId, `${settingsBase}?billing=paid#settings-plan`);
+            if (!result) return this.json(res, 409, { error: 'nothing is owed' });
+            return this.json(res, 200, result);
+          }
+          // Credit packs (wiki features/managed-compute § Prepaid credit): one-time, charged at once.
+          if (action === 'credit' || action === 'credit-preview' || action === 'credit-cancel') {
+            const topUps = this.deps.computeTopUps;
+            if (!topUps) return this.json(res, 503, { error: 'credit packs are unavailable' });
+            const body = await this.body(req);
+            if (action === 'credit-preview') return this.json(res, 200, await topUps.preview(organizationId, body.packs, body.checkout === true));
+            if (action === 'credit-cancel') return this.json(res, 200, await topUps.cancelCheckout(organizationId, String(body.id ?? '')));
+            // A checkout is a purchase of its own: its policies are accepted as at any checkout.
+            const target = await topUps.target(organizationId, body.checkout === true);
+            const versions = 'method' in target && target.method === 'checkout'
+              ? assertPolicyAcceptance('checkout', body.acceptedPolicies, body.policyVersions) : undefined;
+            const purchase = await topUps.buy(organizationId, { packs: body.packs, checkout: body.checkout }, billingSubject.userId, idempotencyKey,
+              `${settingsBase}?billing=credit#settings-plan`);
+            if (versions && purchase.checkoutUrl) (await store.recordPolicyAcceptance({
+              userId: billingSubject.userId,
+              email: (await this.deps.identity?.listUsers())?.find((user) => user.id === billingSubject.userId)?.email ?? session.email,
+              organizationId, context: 'checkout', versions, checkoutRequestReference: idempotencyKey, checkoutSessionReference: purchase.id,
+              commercialTerms: { creditPacks: purchase.packs, amountCents: purchase.amountCents, creditMicros: purchase.creditMicros,
+                currency: 'usd', taxExclusive: true, expiresMonths: 12, ...CHECKOUT_DISCLOSURES, checkoutProvider: 'paddle-billing' },
+            }).catch((error) => console.warn(`[billing] policy acceptance for ${purchase.id}: ${error instanceof Error ? error.message : String(error)}`)));
+            await this.deps.authorization?.audit(actorPrincipal(callerIdentity.actor), 'subscription.credit', `organization:${organizationId}`,
+              { packs: purchase.packs, purchase: purchase.id, method: purchase.method, state: purchase.state, requestKey: idempotencyKey,
+                ...identityAuditDetail(callerIdentity) });
+            return this.json(res, purchase.state === 'failed' ? 402 : 200, purchase);
+          }
           await billing.syncSeats(organizationId);
           return this.json(res, 202, { syncing: true });
         } catch (error) {
