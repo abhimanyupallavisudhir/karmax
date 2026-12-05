@@ -43,7 +43,7 @@ import {
 import { resetAtFromHint } from '../agent/limits.js';
 import { innermostMessage } from '../domain/failure-text.js';
 import { coordinatorSetting, coordinatorCheckIn, coordinatorRetryMinutes, wakeIntervalText } from '../domain/coordinator.js';
-import { isCapacityFailure, isInfraFailure, limitFailureClassification, providerOutage, providerOutageGiveUp, jitteredWait, CAPACITY_WAIT_MS, CAPACITY_WAIT_LIMIT_MS, INFRA_BACKOFF_MS, PROVIDER_WAIT_MS, PROVIDER_RECOVERED_MS, PROVIDER_UNAVAILABLE, WORLD_WAIT_MS, WORLD_WAIT_LIMIT_MS } from './failures.js';
+import { isCapacityFailure, isInfraFailure, limitFailureClassification, providerOutage, providerOutageGiveUp, jitteredWait, CAPACITY_WAIT_MS, CAPACITY_WAIT_LIMIT_MS, INFRA_BACKOFF_MS, PROVIDER_WAIT_MS, PROVIDER_RECOVERED_MS, PROVIDER_UNAVAILABLE, WORLD_WAIT_MS, WORLD_WAIT_LIMIT_MS, DISK_MOVE_WAIT_MS, DISK_MOVE_WAITS, MOVING_TO_BIGGER_COMPUTER } from './failures.js';
 import {
   TaskInput,
   TaskView,
@@ -2809,6 +2809,8 @@ async function softwareDevImpl(
       // Waits for an unavailable model provider (PROVIDER_WAIT_MS), and how long they took.
       let providerRetries = 0;
       let providerSince: number | undefined;
+      // Waits for a task's world to move to the bigger computer its full disk needs.
+      let diskMoves = 0;
       for (; attempt <= MAX_RESOLVE_ATTEMPTS; attempt++) {
         limitReportedToCoordinator = false;
         taskScopedLimitAccount = undefined;
@@ -2868,6 +2870,36 @@ async function softwareDevImpl(
             cause = 'task';
             lastError = describeError(err);
             error = lastError;
+            break;
+          }
+          // A full disk that tavya gave a bigger computer (the activity's
+          // outgrewDisk, wiki features/computers § Out of disk): wait while the
+          // world parks and the sweep moves it there (as an agent's pause(3)
+          // does), then run the stage again on it, with no person. A world that
+          // did not move in DISK_MOVE_WAITS waits is a person's to look at. The
+          // type is new: no history holds it, so no patch marker is needed.
+          if (failureHasType(err, 'world-disk-outgrown')) {
+            if (diskMoves < DISK_MOVE_WAITS) {
+              diskMoves++;
+              attempt--; // moving to a bigger computer is not a resolve attempt
+              const wait = DISK_MOVE_WAIT_MS * ((input.waitMinuteMs ?? 60_000) / 60_000);
+              const resume = { status, waitingFor };
+              status = 'waiting';
+              waitingFor = { kind: 'retry', summary: MOVING_TO_BIGGER_COMPUTER, detail: innermostMessage(err), until: Date.now() + wait };
+              retryRequested = false;
+              await publish();
+              await condition(() => cancelled || retryRequested || halted(), wait);
+              ({ status, waitingFor } = resume);
+              if (cancelled || halted()) throw new Cancelled();
+              retryRequested = false;
+              await publishRetried();
+              continue;
+            }
+            cause = 'task';
+            lastError = `Out of disk: ${innermostMessage(err)}, but its computer has not moved after ${DISK_MOVE_WAITS} tries. `
+              + 'Retry tries again; Parameters → Computer chooses another.';
+            error = lastError;
+            outOfDisk = true;
             break;
           }
           // A full disk is the computer's, not the code's: no Resolve turn and no

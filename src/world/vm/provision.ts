@@ -61,8 +61,12 @@ if [ -s "$K/volume-device" ]; then
   grep -q " ${VM_HOME} " /etc/fstab || printf '%s ${VM_HOME} ext4 discard,nofail,defaults 0 2\\n' "$device" >> /etc/fstab
   mountpoint -q ${VM_HOME} || mount ${VM_HOME} || { echo "could not mount the world's volume $device" >&2; exit 1; }
 fi
-# A volume grown while the machine was off grows its filesystem now.
-source=$(findmnt -no SOURCE ${VM_HOME} 2> /dev/null) && [ -n "$source" ] && resize2fs "$source" > /dev/null 2>&1
+# A volume grown while the machine was off grows its filesystem now. None of
+# it is kept back for root: ext4 reserves 5% unless told otherwise, and Hetzner
+# formats its volumes itself, so the agent (not root) lost 11 GB of a 217 GB
+# disk and filled it with as much free (pramana#231). Cheap, live and repeated
+# at every start, so worlds made before this get the space back.
+source=$(findmnt -no SOURCE ${VM_HOME} 2> /dev/null) && [ -n "$source" ] && { resize2fs "$source" > /dev/null 2>&1; tune2fs -m 0 "$source" > /dev/null 2>&1; }
 chown ${VM_USER}:${VM_USER} ${VM_HOME}
 ${volumeTmpScript(VM_HOME)}
 [ -e ${VM_HOME}/.profile ] || { cp -rn /etc/skel/. ${VM_HOME}/ 2> /dev/null; chown -R ${VM_USER}:${VM_USER} ${VM_HOME}/.bashrc ${VM_HOME}/.profile ${VM_HOME}/.bash_logout 2> /dev/null; }

@@ -1,7 +1,7 @@
 import { prepareRelaySession, relayBrowser, relayPromptNote } from '../agent/relay-session.js';
 import { SignInHandovers } from '../platform/sign-in-handover.js';
 import { reviewedBy } from '../domain/sub-task-responses.js';
-import { applyComputer, isAnyProvider, isCloudProvider, isComputerless, machineShape, normalizeComputer, withoutCheckoutsIfComputerless, worldMachine, type MachineShape } from '../domain/computer.js';
+import { ANY_PROVIDER, applyComputer, isAnyProvider, isCloudProvider, isComputerless, machineShape, normalizeComputer, withoutCheckoutsIfComputerless, worldMachine, type MachineShape } from '../domain/computer.js';
 import { computerlessApiKey, computerlessModelNeed, runsLoginCli } from '../agent/computerless.js';
 import { LoginSandboxes, type LoginSandbox } from '../agent/login-sandbox.js';
 import { taskEnded } from '../world/task-ended.js';
@@ -41,7 +41,7 @@ import { ServiceError, WorkflowNotFoundError, WorkflowUpdateFailedError, isGrpcS
 import { Context as activityContext } from '@temporalio/activity';
 import { ApplicationFailure } from '@temporalio/common';
 import { COMPUTE_HOLD, computeCredit, creditsUrl, holdManagedCompute, outOfCompute, type ComputeHoldRequest } from '../world/managed-compute.js';
-import { MANAGED_COMPUTE, type ComputerFitSpec } from '../world/connections.js';
+import { MANAGED_COMPUTE, worldAccountLimits, type ComputerFitSpec } from '../world/connections.js';
 import { autoBumpNotice, bumpAutoSize, fillAutoSize, fitAutoFill, sizedTaskConfig } from '../world/auto-size.js';
 import type { AutoSizeMeta } from '../domain/auto-size.js';
 import { recordWorldUsage } from '../store/world-usage.js';
@@ -171,7 +171,8 @@ import { publicShare, publicConversationHtml } from '../gateway/conversation-sha
 import { hostHoldsSession, remoteAgentHomeRelative, isRemoteAgentWorld, materializeRemoteSession, prewarmRemoteAgentHome, readRemoteImport, RemoteAgentCliUnavailable } from '../agent/remote-process.js';
 import { checkWorldDisk, diskNotice, diskRatio, diskWasFull, DISK_REARM_RATIO, DISK_WARN_RATIO, isDiskFullMessage, largestWorldPaths,
   outOfDiskMessage, worldUsage, type DiskCheck } from '../world/disk.js';
-import { ComputerUnfit, DISK_CANNOT_HOLD_DATA, computerLimits, diskHolding, providerLabel, type ComputerLimits } from '../domain/computer-limits.js';
+import { ComputerUnfit, DISK_CANNOT_HOLD_DATA, computerLimits, diskGrowsAtStart, diskHolding, providerLabel, type ComputerLimits } from '../domain/computer-limits.js';
+import { diskGrowthLine, outgrownDiskGb, planDiskGrowth, type DiskGrowth } from '../domain/disk-growth.js';
 import { taskProvider } from '../world/task-provider.js';
 import { materializeFileAttachments } from '../agent/files.js';
 import os from 'node:os';
@@ -1062,6 +1063,72 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
     const message: Message = { id: `auto-size-${Date.now()}`, role: 'user', ts: Date.now(), text: autoBumpNotice(change, BRAND) };
     await deps.client.workflow.getHandle(taskId).signal('followUp', message, 'do');
     (await record(taskId, 'conversation.message', { role: 'do', message }));
+  }
+
+  /**
+   * A cloud world whose disk filled gets the disk it needs, without a person
+   * (domain/disk-growth.ts; wiki features/computers § Out of disk): measured
+   * from what filled it, in one step, on a computer the task may use. A VM's
+   * volume grows now, under the stopped turn, which then retries in place
+   * ('in-place'); otherwise the task's Computer asks for the size and its
+   * world moves at its next park ('move'). 'ask' when nothing it may use is
+   * bigger. Said in the conversation, so people see what happened.
+   */
+  async function outgrewDisk(world: World, taskId: string, organizationId: string, check: DiskCheck | undefined):
+    Promise<{ growth: DiskGrowth; fromGb: number; line?: string }> {
+    const handle = world.handle;
+    const machine = (handle.meta?.machine as MachineShape | undefined) ?? (handle.meta?.computer as MachineShape | undefined);
+    const measuredGb = check ? Math.round(check.disk.totalKb / 2 ** 20) : undefined;
+    const fromGb = Math.max(machine?.diskGb ?? 0, measuredGb ?? 0);
+    const projectId = String(handle.meta?.projectId ?? (await store.taskProjectIdAsync(taskId)) ?? '');
+    const project = projectId ? await store.getProject(projectId) : undefined;
+    if (!fromGb || !project) return { growth: { kind: 'ask', neededGb: fromGb, maxGb: fromGb }, fromGb };
+    const data = await setupDataNeed(store, projectId).catch(() => undefined);
+    const neededGb = outgrownDiskGb(measuredGb ?? fromGb, data?.bytes ?? 0);
+    const config = await store.effectiveTaskConfig(project, taskId).catch(() => undefined);
+    const any = isAnyProvider(config?.worldProvider);
+    const provider = (() => { try { return worlds.get(handle.kind); } catch { return undefined; } })();
+    const inPlace = Boolean(provider?.resize) && !diskGrowsAtStart(handle.kind);
+    const accountMaxGb = (await worldAccountLimits(store, handle, organizationId).catch(() => undefined))?.diskGb;
+    const anyMaxGb = any ? (await autoSizeLimits(organizationId, ANY_PROVIDER).catch(() => undefined))?.diskGb : undefined;
+    let growth = planDiskGrowth({ currentGb: fromGb, neededGb, inPlace, ...(accountMaxGb != null ? { accountMaxGb } : {}),
+      any, ...(anyMaxGb != null ? { anyMaxGb } : {}) });
+    if (growth.kind === 'ask') return { growth, fromGb };
+    const recorded = (handle.meta?.computer as MachineShape | undefined) ?? {};
+    if (growth.kind === 'in-place') {
+      const target = growth;
+      try {
+        const result = await provider!.resize!(handle, { ...recorded, diskGb: target.diskGb });
+        if (result.disk !== 'grown' && result.machine.diskGb < target.diskGb) throw new Error(`the disk stayed at ${result.machine.diskGb} GB`);
+        await store.updateWorldMeta(handle, { computer: { ...recorded, diskGb: target.diskGb }, machine: result.machine });
+      } catch (error) {
+        // Its account had no room (a Hetzner project's volume space): "Any"
+        // moves it to one that does; a named provider is a person's choice.
+        const reason = error instanceof Error ? error.message : String(error);
+        if (!any) return { growth: { kind: 'ask', neededGb: target.neededGb, maxGb: fromGb }, fromGb, line: reason };
+        growth = { kind: 'move', diskGb: target.diskGb, neededGb: target.neededGb };
+      }
+    }
+    // The task's own Computer asks for it, as Bigger disk does: restores, moves
+    // and wakes keep it, and the sweep moves a world that does not have it yet.
+    const task = await store.getTask(taskId).catch(() => undefined);
+    if (task) {
+      let own: Record<string, unknown> = {};
+      try { own = { ...normalizeComputer(task.params?.computer) }; } catch { own = {}; }
+      await store.patchTaskParams(taskId, { computer: { ...own, diskGb: growth.diskGb } });
+    }
+    const line = diskGrowthLine(growth, fromGb);
+    (await record(taskId, growth.kind === 'in-place' ? 'world.resized' : 'world.disk-outgrown', {
+      from: { diskGb: fromGb }, to: { diskGb: growth.diskGb }, neededGb: growth.neededGb, inPlace: growth.kind === 'in-place',
+      reason: 'out-of-disk', ...(data ? { dataBytes: data.bytes } : {}) }));
+    const text = growth.kind === 'in-place'
+      ? `[${BRAND} bigger disk] The disk was full. ${line}: every file is where it was, so the turn carries on.`
+      : `[${BRAND} bigger disk] The disk was full. ${line}. The task continues by itself once it has moved: tracked files `
+        + 'and uncommitted changes come along; Git-ignored files (dependencies, build output) and running processes do not.';
+    const message: Message = { id: `disk-grown-${Date.now()}`, role: 'user', ts: Date.now(), text };
+    await deps.client?.workflow.getHandle(taskId).signal('followUp', message, 'do').catch(() => undefined);
+    (await record(taskId, 'conversation.message', { role: 'do', message }));
+    return { growth, fromGb, line };
   }
 
   /** Before an agent starts in a cloud world: make sure it can start (the
@@ -5242,10 +5309,27 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           if (isDiskFullMessage(turnError instanceof Error ? turnError.message : String(turnError)) || diskWasFull(check)) {
             (await store.kvSet(`disk-full:${args.taskId}`, String(Date.now())).catch(() => undefined));
             if (remoteWorld) await noteWorldUsage(world.handle, args.taskId, { outOfDisk: true }).catch(() => undefined);
+            const detail = turnError instanceof Error ? turnError.message : String(turnError);
+            const cause = turnError instanceof Error ? turnError : undefined;
+            // The disk it needs, without a person (outgrewDisk): grown in place,
+            // the turn retries and resumes its session; else it moves at a park.
+            const grew = remoteWorld ? await outgrewDisk(world, args.taskId, organizationId, check)
+              .catch((error) => ({ failed: error instanceof Error ? error.message : String(error) })) : undefined;
+            if (grew && 'growth' in grew && grew.growth.kind === 'in-place') {
+              (await store.kvDelete(`disk-full:${args.taskId}`).catch(() => undefined));
+              if (turnSessionKey) (await store.kvSet(`${turnSessionKey}:interruption`, JSON.stringify({
+                summary: `the disk was full, and ${BRAND} grew it to ${grew.growth.diskGb} GB in place; every file is where it was` })));
+              throw ApplicationFailure.create({ type: 'agent-infra', nonRetryable: false, cause, message: `${grew.line}.` });
+            }
+            if (grew && 'growth' in grew && grew.growth.kind === 'move') {
+              (await store.kvDelete(`disk-full:${args.taskId}`).catch(() => undefined));
+              throw ApplicationFailure.create({ type: 'world-disk-outgrown', nonRetryable: true, cause, message: grew.line! });
+            }
             const maxDiskGb = remoteWorld ? await knownMaxDiskGb(organizationId, args.worldHandle.kind) : undefined;
-            throw ApplicationFailure.create({ type: 'world-disk-full', nonRetryable: true, cause: turnError instanceof Error ? turnError : undefined,
-              message: outOfDiskMessage({ disk: check?.disk, maxDiskGb, taskId: args.taskId,
-                detail: turnError instanceof Error ? turnError.message : String(turnError) }) });
+            throw ApplicationFailure.create({ type: 'world-disk-full', nonRetryable: true, cause,
+              message: outOfDiskMessage({ disk: check?.disk, maxDiskGb, taskId: args.taskId, detail,
+                ...(grew && 'growth' in grew && grew.growth.kind === 'ask'
+                  ? { neededGb: grew.growth.neededGb, mostGb: grew.growth.maxGb, ...(grew.line ? { refused: grew.line } : {}) } : {}) }) });
           }
         }
         if (!diagnosing) {

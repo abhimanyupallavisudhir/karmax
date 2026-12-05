@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { ProviderCapacityFull } from '../src/agent/limits.js';
 import { findFreePortFrom } from '../src/util/ports.js';
 import { Gateway } from '../src/gateway/server.js';
 import { Store } from '../src/store/db.js';
@@ -309,6 +310,45 @@ describe('Computer defaults', () => {
     expect(resized.at(-1)).toMatchObject({ diskGb: 300 });
     expect(signals.map((signal) => (signal as [string, { text: string }])[1].text))
       .toEqual([expect.stringMatching(/^\[tavya bigger disk\] The disk was full\. It now has 300 GB, grown in place/)]);
+  });
+
+  // pramana#231: Bigger disk on a parked VM world told the agent "It now has
+  // 1024 GB, grown in place" and woke it before anything had grown, so it
+  // filled again, twice; the 1024 GB (the account's ceiling) was refused anyway.
+  it('grows a parked VM world\'s disk before saying so, to what it needs, and says why when the account refuses', async () => {
+    const resized: unknown[] = [];
+    let refuse = false;
+    worlds.register({ kind: 'hetzner', parkable: true, async create() { throw new Error('unused'); }, async open() { throw new Error('unused'); },
+      async resize(_handle: unknown, to: { diskGb?: number }) {
+        if (refuse) throw new ProviderCapacityFull('Hetzner refused growing a disk to 400 GB: the volume limit is full');
+        resized.push(to); return { disk: 'grown', restart: false, machine: { cpu: 2, memoryMb: 2048, diskGb: to.diskGb! } };
+      } } as any);
+    const project = await store.createProject('Parked VM', { worldProvider: 'hetzner', resources: { cpu: 2, memoryMb: 2048, diskGb: 100 } });
+    const task = await store.createTask({ projectId: project.id, title: 'Full', workflow: 'software-dev',
+      workflowVersion: '1.27.0', params: { prompt: 'x' } });
+    ceilings.hetzner = { cpu: 16, memoryMb: 65_536, diskGb: 500 };
+    const handle = { version: 2, kind: 'hetzner', provider: 'hetzner', id: task.id, generation: 1, root: '/home/user/karmax', workspaceRoot: '/home/user/karmax',
+      branch: `tavya/${task.id}`, base: 'main', meta: { projectId: project.id, computer: { cpu: 2, memoryMb: 2048, diskGb: 100 } } } as any;
+    await store.registerWorld(handle, project.id);
+    await store.setWorldState(handle, 'parked');
+    await store.saveView(task.id, { taskId: task.id, workflow: 'software-dev', stage: 'do', status: 'blocked', outOfDisk: true,
+      waitingFor: { kind: 'human', reason: 'error' }, actions: [], editableParams: [] } as any);
+    await store.kvSet(`world-usage:${task.id}`, JSON.stringify({ at: 5, disk: { usedMb: 100 * 1024, totalMb: 100 * 1024 } }));
+    const editor = (await tokens.mintPrincipal('user:editor', ['task:edit', 'task:read'], project.id)).token;
+    signals.length = 0;
+    // Twice the 100 GB that filled, not the account's 500 GB ceiling; grown before the message.
+    expect(await api.biggerDisk(editor, task.id)).toMatchObject({ diskGb: 200, maxDiskGb: 500 });
+    expect(resized).toEqual([{ cpu: 2, memoryMb: 2048, diskGb: 200 }]);
+    expect((await store.currentWorld(task.id))!.meta).toMatchObject({ computer: { diskGb: 200 }, machine: { diskGb: 200 } });
+    expect(signals.map((signal) => (signal as [string, { text: string }])[1].text))
+      .toEqual([expect.stringMatching(/^\[tavya bigger disk\] The disk was full\. It now has 200 GB, grown in place/)]);
+
+    // An account with no room says so to the person, and nothing changes or wakes.
+    refuse = true;
+    signals.length = 0;
+    await expect(api.biggerDisk(editor, task.id, 400)).rejects.toThrow('Hetzner refused growing a disk to 400 GB: the volume limit is full');
+    expect((await store.getTask(task.id))!.params.computer).toEqual({ diskGb: 200 });
+    expect(signals).toHaveLength(0);
   });
 
   // compute-disk items 3 and 5: the task shows its disk, and a full one is a

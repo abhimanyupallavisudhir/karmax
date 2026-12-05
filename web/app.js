@@ -2094,7 +2094,7 @@ function freeComputerButton(v) {
     : `Delete this task's computer at ${label} now. Its files are saved and come back if it runs again; installed packages and running programs do not.`;
   return `<button type="button" class="chip free-computer" id="free-computer" title="${esc(tip)}" aria-label="${esc(tip)}">Free computer</button>`;
 }
-// Bigger disk: the Out of disk fix, up to the account's ceiling.
+// Bigger disk: the Out of disk fix, to what the task needs, within the account's ceiling.
 function biggerDiskButton(v) {
   if (!v?.outOfDisk) return '';
   const usage = v.usage || {};
@@ -2103,7 +2103,7 @@ function biggerDiskButton(v) {
   const atCeiling = usage.maxDiskGb == null || (current != null && current >= usage.maxDiskGb);
   const title = usage.maxDiskGb == null ? 'This computer has no bigger disk to give'
     : atCeiling ? `Already the largest disk this ${label} account allows (${usage.maxDiskGb} GB). Free space in the terminal.`
-    : `Grow the disk ${current != null ? `from ${current} ` : ''}to ${usage.maxDiskGb} GB`;
+    : `Grow the disk${current != null ? ` from ${current} GB` : ''} to what this task needs (at most ${usage.maxDiskGb} GB)`;
   return `<button class="btn primary" id="bigger-disk" title="${esc(title)}" ${atCeiling ? 'disabled' : ''}>Bigger disk</button>`;
 }
 function describeMachineShape(shape) {

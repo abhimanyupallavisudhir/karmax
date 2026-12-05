@@ -101,6 +101,16 @@ export const PROVIDER_WAIT_MS = [60_000, 300_000, 900_000, 1_800_000] as const;
 export const PROVIDER_RECOVERED_MS = 600_000;
 /** The wait's `summary`: the console shows "Provider unavailable, trying at 14:05". */
 export const PROVIDER_UNAVAILABLE = 'Provider unavailable';
+
+/**
+ * A task whose full disk got a bigger computer it must move to (the activity's
+ * outgrewDisk) waits this long for its world to park and the lifecycle sweep
+ * (every minute) to move it, as an agent's own pause(3) does, then runs the
+ * stage again on it; DISK_MOVE_WAITS times before a person is asked.
+ */
+export const DISK_MOVE_WAIT_MS = 3 * 60_000;
+export const DISK_MOVE_WAITS = 3;
+export const MOVING_TO_BIGGER_COMPUTER = 'Moving to a bigger computer';
 /** ±20% around each wait. */
 export function jitteredWait(ms: number, random: () => number): number {
   return Math.round(ms * (0.8 + 0.4 * random()));

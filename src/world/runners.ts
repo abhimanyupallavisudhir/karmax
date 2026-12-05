@@ -564,15 +564,25 @@ export class WorldLifecycleManager {
       // hibernate it for a new size (which would drop its ignored files).
       const provider = this.worlds.get(candidate.handle.kind);
       if (resize && !move && provider.resize) {
-        await this.worlds.withOperation(candidate.handle.id, async () => {
+        const grown = await this.worlds.withOperation(candidate.handle.id, async () => {
           const current = await this.store.worldStateSnapshot(candidate.handle.id);
-          if (current?.state !== 'parked' || current.generation !== (candidate.handle.generation ?? 1)) return;
-          const result = await provider.resize!(candidate.handle as WorldHandle, resize.to);
+          if (current?.state !== 'parked' || current.generation !== (candidate.handle.generation ?? 1)) return true;
+          let result: Awaited<ReturnType<NonNullable<typeof provider.resize>>>;
+          try { result = await provider.resize!(candidate.handle as WorldHandle, resize.to); }
+          catch (error) {
+            // Its account has no room for the bigger disk (a Hetzner project's
+            // volume space, pramana#231): on "Any" the world moves to an account
+            // that has, rather than waiting here for room that may never come.
+            if (!target && isAnyProvider(config?.worldProvider) && error instanceof ProviderCapacityFull) return false;
+            throw error;
+          }
           await this.store.updateWorldMeta(candidate.handle, { computer: resize.to, machine: result.machine });
           await this.recordLifecycle(candidate.handle, 'world.resized', { from: resize.from, to: resize.to, inPlace: true });
           await this.checkpoints.addNotice?.(candidate.handle.id, inPlaceResizeNotice(resize.to));
+          return true;
         });
-        continue;
+        if (grown) continue;
+        move = { from: candidate.handle.kind, to: ANY_PROVIDER };
       }
       if (await this.hibernate(candidate, { resize, move, onFailure: hibernateFailed })) hibernated++;
       } catch (error) {

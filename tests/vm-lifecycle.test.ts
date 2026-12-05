@@ -2,6 +2,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { Store } from '../src/store/db.js';
 import { WorldRegistry } from '../src/world/registry.js';
 import { RunnerPoolService, WorldLifecycleManager } from '../src/world/runners.js';
+import { ProviderCapacityFull } from '../src/agent/limits.js';
 import type { WorldHandle } from '../src/world/types.js';
 
 /**
@@ -12,10 +13,10 @@ import type { WorldHandle } from '../src/world/types.js';
 const stores: Store[] = [];
 afterEach(async () => { vi.restoreAllMocks(); for (const store of stores.splice(0)) await store.close(); });
 
-async function fixture() {
+async function fixture(worldProvider = 'fly') {
   const store = await Store.create(':memory:'); stores.push(store);
   const organization = await store.createOrganization({ name: 'VM', ownerUserId: 'owner' });
-  const project = await store.createProject('Big data', { worldProvider: 'fly' }, organization.id);
+  const project = await store.createProject('Big data', { worldProvider }, organization.id);
   const task = await store.createTask({ projectId: project.id, title: 'Rebuild the database', workflow: 'software-dev',
     workflowVersion: '1.0.0', params: { prompt: 'x' } as any });
   await store.upsertWorldProviderConnection({ organizationId: organization.id, provider: 'fly', credentialHandle: 'test:fly', enabled: true });
@@ -58,6 +59,28 @@ it('grows a parked VM world’s disk in place instead of hibernating it for a ne
   // Recorded: the next sweep has nothing left to do.
   await f.lifecycle.sweep(Date.now());
   expect(f.provider.resize).toHaveBeenCalledTimes(1);
+});
+
+// pramana#231: a parked world whose account had no room for its bigger disk
+// was retried in place for ever ("tavya waits until there is room"). On Any it
+// moves to an account with room (through its checkpoint, as any move does);
+// a provider the task named keeps waiting there, saying why.
+it('moves a task on Any whose account has no room to grow its disk in place, and keeps a named provider waiting', async () => {
+  const refusal = 'Hetzner refused growing a disk to 150 GB: the volume limit is full';
+  for (const worldProvider of ['any', 'fly']) {
+    const f = await fixture(worldProvider);
+    f.provider.resize.mockRejectedValue(new ProviderCapacityFull(refusal));
+    await f.store.patchTaskParams(f.task.id, { computer: { diskGb: 150 } });
+    await f.lifecycle.sweep(Date.now());
+    const failed = (await f.store.eventsOfType(f.task.id, 'world.hibernate_failed')).map((event: any) => event.payload.error);
+    if (worldProvider === 'any') {
+      expect(f.checkpoint).toHaveBeenCalledTimes(1);
+      expect(failed).toEqual(['a VM world never needs a checkpoint to change size']);
+    } else {
+      expect(f.checkpoint).not.toHaveBeenCalled();
+      expect(failed).toEqual([refusal]);
+    }
+  }
 });
 
 it('books a VM provider’s own prices, with its volume hours as disk usage', async () => {
