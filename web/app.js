@@ -125,6 +125,12 @@ const ICON = {
   // Window controls: a matched pair, drawn on the same grid and stroke.
   minimize: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" aria-hidden="true"><path d="M6 12h12"/></svg>',
   close: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" aria-hidden="true"><path d="m7 7 10 10"/><path d="M17 7 7 17"/></svg>',
+  // The file viewer's header (showArtifactViewer).
+  previous: '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 5-7 7 7 7"/></svg>',
+  next: '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg>',
+  dismiss: '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m6 6 12 12"/><path d="M18 6 6 18"/></svg>',
+  download: '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11"/><path d="m7 10 5 5 5-5"/><path d="M5 20h14"/></svg>',
+  external: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 4h6v6"/><path d="M20 4 10 14"/><path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></svg>',
   // Sidebar navigation: organization views at the top (with their names),
   // installation-wide tools at the foot (icons; the name is the aria-label and tooltip).
   home: '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 10.2a2 2 0 0 1 .7-1.5l7-6a2 2 0 0 1 2.6 0l7 6a2 2 0 0 1 .7 1.5V19a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/><path d="M9.5 21v-6.5a1 1 0 0 1 1-1h3a1 1 0 0 1 1 1V21"/></svg>',
@@ -1200,11 +1206,11 @@ function plainClick(fn) {
 // Navigate to an in-app path, remembering the list to return to when opening a
 // task from a non-task page (so Esc / j-k walking returns to the list, not the
 // previous task). Generalises the old goToTask logic to any SPA link.
-function spaNavigate(href) {
+function spaNavigate(href, opts) {
   const to = parseRoute(href);
   const from = parseRoute(currentPath());
   if (to && (to.taskKey || to.storeKey) && !from.taskKey && !from.storeKey) S.returnRoute = currentPath();
-  return go(href);
+  return go(href, opts);
 }
 
 // Every in-app link is a real `<a data-spa href="/…">` anchor, so the browser
@@ -4955,8 +4961,9 @@ function paintMarkdownSurface(el) {
 }
 
 // The TeX button beside every conversation message and Markdown preview.
-function texToggleHtml(disabled = false) {
-  return `<button type="button" class="tex-toggle" aria-label="TeX: typeset math" aria-pressed="${mathjaxEnabled()}" title="${disabled ? 'Enable Markdown in Appearance to typeset math' : 'Typeset math everywhere'}" ${disabled ? 'disabled' : ''}><span class="tex-mark" aria-hidden="true">T<span>E</span>X</span></button>`;
+// `label` names it in words beside its mark, where a menu shows it (the file viewer's ⋯ on a phone).
+function texToggleHtml(disabled = false, label = '') {
+  return `<button type="button" class="tex-toggle" aria-label="TeX: typeset math" aria-pressed="${mathjaxEnabled()}" title="${disabled ? 'Enable Markdown in Appearance to typeset math' : 'Typeset math everywhere'}" ${disabled ? 'disabled' : ''}><span class="tex-mark" aria-hidden="true">T<span>E</span>X</span>${label ? `<span class="artifact-tool-label" aria-hidden="true">${esc(label)}</span>` : ''}</button>`;
 }
 function wireTexToggles(root) {
   root?.querySelectorAll('.tex-toggle').forEach((btn) => {
@@ -5825,7 +5832,7 @@ function installShellListeners() {
   installComputerPriceFix();
   installRunNow();
   installRepaintGuard();
-  window.addEventListener('popstate', () => { closeTaskFormPage(); applyRoute(); });
+  window.addEventListener('popstate', () => { if (backClosedOverlay()) return; closeTaskFormPage(); applyRoute(); });
 }
 
 // A background repaint waits while a press, an open menu or a text selection
@@ -14692,36 +14699,104 @@ function artifactView(mediaType, name) {
 // Larger text is downloaded rather than laid out in the page.
 const ARTIFACT_TEXT_PREVIEW_BYTES = 10 * 1024 * 1024;
 
+// An overlay Back closes (the file viewer) holds a history entry of its own
+// while it is open, at the same address: Back closes it rather than leaving the
+// page, and closing it any other way takes the entry with it, unseen by the router.
+const backOverlays = [];
+let backOverlaySwallow = 0;
+function holdBackEntry(close) {
+  const entry = { token: `${Date.now()}-${Math.random().toString(36).slice(2)}`, close, href: location.href };
+  history.pushState({ ...history.state, viewer: entry.token }, '', location.href);
+  backOverlays.push(entry);
+  return {
+    current: () => history.state?.viewer === entry.token,
+    // A navigation that replaced the entry (a link the overlay left by) leaves nothing to take back.
+    release() {
+      const at = backOverlays.indexOf(entry);
+      if (at < 0) return;
+      backOverlays.splice(at, 1);
+      if (history.state?.viewer !== entry.token) return;
+      backOverlaySwallow++;
+      history.back();
+    },
+  };
+}
+// From the popstate listener: true when this Back only closed an overlay.
+function backClosedOverlay() {
+  if (backOverlaySwallow) { backOverlaySwallow--; return true; }
+  const top = backOverlays.at(-1);
+  if (!top || history.state?.viewer === top.token) return false;
+  backOverlays.pop();
+  top.close();
+  return location.href === top.href;
+}
+
+// The viewer's ×: first in its header (a phone's sheet shows it on the left;
+// a desktop card, on the right).
+function viewerCloseHtml() {
+  return `<button type="button" class="icon-btn artifact-reader-close" data-close aria-label="Close" title="Close (Esc)">${ICON.dismiss}</button>`;
+}
+
+// A file name on one line, cut in the middle when it must be: its end (the
+// extension and a few letters before it) always shows.
+function middleCutHtml(name) {
+  const text = String(name || '');
+  const ext = text.match(/\.[a-z0-9]{1,8}$/i)?.[0] || '';
+  const tail = text.length > 18 ? text.slice(-Math.min(text.length - 8, ext.length + 5)) : '';
+  return `<span class="mid-start">${esc(text.slice(0, text.length - tail.length))}</span>${tail ? `<span class="mid-end">${esc(tail)}</span>` : ''}`;
+}
+
 // One in-page viewer for every Review artifact. Media plays straight from its
 // signed URL (the gateway streams it in byte ranges, so a video starts at once
 // and seeks), never through a popup the browser could block after an await.
 // The URL is served under a `sandbox` policy, so an HTML page in the frame
 // runs with an opaque origin, as it would in its own tab.
-async function showArtifactViewer({ name, url, view, text, images, refresh, gallery, links: places, writer, tex }) {
+// One header for every width: × · the name (and "2 / 12") · ‹ › · its tools.
+// On a desktop it is a card with every tool in the row; on a phone a
+// full-screen sheet whose tools fold into ⋯, a swipe turns the page, and Back
+// closes it.
+async function showArtifactViewer({ name, path, url, view, text, images, refresh, gallery, links: places, writer, tex }) {
   const previousFocus = document.activeElement;
   const dialog = document.createElement('dialog');
   dialog.setAttribute('aria-labelledby', 'artifact-reader-title');
-  const steps = gallery ? `<span class="artifact-reader-steps"><button type="button" class="btn sm icon" data-step="-1" aria-label="Previous" title="Previous (←)">‹</button><span class="artifact-reader-count"></span><button type="button" class="btn sm icon" data-step="1" aria-label="Next" title="Next (→)">›</button></span>` : '';
-  dialog.innerHTML = `<header class="artifact-reader-header"><h2 id="artifact-reader-title"></h2><span class="artifact-reader-tools"></span>
-    ${steps}<a class="btn sm" data-download>Download</a><button class="btn sm" data-close>Close</button></header>
+  const steps = gallery ? `<span class="artifact-reader-steps"><button type="button" class="icon-btn" data-step="-1" aria-label="Previous" title="Previous (←)">${ICON.previous}</button><button type="button" class="icon-btn" data-step="1" aria-label="Next" title="Next (→)">${ICON.next}</button></span>` : '';
+  dialog.innerHTML = `<header class="artifact-reader-header">${viewerCloseHtml()}
+    <div class="artifact-reader-heading"><h2 id="artifact-reader-title"><button type="button" class="artifact-reader-name" aria-expanded="false"></button></h2>${gallery ? '<span class="artifact-reader-count"></span>' : ''}</div>
+    ${steps}<button type="button" class="icon-btn artifact-reader-more" aria-label="More" title="More" aria-expanded="false" aria-controls="artifact-reader-tools">${ICON.more}</button>
+    <div class="artifact-reader-tools" id="artifact-reader-tools"></div></header>
     <div class="artifact-reader-content" tabindex="0"></div>`;
   const content = dialog.querySelector('.artifact-reader-content');
+  const tools = dialog.querySelector('.artifact-reader-tools');
+  const more = dialog.querySelector('.artifact-reader-more');
+  const nameButton = dialog.querySelector('.artifact-reader-name');
   const links = () => dialog.querySelectorAll('[data-download], [data-new-tab]');
-  let media = null, current = null, refreshedAt = 0, closed = false;
+  let media = null, current = null, refreshedAt = 0, closed = false, leaving = false;
   const point = (href) => href && links().forEach((link) => { link.href = link.hasAttribute('data-download') ? downloadHref(href) : href; });
   const stopMedia = () => { if (media) { media.removeAttribute('src'); media.load?.(); } media = null; };
+  const showMenu = (open) => {
+    dialog.classList.toggle('menu-open', open);
+    more.setAttribute('aria-expanded', String(open));
+    if (open) tools.querySelector('a:not([hidden]), button:not([hidden])')?.focus();
+  };
   // Show one file in the open card (the first, or the next one stepped to).
   const mount = (item) => {
     stopMedia();
+    showMenu(false);
     current = item;
     dialog.className = `modal-card artifact-reader artifact-${item.view || 'file'}${gallery ? ' artifact-gallery' : ''}`;
-    dialog.querySelector('#artifact-reader-title').textContent = item.name;
-    dialog.querySelector('.artifact-reader-tools').innerHTML = `${item.links || ''}${item.view === 'markdown' && item.tex !== false ? texToggleHtml() : ''}${item.view === 'pdf' || item.view === 'page'
-      ? '<a class="btn sm" data-new-tab target="_blank" rel="noopener" title="Open in a new tab">↗</a>' : ''}`;
+    nameButton.innerHTML = middleCutHtml(item.name);
+    nameButton.setAttribute('aria-expanded', 'false');
+    dialog.querySelector('#artifact-reader-title').classList.remove('whole');
+    dialog.querySelector('#artifact-reader-title').title = item.path || item.name;
+    const frame = item.view === 'pdf' || item.view === 'page';
+    tools.innerHTML = `${item.links || ''}${item.view === 'markdown' && item.tex !== false ? texToggleHtml(false, 'Typeset math') : ''}${frame
+      ? `<a class="artifact-tool icon-only" data-new-tab target="_blank" rel="noopener" title="Open in a new tab">${ICON.external}<span class="artifact-tool-label">Open in a new tab</span></a>` : ''}
+      <a class="artifact-tool icon-only" data-download title="Download">${ICON.download}<span class="artifact-tool-label">Download</span></a>`;
     point(item.url);
-    dialog.querySelector('[data-download]').download = item.name;
+    tools.querySelector('[data-download]').download = item.name;
     // A bookmarked message has no file to download.
-    dialog.querySelector('[data-download]').hidden = !item.url;
+    tools.querySelector('[data-download]').hidden = !item.url;
+    more.hidden = !tools.querySelector(':scope > :not([hidden])');
     content.className = 'artifact-reader-content';
     content.innerHTML = '';
     if (!item.view) {
@@ -14735,12 +14810,16 @@ async function showArtifactViewer({ name, url, view, text, images, refresh, gall
       const pre = document.createElement('pre');
       pre.textContent = item.text;
       content.appendChild(pre);
-    } else if (item.view === 'pdf' || item.view === 'page') {
-      const frame = document.createElement('iframe');
-      frame.title = item.name;
-      if (item.view === 'page') frame.setAttribute('sandbox', 'allow-scripts allow-forms allow-popups allow-modals allow-downloads');
-      frame.src = item.url;
-      content.appendChild(frame);
+    } else if (item.view === 'pdf' && navigator.pdfViewerEnabled === false) {
+      // A browser that shows no PDF in a page (a phone's) hands it to its own viewer.
+      content.innerHTML = `<div class="artifact-handoff"><span class="artifact-handoff-mark" aria-hidden="true">PDF</span><span class="artifact-handoff-name">${esc(item.name)}</span>
+        <a class="btn primary" href="${esc(safeHref(item.url))}" target="_blank" rel="noopener">${ICON.external} Open</a></div>`;
+    } else if (frame) {
+      const frameEl = document.createElement('iframe');
+      frameEl.title = item.name;
+      if (item.view === 'page') frameEl.setAttribute('sandbox', 'allow-scripts allow-forms allow-popups allow-modals allow-downloads');
+      frameEl.src = item.url;
+      content.appendChild(frameEl);
     } else {
       media = document.createElement(item.view === 'image' ? 'img' : item.view);
       if (item.view === 'image') media.alt = item.name;
@@ -14780,15 +14859,54 @@ async function showArtifactViewer({ name, url, view, text, images, refresh, gall
       if (closed || ticket !== stepping) return;
       gallery.at = at;
       mount(item);
+      content.scrollTo?.(0, 0);
     } catch (error) { toast(error.message, true); }
   };
-  mount({ name, url, view, text, images, refresh, links: places, writer, tex });
+  mount({ name, path, url, view, text, images, refresh, links: places, writer, tex });
   dialog.querySelectorAll('[data-step]').forEach((button) => button.addEventListener('click', () => step(Number(button.dataset.step))));
   dialog.querySelector('[data-close]').addEventListener('click', () => dialog.close());
-  // A link to somewhere else in the console (a gallery file's task, its place in Files) leaves the viewer.
-  dialog.addEventListener('click', (event) => { if (event.target.closest?.('[data-viewer-leave]')) dialog.close(); });
-  // A click outside the card lands on the dialog itself (its backdrop).
-  dialog.addEventListener('click', (event) => { if (event.target === dialog) dialog.close(); });
+  // The name, cut to one line, shows whole on a tap (its path is its tooltip).
+  nameButton.addEventListener('click', () => {
+    const whole = dialog.querySelector('#artifact-reader-title').classList.toggle('whole');
+    nameButton.setAttribute('aria-expanded', String(whole));
+  });
+  more.addEventListener('click', () => showMenu(!dialog.classList.contains('menu-open')));
+  const backEntry = holdBackEntry(() => dialog.close());
+  dialog.addEventListener('click', (event) => {
+    // A click outside the card lands on the dialog itself (its backdrop).
+    if (event.target === dialog) { dialog.close(); return; }
+    // ⋯ folds away once something in it, or anything else, is chosen.
+    if (dialog.classList.contains('menu-open') && !event.target.closest?.('.artifact-reader-more, .tex-toggle')) showMenu(false);
+    // A link to somewhere else in the console (a file's task, its place in
+    // Files, a link in the document) leaves the viewer, in place of its history entry.
+    const link = event.target.closest?.('a[data-spa], a[data-app-link], [data-viewer-leave]');
+    if (!link || isNewTabClick(event) || event.defaultPrevented) return;
+    const href = link.matches('a[data-app-link]:not([data-spa])') ? appRoutePath(link.getAttribute('href')) : link.getAttribute('href');
+    if (!href || href[0] !== '/') { if (link.hasAttribute('data-viewer-leave')) dialog.close(); return; }
+    event.preventDefault();
+    const replace = backEntry.current();
+    leaving = true;
+    dialog.close();
+    spaNavigate(href, { replace });
+  });
+  // A swipe across the content turns the page, unless the finger was on
+  // something that scrolls sideways (a wide table, code), on media, or zoomed in.
+  let touch = null;
+  content.addEventListener('touchstart', (event) => {
+    touch = gallery && event.touches.length === 1 ? { x: event.touches[0].clientX, y: event.touches[0].clientY, at: Date.now(), target: event.target } : null;
+  }, { passive: true });
+  content.addEventListener('touchcancel', () => { touch = null; }, { passive: true });
+  content.addEventListener('touchend', (event) => {
+    const start = touch;
+    touch = null;
+    const end = event.changedTouches[0];
+    if (!start || !end) return;
+    const dx = end.clientX - start.x, dy = end.clientY - start.y;
+    if (Math.abs(dx) < 60 || Math.abs(dx) < 2 * Math.abs(dy) || Date.now() - start.at > 1000) return;
+    if ((window.visualViewport?.scale || 1) > 1.01 || String(getSelection?.() || '')) return;
+    if (start.target.closest?.('video, audio') || scrollsSideways(start.target, content)) return;
+    step(dx < 0 ? 1 : -1);
+  }, { passive: true });
   // Consume Escape before the shell dispatcher can also close the task behind us.
   dialog.addEventListener('keydown', (event) => {
     if (gallery && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')
@@ -14801,14 +14919,16 @@ async function showArtifactViewer({ name, url, view, text, images, refresh, gall
     if (event.key !== 'Escape') return;
     event.preventDefault();
     event.stopPropagation();
+    if (dialog.classList.contains('menu-open')) { showMenu(false); more.focus(); return; }
     dialog.close();
   });
   dialog.addEventListener('close', () => {
     closed = true;
     // Stop the stream: a closed viewer must not keep downloading or playing.
     stopMedia();
+    backEntry.release();
     dialog.remove();
-    if (previousFocus?.isConnected) previousFocus.focus();
+    if (!leaving && previousFocus?.isConnected) previousFocus.focus();
   }, { once: true });
   // An image sizes the card: show it decoded rather than as a strip that then
   // grows; one slow to arrive shows the card first, so the click still answers.
@@ -14817,6 +14937,14 @@ async function showArtifactViewer({ name, url, view, text, images, refresh, gall
   dialog.showModal();
   dialog.querySelector('[data-close]').focus();
   return dialog;
+}
+
+// Whether something between `node` and `root` scrolls sideways (a wide table or code block).
+function scrollsSideways(node, root) {
+  for (let el = node?.nodeType === 1 ? node : node?.parentElement; el && el !== root.parentElement; el = el.parentElement) {
+    if (el.scrollWidth > el.clientWidth + 1 && /auto|scroll/.test(getComputedStyle(el).overflowX)) return true;
+  }
+  return false;
 }
 
 function safeHref(href) {
@@ -14860,9 +14988,9 @@ async function artifactItem(resolved, refresh, images) {
   return { name, url: resolved.url, view, text: await res.text(), ...(view === 'markdown' && images ? { images } : {}) };
 }
 
-async function openArtifact(resolved, refresh, images, writer) {
+async function openArtifact(resolved, refresh, images, writer, path) {
   const item = await artifactItem(resolved, refresh, images);
-  return item.view ? showArtifactViewer({ ...item, writer }) : downloadArtifact(item);
+  return item.view ? showArtifactViewer({ ...item, writer, path }) : downloadArtifact(item);
 }
 // Files the Review gallery shows (web pages stay links).
 function isReviewTile(a) { return a.kind === 'open' && !/^https?:\/\//i.test(a.target || ''); }
@@ -14939,8 +15067,9 @@ async function openReviewGallery(v, index) {
   // Only one file: what it can't show, the browser downloads.
   // Its links to the wiki and Files open on the task's branch, as its messages' do.
   const writer = taskLinkWriter(v);
-  if (order.length < 2) return openArtifact(await resolveReviewArtifact(v, index), refresh(index), images(index), writer);
-  const load = async (i) => ({ ...(await artifactItem(await resolveReviewArtifact(v, i), refresh(i), images(i))), writer });
+  const path = (i) => v.reviewInfo?.actions?.[i]?.target;
+  if (order.length < 2) return openArtifact(await resolveReviewArtifact(v, index), refresh(index), images(index), writer, path(index));
+  const load = async (i) => ({ ...(await artifactItem(await resolveReviewArtifact(v, i), refresh(i), images(i))), writer, path: path(i) });
   return showArtifactViewer({ ...(await load(index)), gallery: { order, at: order.indexOf(index), load } });
 }
 
@@ -17732,7 +17861,7 @@ async function openConversationShare(v, role) {
           ? `Enable it in <a data-sharing-settings href="${esc(settingsUrl)}">${settingsLabel}</a>.`
           : `Ask ${settings.scope === 'organization' ? 'an organization' : 'a project'} administrator to enable it.`}`
         : 'Public sharing is disabled in organization or project settings.';
-      dialog.innerHTML = `<header class="artifact-reader-header"><h2 id="conversation-share-title">Share conversation</h2><button class="btn sm" data-close>Close</button></header>
+      dialog.innerHTML = `<header class="artifact-reader-header">${viewerCloseHtml()}<div class="artifact-reader-heading"><h2 id="conversation-share-title">Share conversation</h2></div></header>
         <div class="artifact-reader-content">${!state.enabled ? `<p role="status">${blocked}${state.url ? ' This link is unavailable until sharing is enabled again.' : ''}</p>` : ''}
         <p>Anyone with this link can read the user and agent message text, including any sensitive information in it. Attachments, system messages, and tool activity are excluded. Later messages will not be added.</p>
         ${state.url ? `<label class="form-row"><span>Public snapshot link</span><input data-link readonly value="${esc(new URL(state.url, location.origin).href)}"></label><p class="task-sub">Created ${esc(new Date(state.createdAt).toLocaleString())}. Revoke this link before creating a new snapshot.</p><div class="inline-form"><button class="btn sm" data-copy>Copy link</button><a class="btn sm" href="${esc(state.url)}" target="_blank" rel="noopener noreferrer">Open snapshot</a><button class="btn sm" data-revoke>Revoke link</button></div>` : `<details><summary>Preview message text</summary>${(preview?.messages || []).filter(m => m.role === 'user' || m.role === 'agent').map(m => `<article><b>${m.role === 'user' ? 'User' : 'Agent'}</b><pre style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(m.text)}</pre></article>`).join('')}</details><button class="btn primary" data-create ${state.enabled ? '' : 'disabled'}>Create public link</button>`}</div>`;
@@ -25227,11 +25356,11 @@ function bookmarkedMessageHref(item) {
 async function galleryMessageItem(item) {
   const one = await api(`/api/tasks/${encodeURIComponent(item.taskId)}/bookmarks/${encodeURIComponent(item.messageId)}${item.role === 'do' ? '' : `?role=${encodeURIComponent(item.role)}`}`);
   const when = conversationTime(item.written);
-  const task = `<a class="btn sm" data-spa data-viewer-leave href="${esc(taskAddress(projectBase(item.projectId), { id: item.taskId, num: item.num, attempt: item.attempt }))}" title="${esc(item.title)}">#${esc(item.num ?? '')}</a>`;
+  const task = viewerLinkHtml(taskAddress(projectBase(item.projectId), { id: item.taskId, num: item.num, attempt: item.attempt }), ICON.chat, `#${item.num ?? ''}`, item.title, item.title);
   const text = one.text ?? item.excerpt;
   // The TeX button only where there is math, as in the conversation.
   return { name: `${item.authorLabel}${when ? ` · ${when}` : ''}`, view: 'markdown', text, tex: hasMath(text),
-    links: `${task}<a class="btn sm" data-spa data-viewer-leave href="${esc(bookmarkedMessageHref(item))}">Open in conversation</a>` };
+    links: `${task}${viewerLinkHtml(bookmarkedMessageHref(item), ICON.bookmark, 'Open in conversation')}` };
 }
 
 // What the viewer opens for a gallery file: its task's Review action (a signed
@@ -25290,7 +25419,7 @@ async function openArtifactGallery(items, at) {
     const item = items[i];
     if (item.kind === 'message') return galleryMessageItem(item);
     const resolved = await resolveGalleryArtifact(item);
-    return { ...(await artifactItem(resolved, () => resolveGalleryArtifact(item, { fresh: true }), galleryMarkdownImages(item))), links: artifactGalleryLinks(item) };
+    return { ...(await artifactItem(resolved, () => resolveGalleryArtifact(item, { fresh: true }), galleryMarkdownImages(item))), path: item.path, links: artifactGalleryLinks(item) };
   };
   const first = await load(at);
   if (items.length < 2 && !first.view) return downloadArtifact(first);
@@ -25299,10 +25428,16 @@ async function openArtifactGallery(items, at) {
 
 // Where a gallery file comes from: its task, and its place in Files when it has one.
 function artifactGalleryLinks(item) {
-  const task = `<a class="btn sm" data-spa data-viewer-leave href="${esc(taskAddress(projectBase(item.projectId), { id: item.taskId, num: item.num }))}" title="${esc(item.title)}">#${esc(item.num ?? '')}</a>`;
+  const task = viewerLinkHtml(taskAddress(projectBase(item.projectId), { id: item.taskId, num: item.num }), ICON.chat, `#${item.num ?? ''}`, item.title, item.title);
   const where = item.source === 'repository' ? filesRoute(item.projectId, item.path, '')
     : item.state === 'active' && item.num != null ? filesRoute(item.projectId, item.path, `task:${item.num}`) : '';
-  return `${task}${where ? `<a class="btn sm" data-spa data-viewer-leave href="${esc(where)}" title="${esc(item.path)}">Show in Files</a>` : ''}`;
+  return `${task}${where ? viewerLinkHtml(where, ICON.files, 'Show in Files', item.path) : ''}`;
+}
+// A place in the console the file viewer links to: a quiet button in its
+// header, a row of its ⋯ on a phone. `hint` is its tooltip; `detail` follows
+// the label in the ⋯ menu (a task's title after its number).
+function viewerLinkHtml(href, icon, label, hint = '', detail = '') {
+  return `<a class="artifact-tool" data-spa data-viewer-leave href="${esc(href)}"${hint ? ` title="${esc(hint)}"` : ''}>${icon}<span class="artifact-tool-label">${esc(label)}</span>${detail ? `<span class="artifact-tool-detail">${esc(detail)}</span>` : ''}</a>`;
 }
 
 // ── Files: available offline (wiki features/offline-files) ──
