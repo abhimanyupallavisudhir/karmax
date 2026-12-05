@@ -35655,7 +35655,7 @@ function planBillingMarkup(e, state) {
         e.includedComputeCreditMicros || !trial ? [planDollars(e.includedComputeCreditMicros), `with ${e.planName}`] : null,
         monthlyPacks ? [planDollars(monthlyPacks * packMicros), `${packsOf(monthlyPacks, 'monthly $10 pack')}${state?.monthlyComputePacksUntil ? ` · until ${day(state.monthlyComputePacksUntil)}` : ''}`] : null,
         e.giftedComputePacks ? [planDollars(e.giftedComputePacks * packMicros), 'gifted a month'] : null,
-        topUp ? [planDollars(topUp), `${packName} packs`] : null])] : null,
+        topUp && !prepaid?.balanceMicros ? [planDollars(topUp), `${packName} packs`] : null])] : null,
       prepaid?.balanceMicros ? ['Packs', planLines([[planDollars(prepaid.balanceMicros), 'left'],
         prepaid.nextExpiry ? [planDollars(prepaid.nextExpiry.micros), `expires ${day(prepaid.nextExpiry.at)}`] : null])] : null,
       use.computers || use.models || use.apps || held ? ['Used', planLines([use.computers ? [planDollars(use.computers), 'computers'] : null,

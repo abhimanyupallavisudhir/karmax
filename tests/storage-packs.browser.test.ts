@@ -23,7 +23,7 @@ import { MANAGED_COMPUTE, WorldProviderConnectionService } from '../src/world/co
  * would fall partly in the month before, whose credit is not the one asked for. */
 const inThisMonth = (at: number) => { const now = new Date(); return Math.max(at, Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)); };
 
-it('adds and removes storage and compute packs in Plan & billing, showing only verified packs', async () => {
+it('adds and removes storage packs in Plan & billing (compute packs held from before still count), showing only verified packs', async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'storage-packs-browser-'));
   const port = await findFreePortFrom(48860);
   const identity = await IdentityService.open(':memory:', { baseURL: `http://127.0.0.1:${port}` });
@@ -80,25 +80,25 @@ it('adds and removes storage and compute packs in Plan & billing, showing only v
     // Storage and compute, each against its limit; this month's compute at twice E2B's price.
     expect(await plan.locator('[data-limit="storage"]').innerText()).toMatch(/0 B\s+of 100 GB/);
     expect(await plan.locator('[data-limit="compute"]').innerText()).toMatch(/\$3\.00\s+of \$10\.00 this month/);
-    expect(await plan.locator('[data-limit="storage"] .pack-stepper').getAttribute('title')).toBe('Each 100 GB pack is $4/month');
+    expect(await plan.locator('[data-limit="storage"] .pack-stepper').getAttribute('title')).toBe('Each 100 GB pack is $4/month + tax');
 
     await add.click();
     await expect.poll(() => provider.calls.filter(call => call.method === 'updateStoragePacks').length).toBe(1);
-    expect(dialogs.at(-1)).toBe('Add a 100 GB pack for $4/month?');
+    expect(dialogs.at(-1)).toBe('Add a 100 GB pack?\n$4/month + tax, charged now for the rest of this month.\nPayments are handled by Paddle; your bank may show "Paddle".');
     expect(provider.calls.at(-1)?.input).toMatchObject({ subscriptionId: 'sub_browser_packs', storagePacks: 1 });
     // The click alone grants nothing; the signed subscription state does.
     expect((await store.organizationEntitlements(org.id)).storagePacks).toBe(0);
 
-    await page.getByRole('button', { name: 'Add a $10 pack' }).click();
-    await expect.poll(() => provider.calls.filter(call => call.method === 'updateComputePacks').length).toBe(1);
-    expect(dialogs.at(-1)).toBe('Add a $10 credit pack for $10/month?');
-    expect(provider.calls.at(-1)?.input).toMatchObject({ subscriptionId: 'sub_browser_packs', computePacks: 1 });
+    // Compute packs are bought once (the credit dialog), never a monthly stepper.
+    expect(await page.getByRole('button', { name: 'Add a $10 pack' }).count()).toBe(0);
 
     await verified(2, 1);
     await page.reload();
     await plan.locator('.plan-head').getByText('$37/month', { exact: false }).waitFor();
     expect(await plan.locator('[data-limit="storage"]').innerText()).toMatch(/of 300 GB\s+−\s+2\s+\+\s+100 GB packs/);
-    expect(await plan.locator('[data-limit="compute"]').innerText()).toMatch(/\$3\.00\s+of \$20\.00 this month\s+−\s+1\s+\+\s+\$10 pack/);
+    // A monthly compute pack held from before still adds its credit until it is retired; no stepper for it.
+    expect(await plan.locator('[data-limit="compute"]').innerText()).toMatch(/\$3\.00\s+of \$20\.00 this month$/);
+    expect(await plan.locator('[data-limit="compute"] .pack-stepper').count()).toBe(0);
     await plan.getByRole('button', { name: /^Storage credits/ }).click();
     expect(await plan.locator('#plan-info-storage').innerText()).toMatch(/100 GB\s+with Team\s+200 GB\s+2 × 100 GB packs/);
     if (process.env.KARMAX_REVIEW_SCREENSHOT) await page.locator('#settings-billing').screenshot({ path: process.env.KARMAX_REVIEW_SCREENSHOT });
