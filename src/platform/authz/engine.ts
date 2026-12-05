@@ -196,13 +196,19 @@ export class AuthorizationEngine {
   /**
    * Shadow mode (the behaviour-preserving migration): judge with the engine,
    * compare with the code it replaces, and record any disagreement. The
-   * engine's answer is the one used; `legacy` is only measured.
+   * engine's answer is the one used; `legacy` is only measured. The outcome
+   * says why the engine decided — the principal's kind, the rules of its path
+   * and the capability it missed — as ids only: a reason's words may name
+   * people and resources, so they are never recorded.
    */
-  async shadow(site: string, decision: Decision, legacy: () => Promise<boolean>, detail: Record<string, unknown> = {}): Promise<Decision> {
+  async shadow(site: string, principal: Pick<Principal, 'kind'>, decision: Decision, legacy: () => Promise<boolean>,
+    detail: Record<string, unknown> = {}): Promise<Decision> {
     if (!shadowEnabled()) return decision;
     let old: boolean;
     try { old = await legacy(); } catch { old = false; }
-    const outcome: ShadowOutcome = { site, engine: decision.allow, legacy: old, detail, at: Date.now() };
+    const outcome: ShadowOutcome = { site, engine: decision.allow, legacy: old, at: Date.now(), detail: { ...detail,
+      principal: principal.kind, rules: decision.reasons.map((reason) => reason.rule),
+      ...(decision.missing?.capability ? { missing: decision.missing.capability } : {}) } };
     await recordShadow(outcome, this.deps.authorization, this.deps.store);
     return decision;
   }

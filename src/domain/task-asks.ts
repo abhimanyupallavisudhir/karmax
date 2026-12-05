@@ -112,12 +112,17 @@ export function messageAskIds(message: Pick<Message, 'id' | 'text' | 'asks'>): s
  *   person's reply reads as its answer (a question in prose: any reply), then
  *   done, by them; or until it is superseded — a person spoke after it and an
  *   agent answered them, so it read what they said and would ask again if it
- *   still needed this; or the task ended. A timed ask's minutes passing
- *   changes nothing: it is still open;
- * - one open copy of a question: asked again the same (`formIdentity`, or the
- *   same prose), the earlier copy is `replaced` by the later, folded and no
- *   longer answerable; an answer reads as the answer to the current one. Its
- *   asker can close one too (`closed`): withdrawn, or replaced by its next ask;
+ *   still needed this (it leaves the list; the conversation still draws it as
+ *   a form the person may answer); or the task ended. A timed ask's minutes
+ *   passing changes nothing: it is still open;
+ * - one copy of a question: asked again the same (`formIdentity`, or the same
+ *   prose), every earlier copy nobody answered — open or superseded — is
+ *   `replaced` by the later, folded and no longer answerable; an answer reads
+ *   as the answer to the current one. A copy stays Replaced when the copy that
+ *   replaced it is superseded in turn: else the conversation, which folds only
+ *   what is listed Replaced, drew every copy as live again (rw-data #3: eleven
+ *   copies of one form). Its asker can close one too (`closed`): withdrawn, or
+ *   replaced by its next ask;
  * - the question its wait states (a `pause` needs_input, `escalate_to_human`,
  *   a raise to its parent, an error a person must look at) when that says no
  *   form already listed: open while the task waits on it.
@@ -138,24 +143,33 @@ export function conversationAsks(view: Pick<TaskView, 'messages' | 'waitingFor' 
   type Open = { ask: TodoAsk; form?: MessageForm; identity: string; at: number };
   const asks: TodoAsk[] = [];
   let open: Open[] = [];
-  // What its asker closed stops being answerable from then on.
+  // Superseded and unanswered: off the list, but still a form the conversation draws (web/app.js messageFormStates).
+  let moot: Open[] = [];
+  // What its asker closed stops being answerable from then on; one superseded comes back to the list, closed.
   const close = (o: Open, closure: AskClosure) => {
     if (closure.how === 'withdrawn') o.ask.withdrawn = { by: closure.by, at: closure.at, ...(closure.reason ? { reason: closure.reason } : {}) };
     else o.ask.replaced = { at: closure.at };
   };
   const closeUntil = (ts: number) => {
-    open = open.filter((o) => {
+    const still = (o: Open) => {
       const closure = closed[o.ask.id];
       if (!closure || closure.at > ts) return true;
       close(o, closure);
       return false;
-    });
+    };
+    open = open.filter(still);
+    moot = moot.filter((o) => still(o) || (asks.push(o.ask), false));
   };
   const add = (ask: TodoAsk, identity: string, at: number, form?: MessageForm) => {
-    // Asked again: the earlier copy gives its place to this one.
+    // Asked again: every earlier copy nobody answered gives its place to this one.
     for (const earlier of open.filter((o) => o.identity === identity)) {
       earlier.ask.replaced = { by: ask.id, at: ask.createdAt };
       open.splice(open.indexOf(earlier), 1);
+    }
+    for (const earlier of moot.filter((o) => o.identity === identity)) {
+      earlier.ask.replaced = { by: ask.id, at: ask.createdAt };
+      moot.splice(moot.indexOf(earlier), 1);
+      asks.push(earlier.ask);
     }
     asks.push(ask);
     open.push({ ask, identity, at, ...(form ? { form } : {}) });
@@ -164,8 +178,10 @@ export function conversationAsks(view: Pick<TaskView, 'messages' | 'waitingFor' 
     closeUntil(entry.ts);
     const origin = messageOrigin(entry);
     if (origin === 'person') {
-      // An answer closes the latest open form it reads as the answer to; any reply answers a question in prose.
-      const match = open.findLast(({ form }) => form && answersForm(form, entry.text));
+      // An answer closes the latest form nobody answered that it reads as the answer to (as the console
+      // reads it, superseded ones too: one answered is never replaced); any reply answers a question in prose.
+      const match = [...open, ...moot].filter(({ form }) => form && answersForm(form, entry.text)).sort((a, b) => a.at - b.at).at(-1);
+      if (match && moot.includes(match)) { moot.splice(moot.indexOf(match), 1); return; }
       const answered = match ? [match] : open.filter((o) => !o.form);
       for (const o of answered) {
         Object.assign(o.ask, { done: true, doneAt: entry.ts, ...(entry.author ? { doneBy: entry.author } : {}),
@@ -178,18 +194,11 @@ export function conversationAsks(view: Pick<TaskView, 'messages' | 'waitingFor' 
     if (origin !== 'agent') return;
     // An agent spoke after a person: forms from before that person spoke are moot.
     const lastPerson = entries.slice(0, at).findLastIndex((m) => messageOrigin(m) === 'person');
+    // The copies it had replaced stay Replaced: the conversation folds them, and only the latest copy stays answerable there.
     for (const stale of open.filter((o) => o.at < lastPerson)) {
-      // …and the copies it had replaced go with it.
-      const gone = new Set([stale.ask.id]);
-      for (let i = asks.length - 1; i >= 0; i--) if (asks[i] === stale.ask) asks.splice(i, 1);
-      for (let grew = true; grew;) {
-        grew = false;
-        for (let i = asks.length - 1; i >= 0; i--) {
-          const by = asks[i]!.replaced?.by;
-          if (by && gone.has(by)) { gone.add(asks[i]!.id); asks.splice(i, 1); grew = true; }
-        }
-      }
+      asks.splice(asks.indexOf(stale.ask), 1);
       open.splice(open.indexOf(stale), 1);
+      moot.push(stale);
     }
     // The ask the task waits on now: its wait's message (or the wait itself).
     const current = !!wait && (entry.id === 'wait' || (waitSaid && entry.id === lastAgent!.id));
