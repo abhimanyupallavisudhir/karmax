@@ -1,0 +1,266 @@
+/**
+ * Operational metrics (wiki features/metrics): what an organization's work
+ * did — tasks started, landed, cancelled and failed, agent turns restarted,
+ * setup failures and why, computers resized, CI failures by whose they were,
+ * spend per landed task — and the thresholds that wake its CEO when one of
+ * them goes wrong. Pure: names, classifiers, rule defaults and their
+ * evaluation. The projector that writes the rollups and the report that reads
+ * them are src/platform/metrics.ts.
+ */
+
+export const DAY_MS = 86_400_000;
+export const HOUR_MS = 3_600_000;
+
+/** Every metric the ledger records, with what its `dim` holds. */
+export const METRICS = {
+  'task.started': 'none',
+  /** value: ms from its start to landing. */
+  'task.landed': 'none',
+  'task.cancelled': 'none',
+  /** dim: the stage it stopped in. */
+  'task.failed': 'stage',
+  /** dim: the cause (SETUP_CAUSES). */
+  'setup.failed': 'cause',
+  /** One per admitted agent-turn attempt. dim: the model. */
+  'turn.attempt': 'model',
+  /** An attempt after the first: the turn was killed, lost or crashed and resumed. dim: the model. */
+  'turn.restarted': 'model',
+  /** dim: what grew (memory, disk, cpu), else "smaller". */
+  'world.resized': 'what',
+  /** dim: infrastructure | shared | own (src/integrations/ci-triage.ts). */
+  'ci.failure': 'class',
+  /** dim: why it was rerun. */
+  'ci.rerun': 'reason',
+  /** value: ms a pull request waited for a failure it shares with its target. */
+  'ci.waited': 'none',
+  /** value: ms a default-branch workflow stayed red. dim: the workflow. */
+  'ci.red': 'workflow',
+  /** A release of tavya reached this installation (organization `*`). */
+  deploy: 'none',
+  /** value: micro-dollars. dim: the model / the role / the provider. */
+  'cost.model': 'model',
+  'cost.role': 'role',
+  'cost.compute': 'provider',
+} as const;
+export type MetricName = keyof typeof METRICS;
+
+/** The longest `dim` kept: no long text in any index. */
+export const DIM_MAX = 60;
+export const boundedDim = (value: unknown): string => String(value ?? '').replace(/\s+/g, ' ').trim().slice(0, DIM_MAX);
+
+// ── what is not work ───────────────────────────────────────────────────────
+
+/** The hourly production smoke check's tasks (scripts/smoke.mjs: `Smoke check <ISO minute>Z [revision]`):
+ * made and cancelled within a minute, they are tavya checking itself, not the organization's work. */
+const SMOKE_TITLE = /^Smoke check \d{4}-\d\d-\d\dT\d\d:\d\dZ(?: [0-9a-f]{8})?$/;
+export function syntheticTask(task: { title?: string }): boolean {
+  return SMOKE_TITLE.test(String(task.title ?? ''));
+}
+
+// ── setup failures ─────────────────────────────────────────────────────────
+
+export const SETUP_CAUSES = {
+  credit: 'Out of compute credit',
+  capacity: 'No computer free (provider full)',
+  disk: 'Out of disk',
+  clone: 'Could not clone a repository',
+  branch: 'The task’s branch does not exist',
+  restore: 'Could not restore data or a checkpoint',
+  install: 'An install or setup command failed',
+  credentials: 'A login, secret or permission was missing',
+  provider: 'The computer provider failed',
+  timeout: 'Setup ran out of time',
+  other: 'Something else',
+} as const;
+export type SetupCause = keyof typeof SETUP_CAUSES;
+
+const SETUP_RULES: Array<[SetupCause, RegExp]> = [
+  ['credit', /\bOut of (?:credits|compute)\b|compute credit|spending (?:cap|limit)/i],
+  ['disk', /\bout of disk\b|no space left on device|disk (?:is )?full|ENOSPC/i],
+  ['capacity', /\bare in use\b|no (?:free )?(?:computer|machine|sandbox)|capacity|rate limit|too many (?:sandboxes|machines|requests)|quota/i],
+  ['branch', /branch "[^"]*" does not exist|no such branch|couldn't find remote ref|unknown revision/i],
+  ['clone', /\bclone\b|could not read from remote|repository not found|fetch-pack|git (?:fetch|checkout) failed|remote: /i],
+  ['restore', /\brestore|checkpoint|restic|resource (?:revision|snapshot)/i],
+  ['credentials', /\bcredential|secret|permission denied|unauthori[sz]ed|forbidden|\b40[13]\b|sign(?:ed)? in|login|token (?:expired|invalid)/i],
+  ['timeout', /timed? ?out|deadline exceeded|took longer than/i],
+  ['install', /\b(?:install|setup|boot) (?:command|hook|script)|npm (?:ci|install)|pip install|apt-get|exit(?:ed)? (?:with )?code [1-9]|command failed/i],
+  ['provider', /\be2b\b|daytona|sandbox|hetzner|fly\.io|\baws\b|google cloud|provider|envd|handshake/i],
+];
+
+/** Why setup failed, from the error it stopped with. */
+export function setupCause(error: unknown): SetupCause {
+  const text = String(error ?? '');
+  if (!text.trim()) return 'other';
+  return SETUP_RULES.find(([, pattern]) => pattern.test(text))?.[0] ?? 'other';
+}
+
+// ── CI ─────────────────────────────────────────────────────────────────────
+
+/** Whose a CI failure was, from the landing events that decided it (src/activities/core.ts ciFailureDecision). */
+export const CI_CLASSES = {
+  infrastructure: 'Infrastructure (a mirror, a download, the runner)',
+  shared: 'Shared with the target branch or other branches',
+  own: 'The task’s own change',
+} as const;
+export type CiClass = keyof typeof CI_CLASSES;
+
+// ── thresholds ─────────────────────────────────────────────────────────────
+
+/**
+ * The rules that wake the organization's CEO (editable per organization,
+ * GET|PUT /api/organizations/:id/metrics/thresholds). `factor`: how many times
+ * the previous window's value counts as a rise; `min`: the least count that
+ * can fire, so two events against one never wake anyone.
+ */
+export interface ThresholdRule {
+  enabled: boolean;
+  factor?: number;
+  min?: number;
+  hours?: number;
+}
+export const THRESHOLD_RULES = {
+  restarts: { label: 'Agent turns restarted', tip: 'The share of agent-turn attempts that were restarts (a turn killed, lost or crashed and resumed) doubled against the 7 days before, or since the last deploy.' },
+  setupFailures: { label: 'Setup failures', tip: 'Setup failures per task started doubled against the 7 days before, or since the last deploy.' },
+  projectSetup: { label: 'A project failing setup', tip: 'One project’s tasks failed setup this many times in the last hours.' },
+  masterRed: { label: 'Default branch red', tip: 'A workflow on a repository’s default branch has failed for longer than this.' },
+  costPerLanded: { label: 'Cost per landed task', tip: 'Model and compute spend per landed task rose this much against the 7 days before.' },
+  attentionPerTask: { label: 'People’s attention per task', tip: 'Times people had to step in, per landed task, rose this much against the 7 days before.' },
+  successRate: { label: 'Landed share', tip: 'The share of finished tasks that landed fell by this many points against the 7 days before.' },
+} as const;
+export type ThresholdRuleId = keyof typeof THRESHOLD_RULES;
+export type Thresholds = Record<ThresholdRuleId, ThresholdRule>;
+
+export const DEFAULT_THRESHOLDS: Thresholds = {
+  restarts: { enabled: true, factor: 2, min: 5 },
+  setupFailures: { enabled: true, factor: 2, min: 3 },
+  projectSetup: { enabled: true, min: 3, hours: 24 },
+  masterRed: { enabled: true, hours: 2 },
+  costPerLanded: { enabled: true, factor: 1.5, min: 10 },
+  attentionPerTask: { enabled: true, factor: 1.5, min: 10 },
+  // `factor` here is points of share (0.2 = 20 points).
+  successRate: { enabled: true, factor: 0.2, min: 10 },
+};
+
+/** An organization's saved rules over the defaults; anything malformed is the default. */
+export function normalizeThresholds(saved: unknown): Thresholds {
+  const input = saved && typeof saved === 'object' ? saved as Record<string, unknown> : {};
+  const out = {} as Thresholds;
+  for (const id of Object.keys(DEFAULT_THRESHOLDS) as ThresholdRuleId[]) {
+    const base = DEFAULT_THRESHOLDS[id];
+    const given = input[id] && typeof input[id] === 'object' ? input[id] as Record<string, unknown> : {};
+    const positive = (key: 'factor' | 'min' | 'hours') => {
+      const value = Number(given[key]);
+      return base[key] != null && Number.isFinite(value) && value > 0 && value <= 1e6 ? value : base[key];
+    };
+    out[id] = {
+      enabled: typeof given.enabled === 'boolean' ? given.enabled : base.enabled,
+      ...(base.factor != null ? { factor: positive('factor') } : {}),
+      ...(base.min != null ? { min: Math.round(positive('min')!) } : {}),
+      ...(base.hours != null ? { hours: positive('hours') } : {}),
+    };
+  }
+  return out;
+}
+
+/** Check a PUT body: only known rules and fields, each in range. */
+export function thresholdProblems(body: unknown): string[] {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return ['send {"<rule>": {"enabled", "factor", "min", "hours"}}'];
+  const problems: string[] = [];
+  for (const [id, value] of Object.entries(body as Record<string, unknown>)) {
+    if (!(id in DEFAULT_THRESHOLDS)) { problems.push(`unknown rule "${id}" (${Object.keys(DEFAULT_THRESHOLDS).join(', ')})`); continue; }
+    if (!value || typeof value !== 'object') { problems.push(`${id} must be an object`); continue; }
+    const base = DEFAULT_THRESHOLDS[id as ThresholdRuleId];
+    for (const [key, field] of Object.entries(value as Record<string, unknown>)) {
+      if (key === 'enabled') { if (typeof field !== 'boolean') problems.push(`${id}.enabled must be true or false`); continue; }
+      if (!['factor', 'min', 'hours'].includes(key) || base[key as 'factor' | 'min' | 'hours'] == null) { problems.push(`${id} has no "${key}"`); continue; }
+      if (typeof field !== 'number' || !Number.isFinite(field) || field <= 0) problems.push(`${id}.${key} must be a positive number`);
+    }
+  }
+  return problems;
+}
+
+/** What one rule saw: whether it fires, in numbers a reader can check. */
+export interface RuleFinding {
+  rule: ThresholdRuleId;
+  /** '' for the organization; a project or a repository/workflow for scoped rules. */
+  scope: string;
+  projectId?: string;
+  firing: boolean;
+  /** One line with the numbers. */
+  summary: string;
+  value: number | null;
+  previous: number | null;
+  examples: string[];
+}
+
+/** Two windows' counts for a rate rule. */
+export interface RateWindows {
+  now: { count: number; base: number };
+  previous: { count: number; base: number };
+  /** The same since the last deploy, against as long before it. */
+  sinceDeploy?: { at: number; now: { count: number; base: number }; previous: { count: number; base: number } };
+}
+
+const rate = (window: { count: number; base: number }) => (window.base > 0 ? window.count / window.base : null);
+
+/** P(X ≥ k) for X ~ Poisson(λ). */
+export function poissonTail(k: number, lambda: number): number {
+  if (k <= 0) return 1;
+  let term = Math.exp(-lambda), below = 0;
+  for (let i = 0; i < k; i++) { below += term; term *= lambda / (i + 1); }
+  return Math.max(0, 1 - below);
+}
+/** How unlikely a rise must be by chance before a rule believes it. */
+export const SIGNIFICANCE = 0.01;
+const pct = (value: number | null) => (value == null ? '—' : `${(value * 100).toFixed(1)} %`);
+
+/** A rate that doubled (×factor): this window's rate against the previous one's, with at least `min` events. */
+export function rateRose(windows: RateWindows, rule: ThresholdRule, words: { count: string; base: string }):
+  { firing: boolean; summary: string; value: number | null; previous: number | null } {
+  const factor = rule.factor ?? 2, min = rule.min ?? 1;
+  const check = (now: { count: number; base: number }, previous: { count: number; base: number }) => {
+    const a = rate(now), b = rate(previous);
+    // Doubled, with enough of it, and not by chance: as many at the old rate
+    // (half an event added to it, so a rise from nothing is weighed too) would be rarer than 1 in 100.
+    const baseline = (previous.count + 0.5) / (previous.base + 1);
+    const rose = a != null && now.count >= min && (b == null || b === 0 || a >= b * factor)
+      && poissonTail(now.count, baseline * now.base) < SIGNIFICANCE;
+    return { rose, a, b };
+  };
+  const week = check(windows.now, windows.previous);
+  const deploy = windows.sinceDeploy ? check(windows.sinceDeploy.now, windows.sinceDeploy.previous) : undefined;
+  const firing = week.rose || Boolean(deploy?.rose);
+  const line = (label: string, now: { count: number; base: number }, a: number | null, b: number | null) =>
+    `${label}: ${now.count} ${words.count} of ${now.base} ${words.base} (${pct(a)}) vs ${pct(b)} before`;
+  const parts = [line('Last 7 days', windows.now, week.a, week.b)];
+  if (deploy && windows.sinceDeploy) parts.push(line(`Since the deploy at ${new Date(windows.sinceDeploy.at).toISOString().slice(0, 16).replace('T', ' ')} UTC`,
+    windows.sinceDeploy.now, deploy.a, deploy.b));
+  return { firing, summary: parts.join('; '), value: deploy?.rose ? deploy.a : week.a, previous: deploy?.rose ? deploy.b : week.b };
+}
+
+/** A ratio that rose by `factor` (cost or attention per landed task), with at least `min` landed in each window. */
+export function ratioRose(now: { amount: number; landed: number }, previous: { amount: number; landed: number }, rule: ThresholdRule,
+  format: (value: number) => string): { firing: boolean; summary: string; value: number | null; previous: number | null } {
+  const min = rule.min ?? 1, factor = rule.factor ?? 1.5;
+  const a = now.landed ? now.amount / now.landed : null;
+  const b = previous.landed ? previous.amount / previous.landed : null;
+  const firing = a != null && b != null && b > 0 && now.landed >= min && previous.landed >= min && a >= b * factor;
+  return { firing, value: a, previous: b,
+    summary: `Last 7 days: ${a == null ? '—' : format(a)} per landed task (${now.landed} landed) vs ${b == null ? '—' : format(b)} (${previous.landed} landed) the 7 days before` };
+}
+
+// ── the agent tool ─────────────────────────────────────────────────────────
+
+export const METRICS_PERIODS = [1, 7, 30, 90] as const;
+
+/** The API path the metrics_report tool reads (agent tools and /mcp alike). */
+export function metricsReportPath(args: { organization_id?: unknown; days?: unknown; project_id?: unknown; incidents?: unknown } | undefined): string {
+  const query = new URLSearchParams();
+  if ((METRICS_PERIODS as readonly number[]).includes(Number(args?.days))) query.set('days', String(Number(args!.days)));
+  if (args?.project_id) query.set('project', String(args.project_id));
+  if (args?.incidents === 'all' || args?.incidents === 'open' || args?.incidents === 'none') query.set('incidents', String(args.incidents));
+  const q = query.toString();
+  return `/api/organizations/${encodeURIComponent(String(args?.organization_id ?? ''))}/metrics${q ? `?${q}` : ''}`;
+}
+
+export const METRICS_REPORT_DESCRIPTION = 'Operational metrics of the organization (optionally one project): tasks started, landed, cancelled, failed and the landed share; median and p90 time to land; agent turns restarted; setup failures by cause; computers resized; CI failures by whose they were (infrastructure, shared with the target branch, the task\'s own), reruns, time pull requests waited on a red target, default branches red now; model and compute spend per landed task, by project, model and role; people\'s attention per landed task. Each value with the previous period and the change; daily and weekly series; the threshold incidents open (or all, with incidents: "all"). Needs organization:read.';

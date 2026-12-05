@@ -5374,6 +5374,19 @@ export class KarmaxApi {
   }
 
   /**
+   * tavya itself tells a task something (wiki features/metrics: a threshold
+   * that fired or recovered, to the organization's CEO). It goes through the
+   * queue like any message, so it reaches the agent when the task can take it
+   * and waits otherwise; it is nobody's, so it never continues a finished task.
+   */
+  async sayToTask(taskId: string, text: string, authorLabel: string, by = 'system:metrics'): Promise<void> {
+    const message: Message = { id: `u${randomUUID()}`, role: 'user', text, ts: Date.now(), authorLabel };
+    await this.withPendingLock(taskId, async () =>
+      this.writePending(taskId, [...(await this.readPending(taskId)), { message, role: MAIN_AGENT, by }]));
+    await this.flushPendingMessages(taskId);
+  }
+
+  /**
    * A follow-up trigger fired: say so to the task. Every firing goes through
    * the queue, durably, first: whether it reaches the agent now, waits, or
    * forks the finished task is `flushPendingMessages`' one decision, so a
@@ -10907,7 +10920,10 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
         }
       }
       if (ACCEPTED_ACTIONS.has(signal)) {
-        await this.deps.store.appendEvent({ taskId, type: 'task.transition-requested', ts: Date.now(), payload: { signal } });
+        // Who acted, and whether a person did (wiki features/attention): an agent standing in is not a person stepping in.
+        const person = speakingUser(caller);
+        await this.deps.store.appendEvent({ taskId, type: 'task.transition-requested', ts: Date.now(),
+          payload: { signal, by: decidingPrincipal(caller), ...(person ? { person: `user:${person}` } : {}) } });
         // Against the view it answered: any later publication supersedes it.
         if (heldView) (await this.deps.store.kvSet(acceptedActionKey(taskId),
           JSON.stringify({ name: signal, at: Date.now(), view: heldView.updatedAt })));

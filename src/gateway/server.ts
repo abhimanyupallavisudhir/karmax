@@ -197,7 +197,7 @@ import { inheritPersonalGithubProfile } from '../autonomy/git-profiles.js';
 import { actorPrincipal, identityAuditDetail, requireHumanSubject, requireInteractiveHuman,
   resolveCallerIdentity, type CallerIdentity } from '../platform/identity.js';
 import { DEFAULT_EXPLANATION_SETTINGS, explanationProvider, knownProviderEndpoint, normalizeExplanationSettings,
-  requestExplanation, type ExplanationSettings } from '../agent/explanation.js';
+  requestExplanation, requestModelText, type ExplanationSettings } from '../agent/explanation.js';
 import { avatarAllows, avatarCallableBy } from '../platform/avatars.js';
 import { AccountErasureService, ErasureError } from '../privacy/account-erasure.js';
 import { hostedOnboardingKey, hostedOnboardingRequired, hostedOnboardingStatus, parseHostedOnboardingRecord,
@@ -385,6 +385,11 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   // Insights are every member's view of the organization's work; money inside
   // them is included only for callers who also hold payment:read (handler).
   if (/^\/api\/organizations\/[^/]+\/insights$/.test(p)) return 'organization:read';
+  // People's attention (wiki features/attention): counts for every member;
+  // task titles and excerpts only of projects the caller may read (handler).
+  if (/^\/api\/organizations\/[^/]+\/attention$/.test(p)) return 'organization:read';
+  // Operational metrics (wiki features/metrics): every member reads them; changing the thresholds that wake the CEO is an edit of the organization.
+  if (/^\/api\/organizations\/[^/]+\/metrics(?:\/thresholds)?$/.test(p)) return read ? 'organization:read' : 'organization:edit';
   // Each project's artifacts are then filtered by task:read (and repository:read for their latest version).
   if (/^\/api\/organizations\/[^/]+\/artifacts$/.test(p)) return 'organization:read';
   if (/^\/api\/organizations\/[^/]+\/entitlements$/.test(p)) return 'organization:read';
@@ -1680,6 +1685,17 @@ export class Gateway {
       throw new ValidationError(error instanceof Error ? error.message : String(error));
     }
     return own;
+  }
+
+  /** People's attention (wiki features/attention): the organization's Explain
+   * model, with the organization's own key, judges touches no rule could.
+   * Without a key nothing is sent, and the touches stay "not judged". */
+  async judgeAttention(organizationId: string, touch: { projectId: string; taskId: string }, prompt: string, input: string): Promise<string | undefined> {
+    const settings = { ...(await this.explanationSettings(touch.projectId, organizationId)).effective, prompt };
+    const provider = explanationProvider(settings.endpoint);
+    const apiKey = await this.explanationApiKey(provider, organizationId, touch.projectId, touch.taskId);
+    if (!apiKey) return undefined;
+    return requestModelText({ settings, apiKey, input, ...(this.deps.hosted ? { fetchImpl: publicModelFetch } : {}) });
   }
 
   private async explanationApiKey(provider: string, organizationId: string, projectId: string, taskId: string): Promise<string | undefined> {
@@ -4969,6 +4985,62 @@ export class Gateway {
           ...(managed.length && await may('settings:read')
             ? { managedBudgets: managed.map((account) => ({ provider: account.provider, ...(account.limits?.pool ? { pool: account.limits.pool } : {}) })) } : {}),
         }));
+      }
+      const attention = p.match(/^\/api\/organizations\/([^/]+)\/attention$/);
+      if (attention && method === 'GET') {
+        const organizationId = attention[1]!;
+        const { attentionReport, AttentionLedger } = await import('../platform/attention.js');
+        const projectId = url.searchParams.get('project') || undefined;
+        const person = url.searchParams.get('person') || undefined;
+        if (projectId && (await store.getProject(projectId))?.organizationId !== organizationId
+          && !(organizationId === 'org_personal' && !(await store.getProject(projectId))?.organizationId))
+          return this.json(res, 404, { error: 'project not found in this organization' });
+        res.setHeader('cache-control', 'private, no-cache');
+        return this.json(res, 200, await attentionReport(store, organizationId, {
+          days: Number(url.searchParams.get('days') ?? 30),
+          utcOffsetMinutes: Number(url.searchParams.get('utcOffset') ?? 0),
+          ...(projectId ? { projectId } : {}),
+          ...(person ? { userId: person.startsWith('user:') ? person : `user:${person}` } : {}),
+          coverageFrom: (await new AttentionLedger(store).coverage())?.from,
+          readable: async (id) => await this.authz.can(token, 'task:read', { projectId: id, organizationId }),
+        }));
+      }
+      const metrics = p.match(/^\/api\/organizations\/([^/]+)\/metrics(\/thresholds)?$/);
+      if (metrics) {
+        const organizationId = metrics[1]!;
+        if (!(await store.getOrganization(organizationId)) && organizationId !== 'org_personal') return this.json(res, 404, { error: 'organization not found' });
+        const { metricsReport, MetricsLedger, readThresholds, writeThresholds } = await import('../platform/metrics.js');
+        res.setHeader('cache-control', 'private, no-cache');
+        if (metrics[2]) {
+          if (method === 'PUT') {
+            const body = await this.body(req);
+            const { thresholdProblems } = await import('../domain/metrics.js');
+            const problems = thresholdProblems(body);
+            if (problems.length) return this.json(res, 400, { error: problems.join('; ') });
+            return this.json(res, 200, { thresholds: await writeThresholds(store, organizationId, body) });
+          }
+          if (method !== 'GET') return this.json(res, 405, { error: 'method not allowed' });
+          const { DEFAULT_THRESHOLDS, THRESHOLD_RULES } = await import('../domain/metrics.js');
+          return this.json(res, 200, { thresholds: await readThresholds(store, organizationId), defaults: DEFAULT_THRESHOLDS, rules: THRESHOLD_RULES,
+            canManage: await this.authz.can(token, 'organization:edit', { organizationId }) });
+        }
+        if (method !== 'GET') return this.json(res, 405, { error: 'method not allowed' });
+        const projectId = url.searchParams.get('project') || undefined;
+        if (projectId && (await store.getProject(projectId))?.organizationId !== organizationId
+          && !(organizationId === 'org_personal' && !(await store.getProject(projectId))?.organizationId))
+          return this.json(res, 404, { error: 'project not found in this organization' });
+        const incidents = url.searchParams.get('incidents');
+        const report = await metricsReport(store, organizationId, {
+          days: Number(url.searchParams.get('days') ?? 7),
+          ...(projectId ? { projectId } : {}),
+          ...(incidents === 'all' || incidents === 'none' ? { incidents } : {}),
+          coverageFrom: (await new MetricsLedger(store).coverage())?.from,
+          readable: async (id) => await this.authz.can(token, 'project:read', { projectId: id, organizationId }),
+        });
+        // Money only for whoever may see it, as on Insights.
+        const money = await this.authz.can(token, 'payment:read', { organizationId });
+        return this.json(res, 200, money ? report : { ...report, cost: null, daily: { ...report.daily, series: { ...report.daily.series, costUsd: undefined } },
+          weekly: { ...report.weekly, series: { ...report.weekly.series, costUsd: undefined } } });
       }
       // Every project's artifact gallery, as one (each project the caller may read the tasks of).
       const organizationArtifacts = p.match(/^\/api\/organizations\/([^/]+)\/artifacts$/);
