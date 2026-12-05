@@ -106,5 +106,11 @@
     "package": "tar",
     "reason": "node-tar reading (Parser / ReadEntry via tar.x and tar.t of a file): decompressed output and zero-size entries are buffered without backpressure, so an untrusted compressed archive uses far more memory than its size, published 2026-12-02, fixed only in tar 8 (a major version). tar 7.5.24 comes only through @daytona/sdk and e2b, which call tar.create (packing an upload) and only for a local build context, which tavya never gives them (its E2B templates and Daytona images are built from a base and commands); neither parses or extracts an archive, and tavya's own code runs the tar command, not this library. Remove once both SDKs accept tar 8 (e2b 2.67.1 and @daytona/sdk 2.6.0 still require ^7.5.23).",
     "expires": "2027-01-15"
+  },
+  {
+    "id": "GHSA-9239-v992-p74f",
+    "package": "tar",
+    "reason": "node-tar reading (Parser via tar.t / tar.x): maxDecompressionRatio is checked only after zlib has inflated a whole written chunk, zstd/brotli are auto-sniffed, and data after the EOF marker is buffered without draining, so a small untrusted archive exhausts memory, published 2026-12-05, fixed only in tar 8 (a major version). tar 7.5.24 comes only through @daytona/sdk and e2b, which call tar.create (packing an upload) and only for a local build context, which tavya never gives them (its E2B templates and Daytona images are built from a base and commands); neither parses or extracts an archive, and tavya's own code runs the tar command, not this library. Remove once both SDKs accept tar 8 (e2b 2.67.1 still requires ^7.5.23; tar 8 drops Node streams, so it cannot be forced under e2b).",
+    "expires": "2027-01-15"
   }
 ]
