@@ -35648,6 +35648,7 @@ function planBillingMarkup(e, state) {
     const use = planCreditUse(e.compute.byProvider);
     const buyable = owner && state?.computePack?.available && state?.credit?.method;
     const computeInfo = [
+      ['What', esc(conceptText('credits'))],
       ['Pays for', `<ul class="plan-list"><li>${esc(`Computers ${siteName()} runs for you${providers ? ` (${providers})` : ''}`)}</li>`
         + `<li>${esc(`Agents on ${siteName()}’s included models`)}</li><li>${esc(`What agents buy through ${siteName()}: images, video, speech, apps`)}</li></ul>`],
       credit ? ['This month', planLines([trial ? [planDollars(trial.creditMicros), `free trial · ${trialLive ? 'until' : 'ended'} ${day(trial.endsAt)}`] : null,
@@ -35662,7 +35663,7 @@ function planBillingMarkup(e, state) {
         held ? [planDollars(held), 'held for work running now'] : null])] : null,
       ['Price', esc('Twice what providers charge: a 2 CPU · 2 GB E2B computer is about $0.27 an hour. Your own accounts and logins cost nothing here.')],
       credit && !(trialLive && !e.computeCreditMicros && !topUp) ? ['Renews', esc(`${day(e.compute.to)}; packs don’t renew`)] : null,
-      state?.computePack?.available ? ['Packs', esc(`${packName} of credits for ${planMoney(pack.priceCents)} + tax, charged once. Used after the month’s credits, oldest first; each lasts until used or ${pack.expiryMonths ?? 12} months.`)] : null];
+      state?.computePack?.available ? ['Buy', esc(conceptText('credit-pack'))] : null];
     computeRow = planRow('compute', `${siteName()} credits`, computeInfo,
       `<span class="setting-value">${credit ? `${planMeter(Number(e.compute.usedMicros || 0) + held, credit)}<span><b>${esc(planDollars(e.compute.usedMicros))}</b> <span class="setting-muted">of ${esc(planDollars(credit))} ${trialLive && !e.computeCreditMicros && !topUp ? `· free until ${esc(day(trial.endsAt))}` : 'this month'}</span></span>`
         : '<span class="setting-muted">With a paid plan</span>'}</span>
@@ -35672,11 +35673,10 @@ function planBillingMarkup(e, state) {
     const auto = state?.autoTopUp;
     if (auto && (auto.offered || auto.enabled)) {
       const editable = owner && auto.offered;
-      const amount = planMoney(auto.amountCents);
       const cap = Math.round(Number(auto.capCents || 0) / 100);
       const paused = auto.enabled && auto.pausedUntil > Date.now()
         ? `<span class="warn" title="${esc(auto.lastError || '')}">Card declined · retries ${esc(day(auto.pausedUntil))}</span>` : '';
-      topUpRow = planRow('auto-top-up', 'Auto top-up', `When ${siteName()} credits run low, buy a ${amount} pack (+ tax) at once on the saved card, up to this much a month before tax.`,
+      topUpRow = planRow('auto-top-up', 'Auto top-up', `${conceptText('auto-top-up')} The limit is before tax.`,
         `<span class="setting-value"><input class="toggle billing-auto-topup" type="checkbox" aria-label="Auto top-up" ${auto.enabled ? 'checked' : ''} ${editable ? '' : disabled || 'disabled'}>
           <span class="setting-muted">up to $</span><input id="billing-auto-cap" class="plan-gift-count" type="number" min="${Math.ceil(auto.amountCents / 100)}" max="10000" step="${Math.ceil(auto.amountCents / 100)}" value="${esc(cap)}" aria-label="Monthly limit in dollars" ${editable ? '' : 'disabled'}><span class="setting-muted">/month${auto.spentCents ? ` · ${esc(planMoney(auto.spentCents))} this month` : ''}</span>${paused}</span>`, '', ' data-limit="auto-top-up"');
     }
@@ -38148,16 +38148,16 @@ function renderPricing() {
       <div class="price-value">${priceLine}</div><ul>${items.map((item) => `<li>${esc(item)}</li>`).join('')}</ul>
       ${plan.id === 'free' || checkoutReady ? '<a class="btn primary" href="/signup">Create account</a>' : '<span class="price-unavailable">Paid checkout is not yet enabled.</span>'}</article>`;
   }).join('');
-  // Packs are named by what they give: a "100 GB pack" (of storage credits), a "$10 pack" (of tavya credits a month).
+  // Packs are named by what they give: a "100 GB pack" (of storage, monthly), a "$10 pack" (of tavya credits, bought once).
   const addOns = packs ? `<div class="pricing-addons"><b>Need more?</b>
-      <span><b>${esc(formatBytes(packs.storage.bytes))} pack</b> ${esc(formatBytes(packs.storage.bytes))} more storage · ${esc(money(packs.storage.monthlyPriceCents))}/month</span>
-      ${compute ? `<span><b>${esc(credit(packs.compute.creditMicros))} pack</b> ${esc(credit(packs.compute.creditMicros))} more ${esc(siteName())} credits a month · ${esc(money(packs.compute.monthlyPriceCents))}/month</span>` : ''}
-      <small>On Individual and Team, as many as you like.</small></div>` : '';
-  const computeTerms = compute && packs ? `<p>${esc(siteName())} credits pay for the cloud computers agents work on, agents on ${esc(siteName())}’s included models, and what agents buy through ${esc(siteName())} (images, video, speech, apps), at ${packs.computePriceMultiplier}× the provider’s list price (a 2 CPU · 2 GB E2B computer is about $0.27 an hour). Work pauses when the month’s credits are used up, unless you turn on auto top-up (${esc(money(packs.computeTopUpCents ?? 1000))} at a time, up to a monthly limit you set). Computers on your own E2B, Daytona, Fly.io, Hetzner, AWS or Google Cloud account cost nothing extra and aren’t counted.</p>` : '';
+      <span><b>${esc(formatBytes(packs.storage.bytes))} pack</b> ${esc(formatBytes(packs.storage.bytes))} more storage · ${esc(money(packs.storage.monthlyPriceCents))}/month + tax</span>
+      ${compute ? `<span><b>${esc(credit(packs.compute.creditMicros))} pack</b> ${esc(credit(packs.compute.creditMicros))} of ${esc(siteName())} credits · ${esc(money(packs.compute.priceCents ?? packs.compute.monthlyPriceCents))} + tax, once · lasts until used or ${esc(packs.compute.expiryMonths ?? 12)} months</span>` : ''}
+      <small>On Individual and Team, as many as you like. Prices are before tax; you see the tax before you pay.</small></div>` : '';
+  const computeTerms = compute && packs ? `<p>${esc(siteName())} credits pay for the cloud computers agents work on, agents on ${esc(siteName())}’s included models, and what agents buy through ${esc(siteName())} (images, video, speech, apps), at ${packs.computePriceMultiplier}× the provider’s list price (a 2 CPU · 2 GB E2B computer is about $0.27 an hour). The month’s credits are used first, then packs, oldest first. Work pauses when both are used up, unless you turn on auto top-up (it buys a ${esc(money(packs.computeTopUpCents ?? 1000))} pack when credits run low, up to a monthly limit you set). Computers on your own E2B, Daytona, Fly.io, Hetzner, AWS or Google Cloud account cost nothing extra and aren’t counted.</p>` : '';
   renderPublicShell('/pricing', `<main class="pricing-page"><div class="legal-kicker">Hosted plans</div><h1>Free, Individual, and Team</h1>
       <p class="legal-summary">Every plan has unlimited projects. “Agents at once” is how many can work at the same time; more wait in line.</p>
       <div class="pricing-grid">${cards}</div>${addOns}
-      <div class="pricing-terms">${computeTerms}<p>Individual and Team renew monthly until canceled. Team is ${esc(money(team?.monthlyBasePriceCents, team?.currency))} per month including the first person, plus ${esc(money(team?.monthlyAdditionalActiveUserPriceCents, team?.currency))} per additional person per month. Cancel online from Organization settings; cancellation normally stops the next renewal and access continues through the paid period. Refunds are subject to applicable law and the payment provider’s buyer terms. Request refunds through billing support or the payment provider.</p>
+      <div class="pricing-terms">${computeTerms}<p>Individual and Team renew monthly until canceled. Team is ${esc(money(team?.monthlyBasePriceCents, team?.currency))} per month including the first person, plus ${esc(money(team?.monthlyAdditionalActiveUserPriceCents, team?.currency))} per additional person per month. Cancel online from Organization settings; cancellation normally stops the next renewal and access continues through the paid period. Refunds are subject to applicable law and the payment provider’s buyer terms. Request refunds through billing support or the payment provider. Payments are handled by Paddle; your bank may show “Paddle”.</p>
       ${!checkoutReady ? '<p class="legal-unresolved"><b>Paid checkout disabled:</b> the operator must complete the founder-reviewed entity, jurisdiction, and contact launch configuration before accepting charges.</p>' : ''}
       <p class="price-policy">${policyLinks(['terms', 'privacy', 'billing'])}</p></div></main>`);
 }

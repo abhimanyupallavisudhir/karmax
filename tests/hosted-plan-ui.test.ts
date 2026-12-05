@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
+import { publicSite } from '../src/gateway/public-pages.js';
 
 const source = fs.readFileSync(path.resolve('web/app.js'), 'utf8');
 
@@ -15,9 +16,10 @@ function extractFunction(name: string): string {
   throw new Error(`unterminated ${name}`);
 }
 
+const GLOSSARY = new Map(publicSite(path.resolve('web')).glossary.map((entry) => [entry.id, entry.tip]));
 const esc = (value: unknown) => String(value ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]!);
 const uiState: any = { launch: { paidLaunch: true, ready: true } };
-const markup = Function('esc', 'S', 'location', `
+const markup = Function('esc', 'S', 'location', 'conceptText', `
   const policyTip = (text) => '<i title="' + esc(text) + '">ⓘ</i>';
   const siteName = () => 'tavya';
   const policyAcceptanceMarkup = () => '<label class="policy-acceptance"></label>';
@@ -29,7 +31,7 @@ const markup = Function('esc', 'S', 'location', `
   ${extractFunction('planRow')}; ${extractFunction('planLines')}; ${extractFunction('planCreditUse')};
   ${source.match(/^const PLAN_TAX = .*;$/m)![0]}
   ${extractFunction('planCents')}; ${extractFunction('paymentProcessorNote')}; ${extractFunction('pastDueStops')}; ${extractFunction('planNextBillRow')};
-  ${extractFunction('planBillingMarkup')}; return planBillingMarkup;`)(esc, uiState, { search: '' });
+  ${extractFunction('planBillingMarkup')}; return planBillingMarkup;`)(esc, uiState, { search: '' }, (id: string) => GLOSSARY.get(id) ?? '');
 // The fold-out beneath a row (its ⓘ), as text.
 const info = (html: string, key: string) => {
   const at = html.indexOf(`id="plan-info-${key}"`);
@@ -92,7 +94,7 @@ describe('Plan & billing', () => {
     // Credit packs are bought once (no stepper): a Buy button, the price before tax.
     expect(html).not.toContain('data-kind="compute"');
     expect(text(html)).toContain('Buy $10 packs');
-    expect(info(html, 'compute')).toContain('$10 of credits for $10 + tax, charged once. Used after the month’s credits, oldest first; each lasts until used or 12 months.');
+    expect(info(html, 'compute')).toContain('Credits bought once: $10 of them for $10 + tax. Used after the month’s credits, oldest first; each lasts until used or 12 months.');
     // Packs are named by what they give, on their buttons and beside their count.
     expect(html).toContain('aria-label="Add a 100 GB pack"');
     expect(text(html)).toMatch(/− 1 \+ 100 GB pack\b/);
@@ -114,7 +116,7 @@ describe('Plan & billing', () => {
     const row = html.slice(html.indexOf('data-limit="auto-top-up"'));
     expect(row).toMatch(/class="toggle billing-auto-topup" type="checkbox" aria-label="Auto top-up"\s+>/);
     expect(row).toMatch(/id="billing-auto-cap"[^>]*value="50"/);
-    expect(info(row, 'auto-top-up')).toContain('When tavya credits run low, buy a $10 pack (+ tax) at once on the saved card, up to this much a month before tax.');
+    expect(info(row, 'auto-top-up')).toContain('Buys a $10 pack on the saved card when credits run low, up to a monthly limit you set. The limit is before tax.');
     // On, declined: says so; a member sees it but cannot change it.
     const declined = markup(entitlements(paid), status({ plan: 'individual', billedPlan: 'individual', status: 'active', canManage: false,
       autoTopUp: { ...auto, enabled: true, spentCents: 1_000, pausedUntil: Date.now() + 86_400_000, lastError: 'the payment was declined' } }));
