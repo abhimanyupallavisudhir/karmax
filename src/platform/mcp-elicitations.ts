@@ -28,6 +28,11 @@ import {
 import { elicitationPolicy, setElicitationPolicy, type ElicitationPolicy } from './elicitation-policy.js';
 import { avatarDecision, recordAvatarDecision, type AvatarDecision } from './avatar-decisions.js';
 import { decisionMaker, makerWords } from './decision-maker.js';
+import { elicitationDecidersText, judgeElicitation, PERSON_ONLY_TEXT, type ElicitationAnswerer, type ElicitationAudience,
+  type Verb } from './authz/rules/requests.js';
+import type { Decision } from './authz/decision.js';
+
+export { PERSON_ONLY_TEXT };
 
 export const ELICITATION_PREFIX = 'mcp-elicitation:';
 /** How long a tool call waits for the person before telling the agent "not done yet". */
@@ -68,13 +73,6 @@ export type ElicitationDecider = { userId: string }
 
 /** The principal recorded for an automatic answer. */
 export const AUTO_DECIDER = 'system:auto-approve';
-
-/** Why a person must answer this one, in words. */
-export const PERSON_ONLY_TEXT: Record<PersonOnlyReason, string> = {
-  url: 'it opens a page only the person can use',
-  secret: 'it asks for a secret',
-  personal: 'it asks for personal details',
-};
 
 export class ElicitationError extends Error {
   constructor(message: string, readonly status: number) { super(message); }
@@ -181,7 +179,7 @@ export class McpElicitations {
   constructor(private deps: ElicitationDeps) {}
 
   /** The answer policy for a card's source: its own (a browser's site), else its app account's; none without an account. */
-  private async policyOf(source: ElicitationSource): Promise<{ policy: ElicitationPolicy; set: boolean; by?: string } | undefined> {
+  async policy(source: ElicitationSource): Promise<{ policy: ElicitationPolicy; set: boolean; by?: string } | undefined> {
     if (source.kind === 'browser') return (await this.deps.policyFor?.(source)) ?? { policy: 'ask', set: true };
     return source.accountId ? elicitationPolicy(this.deps.store, source.accountId) : undefined;
   }
@@ -206,7 +204,7 @@ export class McpElicitations {
       if (kept) { const answer = await this.use(kept); if (answer) return { answer }; }
     }
     // The account's answer policy (wiki features/mcp-elicitation § Answer policy); a question only the person may answer is theirs whatever it says.
-    const policy = (await this.policyOf(input.source))?.policy;
+    const policy = (await this.policy(input.source))?.policy;
     const only = personOnly(request);
     let record = records.find((r) => r.fingerprint === fingerprint && r.status === 'open');
     // A repeat of a call that stopped waiting waits again: its answer goes to this call, not to a message.
@@ -344,11 +342,14 @@ export class McpElicitations {
 
   /** The card as `reader` sees it: never an answer's values. `reader`: a
    * person (their user id), or an agent (`{agent}`: the Avatār it acts as, if
-   * any, and its task), for whom `mayDecide` follows the agents' rule. */
-  async view(record: McpElicitation, reader?: string | ElicitationReader): Promise<McpElicitationView> {
+   * any, and its task), for whom `mayDecide` follows the agents' rule.
+   * `judged`: the permission engine's answer for the reader (the gateway's
+   * `decide-request` `elicitation`), so the card shows what its route does. */
+  async view(record: McpElicitation, reader?: string | ElicitationReader, judged?: { mayDecide: boolean; waitingOn?: string }): Promise<McpElicitationView> {
     const open = record.status === 'open';
-    const policy = await this.policyOf(record.source);
-    const may = open && reader ? await this.readerMay(record, reader) : undefined;
+    const policy = await this.policy(record.source);
+    const may = !open ? undefined : judged ? judged.mayDecide : reader ? await this.readerMay(record, reader) : undefined;
+    const waitingOn = open && may === false ? judged ? judged.waitingOn : await this.decidersText(record) : undefined;
     const decidedAs = !record.decidedBy || record.status === 'expired' ? undefined
       : record.decidedBy === AUTO_DECIDER ? 'auto' as const : record.decidedBy.startsWith('avatar:') ? 'avatar' as const : 'person' as const;
     // The Avatār called in for it (avatar-decisions.ts): deciding, what it decided, or that it left it to people.
@@ -365,7 +366,7 @@ export class McpElicitations {
       ...(record.decidedBy ? { decidedBy: record.decidedBy } : {}), ...(record.decidedAt ? { decidedAt: record.decidedAt } : {}),
       ...(decidedAs ? { decidedAs } : {}), ...(policy ? { policy: policy.policy } : {}),
       ...(record.personOnly ? { personOnly: record.personOnly.reason } : {}), ...(record.route ? { avatar: record.route.avatar } : {}),
-      ...(may !== undefined ? { mayDecide: may } : {}), ...(open && may === false ? { waitingOn: await this.decidersText(record) } : {}),
+      ...(may !== undefined ? { mayDecide: may } : {}), ...(waitingOn ? { waitingOn } : {}),
       ...(open && may && typeof reader === 'string' && policy && !policy.set && automaticAnswer(record.request) ? { mayAlwaysAllow: true } : {}),
     };
   }
@@ -375,36 +376,59 @@ export class McpElicitations {
     return !(await this.agentRefusal(record, reader));
   }
 
-  /** Whether this person may answer: the account's owner, or a holder of the connection's settings authority. */
+  /** Who would answer it, as the rule reads them: the people it asks (holders now, through the authorization service). */
+  private audience(record: McpElicitation): ElicitationAudience {
+    return { store: this.deps.store, people: () => this.people(record) };
+  }
+
+  /** The permission engine's rule (`decide-request` `elicitation`), judged from facts: what a person or an agent may do with this card. */
+  private async judge(record: McpElicitation, verb: Verb, who: ElicitationAnswerer): Promise<Decision> {
+    return judgeElicitation(this.audience(record), record, (await this.policy(record.source))?.policy ?? 'ask', verb, who);
+  }
+
+  /** A person, as the rule's answerer: what they hold where the connection is kept, now. */
+  private person(userId: string, record: McpElicitation): ElicitationAnswerer {
+    return { kind: 'person', userId, holds: async (capability, projectId) => !!this.deps.authorization
+      && allows(await this.deps.authorization.capabilities(`user:${userId}`, projectId, record.organizationId), capability) };
+  }
+
+  /** Whether this person may answer: the account's owner, or a holder of the connection's settings authority (the engine's rule). */
   async mayDecide(userId: string, record: McpElicitation): Promise<boolean> {
+    return (await this.judge(record, 'approve', this.person(userId, record))).allow;
+  }
+
+  /**
+   * Why an agent may not answer this card, in plain words, or undefined when
+   * it may (the engine's rule, `judgeElicitation`): never the asking task's
+   * own agent (it is the party being checked); otherwise only the Avatār the
+   * card was routed to (while the account's policy still says so), or anyone
+   * for an approval the policy makes automatic anyway.
+   */
+  async agentRefusal(record: McpElicitation, agent: ElicitationReader, action?: ElicitAction | 'defer'): Promise<string | undefined> {
+    const decision = await this.judge(record, !action || action === 'accept' ? 'approve' : 'deny',
+      { kind: 'agent', taskId: agent.taskId, ...(agent.avatarId ? { avatarId: agent.avatarId } : {}) });
+    if (decision.allow) return undefined;
+    const said = (decision.summary ?? 'not allowed').replace('{grantors}', decision.whoCanGrantText ?? 'the people it asks');
+    return `${said[0]!.toUpperCase()}${said.slice(1)}${said.endsWith('.') ? '' : '.'}`;
+  }
+
+  /** The code the engine's rule replaced: kept only as the shadow comparator of `elicitation.*` sites (wiki
+   * features/permission-engine § Migration); it goes with the comparators. */
+  async legacyMayDecide(userId: string, record: McpElicitation): Promise<boolean> {
     if ('userId' in record.deciders) return record.deciders.userId === userId;
     if (!this.deps.authorization) return false;
     const held = await this.deps.authorization.capabilities(`user:${userId}`, record.deciders.projectId, record.organizationId);
     return allows(held, record.deciders.capability);
   }
 
-  /**
-   * Why an agent may not answer this card, in plain words, or undefined when
-   * it may: never the asking task's own agent (it is the party being checked);
-   * otherwise only the Avatār the card was routed to (while the account's
-   * policy still says so), or anyone for an approval the policy makes
-   * automatic anyway.
-   */
-  async agentRefusal(record: McpElicitation, agent: ElicitationReader, action?: ElicitAction): Promise<string | undefined> {
-    const app = record.source.label;
-    if (agent.taskId === record.taskId)
-      return `This task's own agent can't answer ${app}'s request: it is the one being checked. It waits for ${await this.decidersText(record)}.`;
-    if (record.personOnly)
-      return `Only ${await this.peopleText(record)} can answer ${app}'s request: ${PERSON_ONLY_TEXT[record.personOnly.reason]}.`;
-    const policy = (await this.policyOf(record.source))?.policy ?? 'ask';
-    if (agent.avatarId && record.route?.avatar === agent.avatarId && policy === 'avatar') return undefined;
-    if (policy === 'auto' && automaticAnswer(record.request))
-      return !action || action === 'accept' ? undefined
-        : `${app}'s account approves automatically: an agent may only accept its request, with what tavya would send.`;
-    if (agent.avatarId && record.route?.avatar === agent.avatarId)
-      return `${app}'s account no longer lets the Avatār decide; it waits for ${await this.peopleText(record)}.`;
-    return `Only ${await this.decidersText(record)} can answer ${app}'s request: its account's answer policy is "${policy === 'avatar' ? 'Let the Avatār decide' : 'Ask me'}"`
-      + (policy === 'avatar' && !record.route ? ', and no Avatār that approves requests took it.' : '.');
+  /** The agents' rule as it was (shadow comparator only): whether an agent may answer with `action`. */
+  async legacyAgentMay(record: McpElicitation, agent: ElicitationReader, action?: string): Promise<boolean> {
+    if (agent.taskId === record.taskId) return false;
+    if (record.personOnly) return false;
+    const policy = (await this.policy(record.source))?.policy ?? 'ask';
+    if (agent.avatarId && record.route?.avatar === agent.avatarId && policy === 'avatar') return true;
+    if (policy === 'auto' && automaticAnswer(record.request)) return !action || action === 'accept';
+    return false;
   }
 
   /** The people a card asks (For me, notifications); none while the Avatār decides. */
@@ -417,23 +441,17 @@ export class McpElicitations {
     if ('userId' in record.deciders) return [record.deciders.userId];
     const members = (await this.deps.store.listOrganizationMemberships(record.organizationId)).map((m) => m.userId);
     const out: string[] = [];
-    for (const userId of members) if (await this.mayDecide(userId, record).catch(() => false)) out.push(userId);
+    if (!this.deps.authorization) return out;
+    for (const userId of members) {
+      const held = await this.deps.authorization.capabilities(`user:${userId}`, record.deciders.projectId, record.organizationId).catch(() => []);
+      if (allows(held, record.deciders.capability)) out.push(userId);
+    }
     return out;
   }
 
-  private async peopleText(record: McpElicitation): Promise<string> {
-    if ('userId' in record.deciders) return (await this.deps.store.userDisplayName(record.deciders.userId)) ?? 'the account’s owner';
-    const names = (await Promise.all((await this.people(record).catch(() => [] as string[])).slice(0, 3)
-      .map((id) => this.deps.store.userDisplayName(id)))).filter(Boolean) as string[];
-    return names.length ? names.join(' or ') : record.deciders.projectId ? 'a project maintainer' : 'an organization admin';
-  }
-
   /** Whom it waits on, in words: the Avatār it was routed to (or a person), else the people. */
-  private async decidersText(record: McpElicitation): Promise<string> {
-    const people = await this.peopleText(record);
-    if (!record.route) return people;
-    const name = (await this.deps.store.getAvatar(record.route.avatar).catch(() => undefined))?.name;
-    return `${name ? `Avatār ${name}` : 'the project’s Avatār'} (or ${people})`;
+  private decidersText(record: McpElicitation): Promise<string> {
+    return elicitationDecidersText(this.audience(record), record);
   }
 
   /** What the Avatār called in for it decided, and why (avatar-decisions.ts). */
@@ -529,7 +547,7 @@ export class McpElicitations {
     if (!next) { await this.forget(record.id); throw new ElicitationError('This request was already answered', 409); }
     await this.noteAvatar(who, record, action);
     const schema = record.request.mode === 'form' ? record.request.requestedSchema : undefined;
-    const policy = 'auto' in who ? await this.policyOf(record.source) : undefined;
+    const policy = 'auto' in who ? await this.policy(record.source) : undefined;
     // Who or what decided, and the names of the fields only — never their values.
     await this.deps.store.appendAudit({ principalId: by, action: `mcp.elicitation.${action}`, scopeKey: record.organizationId,
       detail: { taskId: record.taskId, elicitationId: record.id, connectionId: record.source.connectionId, server: record.source.server, ...(record.tool ? { tool: record.tool } : {}),

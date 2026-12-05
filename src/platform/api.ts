@@ -24,6 +24,7 @@ import { Store, slugify, type CollaborationRequest, type PersonDelegationScope }
 import { TokenAuthority, type HumanDelegationArgs, type RevokedBy, type ScopedToken } from './tokens.js';
 import { TOOL_CAPABILITY, Capability, IRREVERSIBLE_CAPABILITIES, ORGANIZATION_WIKI_WRITE_DENIED, allows, attenuate, heldBackCapabilities, withoutCapabilities } from './capabilities.js';
 import { engineFor, type Decision } from './authz/index.js';
+import { elicitationDecidersText } from './authz/rules/requests.js';
 import { ORGANIZATION_OWNER_CAPABILITY, PROJECT_OWNER_CAPABILITY, ownerAuthority } from './owner-authority.js';
 import { AppGrants, sessionCapabilities } from '../auth/app-grants.js';
 import { WORKFLOW_TYPE, SIG, pinnedType, TASK_WORKFLOW_TASK_TIMEOUT } from '../workflows/names.js';
@@ -4868,14 +4869,15 @@ export class KarmaxApi {
     const requests = await taskRequests(this.deps.store, organizationId, task.id,
       reader ? (raw) => this.decideTaskRequest(token, reader, task, organizationId, raw, notNowRoute) : undefined,
       async (request) => (await this.authorizationAskOf(request, task, { token })).question).catch(() => []);
-    const userId = reader && speakingUser(reader);
     const names = async (users: string[]) => (await decidersText(this.deps.store, users.map((id) => `user:${id}`))) || undefined;
     let question: TodoAskContext['question'];
     const wait = view?.status === 'waiting' ? view.waitingFor : undefined;
+    // Whether the reader answers its wait on people: the rule its Confirm (or Open PR) route asks (decide-request `confirmation`).
+    const confirmation = reader && wait?.kind === 'human' ? await this.confirmationDecision(token, reader, task, organizationId,
+      view?.stage === 'review' ? 'confirm' : 'openPr', 'confirmation.view', wait) : undefined;
     if (reader && wait?.kind === 'human') {
-      const audience = await this.deps.store.humanAudience(task.id).catch(() => [] as string[]);
-      const asks = !audience.length || (!!userId && audience.includes(userId)) || (reader.kind === 'agent' && reader.taskId !== task.id);
-      question = asks ? { mayDecide: true } : { mayDecide: false, ...(await names(audience) ? { waitingOn: await names(audience) } : {}) };
+      question = confirmation!.allow ? { mayDecide: true }
+        : { mayDecide: false, ...(confirmation!.whoCanGrantText ? { waitingOn: confirmation!.whoCanGrantText } : {}) };
     } else if (reader && wait?.kind === 'parent' && task.parentTaskId) {
       const parent = await this.deps.store.getTask(task.parentTaskId).catch(() => undefined);
       question = reader.kind === 'agent' && reader.taskId === task.parentTaskId ? { mayDecide: true }
@@ -4884,11 +4886,39 @@ export class KarmaxApi {
     let review: TodoAskContext['review'];
     if (view?.stage === 'review') {
       const reviewers = await this.deps.store.reviewAudienceOf(task.id).catch(() => [] as string[]);
-      review = { named: !!task.confirmationPolicy, ...(await names(reviewers) ? { waitingOn: await names(reviewers) } : {}) };
+      const waitingOn = confirmation && !confirmation.allow ? confirmation.whoCanGrantText : await names(reviewers);
+      review = { named: !!task.confirmationPolicy, ...(waitingOn ? { waitingOn } : {}),
+        // Waiting on people, its Confirm is the rule's: one the reader is asked for but may not give is not theirs.
+        ...(confirmation ? { mayDecide: confirmation.allow } : {}) };
     }
     return { path: await this.todoTaskPath(task), requests, dismissals: await this.askDismissals(task.id),
       closures: await this.askClosures(task.id), question, review,
       ...(reader && reader.taskId !== task.id ? { notNowRoute } : {}) };
+  }
+
+  /**
+   * Whether `caller` may answer `task`'s wait on people — Review's Confirm, or
+   * opening the proposal a hold keeps — as the engine's `confirmation` rule
+   * judges it, with the code it replaced as the shadow comparator at `site`.
+   */
+  private async confirmationDecision(token: string, caller: ScopedToken, task: TaskRecord, organizationId: string,
+    signal: 'confirm' | 'openPr', site: string, waitingFor?: TaskView['waitingFor']): Promise<Decision> {
+    const asker = await this.authz.principalOf(caller, token);
+    const decision = await this.authz.authorize(asker, { kind: 'decide-request', type: 'confirmation', verb: 'approve', organizationId,
+      request: { taskId: task.id, ...(waitingFor ? { waitingFor } : {}) }, signal } as never);
+    await this.authz.shadow(site, decision, async () => (await this.authz.can(token, 'task:signal', { projectId: task.projectId, taskId: task.id }))
+      && this.legacyMayConfirm(caller, task.id, signal), { taskId: task.id, signal });
+    return decision;
+  }
+
+  /** The checks the `confirmation` rule replaced (`deliverSignal` after its task:signal gate, before #1246), kept only as its shadow comparator. */
+  private async legacyMayConfirm(caller: ScopedToken, taskId: string, signal: 'confirm' | 'openPr'): Promise<boolean> {
+    if (signal === 'confirm' && caller.kind === 'agent' && !allows(caller.caps, 'review:approve')) return false;
+    const userId = caller.humanSubject?.userId;
+    const delegatedReviewer = !userId && caller.kind === 'agent' && allows(caller.caps, 'review:approve');
+    if (!userId && !delegatedReviewer) return false;
+    const actingUserId = userId ?? (caller.taskId !== '*' ? (await this.deps.store.taskPersonUserId(caller.taskId)) : undefined);
+    return !!actingUserId && (await this.deps.store.humanAudience(taskId)).includes(actingUserId);
   }
 
   /**
@@ -4956,15 +4986,21 @@ export class KarmaxApi {
           ...(decision.allow ? { dismissRoute: resolve('/api/repository-access-requests', raw.request.id) } : {}) };
       }
       case 'elicitation': {
-        // The person whose connection it is; a project's or a Tools connection's: who keeps it (wiki features/mcp-elicitation).
+        // The person whose connection it is; a project's or a Tools connection's: who keeps it — the rule its
+        // card and route ask (decide-request `elicitation`, wiki features/mcp-elicitation § Who answers).
         const r = raw.request;
         const deciders = r.deciders;
-        // A "You" item is a person's ask: no agent decides it here, whatever it holds (an Avatār a card is
-        // routed to answers the card itself: wiki features/mcp-elicitation § Who answers).
-        const may = !!userId && ('userId' in deciders ? deciders.userId === userId
-          : await check(deciders.capability, deciders.projectId ? { projectId: deciders.projectId } : { organizationId }));
-        const waitingOn = may ? undefined : 'userId' in deciders ? (await this.deps.store.userDisplayName(deciders.userId)) ?? 'the account’s owner'
-          : await this.holdersText(organizationId, [{ capabilities: [deciders.capability], ...(deciders.projectId ? { projectId: deciders.projectId } : {}) }]);
+        const asker = await this.authz.principalOf(reader, token);
+        const decision = await this.authz.authorize(asker, { kind: 'decide-request', type: 'elicitation', verb: 'approve',
+          organizationId: r.organizationId, request: r } as never);
+        // A "You" item is a person's ask: no agent decides it here, whatever the rule lets it do on the card (an Avatār
+        // a card is routed to answers the card itself).
+        const may = !!userId && decision.allow;
+        await this.authz.shadow('elicitation.todo', { ...decision, allow: may }, async () => !!userId && ('userId' in deciders ? deciders.userId === userId
+          : await check(deciders.capability, deciders.projectId ? { projectId: deciders.projectId } : { organizationId })), { requestId: r.id });
+        const waitingOn = may ? undefined : decision.allow ? await elicitationDecidersText({ store: this.deps.store,
+          people: async () => 'userId' in deciders ? [deciders.userId] : (await this.authz.holders(r.organizationId, [{ capabilities: [deciders.capability],
+            ...(deciders.projectId ? { projectId: deciders.projectId } : {}) }])).map((holder) => holder.slice('user:'.length)) }, r) : decision.whoCanGrantText;
         return { mayDecide: may, ...(waitingOn ? { waitingOn } : {}),
           ...(may ? { dismissRoute: { method: 'POST', path: `/api/tasks/${encodeURIComponent(r.taskId)}/elicitations/${encodeURIComponent(r.id)}/dismiss` } } : {}) };
       }
@@ -10643,26 +10679,18 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
       throw new ValidationError('Choose whether to keep or cancel the other attempts when confirming this proposal.');
     if ((signal === SIG.confirm || signal === SIG.openPr)
       && scopedTask?.lastView?.waitingFor?.kind === 'human') {
-      // Master's authorization parity: the human is the verified subject, not the
-      // token's grantor principal. An agent authorized with `review:approve`
-      // (maintainer and above) stands in for the human audience; a
-      // developer-level agent does not.
+      // Who may answer a task waiting on people is the engine's `confirmation` rule
+      // (src/platform/authz/rules/requests.ts), as the to-do list and explain show
+      // it: one of the people the wait names, whatever another's rank (task #1093);
+      // the human is the verified subject, not the token's grantor principal. An
+      // agent authorized with `review:approve` (maintainer and above) stands in
+      // for the person its task works for, so only where they would; a
+      // developer-level agent does not. A refusal says whose it is.
       const userId = caller.humanSubject?.userId;
-      const delegatedReviewer = !userId && caller.kind === 'agent' && allows(caller.caps, 'review:approve');
-      if (!userId && !delegatedReviewer)
-        throw new CapabilityError('only a human selected by this workflow step, or an agent authorized with review:approve, can confirm');
-      // An undelegated agent stands in for the human its task works for (the
-      // same resolution Avatar invocation uses), so it passes the audience
-      // check only where that human would.
-      const actingUserId = userId
-        ?? (caller.taskId !== '*' ? (await this.deps.store.taskPersonUserId(caller.taskId)) : undefined);
-      // Held for named people (escalate_to_human): their decision, owner-based,
-      // whatever another's rank (task #1093). Say whose it is.
-      if (!actingUserId || !(await this.deps.store.humanMayAct(taskId, actingUserId))) {
-        const who = await decidersText(this.deps.store, (await this.deps.store.humanAudience(taskId)).map((id) => `user:${id}`));
-        throw new CapabilityError(who ? `This is waiting on ${who}; only they can answer it.`
-          : 'this workflow confirmation step is assigned to someone else');
-      }
+      const project = await this.deps.store.getProject(scopedTask.projectId).catch(() => undefined);
+      const decision = await this.confirmationDecision(token, caller, scopedTask, project?.organizationId ?? 'org_personal',
+        signal === SIG.openPr ? 'openPr' : 'confirm', 'confirmation.decide');
+      if (!decision.allow) throw new CapabilityError(await this.authz.refusal(await this.authz.principalOf(caller, token), decision));
       // Opening a proposal defers its confirmation until Review is ready.
       // Only a direct Confirm decision is journalled at this point.
       if (signal === SIG.confirm) {

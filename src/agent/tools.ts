@@ -1126,7 +1126,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   },
   {
     name: 'my_authorization',
-    description: 'What your authorization covers: level, projects/organization, the capabilities you hold and the exact ones you lack (ask for those with request_permission). Pass method and path to learn whether that platform_request would be allowed, and what to request if not, without making it. Pass capability (optionally with task_id for another task you can read, and project_id), avatar_id, or request (credential:<id>, spend:<id>, permission:<id>, authorization:<id>) with verb to get why it is allowed or refused, step by step, with what is missing and who could grant it. Check here before asking a person to do something for you.',
+    description: 'What your authorization covers: level, projects/organization, the capabilities you hold and the exact ones you lack (ask for those with request_permission). Pass method and path to learn whether that platform_request would be allowed, and what to request if not, without making it. Pass capability (optionally with task_id for another task you can read, and project_id), avatar_id, or request (credential:<id>, spend:<id>, permission:<id>, authorization:<id>, elicitation:<card id>, confirmation:<task id>) with verb to get why it is allowed or refused, step by step, with what is missing and who could grant it. Check here before asking a person to do something for you.',
     parameters: {
       type: 'object',
       properties: {
@@ -1136,7 +1136,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
         task_id: { type: 'string', description: 'With capability: explain it for this task (as its next turn holds it) instead of you. With avatar_id: whether this task may call it.' },
         project_id: { type: 'string' },
         avatar_id: { type: 'string', description: 'Explain whether you (or task_id) may call this Avatār in.' },
-        request: { type: 'string', description: 'Explain who may decide this request: credential:<id>, spend:<id>, permission:<id> or authorization:<id>.' },
+        request: { type: 'string', description: 'Explain who may decide this request: credential:<id>, spend:<id>, permission:<id>, authorization:<id>, elicitation:<card id> (an app\'s question) or confirmation:<task id> (a task waiting on a person).' },
         verb: { type: 'string', enum: ['approve', 'deny', 'dismiss'] },
       },
     },
