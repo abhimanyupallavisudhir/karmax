@@ -224,7 +224,7 @@ import { ERROR_EVENT_TYPE, errorFingerprint, reportError, taskFailure } from '..
 import { isCapacityEscalation, isComputerChoiceEscalation, isDelegationWithdrawal, isProviderOutageEscalation } from '../domain/escalation.js';
 import { screenEnvironment, skippedEnvNotice, type SkippedEnv } from '../util/work-env.js';
 import { SESSION_RENEWED_TITLES, longRunningOn } from '../domain/long-running.js';
-import { NOTES_MARKER, addCost, addUsage, briefingFor, notesNoticeKey, notesPinFor, pinNotes, pinnedNotes, planLongRunningTurn, readMeter, recordMeter } from './long-running.js';
+import { NOTES_MARKER, addCost, addUsage, briefingFor, longRunningToldKey, notesNoticeKey, sessionModeNote, notesPinFor, pinNotes, pinnedNotes, planLongRunningTurn, readMeter, recordMeter } from './long-running.js';
 
 /** How often staging records its progress as a task event. */
 const STAGING_PROGRESS_EVERY_MS = 5_000;
@@ -4111,7 +4111,13 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       // Claude on an API key (the Messages loop) and Claude Code continue only
       // their own sessions: after a switch between them the agent starts a
       // fresh one with the whole conversation, as after a login change.
-      if (session && !fork && profile.provider === 'claude' && isMessagesSession(session) !== apiRail) {
+      // A Messages loop session this host no longer holds is as lost as a
+      // Claude Code transcript a login's home lacks: no session, so
+      // long-running mode briefs a fresh one ('lost') and any other task
+      // replays the conversation, rather than the adapter quietly replaying
+      // it while the meter believes the old session resumed.
+      if (session && !fork && profile.provider === 'claude' && (isMessagesSession(session) !== apiRail
+        || (apiRail && !messagesSessionExists(session)))) {
         session = undefined;
         messages = ownView;
         deliveredMessages = 0;
@@ -4201,10 +4207,15 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       // its session began: editing them never invalidates a running session's
       // prompt cache. The marker is filled in just before the provider call.
       const notesPin = longRunning ? await notesPinFor(store, deps.contentDir ?? paths().content, args.taskId, args.task.projectId).catch(() => undefined) : undefined;
+      const notesEmpty = !!notesPin && !(await notesPin.read().catch(() => undefined))?.body;
+      // A fork's first turn holds its source's whole conversation, whatever
+      // carried it (a native fork, a converted history, the replayed text), and
+      // is never renewed below: a briefing would keep only its last exchanges.
+      const inheritsConversation = !!spec?.resumeFrom && !args.session;
       const longRunningPlan = longRunning && !resumedActivityAttempt && !stoppedResumed && !fork && !forkNotice
         ? await planLongRunningTurn(store, { taskId: conversationTaskId, speaker, params: turnParams,
           messages, ...(session ? { session } : {}), ...(deliveredMessages !== undefined ? { deliveredMessages } : {}), now: turnStartedAt,
-          notesEmpty: !(await notesPin?.read().catch(() => undefined))?.body })
+          notesEmpty })
           .catch((error) => { console.warn(`[karmax] ${args.taskId}: long-running plan failed, resuming as before:`, error instanceof Error ? error.message : error); return undefined; })
         : undefined;
       let projectInstructions: string | undefined;
@@ -4441,6 +4452,17 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       if (args.role === 'do' && !resumedActivityAttempt && messages.length > (deliveredMessages ?? 0)) {
         const notes: string[] = [];
         if (longRunningPlan?.meter && !longRunningPlan.reason && !deps.adapters.get(profile.provider)?.ownContextMeter) notes.push(longRunningPlan.meter);
+        // Long-running, in a session that began without it (switched on since,
+        // or forked): how the mode works, once — a Codex thread keeps the
+        // instructions it started with — unless the agent switched it on in
+        // this session and read it in long_running's answer. With empty Notes,
+        // also to write them from what this session holds: nothing else keeps it.
+        if (longRunning && !longRunningPlan?.reason) {
+          const note = sessionModeNote({ session, notesEmpty, inheritsConversation, meter: previousMeter,
+            pinned: !!session && (await pinnedNotes(store, conversationTaskId, speaker, session)) !== undefined,
+            toldAt: Number(await store.kvGet(longRunningToldKey(args.taskId)).catch(() => undefined)) || 0 });
+          if (note) notes.push(note);
+        }
         const edited = longRunning && !longRunningPlan?.reason ? await store.kvGet(notesNoticeKey(args.taskId)).catch(() => undefined) : undefined;
         if (edited) { notes.push(`${edited} edited your Notes since you last read them (read_notes shows them).`); await store.kvDelete(notesNoticeKey(args.taskId)); }
         // A session compacted outside long-running mode: suggest it, once.
@@ -4834,6 +4856,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           deliveredMessages,
           fork,
           agent,
+          ...(longRunning ? { longRunning } : {}),
           systemPrompt: systemPrompt + diskPromptNotice + relayNote + skippedEnvNotice(skippedEnv) + (unreadyTools.length ? `\n\n${toolsUnavailableNotice(unreadyTools)}` : '') + (profile.mcpConnections?.some(id => id.startsWith('composio:')) ? '\nSelected app accounts (use list_connections and the connection tools; existing sharing permissions still apply): ' + profile.mcpConnections.filter(id => id.startsWith('composio:')).map(id => id.slice(9)).join(', ') : ''),
           role: args.role,
           maxTurns: profile.maxTurns,
@@ -5050,8 +5073,14 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         const withNotes = (prompt: string, text: string | undefined) => notesPin ? prompt.replace(NOTES_MARKER, text ?? notesPin.section(undefined)) : prompt;
         let pinnedText = notesPin ? await pinnedNotes(store, conversationTaskId, speaker, session) : undefined;
         if (longRunningPlan?.reason) {
+          // A retry of a turn whose fresh session never started (its first
+          // attempt failed after renewing) plans the renewal again: the old
+          // session's upkeep step and the conversation's marker happen once.
+          const renewalTurn = args.agentTurnId ?? legacyAgentTurnId;
+          const renewalKey = renewalTurn ? `session-renewal:${conversationTaskId}:${speaker}:${renewalTurn}` : undefined;
+          const renewedBefore = renewalKey ? !!(await store.kvGet(renewalKey).catch(() => undefined)) : false;
           // One short step for the old session to bring its Notes and the Status card up to date.
-          if (longRunningPlan.upkeep && session) {
+          if (longRunningPlan.upkeep && session && !renewedBefore) {
             const upkeep = await runRuntimeTurn({ version: KARMAX_RUNTIME_PROTOCOL, input: { ...turnInput,
               systemPrompt: withNotes(turnInput.systemPrompt, pinnedText ?? notesPin?.section(await notesPin.read())),
               messages: [{ id: `upkeep-${turnStartedAt}`, role: 'user', text: longRunningPlan.upkeep, ts: Date.now() }],
@@ -5072,16 +5101,19 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             ...(previousMeter?.contextTokens !== undefined ? { previousTokens: previousMeter.contextTokens } : {}) });
           pinnedText = notesPin?.section(await notesPin.read());
           // The conversation's marker where the new session began (one thread for people).
-          (await record(args.taskId, 'agent.activity', { id: 'session-renewed', kind: 'status', phase: 'completed',
-            title: SESSION_RENEWED_TITLES[longRunningPlan.reason],
-            detail: `Fresh session ${longRunningPlan.number}: it starts from the agent's Notes, the Status card, the last exchanges word for word and the new messages${
-              previousMeter?.contextTokens ? ` (the last session held about ${Math.round(previousMeter.contextTokens / 1000)}k tokens)` : ''}.`,
-            role: args.role, ...(sharedConversation ? { participant: speaker } : {}), attempt: activityAttempt, workflowRunId,
-            ...((args.agentTurnId ?? legacyAgentTurnId) ? { turnId: args.agentTurnId ?? legacyAgentTurnId } : {}) }));
-          (await record(args.taskId, 'session.renewed', { role: args.role, ...(sharedConversation ? { participant: speaker } : {}),
-            reason: longRunningPlan.reason, number: longRunningPlan.number, upkeep: !!longRunningPlan.upkeep,
-            ...(previousMeter?.contextTokens !== undefined ? { previousTokens: previousMeter.contextTokens } : {}),
-            briefingChars: turnInput.briefing.length, ...((args.agentTurnId ?? legacyAgentTurnId) ? { turnId: args.agentTurnId ?? legacyAgentTurnId } : {}) }));
+          if (!renewedBefore) {
+            if (renewalKey) await store.kvSet(renewalKey, String(turnStartedAt)).catch(() => undefined);
+            (await record(args.taskId, 'agent.activity', { id: 'session-renewed', kind: 'status', phase: 'completed',
+              title: SESSION_RENEWED_TITLES[longRunningPlan.reason],
+              detail: `Fresh session ${longRunningPlan.number}: it starts from the agent's Notes, the Status card, the last exchanges word for word and the new messages${
+                previousMeter?.contextTokens ? ` (the last session held about ${Math.round(previousMeter.contextTokens / 1000)}k tokens)` : ''}.`,
+              role: args.role, ...(sharedConversation ? { participant: speaker } : {}), attempt: activityAttempt, workflowRunId,
+              ...((args.agentTurnId ?? legacyAgentTurnId) ? { turnId: args.agentTurnId ?? legacyAgentTurnId } : {}) }));
+            (await record(args.taskId, 'session.renewed', { role: args.role, ...(sharedConversation ? { participant: speaker } : {}),
+              reason: longRunningPlan.reason, number: longRunningPlan.number, upkeep: !!longRunningPlan.upkeep,
+              ...(previousMeter?.contextTokens !== undefined ? { previousTokens: previousMeter.contextTokens } : {}),
+              briefingChars: turnInput.briefing.length, ...((args.agentTurnId ?? legacyAgentTurnId) ? { turnId: args.agentTurnId ?? legacyAgentTurnId } : {}) }));
+          }
         }
         if (notesPin) {
           pinnedText ??= notesPin.section(await notesPin.read());

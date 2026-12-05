@@ -141,6 +141,12 @@ export interface TurnInput {
    *  sent first, then only the messages after `deliveredMessages` — the old
    *  session held the rest. Set only with no `session`. */
   briefing?: string;
+  /** The task is in long-running mode: its sessions are replaced at a turn
+   *  boundary by the mode's own rules (src/activities/long-running.ts), so an
+   *  adapter that keeps its own conversation keeps it for as long as the
+   *  mode's rules allow (the Messages loop: 1-hour prompt cache, no size
+   *  renewal of its own; wiki features/long-running § Claude on an API key). */
+  longRunning?: boolean;
   /** Fork `session` into a NEW session instead of continuing it (SPEC §10.5): the
    *  source is left untouched. Claude → `--fork-session`; Codex → resume a copied rollout. */
   fork?: boolean;

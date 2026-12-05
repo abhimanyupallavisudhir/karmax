@@ -1,0 +1,49 @@
+{
+  "harness": "claude",
+  "model": "claude-sonnet-5-5",
+  "date": "2026-12-04T23:51:08.453Z",
+  "switchReply": "Orchard is a small, open-source command-line tool built to stay out of your way while it grows with your workflow. Today we're releasing it so you can try it, break it, and help shape what comes next.",
+  "notesAfterSwitch": "",
+  "notesWritesOnSwitchTurn": 0,
+  "tools": [
+    "completed mcp__karmax_control__pause: [\n  {\n    \"type\": \"text\",\n    \"text\": \"Asking whoever answers this task's questions (for a sub-task, its parent task, not a person: to ask a person, name them in audience). End your turn now; you will be resumed with their answer. Your reply is everything you wrote since your last other tool call, b",
+    "completed mcp__karmax_control__pause: [\n  {\n    \"type\": \"text\",\n    \"text\": \"Asking whoever answers this task's questions (for a sub-task, its parent task, not a person: to ask a person, name them in audience). End your turn now; you will be resumed with their answer. Your reply is everything you wrote since your last other tool call, b",
+    "completed mcp__karmax_control__pause: [\n  {\n    \"type\": \"text\",\n    \"text\": \"Asking whoever answers this task's questions (for a sub-task, its parent task, not a person: to ask a person, name them in audience). End your turn now; you will be resumed with their answer. Your reply is everything you wrote since your last other tool call, b",
+    "completed mcp__karmax_control__pause: [\n  {\n    \"type\": \"text\",\n    \"text\": \"Asking whoever answers this task's questions (for a sub-task, its parent task, not a person: to ask a person, name them in audience). End your turn now; you will be resumed with their answer. Your reply is everything you wrote since your last other tool call, b",
+    "completed mcp__karmax_control__pause: [\n  {\n    \"type\": \"text\",\n    \"text\": \"Asking whoever answers this task's questions (for a sub-task, its parent task, not a person: to ask a person, name them in audience). End your turn now; you will be resumed with their answer. Your reply is everything you wrote since your last other tool call, b",
+    "completed mcp__karmax_control__pause: [\n  {\n    \"type\": \"text\",\n    \"text\": \"Asking whoever answers this task's questions (for a sub-task, its parent task, not a person: to ask a person, name them in audience). End your turn now; you will be resumed with their answer. Your reply is everything you wrote since your last other tool call, b"
+  ],
+  "statusAfterSwitch": "",
+  "handed": [
+    {
+      "briefing": false,
+      "last": "You help Ann plan the launch of Orchard, a small open-source command-line tool. No code or files are needed. Keep every reply to one or two sentences, never restate a rule unless asked about it, and end every turn by calling the pause tool with needs_input: true and your reply as its message."
+    },
+    {
+      "session": "af6516e7-07a0-4440-a65b-d2577292b455",
+      "briefing": false,
+      "last": "Ann: A standing rule for this whole project: every post must be reviewed by Bo Lindqvist before it is published, and nothing ever goes out on a Friday."
+    },
+    {
+      "session": "af6516e7-07a0-4440-a65b-d2577292b455",
+      "briefing": false,
+      "last": "Ann: What is a good one-line tagline for Orchard?"
+    },
+    {
+      "session": "af6516e7-07a0-4440-a65b-d2577292b455",
+      "briefing": false,
+      "last": "Ann: Suggest a title for the launch blog post."
+    },
+    {
+      "session": "af6516e7-07a0-4440-a65b-d2577292b455",
+      "briefing": false,
+      "last": "Ann: Which three places should we announce it?"
+    },
+    {
+      "session": "af6516e7-07a0-4440-a65b-d2577292b455",
+      "briefing": false,
+      "last": "Ann: Draft a two-sentence intro for the post.\n\n(Context: this session holds about 57k tokens (a fresh session starts past 120k); this task has used about $0.10 of model tokens so far.)"
+    }
+  ],
+  "code": "master before #1256 (control)"
+}
