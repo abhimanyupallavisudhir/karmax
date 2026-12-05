@@ -28,7 +28,7 @@ import { intendedDisagreement } from './authz/shadow.js';
 import { ORGANIZATION_OWNER_CAPABILITY, PROJECT_OWNER_CAPABILITY, ownerAuthority } from './owner-authority.js';
 import { AppGrants, sessionCapabilities } from '../auth/app-grants.js';
 import { WORKFLOW_TYPE, SIG, pinnedType, TASK_WORKFLOW_TASK_TIMEOUT } from '../workflows/names.js';
-import { isDelegationStop } from '../domain/escalation.js';
+import { isDelegationStop, isOutOfDiskEscalation } from '../domain/escalation.js';
 import { restoreLapsedDelegations } from './delegation-restore.js';
 import { bundledStart, StartResolution } from './resolve-start.js';
 import { MANIFESTS, RETIRED_WORKFLOWS, RETIRED_WORKFLOW_HINT, WorkflowManifest, eventCatalog } from '../contrib/manifests.js';
@@ -140,6 +140,7 @@ import type { RunnerPoolService } from '../world/runners.js';
 import { sizedTaskConfig } from '../world/auto-size.js';
 import { autoReason } from '../domain/auto-size.js';
 import { machineWaits, withMachineWait, type MachineWait } from '../world/machine-wait.js';
+import { restoringWait, withRestoringWait } from '../world/restoring.js';
 import { VaultItems, type CredentialAccessRequest, type VaultItem, type VaultItemPolicy, type VaultTaskPolicyOverrides } from '../autonomy/vault-items.js';
 import { accountSharing, CONNECTION_PREFIX, connectionRequestsVia, passOnConnectionRequest, withdrawConnectionRequest } from '../integrations/connection-requests.js';
 import type { ServiceConnection } from '../integrations/service-connections.js';
@@ -6118,7 +6119,27 @@ export class KarmaxApi {
     waits?: Map<string, MachineWait>): Promise<V> {
     const machine = (waits ?? await machineWaits(this.deps.store).catch(() => undefined))?.get(taskId);
     const shown = withMachineWait(view, machine);
-    return shown !== view ? shown : this.withLiveAccountWait(taskId, view);
+    if (shown !== view) return shown;
+    // Its world comes back from its checkpoint (src/world/restoring.ts): the
+    // task's own page says so; a list row's "working" already does.
+    if (!waits) {
+      const restoring = withRestoringWait(view, await restoringWait(this.deps.store, taskId).catch(() => undefined));
+      if (restoring !== view) return restoring;
+    }
+    return this.withLiveAccountWait(taskId, view);
+  }
+
+  /**
+   * Say `text` in the conversation of a task stopped Out of disk, which the
+   * message resumes: tavya grew its disk, or is moving it to a bigger one
+   * (WorldLifecycleManager.resumeOutOfDisk). False for any other task, which
+   * is not woken for it.
+   */
+  async resumeOutOfDisk(taskId: string, text: string): Promise<boolean> {
+    const view = (await this.deps.store.taskMetadataAsync(taskId))?.lastView;
+    if (!view || view.status !== 'blocked' || !(view.outOfDisk || isOutOfDiskEscalation(view.error))) return false;
+    await this.deliverWorkflowMessage(taskId, text);
+    return true;
   }
 
   async withLiveAccountWait<V extends Pick<TaskView, 'waitingFor'>>(taskId: string, view: V): Promise<V> {
@@ -11643,8 +11664,10 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     const change = await this.computerChange(taskId);
     // Another provider: the world moves at its next park instead.
     if (change?.provider) return { inPlace: false };
-    if ((await this.deps.store.worldState(taskId)) !== 'ready' || !change?.to.diskGb || change.to.diskGb <= (change.from.diskGb ?? 0))
-      return { inPlace: true };
+    // A parked one too, as Bigger disk does: a Retry right after Save then
+    // wakes it on the bigger disk, not the full one (pramana#231).
+    if (!['ready', 'parked'].includes((await this.deps.store.worldState(taskId)) ?? '') || !change?.to.diskGb
+      || change.to.diskGb <= (change.from.diskGb ?? 0)) return { inPlace: true };
     return { inPlace: true, grown: await this.deps.worlds!.withOperation(taskId, async () => {
       const result = await provider.resize!(world as import('../world/types.js').WorldHandle, { ...change.from, diskGb: change.to.diskGb });
       (await this.deps.store.updateWorldMeta(world, { computer: { ...change.from, diskGb: change.to.diskGb }, machine: result.machine }));

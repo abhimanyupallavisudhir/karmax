@@ -709,6 +709,9 @@ async function main() {
   };
   // A parked world moved because it could not wake: its task tries again at once.
   worldLifecycle.retry = retryWaitingForMachine;
+  // A task stopped Out of disk whose disk the sweep grew, or which it is moving
+  // to a bigger computer, hears so, and goes on (src/world/disk-settle.ts).
+  worldLifecycle.resumeOutOfDisk = (taskId, text) => api.resumeOutOfDisk(taskId, text);
   // The compute queue: tell the first task waiting for a machine that now
   // fits to try again at once (src/world/compute-waker.ts).
   const { wakeComputeQueue, WAKE_EVERY_MS } = await import('./world/compute-waker.js');

@@ -7,9 +7,12 @@ import type { Store } from '../store/db.js';
 import type { Project, RunnerPool, WorldHandleRef } from '../domain/types.js';
 import type { ProviderSandboxRef, WorldHandle } from './types.js';
 import { ANY_PROVIDER, LOCAL_WORLD_KINDS, describeMachine, isAnyProvider, machineShape, sameMachine, type MachineShape } from '../domain/computer.js';
-import { assertComputerFits, type AccountPool, type ComputerLimits } from '../domain/computer-limits.js';
+import { assertComputerFits, providerLabel, type AccountPool, type ComputerLimits } from '../domain/computer-limits.js';
 import { accountRoom } from './account-room.js';
 import { ProviderCapacityFull } from '../agent/limits.js';
+import { settleDiskSetting, settledDiskLine, type SettledDisk } from './disk-settle.js';
+import { BRAND } from '../domain/brand.js';
+import { isOutOfDiskEscalation } from '../domain/escalation.js';
 import type { WorldRegistry } from './registry.js';
 import type { WorldCheckpointService } from './checkpoint.js';
 import type { ObjectStore } from '../store/objects.js';
@@ -49,6 +52,8 @@ export interface ManagedComputeAccounts {
 // pools ignore these totals and derive active worlds from plan concurrency.
 const DEFAULT_CAPACITY = { activeWorlds: 20, cpu: 40, memoryMb: 81_920, gpu: 0 };
 const STALE_PARKED_LEASE_MS = 2 * 60_000;
+/** The disk size a world's own account refused (WorldLifecycleManager.noteRefused). */
+const refusedKey = (worldId: string) => `disk-refused:${worldId}`;
 /** Providers whose own control plane reports billable time (`listUsageEvents`):
  * a runner lease there only reserves capacity, and billing it too would charge twice. */
 export const PROVIDER_METERED = new Set(['e2b', 'fly', 'hetzner', 'aws', 'gcp', 'agent37']);
@@ -316,6 +321,11 @@ export class WorldLifecycleManager {
    * false when it is not waiting for one. Set where the workflow client is. */
   retry?: (taskId: string) => Promise<boolean>;
 
+  /** Say this in the conversation of a task that stopped Out of disk, which
+   * the message resumes (its disk was grown or it is moving to a bigger one);
+   * false when it is not stopped so. Set where the workflow client is. */
+  resumeOutOfDisk?: (taskId: string, text: string) => Promise<boolean>;
+
   start(): void {
     if (this.timer) return;
     // Recover capacity during boot, before new setup activities spend another
@@ -546,7 +556,7 @@ export class WorldLifecycleManager {
       // it (checkpoint.ts restore). Worlds made before sizes were recorded are
       // left alone until their task's Computer is edited (api.ts updateParams).
       const recorded = candidate.handle.meta?.computer as MachineShape | undefined;
-      const resize = recorded && config && !sameMachine(recorded, machineShape(config))
+      let resize = recorded && config && !sameMachine(recorded, machineShape(config))
         ? { from: recorded, to: machineShape(config) } : undefined;
       // A task whose own Computer names another provider moves there the same
       // way: hibernate now, and the wake restores the checkpoint on that provider
@@ -556,40 +566,131 @@ export class WorldLifecycleManager {
       let move = target && target !== candidate.handle.kind ? { from: candidate.handle.kind, to: target } : undefined;
       // "Any" leaves a world where it is until its new size is more than that
       // account allows; then the wake routes it to one that fits (compute-router.ts).
-      if (!move && !target && resize && project && isAnyProvider(config?.worldProvider)
-        && !fits(resize.to, await worldAccountLimits(this.store, candidate.handle, project.organizationId ?? 'org_personal')))
-        move = { from: candidate.handle.kind, to: ANY_PROVIDER };
+      // A disk bigger than the account allows that the task does not need comes
+      // down to its measured need first (disk-settle.ts), and may then stay.
+      let settledLine = '';
+      if (!move && !target && resize && project && isAnyProvider(config?.worldProvider)) {
+        const limits = await worldAccountLimits(this.store, candidate.handle, project.organizationId ?? 'org_personal');
+        if (!fits(resize.to, limits) && resize.to.diskGb && limits.diskGb && resize.to.diskGb > limits.diskGb) {
+          const refused = `${providerLabel(candidate.handle.kind)} gives at most ${limits.diskGb} GB here`;
+          const settled = await settleDiskSetting(this.store, candidate.handle.id, refused,
+            Number((candidate.handle.meta?.machine as MachineShape | undefined)?.diskGb ?? resize.from.diskGb ?? 0));
+          if (settled) {
+            await this.checkpoints.addNotice?.(candidate.handle.id, `${settledDiskLine(settled, refused)}.`);
+            settledLine = `${settledDiskLine(settled, refused)}. `;
+            resize = { ...resize, to: { ...resize.to, diskGb: settled.toGb } };
+          }
+        }
+        if (!fits(resize.to, limits)) move = { from: candidate.handle.kind, to: ANY_PROVIDER };
+      }
       if (!project || (!resize && !move && candidate.updatedAt > now - after)) continue;
       // A VM world keeps its disk across any size: grow it in place, never
       // hibernate it for a new size (which would drop its ignored files).
       const provider = this.worlds.get(candidate.handle.kind);
       if (resize && !move && provider.resize) {
-        const grown = await this.worlds.withOperation(candidate.handle.id, async () => {
-          const current = await this.store.worldStateSnapshot(candidate.handle.id);
-          if (current?.state !== 'parked' || current.generation !== (candidate.handle.generation ?? 1)) return true;
-          let result: Awaited<ReturnType<NonNullable<typeof provider.resize>>>;
-          try { result = await provider.resize!(candidate.handle as WorldHandle, resize.to); }
-          catch (error) {
-            // Its account has no room for the bigger disk (a Hetzner project's
-            // volume space, pramana#231): on "Any" the world moves to an account
-            // that has, rather than waiting here for room that may never come.
-            if (!target && isAnyProvider(config?.worldProvider) && error instanceof ProviderCapacityFull) return false;
-            throw error;
-          }
-          await this.store.updateWorldMeta(candidate.handle, { computer: resize.to, machine: result.machine });
-          await this.recordLifecycle(candidate.handle, 'world.resized', { from: resize.from, to: resize.to, inPlace: true });
-          await this.checkpoints.addNotice?.(candidate.handle.id, inPlaceResizeNotice(resize.to));
-          return true;
-        });
-        if (grown) continue;
+        // A size its own account refused, on a provider the task named: said
+        // once (resize-refused), never tried again until the setting changes.
+        if (await this.refusedBefore(candidate.handle, resize.to)) continue;
+        const outcome = await this.growInPlace(candidate.handle, provider, resize);
+        if (outcome.grown) {
+          if (outcome.said) await this.resumeOutOfDisk?.(candidate.handle.id, `[${BRAND} bigger disk] ${settledLine}${outcome.said}: every file is where `
+            + 'it was, so the task carries on.').catch(() => false);
+          continue;
+        }
+        // Its account has no room for the bigger disk (a Hetzner project's
+        // volume space, pramana#231): on "Any" the world moves to an account
+        // that has, rather than waiting here for room that may never come.
+        if (target || !isAnyProvider(config?.worldProvider)) {
+          await this.noteRefused(candidate.handle, resize.to, outcome.refused);
+          continue;
+        }
         move = { from: candidate.handle.kind, to: ANY_PROVIDER };
+        if (outcome.settled) {
+          resize = { ...resize, to: { ...resize.to, diskGb: outcome.settled.toGb } };
+          settledLine = `${settledDiskLine(outcome.settled, outcome.refused)}. `;
+        }
       }
-      if (await this.hibernate(candidate, { resize, move, onFailure: hibernateFailed })) hibernated++;
+      if (await this.hibernate(candidate, { resize, move, onFailure: hibernateFailed })) {
+        hibernated++;
+        // A task stopped Out of disk goes on as soon as it can: its next turn restores the world on the bigger computer.
+        if (move && resize?.to.diskGb) await this.resumeOutOfDisk?.(candidate.handle.id, `[${BRAND} bigger disk] ${settledLine}`
+          + `Moving to a computer with a ${resize.to.diskGb} GB disk, which ${providerLabel(candidate.handle.kind)} could not give here: tracked files `
+          + 'and uncommitted changes come along; Git-ignored files (dependencies, build output) and running processes do not.').catch(() => false);
+      }
       } catch (error) {
         await hibernateFailed(error);
       }
     }
     return hibernated;
+  }
+
+  /**
+   * Grow a parked VM world's disk to `resize.to` where it is. Refused by its
+   * account for room, the task's disk setting comes down to what it
+   * measurably needs (disk-settle.ts), which is grown instead (or kept, when
+   * the disk already holds it). `said`: what people should hear of it.
+   */
+  private async growInPlace(handle: WorldHandleRef, provider: { resize?: NonNullable<import('./types.js').WorldProvider['resize']> },
+    resize: { from: MachineShape; to: MachineShape }): Promise<
+    { grown: true; said?: string } | { grown: false; refused: string; settled?: SettledDisk }> {
+    return this.worlds.withOperation(handle.id, async () => {
+      const current = await this.store.worldStateSnapshot(handle.id);
+      if (current?.state !== 'parked' || current.generation !== (handle.generation ?? 1)) return { grown: true as const };
+      const grow = async (to: MachineShape) => {
+        const result = await provider.resize!(handle as WorldHandle, to);
+        await this.store.updateWorldMeta(handle, { computer: to, machine: result.machine });
+        await this.recordLifecycle(handle, 'world.resized', { from: resize.from, to, inPlace: true });
+        await this.checkpoints.addNotice?.(handle.id, inPlaceResizeNotice(to));
+        return result.machine.diskGb ?? to.diskGb;
+      };
+      const view = (await this.store.taskMetadata(handle.id))?.lastView;
+      const outOfDisk = view?.status === 'blocked' && !!(view.outOfDisk || isOutOfDiskEscalation(view.error));
+      let refused: string;
+      try {
+        const diskGb = await grow(resize.to);
+        return { grown: true as const, ...(outOfDisk && diskGb ? { said: `The disk is now ${diskGb} GB, grown in place` } : {}) };
+      } catch (error) {
+        if (!(error instanceof ProviderCapacityFull)) throw error;
+        refused = error.message;
+      }
+      const have = Number((handle.meta?.machine as MachineShape | undefined)?.diskGb ?? resize.from.diskGb ?? 0);
+      const settled = resize.to.diskGb ? await settleDiskSetting(this.store, handle.id, refused, have) : undefined;
+      if (!settled) return { grown: false as const, refused };
+      await this.checkpoints.addNotice?.(handle.id, `${settledDiskLine(settled, refused)}.`);
+      const to = { ...resize.to, diskGb: settled.toGb };
+      const said = settledDiskLine(settled, refused);
+      if (settled.toGb <= have) {
+        // The disk it has already holds what it needs.
+        await this.store.updateWorldMeta(handle, { computer: to });
+        return { grown: true as const, ...(outOfDisk ? { said } : {}) };
+      }
+      try {
+        await grow(to);
+        return { grown: true as const, ...(outOfDisk ? { said: `${said}; grown in place` } : {}) };
+      } catch (error) {
+        if (!(error instanceof ProviderCapacityFull)) throw error;
+        return { grown: false as const, refused: error.message, settled };
+      }
+    });
+  }
+
+  /** Whether the disk the world is asked for now was refused by its account before. */
+  private async refusedBefore(handle: WorldHandleRef, to: MachineShape): Promise<boolean> {
+    try {
+      const refused = JSON.parse((await this.store.kvGet(refusedKey(handle.id))) ?? 'null') as { generation: number; diskGb?: number } | null;
+      return !!refused && refused.generation === (handle.generation ?? 1) && refused.diskGb === to.diskGb;
+    } catch { return false; }
+  }
+
+  /** Its own account refused the disk (a provider the task named): said once,
+   * to the task's events and its agent, and not asked again until the task's
+   * disk setting or its world changes. */
+  private async noteRefused(handle: WorldHandleRef, to: MachineShape, refused: string): Promise<void> {
+    await this.store.kvSet(refusedKey(handle.id), JSON.stringify({ generation: handle.generation ?? 1, diskGb: to.diskGb, at: Date.now() }));
+    await this.recordLifecycle(handle, 'world.resize-refused', { to, error: refused.slice(0, 500) });
+    const have = (handle.meta?.machine as MachineShape | undefined)?.diskGb;
+    await this.checkpoints.addNotice?.(handle.id, `This task's disk could not grow to ${to.diskGb} GB: ${refused.replace(/\.$/, '')}. `
+      + `It keeps its ${have ? `${have} GB ` : ''}disk; a smaller Disk in Parameters, or another Computer, would apply.`);
   }
 
   /**

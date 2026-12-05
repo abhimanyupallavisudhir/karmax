@@ -168,6 +168,40 @@ describe('moving a running task to another provider', () => {
     expect(await pinned.store.eventsOfType(pinned.task.id, 'world.routed')).toEqual([]);
   });
 
+  // pramana#231: restored at the 1024 GB Bigger disk had set, no computer
+  // took it, and each Retry waited for a machine that would never come. The
+  // disk comes down to what the task measurably needs, once, and the restore
+  // goes ahead; people see the restore, not "Starting agent".
+  it('restores at the measured need when no computer gives the disk the task asks for', async () => {
+    const f = await anyFixture({ diskGb: 1024, cpu: 8 }, 'any', 206_841_074_498);
+    await f.store.kvSet(`disk-full:${f.task.id}`, String(Date.now()));
+    await f.store.kvSet(`world-usage:${f.task.id}`, JSON.stringify({ at: Date.now(), disk: { usedMb: 206_510, totalMb: 217_637 } }));
+    const restoring: unknown[] = [];
+    (f.service as any).restore = async (_id: string, kind: string) => {
+      const asked = Number(((await f.store.getTask(f.task.id))!.params.computer as { diskGb?: number }).diskGb);
+      restoring.push(await f.store.kvGet(`world-restoring:${f.task.id}`));
+      f.restored.push({ kind, routed: String(asked) });
+      if (asked > 600) throw new ProviderCapacityFull(`${kind} refused a ${asked} GB disk: the volume limit is full`);
+      return { ...f.handle, kind, provider: kind, generation: 2 };
+    };
+    const result = await f.service.restoreWhereTaskRuns('checkpoint-1', f.handle);
+    expect(result.kind).toBe('aws');
+    expect(f.restored).toEqual([{ kind: 'aws', routed: '1024' }, { kind: 'aws', routed: '240' }]);
+    expect((await f.store.getTask(f.task.id))!.params.computer).toEqual({ diskGb: 240, cpu: 8 });
+    expect(f.notices[0]).toMatch(/^Disk set to 240 GB, what this task needs \(~240 GB\): 1024 GB was not available \(Every computer this task can use is full \(AWS/);
+    // Marked while it ran, cleared after, and pages told both times.
+    expect(restoring.every((marker) => typeof marker === 'string' && JSON.parse(marker as string).dataBytes === 206_841_074_498)).toBe(true);
+    expect(await f.store.kvGet(`world-restoring:${f.task.id}`)).toBeFalsy();
+    expect((await f.store.eventsSince(f.task.id, 0)).map((event: any) => event.type).filter((type: string) => /restor|settled/.test(type)))
+      .toEqual(['world.restoring', 'world.disk-settled', 'world.restore-ended']);
+
+    // A size a person chose on a disk that never filled stays theirs: the refusal is what they see.
+    const chosen = await anyFixture({ diskGb: 1024 }, 'any', 206_841_074_498);
+    (chosen.service as any).restore = async (_id: string, kind: string) => { throw new ProviderCapacityFull(`${kind}: the volume limit is full`); };
+    await expect(chosen.service.restoreWhereTaskRuns('checkpoint-1', chosen.handle)).rejects.toThrow(/Every computer this task can use is full/);
+    expect((await chosen.store.getTask(chosen.task.id))!.params.computer).toEqual({ diskGb: 1024 });
+  });
+
   it('brings an "Any" world back where it ran when that still fits and has room', async () => {
     const { store, task, service, handle, restored, notices } = await anyFixture();
     (service as any).restore = async (_id: string, kind: string, options: any) => {

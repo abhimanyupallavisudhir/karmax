@@ -2138,6 +2138,9 @@ export interface TaskView {
     /** A wait for a machine (`retry`, summary "Waiting for a machine"): the
      * tasks admitted before it in its queue (src/world/machine-wait.ts). */
     ahead?: number;
+    /** `agentSlot`, summary "Restoring its computer": when the restore of its
+     * world from its checkpoint started (src/world/restoring.ts). */
+    since?: number;
     /** `human`: how loudly the ask was raised; omitted means the inbox kind's default. */
     urgency?: Urgency;
     /** `human`: why people are asked. `input` (default) is an agent's question;
