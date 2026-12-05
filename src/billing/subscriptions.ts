@@ -950,8 +950,12 @@ export class SubscriptionBillingService {
    * never removes seats: one someone left stays the owner's to remove (or
    * give to the next person), so a seat bought ahead of an invitation is not
    * taken back by the next sweep. */
-  async syncSeats(organizationId: string): Promise<void> {
+  async syncSeats(organizationId: string, manual = false, now = Date.now()): Promise<void> {
     if (!this.hosted) return;
+    // A seat is charged at once, so a declined card would be asked again on
+    // every sweep: after a decline the sweep waits a day; Bill seats asks now.
+    const declinedKey = `seat-sync-declined:${organizationId}`;
+    if (!manual && Number(await this.store.kvGet(declinedKey)) > now) return;
     const account = (await this.account(organizationId));
     if (!account?.subscriptionId || account.plan !== 'team' || !['active', 'trialing', 'past_due'].includes(account.status)) return;
     const members = (await this.store.listOrganizationMemberships(organizationId)).length;
@@ -960,10 +964,16 @@ export class SubscriptionBillingService {
     const seats = HOSTED_PLANS.team.includedActiveUsers + Math.max(billedExtraSeats(account), members - state.included);
     if (seats === account.seats) return;
     const provider = await this.requireHosted(account.provider);
-    const key = `seat-sync:${organizationId}:${seats}:${account.lastEventAt}`;
-    await this.idempotent(organizationId, `seats:${seats}`, key, () => provider.updateSeats({ subscriptionId: account.subscriptionId!,
-      seatItemId: account.items.teamSeat, seats,
-      idempotencyKey: key }), provider, { kind: 'seats', subscriptionId: account.subscriptionId, plan: 'team', seats });
+    const key = `seat-sync:${organizationId}:${seats}:${account.lastEventAt}${manual ? `:${now}` : ''}`;
+    try {
+      await this.idempotent(organizationId, `seats:${seats}`, key, () => provider.updateSeats({ subscriptionId: account.subscriptionId!,
+        seatItemId: account.items.teamSeat, seats,
+        idempotencyKey: key }), provider, { kind: 'seats', subscriptionId: account.subscriptionId, plan: 'team', seats });
+      (await this.store.kvDelete(declinedKey));
+    } catch (error) {
+      if (error instanceof BillingRequestRejected) (await this.store.kvSet(declinedKey, String(now + 24 * 60 * 60_000)));
+      throw error;
+    }
   }
 
   /** Read-only provider recovery: never repeat an uncertain financial write.

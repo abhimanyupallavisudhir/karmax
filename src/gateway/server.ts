@@ -4273,7 +4273,7 @@ export class Gateway {
                 ...identityAuditDetail(callerIdentity) });
             return this.json(res, purchase.state === 'failed' ? 402 : 200, purchase);
           }
-          await billing.syncSeats(organizationId);
+          await billing.syncSeats(organizationId, true);
           return this.json(res, 202, { syncing: true });
         } catch (error) {
           return this.json(res, 400, { error: error instanceof Error ? error.message : String(error) });
