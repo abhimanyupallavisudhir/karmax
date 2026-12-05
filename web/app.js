@@ -35376,7 +35376,7 @@ function pastDueStops(state) {
   if (state.monthlyComputePacks) parts.push(plural(state.monthlyComputePacks, 'monthly $10 pack'));
   if (!parts.length) return 'What this subscription pays for stops';
   const list = parts.length === 1 ? parts[0] : `${parts.slice(0, -1).join(', ')} and ${parts.at(-1)}`;
-  return `${list[0].toUpperCase()}${list.slice(1)} stop${parts.length === 1 && !/s$/.test(parts[0]) ? 's' : ''}`;
+  return `${list[0].toUpperCase()}${list.slice(1)} stop${parts.length === 1 && !parts[0].endsWith('s') ? 's' : ''}`;
 }
 // DB-2: the next bill, its lines and tax (GET …/subscription/next-bill).
 function planNextBillRow(bill) {
@@ -35516,7 +35516,7 @@ function openCreditDialog(state, post, reload) {
       $o('.credit-total').textContent = now ? `Total today ${planCents(now.totalCents)} (${planCents(now.subtotalCents)} + ${planCents(now.taxCents)} tax)` : `${subtotal} + tax`;
       go.textContent = now ? `Buy for ${planCents(now.totalCents)}` : 'Buy';
       go.disabled = false;
-    } catch (error) { if (mine === seq) { $o('.credit-total').textContent = `${subtotal} + tax`; go.textContent = 'Buy'; go.disabled = false; } }
+    } catch { if (mine === seq) { $o('.credit-total').textContent = `${subtotal} + tax`; go.textContent = 'Buy'; go.disabled = false; } }
   };
   overlay.addEventListener('click', (event) => { if (event.target === overlay) close(); });
   $o('.credit-close').addEventListener('click', close);
@@ -35832,7 +35832,7 @@ async function hydratePlanAndBilling(organizationId, box = $('#org-plan')) {
   // DB-2: the next bill, read from Paddle (cached there) after the card shows.
   const nextBillSlot = box.querySelector('[data-next-bill]');
   if (nextBillSlot) api(`${base}/subscription/next-bill`).then((result) => {
-    S.planNextBill = { ...(S.planNextBill || {}), [organizationId]: result.nextBill };
+    S.planNextBill = { ...S.planNextBill, [organizationId]: result.nextBill };
     if (nextBillSlot.isConnected) { nextBillSlot.innerHTML = planNextBillRow(result.nextBill); wirePlanInfo(nextBillSlot); }
   }).catch(() => undefined);
   box.querySelectorAll('.billing-buy').forEach((button) => button.addEventListener('click', () => {

@@ -907,7 +907,7 @@ export class SubscriptionBillingService {
     currentPeriodEnd?: number; status: SubscriptionStatus; provider: string }>> {
     if (!this.hosted) return [];
     const rows = (await this.store.db.prepare(`SELECT * FROM subscription_billing_accounts
-      WHERE computePacks > 0 AND subscriptionId IS NOT NULL AND status IN ('active','trialing','past_due')`).all()) as any[];
+      WHERE computePacks > 0 AND subscriptionId IS NOT NULL AND status IN ('active','trialing','past_due')`).all()) as Array<Record<string, unknown>>;
     return rows.map((row) => rowAccount(row)!).map((account) => ({ organizationId: account.organizationId, subscriptionId: account.subscriptionId!,
       computePacks: account.computePacks, ...(account.currentPeriodEnd ? { currentPeriodEnd: account.currentPeriodEnd } : {}),
       status: account.status, provider: account.provider }));
@@ -917,7 +917,7 @@ export class SubscriptionBillingService {
   async billingStates(now = Date.now()): Promise<Array<{ organizationId: string; status: SubscriptionStatus; pastDueAt?: number;
     graceEndsAt?: number }>> {
     if (!this.hosted) return [];
-    const rows = (await this.store.db.prepare('SELECT * FROM subscription_billing_accounts').all()) as any[];
+    const rows = (await this.store.db.prepare('SELECT * FROM subscription_billing_accounts').all()) as Array<Record<string, unknown>>;
     return rows.map((row) => rowAccount(row)!).map((account) => ({ organizationId: account.organizationId, status: account.status,
       ...(account.pastDueAt ? { pastDueAt: account.pastDueAt, graceEndsAt: account.pastDueAt + this.pastDueGraceMs } : {}) }))
       .filter((state) => state.status !== 'past_due' || (state.graceEndsAt ?? 0) > now - 30 * 24 * 60 * 60_000);

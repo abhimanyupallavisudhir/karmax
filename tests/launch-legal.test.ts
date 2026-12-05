@@ -188,12 +188,12 @@ describe('paid-launch policies', () => {
     expect(billing).toContain('Work starts only if at least 5 minutes of its computer fit.');
     expect(billing).toContain('its turn is stopped and its computer paused with its files kept');
     expect(billing).toContain('Auto top-up is off unless an organization owner turns it on in Plan & billing');
-    expect(billing).toContain('$10 of managed compute for $10, a one-time charge made at once to the payment method saved for the subscription');
+    expect(billing).toContain('tavya buys a $10 pack as above, charged at once to the payment method saved for the subscription');
     expect(billing).toContain('never more in a calendar month than the monthly limit the owner set');
-    expect(billing).toContain('carries over from month to month until used');
+    expect(billing).toContain('lasts until used or 12 months after its payment, whichever comes first');
     expect(billing).toContain('If it is still used up 3 days later');
     expect(billing).toContain('files Git ignores (such as installed dependencies, build output and caches) and running processes are deleted and not restored');
-    expect(JSON.stringify(policyDocument('billing'))).toContain('compute top-ups are charged when bought');
+    expect(JSON.stringify(policyDocument('billing'))).toContain('compute packs are charged when bought');
     // A changed disclosure is a new version: acceptance evidence names the text a person saw.
     expect(policyDocument('billing')!.version).toBe(POLICY_VERSION);
     expect(policyDocument('billing')!.effectiveDate).toBe(POLICY_EFFECTIVE_DATE);
@@ -240,7 +240,7 @@ describe('paid-launch policies', () => {
     expect(text).toContain('For all your tasks, it is kept like your other saved passwords, encrypted by tavya');
     expect(text).toContain('which also signs the task’s browser out of that site');
     expect(text).toContain('the task’s computer can read what its browser holds');
-    expect(privacy.version).toBe('2026-12-04.2');
+    expect(privacy.version).toBe(POLICY_VERSION);
   });
 
   it('says what the desktop app and the apps’ offline copies keep, and names GitHub for desktop downloads (2026-11-28.2)', () => {
@@ -284,9 +284,25 @@ describe('paid-launch policies', () => {
 
   it('names packs by what they give, and bills seats and packs bought beside a gift like a paid plan (2026-11-02.1)', () => {
     const billing = policyDocument('billing')!.sections.find((section) => section.heading === 'Packs and managed compute')!.paragraphs.join(' ');
-    expect(billing).toContain('100 GB packs (100 GB more storage each) and $10 packs ($10 more managed compute a month each)');
+    expect(billing).toContain('100 GB packs (100 GB more storage each) add to the storage, billed monthly with the subscription');
     expect(billing).toContain('A gifted Team covers the seats gifted with it; its owner can buy more seats');
     expect(billing).toContain('Removing the last seat or pack from that subscription ends it at the end of the period paid for.');
+  });
+
+  it('makes $10 packs one-time prepaid credit priced before tax, charges seat and storage changes at once, and names Paddle (2026-12-05.1)', () => {
+    const document = policyDocument('billing')!;
+    const billing = document.sections.find((section) => section.heading === 'Packs and managed compute')!.paragraphs.join(' ');
+    expect(billing).toContain('$10 of managed compute for $10 plus any tax, bought once and charged at once');
+    expect(billing).toContain('Compute from packs is used after the month’s amount, packs bought earlier first');
+    expect(billing).toContain('compute still in a pack 12 months after its payment expires');
+    expect(billing).toContain('Nothing is bought without an owner’s confirmation or auto top-up');
+    expect(billing).toContain('Compute top-ups bought before 5 December 2026 last until used.');
+    expect(billing).toContain('Monthly compute packs sold before that date stay until the subscription’s next renewal after it; they are removed before that renewal without charge');
+    expect(billing).toContain('Adding a seat or a storage pack, or changing the plan, is charged at once for the rest of the current period (prorated)');
+    const all = JSON.stringify(document);
+    expect(all).toContain('Every price tavya shows is before tax');
+    expect(all).toContain('Payments are handled by Paddle, and bank statements and card confirmations may show “Paddle”.');
+    expect(all).toContain('continues for 7 days, then stops until it is paid; compute packs already bought are not affected');
   });
 
   // AWS and Google Cloud ran managed compute from 2026-10-20 without being
