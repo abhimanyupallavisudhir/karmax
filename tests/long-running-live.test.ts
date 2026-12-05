@@ -27,11 +27,12 @@ import type { AgentAdapter } from '../src/agent/types.js';
  * features/model-gateways): an API key would take the Messages API instead,
  * which keeps no session.
  *
- * Run with: KARMAX_RUN_LIVE=1 OPENROUTER_KEY=… npx vitest run tests/long-running-live.test.ts
+ * Run with: KARMAX_RUN_LIVE=1 OPENROUTER_API_KEY=… npx vitest run tests/long-running-live.test.ts
  * KARMAX_LIVE_LR_HARNESS=codex runs the Codex app-server instead; KARMAX_LIVE_LR_MODEL picks the model.
  * Writes benchmarks/results/long-running-live-<model>-<date>.json.
  */
-const LIVE = liveEnabled() && !!process.env.OPENROUTER_KEY;
+const OPENROUTER = process.env.OPENROUTER_API_KEY ?? process.env.OPENROUTER_KEY;
+const LIVE = liveEnabled() && !!OPENROUTER;
 /** claude (Claude Code) or codex (the Codex app-server, whose thread keeps the instructions it began with). */
 const HARNESS = (process.env.KARMAX_LIVE_LR_HARNESS ?? 'claude') as 'claude' | 'codex';
 const MODEL = process.env.KARMAX_LIVE_LR_MODEL ?? (HARNESS === 'codex' ? 'gpt-6.2-sol' : 'claude-sonnet-5-5');
@@ -47,7 +48,7 @@ describe.skipIf(!LIVE)(`long-running mode on a real ${HARNESS} session`, () => {
   beforeAll(async () => {
     const real = buildAdapters().get(HARNESS)!;
     const home = fs.mkdtempSync(path.join(os.tmpdir(), `lr-live-${HARNESS}-`));
-    const gateway = openRouterTurnAuth(HARNESS, openRouterHarnessModel(HARNESS, MODEL)!, process.env.OPENROUTER_KEY!);
+    const gateway = openRouterTurnAuth(HARNESS, openRouterHarnessModel(HARNESS, MODEL)!, OPENROUTER!);
     const refusing: AgentAdapter = {
       provider: HARNESS,
       async runTurn(input, ctx) {
