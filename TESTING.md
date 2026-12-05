@@ -157,7 +157,7 @@ environment's branch rule is the control.
 
 | Suite | Secret | Runs |
 | --- | --- | --- |
-| `models` | `LIVE_ANTHROPIC_API_KEY`, `LIVE_OPENAI_API_KEY` (either) | `live-providers`, `effort-live` (its Claude Code and Codex cases, about $0.03) |
+| `models` | `LIVE_ANTHROPIC_API_KEY`, `LIVE_OPENAI_API_KEY` (either) | `live-providers`, `effort-live` (its Claude Code and Codex cases, about $0.03), `long-running-api-key-live` (long-running mode on an API key: five turns resumed vs briefed, real Messages API and Temporal; about $3 on Opus, `KARMAX_LIVE_LR_MODEL` picks another; reads three of `docs/` when the wiki is not beside the checkout; wiki features/long-running) |
 | `agent` | `LIVE_OPENAI_API_KEY` | `live-agent` |
 | `claude` | `LIVE_CLAUDE_CODE_OAUTH_TOKEN` (+ repository variables `LIVE_<PROVIDER>_SHARE`, one public share link each for CLAUDE, CHATGPT, GEMINI, DEEPSEEK, GROK, PERPLEXITY, POE, MISTRAL, KIMI, QWEN, for the share imports) | `claude-permission`, `conversation-shares-live` (reads each link the way the task form does; Cloudflare and Gemini's RPC decide what a server may read) |
 | `gateways` | `LIVE_OPENROUTER_API_KEY` | `model-gateways-live` (Claude Code via OpenRouter, and Claude Code and Codex through tavya's model-gateway proxy; wiki features/model-gateways; about $0.01 a run, capped by `KARMAX_LIVE_GATEWAY_BUDGET_USD`), `effort-live` (its OpenCode cases on Gemini 4 Neon, about $1.10 and 9 minutes a run, outside that cap), `long-running-live` (long-running mode on Claude Code: a rule told only in conversation survives a mid-session switch and a lost session; wiki features/long-running; about $0.20 of Sonnet, `KARMAX_LIVE_LR_HARNESS=codex` for Codex) |

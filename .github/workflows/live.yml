@@ -101,7 +101,7 @@ jobs:
     needs: plan
     if: github.ref == 'refs/heads/master' && needs.plan.outputs.models == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 45
     environment: live
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -134,6 +134,16 @@ jobs:
       # from bash, resume, native fork (about $0.10 of Haiku). Its E2B and
       # Daytona cases skip here: those keys belong to their own suites.
       - run: npx vitest run tests/freehand-live.test.ts
+        if: ${{ !cancelled() }}
+        env:
+          KARMAX_RUN_LIVE: '1'
+          ANTHROPIC_API_KEY: ${{ secrets.LIVE_ANTHROPIC_API_KEY }}
+      # Long-running mode on an API key, real Messages API and Temporal: five
+      # turns resumed from the cache vs briefed afresh each turn (~$3 on Opus,
+      # the default; KARMAX_LIVE_LR_MODEL=claude-sonnet-5-5 or a smaller
+      # document would make it cheaper). Reads three of docs/ here, the wiki
+      # not being checked out.
+      - run: npx vitest run tests/long-running-api-key-live.test.ts
         if: ${{ !cancelled() }}
         env:
           KARMAX_RUN_LIVE: '1'

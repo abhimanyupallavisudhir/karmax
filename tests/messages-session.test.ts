@@ -222,6 +222,22 @@ describe('Messages API sessions (#1252)', () => {
     expect(activities.some((a) => a.id === 'messages-session-renewed')).toBe(true);
   });
 
+  it('in long-running mode the session is resumed whole past the bound (the mode renews it), its prompt cached for an hour', async () => {
+    const first = await firstTurn();
+    const big = MessagesSession.open(first.turn.session!)!;
+    big.append({ role: 'user', content: 'filler' });
+    big.append({ role: 'assistant', content: [{ type: 'text', text: 'big' }] }, MESSAGES_SESSION_MAX_TOKENS + 1);
+    big.endTurn();
+    api.script([reply('msg_c', 'end_turn', [{ type: 'text', text: 'Saved.' }])]);
+    const activities: any[] = [];
+    const turn = await new ClaudeAdapter().runTurn({ ...turnInput([...first.messages, message('m2', 'user', 'upkeep')],
+      { session: first.turn.session, deliveredMessages: 2 }), longRunning: true }, context(activities));
+    expect(turn.session).toBe(first.turn.session);
+    expect(JSON.stringify(api.seen[0].messages)).toContain('"tool_use"');
+    expect(api.seen[0].cache_control).toEqual({ type: 'ephemeral', ttl: '1h' });
+    expect(activities.some((a) => a.id === 'messages-session-renewed')).toBe(false);
+  });
+
   it('a session interrupted between a tool call and its result is resumed with that call marked unfinished', async () => {
     const session = MessagesSession.create();
     session.append({ role: 'user', content: 'go' });

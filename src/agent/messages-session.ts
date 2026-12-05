@@ -297,12 +297,13 @@ function textOnly(messages: ReadonlyArray<ApiMessage>): ApiMessage[] {
  * - a fork (`fork`): a copy of the session under a new id, then the fork's
  *   own messages;
  * - its session grown past MESSAGES_SESSION_MAX_TOKENS: a fresh session of
- *   that conversation's text, told in a digest which tool calls it made;
+ *   that conversation's text, told in a digest which tool calls it made
+ *   (not in long-running mode, whose own rules replace it earlier);
  * - no session, a long-running mode's fresh one (`briefing`), or one found
  *   nowhere (another host's, a Claude Code login's id): a fresh session of
  *   the task's conversation, as every turn was before (#1252).
  */
-export function messagesConversation(input: Pick<TurnInput, 'session' | 'fork' | 'messages' | 'deliveredMessages' | 'briefing'>):
+export function messagesConversation(input: Pick<TurnInput, 'session' | 'fork' | 'messages' | 'deliveredMessages' | 'briefing' | 'longRunning'>):
   { session: MessagesSession; renewed?: string } {
   const stored = MessagesSession.open(input.session);
   const delivered = Math.min(Math.max(input.deliveredMessages ?? 0, 0), input.messages.length);
@@ -318,7 +319,10 @@ export function messagesConversation(input: Pick<TurnInput, 'session' | 'fork' |
     fork.closeOpenToolCalls();
     return { session: add(fork, input.messages) };
   }
-  if (stored && (stored.contextTokens ?? 0) > MESSAGES_SESSION_MAX_TOKENS) {
+  // Long-running mode replaces a session itself, at 120k and after an upkeep
+  // step in it (wiki features/long-running): that step must read the session
+  // it is asked about, not a text copy, so the bound below is the mode's.
+  if (stored && !input.longRunning && (stored.contextTokens ?? 0) > MESSAGES_SESSION_MAX_TOKENS) {
     const digest = toolCallDigest(stored.messages);
     const fresh = MessagesSession.create(textOnly(stored.messages).map((m) => ({ t: 'm', m }) as SessionRecord), { session: stored.id });
     const thousands = Math.round(MESSAGES_SESSION_MAX_TOKENS / 1000);
