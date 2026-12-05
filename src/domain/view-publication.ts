@@ -234,8 +234,15 @@ export function lifecyclePublication(view: PublishedView): LifecyclePublication 
 /** The payload of a `view.updated` event: the task lifecycle feed that
  * dependency triggers, the inbox, completion stamps, collaboration requests
  * and live consoles follow. One builder, so every writer reports alike. */
-export function lifecycleEventPayload(view: Pick<TaskView, 'stage' | 'status' | 'waitingFor' | 'agentTurn'>) {
+export function lifecycleEventPayload(view: Pick<TaskView, 'stage' | 'status' | 'waitingFor' | 'agentTurn'> & Partial<Pick<TaskView, 'error'>>) {
+  // Why people are asked, and what stopped a task that waits on them: what
+  // the attention record reads (wiki features/attention). Only when present,
+  // so a payload that says nothing new is the same as before.
+  const reason = view.waitingFor?.kind === 'human' ? view.waitingFor.reason : undefined;
+  const stopped = view.status === 'failed' || view.status === 'blocked' || reason === 'error';
   return {
+    ...(reason ? { waitingReason: reason } : {}),
+    ...(stopped && view.error ? { error: String(view.error).slice(0, 300) } : {}),
     stage: view.stage,
     status: view.status,
     waitingFor: view.waitingFor?.kind ?? null,

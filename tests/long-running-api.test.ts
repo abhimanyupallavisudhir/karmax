@@ -13,9 +13,9 @@ import { platformToolHandlers, TOOL_SCHEMAS } from '../src/agent/tools.js';
 import { REMOTE_MCP_TOOLS } from '../src/platform/remote-mcp.js';
 import { PLATFORM_API_CATALOG } from '../src/platform/catalog.js';
 import { readWikiPage, parseFrontmatter } from '../src/wiki/wiki.js';
-import { notesNoticeKey, notesWrittenKey } from '../src/activities/long-running.js';
+import { longRunningToldKey, notesNoticeKey, notesWrittenKey } from '../src/activities/long-running.js';
 import { assemblePrompt } from '../src/agent/prompt.js';
-import { LONG_RUNNING_GUIDE, LONG_RUNNING_HINT } from '../src/domain/long-running.js';
+import { LONG_RUNNING_GUIDE, LONG_RUNNING_HINT, WRITE_NOTES_NOW, longRunningSwitchedText } from '../src/domain/long-running.js';
 import { coordinatorRolePrompt } from '../src/domain/coordinator.js';
 
 /**
@@ -129,6 +129,9 @@ describe('a task\'s Notes', () => {
     const tools = platformToolHandlers({ handle: { id: f.task.id } } as any, ctx);
     const switched = JSON.parse(await tools.long_running!({ enabled: true, notes: '# Plan\n- one' }));
     expect(switched).toMatchObject({ longRunning: true, notes: { path: `tasks/${f.num}/notes` } });
+    // This session's instructions never said how the mode works: the answer does, in full.
+    expect(switched.note).toBe(longRunningSwitchedText(false));
+    expect(switched.note).toContain(LONG_RUNNING_GUIDE.trim());
     await tools.update_notes!({ edits: [{ old: '- one', new: '- one\n- two' }] });
     expect(JSON.parse(await tools.read_notes!({}))).toMatchObject({ content: '# Plan\n- one\n- two', longRunning: true });
     for (const name of ['read_notes', 'update_notes', 'long_running']) {
@@ -139,6 +142,26 @@ describe('a task\'s Notes', () => {
     const ops = apiOps(f.api, () => f.agentToken);
     expect(await ops.taskNotes('GET', String(f.num))).toMatchObject({ content: '# Plan\n- one\n- two' });
     expect(JSON.stringify(PLATFORM_API_CATALOG)).toContain('/api/tasks/:task/agent-notes');
+  });
+  it('an agent that switches itself on reads the guide in the answer (to write Notes when it has none); its next turn is not told again', async () => {
+    const f = await fixture();
+    const own = await f.api.updateParams(f.agentToken, f.task.id, { longRunning: true });
+    expect(own.note).toBe(longRunningSwitchedText(true));
+    expect(own.note!.endsWith(WRITE_NOTES_NOW)).toBe(true);
+    expect(Number(await f.store.kvGet(longRunningToldKey(f.task.id)))).toBeGreaterThan(0);
+    await f.api.updateParams(f.agentToken, f.task.id, { longRunning: false });
+    // A person's switch is told on the agent's next turn instead.
+    const owner = await f.tokenFor('user:owner');
+    expect((await f.api.updateParams(owner, f.task.id, { longRunning: true })).note).toBeUndefined();
+    expect(await f.store.kvGet(longRunningToldKey(f.task.id))).toBeUndefined();
+  });
+  it('a fork made from the task form starts from its source\'s Notes too', async () => {
+    const f = await fixture();
+    await f.api.saveTaskNotes(f.agentToken, f.task.id, { content: '# Plan\n- Ann wants tabs', baseRevision: '' });
+    const owner = await f.tokenFor('user:owner');
+    const fork = await f.api.createTask(owner, { projectId: f.project.id, title: 'Fork', draft: true,
+      params: { prompt: 'go on', longRunning: true, 'agent:do': { provider: 'mock', resumeFrom: { taskId: f.task.id, role: 'do' } } } as any });
+    expect((await f.api.taskNotes(owner, fork.id)).content).toBe('# Plan\n- Ann wants tabs');
   });
   it('a fork starts from a copy of its source\'s Notes, its own page from then on', async () => {
     const f = await fixture();

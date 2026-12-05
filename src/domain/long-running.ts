@@ -209,11 +209,11 @@ export function briefingText(input: BriefingInput): string {
 
 /** The one short step an old session gets before it is replaced. */
 export function upkeepText(reason: RenewalReason, notesEmpty: boolean): string {
-  return `(${BRAND}: this session is about to be replaced — ${REASONS[reason]}. Your next turn starts a fresh session that gets only `
-    + 'your role and task prompt, your Notes, the Status card, the last few exchanges with people word for word, and the new messages. '
+  return `(${BRAND}: this session is about to be replaced — ${REASONS[reason]}. Your next turn starts a fresh session that sees only `
+    + 'your role and task prompt, your Notes, the Status card, the last few exchanges with people and the new messages. '
     + (notesEmpty
-      ? 'You have no Notes yet: write them now with update_notes from everything you know — the plan, every open thread with its task and what it waits on, decisions people made, and how-tos you learned. If you keep such a plan elsewhere (a wiki page), move its content here. '
-      : 'Bring your Notes up to date now with update_notes: the plan, every open thread with its task and what it waits on, decisions people made, how-tos you learned; drop what is finished. ')
+      ? 'You have no Notes yet: write them now with update_notes, as Long-running mode in your instructions says. If you keep such a plan elsewhere (a wiki page), move its content here. '
+      : 'Bring your Notes up to date now with update_notes, as Long-running mode in your instructions says; drop what is finished. ')
     + 'Bring the Status card up to date with update_status. Do nothing else in this step (no other tools, no messages to anyone), and reply only "Saved.")';
 }
 
@@ -226,10 +226,32 @@ export function meterText(contextTokens: number | undefined, costUsd: number | u
   return parts.length ? `Context: ${parts.join('; ')}.` : '';
 }
 
-/** The standing instruction of a long-running task's agent (system prompt). */
-export const LONG_RUNNING_GUIDE = `
+/** How a long-running agent works: what a fresh session sees, and so what
+ *  its Notes must hold. Paid on every turn of every long-running task: keep
+ *  it short. The system prompt carries it; a session that began outside the
+ *  mode is handed it once (`longRunningSwitchedText`). */
+const GUIDE = `Long-running mode: your memory is your Notes (update_notes) and the Status card, not this session. Any turn may start a fresh session: when this one grows large or idles, and with no warning when it is lost. A fresh session sees only your role and task prompt, your Notes, the Status card, the last few exchanges with people and the new messages. All else is gone from its context: search_history and read_history find it only if you know to look.
+So before ending every turn that changed anything, put in your Notes what would otherwise be lost:
+- standing instructions and preferences people gave in conversation (who, when);
+- promises you made to people;
+- facts you need to act: ids, accounts, paths, how to check things;
+- the plan, each open thread with its task and why it waits, decisions (who, when), how-tos.
+Leave out finished work's detail and what the repo, the wiki or the Status card holds. Notes are a lean working memory (at most 64k characters), not a transcript or a report.`;
 
-Long-running mode: this task's agent works from a durable memory rather than one endless session. Its memory is your Notes (update_notes; read_notes) and the Status card. When your session grows large or sits idle past its cache, your next turn starts a fresh session that gets only your role and task prompt, your Notes, the Status card, the last few exchanges with people word for word, and the new messages; search_history and read_history reach everything older. So keep Notes current as you go, and before ending any turn that changed something: the plan, every open thread with its task and what it waits on, decisions people made (with who and when), how-tos you learned. Notes are yours (people can read and edit them): write what you need, not a report — the Status card and your replies are what people read.`;
+/** The standing instruction of a long-running task's agent (system prompt). */
+export const LONG_RUNNING_GUIDE = `\n\n${GUIDE}`;
+
+/** Said once to an agent whose Notes are empty while its context holds the
+ *  work: a session switched to the mode, or a fork's inherited conversation. */
+export const WRITE_NOTES_NOW = 'You have no Notes yet: write them now from everything in this conversation.';
+
+/** What a session that began outside long-running mode is told once, when it
+ *  is switched on (its system prompt may never say: a Codex thread keeps the
+ *  instructions it started with): the long_running tool's answer, or a note
+ *  on its next turn when someone else switched it. */
+export function longRunningSwitchedText(notesEmpty: boolean): string {
+  return `${BRAND}: this task is now in long-running mode. ${GUIDE}${notesEmpty ? `\n${WRITE_NOTES_NOW}` : ''}`;
+}
 
 /** The instruction every other Do agent gets: when to switch. */
 export const LONG_RUNNING_HINT = `

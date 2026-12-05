@@ -222,6 +222,13 @@ jobs:
         env:
           KARMAX_RUN_LIVE: '1'
           OPENROUTER_API_KEY: ${{ secrets.LIVE_OPENROUTER_API_KEY }}
+      # Long-running mode on Claude Code: a rule told only in conversation
+      # survives a mid-session switch and a lost session (about $0.20 of Sonnet).
+      - run: npx vitest run tests/long-running-live.test.ts
+        if: ${{ !cancelled() }}
+        env:
+          KARMAX_RUN_LIVE: '1'
+          OPENROUTER_API_KEY: ${{ secrets.LIVE_OPENROUTER_API_KEY }}
 
   e2b:
     name: E2B sandboxes
