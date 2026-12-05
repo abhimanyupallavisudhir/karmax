@@ -264,6 +264,9 @@ body {
 }
 .rail-scrim { display: none; }
 button, input, textarea, select { font: inherit; color: inherit; }
+/* A button no rule styles is plain text in the page's colours, never the
+   browser's grey box: every component sets its own background and border. */
+button { background: none; border: 0; }
 /* Touch screens: iOS zooms into any text field set below 16px, panning what is
    beside it (a message box's Send) off screen. */
 @media (pointer: coarse) { input, textarea, select { font-size: max(16px, 1em); } }

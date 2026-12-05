@@ -17,8 +17,13 @@ function worker(scriptUrl, network) {
     self: { location: new URL(scriptUrl), addEventListener: (type, run) => { handlers[type] = run; }, skipWaiting() {}, clients: { claim: async () => {} },
       registration: { showNotification: async () => {} } },
     caches: {
-      open: async () => ({ put: async (key, response) => { cache.set(key, await response.text()); } }),
+      open: async () => ({
+        put: async (key, response) => { cache.set(key, await response.text()); },
+        keys: async () => [...cache.keys()].map((key) => ({ url: new URL(key, scriptUrl).href })),
+        delete: async (request) => { const url = new URL(request.url); return cache.delete(url.pathname + url.search); },
+      }),
       match: async (key) => cache.has(key) ? new Response(cache.get(key)) : undefined,
+      keys: async () => ['tavya-shell-v1', 'tavya-shell-v2'],
       delete: async () => { cache.clear(); return true; },
     },
     fetch: async (request) => network(request),
@@ -69,4 +74,31 @@ test('in an app: network first, the last good copy kept, and served only without
   assert.equal(await fetchEvent('https://tavya.test/oauth/authorize', 'navigate'), null);
   assert.equal(await fetchEvent('https://elsewhere.test/app.js'), null);
   assert.equal(await fetchEvent('https://tavya.test/_capacitor_file_/data/x'), null);
+});
+
+test('in an app: each file is kept by its versioned address, so a failed load never mixes releases', async () => {
+  // Kept by path alone, a stylesheet that failed to load once was answered with
+  // whatever release last saved it: the new script ran on a days-old
+  // stylesheet, every newer feature a grey browser button (task #1275).
+  let failing = () => false;
+  const response = (body) => { const r = new Response(body); Object.defineProperty(r, 'type', { value: 'basic' }); return r; };
+  const { fetchEvent, cache } = worker('https://tavya.test/service-worker.js?shell=1', async (request) => {
+    if (failing(request.url)) throw new TypeError('Failed to fetch');
+    return response(`file ${new URL(request.url).search}`);
+  });
+  await fetchEvent('https://tavya.test/styles.css?v=aaaa');
+  await fetchEvent('https://tavya.test/app.js?v=aaaa');
+  assert.equal(cache.get('/styles.css?v=aaaa'), 'file ?v=aaaa');
+  // A release: its page names new versions. Its stylesheet fails to load once:
+  // the old one is not offered in its place.
+  failing = (url) => url.includes('styles.css');
+  assert.ok((await fetchEvent('https://tavya.test/styles.css?v=bbbb')).failed);
+  assert.equal(await (await fetchEvent('https://tavya.test/app.js?v=bbbb')).text(), 'file ?v=bbbb');
+  // One copy per file: the new version replaced the one before it.
+  assert.equal(cache.has('/app.js?v=aaaa'), false);
+  assert.equal(cache.get('/app.js?v=bbbb'), 'file ?v=bbbb');
+  // Offline, a kept version is still answered as it was saved.
+  failing = () => true;
+  assert.equal(await (await fetchEvent('https://tavya.test/app.js?v=bbbb')).text(), 'file ?v=bbbb');
+  assert.equal(await (await fetchEvent('https://tavya.test/styles.css?v=aaaa')).text(), 'file ?v=aaaa');
 });

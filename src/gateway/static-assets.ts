@@ -177,6 +177,10 @@ export function staticAssetRevision(file: string): string | undefined {
 
 /** How much of a file's revision its versioned address (`?v=`) carries. */
 const VERSION_LENGTH = 16;
+/** The shell's guard (web/release-check.js) reloads a page whose files are not
+ *  all of one release. It must run whatever page names it, so any version of
+ *  its address answers with the current file; it does the same in every release. */
+const ANY_RELEASE = new Set(['release-check.js']);
 /** The shell's own scripts and styles, at addresses naming their content, so a
  *  browser keeps them until a release changes them (serveStaticAsset). */
 export function versionedAssets(root: string, html: string): string {
@@ -229,7 +233,17 @@ export async function serveStaticAsset(
   const extension = path.extname(file);
   if (root && status === 200 && !transform && extension !== '.html' && path.basename(file) !== SERVICE_WORKER) {
     const version = new URLSearchParams((req?.url ?? '').split('?')[1] ?? '').get('v');
-    headers['cache-control'] = cacheControl(root, file, extension === '.js' || extension === '.css' ? version : null, revision) ?? headers['cache-control']!;
+    const versioned = (extension === '.js' || extension === '.css') && !!version;
+    // An address naming content this release does not have is not answered
+    // with what it has: a page from an earlier release (Back, a restored tab,
+    // the apps' offline shell) would run this release's script with its own
+    // release's stylesheet, or the reverse — new features drawn as bare grey
+    // buttons (task #1275). The page's guard reloads it instead.
+    if (versioned && version !== revision.slice(0, VERSION_LENGTH) && !ANY_RELEASE.has(path.basename(file))) {
+      res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' });
+      return void res.end(req?.method === 'HEAD' ? undefined : 'Not in this release: reload the page.\n');
+    }
+    headers['cache-control'] = cacheControl(root, file, versioned ? version : null, revision) ?? headers['cache-control']!;
   }
   const compressible = COMPRESSIBLE.has(path.extname(file)) && data.length >= MIN_COMPRESS_BYTES;
   const encoding = compressible ? preferredEncoding(req?.headers['accept-encoding']) : undefined;

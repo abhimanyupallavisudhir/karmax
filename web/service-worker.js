@@ -8,16 +8,22 @@
 // and icons; never /api) are fetched network-first and the last good copy kept,
 // so the app opens without a network into what it keeps offline. Online, the
 // network always answers first, so a deploy is never hidden behind a stale console.
+//
+// A file is kept under its whole address, version and all (`/app.js?v=<hash>`):
+// the kept page then opens with exactly the files it names, never with one
+// from another release. Kept by path alone, a stylesheet that failed to load
+// once was answered with whatever release last saved it, and the console ran
+// its new script with a days-old stylesheet (task #1275).
 const SHELL = new URL(self.location.href).searchParams.has('shell');
-const SHELL_CACHE = 'tavya-shell-v1';
+const SHELL_CACHE = 'tavya-shell-v2';
 // The page itself is the same for every console route: kept once.
 const SHELL_PAGE = '/__shell__';
 const SHELL_ASSETS = /^\/(?:[\w.-]+\.(?:js|css|webmanifest)|(?:fonts|brand|vendor|media)\/.+)$/;
 
 self.addEventListener('install', () => self.skipWaiting());
 self.addEventListener('activate', (event) => event.waitUntil((async () => {
-  // A browser (no offline files) keeps nothing.
-  if (!SHELL) await caches.delete(SHELL_CACHE);
+  // A browser (no offline files) keeps nothing; nobody keeps an earlier layout.
+  for (const name of await caches.keys()) if (name.startsWith('tavya-shell-') && (name !== SHELL_CACHE || !SHELL)) await caches.delete(name);
   await self.clients.claim();
 })()));
 
@@ -26,7 +32,19 @@ function shellKey(request) {
   const url = new URL(request.url);
   if (url.origin !== self.location.origin || url.pathname.startsWith('/api/')) return null;
   if (request.mode === 'navigate') return /^\/(?:api|oauth|share|preview|git|ws|mcp|download|\.well-known|_capacitor)/.test(url.pathname) ? null : SHELL_PAGE;
-  return SHELL_ASSETS.test(url.pathname) && !url.pathname.endsWith('.test.cjs') ? url.pathname : null;
+  return SHELL_ASSETS.test(url.pathname) && !url.pathname.endsWith('.test.cjs') ? url.pathname + url.search : null;
+}
+
+// One copy per file: a new version replaces the ones before it.
+async function keep(key, response) {
+  const cache = await caches.open(SHELL_CACHE);
+  await cache.put(key, response);
+  if (key === SHELL_PAGE) return;
+  const path = new URL(key, self.location.origin).pathname;
+  for (const request of await cache.keys()) {
+    const kept = new URL(request.url);
+    if (kept.pathname === path && kept.pathname + kept.search !== key) await cache.delete(request);
+  }
 }
 
 // Without the shell it deliberately never calls respondWith: proxying every
@@ -41,7 +59,7 @@ self.addEventListener('fetch', (event) => {
       const response = await fetch(event.request);
       if (response.ok && response.type === 'basic') {
         const copy = response.clone();
-        event.waitUntil(caches.open(SHELL_CACHE).then((cache) => cache.put(key, copy)).catch(() => {}));
+        event.waitUntil(keep(key, copy).catch(() => {}));
       }
       return response;
     } catch (error) {

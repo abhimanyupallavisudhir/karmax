@@ -63,7 +63,7 @@ export function clientAddress(req: IncomingMessage): string {
  *  a trailing or middle `*` as in Caddy's path matcher). One by one, never by
  *  extension, and no video: a budget this large is for small, cacheable files.
  *  Attachments are content-addressed and cached for a year. */
-export const STATIC_PATHS = ['/app.js', '/markdown.js', '/file-view.js', '/shared-files.js', '/offline-files.js', '/site.js', '/totp-qr.js',
+export const STATIC_PATHS = ['/app.js', '/markdown.js', '/file-view.js', '/shared-files.js', '/offline-files.js', '/site.js', '/totp-qr.js', '/release-check.js',
   '/register-service-worker.js', '/service-worker.js', '/shared-conversation.js', '/styles.css', '/shared-conversation.css', '/app.webmanifest',
   '/social-card.png', '/brand/*', '/fonts/*', '/vendor/*', '/media/*.jpg', '/media/badges/*', '/media/download/*', '/media/landing/*', '/api/attachments/*'];
 const STATIC_PATTERNS = STATIC_PATHS.map((path) => new RegExp(`^${path.replace(/[.]/g, '\\.').replace(/\*$/, '.*').replace(/\*(?=\\)/, '[^/]*')}$`));

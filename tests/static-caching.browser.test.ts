@@ -21,8 +21,15 @@ it('serves a file for good only at the address naming its content, and never ser
     expect(before).toBeTruthy();
     expect(await cache('/')).toBe('no-cache');
     expect(await cache(before)).toBe('public, max-age=31536000, immutable');
-    for (const p of ['/app.js', '/app.js?v=', '/app.js?v=0000000000000000', '/service-worker.js?v=0000000000000000', '/brand/icon-192.png', '/no-such-page?v=1'])
+    for (const p of ['/app.js', '/app.js?v=', '/service-worker.js?v=0000000000000000', '/brand/icon-192.png', '/no-such-page?v=1'])
       expect(await cache(p), p).toBe('no-cache');
+    // An address naming other content is not answered with this release's
+    // (a page would run a mix of releases, task #1275), except the guard that
+    // reloads such a page (web/release-check.js).
+    const gone = await fetch(h.base + '/styles.css?v=0000000000000000');
+    expect([gone.status, gone.headers.get('cache-control')]).toEqual([404, 'no-store']);
+    const guard = await fetch(h.base + '/release-check.js?v=0000000000000000');
+    expect([guard.status, guard.headers.get('cache-control')]).toEqual([200, 'no-cache']);
     expect(await cache('/fonts/inter/InterVariable.woff2')).toBe('public, max-age=86400, stale-while-revalidate=604800');
 
     // A release: a new address, and the old one no longer promises anything.
@@ -30,7 +37,7 @@ it('serves a file for good only at the address naming its content, and never ser
     const after = address(await shell())!;
     expect(after).not.toBe(before);
     expect(await cache(after)).toBe('public, max-age=31536000, immutable');
-    expect(await cache(before)).toBe('no-cache');
+    expect((await fetch(h.base + before)).status).toBe(404);
     expect(await (await fetch(h.base + after)).text()).toContain('// released');
   } finally { await h.close(); fs.rmSync(dir, { recursive: true, force: true }); }
 });
