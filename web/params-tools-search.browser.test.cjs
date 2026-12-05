@@ -31,6 +31,7 @@ const root = __dirname;
           data = { servers: [{ name: 'io.github.example/github', title: 'GitHub MCP' }] };
         } else if (p === '/api/connections/catalog') data = [{ slug: 'github', name: 'GitHub app' }];
         else if (p === '/api/mcp' || p === '/api/connections') data = [];
+        else if (p === '/api/authorization/me') data = { check: { allowed: true } };
         else if (p.endsWith('/attempts')) data = null;
         else if (p.endsWith('/sessions')) data = {};
         // The project's defaults arrive after the page is open, as they do live.

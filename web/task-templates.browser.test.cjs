@@ -33,8 +33,10 @@ const { fakeConsole, launch, taskView } = require('../tests/helpers/fake-console
       const method = request.method();
       const body = () => request.postDataJSON();
       if (p === '/api/projects/p/tags') return tags;
-      if (p === '/api/projects/p/templates' && method === 'GET') return templates;
-      if (p === '/api/organizations/o/templates' && method === 'GET') return templates.filter((t) => !t.projectId);
+      // The server says who may edit and delete each (web/console-control-flags.test.cjs covers the refusals).
+      if (p === '/api/projects/p/templates' && method === 'GET') return templates.map((t) => ({ ...t, canManage: true }));
+      if (p === '/api/organizations/o/templates' && method === 'GET') return templates.filter((t) => !t.projectId).map((t) => ({ ...t, canManage: true }));
+      if (p === '/api/authorization/me') return { check: { allowed: true } };
       if (/^\/api\/(projects\/p|organizations\/o)\/templates$/.test(p) && method === 'POST') {
         const created = { id: `tmpl_${templates.length}`, organizationId: 'o', projectId: p.includes('/projects/') ? 'p' : '', createdAt: 10 + templates.length, ...body() };
         posts.push([p, body()]);

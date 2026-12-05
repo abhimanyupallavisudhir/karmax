@@ -62,7 +62,7 @@ import { WebSocket as WebSocketClient, WebSocketServer } from 'ws';
 import { RelayHub } from './relay-hub.js';
 import type { Client } from '@temporalio/client';
 import { KarmaxApi, CapabilityError, NotFoundError, ValidationError } from '../platform/api.js';
-import type { ChildTaskSummary, FileRef, ImageRef, KarmaxEvent, Organization, PushSubscriptionRecord, TaskRecord, TaskView, WorldProviderConnection } from '../domain/types.js';
+import type { ChildTaskSummary, FileRef, ImageRef, KarmaxEvent, Organization, PushSubscriptionRecord, TaskRecord, TaskTemplate, TaskView, WorldProviderConnection } from '../domain/types.js';
 import { BRAND_FILES, brandIconOf, isBrandIcon, isSkin, isTaskList, siteNameError, siteNameOf, skinOf, taskListOf, BRAND } from '../domain/brand.js';
 import { Store } from '../store/db.js';
 import { publicErrorMessage } from '../domain/public-error.js';
@@ -6988,16 +6988,26 @@ export class Gateway {
         }
       }
       // Task templates — saved task forms, a project's and its organization's.
+      // Each listed template says whether the reader may edit and delete it: what `/api/templates/:id` then does
+      // (its gate, and the service's own check, with the token that route runs with).
+      const withManage = async (templates: TaskTemplate[]) => {
+        const may = this.routeFlags(req, authRecord);
+        return __asyncCollections.map(templates, async (template) => {
+          const target = `/api/templates/${encodeURIComponent(template.id)}`;
+          const manages = (bearer: string) => api.mayManageTemplate(bearer, template.id);
+          return { ...template, canManage: await may('PATCH', target, manages) && await may('DELETE', target, manages) };
+        });
+      };
       const projectTemplatesMatch = p.match(/^\/api\/projects\/([^/]+)\/templates$/);
       if (projectTemplatesMatch) {
         const projectId = decodeURIComponent(projectTemplatesMatch[1]!);
-        if (method === 'GET') return this.json(res, 200, await api.listProjectTemplates(token, projectId));
+        if (method === 'GET') return this.json(res, 200, await withManage(await api.listProjectTemplates(token, projectId)));
         if (method === 'POST') return this.json(res, 200, await api.createTemplate(token, { ...(await this.body(req)), organizationId: undefined, projectId }));
       }
       const organizationTemplatesMatch = p.match(/^\/api\/organizations\/([^/]+)\/templates$/);
       if (organizationTemplatesMatch) {
         const organizationId = decodeURIComponent(organizationTemplatesMatch[1]!);
-        if (method === 'GET') return this.json(res, 200, await api.listOrganizationTemplates(token, organizationId));
+        if (method === 'GET') return this.json(res, 200, await withManage(await api.listOrganizationTemplates(token, organizationId)));
         if (method === 'POST') return this.json(res, 200, await api.createTemplate(token, { ...(await this.body(req)), projectId: undefined, organizationId }));
       }
       const templateMatch = p.match(/^\/api\/templates\/([^/]+)$/);
@@ -8711,8 +8721,17 @@ export class Gateway {
             return this.json(res, 200, { redirectUri: origin ? new URL('/mcp-callback', origin).href : undefined,
               clientMetadataUrl: mcpClientMetadata()?.client_id });
           }
-          if (p === '/api/mcp' && method === 'GET') return this.json(res, 200, await Promise.all((await connections.list(projectId)).map(async (c) => ({ ...c,
-            connected: c.auth === 'none' || (c.auth === 'secrets' ? c.secretNames.length > 0 : !!(await connections.secret(c)).tokens?.access_token) }))));
+          if (p === '/api/mcp' && method === 'GET') {
+            // Whether the reader may edit, sign in or remove each server where it is managed (its own project's or
+            // the organization's settings): what those routes then do.
+            const may = this.routeFlags(req, authRecord);
+            return this.json(res, 200, await Promise.all((await connections.list(projectId)).map(async (c) => {
+              const owner = c.projectId ? `?projectId=${encodeURIComponent(c.projectId)}` : `?organizationId=${encodeURIComponent(organizationId)}`;
+              return { ...c,
+                connected: c.auth === 'none' || (c.auth === 'secrets' ? c.secretNames.length > 0 : !!(await connections.secret(c)).tokens?.access_token),
+                canManage: await may('POST', `/api/mcp${owner}`) && await may('DELETE', `/api/mcp/${c.id}${owner}`) };
+            })));
+          }
           if (p === '/api/mcp' && method === 'POST') {
             const saved = (await connections.save(await this.body(req), projectId));
             (await store.appendAudit({ principalId: actor, action: 'mcp.connection.saved', scopeKey: auditScope, detail: { id: saved.id, revision: saved.revision } }));
@@ -10476,9 +10495,13 @@ export class Gateway {
         // `available` is not what is left on the card — on an issuing rail it is
         // the organization's whole balance. Report the ceiling and what has been
         // counted against it, so the surface cannot claim more than the cap.
-        // Whether the reader may raise its limit or revoke it — what those routes need (payment:write there) — so the
-        // console shows the buttons only where they work. A person's card is theirs to manage from Profile → Personal.
-        const manages = await this.authz.can(token, 'payment:write', { ...(pid ? { projectId: pid } : {}), ...(cardOrg ? { organizationId: cardOrg } : {}) });
+        // Whether the reader may raise its limit or revoke it: those routes' own decisions (the gate, and the card
+        // being this organization's), so the console shows a button only where it works. A person's card is theirs
+        // to manage from Profile → Personal.
+        const may = this.routeFlags(req, authRecord!);
+        const orgQuery = cardOrg ? `?organizationId=${encodeURIComponent(cardOrg)}` : '';
+        const cardAction = async (card: import('../autonomy/payments.js').Card, method: string, action: string) =>
+          await this.cardInOrganization(card, cardOrg ?? 'org_personal') && may(method, `/api/cards/${encodeURIComponent(card.id)}${action}${orgQuery}`);
         return this.json(res, 200, (await __asyncCollections.map(listed, async ({ card, owner }) => {
           const spent = (await store.cardPaymentSpent(card.id));
           // An unregistered rail (a card left behind by a provider this
@@ -10488,7 +10511,7 @@ export class Gateway {
           // A person's card says only what a task may know of it.
           const { sharing, ...shown } = card as typeof card & { sharing?: unknown };
           return { ...(card.scope === 'user' ? shown : card), owner, spent, remaining: cardRemaining(card, spent, enforces),
-            canManage: manages && card.scope !== 'user' };
+            mayRaiseLimit: await cardAction(card, 'POST', '/fund'), mayRevoke: await cardAction(card, 'DELETE', '') };
         })));
       }
       if (p === '/api/cards' && method === 'POST') {
@@ -10539,12 +10562,7 @@ export class Gateway {
           return this.json(res, 400, { error: 'no payment provider configured' });
         const cardOrg = authRecord?.organizationId ?? requestedScope.organizationId ?? 'org_personal';
         const card = (await store.getCard(fundMatch[1]!));
-        const belongs = card?.scope === 'organization'
-          ? card.scopeId === cardOrg
-          : card?.scope === 'project'
-            ? Boolean(card.scopeId && (await store.getProject(card.scopeId))?.organizationId === cardOrg)
-            : card?.scope === 'global' && cardOrg === 'org_personal';
-        if (!belongs)
+        if (!card || !(await this.cardInOrganization(card, cardOrg)))
           return this.json(res, 404, { error: 'card not found in this organization' });
         const provider = this.deps.paymentRegistry?.forCard(card) ?? this.deps.payments;
         if (!provider) return this.json(res, 400, { error: 'payment provider not found' });
@@ -10560,12 +10578,7 @@ export class Gateway {
       if (cardMatch && method === 'DELETE') {
         const cardOrg = authRecord?.organizationId ?? requestedScope.organizationId ?? 'org_personal';
         const card = (await store.getCard(cardMatch[1]!)) as import('../autonomy/payments.js').Card | undefined;
-        const belongs = card?.scope === 'organization'
-          ? card.scopeId === cardOrg
-          : card?.scope === 'project'
-            ? Boolean(card.scopeId && (await store.getProject(card.scopeId))?.organizationId === cardOrg)
-            : card?.scope === 'global' && cardOrg === 'org_personal';
-        if (!card || !belongs) return this.json(res, 404, { error: 'card not found in this organization' });
+        if (!card || !(await this.cardInOrganization(card, cardOrg))) return this.json(res, 404, { error: 'card not found in this organization' });
         const provider = this.deps.paymentRegistry?.forCard(card) ?? this.deps.payments;
         if (!provider) return this.json(res, 400, { error: 'payment provider not found' });
         await provider.revoke(card.id);
@@ -11020,8 +11033,17 @@ export class Gateway {
           .filter((login) => !login.loggedIn && isLoginProvider(login.provider) && login.account)
           .map((login) => ({ key: loginKey(login.provider, login.account), label: `${login.provider}:${login.account}`,
             provider: login.provider, kind: 'login' as const, account: login.account, signedOut: true }));
+        // Whether the reader may rename/edit and delete a login or an API key: what its route then does.
+        const may = this.routeFlags(req, authRecord);
+        const accountsPath = `/api/organizations/${encodeURIComponent(scopedOrganizationId)}/accounts`;
+        const canManage = async (c: { kind: string; key: string; provider: string; account?: string }) => {
+          const target = c.kind === 'login' && c.account ? `${accountsPath}/logins/${encodeURIComponent(c.provider)}/${encodeURIComponent(c.account)}`
+            : c.kind === 'key' && c.key.startsWith('key:handle:') && c.account
+              ? `${accountsPath}/keys/${encodeURIComponent(c.provider)}/${encodeURIComponent(c.account)}` : undefined;
+          return !!target && await may('PATCH', target) && await may('DELETE', target);
+        };
         return this.json(res, 200, {
-          credentials: [
+          credentials: await __asyncCollections.map([
             ...creds.map((c) => {
               const signInExpiresAt = c.kind === 'login' && c.provider === 'claude' && c.configHome
                 ? claudeSignInExpiresAt(c.configHome) : undefined;
@@ -11029,7 +11051,7 @@ export class Gateway {
                 ...(signInExpiresAt ? { signInExpiresAt } : {}) };
             }),
             ...signedOut,
-          ],
+          ], async (c) => ({ ...c, canManage: await canManage(c) })),
           global: { own: g ?? {}, ...global },
           ...(projectId && project ? { project: { own: pr ?? {}, ...project } } : {}),
           ...(taskId && task ? { task: { own: tk ?? {}, ...task } } : {}),
@@ -14243,6 +14265,68 @@ export class Gateway {
     return [stored?.level, stored?.profileId, record.profileId].find((candidate) => candidate && levels.includes(candidate));
   }
 
+  /**
+   * The gate's decision for `method target`, made exactly as for the request
+   * itself: the scope its record or path names (`requestScope`), the caller's
+   * session for that scope (a person's token is minted per scope), and
+   * `routeDecision`. Also the token the route would run with, for a handler's
+   * own check.
+   */
+  private async gateFor(req: http.IncomingMessage, authRecord: ScopedToken, method: string, target: string,
+    resolved?: Awaited<ReturnType<Gateway['requestScope']>>, sessions?: Map<string, Promise<Session | undefined>>): Promise<{ refused: string }
+    | { decision: RouteDecision; scope: Awaited<ReturnType<Gateway['requestScope']>>; record: ScopedToken; token: string }> {
+    const url = new URL(target, 'http://gateway.invalid');
+    const scope = resolved ?? await this.requestScope(url.pathname, url);
+    if (scope.conflict) return { refused: scope.conflict };
+    const sessionKey = `${scope.projectId ?? ''} ${scope.organizationId ?? ''}`;
+    let pending = sessions?.get(sessionKey);
+    if (!pending) {
+      pending = this.auth(req, scope.projectId, scope.organizationId);
+      sessions?.set(sessionKey, pending);
+    }
+    const session = await pending;
+    if (!session) return { refused: 'unauthorized' };
+    const record = (await this.deps.tokens.verify(session.apiToken)) ?? authRecord;
+    const decision = await this.routeDecision(session.apiToken, record, session, method, url.pathname, url, scope);
+    return { decision, scope, record, token: session.apiToken };
+  }
+
+  /**
+   * Flags for the console's controls (wiki features/permission-engine § Shown
+   * = works): `may(method, target, handler?)` is true only when the gate lets
+   * the caller make that request and, if given, the route handler's own check
+   * passes with the token the route would run with. Fail-closed: a route the
+   * gate leaves to its handler (`none`) is false unless `handler` decides it.
+   * Decisions are shared within one read by capability and scope.
+   */
+  private routeFlags(req: http.IncomingMessage, authRecord: ScopedToken) {
+    const decided = new Map<string, Promise<boolean>>();
+    const sessions = new Map<string, Promise<Session | undefined>>();
+    return async (method: string, target: string, handler?: (token: string) => Promise<boolean>): Promise<boolean> => {
+      const url = new URL(target, 'http://gateway.invalid');
+      const scope = await this.requestScope(url.pathname, url);
+      // Same capability and request scope → the same gate answer; a handler check is per target.
+      const key = handler ? `${method} ${target}` : `${capabilityForRequest(method, url.pathname, url) ?? ''} ${JSON.stringify(scope)}`;
+      let answer = decided.get(key);
+      if (!answer) decided.set(key, answer = (async () => {
+        const gate = await this.gateFor(req, authRecord, method, target, scope, sessions);
+        if ('refused' in gate) return false;
+        if (gate.decision.required && !gate.decision.allowed) return false;
+        if (!gate.decision.required && !handler) return false;
+        return handler ? handler(gate.token).catch(() => false) : true;
+      })());
+      return answer;
+    };
+  }
+
+  /** Whether `/api/cards/:id` (revoke, raise its limit) reaches `card` from `organizationId`: the organization's own
+   * cards and its projects' (the legacy global card in the personal one); never a person's (Profile → Personal). */
+  private async cardInOrganization(card: import('../autonomy/payments.js').Card, organizationId: string): Promise<boolean> {
+    if (card.scope === 'organization') return card.scopeId === organizationId;
+    if (card.scope === 'project') return Boolean(card.scopeId && (await this.deps.store.getProject(card.scopeId))?.organizationId === organizationId);
+    return card.scope === 'global' && organizationId === 'org_personal';
+  }
+
   /** Whether the caller could make `method target`, decided exactly as the
    * gate decides it, without making the request. */
   private async routeCheck(req: http.IncomingMessage, authRecord: ScopedToken, method: string, target: string) {
@@ -14252,12 +14336,9 @@ export class Gateway {
       ({ method, path: target, capability: capabilityForRequest(method, p, url) ?? null, allowed, ...extra });
     const excluded = platformRequestPathError(target);
     if (excluded) return result(false, { reason: excluded });
-    const scope = await this.requestScope(p, url);
-    if (scope.conflict) return result(false, { reason: scope.conflict });
-    const session = await this.auth(req, scope.projectId, scope.organizationId);
-    if (!session) return result(false, { reason: 'unauthorized' });
-    const record = (await this.deps.tokens.verify(session.apiToken)) ?? authRecord;
-    const decision = await this.routeDecision(session.apiToken, record, session, method, p, url, scope);
+    const gate = await this.gateFor(req, authRecord, method, target);
+    if ('refused' in gate) return result(false, { reason: gate.refused });
+    const { decision, scope, record } = gate;
     if (decision.allowed || !decision.required) return result(true);
     const organizationId = scope.organizationId ?? (scope.projectId ? await this.deps.store.projectOrganizationAsync(scope.projectId) : undefined);
     const request = permissionRequestFor(decision.checked, decision.checked.record ?? record, { projectId: scope.projectId, organizationId });

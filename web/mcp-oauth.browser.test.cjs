@@ -22,6 +22,7 @@ const panel = source.slice(source.indexOf('async function hydrateNativeConnectio
       const toast = message => {throw new Error(message);};
       const paneError = (_,error) => {throw error;};
       const avatarDecisionHtml = () => ''; // (connection rows' Avatār chip: web/avatar-decision.test.cjs)
+      const mayRequest = async () => true; // the gate lets this reader add a server (web/console-control-flags.test.cjs)
       let saved = [], failComposio = true, account; window.failComposio = true; window.requests = [];
       async function api(url, options={}) {
         requests.push({url,...options});
@@ -37,7 +38,7 @@ const panel = source.slice(source.indexOf('async function hydrateNativeConnectio
         if (url.startsWith('/api/mcp/oauth-info')) return {redirectUri:'https://configured.example/mcp-callback'};
         if (url.startsWith('/api/mcp/registry')) return {servers:[{title:'Example',name:'example/server',version:'1',description:'Fixture',options:[{transport:{type:'http',url:'https://resource.example/mcp'},fields:[]}]}]};
         if (url.includes('/authorize')) return {authorizationUrl:'https://auth.example/authorize?state=fixture-state'};
-        if (options.method === 'POST') { const data=JSON.parse(options.body); saved=[{...data,id:'mcp_fixture',connected:false}]; return saved[0]; }
+        if (options.method === 'POST') { const data=JSON.parse(options.body); saved=[{...data,id:'mcp_fixture',connected:false,canManage:true}]; return saved[0]; }
         return saved;
       }
       ${editor}
