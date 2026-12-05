@@ -85,6 +85,7 @@ import { FOLLOW_UP_JOURNAL_TYPES, followUpMark } from './follow-up-wakes.js';
 import { acquireAgentSlot, awaitAgentResources, AgentResourcesUnavailableError } from './agent-slots.js';
 import { assemblePrompt } from '../agent/prompt.js';
 import { TaskTodos } from '../platform/task-todos.js';
+import { todoClosed } from '../domain/todos.js';
 import { consoleOrigin, organizationPath, projectPath, taskPath } from '../domain/console-links.js';
 import { GLOBAL_INSTRUCTIONS } from '../agent/instructions.js';
 import { jobStatuses, listJobs, startJob, startJobWaiter, stopJobs, describeJobs } from '../world/jobs.js';
@@ -221,7 +222,7 @@ import {
 import { lifecycleReplacementKey, lifecycleReplacementMatches } from '../platform/lifecycle-replacement.js';
 import { BRAND } from '../domain/brand.js';
 import { ERROR_EVENT_TYPE, errorFingerprint, reportError, taskFailure } from '../platform/error-reports.js';
-import { isCapacityEscalation, isComputerChoiceEscalation, isDelegationWithdrawal, isProviderOutageEscalation } from '../domain/escalation.js';
+import { isCapacityEscalation, isComputerChoiceEscalation, isDelegationWithdrawal, isOutOfDiskEscalation, isProviderOutageEscalation } from '../domain/escalation.js';
 import { screenEnvironment, skippedEnvNotice, type SkippedEnv } from '../util/work-env.js';
 import { SESSION_RENEWED_TITLES, longRunningOn } from '../domain/long-running.js';
 import { NOTES_MARKER, addCost, addUsage, briefingFor, longRunningToldKey, notesNoticeKey, sessionModeNote, notesPinFor, pinNotes, pinnedNotes, planLongRunningTurn, readMeter, recordMeter } from './long-running.js';
@@ -830,7 +831,8 @@ async function commitInto(world: World, root: string, head: string, source: stri
  * provider account's limit stayed full for its whole wait for a machine
  * (people's to free or raise), its permission to act for a person was
  * withdrawn (a person's doing), its computer cannot reach tavya for the project's data
- * (another computer is theirs to choose), or the task is itself fixing a reported error
+ * (another computer is theirs to choose), its computer's disk filled (a bigger one is
+ * theirs to choose), or the task is itself fixing a reported error
  * (it would report itself in a loop), or its model provider stayed unavailable
  * through every wait (the provider's outage, not tavya's bug).
  */
@@ -840,7 +842,7 @@ function reportEscalation(task: { id: string; projectId: string; params: Record<
   const audience = (view.waitingFor as { audience?: string[] } | undefined)?.audience;
   if (audience?.length === 1 && audience[0] === '@admins') return;
   if (isCapacityEscalation(view.error) || isDelegationWithdrawal(view.error) || isComputerChoiceEscalation(view.error)
-    || isProviderOutageEscalation(view.error)) return;
+    || isProviderOutageEscalation(view.error) || view.outOfDisk || isOutOfDiskEscalation(view.error)) return;
   if ((task.params?.trigger as { type?: string } | undefined)?.type === ERROR_EVENT_TYPE) return;
   // The task says what failed; the activity that failed says where (its stack),
   // which is what tells one bug from another.
@@ -852,6 +854,15 @@ function reportEscalation(task: { id: string; projectId: string; params: Record<
   reportError({ kind: 'escalation', error, ...(cause ? { fingerprint: errorFingerprint('escalation', error.name, cause.message, cause.stack) } : {}),
     where: `stage ${view.stage}`, taskId: task.id, projectId: task.projectId,
     detail: { ...(audience ? { audience } : {}), ...(view.waitingFor?.kind ? { waitingFor: view.waitingFor.kind } : {}) } });
+}
+
+/** Which of a world's checkouts a pull request is from, so an agent with
+ * several knows which branch to repair: ` (checkout "x", branch y)`; empty
+ * when the world does not have it (pramana #137: two pull requests on one
+ * repository, and the agent repaired the other one's branch). */
+export function prCheckoutPhrase(handle: WorldHandle, pr: Pick<TaskPullRequest, 'repo'>): string {
+  const checkout = worldRepos(handle).find((candidate) => candidate.name === pr.repo);
+  return checkout?.branch ? ` (checkout "${checkout.name}", branch ${checkout.branch})` : '';
 }
 
 export function makeCoreActivities(deps: CoreActivityDeps) {
@@ -6359,6 +6370,16 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       return organizationId ? openTaskRequests(store, organizationId, taskId) : 0;
     },
 
+    /** The titles of the agent's own work on the task's Status card that is
+     * not finished (Not started, Working or Blocked): a turn that asked
+     * nothing while any is open is not its final report
+     * (software-dev UNFINISHED_WORK_NOT_REPORT). */
+    async unfinishedWork(taskId: string): Promise<string[]> {
+      return (await store.todoRows(taskId))
+        .filter((row) => row.section === 'work' && !todoClosed(row))
+        .map((row) => row.title);
+    },
+
     async pendingServiceConnections(taskId: string): Promise<number> {
       return (await store.kvEntries('service-connection:')).filter(row => {
         const c = JSON.parse(row.value);
@@ -7855,9 +7876,9 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
               actorUserId,
               detail: intentAuthorizedLanding
                 ? fairLanding
-                  ? `Pull request ${ref.slug}#${ref.number} conflicts with the latest target or landing candidate. It has no ${BRAND} admission slot; resolve it against the newest target, verify it, and request landing again.`
-                  : `Pull request ${ref.slug}#${ref.number} conflicts with the latest target or merge group. GitHub has ejected this entry; resolve it against the newest target and reopen it for automated integration review.`
-                : `Pull request ${ref.slug}#${ref.number} conflicts with its target. Resolve it in the task branch, reopen the proposal, and review the new head.`,
+                  ? `Pull request ${ref.slug}#${ref.number}${prCheckoutPhrase(handle, ref)} conflicts with the latest target or landing candidate. It has no ${BRAND} admission slot; resolve it against the newest target, verify it, and request landing again.`
+                  : `Pull request ${ref.slug}#${ref.number}${prCheckoutPhrase(handle, ref)} conflicts with the latest target or merge group. GitHub has ejected this entry; resolve it against the newest target and reopen it for automated integration review.`
+                : `Pull request ${ref.slug}#${ref.number}${prCheckoutPhrase(handle, ref)} conflicts with its target. Resolve it in the task branch, reopen the proposal, and review the new head.`,
               ...(intentAuthorizedLanding ? { repair: { kind: 'conflict' as const, preserveAuthorization: true,
                 ...(repairFingerprint('conflict') ? { fingerprint: repairFingerprint('conflict') } : {}) } } : {}),
             };
@@ -8364,7 +8385,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           const refusal = merged.message ?? 'GitHub refused the merge';
           if (/conflict|not mergeable/i.test(refusal)) return {
             status: 'needs-revision', prs: current, actorUserId,
-            detail: `GitHub reports an actual conflict for ${ref.slug}#${ref.number}: ${refusal}`,
+            detail: `GitHub reports an actual conflict for ${ref.slug}#${ref.number}${prCheckoutPhrase(handle, ref)}: ${refusal}`,
             repair: { kind: 'conflict', preserveAuthorization: true,
               ...(repairFingerprint('conflict', refusal) ? { fingerprint: repairFingerprint('conflict', refusal) } : {}) },
           };

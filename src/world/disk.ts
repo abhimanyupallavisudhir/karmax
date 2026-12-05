@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import type { World } from './types.js';
+import { OUT_OF_DISK } from '../domain/escalation.js';
 
 /**
  * A world's disk (wiki features/computers, "Running out of disk"): measured by
@@ -170,11 +171,11 @@ export function outOfDiskMessage({ disk, maxDiskGb, taskId, detail, neededGb, mo
   if (neededGb != null) {
     const why = refused ? ` Its provider refused a bigger disk: ${refused.replace(/[.\s]+$/, '')}.`
       : ` No computer this task may use has more than ${mostGb ?? total ?? '?'} GB.`;
-    return `Out of disk: this task's computer filled ${total != null ? `its ${total} GB disk` : 'its disk'}, and it needs about ${neededGb} GB.${why}`
+    return `${OUT_OF_DISK} ${total != null ? `its ${total} GB disk` : 'its disk'}, and it needs about ${neededGb} GB.${why}`
       + ` Free space in its terminal, or give it another computer in Parameters (Any picks one that fits).${cause}`;
   }
   const grow = maxDiskGb != null && total != null && maxDiskGb <= total
     ? ` It already has the largest disk this account allows (${maxDiskGb} GB): free space in its terminal.`
     : ` Bigger disk${maxDiskGb != null ? ` (up to ${maxDiskGb} GB)` : ''} fixes it (POST /api/tasks/${taskId}/bigger-disk).`;
-  return `Out of disk: this task's computer filled ${total != null ? `its ${total} GB disk` : 'its disk'}, so its agent stopped.${grow}${cause}`;
+  return `${OUT_OF_DISK} ${total != null ? `its ${total} GB disk` : 'its disk'}, so its agent stopped.${grow}${cause}`;
 }

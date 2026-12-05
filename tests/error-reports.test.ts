@@ -10,6 +10,7 @@ import { applyTriggerContext, triggerContext, type ProjectEvent } from '../src/d
 import { DEPLOY_EVENT_TYPE, ERROR_EVENT_SOURCE, ERROR_EVENT_TYPE, ERROR_REPORTS_KEY, ErrorReporter, configureErrorReports, errorFingerprint,
   normalizeErrorMessage, ownFrame, ownFrames, recordDeploy, rememberTaskFailure, reportError, reportFromPerson, scrubSecrets } from '../src/platform/error-reports.js';
 import { buildHistory, buildRevision } from '../src/util/build-revision.js';
+import { outOfDiskMessage } from '../src/world/disk.js';
 import { ERROR_FIXER_PROMPT, ERROR_FIXER_TEMPLATE_ID, ERROR_FIXER_TITLE, ERROR_FIXER_TRIGGER, errorFixerKey, errorReportSettings, saveErrorReportSettings,
   upgradeErrorFixer } from '../src/platform/error-fixer.js';
 import { STORE_TASKS } from '../src/domain/task-store.js';
@@ -412,6 +413,28 @@ describe('a task stopped by a failure', () => {
       const [event] = await events(store, ops.id);
       expect(event!.payload).toMatchObject({ kind: 'escalation', name: 'ProviderStreamError', message: error });
       expect(event!.key).toBe(errorFingerprint('escalation', 'ProviderStreamError', said, stack));
+    } finally { ctx.mockRestore(); }
+  });
+
+  // tavya-error 88b6473390db0033 (2026-12-05): a task filled its 213 GB disk;
+  // its next turn could not even install Node there, and the stop, which says
+  // so and offers a bigger disk, was reported as tavya's bug under the stack
+  // of whatever first needed a byte. The disk's size is people's to choose.
+  it('is not reported when its computer ran out of disk', async () => {
+    const ctx = vi.spyOn(Context, 'current').mockReturnValue({ info: { workflowExecution: { runId: 'run' }, activityId: 'publish' } } as any);
+    try {
+      const { store, ops, task, publish } = await publishing();
+      const full = outOfDiskMessage({ disk: { usedKb: 213 * 2 ** 20, totalKb: 213 * 2 ** 20, availKb: 0 }, maxDiskGb: 1024, taskId: task.id,
+        detail: "remote world needs Node 22.12+ and automatic runtime installation failed: mkdir: cannot create directory '/home/user/x': No space left on device" });
+      rememberTaskFailure(task.id, Object.assign(new Error('remote world needs Node 22.12+'),
+        { stack: 'Error: remote world needs Node 22.12+\n    at runBootstrap (/app/src/agent/remote-process.ts:454:45)' }));
+      const error = `Activity task failed → ${full}`;
+      // As software-dev publishes it, and as a workflow without the flag does.
+      await publish({ status: 'blocked', error, outOfDisk: true, waitingFor: { kind: 'human', reason: 'error', audience: ['@creator'], detail: error } as any });
+      await publish({ status: 'blocked', error: full, waitingFor: { kind: 'human', reason: 'error', audience: ['@creator'], detail: full } as any });
+      reportError({ kind: 'request', error: new Error('ok') }); // the reporter itself works
+      await vi.waitFor(async () => expect((await events(store, ops.id)).map((event) => event.payload.message)).toContain('ok'));
+      expect((await events(store, ops.id)).map((event) => event.payload.kind)).toEqual(['request']);
     } finally { ctx.mockRestore(); }
   });
 

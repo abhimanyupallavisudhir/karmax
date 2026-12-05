@@ -533,6 +533,46 @@ export const SILENT_TURN_DETAIL = 'The agent ended its turn without replying.';
  */
 const EXPLICIT_ASKS = 'software-dev-explicit-asks-v1';
 /**
+ * A turn that asked nothing is a finished report only when the agent's own
+ * work on its Status card is finished too. While an item there is still Not
+ * started, Working or Blocked, the agent is resumed once and told so; ending
+ * the same way again, it waits for a person in Do (Open PR still offered),
+ * never a Review whose Confirm lands everything and ends the task (pramana
+ * #137, 2026-12-04: "Next, I'll …" with 16 items open went to Review as the
+ * final proposal of a task with several branches).
+ */
+const UNFINISHED_WORK_NOT_REPORT = 'software-dev-unfinished-work-not-report-v1';
+/** What the agent is told when its turn asked nothing while its work is open. */
+export function unfinishedWorkNote(titles: readonly string[], severalBranches: boolean): string {
+  const shown = titles.slice(0, 10).map((title) => `"${title}"`).join(', ');
+  return `Your turn ended without open_pr, a pause or a question while your Status card still lists ${titles.length} item${titles.length === 1 ? '' : 's'} of your work as not done: ${shown}${titles.length > 10 ? ', …' : ''}. `
+    + 'Ending a turn like that hands the whole task to Review, and its Confirm lands it and ends the task, so it was not sent. '
+    + 'Keep working on them now. Waiting on someone: pause with needs_input (or for a job: pause with its id). '
+    + (severalBranches ? 'Part of it ready to land: open_pr with that branch, and keep working. ' : '')
+    + 'Finished: set each item done, or dropped with a note why, then call open_pr.';
+}
+/**
+ * A landing failure seen again unchanged after its repair (same pull request
+ * head, same target, same failure) means the repair did not reach it. It used
+ * to wait silently "outside every admission queue" for GitHub to change, with
+ * nobody asked (pramana #137, 2026-12-04: the agent merged the target into
+ * another checkout, so #273 kept conflicting). Now it is a landing hold like
+ * exhausted repairs: the agent this task answers to, else the person, decides
+ * — try another repair, Retry CI, guidance, or Cancel.
+ */
+const REPEATED_LANDING_FAILURE_HOLD = 'software-dev-repeated-landing-failure-hold-v1';
+const REPEATED_FAILURE_SUMMARY = 'The repair left the pull request unchanged';
+/** What the agent hears when such a hold sends it back. */
+export const REPEATED_REPAIR_NOTE = 'Your last repair did not change this pull request: its head, its target and the failure are the same as before it. '
+  + 'Repair the branch of the pull request named below (with several checkouts, check which one it is), push it, verify it, then call open_pr.';
+/** What a repeated landing failure's hold says to whoever decides it. */
+export function repeatedLandingFailureDetail(detail: string | undefined, ci: boolean, frontHeld: boolean): string {
+  return `The agent's last repair did not change what fails: the pull request's head, its target and the failure are the same as before, so landing stopped instead of repeating it.\n\n${detail?.slice(0, 2_000) ?? 'GitHub did not provide more detail.'}\n\n`
+    + `${frontHeld ? 'Its landing slot has been released, so this blocks nothing. ' : 'It is outside every queue and blocks nothing. '}`
+    + (ci ? 'Retry CI runs the failed jobs again; Send to the agent asks it for one more repair.'
+      : 'Confirm to send it back to the agent for one more repair, or send the agent guidance.');
+}
+/**
  * A turn that said nothing and handed nothing over: no text, and none of the
  * calls that rightly end a turn in silence (open_pr, pause, signal_completion,
  * a raise, a decision, sub-tasks or answers to them, a branch's pull request).
@@ -1189,6 +1229,9 @@ async function softwareDevImpl(
   // (SILENT_TURN_RETRY); and whether Do now waits after a second silence.
   let silentTurnRetried = false;
   let silentHold = false;
+  /** A turn that asked nothing with its work open was resumed once since a
+   * person last answered (UNFINISHED_WORK_NOT_REPORT). */
+  let unfinishedWorkNudged = false;
   /** The Do turn whose report is going to Review because it asked nothing
    * (EXPLICIT_ASKS): its final message reaches a parent that reviews it. */
   let reportedTurn: { output: string } | undefined;
@@ -6202,11 +6245,24 @@ Inspect the complete current diff and specifically compare its delta from the re
         reportedTurn = undefined;
         if (!prRequested && turnFinished && !turn.raise && !permanentCoordinator && !mainUnread() && refusedReports < 2 && explicitAsks
           && !asksWithForm(turn.output) && !(await core.openRequests(taskId))) {
-          prRequested = true;
-          reportedTurn = { output: turn.output?.trim() ?? '' };
+          // Its own work still open: not a finished report (UNFINISHED_WORK_NOT_REPORT).
+          const unfinished = patched(UNFINISHED_WORK_NOT_REPORT) ? (await core.unfinishedWork(taskId)) ?? [] : [];
+          if (!unfinished.length) {
+            unfinishedWorkNudged = false;
+            prRequested = true;
+            reportedTurn = { output: turn.output?.trim() ?? '' };
+          } else if (!unfinishedWorkNudged) {
+            unfinishedWorkNudged = true;
+            msgs.push({ id: `unfinished-${msgs.length}`, role: 'user', text: unfinishedWorkNote(unfinished, shipsBranches), ts: Date.now() });
+            stage = 'do';
+            status = 'active';
+            continue;
+          }
         }
         if (!prRequested) {
           refusedReports = 0;
+          // What follows waits for someone; the next unfinished report earns a fresh note.
+          unfinishedWorkNudged = false;
           status = 'waiting';
           const question = turn.raise?.detail?.trim() || turn.output?.trim() || (silent ? SILENT_TURN_DETAIL
             : 'The agent finished its turn. Send a follow-up, or open the PR if the work is truly complete.');
@@ -7211,8 +7267,13 @@ Inspect the complete current diff and specifically compare its delta from the re
       const repairProgress = decision.repair
         ? landingRepairProgress(landing, decision.repair)
         : undefined;
+      // The same failure again after its repair: a landing hold, not a silent
+      // wait (REPEATED_LANDING_FAILURE_HOLD).
+      const repeatedFailureHold = intentAuthorizedLanding && decision.status === 'needs-revision'
+        && decision.repair?.preserveAuthorization === true && !!repairProgress?.duplicate
+        && patched(REPEATED_LANDING_FAILURE_HOLD);
       if (intentAuthorizedLanding && decision.status === 'needs-revision'
-        && decision.repair?.preserveAuthorization === true && repairProgress?.duplicate) {
+        && decision.repair?.preserveAuthorization === true && repairProgress?.duplicate && !repeatedFailureHold) {
         if (frontHeldLanding) await releaseRetainedLandingDomains();
         providerQueueAccepted = false;
         landing = {
@@ -7245,7 +7306,7 @@ Inspect the complete current diff and specifically compare its delta from the re
               ? { lastRepairFingerprint: repairProgress.lastRepairFingerprint } : {}),
             detail: decision.detail,
           };
-          if (preservesIntent && attempts >= MAX_AUTOMATED_LANDING_REPAIRS) {
+          if (preservesIntent && (attempts >= MAX_AUTOMATED_LANDING_REPAIRS || repeatedFailureHold)) {
             if (frontHeldLanding) await releaseRetainedLandingDomains();
             confirmed = false;
             status = 'waiting';
@@ -7256,16 +7317,20 @@ Inspect the complete current diff and specifically compare its delta from the re
             const ciExhausted = decision.repair?.kind === 'ci' && fairLanding && patched('software-dev-ci-hold-v1');
             waitingFor = {
               kind: 'human',
-              ...(ciExhausted ? { reason: 'ci' as const, summary: 'CI still fails after repairs' } : {}),
+              ...(ciExhausted ? { reason: 'ci' as const, summary: repeatedFailureHold ? REPEATED_FAILURE_SUMMARY : 'CI still fails after repairs' }
+                : repeatedFailureHold ? { summary: REPEATED_FAILURE_SUMMARY } : {}),
               audience: [...new Set([
                 ...(decision.eligibleUserIds ?? []).map((userId) => `user:${userId}`),
                 ...(decision.actorUserId ? [`user:${decision.actorUserId}`] : []),
                 '@creator',
               ])],
-              detail: ciExhausted
+              detail: repeatedFailureHold
+                ? repeatedLandingFailureDetail(decision.brief ?? decision.detail, ciExhausted, frontHeldLanding)
+                : ciExhausted
                 ? `${decision.brief ?? 'CI failed on this pull request.'}\n\nThe agent has repaired CI failures here ${attempts} times. Retry CI runs the failed jobs again; Send to the agent asks it for one more repair.`
                 : landingRepairExhaustionDetail(attempts, decision.repair!, decision.brief ?? decision.detail, frontHeldLanding),
             };
+            landing = { ...landing, detail: waitingFor.detail };
             ciRepairRequested = false;
             waitSeen = await landingHold(waitingFor, patched(LANDING_HOLD_TO_AGENT), ciExhausted, waitSeen);
             waitingFor = undefined;
@@ -7295,7 +7360,7 @@ Inspect the complete current diff and specifically compare its delta from the re
           id: `merge-revise-${msgs.length}`,
           role: 'user',
           text: intentAuthorizedLanding
-            ? `${decision.detail ?? 'The pull request must be repaired before it can land'}\nInspect the live branch, repair it against the newest target, run the relevant tests, then call open_pr again. ${decision.repair?.preserveAuthorization === true
+            ? `${repeatedFailureHold ? `${REPEATED_REPAIR_NOTE}\n` : ''}${decision.detail ?? 'The pull request must be repaired before it can land'}\nInspect the live branch, repair it against the newest target, run the relevant tests, then call open_pr again. ${decision.repair?.preserveAuthorization === true
               ? frontHeldLanding
                 ? doOwnsIntegrationReview
                   ? 'The existing human intent authorization is preserved, and this task retains the front landing slot. The repaired exact candidate will run CI and return to this same Do conversation for verification before landing.'

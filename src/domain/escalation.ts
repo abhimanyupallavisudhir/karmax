@@ -84,3 +84,14 @@ export function isDelegationStop(error: string | undefined): boolean {
 export function isComputerChoiceEscalation(error: string | undefined): boolean {
   return typeof error === 'string' && (error.includes(BASIC_INTERNET_CANNOT_REACH) || error.includes(DISK_CANNOT_HOLD_DATA));
 }
+
+/** How a task says its computer's disk filled (world/disk.ts outOfDiskMessage),
+ * offering a bigger one: the work outgrew the disk people chose, never a
+ * defect of tavya's, so it is not reported as an error (tavya-error
+ * 88b6473390db0033: reported under the stack of whatever first needed a byte).
+ * Tasks of software-dev also carry it as `outOfDisk` on their view. */
+export const OUT_OF_DISK = "Out of disk: this task's computer filled";
+
+export function isOutOfDiskEscalation(error: string | undefined): boolean {
+  return typeof error === 'string' && error.includes(OUT_OF_DISK);
+}

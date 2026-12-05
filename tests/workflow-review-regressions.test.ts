@@ -58,7 +58,7 @@ vi.mock('@temporalio/workflow', async (importOriginal) => ({
 import { justDoV1_7 } from '../src/workflows/just-do.js';
 import { mergeOnlyV1_7 } from '../src/workflows/merge-only.js';
 import { softwareDevV1_20, softwareDevV1_26, softwareDevV1_27, softwareDevV1_28, softwareDevV1_29, softwareDevV1_30, subtaskRaiseText,
-  SILENT_TURN_NOTE, SILENT_TURN_DETAIL } from '../src/workflows/software-dev.js';
+  SILENT_TURN_NOTE, SILENT_TURN_DETAIL, REPEATED_REPAIR_NOTE } from '../src/workflows/software-dev.js';
 import { ActivityFailure, ApplicationFailure, RetryState } from '@temporalio/common';
 import { createAgentTurnLeaser } from '../src/workflows/agent-turn-lease.js';
 import { makeTurnPreparationActivities } from '../src/activities/turn-preparation.js';
@@ -399,6 +399,7 @@ function repeatedLandingFailure() {
     withdrawGithubPrs: vi.fn(async () => ({ withdrawn: [], reconciled: prs })),
     enqueueMerge: vi.fn(async () => wf.handlers.get('mergeGranted')!()),
     mergeQueuePosition: vi.fn(async () => ({ position: 0, total: 1 })),
+    proposeUpstream: vi.fn(async () => ({ prs: [], pending: [] })),
   });
   return { failure, input: { ...input, project: { repos: ['/tmp/repo'], remote: 'pr' }, recovery: {
     resumeStage: 'merge', messages: [], prs, world: { id: 'task', kind: 'worktree', root: '/tmp/test', branch: 'b', base: 'main' },
@@ -406,7 +407,77 @@ function repeatedLandingFailure() {
       lastRepairFingerprint: 'test/repo#1:abc:ci', repairAttempts: 1 } } } };
 }
 
-it('LT-12: an unchanged landing failure waits in the watcher, not a parent poll', async () => {
+// pramana #137 (2026-12-04): its repair merged the target into another
+// checkout, #273 kept conflicting, and the task waited "outside every
+// admission queue" for hours with nobody asked.
+describe('a landing failure unchanged after its repair', () => {
+  const conflict = () => {
+    const made = repeatedLandingFailure();
+    const failure = { ...made.failure, detail: 'Pull request test/repo#1 (checkout "repo", branch b) conflicts with the latest target or landing candidate.',
+      repair: { kind: 'conflict', preserveAuthorization: true, fingerprint: 'test/repo#1:abc:base:conflict' } };
+    wf.activities.mergeGithubPrs = vi.fn(async () => failure);
+    made.input.recovery.landing.lastRepairFingerprint = failure.repair.fingerprint;
+    return { failure, input: made.input };
+  };
+
+  it('is a landing hold for the person, saying the repair changed nothing, not a silent GitHub wait', async () => {
+    const { failure, input: landingInput } = conflict();
+    wf.startChild = () => { throw new Error('no GitHub watch: someone decides'); };
+    const holds: any[] = [];
+    wf.wait = () => {
+      const view = wf.handlers.get('view')!();
+      holds.push(structuredClone(view));
+      wf.handlers.get('cancel')!();
+    };
+    expect(await softwareDevV1_30(landingInput)).toEqual({ stage: 'cancelled' });
+    const hold = holds[0];
+    expect(hold).toMatchObject({ stage: 'merge', status: 'waiting', waitingFor: { kind: 'human', summary: 'The repair left the pull request unchanged' } });
+    expect(hold.waitingFor.audience).toContain('@creator');
+    expect(hold.waitingFor.detail).toContain(failure.detail);
+    expect(hold.waitingFor.detail).toMatch(/last repair did not change what fails/);
+    expect(hold.waitingFor.detail).toMatch(/Confirm to send it back to the agent/);
+    expect(hold.landing.detail).toBe(hold.waitingFor.detail);
+    expect(hold.actions.map((action: any) => action.name)).toEqual(expect.arrayContaining(['confirm', 'cancel']));
+    // Not charged: it was the same observation.
+    expect(hold.landing.repairAttempts).toBe(1);
+  });
+
+  it('Confirm sends it back to the agent, told its repair did not reach the pull request', async () => {
+    const { failure, input: landingInput } = conflict();
+    let held = false;
+    wf.wait = () => {
+      const view = wf.handlers.get('view')!();
+      if (!held && view.stage === 'merge') { held = true; wf.handlers.get('confirm')!(); return; }
+      wf.handlers.get('cancel')!();
+    };
+    wf.activities.runAgentTurn.mockImplementation(async () => ({ output: 'Looking.', providerCompleted: true, wait: { needsInput: {} } }));
+    wf.activities.accountPoolSize.mockResolvedValue(0);
+    expect(await softwareDevV1_30(landingInput)).toEqual({ stage: 'cancelled' });
+    const told = wf.activities.runAgentTurn.mock.calls[0]?.[0];
+    expect(told).toBeDefined();
+    const view = wf.handlers.get('view')!();
+    const texts = view.messages.map((m: any) => m.text as string);
+    expect(texts.some((text: string) => text.startsWith('A human authorized another automated integration-repair attempt'))).toBe(true);
+    const revise = texts.find((text: string) => text.startsWith(REPEATED_REPAIR_NOTE))!;
+    expect(revise).toContain(failure.detail);
+    expect(view.landing.lastRepairFingerprint).toBeUndefined();
+  });
+
+  it('a CI failure the repair left unchanged is a CI hold: Retry CI or Send to the agent', async () => {
+    const { input: landingInput } = repeatedLandingFailure();
+    const holds: any[] = [];
+    wf.wait = () => {
+      holds.push(structuredClone(wf.handlers.get('view')!()));
+      wf.handlers.get('cancel')!();
+    };
+    expect(await softwareDevV1_30(landingInput)).toEqual({ stage: 'cancelled' });
+    expect(holds[0]?.waitingFor).toMatchObject({ kind: 'human', reason: 'ci', summary: 'The repair left the pull request unchanged' });
+    expect(holds[0].waitingFor.detail).toMatch(/Retry CI runs the failed jobs again/);
+  });
+});
+
+it('LT-12: an unchanged landing failure waits in the watcher, not a parent poll (recorded before the hold)', async () => {
+  wf.absentPatches = new Set(['software-dev-repeated-landing-failure-hold-v1']);
   const { failure, input: landingInput } = repeatedLandingFailure();
   const watches: any[] = [];
   wf.startChild = (_type: unknown, options: any) => {
@@ -422,6 +493,7 @@ it('LT-12: an unchanged landing failure waits in the watcher, not a parent poll'
 });
 
 it('LT-12: historical landing polls back off while GitHub is unchanged', async () => {
+  wf.absentPatches = new Set(['software-dev-repeated-landing-failure-hold-v1']);
   const { input: landingInput } = repeatedLandingFailure();
   const polls: unknown[] = [];
   wf.wait = () => {
@@ -1994,6 +2066,76 @@ describe('a Do turn that asks nothing goes to Review (#1119)', () => {
     const told = views[0].messages.filter((m: any) => /without a question, so it went to Review, but the proposal is not ready/.test(m.text));
     expect(told).toHaveLength(2);
     expect(views[0]).toMatchObject({ stage: 'do', waitingFor: { kind: 'human', detail: REPORT } });
+  });
+
+  // pramana #137 (2026-12-04): "Next, I'll …" with 16 of its own work items
+  // open went to Review as the task's final proposal; Confirm would land it all.
+  describe('while its own work on the Status card is still open', () => {
+    const PROGRESS = 'F6b is merged and checks out. Next, I\'ll rebuild each source as a test.';
+    const OPEN = ['Rebuild each source as a test', 'Finish the coin work'];
+    const notes = (views: any[]) => (views.at(-1)?.messages ?? []).map((m: any) => m.text as string)
+      .filter((text: string) => text.startsWith('Your turn ended without open_pr, a pause or a question'));
+
+    it('is resumed once and told so, then waits for a person in Do, never Review', async () => {
+      const views = drive([{ output: PROGRESS, providerCompleted: true }]);
+      wf.activities.unfinishedWork = vi.fn(async () => OPEN);
+      await softwareDevV1_30(withRepo(HUMAN));
+      expect(doTurns()).toBe(2);
+      expect(wf.activities.unfinishedWork).toHaveBeenCalledWith('task');
+      expect(views.some((view) => view.stage === 'review')).toBe(false);
+      expect(wf.activities.openPr).not.toHaveBeenCalled();
+      // The note the second turn read: what is open, and what each way out does.
+      const note = notes(views)[0];
+      expect(notes(views)).toHaveLength(1);
+      expect(note).toContain('"Rebuild each source as a test", "Finish the coin work"');
+      expect(note).toMatch(/Confirm lands it and ends the task/);
+      expect(note).toMatch(/pause with needs_input/);
+      expect(note).not.toMatch(/open_pr with that branch/);
+      // Its second report waits for the person, with Open PR still theirs to press.
+      expect(views[0]).toMatchObject({ stage: 'do', status: 'waiting', waitingFor: { kind: 'human', detail: PROGRESS } });
+      expect(views[0].actions.map((action: any) => action.name)).toContain('openPr');
+    });
+
+    it('a person\'s answer earns a fresh note; once the work is done, the report goes to Review', async () => {
+      let answered = false;
+      const views = drive([{ output: PROGRESS, providerCompleted: true }], {
+        atWait: (view) => {
+          if (!answered && view.stage === 'do') { answered = true; wf.handlers.get('followUp')!({ id: 'u1', role: 'user', text: 'Go on.', ts: 2 }); return; }
+          wf.handlers.get('cancel')!();
+        },
+      });
+      let open = OPEN;
+      wf.activities.unfinishedWork = vi.fn(async () => open);
+      wf.activities.runAgentTurn.mockImplementation(async (args: any) => {
+        const turns = wf.activities.runAgentTurn.mock.calls.filter(([call]: any[]) => call.role === 'do').length;
+        // The fourth turn (after the answer and a second note) finishes the work.
+        if (turns >= 4) open = [];
+        return args.role === 'do' ? { output: turns >= 4 ? 'All done.' : PROGRESS, providerCompleted: true } : { output: '', providerCompleted: true };
+      });
+      await softwareDevV1_30(withRepo(HUMAN));
+      expect(doTurns()).toBe(4);
+      expect(notes(views)).toHaveLength(2);
+      expect(views.at(-1)).toMatchObject({ stage: 'review', waitingFor: { kind: 'human' } });
+    });
+
+    it('with several branches, the note offers a branch\'s pull request', async () => {
+      const views = drive([{ output: PROGRESS, providerCompleted: true }]);
+      wf.activities.unfinishedWork = vi.fn(async () => OPEN.slice(0, 1));
+      await softwareDevV1_30(withRepo(HUMAN, { project: { repos: ['/tmp/repo'], multiPr: true } }));
+      const note = notes(views)[0];
+      expect(note).toContain('1 item of your work');
+      expect(note).toMatch(/open_pr with that branch, and keep working/);
+    });
+
+    it('keeps runs started before it going to Review as their report', async () => {
+      wf.absentPatches = new Set(['software-dev-unfinished-work-not-report-v1']);
+      const views = drive([{ output: PROGRESS, providerCompleted: true }]);
+      wf.activities.unfinishedWork = vi.fn(async () => OPEN);
+      await softwareDevV1_30(withRepo(HUMAN));
+      expect(doTurns()).toBe(1);
+      expect(wf.activities.unfinishedWork).not.toHaveBeenCalled();
+      expect(views.at(-1)).toMatchObject({ stage: 'review', waitingFor: { kind: 'human' } });
+    });
   });
 
   it('keeps runs started before it (replayed or still going) waiting for input', async () => {
