@@ -15,12 +15,13 @@ SELECT json_build_object(
    'ord', ord, 'coordinator', coordinator)) FROM projects WHERE id IN (SELECT id FROM p)),
  'tasks', (SELECT json_agg(json_build_object('id', id, 'projectId', "projectId", 'listId', "listId", 'title', title, 'workflow', workflow,
    'workflowVersion', "workflowVersion", 'createdAt', "createdAt", 'ord', ord, 'completedAt', "completedAt", 'num', num, 'parentTaskId', "parentTaskId",
+   'lastView', json_build_object('pr', "lastView"::json->'pr', 'prs', "lastView"::json->'prs')::text,
    'params', json_strip_nulls(json_build_object('computer', params::json->'computer', 'coordinator', params::json->'coordinator', 'confirm', params::json->'confirm'))::text))
    FROM tasks WHERE id IN (SELECT id FROM t)),
  'events', (SELECT json_agg(json_build_object('seq', seq, 'taskId', "taskId", 'type', type, 'ts', ts, 'payload', payload) ORDER BY seq) FROM events
    WHERE "taskId" IN (SELECT id FROM t) AND ts >= (SELECT ts FROM since) AND type IN (
    -- metrics (src/platform/metrics.ts METRIC_EVENT_TYPES)
-   'view.updated', 'world.resized', 'world.hibernated', 'github.ci.rerun-requested', 'github.ci.target-red', 'github.ci.elsewhere-red',
+   'view.updated', 'world.resized', 'world.hibernated', 'world.auto-sized', 'github.ci.rerun-requested', 'github.ci.target-red', 'github.ci.elsewhere-red',
    'github.ci.repair-requested', 'github.ci.validation-current',
    -- attention (src/platform/attention.ts ATTENTION_EVENT_TYPES)
    'conversation.message', 'task.transition-requested', 'task.confirmation-voted', 'review.updated', 'permission.approval-requested',
@@ -36,6 +37,7 @@ SELECT json_build_object(
        'workflow_run', json_build_object('id', payload::json->'workflow_run'->'id', 'name', payload::json->'workflow_run'->'name',
        'head_branch', payload::json->'workflow_run'->'head_branch', 'event', payload::json->'workflow_run'->'event',
        'conclusion', payload::json->'workflow_run'->'conclusion', 'updated_at', payload::json->'workflow_run'->'updated_at',
+       'created_at', payload::json->'workflow_run'->'created_at', 'head_sha', payload::json->'workflow_run'->'head_sha',
        'html_url', payload::json->'workflow_run'->'html_url'))::text END) ORDER BY "receivedAt")
    FROM project_events WHERE "receivedAt" >= (SELECT ts FROM since)
      AND ((type = 'github.workflow_run.completed' AND "projectId" IN (SELECT id FROM p)) OR type = 'tavya.deployed')),

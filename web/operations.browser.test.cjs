@@ -35,13 +35,15 @@ const days = (values) => values;
 const METRICS = {
   organizationId: 'org_acme', period: { days: 7, from: '2026-11-27', to: '2026-12-03', previousFrom: '2026-11-20' },
   coverage: { from: '2026-11-03 12:00 UTC', previousPartial: false },
-  tasks: { started: cmp(40, 30), landed: cmp(30, 20), cancelled: cmp(2, 1), failed: cmp(6, 2), landedShare: cmp(0.79, 0.87),
+  tasks: { started: cmp(40, 30), landed: cmp(30, 20), reports: cmp(4, 2), cancelled: cmp(2, 1), failed: cmp(6, 2), abandoned: cmp(1, 0), open: cmp(3, 1), stuck: 1,
+    landedShare: cmp(0.83, 0.91), failures: [],
     hoursToLand: { median: cmp(2.5, 4), p90: cmp(20, 22) } },
   reliability: { turnAttempts: cmp(300, 280), restarts: cmp(12, 5), restartRate: cmp(0.04, 0.018), setupFailures: cmp(3, 0),
-    setupByCause: [{ cause: 'branch', label: 'The task’s branch does not exist', now: 3, prev: 0 }], resized: { memory: 4 }, failedByStage: { do: 3, setup: 3 } },
+    setupByCause: [{ cause: 'branch', label: 'The task’s branch does not exist', now: 3, prev: 0 }], resized: { memory: 4 }, stops: cmp(9, 2), stopsByStage: { do: 6, setup: 3 } },
   ci: { failures: { infrastructure: cmp(1, 0), shared: cmp(2, 0), own: cmp(9, 12) }, reruns: cmp(3, 1), rerunsByReason: {},
     hoursWaitedOnTarget: { total: cmp(3, 0), median: 1 }, defaultBranchRedHours: cmp(5, 0),
-    redNow: [{ repository: 'acme/web', workflow: 'web · Deploy', hours: 0.5, url: 'https://github.com/acme/web/actions/runs/9', projectId: 'web' },
+    releaseRunsFailing: [],
+    redNow: [{ repository: 'acme/web', workflow: 'web · Desktop', hours: 0.5, url: 'https://github.com/acme/web/actions/runs/9', projectId: 'web' },
       { repository: 'acme/web', workflow: 'web · CI', hours: 3, url: 'https://github.com/acme/web/actions/runs/8', projectId: 'web' }] },
   cost: { usd: cmp(300, 200), modelUsd: cmp(280, 190), computeUsd: cmp(20, 10), perLandedUsd: cmp(10, 10), byProject: [], byModel: [], byRole: [], basis: '' },
   attention: {},
@@ -50,7 +52,7 @@ const METRICS = {
     ciShared: Array(14).fill(0), ciInfrastructure: Array(14).fill(0), costUsd: Array(14).fill(20) } },
   weekly: { from: '2026-10-09', series: {} },
   incidents: [{ id: 'i1', rule: 'masterRed', label: 'Default branch red', scope: 'web · CI', projectId: 'web', openedAt: '2026-12-03 10:00 UTC',
-    summary: 'web · CI has failed on the default branch for 3.0 h (https://github.com/acme/web/actions/runs/8)', examples: [] },
+    summary: 'web · CI: CI has failed on the newest commit of the default branch for 3.0 h (https://github.com/acme/web/actions/runs/8)', examples: [] },
     { id: 'i2', rule: 'projectSetup', label: 'A project failing setup', scope: 'Storefront', projectId: 'web', openedAt: '2026-12-03 11:00 UTC',
     summary: '3 setup failures in the last 24 h (The task’s branch does not exist)', examples: [] }],
   thresholds: {},
@@ -107,9 +109,9 @@ const METRICS = {
     // Incidents first; the red branch that is already one is not listed twice, the one too young is.
     const alerts = await page.$$eval('.ops-alert', (els) => els.map((el) => [...el.children].map((child) => child.textContent.trim()).join(' | ')));
     assert.deepEqual(alerts, [
-      '! | Default branch red | web · CI has failed on the default branch for 3.0 h · run',
+      '! | Default branch red | web · CI: CI has failed on the newest commit of the default branch for 3.0 h · run',
       '! | A project failing setup · Storefront | 3 setup failures in the last 24 h (The task’s branch does not exist)',
-      '! | web · Deploy | red on the default branch for 30m · run']);
+      '! | web · Desktop | CI red on the default branch for 30m · run']);
     assert.equal(await page.locator('.ops-alert').first().locator('a').getAttribute('href'), 'https://github.com/acme/web/actions/runs/8');
     // Tiles: value, the change, and whether it is good news.
     const tiles = await page.$$eval('.ops-kpi', (els) => els.map((el) => {
@@ -120,7 +122,7 @@ const METRICS = {
     }));
     assert.deepEqual(tiles, [
       ['Landed', '30', '▲ 50% good', 'of 40 started'],
-      ['Failed', '6', '▲ 200% bad', '79% landed'],
+      ['Failed', '6', '▲ 200% bad', '83% landed'],
       ['Time to land', '2h 30m', '▼ 37% good', 'p90 20h'],
       ['Restarts', '4%', '▲ 122% bad', '12 of 300 turns'],
       ['Setup failures', '3', null, 'mostly branch missing'],

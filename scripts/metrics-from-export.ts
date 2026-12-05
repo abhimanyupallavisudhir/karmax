@@ -80,19 +80,23 @@ fs.writeFileSync(output, JSON.stringify({ report30, report7, incidents, told }, 
 const c = (v: { now: number | null; prev: number | null; change: number | null }) => `${v.now ?? '—'} (prev ${v.prev ?? '—'}${v.change != null ? `, ${v.change > 0 ? '+' : ''}${Math.round(v.change * 100)}%` : ''})`;
 const r = report30;
 console.log(`${organizationId}, 30 days to ${new Date(exportedAt).toISOString()} (${(data.events ?? []).length} events, ${(data.admissions ?? []).length} admissions, ${(data.usage ?? []).length} usage rows, ${(data.projectEvents ?? []).length} project events)`);
-console.log(`tasks: started ${c(r.tasks.started)} · landed ${c(r.tasks.landed)} · cancelled ${c(r.tasks.cancelled)} · failed ${c(r.tasks.failed)} · landed share ${c(r.tasks.landedShare)}`);
+for (const [label, report] of [['30 days', r], ['7 days', report7]] as const) {
+  const t = report.tasks;
+  console.log(`tasks (${label}): started ${c(t.started)} · landed ${c(t.landed)} (as a report ${c(t.reports)}) · failed ${c(t.failed)} (cancelled after failing ${c(t.abandoned)}) · cancelled ${c(t.cancelled)} · open ${c(t.open)} (stuck ${t.stuck}) · landed share ${c(t.landedShare)}`);
+  console.log(`  failures: ${t.failures.map((f) => `${f.task} ${f.outcome}`).join('; ') || 'none'}`);
+}
 console.log(`hours to land: median ${c(r.tasks.hoursToLand.median)} · p90 ${c(r.tasks.hoursToLand.p90)}`);
 console.log(`turns: attempts ${c(r.reliability.turnAttempts)} · restarts ${c(r.reliability.restarts)} · rate ${c(r.reliability.restartRate)}`);
 console.log(`setup failures ${c(r.reliability.setupFailures)} by cause ${r.reliability.setupByCause.map((x) => `${x.cause} ${x.now}/${x.prev}`).join(', ')}`);
-console.log(`failed by stage ${JSON.stringify(r.reliability.failedByStage)} · resized ${JSON.stringify(r.reliability.resized)}`);
+console.log(`stops ${c(r.reliability.stops)} by stage ${JSON.stringify(r.reliability.stopsByStage)} · resized ${JSON.stringify(r.reliability.resized)}`);
 console.log(`ci failures ${Object.entries(r.ci.failures).map(([k, v]) => `${k} ${c(v)}`).join(' · ')} · reruns ${c(r.ci.reruns)} ${JSON.stringify(r.ci.rerunsByReason)}`);
-console.log(`ci waited on target ${c(r.ci.hoursWaitedOnTarget.total)} h (median ${r.ci.hoursWaitedOnTarget.median}) · default branch red ${c(r.ci.defaultBranchRedHours)} h · red now ${JSON.stringify(r.ci.redNow)}`);
+console.log(`ci waited on target ${c(r.ci.hoursWaitedOnTarget.total)} h (median ${r.ci.hoursWaitedOnTarget.median}) · default branch red ${c(r.ci.defaultBranchRedHours)} h · red now ${JSON.stringify(r.ci.redNow)} · release runs failing ${JSON.stringify(r.ci.releaseRunsFailing)}`);
 console.log(`cost $${c(r.cost.usd)} · model ${c(r.cost.modelUsd)} · compute ${c(r.cost.computeUsd)} · per landed ${c(r.cost.perLandedUsd)}`);
 console.log('by project:', r.cost.byProject.map((x) => `${x.name} $${x.usd} / ${x.landed} landed`).join('; '));
 console.log('by model:', r.cost.byModel.map((x) => `${x.model} $${x.usd} (${x.turns} turns)`).join('; '));
 console.log('by role:', r.cost.byRole.map((x) => `${x.role} $${x.usd}`).join('; '));
 console.log(`attention: touches ${c(r.attention.touches)} · per landed ${c(r.attention.perLanded)} · avoidable ${c(r.attention.avoidableShare)} · approval wait h ${c(r.attention.approvalWaitHours)} · review fall-throughs ${c(r.attention.reviewFallThroughs)}`);
-console.log('weekly landed', r.weekly.series.landed.join(' '), '· failed', r.weekly.series.failed.join(' '), '· restarts', r.weekly.series.restarts.join(' '), '· setup', r.weekly.series.setupFailures.join(' '), '· $', (r.weekly.series.costUsd ?? []).join(' '));
+console.log(`weekly from ${r.weekly.from}: landed`, r.weekly.series.landed.join(' '), '· failed', r.weekly.series.failed.join(' '), '· cancelled', r.weekly.series.cancelled.join(' '), '· stops', r.weekly.series.stops.join(' '), '· restarts', r.weekly.series.restarts.join(' '), '· setup', r.weekly.series.setupFailures.join(' '), '· $', (r.weekly.series.costUsd ?? []).join(' '));
 console.log(`\nthresholds that would have fired (${incidents.length}):`);
 for (const incident of incidents) console.log(`  ${incident.rule}${incident.scope ? ` [${incident.scope}]` : ''}: ${incident.opened} → ${incident.closed ?? 'still open'} — ${incident.summary}`);
 await store.close();

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  elsewhereCandidates,
   decideCiFault, describeFailure, describeFault, nextInfrastructureRerunAt, triageFailedJobs,
   type ElsewhereFailure, type TargetEvidence,
 } from '../src/integrations/ci-triage.js';
@@ -114,5 +115,25 @@ describe('CI failure triage', () => {
 
   it('spaces infrastructure reruns out, then stops', () => {
     expect([0, 1, 2, 3].map((done) => nextInfrastructureRerunAt(0, done))).toEqual([60_000, 300_000, 1_200_000, undefined]);
+  });
+
+  // 2026-12-05: karmax · Mobile's manual release run on master (a Play upload
+  // for an app not created yet) failed while every push run was green. A
+  // release dispatch is not CI: it is never evidence that a failure is shared.
+  it('reads only other branches\' CI runs as evidence of a shared failure, never a manual release run', () => {
+    const at = '2026-12-03T02:09:10Z';
+    const run = (id: number, branch: string, event: string, conclusion = 'failure', headSha = `sha${id}`) =>
+      ({ id, branch, event, conclusion, headSha, updatedAt: at });
+    const ours = run(1, 'tavya/task_a', 'pull_request');
+    const picked = elsewhereCandidates([
+      ours,
+      run(47016390818, 'master', 'workflow_dispatch'),
+      run(3, 'master', 'schedule'),
+      run(4, 'tavya/task_b', 'pull_request'),
+      run(5, 'tavya/task_b', 'pull_request'),
+      run(6, 'tavya/task_c', 'pull_request', 'success'),
+      run(7, 'master', 'push'),
+    ], ours, Date.parse(at) - 86_400_000);
+    expect(picked.map((r) => r.id)).toEqual([4, 7]);
   });
 });

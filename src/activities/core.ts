@@ -144,6 +144,7 @@ import {
   unsharded,
   describeFailure,
   describeFault,
+  elsewhereCandidates,
   nextInfrastructureRerunAt,
   triageFailedJobs,
   type CiFault,
@@ -7507,15 +7508,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         // failure) per branch, at most five branches, from the last day.
         const elsewhereFailures = async (run: GithubActionsRun) => {
           const listed = await actions.listRuns(ref.slug, { workflow: run.workflowId || undefined, status: 'completed', perPage: 50 });
-          const since = (Date.parse(run.updatedAt) || now) - ELSEWHERE_WINDOW_MS;
-          const picked: GithubActionsRun[] = [];
-          for (const other of listed.runs) {
-            if (picked.length >= 5) break;
-            if (other.id === run.id || other.headSha === run.headSha || !other.branch || other.branch === run.branch) continue;
-            if (String(other.conclusion ?? '').toLowerCase() !== 'failure' || (Date.parse(other.updatedAt) || 0) < since) continue;
-            if (picked.some((seen) => seen.branch === other.branch)) continue;
-            picked.push(other);
-          }
+          // A manual release run failing (a store upload) is not CI failing: elsewhereCandidates reads CI runs only.
+          const picked = elsewhereCandidates(listed.runs, run, (Date.parse(run.updatedAt) || now) - ELSEWHERE_WINDOW_MS);
           const failures: Array<ElsewhereFailure & { signature: string }> = [];
           for (const other of picked) {
             const jobs = await triagedRun(other).catch(() => []);

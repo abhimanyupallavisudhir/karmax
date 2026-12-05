@@ -23086,9 +23086,10 @@ function operationsHtml(m) {
     restore: 'restore failed', install: 'install failed', credentials: 'sign-in or secret', provider: 'provider failed', timeout: 'timed out', other: 'other' };
   const failures = ci.failures;
   const tiles = [
-    tile('Landed', 'Tasks that reached Done (Ask and co-ordinator chats are not counted)', insNum(t.landed.now ?? 0), d(t.landed, 'up'),
+    tile('Landed', 'Tasks that reached Done, with a pull request or as a report; each task once (Ask and co-ordinator chats are not counted)', insNum(t.landed.now ?? 0), d(t.landed, 'up'),
       `of ${insNum(t.started.now ?? 0)} started`, series(m.daily.series.landed)),
-    tile('Failed', 'Times a task stopped on an error for someone to fix', insNum(t.failed.now ?? 0), d(t.failed, 'down'),
+    tile('Failed', `Tasks that ended failed: still failed, or cancelled after failing. A task retried and landed counts as landed; cancellations and open tasks are left out of the share${
+      r.stops?.now ? ` (stopped on an error ${r.stops.now}× in all)` : ''}`, insNum(t.failed.now ?? 0), d(t.failed, 'down'),
       t.landedShare.now != null ? `${pct(t.landedShare.now)} landed` : '', series(m.daily.series.failed)),
     tile('Time to land', 'Median time from a task starting to landing; p90 below', hours(t.hoursToLand.median.now), d(t.hoursToLand.median, 'down'),
       t.hoursToLand.p90.now != null ? `p90 ${hours(t.hoursToLand.p90.now)}` : ''),
@@ -23112,7 +23113,7 @@ function operationsHtml(m) {
     ...m.incidents.map((incident) => alert(`${incident.label}${incident.rule === 'projectSetup' ? ` · ${incident.scope}` : ''}`, said(incident.summary),
       `${incident.summary} — open since ${incident.openedAt}`)),
     ...ci.redNow.filter((red) => !m.incidents.some((incident) => incident.rule === 'masterRed' && incident.scope === red.workflow))
-      .map((red) => alert(red.workflow, `red on the default branch for ${esc(hours(red.hours))}${
+      .map((red) => alert(red.workflow, `CI red on the default branch for ${esc(hours(red.hours))}${
         red.url ? ` · <a href="${esc(red.url)}" target="_blank" rel="noopener">run</a>` : ''}`, 'Not long enough to tell the CEO yet')),
   ].join('');
   const tip = `How the organization’s work ran, by UTC day, against the ${days} days before. When a threshold fires, its CEO is told${
