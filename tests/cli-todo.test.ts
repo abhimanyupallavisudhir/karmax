@@ -31,7 +31,7 @@ it('lists, adds, ticks and deletes a task\'s to-dos', async () => {
 it('writes bodies, reorders, and lists what the task waits on with where to answer it', async () => {
   const f = await cliFixture(cleanups);
   await f.store.setOrganizationMembership(f.project.organizationId!, 'alice', 'member');
-  // Its wait asks its creator, the CLI's person (a wait naming nobody asks nobody: wiki features/permission-engine D11).
+  // Its wait asks its creator, the CLI's person (a wait naming nobody asks nobody: wiki features/permission-engine D12).
   const task = await f.store.createTask({ projectId: f.project.id, title: 'Ship', workflow: 'software-dev', workflowVersion: '1.30.0', params: { prompt: 'p' },
     createdBy: { kind: 'user', userId: 'alice' } });
   await f.store.numberTask(task.id);
