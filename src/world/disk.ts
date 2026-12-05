@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import type { World } from './types.js';
+import { OUT_OF_DISK } from '../domain/escalation.js';
 
 /**
  * A world's disk (wiki features/computers, "Running out of disk"): measured by
@@ -168,5 +169,5 @@ export function outOfDiskMessage({ disk, maxDiskGb, taskId, detail }:
     ? ` It already has the largest disk this account allows (${maxDiskGb} GB): free space in its terminal.`
     : ` Bigger disk${maxDiskGb != null ? ` (up to ${maxDiskGb} GB)` : ''} fixes it (POST /api/tasks/${taskId}/bigger-disk).`;
   const cause = detail?.trim() ? ` Last error: ${detail.trim().split('\n')[0]!.slice(0, 240)}` : '';
-  return `Out of disk: this task's computer filled ${total != null ? `its ${total} GB disk` : 'its disk'}, so its agent stopped.${grow}${cause}`;
+  return `${OUT_OF_DISK} ${total != null ? `its ${total} GB disk` : 'its disk'}, so its agent stopped.${grow}${cause}`;
 }
