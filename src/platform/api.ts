@@ -24,6 +24,7 @@ import { Store, slugify, type CollaborationRequest, type PersonDelegationScope }
 import { TokenAuthority, type HumanDelegationArgs, type RevokedBy, type ScopedToken } from './tokens.js';
 import { TOOL_CAPABILITY, Capability, IRREVERSIBLE_CAPABILITIES, ORGANIZATION_WIKI_WRITE_DENIED, allows, attenuate, heldBackCapabilities, withoutCapabilities } from './capabilities.js';
 import { engineFor, type Decision } from './authz/index.js';
+import { intendedDisagreement } from './authz/shadow.js';
 import { ORGANIZATION_OWNER_CAPABILITY, PROJECT_OWNER_CAPABILITY, ownerAuthority } from './owner-authority.js';
 import { AppGrants, sessionCapabilities } from '../auth/app-grants.js';
 import { WORKFLOW_TYPE, SIG, pinnedType, TASK_WORKFLOW_TASK_TIMEOUT } from '../workflows/names.js';
@@ -180,6 +181,12 @@ export { CapabilityError, NotFoundError, ValidationError } from './errors.js';
 
 /** Signals a person or agent may send to a task; a workflow may offer more as
  *  declared actions (`TaskView.actions`, kind 'signal'). */
+// D7 (wiki features/permission-engine § Disagreements), at decideTaskRequest's `connection.view` comparator:
+// an agent may not connect an account its task asked for (the rule's `connection.person` step); the old view
+// let it because it holds task:edit. Only that refusal is intended; any other disagreement there still fails.
+intendedDisagreement('connection.view', 'D7: an agent cannot connect an account (connection.person); the old view allowed it with task:edit',
+  (outcome) => !outcome.engine && outcome.legacy && Array.isArray(outcome.detail.rules) && outcome.detail.rules.includes('connection.person'));
+
 const PUBLIC_TASK_SIGNALS = new Set<string>([SIG.followUp, SIG.confirm, SIG.openPr, SIG.cancel, SIG.retry]);
 /** Workflows whose tasks have an agent to keep messages for (wiki features/queued-messages). */
 const QUEUEING_WORKFLOWS = new Set<string>(['software-dev', 'goal', 'just-do']);
@@ -4931,7 +4938,8 @@ export class KarmaxApi {
             ownerProjectId: raw.kind === 'project-account' ? c.ownerProjectId : undefined, offers: c.offers, label: c.label },
           ...(owners?.length ? { offeredOwners: owners } : {}) } as never);
         const decide = await judge('approve');
-        await this.authz.shadow('connection.view', decide, async () => {
+        // An agent's refusal here is D7, registered as intended at the top of this file.
+        await this.authz.shadow('connection.view', asker, decide, async () => {
           // A request for people's own accounts: their owners decide (wiki features/personal-items).
           const owners = raw.kind === 'connection' && c.offers?.length ? await offeredOwners(this.deps.store, c) : undefined;
           if (owners?.length) {
@@ -4948,9 +4956,10 @@ export class KarmaxApi {
           ...(ignore.allow ? { dismissRoute: { method: 'POST', path: `/api/connections/${encodeURIComponent(c.id)}/dismiss${org}` } } : {}) };
       }
       case 'repository-access': {
-        const decision = await this.authz.authorize(await this.authz.principalOf(reader, token), { kind: 'decide-request',
+        const asker = await this.authz.principalOf(reader, token);
+        const decision = await this.authz.authorize(asker, { kind: 'decide-request',
           type: 'repository-access', verb: 'approve', organizationId, request: raw.request } as never);
-        await this.authz.shadow('repository-access.view', decision, async () => !!userId && raw.request.approvers.some((approver) => approver.userId === userId),
+        await this.authz.shadow('repository-access.view', asker, decision, async () => !!userId && raw.request.approvers.some((approver) => approver.userId === userId),
           { requestId: raw.request.id });
         return { mayDecide: decision.allow, ...(!decision.allow && decision.whoCanGrantText ? { waitingOn: decision.whoCanGrantText } : {}),
           ...(decision.allow ? { dismissRoute: resolve('/api/repository-access-requests', raw.request.id) } : {}) };
@@ -4975,7 +4984,7 @@ export class KarmaxApi {
         const asker = await this.authz.principalOf(reader, token);
         const decide = await this.authz.authorize(asker, { kind: 'decide-request', type: 'spend', verb: 'approve', organizationId,
           request: { ...raw.request, projectId: task.projectId }, ...(card ? { card } : {}) } as never);
-        await this.authz.shadow('spend.view', decide, async () => {
+        await this.authz.shadow('spend.view', asker, decide, async () => {
           if (card?.scope === 'user' && card.scopeId) {
             const decider = await personalDecider(this.deps.store, reader, card.scopeId, organizationId);
             return decider === 'owner' || (decider === 'avatar' && normalizeSharing(card.sharing).decides === 'avatar');
@@ -5018,9 +5027,9 @@ export class KarmaxApi {
     const judge = (verb: 'approve' | 'deny' | 'dismiss') => this.authz.authorize(reader,
       { kind: 'decide-request', type: 'credential', request, organizationId, verb } as never);
     const [approve, deny, dismiss] = [await judge('approve'), await judge('deny'), await judge('dismiss')];
-    await this.authz.shadow('vault.request.view', approve, async () => !!(await this.legacyCredentialDecisionView(token, caller, request, organizationId, scope)).mayApprove,
+    await this.authz.shadow('vault.request.view', reader, approve, async () => !!(await this.legacyCredentialDecisionView(token, caller, request, organizationId, scope)).mayApprove,
       { requestId: request.id, verb: 'approve' });
-    await this.authz.shadow('vault.request.view.deny', deny, async () => !!(await this.legacyCredentialDecisionView(token, caller, request, organizationId, scope)).mayDeny,
+    await this.authz.shadow('vault.request.view.deny', reader, deny, async () => !!(await this.legacyCredentialDecisionView(token, caller, request, organizationId, scope)).mayDeny,
       { requestId: request.id, verb: 'deny' });
     const waitingOn = approve.allow ? undefined : approve.whoCanGrantText
       ?? (approve.whoCanGrant?.length ? await this.authz.names(approve.whoCanGrant) : undefined);

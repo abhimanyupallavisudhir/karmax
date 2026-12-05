@@ -3,8 +3,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { Store } from '../src/store/db.js';
-import { allowed } from '../src/platform/authz/decision.js';
-import { flushShadowCounts, intendedDisagreement, recordShadow, shadowCounts, storedShadowCounts } from '../src/platform/authz/shadow.js';
+import { allowed, refused, step } from '../src/platform/authz/decision.js';
+import { flushShadowCounts, intendedDisagreement, recordShadow, shadowCounts, storedShadowCounts, takeDisagreements } from '../src/platform/authz/shadow.js';
+import { CONNECTION_PREFIX } from '../src/integrations/connection-requests.js';
 import { stubGateway } from './helpers/stub-gateway.js';
 import { AuthorizationService, projectScope } from '../src/platform/authorization.js';
 import { KarmaxApi } from '../src/platform/api.js';
@@ -163,42 +164,115 @@ describe.each(storeBackends)('the permission engine ($name)', ({ name, open }) =
   it('keeps shadow counts per site and UTC day in the store, merged across processes', async () => {
     const f = await fixture();
     const site = `test.durable.${name}`;
-    intendedDisagreement(site, 'a test site whose disagreement is deliberate');
+    intendedDisagreement(site, 'a test site whose disagreement is deliberate', (outcome) => outcome.engine && !outcome.legacy);
     const today = new Date().toISOString().slice(0, 10);
-    for (let i = 0; i < 3; i++) await f.engine.shadow(site, allowed(), async () => true);
-    await f.engine.shadow(site, allowed(), async () => false);
+    const person = { kind: 'person' as const };
+    for (let i = 0; i < 3; i++) await f.engine.shadow(site, person, allowed(), async () => true);
+    await f.engine.shadow(site, person, allowed(), async () => false);
     expect(await f.store.kvGet(`authz-shadow:${today}:${site}`)).toBeUndefined(); // the hot path only counts in memory
     await flushShadowCounts();
-    expect(JSON.parse((await f.store.kvGet(`authz-shadow:${today}:${site}`))!)).toEqual({ agreed: 3, disagreed: 1 });
-    expect(shadowCounts()[site]).toMatchObject({ agreed: 3, disagreed: 1, intended: 'a test site whose disagreement is deliberate' });
+    expect(JSON.parse((await f.store.kvGet(`authz-shadow:${today}:${site}`))!)).toEqual({ agreed: 3, disagreed: 0, intended: 1 });
+    expect(shadowCounts()[site]).toEqual({ agreed: 3, disagreed: 0, intended: 1 });
 
     // Another process (the worker) flushes the same key between this one's read and its write: neither overwrites the other.
-    await f.engine.shadow(site, allowed(), async () => true);
+    await f.engine.shadow(site, person, allowed(), async () => true);
     const compareAndSet = f.store.kvCompareAndSet.bind(f.store);
     let raced = false;
     f.store.kvCompareAndSet = async (key, expected, next) => {
       if (!raced && key === `authz-shadow:${today}:${site}`) {
         raced = true;
-        await compareAndSet(key, expected, JSON.stringify({ agreed: 13, disagreed: 1 }));
+        await compareAndSet(key, expected, JSON.stringify({ agreed: 13, disagreed: 1, intended: 1 }));
       }
       return compareAndSet(key, expected, next);
     };
     await flushShadowCounts();
     f.store.kvCompareAndSet = compareAndSet;
     expect(raced).toBe(true);
-    expect(JSON.parse((await f.store.kvGet(`authz-shadow:${today}:${site}`))!)).toEqual({ agreed: 14, disagreed: 1 });
+    expect(JSON.parse((await f.store.kvGet(`authz-shadow:${today}:${site}`))!)).toEqual({ agreed: 14, disagreed: 1, intended: 1 });
 
     // Each outcome counts on its own UTC day; `since` leaves out earlier days.
     await recordShadow({ site, engine: true, legacy: true, detail: {}, at: Date.UTC(2026, 10, 30, 23, 59) }, undefined, f.store);
-    await recordShadow({ site, engine: false, legacy: true, detail: {}, at: Date.UTC(2026, 11, 1, 0, 1) }, undefined, f.store);
+    await recordShadow({ site, engine: true, legacy: false, detail: {}, at: Date.UTC(2026, 11, 1, 0, 1) }, undefined, f.store);
     await flushShadowCounts();
     const stored = await storedShadowCounts(f.store);
-    expect(stored.byDay['2026-11-30']![site]).toEqual({ agreed: 1, disagreed: 0 });
-    expect(stored.byDay['2026-12-01']![site]).toEqual({ agreed: 0, disagreed: 1 });
-    expect(stored.total[site]).toMatchObject({ agreed: 15, disagreed: 2, days: 3, intended: 'a test site whose disagreement is deliberate' });
+    expect(stored.byDay['2026-11-30']![site]).toEqual({ agreed: 1, disagreed: 0, intended: 0 });
+    expect(stored.byDay['2026-12-01']![site]).toEqual({ agreed: 0, disagreed: 0, intended: 1 });
+    expect(stored.total[site]).toEqual({ agreed: 15, disagreed: 1, intended: 2, days: 3 });
     const since = await storedShadowCounts(f.store, '2026-12-01');
     expect(Object.keys(since.byDay)).not.toContain('2026-11-30');
-    expect(since.total[site]).toMatchObject({ agreed: 14, disagreed: 2, days: 2 });
+    expect(since.total[site]).toEqual({ agreed: 14, disagreed: 1, intended: 2, days: 2 });
+  });
+
+  // #1215 reads a week of staging's disagreements: each must say which rule decided, without reconstructing it from other audit rows.
+  it('records why the engine decided in each disagreement: its rules, what was missing and the principal\'s kind, never their words', async () => {
+    const f = await fixture();
+    const site = `test.why.${name}`;
+    const audited: Array<Record<string, unknown>> = [];
+    const audit = f.authorization.audit.bind(f.authorization);
+    f.authorization.audit = async (principalId, action, scopeKey, detail = {}) => {
+      if (action === 'authz.disagreement') audited.push(detail);
+      return audit(principalId, action, scopeKey, detail);
+    };
+    const dana = (await f.engine.principal(await f.tokenFor('dana')))!;
+    const decision = refused([step('principal', true, 'Dana Dev, from her session'), step('capability', false, 'task:edit is not held in Payroll')],
+      { capability: 'task:edit', text: 'missing task:edit in Payroll' });
+    await f.engine.shadow(site, dana, decision, async () => true, { requestId: 'req_1' });
+    const [kept, ...more] = takeDisagreements();
+    expect(more).toEqual([]);
+    const why = { requestId: 'req_1', principal: 'person', rules: ['principal', 'capability'], missing: 'task:edit' };
+    expect(kept).toMatchObject({ site, engine: false, legacy: true, detail: why });
+    expect(audited).toEqual([{ site, engine: false, legacy: true, ...why }]);
+    expect(JSON.stringify([kept, audited])).not.toMatch(/Dana|Payroll|session/);
+  });
+
+  it('counts a disagreement as intended only when its predicate matches; any other at that site is still a failure', async () => {
+    const f = await fixture();
+    const site = `test.precise.${name}`;
+    intendedDisagreement(site, 'an old bug the engine fixes', (outcome) => !outcome.engine && outcome.legacy
+      && (outcome.detail.rules as string[]).includes('test.fixed'));
+    const audited: string[] = [];
+    const audit = f.authorization.audit.bind(f.authorization);
+    f.authorization.audit = async (principalId, action, scopeKey, detail = {}) => {
+      if (action === 'authz.disagreement') audited.push(String(detail.site));
+      return audit(principalId, action, scopeKey, detail);
+    };
+    const agent = { kind: 'task-agent' as const };
+    await f.engine.shadow(site, agent, refused([step('test.fixed', false, 'fixed')]), async () => true);
+    expect(takeDisagreements()).toEqual([]);
+    expect(audited).toEqual([]);
+    await f.engine.shadow(site, agent, refused([step('capability', false, 'other')]), async () => true);
+    await f.engine.shadow(site, agent, allowed(step('test.fixed', true, 'fixed')), async () => false);
+    expect(takeDisagreements().map((outcome) => [outcome.site, outcome.engine, outcome.detail.rules]))
+      .toEqual([[site, false, ['capability']], [site, true, ['test.fixed']]]);
+    expect(audited).toEqual([site, site]);
+    expect(shadowCounts()[site]).toEqual({ agreed: 0, disagreed: 2, intended: 1 });
+  });
+
+  // D7 (wiki features/permission-engine): the six disagreements staging saw at connection.view in December 2026.
+  it('D7: an agent reading its own task\'s connection request is an intended disagreement at connection.view, counted apart', async () => {
+    const f = await fixture();
+    // As on staging: the asking task acts at a level that holds task:edit, which the old view let decide it.
+    const task = await f.api.createTask(await f.tokenFor('ada'), { projectId: f.project.id, workflow: 'just-do', title: 'Read mail',
+      prompt: 'Read the inbox.', authorization: { level: 'maintainer', scope: 'projects', projectIds: [f.project.id] } });
+    const id = `conn_d7_${name}`;
+    await f.store.kvSet(CONNECTION_PREFIX + id, JSON.stringify({ id, organizationId: 'org_personal', toolkit: 'gmail', label: 'Gmail',
+      projectIds: [f.project.id], taskId: task.id, status: 'requested', why: 'to read the inbox', createdAt: Date.now(), updatedAt: Date.now() }));
+    const stored = (await f.store.getTask(task.id))!.params._authorization as { delegationId: string; capabilities: string[] };
+    const agent = (await f.tokens.mint({ taskId: task.id, profileId: 'do-default', role: 'do', principal: 'user:ada',
+      projectId: f.project.id, organizationId: 'org_personal', ceiling: ['*'], grantorCaps: stored.capabilities,
+      delegationId: stored.delegationId })).token;
+    expect((await f.engine.check(agent, 'task:edit', { projectId: f.project.id, organizationId: 'org_personal' })).ok).toBe(true);
+    const before = shadowCounts()['connection.view'] ?? { agreed: 0, disagreed: 0, intended: 0 };
+    const { items } = await f.api.listTodos(agent, task.id);
+    expect(items.find((item) => item.requestId === id)).toMatchObject({ kind: 'connection', mayDecide: false });
+    expect(takeDisagreements()).toEqual([]);
+    expect(shadowCounts()['connection.view']).toEqual({ ...before, intended: before.intended + 1 });
+
+    // Any other disagreement at the same site is not D7: still audited, kept, and a failure of the suite.
+    await f.engine.shadow('connection.view', { kind: 'task-agent' }, refused([step('capability', false, 'project:owner is not held')]), async () => true);
+    expect(takeDisagreements().map((outcome) => [outcome.site, outcome.detail.rules])).toEqual([['connection.view', ['capability']]]);
+    await f.engine.shadow('connection.view', { kind: 'person' }, allowed(step('connection.person', true, 'a person')), async () => false);
+    expect(takeDisagreements().map((outcome) => outcome.site)).toEqual(['connection.view']);
   });
 
   it('writes nothing when shadow mode is off (production)', async () => {
@@ -206,7 +280,7 @@ describe.each(storeBackends)('the permission engine ($name)', ({ name, open }) =
     const site = `test.durable-off.${name}`;
     const before = process.env.KARMAX_AUTHZ_SHADOW;
     process.env.KARMAX_AUTHZ_SHADOW = '0';
-    try { await f.engine.shadow(site, allowed(), async () => true); }
+    try { await f.engine.shadow(site, { kind: 'person' }, allowed(), async () => true); }
     finally { process.env.KARMAX_AUTHZ_SHADOW = before; }
     await flushShadowCounts();
     expect(await f.store.kvEntries('authz-shadow:')).toEqual([]);
@@ -224,7 +298,7 @@ describe('shadow counts survive a restart (#1244)', () => {
       await recordShadow({ site: 'test.restart', engine: true, legacy: true, detail: {}, at }, undefined, store);
       await store.close();
       const reopened = await Store.create(file);
-      expect(await reopened.kvGet('authz-shadow:2026-12-03:test.restart')).toBe(JSON.stringify({ agreed: 1, disagreed: 0 }));
+      expect(await reopened.kvGet('authz-shadow:2026-12-03:test.restart')).toBe(JSON.stringify({ agreed: 1, disagreed: 0, intended: 0 }));
       await reopened.close();
     } finally { fs.rmSync(dir, { recursive: true, force: true }); }
   });
@@ -232,8 +306,10 @@ describe('shadow counts survive a restart (#1244)', () => {
   it('GET /api/authorization/engine returns the stored counts by day and in total, keeping counts since boot', async () => {
     const h = await stubGateway();
     try {
+      // Stored before intended disagreements were counted apart: they read as none.
       await h.store.kvSet('authz-shadow:2026-12-01:spend.view', JSON.stringify({ agreed: 4, disagreed: 0 }));
       await h.store.kvSet('authz-shadow:2026-12-02:spend.view', JSON.stringify({ agreed: 2, disagreed: 1 }));
+      await recordShadow({ site: 'connection.view', engine: false, legacy: true, detail: { rules: ['connection.person'] }, at: Date.UTC(2026, 11, 2, 9) }, undefined, h.store);
       await recordShadow({ site: 'connection.view', engine: true, legacy: true, detail: {}, at: Date.UTC(2026, 11, 2, 8) }, undefined, h.store);
       const { token } = await h.tokens.mintPrincipal('user:ops', ['diagnostic:read']);
       const read = async (query = '') => {
@@ -245,13 +321,17 @@ describe('shadow counts survive a restart (#1244)', () => {
       expect(all.body.shadow).toBeTypeOf('object');
       // Counted in memory a moment ago, but read as stored: the read flushes this process's counts first.
       expect(all.body.shadowByDay).toEqual({
-        '2026-12-01': { 'spend.view': { agreed: 4, disagreed: 0 } },
-        '2026-12-02': { 'spend.view': { agreed: 2, disagreed: 1 }, 'connection.view': { agreed: 1, disagreed: 0 } },
+        '2026-12-01': { 'spend.view': { agreed: 4, disagreed: 0, intended: 0 } },
+        '2026-12-02': { 'spend.view': { agreed: 2, disagreed: 1, intended: 0 }, 'connection.view': { agreed: 1, disagreed: 0, intended: 1 } },
       });
-      expect(all.body.shadowTotal['spend.view']).toEqual({ agreed: 6, disagreed: 1, days: 2 });
+      expect(all.body.shadowTotal['spend.view']).toEqual({ agreed: 6, disagreed: 1, intended: 0, days: 2 });
+      expect(all.body.shadowTotal['connection.view']).toEqual({ agreed: 1, disagreed: 0, intended: 1, days: 1 });
+      expect(all.body.shadow['connection.view']).toMatchObject({ intended: expect.any(Number) });
+      // What each site's intended disagreements are, as registered beside its comparator.
+      expect(all.body.intendedDisagreements['connection.view']).toEqual([expect.stringMatching(/^D7\b/)]);
       const since = await read('?since=2026-12-02');
       expect(Object.keys(since.body.shadowByDay)).toEqual(['2026-12-02']);
-      expect(since.body.shadowTotal['spend.view']).toEqual({ agreed: 2, disagreed: 1, days: 1 });
+      expect(since.body.shadowTotal['spend.view']).toEqual({ agreed: 2, disagreed: 1, intended: 0, days: 1 });
       expect((await read('?since=yesterday')).status).toBe(400);
     } finally { await h.close(); }
   });
