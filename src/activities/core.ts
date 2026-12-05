@@ -223,7 +223,7 @@ import { ERROR_EVENT_TYPE, errorFingerprint, reportError, taskFailure } from '..
 import { isCapacityEscalation, isComputerChoiceEscalation, isDelegationWithdrawal, isProviderOutageEscalation } from '../domain/escalation.js';
 import { screenEnvironment, skippedEnvNotice, type SkippedEnv } from '../util/work-env.js';
 import { SESSION_RENEWED_TITLES, longRunningOn } from '../domain/long-running.js';
-import { NOTES_MARKER, addCost, addUsage, briefingFor, notesNoticeKey, notesPinFor, pinNotes, pinnedNotes, planLongRunningTurn, readMeter, recordMeter } from './long-running.js';
+import { NOTES_MARKER, addCost, addUsage, briefingFor, longRunningToldKey, notesNoticeKey, sessionModeNote, notesPinFor, pinNotes, pinnedNotes, planLongRunningTurn, readMeter, recordMeter } from './long-running.js';
 
 /** How often staging records its progress as a task event. */
 const STAGING_PROGRESS_EVERY_MS = 5_000;
@@ -4197,10 +4197,15 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       // its session began: editing them never invalidates a running session's
       // prompt cache. The marker is filled in just before the provider call.
       const notesPin = longRunning ? await notesPinFor(store, deps.contentDir ?? paths().content, args.taskId, args.task.projectId).catch(() => undefined) : undefined;
+      const notesEmpty = !!notesPin && !(await notesPin.read().catch(() => undefined))?.body;
+      // A fork's first turn holds its source's whole conversation, whatever
+      // carried it (a native fork, a converted history, the replayed text), and
+      // is never renewed below: a briefing would keep only its last exchanges.
+      const inheritsConversation = !!spec?.resumeFrom && !args.session;
       const longRunningPlan = longRunning && !resumedActivityAttempt && !stoppedResumed && !fork && !forkNotice
         ? await planLongRunningTurn(store, { taskId: conversationTaskId, speaker, params: turnParams,
           messages, ...(session ? { session } : {}), ...(deliveredMessages !== undefined ? { deliveredMessages } : {}), now: turnStartedAt,
-          notesEmpty: !(await notesPin?.read().catch(() => undefined))?.body })
+          notesEmpty })
           .catch((error) => { console.warn(`[karmax] ${args.taskId}: long-running plan failed, resuming as before:`, error instanceof Error ? error.message : error); return undefined; })
         : undefined;
       let projectInstructions: string | undefined;
@@ -4437,6 +4442,17 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       if (args.role === 'do' && !resumedActivityAttempt && messages.length > (deliveredMessages ?? 0)) {
         const notes: string[] = [];
         if (longRunningPlan?.meter && !longRunningPlan.reason && !deps.adapters.get(profile.provider)?.ownContextMeter) notes.push(longRunningPlan.meter);
+        // Long-running, in a session that began without it (switched on since,
+        // or forked): how the mode works, once — a Codex thread keeps the
+        // instructions it started with — unless the agent switched it on in
+        // this session and read it in long_running's answer. With empty Notes,
+        // also to write them from what this session holds: nothing else keeps it.
+        if (longRunning && !longRunningPlan?.reason) {
+          const note = sessionModeNote({ session, notesEmpty, inheritsConversation, meter: previousMeter,
+            pinned: !!session && (await pinnedNotes(store, conversationTaskId, speaker, session)) !== undefined,
+            toldAt: Number(await store.kvGet(longRunningToldKey(args.taskId)).catch(() => undefined)) || 0 });
+          if (note) notes.push(note);
+        }
         const edited = longRunning && !longRunningPlan?.reason ? await store.kvGet(notesNoticeKey(args.taskId)).catch(() => undefined) : undefined;
         if (edited) { notes.push(`${edited} edited your Notes since you last read them (read_notes shows them).`); await store.kvDelete(notesNoticeKey(args.taskId)); }
         // A session compacted outside long-running mode: suggest it, once.
