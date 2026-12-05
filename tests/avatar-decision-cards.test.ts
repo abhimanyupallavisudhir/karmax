@@ -16,7 +16,7 @@ import { CredentialBroker } from '../src/autonomy/broker.js';
 import { VaultItems } from '../src/autonomy/vault-items.js';
 import { setPersonalAvatar } from '../src/platform/personal-owner.js';
 import { findFreePortFrom } from '../src/util/ports.js';
-import { avatarDecision, avatarTitle, oneLineReason, readAvatarCall, recordAvatarCall, recordAvatarDecision } from '../src/platform/avatar-decisions.js';
+import { askingTaskLine, avatarDecision, avatarTitle, oneLineReason, readAvatarCall, recordAvatarCall, recordAvatarDecision } from '../src/platform/avatar-decisions.js';
 import { avatarDecisionWords } from '../src/domain/avatar-decision.js';
 import { requestAsks } from '../src/domain/task-asks.js';
 
@@ -154,6 +154,34 @@ describe('a request an Avatār decides', () => {
     // It survives a restart: it is the store's, read again from scratch.
     expect(await readAvatarCall(store, { taskId: janes.id, requestId: asked.requestId })).toMatchObject({ avatarId: avatar.id, taskId: decider!.id,
       decided: { action: 'task', reason } });
+  });
+
+  it('names the asking task by id and project: an Avatār in another project, where its #number is another task, cannot mistake it', async () => {
+    // Deploy run 47475053895: the canary's Avatār, in the CEO project, read "task #4" (B, of a Shop project) as its own #4 and denied it.
+    const ceo = await store.createProject('Home', {}, org);
+    const avatar = await store.createTask({ projectId: ceo.id, title: 'Abhi’s Avatār', workflow: 'just-do', workflowVersion: '1',
+      params: { prompt: 'decide for me', avatar: { callableBy: [], roles: ['confirm'] } }, createdBy: { kind: 'user', userId: 'abhi' } });
+    await store.numberTask(avatar.id);
+    await setPersonalAvatar(store, 'abhi', org, avatar.id);
+    const item = await VaultItems.personal(store, broker, 'abhi', directory).save({ type: 'login', label: 'general/apple_id', domains: ['apple.com'],
+      sharing: { decides: 'avatar' }, secrets: { password: 'pw' } });
+    const janes = await running('jane', 'Ship the iOS build');
+    expect(janes.num).toBe((await store.getTask(avatar.id))!.num);
+    const asked = (await call(await agent(janes.id, 'jane'), 'POST', '/api/vault/requests', { itemId: item.id, mode: 'use', why: 'sign in to App Store Connect' })).body;
+    expect(asked.status).toBe('needs_approval');
+    const decider = (await store.listTasks(ceo.id)).find((task) => task.params?._avatarRole === 'decide');
+    const prompt = String(decider!.params.prompt);
+    expect(prompt).toContain(`The task this is about: ${janes.id}, #${janes.num} of project ${shop.id}, not #${janes.num} of your own project. `
+      + 'Task numbers count per project, so read it by that id (get_task, get_conversation).');
+    // The reason it is asked for still ends the prompt.
+    expect(prompt.trimEnd().endsWith('never quote a secret.')).toBe(true);
+  });
+
+  it('says the asking task is of the Avatār\'s own project when it is, and words a task without a number', () => {
+    const task = { id: 'task_b', num: 4, projectId: 'proj_shop' };
+    expect(askingTaskLine(task, 'proj_shop')).toBe('The task this is about: task_b, #4 of this project. '
+      + 'Task numbers count per project, so read it by that id (get_task, get_conversation).');
+    expect(askingTaskLine({ ...task, num: null }, 'proj_ceo')).toMatch(/^The task this is about: task_b, in project proj_shop\. /);
   });
 
   it('says so when the Avatār denies, or its task ends without deciding — keeping the link, and leaving the people to decide', async () => {
