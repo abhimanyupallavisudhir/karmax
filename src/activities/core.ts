@@ -85,6 +85,7 @@ import { FOLLOW_UP_JOURNAL_TYPES, followUpMark } from './follow-up-wakes.js';
 import { acquireAgentSlot, awaitAgentResources, AgentResourcesUnavailableError } from './agent-slots.js';
 import { assemblePrompt } from '../agent/prompt.js';
 import { TaskTodos } from '../platform/task-todos.js';
+import { todoClosed } from '../domain/todos.js';
 import { consoleOrigin, organizationPath, projectPath, taskPath } from '../domain/console-links.js';
 import { GLOBAL_INSTRUCTIONS } from '../agent/instructions.js';
 import { jobStatuses, listJobs, startJob, startJobWaiter, stopJobs, describeJobs } from '../world/jobs.js';
@@ -851,6 +852,15 @@ function reportEscalation(task: { id: string; projectId: string; params: Record<
   reportError({ kind: 'escalation', error, ...(cause ? { fingerprint: errorFingerprint('escalation', error.name, cause.message, cause.stack) } : {}),
     where: `stage ${view.stage}`, taskId: task.id, projectId: task.projectId,
     detail: { ...(audience ? { audience } : {}), ...(view.waitingFor?.kind ? { waitingFor: view.waitingFor.kind } : {}) } });
+}
+
+/** Which of a world's checkouts a pull request is from, so an agent with
+ * several knows which branch to repair: ` (checkout "x", branch y)`; empty
+ * when the world does not have it (pramana #137: two pull requests on one
+ * repository, and the agent repaired the other one's branch). */
+export function prCheckoutPhrase(handle: WorldHandle, pr: Pick<TaskPullRequest, 'repo'>): string {
+  const checkout = worldRepos(handle).find((candidate) => candidate.name === pr.repo);
+  return checkout?.branch ? ` (checkout "${checkout.name}", branch ${checkout.branch})` : '';
 }
 
 export function makeCoreActivities(deps: CoreActivityDeps) {
@@ -6275,6 +6285,16 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       return organizationId ? openTaskRequests(store, organizationId, taskId) : 0;
     },
 
+    /** The titles of the agent's own work on the task's Status card that is
+     * not finished (Not started, Working or Blocked): a turn that asked
+     * nothing while any is open is not its final report
+     * (software-dev UNFINISHED_WORK_NOT_REPORT). */
+    async unfinishedWork(taskId: string): Promise<string[]> {
+      return (await store.todoRows(taskId))
+        .filter((row) => row.section === 'work' && !todoClosed(row))
+        .map((row) => row.title);
+    },
+
     async pendingServiceConnections(taskId: string): Promise<number> {
       return (await store.kvEntries('service-connection:')).filter(row => {
         const c = JSON.parse(row.value);
@@ -7771,9 +7791,9 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
               actorUserId,
               detail: intentAuthorizedLanding
                 ? fairLanding
-                  ? `Pull request ${ref.slug}#${ref.number} conflicts with the latest target or landing candidate. It has no ${BRAND} admission slot; resolve it against the newest target, verify it, and request landing again.`
-                  : `Pull request ${ref.slug}#${ref.number} conflicts with the latest target or merge group. GitHub has ejected this entry; resolve it against the newest target and reopen it for automated integration review.`
-                : `Pull request ${ref.slug}#${ref.number} conflicts with its target. Resolve it in the task branch, reopen the proposal, and review the new head.`,
+                  ? `Pull request ${ref.slug}#${ref.number}${prCheckoutPhrase(handle, ref)} conflicts with the latest target or landing candidate. It has no ${BRAND} admission slot; resolve it against the newest target, verify it, and request landing again.`
+                  : `Pull request ${ref.slug}#${ref.number}${prCheckoutPhrase(handle, ref)} conflicts with the latest target or merge group. GitHub has ejected this entry; resolve it against the newest target and reopen it for automated integration review.`
+                : `Pull request ${ref.slug}#${ref.number}${prCheckoutPhrase(handle, ref)} conflicts with its target. Resolve it in the task branch, reopen the proposal, and review the new head.`,
               ...(intentAuthorizedLanding ? { repair: { kind: 'conflict' as const, preserveAuthorization: true,
                 ...(repairFingerprint('conflict') ? { fingerprint: repairFingerprint('conflict') } : {}) } } : {}),
             };
@@ -8280,7 +8300,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           const refusal = merged.message ?? 'GitHub refused the merge';
           if (/conflict|not mergeable/i.test(refusal)) return {
             status: 'needs-revision', prs: current, actorUserId,
-            detail: `GitHub reports an actual conflict for ${ref.slug}#${ref.number}: ${refusal}`,
+            detail: `GitHub reports an actual conflict for ${ref.slug}#${ref.number}${prCheckoutPhrase(handle, ref)}: ${refusal}`,
             repair: { kind: 'conflict', preserveAuthorization: true,
               ...(repairFingerprint('conflict', refusal) ? { fingerprint: repairFingerprint('conflict', refusal) } : {}) },
           };

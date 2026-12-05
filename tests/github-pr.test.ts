@@ -994,6 +994,19 @@ describe('GitHub-authoritative merge activity', () => {
         detail: expect.stringMatching(/conflicts with its target/i),
       });
     expect(methods).not.toContain('PUT');
+
+    // With several checkouts, it names which one, and its branch, so the
+    // agent repairs that one (pramana #137 repaired the other pull request's).
+    const several = { id: task.id, kind: 'worktree', branch: 'tavya/task_conflict', base: 'main', repo: tmp, root: tmp,
+      repos: [{ name: 'app', repo: tmp, root: `${tmp}/app`, branch: 'tavya/task_conflict', base: 'main' },
+        { name: 'widgets', repo: tmp, root: `${tmp}/widgets`, branch: 'tavya/task_conflict-widgets', base: 'main' }] } as any;
+    const named = await core.mergeGithubPrs(several, [{ repo: 'widgets', slug: SLUG, number: 17,
+      nodeId: 'PR_conflict', url: 'https://github.test/acme/widgets/pull/17', state: 'open', headSha: 'reviewed-head' }]);
+    expect(named).toMatchObject({ status: 'needs-revision' });
+    expect(named.detail).toContain(`${SLUG}#17 (checkout "widgets", branch tavya/task_conflict-widgets) conflicts with its target`);
+    const { prCheckoutPhrase } = await import('../src/activities/core.js');
+    expect(prCheckoutPhrase(several, { repo: 'app' })).toBe(' (checkout "app", branch tavya/task_conflict)');
+    expect(prCheckoutPhrase(several, { repo: 'gone' })).toBe('');
   });
 
   // #1214 (2026-12-04): its CI failed on a type error in its own new test
