@@ -54,6 +54,15 @@ renewal and the cost. Wiki `features/long-running` § What agents are told: live
 - [long-running-live-codex-gpt-6.2-sol-2026-12-04-run3.json](long-running-live-codex-gpt-6.2-sol-2026-12-04-run3.json) — failed: the rule went to the Status card, whose `update_status` call failed.
 - [long-running-live-before-claude-2026-12-04.json](long-running-live-before-claude-2026-12-04.json) and [long-running-live-before-codex-2026-12-04.json](long-running-live-before-codex-2026-12-04.json) — the same test on master before #1256 (control): nothing written on the switch turn.
 
+## Long-running mode on a Claude API key (tests/long-running-api-key-live.test.ts)
+
+`long-running-api-key-live-<date>.json`: the same five-turn conversation (turn 1 reads a ~28k-token document,
+turns 2–5 each ask one fact from it) on the real Messages API, resumed from the prompt cache (what ships) and
+briefed afresh every turn, with every request's usage (cache writes by TTL) and list-price cost. Wiki
+`features/long-running` § Claude on an API key.
+
+- [long-running-api-key-live-2026-12-05.json](long-running-api-key-live-2026-12-05.json) — `claude-opus-5-5`, effort medium: $0.021 vs $0.39 a turn after the first (task #1258).
+
 ## Generated reports
 
 - [latency-fixture-results.md](latency-fixture-results.md) — offline fixture run (`latency-fixture-2026-09-17.json.gz`).
