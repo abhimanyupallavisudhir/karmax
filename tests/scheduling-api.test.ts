@@ -6,6 +6,7 @@ import { modelKey, observedKey, orderKey, queueKey, runNowKey } from '../src/sch
 import { ArrivalForecast } from '../src/scheduling/forecast.js';
 import { PRIOR, fitModel } from '../src/scheduling/model.js';
 import { planGrants, type PlanInput } from '../src/scheduling/planner.js';
+import { meterKey } from '../src/domain/long-running.js';
 
 /**
  * Agent work in quota order, and the orders people (or agents) set by dragging
@@ -114,6 +115,23 @@ describe('planner', () => {
     expect(plan.recheckMs).toBeGreaterThanOrEqual(60_000);
     const saved = JSON.parse((await store.kvGet(queueKey(org)))!);
     expect(saved.waiting.map((w: any) => [w.taskId, w.status, w.priority])).toEqual([[urgent.id, 'admit', 'urgent'], [low.id, 'next', 'low']]);
+    (await store.close());
+  });
+
+  it('keeps a task on the login its agent\'s session is on (the session meter), not the login its policy lists first', async () => {
+    const { store, task } = await setup();
+    const ceo = await task('CEO');
+    const accounts: PlanInput['accounts'] = [{ id: 'login:a', provider: 'claude', kind: 'login', status: 'available', inUse: 0, maxConcurrent: 10 },
+      { id: 'login:b', provider: 'claude', kind: 'login', status: 'available', inUse: 0, maxConcurrent: 10 }];
+    const input: PlanInput = { accounts, queue: [{ taskId: ceo.id, turnId: 't', provider: 'claude', allowed: ['login:a', 'login:b'] }], granted: [] };
+    const now = Date.UTC(2030, 0, 1, 12);
+    const first = (await planGrants(store, input, now)).grants[0]!.accountId;
+    const other = first === 'login:a' ? 'login:b' : 'login:a';
+    await store.kvSet(meterKey(ceo.id, 'do'), JSON.stringify({ session: 's1', login: other, turnStartedAt: 1, endedAt: 2, startedAt: 1, turns: 1, number: 1 }));
+    expect((await planGrants(store, input, now)).grants).toEqual([{ taskId: ceo.id, turnId: 't', accountId: other }]);
+    // That login is busy: the turn goes where it can run (its session is carried there).
+    const busy = { ...input, accounts: accounts.map((a) => a.id === other ? { ...a, inUse: 10 } : a) };
+    expect((await planGrants(store, busy, now)).grants).toEqual([{ taskId: ceo.id, turnId: 't', accountId: first }]);
     (await store.close());
   });
 

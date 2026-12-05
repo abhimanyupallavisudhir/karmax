@@ -3,7 +3,7 @@ import { readWikiPage, wikiRoot, pageRevision } from '../wiki/wiki.js';
 import type { Message } from '../domain/types.js';
 import { sortTodos, todoClosed, type TodoRow } from '../domain/todos.js';
 import {
-  WRITE_NOTES_NOW, briefingText, longRunningOn, longRunningSwitchedText, meterText, notesPath, notesSizeText, pageBodyOf, rolloverReason, upkeepText,
+  WRITE_NOTES_NOW, briefingText, longRunningOn, longRunningSwitchedText, meterKey, meterText, notesPath, notesSizeText, pageBodyOf, rolloverReason, upkeepText,
   type RenewalReason, type SessionMeter,
 } from '../domain/long-running.js';
 import type { AdapterTurn, SessionContext } from '../agent/types.js';
@@ -15,7 +15,7 @@ import type { AdapterTurn, SessionContext } from '../agent/types.js';
  * changes a recorded history.
  */
 
-export const meterKey = (taskId: string, speaker: string) => `session-meter:${taskId}:${speaker}`;
+export { meterKey };
 /** Running total of a task's model spend in USD, for the context meter. */
 export const costKey = (taskId: string) => `task-model-cost:${taskId}`;
 /** A person edited the task's Notes since the agent last read them. */
@@ -195,11 +195,12 @@ const lastAgentIndex = (messages: readonly Message[]) => {
 
 /** After every Do turn: what its session is now, for the next turn's choice. */
 export async function recordMeter(store: Store, args: { taskId: string; speaker: string; session?: string; previous?: SessionMeter;
-  context?: SessionContext; turnStartedAt: number; now: number; renewed?: boolean }): Promise<SessionMeter | undefined> {
+  context?: SessionContext; turnStartedAt: number; now: number; renewed?: boolean; login?: string }): Promise<SessionMeter | undefined> {
   if (!args.session) return undefined;
   const same = !args.renewed && args.previous?.session === args.session;
   const meter: SessionMeter = {
     session: args.session,
+    ...(args.login ? { login: args.login } : {}),
     ...(args.context?.tokens ? { contextTokens: args.context.tokens } : {}),
     ...(args.context?.compacted ? { compacted: true } : {}),
     turnStartedAt: args.turnStartedAt,

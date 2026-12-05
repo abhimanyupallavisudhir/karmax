@@ -3,6 +3,8 @@ import { loadModel, schedulingPriority, type ModelSource, type SchedulingModel }
 import { pruneOrders, type OrderConstraint } from './order.js';
 import { DEFAULT_SCHEDULING, schedule, type LoginState, type QueueStatus, type TreeState, type TurnRequest } from './policy.js';
 import { SizeModel } from './size-model.js';
+import { meterKey, type SessionMeter } from '../domain/long-running.js';
+import { MAIN_AGENT } from '../domain/participants.js';
 import { kvJson, kvUpdate, loginWindows, orderKey, queueKey, runNowKey, treeKey, type RunNow, type TreeLedger } from './state.js';
 
 /**
@@ -149,8 +151,16 @@ async function planOrganization(store: PlannerStore, org: string, part: { queue:
       ...(blocked !== undefined ? { blockedUntil: blocked } : {}) });
   }
 
-  const requests: TurnRequest[] = part.queue.map((q, i) => ({ id: `${q.taskId}\u0000${q.turnId}`, treeId: root(q.taskId), taskId: q.taskId,
-    requestedAt: now - (part.queue.length - i) * 1e-6, logins: allowedFor(q) }));
+  // The login each waiting task's agent session is on (its Do session's meter,
+  // written after every Do turn): kept there while that login can take it.
+  const sessionLogins = new Map<string, string | undefined>();
+  for (const id of new Set(part.queue.map((q) => q.taskId)))
+    sessionLogins.set(id, (await kvJson<Pick<SessionMeter, 'login'>>(store, meterKey(id, MAIN_AGENT)).catch(() => undefined))?.login);
+  const requests: TurnRequest[] = part.queue.map((q, i) => {
+    const sessionLogin = sessionLogins.get(q.taskId);
+    return { id: `${q.taskId}\u0000${q.turnId}`, treeId: root(q.taskId), taskId: q.taskId,
+      requestedAt: now - (part.queue.length - i) * 1e-6, logins: allowedFor(q), ...(sessionLogin ? { sessionLogin } : {}) };
+  });
   const { order, runNow } = await manualChoices(store, org);
   for (const tree of trees) if (runNow.has(tree.id)) tree.runNow = true;
   const forecast = { arrivals: model ? ArrivalForecast.from(model.forecast) : new ArrivalForecast(), size, burnRate: defaultBurn,

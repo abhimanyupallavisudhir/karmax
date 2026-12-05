@@ -170,7 +170,7 @@ import { CodexHistoryError } from '../agent/codex-history.js';
 import { importWithPanagent, reuseNativeImport, stableImportSessionId, looksLikeConversationUrl, publicConversationShare, type PanagentSource } from '../agent/panagent.js';
 import { SHARE_APPS } from '../agent/conversation-shares.js';
 import { publicShare, publicConversationHtml } from '../gateway/conversation-sharing.js';
-import { hostHoldsSession, remoteAgentHomeRelative, isRemoteAgentWorld, materializeRemoteSession, prewarmRemoteAgentHome, readRemoteImport, RemoteAgentCliUnavailable } from '../agent/remote-process.js';
+import { carryClaudeSession, hostHoldsSession, remoteAgentHomeRelative, isRemoteAgentWorld, materializeRemoteSession, prewarmRemoteAgentHome, readRemoteImport, RemoteAgentCliUnavailable } from '../agent/remote-process.js';
 import { checkWorldDisk, diskNotice, diskRatio, diskWasFull, DISK_REARM_RATIO, DISK_WARN_RATIO, isDiskFullMessage, largestWorldPaths,
   outOfDiskMessage, worldUsage, type DiskCheck } from '../world/disk.js';
 import { ComputerUnfit, DISK_CANNOT_HOLD_DATA, computerLimits, diskGrowsAtStart, diskHolding, providerLabel, type ComputerLimits } from '../domain/computer-limits.js';
@@ -763,6 +763,9 @@ export interface RunAgentTurnArgs {
   /** The failure that made the workflow replace this role's session with a
    *  fresh one (agent-context): the new session is told why. */
   freshSessionCause?: string;
+  /** `session` was made under this other login (its config home): the turn
+   *  carries it to the leased one, or starts afresh where it cannot. */
+  sessionHome?: string;
 }
 
 export interface PrepareChildArgs {
@@ -4185,6 +4188,22 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       // long-running mode briefs a fresh one ('lost') and any other task
       // replays the conversation, rather than the adapter quietly replaying
       // it while the meter believes the old session resumed.
+      // A session another login made: its transcript is carried to this turn's
+      // login (Claude Code's are plain files on this host, nothing in them the
+      // login's own), else it is started afresh as before. A Codex thread is
+      // not carried: its reasoning items are encrypted for the account.
+      if (session && !fork && args.sessionHome) {
+        const carried = profile.provider === 'claude' && !apiRail && !isMessagesSession(session)
+          && !!resolvedAuth?.configHome && args.sessionHome !== '(profile)'
+          && carryClaudeSession(args.sessionHome, resolvedAuth.configHome, session);
+        (await record(args.taskId, 'session.carried', { role: args.role, ...(sharedConversation ? { participant: speaker } : {}),
+          session, carried, ...(schedulingAccount ? { account: schedulingAccount } : {}) }));
+        if (!carried) {
+          session = undefined;
+          messages = ownView;
+          deliveredMessages = 0;
+        }
+      }
       if (session && !fork && profile.provider === 'claude' && (isMessagesSession(session) !== apiRail
         || (apiRail && !messagesSessionExists(session)))) {
         session = undefined;
@@ -5413,6 +5432,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       if (args.role === 'do') {
         (await recordMeter(store, { taskId: conversationTaskId, speaker, ...(result.session ? { session: result.session } : {}),
           ...(previousMeter ? { previous: previousMeter } : {}), ...(result.context ? { context: result.context } : {}),
+          ...(schedulingAccount ? { login: schedulingAccount } : {}),
           turnStartedAt, now: Date.now(), renewed: !!longRunningPlan?.reason }).catch(() => undefined));
         if (result.usage) {
           const usage = result.usage;

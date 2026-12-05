@@ -16917,8 +16917,6 @@ function conversationOutline(entries, options) {
     if (entry.type === 'explanation') return 'note';
     if (entry.type === 'earlier-steps') return 'work';
     if (entry.type === 'gap') return 'gap';
-    // Where a long-running task's fresh session began: one quiet line, never folded.
-    if (entry.type === 'activity' && entry.activity?.id === 'session-renewed') return 'spine';
     if (entry.type === 'activity') return entry.activity?.kind !== 'message' ? 'work' : entry.answer ? 'answer' : 'said';
     const m = entry.message || {};
     const origin = messageOrigin(m);
@@ -17697,8 +17695,6 @@ function renderConversationEntry(entry, v = S.view) {
     const mark = bookmarkMark(entry, v);
     return `<div class="msg agent${entry.speaker && entry.speaker !== 'do' ? ' other-agent' : ''}${mark.cls}"${asker}${mark.attrs}><div class="msg-meta"><span class="role">${esc(speaker)}</span>${conversationTimeHtml(entry.ts)}<span class="msg-meta-gap"></span>${entry.inherited ? '' : statusBackLink(v, entry.messageId)}${mark.html}${messageForkButton(entry, v)}${messageCopyButton(a.title)}</div><div class="msg-text${md}">${renderAgentMessageBody(a.title, v, math, formContext(entry))}</div>${explainMessageAffordance(entry, v)}</div>`;
   }
-  // A long-running task's agent started a fresh session here (wiki features/long-running).
-  if (a.id === 'session-renewed') return `<div class="session-marker" role="separator" title="${esc(a.detail || '')}"><span>${esc(a.title)}</span>${conversationTimeHtml(entry.ts)}</div>`;
   const icons = { reasoning: '◇', command: '›_', file: '±', tool: '⚙', search: '⌕', subagent: '⑂', status: '·', turn: '●', error: '!' };
   const detail = a.detail
     ? `<details class="activity-detail"><summary>Details</summary><pre>${esc(a.detail)}</pre></details>`

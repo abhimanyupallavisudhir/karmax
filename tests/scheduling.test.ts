@@ -208,6 +208,38 @@ describe('quota scheduling policy', () => {
       .toEqual([{ requestId: 'r-t', loginId: 'a' }]);
   });
 
+  // ceo #2 (2026-12-04/05): its turns moved between logins whose quota the
+  // planner priced alike, and each move lost the agent's session (#1281).
+  it('keeps a turn on the login holding its session while that login can take it', () => {
+    const at = (sessionLogin: string | undefined, logins: LoginState[], lastLogin?: string) => schedule({ now: 0, logins,
+      trees: [tree('t', 'medium', 5, lastLogin)], requests: [{ ...ask('t'), ...(sessionLogin ? { sessionLogin } : {}) }], forecast: forecast({}) });
+    const fresh = () => [login('a', { used: 10, resetAt: 3 * HOUR }, week(100, 6 * DAY)), login('b', { used: 10, resetAt: 2 * HOUR }, week(100, 6 * DAY))];
+    // Without a session: the tree's last login, else the soonest reset (b) …
+    expect(at(undefined, fresh()).admissions).toEqual([{ requestId: 'r-t', loginId: 'b' }]);
+    // … with one, the login holding it, over both.
+    expect(at('a', fresh(), 'b').admissions).toEqual([{ requestId: 'r-t', loginId: 'a' }]);
+    // A login with no free slot, or out of quota, cannot take it: the turn moves.
+    const full = fresh(); full[0]!.running = DEFAULT_SCHEDULING.maxConcurrent;
+    expect(at('a', full).admissions).toEqual([{ requestId: 'r-t', loginId: 'b' }]);
+    const spent = [login('a', { used: 150, resetAt: HOUR }, week(300, 6 * DAY)), login('b', { used: 10, resetAt: 2 * HOUR }, week(100, 6 * DAY))];
+    expect(at('a', spent).admissions).toEqual([{ requestId: 'r-t', loginId: 'b' }]);
+  });
+
+  it('keeps a session on its login even where better work will want that login more, while the turn meets its price', () => {
+    // a's window is mostly spent with high-priority work expected; b's is fresh: a medium turn goes to b …
+    const run = (sessionLogin: string | undefined, highPerHour: number) => schedule({ now: 0,
+      logins: [login('a', { used: 120, resetAt: 4 * HOUR }, week(100, 6 * DAY)), login('b', { used: 0, resetAt: 4.5 * HOUR }, week(100, 6 * DAY))],
+      trees: [tree('t', 'medium', 5)], requests: [{ ...ask('t'), ...(sessionLogin ? { sessionLogin } : {}) }], forecast: forecast({ high: highPerHour }, 5) });
+    const plain = run(undefined, 2);
+    expect(plain.prices.a!.session).toBeGreaterThan(plain.prices.b!.session);
+    expect(plain.admissions).toEqual([{ requestId: 'r-t', loginId: 'b' }]);
+    // … a turn whose session is on a stays there: it meets a's price, and only there is its cache warm …
+    expect(run('a', 2).admissions).toEqual([{ requestId: 'r-t', loginId: 'a' }]);
+    // … but a session never buys quota kept for better work: held as any other turn.
+    expect(run('a', 4).admissions).toEqual([]);
+    expect(run('a', 4).queue[0]).toMatchObject({ status: 'held' });
+  });
+
   it('reports work whose every login has run out, with the earliest reset', () => {
     const spent = [login('a', { used: 150, resetAt: HOUR }, week(300, 5 * DAY)), { ...login('b', { used: 0 }, week(300, 6 * DAY)), blockedUntil: 2 * HOUR }];
     const result = schedule({ now: 0, logins: spent, trees: [tree('u', 'urgent')], requests: [ask('u')], forecast: forecast({}) });

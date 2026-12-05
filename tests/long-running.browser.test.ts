@@ -22,7 +22,7 @@ import { seedProfiles } from '../src/agent/profiles.js';
  * theirs is not lost; the mode switches off and on; and the conversation
  * stays one thread with a quiet marker where a fresh session began.
  */
-it('shows, edits and follows a long-running task\'s Notes, its mode and its new-session marker', async () => {
+it('shows, edits and follows a long-running task\'s Notes, its mode, and a fresh session as one of the agent\'s steps', async () => {
   const priorHome = process.env.KARMAX_HOME;
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'long-running-ui-'));
   process.env.KARMAX_HOME = dir;
@@ -41,7 +41,7 @@ it('shows, edits and follows a long-running task\'s Notes, its mode and its new-
     stage: 'do', status: 'active', updatedAt: 10, actions: [{ name: 'followUp', kind: 'signal', label: 'Send follow-up', enabled: true }],
     messages: [{ id: 'm0', role: 'user', text: 'Run the firm', ts: 1_796_000_000_000 }, { id: 'a1', role: 'agent', text: 'Planned the week.', ts: 1_796_000_100_000 },
       { id: 'u2', role: 'user', text: 'Start the metrics task', ts: 1_796_000_200_000 }, { id: 'a3', role: 'agent', text: 'Started #12.', ts: 1_796_000_300_000 }] } as any);
-  // The second turn began a fresh session: its marker sits between the two exchanges.
+  // The second turn began a fresh session: a step of that turn's work.
   await store.appendEvent({ taskId: task.id, type: 'agent.activity', ts: 1_796_000_250_000, payload: { id: 'session-renewed', kind: 'status', phase: 'completed',
     title: 'New session — the last one had grown large', detail: 'Fresh session 2: it starts from the agent\'s Notes…', role: 'do', turnId: 't2', attempt: 1 } });
   const caps = ['project:read', 'skill:write', 'task:read', 'task:conversation:read'] as any;
@@ -65,10 +65,11 @@ it('shows, edits and follows a long-running task\'s Notes, its mode and its new-
     await card.locator('.notes-body', { hasText: '#12 metrics: waits on CI' }).waitFor();
     expect(await card.locator('#long-running-toggle').isChecked()).toBe(true);
     expect(await card.locator('a[title="Open in the wiki"]').getAttribute('href')).toContain(`#tasks%2F${task.num}%2Fnotes`);
-    // One thread, with a quiet marker where the fresh session began.
-    const marker = page.locator('.session-marker');
-    await marker.waitFor();
-    expect(await marker.innerText()).toContain('New session — the last one had grown large');
+    // One thread: a fresh session is the agent's own affair, one of its folded
+    // steps, never a line in what people read.
+    await page.locator('.msg.agent', { hasText: 'Started #12.' }).waitFor();
+    expect(await page.locator('.session-marker, [role="separator"]').count()).toBe(0);
+    expect(await page.locator('.agent-activity', { hasText: 'New session — the last one had grown large' }).count()).toBe(1);
     const screenshots = process.env.KARMAX_SCREENSHOT_DIR;
     if (screenshots) await page.screenshot({ path: path.join(screenshots, 'long-running-task.png') });
 

@@ -87,10 +87,16 @@ export function longRunningOn(params: Record<string, unknown> | undefined): bool
   return !!coordinator && coordinator !== false;
 }
 
+/** Where an agent's {@link SessionMeter} is kept. */
+export const meterKey = (taskId: string, speaker: string) => `session-meter:${taskId}:${speaker}`;
+
 /** What tavya knows of an agent's current session at the end of its last
  *  turn (kv `session-meter:<task>:<speaker>`). */
 export interface SessionMeter {
   session: string;
+  /** The login its last turn ran on (a coordinator account id): the quota
+   *  scheduler keeps the next turn there while that login can take it. */
+  login?: string;
   /** Input of its last main-loop model request: the session's size now. */
   contextTokens?: number;
   /** When its last turn began and ended. */
@@ -108,8 +114,9 @@ export interface SessionMeter {
 
 export type RolloverReason = 'size' | 'idle' | 'compacted';
 /** Why a turn starts a fresh session: a rollover; the task just switched to
- *  the mode; or the session it had could not be resumed (it belongs to
- *  another login — native sessions are login-bound — or was refused). */
+ *  the mode; or the session it had could not be resumed: refused, or made on
+ *  another login and not carried over (a Claude Code transcript is; a Codex
+ *  thread is not). */
 export type RenewalReason = RolloverReason | 'switched' | 'lost';
 
 /** Should the turn about to start replace `session` with a fresh one? Only
@@ -200,7 +207,7 @@ const REASONS: Record<BriefingInput['reason'], string> = {
   idle: 'your last session sat idle past its cache',
   compacted: 'your last session was compacted',
   switched: 'this task was just switched to long-running mode',
-  lost: 'your last session could not be resumed (it belongs to another login, or was refused)',
+  lost: 'your last session could not be resumed (it was refused, or could not move to the login this turn runs on)',
 };
 
 /** The first message of a fresh session: its memory. Followed by the messages
