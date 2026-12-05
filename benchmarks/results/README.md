@@ -41,6 +41,15 @@ an image is a revision-pinned template; a world of another CPU/memory from it to
 - [ready-image-live-agent37-0mb-2026-12-04.json](ready-image-live-agent37-0mb-2026-12-04.json) — no project data, one start each way (task #1232).
 - [ready-image-live-agent37-8192mb-2026-12-04.json](ready-image-live-agent37-8192mb-2026-12-04.json) — 8 GB of project data, three starts each way, then a data change (task #1232).
 
+## Long-running mode on a Claude API key (tests/long-running-api-key-live.test.ts)
+
+`long-running-api-key-live-<date>.json`: the same five-turn conversation (turn 1 reads a ~28k-token document,
+turns 2–5 each ask one fact from it) on the real Messages API, resumed from the prompt cache (what ships) and
+briefed afresh every turn, with every request's usage (cache writes by TTL) and list-price cost. Wiki
+`features/long-running` § Claude on an API key.
+
+- [long-running-api-key-live-2026-12-05.json](long-running-api-key-live-2026-12-05.json) — `claude-opus-5-5`, effort medium: $0.021 vs $0.39 a turn after the first (task #1258).
+
 ## Generated reports
 
 - [latency-fixture-results.md](latency-fixture-results.md) — offline fixture run (`latency-fixture-2026-09-17.json.gz`).

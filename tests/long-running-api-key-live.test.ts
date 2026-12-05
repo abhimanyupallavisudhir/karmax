@@ -8,6 +8,7 @@ import type { AddressInfo } from 'node:net';
 import { bootHarness, type Harness } from './helpers/harness.js';
 import { ClaudeAdapter } from '../src/agent/claude.js';
 import { messagesSessionFile } from '../src/agent/messages-session.js';
+import { liveEnabled } from './helpers/live-gate.js';
 
 /**
  * What long-running mode costs per turn on Claude's API-key rail (#1258,
@@ -24,12 +25,14 @@ import { messagesSessionFile } from '../src/agent/messages-session.js';
  *   session's file before each turn, which renews it as lost.
  *
  * Turn 1 reads a ~28k-token document (three of the wiki's plans) and answers
- * a question; turns 2–5 ask about facts in it. Needs KARMAX_RUN_LIVE=1 and
+ * a question; turns 2–5 ask about facts in it. Where the wiki is not checked
+ * out beside this repository (CI), the document is three of this repository's
+ * docs instead (~20k tokens), with questions of their own. Needs KARMAX_RUN_LIVE=1 and
  * ANTHROPIC_API_KEY. Model: KARMAX_LIVE_LR_MODEL (default claude-opus-5-5,
  * tavya's default). About $3 at Opus 5.5 list prices. Writes
  * benchmarks/results/long-running-api-key-live-<date>.json.
  */
-const live = process.env.KARMAX_RUN_LIVE === '1' && !!process.env.ANTHROPIC_API_KEY;
+const live = liveEnabled() && !!process.env.ANTHROPIC_API_KEY;
 const MODEL = process.env.KARMAX_LIVE_LR_MODEL ?? 'claude-opus-5-5';
 const WIKI = path.resolve(process.cwd(), process.env.KARMAX_LIVE_LR_WIKI ?? '../krmax-wiki-8362c77d');
 
@@ -40,12 +43,24 @@ const PRICES: Record<string, [number, number, number, number, number]> = {
   'claude-haiku-5-5': [0.1, 0.5, 0.01, 0.125, 0.2],
 };
 
-const QUESTIONS: { ask: string; expect: RegExp }[] = [
-  { ask: 'Which sandbox provider did the cloud plan say to implement first?', expect: /E2B/i },
-  { ask: 'Name the five recovery transitions the Resolve plan lists.', expect: /retryStage[\s\S]*gotoStage|gotoStage[\s\S]*retryStage/ },
-  { ask: 'Which two concepts does the cloud plan add beneath a world?', expect: /Runner pool/i },
-  { ask: 'Which other product does the cloud plan say makes the same distinction between environments and hosts?', expect: /Warp/i },
+type Question = { ask: string; expect: RegExp };
+/** The measured document: the wiki's plans when present (the 2026-12-05 run), else docs of this repository. */
+const CORPORA: { name: string; dir: string; files: string[]; questions: Question[] }[] = [
+  { name: 'wiki-plans', dir: path.join(WIKI, 'plans'), files: ['PLAN-cloud/SKILL.md', 'RESOLVE-PLAN/SKILL.md', 'PLAN-passwords/SKILL.md'], questions: [
+    { ask: 'Which sandbox provider did the cloud plan say to implement first?', expect: /E2B/i },
+    { ask: 'Name the five recovery transitions the Resolve plan lists.', expect: /retryStage[\s\S]*gotoStage|gotoStage[\s\S]*retryStage/ },
+    { ask: 'Which two concepts does the cloud plan add beneath a world?', expect: /Runner pool/i },
+    { ask: 'Which other product does the cloud plan say makes the same distinction between environments and hosts?', expect: /Warp/i },
+  ] },
+  { name: 'repo-docs', dir: path.resolve(process.cwd(), 'docs'), files: ['agent-providers.md', 'response-timing.md', 'github-actions-inspection.md'], questions: [
+    { ask: 'Which harness does the provider document call the preferred general-model harness?', expect: /OpenCode/i },
+    { ask: 'At most how many MiB does a targeted GitHub Actions log request scan?', expect: /64/ },
+    { ask: 'In July 2026, which required semantic did Kimi Code\'s ACP lack, so it was not enabled as a harness?', expect: /fork/i },
+    { ask: 'Log downloads may follow redirects only to which two GitHub storage domains?', expect: /blob\.core\.windows\.net[\s\S]*githubusercontent|githubusercontent[\s\S]*blob\.core\.windows\.net/i },
+  ] },
 ];
+const CORPUS = CORPORA.find((c) => fs.existsSync(c.dir))!;
+const QUESTIONS = CORPUS.questions;
 
 interface Request { arm: string; turn: number; input: number; cacheRead: number; write5m: number; write1h: number; output: number; usd: number; first: boolean }
 
@@ -110,8 +125,8 @@ describe.skipIf(!live)('long-running mode on a Claude API key: cost per turn, re
 
   async function run(arm: 'resume' | 'brief') {
     const repo = await h.makeRepo(`lr-${arm}`);
-    const corpus = ['PLAN-cloud', 'RESOLVE-PLAN', 'PLAN-passwords']
-      .map((page) => fs.readFileSync(path.join(WIKI, 'plans', page, 'SKILL.md'), 'utf8')).join('\n\n---\n\n');
+    const corpus = CORPUS.files.map((file) => fs.readFileSync(path.join(CORPUS.dir, file), 'utf8')).join('\n\n---\n\n');
+    for (const q of QUESTIONS) expect(corpus, q.ask).toMatch(q.expect);
     fs.writeFileSync(path.join(repo, 'corpus.md'), corpus);
     execFileSync('git', ['add', '-A'], { cwd: repo });
     execFileSync('git', ['commit', '-q', '-m', 'corpus'], { cwd: repo });
@@ -119,7 +134,7 @@ describe.skipIf(!live)('long-running mode on a Claude API key: cost per turn, re
     const token = (await h.tokens.mintPrincipal('user:a', ['*'], project.id)).token;
     current = { arm, turn: 1, first: true };
     const task = await h.api.createTask(token, { projectId: project.id, title: `Reading group (${arm})`,
-      prompt: 'You answer Ann\'s questions about corpus.md, in the repository: three design plans. Read the whole file now '
+      prompt: 'You answer Ann\'s questions about corpus.md, in the repository: three documents. Read the whole file now '
         + '(cat it in one command), then answer: what is the plans\' common theme, in two sentences? '
         + 'Later turns ask about facts in it: answer each in a sentence or two, and do not change any files. '
         + 'Do not open a pull request or ask for review: just reply.',
@@ -154,7 +169,7 @@ describe.skipIf(!live)('long-running mode on a Claude API key: cost per turn, re
         write1h: sum('write1h'), output: sum('output'), usd: Number(sum('usd').toFixed(4)) };
     });
     const summary = {
-      date: new Date().toISOString(), model: MODEL, effort: 'medium',
+      date: new Date().toISOString(), model: MODEL, effort: 'medium', corpus: CORPUS.name,
       resume: { ...resume, turns: turns('resume') },
       brief: { ...brief, turns: turns('brief') },
       requests,
