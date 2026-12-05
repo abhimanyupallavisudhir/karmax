@@ -388,6 +388,8 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   // People's attention (wiki features/attention): counts for every member;
   // task titles and excerpts only of projects the caller may read (handler).
   if (/^\/api\/organizations\/[^/]+\/attention$/.test(p)) return 'organization:read';
+  // Operational metrics (wiki features/metrics): every member reads them; changing the thresholds that wake the CEO is an edit of the organization.
+  if (/^\/api\/organizations\/[^/]+\/metrics(?:\/thresholds)?$/.test(p)) return read ? 'organization:read' : 'organization:edit';
   // Each project's artifacts are then filtered by task:read (and repository:read for their latest version).
   if (/^\/api\/organizations\/[^/]+\/artifacts$/.test(p)) return 'organization:read';
   if (/^\/api\/organizations\/[^/]+\/entitlements$/.test(p)) return 'organization:read';
@@ -3557,7 +3559,7 @@ export class Gateway {
         return this.json(res, explained.status, explained.body);
       }
       if (p === '/api/authorization/engine' && method === 'GET') {
-        const { shadowCounts, flushShadowCounts, storedShadowCounts } = await import('../platform/authz/shadow.js');
+        const { shadowCounts, flushShadowCounts, storedShadowCounts, intendedDisagreements } = await import('../platform/authz/shadow.js');
         const since = url.searchParams.get('since') ?? undefined;
         if (since !== undefined && !/^\d{4}-\d{2}-\d{2}$/.test(since)) return this.json(res, 400, { error: 'since must be a UTC day, YYYY-MM-DD' });
         const { stats } = this.authz;
@@ -3566,7 +3568,7 @@ export class Gateway {
         const stored = await storedShadowCounts(store, since);
         return this.json(res, 200, { calls: stats.calls, meanMs: stats.calls ? stats.totalMs / stats.calls : 0, maxMs: stats.maxMs,
           byAction: Object.fromEntries(Object.entries(stats.byAction).map(([kind, entry]) => [kind, { calls: entry.calls, meanMs: entry.totalMs / entry.calls }])),
-          shadow: shadowCounts(), shadowByDay: stored.byDay, shadowTotal: stored.total });
+          shadow: shadowCounts(), shadowByDay: stored.byDay, shadowTotal: stored.total, intendedDisagreements: intendedDisagreements() });
       }
       if (p === '/api/authorization/me' && method === 'GET') {
         const target = url.searchParams.get('path');
@@ -5000,8 +5002,45 @@ export class Gateway {
           ...(projectId ? { projectId } : {}),
           ...(person ? { userId: person.startsWith('user:') ? person : `user:${person}` } : {}),
           coverageFrom: (await new AttentionLedger(store).coverage())?.from,
-          readable: async (id) => (await this.deps.tokens.check(token, 'task:read', { projectId: id, organizationId })).ok,
+          readable: async (id) => await this.authz.can(token, 'task:read', { projectId: id, organizationId }),
         }));
+      }
+      const metrics = p.match(/^\/api\/organizations\/([^/]+)\/metrics(\/thresholds)?$/);
+      if (metrics) {
+        const organizationId = metrics[1]!;
+        if (!(await store.getOrganization(organizationId)) && organizationId !== 'org_personal') return this.json(res, 404, { error: 'organization not found' });
+        const { metricsReport, MetricsLedger, readThresholds, writeThresholds } = await import('../platform/metrics.js');
+        res.setHeader('cache-control', 'private, no-cache');
+        if (metrics[2]) {
+          if (method === 'PUT') {
+            const body = await this.body(req);
+            const { thresholdProblems } = await import('../domain/metrics.js');
+            const problems = thresholdProblems(body);
+            if (problems.length) return this.json(res, 400, { error: problems.join('; ') });
+            return this.json(res, 200, { thresholds: await writeThresholds(store, organizationId, body) });
+          }
+          if (method !== 'GET') return this.json(res, 405, { error: 'method not allowed' });
+          const { DEFAULT_THRESHOLDS, THRESHOLD_RULES } = await import('../domain/metrics.js');
+          return this.json(res, 200, { thresholds: await readThresholds(store, organizationId), defaults: DEFAULT_THRESHOLDS, rules: THRESHOLD_RULES,
+            canManage: await this.authz.can(token, 'organization:edit', { organizationId }) });
+        }
+        if (method !== 'GET') return this.json(res, 405, { error: 'method not allowed' });
+        const projectId = url.searchParams.get('project') || undefined;
+        if (projectId && (await store.getProject(projectId))?.organizationId !== organizationId
+          && !(organizationId === 'org_personal' && !(await store.getProject(projectId))?.organizationId))
+          return this.json(res, 404, { error: 'project not found in this organization' });
+        const incidents = url.searchParams.get('incidents');
+        const report = await metricsReport(store, organizationId, {
+          days: Number(url.searchParams.get('days') ?? 7),
+          ...(projectId ? { projectId } : {}),
+          ...(incidents === 'all' || incidents === 'none' ? { incidents } : {}),
+          coverageFrom: (await new MetricsLedger(store).coverage())?.from,
+          readable: async (id) => await this.authz.can(token, 'project:read', { projectId: id, organizationId }),
+        });
+        // Money only for whoever may see it, as on Insights.
+        const money = await this.authz.can(token, 'payment:read', { organizationId });
+        return this.json(res, 200, money ? report : { ...report, cost: null, daily: { ...report.daily, series: { ...report.daily.series, costUsd: undefined } },
+          weekly: { ...report.weekly, series: { ...report.weekly.series, costUsd: undefined } } });
       }
       // Every project's artifact gallery, as one (each project the caller may read the tasks of).
       const organizationArtifacts = p.match(/^\/api\/organizations\/([^/]+)\/artifacts$/);
@@ -9294,7 +9333,7 @@ export class Gateway {
               const judged = await this.authz.authorize(decider, { kind: 'decide-request', type: 'connection', organizationId: org,
                 verb: answer0 === 'deny' ? 'deny' : 'approve', request: { id: c.id, taskId: c.taskId, offers: c.offers, label: c.label },
                 account: { id: account.id, ownerId: account.ownerId, label: account.label, sharing: accountSharing(account) } } as never);
-              await this.authz.shadow('connection.allow', judged, async () => {
+              await this.authz.shadow('connection.allow', decider, judged, async () => {
                 const decides = authRecord ? await personalDecider(store, authRecord, account.ownerId!, org) : undefined;
                 const asker = c.taskId ? await store.taskPersonUserId(c.taskId) : undefined;
                 return decides === 'owner' || (decides === 'avatar' && !!c.offers?.includes(account.id) && accountSharing(account).decides === 'avatar'
@@ -9944,7 +9983,7 @@ export class Gateway {
             return this.json(res, 400, { error: 'bind this request to a vault item first (add the item, then resolve with its itemId)' });
           const decision = await this.authz.authorize(asker, { kind: 'decide-request', type: 'credential', request: asking, organizationId, verb,
             ...(chosenItemId ? { itemId: chosenItemId } : {}) } as never);
-          await this.authz.shadow('vault.request.resolve', decision, async () => {
+          await this.authz.shadow('vault.request.resolve', asker, decision, async () => {
             const legacyItem = asking?.itemId ? (await vault.decisionItem(asking.itemId)) : undefined;
             const legacyOwner = legacyItem?.ownerUserId ?? asking?.ownerUserId;
             const legacyDecides = legacyOwner && authRecord ? (await personalDecider(store, authRecord, legacyOwner, organizationId)) : undefined;
@@ -12636,7 +12675,7 @@ export class Gateway {
     const decider = await this.authz.principalOf(caller, token);
     const judged = await this.authz.authorize(decider, { kind: 'decide-request', type: 'spend', verb: decision,
       organizationId: request.organizationId, request, ...(card ? { card } : {}) } as never);
-    await this.authz.shadow('spend.decide', judged, async () => {
+    await this.authz.shadow('spend.decide', decider, judged, async () => {
       if (owner) {
         const legacyDecider = await personalDecider(store, caller, owner, request.organizationId);
         const decides = legacyDecider === 'owner' || (legacyDecider === 'avatar' && normalizeSharing(card!.sharing).decides === 'avatar');

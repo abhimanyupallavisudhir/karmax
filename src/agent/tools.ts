@@ -30,6 +30,7 @@ import { HISTORY_KIND, HISTORY_TASK, READ_HISTORY, SEARCH_HISTORY, historyRoute,
 import { CLOUD_WORLD_PROVIDERS, COMPUTER_ROUTE_DESCRIPTION, computerRouteQuery, isComputerless } from '../domain/computer.js';
 import { NO_COMPUTER_MESSAGE } from '../world/none.js';
 import { ATTENTION_REPORT_DESCRIPTION, attentionReportPath } from '../domain/attention.js';
+import { METRICS_REPORT_DESCRIPTION, metricsReportPath } from '../domain/metrics.js';
 import { PERSON_BROWSER_DESCRIPTION, PERSON_BROWSER_PARAMETERS, PERSON_BROWSER_SHOTS, PERSON_BROWSER_UPLOAD_MAX_BYTES, uploadMediaType } from '../domain/person-browser-tool.js';
 
 /** The longest a single wait may last: a week, after which a parked world may hibernate. */
@@ -1241,6 +1242,16 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
     }, required: ['organization_id'] },
   },
   {
+    name: 'metrics_report',
+    description: METRICS_REPORT_DESCRIPTION,
+    parameters: { type: 'object', properties: {
+      organization_id: { type: 'string', description: 'The organization (its id, as in your instructions).' },
+      days: { type: 'number', enum: [1, 7, 30, 90], description: 'The period in UTC days, ending today, against as many before; default 7.' },
+      project_id: { type: 'string', description: 'Only this project.' },
+      incidents: { type: 'string', enum: ['open', 'all', 'none'], description: 'Threshold incidents to list: open (default), all of the last 30 days, or none.' },
+    }, required: ['organization_id'] },
+  },
+  {
     name: 'list_github_actions_runs',
     description: 'List GitHub Actions workflow runs of a repository: this project’s, or any other project’s you are authorized in. Requires github:actions:read in the repository’s project.',
     parameters: {
@@ -2246,6 +2257,9 @@ export function platformToolHandlers(
     },
     async attention_report(args) {
       return JSON.stringify(await platformRequest('GET', attentionReportPath(args)));
+    },
+    async metrics_report(args) {
+      return JSON.stringify(await platformRequest('GET', metricsReportPath(args)));
     },
     async list_github_actions_runs(args) {
       const query = new URLSearchParams();

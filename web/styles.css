@@ -5745,6 +5745,24 @@ a.att-ex:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; 
 }
 .att .ins-tip div span { max-width: 230px; }
 
+/* Operations on Insights (wiki features/metrics): the vital signs of the work, and open incidents. */
+.ops { padding: 16px 18px 6px; margin-bottom: 12px; }
+.ops-kpis { grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; margin-bottom: 10px; }
+.ops-kpi { display: flex; flex-direction: column; padding: 10px 12px 8px; }
+.ops-kpi .ins-kpi-n { font-size: 20px; }
+.ops-spark { margin-top: auto; padding-top: 6px; }
+.ops-alerts { list-style: none; margin: 0 0 10px; padding: 0; display: grid; gap: 6px; }
+.ops-alert { display: flex; align-items: baseline; gap: 8px; min-width: 0; padding: 5px 10px; border-radius: 0 var(--r) var(--r) 0;
+  color: var(--ink); font-size: var(--fs-12); border-left: 2px solid var(--danger); background: color-mix(in srgb, var(--danger-weak) 45%, transparent); }
+.ops-alert-k { flex: none; width: 14px; height: 14px; border-radius: 50%; background: var(--danger); color: var(--danger-ink);
+  font-weight: 700; font-size: 10px; line-height: 14px; text-align: center; align-self: center; }
+.ops-alert b { flex: none; font-weight: 600; }
+.ops-alert-t { min-width: 0; color: var(--ink-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+@media (max-width: 600px) {
+  .ops-alert { flex-wrap: wrap; row-gap: 2px; }
+  .ops-alert-t { white-space: normal; flex-basis: 100%; padding-left: 22px; }
+}
+
 /* Where a long-running task's agent started a fresh session (wiki features/long-running). */
 .session-marker { margin: 10px 0; font-size: var(--fs-12); color: var(--ink-3); display: flex; align-items: center; gap: 8px; cursor: default; }
 .session-marker::before, .session-marker::after { content: ''; flex: 1; border-top: 1px dashed var(--line); }
