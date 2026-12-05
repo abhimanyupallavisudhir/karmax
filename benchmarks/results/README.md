@@ -41,6 +41,19 @@ an image is a revision-pinned template; a world of another CPU/memory from it to
 - [ready-image-live-agent37-0mb-2026-12-04.json](ready-image-live-agent37-0mb-2026-12-04.json) — no project data, one start each way (task #1232).
 - [ready-image-live-agent37-8192mb-2026-12-04.json](ready-image-live-agent37-8192mb-2026-12-04.json) — 8 GB of project data, three starts each way, then a data change (task #1232).
 
+## Long-running mode (tests/long-running-live.test.ts)
+
+`long-running-live-<harness>-<model>-<date>.json`: the real Claude Code or Codex app-server, through OpenRouter. A rule
+given only in conversation, then a person switching long-running mode on mid-session, then a lost session (no upkeep
+step). Each holds the Notes the switch turn wrote, what every turn was handed, the fresh session's answer, the
+renewal and the cost. Wiki `features/long-running` § What agents are told: live check (task #1256).
+
+- [long-running-live-claude-claude-opus-5-5-2026-12-04.json](long-running-live-claude-claude-opus-5-5-2026-12-04.json) — passed, $0.81.
+- [long-running-live-claude-claude-sonnet-5-5-2026-12-04.json](long-running-live-claude-claude-sonnet-5-5-2026-12-04.json) — passed, $0.23.
+- [long-running-live-codex-gpt-6.2-sol-2026-12-04.json](long-running-live-codex-gpt-6.2-sol-2026-12-04.json) — kept the rule; its answer moved the day without saying "Friday" (the check now accepts that).
+- [long-running-live-codex-gpt-6.2-sol-2026-12-04-run3.json](long-running-live-codex-gpt-6.2-sol-2026-12-04-run3.json) — failed: the rule went to the Status card, whose `update_status` call failed.
+- [long-running-live-before-claude-2026-12-04.json](long-running-live-before-claude-2026-12-04.json) and [long-running-live-before-codex-2026-12-04.json](long-running-live-before-codex-2026-12-04.json) — the same test on master before #1256 (control): nothing written on the switch turn.
+
 ## Generated reports
 
 - [latency-fixture-results.md](latency-fixture-results.md) — offline fixture run (`latency-fixture-2026-09-17.json.gz`).

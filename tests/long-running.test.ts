@@ -3,10 +3,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
-  IDLE_ROLL_CONTEXT_TOKENS, PROMPT_CACHE_TTL_MS, ROLL_CONTEXT_TOKENS, ROLL_TURNS, briefingText, clipped, fromPerson, longRunningOn,
+  IDLE_ROLL_CONTEXT_TOKENS, LONG_RUNNING_GUIDE, PROMPT_CACHE_TTL_MS, WRITE_NOTES_NOW, longRunningSwitchedText, ROLL_CONTEXT_TOKENS, ROLL_TURNS, briefingText, clipped, fromPerson, longRunningOn,
   meterText, notesPageContent, pageBodyOf, recentExchanges, rolloverReason, SESSION_RENEWED_TITLES, upkeepText, type SessionMeter,
 } from '../src/domain/long-running.js';
-import { addUsage, planLongRunningTurn, recordMeter, statusText, readMeter, notesWrittenKey } from '../src/activities/long-running.js';
+import { addUsage, planLongRunningTurn, recordMeter, statusText, readMeter, notesWrittenKey, sessionModeNote } from '../src/activities/long-running.js';
 import { briefed, messagesToDeliver } from '../src/agent/history.js';
 import { ClaudeStreamUsage } from '../src/agent/claude-stream-usage.js';
 import { WikiConflict, buildWikiPromptContext, pageRevision, readWikiPage, renderWikiToc, listWiki, writeWikiPage, parseFrontmatter } from '../src/wiki/wiki.js';
@@ -106,7 +106,7 @@ describe('what a fresh session is handed', () => {
         + '- [work: blocked] Sign the release — waits on the Apple ID (id d)\n2 done (update_status with no items lists them).');
   });
   it('asks the old session to write its Notes first, and says what the meter is', () => {
-    expect(upkeepText('size', true)).toMatch(/no Notes yet: write them now with update_notes .* \(a wiki page\), move its content here/);
+    expect(upkeepText('size', true)).toMatch(/no Notes yet: write them now with update_notes, as Long-running mode in your instructions says\. .*\(a wiki page\), move its content here/);
     expect(upkeepText('idle', false)).toMatch(/Bring your Notes up to date now/);
     expect(meterText(85_400, 12.345)).toBe('Context: this session holds about 85k tokens (a fresh session starts past 120k); this task has used about $12 of model tokens so far.');
     expect(meterText(undefined, undefined)).toBe('');
@@ -234,5 +234,52 @@ describe('Notes as a wiki page', () => {
     const tagged = buildWikiPromptContext({ contentDir, projectId: 'p1', builtinInstructions: '', contextTokens: ['[[proj:tag:task-9]]'] });
     expect(tagged).toContain('CURRENT NOTES');
     expect(tagged).toContain('DESIGN BODY');
+  });
+});
+
+describe('what the guide says (paid on every turn of every long-running task)', () => {
+  it('says what a fresh session sees, that any turn may be the last, and what Notes keep and leave out', () => {
+    const guide = LONG_RUNNING_GUIDE;
+    expect(guide).toMatch(/with no warning when it is lost/);
+    expect(guide).toMatch(/sees only your role and task prompt, your Notes, the Status card, the last few exchanges with people and the new messages/);
+    expect(guide).toMatch(/search_history and read_history find it only if you know to look/);
+    expect(guide).toMatch(/before ending every turn that changed anything/);
+    for (const kept of ['standing instructions and preferences people gave in conversation (who, when)', 'promises you made to people',
+      'ids, accounts, paths, how to check things', 'why it waits']) expect(guide).toContain(kept);
+    expect(guide).toMatch(/Leave out finished work's detail and what the repo, the wiki or the Status card holds/);
+    expect(guide).toMatch(/at most 64k characters/);
+    // Short: it is in the system prompt of every turn.
+    expect(guide.length).toBeLessThan(1_400);
+  });
+});
+
+describe('a session that began outside the mode hears how it works, once', () => {
+  const at = (session: string, turnStartedAt: number) => meter({ session, turnStartedAt });
+  const base = { pinned: false, toldAt: 0, inheritsConversation: false, notesEmpty: false };
+  it('switched on by someone else: the guide on its next turn, with "write them now" while Notes are empty', () => {
+    expect(sessionModeNote({ ...base, session: 's1', meter: at('s1', 100) })).toBe(longRunningSwitchedText(false));
+    const empty = sessionModeNote({ ...base, session: 's1', meter: at('s1', 100), notesEmpty: true })!;
+    expect(empty).toContain(LONG_RUNNING_GUIDE.trim());
+    expect(empty).toMatch(/now in long-running mode/);
+    expect(empty.endsWith(WRITE_NOTES_NOW)).toBe(true);
+  });
+  it('not when its agent switched it on during that session\'s last turn (long_running\'s answer said it), nor once pinned', () => {
+    expect(sessionModeNote({ ...base, session: 's1', meter: at('s1', 100), toldAt: 150 })).toBeUndefined();
+    // Told in an older session, or before this one's last turn: this one never read it.
+    expect(sessionModeNote({ ...base, session: 's2', meter: at('s2', 100), toldAt: 50 })).toBe(longRunningSwitchedText(false));
+    expect(sessionModeNote({ ...base, session: 's1', meter: at('s1', 100), pinned: true, notesEmpty: true })).toBeUndefined();
+  });
+  it('a fork with its source\'s native session (same harness): the guide, and to write Notes from the conversation it inherited', () => {
+    expect(sessionModeNote({ ...base, session: 'source-session', inheritsConversation: true, notesEmpty: true }))
+      .toBe(longRunningSwitchedText(true));
+    // Its source's Notes were copied: the guide alone.
+    expect(sessionModeNote({ ...base, session: 'source-session', inheritsConversation: true })).toBe(longRunningSwitchedText(false));
+  });
+  it('a fork whose conversation arrives as text in a fresh session (another harness, a converted or replayed transcript): write Notes from it', () => {
+    // Its system prompt has the guide; its Notes are what will keep the conversation.
+    expect(sessionModeNote({ ...base, inheritsConversation: true, notesEmpty: true })).toBe(WRITE_NOTES_NOW);
+    expect(sessionModeNote({ ...base, inheritsConversation: true })).toBeUndefined();
+    // An ordinary fresh session: nothing.
+    expect(sessionModeNote({ ...base, notesEmpty: true })).toBeUndefined();
   });
 });

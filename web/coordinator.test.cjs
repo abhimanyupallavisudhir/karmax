@@ -62,7 +62,7 @@ test('reading the row: nothing unticked; the hours, decimals and commas included
 
 test('a Long-running switch beside it: on by default for a co-ordinator, a tooltip and no paragraph', () => {
   const { coordinatorSectionHtml } = context();
-  assert.match(coordinatorSectionHtml(undefined), /<input type="checkbox" class="toggle" id="tf-long-running" > Long-running<\/label><button class="info-dot" title="A task whose agent keeps Notes/);
+  assert.match(coordinatorSectionHtml(undefined), /<input type="checkbox" class="toggle" id="tf-long-running" > Long-running<\/label><button class="info-dot" title="A task whose agent works for days from Notes it keeps/);
   assert.match(coordinatorSectionHtml({ wakeHours: 24 }), /id="tf-long-running" checked/);
   assert.doesNotMatch(coordinatorSectionHtml({ wakeHours: 24 }, false), /id="tf-long-running" checked/);
   assert.match(coordinatorSectionHtml(undefined, true), /id="tf-long-running" checked/);

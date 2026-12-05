@@ -3,7 +3,7 @@ import { readWikiPage, wikiRoot, pageRevision } from '../wiki/wiki.js';
 import type { Message } from '../domain/types.js';
 import { sortTodos, todoClosed, type TodoRow } from '../domain/todos.js';
 import {
-  briefingText, longRunningOn, meterText, notesPath, pageBodyOf, rolloverReason, upkeepText,
+  WRITE_NOTES_NOW, briefingText, longRunningOn, longRunningSwitchedText, meterText, notesPath, pageBodyOf, rolloverReason, upkeepText,
   type RenewalReason, type SessionMeter,
 } from '../domain/long-running.js';
 import type { AdapterTurn, SessionContext } from '../agent/types.js';
@@ -22,6 +22,9 @@ export const costKey = (taskId: string) => `task-model-cost:${taskId}`;
 export const notesNoticeKey = (taskId: string) => `notes-notice:${taskId}`;
 /** When the task's Notes were last written (any writer). */
 export const notesWrittenKey = (taskId: string) => `notes-written:${taskId}`;
+/** When the task's Do agent switched itself to the mode, reading how it
+ *  works in long_running's answer: its session needs no note of it. */
+export const longRunningToldKey = (taskId: string) => `long-running-told:${taskId}`;
 /** The Notes text a session's system prompt carries: fixed for its lifetime. */
 const pinKey = (taskId: string, speaker: string) => `notes-pinned:${taskId}:${speaker}`;
 
@@ -147,6 +150,23 @@ export async function planLongRunningTurn(store: Store, args: PlanArgs): Promise
   // No session although it had one (a meter): lost, e.g. to another login.
   return { reason: reason ?? (meter ? 'lost' : 'switched'), ...(upkeep ? { upkeep } : {}), boundary, number: (meter?.number ?? 0) + 1,
     ...(meterNote ? { meter: meterNote } : {}) };
+}
+
+/**
+ * What a long-running turn that keeps its session (or a fork's first turn)
+ * must hear about the mode, once. A session that began outside it — switched
+ * on since, or forked — may never have read how it works (a Codex thread keeps
+ * the instructions it started with): it is told, unless its agent switched it
+ * on itself during its last turn and read it in long_running's answer. A
+ * session it began in has its Notes pinned. And Notes still empty while the
+ * session holds the work (a fork's inherited conversation): write them now,
+ * since no fresh session will see that conversation.
+ */
+export function sessionModeNote(args: { session?: string; pinned: boolean; meter?: SessionMeter; toldAt: number;
+  inheritsConversation: boolean; notesEmpty: boolean }): string | undefined {
+  const toldThisSession = !!args.meter && args.meter.session === args.session && args.toldAt >= args.meter.turnStartedAt;
+  if (args.session && !args.pinned && !toldThisSession) return longRunningSwitchedText(args.notesEmpty);
+  return args.inheritsConversation && args.notesEmpty ? WRITE_NOTES_NOW : undefined;
 }
 
 /** The briefing, read after the upkeep step so it holds what that wrote (its
