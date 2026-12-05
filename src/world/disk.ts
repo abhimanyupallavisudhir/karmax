@@ -161,13 +161,21 @@ export function diskNotice(notice: DiskNotice): string {
   return `${head}` + growth(notice.disk, notice.maxDiskGb, notice.taskId) + describeLargest(notice.largest);
 }
 
-/** Why a turn failed with a full disk, for the task's error and its parent. */
-export function outOfDiskMessage({ disk, maxDiskGb, taskId, detail }:
-  { disk?: DiskSpace; maxDiskGb?: number; taskId: string; detail?: string }): string {
+/** Why a turn failed with a full disk, for the task's error and its parent.
+ * With `neededGb`, tavya worked out what it needs and found no computer the
+ * task may use that big (domain/disk-growth.ts): it says so, once. */
+export function outOfDiskMessage({ disk, maxDiskGb, taskId, detail, neededGb, mostGb, refused }:
+  { disk?: DiskSpace; maxDiskGb?: number; taskId: string; detail?: string; neededGb?: number; mostGb?: number; refused?: string }): string {
   const total = disk ? Math.round(disk.totalKb / 2 ** 20) : undefined;
+  const cause = detail?.trim() ? ` Last error: ${detail.trim().split('\n')[0]!.slice(0, 240)}` : '';
+  if (neededGb != null) {
+    const why = refused ? ` Its provider refused a bigger disk: ${refused.replace(/[.\s]+$/, '')}.`
+      : ` No computer this task may use has more than ${mostGb ?? total ?? '?'} GB.`;
+    return `${OUT_OF_DISK} ${total != null ? `its ${total} GB disk` : 'its disk'}, and it needs about ${neededGb} GB.${why}`
+      + ` Free space in its terminal, or give it another computer in Parameters (Any picks one that fits).${cause}`;
+  }
   const grow = maxDiskGb != null && total != null && maxDiskGb <= total
     ? ` It already has the largest disk this account allows (${maxDiskGb} GB): free space in its terminal.`
     : ` Bigger disk${maxDiskGb != null ? ` (up to ${maxDiskGb} GB)` : ''} fixes it (POST /api/tasks/${taskId}/bigger-disk).`;
-  const cause = detail?.trim() ? ` Last error: ${detail.trim().split('\n')[0]!.slice(0, 240)}` : '';
   return `${OUT_OF_DISK} ${total != null ? `its ${total} GB disk` : 'its disk'}, so its agent stopped.${grow}${cause}`;
 }

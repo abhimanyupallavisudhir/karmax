@@ -94,7 +94,7 @@ it('shows Out of disk with Bigger disk up to the ceiling, and explains a disable
   expect(await status.evaluate((node) => node.classList.contains('failed'))).toBe(true);
   const bigger = ui.page.getByRole('button', { name: 'Bigger disk' });
   expect(await bigger.isEnabled()).toBe(true);
-  expect(await bigger.getAttribute('title')).toBe('Grow the disk from 22 to 29 GB');
+  expect(await bigger.getAttribute('title')).toBe('Grow the disk from 22 GB to what this task needs (at most 29 GB)');
   await bigger.click();
   await expect.poll(() => ui.calls.find((call) => call.path === '/api/tasks/t/bigger-disk')).toMatchObject({ method: 'POST', body: {} });
   await render(29_696);

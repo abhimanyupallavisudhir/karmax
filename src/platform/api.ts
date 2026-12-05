@@ -96,7 +96,9 @@ import { commitProjectWiki, wikiPageAt, ensureProjectWikiRepository, fetchProjec
 import { applyAgentSpec, defaultModel, defaultEffort, ProfileResolver, profileVisibleTo } from '../agent/profiles.js';
 import { defaultAgentProfile } from './readiness.js';
 import { computerRoute, quotedComputer, readQuote, type ComputeQuote } from './computer-route.js';
-import type { RoutePreview, RouterConnections } from '../world/compute-router.js';
+import { capacityCause, type RoutePreview, type RouterConnections } from '../world/compute-router.js';
+import { setupDataNeed } from '../world/data-disk.js';
+import { outgrownDiskGb } from '../domain/disk-growth.js';
 import { looksLikeConversationUrl, PanagentError, publicConversationShare } from '../agent/panagent.js';
 import { stepWindow } from './step-window.js';
 import { importConversationShare } from '../agent/conversation-sources.js';
@@ -11647,6 +11649,32 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     }) };
   }
 
+  /**
+   * Grow a VM world's disk to `diskGb` now, whether it runs or is parked, and
+   * record it (Bigger disk). True when it has that disk now; false when its
+   * provider grows disks only at a start or through a move. An account with no
+   * room refuses: a ValidationError naming why, unless the task is on "Any",
+   * whose world then moves to an account with room at its next park.
+   */
+  private async growParkedOrRunningDisk(taskId: string, diskGb: number, any: boolean): Promise<boolean> {
+    const world = await this.deps.store.currentWorld(taskId);
+    if (!world || !['ready', 'parked'].includes((await this.deps.store.worldState(taskId)) ?? '') || diskGrowsAtStart(world.kind)) return false;
+    let provider: import('../world/types.js').WorldProvider | undefined;
+    try { provider = this.deps.worlds?.get(world.kind); } catch { provider = undefined; }
+    if (!provider?.resize || !this.deps.worlds) return false;
+    const recorded = (world.meta?.computer as MachineShape | undefined) ?? {};
+    try {
+      return await this.deps.worlds.withOperation(taskId, async () => {
+        const result = await provider!.resize!(world as import('../world/types.js').WorldHandle, { ...recorded, diskGb });
+        (await this.deps.store.updateWorldMeta(world, { computer: { ...recorded, diskGb }, machine: result.machine }));
+        return result.machine.diskGb >= diskGb;
+      });
+    } catch (error) {
+      if (any && capacityCause(error)) return false;
+      throw new ValidationError(error instanceof Error ? error.message : String(error));
+    }
+  }
+
   /** A cloud task's last measured disk and memory, and the largest disk its
    * provider account allows. Undefined for a task with no cloud computer. */
   private async computerUsage(taskId: string, outOfDisk?: boolean): Promise<TaskView['usage']> {
@@ -11698,7 +11726,11 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     if (maxDiskGb == null) throw new ValidationError('this task\'s computer has no provider disk to grow');
     const usage = await this.computerUsage(taskId, true).catch(() => undefined);
     const current = usage?.disk ? Math.round(usage.disk.totalMb / 1024) : config.resources?.diskGb;
-    const diskGb = requested ?? maxDiskGb;
+    // What it needs, measured from what filled it (domain/disk-growth.ts), not
+    // the account's ceiling: pramana#231 asked a Hetzner account with 384 GB of
+    // volume space left for 1024 GB, which it refused.
+    const data = current != null && requested == null ? await setupDataNeed(this.deps.store, task.projectId).catch(() => undefined) : undefined;
+    const diskGb = requested ?? (current != null ? Math.min(maxDiskGb, outgrownDiskGb(current, data?.bytes ?? 0)) : maxDiskGb);
     if (!Number.isInteger(diskGb) || diskGb < 1) throw new ValidationError('Disk must be a whole number of GB');
     if (diskGb > maxDiskGb) throw new ValidationError(`Disk can be at most ${maxDiskGb} GB on this ${providerLabel(provider)} account`);
     if (current != null && diskGb <= current)
@@ -11706,12 +11738,19 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
         ? `This computer already has the largest disk this ${providerLabel(provider)} account allows (${maxDiskGb} GB)`
         : `This computer already has ${current} GB of disk`);
     const own = normalizeComputer(task.params.computer) ?? {};
+    // A VM world's disk grows before anyone is told it did: a parked one too,
+    // which waits for nothing but this (pramana#231: told "It now has 1024 GB,
+    // grown in place", the agent woke on the full disk the sweep had not grown
+    // yet, twice). An account with no room says so here, to the person asking;
+    // on "Any" the world moves to an account that has room instead.
+    const grownNow = await this.growParkedOrRunningDisk(taskId, diskGb, isAnyProvider(config.worldProvider));
     const { applied } = await this.updateParams(token, taskId, { computer: { ...own, diskGb } });
     // A stopped task waits for a message or a Retry; this message is both, and
     // says what changed. The agent asking for itself needs neither.
     if (task.lastView?.outOfDisk && caller.taskId !== taskId) {
       const world = await this.deps.store.currentWorld(taskId);
-      const inPlace = Boolean(world && (() => { try { return this.deps.worlds?.get(world.kind).resize; } catch { return undefined; } })());
+      const inPlace = grownNow || Boolean(world && diskGrowsAtStart(world.kind)
+        && (() => { try { return this.deps.worlds?.get(world.kind).resize; } catch { return undefined; } })());
       (await this.deliverWorkflowMessage(taskId, world && inPlace && diskGrowsAtStart(world.kind)
         ? biggerDiskAtStartNotice(diskGb) : biggerDiskNotice(diskGb, current, inPlace)).catch(() => undefined));
     }

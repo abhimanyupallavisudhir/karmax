@@ -707,7 +707,8 @@ export async function runDetached(transport: SshTransport, script: string, sudo:
 }
 
 async function growFilesystem(transport: SshTransport, home: string): Promise<void> {
-  await transport.exec(`sudo -n resize2fs "$(findmnt -no SOURCE ${quote(home)})"`, { timeoutMs: 120_000 });
+  // Nothing kept back for root (provision.ts): the agent is not root.
+  await transport.exec(`source="$(findmnt -no SOURCE ${quote(home)})" && sudo -n resize2fs "$source" && { sudo -n tune2fs -m 0 "$source" > /dev/null 2>&1 || true; }`, { timeoutMs: 120_000 });
 }
 
 /** A machine that never answered SSH: retried as infrastructure (a new machine, or a later try). */

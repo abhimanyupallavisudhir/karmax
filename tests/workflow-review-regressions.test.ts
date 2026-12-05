@@ -1297,6 +1297,65 @@ describe('out of disk', () => {
   });
 });
 
+// pramana#231: a full disk that tavya gave a bigger computer (the activity's
+// outgrewDisk) waits, quietly, while the world moves there, then the stage runs
+// again on it: no person, no Resolve turn. Only a world that never moves asks.
+describe('out of disk, moved to a bigger computer', () => {
+  const outgrown = async () => {
+    const { ActivityFailure, ApplicationFailure } = await import('@temporalio/workflow');
+    return new ActivityFailure('activity failed', 'runAgentTurn', '1', 'NON_RETRYABLE_FAILURE' as any, 'worker',
+      ApplicationFailure.nonRetryable('Moving to a bigger computer: needed ~50 GB, up from 22 GB', 'world-disk-outgrown'));
+  };
+  const child = { ...input, taskId: 'child', parentTaskId: 'parent' };
+  beforeEach(() => {
+    wf.activities.accountPoolSize.mockResolvedValue(0);
+    wf.activities.pendingResourceCandidates = vi.fn(async () => 0);
+    wf.activities.autoResolve = vi.fn(async () => ({ resolved: false }));
+    wf.activities.publishView.mockImplementation(async (_id: string, view: any) => {
+      if (view.stage === 'review' && view.waitingFor?.kind === 'parent') wf.handlers.get('parentResponse')!({ action: 'confirm' });
+    });
+  });
+
+  it('waits while it moves, then carries on by itself', async () => {
+    wf.activities.runAgentTurn = vi.fn().mockRejectedValueOnce(await outgrown())
+      .mockResolvedValue({ openPrRequested: true, completed: true });
+    const waits: any[] = [];
+    wf.wait = () => {
+      const view = wf.handlers.get('view')!();
+      if (view.waitingFor?.summary === 'Moving to a bigger computer') { waits.push(view); queueMicrotask(() => waits.push(wf.timeout)); }
+    };
+    const result = await softwareDevV1_27(child);
+    expect(result.stage).toBe('done');
+    expect(wf.activities.runAgentTurn).toHaveBeenCalledTimes(2);
+    expect(wf.activities.autoResolve).not.toHaveBeenCalled();
+    expect(waits[0]).toMatchObject({ status: 'waiting', waitingFor: { kind: 'retry', summary: 'Moving to a bigger computer',
+      detail: 'Moving to a bigger computer: needed ~50 GB, up from 22 GB' } });
+    expect(waits[0].outOfDisk).toBeUndefined();
+    expect(waits[0].error).toBeUndefined();
+    expect(waits[1]).toBe(180_000);
+    expect(wf.childSignal).not.toHaveBeenCalledWith('raiseFromChild', expect.objectContaining({ type: 'blocked' }));
+  });
+
+  it('asks a person, once, when the world has not moved after three waits', async () => {
+    wf.activities.runAgentTurn = vi.fn()
+      .mockRejectedValueOnce(await outgrown()).mockRejectedValueOnce(await outgrown())
+      .mockRejectedValueOnce(await outgrown()).mockRejectedValueOnce(await outgrown())
+      .mockResolvedValue({ openPrRequested: true, completed: true });
+    let stopped: any;
+    wf.wait = () => {
+      const view = wf.handlers.get('view')!();
+      if (view.status !== 'blocked' || stopped) return;
+      stopped = view;
+      wf.handlers.get('parentResponse')!({ action: 'retry' });
+    };
+    const result = await softwareDevV1_27(child);
+    expect(stopped).toMatchObject({ status: 'blocked', outOfDisk: true });
+    expect(stopped.error).toContain('Out of disk: Moving to a bigger computer: needed ~50 GB, up from 22 GB, but its computer has not moved after 3 tries.');
+    expect(wf.activities.autoResolve).not.toHaveBeenCalled();
+    expect(result.stage).toBe('done');
+  });
+});
+
 // Task #1250: the model provider unavailable (nonvf#6: an OpenRouter 502 after
 // 98 minutes of work sat 21 h for a person). The task waits 1, 5, 15 and 30
 // minutes (±20%), quietly, each time continuing the session; a person's message
