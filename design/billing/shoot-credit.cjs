@@ -22,7 +22,6 @@ const constant = (name) => { const start = src.indexOf(`const ${name} = `); retu
 const out = process.argv[2] || '/tmp/billing-credit';
 fs.mkdirSync(out, { recursive: true });
 const GB = 1024 ** 3;
-const DAY = 86_400_000;
 const now = Date.UTC(2026, 11, 5, 12);
 const catalog = [
   { id: 'free', name: 'Free', monthlyBasePriceCents: 0, maxMembers: 1, maxActiveAgentRuns: 5, storageBytes: 5 * GB, computeCreditMicros: 0 },

@@ -120,7 +120,8 @@ describe('managed compute API', () => {
       requestedAt: settledAt, kind: 'manual', packs: 2 });
     await store.updateComputeTopUp('topup_report', { state: 'paid', settledAt, expiresAt: settledAt + 365 * 86_400_000 });
     expect((await call(tokenFor.tenantOwner!, 'GET', '/api/settings/prepaid-credit')).status).toBe(403);
-    const report = await (await call(tokenFor.reader!, 'GET', '/api/settings/prepaid-credit')).json();
+    const report = await (await call(tokenFor.reader!, 'GET', '/api/settings/prepaid-credit')).json() as
+      { totals: Record<string, number>; organizations: unknown[] };
     expect(report.totals).toMatchObject({ organizations: 1, neverExpiringMicros: 0, expiredMicros: 0 });
     expect(report.totals.liabilityMicros).toBeGreaterThan(0);
     expect(report.organizations).toEqual([expect.objectContaining({ organizationId, name: 'Tenant',
