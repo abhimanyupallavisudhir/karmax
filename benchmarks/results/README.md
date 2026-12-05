@@ -56,11 +56,12 @@ renewal and the cost. Wiki `features/long-running` § What agents are told: live
 
 ## Long-running mode on a Claude API key (tests/long-running-api-key-live.test.ts)
 
-The real Messages-API adapter and Temporal on `claude-opus-5-5`, every request's usage recorded by a proxy: five
-turns resuming one session, and the same five turns briefing a fresh session every turn. Wiki
+`long-running-api-key-live-<date>.json`: the same five-turn conversation (turn 1 reads a ~28k-token document,
+turns 2–5 each ask one fact from it) on the real Messages API, resumed from the prompt cache (what ships) and
+briefed afresh every turn, with every request's usage (cache writes by TTL) and list-price cost. Wiki
 `features/long-running` § Claude on an API key.
 
-- [long-running-api-key-live-2026-12-05.json](long-running-api-key-live-2026-12-05.json) — resume $0.021 vs brief $0.39 per follow-up turn (task #1258).
+- [long-running-api-key-live-2026-12-05.json](long-running-api-key-live-2026-12-05.json) — `claude-opus-5-5`, effort medium: $0.021 vs $0.39 a turn after the first (task #1258).
 
 ## Generated reports
 
