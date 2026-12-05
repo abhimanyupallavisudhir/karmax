@@ -1,14 +1,15 @@
 import type { Store } from '../store/db.js';
 import {
-  boundedDim, CI_CLASSES, DAY_MS, HOUR_MS, METRICS_PERIODS, normalizeThresholds, ratioRose, rateRose,
-  SETUP_CAUSES, setupCause, THRESHOLD_RULES, type MetricName, type RateWindows, type RuleFinding, type ThresholdRuleId, type Thresholds,
+  boundedDim, branchCiRun, CI_CLASSES, DAY_MS, HOUR_MS, landedShare, METRICS_PERIODS, normalizeThresholds, periodOf, ratioRose, rateRose,
+  SETUP_CAUSES, setupCause, taskOutcome, THRESHOLD_RULES, type MetricName, type RateWindows, type RuleFinding, type TaskOutcome,
+  type ThresholdRuleId, type Thresholds,
 } from '../domain/metrics.js';
 import { conversationalTask } from '../domain/attention.js';
 import { syntheticTask } from '../domain/metrics.js';
 import {
   activeOrganizations, admissionsBetween, closeIncident, dayOf, factId, incidentsSince, insertFacts, markClearing, metricEvents,
   metricProjectEvents, openIncident, openIncidents, organizationsWithUsage, pruneFacts, readDays, readFacts, readMetricTaskStates,
-  replaceCostDays, spendRows, touchIncident, writeMetricTaskState, type Fact, type IncidentRow,
+  readOutcomes, replaceCostDays, tasksWithPullRequests, spendRows, touchIncident, writeMetricTaskState, writeOutcome, type Fact, type IncidentRow, type OutcomeRow,
 } from '../store/metrics.js';
 import { touchesBetween } from '../store/attention.js';
 import { usageCostUsd } from '../scheduling/costs.js';
@@ -38,7 +39,17 @@ export const METRIC_EVENT_TYPES = [
 export const METRIC_PROJECT_EVENT_TYPES = ['github.workflow_run.completed', 'tavya.deployed'] as const;
 
 const CURSOR_KEY = 'metrics:cursor';
-const RED_KEY = 'metrics:red';
+/** Each default-branch workflow's state (BranchWorkflow). Until version 2 it was `metrics:red`, which counted dispatch runs as red. */
+const BRANCH_KEY = 'metrics:branches';
+const VERSION_KEY = 'metrics:version';
+/**
+ * 2: outcomes per task (metric_outcomes) instead of landed/cancelled/failed
+ * facts, stops as `task.stopped`, and a branch red only by its CI. Moving to
+ * it deletes the old facts and rollups of those metrics and of `ci.red`, the
+ * task states and the red state, and projects the record again from where it
+ * started (every other fact is written under the same id, so nothing doubles).
+ */
+const VERSION = 2;
 const RANGE = 20_000;
 const TIME_RANGE = 6 * HOUR_MS;
 /** Rows newer than this may still be committing: read them next pass. */
@@ -63,12 +74,24 @@ interface TaskState {
   status?: string;
   stage?: string;
   stopped?: boolean;
-  done?: boolean;
-  cancelled?: boolean;
+  /** Its outcome as last written (metric_outcomes). */
+  outcome?: TaskOutcome;
+  outcomeDim?: string;
   ciWaitSince?: number;
 }
 interface RedEpisode { organizationId: string; projectId: string; repository: string; workflow: string; since: number; url?: string; runId?: number }
-type RedState = Record<string, RedEpisode>;
+/** One default-branch workflow: whether it runs on push, the newest commit its CI has a verdict on, and what is failing now. */
+interface BranchWorkflow {
+  organizationId: string; projectId: string; repository: string; workflow: string;
+  onPush?: boolean;
+  head?: { sha: string; createdAt: number };
+  /** Its CI on the newest commit failed (branchCiRun 'ci'): the default branch is red. */
+  red?: { since: number; url?: string; runId?: number };
+  /** Its newest manual release/deploy run failed ('release'): reported apart, never as red. */
+  release?: { since: number; createdAt: number; url?: string; runId?: number };
+  releaseCreatedAt?: number;
+}
+type BranchState = Record<string, BranchWorkflow>;
 
 const parse = (payload: string): Record<string, any> => { try { return JSON.parse(payload) ?? {}; } catch { return {}; } };
 
@@ -84,8 +107,12 @@ export class MetricsLedger {
   private async cursor(): Promise<Cursor> {
     const raw = await this.store.kvGet(CURSOR_KEY);
     if (raw) { try { return JSON.parse(raw) as Cursor; } catch { /* rebuilt below */ } }
+    return this.freshCursor(this.now() - (this.options.backfillDays ?? 30) * DAY_MS);
+  }
+
+  /** A cursor that projects everything again from `recordFrom`, reading a week earlier to learn task states. */
+  private async freshCursor(recordFrom: number): Promise<Cursor> {
     const now = this.now();
-    const recordFrom = now - (this.options.backfillDays ?? 30) * DAY_MS;
     const readFrom = recordFrom - (this.options.warmupDays ?? 7) * DAY_MS;
     const max = Number(((await this.store.db.prepare('SELECT MAX(seq) AS seq FROM events').get()) as { seq?: unknown } | undefined)?.seq ?? 0);
     const first = ((await this.store.db.prepare('SELECT MIN(seq) AS seq FROM events WHERE ts >= ?').get(readFrom)) as { seq?: unknown } | undefined)?.seq;
@@ -102,10 +129,33 @@ export class MetricsLedger {
     try { const cursor = JSON.parse(raw) as Cursor; return { from: cursor.recordFrom, seq: cursor.seq }; } catch { return undefined; }
   }
 
+  /** Move a record kept by an earlier version to this one's definitions (VERSION). */
+  private async upgrade(): Promise<void> {
+    if (Number(await this.store.kvGet(VERSION_KEY) ?? 0) >= VERSION) return;
+    const raw = await this.store.kvGet(CURSOR_KEY);
+    let old: Cursor | undefined;
+    if (raw) { try { old = JSON.parse(raw) as Cursor; } catch { /* a fresh one */ } }
+    // Projected again from where the record started, so the rebuilt metrics cover the same days as the rest.
+    const cursor = old ? { ...(await this.freshCursor(old.recordFrom)), ...(old.costAt != null ? { costAt: old.costAt } : {}) } : undefined;
+    await this.store.db.transaction(async () => {
+      const gone = ['task.landed', 'task.cancelled', 'task.failed', 'ci.red'];
+      const marks = gone.map(() => '?').join(',');
+      await this.store.db.prepare(`DELETE FROM metric_facts WHERE metric IN (${marks})`).run(...gone);
+      await this.store.db.prepare(`DELETE FROM metric_days WHERE metric IN (${marks})`).run(...gone);
+      await this.store.db.prepare('DELETE FROM metric_tasks').run();
+      await this.store.db.prepare('DELETE FROM metric_outcomes').run();
+      await this.store.kvDelete('metrics:red');
+      await this.store.kvDelete(BRANCH_KEY);
+      if (cursor) await this.save(cursor);
+      await this.store.kvSet(VERSION_KEY, String(VERSION));
+    });
+  }
+
   /** Project everything past the cursors, a bounded range at a time, until caught up or out of time. */
   async project({ budgetMs = 5_000, signal }: { budgetMs?: number; signal?: AbortSignal } = {}): Promise<MetricsProjection> {
     const started = Date.now();
     const more = () => !signal?.aborted && Date.now() - started < budgetMs;
+    await this.upgrade();
     let cursor = await this.cursor();
     let events = 0, facts = 0;
     // Task events, by seq.
@@ -153,9 +203,13 @@ export class MetricsLedger {
   private async applyTaskEvents(rows: Array<{ seq: number; taskId: string; type: string; ts: number; payload: Record<string, any> }>, cursor: Cursor): Promise<number> {
     if (!rows.length) return 0;
     const taskIds = [...new Set(rows.map((row) => row.taskId))];
-    const [states, tasks] = await Promise.all([readMetricTaskStates(this.store.db, taskIds), this.tasks(taskIds)]);
+    const done = [...new Set(rows.filter((row) => row.type === 'view.updated' && row.payload.status === 'done').map((row) => row.taskId))];
+    const [states, tasks, withPr] = await Promise.all([readMetricTaskStates(this.store.db, taskIds), this.tasks(taskIds),
+      done.length ? tasksWithPullRequests(this.store.db, done) : Promise.resolve(new Set<string>())]);
+    for (const taskId of withPr) { const task = tasks.get(taskId); if (task) task.withPr = true; }
     const touched = new Map<string, TaskState>();
     const facts: Fact[] = [];
+    const outcomes = new Map<string, OutcomeRow>();
     for (const row of rows) {
       const task = tasks.get(row.taskId);
       // tavya checking itself is not the organization's work.
@@ -172,11 +226,15 @@ export class MetricsLedger {
       const add = (fact: Omit<Fact, 'organizationId' | 'projectId' | 'taskId'>) => {
         if (fact.at >= cursor.recordFrom) facts.push({ ...fact, organizationId: task.organizationId, projectId: task.projectId, taskId: row.taskId });
       };
-      this.reduce(state, row, task, cursor, add);
+      this.reduce(state, row, task, cursor, add, (entry) => {
+        // An outcome reached before the record starts is not written; a later one replaces it.
+        if (entry.at >= cursor.recordFrom) outcomes.set(row.taskId, { ...entry, taskId: row.taskId, organizationId: task.organizationId, projectId: task.projectId });
+      });
     }
     let written = 0;
     await this.store.db.transaction(async () => {
       written = await insertFacts(this.store.db, facts);
+      for (const entry of outcomes.values()) await writeOutcome(this.store.db, entry);
       const now = this.now();
       for (const [taskId, state] of touched) await writeMetricTaskState(this.store.db, taskId, JSON.stringify(state), now);
     });
@@ -184,7 +242,8 @@ export class MetricsLedger {
   }
 
   private reduce(state: TaskState, row: { seq: number; taskId: string; type: string; ts: number; payload: Record<string, any> },
-    task: TaskInfo, cursor: Cursor, add: (fact: Omit<Fact, 'organizationId' | 'projectId' | 'taskId'>) => void): void {
+    task: TaskInfo, cursor: Cursor, add: (fact: Omit<Fact, 'organizationId' | 'projectId' | 'taskId'>) => void,
+    outcome: (row: Pick<OutcomeRow, 'outcome' | 'dim' | 'startedAt' | 'at' | 'value'>) => void): void {
     const { type, payload, ts, seq, taskId } = row;
     const closeCiWait = (at: number) => {
       if (state.ciWaitSince == null) return;
@@ -207,17 +266,22 @@ export class MetricsLedger {
       }
       const stopped = status === 'failed' || status === 'blocked' || rawStage === 'escalated' || payload.waitingReason === 'error';
       if (stopped && !state.stopped) {
-        add({ id: factId('failed', taskId, seq), metric: 'task.failed', dim: stage, at: ts });
+        add({ id: factId('stopped', taskId, seq), metric: 'task.stopped', dim: stage, at: ts });
         if (stage === 'setup') add({ id: factId('setup', taskId, seq), metric: 'setup.failed',
           dim: setupCause(`${payload.error ?? ''}\n${payload.waitingDetail ?? ''}`), at: ts });
       }
+      // What came of the task, as it stands: rewritten when it changes, so it counts once, by how it ended.
+      if (!conversation) {
+        const withPr = Boolean(task.withPr) || Boolean(payload.pr) || (Array.isArray(payload.prs) && payload.prs.length > 0);
+        const next = taskOutcome({ status, stage, stopped, withPr }, { outcome: state.outcome, dim: state.outcomeDim, stopped: state.stopped });
+        if (next.outcome !== state.outcome || next.dim !== state.outcomeDim) {
+          state.outcome = next.outcome;
+          state.outcomeDim = next.dim;
+          const startedAt = state.startedAt ?? task.createdAt;
+          outcome({ ...next, startedAt, at: ts, value: next.outcome === 'landed' ? Math.max(0, ts - startedAt) : 0 });
+        }
+      }
       state.stopped = stopped;
-      if (status === 'done' && !state.done && !conversation)
-        add({ id: factId('landed', taskId), metric: 'task.landed', at: ts, value: Math.max(0, ts - (state.startedAt ?? task.createdAt)) });
-      if (status === 'cancelled' && !state.cancelled && !state.done && !conversation)
-        add({ id: factId('cancelled', taskId), metric: 'task.cancelled', at: ts });
-      if (status === 'done') state.done = true;
-      if (status === 'cancelled') state.cancelled = true;
       // A wait on a red target ends when the pull request leaves landing.
       if (status === 'done' || status === 'cancelled' || !['merge', 'pr'].includes(stage)) closeCiWait(ts);
       state.status = status;
@@ -281,7 +345,7 @@ export class MetricsLedger {
   private async applyProjectEvents(after: number, through: number, cursor: Cursor): Promise<number> {
     const rows = await metricProjectEvents(this.store.db, after, through, METRIC_PROJECT_EVENT_TYPES);
     if (!rows.length) return 0;
-    const red = parseRed(await this.store.kvGet(RED_KEY));
+    const branches = parseBranches(await this.store.kvGet(BRANCH_KEY));
     const facts: Fact[] = [];
     for (const row of rows) {
       const payload = parse(row.payload);
@@ -293,28 +357,46 @@ export class MetricsLedger {
       const run = payload.workflow_run ?? {};
       const repository = payload.repository ?? {};
       const branch = String(run.head_branch ?? '');
-      const defaultBranch = String(repository.default_branch ?? '');
-      if (!branch || branch !== defaultBranch || !['push', 'schedule', 'workflow_dispatch'].includes(String(run.event ?? 'push'))) continue;
+      if (!branch || branch !== String(repository.default_branch ?? '')) continue;
       const repo = String(repository.full_name ?? repository.id ?? '');
       // One name for the branch's workflow: "karmax · CI".
       const workflow = boundedDim(`${repo.split('/').pop()} · ${run.name ?? 'workflow'}`);
       const key = `${row.organizationId}|${repo}|${workflow}`;
+      const state = branches[key] ??= { organizationId: row.organizationId, projectId: row.projectId, repository: repo, workflow };
+      const event = String(run.event ?? 'push');
+      if (event === 'push') state.onPush = true;
+      const kind = branchCiRun(event, Boolean(state.onPush));
       const conclusion = String(run.conclusion ?? '').toLowerCase();
+      const failed = RED_CONCLUSIONS.has(conclusion);
+      // Cancelled, skipped or neutral runs say nothing about the branch.
+      if (!kind || (!failed && conclusion !== 'success')) continue;
       const at = Number(Date.parse(String(run.updated_at ?? ''))) || row.occurredAt;
-      if (RED_CONCLUSIONS.has(conclusion)) {
-        red[key] ??= { organizationId: row.organizationId, projectId: row.projectId, repository: repo, workflow, since: at,
-          ...(run.html_url ? { url: String(run.html_url) } : {}), ...(run.id ? { runId: Number(run.id) } : {}) };
-      } else if (conclusion === 'success' && red[key]) {
-        const episode = red[key]!;
-        delete red[key];
+      const createdAt = Number(Date.parse(String(run.created_at ?? run.run_started_at ?? ''))) || at;
+      const sha = String(run.head_sha ?? '');
+      const link = { ...(run.html_url ? { url: String(run.html_url) } : {}), ...(run.id ? { runId: Number(run.id) } : {}) };
+      if (kind === 'release') {
+        // The newest release run decides; an older one finishing late says nothing.
+        if (state.releaseCreatedAt != null && createdAt < state.releaseCreatedAt) continue;
+        state.releaseCreatedAt = createdAt;
+        if (failed) state.release ??= { since: at, createdAt, ...link };
+        else delete state.release;
+        continue;
+      }
+      // Only the newest commit's CI says what the branch is now: an older commit's run finishing late (or rerun) does not.
+      if (state.head && sha !== state.head.sha && createdAt < state.head.createdAt) continue;
+      if (!state.head || sha !== state.head.sha) state.head = { sha, createdAt };
+      if (failed) state.red ??= { since: at, ...link };
+      else if (state.red) {
+        const episode = state.red;
+        delete state.red;
         if (at >= cursor.recordFrom) facts.push({ id: factId('red', row.organizationId, repo, workflow, episode.since), organizationId: row.organizationId,
-          projectId: episode.projectId, metric: 'ci.red', dim: workflow, at, value: Math.max(0, at - episode.since) });
+          projectId: state.projectId, metric: 'ci.red', dim: workflow, at, value: Math.max(0, at - episode.since) });
       }
     }
     let written = 0;
     await this.store.db.transaction(async () => {
       written = await insertFacts(this.store.db, facts);
-      await this.store.kvSet(RED_KEY, JSON.stringify(red));
+      await this.store.kvSet(BRANCH_KEY, JSON.stringify(branches));
     });
     return written;
   }
@@ -378,15 +460,27 @@ export class MetricsLedger {
   }
 }
 
-interface TaskInfo { organizationId: string; projectId: string; createdAt: number; params: Record<string, unknown>; synthetic: boolean }
+interface TaskInfo { organizationId: string; projectId: string; createdAt: number; params: Record<string, unknown>; synthetic: boolean; withPr?: boolean }
 
-function parseRed(raw: string | undefined): RedState {
-  try { const value = raw ? JSON.parse(raw) : {}; return value && typeof value === 'object' ? value as RedState : {}; } catch { return {}; }
+function parseBranches(raw: string | undefined): BranchState {
+  try { const value = raw ? JSON.parse(raw) : {}; return value && typeof value === 'object' ? value as BranchState : {}; } catch { return {}; }
 }
 
-/** Default branches red right now, of one organization. */
+/** Default branches whose CI is red right now (the newest commit's push runs failed), of one organization. */
 export async function redNow(store: Store, organizationId: string): Promise<RedEpisode[]> {
-  return Object.values(parseRed(await store.kvGet(RED_KEY))).filter((episode) => episode.organizationId === organizationId)
+  return Object.values(parseBranches(await store.kvGet(BRANCH_KEY)))
+    .filter((entry) => entry.organizationId === organizationId && entry.red)
+    .map((entry) => ({ organizationId: entry.organizationId, projectId: entry.projectId, repository: entry.repository, workflow: entry.workflow,
+      since: entry.red!.since, ...(entry.red!.url ? { url: entry.red!.url } : {}), ...(entry.red!.runId ? { runId: entry.red!.runId } : {}) }))
+    .sort((a, b) => a.since - b.since);
+}
+
+/** Manual release/deploy runs on a default branch whose newest run failed: reported apart, never as the branch red. */
+export async function releaseRunsFailing(store: Store, organizationId: string): Promise<RedEpisode[]> {
+  return Object.values(parseBranches(await store.kvGet(BRANCH_KEY)))
+    .filter((entry) => entry.organizationId === organizationId && entry.release)
+    .map((entry) => ({ organizationId: entry.organizationId, projectId: entry.projectId, repository: entry.repository, workflow: entry.workflow,
+      since: entry.release!.since, ...(entry.release!.url ? { url: entry.release!.url } : {}), ...(entry.release!.runId ? { runId: entry.release!.runId } : {}) }))
     .sort((a, b) => a.since - b.since);
 }
 
@@ -421,27 +515,82 @@ const examplesOf = (facts: ReadonlyArray<{ taskId?: string; at: number }>) => {
 const count = (facts: ReadonlyArray<{ at: number }>, from: number, to: number) => facts.filter((fact) => fact.at >= from && fact.at < to).length;
 const usd = (micros: number) => `$${(micros / 1e6).toFixed(micros >= 100e6 ? 0 : 2)}`;
 
+// ── outcomes: the one computation ──────────────────────────────────────────
+
+/** How the tasks that ended in a window did, and those started in it that are still open (wiki features/metrics § Outcomes). */
+export interface Outcomes {
+  landed: number;
+  /** Of `landed`, those done as a report without a pull request. */
+  reports: number;
+  failed: number;
+  /** Of `failed`, those cancelled while stopped on an error. */
+  abandoned: number;
+  cancelled: number;
+  /** Started in the window, no outcome yet (`stuck` of them stopped on an error). */
+  open: number;
+  stuck: number;
+  /** landed ÷ (landed + failed). */
+  share: number | null;
+  /** The tasks that failed, newest first: the examples, with how each ended. */
+  failures: OutcomeRow[];
+}
+
+/** Summarize outcome rows for [from, to): every count of landed/failed/cancelled tasks and every landed share is this. */
+export function summarizeOutcomes(ended: readonly OutcomeRow[], started: readonly OutcomeRow[], from: number, to: number): Outcomes {
+  const inWindow = ended.filter((row) => row.at >= from && row.at < to);
+  const of = (outcome: TaskOutcome) => inWindow.filter((row) => row.outcome === outcome);
+  const landed = of('landed'), failed = of('failed');
+  const open = started.filter((row) => row.startedAt >= from && row.startedAt < to && row.outcome === 'open');
+  return {
+    landed: landed.length, reports: landed.filter((row) => row.dim === 'report').length,
+    failed: failed.length, abandoned: failed.filter((row) => row.dim === 'abandoned').length,
+    cancelled: of('cancelled').length, open: open.length, stuck: open.filter((row) => row.dim === 'stuck').length,
+    share: landedShare({ landed: landed.length, failed: failed.length }),
+    failures: [...failed].sort((a, b) => b.at - a.at),
+  };
+}
+
+/** Outcomes in [from, to), read from metric_outcomes. */
+export async function outcomesBetween(store: Store, organizationId: string, from: number, to: number, projectId?: string): Promise<Outcomes> {
+  const [ended, started] = await Promise.all([
+    readOutcomes(store.db, organizationId, from, to, projectId ? { projectId } : {}),
+    readOutcomes(store.db, organizationId, from, to, { ...(projectId ? { projectId } : {}), startedIn: true }),
+  ]);
+  return summarizeOutcomes(ended, started, from, to);
+}
+
+/** How a failed task ended, in words: "failed in Do", "cancelled after failing". */
+export function failureWords(row: Pick<OutcomeRow, 'dim'>): string {
+  if (row.dim === 'abandoned') return 'cancelled after failing';
+  const stage = row.dim && row.dim !== 'failed' ? row.dim : '';
+  return stage ? `failed in ${STAGE_WORDS[stage] ?? stage}` : 'failed';
+}
+const STAGE_WORDS: Record<string, string> = { setup: 'Setup', do: 'Do', pr: 'opening its PR', review: 'Review', merge: 'Landing', resolve: 'Resolve' };
+
 /**
- * Every rule's finding for an organization at `now`: rolling 7-day windows of
- * facts against the 7 days before (spend by whole UTC days), the last deploy's
- * window when there was one, and default branches red. Reads only bounded
- * ranges, so it also answers "would it have fired then" for a past `now`.
+ * Every rule's finding for an organization at `now`. Weekly windows are the
+ * report's (periodOf: UTC days, today included, against the 7 days before),
+ * so a rule's numbers are metrics_report's for the same moment; the last
+ * deploy's window when there was one; and default branches whose CI is red.
+ * Reads only bounded ranges, so it also answers "would it have fired then"
+ * for a past `now`.
  */
 export async function evaluateThresholds(store: Store, organizationId: string, thresholds: Thresholds, now = Date.now()): Promise<RuleFinding[]> {
   const week = 7 * DAY_MS;
-  const from = now - 2 * week;
+  const period = periodOf(now, 7);
+  const from = period.previousFrom, end = period.end;
   // A deploy at least 6 hours ago, within the week: its window is compared with the week before it.
   const deploy = (await readFacts(store.db, '*', ['deploy'], now - week, now - 6 * HOUR_MS)).at(-1)?.at;
   const facts = await readFacts(store.db, organizationId,
-    ['turn.attempt', 'turn.restarted', 'task.started', 'task.landed', 'task.cancelled', 'task.failed', 'setup.failed'], from, now + 1);
+    ['turn.attempt', 'turn.restarted', 'task.started', 'setup.failed'], Math.min(from, (deploy ?? now) - week), now + 1);
   const of = (metric: MetricName) => facts.filter((fact) => fact.metric === metric);
   const windows = (count: MetricName, base: MetricName): RateWindows => {
     const c = of(count), b = of(base);
     return {
-      now: { count: countIn(c, now - week, now), base: countIn(b, now - week, now) },
-      previous: { count: countIn(c, from, now - week), base: countIn(b, from, now - week) },
+      now: { count: countIn(c, period.from, end), base: countIn(b, period.from, end) },
+      previous: { count: countIn(c, from, period.from), base: countIn(b, from, period.from) },
       ...(deploy ? { sinceDeploy: { at: deploy,
-        now: { count: countIn(c, deploy, now), base: countIn(b, deploy, now) },
+        now: { count: countIn(c, deploy, now + 1), base: countIn(b, deploy, now + 1) },
         previous: { count: countIn(c, deploy - week, deploy), base: countIn(b, deploy - week, deploy) } } } : {}),
     };
   };
@@ -450,11 +599,11 @@ export async function evaluateThresholds(store: Store, organizationId: string, t
 
   if (rules.restarts.enabled) {
     const result = rateRose(windows('turn.restarted', 'turn.attempt'), rules.restarts, { count: 'restarted', base: 'turn attempts' });
-    findings.push({ rule: 'restarts', scope: '', ...result, examples: examplesOf(of('turn.restarted').filter((f) => f.at >= now - week)) });
+    findings.push({ rule: 'restarts', scope: '', ...result, examples: examplesOf(of('turn.restarted').filter((f) => f.at >= period.from)) });
   }
   if (rules.setupFailures.enabled) {
     const result = rateRose(windows('setup.failed', 'task.started'), rules.setupFailures, { count: 'setup failures', base: 'tasks started' });
-    findings.push({ rule: 'setupFailures', scope: '', ...result, examples: examplesOf(of('setup.failed').filter((f) => f.at >= now - week)) });
+    findings.push({ rule: 'setupFailures', scope: '', ...result, examples: examplesOf(of('setup.failed').filter((f) => f.at >= period.from)) });
   }
   if (rules.projectSetup.enabled) {
     const hours = rules.projectSetup.hours ?? 24, min = rules.projectSetup.min ?? 3;
@@ -469,7 +618,7 @@ export async function evaluateThresholds(store: Store, organizationId: string, t
   }
   if (rules.masterRed.enabled) {
     const hours = rules.masterRed.hours ?? 2;
-    // Episodes that ended after `now` were open then; those still open are in the red state.
+    // Episodes that ended after `now` were open then; those still open are in the branch state.
     const closedRed = await readFacts(store.db, organizationId, ['ci.red'], now - 2 * week, now + 30 * DAY_MS);
     const episodes: Array<{ key: string; projectId: string; workflow: string; since: number; url?: string }> = closedRed
       .filter((fact) => fact.at > now && fact.at - fact.value <= now)
@@ -481,39 +630,40 @@ export async function evaluateThresholds(store: Store, organizationId: string, t
       const redHours = (now - episode.since) / HOUR_MS;
       findings.push({ rule: 'masterRed', scope: boundedDim(episode.key), projectId: episode.projectId, firing: redHours > hours,
         value: Math.round(redHours * 10) / 10, previous: null, examples: [],
-        summary: `${episode.key} has failed on the default branch for ${redHours.toFixed(1)} h${episode.url ? ` (${episode.url})` : ''}` });
+        summary: `${episode.key}: CI has failed on the newest commit of the default branch for ${redHours.toFixed(1)} h${episode.url ? ` (${episode.url})` : ''}` });
     }
   }
-  const landed = of('task.landed');
-  const landedNow = countIn(landed, now - week, now), landedBefore = countIn(landed, from, now - week);
+  const needOutcomes = rules.costPerLanded.enabled || rules.attentionPerTask.enabled || rules.successRate.enabled;
+  const [outcomesNow, outcomesBefore] = needOutcomes ? await Promise.all([
+    outcomesBetween(store, organizationId, period.from, end), outcomesBetween(store, organizationId, from, period.from)]) : [undefined, undefined];
+  const landedNow = outcomesNow?.landed ?? 0, landedBefore = outcomesBefore?.landed ?? 0;
   if (rules.costPerLanded.enabled) {
-    const today = dayOf(now);
-    const days = await readDays(store.db, organizationId, today - 13, today);
+    const days = await readDays(store.db, organizationId, period.previousFirst, period.today);
     const spend = (a: number, b: number) => days.filter((row) => row.metric !== 'cost.role' && row.metric.startsWith('cost.') && row.day >= a && row.day <= b)
       .reduce((sum, row) => sum + row.total, 0);
-    const result = ratioRose({ amount: spend(today - 6, today), landed: landedNow }, { amount: spend(today - 13, today - 7), landed: landedBefore },
-      rules.costPerLanded, usd);
+    const result = ratioRose({ amount: spend(period.firstDay, period.today), landed: landedNow },
+      { amount: spend(period.previousFirst, period.firstDay - 1), landed: landedBefore }, rules.costPerLanded, usd);
     findings.push({ rule: 'costPerLanded', scope: '', ...result, examples: [] });
   }
   if (rules.attentionPerTask.enabled) {
-    const touches = await touchesBetween(store.db, organizationId, from, now);
-    const result = ratioRose({ amount: count(touches.map((t) => ({ at: t.answeredAt })), now - week, now), landed: landedNow },
-      { amount: count(touches.map((t) => ({ at: t.answeredAt })), from, now - week), landed: landedBefore }, rules.attentionPerTask, (v) => `${v.toFixed(2)} touches`);
-    findings.push({ rule: 'attentionPerTask', scope: '', ...result,
-      examples: examplesOf(touches.filter((t) => t.answeredAt >= now - week).map((t) => ({ taskId: t.taskId, at: t.answeredAt }))) });
+    const touches = (await touchesBetween(store.db, organizationId, from, end)).map((t) => ({ taskId: t.taskId, at: t.answeredAt }));
+    const result = ratioRose({ amount: count(touches, period.from, end), landed: landedNow },
+      { amount: count(touches, from, period.from), landed: landedBefore }, rules.attentionPerTask, (v) => `${v.toFixed(2)} touches`);
+    findings.push({ rule: 'attentionPerTask', scope: '', ...result, examples: examplesOf(touches.filter((t) => t.at >= period.from)) });
   }
-  if (rules.successRate.enabled) {
-    const outcomes = (a: number, b: number) => {
-      const l = countIn(landed, a, b), all = l + countIn(of('task.cancelled'), a, b) + countIn(of('task.failed'), a, b);
-      return { landed: l, all, share: all ? l / all : null };
-    };
-    const a = outcomes(now - week, now), b = outcomes(from, now - week);
+  if (rules.successRate.enabled && outcomesNow && outcomesBefore) {
+    const a = outcomesNow, b = outcomesBefore;
     const drop = rules.successRate.factor ?? 0.2, min = rules.successRate.min ?? 10;
-    const firing = a.share != null && b.share != null && a.all >= min && b.all >= min && b.share - a.share >= drop;
+    const firing = a.share != null && b.share != null && a.landed + a.failed >= min && b.landed + b.failed >= min && b.share - a.share >= drop;
     const share = (value: number | null) => (value == null ? '—' : `${Math.round(value * 100)} %`);
+    const days = `${new Date(period.from).toISOString().slice(5, 10)} – ${new Date(end - 1).toISOString().slice(5, 10)} UTC`;
+    const aside = [a.cancelled ? `${a.cancelled} cancelled` : '', a.open ? `${a.open} still open` : ''].filter(Boolean);
+    const failures = a.failures.slice(0, EXAMPLES);
     findings.push({ rule: 'successRate', scope: '', firing, value: a.share, previous: b.share,
-      summary: `Last 7 days: ${a.landed} of ${a.all} finished tasks landed (${share(a.share)}) vs ${share(b.share)} the 7 days before`,
-      examples: examplesOf([...of('task.failed'), ...of('task.cancelled')].filter((f) => f.at >= now - week)) });
+      summary: `Last 7 days (${days}): ${a.landed} of ${a.landed + a.failed} tasks that ended landed (${share(a.share)}), ${a.failed} failed, vs ${share(b.share)} the 7 days before${
+        aside.length ? `; not counted: ${aside.join(', ')}` : ''}`,
+      examples: failures.map((row) => row.taskId),
+      notes: Object.fromEntries(failures.map((row) => [row.taskId, failureWords(row)])) });
   }
   return findings;
 }
@@ -565,7 +715,7 @@ export class MetricsWatch {
     const links = await taskLinks(this.store, findings.flatMap((finding) => finding.examples));
     for (const finding of findings) {
       const incident = open.find((entry) => entry.rule === finding.rule && entry.scope === finding.scope);
-      const detail = { value: finding.value, previous: finding.previous, examples: finding.examples };
+      const detail = { value: finding.value, previous: finding.previous, examples: finding.examples, ...(finding.notes ? { notes: finding.notes } : {}) };
       if (finding.firing && !incident) {
         const id = factId('incident', organizationId, finding.rule, finding.scope || 'organization', now);
         if (!(await openIncident(this.store.db, { id, organizationId, rule: finding.rule, scope: finding.scope,
@@ -573,7 +723,8 @@ export class MetricsWatch {
         opened++;
         const label = THRESHOLD_RULES[finding.rule].label;
         const where = finding.rule === 'projectSetup' && finding.projectId ? (await this.store.getProject(finding.projectId).catch(() => undefined))?.name : undefined;
-        const examples = finding.examples.map((taskId) => links.get(taskId)).filter(Boolean);
+        const examples = finding.examples.filter((taskId) => links.has(taskId))
+          .map((taskId) => `${links.get(taskId)}${finding.notes?.[taskId] ? ` (${finding.notes[taskId]})` : ''}`);
         await this.deps.emit(organizationId, finding.projectId, { type: 'metrics.threshold.fired', key: `${id}:fired`,
           subject: `metrics:${finding.rule}:${finding.scope || 'organization'}`,
           payload: { incident: id, rule: finding.rule, label, scope: finding.scope, summary: finding.summary, ...detail } }).catch(warn('event'));
@@ -595,7 +746,7 @@ export class MetricsWatch {
       closed++;
       const label = THRESHOLD_RULES[incident.rule as ThresholdRuleId]?.label ?? incident.rule;
       const lasted = hoursText(now - incident.openedAt);
-      const summary = finding?.summary ?? (incident.rule === 'masterRed' ? 'the default branch is green again' : 'quiet again');
+      const summary = finding?.summary ?? (incident.rule === 'masterRed' ? 'the default branch’s CI is green' : 'quiet again');
       await this.deps.emit(organizationId, incident.projectId, { type: 'metrics.threshold.recovered', key: `${incident.id}:recovered`,
         subject: `metrics:${incident.rule}:${incident.scope || 'organization'}`,
         payload: { incident: incident.id, rule: incident.rule, label, scope: incident.scope, summary, openedAt: incident.openedAt } }).catch(warn('event'));
@@ -641,7 +792,8 @@ const hours = (ms: number | null) => (ms == null ? null : ms / HOUR_MS);
 
 /** Per day or week, oldest first. `costUsd` only for readers who may see money. */
 export interface MetricSeries {
-  started: number[]; landed: number[]; failed: number[]; cancelled: number[]; restarts: number[]; setupFailures: number[];
+  /** landed / failed / cancelled: tasks by the day they reached their outcome (each task once); stops: each time a task stopped on an error. */
+  started: number[]; landed: number[]; failed: number[]; cancelled: number[]; stops: number[]; restarts: number[]; setupFailures: number[];
   ciOwn: number[]; ciShared: number[]; ciInfrastructure: number[]; costUsd?: number[];
 }
 
@@ -651,14 +803,20 @@ export interface MetricsReport {
   period: { days: number; from: string; to: string; previousFrom: string };
   /** Where the record starts: a previous period before it is partial. */
   coverage?: { from: string; previousPartial: boolean };
-  tasks: { started: Compared; landed: Compared; cancelled: Compared; failed: Compared; landedShare: Compared;
-    hoursToLand: { median: Compared; p90: Compared } };
+  /** Each task once, by how it ended (wiki features/metrics § Outcomes); the same computation as the successRate rule. */
+  tasks: { started: Compared; landed: Compared; reports: Compared; failed: Compared; abandoned: Compared; cancelled: Compared;
+    open: Compared; stuck: number; landedShare: Compared; hoursToLand: { median: Compared; p90: Compared };
+    /** The tasks that failed in the period, newest first, with how each ended. */
+    failures: Array<{ task: string; outcome: string }> };
   reliability: { turnAttempts: Compared; restarts: Compared; restartRate: Compared; setupFailures: Compared;
     setupByCause: Array<{ cause: string; label: string; now: number; prev: number }>; resized: Record<string, number>;
-    failedByStage: Record<string, number> };
+    /** Each time a task stopped on an error for someone to fix, whatever came of it; by the stage it stopped in. */
+    stops: Compared; stopsByStage: Record<string, number> };
   ci: { failures: Record<string, Compared>; reruns: Compared; rerunsByReason: Record<string, number>;
     hoursWaitedOnTarget: { total: Compared; median: number | null };
-    defaultBranchRedHours: Compared; redNow: Array<{ repository: string; workflow: string; hours: number; url?: string; projectId: string }> };
+    defaultBranchRedHours: Compared; redNow: Array<{ repository: string; workflow: string; hours: number; url?: string; projectId: string }>;
+    /** Manual release/deploy runs on a default branch whose newest run failed: not the branch red, and never a reason to hold a landing. */
+    releaseRunsFailing: Array<{ repository: string; workflow: string; hours: number; url?: string; projectId: string }> };
   cost: { usd: Compared; modelUsd: Compared; computeUsd: Compared; perLandedUsd: Compared;
     byProject: Array<{ id: string; name: string; usd: number; landed: number; perLandedUsd: number | null }>;
     byModel: Array<{ model: string; usd: number; turns: number }>; byRole: Array<{ role: string; usd: number; turns: number }>;
@@ -681,14 +839,12 @@ export async function metricsReport(store: Store, organizationId: string, option
 } = {}): Promise<MetricsReport> {
   const days = (METRICS_PERIODS as readonly number[]).includes(Number(options.days)) ? Number(options.days) : 7;
   const now = options.now ?? Date.now();
-  const today = dayOf(now);
-  const firstDay = today - days + 1, previousFirst = firstDay - days;
+  const { today, firstDay, previousFirst, from, previousFrom, end } = periodOf(now, days);
   const seriesDays = Math.max(14, days);
   const weeks = days >= 90 ? 13 : 8;
   const earliest = Math.min(previousFirst, today - seriesDays + 1, today - weeks * 7 + 1);
   const projectId = options.projectId;
   const rows = await readDays(store.db, organizationId, earliest, today, projectId);
-  const from = firstDay * DAY_MS, previousFrom = previousFirst * DAY_MS, end = (today + 1) * DAY_MS;
   const sum = (metric: string, a: number, b: number, field: 'count' | 'total' = 'count', dim?: string) => rows
     .filter((row) => row.metric === metric && row.day >= a && row.day <= b && (dim == null || row.dim === dim))
     .reduce((total, row) => total + row[field], 0);
@@ -697,14 +853,19 @@ export async function metricsReport(store: Store, organizationId: string, option
   const cmp = (metric: string, field: 'count' | 'total' = 'count', dim?: string) => { const [a, b] = both(metric, field, dim); return compared(a, b); };
 
   // Facts for what does not add up by day: percentiles.
-  const facts = await readFacts(store.db, organizationId, ['task.landed', 'ci.waited'], previousFrom, end, projectId);
+  const facts = await readFacts(store.db, organizationId, ['ci.waited'], previousFrom, end, projectId);
   const values = (metric: string, a: number, b: number) => facts.filter((f) => f.metric === metric && f.at >= a && f.at < b).map((f) => f.value);
-  const landHours = (a: number, b: number) => values('task.landed', a, b);
 
+  // Outcomes: each task once, by how it ended — one computation for the counts, the share, the series and the rule.
+  const earliestAt = earliest * DAY_MS;
+  const [ended, startedRows] = await Promise.all([
+    readOutcomes(store.db, organizationId, earliestAt, end, projectId ? { projectId } : {}),
+    readOutcomes(store.db, organizationId, previousFrom, end, { ...(projectId ? { projectId } : {}), startedIn: true }),
+  ]);
+  const outcomes = summarizeOutcomes(ended, startedRows, from, end), outcomesPrev = summarizeOutcomes(ended, startedRows, previousFrom, from);
+  const landHours = (a: number, b: number) => ended.filter((row) => row.outcome === 'landed' && row.at >= a && row.at < b).map((row) => row.value);
+  const landed = outcomes.landed, landedPrev = outcomesPrev.landed;
   const [started, startedPrev] = both('task.started');
-  const [landed, landedPrev] = both('task.landed');
-  const [cancelled, cancelledPrev] = both('task.cancelled');
-  const [failed, failedPrev] = both('task.failed');
   const [attempts, attemptsPrev] = both('turn.attempt');
   const [restarts, restartsPrev] = both('turn.restarted');
   const dims = (metric: string, a = firstDay, b = today) => {
@@ -730,10 +891,11 @@ export async function metricsReport(store: Store, organizationId: string, option
     if (row.metric === 'cost.model' || row.metric === 'cost.compute') {
       const entry = byProject.get(row.projectId) ?? { usd: 0, landed: 0 };
       entry.usd += row.total / 1e6; byProject.set(row.projectId, entry);
-    } else if (row.metric === 'task.landed') {
-      const entry = byProject.get(row.projectId) ?? { usd: 0, landed: 0 };
-      entry.landed += row.count; byProject.set(row.projectId, entry);
     }
+  }
+  for (const row of ended) if (row.outcome === 'landed' && row.at >= from && row.at < end) {
+    const entry = byProject.get(row.projectId) ?? { usd: 0, landed: 0 };
+    entry.landed += 1; byProject.set(row.projectId, entry);
   }
   const top = <T extends { usd: number }>(list: T[]) => list.sort((a, b) => b.usd - a.usd).slice(0, 8);
   const grouped = (metric: string) => {
@@ -753,13 +915,19 @@ export async function metricsReport(store: Store, organizationId: string, option
   const fallThroughs = (list: typeof touches) => list.filter((t) => t.cause === 'review-fell-through').length;
 
   const red = (await redNow(store, organizationId)).filter((episode) => !projectId || episode.projectId === projectId);
+  const releases = (await releaseRunsFailing(store, organizationId)).filter((episode) => !projectId || episode.projectId === projectId);
+  const outcomeOn = (outcome: TaskOutcome, a: number, b: number) => ended.filter((row) => row.outcome === outcome && row.at >= a * DAY_MS && row.at < (b + 1) * DAY_MS).length;
   const series = (firstOf: number, length: number, width: number): MetricSeries => {
     const pick = (metric: string, field: 'count' | 'total' = 'count', dim?: string, scale = 1) => Array.from({ length }, (_, index) => {
       const a = firstOf + index * width, b = a + width - 1;
       return Math.round((sum(metric, a, b, field, dim) / scale) * 100) / 100;
     });
     return {
-      started: pick('task.started'), landed: pick('task.landed'), failed: pick('task.failed'), cancelled: pick('task.cancelled'),
+      started: pick('task.started'), stops: pick('task.stopped'),
+      ...Object.fromEntries((['landed', 'failed', 'cancelled'] as const).map((outcome) => [outcome, Array.from({ length }, (_, index) => {
+        const a = firstOf + index * width;
+        return outcomeOn(outcome, a, a + width - 1);
+      })])) as Pick<MetricSeries, 'landed' | 'failed' | 'cancelled'>,
       restarts: pick('turn.restarted'), setupFailures: pick('setup.failed'), ciOwn: pick('ci.failure', 'count', 'own'),
       ciShared: pick('ci.failure', 'count', 'shared'), ciInfrastructure: pick('ci.failure', 'count', 'infrastructure'),
       costUsd: Array.from({ length }, (_, index) => {
@@ -774,7 +942,9 @@ export async function metricsReport(store: Store, organizationId: string, option
     : options.incidents === 'all' ? await incidentsSince(store.db, organizationId, now - 30 * DAY_MS)
       : await openIncidents(store.db, organizationId);
   const visible = incidentRows.filter((incident) => !projectId || !incident.projectId || incident.projectId === projectId);
-  const links = await taskLinks(store, visible.flatMap((incident) => (incident.detail.examples as string[] | undefined) ?? []));
+  const failureRows = outcomes.failures.slice(0, 10);
+  const links = await taskLinks(store, [...visible.flatMap((incident) => (incident.detail.examples as string[] | undefined) ?? []),
+    ...failureRows.map((row) => row.taskId)]);
   const coverageFrom = options.coverageFrom;
 
   return {
@@ -782,13 +952,15 @@ export async function metricsReport(store: Store, organizationId: string, option
     period: { days, from: isoDay(firstDay), to: isoDay(today), previousFrom: isoDay(previousFirst) },
     ...(coverageFrom != null ? { coverage: { from: iso(coverageFrom), previousPartial: previousFrom < coverageFrom } } : {}),
     tasks: {
-      started: compared(started, startedPrev), landed: compared(landed, landedPrev), cancelled: compared(cancelled, cancelledPrev),
-      failed: compared(failed, failedPrev),
-      landedShare: compared(ratio(landed, landed + cancelled + failed), ratio(landedPrev, landedPrev + cancelledPrev + failedPrev)),
+      started: compared(started, startedPrev), landed: compared(landed, landedPrev), reports: compared(outcomes.reports, outcomesPrev.reports),
+      failed: compared(outcomes.failed, outcomesPrev.failed), abandoned: compared(outcomes.abandoned, outcomesPrev.abandoned),
+      cancelled: compared(outcomes.cancelled, outcomesPrev.cancelled), open: compared(outcomes.open, outcomesPrev.open), stuck: outcomes.stuck,
+      landedShare: compared(outcomes.share, outcomesPrev.share),
       hoursToLand: {
         median: compared(hours(quantile(landHours(from, end), 0.5)), hours(quantile(landHours(previousFrom, from), 0.5)), 1),
         p90: compared(hours(quantile(landHours(from, end), 0.9)), hours(quantile(landHours(previousFrom, from), 0.9)), 1),
       },
+      failures: failureRows.map((row) => ({ task: links.get(row.taskId) ?? row.taskId, outcome: failureWords(row) })),
     },
     reliability: {
       turnAttempts: compared(attempts, attemptsPrev), restarts: compared(restarts, restartsPrev),
@@ -798,7 +970,7 @@ export async function metricsReport(store: Store, organizationId: string, option
         .map((cause) => ({ cause, label: SETUP_CAUSES[cause as keyof typeof SETUP_CAUSES] ?? cause, now: setupNow[cause] ?? 0, prev: setupPrev[cause] ?? 0 }))
         .sort((a, b) => b.now - a.now || b.prev - a.prev),
       resized: dims('world.resized'),
-      failedByStage: dims('task.failed'),
+      stops: cmp('task.stopped'), stopsByStage: dims('task.stopped'),
     },
     ci: {
       failures: Object.fromEntries(Object.keys(CI_CLASSES).map((key) => [key, cmp('ci.failure', 'count', key)])),
@@ -808,6 +980,8 @@ export async function metricsReport(store: Store, organizationId: string, option
       defaultBranchRedHours: compared(hours(sum('ci.red', firstDay, today, 'total')), hours(sum('ci.red', previousFirst, firstDay - 1, 'total')), 1),
       redNow: red.map((episode) => ({ repository: episode.repository, workflow: episode.workflow, hours: Math.round(((now - episode.since) / HOUR_MS) * 10) / 10,
         ...(episode.url ? { url: episode.url } : {}), projectId: episode.projectId })),
+      releaseRunsFailing: releases.map((episode) => ({ repository: episode.repository, workflow: episode.workflow,
+        hours: Math.round(((now - episode.since) / HOUR_MS) * 10) / 10, ...(episode.url ? { url: episode.url } : {}), projectId: episode.projectId })),
     },
     cost: {
       usd: compared((modelNow + computeNow) / 1e6, (modelPrev + computePrev) / 1e6),
@@ -836,7 +1010,10 @@ export async function metricsReport(store: Store, organizationId: string, option
       ...(incident.projectId ? { projectId: incident.projectId } : {}),
       openedAt: iso(incident.openedAt), ...(incident.closedAt ? { closedAt: iso(incident.closedAt) } : {}),
       summary: incident.summary,
-      examples: ((incident.detail.examples as string[] | undefined) ?? []).map((taskId) => links.get(taskId) ?? taskId),
+      examples: ((incident.detail.examples as string[] | undefined) ?? []).map((taskId) => {
+        const note = (incident.detail.notes as Record<string, string> | undefined)?.[taskId];
+        return `${links.get(taskId) ?? taskId}${note ? ` (${note})` : ''}`;
+      }),
     }))),
     thresholds: await readThresholds(store, organizationId),
   };

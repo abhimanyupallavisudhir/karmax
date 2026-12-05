@@ -1,5 +1,5 @@
 import type { SqlDatabase } from './sql.js';
-import { boundedDim, DAY_MS, type MetricName } from '../domain/metrics.js';
+import { boundedDim, DAY_MS, type MetricName, type TaskOutcome } from '../domain/metrics.js';
 
 type Row = Record<string, unknown>;
 
@@ -15,6 +15,11 @@ type Row = Record<string, unknown>;
 //                   a fact inserted adds to its day in the same transaction.
 //                   Spend (`cost.*`) has no facts: its recent days are
 //                   recomputed whole from usage_events (rows arrive late).
+//   metric_outcomes one row per task: what came of it as it stands now (landed,
+//                   failed, cancelled, open; src/domain/metrics.ts taskOutcome),
+//                   rewritten when it changes, so a task counts once, by how it
+//                   ended. Every count of landed/failed/cancelled tasks and the
+//                   landed share read this table (outcomesBetween), nothing else.
 //   metric_tasks    each task's lifecycle between two passes of the projector.
 //   metric_incidents a threshold that fired, until it recovered.
 //
@@ -34,6 +39,11 @@ export const METRIC_TABLES = `
     PRIMARY KEY (organizationId, day, metric, dim, projectId)
   );
   CREATE TABLE IF NOT EXISTS metric_tasks (taskId TEXT PRIMARY KEY, state TEXT NOT NULL, updatedAt INTEGER NOT NULL);
+  CREATE TABLE IF NOT EXISTS metric_outcomes (
+    taskId TEXT PRIMARY KEY, organizationId TEXT NOT NULL, projectId TEXT NOT NULL,
+    outcome TEXT NOT NULL, dim TEXT NOT NULL, startedAt INTEGER NOT NULL, at INTEGER NOT NULL, value REAL NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_metric_outcomes_org ON metric_outcomes(organizationId, at);
   CREATE TABLE IF NOT EXISTS metric_incidents (
     id TEXT PRIMARY KEY, organizationId TEXT NOT NULL, rule TEXT NOT NULL, scope TEXT NOT NULL, projectId TEXT,
     openedAt INTEGER NOT NULL, lastSeenAt INTEGER NOT NULL, clearingSince INTEGER, closedAt INTEGER,
@@ -43,9 +53,9 @@ export const METRIC_TABLES = `
   CREATE INDEX IF NOT EXISTS idx_usage_admissions_created ON usage_admissions(createdAt);
 `;
 /** Derived tables: rebuilt from events, so never imported or exported. Incidents are history, kept with the organization. */
-export const METRIC_TABLE_NAMES = ['metric_facts', 'metric_days', 'metric_tasks'] as const;
+export const METRIC_TABLE_NAMES = ['metric_facts', 'metric_days', 'metric_tasks', 'metric_outcomes'] as const;
 /** Tables with a taskId column, deleted with their task. */
-export const METRIC_TASK_TABLE_NAMES = ['metric_facts', 'metric_tasks'] as const;
+export const METRIC_TASK_TABLE_NAMES = ['metric_facts', 'metric_tasks', 'metric_outcomes'] as const;
 
 /** A fact id short enough for any index: long ones are cut, with a digest of the rest. */
 export function factId(...parts: Array<string | number>): string {
@@ -140,6 +150,51 @@ export async function readMetricTaskStates(db: SqlDatabase, taskIds: string[]): 
 export async function writeMetricTaskState(db: SqlDatabase, taskId: string, state: string, now: number): Promise<void> {
   await db.prepare(`INSERT INTO metric_tasks (taskId, state, updatedAt) VALUES (?, ?, ?)
     ON CONFLICT (taskId) DO UPDATE SET state = excluded.state, updatedAt = excluded.updatedAt`).run(taskId, state, now);
+}
+
+// ── outcomes ───────────────────────────────────────────────────────────────
+
+export interface OutcomeRow {
+  taskId: string; organizationId: string; projectId: string;
+  outcome: TaskOutcome; dim: string;
+  /** When it started (its first view, or its creation if before the record) and when it reached this outcome. */
+  startedAt: number; at: number;
+  /** Landed: ms from its start to landing; else 0. */
+  value: number;
+}
+
+/** Set a task's outcome (it replaces the one before). Call inside a transaction. */
+export async function writeOutcome(db: SqlDatabase, row: OutcomeRow): Promise<void> {
+  await db.prepare(`INSERT INTO metric_outcomes (taskId, organizationId, projectId, outcome, dim, startedAt, at, value) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT (taskId) DO UPDATE SET organizationId = excluded.organizationId, projectId = excluded.projectId, outcome = excluded.outcome,
+      dim = excluded.dim, startedAt = excluded.startedAt, at = excluded.at, value = excluded.value`)
+    .run(row.taskId, row.organizationId, row.projectId, row.outcome, boundedDim(row.dim), row.startedAt, row.at, row.value);
+}
+
+/** Tasks of an organization whose outcome was reached in [from, to) — or, with `startedIn`, that started then — optionally of one project. */
+export async function readOutcomes(db: SqlDatabase, organizationId: string, from: number, to: number,
+  options: { projectId?: string; startedIn?: boolean } = {}): Promise<OutcomeRow[]> {
+  const column = options.startedIn ? 'startedAt' : 'at';
+  const rows = await db.prepare(`SELECT taskId, organizationId, projectId, outcome, dim, startedAt, at, value FROM metric_outcomes
+    WHERE organizationId = ? AND ${column} >= ? AND ${column} < ?${options.projectId ? ' AND projectId = ?' : ''} ORDER BY at`)
+    .all(organizationId, from, to, ...(options.projectId ? [options.projectId] : [])) as Row[];
+  return rows.map((row) => ({ taskId: String(row.taskId), organizationId: String(row.organizationId), projectId: String(row.projectId),
+    outcome: String(row.outcome) as TaskOutcome, dim: String(row.dim), startedAt: Number(row.startedAt), at: Number(row.at), value: Number(row.value) }));
+}
+
+/** Of these tasks, those whose view names a pull request (read when they reach Done, which is final: a report has none). */
+export async function tasksWithPullRequests(db: SqlDatabase, taskIds: readonly string[]): Promise<Set<string>> {
+  const found = new Set<string>();
+  for (let i = 0; i < taskIds.length; i += 100) {
+    const ids = taskIds.slice(i, i + 100);
+    const rows = await db.prepare(`SELECT id, lastView FROM tasks WHERE id IN (${ids.map(() => '?').join(',')})`).all(...ids) as Row[];
+    for (const row of rows) {
+      let view: { pr?: unknown; prs?: unknown } = {};
+      try { view = typeof row.lastView === 'string' ? JSON.parse(row.lastView) ?? {} : (row.lastView as typeof view | null) ?? {}; } catch { /* none */ }
+      if (view.pr || (Array.isArray(view.prs) && view.prs.length)) found.add(String(row.id));
+    }
+  }
+  return found;
 }
 
 // ── sources ────────────────────────────────────────────────────────────────

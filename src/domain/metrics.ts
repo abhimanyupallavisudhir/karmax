@@ -14,11 +14,9 @@ export const HOUR_MS = 3_600_000;
 /** Every metric the ledger records, with what its `dim` holds. */
 export const METRICS = {
   'task.started': 'none',
-  /** value: ms from its start to landing. */
-  'task.landed': 'none',
-  'task.cancelled': 'none',
-  /** dim: the stage it stopped in. */
-  'task.failed': 'stage',
+  /** A task stopping on an error for someone to fix, once per episode, whatever came of it. dim: the stage it stopped in.
+   * Not an outcome: a task's outcome (landed, failed, cancelled) is `metric_outcomes`, one row per task (taskOutcome). */
+  'task.stopped': 'stage',
   /** dim: the cause (SETUP_CAUSES). */
   'setup.failed': 'cause',
   /** One per admitted agent-turn attempt. dim: the model. */
@@ -33,7 +31,7 @@ export const METRICS = {
   'ci.rerun': 'reason',
   /** value: ms a pull request waited for a failure it shares with its target. */
   'ci.waited': 'none',
-  /** value: ms a default-branch workflow stayed red. dim: the workflow. */
+  /** value: ms a default branch's CI workflow stayed red (branchCiRun). dim: the workflow. */
   'ci.red': 'workflow',
   /** A release of tavya reached this installation (organization `*`). */
   deploy: 'none',
@@ -55,6 +53,71 @@ export const boundedDim = (value: unknown): string => String(value ?? '').replac
 const SMOKE_TITLE = /^Smoke check \d{4}-\d\d-\d\dT\d\d:\d\dZ(?: [0-9a-f]{8})?$/;
 export function syntheticTask(task: { title?: string }): boolean {
   return SMOKE_TITLE.test(String(task.title ?? ''));
+}
+
+// ── outcomes ───────────────────────────────────────────────────────────────
+
+/**
+ * What came of a task, as it stands now (wiki features/metrics § Outcomes):
+ * one per task, so a task that failed, was retried and landed counts once, as
+ * landed, and a failure counts only while the task is still failed.
+ *
+ * - `landed`: it reached Done — with a merged pull request (`pr`) or as a
+ *   report without one (`report`), which is a successful outcome too.
+ * - `failed`: it stopped and stayed stopped: status `failed` (dim: the stage),
+ *   or cancelled while stopped on an error (`abandoned`: given up after failing).
+ * - `cancelled`: cancelled while working or waiting normally — a decision by a
+ *   person or an agent acting for one (`decided`), not a failure of the work;
+ *   outside the landed share.
+ * - `open`: no outcome yet (`working`, or `stuck` while stopped on an error for
+ *   someone to fix); outside the landed share until it ends.
+ */
+export const TASK_OUTCOMES = ['landed', 'failed', 'cancelled', 'open'] as const;
+export type TaskOutcome = typeof TASK_OUTCOMES[number];
+
+export function taskOutcome(view: { status: string; stage: string; stopped: boolean; withPr: boolean },
+  before: { outcome?: TaskOutcome; dim?: string; stopped?: boolean } = {}): { outcome: TaskOutcome; dim: string } {
+  // Done is final: nothing after it unlands a task.
+  if (before.outcome === 'landed') return { outcome: 'landed', dim: before.dim ?? (view.withPr ? 'pr' : 'report') };
+  if (view.status === 'done') return { outcome: 'landed', dim: view.withPr ? 'pr' : 'report' };
+  if (view.status === 'cancelled') {
+    // A cancellation repeated by later views keeps what the first one decided.
+    if (before.outcome === 'cancelled' || (before.outcome === 'failed' && before.dim === 'abandoned')) return { outcome: before.outcome, dim: before.dim! };
+    return before.stopped || before.outcome === 'failed' ? { outcome: 'failed', dim: 'abandoned' } : { outcome: 'cancelled', dim: 'decided' };
+  }
+  if (view.status === 'failed') return { outcome: 'failed', dim: view.stage || 'failed' };
+  return { outcome: 'open', dim: view.stopped ? 'stuck' : 'working' };
+}
+
+/** Landed ÷ (landed + failed): cancellations decided by people and open tasks are not outcomes of the work. */
+export function landedShare(counts: { landed: number; failed: number }): number | null {
+  const all = counts.landed + counts.failed;
+  return all ? counts.landed / all : null;
+}
+
+/** A period of UTC days ending today (today included) and as many before: the report's and every weekly rule's windows. */
+export function periodOf(now: number, days: number) {
+  const today = Math.floor(now / DAY_MS);
+  const firstDay = today - days + 1, previousFirst = firstDay - days;
+  return { today, firstDay, previousFirst, from: firstDay * DAY_MS, previousFrom: previousFirst * DAY_MS, end: (today + 1) * DAY_MS };
+}
+
+// ── the default branch's CI ───────────────────────────────────────────────
+
+/**
+ * Which completed runs on a repository's default branch say whether the
+ * branch is red: its CI, i.e. `push` runs, and `schedule` runs of a workflow
+ * that also runs on push (a CI workflow on a timer; a schedule-only workflow
+ * such as a production check watches something else). A `workflow_dispatch`
+ * run is someone releasing or deploying by hand (a store upload, a deploy):
+ * its failure is reported as a release run failing, never as the branch red,
+ * and never holds a landing. `workflow_run` and the rest follow other runs.
+ */
+export function branchCiRun(event: string, workflowRunsOnPush: boolean): 'ci' | 'release' | undefined {
+  if (event === 'push') return 'ci';
+  if (event === 'schedule') return workflowRunsOnPush ? 'ci' : undefined;
+  if (event === 'workflow_dispatch') return 'release';
+  return undefined;
 }
 
 // ── setup failures ─────────────────────────────────────────────────────────
@@ -122,10 +185,10 @@ export const THRESHOLD_RULES = {
   restarts: { label: 'Agent turns restarted', tip: 'The share of agent-turn attempts that were restarts (a turn killed, lost or crashed and resumed) doubled against the 7 days before, or since the last deploy.' },
   setupFailures: { label: 'Setup failures', tip: 'Setup failures per task started doubled against the 7 days before, or since the last deploy.' },
   projectSetup: { label: 'A project failing setup', tip: 'One project’s tasks failed setup this many times in the last hours.' },
-  masterRed: { label: 'Default branch red', tip: 'A workflow on a repository’s default branch has failed for longer than this.' },
+  masterRed: { label: 'Default branch red', tip: 'A CI workflow has failed on the newest commit of a repository’s default branch for longer than this (push runs; manual release runs do not count).' },
   costPerLanded: { label: 'Cost per landed task', tip: 'Model and compute spend per landed task rose this much against the 7 days before.' },
   attentionPerTask: { label: 'People’s attention per task', tip: 'Times people had to step in, per landed task, rose this much against the 7 days before.' },
-  successRate: { label: 'Landed share', tip: 'The share of finished tasks that landed fell by this many points against the 7 days before.' },
+  successRate: { label: 'Landed share', tip: 'Of the tasks that ended, the share that landed (Done, with a pull request or as a report) rather than failed fell by this many points against the 7 days before. Each task counts once, by how it ended; cancellations and open tasks are left out.' },
 } as const;
 export type ThresholdRuleId = keyof typeof THRESHOLD_RULES;
 export type Thresholds = Record<ThresholdRuleId, ThresholdRule>;
@@ -191,6 +254,8 @@ export interface RuleFinding {
   value: number | null;
   previous: number | null;
   examples: string[];
+  /** How each example ended, by task id ("failed in Do"): shown beside its link. */
+  notes?: Record<string, string>;
 }
 
 /** Two windows' counts for a rate rule. */
@@ -263,4 +328,4 @@ export function metricsReportPath(args: { organization_id?: unknown; days?: unkn
   return `/api/organizations/${encodeURIComponent(String(args?.organization_id ?? ''))}/metrics${q ? `?${q}` : ''}`;
 }
 
-export const METRICS_REPORT_DESCRIPTION = 'Operational metrics of the organization (optionally one project): tasks started, landed, cancelled, failed and the landed share; median and p90 time to land; agent turns restarted; setup failures by cause; computers resized; CI failures by whose they were (infrastructure, shared with the target branch, the task\'s own), reruns, time pull requests waited on a red target, default branches red now; model and compute spend per landed task, by project, model and role; people\'s attention per landed task. Each value with the previous period and the change; daily and weekly series; the threshold incidents open (or all, with incidents: "all"). Needs organization:read.';
+export const METRICS_REPORT_DESCRIPTION = 'Operational metrics of the organization (optionally one project): tasks started, and how the tasks that ended did — each task once, by its final outcome: landed (a merged pull request or a report), failed (still failed, or cancelled while stopped), cancelled by decision — the landed share (landed ÷ landed + failed), tasks still open, and stops (each time a task stopped on an error, whatever came of it); median and p90 time to land; agent turns restarted; setup failures by cause; computers resized; CI failures by whose they were (infrastructure, shared with the target branch, the task\'s own), reruns, time pull requests waited on a red target, default branches whose CI is red now (push runs of the newest commit), release runs failing (manual dispatches, reported apart); model and compute spend per landed task, by project, model and role; people\'s attention per landed task. Each value with the previous period and the change; daily and weekly series; the threshold incidents open (or all, with incidents: "all"). Needs organization:read.';

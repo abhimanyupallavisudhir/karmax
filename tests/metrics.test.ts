@@ -5,7 +5,7 @@ import { evaluateThresholds, MetricsLedger, metricsReport, MetricsWatch, readThr
 import {
   DEFAULT_THRESHOLDS, metricsReportPath, normalizeThresholds, poissonTail, rateRose, ratioRose, setupCause, syntheticTask, thresholdProblems,
 } from '../src/domain/metrics.js';
-import { factId, openIncidents, readDays, readFacts } from '../src/store/metrics.js';
+import { factId, openIncident, openIncidents, readDays, readFacts, readOutcomes } from '../src/store/metrics.js';
 import { insertTouch } from '../src/store/attention.js';
 
 // Operational metrics (wiki features/metrics): rollups written as events,
@@ -45,11 +45,18 @@ async function seed(now = NOW) {
   const delivery = (projectId: string, key: string, run: Record<string, unknown>, at: number) => store.recordProjectEvent({ organizationId: organization.id,
     projectId, source: 'github', type: 'github.workflow_run.completed', key, occurredAt: at, receivedAt: at, origin: 'external', hops: 0,
     payload: { action: 'completed', repository: { id: 1, full_name: 'acme/web', default_branch: 'main' },
-      workflow_run: { id: Number(key.replace(/\D/g, '')) || 1, name: 'CI', head_branch: 'main', event: 'push', updated_at: new Date(at).toISOString(), ...run } } } as any);
+      workflow_run: { id: Number(key.replace(/\D/g, '')) || 1, name: 'CI', head_branch: 'main', event: 'push', head_sha: `sha-${key}`,
+        created_at: new Date(at - 5 * MIN).toISOString(), updated_at: new Date(at).toISOString(), ...run } } } as any);
   const ledger = new MetricsLedger(store, { now: () => now });
   const days = async (metric: string) => (await readDays(store.db, organization.id, 0, 1e9)).filter((row) => row.metric === metric);
   const total = async (metric: string, dim?: string) => (await days(metric)).filter((row) => dim == null || row.dim === dim).reduce((sum, row) => sum + row.count, 0);
-  return { store, organization, web, api, task, event, view, admission, usage, delivery, ledger, days, total };
+  /** Each task's outcome as it stands: `title → outcome/dim`. */
+  const outcomes = async () => Object.fromEntries(await Promise.all((await readOutcomes(store.db, organization.id, 0, Number.MAX_SAFE_INTEGER))
+    .map(async (row) => [(await store.taskMetadata(row.taskId))!.title, `${row.outcome}/${row.dim}`])));
+  /** A task whose view names a merged pull request (as tasks.lastView does once it is done). */
+  const withPr = (taskId: string, number = 1) => store.db.prepare('UPDATE tasks SET lastView = ? WHERE id = ?')
+    .run(JSON.stringify({ status: 'done', pr: { number, merged: true }, prs: [{ number, merged: true }] }), taskId);
+  return { store, organization, web, api, task, event, view, admission, usage, delivery, ledger, days, total, outcomes, withPr };
 }
 
 describe('metrics vocabulary', () => {
@@ -158,13 +165,15 @@ for (const name of BACKENDS) {
       await f.view(ask.id, { stage: 'do' }, NOW - 2 * DAY);
       await f.view(ask.id, { stage: 'done', status: 'done' }, NOW - DAY);
 
+      await f.withPr(shipped.id);
       await f.ledger.project();
       expect(await f.total('task.started')).toBe(3);
-      expect(await f.total('task.landed')).toBe(1);
-      expect((await f.days('task.landed'))[0]!.total).toBe(2 * DAY);
-      expect(await f.total('task.cancelled')).toBe(1);
-      expect(await f.total('task.failed')).toBe(3);
-      expect(await f.total('task.failed', 'setup')).toBe(2);
+      // Each task once, by how it stands: the one that stopped and then landed counts as landed; a conversation has none.
+      expect(await f.outcomes()).toEqual({ Shipped: 'landed/pr', Dropped: 'cancelled/decided', 'Broken setup': 'open/stuck' });
+      expect((await readOutcomes(f.store.db, f.organization.id, 0, Number.MAX_SAFE_INTEGER)).find((row) => row.outcome === 'landed')!.value).toBe(2 * DAY);
+      // Stops are every time a task stopped on an error, whatever came of it.
+      expect(await f.total('task.stopped')).toBe(3);
+      expect(await f.total('task.stopped', 'setup')).toBe(2);
       expect(await f.total('setup.failed', 'install')).toBe(1);
       expect(await f.total('setup.failed', 'capacity')).toBe(1);
       expect(await f.total('world.resized', 'memory')).toBe(2);
@@ -182,9 +191,11 @@ for (const name of BACKENDS) {
       await f.ledger.project();
       await f.ledger.project();
       expect(await readDays(f.store.db, f.organization.id, 0, 1e9)).toEqual(before);
-      // Deleting a task deletes its facts (the daily counts stay).
+      expect(await f.outcomes()).toEqual({ Shipped: 'landed/pr', Dropped: 'cancelled/decided', 'Broken setup': 'open/stuck' });
+      // Deleting a task deletes its facts and outcome (the daily counts stay).
       await f.store.deleteTask(dropped.id);
-      expect((await readFacts(f.store.db, f.organization.id, ['task.cancelled'], 0, Number.MAX_SAFE_INTEGER))).toHaveLength(0);
+      expect((await readFacts(f.store.db, f.organization.id, ['ci.rerun'], 0, Number.MAX_SAFE_INTEGER)).map((fact) => fact.dim)).toEqual(['infrastructure']);
+      expect(await f.outcomes()).toEqual({ Shipped: 'landed/pr', 'Broken setup': 'open/stuck' });
       await f.store.close();
     });
 
@@ -344,8 +355,196 @@ for (const name of BACKENDS) {
       now = NOW + 15 * MIN;
       await new MetricsLedger(f.store, { now: () => now }).project();
       await watch.evaluate(f.organization.id);
-      expect(told.at(-1)).toBe('**Recovered: Default branch red** (open 1 h) — the default branch is green again.');
+      expect(told.at(-1)).toBe('**Recovered: Default branch red** (open 1 h) — the default branch’s CI is green.');
       expect((await f.days('ci.red')).map((row) => row.total)).toEqual([3 * HOUR + 10 * MIN]);
+      await f.store.close();
+    });
+
+    // 2026-12-05 08:05 UTC, org_personal: "232 of 318 finished tasks landed (73 %) vs 98 %" while metrics_report
+    // said 215/296 vs 91 %. Failure episodes were counted as failed tasks (59 on 2026-11-30, the agent_steps_pkey
+    // outage, whose tasks were retried and landed), cancellations by the owner counted against the share, and the
+    // rule's rolling hours were not the report's UTC days. Shaped like those tasks.
+    it('counts each task once, by how it ended, in one computation the report and the rule share', async () => {
+      backend = name;
+      const f = await seed();
+      const outage = Date.UTC(2026, 10, 30, 17);
+      // Before: ten tasks landed the week before.
+      for (let i = 0; i < 10; i++) {
+        const t = await f.task(f.web.id, `Before ${i}`);
+        await f.view(t.id, { stage: 'do' }, NOW - 10 * DAY);
+        await f.view(t.id, { stage: 'done', status: 'done' }, NOW - 9 * DAY);
+      }
+      // #1116-like: stopped five times in the outage, retried, landed with its pull request.
+      const hotfix = await f.task(f.web.id, 'Fix agent_steps_pkey');
+      await f.view(hotfix.id, { stage: 'do' }, outage - HOUR);
+      for (let i = 0; i < 5; i++) {
+        await f.view(hotfix.id, { stage: 'do', status: 'failed', error: 'index row requires 9000 bytes' }, outage + i * HOUR);
+        await f.view(hotfix.id, { stage: 'do' }, outage + i * HOUR + 10 * MIN);
+      }
+      await f.view(hotfix.id, { stage: 'merge', status: 'waiting' }, outage + 6 * HOUR);
+      await f.view(hotfix.id, { stage: 'done', status: 'done' }, outage + 7 * HOUR);
+      await f.withPr(hotfix.id, 1116);
+      // #1226-like: stopped on 12-02, then landed (PR 1119 merged).
+      const harness = await f.task(f.web.id, 'Harness comparison');
+      await f.view(harness.id, { stage: 'do' }, NOW - 2 * DAY);
+      await f.view(harness.id, { stage: 'do', status: 'blocked', waitingFor: 'human', waitingReason: 'error', error: 'turn failed' }, NOW - 2 * DAY + HOUR);
+      await f.view(harness.id, { stage: 'do' }, NOW - 2 * DAY + 2 * HOUR);
+      await f.view(harness.id, { stage: 'done', status: 'done' }, NOW - DAY);
+      await f.withPr(harness.id, 1119);
+      // A question answered as a report, no pull request: a success too.
+      const report = await f.task(f.web.id, 'Is the PDF updated?');
+      await f.view(report.id, { stage: 'do' }, NOW - DAY);
+      await f.view(report.id, { stage: 'done', status: 'done' }, NOW - DAY + HOUR);
+      // nonvf #6-like: stopped on a provider 502, retried, now waiting in Review: no outcome yet.
+      const fork = await f.task(f.api.id, 'Fork of #3');
+      await f.view(fork.id, { stage: 'do' }, NOW - 2 * DAY);
+      await f.view(fork.id, { stage: 'do', status: 'failed', error: '502 Bad Gateway' }, NOW - 2 * DAY + HOUR);
+      await f.view(fork.id, { stage: 'review', status: 'waiting', waitingFor: { kind: 'human' } }, NOW - DAY);
+      // #1186-like: cancelled by the owner's decision while it worked: not a failure, not an example.
+      const decided = await f.task(f.web.id, 'Organization Avatār answers');
+      await f.view(decided.id, { stage: 'do' }, NOW - 3 * DAY);
+      await f.view(decided.id, { stage: 'cancelled', status: 'cancelled' }, NOW - 3 * DAY + HOUR);
+      // Given up after failing: cancelled while stopped on an error.
+      const abandoned = await f.task(f.web.id, 'HOTFIX superseded');
+      await f.view(abandoned.id, { stage: 'do' }, outage);
+      await f.view(abandoned.id, { stage: 'do', status: 'blocked', waitingFor: 'human', waitingReason: 'error' }, outage + 30 * MIN);
+      await f.view(abandoned.id, { stage: 'cancelled', status: 'cancelled' }, outage + HOUR);
+      // Still failed.
+      const broken = await f.task(f.api.id, 'Still broken');
+      await f.view(broken.id, { stage: 'do' }, NOW - 5 * HOUR);
+      await f.view(broken.id, { stage: 'do', status: 'failed', error: 'boom' }, NOW - 4 * HOUR);
+      // The CEO stopping is a stop, never an outcome: a co-ordinator does not land.
+      const ceo = await f.task(f.web.id, 'CEO', { coordinator: { interval: 'day' } });
+      await f.view(ceo.id, { stage: 'do' }, outage);
+      for (let i = 0; i < 3; i++) {
+        await f.view(ceo.id, { stage: 'do', status: 'failed' }, outage + i * HOUR + 1);
+        await f.view(ceo.id, { stage: 'do' }, outage + i * HOUR + 2);
+      }
+      await f.ledger.project();
+
+      expect(await f.outcomes()).toMatchObject({ 'Fix agent_steps_pkey': 'landed/pr', 'Harness comparison': 'landed/pr', 'Is the PDF updated?': 'landed/report',
+        'Fork of #3': 'open/working', 'Organization Avatār answers': 'cancelled/decided', 'HOTFIX superseded': 'failed/abandoned', 'Still broken': 'failed/do' });
+      expect(Object.keys(await f.outcomes())).not.toContain('CEO');
+
+      const r = await metricsReport(f.store, f.organization.id, { now: NOW, days: 7 });
+      expect(r.tasks).toMatchObject({ landed: { now: 3, prev: 10 }, reports: { now: 1 }, failed: { now: 2, prev: 0 }, abandoned: { now: 1 },
+        cancelled: { now: 1 }, open: { now: 1 }, stuck: 0, landedShare: { now: 0.6, prev: 1 } });
+      expect(r.tasks.failures.map((failure) => failure.outcome)).toEqual(['failed in Do', 'cancelled after failing']);
+      // Stops: 5 + 1 + 1 + 1 + 1 + 3 (the CEO's), each episode once; the daily "failed" bar is only the two that ended so.
+      expect(r.reliability.stops.now).toBe(12);
+      expect(r.daily.series.failed.reduce((a, b) => a + b, 0)).toBe(2);
+      expect(r.daily.series.stops.reduce((a, b) => a + b, 0)).toBe(12);
+      expect(r.weekly.series.landed.slice(-2)).toEqual([10, 3]);
+
+      // The rule reads the same computation over the same days: its numbers are the report's.
+      const thresholds = await readThresholds(f.store, f.organization.id);
+      const rule = (await evaluateThresholds(f.store, f.organization.id, thresholds, NOW)).find((finding) => finding.rule === 'successRate')!;
+      expect(rule.value).toBe(0.6);
+      expect(rule.previous).toBe(r.tasks.landedShare.prev);
+      expect(rule.summary).toBe('Last 7 days (11-27 – 12-03 UTC): 3 of 5 tasks that ended landed (60 %), 2 failed, vs 100 % the 7 days before; not counted: 1 cancelled, 1 still open');
+      // Only tasks that really did not land are examples, with how each ended; 5 outcomes is under the default 10.
+      expect(rule.examples).toEqual([broken.id, abandoned.id]);
+      expect(rule.notes).toEqual({ [broken.id]: 'failed in Do', [abandoned.id]: 'cancelled after failing' });
+      expect(rule.firing).toBe(false);
+      await writeThresholds(f.store, f.organization.id, { successRate: { min: 5 } });
+      const told: string[] = [];
+      let now = NOW;
+      const watch = new MetricsWatch(f.store, { now: () => now, tellCeo: async (_o, text) => { told.push(text); return true; }, emit: async () => {} });
+      await watch.evaluate(f.organization.id);
+      expect(told).toHaveLength(1);
+      expect(told[0]).toMatch(/^\*\*Metrics: Landed share\*\* — Last 7 days \(11-27 – 12-03 UTC\): 3 of 5 tasks that ended landed \(60 %\)/);
+      expect(told[0]).toMatch(/Examples: \[#\d+\]\([^)]+\) \(failed in Do\), \[#\d+\]\([^)]+\) \(cancelled after failing\)\./);
+      expect((await metricsReport(f.store, f.organization.id, { now })).incidents[0]!.examples[0]).toMatch(/\(failed in Do\)$/);
+      // Retried and landed: it counts as landed (once), the share recovers, and the CEO hears so after the quiet hours.
+      await f.view(broken.id, { stage: 'do' }, NOW + HOUR);
+      await f.view(broken.id, { stage: 'done', status: 'done' }, NOW + 2 * HOUR);
+      now = NOW + 3 * HOUR;
+      await new MetricsLedger(f.store, { now: () => now }).project();
+      expect((await f.outcomes())['Still broken']).toBe('landed/report');
+      await watch.evaluate(f.organization.id);
+      now += RECOVERY_MS;
+      await watch.evaluate(f.organization.id);
+      expect(told.at(-1)).toMatch(/^\*\*Recovered: Landed share\*\* \(open 9 h\) — Last 7 days \(11-27 – 12-03 UTC\): 4 of 5 tasks that ended landed \(80 %\)/);
+      await f.store.close();
+    });
+
+    // 2026-12-05: "karmax · Mobile has failed on the default branch for 53.9 h" — run 47016390818 was a
+    // workflow_dispatch release (Play upload, TestFlight archive); the push run on the same commit,
+    // 47015916838, was green, as was every later push run.
+    it('calls a default branch red only for its CI on the newest commit, never for a manual release run', async () => {
+      backend = name;
+      const f = await seed();
+      const mobile = (key: string, run: Record<string, unknown>, at: number) => f.delivery(f.web.id, key, { name: 'Mobile', ...run }, at);
+      await mobile('46978941201', { event: 'workflow_dispatch', conclusion: 'failure', head_sha: '5d01cc48',
+        html_url: 'https://github.com/acme/web/actions/runs/46978941201' }, NOW - 62 * HOUR);
+      await mobile('46992228522', { event: 'push', conclusion: 'success', head_sha: '975af8dd' }, NOW - 61 * HOUR);
+      await mobile('47015916838', { event: 'push', conclusion: 'success', head_sha: 'b680fcfa' }, NOW - 58 * HOUR);
+      await mobile('47016390818', { event: 'workflow_dispatch', conclusion: 'failure', head_sha: 'b680fcfa',
+        html_url: 'https://github.com/acme/web/actions/runs/47016390818' }, NOW - 57.9 * HOUR);
+      // A production check on a timer watches something else; CI on a timer is CI.
+      await f.delivery(f.web.id, 'p1', { name: 'Production check', event: 'schedule', conclusion: 'failure' }, NOW - 5 * HOUR);
+      // CI: an older commit's run finishing late (a rerun) does not turn the newer, green branch red.
+      await f.delivery(f.web.id, 'c1', { event: 'push', conclusion: 'success', head_sha: 'newer', created_at: new Date(NOW - 6 * HOUR).toISOString() }, NOW - 5.5 * HOUR);
+      await f.delivery(f.web.id, 'c2', { event: 'push', conclusion: 'failure', head_sha: 'older', created_at: new Date(NOW - 8 * HOUR).toISOString() }, NOW - 5 * HOUR);
+      // A cancelled run (superseded) says nothing.
+      await f.delivery(f.web.id, 'c3', { event: 'push', conclusion: 'cancelled', head_sha: 'newest' }, NOW - 4 * HOUR);
+      // Under the old rule this was already an open incident.
+      await openIncident(f.store.db, { id: 'incident:old:masterRed', organizationId: f.organization.id, rule: 'masterRed', scope: 'web · Mobile',
+        projectId: f.web.id, openedAt: NOW - 4 * HOUR, summary: 'web · Mobile has failed on the default branch for 53.9 h', detail: {} });
+      await f.ledger.project();
+
+      const r = await metricsReport(f.store, f.organization.id, { now: NOW, days: 7 });
+      expect(r.ci.redNow).toEqual([]);
+      expect(r.ci.releaseRunsFailing).toEqual([{ repository: 'acme/web', workflow: 'web · Mobile', hours: 62,
+        url: 'https://github.com/acme/web/actions/runs/46978941201', projectId: f.web.id }]);
+      const findings = await evaluateThresholds(f.store, f.organization.id, await readThresholds(f.store, f.organization.id), NOW);
+      expect(findings.filter((finding) => finding.rule === 'masterRed')).toEqual([]);
+      // The open incident no longer meets the rule: it closes with the usual note, at once.
+      const told: string[] = [];
+      const watch = new MetricsWatch(f.store, { now: () => NOW, tellCeo: async (_o, text) => { told.push(text); return true; }, emit: async () => {} });
+      await watch.evaluate(f.organization.id);
+      expect(told.filter((text) => text.startsWith('**Metrics: Default branch red'))).toEqual([]);
+      expect(told).toContain('**Recovered: Default branch red** (open 4 h) — the default branch’s CI is green.');
+      expect((await openIncidents(f.store.db, f.organization.id)).filter((incident) => incident.rule === 'masterRed')).toEqual([]);
+
+      // CI on the newest commit failing is red, by push or by a CI workflow's schedule; a green release run clears only the release.
+      await f.delivery(f.web.id, 'c4', { event: 'schedule', conclusion: 'failure', head_sha: 'newest' }, NOW + HOUR);
+      await mobile('47020000001', { event: 'workflow_dispatch', conclusion: 'success', head_sha: 'b680fcfa' }, NOW + HOUR);
+      await new MetricsLedger(f.store, { now: () => NOW + 2 * HOUR }).project();
+      const later = await metricsReport(f.store, f.organization.id, { now: NOW + 2 * HOUR, days: 7 });
+      expect(later.ci.redNow.map((red) => [red.workflow, red.hours])).toEqual([['web · CI', 1]]);
+      expect(later.ci.releaseRunsFailing).toEqual([]);
+      await f.store.close();
+    });
+
+    it('moves a record kept by the first version to final outcomes and branch CI, from where it started', async () => {
+      backend = name;
+      const f = await seed();
+      const t = await f.task(f.web.id, 'Retried');
+      await f.view(t.id, { stage: 'do' }, NOW - 2 * DAY);
+      await f.view(t.id, { stage: 'do', status: 'failed' }, NOW - 2 * DAY + HOUR);
+      await f.view(t.id, { stage: 'done', status: 'done' }, NOW - DAY);
+      await f.delivery(f.web.id, 'm1', { name: 'Mobile', event: 'workflow_dispatch', conclusion: 'failure' }, NOW - 3 * HOUR);
+      await f.ledger.project();
+      const cursor = JSON.parse((await f.store.kvGet('metrics:cursor'))!);
+      // What version 1 left: failure episodes as failed tasks, landed facts, and a dispatch run as red.
+      await f.store.kvDelete('metrics:version');
+      await f.store.db.prepare("INSERT INTO metric_facts (id, organizationId, projectId, taskId, metric, dim, at, value) VALUES ('failed:x:1', ?, ?, ?, 'task.failed', 'do', ?, 1)")
+        .run(f.organization.id, f.web.id, t.id, NOW - 2 * DAY);
+      await f.store.db.prepare("INSERT INTO metric_days (organizationId, day, metric, dim, projectId, count, total) VALUES (?, ?, 'task.failed', 'do', ?, 1, 1)")
+        .run(f.organization.id, Math.floor((NOW - 2 * DAY) / DAY), f.web.id);
+      await f.store.kvSet('metrics:red', JSON.stringify({ x: { organizationId: f.organization.id, projectId: f.web.id, repository: 'acme/web', workflow: 'web · Mobile', since: NOW - 3 * HOUR } }));
+      await f.store.db.prepare('DELETE FROM metric_outcomes').run();
+      const started = await f.total('task.started');
+      await f.ledger.project();
+      expect(await f.store.kvGet('metrics:version')).toBe('2');
+      expect(JSON.parse((await f.store.kvGet('metrics:cursor'))!).recordFrom).toBe(cursor.recordFrom);
+      expect(await f.store.kvGet('metrics:red')).toBeUndefined();
+      expect(await f.total('task.failed')).toBe(0);
+      expect(await f.total('task.stopped')).toBe(1);
+      expect(await f.total('task.started')).toBe(started);
+      expect(await f.outcomes()).toEqual({ Retried: 'landed/report' });
+      expect((await metricsReport(f.store, f.organization.id, { now: NOW })).ci.redNow).toEqual([]);
       await f.store.close();
     });
   });

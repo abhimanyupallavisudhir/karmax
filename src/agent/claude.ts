@@ -1321,7 +1321,10 @@ export class ClaudeAdapter implements AgentAdapter {
  *  model had to guess the shape and its actions were silently discarded. */
 function jsonPropToZod(zod: any, prop: any): any {
   let base: any;
-  if (Array.isArray(prop?.enum) && prop.enum.length) base = zod.enum(prop.enum as [string, ...string[]]);
+  // zod.enum takes strings only: a numeric enum (metrics_report's `days`) became one with no values, refusing every call.
+  if (Array.isArray(prop?.enum) && prop.enum.length && prop.enum.every((value: unknown) => typeof value === 'string')) base = zod.enum(prop.enum as [string, ...string[]]);
+  else if (Array.isArray(prop?.enum) && prop.enum.length) base = prop.enum.length === 1 ? zod.literal(prop.enum[0])
+    : zod.union(prop.enum.map((value: unknown) => zod.literal(value as string | number | boolean)));
   else
     switch (prop?.type) {
       case 'number':
