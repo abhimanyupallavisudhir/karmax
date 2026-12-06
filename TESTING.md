@@ -84,17 +84,17 @@ shard and `deploy artifacts` pass. To reproduce a failing shard, run the same
 slice locally:
 
 ```bash
-npx vitest run --shard=2/11
+npx vitest run --shard=2/15
 ```
 
 A few files take minutes while most take under a second, so shards are
 balanced by each file's measured duration (`tests/durations.json`, via
-`tests/helpers/duration-sequencer.ts`) rather than by file count. A file
-without a measurement counts as the longest one, since it might be, which also
-spreads such files one to a shard; up to one per shard is fine, so a new test
-file needs no measurement in its own pull request
-(`tests/duration-sequencer.test.ts` fails past that). Measure them all at once
-when it does, or a file you made much slower, locally:
+`tests/helpers/duration-sequencer.ts`) rather than by file count. Files
+without a measurement are placed after the measured ones are balanced, one to
+a shard (since each might be long), so they move no measured file; up to one
+per shard is fine, so a new test file needs no measurement in its own pull
+request (`tests/duration-sequencer.test.ts` fails past that). Measure them all
+at once when it does, or a file you made much slower, locally:
 
 ```bash
 npx vitest run --reporter=default tests/new.test.ts | npm run test:durations
@@ -106,8 +106,12 @@ and after larger test changes refresh all of them from a green CI run:
 gh run view <run-id> --log | npm run test:durations
 ```
 
+Durations drift: CI took a third longer than recorded by 2026-12-06 (CI #3874
+timed out shard 5 with every test passing), so refresh them whenever a shard
+runs well past its planned share, not only when files are added.
+
 No shard can finish faster than the slowest single file
-(`pipeline.test.ts`, about 4.7 minutes in CI). Each shard must also fit in half
+(`pipeline.test.ts`, about 6.6 minutes in CI). Each shard must also fit in half
 the `test` job's timeout, so a runner twice as slow still finishes
 (`tests/duration-sequencer.test.ts` checks this against the committed
 durations). When it does not, add a number to the `shard` list; that helps
