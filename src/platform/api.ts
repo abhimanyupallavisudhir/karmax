@@ -1688,11 +1688,34 @@ export class KarmaxApi {
     return uniqueFileRefs(files);
   }
 
+  /** A new task's prompt files: what its sender attached, and the files its
+   * forked agents were given (`inheritedResumeFiles`), readable in its project.
+   * A message's limits bind only what the sender attached in this send: a fork
+   * is never refused for what its source was given (12 files over a long
+   * conversation failed "at most 8 files"). */
+  private async taskPromptFiles(projectId: string, params: Record<string, unknown>): Promise<FileRef[]> {
+    const inherited = (await this.inheritedResumeFiles(params));
+    // Resume authorization grants conversation-read authority on the source:
+    // extend each inherited content hash into the destination project.
+    for (const file of inherited) (await this.deps.store.grantAttachment(file.id, projectId));
+    const carried = new Set(inherited.map((file) => `${file.id}\0${file.name}`));
+    const attached = uniqueFileRefs((params.files as FileRef[] | undefined) ?? []);
+    (await this.validatePromptFiles(projectId, attached.filter((file) => !carried.has(`${file?.id}\0${file?.name}`))));
+    const files = uniqueFileRefs([...attached, ...inherited]);
+    (await this.validateFileRefs(projectId, files));
+    return files;
+  }
+
   private async validatePromptFiles(projectId: string, files: FileRef[]): Promise<void> {
     if (files.length > MAX_FILES_PER_MESSAGE) throw new Error(`a prompt can attach at most ${MAX_FILES_PER_MESSAGE} files`);
     const total = files.reduce((sum, file) => sum + Number(file.bytes || 0), 0);
     if (total > MAX_FILES_BYTES_PER_MESSAGE)
       throw new Error(`attached files exceed the ${MAX_FILES_BYTES_PER_MESSAGE / 1024 / 1024} MiB prompt limit`);
+    (await this.validateFileRefs(projectId, files));
+  }
+
+  /** Each reference well-formed, and its file readable in the project. */
+  private async validateFileRefs(projectId: string, files: FileRef[]): Promise<void> {
     for (const file of files) {
       if (!file || !/^[a-f0-9]{64}$/.test(String(file.id)) || typeof file.name !== 'string'
         || sanitizeAttachmentName(file.name) !== file.name || typeof file.mediaType !== 'string'
@@ -2461,18 +2484,8 @@ export class KarmaxApi {
     (await this.validateAndAuthorizeResumeSources(token, taskOverrides, args.projectId));
     (await this.authorizeDependencies(token, taskOverrides));
     (await this.prepareForkWorld(args.projectId, taskOverrides));
-    const inheritedFiles = (await this.inheritedResumeFiles(taskOverrides));
-    // Resume authorization above grants conversation-read authority. Extend each
-    // inherited content hash into the destination project before validating it.
-    for (const file of inheritedFiles) (await this.deps.store.grantAttachment(file.id, args.projectId));
-    const promptFiles = uniqueFileRefs([
-      ...((taskOverrides.files as FileRef[] | undefined) ?? []),
-      ...inheritedFiles,
-    ]);
-    if (promptFiles.length) {
-      (await this.validatePromptFiles(args.projectId, promptFiles));
-      taskOverrides.files = promptFiles;
-    }
+    const promptFiles = (await this.taskPromptFiles(args.projectId, taskOverrides));
+    if (promptFiles.length) taskOverrides.files = promptFiles;
     const resolved = await this.resolveTaskParams(manifest, project, taskOverrides);
     // Agents called in with `@` are not manifest fields; their specs ride in params.
     const agentValues: ValueMap = { ...resolved, ...calledAgentFields(taskOverrides) };
@@ -5791,16 +5804,8 @@ export class KarmaxApi {
     (await this.authorizeDependencies(token, params));
     // Refused, not authorized, first; then before anything is written.
     if (!unstarted(task)) throw new TaskStartedError('This task has already started');
-    const inheritedFiles = (await this.inheritedResumeFiles(params));
-    for (const file of inheritedFiles) (await this.deps.store.grantAttachment(file.id, task.projectId));
-    const promptFiles = uniqueFileRefs([
-      ...((params.files as FileRef[] | undefined) ?? []),
-      ...inheritedFiles,
-    ]);
-    if (promptFiles.length) {
-      (await this.validatePromptFiles(task.projectId, promptFiles));
-      params.files = promptFiles;
-    }
+    const promptFiles = (await this.taskPromptFiles(task.projectId, params));
+    if (promptFiles.length) params.files = promptFiles;
     const { archived, profiles, priority, template, judge, _authorization } = task.params;
     const meta = {
       paymentPolicy: (task.params as any).paymentPolicy,
