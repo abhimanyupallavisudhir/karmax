@@ -28,19 +28,9 @@ export function fileAttachmentText(files: FileRef[], worldRoot: string): string 
   return `Attached files (durable copies in the task world; inspect with normal tools):\n${lines.join('\n')}`;
 }
 
-/** What a forked agent is told of the files it was given before this task
- * (`_contextFiles`): where they are now. No message carries them. */
-export function contextFileText(files: FileRef[], worldRoot: string): string {
-  if (!files.length) return '';
-  const lines = files.map((ref) => `- ${ref.name}: ${path.posix.join(worldRoot, worldAttachmentRelative(ref))}`);
-  return `Files attached earlier in the conversation you continue (durable copies in this world):\n${lines.join('\n')}`;
-}
-
-/** Materialize and annotate copies of messages without mutating workflow state.
- * `context`: files no message here carries (what a forked agent was given
- * before this task) are copied too, and annotate nothing. */
-export async function materializeFileAttachments(world: World, messages: Message[], context: FileRef[] = []): Promise<Message[]> {
-  const refs = uniqueFiles([...messages.flatMap((message) => message.files ?? []), ...context]);
+/** Materialize and annotate copies of messages without mutating workflow state. */
+export async function materializeFileAttachments(world: World, messages: Message[]): Promise<Message[]> {
+  const refs = uniqueFiles(messages.flatMap((message) => message.files ?? []));
   if (!refs.length) return messages;
   if (!world.writeFileBuffer) throw new Error('this world cannot receive file attachments');
 
