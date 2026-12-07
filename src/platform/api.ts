@@ -28,7 +28,7 @@ import { intendedDisagreement } from './authz/shadow.js';
 import { ORGANIZATION_OWNER_CAPABILITY, PROJECT_OWNER_CAPABILITY, ownerAuthority } from './owner-authority.js';
 import { AppGrants, sessionCapabilities } from '../auth/app-grants.js';
 import { WORKFLOW_TYPE, SIG, pinnedType, TASK_WORKFLOW_TASK_TIMEOUT } from '../workflows/names.js';
-import { isDelegationStop, isOutOfDiskEscalation } from '../domain/escalation.js';
+import { isDelegationStop, isOutOfDiskEscalation, priceMayFreeMachine } from '../domain/escalation.js';
 import { restoreLapsedDelegations } from './delegation-restore.js';
 import { bundledStart, StartResolution } from './resolve-start.js';
 import { MANIFESTS, RETIRED_WORKFLOWS, RETIRED_WORKFLOW_HINT, WorkflowManifest, eventCatalog } from '../contrib/manifests.js';
@@ -71,7 +71,7 @@ import { ChatLinkError, ChatLinks, type ChatLink } from '../integrations/chat-li
 import { pullRequestOf } from '../domain/pull-requests.js';
 import { evaluateQuery, fieldCatalogue, tagPath, EvalResult, EvalContext, forClauseValues, attentionCandidates, isCeo, pageOfResult } from '../domain/search.js';
 import { parseQuery } from '../domain/query-language.js';
-import { assertComputerFits, diskGrowsAtStart, MAX_PRICE_TOO_LOW, providerLabel } from '../domain/computer-limits.js';
+import { assertComputerFits, diskGrowsAtStart, providerLabel } from '../domain/computer-limits.js';
 import { MANAGED_COMPUTE } from '../world/connections.js';
 import { taskProvider } from '../world/task-provider.js';
 import { ANY_PROVIDER, applyComputer, assertInFlightComputerEdit, computerOf, computerResizable, describeMachine, isAnyProvider, isComputerless, machineShape, normalizeComputer, sameMachine,
@@ -1793,10 +1793,12 @@ export class KarmaxApi {
   /**
    * Let a task's computer cost up to `maxPriceMicrosPerHour` an hour of
    * compute credit (its ceiling; null: no ceiling), and try again at once if it
-   * waits for a machine: the "Run on <provider> at $X/h" fix of a task that
-   * waits because only dearer computers have room.
+   * waits for a machine or stopped for want of one: the "Run on <provider> at
+   * $X/h" fix of a task that waits because only dearer computers have room.
+   * `retried` says whether it is trying now; else `retryAvailable` whether its
+   * Retry would (the console's toast says which, pramana #230).
    */
-  async setComputerPrice(token: string, taskId: string, maxPriceMicrosPerHour: number | null): Promise<{ maxPriceMicrosPerHour: number | null; applied: string[] }> {
+  async setComputerPrice(token: string, taskId: string, maxPriceMicrosPerHour: number | null): Promise<{ maxPriceMicrosPerHour: number | null; applied: string[]; retried: boolean; retryAvailable: boolean }> {
     const task = (await this.deps.store.getTask(taskId));
     if (!task) throw new NotFoundError(`no task ${taskId}`);
     await this.require(token, 'edit_task', { projectId: task.projectId, taskId });
@@ -1809,16 +1811,21 @@ export class KarmaxApi {
     // A draft (or a waiting task) has no running workflow: its stored Computer is all there is.
     if (task.params?.draft || !task.lastView) {
       (await this.deps.store.patchTaskParams(taskId, { computer: Object.keys(next).length ? next as ValueMap[string] : null }));
-      return { maxPriceMicrosPerHour, applied: ['computer'] };
+      return { maxPriceMicrosPerHour, applied: ['computer'], retried: false, retryAvailable: false };
     }
     const { applied } = await this.updateParams(token, taskId, { computer: next as ValueMap[string] }, { priceAsGiven: true });
-    // Waiting for a machine, or stopped because its price was below every
-    // computer that fits (ComputeCeilingTooLow): try again now, at the new price.
+    // Waiting for a machine, or stopped for want of one (no machine for a day,
+    // in any release's words, or a price below every computer that fits): try
+    // again now, at the new price. Any other stop keeps its Retry for a person:
+    // a price does not fix it.
     const view = task.lastView as (typeof task.lastView & { error?: string; actions?: Array<{ name: string; enabled?: boolean }> }) | undefined;
-    const tooLow = [view?.waitingFor?.detail, view?.error].some((said) => String(said ?? '').includes(`${MAX_PRICE_TOO_LOW}, `));
-    if (view?.waitingFor?.kind === 'retry' || (tooLow && view?.actions?.some((action) => action.name === 'retry' && action.enabled !== false)))
-      (await this.signalTask(token, taskId, 'retry').catch(() => undefined));
-    return { maxPriceMicrosPerHour, applied };
+    const waitsForMachine = view?.waitingFor?.kind === 'retry';
+    const retryAvailable = waitsForMachine || Boolean(view?.actions?.some((action) => action.name === 'retry' && action.enabled !== false));
+    const forMachine = waitsForMachine
+      || [view?.waitingFor?.detail, view?.waitingFor?.summary, view?.error].some((said) => priceMayFreeMachine(String(said ?? '')));
+    const retried = retryAvailable && forMachine
+      && (await this.signalTask(token, taskId, 'retry').then(() => true, () => false));
+    return { maxPriceMicrosPerHour, applied, retried, retryAvailable };
   }
 
   /** Whether a task with these params runs without a computer: its own

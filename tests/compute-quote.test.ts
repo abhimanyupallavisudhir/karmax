@@ -456,11 +456,31 @@ describe('the API', () => {
     signals.length = 0;
     await json('POST', `/api/tasks/${created.body.id}/computer-price`, { maxPriceMicrosPerHour: 190_000 });
     expect(signals.some((args) => args[0] === 'retry')).toBe(true);
-    // Any other stop is not retried by a price.
-    await store.saveView(created.body.id, { taskId: created.body.id, status: 'blocked', stage: 'escalated', updatedAt: 3, actions: [{ name: 'retry', kind: 'signal', label: 'Retry', enabled: true }],
+    // Stopped on "No machine for a day" in an earlier release's words (pramana #230: the price was
+    // saved, nothing retried, and the console said "trying now"): tried again at once, and it says so.
+    const noMachine = "No machine for a day: Every computer this task can use at up to $0.332/h is full (Hetzner (tavya's): $0.352/h, above $0.332/h). "
+      + "Waiting for one to free up, or run on Google Cloud (tavya's) at $0.536/h.";
+    await store.saveView(created.body.id, { taskId: created.body.id, status: 'blocked', stage: 'setup', updatedAt: 3,
+      waitingFor: { kind: 'human', detail: noMachine }, actions: [{ name: 'cancel', kind: 'signal', label: 'Cancel', enabled: true },
+        { name: 'retry', kind: 'signal', label: 'Retry', enabled: true }], error: noMachine } as any);
+    signals.length = 0;
+    const retried = await json('POST', `/api/tasks/${created.body.id}/computer-price`, { maxPriceMicrosPerHour: 536_000 });
+    expect(retried.body).toMatchObject({ maxPriceMicrosPerHour: 536_000, retried: true, retryAvailable: true });
+    expect(signals.filter((args) => args[0] === 'retry')).toHaveLength(1);
+    expect((await store.getTask(created.body.id))?.params.computer).toEqual({ maxPriceMicrosPerHour: 536_000 });
+    // The same stop without a Retry to press: saved, and it says nothing was tried.
+    await store.saveView(created.body.id, { taskId: created.body.id, status: 'blocked', stage: 'setup', updatedAt: 4,
+      actions: [{ name: 'retry', kind: 'signal', label: 'Retry', enabled: false }], error: noMachine } as any);
+    signals.length = 0;
+    expect((await json('POST', `/api/tasks/${created.body.id}/computer-price`, { maxPriceMicrosPerHour: 536_000 })).body)
+      .toMatchObject({ retried: false, retryAvailable: false });
+    expect(signals.some((args) => args[0] === 'retry')).toBe(false);
+    // Any other stop is not retried by a price: saved, and Retry is the person's to press.
+    await store.saveView(created.body.id, { taskId: created.body.id, status: 'blocked', stage: 'escalated', updatedAt: 5, actions: [{ name: 'retry', kind: 'signal', label: 'Retry', enabled: true }],
       error: 'Something else.' } as any);
     signals.length = 0;
-    await json('POST', `/api/tasks/${created.body.id}/computer-price`, { maxPriceMicrosPerHour: 97_000 });
+    expect((await json('POST', `/api/tasks/${created.body.id}/computer-price`, { maxPriceMicrosPerHour: 97_000 })).body)
+      .toMatchObject({ retried: false, retryAvailable: true });
     expect(signals.some((args) => args[0] === 'retry')).toBe(false);
     // A resize without a price: re-quoted at what the new size costs now.
     const editor = (await tokens.mintPrincipal('user:editor', ['task:edit', 'task:read'], p.id)).token;
