@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { WorkflowNotFoundError } from '@temporalio/client';
 import { Store } from '../src/store/db.js';
 import { AuthorizationService, projectScope } from '../src/platform/authorization.js';
 import { KarmaxApi } from '../src/platform/api.js';
@@ -13,7 +14,7 @@ import type { AuthorizationSelection } from '../src/domain/types.js';
  * (wiki features/continue-after-confirm) instead of pulling the proposal back
  * to Do or being dropped when it lands.
  */
-async function fixture() {
+async function fixture(options: { closed?: boolean } = {}) {
   const store = (await Store.create(':memory:'));
   (await store.claimPersonalOrganization('owner'));
   const project = (await store.createProject('Continue'));
@@ -26,8 +27,12 @@ async function fixture() {
   )).token;
   const signals: unknown[][] = [];
   const started: string[] = [];
+  // A closed run answers every signal and update as Temporal does.
+  const gone = (id: string) => { throw new WorkflowNotFoundError('workflow execution already completed', id, 'run-1'); };
   const client = { workflow: {
-    getHandle: () => ({ signal: async (...args: unknown[]) => { signals.push(args); }, executeUpdate: async () => undefined }),
+    getHandle: (id: string) => ({
+      signal: async (...args: unknown[]) => { signals.push(args); if (options.closed) gone(id); },
+      executeUpdate: async () => { if (options.closed) gone(id); } }),
     start: async (_type: string, options: { workflowId: string }) => { started.push(options.workflowId); return {}; },
   } } as any;
   const api = new KarmaxApi({ store, client, taskQueue: 'test', tokens, authorization });
@@ -47,7 +52,7 @@ async function fixture() {
     actions: [], state: {}, updatedAt: 2,
     participants: [{ key: 'do', label: 'Agent', role: 'do', state: 'idle', messages: 1 },
       { key: 'agent-1', label: 'Agent 1', role: 'agent', state: 'idle', messages: 0 }] } as any;
-  return { store, project, api, tokenFor, source, signals, started, landed };
+  return { store, project, api, tokens, tokenFor, source, signals, started, landed };
 }
 
 describe('continue after Confirm', () => {
@@ -250,6 +255,108 @@ describe('continue after Confirm', () => {
     await expect(f.api.continueTask(owner, f.source.id, { text: '   ' })).rejects.toThrow(/needs text/);
     await f.store.saveView(f.source.id, { ...f.landed, stage: 'review', status: 'waiting', waitingFor: { kind: 'human' } });
     await expect(f.api.continueTask(owner, f.source.id, { text: 'go' })).rejects.toThrow(/confirmed/);
+    await f.store.close();
+  });
+
+  // nonvf#3 (2026-12-07): the owner had been talking with "Agent 1" in a
+  // confirmed task's shared conversation. Once it was done, the console sent
+  // their reply to agent:agent-1, which was not a continuation, so it went to
+  // the closed run and came back as Temporal's "workflow execution already
+  // completed".
+  it('a message to another agent of a done task carries that agent on in a new task', async () => {
+    const f = await fixture({ closed: true });
+    await f.store.saveView(f.source.id, { ...f.landed, participants: [f.landed.participants[0],
+      { ...f.landed.participants[1], spec: { provider: 'mock', model: 'helper-model', effort: 'high' } }] });
+    await f.store.kvSet(`permission:grant:${f.source.id}`, JSON.stringify({ do: ['payment:write'], 'agent-1': ['github:actions:write'] }));
+    const owner = await f.tokenFor('user:owner', ['use-credential:item:cred_safe', 'github:actions:write', 'payment:write']);
+
+    const posted = await f.api.postTaskMessage(owner, f.source.id, { text: 'Agent 1, and the next lemma?', to: ['agent:agent-1'] });
+    expect(posted.message).toBeUndefined();
+    const next = (await f.store.getTask(posted.continuedIn!.id))!;
+    expect(next.title).toBe('Agent 1, and the next lemma?');
+    // That agent is the new task's own: its harness, model and session, with the task's settings.
+    expect(next.params['agent:do']).toEqual({ provider: 'mock', model: 'helper-model', effort: 'high',
+      resumeFrom: { taskId: f.source.id, role: 'agent-1' } });
+    expect(next.params).toMatchObject({ target: 'release', computer: { cpu: 4, memoryMb: 8192 } });
+    expect(next.params['agent:agent-1']).toBeUndefined();
+    expect((next.params._authorization as { capabilities: string[] }).capabilities).toContain('use-credential:item:cred_safe');
+    // What that agent was approved for carries on; the main agent's stays with the source.
+    expect(await new PermissionRequests(f.store, 'org_personal').extensionCaps(next.id)).toEqual(['github:actions:write']);
+    expect(f.signals).toEqual([]);
+
+    // A reply that starts with "@Agent 1" and mentions a person too: the same.
+    const mentioned = await f.api.postTaskMessage(owner, f.source.id, { text: '@Agent 1 one more', to: ['agent:agent-1', 'user:owner'] });
+    expect((await f.store.getTask(mentioned.continuedIn!.id))!.params['agent:do']).toMatchObject({ resumeFrom: { role: 'agent-1' } });
+    // message_agent, and the conversation route of older tasks, alike.
+    const legacy = await f.api.messageAgent(owner, f.source.id, 'From the API', 'agent-1');
+    expect((await f.store.getTask(legacy.continuedIn!.id))!.params['agent:do']).toMatchObject({ resumeFrom: { role: 'agent-1' } });
+    const signalled = await f.api.signalFollowUp(owner, f.source.id, { text: 'From the signal route', role: 'agent-1' });
+    expect((await f.store.getTask(signalled.continuedIn!.id))!.params['agent:do']).toMatchObject({ resumeFrom: { role: 'agent-1' } });
+    const main = await f.api.signalFollowUp(owner, f.source.id, { text: 'The main agent' });
+    expect((await f.store.getTask(main.continuedIn!.id))!.params['agent:do']).toMatchObject({ model: 'm1', resumeFrom: { role: 'do' } });
+    expect(f.started).toHaveLength(5);
+    expect(f.signals).toEqual([]);
+    await expect(f.api.messageAgent(owner, f.source.id, 'Hello', 'agent-7')).rejects.toThrow(/Agent 7 is not an agent of this task/);
+    await f.store.close();
+  });
+
+  it('a helper with an authority of its own carries that on, not the task’s', async () => {
+    const f = await fixture({ closed: true });
+    await f.store.updateTaskParams(f.source.id, { ...f.source.params, _agentAuthorization: { 'agent-1': {
+      level: 'developer', scope: 'projects', projectIds: [f.project.id], capabilities: ['task:read', 'use-credential:item:cred_helper'],
+      credentialPolicies: { cred_helper: { reveal: 'never' } }, requested: {} } } } as never);
+    await f.store.saveView(f.source.id, f.landed);
+    const source = (await f.store.getTask(f.source.id))!;
+    const { endedTaskGrants } = await import('../src/platform/task-authority.js');
+    expect(await endedTaskGrants(f.store, undefined, source, 'agent-1')).toEqual({
+      authorization: { level: 'developer', scope: 'projects', projectIds: [f.project.id] },
+      credentialGrants: ['use-credential:item:cred_helper'], credentialPolicies: { cred_helper: { reveal: 'never' } }, permissionGrants: [] });
+    await f.store.close();
+  });
+
+  it('a finished task says plainly what it cannot take, and what to do instead', async () => {
+    const f = await fixture({ closed: true });
+    await f.store.saveView(f.source.id, f.landed);
+    const owner = await f.tokenFor('user:owner');
+    const refused = async (work: Promise<unknown>, words: RegExp, status = 409) => {
+      const error = await work.then(() => undefined, (e: unknown) => e as { message: string; status?: number });
+      expect(error?.message).toMatch(words);
+      expect(error?.message).not.toMatch(/already completed|workflow execution/i);
+      expect(error?.status).toBe(status);
+    };
+    // Addressed to no agent, to several, or calling a new one in.
+    await refused(f.api.postTaskMessage(owner, f.source.id, { text: 'FYI', to: ['user:owner'] }),
+      /^This task is finished: message one of its agents to carry on in a new task\.$/);
+    await refused(f.api.postTaskMessage(owner, f.source.id, { text: 'Both', to: ['agent:do', 'agent:agent-1'] }), /message just one of its agents/, 400);
+    await refused(f.api.postTaskMessage(owner, f.source.id, { text: 'Join', to: ['agent:agent-2'], agents: { 'agent-2': { provider: 'mock' } } }),
+      /message one of its agents/);
+    // What does not continue (the platform's events, the task's own agents) reaches no closed run either.
+    await refused(f.api.postTaskMessage(await f.tokenFor('system:triggers'), f.source.id, { text: 'An event' }), /This task is finished/);
+    const own = (await f.tokens.mint({ taskId: f.source.id, profileId: 'test', role: 'do', principal: 'user:owner',
+      ceiling: ['*'], grantorCaps: ['*'], projectId: f.project.id })).token;
+    await refused(f.api.messageAgent(own, f.source.id, 'Note to self', 'agent-1'), /This task is finished/);
+    // Decisions, Retry and settings on the closed run.
+    await refused(f.api.signalTask(owner, f.source.id, 'retry'), /^This task is finished: there is nothing to retry\.$/);
+    await refused(f.api.signalTask(owner, f.source.id, 'confirm'), /^This task is finished: it can no longer act on this\.$/);
+    await refused(f.api.setTaskAuthorization(owner, f.source.id, 'maintainer'), /This task is finished/);
+    // Cancel stays what it was: idempotent, and the result is kept.
+    await f.api.signalTask(owner, f.source.id, 'cancel');
+    expect((await f.store.getTask(f.source.id))?.lastView?.status).toBe('done');
+    expect(f.started).toEqual([]);
+
+    // A task finished by hand, or cancelled, has no Continue: Fork from here.
+    await f.store.saveView(f.source.id, { ...f.landed, state: { manuallyDoneFrom: 'review' } });
+    await refused(f.api.postTaskMessage(owner, f.source.id, { text: 'More', to: ['agent:agent-1'] }),
+      /^This task is finished: to carry on, use Fork from here on one of its messages\.$/);
+    await f.store.saveView(f.source.id, { ...f.landed, stage: 'cancelled', status: 'cancelled' });
+    await refused(f.api.postTaskMessage(owner, f.source.id, { text: 'More' }), /^This task was cancelled: to carry on, use Fork from here/);
+    await refused(f.api.signalFollowUp(owner, f.source.id, { text: 'More', role: 'do' }), /^This task was cancelled/);
+
+    // A task that should still be running and whose run is not found is a
+    // routing bug (a stale _workflowRunId): said plainly, and reported (500).
+    await f.store.saveView(f.source.id, { ...f.landed, stage: 'do', status: 'waiting', waitingFor: { kind: 'human' },
+      actions: [{ name: 'followUp', kind: 'signal', label: 'Send follow-up', enabled: true }] });
+    await refused(f.api.postTaskMessage(owner, f.source.id, { text: 'Hello' }), /could not reach this task/, 500);
     await f.store.close();
   });
 });

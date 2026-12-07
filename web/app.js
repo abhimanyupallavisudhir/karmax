@@ -16294,8 +16294,9 @@ function conversationPane(v, t) {
   const agentName = esc(t.label || t.role);
   const followUp = (v.actions || []).find((a) => a.name === 'followUp');
   // After Confirm the approved PR lands as it is: a message to the agent
-  // carries the work on in a new task (wiki features/continue-after-confirm).
-  const continues = followUp?.label === 'Continue';
+  // carries the work on in a new task (wiki features/continue-after-confirm):
+  // the main agent's while it lands, any agent's once it is done.
+  const continues = followUp?.label === 'Continue' && (v.stage === 'done' || !t.shared || defaultRecipientFor(v) === 'agent:do');
   const canFollowUp = followUp && (!followUp.roles?.length || followUp.roles.includes(t.role));
   const requestedInput = canFollowUp ? conversationInputRequest(v, entries) : '';
   if (requestedInput && !entries.some((entry) => entry.type === 'input-request' && entry.request.text === requestedInput)) {
