@@ -129,6 +129,7 @@ const ICON = {
   previous: '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 5-7 7 7 7"/></svg>',
   next: '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg>',
   dismiss: '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m6 6 12 12"/><path d="M18 6 6 18"/></svg>',
+  arrowDown: '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14"/><path d="m6 13 6 6 6-6"/></svg>',
   download: '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11"/><path d="m7 10 5 5 5-5"/><path d="M5 20h14"/></svg>',
   external: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 4h6v6"/><path d="M20 4 10 14"/><path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></svg>',
   // Sidebar navigation: organization views at the top (with their names),
@@ -13727,11 +13728,62 @@ function captureConversationScroll(thread) {
   if (!thread) return null;
   const top = thread.getBoundingClientRect().top;
   // The Earlier controls stay put as what they read arrives above or below them: never the anchor.
-  const anchor = [...thread.querySelectorAll('[data-conversation-key]:not([data-conversation-key="earlier"], [data-conversation-key^="earlier-steps:"])')]
-    .find((row) => row.getBoundingClientRect().bottom > top);
+  // The message box, the thread's end, holds still while someone writes in it
+  // (output arriving above pushes the conversation up, not the caret away) and
+  // while it is all that shows.
+  const end = thread.querySelector(':scope > .ck-end');
+  const endShown = !!end && end.getBoundingClientRect().top < thread.getBoundingClientRect().bottom;
+  const writing = endShown && end.contains(document.activeElement);
+  const anchor = (writing ? null : [...thread.querySelectorAll('.thread [data-conversation-key]:not([data-conversation-key="earlier"], [data-conversation-key^="earlier-steps:"])')]
+    .find((row) => row.getBoundingClientRect().bottom > top)) || (endShown ? end : null);
   return { top: thread.scrollTop, atBottom: thread.scrollHeight - thread.scrollTop - thread.clientHeight <= 2,
-    key: anchor?.dataset.conversationKey, offset: anchor ? anchor.getBoundingClientRect().top - top : 0 };
+    key: anchor === end ? 'end' : anchor?.dataset.conversationKey, offset: anchor ? anchor.getBoundingClientRect().top - top : 0 };
 }
+// ↓ (Latest): offered while the end of the conversation — the latest, the
+// message box, the actions — is out of view, and marked when something arrived
+// since; it goes back there. Wired once per thread, painted on every render.
+function wireConversationEnd(thread, arrived) {
+  const button = thread.querySelector(':scope > .ck-latest-dock > .ck-latest');
+  if (!button) return;
+  if (!thread.endWired) {
+    thread.endWired = true;
+    let frame = 0;
+    thread.addEventListener('scroll', () => {
+      if (!frame) frame = requestAnimationFrame(() => { frame = 0; paintConversationEnd(thread); });
+    }, { passive: true });
+    // The thread shrinks as a phone's keyboard opens (the page resized, or fit
+    // to the visual viewport): the caret of the box being written in stays above it.
+    if (typeof ResizeObserver === 'function') new ResizeObserver(() => {
+      const active = document.activeElement;
+      if (active?.classList?.contains('followup-input') && thread.contains(active)) revealCaret(active);
+      paintConversationEnd(thread);
+    }).observe(thread);
+    thread.addEventListener('click', (event) => {
+      if (!event.target.closest('.ck-latest')) return;
+      thread.scrollTop = thread.scrollHeight;
+      paintConversationEnd(thread);
+    });
+  }
+  paintConversationEnd(thread, arrived);
+}
+function paintConversationEnd(thread, arrived = false) {
+  const button = thread.querySelector(':scope > .ck-latest-dock > .ck-latest');
+  if (!button) return;
+  const end = thread.querySelector(':scope > .ck-end');
+  const away = end?.offsetHeight ? end.getBoundingClientRect().top > thread.getBoundingClientRect().bottom - 24
+    : thread.scrollHeight - thread.scrollTop - thread.clientHeight > 80;
+  if (!away) thread.unseenOutput = false;
+  else if (arrived) thread.unseenOutput = true;
+  if (button.hidden !== !away) button.hidden = !away;
+  button.classList.toggle('unread', !!thread.unseenOutput);
+  const label = thread.unseenOutput ? 'New messages' : 'Latest';
+  if (button.title !== label) { button.title = label; button.setAttribute('aria-label', label); }
+}
+function lastConversationKey(thread) {
+  const rows = thread?.querySelectorAll(':scope > .thread > [data-conversation-key]');
+  return rows?.length ? rows[rows.length - 1].dataset.conversationKey : null;
+}
+
 // Where the conversation shows, as a reader would want it: opening it, or a
 // new answer landing while they follow along (at the end, or still where the
 // page last put them), shows the latest answer from its first line, with the
@@ -13778,7 +13830,7 @@ function rememberConversationFolds(thread) {
 }
 function restoreConversationScroll(thread, state) {
   if (!state || state.atBottom) { thread.scrollTop = thread.scrollHeight; return; }
-  const anchor = [...thread.querySelectorAll('[data-conversation-key]')]
+  const anchor = state.key === 'end' ? thread.querySelector(':scope > .ck-end') : [...thread.querySelectorAll('[data-conversation-key]')]
     .find((row) => row.dataset.conversationKey === state.key);
   const delta = anchor ? anchor.getBoundingClientRect().top - thread.getBoundingClientRect().top - state.offset : state.top - thread.scrollTop;
   // Even a redundant scrollTop assignment can interrupt touch momentum.
@@ -13830,7 +13882,10 @@ function patchTaskPage(main, html) {
     main.replaceChildren(template.content);
     return false;
   }
-  if (sameThread) patchConversationRows(previous, next);
+  if (sameThread) {
+    patchConversationRows(previous, next);
+    patchConversationEnd(previous, next, composer);
+  }
   for (const [fresh, old] of retained.ancestors) {
     // A container kept only for a retained section inside it (the parameter
     // form and the main agent's block around its authorization) is the fresh
@@ -13844,6 +13899,22 @@ function patchTaskPage(main, html) {
     patchChildren(old, fresh, retained.nodes);
   }
   return !!sameThread;
+}
+
+// A kept thread's messages are patched row by row (patchConversationRows); what
+// ends it — the message box with its live field, the actions, ↓ — is patched
+// here like the page around it: fresh but for the nodes that must live on.
+function patchConversationEnd(previous, next, composer) {
+  const own = (root, selector) => root.querySelector(`:scope > ${selector}`);
+  const pairs = [[own(previous, '.thread'), own(next, '.thread')], [own(previous, '.ck-latest-dock'), own(next, '.ck-latest-dock')]]
+    .filter(([old, fresh]) => old && fresh);
+  const field = composer && previous.contains(composer[0]) ? composer : null;
+  const retained = (field && retainedTaskNodes(previous, next, [...pairs, field])) || retainedTaskNodes(previous, next, pairs);
+  if (!retained) return;
+  for (const [fresh, old] of retained.ancestors) {
+    if (fresh !== next) syncAttributes(old, fresh); // the thread keeps what was set on it
+    patchChildren(old, fresh, retained.nodes);
+  }
 }
 
 // The message box's text field is kept across every repaint of its conversation:
@@ -13979,6 +14050,7 @@ function renderTaskPage() {
   // A conversation pins to the bottom (latest message) — keep it pinned across
   // re-renders unless the user has scrolled up to read history.
   const threadScroll = captureConversationScroll(prevThread);
+  const lastKey = lastConversationKey(prevThread);
   rememberConversationFolds(prevThread);
   // Changed messages may replace selected nodes; preserve the selection even
   // when the selected message cannot be retained.
@@ -13992,6 +14064,9 @@ function renderTaskPage() {
   const fuState = captureFollowupFocus(main);
   const rec = taskRecord(v.taskId);
   const base = taskUrl(v.taskId);
+  const body = taskTabBody(v, tab);
+  // A conversation ends with the task's actions (conversationPane); any other view docks them below.
+  const foot = body.includes('id="tp-foot"') ? '' : `<div class="tp-foot" id="tp-foot"><div class="tp-foot-inner">${taskActions(v)}</div></div>`;
   const retainedThread = patchTaskPage(main, `
     <div class="task-page${taskRailOpen() ? '' : ' rail-closed'}">
       <div class="tp-chrome"><div class="tp-chrome-inner">
@@ -14014,8 +14089,8 @@ function renderTaskPage() {
       </div></div>
       <div class="tp-main">
         <div class="tp-col">
-          <div class="tp-body" id="tp-body" data-tab="${tab}" tabindex="-1"><div class="tp-content">${taskTabBody(v, tab)}</div></div>
-          <div class="tp-foot" id="tp-foot"><div class="tp-foot-inner">${taskActions(v)}</div></div>
+          <div class="tp-body" id="tp-body" data-tab="${tab}" tabindex="-1"><div class="tp-content">${body}</div></div>
+          ${foot}
         </div>
         <aside class="tp-rail" id="tp-rail" aria-label="Task details">${taskRail(v, rec)}</aside>
       </div>
@@ -14066,7 +14141,10 @@ function renderTaskPage() {
   if (newBody && prevScroll != null) newBody.scrollTop = prevScroll;
   const thread = document.getElementById('ck-thread');
   if (thread) restoreConversationScroll(thread, retainedThread ? threadScroll : null);
+  const kept = thread?.scrollTop;
   if (thread) settleConversation(thread, !retainedThread, retainedThread ? threadScroll : null);
+  // Something new below a reader the page left where they were: ↓ says so.
+  if (thread) wireConversationEnd(thread, retainedThread && thread.scrollTop === kept && lastConversationKey(thread) !== lastKey);
   if (thread) {
     restoreThreadSelection(thread, threadSel);
     wireMessageCopies(thread);
@@ -14339,8 +14417,11 @@ function restoreFollowupFocus(root, st) {
   // follow-up empties it); never clobber text the box already holds.
   if (st.value && !el.value) el.value = st.value;
   // preventScroll: re-focusing the box must never scroll the conversation — that
-  // caused the box to jump to the top of the thread on every background refresh.
+  // caused the box to jump to the top of the thread on every background refresh
+  // (quietFocus: nor bring it into view, as other focuses do — wireFollowupSizing).
+  el.quietFocus = true;
   el.focus({ preventScroll: true });
+  el.quietFocus = false;
   if (typeof st.selectionStart === 'number' && typeof el.setSelectionRange === 'function') {
     try { el.setSelectionRange(st.selectionStart, st.selectionEnd); } catch {}
   }
@@ -16250,9 +16331,12 @@ function conversationPane(v, t) {
               <button class="btn primary followup-send" data-keys="${SEND_KEYS}" ${followUp.enabled ? '' : 'disabled'} title="${continues ? `Continue (${esc(fmtKeys(SEND_KEYS))}): the approved PR lands as it is; the agent carries on in a new task.` : `Send (${esc(fmtKeys(SEND_KEYS))})`}">${continues ? 'Continue' : 'Send'}</button>`,
       })}</div></div>`
     : '';
+  // The message box and the task's actions end the thread, as an answer form
+  // ends a forum thread: they scroll with it, so reading back gives the thread
+  // the whole height, and ↓ (wireConversationEnd) brings them back.
   return `${conversationSearchBar(v, t)}
-    <div class="ck-thread" id="ck-thread" data-task-id="${esc(v.taskId)}" data-role="${esc(t.role)}" tabindex="-1"><div class="thread">${msgs}${pending}${live}${conversationWaitNotice(v)}${conversationError(v)}${conversationApprovalRequests()}${conversationPullRequestAsks(v)}${conversationReviewInfo(v, resourceRequestIndex >= 0)}</div></div>
-    ${t.role === 'do' || t.shared ? statusPeekHtml(v) : ''}${fu}`;
+    <div class="ck-thread" id="ck-thread" data-task-id="${esc(v.taskId)}" data-role="${esc(t.role)}" tabindex="-1"><div class="thread">${msgs}${pending}${live}${conversationWaitNotice(v)}${conversationError(v)}${conversationApprovalRequests()}${conversationPullRequestAsks(v)}${conversationReviewInfo(v, resourceRequestIndex >= 0)}</div><div class="ck-end">${fu}<div class="tp-foot" id="tp-foot"><div class="tp-foot-inner">${taskActions(v)}</div></div></div><div class="ck-latest-dock"><button type="button" class="ck-latest" hidden title="Latest" aria-label="Latest">${ICON.arrowDown}</button></div></div>
+    ${t.role === 'do' || t.shared ? statusPeekHtml(v) : ''}`;
 }
 
 // The control that reads a conversation's earlier messages; scrolling up to it
@@ -20943,6 +21027,9 @@ async function runTaskAction(v, act, btn) {
 function wireFollowupSizing(ta, key) {
   // A field kept across repaints (retainedComposer) is sized and wired once;
   // each repaint only watches its width again (patchTaskPage disposed the watch).
+  // The box is as tall as its text, or as its grip made it (S.followupHeights,
+  // for this page session), with no limit and no scroll of its own: the thread
+  // around it scrolls, keeping the caret on screen.
   if (!ta.sizing) {
     let appliedHeight = ta.style.height;
     const remember = () => {
@@ -20953,19 +21040,27 @@ function wireFollowupSizing(ta, key) {
     };
     const grow = () => {
       remember();
-      const scrollTop = ta.scrollTop;
-      // Measure at the natural height (two rows; one on a phone) so deleting text shrinks the box.
+      // Measure at the natural height (two rows; one on a phone) so deleting text
+      // shrinks the box; the thread keeps its place while the box is measured.
+      const thread = ta.closest('#ck-thread');
+      const scrollTop = thread?.scrollTop;
       ta.style.height = 'auto';
-      const style = getComputedStyle(ta);
-      const padding = parseFloat(style.paddingTop) + parseFloat(style.paddingBottom);
-      const automaticLimit = 12 * parseFloat(style.lineHeight) + padding;
-      ta.style.height = `${Math.max(S.followupHeights[key] || 0, Math.min(ta.scrollHeight, automaticLimit))}px`;
+      const border = ta.offsetHeight - ta.clientHeight;
+      ta.style.height = `${Math.max(S.followupHeights[key] || 0, ta.scrollHeight + border)}px`;
       appliedHeight = ta.style.height;
-      ta.scrollTop = scrollTop;
+      ta.scrollTop = 0;
+      if (thread && thread.scrollTop !== scrollTop) thread.scrollTop = scrollTop;
     };
     ta.sizing = { remember, grow };
     grow();
-    ta.addEventListener('input', grow);
+    ta.addEventListener('input', () => { grow(); if (document.activeElement === ta) revealCaret(ta); });
+    // Whatever focuses the box (f, Reply on the Status card, an Unsend, a share)
+    // brings it into view with its caret; a tap or click put the caret where it is seen.
+    ta.addEventListener('pointerdown', () => { ta.pointedAt = Date.now(); });
+    ta.addEventListener('focus', () => {
+      if (ta.quietFocus || Date.now() - (ta.pointedAt || 0) < 1000) return;
+      requestAnimationFrame(() => { if (document.activeElement === ta) revealCaret(ta); });
+    });
   }
   const { remember, grow } = ta.sizing;
   // Wrapping changes on window resize and when entering/leaving full screen.
@@ -20978,6 +21073,48 @@ function wireFollowupSizing(ta, key) {
   });
   observer.observe(ta);
   ta.disposeSizing = () => { remember(); observer.disconnect(); };
+}
+
+// Scroll the conversation so the message box's caret is on screen, by as little
+// as it takes; at the end of the draft, down to the end of the thread (Send, the
+// actions), so a person writing there follows what arrives as one at the end does.
+function revealCaret(ta) {
+  const thread = ta.closest('#ck-thread');
+  if (!thread) return;
+  const view = thread.getBoundingClientRect();
+  // iOS Safari keeps the page under its keyboard; the console fits the rest (fitToVisualViewport).
+  const bottom = Math.min(view.bottom, window.visualViewport?.height ?? Infinity, window.innerHeight);
+  const line = parseFloat(getComputedStyle(ta).lineHeight) || 24;
+  const top = ta.getBoundingClientRect().top + caretOffset(ta) - ta.scrollTop;
+  const margin = Math.min(48, (bottom - view.top) / 4);
+  if (top + line + margin > bottom) {
+    const atEnd = ta.selectionEnd === ta.value.length;
+    const end = thread.scrollHeight - thread.clientHeight - thread.scrollTop;
+    // Down to the end only if the caret's line still shows; else just to the line.
+    const need = top + line + margin - bottom;
+    thread.scrollTop += atEnd && top - end >= view.top ? end : need;
+  } else if (top - margin < view.top) thread.scrollTop -= view.top - (top - margin);
+}
+// How far below the box's top the caret's line starts. The end of the draft is
+// its last line; anywhere else is measured on a copy of the box's text.
+function caretOffset(ta) {
+  const style = getComputedStyle(ta);
+  const line = parseFloat(style.lineHeight) || 24;
+  if (ta.selectionEnd === ta.value.length) return Math.max(0, ta.scrollHeight - parseFloat(style.paddingBottom) - line);
+  const mirror = caretOffset.mirror || (caretOffset.mirror = document.createElement('div'));
+  for (const prop of ['boxSizing', 'paddingTop', 'paddingRight', 'paddingBottom', 'paddingLeft', 'borderTopWidth', 'borderRightWidth',
+    'borderBottomWidth', 'borderLeftWidth', 'fontFamily', 'fontSize', 'fontWeight', 'fontStyle', 'lineHeight', 'letterSpacing', 'wordSpacing', 'tabSize', 'textTransform'])
+    mirror.style[prop] = style[prop];
+  Object.assign(mirror.style, { position: 'absolute', visibility: 'hidden', top: '0', left: '-9999px', width: `${ta.offsetWidth}px`,
+    whiteSpace: 'pre-wrap', overflowWrap: 'break-word', borderStyle: 'solid', borderColor: 'transparent' });
+  mirror.textContent = ta.value.slice(0, ta.selectionEnd);
+  const mark = document.createElement('span');
+  mark.textContent = '\u200b';
+  mirror.append(mark);
+  document.body.append(mirror);
+  const offset = mark.offsetTop;
+  mirror.remove();
+  return offset;
 }
 
 // Wire the per-conversation follow-up boxes (SPEC §5.6): each box carries the
@@ -21496,11 +21633,14 @@ function updateLiveBubble(role) {
   const text = liveOutputFor(S.view, role);
   if (!text) { b.classList.add('hidden'); return; }
   // Follow the stream only when the reader is already parked at the bottom; if
-  // they've scrolled up to read history, hold their view fixed as text streams in.
-  const atBottom = !thread || thread.scrollHeight - thread.scrollTop - thread.clientHeight <= 2;
+  // they've scrolled up to read history, or write in the message box under it,
+  // hold their view fixed as text streams in (and ↓ says something arrived).
+  const before = thread && captureConversationScroll(thread);
   b.classList.remove('hidden');
   b.innerHTML = `<div class="role">agent · live</div>${esc(text)}`;
-  if (atBottom) b.scrollIntoView({ block: 'nearest' });
+  if (!thread) return;
+  restoreConversationScroll(thread, before);
+  paintConversationEnd(thread, true);
 }
 
 
