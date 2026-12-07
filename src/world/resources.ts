@@ -2471,6 +2471,17 @@ export class ProjectResourceService {
     return kept?.revisionId === revisionId && kept.digest === digest;
   }
 
+  /** A copy whose save found nothing of its own since version `revisionId`
+   * is that version: recorded as the world's copy of it, with its stamp
+   * (taken before that save) and the listing taken with the stamp as its
+   * manifest, so its next look (a sync, a park, Review) needs no save. */
+  private async recordAsVersion(world: World, handle: WorldHandle, lease: { id: string; taskId: string }, attachmentId: string,
+    revisionId: string, stamp: string, manifest: string): Promise<void> {
+    await world.exec('bash', ['-c', '[ ! -e "$1" ] || mv -f -- "$1" "$2"', 'keep', `${manifest}.next`, manifest], { cwd: handle.root });
+    await this.store.kvSet(`resource-checkpoint:${handle.id}:${attachmentId}`, JSON.stringify({ leaseId: lease.id, revisionId }));
+    await this.keepStamp(lease.taskId, lease.id, revisionId, stamp);
+  }
+
   /** Remember that a copy whose stamp is `digest` is `revisionId` (forget, when it could not be stamped). */
   private async keepStamp(taskId: string, leaseId: string, revisionId: string, digest: string | undefined): Promise<void> {
     if (digest) await this.store.kvSet(stampKey(taskId, leaseId), JSON.stringify({ revisionId, digest }));
@@ -3162,9 +3173,26 @@ export class ProjectResourceService {
           const repository = await this.restic.current(attachment);
           const place = { world, path: target, file: fileShaped(attachment) };
           const parentSnapshot = this.parentIn(repository, baseline);
-          const mine = await this.restic.backup(place, repository, { key, quota: false, ...(parentSnapshot ? { parent: parentSnapshot } : {}), ...going,
-            ...(progress ? { onProgress: progress('save') } : {}) });
-          const merged = await this.mergePublished(place, repository, base, currentId, mine.snapshot, merging);
+          // Taken before the save, so a write during it is never hidden; kept
+          // only if the save finds nothing of the copy's own (below). Not for a
+          // copy that took in a version (`integrated`): its base is measured
+          // through that capture, which recording `base` would lose.
+          const manifest = manifestPath(handle.root, lease.id);
+          const stamp = base && !integrated ? await this.stampOf(world, handle, attachment, false, `${manifest}.next`) : undefined;
+          let merged: Awaited<ReturnType<ProjectResourceService['mergePublished']>>;
+          let mine: ResticCapture;
+          try {
+            mine = await this.restic.backup(place, repository, { key, quota: false, ...(parentSnapshot ? { parent: parentSnapshot } : {}), ...going,
+              ...(progress ? { onProgress: progress('save') } : {}) });
+            merged = await this.mergePublished(place, repository, base, currentId, mine.snapshot, merging);
+            // Nothing of its own: the copy is `base` (again: pramana #227's, once its
+            // clean-up undid what a merge from before undo records wrote and a
+            // park then saved as its version). Recorded as that version, so the
+            // next look skips it instead of saving every file to find nothing.
+            if (merged === 'none' && stamp) await this.recordAsVersion(world, handle, lease, attachment.id, base!, stamp, manifest);
+          } finally {
+            await world.exec('rm', ['-f', '--', `${manifest}.next`], { cwd: handle.root }).catch(() => undefined);
+          }
           if (merged === 'none') continue;
           const capture = merged ?? mine;
           const revision = await this.store.saveResourceRevision({ attachmentId: attachment.id, parentRevisionId: lease.revisionId,
