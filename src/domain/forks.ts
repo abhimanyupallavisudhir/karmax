@@ -93,6 +93,37 @@ export function continuesInNewTask(
     && view.waitingFor?.kind !== 'human' && view.waitingFor?.kind !== 'parent';
 }
 
+/** What a task that has ended was asked to do: say something to its agents,
+ * Retry, change its settings, or anything else (a decision, Stop…). */
+export type EndedTaskAsk = 'message' | 'retry' | 'change' | 'other';
+
+/** The ask a task workflow signal makes. */
+export function endedTaskAsk(signal: string): EndedTaskAsk {
+  return signal === 'followUp' ? 'message' : signal === 'retry' ? 'retry' : 'other';
+}
+
+/**
+ * What a task that has ended answers when it is asked to act: plain words and
+ * what to do instead, never the engine's "workflow execution already
+ * completed" (nonvf#3, 2026-12-07). `continues`: a message to one of its agents
+ * carries the work on in a new task (`continuesInNewTask`); otherwise Fork
+ * from here, on any message, does. Undefined while the task has not ended.
+ */
+export function endedTaskAnswer(view: { stage?: string; status?: string } | undefined, ask: EndedTaskAsk,
+  continues = false): string | undefined {
+  const status = view?.status === 'done' || view?.stage === 'done' ? 'done'
+    : view?.status === 'cancelled' || view?.stage === 'cancelled' ? 'cancelled'
+      : view?.status === 'failed' ? 'failed' : undefined;
+  if (!status) return undefined;
+  const ended = { done: 'This task is finished', cancelled: 'This task was cancelled', failed: 'This task failed' }[status];
+  if (ask === 'message') return continues
+    ? `${ended}: message one of its agents to carry on in a new task.`
+    : `${ended}: to carry on, use Fork from here on one of its messages.`;
+  if (ask === 'retry') return `${ended}: there is nothing to retry.`;
+  if (ask === 'change') return `${ended}: its settings can no longer change.`;
+  return `${ended}: it can no longer act on this.`;
+}
+
 /** What `message_agent` tells the agent that sent a message. */
 export function continuedReply(continuedIn?: { id: string; num?: number }, queued?: boolean): string {
   return continuedIn
