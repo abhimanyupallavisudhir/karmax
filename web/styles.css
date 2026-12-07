@@ -1480,7 +1480,7 @@ button.status-quote:hover .status-quote-title { color: var(--accent); }
 /* On a phone the card is a bar at the foot of the conversation; it opens full-screen. */
 .status-peek { display: none; }
 @media (max-width: 720px) {
-  .status-peek { display: flex; align-items: center; gap: 8px; width: calc(100% - 16px); margin: 0 8px 6px; padding: 8px 12px; box-sizing: border-box; border: 1px solid var(--line); border-radius: 14px; background: var(--surface); box-shadow: var(--shadow); color: var(--ink); font: var(--fs-13)/1.3 var(--font-ui); text-align: left; cursor: pointer; }
+  .status-peek { display: flex; align-items: center; gap: 8px; width: calc(100% - 16px); margin: 6px 8px max(6px, env(safe-area-inset-bottom)); padding: 8px 12px; box-sizing: border-box; border: 1px solid var(--line); border-radius: 14px; background: var(--surface); box-shadow: var(--shadow); color: var(--ink); font: var(--fs-13)/1.3 var(--font-ui); text-align: left; cursor: pointer; }
   .status-peek-now { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .status-peek-count { flex: none; padding: 1px 7px; border-radius: 999px; background: var(--accent-weak); color: var(--accent); font-size: var(--fs-11); font-weight: 600; }
   .status-peek-count.you { background: color-mix(in srgb, var(--attention) 16%, var(--surface)); color: var(--ink); }
@@ -1729,18 +1729,30 @@ details.rail-widgets[open] > summary::after { transform: rotate(90deg); }
 .ck-thread { flex: 1; min-height: 0; overflow-y: auto; padding: 28px 24px 36px; background: var(--surface); }
 .ck-thread:focus, .ck-thread:focus-visible { outline: none; }
 .ck-thread > .thread { max-width: var(--read-width); margin: 0 auto; }
-/* A long draft takes at most half the pane: the message box yields its height
-   (it scrolls inside), so Send and the latest messages stay on screen however
-   short the pane gets — a phone with its keyboard open, or turned sideways. A
-   grid row, unlike a nested flex column, gives the box a definite height to yield. */
-.ck-compose {
-  flex: 0 1 auto; display: grid; grid-template: minmax(0, 1fr) / minmax(0, 1fr); min-height: 0; max-height: 50%;
-  border-top: 1px solid var(--line); padding: 10px 20px; background: var(--surface);
+/* The message box and the task's actions end the thread (conversationPane):
+   they scroll with it, like the answer form under a forum thread. The box is as
+   tall as its draft or its grip makes it, without limit and without a scrollbar
+   of its own — the thread scrolls, keeping the caret on screen (revealCaret). */
+.ck-end { max-width: var(--read-width); margin: 24px auto 0; }
+.ck-pane:has(> .ck-thread) { background: var(--surface); } /* under the thread, a phone's Status bar */
+.ck-compose .followup-box { width: 100%; margin-top: 0; }
+.ck-compose .prompt-field > .wiki-ref-editor { display: flex; flex-direction: column; min-height: 38px; }
+.ck-compose .followup-input { font-size: 16px; line-height: 1.5; max-height: none; overflow: hidden; }
+.ck-end > .tp-foot { border-top: 0; padding: 12px 0 0; background: none; }
+.ck-end > .tp-foot > .tp-foot-inner { max-width: none; padding: 0; }
+/* ↓ Latest: stuck to the thread's bottom while its end is out of view (wireConversationEnd). */
+.ck-latest-dock { position: sticky; bottom: 16px; height: 0; z-index: 4; pointer-events: none; }
+.ck-latest {
+  position: absolute; bottom: 0; left: 50%; transform: translateX(-50%); pointer-events: auto;
+  display: grid; place-items: center; width: 36px; height: 36px; padding: 0; border: 1px solid var(--line-strong); border-radius: 50%;
+  background: var(--surface); color: var(--ink-2); box-shadow: var(--shadow); cursor: pointer;
 }
-.ck-compose .followup-box { min-height: 0; width: 100%; margin-top: 0; max-width: var(--read-width); margin-left: auto; margin-right: auto; }
-.ck-compose .followup-box > .prompt-field { align-self: stretch; min-height: 0; }
-.ck-compose .prompt-field > .wiki-ref-editor { display: flex; flex-direction: column; flex: 0 1 auto; min-height: 38px; }
-.ck-compose .followup-input { flex: 0 1 auto; font-size: 16px; line-height: 1.5; }
+.ck-latest[hidden] { display: none; }
+.ck-latest:hover { color: var(--ink); background: var(--surface-2); }
+.ck-latest:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.ck-latest svg { display: block; }
+.ck-latest.unread { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 45%, var(--line-strong)); }
+.ck-latest.unread::after { content: ''; position: absolute; top: 0; right: 0; width: 9px; height: 9px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 0 2px var(--surface); }
 .ck-term { flex: 1; display: flex; flex-direction: column; gap: 8px; padding: 12px 20px 16px; min-height: 0; }
 .ck-term .term-screen { flex: 1; height: auto; max-height: none; outline: none; }
 .ck-term .empty { margin: auto; }
@@ -3298,15 +3310,14 @@ html[data-theme="dark"] .github-signin-btn:active,
   }
   /* The conversation gets the room: a tighter thread and message box, a box
      with no resize grip (it grows as you type), no keyboard digits. */
-  .ck-thread { padding: 16px 16px 24px; }
-  .ck-compose { padding: 8px 12px; }
+  .ck-thread { padding: 16px 16px max(16px, env(safe-area-inset-bottom)); }
+  .ck-end { margin-top: 20px; }
   .ck-compose .prompt-field textarea.followup-input { resize: none; }
   .btn .kbd { display: none; }
   .tp-body[data-tab="checkin"] + .tp-foot { padding-bottom: 8px; }
   .tp-body[data-tab="checkin"] + .tp-foot > .tp-foot-inner { padding: 0 12px; }
   /* Above an installed app's home indicator. */
   .tp-foot { padding-bottom: max(8px, env(safe-area-inset-bottom)); }
-  .tp-col:has(.tp-foot-inner:empty) .ck-compose { padding-bottom: max(8px, env(safe-area-inset-bottom)); }
   .tp-stage .pipeline { display: none; }
   .tp-bar { gap: 4px 6px; padding: 4px 8px 4px 12px; }
   /* Scrolling down the page tucks its top away (wireChromeTuck): the header

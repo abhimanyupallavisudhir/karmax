@@ -364,11 +364,12 @@ export async function todo(api: Api, args: string[], out: Output, flags: Record<
       return 0;
     }
     case 'set': {
-      // tavya status set <id> working|blocked|done|dropped|todo [--note <line>] [--waits-on <id|#N>]
+      // tavya status set <id> working|blocked|done|dropped|todo [--note <line>] [--waits-on <id|#N>] [--by <task>]
       const [id, status] = words;
-      if (!id || !status) throw new CliError('usage: tavya task status set [<task>] <id> todo|working|blocked|done|dropped [--note <line>] [--waits-on <id|#N>]', EXIT.usage);
+      if (!id || !status) throw new CliError('usage: tavya task status set [<task>] <id> todo|working|blocked|done|dropped [--note <line>] [--waits-on <id|#N>] [--by <#N|task id>]', EXIT.usage);
       const item = await api.request<TodoItem>('PATCH', `${base}/${encodeURIComponent(id)}`, { status,
-        ...(flags.note !== undefined ? { note: flags.note } : {}), ...(flags['waits-on'] !== undefined ? { waits_on: flags['waits-on'] } : {}) });
+        ...(flags.note !== undefined ? { note: flags.note } : {}), ...(flags['waits-on'] !== undefined ? { waits_on: flags['waits-on'] } : {}),
+        ...(flags.by !== undefined ? { task: flags.by } : {}) });
       out.result(item, `${id}: ${STATUS_NAMES[item.status ?? ''] ?? status}.`);
       return 0;
     }

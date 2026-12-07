@@ -33,7 +33,7 @@ for (const fullscreen of [false, true]) {
           const focus = captureFollowupFocus(document.getElementById('main'));
           // The conversation under its toolbar (full screen's button), as on the task page.
           patchTaskPage(document.getElementById('main'), '<div class="task-page">' + taskBar(S.view, 'checkin') + checkinTab(S.view) + '</div>');
-          wireFollowups(S.view); wireCheckinSidebar(S.view);
+          wireFollowups(S.view); wireCheckinSidebar(S.view); wireConversationEnd(document.getElementById('ck-thread'));
           restoreFollowupFocus(document.getElementById('main'), focus);
         };
         renderTaskPage();
@@ -89,14 +89,16 @@ for (const fullscreen of [false, true]) {
       await evaluate(page, "S.view.transcripts[0].role = 'do'; renderTaskPage()");
       expect(await height()).toBeCloseTo(manual, 0);
 
+      // No limit and no scroll of its own: the box ends the thread, and the
+      // thread scrolls to keep the caret and Send on screen (#1301).
       await input.fill('Long draft\n'.repeat(100));
-      expect(await height()).toBeGreaterThan(240);
-      expect(await height()).toBeLessThanOrEqual(360);
-      expect(await input.evaluate(el => el.scrollHeight > el.clientHeight)).toBe(true);
+      expect(await height()).toBeGreaterThan(100 * 20);
+      expect(await input.evaluate(el => el.scrollHeight <= el.clientHeight + 1)).toBe(true);
+      expect(await input.evaluate(el => !!el.closest('#ck-thread'))).toBe(true);
       expect(await page.locator('#ck-thread').evaluate(el => el.clientHeight)).toBeGreaterThan(100);
       await page.setViewportSize({ width: 650, height: 500 });
-      await expect.poll(height).toBeLessThanOrEqual(200);
-      expect((await page.locator('.followup-send').boundingBox())!.y).toBeLessThan(500);
+      await expect.poll(height).toBeGreaterThan(100 * 20);
+      await expect.poll(async () => (await page.locator('.followup-send').boundingBox())!.y).toBeLessThan(500);
       await page.locator('.followup-send').click();
       await expect.poll(() => input.inputValue()).toBe('');
       await expect.poll(height).toBeLessThanOrEqual(initial + 1);
