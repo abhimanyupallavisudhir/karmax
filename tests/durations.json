@@ -743,6 +743,7 @@
   "tests/resource-credential-ownership.test.ts": 1.6,
   "tests/resource-drivers.test.ts": 0.9,
   "tests/resource-maintenance.test.ts": 41.3,
+  "tests/resource-manifest.test.ts": 0.6,
   "tests/resource-merge.test.ts": 153.1,
   "tests/resource-on-demand-live.test.ts": 0,
   "tests/resource-on-demand.test.ts": 106.9,

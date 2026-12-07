@@ -25,7 +25,8 @@ import { turnPlatformRequest } from '../agent/platform-request.js';
 import { acquireConfirmLock } from './confirm-lock.js';
 import { scriptOutput, reviewFiles } from './result-bounds.js';
 import { mapBatches } from '../util/async-batch.js';
-import { ResourceConflictError, type ResourceRefresh, type ResourceSaveProgress, type StagingProgress } from '../world/resources.js';
+import { ResourceConflictError, syncCannotRetry, type ResourceRefresh, type ResourceSaveProgress, type StagingProgress, type SyncProgress,
+  type SyncWork } from '../world/resources.js';
 import { ResourceKeptChangingError } from '../world/resource-conflict.js';
 import { timingEnabled, installationTiming, withTiming, timed } from '../timing/index.js';
 import { selectWorkdir } from '../world/workdir.js';
@@ -2119,6 +2120,39 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
     const resources = deps.resources;
     if (!resources) return Promise.resolve(undefined);
     return resources.openingWith((handle) => openWorld(handle, handle.id), () => work(resources));
+  }
+
+  /** Bringing sub-tasks' or newer published data into a task's world
+   * ("Bringing in … data" on its page): heartbeats, and progress as
+   * `staging.progress` events the button shows. A disk with no room for it
+   * fails once, not on every retry: only a bigger disk or freed space helps
+   * (pramana #227 retried a full disk five times, 25 minutes). */
+  async function bringingDataIn(taskId: string, operation: string,
+    work: (work: SyncWork) => Promise<ResourceRefresh[] | undefined>): Promise<ResourceRefresh[]> {
+    let context: ReturnType<typeof activityContext.current> | undefined;
+    try { context = activityContext.current(); } catch { /* direct tests */ }
+    let progress: SyncProgress | undefined;
+    let reported = 0;
+    const pulse = setInterval(() => {
+      try { context?.heartbeat({ taskId, operation, ...(progress ? { progress } : {}) }); }
+      catch { /* activity completion/cancellation */ }
+    }, 5_000);
+    try {
+      return (await work({
+        checkContinue: async () => { context?.cancellationSignal.throwIfAborted(); },
+        onProgress: (next) => {
+          progress = next;
+          // The last figures of each step always go out, so the button never stops short of them.
+          if (Date.now() - reported < STAGING_PROGRESS_EVERY_MS && next.bytes < next.totalBytes) return;
+          reported = Date.now();
+          void record(taskId, 'staging.progress', { ...next }).catch(() => undefined);
+        },
+      })) ?? [];
+    } catch (error) {
+      if (syncCannotRetry(error)) throw ApplicationFailure.create({ message: error instanceof Error ? error.message : String(error),
+        type: 'resource-no-room', nonRetryable: true });
+      throw providerUnavailable(error);
+    } finally { clearInterval(pulse); }
   }
 
   /**
@@ -6479,31 +6513,13 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
     /** Bring into a parent's world what its sub-tasks handed it: their
      * changes to the writable resources it forked, and their proposed output. */
     async refreshResourceForks(taskId: string): Promise<ResourceRefresh[]> {
-      let context: ReturnType<typeof activityContext.current> | undefined;
-      try { context = activityContext.current(); } catch { /* direct tests */ }
-      const pulse = setInterval(() => {
-        try { context?.heartbeat({ taskId, operation: 'refreshing-resources' }); }
-        catch { /* activity completion/cancellation */ }
-      }, 5_000);
-      try {
-        return (await leasedResources((resources) => resources.takeDeliveries(taskId, {
-          checkContinue: async () => { context?.cancellationSignal.throwIfAborted(); } }))) ?? [];
-      } catch (error) { throw providerUnavailable(error); } finally { clearInterval(pulse); }
+      return bringingDataIn(taskId, 'refreshing-resources', (work) => leasedResources((resources) => resources.takeDeliveries(taskId, work)));
     },
 
     /** Before Review, merge into the world's copies of writable resources
      * what was published since they forked; conflicts are reported. */
     async integratePublishedResources(taskId: string): Promise<ResourceRefresh[]> {
-      let context: ReturnType<typeof activityContext.current> | undefined;
-      try { context = activityContext.current(); } catch { /* direct tests */ }
-      const pulse = setInterval(() => {
-        try { context?.heartbeat({ taskId, operation: 'integrating-resources' }); }
-        catch { /* activity completion/cancellation */ }
-      }, 5_000);
-      try {
-        return (await leasedResources((resources) => resources.integratePublished(taskId, {
-          checkContinue: async () => { context?.cancellationSignal.throwIfAborted(); } }))) ?? [];
-      } catch (error) { throw providerUnavailable(error); } finally { clearInterval(pulse); }
+      return bringingDataIn(taskId, 'integrating-resources', (work) => leasedResources((resources) => resources.integratePublished(taskId, work)));
     },
 
     /** Snapshot staged path candidates while the producing world is still live.

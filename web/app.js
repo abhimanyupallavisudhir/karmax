@@ -16591,11 +16591,16 @@ function liveOnlyEvent(type) { return type === 'agent.output' || type === 'stagi
 
 // How far the save in flight has got: its latest progress event, unless that
 // is old enough that the figures may no longer be true.
+// How far saving data (or bringing it into the world: phase 'restore') has
+// got: bytes, else files, of the total. Figures a minute old are not shown.
 function stagingProgress() {
   const event = (S.taskEvents || []).findLast((e) => e.type === 'staging.progress');
   const p = event?.payload;
-  if (!p || !(Number(p.totalBytes) > 0) || Date.now() - Number(event.ts) > 60_000) return undefined;
-  return { text: `Saving ${p.path} · ${formatBytes(p.bytes)} of ${formatBytes(p.totalBytes)}`,
+  if (!p || Date.now() - Number(event.ts) > 60_000) return undefined;
+  const amount = Number(p.totalBytes) > 0 ? `${formatBytes(p.bytes)} of ${formatBytes(p.totalBytes)}`
+    : Number(p.totalFiles) > 0 ? `${Number(p.files).toLocaleString('en')} of ${Number(p.totalFiles).toLocaleString('en')} files` : '';
+  if (!amount) return undefined;
+  return { text: `${p.phase === 'restore' ? 'Bringing in' : 'Saving'} ${p.path} · ${amount}`,
     title: p.count > 1 ? `Resource ${p.index + 1} of ${p.count}` : '' };
 }
 
@@ -20757,10 +20762,10 @@ function taskActions(v) {
   const simple = acts.filter((a) => !a.args || a.args.length === 0);
   // Sub-tasks' files arriving before the agent's next turn: a message sent now waits for them.
   const refreshing = v.state?.refreshingResources && v.status === 'active'
-    ? `<button class="btn primary action-pending" disabled aria-busy="true" title="Sub-tasks’ files arrive before the agent’s next turn. Messages sent now are read then.">Bringing in sub-tasks’ data…</button>`
+    ? `<button class="btn primary action-pending" disabled aria-busy="true" title="Sub-tasks’ files arrive before the agent’s next turn. Messages sent now are read then.">${esc(stagingProgress()?.text || 'Bringing in sub-tasks’ data…')}</button>`
     // Before Review: data other tasks published meanwhile is merged in.
     : v.state?.integratingResources && v.status === 'active'
-      ? `<button class="btn primary action-pending" disabled aria-busy="true" title="Data other tasks published since this one started is merged in, so Review shows what would be published.">Bringing in newer data…</button>`
+      ? `<button class="btn primary action-pending" disabled aria-busy="true" title="Data other tasks published since this one started is merged in, so Review shows what would be published.">${esc(stagingProgress()?.text || 'Bringing in newer data…')}</button>`
     // A sub-task starts from this task's data, saved first: gigabytes take minutes.
     : v.state?.preparingSubTask && v.status === 'active'
       ? `<button class="btn primary action-pending" disabled aria-busy="true" title="A sub-task starts from this task’s data, so it is saved first.">${esc(stagingProgress()?.text || 'Saving data for a sub-task…')}</button>` : '';

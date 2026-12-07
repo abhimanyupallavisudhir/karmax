@@ -126,3 +126,9 @@ the conversation on every publication, and in 2.8 s after the fix. The committed
 fixture `tests/fixtures/history-long-v1_30-prechange.json.gz` (3,961 events)
 went from 11.6 s to 2.1 s; `tests/replay-time.test.ts` bounds it. Read in the
 wiki's `ops/performance-history`, "Replay time".
+
+## Data sync (resource-sync-*)
+
+`resource-sync-400k-2026-12-07.json`: `scripts/bench-resource-sync.ts` on 400k files, master `e703c76b` against
+fast sync (task #1293): "Bringing in sub-tasks' data" 263.5 → 67.6 s, "Bringing in newer data" for an untouched copy
+286.1 → 1.5 s. Wiki `features/resource-storage` § Fast sync, `reviews/2026-12-07-data-sync`.

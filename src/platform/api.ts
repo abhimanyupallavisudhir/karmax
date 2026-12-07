@@ -11822,14 +11822,14 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
    * with import_task_branch). Its Confirm then delivers only what changed
    * since. Not while the sub-task works: its copy must hold still to be saved.
    */
-  async deliverSubTaskData(token: string, taskId: string): Promise<{ taken: import('../world/resources.js').ResourceRefresh[] }> {
+  async deliverSubTaskData(token: string, taskId: string, options: { verify?: boolean } = {}): Promise<{ taken: import('../world/resources.js').ResourceRefresh[] }> {
     const task = (await this.deps.store.getTask(taskId));
     if (!task) throw new NotFoundError(`no task ${taskId}`);
     (await this.require(token, 'edit_task', { projectId: task.projectId, taskId }));
     if (!task.parentTaskId) throw new ValidationError('only a sub-task delivers data to a parent');
     if (task.lastView?.status === 'active') throw new ValidationError('the sub-task is working; ask again when it pauses or reaches Review');
     if (!this.deps.resources) throw new ValidationError('this installation has no project data');
-    try { return { taken: await this.deps.resources.deliverNow(taskId) }; }
+    try { return { taken: await this.deps.resources.deliverNow(taskId, options.verify ? { verify: true } : {}) }; }
     catch (error) { throw new ValidationError(error instanceof Error ? error.message : String(error)); }
   }
 

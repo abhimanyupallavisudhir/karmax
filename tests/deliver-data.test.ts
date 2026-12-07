@@ -19,7 +19,10 @@ it('POST /api/tasks/:id/deliver-data brings an idle sub-task\'s data to its pare
     const deliverNow = vi.fn(async () => [{ attachmentId: 'r', name: 'data', path: 'data', revisionId: 'v', added: 2, modified: 0, deleted: 0 }]);
     const api = new KarmaxApi({ store, client: {} as any, taskQueue: 'test', tokens, resources: { deliverNow } as any });
     expect(await api.deliverSubTaskData(token, child.id)).toEqual({ taken: [expect.objectContaining({ added: 2 })] });
-    expect(deliverNow).toHaveBeenCalledWith(child.id);
+    expect(deliverNow).toHaveBeenCalledWith(child.id, {});
+    // The escape hatch: compare contents, trust no manifest (wiki features/resource-storage § Fast sync).
+    await api.deliverSubTaskData(token, child.id, { verify: true });
+    expect(deliverNow).toHaveBeenLastCalledWith(child.id, { verify: true });
     await expect(api.deliverSubTaskData(token, parent.id)).rejects.toThrow(/only a sub-task/);
     await view(child.id, 'active');
     await expect(api.deliverSubTaskData(token, child.id)).rejects.toThrow(/working/);

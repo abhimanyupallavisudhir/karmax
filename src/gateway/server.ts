@@ -7364,7 +7364,9 @@ export class Gateway {
       }
       const deliverData = p.match(/^\/api\/tasks\/([^/]+)\/deliver-data$/);
       if (deliverData && method === 'POST') {
-        try { return this.json(res, 200, await api.deliverSubTaskData(token, deliverData[1]!)); }
+        // `verify`: compare the parent's copy by content, not by its manifest (wiki features/resource-storage § Fast sync).
+        const b = (await this.body(req).catch(() => ({}))) as { verify?: unknown };
+        try { return this.json(res, 200, await api.deliverSubTaskData(token, deliverData[1]!, { verify: b?.verify === true })); }
         catch (e) {
           const status = (e as { status?: number })?.status;
           return this.json(res, status === 403 || status === 404 ? status : 400, { error: e instanceof Error ? e.message : String(e) });

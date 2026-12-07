@@ -32,7 +32,7 @@ import { VaultItems, itemHandle, type VaultFieldName } from '../autonomy/vault-i
 import { handleRef, recordSecretRefs } from '../autonomy/task-secrets.js';
 import { ensureWorldExcluded } from './secret-exclude.js';
 import { dataFilledDisk, ComputerUnfit } from '../domain/computer-limits.js';
-import { checkWorldDisk, describeDisk, diskWasFull } from './disk.js';
+import { checkWorldDisk, describeDisk, diskWasFull, isDiskFullMessage } from './disk.js';
 import { onDemandResource } from './data-disk.js';
 import { expandPath } from '../util/expand.js';
 import { managedRepoPath } from './worktree.js';
@@ -41,11 +41,12 @@ import { CHUNK_BYTES, chunkObjectKey, openCompressed, openDeterministic, openRan
   organizationKey, organizationKeyHandle, sha256 } from './chunk-store.js';
 import { REPOSITORY_ROUTE, RepositoryTokens, ResourceRepositoryServer, parseRepositoryName } from './resource-repository.js';
 import { RESTIC_ENGINE, ROOT_PART, ResticResources, isParted, isPartsCapture, partsTotals, resticRef, storedRef, type Parts, type PartsCapture,
-  type ChangeSet, type Repository, type ResticCapture, type ResticPlace } from './restic-engine.js';
+  type ChangeSet, type Repository, type ResticCapture, type ResticPlace, type ResticProgress } from './restic-engine.js';
 import { pullRequestOf } from '../domain/pull-requests.js';
 import { ResourceConflictError } from './resource-conflict.js';
 import { checkpointStale } from './checkpoint-staleness.js';
-import { parseStamp, stampCopy, stampKey } from './resource-stamp.js';
+import { changedSince, compareManifestsScript, manifestPath, onlyPutBack, parseStamp, stampCopy, stampKey, type CopyChanges } from './resource-stamp.js';
+import { clearUndo, insideCopy, readUndo, writeUndo, type MergeUndo } from './resource-merge-undo.js';
 import type { SetupTime } from './setup-clock.js';
 import { applyMerged, clearMerge, conflictKind, mergeFiles, type FileMerge } from './resource-file-merge.js';
 import { policyFor, readPolicies, type PolicyRule } from './resource-policy.js';
@@ -172,6 +173,35 @@ export interface ResourceWork { checkContinue?: () => Promise<void>; onProgress?
 export interface StagingProgress { path: string; index: number; count: number; files: number; totalFiles: number; bytes: number; totalBytes: number }
 /** How far a save of one resource has got. */
 export type ResourceSaveProgress = Omit<StagingProgress, 'index' | 'count'>;
+/** How far bringing data into a world has got: saving its copy, or restoring what comes in. */
+export interface SyncProgress extends ResourceSaveProgress { phase: 'save' | 'restore' }
+/** Bringing sub-tasks' or newer published data into a world. `verify`
+ * compares contents, never trusting a copy's manifest (wiki
+ * features/resource-storage § Fast sync): the escape hatch. */
+export interface SyncWork { checkContinue?: () => Promise<void>; onProgress?: (progress: SyncProgress) => void; verify?: boolean }
+
+/** Whether merges may trust a copy's manifest (KARMAX_RESOURCE_FAST_SYNC=0 turns it off). */
+export function fastSync(): boolean { return process.env.KARMAX_RESOURCE_FAST_SYNC !== '0'; }
+/** Room left free on a world's disk after bringing data in. */
+const SYNC_HEADROOM_BYTES = 1024 ** 3;
+const NO_CHANGES_SET = (): ChangeSet => ({ files: new Map(), removedDirectories: [], addedDirectories: [] });
+
+/** Too little disk for the data coming in: nothing was brought in, and
+ * retrying cannot help until there is more room. */
+export class SyncNoRoomError extends Error {
+  constructor(label: string, neededBytes: number, freeBytes: number) {
+    super(`${label}: bringing in ${size(neededBytes)} needs more room than the ${size(freeBytes)} free on this computer's disk. Nothing was brought in; give the task a bigger disk, or free space.`);
+    this.name = 'SyncNoRoomError';
+  }
+}
+function size(bytes: number): string {
+  const gb = bytes / 1024 ** 3;
+  return gb >= 10 ? `${Math.round(gb)} GB` : gb >= 1 ? `${gb.toFixed(1)} GB` : `${Math.max(1, Math.round(bytes / 1024 ** 2))} MB`;
+}
+/** Whether a failure bringing data in would only recur on retry: no room on the disk. */
+export function syncCannotRetry(error: unknown): boolean {
+  return error instanceof SyncNoRoomError || isDiskFullMessage(error instanceof Error ? error.message : String(error));
+}
 
 export interface StagedResourceCandidates {
   staged: string[];
@@ -710,8 +740,9 @@ export class ProjectResourceService {
     for (const entry of restores) {
       if (entry.attachment.access !== 'write' || entry.target === '.') continue;
       options.signal?.throwIfAborted();
-      await this.keepStamp(taskId, entry.lease.id, entry.revisionId,
-        await stampCopy(world, path.posix.join(world.handle.root, entry.target), fileShaped(entry.attachment)));
+      const file = fileShaped(entry.attachment);
+      await this.keepStamp(taskId, entry.lease.id, entry.revisionId, await stampCopy(world, path.posix.join(world.handle.root, entry.target),
+        file, file ? undefined : manifestPath(world.handle.root, entry.lease.id)));
     }
     world.handle = { ...world.handle, generation, meta: { ...world.handle.meta,
       ...(ephemeralPaths.size ? { ephemeralPaths: [...ephemeralPaths] } : {}),
@@ -1960,7 +1991,10 @@ export class ProjectResourceService {
   async settleReview(taskId: string, work: ResourceWork = {}): Promise<void> {
     // A parent publishes what its sub-tasks handed it too: anything still
     // waiting for its world goes in first, and a conflict stops publication.
-    const conflicted = (await this.takeDeliveries(taskId, work)).filter((delivery) => delivery.conflicts);
+    const conflicted = (await this.takeDeliveries(taskId, { ...(work.checkContinue ? { checkContinue: work.checkContinue } : {}),
+      ...(work.keepOwn ? { keepOwn: true } : {}),
+      ...(work.onProgress ? { onProgress: ({ phase: _phase, ...done }) => work.onProgress!({ ...done, index: 0, count: 1 }) } : {}) }))
+      .filter((delivery) => delivery.conflicts);
     if (conflicted.length) throw ResourceConflictError.combine(conflicted.map((delivery) =>
       new ResourceConflictError(delivery.path, delivery.conflicts!, 'a sub-task', delivery.guide)));
     const selection = await this.store.resourceReview(taskId, { freeze: true });
@@ -2018,7 +2052,7 @@ export class ProjectResourceService {
    * delivery then builds on this one — and taken into the parent's world now.
    * Returns what the parent's world took in, conflicts included.
    */
-  async deliverNow(taskId: string, work: { checkContinue?: () => Promise<void> } = {}): Promise<ResourceRefresh[]> {
+  async deliverNow(taskId: string, work: { checkContinue?: () => Promise<void>; verify?: boolean } = {}): Promise<ResourceRefresh[]> {
     const parent = await this.parentWorld(taskId);
     if (!parent) throw new Error('this task has no parent world to bring its data into');
     const world = await this.store.currentWorld(taskId) as WorldHandle | undefined;
@@ -2028,7 +2062,8 @@ export class ProjectResourceService {
       const resource = await this.store.getResourceAttachment(lease.attachmentId);
       if (!resource || resource.access !== 'write' || resource.isolation !== 'fork' || resource.target.kind !== 'path') continue;
       await work.checkContinue?.();
-      const inspection = await this.inspect(taskId, resource.id, work);
+      // `verify` reads the sub-task's copy too, whatever its stamp says.
+      const inspection = await this.inspect(taskId, resource.id, { ...work, ...(work.verify ? { save: true } : {}) });
       const { summary } = inspection;
       if (!noChanges(summary)) await this.deliver(taskId, resource, inspection, parent.taskId);
       else await this.discardCapture(inspection.repository, inspection.capture);
@@ -2084,7 +2119,7 @@ export class ProjectResourceService {
   /** Bring what sub-tasks handed this task into its world: their changes to
    * the writable resources it forked, merged file by file with its own, and
    * the output they proposed. One that conflicts stays waiting, reported. */
-  async takeDeliveries(taskId: string, work: { checkContinue?: () => Promise<void>; keepOwn?: boolean } = {}): Promise<ResourceRefresh[]> {
+  async takeDeliveries(taskId: string, work: SyncWork & { keepOwn?: boolean } = {}): Promise<ResourceRefresh[]> {
     const entries = await this.store.kvEntries(`resource-delivery:${taskId}:`);
     const handle = (await this.store.currentWorld(taskId)) as WorldHandle | undefined;
     if (!entries.length || !handle) return [];
@@ -2122,7 +2157,9 @@ export class ProjectResourceService {
           Object.assign(report, { path: attachment.target.kind === 'path' ? locationLabel(attachment.target) : attachment.name, revisionId: delivery.revisionId });
           const baseline = await this.worldBase(handle, lease, attachment.id);
           const delivered = delivery.revisionId ? await this.store.getResourceRevision(delivery.revisionId) : undefined;
-          if (await this.partedWorld(handle, attachment, baseline, delivered)) {
+          const parted = await this.partedWorld(handle, attachment, baseline, delivered);
+          if (!parted) await this.recoverMerge(world, handle, lease, attachment);
+          if (parted) {
             const key = `deliver:${lease.id}:${delivery.revisionId}`;
             const work2 = work.checkContinue ? { checkContinue: work.checkContinue } : {};
             const mine = await this.saveWorldParts(world, handle, lease, attachment, baseline, { key, quota: false, ...work2 });
@@ -2139,15 +2176,23 @@ export class ProjectResourceService {
             continue;
           }
           const repository = await this.restic.current(attachment);
-          const restoredFrom = lease.revisionId ? await this.store.getResourceRevision(lease.revisionId) : undefined;
-          const parent = this.parentIn(repository, restoredFrom);
           const place = { world, path: target, file: fileShaped(attachment) };
-          // This world's copy as it is now; a park would save the same (counted, never refused).
-          const mine = await this.restic.backup(place, repository, { key: `deliver:${lease.id}:${delivery.revisionId}`, quota: false,
-            ...(parent ? { parent } : {}), ...(work.checkContinue ? { checkContinue: work.checkContinue } : {}) });
-          await this.mergePublished(place, repository, delivery.baseRevisionId, delivery.revisionId, mine.snapshot,
-            { key: `deliver:${lease.id}:${delivery.revisionId}:merge`, quota: false, applied: report, source: 'a sub-task', keepOwn: work.keepOwn,
-              ...(work.checkContinue ? { checkContinue: work.checkContinue } : {}) });
+          const label = attachment.target.kind === 'path' ? locationLabel(attachment.target) : attachment.name;
+          const progress = work.onProgress && ((phase: SyncProgress['phase']) => (done: ResticProgress) => work.onProgress!({ path: label, phase, ...done }));
+          const going = work.checkContinue ? { checkContinue: work.checkContinue } : {};
+          const quick = await this.mergeQuickly({ lease, attachment, place, repository, baseId: delivery.baseRevisionId, incomingId: delivery.revisionId,
+            applied: report, key: `deliver:${lease.id}:${delivery.revisionId}:quick`, verify: work.verify, ...going,
+            ...(progress ? { onProgress: progress('restore') } : {}) });
+          if (!quick) {
+            const restoredFrom = lease.revisionId ? await this.store.getResourceRevision(lease.revisionId) : undefined;
+            const parent = this.parentIn(repository, restoredFrom);
+            // This world's copy as it is now; a park would save the same (counted, never refused).
+            const mine = await this.restic.backup(place, repository, { key: `deliver:${lease.id}:${delivery.revisionId}`, quota: false,
+              ...(parent ? { parent } : {}), ...going, ...(progress ? { onProgress: progress('save') } : {}) });
+            await this.mergePublished(place, repository, delivery.baseRevisionId, delivery.revisionId, mine.snapshot,
+              { key: `deliver:${lease.id}:${delivery.revisionId}:merge`, quota: false, applied: report, source: 'a sub-task', keepOwn: work.keepOwn,
+                ...going, ...(progress ? { onRestore: progress('restore'), onProgress: progress('save') } : {}) });
+          }
           taken.push(report as ResourceRefresh);
         }
         await this.store.kvDelete(entry.key);
@@ -2202,6 +2247,7 @@ export class ProjectResourceService {
     let changes: Changes | undefined;
     const baseline = await this.worldBase(handle, lease, attachmentId);
     const parted = await this.partedWorld(handle, attachment, baseline, started);
+    if (!parted) await this.recoverMerge(world, handle, lease, attachment);
     const unchanged = async (from: Repository): Promise<Inspection> => {
       const summary: ResourceChangeSummary = { attachmentId: attachment.id, baseRevisionId: forkedId,
         ...NO_CHANGES, ...(forkedId !== forkPointId ? { promoted: true } : {}) };
@@ -2373,7 +2419,9 @@ export class ProjectResourceService {
       JSON.stringify({ leaseId: lease.id, revisionId }));
     // Untouched since it was that version: nothing to save (resource-stamp.ts).
     // Taken before any save, so a write during the save never hides in it.
-    const stamp = await this.stampOf(world, handle, attachment, parted);
+    // What a merge that never finished wrote is not the copy's (resource-merge-undo.ts).
+    if (!parted) await this.recoverMerge(world, handle, lease, attachment);
+    const stamp = await this.stampOf(world, handle, attachment, parted, manifestPath(handle.root, lease.id));
     if (baseline && await this.stampShows(lease.taskId, lease.id, baseline.id, stamp)) {
       await recorded(baseline.id);
       return baseline.id;
@@ -2406,8 +2454,10 @@ export class ProjectResourceService {
 
   /** A copy's stamp now (resource-stamp.ts). One saved in parts is also
    * which parts it holds: a part it lacks is one it dropped, or deleted. */
-  private async stampOf(world: World, handle: WorldHandle, attachment: ResourceAttachment, parted: boolean): Promise<string | undefined> {
-    const digest = await stampCopy(world, resourceAbsolutePath(handle, attachment), !parted && fileShaped(attachment));
+  private async stampOf(world: World, handle: WorldHandle, attachment: ResourceAttachment, parted: boolean, manifest?: string): Promise<string | undefined> {
+    const file = !parted && fileShaped(attachment);
+    // A manifest only of a folder kept whole: a copy in parts is merged part by part.
+    const digest = await stampCopy(world, resourceAbsolutePath(handle, attachment), file, file || parted ? undefined : manifest);
     if (!digest || !parted) return digest;
     const held = await readFetched(world, attachment.id);
     return crypto.createHash('sha256').update(JSON.stringify([digest, held ? [...held].sort() : null])).digest('hex');
@@ -2788,6 +2838,132 @@ export class ProjectResourceService {
     }
   }
 
+  /**
+   * Run `merge`, which writes into a folder copy, so that if it fails partway
+   * the copy is as it was (src/world/resource-merge-undo.ts): its undo is
+   * recorded in the world first, played on any failure (a cancel included),
+   * and left for {@link recoverMerge} if even that cannot run.
+   */
+  private async undoably<T>(place: ResticPlace, repository: Repository,
+    undo: Omit<MergeUndo, 'path' | 'repository'> & { lease?: ResourceLease }, merge: () => Promise<T>): Promise<T> {
+    const attachmentId = repository.attachment.id;
+    const { lease, ...record } = undo;
+    await writeUndo(place.world, attachmentId, { ...record, path: place.path, repository: repository.name });
+    let result: T;
+    try { result = await merge(); }
+    catch (error) {
+      await this.playUndo(place, repository, lease).catch(() => undefined); // else left for recoverMerge
+      throw error;
+    }
+    await clearUndo(place.world, attachmentId);
+    return result;
+  }
+
+  /** Undo a merge into this world's copy that never finished (its worker
+   * died), before anything reads or saves the copy. True when one was undone. */
+  private async recoverMerge(world: World, handle: WorldHandle, lease: ResourceLease, attachment: ResourceAttachment): Promise<boolean> {
+    if (attachment.target.kind !== 'path' || fileShaped(attachment)) return false;
+    const place = { world, path: resourceAbsolutePath(handle, attachment), file: false };
+    return this.playUndo(place, await this.restic.current(attachment), lease);
+  }
+
+  /** Put a copy back as its undo record says: what the merge added goes
+   * first (room), then the copy's own version of every other path it wrote
+   * comes back. Then, if the copy is exactly the version its stamp was kept
+   * with, the stamp is taken again so it still counts as untouched. */
+  private async playUndo(place: ResticPlace, repository: Repository, lease: ResourceLease | undefined): Promise<boolean> {
+    const attachmentId = repository.attachment.id;
+    const undo = await readUndo(place.world, attachmentId);
+    if (!undo) return false;
+    // A record for another place or repository (the resource moved) cannot be played.
+    if (undo.path !== place.path || undo.repository !== repository.name
+      || ![...undo.restore, ...undo.remove, ...undo.addedDirectories].every(insideCopy)) {
+      await clearUndo(place.world, attachmentId);
+      return false;
+    }
+    const key = `undo:${attachmentId}:${undo.snapshot.slice(0, 12)}`;
+    if (undo.remove.length || undo.addedDirectories.length)
+      await this.restic.applyPaths(place, repository, undo.snapshot, { paths: [], deletions: undo.remove, removedDirectories: undo.addedDirectories }, { key });
+    if (undo.restore.length) await this.restic.restoreFiles(place.world, repository, undo.snapshot, undo.restore, place.path, { key });
+    await clearUndo(place.world, attachmentId);
+    if (lease) await this.restampAfterUndo(place, lease, new Set(undo.restore));
+    return true;
+  }
+
+  /** After an undo, keep the copy's stamp (with a new manifest) if the copy
+   * is its version again: it differs from its manifest only by the files put
+   * back, each as it was but for its status-change time ({@link onlyPutBack}). */
+  private async restampAfterUndo(place: ResticPlace, lease: ResourceLease, putBack: Set<string>): Promise<void> {
+    const kept = parseStamp(await this.store.kvGet(stampKey(lease.taskId, lease.id)));
+    if (!kept) return;
+    const world = place.world;
+    const manifest = manifestPath(world.handle.root, lease.id);
+    const next = `${manifest}.next`; const out = `${manifest}.diff`;
+    try {
+      const digest = await stampCopy(world, place.path, false, next);
+      if (!digest) return;
+      const compared = await world.exec('bash', ['-c', compareManifestsScript(manifest, next, kept.digest, out)], { cwd: world.handle.root });
+      if (compared.code !== 0) return;
+      if (!onlyPutBack((await world.readFileBuffer(path.posix.relative(world.handle.root, out))).toString('utf8'), putBack)) return;
+      const moved = await world.exec('mv', ['-f', '--', next, manifest], { cwd: world.handle.root });
+      if (moved.code === 0) await this.keepStamp(lease.taskId, lease.id, kept.revisionId, digest);
+    } catch { /* not re-stamped: the copy's next save reads it */ } finally {
+      await world.exec('rm', ['-f', '--', next, out], { cwd: world.handle.root }).catch(() => undefined);
+    }
+  }
+
+  /**
+   * Bring the changes from `baseId` to `incomingId` into a folder copy in time
+   * proportional to them (wiki features/resource-storage § Fast sync): what
+   * the copy changed since the version its stamp was kept with is read from
+   * its manifest (one walk, no save), what that version changed since
+   * `baseId` from the repository, and only the incoming files are restored.
+   * Taken only when nothing the copy changed is also incoming; otherwise, or
+   * when the manifest cannot vouch for the copy, or with `verify`, it touches
+   * nothing and answers false, and the caller saves the copy and compares
+   * contents ({@link mergePublished}). Nothing is saved: the copy's next save
+   * (a park, Review) finds what came in.
+   */
+  private async mergeQuickly(args: { lease: ResourceLease; attachment: ResourceAttachment; place: ResticPlace; repository: Repository;
+    baseId: string | undefined; incomingId: string | undefined; applied: ChangeCount; key: string; verify?: boolean;
+    checkContinue?: () => Promise<void>; onProgress?: (progress: ResticProgress) => void }): Promise<boolean> {
+    const { lease, place, repository } = args;
+    if (args.verify || !fastSync() || place.file || !args.baseId || !args.incomingId) return false;
+    const kept = parseStamp(await this.store.kvGet(stampKey(lease.taskId, lease.id)));
+    if (!kept) return false;
+    const [at, base, incoming] = await Promise.all([kept.revisionId, args.baseId, args.incomingId]
+      .map(async (id) => this.parentIn(repository, await this.store.getResourceRevision(id))));
+    // restic compares snapshots of one repository only.
+    if (!at || !base || !incoming) return false;
+    const since = await changedSince(place.world, place.path, manifestPath(place.world.handle.root, lease.id), kept.digest);
+    if (!since) return false;
+    const [theirs, before] = await Promise.all([this.restic.changeSet(repository, base, incoming),
+      at === base ? NO_CHANGES_SET() : this.restic.changeSet(repository, base, at)]);
+    const ours = unionChanges(before, since);
+    const policies = await readPolicies(place.world, place);
+    for (const file of theirs.files.keys()) if (policyFor(policies, file) === 'skip') theirs.files.delete(file);
+    // A file both changed: its contents decide (the same change, a line merge, or the agent).
+    for (const file of theirs.files.keys()) if (ours.files.has(file)) return false;
+    const paths: string[] = []; const deletions: string[] = [];
+    for (const [file, change] of theirs.files) {
+      (change === '-' ? deletions : paths).push(file);
+      args.applied[change === '+' ? 'added' : change === 'M' ? 'modified' : 'deleted']++;
+    }
+    if (paths.length || deletions.length) {
+      await args.checkContinue?.();
+      if (paths.length) await ensureRoom(place, theirs.bytes ?? 0);
+      // Not one of these is the copy's own change: its version of each is the base's.
+      await this.undoably(place, repository, { lease, snapshot: base,
+        restore: [...theirs.files].filter(([, change]) => change !== '+').map(([file]) => file),
+        remove: [...theirs.files].filter(([, change]) => change === '+').map(([file]) => file), addedDirectories: theirs.addedDirectories },
+      () => this.restic.applyPaths(place, repository, incoming, { paths, deletions, removedDirectories: theirs.removedDirectories,
+        addedDirectories: theirs.addedDirectories, own: ours }, { key: args.key,
+        ...(args.checkContinue ? { checkContinue: args.checkContinue } : {}), ...(args.onProgress ? { onProgress: args.onProgress } : {}) }));
+    }
+    await clearMerge(place.world, repository.attachment.id, args.incomingId);
+    return true;
+  }
+
   /** Bring into the world's copy (whose snapshot is `mine`) what changed
    * between versions `baseId` and `currentId` (a newer published version, or
    * a sub-task's output), file by file. A file both sides changed
@@ -2799,7 +2975,8 @@ export class ProjectResourceService {
       /** Keep this copy's version of a file both changed differently; such files are added to `kept`. */
       keepOwn?: boolean; kept?: Set<string>;
       /** Files merged line by line are added to it. */ merged?: Set<string>;
-      /** Merge nothing into a copy without changes of its own: answer `none`. */ ownChangesOnly?: boolean }): Promise<ResticCapture | 'none' | undefined> {
+      /** Merge nothing into a copy without changes of its own: answer `none`. */ ownChangesOnly?: boolean;
+      /** How far restoring what comes in has got (`onProgress` is the saves'). */ onRestore?: (progress: ResticProgress) => void }): Promise<ResticCapture | 'none' | undefined> {
     const label = path.posix.basename(place.path);
     const [base, current] = await Promise.all([baseId ? this.store.getResourceRevision(baseId) : undefined,
       currentId ? this.store.getResourceRevision(currentId) : undefined]);
@@ -2851,19 +3028,30 @@ export class ProjectResourceService {
     await options.checkContinue?.();
     // What this copy changed, less what the incoming version settles.
     const own = takeTheirs.size ? { ...ours, files: new Map([...ours.files].filter(([file]) => !takeTheirs.has(file))) } : ours;
-    if (place.file && (paths.length || deletions.length)) await restic.restore(place, repository, currentSnapshot, options);
-    else if (paths.length || deletions.length) await restic.applyPaths(place, repository, currentSnapshot,
-      { paths, deletions, removedDirectories: theirs.removedDirectories, addedDirectories: theirs.addedDirectories, own }, options);
-    if (fileMerge) {
-      await applyMerged(place, fileMerge);
-      for (const file of fileMerge.merged.keys()) options.merged?.add(file);
-    }
-    const merged = await restic.backup(place, repository, { ...options, key: `${options.key}:save`, parent: mine });
-    // The merge is right only if it differs from the published version
-    // exactly where this world's own changes are.
-    const stray = [...(await restic.changeSet(repository, currentSnapshot, merged.snapshot)).files.keys()]
-      .filter((file) => !ours.files.has(file) && !skipped(file));
-    if (stray.length) throw new Error(`${label} changed while newer published changes were merged into it (${stray.slice(0, 3).join(', ')}); try again`);
+    if (paths.length) await ensureRoom(place, theirs.bytes ?? 0);
+    const restoring = { ...options, onProgress: options.onRestore };
+    // The copy as it was is `mine`: what the merge writes comes back from it, or goes.
+    const written = [...paths, ...deletions, ...fileMerge?.merged.keys() ?? []];
+    const held = (file: string) => (ours.files.has(file) ? ours.files.get(file) !== '-' : theirs.files.get(file) !== '+');
+    const undo = place.file ? undefined : { snapshot: mine, restore: written.filter(held), remove: written.filter((file) => !held(file)),
+      addedDirectories: theirs.addedDirectories };
+    const merging = async () => {
+      if (place.file && (paths.length || deletions.length)) await restic.restore(place, repository, currentSnapshot, restoring);
+      else if (paths.length || deletions.length) await restic.applyPaths(place, repository, currentSnapshot,
+        { paths, deletions, removedDirectories: theirs.removedDirectories, addedDirectories: theirs.addedDirectories, own }, restoring);
+      if (fileMerge) {
+        await applyMerged(place, fileMerge);
+        for (const file of fileMerge.merged.keys()) options.merged?.add(file);
+      }
+      const saved = await restic.backup(place, repository, { ...options, key: `${options.key}:save`, parent: mine });
+      // The merge is right only if it differs from the published version
+      // exactly where this world's own changes are.
+      const stray = [...(await restic.changeSet(repository, currentSnapshot, saved.snapshot)).files.keys()]
+        .filter((file) => !ours.files.has(file) && !skipped(file));
+      if (stray.length) throw new Error(`${label} changed while newer published changes were merged into it (${stray.slice(0, 3).join(', ')}); try again`);
+      return saved;
+    };
+    const merged = undo ? await this.undoably(place, repository, undo, merging) : await merging();
     await clearMerge(place.world, repository.attachment.id, currentId ?? '');
     return merged;
   }
@@ -2924,8 +3112,12 @@ export class ProjectResourceService {
    * Review shows the copy as it would be published, its changes are measured
    * from the newest version, and conflicts reach the agent while it works. A
    * copy that conflicts is reported, untouched. A sub-task's copy of its
-   * parent's resource is left alone: its parent publishes it. */
-  async integratePublished(taskId: string, work: { checkContinue?: () => Promise<void> } = {}): Promise<ResourceRefresh[]> {
+   * parent's resource is left alone: its parent publishes it. So is a copy
+   * without changes of its own: it publishes nothing, so nothing newer need
+   * come in, and its next world starts from the newest version (pramana #227
+   * spent 25 minutes, and filled its disk, bringing 184 GB into a copy it
+   * never touched). Its stamp says so without reading it, unless `verify`. */
+  async integratePublished(taskId: string, work: SyncWork = {}): Promise<ResourceRefresh[]> {
     const handle = (await this.store.currentWorld(taskId)) as WorldHandle | undefined;
     if (!handle) return [];
     const parent = await this.parentWorld(taskId);
@@ -2944,15 +3136,25 @@ export class ProjectResourceService {
       const report: ResourceRefresh = { attachmentId: attachment.id, name: attachment.name, path: locationLabel(attachment.target),
         revisionId: currentId, added: 0, modified: 0, deleted: 0 };
       const key = `integrate:${lease.id}:${currentId}`;
-      const merging = { key: `${key}:merge`, quota: false, applied: report, ...going };
+      const label = locationLabel(attachment.target);
+      const progress = work.onProgress && ((phase: SyncProgress['phase']) => (done: ResticProgress) => work.onProgress!({ path: label, phase, ...done }));
+      // Nothing of its own: nothing comes in (merged answers `none`).
+      const merging = { key: `${key}:merge`, quota: false, applied: report, ownChangesOnly: true, ...going,
+        ...(progress ? { onRestore: progress('restore'), onProgress: progress('save') } : {}) };
       const marked = { checkpoint: true, integrated: currentId };
       try {
         const baseline = await this.worldBase(handle, lease, attachment.id);
-        if (await this.partedWorld(handle, attachment, baseline)) {
+        const parted = await this.partedWorld(handle, attachment, baseline);
+        if (!parted) await this.recoverMerge(world, handle, lease, attachment);
+        // Still exactly the version it forked (or last took in): nothing to bring in.
+        if (!work.verify && fastSync() && base && baseline?.id === base
+          && await this.stampShows(lease.taskId, lease.id, base, await this.stampOf(world, handle, attachment, parted))) continue;
+        if (parted) {
           const mine = await this.saveWorldParts(world, handle, lease, attachment, baseline, { key, quota: false, ...going });
           const result = await this.mergeWorldParts({ world, path: target }, attachment, mine.repository, base, currentId,
             mine.capture, mine.fetched, merging);
-          const capture = result.merged && result.merged !== 'none' ? result.merged : mine.capture;
+          if (result.merged === 'none') continue;
+          const capture = result.merged ?? mine.capture;
           const revision = await this.store.saveResourceRevision({ attachmentId: attachment.id, parentRevisionId: lease.revisionId,
             ...this.restic.revisionFields(capture, mine.repository), metadata: marked, createdByTaskId: taskId });
           await this.recordWorld(world, handle, lease, attachment, { ...mine, capture, fetched: result.fetched }, revision.id);
@@ -2960,9 +3162,11 @@ export class ProjectResourceService {
           const repository = await this.restic.current(attachment);
           const place = { world, path: target, file: fileShaped(attachment) };
           const parentSnapshot = this.parentIn(repository, baseline);
-          const mine = await this.restic.backup(place, repository, { key, quota: false, ...(parentSnapshot ? { parent: parentSnapshot } : {}), ...going });
+          const mine = await this.restic.backup(place, repository, { key, quota: false, ...(parentSnapshot ? { parent: parentSnapshot } : {}), ...going,
+            ...(progress ? { onProgress: progress('save') } : {}) });
           const merged = await this.mergePublished(place, repository, base, currentId, mine.snapshot, merging);
-          const capture = merged && merged !== 'none' ? merged : mine;
+          if (merged === 'none') continue;
+          const capture = merged ?? mine;
           const revision = await this.store.saveResourceRevision({ attachmentId: attachment.id, parentRevisionId: lease.revisionId,
             ...this.restic.revisionFields(capture, repository), metadata: marked, createdByTaskId: taskId });
           await this.store.kvSet(`resource-checkpoint:${handle.id}:${attachment.id}`, JSON.stringify({ leaseId: lease.id, revisionId: revision.id }));
@@ -3348,4 +3552,21 @@ async function takeProgress(store: ProgressStore, key: Buffer | undefined, attac
 function carriedIntegration(revision: ResourceRevision | undefined, taskId: string): { integrated?: string } {
   const integrated = revision?.createdByTaskId === taskId ? revision.metadata?.integrated : undefined;
   return typeof integrated === 'string' ? { integrated } : {};
+}
+
+/** Changes on either side, as one: a file either changed is changed. */
+function unionChanges(a: ChangeSet, b: CopyChanges): ChangeSet {
+  const files = new Map(a.files);
+  for (const [file, change] of b.files) if (!files.has(file)) files.set(file, change);
+  return { files, removedDirectories: [...new Set([...a.removedDirectories, ...b.removedDirectories])],
+    addedDirectories: [...new Set([...a.addedDirectories, ...b.addedDirectories])] };
+}
+
+/** Refuse, before writing anything, data that would fill the world's disk:
+ * a full disk also stops it from being saved or parked (pramana #227). */
+async function ensureRoom(place: ResticPlace, bytes: number): Promise<void> {
+  if (!(bytes > 0)) return;
+  const free = await place.world.exec('df', ['-Pk', '--', place.file ? path.posix.dirname(place.path) : place.path], { cwd: place.world.handle.root })
+    .then((result) => Number(result.stdout.trim().split('\n').pop()?.split(/\s+/)[3]) * 1024).catch(() => NaN);
+  if (Number.isFinite(free) && bytes + SYNC_HEADROOM_BYTES > free) throw new SyncNoRoomError(path.posix.basename(place.path), bytes, free);
 }
