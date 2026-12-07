@@ -8,6 +8,7 @@ import { TASK_QUEUE } from '../src/temporal/config.js';
 import { MemoryWorldProvider } from '../src/world/memory.js';
 import { ProviderCapacityFull } from '../src/agent/limits.js';
 import { providerFeatures } from '../src/domain/computer-limits.js';
+import { Store } from '../src/store/db.js';
 
 /** A cloud provider for the test: a local scratch world, unless told it is full. */
 function provider(kind: string, state: { full?: string }) {
@@ -87,6 +88,52 @@ describe('provider "Any" in a running task (real Temporal, mock agent)', () => {
     // Both were full a moment ago, so price decides again: Hetzner, which has room now.
     expect((await h.store.currentWorld(taskId))?.kind).toBe('hetzner');
     expect((await routed()).at(-1)).toMatchObject({ provider: 'hetzner', reason: 'cheapest that fits' });
+    await handle.signal('cancel');
+    await handle.result();
+  }, 120_000);
+});
+
+describe('a max price below every computer that fits (real Temporal, mock agent; pramana #230)', () => {
+  let h: Harness;
+  const account = (kind: string) => ({ provider: kind, enabled: true, credentialConfigured: true, status: 'ready', managed: true,
+    limits: { cpu: 16, memoryMb: 65_536, diskGb: 2048 }, features: providerFeatures(kind), config: {} });
+  const connections = { list: async () => [account('hetzner'), account('aws')], managedConnections: async () => [],
+    available: async () => true, assertFits: async () => undefined };
+
+  beforeAll(async () => {
+    // Hosted, on a paid plan: tavya's computers are charged to a credit, so a ceiling has something to bound.
+    const store = await Store.create(':memory:', { hosted: true });
+    h = await bootHarness('mock', undefined, { providerConnections: connections, store } as any);
+    await h.store.setOrganizationPlan('org_personal', 'team');
+    h.worlds.register(provider('hetzner', {}));
+    h.worlds.register(provider('aws', {}));
+  }, 60_000);
+  afterAll(() => h?.stop());
+
+  it('stops for a person at once instead of waiting a day for a machine, and starts once the price is raised', async () => {
+    const project = await h.store.createProject('Too cheap', { worldProvider: 'any' }, 'org_personal');
+    const task = await h.store.createTask({ projectId: project.id, title: 'Too cheap', workflow: 'software-dev', workflowVersion: '1.30.0',
+      params: { prompt: 'x', computer: { maxPriceMicrosPerHour: 1000 } } as any });
+    const handle = await h.client.workflow.start('softwareDev', { taskQueue: TASK_QUEUE, workflowId: task.id,
+      args: [{ taskId: task.id, projectId: project.id, title: 'Too cheap', prompt: '@review routed', base: 'main', target: 'main',
+        project: { worldProvider: 'any', repos: [], defaultBase: 'main', defaultTarget: 'main', openGithubPr: false } }] });
+    await expect.poll(async () => (await view(handle)).status, { timeout: 30_000, interval: 200 }).toBe('blocked');
+    const stopped = await view(handle);
+    // Stopped like a computer that can't hold its data (computer-unfit): no "Waiting for a machine", Retry offered.
+    expect(stopped).toMatchObject({ stage: 'escalated',
+      error: expect.stringMatching(/This task's max price, \$0\.001\/h, is below every computer that can take it: the cheapest is Hetzner \(tavya's\) at \$[\d.]+\/h .*Run on Hetzner \(tavya's\) at \$[\d.]+\/h to start now\.$/) });
+    expect(stopped.waitingFor?.kind).not.toBe('retry');
+    expect(stopped.actions.find((action: any) => action.name === 'retry')?.enabled).toBe(true);
+    // Never "Waiting for a machine": only Resolve's own quick attempts, then a person.
+    const events = await h.store.eventsSince(task.id, 0);
+    expect(events.some((event) => event.type === 'view.updated' && event.payload.waitingFor === 'retry')).toBe(false);
+    expect(events.filter((event) => event.type === 'world.routed').length).toBeLessThanOrEqual(3);
+    // The fix (POST …/computer-price): the ceiling at the price it names, then Retry.
+    const price = Number(/Run on Hetzner \(tavya's\) at \$([\d.]+)\/h/.exec(stopped.error!)![1]) * 1e6;
+    await h.store.patchTaskParams(task.id, { computer: { maxPriceMicrosPerHour: Math.round(price) } });
+    await handle.signal('retry');
+    await expect.poll(async () => (await view(handle)).stage, { timeout: 30_000 }).toBe('review');
+    expect((await h.store.currentWorld(task.id))?.kind).toBe('hetzner');
     await handle.signal('cancel');
     await handle.result();
   }, 120_000);

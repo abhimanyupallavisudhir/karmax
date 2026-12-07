@@ -96,3 +96,33 @@ it('says when a task would use its own account, wait, or find no computer, and o
   expect(ui.errors).toEqual([]);
   await ui.close();
 });
+
+it('stops a task whose max price is below every computer that fits with one short line, the detail folded, and both ways out (pramana #230)', async () => {
+  const ui = await consolePage();
+  const said = "This task's max price, $0.332/h, is below every computer that can take it: the cheapest is Hetzner (tavya's) at $0.352/h "
+    + "for 8 CPU · 8 GB · 217 GB disk (the disk holds this project's data, 193 GB); 16 of its 20 CPUs in use. "
+    + "Run on Google Cloud (tavya's) at $0.536/h to start now, or allow $0.352/h to wait for Hetzner (tavya's).";
+  expect(await ui.run(`plainTaskError(${JSON.stringify(said)})`)).toMatchObject({
+    summary: 'Its max price ($0.332/h) is below every computer that can take it.', detail: said, generic: false });
+  expect(await ui.run(`setupFixes(${JSON.stringify(said)}, 'p1', 't1')`)).toEqual([
+    { label: 'Run on Google Cloud at $0.536/h', title: 'Let it cost up to $0.536 an hour of credits, and try now', action: { computerPrice: 536_000, taskId: 't1' } },
+    { label: 'Allow $0.352/h', title: 'Let it cost up to $0.352 an hour of credits: it waits for Hetzner to have room', action: { computerPrice: 352_000, taskId: 't1' } }]);
+  // Only the cheaper way when none with room is left; only the one way when the cheapest has room.
+  expect(await ui.run(`setupFixes("This task's max price, $0.33/h, is below every computer that can take it: the cheapest is Hetzner (tavya's) at $0.352/h; all 4 in use. Allow $0.352/h to wait for Hetzner (tavya's).", 'p1', 't1').map((fix) => fix.label)`))
+    .toEqual(['Allow $0.352/h']);
+  // A named provider's: said as what it costs.
+  expect((await ui.run<{ summary: string }>(`plainTaskError("This task's max price, $0.10/h, is below AWS (tavya's), the computer it names, at $0.19/h. Run on AWS (tavya's) at $0.19/h to start it, or change its Computer.")`)).summary)
+    .toBe('Its max price ($0.10/h) is below what AWS costs.');
+  // On the page: the short line, both buttons (the second quieter), the full text folded under Details; the second raises the price too.
+  await ui.run(`document.getElementById('main').innerHTML = taskErrorHtml(${JSON.stringify(said)}, 'p1', 't1'); installComputerPriceFix();`);
+  expect(await ui.page.locator('#main .msg-text').textContent()).toMatch(/^Its max price \(\$0\.332\/h\) is below every computer that can take it\.\s*Run on Google Cloud at \$0\.536\/h\s*Allow \$0\.352\/h$/);
+  expect(await ui.page.getByRole('button', { name: 'Allow $0.352/h' }).evaluate((el) => el.classList.contains('ghost'))).toBe(true);
+  expect(await ui.page.locator('#main .error-details pre').textContent()).toBe(said);
+  await ui.page.getByRole('button', { name: 'Allow $0.352/h' }).click();
+  await expect.poll(() => ui.calls.find((call) => call.path === '/api/tasks/t1/computer-price')?.body).toEqual({ maxPriceMicrosPerHour: 352_000 });
+  // The Parameters line of such a task: what it takes, the reason on hover.
+  expect(await ui.run(`computerQuoteView({ provider: 'any', funding: 'managed', reason: ${JSON.stringify(said)}, ceilingMicrosPerHour: 332000, minimumMicrosPerHour: 352000, next: [], rejected: [] })`))
+    .toEqual({ text: 'Max price too low · needs $0.352/h', state: 'unfit', tip: said });
+  expect(ui.errors).toEqual([]);
+  await ui.close();
+});

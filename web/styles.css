@@ -4983,6 +4983,7 @@ a.avatar-decision-link:focus-visible { outline: 2px solid var(--accent); outline
 .disk-meter { font: inherit; color: var(--ink-3); cursor: help; padding: 1px 8px; border: 1px solid var(--line); border-radius: 999px;
   background: linear-gradient(90deg, var(--surface-2) var(--used, 0%), transparent var(--used, 0%)); font-variant-numeric: tabular-nums; }
 .free-computer { font: inherit; cursor: pointer; }
+.save-failed { cursor: help; border-color: var(--warn, #c60); color: var(--warn, #c60); }
 /* Task header: where the computer is (provider · size); why, on hover. */
 .runs-on { color: var(--ink-3); cursor: help; padding: 1px 8px; border: 1px solid var(--line); border-radius: 999px; font-variant-numeric: tabular-nums; }
 .disk-meter.warn { color: var(--danger); border-color: var(--danger); background: linear-gradient(90deg, var(--danger-weak) var(--used, 0%), transparent var(--used, 0%)); }

@@ -176,6 +176,7 @@ import { checkWorldDisk, diskNotice, diskRatio, diskWasFull, DISK_REARM_RATIO, D
   outOfDiskMessage, worldUsage, type DiskCheck } from '../world/disk.js';
 import { ComputerUnfit, DISK_CANNOT_HOLD_DATA, computerLimits, diskGrowsAtStart, diskHolding, providerLabel, type ComputerLimits } from '../domain/computer-limits.js';
 import { diskGrowthLine, outgrownDiskGb, planDiskGrowth, type DiskGrowth } from '../domain/disk-growth.js';
+import { clearSaveFailure, growForSave, stopAfterFailedSave, type SaveFailureDeps } from '../world/save-failure.js';
 import { taskProvider } from '../world/task-provider.js';
 import { materializeFileAttachments } from '../agent/files.js';
 import os from 'node:os';
@@ -1011,6 +1012,9 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
     deps.bus?.emit({ ...ev, seq });
     return seq;
   }
+  /** What a failed save needs to stop its machine and grow a full disk (world/save-failure.ts). */
+  const saveDeps: SaveFailureDeps = { store, worlds, record,
+    release: async (leaseId, provider) => deps.runners?.release(leaseId, provider) };
 
   /** What a computer on this organization's provider account may be. */
   /** The organization's own account's limits, else (managed compute) the installation's. */
@@ -3243,13 +3247,14 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         } finally { stopCancellationHeartbeat(); }
       };
       if (!routed) {
-        // A named provider dearer than the task's price ceiling waits for a
-        // machine, as a full one does, until a person raises the ceiling
-        // (wiki features/compute-routing § Quote).
+        // A named provider dearer than the task's price ceiling never gets
+        // cheaper: the task stops for a person to raise the ceiling or change
+        // its Computer, rather than wait for a machine (wiki
+        // features/compute-routing § Quote; pramana #230).
         const above = remote && executionConfig?.maxPriceMicrosPerHour != null && deps.providerConnections?.list && deps.providerConnections.managedConnections
-          ? await new ComputeRouter(store, deps.providerConnections as RouterConnections).aboveCeiling(organizationId, kind, sizedFor(kind),
+          ? await new ComputeRouter(store, deps.providerConnections as RouterConnections).ceilingTooLow(organizationId, kind, sizedFor(kind),
             { ...(tavyaNeed ? { reachesTavya: tavyaNeed } : {}), ...(autoSized?.auto ? { auto: autoSized.auto.dimensions } : {}) }) : undefined;
-        if (above) { stopCancellationHeartbeat(); throw capacityFailure(above)!; }
+        if (above) { stopCancellationHeartbeat(); throw unfitFailure(above)!; }
         // A named provider: its own refusal queues the task for that account,
         // as admission's does (account-room.ts); a machine takes it off.
         try {
@@ -3283,7 +3288,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             ...(gaveWay ? { gaveWay: { provider: kind, reason: gaveWay } } : {}) }); })).value;
       } catch (error) {
         stopCancellationHeartbeat();
-        throw capacityFailure(error) ?? error;
+        throw unfitFailure(error) ?? capacityFailure(error) ?? error;
       }
       })));
       } catch (error) {
@@ -6253,14 +6258,31 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
               (await store.setWorldState(((await store.currentWorld(current.id)) ?? parked) as WorldHandle, 'parked'));
             }
           }
+          (await clearSaveFailure(store, current.id));
           (await record(current.id, 'world.suspended', { provider: current.kind, parkable: !!provider.parkable }));
         };
-        await (worlds.withOperation ? worlds.withOperation(handle.id, suspend) : suspend());
+        const operation = <T>(work: () => Promise<T>) => worlds.withOperation ? worlds.withOperation(handle.id, work) : work();
+        try { await operation(suspend); }
+        catch (error) {
+          // A save that found the disk full gets a bigger disk, once, and is
+          // tried again (world/save-failure.ts).
+          const failing = ((await store.currentWorld(handle.id)) ?? handle) as WorldHandle;
+          const organizationId = (await store.getProject(String(failing.meta?.projectId ?? '')))?.organizationId ?? 'org_personal';
+          if (!(await valid()) || !(await operation(() => growForSave(saveDeps, failing, error, organizationId)).catch(() => false))) throw error;
+          await operation(suspend);
+        }
       } catch (error) {
         // Cancellation itself remains reliable. Persistence, parking, or busy
-        // access failures leave the world intact and emit a diagnostic.
+        // access failures leave the world's files intact and emit a
+        // diagnostic, but never its machine running with nothing holding it:
+        // the save woke it, so it is stopped again, its disk kept (task #1297).
+        const failing = ((await store.currentWorld(handle.id)) ?? handle) as WorldHandle;
+        const stopped = await valid() && await (worlds.withOperation
+          ? worlds.withOperation(handle.id, () => stopAfterFailedSave(saveDeps, failing, error))
+          : stopAfterFailedSave(saveDeps, failing, error)).catch(() => false);
         (await record(handle.id, 'world.suspend_failed', {
           error: error instanceof Error ? error.message : String(error),
+          ...(stopped ? { stopped: true } : {}),
         }));
       }
     },
