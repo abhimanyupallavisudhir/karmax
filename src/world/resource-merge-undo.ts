@@ -18,6 +18,7 @@
  */
 import path from 'node:path';
 import type { World } from './types.js';
+import { ensureWorldExcluded } from './secret-exclude.js';
 
 export interface MergeUndo {
   /** The copy's absolute path in the world. */
@@ -45,6 +46,7 @@ const unlist = (text: string) => text.split('\0').filter(Boolean);
  * only once `meta.json`, written last, does. */
 export async function writeUndo(world: World, attachmentId: string, undo: MergeUndo): Promise<void> {
   const folder = undoFolder(attachmentId);
+  await ensureWorldExcluded(world, '.karmax-injection').catch(() => undefined);
   await world.exec('rm', ['-rf', '--', folder], { cwd: world.handle.root });
   await world.writeFile(`${folder}/restore`, list(undo.restore));
   await world.writeFile(`${folder}/remove`, list(undo.remove));

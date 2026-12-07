@@ -35,6 +35,7 @@
 import path from 'node:path';
 import type { World } from './types.js';
 import type { ChangeSet } from './restic-engine.js';
+import { ensureWorldExcluded } from './secret-exclude.js';
 
 export interface CopyStamp { revisionId: string; digest: string }
 
@@ -68,6 +69,8 @@ export function stampScript(target: string, file: boolean, manifest?: string): s
  * assumed). `manifest`: also keep its listing there ({@link manifestPath}). */
 export async function stampCopy(world: World, target: string, file: boolean, manifest?: string): Promise<string | undefined> {
   if (!target || target === '/' || target === world.handle.root) return undefined; // the world's whole root: never cheap
+  // A world whose root is a checkout (a worktree) must not show the manifest as a new file.
+  if (manifest) await ensureWorldExcluded(world, '.karmax-injection').catch(() => undefined);
   try {
     const result = await world.exec('bash', ['-c', stampScript(target, file, manifest)], { cwd: world.handle.root });
     const digest = /^([0-9a-f]{64})\b/.exec(result.stdout.trim())?.[1];
