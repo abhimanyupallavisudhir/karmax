@@ -804,6 +804,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
           status: { type: 'string', enum: ['todo', 'working', 'blocked', 'done', 'dropped'], description: 'work only: Not started, Working, Blocked (with waits_on and/or note), Done, Dropped (with note: why).' },
           note: { type: 'string', description: 'Blocked: on what; Dropped: why. One line.' },
           waits_on: { type: 'string', description: 'Blocked: the Needs-you item (its id, e.g. "connection:…") or the task ("#12") it waits on.' },
+          task: { type: 'string', description: 'work: the task doing it (#12 or its id); its end closes the item.' },
           group: { type: 'string', description: 'info only: a sub-section, e.g. "Trade-offs".' },
           done: { type: 'boolean', description: 'you: ticked. work: same as status done.' },
           delete: { type: 'boolean' },

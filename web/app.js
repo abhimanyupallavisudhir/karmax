@@ -111,6 +111,8 @@ const ICON = {
   share: globalThis.KarmaxFileView?.ICONS.share ?? '',
   find: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>',
   fork: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><circle cx="18" cy="6" r="3"/><path d="M18 9v2c0 .6-.4 1-1 1H7c-.6 0-1-.4-1-1V9"/><path d="M12 12v3"/></svg>',
+  // Reply to a Status item (statusReplyButton) and its quote in a message.
+  reply: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 17-5-5 5-5"/><path d="M20 18v-2a4 4 0 0 0-4-4H4"/></svg>',
   terminal: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 17 6-6-6-6"/><path d="M12 19h8"/></svg>',
   desktop: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg>',
   laptop: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 16V7a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v9m16 0H4m16 0 1.28 2.55a1 1 0 0 1-.9 1.45H3.62a1 1 0 0 1-.9-1.45L4 16"/></svg>',
@@ -129,6 +131,7 @@ const ICON = {
   previous: '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 5-7 7 7 7"/></svg>',
   next: '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg>',
   dismiss: '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m6 6 12 12"/><path d="M18 6 6 18"/></svg>',
+  arrowDown: '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14"/><path d="m6 13 6 6 6-6"/></svg>',
   download: '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11"/><path d="m7 10 5 5 5-5"/><path d="M5 20h14"/></svg>',
   external: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 4h6v6"/><path d="M20 4 10 14"/><path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></svg>',
   // Sidebar navigation: organization views at the top (with their names),
@@ -6853,6 +6856,8 @@ function connectWs() {
       }
       // The fork happened (its first turn copied the session): what it inherited is cut there.
       if (ev.type === 'session.forked') S.forkHistory = {};
+      // A task its card follows ended, and closed items of it (wiki features/task-status § Work that ends by itself).
+      if (ev.type === 'status.updated') refreshTaskSoon('status');
       // Its Notes or its mode changed (wiki features/long-running).
       if ((ev.type === 'notes.updated' || ev.type === 'long-running.changed') && S.view?.taskId === ev.taskId) {
         if (S.view.longRunning || ev.payload?.longRunning) loadAgentNotes(S.view, true);
@@ -13750,11 +13755,62 @@ function captureConversationScroll(thread) {
   if (!thread) return null;
   const top = thread.getBoundingClientRect().top;
   // The Earlier controls stay put as what they read arrives above or below them: never the anchor.
-  const anchor = [...thread.querySelectorAll('[data-conversation-key]:not([data-conversation-key="earlier"], [data-conversation-key^="earlier-steps:"])')]
-    .find((row) => row.getBoundingClientRect().bottom > top);
+  // The message box, the thread's end, holds still while someone writes in it
+  // (output arriving above pushes the conversation up, not the caret away) and
+  // while it is all that shows.
+  const end = thread.querySelector(':scope > .ck-end');
+  const endShown = !!end && end.getBoundingClientRect().top < thread.getBoundingClientRect().bottom;
+  const writing = endShown && end.contains(document.activeElement);
+  const anchor = (writing ? null : [...thread.querySelectorAll('.thread [data-conversation-key]:not([data-conversation-key="earlier"], [data-conversation-key^="earlier-steps:"])')]
+    .find((row) => row.getBoundingClientRect().bottom > top)) || (endShown ? end : null);
   return { top: thread.scrollTop, atBottom: thread.scrollHeight - thread.scrollTop - thread.clientHeight <= 2,
-    key: anchor?.dataset.conversationKey, offset: anchor ? anchor.getBoundingClientRect().top - top : 0 };
+    key: anchor === end ? 'end' : anchor?.dataset.conversationKey, offset: anchor ? anchor.getBoundingClientRect().top - top : 0 };
 }
+// ↓ (Latest): offered while the end of the conversation — the latest, the
+// message box, the actions — is out of view, and marked when something arrived
+// since; it goes back there. Wired once per thread, painted on every render.
+function wireConversationEnd(thread, arrived) {
+  const button = thread.querySelector(':scope > .ck-latest-dock > .ck-latest');
+  if (!button) return;
+  if (!thread.endWired) {
+    thread.endWired = true;
+    let frame = 0;
+    thread.addEventListener('scroll', () => {
+      if (!frame) frame = requestAnimationFrame(() => { frame = 0; paintConversationEnd(thread); });
+    }, { passive: true });
+    // The thread shrinks as a phone's keyboard opens (the page resized, or fit
+    // to the visual viewport): the caret of the box being written in stays above it.
+    if (typeof ResizeObserver === 'function') new ResizeObserver(() => {
+      const active = document.activeElement;
+      if (active?.classList?.contains('followup-input') && thread.contains(active)) revealCaret(active);
+      paintConversationEnd(thread);
+    }).observe(thread);
+    thread.addEventListener('click', (event) => {
+      if (!event.target.closest('.ck-latest')) return;
+      thread.scrollTop = thread.scrollHeight;
+      paintConversationEnd(thread);
+    });
+  }
+  paintConversationEnd(thread, arrived);
+}
+function paintConversationEnd(thread, arrived = false) {
+  const button = thread.querySelector(':scope > .ck-latest-dock > .ck-latest');
+  if (!button) return;
+  const end = thread.querySelector(':scope > .ck-end');
+  const away = end?.offsetHeight ? end.getBoundingClientRect().top > thread.getBoundingClientRect().bottom - 24
+    : thread.scrollHeight - thread.scrollTop - thread.clientHeight > 80;
+  if (!away) thread.unseenOutput = false;
+  else if (arrived) thread.unseenOutput = true;
+  if (button.hidden !== !away) button.hidden = !away;
+  button.classList.toggle('unread', !!thread.unseenOutput);
+  const label = thread.unseenOutput ? 'New messages' : 'Latest';
+  if (button.title !== label) { button.title = label; button.setAttribute('aria-label', label); }
+}
+function lastConversationKey(thread) {
+  const rows = thread?.querySelectorAll(':scope > .thread > [data-conversation-key]');
+  return rows?.length ? rows[rows.length - 1].dataset.conversationKey : null;
+}
+
 // Where the conversation shows, as a reader would want it: opening it, or a
 // new answer landing while they follow along (at the end, or still where the
 // page last put them), shows the latest answer from its first line, with the
@@ -13801,7 +13857,7 @@ function rememberConversationFolds(thread) {
 }
 function restoreConversationScroll(thread, state) {
   if (!state || state.atBottom) { thread.scrollTop = thread.scrollHeight; return; }
-  const anchor = [...thread.querySelectorAll('[data-conversation-key]')]
+  const anchor = state.key === 'end' ? thread.querySelector(':scope > .ck-end') : [...thread.querySelectorAll('[data-conversation-key]')]
     .find((row) => row.dataset.conversationKey === state.key);
   const delta = anchor ? anchor.getBoundingClientRect().top - thread.getBoundingClientRect().top - state.offset : state.top - thread.scrollTop;
   // Even a redundant scrollTop assignment can interrupt touch momentum.
@@ -13853,7 +13909,10 @@ function patchTaskPage(main, html) {
     main.replaceChildren(template.content);
     return false;
   }
-  if (sameThread) patchConversationRows(previous, next);
+  if (sameThread) {
+    patchConversationRows(previous, next);
+    patchConversationEnd(previous, next, composer);
+  }
   for (const [fresh, old] of retained.ancestors) {
     // A container kept only for a retained section inside it (the parameter
     // form and the main agent's block around its authorization) is the fresh
@@ -13867,6 +13926,22 @@ function patchTaskPage(main, html) {
     patchChildren(old, fresh, retained.nodes);
   }
   return !!sameThread;
+}
+
+// A kept thread's messages are patched row by row (patchConversationRows); what
+// ends it — the message box with its live field, the actions, ↓ — is patched
+// here like the page around it: fresh but for the nodes that must live on.
+function patchConversationEnd(previous, next, composer) {
+  const own = (root, selector) => root.querySelector(`:scope > ${selector}`);
+  const pairs = [[own(previous, '.thread'), own(next, '.thread')], [own(previous, '.ck-latest-dock'), own(next, '.ck-latest-dock')]]
+    .filter(([old, fresh]) => old && fresh);
+  const field = composer && previous.contains(composer[0]) ? composer : null;
+  const retained = (field && retainedTaskNodes(previous, next, [...pairs, field])) || retainedTaskNodes(previous, next, pairs);
+  if (!retained) return;
+  for (const [fresh, old] of retained.ancestors) {
+    if (fresh !== next) syncAttributes(old, fresh); // the thread keeps what was set on it
+    patchChildren(old, fresh, retained.nodes);
+  }
 }
 
 // The message box's text field is kept across every repaint of its conversation:
@@ -14002,6 +14077,7 @@ function renderTaskPage() {
   // A conversation pins to the bottom (latest message) — keep it pinned across
   // re-renders unless the user has scrolled up to read history.
   const threadScroll = captureConversationScroll(prevThread);
+  const lastKey = lastConversationKey(prevThread);
   rememberConversationFolds(prevThread);
   // Changed messages may replace selected nodes; preserve the selection even
   // when the selected message cannot be retained.
@@ -14013,8 +14089,13 @@ function renderTaskPage() {
   // snapshot the active one by its agent role to re-focus the matching box after
   // the swap and carry over any half-typed follow-up.
   const fuState = captureFollowupFocus(main);
+  // An open Status reply box is kept itself if its item is redrawn.
+  const carryReply = takeStatusReplyBox(main);
   const rec = taskRecord(v.taskId);
   const base = taskUrl(v.taskId);
+  const body = taskTabBody(v, tab);
+  // A conversation ends with the task's actions (conversationPane); any other view docks them below.
+  const foot = body.includes('id="tp-foot"') ? '' : `<div class="tp-foot" id="tp-foot"><div class="tp-foot-inner">${taskActions(v)}</div></div>`;
   const retainedThread = patchTaskPage(main, `
     <div class="task-page${taskRailOpen() ? '' : ' rail-closed'}">
       <div class="tp-chrome"><div class="tp-chrome-inner">
@@ -14037,12 +14118,13 @@ function renderTaskPage() {
       </div></div>
       <div class="tp-main">
         <div class="tp-col">
-          <div class="tp-body" id="tp-body" data-tab="${tab}" tabindex="-1"><div class="tp-content">${taskTabBody(v, tab)}</div></div>
-          <div class="tp-foot" id="tp-foot"><div class="tp-foot-inner">${taskActions(v)}</div></div>
+          <div class="tp-body" id="tp-body" data-tab="${tab}" tabindex="-1"><div class="tp-content">${body}</div></div>
+          ${foot}
         </div>
         <aside class="tp-rail" id="tp-rail" aria-label="Task details">${taskRail(v, rec)}</aside>
       </div>
     </div>`);
+  carryReply();
   syncDocumentTitle();
   fitTaskBar(main.querySelector('.tp-bar'));
   $('#tp-back').addEventListener('click', plainClick(closeTask));
@@ -14089,7 +14171,10 @@ function renderTaskPage() {
   if (newBody && prevScroll != null) newBody.scrollTop = prevScroll;
   const thread = document.getElementById('ck-thread');
   if (thread) restoreConversationScroll(thread, retainedThread ? threadScroll : null);
+  const kept = thread?.scrollTop;
   if (thread) settleConversation(thread, !retainedThread, retainedThread ? threadScroll : null);
+  // Something new below a reader the page left where they were: ↓ says so.
+  if (thread) wireConversationEnd(thread, retainedThread && thread.scrollTop === kept && lastConversationKey(thread) !== lastKey);
   if (thread) {
     restoreThreadSelection(thread, threadSel);
     wireMessageCopies(thread);
@@ -14362,8 +14447,11 @@ function restoreFollowupFocus(root, st) {
   // follow-up empties it); never clobber text the box already holds.
   if (st.value && !el.value) el.value = st.value;
   // preventScroll: re-focusing the box must never scroll the conversation — that
-  // caused the box to jump to the top of the thread on every background refresh.
+  // caused the box to jump to the top of the thread on every background refresh
+  // (quietFocus: nor bring it into view, as other focuses do — wireFollowupSizing).
+  el.quietFocus = true;
   el.focus({ preventScroll: true });
+  el.quietFocus = false;
   if (typeof st.selectionStart === 'number' && typeof el.setSelectionRange === 'function') {
     try { el.setSelectionRange(st.selectionStart, st.selectionEnd); } catch {}
   }
@@ -16273,9 +16361,12 @@ function conversationPane(v, t) {
               <button class="btn primary followup-send" data-keys="${SEND_KEYS}" ${followUp.enabled ? '' : 'disabled'} title="${continues ? `Continue (${esc(fmtKeys(SEND_KEYS))}): the approved PR lands as it is; the agent carries on in a new task.` : `Send (${esc(fmtKeys(SEND_KEYS))})`}">${continues ? 'Continue' : 'Send'}</button>`,
       })}</div></div>`
     : '';
+  // The message box and the task's actions end the thread, as an answer form
+  // ends a forum thread: they scroll with it, so reading back gives the thread
+  // the whole height, and ↓ (wireConversationEnd) brings them back.
   return `${conversationSearchBar(v, t)}
-    <div class="ck-thread" id="ck-thread" data-task-id="${esc(v.taskId)}" data-role="${esc(t.role)}" tabindex="-1"><div class="thread">${msgs}${pending}${live}${conversationWaitNotice(v)}${conversationError(v)}${conversationApprovalRequests()}${conversationPullRequestAsks(v)}${conversationReviewInfo(v, resourceRequestIndex >= 0)}</div></div>
-    ${t.role === 'do' || t.shared ? statusPeekHtml(v) : ''}${fu}`;
+    <div class="ck-thread" id="ck-thread" data-task-id="${esc(v.taskId)}" data-role="${esc(t.role)}" tabindex="-1"><div class="thread">${msgs}${pending}${live}${conversationWaitNotice(v)}${conversationError(v)}${conversationApprovalRequests()}${conversationPullRequestAsks(v)}${conversationReviewInfo(v, resourceRequestIndex >= 0)}</div><div class="ck-end">${fu}<div class="tp-foot" id="tp-foot"><div class="tp-foot-inner">${taskActions(v)}</div></div></div><div class="ck-latest-dock"><button type="button" class="ck-latest" hidden title="Latest" aria-label="Latest">${ICON.arrowDown}</button></div></div>
+    ${t.role === 'do' || t.shared ? statusPeekHtml(v) : ''}`;
 }
 
 // The control that reads a conversation's earlier messages; scrolling up to it
@@ -17717,8 +17808,12 @@ function renderConversationEntry(entry, v = S.view) {
     const shared = sharedConversation(v);
     const role = shared ? messageSpeaker(m, v) : m.role === 'user' ? (messageOrigin(m) === 'platform' ? siteName() : 'You') : m.role === 'agent' ? 'Agent' : 'System';
     const sender = messageLinkWriter(m, v);
+    // A person's reply to a Status item: its quote, then what they said.
+    const replied = m.role === 'user' ? parseStatusQuote(m.text) : null;
+    const text = replied ? replied.rest : m.text;
     const said = m.role === 'agent' ? renderAgentMessageBody(m.text, v, math, formContext(entry))
-      : sender && markdownEnabled() ? withTaskLinks(renderMessageBody(m.text, math), sender) : renderMessageBody(m.text, math);
+      : (replied ? statusQuoteHtml(replied.quote, v, !entry.inherited) : '')
+        + (sender && markdownEnabled() ? withTaskLinks(renderMessageBody(text, math), sender) : renderMessageBody(text, math));
     // A person's [[wiki]] references open their pages, as in the box they were written in.
     const body = m.role === 'user' ? withWikiRefLinks(said, taskRecord(v.taskId)?.projectId || S.projectId) : said;
     const otherAgent = shared && m.role === 'agent' && m.author && m.author !== 'do' ? ' other-agent' : '';
@@ -19390,14 +19485,14 @@ function statusTagsHtml(item, where) {
   return tags.join('');
 }
 
-function todoItemHtml(item) {
+function todoItemHtml(item, reply = 'hidden', v = null) {
   const by = todoByline(item);
   const muted = todoIsDerived(item) && item.mayDecide === false;
   const struck = statusStruck(item);
   return `<li class="todo-item${struck ? ' done' : ''}${muted ? ' muted' : ''}${item.unseen ? ' unseen' : ''}" data-todo-id="${esc(item.id)}" data-section="${itemSection(item)}"${by ? ` title="${esc(by)}"` : ''}>
     ${todoMarkHtml(item, 'card')}
     <button type="button" class="todo-text" data-todo-open="${esc(item.id)}">${esc(item.title)}</button>
-    ${statusTagsHtml(item, 'card')}
+    ${statusTagsHtml(item, 'card')}${statusReplyButton(item, reply, 'card')}${v ? statusReplyHtml(v, item, 'card') : ''}
   </li>`;
 }
 
@@ -19415,6 +19510,8 @@ function statusSection(v) {
   if (!items.length && !allDone && !(now.own && now.text)) return '';
   const unseen = items.filter((item) => item.unseen).length;
   const archived = items.filter((item) => item.archived);
+  const reply = statusReplyState(v);
+  const row = (item) => todoItemHtml(item, reply, v);
   const sections = STATUS_SECTIONS.map(([key, label]) => {
     const { live, seen } = statusParts(items, key);
     if (!live.length && !seen.length) return '';
@@ -19424,16 +19521,16 @@ function statusSection(v) {
     return `<div class="status-sec" data-section="${key}">
       <div class="status-sh"><span title="${esc(STATUS_SECTION_TIPS[key])}">${label}</span>${seeAll
         ? `<button type="button" class="status-seen-all" data-status-seen-all="${key}" title="Mark all as seen" aria-label="Mark all ${esc(label)} as seen">✓ all</button>` : ''}</div>
-      ${live.length ? `<ul class="todo-list">${live.map(todoItemHtml).join('')}</ul>` : ''}
+      ${live.length ? `<ul class="todo-list">${live.map(row).join('')}</ul>` : ''}
       ${seen.length ? `<button type="button" class="todo-done-toggle" data-status-fold="${fold}" aria-expanded="${open}">${seen.length} ${key === 'you' ? 'done' : 'seen'}</button>
-        ${open ? `<ul class="todo-list todo-done-list">${seen.map(todoItemHtml).join('')}</ul>` : ''}` : ''}
+        ${open ? `<ul class="todo-list todo-done-list">${seen.map(row).join('')}</ul>` : ''}` : ''}
     </div>`;
   }).join('');
   const archiveOpen = statusFoldOpen(v, 'archive');
   const archive = archived.length ? `<button type="button" class="todo-done-toggle status-archive" data-status-fold="archive" aria-expanded="${archiveOpen}" title="Seen over two weeks ago, or put away">Archive ${archived.length}</button>
-    ${archiveOpen ? `<ul class="todo-list todo-done-list">${archived.map(todoItemHtml).join('')}</ul>` : ''}` : '';
+    ${archiveOpen ? `<ul class="todo-list todo-done-list">${archived.map(row).join('')}</ul>` : ''}` : '';
   const key = JSON.stringify([items.map((item) => [item.id, item.title, item.done, item.status, item.note, item.dismissed?.at, item.replaced?.at, item.withdrawn?.at,
-    item.mayDecide, item.waitingOn, item.avatarDecision, item.unseen, item.updated, item.seenAt, item.archived]), targets, now, [...(S.statusFolds?.[v.taskId] || [])], S.todoPrsOpen === v.taskId]);
+    item.mayDecide, item.waitingOn, item.avatarDecision, item.unseen, item.updated, item.seenAt, item.archived]), targets, now, [...(S.statusFolds?.[v.taskId] || [])], S.todoPrsOpen === v.taskId, statusReplyKey(v)]);
   return `<section class="rail-sec todo-card status-card" id="task-status" data-live-key="${esc(key)}">
     <div class="rail-h"><span class="status-h">Status${conceptTip('todo')}${unseen ? `<span class="status-new" title="New since you last looked" aria-label="${unseen} new">${unseen}</span>` : ''}</span><span class="todo-h-tools"><button type="button" class="todo-plus" id="todo-expand" title="Open Status" aria-label="Open the Status card">${ICON.expand}</button><button type="button" class="todo-plus" id="todo-plus" title="Add to Status" aria-label="Add to the Status card">+</button></span></div>
     ${statusNowHtml(v, 'card')}
@@ -19463,6 +19560,234 @@ function statusBackLink(v, messageId) {
   return item ? `<button type="button" class="msg-status-link" data-status-item="${esc(item.id)}" title="${esc(`On the Status card: ${item.title}`)}">In Status</button>` : '';
 }
 
+// ── Replying to a Status item ──
+// Any item's Reply opens a small box right under it, on the card and in the
+// overlay alike, so the person answers without leaving the card. Send posts
+// an ordinary message to the task — the same postReply as the message box and
+// a form's answer, so it is delivered, queued or continues a confirmed task as
+// they do — headed by a compact quote of the item, a `>` block as a form's
+// answer quotes its question when the conversation moved on (messageFormAnswer).
+// Its first line names the item exactly, as update_status does:
+//   > Re: Status · answers · q-db — Which database?
+//   > We picked Postgres because …
+//
+//   <the reply>
+// The agent reads the text as sent (src/agent/history.ts); the conversation
+// draws the quote as a link to the item (statusQuoteHtml). One box is open at
+// a time (S.statusReply); its text is a message draft (messageDraft), kept if
+// it is closed; once sent the item says "Sent · Show" for a moment
+// (S.statusReplySent). Replies live in the conversation only, never under the
+// item. (wiki features/task-status § Reply)
+const STATUS_QUOTE_EXCERPT_MAX = 160;
+const STATUS_REPLY_SENT_MS = 8000;
+const oneLine = (text) => String(text || '').replace(/\s+/g, ' ').trim();
+// The body's first words: its first line or two of prose, without markdown's
+// marks, cut at a word to STATUS_QUOTE_EXCERPT_MAX characters.
+function statusQuoteExcerpt(body) {
+  const lines = [];
+  let fenced = false;
+  for (const raw of String(body || '').split('\n')) {
+    if (/^\s*(```|~~~)/.test(raw)) { fenced = !fenced; continue; }
+    if (fenced) continue;
+    const line = oneLine(raw.replace(/^\s*(?:#{1,6}\s+|>\s?|[-*+]\s+(?:\[[ xX]\]\s+)?|\d+[.)]\s+)*/, '')
+      .replace(/(\*\*|__)(.+?)\1/g, '$2').replace(/<[^>]+>/g, ''));
+    if (!line || line.startsWith('|') || line.startsWith('$$')) continue;
+    lines.push(line);
+    if (lines.length === 2) break;
+  }
+  const text = lines.join(' ');
+  if (text.length <= STATUS_QUOTE_EXCERPT_MAX) return text;
+  const cut = text.slice(0, STATUS_QUOTE_EXCERPT_MAX);
+  return `${cut.slice(0, Math.max(cut.lastIndexOf(' '), STATUS_QUOTE_EXCERPT_MAX - 30)).trimEnd()}…`;
+}
+/** What a reply quotes of an item: its section and id (for the agent), title and first words. */
+function statusQuoteOf(item) {
+  return { section: itemSection(item), id: item.id, title: oneLine(item.title), excerpt: statusQuoteExcerpt(item.body) };
+}
+function statusQuoteText(quote) {
+  return `> Re: Status · ${quote.section} · ${quote.id} — ${oneLine(quote.title)}${quote.excerpt ? `\n> ${oneLine(quote.excerpt)}` : ''}`;
+}
+/** A message's text with its quote at the head, as the agent reads it. */
+function withStatusQuote(text, quote) {
+  return quote ? `${statusQuoteText(quote)}\n\n${text}` : text;
+}
+/** A message that replies to a Status item: `{ quote, rest }`, else null. */
+function parseStatusQuote(text) {
+  const match = /^> Re: Status · (you|answers|info|work) · (\S+) — ([^\n]*)(?:\n> ?([^\n]*))?(?:\n|$)/.exec(String(text || ''));
+  if (!match) return null;
+  const [whole, section, id, title, excerpt] = match;
+  return { quote: { section, id, title, excerpt: excerpt || '' }, rest: String(text).slice(whole.length).replace(/^\n+/, '') };
+}
+function statusSectionLabel(key) { return STATUS_SECTIONS.find(([section]) => section === key)?.[1] || key; }
+// The quote as a message shows it: the section and title, opening the item
+// when it is on this task's card; its first words under them.
+function statusQuoteHtml(quote, v, linked) {
+  const inner = `<span class="status-quote-head">${ICON.reply}<span class="status-quote-ref">${esc(statusSectionLabel(quote.section))}</span><span class="status-quote-title">${esc(quote.title)}</span></span>${
+    quote.excerpt ? `<span class="status-quote-excerpt">${esc(quote.excerpt)}</span>` : ''}`;
+  const there = linked && (v?.todos?.items || []).some((item) => item.id === quote.id);
+  return there
+    ? `<button type="button" class="status-quote" data-status-item="${esc(quote.id)}" title="Open in Status">${inner}</button>`
+    : `<div class="status-quote">${inner}</div>`;
+}
+
+// Whether a person may reply from the card now: exactly when the Do
+// conversation's message box is there ('hidden' without one), and disabled
+// when it is (the box's `followUp` action: one source of truth).
+function statusReplyState(v) {
+  const followUp = (v?.actions || []).find((action) => action.name === 'followUp');
+  if (!followUp || (followUp.roles?.length && !followUp.roles.includes('do'))) return 'hidden';
+  return followUp.enabled ? 'enabled' : 'disabled';
+}
+function statusReplyButton(item, reply, where) {
+  if (reply === 'hidden' || String(item.id).startsWith('pending-')) return '';
+  const open = S.statusReply?.itemId === item.id && S.statusReply.where === where;
+  return `<button type="button" class="status-reply${open ? ' on' : ''}" data-status-reply="${esc(item.id)}" title="${where === 'overlay' ? 'Reply (R)' : 'Reply'}" aria-label="${esc(`Reply: ${item.title}`)}" aria-expanded="${open}"${reply === 'disabled' ? ' disabled' : ''}>${ICON.reply}</button>`;
+}
+const statusReplyDraftKey = (taskId, itemId) => `${taskId}/status:${itemId}`;
+// The item's reply box when it is open here, else its "Sent" moment.
+function statusReplyHtml(v, item, where) {
+  const open = S.statusReply;
+  if (open?.taskId === v.taskId && open.itemId === item.id && open.where === where && statusReplyState(v) === 'enabled') {
+    const text = messageDraft(statusReplyDraftKey(v.taskId, item.id)).text;
+    return `<div class="status-reply-box" data-reply-to="${esc(item.id)}" data-where="${where}">
+      <textarea class="status-reply-input" rows="1" placeholder="Reply" aria-label="${esc(`Reply to: ${item.title}`)}">${esc(text)}</textarea>
+      <button type="button" class="status-reply-send" data-status-reply-send="${esc(item.id)}" title="Send (${esc(fmtKeys(SEND_KEYS))})" aria-label="Send reply">${ICON.send}</button>
+      <button type="button" class="status-reply-close" data-status-reply-close="${esc(item.id)}" title="Close (Esc)" aria-label="Close reply">${ICON.close}</button>
+    </div>`;
+  }
+  const sent = S.statusReplySent;
+  if (sent?.taskId !== v.taskId || sent.itemId !== item.id) return '';
+  return `<div class="status-reply-sent" role="status"><span>${sent.queued ? 'Queued' : 'Sent'}</span>${sent.messageId
+    ? `<button type="button" class="status-reply-show" data-status-reply-show="${esc(sent.messageId)}" title="Show it in the conversation">Show</button>` : ''}</div>`;
+}
+// What the card and overlay keys hold of replying, so either repaints when it changes.
+function statusReplyKey(v) {
+  return [statusReplyState(v), S.statusReply?.taskId === v.taskId ? `${S.statusReply.where}:${S.statusReply.itemId}` : '',
+    S.statusReplySent?.taskId === v.taskId ? `${S.statusReplySent.itemId}:${S.statusReplySent.at}` : ''];
+}
+function repaintStatusReply() {
+  renderTaskPage();
+  if (S.todoOverlay) paintTodoOverlay();
+}
+function statusReplyField(where, itemId) {
+  const scope = where === 'overlay' ? document.getElementById('status-overlay') : document.getElementById('task-status');
+  return scope?.querySelector(`.status-reply-box[data-reply-to="${CSS.escape(itemId)}"] textarea`);
+}
+// Its height follows its text: one line empty, growing as the person types.
+function sizeStatusReply(field) {
+  if (!field) return;
+  field.style.height = 'auto';
+  field.style.height = `${field.scrollHeight + (field.offsetHeight - field.clientHeight)}px`;
+}
+function openStatusReply(v, item, where) {
+  if (!v || !item || statusReplyState(v) !== 'enabled') return;
+  if (S.statusReply?.taskId === v.taskId && S.statusReply.itemId === item.id && S.statusReply.where === where) {
+    statusReplyField(where, item.id)?.focus();
+    return;
+  }
+  S.statusReply = { taskId: v.taskId, itemId: item.id, where };
+  if (S.statusReplySent?.itemId === item.id) S.statusReplySent = null;
+  repaintStatusReply();
+  const field = statusReplyField(where, item.id);
+  if (!field) return;
+  sizeStatusReply(field);
+  field.focus();
+  field.setSelectionRange(field.value.length, field.value.length);
+}
+// Closed by ✕ or Esc (its draft stays), or once sent: the keyboard goes back to the item's Reply.
+function closeStatusReply() {
+  const open = S.statusReply;
+  if (!open) return;
+  S.statusReply = null;
+  repaintStatusReply();
+  const scope = open.where === 'overlay' ? document.getElementById('status-overlay') : document.getElementById('task-status');
+  scope?.querySelector(`[data-status-reply="${CSS.escape(open.itemId)}"]`)?.focus({ preventScroll: true });
+}
+async function sendStatusReply(v, item, box) {
+  const field = box?.querySelector('textarea');
+  const text = field?.value.trim();
+  if (!v || !item || !text || box.getAttribute('aria-busy') === 'true') return;
+  box.setAttribute('aria-busy', 'true');
+  box.querySelectorAll('textarea, button').forEach((el) => { el.disabled = true; });
+  const key = statusReplyDraftKey(v.taskId, item.id);
+  try {
+    const result = await postReply(v, 'do', { text: withStatusQuote(text, statusQuoteOf(item)), to: [defaultRecipientFor(v)] });
+    clearMessageDraft(key);
+    S.statusReply = null;
+    if (result?.continuedIn) return followContinuation(v, result);
+    const queued = !!result?.message?.queued;
+    if (queued) {
+      const { queued: _queued, ...message } = result.message;
+      S.view.pendingMessages = [...(S.view.pendingMessages || []).filter((p) => p.message.id !== message.id), { message, role: 'do', mine: true }];
+    } else showSentReply(v, 'do', result, false);
+    const at = Date.now();
+    S.statusReplySent = { taskId: v.taskId, itemId: item.id, messageId: result?.message?.id, queued, at };
+    const where = box.dataset.where;
+    repaintStatusReply();
+    const scope = where === 'overlay' ? document.getElementById('status-overlay') : document.getElementById('task-status');
+    scope?.querySelector(`[data-status-reply="${CSS.escape(item.id)}"]`)?.focus({ preventScroll: true });
+    setTimeout(refreshTask, 250);
+    setTimeout(refreshTasks, 400);
+    setTimeout(() => { if (S.statusReplySent?.at === at) { S.statusReplySent = null; repaintStatusReply(); } }, STATUS_REPLY_SENT_MS);
+  } catch (e) {
+    toast(e.message, true);
+    if (box.isConnected) {
+      box.removeAttribute('aria-busy');
+      box.querySelectorAll('textarea, button').forEach((el) => { el.disabled = false; });
+      field.focus();
+    }
+  }
+}
+// One handler for the card and the overlay: Reply, the box's Send and ✕, Show.
+// True when it handled the click.
+async function statusReplyClick(v, target, where) {
+  const item = (id) => (v?.todos?.items || []).find((candidate) => candidate.id === id);
+  if (target.dataset.statusReply) {
+    if (S.statusReply?.itemId === target.dataset.statusReply && S.statusReply.where === where) closeStatusReply();
+    else openStatusReply(v, item(target.dataset.statusReply), where);
+  } else if (target.dataset.statusReplySend) await sendStatusReply(v, item(target.dataset.statusReplySend), target.closest('.status-reply-box'));
+  else if (target.dataset.statusReplyClose) closeStatusReply();
+  else if (target.dataset.statusReplyShow) {
+    if (S.todoOverlay) closeTodoOverlay();
+    await revealMessage('do', target.dataset.statusReplyShow);
+  } else return false;
+  return true;
+}
+// Typing in a box: its draft, its height; ⌘/Ctrl+Enter sends, Esc closes.
+function wireStatusReplyField(scope, where) {
+  if (!scope || scope.statusReplyWired) return;
+  scope.statusReplyWired = true;
+  scope.addEventListener('input', (event) => {
+    const box = event.target.closest?.('.status-reply-box');
+    if (!box || !S.view) return;
+    setMessageDraft(statusReplyDraftKey(S.view.taskId, box.dataset.replyTo), event.target.value);
+    sizeStatusReply(event.target);
+  });
+  scope.addEventListener('keydown', (event) => {
+    const box = event.target.closest?.('.status-reply-box');
+    if (!box) return;
+    if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); closeStatusReply(); }
+    else if (isSendKey(event)) { event.preventDefault(); event.stopPropagation(); box.querySelector('.status-reply-send')?.click(); }
+    else if (where === 'overlay') event.stopPropagation();
+  });
+}
+// A repaint that redrew the item keeps the open box itself: its text, caret
+// and a phone's keyboard composition stay. `take` before, the returned call after.
+function takeStatusReplyBox(root) {
+  const box = root?.querySelector('.status-reply-box');
+  if (!box) return () => {};
+  const field = box.querySelector('textarea');
+  const focused = document.activeElement === field;
+  const [start, end] = [field.selectionStart, field.selectionEnd];
+  return () => {
+    if (box.isConnected) return;
+    const slot = document.querySelector(`.status-reply-box[data-reply-to="${CSS.escape(box.dataset.replyTo)}"][data-where="${box.dataset.where}"]`);
+    if (!slot) return;
+    slot.replaceWith(box);
+    if (focused) { field.focus({ preventScroll: true }); field.setSelectionRange(start, end); }
+  };
+}
+
 // The moment an item came from: its message's time.
 function statusFromHtml(item) {
   if (!item.from?.messageId) return '';
@@ -19485,6 +19810,14 @@ function statusWaitsOnHtml(v, item) {
   }
   const other = (v.todos?.items || []).find((candidate) => candidate.id === ref);
   return `<span class="status-waits">Waits on ${other ? `<button type="button" class="status-waits-item" data-todo-toggle="${esc(other.id)}">${esc(other.title)}</button>` : esc(ref)}</span>`;
+}
+
+// The task that does a work item: its end closes the item (wiki features/task-status § Work that ends by itself).
+function statusByTaskHtml(item) {
+  if (!item.task || item.section !== 'work') return '';
+  const label = item.taskLink?.num != null ? `#${item.taskLink.num}` : 'task';
+  const tip = 'The task doing this: when it ends, this item is closed';
+  return `<span class="status-waits" title="${tip}">By ${item.taskLink?.path ? `<a data-spa href="${esc(item.taskLink.path)}">${esc(label)}</a>` : esc(label)}</span>`;
 }
 
 // What the card's Confirm would act on: the task's own proposal in Review and
@@ -19669,7 +20002,7 @@ function wireTodos() {
   if (!document.statusLinksWired) {
     document.statusLinksWired = true;
     document.addEventListener('click', (event) => {
-      const link = event.target.closest?.('.msg-status-link[data-status-item]');
+      const link = event.target.closest?.('.msg-status-link[data-status-item], .status-quote[data-status-item]');
       if (link && S.view) openTodoOverlay(S.view, link.dataset.statusItem);
     });
   }
@@ -19681,6 +20014,7 @@ function wireTodos() {
     plus.statusWired = true;
     plus.addEventListener('click', () => openTodoOverlay(view(), null, { add: true }));
   }
+  wireStatusReplyField(card, 'card');
   if (!card || card.todoWired) return;
   card.todoWired = true;
   card.addEventListener('change', (event) => {
@@ -19703,6 +20037,8 @@ function wireTodos() {
     } else if (target.id === 'todo-prs-toggle') {
       S.todoPrsOpen = S.todoPrsOpen === view().taskId ? null : view().taskId;
       scheduleTaskPageRender();
+    } else if (await statusReplyClick(view(), target, 'card')) {
+      // Reply, its box's Send and ✕, and Show (statusReplyClick).
     } else if (target.dataset.todoOpen) {
       openTodoOverlay(view(), target.dataset.todoOpen);
     } else if (target.id === 'todo-expand') {
@@ -19750,6 +20086,7 @@ function openTodoOverlay(v, itemId, options) {
 function closeTodoOverlay() {
   const state = S.todoOverlay;
   S.todoOverlay = null;
+  if (S.statusReply?.where === 'overlay') S.statusReply = null;
   const host = document.getElementById('status-overlay');
   host?.statusCleanup?.();
   host?.remove();
@@ -19808,6 +20145,7 @@ function todoOverlayItemHtml(v, item, state) {
   const struck = statusStruck(item);
   const draggable = !derived && !struck;
   const by = todoByline(item);
+  const reply = statusReplyState(v);
   const dismissTip = derived ? (item.dismiss && todoDismissTip(item.dismiss))
     : section === 'you' ? 'Not now: put this step aside. The agent hears.' : 'Put away: moves it to your Archive. Back if it changes.';
   const mayDismiss = derived ? item.dismiss && item.dismissRoute && !todoClosed(item) && item.mayDecide !== false
@@ -19821,7 +20159,7 @@ function todoOverlayItemHtml(v, item, state) {
       ? withMessageForms(renderMarkdown(`\`\`\`form\n${item.form}\n\`\`\``), { key: `todo:${item.id}`, live: true, askId: item.id }, v) : '';
     const act = derived && !todoClosed(item) && item.mayDecide !== false && !form
       ? (item.kind === 'question' || item.kind === 'attention'
-        ? '<button type="button" class="btn sm" data-todo-reply>Reply</button>'
+        ? (reply === 'hidden' ? '' : `<button type="button" class="btn sm" data-status-reply="${esc(item.id)}"${reply === 'disabled' ? ' disabled' : ''}>Reply</button>`)
         // Decided right here, through the request's own routes.
         : item.actions?.length ? item.actions.map((action, index) => `<button type="button" class="btn sm${action.primary ? ' primary' : ''}" data-todo-action="${index}" data-todo-of="${esc(item.id)}"${action.tip ? ` title="${esc(action.tip)}"` : ''}>${esc(action.label)}</button>`).join('')
         : item.path ? `<a class="btn sm" data-spa href="${esc(item.path)}" data-todo-go>Open</a>` : '') : '';
@@ -19835,15 +20173,16 @@ function todoOverlayItemHtml(v, item, state) {
     const note = item.note && ['blocked', 'dropped'].includes(item.status) ? `<div class="status-detail-note" data-status="${esc(item.status)}">${esc(item.note)}</div>` : '';
     const meta = [by && `<span class="todo-meta">${esc(by)}</span>`, statusFromHtml(item)].filter(Boolean).join('');
     detail = `<div class="todo-detail">
-      ${note}${item.status === 'blocked' ? statusWaitsOnHtml(v, item) : ''}
+      ${note}${item.status === 'blocked' ? statusWaitsOnHtml(v, item) : ''}${statusByTaskHtml(item)}
       ${item.body ? todoMarkdownHtml(item.body) : ''}
       ${form ? `<div class="todo-form" data-form-author="${esc(item.formAuthor || '')}">${form}</div>` : ''}
       <div class="todo-detail-foot">${picker}${act}${seen}${waiting}${avatarDecisionHtml(item.avatarDecision)}${meta}<span class="q-spacer"></span>${own}</div>
     </div>`;
   }
-  const key = JSON.stringify([item.id, item.title, item.body, item.done, item.status, item.note, item.waitsOn, item.dismissed?.at, item.replaced?.at, item.withdrawn?.at,
+  const key = JSON.stringify([item.id, item.title, item.body, item.done, item.status, item.note, item.waitsOn, item.task, item.taskLink?.path, item.dismissed?.at, item.replaced?.at, item.withdrawn?.at,
     item.mayDecide, item.waitingOn, item.form, item.mine, item.doneByLabel, item.avatarDecision, item.unseen, item.updated, item.seenAt, item.putAway, item.from?.messageId,
-    expanded, editing && `editing:${!!state.edit.preview}`, item.position, state.statusDraft?.id === item.id && JSON.stringify(state.statusDraft)]);
+    expanded, editing && `editing:${!!state.edit.preview}`, item.position, state.statusDraft?.id === item.id && JSON.stringify(state.statusDraft), reply,
+    S.statusReply?.itemId === item.id && S.statusReply.where === 'overlay', S.statusReplySent?.itemId === item.id && S.statusReplySent.at]);
   return `<li class="todo-ov-item${struck ? ' done' : ''}${muted ? ' muted' : ''}${expanded ? ' open' : ''}${item.unseen ? ' unseen' : ''}" data-todo-id="${esc(item.id)}" data-section="${section}"
       data-key="${esc(key)}" tabindex="-1" role="treeitem" aria-expanded="${expanded}"${draggable ? ' data-draggable' : ''}>
     <div class="todo-ov-row">
@@ -19851,10 +20190,10 @@ function todoOverlayItemHtml(v, item, state) {
       ${todoMarkHtml(item, 'overlay')}
       <button type="button" class="todo-ov-title" data-todo-toggle="${esc(item.id)}" tabindex="-1"${muted && item.waitingOn ? ` title="${esc(`Waiting on ${item.waitingOn}`)}"` : ''}>${esc(item.title)}</button>
       ${statusTagsHtml(item, 'overlay')}
-      ${dismiss}
+      ${statusReplyButton(item, reply, 'overlay')}${dismiss}
       <span class="todo-chevron" aria-hidden="true">${expanded ? '▾' : '▸'}</span>
     </div>
-    ${detail}
+    ${detail}${statusReplyHtml(v, item, 'overlay')}
   </li>`;
 }
 
@@ -19962,11 +20301,13 @@ function paintTodoOverlay() {
   const scroll = scroller.scrollTop;
   const template = document.createElement('template');
   template.innerHTML = todoOverlayRows(v, state);
+  const carryReply = takeStatusReplyBox(list);
   const old = new Map([...list.children].map((row) => [row.dataset.key, row]));
   const next = [...template.content.children].map((row) => old.get(row.dataset.key) || row);
   const active = document.activeElement;
   next.forEach((row, index) => { if (list.children[index] !== row) list.insertBefore(row, list.children[index] || null); });
   while (list.children.length > next.length) list.lastElementChild.remove();
+  carryReply();
   // The foot is drawn again only when what it shows changed (its resource rows load on their own).
   const foot = host.querySelector('#status-foot');
   const footHtml = statusFootHtml(v);
@@ -20008,6 +20349,8 @@ function todoOverlayItem(id) { return (S.view?.todos?.items || []).find((item) =
 
 function wireTodoOverlay(host) {
   const list = host.querySelector('#todo-ov-list');
+  // Before the dialog's own keys: Esc in a reply box closes the box, not the dialog.
+  wireStatusReplyField(list, 'overlay');
   // Esc closes it wherever focus fell (a row redrawn under it leaves it on the page).
   const outsideEscape = (event) => {
     if (event.key !== 'Escape' || host.contains(event.target) || !S.todoOverlay) return;
@@ -20091,12 +20434,13 @@ function wireTodoOverlay(host) {
     const button = event.target.closest('button, a[data-todo-go]');
     if (!button) {
       const row = event.target.closest('.todo-ov-item');
-      if (row && !event.target.closest('.todo-detail, input, textarea, select, form')) toggle(row.dataset.todoId);
+      if (row && !event.target.closest('.todo-detail, .status-reply-box, .status-reply-sent, input, textarea, select, form')) toggle(row.dataset.todoId);
       return;
     }
     // The foot's own controls (Confirm, review actions, resources) are wired where they are drawn.
     if (button.closest('#status-foot') && !button.closest('.todo-alldone, .todo-prs')) return;
     const st = state();
+    if (await statusReplyClick(v(), button, 'overlay')) return;
     if (button.id === 'todo-ov-close') closeTodoOverlay();
     else if (button.id === 'todo-ov-add') { st.add = st.add || { section: 'work', title: '', body: '' }; st.focusField = 'add'; st.scrollTo = 'add'; repaint(); }
     else if (button.dataset.statusFold) { const fold = button.dataset.statusFold; if (st.folds.has(fold)) st.folds.delete(fold); else st.folds.add(fold); repaint(); }
@@ -20136,11 +20480,7 @@ function wireTodoOverlay(host) {
       repaint();
     } else if (button.hasAttribute('data-todo-save')) await saveEditor(button.closest('[data-todo-editor]').dataset.todoEditor);
     else if (button.hasAttribute('data-todo-cancel')) cancelEditor(button.closest('[data-todo-editor]').dataset.todoEditor);
-    else if (button.hasAttribute('data-todo-reply')) {
-      closeTodoOverlay();
-      const input = document.querySelector('.followup-box[data-role="do"] .followup-input') || document.querySelector('.followup-input');
-      input?.focus();
-    } else if (button.hasAttribute('data-todo-go')) {
+    else if (button.hasAttribute('data-todo-go')) {
       // The task's own page: the request's card is in the conversation.
       closeTodoOverlay();
       setTimeout(() => document.getElementById('task-approval-requests')?.scrollIntoView({ block: 'center' }), 50);
@@ -20262,6 +20602,9 @@ function wireTodoOverlay(host) {
     } else if (event.key === 'Home' || event.key === 'End') {
       event.preventDefault();
       focusRow(event.key === 'Home' ? all[0] : all.at(-1));
+    } else if (row && event.target === row && (event.key === 'r' || event.key === 'R') && !event.metaKey && !event.ctrlKey && !event.altKey) {
+      event.preventDefault();
+      row.querySelector(':scope > .todo-ov-row .status-reply:not([disabled])')?.click();
     } else if (row && event.target === row && event.key === 'Enter') {
       event.preventDefault();
       toggle(row.dataset.todoId);
@@ -20966,6 +21309,9 @@ async function runTaskAction(v, act, btn) {
 function wireFollowupSizing(ta, key) {
   // A field kept across repaints (retainedComposer) is sized and wired once;
   // each repaint only watches its width again (patchTaskPage disposed the watch).
+  // The box is as tall as its text, or as its grip made it (S.followupHeights,
+  // for this page session), with no limit and no scroll of its own: the thread
+  // around it scrolls, keeping the caret on screen.
   if (!ta.sizing) {
     let appliedHeight = ta.style.height;
     const remember = () => {
@@ -20976,19 +21322,27 @@ function wireFollowupSizing(ta, key) {
     };
     const grow = () => {
       remember();
-      const scrollTop = ta.scrollTop;
-      // Measure at the natural height (two rows; one on a phone) so deleting text shrinks the box.
+      // Measure at the natural height (two rows; one on a phone) so deleting text
+      // shrinks the box; the thread keeps its place while the box is measured.
+      const thread = ta.closest('#ck-thread');
+      const scrollTop = thread?.scrollTop;
       ta.style.height = 'auto';
-      const style = getComputedStyle(ta);
-      const padding = parseFloat(style.paddingTop) + parseFloat(style.paddingBottom);
-      const automaticLimit = 12 * parseFloat(style.lineHeight) + padding;
-      ta.style.height = `${Math.max(S.followupHeights[key] || 0, Math.min(ta.scrollHeight, automaticLimit))}px`;
+      const border = ta.offsetHeight - ta.clientHeight;
+      ta.style.height = `${Math.max(S.followupHeights[key] || 0, ta.scrollHeight + border)}px`;
       appliedHeight = ta.style.height;
-      ta.scrollTop = scrollTop;
+      ta.scrollTop = 0;
+      if (thread && thread.scrollTop !== scrollTop) thread.scrollTop = scrollTop;
     };
     ta.sizing = { remember, grow };
     grow();
-    ta.addEventListener('input', grow);
+    ta.addEventListener('input', () => { grow(); if (document.activeElement === ta) revealCaret(ta); });
+    // Whatever focuses the box (f, Reply on the Status card, an Unsend, a share)
+    // brings it into view with its caret; a tap or click put the caret where it is seen.
+    ta.addEventListener('pointerdown', () => { ta.pointedAt = Date.now(); });
+    ta.addEventListener('focus', () => {
+      if (ta.quietFocus || Date.now() - (ta.pointedAt || 0) < 1000) return;
+      requestAnimationFrame(() => { if (document.activeElement === ta) revealCaret(ta); });
+    });
   }
   const { remember, grow } = ta.sizing;
   // Wrapping changes on window resize and when entering/leaving full screen.
@@ -21001,6 +21355,48 @@ function wireFollowupSizing(ta, key) {
   });
   observer.observe(ta);
   ta.disposeSizing = () => { remember(); observer.disconnect(); };
+}
+
+// Scroll the conversation so the message box's caret is on screen, by as little
+// as it takes; at the end of the draft, down to the end of the thread (Send, the
+// actions), so a person writing there follows what arrives as one at the end does.
+function revealCaret(ta) {
+  const thread = ta.closest('#ck-thread');
+  if (!thread) return;
+  const view = thread.getBoundingClientRect();
+  // iOS Safari keeps the page under its keyboard; the console fits the rest (fitToVisualViewport).
+  const bottom = Math.min(view.bottom, window.visualViewport?.height ?? Infinity, window.innerHeight);
+  const line = parseFloat(getComputedStyle(ta).lineHeight) || 24;
+  const top = ta.getBoundingClientRect().top + caretOffset(ta) - ta.scrollTop;
+  const margin = Math.min(48, (bottom - view.top) / 4);
+  if (top + line + margin > bottom) {
+    const atEnd = ta.selectionEnd === ta.value.length;
+    const end = thread.scrollHeight - thread.clientHeight - thread.scrollTop;
+    // Down to the end only if the caret's line still shows; else just to the line.
+    const need = top + line + margin - bottom;
+    thread.scrollTop += atEnd && top - end >= view.top ? end : need;
+  } else if (top - margin < view.top) thread.scrollTop -= view.top - (top - margin);
+}
+// How far below the box's top the caret's line starts. The end of the draft is
+// its last line; anywhere else is measured on a copy of the box's text.
+function caretOffset(ta) {
+  const style = getComputedStyle(ta);
+  const line = parseFloat(style.lineHeight) || 24;
+  if (ta.selectionEnd === ta.value.length) return Math.max(0, ta.scrollHeight - parseFloat(style.paddingBottom) - line);
+  const mirror = caretOffset.mirror || (caretOffset.mirror = document.createElement('div'));
+  for (const prop of ['boxSizing', 'paddingTop', 'paddingRight', 'paddingBottom', 'paddingLeft', 'borderTopWidth', 'borderRightWidth',
+    'borderBottomWidth', 'borderLeftWidth', 'fontFamily', 'fontSize', 'fontWeight', 'fontStyle', 'lineHeight', 'letterSpacing', 'wordSpacing', 'tabSize', 'textTransform'])
+    mirror.style[prop] = style[prop];
+  Object.assign(mirror.style, { position: 'absolute', visibility: 'hidden', top: '0', left: '-9999px', width: `${ta.offsetWidth}px`,
+    whiteSpace: 'pre-wrap', overflowWrap: 'break-word', borderStyle: 'solid', borderColor: 'transparent' });
+  mirror.textContent = ta.value.slice(0, ta.selectionEnd);
+  const mark = document.createElement('span');
+  mark.textContent = '\u200b';
+  mirror.append(mark);
+  document.body.append(mirror);
+  const offset = mark.offsetTop;
+  mirror.remove();
+  return offset;
 }
 
 // Wire the per-conversation follow-up boxes (SPEC §5.6): each box carries the
@@ -21519,11 +21915,14 @@ function updateLiveBubble(role) {
   const text = liveOutputFor(S.view, role);
   if (!text) { b.classList.add('hidden'); return; }
   // Follow the stream only when the reader is already parked at the bottom; if
-  // they've scrolled up to read history, hold their view fixed as text streams in.
-  const atBottom = !thread || thread.scrollHeight - thread.scrollTop - thread.clientHeight <= 2;
+  // they've scrolled up to read history, or write in the message box under it,
+  // hold their view fixed as text streams in (and ↓ says something arrived).
+  const before = thread && captureConversationScroll(thread);
   b.classList.remove('hidden');
   b.innerHTML = `<div class="role">agent · live</div>${esc(text)}`;
-  if (atBottom) b.scrollIntoView({ block: 'nearest' });
+  if (!thread) return;
+  restoreConversationScroll(thread, before);
+  paintConversationEnd(thread, true);
 }
 
 

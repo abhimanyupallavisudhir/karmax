@@ -123,7 +123,7 @@ import {
 } from '../domain/entitlements.js';
 import { newId } from '../util/id.js';
 import type { TaskTemplateContent } from '../domain/task-templates.js';
-import { TODO_TITLE_SPLIT, splitTodoText, type SeenMark, type TodoChange, type TodoRow } from '../domain/todos.js';
+import { TODO_TITLE_SPLIT, settledByTaskEnd, splitTodoText, type SeenMark, type TodoChange, type TodoRow } from '../domain/todos.js';
 import { BookmarkLimitError, type BookmarkRow } from '../domain/bookmarks.js';
 import { askDismissalsKey, readAskDismissals, waitSignature } from '../domain/task-asks.js';
 import { normalizeFollowUpTriggers, taskUnstarted, type FollowUpTrigger } from '../domain/triggers.js';
@@ -1314,13 +1314,14 @@ export class Store {
       -- info | work; \`owner\` kept for older readers), the work's \`status\`, an Info
       -- sub-section (\`grp\`), a blocked/dropped \`note\` and \`waitsOn\`; \`changedAt\` (what a
       -- reader sees changed: seen before, it is unseen again), \`sourceAt\` (when the agent wrote
-      -- it: its message), \`seenAllAt\` (seen by everyone then: items finished before seen marks).
+      -- it: its message), \`seenAllAt\` (seen by everyone then: items finished before seen marks),
+      -- \`task\` (the task that does a work item: its end closes it, § Work that ends by itself).
       CREATE TABLE IF NOT EXISTS task_todos (
         taskId TEXT NOT NULL, id TEXT NOT NULL, text TEXT NOT NULL, body TEXT, position REAL, owner TEXT NOT NULL,
         done INTEGER NOT NULL DEFAULT 0, doneBy TEXT, doneAt INTEGER,
         createdBy TEXT NOT NULL, createdAt INTEGER NOT NULL, updatedAt INTEGER NOT NULL,
         deletedAt INTEGER, notice TEXT, noticeBy TEXT,
-        section TEXT, status TEXT, grp TEXT, note TEXT, waitsOn TEXT, changedAt INTEGER, sourceAt INTEGER, seenAllAt INTEGER,
+        section TEXT, status TEXT, grp TEXT, note TEXT, waitsOn TEXT, changedAt INTEGER, sourceAt INTEGER, seenAllAt INTEGER, task TEXT,
         PRIMARY KEY (taskId, id)
       );
       -- Who has seen which item of a task's Status card (per person, wiki features/task-status § Seen):
@@ -1609,6 +1610,9 @@ export class Store {
       for (const column of ['section TEXT', 'status TEXT', 'grp TEXT', 'note TEXT', 'waitsOn TEXT', 'changedAt INTEGER', 'sourceAt INTEGER', 'seenAllAt INTEGER'])
         await this.db.exec(`ALTER TABLE task_todos ADD COLUMN ${column}`);
     }
+    // The task that does a work item: its end closes the item (wiki features/task-status § Work that ends by itself).
+    if (!todoCols.some(column => column.name === 'task')) await this.db.exec('ALTER TABLE task_todos ADD COLUMN task TEXT');
+    await this.db.exec('CREATE INDEX IF NOT EXISTS idx_task_todos_task ON task_todos(task) WHERE task IS NOT NULL');
     await this.db.exec(`UPDATE task_todos SET
         section = CASE WHEN owner = 'you' THEN 'you' ELSE 'work' END,
         status = CASE WHEN owner = 'you' THEN NULL WHEN done = 1 THEN 'done' ELSE 'working' END,
@@ -5566,6 +5570,8 @@ export class Store {
     if (['done', 'cancelled', 'failed'].includes(view.status)) (await this.retireTaskSpendRequests(taskId, view.status));
     if (prev && SETTLES_REQUESTS.has(view.status) && !SETTLES_REQUESTS.has(prev.lastView?.status ?? ''))
       (await this.settleRequests(prev.projectId, taskId, view.status));
+    // Its end closes the Status card work it does and its own card's open work (wiki features/task-status § Work that ends by itself).
+    if (prev && resolvedNow) (await this.settleStatusOnTaskEnd(taskId, view.status as 'done' | 'cancelled', { ownCard: true }));
     // `retentionSweep` measures its window from here: a workflow's `updatedAt`
     // is its history length, not a time. Resuming the task restarts the clock.
     if (['done', 'cancelled', 'failed'].includes(view.status))
@@ -7160,19 +7166,63 @@ export class Store {
         (await this.db.prepare('DELETE FROM task_todos WHERE taskId=? AND id=?').run(taskId, id));
         return undefined;
       }
-      (await this.db.prepare(`INSERT INTO task_todos (taskId, id, text, body, position, owner, done, doneBy, doneAt, createdBy, createdAt, updatedAt, deletedAt, notice, noticeBy,
-          section, status, grp, note, waitsOn, changedAt, sourceAt, seenAllAt)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT (taskId, id) DO UPDATE SET text=excluded.text, body=excluded.body, position=excluded.position, owner=excluded.owner,
-          done=excluded.done, doneBy=excluded.doneBy,
-          doneAt=excluded.doneAt, createdBy=excluded.createdBy, createdAt=excluded.createdAt, updatedAt=excluded.updatedAt,
-          deletedAt=excluded.deletedAt, notice=excluded.notice, noticeBy=excluded.noticeBy,
-          section=excluded.section, status=excluded.status, grp=excluded.grp, note=excluded.note, waitsOn=excluded.waitsOn,
-          changedAt=excluded.changedAt, sourceAt=excluded.sourceAt, seenAllAt=excluded.seenAllAt`)
-        .run(taskId, id, next.title, next.body ?? null, next.position ?? null, next.section === 'you' ? 'you' : 'agent', next.done ? 1 : 0, next.doneBy ?? null, next.doneAt ?? null, next.createdBy,
-          next.createdAt, next.updatedAt, next.deletedAt ?? null, next.notice ?? null, next.noticeBy ?? null,
-          next.section, next.status ?? null, next.group ?? null, next.note ?? null, next.waitsOn ?? null, next.changedAt, next.sourceAt ?? null, next.seenAllAt ?? null));
+      (await this.writeTodoRow(taskId, next));
       return next;
+    });
+  }
+
+  /** Write one row of a card whole (under its lock, in the caller's transaction). */
+  private async writeTodoRow(taskId: string, next: TodoRow): Promise<void> {
+    (await this.db.prepare(`INSERT INTO task_todos (taskId, id, text, body, position, owner, done, doneBy, doneAt, createdBy, createdAt, updatedAt, deletedAt, notice, noticeBy,
+        section, status, grp, note, waitsOn, changedAt, sourceAt, seenAllAt, task)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT (taskId, id) DO UPDATE SET text=excluded.text, body=excluded.body, position=excluded.position, owner=excluded.owner,
+        done=excluded.done, doneBy=excluded.doneBy,
+        doneAt=excluded.doneAt, createdBy=excluded.createdBy, createdAt=excluded.createdAt, updatedAt=excluded.updatedAt,
+        deletedAt=excluded.deletedAt, notice=excluded.notice, noticeBy=excluded.noticeBy,
+        section=excluded.section, status=excluded.status, grp=excluded.grp, note=excluded.note, waitsOn=excluded.waitsOn,
+        changedAt=excluded.changedAt, sourceAt=excluded.sourceAt, seenAllAt=excluded.seenAllAt, task=excluded.task`)
+      .run(taskId, next.id, next.title, next.body ?? null, next.position ?? null, next.section === 'you' ? 'you' : 'agent', next.done ? 1 : 0, next.doneBy ?? null, next.doneAt ?? null, next.createdBy,
+        next.createdAt, next.updatedAt, next.deletedAt ?? null, next.notice ?? null, next.noticeBy ?? null,
+        next.section, next.status ?? null, next.group ?? null, next.note ?? null, next.waitsOn ?? null, next.changedAt, next.sourceAt ?? null, next.seenAllAt ?? null, next.task ?? null));
+  }
+
+  /**
+   * What a task's end closes on Status cards (wiki features/task-status § Work
+   * that ends by itself; the rule is `settledByTaskEnd`): every open work item
+   * it does, on any card, and — `ownCard` — its own card's open work no other
+   * task does. In the caller's transaction (saveView's, on the transition to
+   * done or cancelled), so a crash never leaves a card half told. Each change
+   * is audited, the agent of each card hears it on its next turn (a notice),
+   * and another task's card records `status.updated` so a page showing it
+   * re-reads it. Returns the cards changed.
+   */
+  async settleStatusOnTaskEnd(taskId: string, status: 'done' | 'cancelled', opts: { ownCard: boolean; at?: number }): Promise<string[]> {
+    return this.db.transaction(async () => {
+      const at = opts.at ?? Date.now();
+      const tracking = (await this.db.prepare(`SELECT DISTINCT taskId FROM task_todos WHERE task=? AND deletedAt IS NULL AND section='work'
+        AND (status IS NULL OR status NOT IN ('done', 'dropped'))`).all(taskId)) as Array<{ taskId: string }>;
+      const cards = [...new Set([...(opts.ownCard ? [taskId] : []), ...tracking.map((row) => String(row.taskId))])].sort();
+      if (!cards.length) return [];
+      (await this.db.lock(...cards.map((card) => `task-todos:${card}`)));
+      const changed: string[] = [];
+      for (const card of cards) {
+        const settled = (await this.todoRows(card)).map((row) => settledByTaskEnd(row, { taskId, status, ownCard: card === taskId }, at))
+          .filter((row): row is TodoRow => !!row);
+        if (!settled.length) continue;
+        changed.push(card);
+        const projectId = (await this.taskProjectIdAsync(card)) ?? '';
+        for (const row of settled) {
+          (await this.writeTodoRow(card, row));
+          (await this.db.prepare('INSERT INTO audit_log (ts, principalId, action, scopeKey, detail) VALUES (?, ?, ?, ?, ?)')
+            .run(at, row.doneBy!, row.done ? 'todo.ticked' : 'todo.updated', `project:${projectId}`, JSON.stringify({ taskId: card, itemId: row.id, title: row.title,
+              section: row.section, owner: row.owner, status: row.status, ...(row.note ? { note: row.note } : {}), ...(row.task ? { task: row.task } : {}),
+              done: row.done, by: row.doneBy, ended: { taskId, status } })));
+        }
+        if (card !== taskId) (await this.appendEvent({ type: 'status.updated', taskId: card, ts: at,
+          payload: { by: taskId, ended: status, items: settled.map((row) => ({ id: row.id, status: row.status })) } }));
+      }
+      return changed;
     });
   }
 
@@ -13319,6 +13369,7 @@ function rowToTodo(row: TodoDbRow & { text?: unknown; grp?: unknown }): TodoRow 
     ...(row.position != null ? { position: Number(row.position) } : {}), section, owner: section === 'you' ? 'you' : 'agent', done: !!Number(row.done),
     ...(status ? { status } : section === 'work' ? { status: Number(row.done) ? 'done' : 'working' } : {}),
     ...(row.grp ? { group: String(row.grp) } : {}), ...(row.note ? { note: String(row.note) } : {}), ...(row.waitsOn ? { waitsOn: String(row.waitsOn) } : {}),
+    ...(row.task ? { task: String(row.task) } : {}),
     changedAt: Number(row.changedAt ?? row.updatedAt), ...(row.sourceAt != null ? { sourceAt: Number(row.sourceAt) } : {}),
     ...(row.seenAllAt != null ? { seenAllAt: Number(row.seenAllAt) } : {}),
     ...(row.doneBy ? { doneBy: String(row.doneBy) } : {}), ...(row.doneAt != null ? { doneAt: Number(row.doneAt) } : {}),

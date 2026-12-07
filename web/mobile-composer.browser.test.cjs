@@ -1,5 +1,5 @@
 // Real browser regression: on a phone the conversation's Send stays on screen
-// however long the draft grows — with the on-screen keyboard open, in
+// however long the draft grows (the thread scrolls to it: web/inline-composer.browser.test.cjs) — with the on-screen keyboard open, in
 // landscape, and in full screen. Phones hide the bottom of a page under the
 // keyboard unless the page asks to be resized (interactive-widget) or, where
 // that is ignored (iOS Safari), fits itself to the visual viewport; and iOS
@@ -71,12 +71,17 @@ const { fakeConsole, launch, taskView } = require('../tests/helpers/fake-console
       const input = page.locator('.followup-input');
       // iOS zooms into text fields set below 16px and pans with the caret.
       assert.ok(parseFloat(await input.evaluate((el) => getComputedStyle(el).fontSize)) >= 16, `${label}: the message box is not zoomed into`);
+      // The box ends the thread; focusing it (the keyboard comes up with it) brings it into view.
+      await input.focus();
+      await page.waitForTimeout(100);
       await sendInView(page, viewport.height, `${label}, empty`);
       await input.fill(draft);
       await page.waitForTimeout(100);
       await sendInView(page, viewport.height, `${label}, long draft`);
       assert.ok(await input.evaluate((el) => el.clientHeight >= 38), `${label}: the draft keeps at least a line`);
-      assert.ok(await input.evaluate((el) => el.scrollHeight > el.clientHeight), `${label}: a long draft scrolls inside its box`);
+      // The box is as tall as its draft, ending the thread: the thread scrolls, never the box (#1301).
+      assert.ok(await input.evaluate((el) => el.scrollHeight <= el.clientHeight + 1 && getComputedStyle(el).overflowY === 'hidden'), `${label}: a long draft never scrolls inside its box`);
+      assert.ok(await page.locator('#ck-thread').evaluate((el, ta) => el.contains(ta), await input.elementHandle()), `${label}: the box is part of the thread`);
       assert.ok(await page.locator('#ck-thread').evaluate((el) => el.clientHeight > 0), `${label}: the conversation stays in view`);
       assert.equal(await page.locator('.attach-file-button').evaluate((el) => el.getClientRects().length === 1 && el.getBoundingClientRect().height < 24), true,
         `${label}: "Attach files" stays on one line`);

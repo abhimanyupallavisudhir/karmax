@@ -175,7 +175,7 @@ import { throughYouText, viaParent, type Via } from './sub-task-asks.js';
 import { TaskTodos, statusState, type TodoCaller, type TodoInput } from './task-todos.js';
 import { TaskBookmarks, type BookmarkCaller } from './task-bookmarks.js';
 import type { BookmarkView } from '../domain/bookmarks.js';
-import { OWN_AGENT, type StatusNow, type TodoItemView, type TodoList } from '../domain/todos.js';
+import { OWN_AGENT, statusTask, type StatusNow, type TodoItemView, type TodoList } from '../domain/todos.js';
 import { offeredOwners, personalRequestTitle, taskRequests, type RawRequest } from './task-asks.js';
 import { askClosuresKey, askDismissalsKey, askOpen, readAskClosures, readAskDismissals, waitSignature, type AskClosure, type RequestRecord, type AskClosures, type AskDismissals, type AskDismissalState } from '../domain/task-asks.js';
 import type { TodoAskContext } from './task-todos.js';
@@ -4858,7 +4858,41 @@ export class KarmaxApi {
   // of the database, so it works whatever the task's stage or workflow.
 
   private todoService?: TaskTodos;
-  private get todos(): TaskTodos { return this.todoService ??= new TaskTodos(this.deps.store); }
+  private get todos(): TaskTodos {
+    return this.todoService ??= new TaskTodos(this.deps.store, Date.now, async (id) => {
+      const linked = await this.deps.store.getTask(id);
+      const path = await this.todoTaskPath(linked);
+      return linked ? { ...(linked.num != null ? { num: linked.num } : {}), ...(path ? { path } : {}) } : undefined;
+    });
+  }
+
+  /**
+   * The task an item names as doing it (`task`: `#12` of the card's project,
+   * or a task's id), as its id: only a task the caller may read, so a card
+   * never learns of another's end through a link (wiki features/task-status §
+   * Work that ends by itself).
+   */
+  private async todoInputTask<T extends TodoInput>(token: string, card: TaskRecord, input: T): Promise<T> {
+    if (typeof input.task !== 'string' || !input.task.trim()) return input;
+    let ref: string;
+    try { ref = statusTask(input.task)!; } catch (error) { throw new ValidationError((error as Error).message); }
+    const num = /^#(\d{1,9})$/.exec(ref)?.[1];
+    const linked = num ? await this.deps.store.taskPointerByNumAsync(card.projectId, Number(num)).then((pointer) => pointer && this.deps.store.getTask(pointer.id))
+      : /^task_[A-Za-z0-9]{4,40}$/.test(ref) ? await this.deps.store.getTask(ref) : undefined;
+    if (!linked) throw new ValidationError(`task ${ref}: no such task${num ? ' in this project (another project\'s task: its id)' : ''}`);
+    if (linked.id === card.id) throw new ValidationError('task: an item of its own card is closed by the task\'s end already; name another task');
+    await this.require(token, 'get_task', { projectId: linked.projectId, taskId: linked.id });
+    return { ...input, task: linked.id };
+  }
+
+  /** An item just linked to a task that has already ended is closed at once, as its end would have
+   *  (only when the link is set: an agent may reopen an item its task's end closed). */
+  private async settleLinkedTodo(input: TodoInput, item: TodoItemView): Promise<boolean> {
+    if (input.task === undefined || !item.task || item.section !== 'work' || item.done || item.status === 'dropped') return false;
+    const status = (await this.deps.store.getTask(item.task))?.lastView?.status;
+    if (status !== 'done' && status !== 'cancelled') return false;
+    return (await this.deps.store.settleStatusOnTaskEnd(item.task, status, { ownCard: false })).length > 0;
+  }
 
   /** The task's page in the console: where its derived "You" items are acted on. */
   private async todoTaskPath(task: Pick<TaskRecord, 'id' | 'num' | 'projectId'> | undefined): Promise<string | undefined> {
@@ -5297,17 +5331,18 @@ export class KarmaxApi {
   /** `POST /api/tasks/:id/todos`: add an item, or update the one with that `id`. */
   async addTodo(token: string, taskId: string, input: TodoInput): Promise<{ item: TodoItemView; created: boolean }> {
     const { task, caller } = await this.todoTask(token, taskId, true);
-    const result = await this.todos.add(taskId, task.projectId, caller, input);
+    const result = await this.todos.add(taskId, task.projectId, caller, await this.todoInputTask(token, task, input));
     if (result.lastYouTicked) await this.todoWake(token, task, result.item);
-    return { item: result.item, created: !!result.created };
+    const item = await this.settleLinkedTodo(input, result.item) ? await this.todos.item(taskId, result.item.id, caller) : result.item;
+    return { item, created: !!result.created };
   }
 
   /** `PATCH /api/tasks/:id/todos/:itemId`: tick, untick, or edit one's own. */
   async updateTodo(token: string, taskId: string, itemId: string, patch: TodoInput & Record<string, unknown>): Promise<TodoItemView> {
     const { task, caller } = await this.todoTask(token, taskId, true);
-    const result = await this.todos.update(taskId, task.projectId, caller, itemId, patch);
+    const result = await this.todos.update(taskId, task.projectId, caller, itemId, await this.todoInputTask(token, task, patch));
     if (result.lastYouTicked) await this.todoWake(token, task, result.item);
-    return result.item;
+    return await this.settleLinkedTodo(patch, result.item) ? await this.todos.item(taskId, itemId, caller) : result.item;
   }
 
   /** `DELETE /api/tasks/:id/todos/:itemId`: only whoever added it. */
