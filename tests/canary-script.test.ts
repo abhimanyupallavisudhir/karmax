@@ -165,14 +165,15 @@ describe('the canary report', () => {
     expect(grantTurn2Finding({ text: `HASH=${expected}`, events: [tool('Bash')], expected })).toContain('never called get_credential');
   });
 
-  // Run 47305117946: 1300 lines (127 KB, ~8 bytes a token) sat at the Messages API loop's 16,000-token cap, so a
-  // run whose random marker tokenized longer was cut and continued in another message, and long-step failed.
-  it('long-step asks for one message comfortably inside a response\'s token cap, yet long enough to span steps', () => {
+  // Run 47305117946 (1300 lines) and Deploy run 47791635456 (1000 lines) asked for more than one response holds: on
+  // Haiku a line costs ~49 output tokens (16,000 tokens held 0001–0333), so the reply was cut and "Continue."d, and
+  // passed only when the model carried on cleanly. It restarted at 0001 instead, and long-step failed.
+  it('long-step asks for one message comfortably inside a response\'s token cap', () => {
     const text = longStepText('m123456');
-    const bytes = Buffer.byteLength(text);
     expect(text.split('\n')).toHaveLength(LONG_STEP.lines);
-    expect(bytes / 8, 'tokens at the ~8 bytes a token this text measured on staging').toBeLessThan(0.8 * CLAUDE_NON_STREAMING_MAX_TOKENS);
-    expect(bytes, 'several ~30 KB steps').toBeGreaterThan(90_000);
+    expect(LONG_STEP.tokensPerLine, 'at least the ~49 output tokens a line measured on staging').toBeGreaterThanOrEqual(49);
+    expect(LONG_STEP.lines * LONG_STEP.tokensPerLine, 'output tokens of the whole reply').toBeLessThan(0.75 * CLAUDE_NON_STREAMING_MAX_TOKENS);
+    expect(Buffer.byteLength(text), 'still a long message, far beyond any bounded step field').toBeGreaterThan(15_000);
   });
 
   // Deploy run 47363804432: Haiku wrote 0001–0100 and ended its turn; tavya kept all of it. The model stopping is
@@ -186,7 +187,7 @@ describe('the canary report', () => {
     expect(longStepShortfall(first(100).slice(0, -7), marker), 'cut inside a line').toBeUndefined();
     expect(longStepShortfall(first(100).slice(0, -1), marker), 'half an emoji at the end').toBeUndefined();
     expect(longStepShortfall([longStepLine(marker, 1), longStepLine(marker, 3)].join('\n'), marker), 'a line lost').toBeUndefined();
-    expect(longStepShortfall(first(300).split('\n').slice(200).join('\n'), marker), 'the second part of a split message').toBeUndefined();
+    expect(longStepShortfall(first(150).split('\n').slice(100).join('\n'), marker), 'the second part of a split message').toBeUndefined();
     expect(longStepShortfall(`Here are the lines:\n${first(10)}`, marker), 'words besides the lines').toBeUndefined();
     expect(longStepShortfall('', marker)).toBeUndefined();
   });

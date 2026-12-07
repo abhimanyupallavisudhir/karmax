@@ -75,12 +75,15 @@ export function grantTurn2Finding({ text, events, expected }) {
 
 /**
  * long-step's message. It must arrive as ONE response: tavya's Messages API loop (an organization API key, as on
- * staging) caps a response at CLAUDE_NON_STREAMING_MAX_TOKENS (16,000) and asks for the rest with "Continue.",
- * which splits it across messages. 1300 lines with a random-letter marker came to about 16,000 tokens, so whether
- * a run fit depended on how its marker tokenized (Deploy run 47305117946 did not). 1000 lines with a digit marker
- * are ~95 KB, about 12,000 tokens; tests/canary-script.test.ts keeps it well under the cap.
+ * staging) caps a response at CLAUDE_NON_STREAMING_MAX_TOKENS (16,000) and asks for the rest with "Continue.", and
+ * whether a model then carries on where it stopped is up to the model (Deploy run 47791635456: Haiku began again at
+ * 0001 after each cut and then gave up), which tests nothing of tavya. On Haiku a line of this emoji-dense text costs
+ * about 49 output tokens, not the 12 once assumed: 0001–0100 were 4,941 tokens (Deploy run 47363804432), and each
+ * cut response held 0001–0333, 16,000 tokens (Deploy run 47791635456). So 1000 lines were ~49,000 tokens, three cuts,
+ * and passed only when Haiku continued cleanly every time. 200 lines are ~19 KB, ~10,000 tokens: one response well
+ * inside the cap (tests/canary-script.test.ts keeps it there), still far larger than any bounded step field.
  */
-export const LONG_STEP = { lines: 1000 };
+export const LONG_STEP = { lines: 200, tokensPerLine: 50 };
 export const longStepLine = (marker, n) => `${String(n).padStart(4, '0')} 😀 canary ${marker} lorem ipsum dolor sit amet consectetur adipiscing elit sed do 🚀🧪`;
 export const longStepText = (marker) => Array.from({ length: LONG_STEP.lines }, (_, i) => longStepLine(marker, i + 1)).join('\n');
 /**
@@ -437,7 +440,7 @@ export const SCENARIOS = [
   },
   {
     id: 'long-step',
-    title: 'A 95 KB agent message full of emoji: it is kept whole, its steps hold no half emoji, and Chat reads it back',
+    title: 'A 19 KB agent message full of emoji: it is kept whole, its steps hold no half emoji, and Chat reads it back',
     computers: 1,
     covers: ['the per-step index failing long agent steps (#1105, 2026-11-30)', 'jsonb refusing half a surrogate pair (#1105)', '/conversation 500 (2026-11-26)'],
     async run(s, ctx) {
