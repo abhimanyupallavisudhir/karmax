@@ -6830,6 +6830,8 @@ function connectWs() {
       }
       // The fork happened (its first turn copied the session): what it inherited is cut there.
       if (ev.type === 'session.forked') S.forkHistory = {};
+      // A task its card follows ended, and closed items of it (wiki features/task-status § Work that ends by itself).
+      if (ev.type === 'status.updated') refreshTaskSoon('status');
       // Its Notes or its mode changed (wiki features/long-running).
       if ((ev.type === 'notes.updated' || ev.type === 'long-running.changed') && S.view?.taskId === ev.taskId) {
         if (S.view.longRunning || ev.payload?.longRunning) loadAgentNotes(S.view, true);
@@ -19464,6 +19466,14 @@ function statusWaitsOnHtml(v, item) {
   return `<span class="status-waits">Waits on ${other ? `<button type="button" class="status-waits-item" data-todo-toggle="${esc(other.id)}">${esc(other.title)}</button>` : esc(ref)}</span>`;
 }
 
+// The task that does a work item: its end closes the item (wiki features/task-status § Work that ends by itself).
+function statusByTaskHtml(item) {
+  if (!item.task || item.section !== 'work') return '';
+  const label = item.taskLink?.num != null ? `#${item.taskLink.num}` : 'task';
+  const tip = 'The task doing this: when it ends, this item is closed';
+  return `<span class="status-waits" title="${tip}">By ${item.taskLink?.path ? `<a data-spa href="${esc(item.taskLink.path)}">${esc(label)}</a>` : esc(label)}</span>`;
+}
+
 // What the card's Confirm would act on: the task's own proposal in Review and
 // each pull request of its own (several branches) not confirmed yet. `mine`:
 // it waits on this person; `blocked`: it cannot be confirmed now, and why.
@@ -19812,13 +19822,13 @@ function todoOverlayItemHtml(v, item, state) {
     const note = item.note && ['blocked', 'dropped'].includes(item.status) ? `<div class="status-detail-note" data-status="${esc(item.status)}">${esc(item.note)}</div>` : '';
     const meta = [by && `<span class="todo-meta">${esc(by)}</span>`, statusFromHtml(item)].filter(Boolean).join('');
     detail = `<div class="todo-detail">
-      ${note}${item.status === 'blocked' ? statusWaitsOnHtml(v, item) : ''}
+      ${note}${item.status === 'blocked' ? statusWaitsOnHtml(v, item) : ''}${statusByTaskHtml(item)}
       ${item.body ? todoMarkdownHtml(item.body) : ''}
       ${form ? `<div class="todo-form" data-form-author="${esc(item.formAuthor || '')}">${form}</div>` : ''}
       <div class="todo-detail-foot">${picker}${act}${seen}${waiting}${avatarDecisionHtml(item.avatarDecision)}${meta}<span class="q-spacer"></span>${own}</div>
     </div>`;
   }
-  const key = JSON.stringify([item.id, item.title, item.body, item.done, item.status, item.note, item.waitsOn, item.dismissed?.at, item.replaced?.at, item.withdrawn?.at,
+  const key = JSON.stringify([item.id, item.title, item.body, item.done, item.status, item.note, item.waitsOn, item.task, item.taskLink?.path, item.dismissed?.at, item.replaced?.at, item.withdrawn?.at,
     item.mayDecide, item.waitingOn, item.form, item.mine, item.doneByLabel, item.avatarDecision, item.unseen, item.updated, item.seenAt, item.putAway, item.from?.messageId,
     expanded, editing && `editing:${!!state.edit.preview}`, item.position, state.statusDraft?.id === item.id && JSON.stringify(state.statusDraft)]);
   return `<li class="todo-ov-item${struck ? ' done' : ''}${muted ? ' muted' : ''}${expanded ? ' open' : ''}${item.unseen ? ' unseen' : ''}" data-todo-id="${esc(item.id)}" data-section="${section}"

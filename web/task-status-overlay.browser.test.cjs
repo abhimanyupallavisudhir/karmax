@@ -51,7 +51,8 @@ function fixture() {
     ...Array.from({ length: 12 }, (_, i) => item({ id: `a${i + 1}`, title: ['Build the Status overlay', 'Render bodies as markdown', 'Answer forms in place',
       'Drag to reorder', 'Keyboard: arrows, Enter, Space, Esc', 'Full-screen sheet on phones', 'Ignore and Not now', 'API: sections and statuses',
       'CLI: tavya task status', 'Migrate the old items', 'Tests that fail on the old code', 'Open the PR'][i], position: i + 5, status: i === 0 ? 'working' : 'todo' })),
-    item({ id: 'deploy', title: 'Deploy to staging', status: 'blocked', note: 'Needs the redirect URI', waitsOn: 'redirect', position: 17 }),
+    item({ id: 'deploy', title: 'Deploy to staging', status: 'blocked', note: 'Needs the redirect URI', waitsOn: 'redirect', position: 17,
+      task: 'task_deploy', taskLink: { num: 1301, path: '/personal/tavya/tasks/1301' } }),
     item({ id: 'hostile', title: 'Attach the deploy logs', body: HOSTILE, status: 'done', done: true, doneBy: 'agent', doneByLabel: 'Agent', doneAt: Date.now() - 300000, position: 19, unseen: true }),
     item({ id: 'read', title: 'Read the #1120 wiki page', status: 'done', done: true, doneBy: 'agent', doneByLabel: 'Agent', doneAt: Date.now() - 600000, position: 20, seenAt: Date.now() - 60000 }),
   ], reviewsForYou: [], unseen: 4 };
@@ -258,6 +259,10 @@ function fixture() {
     const deploy = overlay.locator('.todo-ov-item[data-todo-id="deploy"]');
     assert.equal(await deploy.locator('.status-detail-note').innerText(), 'Needs the redirect URI');
     assert.equal(await deploy.locator('.status-waits-item').innerText(), 'Add the redirect URI in Google Cloud');
+    // The task doing it, linked: its end closes the item (wiki features/task-status § Work that ends by itself).
+    const by = deploy.locator('.status-waits a[href="/personal/tavya/tasks/1301"]');
+    assert.equal(await by.innerText(), '#1301');
+    assert.match(await by.locator('xpath=..').getAttribute('title'), /when it ends, this item is closed/);
 
     // A work item's status: Done at once; Dropped asks why first.
     await overlay.locator('[data-todo-toggle="a2"]').click();

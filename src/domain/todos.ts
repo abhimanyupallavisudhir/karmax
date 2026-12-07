@@ -69,6 +69,11 @@ export interface TodoItem {
   /** Blocked: the item of this card (a Needs-you step, a request) or the task
    *  (`#12`, `task_…`) it waits on, which the card links. */
   waitsOn?: string;
+  /** Agent's work: the task that does it (its id). When that task ends tavya
+   *  closes the item — Done when it is done, Dropped ("Cancelled") when it is
+   *  cancelled — and the card's agent hears it (wiki features/task-status §
+   *  Work that ends by itself). */
+  task?: string;
   /** Its place in its group (people drag it); ties fall back to age. */
   position?: number;
   /** Needs you: ticked. Agent's work: status `done`. */
@@ -161,6 +166,8 @@ export interface TodoItemView extends TodoItem {
   archived?: boolean;
   /** The message it came from: the agent's message written as it wrote the item. */
   from?: { messageId: string; at: number };
+  /** The task that does it (`task`), as the console links it: its number and page. */
+  taskLink?: { num?: number; path?: string };
   /** A question asked again, the same or explicitly replaced: `by` is the item
    *  that took its place. Closed (folded, not counted, not answerable). */
   replaced?: { by?: string; at: number };
@@ -278,6 +285,45 @@ export function statusWaitsOn(raw: unknown): string | undefined {
   if (raw === null || raw === '') return undefined;
   if (typeof raw === 'string' && /^(?:#\d{1,9}|task_[A-Za-z0-9]{4,40}|[A-Za-z0-9][A-Za-z0-9._:-]{0,99})$/.test(raw.trim())) return raw.trim();
   throw new TypeError('waits_on must be an item id of this card (a Needs-you step or request) or a task (#12 or its id)');
+}
+
+/** The task that does an item: `#12` (a task of the card's project) or a task's id, resolved by the API; '' or null unlinks it. */
+export function statusTask(raw: unknown): string | undefined {
+  if (raw === null || raw === '') return undefined;
+  if (typeof raw === 'string' && /^(?:#\d{1,9}|task_[A-Za-z0-9]{4,40})$/.test(raw.trim())) return raw.trim();
+  throw new TypeError('task must be the task that does this item: #12 (a task of this project) or its id (task_…)');
+}
+
+/** Who closes the items of a task that ended (wiki features/task-status § Work that ends by itself). */
+export const TASK_END_ACTOR: TodoActor = 'system:task-end';
+/** The note on an item a task's end dropped. */
+export const CANCELLED_NOTE = 'Cancelled';
+export const LEFT_OPEN_NOTE = 'Not done when the task ended';
+
+/**
+ * What a task's end does to one open item of the agent's work (wiki
+ * features/task-status § Work that ends by itself), or undefined to leave it:
+ * - an item the ended task does (`task`), on any card: Done when the task is
+ *   done, Dropped "Cancelled" when it is cancelled — by that task;
+ * - an item of the ended task's own card that no other task does: Dropped,
+ *   "Cancelled" or "Not done when the task ended" — never Done: that the task
+ *   ended says nothing about whether this part of it was done;
+ * - an item another task does keeps following that task.
+ * The card's agent hears it on its next turn, as it hears a person's change.
+ */
+export function settledByTaskEnd(row: TodoRow, ended: { taskId: string; status: 'done' | 'cancelled'; ownCard: boolean }, at: number): TodoRow | undefined {
+  if (row.deletedAt || row.section !== 'work' || todoClosed(row)) return undefined;
+  const doneByIt = row.task === ended.taskId;
+  if (!doneByIt && (!ended.ownCard || row.task)) return undefined;
+  const done = doneByIt && ended.status === 'done';
+  const by = doneByIt ? `task:${ended.taskId}` : TASK_END_ACTOR;
+  const next: TodoRow = { ...row, status: done ? 'done' : 'dropped', done, doneBy: by, doneAt: at, updatedAt: at, changedAt: at };
+  delete next.waitsOn;
+  if (done) delete next.note;
+  else next.note = ended.status === 'cancelled' ? CANCELLED_NOTE : LEFT_OPEN_NOTE;
+  const notice = mergedNotice(row.notice, done ? 'ticked' : 'edited');
+  if (notice && notice !== 'drop') { next.notice = notice; next.noticeBy = by; } else { delete next.notice; delete next.noticeBy; }
+  return next;
 }
 
 /** Ticked, finished, or put aside: not open any more. */
