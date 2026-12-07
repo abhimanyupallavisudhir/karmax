@@ -55,6 +55,8 @@ async function fixture(messages: any[] = TALK, view: object = {}) {
   return { store, api, token, project, source, task, fork };
 }
 const files = (task: { params: any }) => (task.params.files ?? []).map((each: any) => each.name).sort();
+/** What the forked agent was given before: copied into its world, attached to no message of the fork. */
+const context = (task: { params: any }) => (task.params._contextFiles ?? []).map((each: any) => each.name).sort();
 
 describe.each(['sqlite', ...(postgresUrl ? ['postgres'] : [])])('on %s', (database) => {
 beforeEach(() => { backend = database; });
@@ -65,7 +67,8 @@ describe('fork at a message', () => {
     const draft = (await f.fork('a3'));
     expect(draft.params).toMatchObject({ draft: true, prompt: '', 'agent:do': { resumeFrom: { taskId: f.source.id, role: 'do', at: 'a3' } } });
     expect(draft.fork).toMatchObject({ after: 'a3' });
-    expect(files(draft)).toEqual(['before.txt', 'resent.txt']);
+    expect(files(draft)).toEqual([]);
+    expect(context(draft)).toEqual(['before.txt', 'resent.txt']);
     (await f.store.close());
   });
 
@@ -75,7 +78,9 @@ describe('fork at a message', () => {
     expect(draft.params).toMatchObject({ prompt: 'Review this.', images: [IMAGE],
       'agent:do': { provider: 'codex', effort: 'high', resumeFrom: { taskId: f.source.id, role: 'do', at: 'u2' } } });
     expect(draft.fork).toMatchObject({ after: 'a1' });
-    expect(files(draft)).toEqual(['before.txt', 'resent.txt']);
+    // Sent again with its own attachments, which the form shows and may drop; the rest is context.
+    expect(files(draft)).toEqual(['resent.txt']);
+    expect(context(draft)).toEqual(['before.txt']);
     expect((await f.fork('u2', { message: 'Something else.' })).params.prompt).toBe('Something else.');
     (await f.store.close());
   });
@@ -127,7 +132,8 @@ describe('fork at a message', () => {
       payload: { from: { taskId: f.source.id }, role: 'do', native: true } }));
     const draft = (await f.api.forkTaskAgent(f.token, { taskId: child.id, at: 'm0', draft: true }));
     expect(draft.params).toMatchObject({ prompt: 'Go on.', 'agent:do': { resumeFrom: { taskId: f.source.id, role: 'do', at: 'a3' } } });
-    expect(files(draft)).toEqual(['before.txt', 'resent.txt']);
+    expect(files(draft)).toEqual([]);
+    expect(context(draft)).toEqual(['before.txt', 'resent.txt']);
 
     // A fork made at a message keeps that message.
     const pointed = (await f.task('Pointed', [{ id: 'm0', role: 'user', text: 'Again.', ts: T + 9_000 }],

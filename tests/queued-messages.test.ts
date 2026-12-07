@@ -162,7 +162,7 @@ describe('queued messages', () => {
     (await f.store.saveView(f.task.id, f.view({ status: 'cancelled', updatedAt: 2 })));
     const owner = await f.tokenFor('user:owner');
     expect((await f.api.getTaskView(owner, f.task.id))?.actions.some((action) => action.name === 'followUp')).toBe(false);
-    await expect(f.api.postTaskMessage(owner, f.task.id, { text: 'too late' })).rejects.toThrow(/finished/);
+    await expect(f.api.postTaskMessage(owner, f.task.id, { text: 'too late' })).rejects.toThrow(/^This task was cancelled: to carry on, use Fork from here/);
   });
 
   it('messages kept before a restart are delivered by the next one', async () => {

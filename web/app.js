@@ -1267,16 +1267,27 @@ function installInfoDotTips() {
 
 // "Run on <provider> at $X/h": raise a waiting task's price ceiling to what
 // the computer with room costs, and try again now. Delegated: the wait notice re-renders.
+function computerPriceToast(saved, price) {
+  if (saved?.retried) return `Up to ${price}: trying now`;
+  if (saved?.retryAvailable) return `Up to ${price} saved. Press Retry to run it`;
+  return `Up to ${price} saved`;
+}
 function installComputerPriceFix() {
   document.addEventListener('click', async (ev) => {
     const button = ev.target.closest('[data-computer-price]');
     if (!button) return;
     ev.preventDefault();
     button.disabled = true;
+    const price = hourlyPrice(Number(button.dataset.computerPrice));
     try {
-      await api(`/api/tasks/${encodeURIComponent(button.dataset.task)}/computer-price`, { method: 'POST',
+      const saved = await api(`/api/tasks/${encodeURIComponent(button.dataset.task)}/computer-price`, { method: 'POST',
         body: JSON.stringify({ maxPriceMicrosPerHour: Number(button.dataset.computerPrice) }) });
-      toast(`Up to ${hourlyPrice(Number(button.dataset.computerPrice))}: trying now`);
+      // Say what happened: trying now, or saved and Retry is the next step (pramana #230).
+      toast(computerPriceToast(saved, price));
+      if (saved?.retried) {
+        setTimeout(refreshTask, 250);
+        setTimeout(refreshTasks, 400);
+      }
     } catch (error) { toast(plainError(error.message), true); button.disabled = false; }
   });
 }
@@ -16317,8 +16328,9 @@ function conversationPane(v, t) {
   const agentName = esc(t.label || t.role);
   const followUp = (v.actions || []).find((a) => a.name === 'followUp');
   // After Confirm the approved PR lands as it is: a message to the agent
-  // carries the work on in a new task (wiki features/continue-after-confirm).
-  const continues = followUp?.label === 'Continue';
+  // carries the work on in a new task (wiki features/continue-after-confirm):
+  // the main agent's while it lands, any agent's once it is done.
+  const continues = followUp?.label === 'Continue' && (v.stage === 'done' || !t.shared || defaultRecipientFor(v) === 'agent:do');
   const canFollowUp = followUp && (!followUp.roles?.length || followUp.roles.includes(t.role));
   const requestedInput = canFollowUp ? conversationInputRequest(v, entries) : '';
   if (requestedInput && !entries.some((entry) => entry.type === 'input-request' && entry.request.text === requestedInput)) {

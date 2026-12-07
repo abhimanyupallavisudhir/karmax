@@ -130,3 +130,29 @@ it('stops a task whose max price is below every computer that fits with one shor
   expect(ui.errors).toEqual([]);
   await ui.close();
 });
+
+it('says what the price button did: trying now, or saved and press Retry (pramana #230)', async () => {
+  // pramana #230's card, in the release-before-last's words: stopped on "No machine for a day".
+  const said = "No machine for a day: Every computer this task can use at up to $0.332/h is full (Hetzner (tavya's): $0.352/h, above $0.332/h). "
+    + "Waiting for one to free up, or run on Google Cloud (tavya's) at $0.536/h.";
+  let answer: Record<string, unknown> = { maxPriceMicrosPerHour: 536_000, applied: ['computer'], retried: true, retryAvailable: true };
+  const ui = await consolePage({ api: ({ path }) => path === '/api/tasks/t1/computer-price' ? answer : undefined });
+  const press = async () => {
+    await ui.run(`document.querySelectorAll('.toast').forEach((t) => t.remove());
+      document.getElementById('main').innerHTML = taskErrorHtml(${JSON.stringify(said)}, 'p1', 't1');`);
+    await ui.page.getByRole('button', { name: 'Run on Google Cloud at $0.536/h' }).click();
+    const shown = ui.page.locator('.toast span').first();
+    await expect.poll(() => shown.textContent()).not.toBeNull();
+    return shown.textContent();
+  };
+  await ui.run('installComputerPriceFix()');
+  expect(await press()).toBe('Up to $0.536/h: trying now');
+  expect(ui.calls.find((call) => call.path === '/api/tasks/t1/computer-price')?.body).toEqual({ maxPriceMicrosPerHour: 536_000 });
+  // Saved, but nothing tried it: the toast says what to press, never "trying now".
+  answer = { maxPriceMicrosPerHour: 536_000, applied: ['computer'], retried: false, retryAvailable: true };
+  expect(await press()).toBe('Up to $0.536/h saved. Press Retry to run it');
+  answer = { maxPriceMicrosPerHour: 536_000, applied: ['computer'], retried: false, retryAvailable: false };
+  expect(await press()).toBe('Up to $0.536/h saved');
+  expect(ui.errors).toEqual([]);
+  await ui.close();
+});
