@@ -14873,9 +14873,14 @@ async function showArtifactViewer({ name, path, url, view, text, images, refresh
   const more = dialog.querySelector('.artifact-reader-more');
   const nameButton = dialog.querySelector('.artifact-reader-name');
   const links = () => dialog.querySelectorAll('[data-download], [data-new-tab]');
-  let media = null, current = null, refreshedAt = 0, closed = false, leaving = false;
+  let media = null, pdf = null, current = null, refreshedAt = 0, closed = false, leaving = false;
   const point = (href) => href && links().forEach((link) => { link.href = link.hasAttribute('data-download') ? downloadHref(href) : href; });
-  const stopMedia = () => { if (media) { media.removeAttribute('src'); media.load?.(); } media = null; };
+  const stopMedia = () => {
+    if (media) { media.removeAttribute('src'); media.load?.(); }
+    media = null;
+    pdf?.destroy();
+    pdf = null;
+  };
   const showMenu = (open) => {
     dialog.classList.toggle('menu-open', open);
     more.setAttribute('aria-expanded', String(open));
@@ -14891,8 +14896,10 @@ async function showArtifactViewer({ name, path, url, view, text, images, refresh
     nameButton.setAttribute('aria-expanded', 'false');
     dialog.querySelector('#artifact-reader-title').classList.remove('whole');
     dialog.querySelector('#artifact-reader-title').title = item.path || item.name;
-    const frame = item.view === 'pdf' || item.view === 'page';
-    tools.innerHTML = `${item.links || ''}${item.view === 'markdown' && item.tex !== false ? texToggleHtml(false, 'Typeset math') : ''}${frame
+    // A PDF is drawn here by pdf.js (web/pdf-view.js): its page, zoom, contents
+    // and find join this header; a new tab still offers the browser's own viewer.
+    const frame = item.view === 'page';
+    tools.innerHTML = `${item.view === 'pdf' ? '<span class="pdf-controls"></span>' : ''}${item.links || ''}${item.view === 'markdown' && item.tex !== false ? texToggleHtml(false, 'Typeset math') : ''}${frame || item.view === 'pdf'
       ? `<a class="artifact-tool icon-only" data-new-tab target="_blank" rel="noopener" title="Open in a new tab">${ICON.external}<span class="artifact-tool-label">Open in a new tab</span></a>` : ''}
       <a class="artifact-tool icon-only" data-download title="Download">${ICON.download}<span class="artifact-tool-label">Download</span></a>`;
     point(item.url);
@@ -14913,10 +14920,8 @@ async function showArtifactViewer({ name, path, url, view, text, images, refresh
       const pre = document.createElement('pre');
       pre.textContent = item.text;
       content.appendChild(pre);
-    } else if (item.view === 'pdf' && navigator.pdfViewerEnabled === false) {
-      // A browser that shows no PDF in a page (a phone's) hands it to its own viewer.
-      content.innerHTML = `<div class="artifact-handoff"><span class="artifact-handoff-mark" aria-hidden="true">PDF</span><span class="artifact-handoff-name">${esc(item.name)}</span>
-        <a class="btn primary" href="${esc(safeHref(item.url))}" target="_blank" rel="noopener">${ICON.external} Open</a></div>`;
+    } else if (item.view === 'pdf') {
+      mountPdf(item, item.url, false);
     } else if (frame) {
       const frameEl = document.createElement('iframe');
       frameEl.title = item.name;
@@ -14952,6 +14957,34 @@ async function showArtifactViewer({ name, path, url, view, text, images, refresh
     }
     if (gallery) dialog.querySelector('.artifact-reader-count').textContent = `${gallery.at + 1} / ${gallery.order.length}`;
   };
+  // A browser too old for pdf.js hands the file to its own viewer; a signed
+  // URL that expired is asked for again, once.
+  function mountPdf(item, url, retried) {
+    const host = document.createElement('div');
+    host.className = 'pdf-host';
+    content.replaceChildren(host);
+    const handoff = () => {
+      if (closed || current !== item) return;
+      content.innerHTML = `<div class="artifact-handoff"><span class="artifact-handoff-mark" aria-hidden="true">PDF</span><span class="artifact-handoff-name">${esc(item.name)}</span>
+        <a class="btn primary" href="${esc(safeHref(url))}" target="_blank" rel="noopener">${ICON.external} Open</a></div>`;
+    };
+    FV.loadPdfView().then((viewer) => {
+      if (closed || current !== item) return;
+      pdf = viewer.mount(host, {
+        url, name: item.name, controls: tools.querySelector('.pdf-controls'),
+        onError: async (_message, error) => {
+          if (retried || !item.refresh || closed || current !== item || !/Response|Missing|Unexpected/.test(error?.name || '')) return;
+          try {
+            const next = await item.refresh();
+            if (closed || current !== item) return;
+            point(next.url);
+            pdf?.destroy();
+            mountPdf(item, next.url, true);
+          } catch { /* the viewer already says it could not load */ }
+        },
+      });
+    }, handoff);
+  }
   let stepping = 0;
   const step = async (delta) => {
     if (!gallery) return;

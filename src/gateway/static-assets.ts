@@ -28,6 +28,11 @@ const UNPUBLISHED = /\.test\.cjs$/;
  *  file web/markdown.js also integrity-checks. */
 export const MATHJAX_SCRIPT_SOURCE = 'https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/';
 
+/** A shared snapshot of project files (/share/files/…, web/shared-files.js):
+ *  no sign-in, its own reads only. A PDF is drawn by pdf.js, whose worker
+ *  (/vendor/pdfjs) comes from this origin. */
+export const SHARED_FILES_CONTENT_SECURITY_POLICY = `default-src 'none'; script-src 'self' ${MATHJAX_SCRIPT_SOURCE}; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' blob:; media-src 'self'; worker-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'`;
+
 /** The console shell's policy for a request to `host`. Script runs only from
  *  this origin and the pinned MathJax path: no inline script, no eval.
  *  Agent-authored documents (review HTML, HTML artifacts) are separate responses
@@ -83,6 +88,17 @@ const SERVICE_WORKER = 'service-worker.js';
 export const SERVICE_WORKER_CONTENT_SECURITY_POLICY =
   "default-src 'none'; connect-src 'self'; img-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 
+/**
+ * pdf.js parses a PDF in a module worker (web/pdf-view.js), which runs under
+ * its own script's policy where the browser follows CSP3, and tavya.io's proxy
+ * gives an answer without one `default-src 'none'`. The worker loads its image
+ * decoders' JS fallbacks from this origin and compiles their WASM; everything
+ * else it needs (the PDF, CMaps, fonts, the WASM bytes) the page fetches for it.
+ */
+export const PDF_WORKER = 'vendor/pdfjs/pdf.worker.min.mjs';
+export const PDF_WORKER_CONTENT_SECURITY_POLICY =
+  "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+
 /** `host` is the request's Host header, for the console shell's policy. */
 export function staticAssetHeaders(file: string, host?: string): Record<string, string> {
   const headers: Record<string, string> = {
@@ -103,6 +119,8 @@ export function staticAssetHeaders(file: string, host?: string): Record<string, 
     headers['x-frame-options'] = 'SAMEORIGIN';
   } else if (path.basename(file) === SERVICE_WORKER) {
     headers['content-security-policy'] = SERVICE_WORKER_CONTENT_SECURITY_POLICY;
+  } else if (file.split(path.sep).join('/').endsWith(`/${PDF_WORKER}`)) {
+    headers['content-security-policy'] = PDF_WORKER_CONTENT_SECURITY_POLICY;
   }
   return headers;
 }
