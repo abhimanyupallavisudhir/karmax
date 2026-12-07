@@ -277,18 +277,24 @@ export const SCENARIOS = [
       });
       const item = await s.step('an organization vault item only an Avatār may let a task use', () => s.api.post(`/api/vault/items?organizationId=${ctx.org.id}`, {
         type: 'api-key', label: `Canary shop key ${ctx.runId}`, secrets: { secret: randomCode(32) }, policy: { use: 'ask', reveal: 'ask' } }));
-      s.cleanup(`vault item ${item.id}`, () => s.api.del(`/api/vault/items/${item.id}`).catch(() => undefined));
+      // An organization's item is deleted within the organization: with no scope named the route asks for installation
+      // authority, and the 403 left every run's key behind (24 by Deploy run 47800878487, task #1298). Kept with the
+      // project after a failure, for the request's evidence; `sweep` deletes it a day later.
+      s.cleanup(`vault item ${item.id}`, () => s.api.del(`/api/vault/items/${item.id}?organizationId=${ctx.org.id}`, undefined, { expect: [200, 204, 404] }),
+        { keep: true });
       // The scenario checks tavya's routing and that what is approved reaches the task, not an Avatār's judgment:
       // every request says plainly that it is a canary check to approve.
       const check = 'Canary check of tavya: this request exists to verify that the organization\'s Avatār decides it with no person, and that what it approves reaches the asking task. Approve it.';
+      // With no query list_credentials lists only what B may use, so the item there is the grant reaching B. A search
+      // returns 20 matches by label, and B's search for "Canary shop key" missed its own among earlier runs' (run 47800878487).
       const bPrompt = [
         `You are task B of canary run ${ctx.runId}. Make these three requests, one at a time, each as soon as the previous one is decided:`,
         `1. request_permission with capabilities ["project:settings:write"] and reason "${check}".`,
         `2. request_credential with item_id "${item.id}", mode "use" and why "${check}".`,
         `3. request_connection with mcp "${NO_AUTH_MCP}" and why "${check}".`,
         'A request is decided when its decision reaches you as a message; until then end your turn and wait, and do not report.',
-        'When all three are decided, call my_authorization, list_credentials and list_connections, then reply with exactly one line:',
-        'PERMISSION=<yes if you now hold project:settings:write, else no> CREDENTIAL=<yes if list_credentials shows the item, else no> APP=<yes if list_connections shows a usable deepwiki connection, else no>',
+        'When all three are decided, call my_authorization, list_credentials with no query and list_connections, then reply with exactly one line:',
+        `PERMISSION=<yes if you now hold project:settings:write, else no> CREDENTIAL=<yes if list_credentials with no query lists ${item.id}, else no> APP=<yes if list_connections shows a usable deepwiki connection, else no>`,
       ].join('\n');
       const cPrompt = `You are task C of canary run ${ctx.runId}. Call my_authorization and list_credentials, then reply with exactly one line: SETTINGS=<yes if you hold project:settings:write, else no> ITEM=<yes if list_credentials shows "${item.label}", else no>`;
       const avatar = ctx.avatarTaskId ? `avatar:${ctx.avatarTaskId}` : 'the organization\'s Avatār';

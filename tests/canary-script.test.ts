@@ -8,7 +8,7 @@ import { LONG_STEP, REDONE_AFTER_RESUME, SCENARIOS, UNPLACED_AVATAR_CALL, chainR
 import redoneEvents from './fixtures/canary-resize-redone.json';
 import { CLAUDE_NON_STREAMING_MAX_TOKENS } from '../src/agent/effort.js';
 // @ts-expect-error plain ESM script without types
-import { readQuarantine } from '../scripts/canary/canary.mjs';
+import { readQuarantine, sweep } from '../scripts/canary/canary.mjs';
 
 const NOW = Date.parse('2026-12-03T12:00:00Z');
 const ago = (minutes: number) => new Date(NOW - minutes * 60_000).toISOString();
@@ -206,6 +206,51 @@ describe('the canary report', () => {
     expect(routes[0]).toBe('/api/projects/proj_shop/tasks?includeArchived=1');
     const scenario = SCENARIOS.find((candidate: { id: string }) => candidate.id === 'avatar-chain');
     expect(String(scenario.run), 'every lookup of the chain\'s tasks goes through findProjectTask/projectTasks').not.toMatch(/\/tasks`\)/);
+  });
+
+  // Deploy run 47800878487: every run's "Canary shop key" stayed behind, as its delete named no organization and was
+  // refused (403) in silence. With 24 of them, B's list_credentials {query: "Canary shop key"} (20 matches, by label)
+  // left out its own, and B reported CREDENTIAL=no although the Avatār had approved it.
+  it('avatar-chain deletes its vault item within the organization, and B checks it without a search', async () => {
+    const cleanups: { what: string; undo: () => Promise<unknown>; keep: boolean }[] = [];
+    const deleted: { route: string; options: unknown }[] = [];
+    const api = {
+      post: async (route: string, body: Record<string, unknown>) => ( route.startsWith('/api/vault/items') ? { id: 'vi_key' } : { id: 'proj_shop', name: body.name }),
+      put: async () => ({}),
+      del: async (route: string, _body: unknown, options: unknown) => { deleted.push({ route, options }); return { deleted: true }; },
+    };
+    const s = {
+      api, step: async (_name: string, run: () => unknown) => run(),
+      cleanup: (what: string, undo: () => Promise<unknown>, { keep = false } = {}) => cleanups.push({ what, undo, keep }),
+      track: () => { throw new Error('stop'); },
+    };
+    const ctx = { runId: 'run1', org: { id: 'org_canary' }, ceo: { id: 'task_ceo' }, ceoProject: { id: 'proj_ceo' }, avatarTaskId: 'task_avatar', deleteProject: async () => undefined };
+    const scenario = SCENARIOS.find((candidate: { id: string }) => candidate.id === 'avatar-chain');
+    await expect(scenario.run(s, ctx)).rejects.toThrow('stop');
+    const item = cleanups.find((entry) => entry.what === 'vault item vi_key')!;
+    expect(item.keep, 'kept with its project after a failure, for the evidence').toBe(true);
+    await item.undo();
+    expect(deleted).toEqual([{ route: '/api/vault/items/vi_key?organizationId=org_canary', options: { expect: [200, 204, 404] } }]);
+    expect(String(scenario.run)).toContain('list_credentials with no query lists ${item.id}');
+  });
+
+  it('sweeps earlier runs\' shop keys a day old, in their organization', async () => {
+    const now = Date.UTC(2026, 11, 7, 12);
+    const hour = 60 * 60_000;
+    const items = [
+      { id: 'vi_old', label: 'Canary shop key 12032346', provenance: { at: now - 4 * 24 * hour } },
+      { id: 'vi_fresh', label: 'Canary shop key 12071035-961fd72', provenance: { at: now - 2 * hour } },
+      { id: 'vi_other', label: 'Canary grant 12032346', provenance: { at: now - 4 * 24 * hour } },
+    ];
+    const deleted: string[] = [];
+    const api = {
+      get: async (route: string) => route.startsWith('/api/vault/items') ? (expect(route).toBe('/api/vault/items?organizationId=org_canary'), items) : [],
+      request: async (method: string, route: string) => { if (method === 'DELETE') deleted.push(route); return { status: 200 }; },
+    };
+    const logged: string[] = [];
+    await sweep(api, { id: 'org_canary' }, (line: string) => logged.push(line), now);
+    expect(deleted).toEqual(['/api/vault/items/vi_old?organizationId=org_canary']);
+    expect(logged).toEqual(['Swept Canary shop key 12032346 from an earlier run (200)']);
   });
 
   it('has a scenario for every class the owner asked for, each naming what it would have caught', () => {
