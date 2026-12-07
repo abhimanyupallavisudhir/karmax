@@ -112,5 +112,17 @@
     "package": "tar",
     "reason": "node-tar reading (Parser via tar.t / tar.x): maxDecompressionRatio is checked only after zlib has inflated a whole written chunk, zstd/brotli are auto-sniffed, and data after the EOF marker is buffered without draining, so a small untrusted archive exhausts memory, published 2026-12-05, fixed only in tar 8 (a major version). tar 7.5.24 comes only through @daytona/sdk and e2b, which call tar.create (packing an upload) and only for a local build context, which tavya never gives them (its E2B templates and Daytona images are built from a base and commands); neither parses or extracts an archive, and tavya's own code runs the tar command, not this library. Remove once both SDKs accept tar 8 (e2b 2.67.1 still requires ^7.5.23; tar 8 drops Node streams, so it cannot be forced under e2b).",
     "expires": "2027-01-15"
+  },
+  {
+    "id": "GHSA-5qxq-cgm8-6j7r",
+    "package": "tar",
+    "reason": "node-tar async extraction (Unpack's path reservations): a deep symlink linkpath reaches the quadratic getDirs() and exhausts the heap uncatchably, published 2026-12-07, fixed only in tar 8 (a major version). tar 7.5.24 comes only through @daytona/sdk and e2b, which call tar.create (packing an upload) and only for a local build context, which tavya never gives them (its E2B templates and Daytona images are built from a base and commands); neither parses or extracts an archive, and tavya's own code runs the tar command, not this library. Remove once both SDKs accept tar 8: e2b 2.67.1 still requires ^7.5.23 (@daytona/sdk 2.8.0 accepts ^8.0.0), and tar 8 cannot be forced over them: its create() without a file returns a web ReadableStream, which @daytona/sdk 0.218's ObjectStorage pipes as a Node stream (checked 2026-12-07).",
+    "expires": "2027-01-15"
+  },
+  {
+    "id": "GHSA-343g-5v7x-x325",
+    "package": "tar",
+    "reason": "node-tar async extraction (path reservation): an uncapped linkpath drives the quadratic getDirs() to an uncatchable out-of-memory, published 2026-12-07, fixed only in tar 8 (a major version). tar 7.5.24 comes only through @daytona/sdk and e2b, which call tar.create (packing an upload) and only for a local build context, which tavya never gives them (its E2B templates and Daytona images are built from a base and commands); neither parses or extracts an archive, and tavya's own code runs the tar command, not this library. Remove once both SDKs accept tar 8: e2b 2.67.1 still requires ^7.5.23 (@daytona/sdk 2.8.0 accepts ^8.0.0), and tar 8 cannot be forced over them: its create() without a file returns a web ReadableStream, which @daytona/sdk 0.218's ObjectStorage pipes as a Node stream (checked 2026-12-07).",
+    "expires": "2027-01-15"
   }
 ]
