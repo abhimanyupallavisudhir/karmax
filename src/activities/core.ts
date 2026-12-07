@@ -1,7 +1,8 @@
 import { prepareRelaySession, relayBrowser, relayPromptNote } from '../agent/relay-session.js';
 import { SignInHandovers } from '../platform/sign-in-handover.js';
 import { reviewedBy } from '../domain/sub-task-responses.js';
-import { ANY_PROVIDER, applyComputer, isAnyProvider, isCloudProvider, isComputerless, machineShape, normalizeComputer, withoutCheckoutsIfComputerless, worldMachine, type MachineShape } from '../domain/computer.js';
+import { ANY_PROVIDER, applyComputer, isAnyProvider, isCloudProvider, isComputerless, machineShape, normalizeComputer, withoutCheckoutsIfComputerless, worldMachine, type MachineShape,
+  MAX_PRICE_BY_PARAM } from '../domain/computer.js';
 import { computerlessApiKey, computerlessModelNeed, runsLoginCli } from '../agent/computerless.js';
 import { LoginSandboxes, type LoginSandbox } from '../agent/login-sandbox.js';
 import { taskEnded } from '../world/task-ended.js';
@@ -195,7 +196,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { manifest, roleCeiling } from '../contrib/manifests.js';
 import { assembleTaskInput } from '../platform/params.js';
-import { childComputer, inheritedAgent, subTaskParams } from '../platform/agent-params.js';
+import { childComputer, childPriceBy, inheritedAgent, subTaskParams } from '../platform/agent-params.js';
 import { allows, attenuate, CHILD_TASK_CEILING, IRREVERSIBLE_CAPABILITIES, withoutCapabilities } from '../platform/capabilities.js';
 import { Provider, Message, TaskInput, TaskView, AgentRole, remotePolicyOf, landingAuthorityOf, type Repository, type TaskPullRequest,
   type GitHubMergeAuthorization, type GithubLandingParticipant, type LandingAuthority, type UpstreamProposal, type SubTaskRequest, type SubTaskResponse, type TaskRecord, type WorldHandleRef, type AdoptedRepositories, type KeptWorkspace, type FileRef, type ImageRef } from '../domain/types.js';
@@ -2577,6 +2578,9 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       child = (await store.getTask(draft.id))!;
       (await record(args.parentTaskId, 'subtask.started', { childTaskId: child.id, title: args.title }));
     } else {
+      // Who set its max price: its parent's setter while it is the parent's.
+      const priceBy = childPriceBy(parent?.params, normalizeComputer(args.params?.computer),
+        { by: `task:${args.parentTaskId}`, label: `#${parent?.num ?? args.parentTaskId}'s agent`, at: Date.now() });
       child = (await store.createTask({
         projectId: args.projectId,
         idempotencyKey,
@@ -2584,7 +2588,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         title: args.title,
         workflow: 'software-dev',
         workflowVersion: parent?.workflowVersion ?? '1.0.0',
-        params: childParams,
+        params: { ...childParams, ...(priceBy ? { [MAX_PRICE_BY_PARAM]: priceBy } : {}) },
         parentTaskId: args.parentTaskId,
         createdBy: { kind: 'task-agent', taskId: args.parentTaskId, role: 'do' },
         assignee: { kind: 'task-agent', taskId: args.parentTaskId, role: 'do' },

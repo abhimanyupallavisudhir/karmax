@@ -75,7 +75,8 @@ import { assertComputerFits, diskGrowsAtStart, MAX_PRICE_TOO_LOW, providerLabel 
 import { MANAGED_COMPUTE } from '../world/connections.js';
 import { taskProvider } from '../world/task-provider.js';
 import { ANY_PROVIDER, applyComputer, assertInFlightComputerEdit, computerOf, computerResizable, describeMachine, isAnyProvider, isComputerless, machineShape, normalizeComputer, sameMachine,
-  type ComputerSpec, type MachineShape, worldMachine, LOCAL_WORLD_KINDS, NO_COMPUTER, runsOnHost } from '../domain/computer.js';
+  type ComputerSpec, type MachineShape, worldMachine, LOCAL_WORLD_KINDS, NO_COMPUTER, runsOnHost,
+  MAX_PRICE_BY_PARAM, maxPriceSetter, type MaxPriceSetter } from '../domain/computer.js';
 import { resolveParamsLayers, assembleTaskInput, projectSettingsFor, globalSettingsFor, effectiveRepos, ValueMap } from './params.js';
 import { splitSharedSettings } from '../domain/shared-settings.js';
 import { coordinatorRetryMinutes, coordinatorSetting, normalizeCoordinatorSetting, coordinatorRolePrompt, rolePromptMarkerFor,
@@ -95,7 +96,7 @@ import { ensureOrganizationWiki, organizationWikiPublishTarget } from '../wiki/o
 import { commitProjectWiki, wikiPageAt, ensureProjectWikiRepository, fetchProjectWikiBranch, mutateAndPublishProjectWiki, projectWikiBranches, projectWikiBranchView, removeProjectWikiRepository, serializeProjectWikiOperation, WikiBranchMissing, PROJECT_WIKI_BRANCH } from '../wiki/repository.js';
 import { applyAgentSpec, defaultModel, defaultEffort, ProfileResolver, profileVisibleTo } from '../agent/profiles.js';
 import { defaultAgentProfile } from './readiness.js';
-import { computerRoute, quotedComputer, readQuote, type ComputeQuote } from './computer-route.js';
+import { assertQuote, computerRoute, readQuote, type ComputeQuote } from './computer-route.js';
 import { capacityCause, type RoutePreview, type RouterConnections } from '../world/compute-router.js';
 import { setupDataNeed } from '../world/data-disk.js';
 import { outgrownDiskGb } from '../domain/disk-growth.js';
@@ -157,7 +158,7 @@ import { CEO_PRINCIPAL, ensureCeo, untouchedCeoDraft } from './ceo.js';
 import { acceptsQueuedMessages, parsePending, pendingForView, pendingMessagesKey, PENDING_MESSAGES_PREFIX, QUEUED_FOLLOW_UP_ACTION, type PendingMessage, type SentMessage } from './pending-messages.js';
 import type { AccountLeaseAnswer, AccountQueueView } from '../coordinators/account.js';
 import type { SchedulingQueueTask, SchedulingQueueView } from '../scheduling/view.js';
-import { assertAgentSpec, childComputer, subTaskParams } from './agent-params.js';
+import { assertAgentSpec, childComputer, childPriceBy, inheritedComputer, subTaskParams } from './agent-params.js';
 import { CALLED_AGENT_FIELD, agentSpecsByParticipant, authorityKey, normalizeAgentAuthority, type StoredAgentAuthorization } from './agent-authority.js';
 import { continuesInNewTask, forkConversation, forkCut, forkSourceRole, type ForkCut } from '../domain/forks.js';
 import { forkFilesFor, sourceConversation } from '../world/fork-files.js';
@@ -391,6 +392,11 @@ const acceptedActionKey = (taskId: string) => `accepted-action:${taskId}`;
 /** A draft, a task armed on a trigger, or a repeatable series: what has no workflow of its own yet. */
 function unstarted(task: Pick<TaskRecord, 'params'> | undefined): boolean {
   return !!task && taskUnstarted(task.params);
+}
+
+/** `_maxPriceBy` as params to spread: nothing when there is no setter. */
+function withPriceBy(setter: MaxPriceSetter | undefined): Record<string, MaxPriceSetter> {
+  return setter ? { [MAX_PRICE_BY_PARAM]: setter } : {};
 }
 
 function stripPlatformMetadata<T extends Record<string, unknown>>(params: T): T {
@@ -1774,7 +1780,7 @@ export class KarmaxApi {
   async setComputerPrice(token: string, taskId: string, maxPriceMicrosPerHour: number | null): Promise<{ maxPriceMicrosPerHour: number | null; applied: string[] }> {
     const task = (await this.deps.store.getTask(taskId));
     if (!task) throw new NotFoundError(`no task ${taskId}`);
-    await this.require(token, 'edit_task', { projectId: task.projectId, taskId });
+    const caller = (await this.require(token, 'edit_task', { projectId: task.projectId, taskId }));
     if (maxPriceMicrosPerHour !== null && (!Number.isSafeInteger(maxPriceMicrosPerHour) || maxPriceMicrosPerHour < 0))
       throw new ValidationError('maxPriceMicrosPerHour must be a whole number of USD micros, or null for no ceiling');
     let own: ComputerSpec = {};
@@ -1783,7 +1789,10 @@ export class KarmaxApi {
     const next = { ...rest, ...(maxPriceMicrosPerHour !== null ? { maxPriceMicrosPerHour } : {}) };
     // A draft (or a waiting task) has no running workflow: its stored Computer is all there is.
     if (task.params?.draft || !task.lastView) {
-      (await this.deps.store.patchTaskParams(taskId, { computer: Object.keys(next).length ? next as ValueMap[string] : null }));
+      const priceBy = maxPriceSetter({ price: own.maxPriceMicrosPerHour, setter: task.params?.[MAX_PRICE_BY_PARAM] as MaxPriceSetter | undefined },
+        maxPriceMicrosPerHour ?? undefined, await this.priceSetter(caller));
+      (await this.deps.store.patchTaskParams(taskId, { computer: Object.keys(next).length ? next as ValueMap[string] : null,
+        [MAX_PRICE_BY_PARAM]: priceBy ?? null }));
       return { maxPriceMicrosPerHour, applied: ['computer'] };
     }
     const { applied } = await this.updateParams(token, taskId, { computer: next as ValueMap[string] }, { priceAsGiven: true });
@@ -1917,6 +1926,19 @@ export class KarmaxApi {
   /** A call made for a person other than the asking task's (callAvatar's
    * `person`: a person's own Avatār deciding for their items), by caller. */
   private calledForPerson = new WeakMap<ScopedToken, string>();
+
+  /** Who `caller` is, as a task's max price records it (`_maxPriceBy`):
+   * a task's agent, else its person. */
+  private async priceSetter(caller: ScopedToken): Promise<MaxPriceSetter> {
+    const at = Date.now();
+    if (caller.kind === 'agent' && caller.taskId && caller.taskId !== '*') {
+      const task = (await this.deps.store.getTask(caller.taskId));
+      return { by: `task:${caller.taskId}`, label: `#${task?.num ?? caller.taskId}'s agent`, at };
+    }
+    const userId = caller.humanSubject?.userId;
+    const label = userId ? (await this.deps.store.userDisplayName(userId)) : undefined;
+    return { by: userId ? `user:${userId}` : caller.principal, ...(label ? { label } : {}), at };
+  }
 
   private async humanBehind(caller: ScopedToken, taskId?: string): Promise<string | undefined> {
     return this.calledForPerson.get(caller) ?? caller.humanSubject?.userId
@@ -2218,14 +2240,16 @@ export class KarmaxApi {
        *  every other argument overrides it, `params` field by field. */
       templateId?: string;
       /** The computer quote a person saw (GET …/computer-route): a start that
-       * would now cost more is refused (409, with the new quote); otherwise
-       * its price becomes the task's ceiling (wiki features/compute-routing § Quote). */
+       * would now cost more is refused (409, with the new quote). Only checked:
+       * it never becomes the task's max price (wiki features/compute-routing § Quote). */
       computerQuote?: ComputeQuote;
     },
     receivedAt?: { monoMs: number; wallMs: number },
     /** Platform-internal: the role an Avatār called in from a route plays
      * (callAvatar). Never taken from a request. */
-    internal: { avatarRole?: AvatarRole; person?: string } = {},
+    internal: { avatarRole?: AvatarRole; person?: string;
+      /** A copy's source (continueTask): its max price and who set it, kept by the copy. */
+      maxPriceFrom?: { price?: number; setter?: MaxPriceSetter } } = {},
   ): Promise<TaskRecord & { authorizationGap?: AuthorizationGap & { participant?: string };
     authorizationRequest?: { id: string; audience: string[] } }> {
     if (args.templateId) {
@@ -2428,13 +2452,13 @@ export class KarmaxApi {
     // effective list the world will. An empty list is a supported zero-repo run.
     if (!args.draft) (await this.assertRepositoriesValid(manifest, project, resolved));
     if (!args.draft) (await this.assertTargetsExist(project, resolved, taskOverrides._forkWorld));
-    // Started with the quote its person saw: not if it now costs more; the quote is its ceiling.
+    // Started with the quote its person saw: not if it now costs more. An
+    // estimate only: the task's max price is whatever its Computer sets.
+    const ownComputer = normalizeComputer(taskOverrides.computer);
     const quote = readQuote(args.computerQuote);
-    if (!args.draft && quote) {
-      const computer = await quotedComputer(this.routeDeps(), project, await this.deps.store.effectiveProjectConfig(project),
-        normalizeComputer(taskOverrides.computer), quote);
-      if (computer) taskOverrides.computer = computer as ValueMap[string];
-    }
+    if (!args.draft && quote)
+      (await assertQuote(this.routeDeps(), project, applyComputer(await this.deps.store.effectiveProjectConfig(project), ownComputer), quote));
+    const priceBy = maxPriceSetter(internal.maxPriceFrom, ownComputer?.maxPriceMicrosPerHour, await this.priceSetter(caller));
 
     const title = args.title?.trim() || derivedTaskTitle({ ...resolved, coordinator: taskOverrides.coordinator });
     const rolePrompt = coordinatorRoleMarker(taskOverrides, String(taskOverrides.prompt ?? resolved.prompt ?? ''));
@@ -2494,6 +2518,7 @@ export class KarmaxApi {
             ...(limited ? { attenuationAccepted: acceptsTaskAttenuation } : {}) },
           ...(githubAccountId ? { _githubAccountId: githubAccountId } : {}),
           ...(internal.avatarRole ? { _avatarRole: internal.avatarRole } : {}),
+          ...(priceBy ? { [MAX_PRICE_BY_PARAM]: priceBy } : {}),
           ...(rolePrompt ? { [ROLE_PROMPT_PARAM]: rolePrompt } : {}),
           ...(repeatable ? { repeatable: true } : {}),
         },
@@ -3446,7 +3471,8 @@ export class KarmaxApi {
       title,
       workflow: 'software-dev',
       workflowVersion: parent.workflowVersion ?? '1.0.0',
-      params: { ...params, ...(computer ? { computer } : {}), prompt, draft: true },
+      params: { ...params, ...(computer ? { computer } : {}), prompt, draft: true,
+        ...withPriceBy(childPriceBy(parent.params, computer, await this.priceSetter(caller))) },
       parentTaskId,
       createdBy: ownAgent ? parentAgent : (await this.taskCreator(caller, parent.projectId)) ?? parentAgent,
       ...(ownAgent ? {} : await this.creationVia(caller)),
@@ -3497,7 +3523,7 @@ export class KarmaxApi {
     const stored = (await this.deps.store.getTask(taskId));
     // Its forks answer, review and decide; the Avatār itself never runs.
     if (stored?.params?.judge) throw new ValidationError('The project’s Avatār is never run: its forks decide the requests routed to it');
-    // Started with the quote its person saw (createTask's computerQuote).
+    // Started with the quote its person saw (createTask's computerQuote): not if it now costs more.
     const quote = readQuote(options.computerQuote);
     if (quote && stored?.params?.draft) {
       await this.require(token, 'create_task', { projectId: stored.projectId, taskId });
@@ -3505,9 +3531,7 @@ export class KarmaxApi {
       if (project) {
         let own: ComputerSpec | undefined;
         try { own = normalizeComputer(stored.params.computer); } catch { own = undefined; }
-        const computer = await quotedComputer(this.routeDeps(), project, await this.deps.store.effectiveProjectConfig(project), own, quote);
-        if (computer?.maxPriceMicrosPerHour !== own?.maxPriceMicrosPerHour)
-          (await this.deps.store.patchTaskParams(taskId, { computer: computer as ValueMap[string] }));
+        (await assertQuote(this.routeDeps(), project, applyComputer(await this.deps.store.effectiveProjectConfig(project), own), quote));
       }
     }
     const awaited = stored?.params?._awaitingApproval;
@@ -5725,6 +5749,12 @@ export class KarmaxApi {
       ...Object.fromEntries(Object.entries(task.params).filter(([key]) => key.startsWith('_'))),
     };
     const base: Record<string, unknown> = opts.replace ? { ...meta, ...params } : { ...task.params, ...params };
+    // Who set its max price: kept while the price is, its editor's once it changes.
+    const priceOf = (value: unknown) => { try { return normalizeComputer(value)?.maxPriceMicrosPerHour; } catch { return undefined; } };
+    const priceBy = maxPriceSetter({ price: priceOf(task.params?.computer), setter: task.params?.[MAX_PRICE_BY_PARAM] as MaxPriceSetter | undefined },
+      priceOf(base.computer), await this.priceSetter(caller));
+    if (priceBy) base[MAX_PRICE_BY_PARAM] = priceBy;
+    else delete base[MAX_PRICE_BY_PARAM];
     // Kept as stored, read as it is now (a judge saved before 2026-12-02 named retired duties).
     if (params.judge === undefined && base.judge) base.judge = storedJudge(base.judge);
     if (project) (await this.assertAvatarSetting(caller, project, base, taskId));
@@ -10569,7 +10599,8 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
       credentialPolicies: previous.credentialPolicies,
       permissionGrants: previous.permissionGrants,
       ...(triggered && source.createdBy ? { createdBy: source.createdBy } : {}),
-    });
+    }, undefined, { maxPriceFrom: { price: inheritedComputer(source.params)?.maxPriceMicrosPerHour,
+      setter: source.params?.[MAX_PRICE_BY_PARAM] as MaxPriceSetter | undefined } });
     if (holdsKeys) (await this.deps.store.moveKeyedRuns(taskId, continued.id));
     return continued;
   }
@@ -11499,6 +11530,7 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     const project = (await this.deps.store.getProject(task.projectId));
     const computerBefore = project && Object.prototype.hasOwnProperty.call(patch, 'computer')
       ? (await this.deps.store.effectiveTaskConfig(project, taskId)) : undefined;
+    let priceBy: MaxPriceSetter | undefined;
     if (project && computerBefore) {
       if (!computerResizable(task.lastView)) throw new ValidationError('this task\'s computer can\'t be resized: the task has ended');
       try { assertInFlightComputerEdit(computerOf(computerBefore), normalizeComputer(patch.computer) ?? {}); }
@@ -11510,25 +11542,16 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
       try { own = normalizeComputer(task.params?.computer) ?? {}; } catch { own = {}; }
       const next: ComputerSpec = { ...(own.flavor ? { flavor: own.flavor } : {}), ...(own.network ? { network: own.network } : {}),
         ...(await this.taskComputer(project, { computer: patch.computer })) };
-      // Its price ceiling (wiki features/compute-routing § Quote) stays unless
-      // the edit names one: as it was when the machine asked for is the same,
-      // else at what the new one costs now, where its world is. A resize must
-      // not leave a task waiting at a ceiling its new size can never meet,
-      // nor drop the ceiling that keeps Any from a dearer provider.
-      // A ceiling cleared on purpose (null) is gone.
+      // Its max price (wiki features/compute-routing § Max price) is what
+      // someone set, so an edit that names none keeps it as it is — a resize
+      // never re-prices it — and only null clears it. A size it can't buy
+      // stops the task for a person with Allow / Run on (#1297).
       const cleared = (patch.computer as { maxPriceMicrosPerHour?: unknown } | null)?.maxPriceMicrosPerHour === null;
-      if (next.maxPriceMicrosPerHour == null && own.maxPriceMicrosPerHour != null && !options.priceAsGiven && !cleared) {
-        const same = (['provider', 'cpu', 'memoryMb', 'diskGb', 'region'] as const).every((key) => next[key] === own[key]);
-        let price = own.maxPriceMicrosPerHour;
-        if (!same) {
-          const world = await this.deps.store.currentWorld(taskId);
-          const route = await computerRoute(this.routeDeps(), project, applyComputer(await this.deps.store.effectiveProjectConfig(project), next),
-            { taskId, ...(world ? { worldKind: world.kind } : {}) }).catch(() => undefined);
-          if (route?.quote) price = route.quote.priceMicrosPerHour;
-        }
-        next.maxPriceMicrosPerHour = price;
-      }
+      if (next.maxPriceMicrosPerHour == null && own.maxPriceMicrosPerHour != null && !options.priceAsGiven && !cleared)
+        next.maxPriceMicrosPerHour = own.maxPriceMicrosPerHour;
       patch.computer = Object.keys(next).length ? next : null;
+      priceBy = maxPriceSetter({ price: own.maxPriceMicrosPerHour, setter: task.params?.[MAX_PRICE_BY_PARAM] as MaxPriceSetter | undefined },
+        next.maxPriceMicrosPerHour, await this.priceSetter(caller));
     }
     // An in-flight edit can introduce a `resumeFrom` pointer at another task —
     // the same source-side conversation check as createTask/updateArmedParams.
@@ -11593,7 +11616,7 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
       // checkpoint restore, a retry's world). A world made before machines were
       // recorded learns the size it was made at, so the sweep can see the change.
       if (computerBefore) {
-        (await this.deps.store.patchTaskParams(taskId, { computer: patch.computer }));
+        (await this.deps.store.patchTaskParams(taskId, { computer: patch.computer, [MAX_PRICE_BY_PARAM]: priceBy ?? null }));
         const world = (await this.deps.store.currentWorld(taskId));
         if (world && !world.meta?.computer && !LOCAL_WORLD_KINDS.includes(world.kind))
           (await this.deps.store.updateWorldMeta(world, { computer: machineShape(computerBefore) }).catch(() => undefined));

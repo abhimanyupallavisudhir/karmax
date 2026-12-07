@@ -397,7 +397,7 @@ describe('the API', () => {
     expect((await json('GET', `/api/projects/${p.id}/computer-route?cpu=999`)).status).toBe(400);
   });
 
-  it('starts a task with the quote its person saw as its ceiling, and refuses one that now costs more', async () => {
+  it('starts a task with the quote its person saw, never as its max price, and refuses one that now costs more', async () => {
     const p = await project();
     const quote = (await json('GET', `/api/projects/${p.id}/computer-route?cpu=8`)).body.quote;
     // The person saw less than it costs now: refused, with the new quote, and nothing made.
@@ -407,39 +407,66 @@ describe('the API', () => {
     expect(dearer.status).toBe(409);
     expect(dearer.body.route).toMatchObject({ provider: 'aws', quote });
     expect((await store.listTasks(p.id)).length).toBe(before);
-    // As shown: it starts, and the quote is its ceiling.
+    // As shown: it starts, and the quote stays an estimate: no max price (owner, 2026-12-07).
     const started = await json('POST', `/api/projects/${p.id}/tasks`, { workflow: 'just-do', params: { prompt: 'x', computer: { cpu: 8 } }, computerQuote: quote });
     expect(started.status).toBe(200);
-    expect((await store.getTask(started.body.id))?.params.computer).toEqual({ cpu: 8, maxPriceMicrosPerHour: quote.priceMicrosPerHour });
-    // A draft keeps no ceiling until it is run with one.
+    expect((await store.getTask(started.body.id))?.params.computer).toEqual({ cpu: 8 });
+    expect((await store.getTask(started.body.id))?.params._maxPriceBy).toBeUndefined();
+    // Nor when a draft is run with one.
     const draft = await json('POST', `/api/projects/${p.id}/tasks`, { workflow: 'just-do', params: { prompt: 'x' }, draft: true, computerQuote: quote });
     expect((await store.getTask(draft.body.id))?.params.computer).toBeUndefined();
     const cheap = (await json('GET', `/api/projects/${p.id}/computer-route`)).body.quote;
     expect((await json('POST', `/api/tasks/${draft.body.id}/queue`, { computerQuote: cheap })).status).toBe(200);
-    expect((await store.getTask(draft.body.id))?.params.computer).toEqual({ maxPriceMicrosPerHour: cheap.priceMicrosPerHour });
+    expect((await store.getTask(draft.body.id))?.params.computer).toBeUndefined();
+    // One typed in is the task's, recorded with who set it.
+    const typed = await json('POST', `/api/projects/${p.id}/tasks`, { workflow: 'just-do',
+      params: { prompt: 'x', computer: { cpu: 8, maxPriceMicrosPerHour: 500_000 } }, computerQuote: quote });
+    expect(typed.status).toBe(200);
+    const record = await store.getTask(typed.body.id);
+    expect(record?.params.computer).toEqual({ cpu: 8, maxPriceMicrosPerHour: 500_000 });
+    expect(record?.params._maxPriceBy).toMatchObject({ by: expect.stringMatching(/^user:/), at: expect.any(Number) });
     // Without a quote: no ceiling, as before.
     const plain = await json('POST', `/api/projects/${p.id}/tasks`, { workflow: 'just-do', params: { prompt: 'x' } });
     expect((await store.getTask(plain.body.id))?.params.computer).toBeUndefined();
+  });
+
+  it('records who set a draft\'s max price, keeping them while it is unchanged', async () => {
+    const p = await project();
+    const draft = await json('POST', `/api/projects/${p.id}/tasks`, { workflow: 'just-do', draft: true,
+      params: { prompt: 'x', computer: { maxPriceMicrosPerHour: 200_000 } } });
+    const setBy = (await store.getTask(draft.body.id))?.params._maxPriceBy;
+    expect(setBy).toMatchObject({ by: expect.stringMatching(/^user:/) });
+    const editor = (await tokens.mintPrincipal('user:editor', ['task:edit', 'task:read'], p.id)).token;
+    await api.updateArmedParams(editor, draft.body.id, { prompt: 'y', computer: { maxPriceMicrosPerHour: 200_000 } }, { replace: true });
+    expect((await store.getTask(draft.body.id))?.params._maxPriceBy).toEqual(setBy);
+    await api.updateArmedParams(editor, draft.body.id, { prompt: 'y', computer: { maxPriceMicrosPerHour: 250_000 } }, { replace: true });
+    expect((await store.getTask(draft.body.id))?.params._maxPriceBy).toMatchObject({ by: 'user:editor' });
+    await api.updateArmedParams(editor, draft.body.id, { prompt: 'y' }, { replace: true });
+    expect((await store.getTask(draft.body.id))?.params._maxPriceBy).toBeUndefined();
+    // Nobody writes it through the API.
+    const forged = await json('POST', `/api/projects/${p.id}/tasks`, { workflow: 'just-do', draft: true,
+      params: { prompt: 'x', _maxPriceBy: { by: 'user:someone-else', at: 1 } } });
+    expect((await store.getTask(forged.body.id))?.params._maxPriceBy).toBeUndefined();
   });
 
   it('refuses to run a draft whose computer now costs more than its person saw', async () => {
     const f = await fixture();
     await f.connections.save({ organizationId: MANAGED_COMPUTE, provider: 'hetzner', apiKey: 'h' });
     // A hosted organization's quote is in credit; the gateway above is self-hosted, so ask the module directly.
-    const { quotedComputer } = await import('../src/platform/computer-route.js');
+    const { assertQuote } = await import('../src/platform/computer-route.js');
     const p = await f.store.createProject('Hosted', { worldProvider: 'any' }, f.organization.id);
     const config = await f.store.effectiveProjectConfig(p);
-    await expect(quotedComputer({ store: f.store, providerConnections: f.connections }, p, config, undefined,
+    await expect(assertQuote({ store: f.store, providerConnections: f.connections }, p, config,
       { provider: 'hetzner', priceMicrosPerHour: charge('hetzner') - 1000 })).rejects.toMatchObject({ status: 409,
       route: { provider: 'hetzner', priceMicrosPerHour: charge('hetzner') } });
-    expect(await quotedComputer({ store: f.store, providerConnections: f.connections }, p, config, { cpu: 2 },
-      { provider: 'hetzner', priceMicrosPerHour: charge('hetzner') })).toEqual({ cpu: 2, maxPriceMicrosPerHour: charge('hetzner') });
-    // A cheaper computer than shown starts silently, held to what was shown.
-    expect(await quotedComputer({ store: f.store, providerConnections: f.connections }, p, config, undefined,
-      { provider: 'aws', priceMicrosPerHour: charge('aws') })).toEqual({ maxPriceMicrosPerHour: charge('aws') });
+    await expect(assertQuote({ store: f.store, providerConnections: f.connections }, p, config,
+      { provider: 'hetzner', priceMicrosPerHour: charge('hetzner') })).resolves.toBeUndefined();
+    // A cheaper computer than shown starts silently.
+    await expect(assertQuote({ store: f.store, providerConnections: f.connections }, p, config,
+      { provider: 'aws', priceMicrosPerHour: charge('aws') })).resolves.toBeUndefined();
   });
 
-  it('raises a waiting task\'s ceiling and tries again at once; a resize re-quotes it', async () => {
+  it('raises a waiting task\'s ceiling and tries again at once; a resize keeps it as set', async () => {
     const p = await project();
     const created = await json('POST', `/api/projects/${p.id}/tasks`, { workflow: 'just-do', params: { prompt: 'x', computer: { maxPriceMicrosPerHour: 0 } } });
     expect(created.status).toBe(200);
@@ -462,17 +489,24 @@ describe('the API', () => {
     signals.length = 0;
     await json('POST', `/api/tasks/${created.body.id}/computer-price`, { maxPriceMicrosPerHour: 97_000 });
     expect(signals.some((args) => args[0] === 'retry')).toBe(false);
-    // A resize without a price: re-quoted at what the new size costs now.
+    // A resize without a price keeps the one someone set: never re-priced (#1297 stops it if no computer fits it).
     const editor = (await tokens.mintPrincipal('user:editor', ['task:edit', 'task:read'], p.id)).token;
+    const setBy = (await store.getTask(created.body.id))?.params._maxPriceBy;
+    expect(setBy).toMatchObject({ by: expect.stringMatching(/^user:/) });
     expect((await api.updateParams(editor, created.body.id, { computer: { cpu: 8 } })).applied).toContain('computer');
-    expect((await store.getTask(created.body.id))?.params.computer).toEqual({ cpu: 8, maxPriceMicrosPerHour: charge('aws', { cpu: 8, memoryMb: 2048, diskGb: 20 }) });
+    expect((await store.getTask(created.body.id))?.params.computer).toEqual({ cpu: 8, maxPriceMicrosPerHour: 97_000 });
+    expect((await store.getTask(created.body.id))?.params._maxPriceBy).toEqual(setBy);
+    // Another price is its editor's.
+    await api.updateParams(editor, created.body.id, { computer: { cpu: 8, maxPriceMicrosPerHour: 120_000 } });
+    expect((await store.getTask(created.body.id))?.params._maxPriceBy).toMatchObject({ by: 'user:editor' });
     // Only the sleep changes: the ceiling stays.
     await json('POST', `/api/tasks/${created.body.id}/computer-price`, { maxPriceMicrosPerHour: 50_000 });
     await api.updateParams(editor, created.body.id, { computer: { cpu: 8, hibernateAfterDays: 2 } });
     expect((await store.getTask(created.body.id))?.params.computer).toEqual({ cpu: 8, hibernateAfterDays: 2, maxPriceMicrosPerHour: 50_000 });
-    // null: no ceiling.
+    // null: no ceiling, and no one set it.
     await json('POST', `/api/tasks/${created.body.id}/computer-price`, { maxPriceMicrosPerHour: null });
     expect((await store.getTask(created.body.id))?.params.computer).toEqual({ cpu: 8, hibernateAfterDays: 2 });
+    expect((await store.getTask(created.body.id))?.params._maxPriceBy).toBeNull();
   });
 });
 
