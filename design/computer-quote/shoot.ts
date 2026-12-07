@@ -62,7 +62,7 @@ async function shoot(theme: 'light' | 'dark') {
       S.worldProviderConnections = ${JSON.stringify(CONNECTIONS)};
       document.getElementById('main').innerHTML = '<div class="task-form-page" id="tf-page" style="padding:20px 24px;max-width:700px"><div class="tf-main parameter-fields">'
         + '<section class="tf-section tf-computer">' + renderField({ name: 'computer', type: 'computer', label: 'Computer' }, undefined,
-          ${JSON.stringify(COMPUTER)}, false, undefined, { price: true }) + computerQuoteHtml() + '</section></div></div>';
+          ${JSON.stringify(COMPUTER)}, false, undefined, { task: true }) + computerQuoteHtml() + '</section></div></div>';
       window.quote = wireComputerQuote(document.getElementById('tf-page'), 'p1');
       installInfoDotTips();
     `);
@@ -70,7 +70,7 @@ async function shoot(theme: 'light' | 'dark') {
     const area = ui.page.locator('#tf-page');
     await area.screenshot({ path: path.join(OUT, `${name}-${theme}.png`) });
     if (name === 'managed') {
-      // Under More: the price ceiling, blank for "as shown when it runs".
+      // Under More: the max price, blank for no limit.
       await ui.page.locator('#tf-page summary').click();
       await area.screenshot({ path: path.join(OUT, `max-price-${theme}.png`) });
       await ui.page.locator('#tf-page summary').click();

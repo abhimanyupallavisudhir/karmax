@@ -29,14 +29,110 @@ export interface ComputerSpec {
   /** Where "Any" may run it; a named provider runs where its account is. */
   region?: ComputeRegion;
   /** The most an hour of its computer may take from the organization's
-   * compute credit, in USD micros (wiki features/compute-routing § Quote):
-   * the price the person saw when it started, unless set. Routing, restores
-   * and moves never pick a dearer machine; with none at or below it the task
-   * waits for a machine. A task's own setting only (not a default). */
+   * compute credit, in USD micros (wiki features/compute-routing § Max price):
+   * only ever what someone set — on the task (who: its `_maxPriceBy`), or as a
+   * project's or organization's Task default — never the price shown when it
+   * started. Routing, restores and moves never pick a dearer machine; with
+   * none at or below it the task waits for a machine, or stops for a person
+   * when every computer that fits is dearer. Absent: no such limit. */
   maxPriceMicrosPerHour?: number;
   /** When the agents' browser goes through the task's person's computer (wiki
    * features/browsing-relay); absent ⇒ inherited, finally `blocked`. */
   browseVia?: BrowseVia;
+}
+
+/** Who set a task's own max price (Computer.maxPriceMicrosPerHour), kept in
+ * its params as `_maxPriceBy` (platform metadata: no request can write it). */
+export interface MaxPriceSetter {
+  /** `user:<id>`, or `task:<id>` for a task's agent. */
+  by: string;
+  /** Their name as it was then, for the tooltip. */
+  label?: string;
+  at: number;
+}
+export const MAX_PRICE_BY_PARAM = '_maxPriceBy';
+
+/** Who a task's own max price is by once it goes from `before` (with who
+ * set that) to `after`: unchanged keeps its setter (a copy — a fork, a
+ * sub-task, an edit of another field — is not a new choice), a new price is
+ * `who`'s, none has none. */
+export function maxPriceSetter(before: { price?: number; setter?: MaxPriceSetter } | undefined, after: number | undefined,
+  who: MaxPriceSetter): MaxPriceSetter | undefined {
+  if (after == null) return undefined;
+  if (before?.price === after) return before.setter;
+  return who;
+}
+
+/** From the computer quote's first commit (db9d5613, 2026-12-02 21:49:37 UTC)
+ * until 2026-12-07, a task started from the console's form got the price the
+ * form showed as its max price unless one was typed. No earlier task can hold
+ * such a value. */
+export const QUOTED_MAX_PRICE_SINCE = Date.UTC(2026, 11, 2, 21, 49, 37);
+
+/** A task as `quotedMaxPrices` reads it. */
+export interface MaxPriceRow {
+  id: string;
+  createdAt: number;
+  params: Record<string, unknown>;
+  parentTaskId?: string;
+  createdBy?: { kind?: string };
+  createdVia?: unknown;
+}
+
+/**
+ * The tasks whose max price is the shown price saved by the console (the
+ * one-time clean-up of 2026-12-07; wiki features/compute-routing § Max
+ * price), with that price. Nothing recorded the quote apart from the price, so
+ * the rule is where it could have come from: a task with an own max price and
+ * no recorded setter (`_maxPriceBy`, written since), created since the quote
+ * shipped by a person in the console (`createdBy` a user, no `createdVia`:
+ * not the CLI or an API token, which never sent a quote) — and the copies of
+ * such a price its sub-tasks took from it (the same price as the parent's
+ * cleared one). Only a price unchanged since creation: one that `seen`
+ * (the prices its events name as its max price then: `pricesSeen`) shows was
+ * ever another — raised with #1297's Allow or Run on, or edited — was set on
+ * purpose and stays. A price typed into the form's Max price at creation looks
+ * the same and goes too; anything else (agents', CLI and API tasks, tasks
+ * from before) stays.
+ */
+export function quotedMaxPrices(rows: MaxPriceRow[], since = QUOTED_MAX_PRICE_SINCE,
+  seen: (taskId: string) => number[] = () => []): Map<string, number> {
+  const priceOf = (row: MaxPriceRow): number | undefined => {
+    if (row.params[MAX_PRICE_BY_PARAM]) return undefined;
+    let price: number | undefined;
+    try { price = normalizeComputer(row.params.computer)?.maxPriceMicrosPerHour; } catch { return undefined; }
+    return price != null && seen(row.id).every((then) => then === price) ? price : undefined;
+  };
+  const quoted = new Map<string, number>();
+  for (const row of rows) {
+    const price = priceOf(row);
+    if (price != null && row.createdAt >= since && row.createdBy?.kind === 'user' && !row.createdVia) quoted.set(row.id, price);
+  }
+  // Sub-tasks copied their parent's: as many generations as there are.
+  for (let grew = true; grew;) {
+    grew = false;
+    for (const row of rows) {
+      if (quoted.has(row.id) || !row.parentTaskId || row.createdAt < since) continue;
+      const price = priceOf(row);
+      if (price != null && quoted.get(row.parentTaskId) === price) { quoted.set(row.id, price); grew = true; }
+    }
+  }
+  return quoted;
+}
+
+/** What the text a task recorded says its max price was then: routing's
+ * "$0.352/h, above $0.332/h", a wait's "at up to $0.332/h", a stop's
+ * "This task's max price, $0.332/h" and "Its max price ($0.332/h)". */
+export function pricesSeen(text: string): number[] {
+  return [...text.matchAll(/(?:above |at up to |max price, |max price \()\$(\d+(?:\.\d+)?)\/h/g)]
+    .map((match) => Math.round(Number(match[1]) * 1e6));
+}
+
+/** A Computer without its max price; undefined when nothing else is left. */
+export function withoutMaxPrice(computer: unknown): ComputerSpec | undefined {
+  if (!computer || typeof computer !== 'object') return undefined;
+  const { maxPriceMicrosPerHour: _price, ...rest } = computer as ComputerSpec;
+  return Object.keys(rest).length ? rest : undefined;
 }
 
 /** The provider of a task without a computer (wiki features/computerless-tasks):
@@ -316,7 +412,8 @@ export function parseHourlyPrice(text: string): number | undefined {
 export const COMPUTER_ROUTE_DESCRIPTION = 'Where a task with this Computer would run in a project if it started now, the machine it would get and what an hour '
   + 'of it takes from the compute credit (priceMicrosPerHour: tavya\'s price; 0 on the organization\'s own account), the others it would try and '
   + 'the ones it can\'t use, with reasons. Read-only: nothing is reserved. Pass its `quote` as `computerQuote` when starting the task: a start that '
-  + 'would now cost more is refused (409) with the new quote, and the quote becomes the task\'s price ceiling (computer.maxPriceMicrosPerHour).';
+  + 'would now cost more is refused (409) with the new quote. The quote is an estimate, never a limit: a task\'s max price '
+  + '(computer.maxPriceMicrosPerHour) is only what you or a Task default set.';
 
 /** A Computer as computer-route query parameters. */
 export function computerRouteQuery(computer: Record<string, unknown> | undefined): string {

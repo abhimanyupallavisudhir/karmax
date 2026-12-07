@@ -61,3 +61,56 @@ it('marks a size the running computer has not reached yet', async () => {
   expect(ui.errors).toEqual([]);
   await ui.close();
 });
+
+// A task's max price (wiki features/compute-routing § Max price) shows on its
+// Computer beside More, and its tip says who set it or that it is a Task
+// default; with none, nothing extra (owner, 2026-12-07: it could not be found).
+it('shows an existing task\'s max price beside More, with who set it, and edits it', async () => {
+  const ui = await consolePage();
+  const render = (params: unknown, defaults: unknown = {}, editable = ['computer']) => ui.run(`
+    S.tasks = [{ id: 't', projectId: 'p', workflow: 'software-dev', params: ${JSON.stringify(params)} }];
+    S.schema = [{ name: 'software-dev', params: [{ name: 'computer', type: 'computer', label: 'Computer', scopes: ['task', 'project', 'global'], bind: 'computer', mutable: 'always' }] }];
+    S.paramDefaults = { computer: { provider: 'any', flavor: 'headless', network: { unrestricted: true }, ...${JSON.stringify(defaults)} } };
+    S.meta = { ...(S.meta || {}), hosted: true };
+    S.worldProviderConnections = [{ provider: 'hetzner', enabled: true, credentialConfigured: true, managed: true }];
+    document.getElementById('main').innerHTML = paramsSection({ taskId: 't', workflow: 'software-dev', stage: 'do', status: 'waiting',
+      editableParams: ${JSON.stringify(editable)}, agents: {}, messages: [], participants: [] });
+  `);
+  const block = ui.page.locator('#tp-params .tp-computer .computer-field');
+  const chip = block.locator('.computer-more > summary .cf-price-chip');
+  const tip = () => block.locator('.cf-max-price').evaluate((input) => input.closest('label')!.querySelector('.info-dot')!.getAttribute('title'));
+  // Set by a person: beside More, and who in the tips.
+  await render({ computer: { cpu: 8, maxPriceMicrosPerHour: 332_000 }, _maxPriceBy: { by: 'user:u1', label: 'Abhimanyu', at: 1 } });
+  expect(await chip.textContent()).toBe('· Max $0.332/h');
+  expect(await chip.getAttribute('title')).toBe('Set by Abhimanyu');
+  expect(await tip()).toMatch(/^Set by Abhimanyu\. The most an hour of its computer may take from your credits\..*Blank: no limit\.$/);
+  // Editable like the rest of its Computer: changed, saved as the task's own.
+  await block.locator('.computer-more summary').click();
+  expect(await block.locator('.cf-max-price').inputValue()).toBe('0.332');
+  await block.locator('.cf-max-price').fill('0.352');
+  await block.locator('.cf-max-price').dispatchEvent('change');
+  expect(await chip.textContent()).toBe('· Max $0.352/h');
+  expect(await ui.run(`collectParamEdits(document.getElementById('tp-params'), paramFields({ workflow: 'software-dev', taskId: 't' }))`))
+    .toMatchObject({ computer: { cpu: 8, maxPriceMicrosPerHour: 352_000 } });
+  // Cleared: no limit, sent as null so the edit drops it.
+  await block.locator('.cf-max-price').fill('');
+  await block.locator('.cf-max-price').dispatchEvent('change');
+  expect(await chip.count()).toBe(0);
+  expect(await ui.run(`collectParamEdits(document.getElementById('tp-params'), paramFields({ workflow: 'software-dev', taskId: 't' }))`))
+    .toMatchObject({ computer: { maxPriceMicrosPerHour: null } });
+  // From a Task default.
+  await render({ computer: { cpu: 8 } }, { maxPriceMicrosPerHour: 500_000 });
+  expect(await chip.textContent()).toBe('· Max $0.50/h');
+  expect(await chip.getAttribute('title')).toBe('From Task defaults');
+  // None: nothing beside More, and the field says so.
+  await render({ computer: { cpu: 8 } });
+  expect(await chip.count()).toBe(0);
+  expect(await block.locator('.cf-max-price').getAttribute('placeholder')).toBe('No limit');
+  expect(await tip()).toMatch(/^The most an hour.*Blank: no limit\.$/);
+  // A finished task shows it, frozen.
+  await render({ computer: { maxPriceMicrosPerHour: 97_000 }, _maxPriceBy: { by: 'task:x', label: '#12\'s agent', at: 1 } }, {}, []);
+  expect(await chip.getAttribute('title')).toBe('Set by #12\'s agent');
+  expect(await block.locator('.cf-max-price').isDisabled()).toBe(true);
+  expect(ui.errors).toEqual([]);
+  await ui.close();
+});

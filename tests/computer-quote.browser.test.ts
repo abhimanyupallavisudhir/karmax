@@ -31,14 +31,14 @@ it('shows where the task would run and its price, follows the Computer and the c
   await ui.run(`
     S.meta = { ...(S.meta || {}), hosted: true };
     S.worldProviderConnections = ${CONNECTIONS};
-    fixture().innerHTML = '<div id="tf-page">' + computerBlockHtml('computer', undefined, { provider: 'any', flavor: 'headless', network: { unrestricted: true } }, { price: true })
+    fixture().innerHTML = '<div id="tf-page">' + computerBlockHtml('computer', undefined, { provider: 'any', flavor: 'headless', network: { unrestricted: true } })
       + computerQuoteHtml() + '</div>';
     window.quote = wireComputerQuote(document.getElementById('tf-page'), 'p1');
   `);
   const row = ui.page.locator('#tf-quote');
   await expect.poll(() => row.textContent()).toBe('Hetzner · 2 CPU · 4 GB · 20 GB disk · $0.085/h of credits');
-  expect(await row.getAttribute('title')).toBe('Chosen: cheapest that fits. At most $0.085/h of credits: it never runs on a dearer computer, '
-    + 'and waits instead. Next: AWS $0.194/h.');
+  expect(await row.getAttribute('title')).toBe('Chosen: cheapest that fits. An estimate as things stand, not a limit: '
+    + 'set a max price under More to cap it. Next: AWS $0.194/h.');
   // What Run sends: the quote on the line.
   expect(await ui.run('quote.forStart()')).toEqual({ provider: 'hetzner', priceMicrosPerHour: 85_000 });
   // Any change to the Computer asks again.
@@ -63,10 +63,14 @@ it('shows where the task would run and its price, follows the Computer and the c
   expect(await row.textContent()).toBe('Hetzner · 2 CPU · 4 GB · 20 GB disk · $0.12/h of credits');
   expect(await row.evaluate((el) => el.classList.contains('flash'))).toBe(true);
   expect(await ui.run('quote.forStart()')).toEqual({ provider: 'hetzner', priceMicrosPerHour: 120_000 });
-  // The max price field, under More, is the ceiling; cleared, it says so.
+  // Run never makes the quote a max price: that is only what is typed under More, shown beside it.
   await ui.page.locator('#fixture summary').click();
+  expect(await ui.page.locator('#fixture .cf-max-price').getAttribute('placeholder')).toBe('No limit');
+  expect(await ui.page.locator('#fixture .cf-price-chip').count()).toBe(0);
   await ui.page.locator('#fixture .cf-max-price').fill('0.2');
+  await ui.page.locator('#fixture .cf-max-price').dispatchEvent('change');
   expect(await ui.run(`computerOverride(document.querySelector('#fixture .computer-field'))`)).toEqual({ maxPriceMicrosPerHour: 200_000 });
+  expect(await ui.page.locator('#fixture .cf-price-chip').textContent()).toBe('· Max $0.20/h');
   expect(ui.errors).toEqual([]);
   await ui.close();
 });
