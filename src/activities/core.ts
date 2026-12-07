@@ -2042,8 +2042,15 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         ? delegatedScope === 'global' ? undefined : (delegatedAuthorization?.organizationId ?? avatar.organizationId)
         : authorizationScope === 'global' ? undefined
           : (storedAuthorization?.organizationId ?? (await store.getProject(args.task.projectId))?.organizationId),
+      // The stored authorization is the task's authority, its delegation (or
+      // its having none) with it: every re-authorization re-makes or drops it
+      // there, while the workflow input keeps the one the task started with.
+      // That one only stands in for a task stored with no authorization at all
+      // (tavya-error 4d13b46f42765a30: an Avatār widened #1269 to more projects
+      // and dropped its delegation; the frozen one, for the first project only,
+      // refused every turn).
       delegationId: avatar ? undefined : agentAuthorization ? agentAuthorization.delegationId
-        : (storedAuthorization?.delegationId ?? args.task.delegationId),
+        : storedAuthorization ? storedAuthorization.delegationId : args.task.delegationId,
       externalIdentities: avatar?.githubAccountId ? { githubAccountId: avatar.githubAccountId } : undefined,
     };
     if (delegated && deps.tokens) {
