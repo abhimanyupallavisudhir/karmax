@@ -4,7 +4,7 @@
 // the shown one (pramana #230: an armed fork whose shown $0.332/h could never
 // be met once its project's data grew to 204 GB).
 import { describe, expect, it } from 'vitest';
-import { QUOTED_MAX_PRICE_SINCE, maxPriceSetter, quotedMaxPrices, withoutMaxPrice, type MaxPriceRow } from '../src/domain/computer.js';
+import { QUOTED_MAX_PRICE_SINCE, maxPriceSetter, pricesSeen, quotedMaxPrices, withoutMaxPrice, type MaxPriceRow } from '../src/domain/computer.js';
 import { childPriceBy } from '../src/platform/agent-params.js';
 import { storeBackends } from './helpers/store-backends.js';
 
@@ -69,6 +69,26 @@ describe('which stored max prices were only the shown price', () => {
     expect([...quotedMaxPrices(rows).keys()].sort()).toEqual(['child', 'grandchild', 'p']);
   });
 
+  it('leaves a price changed since creation — #1297\'s Allow or Run on, an edit — that its events show', () => {
+    // #230 stopped at $0.332/h, then its owner pressed "Allow $0.352/h": the price is theirs.
+    const allowed = row('allowed', {}, 352_000);
+    const unchanged = row('unchanged');
+    const seen: Record<string, number[]> = {
+      allowed: pricesSeen("This task's max price, $0.332/h, is below every computer that can take it: the cheapest is Hetzner (tavya's) at $0.352/h."),
+      unchanged: pricesSeen('Every computer this task can use at up to $0.332/h is full (Hetzner (tavya\'s): $0.352/h, above $0.332/h).'),
+    };
+    const child = row('child', { parentTaskId: 'allowed', createdBy: agent }, 352_000);
+    expect(quotedMaxPrices([allowed, unchanged, child], since, (id) => seen[id] ?? [])).toEqual(new Map([['unchanged', 332_000]]));
+  });
+
+  it('reads the max price a task\'s recorded text names, and nothing else', () => {
+    expect(pricesSeen("This task's max price, $0.332/h, is below every computer that can take it: the cheapest is Hetzner (tavya's) at $0.352/h "
+      + "(…). Run on Google Cloud (tavya's) at $0.536/h to start now, or allow $0.352/h to wait for Hetzner (tavya's).")).toEqual([332_000]);
+    expect(pricesSeen('Its max price ($0.1/h) is below every computer that can take it.')).toEqual([100_000]);
+    expect(pricesSeen('Every computer this task can use at up to $0.085/h is full (AWS: $0.19/h, above $0.085/h).')).toEqual([85_000, 85_000]);
+    expect(pricesSeen('Waiting for a machine: cheapest that fits at $0.2/h')).toEqual([]);
+  });
+
   it('drops the price and only the price from a Computer', () => {
     expect(withoutMaxPrice({ cpu: 8, maxPriceMicrosPerHour: 1 })).toEqual({ cpu: 8 });
     expect(withoutMaxPrice({ maxPriceMicrosPerHour: 1 })).toBeUndefined();
@@ -89,6 +109,13 @@ describe.each(storeBackends)('the one-time clean-up ($name)', ({ open }) => {
     const sized = await make('sized', { computer: { cpu: 8, maxPriceMicrosPerHour: 332_000 } });
     const child = await make('child', { computer: { cpu: 8, maxPriceMicrosPerHour: 332_000 } }, { parentTaskId: sized.id, createdBy: { kind: 'task-agent', taskId: sized.id, role: 'do' } });
     const typedLater = await make('recorded', { computer: { maxPriceMicrosPerHour: 200_000 }, _maxPriceBy: who });
+    // Stopped at the shown $0.332/h, then raised with "Allow $0.352/h" (#1297): kept.
+    const allowed = await make('allowed', { computer: { maxPriceMicrosPerHour: 352_000 } });
+    await store.appendEvent({ taskId: allowed.id, type: 'view.updated', ts: Date.now(), payload: { error:
+      "This task's max price, $0.332/h, is below every computer that can take it: the cheapest is Hetzner (tavya's) at $0.352/h." } });
+    // Waited at its own, unchanged price: cleared.
+    await store.appendEvent({ taskId: fork.id, type: 'world.routed', ts: Date.now(), payload: { reason:
+      'Every computer this task can use at up to $0.332/h is full', rejected: [{ provider: 'hetzner', reason: '$0.352/h, above $0.332/h' }] } });
     const viaCli = await make('cli', { computer: { maxPriceMicrosPerHour: 100_000 } }, { createdVia: { kind: 'cli', grantId: 'g', name: 'laptop' } });
 
     const cleared = await store.clearQuotedMaxPrices(from);
@@ -101,6 +128,7 @@ describe.each(storeBackends)('the one-time clean-up ($name)', ({ open }) => {
     expect((await params(older.id)).computer).toEqual({ maxPriceMicrosPerHour: 90_000 });
     expect((await params(typedLater.id)).computer).toEqual({ maxPriceMicrosPerHour: 200_000 });
     expect((await params(viaCli.id)).computer).toEqual({ maxPriceMicrosPerHour: 100_000 });
+    expect((await params(allowed.id)).computer).toEqual({ maxPriceMicrosPerHour: 352_000 });
     const audit = await store.auditRecentByActionPrefix('task.max-price.cleared');
     expect(audit.map((entry) => (typeof entry.detail === "string" ? JSON.parse(entry.detail) : entry.detail)).sort((a, b) => a.taskId.localeCompare(b.taskId)))
       .toEqual([fork.id, sized.id, child.id].sort().map((taskId) => ({ taskId, maxPriceMicrosPerHour: 332_000 })));

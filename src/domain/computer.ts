@@ -88,14 +88,20 @@ export interface MaxPriceRow {
  * shipped by a person in the console (`createdBy` a user, no `createdVia`:
  * not the CLI or an API token, which never sent a quote) — and the copies of
  * such a price its sub-tasks took from it (the same price as the parent's
- * cleared one). A price typed into the form's Max price at creation looks
+ * cleared one). Only a price unchanged since creation: one that `seen`
+ * (the prices its events name as its max price then: `pricesSeen`) shows was
+ * ever another — raised with #1297's Allow or Run on, or edited — was set on
+ * purpose and stays. A price typed into the form's Max price at creation looks
  * the same and goes too; anything else (agents', CLI and API tasks, tasks
  * from before) stays.
  */
-export function quotedMaxPrices(rows: MaxPriceRow[], since = QUOTED_MAX_PRICE_SINCE): Map<string, number> {
+export function quotedMaxPrices(rows: MaxPriceRow[], since = QUOTED_MAX_PRICE_SINCE,
+  seen: (taskId: string) => number[] = () => []): Map<string, number> {
   const priceOf = (row: MaxPriceRow): number | undefined => {
     if (row.params[MAX_PRICE_BY_PARAM]) return undefined;
-    try { return normalizeComputer(row.params.computer)?.maxPriceMicrosPerHour; } catch { return undefined; }
+    let price: number | undefined;
+    try { price = normalizeComputer(row.params.computer)?.maxPriceMicrosPerHour; } catch { return undefined; }
+    return price != null && seen(row.id).every((then) => then === price) ? price : undefined;
   };
   const quoted = new Map<string, number>();
   for (const row of rows) {
@@ -112,6 +118,14 @@ export function quotedMaxPrices(rows: MaxPriceRow[], since = QUOTED_MAX_PRICE_SI
     }
   }
   return quoted;
+}
+
+/** What the text a task recorded says its max price was then: routing's
+ * "$0.352/h, above $0.332/h", a wait's "at up to $0.332/h", a stop's
+ * "This task's max price, $0.332/h" and "Its max price ($0.332/h)". */
+export function pricesSeen(text: string): number[] {
+  return [...text.matchAll(/(?:above |at up to |max price, |max price \()\$(\d+(?:\.\d+)?)\/h/g)]
+    .map((match) => Math.round(Number(match[1]) * 1e6));
 }
 
 /** A Computer without its max price; undefined when nothing else is left. */

@@ -17,7 +17,7 @@ export interface TaskHeader extends TaskNumber { id: string; title: string; proj
   pullRequest?: { taskId: string; checkout: string } }
 import { CEO_PROJECT_NAME, LEGACY_CEO_PROJECT_NAME, RESERVED_PROJECT_SLUGS } from '../domain/coordinator.js';
 import { ANY_PROVIDER, applyComputer, normalizeComputer, LOCAL_WORLD_KINDS, runsOnHost, defaultLoginSandboxes, type ComputerSpec,
-  QUOTED_MAX_PRICE_SINCE, quotedMaxPrices, withoutMaxPrice } from '../domain/computer.js';
+  QUOTED_MAX_PRICE_SINCE, pricesSeen, quotedMaxPrices, withoutMaxPrice } from '../domain/computer.js';
 /** The local world kinds as an SQL list (`NOT IN (…)`): constants, never input. */
 const LOCAL_KINDS_SQL = LOCAL_WORLD_KINDS.map((kind) => `'${kind}'`).join(',');
 import { AdmissionBackpressureError } from '../domain/admission-error.js';
@@ -5621,7 +5621,14 @@ export class Store {
     const parsed = rows.map((row) => ({ id: row.id, projectId: row.projectId, createdAt: Number(row.createdAt), params: JSON.parse(row.params) as Record<string, unknown>,
       ...(row.parentTaskId ? { parentTaskId: row.parentTaskId } : {}), createdBy: parseJsonOptional<PrincipalRef>(row.createdBy),
       ...(row.createdVia ? { createdVia: row.createdVia } : {}) }));
-    const quoted = quotedMaxPrices(parsed, since);
+    // What each candidate's events say its max price was: one ever another was changed on purpose.
+    const seen = new Map<string, number[]>();
+    for (const id of quotedMaxPrices(parsed, since).keys()) {
+      const events = (await this.db.prepare(`SELECT payload FROM events WHERE taskId = ?
+        AND (payload LIKE ? OR payload LIKE ? OR payload LIKE ?)`).all(id, '%above $%', '%up to $%', '%max price%')) as Array<{ payload: string }>;
+      seen.set(id, events.flatMap((event) => pricesSeen(String(event.payload))));
+    }
+    const quoted = quotedMaxPrices(parsed, since, (id) => seen.get(id) ?? []);
     for (const row of parsed) {
       const price = quoted.get(row.id);
       if (price == null) continue;
@@ -5629,6 +5636,9 @@ export class Store {
       (await this.appendAudit({ principalId: 'system:migration', action: 'task.max-price.cleared', scopeKey: `project:${row.projectId}`,
         detail: { taskId: row.id, maxPriceMicrosPerHour: price } }));
     }
+    const kept = seen.size - quoted.size;
+    console.log(`[store] max prices: cleared ${quoted.size} that were only the price shown at creation (audit task.max-price.cleared); `
+      + `kept ${kept} changed since`);
     return quoted;
   }
 
