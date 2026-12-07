@@ -5642,9 +5642,9 @@ export class Store {
       (await this.appendAudit({ principalId: 'system:migration', action: 'task.max-price.cleared', scopeKey: `project:${row.projectId}`,
         detail: { taskId: row.id, maxPriceMicrosPerHour: price } }));
     }
-    const kept = seen.size - quoted.size;
-    console.log(`[store] max prices: cleared ${quoted.size} that were only the price shown at creation (audit task.max-price.cleared); `
-      + `kept ${kept} changed since`);
+    // One line for the operator, on stderr: commands that open the store print JSON on stdout.
+    if (seen.size) console.warn(`[store] max prices: cleared ${quoted.size} that were only the price shown at creation `
+      + `(audit task.max-price.cleared); kept ${seen.size - quoted.size} changed since`);
     return quoted;
   }
 
