@@ -142,19 +142,68 @@ export function parseChanges(text: string): CopyChanges | undefined {
   return { files, addedDirectories, removedDirectories };
 }
 
+/** One entry of a listing. `content` is everything but the status-change
+ * time: type, mode, owner, group, size, modification time (and a link's target). */
+interface ListingEntry { type: string; content: string; path: string }
+
 /** One listing entry: `%y %m %U %G %s %T@ %C@ %l %P`. A link's target and
  * path are told apart only when the target holds no space. */
-function parseEntry(raw: string): { type: string; path: string } | undefined {
+function parseEntry(raw: string): ListingEntry | undefined {
+  const fields: string[] = [];
   let at = 0;
   for (let field = 0; field < 7; field++) {
-    at = raw.indexOf(' ', at);
-    if (at < 0) return undefined;
-    at++;
+    const end = raw.indexOf(' ', at);
+    if (end < 0) return undefined;
+    fields.push(raw.slice(at, end));
+    at = end + 1;
   }
-  const type = raw.slice(0, raw.indexOf(' '));
+  const type = fields[0]!;
   const rest = raw.slice(at);
-  if (type !== 'l') return rest.startsWith(' ') ? { type, path: rest.slice(1) } : undefined;
-  const space = rest.indexOf(' ');
-  if (space < 0 || rest.indexOf(' ', space + 1) >= 0) return undefined;
-  return { type, path: rest.slice(space + 1) };
+  let target = ''; let file: string;
+  if (type !== 'l') {
+    if (!rest.startsWith(' ')) return undefined;
+    file = rest.slice(1);
+  } else {
+    const space = rest.indexOf(' ');
+    if (space < 0 || rest.indexOf(' ', space + 1) >= 0) return undefined;
+    target = rest.slice(0, space); file = rest.slice(space + 1);
+  }
+  return { type, content: [...fields.slice(0, 6), target].join(' '), path: file };
+}
+
+/** The script comparing two manifests of a folder (`before` must be
+ * `digest`'s listing; exit 3 otherwise): their differing entries go to `out`. */
+export function compareManifestsScript(before: string, after: string, digest: string, out: string): string {
+  const b = quote(before); const a = quote(after);
+  return `set -o pipefail; [ "$(gzip -dc -- ${b} 2>/dev/null | sha256sum | cut -d' ' -f1)" = ${quote(digest)} ] || exit 3; `
+    + `LC_ALL=C comm -z -3 <(gzip -dc -- ${b}) <(gzip -dc -- ${a}) > ${quote(out)}`;
+}
+
+/**
+ * Whether a copy, listed again after an undo put `putBack` back from the
+ * version its manifest was taken of, is that version again: every other
+ * entry is as it was (status-change time included), and each put-back file
+ * has the type, mode, owner, size and modification time it had (restic
+ * restores them; only its status-change time is new). A folder whose times
+ * alone moved is the same folder. A file written since the undo (its
+ * modification time moved) or left behind fails it. As restic's own check,
+ * a write that keeps a put-back file's size and sets its old modification
+ * time back would go unseen.
+ */
+export function onlyPutBack(differences: string, putBack: Set<string>): boolean {
+  const before = new Map<string, ListingEntry>(); const now = new Map<string, ListingEntry>();
+  for (const raw of differences.split('\0')) {
+    if (!raw) continue;
+    const added = raw.startsWith('\t');
+    const entry = parseEntry(added ? raw.slice(1) : raw);
+    if (!entry) return false;
+    (added ? now : before).set(entry.path, entry);
+  }
+  for (const file of new Set([...before.keys(), ...now.keys()])) {
+    const was = before.get(file); const is = now.get(file);
+    if (!was || !is) return false;
+    if (was.type === 'd' && is.type === 'd' && was.content.split(' ').slice(0, 4).join(' ') === is.content.split(' ').slice(0, 4).join(' ')) continue;
+    if (!putBack.has(file) || was.content !== is.content) return false;
+  }
+  return true;
 }

@@ -45,7 +45,8 @@ import { RESTIC_ENGINE, ROOT_PART, ResticResources, isParted, isPartsCapture, pa
 import { pullRequestOf } from '../domain/pull-requests.js';
 import { ResourceConflictError } from './resource-conflict.js';
 import { checkpointStale } from './checkpoint-staleness.js';
-import { changedSince, manifestPath, parseStamp, stampCopy, stampKey, type CopyChanges } from './resource-stamp.js';
+import { changedSince, compareManifestsScript, manifestPath, onlyPutBack, parseStamp, stampCopy, stampKey, type CopyChanges } from './resource-stamp.js';
+import { clearUndo, insideCopy, readUndo, writeUndo, type MergeUndo } from './resource-merge-undo.js';
 import type { SetupTime } from './setup-clock.js';
 import { applyMerged, clearMerge, conflictKind, mergeFiles, type FileMerge } from './resource-file-merge.js';
 import { policyFor, readPolicies, type PolicyRule } from './resource-policy.js';
@@ -2156,7 +2157,9 @@ export class ProjectResourceService {
           Object.assign(report, { path: attachment.target.kind === 'path' ? locationLabel(attachment.target) : attachment.name, revisionId: delivery.revisionId });
           const baseline = await this.worldBase(handle, lease, attachment.id);
           const delivered = delivery.revisionId ? await this.store.getResourceRevision(delivery.revisionId) : undefined;
-          if (await this.partedWorld(handle, attachment, baseline, delivered)) {
+          const parted = await this.partedWorld(handle, attachment, baseline, delivered);
+          if (!parted) await this.recoverMerge(world, handle, lease, attachment);
+          if (parted) {
             const key = `deliver:${lease.id}:${delivery.revisionId}`;
             const work2 = work.checkContinue ? { checkContinue: work.checkContinue } : {};
             const mine = await this.saveWorldParts(world, handle, lease, attachment, baseline, { key, quota: false, ...work2 });
@@ -2244,6 +2247,7 @@ export class ProjectResourceService {
     let changes: Changes | undefined;
     const baseline = await this.worldBase(handle, lease, attachmentId);
     const parted = await this.partedWorld(handle, attachment, baseline, started);
+    if (!parted) await this.recoverMerge(world, handle, lease, attachment);
     const unchanged = async (from: Repository): Promise<Inspection> => {
       const summary: ResourceChangeSummary = { attachmentId: attachment.id, baseRevisionId: forkedId,
         ...NO_CHANGES, ...(forkedId !== forkPointId ? { promoted: true } : {}) };
@@ -2415,6 +2419,8 @@ export class ProjectResourceService {
       JSON.stringify({ leaseId: lease.id, revisionId }));
     // Untouched since it was that version: nothing to save (resource-stamp.ts).
     // Taken before any save, so a write during the save never hides in it.
+    // What a merge that never finished wrote is not the copy's (resource-merge-undo.ts).
+    if (!parted) await this.recoverMerge(world, handle, lease, attachment);
     const stamp = await this.stampOf(world, handle, attachment, parted, manifestPath(handle.root, lease.id));
     if (baseline && await this.stampShows(lease.taskId, lease.id, baseline.id, stamp)) {
       await recorded(baseline.id);
@@ -2833,6 +2839,80 @@ export class ProjectResourceService {
   }
 
   /**
+   * Run `merge`, which writes into a folder copy, so that if it fails partway
+   * the copy is as it was (src/world/resource-merge-undo.ts): its undo is
+   * recorded in the world first, played on any failure (a cancel included),
+   * and left for {@link recoverMerge} if even that cannot run.
+   */
+  private async undoably<T>(place: ResticPlace, repository: Repository,
+    undo: Omit<MergeUndo, 'path' | 'repository'> & { lease?: ResourceLease }, merge: () => Promise<T>): Promise<T> {
+    const attachmentId = repository.attachment.id;
+    const { lease, ...record } = undo;
+    await writeUndo(place.world, attachmentId, { ...record, path: place.path, repository: repository.name });
+    let result: T;
+    try { result = await merge(); }
+    catch (error) {
+      await this.playUndo(place, repository, lease).catch(() => undefined); // else left for recoverMerge
+      throw error;
+    }
+    await clearUndo(place.world, attachmentId);
+    return result;
+  }
+
+  /** Undo a merge into this world's copy that never finished (its worker
+   * died), before anything reads or saves the copy. True when one was undone. */
+  private async recoverMerge(world: World, handle: WorldHandle, lease: ResourceLease, attachment: ResourceAttachment): Promise<boolean> {
+    if (attachment.target.kind !== 'path' || fileShaped(attachment)) return false;
+    const place = { world, path: resourceAbsolutePath(handle, attachment), file: false };
+    return this.playUndo(place, await this.restic.current(attachment), lease);
+  }
+
+  /** Put a copy back as its undo record says: what the merge added goes
+   * first (room), then the copy's own version of every other path it wrote
+   * comes back. Then, if the copy is exactly the version its stamp was kept
+   * with, the stamp is taken again so it still counts as untouched. */
+  private async playUndo(place: ResticPlace, repository: Repository, lease: ResourceLease | undefined): Promise<boolean> {
+    const attachmentId = repository.attachment.id;
+    const undo = await readUndo(place.world, attachmentId);
+    if (!undo) return false;
+    // A record for another place or repository (the resource moved) cannot be played.
+    if (undo.path !== place.path || undo.repository !== repository.name
+      || ![...undo.restore, ...undo.remove, ...undo.addedDirectories].every(insideCopy)) {
+      await clearUndo(place.world, attachmentId);
+      return false;
+    }
+    const key = `undo:${attachmentId}:${undo.snapshot.slice(0, 12)}`;
+    if (undo.remove.length || undo.addedDirectories.length)
+      await this.restic.applyPaths(place, repository, undo.snapshot, { paths: [], deletions: undo.remove, removedDirectories: undo.addedDirectories }, { key });
+    if (undo.restore.length) await this.restic.restoreFiles(place.world, repository, undo.snapshot, undo.restore, place.path, { key });
+    await clearUndo(place.world, attachmentId);
+    if (lease) await this.restampAfterUndo(place, lease, new Set(undo.restore));
+    return true;
+  }
+
+  /** After an undo, keep the copy's stamp (with a new manifest) if the copy
+   * is its version again: it differs from its manifest only by the files put
+   * back, each as it was but for its status-change time ({@link onlyPutBack}). */
+  private async restampAfterUndo(place: ResticPlace, lease: ResourceLease, putBack: Set<string>): Promise<void> {
+    const kept = parseStamp(await this.store.kvGet(stampKey(lease.taskId, lease.id)));
+    if (!kept) return;
+    const world = place.world;
+    const manifest = manifestPath(world.handle.root, lease.id);
+    const next = `${manifest}.next`; const out = `${manifest}.diff`;
+    try {
+      const digest = await stampCopy(world, place.path, false, next);
+      if (!digest) return;
+      const compared = await world.exec('bash', ['-c', compareManifestsScript(manifest, next, kept.digest, out)], { cwd: world.handle.root });
+      if (compared.code !== 0) return;
+      if (!onlyPutBack((await world.readFileBuffer(path.posix.relative(world.handle.root, out))).toString('utf8'), putBack)) return;
+      const moved = await world.exec('mv', ['-f', '--', next, manifest], { cwd: world.handle.root });
+      if (moved.code === 0) await this.keepStamp(lease.taskId, lease.id, kept.revisionId, digest);
+    } catch { /* not re-stamped: the copy's next save reads it */ } finally {
+      await world.exec('rm', ['-f', '--', next, out], { cwd: world.handle.root }).catch(() => undefined);
+    }
+  }
+
+  /**
    * Bring the changes from `baseId` to `incomingId` into a folder copy in time
    * proportional to them (wiki features/resource-storage § Fast sync): what
    * the copy changed since the version its stamp was kept with is read from
@@ -2872,9 +2952,13 @@ export class ProjectResourceService {
     if (paths.length || deletions.length) {
       await args.checkContinue?.();
       if (paths.length) await ensureRoom(place, theirs.bytes ?? 0);
-      await this.restic.applyPaths(place, repository, incoming, { paths, deletions, removedDirectories: theirs.removedDirectories,
+      // Not one of these is the copy's own change: its version of each is the base's.
+      await this.undoably(place, repository, { lease, snapshot: base,
+        restore: [...theirs.files].filter(([, change]) => change !== '+').map(([file]) => file),
+        remove: [...theirs.files].filter(([, change]) => change === '+').map(([file]) => file), addedDirectories: theirs.addedDirectories },
+      () => this.restic.applyPaths(place, repository, incoming, { paths, deletions, removedDirectories: theirs.removedDirectories,
         addedDirectories: theirs.addedDirectories, own: ours }, { key: args.key,
-        ...(args.checkContinue ? { checkContinue: args.checkContinue } : {}), ...(args.onProgress ? { onProgress: args.onProgress } : {}) });
+        ...(args.checkContinue ? { checkContinue: args.checkContinue } : {}), ...(args.onProgress ? { onProgress: args.onProgress } : {}) }));
     }
     await clearMerge(place.world, repository.attachment.id, args.incomingId);
     return true;
@@ -2946,19 +3030,28 @@ export class ProjectResourceService {
     const own = takeTheirs.size ? { ...ours, files: new Map([...ours.files].filter(([file]) => !takeTheirs.has(file))) } : ours;
     if (paths.length) await ensureRoom(place, theirs.bytes ?? 0);
     const restoring = { ...options, onProgress: options.onRestore };
-    if (place.file && (paths.length || deletions.length)) await restic.restore(place, repository, currentSnapshot, restoring);
-    else if (paths.length || deletions.length) await restic.applyPaths(place, repository, currentSnapshot,
-      { paths, deletions, removedDirectories: theirs.removedDirectories, addedDirectories: theirs.addedDirectories, own }, restoring);
-    if (fileMerge) {
-      await applyMerged(place, fileMerge);
-      for (const file of fileMerge.merged.keys()) options.merged?.add(file);
-    }
-    const merged = await restic.backup(place, repository, { ...options, key: `${options.key}:save`, parent: mine });
-    // The merge is right only if it differs from the published version
-    // exactly where this world's own changes are.
-    const stray = [...(await restic.changeSet(repository, currentSnapshot, merged.snapshot)).files.keys()]
-      .filter((file) => !ours.files.has(file) && !skipped(file));
-    if (stray.length) throw new Error(`${label} changed while newer published changes were merged into it (${stray.slice(0, 3).join(', ')}); try again`);
+    // The copy as it was is `mine`: what the merge writes comes back from it, or goes.
+    const written = [...paths, ...deletions, ...fileMerge?.merged.keys() ?? []];
+    const held = (file: string) => (ours.files.has(file) ? ours.files.get(file) !== '-' : theirs.files.get(file) !== '+');
+    const undo = place.file ? undefined : { snapshot: mine, restore: written.filter(held), remove: written.filter((file) => !held(file)),
+      addedDirectories: theirs.addedDirectories };
+    const merging = async () => {
+      if (place.file && (paths.length || deletions.length)) await restic.restore(place, repository, currentSnapshot, restoring);
+      else if (paths.length || deletions.length) await restic.applyPaths(place, repository, currentSnapshot,
+        { paths, deletions, removedDirectories: theirs.removedDirectories, addedDirectories: theirs.addedDirectories, own }, restoring);
+      if (fileMerge) {
+        await applyMerged(place, fileMerge);
+        for (const file of fileMerge.merged.keys()) options.merged?.add(file);
+      }
+      const saved = await restic.backup(place, repository, { ...options, key: `${options.key}:save`, parent: mine });
+      // The merge is right only if it differs from the published version
+      // exactly where this world's own changes are.
+      const stray = [...(await restic.changeSet(repository, currentSnapshot, saved.snapshot)).files.keys()]
+        .filter((file) => !ours.files.has(file) && !skipped(file));
+      if (stray.length) throw new Error(`${label} changed while newer published changes were merged into it (${stray.slice(0, 3).join(', ')}); try again`);
+      return saved;
+    };
+    const merged = undo ? await this.undoably(place, repository, undo, merging) : await merging();
     await clearMerge(place.world, repository.attachment.id, currentId ?? '');
     return merged;
   }
@@ -3052,6 +3145,7 @@ export class ProjectResourceService {
       try {
         const baseline = await this.worldBase(handle, lease, attachment.id);
         const parted = await this.partedWorld(handle, attachment, baseline);
+        if (!parted) await this.recoverMerge(world, handle, lease, attachment);
         // Still exactly the version it forked (or last took in): nothing to bring in.
         if (!work.verify && fastSync() && base && baseline?.id === base
           && await this.stampShows(lease.taskId, lease.id, base, await this.stampOf(world, handle, attachment, parted))) continue;

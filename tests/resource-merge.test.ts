@@ -13,7 +13,9 @@ import { WorktreeProvider } from '../src/world/worktree.js';
 import { ObjectSnapshotEngine, ProjectResourceService, ResourceConflictError } from '../src/world/resources.js';
 import { ensureIdentity, git, gitOrThrow } from '../src/world/git.js';
 import type { World } from '../src/world/types.js';
-import { manifestPath } from '../src/world/resource-stamp.js';
+import { manifestPath, stampScript, stampKey } from '../src/world/resource-stamp.js';
+import { undoFolder } from '../src/world/resource-merge-undo.js';
+import { execFileSync } from 'node:child_process';
 
 // pramana#3 (2026-10-07): sub-tasks W2 (OCR) and W7 (translations, $510 of
 // model calls) each forked `raw_data` and added their own files. Whichever
@@ -805,5 +807,108 @@ describe('bringing data in, in time proportional to what changed', () => {
     expect(seen.length).toBeGreaterThan(0);
     expect(seen.every((p) => p.phase === 'restore')).toBe(true);
     expect(seen.at(-1)!.bytes).toBe(seen.at(-1)!.totalBytes);
+  }, 180_000);
+});
+
+// pramana #227 (2026-12-06): "Bringing in newer data" restored a 184 GB newer
+// version straight into the copy until the disk filled, and left ~510k partial
+// files (29.5 GB) there: every later Review saved them as the task's own work.
+// A merge that fails partway now leaves the copy as it was.
+describe('a merge that fails partway leaves the copy as it was', () => {
+  const copyOf = (world: World) => path.join(world.handle.root, 'resources/raw_data');
+  /** applyPaths that writes part of what comes in, then fails as a full disk does. */
+  const failingHalfway = (f: { resources: ProjectResourceService }) => vi.spyOn(f.resources.restic, 'applyPaths')
+    .mockImplementationOnce(async (place, _repository, _snapshot, change) => {
+      for (const file of change.paths.slice(0, Math.max(1, change.paths.length - 1))) {
+        fs.mkdirSync(path.dirname(path.join(place.path, file)), { recursive: true });
+        fs.writeFileSync(path.join(place.path, file), 'partial');
+      }
+      for (const file of change.deletions) fs.rmSync(path.join(place.path, file), { force: true });
+      throw new Error('merging the resource failed (restic exit 1): write: no space left on device');
+    });
+  const stampNow = (world: World) => execFileSync('bash', ['-c', stampScript(copyOf(world), false)], { encoding: 'utf8' }).split(' ')[0];
+
+  async function delivering(parentWrites: boolean) {
+    const f = await fixture({ 'index.txt': 'v1', 'ocr/a.txt': 'a', 'old/x.txt': 'x' });
+    const parent = await f.task('Integrator');
+    const child = await f.subTask('Worker', parent);
+    await f.write(child.world, 'ocr/a.txt', 'a, corrected');
+    await f.write(child.world, 'ocr/new/c.txt', 'c');
+    await f.write(child.world, 'ocr/new/d.txt', 'd');
+    f.remove(child.world, 'old');
+    if (parentWrites) await f.write(parent.world, 'parent/plan.txt', 'mine');
+    await f.publish(child.task.id, 'worker');
+    return { f, parent };
+  }
+
+  it('a delivery: the parent\'s copy, its stamp and the delivery are as before, and it comes in next time', async () => {
+    const { f, parent } = await delivering(false);
+    const before = f.inWorld(parent.world);
+    failingHalfway(f);
+    await expect(f.resources.takeDeliveries(parent.task.id)).rejects.toThrow(/no space left/);
+    expect(f.inWorld(parent.world)).toEqual(before);
+    expect(fs.existsSync(path.join(copyOf(parent.world), 'ocr/new'))).toBe(false);
+    expect(fs.existsSync(path.join(parent.world.handle.root, undoFolder(f.data.id)))).toBe(false);
+    // Still untouched: its stamp was taken again, with its manifest.
+    const lease = await f.lease(parent.world);
+    expect(JSON.parse((await f.store.kvGet(stampKey(parent.task.id, lease.id)))!).digest).toBe(stampNow(parent.world));
+    const saved = vi.spyOn(f.resources.restic, 'backup');
+    const [taken] = await f.resources.takeDeliveries(parent.task.id);
+    expect(taken).toMatchObject({ added: 2, modified: 1, deleted: 1 });
+    expect(saved).not.toHaveBeenCalled(); // the manifest still vouches for it
+    expect(f.inWorld(parent.world)).toEqual({ 'index.txt': 'v1', 'ocr/a.txt': 'a, corrected', 'ocr/new/c.txt': 'c', 'ocr/new/d.txt': 'd' });
+  }, 180_000);
+
+  it('a delivery into a copy with changes of its own keeps them', async () => {
+    const { f, parent } = await delivering(true);
+    const before = f.inWorld(parent.world);
+    failingHalfway(f);
+    await expect(f.resources.takeDeliveries(parent.task.id)).rejects.toThrow(/no space left/);
+    expect(f.inWorld(parent.world)).toEqual(before);
+    expect(before['parent/plan.txt']).toBe('mine');
+  }, 180_000);
+
+  it('newer published data that fails partway (compared by content) leaves the copy with its own changes only', async () => {
+    const f = await fixture({ 'index.txt': 'v1', 'a.txt': 'a' });
+    const one = await f.task('One');
+    const two = await f.task('Two');
+    await f.write(one.world, 'a.txt', 'a2');
+    await f.write(one.world, 'new/b.txt', 'b');
+    await f.write(one.world, 'new/c.txt', 'c');
+    await f.publish(one.task.id, 'one');
+    await f.write(two.world, 'mine.txt', 'mine');
+    const before = f.inWorld(two.world);
+    failingHalfway(f);
+    await expect(f.resources.integratePublished(two.task.id)).rejects.toThrow(/no space left/);
+    expect(f.inWorld(two.world)).toEqual(before);
+    // Its Review measures only what it did.
+    expect(await f.resources.summarize(two.task.id, f.data.id)).toMatchObject({ added: 1, modified: 0, deleted: 0 });
+  }, 180_000);
+
+  it('a worker killed before it could undo: the next look at the copy undoes it first', async () => {
+    const { f, parent } = await delivering(false);
+    const before = f.inWorld(parent.world);
+    failingHalfway(f);
+    // The worker dies: the undo never runs, its record stays in the world.
+    const service = f.resources as never as { playUndo: (...args: unknown[]) => Promise<boolean> };
+    const real = service.playUndo.bind(f.resources);
+    let calls = 0;
+    // The first call is the check before the merge (nothing to undo); the second, the undo itself.
+    const undo = vi.spyOn(service, 'playUndo').mockImplementation(async (...args) => {
+      if (++calls === 2) throw new Error('killed');
+      return real(...args);
+    });
+    await expect(f.resources.takeDeliveries(parent.task.id)).rejects.toThrow(/no space left/);
+    undo.mockRestore();
+    expect(f.inWorld(parent.world)).not.toEqual(before);
+    expect(fs.existsSync(path.join(parent.world.handle.root, undoFolder(f.data.id), 'meta.json'))).toBe(true);
+    // A park saves the copy: what the merge wrote is undone first, and nothing new is saved.
+    const lease = await f.lease(parent.world);
+    const saved = vi.spyOn(f.resources.restic, 'backup');
+    const [ref] = await f.resources.checkpoint(parent.world.handle);
+    expect(saved).not.toHaveBeenCalled();
+    expect(ref!.revisionId).toBe(JSON.parse((await f.store.kvGet(stampKey(parent.task.id, lease.id)))!).revisionId);
+    expect(f.inWorld(parent.world)).toEqual(before);
+    expect(fs.existsSync(path.join(parent.world.handle.root, undoFolder(f.data.id)))).toBe(false);
   }, 180_000);
 });
