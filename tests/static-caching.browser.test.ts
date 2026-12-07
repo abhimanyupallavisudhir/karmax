@@ -19,10 +19,12 @@ it('serves a file for good only at the address naming its content, and never ser
 
     const before = address(await shell())!;
     expect(before).toBeTruthy();
-    expect(await cache('/')).toBe('no-cache');
+    // The page itself is never kept: Back and restored tabs ask for it again (task #1312).
+    expect(await cache('/')).toBe('no-store');
     expect(await cache(before)).toBe('public, max-age=31536000, immutable');
-    for (const p of ['/app.js', '/app.js?v=', '/service-worker.js?v=0000000000000000', '/brand/icon-192.png', '/no-such-page?v=1'])
+    for (const p of ['/app.js', '/app.js?v=', '/service-worker.js?v=0000000000000000', '/brand/icon-192.png'])
       expect(await cache(p), p).toBe('no-cache');
+    expect(await cache('/no-such-page?v=1')).toBe('no-store');
     // An address naming other content is not answered with this release's
     // (a page would run a mix of releases, task #1275), except the guard that
     // reloads such a page (web/release-check.js).
@@ -39,6 +41,34 @@ it('serves a file for good only at the address naming its content, and never ser
     expect(await cache(after)).toBe('public, max-age=31536000, immutable');
     expect((await fetch(h.base + before)).status).toBe(404);
     expect(await (await fetch(h.base + after)).text()).toContain('// released');
+  } finally { await h.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+it('stamps the console\'s script and stylesheet with one build, which addresses both (task #1312)', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-console-build-'));
+  for (const file of ['index.html', 'app.js', 'styles.css', 'release-check.js']) fs.copyFileSync(path.join(process.cwd(), 'web', file), path.join(dir, file));
+  const h = await stubGateway({ hosted: true, staticDir: dir });
+  try {
+    const addresses = async () => {
+      const html = await (await fetch(h.base + '/')).text();
+      return { script: html.match(/src="\/app\.js\?v=([0-9a-f]{16})"/)?.[1], stylesheet: html.match(/href="\/styles\.css\?v=([0-9a-f]{16})"/)?.[1] };
+    };
+    const { script: build, stylesheet } = await addresses();
+    expect(build).toMatch(/^[0-9a-f]{16}$/);
+    expect(stylesheet).toBe(build);
+    // Each file says which build it is, at its address and at the bare one.
+    for (const p of [`/app.js?v=${build}`, '/app.js']) expect(await (await fetch(h.base + p)).text(), p).toContain(`const CONSOLE_BUILD = '${build}';`);
+    for (const p of [`/styles.css?v=${build}`, '/styles.css']) expect(await (await fetch(h.base + p)).text(), p).toContain(`--tavya-build: "${build}";`);
+    const stamped = await fetch(h.base + `/styles.css?v=${build}`);
+    expect(stamped.headers.get('cache-control')).toBe('public, max-age=31536000, immutable');
+    expect(stamped.headers.get('etag')).toBeTruthy();
+    // A change to either file is a new build for both.
+    fs.appendFileSync(path.join(dir, 'styles.css'), '\n.released { color: red; }\n');
+    const after = await addresses();
+    expect(after.script).not.toBe(build);
+    expect(after.stylesheet).toBe(after.script);
+    expect((await fetch(h.base + `/app.js?v=${build}`)).status).toBe(404);
+    expect(await (await fetch(h.base + `/app.js?v=${after.script}`)).text()).toContain(`const CONSOLE_BUILD = '${after.script}';`);
   } finally { await h.close(); fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
