@@ -816,6 +816,7 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
         status: z.enum(['todo', 'working', 'blocked', 'done', 'dropped']).optional().describe('work only: Not started, Working, Blocked (with waits_on and/or note), Done, Dropped (with note: why).'),
         note: z.string().optional().describe('Blocked: on what; Dropped: why. One line.'),
         waits_on: z.string().optional().describe('Blocked: the Needs-you item (its id) or the task ("#12") it waits on.'),
+        task: z.string().optional().describe('work: the task doing it (#12 or its id); its end closes the item.'),
         group: z.string().optional().describe('info only: a sub-section, e.g. "Trade-offs".'),
         done: z.boolean().optional().describe('you: ticked. work: same as status done.'),
         delete: z.boolean().optional(),

@@ -78,4 +78,10 @@ it('`tavya task status`: sets a work status with its reason, marks what is seen 
   expect((await f.tavya(f.laptop, ['task', 'status', ref])).stdout.split('\n')[0]).toBe('Now: Reading the logs');
   // `tavya status` stays the workspace's; the card is `tavya task status` (or `tavya todo`).
   expect((await f.tavya(f.laptop, ['todo', ref])).stdout).toContain('Dark mode — Not needed after all');
+  // --by names the task doing it (wiki features/task-status § Work that ends by itself).
+  const docs = await f.store.createTask({ projectId: f.project.id, title: 'Docs', workflow: 'software-dev', workflowVersion: '1.30.0', params: { prompt: 'd' } });
+  await f.store.numberTask(docs.id);
+  const linked = await f.tavya(f.laptop, ['task', 'status', 'set', ref, id, 'working', '--by', `#${(await f.store.getTask(docs.id))?.num}`]);
+  expect(linked.stdout, linked.stderr).toBe(`${id}: Working.\n`);
+  expect(JSON.parse((await f.tavya(f.laptop, ['task', 'status', 'show', ref, id, '--json'])).stdout)).toMatchObject({ task: docs.id, status: 'working' });
 });

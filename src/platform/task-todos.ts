@@ -2,7 +2,7 @@ import { newId } from '../util/id.js';
 import { ValidationError, NotFoundError, CapabilityError } from './errors.js';
 import {
   OWN_AGENT, PERSON_SECTIONS, STATUS_GROUP_MAX, STATUS_NOTE_MAX, STATUS_NOW_MAX, STATUS_SECTION_LABELS, TODO_ITEMS_MAX, mergedNotice, openTodos, seenState, seeable,
-  sectionOwner, sortTodos, sourceMessage, statusLine, statusSection, statusWaitsOn, todoBody, todoClosed, todoNoticeText, todoTitle, validTodoId, workStatus,
+  sectionOwner, sortTodos, sourceMessage, statusLine, statusSection, statusTask, statusWaitsOn, TASK_END_ACTOR, todoBody, todoClosed, todoNoticeText, todoTitle, validTodoId, workStatus,
   type SeenMark, type StatusNow, type StatusSection, type TodoActor, type TodoChange, type TodoItem, type TodoItemView, type TodoList, type TodoRoute, type TodoRow,
   type WorkStatus,
 } from '../domain/todos.js';
@@ -42,6 +42,8 @@ export const statusNowKey = (taskId: string) => `status-now:${taskId}`;
 export interface TodoInput {
   id?: unknown; title?: unknown; text?: unknown; body?: unknown; owner?: unknown; section?: unknown; done?: unknown;
   status?: unknown; group?: unknown; note?: unknown; waitsOn?: unknown; waits_on?: unknown;
+  /** Agent's work: the task that does it, as a task id (the API resolves `#12`). */
+  task?: unknown;
 }
 
 /** What the list reads besides its rows: the task as it is now. */
@@ -93,21 +95,25 @@ export interface TodoChangeResult {
   lastYouTicked?: boolean;
 }
 
-const PATCHABLE = new Set(['title', 'text', 'body', 'owner', 'section', 'done', 'status', 'group', 'note', 'waitsOn', 'waits_on']);
+const PATCHABLE = new Set(['title', 'text', 'body', 'owner', 'section', 'done', 'status', 'group', 'note', 'waitsOn', 'waits_on', 'task']);
 
 /** An item's fields as a change names them: undefined leaves one as it is, null clears it. */
 interface ItemChange {
   title?: string; body?: string | null; section?: StatusSection; status?: WorkStatus; done?: boolean;
-  group?: string | null; note?: string | null; waitsOn?: string | null;
+  group?: string | null; note?: string | null; waitsOn?: string | null; task?: string | null;
 }
 
+/** Where the console links the task that does an item: its number and page. */
+export type TodoTaskLinker = (taskId: string) => Promise<{ num?: number; path?: string } | undefined>;
+
 export class TaskTodos {
-  constructor(private readonly store: TodoStore, private readonly now: () => number = Date.now) {}
+  constructor(private readonly store: TodoStore, private readonly now: () => number = Date.now, private readonly linkTask?: TodoTaskLinker) {}
 
   /** A name for an actor: the person's, "Agent", or "Task #N". */
   async label(actor: TodoActor | undefined): Promise<string | undefined> {
     if (!actor) return undefined;
     if (actor === OWN_AGENT) return 'Agent';
+    if (actor === TASK_END_ACTOR) return 'tavya';
     if (actor.startsWith('user:')) return (await this.store.userDisplayName(actor.slice(5))) || 'Someone';
     if (actor.startsWith('task:')) {
       const num = (await this.store.getTask(actor.slice(5)).catch(() => undefined))?.num;
@@ -117,13 +123,14 @@ export class TaskTodos {
   }
 
   private async view(item: TodoItem, caller?: TodoCaller, read?: { marks?: Map<string, SeenMark>; messages?: TodoTaskView['messages'] }): Promise<TodoItemView> {
-    const { id, title, body, section, owner, status, group, note, waitsOn, position, done, doneBy, doneAt, createdBy, createdAt, updatedAt, changedAt, sourceAt, seenAllAt } = item;
+    const { id, title, body, section, owner, status, group, note, waitsOn, task, position, done, doneBy, doneAt, createdBy, createdAt, updatedAt, changedAt, sourceAt, seenAllAt } = item;
     const createdByLabel = await this.label(createdBy);
     const doneByLabel = await this.label(doneBy);
     const seen = seenState(item, read?.marks?.get(id), this.now());
     const from = read?.messages ? sourceMessage(sourceAt, read.messages) : undefined;
+    const taskLink = task && this.linkTask ? await this.linkTask(task).catch(() => undefined) : undefined;
     return { id, title, ...(body ? { body } : {}), section, owner, ...(status ? { status } : {}), ...(group ? { group } : {}), ...(note ? { note } : {}),
-      ...(waitsOn ? { waitsOn } : {}), ...(position != null ? { position } : {}), done,
+      ...(waitsOn ? { waitsOn } : {}), ...(task ? { task } : {}), ...(taskLink ? { taskLink } : {}), ...(position != null ? { position } : {}), done,
       ...(doneBy ? { doneBy } : {}), ...(doneAt ? { doneAt } : {}), createdBy, createdAt, updatedAt, changedAt,
       ...(sourceAt != null ? { sourceAt } : {}), ...(seenAllAt != null ? { seenAllAt } : {}),
       ...(createdByLabel ? { createdByLabel } : {}), ...(doneByLabel ? { doneByLabel } : {}),
@@ -173,6 +180,13 @@ export class TaskTodos {
     const unseen = items.filter((item) => item.unseen).length;
     return { items: [...askedOpen, ...you(false), ...derived.filter(closed), ...you(true), ...items.filter((item) => item.section !== 'you')], reviewsForYou,
       ...(now ? { now } : {}), ...(marks ? { unseen } : {}) };
+  }
+
+  /** One item of the card as `caller` reads it, as it is now. */
+  async item(taskId: string, id: string, caller?: TodoCaller): Promise<TodoItemView> {
+    const row = (await this.store.todoRows(taskId)).find((candidate) => candidate.id === id);
+    if (!row) throw new NotFoundError(`no Status item ${id} on task ${taskId}`);
+    return this.view(row, caller);
   }
 
   /** The agent's "Now" line, if it set one. */
@@ -314,7 +328,9 @@ export class TaskTodos {
       ...(input.group !== undefined ? { group: this.field(() => statusLine(input.group, 'group', STATUS_GROUP_MAX) ?? null) } : {}),
       ...(input.note !== undefined ? { note: this.field(() => statusLine(input.note, 'note', STATUS_NOTE_MAX) ?? null) } : {}),
       ...((input.waitsOn ?? input.waits_on) !== undefined ? { waitsOn: this.field(() => statusWaitsOn(input.waitsOn ?? input.waits_on) ?? null) } : {}),
+      ...(input.task !== undefined ? { task: this.field(() => statusTask(input.task) ?? null) } : {}),
     };
+    if (change.task?.startsWith('#')) throw new ValidationError(`task ${change.task}: name the task by its id (the API resolves a number)`);
     if (input.done !== undefined) {
       if (typeof input.done !== 'boolean') throw new ValidationError('done must be true or false');
       change.done = input.done;
@@ -328,7 +344,7 @@ export class TaskTodos {
   private applied(current: TodoRow, change: ItemChange): TodoRow {
     const next: TodoRow = { ...current, ...(change.title !== undefined ? { title: change.title } : {}) };
     if (change.section) { next.section = change.section; next.owner = sectionOwner(change.section); }
-    for (const key of ['body', 'group', 'note', 'waitsOn'] as const) {
+    for (const key of ['body', 'group', 'note', 'waitsOn', 'task'] as const) {
       const value = change[key];
       if (value === undefined) continue;
       if (value) next[key] = value; else delete next[key];
@@ -349,6 +365,7 @@ export class TaskTodos {
       next.done = false;
     }
     if (next.section !== 'info') delete next.group;
+    if (next.section !== 'work') delete next.task;
     if (next.section !== 'work' && next.status !== 'dropped') { delete next.note; delete next.waitsOn; }
     if (next.status !== 'blocked') delete next.waitsOn;
     if (next.section === 'work' && next.status === 'blocked' && !next.note && !next.waitsOn)
@@ -410,7 +427,7 @@ export class TaskTodos {
   async update(taskId: string, projectId: string, caller: TodoCaller, id: string, patch: TodoInput & Record<string, unknown>): Promise<TodoChangeResult> {
     if (isAskId(id)) throw this.askRefusal(id);
     const unknown = Object.keys(patch).filter((key) => !PATCHABLE.has(key));
-    if (unknown.length) throw new ValidationError(`cannot change ${unknown.join(', ')}: only title, body, section, status, done, group, note and waits_on`);
+    if (unknown.length) throw new ValidationError(`cannot change ${unknown.join(', ')}: only title, body, section, status, done, group, note, waits_on and task`);
     const change = this.readChange(patch, caller);
     let before: TodoRow[] = [];
     let previous: TodoRow | undefined;
@@ -522,7 +539,7 @@ export class TaskTodos {
     const closedBefore = todoClosed(current), closedNow = todoClosed(next);
     if (closedNow && !closedBefore) { next.doneBy = caller.actor; next.doneAt = now; }
     else if (!closedNow && closedBefore) { delete next.doneBy; delete next.doneAt; }
-    const seen = (row: TodoRow) => JSON.stringify([row.title, row.body ?? '', row.section, row.status ?? '', row.group ?? '', row.note ?? '', row.waitsOn ?? '', row.done]);
+    const seen = (row: TodoRow) => JSON.stringify([row.title, row.body ?? '', row.section, row.status ?? '', row.group ?? '', row.note ?? '', row.waitsOn ?? '', row.task ?? '', row.done]);
     let what: TodoChange | undefined;
     if (next.done !== current.done) what = next.done ? 'ticked' : 'unticked';
     else if (seen(next) !== seen(current)) what = 'edited';
@@ -543,7 +560,7 @@ export class TaskTodos {
   private async audit(caller: TodoCaller, projectId: string, action: string, taskId: string, item: TodoItem): Promise<void> {
     await this.store.appendAudit({ principalId: caller.principal, action, scopeKey: `project:${projectId}`,
       detail: { taskId, itemId: item.id, title: item.title, ...(item.body ? { body: item.body } : {}), section: item.section, owner: item.owner,
-        ...(item.status ? { status: item.status } : {}), ...(item.note ? { note: item.note } : {}), done: item.done, by: caller.actor } });
+        ...(item.status ? { status: item.status } : {}), ...(item.note ? { note: item.note } : {}), ...(item.task ? { task: item.task } : {}), done: item.done, by: caller.actor } });
   }
 }
 

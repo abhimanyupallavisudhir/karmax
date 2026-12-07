@@ -69,7 +69,7 @@ Tasks
   task status show [<task>] <id>         One item in full, its markdown body
   task status add [<task>] <title> [--you|--info]   Add one (default the agent's work) [--body <md>|--body-file <f>]
   task status edit [<task>] <id> [--title <t>] [--body <md>|--body-file <f>]   Change one you added
-  task status set [<task>] <id> <status> Work status: todo|working|blocked|done|dropped [--note <line>] [--waits-on <id|#N>]
+  task status set [<task>] <id> <status> Work status: todo|working|blocked|done|dropped [--note <line>] [--waits-on <id|#N>] [--by <#N|id>: the task doing it]
   task status done|undo|rm [<task>] <id> Tick a step, untick it, or delete one you added
   task status seen|unseen [<task>] <id>… Mark seen, or new again (--all: everything new)
   task status now [<task>] <text>        Set the Now line ('' clears it)
@@ -120,7 +120,7 @@ const OPTIONS = {
   type: { type: 'string' }, site: { type: 'string', multiple: true }, user: { type: 'string' }, private: { type: 'boolean' },
   visible: { type: 'string' }, own: { type: 'string' }, decides: { type: 'string' }, unshare: { type: 'string' }, 'bitwarden-org': { type: 'string' },
   limit: { type: 'string' }, currency: { type: 'string' }, always: { type: 'boolean' },
-  info: { type: 'boolean' }, section: { type: 'string' }, note: { type: 'string' }, 'waits-on': { type: 'string' },
+  info: { type: 'boolean' }, section: { type: 'string' }, note: { type: 'string' }, 'waits-on': { type: 'string' }, by: { type: 'string' },
   'allow-lan': { type: 'string', multiple: true }, 'max-connections': { type: 'string' }, 'max-mbps': { type: 'string' }, 'daily-gb': { type: 'string' },
   computer: { type: 'string' }, cpu: { type: 'string' }, memory: { type: 'string' }, disk: { type: 'string' }, region: { type: 'string' }, network: { type: 'string' }, 'max-price': { type: 'string' },
 } as const;
