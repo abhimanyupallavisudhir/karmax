@@ -1,7 +1,8 @@
 import { prepareRelaySession, relayBrowser, relayPromptNote } from '../agent/relay-session.js';
 import { SignInHandovers } from '../platform/sign-in-handover.js';
 import { reviewedBy } from '../domain/sub-task-responses.js';
-import { ANY_PROVIDER, applyComputer, isAnyProvider, isCloudProvider, isComputerless, machineShape, normalizeComputer, withoutCheckoutsIfComputerless, worldMachine, type MachineShape } from '../domain/computer.js';
+import { ANY_PROVIDER, applyComputer, isAnyProvider, isCloudProvider, isComputerless, machineShape, normalizeComputer, withoutCheckoutsIfComputerless, worldMachine, type MachineShape,
+  MAX_PRICE_BY_PARAM } from '../domain/computer.js';
 import { computerlessApiKey, computerlessModelNeed, runsLoginCli } from '../agent/computerless.js';
 import { LoginSandboxes, type LoginSandbox } from '../agent/login-sandbox.js';
 import { taskEnded } from '../world/task-ended.js';
@@ -179,7 +180,7 @@ import { ComputerUnfit, DISK_CANNOT_HOLD_DATA, computerLimits, diskGrowsAtStart,
 import { diskGrowthLine, outgrownDiskGb, planDiskGrowth, type DiskGrowth } from '../domain/disk-growth.js';
 import { clearSaveFailure, growForSave, stopAfterFailedSave, type SaveFailureDeps } from '../world/save-failure.js';
 import { taskProvider } from '../world/task-provider.js';
-import { materializeFileAttachments } from '../agent/files.js';
+import { contextFileText, materializeFileAttachments } from '../agent/files.js';
 import os from 'node:os';
 import fs from 'node:fs';
 import { execFile } from 'node:child_process';
@@ -196,7 +197,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { manifest, roleCeiling } from '../contrib/manifests.js';
 import { assembleTaskInput } from '../platform/params.js';
-import { childComputer, inheritedAgent, subTaskParams } from '../platform/agent-params.js';
+import { childComputer, childPriceBy, inheritedAgent, subTaskParams } from '../platform/agent-params.js';
 import { allows, attenuate, CHILD_TASK_CEILING, IRREVERSIBLE_CAPABILITIES, withoutCapabilities } from '../platform/capabilities.js';
 import { Provider, Message, TaskInput, TaskView, AgentRole, remotePolicyOf, landingAuthorityOf, type Repository, type TaskPullRequest,
   type GitHubMergeAuthorization, type GithubLandingParticipant, type LandingAuthority, type UpstreamProposal, type SubTaskRequest, type SubTaskResponse, type TaskRecord, type WorldHandleRef, type AdoptedRepositories, type KeptWorkspace, type FileRef, type ImageRef } from '../domain/types.js';
@@ -2051,12 +2052,13 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         ? delegatedScope === 'global' ? undefined : (delegatedAuthorization?.organizationId ?? avatar.organizationId)
         : authorizationScope === 'global' ? undefined
           : (storedAuthorization?.organizationId ?? (await store.getProject(args.task.projectId))?.organizationId),
-      // The task's stored authorization is the one record of whom it acts for:
-      // re-made (an approval, Parameters), it replaces the delegation the
-      // workflow was started with, or drops it (an Avatār approved it: it acts
-      // for nobody's delegation). The workflow's copy is only for a task that
-      // stores none (from before August 2026); read past a re-made record it
-      // minted for a scope that copy never reached (task #1307).
+      // The stored authorization is the task's authority, its delegation (or
+      // its having none) with it: every re-authorization re-makes or drops it
+      // there, while the workflow input keeps the one the task started with.
+      // That one only stands in for a task stored with no authorization at all
+      // (tavya-error 4d13b46f42765a30, task #1307: an Avatār widened #1269 to
+      // more projects and dropped its delegation; the frozen one, for the
+      // first project only, refused every turn).
       delegationId: avatar ? undefined : agentAuthorization ? agentAuthorization.delegationId
         : storedAuthorization ? storedAuthorization.delegationId : args.task.delegationId,
       externalIdentities: avatar?.githubAccountId ? { githubAccountId: avatar.githubAccountId } : undefined,
@@ -2606,6 +2608,9 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       child = (await store.getTask(draft.id))!;
       (await record(args.parentTaskId, 'subtask.started', { childTaskId: child.id, title: args.title }));
     } else {
+      // Who set its max price: its parent's setter while it is the parent's.
+      const priceBy = childPriceBy(parent?.params, normalizeComputer(args.params?.computer),
+        { by: `task:${args.parentTaskId}`, label: `#${parent?.num ?? args.parentTaskId}'s agent`, at: Date.now() });
       child = (await store.createTask({
         projectId: args.projectId,
         idempotencyKey,
@@ -2613,7 +2618,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         title: args.title,
         workflow: 'software-dev',
         workflowVersion: parent?.workflowVersion ?? '1.0.0',
-        params: childParams,
+        params: { ...childParams, ...(priceBy ? { [MAX_PRICE_BY_PARAM]: priceBy } : {}) },
         parentTaskId: args.parentTaskId,
         createdBy: { kind: 'task-agent', taskId: args.parentTaskId, role: 'do' },
         assignee: { kind: 'task-agent', taskId: args.parentTaskId, role: 'do' },
@@ -4416,6 +4421,10 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       const promptTask = (liveTarget && liveTarget !== args.task.target) || livePrompt !== args.task.prompt
         ? { ...args.task, target: liveTarget, prompt: livePrompt }
         : args.task;
+      // What forked agents were given before this task: copied in below with the
+      // conversation's own attachments, named here, carried by no message.
+      const contextFiles = (preparationTask?.params._contextFiles as FileRef[] | undefined) ?? [];
+      const contextFileNote = contextFiles.length ? `\n\n${contextFileText(contextFiles, world.handle.root)}` : '';
       const forkOrigin = preparationTask?.params._forkWorld as ForkWorldSource | undefined;
       const forkContext = forkOrigin ? `\n\nThis task forks the conversation of ${forkOrigin.taskId}. Starting branch: ${args.task.base}. `
         + (forkOrigin.base !== args.task.base
@@ -4541,7 +4550,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         ...(anyProvider ? { anyProvider } : {}),
         ...(turnDisk?.limits ? { limits: turnDisk.limits } : {}),
         ...(siblings.length ? { siblings } : {}),
-        globalInstructions: (globalInstructions ?? '') + forkContext + agentForkContext + attemptContext + paymentContext,
+        globalInstructions: (globalInstructions ?? '') + forkContext + agentForkContext + contextFileNote + attemptContext + paymentContext,
         projectInstructions,
         bindings,
       });
@@ -4904,7 +4913,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         // File bytes never enter Temporal history or a provider attachment API.
         // Recreate their stable world paths immediately before every turn so a
         // restored cloud sandbox or a repeatedly-forked session can still read them.
-        const turnMessages = await materializeFileAttachments(world, messages);
+        const turnMessages = await materializeFileAttachments(world, messages, contextFiles);
         const unreadyTools: string[] = [];
         const chosenMcp = profile.mcpConnections === undefined || computerless ? [] : await timed('tool.connection.prepare', () => prepareConnections(
           deps.broker ? new McpConnections(store, deps.broker, organizationId) : undefined, world, profile.mcpConnections!, args.task.projectId, args.taskId, (cleanup) => { mcpCleanup = cleanup; },
