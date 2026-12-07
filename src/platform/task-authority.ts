@@ -22,7 +22,10 @@ export interface TaskAuthority {
 
 type StoredAuthorization = Partial<TaskAuthority> & { principal?: string; level?: string; heldBack?: Capability[];
   /** A sub-task's projects approved beyond its parent's scope (`request_permission`). */
-  addedProjectIds?: string[] };
+  addedProjectIds?: string[];
+  /** Projects approved for it by someone not acting for its person — an Avatār, another person — which it
+   * reaches beyond its own selection, still acting for its person (KarmaxApi.approveProjectsForPerson, task #1307). */
+  approvedProjectIds?: string[] };
 
 const scopeOf = (from: Partial<TaskAuthority> | undefined) => ({
   ...(from?.scope ? { scope: from.scope } : {}),
@@ -113,7 +116,7 @@ export async function baseTaskAuthority(store: Store, authorization: Authorizati
   const stored = task.params?._authorization as StoredAuthorization | undefined;
   const own = { capabilities: (await personGrantNow(authorization, stored, task.projectId, stored?.capabilities ?? options.grant ?? [], store)),
     ...scopeOf(stored) };
-  if (!delegatedFromParent(task)) return own;
+  if (!delegatedFromParent(task)) return withProjects(own, stored?.approvedProjectIds, task.projectId);
   const added = (scope: TaskAuthority) => withProjects(scope, stored?.addedProjectIds, task.projectId);
   if (seen.has(task.parentTaskId)) return added(own);
   const parentTask = await store.getTask(task.parentTaskId);
