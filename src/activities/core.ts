@@ -178,7 +178,7 @@ import { ComputerUnfit, DISK_CANNOT_HOLD_DATA, computerLimits, diskGrowsAtStart,
 import { diskGrowthLine, outgrownDiskGb, planDiskGrowth, type DiskGrowth } from '../domain/disk-growth.js';
 import { clearSaveFailure, growForSave, stopAfterFailedSave, type SaveFailureDeps } from '../world/save-failure.js';
 import { taskProvider } from '../world/task-provider.js';
-import { materializeFileAttachments } from '../agent/files.js';
+import { contextFileText, materializeFileAttachments } from '../agent/files.js';
 import os from 'node:os';
 import fs from 'node:fs';
 import { execFile } from 'node:child_process';
@@ -4394,6 +4394,10 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       const promptTask = (liveTarget && liveTarget !== args.task.target) || livePrompt !== args.task.prompt
         ? { ...args.task, target: liveTarget, prompt: livePrompt }
         : args.task;
+      // What forked agents were given before this task: copied in below with the
+      // conversation's own attachments, named here, carried by no message.
+      const contextFiles = (preparationTask?.params._contextFiles as FileRef[] | undefined) ?? [];
+      const contextFileNote = contextFiles.length ? `\n\n${contextFileText(contextFiles, world.handle.root)}` : '';
       const forkOrigin = preparationTask?.params._forkWorld as ForkWorldSource | undefined;
       const forkContext = forkOrigin ? `\n\nThis task forks the conversation of ${forkOrigin.taskId}. Starting branch: ${args.task.base}. `
         + (forkOrigin.base !== args.task.base
@@ -4519,7 +4523,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         ...(anyProvider ? { anyProvider } : {}),
         ...(turnDisk?.limits ? { limits: turnDisk.limits } : {}),
         ...(siblings.length ? { siblings } : {}),
-        globalInstructions: (globalInstructions ?? '') + forkContext + agentForkContext + attemptContext + paymentContext,
+        globalInstructions: (globalInstructions ?? '') + forkContext + agentForkContext + contextFileNote + attemptContext + paymentContext,
         projectInstructions,
         bindings,
       });
@@ -4880,7 +4884,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         // File bytes never enter Temporal history or a provider attachment API.
         // Recreate their stable world paths immediately before every turn so a
         // restored cloud sandbox or a repeatedly-forked session can still read them.
-        const turnMessages = await materializeFileAttachments(world, messages);
+        const turnMessages = await materializeFileAttachments(world, messages, contextFiles);
         const unreadyTools: string[] = [];
         const chosenMcp = profile.mcpConnections === undefined || computerless ? [] : await timed('tool.connection.prepare', () => prepareConnections(
           deps.broker ? new McpConnections(store, deps.broker, organizationId) : undefined, world, profile.mcpConnections!, args.task.projectId, args.taskId, (cleanup) => { mcpCleanup = cleanup; },
