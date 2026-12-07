@@ -124,7 +124,7 @@ describe('work that ends by itself (rules)', () => {
 
   it('drops the ended task\'s own open work, never marks it Done; leaves finished work, other sections and work another task does', () => {
     const own = { taskId: 'task_aaaaaaaa', status: 'done' as const, ownCard: true };
-    expect(settledByTaskEnd(row({}), own, 9)).toMatchObject({ status: 'dropped', done: false, note: 'Not done when the task ended', doneBy: 'system:task-end' });
+    expect(settledByTaskEnd(row({}), own, 9)).toMatchObject({ status: 'dropped', done: false, note: 'Still open when the task ended', doneBy: 'system:task-end' });
     expect(settledByTaskEnd(row({}), { ...own, status: 'cancelled' }, 9)).toMatchObject({ status: 'dropped', note: 'Cancelled' });
     expect(settledByTaskEnd(row({ status: 'done', done: true }), own, 9)).toBeUndefined();
     expect(settledByTaskEnd(row({ status: 'dropped', note: 'no' }), own, 9)).toBeUndefined();
@@ -310,7 +310,7 @@ describe.each(storeBackends)('the Status card ($name)', ({ open }) => {
     await f.api.addTodo(f.agentToken, f.task.id, { id: 'built', title: 'Build it', status: 'done' });
     await f.api.addTodo(f.agentToken, f.task.id, { id: 'docs', title: 'Docs', status: 'working', task: other.id });
     await f.store.saveView(f.task.id, f.view({ stage: 'done', status: 'done' }));
-    expect(await f.item(f.owner, 'verify')).toMatchObject({ status: 'dropped', note: 'Not done when the task ended', doneByLabel: 'tavya' });
+    expect(await f.item(f.owner, 'verify')).toMatchObject({ status: 'dropped', note: 'Still open when the task ended', doneByLabel: 'tavya' });
     expect(await f.item(f.owner, 'built')).toMatchObject({ status: 'done', doneBy: 'agent' });
     expect(await f.item(f.owner, 'docs')).toMatchObject({ status: 'working' });
     // Its own card's page re-reads on its own view.updated: no status.updated for it.

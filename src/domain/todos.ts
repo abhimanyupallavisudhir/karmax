@@ -298,7 +298,7 @@ export function statusTask(raw: unknown): string | undefined {
 export const TASK_END_ACTOR: TodoActor = 'system:task-end';
 /** The note on an item a task's end dropped. */
 export const CANCELLED_NOTE = 'Cancelled';
-export const LEFT_OPEN_NOTE = 'Not done when the task ended';
+export const LEFT_OPEN_NOTE = 'Still open when the task ended';
 
 /**
  * What a task's end does to one open item of the agent's work (wiki
@@ -306,7 +306,7 @@ export const LEFT_OPEN_NOTE = 'Not done when the task ended';
  * - an item the ended task does (`task`), on any card: Done when the task is
  *   done, Dropped "Cancelled" when it is cancelled — by that task;
  * - an item of the ended task's own card that no other task does: Dropped,
- *   "Cancelled" or "Not done when the task ended" — never Done: that the task
+ *   "Cancelled" or "Still open when the task ended" — never Done: that the task
  *   ended says nothing about whether this part of it was done;
  * - an item another task does keeps following that task.
  * The card's agent hears it on its next turn, as it hears a person's change.
