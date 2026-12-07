@@ -2095,10 +2095,15 @@ function freeComputerButton(v) {
   const held = v?.heldComputer;
   if (!held) return '';
   const label = COMPUTER_PROVIDER_LABELS[held.provider] || held.provider;
-  const tip = v.status === 'done' && !v.state?.manuallyDoneFrom
+  // Stopped because its last save failed: its disk is kept until this, which lets the unsaved changes go.
+  const failed = held.saveFailed;
+  const tip = failed
+    ? `Its computer is stopped: saving it failed (${failed.error}). Its disk is kept, costing a little, until you free it. Freeing deletes the machine and disk; what changed since its last save is lost.`
+    : v.status === 'done' && !v.state?.manuallyDoneFrom
     ? `Delete this task's computer at ${label} now.`
     : `Delete this task's computer at ${label} now. Its files are saved and come back if it runs again; installed packages and running programs do not.`;
-  return `<button type="button" class="chip free-computer" id="free-computer" title="${esc(tip)}" aria-label="${esc(tip)}">Free computer</button>`;
+  const badge = failed ? `<span class="chip warn save-failed" title="${esc(tip)}" aria-label="${esc(tip)}">Not saved</span>` : '';
+  return `${badge}<button type="button" class="chip free-computer" id="free-computer" title="${esc(tip)}" aria-label="${esc(tip)}">Free computer</button>`;
 }
 // Bigger disk: the Out of disk fix, to what the task needs, within the account's ceiling.
 function biggerDiskButton(v) {
@@ -2181,7 +2186,8 @@ function computerQuoteView(route) {
   const others = (list, cost) => list.map((option) => `${quoteName(option)}${cost && option.priceMicrosPerHour != null
     ? ` ${option.funding === 'own' ? '(yours)' : hourlyPrice(option.priceMicrosPerHour)}` : ` (${option.reason})`}`).join(', ');
   const cantUse = route.rejected?.length ? `Can’t use: ${others(route.rejected, false)}.` : '';
-  if (!route.quote) return { text: 'No computer fits', state: 'unfit', tip: route.reason };
+  if (!route.quote) return { text: route.minimumMicrosPerHour != null ? `Max price too low · needs ${hourlyPrice(route.minimumMicrosPerHour)}` : 'No computer fits',
+    state: 'unfit', tip: route.reason };
   if (route.waits) return { text: `Waits for a computer · up to ${hourlyPrice(route.quote.priceMicrosPerHour)}`, state: 'waits',
     tip: `${route.reason} ${cantUse}`.trim() };
   const m = route.machine || {};
@@ -5168,7 +5174,10 @@ function plainTaskError(text) {
   const trial = /Out of (?:credits|compute): your (\$[\d.,]+) free trial (is used up or held|ended|is used up)/i.exec(body);
   const paidPlan = /Out of (?:credits|compute): \S+'s (computers|included models) come with a paid plan/i.exec(body);
   const priced = /Out of credits: (.+?) would cost up to (\$[\d.,]+) of \S+ credits; (\$[\d.,]+) is left/i.exec(body);
-  const summary = paidPlan ? `${siteName()}’s ${paidPlan[1]} come with a paid plan.`
+  // Its price ceiling is below every computer that fits (or the one it names): the fixes say what it takes.
+  const tooLow = /This task's max price, (\$[\d.]+\/h), is below (?:every computer that can take it|(.+?), the computer it names)/.exec(body);
+  const summary = tooLow ? `Its max price (${tooLow[1]}) is below ${tooLow[2] ? `what ${tooLow[2].replace(/ \([^)]*\)$/, '')} costs` : 'every computer that can take it'}.`
+    : paidPlan ? `${siteName()}’s ${paidPlan[1]} come with a paid plan.`
     : trial ? `Your ${trial[1]} free trial ${trial[2] === 'ended' ? 'has ended' : trial[2] === 'is used up or held' ? 'is used up or held by work running now' : 'is used up'}.`
     : spent ? `This month’s ${spent[1]} of ${siteName()} credits is used up${spent[2] ? ' or held by work running now' : ''}.`
     : priced ? `${priced[1][0].toUpperCase()}${priced[1].slice(1)} would cost up to ${priced[2]}; ${priced[3]} of ${siteName()} credits is left.`
@@ -5265,10 +5274,16 @@ function setupFixes(text, projectId, taskId) {
   // Only computers dearer than the task's price ceiling have room: start it on the cheapest of them
   // at its price (wiki features/compute-routing § Quote). The message names it: "run on AWS (tavya's) at $0.19/h".
   const dearer = /\brun on (.+?) at \$(\d+(?:\.\d+)?)\/h\b/i.exec(raw);
-  if (dearer && taskId) {
-    const name = dearer[1].replace(/ \([^)]*\)$/, '');
-    return [{ label: `Run on ${name} at $${dearer[2]}/h`, title: `Let it cost up to $${dearer[2]} an hour of credits, and try now`,
-      action: { computerPrice: Math.round(Number(dearer[2]) * 1e6), taskId } }];
+  // Or the cheapest one that fits, which then waits for its room: "allow $0.35/h to wait for Hetzner (tavya's)".
+  const cheaper = /\ballow \$(\d+(?:\.\d+)?)\/h to wait for (.+?)\.?$/i.exec(raw);
+  if ((dearer || cheaper) && taskId) {
+    const bare = (name) => name.replace(/ \([^)]*\)$/, '');
+    return [
+      ...(dearer ? [{ label: `Run on ${bare(dearer[1])} at $${dearer[2]}/h`, title: `Let it cost up to $${dearer[2]} an hour of credits, and try now`,
+        action: { computerPrice: Math.round(Number(dearer[2]) * 1e6), taskId } }] : []),
+      ...(cheaper ? [{ label: `Allow $${cheaper[1]}/h`, title: `Let it cost up to $${cheaper[1]} an hour of credits: it waits for ${bare(cheaper[2])} to have room`,
+        action: { computerPrice: Math.round(Number(cheaper[1]) * 1e6), taskId } }] : []),
+    ];
   }
   // Never bought a plan, or spent this month's credits: more on the plan, or one's own account
   // (a generation refused for its price: only more credits). The message names the
@@ -15797,6 +15812,7 @@ function wireTaskRail(v) {
   $('#free-computer')?.addEventListener('click', async (event) => {
     const btn = event.currentTarget;
     if (btn.disabled) return;
+    if (v.heldComputer?.saveFailed && !confirm('Free this computer? What changed since its last save is lost.')) return;
     btn.disabled = true;
     try {
       await api(`/api/tasks/${v.taskId}/release-computer`, { method: 'POST', body: JSON.stringify({}) });

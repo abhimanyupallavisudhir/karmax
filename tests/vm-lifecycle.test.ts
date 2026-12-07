@@ -195,3 +195,36 @@ it('deletes a parked VM world through its control plane, never waking it first',
   expect(await f.store.worldState(f.task.id)).toBe('released');
   expect((await f.store.eventsOfType(f.task.id, 'world.destroyed'))).toHaveLength(1);
 });
+
+// pramana #204 and #227 (2026-12-07, task #1297): saving a world wakes its VM;
+// a save that failed (a full disk) left the machine running with no lease, the
+// sweep retrying it every few hours. It is stopped again, its disk kept; a full
+// disk is grown once first; Free computer then lets the unsaved changes go.
+it('stops a VM the sweep woke to save when the save fails, keeping its disk, after growing a full disk once', async () => {
+  const f = await fixture();
+  let running = false;
+  const park = vi.fn(async (handle: WorldHandle) => { running = false; return handle; });
+  Object.assign(f.provider, { park, status: async () => (running ? 'ready' : 'parked') });
+  f.checkpoint.mockImplementation(async () => { running = true; throw new Error('Fatal: unable to save snapshot: write /tmp/restic-temp-pack-1: no space left on device'); });
+  await f.store.saveView(f.task.id, { taskId: f.task.id, status: 'cancelled', stage: 'cancelled' } as any);
+  // An ended task's running world (a cancel whose save failed before this fix), half an hour on.
+  await f.store.setWorldState(f.handle, 'ready');
+  await f.lifecycle.sweep(Date.now() + 60 * 60_000);
+  expect(f.provider.resize).toHaveBeenCalledTimes(1);
+  expect(f.checkpoint).toHaveBeenCalledTimes(2);
+  expect(f.provider.destroy).not.toHaveBeenCalled();
+  expect(park).toHaveBeenCalled();
+  expect(running).toBe(false);
+  expect(await f.store.worldState(f.task.id)).toBe('parked');
+  expect((await f.store.eventsOfType(f.task.id, 'world.parked')).at(-1)?.payload).toMatchObject({ reason: 'save-failed' });
+  expect((await f.store.eventsOfType(f.task.id, 'world.hibernate_failed')).length).toBe(1);
+
+  // Free computer: the person lets what was not saved go; nothing is saved again.
+  f.checkpoint.mockClear();
+  expect(await f.lifecycle.release(f.task.id)).toEqual({ state: 'released' });
+  expect(f.checkpoint).not.toHaveBeenCalled();
+  expect(f.provider.destroy).toHaveBeenCalledTimes(1);
+  expect((await f.store.eventsOfType(f.task.id, 'world.destroyed')).at(-1)?.payload).toMatchObject({ reason: 'released', unsaved: expect.stringMatching(/no space/) });
+  const { saveFailure } = await import('../src/world/save-failure.js');
+  expect(await saveFailure(f.store, f.handle)).toBeUndefined();
+});

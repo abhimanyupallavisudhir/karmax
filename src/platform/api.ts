@@ -71,7 +71,7 @@ import { ChatLinkError, ChatLinks, type ChatLink } from '../integrations/chat-li
 import { pullRequestOf } from '../domain/pull-requests.js';
 import { evaluateQuery, fieldCatalogue, tagPath, EvalResult, EvalContext, forClauseValues, attentionCandidates, isCeo, pageOfResult } from '../domain/search.js';
 import { parseQuery } from '../domain/query-language.js';
-import { assertComputerFits, diskGrowsAtStart, providerLabel } from '../domain/computer-limits.js';
+import { assertComputerFits, diskGrowsAtStart, MAX_PRICE_TOO_LOW, providerLabel } from '../domain/computer-limits.js';
 import { MANAGED_COMPUTE } from '../world/connections.js';
 import { taskProvider } from '../world/task-provider.js';
 import { ANY_PROVIDER, applyComputer, assertInFlightComputerEdit, computerOf, computerResizable, describeMachine, isAnyProvider, isComputerless, machineShape, normalizeComputer, sameMachine,
@@ -99,6 +99,7 @@ import { computerRoute, quotedComputer, readQuote, type ComputeQuote } from './c
 import { capacityCause, type RoutePreview, type RouterConnections } from '../world/compute-router.js';
 import { setupDataNeed } from '../world/data-disk.js';
 import { outgrownDiskGb } from '../domain/disk-growth.js';
+import { saveFailure } from '../world/save-failure.js';
 import { looksLikeConversationUrl, PanagentError, publicConversationShare } from '../agent/panagent.js';
 import { stepWindow } from './step-window.js';
 import { importConversationShare } from '../agent/conversation-sources.js';
@@ -1786,8 +1787,11 @@ export class KarmaxApi {
       return { maxPriceMicrosPerHour, applied: ['computer'] };
     }
     const { applied } = await this.updateParams(token, taskId, { computer: next as ValueMap[string] }, { priceAsGiven: true });
-    // Waiting for a machine: try again now, at the new price.
-    if (task.lastView?.waitingFor?.kind === 'retry')
+    // Waiting for a machine, or stopped because its price was below every
+    // computer that fits (ComputeCeilingTooLow): try again now, at the new price.
+    const view = task.lastView as (typeof task.lastView & { error?: string; actions?: Array<{ name: string; enabled?: boolean }> }) | undefined;
+    const tooLow = [view?.waitingFor?.detail, view?.error].some((said) => String(said ?? '').includes(`${MAX_PRICE_TOO_LOW}, `));
+    if (view?.waitingFor?.kind === 'retry' || (tooLow && view?.actions?.some((action) => action.name === 'retry' && action.enabled !== false)))
       (await this.signalTask(token, taskId, 'retry').catch(() => undefined));
     return { maxPriceMicrosPerHour, applied };
   }
@@ -5900,8 +5904,11 @@ export class KarmaxApi {
           view = { ...view, runsOn: { provider: world.kind, ...(world.meta?.funding === 'managed' ? { managed: true } : {}),
             ...(machine ? { machine } : {}), ...(typeof world.meta?.routed === 'string' ? { routed: world.meta.routed } : {}),
             ...(autoReason(world.meta) ? { auto: autoReason(world.meta) } : {}) } };
+          // Stopped because its last save failed (world/save-failure.ts): why, for its Free computer.
+          const failed = await saveFailure(this.deps.store, world).catch(() => undefined);
           if (view.status !== 'active')
-            view = { ...view, heldComputer: { provider: world.kind, state: held.state as 'ready' | 'parked' | 'degraded' } };
+            view = { ...view, heldComputer: { provider: world.kind, state: held.state as 'ready' | 'parked' | 'degraded',
+              ...(failed ? { saveFailed: { error: failed.error, at: failed.at } } : {}) } };
         }
       }
       if (await this.deps.store.kvGet(`project-transfer-history:${taskId}`)) {

@@ -2209,7 +2209,9 @@ export interface TaskView {
   /** The machine or disk the task holds at its cloud provider while it does
    * not work (parked, or left running), which Free computer releases
    * (POST /api/tasks/:id/release-computer); added by the API. */
-  heldComputer?: { provider: string; state: 'ready' | 'parked' | 'degraded' };
+  heldComputer?: { provider: string; state: 'ready' | 'parked' | 'degraded';
+    /** Its machine is stopped because its last save failed (world/save-failure.ts): why and when. */
+    saveFailed?: { error: string; at: number } };
   /** Where the task's computer is (its current cloud world): the provider,
    * whether it is the installation's managed account, the machine's size, and
    * why provider "Any" chose it (wiki features/compute-routing); added by the API. */

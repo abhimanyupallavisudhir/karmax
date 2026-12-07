@@ -23,6 +23,7 @@ import { taskProvider } from './task-provider.js';
 import { sizedTaskConfig } from './auto-size.js';
 import { assertComputeCredit, assertManagedRoom } from './managed-compute.js';
 import { MANAGED_COMPUTE, worldAccountLimits } from './connections.js';
+import { clearSaveFailure, growForSave, saveFailure, stopAfterFailedSave, type SaveFailureDeps } from './save-failure.js';
 import { WAKE_RELOCATE_AFTER_MS, wakeFullKey } from './compute-queue.js';
 import { MACHINE_WAIT_EVENT, MachineQueued, forgetPlace, keepPlace, keptPlace, machineWaits, type MachineWait } from './machine-wait.js';
 
@@ -718,6 +719,25 @@ export class WorldLifecycleManager {
       return { state: 'released' as const };
     };
     if (snapshot.state === 'degraded') return lost();
+    // Its last save failed and its machine was stopped for it (save-failure.ts):
+    // freeing it is the person's choice to let what was not saved go. It comes
+    // back, if it runs again, from its last save that worked.
+    const failed = await saveFailure(this.store, handle);
+    if (failed && snapshot.state === 'parked') return this.worlds.withOperation(taskId, async () => {
+      if (await this.worlds.hasActiveAccess(taskId) || (await this.store.activeWorldLeaseCount(taskId)) > 0)
+        throw new Error('something is using this computer (a terminal, a preview or a job); try again when it is idle');
+      const world = handle as WorldHandle;
+      const provider = this.worlds.get(world.kind);
+      if (provider.destroy) await provider.destroy(world);
+      else await (await this.worlds.open(world)).destroy();
+      const saved = await this.store.latestWorldCheckpoint(taskId);
+      const state = saved && saved.generation === (handle.generation ?? 1) ? 'hibernated' as const : 'released' as const;
+      await this.store.setWorldState(handle, state);
+      await clearSaveFailure(this.store, taskId);
+      await this.recordLifecycle(handle, state === 'hibernated' ? 'world.hibernated' : 'world.destroyed',
+        { reason: 'released', unsaved: failed.error, ...(saved ? { checkpointId: saved.id } : {}) });
+      return { state };
+    });
     let failure: unknown;
     const freed = await this.hibernate({ handle, updatedAt: snapshot.updatedAt },
       { expect: snapshot.state as 'ready' | 'parked', released: true, onFailure: async (error) => { failure = error; } });
@@ -866,8 +886,15 @@ export class WorldLifecycleManager {
         // too the sandbox stays, under the sweep's backoff (WD-2), rather than
         // being destroyed against the older one (audit R-6).
         if (!checkpoint || checkpoint.generation !== (candidate.handle.generation ?? 1) || expected === 'ready'
-          || await checkpointStale(this.store, candidate.handle))
-          checkpoint = await this.checkpoints.checkpoint(candidate.handle);
+          || await checkpointStale(this.store, candidate.handle)) {
+          try { checkpoint = await this.checkpoints.checkpoint(candidate.handle); }
+          catch (error) {
+            // A full disk is grown once, and the save tried again (save-failure.ts).
+            const organizationId = (await this.store.getProject(String(candidate.handle.meta?.projectId ?? '')))?.organizationId ?? 'org_personal';
+            if (!(await growForSave(this.saveDeps(candidate.handle), candidate.handle as WorldHandle, error, organizationId))) throw error;
+            checkpoint = await this.checkpoints.checkpoint(((await this.store.currentWorld(candidate.handle.id)) ?? candidate.handle) as WorldHandle);
+          }
+        }
         if (!checkpoint || checkpoint.generation !== (candidate.handle.generation ?? 1) || !(await eligible())) return false;
         let providerEvicted = false;
         try { if (!(await this.destroyAtProvider(candidate.handle, eligible))) return false; }
@@ -882,6 +909,7 @@ export class WorldLifecycleManager {
           providerEvicted = true;
         }
         await this.store.setWorldState(candidate.handle, 'hibernated');
+        await clearSaveFailure(this.store, candidate.handle.id);
         await this.recordLifecycle(candidate.handle, 'world.hibernated', { checkpointId: checkpoint.id,
           ...(providerEvicted ? { providerEvicted: true } : {}), ...reason,
           ...(resize ? { resize } : {}), ...(move ? { move } : {}) });
@@ -895,6 +923,13 @@ export class WorldLifecycleManager {
           await this.store.setWorldState(candidate.handle, 'degraded');
           await this.recordLifecycle(candidate.handle, 'world.providerLost', {});
           return false;
+        }
+        // Saving it woke its machine (or it was running): never left running
+        // with nothing holding it. Stopped, its disk kept, until a retry or
+        // Free computer (save-failure.ts; pramana #204, #227).
+        if (await eligible()) {
+          const current = ((await this.store.currentWorld(candidate.handle.id)) ?? candidate.handle) as WorldHandle;
+          await stopAfterFailedSave(this.saveDeps(candidate.handle), current, error).catch(() => false);
         }
         await options.onFailure?.(error);
         return false;
@@ -1109,6 +1144,12 @@ export class WorldLifecycleManager {
         await this.step(`upkeep ${provider.kind} ${organization.id}`, () => provider.housekeep!(organization.id));
       }
     }
+  }
+
+  /** What a failed save of `handle` needs (save-failure.ts). */
+  private saveDeps(handle: WorldHandleRef): SaveFailureDeps {
+    return { store: this.store, worlds: this.worlds, record: (_id, type, payload) => this.recordLifecycle(handle, type, payload),
+      release: async (leaseId, provider) => this.runners?.release(leaseId, provider) };
   }
 
   private async recordLifecycle(handle: WorldHandleRef, type: string, payload: Record<string, unknown>): Promise<void> {
