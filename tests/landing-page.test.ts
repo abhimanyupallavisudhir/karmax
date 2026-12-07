@@ -157,7 +157,7 @@ describe('public landing page', () => {
       'after the release task lands', 'every Monday', 'every night at 3:00']);
     expect(await page.locator('.lp-feature h3').allInnerTexts()).toEqual(['Big jobs fan out', 'Accounts, keys and a card',
       'Any model, your subscription', 'Not just code']);
-    // Each screenshot comes in the light and the dark look; the page shows the one it wears.
+    // Each screenshot comes in the light and the dark look; the page shows the one it wears, fitted cleanly inside its frame.
     for (const [scheme, shown] of [['light', 'lp-light'], ['dark', 'lp-dark']] as const) {
       await page.emulateMedia({ colorScheme: scheme });
       const visible = page.locator(`.lp-shot img.${shown}`);
@@ -166,6 +166,13 @@ describe('public landing page', () => {
         await image.scrollIntoViewIfNeeded();
         expect(await image.isVisible(), scheme).toBe(true);
         await expect.poll(() => image.evaluate((img: any) => img.complete && img.naturalWidth)).toBeGreaterThan(0);
+        const fit = await image.evaluate((img: any) => {
+          const r = img.getBoundingClientRect();
+          const f = img.closest('.lp-shot').getBoundingClientRect();
+          return { overflowX: r.right - f.right, leftClip: f.left - r.left };
+        });
+        expect(fit.overflowX, scheme).toBeLessThanOrEqual(2);
+        expect(fit.leftClip, scheme).toBeLessThanOrEqual(2);
       }
       expect(await page.locator(`.lp-shot img:not(.${shown})`).evaluateAll((images) => images.filter((img: any) => img.checkVisibility()).length)).toBe(0);
     }
@@ -177,62 +184,51 @@ describe('public landing page', () => {
     await ui.close();
   });
 
-  it('says what people say, before the end', async () => {
-    const ui = await landing();
+  it('surfaces open-source and trial facts in the hero and drops initial-only anonymous quotes', async () => {
+    const ui = await consolePage();
+    await ui.run(`S.meta = { siteName: 'tavya' }; S.launch = { trial: { creditMicros: 5000000, days: 14 }, managedCompute: ['e2b'] }; renderLanding()`);
     const { page } = ui;
-    const quotes = await page.locator('.lp-quote').evaluateAll((items) => items.map((item: any) =>
-      [item.querySelector('blockquote').textContent, item.querySelector('figcaption').textContent]));
-    expect(quotes).toEqual([['Every man a CEO, and no one has a moat.', 'N.H.'],
-      ['tavya is such an addictive toy… it has replaced my evening PS-5 sessions for me.', 'D.A.'],
-      ['I can really just do anything now.', 'R.S.']]);
-    expect(await page.locator('.lp-quote').nth(2).locator('blockquote em').textContent()).toBe('anything');
-    // After everything a task needs, right before the end.
-    const order = await page.evaluate(() => [...document.querySelectorAll('.lp-features, .lp-compare, .lp-quotes, .lp-answers, .lp-end')].map((el) => el.className.split(' ')[0]));
-    expect(order).toEqual(['lp-features', 'lp-compare', 'lp-quotes', 'lp-answers', 'lp-end']);
+    expect(await page.locator('.lp-meta').innerText()).toMatch(/Open source.*\$5 free credits.*no card/i);
+    expect(await page.locator('.lp-quote').count()).toBe(0);
+    expect(await page.locator('.landing-page').innerText()).not.toContain('no one has a moat');
+    expect(await page.locator('.landing-page').innerText()).not.toContain('addictive toy');
+    const order = await page.evaluate(() => [...document.querySelectorAll('.lp-features, .lp-compare, .lp-answers, .lp-end')].map((el) => el.className.split(' ')[0]));
+    expect(order).toEqual(['lp-features', 'lp-compare', 'lp-answers', 'lp-end']);
     await ui.close();
   });
 
-  it('sets itself beside the alternatives: a tick, a dash, or a few words', async () => {
+  it('sets itself beside the alternatives in grouped rows with crisp green ✓, red ✕ and colour-coded shortfalls', async () => {
     const ui = await landing();
     const { page } = ui;
     const table = page.locator('.lp-compare table');
     expect(await table.locator('thead th').allInnerTexts()).toEqual(['tavya', 'Claude Code', 'Codex', 'Devin', 'Cursor', 'Paperclip']);
-    // Our own column is every row's first, and the only one that is not a link to a page about the other.
     expect(await table.locator('thead th a').evaluateAll((links) => links.map((link) => link.getAttribute('href')))).toEqual(
       ['/compare/claude-code', '/compare/codex', '/compare/devin', '/compare/cursor', '/compare/paperclip']);
-    const row = (label: string) => table.locator('tbody tr', { has: page.locator('th', { hasText: label }) }).locator('td');
-    expect(await row('Open source').allInnerTexts()).toEqual(['✓', '—', 'CLI only', '—', '—', '✓']);
-    expect(await row('Open source').evaluateAll((cells) => cells.map((cell: any) => cell.className))).toEqual(['yes', 'no', 'part', 'no', 'no', 'yes']);
-    // A tick and a dash are read out as what they mean.
+    expect(await table.locator('tbody tr.lp-compare-group th').allInnerTexts()).toEqual([
+      'Models & teams', 'Beyond Git', 'Real-world agency', 'Autonomy & infrastructure',
+    ]);
+    const row = (label: string) => table.locator('tbody tr:not(.lp-compare-group)', { has: page.locator('th', { hasText: label }) }).locator('td');
+    expect(await row('Open source').allInnerTexts()).toEqual(['✓', '✕', 'CLI only', '✕', '✕', '✓']);
+    expect(await row('Open source').evaluateAll((cells) => cells.map((cell: any) => cell.className))).toEqual(['yes', 'no', 'limit', 'no', 'no', 'yes']);
     expect(await row('Open source').first().locator('span').getAttribute('aria-label')).toBe('Yes');
     expect(await row('Open source').nth(1).locator('span').getAttribute('aria-label')).toBe('No');
-    // What sets tavya apart leads: any model, work beyond code, the files Git ignores, workflows and autonomy.
-    expect(await table.locator('tbody th').allInnerTexts()).toEqual(['Choose any model', 'A cloud computer for every task', 'Work that is not code',
-      '.env and key files, put back in place', 'Datasets and databases, in versions', 'App integrations', 'Review by any person or agent',
-      'Tasks that wait for other tasks', 'Tasks that run on hooks and events', 'Agents run the whole project', 'Supports your own cloud accounts', 'Open source']);
-    // A row says what each product does in words a passer-by follows: the kinds of work, where a file ends up.
-    const lists = async (label: string) => (await row(label).allInnerTexts()).map((text) => text.split('\n'));
-    expect((await lists('Work that is not code')).slice(0, 2)).toEqual([['Documents', 'Images, video', 'Purchases'], ['Documents']]);
-    // One thing to a line, however narrow the column: a list never breaks inside an item.
-    expect(await row('Work that is not code').first().evaluate((cell: any) => [cell.className, getComputedStyle(cell).whiteSpace])).toEqual(['part list', 'nowrap']);
-    expect(await row('.env and key files, put back in place').allInnerTexts()).toEqual(['✓', 'as variables', 'as variables', 'as variables, attachments', 'as variables', 'local runs only']);
-    expect(await row('Datasets and databases, in versions').allInnerTexts()).toEqual(['✓', 'uploads, no versions', '—', '—', '—', '—']);
-    expect(await row('Tasks that wait for other tasks').allInnerTexts()).toEqual(['✓', 'can be scripted manually', '—', 'can be scripted manually', '—', '✓']);
-    expect(await row('Tasks that run on hooks and events').allInnerTexts()).toEqual(['✓', '✓', '✓', '✓', '✓', '✓']);
-    expect(await row('Choose any model').allInnerTexts()).toEqual(['✓', 'Claude only', 'OpenAI only', 'Fixed harness', 'Fixed harness', '✓']);
-    // App integrations: each product lists what it has, one to a line; only tavya has a wallet.
-    const integrations = (await row('App integrations').allInnerTexts()).map((text) => text.split('\n'));
-    expect(integrations[0]).toEqual(['Apps', 'Logins', 'Passwords', 'Secrets', 'Mailbox', 'Wallet']);
-    expect(integrations[1]).toEqual(['Apps', 'Secrets']);
-    expect(integrations.slice(1).some((list) => list.includes('Wallet'))).toBe(false);
-    expect((await page.locator('.lp-compare-foot').innerText()).replace(/\s+/g, ' ')).toBe('November 2026 · The comparison in full');
-    // The full comparison opens in place, like every public page.
+    expect(await row('Shared team workspaces & roles').allInnerTexts()).toEqual(['✓', 'private projects', 'personal tasks', '✓', '✓', '✓']);
+    expect(await row('Choose any model & harness').allInnerTexts()).toEqual(['✓', 'Claude only', 'OpenAI only', 'fixed harness', 'fixed harness', '✓']);
+    expect(await row('Built-in image, video & speech generation').allInnerTexts()).toEqual(['✓', '✕', 'images only', '✕', '✕', '✕']);
+    expect(await row('Payment cards with task budgets & approval').allInnerTexts()).toEqual(['✓', '✕', 'asks each time', '✕', '✕', '✕']);
+    expect(await row('Agent mailbox (create & verify accounts)').allInnerTexts()).toEqual(['✓', '✕', '✕', '✕', '✕', 'BYO service']);
+    expect(await row('Hosted, durable cloud runs (Temporal)').allInnerTexts()).toEqual(['✓', '✓', '✓', '✓', '✓', 'waitlist; local']);
+    expect((await page.locator('.lp-compare-foot').innerText()).replace(/\s+/g, ' ')).toBe('December 2026 · The comparison in full');
     expect(await page.locator('.lp-compare-foot a').getAttribute('href')).toBe('/compare');
     expect(await page.locator('.lp-compare-foot a').evaluate((link: any) => 'public' in link.dataset)).toBe(true);
-    // On a phone the table scrolls sideways inside its frame; the page does not.
+    // On a phone the table scrolls sideways inside its frame; the page does not, and mobile nav exposes Docs & Pricing.
     const phone = await landing({ viewport: { width: 390, height: 844 } });
     const widths = await phone.page.evaluate(() => { const frame = document.querySelector('.lp-compare-scroll'); return [document.documentElement.scrollWidth <= innerWidth, frame.scrollWidth > frame.clientWidth]; });
     expect(widths).toEqual([true, true]);
+    const menu = phone.page.locator('.landing-menu');
+    expect(await menu.isVisible()).toBe(true);
+    await menu.locator('summary').click();
+    expect(await menu.locator('a').allInnerTexts()).toEqual(expect.arrayContaining(['Docs', 'Pricing', 'Download', 'Compare', 'GitHub ↗']));
     await phone.close();
     await ui.close();
   });
@@ -358,7 +354,7 @@ describe('public landing page', () => {
 
   it('sends its GitHub links to the source, which is open', async () => {
     const ui = await landing();
-    const github = (await ui.page.locator('.landing-nav a[href*="github.com"], .landing-footer a[href*="github.com"]').evaluateAll((links) => links.map((link) => link.getAttribute('href'))));
+    const github = (await ui.page.locator('.landing-nav .landing-text-link[href*="github.com"], .landing-footer a[href*="github.com"]').evaluateAll((links) => links.map((link) => link.getAttribute('href'))));
     expect(github).toEqual(['https://github.com/abhimanyupallavisudhir/karmax', 'https://github.com/abhimanyupallavisudhir/karmax']);
     expect(await ui.page.locator('.landing-footer a').allInnerTexts()).toEqual(expect.arrayContaining(['Compare', 'About', 'Changelog']));
     await ui.close();

@@ -1,41 +1,38 @@
 # tavya compared
 
-How tavya compares with Claude Code on the web, Codex cloud, Devin, Cursor cloud agents, Paperclip and other ways to run AI agents, checked against each vendor's own documentation in November 2026.
+How tavya compares with Claude Code on the web, Codex cloud, Devin, Cursor cloud agents, Paperclip and other ways to run AI agents, checked against each vendor's own documentation in December 2026.
 
 ## At a glance
 
 {{comparison}}
 
-A tick means the vendor's documentation describes it. A dash means it does not offer it, or does not document it. A few words mean "in part". Where a cell is a list, the product has those and not the rest. Each column links to a page with the details and the sources.
+A green **✓** means the vendor's documentation describes it. A red **✕** means it does not offer it, or does not document it. Short red labels note where a product covers only part of the feature. Each column links to a page with details and sources.
 
 - **Fixed harness**: the vendor's own agent, with a choice of models.
-- **Work that is not code**: the kinds of work the documentation presents as a use. Codex's are done in ChatGPT, which asks you before each purchase; tavya's agents pay from a card with a budget.
-- **.env and key files, put back in place**: tavya keeps them as secrets and writes each file back at its path for every task. "As variables" means you enter the values in a settings page and the task gets environment variables, not the files.
-- **Datasets and databases, in versions**: data too large for Git lives beside the code; a task works on its own copy, and its changes become the next version when it lands.
-- **App integrations**: connected apps, saved website logins, stored passwords, secrets, a mailbox of the agent's own, and a wallet it can pay from.
-- **Can be scripted manually**: there is no setting for it, but you can write a script that runs agents in order.
+- **Beyond Git**: `.env` and key files are restored at their exact paths, large datasets and databases are versioned beside the code, and shared project and organization wikis store agent memory.
+- **Real-world agency**: beyond standard MCP/app connectors (which every product now supports), tavya includes a blind-use password vault, live 1Password/Bitwarden/pass integration, a dedicated mailbox so agents can register accounts, payment cards with task budgets, and your own browser + residential IP relay.
+- **Full autonomy**: tasks run on hooks, schedules and dependencies; agents create, message, review, confirm and merge other agents' tasks across models; and authorized Avatārs approve vault and spending requests within limits.
 
 ## What is the same everywhere
 
-A cloud computer per task, several agents at once, schedules and event triggers, apps through MCP, secrets, and a review before work lands are now common. If that is all you need and you already pay for a Claude or ChatGPT plan, the vendor's own cloud agent is the shortest path: it is included in the plan.
+A cloud computer per task, parallel agents, schedules and webhooks, MCP app connectors, environment variables, and pull-request review are now standard. If that is all you need and you already pay for a single vendor's Claude or ChatGPT plan, that vendor's cloud agent is included in your plan.
 
 ## Where tavya is ahead
 
-- **Choose any model.** Claude Code, Codex and any model through OpenCode work in the same projects, on your own plans or API keys. The vendors' agents run their own models, or their own agent with a choice of models.
-- **More than code.** A task needs no repository: papers, websites, images, video and errands are reviewed the same way as a pull request.
-- **The whole project comes along.** `.env` and credential files are kept as secrets and written back at their paths, and datasets and databases are kept in versions beside the code ([Files Git ignores](/docs/ignored-files)). Elsewhere you get variables and a snapshot of a prepared machine.
-- **App integrations that include money.** Apps, saved logins, a password vault agents fill from without seeing, secrets, a mailbox, and a wallet: a card with a budget per task, where anything above it waits for your approval ([Give an agent a card with a budget](/docs/agent-payments)). No other product in the table documents a wallet.
-- **Workflows you set.** You choose who answers an agent's questions and who reviews its work: a person, or an agent on any vendor's model ([Let one agent review another](/docs/agent-review)). Tasks start sub-tasks, wait for other tasks, and land through a merge queue.
-- **The autonomous company.** Make a project fully autonomous and agents answer, review, approve and land each other's work within a budget, while a permanent co-ordinator creates and manages the tasks. Others have a coordinator, and some an agent that approves pull requests; Paperclip is the one built around the same idea.
-- **Your own cloud account**, on any plan: E2B, Daytona, Fly.io, Hetzner, AWS or Google Cloud.
-- **Open source**, under the GNU AGPL-3.0, and [you can host it yourself](/docs/self-hosting).
+- **Shared team workspaces & unified permissions.** People and agents share one permission engine across projects and organizations. Claude Projects remain private to their creator; Codex cloud tasks are personal.
+- **Choose any model — and combine them.** Claude Code, Codex and any model through OpenCode collaborate in one task list and one conversation, so one vendor's model can review another's work (for example catching overpromising or sycophancy). Plus built-in image, video, speech and text generation on one credit, with no extra accounts or keys.
+- **Beyond Git.** `.env` and key files are put back in place, datasets and databases live in versions beside the code ([Files Git ignores](/docs/ignored-files)), and a project works like Drive with agents that run straight on your files.
+- **Real-world agency.** A blind-use encrypted vault, live 1Password/Bitwarden/pass integration, saved browser sessions, your own browser (via extension) and residential IP relay, a dedicated agent mailbox to sign up for services, and payment cards with per-task budgets and approval gates ([Give an agent a card with a budget](/docs/agent-payments)).
+- **Full autonomy & inter-agent collaboration.** Agents interact with all of tavya: they spawn sub-tasks, find and message other agents, run cross-model reviews, trigger work on hooks, schedules and dependencies, auto-merge through a merge queue, and delegate vault/spend approvals to authorized Avatārs.
+- **Shared wiki memory.** Project and organization wikis in Git that every agent reads before working and updates as it learns.
+- **Hosted, durable orchestration — and open source.** Built on Temporal for crash-proof long-running tasks, hosted today (unlike waitlisted alternatives), runnable on your own cloud accounts (AWS, GCP, Hetzner, Fly.io, E2B, Daytona), and open source under the GNU AGPL-3.0 ([host it yourself](/docs/self-hosting)).
 
 ## Where others are ahead
 
 - **Price for one vendor's users.** Claude Code's and Codex's cloud agents cost nothing beyond the plan; tavya has its own plans ([Pricing](/pricing)).
 - **Git hosts.** tavya works with GitHub, or hosts your repositories itself. Devin and Cursor also work with GitLab, Bitbucket and Azure DevOps.
-- **Phone apps.** tavya is a web app you can add to your home screen; Claude, ChatGPT and Cursor have native apps.
-- **Size.** tavya is a small, new project. The vendors' agents come with their support and their scale.
+- **App-store phone apps.** tavya has native Mac and Linux desktop apps ([Download](/download)) and works as a web app on phones; Claude, ChatGPT, Devin and Cursor have App Store and Play Store apps live today.
+- **Size.** tavya is a small, independent project. The vendors' agents come with their support and scale.
 
 ## One by one
 

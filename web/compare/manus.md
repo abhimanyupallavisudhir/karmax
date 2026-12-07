@@ -1,6 +1,6 @@
 # tavya vs Manus
 
-How tavya differs from Manus, the general-purpose agent, as of November 2026, and when to choose which.
+How tavya differs from Manus, the general-purpose agent, as of December 2026, and when to choose which.
 
 ## What Manus is
 

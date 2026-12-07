@@ -1,6 +1,6 @@
 # tavya vs OpenClaw
 
-How tavya differs from OpenClaw, the open-source personal assistant, as of November 2026, and when to choose which.
+How tavya differs from OpenClaw, the open-source personal assistant, as of December 2026, and when to choose which.
 
 ## What OpenClaw is
 
