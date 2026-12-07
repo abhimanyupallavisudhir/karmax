@@ -116,13 +116,13 @@
   {
     "id": "GHSA-5qxq-cgm8-6j7r",
     "package": "tar",
-    "reason": "node-tar extraction (tar.x / Unpack, its PathReservations): deep symlink linkpath reaching quadratic getDirs in async extraction, an out-of-memory denial of service, published 2026-12-07, fixed only in tar 8 (a major version). tar 7.5.x comes only through @daytona/sdk and e2b, which call tar.create (packing an upload), never extraction; tavya's own code runs the tar command, not this library. Remove once both SDKs accept tar 8.",
+    "reason": "node-tar extraction (tar.x / Unpack): a symlink's deep linkpath is not bounded by maxDepth, so PathReservations' getDirs runs quadratically until an uncatchable OOM, published 2026-12-07, fixed only in tar 8 (a major version). tar 7.5.24 comes only through @daytona/sdk and e2b, which call tar.create (packing an upload) and only for a local build context, which tavya never gives them (its E2B templates and Daytona images are built from a base and commands); neither parses or extracts an archive, and tavya's own code runs the tar command, not this library. Remove once both SDKs accept tar 8 (e2b 2.67.1 still requires ^7.5.23).",
     "expires": "2027-01-15"
   },
   {
     "id": "GHSA-343g-5v7x-x325",
     "package": "tar",
-    "reason": "node-tar extraction (tar.x / Unpack, its PathReservations): uncapped linkpath driving quadratic getDirs in async path reservation, an out-of-memory denial of service, published 2026-12-07, fixed only in tar 8 (a major version). tar 7.5.x comes only through @daytona/sdk and e2b, which call tar.create (packing an upload), never extraction; tavya's own code runs the tar command, not this library. Remove once both SDKs accept tar 8.",
+    "reason": "node-tar extraction (tar.x / Unpack): an uncapped linkpath from a GNU 'K' long-linkpath or PAX header drives quadratic getDirs in async path reservation until an uncatchable OOM, published 2026-12-07, fixed only in tar 8 (a major version). tar 7.5.24 comes only through @daytona/sdk and e2b, which call tar.create (packing an upload) and only for a local build context, which tavya never gives them (its E2B templates and Daytona images are built from a base and commands); neither parses or extracts an archive, and tavya's own code runs the tar command, not this library. Remove once both SDKs accept tar 8 (e2b 2.67.1 still requires ^7.5.23).",
     "expires": "2027-01-15"
   }
 ]
