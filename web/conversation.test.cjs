@@ -324,6 +324,8 @@ eval(extractFn('wireStopAgents'));
 global.conversationApprovalRequests = () => '<div>Pending approvals</div>';
 global.conversationPullRequestAsks = () => '';
 global.statusPeekHtml = () => '';
+global.taskActions = () => '';
+global.ICON.arrowDown = '<svg></svg>';
 global.liveRoleFor = () => 'do';
 global.taskTranscripts = () => [{ role: 'do' }];
 global.localWorldPath = () => false;

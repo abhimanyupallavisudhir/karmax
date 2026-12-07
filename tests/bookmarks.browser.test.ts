@@ -77,8 +77,10 @@ it('bookmarks a message, steps through bookmarks (reading what is not loaded), a
   });
 
   await step('b / B step through them in conversation order, reading earlier messages to reach one', async () => {
-    // From the latest answer, back: a245, then a11, which the page reads first.
-    await row('a249').scrollIntoViewIfNeeded();
+    // From the end of the conversation, back: a245, then a11, which the page reads first.
+    // (At the end, a245 is above the view; the thread's height decides whether
+    // it already was — the message box ends the thread since #1301.)
+    await page.locator('#ck-thread').evaluate((el) => { el.scrollTop = el.scrollHeight; });
     await page.locator('#ck-thread').click({ position: { x: 5, y: 5 } });
     await page.keyboard.press('Shift+B');
     await expect.poll(() => count.innerText()).toMatch(/^2 \/ 3$|^3 \/ 3$/);
