@@ -65,3 +65,23 @@ test('saving the task\'s data for a sub-task shows how far it got, and Cancel st
   assert.match(context.taskActions(view), />Saving raw_data · 2 GB of 9.6 GB<\/button>/);
   assert.match(context.taskActions(view), /data-act="cancel"/);
 });
+
+test('bringing data in shows what comes in, and how far, never a bare line for minutes', () => {
+  const S = { taskEvents: [] };
+  const context = vm.createContext({ S });
+  vm.runInContext([esc, fn('formatBytes'), fn('liveOnlyEvent'), fn('stagingProgress'), fn('taskActionLabel'), fn('taskActionTip'), fn('hasOpenPullRequest'), fn('biggerDiskButton'), fn('taskActions')].join('\n'), context);
+  const label = (state) => context.taskActions({ taskId: 'task', status: 'active', state, actions: [] }).match(/<button[^>]*>([^<]*)<\/button>/)[1];
+  assert.equal(label({ integratingResources: true }), 'Bringing in newer data…');
+  S.taskEvents.push({ type: 'staging.progress', ts: Date.now(),
+    payload: { path: 'raw_data', phase: 'restore', files: 40, totalFiles: 8109, bytes: 300 * 1024 ** 2, totalBytes: 1.2 * 1024 ** 3 } });
+  assert.equal(label({ refreshingResources: true }), 'Bringing in raw_data · 300 MB of 1.2 GB');
+  assert.equal(label({ integratingResources: true }), 'Bringing in raw_data · 300 MB of 1.2 GB');
+  // Only deletions, or empty files: counted in files.
+  S.taskEvents.push({ type: 'staging.progress', ts: Date.now(), payload: { path: 'data', phase: 'restore', files: 3, totalFiles: 1200, bytes: 0, totalBytes: 0 } });
+  assert.equal(label({ refreshingResources: true }), 'Bringing in data · 3 of 1,200 files');
+  // Comparing contents saves the copy first.
+  S.taskEvents.push({ type: 'staging.progress', ts: Date.now(), payload: { path: 'raw_data', phase: 'save', files: 9, totalFiles: 9, bytes: 1024 ** 3, totalBytes: 2 * 1024 ** 3 } });
+  assert.equal(label({ refreshingResources: true }), 'Saving raw_data · 1 GB of 2 GB');
+  S.taskEvents.forEach((event) => { event.ts = Date.now() - 61_000; });
+  assert.equal(label({ refreshingResources: true }), 'Bringing in sub-tasks’ data…');
+});

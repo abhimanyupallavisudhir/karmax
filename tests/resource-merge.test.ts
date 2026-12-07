@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -13,6 +13,7 @@ import { WorktreeProvider } from '../src/world/worktree.js';
 import { ObjectSnapshotEngine, ProjectResourceService, ResourceConflictError } from '../src/world/resources.js';
 import { ensureIdentity, git, gitOrThrow } from '../src/world/git.js';
 import type { World } from '../src/world/types.js';
+import { manifestPath } from '../src/world/resource-stamp.js';
 
 // pramana#3 (2026-10-07): sub-tasks W2 (OCR) and W7 (translations, $510 of
 // model calls) each forked `raw_data` and added their own files. Whichever
@@ -658,5 +659,151 @@ describe('merging newer published versions in before Review', () => {
     await f.publish(other.task.id, 'other');
     expect(await f.resources.integratePublished(child.task.id)).toEqual([]);
     expect(f.inWorld(child.world)).toEqual({ 'index.txt': lines('v1') });
+  }, 180_000);
+});
+
+// pramana #137 (2026-11-21 … 12-03): every sub-task's delivery of raw_data
+// (1.6M files, ~200 GB) took 26–29 minutes, whether it brought 0 files or
+// 8,109: the parent's whole copy was saved, compared, merged and saved again.
+// pramana #227 (2026-12-06/07): "Bringing in newer data" spent 25 minutes and
+// filled the disk bringing a 184 GB newer version into a copy it never
+// touched. Now both cost what changed (wiki features/resource-storage § Fast sync).
+describe('bringing data in, in time proportional to what changed', () => {
+  const saves = (f: { resources: ProjectResourceService }) => vi.spyOn(f.resources.restic, 'backup');
+
+  async function delivering() {
+    const f = await fixture({ 'index.txt': 'v1', 'ocr/a.txt': 'a', 'ocr/b.txt': 'b', 'old/x.txt': 'x', 'keep.txt': 'k' });
+    const parent = await f.task('Integrator');
+    const child = await f.subTask('W2 OCR', parent);
+    await f.write(child.world, 'ocr/a.txt', 'a, corrected');
+    await f.write(child.world, 'ocr/new/c.txt', 'c');
+    f.remove(child.world, 'old');
+    // The parent works on meanwhile, on other files.
+    await f.write(parent.world, 'parent/plan.txt', 'mine');
+    await f.write(parent.world, 'keep.txt', 'k, edited by the parent');
+    await f.publish(child.task.id, 'w2');
+    return { f, parent, child };
+  }
+  const merged = { 'index.txt': 'v1', 'ocr/a.txt': 'a, corrected', 'ocr/b.txt': 'b', 'ocr/new/c.txt': 'c', 'keep.txt': 'k, edited by the parent',
+    'parent/plan.txt': 'mine' };
+
+  it('brings a sub-task\'s delivery in without saving the parent\'s copy, when nothing the parent changed comes in', async () => {
+    const { f, parent } = await delivering();
+    const saved = saves(f);
+    const [taken] = await f.resources.takeDeliveries(parent.task.id);
+    expect(taken).toMatchObject({ added: 1, modified: 1, deleted: 1 });
+    expect(taken!.conflicts).toBeUndefined();
+    expect(saved).not.toHaveBeenCalled();
+    expect(f.inWorld(parent.world)).toEqual(merged);
+    expect(fs.existsSync(path.join(parent.world.handle.root, 'resources/raw_data/old'))).toBe(false);
+    saved.mockRestore();
+    // What the parent publishes is everything, once.
+    await f.publish(parent.task.id, 'integrator');
+    expect(await f.published()).toEqual(merged);
+  }, 180_000);
+
+  it('gives the same copy as comparing contents (verify), which saves it', async () => {
+    const { f, parent } = await delivering();
+    const saved = saves(f);
+    await f.resources.takeDeliveries(parent.task.id, { verify: true });
+    expect(saved).toHaveBeenCalled();
+    expect(f.inWorld(parent.world)).toEqual(merged);
+  }, 180_000);
+
+  it('compares contents when a file the parent changed also comes in', async () => {
+    const f = await fixture({ 'index.txt': 'v1' });
+    const parent = await f.task('Integrator');
+    const child = await f.subTask('Worker', parent);
+    await f.write(child.world, 'index.txt', 'same');
+    await f.write(parent.world, 'index.txt', 'same');
+    await f.publish(child.task.id, 'worker');
+    const saved = saves(f);
+    const [taken] = await f.resources.takeDeliveries(parent.task.id);
+    expect(saved).toHaveBeenCalled();
+    // The same change on both sides is no conflict.
+    expect(taken!.conflicts).toBeUndefined();
+    expect(f.inWorld(parent.world)).toEqual({ 'index.txt': 'same' });
+  }, 180_000);
+
+  it('does not trust a manifest that is not the copy\'s kept one', async () => {
+    const { f, parent } = await delivering();
+    const lease = await f.lease(parent.world);
+    fs.writeFileSync(manifestPath(parent.world.handle.root, lease.id), 'not the listing');
+    const saved = saves(f);
+    await f.resources.takeDeliveries(parent.task.id);
+    expect(saved).toHaveBeenCalled();
+    expect(f.inWorld(parent.world)).toEqual(merged);
+  }, 180_000);
+
+  it('takes a later sub-task\'s delivery too, measured from the copy it started from', async () => {
+    const { f, parent } = await delivering();
+    await f.resources.takeDeliveries(parent.task.id);
+    // A second sub-task starts from the parent's copy as it now is (saved for it).
+    const second = await f.subTask('W7 translations', parent);
+    await f.write(second.world, 'translations/t.txt', 't');
+    await f.publish(second.task.id, 'w7');
+    await f.write(parent.world, 'parent/more.txt', 'meanwhile');
+    const saved = saves(f);
+    const [taken] = await f.resources.takeDeliveries(parent.task.id);
+    expect(saved).not.toHaveBeenCalled();
+    expect(taken).toMatchObject({ added: 1, modified: 0, deleted: 0 });
+    expect(f.inWorld(parent.world)).toEqual({ ...merged, 'translations/t.txt': 't', 'parent/more.txt': 'meanwhile' });
+  }, 240_000);
+
+  it('refuses, untouched and at once, what the disk has no room for', async () => {
+    const { f, parent } = await delivering();
+    const before = f.inWorld(parent.world);
+    const opener = async (handle: Parameters<typeof f.worlds.open>[0]) => {
+      const world = await f.worlds.open(handle);
+      const exec = world.exec.bind(world);
+      // A disk with 1 MB free.
+      world.exec = async (cmd, args, opts) => cmd === 'df'
+        ? { code: 0, stdout: 'Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/x 1000000 999000 1024 99% /\n', stderr: '' }
+        : exec(cmd, args, opts);
+      return world;
+    };
+    await expect(f.resources.openingWith(opener, () => f.resources.takeDeliveries(parent.task.id)))
+      .rejects.toThrow(/needs more room than the 1 MB free on this computer's disk/);
+    expect(f.inWorld(parent.world)).toEqual(before);
+  }, 180_000);
+
+  it('leaves a copy the task never touched as it was before Review: it publishes nothing', async () => {
+    const f = await fixture({ 'index.txt': 'v1' });
+    const one = await f.task('One');
+    const two = await f.task('Two');
+    await f.write(one.world, 'huge/new.bin', 'what another task published');
+    await f.publish(one.task.id, 'one');
+    const saved = saves(f);
+    expect(await f.resources.integratePublished(two.task.id)).toEqual([]);
+    expect(saved).not.toHaveBeenCalled();
+    expect(f.inWorld(two.world)).toEqual({ 'index.txt': 'v1' });
+    // verify reads it, and still brings nothing into a copy without changes of its own.
+    expect(await f.resources.integratePublished(two.task.id, { verify: true })).toEqual([]);
+    expect(saved).toHaveBeenCalled();
+    expect(f.inWorld(two.world)).toEqual({ 'index.txt': 'v1' });
+    saved.mockRestore();
+    await f.publish(two.task.id, 'two');
+    expect(await f.published()).toEqual({ 'index.txt': 'v1', 'huge/new.bin': 'what another task published' });
+  }, 180_000);
+
+  it('brings nothing into a copy rewritten with what it already held', async () => {
+    const f = await fixture({ 'index.txt': 'v1' });
+    const one = await f.task('One');
+    const two = await f.task('Two');
+    await f.write(one.world, 'from-one.txt', '1');
+    await f.publish(one.task.id, 'one');
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    await f.write(two.world, 'index.txt', 'v1'); // its times moved, its content did not
+    expect(await f.resources.integratePublished(two.task.id)).toEqual([]);
+    expect(f.inWorld(two.world)).toEqual({ 'index.txt': 'v1' });
+  }, 180_000);
+
+  it('reports how far it has got, ending with all of it', async () => {
+    const { f, parent } = await delivering();
+    const seen: Array<{ phase: string; bytes: number; totalBytes: number }> = [];
+    await f.resources.takeDeliveries(parent.task.id, { onProgress: (p) => seen.push(p) });
+    expect(seen.length).toBeGreaterThan(0);
+    expect(seen.every((p) => p.phase === 'restore')).toBe(true);
+    expect(seen.at(-1)!.bytes).toBe(seen.at(-1)!.totalBytes);
   }, 180_000);
 });
