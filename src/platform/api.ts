@@ -159,7 +159,8 @@ import type { AccountLeaseAnswer, AccountQueueView } from '../coordinators/accou
 import type { SchedulingQueueTask, SchedulingQueueView } from '../scheduling/view.js';
 import { assertAgentSpec, childComputer, subTaskParams } from './agent-params.js';
 import { CALLED_AGENT_FIELD, agentSpecsByParticipant, authorityKey, normalizeAgentAuthority, type StoredAgentAuthorization } from './agent-authority.js';
-import { continuesInNewTask, forkConversation, forkCut, forkSourceRole, type ForkCut } from '../domain/forks.js';
+import { continuesInNewTask, endedTaskAnswer, endedTaskAsk, forkConversation, forkCut, forkSourceRole, type EndedTaskAsk, type ForkCut } from '../domain/forks.js';
+import { EndedRunError } from './ended-run.js';
 import { forkFilesFor, sourceConversation } from '../world/fork-files.js';
 import { turnAgent } from '../agent/fork-at.js';
 import { AGENT_SELECTOR, MAIN_AGENT, agentSelector, conversationFor, isParticipantKey, nextAgentKey, participantLabel, selectorAgent } from '../domain/participants.js';
@@ -692,8 +693,34 @@ export class KarmaxApi {
    * persist their exact run id so every later query/signal targets the live run. */
   private async workflowHandle(taskId: string, metadata?: TaskRecord | null): Promise<any> {
     const runId = (metadata === undefined ? (await this.deps.store.taskMetadata(taskId)) : metadata)?.params?._workflowRunId;
-    return this.deps.client.workflow.getHandle(taskId,
-      typeof runId === 'string' && runId ? runId : undefined);
+    return this.endedAware(taskId, this.deps.client.workflow.getHandle(taskId,
+      typeof runId === 'string' && runId ? runId : undefined));
+  }
+
+  /** A task's workflow handle whose signals and updates, once its run has
+   * closed, fail in plain words (`EndedRunError`) instead of Temporal's
+   * "workflow execution already completed", which the console used to show
+   * as it was (nonvf#3, 2026-12-07). */
+  private endedAware(taskId: string, handle: any): any {
+    const wrapped = Object.create(handle);
+    wrapped.signal = async (signal: string, ...args: unknown[]) => {
+      try { return await handle.signal(signal, ...args); }
+      catch (error) { throw await this.endedRunError(taskId, error, endedTaskAsk(signal)); }
+    };
+    wrapped.executeUpdate = async (...args: unknown[]) => {
+      try { return await handle.executeUpdate(...args); }
+      catch (error) { throw await this.endedRunError(taskId, error, 'change'); }
+    };
+    return wrapped;
+  }
+
+  /** `error` said plainly, when it is a run not found: what the task answers
+   * if it has ended, else (it should be running) a reported failure. */
+  private async endedRunError(taskId: string, error: unknown, ask: EndedTaskAsk): Promise<unknown> {
+    if (!(error instanceof WorkflowNotFoundError) || error instanceof EndedRunError) return error;
+    const task = (await this.deps.store.getTask(taskId));
+    const answer = endedTaskAnswer(task?.lastView, ask, ask === 'message' && !!task && continuesInNewTask(task, task.lastView));
+    return new EndedRunError(answer ?? 'tavya could not reach this task just now. Try again in a minute.', answer ? 409 : 500, error);
   }
 
   /** Settle a task the workflow can no longer settle. A parent that continued
@@ -1649,10 +1676,8 @@ export class KarmaxApi {
       files.push(...((source.params.files as FileRef[] | undefined) ?? []));
       const view = source.lastView;
       if (!view) continue;
-      const messages = role === 'do'
-        ? view.messages
-        : view.transcripts?.find((transcript) => transcript.role === role)?.messages ?? [];
-      for (const message of messages) files.push(...(message.files ?? []));
+      // A shared conversation is every agent's (an agent called in with @ too).
+      for (const message of forkConversation(view, role).messages) files.push(...(message.files ?? []));
     }
     return uniqueFileRefs(files);
   }
@@ -3838,10 +3863,11 @@ export class KarmaxApi {
           ?.capabilities?.filter((capability) => capability.startsWith('use-credential:')) : undefined)));
       if (!editInPlace) {
         try {
-          await this.deps.client.workflow.getHandle(taskId).executeUpdate('updateAuthorization', {
+          await this.endedAware(taskId, this.deps.client.workflow.getHandle(taskId)).executeUpdate('updateAuthorization', {
             args: [{ grant: granted.capabilities, grantPrincipal: granted.principal, authorizationProfile: granted.profileId }],
           });
         } catch (e) {
+          if (e instanceof EndedRunError) throw e;
           throw new Error(unwrapCause(e));
         }
       }
@@ -3925,7 +3951,7 @@ export class KarmaxApi {
       // window; if it rejects (cancelled / past the point of no return / already
       // finished) we surface that and leave the stored authorization untouched.
       try {
-        await this.deps.client.workflow.getHandle(taskId).executeUpdate('updateAuthorization', {
+        await this.endedAware(taskId, this.deps.client.workflow.getHandle(taskId)).executeUpdate('updateAuthorization', {
           args: [{
             grant: authorization.capabilities,
             grantPrincipal: caller.principal,
@@ -3933,6 +3959,7 @@ export class KarmaxApi {
           }],
         });
       } catch (e) {
+        if (e instanceof EndedRunError) throw e;
         throw new Error(unwrapCause(e));
       }
     }
@@ -10279,6 +10306,24 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     return this.deliverSignal('signal_task', token, taskId, signal, text, role, images, files, attemptChoice, receivedAt);
   }
 
+  /**
+   * A follow-up through the task-signal route (`POST /api/tasks/:id/signal`,
+   * what the console sends in a conversation of its own: a task from before
+   * shared conversations, a Reviewer's): like `messageAgent`, a person's word to
+   * a sealed task's agent carries it on in a new task instead of reaching a
+   * run that has closed. Authorized as the signal it always was.
+   */
+  async signalFollowUp(token: string, taskId: string, input: { text?: string; role?: string; images?: ImageRef[]; files?: FileRef[] },
+    receivedAt?: { monoMs: number; wallMs: number }): Promise<{ message?: SentMessage; continuedIn?: TaskLink }> {
+    const task = (await this.deps.store.getTask(taskId));
+    const caller = task ? (await this.require(token, 'signal_task', { projectId: task.projectId, taskId })) : undefined;
+    const agent = task && caller && this.continues(caller, task) ? this.continuingAgent(task, [agentSelector(input.role ?? MAIN_AGENT)]) : undefined;
+    if (agent) return { continuedIn: taskLink(await this.continueTask(token, taskId,
+      { text: input.text ?? '', ...(input.images?.length ? { images: input.images } : {}), ...(input.files?.length ? { files: input.files } : {}), agent })) };
+    const message = await this.signalTask(token, taskId, SIG.followUp, input.text, input.role, input.images, input.files, undefined, receivedAt);
+    return message ? { message } : {};
+  }
+
   /** `message_agent`: a follow-up into one of a task's agent conversations. That
    *  is exactly what task:conversation:message grants, so it is authorized as
    *  that — not as task:signal, which also confirms, cancels and retries. */
@@ -10317,6 +10362,10 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
       : [...new Set(input.to.map((selector) => String(selector).trim()).filter(Boolean))];
     if (to && to.length > 32) throw new ValidationError('at most 32 recipients');
     const newAgents = Object.entries(input.agents ?? {});
+    // Its proposal is confirmed: the agent carries on in a new task instead of
+    // pulling the proposal back to Do (wiki features/continue-after-confirm).
+    const sealed = this.continues(caller, task);
+    if (newAgents.length && this.ended(task)) throw new ConflictError(endedTaskAnswer(task.lastView, 'message', sealed));
     const listed = new Set(this.taskAgentKeys(task));
     if (!shared && (newAgents.length || (to ?? []).some((selector) => selector.startsWith(AGENT_SELECTOR) && selectorAgent(selector) !== MAIN_AGENT)))
       throw new ValidationError('this task predates conversations with several agents; send a follow-up to its agent');
@@ -10355,12 +10404,9 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
       if (!(await this.deps.store.humanAudience(task.id, [selector])).length)
         throw new ValidationError(`${selector} does not resolve to anyone in this organization`);
     }
-    // Its proposal is confirmed: the agent carries on in a new task instead of
-    // pulling the proposal back to Do (wiki features/continue-after-confirm).
-    const onlyMain = !newAgents.length && (to === undefined
-      || (to.includes(agentSelector(MAIN_AGENT)) && !to.some((selector) => selector.startsWith(AGENT_SELECTOR) && selectorAgent(selector) !== MAIN_AGENT)));
-    if (onlyMain && this.continues(caller, task)) {
-      const next = await this.continueTask(token, taskId, { text, images: input.images, files: input.files });
+    const agent = sealed && !newAgents.length ? this.continuingAgent(task, to === undefined ? [agentSelector(MAIN_AGENT)] : to) : undefined;
+    if (agent) {
+      const next = await this.continueTask(token, taskId, { text, images: input.images, files: input.files, agent });
       const people = (to ?? []).filter((selector) => !selector.startsWith(AGENT_SELECTOR) && !selector.startsWith('avatar:'));
       if (people.length) {
         const event = { taskId: next.id, type: 'task.mentioned', ts: Date.now(), payload: {
@@ -10452,8 +10498,8 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
   async messageAgent(token: string, taskId: string, text: string, role?: string): Promise<{ message?: SentMessage; continuedIn?: TaskLink }> {
     const task = (await this.deps.store.getTask(taskId));
     const caller = task ? (await this.require(token, 'message_agent', { projectId: task.projectId, taskId })) : undefined;
-    if (task && caller && (!role || role === MAIN_AGENT) && this.continues(caller, task))
-      return { continuedIn: taskLink(await this.continueTask(token, taskId, { text })) };
+    const agent = task && caller && this.continues(caller, task) ? this.continuingAgent(task, [agentSelector(role ?? MAIN_AGENT)]) : undefined;
+    if (agent) return { continuedIn: taskLink(await this.continueTask(token, taskId, { text, agent })) };
     // Another task's agent or a person says it as themselves; the task's own
     // agents address their colleagues unlabelled, as before.
     const from = caller && !(caller.kind === 'agent' && caller.taskId === taskId) ? await this.speaker(caller) : undefined;
@@ -10535,7 +10581,32 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     return { author: `task:${caller.taskId}`, authorLabel: `Task ${num ? `#${num}` : caller.taskId}` };
   }
 
-  /** Whether a message from `caller` to the task's main agent continues the
+  /** Whether a task has ended: its run has closed, and no message, decision
+   * or change can reach it any more. */
+  private ended(task: TaskRecord): boolean {
+    return endedTaskAnswer(task.lastView, 'other') !== undefined;
+  }
+
+  /**
+   * The agent a sealed task's message carries on as, in a new task that forks
+   * it (wiki features/continue-after-confirm), from the recipients it is
+   * addressed to. While the approved proposal still lands its run goes on, so
+   * only the main agent's work moves to a new task: a word to another agent is
+   * answered there. Once it is done nothing runs, so whichever one agent it is
+   * addressed to carries on — the owner's "Agent 1" of nonvf#3 (2026-12-07),
+   * whose reply went to the closed run and came back as Temporal's "workflow
+   * execution already completed". Addressed to no agent, or to several, a
+   * finished task says what to do instead.
+   */
+  private continuingAgent(task: TaskRecord, to: string[]): string | undefined {
+    const agents = [...new Set(to.filter((selector) => selector.startsWith(AGENT_SELECTOR)).map((selector) => selectorAgent(selector)!))];
+    if (!this.ended(task)) return agents.length === 1 && agents[0] === MAIN_AGENT ? MAIN_AGENT : undefined;
+    if (agents.length === 1) return agents[0];
+    throw agents.length ? new ValidationError('This task is finished: message just one of its agents to carry on in a new task.')
+      : new ConflictError(endedTaskAnswer(task.lastView, 'message', true));
+  }
+
+  /** Whether a message from `caller` to the task's agents continues the
    * work in a new task: a person's, or another task's agent's — never the
    * task's own agents, and never an event the platform delivers. */
   private continues(caller: { kind: string; taskId?: string; humanSubject?: { userId?: string } }, task: TaskRecord): boolean {
@@ -10550,7 +10621,10 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
    * the proposal is still landing), keeps its settings and authorization, and
    * starts from the message. It shows as a fork of this task.
    */
-  async continueTask(token: string, taskId: string, input: { text: string; images?: ImageRef[]; files?: FileRef[] },
+  async continueTask(token: string, taskId: string, input: { text: string; images?: ImageRef[]; files?: FileRef[];
+    /** The agent that carries on (default the main agent): any of the task's,
+     * once it is done (`continuingAgent`). */
+    agent?: string },
     /** A follow-up trigger, not someone, is carrying the done task on: it may be
      * any finished task with an agent, and the trigger's context and what is
      * left of its triggers go with the new task. */
@@ -10561,6 +10635,8 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     if (!(triggered ? source.lastView?.status === 'done' : continuesInNewTask(source, source.lastView)))
       throw new ValidationError('only a task whose proposal was confirmed continues in a new task; message its agent instead');
     if (!input.text.trim() && !input.images?.length && !input.files?.length) throw new ValidationError('a message needs text or an attachment');
+    const agentKey = input.agent ?? MAIN_AGENT;
+    const helper = agentKey === MAIN_AGENT ? undefined : (await this.continuedAgentSpec(source, agentKey));
     const params: ValueMap = stripPlatformMetadata(cloneParamsWithoutTriggers({ ...source.params } as ValueMap));
     for (const name of ['prompt', 'images', 'files', 'base', 'branch', 'attempts']) delete params[name];
     for (const name of Object.keys(params)) if (CALLED_AGENT_FIELD.test(name)) delete params[name];
@@ -10589,10 +10665,12 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
       }
     }
     const field = params['agent:do'] === undefined && params['agent:unified'] !== undefined ? 'agent:unified' : 'agent:do';
-    const { resumeFrom: _previous, ...agent } = (params[field] ?? {}) as Partial<AgentSpec>;
-    params[field] = { ...agent, resumeFrom: { taskId, role: MAIN_AGENT } };
+    // The agent carrying on is the new task's main agent: its harness, model
+    // and effort, its own session, and the authority it held.
+    const { resumeFrom: _previous, ...agent } = (helper ?? params[field] ?? {}) as Partial<AgentSpec>;
+    params[field] = { ...agent, resumeFrom: { taskId, role: agentKey } };
     params.prompt = input.text;
-    const previous = (await endedTaskGrants(this.deps.store, this.deps.authorization, source));
+    const previous = (await endedTaskGrants(this.deps.store, this.deps.authorization, source, agentKey));
     const continued = await this.createTask(token, {
       projectId: source.projectId,
       workflow: source.workflow,
@@ -10607,6 +10685,19 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     });
     if (holdsKeys) (await this.deps.store.moveKeyedRuns(taskId, continued.id));
     return continued;
+  }
+
+  /** The harness, model and effort another of a task's agents ran with: as
+   * its conversation lists it (what ran), else as the task's parameters set it.
+   * Refused for a key that is no agent of the task. */
+  private async continuedAgentSpec(task: TaskRecord, key: string): Promise<Partial<AgentSpec>> {
+    const listed = task.lastView?.participants?.find((participant) => participant.key === key)?.spec as Partial<AgentSpec> | undefined;
+    const spec = listed ?? (await this.taskAgentSpecs(task)).specs.get(key)
+      ?? (task.params?.[`agent:${key}`] as Partial<AgentSpec> | undefined);
+    if (!spec && !(await this.deps.store.kvGet(`session:${task.id}:${key}`)))
+      throw new ValidationError(`${participantLabel(key)} is not an agent of this task`);
+    const { resumeFrom: _resumeFrom, authority: _authority, ...harness } = (spec ?? {}) as Partial<AgentSpec> & { authority?: unknown };
+    return harness;
   }
 
   // ─── One task per key (EventTrigger concurrency mode `continue`) ──────────
@@ -11117,6 +11208,11 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
       const current = (await this.deps.store.getTask(task.id)) ?? task;
       const queue = await this.readPending(task.id);
       const view = current.lastView;
+      // A task that has ended takes no message: its run is closed, and the
+      // engine's own answer is no answer for a person (nonvf#3, 2026-12-07).
+      // One its people may carry on says how (Continue); else Fork from here.
+      if (view && view.status !== 'failed' && this.ended(current))
+        throw new ConflictError(endedTaskAnswer(view, 'message', continuesInNewTask(current, view)));
       const offered = !!view && this.projectedActions(view, current).some((action) => action.name === 'followUp');
       const queues = conversation === MAIN_AGENT && this.queuesMessages(current, view);
       // The task takes it now (behind any message still kept, which go first).
@@ -11124,7 +11220,7 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
       if (offered && !(queues && queue.length)) return { send: current };
       if (!queues) {
         if (QUEUEING_WORKFLOWS.has(current.workflow) && !current.params?.command && !acceptsQueuedMessages(view))
-          throw new ValidationError('this task has finished and takes no more messages');
+          throw new ConflictError(endedTaskAnswer(view, 'message') ?? 'this task has finished and takes no more messages');
         // Another agent's conversation, or a workflow without an agent: as before.
         return { send: current };
       }
@@ -11685,6 +11781,7 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
         await this.shareConfirmerAcrossAttempts(task!, confirmer.field.name, patch[confirmer.field.name]);
       return result;
     } catch (e) {
+      if (e instanceof EndedRunError) throw e;
       throw new Error(unwrapCause(e));
     }
   }
@@ -12012,12 +12109,12 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
       return { workflow, task: (await this.deps.store.getTask(taskId))! };
     }
     try {
-      const result = (await this.deps.client.workflow
-        .getHandle(taskId)
+      const result = (await this.endedAware(taskId, this.deps.client.workflow.getHandle(taskId))
         .executeUpdate('changeWorkflow', { args: [workflow] })) as { workflow: 'software-dev' | 'goal' };
       (await this.deps.store.setTaskWorkflow(taskId, result.workflow));
       return result;
     } catch (e) {
+      if (e instanceof EndedRunError) throw e;
       throw new Error(unwrapCause(e));
     }
   }
