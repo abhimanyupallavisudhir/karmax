@@ -14,7 +14,8 @@ import { ObjectSnapshotEngine, ProjectResourceService, ResourceConflictError } f
 import { ensureIdentity, git, gitOrThrow } from '../src/world/git.js';
 import type { World } from '../src/world/types.js';
 import { manifestPath, stampScript, stampKey } from '../src/world/resource-stamp.js';
-import { undoFolder } from '../src/world/resource-merge-undo.js';
+import { undoFolder, writeUndo } from '../src/world/resource-merge-undo.js';
+import { storedRef } from '../src/world/restic-engine.js';
 import { execFileSync } from 'node:child_process';
 
 // pramana#3 (2026-10-07): sub-tasks W2 (OCR) and W7 (translations, $510 of
@@ -883,6 +884,46 @@ describe('a merge that fails partway leaves the copy as it was', () => {
     expect(f.inWorld(two.world)).toEqual(before);
     // Its Review measures only what it did.
     expect(await f.resources.summarize(two.task.id, f.data.id)).toMatchObject({ added: 1, modified: 0, deleted: 0 });
+  }, 180_000);
+
+  // pramana #227 (2026-12-07): the merge that filled its disk ran before merges
+  // recorded undos, and a park then saved what it wrote as the copy's version.
+  // Its one-time clean-up writes the undo that merge never did. Once played,
+  // the copy is the version it forked again: recorded as that version, so
+  // each later turn skips it instead of saving 1.1M files to find nothing.
+  it('a copy put back to the version it forked, after a park saved what an old merge wrote, is that version again', async () => {
+    const f = await fixture({ 'index.txt': 'v1', 'a.txt': 'a' });
+    const one = await f.task('One');
+    const two = await f.task('Two');
+    await f.write(one.world, 'a.txt', 'a2');
+    await f.write(one.world, 'new/b.txt', 'b');
+    await f.publish(one.task.id, 'one');
+    const before = f.inWorld(two.world);
+    // What the old merge left: a partial newer file and an added one, no undo record.
+    await f.write(two.world, 'a.txt', '');
+    await f.write(two.world, 'new/b.txt', '');
+    const lease = await f.lease(two.world);
+    const [parked] = await f.resources.checkpoint(two.world.handle);
+    expect(parked!.revisionId).not.toBe(f.first.id); // saved as a version of its own
+    // The clean-up: the undo that merge never recorded.
+    const repository = await f.resources.restic.current(f.data);
+    await writeUndo(two.world, f.data.id, { path: copyOf(two.world), repository: repository.name, snapshot: storedRef(f.first).snapshot!,
+      restore: ['a.txt'], remove: ['new/b.txt'], addedDirectories: ['new'] });
+    // The next "Bringing in newer data" plays it, saves once, finds nothing of its own and brings nothing in.
+    expect(await f.resources.integratePublished(two.task.id)).toEqual([]);
+    expect(f.inWorld(two.world)).toEqual(before);
+    expect(fs.existsSync(path.join(copyOf(two.world), 'new'))).toBe(false);
+    expect(fs.existsSync(path.join(two.world.handle.root, undoFolder(f.data.id)))).toBe(false);
+    expect(JSON.parse((await f.store.kvGet(stampKey(two.task.id, lease.id)))!)).toEqual({ revisionId: f.first.id, digest: stampNow(two.world) });
+    // From then on it is untouched: neither the next one nor a park saves it.
+    const saved = vi.spyOn(f.resources.restic, 'backup');
+    expect(await f.resources.integratePublished(two.task.id)).toEqual([]);
+    const [again] = await f.resources.checkpoint(two.world.handle);
+    expect(saved).not.toHaveBeenCalled();
+    expect(again!.revisionId).toBe(f.first.id);
+    // Review measures nothing, and it publishes nothing.
+    expect(await f.resources.summarize(two.task.id, f.data.id)).toMatchObject({ added: 0, modified: 0, deleted: 0 });
+    saved.mockRestore();
   }, 180_000);
 
   it('a worker killed before it could undo: the next look at the copy undoes it first', async () => {
