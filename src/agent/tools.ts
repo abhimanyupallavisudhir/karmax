@@ -731,7 +731,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
       type: 'object',
       properties: {
         project_id: { type: 'string' },
-        title: { type: 'string', description: 'Optional. A title given is kept: nothing renames it. Omitted, the task is named by its prompt\'s first line (a fork: "Fork of #3: <its title>"). Rename any task later with PATCH /api/tasks/:id/title.' },
+        title: { type: 'string', description: 'Optional. A title given is kept: nothing renames it. Omitted, the task is named by its prompt\'s first line (a fork with no prompt: "Fork of #3: <its title>"). Rename any task later with PATCH /api/tasks/:id/title.' },
         prompt: { type: 'string' },
         workflow: { type: 'string' },
         wiki_context: { type: 'array', items: { type: 'string' } },
@@ -1028,7 +1028,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
     parameters: {
       type: 'object',
       properties: {
-        task_id: { type: 'string' }, role: { type: 'string' }, title: { type: 'string', description: 'Optional; default "Fork of #N: <its title>".' },
+        task_id: { type: 'string' }, role: { type: 'string' }, title: { type: 'string', description: 'Optional; default the first line of message, else "Fork of #N: <its title>".' },
         message: { type: 'string', description: 'Its first message; required unless at names someone else\'s message or draft is true.' },
         at: { type: 'string', description: 'Id of the message to fork at.' }, draft: { type: 'boolean' },
         base: { type: 'string', description: 'Starting branch; defaults to the source task branch, or its merge target after landing. Changing it excludes unpublished source state.' }, target: { type: 'string' }, authorization_profile: { type: 'string' }, reauthorize: { type: 'boolean' },

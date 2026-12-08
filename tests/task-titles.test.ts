@@ -28,8 +28,10 @@ describe('derivedTitle (one function for the console and the server)', () => {
     expect(long.endsWith('word…')).toBe(true);
   });
 
-  it('names a fork after the task it forks, readably, however deep', () => {
-    expect(derivedTitle({ prompt: 'continue' }, { forkOf: { num: 3, title: 'Dark mode' } })).toBe('Fork of #3: Dark mode');
+  it('names a fork with nothing asked yet after the task it forks, readably, however deep', () => {
+    expect(derivedTitle({ prompt: '' }, { forkOf: { num: 3, title: 'Dark mode' } })).toBe('Fork of #3: Dark mode');
+    // What a person asks names it, a fork (a Continue) too.
+    expect(derivedTitle({ prompt: 'Now add tests' }, { forkOf: { num: 3, title: 'Dark mode' } })).toBe('Now add tests');
     expect(derivedTitle({}, { forkOf: { num: 5, title: 'Fork of #3: Dark mode' } })).toBe('Fork of #5: Dark mode');
     // The former "Fork of #3 do" names no work: the number is all there is.
     expect(derivedTitle({}, { forkOf: { num: 5, title: 'Fork of #3 do' } })).toBe('Fork of #5');
@@ -138,7 +140,7 @@ describe('manual and automatic titles', () => {
     await f.store.close();
   });
 
-  it('a fork is named "Fork of #N: its title" until someone names it, and a manual name survives re-derivation', async () => {
+  it('a fork is named "Fork of #N: its title" until it asks something or someone names it, and a manual name survives re-derivation', async () => {
     const f = await fixture();
     const source = await f.store.createTask({ projectId: f.project.id, title: 'Dark mode', workflow: 'software-dev', workflowVersion: '1.27.0',
       createdBy: { kind: 'user', userId: 'owner' }, params: { prompt: 'Add a dark mode' } });
@@ -149,13 +151,11 @@ describe('manual and automatic titles', () => {
     expect(num).toBeTypeOf('number');
     const fork = await f.api.forkTaskAgent(f.token, { taskId: source.id, draft: true });
     expect(fork).toMatchObject({ title: `Fork of #${num}: Dark mode`, titleManual: false });
-    // Its prompt is its first message, not its name (the form sends its agent with every edit).
+    // Its first message names it; with none again, it is the fork's (the form sends its agent with every edit).
     const forked = { 'agent:do': { resumeFrom: { taskId: source.id, role: 'do' } } };
-    const edited = await f.api.updateArmedParams(f.token, fork.id, { prompt: 'Now add tests', ...forked }, { replace: true, keepArmed: false });
-    expect(edited.title).toBe(fork.title);
-    // No longer a fork: named by its prompt.
-    expect((await f.edit(fork.id, 'Start over')).title).toBe('Start over');
-    expect((await f.api.updateArmedParams(f.token, fork.id, { prompt: 'Now add tests', ...forked }, { replace: true, keepArmed: false })).title).toBe(fork.title);
+    const said = (prompt: string) => f.api.updateArmedParams(f.token, fork.id, { prompt, ...forked }, { replace: true, keepArmed: false });
+    expect((await said('Now add tests')).title).toBe('Now add tests');
+    expect((await said('')).title).toBe(fork.title);
     await f.api.renameTask(f.token, fork.id, 'Dark mode tests');
     expect((await f.api.updateArmedParams(f.token, fork.id, { prompt: 'Now add more tests',
       'agent:do': { resumeFrom: { taskId: source.id, role: 'do' } } }, { replace: true, keepArmed: false })).title).toBe('Dark mode tests');

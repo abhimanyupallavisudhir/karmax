@@ -20,19 +20,21 @@
   /**
    * The title of a task nobody named:
    * - a co-ordinator whose prompt is its untouched role text (`rolePrompt`): "Permanent co-ordinator";
-   * - a fork of another task's agent (`forkOf`, that task's `{num, title}`): "Fork of #3: Its title";
-   * - else the first non-blank line of its prompt (else its command), whitespace
-   *   collapsed, at most 80 characters cut at a word; "Task" when there is none.
+   * - the first non-blank line of its prompt (else its command), whitespace
+   *   collapsed, at most 80 characters cut at a word — what a person asked,
+   *   a fork's (a Continue's) message too;
+   * - with nothing asked yet, a fork of another task's agent (`forkOf`, that
+   *   task's `{num, title}`): "Fork of #3: Its title";
+   * - else "Task".
    */
   function derivedTitle(params, context = {}) {
     if (context.rolePrompt) return COORDINATOR_TITLE;
-    if (context.forkOf) return forkTitle(context.forkOf);
     for (const text of [params?.prompt, params?.command]) {
       if (typeof text !== 'string') continue;
       const line = text.split('\n').map((l) => l.replace(/\s+/g, ' ').trim()).find(Boolean);
       if (line) return clipped(line);
     }
-    return UNTITLED_TASK;
+    return context.forkOf ? forkTitle(context.forkOf) : UNTITLED_TASK;
   }
 
   /** "Fork of #3: Dark mode" — a fork of a fork names the work, not the chain. */

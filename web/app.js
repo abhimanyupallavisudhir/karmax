@@ -11787,8 +11787,8 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
       <div class="tf-scroll">
         <div class="tf-columns parameter-fields" id="tf-body" data-project-id="${esc(projectId)}">
           <div class="tf-main">
-            ${templateEdit ? '' : `<h1 class="tf-title">${titleFieldHtml('tf-title', { value: initialTitle, auto: initialAuto })}</h1>`}
             ${templateEdit ? '' : '<div class="tf-ready" id="tf-ready" role="status" hidden></div>'}
+            ${templateEdit ? '' : `<h1 class="tf-title">${titleFieldHtml('tf-title', { value: initialTitle, auto: initialAuto })}</h1>`}
             ${draft?.id && !templateEdit ? taskCreatorHtml({ taskId: draft.id, creator: recordCreator(draft) }) : ''}
             ${promptField ? renderField(promptField, values[promptField.name], inherited[promptField.name], true) : ''}
             ${judgeForm ? avatarSectionTag : ''}
