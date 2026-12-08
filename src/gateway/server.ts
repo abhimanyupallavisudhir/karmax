@@ -7529,6 +7529,11 @@ export class Gateway {
       const signalMatch = p.match(/^\/api\/tasks\/([^/]+)\/signal$/);
       if (signalMatch && method === 'POST') {
         const b = await this.body(req);
+        // A follow-up may carry a confirmed task on in a new task (wiki features/continue-after-confirm).
+        if (b.signal === 'followUp') {
+          const sent = await api.signalFollowUp(token, signalMatch[1]!, { text: b.text, role: b.role, images: b.images, files: b.files }, receivedAt);
+          return this.json(res, 200, { ok: true, ...sent, ...(sent.message ? { role: b.role ?? 'do' } : {}) });
+        }
         const message = await api.signalTask(token, signalMatch[1]!, b.signal, b.text, b.role, b.images, b.files, { otherAttempts: b.otherAttempts, saveOtherAttemptsDefault: b.saveOtherAttemptsDefault }, receivedAt);
         return this.json(res, 200, { ok: true, ...(message ? { message, role: b.role ?? 'do' } : {}) });
       }

@@ -1435,6 +1435,49 @@ a.git-repo-name:hover { color:var(--accent); }
 .todo-item:hover .status-seen-btn, .todo-ov-item:hover .status-seen-btn, .status-seen-btn:focus-visible { opacity: 1; }
 .status-seen-btn:hover { color: var(--merged); background: var(--merged-weak); }
 @media (hover: none) { .status-seen-btn { opacity: .7; } }
+/* Reply to an item (wiki features/task-status § Reply): a faint icon on the row
+   you point at or focus, and on an open item (how a phone reaches it: a tap opens it). */
+.status-reply { flex: none; display: inline-grid; place-items: center; width: 18px; height: 18px; padding: 0; border: 0; border-radius: var(--r-sm); background: none; color: var(--ink-3); opacity: 0; cursor: pointer; }
+.status-reply svg { width: 13px; height: 13px; }
+.todo-ov-row .status-reply { margin-top: 2px; }
+.todo-item:is(:hover, :focus-within) .status-reply:not(.on), .todo-ov-item:is(:hover, :focus, :focus-within, .open) > .todo-ov-row .status-reply:not(.on), .status-reply:not(.on):focus-visible { opacity: .8; }
+.status-reply:not(:disabled):hover { opacity: 1; color: var(--accent); background: var(--accent-weak); }
+.status-reply:disabled { cursor: default; }
+.todo-item:is(:hover, :focus-within) .status-reply:disabled, .todo-ov-item:is(:hover, :focus, :focus-within, .open) > .todo-ov-row .status-reply:disabled { opacity: .3; }
+.todo-scrim.sheet .status-reply { width: 32px; height: 32px; margin: -6px -6px -6px 0; }
+/* A reply's quote, at the head of the message it heads. */
+.status-quote { display: flex; flex-direction: column; gap: 1px; box-sizing: border-box; max-width: 100%; margin: 2px 0 6px; padding: 2px 0 2px 9px; border: 0; border-left: 3px solid var(--line-strong); border-radius: 0; background: none; color: var(--ink-2); font: var(--fs-12)/1.4 var(--font-ui); text-align: left; }
+button.status-quote { cursor: pointer; }
+button.status-quote:hover { border-left-color: var(--accent); }
+button.status-quote:hover .status-quote-title { color: var(--accent); }
+.status-quote-head { display: flex; align-items: center; gap: 5px; min-width: 0; }
+.status-quote-head svg { flex: none; width: 12px; height: 12px; color: var(--ink-3); }
+.status-quote-ref { flex: none; color: var(--ink-3); font-weight: 600; }
+.status-quote-ref::after { content: '·'; margin-left: 5px; font-weight: 400; }
+.status-quote-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink); font-weight: 550; }
+.status-quote-excerpt { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; color: var(--ink-3); overflow-wrap: anywhere; }
+.status-reply.on { opacity: 1; color: var(--accent); }
+/* Its box, right under the item: one line until the person types more; a send icon and ✕. */
+.todo-item:has(> .status-reply-box, > .status-reply-sent) { flex-wrap: wrap; }
+.status-reply-box { flex-basis: 100%; display: flex; align-items: flex-end; gap: 2px; box-sizing: border-box; min-width: 0; margin: 3px 0 4px 21px; padding: 2px 2px 2px 8px; border: 1px solid var(--line-strong); border-radius: 8px; background: var(--surface); }
+.status-reply-box:focus-within { border-color: var(--accent); }
+.todo-ov-item > .status-reply-box, .todo-ov-item > .status-reply-sent { margin: 0 12px 10px 41px; }
+.todo-scrim.sheet .todo-ov-item > .status-reply-box, .todo-scrim.sheet .todo-ov-item > .status-reply-sent { margin-left: 34px; }
+.status-reply-input { flex: 1; min-width: 0; box-sizing: border-box; height: auto; min-height: 0; max-height: none; margin: 0; padding: 3px 0; border: 0; outline: none; background: none; box-shadow: none; resize: none; overflow: hidden; color: var(--ink); font: var(--fs-13)/1.4 var(--font-ui); }
+.todo-ov-item .status-reply-input { font-size: var(--fs-14); }
+.status-reply-send, .status-reply-close { flex: none; display: inline-grid; place-items: center; width: 24px; height: 24px; padding: 0; border: 0; border-radius: var(--r-sm); background: none; color: var(--ink-3); cursor: pointer; }
+.status-reply-send svg, .status-reply-close svg { width: 14px; height: 14px; }
+.status-reply-send { color: var(--accent); }
+.status-reply-send:hover, .status-reply-close:hover, .status-reply-send:focus-visible, .status-reply-close:focus-visible { background: var(--tint, var(--surface-2)); }
+.status-reply-close:hover { color: var(--ink); }
+.status-reply-box[aria-busy="true"] { opacity: .6; }
+@media (pointer: coarse) { .status-reply-send, .status-reply-close { width: 36px; height: 36px; } }
+/* Sent: a moment's line under the item, with the way to the message. */
+.status-reply-sent { flex-basis: 100%; display: flex; align-items: center; gap: 6px; margin: 1px 0 3px 21px; color: var(--merged); font: 500 var(--fs-12)/1.5 var(--font-ui); animation: status-reply-sent 8s ease-in forwards; }
+.status-reply-sent > span::before { content: '✓ '; }
+.status-reply-show { padding: 0; border: 0; background: none; color: var(--accent); font: inherit; text-decoration: underline; text-underline-offset: 2px; cursor: pointer; }
+@keyframes status-reply-sent { 0%, 85% { opacity: 1; } 100% { opacity: 0; } }
+@media (prefers-reduced-motion: reduce) { .status-reply-sent { animation: none; } }
 .status-archive { display: block; margin-top: 6px; }
 .todo-ov-fold { padding: 0 8px; }
 .todo-ov-sub { margin: 6px 8px 0 29px; color: var(--ink-2); font-size: var(--fs-12); font-weight: 600; }
@@ -4980,6 +5023,7 @@ a.avatar-decision-link:focus-visible { outline: 2px solid var(--accent); outline
 .computer-more > summary::-webkit-details-marker { display: none; }
 .computer-more > summary::before { content: '▸'; color: var(--ink-3); font-size: var(--fs-10); width: 8px; transition: transform .12s; }
 .computer-more[open] > summary::before { transform: rotate(90deg); }
+.computer-more > summary .cf-price-chip { margin-left: -4px; font-weight: 500; color: var(--ink-3); font-variant-numeric: tabular-nums; cursor: help; }
 .computer-more-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px 10px; padding: 8px 0 2px 18px; }
 .computer-more-grid > .form-row { margin: 0; gap: 4px; }
 .computer-more-grid > .form-row > span { display: flex; align-items: center; gap: 5px; color: var(--ink-2); font-size: var(--fs-12); }

@@ -88,6 +88,18 @@ export function isComputerChoiceEscalation(error: string | undefined): boolean {
     || error.includes(`${MAX_PRICE_TOO_LOW}, `));
 }
 
+/** Whether a stop or wait is one a higher price ceiling may end: no machine
+ * for a day (any wording of any release: "… is full", "… Waiting for one to
+ * free up, or run on …"), a ceiling below every computer that fits, or any
+ * notice offering a dearer computer ("run on X at $Y/h", "allow $Y/h to wait
+ * for X"). POST …/computer-price retries such a task at once (pramana #230:
+ * the old wording saved the price and left the task stopped). */
+export function priceMayFreeMachine(said: string | undefined): boolean {
+  if (typeof said !== 'string') return false;
+  return said.includes(NO_MACHINE_FOR_A_DAY) || said.includes(`${MAX_PRICE_TOO_LOW}, `)
+    || /\brun on .+? at \$\d+(?:\.\d+)?\/h\b/i.test(said) || /\ballow \$\d+(?:\.\d+)?\/h to wait for\b/i.test(said);
+}
+
 /** How a task says its computer's disk filled (world/disk.ts outOfDiskMessage),
  * offering a bigger one: the work outgrew the disk people chose, never a
  * defect of tavya's, so it is not reported as an error (tavya-error

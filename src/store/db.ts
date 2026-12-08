@@ -17,7 +17,8 @@ export interface TaskHeader extends TaskNumber { id: string; title: string; proj
   pullRequest?: { taskId: string; checkout: string } }
 import { CEO_PROJECT_NAME, LEGACY_CEO_PROJECT_NAME, RESERVED_PROJECT_SLUGS } from '../domain/coordinator.js';
 import { forkSourceId, isDerivedTaskTitle } from '../domain/task-title.js';
-import { ANY_PROVIDER, applyComputer, normalizeComputer, LOCAL_WORLD_KINDS, runsOnHost, defaultLoginSandboxes, type ComputerSpec } from '../domain/computer.js';
+import { ANY_PROVIDER, applyComputer, normalizeComputer, LOCAL_WORLD_KINDS, runsOnHost, defaultLoginSandboxes, type ComputerSpec,
+  QUOTED_MAX_PRICE_SINCE, pricesSeen, quotedMaxPrices, withoutMaxPrice } from '../domain/computer.js';
 /** The local world kinds as an SQL list (`NOT IN (…)`): constants, never input. */
 const LOCAL_KINDS_SQL = LOCAL_WORLD_KINDS.map((kind) => `'${kind}'`).join(',');
 import { AdmissionBackpressureError } from '../domain/admission-error.js';
@@ -1539,6 +1540,10 @@ export class Store {
     }
     // A task's searchable history (wiki features/history-search): derived, indexed on demand.
     for (const sql of taskHistoryTables(this.db.dialect)) await (this.db.dialect === 'postgres' ? this.db.exec(sql) : this.db.prepare(sql).run());
+    if (!(await this.kvGet('migration:quoted-max-prices'))) {
+      await this.clearQuotedMaxPrices();
+      await this.kvSet('migration:quoted-max-prices', '1');
+    }
     if (!(await this.kvGet('migration:delegations-without-expiry'))) {
       await this.extendDelegationsWithoutExpiry();
       await this.kvSet('migration:delegations-without-expiry', '1');
@@ -2413,7 +2418,8 @@ export class Store {
     const existing = (await this.lockedProject(id));
     if (!existing) throw new Error(`no project ${id}`);
     const config: Record<string, unknown> = { ...existing.config };
-    for (const key of ['worldProvider', 'runnerPoolId', 'resources', 'network', 'environment', 'monthlyBudgetMicros', 'hibernateAfterMs', 'region', 'browseVia'] as const) {
+    for (const key of ['worldProvider', 'runnerPoolId', 'resources', 'network', 'environment', 'monthlyBudgetMicros', 'hibernateAfterMs', 'region', 'browseVia',
+      'maxPriceMicrosPerHour'] as const) {
       if (!Object.prototype.hasOwnProperty.call(override, key)) continue;
       const value = override[key];
       if (value == null) delete config[key];
@@ -5639,6 +5645,40 @@ export class Store {
 
   /** Atomically replace only the supplied top-level fields. Use after awaits:
    * a whole-record write can restore a superseded execution or authorization. */
+  /**
+   * Clear the max prices that were only the price a form showed
+   * (`quotedMaxPrices`; owner, 2026-12-07), once at boot. Each one cleared is
+   * in the audit log (`task.max-price.cleared`, with the price) to restore
+   * it from. Returns what it cleared.
+   */
+  async clearQuotedMaxPrices(since = QUOTED_MAX_PRICE_SINCE): Promise<Map<string, number>> {
+    const rows = (await this.db.prepare(`SELECT id, projectId, createdAt, params, parentTaskId, createdBy, createdVia FROM tasks
+      WHERE createdAt >= ? AND params LIKE ?`).all(since, '%maxPriceMicrosPerHour%')) as Array<{ id: string; projectId: string;
+        createdAt: number; params: string; parentTaskId: string | null; createdBy: string | null; createdVia: string | null }>;
+    const parsed = rows.map((row) => ({ id: row.id, projectId: row.projectId, createdAt: Number(row.createdAt), params: JSON.parse(row.params) as Record<string, unknown>,
+      ...(row.parentTaskId ? { parentTaskId: row.parentTaskId } : {}), createdBy: parseJsonOptional<PrincipalRef>(row.createdBy),
+      ...(row.createdVia ? { createdVia: row.createdVia } : {}) }));
+    // What each candidate's events say its max price was: one ever another was changed on purpose.
+    const seen = new Map<string, number[]>();
+    for (const id of quotedMaxPrices(parsed, since).keys()) {
+      const events = (await this.db.prepare(`SELECT payload FROM events WHERE taskId = ?
+        AND (payload LIKE ? OR payload LIKE ? OR payload LIKE ?)`).all(id, '%above $%', '%up to $%', '%max price%')) as Array<{ payload: string }>;
+      seen.set(id, events.flatMap((event) => pricesSeen(String(event.payload))));
+    }
+    const quoted = quotedMaxPrices(parsed, since, (id) => seen.get(id) ?? []);
+    for (const row of parsed) {
+      const price = quoted.get(row.id);
+      if (price == null) continue;
+      (await this.patchTaskParams(row.id, { computer: withoutMaxPrice(row.params.computer) ?? null }));
+      (await this.appendAudit({ principalId: 'system:migration', action: 'task.max-price.cleared', scopeKey: `project:${row.projectId}`,
+        detail: { taskId: row.id, maxPriceMicrosPerHour: price } }));
+    }
+    // One line for the operator, on stderr: commands that open the store print JSON on stdout.
+    if (seen.size) console.warn(`[store] max prices: cleared ${quoted.size} that were only the price shown at creation `
+      + `(audit task.max-price.cleared); kept ${seen.size - quoted.size} changed since`);
+    return quoted;
+  }
+
   async patchTaskParams(taskId: string, patch: Record<string, unknown>) {
     return this.db.transaction(async () => {
 

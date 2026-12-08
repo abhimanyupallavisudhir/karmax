@@ -1,4 +1,4 @@
-import { applyComputer, isAnyProvider, isCloudProvider, isComputerless, type ComputerSpec } from '../domain/computer.js';
+import { isAnyProvider, isCloudProvider, isComputerless } from '../domain/computer.js';
 import type { Project, ProjectConfig } from '../domain/types.js';
 import type { Store } from '../store/db.js';
 import { ComputeRouter, type RoutePreview, type RouterConnections } from '../world/compute-router.js';
@@ -12,10 +12,10 @@ import { fillAutoSize, fitAutoFill } from '../world/auto-size.js';
  * credit. Nothing is reserved: a form shows the quote and starts the task with
  * it (`computerQuote`); at start the route is asked again, and if it now costs
  * more than the quote the start is refused (409) with the new one, so a person
- * has always seen what they start. What it started with becomes the task's
- * price ceiling (Computer.maxPriceMicrosPerHour), which routing, restores and
- * moves keep to: a ceiling, not a pin, because the quoted provider may be full
- * by the time the task gets a machine and a cheaper one may have room.
+ * has always seen what they start. The quote is an estimate, never a limit: a
+ * task's price ceiling (Computer.maxPriceMicrosPerHour) is only what someone
+ * set — on the task, through the API or as a Task default (owner, 2026-12-07:
+ * a quote saved as the ceiling stranded pramana #230 once its data grew).
  */
 
 /** What a person saw: the account and the most an hour of it takes from the credit. */
@@ -77,17 +77,15 @@ export async function computerRoute(deps: ComputerRouteDeps, project: Project, c
   return { ...preview, auto: fitAutoFill(sized, where).auto! };
 }
 
-/** A task's own Computer as it starts with `quote`: refused (409) if its
- * computer now costs more, else with the quote as its ceiling unless it sets
- * one of its own. `base`: its project's effective config. */
-export async function quotedComputer(deps: ComputerRouteDeps, project: Project, base: Partial<ProjectConfig>,
-  own: ComputerSpec | undefined, quote: ComputeQuote, task?: { taskId: string; worldKind?: string }): Promise<ComputerSpec | undefined> {
-  const effective = applyComputer(base, own);
-  if (!isCloudProvider(effective.worldProvider)) return own;
+/** A start with `quote` (what its person saw): refused (409) if the task's
+ * computer now costs more. `effective`: the task's effective config (its
+ * project's with its own Computer over it). Nothing is saved: the quote never
+ * becomes the task's max price. */
+export async function assertQuote(deps: ComputerRouteDeps, project: Project, effective: Partial<ProjectConfig>,
+  quote: ComputeQuote, task?: { taskId: string; worldKind?: string }): Promise<void> {
+  if (!isCloudProvider(effective.worldProvider)) return;
   const route = await computerRoute(deps, project, effective, task);
   // Nothing fits at all: the start fails as it would have, saying why.
-  if (!route.quote) return own;
+  if (!route.quote) return;
   if (route.quote.priceMicrosPerHour > quote.priceMicrosPerHour) throw new ComputeQuoteChanged(route, quote);
-  if (effective.maxPriceMicrosPerHour != null) return own;
-  return { ...own, maxPriceMicrosPerHour: quote.priceMicrosPerHour };
 }
