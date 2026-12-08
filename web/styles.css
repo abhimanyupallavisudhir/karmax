@@ -6024,3 +6024,8 @@ a.att-ex:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; 
 .notes-card .rail-h .tip { margin-left: 4px; color: var(--ink-3); cursor: help; }
 .notes-card .notes-body.msg-text.md :is(h1, h2, h3, h4) { font-size: var(--fs-13); font-weight: 600; margin: 8px 0 2px; }
 .notes-card .notes-body > :first-child { margin-top: 0; }
+
+/* The build this stylesheet belongs to, stamped by the server
+   (src/gateway/static-assets.ts consoleBuild); web/app.js compares it with its
+   own as it starts. Last, so a stylesheet cut short lacks it too. */
+:root { --tavya-build: "__CONSOLE_BUILD__"; }

@@ -21,7 +21,7 @@ import { AsyncInterval } from '../util/async-interval.js';
 import * as __asyncCollections from '../util/async-collections.js';
 import { GatewayMetrics, type MemorySource } from './metrics.js';
 import { MIME, ARTIFACT_MIME } from '../store/artifact-mime.js';
-import { assetExists, MATHJAX_SCRIPT_SOURCE, SHARED_FILES_CONTENT_SECURITY_POLICY, serveStaticAsset, staticAssetRevision, unpublishedAsset, versionedAssets } from './static-assets.js';
+import { assetExists, consoleBuild, MATHJAX_SCRIPT_SOURCE, SHARED_FILES_CONTENT_SECURITY_POLICY, serveStaticAsset, staticAssetRevision, unpublishedAsset, versionedAssets } from './static-assets.js';
 import { announceChangedPages, indexNowKeyFile } from './indexnow.js';
 import { DesktopReleases, serveDesktopDownload } from './desktop-downloads.js';
 import { serveExtensionDownload } from './extension-download.js';
@@ -178,6 +178,7 @@ import { ELICITATION_POLICY_LABELS, elicitationPolicy, isElicitationPolicy, loos
 import { defaultAgentProfile, projectReadiness, usableAgentCredentials, type ReadinessDeps } from '../platform/readiness.js';
 import { ComputeQuoteChanged } from '../platform/computer-route.js';
 import { errorReporter, reportError, reportFromPerson } from '../platform/error-reports.js';
+import { readStylesheetReport, reportStylesheet } from '../platform/console-reports.js';
 import { errorReportSettings, saveErrorReportSettings } from '../platform/error-fixer.js';
 import { includedModel, includedModelView, removeIncludedModelKey, saveIncludedModel } from '../agent/included-model.js';
 import { deleteModelGateway, GATEWAY_PROXY_PATH, modelGatewaysView, saveModelGateway } from '../agent/model-gateways.js';
@@ -330,6 +331,8 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   // Anyone signed in may report an error they saw (wiki features/error-reports);
   // a task's is read from the task, which the handler checks they can see.
   if (p === '/api/error-reports' && !read) return 'none';
+  // A console page's own health: its stylesheet (counted like a person's report), its cache.
+  if ((p === '/api/console-reports' || p === '/api/console/cache-reset') && !read) return 'none';
   // The save it relays is checked as its own request (Gateway.asCaller).
   if (p === '/api/message-forms/save' && !read) return 'none';
   if (p === '/api/user/export' || p === '/api/user/default-organization' || p === '/api/user/preferences' || p === '/api/user/paid-subscriptions' || p === '/api/user/plans'
@@ -3458,6 +3461,26 @@ export class Gateway {
           ...(typeof b.note === 'string' ? { note: b.note } : {}) });
         return this.json(res, 200, { reported });
       }
+      // A console page that ran without its own stylesheet, and what it did
+      // about it (web/app.js `// ── One build`, task #1312): counted on one
+      // bug per cause. Same allowance as a person's reports.
+      if (p === '/api/console-reports' && method === 'POST') {
+        const report = readStylesheetReport(await this.body(req));
+        if (typeof report === 'string') return this.json(res, 400, { error: report });
+        const by = actorPrincipal(callerIdentity.actor);
+        if (!this.errorReportAdmission.admit(by)) return this.json(res, 429, { error: 'too many reports; try again later' });
+        const counted = await reportStylesheet(report, { by, userAgent: String(req.headers['user-agent'] ?? ''),
+          serverBuild: consoleBuild(this.deps.staticDir)?.id });
+        return this.json(res, 200, { counted });
+      }
+      // Forget every file this browser kept of tavya: pages it kept before
+      // they were sent never-keep reopen with a stylesheet from 2026-11-30
+      // and the newest script (task #1312). The console asks once per browser
+      // (web/app.js CONSOLE_CACHE_EPOCH) and when it finds such a page.
+      if (p === '/api/console/cache-reset' && method === 'POST') {
+        res.writeHead(204, { 'clear-site-data': '"cache"', 'cache-control': 'no-store' });
+        return void res.end();
+      }
       // A person's console preferences, the same on every device they sign in on.
       if (p === '/api/user/preferences' && (method === 'GET' || method === 'PATCH')) {
         const subject = requireHumanSubject(callerIdentity);
@@ -4911,8 +4934,8 @@ export class Gateway {
           // Same per-project filter as GET /api/projects: an organization member
           // sees the projects they can read, not every project in the tenant.
           const person = session.userId && this.deps.authorization && !authRecord?.projectId;
-          return this.json(res, 200, (await __asyncCollections.filter((await store.listProjects()), async (project) => project.organizationId === organizationId
-            && (!person || allows((await this.personCaps(session, project.id, project.organizationId)), 'project:read')))));
+          return this.json(res, 200, (await store.projectViews(await __asyncCollections.filter((await store.listProjects()), async (project) => project.organizationId === organizationId
+            && (!person || allows((await this.personCaps(session, project.id, project.organizationId)), 'project:read'))))));
         }
         if (method === 'POST') {
           const b = await this.body(req);
@@ -4928,6 +4951,7 @@ export class Gateway {
           await this.ensureProjectWiki(project, callerIdentity.humanSubject?.userId);
           await this.installDefaultTasks(project);
           await this.giveCeo(project.id, callerIdentity.humanSubject?.userId);
+          project = (await store.projectView(project));
           return this.json(res, 200, b.autonomous === true ? { ...project, ...(await this.autonomous(token, project.id, 'project')) } : project);
         }
       }
@@ -5533,7 +5557,7 @@ export class Gateway {
 
       // projects
       if (p === '/api/projects' && method === 'GET') {
-        const projects = (await store.listProjects());
+        const projects = (await store.projectViews(await store.listProjects()));
         if (authRecord?.projectId) return this.json(res, 200, projects.filter((x) => x.id === authRecord!.projectId));
         if (authRecord?.projectIds?.length) return this.json(res, 200,
           projects.filter((x) => authRecord!.projectIds!.includes(x.id)));
@@ -5565,6 +5589,7 @@ export class Gateway {
         await this.ensureProjectWiki(project, callerIdentity.humanSubject?.userId);
         await this.installDefaultTasks(project);
         await this.giveCeo(project.id, callerIdentity.humanSubject?.userId);
+        project = (await store.projectView(project));
         return this.json(res, 200, b.autonomous === true ? { ...project, ...(await this.autonomous(token, project.id, 'project')) } : project);
       }
       const projectAutonomyRoute = p.match(/^\/api\/projects\/([^/]+)\/autonomy$/);
@@ -5647,7 +5672,10 @@ export class Gateway {
       const projMatch = p.match(/^\/api\/projects\/([^/]+)$/);
       if (projMatch) {
         const id = projMatch[1]!;
-        if (method === 'GET') return this.json(res, 200, (await store.getProject(id)) ?? null);
+        if (method === 'GET') {
+          const project = (await store.getProject(id));
+          return this.json(res, 200, project ? (await store.projectView(project)) : null);
+        }
         if (method === 'PATCH') {
           const b = await this.body(req);
           try {
@@ -5676,7 +5704,7 @@ export class Gateway {
               if (!pool || pool.organizationId !== project?.organizationId) throw new Error('runner pool does not belong to this project organization');
               if (config.worldProvider && pool.provider !== config.worldProvider) throw new Error('runner pool provider must match the execution provider');
             }
-            return this.json(res, 200, (await store.updateProjectConfig(id, config)));
+            return this.json(res, 200, (await store.projectView(await store.updateProjectConfig(id, config))));
           } catch (error) { return this.json(res, 400, { error: error instanceof Error ? error.message : String(error) }); }
         }
         if (method === 'DELETE') {
@@ -12032,7 +12060,12 @@ export class Gateway {
       const socialImage = site === BRAND ? { path: '/social-card.png', alt: `${BRAND} — ${LANDING_TAGLINE}` } : undefined;
       shell = {
         status: route.kind === 'not-found' ? 404 : 200,
-        headers: indexable && page ? {} : { 'x-robots-tag': 'noindex' },
+        // Never kept: a browser reuses a kept page unasked on Back, a restored
+        // or reopened tab, and that page then runs files of its own release —
+        // or, from before versioned addresses, the newest script beside a
+        // stylesheet from 2026-11-30: grey buttons (task #1312). The page is
+        // small; its scripts and stylesheet are what is kept.
+        headers: { 'cache-control': 'no-store', ...(indexable && page ? {} : { 'x-robots-tag': 'noindex' }) },
         transform: async (data) => {
           // Replacer functions: a price ("$19") is not a replacement pattern.
           const description = escapeHtml(page?.description ?? `Do anything with agents. ${site} gives each task its own agent and computer, with your accounts and card; you approve. Use your Claude or ChatGPT plan.`);
