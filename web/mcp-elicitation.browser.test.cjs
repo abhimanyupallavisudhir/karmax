@@ -48,7 +48,7 @@ const styles = fs.readFileSync(`${__dirname}/styles.css`, 'utf8');
           save: { method: 'POST', path: '/api/tasks/task/elicitations/el_google', body: { action: 'accept' } } }) });
       document.getElementById('app').innerHTML = elicitationRows(S.elicitations)
         + '<div id="other">' + elicitationRows([{ ...S.elicitations[1], id: 'el_bob', mayDecide: false, waitingOn: 'Bob' }]) + '</div>'
-        // The account lets the Avatār decide; a secret asked although the account approves automatically; and answers already given.
+        // The account lets the authorized agent decide; a secret asked although the account approves automatically; and answers already given.
         + '<div id="policy-states"><div id="routed">' + elicitationRows([{ ...S.elicitations[0], id: 'el_avatar', avatar: 'task_judge', policy: 'avatar', mayAlwaysAllow: false },
           { ...S.elicitations[1], id: 'el_secret', policy: 'auto', personOnly: 'secret' }]) + '</div>'
         + '<div id="history">' + elicitationRows([
@@ -104,10 +104,10 @@ const styles = fs.readFileSync(`${__dirname}/styles.css`, 'utf8');
     assert.deepEqual((await page.evaluate(() => window.requests))[2], { url: '/api/tasks/task/elicitations/el_google', body: { action: 'accept', always: true } });
     assert.match((await page.evaluate(() => window.toasts)).at(-1), /Gmail won't ask again/);
     // Who decides, compactly: a chip, its reason on hover.
-    assert.equal(await page.locator('[data-elicitation="el_avatar"] .chip').innerText(), 'Avatār deciding');
+    assert.equal(await page.locator('[data-elicitation="el_avatar"] .chip').innerText(), 'Authorized agent deciding');
     assert.equal(await page.locator('[data-elicitation="el_secret"] .chip').innerText(), 'Needs you');
     assert.match(await page.locator('[data-elicitation="el_secret"] .chip').getAttribute('title'), /asks for a secret/);
-    assert.deepEqual(await page.locator('#history .approval-history-row .chip').allInnerTexts(), ['Accepted', 'Declined by the Avatār', 'Approved automatically']);
+    assert.deepEqual(await page.locator('#history .approval-history-row .chip').allInnerTexts(), ['Accepted', 'Declined by the authorized agent', 'Approved automatically']);
     assert.deepEqual(errors, []);
     console.log('An app\'s question is a card: its form (secrets masked) or its page, Accept / Decline / Cancel, only for its owner');
   } finally { await browser.close(); }

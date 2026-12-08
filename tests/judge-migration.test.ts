@@ -13,7 +13,7 @@ import { JUDGE_MIGRATION_KEY, retireJudgeRoutes } from '../src/platform/judge-mi
 import { projectJudge } from '../src/platform/judge.js';
 
 /**
- * The boot migration that makes the store Avatār approve only (owner,
+ * The boot migration that makes the store authorized agent approve only (owner,
  * 2026-12-02; wiki features/avatars § The judge): every Responder or Review
  * route forking it becomes a plain agent — never a person, even where the
  * route it replaced was one — and every judge keeps approving as it did.
@@ -54,14 +54,14 @@ const PERSON_REVIEW = { layers: [{ kind: 'human', audience: ['@creator'] }] };
 const AGENT = { kind: 'agent' };
 const AGENT_REVIEW = { layers: [{ kind: 'agent', maxRevisions: 3 }] };
 const forking = (taskId: string, prompt: string) => ({ kind: 'agent', resumeFrom: { taskId, role: 'do' }, prompt });
-/** The store Avatār's prompt as it was installed until 2026-12-02. */
+/** The store authorized agent's prompt as it was installed until 2026-12-02. */
 const OLD_PROMPT = judgeAvatarPrompt('project').replace(
   'You decide requests for the people of this project, with its authority: its tasks\' agents ask for permissions, authorization, vault credentials and app connections, and you decide each as its owner would.',
   'You decide for the people of this project, with its authority: you answer the questions its tasks\' agents ask, review their work and decide their requests — for permissions, authorization, vault credentials, app connections — as its owner would.');
 
 /**
- * A project's store Avatār as the code before 2026-12-02 left it: its duties
- * (default all), its Avatār roles, its prompt, and the Task defaults its
+ * A project's store authorized agent as the code before 2026-12-02 left it: its duties
+ * (default all), its authorized agent roles, its prompt, and the Task defaults its
  * Answers and Reviews switches wrote over `before`, remembered in its record.
  */
 async function oldJudge(f: Fixture, projectId: string, before: Record<string, unknown>,
@@ -82,8 +82,8 @@ async function oldJudge(f: Fixture, projectId: string, before: Record<string, un
   return { judge, set };
 }
 
-describe('the store Avatār approves only: the boot migration', () => {
-  it('a project whose routes were people gets agents, never its people back; an agent route the Avatār replaced comes back', async () => {
+describe('the store authorized agent approves only: the boot migration', () => {
+  it('a project whose routes were people gets agents, never its people back; an agent route the authorized agent replaced comes back', async () => {
     const f = await fixture();
     const shop = await f.project('Shop');
     const ownReviewer = { layers: [{ kind: 'agent', prompt: 'Check the numbers twice.', maxRevisions: 2 }] };
@@ -153,7 +153,7 @@ describe('the store Avatār approves only: the boot migration', () => {
     const draft = await f.api.createTask(dev, { projectId: shop.id, prompt: 'Later', draft: true });
     const done = await f.api.createTask(dev, { projectId: shop.id, prompt: 'Earlier', draft: true });
     const { judge, set } = await oldJudge(f, shop.id, {}, { approves: false, answers: true, reviews: false });
-    // Someone put a person before the Avatār's Review step by hand, in the organization's Task defaults.
+    // Someone put a person before the authorized agent's Review step by hand, in the organization's Task defaults.
     await f.store.setSettings('organization:org_personal', '__common__', { confirm: { layers: [PERSON_REVIEW.layers[0], set.confirm.layers[0]] } });
     // A draft made while it answered and reviewed carries the routes; a finished task keeps its history.
     for (const task of [draft, done]) {
@@ -162,7 +162,7 @@ describe('the store Avatār approves only: the boot migration', () => {
     }
     await f.store.saveView(done.id, { taskId: done.id, title: done.title, workflow: done.workflow, stage: 'done', status: 'done',
       messages: [], actions: [], state: {} } as any);
-    // Before the migration such a draft could not even be queued: the Avatār no longer answers or reviews.
+    // Before the migration such a draft could not even be queued: the authorized agent no longer answers or reviews.
     await expect(f.api.queueTask(dev, draft.id)).rejects.toThrow(/can't be forked as a (Responder|Reviewer)/);
 
     const report = (await retireJudgeRoutes(f.store, () => undefined))!;

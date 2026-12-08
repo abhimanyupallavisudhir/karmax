@@ -12,7 +12,7 @@ import { inResolutionOrder, normalizeSharing, personalAskText, sharingAllows, wi
 /**
  * A person's own vault items (wiki features/personal-items): kept with the
  * person, used by tasks of organizations they belong to as their sharing says,
- * decided by them (or the Avatār they chose) alone; leaving an organization
+ * decided by them (or the authorized agent they chose) alone; leaving an organization
  * takes them out of it at once.
  */
 const dirs: string[] = [];
@@ -169,12 +169,12 @@ describe('using a person’s item', () => {
     expect((await f.forTask(admins.id).access(['*'], admins.id, now, 'use')).status).toBe('needs_approval');
   });
 
-  it('holds an approval only while its owner, or the Avatār they chose, could give it again', async () => {
+  it('holds an approval only while its owner, or the authorized agent they chose, could give it again', async () => {
     const f = await fixture();
     const item = await f.abhi.save({ type: 'login', label: 'GitHub', domains: ['github.com'], secrets: { password: 'pw' } });
     const janes = await f.task('jane');
     const vault = f.forTask(janes.id);
-    // Someone other than the owner deciding (an admin, the organization's Avatār) answers nothing.
+    // Someone other than the owner deciding (an admin, the organization's authorized agent) answers nothing.
     for (const by of ['user:admin', 'user:owner', 'avatar:task_orgjudge', 'task-agent:x:do']) {
       const asked = await vault.request({ taskId: janes.id, caps: [], itemId: item.id });
       await vault.resolve(asked.requestId!, { action: 'task', by });
@@ -182,8 +182,8 @@ describe('using a person’s item', () => {
       expect((await vault.access([], janes.id, item, 'use', { consume: true })).status).toBe('granted');
       expect((await vault.access([], janes.id, item, 'use')).status).toBe('needs_approval');
     }
-    // The Avatār Abhi chose here answers for him.
-    const avatarTask = await f.store.createTask({ projectId: f.project.id, title: 'Abhi’s Avatār', workflow: 'just-do', workflowVersion: '1',
+    // The authorized agent Abhi chose here answers for him.
+    const avatarTask = await f.store.createTask({ projectId: f.project.id, title: 'Abhi’s authorized agent', workflow: 'just-do', workflowVersion: '1',
       params: { prompt: 'Decide for me', avatar: { callableBy: [], roles: ['confirm'] } }, createdBy: { kind: 'user', userId: 'abhi' } });
     expect(await vault.ownerDecided(`avatar:${avatarTask.id}`, 'abhi')).toBe(false);
     await f.store.kvSet(personalAvatarKey('abhi', f.org), avatarTask.id);
@@ -196,7 +196,7 @@ describe('using a person’s item', () => {
     const reveal = await vault.request({ taskId: janes.id, caps: [], itemId: item.id, mode: 'reveal' });
     await vault.resolve(reveal.requestId!, { action: 'always', by: `avatar:${avatarTask.id}` });
     expect((await f.abhi.get(item.id))?.sharing?.people).toEqual({ jane: 'use' });
-    // An Avatār no longer able to decide (no Reviewer role) ends what it allowed, as choosing another (or none) does.
+    // An authorized agent no longer able to decide (no Reviewer role) ends what it allowed, as choosing another (or none) does.
     await f.store.patchTaskParams(avatarTask.id, { avatar: { callableBy: [], roles: ['responder'] } });
     expect(await vault.ownerDecided(`avatar:${avatarTask.id}`, 'abhi')).toBe(false);
     await f.store.patchTaskParams(avatarTask.id, { avatar: { callableBy: [], roles: ['confirm'] } });

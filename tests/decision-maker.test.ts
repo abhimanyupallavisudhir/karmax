@@ -381,7 +381,7 @@ describe('the decision maker', () => {
     // Records from before actors were recorded are still an agent's.
     expect(decidingPrincipal(token({ kind: 'agent', taskId: 'task_a', profileId: 'do-default', principal: 'user:owner',
       actor: undefined as any }))).toBe('task-agent:task_a:do-default');
-    // An Avatār's agent decides as the Avatār it was routed as.
+    // An authorized agent's agent decides as the authorized agent it was routed as.
     expect(decidingPrincipal(token({ kind: 'agent', taskId: 'task_b', principal: 'avatar:av_1',
       actor: { kind: 'task-agent', taskId: 'task_b', profileId: 'confirm', role: 'confirm' } }))).toBe('avatar:av_1');
     expect(decidingPrincipal(token({ kind: 'system', principal: 'system:sweep', actor: { kind: 'system', principal: 'system:sweep' } })))
