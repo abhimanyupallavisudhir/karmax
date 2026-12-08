@@ -263,6 +263,39 @@ describe('task forms, drafts, settings, agent resume (end-to-end)', () => {
     expect(back.find((t: any) => t.id === task.id)).toBeTruthy();
   });
 
+  // Task #1324: a draft is archived through the same route as any task, as the
+  // stored form it is, and comes back the draft it was.
+  it('archives and unarchives a draft through the same route; search reads it as archived and as a draft', async () => {
+    const draft = await post(`/api/projects/${projectId}/tasks`, {
+      title: 'Put me away', workflow: 'software-dev', draft: true, params: { prompt: 'Tidy the footer', base: 'main' },
+    });
+    const ids = async (q: string) => (await get(`/api/projects/${projectId}/search?q=${encodeURIComponent(q)}`)).tasks.map((t: any) => t.id);
+    expect(await ids('is:draft -is:archived')).toContain(draft.id);
+
+    const archived = await fetch(`${base}/api/tasks/${draft.id}/archive`, { method: 'POST', headers: auth(), body: '{}' });
+    expect(archived.status).toBe(200);
+    expect(await J(archived)).toEqual({ ok: true, archived: true, disarmed: [] });
+    expect(await ids('-is:archived')).not.toContain(draft.id);
+    expect(await ids('is:draft -is:archived')).not.toContain(draft.id);
+    expect(await ids('is:archived')).toContain(draft.id);
+    expect(await ids('is:archived is:draft')).toContain(draft.id);
+    expect((await get(`/api/projects/${projectId}/tasks`)).find((t: any) => t.id === draft.id)).toBeUndefined();
+    // A full-form autosave of its page keeps it archived.
+    await fetch(`${base}/api/tasks/${draft.id}/params`, { method: 'PATCH', headers: auth(),
+      body: JSON.stringify({ params: { prompt: 'Tidy the footer, then the header', base: 'main' }, replace: true }) });
+    expect((await get(`/api/projects/${projectId}/tasks?includeArchived=1`)).find((t: any) => t.id === draft.id)?.params.archived).toBe(true);
+
+    await post(`/api/tasks/${draft.id}/archive`, { archived: false });
+    const back = (await get(`/api/projects/${projectId}/tasks`)).find((t: any) => t.id === draft.id);
+    expect(back).toMatchObject({ title: 'Put me away', params: { draft: true, archived: false, prompt: 'Tidy the footer, then the header', base: 'main' } });
+    expect(await ids('is:draft -is:archived')).toContain(draft.id);
+    expect(await ids('is:archived')).not.toContain(draft.id);
+
+    const missing = await fetch(`${base}/api/tasks/task_nope/archive`, { method: 'POST', headers: auth(), body: '{}' });
+    expect(missing.status).toBe(404);
+    await fetch(`${base}/api/tasks/${draft.id}`, { method: 'DELETE', headers: auth() });
+  });
+
   it('the platform MCP (httpOps) drives the gateway with a scoped token (SPEC §3.4, task #4)', async () => {
     // This is exactly what the stdio MCP subprocess does for a CLI agent.
     const ops = httpOps(base, token);

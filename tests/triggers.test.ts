@@ -939,6 +939,72 @@ describe('TriggerScheduler (dispatcher)', () => {
     await expect.poll(async () => (await store.runsOf(series.id)).length).toBe(2);
   });
 
+  // Archive is "out of the way" (task #1324): a task waiting for its trigger
+  // that is archived is disarmed, back to a draft with its triggers, so it
+  // starts nothing; Unarchive brings it back as that draft and never re-arms it.
+  it('an armed task archived is disarmed and never fires; unarchived it stays a draft', async () => {
+    (await store.updateProjectConfig(projectId, { repos: ['/tmp/karmax-test-repo'] }));
+    const started: string[] = [];
+    const client = { workflow: { start: async (_t: string, opts: { workflowId: string }) => void started.push(opts.workflowId), getHandle: () => ({}) } } as any;
+    const tokens = new TokenAuthority();
+    const token = (await tokens.mintPrincipal('u', ['*'])).token;
+    const api = new KarmaxApi({ store, client, taskQueue: 'q', tokens });
+    const scheduler = new TriggerScheduler({ store, bus, fire: (id, mode) => api.fireTriggeredTask(token, id, mode), now: clock.now, setTimer: clock.set, clearTimer: clock.clear });
+    api.setTriggerArmer(scheduler);
+    (await scheduler.start());
+
+    const triggers = [{ kind: 'event', type: 'deploy.done' }] as TaskTrigger[];
+    const waiting = await api.createTask(token, { projectId, title: 'After deploy', workflow: 'just-do', params: { prompt: 'p', triggers } });
+    const series = await api.createTask(token, { projectId, title: 'Every minute', workflow: 'just-do', params: { prompt: 'q', triggers: [{ kind: 'schedule', cron: '* * * * *' }] } });
+    expect([waiting.params.triggerState, series.params.triggerState]).toEqual(['armed', 'armed']);
+    expect(scheduler.size).toBe(2);
+
+    expect(await api.setArchived(token, waiting.id, true)).toEqual({ archived: true, disarmed: [waiting.id] });
+    expect(await api.setArchived(token, series.id, true)).toEqual({ archived: true, disarmed: [series.id] });
+    expect(scheduler.size).toBe(0);
+    for (const id of [waiting.id, series.id]) {
+      const stored = (await store.getTask(id))!;
+      expect(stored.params).toMatchObject({ archived: true, draft: true });
+      expect(stored.params.triggerState).toBeUndefined();
+      expect(stored.params.triggers).toEqual(id === waiting.id ? triggers : [{ kind: 'schedule', cron: '* * * * *' }]);
+    }
+
+    // Its event and its schedule come and go: nothing starts.
+    (await bus.emit({ type: 'deploy.done', taskId: (await sourceTask()), ts: 0, payload: {} } as KarmaxEvent));
+    (await clock.advance(180_000));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(started).toEqual([]);
+    expect((await store.runsOf(series.id))).toHaveLength(0);
+
+    // Unarchived, each is the draft it was put away as: same prompt and triggers, not armed.
+    expect(await api.setArchived(token, waiting.id, false)).toEqual({ archived: false, disarmed: [] });
+    const back = (await store.getTask(waiting.id))!;
+    expect(back.title).toBe('After deploy');
+    expect(back.params).toMatchObject({ archived: false, draft: true, prompt: 'p', triggers });
+    expect(back.params.triggerState).toBeUndefined();
+    expect(scheduler.size).toBe(0);
+    (await bus.emit({ type: 'deploy.done', taskId: (await sourceTask()), ts: 0, payload: {} } as KarmaxEvent));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(started).toEqual([]);
+
+    // Running an archived one is using it again: armed, and back in the active lists.
+    const run = await api.queueTask(token, series.id);
+    expect(run.params).toMatchObject({ archived: false, triggerState: 'armed' });
+    expect(scheduler.size).toBe(1);
+    scheduler.stop();
+  });
+
+  it('archiving a draft refuses a caller who may not edit it, and a task that is not there', async () => {
+    const tokens = new TokenAuthority();
+    const token = (await tokens.mintPrincipal('u', ['*'])).token;
+    const reader = (await tokens.mintPrincipal('r', ['task:read'])).token;
+    const api = new KarmaxApi({ store, client: { workflow: {} } as any, taskQueue: 'q', tokens });
+    const draft = await api.createTask(token, { projectId, workflow: 'just-do', draft: true, params: { prompt: 'p' } });
+    await expect(api.setArchived(reader, draft.id, true)).rejects.toThrow(/task:edit/);
+    await expect(api.setArchived(token, 'task_missing', true)).rejects.toThrow(/no such task/);
+    expect((await store.getTask(draft.id))!.params.archived).toBeUndefined();
+  });
+
   it('does not double-fire a cron occurrence when the clock steps backwards', async () => {
     // The timer callback used to re-arm from `this.now()`, and nextCronFire floors
     // to the whole minute — so a clock reading even 1 ms BEFORE the instant that

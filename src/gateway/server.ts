@@ -7522,17 +7522,15 @@ export class Gateway {
       const archiveMatch = p.match(/^\/api\/tasks\/([^/]+)\/archive$/);
       if (archiveMatch && method === 'POST') {
         const b = await this.body(req);
-        const t = (await store.getTask(archiveMatch[1]!));
-        if (!t) return this.json(res, 404, { error: 'no such task' });
-        const archived = b.archived !== false; // default: archive
-        // Archiving only hides from the default list; it never touches the task's
-        // execution. It applies to the logical task, not just the selected attempt:
+        // Archiving only hides from the default list; it never touches a started
+        // task's execution. It applies to the logical task, not just the selected attempt:
         // list/search project one principal row, so divergent sibling flags would
         // make the task appear in the wrong section after principal re-election.
         // A running task keeps running while hidden, and the built-in `is:archived`
-        // view (or `includeArchived=1`) brings it back into view at any time.
-        (await store.setTaskArchived(archiveMatch[1]!, archived));
-        return this.json(res, 200, { ok: true, archived });
+        // view (or `includeArchived=1`) brings it back into view at any time. A
+        // draft is archived the same way; one waiting for its trigger is disarmed.
+        const result = await api.setArchived(token, archiveMatch[1]!, b.archived !== false); // default: archive
+        return this.json(res, 200, { ok: true, ...result });
       }
       const notesMatch = p.match(/^\/api\/tasks\/([^/]+)\/notes$/);
       if (notesMatch && method === 'PATCH') {
