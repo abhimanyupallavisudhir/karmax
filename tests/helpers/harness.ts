@@ -95,6 +95,9 @@ export async function bootHarness(
     /** Providers the adapter override also answers for: a task made in the
      *  console's form names its default agent's provider (claude) explicitly. */
     alsoServe?: Provider[];
+    /** Whether the worker turns a patch on live (src/temporal/worker.ts
+     *  patchActivationCallback): false leaves it off, as for a run begun before it. */
+    patchActivation?: (patchId: string, workflowId: string) => boolean;
     /** The login sandboxes of tasks without a computer (src/agent/login-sandbox.ts), made on the harness's store and worlds. */
     loginSandboxes?: (store: Store, worlds: WorldRegistry) => import('../../src/agent/login-sandbox.js').LoginSandboxes;
     /** Give the API the authorization service, as src/main.ts does: people's
@@ -175,7 +178,10 @@ export async function bootHarness(
     loginSandboxes: overrides.loginSandboxes?.(store, worlds),
     checkpoints,
   };
-  let worker: WorkerHandle = await makeWorker(conn, activityDeps);
+  const workerOpts = overrides.patchActivation
+    ? { patchActivationCallback: ({ patchId, workflowInfo }: { patchId: string; workflowInfo: { workflowId: string } }) =>
+      overrides.patchActivation!(patchId, workflowInfo.workflowId) } : {};
+  let worker: WorkerHandle = await makeWorker(conn, activityDeps, workerOpts);
   let runPromise = worker.run();
   let serverStopped = false;
 
@@ -206,7 +212,7 @@ export async function bootHarness(
     async restartWorker() {
       worker.shutdown();
       await runPromise.catch(() => {});
-      worker = await makeWorker(conn, activityDeps);
+      worker = await makeWorker(conn, activityDeps, workerOpts);
       runPromise = worker.run();
     },
     async startGateway(opts) {
