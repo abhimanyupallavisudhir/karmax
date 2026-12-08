@@ -10,7 +10,7 @@ import { URGENCY_LEVELS, type AgentSpec, type AuthorizationSelection, type Provi
 import {
   AGENT_ROLE_NAMES, PLATFORM_REQUEST_BODY_SCHEMA, PLATFORM_REQUEST_EXCLUDED_PATHS,
   PRIORITY_NAMES, compactSearch, compactOrganizationSearch, compactTags, normalizePlatformPath, normalizeRequestBody,
-  platformRequestPathError, FIELDS_PARAMETER, UNSTARTED_TASK_READ, agentPlatformResponse, agentTaskView, CREATE_TASK_GRANTS, REQUEST_FOR_TASK, PERMISSION_ROUTING, WITHDRAW_PERMISSION_REQUEST, WITHDRAW_ASK, ASK_ONCE, QUEUE_TASK_DESCRIPTION, queuedTaskReply,
+  platformRequestPathError, FIELDS_PARAMETER, UNSTARTED_TASK_READ, agentPlatformResponse, agentTaskView, CREATE_TASK_GRANTS, REQUEST_FOR_TASK, PERMISSION_ROUTING, WITHDRAW_PERMISSION_REQUEST, WITHDRAW_ASK, ASK_ONCE, TURN_CREDENTIALS, QUEUE_TASK_DESCRIPTION, queuedTaskReply,
   type CompactTask,
 } from './platform-request.js';
 import os from 'node:os';
@@ -993,7 +993,7 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
     'list_credentials',
     {
       description:
-        'List the accounts and other vault credentials this task is authorized to use, or with query search the whole vault, including items not granted yet (granted: false; get, fill or request them by item id and the human is asked). Query words match label, domains, username and tags, e.g. "aws" or "github totp". Returns non-secret metadata: item id, label, type, domains, username, stored field names, effective use/reveal policy. Search before concluding a credential is missing: a one-time-code seed is often its own item, such as "totp/aws", with no domains.',
+        'List the accounts and other vault credentials this task is authorized to use, or with query search the whole vault, including items not granted yet (granted: false; get, fill or request them by item id and the human is asked). Query words match label, domains, username and tags, e.g. "aws" or "github totp". Returns non-secret metadata: item id, label, type, domains, username, stored field names, effective use/reveal policy. Search before concluding a credential is missing: a one-time-code seed is often its own item, such as "totp/aws", with no domains. An approval not used yet shows as `once` on its item (what it covers, and when).',
       inputSchema: { query: z.string().optional() },
     },
     async (a) => wrap(async () => (await ops.platformRequest('GET', `/api/vault/available${a.query?.trim() ? `?query=${encodeURIComponent(a.query.trim())}` : ''}`))),
@@ -1002,7 +1002,7 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
     'request_credential',
     {
       description:
-        `Ask for access to a credential in the user's vault (site login, API key, SSH key, .env bag) that list_credentials does not show, by itemId or site domain. granted → proceed (fill_credential/get_credential); needs_approval or not_in_vault → a request is parked for the human and this turn may stop — ${BRAND} automatically resumes the task with the decision; denied → do not re-ask. If a stored credential turns out to be WRONG (the site rejects it) and you cannot self-reset (recovery goes to the human's own inbox, not the agent mailbox), report it with kind: "reset" — the human fixes the item or sends the reset code, then ${BRAND} resumes the task. Prefer an app connection (request_connection) when the service offers one, and ask for reveal only when use cannot work: a revealed secret is sent to your model provider.` + ' ' + ASK_ONCE,
+        `Ask for access to a credential in the user's vault (site login, API key, SSH key, .env bag) that list_credentials does not show, by itemId or site domain. granted → proceed (fill_credential/get_credential); needs_approval or not_in_vault → a request is parked for the human and this turn may stop — ${BRAND} automatically resumes the task with the decision; denied → do not re-ask. If a stored credential turns out to be WRONG (the site rejects it) and you cannot self-reset (recovery goes to the human's own inbox, not the agent mailbox), report it with kind: "reset" — the human fixes the item or sends the reset code, then ${BRAND} resumes the task. Prefer an app connection (request_connection) when the service offers one, and ask for reveal only when use cannot work: a revealed secret is sent to your model provider.` + ' ' + TURN_CREDENTIALS + ' ' + ASK_ONCE,
       inputSchema: { itemId: z.string().optional(), domain: z.string().optional(), mode: z.enum(['use', 'reveal']).optional(), kind: z.enum(['access', 'reset']).optional(), why: z.string(), urgency: z.enum(URGENCY_LEVELS as [Urgency, ...Urgency[]]).optional() },
     },
     async (a) => wrap(async () => (await ops.platformRequest('POST', '/api/vault/requests', a))),

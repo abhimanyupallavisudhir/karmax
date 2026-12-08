@@ -13,7 +13,7 @@ import { WorldRegistry } from '../src/world/registry.js';
 import { Overlays } from '../src/store/overlays.js';
 import { Vault } from '../src/autonomy/vault.js';
 import { CredentialBroker } from '../src/autonomy/broker.js';
-import { VaultItems, itemHandle } from '../src/autonomy/vault-items.js';
+import { VaultItems, credentialUseText, itemHandle } from '../src/autonomy/vault-items.js';
 import { ServiceConnections, type ConnectionBackend } from '../src/integrations/service-connections.js';
 import { findFreePortFrom } from '../src/util/ports.js';
 
@@ -216,5 +216,63 @@ describe('app connections a project owns', () => {
     expect((await call(avatar, 'POST', '/api/connections/connect', { id, ownerProjectId: shop.id })).status).toBe(200);
     // Sharing it with another project is refused.
     expect((await call(maintainer, 'PUT', `/api/connections/${id}/access${q}`, { projectIds: [shop.id, lab.id] })).status).toBe(403);
+  });
+});
+
+// #1316: "Allow once" for a key file the agent gets only as a turn starts. The
+// agent was told "the grant is already active", request_credential said
+// "granted" again and again, and no turn ever got the file.
+describe('"Allow once" for a credential given at turn start (#1316)', () => {
+  it('tells the agent to end its turn, shows the pending approval, and covers exactly the next turn', async () => {
+    const vault = new VaultItems(store, broker, directory, org);
+    const key = await vault.save({ type: 'ssh-key', label: 'tavya.io SSH', envVar: 'TAVYA_PROD_SSH_KEY_FILE',
+      policy: { use: 'ask', reveal: 'never' }, secrets: { privateKey: 'PRIVATE' } });
+    const work = await task(shop.id);
+    // A turn's token carries the turn's stable id, as runAgentTurn mints it.
+    const turn = async (executionId: string) => {
+      const caps = await authorization.capabilities('user:developer', shop.id, org);
+      return (await tokens.mint({ taskId: work.id, profileId: 'do', role: 'do', participant: 'do', principal: 'user:developer', projectId: shop.id,
+        organizationId: org, ceiling: caps, grantorCaps: caps, executionId })).token;
+    };
+    // What the activity does as a turn starts.
+    const startTurn = async (executionId: string) => {
+      const keys = fs.mkdtempSync(path.join(directory, 'keys-'));
+      const file = (await new VaultItems(store, broker, directory, org, 'do').envFor(work.id, [], keys, undefined, { turn: executionId })).TAVYA_PROD_SSH_KEY_FILE;
+      return file && fs.readFileSync(file, 'utf8');
+    };
+    const ask = (token: string) => call(token, 'POST', '/api/vault/requests', { itemId: key.id, why: 'count production tasks' });
+    const listed = async (token: string) => (await call(token, 'GET', '/api/vault/available')).body.find((item: any) => item.id === key.id);
+
+    expect(await startTurn('turn-0')).toBeUndefined();
+    const first = await turn('turn-0');
+    const asked = await ask(first);
+    expect(asked.body).toMatchObject({ status: 'needs_approval' });
+    expect(await listed(first)).toBeUndefined();
+    const resumed = vi.spyOn(KarmaxApi.prototype, 'resumeAfterCredentialDecision');
+    const decided = await call(await person('owner'), 'POST', `/api/vault/requests/${asked.body.requestId}/resolve?organizationId=${org}`, { action: 'once' });
+    expect(decided.status).toBe(200);
+    // The message the agent gets says exactly how to use it.
+    const message = resumed.mock.calls.at(-1)?.[1] ?? '';
+    resumed.mockRestore();
+    expect(message).toContain(`Access to "tavya.io SSH" was approved (once). ${credentialUseText(key, 'use', 'once')}`);
+    expect(message).toContain('$TAVYA_PROD_SSH_KEY_FILE (the path of its key file)');
+    expect(message).toContain('end this turn now with pause(1)');
+    expect(message).not.toContain('already active');
+
+    // In the turn that asked: granted for the next turn, and listed so.
+    expect((await ask(first)).body).toMatchObject({ status: 'granted', available: 'next_turn', next: expect.stringContaining('pause(1)') });
+    expect(await listed(first)).toMatchObject({ once: { mode: 'use', available: 'next_turn', note: expect.stringContaining('pause(1)') } });
+
+    // The next turn has the file, and says so.
+    expect(await startTurn('turn-1')).toBe('PRIVATE\n');
+    const second = await turn('turn-1');
+    expect((await ask(second)).body).toMatchObject({ status: 'granted', available: 'this_turn' });
+    expect(await listed(second)).toMatchObject({ once: { available: 'this_turn' } });
+
+    // The turn after has nothing; asking again asks a person again.
+    expect(await startTurn('turn-2')).toBeUndefined();
+    const third = await turn('turn-2');
+    expect(await listed(third)).toBeUndefined();
+    expect((await ask(third)).body).toMatchObject({ status: 'needs_approval', reason: expect.stringContaining('allowed it once, and that use is spent') });
   });
 });
