@@ -47,7 +47,7 @@ export const DECISION_KINDS: Readonly<Record<DecisionKind, DecisionKindInfo>> = 
   // account's owner answers it (a project's or a Tools connection's: who keeps that connection).
   elicitation: { label: 'An app asks you', decidedBy: 'owner', dismiss: 'ignore', events: ['mcp.elicitation-requested'] },
   // Another person's task asks to browse through someone's computer (wiki
-  // features/browsing-relay): its owner, or the Avatār they chose, alone decides.
+  // features/browsing-relay): its owner, or the authorized agent they chose, alone decides.
   relay: { label: 'Browsing through your computer', decidedBy: 'owner', dismiss: 'ignore', events: ['relay.approval-requested'] },
   // (Any `…review-requested` event too: src/store/db.ts isReviewRequestEvent.)
   review: { label: 'Review', decidedBy: 'authority', events: ['view.updated:review', 'review.requested', 'software-dev.review-requested'] },

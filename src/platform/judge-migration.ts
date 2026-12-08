@@ -8,7 +8,7 @@ import { JUDGE_AVATAR_ROLES, JUDGE_KEY, judgeAvatarPrompt, storedJudge, type Jud
 import { PLAIN_RESPONDER, agentOnlyRoute, judgeScopeOf, type JudgeRecord } from './judge.js';
 
 /**
- * The store Avatār approves requests only (owner, 2026-12-02; wiki
+ * The store authorized agent approves requests only (owner, 2026-12-02; wiki
  * features/avatars § The judge). Until then its forks could also be a
  * project's Responder and Reviewer (its `answers` and `reviews` duties, and
  * every autonomous project's judge). This moves everything that forked it for
@@ -84,7 +84,7 @@ export function plainRoute(key: RouteKey, route: unknown, judges: ReadonlySet<st
 }
 
 /** Every task that is or was a judge: what a route may fork. */
-async function judgeTasks(store: Store): Promise<Map<string, TaskRecord>> {
+export async function judgeTasks(store: Store): Promise<Map<string, TaskRecord>> {
   const found = new Map<string, TaskRecord>();
   const add = async (id: unknown) => {
     if (typeof id !== 'string' || found.has(id)) return;
@@ -184,11 +184,11 @@ export async function retireJudgeRoutes(store: Store, log: (line: string) => voi
     await attempt(`record ${projectId}`, () => store.kvSet(JUDGE_KEY(projectId), JSON.stringify(rest)));
   }
 
-  for (const change of report.settings) log(`  • Avatār approves only: ${change.scopeKey} ${change.key} → ${change.restored ? 'its route before the Avatār' : change.key === 'responder' ? 'agent' : 'agent Review'}`);
-  for (const change of report.tasks) log(`  • Avatār approves only: task ${change.taskId} ${change.key} → agent`);
-  for (const judge of report.judges.filter((entry) => entry.dormant)) log(`  • Avatār approves only: ${judge.taskId} did not approve requests, so it does nothing now`);
+  for (const change of report.settings) log(`  • Authorized agent approves only: ${change.scopeKey} ${change.key} → ${change.restored ? 'its route before the authorized agent' : change.key === 'responder' ? 'agent' : 'agent Review'}`);
+  for (const change of report.tasks) log(`  • Authorized agent approves only: task ${change.taskId} ${change.key} → agent`);
+  for (const judge of report.judges.filter((entry) => entry.dormant)) log(`  • Authorized agent approves only: ${judge.taskId} did not approve requests, so it does nothing now`);
   if (report.failures.length) {
-    for (const failure of report.failures) log(`  • Avatār approves only: failed ${failure} (retried at the next boot)`);
+    for (const failure of report.failures) log(`  • Authorized agent approves only: failed ${failure} (retried at the next boot)`);
     return report;
   }
   await store.kvSet(JUDGE_MIGRATION_KEY, JSON.stringify(report));

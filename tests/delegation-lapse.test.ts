@@ -362,7 +362,7 @@ describe.each(storeBackends)('a task\'s human delegation ($name)', ({ open }) =>
     await store.removeOrganizationMembership(organizationId, 'bob');
     expect(await personGrantNow(authorization, stored, projectId)).toEqual([]);
     expect(await personGrantNow(authorization, { principal: 'user:bob', capabilities: granted }, projectId)).toEqual([]);
-    // An Avatār's grant is checked against the Avatār (avatars.ts), not here.
+    // An authorized agent's grant is checked against the authorized agent (avatars.ts), not here.
     expect(await personGrantNow(authorization, { ...stored, principal: 'avatar:x' }, projectId)).toEqual(granted);
   });
 });

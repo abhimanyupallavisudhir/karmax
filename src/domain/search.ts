@@ -16,6 +16,7 @@
 import { TaskRecord, TaskQuery, FilterClause, Tag, SortClause, PRIORITIES, AttentionAsk } from './types.js';
 import { normalizeTriggers, isRecurring, isSeries, nextCronFire, TaskTrigger } from './triggers.js';
 import { RESOLVE_AGENT_ENABLED } from '../config/features.js';
+import { AUTHORIZED_AGENT_FACET, AVATAR_FACET } from './authorized-agent.js';
 
 /** A task as seen by search: the stored record, whose `lastView`/`tags` are hydrated. */
 export type SearchTask = TaskRecord;
@@ -149,7 +150,7 @@ const STATUS_OPTIONS: FieldOption[] = [
   { value: 'failed', label: 'Failed' },
   { value: 'cancelled', label: 'Cancelled' },
 ];
-const STAGE_OPTIONS: FieldOption[] = ['setup', 'do', 'review', 'pr', 'merge', 'done', ...(RESOLVE_AGENT_ENABLED ? ['resolve'] : []), 'escalated', 'cancelled', 'failed', 'avatar'].map((s) => ({ value: s, label: s[0]!.toUpperCase() + s.slice(1) }));
+const STAGE_OPTIONS: FieldOption[] = ['setup', 'do', 'review', 'pr', 'merge', 'done', ...(RESOLVE_AGENT_ENABLED ? ['resolve'] : []), 'escalated', 'cancelled', 'failed', 'avatar'].map((s) => ({ value: s, label: s === 'avatar' ? 'Authorized agent' : s[0]!.toUpperCase() + s.slice(1) }));
 const PRIORITY_OPTIONS: FieldOption[] = PRIORITIES.map((p, i) => ({ value: String(i), label: p[0]!.toUpperCase() + p.slice(1) }));
 
 /**
@@ -158,7 +159,7 @@ const PRIORITY_OPTIONS: FieldOption[] = PRIORITIES.map((p, i) => ({ value: Strin
  */
 export const FACET_OPTIONS: FieldOption[] = [
   { value: 'draft', label: 'Draft' },
-  { value: 'avatar', label: 'Avatār (forks act with its authorization)' },
+  { value: AUTHORIZED_AGENT_FACET, label: 'Authorized agent (forks act with its authorization)' },
   { value: 'awaiting-approval', label: 'Waiting for approval' },
   { value: 'archived', label: 'Archived' },
   { value: 'active', label: 'Running' },
@@ -192,7 +193,8 @@ function facetsOf(t: SearchTask, ctx?: FieldContext): string[] {
   const st = status(t);
   if (awaitingApproval(t)) f.push('awaiting-approval');
   else if (t.params?.draft && !restingAvatar(t)) f.push('draft');
-  if (t.params?.avatar) f.push('avatar');
+  // `is:avatar` is the word's old form, kept working (src/domain/authorized-agent.ts).
+  if (t.params?.avatar) f.push(AUTHORIZED_AGENT_FACET, AVATAR_FACET);
   if (t.params?.archived) f.push('archived');
   f.push(st);
   if (!['done', 'failed', 'cancelled'].includes(st)) f.push('open');

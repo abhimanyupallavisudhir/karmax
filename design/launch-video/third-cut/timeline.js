@@ -456,7 +456,7 @@ scene(...next(3.6), (L) => {
   const h = headline(L, 'In your pocket, too.', null);
   const phones = ['mobile-home', 'mobile-task'].map((n) => { const p = el('div', 'phone', L); setSrc(el('img', '', p), `${A}${n}.png`); return p; });
   const chips = el('div', 'chips', L);
-  const items = ['Project wiki & skills', 'Teams & Avatārs', 'Live previews', 'Your own cloud accounts', 'Insights'];
+  const items = ['Project wiki & skills', 'Teams & authorized agents', 'Live previews', 'Your own cloud accounts', 'Insights'];
   const nodes = items.map((t) => el('span', 'chip', chips, t));
   return (lt) => {
     h(lt);

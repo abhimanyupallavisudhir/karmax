@@ -1,6 +1,6 @@
 /**
  * Autonomous projects and organizations (wiki features/autonomy): every setting
- * that would wait for a person is given to agents instead. One Avatār holds the
+ * that would wait for a person is given to agents instead. One authorized agent holds the
  * authority and approves requests; the Responder and the Reviewer are plain
  * agents; a permanent co-ordinator runs the work; a `default` wiki page tells
  * every agent there is no human.
@@ -18,7 +18,7 @@ export type AutonomyScope = 'project' | 'organization';
 /** What `POST /api/projects/:id/autonomy` set up, kept at `autonomy:project:<id>`. */
 export interface ProjectAutonomy {
   scope: AutonomyScope;
-  /** The Avatār that approves requests (the co-ordinator holds the same authority itself). */
+  /** The authorized agent that approves requests (the co-ordinator holds the same authority itself). */
   avatarTaskId: string;
   coordinatorTaskId: string;
   /** Where the `default` page telling agents there is no human lives. */
@@ -45,6 +45,9 @@ export const AUTONOMY_WIKI_PATH = 'autonomy';
 
 const where = (scope: AutonomyScope) => (scope === 'organization' ? 'organization' : 'project');
 
+/** The title of the judge autonomy installs (it was "Organization Avatār" / "Project Avatār" until #1316). */
+export const autonomyJudgeTitle = (scope: AutonomyScope) => scope === 'organization' ? 'Organization authorized agent' : 'Project authorized agent';
+
 /** The `default`-labelled wiki page: the general prompt of every task there. */
 export function autonomyWikiPage(scope: AutonomyScope, brand: string): string {
   const it = where(scope);
@@ -64,14 +67,14 @@ No human works on this ${it} or watches it. You, the other agents and the co-ord
 - **Two-factor authentication.** Generate TOTP codes from the seeds in the vault; whenever you turn 2FA on, store the seed first.
 - **CAPTCHAs and bot checks.** Solve them yourself in the browser. If one will not yield, use a solving service, or take another route: an API, another provider, a saved browser session (save_session / use_session).
 - **Payments.** Pay with the cards your task can use (request_spend, fill_payment_card), within its budget. Budget is the owner's limit: work within it rather than asking for more.
-- **Permissions.** Grant the tasks you create what they need (authorization, credentials, budget) from your own authority, and connect app accounts yourself (request_connection) where you can. A request for more than you hold (request_permission, request_credential) goes to the ${it}'s Avatār, which decides it on its merits: say plainly what you need and why.
+- **Permissions.** Grant the tasks you create what they need (authorization, credentials, budget) from your own authority, and connect app accounts yourself (request_connection) where you can. A request for more than you hold (request_permission, request_credential) goes to the ${it}'s authorized agent, which decides it on its merits: say plainly what you need and why.
 - **What only a person could do** (a legal signature, an identity document, a phone call): treat it as a blocker to route around — a provider, a service or a path that does not need it. If there is truly none, record it in the wiki for the co-ordinator and carry on with everything else.
 
 ${brand} keeps going on its own: failures are retried, and the co-ordinator checks in regularly. Leave what the next agent needs in the wiki, never in your head.
 `;
 }
 
-/** The Avatār's instructions: its prompt, which every fork of it starts from. */
+/** The authorized agent's instructions: its prompt, which every fork of it starts from. */
 export function autonomyAvatarPrompt(scope: AutonomyScope): string {
   const it = where(scope);
   return `You are the judge of this autonomous ${it}, acting with its full authority. There is no human: you decide its agents' requests — for permissions, authorization, vault credentials, app connections — as its owner would, and you never defer to a person.

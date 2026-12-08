@@ -2,7 +2,7 @@
 // Chromium input:
 // - the task form's Avatar row, at its bottom: ticking it reveals Callable by
 //   (the project by default), "Forks can be Avatars", and makes "Save as
-//   Avatār" the primary button and ⌘/Ctrl+Enter (Run task stays, plain;
+//   authorized agent" the primary button and ⌘/Ctrl+Enter (Run task stays, plain;
 //   Save draft, the same save, goes);
 // - saving says what an Avatar risks first, once "Don't show this again" is
 //   ticked never again, and auto-save never makes one;
@@ -40,9 +40,9 @@ const { fakeConsole, launch } = require('../tests/helpers/fake-console.cjs');
     // ── the list: a task saved as an Avatar rests as ✦ Avatar, with Fork ──
     const row = page.locator('.task-row[data-draft="av"]');
     await row.waitFor();
-    assert.match(await row.innerText(), /✦ Avatār/);
+    assert.match(await row.innerText(), /✦ Authorized agent/);
     assert.equal(await row.locator('[data-fork-avatar="av"]').count(), 1);
-    assert.equal(await row.locator('[data-queue]').count(), 0, 'an Avatār is forked, not run, from its row');
+    assert.equal(await row.locator('[data-queue]').count(), 0, 'an authorized agent is forked, not run, from its row');
     if (shots) await row.screenshot({ path: `${shots}/avatar-row.png` });
 
     // ── the form: the Avatar row at the bottom ──
@@ -58,9 +58,9 @@ const { fakeConsole, launch } = require('../tests/helpers/fake-console.cjs');
     assert.equal(await page.locator('.tf-avatar-options').isVisible(), true);
     assert.equal(await page.locator('.tf-avatar-callers').inputValue(), '@project');
     assert.equal(await page.locator('#tf-save-avatar').isVisible(), true);
-    // Saved, not run: Save as Avatār is the primary button with the keyboard hint; Run task stays, plain.
+    // Saved, not run: Save as authorized agent is the primary button with the keyboard hint; Run task stays, plain.
     const primaryOf = async (selector) => /\bprimary\b/.test(await page.locator(selector).getAttribute('class'));
-    assert.equal((await page.locator('#tf-save-avatar').innerText()).split('\n')[0].trim(), 'Save as Avatār');
+    assert.equal((await page.locator('#tf-save-avatar').innerText()).split('\n')[0].trim(), 'Save as authorized agent');
     assert.equal(await primaryOf('#tf-save-avatar'), true);
     assert.equal(await page.locator('#tf-save-avatar .kbd').isVisible(), true);
     assert.equal(await page.locator('#tf-queue').isVisible(), true, 'Run task stays available');
@@ -95,7 +95,7 @@ const { fakeConsole, launch } = require('../tests/helpers/fake-console.cjs');
     await page.keyboard.press('ControlOrMeta+Enter');
     const notice = page.locator('.avatar-notice');
     await notice.waitFor();
-    assert.match(await notice.innerText(), /Avatārs automatically grant their authorizations to their future forks\./);
+    assert.match(await notice.innerText(), /Authorized agents automatically grant their authorizations to their future forks\./);
     assert.match(await notice.innerText(), /prompt injection/);
     if (shots) await page.screenshot({ path: `${shots}/avatar-notice.png` });
     await notice.getByRole('button', { name: 'Cancel' }).click();
@@ -107,13 +107,13 @@ const { fakeConsole, launch } = require('../tests/helpers/fake-console.cjs');
     await page.keyboard.press('ControlOrMeta+Enter');
     await notice.waitFor();
     await notice.getByLabel('Don’t show this again').check();
-    await notice.getByRole('button', { name: 'Make it an Avatār' }).click();
+    await notice.getByRole('button', { name: 'Make it an authorized agent' }).click();
     await page.locator('#tf-page').waitFor({ state: 'detached' });
     const saved = avatarSaves().at(-1);
     assert.deepEqual(saved.params.avatar, { callableBy: ['@project'], forksMayBeAvatars: true, roles: ['responder', 'confirm'] });
     assert.notEqual(saved.draft, false, 'saved without running');
     assert.equal(await page.evaluate(() => localStorage.getItem('tavya.avatarNoticeDismissed')), '1');
-    await page.locator('.toast', { hasText: 'Saved as Avatār' }).waitFor();
+    await page.locator('.toast', { hasText: 'Saved as authorized agent' }).waitFor();
 
     // ── a second Avatar: no dialog any more ──
     await page.keyboard.press('Shift+N');

@@ -2,10 +2,10 @@
   "//": "Scenarios that still run and are reported, but do not decide canary/staging (wiki ops/canary § Quarantine). Each names why, the task fixing it, and since when; `when` (a regular expression on the failure) narrows it to that one failure, so every other way the scenario fails still blocks Promote. Take an entry out in the fix's own pull request; never add one to make a run green without a task that fixes it.",
   "scenarios": {
     "avatar-chain": {
-      "reason": "an Avatār decide call that finds E2B full fails in setup, so its request stays pending (#1229)",
+      "reason": "an authorized agent decide call that finds E2B full fails in setup, so its request stays pending (#1229)",
       "task": "https://tavya.io/personal/tavya/tasks/1229",
       "since": "2026-12-04",
-      "when": "an Avatār decide call found no computer and failed in setup"
+      "when": "an authorized agent decide call found no computer and failed in setup"
     }
   }
 }

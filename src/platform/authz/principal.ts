@@ -9,7 +9,7 @@
  *   owner-only decisions need it.
  * - `task-agent`: one of a task's agents acting for a person through the task's
  *   human delegation (`person` is that person; `delegationId` its link).
- * - `avatar`: a fork of an Avatār, acting with the Avatār's authority. A fork
+ * - `avatar`: a fork of an authorized agent, acting with the authorized agent's authority. A fork
  *   tavya itself started to decide for someone carries `calledFor` and
  *   `avatarRole: 'decide'`; only such a fork decides for that person's items.
  * - `no-person-task`: a task's agent with no person behind it (tavya started
@@ -36,7 +36,7 @@ export interface Principal {
   taskId?: string;
   participant?: string;
   avatarId?: string;
-  /** An Avatār fork tavya started for this person (`_authorization.calledFor`). */
+  /** An authorized agent fork tavya started for this person (`_authorization.calledFor`). */
   calledFor?: string;
   /** What that fork was called to do (`_avatarRole`): `decide`, `do`, … */
   avatarRole?: string;
