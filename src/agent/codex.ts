@@ -738,7 +738,7 @@ export class CodexAdapter implements AgentAdapter {
 
     const notificationTrace = await currentTiming();
     // A sub-agent's thread reports everything on this same connection — its items,
-    // and its own turn/started, turn/completed and error (Codex 0.171.0, recorded in
+    // and its own turn/started, turn/completed and error (Codex 0.174.0, recorded in
     // tests/fixtures/codex-subagent-events.json). Only the main thread's turn is the
     // turn this activity runs, steers and stops; a sub-agent finishing ends nothing.
     const bySubagent = (params: any) => !!threadId && !!params?.threadId && params.threadId !== threadId;

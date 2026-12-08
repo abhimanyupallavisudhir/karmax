@@ -53,7 +53,8 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     setTimeout(() => send({ id: msg.id, result: {} }), 100);
   }
   else if (msg.method === 'turn/start') {
-    // Codes from the pinned Codex protocol (0.171.0 has no usageLimitReached; audit R-10).
+    // Codes from the pinned Codex protocol (0.174.0 has no usageLimitReached; audit R-10).
+    if (process.env.STUB_MODE === 'rpc-spend-limit') { send({ id: msg.id, error: { code: -32000, message: 'Your API project has reached its spend limit.', data: { codexErrorInfo: 'projectSpendLimitExceeded' } } }); return; }
     if (process.env.STUB_MODE?.startsWith('rpc-limit')) { send({ id: msg.id, error: { code: -32000, message: 'try again in 20s', data: { codexErrorInfo: process.env.STUB_MODE === 'rpc-limit-rate' ? 'rateLimitExceeded' : 'usageLimitExceeded' } } }); return; }
     if (process.env.STUB_MODE?.startsWith('rpc-local-')) { send({ id: msg.id, error: { code: -32603, message: process.env.STUB_MODE === 'rpc-local-disk' ? 'Disk quota exceeded' : 'npm registry HTTP 401 unauthorized' } }); return; }
     send({ id: msg.id, result: { turn: { id: 'turn-1' } } });
@@ -97,13 +98,23 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
       } });
     }
     else if (mode === 'cyber-block' || mode === 'bio-block') {
-      // Codex's own wording for these blocks (0.171.0 binary): neither says "safety systems".
+      // Codex's own wording for these blocks (0.174.0 binary): neither says "safety systems".
       send({ method: 'error', params: {
         error: mode === 'cyber-block'
           ? { message: 'This request has been flagged for possible cybersecurity risk.', codexErrorInfo: 'cyberPolicy' }
           : { message: 'This content was flagged for possible biological risk.', codexErrorInfo: 'bioPolicy' },
         willRetry: false,
       } });
+    }
+    else if (mode === 'spend-limit') {
+      // Codex 0.172.0+ (#62329): a customer-set API spend limit, by scope; before it,
+      // "Quota exceeded. Check your plan and billing details." (usageLimitExceeded).
+      send({ method: 'error', params: {
+        error: { message: 'Your API key has reached its spend limit.', codexErrorInfo: 'apiKeySpendLimitExceeded' },
+        willRetry: false,
+      } });
+      send({ method: 'turn/completed', params: { turn: { id: 'turn-1', status: 'failed',
+        error: { message: 'Your API key has reached its spend limit.', codexErrorInfo: 'apiKeySpendLimitExceeded' } } } });
     }
     else if (mode === 'expired-model-token') {
       send({ method: 'error', params: {
@@ -220,7 +231,7 @@ describe('CodexAdapter app-server security policy', () => {
   });
 
   // A sub-agent's thread reports its turns on the main agent's connection
-  // (#1103): recorded from Codex 0.171.0 by scripts/record-codex-subagent-events.mjs.
+  // (#1103): recorded from Codex 0.174.0 by scripts/record-codex-subagent-events.mjs.
   const SUBAGENT_EVENTS = path.join(import.meta.dirname, 'fixtures', 'codex-subagent-events.json');
   const replay = (mode = 'replay', ctx: any = {}) => {
     process.env.STUB_REPLAY = SUBAGENT_EVENTS;
@@ -450,6 +461,13 @@ describe('CodexAdapter app-server security policy', () => {
   it.each(['rpc-limit', 'rpc-limit-rate'])('preserves an account failure received as a provider RPC rejection (%s)', async (mode) => {
     await expect(run(undefined, mode)).rejects.toMatchObject({ name: 'ProviderFailure',
       metadata: { kind: 'quota', permanence: 'transient' } });
+  });
+
+  // Codex 0.172.0 (#62329): an API key's, project's or organization's spend limit,
+  // which only a person raising it ends (like insufficient_quota), not a reset.
+  it.each(['spend-limit', 'rpc-spend-limit'])('classifies a Codex API spend limit as a hard quota (%s)', async (mode) => {
+    await expect(run(undefined, mode)).rejects.toMatchObject({ name: 'ProviderFailure',
+      metadata: { kind: 'quota', permanence: 'hard' } });
   });
 
   it('does not classify subprocess stderr as a provider limit', async () => {

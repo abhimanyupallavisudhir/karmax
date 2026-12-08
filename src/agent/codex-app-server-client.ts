@@ -2,6 +2,12 @@ import { ProviderStreamError } from './limits.js';
 import type { Writable, Readable } from 'node:stream';
 import { StringDecoder } from 'node:string_decoder';
 
+/** CodexErrorInfo codes on a rejected turn request that are the account's, not the request's. */
+const PROVIDER_ACCOUNT_CODES = [
+  'usageLimitExceeded', 'rateLimitExceeded', 'unauthorized',
+  'apiKeySpendLimitExceeded', 'projectSpendLimitExceeded', 'organizationSpendLimitExceeded',
+];
+
 /**
  * Minimal JSON-RPC client for the `codex app-server` protocol (SPEC §7.1). The
  * app-server speaks newline-delimited JSON over stdio — one JSON object per line:
@@ -102,10 +108,11 @@ export class CodexAppServerClient {
       this.pending.delete(msg.id);
       if (msg.error) {
         const providerCode = msg.error.data?.codexErrorInfo;
-        // Values of the pinned Codex protocol's CodexErrorInfo (0.171.0): account
-        // limits and a rejected login. `usageLimitReached` never existed (audit R-10).
+        // Values of the pinned Codex protocol's CodexErrorInfo (0.174.0): account
+        // limits, API spend limits (0.172.0) and a rejected login.
+        // `usageLimitReached` never existed (audit R-10).
         const providerFailure = ['turn/start', 'turn/steer'].includes(p.method)
-          && ['usageLimitExceeded', 'rateLimitExceeded', 'unauthorized'].includes(providerCode);
+          && PROVIDER_ACCOUNT_CODES.includes(providerCode);
         p.reject(providerFailure
           ? new ProviderStreamError(`${errorText(msg.error)} (${providerCode})`)
           : new Error(errorText(msg.error)));

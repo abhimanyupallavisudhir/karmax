@@ -103,6 +103,18 @@ describe('classifyLimitError', () => {
     expect(c.hard).toBe(true);
   });
 
+  // Codex 0.172.0 (#62329) names a customer-set API spend limit by scope, in its
+  // CodexErrorInfo and its message; OpenAI's raw codes are the snake_case ones.
+  it.each([
+    '{"error":{"message":"Your API key has reached its spend limit.","codexErrorInfo":"apiKeySpendLimitExceeded"},"willRetry":false}',
+    '{"message":"Your API project has reached its spend limit.","codexErrorInfo":"projectSpendLimitExceeded"}',
+    'Your API organization has reached its spend limit. (organizationSpendLimitExceeded)',
+    'OpenAI Responses API 429: {"error":{"type":"insufficient_quota","code":"organization_spend_limit_exceeded"}}',
+  ])('flags a Codex/OpenAI API spend limit as a HARD quota: %s', (message) => {
+    expect(classifyLimitError(message, { providerOrigin: true })).toMatchObject({ limited: true, hard: true, kind: 'quota' });
+    expect(classifyLimitError(message)).toMatchObject({ limited: true, hard: true, kind: 'quota' });
+  });
+
   it('flags Claude Code usage-credit exhaustion as a HARD limit (task #151)', () => {
     const c = classifyLimitError(
       "Claude Code returned an error result: You're out of usage credits. Run /usage-credits to keep using Fable 5 or /model to switch models.",
