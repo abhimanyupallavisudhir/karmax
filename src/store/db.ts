@@ -559,8 +559,8 @@ export class Store {
    * - Anything else is a copy Task defaults never showed (sub-tasks and some
    *   landing steps read it): dropped, so the project inherits.
    * Each project it changes is audited (`project.settings-moved`, old and new
-   * value per field) and one summary line is printed. Re-running finds nothing
-   * to move. */
+   * value per field) and, when it moved any, one summary line is printed.
+   * Re-running finds nothing to move. */
   private async migrateSettingsOwnedConfig(force = false): Promise<void> {
     const summary = await this.db.transaction(async () => {
     (await this.db.lock('store-migration'));
@@ -610,7 +610,8 @@ export class Store {
     (await this.kvSet(marker, '1'));
     return { projects, changedForTasks, counts };
     });
-    if (!summary) return;
+    // Said once, when it moved something; a database with nothing to move is quiet.
+    if (!summary?.projects) return;
     const detail = Object.entries(summary.counts).map(([key, outcomes]) => `${key} ${Object.entries(outcomes).map(([outcome, n]) => `${n} ${outcome}`).join(', ')}`).join('; ');
     console.log(`[karmax] Task defaults are the one home of several branches, remote policy and landing authority: ${summary.projects} project config${summary.projects === 1 ? '' : 's'} moved${detail ? ` (${detail})` : ''}; ${summary.changedForTasks} value${summary.changedForTasks === 1 ? '' : 's'} sub-tasks get changed (audit: project.settings-moved).`);
   }
@@ -2043,7 +2044,7 @@ export class Store {
     (await this.db
       .prepare('INSERT INTO projects (id, organizationId, name, createdAt, config, ord, folder, coordinator) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
       .run(p.id, organizationId, p.name, p.createdAt, JSON.stringify(p.config), ord, p.folder ?? null, options.coordinator ? 1 : 0));
-    (await this.writeSettingsOwnedConfig(p.id, owned));
+    (await this.writeSettingsOwnedConfig(p.id, owned, config));
     // every project gets a default task list
     (await this.createList(p.id, 'Tasks'));
     if (options.creator && (await this.organizationMembership(organizationId, options.creator)))
@@ -2500,7 +2501,7 @@ export class Store {
     validateProjectExecutionConfig(merged);
     if (process.env.KARMAX_DEPLOYMENT === 'hosted' && runsOnHost(merged.worldProvider ?? 'e2b'))
       throw new Error('hosted projects require a remote world provider');
-    (await this.writeSettingsOwnedConfig(id, owned));
+    (await this.writeSettingsOwnedConfig(id, owned, merged));
     (await this.db.prepare('UPDATE projects SET config = ? WHERE id = ?').run(JSON.stringify(merged), id));
     // An unpinned resource or secret location is relative to the working folder,
     // which moves when the project gains a second repository or keeps only one:
@@ -8634,14 +8635,17 @@ export class Store {
    * into the project's shared row: a value sets the project's own, null removes it.
    * A project's first row starts from what its config showed in Task defaults
    * (legacyTaskDefaults), so the write changes only the fields it names. */
-  private async writeSettingsOwnedConfig(projectId: string, owned: Partial<Record<SettingsOwnedProjectConfig, unknown>>): Promise<void> {
+  private async writeSettingsOwnedConfig(projectId: string, owned: Partial<Record<SettingsOwnedProjectConfig, unknown>>,
+    config?: ProjectConfig): Promise<void> {
     const entries = Object.entries(owned) as Array<[SettingsOwnedProjectConfig, unknown]>;
     if (!entries.length) return;
     const values = entries.map(([key, value]) => [key, settingsOwnedConfigValue(key, value)] as const);
     return this.db.transaction(async () => {
       const common = (await this.getSettings(projectId, COMMON_SETTINGS_WORKFLOW));
-      const project = common || (await this.getSettings(projectId, 'software-dev')) ? undefined : (await this.getProject(projectId));
-      const row = { ...(common ?? (project ? legacyTaskDefaults(project.config as Record<string, unknown>) : {})) };
+      // Seeded from the config as this write leaves it, so a base set together with them is kept.
+      const seed = common || (await this.getSettings(projectId, 'software-dev')) ? undefined
+        : config ?? (await this.getProject(projectId))?.config;
+      const row = { ...(common ?? (seed ? legacyTaskDefaults(seed as Record<string, unknown>) : {})) };
       for (const [key, value] of values) {
         if (value === undefined) delete row[key];
         else row[key] = value;

@@ -559,6 +559,8 @@ describe.each(storeBackends)('Store ($name)', ({ name, open }) => {
     (await (store as any).migrateSettingsOwnedConfig());
     (await (store as any).migrateSettingsOwnedConfig(true));
     expect((await audits()).length).toBe(5);
+    // Nothing left to move: nothing said (a CLI's output stays its own).
+    expect(log.mock.calls.filter((call) => String(call[0]).includes('Task defaults are the one home'))).toHaveLength(1);
     expect((await configOf(rowless.id))).toEqual({ defaultBase: 'develop', defaultTarget: 'main', copyGlobs: ['*.env'] });
     expect((await store.getSettings(rowless.id, '__common__'))).toEqual({ base: 'develop', target: 'main', copyGlobs: ['*.env'], remote: 'push' });
     log.mockRestore();
@@ -583,6 +585,10 @@ describe.each(storeBackends)('Store ($name)', ({ name, open }) => {
     (await store.setSettings('organization:org_personal', '__common__', { landingAuthority: 'external' }));
     expect((await store.effectiveProjectConfig(project.id)).landingAuthority).toBe('external');
     expect((await store.projectView(project)).config).not.toHaveProperty('landingAuthority');
+    // A base written together with them is in the project's first row too.
+    const together = (await store.createProject('Together'));
+    (await store.updateProjectConfig(together.id, { defaultBase: 'release', remote: 'push' }));
+    expect((await store.getSettings(together.id, '__common__'))).toEqual({ base: 'release', remote: 'push' });
     // The deprecated openGithubPr flag is read as remote: pr, and never stored.
     const flagged = (await store.createProject('Flagged', { openGithubPr: true } as any));
     expect(flagged.config).toEqual({});
