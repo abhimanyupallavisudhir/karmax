@@ -535,8 +535,8 @@ const EXPLICIT_ASKS = 'software-dev-explicit-asks-v1';
 /**
  * EXPLICIT_ASKS at the decision itself, for runs that began before it: those
  * read it once, at their start, and so parked every report turn in Do as Needs
- * input for as long as they lived (thesis #12, begun hours before #1119
- * deployed, a week later). Their next turn's end records this marker and takes
+ * input for as long as they lived (thesis #12, begun the day before #1119
+ * deployed, a week later; 127 of 168 running runs on 2026-12-08). Their next turn's end records this marker and takes
  * the explicit-asks rule from then on; what they decided before stays replayed.
  */
 const EXPLICIT_ASKS_LIVE = 'software-dev-explicit-asks-live-v1';
