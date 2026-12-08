@@ -1267,16 +1267,27 @@ function installInfoDotTips() {
 
 // "Run on <provider> at $X/h": raise a waiting task's price ceiling to what
 // the computer with room costs, and try again now. Delegated: the wait notice re-renders.
+function computerPriceToast(saved, price) {
+  if (saved?.retried) return `Up to ${price}: trying now`;
+  if (saved?.retryAvailable) return `Up to ${price} saved. Press Retry to run it`;
+  return `Up to ${price} saved`;
+}
 function installComputerPriceFix() {
   document.addEventListener('click', async (ev) => {
     const button = ev.target.closest('[data-computer-price]');
     if (!button) return;
     ev.preventDefault();
     button.disabled = true;
+    const price = hourlyPrice(Number(button.dataset.computerPrice));
     try {
-      await api(`/api/tasks/${encodeURIComponent(button.dataset.task)}/computer-price`, { method: 'POST',
+      const saved = await api(`/api/tasks/${encodeURIComponent(button.dataset.task)}/computer-price`, { method: 'POST',
         body: JSON.stringify({ maxPriceMicrosPerHour: Number(button.dataset.computerPrice) }) });
-      toast(`Up to ${hourlyPrice(Number(button.dataset.computerPrice))}: trying now`);
+      // Say what happened: trying now, or saved and Retry is the next step (pramana #230).
+      toast(computerPriceToast(saved, price));
+      if (saved?.retried) {
+        setTimeout(refreshTask, 250);
+        setTimeout(refreshTasks, 400);
+      }
     } catch (error) { toast(plainError(error.message), true); button.disabled = false; }
   });
 }
@@ -2013,9 +2024,19 @@ function computerProviderOptions(current, inFlight = false) {
   return [...new Set([...any, ...connected, ...local, ...none, ...(current ? [current] : [])])];
 }
 const gbOf = (mb) => (mb == null ? '' : String(Math.round((mb / 1024) * 100) / 100));
-// The task's price ceiling (wiki features/compute-routing § Quote), a task's own setting.
-const MAX_PRICE_TIP = 'The most an hour of its computer may take from your credits. Blank: the price shown below when you run it. It never runs on a dearer computer; it waits instead.';
-const MAX_PRICE_TIP_RUNNING = 'The most an hour of its computer may take from your credits. It never runs on a dearer computer; it waits instead. Blank: no limit.';
+// A task's max price (wiki features/compute-routing § Max price): only what
+// someone set, on the task or as a Task default; never the price shown.
+const MAX_PRICE_TIP = 'The most an hour of its computer may take from your credits. It never runs on a dearer computer: it waits, or stops to ask you. Blank: no limit.';
+// Where a Computer's max price comes from, for its tooltip: who set the
+// task's own (`_maxPriceBy`), else a Task default; nothing without one.
+function maxPriceOrigin(own, inherited, setter) {
+  if (own?.maxPriceMicrosPerHour != null) return setter?.label ? `Set by ${setter.label}` : 'Set on this task';
+  return inherited?.maxPriceMicrosPerHour != null ? 'From Task defaults' : '';
+}
+// "· Max $0.332/h" beside More, so a set max price is seen without opening it.
+function maxPriceChip(price, origin) {
+  return price != null ? `<span class="cf-price-chip"${origin ? ` title="${esc(origin)}"` : ''}>· Max ${esc(hourlyPrice(price))}</span>` : '';
+}
 function computerBlockHtml(name, value, inherited, opts = {}) {
   const inh = inherited || {};
   const v = { ...inh, ...value };
@@ -2029,6 +2050,8 @@ function computerBlockHtml(name, value, inherited, opts = {}) {
   const features = computerFeaturesFor(provider);
   const sizeAttrs = (key) => `max="${esc(size[key].max)}" placeholder="${esc(size[key].placeholder)}"`;
   const tip = (key) => (size[key].title ? ` title="${esc(size[key].title)}"` : '');
+  // Only a task's own Computer says where its price came from (not Task defaults or templates).
+  const priceOrigin = opts.task ? maxPriceOrigin(value, inh, opts.priceBy) : '';
   const body = `<div class="computer-controls">
       <span class="computer-pick"><select class="cf-provider" aria-label="Provider">${computerProviderOptions(provider, opts.inFlight).map((p) => `<option value="${esc(p)}" ${p === provider ? 'selected' : ''}>${esc(COMPUTER_PROVIDER_LABELS[p] || p)}</option>`).join('')}</select>
       <span class="cf-reach"${provider === 'any' ? '' : ' hidden'}>${policyTip(`Any: ${computerReachText()}. ${ANY_TIP}`)}</span>
@@ -2037,15 +2060,15 @@ function computerBlockHtml(name, value, inherited, opts = {}) {
       <label class="computer-size"${tip('memory')}${provider === NO_COMPUTER ? ' hidden' : ''}><input class="cf-memory" type="number" min="0.5" ${sizeAttrs('memory')} step="0.5" inputmode="decimal" value="${esc(gbOf(v.memoryMb))}" aria-label="Memory in GB"><span>GB RAM</span></label>
       <label class="computer-size"${tip('disk')}${provider === NO_COMPUTER ? ' hidden' : ''}><input class="cf-disk" type="number" min="1" ${sizeAttrs('disk')} step="1" inputmode="numeric" value="${esc(v.diskGb ?? '')}" aria-label="Disk in GB"><span>GB disk</span></label>
     </div>
-    <details class="computer-more"${opts.open ? ' open' : ''}${provider === NO_COMPUTER ? ' hidden' : ''}><summary>More</summary><div class="computer-more-grid">
+    <details class="computer-more"${opts.open ? ' open' : ''}${provider === NO_COMPUTER ? ' hidden' : ''}><summary>More ${maxPriceChip(v.maxPriceMicrosPerHour, priceOrigin)}</summary><div class="computer-more-grid">
       <label class="form-row"${features.desktop ? '' : ' hidden'}><span>Experience ${policyTip('Desktop adds a screen you can watch and take over.')}</span><select class="cf-flavor" ${fixed}>
         <option value="headless" ${v.flavor !== 'desktop' ? 'selected' : ''}>Headless</option><option value="desktop" ${v.flavor === 'desktop' ? 'selected' : ''}>Desktop</option></select></label>
       <label class="form-row"${provider === 'any' ? '' : ' hidden'}><span>Region ${policyTip('Where Any may put the computer, for data that must stay there.')}</span><select class="cf-region">
         <option value="" ${v.region ? '' : 'selected'}>Anywhere</option>${Object.entries(COMPUTER_REGION_LABELS).map(([key, label]) => `<option value="${key}" ${v.region === key ? 'selected' : ''}>${label}</option>`).join('')}</select></label>
       <label class="form-row"><span>Hibernate after (days) ${policyTip('How long a paused task keeps its computer before packing it away. Waking it afterwards takes a little longer.')}</span>
         <input class="cf-hibernate" type="number" min="0" max="365" step="1" value="${esc(v.hibernateAfterDays ?? '')}" placeholder="7"></label>
-      <label class="form-row"${opts.price ? '' : ' hidden'}><span>Max price ($/h) ${policyTip(opts.inFlight ? MAX_PRICE_TIP_RUNNING : MAX_PRICE_TIP)}</span>
-        <input class="cf-max-price" type="number" min="0" step="0.001" inputmode="decimal" value="${esc(v.maxPriceMicrosPerHour != null ? v.maxPriceMicrosPerHour / 1e6 : '')}"${v.maxPriceMicrosPerHour != null ? ' data-had-price="1"' : ''} placeholder="${opts.inFlight ? 'None' : 'As shown'}" aria-label="Max price in dollars an hour"></label>
+      <label class="form-row"><span>Max price ($/h) ${policyTip(priceOrigin ? `${priceOrigin}. ${MAX_PRICE_TIP}` : MAX_PRICE_TIP)}</span>
+        <input class="cf-max-price" type="number" min="0" step="0.001" inputmode="decimal" value="${esc(v.maxPriceMicrosPerHour != null ? v.maxPriceMicrosPerHour / 1e6 : '')}"${v.maxPriceMicrosPerHour != null ? ' data-had-price="1"' : ''} placeholder="No limit" aria-label="Max price in dollars an hour"></label>
       <label class="form-row"><span>Browse through your computer ${policyTip(BROWSE_VIA_TIP)}</span><select class="cf-browse">
         ${Object.entries(BROWSE_VIA).map(([key, label]) => `<option value="${key}" ${(v.browseVia || 'blocked') === key ? 'selected' : ''}>${label}</option>`).join('')}</select></label>
       <label class="form-row"${computerNetworks(features).length > 1 ? '' : ' hidden'}><span>Outbound network ${policyTip(NETWORK_TIP)}</span><select class="cf-network" ${fixed}>
@@ -2170,7 +2193,7 @@ function computerOverride(box, attr = 'data-inherit') {
 // started now, the machine it gets and what an hour takes from the credit.
 // Nothing is reserved: Run sends what the line showed, and a start that would
 // now cost more comes back (409) with the new line, highlighted, so a person
-// has always seen what they start; what they saw is the task's price ceiling.
+// has always seen what they start. The line is an estimate, never the task's max price.
 const QUOTE_REFRESH_MS = 30_000;
 const hourlyPrice = (micros) => `$${(Math.max(0, micros) / 1e6).toFixed(3).replace(/0$/, '')}/h`;
 const quoteName = (option) => COMPUTER_PROVIDER_LABELS[option.provider] || option.provider;
@@ -2202,7 +2225,7 @@ function computerQuoteView(route) {
     auto ? `Auto: ${auto}.` : '',
     `Chosen: ${route.reason}.`,
     own ? `On your ${quoteName(route)} account${route.listMicrosPerHour ? `, about ${hourlyPrice(route.listMicrosPerHour)} on its bill` : ''}; nothing from credits.`
-      : route.priceMicrosPerHour ? `At most ${hourlyPrice(route.priceMicrosPerHour)} of credits: it never runs on a dearer computer, and waits instead.` : '',
+      : route.priceMicrosPerHour ? `An estimate as things stand, not a limit: set a max price under More to cap it.` : '',
     route.next?.length ? `Next: ${others(route.next, true)}.` : '',
     cantUse,
   ].filter(Boolean).join(' ');
@@ -2312,6 +2335,16 @@ function syncComputerBlock(box) {
   }
   const allowlist = box.querySelector('.cf-allowlist');
   if (allowlist) allowlist.hidden = !features.allowlist || box.querySelector('.cf-network')?.value !== 'restricted';
+  // The chip beside More follows the field; the price typed here is the editor's own.
+  const price = box.querySelector('.cf-max-price');
+  const summary = box.querySelector('.computer-more > summary');
+  if (price && summary) {
+    const dollars = price.value.trim() === '' ? undefined : Number(price.value);
+    const chip = summary.querySelector('.cf-price-chip');
+    const title = chip && Number(chip.textContent.match(/\$([\d.]+)/)?.[1]) === dollars ? chip.title : '';
+    chip?.remove();
+    if (dollars != null && Number.isFinite(dollars)) summary.insertAdjacentHTML('beforeend', maxPriceChip(Math.round(dollars * 1e6), title));
+  }
 }
 // One delegated listener keeps every Computer block's dependent controls in step.
 document.addEventListener('change', (event) => {
@@ -2322,7 +2355,8 @@ document.addEventListener('change', (event) => {
 function computerSummary(value) {
   const v = value || {};
   return [COMPUTER_PROVIDER_LABELS[v.provider] || v.provider, v.cpu != null ? `${v.cpu} CPU` : '', v.memoryMb != null ? `${gbOf(v.memoryMb)} GB` : '',
-    v.diskGb != null ? `${v.diskGb} GB disk` : '', v.flavor === 'desktop' ? 'desktop' : '', v.region ? COMPUTER_REGION_LABELS[v.region] : '']
+    v.diskGb != null ? `${v.diskGb} GB disk` : '', v.flavor === 'desktop' ? 'desktop' : '', v.region ? COMPUTER_REGION_LABELS[v.region] : '',
+    v.maxPriceMicrosPerHour != null ? `max ${hourlyPrice(v.maxPriceMicrosPerHour)}` : '']
     .filter(Boolean).join(' · ') || '(default)';
 }
 
@@ -11563,7 +11597,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
   const agentSectionHtml = (f) => f === mainAgentField
     ? renderField(f, values[f.name], inherited[f.name], false, undefined, { authority: { html: mainAuthorityHtml, summary: authorizationSummary(selectedAuthorization, authorizationProjects) } })
     : f.type === 'computer' && !templateEdit
-      ? `${renderField(f, values[f.name], inherited[f.name], false, undefined, { price: true })}${computerQuoteHtml()}`
+      ? `${renderField(f, values[f.name], inherited[f.name], false, undefined, { task: true, priceBy: draft?.params?._maxPriceBy })}${computerQuoteHtml()}`
       : renderField(f, values[f.name], inherited[f.name]);
   root.innerHTML = `
     <div class="task-form-page" id="tf-page" tabindex="-1" data-title="${esc(taskFormTabTitle(draft, formTitle))}">
@@ -16327,8 +16361,9 @@ function conversationPane(v, t) {
   const agentName = esc(t.label || t.role);
   const followUp = (v.actions || []).find((a) => a.name === 'followUp');
   // After Confirm the approved PR lands as it is: a message to the agent
-  // carries the work on in a new task (wiki features/continue-after-confirm).
-  const continues = followUp?.label === 'Continue';
+  // carries the work on in a new task (wiki features/continue-after-confirm):
+  // the main agent's while it lands, any agent's once it is done.
+  const continues = followUp?.label === 'Continue' && (v.stage === 'done' || !t.shared || defaultRecipientFor(v) === 'agent:do');
   const canFollowUp = followUp && (!followUp.roles?.length || followUp.roles.includes(t.role));
   const requestedInput = canFollowUp ? conversationInputRequest(v, entries) : '';
   if (requestedInput && !entries.some((entry) => entry.type === 'input-request' && entry.request.text === requestedInput)) {
@@ -20740,7 +20775,7 @@ function paramsSection(v) {
     // The Computer, like an agent, is one block. In flight only its size and
     // hibernation change; the provider, experience and network stay.
     if (f.type === 'computer') {
-      const block = computerBlockHtml(f.name, own || undefined, inherited, { inFlight: true, frozen: !isEditable, price: true });
+      const block = computerBlockHtml(f.name, own || undefined, inherited, { inFlight: true, frozen: !isEditable, task: true, priceBy: rec?.params?._maxPriceBy });
       const label = (isEditable ? fieldLabel(f) : frozenLabel(f)).replace('</label>', `</label>${computerPendingChip(v.computerChange)}`);
       return `<div class="${isEditable ? 'pf-edit-row' : 'pf-frozen'}" data-row="${esc(f.name)}"><div class="form-row">${label}${block}</div></div>`;
     }

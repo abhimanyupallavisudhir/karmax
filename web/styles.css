@@ -5111,6 +5111,7 @@ html[data-theme="light"] :is(.artifact-reader, .files-file) { color-scheme: ligh
 .computer-more > summary::-webkit-details-marker { display: none; }
 .computer-more > summary::before { content: '▸'; color: var(--ink-3); font-size: var(--fs-10); width: 8px; transition: transform .12s; }
 .computer-more[open] > summary::before { transform: rotate(90deg); }
+.computer-more > summary .cf-price-chip { margin-left: -4px; font-weight: 500; color: var(--ink-3); font-variant-numeric: tabular-nums; cursor: help; }
 .computer-more-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px 10px; padding: 8px 0 2px 18px; }
 .computer-more-grid > .form-row { margin: 0; gap: 4px; }
 .computer-more-grid > .form-row > span { display: flex; align-items: center; gap: 5px; color: var(--ink-2); font-size: var(--fs-12); }
