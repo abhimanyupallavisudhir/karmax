@@ -70,7 +70,8 @@ async function serve(request: Request, bucket: ArtifactBucket, claims: ArtifactE
     // The bytes behind a URL never change: the browser keeps them while it lasts.
     'cache-control': `private, max-age=${Math.max(0, Math.floor((claims.expiresAt - Date.now()) / 1000))}, immutable`,
     'accept-ranges': 'bytes', etag,
-    'access-control-expose-headers': 'content-length, content-range, content-disposition' };
+    // The PDF viewer (pdf.js) reads a large file in ranges only once it can see they are offered.
+    'access-control-expose-headers': 'accept-ranges, content-length, content-range, content-disposition' };
   if (range === null) return text(416, 'range not satisfiable', { ...headers, 'content-range': `bytes */${size}` });
   if (request.method === 'HEAD') {
     const object = await bucket.head(claims.key);
