@@ -417,6 +417,61 @@ describe.each(storeBackends)('Store ($name)', ({ name, open }) => {
     expect((await store.getSettings(project.id, 'payments'))).toEqual({ budget: 5 });
   });
 
+  // Several branches (multiPr) once had a second home in the project's config,
+  // which only sub-tasks read (task #1318). The migration drops every copy and
+  // leaves the shared rows as they were: they are what Task defaults showed and
+  // what every top-level task ran with, so they win where the two disagreed.
+  it('moves several branches out of stored project configs, the settings row winning', async () => {
+    const write = (id: string, config: Record<string, unknown>) =>
+      (store as any).db.prepare('UPDATE projects SET config=? WHERE id=?').run(JSON.stringify(config), id);
+    const agrees = (await store.createProject('Agrees'));
+    const disagrees = (await store.createProject('Disagrees'));
+    const inherits = (await store.createProject('Inherits'));
+    const untouched = (await store.createProject('Untouched', { copyGlobs: ['*.env'] }));
+    (await store.setSettings(agrees.id, '__common__', { multiPr: true, otherAttempts: 'cancel' }));
+    (await store.setSettings(disagrees.id, '__common__', { multiPr: true }));
+    (await write(agrees.id, { multiPr: true, copyGlobs: ['a'] }));
+    (await write(disagrees.id, { multiPr: false }));
+    (await write(inherits.id, { multiPr: false, defaultBase: 'main' }));
+    (await store.kvDelete('migration:settings-owned-project-config')); // a database from before it
+    const configOf = async (id: string) => JSON.parse(((await (store as any).db.prepare('SELECT config FROM projects WHERE id=?').get(id)) as any).config);
+
+    (await (store as any).migrateSettingsOwnedConfig());
+    expect((await configOf(agrees.id))).toEqual({ copyGlobs: ['a'] });
+    expect((await configOf(disagrees.id))).toEqual({});
+    expect((await configOf(inherits.id))).toEqual({ defaultBase: 'main' });
+    expect((await configOf(untouched.id))).toEqual({ copyGlobs: ['*.env'] });
+    expect((await store.getSettings(agrees.id, '__common__'))).toEqual({ multiPr: true, otherAttempts: 'cancel' });
+    expect((await store.getSettings(disagrees.id, '__common__'))).toEqual({ multiPr: true });
+    expect((await store.getSettings(inherits.id, '__common__'))).toBeUndefined();
+    expect((await store.kvGet('migration:settings-owned-project-config'))).toBe('1');
+
+    // Done once: a copy written behind the store's back afterwards stays until forced.
+    (await write(inherits.id, { multiPr: false }));
+    (await (store as any).migrateSettingsOwnedConfig());
+    expect((await configOf(inherits.id))).toEqual({ multiPr: false });
+    (await (store as any).migrateSettingsOwnedConfig(true));
+    expect((await configOf(inherits.id))).toEqual({});
+  });
+
+  it('keeps several branches in the shared row whichever way a project config is written', async () => {
+    const project = (await store.createProject('Config writes', { multiPr: false }));
+    expect((await store.getSettings(project.id, '__common__'))).toEqual({ multiPr: false });
+    expect(project.config).not.toHaveProperty('multiPr');
+    expect((await store.projectView(project)).config.multiPr).toBe(false);
+    (await store.setSettings(project.id, '__common__', { multiPr: false, otherAttempts: 'ask' }));
+    const updated = (await store.updateProjectConfig(project.id, { multiPr: true, copyGlobs: ['x'] }));
+    expect(updated.config).toEqual({ copyGlobs: ['x'] });
+    expect((await store.getSettings(project.id, '__common__'))).toEqual({ multiPr: true, otherAttempts: 'ask' });
+    (await store.updateProjectConfig(project.id, { multiPr: null } as any));
+    expect((await store.getSettings(project.id, '__common__'))).toEqual({ otherAttempts: 'ask' });
+    const views = (await store.projectViews([project, (await store.createProject('Other'))]));
+    expect(views.map((view) => view.config.multiPr)).toEqual([undefined, undefined]);
+    (await expect(store.updateProjectConfig(project.id, { multiPr: 'on' } as any))).rejects.toThrow(/multiPr must be true or false/);
+    (await expect(store.createProject('Bad', { multiPr: 1 } as any))).rejects.toThrow(/multiPr must be true or false/);
+    expect((await store.listProjects()).some((p) => p.name === 'Bad')).toBe(false);
+  });
+
   it.skipIf(name !== 'SQLite')('moves shared fields out of old workflow rows, keeping what software-dev showed', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-shared-settings-mig-'));
     const dbPath = path.join(dir, 'karmax.db');
