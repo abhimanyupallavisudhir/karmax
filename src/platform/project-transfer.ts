@@ -247,7 +247,7 @@ export class ProjectTransfers {
         profileId: 'developer', level: 'developer', scope: 'projects', projectIds: [id], organizationId: destination,
         capabilities: [], principal: 'system:project-transfer', profileAttenuated: true, attenuationAccepted: false,
       } }));
-      for (const key of [`vault:grant:${taskId}`, `vault:pass:${taskId}`, `vault:task-policy:${taskId}`, `credpolicy:task:${taskId}`, `permission:grant:${taskId}`]) (await s.kvDelete(key));
+      for (const key of [`vault:grant:${taskId}`, `vault:pass:${taskId}`, `vault:delivered:${taskId}`, `vault:task-policy:${taskId}`, `credpolicy:task:${taskId}`, `permission:grant:${taskId}`]) (await s.kvDelete(key));
       for (const share of (await s.kvEntries(`conversation-share-index:${taskId}:`)).filter(e => e.key.startsWith(`conversation-share-index:${taskId}:`))) {
         (await s.kvDelete(`conversation-share:${share.value}`)); (await s.kvDelete(share.key));
       }

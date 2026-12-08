@@ -2,6 +2,7 @@ import type { World } from '../world/types.js';
 import { participantAuthorization } from '../platform/agent-authority.js';
 import { delegatingAncestors } from '../platform/delegation.js';
 import type { TaskRecord } from '../domain/types.js';
+import { MAIN_AGENT } from '../domain/participants.js';
 import { decayVaultUsage, type VaultUsage, type VaultSelectionUsage } from '../util/vault-usage.js';
 import crypto from 'node:crypto';
 import os from 'node:os';
@@ -200,6 +201,9 @@ export interface CredentialAccessRequest {
   via?: Via;
   /** A person's item: its owner, who alone (or their Avatār) decides it. */
   ownerUserId?: string;
+  /** The task's agent that asked (`do`, `responder`, `agent-3`…), when one did:
+   *  a "once" that covers a turn covers that agent's next turn. Absent: any. */
+  participant?: string;
   /** Why this task is asked again although a person decided an earlier
    * request of it for this item ("… allowed it once, and that use is spent").
    * Said to the person and to the agent, so neither is left guessing. */
@@ -313,6 +317,65 @@ function parseIndex<T>(raw: string, what: string): T {
 const kvGrant = (taskId: string) => `vault:grant:${taskId}`;
 const kvPasses = (taskId: string) => `vault:pass:${taskId}`;
 const kvTaskPolicies = (taskId: string) => `vault:task-policy:${taskId}`;
+/** What `envFor` gave the last turn of each of a task's agents: which turn, and which items. */
+const kvDelivered = (taskId: string) => `vault:delivered:${taskId}`;
+type Delivered = Record<string, { turn: string; items: string[] }>;
+
+/** A person's approval waiting to be used. A plain one is spent by the one use
+ *  it answers (a fill, a reveal). A `turn` one answers a credential that reaches
+ *  a task only in its turn's environment (`deliveredAtTurnStart`): it covers the
+ *  first turn of the asking agent that starts (or uses it) after the approval,
+ *  `boundTo` that turn's stable id, and is spent when any other turn starts. */
+interface Pass { itemId: string; mode: AccessMode; turn?: true; participant?: string; boundTo?: string }
+
+/** Whether an item reaches a task as an environment variable or a key file,
+ *  written when one of its agent's turns starts (`envFor`) — never mid-turn. */
+export function deliveredAtTurnStart(item: Pick<VaultItem, 'type' | 'envVar' | 'fields'>): boolean {
+  if (item.type === 'env') return item.fields.includes('env');
+  if (item.type === 'api-key') return !!item.envVar && item.fields.includes('secret');
+  if (item.type === 'ssh-key') return !!item.envVar && item.fields.includes('privateKey');
+  return false;
+}
+
+/** Where a credential delivered at turn start is, for an agent: `$VAR` (the
+ *  path of its key file), or an env bag's own variables. */
+export function deliveredWhere(item: Pick<VaultItem, 'type' | 'envVar'>): string {
+  if (item.type === 'env') return 'its variables';
+  return item.type === 'ssh-key' ? `$${item.envVar} (the path of its key file)` : `$${item.envVar}`;
+}
+
+/**
+ * How the asking agent uses a credential just approved, said in the decision
+ * message it gets. An item given at turn start is in no running turn's
+ * environment: the agent must know to end its turn (#1316).
+ */
+export function credentialUseText(item: Pick<VaultItem, 'id' | 'type' | 'envVar' | 'fields'> | undefined, mode: AccessMode,
+  action: 'once' | 'task' | 'always'): string {
+  if (!item || mode !== 'use' || !deliveredAtTurnStart(item))
+    return action === 'once' ? `It covers one ${mode}: retry the blocked ${mode} operation now.`
+      : `Retry the blocked ${mode} operation now; the grant is already active.`;
+  const where = deliveredWhere(item);
+  const howToUse = `If this turn already has it (request_credential with item_id "${item.id}" says), use it now; `
+    + `otherwise end this turn now with pause(1) and use it in your next turn.`;
+  return action === 'once'
+    ? `It covers one turn of yours: the first to start after this approval has ${where} in its environment, until that turn ends; a later turn must ask again. ${howToUse}`
+    : `Every turn that starts from now on has ${where} in its environment. ${howToUse}`;
+}
+
+/** What `list_credentials` says of an approval not used yet. */
+export function onceView(item: Pick<VaultItem, 'type' | 'envVar'>, pass: { mode: AccessMode; available: 'now' | TurnPassState }):
+  { mode: AccessMode; available: 'now' | TurnPassState; note: string } {
+  const note = pass.available === 'now'
+    ? `allowed once: one ${pass.mode === 'reveal' ? 'reveal (get_credential)' : 'use (fill_credential)'}`
+    : pass.available === 'this_turn'
+      ? `allowed once, for this turn: ${deliveredWhere(item)} is set until it ends`
+      : `allowed once, for your next turn: end this turn with pause(1); that turn has ${deliveredWhere(item)}`;
+  return { mode: pass.mode, available: pass.available, note };
+}
+
+/** A once-approval of an item delivered at turn start, as one turn sees it:
+ *  it covers this turn, or the next one to start. */
+export type TurnPassState = 'this_turn' | 'next_turn';
 
 export function itemHandle(itemId: string, field: VaultFieldName): string {
   return `item:${itemId}:${field}`;
@@ -994,7 +1057,7 @@ export class VaultItems {
     });
   }
 
-  private async passes(taskId: string): Promise<{ itemId: string; mode: AccessMode }[]> {
+  private async passes(taskId: string): Promise<Pass[]> {
     const raw = (await this.store.kvGet(kvPasses(taskId)));
     if (!raw) return [];
     try {
@@ -1004,10 +1067,10 @@ export class VaultItems {
     }
   }
 
-  private async addPass(taskId: string, itemId: string, mode: AccessMode) {
+  private async addPass(taskId: string, pass: Pass) {
     return this.store.transaction(async () => {
     await this.store.lock?.(`kv:${kvPasses(taskId)}`);
-    (await this.store.kvSet(kvPasses(taskId), JSON.stringify([...(await this.passes(taskId)), { itemId, mode }])));
+    (await this.store.kvSet(kvPasses(taskId), JSON.stringify([...(await this.passes(taskId)), pass])));
 
     });
   }
@@ -1017,8 +1080,9 @@ export class VaultItems {
     // A one-shot pass is taken once.
     await this.store.lock?.(`kv:${kvPasses(taskId)}`);
     const all = (await this.passes(taskId));
-    // A reveal pass also covers non-revealing use of the same item.
-    const idx = all.findIndex((p) => p.itemId === itemId && (p.mode === mode || p.mode === 'reveal'));
+    // A reveal pass also covers non-revealing use of the same item. A turn's
+    // pass is not one use but one turn (`turnPass`).
+    const idx = all.findIndex((p) => !p.turn && p.itemId === itemId && (p.mode === mode || p.mode === 'reveal'));
     if (idx < 0) return false;
     if (consume) {
       all.splice(idx, 1);
@@ -1027,6 +1091,67 @@ export class VaultItems {
     return true;
 
     });
+  }
+
+  /** Whether this agent's pass is its own: one recorded without an agent answers any. */
+  private ownPass(pass: Pass): boolean {
+    return !pass.participant || !this.participant || pass.participant === this.participant;
+  }
+
+  /**
+   * A once-approval of an item delivered at turn start, as turn `turn` of this
+   * agent sees it. Unbound, it is the next turn's; `claim` binds it to `turn`
+   * (a turn starting, or a use in it). Bound to `turn`, it covers this turn,
+   * also a retry of it. Bound to another turn, it is spent: dropped, and none.
+   * Without a turn (a caller that is no turn) nothing is bound or dropped.
+   */
+  private async turnPass(taskId: string, itemId: string, turn: string | undefined, claim: boolean): Promise<TurnPassState | undefined> {
+    return this.store.transaction(async () => {
+      await this.store.lock?.(`kv:${kvPasses(taskId)}`);
+      const all = await this.passes(taskId);
+      const index = all.findIndex((p) => p.turn && p.itemId === itemId && this.ownPass(p));
+      const pass = all[index];
+      if (!pass) return undefined;
+      if (pass.boundTo) {
+        if (pass.boundTo === turn) return 'this_turn';
+        if (!turn) return undefined;
+        all.splice(index, 1);
+        await this.store.kvSet(kvPasses(taskId), JSON.stringify(all));
+        await this.store.appendAudit({ principalId: `task:${taskId}`, action: 'vault.pass.spent', detail: { itemId, turn: pass.boundTo } });
+        return undefined;
+      }
+      if (!claim || !turn) return 'next_turn';
+      pass.boundTo = turn;
+      await this.store.kvSet(kvPasses(taskId), JSON.stringify(all));
+      return 'this_turn';
+    });
+  }
+
+  /**
+   * This agent's approvals waiting to be used, as `list_credentials` shows them:
+   * a one-use pass (`now`), and a one-turn pass for this turn or the next.
+   */
+  async pendingPasses(taskId: string, turn?: string): Promise<Array<{ itemId: string; mode: AccessMode; available: 'now' | TurnPassState }>> {
+    const pending: Array<{ itemId: string; mode: AccessMode; available: 'now' | TurnPassState }> = [];
+    for (const pass of await this.passes(taskId)) {
+      if (!this.ownPass(pass)) continue;
+      if (!pass.turn) { pending.push({ itemId: pass.itemId, mode: pass.mode, available: 'now' }); continue; }
+      // Bound to a turn this caller is not: spent, or another caller's to say.
+      if (pass.boundTo && pass.boundTo !== turn) continue;
+      pending.push({ itemId: pass.itemId, mode: pass.mode, available: pass.boundTo ? 'this_turn' : 'next_turn' });
+    }
+    return pending;
+  }
+
+  /** Whether the turn `turn` of this agent was given `item` when it started. */
+  private async deliveredIn(taskId: string, turn: string, itemId: string): Promise<boolean> {
+    const delivered = (await this.delivered(taskId))[this.participant ?? MAIN_AGENT];
+    return delivered?.turn === turn && delivered.items.includes(itemId);
+  }
+
+  private async delivered(taskId: string): Promise<Delivered> {
+    const raw = await this.store.kvGet(kvDelivered(taskId));
+    try { return raw ? JSON.parse(raw) as Delivered : {}; } catch { return {}; }
   }
 
   /** Sparse task-local policy overrides. Invalid persisted values are ignored so
@@ -1112,16 +1237,27 @@ export class VaultItems {
    * or (when shown) anyone; organization grants never cover it — only the
    * owner's sharing, and their (or their Avatār's) answers. */
   private async personalAccess(taskId: string | undefined, item: VaultItem, mode: AccessMode,
-    opts: { consume?: boolean; ambient?: boolean }): Promise<{ status: AccessStatus; reason?: string }> {
+    opts: { consume?: boolean; ambient?: boolean; turn?: string }): Promise<{ status: AccessStatus; reason?: string }> {
     const owner = await this.personName(`user:${item.ownerUserId}`);
     if (!taskId || this.person) return { status: 'denied', reason: `"${item.label}" is ${owner}'s: only tasks use it` };
     if (!(await this.reaches(item, taskId))) return { status: 'denied', reason: `"${item.label}" is ${owner}'s personal item; this task cannot use it` };
     const policy = await this.personalPolicy(taskId, item);
     if (mode === 'reveal' && policy.reveal === 'never') return { status: 'denied', reason: `"${item.label}" is never revealed in plaintext (${owner}'s policy)` };
     if (!opts.ambient && (await this.takePass(taskId, item.id, mode, opts.consume ?? false))) return { status: 'granted' };
+    if (!opts.ambient && (await this.turnPassUse(taskId, item.id, mode, opts))) return { status: 'granted' };
     if ((mode === 'reveal' ? policy.reveal : policy.use) === 'auto') return { status: 'granted' };
     if ((await this.taskApproval(taskId, item, mode)).holds) return { status: 'granted' };
     return { status: 'needs_approval', reason: `"${item.label}" is ${owner}'s: ${owner} decides whether this task may ${mode === 'reveal' ? 'see' : 'use'} it` };
+  }
+
+  /** A use within a turn (a fill) under a one-turn pass: the pass's turn, or —
+   *  the actual use (`consume`) of an unbound one — the turn it then binds, so
+   *  no later turn has it. A peek says whether a use would be granted and binds
+   *  nothing. Reveal is never a turn's: it asks its own once. */
+  private async turnPassUse(taskId: string, itemId: string, mode: AccessMode, opts: { consume?: boolean; turn?: string }): Promise<boolean> {
+    if (mode !== 'use' || !opts.turn) return false;
+    const state = await this.turnPass(taskId, itemId, opts.turn, opts.consume ?? false);
+    return state === 'this_turn' || (state === 'next_turn' && !opts.consume);
   }
 
   async covered(caps: Capability[], taskId: string | undefined, item: VaultItem): Promise<boolean> {
@@ -1152,7 +1288,7 @@ export class VaultItems {
    */
   async access(
     caps: Capability[], taskId: string | undefined, item: VaultItem, mode: AccessMode,
-    opts: { consume?: boolean; ambient?: boolean } = {},
+    opts: { consume?: boolean; ambient?: boolean; turn?: string } = {},
   ): Promise<{ status: AccessStatus; reason?: string }> {
     // `never` is absolute: it is checked before a one-shot pass so an approval
     // that was parked for another reason (a reset report, a mode the human did
@@ -1162,6 +1298,7 @@ export class VaultItems {
     const policyForTask = (await this.effectivePolicy(taskId, item));
     if (mode === 'reveal' && policyForTask.reveal === 'never') return { status: 'denied', reason: `"${item.label}" is never revealed in plaintext (${taskId ? 'task' : 'item'} policy)` };
     if (taskId && !opts.ambient && (await this.takePass(taskId, item.id, mode, opts.consume ?? false))) return { status: 'granted' };
+    if (taskId && !opts.ambient && (await this.turnPassUse(taskId, item.id, mode, opts))) return { status: 'granted' };
     if (!(await this.covered(caps, taskId, item))) return { status: 'needs_approval', reason: `this task was not granted "${item.label}"` };
     const policy = mode === 'reveal' ? policyForTask.reveal : policyForTask.use;
     // "Allow for this task" answers this ask, whichever run, turn, agent or
@@ -1351,6 +1488,42 @@ export class VaultItems {
   }
 
   // ── spawn-time materialization (§5A) ──
+
+  /**
+   * Whether every turn of `taskId` is given `item` when it starts (no "once"
+   * needed). Another task's item comes only by a grant naming it, never by
+   * broad authority (`use-credential:*`): its envVar and contents are that
+   * agent's choice (AU-13). Such an item may be reveal `never`, its file the
+   * only way in (#1274), so every grant naming it counts, the task's own and
+   * those approved for it.
+   */
+  private async standingUse(caps: Capability[], taskId: string, item: VaultItem,
+    extensions: () => Promise<Capability[]> = () => this.extensionCaps(taskId)): Promise<AccessStatus> {
+    const decision = (await this.access(caps, taskId, item, 'use', { ambient: true })).status;
+    if (decision !== 'granted' || !item.provenance.taskId || item.provenance.taskId === taskId) return decision;
+    const named = `use-credential:item:${item.id}`;
+    return caps.includes(named) || (await extensions()).includes(named) ? 'granted' : 'needs_approval';
+  }
+
+  /**
+   * What `request_credential` says of an item given at turn start (an env bag,
+   * an API key under its envVar, an SSH key's file): whether turn `turn` has it
+   * in its environment, or only the next turn will. A credential the agent's
+   * environment lacks is never just "granted" (#1316). Undefined: no standing
+   * grant nor once-approval covers a turn; ask as for any other access.
+   */
+  private async turnDelivery(caps: Capability[], taskId: string, item: VaultItem, turn: string | undefined):
+    Promise<{ available: TurnPassState | 'turn_start'; next: string } | undefined> {
+    const where = deliveredWhere(item);
+    const once = await this.turnPass(taskId, item.id, turn, false);
+    if (once === 'this_turn') return { available: 'this_turn', next: `Allowed once, for this turn only: ${where} is set now; it is gone when this turn ends.` };
+    if (once === 'next_turn') return { available: 'next_turn',
+      next: `Allowed once, for one turn. It is not in this turn's environment: end this turn now with pause(1); your next turn has ${where}, for that turn only.` };
+    if ((await this.standingUse(caps, taskId, item)) !== 'granted') return undefined;
+    if (!turn) return { available: 'turn_start', next: `Every turn that starts from now on has ${where}.` };
+    if (await this.deliveredIn(taskId, turn, item.id)) return { available: 'this_turn', next: `${where[0]!.toUpperCase()}${where.slice(1)} is set in this turn's environment.` };
+    return { available: 'next_turn', next: `Granted after this turn started, so it is not in this turn's environment: end this turn with pause(1); every turn from your next one has ${where}.` };
+  }
   /**
    * Env for a task's agent subprocess from its granted `auto` items: `env`
    * items contribute their KEY=VALUE lines, `api-key` items their secret under
@@ -1358,23 +1531,32 @@ export class VaultItems {
    * and unattached items never inject ambiently. Key files are written to
    * `keys` — the receiving world, or a host directory — for one turn, and
    * `removeTurnKeys` deletes them when it ends (AU-33).
+   *
+   * `turn` is the starting turn's stable id (the same on a retry of it). With
+   * it, an item a person allowed "once" is given to this turn — the first of
+   * the asking agent's to start after the approval — and to no later one
+   * (`turnPass`); those are listed in `once`. What the turn got is recorded,
+   * so `request` can tell an agent whether its environment has an item.
    */
-  async envFor(taskId: string, caps: Capability[], keys?: World | string, skipped?: SkippedEnv[]): Promise<Record<string, string>> {
+  async envFor(taskId: string, caps: Capability[], keys?: World | string, skipped?: SkippedEnv[],
+    opts: { turn?: string; once?: Array<{ label: string; where: string }> } = {}): Promise<Record<string, string>> {
     const env: Record<string, string> = {};
+    const delivered: string[] = [];
+    // Only items a turn pass names need its locked check.
+    const onceItems = new Set((await this.passes(taskId)).filter((pass) => pass.turn).map((pass) => pass.itemId));
     const items = this.reach ? await this.list() : [...(await this.list()), ...(await this.personalReach(taskId))];
     // Grants a person made for this one task ("Approve for this task"): as deliberate as one made with it.
     let extended: Capability[] | undefined;
     for (const item of items) {
       if (!['env', 'api-key', 'ssh-key'].includes(item.type)) continue;
-      // Another task's item comes only by a grant naming it, never by broad authority
-      // (`use-credential:*`): its envVar and contents are that agent's choice (AU-13).
-      // Such an item may be reveal `never`, its file the only way in (#1274), so every
-      // grant naming it counts, the task's own and those approved for it.
-      if (item.provenance.taskId && item.provenance.taskId !== taskId) {
-        const named = `use-credential:item:${item.id}`;
-        if (!caps.includes(named) && !(extended ??= await this.extensionCaps(taskId)).includes(named)) continue;
+      const standing = await this.standingUse(caps, taskId, item, async () => (extended ??= await this.extensionCaps(taskId)));
+      // A person's "once" for this item (it names it too) covers this one turn.
+      let once = false;
+      if (standing !== 'granted') {
+        if (standing === 'denied' || !deliveredAtTurnStart(item) || !onceItems.has(item.id)
+          || (await this.turnPass(taskId, item.id, opts.turn, true)) !== 'this_turn') continue;
+        once = true;
       }
-      if ((await this.access(caps, taskId, item, 'use', { ambient: true })).status !== 'granted') continue;
       // One unusable entry must not block every turn granted to it: it is left
       // out, audited, and reported by the item's label (never its name or value).
       const skip = async (reason: string) => {
@@ -1401,11 +1583,21 @@ export class VaultItems {
         } else if (item.type === 'ssh-key' && item.envVar && item.fields.includes('privateKey')) {
           env[item.envVar] = (await this.materializeKey(item, { taskId }, keys));
         }
+        if (deliveredAtTurnStart(item)) delivered.push(item.id);
+        if (once) opts.once?.push({ label: item.label, where: deliveredWhere(item) });
       } catch (e) {
         // A password manager's failure says what happened (revoked, unreachable); nothing else is told.
         skipped?.push({ source: `vault item "${item.label}"`, reason: (e as { code?: string }).code === 'password_manager' ? (e as Error).message : 'it could not be read' });
         (await this.store.appendAudit({ principalId: `task:${taskId}`, action: 'vault.inject.failed', detail: { itemId: item.id, error: e instanceof Error ? e.message : String(e) } }));
       }
+    }
+    if (opts.turn) {
+      const turn = opts.turn;
+      await this.store.transaction(async () => {
+        await this.store.lock?.(`kv:${kvDelivered(taskId)}`);
+        await this.store.kvSet(kvDelivered(taskId), JSON.stringify({ ...(await this.delivered(taskId)),
+          [this.participant ?? MAIN_AGENT]: { turn, items: delivered } }));
+      });
     }
     return env;
   }
@@ -1430,7 +1622,9 @@ export class VaultItems {
    */
   /** `via`: a sub-task's parent at work, which a new request comes through.
    * `raised`: this call raised the request (an identical pending one is joined). */
-  async request(args: { taskId: string; projectId?: string; caps: Capability[]; itemId?: string; domain?: string; field?: VaultFieldName; mode?: AccessMode; kind?: 'access' | 'reset'; why?: string; urgency?: Urgency; via?: Via }): Promise<{ status: AccessStatus | 'not_in_vault'; reason?: string; requestId?: string; itemId?: string; raised?: CredentialAccessRequest }> {
+  /** `turn`: the asking turn's stable id (its token's `executionId`), so an item
+   * given at turn start is said to be in this turn's environment or the next's. */
+  async request(args: { taskId: string; projectId?: string; caps: Capability[]; itemId?: string; domain?: string; field?: VaultFieldName; mode?: AccessMode; kind?: 'access' | 'reset'; why?: string; urgency?: Urgency; via?: Via; turn?: string }): Promise<{ status: AccessStatus | 'not_in_vault'; reason?: string; requestId?: string; itemId?: string; available?: TurnPassState | 'turn_start'; next?: string; raised?: CredentialAccessRequest }> {
     const mode: AccessMode = args.mode === 'reveal' ? 'reveal' : 'use';
     const kind = args.kind === 'reset' ? 'reset' : 'access';
     const item = args.itemId
@@ -1449,8 +1643,13 @@ export class VaultItems {
     // A reset report ALWAYS parks for the human — the whole point is that the
     // stored secret failed, so "granted" access to a wrong password is useless.
     if (kind !== 'reset') {
-      const decision = (await this.access(args.caps, args.taskId, item, mode));
-      if (decision.status === 'granted') return { status: 'granted', itemId: item.id };
+      // An item given at turn start is granted only with where and when it is.
+      const delivery = mode === 'use' && deliveredAtTurnStart(item) ? await this.turnDelivery(args.caps, args.taskId, item, args.turn) : undefined;
+      if (delivery) return { status: 'granted', itemId: item.id, ...delivery };
+      const decision = (await this.access(args.caps, args.taskId, item, mode, { turn: args.turn }));
+      if (decision.status === 'granted') return { status: 'granted', itemId: item.id,
+        // Granted for a use such as a fill, but no turn's environment has it.
+        ...(mode === 'use' && deliveredAtTurnStart(item) ? { next: `Use it with fill_credential; it is not given in your environment.` } : {}) };
       if (decision.status === 'denied') {
         (await this.store.appendAudit({ principalId: `task:${args.taskId}`, action: 'vault.requested', detail: { itemId: item.id, mode, status: 'denied' } }));
         return { status: 'denied', reason: decision.reason, itemId: item.id };
@@ -1478,7 +1677,14 @@ export class VaultItems {
     const existing = all.find((r) => r.status === 'pending' && r.taskId === args.taskId && modeCovers(r.mode, args.mode)
       && (r.kind ?? 'access') === (args.kind ?? 'access')
       && (args.itemId ? r.itemId === args.itemId : !r.itemId && r.domain === args.domain && r.name === args.name));
-    if (existing) return existing;
+    if (existing) {
+      // Two agents asking share one request: its "once" covers whichever turns first.
+      if (existing.participant && existing.participant !== this.participant) {
+        delete existing.participant;
+        (await this.saveRequests(all));
+      }
+      return existing;
+    }
     const req: CredentialAccessRequest = {
       id: newId('vreq'),
       taskId: args.taskId,
@@ -1492,6 +1698,7 @@ export class VaultItems {
       ...(args.why ? { why: args.why } : {}),
       ...(args.via ? { via: args.via } : {}),
       ...(args.asksAgain ? { asksAgain: args.asksAgain } : {}),
+      ...(this.participant ? { participant: this.participant } : {}),
       // A person's item is theirs alone to decide: it asks them (wiki features/personal-items).
       ...(args.ownerUserId ? { ownerUserId: args.ownerUserId, audience: [`user:${args.ownerUserId}`] } : {}),
       status: 'pending',
@@ -1547,7 +1754,8 @@ export class VaultItems {
   }
 
   /**
-   * A human resolves a parked request (§7): `once` (one-shot pass), `task`
+   * A human resolves a parked request (§7): `once` (one-shot pass; for an
+   * item given at turn start, a pass for the asking agent's next turn), `task`
    * (pass + a durable `use-credential:item:` extension of the task grant,
    * grantor recorded), `always` (extension + the item's policy flips to auto
    * for that mode), or `deny`. A not-in-vault request must be bound to an item
@@ -1574,7 +1782,11 @@ export class VaultItems {
       // site: a request for something else is not answered with it silently.
       if (item.ownerUserId && !req.itemId) throw new ValidationError(`"${item.label}" is a personal item: the task must ask for it itself`);
       req.itemId = item.id;
-      (await this.addPass(req.taskId, item.id, req.mode));
+      // "Once" for a credential a task gets only in a turn's environment is one
+      // turn: the asking agent's next (#1316). Anything else, one use.
+      (await this.addPass(req.taskId, args.action === 'once' && req.mode === 'use' && deliveredAtTurnStart(item)
+        ? { itemId: item.id, mode: 'use', turn: true, ...(req.participant ? { participant: req.participant } : {}) }
+        : { itemId: item.id, mode: req.mode }));
       if (item.ownerUserId) {
         // "Always for this person": their tasks, never everyone's (the request's record answers "for this task").
         const person = args.action === 'always' ? await this.taskPerson(req.taskId) : undefined;

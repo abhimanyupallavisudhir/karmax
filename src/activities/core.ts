@@ -228,7 +228,7 @@ import { lifecycleReplacementKey, lifecycleReplacementMatches } from '../platfor
 import { BRAND } from '../domain/brand.js';
 import { ERROR_EVENT_TYPE, errorFingerprint, reportError, taskFailure } from '../platform/error-reports.js';
 import { isCapacityEscalation, isComputerChoiceEscalation, isDelegationWithdrawal, isOutOfDiskEscalation, isProviderOutageEscalation } from '../domain/escalation.js';
-import { screenEnvironment, skippedEnvNotice, type SkippedEnv } from '../util/work-env.js';
+import { onceEnvNotice, screenEnvironment, skippedEnvNotice, type SkippedEnv } from '../util/work-env.js';
 import { SESSION_RENEWED_TITLES, longRunningOn } from '../domain/long-running.js';
 import { NOTES_MARKER, addCost, addUsage, briefingFor, longRunningToldKey, notesNoticeKey, sessionModeNote, notesPinFor, pinNotes, pinnedNotes, planLongRunningTurn, readMeter, recordMeter } from './long-running.js';
 
@@ -4941,6 +4941,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         // Git-profile credentials for the agent subprocess (wiki plans/PLAN-git-config
         // §4B): an agent that pushes or runs `gh` acts as the project's account.
         const skippedEnv: SkippedEnv[] = [];
+        // Credentials a person allowed "once" that this turn is given, for it alone.
+        const onceEnv: Array<{ label: string; where: string }> = [];
         const turnEnv = computerless ? {} : await (async () => {
           // Remote provider tools receive repository credentials through the
           // broker, but the local harness process must still have host Git
@@ -4955,7 +4957,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           // Item resolution is per-organization (the tenant boundary), so bind
           // to the task's org — not the module-level personal-org instance.
           turnKeys = isRemote(args.worldHandle.kind) ? world : turnKeyDirectory();
-          const vaultEnv = await orgVaultItems.envFor(args.taskId, effective, turnKeys, skippedEnv);
+          const vaultEnv = await orgVaultItems.envFor(args.taskId, effective, turnKeys, skippedEnv,
+            { turn: args.agentTurnId ?? legacyAgentTurnId, once: onceEnv });
           // The platform MCP subprocess inherits this short-lived workflow
           // token. The gateway accepts it directly and enforces its project +
           // capability grant; no full-power browser session is ever acquired.
@@ -5028,7 +5031,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           fork,
           agent,
           ...(longRunning ? { longRunning } : {}),
-          systemPrompt: systemPrompt + diskPromptNotice + relayNote + skippedEnvNotice(skippedEnv) + (unreadyTools.length ? `\n\n${toolsUnavailableNotice(unreadyTools)}` : '') + (profile.mcpConnections?.some(id => id.startsWith('composio:')) ? '\nSelected app accounts (use list_connections and the connection tools; existing sharing permissions still apply): ' + profile.mcpConnections.filter(id => id.startsWith('composio:')).map(id => id.slice(9)).join(', ') : ''),
+          systemPrompt: systemPrompt + diskPromptNotice + relayNote + skippedEnvNotice(skippedEnv) + onceEnvNotice(onceEnv) + (unreadyTools.length ? `\n\n${toolsUnavailableNotice(unreadyTools)}` : '') + (profile.mcpConnections?.some(id => id.startsWith('composio:')) ? '\nSelected app accounts (use list_connections and the connection tools; existing sharing permissions still apply): ' + profile.mcpConnections.filter(id => id.startsWith('composio:')).map(id => id.slice(9)).join(', ') : ''),
           role: args.role,
           maxTurns: profile.maxTurns,
           ...(resolvedAuth ? { resolvedAuth } : {}),

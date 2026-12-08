@@ -49,6 +49,11 @@ export const WITHDRAW_ASK = 'Take back something this task asked of people and n
 export const ASK_ONCE = 'Ask once: an unanswered question or request stays open, visible to the people asked, until they answer it — '
   + 'never send it again. If it changed, replace it (replaces: its id); if you no longer need it, withdraw it (withdraw_ask).';
 
+/** How a credential given in a turn's environment reaches it (request_credential and list_credentials, both tool surfaces; #1316). */
+export const TURN_CREDENTIALS = 'A credential given in your environment (an .env bag, an API key under its envVar, an SSH key as the file its envVar names) '
+  + 'is written only when a turn starts: granted says `available` — this_turn (it is set now) or next_turn (end this turn with pause(1); your next turn has it) — and `next`. '
+  + 'Allowed once, it covers one turn: the first of yours to start after the approval; a later turn asks again.';
+
 /** queue_task (both tool surfaces): start a draft. */
 export const QUEUE_TASK_DESCRIPTION = 'Start a draft task (one saved with create_task or create_sub_task `draft: true`). '
   + 'A draft sub-task of yours starts when your current turn ends, branching off your work as it is then; '
