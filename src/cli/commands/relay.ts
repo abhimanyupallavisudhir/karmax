@@ -3,6 +3,7 @@ import process from 'node:process';
 import type { Api } from '../api.js';
 import { CliError, EXIT, bytes, table, type Output } from '../util.js';
 import { VERSION } from '../version.js';
+import { decider } from './personal.js';
 import { DEFAULT_CAPS, startRelay, type RelayEvent } from '../../relay/tunnel.mjs';
 
 export const RELAY_HELP = `  relay                                  Route your agents' browsing through this computer, until Ctrl-C:
@@ -11,7 +12,7 @@ export const RELAY_HELP = `  relay                                  Route your a
         [--allow-lan <host[:port]>]…     … also reach this LAN host (refused otherwise, like every private address)
         [--max-connections N] [--max-mbps N] [--daily-gb N]   … limits (${DEFAULT_CAPS.maxConnections}, ${DEFAULT_CAPS.mbps} Mbit/s, ${DEFAULT_CAPS.dailyGb} GB a day)
   relay status | log                     Whether your relay is online, and which task reached which host
-  relay share [--visible org|private] [--own allow|ask] [--decides me|avatar] [--unshare <user id>]
+  relay share [--visible org|private] [--own allow|ask] [--decides me|authorized-agent] [--unshare <user id>]
 `;
 
 /** `tavya relay …` (wiki features/browsing-relay). */
@@ -115,10 +116,10 @@ async function share(api: Api, out: Output, flags: Record<string, any>): Promise
   const sharing: Record<string, unknown> = {};
   if (flags.visible) sharing.visibility = flags.visible === 'org' ? 'organization' : flags.visible;
   if (flags.own) sharing.ownTasks = flags.own;
-  if (flags.decides) sharing.decides = flags.decides;
+  if (flags.decides) sharing.decides = decider(String(flags.decides));
   if (flags.unshare) { const people = { ...current.people }; delete people[String(flags.unshare)]; sharing.people = people; }
   if (!Object.keys(sharing).length) throw new CliError('say what to change: --visible, --own, --decides or --unshare', EXIT.usage);
   const view = await api.request<RelayView>('PATCH', '/api/user/relay', { sharing });
-  out.result(view.sharing, `Visible: ${view.sharing.visibility}; own tasks: ${view.sharing.ownTasks}; decides: ${view.sharing.decides}`);
+  out.result(view.sharing, `Visible: ${view.sharing.visibility}; own tasks: ${view.sharing.ownTasks}; decides: ${view.sharing.decides === 'avatar' ? 'your authorized agent' : view.sharing.decides}`);
   return 0;
 }

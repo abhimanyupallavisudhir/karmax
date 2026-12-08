@@ -82,7 +82,7 @@ async function render() {
       return button;
     };
     row.append(name, access,
-      toggle('approvals', 'A', 'Your Avatār approves sending, buying, deleting and account changes here (else you do)'),
+      toggle('approvals', 'A', 'Your authorized agent approves sending, buying, deleting and account changes here (else you do)'),
       toggle('downloads', '↓', 'Allow downloads from this site'),
       toggle('uploads', '↑', 'Allow agents to upload files here without asking'));
     list.append(row);

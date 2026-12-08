@@ -2132,7 +2132,7 @@ textarea.ask-input { resize: vertical; min-height: 4.5em; }
 .approval-request-actions .vreq-pick { gap: 8px; max-width: 260px; }
 .approval-request-actions .vreq-pick .tf-vault-count { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .approval-request-actions .vreq-add { font-size: var(--fs-12); white-space: nowrap; }
-.approval-request-actions .connection-account { max-width: 200px; padding: 4px 8px; font-size: var(--fs-13); border: 1px solid var(--line); border-radius: 7px; background: var(--surface-2); }
+.approval-request-actions .connection-account { max-width: 240px; padding: 4px 8px; font-size: var(--fs-13); border: 1px solid var(--line); border-radius: 7px; background: var(--surface-2); }
 .approval-request-help { margin-top: 7px; color: var(--ink-2); font-size: var(--fs-12); }
 .approval-request-warn { margin-top: 7px; color: var(--danger); font-size: var(--fs-12); }
 .approval-request-warn.caution { color: var(--ink-2); }
@@ -4395,7 +4395,7 @@ html[data-theme="dark"] .github-signin-btn:active,
 .tf-judge-duties label { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; }
 .tf-judge-duties input { width: auto; margin: 0; padding: 0; }
 .avatar-chip { color: var(--accent); }
-/* An Avatār at work on a request (avatarDecisionHtml): its ✦ and a few words,
+/* An authorized agent at work on a request (avatarDecisionHtml): its ✦ and a few words,
    no pill — a status, its glyph coloured by whose move it is: accent while it
    decides (nobody's: it carries on by itself), green or red once it has, amber
    when the request is a person's again. The words link the task it decides in;
@@ -4409,7 +4409,7 @@ a.avatar-decision-link:focus-visible { outline: 2px solid var(--accent); outline
 .avatar-decision[data-state="approved"] .avatar-decision-mark { color: var(--merged); }
 .avatar-decision[data-state="denied"] .avatar-decision-mark { color: var(--danger); }
 .avatar-decision[data-state="stopped"] .avatar-decision-mark { color: var(--working); }
-/* Deciding: the star turns, slowly, while the Avatār reads the task. */
+/* Deciding: the star turns, slowly, while the authorized agent reads the task. */
 .avatar-decision[data-state="deciding"] .avatar-decision-mark { animation: avatar-deciding 2.4s ease-in-out infinite; }
 @keyframes avatar-deciding { 0%, 100% { transform: rotate(0deg) scale(1); opacity: 1; } 50% { transform: rotate(90deg) scale(.8); opacity: .55; } }
 @media (prefers-reduced-motion: reduce) { .avatar-decision[data-state="deciding"] .avatar-decision-mark { animation: none; } }
@@ -4421,7 +4421,7 @@ a.avatar-decision-link:focus-visible { outline: 2px solid var(--accent); outline
 .todo-item > .avatar-decision.compact { flex-basis: 100%; padding-left: 21px; }
 .todo-ov-row .avatar-decision.compact { margin-top: 3px; }
 /* Permanent co-ordinator (wiki features/coordinator): the form's last row,
-   shaped like the Avatār's; its interval sits on the same line. */
+   shaped like the authorized agent's; its interval sits on the same line. */
 .tf-coordinator .form-row { display: flex; flex-direction: column; gap: 10px; padding: 10px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface-2); }
 .tf-coordinator-line { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; }
 .tf-coordinator-toggle { display: inline-flex; align-items: center; gap: 6px; font-size: var(--fs-12); font-weight: 600; color: var(--ink-2); cursor: pointer; }
@@ -4534,6 +4534,130 @@ a.avatar-decision-link:focus-visible { outline: 2px solid var(--accent); outline
   .artifact-reader:is(.artifact-image, .artifact-video, .artifact-pdf, .artifact-page) .artifact-reader-content { display: block; padding: 0 0 env(safe-area-inset-bottom, 0px); }
   .artifact-reader-content > :is(img, video) { position: absolute; inset: 0; margin: auto; max-width: 100%; max-height: 100%; }
   .artifact-reader-content > iframe { height: 100%; }
+}
+
+/* A PDF (web/pdf-view.js): pdf.js pages on a desk a shade off the theme,
+   the page, zoom, contents and find controls in the header that holds it
+   (the file viewer's, or Files'), find as a card over the pages' top right,
+   the outline docked at the left with each entry's page like a printed table
+   of contents. A phone pinches to zoom and reads the page from a chip. */
+.pdf-view { --pdf-desk: var(--line); --pdf-gutter: 24px; --pdf-gap: 16px; --pdf-outline-w: 300px;
+  --pdf-page-shadow: 0 0 0 1px rgb(0 0 0 / .05), 0 1px 3px rgb(0 0 0 / .12), 0 6px 18px rgb(0 0 0 / .06);
+  position: relative; height: 100%; min-height: 0; overflow: hidden; background: var(--pdf-desk); container: pdf / inline-size; }
+html[data-theme="dark"] .pdf-view, :root.dark .pdf-view { --pdf-desk: var(--paper); --pdf-page-shadow: 0 0 0 1px rgb(255 255 255 / .05), 0 2px 14px rgb(0 0 0 / .55); }
+@media (prefers-color-scheme: dark) {
+  html:not([data-theme="light"]) .pdf-view { --pdf-desk: var(--paper); --pdf-page-shadow: 0 0 0 1px rgb(255 255 255 / .05), 0 2px 14px rgb(0 0 0 / .55); }
+}
+.pdf-scroll { position: absolute; inset: 0; overflow: auto; overscroll-behavior: contain; touch-action: pan-x pan-y; outline: none; }
+.pdf-scroll:focus-visible { box-shadow: inset 0 0 0 2px var(--accent); }
+.pdf-view .pdfViewer { box-sizing: border-box; min-width: min-content; padding: var(--pdf-gutter); }
+.pdf-view .pdfViewer.removePageBorders .page { margin: 0 auto var(--pdf-gap); border-radius: 2px; box-shadow: var(--pdf-page-shadow); }
+.pdf-view .pdfViewer.removePageBorders .page:last-child { margin-bottom: 0; }
+.pdf-view .textLayer .highlight { --highlight-bg-color: rgb(255 196 0 / .38); --highlight-selected-bg-color: rgb(255 128 0 / .55); }
+.pdf-view[data-state="loading"] .pdf-scroll, .pdf-view[data-state="password"] .pdf-scroll, .pdf-view[data-state="error"] .pdf-scroll { visibility: hidden; }
+.pdf-status { position: absolute; inset: 0; z-index: 1; display: flex; align-items: center; justify-content: center; gap: 10px; padding: 24px; color: var(--ink-3); font-size: var(--fs-13); text-align: center; }
+.pdf-view[data-state="ready"] .pdf-status { display: none; }
+.pdf-view[data-state="error"] .pdf-status { color: var(--ink); }
+.pdf-view[data-state="error"] .pdf-spinner { display: none; }
+.pdf-spinner { width: 16px; height: 16px; flex: none; border: 2px solid var(--line-strong); border-top-color: var(--ink-2); border-radius: 50%; animation: pdf-spin .8s linear infinite; }
+@keyframes pdf-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .pdf-spinner { animation-duration: 2.4s; } }
+.pdf-password { display: grid; justify-items: center; gap: 10px; color: var(--ink); }
+.pdf-password input { width: min(260px, 70vw); padding: 7px 10px; border: 1px solid var(--line-strong); border-radius: 8px; background: var(--surface); color: var(--ink); font: inherit; }
+
+/* The header's controls (the file viewer's tools, or Files' head). */
+.pdf-controls { display: inline-flex; align-items: center; gap: 2px; }
+.pdf-controls:empty { display: none; }
+.pdf-tool { display: inline-grid; place-items: center; width: 34px; height: 34px; padding: 0; border: 0; border-radius: 8px; background: none; color: var(--ink-2); font: inherit; cursor: pointer; }
+.pdf-tool:hover { background: var(--surface-2); color: var(--ink); }
+.pdf-tool:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.pdf-tool[aria-pressed="true"] { background: var(--accent-weak); color: var(--accent); }
+.pdf-tool[hidden] { display: none; }
+.pdf-tool .artifact-tool-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.pdf-zoom { display: inline-flex; align-items: center; }
+.pdf-tool.pdf-zoom-value { width: auto; min-width: 50px; padding: 0 4px; font-size: var(--fs-12); font-variant-numeric: tabular-nums; }
+.pdf-page { display: inline-flex; align-items: center; gap: 5px; height: 34px; margin: 0 4px; color: var(--ink-3); font-size: var(--fs-12); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.pdf-page input { box-sizing: content-box; width: calc(var(--digits, 2) * 1ch); min-width: 1.5ch; height: 22px; padding: 1px 6px; border: 1px solid var(--line); border-radius: 6px;
+  background: var(--surface); color: var(--ink); font: inherit; text-align: center; }
+.pdf-page input:hover { border-color: var(--line-strong); }
+.pdf-page input:focus { outline: 2px solid var(--accent); outline-offset: -1px; border-color: transparent; }
+.pdf-page input:disabled { opacity: .5; }
+.files-file-head .pdf-tool { width: 30px; height: 30px; }
+/* View controls, then a hairline, then the file's own actions (Raw, Download). */
+.files-file-head .pdf-controls { margin-right: 4px; padding-right: 8px; border-right: 1px solid var(--line); }
+.files-file-head .pdf-page { height: 30px; }
+
+/* Find: a card over the pages' top right. */
+.pdf-find { position: absolute; z-index: 3; top: 10px; right: 22px; display: flex; align-items: center; gap: 2px; width: min(360px, calc(100% - 20px)); padding: 3px 3px 3px 10px;
+  border: 1px solid var(--line-strong); border-radius: 10px; background: var(--surface); box-shadow: 0 10px 30px rgb(0 0 0 / .18); }
+.pdf-find[hidden] { display: none; }
+.pdf-find-icon { display: grid; color: var(--ink-3); }
+.pdf-find input { flex: 1; min-width: 0; height: 30px; padding: 0 6px; border: 0; background: none; color: var(--ink); font: inherit; font-size: var(--fs-13); outline: none; }
+.pdf-find input[aria-invalid] { color: var(--danger); }
+.pdf-find-count { flex: none; padding: 0 6px; color: var(--ink-3); font-size: var(--fs-12); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.pdf-find .pdf-tool { width: 30px; height: 30px; }
+
+/* Contents: docked at the left where the pages keep room, over them otherwise. */
+.pdf-outline { position: absolute; z-index: 2; inset: 0 auto 0 0; width: min(var(--pdf-outline-w), 86%); overflow: auto; overscroll-behavior: contain; padding: 6px 6px 20px;
+  border-right: 1px solid var(--line); background: var(--surface); box-shadow: 8px 0 24px rgb(0 0 0 / .14); }
+.pdf-outline[hidden] { display: none; }
+@container pdf (min-width: 760px) {
+  .pdf-view.outline-open .pdf-scroll { left: var(--pdf-outline-w); }
+  .pdf-outline { width: var(--pdf-outline-w); box-shadow: none; }
+}
+.pdf-outline-head { padding: 8px 10px 6px; color: var(--ink-3); font-size: var(--fs-11); font-weight: 600; letter-spacing: .06em; text-transform: uppercase; }
+.pdf-outline ul { margin: 0; padding: 0; list-style: none; }
+.pdf-outline li > ul { display: none; }
+.pdf-outline li.open > ul { display: block; }
+.pdf-outline-row { display: flex; align-items: flex-start; }
+.pdf-outline li[data-depth="1"] > .pdf-outline-row { padding-left: 14px; }
+.pdf-outline li[data-depth="2"] > .pdf-outline-row { padding-left: 28px; }
+.pdf-outline li[data-depth="3"] > .pdf-outline-row { padding-left: 42px; }
+.pdf-outline li:is([data-depth="4"], [data-depth="5"], [data-depth="6"]) > .pdf-outline-row { padding-left: 56px; }
+.pdf-outline-twist { display: grid; place-items: center; flex: none; width: 22px; height: 30px; padding: 0; border: 0; border-radius: 6px; background: none; color: var(--ink-3); cursor: pointer; }
+button.pdf-outline-twist:hover { color: var(--ink); }
+.pdf-outline-twist svg { transition: transform .15s; }
+.pdf-outline-twist[aria-expanded="true"] svg { transform: rotate(90deg); }
+.pdf-outline-entry { display: flex; align-items: baseline; flex: 1; min-width: 0; gap: 0; padding: 6px 8px 6px 4px; border-radius: 6px; color: var(--ink-2); font-size: var(--fs-13); line-height: 1.35; text-decoration: none; }
+.pdf-outline-entry:hover { background: var(--surface-2); color: var(--ink); }
+.pdf-outline-entry:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.pdf-outline li[data-depth="0"] > .pdf-outline-row .pdf-outline-entry { color: var(--ink); font-weight: 600; }
+.pdf-outline-title { flex: 0 1 auto; min-width: 0; overflow-wrap: anywhere; }
+/* A dotted leader runs from the title to its page. */
+.pdf-outline-entry::after { content: ""; order: 1; flex: 1 0 10px; min-width: 10px; margin: 0 6px; border-bottom: 1px dotted var(--line-strong); }
+.pdf-outline-page { order: 2; flex: none; color: var(--ink-3); font-size: var(--fs-12); font-weight: 400; font-variant-numeric: tabular-nums; }
+.pdf-outline-page:empty { display: none; }
+.pdf-outline-entry:has(.pdf-outline-page:empty)::after { display: none; }
+.pdf-outline-entry.current { background: var(--accent-weak); color: var(--accent); }
+.pdf-outline li[data-depth="0"] > .pdf-outline-row .pdf-outline-entry.current { color: var(--accent); }
+.pdf-outline-entry.current .pdf-outline-page { color: inherit; }
+
+/* The page, where the header has no room for it: a chip while scrolling. */
+.pdf-chip { position: absolute; z-index: 2; left: 50%; bottom: calc(14px + env(safe-area-inset-bottom, 0px)); display: none; padding: 4px 11px; border-radius: 999px;
+  background: rgb(18 18 22 / .82); color: #fff; font-size: var(--fs-12); font-variant-numeric: tabular-nums; pointer-events: none; opacity: 0; transform: translateX(-50%); transition: opacity .25s; }
+.pdf-view.chip-on .pdf-chip { opacity: 1; }
+
+/* The viewers' native parts (a video's or audio's controls, scrollbars, a
+   page number's field) follow the console's theme, not only the system's. */
+html[data-theme="dark"] :is(.artifact-reader, .files-file), :root.dark :is(.artifact-reader, .files-file) { color-scheme: dark; }
+html[data-theme="light"] :is(.artifact-reader, .files-file) { color-scheme: light; }
+
+/* The file viewer's card gives a PDF its height. */
+.artifact-reader-content > .pdf-host { height: calc(100dvh - 120px); }
+@media (max-width: 760px) { .pdf-controls .pdf-zoom { display: none; } }
+@media (max-width: 640px) {
+  .pdf-view { --pdf-gutter: 8px; --pdf-gap: 8px; }
+  .pdf-chip { display: block; }
+  .pdf-find { top: 8px; right: 8px; width: calc(100% - 16px); }
+  .artifact-reader-content > .pdf-host { height: 100%; }
+  /* In ⋯: Contents and Find as rows (the page reads from the chip, zoom is a pinch). */
+  .artifact-reader-tools .pdf-controls { display: contents; }
+  .artifact-reader-tools .pdf-page, .artifact-reader-tools .pdf-zoom { display: none; }
+  .artifact-reader-tools .pdf-tool:not([hidden]) { display: flex; align-items: center; justify-content: flex-start; gap: 12px; width: 100%; height: 44px; padding: 0 12px; color: var(--ink); font-size: var(--fs-14); font-weight: 500; }
+  .artifact-reader-tools .pdf-tool[aria-pressed="true"] { background: none; color: var(--ink); }
+  .artifact-reader-tools .pdf-tool > svg { flex: none; width: 20px; }
+  .artifact-reader-tools .pdf-tool .artifact-tool-label { position: static; width: auto; height: auto; overflow: visible; clip-path: none; }
+  .files-file-head .pdf-page, .files-file-head .pdf-zoom { display: none; }
 }
 
 .authz-editor .authz-description { margin: 0; line-height: 1.45; }
@@ -5506,7 +5630,7 @@ pre.files-term-screen:focus { box-shadow: inset 0 0 0 2px var(--accent-weak); }
 .files-image { background-color: var(--surface-2); background-image: linear-gradient(45deg, var(--line) 25%, transparent 25%, transparent 75%, var(--line) 75%),
   linear-gradient(45deg, var(--line) 25%, transparent 25%, transparent 75%, var(--line) 75%); background-size: 16px 16px; background-position: 0 0, 8px 8px; }
 .files-image img { max-width: 100%; max-height: 75vh; }
-.files-pdf { display: block; width: 100%; height: 78vh; border: 0; }
+.files-pdf { height: 78vh; min-height: 320px; }
 .files-table-wrap { overflow: auto; max-height: 75vh; }
 .files-table { border-collapse: collapse; font-size: var(--fs-12); font-variant-numeric: tabular-nums; }
 .files-table th, .files-table td { padding: 5px 12px; border-bottom: 1px solid var(--line); border-right: 1px solid color-mix(in srgb, var(--line) 60%, transparent); text-align: left; white-space: nowrap; max-width: 420px; overflow: hidden; text-overflow: ellipsis; }
@@ -5900,3 +6024,8 @@ a.att-ex:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; 
 .notes-card .rail-h .tip { margin-left: 4px; color: var(--ink-3); cursor: help; }
 .notes-card .notes-body.msg-text.md :is(h1, h2, h3, h4) { font-size: var(--fs-13); font-weight: 600; margin: 8px 0 2px; }
 .notes-card .notes-body > :first-child { margin-top: 0; }
+
+/* The build this stylesheet belongs to, stamped by the server
+   (src/gateway/static-assets.ts consoleBuild); web/app.js compares it with its
+   own as it starts. Last, so a stylesheet cut short lacks it too. */
+:root { --tavya-build: "__CONSOLE_BUILD__"; }

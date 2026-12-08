@@ -21,7 +21,7 @@ import { AsyncInterval } from '../util/async-interval.js';
 import * as __asyncCollections from '../util/async-collections.js';
 import { GatewayMetrics, type MemorySource } from './metrics.js';
 import { MIME, ARTIFACT_MIME } from '../store/artifact-mime.js';
-import { assetExists, MATHJAX_SCRIPT_SOURCE, serveStaticAsset, staticAssetRevision, unpublishedAsset, versionedAssets } from './static-assets.js';
+import { assetExists, consoleBuild, MATHJAX_SCRIPT_SOURCE, SHARED_FILES_CONTENT_SECURITY_POLICY, serveStaticAsset, staticAssetRevision, unpublishedAsset, versionedAssets } from './static-assets.js';
 import { announceChangedPages, indexNowKeyFile } from './indexnow.js';
 import { DesktopReleases, serveDesktopDownload } from './desktop-downloads.js';
 import { serveExtensionDownload } from './extension-download.js';
@@ -178,6 +178,7 @@ import { ELICITATION_POLICY_LABELS, elicitationPolicy, isElicitationPolicy, loos
 import { defaultAgentProfile, projectReadiness, usableAgentCredentials, type ReadinessDeps } from '../platform/readiness.js';
 import { ComputeQuoteChanged } from '../platform/computer-route.js';
 import { errorReporter, reportError, reportFromPerson } from '../platform/error-reports.js';
+import { readStylesheetReport, reportStylesheet } from '../platform/console-reports.js';
 import { errorReportSettings, saveErrorReportSettings } from '../platform/error-fixer.js';
 import { includedModel, includedModelView, removeIncludedModelKey, saveIncludedModel } from '../agent/included-model.js';
 import { deleteModelGateway, GATEWAY_PROXY_PATH, modelGatewaysView, saveModelGateway } from '../agent/model-gateways.js';
@@ -298,7 +299,7 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   const read = method === 'GET';
   if (p === '/api/connections/config') return read ? 'credential:read' : 'settings:write';
   // Allowing (or ignoring) a request for a person's account is its owner's (or
-  // their Avatār's) whatever their level (wiki features/personal-items): the
+  // their authorized agent's) whatever their level (wiki features/personal-items): the
   // handler checks who decides; an Ignore otherwise needs the asking task's
   // edit authority or its project's maintainers', checked there too.
   if (/^\/api\/connections\/[^/]+\/(?:allow|dismiss)$/.test(p)) return 'none';
@@ -330,6 +331,8 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   // Anyone signed in may report an error they saw (wiki features/error-reports);
   // a task's is read from the task, which the handler checks they can see.
   if (p === '/api/error-reports' && !read) return 'none';
+  // A console page's own health: its stylesheet (counted like a person's report), its cache.
+  if ((p === '/api/console-reports' || p === '/api/console/cache-reset') && !read) return 'none';
   // The save it relays is checked as its own request (Gateway.asCaller).
   if (p === '/api/message-forms/save' && !read) return 'none';
   if (p === '/api/user/export' || p === '/api/user/default-organization' || p === '/api/user/preferences' || p === '/api/user/paid-subscriptions' || p === '/api/user/plans'
@@ -345,7 +348,7 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   if (/^\/api\/user\/password-managers(?:\/[^/]+(?:\/items)?)?$/.test(p)) return 'none';
   if (/^\/api\/user\/cards(?:\/[^/]+)?$/.test(p)) return 'none';
   // A person's browsing relay (wiki features/browsing-relay): theirs; only its
-  // owner (or their Avatār) decides a request for it — the handlers check.
+  // owner (or their authorized agent) decides a request for it — the handlers check.
   if (p === '/api/user/relay' || /^\/api\/relay\/requests\/[^/]+\/(?:allow|deny)$/.test(p)) return 'none';
   if (/^\/api\/tasks\/[^/]+\/relay\/requests$/.test(p)) return read ? 'task:read' : 'none';
   if (/^\/api\/organizations\/[^/]+\/relay-settings$/.test(p)) return read ? 'organization:read' : 'organization:edit';
@@ -1517,7 +1520,7 @@ export class Gateway {
     if (service && !service.elicitations) service.elicitations = this.elicitations();
     return service;
   }
-  /** " Decided by Avatār Atlas in task #16 (…)." for an agent's note, when an Avatār decided `requestId` (avatar-decisions.ts). */
+  /** " Decided by authorized agent Atlas in task #16 (…)." for an agent's note, when an authorized agent decided `requestId` (avatar-decisions.ts). */
   private async avatarDecisionLine(taskId: string | undefined, requestId: string, by?: string): Promise<string> {
     return taskId ? avatarDecidedLine(this.deps.store, { taskId, requestId }, by).catch(() => '') : '';
   }
@@ -2405,7 +2408,7 @@ export class Gateway {
       const signedIn = !!(await this.deps.identity?.session(requestHeaders(req.headers)).catch(() => null));
       res.writeHead(share ? 200 : 404, { 'content-type': 'text/html; charset=utf-8',
         'cache-control': 'no-store', 'referrer-policy': 'no-referrer', 'x-robots-tag': 'noindex, nofollow',
-        'content-security-policy': `default-src 'none'; script-src 'self' ${MATHJAX_SCRIPT_SOURCE}; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' blob:; media-src 'self'; frame-src blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'` });
+        'content-security-policy': SHARED_FILES_CONTENT_SECURITY_POLICY });
       return void res.end(publicFilesHtml(share, { siteName: await this.siteName, signedIn,
         skin: skinOf(await this.deps.store.getSettings('global', 'appearance')) }));
     }
@@ -3457,6 +3460,26 @@ export class Gateway {
           ...(typeof b.message === 'string' ? { message: b.message } : {}), ...(typeof b.where === 'string' ? { where: b.where } : {}),
           ...(typeof b.note === 'string' ? { note: b.note } : {}) });
         return this.json(res, 200, { reported });
+      }
+      // A console page that ran without its own stylesheet, and what it did
+      // about it (web/app.js `// ── One build`, task #1312): counted on one
+      // bug per cause. Same allowance as a person's reports.
+      if (p === '/api/console-reports' && method === 'POST') {
+        const report = readStylesheetReport(await this.body(req));
+        if (typeof report === 'string') return this.json(res, 400, { error: report });
+        const by = actorPrincipal(callerIdentity.actor);
+        if (!this.errorReportAdmission.admit(by)) return this.json(res, 429, { error: 'too many reports; try again later' });
+        const counted = await reportStylesheet(report, { by, userAgent: String(req.headers['user-agent'] ?? ''),
+          serverBuild: consoleBuild(this.deps.staticDir)?.id });
+        return this.json(res, 200, { counted });
+      }
+      // Forget every file this browser kept of tavya: pages it kept before
+      // they were sent never-keep reopen with a stylesheet from 2026-11-30
+      // and the newest script (task #1312). The console asks once per browser
+      // (web/app.js CONSOLE_CACHE_EPOCH) and when it finds such a page.
+      if (p === '/api/console/cache-reset' && method === 'POST') {
+        res.writeHead(204, { 'clear-site-data': '"cache"', 'cache-control': 'no-store' });
+        return void res.end();
       }
       // A person's console preferences, the same on every device they sign in on.
       if (p === '/api/user/preferences' && (method === 'GET' || method === 'PATCH')) {
@@ -6981,8 +7004,8 @@ export class Gateway {
         const task = await store.getTask(elicitationMatch[1]!);
         if (!task || !(await this.authz.check(token, 'task:read', { projectId: task.projectId })).ok) return this.json(res, 404, { error: 'Task not found' });
         // A person reads it as one of those it asks (or not); an agent, by the agents' rule (wiki features/mcp-elicitation § Who answers).
-        // An Avatār's principal alone proves nothing (every fork of it has it, whoever
-        // started it): only a fork tavya started to decide answers as the Avatār.
+        // An authorized agent's principal alone proves nothing (every fork of it has it, whoever
+        // started it): only a fork tavya started to decide answers as the authorized agent.
         const decisionFork = authRecord.kind !== 'human' && authRecord.principal.startsWith('avatar:') && authRecord.taskId && authRecord.taskId !== '*'
           && (await store.getTask(authRecord.taskId))?.params?._avatarRole === 'decide';
         const agentReader = authRecord.kind !== 'human' && authRecord.taskId && authRecord.taskId !== '*'
@@ -6996,7 +7019,7 @@ export class Gateway {
           const content = b.content && typeof b.content === 'object' && !Array.isArray(b.content) ? b.content : undefined;
           try {
             if (agentReader) {
-              // An agent answers only as the Avatār the card was routed to, or for an approval the account's policy makes automatic;
+              // An agent answers only as the authorized agent the card was routed to, or for an approval the account's policy makes automatic;
               // never the asking task's own agent, which is the party being checked.
               const record = await service.get(task.id, elicitationId);
               if (!record) return this.json(res, 404, { error: 'Request not found' });
@@ -7344,7 +7367,7 @@ export class Gateway {
           await api.setTaskPaymentPolicy(token, task.id, body);
           if (this.deps.paymentRegistry || this.deps.payments) {
             const service = new BudgetService(store, this.deps.paymentRegistry ?? this.deps.payments!);
-            // The budget may be a pool (an Avatār's, shared by its forks): what
+            // The budget may be a pool (an authorized agent's, shared by its forks): what
             // now fits anywhere in it is released, each task told of its own.
             const family = (await store.paymentBudgetFamily(task.id)).taskIds;
             for (const memberId of [task.id, ...family.filter((id) => id !== task.id)]) {
@@ -7364,7 +7387,7 @@ export class Gateway {
         return this.json(res, 200, { ...policy, cards,
           canEdit: (!!task.params?.avatar || !['done', 'cancelled', 'failed'].includes(task.lastView?.status ?? ''))
             && (await this.authz.check(token, 'payment:write', { projectId: task.projectId })).ok,
-          // An Avatār's budget is shared by its forks: what all of them spent.
+          // An authorized agent's budget is shared by its forks: what all of them spent.
           spent: (await store.paymentSpent(task.id, !!task.params?.avatar, policy.currency)), released });
       }
       const deliverData = p.match(/^\/api\/tasks\/([^/]+)\/deliver-data$/);
@@ -9204,15 +9227,15 @@ export class Gateway {
         const maintains = async (owner: string | undefined) => !!owner
           && (await this.authz.check(token, PROJECT_OWNER_CAPABILITY, { projectId: owner, organizationId: org })).ok;
         const actingPrincipal = callerTaskId ? `task:${callerTaskId}` : ownerId;
-        /** A task's new card for an app: told to its parent and its project's Avatār, if any. */
+        /** A task's new card for an app: told to its parent and its project's authorized agent, if any. */
         const routeRequest = async (asking: string, c: ServiceConnection) => {
           // A sub-task's new request comes through its parent, whose agent is told (src/platform/sub-task-asks.ts).
           if (c.via && c.status === 'requested' && c.taskId === asking) await api.tellParentOf(asking, { connection: c });
-          // An autonomous project's Avatār may connect it for the project or decline it (wiki features/autonomy).
+          // An autonomous project's authorized agent may connect it for the project or decline it (wiki features/autonomy).
           // Best effort: people are told of the request either way.
           if (c.status === 'requested' && c.taskId === asking && typeof api.routeConnectionRequest === 'function')
             await api.routeConnectionRequest(token, c).catch((error: unknown) =>
-              console.warn(`[autonomy] could not route connection request ${c.id} to the Avatār:`, error instanceof Error ? error.message : error));
+              console.warn(`[autonomy] could not route connection request ${c.id} to the authorized agent:`, error instanceof Error ? error.message : error));
         };
         try {
           if (p === '/api/connections/config') {
@@ -9245,7 +9268,7 @@ export class Gateway {
                 : (await store.userDisplayName(c.ownerId!)) ?? undefined);
               // Who answers its app's questions (wiki features/mcp-elicitation § Answer policy): an account's own setting.
               const answers = c.mcp && !c.grantedConnectionId && !c.instant && (c.ownerId || c.ownerProjectId) ? (await elicitationPolicy(store, c.id)).policy : undefined;
-              // An Avatār called in to decide it (avatar-decisions.ts), for its card.
+              // An authorized agent called in to decide it (avatar-decisions.ts), for its card.
               const decision = c.taskId ? await avatarDecision(store, { taskId: c.taskId, requestId: c.id }, { open: OPEN_CONNECTION.includes(c.status), declined: c.status === 'denied' }) : undefined;
               return { ...c, canManage, ...(mayConnect === undefined ? {} : { mayConnect }), ...(waitingOn ? { waitingOn } : {}), ...(answers ? { elicitationPolicy: answers } : {}),
                 ...(decision ? { avatarDecision: decision } : {}),
@@ -9306,7 +9329,7 @@ export class Gateway {
               connection: service.view(c), ...(refreshed ? { refreshed: true } : {}), detail: refreshed
                 ? `You already asked for this: the same request (${c.id}) is in this task’s Approval requests${cards.get(c.id) === 'expired' ? ', asking again after its last sign-in did not finish' : ''}, now with your reason. Do not ask again; continue independent work, and the task resumes after sign-in.`
                 : c.offers?.length
-                ? `${await this.offeredText(c)} asked to allow it from this task’s Approval requests: only they (or the Avatār they chose) decide. Continue independent work; the task resumes once it is allowed.`
+                ? `${await this.offeredText(c)} asked to allow it from this task’s Approval requests: only they (or the authorized agent they chose) decide. Continue independent work; the task resumes once it is allowed.`
                 : c.reconnects
                 ? 'The account’s owner is asked to sign in again from this task’s Approval requests; the account keeps working meanwhile. Continue independent work; the task resumes after sign-in.'
                 : 'A Connect button is available in this task’s Approval requests. Continue independent work; the task resumes after sign-in.' });
@@ -9383,8 +9406,8 @@ export class Gateway {
             }
             if (action === 'allow') {
               // A task's request answered with a person's own account: its owner
-              // decides, or the Avatār they chose — never organization authority
-              // or the organization's Avatār (wiki features/personal-items).
+              // decides, or the authorized agent they chose — never organization authority
+              // or the organization's authorized agent (wiki features/personal-items).
               if (method !== 'POST') return this.json(res, 405, { error: 'POST /api/connections/:id/allow {account?, action?: task|always|deny}' });
               const mine = ownerId ? await this.offersOf(org, c, ownerId) : [];
               const accountId = typeof b.account === 'string' && b.account ? b.account : c.offers?.length === 1 ? c.offers[0] : mine[0];
@@ -9392,7 +9415,7 @@ export class Gateway {
               const account = (await service.get(org, accountId));
               if (!account.ownerId || account.grantedConnectionId || account.ownerProjectId)
                 return this.json(res, 400, { error: 'Only a person’s own account is allowed this way; a project’s is used by its tasks already' });
-              // Its owner decides, or their Avatār — only what the request asks of them, as their sharing lets it,
+              // Its owner decides, or their authorized agent — only what the request asks of them, as their sharing lets it,
               // and only while they still show it to the asking task's person (src/platform/authz/rules/requests.ts).
               const answer0 = b.action ?? 'task';
               const decider = await this.authz.principalOf(authRecord, token);
@@ -9456,7 +9479,7 @@ export class Gateway {
                 res.once('close', () => { if (!res.writableFinished) gone.abort(); });
                 return this.json(res, 200, await withTiming(trace, () => trace.measure('service.execution', () => service.execute(org, id, callerTaskId, projectId, String(b.tool ?? ''), b.arguments,
                   { role: authRecord.role ?? 'do', signal: gone.signal, asked: (card) => routeRequest(callerTaskId, card),
-                    // An account whose answer policy lets the project's Avatār decide its app's questions (wiki features/mcp-elicitation).
+                    // An account whose answer policy lets the project's authorized agent decide its app's questions (wiki features/mcp-elicitation).
                     ...(typeof api.elicitationAvatar === 'function' ? { elicitationAvatar: (account: ServiceConnection) => api.elicitationAvatar(token, callerTaskId, account) } : {}) }),
                   undefined, undefined, toolFailed)));
               }
@@ -9493,7 +9516,7 @@ export class Gateway {
             } else if (callerTaskId && ['disconnect', 'dismiss'].includes(action) && method === 'POST' && !c.ownerId && c.taskId
               && OPEN_CONNECTION.includes(c.status) && (await maintains((await store.getTask(c.taskId))?.projectId))) {
               // A request of a project's task is also its maintainers' to decline or ignore —
-              // an autonomous project's Avatār among them (wiki features/autonomy).
+              // an autonomous project's authorized agent among them (wiki features/autonomy).
               if (action === 'disconnect') {
                 const declined = await service.disconnect(org, id, `task:${callerTaskId}`);
                 if (c.taskId) await recordAvatarDecision(store, authRecord, { taskId: c.taskId, requestId: id }, 'disconnect', b.reason).catch(() => false);
@@ -10033,7 +10056,7 @@ export class Gateway {
           // Decided already: that is the answer, before whether this caller could have.
           if (asking && asking.status !== 'pending')
             return this.json(res, 409, { error: `credential request ${asking.id} was already ${await decidedText(store, asking)}; nothing to do` });
-          // A person's item is decided by its owner (or the Avatār they chose)
+          // A person's item is decided by its owner (or the authorized agent they chose)
           // alone, never by organization authority (wiki features/personal-items).
           // The asking task's parent may still decline, and anyone it asks may Ignore.
           // Who decides is the engine's (src/platform/authz/rules/requests.ts): the same rule the
@@ -10945,7 +10968,7 @@ export class Gateway {
         }
       }
 
-      // ── a person's own vault items and the Avatār deciding for them (wiki features/personal-items) ──
+      // ── a person's own vault items and the authorized agent deciding for them (wiki features/personal-items) ──
       const userVault = p.match(/^\/api\/user\/vault\/items(?:\/([^/]+)(\/reveal)?)?$/);
       if (userVault || p === '/api/user/personal-avatars') return this.personalVaultRoute(req, res, method, url, callerIdentity, userVault);
       const userConnection = p.match(/^\/api\/user\/connections(?:\/([^/]+))?$/);
@@ -12037,7 +12060,12 @@ export class Gateway {
       const socialImage = site === BRAND ? { path: '/social-card.png', alt: `${BRAND} — ${LANDING_TAGLINE}` } : undefined;
       shell = {
         status: route.kind === 'not-found' ? 404 : 200,
-        headers: indexable && page ? {} : { 'x-robots-tag': 'noindex' },
+        // Never kept: a browser reuses a kept page unasked on Back, a restored
+        // or reopened tab, and that page then runs files of its own release —
+        // or, from before versioned addresses, the newest script beside a
+        // stylesheet from 2026-11-30: grey buttons (task #1312). The page is
+        // small; its scripts and stylesheet are what is kept.
+        headers: { 'cache-control': 'no-store', ...(indexable && page ? {} : { 'x-robots-tag': 'noindex' }) },
         transform: async (data) => {
           // Replacer functions: a price ("$19") is not a replacement pattern.
           const description = escapeHtml(page?.description ?? `Do anything with agents. ${site} gives each task its own agent and computer, with your accounts and card; you approve. Use your Claude or ChatGPT plan.`);
@@ -12711,14 +12739,14 @@ export class Gateway {
   /**
    * Approve or deny a waiting spend as `caller`. An organization's or a
    * project's card is decided with `payment:write` there; a person's only by
-   * its owner — their own session or app grant — or the Avatār they chose
+   * its owner — their own session or app grant — or the authorized agent they chose
    * for it, never organization authority (wiki features/personal-items §
    * Cards); the asking task's parent may still decline it. `always` (a
    * person's card) lets the asking task's person pay with it from now on.
    */
   private async decideSpend(token: string, caller: ScopedToken, identity: CallerIdentity, request: any,
     decision: 'approve' | 'deny', opts: { always?: boolean;
-      /** An Avatār's one-sentence reason (avatar-decisions.ts); ignored from anyone else. */
+      /** An authorized agent's one-sentence reason (avatar-decisions.ts); ignored from anyone else. */
       reason?: unknown } = {}): Promise<{ status: number; body: Record<string, unknown> }> {
     const store = this.deps.store;
     if (!this.deps.paymentRegistry && !this.deps.payments) return { status: 503, body: { error: 'payments are unavailable' } };
@@ -12786,7 +12814,7 @@ export class Gateway {
   /**
    * `POST /api/payments/requests/:id/route`: a spend on a person's card that
    * asks them goes to them — their inbox — and, when the card lets their
-   * Avatār decide, to the Avatār they chose (called for them). Called by the
+   * authorized agent decide, to the authorized agent they chose (called for them). Called by the
    * asking task's own agent turn once; again, it changes nothing.
    */
   private async routeSpend(caller: ScopedToken, request: any): Promise<{ status: number; body: Record<string, unknown> }> {
@@ -12803,7 +12831,7 @@ export class Gateway {
     return { status: 200, body: routed ? { routed: true, ...routed } : { routed: true, again: true } };
   }
 
-  /** Ask a person's card's owner (their inbox; their Avatār when the card says so), once per request. */
+  /** Ask a person's card's owner (their inbox; their authorized agent when the card says so), once per request. */
   private async routeToOwner(request: any, card: import('../autonomy/payments.js').Card): Promise<{ audience: string[]; avatarId?: string } | undefined> {
     const key = `spend-routed:${request.id}`;
     if (await this.deps.store.kvGet(key)) return undefined;
@@ -12821,7 +12849,7 @@ export class Gateway {
    *   another person to let it use their relay (its own agent, or whoever may
    *   edit it);
    * - `POST /api/relay/requests/:id/allow {always?, reason?}` | `/deny {reason?}`: only the
-   *   relay's owner, or the Avatār they chose, decides (reason: its one sentence).
+   *   relay's owner, or the authorized agent they chose, decides (reason: its one sentence).
    */
   private async relayRoute(req: http.IncomingMessage, res: http.ServerResponse, method: string, p: string,
     identity: CallerIdentity, token: string, authRecord: ScopedToken) {
@@ -12980,7 +13008,7 @@ export class Gateway {
    * `/api/user/vault/items[/:id[/reveal]]` and `/api/user/personal-avatars`:
    * a person's own vault. Their session or app grant (the CLI) does
    * everything; an agent acting for them may add a private item, rotate or
-   * narrow, never widen who reaches one, reveal one or choose their Avatār.
+   * narrow, never widen who reaches one, reveal one or choose their authorized agent.
    */
   private async personalVaultRoute(req: http.IncomingMessage, res: http.ServerResponse, method: string, url: URL,
     identity: CallerIdentity, match: RegExpMatchArray | null) {
@@ -13009,7 +13037,7 @@ export class Gateway {
         if (!interactive) return onlyYou('choose who decides for your items');
         const b = await this.body(req);
         if (typeof b.organizationId !== 'string') return this.json(res, 400, { error: 'organizationId required' });
-        if (b.avatarId !== null && typeof b.avatarId !== 'string') return this.json(res, 400, { error: 'avatarId must be an Avatār task id or null' });
+        if (b.avatarId !== null && typeof b.avatarId !== 'string') return this.json(res, 400, { error: 'avatarId must be an authorized agent task id or null' });
         await setPersonalAvatar(store, userId, b.organizationId, b.avatarId);
         return this.json(res, 200, { organizationId: b.organizationId, avatarId: b.avatarId });
       }
@@ -13198,12 +13226,12 @@ export class Gateway {
       const item = raised.itemId ? await vault.get(raised.itemId) : undefined;
       await this.deps.api.tellParentOf(args.taskId, { credential: raised, label: item?.label ?? raised.domain ?? raised.name ?? 'credential' });
     }
-    // An autonomous project's Avatār decides it when it may (wiki features/autonomy).
+    // An autonomous project's authorized agent decides it when it may (wiki features/autonomy).
     // Best effort: people are told of the request either way, so a failure to call
-    // the Avatār in never refuses the agent's request.
+    // the authorized agent in never refuses the agent's request.
     if (raised && typeof this.deps.api?.routeCredentialRequest === 'function')
       await this.deps.api.routeCredentialRequest(token, raised).catch((error: unknown) =>
-        console.warn(`[autonomy] could not route credential request ${raised.id} to the Avatār:`, error instanceof Error ? error.message : error));
+        console.warn(`[autonomy] could not route credential request ${raised.id} to the authorized agent:`, error instanceof Error ? error.message : error));
     return decision;
   }
 
@@ -14261,7 +14289,7 @@ export class Gateway {
    * caller or — with `task=<id>` — for that task as its next turn holds it;
    * `avatar=<id>` (may the caller, or `task`, call it in); `request=<kind>:<id>`
    * with `verb` (approve | deny | dismiss). It explains only what the caller
-   * may see: another task, an Avatār or a request it cannot read is "not found".
+   * may see: another task, an authorized agent or a request it cannot read is "not found".
    */
   private async explainAuthorization(reader: Principal, token: string, url: URL): Promise<{ status: number; body: unknown }> {
     const store = this.deps.store;
@@ -14283,7 +14311,7 @@ export class Gateway {
     }
     if (avatarId) {
       const avatar = await store.getAvatar(avatarId);
-      if (!avatar || !(await readable(avatarId))) return { status: 404, body: { error: `no Avatār ${avatarId} you can see` } };
+      if (!avatar || !(await readable(avatarId))) return { status: 404, body: { error: `no authorized agent ${avatarId} you can see` } };
       const { avatarEnabled } = await import('../platform/avatars.js');
       const task = subject ? await store.getTask(subject) : undefined;
       const person = task ? (await store.taskPersonUserId(task.id)) ?? null : undefined;

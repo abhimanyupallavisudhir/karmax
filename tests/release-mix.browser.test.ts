@@ -15,7 +15,8 @@ import { stubGateway } from './helpers/stub-gateway.js';
 //   ignored, and answered with it whenever a load failed;
 // - a page reused without asking the server (Back, a restored tab) names its
 //   own release's files, and the server answered any it no longer had with
-//   the current one.
+//   the current one. Since #1312 the page is never kept (no-store), so this
+//   one cannot happen to a page served since: tests/stylesheet-heal.browser.test.ts.
 
 declare const window: any, document: any, navigator: any, getComputedStyle: any;
 
@@ -80,12 +81,12 @@ it('the apps\' offline shell: a stylesheet that fails to load once is not answer
   } finally { await context.close(); await s.close(); }
 });
 
-it('a page reused without asking the server (Back) reloads rather than run a newer script', async () => {
+it('Back asks the server for the page again: it runs one release, never a kept page with a newer script', async () => {
   const s = await site();
   const context = await browser.newContext({ serviceWorkers: 'block' });
   try {
     // Release 1. Its script did not stay in the browser's cache (the cache
-    // evicts as it likes; this makes it certain), its page and stylesheet did.
+    // evicts as it likes; this makes it certain), its stylesheet did.
     await context.route('**/app.js*', async (route) => {
       const response = await route.fetch();
       await route.fulfill({ response, headers: { ...response.headers(), 'cache-control': 'no-store' } });
@@ -101,13 +102,13 @@ it('a page reused without asking the server (Back) reloads rather than run a new
     page.on('request', (request) => asked.push(new URL(request.url()).pathname + new URL(request.url()).search));
     await page.goBack();
     await page.waitForLoadState('load');
-    // Back took release 1's page from the cache, unasked, and asked for its script…
-    const r1Script = asked.find((url) => url.startsWith('/app.js?v='));
-    expect(r1Script).toBeTruthy();
-    // …which the server no longer has: before, it answered with release 2's,
-    // and the page ran { script: 'R2', stylesheet: 'R1' }. Now it reloads.
+    // Before #1275 Back reused release 1's page and the server answered its
+    // script's address with release 2's: { script: 'R2', stylesheet: 'R1' }.
+    // #1275 made such a page reload; since #1312 the page is never kept
+    // (no-store), so Back asks for it and gets release 2's at once.
+    expect(asked[0]).toBe('/');
     expect(await running(page)).toEqual({ script: 'R2', stylesheet: 'R2' });
-    expect(asked.filter((url) => url.startsWith('/app.js?v=')).length).toBe(2);
+    expect(asked.filter((url) => url.startsWith('/app.js?v=')).length).toBe(1);
   } finally { await context.close(); await s.close(); }
 });
 

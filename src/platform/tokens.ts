@@ -465,7 +465,7 @@ export class TokenAuthority {
 
   /**
    * The person's delegation of a task widened to `scope` because someone
-   * who may grant it there approved it (task #1307): an Avatār, or a person
+   * who may grant it there approved it (task #1307): an authorized agent, or a person
    * not acting for this one. The task keeps acting for its person — whose
    * tasks Sign out everywhere stops, whose personal items it may use, whose
    * GitHub account it commits as — instead of becoming the approver's. A new

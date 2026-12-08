@@ -66,6 +66,8 @@ import { TASK_WORKFLOW_TASK_TIMEOUT } from '../src/workflows/names.js';
 
 /** Recorded before #1119, a Do turn that asked nothing waited for input. */
 const EXPLICIT_ASKS = 'software-dev-explicit-asks-v1';
+/** A history recorded before EXPLICIT_ASKS lacks this too: it is recorded at the decision, live (#1320). */
+const EXPLICIT_ASKS_LIVE = 'software-dev-explicit-asks-live-v1';
 const input = { taskId: 'task', projectId: 'project', title: 'T', prompt: 'work',
   project: { repos: [] }, confirm: { layers: [] } } as any;
 beforeEach(() => {
@@ -322,7 +324,7 @@ it('WF-14: caps unanswered child nags and leaves a responsive human wait', async
 
 it('WF-4: a turn records its new messages, not the whole conversation', async () => {
   // A conversation whose replies wait for the next message, as every Do turn did before #1119.
-  wf.absentPatches = new Set([EXPLICIT_ASKS]);
+  wf.absentPatches = new Set([EXPLICIT_ASKS, EXPLICIT_ASKS_LIVE]);
   wf.activities.accountPoolSize.mockResolvedValue(0);
   const snapshots = new Map<string, any>();
   const { applyConversationPatch, transcriptOf } = await import('../src/domain/view-publication.js');
@@ -602,7 +604,7 @@ async function continuedRun(taskInput = input) {
 
 it('WF-3/WF-4: signals that reach a continued run before it loads keep their effect', async () => {
   // A conversation whose replies wait for the next message, as every Do turn did before #1119.
-  wf.absentPatches = new Set([EXPLICIT_ASKS]);
+  wf.absentPatches = new Set([EXPLICIT_ASKS, EXPLICIT_ASKS_LIVE]);
   const { next, turns, full } = await continuedRun();
   // The child failed while run 1 continued; the collaboration settles and a
   // person writes before run 2 has loaded the conversation.
@@ -656,7 +658,7 @@ it('WF-3/WF-4: a mode switch that reaches a continued run first is kept and publ
 
 it('WF-3/WF-4: a refused continuation is retried once the run has grown further', async () => {
   // A conversation whose replies wait for the next message, as every Do turn did before #1119.
-  wf.absentPatches = new Set([EXPLICIT_ASKS]);
+  wf.absentPatches = new Set([EXPLICIT_ASKS, EXPLICIT_ASKS_LIVE]);
   const { applyConversationPatch } = await import('../src/domain/view-publication.js');
   const snapshots = new Map<string, any>();
   wf.activities.accountPoolSize.mockResolvedValue(0);
@@ -681,7 +683,7 @@ it('WF-3/WF-4: a refused continuation is retried once the run has grown further'
 
 it('WF-3/WF-4: a run does not continue when its carried input would exceed the payload budget in bytes', async () => {
   // A conversation whose replies wait for the next message, as every Do turn did before #1119.
-  wf.absentPatches = new Set([EXPLICIT_ASKS]);
+  wf.absentPatches = new Set([EXPLICIT_ASKS, EXPLICIT_ASKS_LIVE]);
   wf.activities.accountPoolSize.mockResolvedValue(0);
   wf.activities.releaseTaskRun = vi.fn(async () => 'unpinned');
   let turns = 0;
@@ -1896,7 +1898,7 @@ describe('a turn that ends without a reply (#1114)', () => {
   });
 
   it('keeps histories recorded before #1119: a second silence says so plainly, with Retry, which resumes it', async () => {
-    wf.absentPatches = new Set([EXPLICIT_ASKS]);
+    wf.absentPatches = new Set([EXPLICIT_ASKS, EXPLICIT_ASKS_LIVE]);
     let retried = false;
     const views = drive([{ output: '', providerCompleted: true }, { output: '', providerCompleted: true }, { output: 'Here it is.', providerCompleted: true }],
       (view) => {
@@ -1916,7 +1918,7 @@ describe('a turn that ends without a reply (#1114)', () => {
   });
 
   it('keeps histories recorded before it as they were', async () => {
-    wf.absentPatches = new Set(['software-dev-silent-turn-retry-v1', EXPLICIT_ASKS]);
+    wf.absentPatches = new Set(['software-dev-silent-turn-retry-v1', EXPLICIT_ASKS, EXPLICIT_ASKS_LIVE]);
     const views = drive([{ output: '', providerCompleted: true }]);
     await softwareDevV1_30(withRepo);
     expect(wf.activities.runAgentTurn).toHaveBeenCalledTimes(1);
@@ -2138,12 +2140,22 @@ describe('a Do turn that asks nothing goes to Review (#1119)', () => {
     });
   });
 
-  it('keeps runs started before it (replayed or still going) waiting for input', async () => {
-    wf.absentPatches = new Set([EXPLICIT_ASKS]);
+  it('replays the waits of runs started before it as they were', async () => {
+    wf.absentPatches = new Set([EXPLICIT_ASKS, EXPLICIT_ASKS_LIVE]);
     const views = drive([{ output: REPORT, providerCompleted: true }]);
     await softwareDevV1_30(withRepo(AUTO));
     expect(views[0]).toMatchObject({ stage: 'do', waitingFor: { kind: 'human', detail: REPORT } });
     expect(wf.activities.openRequests).not.toHaveBeenCalled();
+  });
+
+  // thesis #12 (#1320): a run begun before it read it once, at its start, and
+  // so parked every report as Needs input for the rest of its life.
+  it('gives a run started before it the rule at its next turn\'s end', async () => {
+    wf.absentPatches = new Set([EXPLICIT_ASKS]);
+    const views = drive([{ output: REPORT, providerCompleted: true }]);
+    await softwareDevV1_30(withRepo(AUTO));
+    expect(views.find((view) => view.stage === 'do' && view.waitingFor?.kind === 'human')).toBeUndefined();
+    expect(wf.activities.openRequests).toHaveBeenCalled();
   });
 });
 

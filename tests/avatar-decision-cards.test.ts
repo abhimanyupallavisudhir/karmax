@@ -21,9 +21,9 @@ import { avatarDecisionWords } from '../src/domain/avatar-decision.js';
 import { requestAsks } from '../src/domain/task-asks.js';
 
 /**
- * Task #1205: a request an Avatār is called in to decide shows the Avatār at
- * work — "Avatār deciding…" linked to the task it decides in, then "Approved
- * by the Avatār" (or denied) with how far and its one-sentence reason, or that
+ * Task #1205: a request an authorized agent is called in to decide shows the authorized agent at
+ * work — "Authorized agent deciding…" linked to the task it decides in, then "Approved
+ * by the authorized agent" (or denied) with how far and its one-sentence reason, or that
  * it didn't decide (the request is the people's, as always, link kept) — on
  * every route that serves the request, and the asking agent is told which
  * task decided and why. Recorded beside the request (src/platform/avatar-decisions.ts),
@@ -76,7 +76,7 @@ async function person(userId: string, projectId?: string) {
   const caps = await authorization.capabilities(`user:${userId}`, projectId, org);
   return (await tokens.mintPrincipal(`user:${userId}`, caps, projectId, undefined, org)).token;
 }
-/** A task's agent; `principal` an Avatār's (`avatar:<id>`) for its fork. */
+/** A task's agent; `principal` an authorized agent's (`avatar:<id>`) for its fork. */
 async function agent(taskId: string, userId: string, principal = `user:${userId}`) {
   const caps = await authorization.capabilities(`user:${userId}`, shop.id, org);
   return (await tokens.mint({ taskId, profileId: 'do', role: 'do', principal, projectId: shop.id,
@@ -94,9 +94,9 @@ async function running(userId: string, title: string) {
   await store.saveView(task.id, { taskId: task.id, title, workflow: 'just-do', stage: 'do', status: 'active', messages: [], actions: [], state: {} } as any);
   return (await store.getTask(task.id))!;
 }
-/** Abhi's own Avatār, which decides his personal items (wiki features/personal-items). */
+/** Abhi's own authorized agent, which decides his personal items (wiki features/personal-items). */
 async function abhisAvatar() {
-  const avatar = await store.createTask({ projectId: shop.id, title: 'Abhi’s Avatār', workflow: 'just-do', workflowVersion: '1',
+  const avatar = await store.createTask({ projectId: shop.id, title: 'Abhi’s authorized agent', workflow: 'just-do', workflowVersion: '1',
     params: { prompt: 'decide for me', avatar: { callableBy: [], roles: ['confirm'] } }, createdBy: { kind: 'user', userId: 'abhi' } });
   await setPersonalAvatar(store, 'abhi', org, avatar.id);
   return avatar;
@@ -105,7 +105,7 @@ const deciders = async () => (await store.listTasks(shop.id)).filter((task) => t
 const listed = async (taskId: string, id: string) =>
   ((await call(await person('abhi', shop.id), 'GET', `/api/vault/requests?taskId=${taskId}`)).body as any[]).find((request) => request.id === id);
 
-describe('a request an Avatār decides', () => {
+describe('a request an authorized agent decides', () => {
   it('shows it deciding, linked to its task; then what it decided, how far and why — and tells the asking agent which task decided', async () => {
     const avatar = await abhisAvatar();
     const item = await VaultItems.personal(store, broker, 'abhi', directory).save({ type: 'login', label: 'general/apple_id', domains: ['apple.com'],
@@ -118,7 +118,7 @@ describe('a request an Avatār decides', () => {
     const [decider] = await deciders();
     expect(decider).toBeDefined();
     await store.numberTask(decider!.id);
-    expect(decider!.title).toBe(`Avatār: Let Jane’s task #${janes.num} use Abhimanyu’s general/apple_id login?`);
+    expect(decider!.title).toBe(`Authorized agent: Let Jane’s task #${janes.num} use Abhimanyu’s general/apple_id login?`);
     expect(String(decider!.params.prompt)).toMatch(/add "reason": one plain sentence/);
 
     // While it decides: deciding, linked to that task (and still the people's to answer).
@@ -128,7 +128,7 @@ describe('a request an Avatār decides', () => {
     const todos = await api.listTodos(await person('abhi', shop.id), janes.id);
     expect(todos.items.find((todo) => todo.requestId === asked.requestId)?.avatarDecision).toMatchObject({ state: 'deciding', taskId: decider!.id });
 
-    // Another fork of the same Avatār, or a person, records no reason of the Avatār's.
+    // Another fork of the same authorized agent, or a person, records no reason of the authorized agent's.
     expect(await recordAvatarDecision(store, { principal: `avatar:${avatar.id}`, taskId: 'task_other', kind: 'agent' },
       { taskId: janes.id, requestId: asked.requestId }, 'task', 'not its call')).toBe(false);
     expect(await recordAvatarDecision(store, { principal: 'user:abhi', taskId: '*', kind: 'human' },
@@ -143,23 +143,23 @@ describe('a request an Avatār decides', () => {
     const reason = 'Jane ships the iOS build Abhi asked for; it needs the Apple ID.';
     expect(after).toMatchObject({ status: 'granted',
       avatarDecision: { state: 'approved', scope: 'for this task', reason, taskId: decider!.id },
-      decidedBy: { by: `avatar:${avatar.id}`, label: 'Avatār Abhi’s Avatār', taskId: decider!.id, reason } });
+      decidedBy: { by: `avatar:${avatar.id}`, label: 'authorized agent Abhi’s authorized agent', taskId: decider!.id, reason } });
     // The asking agent learns which task decided, and why.
     const note = told.find((entry) => entry.taskId === janes.id)!.text;
-    expect(note).toContain(`was approved (task). Decided by Avatār Abhi’s Avatār in task #${(await store.getTask(decider!.id))!.num} (${JSON.stringify(reason)}).`);
+    expect(note).toContain(`was approved (task). Decided by authorized agent Abhi’s authorized agent in task #${(await store.getTask(decider!.id))!.num} (${JSON.stringify(reason)}).`);
     // Asked to decide it again, the answer names the task too.
     const again = await call(await person('abhi', shop.id), 'POST', `/api/vault/requests/${asked.requestId}/resolve`, { action: 'deny' });
     expect(again.status).toBe(409);
-    expect(again.body.error).toContain(`by Avatār Abhi’s Avatār in task #`);
+    expect(again.body.error).toContain(`by authorized agent Abhi’s authorized agent in task #`);
     // It survives a restart: it is the store's, read again from scratch.
     expect(await readAvatarCall(store, { taskId: janes.id, requestId: asked.requestId })).toMatchObject({ avatarId: avatar.id, taskId: decider!.id,
       decided: { action: 'task', reason } });
   });
 
-  it('names the asking task by id and project: an Avatār in another project, where its #number is another task, cannot mistake it', async () => {
-    // Deploy run 47475053895: the canary's Avatār, in the CEO project, read "task #4" (B, of a Shop project) as its own #4 and denied it.
+  it('names the asking task by id and project: an authorized agent in another project, where its #number is another task, cannot mistake it', async () => {
+    // Deploy run 47475053895: the canary's authorized agent, in the CEO project, read "task #4" (B, of a Shop project) as its own #4 and denied it.
     const ceo = await store.createProject('Home', {}, org);
-    const avatar = await store.createTask({ projectId: ceo.id, title: 'Abhi’s Avatār', workflow: 'just-do', workflowVersion: '1',
+    const avatar = await store.createTask({ projectId: ceo.id, title: 'Abhi’s authorized agent', workflow: 'just-do', workflowVersion: '1',
       params: { prompt: 'decide for me', avatar: { callableBy: [], roles: ['confirm'] } }, createdBy: { kind: 'user', userId: 'abhi' } });
     await store.numberTask(avatar.id);
     await setPersonalAvatar(store, 'abhi', org, avatar.id);
@@ -177,14 +177,14 @@ describe('a request an Avatār decides', () => {
     expect(prompt.trimEnd().endsWith('never quote a secret.')).toBe(true);
   });
 
-  it('says the asking task is of the Avatār\'s own project when it is, and words a task without a number', () => {
+  it('says the asking task is of the authorized agent\'s own project when it is, and words a task without a number', () => {
     const task = { id: 'task_b', num: 4, projectId: 'proj_shop' };
     expect(askingTaskLine(task, 'proj_shop')).toBe('The task this is about: task_b, #4 of this project. '
       + 'Task numbers count per project, so read it by that id (get_task, get_conversation).');
     expect(askingTaskLine({ ...task, num: null }, 'proj_ceo')).toMatch(/^The task this is about: task_b, in project proj_shop\. /);
   });
 
-  it('says so when the Avatār denies, or its task ends without deciding — keeping the link, and leaving the people to decide', async () => {
+  it('says so when the authorized agent denies, or its task ends without deciding — keeping the link, and leaving the people to decide', async () => {
     const avatar = await abhisAvatar();
     const item = await VaultItems.personal(store, broker, 'abhi', directory).save({ type: 'api-key', label: 'Stripe key',
       sharing: { decides: 'avatar' }, secrets: { secret: 's' } });
@@ -192,13 +192,13 @@ describe('a request an Avatār decides', () => {
     const janesAgent = await agent(janes.id, 'jane');
     const first = (await call(janesAgent, 'POST', '/api/vault/requests', { itemId: item.id, mode: 'reveal', why: 'read it' })).body.requestId;
     const [decider] = await deciders();
-    expect(decider!.title).toMatch(/^Avatār: Let Jane’s task #\d+ see Abhimanyu’s Stripe key\?$/);
+    expect(decider!.title).toMatch(/^Authorized agent: Let Jane’s task #\d+ see Abhimanyu’s Stripe key\?$/);
     const denied = await call(await agent(decider!.id, 'abhi', `avatar:${avatar.id}`), 'POST', `/api/vault/requests/${first}/resolve`,
       { action: 'deny', reason: 'A refund needs no plaintext key.' });
     expect(denied.status).toBe(200);
     expect(await listed(janes.id, first)).toMatchObject({ status: 'denied',
       avatarDecision: { state: 'denied', reason: 'A refund needs no plaintext key.', taskId: decider!.id } });
-    expect(told.at(-1)!.text).toMatch(/was denied\. Decided by Avatār Abhi’s Avatār in task #\d+ \("A refund needs no plaintext key\."\)\./);
+    expect(told.at(-1)!.text).toMatch(/was denied\. Decided by authorized agent Abhi’s authorized agent in task #\d+ \("A refund needs no plaintext key\."\)\./);
 
     // A second request; its decision task finishes without deciding.
     const second = (await call(janesAgent, 'POST', '/api/vault/requests', { itemId: item.id, mode: 'use', why: 'charge' })).body.requestId;
@@ -213,7 +213,7 @@ describe('a request an Avatār decides', () => {
     expect((await store.eventsOfType(janes.id, 'avatar.decision-missing')).map((event) => event.payload)).toMatchObject([{ subject: { kind: 'credential', id: second }, forkTaskId: next.id }]);
     expect(await readAvatarCall(store, { taskId: janes.id, requestId: second })).toMatchObject({ taskId: next.id, ended: expect.any(Number) });
     expect(await listed(janes.id, second)).toMatchObject({ avatarDecision: { state: 'stopped', stopped: 'undecided', taskId: next.id } });
-    // Abhi still decides it himself, as he always could; the card then says he did, not the Avatār.
+    // Abhi still decides it himself, as he always could; the card then says he did, not the authorized agent.
     expect((await call(await person('abhi', shop.id), 'POST', `/api/vault/requests/${second}/resolve`, { action: 'once' })).status).toBe(200);
     const byAbhi = await listed(janes.id, second);
     expect(byAbhi.avatarDecision).toBeUndefined();
@@ -235,7 +235,7 @@ describe('a request an Avatār decides', () => {
   });
 });
 
-describe('an Avatār whose decision task fails, and a browsing relay it decides (with #1208’s follow-up)', () => {
+describe('an authorized agent whose decision task fails, and a browsing relay it decides (with #1208’s follow-up)', () => {
   it('a failed decision task is still deciding: called again, the card links the new task; failing twice, it is the people’s with the link kept', async () => {
     await abhisAvatar();
     const item = await VaultItems.personal(store, broker, 'abhi', directory).save({ type: 'api-key', label: 'Shipping key',
@@ -258,14 +258,14 @@ describe('an Avatār whose decision task fails, and a browsing relay it decides 
     expect((await store.eventsOfType(janes.id, 'avatar.decision-called')).map((event) => event.payload.decisionTaskId)).toEqual([first!.id, second.id]);
   });
 
-  it('a browsing relay a person’s Avatār decides: named for what it decides, deciding, then approved for this task with its reason', async () => {
+  it('a browsing relay a person’s authorized agent decides: named for what it decides, deciding, then approved for this task with its reason', async () => {
     const avatar = await abhisAvatar();
     await store.kvSet('relay:settings:abhi', JSON.stringify({ sharing: { decides: 'avatar' } }));
     const janes = await running('jane', 'Price check');
     const asked = await api.requestRelay(janes.id, { owner: 'abhi', why: 'The shop blocks cloud servers.' });
     expect(asked.status).toBe('pending');
     const [decider] = await deciders();
-    expect(decider!.title).toBe(`Avatār: Let Jane’s task #${janes.num} use Abhimanyu’s computer to browse?`);
+    expect(decider!.title).toBe(`Authorized agent: Let Jane’s task #${janes.num} use Abhimanyu’s computer to browse?`);
     const item = async () => (await api.listTodos(await person('abhi', shop.id), janes.id)).items.find((todo) => todo.requestId === asked.requestId);
     expect((await item())?.avatarDecision).toMatchObject({ state: 'deciding', taskId: decider!.id });
     const decided = await call(await agent(decider!.id, 'abhi', `avatar:${avatar.id}`), 'POST', `/api/relay/requests/${asked.requestId}/allow`,
@@ -275,14 +275,14 @@ describe('an Avatār whose decision task fails, and a browsing relay it decides 
   });
 });
 
-describe('the project’s Avatār deciding a permission or an app request', () => {
+describe('the project’s authorized agent deciding a permission or an app request', () => {
   it('a permission request: deciding, then approved for this task with its reason, which the asking agent is told', async () => {
     const autonomy = await api.makeAutonomous(await person('owner', shop.id), shop.id);
     const janes = await running('jane', 'Release 2.0');
     const asked = await api.requestPermission(await agent(janes.id, 'jane'), { capabilities: ['review:approve'], reason: 'Approve my own release review' });
     expect(asked).toMatchObject({ status: 'needs_approval', audience: [`avatar:${autonomy.avatarTaskId}`] });
     const [decider] = await deciders();
-    expect(decider!.title).toMatch(/^Avatār: Let #\d+'s agent approve .*\?$/);
+    expect(decider!.title).toMatch(/^Authorized agent: Let #\d+'s agent approve .*\?$/);
     const route = `/api/permission-requests?organizationId=${org}&taskId=${janes.id}`;
     const read = async () => ((await call(await person('owner', shop.id), 'GET', route)).body as any[])[0];
     expect(await read()).toMatchObject({ status: 'pending', avatarDecision: { state: 'deciding', taskId: decider!.id } });
@@ -292,10 +292,10 @@ describe('the project’s Avatār deciding a permission or an app request', () =
     expect(resolved.status).toBe(200);
     expect(await read()).toMatchObject({ status: 'granted',
       avatarDecision: { state: 'approved', scope: 'for this task', reason: 'The release is the task it was given.', taskId: decider!.id } });
-    expect(told.at(-1)!.text).toMatch(/Approved by Avatār .* in task #\d+ \("The release is the task it was given\."\): this task's do agent may now/);
+    expect(told.at(-1)!.text).toMatch(/Approved by authorized agent .* in task #\d+ \("The release is the task it was given\."\): this task's do agent may now/);
   });
 
-  it('an app connection request: deciding, then declined by the Avatār on its card', async () => {
+  it('an app connection request: deciding, then declined by the authorized agent on its card', async () => {
     const autonomy = await api.makeAutonomous(await person('owner', shop.id), shop.id);
     const janes = await running('jane', 'Answer the shop’s mail');
     const connection = { id: 'conn_gmail', organizationId: org, toolkit: 'gmail', label: 'Gmail', projectIds: [], taskId: janes.id,
@@ -303,7 +303,7 @@ describe('the project’s Avatār deciding a permission or an app request', () =
     await store.kvSet(`service-connection:${connection.id}`, JSON.stringify(connection));
     await api.routeConnectionRequest(await agent(janes.id, 'jane'), connection as any);
     const [decider] = await deciders();
-    expect(decider!.title).toMatch(/^Avatār: #\d+ may connect Gmail\?$/);
+    expect(decider!.title).toMatch(/^Authorized agent: #\d+ may connect Gmail\?$/);
     const read = async () => ((await call(await person('owner', shop.id), 'GET', `/api/connections?taskId=${janes.id}&projectId=${shop.id}`)).body as any[])
       .find((c) => c.id === connection.id);
     expect(await read()).toMatchObject({ status: 'requested', avatarDecision: { state: 'deciding', taskId: decider!.id } });
@@ -314,7 +314,7 @@ describe('the project’s Avatār deciding a permission or an app request', () =
   });
 });
 
-describe('the Avatār call record', () => {
+describe('the authorized agent call record', () => {
   const ref = { taskId: 'task_asking', requestId: 'preq_1' };
   const tasks = new Map<string, any>();
   const fakeStore = () => {
@@ -345,7 +345,7 @@ describe('the Avatār call record', () => {
     }
   });
 
-  it('is nothing for a request no Avatār was called in for, or one a person decided instead', async () => {
+  it('is nothing for a request no authorized agent was called in for, or one a person decided instead', async () => {
     const s = fakeStore();
     expect(await avatarDecision(s, ref, { open: true })).toBeUndefined();
     await recordAvatarCall(s, { requestId: ref.requestId, avatarId: 'av', taskId: 'task_decider', forTaskId: ref.taskId });
@@ -353,15 +353,15 @@ describe('the Avatār call record', () => {
   });
 
   it('words it in one line, for titles, reasons and agents', () => {
-    expect(avatarTitle('#1190 may use general/apple_id?')).toBe('Avatār: #1190 may use general/apple_id?');
-    expect(avatarTitle('x'.repeat(300)).length).toBeLessThanOrEqual(149);
+    expect(avatarTitle('#1190 may use general/apple_id?')).toBe('Authorized agent: #1190 may use general/apple_id?');
+    expect(avatarTitle('x'.repeat(300)).length).toBeLessThanOrEqual(150);
     expect(oneLineReason('  one\n  sentence  ')).toBe('one sentence');
     expect(oneLineReason('a'.repeat(400))!.length).toBe(280);
     expect(oneLineReason(42)).toBeUndefined();
     expect(avatarDecisionWords({ state: 'approved', avatarId: 'av', num: 16, scope: 'for this task', reason: 'It needs it.' }))
-      .toBe('Approved by the Avatār in task #16 (for this task): It needs it.');
-    expect(avatarDecisionWords({ state: 'deciding', avatarId: 'av', num: 16 })).toBe('Avatār deciding in task #16');
-    expect(avatarDecisionWords({ state: 'stopped', stopped: 'undecided', avatarId: 'av', num: 16 })).toBe("The Avatār didn't decide in task #16; people decide");
+      .toBe('Approved by the authorized agent in task #16 (for this task): It needs it.');
+    expect(avatarDecisionWords({ state: 'deciding', avatarId: 'av', num: 16 })).toBe('Authorized agent deciding in task #16');
+    expect(avatarDecisionWords({ state: 'stopped', stopped: 'undecided', avatarId: 'av', num: 16 })).toBe("The authorized agent didn't decide in task #16; people decide");
   });
 
   it('rides along a request\'s "You" item', () => {
