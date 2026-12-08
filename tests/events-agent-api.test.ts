@@ -138,7 +138,7 @@ describe('events through an agent\'s task token', () => {
       const listed = await storeOf();
       expect(listed.map((t: any) => t.id)).toEqual(['project-wiki', 'repair-github-workflow', 'build-planned-issues', 'triage-issues',
         'update-dependencies', 'tag-tasks', 'fix-errors', 'chat-requests', 'avatar']);
-      // Every one but the project's Avatār (saved, never run: tests/judge.test.ts) is an automation.
+      // Every one but the project's authorized agent (saved, never run: tests/judge.test.ts) is an automation.
       expect(listed.filter((t: any) => !t.repeatable).map((t: any) => t.id)).toEqual(['avatar']);
       // Nothing from the store waits for a person at Review: what may change
       // code gets an agent Reviewer, the rest confirms itself.
@@ -194,7 +194,7 @@ describe('events through an agent\'s task token', () => {
     } finally { dev.restore(); maintainer.restore(); }
   });
 
-  it('an agent installs the project’s Avatār only with the authority it grants, and once', async () => {
+  it('an agent installs the project’s authorized agent only with the authority it grants, and once', async () => {
     for (const level of ['developer', 'maintainer']) {
       const a = await agent(level);
       try {

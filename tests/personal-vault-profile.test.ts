@@ -6,7 +6,7 @@ import { appGrantFixture, type AppGrantFixture } from './helpers/app-grants.js';
 /**
  * Profile → Personal through the gateway with real sessions (wiki
  * features/personal-items): a person manages their own vault and chooses the
- * Avatār deciding for it; an agent acting for them may add a private item or
+ * authorized agent deciding for it; an agent acting for them may add a private item or
  * narrow one, never widen, reveal or choose; nobody else sees it.
  */
 let f: AppGrantFixture;
@@ -56,7 +56,7 @@ describe('a person’s own vault', () => {
     expect((await f.call('DELETE', `/api/user/vault/items/${id}`, { bearer })).status).toBe(200);
   });
 
-  it('chooses the Avatār deciding for their items in each organization', async () => {
+  it('chooses the authorized agent deciding for their items in each organization', async () => {
     const avatar = await f.g.store.createTask({ projectId: f.site.id, title: 'Decider', workflow: 'just-do', workflowVersion: '1',
       createdBy: { kind: 'user', userId: f.user.id }, params: { prompt: 'decide for me', avatar: { callableBy: [], roles: ['confirm'] } } });
     const listed = (await f.call('GET', '/api/user/personal-avatars')).body.organizations;
@@ -70,7 +70,7 @@ describe('a person’s own vault', () => {
 });
 
 describe('tavya personal (the CLI signed in as the person)', () => {
-  it('adds, lists, shares, shows and removes their own items, and chooses their Avatār', async () => {
+  it('adds, lists, shares, shows and removes their own items, and chooses their authorized agent', async () => {
     const { access_token: token } = await f.deviceLogin();
     const tavya = (args: string[], input?: string) => new Promise<{ code: number; stdout: string; stderr: string }>((resolve) => {
       const child = spawn(process.execPath, [path.resolve('bin/tavya.js'), ...args], {

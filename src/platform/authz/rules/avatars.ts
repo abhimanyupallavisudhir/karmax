@@ -1,6 +1,6 @@
 /**
- * Calling an Avatār (wiki features/avatars § Callable by): whether a task
- * acting for a person — or for nobody — may fork or call the Avatār in.
+ * Calling an authorized agent (wiki features/avatars § Callable by): whether a task
+ * acting for a person — or for nobody — may fork or call the authorized agent in.
  *
  * Callable by lists people; an agent's task is its person's
  * (`Store.taskPersonUserId`); "Everyone" is every task, a person behind it or
@@ -18,9 +18,9 @@ export interface CallAvatar {
   avatar: Pick<Avatar, 'id' | 'name' | 'ownerUserId' | 'callableBy'> & Partial<Pick<Avatar, 'projectId'>>;
   /** The person the call is for; `null`: for nobody. Default: the principal's person. */
   forPerson?: string | null;
-  /** The project it is called from: an Avatār is called only within its own project. */
+  /** The project it is called from: an authorized agent is called only within its own project. */
   projectId?: string;
-  /** Whether Avatārs are enabled there now (checked by the caller that read it). */
+  /** Whether authorized agents are enabled there now (checked by the caller that read it). */
   enabled?: boolean;
 }
 
@@ -29,9 +29,9 @@ export async function judgeAvatarCall(store: Pick<Store, 'humanAudience'>, actio
   const { avatar } = action;
   const name = `{avatar:${avatar.id}}`;
   if (action.projectId && avatar.projectId && avatar.projectId !== action.projectId)
-    return refused([step('avatar.project', false, `${name} is an Avatār of another project`)], { text: 'an Avatār of this project' });
+    return refused([step('avatar.project', false, `${name} is an authorized agent of another project`)], { text: 'an authorized agent of this project' });
   if (action.enabled === false)
-    return refused([step('avatar.enabled', false, `Avatārs are turned off in ${name}'s project`)], { text: 'Avatārs turned on' });
+    return refused([step('avatar.enabled', false, `Authorized agents are turned off in ${name}'s project`)], { text: 'Authorized agents turned on' });
   if (avatar.callableBy.includes(EVERYONE))
     return allowed(step('avatar.callable', true, `${name} is callable by Everyone`));
   if (!person)
@@ -46,7 +46,7 @@ export async function judgeAvatarCall(store: Pick<Store, 'humanAudience'>, actio
 }
 
 export const callAvatarRule: Rule<CallAvatar> = async (engine, principal, action) => {
-  if (!engine.store) throw new Error('calling an Avatār needs the store');
+  if (!engine.store) throw new Error('calling an authorized agent needs the store');
   const person = action.forPerson === null ? undefined : action.forPerson ?? principal.person;
   return judgeAvatarCall(engine.store, action, person);
 };

@@ -1,6 +1,6 @@
 // Profile → Personal (wiki features/personal-items): a person's own logins and
 // keys, each with its sharing (who sees it, whether their own tasks ask, who
-// decides), the people answered "Always for …", and the Avatār deciding for
+// decides), the people answered "Always for …", and the authorized agent deciding for
 // them per organization. One compact row per item; explanations in tooltips.
 // Run: node web/profile-personal.browser.test.cjs   (PERSONAL_SCREENSHOTS=<dir> also saves a screenshot)
 const assert = require('node:assert/strict');
@@ -65,11 +65,11 @@ const { fakeConsole, launch } = require('../tests/helpers/fake-console.cjs');
     // Explanations live in tooltips, not on the page.
     assert.ok((await github.locator('select[data-sharing="visibility"]').getAttribute('title')).length > 20, 'the visibility select explains itself on hover');
 
-    // The Avatār per organization; none of one's own yet says so.
+    // The authorized agent per organization; none of one's own yet says so.
     const avatars = card.locator('.personal-avatars');
     await avatars.locator('select[data-avatar-org="o"]').waitFor();
     assert.equal(await avatars.locator('select[data-avatar-org="o"]').inputValue(), 'tA');
-    assert.match(await avatars.textContent(), /Side project\s*No Avatār of yours yet/);
+    assert.match(await avatars.textContent(), /Side project\s*No authorized agent of yours yet/);
 
     if (shots) await card.screenshot({ path: path.join(shots, 'profile-personal.png') });
 
@@ -77,7 +77,7 @@ const { fakeConsole, launch } = require('../tests/helpers/fake-console.cjs');
     await github.locator('select[data-sharing="visibility"]').selectOption('private');
     await page.waitForFunction(() => document.querySelector('.personal-row[data-pi="vi1"] select[data-sharing="visibility"]')?.value === 'private');
     assert.deepEqual(posts.at(-1), { id: 'vi1', sharing: { visibility: 'private' } });
-    // Choosing "None: ask me" clears the Avatār.
+    // Choosing "None: ask me" clears the authorized agent.
     await avatars.locator('select[data-avatar-org="o"]').selectOption('');
     await page.waitForFunction(() => true);
     for (let i = 0; i < 50 && !avatarPut; i++) await page.waitForTimeout(20);

@@ -8,12 +8,12 @@ import { taskAuthorityNow } from '../src/platform/task-authority.js';
 import type { AuthorizationSelection, TaskRecord } from '../src/domain/types.js';
 
 /**
- * Who calls an Avatār (wiki features/avatars § Who calls an Avatār): Callable
+ * Who calls an authorized agent (wiki features/avatars § Who calls an authorized agent): Callable
  * by lists people. A task is judged as the person it acts for — the person of
  * its delegation, whose authority it uses — however many agents stand between
- * them, the same when it is made and on every turn after. A fork an Avatār
- * backs is judged as the person it was forked for, never as the Avatār's own
- * person; a task tavya started for nobody calls no Avatār.
+ * them, the same when it is made and on every turn after. A fork an authorized agent
+ * backs is judged as the person it was forked for, never as the authorized agent's own
+ * person; a task tavya started for nobody calls no authorized agent.
  */
 async function fixture() {
   const store = await Store.create(':memory:');
@@ -39,13 +39,13 @@ async function fixture() {
   const maintainer: AuthorizationSelection = { level: 'maintainer', scope: 'projects', projectIds: [project.id] };
   const developer: AuthorizationSelection = { level: 'developer', scope: 'projects', projectIds: [project.id] };
   const owner = await tokenFor('owner');
-  /** The owner's Avatār: Project maintainer, saved without running. */
+  /** The owner's authorized agent: Project maintainer, saved without running. */
   const saveAvatar = async (avatar: Record<string, unknown> = {}, title = 'Atlas', by = 'owner') => api.createTask(
     by === 'owner' ? owner : await tokenFor(by), { projectId: project.id, draft: true,
       title, prompt: `You are ${title}.`, authorization: by === 'owner' ? maintainer : developer, params: { avatar } });
   const forkSpec = (avatarId: string) => ({ 'agent:do': { provider: 'mock', resumeFrom: { taskId: avatarId, role: 'do' } } });
   /** The token a task's main agent works with, minted as a turn mints it:
-   * its delegation's person, or — backed by an Avatār — the Avatār. */
+   * its delegation's person, or — backed by an authorized agent — the authorized agent. */
   const agentToken = async (task: TaskRecord) => {
     const stored = (await store.getTask(task.id))!.params._authorization as { principal?: string; delegationId?: string; capabilities?: string[] };
     const held = stored.capabilities ?? [];
@@ -67,12 +67,12 @@ const liveAvatar = (f: Fixture, task: TaskRecord) => avatarForRole(f.store, { ta
 const holds = async (f: Fixture, task: TaskRecord, capability: string) =>
   (await taskAuthorityNow(f.store, f.authorization, (await f.store.getTask(task.id))!)).capabilities.includes(capability as any);
 
-describe('who calls an Avatār', () => {
+describe('who calls an authorized agent', () => {
   it('judges an agent’s task as its person, through any chain of agents', async () => {
     const f = await fixture();
     const avatar = await f.saveAvatar({ callableBy: ['user:dev'] });
     const parent = await f.api.createTask(await f.tokenFor('dev'), { projectId: f.project.id, draft: true, prompt: 'Plan the release' });
-    // dev's agent makes a task, whose agent makes one forking the Avatār.
+    // dev's agent makes a task, whose agent makes one forking the authorized agent.
     const child = await f.api.createTask(await f.agentToken(parent), { projectId: f.project.id, draft: true, prompt: 'Cut it' });
     expect(child.createdBy).toEqual({ kind: 'task-agent', taskId: parent.id, role: 'do' });
     const grandchild = await f.api.createTask(await f.agentToken(child), { projectId: f.project.id, draft: true,
@@ -94,7 +94,7 @@ describe('who calls an Avatār', () => {
     const forDev = await f.saveAvatar({ callableBy: ['user:dev'] }, 'Dev’s');
     const forOwner = await f.saveAvatar({ callableBy: ['user:owner'] }, 'Owner’s');
     const token = await f.agentToken((await f.store.getTask(coordinator.id))!);
-    // Made for dev: dev's Avatār backs it, when made and on every turn.
+    // Made for dev: dev's authorized agent backs it, when made and on every turn.
     const backed = await f.api.createTask(token, { projectId: f.project.id, draft: true, prompt: 'x', params: f.forkSpec(forDev.id) });
     expect(principalOf(backed)).toBe(`avatar:${forDev.id}`);
     expect(await liveAvatar(f, backed)).toMatchObject({ id: forDev.id });
@@ -105,7 +105,7 @@ describe('who calls an Avatār', () => {
     expect(await liveAvatar(f, plain)).toBeUndefined();
   });
 
-  it('keeps a fork someone else authorized on the Avatār they may call', async () => {
+  it('keeps a fork someone else authorized on the authorized agent they may call', async () => {
     const f = await fixture();
     const avatar = await f.saveAvatar({ callableBy: ['user:lead'] });
     // dev may not call it: dev's fork is an ordinary one…
@@ -123,7 +123,7 @@ describe('who calls an Avatār', () => {
     expect(await holds(f, authorized, 'task:create')).toBe(false);
   });
 
-  it('judges a fork an Avatār backs as the person who forked it, not as the Avatār’s person', async () => {
+  it('judges a fork an authorized agent backs as the person who forked it, not as the authorized agent’s person', async () => {
     const f = await fixture();
     const atlas = await f.saveAvatar({ callableBy: ['@project'] });
     const forDev = await f.saveAvatar({ callableBy: ['user:dev'] }, 'Dev’s');
@@ -132,11 +132,11 @@ describe('who calls an Avatār', () => {
     expect(principalOf(fork)).toBe(`avatar:${atlas.id}`);
     expect(await f.store.taskPersonUserId(fork.id)).toBe('dev');
     const token = await f.agentToken(fork);
-    // Its agent's tasks are dev's: dev's Avatār backs them…
+    // Its agent's tasks are dev's: dev's authorized agent backs them…
     const backed = await f.api.createTask(token, { projectId: f.project.id, draft: true, prompt: 'x', params: f.forkSpec(forDev.id) });
     expect(principalOf(backed)).toBe(`avatar:${forDev.id}`);
     expect(await liveAvatar(f, backed)).toMatchObject({ id: forDev.id });
-    // …and the owner's — Atlas's own person — does not: no trust passed on from Avatār to Avatār.
+    // …and the owner's — Atlas's own person — does not: no trust passed on from authorized agent to authorized agent.
     // Forking it is an ordinary fork, which acts with Atlas's authority, for dev.
     const plain = await f.api.createTask(token, { projectId: f.project.id, draft: true, prompt: 'x', params: f.forkSpec(ownerOnly.id) });
     expect(principalOf(plain)).toBe(`avatar:${atlas.id}`);
@@ -148,16 +148,16 @@ describe('who calls an Avatār', () => {
     expect(await holds(f, plain, 'task:create')).toBe(false);
   });
 
-  it('refuses a request routed to an Avatār in plain words naming the person checked', async () => {
+  it('refuses a request routed to an authorized agent in plain words naming the person checked', async () => {
     const f = await fixture();
     const avatar = await f.saveAvatar({ callableBy: ['user:owner'] });
     const task = await f.api.createTask(await f.tokenFor('dev'), { projectId: f.project.id, draft: true, prompt: 'x' });
     await f.atWork(task);
     await expect(f.api.requestPermission(await f.agentToken(task), { capabilities: ['review:approve'], reason: 'Approve it',
-      audience: [`avatar:${avatar.id}`] })).rejects.toThrow('Avatār "Atlas" can\'t be called for this task: it acts for Dana Dev, who isn\'t on its Callable by list');
+      audience: [`avatar:${avatar.id}`] })).rejects.toThrow('Authorized agent "Atlas" can\'t be called for this task: it acts for Dana Dev, who isn\'t on its Callable by list');
   });
 
-  it('lets a task tavya started for nobody call no Avatār, and says so', async () => {
+  it('lets a task tavya started for nobody call no authorized agent, and says so', async () => {
     const f = await fixture();
     const avatar = await f.saveAvatar({ callableBy: ['@project'] });
     // GitHub recovery: made by tavya, for no person.
@@ -172,7 +172,7 @@ describe('who calls an Avatār', () => {
     const agent = (await f.tokens.mint({ taskId: repair.id, profileId: 'do', role: 'do', principal: 'system:github-recovery',
       projectId: f.project.id, organizationId: 'org_personal', ceiling: held, grantorCaps: held })).token;
     await expect(f.api.requestPermission(agent, { capabilities: ['review:approve'], reason: 'Approve the fix',
-      audience: [`avatar:${avatar.id}`] })).rejects.toThrow('Avatār "Atlas" can\'t be called for this task: no person is behind it, and its Callable by isn\'t Everyone');
+      audience: [`avatar:${avatar.id}`] })).rejects.toThrow('Authorized agent "Atlas" can\'t be called for this task: no person is behind it, and its Callable by isn\'t Everyone');
   });
 
   it('Callable by Everyone: any task calls it, one tavya started for nobody too; Everyone stands alone', async () => {
@@ -196,9 +196,9 @@ describe('who calls an Avatār', () => {
 
   it('routes a request to the project’s judge for the person a task acts for', async () => {
     const f = await fixture();
-    // lead's Avatār (whoever makes one may always call it), callable by dev.
+    // lead's authorized agent (whoever makes one may always call it), callable by dev.
     const judge = await f.saveAvatar({ callableBy: ['user:dev'], roles: ['confirm'] }, 'Judge', 'lead');
-    // The owner created it; dev's authority runs it: dev's Avatār decides its requests.
+    // The owner created it; dev's authority runs it: dev's authorized agent decides its requests.
     const task = await f.api.createTask(f.owner, { projectId: f.project.id, draft: true, prompt: 'x' });
     await f.api.setTaskAuthorization(await f.tokenFor('dev'), task.id, f.developer);
     await f.atWork(task);

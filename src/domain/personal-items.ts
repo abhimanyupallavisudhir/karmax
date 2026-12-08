@@ -11,7 +11,7 @@ import { ValidationError } from '../platform/errors.js';
 /** Who sees a person's item: other people's tasks in their organizations
  * (`organization`), or only the owner's own tasks (`private`). */
 export type PersonalVisibility = 'organization' | 'private';
-/** Who answers asks for it: the owner, or the Avatār they chose for their
+/** Who answers asks for it: the owner, or the authorized agent they chose for their
  * personal items in the asking task's organization. */
 export type PersonalDecider = 'me' | 'avatar';
 /** Plain use (fill, inject, spend, call an app) or plaintext to the agent. */

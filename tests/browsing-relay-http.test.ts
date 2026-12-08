@@ -200,7 +200,7 @@ describe('browsing relays through the gateway', () => {
     for (const token of [await person('owner'), janeAgent, await person('jane')]) {
       const refused = await call(token, 'POST', `/api/relay/requests/${id}/allow`, {});
       expect(refused.status).toBe(403);
-      expect(refused.body.error).toBe('Only Abhimanyu (or the Avatār they chose) can decide browsing through their “computer”: it is Abhimanyu’s own.');
+      expect(refused.body.error).toBe('Only Abhimanyu (or the authorized agent they chose) can decide browsing through their “computer”: it is Abhimanyu’s own.');
     }
     // Abhimanyu allows it, from the item's own action.
     const allow = item.actions[0];
