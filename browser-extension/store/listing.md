@@ -37,7 +37,7 @@ tavya agents do work for you: research, sign-ups, forms, orders, admin. Some of 
 
 • Only sites you allow. Every new site asks you first, on the task in tavya. Email, banking, payments, password managers, government and sign-in sites stay blocked until you allow each one yourself. tavya itself is never open to agents.
 
-• They ask before it matters. Sending a message, buying or paying, deleting, changing account or security settings, posting publicly and uploading a file wait for your “Allow once”. On a site you choose, your tavya Avatār can approve instead.
+• They ask before it matters. Sending a message, buying or paying, deleting, changing account or security settings, posting publicly and uploading a file wait for your “Allow once”. On a site you choose, your tavya authorized agent can approve instead.
 
 • Visible, and one click stops it. The extension's badge counts the agents' tabs, Chrome shows its “started debugging” bar while an agent works, and Stop agents ends everything at once, in every browser you signed in.
 

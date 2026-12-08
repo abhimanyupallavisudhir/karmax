@@ -401,7 +401,7 @@ for (const name of BACKENDS) {
       await f.view(fork.id, { stage: 'do', status: 'failed', error: '502 Bad Gateway' }, NOW - 2 * DAY + HOUR);
       await f.view(fork.id, { stage: 'review', status: 'waiting', waitingFor: { kind: 'human' } }, NOW - DAY);
       // #1186-like: cancelled by the owner's decision while it worked: not a failure, not an example.
-      const decided = await f.task(f.web.id, 'Organization Avatār answers');
+      const decided = await f.task(f.web.id, 'Organization authorized agent answers');
       await f.view(decided.id, { stage: 'do' }, NOW - 3 * DAY);
       await f.view(decided.id, { stage: 'cancelled', status: 'cancelled' }, NOW - 3 * DAY + HOUR);
       // Given up after failing: cancelled while stopped on an error.
@@ -423,7 +423,7 @@ for (const name of BACKENDS) {
       await f.ledger.project();
 
       expect(await f.outcomes()).toMatchObject({ 'Fix agent_steps_pkey': 'landed/pr', 'Harness comparison': 'landed/pr', 'Is the PDF updated?': 'landed/report',
-        'Fork of #3': 'open/working', 'Organization Avatār answers': 'cancelled/decided', 'HOTFIX superseded': 'failed/abandoned', 'Still broken': 'failed/do' });
+        'Fork of #3': 'open/working', 'Organization authorized agent answers': 'cancelled/decided', 'HOTFIX superseded': 'failed/abandoned', 'Still broken': 'failed/do' });
       expect(Object.keys(await f.outcomes())).not.toContain('CEO');
 
       const r = await metricsReport(f.store, f.organization.id, { now: NOW, days: 7 });

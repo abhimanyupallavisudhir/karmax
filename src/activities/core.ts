@@ -902,7 +902,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
     return `\nThe other attempts:\n${lines.join('\n')}\nCompare them before choosing: get_conversation(task_id) shows an attempt's conversation, and import_task_branch(task_id) fetches its branch so you can diff it against this one.`;
   };
   /** The agent spec a Responder's or Reviewer's turn runs with. A task keeps
-   * the routes it was made with; one forking the project's Avatār (made while
+   * the routes it was made with; one forking the project's authorized agent (made while
    * it still answered and reviewed, before 2026-12-02), or any task that is
    * gone, runs as the role's default agent — the plain agent its project's
    * routes now are (wiki features/avatars § The judge) — rather than a fork
@@ -2046,7 +2046,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       // its having none) with it: every re-authorization re-makes or drops it
       // there, while the workflow input keeps the one the task started with.
       // That one only stands in for a task stored with no authorization at all
-      // (tavya-error 4d13b46f42765a30: an Avatār widened #1269 to more projects
+      // (tavya-error 4d13b46f42765a30: an authorized agent widened #1269 to more projects
       // and dropped its delegation; the frozen one, for the first project only,
       // refused every turn).
       delegationId: avatar ? undefined : agentAuthorization ? agentAuthorization.delegationId
@@ -2062,7 +2062,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
     // A turn acting for a person holds what came from them only while they still do: every check of
     // it asks again (TokenAuthority.check, `personBound`). What others gave it — approved permissions and
     // credentials, what it holds that its person did not hold even now — is kept
-    // for the turn. An Avatār's fork, or a task an Avatār authorized, is bounded by the Avatār instead.
+    // for the turn. An authorized agent's fork, or a task an authorized agent authorized, is bounded by the authorized agent instead.
     let beyondPerson: string[] | undefined;
     if (!avatar && !authorizingAvatarId && mintScope.delegationId && deps.authorization && deps.tokens) {
       const person = (await deps.tokens.delegationIdentity(mintScope.delegationId))?.humanUserId;
@@ -5127,7 +5127,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
                 onSpend: async (req: any, outcome: any) => {
                   await record(args.taskId, 'spend.requested', { ...req, status: outcome.status, reason: outcome.reason,
                     ...(outcome.requestId ? { requestId: outcome.requestId } : {}), ...(outcome.ownerUserId ? { ownerUserId: outcome.ownerUserId } : {}) });
-                  // A person's card asks its owner (or their Avatār): the gateway routes it (wiki features/personal-items § Cards).
+                  // A person's card asks its owner (or their authorized agent): the gateway routes it (wiki features/personal-items § Cards).
                   if (outcome.ownerUserId && outcome.status === 'needs_approval' && outcome.requestId && token)
                     await turnPlatformRequest({ token, method: 'POST', path: `/api/payments/requests/${encodeURIComponent(outcome.requestId)}/route`, signal })
                       .catch(async (error: unknown) => { await record(args.taskId, 'spend.route-failed', { requestId: outcome.requestId, error: error instanceof Error ? error.message : String(error) }); });

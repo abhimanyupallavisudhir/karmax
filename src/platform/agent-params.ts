@@ -77,7 +77,7 @@ export function inheritedComputer(parentParams: Record<string, unknown> | undefi
  * as it runs its parent's Computer. A parent whose agent came from a profile
  * passes that profile on instead (`profiles`). Only what a sub-task could set
  * itself carries over: never the parent's resumeFrom (a child starts its own
- * conversation) or Avatār. Undefined when the parent set no agent:do. */
+ * conversation) or authorized agent. Undefined when the parent set no agent:do. */
 export function inheritedAgent(parentParams: Record<string, unknown> | undefined): Partial<AgentSpec> | undefined {
   const spec = parentParams?.['agent:do'];
   if (!spec || typeof spec !== 'object' || Array.isArray(spec)) return undefined;

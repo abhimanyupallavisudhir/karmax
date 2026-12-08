@@ -35,7 +35,7 @@ const scopeOf = (from: Partial<TaskAuthority> | undefined) => ({
  * same selection today. Delegations no longer expire (domain/delegation-expiry.ts),
  * so this is what bounds them: removing someone from a project or organization,
  * or lowering their role, narrows every task they authorized at its next turn,
- * a grant saved without a level too. Anything else (an Avatār's) is unchanged.
+ * a grant saved without a level too. Anything else (an authorized agent's) is unchanged.
  *
  * Vault credentials (`use-credential:…`) are layered on top of a level when a
  * task is granted (KarmaxApi.applyCredentialGrants), never part of its package,

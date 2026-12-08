@@ -14,7 +14,7 @@ const site = context.KarmaxSite;
 
 process.stdout.write(`---
 name: Glossary — tavya's words in plain language (what the console's ⓘ tips say)
-description: "Read before explaining a tavya idea to a person (an Avatār, the Responder, a repeatable task, data, the Inbox…), writing UI or docs text that names one, or adding a new idea: cite these words, and add one here (web/site.js) instead of inventing another name."
+description: "Read before explaining a tavya idea to a person (an authorized agent, the Responder, a repeatable task, data, the Inbox…), writing UI or docs text that names one, or adding a new idea: cite these words, and add one here (web/site.js) instead of inventing another name."
 labels: [glossary, ui, docs, agents]
 importance: 200
 ---

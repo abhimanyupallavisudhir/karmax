@@ -4,11 +4,11 @@
  * Stop, and the log of what each task did where.
  *
  * The browser is a person's own item (wiki features/personal-items): their own
- * tasks use it as its sharing says; anyone else's task asks them (or the Avatār
+ * tasks use it as its sharing says; anyone else's task asks them (or the authorized agent
  * they chose), and organization admins never decide — they can only turn the
  * feature off for their organization. Every site needs the person's allow;
  * sensitive ones start blocked. Sending, buying, deleting, account changes,
- * public posts and uploads ask the person (or, per site, their Avatār) on a
+ * public posts and uploads ask the person (or, per site, their authorized agent) on a
  * card in the task: the same cards an app's questions use
  * (`McpElicitations`, source kind `browser`), so they reach the person's
  * to-do list, For me and push, wait for them, and wake the agent.
@@ -73,7 +73,7 @@ export interface PersonBrowserDeps {
   store: Store;
   hub: BrowserHub;
   elicitations(): McpElicitations | undefined;
-  /** The Avatār a person chose, for a card on a site whose approvals are theirs (api.elicitationAvatar). */
+  /** The authorized agent a person chose, for a card on a site whose approvals are theirs (api.elicitationAvatar). */
   avatar?(token: string, taskId: string, account: { ownerId: string; label: string }): { judge(): Promise<string | undefined>; call(record: McpElicitation): Promise<boolean> };
   /** tavya's own hosts: never open to agents. */
   consoleHosts(): string[];
@@ -196,7 +196,7 @@ export class PersonBrowser {
 
   // ── an agent's command ───────────────────────────────────────────────────
   /**
-   * `person_browser` for a task (`taskId`, its agent `role`, `token` for the Avatār's call):
+   * `person_browser` for a task (`taskId`, its agent `role`, `token` for the authorized agent's call):
    * checks who and where, asks the person when needed, and runs `action` in their browser.
    */
   async run(input: { taskId: string; role: string; token: string; action: string; args: Record<string, unknown>; signal?: AbortSignal }): Promise<BrowserAnswer> {
@@ -294,7 +294,7 @@ export class PersonBrowser {
     return this.setSite(context.owner, verdict.site, { access: 'allowed' }, `user:${context.owner}`);
   }
 
-  /** A consequential action: the person (or, on a site where they chose so, their Avatār) agrees first. */
+  /** A consequential action: the person (or, on a site where they chose so, their authorized agent) agrees first. */
   private async approve(context: Context, action: string, what: { kind: Consequence; label: string; site: string }, settings: BrowserSettings): Promise<void> {
     const verb = action === 'type_text' ? 'Press' : action === 'upload_file' ? 'Upload' : action === 'fill' ? 'Fill' : 'Click';
     const thing = action === 'upload_file' ? `**${what.label}** to` : `**“${what.label}”** on`;
@@ -333,7 +333,7 @@ export class PersonBrowser {
     if (kind === 'share') await this.deps.store.kvSet(grantKey(owner, record.taskId), JSON.stringify({ by, at: Date.now() }));
   }
 
-  /** Answer policy for a browser card: an action on a site whose approvals are the person's Avatār's; everything else the person. */
+  /** Answer policy for a browser card: an action on a site whose approvals are the person's authorized agent's; everything else the person. */
   async answerPolicy(source: { connectionId: string; server: string }): Promise<{ policy: 'ask' | 'avatar'; set: boolean }> {
     const [kind, owner] = source.connectionId.replace(/^browser-/, '').split(':') as [string, string];
     if (kind !== 'action' || !owner) return { policy: 'ask', set: true };

@@ -26,18 +26,18 @@ export const DEFAULT_AVATAR_CALLERS = ['@project'];
 /** Callable by "Everyone": every task, whoever it acts for — a person, their
  * agents, or nobody (tasks tavya starts itself: the error fixer, GitHub
  * recovery, a trigger with no person). Such tasks read untrusted input (CI
- * logs, error reports), so a prompt injection there reaches the Avatār: off
+ * logs, error reports), so a prompt injection there reaches the authorized agent: off
  * unless chosen, on for an autonomous project's, where nobody else could be
- * asked (wiki features/avatars § Who calls an Avatār). */
+ * asked (wiki features/avatars § Who calls an authorized agent). */
 export { EVERYONE };
 
-/** The roles a fork can play, as an Avatār's setting lists them ("Forked
+/** The roles a fork can play, as an authorized agent's setting lists them ("Forked
  * as"): the main agent, a Responder (or an escalation answered), a Reviewer,
  * an agent called in with @. */
 export const AVATAR_ROLES = ['do', 'responder', 'confirm', 'agent'] as const;
 /** What a fork is called for: one of those roles, or `decide` — a request
  * routed to it (permission, authorization, vault credential, app connection),
- * decided by a task the platform starts (`callAvatar`). An ordinary Avatār's
+ * decided by a task the platform starts (`callAvatar`). An ordinary authorized agent's
  * Reviewer role covers it; the project's judge's `approves` duty governs it. */
 export type AvatarRole = typeof AVATAR_ROLES[number] | 'decide';
 const isStoredRole = (role: unknown): role is typeof AVATAR_ROLES[number] => (AVATAR_ROLES as readonly unknown[]).includes(role);
@@ -59,7 +59,7 @@ export function avatarRoleOf(role: string): AvatarRole {
 
 /** Whether an Avatar may be forked to play `role`. The project's judge only
  * decides the requests routed to it, while it approves (never a directed
- * agent, a Responder or a Reviewer); any other Avatār, the roles it lists
+ * agent, a Responder or a Reviewer); any other authorized agent, the roles it lists
  * (none listed: any), its Reviewer deciding the requests routed to it. */
 export function avatarAllows(avatar: Pick<Avatar, 'roles' | 'duties'>, role: string): boolean {
   const purpose = avatarRoleOf(role);
@@ -106,7 +106,7 @@ export function normalizeAvatarSetting(raw: unknown): AvatarSetting | null {
 
 /** What the project's judge may be forked for: its duties while it decides
  * (none until then: src/platform/judge.ts). A task that says it is a judge
- * but is not the project's (`params.judge`) does nothing. Other Avatārs: none. */
+ * but is not the project's (`params.judge`) does nothing. Other authorized agents: none. */
 async function judgeDutiesOf(store: Store, task: TaskRecord): Promise<{ duties?: JudgeDuties }> {
   const judge = await projectJudge(store, task.projectId);
   if (judge?.task.id === task.id) return { duties: judge.active ? judge.duties : { ...NO_DUTIES } };
@@ -182,7 +182,7 @@ export async function avatarAuthorizationCapabilities(
 }
 
 /** Whether a task acting for `userId` (none: tavya made it for nobody) may
- * call the Avatār — Callable by lists people, and an agent's task is its
+ * call the authorized agent — Callable by lists people, and an agent's task is its
  * person's (`Store.taskPersonUserId`); "Everyone" is every task, a person
  * behind it or not. Its own person always may. Groups and teams are resolved
  * live, so a change of membership changes who can call it at once. */
@@ -191,12 +191,12 @@ export async function avatarCallableBy(store: Store, avatar: Pick<Avatar, 'id' |
 }
 
 /** Why a task acting for `userId` (none: tavya made it for nobody) can't call
- * the Avatār, in plain words naming whom it checked. */
+ * the authorized agent, in plain words naming whom it checked. */
 export async function notCallableReason(store: Store, avatar: Pick<Avatar, 'name'>, userId: string | undefined): Promise<string> {
   const name = JSON.stringify(avatar.name);
-  if (!userId) return `Avatār ${name} can't be called for this task: no person is behind it, and its Callable by isn't Everyone`;
+  if (!userId) return `Authorized agent ${name} can't be called for this task: no person is behind it, and its Callable by isn't Everyone`;
   const person = (await store.userDisplayName(userId)) ?? userId;
-  return `Avatār ${name} can't be called for this task: it acts for ${person}, who isn't on its Callable by list`;
+  return `Authorized agent ${name} can't be called for this task: it acts for ${person}, who isn't on its Callable by list`;
 }
 
 /** The Avatar `id` names, when it is an Avatar of this project, Avatars are
