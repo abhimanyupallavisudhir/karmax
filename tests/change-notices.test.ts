@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 import crypto from 'node:crypto';
 import WebSocket from 'ws';
 import { stubGateway } from './helpers/stub-gateway.js';
+import { KarmaxApi } from '../src/platform/api.js';
+import { TokenAuthority } from '../src/platform/tokens.js';
 import { storeBackends, type StoreBackend } from './helpers/store-backends.js';
 import { MAX_RESUME_BYTES, MAX_RESUME_EVENTS } from '../src/gateway/fanout.js';
 import { ChangeNotices, changeNoticeFor, filesChangedByEvent, filesChangedByRequest, writtenScope } from '../src/gateway/change-notices.js';
@@ -97,7 +99,9 @@ describe('what a write addressed', () => {
 });
 
 async function fixture(open: StoreBackend['open']) {
-    const h = await stubGateway({ store: await open() });
+    const store = await open(), tokens = new TokenAuthority(store);
+    // Archive (the write these tests make) is decided by the API (KarmaxApi.setArchived).
+    const h = await stubGateway({ store, tokens, api: new KarmaxApi({ store, tokens, client: {} as any, taskQueue: 'test' }) });
     const organization = await h.store.createOrganization({ name: 'Team', ownerUserId: 'ana' });
     const elsewhere = await h.store.createOrganization({ name: 'Elsewhere', ownerUserId: 'eve' });
     const project = await h.store.createProject('App', {}, organization.id);

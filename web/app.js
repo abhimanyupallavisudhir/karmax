@@ -9114,7 +9114,7 @@ function seriesRow(t, where = '') {
       <div class="task-state" title="${esc(summary)}">${attentionChip(t)}<span class="task-state-more">${esc(summary)}</span></div>
       <div class="task-right">
         ${archived ? '' : `<button class="btn sm" data-runagain="${t.id}">Run again</button>`}
-        ${archiveButtonHtml(t.id, archived, { armed: t.params?.triggerState === 'armed' })}
+        ${archiveButtonHtml(t.id, archived, t.params?.triggerState === 'armed')}
         <button class="icon-btn danger" data-delseries="${t.id}" title="Delete" aria-label="Delete">${ICON.trash}</button>
       </div>
       ${rowAskHtml(t)}
@@ -9166,7 +9166,7 @@ const UNARCHIVE_ICON = '<svg viewBox="0 0 24 24" width="15" height="15" fill="no
 function archiveTitle(archived, armed = false) {
   return archived ? 'Unarchive — restore to the list' : armed ? 'Archive — hide from the list; its trigger stops' : 'Archive — hide from the list';
 }
-function archiveButtonHtml(id, archived, { armed = false } = {}) {
+function archiveButtonHtml(id, archived, armed = false) {
   return archived
     ? `<button class="icon-btn" data-unarchive="${id}" data-shortcut="list.archive" title="${archiveTitle(true)}" aria-label="Unarchive">${UNARCHIVE_ICON}</button>`
     : `<button class="icon-btn" data-archive="${id}" data-shortcut="list.archive" title="${archiveTitle(false, armed)}" aria-label="Archive">${ARCHIVE_ICON}</button>`;
@@ -9194,7 +9194,7 @@ function taskRow(t, { showTags = true, project = false } = {}) {
       <div class="task-state" title="${esc(`${trigger} · ${conceptText('armed')}`)}">${why}${statusHtml('Waiting for trigger', 'waiting')}<span class="task-state-more">${esc(trigger)}</span></div>
       <div class="task-right">
         <button class="btn sm" data-runnow="${t.id}">Run now</button>
-        ${archiveButtonHtml(t.id, false, { armed: true })}
+        ${archiveButtonHtml(t.id, false, true)}
         <button class="icon-btn" data-canceltrig="${t.id}" title="Cancel the trigger — keep it as a draft" aria-label="Cancel trigger">${ICON.close}</button>
       </div>
       ${rowAskHtml(t)}
