@@ -226,3 +226,34 @@ it('reads another task\'s files from the command line, as it has them, never its
   // A viewer may read a task's conversation, so its files too.
   expect((await f.tavya(f.laptop, ['task', 'cat', ref, 'proof.lean'], { token: f.viewer })).stdout).toBe('theorem t : True := trivial\n');
 });
+
+// wiki features/task-titles: without --title a task is named by its prompt (automatically); with it, by the title.
+it('task new takes --title (else the task is named by its prompt), and task rename renames it at any stage', async () => {
+  const f = await cliFixture(cleanups);
+  const run = (args: string[], options?: { token?: string }) => f.tavya(f.laptop, args, options);
+  const auto = await run(['task', 'new', 'Fix the login', '--draft', '--project', f.project.id, '--json']);
+  expect(auto.code, auto.stderr).toBe(0);
+  const autoTask = (await f.store.getTask(JSON.parse(auto.stdout).id))!;
+  expect(autoTask).toMatchObject({ title: 'Fix the login', titleManual: false, params: { prompt: 'Fix the login' } });
+
+  const named = await run(['task', 'new', 'Fix the login on Safari', '--title', 'Safari login', '--draft', '--project', f.project.id, '--json']);
+  expect(named.code, named.stderr).toBe(0);
+  expect((await f.store.getTask(JSON.parse(named.stdout).id))!).toMatchObject({ title: 'Safari login', titleManual: true,
+    params: { prompt: 'Fix the login on Safari' } });
+  // With --prompt the words are the title, as before.
+  const both = await run(['task', 'new', 'Release notes', '--prompt', 'Write the notes for 2.0', '--draft', '--project', f.project.id, '--json']);
+  expect((await f.store.getTask(JSON.parse(both.stdout).id))!).toMatchObject({ title: 'Release notes', titleManual: true });
+
+  const ref = `${autoTask.id}`;
+  const renamed = await run(['task', 'rename', ref, 'Login,', 'finally']);
+  expect(renamed.code, renamed.stderr).toBe(0);
+  expect(renamed.stdout).toContain('Renamed: Login, finally');
+  expect((await f.store.getTask(autoTask.id))!).toMatchObject({ title: 'Login, finally', titleManual: true });
+  const back = await run(['task', 'rename', ref, '--json']);
+  expect(back.code, back.stderr).toBe(0);
+  expect(JSON.parse(back.stdout)).toMatchObject({ title: 'Fix the login', titleManual: false });
+  // A Viewer may not rename it.
+  const viewer = await run(['task', 'rename', ref, 'Mine'], { token: f.viewer });
+  expect(viewer.code).not.toBe(0);
+  expect(viewer.stderr).toContain('task:edit');
+});

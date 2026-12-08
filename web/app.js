@@ -4363,6 +4363,8 @@ function wireAgentBox(box) {
     chosen._sourceTask = task;
     chosen.innerHTML = resumeChosenInner(JSON.parse(stored), task);
     syncForkState();
+    // Its name is now known: the title field can say "Fork of #3: …".
+    box.dispatchEvent(new Event('title-source', { bubbles: true }));
   });
   syncForkState();
   syncAvatar();
@@ -11451,14 +11453,66 @@ async function consumeTaskFormDefaults(projectId, workflow) {
 }
 
 // A waiting task is a real, numbered task already: its page names it and what
-// it waits for. (HTML: escaped here.)
+// it waits for; the title field below the head is its title. (HTML: escaped here.)
 function taskFormTitle(draft) {
   const p = draft?.params || {};
   if (p.triggerState === 'armed' && !isSeries(p) && draft.num != null)
-    return `<span class="task-num">#${draft.num}</span> ${esc(draft.title)} ${statusHtml(triggerSummary(p.triggers) || 'Waiting for trigger', 'waiting', { title: 'Starts by itself when its trigger fires' })}`;
+    return `<span class="task-num">#${draft.num}</span> ${statusHtml(triggerSummary(p.triggers) || 'Waiting for trigger', 'waiting', { title: 'Starts by itself when its trigger fires' })}`;
   if (awaitingApproval(draft) && draft.num != null)
-    return `<span class="task-num">#${draft.num}</span> ${esc(draft.title)} ${awaitingApprovalStatus()}`;
+    return `<span class="task-num">#${draft.num}</span> ${awaitingApprovalStatus()}`;
   return !draft ? 'New task' : p.triggerState === 'armed' || isSeries(p) ? 'Edit task' : restingAvatar(draft) ? 'Edit authorized agent' : 'Edit draft';
+}
+
+// ── title field (wiki features/task-titles) ──────────────────────────────────
+// A task's title, set as its heading rather than a boxed input. Someone's own
+// words are its value; empty, it is automatic: the placeholder shows the title
+// the task gets (derivedTitle, the server's own function), muted, following
+// the prompt as it is typed. Typing makes it someone's; clearing it gives it
+// back. The textarea grows with what it shows (`data-shown`, a grid twin), so a
+// long title wraps like a heading. (HTML: escaped here.)
+function titleFieldHtml(id, { value = '', auto = '', editable = true, cls = '' } = {}) {
+  const placeholder = auto || 'Title';
+  return `<div class="title-field${value ? '' : ' auto'}${auto ? '' : ' untitled'}${cls ? ` ${cls}` : ''}" data-shown="${esc(value || placeholder)}">`
+    + `<textarea id="${esc(id)}" class="title-input" rows="1" maxlength="300" spellcheck="true" aria-label="Title" placeholder="${esc(placeholder)}"${editable ? '' : ' readonly'}>${esc(value)}</textarea></div>`;
+}
+// One line: what a title may hold (Enter saves or moves on, a paste's newlines become spaces).
+function titleText(value) {
+  return String(value ?? '').replace(/\s+/g, ' ').trim();
+}
+// Repaint a title field after its value or automatic title changed.
+function paintTitleField(input, auto) {
+  const field = input.closest('.title-field');
+  if (auto !== undefined) input.placeholder = auto || 'Title';
+  if (/\n/.test(input.value)) input.value = input.value.replace(/\s*\n\s*/g, ' ');
+  field.classList.toggle('auto', !input.value.trim());
+  field.classList.toggle('untitled', input.placeholder === 'Title');
+  field.dataset.shown = input.value || input.placeholder;
+}
+// The task a form's main agent forks, as its automatic title names it:
+// undefined when it forks none, null while that task is not known here yet.
+function formForkSource(root) {
+  const chosen = root?.querySelector('.agent-field[data-agent="do"] .af-resume-chosen, .agent-field[data-agent="unified"] .af-resume-chosen');
+  let id;
+  try { id = JSON.parse(chosen?.dataset.resume || 'null')?.taskId; } catch { id = undefined; }
+  if (!id) return undefined;
+  return (chosen._sourceTask?.id === id ? chosen._sourceTask : taskRecord(id)) || null;
+}
+// The automatic title of the task a form describes, as the server will name it
+// (undefined: not known yet, so the field keeps what it shows).
+function formAutoTitle(root, values, promptName) {
+  const text = (name) => root?.querySelector(`[data-field="${CSS.escape(name)}"]`)?.value;
+  const prompt = promptName ? text(promptName) ?? '' : '';
+  const command = text('command');
+  const fork = formForkSource(root);
+  if (fork === null) return undefined; // not known yet: keep what it shows
+  // A co-ordinator's prompt that is its role text (wireRolePrompt loads it) is named by its role.
+  const box = root?.querySelector('#tf-coordinator');
+  const role = root?.querySelector('.prompt-field textarea[data-field]')?._rolePrompt;
+  const rolePrompt = (box ? box.checked : !!values?.coordinator) && !!role && !!prompt.trim() && prompt.trim() === role.trim();
+  const titles = globalThis.TavyaTaskTitle; // web/task-title.js, from the shell
+  if (!titles) return undefined;
+  const title = titles.derivedTitle({ prompt, command }, { rolePrompt, forkOf: fork });
+  return title === titles.UNTITLED_TASK && !prompt.trim() && !command?.trim() ? '' : title;
 }
 
 // The browser tab's name for a task form page: what it edits, else what the page is.
@@ -11727,6 +11781,11 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
   const avatarSectionTag = `<section class="tf-section tf-avatar">${avatarSectionHtml(values.avatar, judgeForm
     ? { duties: values.judge, can: store?.can || judgeCanText({ ...selectedAuthorization, capabilities: draft?.params?._authorization?.capabilities }) }
     : undefined)}</section>`;
+  // Its title: someone's words, or empty for the automatic one (wiki features/task-titles).
+  // A store task's title is the store's (`#{{issue.number}} …` names each run); a
+  // form moved to another project keeps what was typed.
+  const initialTitle = draft ? (draft.titleManual === false ? '' : draft.title || '') : titleText(opts?.title ?? store?.task?.title ?? '');
+  const initialAuto = draft?.titleManual === false ? draft.title : '';
   const agentSectionHtml = (f) => f === mainAgentField
     ? renderField(f, values[f.name], inherited[f.name], false, undefined, { authority: { html: mainAuthorityHtml, summary: authorizationSummary(selectedAuthorization, authorizationProjects) } })
     : f.type === 'computer' && !templateEdit
@@ -11758,6 +11817,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
         <div class="tf-columns parameter-fields" id="tf-body" data-project-id="${esc(projectId)}">
           <div class="tf-main">
             ${templateEdit ? '' : '<div class="tf-ready" id="tf-ready" role="status" hidden></div>'}
+            ${templateEdit ? '' : `<h1 class="tf-title">${titleFieldHtml('tf-title', { value: initialTitle, auto: initialAuto })}</h1>`}
             ${draft?.id && !templateEdit ? taskCreatorHtml({ taskId: draft.id, creator: recordCreator(draft) }) : ''}
             ${promptField ? renderField(promptField, values[promptField.name], inherited[promptField.name], true) : ''}
             ${judgeForm ? avatarSectionTag : ''}
@@ -11855,7 +11915,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
       carriedStoreForm = { projectId: nextProjectId, id: store.id, params: storeParams };
       return go(storeTaskRoute(nextProjectId, store.id), { replace: true });
     }
-    openTaskForm(wf, undefined, carried.trim(), undefined, { projectId: nextProjectId,
+    openTaskForm(wf, undefined, carried.trim(), undefined, { projectId: nextProjectId, title: titleText($('#tf-title')?.value),
       ...(opts?.share ? { share: { ...opts.share, text: carried.trim() } } : {}) });
   };
   wireProjectPicker($('#tf-project'), moveForm);
@@ -12075,8 +12135,9 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
   // The id of the draft this form is editing. Starts as the passed-in draft; a
   // brand-new task gets one lazily the first time auto-save persists real content.
   let draftId = draft?.id || null;
-  // A store task's title rides the first create too: `#{{issue.number}} …` names each run of its series.
-  const orgSeed = () => ({ ...(store ? { title: store.task.title } : {}), ...(orgRec.id || templateEdit ? {} : { ...(orgRec.params.priority ? { priority: orgRec.params.priority } : {}),
+  // A title someone gave rides the first create (a store task's too: `#{{issue.number}} …`
+  // names each run of its series); none, and the server names it as the field showed.
+  const orgSeed = (st) => ({ ...(st?.title ? { title: st.title } : {}), ...(orgRec.id || templateEdit ? {} : { ...(orgRec.params.priority ? { priority: orgRec.params.priority } : {}),
     ...(orgRec.tags.length ? { tags: orgRec.tags.map(tagPathStr) } : {}) }) });
   const hasPolicy = () => !!(taskCredPolicy.order?.length || taskCredPolicy.on?.length || taskCredPolicy.off?.length);
   // Prompt attachments ride inside `params` (references only), so they flow
@@ -12116,6 +12177,8 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
     if (ctx) body.wikiContext = wikiRefMatches(ctx.value).map((ref) => ref.raw);
     return {
       body, notes: $('#tf-notes')?.value ?? '',
+      // '' is the automatic title; absent on a template's form, which has none.
+      ...($('#tf-title') ? { title: titleText($('#tf-title').value) } : {}),
       authorization: readAuthorizationEditor($('#tf-authorization')),
       // Per-task vault item grants (wiki plans/PLAN-passwords §6) — the credential picker.
       credentialGrants: inheritedVault.error ? undefined : [...vaultOtherGrants, ...[...vaultGrantIds].map((id) => `use-credential:item:${id}`)],
@@ -12124,11 +12187,11 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
   };
   // Whether the user has actually put something worth keeping into a NEW task —
   // guards against spawning empty drafts just from opening the form.
-  const hasContent = ({ body, notes }) => {
+  const hasContent = ({ body, notes, title }) => {
     // Wiki context alone (default or edited) isn't "content" worth a draft — it
     // rides along once there's a real prompt/command. Exclude it from the scan.
     const { wikiContext: _wc, paymentPolicy: _paymentPolicy, ...rest } = body;
-    return notes.trim() !== '' ||
+    return notes.trim() !== '' || !!title ||
       hasPolicy() ||
       formImages.length > 0 ||
       formFiles.length > 0 ||
@@ -12161,6 +12224,14 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
   // newer edit. Chaining guarantees each save sees the previous one's `draftId`/
   // `lastSaved` and lands in order, so the most recent edit always wins.
   let saveChain = Promise.resolve();
+  // The title as last written: a rename is its own request (PATCH …/title), after
+  // the params, so going back to automatic names it by the prompt just saved.
+  let savedTitle = draft ? initialTitle : null;
+  const saveTitle = async (id, st) => {
+    if (st.title === undefined || st.title === savedTitle) return;
+    await api(`/api/tasks/${id}/title`, { method: 'PATCH', body: JSON.stringify({ title: st.title }) });
+    savedTitle = st.title;
+  };
   function persistDraft(st = formState()) {
     if (templateEdit) return saveChain; // a template is saved only by its Save button
     // Snapshot the signature at CALL time (the DOM may be gone by the time this link
@@ -12178,13 +12249,15 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
       if (current) paintSaveState($('#tf-savestate'), 'saving', editInPlace ? 'Saving…' : 'Saving draft…');
       try {
         if (!draftId) {
-          const created = await api(`/api/projects/${projectId}/tasks`, { method: 'POST', body: JSON.stringify({ ...orgSeed(), workflow: wf, params: st.body, notes: st.notes, authorization: st.authorization, credentialGrants: st.credentialGrants, credentialPolicies: st.credentialPolicies, draft: true, allowAttenuation: true }) });
+          const created = await api(`/api/projects/${projectId}/tasks`, { method: 'POST', body: JSON.stringify({ ...orgSeed(st), workflow: wf, params: st.body, notes: st.notes, authorization: st.authorization, credentialGrants: st.credentialGrants, credentialPolicies: st.credentialPolicies, draft: true, allowAttenuation: true }) });
           draftId = created.id;
+          savedTitle = st.title ?? null;
         } else {
           await Promise.all([
             api(`/api/tasks/${draftId}/params`, { method: 'PATCH', body: JSON.stringify({ params: st.body, replace: true, allowAttenuation: true }) }),
             api(`/api/tasks/${draftId}/notes`, { method: 'PATCH', body: JSON.stringify({ notes: st.notes }) }),
           ]);
+          await saveTitle(draftId, st);
           // Authorization is stored inside params, so it must follow the params
           // replacement. Notes use an independent column and can land alongside it.
           await api(`/api/tasks/${draftId}/authorization`, { method: 'PATCH', body: JSON.stringify({ authorization: st.authorization, credentialGrants: st.credentialGrants, credentialPolicies: st.credentialPolicies, allowAttenuation: true }) });
@@ -12256,6 +12329,21 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
   }
   $('#tf-body').addEventListener('input', autoSaveSoon);
   $('#tf-body').addEventListener('change', autoSaveSoon);
+  // The title field's automatic title follows the prompt, the fork it continues
+  // and a co-ordinator's role as they change (wiki features/task-titles).
+  const titleInput = $('#tf-title');
+  if (titleInput) {
+    const syncTitle = () => { if (titleInput.isConnected) paintTitleField(titleInput, formAutoTitle($('#tf-body'), values, promptField?.name)); };
+    for (const type of ['input', 'change', 'title-source']) $('#tf-body').addEventListener(type, syncTitle);
+    // Enter moves on to the prompt; the title is one line.
+    titleInput.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter' || e.isComposing || e.metaKey || e.ctrlKey || e.altKey) return;
+      e.preventDefault();
+      const prompt = promptField && $('#tf-body').querySelector(`[data-field="${CSS.escape(promptField.name)}"]`);
+      if (prompt) { prompt.focus(); prompt.setSelectionRange?.(prompt.value.length, prompt.value.length); }
+    });
+    syncTitle();
+  }
   // The Fork button: the source is picked as in the form (its grants, waiting
   // for it), and that is what the form opened with — not yet worth a draft.
   if (opts?.fork) {
@@ -12289,8 +12377,9 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
     if (draftId) return draftId;
     // Empty form, but the user is organizing it — mint a bare draft to hold the tags.
     const state = formState();
-    const created = await api(`/api/projects/${projectId}/tasks`, { method: 'POST', body: JSON.stringify({ ...orgSeed(), workflow: wf, params: state.body, authorization: state.authorization, credentialGrants: state.credentialGrants, credentialPolicies: state.credentialPolicies, draft: true, allowAttenuation: true }) });
+    const created = await api(`/api/projects/${projectId}/tasks`, { method: 'POST', body: JSON.stringify({ ...orgSeed(state), workflow: wf, params: state.body, authorization: state.authorization, credentialGrants: state.credentialGrants, credentialPolicies: state.credentialPolicies, draft: true, allowAttenuation: true }) });
     draftId = created.id;
+    savedTitle = state.title ?? null;
     refreshTasks();
     return draftId;
   }
@@ -12469,6 +12558,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
           api(`/api/tasks/${draft.id}/params`, { method: 'PATCH', body: JSON.stringify({ params: st.body, replace: true, keepArmed: !draftMode, ...paramsOptions }) }),
           api(`/api/tasks/${draft.id}/notes`, { method: 'PATCH', body: JSON.stringify({ notes: st.notes }) }),
         ]);
+        await saveTitle(draft.id, st);
         await api(`/api/tasks/${draft.id}/authorization`, { method: 'PATCH', body: JSON.stringify({ authorization: st.authorization, credentialGrants: st.credentialGrants, credentialPolicies: st.credentialPolicies, ...authorizationOptions }) });
       } else if (draftId) {
         // Auto-save (or a prior edit) already materialised the draft — update it in place.
@@ -12483,6 +12573,8 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
             api(`/api/tasks/${draftId}/notes`, { method: 'PATCH', body: JSON.stringify({ notes: st.notes }) }),
           ]);
         }
+        // Named before it starts: its workflow keeps the title it started with.
+        await saveTitle(draftId, st);
         await Promise.all([
           api(`/api/tasks/${draftId}/authorization`, { method: 'PATCH', body: JSON.stringify({ authorization: st.authorization, credentialGrants: st.credentialGrants, credentialPolicies: st.credentialPolicies, ...authorizationOptions }) }),
           ...(localCred && hasPolicy()
@@ -12497,13 +12589,13 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
       } else if (hasPolicy()) {
         // Custom per-task credential order/enablement: create as a draft first so the
         // override is persisted BEFORE the workflow starts leasing, then queue.
-        const created = await api(`/api/projects/${projectId}/tasks`, { method: 'POST', body: JSON.stringify({ ...orgSeed(), workflow: wf, params: st.body, notes: st.notes, authorization: st.authorization, credentialGrants: st.credentialGrants, credentialPolicies: st.credentialPolicies, draft: true, attempts: attemptCount, ...createOptions, allowAttenuation: true }) });
+        const created = await api(`/api/projects/${projectId}/tasks`, { method: 'POST', body: JSON.stringify({ ...orgSeed(st), workflow: wf, params: st.body, notes: st.notes, authorization: st.authorization, credentialGrants: st.credentialGrants, credentialPolicies: st.credentialPolicies, draft: true, attempts: attemptCount, ...createOptions, allowAttenuation: true }) });
         draftId = created.id;
         createdWithAttempts = true;
         await api(`/api/organizations/${encodeURIComponent(projectById(projectId)?.organizationId || S.organizationId)}/credentials/policy`, { method: 'POST', body: JSON.stringify({ scope: 'task', taskId: created.id, policy: taskCredPolicy }) });
         primaryId = created.id;
       } else {
-        const created = await api(`/api/projects/${projectId}/tasks`, { method: 'POST', body: JSON.stringify({ ...orgSeed(), workflow: wf, params: st.body, notes: st.notes, authorization: st.authorization, credentialGrants: st.credentialGrants, credentialPolicies: st.credentialPolicies, draft: draftMode, attempts: attemptCount, ...createOptions, ...(computerQuote ? { computerQuote } : {}) }) });
+        const created = await api(`/api/projects/${projectId}/tasks`, { method: 'POST', body: JSON.stringify({ ...orgSeed(st), workflow: wf, params: st.body, notes: st.notes, authorization: st.authorization, credentialGrants: st.credentialGrants, credentialPolicies: st.credentialPolicies, draft: draftMode, attempts: attemptCount, ...createOptions, ...(computerQuote ? { computerQuote } : {}) }) });
         primaryId = created.id;
         createdWithAttempts = true;
       }
@@ -12592,7 +12684,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
           }
           let targetId = draftId || draft?.id;
           if (!targetId) {
-            const created = await api(`/api/projects/${projectId}/tasks`, { method: 'POST', body: JSON.stringify({ ...orgSeed(),
+            const created = await api(`/api/projects/${projectId}/tasks`, { method: 'POST', body: JSON.stringify({ ...orgSeed(st),
               workflow: wf, params: st.body, notes: st.notes, authorization: st.authorization,
               credentialGrants: st.credentialGrants, credentialPolicies: st.credentialPolicies,
               draft: true, attempts: attemptCount, allowAttenuation: true,
@@ -12600,6 +12692,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
             targetId = draftId = created.id;
           } else {
             await api(`/api/tasks/${targetId}/params`, { method: 'PATCH', body: JSON.stringify({ params: st.body, replace: true, allowAttenuation: true }) });
+            await saveTitle(targetId, st);
             await api(`/api/tasks/${targetId}/authorization`, { method: 'PATCH', body: JSON.stringify({
               authorization: st.authorization, credentialGrants: st.credentialGrants,
               credentialPolicies: st.credentialPolicies, allowAttenuation: true,
@@ -12785,6 +12878,56 @@ function renderTaskLoadingPage(rec, error, notStarted = false) {
   $('#task-load-retry')?.addEventListener('click', () => openTask(rec?.id || S.selected, S.taskTab, !!S.viewingAttempt));
 }
 
+// A task page's title: the title field, renamed in place by whoever may edit
+// the task, at any stage — click, type, Enter or leaving it saves, Esc puts it
+// back (wiki features/task-titles). Kept across live repaints while the title
+// is unchanged (data-live-key), so a rename being typed survives them.
+function taskTitleHtml(taskId, title, editable) {
+  if (!editable) return `<h2 class="tp-title">${esc(title)}</h2>`;
+  return `<h2 class="tp-title" id="tp-title" data-live-key="${esc(JSON.stringify([taskId, title]))}" data-task-id="${esc(taskId)}">${
+    titleFieldHtml('tp-title-input', { value: title })}</h2>`;
+}
+function wireTaskTitle(root) {
+  const heading = root?.querySelector('#tp-title');
+  const input = heading?.querySelector('.title-input');
+  if (!input || input.dataset.wired) return;
+  input.dataset.wired = '1';
+  const taskId = heading.dataset.taskId;
+  let saved = input.value, cancelled = false;
+  input.addEventListener('input', () => paintTitleField(input));
+  input.addEventListener('keydown', (e) => {
+    if (e.isComposing) return;
+    if (e.key === 'Enter') { e.preventDefault(); input.blur(); }
+    else if (e.key === 'Escape') {
+      // Esc puts it back and stays on the page (it would otherwise go back).
+      e.preventDefault(); e.stopPropagation();
+      cancelled = true;
+      input.value = saved;
+      paintTitleField(input);
+      input.blur();
+    }
+  });
+  input.addEventListener('blur', async () => {
+    if (cancelled) { cancelled = false; return; }
+    const next = titleText(input.value);
+    if (next === saved) { input.value = saved; paintTitleField(input); return; }
+    try {
+      // Empty gives it back its automatic title, which the server names.
+      const renamed = await api(`/api/tasks/${encodeURIComponent(taskId)}/title`, { method: 'PATCH', body: JSON.stringify({ title: next }) });
+      saved = renamed.title;
+      if (document.activeElement !== input) input.value = saved;
+      paintTitleField(input);
+      for (const record of [taskRecord(taskId), S.view?.taskId === taskId ? S.view : null]) if (record) record.title = saved;
+      syncDocumentTitle();
+      refreshTasks();
+    } catch (error) {
+      toast(error.message, true);
+      input.value = saved;
+      paintTitleField(input);
+    }
+  });
+}
+
 // The config page for a repeatable series: edit its parameters + triggers, see
 // its runs, and Run again. Saved via the same in-place path as a waiting task
 // (updateArmedParams) — the series never runs its own workflow, so there is no
@@ -12806,7 +12949,7 @@ async function renderSeriesPage(rec) {
         <div class="row1">
           <a class="icon-btn" id="tp-back" href="${esc(taskBackRoute())}" data-shortcut="nav.close" title="Back (Esc)">←</a>
           ${rec.num != null ? `<span class="task-num">#${rec.num}</span>` : ''}
-          <h2>${esc(rec.title)}</h2>
+          ${taskTitleHtml(rec.id, rec.title, true)}
           <span class="chip">Repeatable</span>
         </div>
         <div class="meta">
@@ -12840,6 +12983,7 @@ async function renderSeriesPage(rec) {
         <button class="btn primary" id="sd-save">Save changes</button>
       </div></div>
     </div>`;
+  wireTaskTitle(main);
   $('#tp-back').addEventListener('click', plainClick(closeTask));
   wireAgentFields($('#tf-body'));
   wireFieldResets($('#tf-body'), fields);
@@ -14279,7 +14423,7 @@ function renderTaskPage() {
           <div class="row1">
             <a class="icon-btn" id="tp-back" href="${esc(taskBackRoute())}" data-shortcut="nav.close" title="Back to the list (Esc)">←</a>
             ${v.num != null ? `<span class="task-num" title="Task #${v.num} — permalink ${esc(base)}">#${v.num}</span>` : ''}
-            <h2>${esc(v.title)}</h2>
+            ${taskTitleHtml(v.taskId, v.title, !!v.mayEdit)}
           </div>
         </div>
         ${taskBar(v, tab)}
@@ -14295,6 +14439,7 @@ function renderTaskPage() {
   carryReply();
   syncDocumentTitle();
   fitTaskBar(main.querySelector('.tp-bar'));
+  wireTaskTitle(main);
   $('#tp-back').addEventListener('click', plainClick(closeTask));
   // The tabs are real links (Ctrl/⌘-click or middle-click opens the pinned tab in
   // a new browser tab); a plain click switches in place without a refetch.
@@ -24684,6 +24829,11 @@ function wireRolePrompt(root, projectId, draft) {
     shadow();
     const known = await load();
     reset.hidden = !(known && coordinator() && prompt.value.trim() !== known.prompt.trim());
+    // The role's own text names the task by its role (formAutoTitle).
+    if (known && prompt._rolePrompt !== known.prompt) {
+      prompt._rolePrompt = known.prompt;
+      prompt.dispatchEvent(new Event('title-source', { bubbles: true }));
+    }
   };
   const write = (text) => {
     prompt.value = text;

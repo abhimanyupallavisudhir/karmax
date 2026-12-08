@@ -1314,6 +1314,11 @@ export interface TaskRecord {
   projectId: string;
   listId: string;
   title: string;
+  /** true: someone gave the title (a person, an agent or the API) and nothing
+   *  renames it; false: it is the automatic one (derivedTaskTitle), which an
+   *  unstarted task's prompt edits keep following (wiki features/task-titles).
+   *  Absent where a read did not select it: treat as manual. */
+  titleManual?: boolean;
   workflow: string; // workflow definition name
   /**
    * Workflow definition that started the current Temporal execution. Normally
@@ -2076,6 +2081,8 @@ export interface TaskView {
   bookmarks?: BookmarkView[];
   /** The reader may add and remove bookmarks (task:conversation:message). */
   mayBookmark?: true;
+  /** The reader may edit the task (task:edit): rename it in place, among others. */
+  mayEdit?: true;
   messages: Message[];
   /**
    * Per-role conversation transcripts. `messages` above is

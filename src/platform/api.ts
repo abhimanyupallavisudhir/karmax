@@ -54,7 +54,7 @@ import {
   AGENT_QUEUE_WORKFLOW,
 } from '../coordinators/names.js';
 import { templateContent, templateName, templateParams, templateAuthorization } from '../domain/task-templates.js';
-import { derivedTaskTitle, isDerivedTaskTitle } from '../domain/task-title.js';
+import { derivedTaskTitle, forkSourceId, givenTaskTitle, type ForkSource } from '../domain/task-title.js';
 import { landsByPushOnTavya } from '../domain/hosted-repository.js';
 import { assertMessageForms } from '../domain/message-forms.js';
 import { TaskRecord, TaskView, AttentionAsk, Message, Project, TaskInput, ImageRef, FileRef, Tag, SavedView, TaskTemplate, TaskQuery, AgentRole, AgentSpec, AgentAuthority, FieldSpec, Provider, PrincipalRef, ConfirmationPolicy, OrganizationExecutionPolicy, Stage, StageTransition, TaskRecoveryCheckpoint, AuthorizationSelection, mergeQueueDomains, Urgency, DEFAULT_URGENCY, normalizeUrgency, remotePolicyOf, ResourceAccess, ResourceTarget, type Avatar, type InheritedConversation, type TaskCreatedVia, type TaskCreator, type ConfirmConfig, type Repository } from '../domain/types.js';
@@ -2512,7 +2512,10 @@ export class KarmaxApi {
       (await assertQuote(this.routeDeps(), project, applyComputer(await this.deps.store.effectiveProjectConfig(project), ownComputer), quote));
     const priceBy = maxPriceSetter(internal.maxPriceFrom, ownComputer?.maxPriceMicrosPerHour, await this.priceSetter(caller));
 
-    const title = args.title?.trim() || derivedTaskTitle({ ...resolved, coordinator: taskOverrides.coordinator });
+    // A title given is manual: nothing renames it. Without one the task is
+    // named automatically, as the console's title field showed it.
+    const givenTitle = givenTaskTitle(args.title);
+    const title = givenTitle ?? derivedTaskTitle({ ...resolved, coordinator: taskOverrides.coordinator }, (await this.titleForkSource(taskOverrides)));
     const rolePrompt = coordinatorRoleMarker(taskOverrides, String(taskOverrides.prompt ?? resolved.prompt ?? ''));
     const createdBy = args.createdBy ?? (await this.taskCreator(caller, project.id));
     const principal = mainAvatar ? avatarPrincipal(mainAvatar.id) : caller.principal;
@@ -2548,6 +2551,7 @@ export class KarmaxApi {
       let task = (await this.deps.store.createTask({
         projectId: args.projectId,
         title,
+        titleManual: !!givenTitle,
         workflow,
         workflowVersion: manifest.version,
         params: {
@@ -2696,7 +2700,7 @@ export class KarmaxApi {
       const { triggerState: _triggerState, repeatable: _repeatable, runOf: _runOf,
         archived: _archived, draft: _draft, ...copied } = task.params;
       for (let n = 1; n < attemptCount; n++) {
-        let alt = (await this.deps.store.createTask({ projectId: task.projectId, listId: task.listId, title: task.title,
+        let alt = (await this.deps.store.createTask({ projectId: task.projectId, listId: task.listId, title: task.title, titleManual: task.titleManual,
           workflow: task.workflow, workflowVersion: task.workflowVersion, params: { ...copied, draft: true, archived: false },
           parentTaskId: task.parentTaskId, intentId: task.intentId, createdBy: task.createdBy,
           ...(task.createdVia ? { createdVia: task.createdVia } : {}),
@@ -3509,7 +3513,9 @@ export class KarmaxApi {
     if (ended) throw new ValidationError(ended);
     const prompt = typeof input.prompt === 'string' ? input.prompt : '';
     if (!prompt.trim()) throw new ValidationError('a sub-task needs a prompt');
-    const title = (typeof input.title === 'string' && input.title.trim()) || 'sub-task';
+    // Its agent names it, else its prompt does (and keeps doing, while it is a draft).
+    const givenTitle = givenTaskTitle(input.title);
+    const title = givenTitle ?? derivedTaskTitle({ prompt });
     const params = (await subTaskParams(this.deps.store, { projectId: parent.projectId, parentTaskId, params: input.params,
       ...(this.deps.providerConnections ? { computers: this.deps.providerConnections } : {}) }));
     // The draft shows the machine it will run on: its parent's own Computer,
@@ -3521,6 +3527,7 @@ export class KarmaxApi {
       projectId: parent.projectId,
       listId: parent.listId,
       title,
+      titleManual: !!givenTitle,
       workflow: 'software-dev',
       workflowVersion: parent.workflowVersion ?? '1.0.0',
       params: { ...params, ...(computer ? { computer } : {}), prompt, draft: true,
@@ -4535,6 +4542,7 @@ export class KarmaxApi {
       projectId: series.projectId,
       listId: series.listId,
       title: shaped.title,
+      titleManual: series.titleManual !== false,
       workflow: series.workflow,
       workflowVersion: series.workflowVersion,
       params: shaped.params,
@@ -5958,13 +5966,12 @@ export class KarmaxApi {
         mayAttenuate: staysDraft && opts.allowAttenuation === true, accept: opts.acceptAttenuation, fromDefaults,
       }));
     }
-    // Keep the display title tracking the (edited) prompt when it was derived
-    // from the prompt (SPEC §10) — through every edit, an emptied prompt too
-    // ("Task"), so a title once derived stays derived. A title given at
-    // creation stays: a store automation's `#{{issue.number}} {{issue.title}}`
-    // names each of its runs. Written with the params, so an edit refused
-    // there renames nothing.
-    const retitled = isDerivedTaskTitle(task.title, task.params) ? derivedTaskTitle(base) : undefined;
+    // An automatic title follows the (edited) prompt (SPEC §10; wiki
+    // features/task-titles) — through every edit, an emptied prompt too
+    // ("Task"). A manual one stays: someone named it, or a store automation's
+    // `#{{issue.number}} {{issue.title}}` names each of its runs. Written with
+    // the params, so an edit refused there renames nothing.
+    const retitled = task.titleManual === false ? derivedTaskTitle(base, (await this.titleForkSource(base))) : undefined;
     const write = async (params: Record<string, unknown>) => {
       (await this.writeUnstartedParams(taskId, params));
       if (retitled !== undefined && retitled !== task.title) (await this.deps.store.setTaskTitle(taskId, retitled));
@@ -6095,8 +6102,13 @@ export class KarmaxApi {
       // Its bookmarks (wiki features/bookmarks), likewise kept current by every re-read.
       const bookmarks = await this.bookmarks.list(taskId, { ...(viewer ? { caller: this.bookmarkCaller(viewer, taskId) } : {}), view }).catch(() => []);
       const mayBookmark = !!task && (await this.authz.check(token, 'task:conversation:message', { projectId: task.projectId, taskId })).ok;
+      // The task's title is its record's: a rename never reaches its workflow,
+      // whose view keeps the title it started with (wiki features/task-titles).
+      const mayEdit = !!task && (await this.authz.check(token, 'task:edit', { projectId: task.projectId, taskId })).ok;
       return {
         ...view,
+        ...(task ? { title: task.title } : {}),
+        ...(mayEdit ? { mayEdit: true as const } : {}),
         ...(creator ? { creator } : {}),
         ...(todos && (todos.items.length || todos.reviewsForYou.length) ? { todos } : {}),
         ...(bookmarks.length ? { bookmarks } : {}),
@@ -6352,6 +6364,7 @@ export class KarmaxApi {
       projectId: source.projectId,
       listId: source.listId,
       title: source.title,
+      titleManual: source.titleManual !== false,
       workflow: source.workflow,
       workflowVersion: source.workflowVersion,
       params: { ...workflowParams, draft: true, archived: false },
@@ -9559,6 +9572,37 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     return out;
   }
 
+  /** The task this task's main agent forks, as its automatic title names it
+   *  ("Fork of #3: Its title"); undefined when it forks none, or that one is gone. */
+  private async titleForkSource(params: Record<string, unknown> | undefined): Promise<ForkSource | undefined> {
+    const id = forkSourceId(params);
+    const source = id ? await this.deps.store.getTask(id) : undefined;
+    return source ? { num: source.num ?? null, title: source.title } : undefined;
+  }
+
+  /**
+   * Rename a task, at any stage (wiki features/task-titles): the title becomes
+   * manual, and nothing renames it again. An empty title gives it back its
+   * automatic one, which an unstarted task's prompt keeps following. Every
+   * attempt of the task is renamed. It touches neither the prompt nor the
+   * agents: a running task is not told.
+   */
+  async renameTask(token: string, taskId: string, rawTitle: unknown): Promise<TaskRecord> {
+    const task = (await this.deps.store.getTask(taskId));
+    (await this.require(token, 'edit_task', { projectId: task?.projectId, taskId }));
+    if (!task) throw new NotFoundError(`no task ${taskId}`);
+    if (rawTitle !== null && rawTitle !== undefined && typeof rawTitle !== 'string') throw new ValidationError('title must be a string');
+    const given = givenTaskTitle(rawTitle);
+    const attempts = ((await this.deps.store.attemptGroup(task.intentId ?? task.id))?.attempts ?? []).filter((attempt) => attempt.projectId === task.projectId);
+    for (const attempt of attempts.length ? attempts : [task]) {
+      const title = given ?? derivedTaskTitle(attempt.params, (await this.titleForkSource(attempt.params)));
+      (await this.deps.store.setTaskTitle(attempt.id, title, !!given));
+    }
+    // Open pages hear of it from the gateway's change notice; a running task's
+    // view takes its title from here (getTaskView), never from its workflow.
+    return (await this.deps.store.getTask(taskId))!;
+  }
+
   /** Branch a source agent into an independent task/session; the source is never mutated.
    *
    * `reauthorize` starts the fork from the grants the source task ended with —
@@ -9605,7 +9649,8 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     };
     const created = await this.createTask(token, {
       projectId: source.projectId,
-      title: args.title ?? `Fork of #${source.num ?? source.id} ${role}`,
+      // Unnamed, it is "Fork of #3: Its title" (derivedTaskTitle), as its form shows.
+      ...(args.title !== undefined ? { title: args.title } : {}),
       workflow: 'software-dev',
       ...(args.draft ? { draft: true } : {}),
       ...(resend?.images?.length ? { images: resend.images } : {}),
