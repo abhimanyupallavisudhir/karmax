@@ -6,7 +6,7 @@
  *
  * Every access decision tavya makes goes through it: the gateway's route gate,
  * each platform tool, the decisions people and agents take on requests, owner-
- * only personal items, calling an Avatār, and the flags the console shows
+ * only personal items, calling an authorized agent, and the flags the console shows
  * buttons by (so what is shown and what works cannot disagree). The principal
  * is resolved once (principal.ts); each action is judged by one rule (rules/).
  *

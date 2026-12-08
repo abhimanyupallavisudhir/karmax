@@ -72,7 +72,7 @@ export interface PlatformToolContext {
     shortfall?: number;
     requestId?: string;
     cardId?: string;
-    /** The card is this person's own: they (or their Avatār) decide what it asks. */
+    /** The card is this person's own: they (or their authorized agent) decide what it asks. */
     ownerUserId?: string;
     fundingUrl?: string;
   }>;

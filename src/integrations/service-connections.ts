@@ -107,10 +107,10 @@ export interface ServiceConnection {
    * connected before it existed: `LEGACY_ACCOUNT_SHARING`. */
   sharing?: PersonalSharing;
   /** A task's card: the people's accounts it asks to use (Allow), each decided
-   * by its owner or the Avatār they chose — never by organization authority. */
+   * by its owner or the authorized agent they chose — never by organization authority. */
   offers?: string[];
   /** A task's grant of a person's account: who allowed it (`user:<owner>`, or
-   * `avatar:<id>`, which it holds only while that Avatār still decides for them). */
+   * `avatar:<id>`, which it holds only while that authorized agent still decides for them). */
   grantedBy?: string;
   /** A sub-task's request: the parent it came through, and its agent's note. */
   via?: Via;
@@ -119,9 +119,9 @@ export interface ServiceConnection {
  * the installation's GitHub App; `githubAccountId` pins the account used. */
 export interface McpServer extends RemoteMcpTransport { auth: 'oauth' | 'none' | 'github'; githubAccountId?: string; registry?: { name: string; version: string } }
 type OpenMcp = typeof openRemoteMcp;
-/** Who makes an app call, and what tells their task's parent or Avatār of a card it opens. */
+/** Who makes an app call, and what tells their task's parent or authorized agent of a card it opens. */
 export interface SignInContext { role?: string; signal?: AbortSignal; asked?: (card: ServiceConnection) => Promise<void>;
-  /** The project's Avatār, for an account whose answer policy lets it decide the app's questions (wiki features/mcp-elicitation § Answer policy). */
+  /** The project's authorized agent, for an account whose answer policy lets it decide the app's questions (wiki features/mcp-elicitation § Answer policy). */
   elicitationAvatar?: (account: ServiceConnection) => AskInput['avatar'] }
 /** The installation's GitHub App, as a person's GitHub sign-in. */
 export interface GitHubSignIn {
@@ -400,7 +400,7 @@ export class ServiceConnections {
    * its parents'), 1 its person's own, 2 the project's (or shared with it), 4
    * another member's that they show the organization. A person's account
    * reaches nobody once its owner left the organization. `usable`: the task
-   * may use it now; otherwise its owner (or their Avatār) is asked.
+   * may use it now; otherwise its owner (or their authorized agent) is asked.
    */
   private async reach(c: ServiceConnection, at: { chain: string[]; projectId: string; person?: string }): Promise<Reach | undefined> {
     if (!this.isAccount(c) || c.instant) return undefined;
@@ -781,7 +781,7 @@ export class ServiceConnections {
   /**
    * A task's open request answered with a person's existing account: it
    * becomes the task's grant of that account. `by` decided it (the gateway
-   * checked they may: the owner, or the Avatār they chose). Call it holding
+   * checked they may: the owner, or the authorized agent they chose). Call it holding
    * the request's lock.
    */
   private async grantTo(c: ServiceConnection, account: ServiceConnection, by: string): Promise<ServiceConnection> {
@@ -800,7 +800,7 @@ export class ServiceConnections {
   }
   /**
    * Allow a task's request with a person's account (wiki features/personal-items):
-   * `by` is its owner (`user:<id>`) or the Avatār they chose (`avatar:<id>`),
+   * `by` is its owner (`user:<id>`) or the authorized agent they chose (`avatar:<id>`),
    * which the gateway checked. `always`: the asking task's person's tasks use
    * it without asking from now on (their own: `ownTasks: allow`).
    */
@@ -814,7 +814,7 @@ export class ServiceConnections {
     });
     return this.view(granted);
   }
-  /** The owner (or their Avatār) says no to their account for a task's
+  /** The owner (or their authorized agent) says no to their account for a task's
    * request: it is no longer offered; a request left offering none is declined. */
   async declineOffer(org: string, cardId: string, accountId: string, by: string) {
     const left = await this.locked(cardId, async () => {
@@ -1013,9 +1013,9 @@ export class ServiceConnections {
       throw new ConnectionError(`This account has not been shared with this task or project${askable
         ? `: it is ${(await this.store.userDisplayName(c.ownerId!)) ?? 'a member'}’s. Ask for it with request_connection({connection: "${c.id}", why})` : ''}`, 403);
     }
-    // A grant an Avatār gave holds while it still decides for the account's owner.
+    // A grant an authorized agent gave holds while it still decides for the account's owner.
     if (c.grantedBy?.startsWith('avatar:') && (await personalAvatar(this.store, c.ownerId!, org))?.id !== c.grantedBy.slice('avatar:'.length))
-      throw new ConnectionError(`The Avatār that allowed this account no longer decides for its owner: ask for it again with request_connection`, 403);
+      throw new ConnectionError(`The authorized agent that allowed this account no longer decides for its owner: ask for it again with request_connection`, 403);
     const account = c.grantedConnectionId && c.status === 'active' ? (await this.get(org, c.grantedConnectionId)) : c;
     if (c.status !== 'active' || account.ownerId !== c.ownerId || account.status !== 'active' || !(account.mcp || account.sessionId))
       throw new ConnectionError(`Reconnect this account in ${c.ownerProjectId ? 'Project settings' : 'Settings'} → Connected apps before using it`, 409);

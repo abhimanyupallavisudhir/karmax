@@ -1,9 +1,9 @@
 /**
  * Who decides for a person's own item (wiki features/personal-items § Who
  * decides): its owner — their own session or app grant, never an agent acting
- * for them — or the Avatār they chose for their personal items in that
+ * for them — or the authorized agent they chose for their personal items in that
  * organization. Organization authority (`credential:*`, `payment:write`), a
- * project's maintainers and the organization's or project's Avatār (the judge)
+ * project's maintainers and the organization's or project's authorized agent (the judge)
  * never do.
  */
 import type { Avatar } from '../domain/types.js';
@@ -22,16 +22,16 @@ type DeciderStore = AvatarStore & Pick<Store, 'getTask'>;
 
 /** Why `avatar` cannot decide for `userId`'s personal items in `organizationId`; undefined when it can. */
 function unfit(avatar: Avatar | undefined, userId: string, organizationId: string): string | undefined {
-  if (!avatar) return 'no such Avatār';
-  if (avatar.ownerUserId !== userId) return `Avatār ${JSON.stringify(avatar.name)} isn't yours`;
-  if (avatar.organizationId !== organizationId) return `Avatār ${JSON.stringify(avatar.name)} is in another organization`;
-  if (avatar.duties) return `Avatār ${JSON.stringify(avatar.name)} is its project's Avatār, which never decides for personal items`;
-  if (!avatarAllows(avatar, 'decide')) return `Avatār ${JSON.stringify(avatar.name)} can't decide requests: let it be forked as a Reviewer`;
+  if (!avatar) return 'no such authorized agent';
+  if (avatar.ownerUserId !== userId) return `Authorized agent ${JSON.stringify(avatar.name)} isn't yours`;
+  if (avatar.organizationId !== organizationId) return `Authorized agent ${JSON.stringify(avatar.name)} is in another organization`;
+  if (avatar.duties) return `Authorized agent ${JSON.stringify(avatar.name)} is its project's authorized agent, which never decides for personal items`;
+  if (!avatarAllows(avatar, 'decide')) return `Authorized agent ${JSON.stringify(avatar.name)} can't decide requests: let it be forked as a Reviewer`;
   return undefined;
 }
 
-/** The Avatār deciding for `userId`'s personal items in `organizationId`,
- * judged now: still theirs, still able to decide, Avatārs still enabled
+/** The authorized agent deciding for `userId`'s personal items in `organizationId`,
+ * judged now: still theirs, still able to decide, authorized agents still enabled
  * there, and its person still a member. Else none: asks go to the person. */
 export async function personalAvatar(store: AvatarStore, userId: string, organizationId: string): Promise<Avatar | undefined> {
   const id = await personalAvatarId(store, userId, organizationId);
@@ -42,7 +42,7 @@ export async function personalAvatar(store: AvatarStore, userId: string, organiz
   return (await avatarEnabled(store as Store, avatar)) ? avatar : undefined;
 }
 
-/** Choose (or with `null` clear) the Avatār deciding for a person's items in an organization. */
+/** Choose (or with `null` clear) the authorized agent deciding for a person's items in an organization. */
 export async function setPersonalAvatar(store: Pick<Store, 'kvGet' | 'kvSet' | 'kvDelete' | 'getAvatar' | 'hasOrganizationMembershipAsync'>,
   userId: string, organizationId: string, avatarId: string | null): Promise<void> {
   if (!(await store.hasOrganizationMembershipAsync(organizationId, userId))) throw new NotFoundError(`you are not a member of ${organizationId}`);
@@ -53,11 +53,11 @@ export async function setPersonalAvatar(store: Pick<Store, 'kvGet' | 'kvSet' | '
 }
 
 /** Who among the deciders `caller` is for `owner`'s item: the owner
- * themself, their chosen Avatār's fork, or neither.
+ * themself, their chosen authorized agent's fork, or neither.
  *
- * Every fork of an Avatār carries its principal, whoever started it and for
+ * Every fork of an authorized agent carries its principal, whoever started it and for
  * whatever role, so the principal alone proves nothing: anyone who may call
- * the Avatār could start one and approve their own request with it. Only a
+ * the authorized agent could start one and approve their own request with it. Only a
  * fork tavya itself started to decide for this owner counts (`callAvatar(…,
  * 'decide', {person: owner})`: `_avatarRole` is platform metadata no caller can
  * set, and `calledFor` names the person it was called for). */
@@ -67,7 +67,7 @@ export async function personalDecider(store: DeciderStore, caller: ScopedToken, 
     () => personalAvatar(store, owner, organizationId))).decider;
 }
 
-/** Whether `taskId` is a fork tavya started for `owner`'s Avatār to decide a request of theirs. */
+/** Whether `taskId` is a fork tavya started for `owner`'s authorized agent to decide a request of theirs. */
 export async function isOwnersDecisionFork(store: Pick<Store, 'getTask'>, taskId: string | undefined, owner: string): Promise<boolean> {
   const params = taskId ? (await store.getTask(taskId))?.params as Record<string, any> | undefined : undefined;
   return params?._avatarRole === 'decide' && params?._authorization?.calledFor === owner;
@@ -76,7 +76,7 @@ export async function isOwnersDecisionFork(store: Pick<Store, 'getTask'>, taskId
 /** "Only Abhimanyu can decide use of their “GitHub” login." */
 export async function ownerOnlyText(store: Pick<Store, 'userDisplayName'>, owner: string, label: string, what = 'use of'): Promise<string> {
   const name = (await store.userDisplayName(owner)) ?? 'its owner';
-  return `Only ${name} (or the Avatār they chose) can decide ${what} their “${label}”: it is ${possessive(name)} own.`;
+  return `Only ${name} (or the authorized agent they chose) can decide ${what} their “${label}”: it is ${possessive(name)} own.`;
 }
 
 /** "Let Jane’s task #42 pay 12.00 USD at example.com with Abhimanyu’s Visa?":

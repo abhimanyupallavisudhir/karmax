@@ -202,6 +202,6 @@ describe('my_authorization tool', () => {
     expect(tool).toBeDefined();
     expect(Object.keys((tool!.parameters as any).properties)).toEqual(['method', 'path',
       // explain arguments: the same decision as GET /api/authorization/explain
-      'capability', 'task_id', 'project_id', 'avatar_id', 'request', 'verb']);
+      'capability', 'task_id', 'project_id', 'authorized_agent_id', 'avatar_id', 'request', 'verb']);
   });
 });

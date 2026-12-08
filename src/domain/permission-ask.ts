@@ -5,7 +5,7 @@ import { capabilityPhrase } from '../platform/capabilities.js';
  * that shows one uses: the console's approval card and For me row (through the
  * `ask` the gateway projects on each request), the inbox, browser and phone
  * notifications (the `ask` of its permission.approval-requested event), and the
- * messages that ask grantor tasks, Avatārs or a sub-task's parent to decide.
+ * messages that ask grantor tasks, authorized agents or a sub-task's parent to decide.
  *
  * A request adds capabilities, projects (the task's existing authority, at its
  * level, extended there), or both; the question names each it adds and never

@@ -1,5 +1,5 @@
 // The "Created by" line on a task's Parameters: a person (by name, or You), a
-// task's agent linked to its task, an Avatār, or tavya's own automation, and
+// task's agent linked to its task, an authorized agent, or tavya's own automation, and
 // the app or token it came through when that was not the console.
 // Run: node web/task-creator.test.cjs
 const fs = require('fs');
@@ -67,7 +67,7 @@ const hidden = taskCreatorHtml(view({ createdBy: { kind: 'task-agent', taskId: '
 ok(text(hidden) === 'Created by Agent 3h ago' && !hidden.includes('<a '), 'a task the reader may not read is neither named nor linked');
 
 const avatar = taskCreatorHtml(view({ createdBy: { kind: 'avatar', avatarId: 'av' }, task: { id: 'av', projectId: 'p1', num: 5, title: 'Ops' } }));
-ok(text(avatar).startsWith('Created by Avatār #5 Ops') && avatar.includes('href="/acme/p1/tasks/5"'), `an Avatār, linked: ${text(avatar)}`);
+ok(text(avatar).startsWith('Created by authorized agent #5 Ops') && avatar.includes('href="/acme/p1/tasks/5"'), `an authorized agent, linked: ${text(avatar)}`);
 
 const trigger = taskCreatorHtml(view({ via: { kind: 'system', principal: 'system:triggers' } }));
 ok(text(trigger) === 'Created by tavya via Trigger 3h ago', `tavya's automation: ${text(trigger)}`);

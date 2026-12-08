@@ -42,7 +42,7 @@ export type TaskCreatedVia =
   | { kind: 'system'; principal: string };
 
 /** A task's creator as a reader sees it (TaskView.creator). `task` is the task
- *  whose agent — or the Avatār — created it, named only to a reader who may
+ *  whose agent — or the authorized agent — created it, named only to a reader who may
  *  read that task. */
 export interface TaskCreator {
   createdBy?: PrincipalRef;
@@ -127,7 +127,7 @@ export interface Avatar {
   /** The roles its forks may play; empty: any. */
   roles: string[];
   /** The project's judge (wiki features/avatars § The judge): forked only to
-   * decide the requests routed to it, while it approves. Absent on any other Avatār. */
+   * decide the requests routed to it, while it approves. Absent on any other authorized agent. */
   duties?: { approves: boolean };
   authorization: AuthorizationSelection & {
     profileId: string;
@@ -1729,7 +1729,7 @@ export interface ReviewAction {
   operation?: 'approve' | 'deny' | 'always';
   /** Set when served: its spend request was already decided, so nobody is asked any more. */
   resolved?: 'approved' | 'denied';
-  /** Set when served: the Avatār called in to decide its spend request (src/platform/avatar-decisions.ts). */
+  /** Set when served: the authorized agent called in to decide its spend request (src/platform/avatar-decisions.ts). */
   avatarDecision?: import('./avatar-decision.js').AvatarDecision;
   /** Set when served: the saved copy (its artifact id, which names its content)
    * an `open` file shows now, so a page can tell that it was attached again. */
