@@ -11,6 +11,7 @@ import { Overlays } from '../src/store/overlays.js';
 import { WorldRegistry } from '../src/world/registry.js';
 import { ProfileResolver } from '../src/agent/profiles.js';
 import { makeCoreActivities } from '../src/activities/core.js';
+import { landingAuthorityOf, remotePolicyOf } from '../src/domain/types.js';
 
 // "Allow several branches per task" (multiPr) had two homes until 2026-12-07:
 // Task defaults and new tasks used the project's shared settings row, sub-tasks
@@ -58,19 +59,19 @@ async function setup() {
     return { status: res.status, body: await res.json() as any };
   };
   /** The value the project's Task defaults card shows (own, else inherited). */
-  const card = async () => {
+  const card = async (key = 'multiPr') => {
     const defaults = (await call('GET', `/api/defaults/${project.id}/software-dev`)).body;
-    return defaults.project.own.multiPr ?? defaults.project.inherited.multiPr;
+    return defaults.project.own[key] ?? defaults.project.inherited[key];
   };
   /** The value a new top-level task gets. */
-  const newTask = async () => {
+  const newTask = async (key = 'multiPr') => {
     const token = (await tokens.mintPrincipal('user:editor', ['*'], project.id)).token;
     starts.length = 0;
     await api.createTask(token, { projectId: project.id, workflow: 'software-dev', params: { prompt: 'work', repos: [] } });
-    return starts.at(-1)?.[1]?.args?.[0]?.project?.multiPr;
+    return starts.at(-1)?.[1]?.args?.[0]?.project?.[key];
   };
   /** The value a sub-task gets (core.prepareChildTask, as software-dev's create_sub_task). */
-  const subTask = async (params?: Record<string, unknown>) => {
+  const subTask = async (params?: Record<string, unknown>, key = 'multiPr') => {
     const parent = await store.createTask({ projectId: project.id, title: 'Parent', workflow: 'software-dev',
       workflowVersion: '1.30.0', params: { prompt: 'parent' } });
     vi.spyOn(Context, 'current').mockImplementation(() => ({
@@ -81,10 +82,10 @@ async function setup() {
     const child = await core.prepareChildTask({ parentTaskId: parent.id, projectId: project.id, title: 'Child', prompt: 'child',
       base: 'parent-branch', target: 'parent-branch', project: {}, profiles: {}, parentBranch: 'parent-branch',
       ...(params ? { params: params as any } : {}) });
-    return child.project.multiPr;
+    return (child.project as Record<string, unknown>)[key];
   };
   const storedConfig = async () => ((await store.getProject(project.id))!.config as Record<string, unknown>);
-  return { store, org, project, call, card, newTask, subTask, storedConfig };
+  return { store, org, project, call, card, newTask, subTask, storedConfig, tokens, api, starts };
 }
 
 describe('Allow several branches per task has one source of truth', () => {
@@ -162,6 +163,81 @@ describe('Allow several branches per task has one source of truth', () => {
     const refused = await f.call('PATCH', `/api/projects/${f.project.id}`, { config: { multiPr: 'yes', copyGlobs: ['*.csv'] } });
     expect(refused.status).toBe(400);
     expect(refused.body.error).toMatch(/multiPr must be true or false/);
+    expect((await f.store.getSettings(f.project.id, '__common__'))).toBeUndefined();
+    expect((await f.storedConfig()).copyGlobs).toBeUndefined();
+  });
+});
+
+// remote and landingAuthority had the same two homes until task #1323 (wiki
+// features/project-settings-home): sub-tasks and some landing steps read the
+// config copy, which `PATCH /api/projects/:id {config}` wrote and Task defaults
+// never showed.
+describe('Remote policy and landing authority have one source of truth', () => {
+  /** What each reader gets, through each reader's own default. */
+  const everyone = async (f: Awaited<ReturnType<typeof setup>>) => {
+    const remote = (value: unknown) => remotePolicyOf({ remote: value as any });
+    const landing = (value: unknown) => landingAuthorityOf({ landingAuthority: value as any });
+    return {
+      card: [remote(await f.card('remote')), landing(await f.card('landingAuthority'))],
+      newTask: [remote(await f.newTask('remote')), landing(await f.newTask('landingAuthority'))],
+      subTask: [remote(await f.subTask(undefined, 'remote')), landing(await f.subTask(undefined, 'landingAuthority'))],
+      landing: landingAuthorityOf(await f.store.effectiveProjectConfig(f.project.id)),
+    };
+  };
+
+  it('a project config PATCH changes what Task defaults show and what every task and landing step gets', async () => {
+    const f = await setup();
+    expect(await everyone(f)).toEqual({ card: ['none', 'auto'], newTask: ['none', 'auto'], subTask: ['none', 'auto'], landing: 'auto' });
+
+    const patched = await f.call('PATCH', `/api/projects/${f.project.id}`, { config: { remote: 'push', landingAuthority: 'external' } });
+    expect(patched.status).toBe(200);
+    expect(patched.body.config).toMatchObject({ remote: 'push', landingAuthority: 'external' });
+    expect((await f.call('GET', `/api/projects/${f.project.id}`)).body.config).toMatchObject({ remote: 'push', landingAuthority: 'external' });
+    expect((await f.call('GET', `/api/settings/project/${f.project.id}/__common__`)).body).toEqual({ remote: 'push', landingAuthority: 'external' });
+    expect(await everyone(f)).toEqual({ card: ['push', 'external'], newTask: ['push', 'external'], subTask: ['push', 'external'], landing: 'external' });
+    const stored = await f.storedConfig();
+    expect('remote' in stored || 'landingAuthority' in stored).toBe(false);
+
+    // null: back to what the project inherits, as Task defaults' reset does.
+    await f.call('PATCH', `/api/projects/${f.project.id}`, { config: { remote: null, landingAuthority: null } });
+    expect((await f.call('GET', `/api/projects/${f.project.id}`)).body.config).not.toHaveProperty('landingAuthority');
+    expect(await everyone(f)).toEqual({ card: ['none', 'auto'], newTask: ['none', 'auto'], subTask: ['none', 'auto'], landing: 'auto' });
+  });
+
+  it('a Task defaults save is what the project API reads back, and every task and landing step gets', async () => {
+    const f = await setup();
+    await f.call('PUT', `/api/settings/project/${f.project.id}/__common__`, { values: { otherAttempts: 'cancel', remote: 'pr', landingAuthority: 'karmax' } });
+    expect((await f.call('GET', `/api/projects/${f.project.id}`)).body.config).toMatchObject({ remote: 'pr', landingAuthority: 'karmax' });
+    expect((await f.call('GET', `/api/organizations/${f.org.id}/projects`)).body.find((p: any) => p.id === f.project.id).config)
+      .toMatchObject({ remote: 'pr', landingAuthority: 'karmax' });
+    expect(await everyone(f)).toEqual({ card: ['pr', 'karmax'], newTask: ['pr', 'karmax'], subTask: ['pr', 'karmax'], landing: 'karmax' });
+
+    // The old read-modify-write of the whole config keeps the row's other fields.
+    const read = (await f.call('GET', `/api/projects/${f.project.id}`)).body;
+    await f.call('PATCH', `/api/projects/${f.project.id}`, { config: { ...read.config, landingAuthority: 'auto' } });
+    expect((await f.call('GET', `/api/settings/project/${f.project.id}/__common__`)).body).toEqual({ otherAttempts: 'cancel', remote: 'pr', landingAuthority: 'auto' });
+
+    // The software-dev row's write routes there too, never into the config.
+    await f.call('PUT', `/api/settings/project/${f.project.id}/software-dev`, { values: { landingAuthority: 'external' } });
+    const stored = await f.storedConfig();
+    expect('remote' in stored || 'landingAuthority' in stored).toBe(false);
+    expect(await everyone(f)).toMatchObject({ card: ['pr', 'external'], subTask: ['pr', 'external'], landing: 'external' });
+  });
+
+  it('a project inherits its organization’s, through every reader', async () => {
+    const f = await setup();
+    await f.call('PUT', `/api/organizations/${f.org.id}/settings/__common__`, { values: { remote: 'push', landingAuthority: 'external' } });
+    expect(await everyone(f)).toEqual({ card: ['push', 'external'], newTask: ['push', 'external'], subTask: ['push', 'external'], landing: 'external' });
+    expect((await f.call('GET', `/api/projects/${f.project.id}`)).body.config).not.toHaveProperty('landingAuthority');
+    await f.call('PATCH', `/api/projects/${f.project.id}`, { config: { landingAuthority: 'auto' } });
+    expect(await everyone(f)).toEqual({ card: ['push', 'auto'], newTask: ['push', 'auto'], subTask: ['push', 'auto'], landing: 'auto' });
+  });
+
+  it('refuses a value it does not know, and changes nothing', async () => {
+    const f = await setup();
+    const refused = await f.call('PATCH', `/api/projects/${f.project.id}`, { config: { landingAuthority: 'anyone', copyGlobs: ['*.csv'] } });
+    expect(refused.status).toBe(400);
+    expect(refused.body.error).toMatch(/landingAuthority must be auto, external, karmax/);
     expect((await f.store.getSettings(f.project.id, '__common__'))).toBeUndefined();
     expect((await f.storedConfig()).copyGlobs).toBeUndefined();
   });

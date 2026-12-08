@@ -2622,7 +2622,7 @@ export class KarmaxApi {
     // task—the creator may intentionally arrange the reviewer later. Its live
     // GitHub calls run alongside the workflow start, not before it (LT-16).
     const mergePreflight = async () => {
-      if (!args.draft && String(resolved.remote ?? project.config.remote ?? 'none') === 'pr'
+      if (!args.draft && String(resolved.remote ?? 'none') === 'pr'
         && createdBy?.kind === 'user' && this.deps.githubApp) {
         const wikiRepository = (await this.deps.store.projectWiki(project.id))?.repository;
         const slugs = [...new Set([

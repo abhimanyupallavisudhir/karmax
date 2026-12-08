@@ -4,7 +4,7 @@ import { applyComputer, normalizeComputer, withoutCheckoutsIfComputerless } from
 import { WorkflowManifest } from '../contrib/manifests.js';
 import { expandPath } from '../util/expand.js';
 import { RESOLVE_AGENT_ENABLED } from '../config/features.js';
-import { COMMON_SETTINGS_WORKFLOW, SETTINGS_OWNED_PROJECT_CONFIG, isWorkflowSettings, splitSharedSettings, type SettingsOwnedProjectConfig } from '../domain/shared-settings.js';
+import { COMMON_SETTINGS_WORKFLOW, SETTINGS_OWNED_PROJECT_CONFIG, isWorkflowSettings, splitSharedSettings } from '../domain/shared-settings.js';
 
 /**
  * Parameter resolution + assembly (SPEC §10.4). A single declared FieldSpec
@@ -290,8 +290,9 @@ export async function projectSettingsFor(
   if (c.defaultTarget) derived.target = c.defaultTarget;
   if (c.repos?.length) derived.repos = c.repos;
   if (c.copyGlobs?.length) derived.copyGlobs = c.copyGlobs;
-  // The deprecated openGithubPr flag surfaces as its successor (PLAN-git-config §5).
-  if (c.remote ?? c.openGithubPr) derived.remote = c.remote ?? 'pr';
+  // Remote policy and landing authority are never derived: a config holds
+  // neither since task #1323 (SETTINGS_OWNED_PROJECT_CONFIG; its migration
+  // moved a row-less project's `remote` into its row).
   if (c.gitProfile) derived.gitProfile = c.gitProfile;
   return derived;
 }
@@ -310,26 +311,6 @@ export async function globalSettingsFor(
       ?? {};
   }
   return (await withCommon(getSettings, 'global', workflow)) ?? {};
-}
-
-/**
- * The project fields of a task's input that are Task defaults
- * (SETTINGS_OWNED_PROJECT_CONFIG), resolved as task creation resolves them: the
- * task's own value, then its project's, its organization's, the field default.
- * A sub-task's input is built from this too (prepareChild), so every task gets
- * what Task defaults show.
- */
-export async function taskDefaultsOfProject(
-  getSettings: (scopeKey: string, workflow: string) => ValueMap | undefined | Promise<ValueMap | undefined>,
-  project: Project,
-  manifest: WorkflowManifest,
-  own?: ValueMap,
-): Promise<Partial<ProjectConfig>> {
-  const resolved = resolveParamsLayers(manifest, [own, (await projectSettingsFor(getSettings, project, manifest.name)),
-    (await globalSettingsFor(getSettings, manifest.name, project.organizationId))]);
-  const out: Partial<Record<SettingsOwnedProjectConfig, unknown>> = {};
-  for (const key of SETTINGS_OWNED_PROJECT_CONFIG) if (resolved[key] !== undefined) out[key] = resolved[key];
-  return out as Partial<ProjectConfig>;
 }
 
 /** When project settings are saved, mirror bound-project fields into ProjectConfig (back-compat).

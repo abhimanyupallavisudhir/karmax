@@ -28,18 +28,30 @@ export function splitSharedSettings(workflow: string, values: Record<string, unk
 }
 
 /** Task defaults the project API also takes as fields of a project's config
- * (`PATCH /api/projects/:id {config: {multiPr}}`, project creation). Their one
- * home is the project's shared row, the one Task defaults show: a write to the
- * config lands there (null: back to what the project inherits), the stored
- * config never holds them, and the project API reads them back from the row.
- * Before 2026-12-07 `multiPr` had two homes. Task defaults and new tasks used
- * the row, sub-tasks used the config copy, and a config write changed only
- * the sub-tasks (wiki features/several-branches § One setting). */
-export const SETTINGS_OWNED_PROJECT_CONFIG = ['multiPr'] as const;
+ * (`PATCH /api/projects/:id {config: {multiPr, remote, landingAuthority}}`,
+ * project creation). Their one home is the project's shared row, the one Task
+ * defaults show: a write to the config lands there (null: back to what the
+ * project inherits), the stored config never holds them, and the project API
+ * reads them back from the row. Every reader resolves them the same way: the
+ * project's row, its organization's, the field default (wiki
+ * features/project-settings-home).
+ * Before 2026-12-07 `multiPr`, and before 2026-12-08 `remote` and
+ * `landingAuthority`, had two homes: Task defaults and top-level tasks used the
+ * row, sub-tasks (and, for `landingAuthority`, landing steps the workflow calls
+ * without one) used the config copy. */
+export const SETTINGS_OWNED_PROJECT_CONFIG = ['multiPr', 'remote', 'landingAuthority'] as const;
 export type SettingsOwnedProjectConfig = typeof SETTINGS_OWNED_PROJECT_CONFIG[number];
 
+/** The deprecated config flag that once said `remote: 'pr'` (wiki plans/PLAN-git-config §5). */
+const LEGACY_OPEN_GITHUB_PR = 'openGithubPr';
+
+const REMOTE_POLICIES = ['none', 'push', 'pr'];
+const LANDING_AUTHORITIES = ['auto', 'external', 'karmax'];
+
 /** A project config split into the fields stored with the project and those
- * stored in its shared settings row (SETTINGS_OWNED_PROJECT_CONFIG). */
+ * stored in its shared settings row (SETTINGS_OWNED_PROJECT_CONFIG). The
+ * deprecated `openGithubPr: true` is read as `remote: 'pr'` when no `remote` is
+ * given; it is never stored either. */
 export function splitSettingsOwnedConfig<T extends Record<string, unknown>>(config: T): { rest: T; owned: Partial<Record<SettingsOwnedProjectConfig, unknown>> } {
   const rest = { ...config };
   const owned: Partial<Record<SettingsOwnedProjectConfig, unknown>> = {};
@@ -48,12 +60,40 @@ export function splitSettingsOwnedConfig<T extends Record<string, unknown>>(conf
     owned[key] = rest[key];
     delete rest[key];
   }
+  if (Object.prototype.hasOwnProperty.call(rest, LEGACY_OPEN_GITHUB_PR)) {
+    if (rest[LEGACY_OPEN_GITHUB_PR] === true && owned.remote === undefined) owned.remote = 'pr';
+    delete rest[LEGACY_OPEN_GITHUB_PR];
+  }
   return { rest, owned };
 }
 
-/** Checks a settings-owned config value: a boolean, or null/undefined for "inherit". */
-export function settingsOwnedConfigValue(key: SettingsOwnedProjectConfig, value: unknown): boolean | undefined {
+/** Checks a settings-owned config value; null/undefined is "inherit". A hosted
+ * installation refuses `remote: 'none'`: its worlds are disposable, so a merge
+ * kept only in one would be lost. */
+export function settingsOwnedConfigValue(key: SettingsOwnedProjectConfig, value: unknown,
+  hosted = process.env.KARMAX_DEPLOYMENT === 'hosted'): boolean | string | undefined {
   if (value === null || value === undefined) return undefined;
-  if (typeof value !== 'boolean') throw new Error(`${key} must be true or false (or null to inherit)`);
+  if (key === 'multiPr') {
+    if (typeof value !== 'boolean') throw new Error('multiPr must be true or false (or null to inherit)');
+    return value;
+  }
+  const allowed = key === 'remote' ? REMOTE_POLICIES : LANDING_AUTHORITIES;
+  if (typeof value !== 'string' || !allowed.includes(value))
+    throw new Error(`${key} must be ${allowed.join(', ')} (or null to inherit)`);
+  if (key === 'remote' && value === 'none' && hosted)
+    throw new Error('hosted GitHub projects require remote policy "pr" or the advanced direct-push policy');
   return value;
+}
+
+/** What a task gets for a settings-owned field, from the value it resolves to
+ * (the project's own, else its organization's): the field default when there is
+ * none, and for `remote` the hosted policy — a disposable hosted world lands by
+ * pull request (`none` or nothing means `pr`), and repositories tavya hosts
+ * land by push. */
+export function effectiveSettingsOwnedValue(key: SettingsOwnedProjectConfig, value: unknown,
+  context: { hosted: boolean; landsByPush: boolean }): unknown {
+  if (key === 'multiPr') return value ?? true;
+  if (key === 'landingAuthority') return value ?? 'auto';
+  if (context.hosted) return context.landsByPush ? 'push' : value === undefined || value === null || value === 'none' ? 'pr' : value;
+  return value ?? 'none';
 }

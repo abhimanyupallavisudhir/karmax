@@ -386,7 +386,9 @@ describe.each(storeBackends)('Store ($name)', ({ name, open }) => {
       // An absent policy is the hosted default where it is read, not written down.
       expect((await hosted.getProject(oldDefault.id))?.config.remote).toBeUndefined();
       expect((await hosted.effectiveProjectConfig(oldDefault.id)).remote).toBe('pr');
-      expect((await hosted.getProject(oldNone.id))?.config.remote).toBe('pr');
+      // A remote policy lives in the settings row alone (task #1323).
+      expect((await hosted.getProject(oldNone.id))?.config).not.toHaveProperty('remote');
+      expect((await hosted.effectiveProjectConfig(oldNone.id)).remote).toBe('pr');
       expect((await hosted.getSettings(oldNone.id, '__common__'))).toMatchObject({ remote: 'pr', target: 'main' });
       expect((await hosted.getProject(onTavya.id))?.config.remote).toBeUndefined();
       expect((await hosted.effectiveProjectConfig(onTavya.id)).remote).toBe('push');
@@ -433,7 +435,7 @@ describe.each(storeBackends)('Store ($name)', ({ name, open }) => {
     (await write(agrees.id, { multiPr: true, copyGlobs: ['a'] }));
     (await write(disagrees.id, { multiPr: false }));
     (await write(inherits.id, { multiPr: false, defaultBase: 'main' }));
-    (await store.kvDelete('migration:settings-owned-project-config')); // a database from before it
+    (await store.kvDelete('migration:settings-owned-project-config:v2')); // a database from before it
     const configOf = async (id: string) => JSON.parse(((await (store as any).db.prepare('SELECT config FROM projects WHERE id=?').get(id)) as any).config);
 
     (await (store as any).migrateSettingsOwnedConfig());
@@ -444,7 +446,7 @@ describe.each(storeBackends)('Store ($name)', ({ name, open }) => {
     expect((await store.getSettings(agrees.id, '__common__'))).toEqual({ multiPr: true, otherAttempts: 'cancel' });
     expect((await store.getSettings(disagrees.id, '__common__'))).toEqual({ multiPr: true });
     expect((await store.getSettings(inherits.id, '__common__'))).toBeUndefined();
-    expect((await store.kvGet('migration:settings-owned-project-config'))).toBe('1');
+    expect((await store.kvGet('migration:settings-owned-project-config:v2'))).toBe('1');
 
     // Done once: a copy written behind the store's back afterwards stays until forced.
     (await write(inherits.id, { multiPr: false }));
@@ -470,6 +472,124 @@ describe.each(storeBackends)('Store ($name)', ({ name, open }) => {
     (await expect(store.updateProjectConfig(project.id, { multiPr: 'on' } as any))).rejects.toThrow(/multiPr must be true or false/);
     (await expect(store.createProject('Bad', { multiPr: 1 } as any))).rejects.toThrow(/multiPr must be true or false/);
     expect((await store.listProjects()).some((p) => p.name === 'Bad')).toBe(false);
+  });
+
+  // remote and landingAuthority had the same two homes as several branches
+  // until task #1323: Task defaults and top-level tasks read the settings row,
+  // sub-tasks and some landing steps the config copy. The owner decided Task
+  // defaults win; a project with no settings row, which showed its config's
+  // remote as its own Task default, keeps it in a row of its own unless it only
+  // repeats what the project inherits.
+  it('moves remote policy and landing authority out of stored project configs, Task defaults winning', async () => {
+    const write = (id: string, config: Record<string, unknown>) =>
+      (store as any).db.prepare('UPDATE projects SET config=? WHERE id=?').run(JSON.stringify(config), id);
+    const configOf = async (id: string) => JSON.parse(((await (store as any).db.prepare('SELECT config FROM projects WHERE id=?').get(id)) as any).config);
+    const audits = async () => ((await (store as any).db.prepare('SELECT scopeKey, detail FROM audit_log WHERE action=? ORDER BY seq')
+      .all('project.settings-moved')) as Array<{ scopeKey: string; detail: string }>).map((row) => ({ scopeKey: row.scopeKey, ...JSON.parse(row.detail) }));
+    const effective = async (id: string) => {
+      const config = (await store.effectiveProjectConfig(id));
+      return { remote: config.remote, landingAuthority: config.landingAuthority ?? 'auto' };
+    };
+    (await store.setSettings('organization:org_personal', '__common__', { remote: 'pr', landingAuthority: 'auto' }));
+    const rowWins = (await store.createProject('Row wins'));
+    (await store.setSettings(rowWins.id, '__common__', { remote: 'push', landingAuthority: 'karmax' }));
+    (await write(rowWins.id, { remote: 'pr', landingAuthority: 'external', copyGlobs: ['a'] }));
+    const hidden = (await store.createProject('Hidden copy'));
+    (await store.setSettings(hidden.id, '__common__', { otherAttempts: 'cancel' }));
+    (await write(hidden.id, { remote: 'push', landingAuthority: 'external' }));
+    const rowless = (await store.createProject('Row-less'));
+    (await write(rowless.id, { remote: 'push', landingAuthority: 'external', defaultBase: 'develop', defaultTarget: 'main', copyGlobs: ['*.env'] }));
+    const repeats = (await store.createProject('Repeats its organization'));
+    (await write(repeats.id, { remote: 'pr' }));
+    const legacy = (await store.createProject('Legacy flag'));
+    (await write(legacy.id, { openGithubPr: true }));
+    const untouched = (await store.createProject('Untouched', { copyGlobs: ['x'] }));
+    (await store.kvDelete('migration:settings-owned-project-config:v2')); // a database from before it
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+
+    (await (store as any).migrateSettingsOwnedConfig());
+    // The project's own row value wins; the copy goes.
+    expect((await configOf(rowWins.id))).toEqual({ copyGlobs: ['a'] });
+    expect((await store.getSettings(rowWins.id, '__common__'))).toEqual({ remote: 'push', landingAuthority: 'karmax' });
+    expect((await effective(rowWins.id))).toEqual({ remote: 'push', landingAuthority: 'karmax' });
+    // A copy Task defaults never showed goes: the project inherits.
+    expect((await configOf(hidden.id))).toEqual({});
+    expect((await store.getSettings(hidden.id, '__common__'))).toEqual({ otherAttempts: 'cancel' });
+    expect((await effective(hidden.id))).toEqual({ remote: 'pr', landingAuthority: 'auto' });
+    // A project with no row keeps the remote its Task defaults showed, in a row
+    // that starts from what they showed; its hidden landing authority goes.
+    expect((await configOf(rowless.id))).toEqual({ defaultBase: 'develop', defaultTarget: 'main', copyGlobs: ['*.env'] });
+    expect((await store.getSettings(rowless.id, '__common__'))).toEqual({ base: 'develop', target: 'main', copyGlobs: ['*.env'], remote: 'push' });
+    expect((await effective(rowless.id))).toEqual({ remote: 'push', landingAuthority: 'auto' });
+    // A copy that only repeats what the project inherits goes, without a row.
+    expect((await configOf(repeats.id))).toEqual({});
+    expect((await store.getSettings(repeats.id, '__common__'))).toBeUndefined();
+    expect((await configOf(legacy.id))).toEqual({});
+    expect((await store.getSettings(legacy.id, '__common__'))).toBeUndefined();
+    expect((await effective(legacy.id))).toEqual({ remote: 'pr', landingAuthority: 'auto' });
+    expect((await configOf(untouched.id))).toEqual({ copyGlobs: ['x'] });
+
+    // Every project it changed is audited, with what sub-tasks got before and after.
+    const entries = await audits();
+    expect(entries.map((entry) => entry.scopeKey).sort()).toEqual([rowWins, hidden, rowless, repeats, legacy].map((p) => `project:${p.id}`).sort());
+    const changesOf = (project: { id: string }) => entries.find((entry) => entry.projectId === project.id)!.changes;
+    expect(changesOf(rowWins)).toEqual([
+      { key: 'remote', config: 'pr', row: 'push', outcome: 'row-wins', before: 'pr', after: 'push' },
+      { key: 'landingAuthority', config: 'external', row: 'karmax', outcome: 'row-wins', before: 'external', after: 'karmax' },
+    ]);
+    expect(changesOf(hidden)).toEqual([
+      { key: 'remote', config: 'push', outcome: 'dropped', before: 'push', after: 'pr' },
+      { key: 'landingAuthority', config: 'external', outcome: 'dropped', before: 'external', after: 'auto' },
+    ]);
+    expect(changesOf(rowless)).toEqual([
+      { key: 'remote', config: 'push', outcome: 'moved-to-row', before: 'push', after: 'push' },
+      { key: 'landingAuthority', config: 'external', outcome: 'dropped', before: 'external', after: 'auto' },
+    ]);
+    expect(changesOf(repeats)).toEqual([{ key: 'remote', config: 'pr', outcome: 'dropped', before: 'pr', after: 'pr' }]);
+    expect(entries.find((entry) => entry.projectId === legacy.id)).toMatchObject({ openGithubPr: true,
+      changes: [{ key: 'remote', config: 'pr', outcome: 'dropped', before: 'pr', after: 'pr' }] });
+    // One summary line.
+    const lines = log.mock.calls.map((call) => String(call[0])).filter((line) => line.includes('Task defaults are the one home'));
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatch(/: 5 project configs moved \(remote .*; landingAuthority .*\); 5 values sub-tasks get changed/);
+    for (const part of [/remote [^;]*1 row-wins/, /remote [^;]*3 dropped/, /remote [^;]*1 moved-to-row/, /landingAuthority [^;]*1 row-wins/, /landingAuthority [^;]*2 dropped/])
+      expect(lines[0]).toMatch(part);
+
+    // Idempotent: done once, and forcing it again finds nothing left to move.
+    (await (store as any).migrateSettingsOwnedConfig());
+    (await (store as any).migrateSettingsOwnedConfig(true));
+    expect((await audits()).length).toBe(5);
+    expect((await configOf(rowless.id))).toEqual({ defaultBase: 'develop', defaultTarget: 'main', copyGlobs: ['*.env'] });
+    expect((await store.getSettings(rowless.id, '__common__'))).toEqual({ base: 'develop', target: 'main', copyGlobs: ['*.env'], remote: 'push' });
+    log.mockRestore();
+  });
+
+  it('keeps remote policy and landing authority in the shared row whichever way they are written', async () => {
+    const project = (await store.createProject('Policy writes', { defaultBase: 'develop', remote: 'push', landingAuthority: 'external' }));
+    // A project's first row starts from what its config showed in Task defaults.
+    expect((await store.getSettings(project.id, '__common__'))).toEqual({ base: 'develop', remote: 'push', landingAuthority: 'external' });
+    expect(project.config).toEqual({ defaultBase: 'develop' });
+    expect((await store.projectView(project)).config).toMatchObject({ remote: 'push', landingAuthority: 'external' });
+    expect((await store.effectiveProjectConfig(project.id))).toMatchObject({ remote: 'push', landingAuthority: 'external' });
+    // Task defaults' write is what every reader gets.
+    (await store.setSettings(project.id, '__common__', { base: 'develop', landingAuthority: 'karmax' }));
+    expect((await store.projectView(project)).config).toMatchObject({ landingAuthority: 'karmax' });
+    expect((await store.projectView(project)).config).not.toHaveProperty('remote');
+    expect((await store.effectiveProjectConfig(project.id)).landingAuthority).toBe('karmax');
+    // The project API's write lands in the same row; null inherits again.
+    const updated = (await store.updateProjectConfig(project.id, { remote: 'pr', landingAuthority: null } as any));
+    expect(updated.config).toEqual({ defaultBase: 'develop' });
+    expect((await store.getSettings(project.id, '__common__'))).toEqual({ base: 'develop', remote: 'pr' });
+    (await store.setSettings('organization:org_personal', '__common__', { landingAuthority: 'external' }));
+    expect((await store.effectiveProjectConfig(project.id)).landingAuthority).toBe('external');
+    expect((await store.projectView(project)).config).not.toHaveProperty('landingAuthority');
+    // The deprecated openGithubPr flag is read as remote: pr, and never stored.
+    const flagged = (await store.createProject('Flagged', { openGithubPr: true } as any));
+    expect(flagged.config).toEqual({});
+    expect((await store.getSettings(flagged.id, '__common__'))).toEqual({ remote: 'pr' });
+    (await expect(store.updateProjectConfig(project.id, { landingAuthority: 'someone' } as any))).rejects.toThrow(/landingAuthority must be auto, external, karmax/);
+    (await expect(store.updateProjectConfig(project.id, { remote: 'github' } as any))).rejects.toThrow(/remote must be none, push, pr/);
+    expect((await store.getSettings(project.id, '__common__'))).toEqual({ base: 'develop', remote: 'pr' });
   });
 
   it.skipIf(name !== 'SQLite')('moves shared fields out of old workflow rows, keeping what software-dev showed', async () => {
