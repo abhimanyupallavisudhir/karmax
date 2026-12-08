@@ -147,7 +147,7 @@ import { VaultItems, type CredentialAccessRequest, type VaultItem, type VaultIte
 import { accountSharing, CONNECTION_PREFIX, connectionRequestsVia, passOnConnectionRequest, withdrawConnectionRequest } from '../integrations/connection-requests.js';
 import type { ServiceConnection } from '../integrations/service-connections.js';
 import { itemHandle, loosensPolicy } from '../autonomy/vault-items.js';
-import { avatarAllows, avatarAuthorizationCapabilities, avatarCallableBy, avatarEnabled, avatarPrincipal, avatarRoleOf, avatarSetting, forkedAvatar, notCallableReason,
+import { avatarAllows, avatarAuthorizationCapabilities, avatarCallableBy, avatarReaches, avatarReachesSelection, avatarEnabled, avatarPrincipal, avatarRoleOf, avatarSetting, forkedAvatar, notCallableReason,
   normalizeAvatarSetting, AVATAR_ROLE_LABELS, type AvatarRole } from './avatars.js';
 import { principalName, TaskHistoryService, type HistoryScope, type HistoryScopeTask } from './task-history.js';
 import type { HistoryKind } from '../store/task-history.js';
@@ -3987,16 +3987,18 @@ export class KarmaxApi {
     const kept = this.keptGithubAccount(task);
     const newAccount = kept.githubAccountId ? kept : (await this.newTaskGithubAccount(caller));
     const delegatedGithubAccountId = newAccount.githubAccountId;
-    const delegation = (await this.delegateTaskHuman(token, caller, {
-      taskId,
+    const delegationScope = {
       projectId: authorizationScope.scope ? undefined : task.projectId,
       projectIds: authorizationScope.scope === 'projects' ? authorizationScope.projectIds : undefined,
       organizationId: authorizationScope.scope === 'global' ? undefined
         : (authorizationScope.organizationId ?? organizationId),
+    };
+    const delegation = (await this.delegateTaskHuman(token, caller, {
+      taskId, ...delegationScope,
       externalIdentities: delegatedGithubAccountId ? { githubAccountId: delegatedGithubAccountId } : undefined,
       githubAccountChosenByPerson: newAccount.chosenByPerson,
       keepsGithubAccountOf: kept.keepsGithubAccountOf,
-    }));
+    })) ?? (await this.keepPersonOf(caller, priorAuthorization?.delegationId, delegationScope));
     if (!editInPlace) {
       // The workflow validator is the single source of truth for the in-flight
       // window; if it rejects (cancelled / past the point of no return / already
@@ -7527,7 +7529,8 @@ Read the task (get_task, get_conversation; GET ${route.replace(/\/[^/]+$/, '')} 
       const avatar = named ? await this.routedAvatar(task, `avatar:${id}`, person, 'decide') : await this.deps.store.getAvatar(id);
       if (!avatar || !(await avatarEnabled(this.deps.store, avatar)) || !avatarAllows(avatar, 'decide')
         || !(await avatarCallableBy(this.deps.store, avatar, person))) continue;
-      if (covers(await avatarAuthorizationCapabilities(this.deps.store, this.deps.authorization, avatar, task.projectId))) return avatar;
+      if (await avatarReaches(this.deps.store, avatar, task.projectId)
+        && covers(await avatarAuthorizationCapabilities(this.deps.store, this.deps.authorization, avatar, task.projectId))) return avatar;
     }
     return undefined;
   }
@@ -7803,7 +7806,10 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName} would 
     const baseAuthorization = projectIds.length ? (await this.taskGrants(task)).authorization : undefined;
     if (projectIds.length && (!baseAuthorization || baseAuthorization.scope !== 'projects'))
       throw new ValidationError('project expansion requires a task with selected-project authorization');
-    if (projectIds.length && caller.principal.startsWith('avatar:'))
+    // A fork of an Avatār works within the Avatār's authorization; a task an
+    // Avatār only approved (stored `principal: avatar:<id>`, task #1307) asks
+    // like any other.
+    if (projectIds.length && caller.principal.startsWith('avatar:') && !(await this.onlyApprovedBy(task, caller)))
       throw new ValidationError('update the Avatār authorization before expanding its project access');
     if (capabilities.length > 32) throw new Error('at most 32 capabilities may be requested');
     const missing = capabilities.filter((capability) => !allows(caller.caps, capability));
@@ -7907,6 +7913,14 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName} would 
       audience: request.audience,
       canGrant: grantorSelectors(grantors),
     };
+  }
+
+  /** Whether `caller`, a turn acting as an Avatār, is the main agent of a task
+   * that Avatār approved (its stored authorization names it) without forking it. */
+  private async onlyApprovedBy(task: TaskRecord, caller: ScopedToken): Promise<boolean> {
+    const stored = (task.params?._authorization as { principal?: string } | undefined)?.principal;
+    if (stored !== caller.principal || (await this.callerRole(caller)) !== MAIN_AGENT) return false;
+    return !(await forkedAvatar(this.deps.store, task.projectId, task.params?.['agent:do'], (await this.deps.store.taskPersonUserId(task.id))));
   }
 
   /**
@@ -8285,6 +8299,8 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     const avatars = (await __asyncCollections.filter((await this.decidingAvatars(task.projectId)), async (avatar) =>
       (await avatarEnabled(this.deps.store, avatar)) && avatarAllows(avatar, 'decide')
         && (await avatarCallableBy(this.deps.store, avatar, person))
+        // Its own scope reaches them all: it holds nothing where it does not (task #1307).
+        && (await __asyncCollections.every(scope, (projectId) => avatarReaches(this.deps.store, avatar, projectId)))
         && (await holdsAll((projectId) => avatarAuthorizationCapabilities(this.deps.store, authorization, avatar, projectId)))))
       .map((avatar) => ({ id: avatar.id, name: avatar.name, selector: `avatar:${avatar.id}` }));
     const { special, summon } = await this.summonable(task.projectId, organizationId, eligible);
@@ -8339,6 +8355,8 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     const initiatingUserId = (await this.humanBehind(caller));
     const avatars = (await __asyncCollections.filter((await __asyncCollections.filter((await this.decidingAvatars(input.projectId)), async (avatar) => (await avatarEnabled(this.deps.store, avatar)) && avatarAllows(avatar, 'decide')
         && (await avatarCallableBy(this.deps.store, avatar, initiatingUserId)))), async (avatar) => {
+        // Its own scope reaches all that is asked (task #1307).
+        if (!(await avatarReachesSelection(this.deps.store, avatar, input.authorization, input.projectId))) return false;
         const effective = (await avatarAuthorizationCapabilities(this.deps.store, authorization, avatar, input.projectId));
         return allows(effective, 'task:create') && canGrantAll(effective)
           && levelCapabilities.every((capability) => allows(effective, capability));
@@ -8858,7 +8876,7 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
         ...(await new VaultItems(this.deps.store, this.deps.broker, undefined, organizationId).extensionCaps(task.id)),
       ];
       const base = grants?.scope === 'projects' ? grants.projectIds ?? [] : request.baseAuthorization?.projectIds ?? [task.projectId];
-      return { projects: [...new Set([...base, ...request.projectIds])],
+      return { projects: [...new Set([...base, ...approvedProjectsOf(task), ...request.projectIds])],
         capabilities: [...new Set([...existingCaps, ...request.capabilities])], expands: true };
     }
     return { projects: grants?.projectIds?.length ? grants.projectIds : [request.projectId], capabilities: request.capabilities, expands: false };
@@ -8949,6 +8967,8 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     // the task's own GitHub account (keptGithubAccount): an agent may carry it
     // only as that task's, never its own instead.
     if (action !== 'approve' || satisfied || !task || !request.projectIds?.length) return;
+    // Only re-making it from the approver's bearer can move its account; widening its person's keeps it.
+    if (!(await this.approverActsForPerson(caller, task))) return;
     const kept = this.keptGithubAccount(task);
     if (!kept.githubAccountId || !(await this.deps.tokens.githubAccountRefusal(caller, { taskId: task.id,
       externalIdentities: { githubAccountId: kept.githubAccountId }, keepsGithubAccountOf: kept.keepsGithubAccountOf }))) return;
@@ -8998,13 +9018,81 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
         const current = (await this.currentScopeBase(task, request))!;
         const expanded = { ...current, projectIds: [...new Set([...(current.projectIds ?? []), ...request.projectIds])] };
         (await this.deps.authorization.requestedCapabilities(task.projectId, expanded));
-        if (delegated) await this.addSubTaskProjects(token, caller, task, input.organizationId, request.projectIds);
+        // Someone not acting for the task's person (an Avatār, another person)
+        // widens the person's grant; it stays their task (task #1307).
+        if (!(await this.approverActsForPerson(caller, task)))
+          await this.approveProjectsForPerson(task, request, caller, input.organizationId);
+        else if (delegated) await this.addSubTaskProjects(token, caller, task, input.organizationId, request.projectIds);
         else await this.setTaskAuthorization(token, request.taskId, expanded, undefined, undefined,
           { acceptAttenuation: false, preserveCredentialGrants: true });
       }
     }
     return this.finishPermissionDecision(service, request, input.action, decidingPrincipal(caller),
       input.action === 'approve' && !!task && (await this.permissionRequestSatisfied(task, request)), claim, { caller, reason: input.reason });
+  }
+
+  /**
+   * A task authorized by a bearer that acts for no person — an Avatār's fork
+   * approving its authorization request — goes on acting for the person it
+   * did (task #1307): their delegation, widened to the scope approved
+   * (`TokenAuthority.widenDelegation`). The grant is the approver's
+   * (`principal`, bounded by the Avatār every turn: `authorizingAvatar`);
+   * whose task it is — for Sign out everywhere, personal items, its GitHub
+   * account, its sub-tasks — does not change. Undefined when the caller acts
+   * for someone (they delegate themselves) or the task acted for no one.
+   */
+  private async keepPersonOf(caller: ScopedToken, delegationId: string | undefined,
+    scope: { projectId?: string; projectIds?: string[]; organizationId?: string }) {
+    if (caller.humanSubject || !delegationId) return undefined;
+    return this.deps.tokens.widenDelegation(delegationId, scope, { principal: decidingPrincipal(caller) }).catch(() => undefined);
+  }
+
+  /** Whether `caller` acts for the person `task` acts for (Store.taskPersonUserId): that person, or an agent acting for them. */
+  private async approverActsForPerson(caller: ScopedToken, task: TaskRecord): Promise<boolean> {
+    const userId = caller.humanSubject?.userId;
+    return !!userId && userId === (await this.deps.store.taskPersonUserId(task.id));
+  }
+
+  /**
+   * Project access approved by someone who does not act for the task's person
+   * — an Avatār (its fork acts for no person), or another person — widens the
+   * task's grant to those projects and leaves whose task it is alone (task
+   * #1307). Before, the approval re-made the task's authorization from the
+   * approver's bearer: an Avatār's left it acting for nobody's delegation
+   * (`principal: avatar:<id>`), so Sign out everywhere no longer stopped it,
+   * its sub-tasks lost its person and GitHub account, and its person's live
+   * authority no longer bounded it; another person's made it theirs.
+   *
+   * What it records: the projects (`approvedProjectIds`; a sub-task's also
+   * join `addedProjectIds`), which its turns reach with its own level and
+   * capabilities — the approver held them all there
+   * (`assertMayDecidePermission`), and the approval stands, as an approved
+   * capability does; and its person's delegation widened to reach them
+   * (`TokenAuthority.widenDelegation`), linked to the one it widens. Its
+   * turns hold, in those projects, what was approved rather than what the
+   * person holds there (`personBound.beyondProjects`).
+   */
+  private async approveProjectsForPerson(task: TaskRecord, request: PermissionRequest, caller: ScopedToken,
+    organizationId: string): Promise<void> {
+    const projectIds = request.projectIds ?? [];
+    const stored = task.params._authorization as { delegationId?: string; approvedProjectIds?: string[]; addedProjectIds?: string[] };
+    const delegated = delegatedFromParent(task);
+    const authorization = { ...stored, approvedProjectIds: [...new Set([...stored.approvedProjectIds ?? [], ...projectIds])],
+      ...(delegated ? { addedProjectIds: [...new Set([...stored.addedProjectIds ?? [], ...projectIds])] } : {}) };
+    let delegationId = stored.delegationId;
+    if (delegationId) {
+      const reach = tokenScopeOf((await baseTaskAuthority(this.deps.store, this.deps.authorization,
+        { ...task, params: { ...task.params, _authorization: authorization } })), task.projectId, organizationId);
+      if (reach.projectIds?.length && !(await this.deps.tokens.delegationCovers(delegationId, reach))) {
+        const widened = await this.deps.tokens.widenDelegation(delegationId,
+          { projectIds: reach.projectIds, ...(reach.organizationId ? { organizationId: reach.organizationId } : {}) },
+          { principal: decidingPrincipal(caller), requestId: request.id }).catch(() => undefined);
+        if (!widened) throw new ValidationError(`${task.num ? `#${task.num}` : 'This task'} no longer acts for the person who authorized it,`
+          + ' so nothing can be added to its permission. Someone who may work in its project can authorize it again (Parameters → Authorization).');
+        delegationId = widened.id;
+      }
+    }
+    (await this.deps.store.patchTaskParams(task.id, { _authorization: { ...authorization, ...(delegationId ? { delegationId } : {}) } }));
   }
 
   /**
@@ -9030,8 +9118,37 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
       ...(delegation ? { delegationId: delegation.id } : {}) } }));
   }
 
-  /** Only reconcile from the persisted grant, never from the requested level. */
+  /** Only reconcile from the persisted grant, never from the requested level,
+   * and only what the task's turns can use: the projects must be within the
+   * human delegation it carries too (`delegationReachesProjects`). */
   private async permissionRequestSatisfied(task: TaskRecord, request: PermissionRequest): Promise<boolean> {
+    if (!(await this.grantSatisfies(task, request))) return false;
+    return !request.projectIds?.length || this.delegationReachesProjects(task, request.projectIds);
+  }
+
+  /**
+   * Whether a task's next turn can act in `projectIds` for the person it acts
+   * for: the human delegation its stored authorization carries (none: it acts
+   * for no one's, e.g. an Avatār approved it), else for a sub-task the
+   * parent's it is derived again from (`delegationReaching`), reaches them.
+   * Its stored grant alone said so for #1269 (task #1307): a request it filed
+   * again for its lost projects would have been closed as already granted,
+   * and nothing re-made the delegation.
+   */
+  private async delegationReachesProjects(task: TaskRecord, projectIds: string[]): Promise<boolean> {
+    const organizationId = (await this.deps.store.getProject(task.projectId))?.organizationId ?? 'org_personal';
+    const reaches = async (record: TaskRecord | undefined) => {
+      const delegationId = (record?.params?._authorization as { delegationId?: string } | undefined)?.delegationId;
+      if (!delegationId) return undefined;
+      const scope = { projectIds: [...new Set([task.projectId, ...projectIds])], organizationId };
+      return this.deps.tokens.delegationCovers(delegationId, scope);
+    };
+    const own = await reaches(task);
+    if (own !== false) return true;
+    return delegatedFromParent(task) && task.parentTaskId ? (await reaches(await this.deps.store.getTask(task.parentTaskId))) === true : false;
+  }
+
+  private async grantSatisfies(task: TaskRecord, request: PermissionRequest): Promise<boolean> {
     const service = new PermissionRequests(this.deps.store,
       (await this.deps.store.getProject(task.projectId))?.organizationId ?? 'org_personal');
     if (delegatedFromParent(task)) {
@@ -9050,7 +9167,8 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     const current = (await this.taskGrants(task)).authorization;
     if (!current || !this.deps.authorization || !request.baseAuthorization) return false;
     const projects = [...new Set([...(request.baseAuthorization.projectIds ?? [task.projectId]), ...request.projectIds])];
-    if (current.scope === 'projects' && !projects.every((id) => current.projectIds?.includes(id))) return false;
+    const reach = [...current.projectIds ?? [], ...approvedProjectsOf(task)];
+    if (current.scope === 'projects' && !projects.every((id) => reach.includes(id))) return false;
     // Scope-only asks promise the original authorization across the added projects.
     try {
       const required = (await this.deps.authorization.requestedCapabilities(task.projectId,
@@ -13470,4 +13588,11 @@ async function uncommittedFiles(world: import('../world/types.js').World): Promi
     if (status?.code === 0) count += status.stdout.split('\n').filter((line) => line.trim()).length;
   }
   return count;
+}
+
+/** Projects approved for a task beyond its own selection by someone not acting for its person
+ * (`_authorization.approvedProjectIds`, KarmaxApi.approveProjectsForPerson). */
+function approvedProjectsOf(task: Pick<TaskRecord, 'params'>): string[] {
+  const approved = (task.params?._authorization as { approvedProjectIds?: unknown } | undefined)?.approvedProjectIds;
+  return Array.isArray(approved) ? approved.filter((id): id is string => typeof id === 'string') : [];
 }

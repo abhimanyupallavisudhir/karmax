@@ -5941,3 +5941,8 @@ a.att-ex:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; 
 @media (pointer: coarse) and (max-width: 720px) {
   .tp-head .row1:has(> .tp-title) > .icon-btn { margin-top: -8px; margin-bottom: -8px; }
 }
+
+/* The build this stylesheet belongs to, stamped by the server
+   (src/gateway/static-assets.ts consoleBuild); web/app.js compares it with its
+   own as it starts. Last, so a stylesheet cut short lacks it too. */
+:root { --tavya-build: "__CONSOLE_BUILD__"; }

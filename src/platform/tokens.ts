@@ -42,6 +42,13 @@ export interface HumanDelegation {
    * wider scope: the task goes on acting as the account it has. */
   githubAccountKeptFrom?: string;
   parentDelegationId?: string;
+  /** The same person's delegation of the same task that this one widens to
+   * projects an approver gave it (`widenDelegation`, task #1307): it holds
+   * only while that one does (and so its whole chain), never reaching
+   * further than the approval. */
+  widenedFrom?: string;
+  /** Who approved the widening and the request it answered (provenance only). */
+  widenedBy?: { principal: string; requestId?: string };
   issuedAt: number;
   expiresAt: number;
 }
@@ -172,7 +179,10 @@ export interface ScopedToken {
   /** A turn acting for a person holds what came from them only while they still do (SPEC §8.2, features/permission-engine):
    * every check of a capability not in `beyond` (what others approved for the task, its credential grants) asks
    * whether `userId` still holds it there now. */
-  personBound?: { userId: string; beyond: Capability[] };
+  personBound?: { userId: string; beyond: Capability[];
+    /** Projects others gave the task (approved project access, task #1307): there it holds what
+     * they approved, not what its person holds, as with `beyond`. */
+    beyondProjects?: string[] };
 }
 
 export interface MintArgs {
@@ -205,6 +215,8 @@ export interface MintArgs {
   /** The grant is its delegation's person's (bounded by them at mint): what of it they did not give —
    * approvals by others, credential grants — so every later check bounds the rest by them, live. */
   beyondPerson?: Capability[];
+  /** Projects of the grant others approved for it (`personBound.beyondProjects`). */
+  beyondPersonProjects?: string[];
 }
 
 export class TokenAuthority {
@@ -273,6 +285,15 @@ export class TokenAuthority {
     const record = ((await this.store?.getHumanDelegation(id)) as unknown as HumanDelegation | undefined)
       ?? this.delegations.get(id);
     if (!record || !(await this.personActs(record))) return undefined;
+    if (record.widenedFrom) {
+      // Wider than the delegation it widens, by an approval: the same person,
+      // task, organization and GitHub account, and only while that one holds.
+      const widened = (await this.delegation(record.widenedFrom, visited));
+      if (!widened || widened.humanUserId !== record.humanUserId || widened.taskId !== record.taskId
+        || widened.organizationId !== record.organizationId) return undefined;
+      if (!record.githubAccountChosenByPerson && !record.githubAccountKeptFrom
+        && widened.externalIdentities?.githubAccountId !== record.externalIdentities?.githubAccountId) return undefined;
+    }
     if (record.parentDelegationId) {
       const parent = (await this.delegation(record.parentDelegationId, visited));
       if (!parent || parent.humanUserId !== record.humanUserId) return undefined;
@@ -327,7 +348,7 @@ export class TokenAuthority {
       const record = row.record as unknown as HumanDelegation | undefined;
       if (!record) { lapsed = true; break; }
       if (next === id && !(await this.personActs(record))) return 'no-access';
-      next = record.parentDelegationId;
+      next = record.widenedFrom ?? record.parentDelegationId;
     }
     return lapsed ? 'lapsed' : undefined;
   }
@@ -363,7 +384,8 @@ export class TokenAuthority {
     const delegation = await this.issueDelegation({ taskId: current.taskId, humanUserId: current.humanUserId,
       projectId: current.projectId, projectIds: current.projectIds, organizationId: current.organizationId,
       externalIdentities: { ...current.externalIdentities, githubAccountId: chosen },
-      githubAccountChosenByPerson: true, parentDelegationId: current.parentDelegationId });
+      githubAccountChosenByPerson: true, parentDelegationId: current.parentDelegationId,
+      ...(current.widenedFrom ? { widenedFrom: current.widenedFrom, widenedBy: current.widenedBy } : {}) });
     return { delegation, ...(from ? { from } : {}) };
   }
 
@@ -380,6 +402,41 @@ export class TokenAuthority {
     const delegation = await this.delegation(id);
     if (!delegation) return false;
     try { this.assertScopeWithin(delegation, scope); return true; } catch { return false; }
+  }
+
+  /**
+   * `scope` cut to what the human delegation `id` reaches (the rule of
+   * `assertScopeWithin`): its projects that the delegation also names (the
+   * task's own when it names none of them), in the delegation's organization,
+   * with what was cut off (`lost`). A turn whose stored grant reaches further
+   * than the person's permission still runs where both hold (task #1307).
+   * Undefined when the delegation does not hold (withdrawn, invalid: `mint`
+   * then says why) or when nothing of `scope` is left.
+   */
+  async narrowToDelegation(id: string, scope: { projectId?: string; projectIds?: string[]; organizationId?: string },
+    ownProjectId: string): Promise<{ scope: { projectId?: string; projectIds?: string[]; organizationId?: string };
+      lost: { projectIds: string[]; wider?: 'organization' | 'global' } } | undefined> {
+    const delegation = await this.delegation(id);
+    if (!delegation) return undefined;
+    if (delegation.organizationId && scope.organizationId && delegation.organizationId !== scope.organizationId) return undefined;
+    const organizationId = delegation.organizationId ?? scope.organizationId;
+    const reach = delegation.projectIds?.length ? delegation.projectIds : delegation.projectId ? [delegation.projectId] : [];
+    const targets = scope.projectIds?.length ? scope.projectIds : scope.projectId ? [scope.projectId] : [];
+    const wider = targets.length ? undefined : scope.organizationId ? 'organization' as const : 'global' as const;
+    let narrowed: { projectId?: string; projectIds?: string[]; organizationId?: string };
+    let lostProjects: string[] = [];
+    if (reach.length) {
+      let kept = targets.filter((projectId) => reach.includes(projectId));
+      if (!kept.length && reach.includes(ownProjectId)) kept = [ownProjectId];
+      if (!kept.length) return undefined;
+      lostProjects = targets.filter((projectId) => !reach.includes(projectId));
+      narrowed = { ...(kept.length === 1 ? { projectId: kept[0] } : { projectIds: kept }), organizationId };
+    } else {
+      narrowed = { ...(scope.projectId ? { projectId: scope.projectId } : {}),
+        ...(scope.projectIds?.length ? { projectIds: scope.projectIds } : {}), organizationId };
+    }
+    try { this.assertScopeWithin(delegation, narrowed); } catch { return undefined; }
+    return { scope: narrowed, lost: { projectIds: lostProjects, ...(wider && (reach.length || !scope.organizationId) ? { wider } : {}) } };
   }
 
   private assertScopeWithin(parent: Pick<ScopedToken | HumanDelegation, 'projectId' | 'projectIds' | 'organizationId'>,
@@ -400,9 +457,36 @@ export class TokenAuthority {
     while (current && !visited.has(current.id)) {
       if (current.id === ancestorId) return true;
       visited.add(current.id);
-      current = current.parentDelegationId ? (await this.delegation(current.parentDelegationId)) : undefined;
+      const up: string | undefined = current.widenedFrom ?? current.parentDelegationId;
+      current = up ? (await this.delegation(up)) : undefined;
     }
     return false;
+  }
+
+  /**
+   * The person's delegation of a task widened to `scope` because someone
+   * who may grant it there approved it (task #1307): an Avatār, or a person
+   * not acting for this one. The task keeps acting for its person — whose
+   * tasks Sign out everywhere stops, whose personal items it may use, whose
+   * GitHub account it commits as — instead of becoming the approver's. A new
+   * delegation linked to the one it widens (`widenedFrom`): withdrawing that
+   * one, the task's, or anything that one stood on withdraws this too. Host
+   * code calls it once the approver's authority was checked
+   * (KarmaxApi.assertMayDecidePermission); it is never reachable from a bearer.
+   */
+  async widenDelegation(id: string, scope: { projectId?: string; projectIds?: string[]; organizationId?: string },
+    by: { principal: string; requestId?: string }): Promise<HumanDelegation> {
+    const current = (await this.delegation(id));
+    if (!current) throw new Error('invalid or withdrawn human delegation');
+    // Never out of its organization (a global scope is not a widening an approval makes).
+    if (current.organizationId && scope.organizationId !== current.organizationId)
+      throw new Error(`delegation is scoped to organization ${current.organizationId}`);
+    return this.issueDelegation({ taskId: current.taskId, humanUserId: current.humanUserId,
+      projectId: scope.projectIds?.length ? undefined : scope.projectId, projectIds: scope.projectIds,
+      organizationId: current.organizationId ?? scope.organizationId, externalIdentities: current.externalIdentities,
+      ...(current.githubAccountChosenByPerson ? { githubAccountChosenByPerson: true as const } : {}),
+      ...(current.githubAccountKeptFrom ? { githubAccountKeptFrom: current.githubAccountKeptFrom } : {}),
+      widenedFrom: current.id, widenedBy: by });
   }
 
   /** Pin a human subject to a task from an already verified bearer. For an
@@ -502,6 +586,7 @@ export class TokenAuthority {
   private async issueDelegation(args: {
     taskId: string; humanUserId: string; projectId?: string; projectIds?: string[]; organizationId?: string;
     externalIdentities?: ExternalIdentityClaims; githubAccountChosenByPerson?: true; githubAccountKeptFrom?: string; parentDelegationId?: string;
+    widenedFrom?: string; widenedBy?: HumanDelegation['widenedBy'];
   }): Promise<HumanDelegation> {
     const issuedAt = Date.now();
     const expiresAt = DELEGATION_NO_EXPIRY;
@@ -511,7 +596,9 @@ export class TokenAuthority {
       organizationId: args.organizationId, externalIdentities: args.externalIdentities,
       ...(args.githubAccountChosenByPerson ? { githubAccountChosenByPerson: true as const } : {}),
       ...(args.githubAccountKeptFrom ? { githubAccountKeptFrom: args.githubAccountKeptFrom } : {}),
-      parentDelegationId: args.parentDelegationId, issuedAt, expiresAt,
+      parentDelegationId: args.parentDelegationId,
+      ...(args.widenedFrom ? { widenedFrom: args.widenedFrom, ...(args.widenedBy ? { widenedBy: args.widenedBy } : {}) } : {}),
+      issuedAt, expiresAt,
     };
     if (this.store) (await this.store.putHumanDelegation(record.id, record as unknown as Record<string, unknown>, expiresAt));
     else this.delegations.set(record.id, record);
@@ -567,7 +654,8 @@ export class TokenAuthority {
           externalIdentities: delegation.externalIdentities },
         delegationId: delegation.id,
         externalIdentities: delegation.externalIdentities,
-        ...(args.beyondPerson ? { personBound: { userId: delegation.humanUserId, beyond: [...new Set(args.beyondPerson)] } } : {}),
+        ...(args.beyondPerson ? { personBound: { userId: delegation.humanUserId, beyond: [...new Set(args.beyondPerson)],
+          ...(args.beyondPersonProjects?.length ? { beyondProjects: [...new Set(args.beyondPersonProjects)] } : {}) } } : {}),
       } : {}),
     };
     return (await this.issue(record));
@@ -741,8 +829,11 @@ export class TokenAuthority {
     if (record.organizationId && scope?.organizationId && record.organizationId !== scope.organizationId)
       return { ok: false, record, reason: `token is scoped to organization ${record.organizationId}` };
     // A turn acting for a person holds what came from them only while they still do.
-    if (record.personBound && this.personCapabilities && !allows(record.personBound.beyond, capability)) {
-      const where = projectId ?? record.projectId ?? (record.taskId !== '*' ? await this.store?.taskProjectIdAsync(record.taskId) : undefined);
+    const boundWhere = record.personBound && this.personCapabilities && !allows(record.personBound.beyond, capability)
+      ? projectId ?? record.projectId ?? (record.taskId !== '*' ? await this.store?.taskProjectIdAsync(record.taskId) : undefined) : undefined;
+    if (record.personBound && this.personCapabilities && !allows(record.personBound.beyond, capability)
+      && !(boundWhere && record.personBound.beyondProjects?.includes(boundWhere))) {
+      const where = boundWhere;
       const held = await this.personCapabilities(record.personBound.userId, where, record.organizationId ?? scope?.organizationId).catch(() => [] as Capability[]);
       // `task:manage-own` covers only the person's own work: this turn's tasks, or tasks the person created.
       if (!allows(held, capability) && !(OWN_TASK_CAPABILITIES.has(capability) && allows(held, 'task:manage-own') && scope?.taskId
