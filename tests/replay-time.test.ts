@@ -2,6 +2,8 @@ import { it, expect } from 'vitest';
 import fs from 'node:fs';
 import zlib from 'node:zlib';
 import { Worker } from '@temporalio/worker';
+import { msToNumber, type Duration } from '@temporalio/common';
+import { TASK_WORKFLOW_TASK_TIMEOUT } from '../src/workflows/names.js';
 import { historyFromJson } from './helpers/stub-task-worker.js';
 import { bundleTaskWorkflows } from './helpers/long-history.js';
 
@@ -15,7 +17,10 @@ import { bundleTaskWorkflows } from './helpers/long-history.js';
 // activities, 2 KB replies, 400 B follow-ups, 3 repositories): 3,961 events,
 // 3.1 MB, still running and past 2,000 events, so replay also proves that runs
 // started before CONTINUE_SOONER keep the 4,000-event threshold. It replayed in
-// 11.6 s at e0b033ee and 2.1 s after the fix on a 4-CPU task sandbox.
+// 11.6 s at e0b033ee and 2.1 s after the fix on a 4-CPU task sandbox (1.7 s
+// on an 8-CPU one at 0ff6a37c). A GitHub runner at the end of its shard takes
+// 8–12 s for the same replay (CI 3977, 3978), so wall-clock time there says
+// more about the runner than about the code: the ratio is the regression check.
 it('replays a long software-dev history in time linear in its length', async () => {
   const json = JSON.parse(zlib.gunzipSync(fs.readFileSync(
     new URL('./fixtures/history-long-v1_30-prechange.json.gz', import.meta.url))).toString('utf8'));
@@ -40,7 +45,9 @@ it('replays a long software-dev history in time linear in its length', async () 
     quarterMs: Math.round(quarterMs), fullMs: Math.round(fullMs) })}\n`);
   // Linear: about 4×. Quadratic (before the fix) measured 9–10×.
   expect(fullMs / quarterMs).toBeLessThan(6);
-  // Inside Temporal's default workflow-task timeout with room to spare even on
-  // a slow runner; production gives task workflows TASK_WORKFLOW_TASK_TIMEOUT.
-  expect(fullMs).toBeLessThan(10_000);
+  // And it fits the workflow-task timeout task workflows really run with (not
+  // Temporal's 10 s default, which task workflows have not used since
+  // pramana#111: starts and continue-as-new set it), with two thirds of it
+  // to spare for a slow runner and for replays queued behind it after a restart.
+  expect(fullMs).toBeLessThan(msToNumber(TASK_WORKFLOW_TASK_TIMEOUT as Duration) / 3);
 }, 180_000);
