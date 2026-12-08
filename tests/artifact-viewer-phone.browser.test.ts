@@ -147,12 +147,13 @@ for (const size of [{ width: 412, height: 915 }, { width: 360, height: 800 }]) {
       expect(await viewer.locator('#artifact-reader-title').innerText()).toBe('figures.pdf');
     });
 
-    await step('a PDF fills the sheet, or offers itself to the phone’s viewer where the browser has none', async () => {
-      await page.waitForTimeout(500);
+    await step('a PDF fills the sheet, drawn by tavya itself (pdf.js), never the browser’s viewer', async () => {
+      await viewer.locator('.pdf-view[data-state="ready"] .page canvas').first().waitFor();
+      await page.waitForTimeout(300);
       await shoot(page, `${size.width}-pdf`);
-      const native = await page.evaluate(() => (navigator as any).pdfViewerEnabled);
-      if (native) expect((await box(page, '.artifact-reader-content > iframe')).height).toBeGreaterThanOrEqual(size.height - 56);
-      else await viewer.locator('.artifact-reader-content a', { hasText: 'Open' }).waitFor();
+      expect(await viewer.locator('iframe').count()).toBe(0);
+      expect((await box(page, '.artifact-reader-content > .pdf-host')).height).toBeGreaterThanOrEqual(size.height - 56);
+      expect(await viewer.locator('.textLayer').first().textContent()).toContain('Quarterly figures');
       await swipe(page, 40, size.height / 2, 220);
       await viewer.locator('.artifact-reader-count', { hasText: '1 / 4' }).waitFor();
       await page.keyboard.press('ArrowLeft');
@@ -204,7 +205,11 @@ it('keeps one tidy header row on a desktop', async () => {
     expect(await viewer.locator('.mid-start').evaluate((el: any) => el.scrollWidth <= el.clientWidth)).toBe(true);
     await page.keyboard.press('ArrowRight');
     await viewer.locator('.artifact-reader-count', { hasText: '2 / 4' }).waitFor();
-    await page.waitForTimeout(500);
+    await viewer.locator('.pdf-view[data-state="ready"] .page canvas').first().waitFor();
+    // Its page, zoom and find join the one header row.
+    expect(await viewer.locator('.artifact-reader-header .pdf-page').isVisible()).toBe(true);
+    expect((await box(page, '.artifact-reader-header')).height).toBeLessThanOrEqual(56);
+    await page.waitForTimeout(300);
     await shoot(page, 'desktop-pdf');
     await page.keyboard.press('ArrowRight');
     await page.waitForFunction(() => document.querySelector('dialog.artifact-reader img')?.naturalWidth === 160);

@@ -8,6 +8,111 @@ const $ = (sel, root = document) => root.querySelector(sel);
 const esc = (s) =>
   String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
+// ── One build: this script and its stylesheet ────────────────────────────────
+// The server stamps app.js and styles.css with the build they belong to
+// (src/gateway/static-assets.ts consoleBuild): this script below, the
+// stylesheet as --tavya-build. A page running this script with any other
+// stylesheet — one the browser kept from an older release, or none — draws
+// every newer feature as grey browser buttons (tasks #1275, #1312). So the
+// page checks as it starts and heals itself: it loads its own stylesheet once,
+// reloads once if that fails, and says so only if that fails too. Every
+// occurrence is counted on the server, with how the page got there.
+const CONSOLE_BUILD = '__CONSOLE_BUILD__';
+const STYLESHEET_HEAL_KEY = 'tavya:stylesheet-heal';
+// Raise it to make every browser forget what it kept of tavya once (POST
+// /api/console/cache-reset). 1: pages kept before they were sent never-keep.
+const CONSOLE_CACHE_EPOCH = '1';
+const CONSOLE_CACHE_EPOCH_KEY = 'tavya:cache-epoch';
+
+function stylesheetBuild() {
+  return getComputedStyle(document.documentElement).getPropertyValue('--tavya-build').trim().replace(/^["']|["']$/g, '');
+}
+const consoleStylesheets = () => [...document.querySelectorAll('link[rel="stylesheet"]')]
+  .filter((link) => /^\/styles\.css(?:\?|$)/.test(link.getAttribute('href') || ''));
+/** What is wrong with the page's stylesheet, or null. A fixture serving the raw files stamps nothing: nothing to check. */
+function stylesheetProblem() {
+  if (CONSOLE_BUILD.startsWith('__')) return null;
+  const found = stylesheetBuild();
+  if (found === CONSOLE_BUILD) return null;
+  const links = consoleStylesheets();
+  const script = document.querySelector('script[type="module"][src^="/app.js"]')?.getAttribute('src') ?? '';
+  // A page that names its files without versions is one the browser kept
+  // from before 2026-11-30: its other scripts are as old as its stylesheet.
+  const cause = !/[?&]v=/.test(script) ? 'stale-page' : !links.some((link) => link.sheet) ? 'missing' : found ? 'other-build' : 'unmarked';
+  return { cause, expected: CONSOLE_BUILD, found: found || null, href: links[0]?.getAttribute('href') ?? null };
+}
+function consoleClient() {
+  const platform = window.Capacitor?.getPlatform?.();
+  if (platform === 'electron') return 'desktop';
+  if (platform === 'android' || platform === 'ios') return platform;
+  return window.matchMedia?.('(display-mode: standalone)').matches ? 'installed' : 'browser';
+}
+function reportStylesheet(problem, outcome) {
+  const navigation = performance.getEntriesByType?.('navigation')?.[0];
+  return fetch('/api/console-reports', { method: 'POST', credentials: 'same-origin', keepalive: true, headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ kind: 'stylesheet', ...problem, outcome, client: consoleClient(), navigation: navigation?.type ?? null,
+      fromCache: navigation ? navigation.transferSize === 0 : null, serviceWorker: !!navigator.serviceWorker?.controller }) }).catch(() => {});
+}
+const resetConsoleCache = () => fetch('/api/console/cache-reset', { method: 'POST', credentials: 'same-origin' })
+  .then((response) => response.ok, () => false);
+/** Adds the stylesheet of this build; the link once it applies. An address of
+ *  its own: at the page's, the browser answers from what it already holds. */
+function loadOwnStylesheet() {
+  return new Promise((resolve) => {
+    const link = Object.assign(document.createElement('link'), { rel: 'stylesheet', href: `/styles.css?v=${CONSOLE_BUILD}&heal` });
+    const done = (ok) => { clearTimeout(timer); resolve(ok && stylesheetBuild() === CONSOLE_BUILD ? link : null); };
+    const timer = setTimeout(() => done(false), 15_000);
+    link.onload = () => done(true);
+    link.onerror = () => done(false);
+    document.head.append(link);
+  });
+}
+async function healStylesheet() {
+  let problem = stylesheetProblem();
+  // A stylesheet may still be on its way: decide once the page has loaded.
+  if (problem && document.readyState !== 'complete')
+    await new Promise((resolve) => { addEventListener('load', resolve, { once: true }); setTimeout(resolve, 15_000); });
+  problem = stylesheetProblem();
+  let reloaded = false;
+  try {
+    // Or web/release-check.js reloaded it already, for this very stylesheet.
+    reloaded = sessionStorage.getItem(STYLESHEET_HEAL_KEY) === CONSOLE_BUILD
+      || (sessionStorage.getItem('tavya:release-reload') ?? '').includes(`/styles.css?v=${CONSOLE_BUILD}`);
+    if (!problem) return void sessionStorage.removeItem(STYLESHEET_HEAL_KEY);
+  } catch { if (!problem) return; }
+  if (problem.cause !== 'stale-page') {
+    const own = await loadOwnStylesheet();
+    if (own) {
+      for (const link of consoleStylesheets()) if (link !== own) link.remove();
+      return void reportStylesheet(problem, 'loaded');
+    }
+  }
+  if (!reloaded) {
+    try { sessionStorage.setItem(STYLESHEET_HEAL_KEY, CONSOLE_BUILD); } catch { /* no reload without a guard against looping */ return; }
+    await Promise.race([Promise.all([reportStylesheet(problem, 'reloading'), problem.cause === 'stale-page' && resetConsoleCache()]),
+      new Promise((resolve) => setTimeout(resolve, 3_000))]);
+    return void location.reload();
+  }
+  reportStylesheet(problem, 'failed');
+  // Twice without its stylesheet: say so, in words that need none.
+  const notice = Object.assign(document.createElement('div'), { className: 'stylesheet-notice' });
+  notice.setAttribute('role', 'alert');
+  notice.style.cssText = 'position:fixed;left:50%;bottom:16px;transform:translateX(-50%);z-index:2147483647;display:flex;gap:12px;align-items:center;'
+    + 'padding:8px 14px;border-radius:8px;background:#1f1d24;color:#f4f2f7;font:14px/1.4 system-ui,sans-serif;box-shadow:0 4px 16px rgba(0,0,0,.25)';
+  notice.textContent = 'tavya’s styles didn’t load.';
+  const reload = Object.assign(document.createElement('button'), { type: 'button', textContent: 'Reload' });
+  reload.style.cssText = 'padding:4px 10px;border:0;border-radius:6px;background:#f4f2f7;color:#1f1d24;font:inherit;cursor:pointer';
+  reload.onclick = () => location.reload();
+  notice.append(reload);
+  document.body.append(notice);
+}
+healStylesheet().catch(() => {});
+// Once per browser (and epoch), signed in: forget what it kept of tavya under older rules.
+setTimeout(() => {
+  try { if (CONSOLE_BUILD.startsWith('__') || !S.user || localStorage.getItem(CONSOLE_CACHE_EPOCH_KEY) === CONSOLE_CACHE_EPOCH) return; } catch { return; }
+  resetConsoleCache().then((ok) => { if (ok) try { localStorage.setItem(CONSOLE_CACHE_EPOCH_KEY, CONSOLE_CACHE_EPOCH); } catch { /* next time */ } });
+}, 5_000);
+
 // Organization storage page: where data is kept and what uses the space.
 // Sizes are what is stored — every version of a resource deduplicated — so
 // the parts add up to the total the plan's limit counts (pramana's page once
@@ -14907,9 +15012,14 @@ async function showArtifactViewer({ name, path, url, view, text, images, refresh
   const more = dialog.querySelector('.artifact-reader-more');
   const nameButton = dialog.querySelector('.artifact-reader-name');
   const links = () => dialog.querySelectorAll('[data-download], [data-new-tab]');
-  let media = null, current = null, refreshedAt = 0, closed = false, leaving = false;
+  let media = null, pdf = null, current = null, refreshedAt = 0, closed = false, leaving = false;
   const point = (href) => href && links().forEach((link) => { link.href = link.hasAttribute('data-download') ? downloadHref(href) : href; });
-  const stopMedia = () => { if (media) { media.removeAttribute('src'); media.load?.(); } media = null; };
+  const stopMedia = () => {
+    if (media) { media.removeAttribute('src'); media.load?.(); }
+    media = null;
+    pdf?.destroy();
+    pdf = null;
+  };
   const showMenu = (open) => {
     dialog.classList.toggle('menu-open', open);
     more.setAttribute('aria-expanded', String(open));
@@ -14925,8 +15035,10 @@ async function showArtifactViewer({ name, path, url, view, text, images, refresh
     nameButton.setAttribute('aria-expanded', 'false');
     dialog.querySelector('#artifact-reader-title').classList.remove('whole');
     dialog.querySelector('#artifact-reader-title').title = item.path || item.name;
-    const frame = item.view === 'pdf' || item.view === 'page';
-    tools.innerHTML = `${item.links || ''}${item.view === 'markdown' && item.tex !== false ? texToggleHtml(false, 'Typeset math') : ''}${frame
+    // A PDF is drawn here by pdf.js (web/pdf-view.js): its page, zoom, contents
+    // and find join this header; a new tab still offers the browser's own viewer.
+    const frame = item.view === 'page';
+    tools.innerHTML = `${item.view === 'pdf' ? '<span class="pdf-controls"></span>' : ''}${item.links || ''}${item.view === 'markdown' && item.tex !== false ? texToggleHtml(false, 'Typeset math') : ''}${frame || item.view === 'pdf'
       ? `<a class="artifact-tool icon-only" data-new-tab target="_blank" rel="noopener" title="Open in a new tab">${ICON.external}<span class="artifact-tool-label">Open in a new tab</span></a>` : ''}
       <a class="artifact-tool icon-only" data-download title="Download">${ICON.download}<span class="artifact-tool-label">Download</span></a>`;
     point(item.url);
@@ -14947,10 +15059,8 @@ async function showArtifactViewer({ name, path, url, view, text, images, refresh
       const pre = document.createElement('pre');
       pre.textContent = item.text;
       content.appendChild(pre);
-    } else if (item.view === 'pdf' && navigator.pdfViewerEnabled === false) {
-      // A browser that shows no PDF in a page (a phone's) hands it to its own viewer.
-      content.innerHTML = `<div class="artifact-handoff"><span class="artifact-handoff-mark" aria-hidden="true">PDF</span><span class="artifact-handoff-name">${esc(item.name)}</span>
-        <a class="btn primary" href="${esc(safeHref(item.url))}" target="_blank" rel="noopener">${ICON.external} Open</a></div>`;
+    } else if (item.view === 'pdf') {
+      mountPdf(item, item.url, false);
     } else if (frame) {
       const frameEl = document.createElement('iframe');
       frameEl.title = item.name;
@@ -14986,6 +15096,34 @@ async function showArtifactViewer({ name, path, url, view, text, images, refresh
     }
     if (gallery) dialog.querySelector('.artifact-reader-count').textContent = `${gallery.at + 1} / ${gallery.order.length}`;
   };
+  // A browser too old for pdf.js hands the file to its own viewer; a signed
+  // URL that expired is asked for again, once.
+  function mountPdf(item, url, retried) {
+    const host = document.createElement('div');
+    host.className = 'pdf-host';
+    content.replaceChildren(host);
+    const handoff = () => {
+      if (closed || current !== item) return;
+      content.innerHTML = `<div class="artifact-handoff"><span class="artifact-handoff-mark" aria-hidden="true">PDF</span><span class="artifact-handoff-name">${esc(item.name)}</span>
+        <a class="btn primary" href="${esc(safeHref(url))}" target="_blank" rel="noopener">${ICON.external} Open</a></div>`;
+    };
+    FV.loadPdfView().then((viewer) => {
+      if (closed || current !== item) return;
+      pdf = viewer.mount(host, {
+        url, name: item.name, controls: tools.querySelector('.pdf-controls'),
+        onError: async (_message, error) => {
+          if (retried || !item.refresh || closed || current !== item || !/Response|Missing|Unexpected/.test(error?.name || '')) return;
+          try {
+            const next = await item.refresh();
+            if (closed || current !== item) return;
+            point(next.url);
+            pdf?.destroy();
+            mountPdf(item, next.url, true);
+          } catch { /* the viewer already says it could not load */ }
+        },
+      });
+    }, handoff);
+  }
   let stepping = 0;
   const step = async (delta) => {
     if (!gallery) return;

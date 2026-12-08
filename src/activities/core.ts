@@ -104,6 +104,7 @@ import { engineFor } from '../platform/authz/index.js';
 import { authorizingAvatar, avatarAllows, avatarAuthorizationCapabilities, avatarForRole, avatarPrincipal, avatarRoleFor, avatarRoleOf } from '../platform/avatars.js';
 import { DELEGATED_PROFILE, delegatedFromParent } from '../platform/delegation.js';
 import { baseTaskAuthority, beyondPerson as beyondPersonOf, delegationReaching, personGrantNow, taskAuthorityNow, tokenScopeOf } from '../platform/task-authority.js';
+import { reportNarrowedAuthority, type NarrowedAuthority } from '../platform/narrowed-authority.js';
 import { restoreLapsedDelegations } from '../platform/delegation-restore.js';
 import { followActiveGithubAccount, recordGithubAccountKept } from '../platform/coordinator-github-account.js';
 import { GitProfiles, userGitScope } from '../autonomy/git-profiles.js';
@@ -179,7 +180,7 @@ import { ComputerUnfit, DISK_CANNOT_HOLD_DATA, computerLimits, diskGrowsAtStart,
 import { diskGrowthLine, outgrownDiskGb, planDiskGrowth, type DiskGrowth } from '../domain/disk-growth.js';
 import { clearSaveFailure, growForSave, stopAfterFailedSave, type SaveFailureDeps } from '../world/save-failure.js';
 import { taskProvider } from '../world/task-provider.js';
-import { contextFileText, materializeFileAttachments } from '../agent/files.js';
+import { materializeFileAttachments } from '../agent/files.js';
 import os from 'node:os';
 import fs from 'node:fs';
 import { execFile } from 'node:child_process';
@@ -195,7 +196,7 @@ import { RepositoryAccessRequests, withdrawRepositoryAccessRequests } from '../i
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { manifest, roleCeiling } from '../contrib/manifests.js';
-import { assembleTaskInput } from '../platform/params.js';
+import { assembleTaskInput, taskDefaultsOfProject } from '../platform/params.js';
 import { childComputer, childPriceBy, inheritedAgent, subTaskParams } from '../platform/agent-params.js';
 import { allows, attenuate, CHILD_TASK_CEILING, IRREVERSIBLE_CAPABILITIES, withoutCapabilities } from '../platform/capabilities.js';
 import { Provider, Message, TaskInput, TaskView, AgentRole, remotePolicyOf, landingAuthorityOf, type Repository, type TaskPullRequest,
@@ -1988,7 +1989,15 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       projectIds?: string[];
       organizationId?: string;
       delegationId?: string;
+      approvedProjectIds?: string[];
     } | undefined;
+    // Projects approved for it by someone not acting for its person (an
+    // Avatār, another person) widen where it acts, as its person's (task #1307).
+    const approvedProjects = !agentAuthorization && !avatar ? storedAuthorization?.approvedProjectIds ?? [] : [];
+    const ownReach = storedAuthorization?.scope === 'projects' && storedAuthorization.projectIds?.length
+      ? storedAuthorization.projectIds : [args.task.projectId];
+    const reachedProjects = storedAuthorization?.scope === 'projects' || (!storedAuthorization?.scope && approvedProjects.length)
+      ? [...new Set([...ownReach, ...approvedProjects])] : storedAuthorization?.projectIds;
     // A fork acting for an Avatar acts with what it chose of the Avatar's
     // authorization (stored backed by it), else all of it — and with nothing
     // when the Avatar no longer lets it play this role.
@@ -2028,7 +2037,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       ? [...new Set(grant)]
       : [...new Set([...roleCeiling(args.role), ...approvedPermissions])];
     const effective = attenuate(ceiling, grant);
-    const authorizationScope = storedAuthorization?.scope;
+    const authorizationScope = storedAuthorization?.scope ?? (approvedProjects.length ? 'projects' as const : undefined);
     const delegatedScope = delegatedAuthorization?.scope;
     const mintScope = {
       principal: avatar ? avatarPrincipal(avatar.id)
@@ -2038,7 +2047,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         : authorizationScope ? undefined : args.task.projectId,
       projectIds: avatar
         ? delegatedScope === 'projects' ? delegatedAuthorization?.projectIds : undefined
-        : authorizationScope === 'projects' ? storedAuthorization?.projectIds : undefined,
+        : authorizationScope === 'projects' ? reachedProjects : undefined,
       organizationId: avatar
         ? delegatedScope === 'global' ? undefined : (delegatedAuthorization?.organizationId ?? avatar.organizationId)
         : authorizationScope === 'global' ? undefined
@@ -2047,9 +2056,9 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       // its having none) with it: every re-authorization re-makes or drops it
       // there, while the workflow input keeps the one the task started with.
       // That one only stands in for a task stored with no authorization at all
-      // (tavya-error 4d13b46f42765a30: an Avatār widened #1269 to more projects
-      // and dropped its delegation; the frozen one, for the first project only,
-      // refused every turn).
+      // (tavya-error 4d13b46f42765a30, task #1307: an Avatār widened #1269 to
+      // more projects and dropped its delegation; the frozen one, for the
+      // first project only, refused every turn).
       delegationId: avatar ? undefined : agentAuthorization ? agentAuthorization.delegationId
         : storedAuthorization ? storedAuthorization.delegationId : args.task.delegationId,
       externalIdentities: avatar?.githubAccountId ? { githubAccountId: avatar.githubAccountId } : undefined,
@@ -2059,6 +2068,19 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       const parentTask = await store.getTask(preparationTask!.parentTaskId!);
       if (parentTask) await restoreLapsedDelegations(store, deps.tokens, parentTask);
       Object.assign(mintScope, await delegationReaching(store, deps.tokens, preparationTask!, mintScope));
+    }
+    // A grant that reaches further than the person's permission it carries is
+    // never a failed turn: the turn acts where both hold, and its person is
+    // asked, in one line, to let it work in the rest again (task #1307).
+    let narrowed: NarrowedAuthority | undefined;
+    if (mintScope.delegationId && deps.tokens && preparationTask
+      && !(await deps.tokens.delegationCovers(mintScope.delegationId, mintScope))) {
+      const cut = await deps.tokens.narrowToDelegation(mintScope.delegationId, mintScope, args.task.projectId);
+      if (cut) {
+        Object.assign(mintScope, { projectId: cut.scope.projectId, projectIds: cut.scope.projectIds, organizationId: cut.scope.organizationId });
+        narrowed = await reportNarrowedAuthority({ store, authorization: deps.authorization, tokens: deps.tokens, record },
+          { task: preparationTask, role: args.role, delegationId: mintScope.delegationId, kept: cut.scope, lost: cut.lost });
+      }
     }
     // A turn acting for a person holds what came from them only while they still do: every check of
     // it asks again (TokenAuthority.check, `personBound`). What others gave it — approved permissions and
@@ -2072,8 +2094,9 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           effective, [...approvedPermissions, ...(await orgVaultItems.extensionCaps(args.taskId))]);
       }
     }
-    return { participant, preparationTask, orgVaultItems, grant, ceiling, effective,
-      mintScope: { ...mintScope, ...(beyondPerson ? { beyondPerson } : {}) } };
+    const beyondPersonProjects = beyondPerson && approvedProjects.length ? approvedProjects : undefined;
+    return { participant, preparationTask, orgVaultItems, grant, ceiling, effective, narrowed,
+      mintScope: { ...mintScope, ...(beyondPerson ? { beyondPerson } : {}), ...(beyondPersonProjects ? { beyondPersonProjects } : {}) } };
   }
 
   /** `recover: false` opens only a sandbox that is still there: a reader such
@@ -2538,7 +2561,12 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
     const agent = args.pullRequest || args.params?.['agent:do'] ? undefined : inheritedAgent(parent?.params);
     if (agent) args = { ...args, params: { ...args.params, 'agent:do': agent } as SubTaskRequest['params'] };
     const currentProject = (await store.getProject(args.projectId));
-    const project = currentProject ? (await store.effectiveProjectConfig(currentProject)) : args.project;
+    // Its Task defaults (several branches) resolve as a new task's do: its own
+    // value, then the project's and organization's rows, then the default. They
+    // once came from the project's config, a copy Task defaults never showed.
+    const project = currentProject ? { ...(await store.effectiveProjectConfig(currentProject)),
+      ...(await taskDefaultsOfProject(async (scope, workflow) => (await store.getSettings(scope, workflow)), currentProject,
+        manifest('software-dev')!, args.params as Record<string, unknown> | undefined)) } : args.project;
     const parentHandle = (await store.currentWorld(args.parentTaskId)) as WorldHandle | undefined;
     if (parentHandle && isRemote(parentHandle.kind) && !args.pullRequest) {
       const parentWorld = await openWorld(parentHandle);
@@ -3731,7 +3759,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           await recordGithubAccountKept(store, stored, { reason: 'error', detail }).catch(() => undefined);
         }));
       }
-      const { participant, preparationTask, orgVaultItems, grant, ceiling, effective, mintScope } = await turnAuthority({
+      const { participant, preparationTask, orgVaultItems, grant, ceiling, effective, mintScope, narrowed } = await turnAuthority({
         taskId: args.taskId, task: args.task, role: args.role, participant: args.participant, organizationId, avatar });
       let token: string | undefined;
       if (deps.tokens) {
@@ -4398,10 +4426,6 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       const promptTask = (liveTarget && liveTarget !== args.task.target) || livePrompt !== args.task.prompt
         ? { ...args.task, target: liveTarget, prompt: livePrompt }
         : args.task;
-      // What forked agents were given before this task: copied in below with the
-      // conversation's own attachments, named here, carried by no message.
-      const contextFiles = (preparationTask?.params._contextFiles as FileRef[] | undefined) ?? [];
-      const contextFileNote = contextFiles.length ? `\n\n${contextFileText(contextFiles, world.handle.root)}` : '';
       const forkOrigin = preparationTask?.params._forkWorld as ForkWorldSource | undefined;
       const forkContext = forkOrigin ? `\n\nThis task forks the conversation of ${forkOrigin.taskId}. Starting branch: ${args.task.base}. `
         + (forkOrigin.base !== args.task.base
@@ -4527,7 +4551,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         ...(anyProvider ? { anyProvider } : {}),
         ...(turnDisk?.limits ? { limits: turnDisk.limits } : {}),
         ...(siblings.length ? { siblings } : {}),
-        globalInstructions: (globalInstructions ?? '') + forkContext + agentForkContext + contextFileNote + attemptContext + paymentContext,
+        globalInstructions: (globalInstructions ?? '') + forkContext + agentForkContext + attemptContext + paymentContext,
         projectInstructions,
         bindings,
       });
@@ -4663,11 +4687,13 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           messages = messages.map((message, index) => index === last ? { ...message, text: `${message.text}\n\n(${notice})` } : message);
         }
       }
-      // What the agent should know about its disk rides on the newest message it
+      // What the agent should know about its disk and its reach (a turn narrowed
+      // to what its person's permission covers) rides on the newest message it
       // has not read; with none, on its instructions for this turn.
       let diskPromptNotice = forkNotice ? `\n\n${forkNotice}` : '';
-      if (turnDisk?.notices.length && !resumedActivityAttempt) {
-        const text = turnDisk.notices.join('\n\n');
+      const turnNotices = [...turnDisk?.notices ?? [], ...narrowed ? [narrowed.notice] : []];
+      if (turnNotices.length && !resumedActivityAttempt) {
+        const text = turnNotices.join('\n\n');
         if (messages.length > (deliveredMessages ?? 0)) {
           const last = messages.length - 1;
           messages = messages.map((message, index) => index === last ? { ...message, text: `${message.text}\n\n${text}` } : message);
@@ -4888,7 +4914,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         // File bytes never enter Temporal history or a provider attachment API.
         // Recreate their stable world paths immediately before every turn so a
         // restored cloud sandbox or a repeatedly-forked session can still read them.
-        const turnMessages = await materializeFileAttachments(world, messages, contextFiles);
+        const turnMessages = await materializeFileAttachments(world, messages);
         const unreadyTools: string[] = [];
         const chosenMcp = profile.mcpConnections === undefined || computerless ? [] : await timed('tool.connection.prepare', () => prepareConnections(
           deps.broker ? new McpConnections(store, deps.broker, organizationId) : undefined, world, profile.mcpConnections!, args.task.projectId, args.taskId, (cleanup) => { mcpCleanup = cleanup; },

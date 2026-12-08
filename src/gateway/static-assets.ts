@@ -28,6 +28,11 @@ const UNPUBLISHED = /\.test\.cjs$/;
  *  file web/markdown.js also integrity-checks. */
 export const MATHJAX_SCRIPT_SOURCE = 'https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/';
 
+/** A shared snapshot of project files (/share/files/…, web/shared-files.js):
+ *  no sign-in, its own reads only. A PDF is drawn by pdf.js, whose worker
+ *  (/vendor/pdfjs) comes from this origin. */
+export const SHARED_FILES_CONTENT_SECURITY_POLICY = `default-src 'none'; script-src 'self' ${MATHJAX_SCRIPT_SOURCE}; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' blob:; media-src 'self'; worker-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'`;
+
 /** The console shell's policy for a request to `host`. Script runs only from
  *  this origin and the pinned MathJax path: no inline script, no eval.
  *  Agent-authored documents (review HTML, HTML artifacts) are separate responses
@@ -83,6 +88,17 @@ const SERVICE_WORKER = 'service-worker.js';
 export const SERVICE_WORKER_CONTENT_SECURITY_POLICY =
   "default-src 'none'; connect-src 'self'; img-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 
+/**
+ * pdf.js parses a PDF in a module worker (web/pdf-view.js), which runs under
+ * its own script's policy where the browser follows CSP3, and tavya.io's proxy
+ * gives an answer without one `default-src 'none'`. The worker loads its image
+ * decoders' JS fallbacks from this origin and compiles their WASM; everything
+ * else it needs (the PDF, CMaps, fonts, the WASM bytes) the page fetches for it.
+ */
+export const PDF_WORKER = 'vendor/pdfjs/pdf.worker.min.mjs';
+export const PDF_WORKER_CONTENT_SECURITY_POLICY =
+  "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+
 /** `host` is the request's Host header, for the console shell's policy. */
 export function staticAssetHeaders(file: string, host?: string): Record<string, string> {
   const headers: Record<string, string> = {
@@ -103,6 +119,8 @@ export function staticAssetHeaders(file: string, host?: string): Record<string, 
     headers['x-frame-options'] = 'SAMEORIGIN';
   } else if (path.basename(file) === SERVICE_WORKER) {
     headers['content-security-policy'] = SERVICE_WORKER_CONTENT_SECURITY_POLICY;
+  } else if (file.split(path.sep).join('/').endsWith(`/${PDF_WORKER}`)) {
+    headers['content-security-policy'] = PDF_WORKER_CONTENT_SECURITY_POLICY;
   }
   return headers;
 }
@@ -177,6 +195,55 @@ export function staticAssetRevision(file: string): string | undefined {
 
 /** How much of a file's revision its versioned address (`?v=`) carries. */
 const VERSION_LENGTH = 16;
+
+/**
+ * The console's script and its stylesheet are one build (task #1312). A page
+ * running app.js with any other stylesheet — one a browser kept from an older
+ * release, or none — draws every newer feature as grey browser buttons, and
+ * nothing on the page could tell. So both files are served stamped with the
+ * build they belong to, a hash of the two together: app.js's
+ * `'__CONSOLE_BUILD__'` becomes the build, styles.css's `--tavya-build`
+ * names it, and both are addressed by it (`/app.js?v=<build>`,
+ * `/styles.css?v=<build>`). The script compares the two as it starts and
+ * heals the page (web/app.js `// ── One build`). A server stamps whatever it
+ * serves; a fixture serving the raw files leaves both unstamped, and the
+ * script then checks nothing.
+ */
+export const CONSOLE_BUILD_FILES = ['app.js', 'styles.css'] as const;
+export const CONSOLE_BUILD_PLACEHOLDER = '__CONSOLE_BUILD__';
+interface ConsoleBuild { key: string; id: string; files: Map<string, StaticFile> }
+const builds = new Map<string, ConsoleBuild>();
+
+/** The build `root`'s console files make, with each file as served (stamped). */
+export function consoleBuild(root: string): { id: string; files: ReadonlyMap<string, StaticFile> } | undefined {
+  const sources: StaticFile[] = [];
+  for (const name of CONSOLE_BUILD_FILES) {
+    const file = path.join(root, name);
+    if (!staticAssetRevision(file)) return undefined;
+    sources.push(files.get(file)!);
+  }
+  const key = sources.map((source) => source.revision).join(':');
+  const known = builds.get(root);
+  if (known?.key === key) return known;
+  const id = crypto.createHash('sha256').update(key).digest('hex').slice(0, VERSION_LENGTH);
+  const stamped = new Map(CONSOLE_BUILD_FILES.map((name, i) => {
+    const data = Buffer.from(sources[i]!.data.toString('utf8').replaceAll(CONSOLE_BUILD_PLACEHOLDER, id));
+    return [name, { mtimeMs: sources[i]!.mtimeMs, size: sources[i]!.size, data, revision: revisionOf(data) }] as const;
+  }));
+  const build = { key, id, files: stamped };
+  builds.set(root, build);
+  return build;
+}
+
+/** `file` as `root` serves it, and the version its address must name. */
+function servedAsset(root: string | undefined, file: string, source: StaticFile): { file: StaticFile; version: string } {
+  const name = root ? path.relative(root, file) : '';
+  const build = (CONSOLE_BUILD_FILES as readonly string[]).includes(name) ? consoleBuild(root!) : undefined;
+  const stamped = build?.files.get(name);
+  return stamped && stamped.mtimeMs === source.mtimeMs && stamped.size === source.size
+    ? { file: stamped, version: build!.id }
+    : { file: source, version: source.revision.slice(0, VERSION_LENGTH) };
+}
 /** The shell's guard (web/release-check.js) reloads a page whose files are not
  *  all of one release. It must run whatever page names it, so any version of
  *  its address answers with the current file; it does the same in every release. */
@@ -185,18 +252,19 @@ const ANY_RELEASE = new Set(['release-check.js']);
  *  browser keeps them until a release changes them (serveStaticAsset). */
 export function versionedAssets(root: string, html: string): string {
   return html.replace(/(<(?:script|link rel="stylesheet")[^>]*? (?:src|href)=")(\/[\w.-]+\.(?:js|css))"/g, (tag, open: string, asset: string) => {
-    const revision = staticAssetRevision(path.join(root, asset));
-    return revision ? `${open}${asset}?v=${revision.slice(0, VERSION_LENGTH)}"` : tag;
+    const file = path.join(root, asset);
+    if (!staticAssetRevision(file)) return tag;
+    return `${open}${asset}?v=${servedAsset(root, file, files.get(file)!).version}"`;
   });
 }
 
 /** Files at unversioned addresses that rarely change and break nothing when a day
  *  old. Not brand/: an installation changes its icon at the same address. */
 const STEADY = /^(?:fonts|media)\//;
-function cacheControl(root: string | undefined, file: string, version: string | null, revision: string): string | undefined {
+function cacheControl(root: string | undefined, file: string, version: string | null, current: string): string | undefined {
   // Only the very content the address names: a page from before a release
   // never fixes new content under its old address, or the reverse.
-  if (version) return version === revision.slice(0, VERSION_LENGTH) ? 'public, max-age=31536000, immutable' : undefined;
+  if (version) return version === current ? 'public, max-age=31536000, immutable' : undefined;
   return root && STEADY.test(path.relative(root, file).split(path.sep).join('/')) ? 'public, max-age=86400, stale-while-revalidate=604800' : undefined;
 }
 
@@ -226,7 +294,8 @@ export async function serveStaticAsset(
   transform?: (data: Buffer) => Buffer | Promise<Buffer>,
   { status = 200, headers: extra = {}, root }: { status?: number; headers?: Record<string, string>; root?: string } = {},
 ): Promise<void> {
-  const source = await readFile(file);
+  const served = servedAsset(root, file, await readFile(file));
+  const source = served.file;
   const data = transform ? await transform(source.data) : source.data;
   const revision = transform ? revisionOf(data) : source.revision;
   const headers = { ...staticAssetHeaders(file, req?.headers.host), ...extra };
@@ -239,11 +308,11 @@ export async function serveStaticAsset(
     // the apps' offline shell) would run this release's script with its own
     // release's stylesheet, or the reverse — new features drawn as bare grey
     // buttons (task #1275). The page's guard reloads it instead.
-    if (versioned && version !== revision.slice(0, VERSION_LENGTH) && !ANY_RELEASE.has(path.basename(file))) {
+    if (versioned && version !== served.version && !ANY_RELEASE.has(path.basename(file))) {
       res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' });
       return void res.end(req?.method === 'HEAD' ? undefined : 'Not in this release: reload the page.\n');
     }
-    headers['cache-control'] = cacheControl(root, file, versioned ? version : null, revision) ?? headers['cache-control']!;
+    headers['cache-control'] = cacheControl(root, file, versioned ? version : null, served.version) ?? headers['cache-control']!;
   }
   const compressible = COMPRESSIBLE.has(path.extname(file)) && data.length >= MIN_COMPRESS_BYTES;
   const encoding = compressible ? preferredEncoding(req?.headers['accept-encoding']) : undefined;

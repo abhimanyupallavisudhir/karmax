@@ -11,7 +11,7 @@ import {
   hasImages,
 } from '../src/agent/images.js';
 import { Message } from '../src/domain/types.js';
-import { contextFileText, fileAttachmentText, materializeFileAttachments, worldAttachmentRelative } from '../src/agent/files.js';
+import { fileAttachmentText, materializeFileAttachments, worldAttachmentRelative } from '../src/agent/files.js';
 import { MemoryWorldProvider } from '../src/world/memory.js';
 
 // A real 1x1 PNG (valid magic bytes + minimal chunks).
@@ -205,29 +205,6 @@ describe('ordinary file attachment materialization', () => {
     expect(again[0]?.text).toBe(delivered[0]?.text);
     expect(await world.readFileBuffer(relative)).toEqual(data);
     await world.destroy();
-  });
-
-  it("copies a fork's context files into the world without attaching them to any message", async () => {
-    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-filectx-'));
-    process.env.KARMAX_HOME = home;
-    const store = new AttachmentStore({ home });
-    const earlier = store.putFile(Buffer.from('%PDF earlier'), 'bori_mahabharata.pdf', 'application/pdf');
-    const own = store.putFile(Buffer.from('mine'), 'mine.txt', 'text/plain');
-    const world = await new MemoryWorldProvider().create({ taskId: 'context-files', base: 'main' });
-    try {
-      const plain: Message = { id: 'm0', role: 'user', text: 'Continue.', ts: 0 };
-      const attached: Message = { id: 'u1', role: 'user', text: 'And this.', ts: 1, files: [own] };
-      const delivered = await materializeFileAttachments(world, [plain, attached], [earlier]);
-      expect(await world.readFileBuffer(worldAttachmentRelative(earlier))).toEqual(Buffer.from('%PDF earlier'));
-      // The fork's first message says only what it said; a message lists only its own files.
-      expect(delivered[0]).toEqual(plain);
-      expect(delivered[1]?.text).toContain('mine.txt');
-      expect(delivered[1]?.text).not.toContain('bori_mahabharata.pdf');
-      // The agent is told where they are, as context.
-      const note = contextFileText([earlier], world.handle.root);
-      expect(note).toContain(path.posix.join(world.handle.root, worldAttachmentRelative(earlier)));
-      expect(note).not.toContain('Attached files');
-    } finally { await world.destroy(); fs.rmSync(home, { recursive: true, force: true }); }
   });
 
   it('fails loudly when a durable reference is dangling', async () => {
