@@ -185,7 +185,7 @@ import { deleteModelGateway, GATEWAY_PROXY_PATH, modelGatewaysView, saveModelGat
 import { proxyModelGateway } from './model-gateway-proxy.js';
 import type { Effort } from '../agent/effort.js';
 import { credPolicyKey, gatherCredentialSources, parsePolicy, readPolicyLayers, remapCredentialPolicy } from '../platform/credential-sources.js';
-import { ITEM_FIELDS, VaultItems, itemHandle, loosensPolicy, relatedVaultItems, searchVaultItems, weakensProtection } from '../autonomy/vault-items.js';
+import { ITEM_FIELDS, VaultItems, credentialUseText, itemHandle, onceView, loosensPolicy, relatedVaultItems, searchVaultItems, weakensProtection } from '../autonomy/vault-items.js';
 import { MANAGER_NAMES, browseManager, getManager, linkManager, listManagers, managerView, unlinkManager } from '../autonomy/password-managers.js';
 import { INSTALLATION_SCOPE, organizationScope } from '../autonomy/vault-keys.js';
 import { pushEndpointAllowed, pushKeyBytes } from '../collaboration/web-push.js';
@@ -9715,9 +9715,17 @@ export class Gateway {
           // With a query, the whole vault is searched — what a task may not use
           // yet is exactly what it needs to find before asking for it.
           const query = url.searchParams.get('query')?.trim();
+          // A person's approval not used yet ("once") shows with the item it is for (#1316).
+          const passes = await vault.pendingPasses(callerTaskId, authRecord?.executionId);
+          const once = (item: VaultItem) => {
+            const pass = passes.find((candidate) => candidate.itemId === item.id);
+            return pass ? { once: onceView(item, pass) } : {};
+          };
           if (query) return this.json(res, 200, (await __asyncCollections.map(searchVaultItems((await vault.list()), query),
-            async (item) => ({ ...(await itemSummary(item)), granted: await vault.covered(caps, callerTaskId, item) }))));
-          return this.json(res, 200, (await __asyncCollections.map((await __asyncCollections.filter((await vault.list()), async (item) => (await vault.covered(caps, callerTaskId, item)))), itemSummary)));
+            async (item) => ({ ...(await itemSummary(item)), granted: await vault.covered(caps, callerTaskId, item), ...once(item) }))));
+          const listed = await __asyncCollections.filter((await vault.list()), async (item) =>
+            passes.some((pass) => pass.itemId === item.id) || (await vault.covered(caps, callerTaskId, item)));
+          return this.json(res, 200, (await __asyncCollections.map(listed, async (item) => ({ ...(await itemSummary(item)), ...once(item) }))));
         }
         // Password managers linked live (password-managers.ts): the organization's
         // and, within a project, that project's own, managed by their owner's authority.
@@ -10001,13 +10009,15 @@ export class Gateway {
           // The page origin is checked against the item's domains; an item without
           // any cannot be typed safely, but its one-time code can still be read.
           if (!item.domains?.length) return this.json(res, 400, { error: `browser fill requires credential domains; "${item.label}" has none${field === 'totp' ? ' — read its code with get_credential {itemId, field: "totp"} and type it' : ''}` });
-          const decision = (await vault.access(caps, callerTaskId, item, 'use'));
+          // A "once" that covers one turn covers this one (the turn the token is for).
+          const turn = authRecord?.executionId;
+          const decision = (await vault.access(caps, callerTaskId, item, 'use', { turn }));
           if (decision.status !== 'granted')
             return this.json(res, 200, (await this.autoRaiseCredential(vault, decision, { token, caps, taskId: callerTaskId, projectId: authRecord?.projectId, item, field: b.field, mode: 'use', why: b.why })));
           if (field === 'username' && !item.username) return this.json(res, 400, { error: `item "${item.label}" has no ${field}` });
           const resolveText = async () => {
             if (field === 'username') return item.username!;
-            const granted = await vault.access(caps, callerTaskId, item, 'use', { consume: true });
+            const granted = await vault.access(caps, callerTaskId, item, 'use', { consume: true, turn });
             if (granted.status !== 'granted') throw new Error('credential approval is no longer available');
             return field === 'totp'
               ? await vault.totp(item, { taskId: callerTaskId, principal })
@@ -10054,6 +10064,7 @@ export class Gateway {
             kind: b.kind === 'reset' ? 'reset' : undefined,
             why: b.why ? String(b.why) : undefined,
             ...(b.urgency ? { urgency: normalizeUrgency(b.urgency) } : {}),
+            ...(authRecord?.executionId ? { turn: authRecord.executionId } : {}),
           }));
           return this.json(res, 200, decision);
         }
@@ -10145,9 +10156,9 @@ export class Gateway {
             const item = resolved.itemId ? (await vault.decisionItem(resolved.itemId)) : undefined;
             const label = item?.label ?? resolved.domain ?? 'credential';
             const decidedBy = await this.avatarDecisionLine(resolved.taskId, resolved.id, resolved.resolution?.by);
-            const message = action === 'deny'
-              ? `[${(await this.siteName)} credential decision]\n\nAccess to "${label}" was denied.${decidedBy} Do not request it again; continue without it or explain why the task cannot proceed.`
-              : `[${(await this.siteName)} credential decision]\n\nAccess to "${label}" was approved (${action}).${decidedBy} Retry the blocked ${resolved.mode} operation now; the grant is already active.`;
+            const message = `[${(await this.siteName)} credential decision]\n\n` + (action === 'deny'
+              ? `Access to "${label}" was denied.${decidedBy} Do not request it again; continue without it or explain why the task cannot proceed.`
+              : `Access to "${label}" was approved (${action}).${decidedBy} ${credentialUseText(item, resolved.mode, action as "once" | "task" | "always")}`);
             const resume = await api.resumeAfterCredentialDecision(resolved.taskId, message);
             const task = (await store.getTask(resolved.taskId));
             if (task && (await store.getProject(task.projectId))?.organizationId === organizationId) {

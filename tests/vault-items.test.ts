@@ -21,6 +21,8 @@ import {
   itemHandle,
   removeTurnKeys,
   removeLegacyKeyCopies,
+  credentialUseText,
+  deliveredAtTurnStart,
   turnKeyDirectory,
   sweepTurnKeys,
 } from '../src/autonomy/vault-items.js';
@@ -509,24 +511,24 @@ describe('spawn-time materialization (§5A)', () => {
     expect(await items.envFor('t1', caps)).toEqual({ MODAL_TOKEN_ID: 'ak-1' });
   });
 
-  it('a one-shot "once" approval never becomes standing env injection', async () => {
+  it('a one-shot "once" approval never becomes standing env injection: it covers one turn', async () => {
     const { items } = makeService();
     const item = (await items.save({ type: 'api-key', label: 'stripe', envVar: 'STRIPE_KEY', policy: { use: 'ask' }, secrets: { secret: 'sk-live' } }));
     // The task was never granted this credential, so it parks for a human…
     const asked = (await items.request({ taskId: 't1', caps: [], itemId: item.id, mode: 'use', why: 'charge once' }));
     expect(asked.status).toBe('needs_approval');
-    // …who approves exactly one use. NOT `task`, which is the action that means
+    // …who approves it once. NOT `task`, which is the action that means
     // "for the rest of this task" and grants a durable capability extension.
     (await items.resolve(asked.requestId!, { action: 'once', by: 'user:alice', itemId: item.id }));
 
-    // envFor runs on EVERY agent turn. It used to see the un-consumed one-shot pass
-    // and inject the secret each time — for the task's whole life — turning a
-    // deliberately single-use approval into a permanent ambient grant.
+    // envFor runs on EVERY agent turn. It once saw the un-consumed one-shot pass
+    // and injected the secret each time — for the task's whole life. Now the
+    // approval is the next turn's alone (#1316); a caller that is no turn gets nothing.
     expect((await items.envFor('t1', [])).STRIPE_KEY).toBeUndefined();
-    expect((await items.envFor('t1', [])).STRIPE_KEY).toBeUndefined();
-    // …and the pass is still intact for the one explicit use it was granted for.
-    expect((await items.access([], 't1', item, 'use', { consume: true })).status).toBe('granted');
-    expect((await items.access([], 't1', item, 'use', { consume: true })).status).toBe('needs_approval');
+    expect((await items.envFor('t1', [], undefined, undefined, { turn: 'turn-1' })).STRIPE_KEY).toBe('sk-live');
+    expect((await items.envFor('t1', [], undefined, undefined, { turn: 'turn-2' })).STRIPE_KEY).toBeUndefined();
+    expect((await items.envFor('t1', [], undefined, undefined, { turn: 'turn-3' })).STRIPE_KEY).toBeUndefined();
+    expect((await items.access([], 't1', item, 'use', { consume: true, turn: 'turn-3' })).status).toBe('needs_approval');
   });
 });
 
@@ -690,10 +692,10 @@ describe('key files of an item a task created (#1274)', () => {
     const { items } = makeService();
     const item = await items.save({ type: 'ssh-key', label: 'prod agents', envVar: 'TAVYA_PROD_SSH_KEY_FILE',
       policy: { use: 'auto', reveal: 'never' }, secrets: { privateKey: 'PRIVATE' }, provenance: { source: 'agent', taskId: 'creator' } });
-    const keyFor = async (taskId: string, caps: string[]) => {
+    const keyFor = async (taskId: string, caps: string[], turnId?: string) => {
       const turn = turnKeyDirectory();
       try {
-        const file = (await items.envFor(taskId, caps, turn)).TAVYA_PROD_SSH_KEY_FILE;
+        const file = (await items.envFor(taskId, caps, turn, undefined, { turn: turnId })).TAVYA_PROD_SSH_KEY_FILE;
         return file === undefined ? undefined : fs.readFileSync(file, 'utf8');
       } finally { await removeTurnKeys(turn); }
     };
@@ -716,11 +718,14 @@ describe('key files of an item a task created (#1274)', () => {
     expect(await keyFor('bystander', [])).toBeUndefined();
   });
 
-  it('does not reach a task a person approved only once: a one-shot pass never injects ambiently', async () => {
+  it('reaches the next turn of a task a person approved only once, and no turn after it (#1316)', async () => {
     const { items, item, keyFor } = await agentKey();
     const asked = await items.request({ taskId: 'once', caps: [], itemId: item.id, mode: 'use', why: 'ssh' });
     await items.resolve(asked.requestId!, { action: 'once', by: 'user:owner' });
     expect(await keyFor('once', [])).toBeUndefined();
+    expect(await keyFor('once', [], 'turn-1')).toBe('PRIVATE\n');
+    expect(await keyFor('once', [], 'turn-2')).toBeUndefined();
+    expect(await keyFor('bystander', [], 'turn-1')).toBeUndefined();
   });
 
   it('does not reach a task holding only broad authority, nor one without coverage (AU-13)', async () => {
@@ -827,5 +832,125 @@ describe('vault search (finding an item an agent was not granted yet)', () => {
     expect(ids(relatedVaultItems(items, 'shop.amazon.com', 'password'))).toEqual([]);
     expect(ids(relatedVaultItems(items, 'www.amazon.com', 'password'))).toEqual(['shop']);
     expect(relatedVaultItems(items, 'localhost', 'totp')).toEqual([]);
+  });
+});
+
+// #1316: the production SSH key (reveal `never`) reaches a task only as a file
+// written when a turn starts. "Allow once" left a pass nothing that writes the
+// file would honour, while request_credential said "granted" every time.
+describe('"once" for a credential given at turn start (#1316)', () => {
+  async function prodKey() {
+    const { items, store, broker, dir } = makeService();
+    const item = await items.save({ type: 'ssh-key', label: 'tavya.io SSH', envVar: 'TAVYA_PROD_SSH_KEY_FILE',
+      policy: { use: 'ask', reveal: 'never' }, secrets: { privateKey: 'PRIVATE' } });
+    const turnOf = async (vault: VaultItems, turn: string) => {
+      const keys = turnKeyDirectory();
+      const once: Array<{ label: string; where: string }> = [];
+      try {
+        const file = (await vault.envFor('t', [], keys, undefined, { turn, once })).TAVYA_PROD_SSH_KEY_FILE;
+        return { key: file === undefined ? undefined : fs.readFileSync(file, 'utf8'), once };
+      } finally { await removeTurnKeys(keys); }
+    };
+    // Each agent of the task acts through its own vault (its token's participant).
+    const as = (participant = 'do') => new VaultItems(store, broker, path.join(dir, 'state'), undefined, participant);
+    return { item, as, turnOf };
+  }
+
+  it('is given to the next turn that starts, also on a retry of it, and to no later turn', async () => {
+    const { item, as, turnOf } = await prodKey();
+    const doAgent = as('do');
+    expect((await turnOf(doAgent, 'turn-0')).key).toBeUndefined();
+    const asked = await doAgent.request({ taskId: 't', caps: [], itemId: item.id, mode: 'use', why: 'count on prod', turn: 'turn-0' });
+    expect(asked.status).toBe('needs_approval');
+    await doAgent.resolve(asked.requestId!, { action: 'once', by: 'user:owner' });
+
+    // Asked again in the turn that asked: granted, but honestly for the next turn — and it stays pending.
+    for (let i = 0; i < 2; i++) expect(await doAgent.request({ taskId: 't', caps: [], itemId: item.id, mode: 'use', turn: 'turn-0' }))
+      .toMatchObject({ status: 'granted', available: 'next_turn', next: expect.stringContaining('pause(1)') });
+    expect(await doAgent.pendingPasses('t', 'turn-0')).toEqual([{ itemId: item.id, mode: 'use', available: 'next_turn' }]);
+
+    // The next turn has it, and is told it has it for itself alone; a retry of that turn too.
+    const given = { key: 'PRIVATE\n', once: [{ label: 'tavya.io SSH', where: '$TAVYA_PROD_SSH_KEY_FILE (the path of its key file)' }] };
+    expect(await turnOf(doAgent, 'turn-1')).toEqual(given);
+    expect(await turnOf(doAgent, 'turn-1')).toEqual(given);
+    expect(await doAgent.request({ taskId: 't', caps: [], itemId: item.id, mode: 'use', turn: 'turn-1' }))
+      .toMatchObject({ status: 'granted', available: 'this_turn' });
+    expect(await doAgent.pendingPasses('t', 'turn-1')).toEqual([{ itemId: item.id, mode: 'use', available: 'this_turn' }]);
+
+    // The turn after has nothing, and asking again asks a person again — never a silent "granted".
+    expect((await turnOf(doAgent, 'turn-2')).key).toBeUndefined();
+    expect(await doAgent.pendingPasses('t', 'turn-2')).toEqual([]);
+    const again = await doAgent.request({ taskId: 't', caps: [], itemId: item.id, mode: 'use', turn: 'turn-2' });
+    expect(again).toMatchObject({ status: 'needs_approval', reason: expect.stringContaining('allowed it once, and that use is spent') });
+    expect((await doAgent.requests({ status: 'pending' }))).toHaveLength(1);
+  });
+
+  it('is the asking agent\'s: another agent\'s turn neither gets nor spends it', async () => {
+    const { item, as, turnOf } = await prodKey();
+    const asked = await as('do').request({ taskId: 't', caps: [], itemId: item.id, mode: 'use', why: 'ssh' });
+    await as('do').resolve(asked.requestId!, { action: 'once', by: 'user:owner' });
+    expect((await turnOf(as('confirm'), 'review-1')).key).toBeUndefined();
+    expect(await as('confirm').pendingPasses('t', 'review-1')).toEqual([]);
+    expect((await turnOf(as('do'), 'turn-1')).key).toBe('PRIVATE\n');
+  });
+
+  it('a fill in the current turn uses it: that turn is the one it covers', async () => {
+    const { item, as, turnOf } = await prodKey();
+    const doAgent = as('do');
+    const asked = await doAgent.request({ taskId: 't', caps: [], itemId: item.id, mode: 'use', why: 'paste into a CI secret' });
+    await doAgent.resolve(asked.requestId!, { action: 'once', by: 'user:owner' });
+    // A peek (before the fill) binds nothing; the fill itself does.
+    expect((await doAgent.access([], 't', item, 'use', { turn: 'turn-0' })).status).toBe('granted');
+    expect((await doAgent.access([], 't', item, 'use', { consume: true, turn: 'turn-0' })).status).toBe('granted');
+    expect((await doAgent.access([], 't', item, 'use', { consume: true, turn: 'turn-0' })).status).toBe('granted');
+    // No turn token, no once.
+    expect((await doAgent.access([], 't', item, 'use', { consume: true })).status).toBe('needs_approval');
+    expect((await turnOf(doAgent, 'turn-1')).key).toBeUndefined();
+    expect((await doAgent.access([], 't', item, 'use', { consume: true, turn: 'turn-1' })).status).toBe('needs_approval');
+  });
+
+  it('a grant for the whole task made mid-turn is said to start with the next turn', async () => {
+    const { item, as, turnOf } = await prodKey();
+    const doAgent = as('do');
+    expect((await turnOf(doAgent, 'turn-0')).key).toBeUndefined();
+    const asked = await doAgent.request({ taskId: 't', caps: [], itemId: item.id, mode: 'use', why: 'ssh', turn: 'turn-0' });
+    await doAgent.resolve(asked.requestId!, { action: 'task', by: 'user:owner' });
+    expect(await doAgent.request({ taskId: 't', caps: [], itemId: item.id, mode: 'use', turn: 'turn-0' }))
+      .toMatchObject({ status: 'granted', available: 'next_turn' });
+    expect((await turnOf(doAgent, 'turn-1')).key).toBe('PRIVATE\n');
+    expect(await doAgent.request({ taskId: 't', caps: [], itemId: item.id, mode: 'use', turn: 'turn-1' }))
+      .toMatchObject({ status: 'granted', available: 'this_turn' });
+    expect((await turnOf(doAgent, 'turn-2')).key).toBe('PRIVATE\n');
+  });
+
+  it('a reveal-able credential\'s "once" still covers exactly one reveal, now', async () => {
+    const { items } = makeService();
+    const item = await items.save({ type: 'api-key', label: 'cf', envVar: 'CF_TOKEN', policy: { use: 'ask', reveal: 'ask' }, secrets: { secret: 'cf-1' } });
+    const asked = await items.request({ taskId: 't', caps: [], itemId: item.id, mode: 'reveal', why: 'read it', turn: 'turn-0' });
+    expect(asked.status).toBe('needs_approval');
+    await items.resolve(asked.requestId!, { action: 'once', by: 'user:alice' });
+    expect(await items.request({ taskId: 't', caps: [], itemId: item.id, mode: 'reveal', turn: 'turn-0' })).toMatchObject({ status: 'granted' });
+    expect(await items.pendingPasses('t', 'turn-0')).toEqual([{ itemId: item.id, mode: 'reveal', available: 'now' }]);
+    expect((await items.access([], 't', item, 'reveal', { consume: true, turn: 'turn-0' })).status).toBe('granted');
+    expect((await items.access([], 't', item, 'reveal', { consume: true, turn: 'turn-0' })).status).toBe('needs_approval');
+    // A reveal "once" is not a turn's: no turn's environment gets it.
+    expect((await items.envFor('t', [], undefined, undefined, { turn: 'turn-1' })).CF_TOKEN).toBeUndefined();
+    expect(await items.request({ taskId: 't', caps: [], itemId: item.id, mode: 'reveal', turn: 'turn-1' }))
+      .toMatchObject({ status: 'needs_approval', reason: expect.stringContaining('allowed it once') });
+  });
+
+  it('says which items are given at turn start, and tells the agent how to use each', () => {
+    const key = { id: 'vi_1', type: 'ssh-key' as const, envVar: 'K_FILE', fields: ['privateKey' as const] };
+    expect(deliveredAtTurnStart(key)).toBe(true);
+    expect(deliveredAtTurnStart({ ...key, envVar: undefined })).toBe(false);
+    expect(deliveredAtTurnStart({ type: 'login', fields: ['password'] })).toBe(false);
+    expect(deliveredAtTurnStart({ type: 'env', fields: ['env'] })).toBe(true);
+    const once = credentialUseText(key, 'use', 'once');
+    expect(once).toContain('$K_FILE (the path of its key file)');
+    expect(once).toContain('pause(1)');
+    expect(once).not.toContain('already active');
+    expect(credentialUseText(key, 'use', 'task')).toContain('Every turn that starts from now on');
+    expect(credentialUseText({ id: 'vi_2', type: 'login', fields: ['password'] }, 'use', 'once')).toBe('It covers one use: retry the blocked use operation now.');
+    expect(credentialUseText(key, 'reveal', 'task')).toBe('Retry the blocked reveal operation now; the grant is already active.');
   });
 });

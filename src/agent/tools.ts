@@ -15,7 +15,7 @@ import { ACTIONS_REPOSITORY, PLATFORM_API_CATALOG } from '../platform/catalog.js
 import { updateTodos } from '../platform/todo-tool.js';
 import { openAgentTodosNote, type TodoItem } from '../domain/todos.js';
 import {
-  PLATFORM_REQUEST_BODY_SCHEMA, PRIORITY_NAMES, AGENT_ROLE_NAMES, CREATE_TASK_GRANTS, REQUEST_FOR_TASK, PERMISSION_ROUTING, WITHDRAW_PERMISSION_REQUEST, WITHDRAW_ASK, ASK_ONCE,
+  PLATFORM_REQUEST_BODY_SCHEMA, PRIORITY_NAMES, AGENT_ROLE_NAMES, CREATE_TASK_GRANTS, REQUEST_FOR_TASK, PERMISSION_ROUTING, WITHDRAW_PERMISSION_REQUEST, WITHDRAW_ASK, ASK_ONCE, TURN_CREDENTIALS,
   QUEUE_TASK_DESCRIPTION, queuedTaskReply,
   compactSearch, compactOrganizationSearch, compactTags, normalizeRequestBody, platformRequestPathError,
   FIELDS_PARAMETER, UNSTARTED_TASK_READ, agentPlatformResponse, agentTaskView,
@@ -487,7 +487,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   {
     name: 'list_credentials',
     description:
-      'List the accounts and other vault credentials this task is authorized to use, or with query search the whole vault, including items not granted yet (granted: false; get, fill or request them by item id and the human is asked). Query words match label, domains, username and tags, e.g. "aws" or "github totp". Returns non-secret metadata: item id, label, type, domains, username, stored field names, effective use/reveal policy. Search before concluding a credential is missing: a one-time-code seed is often its own item, such as "totp/aws", with no domains. Each item says whose it is (owner: the organization, a project, or a person — you: true when it is the person this task acts for). A person\'s own item is decided by that person (or their authorized agent) alone: name it by item id only when you mean theirs; by site, the task\'s own person\'s, the project\'s and the organization\'s come before anyone else\'s.',
+      'List the accounts and other vault credentials this task is authorized to use, or with query search the whole vault, including items not granted yet (granted: false; get, fill or request them by item id and the human is asked). Query words match label, domains, username and tags, e.g. "aws" or "github totp". Returns non-secret metadata: item id, label, type, domains, username, stored field names, effective use/reveal policy. Search before concluding a credential is missing: a one-time-code seed is often its own item, such as "totp/aws", with no domains. Each item says whose it is (owner: the organization, a project, or a person — you: true when it is the person this task acts for). A person\'s own item is decided by that person (or their authorized agent) alone: name it by item id only when you mean theirs; by site, the task\'s own person\'s, the project\'s and the organization\'s come before anyone else\'s. An approval not used yet shows as `once` on its item (what it covers, and when).',
     parameters: {
       type: 'object',
       properties: {
@@ -498,7 +498,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   {
     name: 'request_credential',
     description:
-      `Ask for access to a credential in the user's vault (a site login, API key, SSH key, or .env bag) that list_credentials does not show, identified by item_id or the site's domain. Returns granted (proceed with fill_credential/get_credential), needs_approval or not_in_vault (a request is parked for the human and this turn may stop — ${BRAND} automatically resumes the task with the decision), or denied (do not re-ask). If a stored credential turns out to be WRONG (the site rejects it) and you cannot self-reset (recovery goes to the human's own inbox, not the agent mailbox), report it with kind: "reset" — the human fixes the item or sends the reset code, then ${BRAND} resumes the task. Prefer an app connection (request_connection) when the service offers one, and ask for reveal only when use cannot work: a revealed secret is sent to your model provider.` + ' ' + ASK_ONCE,
+      `Ask for access to a credential in the user's vault (a site login, API key, SSH key, or .env bag) that list_credentials does not show, identified by item_id or the site's domain. Returns granted (proceed with fill_credential/get_credential), needs_approval or not_in_vault (a request is parked for the human and this turn may stop — ${BRAND} automatically resumes the task with the decision), or denied (do not re-ask). If a stored credential turns out to be WRONG (the site rejects it) and you cannot self-reset (recovery goes to the human's own inbox, not the agent mailbox), report it with kind: "reset" — the human fixes the item or sends the reset code, then ${BRAND} resumes the task. Prefer an app connection (request_connection) when the service offers one, and ask for reveal only when use cannot work: a revealed secret is sent to your model provider.` + ' ' + TURN_CREDENTIALS + ' ' + ASK_ONCE,
     parameters: {
       type: 'object',
       properties: {

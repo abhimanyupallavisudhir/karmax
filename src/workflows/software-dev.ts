@@ -533,6 +533,26 @@ export const SILENT_TURN_DETAIL = 'The agent ended its turn without replying.';
  */
 const EXPLICIT_ASKS = 'software-dev-explicit-asks-v1';
 /**
+ * EXPLICIT_ASKS at the decision itself, for runs that began before it: those
+ * read it once, at their start, and so parked every report turn in Do as Needs
+ * input for as long as they lived (thesis #12, begun the day before #1119
+ * deployed, a week later; 127 of 168 running runs on 2026-12-08). Their next turn's end records this marker and takes
+ * the explicit-asks rule from then on; what they decided before stays replayed.
+ */
+const EXPLICIT_ASKS_LIVE = 'software-dev-explicit-asks-live-v1';
+/**
+ * A landing that sent an approved proposal back to Do for a repair the
+ * person's approval still covers (a conflict with the target, failed CI, a
+ * required branch update: `repairValidationPending` with the intent
+ * authorized) takes the repair turn's end as its open_pr, unless the agent
+ * asked something. Only front-held landing (v1.17–v1.19) did; under fair
+ * landing a repair whose agent forgot open_pr parked in Do on a person's
+ * "Back to review" (thesis #12, 2026-12-07: 48 minutes and a click for work
+ * already approved). The repaired head still goes through proposal
+ * validation, CI and the repository's rules before it lands.
+ */
+const LANDING_REPAIR_RESUBMITS = 'software-dev-landing-repair-resubmits-v1';
+/**
  * A turn that asked nothing is a finished report only when the agent's own
  * work on its Status card is finished too. While an item there is still Not
  * started, Working or Blocked, the agent is resumed once and told so; ending
@@ -1403,10 +1423,11 @@ async function softwareDevImpl(
   const multiAgent = minor >= 27;
   /** Agent Review layers may ask another task's working agent (ConfirmLayer.live). */
   const liveReviews = multiAgent && patched(LIVE_CREATOR_REVIEW);
-  /** A Do turn waits only on an explicit ask (EXPLICIT_ASKS). Read once, as the
-   *  run starts: a run that was already going when it shipped keeps waiting on
-   *  every turn as before, live or replayed; a new run or continuation has it. */
+  /** A Do turn waits only on an explicit ask (EXPLICIT_ASKS). Read as the run
+   *  starts; a run that was already going when it shipped takes it at its next
+   *  turn's end instead (EXPLICIT_ASKS_LIVE), and replays what it decided before. */
   const explicitAsks = patched(EXPLICIT_ASKS);
+  const asksExplicitly = () => explicitAsks || patched(EXPLICIT_ASKS_LIVE);
   /** The live reviewer this Review waits on, and its answer once given. While
    * a fork of it reviews (`fork`: that Reviewer's key; REVIEW_HANDOFF), the
    * live agent may still answer: the first decision wins. */
@@ -5812,7 +5833,7 @@ Inspect the complete current diff and specifically compare its delta from the re
       const askedParent = routed && await notifyParent('needs_info', question);
       // An ask is the agent's question (EXPLICIT_ASKS): a Responder edited
       // while it waits takes it over, as for a question ending a turn.
-      const reroutable = routed && !askedParent && mutableInputResponder && explicitAsks;
+      const reroutable = routed && !askedParent && mutableInputResponder && asksExplicitly();
       let note: string | undefined;
       let responded = false;
       for (;;) {
@@ -6198,7 +6219,21 @@ Inspect the complete current diff and specifically compare its delta from the re
         && turnFinished
         && !turn.raise
         && patched('software-dev-front-held-repair-auto-pr-v1');
-      if (autoSubmitFrontHeldRepair) prRequested = true;
+      // Fair landing holds no slot, but the same approval covers the repair
+      // (LANDING_REPAIR_RESUBMITS). A question — a form, a request someone
+      // must approve — or a message the agent has not read yet still waits.
+      const autoSubmitLandingRepair = fairLanding
+        && !prRequested
+        && repairValidationPending
+        && landing.authorization === 'authorized'
+        && turnFinished
+        && !turn.raise
+        && !permanentCoordinator
+        && !mainUnread()
+        && patched(LANDING_REPAIR_RESUBMITS)
+        && !asksWithForm(turn.output)
+        && !(await core.openRequests(taskId));
+      if (autoSubmitFrontHeldRepair || autoSubmitLandingRepair) prRequested = true;
       // A permanent co-ordinator never finishes: a turn that asks nothing
       // rests until its next check-in (its Open PR was taken above).
       if (permanentCoordinator) {
@@ -6248,7 +6283,8 @@ Inspect the complete current diff and specifically compare its delta from the re
         // whatever changes it has (EXPLICIT_ASKS). A message it has not read
         // yet goes to it first, as before.
         reportedTurn = undefined;
-        if (!prRequested && turnFinished && !turn.raise && !permanentCoordinator && !mainUnread() && refusedReports < 2 && explicitAsks
+        if (!prRequested && turnFinished && !turn.raise && !permanentCoordinator && !mainUnread() && refusedReports < 2
+          && asksExplicitly()
           && !asksWithForm(turn.output) && !(await core.openRequests(taskId))) {
           // Its own work still open: not a finished report (UNFINISHED_WORK_NOT_REPORT).
           const unfinished = patched(UNFINISHED_WORK_NOT_REPORT) ? (await core.unfinishedWork(taskId)) ?? [] : [];

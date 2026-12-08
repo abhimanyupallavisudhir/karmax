@@ -247,7 +247,7 @@ export class ProjectTransfers {
         profileId: 'developer', level: 'developer', scope: 'projects', projectIds: [id], organizationId: destination,
         capabilities: [], principal: 'system:project-transfer', profileAttenuated: true, attenuationAccepted: false,
       } }));
-      for (const key of [`vault:grant:${taskId}`, `vault:pass:${taskId}`, `vault:task-policy:${taskId}`, `credpolicy:task:${taskId}`, `permission:grant:${taskId}`]) (await s.kvDelete(key));
+      for (const key of [`vault:grant:${taskId}`, `vault:pass:${taskId}`, `vault:delivered:${taskId}`, `vault:task-policy:${taskId}`, `credpolicy:task:${taskId}`, `permission:grant:${taskId}`]) (await s.kvDelete(key));
       for (const share of (await s.kvEntries(`conversation-share-index:${taskId}:`)).filter(e => e.key.startsWith(`conversation-share-index:${taskId}:`))) {
         (await s.kvDelete(`conversation-share:${share.value}`)); (await s.kvDelete(share.key));
       }
@@ -310,9 +310,10 @@ export class ProjectTransfers {
     }
     // Retain only portable code/branch policy. Compute and profile selectors are
     // organization-owned; the preview explicitly describes their reset.
-    // Several branches (multiPr) travels in the shared row alone (SETTINGS_OWNED_PROJECT_CONFIG).
-    const { base: defaultBase, target: defaultTarget, remote, landingAuthority } = branchPolicy;
-    const config = { repos: plan.project.config.repos, defaultBase, defaultTarget, remote, landingAuthority };
+    // Several branches, remote policy and landing authority travel in the
+    // shared row alone (SETTINGS_OWNED_PROJECT_CONFIG).
+    const { base: defaultBase, target: defaultTarget } = branchPolicy;
+    const config = { repos: plan.project.config.repos, defaultBase, defaultTarget };
     const order = Number(((await s.db.prepare('SELECT COALESCE(MAX(ord), -1)+1 n FROM projects WHERE organizationId=?').get(destination)) as any).n);
     (await s.db.prepare('UPDATE projects SET organizationId=?, folder=NULL, ord=?, config=? WHERE id=?')
       .run(destination, order, JSON.stringify(config), id));

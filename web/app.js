@@ -30884,6 +30884,16 @@ function decisionHtml(request) {
 // lives outside the row so a re-render of the approvals list keeps the choice.
 const credentialRequestBindings = new Map();
 
+// Whether an item reaches an agent in its environment, written as a turn starts
+// (an .env bag, an API key under its variable, an SSH key's file): vault-items.ts deliveredAtTurnStart.
+function turnDelivered(item) {
+  const fields = item?.fields || [];
+  if (item?.type === 'env') return fields.includes('env');
+  if (item?.type === 'api-key') return !!item.envVar && fields.includes('secret');
+  if (item?.type === 'ssh-key') return !!item.envVar && fields.includes('privateKey');
+  return false;
+}
+
 // A credential request's answers, each named by what it allows: [action, label,
 // what it does (its tooltip), class]. Least to most, then Deny; the usual one
 // (for the task that asked) is the primary button.
@@ -30892,7 +30902,9 @@ function credentialChoices(request, item) {
   const once = ({
     passkey: 'loads this passkey into the agent’s browser for one sign-in, up to 3 minutes.',
     session: 'signs the agent’s browser in to this site once; it stays signed in until the site ends the session.',
-  })[item?.type] || 'for this one use only.';
+  })[item?.type] || (request.mode !== 'reveal' && turnDelivered(item)
+    // Written into the agent's environment only as a turn starts (#1316).
+    ? 'for one turn of the agent: the next one it starts.' : 'for this one use only.');
   // A person's own item: "always" is for the asking person's tasks, never everyone's.
   const person = request.owner ? (request.requester?.name || 'this person') : '';
   return [

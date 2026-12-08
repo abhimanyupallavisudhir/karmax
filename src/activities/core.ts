@@ -196,7 +196,7 @@ import { RepositoryAccessRequests, withdrawRepositoryAccessRequests } from '../i
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { manifest, roleCeiling } from '../contrib/manifests.js';
-import { assembleTaskInput, taskDefaultsOfProject } from '../platform/params.js';
+import { assembleTaskInput } from '../platform/params.js';
 import { childComputer, childPriceBy, inheritedAgent, subTaskParams } from '../platform/agent-params.js';
 import { allows, attenuate, CHILD_TASK_CEILING, IRREVERSIBLE_CAPABILITIES, withoutCapabilities } from '../platform/capabilities.js';
 import { Provider, Message, TaskInput, TaskView, AgentRole, remotePolicyOf, landingAuthorityOf, type Repository, type TaskPullRequest,
@@ -228,7 +228,7 @@ import { lifecycleReplacementKey, lifecycleReplacementMatches } from '../platfor
 import { BRAND } from '../domain/brand.js';
 import { ERROR_EVENT_TYPE, errorFingerprint, reportError, taskFailure } from '../platform/error-reports.js';
 import { isCapacityEscalation, isComputerChoiceEscalation, isDelegationWithdrawal, isOutOfDiskEscalation, isProviderOutageEscalation } from '../domain/escalation.js';
-import { screenEnvironment, skippedEnvNotice, type SkippedEnv } from '../util/work-env.js';
+import { onceEnvNotice, screenEnvironment, skippedEnvNotice, type SkippedEnv } from '../util/work-env.js';
 import { SESSION_RENEWED_TITLES, longRunningOn } from '../domain/long-running.js';
 import { NOTES_MARKER, addCost, addUsage, briefingFor, longRunningToldKey, notesNoticeKey, sessionModeNote, notesPinFor, pinNotes, pinnedNotes, planLongRunningTurn, readMeter, recordMeter } from './long-running.js';
 
@@ -2561,12 +2561,13 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
     const agent = args.pullRequest || args.params?.['agent:do'] ? undefined : inheritedAgent(parent?.params);
     if (agent) args = { ...args, params: { ...args.params, 'agent:do': agent } as SubTaskRequest['params'] };
     const currentProject = (await store.getProject(args.projectId));
-    // Its Task defaults (several branches) resolve as a new task's do: its own
-    // value, then the project's and organization's rows, then the default. They
-    // once came from the project's config, a copy Task defaults never showed.
+    // Its Task defaults (several branches, remote policy, landing authority)
+    // resolve as a new task's do: its own value, then the project's and
+    // organization's rows, then the default (effectiveProjectConfig). They once
+    // came from the project's config, a copy Task defaults never showed.
+    const ownMultiPr = (args.params as Record<string, unknown> | undefined)?.multiPr;
     const project = currentProject ? { ...(await store.effectiveProjectConfig(currentProject)),
-      ...(await taskDefaultsOfProject(async (scope, workflow) => (await store.getSettings(scope, workflow)), currentProject,
-        manifest('software-dev')!, args.params as Record<string, unknown> | undefined)) } : args.project;
+      ...(typeof ownMultiPr === 'boolean' ? { multiPr: ownMultiPr } : {}) } : args.project;
     const parentHandle = (await store.currentWorld(args.parentTaskId)) as WorldHandle | undefined;
     if (parentHandle && isRemote(parentHandle.kind) && !args.pullRequest) {
       const parentWorld = await openWorld(parentHandle);
@@ -4941,6 +4942,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         // Git-profile credentials for the agent subprocess (wiki plans/PLAN-git-config
         // §4B): an agent that pushes or runs `gh` acts as the project's account.
         const skippedEnv: SkippedEnv[] = [];
+        // Credentials a person allowed "once" that this turn is given, for it alone.
+        const onceEnv: Array<{ label: string; where: string }> = [];
         const turnEnv = computerless ? {} : await (async () => {
           // Remote provider tools receive repository credentials through the
           // broker, but the local harness process must still have host Git
@@ -4955,7 +4958,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           // Item resolution is per-organization (the tenant boundary), so bind
           // to the task's org — not the module-level personal-org instance.
           turnKeys = isRemote(args.worldHandle.kind) ? world : turnKeyDirectory();
-          const vaultEnv = await orgVaultItems.envFor(args.taskId, effective, turnKeys, skippedEnv);
+          const vaultEnv = await orgVaultItems.envFor(args.taskId, effective, turnKeys, skippedEnv,
+            { turn: args.agentTurnId ?? legacyAgentTurnId, once: onceEnv });
           // The platform MCP subprocess inherits this short-lived workflow
           // token. The gateway accepts it directly and enforces its project +
           // capability grant; no full-power browser session is ever acquired.
@@ -5028,7 +5032,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           fork,
           agent,
           ...(longRunning ? { longRunning } : {}),
-          systemPrompt: systemPrompt + diskPromptNotice + relayNote + skippedEnvNotice(skippedEnv) + (unreadyTools.length ? `\n\n${toolsUnavailableNotice(unreadyTools)}` : '') + (profile.mcpConnections?.some(id => id.startsWith('composio:')) ? '\nSelected app accounts (use list_connections and the connection tools; existing sharing permissions still apply): ' + profile.mcpConnections.filter(id => id.startsWith('composio:')).map(id => id.slice(9)).join(', ') : ''),
+          systemPrompt: systemPrompt + diskPromptNotice + relayNote + skippedEnvNotice(skippedEnv) + onceEnvNotice(onceEnv) + (unreadyTools.length ? `\n\n${toolsUnavailableNotice(unreadyTools)}` : '') + (profile.mcpConnections?.some(id => id.startsWith('composio:')) ? '\nSelected app accounts (use list_connections and the connection tools; existing sharing permissions still apply): ' + profile.mcpConnections.filter(id => id.startsWith('composio:')).map(id => id.slice(9)).join(', ') : ''),
           role: args.role,
           maxTurns: profile.maxTurns,
           ...(resolvedAuth ? { resolvedAuth } : {}),

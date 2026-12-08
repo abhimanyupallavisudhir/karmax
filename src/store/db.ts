@@ -43,7 +43,7 @@ import { watchAuthorityWrites } from './authorization-epoch.js';
 import { setImmediate as yieldTurn } from 'node:timers/promises';
 import { importSqliteDatabase, type SqliteImportResult } from './postgres-migration.js';
 import { passEntryMetadata } from '../autonomy/pass-path.js';
-import { COMMON_SETTINGS_WORKFLOW, SETTINGS_OWNED_PROJECT_CONFIG, SHARED_SETTING_NAMES, isWorkflowSettings, settingsOwnedConfigValue,
+import { COMMON_SETTINGS_WORKFLOW, SETTINGS_OWNED_PROJECT_CONFIG, SHARED_SETTING_NAMES, effectiveSettingsOwnedValue, isWorkflowSettings, settingsOwnedConfigValue,
   splitSettingsOwnedConfig, splitSharedSettings, type SettingsOwnedProjectConfig } from '../domain/shared-settings.js';
 import {
   Project,
@@ -566,6 +566,75 @@ export class Store {
     });
   }
 
+  /** Settings-owned project config (SETTINGS_OWNED_PROJECT_CONFIG: several
+   * branches, remote policy, landing authority) leaves the stored config, once
+   * (owner's decision, task #1323, wiki features/project-settings-home):
+   * - The project's own row value wins where it has one: Task defaults showed
+   *   it and every top-level task ran with it.
+   * - A project with no settings row at all showed and used its config's
+   *   `remote` as its own Task default: that value moves into a new row (with
+   *   the base, target and copy globs the config gave it), unless it only
+   *   repeats what the project inherits, which is dropped.
+   * - Anything else is a copy Task defaults never showed (sub-tasks and some
+   *   landing steps read it): dropped, so the project inherits.
+   * Each project it changes is audited (`project.settings-moved`, old and new
+   * value per field) and, when it moved any, one summary line is printed.
+   * Re-running finds nothing to move. */
+  private async migrateSettingsOwnedConfig(force = false): Promise<void> {
+    const summary = await this.db.transaction(async () => {
+    (await this.db.lock('store-migration'));
+    const marker = 'migration:settings-owned-project-config:v2';
+    if (!force && await this.kvGet(marker)) return undefined;
+    const rows = (await this.db.prepare('SELECT id, organizationId, config FROM projects').all()) as Array<{ id: string; organizationId: string | null; config: string }>;
+    const update = this.db.prepare('UPDATE projects SET config=? WHERE id=? AND config=?');
+    const audit = this.db.prepare('INSERT INTO audit_log (ts, principalId, action, scopeKey, detail) VALUES (?, ?, ?, ?, ?)');
+    const counts: Record<string, Record<string, number>> = {};
+    let projects = 0;
+    let changedForTasks = 0;
+    for (const row of rows) {
+      let config: Record<string, unknown>;
+      try { config = JSON.parse(row.config) as Record<string, unknown>; } catch { continue; }
+      if (!config || typeof config !== 'object' || Array.isArray(config)) continue;
+      const { rest, owned } = splitSettingsOwnedConfig(config);
+      if (Object.keys(rest).length === Object.keys(config).length) continue;
+      const organizationId = row.organizationId ?? 'org_personal';
+      const common = (await this.getSettings(row.id, COMMON_SETTINGS_WORKFLOW));
+      const rowless = !common && !(await this.getSettings(row.id, 'software-dev'));
+      const inherited = (await this.inheritedTaskDefaults(organizationId));
+      const context = { hosted: process.env.KARMAX_DEPLOYMENT === 'hosted', landsByPush: landsByPushOnTavya(rest.repos as string[] | undefined) };
+      const moved: Record<string, unknown> = {};
+      const changes: Array<Record<string, unknown>> = [];
+      for (const key of SETTINGS_OWNED_PROJECT_CONFIG) {
+        if (owned[key] === undefined) continue;
+        let value: unknown;
+        try { value = settingsOwnedConfigValue(key, owned[key], false); } catch { value = undefined; }
+        const own = common?.[key];
+        const before = effectiveSettingsOwnedValue(key, value, context);
+        const inheritedValue = effectiveSettingsOwnedValue(key, inherited[key], context);
+        const outcome = own !== undefined ? 'row-wins'
+          : key === 'remote' && rowless && value !== undefined && before !== inheritedValue ? 'moved-to-row' : 'dropped';
+        if (outcome === 'moved-to-row') moved[key] = before;
+        const after = outcome === 'row-wins' ? effectiveSettingsOwnedValue(key, own, context) : outcome === 'moved-to-row' ? before : inheritedValue;
+        if (before !== after) changedForTasks++;
+        changes.push({ key, config: owned[key], ...(own !== undefined ? { row: own } : {}), outcome, before, after });
+        ((counts[key] ??= {})[outcome] = (counts[key][outcome] ?? 0) + 1);
+      }
+      if (Object.keys(moved).length) (await this.setSettings(row.id, COMMON_SETTINGS_WORKFLOW, { ...legacyTaskDefaults(rest), ...moved }));
+      (await update.run(JSON.stringify(rest), row.id, row.config));
+      (await audit.run(Date.now(), 'system:migration', 'project.settings-moved', `project:${row.id}`, JSON.stringify({
+        migration: marker, projectId: row.id, organizationId, changes,
+        ...(config.openGithubPr !== undefined ? { openGithubPr: config.openGithubPr } : {}) })));
+      projects++;
+    }
+    (await this.kvSet(marker, '1'));
+    return { projects, changedForTasks, counts };
+    });
+    // Said once, when it moved something; a database with nothing to move is quiet.
+    if (!summary?.projects) return;
+    const detail = Object.entries(summary.counts).map(([key, outcomes]) => `${key} ${Object.entries(outcomes).map(([outcome, n]) => `${n} ${outcome}`).join(', ')}`).join('; ');
+    console.log(`[karmax] Task defaults are the one home of several branches, remote policy and landing authority: ${summary.projects} project config${summary.projects === 1 ? '' : 's'} moved${detail ? ` (${detail})` : ''}; ${summary.changedForTasks} value${summary.changedForTasks === 1 ? '' : 's'} sub-tasks get changed (audit: project.settings-moved).`);
+  }
+
   /** Two settings-row repairs, once:
    * - The personal tenant read the installation's old `global` rows only while
    *   it had none of its own for that workflow, so its first save of one card
@@ -577,29 +646,6 @@ export class Store {
    *   them into each scope's shared row. Per field, software-dev's value wins —
    *   it is what the Task defaults form showed — then the shared row's, then
    *   the first other workflow's. */
-  /** Settings-owned project config (SETTINGS_OWNED_PROJECT_CONFIG: several
-   * branches) leaves the stored config. The settings row wins where the two
-   * disagreed: Task defaults showed it and every top-level task already ran with
-   * it, so dropping the copy changes nothing they do; only sub-tasks, which read
-   * the copy, now get the same value as everyone else. */
-  private async migrateSettingsOwnedConfig(force = false): Promise<void> {
-    return this.db.transaction(async () => {
-    (await this.db.lock('store-migration'));
-    const marker = 'migration:settings-owned-project-config';
-    if (!force && await this.kvGet(marker)) return;
-    const rows = (await this.db.prepare('SELECT id, config FROM projects').all()) as Array<{ id: string; config: string }>;
-    const update = this.db.prepare('UPDATE projects SET config=? WHERE id=? AND config=?');
-    for (const row of rows) {
-      let config: Record<string, unknown>;
-      try { config = JSON.parse(row.config) as Record<string, unknown>; } catch { continue; }
-      if (!config || typeof config !== 'object' || Array.isArray(config)) continue;
-      const { rest, owned } = splitSettingsOwnedConfig(config);
-      if (Object.keys(owned).length) (await update.run(JSON.stringify(rest), row.id, row.config));
-    }
-    (await this.kvSet(marker, '1'));
-    });
-  }
-
   private async migrateSharedSettings(force = false): Promise<void> {
     return this.db.transaction(async () => {
     (await this.db.lock('store-migration'));
@@ -2013,7 +2059,7 @@ export class Store {
     (await this.assertUniqueProjectName(organizationId, path.name));
     const { rest, owned } = splitSettingsOwnedConfig(requested as Record<string, unknown>);
     for (const [key, value] of Object.entries(owned)) settingsOwnedConfigValue(key as SettingsOwnedProjectConfig, value);
-    const config = writableProjectConfig(rest as ProjectConfig);
+    const config = rest as ProjectConfig;
     validateProjectExecutionConfig(config);
     const ord = ((await this.db
       .prepare('SELECT COALESCE(MAX(ord), -1) AS m FROM projects WHERE organizationId = ?')
@@ -2023,7 +2069,7 @@ export class Store {
     (await this.db
       .prepare('INSERT INTO projects (id, organizationId, name, createdAt, config, ord, folder, coordinator) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
       .run(p.id, organizationId, p.name, p.createdAt, JSON.stringify(p.config), ord, p.folder ?? null, options.coordinator ? 1 : 0));
-    (await this.writeSettingsOwnedConfig(p.id, owned));
+    (await this.writeSettingsOwnedConfig(p.id, owned, config));
     // every project gets a default task list
     (await this.createList(p.id, 'Tasks'));
     if (options.creator && (await this.organizationMembership(organizationId, options.creator)))
@@ -2401,9 +2447,12 @@ export class Store {
     const organization = (await this.getOrganizationExecutionPolicy(value.organizationId ?? 'org_personal'));
     const providerChanged = Boolean(value.config.worldProvider
       && value.config.worldProvider !== organization.worldProvider);
-    const config = {
+    const config: ProjectConfig = {
       ...organization,
-      ...value.config,
+      ...splitSettingsOwnedConfig(value.config as Record<string, unknown>).rest as ProjectConfig,
+      // Several branches, remote policy and landing authority are Task defaults:
+      // read from the settings rows, never from a config copy (SETTINGS_OWNED_PROJECT_CONFIG).
+      ...(await this.projectTaskDefaults(value)),
       // A pool belongs to one provider. Selecting a different provider at the
       // project level therefore falls back to that provider's managed pool
       // unless the project explicitly selects a compatible pool of its own.
@@ -2473,11 +2522,11 @@ export class Store {
     const existing = (await this.lockedProject(id));
     if (!existing) throw new Error(`no project ${id}`);
     const { rest, owned } = splitSettingsOwnedConfig(config as Record<string, unknown>);
-    const merged = writableProjectConfig(splitSettingsOwnedConfig({ ...existing.config, ...rest } as Record<string, unknown>).rest as ProjectConfig);
+    const merged = splitSettingsOwnedConfig({ ...existing.config, ...rest } as Record<string, unknown>).rest as ProjectConfig;
     validateProjectExecutionConfig(merged);
     if (process.env.KARMAX_DEPLOYMENT === 'hosted' && runsOnHost(merged.worldProvider ?? 'e2b'))
       throw new Error('hosted projects require a remote world provider');
-    (await this.writeSettingsOwnedConfig(id, owned));
+    (await this.writeSettingsOwnedConfig(id, owned, merged));
     (await this.db.prepare('UPDATE projects SET config = ? WHERE id = ?').run(JSON.stringify(merged), id));
     // An unpinned resource or secret location is relative to the working folder,
     // which moves when the project gains a second repository or keeps only one:
@@ -8617,19 +8666,54 @@ export class Store {
   }
 
   /** The settings-owned fields of a project config write (SETTINGS_OWNED_PROJECT_CONFIG),
-   * into the project's shared row: a value sets the project's own, null removes it. */
-  private async writeSettingsOwnedConfig(projectId: string, owned: Partial<Record<SettingsOwnedProjectConfig, unknown>>): Promise<void> {
+   * into the project's shared row: a value sets the project's own, null removes it.
+   * A project's first row starts from what its config showed in Task defaults
+   * (legacyTaskDefaults), so the write changes only the fields it names. */
+  private async writeSettingsOwnedConfig(projectId: string, owned: Partial<Record<SettingsOwnedProjectConfig, unknown>>,
+    config?: ProjectConfig): Promise<void> {
     const entries = Object.entries(owned) as Array<[SettingsOwnedProjectConfig, unknown]>;
     if (!entries.length) return;
     const values = entries.map(([key, value]) => [key, settingsOwnedConfigValue(key, value)] as const);
     return this.db.transaction(async () => {
-      const row = { ...(await this.getSettings(projectId, COMMON_SETTINGS_WORKFLOW)) };
+      const common = (await this.getSettings(projectId, COMMON_SETTINGS_WORKFLOW));
+      // Seeded from the config as this write leaves it, so a base set together with them is kept.
+      const seed = common || (await this.getSettings(projectId, 'software-dev')) ? undefined
+        : config ?? (await this.getProject(projectId))?.config;
+      const row = { ...(common ?? (seed ? legacyTaskDefaults(seed as Record<string, unknown>) : {})) };
       for (const [key, value] of values) {
         if (value === undefined) delete row[key];
         else row[key] = value;
       }
       (await this.setSettings(projectId, COMMON_SETTINGS_WORKFLOW, row));
     });
+  }
+
+  /** What an organization's projects inherit of the settings-owned Task
+   * defaults: its shared row; the personal tenant, with no rows of its own,
+   * the installation's old `global` one (as globalSettingsFor reads them). */
+  private async inheritedTaskDefaults(organizationId: string): Promise<Record<string, unknown>> {
+    const scope = `organization:${organizationId}`;
+    const common = (await this.getSettings(scope, COMMON_SETTINGS_WORKFLOW));
+    if (common || (await this.getSettings(scope, 'software-dev'))) return common ?? {};
+    return organizationId === 'org_personal' ? ((await this.getSettings('global', COMMON_SETTINGS_WORKFLOW)) ?? {}) : {};
+  }
+
+  /** The settings-owned Task defaults a project's tasks get when they name none
+   * (SETTINGS_OWNED_PROJECT_CONFIG): the project's own row value, else its
+   * organization's; several branches falls back to its field default (on),
+   * remote policy and landing authority stay absent for their readers'
+   * defaults (remotePolicyOf, landingAuthorityOf, the hosted policy in
+   * effectiveProjectConfig). Top-level tasks resolve the same layers
+   * (resolveTaskParams), so Task defaults, new tasks, sub-tasks and landing agree. */
+  async projectTaskDefaults(project: Project): Promise<Pick<ProjectConfig, SettingsOwnedProjectConfig>> {
+    const own = (await this.getSettings(project.id, COMMON_SETTINGS_WORKFLOW)) ?? {};
+    const inherited = (await this.inheritedTaskDefaults(project.organizationId ?? 'org_personal'));
+    const set = (value: unknown) => value !== undefined && value !== null && value !== '';
+    const pick = (key: SettingsOwnedProjectConfig) => set(own[key]) ? own[key] : set(inherited[key]) ? inherited[key] : undefined;
+    const remote = pick('remote') as ProjectConfig['remote'];
+    const landingAuthority = pick('landingAuthority') as ProjectConfig['landingAuthority'];
+    return { multiPr: (pick('multiPr') as boolean | undefined) ?? true,
+      ...(remote ? { remote } : {}), ...(landingAuthority ? { landingAuthority } : {}) };
   }
 
   /** A project as the project API shows it: its config with the settings-owned
@@ -13555,18 +13639,15 @@ function providerDisplayName(provider: string): string {
   return provider.charAt(0).toUpperCase() + provider.slice(1);
 }
 
-/** New hosted configuration can never select the local-only `none` policy.
- * Keep this at the Store boundary as well as the HTTP boundary: agents and
- * future service callers write through the Store without necessarily using the
- * browser route. Legacy rows are tolerated by `effectiveProjectConfig` above
- * and resolve to `pr`; only a new write is rejected. */
-function writableProjectConfig(config: ProjectConfig): ProjectConfig {
-  if (process.env.KARMAX_DEPLOYMENT !== 'hosted') return config;
-  if (config.remote === 'none')
-    throw new Error('hosted GitHub projects require remote policy "pr" or the advanced direct-push policy');
-  // Absent is the hosted default, decided where it is read (effectiveProjectConfig):
-  // `pr`, or `push` on repositories tavya hosts.
-  return config;
+/** The Task defaults a project with no settings row showed from its config
+ * (projectSettingsFor's legacy derivation, shared fields only): its first row
+ * starts from them, so writing one setting does not drop the others. */
+function legacyTaskDefaults(config: Record<string, unknown>): Record<string, unknown> {
+  return {
+    ...(config.defaultBase ? { base: config.defaultBase } : {}),
+    ...(config.defaultTarget ? { target: config.defaultTarget } : {}),
+    ...(Array.isArray(config.copyGlobs) && config.copyGlobs.length ? { copyGlobs: config.copyGlobs } : {}),
+  };
 }
 
 function rowToProject(r: any): Project {
