@@ -982,7 +982,7 @@ export interface SpendArgs {
 }
 export interface SpendResult extends SpendDecision {
   cardId?: string;
-  /** The card is this person's own: they (or their Avatār) decide what it asks. */
+  /** The card is this person's own: they (or their authorized agent) decide what it asks. */
   ownerUserId?: string;
   /** Lowercase ISO 4217 code of the request's amount (minor units). */
   currency?: string;
@@ -1109,7 +1109,7 @@ export class BudgetService {
    * A person's card, as a spend of `ctx`'s task meets it: whose it is, and
    * whether this task pays without asking — the owner's own task when its
    * sharing allows its own tasks, someone it always lets — else every payment
-   * asks the owner (or the Avatār they chose), whatever the task's budget.
+   * asks the owner (or the authorized agent they chose), whatever the task's budget.
    */
   private async personalTerms(ctx: Pick<SpendCtx, 'taskId'>, card: Card): Promise<{ owner: string; allowed: boolean; reason: string } | undefined> {
     if (card.scope !== 'user' || !card.scopeId) return undefined;
@@ -1124,7 +1124,7 @@ export class BudgetService {
 
   /** Whether `by` may approve a payment on `owner`'s card here: the owner,
    * while a member and their account open, or — when the card lets their
-   * Avatār decide — the Avatār they chose for this organization. */
+   * authorized agent decide — the authorized agent they chose for this organization. */
   private async personalDecides(card: Card, by: string, organizationId: string): Promise<boolean> {
     const owner = card.scopeId!;
     if (!(await this.store.hasOrganizationMembershipAsync(organizationId, owner))) return false;
@@ -1417,7 +1417,7 @@ export class BudgetService {
   }
 
   /** Approve a waiting spend as `resolvedBy`. On a person's card only its
-   * owner (or the Avatār they chose for it) approves — anyone else is refused
+   * owner (or the authorized agent they chose for it) approves — anyone else is refused
    * with a CapabilityError — and `always` lets the asking task's person pay
    * with it without asking from now on, within their tasks' budgets. */
   async approve(requestId: string, resolvedBy: string, onlyWithinBudget = false, opts: { always?: boolean } = {}): Promise<SpendResult> {

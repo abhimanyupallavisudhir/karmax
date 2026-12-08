@@ -135,7 +135,7 @@ export function rolloverReason(meter: SessionMeter | undefined, session: string 
 }
 
 /** Someone's message, as opposed to the platform's notices and the agent's own
- *  replies: a person, an Avatār, a parent task, or the task's opening prompt. */
+ *  replies: a person, an authorized agent, a parent task, or the task's opening prompt. */
 export function fromPerson(message: Message): boolean {
   if (message.role !== 'user') return false;
   if (message.author) return /^(user|avatar|task):/.test(message.author);

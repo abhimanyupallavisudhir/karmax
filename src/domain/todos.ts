@@ -142,7 +142,7 @@ export interface TodoItemView extends TodoItem {
    *  buttons'); false: it waits on someone else, named in `waitingOn`. */
   mayDecide?: boolean;
   waitingOn?: string;
-  /** A request an Avatār was called in to decide: deciding, what it decided,
+  /** A request an authorized agent was called in to decide: deciding, what it decided,
    *  or that it stopped (src/platform/avatar-decisions.ts, task #1205). */
   avatarDecision?: import('./avatar-decision.js').AvatarDecision;
   /** What its ✕ does for this reader (src/domain/decision-kinds.ts), and the

@@ -173,7 +173,7 @@ describe('initial authorization delegation requests', () => {
     expect((await f.store.listInbox('approver', 'org_personal'))).toEqual([]);
   });
 
-  // The grant is the Avatār's (bounded by it every turn); whose task it is stays the
+  // The grant is the authorized agent's (bounded by it every turn); whose task it is stays the
   // requester's: their delegation, for Sign out everywhere, sub-tasks and GitHub (task #1307).
   it('lets an authorizer Avatar approve a task, which goes on acting for the requester', async () => {
     const f = (await fixture());
@@ -228,7 +228,7 @@ describe('initial authorization delegation requests', () => {
     expect((await avatarAuthorizationCapabilities(f.store, f.authorization, delegatedAvatar, f.project.id))).toEqual([]);
   });
 
-  it('a task an Avatār approved spends from its own cards and budget; only its forks share the Avatār’s pool', async () => {
+  it('a task an authorized agent approved spends from its own cards and budget; only its forks share the authorized agent’s pool', async () => {
     const f = (await fixture());
     const provider = new MockPaymentProvider(f.store);
     const budget = new BudgetService(f.store, provider);
@@ -242,7 +242,7 @@ describe('initial authorization delegation requests', () => {
     (await f.store.patchTaskParams(atlasTask.id, { paymentPolicy: { budget: 100, currency: 'usd', cardIds: [atlasCard.id] } }));
     const atlas = (await f.store.getAvatar(atlasTask.id))!;
 
-    // A held task of the requester's, approved by the Avatār.
+    // A held task of the requester's, approved by the authorized agent.
     const task = await f.api.createTask((await f.tokenFor('requester')), {
       projectId: f.project.id, workflow: 'just-do', prompt: 'buy the domain', draft: true,
       authorization: f.requested, allowAttenuation: true,

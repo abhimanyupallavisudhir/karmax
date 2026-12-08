@@ -122,7 +122,7 @@ export interface VaultItem {
   /** The person who owns it (wiki features/personal-items): kept in their own
    *  vault (`vault:personal-items:<id>`, secrets under their data key), usable in
    *  every organization they belong to as `sharing` allows, decided by them
-   *  (or their Avatār) alone. Exclusive with `ownerProjectId`. */
+   *  (or their authorized agent) alone. Exclusive with `ownerProjectId`. */
   ownerUserId?: string;
   /** A person's item: who sees it, whose tasks use it without asking, who decides. */
   sharing?: PersonalSharing;
@@ -199,7 +199,7 @@ export interface CredentialAccessRequest {
   audience?: string[];
   /** A sub-task's request: the parent it came through, and its agent's note. */
   via?: Via;
-  /** A person's item: its owner, who alone (or their Avatār) decides it. */
+  /** A person's item: its owner, who alone (or their authorized agent) decides it. */
   ownerUserId?: string;
   /** The task's agent that asked (`do`, `responder`, `agent-3`…), when one did:
    *  a "once" that covers a turn covers that agent's next turn. Absent: any. */
@@ -236,7 +236,7 @@ export interface VaultItemStore {
   taskAttribution?(taskId: string): Promise<{ organizationId: string; projectId?: string } | undefined>;
   /** A person's name, for a request that says who allowed it before. */
   userDisplayName?(userId: string): Promise<string | undefined>;
-  /** The person a task acts for (wiki features/avatars § Who calls an Avatār):
+  /** The person a task acts for (wiki features/avatars § Who calls an authorized agent):
    * whose own personal items it uses. Stores without it see no personal items. */
   taskPersonUserId?(taskId: string): Promise<string | undefined>;
   /** Whether a person is still a member of an organization: their items
@@ -1235,7 +1235,7 @@ export class VaultItems {
   /** Decide one access to a person's item (wiki features/personal-items):
    * only tasks of organizations its owner is a member of, acting for the owner
    * or (when shown) anyone; organization grants never cover it — only the
-   * owner's sharing, and their (or their Avatār's) answers. */
+   * owner's sharing, and their (or their authorized agent's) answers. */
   private async personalAccess(taskId: string | undefined, item: VaultItem, mode: AccessMode,
     opts: { consume?: boolean; ambient?: boolean; turn?: string }): Promise<{ status: AccessStatus; reason?: string }> {
     const owner = await this.personName(`user:${item.ownerUserId}`);
@@ -1336,7 +1336,7 @@ export class VaultItems {
   }
 
   /** Whether the person who decided `request` may still approve `item`. An
-   * Avatār or a task's agent is checked for its own authority as it decides. */
+   * authorized agent or a task's agent is checked for its own authority as it decides. */
   private async approverHolds(request: CredentialAccessRequest, item: VaultItem): Promise<boolean> {
     const by = request.resolution?.by ?? '';
     if (item.ownerUserId) return this.ownerDecided(by, item.ownerUserId);
@@ -1350,14 +1350,14 @@ export class VaultItems {
   }
 
   /** Whether `by` may still answer for `owner`'s item here: the owner while a
-   * member (and their account open), or the Avatār they chose for this
+   * member (and their account open), or the authorized agent they chose for this
    * organization while it is still theirs (wiki features/personal-items). */
   async ownerDecided(by: string, owner: string): Promise<boolean> {
     if (by === `user:${owner}`)
       return !(await this.store.kvGet(`account-closed:${owner}`)) && (await this.member(owner));
     if (by.startsWith('avatar:')) {
       // Judged now, as when it decided: still chosen, still the owner's, still
-      // able to decide (no duties, the Reviewer role), Avatārs still enabled,
+      // able to decide (no duties, the Reviewer role), authorized agents still enabled,
       // the owner still a member. A store that cannot tell fails closed.
       const store = this.store as unknown as Parameters<typeof personalAvatar>[0];
       if (!store.getAvatar || !store.avatarAvailability || !store.hasOrganizationMembershipAsync) return false;
@@ -1384,7 +1384,7 @@ export class VaultItems {
 
   private async personName(by: string): Promise<string> {
     if (by.startsWith('user:')) return (await this.store.userDisplayName?.(by.slice('user:'.length))) ?? 'Someone';
-    if (by.startsWith('avatar:')) return 'An Avatār';
+    if (by.startsWith('avatar:')) return 'An authorized agent';
     if (by.startsWith('task-agent:') || by.startsWith('task:')) return 'A task’s agent';
     return 'Someone';
   }
@@ -1790,7 +1790,7 @@ export class VaultItems {
       if (item.ownerUserId) {
         // "Always for this person": their tasks, never everyone's (the request's record answers "for this task").
         const person = args.action === 'always' ? await this.taskPerson(req.taskId) : undefined;
-        // Plaintext for another person for good is the owner's own call: their Avatār's "always" covers use only.
+        // Plaintext for another person for good is the owner's own call: their authorized agent's "always" covers use only.
         const mode = req.mode === 'reveal' && args.by?.startsWith('avatar:') ? 'use' : req.mode;
         if (person) (await this.setSharing(item.id, sharingAlwaysFor(normalizeSharing(item.sharing), item.ownerUserId, person, mode)));
       } else {

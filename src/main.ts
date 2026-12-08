@@ -275,12 +275,16 @@ async function main() {
     const kimiCode = await (await import('./platform/plan-switch-migration.js')).keepKimiCodeRunning({ store, broker, configHomes });
     if (kimiCode.turnedOn) console.log(`  • Kimi Code kept on: ${kimiCode.credentials.length} existing Kimi Code credential(s) (audit: feature-flag.stage)`);
   } catch (error) { console.error(`  • Kimi Code switch migration failed (retried at the next boot): ${(error as Error).message}`); }
-  // The store Avatār approves requests only (wiki features/avatars § The judge): routes that forked it for
+  // The store authorized agent approves requests only (wiki features/avatars § The judge): routes that forked it for
   // its Responder/Reviewer duties become plain agents, before any task is made against them (once).
   try {
     const judges = await (await import('./platform/judge-migration.js')).retireJudgeRoutes(store);
-    if (judges) console.log(`  • Avatār approves only: ${judges.settings.length} Task default(s), ${judges.tasks.length} task route(s), ${judges.judges.length} Avatār(s) updated${judges.failures.length ? `; ${judges.failures.length} failed (retried at the next boot)` : ''}`);
-  } catch (error) { console.error(`  • Avatār route migration failed (retried at the next boot): ${(error as Error).message}`); }
+    if (judges) console.log(`  • Authorized agent approves only: ${judges.settings.length} Task default(s), ${judges.tasks.length} task route(s), ${judges.judges.length} authorized agent(s) updated${judges.failures.length ? `; ${judges.failures.length} failed (retried at the next boot)` : ''}`);
+  } catch (error) { console.error(`  • Authorized agent route migration failed (retried at the next boot): ${(error as Error).message}`); }
+  // "Avatār" became "authorized agent" (#1316): the titles tavya gave autonomy's judges, untouched, take the new word (once).
+  try {
+    await (await import('./platform/authorized-agent-migration.js')).renameAvatarTitles(store);
+  } catch (error) { console.error(`  • Authorized agent titles migration failed (retried at the next boot): ${(error as Error).message}`); }
   const bus = new KarmaxBus();
   // Every event this process records reaches its subscribers once committed —
   // including a manual Done's lifecycle change, which no writer emitted (#367).
@@ -768,6 +772,11 @@ async function main() {
     await refreshCoordinatorPrompts(store, {
       keepMessage: (taskId, message, userId) => api.keepMessageFromPerson(taskId, message, userId) });
   });
+  // …and the `autonomy` wiki pages tavya wrote, untouched (#1316; once, after the gateway listens: a wiki may publish to GitHub).
+  startupJobs.push(async () => {
+    const { renameAvatarWikiPages } = await import('./platform/authorized-agent-migration.js');
+    await renameAvatarWikiPages({ store, api, tokens });
+  });
   // Every organization's wiki is a Git repository, published where tavya hosts repositories.
   startupJobs.push(async () => {
     const { ensureEveryOrganizationWiki } = await import('./wiki/organization-wiki.js');
@@ -852,8 +861,8 @@ async function main() {
 
     const recon = await reconcileTasks(store, client).catch(() => ({ checked: 0, settled: 0 }));
     if (recon.settled) console.log(`  • Reconciled ${recon.settled} task(s) lost/finished while offline`);
-    // An Avatār's decide calls that ended while offline (KarmaxApi.settleAvatarCalls).
-    await api.settleAvatarCalls().catch((error) => console.warn('  • Could not follow up Avatār calls:', error));
+    // An authorized agent's decide calls that ended while offline (KarmaxApi.settleAvatarCalls).
+    await api.settleAvatarCalls().catch((error) => console.warn('  • Could not follow up authorized agent calls:', error));
   });
 
   // …and keep reconciling while we run. A workflow can die *without* karmax
@@ -868,11 +877,11 @@ async function main() {
         if (r.settled) console.log(`  • Reconciled ${r.settled} task(s) whose workflow ended without publishing`);
       })
       .catch(() => undefined)
-      // Then the Avatār calls whose tasks ended undecided: a request must not
+      // Then the authorized agent calls whose tasks ended undecided: a request must not
       // stay pending with nobody asked (#1208). After reconciling, which
       // settles a decide task that failed without publishing.
       .then(() => api.settleAvatarCalls())
-      .then(() => undefined, (error) => console.warn('  • Could not follow up Avatār calls:', error));
+      .then(() => undefined, (error) => console.warn('  • Could not follow up authorized agent calls:', error));
   }, RECONCILE_INTERVAL_MS);
   reconcileSweep.unref();
 

@@ -121,7 +121,7 @@ const assert = require('node:assert/strict');
     await pick();
     assert.equal(await authority.evaluate((el) => el.classList.contains('acts-for-avatar')), true);
     assert.match(await authority.locator('.aa-summary').innerText(), /Writer/);
-    assert.match(await page.locator('.af-resume-chosen').innerText(), /Avatār/);
+    assert.match(await page.locator('.af-resume-chosen').innerText(), /✦ Authorized agent/);
     assert.deepEqual(await read(), { ...original, ...pointer('do') });
     await page.locator('.af-resume-clear').click();
     assert.equal(await authority.evaluate((el) => el.classList.contains('acts-for-avatar')), false);

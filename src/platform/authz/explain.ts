@@ -5,7 +5,7 @@
  * Rules write their steps with references — `{user:<id>}`, `{task:<id>}`,
  * `{project:<id>}`, `{organization:<id>}`, `{avatar:<id>}` — and this fills
  * them in as the reader may see them: a person by name; a task, project or
- * Avatār only when the reader may read it, else "a task you can't see"
+ * authorized agent only when the reader may read it, else "a task you can't see"
  * (the #1102 rule: a refusal never reveals a resource its reader can't see).
  */
 import type { Decision } from './decision.js';
@@ -50,9 +50,9 @@ async function name(engine: AuthorizationEngine, reader: Principal | undefined, 
     }
     case 'task': case 'avatar': {
       const task = await store.getTask(id).catch(() => undefined);
-      if (reader?.taskId === id) return kind === 'avatar' ? `Avatār ${task?.title ?? id}` : `this task${task?.num != null ? ` (#${task.num})` : ''}`;
-      if (!task || !(await readable(engine, reader, 'task:read', { taskId: id }))) return kind === 'avatar' ? 'an Avatār you can\'t see' : 'a task you can\'t see';
-      return kind === 'avatar' ? `Avatār ${task.title}` : `Task ${task.num != null ? `#${task.num}` : id}`;
+      if (reader?.taskId === id) return kind === 'avatar' ? `Authorized agent ${task?.title ?? id}` : `this task${task?.num != null ? ` (#${task.num})` : ''}`;
+      if (!task || !(await readable(engine, reader, 'task:read', { taskId: id }))) return kind === 'avatar' ? 'an authorized agent you can\'t see' : 'a task you can\'t see';
+      return kind === 'avatar' ? `Authorized agent ${task.title}` : `Task ${task.num != null ? `#${task.num}` : id}`;
     }
     default: return id;
   }

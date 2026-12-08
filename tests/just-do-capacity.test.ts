@@ -8,7 +8,7 @@ import type { WorldHandle, WorldSpec } from '../src/world/types.js';
 
 /**
  * just-do waits for a computer as software-dev does (#1208's avatar-chain
- * scenario on staging): an Avatār's decide task found E2B full ("Every computer
+ * scenario on staging): an authorized agent's decide task found E2B full ("Every computer
  * this task can use is full"), and its just-do workflow failed in Setup five
  * seconds later, leaving the request it was called for pending for good.
  * Real Temporal and activities; a world provider whose account is full for its
