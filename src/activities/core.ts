@@ -196,7 +196,7 @@ import { RepositoryAccessRequests, withdrawRepositoryAccessRequests } from '../i
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { manifest, roleCeiling } from '../contrib/manifests.js';
-import { assembleTaskInput, taskDefaultsOfProject } from '../platform/params.js';
+import { assembleTaskInput } from '../platform/params.js';
 import { childComputer, childPriceBy, inheritedAgent, subTaskParams } from '../platform/agent-params.js';
 import { allows, attenuate, CHILD_TASK_CEILING, IRREVERSIBLE_CAPABILITIES, withoutCapabilities } from '../platform/capabilities.js';
 import { Provider, Message, TaskInput, TaskView, AgentRole, remotePolicyOf, landingAuthorityOf, type Repository, type TaskPullRequest,
@@ -2561,12 +2561,13 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
     const agent = args.pullRequest || args.params?.['agent:do'] ? undefined : inheritedAgent(parent?.params);
     if (agent) args = { ...args, params: { ...args.params, 'agent:do': agent } as SubTaskRequest['params'] };
     const currentProject = (await store.getProject(args.projectId));
-    // Its Task defaults (several branches) resolve as a new task's do: its own
-    // value, then the project's and organization's rows, then the default. They
-    // once came from the project's config, a copy Task defaults never showed.
+    // Its Task defaults (several branches, remote policy, landing authority)
+    // resolve as a new task's do: its own value, then the project's and
+    // organization's rows, then the default (effectiveProjectConfig). They once
+    // came from the project's config, a copy Task defaults never showed.
+    const ownMultiPr = (args.params as Record<string, unknown> | undefined)?.multiPr;
     const project = currentProject ? { ...(await store.effectiveProjectConfig(currentProject)),
-      ...(await taskDefaultsOfProject(async (scope, workflow) => (await store.getSettings(scope, workflow)), currentProject,
-        manifest('software-dev')!, args.params as Record<string, unknown> | undefined)) } : args.project;
+      ...(typeof ownMultiPr === 'boolean' ? { multiPr: ownMultiPr } : {}) } : args.project;
     const parentHandle = (await store.currentWorld(args.parentTaskId)) as WorldHandle | undefined;
     if (parentHandle && isRemote(parentHandle.kind) && !args.pullRequest) {
       const parentWorld = await openWorld(parentHandle);

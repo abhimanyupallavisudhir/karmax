@@ -763,6 +763,30 @@ quarantined. A missing or damaged canary alone is not an error.
 pre-upgrade format sits in a bound vault: a file was copied in from an older
 vault or backup. Restore that secret from the backup it belongs to.
 
+### Upgrade notes
+
+- **Remote policy and landing authority live in Task defaults only (task #1323).**
+  A project's `remote` and `landingAuthority` are now read from its Task defaults
+  (the project's, else its organization's, else the default) by everything:
+  Task defaults, new tasks, sub-tasks, and the landing steps that used to read
+  `projects.config` (the Review CI check, the exact-candidate check and its
+  submit). `PATCH /api/projects/:id {config: {remote, landingAuthority}}` keeps
+  working and writes Task defaults; `null` inherits again. The first boot moves
+  the old config copies, once:
+  - where the project's Task defaults have their own value, that value wins;
+  - a project with no Task defaults row at all keeps its config `remote` as
+    its own Task default, unless it only repeats what the project inherits;
+  - every other copy is dropped and the project inherits.
+
+  **Action for self-hosted installations:** a `landingAuthority` that was set
+  only through the API, never in Task defaults, is dropped by this, so set it
+  in Task defaults (or send the PATCH again). Each project the boot changed is
+  in the audit log as `project.settings-moved`, with the old and new value of
+  each field (`outcome: dropped` lists the ones to check), and the boot log
+  has one summary line (`Task defaults are the one home of …`). The previous
+  release read the config copies, so after a rollback its sub-tasks use the
+  defaults until you roll forward.
+
 ## Cost and idle-world behavior
 
 Karmax owns lifecycle policy, not the operator. Workflow waits park provider

@@ -213,7 +213,8 @@ describe('projectSettingsFor (lazy back-compat from ProjectConfig)', () => {
     expect(s.base).toBe('main');
     expect(s.target).toBe('prod');
     expect(s.repos).toEqual(['/r']);
-    expect(s.remote).toBe('pr');
+    // A remote policy is never derived: it lives in the settings row alone (task #1323).
+    expect(s.remote).toBeUndefined();
   });
 
   it('uses the stored settings row when present', async () => {
