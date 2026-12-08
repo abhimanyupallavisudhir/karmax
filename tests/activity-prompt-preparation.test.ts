@@ -14,7 +14,6 @@ import { wikiRoot, writeWikiPage } from '../src/wiki/wiki.js';
 let store: Store;
 let home: string;
 let world: any;
-let delivered: any;
 afterEach(async () => { vi.restoreAllMocks(); await world?.destroy(); await store?.close(); if (home) fs.rmSync(home, { recursive: true, force: true }); });
 async function fixture(options: { goal?: boolean; remoteWiki?: boolean } = {}) {
   home = fs.mkdtempSync(path.join(os.tmpdir(), 'prompt-review-'));
@@ -30,11 +29,10 @@ async function fixture(options: { goal?: boolean; remoteWiki?: boolean } = {}) {
   const core = makeCoreActivities({ store, worlds, contentDir: home, profiles: new ProfileResolver(store, 'mock'),
     adapters: new Map([['mock', { provider: 'mock', runTurn: async (input: any) => {
       prompt = input.systemPrompt;
-      delivered = input;
       return { output: 'done', termination: { kind: 'success', status: 'fixture' } };
     } }]]) as any });
-  const run = async (messages: any[] = []) => { await core.runAgentTurn({ taskId: task.id, role: 'do', agentSlotGranted: true,
-    worldHandle: world.handle, messages, task: { taskId: task.id, projectId: project.id, title: 'Work', prompt: 'work',
+  const run = async () => { await core.runAgentTurn({ taskId: task.id, role: 'do', agentSlotGranted: true,
+    worldHandle: world.handle, messages: [], task: { taskId: task.id, projectId: project.id, title: 'Work', prompt: 'work',
       project: {}, goalMode: options.goal, agents: { do: { provider: 'mock' } } } } as any); return prompt; };
   return { project, task, run };
 }
@@ -67,25 +65,6 @@ it('RT-13 retains organization context if the remote wiki snapshot fails', async
   vi.spyOn(world, 'listFiles').mockRejectedValue(new Error('offline'));
   vi.spyOn(world, 'exec').mockRejectedValue(new Error('offline'));
   expect(await run()).toContain('ORGANIZATION CONTEXT');
-});
-
-it("copies a fork's context files into its world each turn and names them, attached to no message", async () => {
-  const { task, run } = await fixture();
-  const previousHome = process.env.KARMAX_HOME;
-  process.env.KARMAX_HOME = home;
-  try {
-    const { AttachmentStore } = await import('../src/store/attachments.js');
-    const { worldAttachmentRelative } = await import('../src/agent/files.js');
-    const pdf = new AttachmentStore({ home }).putFile(Buffer.from('%PDF earlier'), 'bori_mahabharata.pdf', 'application/pdf');
-    await store.patchTaskParams(task.id, { _contextFiles: [pdf] });
-    const prompt = await run([{ id: 'm0', role: 'user', text: 'Continue.', ts: 1 }]);
-    expect(await world.readFileBuffer(worldAttachmentRelative(pdf))).toEqual(Buffer.from('%PDF earlier'));
-    expect(prompt).toContain(`bori_mahabharata.pdf: ${path.posix.join(world.handle.root, worldAttachmentRelative(pdf))}`);
-    expect(JSON.stringify(delivered.messages)).toContain('Continue.');
-    expect(JSON.stringify(delivered.messages)).not.toContain('bori_mahabharata.pdf');
-  } finally {
-    if (previousHome === undefined) delete process.env.KARMAX_HOME; else process.env.KARMAX_HOME = previousHome;
-  }
 });
 
 it('RT-14 shares a task read across prompt and authorization preparation', async () => {

@@ -49,11 +49,8 @@ describe('task branch policy persistence', () => {
     (await store.kvSet(`session:${first.id}:do`, 'first-session'));
     const second = await api.forkTaskAgent(token, { taskId: first.id, message: 'continue twice' });
 
-    // As context each fork's world receives, never as its first message's attachment.
-    expect(first.params._contextFiles).toEqual([file]);
-    expect(second.params._contextFiles).toEqual([file]);
-    expect(first.params.files).toBeUndefined();
-    expect(second.params.files).toBeUndefined();
+    expect(first.params.files).toEqual([file]);
+    expect(second.params.files).toEqual([file]);
     expect((await store.attachmentAllowed(file.id, project.id))).toBe(true);
     (await store.close());
   });

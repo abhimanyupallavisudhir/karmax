@@ -1661,14 +1661,9 @@ export class KarmaxApi {
     return caller;
   }
 
-  /** The files a forked agent was given before this task: its source's prompt
-   * and messages (up to the message it forks at), and what the source had
-   * inherited the same way. A provider session remembers their old world paths,
-   * so every turn copies them into this task's world again (`_contextFiles`,
-   * materialized beside the conversation's own attachments). They are context,
-   * never attachments of this task's first message: a message carries only what
-   * its sender attached to it (pramana#230's fork showed two files from #102
-   * and #111 as its own). */
+  /** Carry file handles across task-agent forks. A provider session remembers the
+   * old prompt text, including old world paths; copying the refs onto the new task
+   * lets every generation rematerialize them at its own current path. */
   private async inheritedResumeFiles(params: Record<string, unknown> | undefined): Promise<FileRef[]> {
     const files: FileRef[] = [];
     for (const [key, value] of Object.entries(params ?? {})) {
@@ -1678,7 +1673,6 @@ export class KarmaxApi {
       const source = (await this.deps.store.getTask(String(resumeFrom.taskId)));
       if (!source) continue;
       const role = String(resumeFrom.role ?? key.slice('agent:'.length));
-      files.push(...((source.params._contextFiles as FileRef[] | undefined) ?? []));
       // Only what the forked agent was given by then: never a later attachment.
       if (typeof resumeFrom.at === 'string') {
         const { cut } = await this.sourceCut({ taskId: source.id, role, at: resumeFrom.at });
@@ -1694,17 +1688,22 @@ export class KarmaxApi {
     return uniqueFileRefs(files);
   }
 
-  /** A task's own prompt files, checked, and the files its forked agents bring
-   * as context (not those it attaches itself), readable in its project. */
-  private async promptAndContextFiles(projectId: string, params: Record<string, unknown>): Promise<{ own: FileRef[]; context: FileRef[] }> {
-    const own = uniqueFileRefs((params.files as FileRef[] | undefined) ?? []);
-    if (own.length) (await this.validatePromptFiles(projectId, own));
-    const attached = new Set(own.map((file) => `${file.id}\0${file.name}`));
-    const context = (await this.inheritedResumeFiles(params)).filter((file) => !attached.has(`${file.id}\0${file.name}`));
+  /** A new task's prompt files: what its sender attached, and the files its
+   * forked agents were given (`inheritedResumeFiles`), readable in its project.
+   * A message's limits bind only what the sender attached in this send: a fork
+   * is never refused for what its source was given (12 files over a long
+   * conversation failed "at most 8 files"). */
+  private async taskPromptFiles(projectId: string, params: Record<string, unknown>): Promise<FileRef[]> {
+    const inherited = (await this.inheritedResumeFiles(params));
     // Resume authorization grants conversation-read authority on the source:
-    // its files become readable in this project too.
-    for (const file of context) (await this.deps.store.grantAttachment(file.id, projectId));
-    return { own, context };
+    // extend each inherited content hash into the destination project.
+    for (const file of inherited) (await this.deps.store.grantAttachment(file.id, projectId));
+    const carried = new Set(inherited.map((file) => `${file.id}\0${file.name}`));
+    const attached = uniqueFileRefs((params.files as FileRef[] | undefined) ?? []);
+    (await this.validatePromptFiles(projectId, attached.filter((file) => !carried.has(`${file?.id}\0${file?.name}`))));
+    const files = uniqueFileRefs([...attached, ...inherited]);
+    (await this.validateFileRefs(projectId, files));
+    return files;
   }
 
   private async validatePromptFiles(projectId: string, files: FileRef[]): Promise<void> {
@@ -1712,6 +1711,11 @@ export class KarmaxApi {
     const total = files.reduce((sum, file) => sum + Number(file.bytes || 0), 0);
     if (total > MAX_FILES_BYTES_PER_MESSAGE)
       throw new Error(`attached files exceed the ${MAX_FILES_BYTES_PER_MESSAGE / 1024 / 1024} MiB prompt limit`);
+    (await this.validateFileRefs(projectId, files));
+  }
+
+  /** Each reference well-formed, and its file readable in the project. */
+  private async validateFileRefs(projectId: string, files: FileRef[]): Promise<void> {
     for (const file of files) {
       if (!file || !/^[a-f0-9]{64}$/.test(String(file.id)) || typeof file.name !== 'string'
         || sanitizeAttachmentName(file.name) !== file.name || typeof file.mediaType !== 'string'
@@ -2480,9 +2484,8 @@ export class KarmaxApi {
     (await this.validateAndAuthorizeResumeSources(token, taskOverrides, args.projectId));
     (await this.authorizeDependencies(token, taskOverrides));
     (await this.prepareForkWorld(args.projectId, taskOverrides));
-    const promptFiles = (await this.promptAndContextFiles(args.projectId, taskOverrides));
-    if (promptFiles.own.length) taskOverrides.files = promptFiles.own;
-    if (promptFiles.context.length) taskOverrides._contextFiles = promptFiles.context as unknown as ValueMap[string];
+    const promptFiles = (await this.taskPromptFiles(args.projectId, taskOverrides));
+    if (promptFiles.length) taskOverrides.files = promptFiles;
     const resolved = await this.resolveTaskParams(manifest, project, taskOverrides);
     // Agents called in with `@` are not manifest fields; their specs ride in params.
     const agentValues: ValueMap = { ...resolved, ...calledAgentFields(taskOverrides) };
@@ -5801,6 +5804,8 @@ export class KarmaxApi {
     (await this.authorizeDependencies(token, params));
     // Refused, not authorized, first; then before anything is written.
     if (!unstarted(task)) throw new TaskStartedError('This task has already started');
+    const promptFiles = (await this.taskPromptFiles(task.projectId, params));
+    if (promptFiles.length) params.files = promptFiles;
     const { archived, profiles, priority, template, judge, _authorization } = task.params;
     const meta = {
       paymentPolicy: (task.params as any).paymentPolicy,
@@ -5824,11 +5829,6 @@ export class KarmaxApi {
       priceOf(base.computer), await this.priceSetter(caller));
     if (priceBy) base[MAX_PRICE_BY_PARAM] = priceBy;
     else delete base[MAX_PRICE_BY_PARAM];
-    // The files are as edited; what its forked agents bring follows the edited `resumeFrom`.
-    const promptFiles = (await this.promptAndContextFiles(task.projectId, base));
-    if (promptFiles.own.length) base.files = promptFiles.own;
-    if (promptFiles.context.length) base._contextFiles = promptFiles.context;
-    else delete base._contextFiles;
     // Kept as stored, read as it is now (a judge saved before 2026-12-02 named retired duties).
     if (params.judge === undefined && base.judge) base.judge = storedJudge(base.judge);
     if (project) (await this.assertAvatarSetting(caller, project, base, taskId));
