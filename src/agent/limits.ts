@@ -791,6 +791,11 @@ export function classifyLimitError(message: string, options: LimitClassifierOpti
   // Machine codes and stable protocol statuses remain authoritative.
   const credential = /invalid_api_key|invalid x-api-key|\b401\b|unauthorized|access denied/.test(lc);
   const hardCode = /insufficient_quota|exceeded your current quota|payment required|\b402\b/.test(lc);
+  // A customer-set API spend limit (an API key's, project's or organization's)
+  // ends only when a person raises it: Codex's CodexErrorInfo and message since
+  // 0.172.0 (#62329), and OpenAI's own codes. New histories only, like below.
+  const spendLimit = !options.legacy
+    && /(?:api_?key|project|organization)_?spend_?limit_?exceeded|has reached its spend limit/.test(lc);
 
   // Stable human phrases retained for compatibility with old workflow histories and
   // with providers (notably subscription CLIs) that expose no machine error code.
@@ -819,7 +824,7 @@ export function classifyLimitError(message: string, options: LimitClassifierOpti
       /(?:no|zero|0)\s+credits?\s+(?:left|remaining|available)/.test(lc) ||
       /not enough\s+(?:usage\s+)?credits?/.test(lc));
 
-  const hard = credential || hardCode || knownHardCredit || semanticHardCredit;
+  const hard = credential || hardCode || spendLimit || knownHardCredit || semanticHardCredit;
   const limited = hard || knownLimit || semanticLimit;
   if (!limited) return { limited: false };
   if (hard) return { limited: true, hard: true, kind: credential ? 'credential' : 'quota' };

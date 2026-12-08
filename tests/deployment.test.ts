@@ -27,16 +27,16 @@ describe('deployment profiles', () => {
     const dockerfile = fs.readFileSync(path.join(repoRoot, 'deploy', 'Dockerfile'), 'utf8');
     expect(pkg.dependencies['@anthropic-ai/claude-agent-sdk']).toBe('0.3.332');
     const browserImage = fs.readFileSync(path.join(repoRoot, 'environments/browser/Dockerfile'), 'utf8');
-    expect(browserImage).toContain('ARG CODEX_VERSION=0.171.0');
+    expect(browserImage).toContain('ARG CODEX_VERSION=0.174.0');
     expect(browserImage).toContain('ARG CLAUDE_CODE_VERSION=2.1.332');
     // Remote OpenCode runs the pinned package; the template bakes that version.
     expect(browserImage).toContain(`ARG OPENCODE_VERSION=${OPENCODE_VERSION}`);
     // So does Kimi Code's, which the host also runs to sign in and renew.
     expect(browserImage).toContain(`ARG KIMI_CODE_VERSION=${KIMI_CODE_VERSION}`);
     expect(pkg.dependencies['@moonshot-ai/kimi-code']).toBe(KIMI_CODE_VERSION);
-    expect(pkg.dependencies['@openai/codex']).toBe('0.171.0');
+    expect(pkg.dependencies['@openai/codex']).toBe('0.174.0');
     // Remote worlds and conversation exports run the version codex-history.ts names.
-    expect(CODEX_VERSION).toBe('0.171.0');
+    expect(CODEX_VERSION).toBe('0.174.0');
     expect(pkg.dependencies.pg).toBeTruthy();
     expect(dockerfile).toContain('npm ci --omit=dev');
   });
