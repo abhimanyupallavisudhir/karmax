@@ -3580,8 +3580,14 @@ export class KarmaxApi {
       }
     }
     const awaited = stored?.params?._awaitingApproval;
-    const queued = (await this.queueStoredTask(token, taskId));
+    let queued = (await this.queueStoredTask(token, taskId));
     if (typeof awaited === 'string') (await this.withdrawApprovalWait(token, queued, awaited));
+    // An archived draft someone runs is in use again: a task started (or armed)
+    // archived would wait unseen.
+    if (stored?.params?.archived) {
+      (await this.deps.store.setTaskArchived(taskId, false));
+      queued = (await this.deps.store.getTask(taskId)) ?? queued;
+    }
     return queued;
   }
 
@@ -5745,6 +5751,38 @@ export class KarmaxApi {
     const task = (await this.deps.store.getTask(taskId));
     (await this.require(token, 'edit_task', { projectId: task?.projectId, taskId }));
     if (!task) throw new NotFoundError(`no task ${taskId}`);
+    (await this.disarmToDraft(task));
+    return (await this.deps.store.getTask(taskId))!;
+  }
+
+  /**
+   * Archive or unarchive a logical task, every attempt of it (POST
+   * /api/tasks/:id/archive). Archiving only puts it out of the active lists:
+   * a started task keeps running. A task that never started — a draft, a task
+   * waiting for its trigger, a repeatable series — is a stored form, archived
+   * the same way; one that waits for a trigger is disarmed back to a draft
+   * first (as Cancel trigger does), since put away it should start nothing.
+   * Unarchiving never re-arms: it comes back as the draft it was put away as.
+   */
+  async setArchived(token: string, taskId: string, archived: boolean): Promise<{ archived: boolean; disarmed: string[] }> {
+    const task = (await this.deps.store.getTask(taskId));
+    (await this.require(token, 'edit_task', { projectId: task?.projectId ?? '__missing__', taskId }));
+    if (!task) throw new NotFoundError('no such task');
+    const disarmed: string[] = [];
+    if (archived) {
+      for (const attempt of (await this.deps.store.attemptsOf(task.id))) {
+        if (attempt.params?.triggerState !== 'armed') continue;
+        (await this.disarmToDraft(attempt));
+        disarmed.push(attempt.id);
+      }
+    }
+    (await this.deps.store.setTaskArchived(taskId, archived));
+    return { archived, disarmed };
+  }
+
+  /** Take a task off the trigger dispatcher and make it a draft again, its triggers kept. */
+  private async disarmToDraft(task: TaskRecord): Promise<void> {
+    const taskId = task.id;
     this.armer?.disarm(taskId);
     // Drop dispatcher bookkeeping along with the armed state. Keeping
     // `triggerLastFiredAt` while disarming meant a task paused for days and then
@@ -5758,7 +5796,6 @@ export class KarmaxApi {
       rest._authorization = authorization;
     }
     (await this.deps.store.updateTaskParams(taskId, { ...rest, draft: true } as any));
-    return (await this.deps.store.getTask(taskId))!;
   }
 
   /**

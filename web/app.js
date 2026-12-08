@@ -9094,6 +9094,7 @@ async function loadSeriesRuns(id) {
 // badge, the schedule/next-trigger summary, the run count + latest status, and
 // expands to list the individual runs. `where` is its project label (taskRow's).
 function seriesRow(t, where = '') {
+  const archived = !!t.params?.archived;
   const expanded = S.expandedSeries?.has(t.id);
   const runs = expanded ? seriesRuns(t.id) : S._runsBySeries?.[t.id] || [];
   // The search counts archived runs too; the live pool alone is only a preview.
@@ -9104,15 +9105,16 @@ function seriesRow(t, where = '') {
   const runsHtml = expanded ? runs.map(runSubRow).join('') : '';
   const summary = bits.join('  ·  ');
   return `
-    <div class="task-row series-row${unreadRow(t)}" data-series="${t.id}">
+    <div class="task-row series-row${archived ? ' archived' : ''}${unreadRow(t)}" data-series="${t.id}">
       <button class="icon-btn series-caret task-lead" data-expand="${t.id}" title="Show runs" aria-expanded="${expanded}">${expanded ? '▾' : '▸'}</button>
       <div class="task-main">
-        <div class="task-title">${t.num != null ? `<span class="task-num">#${t.num}</span> ` : ''}${esc(t.title)} <span class="chip">Repeatable</span></div>
+        <div class="task-title">${t.num != null ? `<span class="task-num">#${t.num}</span> ` : ''}${esc(t.title)} <span class="chip">Repeatable</span>${archived ? ' <span class="chip">archived</span>' : ''}</div>
         <div class="task-sub">${where}</div>
       </div>
       <div class="task-state" title="${esc(summary)}">${attentionChip(t)}<span class="task-state-more">${esc(summary)}</span></div>
       <div class="task-right">
-        <button class="btn sm" data-runagain="${t.id}">Run again</button>
+        ${archived ? '' : `<button class="btn sm" data-runagain="${t.id}">Run again</button>`}
+        ${archiveButtonHtml(t.id, archived, { armed: t.params?.triggerState === 'armed' })}
         <button class="icon-btn danger" data-delseries="${t.id}" title="Delete" aria-label="Delete">${ICON.trash}</button>
       </div>
       ${rowAskHtml(t)}
@@ -9155,11 +9157,30 @@ function statusUnseenChip(t) {
 // whose label is the status column's), the title with where it lives and its
 // labels, the status in words, then stage and age. Whose move it is reads down
 // the list's left edge.
+// Archive puts a task out of the active lists and Unarchive brings it back
+// (POST /api/tasks/:id/archive): one icon on every row that can be put away —
+// started or not, a draft beside its Delete — and on a draft's own page. A task
+// waiting for its trigger is disarmed by it, and Unarchive leaves it a draft.
+const ARCHIVE_ICON = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="4" rx="1"/><path d="M5 8v11a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8"/><path d="M10 12h4"/></svg>';
+const UNARCHIVE_ICON = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 14 4 9 9 4"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/></svg>';
+function archiveTitle(archived, armed = false) {
+  return archived ? 'Unarchive — restore to the list' : armed ? 'Archive — hide from the list; its trigger stops' : 'Archive — hide from the list';
+}
+function archiveButtonHtml(id, archived, { armed = false } = {}) {
+  return archived
+    ? `<button class="icon-btn" data-unarchive="${id}" data-shortcut="list.archive" title="${archiveTitle(true)}" aria-label="Unarchive">${UNARCHIVE_ICON}</button>`
+    : `<button class="icon-btn" data-archive="${id}" data-shortcut="list.archive" title="${archiveTitle(false, armed)}" aria-label="Archive">${ARCHIVE_ICON}</button>`;
+}
+
 function taskRow(t, { showTags = true, project = false } = {}) {
   const isDraft = t.params?.draft;
   const archived = t.params?.archived;
   const where = project ? projectLabel(t) : '';
-  if (isSeries(t.params) && !archived) return seriesRow(t, where);
+  // A task that never started — a draft or a series — is only its stored form:
+  // archived, it keeps its own row (and opens as its form or series page) with
+  // Unarchive for Archive. One that ran shows as the task it was (below).
+  const storedForm = !t.lastView;
+  if (isSeries(t.params) && (!archived || storedForm)) return seriesRow(t, where);
   if (t.params?.triggerState === 'armed' && !archived) {
     const trigger = triggerSummary(t.params.triggers);
     const why = attentionChip(t);
@@ -9173,16 +9194,17 @@ function taskRow(t, { showTags = true, project = false } = {}) {
       <div class="task-state" title="${esc(`${trigger} · ${conceptText('armed')}`)}">${why}${statusHtml('Waiting for trigger', 'waiting')}<span class="task-state-more">${esc(trigger)}</span></div>
       <div class="task-right">
         <button class="btn sm" data-runnow="${t.id}">Run now</button>
+        ${archiveButtonHtml(t.id, false, { armed: true })}
         <button class="icon-btn" data-canceltrig="${t.id}" title="Cancel the trigger — keep it as a draft" aria-label="Cancel trigger">${ICON.close}</button>
       </div>
       ${rowAskHtml(t)}
     </div>`;
   }
   // An archived row represents the whole logical task even when its current
-  // principal is a draft, armed task, or series. Open the task page in that case
-  // so its history remains visible and the task can be unarchived; active special
-  // rows retain their direct editing controls.
-  if (isDraft && !archived) {
+  // principal is a draft that ran before, or an armed task. Open the task page in
+  // that case so its history remains visible; active special rows retain their
+  // direct editing controls.
+  if (isDraft && (!archived || storedForm)) {
     const awaiting = awaitingApproval(t);
     const avatar = restingAvatar(t);
     const why = attentionChip(t);
@@ -9190,17 +9212,18 @@ function taskRow(t, { showTags = true, project = false } = {}) {
     const state = awaiting ? (rowAsk(t)?.kind === 'approval-requested' ? '' : awaitingApprovalStatus())
       : avatar ? avatarChip() : statusHtml('Draft', 'draft');
     return `
-    <div class="task-row${unreadRow(t)}" data-draft="${t.id}" tabindex="0" role="group" aria-label="${esc(t.title)}">
+    <div class="task-row${archived ? ' archived' : ''}${unreadRow(t)}" data-draft="${t.id}" tabindex="0" role="group" aria-label="${esc(t.title)}">
       ${statusHtml('', awaiting || why || rowOwnAsk(t) === 'approval-requested' ? 'human' : 'draft', { className: 'task-lead' })}
       <div class="task-main">
-        <div class="task-title">${t.num != null ? `<span class="task-num">#${t.num}</span> ` : ''}${esc(t.title)}</div>
+        <div class="task-title">${t.num != null ? `<span class="task-num">#${t.num}</span> ` : ''}${esc(t.title)}${archived ? ' <span class="chip">archived</span>' : ''}</div>
         <div class="task-sub">${where}${priorityFlag(t)}${showTags ? tagChips(t) : ''}</div>
       </div>
       <div class="task-state">${why}${state}</div>
       <div class="task-right">
         ${rowWhen(t)}
-        ${avatar ? `<button class="btn sm" data-fork-avatar="${t.id}">${ICON.fork}Fork</button>`
+        ${archived ? '' : avatar ? `<button class="btn sm" data-fork-avatar="${t.id}">${ICON.fork}Fork</button>`
           : awaiting ? '' : `<button class="btn sm" data-queue="${t.id}">Run task</button>`}
+        ${archiveButtonHtml(t.id, archived)}
         <button class="icon-btn danger" data-deldraft="${t.id}" title="Delete" aria-label="Delete">${ICON.trash}</button>
       </div>
       ${rowAskHtml(t)}
@@ -9215,9 +9238,7 @@ function taskRow(t, { showTags = true, project = false } = {}) {
   const ownAsk = !!why && !rowAsk(t)?.pullRequest;
   // Any task can be archived/un-archived — archiving only hides it from the list,
   // it never affects a running task's execution.
-  const archiveBtn = archived
-    ? `<button class="icon-btn" data-unarchive="${t.id}" data-shortcut="list.archive" title="Unarchive — restore to the list"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 14 4 9 9 4"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/></svg></button>`
-    : `<button class="icon-btn" data-archive="${t.id}" data-shortcut="list.archive" title="Archive — hide from the list"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="4" rx="1"/><path d="M5 8v11a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8"/><path d="M10 12h4"/></svg></button>`;
+  const archiveBtn = archiveButtonHtml(t.id, archived);
   // The lead is the most pressing of the row's statuses: an ask of a person
   // (its reason, or a pending approval) over what the task itself is doing.
   const lead = why || (v.approvalRequests && !v.state?.draft) ? 'human' : tone;
@@ -10296,22 +10317,11 @@ function wireTasksView() {
     b.addEventListener('click', async (ev) => { ev.stopPropagation(); if (await deleteSeries(b.dataset.delseries)) refreshTasks(); }),
   );
   $('#main').querySelectorAll('[data-series]').forEach((e) => wireTaskNav(e, () => e.dataset.series));
-  const setArchived = async (id, archived) => {
-    const title = taskRecord(id)?.title || 'task';
-    try {
-      await api(`/api/tasks/${id}/archive`, { method: 'POST', body: JSON.stringify({ archived }) });
-      // Archiving only hides — offer an immediate one-click Undo so an accidental
-      // click is trivially reversible (it isn't destructive, just filtered out).
-      if (archived) toast(`Archived “${title.slice(0, 40)}”`, false, { label: 'Undo', fn: () => setArchived(id, false) });
-      else toast('Unarchived');
-      refreshTasks();
-    } catch (e) { toast(e.message, true); }
-  };
   $('#main').querySelectorAll('[data-archive]').forEach((b) =>
-    b.addEventListener('click', (ev) => { ev.stopPropagation(); setArchived(b.dataset.archive, true); }),
+    b.addEventListener('click', (ev) => { ev.stopPropagation(); setTaskArchived(b.dataset.archive, true); }),
   );
   $('#main').querySelectorAll('[data-unarchive]').forEach((b) =>
-    b.addEventListener('click', (ev) => { ev.stopPropagation(); setArchived(b.dataset.unarchive, false); }),
+    b.addEventListener('click', (ev) => { ev.stopPropagation(); setTaskArchived(b.dataset.unarchive, false); }),
   );
   $('#retry-search')?.addEventListener('click', async () => { const search = runSearch(); renderMain(); await search; renderMain(); });
   $('#list-more')?.addEventListener('click', async () => {
@@ -10817,6 +10827,22 @@ function consumingField(fields) {
     fields.find((f) => (f.type === 'text' || f.type === 'string') && f.required) ||
     null
   );
+}
+
+// Archive or unarchive a task, from a row or a draft's page. Archiving only
+// hides — no confirm, and an immediate one-click Undo so an accidental click is
+// trivially reversible. A task it disarmed says so; Undo (Unarchive) brings it
+// back as a draft and never re-arms it: Run does that. Returns whether it worked.
+async function setTaskArchived(id, archived) {
+  const title = taskRecord(id)?.title || 'task';
+  let result;
+  try { result = await api(`/api/tasks/${id}/archive`, { method: 'POST', body: JSON.stringify({ archived }) }); }
+  catch (e) { toast(e.message, true); return false; }
+  if (archived) toast(`Archived “${title.slice(0, 40)}”${result?.disarmed?.length ? ' — its trigger stopped' : ''}`, false,
+    { label: 'Undo', fn: () => setTaskArchived(id, false) });
+  else toast('Unarchived');
+  refreshTasks();
+  return true;
 }
 
 // A series never ran a workflow of its own, so it is deleted like a draft; its
@@ -11622,6 +11648,8 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
   const armed = draft?.params?.triggerState === 'armed'; // a "waiting for trigger" task
   const series = isSeries(draft?.params); // a repeatable task
   const editInPlace = armed || series; // neither has a running workflow — edit its stored params
+  // A stored draft (or waiting task) can be put away from its own page, as from its row.
+  const archivable = !!draft?.id && !templateEdit && !judgeForm && !store;
   // A new task can start over from another template (a fork keeps its own form).
   const templatePickable = !draft && !templateEdit && !opts?.fork && !store;
   // Carry over seed text (or whatever was typed before switching
@@ -11709,7 +11737,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
       <div class="tf-head">
         <div class="tf-head-inner">
           <button class="icon-btn" id="tf-close" data-shortcut="nav.close" title="${editInPlace ? 'Back (Esc) — your changes are kept' : 'Back (Esc) — your work is kept as a draft'}">←</button>
-          <h2>${formTitle ? esc(formTitle) : taskFormTitle(draft)}</h2>${store?.summary ? policyTip(store.summary) : ''}
+          <h2>${formTitle ? esc(formTitle) : taskFormTitle(draft)}</h2>${store?.summary ? policyTip(store.summary) : ''}${archivable && draft.params.archived ? '<span class="chip" id="tf-archived">Archived</span>' : ''}
           ${templateEdit ? `<input id="tf-template-name" class="tf-template-name" placeholder="Template name" aria-label="Template name" maxlength="120" value="${esc(templateEdit.name ?? templateEdit.template?.name ?? '')}">`
             : proj && judgeForm && store ? judgeWhereHtml(proj)
             : proj ? `<span class="tf-crumb">in</span>${projectPickerHtml('tf-project', projectId, !draft)}` : ''}
@@ -11720,6 +11748,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
             <span class="tf-savestate save-state quiet" id="tf-savestate" role="status"></span>
             ${opts?.share ? `<button type="button" class="btn sm" id="tf-share-ask" title="Ask ${esc(siteName())} about it instead">Ask</button><button type="button" class="btn sm" id="tf-add-to-task" title="Send it to one of your tasks instead">Add to task…</button>` : ''}
             ${templatePickable ? `<button type="button" class="tf-template" id="tf-template" title="Start from a template" aria-label="Template${opts?.template ? `: ${esc(opts.template.name)}` : ''}">${ICON.template}${opts?.template ? `<span class="tf-template-label">${esc(opts.template.name)}</span>` : ''}</button>` : ''}
+            ${archivable ? `<button type="button" class="icon-btn" id="tf-archive" title="${archiveTitle(!!draft.params.archived, armed || draft.params.triggerState === 'armed')}" aria-label="${draft.params.archived ? 'Unarchive' : 'Archive'}">${draft.params.archived ? UNARCHIVE_ICON : ARCHIVE_ICON}</button>` : ''}
           </div>
         </div>
       </div>
@@ -11887,6 +11916,20 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
     openTaskForm(nextWorkflow, undefined, carried, params, { projectId, ...(template ? { template } : {}) });
   }));
   $('#tf-close').addEventListener('click', () => closeForm());
+  // Archive keeps what was typed (closing flushes it), then puts the draft away
+  // and leaves its page; an archived draft's page unarchives it and stays.
+  $('#tf-archive')?.addEventListener('click', async () => {
+    const button = $('#tf-archive');
+    const archived = !draft.params.archived;
+    button.disabled = true;
+    if (archived) { closeForm(); await saveChain; }
+    if (!(await setTaskArchived(draft.id, archived))) { if (button.isConnected) button.disabled = false; return; }
+    if (archived || !button.isConnected) return;
+    draft.params = { ...draft.params, archived: false };
+    Object.assign(button, { innerHTML: ARCHIVE_ICON, title: archiveTitle(false), disabled: false });
+    button.setAttribute('aria-label', 'Archive');
+    $('#tf-archived')?.remove();
+  });
   // The other agents' Authorization rows start from the main agent's, live.
   const mainAuthority = () => ({
     authorization: readAuthorizationEditor($('#tf-authorization')),
@@ -12792,6 +12835,7 @@ async function renderSeriesPage(rec) {
       <div class="tp-foot" id="tp-foot"><div class="tp-foot-inner">
         <button class="btn" id="sd-runagain">Run again</button>
         <span style="flex:1"></span>
+        <button class="icon-btn" id="sd-archive" title="${archiveTitle(!!rec.params?.archived, rec.params?.triggerState === 'armed')}" aria-label="${rec.params?.archived ? 'Unarchive' : 'Archive'}">${rec.params?.archived ? UNARCHIVE_ICON : ARCHIVE_ICON}</button>
         <button class="btn danger" id="sd-delete">Delete</button>
         <button class="btn primary" id="sd-save">Save changes</button>
       </div></div>
@@ -12805,6 +12849,13 @@ async function renderSeriesPage(rec) {
   wireEventTrigger(rec.projectId);
   $('#tp-body').querySelectorAll('[data-runopen]').forEach((el) => wireTaskNav(el, () => el.dataset.runopen));
   $('#sd-delete').addEventListener('click', async () => { if (await deleteSeries(rec.id)) { closeTask(); refreshTasks(); } });
+  // Archived, it leaves for the list; unarchived, its page stays, as a draft's does.
+  $('#sd-archive').addEventListener('click', async () => {
+    const archived = !rec.params?.archived;
+    if (!(await setTaskArchived(rec.id, archived))) return;
+    if (archived) closeTask();
+    else if (S.selected === rec.id) { rec.params = { ...rec.params, archived: false }; renderSeriesPage(rec); }
+  });
   $('#sd-runagain').addEventListener('click', async () => {
     try { await api(`/api/tasks/${rec.id}/run-again`, { method: 'POST', body: '{}' }); toast('New run started'); closeTask(); refreshTasks(); }
     catch (e) { toast(e.message, true); }
@@ -13410,8 +13461,9 @@ function ensureTaskApprovals(taskId, { force = false } = {}) {
 }
 
 // A draft has nothing to show but its parameters, so its page is its form —
-// however it is reached (attempt card, keyboard, permalink, New attempt). An
-// archived draft keeps its task page, which owns Unarchive.
+// however it is reached (attempt card, keyboard, permalink, New attempt) — and
+// archived too, its form's Unarchive brings it back. One that ran before keeps
+// its task page, where its history is.
 // A task with no execution yet — a draft, or one waiting for its trigger —
 // opens as its editable form.
 function showDraftPage(taskId) {
@@ -13419,7 +13471,7 @@ function showDraftPage(taskId) {
   // A view of its own means its trigger fired, whatever an older read said.
   const armed = rec?.params?.triggerState === 'armed' && !rec.lastView && S.view?.taskId !== taskId;
   const unstarted = rec?.params?.draft || armed;
-  if (S.selected !== taskId || !unstarted || rec.params.archived || $('#tf-page')) return false;
+  if (S.selected !== taskId || !unstarted || (rec.params.archived && rec.lastView) || $('#tf-page')) return false;
   // The URL leads: a late load must not reopen a draft the user just left
   // (its number is also its other attempts').
   const route = parseRoute(currentPath());
