@@ -1,4 +1,4 @@
-import type { AgentSpec, Avatar, AvatarSetting, TaskRecord } from '../domain/types.js';
+import type { AgentSpec, AuthorizationSelection, Avatar, AvatarSetting, TaskRecord } from '../domain/types.js';
 import type { Store } from '../store/db.js';
 import { attenuate, type Capability } from './capabilities.js';
 import type { AuthorizationService } from './authorization.js';
@@ -179,6 +179,38 @@ export async function avatarAuthorizationCapabilities(
       : avatar.authorization.capabilities;
   }
   return attenuate(avatar.authorization.capabilities, backing);
+}
+
+/**
+ * Whether an Avatār's own authorization reaches `projectId`: its selected
+ * projects, its organization, everywhere — or, with no scope, its own project.
+ * `avatarAuthorizationCapabilities` reads its capabilities in any project
+ * (its backer's there), so whoever asks an Avatār to decide must ask this
+ * too: an approver never grants beyond its own authority, and a request it
+ * cannot grant goes to people (task #1307 — tavya's Avatār, a Project
+ * maintainer of tavya alone, was asked to give access to lvpm).
+ */
+export async function avatarReaches(store: Pick<Store, 'getProject'>, avatar: Pick<Avatar, 'projectId' | 'organizationId' | 'authorization'>,
+  projectId: string): Promise<boolean> {
+  const { scope, projectIds } = avatar.authorization;
+  if (scope === 'global') return true;
+  if (scope === 'organization')
+    return (await store.getProject(projectId))?.organizationId === (avatar.authorization.organizationId ?? avatar.organizationId);
+  if (scope === 'projects' && projectIds?.length) return projectIds.includes(projectId);
+  return projectId === avatar.projectId;
+}
+
+/** Whether an Avatār's authorization reaches every project of `selection`,
+ * the authorization a request asks for (`avatarReaches`): all its projects,
+ * or its scope, organization or global, at least as wide. */
+export async function avatarReachesSelection(store: Pick<Store, 'getProject'>, avatar: Pick<Avatar, 'projectId' | 'organizationId' | 'authorization'>,
+  selection: Pick<AuthorizationSelection, 'scope' | 'projectIds'>, projectId: string): Promise<boolean> {
+  const wide = avatar.authorization.scope;
+  if (selection.scope === 'global') return wide === 'global';
+  if (selection.scope === 'organization') return (wide === 'organization' || wide === 'global') && (await avatarReaches(store, avatar, projectId));
+  for (const id of selection.projectIds?.length ? selection.projectIds : [projectId])
+    if (!(await avatarReaches(store, avatar, id))) return false;
+  return true;
 }
 
 /** Whether a task acting for `userId` (none: tavya made it for nobody) may

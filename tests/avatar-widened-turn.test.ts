@@ -23,7 +23,9 @@ afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); });
  * from the delegation frozen in its workflow input at start, scoped to the
  * first project only, and every turn failed with "delegation is scoped to
  * selected projects …". The stored authorization is the task's authority:
- * its delegation, or its having none, is the one a turn mints with.
+ * its delegation, or its having none, is the one a turn mints with — and,
+ * since task #1307, an Avatār's approval keeps it its person's: their
+ * delegation, widened to the approved project.
  */
 describe('a turn after an Avatār widened its task to more projects', () => {
   it('mints with the stored authorization, never the delegation its workflow started with', async () => {
@@ -84,9 +86,12 @@ describe('a turn after an Avatār widened its task to more projects', () => {
       expect((await api.resolvePermissionRequest(decider, { organizationId: org.id, requestId: asked.requestId!, action: 'approve' })).status)
         .toBe('granted');
       const widened = (await store.getTask(task.id))!.params._authorization as { principal: string; projectIds: string[]; delegationId?: string };
-      expect(widened).toMatchObject({ principal: `avatar:${avatar.id}`, projectIds: [site.id, docs.id] });
-      // An Avatār's fork acts for no person, so none is delegated to the task any more.
-      expect(widened.delegationId).toBeUndefined();
+      // Still the owner's task (task #1307): its own selection, Docs approved beside it, and the
+      // owner's delegation widened to Docs (an Avatār's fork acts for no person to delegate from).
+      expect(widened).toMatchObject({ principal: 'user:owner', projectIds: [site.id], approvedProjectIds: [docs.id] });
+      expect(widened.delegationId).not.toBe(started.delegationId);
+      expect(await store.getHumanDelegation(widened.delegationId!)).toMatchObject({ humanUserId: 'owner', projectIds: [site.id, docs.id],
+        widenedFrom: started.delegationId });
 
       // Its next turn mints a token for both projects, and works in Docs with it.
       const mint = vi.spyOn(tokens, 'mint');
@@ -104,8 +109,8 @@ describe('a turn after an Avatār widened its task to more projects', () => {
       const handle = await core.createWorld({ taskId: task.id, projectId: site.id, kind: 'memory', base: 'main' });
       await core.runAgentTurn({ taskId: task.id, role: 'do', worldHandle: handle, messages: [], task: input });
       const { args } = await minted();
-      expect(args).toMatchObject({ projectIds: [site.id, docs.id] });
-      expect(args.delegationId).toBeUndefined();
+      expect(args).toMatchObject({ projectIds: [site.id, docs.id], delegationId: widened.delegationId, beyondPersonProjects: [docs.id] });
+      expect((await minted()).record.humanSubject?.userId).toBe('owner');
       expect(readsDocs).toBe(true);
     } finally { await store.close(); fs.rmSync(dir, { recursive: true, force: true }); }
   });
