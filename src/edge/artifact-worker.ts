@@ -15,7 +15,9 @@
  * nothing it serves can reach tavya's cookies or pages; the content-security
  * policy sandboxes it as well.
  *
- * Web-standard code only (no Node APIs): it runs in workerd, and in Node for tests.
+ * Web-standard code only (no Node APIs): it runs in workerd, and in Node for tests;
+ * tests/artifact-edge-workerd.test.ts runs it in workerd itself, which is what
+ * decides the headers a browser gets.
  */
 
 import { verifyArtifactEdgeToken, type ArtifactEdgeClaims } from './artifact-edge-token.js';
@@ -85,8 +87,20 @@ async function serve(request: Request, bucket: ArtifactBucket, claims: ArtifactE
     await object.body.cancel().catch(() => undefined);
     return text(502, 'artifact integrity check failed', cors);
   }
-  return new Response(range ? object.body : verified(object.body, claims.sha256),
+  return new Response(range ? ofLength(object.body, range.end - range.start + 1) : ofLength(verified(object.body, claims.sha256), size),
     { status: range ? 206 : 200, headers: { ...headers, ...lengthHeaders(range, size) } });
+}
+
+/** The stream, with its length known to the runtime. Workers send a body of
+ * unknown length chunked and drop its Content-Length header, which a
+ * TransformStream (`verified`) makes of any body; pdf.js then never reads in
+ * ranges, since it needs the whole file's length from that first answer.
+ * `FixedLengthStream` keeps the length (and fails a body that is not exactly
+ * that long). R2's own bodies have a length, but nothing here relies on it.
+ * Node has none, and keeps the header without it. */
+function ofLength(body: ReadableStream<Uint8Array>, size: number): ReadableStream<Uint8Array> {
+  const Fixed = (globalThis as unknown as { FixedLengthStream?: new (length: number) => TransformStream<Uint8Array, Uint8Array> }).FixedLengthStream;
+  return Fixed ? body.pipeThrough(new Fixed(size)) : body;
 }
 
 function lengthHeaders(range: ByteRange | undefined, size: number): Record<string, string> {

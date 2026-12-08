@@ -12,7 +12,7 @@ import { EDGE_MARKER } from '../edge/resource-repository-worker.js';
 
 export const EDGE_SCRIPT = 'tavya-resource-repositories';
 /** The workerd behaviour the Worker is written against. */
-const COMPATIBILITY_DATE = '2026-09-01';
+export const COMPATIBILITY_DATE = '2026-09-01';
 const API = 'https://api.cloudflare.com/client/v4';
 const READY_ANSWERS = 5;
 const SOURCE = path.join(path.dirname(fileURLToPath(import.meta.url)), '../edge/resource-repository-worker.ts');
