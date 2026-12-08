@@ -47,7 +47,9 @@ Workspaces (a project or task, assembled as its cloud world is)
   untrack <path>…                        Stop keeping data or a secret file in the project (files stay)
 
 Tasks
-  task new <title> [--prompt <text>]     Start a task (in the workspace's project, or --project)
+  task new <prompt> [--title <title>]   Start a task (in the workspace's project, or --project); without
+                                         --title it is named by its prompt. With --prompt, --prompt-file
+                                         or stdin, the words are its title
            [--template <number|name>]    … from a template, as numbered by 'task templates'
            [--draft]                     … saved, not started: run it later
            [--computer any|none|<provider>]  … on a computer: any (tavya picks one with room), none
@@ -58,6 +60,7 @@ Tasks
            [--dry-run]                   … only say where it would run and what an hour costs
   task list|templates|show|open|logs [-f]|say   Follow and steer tasks; list the templates
   task confirm|cancel|retry [<task>]     Confirm its Review (it lands), cancel it, or retry a failed step
+  task rename [<task>] [<title>]         Rename it, at any stage (no title: named by its prompt again)
   task retire [<task>]                   Stop a permanent co-ordinator (a CEO) for good; it has no cancel
   task files [<task>] [path]             A task's files, read-only, from its latest state (live, else as
   task cat [<task>] <path>               last saved, else its branch); never wakes it [--attempt <n>]
