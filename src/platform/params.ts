@@ -4,7 +4,7 @@ import { applyComputer, normalizeComputer, withoutCheckoutsIfComputerless } from
 import { WorkflowManifest } from '../contrib/manifests.js';
 import { expandPath } from '../util/expand.js';
 import { RESOLVE_AGENT_ENABLED } from '../config/features.js';
-import { COMMON_SETTINGS_WORKFLOW, isWorkflowSettings, splitSharedSettings } from '../domain/shared-settings.js';
+import { COMMON_SETTINGS_WORKFLOW, SETTINGS_OWNED_PROJECT_CONFIG, isWorkflowSettings, splitSharedSettings, type SettingsOwnedProjectConfig } from '../domain/shared-settings.js';
 
 /**
  * Parameter resolution + assembly (SPEC §10.4). A single declared FieldSpec
@@ -312,12 +312,33 @@ export async function globalSettingsFor(
   return (await withCommon(getSettings, 'global', workflow)) ?? {};
 }
 
-/** When project settings are saved, mirror bound-project fields into ProjectConfig (back-compat). */
+/**
+ * The project fields of a task's input that are Task defaults
+ * (SETTINGS_OWNED_PROJECT_CONFIG), resolved as task creation resolves them: the
+ * task's own value, then its project's, its organization's, the field default.
+ * A sub-task's input is built from this too (prepareChild), so every task gets
+ * what Task defaults show.
+ */
+export async function taskDefaultsOfProject(
+  getSettings: (scopeKey: string, workflow: string) => ValueMap | undefined | Promise<ValueMap | undefined>,
+  project: Project,
+  manifest: WorkflowManifest,
+  own?: ValueMap,
+): Promise<Partial<ProjectConfig>> {
+  const resolved = resolveParamsLayers(manifest, [own, (await projectSettingsFor(getSettings, project, manifest.name)),
+    (await globalSettingsFor(getSettings, manifest.name, project.organizationId))]);
+  const out: Partial<Record<SettingsOwnedProjectConfig, unknown>> = {};
+  for (const key of SETTINGS_OWNED_PROJECT_CONFIG) if (resolved[key] !== undefined) out[key] = resolved[key];
+  return out as Partial<ProjectConfig>;
+}
+
+/** When project settings are saved, mirror bound-project fields into ProjectConfig (back-compat).
+ * Settings-owned fields are not mirrored: the settings row is their only home. */
 export function settingsToProjectConfig(manifest: WorkflowManifest, values: ValueMap): Partial<ProjectConfig> {
   const cfg: Partial<ProjectConfig> = {};
   for (const f of manifest.params) {
     const v = values[f.name];
-    if (v === undefined) continue;
+    if (v === undefined || (SETTINGS_OWNED_PROJECT_CONFIG as readonly string[]).includes(f.name)) continue;
     if (f.name === 'base') cfg.defaultBase = String(v);
     else if (f.name === 'target') cfg.defaultTarget = String(v);
     else if (f.bind === 'project') (cfg as any)[f.name] = f.type === 'list' ? expandList(f.name, toList(v)) : v;

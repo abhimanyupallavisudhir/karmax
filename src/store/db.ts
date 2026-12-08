@@ -42,7 +42,8 @@ import { watchAuthorityWrites } from './authorization-epoch.js';
 import { setImmediate as yieldTurn } from 'node:timers/promises';
 import { importSqliteDatabase, type SqliteImportResult } from './postgres-migration.js';
 import { passEntryMetadata } from '../autonomy/pass-path.js';
-import { COMMON_SETTINGS_WORKFLOW, SHARED_SETTING_NAMES, isWorkflowSettings, splitSharedSettings } from '../domain/shared-settings.js';
+import { COMMON_SETTINGS_WORKFLOW, SETTINGS_OWNED_PROJECT_CONFIG, SHARED_SETTING_NAMES, isWorkflowSettings, settingsOwnedConfigValue,
+  splitSettingsOwnedConfig, splitSharedSettings, type SettingsOwnedProjectConfig } from '../domain/shared-settings.js';
 import {
   Project,
   ProjectConfig,
@@ -479,6 +480,7 @@ export class Store {
     (await this.migrateConversations());
     (await this.migrateSavedViews());
     (await this.migrateSharedSettings());
+    (await this.migrateSettingsOwnedConfig());
     (await this.paymentTransaction(async () => {
       if ((await this.kvGet('migration:unique-card-names'))) return;
       const rows = (await this.db.prepare(`SELECT c.id, c.label, c.scope, c.scopeId, p.organizationId
@@ -556,6 +558,29 @@ export class Store {
    *   them into each scope's shared row. Per field, software-dev's value wins —
    *   it is what the Task defaults form showed — then the shared row's, then
    *   the first other workflow's. */
+  /** Settings-owned project config (SETTINGS_OWNED_PROJECT_CONFIG: several
+   * branches) leaves the stored config. The settings row wins where the two
+   * disagreed: Task defaults showed it and every top-level task already ran with
+   * it, so dropping the copy changes nothing they do; only sub-tasks, which read
+   * the copy, now get the same value as everyone else. */
+  private async migrateSettingsOwnedConfig(force = false): Promise<void> {
+    return this.db.transaction(async () => {
+    (await this.db.lock('store-migration'));
+    const marker = 'migration:settings-owned-project-config';
+    if (!force && await this.kvGet(marker)) return;
+    const rows = (await this.db.prepare('SELECT id, config FROM projects').all()) as Array<{ id: string; config: string }>;
+    const update = this.db.prepare('UPDATE projects SET config=? WHERE id=? AND config=?');
+    for (const row of rows) {
+      let config: Record<string, unknown>;
+      try { config = JSON.parse(row.config) as Record<string, unknown>; } catch { continue; }
+      if (!config || typeof config !== 'object' || Array.isArray(config)) continue;
+      const { rest, owned } = splitSettingsOwnedConfig(config);
+      if (Object.keys(owned).length) (await update.run(JSON.stringify(rest), row.id, row.config));
+    }
+    (await this.kvSet(marker, '1'));
+    });
+  }
+
   private async migrateSharedSettings(force = false): Promise<void> {
     return this.db.transaction(async () => {
     (await this.db.lock('store-migration'));
@@ -1961,7 +1986,9 @@ export class Store {
     assertRoutableName('project', path.name);
     if (!options.coordinator) assertUnreservedProjectName(path.name);
     (await this.assertUniqueProjectName(organizationId, path.name));
-    const config = writableProjectConfig(requested);
+    const { rest, owned } = splitSettingsOwnedConfig(requested as Record<string, unknown>);
+    for (const [key, value] of Object.entries(owned)) settingsOwnedConfigValue(key as SettingsOwnedProjectConfig, value);
+    const config = writableProjectConfig(rest as ProjectConfig);
     validateProjectExecutionConfig(config);
     const ord = ((await this.db
       .prepare('SELECT COALESCE(MAX(ord), -1) AS m FROM projects WHERE organizationId = ?')
@@ -1971,6 +1998,7 @@ export class Store {
     (await this.db
       .prepare('INSERT INTO projects (id, organizationId, name, createdAt, config, ord, folder, coordinator) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
       .run(p.id, organizationId, p.name, p.createdAt, JSON.stringify(p.config), ord, p.folder ?? null, options.coordinator ? 1 : 0));
+    (await this.writeSettingsOwnedConfig(p.id, owned));
     // every project gets a default task list
     (await this.createList(p.id, 'Tasks'));
     if (options.creator && (await this.organizationMembership(organizationId, options.creator)))
@@ -2419,10 +2447,12 @@ export class Store {
 
     const existing = (await this.lockedProject(id));
     if (!existing) throw new Error(`no project ${id}`);
-    const merged = writableProjectConfig({ ...existing.config, ...config });
+    const { rest, owned } = splitSettingsOwnedConfig(config as Record<string, unknown>);
+    const merged = writableProjectConfig(splitSettingsOwnedConfig({ ...existing.config, ...rest } as Record<string, unknown>).rest as ProjectConfig);
     validateProjectExecutionConfig(merged);
     if (process.env.KARMAX_DEPLOYMENT === 'hosted' && runsOnHost(merged.worldProvider ?? 'e2b'))
       throw new Error('hosted projects require a remote world provider');
+    (await this.writeSettingsOwnedConfig(id, owned));
     (await this.db.prepare('UPDATE projects SET config = ? WHERE id = ?').run(JSON.stringify(merged), id));
     // An unpinned resource or secret location is relative to the working folder,
     // which moves when the project gains a second repository or keeps only one:
@@ -8552,6 +8582,47 @@ export class Store {
     return r ? (JSON.parse(r.json) as Record<string, unknown>) : undefined;
   }
 
+  /** The settings-owned fields of a project config write (SETTINGS_OWNED_PROJECT_CONFIG),
+   * into the project's shared row: a value sets the project's own, null removes it. */
+  private async writeSettingsOwnedConfig(projectId: string, owned: Partial<Record<SettingsOwnedProjectConfig, unknown>>): Promise<void> {
+    const entries = Object.entries(owned) as Array<[SettingsOwnedProjectConfig, unknown]>;
+    if (!entries.length) return;
+    const values = entries.map(([key, value]) => [key, settingsOwnedConfigValue(key, value)] as const);
+    return this.db.transaction(async () => {
+      const row = { ...(await this.getSettings(projectId, COMMON_SETTINGS_WORKFLOW)) };
+      for (const [key, value] of values) {
+        if (value === undefined) delete row[key];
+        else row[key] = value;
+      }
+      (await this.setSettings(projectId, COMMON_SETTINGS_WORKFLOW, row));
+    });
+  }
+
+  /** A project as the project API shows it: its config with the settings-owned
+   * fields the project itself has saved, read from its shared row — what a
+   * config write of them changes. Absent, the project inherits. */
+  async projectView(project: Project): Promise<Project> {
+    return (await this.projectViews([project]))[0]!;
+  }
+
+  /** projectView of several projects, in one read of their shared rows. */
+  async projectViews(projects: Project[]): Promise<Project[]> {
+    const rows = new Map<string, Record<string, unknown>>();
+    for (let index = 0; index < projects.length; index += 500) {
+      const ids = projects.slice(index, index + 500).map((project) => project.id);
+      const found = (await this.db.prepare(`SELECT scopeKey, json FROM settings WHERE workflow = ? AND scopeKey IN (${ids.map(() => '?').join(', ')})`)
+        .all(COMMON_SETTINGS_WORKFLOW, ...ids)) as Array<{ scopeKey: string; json: string }>;
+      for (const row of found) {
+        try { rows.set(row.scopeKey, JSON.parse(row.json) as Record<string, unknown>); } catch { /* an unreadable row shows nothing */ }
+      }
+    }
+    return projects.map((project) => {
+      const row = rows.get(project.id) ?? {};
+      const own = Object.fromEntries(SETTINGS_OWNED_PROJECT_CONFIG.filter((key) => row[key] !== undefined).map((key) => [key, row[key]]));
+      return { ...project, config: { ...splitSettingsOwnedConfig(project.config as Record<string, unknown>).rest, ...own } as ProjectConfig };
+    });
+  }
+
   async setSettings(scopeKey: string, workflow: string, requested: Record<string, unknown>) {
     return this.db.transaction(async () => {
     let values = requested; // per attempt: a retried transaction re-runs this callback
@@ -12904,6 +12975,7 @@ export class Store {
     (await this.migrateConversations());
     (await this.migrateSavedViews(true));
     (await this.migrateSharedSettings(true));
+    (await this.migrateSettingsOwnedConfig(true));
   
     });
   }

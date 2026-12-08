@@ -4911,8 +4911,8 @@ export class Gateway {
           // Same per-project filter as GET /api/projects: an organization member
           // sees the projects they can read, not every project in the tenant.
           const person = session.userId && this.deps.authorization && !authRecord?.projectId;
-          return this.json(res, 200, (await __asyncCollections.filter((await store.listProjects()), async (project) => project.organizationId === organizationId
-            && (!person || allows((await this.personCaps(session, project.id, project.organizationId)), 'project:read')))));
+          return this.json(res, 200, (await store.projectViews(await __asyncCollections.filter((await store.listProjects()), async (project) => project.organizationId === organizationId
+            && (!person || allows((await this.personCaps(session, project.id, project.organizationId)), 'project:read'))))));
         }
         if (method === 'POST') {
           const b = await this.body(req);
@@ -4928,6 +4928,7 @@ export class Gateway {
           await this.ensureProjectWiki(project, callerIdentity.humanSubject?.userId);
           await this.installDefaultTasks(project);
           await this.giveCeo(project.id, callerIdentity.humanSubject?.userId);
+          project = (await store.projectView(project));
           return this.json(res, 200, b.autonomous === true ? { ...project, ...(await this.autonomous(token, project.id, 'project')) } : project);
         }
       }
@@ -5533,7 +5534,7 @@ export class Gateway {
 
       // projects
       if (p === '/api/projects' && method === 'GET') {
-        const projects = (await store.listProjects());
+        const projects = (await store.projectViews(await store.listProjects()));
         if (authRecord?.projectId) return this.json(res, 200, projects.filter((x) => x.id === authRecord!.projectId));
         if (authRecord?.projectIds?.length) return this.json(res, 200,
           projects.filter((x) => authRecord!.projectIds!.includes(x.id)));
@@ -5565,6 +5566,7 @@ export class Gateway {
         await this.ensureProjectWiki(project, callerIdentity.humanSubject?.userId);
         await this.installDefaultTasks(project);
         await this.giveCeo(project.id, callerIdentity.humanSubject?.userId);
+        project = (await store.projectView(project));
         return this.json(res, 200, b.autonomous === true ? { ...project, ...(await this.autonomous(token, project.id, 'project')) } : project);
       }
       const projectAutonomyRoute = p.match(/^\/api\/projects\/([^/]+)\/autonomy$/);
@@ -5647,7 +5649,10 @@ export class Gateway {
       const projMatch = p.match(/^\/api\/projects\/([^/]+)$/);
       if (projMatch) {
         const id = projMatch[1]!;
-        if (method === 'GET') return this.json(res, 200, (await store.getProject(id)) ?? null);
+        if (method === 'GET') {
+          const project = (await store.getProject(id));
+          return this.json(res, 200, project ? (await store.projectView(project)) : null);
+        }
         if (method === 'PATCH') {
           const b = await this.body(req);
           try {
@@ -5676,7 +5681,7 @@ export class Gateway {
               if (!pool || pool.organizationId !== project?.organizationId) throw new Error('runner pool does not belong to this project organization');
               if (config.worldProvider && pool.provider !== config.worldProvider) throw new Error('runner pool provider must match the execution provider');
             }
-            return this.json(res, 200, (await store.updateProjectConfig(id, config)));
+            return this.json(res, 200, (await store.projectView(await store.updateProjectConfig(id, config))));
           } catch (error) { return this.json(res, 400, { error: error instanceof Error ? error.message : String(error) }); }
         }
         if (method === 'DELETE') {
