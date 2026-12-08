@@ -783,7 +783,8 @@ export interface ProjectConfig {
   /** Where provider "Any" may place the task's computer (wiki features/compute-routing). */
   region?: 'eu' | 'us';
   /** A task's price ceiling: the most an hour of its computer may take from
-   * the compute credit, in USD micros (ComputerSpec.maxPriceMicrosPerHour). */
+   * the compute credit, in USD micros (ComputerSpec.maxPriceMicrosPerHour) —
+   * the task's own, else its project's or organization's Task default. */
   maxPriceMicrosPerHour?: number;
   /** When the agents' browser goes through the task's person's computer (wiki
    * features/browsing-relay): off, for sites that turn the computer away
@@ -1006,6 +1007,8 @@ export interface OrganizationExecutionPolicy {
   hibernateAfterMs?: number;
   region?: ProjectConfig['region'];
   browseVia?: ProjectConfig['browseVia'];
+  /** Every task's max price unless a project or the task sets its own (Task defaults). */
+  maxPriceMicrosPerHour?: ProjectConfig['maxPriceMicrosPerHour'];
 }
 
 /** Trusted admission policy for hosted, organization-attributed work. Empty

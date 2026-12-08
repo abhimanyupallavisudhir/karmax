@@ -173,7 +173,9 @@ describe('initial authorization delegation requests', () => {
     expect((await f.store.listInbox('approver', 'org_personal'))).toEqual([]);
   });
 
-  it('lets an authorizer Avatar approve a task without retaining the requester human delegation', async () => {
+  // The grant is the authorized agent's (bounded by it every turn); whose task it is stays the
+  // requester's: their delegation, for Sign out everywhere, sub-tasks and GitHub (task #1307).
+  it('lets an authorizer Avatar approve a task, which goes on acting for the requester', async () => {
     const f = (await fixture());
     const task = await f.api.createTask((await f.tokenFor('requester')), {
       projectId: f.project.id, workflow: 'just-do', prompt: 'protected work', draft: true,
@@ -211,7 +213,9 @@ describe('initial authorization delegation requests', () => {
       level: 'maintainer', attenuated: false, principal: `avatar:${authorizer.id}`,
       capabilities: expect.arrayContaining(['use-credential:item:cred_safe']),
     });
-    expect(((await f.store.getTask(task.id))?.params._authorization as { delegationId?: string }).delegationId).toBeUndefined();
+    const kept = ((await f.store.getTask(task.id))?.params._authorization as { delegationId?: string }).delegationId;
+    expect(await f.store.getHumanDelegation(kept!)).toMatchObject({ humanUserId: 'requester', taskId: task.id });
+    expect(await f.store.taskPersonUserId(task.id)).toBe('requester');
 
     // An Avatar backed by that one reaches its grant until it is unmarked.
     const delegatedTask = await f.store.createTask({ projectId: f.project.id, title: 'Delegate', workflow: 'just-do',
