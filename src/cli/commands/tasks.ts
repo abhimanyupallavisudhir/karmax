@@ -153,14 +153,18 @@ export async function task(api: Api, args: string[], out: Output, flags: Record<
     // The task's Status card (`tavya todo` is the same).
     case 'status': return todo(api, rest, out, flags, workspace);
     case 'new': case 'create': {
-      const title = rest.join(' ').trim();
-      if (!title) throw new CliError('usage: tavya task new <title> [--template <number|name>] [--prompt <text> | --prompt-file <file> | stdin] [--computer any|none|<provider>] [--cpu N] [--memory GB] [--disk GB] [--region eu|us] [--network full|basic] [--max-price <$/h>] [--dry-run]', EXIT.usage);
+      const words = rest.join(' ').trim();
       const target = await resolveProject(api, flags.project, workspace);
-      // A template's own prompt stands unless one is given; without one, the title is the prompt.
       const template = flags.template ? await resolveTemplate(api, target.project.id, flags.template) : undefined;
-      const fallback = template ? undefined : title;
-      const prompt = flags.prompt ?? (flags['prompt-file'] ? fs.readFileSync(flags['prompt-file'], 'utf8')
-        : process.stdin.isTTY ? fallback : (await readStdin()).trim() || fallback);
+      const separate: string | undefined = flags.prompt ?? (flags['prompt-file'] ? fs.readFileSync(flags['prompt-file'], 'utf8')
+        : process.stdin.isTTY ? undefined : (await readStdin()).trim() || undefined);
+      // The words name the task when its prompt comes from elsewhere (--prompt, a
+      // file, stdin, a template's own); else they are its prompt, and without
+      // --title tavya names it by them (wiki features/task-titles).
+      const promptElsewhere = separate !== undefined || !!template;
+      const title: string | undefined = flags.title ?? (promptElsewhere ? words || undefined : undefined);
+      const prompt = separate ?? (!promptElsewhere || flags.title !== undefined ? words || undefined : undefined);
+      if (!title && !prompt && !template) throw new CliError('usage: tavya task new <prompt> [--title <title>] [--template <number|name>] [--prompt <text> | --prompt-file <file> | stdin] [--computer any|none|<provider>] [--cpu N] [--memory GB] [--disk GB] [--region eu|us] [--network full|basic] [--max-price <$/h>] [--dry-run]', EXIT.usage);
       const computer = computerFlags(flags);
       // --dry-run: where it would run and what an hour costs; nothing is made or reserved.
       if (flags['dry-run']) {
@@ -168,12 +172,21 @@ export async function task(api: Api, args: string[], out: Output, flags: Record<
         out.result(route, quoteLine(route));
         return 0;
       }
-      const created = await api.post<{ id: string; num?: number }>(`/api/projects/${encodeURIComponent(target.project.id)}/tasks`,
-        { title, ...(prompt !== undefined ? { prompt } : {}), ...(template ? { templateId: template.id } : {}),
+      const created = await api.post<{ id: string; num?: number; title?: string }>(`/api/projects/${encodeURIComponent(target.project.id)}/tasks`,
+        { ...(title !== undefined ? { title } : {}), ...(prompt !== undefined ? { prompt } : {}), ...(template ? { templateId: template.id } : {}),
           ...(flags.workflow ? { workflow: flags.workflow } : {}), ...(flags.draft ? { draft: true } : {}),
           ...(computer ? { params: { computer } } : {}) });
       const url = taskUrl(api.server, { ...target, taskId: created.id, ...(created.num != null ? { taskNumber: created.num } : {}) }, workspace?.manifest.organization);
-      out.result({ ...created, url }, `${created.num != null ? `#${created.num} ` : ''}${title}\n${url}`);
+      out.result({ ...created, url }, `${created.num != null ? `#${created.num} ` : ''}${created.title ?? title ?? prompt ?? ''}\n${url}`);
+      return 0;
+    }
+    // A title someone gives stays; none gives the task back its automatic one.
+    case 'rename': {
+      const [ref, ...words] = rest.length > 1 || namesTask(rest[0]) ? rest : [undefined, ...rest];
+      const target = await resolveTask(api, ref, workspace);
+      const given = flags.title ?? words.join(' ');
+      const renamed = await api.request<{ title: string; titleManual: boolean }>('PATCH', `/api/tasks/${encodeURIComponent(target.taskId)}/title`, { title: given });
+      out.result(renamed, renamed.titleManual ? `Renamed: ${renamed.title}` : `Named automatically: ${renamed.title}`);
       return 0;
     }
     case 'templates': {

@@ -16,6 +16,7 @@ export interface TaskHeader extends TaskNumber { id: string; title: string; proj
   /** Set when the row is a pull request of its task (SPEC §11.1): the header is its task's. */
   pullRequest?: { taskId: string; checkout: string } }
 import { CEO_PROJECT_NAME, LEGACY_CEO_PROJECT_NAME, RESERVED_PROJECT_SLUGS } from '../domain/coordinator.js';
+import { forkSourceId, isDerivedTaskTitle } from '../domain/task-title.js';
 import { ANY_PROVIDER, applyComputer, normalizeComputer, LOCAL_WORLD_KINDS, runsOnHost, defaultLoginSandboxes, type ComputerSpec,
   QUOTED_MAX_PRICE_SINCE, pricesSeen, quotedMaxPrices, withoutMaxPrice } from '../domain/computer.js';
 /** The local world kinds as an SQL list (`NOT IN (…)`): constants, never input. */
@@ -502,6 +503,24 @@ export class Store {
 
   /** Upgrade old snapshots in bounded pages before accepting traffic. The old
    * fields remain readable during imports; every new write uses the split form. */
+  /** Once, when titles became manual or automatic: an unstarted task (a
+   *  draft, a task armed on a trigger, a series) whose title is the one its
+   *  params give it — by today's rule, the rule before 2026-11, or a fork's
+   *  former "Fork of #3 do" — keeps following its prompt. Every other title is
+   *  kept as it is, as someone's. */
+  private async markAutomaticTitles(): Promise<void> {
+    const rows = (await this.db.prepare(`SELECT id, title, params FROM tasks
+      WHERE params LIKE '%"draft"%' OR params LIKE '%"triggerState"%' OR params LIKE '%"repeatable"%'`).all()) as Array<{ id: string; title: string; params: string }>;
+    for (const row of rows) {
+      let params: Record<string, unknown>;
+      try { params = JSON.parse(row.params); } catch { continue; }
+      if (!taskUnstarted(params)) continue;
+      const sourceId = forkSourceId(params);
+      const source = sourceId ? (await this.db.prepare('SELECT num, title FROM tasks WHERE id = ?').get(sourceId)) as { num?: number | null; title: string } | undefined : undefined;
+      if (isDerivedTaskTitle(row.title, params, source)) (await this.db.prepare('UPDATE tasks SET titleManual = 0 WHERE id = ?').run(row.id));
+    }
+  }
+
   private async migrateConversations(): Promise<void> {
     return this.db.transaction(async () => {
     (await this.db.lock('store-migration'));
@@ -880,7 +899,7 @@ export class Store {
         title TEXT NOT NULL, workflow TEXT NOT NULL, workflowVersion TEXT NOT NULL,
         params TEXT NOT NULL, createdAt INTEGER NOT NULL, ord INTEGER NOT NULL,
         parentTaskId TEXT, lastView TEXT, completedAt INTEGER, statusChangedAt INTEGER, createdBy TEXT, assignee TEXT,
-        delegate TEXT, confirmationPolicy TEXT, createdVia TEXT
+        delegate TEXT, confirmationPolicy TEXT, createdVia TEXT, titleManual INTEGER NOT NULL DEFAULT 1
       );
       CREATE TABLE IF NOT EXISTS organizations (
         id TEXT PRIMARY KEY, name TEXT NOT NULL, slug TEXT NOT NULL UNIQUE,
@@ -1870,6 +1889,12 @@ export class Store {
     }
     if (!cols.some((c) => c.name === 'createdBy')) (await this.db.exec('ALTER TABLE tasks ADD COLUMN createdBy TEXT'));
     if (!cols.some((c) => c.name === 'createdVia')) (await this.db.exec('ALTER TABLE tasks ADD COLUMN createdVia TEXT'));
+    // Whether a title is someone's (wiki features/task-titles): every stored one
+    // is, except an unstarted task's that is what its params name it now.
+    if (!cols.some((c) => c.name === 'titleManual')) {
+      (await this.db.exec('ALTER TABLE tasks ADD COLUMN titleManual INTEGER NOT NULL DEFAULT 1'));
+      (await this.markAutomaticTitles());
+    }
     if (!cols.some((c) => c.name === 'assignee')) (await this.db.exec('ALTER TABLE tasks ADD COLUMN assignee TEXT'));
     if (!cols.some((c) => c.name === 'delegate')) (await this.db.exec('ALTER TABLE tasks ADD COLUMN delegate TEXT'));
     if (!cols.some((c) => c.name === 'confirmationPolicy')) (await this.db.exec('ALTER TABLE tasks ADD COLUMN confirmationPolicy TEXT'));
@@ -4731,6 +4756,9 @@ export class Store {
     idempotencyKey?: string;
     listId?: string;
     title: string;
+    /** false: `title` is the automatic one (derivedTaskTitle), which follows the
+     *  task's prompt; default true, a title someone gave (wiki features/task-titles). */
+    titleManual?: boolean;
     workflow: string;
     workflowVersion: string;
     params: TaskParams;
@@ -4796,6 +4824,8 @@ export class Store {
       projectId: input.projectId,
       listId,
       title: input.title,
+      // A title is someone's unless the caller says it named the task itself.
+      titleManual: input.titleManual !== false,
       workflow: input.workflow,
       executionWorkflow: input.workflow,
       workflowVersion: input.workflowVersion,
@@ -4811,8 +4841,8 @@ export class Store {
     };
     (await this.db
       .prepare(
-        `INSERT INTO tasks (id, num, projectId, listId, title, workflow, executionWorkflow, workflowVersion, params, createdAt, ord, parentTaskId, lastView, notes, intentId, attemptNumber, createdBy, assignee, delegate, confirmationPolicy, createdVia)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO tasks (id, num, projectId, listId, title, workflow, executionWorkflow, workflowVersion, params, createdAt, ord, parentTaskId, lastView, notes, intentId, attemptNumber, createdBy, assignee, delegate, confirmationPolicy, createdVia, titleManual)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         t.id,
@@ -4836,6 +4866,7 @@ export class Store {
         jsonOrNull(t.delegate),
         jsonOrNull(t.confirmationPolicy),
         jsonOrNull(t.createdVia),
+        t.titleManual ? 1 : 0,
       ));
     // Alternate attempts inherit the logical task's selection times; simply
     // retrying an execution must not make its credentials more frequent/recent.
@@ -4916,7 +4947,7 @@ export class Store {
         t.id, t.num, t.projectId, t.listId, t.title, t.workflow,
         t.executionWorkflow, t.workflowVersion, t.params, t.createdAt, t.statusChangedAt, t.ord,
         t.parentTaskId, t.createdBy, t.createdVia, t.assignee, t.delegate,
-        t.confirmationPolicy, t.intentId, t.attemptNumber, t.notes,
+        t.confirmationPolicy, t.intentId, t.attemptNumber, t.notes, t.titleManual,
         CASE WHEN t.lastView IS NULL THEN NULL ELSE json_remove(
           t.lastView, '$.messages', '$.transcripts', '$.reviewInfo'
         ) END AS lastView,
@@ -5003,7 +5034,7 @@ export class Store {
     const params = [projectId, ...(ids ?? [])];
     const projection = includeConversation ? 't.*' : `t.id, t.num, t.projectId, t.listId, t.title, t.workflow,
       t.executionWorkflow, t.workflowVersion, t.params, t.createdAt, t.statusChangedAt, t.ord, t.parentTaskId,
-      t.createdBy, t.createdVia, t.assignee, t.delegate, t.confirmationPolicy, t.intentId, t.attemptNumber, t.notes,
+      t.createdBy, t.createdVia, t.assignee, t.delegate, t.confirmationPolicy, t.intentId, t.attemptNumber, t.notes, t.titleManual,
       json_remove(t.lastView, '$.messages', '$.transcripts', '$.reviewInfo') AS lastView`;
     const rows = await this.readRows<any>(`SELECT ${projection},
       COALESCE(t.num, root.num) AS resolvedNum${attempts ? ', CASE WHEN i.principalAttemptId=t.id THEN 0 ELSE 1 END AS otherAttempt' : ''} ${from}
@@ -5154,7 +5185,7 @@ export class Store {
     const row = (await this.db.prepare(`SELECT id, num, projectId, listId, title, workflow,
       executionWorkflow, workflowVersion, params, createdAt, statusChangedAt, ord, parentTaskId,
       createdBy, assignee, delegate, confirmationPolicy, intentId, attemptNumber,
-      notes, lastView FROM tasks WHERE id=?`).get(id)) as any;
+      notes, titleManual, lastView FROM tasks WHERE id=?`).get(id)) as any;
     return row ? rowToTask(row) : undefined;
   }
 
@@ -5162,7 +5193,7 @@ export class Store {
     const [row] = await this.readRows<any>(`SELECT t.id, t.num, t.projectId, t.listId, t.title, t.workflow,
       t.executionWorkflow, t.workflowVersion, t.params, t.createdAt, t.statusChangedAt, t.ord, t.parentTaskId,
       t.createdBy, t.createdVia, t.assignee, t.delegate, t.confirmationPolicy, t.intentId, t.attemptNumber,
-      t.notes, t.lastView, COALESCE(t.num, root.num) AS resolvedNum FROM tasks t
+      t.notes, t.titleManual, t.lastView, COALESCE(t.num, root.num) AS resolvedNum FROM tasks t
       LEFT JOIN tasks root ON root.id=t.intentId WHERE t.id=?`, [id]);
     return row ? rowToTask(row) : undefined;
   }
@@ -5828,11 +5859,14 @@ export class Store {
     });
   }
 
-  /** Update a task's display title (e.g. to track an edited prompt). */
-  async setTaskTitle(taskId: string, title: string) {
+  /** Update a task's display title (e.g. to track an edited prompt). `manual`
+   *  also says whose it is now (wiki features/task-titles); omitted, unchanged. */
+  async setTaskTitle(taskId: string, title: string, manual?: boolean) {
     return this.db.transaction(async () => {
 
-    if (title) (await this.db.prepare('UPDATE tasks SET title = ? WHERE id = ?').run(title, taskId));
+    if (!title) return;
+    if (manual === undefined) (await this.db.prepare('UPDATE tasks SET title = ? WHERE id = ?').run(title, taskId));
+    else (await this.db.prepare('UPDATE tasks SET title = ?, titleManual = ? WHERE id = ?').run(title, manual ? 1 : 0, taskId));
   
     });
   }
@@ -13707,6 +13741,7 @@ function rowToTask(r: any): TaskRecord {
     projectId: r.projectId,
     listId: r.listId,
     title: r.title,
+    ...(r.titleManual != null ? { titleManual: !!Number(r.titleManual) } : {}),
     workflow: r.workflow,
     executionWorkflow: r.executionWorkflow ?? r.workflow,
     workflowVersion: r.workflowVersion,

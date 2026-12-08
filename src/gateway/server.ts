@@ -7532,6 +7532,16 @@ export class Gateway {
         const result = await api.setArchived(token, archiveMatch[1]!, b.archived !== false); // default: archive
         return this.json(res, 200, { ok: true, ...result });
       }
+      // Rename a task at any stage; an empty title gives it back its automatic
+      // one (wiki features/task-titles). Never touches its prompt or wakes its agents.
+      const titleMatch = p.match(/^\/api\/tasks\/([^/]+)\/title$/);
+      if (titleMatch && method === 'PATCH') {
+        const b = await this.body(req);
+        try {
+          const task = await api.renameTask(token, titleMatch[1]!, b.title);
+          return this.json(res, 200, { ok: true, title: task.title, titleManual: task.titleManual !== false });
+        } catch (e) { return this.fail(res, e, req); }
+      }
       const notesMatch = p.match(/^\/api\/tasks\/([^/]+)\/notes$/);
       if (notesMatch && method === 'PATCH') {
         const b = await this.body(req);
