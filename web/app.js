@@ -306,7 +306,7 @@ const S = {
   approvalRequests: [], // credential decisions for the selected task
   permissionRequests: [], // exact capability elevations requested by the selected task
   approvalItems: [], // organization vault metadata used to label/bind those requests
-  liveOutput: {}, // role → { text, seq, turnId, attempt }: each agent's streamed text so far
+  liveOutput: {}, // speaker (participant, else role) → { text, seq, turnId, attempt, role, participant }: each agent's streamed text so far
   messageDrafts: {}, // half-typed messages (follow-ups by taskId/role, Ask by ask:<org>), read through messageDraft()
   followupHeights: {}, // manual minimum height for each draft, preserved across background renders
   // In-flight parameter edits are deliberately manual-save. Keep their working
@@ -5733,7 +5733,7 @@ function catchUp(long = true) {
   releaseHeldReads();
   flushBgRender();
   // Streamed text arrived out of sight; its bubble shows the latest.
-  if (S.selected) for (const role of Object.keys(S.liveOutput || {})) updateLiveBubble(role);
+  if (S.selected) updateLiveBubble();
   readAsksOnScreen();
   if (S.onboarding?.display === 'expanded') refreshOnboarding();
 }
@@ -6957,12 +6957,12 @@ function connectWs() {
         // rows of their own and never replace it. Each agent keeps its own text.
         if (ev.payload.source === 'assistant') {
           noteLiveOutput(ev);
-          if (!document.hidden) updateLiveBubble(ev.payload.role || 'do'); // else when shown (catchUp)
+          if (!document.hidden) updateLiveBubble(); // else when shown (catchUp)
         }
       } else if (ev.type === 'agent.activity' || ev.type === 'conversation.message' || ev.type === 'conversation.explanation') {
         // The completed message supersedes its agent's live text; a new or
         // failed attempt voids it, so a half message never lingers as if final.
-        if (ev.type === 'agent.activity' && supersedesLiveOutput(ev)) delete S.liveOutput[ev.payload?.role || 'do'];
+        if (ev.type === 'agent.activity' && supersedesLiveOutput(ev)) delete S.liveOutput[liveSpeaker(ev.payload)];
         scheduleTaskPageRender();
       }
       if (S.meta?.timingEnabled && ev.timingDeliveryId && document.visibilityState === 'visible' && S.taskTab === 'checkin') {
@@ -13182,29 +13182,43 @@ function mergeTaskHistory(events) {
   for (const event of events) if (event.type === 'agent.output' && event.payload?.source === 'assistant' && event.payload.text) noteLiveOutput(event);
 }
 
+// Who said it: the participant in a conversation of several agents (Agent 1
+// and Agent 2 share a role), else the role.
+function liveSpeaker(payload) { return payload?.participant || payload?.role || 'do'; }
+
 // An agent's live text belongs to its turn and attempt and is ordered by
 // durable seq, so a late or replayed publication never replaces a newer one.
 function noteLiveOutput(ev) {
-  const role = ev.payload.role || 'do';
-  const prior = S.liveOutput[role];
+  const speaker = liveSpeaker(ev.payload);
+  const prior = S.liveOutput[speaker];
   if (prior?.seq != null && ev.seq != null && Number(ev.seq) < Number(prior.seq)) return;
-  S.liveOutput[role] = { text: ev.payload.text, seq: ev.seq, turnId: ev.payload.turnId, attempt: ev.payload.attempt };
+  S.liveOutput[speaker] = { text: ev.payload.text, seq: ev.seq, turnId: ev.payload.turnId, attempt: ev.payload.attempt,
+    role: ev.payload.role || 'do', participant: ev.payload.participant };
 }
 
 function supersedesLiveOutput(ev) {
   return ev.payload?.kind === 'turn' || ev.payload?.kind === 'message' && ev.payload?.phase === 'completed';
 }
 
-// The text to show live for `role`, or '' once it is no longer live: the task
-// stopped, the agent's running turn is another one, or history already holds a
-// later message completion or turn boundary for that agent.
+// The streamed text to show live in the conversation of `role`, or null. Only
+// the turn running now produces text (the view names it: agentTurn), so the
+// text of a turn that ended is never live, whichever agent runs next, however
+// far back its end is in history (pramana#231: the main agent's last words
+// before its ask came back under Agent 1's work after a reload). Within the
+// turn, a message that completed is no longer live either.
 function liveOutputFor(v, role) {
-  const live = S.liveOutput?.[role];
-  if (!live?.text || v?.status !== 'active') return '';
-  if (live.turnId && v.agentTurn?.role === role && v.agentTurn.turnId !== live.turnId) return '';
-  if (live.seq != null && (S.taskEvents || []).some((event) => event.type === 'agent.activity' && (event.payload?.role || 'do') === role
-    && event.seq != null && Number(event.seq) > Number(live.seq) && supersedesLiveOutput(event))) return '';
-  return live.text;
+  const turn = v?.agentTurn;
+  if (v?.status !== 'active' || turn?.state !== 'running' || !turn.turnId) return null;
+  const [speaker, live] = Object.entries(S.liveOutput || {}).find(([, output]) => output.turnId === turn.turnId) || [];
+  // Every agent of a shared conversation speaks in its one thread.
+  if (!live?.text || (live.participant ? 'do' : live.role) !== role) return null;
+  if (live.seq != null && (S.taskEvents || []).some((event) => event.type === 'agent.activity' && liveSpeaker(event.payload) === speaker
+    && event.seq != null && Number(event.seq) > Number(live.seq) && supersedesLiveOutput(event))) return null;
+  return { text: live.text, speaker };
+}
+// The live bubble's label: which agent is speaking, when several share the thread.
+function liveBubbleRole(v, live) {
+  return `${sharedConversation(v) ? participantLabelOf(live.speaker, v) : 'agent'} · live`;
 }
 
 // A task page reads the newest CONVERSATION_WINDOW messages of its conversation,
@@ -16656,7 +16670,7 @@ function conversationPane(v, t) {
   // The open conversation's #live-bubble shows its own agent's streamed text
   // (one per page, patched by the WS stream).
   const liveText = liveOutputFor(v, t.role);
-  const live = `<div class="msg agent ${liveText ? '' : 'hidden'}" id="live-bubble"><div class="role">agent · live</div>${esc(liveText)}</div>`;
+  const live = `<div class="msg agent ${liveText ? '' : 'hidden'}" id="live-bubble"><div class="role">${liveText ? esc(liveBubbleRole(v, liveText)) : ''}</div>${esc(liveText?.text || '')}</div>`;
   // The follow-up affordance (SPEC §5.6) lives inside each agent's conversation,
   // so a human can address any agent — Do, Merge, or Confirm — not just Do. It
   // appears only when the workflow currently allows follow-ups.
@@ -22255,19 +22269,19 @@ async function unsendPending(v, btn) {
   }
 }
 
-function updateLiveBubble(role) {
+// The open conversation's bubble shows whichever turn streams into it now.
+function updateLiveBubble() {
   const b = document.getElementById('live-bubble');
   const thread = document.getElementById('ck-thread');
-  if (thread?.dataset?.role && thread.dataset.role !== role) return; // another agent's conversation is open
-  if (!b) { if (thread) scheduleTaskPageRender(); return; } // this conversation gains its bubble
-  const text = liveOutputFor(S.view, role);
-  if (!text) { b.classList.add('hidden'); return; }
+  const live = liveOutputFor(S.view, thread?.dataset?.role || 'do');
+  if (!b) { if (thread && live) scheduleTaskPageRender(); return; } // this conversation gains its bubble
+  if (!live) { b.classList.add('hidden'); return; }
   // Follow the stream only when the reader is already parked at the bottom; if
   // they've scrolled up to read history, or write in the message box under it,
   // hold their view fixed as text streams in (and ↓ says something arrived).
   const before = thread && captureConversationScroll(thread);
   b.classList.remove('hidden');
-  b.innerHTML = `<div class="role">agent · live</div>${esc(text)}`;
+  b.innerHTML = `<div class="role">${esc(liveBubbleRole(S.view, live))}</div>${esc(live.text)}`;
   if (!thread) return;
   restoreConversationScroll(thread, before);
   paintConversationEnd(thread, true);
