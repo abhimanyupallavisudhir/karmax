@@ -33,9 +33,13 @@ const { fakeConsole, launch, taskView } = require('../tests/helpers/fake-console
         const viewport = new EventTarget();
         Object.assign(viewport, { width: innerWidth, height: innerHeight, scale: 1, offsetTop: 0, offsetLeft: 0, pageTop: 0, pageLeft: 0 });
         Object.defineProperty(window, 'visualViewport', { value: viewport });
+        // Resolves once the page has rendered at the new size: the thread
+        // scrolls Send back into view from a ResizeObserver, which runs in the
+        // next frame's rendering step, after its animation frame callbacks.
         window.showKeyboard = (height) => {
           viewport.height = height ?? innerHeight;
           viewport.dispatchEvent(new Event('resize'));
+          return new Promise((settled) => requestAnimationFrame(() => requestAnimationFrame(settled)));
         };
       });
       context.setDefaultTimeout(8000);
