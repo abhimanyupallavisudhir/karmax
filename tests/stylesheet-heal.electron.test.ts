@@ -68,7 +68,7 @@ describe.skipIf(!runnable)('the desktop app runs its script with its own stylesh
       phase = 'new';
       asked.length = 0;
       const current = (await (await fetch(`${h.url}/`)).text()).match(/src="\/app\.js\?v=([0-9a-f]{16})"/)![1]!;
-      await page.evaluate(() => history.go(-1));
+      await page.evaluate(() => (globalThis as any).history.go(-1));
       await expect.poll(() => asked.find((line) => line.startsWith('GET /app.js'))).toBe('GET /app.js');
       await page.waitForFunction((v: string) => getComputedStyle(document.documentElement).getPropertyValue('--tavya-build').includes(v), current);
       expect(asked).toContain('GET /inbox');
