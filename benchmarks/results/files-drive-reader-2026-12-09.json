@@ -1,0 +1,155 @@
+{
+  "benchmark": "files-drive-reader",
+  "date": "2026-12-09T09:20:46.448Z",
+  "restic": "0.19.1",
+  "engine": "restic@1",
+  "host": {
+    "cpus": 8,
+    "cpu": "Intel(R) Xeon(R) Platinum 8488C",
+    "memoryGb": 15,
+    "node": "v22.16.0"
+  },
+  "corpus": {
+    "files": 1600004,
+    "bytes": 201925299392,
+    "scale": 1,
+    "seed": "tavya",
+    "changedInB": 8000,
+    "generator": "scripts/files-drive-corpus.ts",
+    "store": "local disk (LocalObjectStore), restic over the repository server on loopback"
+  },
+  "cold": "a new service and restic cache, the page cache dropped",
+  "nativeIndex": {
+    "indexBytes": 129333072,
+    "blobs": 1760806,
+    "openMs": 2914.0891929999925,
+    "bytesPerBlob": 73
+  },
+  "runs": 3,
+  "results": {
+    "list100k": {
+      "result": "100000 entries",
+      "before": {
+        "coldMs": 5095,
+        "warmMs": 4680,
+        "allColdMs": [
+          5267,
+          5095,
+          4935
+        ],
+        "allWarmMs": [
+          4680,
+          4600,
+          4819
+        ]
+      },
+      "after": {
+        "coldMs": 3490,
+        "warmMs": 367,
+        "allColdMs": [
+          3666,
+          3377,
+          3490
+        ],
+        "allWarmMs": [
+          366,
+          367,
+          374
+        ]
+      }
+    },
+    "tail": {
+      "result": "sha256 ok",
+      "before": {
+        "coldMs": 50318,
+        "warmMs": 14950,
+        "allColdMs": [
+          50350,
+          50310,
+          50318
+        ],
+        "allWarmMs": [
+          14601,
+          15278,
+          14950
+        ]
+      },
+      "after": {
+        "coldMs": 3203,
+        "warmMs": 33,
+        "allColdMs": [
+          3203,
+          3212,
+          3135
+        ],
+        "allWarmMs": [
+          38,
+          33,
+          33
+        ]
+      }
+    },
+    "manifest": {
+      "result": "20000 files, 50e6cba8e612",
+      "before": {
+        "coldMs": 127515,
+        "warmMs": 126979,
+        "allColdMs": [
+          128200,
+          127515,
+          126985
+        ],
+        "allWarmMs": [
+          126979,
+          126390,
+          127299
+        ]
+      },
+      "after": {
+        "coldMs": 3227,
+        "warmMs": 126,
+        "allColdMs": [
+          3227,
+          3235,
+          3181
+        ],
+        "allWarmMs": [
+          122,
+          126,
+          129
+        ]
+      }
+    },
+    "diff8k": {
+      "result": "8000 changed files",
+      "before": {
+        "coldMs": 20718,
+        "warmMs": 19413,
+        "allColdMs": [
+          20820,
+          20682,
+          20718
+        ],
+        "allWarmMs": [
+          19527,
+          19413,
+          19226
+        ]
+      },
+      "after": {
+        "coldMs": 5457,
+        "warmMs": 2520,
+        "allColdMs": [
+          5639,
+          5457,
+          5428
+        ],
+        "allWarmMs": [
+          2543,
+          2520,
+          2407
+        ]
+      }
+    }
+  }
+}
