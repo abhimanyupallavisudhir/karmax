@@ -1,6 +1,6 @@
 // Real browser: Reply on a task's Status items (wiki features/task-status § Reply).
 // Every item of every section has a Reply: on the card a small icon (shown on
-// hover or focus); in the overlay a full button in the open item's foot, beside
+// hover or focus); in the Status tab a full button in the open item's foot, beside
 // Mark as seen / Mark as new, on a phone too (R opens a folded row's). It opens a compact box right under the item — one line,
 // a send icon and ✕ — without leaving the card; one at a time; Esc or ✕ closes
 // it and its draft stays. Send posts an ordinary follow-up headed by a quote
@@ -184,12 +184,12 @@ const LONG = 'Postgres, because the hosted install already runs it and every que
     await page.locator('.msg.user.msg-target', { hasText: 'Go with Postgres' }).waitFor();
     await shot('reply-3-desktop-message.png', said);
     await link.click();
-    const overlay = page.locator('#status-overlay');
-    await overlay.locator('.todo-ov-item.open[data-todo-id="q-db"]').waitFor();
+    const pane = page.locator('#status-tab');
+    await pane.locator('.todo-ov-item.open[data-todo-id="q-db"]').waitFor();
 
-    // In the overlay: no icon on the rows; an open item's foot has a full Reply beside Mark as seen.
-    assert.equal(await overlay.locator('.todo-ov-row [data-status-reply]').count(), 0, 'one Reply per item, not two');
-    const foot = overlay.locator('[data-todo-id="q-db"] .todo-detail-foot');
+    // In the Status tab: no icon on the rows; an open item's foot has a full Reply beside Mark as seen.
+    assert.equal(await pane.locator('.todo-ov-row [data-status-reply]').count(), 0, 'one Reply per item, not two');
+    const foot = pane.locator('[data-todo-id="q-db"] .todo-detail-foot');
     const big = foot.locator('[data-status-reply="q-db"]');
     assert.equal(await big.innerText(), 'Reply');
     assert.equal(await big.getAttribute('title'), 'Reply (R)');
@@ -211,51 +211,51 @@ const LONG = 'Postgres, because the hosted install already runs it and every que
       // The screen without the earlier reply's "Sent" line.
       await page.evaluate(() => { window.replyTest.S.statusReplySent = null; });
       await refresh();
-      await overlay.locator('[data-todo-id="q-db"] .status-reply-sent').waitFor({ state: 'detached' });
+      await pane.locator('[data-todo-id="q-db"] .status-reply-sent').waitFor({ state: 'detached' });
     }
-    await shot('reply-4-overlay-buttons.png', overlay.locator('.todo-dialog'));
+    await shot('reply-4-tab-buttons.png', pane);
     await big.click();
-    const ovBox = overlay.locator('[data-todo-id="q-db"] > .status-reply-box');
+    const ovBox = pane.locator('[data-todo-id="q-db"] > .status-reply-box');
     await ovBox.waitFor();
-    assert.ok(await activeIs('#status-overlay .status-reply-input'));
+    assert.ok(await activeIs('#status-tab .status-reply-input'));
     assert.equal(await big.getAttribute('aria-expanded'), 'true');
     await ovBox.locator('textarea').fill('Postgres it is.');
-    await shot('reply-5-overlay-box.png', overlay.locator('.todo-dialog'));
-    // Esc closes the box, not the dialog, and the keyboard goes back to Reply; Reply again toggles it.
+    await shot('reply-5-tab-box.png', pane);
+    // Esc closes the box, and only it (the task stays open on its Status tab); the keyboard goes back to Reply; Reply again toggles it.
     await page.keyboard.press('Escape');
     await ovBox.waitFor({ state: 'detached' });
-    assert.equal(await overlay.count(), 1, 'the dialog stays');
-    assert.ok(await activeIs('#status-overlay [data-status-reply="q-db"]'));
+    assert.equal(await pane.count(), 1, 'the tab stays');
+    assert.ok(await activeIs('#status-tab [data-status-reply="q-db"]'));
     await big.click();
     await ovBox.waitFor();
     await big.click();
     await ovBox.waitFor({ state: 'detached' });
     // An item already seen has it too, beside Mark as new.
-    await overlay.locator('[data-status-fold="seen:info"]').click();
-    await overlay.locator('[data-todo-toggle="design"]').click();
-    const designFoot = overlay.locator('[data-todo-id="design"] .todo-detail-foot');
+    await pane.locator('[data-status-fold="seen:info"]').click();
+    await pane.locator('[data-todo-toggle="design"]').click();
+    const designFoot = pane.locator('[data-todo-id="design"] .todo-detail-foot');
     await sideBySide(designFoot.locator('[data-status-reply="design"]'), designFoot.locator('[data-status-unseen="design"]'));
     // R on a folded row opens its box; Esc gives the keyboard back to the row.
-    await overlay.locator('[data-todo-id="dns"]').focus();
+    await pane.locator('[data-todo-id="dns"]').focus();
     await page.keyboard.press('r');
-    const dnsBox = overlay.locator('[data-todo-id="dns"] > .status-reply-box');
+    const dnsBox = pane.locator('[data-todo-id="dns"] > .status-reply-box');
     await dnsBox.waitFor();
-    assert.ok(await activeIs('#status-overlay .status-reply-input'));
+    assert.ok(await activeIs('#status-tab .status-reply-input'));
     await page.keyboard.press('Escape');
     await dnsBox.waitFor({ state: 'detached' });
-    assert.ok(await activeIs('#status-overlay .todo-ov-item[data-todo-id="dns"]'));
+    assert.ok(await activeIs('#status-tab .todo-ov-item[data-todo-id="dns"]'));
     // A question the agent asked: its one Reply is the same box, naming the ask.
-    await overlay.locator('[data-todo-toggle="form:m1:0"]').click();
-    assert.equal(await overlay.locator('[data-todo-id="form:m1:0"] [data-status-reply]').count(), 1);
-    await overlay.locator('.todo-detail [data-status-reply="form:m1:0"]', { hasText: 'Reply' }).click();
-    const askBox = overlay.locator('[data-todo-id="form:m1:0"] > .status-reply-box');
+    await pane.locator('[data-todo-toggle="form:m1:0"]').click();
+    assert.equal(await pane.locator('[data-todo-id="form:m1:0"] [data-status-reply]').count(), 1);
+    await pane.locator('.todo-detail [data-status-reply="form:m1:0"]', { hasText: 'Reply' }).click();
+    const askBox = pane.locator('[data-todo-id="form:m1:0"] > .status-reply-box');
     await askBox.locator('textarea').fill('eu-west');
     await askBox.locator('.status-reply-send').click();
-    await overlay.locator('[data-todo-id="form:m1:0"] .status-reply-sent').waitFor();
+    await pane.locator('[data-todo-id="form:m1:0"] .status-reply-sent').waitFor();
     assert.equal(signals.at(-1).text, '> Re: Status · you · form:m1:0 — Which region?\n\neu-west');
-    assert.ok(await activeIs('#status-overlay [data-status-reply="form:m1:0"]'), 'sent: the keyboard goes back to Reply');
-    await page.keyboard.press('Escape');
-    await overlay.waitFor({ state: 'detached' });
+    assert.ok(await activeIs('#status-tab [data-status-reply="form:m1:0"]'), 'sent: the keyboard goes back to Reply');
+    await page.locator('[data-tasktab="checkin"]').click();
+    await pane.waitFor({ state: 'detached' });
 
     // As the message box goes, so does Reply: disabled with it, none without it.
     actions = [{ ...followUp, enabled: false }];
@@ -266,9 +266,9 @@ const LONG = 'Postgres, because the hosted install already runs it and every que
     await card.locator('[data-status-reply="q-db"]').click({ force: true });
     assert.equal(await card.locator('.status-reply-box').count(), 0, 'a disabled Reply does nothing');
     await card.locator('[data-todo-open="q-db"]').click();
-    await page.locator('#status-overlay [data-todo-id="q-db"] .todo-detail-foot [data-status-reply="q-db"][disabled]').waitFor();
-    await page.keyboard.press('Escape');
-    await page.locator('#status-overlay').waitFor({ state: 'detached' });
+    await page.locator('#status-tab [data-todo-id="q-db"] .todo-detail-foot [data-status-reply="q-db"][disabled]').waitFor();
+    await page.locator('[data-tasktab="checkin"]').click();
+    await page.locator('#status-tab').waitFor({ state: 'detached' });
     actions = [{ ...followUp, roles: ['merge'] }];
     await refresh();
     await page.waitForFunction(() => !document.querySelector('#task-status .status-reply'));
@@ -280,14 +280,14 @@ const LONG = 'Postgres, because the hosted install already runs it and every que
     await card.locator('.status-reply').first().waitFor({ state: 'attached' });
     await page.close();
 
-    // On a phone: the bar opens the card full-screen; a tap opens an item, whose Reply sits beside Mark as seen.
+    // On a phone: the bar opens the Status tab; a tap opens an item, whose Reply sits beside Mark as seen.
     // Finished work, new to the reader: the fullest foot — its status, Reply and Mark as seen.
     todos.items.push(item({ id: 'shipped', title: 'Big Reply beside Mark as seen', status: 'done', unseen: true, body: 'Both buttons, one line.' }));
     const phone = await browser.newContext({ viewport: { width: 360, height: 760 }, hasTouch: true, isMobile: true });
     const mobile = await phone.newPage();
     await serve(mobile);
     await mobile.locator('#status-peek').tap();
-    const sheet = mobile.locator('#status-overlay.sheet');
+    const sheet = mobile.locator('#status-tab');
     await sheet.waitFor();
     const row = sheet.locator('[data-todo-id="shipped"]');
     assert.equal(await sheet.locator('.todo-ov-row [data-status-reply]').count(), 0, 'folded rows stay clean');
@@ -302,9 +302,8 @@ const LONG = 'Postgres, because the hosted install already runs it and every que
     const oneLine = (el) => { const range = document.createRange(); range.selectNodeContents(el); return range.getClientRects().length === 1; };
     assert.ok(await phoneReply.evaluate(oneLine), 'Reply on one line');
     assert.ok(await phoneFoot.locator('[data-status-seen="shipped"]').evaluate(oneLine), 'Mark as seen on one line');
-    const sheetBox = await sheet.locator('.todo-dialog').boundingBox();
     const seenRect = await phoneFoot.locator('[data-status-seen="shipped"]').boundingBox();
-    assert.ok(seenRect.x + seenRect.width <= sheetBox.x + sheetBox.width, 'inside the screen');
+    assert.ok(seenRect.x + seenRect.width <= 360, 'inside the screen');
     await phoneReply.tap();
     const phoneBox = row.locator('> .status-reply-box');
     await phoneBox.waitFor();
@@ -313,16 +312,16 @@ const LONG = 'Postgres, because the hosted install already runs it and every que
     await shot('reply-7-phone-box.png', mobile);
     await phoneBox.locator('.status-reply-send').tap();
     await row.locator('.status-reply-sent').waitFor();
-    assert.equal(await sheet.count(), 1, 'still on the card');
+    assert.equal(await sheet.count(), 1, 'still on the Status tab');
     assert.equal(signals.at(-1).text, "> Re: Status · work · shipped — Big Reply beside Mark as seen\n> Both buttons, one line.\n\nLooks good — ship it.");
     await shot('reply-8-phone-sent.png', mobile);
     await phone.close();
 
-    // The desktop app at its narrowest window (380 px, a mouse): the same full-screen card, the pair side by side.
+    // The desktop app at its narrowest window (380 px, a mouse): the same tab, the pair side by side.
     const narrow = await browser.newPage({ viewport: { width: 380, height: 760 } });
     await serve(narrow);
     await narrow.locator('#status-peek').click();
-    const narrowSheet = narrow.locator('#status-overlay.sheet');
+    const narrowSheet = narrow.locator('#status-tab');
     await narrowSheet.locator('[data-todo-toggle="shipped"]').click();
     const narrowFoot = narrowSheet.locator('[data-todo-id="shipped"] .todo-detail-foot');
     await sideBySide(narrowFoot.locator('[data-status-reply="shipped"]'), narrowFoot.locator('[data-status-seen="shipped"]'));

@@ -1,13 +1,15 @@
-// Real browser: a task's Status card overlay (wiki features/task-status). The
-// rail's card shows headings only, Needs you first (questions and requests,
-// read from the asks themselves, then steps outside tavya). Clicking one opens
-// the whole card in an overlay with it expanded: its markdown (sanitised), a
+// Real browser: a task's Status tab (wiki features/task-status). The rail's
+// card shows headings only, Needs you first (questions and requests, read from
+// the asks themselves, then steps outside tavya). Clicking one switches the
+// task to its Status tab — beside Chat and Parameters, [ and ] cycle to it —
+// with that item expanded, and the rail stops repeating the card: its markdown (sanitised), a
 // form answered in place, ticking, a work item's status (Blocked and Dropped
 // with a line), marking seen, putting away, adding to a section, editing,
 // dragging to reorder, the keyboard, Ignore / Not now, the message an item
 // came from; at its foot the Review's caption and actions, the changed files
-// and the resources to include. On a phone the card is a bar at the foot of
-// the conversation and the overlay a full-screen sheet. Waiting cards in the
+// and the resources to include. On a phone (360 px) and in the desktop app's
+// narrowest window (380 px) the card is a bar at the foot of the conversation
+// that opens the tab, through the same switcher. Waiting cards in the
 // conversation get the same ✕.
 // SCREENSHOT_DIR=<dir> also writes screenshots.
 const { chromium } = require('playwright');
@@ -48,7 +50,7 @@ function fixture() {
       from: { messageId: 'm2', at: 2 } }),
     item({ id: 'plan', section: 'info', title: 'How seen works', group: 'Design', unseen: true, position: 3, body: 'Per person; a change makes it new again.' }),
     item({ id: 'cost', section: 'info', title: 'A list read per task row', group: 'Trade-offs', unseen: true, position: 4, body: 'One query per list.' }),
-    ...Array.from({ length: 12 }, (_, i) => item({ id: `a${i + 1}`, title: ['Build the Status overlay', 'Render bodies as markdown', 'Answer forms in place',
+    ...Array.from({ length: 12 }, (_, i) => item({ id: `a${i + 1}`, title: ['Build the Status tab', 'Render bodies as markdown', 'Answer forms in place',
       'Drag to reorder', 'Keyboard: arrows, Enter, Space, Esc', 'Full-screen sheet on phones', 'Ignore and Not now', 'API: sections and statuses',
       'CLI: tavya task status', 'Migrate the old items', 'Tests that fail on the old code', 'Open the PR'][i], position: i + 5, status: i === 0 ? 'working' : 'todo' })),
     item({ id: 'deploy', title: 'Deploy to staging', status: 'blocked', note: 'Needs the redirect URI', waitsOn: 'redirect', position: 17,
@@ -162,75 +164,114 @@ function fixture() {
     await page.locator('#tp-rail').evaluate((el) => { el.scrollTop = 0; });
     await shot('sidebar-card.png', page.locator('#tp-rail'));
 
-    // Clicking an item opens the overlay on it: that item expanded, focused, in view.
+    // The tabs: Chat, Status, Parameters; Status counts what is new to the reader.
+    const tabs = page.locator('.tp-views [data-tasktab]');
+    const tabKeys = () => tabs.evaluateAll((els) => els.map((el) => el.dataset.tasktab));
+    assert.deepEqual(await tabKeys(), ['checkin', 'status', 'parameters']);
+    const statusTab = page.locator('.tp-views [data-tasktab="status"]');
+    assert.equal(await statusTab.locator('.tab-count').innerText(), '4');
+    assert.equal(await statusTab.getAttribute('aria-label'), 'Status, 4 new');
+    const showing = () => page.evaluate(() => document.getElementById('tp-body')?.dataset.tab);
+    const shows = async (tab) => { await page.waitForFunction((t) => document.getElementById('tp-body')?.dataset.tab === t, tab); };
+
+    // Clicking an item switches to the Status tab on it: that item expanded, focused, in view.
     await card.locator('[data-todo-open="a12"]').click();
-    const overlay = page.locator('#status-overlay');
-    await overlay.waitFor();
-    const last = overlay.locator('.todo-ov-item[data-todo-id="a12"]');
+    await shows('status');
+    const pane = page.locator('#status-tab');
+    await pane.waitFor();
+    assert.equal(await statusTab.getAttribute('aria-current'), 'page');
+    // The rail no longer repeats the card.
+    assert.equal(await page.locator('#tp-rail #task-status').count(), 0, 'no card beside its own tab');
+    assert.equal(await page.locator('#status-overlay, .todo-scrim').count(), 0, 'no overlay');
+    const last = pane.locator('.todo-ov-item[data-todo-id="a12"]');
     assert.equal(await last.getAttribute('aria-expanded'), 'true');
     assert.equal(await page.evaluate(() => document.activeElement?.dataset?.todoId), 'a12');
     const inView = await page.evaluate(() => {
-      const list = document.getElementById('todo-ov-scroll').getBoundingClientRect();
+      const list = document.getElementById('tp-body').getBoundingClientRect();
       const row = document.querySelector('.todo-ov-item[data-todo-id="a12"]').getBoundingClientRect();
       return row.top >= list.top - 1 && row.bottom <= list.bottom + 1;
     });
     assert.ok(inView, 'the clicked item is scrolled into view');
-    assert.equal(await overlay.locator('.todo-ov-item[aria-expanded="true"]').count(), 1, 'only that one is expanded');
+    assert.equal(await pane.locator('.todo-ov-item[aria-expanded="true"]').count(), 1, 'only that one is expanded');
     // Info's own sub-sections, under their names.
-    assert.deepEqual(await overlay.locator('.todo-ov-sub').allInnerTexts(), ['Design', 'Trade-offs']);
-    await page.keyboard.press('Escape');
-    await overlay.waitFor({ state: 'detached' });
+    assert.deepEqual(await pane.locator('.todo-ov-sub').allInnerTexts(), ['Design', 'Trade-offs']);
+    // A repaint of the page (a refresh) keeps the tab's rows, the expanded item and the focus.
+    await page.evaluate(() => window.todoTest.refreshTask());
+    await page.waitForTimeout(100);
+    assert.equal(await last.getAttribute('aria-expanded'), 'true');
+    assert.equal(await page.evaluate(() => document.activeElement?.dataset?.todoId), 'a12', 'focus stays on the row');
+
+    // [ and ] cycle Chat → Status → Parameters, wrapping at the ends; the rail's card comes back off the tab.
+    await page.keyboard.press(']');
+    await shows('parameters');
+    await card.waitFor();
+    await page.keyboard.press(']');
+    await shows('checkin');
+    await page.keyboard.press('[');
+    await shows('parameters');
+    await page.keyboard.press('[');
+    await shows('status');
+    await page.keyboard.press('[');
+    await shows('checkin');
+    await page.keyboard.press(']');
+    await shows('status');
+    // The tab keeps what was open in it.
+    assert.equal(await last.getAttribute('aria-expanded'), 'true');
+    await statusTab.click();
+    assert.equal(await showing(), 'status');
+    await page.locator('[data-tasktab="checkin"]').click();
+    await shows('checkin');
 
     // Its body is markdown, rendered and sanitised: list, code, a link; no script runs, no handler, no javascript: link.
     await card.locator('[data-todo-open="redirect"]').click();
-    await overlay.waitFor();
-    const md = overlay.locator('.todo-ov-item[data-todo-id="redirect"] .todo-md');
+    await shows('status');
+    const md = pane.locator('.todo-ov-item[data-todo-id="redirect"] .todo-md');
     await md.waitFor();
     assert.equal(await md.locator('ol li').count(), 2);
     assert.match(await md.locator('pre').innerText(), /staging\.tavya\.io\/oauth\/google\/callback/);
     assert.equal(await md.locator('a[href^="https://console.cloud.google.com"]').count(), 1);
     // A hostile body: drawn as text, nothing runs.
-    await overlay.locator('[data-todo-toggle="hostile"]').click();
-    const hostile = overlay.locator('.todo-ov-item[data-todo-id="hostile"] .todo-md');
+    await pane.locator('[data-todo-toggle="hostile"]').click();
+    const hostile = pane.locator('.todo-ov-item[data-todo-id="hostile"] .todo-md');
     await hostile.locator('strong', { hasText: 'bold' }).waitFor();
-    assert.equal(await overlay.locator('script').count(), 0);
-    assert.equal(await overlay.locator('[onerror]').count(), 0);
-    assert.equal(await overlay.locator('a[href^="javascript:"]').count(), 0);
+    assert.equal(await pane.locator('script').count(), 0);
+    assert.equal(await pane.locator('[onerror]').count(), 0);
+    assert.equal(await pane.locator('a[href^="javascript:"]').count(), 0);
     await page.waitForTimeout(150);
     assert.equal(await page.evaluate(() => window.__xss), undefined, 'nothing in a body runs');
-    await overlay.locator('[data-todo-toggle="hostile"]').click();
+    await pane.locator('[data-todo-toggle="hostile"]').click();
     // Not one's own: no Edit/Delete; it says who added it.
-    assert.equal(await overlay.locator('[data-todo-edit="redirect"]').count(), 0);
-    assert.match(await overlay.locator('.todo-ov-item[data-todo-id="redirect"] .todo-meta').innerText(), /Added by Agent/);
+    assert.equal(await pane.locator('[data-todo-edit="redirect"]').count(), 0);
+    assert.match(await pane.locator('.todo-ov-item[data-todo-id="redirect"] .todo-meta').innerText(), /Added by Agent/);
 
     // An answer: its table, and Mark as seen.
-    await overlay.locator('[data-todo-toggle="why"]').click();
-    const why = overlay.locator('.todo-ov-item[data-todo-id="why"]');
+    await pane.locator('[data-todo-toggle="why"]').click();
+    const why = pane.locator('.todo-ov-item[data-todo-id="why"]');
     await why.locator('.todo-md table').waitFor();
-    if (shotDir) await shot('overlay-desktop.png', page);
+    if (shotDir) await shot('tab-desktop.png', page);
     requests.length = 0;
     await why.locator('.todo-detail [data-status-seen="why"]').click();
     await page.waitForFunction(() => !document.querySelector('.todo-ov-item[data-todo-id="why"]'));
     assert.deepEqual(requests[0], { method: 'POST', path: '/api/tasks/t1/status/seen', body: { ids: ['why'], seen: true } });
     // Seen: folded under "1 seen", crossed out when opened.
-    await overlay.locator('[data-status-fold="seen:answers"]').click();
-    await overlay.locator('.todo-ov-item.done[data-todo-id="why"]').waitFor();
-    if (shotDir) await shot('overlay-seen-fold.png', overlay.locator('.todo-dialog'));
+    await pane.locator('[data-status-fold="seen:answers"]').click();
+    await pane.locator('.todo-ov-item.done[data-todo-id="why"]').waitFor();
+    if (shotDir) await shot('tab-seen-fold.png', pane);
     // Mark all of Info as seen.
     requests.length = 0;
-    await overlay.locator('[data-status-seen-all="info"]').click();
+    await pane.locator('[data-status-seen-all="info"]').click();
     await page.waitForFunction(() => !document.querySelector('[data-status-seen-all="info"]'));
     assert.deepEqual(requests[0].body, { ids: ['plan', 'cost'], seen: true });
     // Put away (for me): to the Archive.
-    await overlay.locator('[data-status-fold="seen:info"]').click();
+    await pane.locator('[data-status-fold="seen:info"]').click();
     requests.length = 0;
-    await overlay.locator('[data-todo-dismiss="cost"]').click();
+    await pane.locator('[data-todo-dismiss="cost"]').click();
     await page.waitForFunction(() => /Archive 1/.test(document.querySelector('[data-status-fold="archive"]')?.textContent || ''));
     assert.deepEqual(requests[0], { method: 'POST', path: '/api/tasks/t1/status/cost/dismiss', body: {} });
 
     // A form the agent asked is answered in place, exactly as in the conversation.
-    await overlay.locator('[data-todo-toggle="form:m2:0"]').click();
-    const form = overlay.locator('.todo-ov-item[data-todo-id="form:m2:0"] form.ask-form.live');
+    await pane.locator('[data-todo-toggle="form:m2:0"]').click();
+    const form = pane.locator('.todo-ov-item[data-todo-id="form:m2:0"] form.ask-form.live');
     await form.waitFor();
     await form.getByRole('button', { name: 'eu-west' }).click();
     await page.waitForFunction(() => document.querySelector('.toast')?.textContent?.includes('Sent'));
@@ -239,24 +280,24 @@ function fixture() {
     assert.equal(reply.body.text, 'eu-west');
 
     // A request someone else decides: Waiting on, no ✕, no action.
-    await overlay.locator('[data-todo-toggle="permission:preq1"]').click();
-    const preq = overlay.locator('.todo-ov-item[data-todo-id="permission:preq1"]');
+    await pane.locator('[data-todo-toggle="permission:preq1"]').click();
+    const preq = pane.locator('.todo-ov-item[data-todo-id="permission:preq1"]');
     assert.match(await preq.locator('.todo-detail').innerText(), /Waiting on Grace Admin/);
     assert.equal(await preq.locator('[data-todo-dismiss]').count(), 0);
     assert.equal(await preq.locator('[data-todo-go]').count(), 0);
 
     // Not now on a question: the route the server named, then it folds as "Not now".
-    const notNow = overlay.locator('[data-todo-dismiss="question:wait"]');
+    const notNow = pane.locator('[data-todo-dismiss="question:wait"]');
     assert.match(await notNow.getAttribute('title'), /^Not now: /);
     requests.length = 0;
     await notNow.click();
     await page.waitForFunction(() => !document.querySelector('#todo-ov-list .todo-ov-item[data-todo-id="question:wait"]'));
     assert.deepEqual(requests[0], { method: 'POST', path: '/api/tasks/t1/status/question%3Await/dismiss', body: {} });
-    await page.waitForFunction(() => document.querySelector('#task-status [data-status-fold="seen:you"]')?.textContent === '1 done');
+    await page.waitForFunction(() => /1 done/.test(document.querySelector('#status-tab [data-status-fold="seen:you"]')?.textContent || ''));
 
     // A blocked item says on what, and links it.
-    await overlay.locator('[data-todo-toggle="deploy"]').click();
-    const deploy = overlay.locator('.todo-ov-item[data-todo-id="deploy"]');
+    await pane.locator('[data-todo-toggle="deploy"]').click();
+    const deploy = pane.locator('.todo-ov-item[data-todo-id="deploy"]');
     assert.equal(await deploy.locator('.status-detail-note').innerText(), 'Needs the redirect URI');
     assert.equal(await deploy.locator('.status-waits-item').innerText(), 'Add the redirect URI in Google Cloud');
     // The task doing it, linked: its end closes the item (wiki features/task-status § Work that ends by itself).
@@ -265,15 +306,15 @@ function fixture() {
     assert.match(await by.locator('xpath=..').getAttribute('title'), /when it ends, this item is closed/);
 
     // A work item's status: Done at once; Dropped asks why first.
-    await overlay.locator('[data-todo-toggle="a2"]').click();
+    await pane.locator('[data-todo-toggle="a2"]').click();
     requests.length = 0;
-    await overlay.locator('[data-status-set="a2"]').selectOption('done');
+    await pane.locator('[data-status-set="a2"]').selectOption('done');
     await page.waitForFunction(() => !document.querySelector('#todo-ov-list > .todo-ov-item[data-todo-id="a2"]:not(.done)') || document.querySelector('.todo-ov-item[data-todo-id="a2"] .status-glyph')?.title === 'Done');
     assert.deepEqual(requests[0], { method: 'PATCH', path: '/api/tasks/t1/status/a2', body: { status: 'done' } });
-    await overlay.locator('[data-todo-toggle="a3"]').click();
+    await pane.locator('[data-todo-toggle="a3"]').click();
     requests.length = 0;
-    await overlay.locator('[data-status-set="a3"]').selectOption('dropped');
-    const why3 = overlay.locator('[data-status-note="a3"]');
+    await pane.locator('[data-status-set="a3"]').selectOption('dropped');
+    const why3 = pane.locator('[data-status-note="a3"]');
     await why3.waitFor();
     assert.equal(requests.length, 0, 'nothing is sent before the reason');
     await why3.fill('Forms already answer in place');
@@ -281,24 +322,26 @@ function fixture() {
     await page.waitForFunction(() => document.querySelector('.todo-ov-item[data-todo-id="a3"] .status-glyph')?.title === 'Dropped');
     assert.deepEqual(requests[0], { method: 'PATCH', path: '/api/tasks/t1/status/a3', body: { status: 'dropped', note: 'Forms already answer in place' } });
 
-    // Keyboard: ↑/↓ move, Enter opens, Space ticks a step; Alt+↑/↓ moves an item; Esc closes.
-    await overlay.locator('.todo-ov-item[data-todo-id="a4"]').focus();
+    // Keyboard on a row: ↑/↓ move, Enter opens, Space ticks a step; Alt+↑/↓ moves an item.
+    await pane.locator('.todo-ov-item[data-todo-id="a4"]').focus();
     await page.keyboard.press('ArrowDown');
     assert.equal(await page.evaluate(() => document.activeElement?.dataset?.todoId), 'a5');
     await page.keyboard.press('ArrowUp');
     assert.equal(await page.evaluate(() => document.activeElement?.dataset?.todoId), 'a4');
     await page.keyboard.press('Enter');
     await page.waitForFunction(() => document.querySelector('.todo-ov-item[data-todo-id="a4"]')?.getAttribute('aria-expanded') === 'true');
-    await overlay.locator('.todo-ov-item[data-todo-id="redirect"]').focus();
+    await pane.locator('.todo-ov-item[data-todo-id="redirect"]').focus();
     requests.length = 0;
     await page.keyboard.press(' ');
-    await page.waitForFunction(() => document.querySelector('#task-status [data-status-fold="seen:you"]')?.textContent === '2 done');
+    await page.waitForFunction(() => /2 done/.test(document.querySelector('#status-tab [data-status-fold="seen:you"]')?.textContent || ''));
     assert.deepEqual(requests[0], { method: 'PATCH', path: '/api/tasks/t1/status/redirect', body: { done: true } });
 
     // Drag to reorder: a6 by its grip onto a4 (before it); the order is saved and the card follows.
     requests.length = 0;
-    const grip = overlay.locator('.todo-ov-item[data-todo-id="a6"] .todo-grip');
-    const onto = overlay.locator('.todo-ov-item[data-todo-id="a4"] .todo-ov-row');
+    const grip = pane.locator('.todo-ov-item[data-todo-id="a6"] .todo-grip');
+    const onto = pane.locator('.todo-ov-item[data-todo-id="a4"] .todo-ov-row');
+    // Both rows on screen (the tab scrolls with the page, under its toolbar).
+    await onto.evaluate((el) => el.scrollIntoView({ block: 'center' }));
     await grip.hover();
     await grip.dragTo(onto, { targetPosition: { x: 40, y: 3 } });
     const put = await (async () => { for (let i = 0; i < 100; i++) { const found = requests.find((r) => r.method === 'PUT'); if (found) return found; await page.waitForTimeout(20); } })();
@@ -306,15 +349,15 @@ function fixture() {
     assert.ok(put.body.order.indexOf('a6') === put.body.order.indexOf('a4') - 1, 'a6 just before a4');
     assert.ok(!put.body.order.some((id) => id.includes(':')), 'derived items keep their place');
     // …and with the keyboard: Alt+↓ moves the focused item one down.
-    await overlay.locator('.todo-ov-item[data-todo-id="a6"]').focus();
+    await pane.locator('.todo-ov-item[data-todo-id="a6"]').focus();
     requests.length = 0;
     await page.keyboard.press('Alt+ArrowDown');
     const moved = await (async () => { for (let i = 0; i < 100; i++) { const found = requests.find((r) => r.method === 'PUT'); if (found) return found; await page.waitForTimeout(20); } })();
     assert.ok(moved.body.order.indexOf('a4') < moved.body.order.indexOf('a6'), 'Alt+↓ moved it after a4');
 
     // Add with a body (Write/Preview) to a section of one's choosing, then edit one's own title.
-    await overlay.locator('#todo-ov-add').click();
-    const add = overlay.locator('[data-todo-editor="add"]');
+    await pane.locator('#todo-ov-add').click();
+    const add = pane.locator('[data-todo-editor="add"]');
     await add.locator('[data-todo-field="title"]').fill('Check the staging site');
     await add.locator('[data-todo-field="body"]').fill('Open **staging** and sign in.');
     await add.locator('[data-todo-preview="1"]').click();
@@ -324,38 +367,41 @@ function fixture() {
     assert.equal(await add.locator('[data-todo-add-section]').innerText(), 'Needs you');
     requests.length = 0;
     await add.locator('[data-todo-save]').click();
-    await page.waitForFunction(() => /Check the staging site/.test(document.querySelector('#task-status .status-sec[data-section="you"]')?.textContent || ''));
+    await page.waitForFunction(() => /Check the staging site/.test([...document.querySelectorAll('#status-tab .todo-ov-item[data-section="you"]')].map((el) => el.textContent).join(' ')));
     assert.deepEqual(requests.find((r) => r.method === 'POST').body, { title: 'Check the staging site', section: 'you', body: 'Open **staging** and sign in.' });
     const mine = todos.items.find((entry) => entry.title === 'Check the staging site').id;
-    await overlay.locator(`[data-todo-toggle="${mine}"]`).click();
-    await overlay.locator(`[data-todo-edit="${mine}"]`).click();
-    const edit = overlay.locator('[data-todo-editor="edit"]');
+    await pane.locator(`[data-todo-toggle="${mine}"]`).click();
+    await pane.locator(`[data-todo-edit="${mine}"]`).click();
+    const edit = pane.locator('[data-todo-editor="edit"]');
     await edit.locator('[data-todo-field="title"]').fill('Check the staging site works');
-    // Esc while editing cancels the edit, not the overlay.
+    // Esc while editing cancels the edit, and only that: the task stays open on its Status tab.
     await edit.locator('[data-todo-field="body"]').press('Escape');
     await edit.waitFor({ state: 'detached' });
-    assert.equal(await overlay.count(), 1);
-    await overlay.locator(`[data-todo-edit="${mine}"]`).click();
+    assert.equal(await pane.count(), 1);
+    assert.equal(await showing(), 'status');
+    await pane.locator(`[data-todo-edit="${mine}"]`).click();
     await edit.locator('[data-todo-field="title"]').fill('Check the staging site works');
     requests.length = 0;
     await edit.locator('[data-todo-field="title"]').press('Enter');
-    await page.waitForFunction(() => /Check the staging site works/.test(document.querySelector('#task-status')?.textContent || ''));
+    await page.waitForFunction(() => /Check the staging site works/.test(document.querySelector('#status-tab')?.textContent || ''));
     assert.deepEqual(requests.find((r) => r.method === 'PATCH').body, { title: 'Check the staging site works' });
 
-    // From the message it came from: the overlay closes on that message.
-    await overlay.locator('[data-status-fold="seen:answers"]').waitFor();
-    const answer = overlay.locator('.todo-ov-item[data-todo-id="why"]');
-    if (!(await answer.count())) await overlay.locator('[data-status-fold="seen:answers"]').click();
-    if ((await answer.getAttribute('aria-expanded')) !== 'true') await overlay.locator('[data-todo-toggle="why"]').click();
+    // From the message it came from: Chat, on that message.
+    await pane.locator('[data-status-fold="seen:answers"]').waitFor();
+    const answer = pane.locator('.todo-ov-item[data-todo-id="why"]');
+    if (!(await answer.count())) await pane.locator('[data-status-fold="seen:answers"]').click();
+    if ((await answer.getAttribute('aria-expanded')) !== 'true') await pane.locator('[data-todo-toggle="why"]').click();
     await answer.locator('[data-status-from="m2"]').click();
-    await overlay.waitFor({ state: 'detached' });
+    await shows('checkin');
+    await pane.waitFor({ state: 'detached' });
     // …and the message's "In Status" opens it again.
     await page.locator('.msg-status-link[data-status-item="why"]').click();
-    await overlay.locator('.todo-ov-item[data-todo-id="why"][aria-expanded="true"]').waitFor();
-    await page.keyboard.press('Escape');
-    await overlay.waitFor({ state: 'detached' });
+    await shows('status');
+    await pane.locator('.todo-ov-item[data-todo-id="why"][aria-expanded="true"]').waitFor();
+    await page.locator('[data-tasktab="checkin"]').click();
+    await shows('checkin');
 
-    // The overlay's foot in Review: the caption and its actions, the PR, the resources to include or exclude.
+    // The tab's foot in Review: the caption and its actions, the PR, the resources to include or exclude.
     extra = { stage: 'review', status: 'waiting', waitingFor: { kind: 'human', audience: ['@creator'] },
       reviewInfo: { caption: 'Check the card in the screenshots.', actions: [{ kind: 'open', label: 'Screenshots', target: 'shots/card.png' }], changedFiles: ['web/app.js'], changedFileCount: 1 },
       actions: [{ name: 'confirm', kind: 'signal', label: 'Confirm PR', enabled: true }],
@@ -365,10 +411,16 @@ function fixture() {
     todos = { ...todos, reviewsForYou: ['t1'] };
     await page.evaluate(() => window.todoTest.refreshTask());
     await card.locator('#todo-confirm').waitFor();
+    // The card's full-size button is the way to the tab.
+    assert.equal(await card.locator('#todo-expand').getAttribute('title'), 'Open the Status tab');
     await card.locator('#todo-expand').click();
-    const foot = overlay.locator('#status-foot');
+    await shows('status');
+    const foot = pane.locator('#status-foot');
     await foot.locator('.status-foot-caption', { hasText: 'Check the card in the screenshots.' }).waitFor();
-    assert.equal(await foot.locator('#todo-confirm').innerText(), 'Confirm PR');
+    // One Confirm: the task's own, docked below the tab; the foot just says All done.
+    assert.equal(await foot.locator('.todo-alldone-text').innerText(), 'All done');
+    assert.equal(await page.locator('#tp-body #todo-confirm, #tp-rail #todo-confirm').count(), 0, 'no second Confirm on the Status tab');
+    assert.equal(await page.locator('.tp-foot [data-act="confirm"]').count(), 1);
     assert.equal(await foot.locator('.review-action', { hasText: 'Screenshots' }).count(), 1);
     const exclude = foot.locator('.resource-exclude');
     await exclude.waitFor();
@@ -377,9 +429,9 @@ function fixture() {
     await exclude.click();
     await page.waitForFunction(() => document.querySelector('#status-foot .resource-exclude')?.textContent === 'Include');
     assert.deepEqual(requests.find((r) => r.method === 'PUT'), { method: 'PUT', path: '/api/tasks/t1/resources/r1/selection', body: { excluded: true } });
-    if (shotDir) await shot('overlay-review-foot.png', overlay.locator('.todo-dialog'));
-    await page.keyboard.press('Escape');
-    await overlay.waitFor({ state: 'detached' });
+    if (shotDir) await shot('tab-review-foot.png', pane);
+    await page.locator('[data-tasktab="checkin"]').click();
+    await shows('checkin');
     extra = {};
 
     // The waiting card in the conversation has the same ✕ (Not now) while it asks.
@@ -397,46 +449,67 @@ function fixture() {
     assert.equal(await page.locator('.msg.agent [data-wait-dismiss="form:m2:0"]').count(), 1);
     assert.deepEqual(errors, []);
 
-    // A phone: the card is a bar at the foot of the conversation; it opens the overlay as a full-screen sheet.
-    const phone = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
-    phone.on('pageerror', (e) => errors.push(e.message));
-    todos = fixture();
-    await phone.route('**/*', async (route) => {
-      const url = new URL(route.request().url());
-      const p = url.pathname;
-      if (p.startsWith('/api/')) {
-        if (p === '/api/tasks/t1') return route.fulfill({ json: view() });
-        if (p.endsWith('/attempts')) return route.fulfill({ json: { intentId: 'i1', principalAttemptId: 't1', attempts: [record] } });
-        return route.fulfill({ json: p.endsWith('/sessions') || p.endsWith('/merge-eligibility') ? {} : [] });
-      }
-      const file = path.join(root, p === '/' ? 'index.html' : p);
-      if (!fs.existsSync(file) || fs.statSync(file).isDirectory()) return route.abort();
-      let body = fs.readFileSync(file, 'utf8');
-      if (p === '/app.js') body = body.replace(/^boot\(\)\.catch\(.*$/m,
-        'window.todoTest = { S, openTask, refreshTask, openTodoOverlay }; installLinkRouter(); bindKeys();');
-      return route.fulfill({ body, contentType: file.endsWith('.js') ? 'text/javascript' : file.endsWith('.css') ? 'text/css' : 'text/html' });
-    });
-    await boot(phone);
-    await phone.waitForFunction(() => window.todoTest.S.view?.todos);
-    const peek = phone.locator('#status-peek');
-    await peek.waitFor();
-    assert.match(await peek.innerText(), /3 need you/);
-    assert.match(await peek.innerText(), /4 new/);
-    await shot('phone-peek.png', phone);
-    await peek.click();
-    const sheet = phone.locator('#status-overlay .todo-dialog');
-    await sheet.waitFor();
-    await phone.keyboard.press('Escape');
-    await phone.evaluate(() => window.todoTest.openTodoOverlay(window.todoTest.S.view, 'redirect'));
-    await sheet.waitFor();
-    const box = await sheet.boundingBox();
-    assert.deepEqual([Math.round(box.x), Math.round(box.y), Math.round(box.width), Math.round(box.height)], [0, 0, 390, 844], 'a full-screen sheet');
-    assert.equal(await phone.locator('#status-overlay').evaluate((el) => el.classList.contains('sheet')), true);
-    await phone.locator('.todo-ov-item[data-todo-id="redirect"] .todo-md').waitFor();
-    await shot('overlay-mobile.png', phone);
-    await phone.close();
+    // A phone (360 px) and the desktop app's narrowest window (380 px): the card is a bar at
+    // the foot of the conversation; it opens the Status tab, in the same switcher as Chat and Parameters.
+    for (const [name, size, mobile] of [['phone', { width: 360, height: 780 }, true], ['desktop-app', { width: 380, height: 700 }, false]]) {
+      const phone = await browser.newPage({ viewport: size, isMobile: mobile, hasTouch: mobile });
+      phone.on('pageerror', (e) => errors.push(e.message));
+      todos = fixture();
+      await phone.route('**/*', async (route) => {
+        const url = new URL(route.request().url());
+        const p = url.pathname;
+        if (p.startsWith('/api/')) {
+          if (p === '/api/tasks/t1') return route.fulfill({ json: view() });
+          if (p.endsWith('/attempts')) return route.fulfill({ json: { intentId: 'i1', principalAttemptId: 't1', attempts: [record] } });
+          return route.fulfill({ json: p.endsWith('/sessions') || p.endsWith('/merge-eligibility') ? {} : [] });
+        }
+        const file = path.join(root, p === '/' ? 'index.html' : p);
+        if (!fs.existsSync(file) || fs.statSync(file).isDirectory()) return route.abort();
+        let body = fs.readFileSync(file, 'utf8');
+        if (p === '/app.js') body = body.replace(/^boot\(\)\.catch\(.*$/m,
+          'window.todoTest = { S, openTask, refreshTask, openStatusTab }; installLinkRouter(); bindKeys();');
+        return route.fulfill({ body, contentType: file.endsWith('.js') ? 'text/javascript' : file.endsWith('.css') ? 'text/css' : 'text/html' });
+      });
+      await boot(phone);
+      await phone.waitForFunction(() => window.todoTest.S.view?.todos);
+      const peek = phone.locator('#status-peek');
+      await peek.waitFor();
+      assert.match(await peek.innerText(), /3 need you/);
+      assert.match(await peek.innerText(), /4 new/);
+      if (name === 'phone') await shot('phone-peek.png', phone);
+      if (mobile) await peek.tap(); else await peek.click();
+      await phone.waitForFunction(() => document.getElementById('tp-body')?.dataset.tab === 'status');
+      const tab = phone.locator('#status-tab');
+      await tab.waitFor();
+      assert.equal(await phone.locator('#status-overlay, .todo-scrim').count(), 0, 'no overlay');
+      // The same switcher: three tabs, all on screen, Status current with its count.
+      const switcher = phone.locator('.tp-views [data-tasktab]');
+      assert.deepEqual(await switcher.evaluateAll((els) => els.map((el) => el.dataset.tasktab)), ['checkin', 'status', 'parameters']);
+      for (const box of await switcher.evaluateAll((els) => els.map((el) => el.getBoundingClientRect().toJSON())))
+        assert.ok(box.left >= 0 && box.right <= size.width && box.width >= 28, `${name}: every tab fits (${JSON.stringify(box)})`);
+      assert.equal(await phone.locator('.tp-views [data-tasktab="status"]').getAttribute('aria-current'), 'page');
+      assert.equal(await phone.locator('.tp-views [data-tasktab="status"] .tab-count').innerText(), '4');
+      // An item opened with its details: nothing spills sideways, Reply and Mark as seen fit.
+      await phone.evaluate(() => window.todoTest.openStatusTab(window.todoTest.S.view, 'why'));
+      const why = tab.locator('.todo-ov-item[data-todo-id="why"]');
+      await why.locator('.todo-md table').waitFor();
+      const overflow = await phone.evaluate(() => ({ page: document.documentElement.scrollWidth, body: document.getElementById('tp-body').scrollWidth,
+        view: document.getElementById('tp-body').clientWidth }));
+      assert.ok(overflow.page <= size.width && overflow.body <= overflow.view + 1, `${name}: no sideways scroll (${JSON.stringify(overflow)})`);
+      for (const box of await why.locator('.todo-detail-foot .btn').evaluateAll((els) => els.map((el) => el.getBoundingClientRect().toJSON())))
+        assert.ok(box.left >= 0 && box.right <= size.width, `${name}: the item's buttons fit`);
+      await phone.locator('#tp-body').evaluate((el) => { el.scrollTop = 0; });
+      await phone.evaluate(() => window.todoTest.openStatusTab(window.todoTest.S.view, 'redirect'));
+      await tab.locator('.todo-ov-item[data-todo-id="redirect"] .todo-md').waitFor();
+      await phone.locator('#tp-body').evaluate((el) => { el.scrollTop = 0; });
+      await shot(`tab-${name}.png`, phone);
+      // Back to Chat through the switcher.
+      await phone.locator('.tp-views [data-tasktab="checkin"]').click();
+      await phone.waitForFunction(() => document.getElementById('tp-body')?.dataset.tab === 'checkin');
+      await phone.close();
+    }
 
     assert.deepEqual(errors, []);
-    console.log('task Status overlay browser test: ok');
+    console.log('task Status tab browser test: ok');
   } finally { await browser.close(); }
 })().catch((error) => { console.error(error); process.exit(1); });
