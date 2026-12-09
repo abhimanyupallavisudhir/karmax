@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, afterEach } from 'vitest';
 import { ApplicationFailure } from '@temporalio/common';
 import { Worker, bundleWorkflowCode } from '@temporalio/worker';
 import { fileURLToPath } from 'node:url';
@@ -54,15 +54,29 @@ describe('concurrent agents: the workflow (real Temporal, mock agents, stand-in 
     });
   }, 60_000);
   afterAll(() => h?.stop());
-
-  const start = (taskId: string, args: Record<string, unknown>) => h.client.workflow.start('softwareDev@1.30.0', {
-    taskQueue: TASK_QUEUE, workflowId: taskId, args: [{ ...args, concurrentAgents: true }],
+  let current: any;
+  afterEach(async (ctx: any) => {
+    if (process.env.CA_DEBUG && ctx.task.result?.state === 'fail' && current) {
+      const dv = await view(current);
+      console.log('DEBUGVIEW', JSON.stringify({ stage: dv.stage, status: dv.status, waitingFor: dv.waitingFor, agentTurn: dv.agentTurn,
+        participants: dv.participants, msgs: dv.messages.map((m: any) => [m.id, m.role, m.author, m.to, String(m.text).slice(0, 160)]) }, null, 1));
+    }
   });
+
+  const start = async (taskId: string, args: Record<string, unknown>) => (current = await h.client.workflow.start('softwareDev@1.30.0', {
+    taskQueue: TASK_QUEUE, workflowId: taskId, args: [{ ...args, concurrentAgents: true }],
+  }));
   const authored = (v: any) => v.messages.map((m: any) => (m.role === 'agent' ? (m.author ?? 'do') : m.role));
   const agent1 = (v: any) => v.participants?.find((p: any) => p.key === 'agent-1');
   const callAgent1 = async (handle: any, text: string, id = newId('m')) => {
     await handle.executeUpdate('updateParams', { args: [{ 'agent:agent-1': { provider: 'mock' } }] });
-    await handle.signal('followUp', { id, role: 'user', author: 'user:ann', authorLabel: 'Ann', ts: Date.now(), text, to: ['agent:agent-1'] });
+    await say(handle, { id, role: 'user', author: 'user:ann', authorLabel: 'Ann', ts: Date.now(), text, to: ['agent:agent-1'] });
+  };
+  /** Say `message` in the task as the API does: journaled, then signalled.
+   * A working turn asks for new messages only once one is journaled. */
+  const say = async (handle: any, message: Record<string, unknown>) => {
+    await h.store.appendEvent({ taskId: handle.workflowId, type: 'conversation.message', ts: Date.now(), payload: { message } });
+    await handle.signal('followUp', message);
   };
   const finish = async (handle: any) => {
     await handle.signal('cancel');
@@ -81,11 +95,11 @@ describe('concurrent agents: the workflow (real Temporal, mock agents, stand-in 
       return [v.agentTurn?.state, agent1(v)?.state, agent1(v)?.turn?.state];
     }, { timeout: 15_000 }).toEqual(['running', 'running', 'running']);
     // It answered before the main agent's turn ended, and to Ann.
-    await expect.poll(async () => authored(await view(handle)), { timeout: 15_000 }).toContain('agent-1');
+    // (A reply joins the conversation a moment before it is addressed.)
+    await expect.poll(async () => (await view(handle)).messages.find((m: any) => m.author === 'agent-1')?.to,
+      { timeout: 15_000 }).toEqual(['user:ann']);
     let v = await view(handle);
     expect(v.agentTurn?.state).toBe('running');
-    const reply = v.messages.find((m: any) => m.author === 'agent-1');
-    expect(reply.to).toEqual(['user:ann']);
     // Its checkout started from HEAD: the main agent was working when it was called.
     expect(callsOf(taskId).find((c) => c.name === 'prepare')?.from).toBe('head');
     await expect.poll(async () => (await view(handle)).stage, { timeout: 30_000 }).toBe('review');
@@ -100,15 +114,15 @@ describe('concurrent agents: the workflow (real Temporal, mock agents, stand-in 
     const repo = await h.makeRepo('live');
     const taskId = newId('task');
     // Long enough that Agent 1 starts and speaks while it is still working, also on a loaded machine.
-    const handle = await start(taskId, input({ taskId, repo, title: 'Live', prompt: 'Work.\n@sleep 12000\n@write a.txt :: x' }));
+    const handle = await start(taskId, input({ taskId, repo, title: 'Live', prompt: 'Work.\n@sleep 16000\n@write a.txt :: x' }));
     await expect.poll(async () => (await view(handle)).agentTurn?.state, { timeout: 20_000 }).toBe('running');
-    await callAgent1(handle, 'Long look.\n@sleep 3000');
+    await callAgent1(handle, 'Long look.\n@sleep 8000');
     await expect.poll(async () => agent1(await view(handle))?.state, { timeout: 15_000 }).toBe('running');
     // Agent 1 tells the main agent something mid-turn (as notify posts it) ...
-    await handle.signal('followUp', { id: 'a1-note', role: 'agent', author: 'agent-1', ts: Date.now(),
+    await say(handle, { id: 'a1-note', role: 'agent', author: 'agent-1', ts: Date.now(),
       text: 'parse() now takes a stream.\n@say main heard the stream note', to: ['agent:do'] });
     // ... and Ann sends Agent 1 more, which it hears in the same turn.
-    await handle.signal('followUp', { id: 'ann-more', role: 'user', author: 'user:ann', authorLabel: 'Ann', ts: Date.now(),
+    await say(handle, { id: 'ann-more', role: 'user', author: 'user:ann', authorLabel: 'Ann', ts: Date.now(),
       text: 'Also check b.\n@say agent 1 heard Ann live', to: ['agent:agent-1'] });
     await expect.poll(async () => (await view(handle)).messages.some((m: any) => m.author === 'agent-1' && m.id !== 'a1-note'),
       { timeout: 20_000 }).toBe(true);
@@ -132,7 +146,7 @@ describe('concurrent agents: the workflow (real Temporal, mock agents, stand-in 
     const handle = await start(taskId, input({ taskId, repo, title: 'Cap', prompt: 'Work.\n@sleep 3000' }));
     await expect.poll(async () => (await view(handle)).agentTurn?.state, { timeout: 20_000 }).toBe('running');
     await handle.executeUpdate('updateParams', { args: [{ 'agent:agent-1': { provider: 'mock' } }] });
-    for (let i = 1; i <= 21; i++) await handle.signal('followUp', { id: `ping-${i}`, role: 'agent', author: 'agent-1', ts: Date.now(),
+    for (let i = 1; i <= 21; i++) await say(handle, { id: `ping-${i}`, role: 'agent', author: 'agent-1', ts: Date.now(),
       text: `ping ${i}`, to: ['agent:do'] });
     await expect.poll(async () => (await view(handle)).messages.some((m: any) => m.id === 'ping-21'), { timeout: 10_000 }).toBe(true);
     let v = await view(handle);
@@ -141,8 +155,8 @@ describe('concurrent agents: the workflow (real Temporal, mock agents, stand-in 
     const told = v.messages.find((m: any) => m.role === 'system' && m.to?.includes('agent:agent-1'));
     expect(told.text).toContain('Not delivered to Agent: you exchanged 20 messages since a person spoke');
     // A person speaking resets it.
-    await handle.signal('followUp', { id: 'ann', role: 'user', author: 'user:ann', ts: Date.now(), text: 'Go on.', to: ['agent:do'] });
-    await handle.signal('followUp', { id: 'ping-22', role: 'agent', author: 'agent-1', ts: Date.now(), text: 'ping 22', to: ['agent:do'] });
+    await say(handle, { id: 'ann', role: 'user', author: 'user:ann', ts: Date.now(), text: 'Go on.', to: ['agent:do'] });
+    await say(handle, { id: 'ping-22', role: 'agent', author: 'agent-1', ts: Date.now(), text: 'ping 22', to: ['agent:do'] });
     await expect.poll(async () => (await view(handle)).messages.find((m: any) => m.id === 'ping-22')?.to, { timeout: 10_000 }).toEqual(['agent:do']);
     v = await view(handle);
     expect(v.messages.filter((m: any) => m.role === 'system' && m.to?.includes('agent:agent-1'))).toHaveLength(1);
@@ -222,7 +236,8 @@ describe('concurrent agents: the workflow (real Temporal, mock agents, stand-in 
   it('stopping one agent ends only its turn; the main agent works on', async () => {
     const repo = await h.makeRepo('stop-one');
     const taskId = newId('task');
-    const handle = await start(taskId, input({ taskId, repo, title: 'StopOne', prompt: 'Work.\n@sleep 4000\n@write a.txt :: x' }));
+    // Long enough that the main agent is still working after Agent 1 is stopped, also on a loaded machine.
+    const handle = await start(taskId, input({ taskId, repo, title: 'StopOne', prompt: 'Work.\n@sleep 15000\n@write a.txt :: x' }));
     await expect.poll(async () => (await view(handle)).agentTurn?.state, { timeout: 20_000 }).toBe('running');
     await callAgent1(handle, 'Long job.\n@sleep 60000');
     await expect.poll(async () => agent1(await view(handle))?.state, { timeout: 15_000 }).toBe('running');
@@ -278,7 +293,7 @@ describe('concurrent agents: the workflow (real Temporal, mock agents, stand-in 
     const handle = await start(taskId, input({ taskId, repo, title: 'Replay', prompt: 'Work.\n@sleep 4000\n@write a.txt :: x' }));
     await expect.poll(async () => (await view(handle)).agentTurn?.state, { timeout: 20_000 }).toBe('running');
     await callAgent1(handle, 'Help.\n@sleep 500');
-    await handle.signal('followUp', { id: 'a1-ping', role: 'agent', author: 'agent-1', ts: Date.now(), text: 'ping', to: ['agent:do'] });
+    await say(handle, { id: 'a1-ping', role: 'agent', author: 'agent-1', ts: Date.now(), text: 'ping', to: ['agent:do'] });
     await expect.poll(async () => (await view(handle)).messages.some((m: any) => m.text === "Agent 1's work landed · 1 file"), { timeout: 40_000 }).toBe(true);
     await expect.poll(async () => (await view(handle)).stage, { timeout: 40_000 }).toBe('review');
     await handle.signal('confirm');
