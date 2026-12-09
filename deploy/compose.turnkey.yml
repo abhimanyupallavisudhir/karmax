@@ -197,6 +197,11 @@ services:
       KARMAX_AUTH_SECRET_FILE: /run/secrets/auth_secret
       KARMAX_VAULT_KEY_FILE: /run/secrets/vault_key
       KARMAX_WORLD_REF_KEY_FILE: /run/secrets/world_ref_key
+      # The AWS access key (ID:SECRET) that opens secrets sealed by KMS
+      # (deploy/karmax seal-secrets; wiki features/vault-encryption § KMS),
+      # from .turnkey.env: a new secret file could not be mounted by an update
+      # run from the release before. Empty: nothing is sealed.
+      KARMAX_KMS_CREDENTIALS: ${KARMAX_KMS_CREDENTIALS:-}
       KARMAX_DATABASE_URL_FILE: /run/karmax-database/database_url
       KARMAX_TEMPORAL_ADDRESS: temporal:7233
       KARMAX_TEMPORAL_NAMESPACE: karmax

@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { paths } from '../config/paths.js';
-import { hydrateEnvFile, hydrateSecretFiles } from '../config/deployment.js';
+import { hydrateEnvFile, loadSecretFiles } from '../config/deployment.js';
 import { openReferenceDatabase } from '../ops/object-store-migrate.js';
 import { holdKey, previewDataRetention } from '../store/data-retention.js';
 import { approvalList, retentionListMarkdown } from '../store/data-retention-report.js';
@@ -19,7 +19,7 @@ import { EARLIER_HOLDS_KEY, STORAGE_POLICY } from '../world/managed-storage.js';
 // features/managed-storage.
 const option = (name: string) => { const at = process.argv.indexOf(name); return at < 0 ? undefined : process.argv[at + 1]; };
 hydrateEnvFile(process.env, (filename) => fs.readFileSync(filename, 'utf8'));
-hydrateSecretFiles(process.env, (filename) => fs.readFileSync(filename, 'utf8'), ['KARMAX_DATABASE_URL']);
+await loadSecretFiles(process.env, (filename) => fs.readFileSync(filename, 'utf8'), ['KARMAX_DATABASE_URL']);
 const db = openReferenceDatabase(process.env.KARMAX_DATABASE_URL?.trim() || path.join(paths().state, 'karmax.db'));
 try {
   const now = Date.now();

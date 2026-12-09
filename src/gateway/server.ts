@@ -129,7 +129,7 @@ import { ARTIFICIAL_ANALYSIS_KEY_ENV, ArtificialAnalysis, toBenchmarks, type Mod
 import type { IdentityService } from '../auth/identity.js';
 import type { RepositoryFiles } from '../store/project-environment.js';
 import { AuthorizationGrantError, ORGANIZATION_GRANT_CEILING, type AuthorizationService } from '../platform/authorization.js';
-import { ORGANIZATION_OWNER_CAPABILITY, PROJECT_OWNER_CAPABILITY, type OwnerPower } from '../platform/owner-authority.js';
+import { ORGANIZATION_OWNER_CAPABILITY, PROJECT_OWNER_CAPABILITY, operatorOutside, type OwnerPower } from '../platform/owner-authority.js';
 import { ownerOnlyText, personalAvatar, personalDecider, setPersonalAvatar } from '../platform/personal-owner.js';
 import { offeredOwners, personalRequestTitle } from '../platform/task-asks.js';
 import { DEFAULT_SHARING, normalizeSharing, sharingShows, widensSharing, type OwnerView } from '../domain/personal-items.js';
@@ -9607,9 +9607,13 @@ export class Gateway {
         // Authority over an item is its owner's (owner-authority.ts): the
         // organization's vault capability, or for a project's own item writing
         // that project's settings.
+        // The installation's operator outside this organization reads none of
+        // its credentials, a project's own included (OB-1, owner-authority.ts).
+        const outsider = async () => operatorOutside(store, authRecord?.principal, organizationId);
         const ownerPower = async (owner: string | undefined, power: OwnerPower) =>
           (await this.authz.check(token, ORGANIZATION_OWNER_CAPABILITY[power], { organizationId })).ok
-          || (!!owner && (await this.authz.check(token, PROJECT_OWNER_CAPABILITY, { projectId: owner, organizationId })).ok);
+          || (!!owner && (await this.authz.check(token, PROJECT_OWNER_CAPABILITY, { projectId: owner, organizationId })).ok
+            && !(power === 'reveal' && await outsider()));
         const ownerRefusal = async (owner: string | undefined, power: OwnerPower, doing: string) => {
           if (await ownerPower(owner, power)) return undefined;
           const refused = (await this.refusal(token, ORGANIZATION_OWNER_CAPABILITY[power], { organizationId }))
@@ -9845,14 +9849,30 @@ export class Gateway {
           if (!item) return this.json(res, 404, { error: `no vault item ${viReveal[1]}` });
           // A person's item is revealed to its owner on their own page, to a task only through its owner's decision.
           if (item.ownerUserId) return this.json(res, 403, { error: await ownerOnlyText(store, item.ownerUserId, item.label, 'revealing') });
-          const refused = (await ownerRefusal(item.ownerProjectId, 'reveal', `reveal "${item.label}"`));
-          if (refused) return this.json(res, 403, { error: refused });
           const b = await this.body(req);
+          const refused = (await ownerRefusal(item.ownerProjectId, 'reveal', `reveal "${item.label}"`));
+          // Break-glass (OB-1): the operator outside this organization may read
+          // one item with a stated reason, recorded in the organization's own
+          // audit log before anything is revealed.
+          let breakGlass: string | undefined;
+          if (refused) {
+            if (!(await outsider())) return this.json(res, 403, { error: refused });
+            if (b.breakGlass == null)
+              return this.json(res, 403, { error: `${refused} You run this installation but are not a member of this organization. `
+                + 'To read it once (break-glass), send {"breakGlass": {"reason": "…"}}: the read and its reason are recorded in the organization’s audit log.' });
+            breakGlass = String(b.breakGlass?.reason ?? '').trim();
+            if (breakGlass.length < 10)
+              return this.json(res, 400, { error: 'A break-glass reveal needs a reason of at least 10 characters (why you must read this secret).' });
+          }
           const field = String(b.field ?? defaultField(item.type)) as any;
           if (!ITEM_FIELDS[item.type].includes(field))
             return this.json(res, 400, { error: `item type ${item.type} has no field ${field}` });
           if (!item.fields.includes(field))
             return this.json(res, 400, { error: `item "${item.label}" has no stored ${field}` });
+          if (breakGlass)
+            (await this.deps.authorization!.audit(authRecord!.principal, 'vault.break-glass', `organization:${organizationId}`,
+              { itemId: item.id, label: item.label, field, reason: breakGlass, actor: principal,
+                ...(item.ownerProjectId ? { projectId: item.ownerProjectId } : {}) }));
           const value = (await vault.resolveField(item, field, { principal, mode: 'reveal', ...(callerTaskId ? { taskId: callerTaskId } : {}) }));
           res.setHeader('cache-control', 'private, no-store');
           return this.json(res, 200, { itemId: item.id, field, value });

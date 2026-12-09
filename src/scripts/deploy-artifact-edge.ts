@@ -1,5 +1,5 @@
 import fs from 'node:fs';
-import { hydrateEnvFile, hydrateSecretFiles } from '../config/deployment.js';
+import { hydrateEnvFile, loadSecretFiles } from '../config/deployment.js';
 import { cloudflareAccount } from '../ops/repository-edge-deploy.js';
 import { deployArtifactEdge, r2Jurisdiction } from '../ops/artifact-edge-deploy.js';
 import { artifactEdgeKey } from '../gateway/artifact-urls.js';
@@ -9,7 +9,7 @@ import { artifactEdgeKey } from '../gateway/artifact-urls.js';
 // the edge's URL last (the app reads it as KARMAX_ARTIFACT_EDGE_URL).
 const read = (filename: string) => fs.readFileSync(filename, 'utf8');
 hydrateEnvFile(process.env, read);
-hydrateSecretFiles(process.env, read, ['KARMAX_AUTH_SECRET']);
+await loadSecretFiles(process.env, read, ['KARMAX_AUTH_SECRET']);
 try {
   const apiToken = process.env.CLOUDFLARE_API_TOKEN?.trim();
   if (!apiToken) throw new Error('CLOUDFLARE_API_TOKEN is not set');

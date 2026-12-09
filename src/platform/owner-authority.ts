@@ -53,3 +53,23 @@ export function credentialApproverCheck(authorization: {
     return ownerAuthority(await authorization.capabilities(`user:${userId}`, where, organizationId), 'reveal', ownerProjectId, where);
   };
 }
+
+/**
+ * OB-1 (wiki planned/operator-blind-secrets): the installation's operator — a
+ * person whose own grant is the global God level — reads no credential of an
+ * organization they are not a member of. The organization's vault capability
+ * is already withheld from them there (`capabilityPolicy`); this covers the
+ * other path, a project's own items, which `project:settings:write` reads and
+ * God still holds for support. Their one way in is an audited break-glass
+ * reveal (the gateway's `/api/vault/items/:id/reveal` with `breakGlass`).
+ * `principalId` is whose authority the caller carries: a person, or the person
+ * a task acts for.
+ */
+export async function operatorOutside(store: {
+  organizationMembership(organizationId: string, userId: string): Promise<unknown>;
+  listPrincipalGrants(principalId?: string): Promise<Array<{ scopeKey: string; profileId: string }>>;
+} | undefined, principalId: string | undefined, organizationId: string): Promise<boolean> {
+  if (!store || !principalId?.startsWith('user:')) return false;
+  if (await store.organizationMembership(organizationId, principalId.slice(5))) return false;
+  return (await store.listPrincipalGrants(principalId)).some((grant) => grant.scopeKey === 'global' && grant.profileId === 'god');
+}

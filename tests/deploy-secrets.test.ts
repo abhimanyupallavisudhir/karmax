@@ -413,6 +413,10 @@ describe('the vault key in the operator script', () => {
 fail="$(dirname "$0")/../fail-on"
 if [ -s "$fail" ] && printf '%s' "$*" | grep -q -- "$(cat "$fail")"; then rm -f "$fail"; exit 1; fi
 case "$*" in *" cp app:"*) for last; do :; done; mkdir -p "$last" && echo '{}' > "$last/manifest.json" ;; esac
+case "$*" in *"seal-secret -- seal"*)
+  key=''; prev=''; for a; do [ "$prev" = --key ] && key=$a; prev=$a; done
+  printf '{"karmax-sealed":1,"kms":"aws","region":"eu-central-1","keyId":"%s","context":{},"ciphertext":"%s"}\n' "$key" "$(cat | base64 | tr -d '\n')" ;;
+esac
 exit 0`,
     });
     homes.push(box.home);
@@ -465,6 +469,94 @@ exit 0`,
     expect([firstAdd, stop, secondAdd, start].every((i) => i >= 0)).toBe(true);
     expect(at(/exec -T app npm run --silent vault-key -- prune/, start)).toBeGreaterThan(start);
     expect(finished.stdout).toMatch(/copy .*vault_key\.retired-.* off-host/);
+  });
+
+  // OB-2 (wiki features/vault-encryption § KMS): the operator seals the
+  // durable secrets with AWS KMS; the app opens them at start.
+  const KEY = 'arn:aws:kms:eu-central-1:111122223333:key/11111111-2222-3333-4444-555555555555';
+  const sealedBy = (text: string) => JSON.parse(text) as { 'karmax-sealed': number; keyId: string; ciphertext: string };
+  const withKmsKey = (box: ReturnType<typeof instance>) =>
+    fs.appendFileSync(path.join(box.sandbox, '.turnkey.env'), 'KARMAX_KMS_CREDENTIALS=AKIAEXAMPLEKMSUNSEAL:secret\n');
+
+  it('seals the durable secrets with KMS once each, proving every copy opens before replacing it', () => {
+    const box = instance();
+    const before = Object.fromEntries(['auth_secret', 'vault_key', 'world_ref_key'].map((name) => [name, box.read(name)]));
+    const missing = box.run(['seal-secrets', KEY]);
+    expect(missing.status).not.toBe(0);
+    expect(missing.stderr).toMatch(/KARMAX_KMS_CREDENTIALS/);
+    expect(box.run(['seal-secrets', 'not-an-arn']).stderr).toMatch(/usage/);
+    withKmsKey(box);
+
+    const result = box.run(['seal-secrets', KEY]);
+    expect(result.status, result.stderr).toBe(0);
+    for (const [name, plain] of Object.entries(before)) {
+      const sealed = sealedBy(box.read(name));
+      expect(sealed).toMatchObject({ 'karmax-sealed': 1, keyId: KEY });
+      expect(Buffer.from(sealed.ciphertext, 'base64').toString()).toBe(plain);
+      expect(box.read(name)).not.toContain(plain);
+    }
+    expect(fs.readdirSync(box.secrets).filter((name) => /unsealed|sealed\.tmp/.test(name))).toEqual([]);
+    const calls = box.log().split('\n');
+    for (const name of ['KARMAX_VAULT_KEY', 'KARMAX_AUTH_SECRET', 'KARMAX_WORLD_REF_KEY']) {
+      const seal = calls.findIndex((line) => line.includes(`seal-secret -- seal --key ${KEY} ${name}`));
+      const same = calls.findIndex((line) => line.includes(`seal-secret -- same ${name}`));
+      expect(seal, name).toBeGreaterThanOrEqual(0);
+      expect(same, name).toBeGreaterThan(seal);
+    }
+    expect(calls.findIndex((line) => / up -d --force-recreate --no-build app/.test(line)))
+      .toBeGreaterThan(calls.findIndex((line) => line.includes('seal-secret -- same KARMAX_WORLD_REF_KEY')));
+    expect(result.stdout).toMatch(/off-host copy of vault_key/);
+
+    // Again: nothing left to seal, nothing asked of KMS.
+    const again = box.run(['seal-secrets', KEY]);
+    expect(again.status, again.stderr).toBe(0);
+    expect(again.stdout).toMatch(/Nothing to seal/);
+    expect(box.log().split('\n').filter((line) => line.includes('seal-secret -- seal'))).toHaveLength(3);
+    const doctor = box.run(['doctor']);
+    expect(doctor.stdout).toMatch(/Sealed by AWS KMS: vault_key auth_secret world_ref_key/);
+  });
+
+  it('keeps a secret whose sealed copy does not open, and the plain ones if the app does not start on them', () => {
+    const box = instance();
+    withKmsKey(box);
+    const vaultKey = box.read('vault_key');
+    box.failOn('seal-secret -- same KARMAX_VAULT_KEY');
+    const unproven = box.run(['seal-secrets', KEY]);
+    expect(unproven.status).not.toBe(0);
+    expect(unproven.stderr).toMatch(/could not seal vault_key/);
+    expect(box.read('vault_key')).toBe(vaultKey);
+
+    const box2 = instance();
+    withKmsKey(box2);
+    const plain = Object.fromEntries(['auth_secret', 'vault_key', 'world_ref_key'].map((name) => [name, box2.read(name)]));
+    box2.failOn('up -d --force-recreate --no-build app');
+    const unstarted = box2.run(['seal-secrets', KEY]);
+    expect(unstarted.status).not.toBe(0);
+    expect(unstarted.stderr).toMatch(/plain ones are back/);
+    for (const [name, value] of Object.entries(plain)) expect(box2.read(name)).toBe(value);
+    expect(fs.readdirSync(box2.secrets).filter((name) => name.includes('unsealed'))).toEqual([]);
+  });
+
+  it('seals the new vault key under the same KMS key when the current one is sealed', () => {
+    const box = instance();
+    withKmsKey(box);
+    expect(box.run(['seal-secrets', KEY]).status).toBe(0);
+    const sealedBefore = box.read('vault_key');
+    const result = box.run(['rotate-vault-key']);
+    expect(result.status, result.stderr).toBe(0);
+    const now = sealedBy(box.read('vault_key'));
+    expect(now.keyId).toBe(KEY);
+    expect(box.read('vault_key')).not.toBe(sealedBefore);
+    const retired = fs.readdirSync(box.secrets).find((name) => name.startsWith('vault_key.retired-'))!;
+    expect(box.read(retired)).toBe(sealedBefore);
+    // Sealed after both wraps under the plain new key, before the switch.
+    const calls = box.log().split('\n');
+    const stop = calls.findIndex((line) => / stop app/.test(line));
+    const seal = calls.findIndex((line, i) => i > stop && line.includes('seal-secret -- seal --key') && line.includes('KARMAX_VAULT_KEY'));
+    const start = calls.findIndex((line, i) => i > seal && / up -d --no-build app/.test(line));
+    expect(stop).toBeGreaterThan(0);
+    expect(seal).toBeGreaterThan(stop);
+    expect(start).toBeGreaterThan(seal);
   });
 
   it('finishes a switch cut short between saving the previous key and moving the new one in', () => {

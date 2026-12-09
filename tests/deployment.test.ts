@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { deploymentConfig, hostLocal, hydrateEnvFile, hydrateSecretFiles, validateDeployment } from '../src/config/deployment.js';
+import { deploymentConfig, hostLocal, hydrateEnvFile, loadSecretFiles, validateDeployment } from '../src/config/deployment.js';
 
 const repoRoot = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -201,21 +201,21 @@ describe('deployment profiles', () => {
     expect(deploymentConfig({ KARMAX_DEPLOYMENT: 'hosted' }).hostLocal).toBe(false);
   });
 
-  it('loads file-backed secrets without replacing explicit values', () => {
+  it('loads file-backed secrets without replacing explicit values', async () => {
     const env: NodeJS.ProcessEnv = { KARMAX_AUTH_SECRET_FILE: '/auth', KARMAX_DATABASE_URL_FILE: '/database', KARMAX_VAULT_KEY: 'explicit',
       KARMAX_VAULT_KEY_FILE: '/vault', KARMAX_GITHUB_OAUTH_CLIENT_SECRET_FILE: '/github-oauth' };
-    hydrateSecretFiles(env, (filename) => `${filename}-value\n`);
+    await loadSecretFiles(env, (filename) => `${filename}-value\n`);
     expect(env.KARMAX_AUTH_SECRET).toBe('/auth-value');
     expect(env.KARMAX_DATABASE_URL).toBe('/database-value');
     expect(env.KARMAX_VAULT_KEY).toBe('explicit');
     expect(env.KARMAX_GITHUB_OAUTH_CLIENT_SECRET).toBe('/github-oauth-value');
   });
 
-  it('reads provider and payment secrets from files too, but no arbitrary variable', () => {
+  it('reads provider and payment secrets from files too, but no arbitrary variable', async () => {
     const env: NodeJS.ProcessEnv = { E2B_API_KEY_FILE: '/e2b', STRIPE_WEBHOOK_SECRET_FILE: ' /stripe ', ANTHROPIC_API_KEY_FILE: '  ',
       KARMAX_PUBLIC_URL_FILE: '/url', OPENAI_API_KEY: '' , OPENAI_API_KEY_FILE: '/openai' };
     const read = vi.fn((filename: string) => `${filename}-value\r\n`);
-    hydrateSecretFiles(env, read);
+    await loadSecretFiles(env, read);
     expect(env).toMatchObject({ E2B_API_KEY: '/e2b-value', STRIPE_WEBHOOK_SECRET: '/stripe-value', OPENAI_API_KEY: '/openai-value' });
     expect(env.ANTHROPIC_API_KEY).toBeUndefined();
     expect(env.KARMAX_PUBLIC_URL).toBeUndefined();

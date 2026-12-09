@@ -21,12 +21,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { paths } from '../config/paths.js';
-import { hydrateEnvFile, hydrateSecretFiles } from '../config/deployment.js';
+import { hydrateEnvFile, loadSecretFiles } from '../config/deployment.js';
 import { openSqlDatabase } from '../store/sql.js';
 import { Store } from '../store/db.js';
 
 hydrateEnvFile(process.env, (filename) => fs.readFileSync(filename, 'utf8'));
-try { hydrateSecretFiles(process.env, (filename) => fs.readFileSync(filename, 'utf8'), ['KARMAX_DATABASE_URL']); } catch { /* SQLite */ }
+try { await loadSecretFiles(process.env, (filename) => fs.readFileSync(filename, 'utf8'), ['KARMAX_DATABASE_URL']); } catch { /* SQLite */ }
 const target = process.env.KARMAX_DATABASE_URL ?? path.join(paths().state, 'karmax.db');
 const apply = process.argv.includes('--apply');
 
