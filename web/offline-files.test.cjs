@@ -18,7 +18,7 @@ function load() {
 const sha = (text) => crypto.createHash('sha256').update(text).digest('hex');
 
 /** A server with files per path (default view), and a plugin storing bytes by hash. */
-function world({ free = Infinity } = {}) {
+function world({ free = Infinity, cacheShare = 0 } = {}) {
   const tree = new Map(); // path → content
   let revisionSalt = 0;
   const version = (content) => crypto.createHash('sha1').update(`v:${content}`).digest('hex');
@@ -84,11 +84,14 @@ function world({ free = Infinity } = {}) {
   };
   const told = [];
   let store = load().memoryStore();
-  const make = () => load().create({ plugin, request, origin: 'https://tavya.test', store, now: () => 500, kind: 'phone', device: () => 'Pixel 8',
-    told: (result, edit) => told.push({ result, path: edit.path }) });
-  const w = { tree, stored, plugin, server, engine: make(), told, bump: () => { revisionSalt++; },
+  const make = () => load().create({ plugin, request, origin: 'https://tavya.test', store, now: () => w.time, kind: 'phone', device: () => 'Pixel 8',
+    told: (result, edit) => told.push({ result, path: edit.path }), ...(cacheShare ? { cacheShare } : {}) });
+  const w = { tree, stored, plugin, server, told, time: 500, bump: () => { revisionSalt++; },
+    /** What Files' GET files says of a file, as the console passes it when the file is opened. */
+    opened: (place, extra = {}) => { const [file] = filesUnder(place); return { projectId: 'p', path: place, version: file.version, size: file.size, ...(file.data ? { data: true } : {}), ...extra }; },
     // The app starts again; `wiped`: with its WebView's storage cleared.
     restart: (wiped = false) => { if (wiped) store = load().memoryStore(); w.engine = make(); return w.engine; } };
+  w.engine = make();
   return w;
 }
 
@@ -180,7 +183,7 @@ test('a folder past the limit is refused with what it needs; a refresh past it s
   assert.equal(small.state, 'stale');
   assert.equal(small.reason, 'limit');
   assert.equal(w.engine.node(small, 'a.txt').hash, sha('tiny'));
-  assert.equal(JSON.stringify(await w.engine.usage()), JSON.stringify({ used: 4, limit: 2048 }));
+  assert.equal(JSON.stringify(await w.engine.usage()), JSON.stringify({ used: 4, pinned: 4, cached: 0, limit: 2048 }));
 });
 
 test('a path gone from tavya is kept and marked; access lost removes the copy', async () => {
@@ -311,4 +314,189 @@ test('an edit saved again while the last one uploads is kept for the next upload
   await w.engine.sync();
   assert.equal(w.server.writes.at(-1).change.text, 'second');
   assert.equal(w.engine.edits().length, 0);
+});
+
+// ── the cache of opened files (Keep on this device's other half) ───────────
+// (The engine runs in its own realm: its arrays are compared as JSON.)
+const paths = (list) => JSON.parse(JSON.stringify(list.map((entry) => entry.path)));
+
+test('a file opened is cached in the same store, once, and reuses bytes already on the device', async () => {
+  const w = world();
+  w.tree.set('site/a.txt', 'alpha').set('site/b.txt', 'beta').set('site/same.txt', 'alpha').set('data/x.csv', 'x,y');
+  await w.engine.cacheOpened(w.opened('site/a.txt', { info: { name: 'a.txt', projectName: 'Site' } }));
+  assert.equal(w.plugin.downloads.length, 1);
+  assert.ok(w.plugin.downloads[0].url.endsWith('files/raw?path=site%2Fa.txt'));
+  assert.equal(w.plugin.downloads[0].blob, w.opened('site/a.txt').version);
+  const [entry] = w.engine.cached();
+  assert.equal(entry.path, 'site/a.txt');
+  assert.equal(entry.name, 'a.txt');
+  assert.equal(entry.projectName, 'Site');
+  assert.equal(entry.files[0].hash, sha('alpha'));
+  assert.equal(entry.lastUsed, 500);
+  assert.equal(w.engine.node(entry, '').hash, sha('alpha'));
+  // Opened again at the same version: nothing downloads, it is just used later.
+  w.time = 600;
+  await w.engine.cacheOpened(w.opened('site/a.txt'));
+  assert.equal(w.plugin.downloads.length, 1);
+  assert.equal(w.engine.cached()[0].lastUsed, 600);
+  // Another path with the same bytes: no download, one stored copy.
+  w.time = 700;
+  await w.engine.cacheOpened(w.opened('site/same.txt'));
+  assert.equal(w.plugin.downloads.length, 1);
+  assert.equal(w.stored.size, 1);
+  // Data files have no Git blob id to check against.
+  w.time = 800;
+  await w.engine.cacheOpened(w.opened('data/x.csv'));
+  assert.equal(w.plugin.downloads.at(-1).blob, undefined);
+  // A file a pin keeps is not cached twice.
+  await w.engine.pin({ projectId: 'p', path: 'site/b.txt' });
+  const before = w.plugin.downloads.length;
+  await w.engine.cacheOpened(w.opened('site/b.txt'));
+  assert.equal(w.plugin.downloads.length, before);
+  assert.equal(w.engine.cachedFor('p', '', 'site/b.txt'), null);
+  // Newest first; the meter tells kept from cached.
+  assert.deepEqual(paths(w.engine.cached()), ['data/x.csv', 'site/same.txt', 'site/a.txt']);
+  assert.equal(JSON.stringify(await w.engine.usage()), JSON.stringify({ used: 12, pinned: 4, cached: 8, limit: 2 * 1024 ** 3 }));
+  // A new version of a cached file replaces its copy; the old bytes go.
+  w.tree.set('site/a.txt', 'alpha 2');
+  await w.engine.cacheOpened(w.opened('site/a.txt'));
+  assert.equal(w.engine.cachedFor('p', '', 'site/a.txt').files[0].hash, sha('alpha 2'));
+  assert.ok(w.stored.has(sha('alpha')), 'same.txt still holds the old bytes');
+  // The cache outlives a restart.
+  await w.restart().load();
+  assert.equal(w.engine.cached().length, 3);
+});
+
+test('least recently used cached files make room for a new one and for a pin; pinned bytes never go', async () => {
+  const w = world({ cacheShare: 0.5 });
+  const ten = (c) => c.repeat(30);
+  w.tree.set('a', ten('a')).set('b', ten('b')).set('c', ten('c')).set('d', ten('d')).set('e', 'e'.repeat(40)).set('f', ten('f'));
+  await w.engine.setLimit(100);
+  for (const [name, at] of [['a', 1], ['b', 2], ['c', 3]]) { w.time = at; await w.engine.cacheOpened(w.opened(name)); }
+  w.time = 4; await w.engine.cacheOpened(w.opened('a')); // used again: now the newest
+  w.time = 5; await w.engine.cacheOpened(w.opened('d'));
+  // 90 + 30 > 100: b, the least recently used, went (and its bytes).
+  assert.deepEqual(paths(w.engine.cached()), ['d', 'a', 'c']);
+  assert.ok(!w.stored.has(sha(ten('b'))));
+  // A pin needing 40: c goes, a and d stay (they fit).
+  const prepared = await w.engine.prepare({ projectId: 'p', path: 'e' });
+  assert.equal(prepared.fits, true, 'cached bytes are room for a pin');
+  w.time = 6; await w.engine.pin({ projectId: 'p', path: 'e' });
+  assert.equal(w.engine.get('p||e').state, 'current');
+  assert.deepEqual(paths(w.engine.cached()), ['d', 'a']);
+  // A new cached file evicts cached files only, oldest first.
+  w.time = 7; await w.engine.cacheOpened(w.opened('f'));
+  assert.deepEqual(paths(w.engine.cached()), ['f', 'd']);
+  assert.ok(w.stored.has(sha('e'.repeat(40))));
+  assert.equal((await w.engine.usage()).used, 100);
+});
+
+test('lowering the limit evicts cached files, oldest first, and never a pin', async () => {
+  const w = world({ cacheShare: 0.5 });
+  w.tree.set('k', 'k'.repeat(50)).set('a', 'a'.repeat(20)).set('b', 'b'.repeat(20));
+  await w.engine.setLimit(200);
+  await w.engine.pin({ projectId: 'p', path: 'k' });
+  w.time = 1; await w.engine.cacheOpened(w.opened('a'));
+  w.time = 2; await w.engine.cacheOpened(w.opened('b'));
+  await w.engine.setLimit(75);
+  assert.deepEqual(paths(w.engine.cached()), ['b']);
+  await w.engine.setLimit(10);
+  assert.equal(w.engine.cached().length, 0);
+  assert.equal(w.engine.get('p||k').state, 'current');
+  assert.ok(w.stored.has(sha('k'.repeat(50))));
+  assert.equal(w.stored.size, 1);
+});
+
+test('a file over the per-file bound, of a task view, or that won’t fit, is not cached', async () => {
+  const w = world();
+  w.tree.set('big', 'x'.repeat(300)).set('small', 'y'.repeat(100));
+  await w.engine.setLimit(2000);
+  // 10% of the limit: 200 bytes.
+  assert.equal((await w.engine.cacheOpened(w.opened('big'))).skipped, 'large');
+  assert.equal((await w.engine.cacheOpened(w.opened('small', { view: 'task:12' }))).skipped, 'view');
+  // However big the limit, no more than 25 MiB: an opened file is downloaded twice (the viewer's bytes, then the cache's).
+  await w.engine.setLimit(10 * 1024 ** 3);
+  assert.equal(load().CACHE_MAX_FILE, 25 * 1024 ** 2);
+  assert.equal((await w.engine.cacheOpened({ projectId: 'p', path: 'video.mp4', version: 'v-video', size: 30 * 1024 ** 2 })).skipped, 'large');
+  assert.equal((await w.engine.cacheOpened({ projectId: 'p', path: 'video.mp4', version: 'v-video', size: 25 * 1024 ** 2 + 1 })).skipped, 'large');
+  assert.equal(w.plugin.downloads.length, 0);
+  // Exactly 25 MiB is within the bound: it goes to the plugin (which finds no such file here).
+  assert.equal((await w.engine.cacheOpened({ projectId: 'p', path: 'video.mp4', version: 'v-video', size: 25 * 1024 ** 2 })).failed, 'missing');
+  w.plugin.downloads.length = 0;
+  await w.engine.setLimit(2000);
+  // Branch views are cached (as they are kept).
+  await w.engine.cacheOpened(w.opened('small', { view: 'branch:dev' }));
+  assert.equal(w.engine.cachedFor('p', 'branch:dev', 'small').files[0].hash, sha('y'.repeat(100)));
+  assert.match(w.plugin.downloads[0].url, /&branch=dev$/);
+  // A failed download records nothing.
+  w.tree.set('other', 'z');
+  w.plugin.failNext = 'network';
+  assert.equal((await w.engine.cacheOpened(w.opened('other'))).failed, 'network');
+  assert.equal(w.engine.cachedFor('p', '', 'other'), null);
+});
+
+test('cached copies are checked by version: changed is out of date (not fetched), gone is marked, lost access removes it', async () => {
+  const w = world();
+  w.tree.set('a.txt', 'alpha').set('b.txt', 'beta').set('c.txt', 'gamma');
+  for (const name of ['a.txt', 'b.txt', 'c.txt']) await w.engine.cacheOpened(w.opened(name));
+  const downloads = w.plugin.downloads.length;
+  w.tree.set('a.txt', 'alpha 2');
+  w.tree.delete('b.txt');
+  // A sync with no pins still checks the cache, in the same call.
+  await w.engine.sync();
+  assert.equal(w.engine.cachedFor('p', '', 'a.txt').state, 'stale');
+  assert.equal(w.engine.cachedFor('p', '', 'b.txt').state, 'gone');
+  assert.equal(w.engine.cachedFor('p', '', 'c.txt').state, 'current');
+  assert.equal(w.engine.cachedFor('p', '', 'c.txt').checkedAt, 1000);
+  assert.equal(w.plugin.downloads.length, downloads, 'a cache is not kept current');
+  assert.equal(w.engine.node(w.engine.cachedFor('p', '', 'a.txt'), '').hash, sha('alpha'), 'the older copy stays readable');
+  // Checked one at a time before it is shown online.
+  w.tree.set('a.txt', 'alpha');
+  assert.equal((await w.engine.checkCached('p||a.txt')).status, 'current');
+  assert.equal(w.engine.cachedFor('p', '', 'a.txt').state, 'current');
+  w.server.down = true;
+  assert.equal((await w.engine.checkCached('p||a.txt')).offline, true);
+  assert.equal(w.engine.cachedFor('p', '', 'a.txt').state, 'current');
+  w.server.down = false;
+  // Bytes the OS cleared: the entry goes (a cache is not fetched again).
+  w.stored.delete(sha('gamma'));
+  await w.engine.sync();
+  assert.equal(w.engine.cachedFor('p', '', 'c.txt'), null);
+  w.server.forbidden = true;
+  await w.engine.sync();
+  assert.equal(w.engine.cached().length, 0);
+  assert.equal(w.stored.size, 0);
+});
+
+test('pinning what is cached reuses its bytes and the cached entry gives way; Clear cache keeps pins', async () => {
+  const w = world();
+  w.tree.set('site/a.txt', 'alpha').set('site/b.txt', 'beta').set('other.txt', 'other');
+  await w.engine.cacheOpened(w.opened('site/a.txt'));
+  await w.engine.cacheOpened(w.opened('other.txt'));
+  const downloads = w.plugin.downloads.length;
+  await w.engine.pin({ projectId: 'p', path: 'site' });
+  assert.equal(w.plugin.downloads.length - downloads, 1, 'only b.txt downloads');
+  assert.equal(w.engine.cachedFor('p', '', 'site/a.txt'), null);
+  assert.deepEqual(paths(w.engine.cached()), ['other.txt']);
+  await w.engine.clearCache();
+  assert.equal(w.engine.cached().length, 0);
+  assert.ok(!w.stored.has(sha('other')));
+  assert.deepEqual([...w.stored.keys()].sort(), [sha('alpha'), sha('beta')].sort());
+  assert.equal(w.engine.get('p||site').state, 'current');
+});
+
+test('the cache is one person’s too: another account or a wipe clears it', async () => {
+  const w = world();
+  w.tree.set('a.txt', 'alpha');
+  await w.engine.ensureOwner('u1');
+  await w.engine.cacheOpened(w.opened('a.txt'));
+  assert.equal(w.engine.cached().length, 1);
+  await w.engine.ensureOwner('u2');
+  assert.equal(w.engine.cached().length, 0);
+  assert.equal(w.stored.size, 0);
+  await w.engine.cacheOpened(w.opened('a.txt'));
+  await w.engine.wipe();
+  assert.equal(w.engine.cached().length, 0);
+  await w.restart().load();
+  assert.equal(w.engine.cached().length, 0);
 });

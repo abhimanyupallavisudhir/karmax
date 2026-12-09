@@ -251,7 +251,10 @@ describe('paid-launch policies', () => {
       return [...found.paragraphs, ...(found.bullets ?? [])].join(' ');
     };
     const phones = section('Phone apps');
-    expect(phones).toContain('Available offline');
+    expect(phones).toContain('Keep on this device');
+    // The cache of opened files (2026-12-09.1): said, and tavya is not told of it either.
+    expect(phones).toContain('Files you open in Files are also kept there, as a cache');
+    expect(phones).toContain('which files you keep or have opened');
     expect(phones).toContain('never included in the phone’s backups');
     expect(phones).toContain('deleted when you sign out');
     expect(phones).toContain('tavya is not told which files you keep');
@@ -261,7 +264,8 @@ describe('paid-launch policies', () => {
     expect(desktop).toContain('the computer’s keychain');
     expect(desktop).toContain('GitHub');
     expect(desktop).toContain('no advertising, analytics or crash-reporting code');
-    expect(desktop).toContain('Available offline');
+    expect(desktop).toContain('Keep on this device');
+    expect(desktop).toContain('a cache of files you open in Files');
     expect(desktop).not.toContain('read-only');
     // Browsing through the person's computer (2026-12-03.1): what it does, and what tavya keeps of it.
     expect(desktop).toContain('so the sites they visit see your computer’s IP address');

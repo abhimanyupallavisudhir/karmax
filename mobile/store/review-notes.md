@@ -11,7 +11,7 @@ tavya is a to-do list where AI agents do the tasks (code changes, account setup,
 2. Push notifications when an agent needs an answer or a task is ready for review (Safari delivers web push only to Home Screen web apps).
 3. Share to tavya: a Share Extension that turns links, text, photos and files from any app into a task.
 4. Siri, Spotlight and Shortcuts (App Intents): "Ask tavya", "New task in tavya", "What's for me in tavya".
-5. Available offline: project files kept on the device, readable without a connection, and text files editable offline (the edit uploads when back online, merged with newer changes or kept beside them); the app opens into them when offline.
+5. Keep on this device: project files kept on the device (and a cache of files opened), readable without a connection, and text files editable offline (the edit uploads when back online, merged with newer changes or kept beside them); the app opens into them when offline.
 6. Sign-in in the system sheet (ASWebAuthenticationSession), so passkeys and Google or GitHub sign-in work; the app never sees a password.
 
 SIGN IN
@@ -22,7 +22,7 @@ WHERE EACH FEATURE IS
 - Push: Profile (avatar, bottom of the menu) → Notifications → "Push to this device". Permission is asked only then. Declining changes nothing else.
 - Share to tavya: in Safari, Photos or Files, tap Share → tavya. The app opens a new task form with the text and files attached; "Add to task…" adds them to an existing task instead. The extension itself makes no network requests.
 - Siri: sign in once, then say "Hey Siri, ask tavya" (Siri asks "What should I ask?"). If the answer arrives within a few seconds Siri reads it; otherwise it says "Asked — I'll notify you." The three shortcuts are also in the Shortcuts app and Spotlight.
-- Available offline: Files (menu) → project "Research" → ⋯ next to "README.md" → Available offline. Then the view menu at the top of Files → "Available offline" lists what the device keeps. In airplane mode, reopen the app: it shows the kept files.
+- Keep on this device: Files (menu) → project "Research" → ⋯ next to "README.md" → Keep on this device. Then the view menu at the top of Files → "Kept on this device" lists what the device keeps, and, folded, the files recently opened. In airplane mode, reopen the app: it shows the kept and recently opened files.
 - Account deletion (5.1.1(v)): Profile → Data & account → Delete account → Request deletion.
 
 PURCHASES (3.1.1)
@@ -51,7 +51,7 @@ Tap "Sign in": the sign-in page opens in a Custom Tab. Enter the email and passw
 - Assistant: Profile → This app → Digital assistant → Change, and pick tavya (or Settings → Apps → Default apps → Digital assistant app). Long-press the home button or power button: Ask opens, listening. Choosing tavya replaces Google's assistant for that person until they change it back.
 - Quick Settings tile: pull down Quick Settings → edit (pencil) → drag "Ask tavya" in → tap it.
 - Widget: long-press the home screen → Widgets → tavya: the count of tasks waiting on you and a mic.
-- Available offline: Files (menu) → project "Research" → ⋯ next to "README.md" → Available offline; the view menu at the top of Files → "Available offline". In airplane mode the app opens into the kept files.
+- Keep on this device: Files (menu) → project "Research" → ⋯ next to "README.md" → Keep on this device; the view menu at the top of Files → "Kept on this device". In airplane mode the app opens into the kept files.
 - Account deletion: Profile → Data & account → Delete account → Request deletion (also https://tavya.io/legal/data).
 
 ## Play Console declarations
