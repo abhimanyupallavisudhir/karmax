@@ -229,6 +229,7 @@ describe('deploying the mail Worker', () => {
       { type: 'plain_text', name: 'INGEST_URL', text: 'https://tavya.io/api/agent-mail/ingest' },
       { type: 'plain_text', name: 'MAIL_DOMAIN', text: 'mail.tavyausercontent.com' },
       { type: 'secret_text', name: 'INGEST_SECRET', text: KEY },
+      { type: 'plain_text', name: 'BUILD', text: expect.stringMatching(/^[0-9a-f]{64}$/) },
     ]);
     expect(calls[0]!.body.module).toContain('async email(');
     expect(calls[1]!.body).toEqual({ enabled: false, previews_enabled: false });

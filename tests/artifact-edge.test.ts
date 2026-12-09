@@ -6,7 +6,8 @@ import path from 'node:path';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { parse } from 'yaml';
 import { signArtifactEdgeToken, type ArtifactEdgeClaims } from '../src/edge/artifact-edge-token.js';
-import { ARTIFACT_EDGE_MARKER, type ArtifactBucket } from '../src/edge/artifact-worker.js';
+import type { ArtifactBucket } from '../src/edge/artifact-worker.js';
+import { ARTIFACT_EDGE_MARKER } from '../src/edge/markers.js';
 import { ARTIFACT_EDGE_SCRIPT, bundleArtifactEdge, deployArtifactEdge, r2Jurisdiction } from '../src/ops/artifact-edge-deploy.js';
 import { artifactEdge, artifactEdgeKey } from '../src/gateway/artifact-urls.js';
 import { consoleContentSecurityPolicy } from '../src/gateway/static-assets.js';
@@ -301,7 +302,8 @@ describe('deploying the artifact edge', () => {
   it('binds the bucket, keeps the key secret, and serves it on workers.dev once live', async () => {
     const calls: Array<{ method: string; path: string; body?: any }> = [];
     const fake: typeof fetch = async (input, init) => {
-      if (String(input) === `https://${ARTIFACT_EDGE_SCRIPT}.tavya.workers.dev/`) return new Response(`${ARTIFACT_EDGE_MARKER}\n`);
+      if (String(input) === `https://${ARTIFACT_EDGE_SCRIPT}.tavya.workers.dev/`)
+        return new Response(`${ARTIFACT_EDGE_MARKER}\nbuild ${calls[0]?.body.metadata.bindings.find((b: { name: string }) => b.name === 'BUILD').text}\n`);
       const route = String(input).replace(`https://api.cloudflare.com/client/v4/accounts/${ACCOUNT}/workers`, '');
       let body: any;
       if (init?.body instanceof FormData) body = { metadata: JSON.parse(await (init.body.get('metadata') as Blob).text()),
@@ -319,6 +321,7 @@ describe('deploying the artifact edge', () => {
       { type: 'r2_bucket', name: 'BUCKET', bucket_name: 'tavya-storage', jurisdiction: 'eu' },
       { type: 'plain_text', name: 'ORIGIN', text: 'https://tavya.io' },
       { type: 'secret_text', name: 'URL_KEY', text: KEY },
+      { type: 'plain_text', name: 'BUILD', text: expect.stringMatching(/^[0-9a-f]{64}$/) },
     ]);
     expect(calls[0]!.body.module).toContain(ARTIFACT_EDGE_MARKER);
     await expect(deployArtifactEdge({ apiToken: 't', accountId: ACCOUNT, origin: 'https://tavya.io', bucket: 'b', secret: '', fetch: fake }))
