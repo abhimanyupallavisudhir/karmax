@@ -1,4 +1,5 @@
 import type { TurnPreparationActivities } from '../activities/turn-preparation.js';
+import type { AgentCheckoutActivities } from '../activities/agent-checkouts.js';
 import { routeAgentSpec } from './route-agent.js';
 import { githubLandingWatch } from './github-landing-watch.js';
 import { mergeQueueWatch } from './merge-queue-watch.js';
@@ -70,6 +71,9 @@ import {
   TaskContinuation,
   TaskRecoveryCheckpoint,
   TaskParticipant,
+  AgentCheckout,
+  AgentSettle,
+  AgentLanded,
   TaskShipment,
   ShipBranchRequest,
   ShipBranchOutcome,
@@ -148,6 +152,11 @@ const AGENT_TURN_START_TO_CLOSE = '30 days';
 // 'agent-infra' failures and timeouts retry here; limits and agent errors are
 // tagged non-retryable by the activity and flow to account rotation / Resolve
 // exactly as before (see failures.ts).
+// Concurrent agents' own checkouts: Git and file operations in the world.
+const agentCheckouts = proxyActivities<AgentCheckoutActivities>({
+  startToCloseTimeout: '30 minutes',
+  retry: { maximumAttempts: 3, initialInterval: '5s' },
+});
 const turns = proxyActivities<coreActivities>({
   startToCloseTimeout: AGENT_TURN_START_TO_CLOSE,
   heartbeatTimeout: '2 minutes',
@@ -574,6 +583,17 @@ const UNFINISHED_WORK_NOT_REPORT = 'software-dev-unfinished-work-not-report-v1';
  * report: the task waits for that agent, as it does for sub-tasks.
  */
 const PARTICIPANT_WAITS = 'software-dev-participant-waits-v1';
+/** Agents called in with @ run their turns at the same time as the main line,
+ * each in its own checkout (wiki planned/concurrent-agents). Read once, at the
+ * run's start, and only when its input asks for it (`concurrent-agents` flag). */
+const CONCURRENT_AGENTS = 'software-dev-concurrent-agents-v1';
+/** A concurrent agent's second (or later) live turn starts only with this much
+ * free memory in the world (wiki planned/concurrent-agents § Decided 3). */
+const LINE_MIN_FREE_MB = 1500;
+/** Each pair of agents may exchange this many messages until a person speaks. */
+const AGENT_PAIR_CAP = 20;
+/** Rounds of a conflict handed back before its caller decides. */
+const LANDING_ROUNDS = 3;
 /** A called-in agent's session carried to another login, as the main agent's is. */
 const PARTICIPANT_CARRY_SESSION = 'software-dev-participant-carry-session-v1';
 /** A Reviewer's or Responder's pauses inside one stage turn, at most. */
@@ -622,6 +642,8 @@ export function silentTurn(turn: { output?: string; raise?: unknown; wait?: unkn
     && !turn.shipped?.length && !turn.waitForSubtasks;
 }
 const quietNotice = (m: Message): boolean => m.id.startsWith(QUIET_NOTICE);
+/** "1 file", "3 files". */
+const filesText = (count: number): string => `${count} file${count === 1 ? '' : 's'}`;
 const clip = (text: string, max: number) => text.length > max ? `${text.slice(0, max)}…` : text;
 /** The same checkouts at the same commits. */
 const sameHeads = (a: Record<string, string>, b: Record<string, string>): boolean =>
@@ -1465,6 +1487,55 @@ async function softwareDevImpl(
   /** Who last called each agent, so its reply goes back to them. */
   const calledBy: Record<string, string> = { ...continued?.participants?.calledBy };
   let runningParticipant: string | undefined;
+  // ── Concurrent agents (wiki planned/concurrent-agents) ──
+  // With the `concurrent-agents` flag (read when the run started, so a run
+  // keeps its mode) an agent called in with @ starts at once: it runs on its
+  // own *line* beside the main line (the main agent, and the Responder and
+  // Reviewers acting for it, which still take turns), in its own checkout.
+  // Its work lands in the task's checkout between main-line turns, and a
+  // conflict goes back to it. Runs started before CONCURRENT_AGENTS stay
+  // one-at-a-time for their whole life.
+  const concurrentAgents = multiAgent && !!input.concurrentAgents && patched(CONCURRENT_AGENTS);
+  /** A called-in agent's line while it has one: its turn, its own waits and
+   * its own stop, apart from the task's (`status`, `waitingFor`, `stopping`). */
+  type AgentLine = {
+    key: string;
+    /** In its turn's activity: messages to it reach it live. */
+    live?: boolean;
+    /** Preparing, in or settling a turn: its checkout is in use. */
+    busy?: boolean;
+    turn?: NonNullable<TaskParticipant['turn']>;
+    wait?: TaskView['waitingFor'];
+    scope?: CancellationScope;
+    stop?: { by?: string; byLabel?: string };
+    checkout?: AgentCheckout;
+    /** The input its turn runs with: its own spec as `agents.agent`. */
+    task?: SoftwareDevInput;
+  };
+  type AgentLanding = NonNullable<NonNullable<TaskContinuation['participants']>['landings']>[string];
+  const lines = new Map<string, AgentLine>();
+  /** Work of each agent not yet in the task's checkout. */
+  const landings: Record<string, AgentLanding> = { ...continued?.participants?.landings };
+  /** Agents whose own checkout could not be made: they take turns as before. */
+  const serialAgents = new Set<string>(continued?.participants?.serialAgents ?? []);
+  /** Messages between each pair of agents (`a|b`, sorted) since a person spoke. */
+  let pairCounts: Record<string, number> = { ...continued?.participants?.pairs };
+  /** Main-line turns in their activity: the checkout is theirs. */
+  let mainLineTurns = 0;
+  /** When each agent's work that could not land is tried again. */
+  const landRetryAt: Record<string, number> = {};
+  /** The agent whose work is landing in the checkout now. */
+  let landingNow: string | undefined;
+  /** Bumped when a line starts or ends a turn, or work becomes ready to land. */
+  let linesVersion = 0;
+  /** Continue-as-new waits for a moment with no live line; none starts meanwhile. */
+  let drainingLines = false;
+  /** Whether agent `key` runs on its own line. */
+  const lineAgent = (key: string): boolean => concurrentAgents && /^agent-\d+$/.test(key) && !serialAgents.has(key);
+  /** Agents to call next: a line in its turn hears the message live instead. */
+  const queueAgents = (keys: string[], running?: string): void => {
+    agentQueue = enqueueAgents(agentQueue, keys.filter((key) => !lines.get(key)?.live), running);
+  };
   /** Reviewer "revise" rounds in a row since a person last spoke, per
    * Reviewer: a layer's `maxRevisions` stops two agents passing a proposal
    * back and forth without anyone deciding. */
@@ -1777,12 +1848,21 @@ async function softwareDevImpl(
       const state: TaskParticipant['state'] = !turnOwners.includes(key)
         ? (agentQueue.includes(key) ? 'queued' : participantWaits[key] ? 'waiting' : 'idle')
         : innermost && (agentTurn ? agentTurn.state === 'running' : status === 'active') ? 'running' : 'waiting';
+      // A concurrent agent on its own line: its own turn, waits and landing.
+      const line = lines.get(key);
+      const landing = landings[key];
+      const lineState: TaskParticipant['state'] | undefined = !line ? undefined
+        : line.turn?.state === 'running' ? 'running' : line.turn || line.wait || line.busy ? 'waiting' : undefined;
+      const lineWait = line?.wait ? { ...line.wait, participant: key } : undefined;
       return {
         key, label: participantLabel(key), role: participantRole(key),
         ...(Object.keys(harness).length ? { spec: harness } : {}),
-        state,
+        state: lineState ?? state,
         messages: authored.get(key) ?? 0,
-        ...(ownWait ? { waitingFor: ownWait } : {}),
+        ...(lineWait ?? ownWait ? { waitingFor: lineWait ?? ownWait } : {}),
+        ...(line?.turn ? { turn: line.turn } : {}),
+        ...(landing ? { landing: { state: landing.state, files: landing.files,
+          ...(landing.state === 'ready' && mainLineTurns > 0 ? { after: MAIN_AGENT } : {}) } } : {}),
       };
     });
   }
@@ -1900,9 +1980,10 @@ async function softwareDevImpl(
   const publishConversation = conversationPublisher(workflowInfo().runId,
     (view, reference) => publishTaskView(core, taskId, view, reference),
     { patches: () => patched('software-dev-conversation-delta-v1') });
-  const turnMessages = (messages: Message[], role: AgentRole): { messages: Message[]; messagesBase?: TurnConversationBase } => {
+  /** `holder`: whose turn keeps the base (a concurrent agent's own key; else the role). */
+  const turnMessages = (messages: Message[], role: AgentRole, holder?: string): { messages: Message[]; messagesBase?: TurnConversationBase } => {
     if (!patched('software-dev-turn-conversation-reference-v1')) return { messages };
-    const { base, messages: rest } = publishConversation.turnBase(messages, role);
+    const { base, messages: rest } = publishConversation.turnBase(messages, role, holder);
     return base ? { messages: rest, messagesBase: base } : { messages };
   };
   // Until a continued run has loaded its conversation, the view would show an
@@ -1911,7 +1992,16 @@ async function softwareDevImpl(
   let loadingConversation = !!continued;
   const afterLoad: (() => void)[] = [];
   const whenLoaded = (append: () => void) => { if (loadingConversation) afterLoad.push(append); else append(); };
-  async function publish() {
+  /** Concurrent agents publish from several coroutines: one write at a time,
+   * each of the view as it stands when it goes. */
+  let publishTail: Promise<unknown> = Promise.resolve();
+  async function publish(): Promise<void> {
+    if (!concurrentAgents) return publishNow();
+    const mine = publishTail.then(publishNow);
+    publishTail = mine.catch(() => undefined);
+    return mine;
+  }
+  async function publishNow() {
     if (loadingConversation) await condition(() => !loadingConversation);
     // Apply at the live edge of existing executions as well as new task pins.
     if (patched('software-dev-conversation-publication-v1')) {
@@ -2430,6 +2520,16 @@ async function softwareDevImpl(
     return buildView();
   });
   setHandler(agentTurnStateSignal, async (next) => {
+    // A concurrent agent's turn shows on its own chip.
+    const line = concurrentAgents ? [...lines.values()].find((candidate) => candidate.turn?.turnId === next.turnId) : undefined;
+    if (line) {
+      line.turn = { turnId: next.turnId, state: next.state === 'waiting-host' ? 'waiting-slot' : 'running',
+        ...(next.provider ? { provider: next.provider } : {}) };
+      line.wait = next.state === 'waiting-host' ? { kind: 'agentSlot', provider: next.provider, detail: next.detail ?? 'Starting agent' } : undefined;
+      linesVersion++;
+      await publish();
+      return;
+    }
     // Ignore a late state signal from an activity that was cancelled/retried after
     // a newer turn took ownership of the view.
     if (!liveAgentStates || !agentTurn || next.turnId !== agentTurn.turnId) return;
@@ -2452,6 +2552,13 @@ async function softwareDevImpl(
   setHandler(pendingMessagesQuery, (role, fromIndex) => {
     // The raw slice from `fromIndex` (indices align with the array the activity is
     // tracking). A negative/over-range index clamps to a safe empty/whole slice.
+    if (concurrentAgents && isParticipantKey(role)) {
+      // Several agents work at once: each hears what is addressed to it,
+      // with what others said before it as context, in order; what follows
+      // its last message waits for its next turn or a later poll.
+      const pending = msgs.slice(Math.max(0, fromIndex));
+      return pending.slice(0, pending.findLastIndex((m) => addressedTo(m, role)) + 1);
+    }
     if (multiAgent && isParticipantKey(role)) {
       // `role` is the running agent. Deliver only what calls it, and stop at the
       // first message that does not: that one waits for its own agent's turn and
@@ -2466,6 +2573,25 @@ async function softwareDevImpl(
   });
   /** Queue every agent `m` calls (except the main one, which `mainUnread`
    * wakes) and remember who called it. */
+  /** The loop cap (concurrent agents): each pair of agents may exchange
+   * AGENT_PAIR_CAP messages until a person (or another task) speaks. A
+   * message over it still shows, but no longer reaches or calls that agent,
+   * and its sender is told why, at once. */
+  const capAgentPairs = (m: Message): void => {
+    const from = concurrentAgents && m.role === 'agent' ? messageAuthor(m) : undefined;
+    if (!from || !m.to?.length) return;
+    const refused: string[] = [];
+    m.to = m.to.filter((selector) => {
+      const key = selectorAgent(selector);
+      if (!key || key === from) return true;
+      const pair = [from, key].sort().join('|');
+      if ((pairCounts[pair] ?? 0) >= AGENT_PAIR_CAP) { refused.push(participantLabel(key)); return false; }
+      pairCounts[pair] = (pairCounts[pair] ?? 0) + 1;
+      return true;
+    });
+    if (refused.length) msgs.push({ id: `${QUIET_NOTICE}pair-cap-${msgs.length}`, role: 'system', to: [agentSelector(from)], ts: Date.now(),
+      text: `Not delivered to ${refused.join(', ')}: you exchanged ${AGENT_PAIR_CAP} messages since a person spoke. Finish your part, or ask a person.` });
+  };
   const callAgents = (m: Message) => {
     const listed = participantKeys();
     for (const key of calledAgents(m)) {
@@ -2477,7 +2603,7 @@ async function softwareDevImpl(
       if (participantWaits[key]?.ask && calledBy[key]) { /* keep its caller */ }
       else if (sender && sender !== agentSelector(key)) calledBy[key] = sender;
       else delete calledBy[key];
-      agentQueue = enqueueAgents(agentQueue, [key], runningParticipant);
+      queueAgents([key], runningParticipant);
     }
   };
   setHandler(followUpSignal, (m, role) => {
@@ -2492,10 +2618,13 @@ async function softwareDevImpl(
         subtaskNags = 0;
       }
       if (message.role === 'user') automatedRevisions = {};
+      if (message.role === 'user' && concurrentAgents) pairCounts = {};
       whenLoaded(() => {
         if (msgs.some((candidate) => candidate.id === message.id)) return;
-        msgs.push({ ...message, ts: message.ts || Date.now() });
-        callAgents(message);
+        const said: Message = { ...message, ts: message.ts || Date.now() };
+        msgs.push(said);
+        capAgentPairs(said);
+        callAgents(said);
       });
       if (forMain && responsiveHumanHold && humanPauseActive)
         humanPauseWake = { kind: 'followUp', role: MAIN_AGENT };
@@ -2539,6 +2668,17 @@ async function softwareDevImpl(
   });
   setHandler(stopAgentSignal, async ({ key, by, byLabel }) => {
     if (!multiAgent || cancelled || typeof key !== 'string') return;
+    // A concurrent agent's line: only its own turn ends; its unlanded work
+    // stays in its checkout and on its branch.
+    const line = concurrentAgents ? lines.get(key) : undefined;
+    if (line) {
+      line.stop = { ...(by ? { by } : {}), ...(byLabel ? { byLabel } : {}) };
+      agentQueue = agentQueue.filter((queued) => queued !== key);
+      line.scope?.cancel();
+      linesVersion++;
+      await publish();
+      return;
+    }
     if (turnOwners.includes(key)) {
       stopping = { key, ...(by ? { by } : {}), ...(byLabel ? { byLabel } : {}) };
       if (halted()) activeTurn?.cancel();
@@ -3492,8 +3632,15 @@ async function softwareDevImpl(
       accountCredentialProvider?: string,
       admission?: { agentAdmissionManaged: true; agentSlotGranted?: true },
     ) => Promise<T>,
+    line?: AgentLine,
   ): Promise<T> {
     const compactStart = patched('software-dev-compact-turn-start-v1');
+    // A concurrent agent's line waits on its own chip, and only its own stop
+    // ends it; the main line shows its waits as the task's, as before.
+    // A line runs with its own agent's spec (`agents.agent`), not the shared input's.
+    const turnTask = line?.task ?? liveInput;
+    const stopRequested = (): boolean => line ? !!line.stop : halted();
+    const showWait = (view: TaskView['waitingFor']): void => { if (line) line.wait = view; else waitingFor = view; };
     /** v1.1 publishes the host-admission state before scheduling the turn. The
      * activity changes it to `running` only after it actually acquires a slot. */
     const admittedTurn = async (
@@ -3505,7 +3652,10 @@ async function softwareDevImpl(
       credentialKind?: CredentialKind,
       credentialProvider?: string,
     ): Promise<T> => {
-      if (liveAgentStates) {
+      if (line) {
+        line.turn = { turnId, state: 'waiting-slot', ...(provider ? { provider } : {}) };
+        line.wait = { kind: 'agentSlot', provider, detail: 'Starting agent' };
+      } else if (liveAgentStates) {
         agentTurnResumeStatus = resumeStatus === 'waiting' ? 'active' : resumeStatus;
         agentTurn = { turnId, role, provider, state: 'waiting-slot' };
         status = 'waiting';
@@ -3519,83 +3669,106 @@ async function softwareDevImpl(
       let slotHeld = false;
       let slotRequested = false;
       let agentQueueIdentity: string | undefined;
-      try {
-        return await runCancellable(async () => {
-          if (durableAgentAdmission) {
-            if (!world) throw new Error('agent world is not ready');
-            const usesHostCapacity = await core.agentUsesHostCapacity({
-              role,
-              task: liveInput,
-              worldHandle: world as any,
-              accountConfigHome: home,
-              accountApiKeyHandle: key,
-              accountCredentialKind: credentialKind,
-              accountCredentialProvider: credentialProvider,
-            });
-            if (usesHostCapacity) {
-              slotRequested = true;
-              let admission;
-              for (;;) {
-                admission = await coordinator.requestAgentSlot({
-                  taskId,
-                  turnId,
-                  role,
-                  provider,
-                  title: input.title,
-                  projectId: input.projectId,
-                });
-                agentQueueIdentity = admission.queueId;
-                if (!admission.blocked) break;
-                waitingFor = { kind: 'agentSlot', provider, detail: admission.detail };
-                await publish();
-                await condition(() => cancelled || halted(), '30 seconds');
-                if (cancelled || halted()) throw new Cancelled();
-              }
-              slotHeld = admission.granted || agentSlotGrants.delete(turnId);
-              if (!slotHeld) {
-                waitingFor = {
-                  kind: 'agentSlot',
-                  provider,
-                  detail: admission.detail ?? 'Waiting for host capacity to start agent',
-                };
-                await publish();
-                await condition(() => agentSlotGrants.has(turnId) || cancelled || halted());
-                slotHeld = agentSlotGrants.delete(turnId);
-              }
-              if ((cancelled || halted()) && !slotHeld) throw new Cancelled();
-              waitingFor = { kind: 'agentSlot', provider, detail: 'Starting agent' };
-              if (!compactStart) await publish();
+      const runTurn = (): Promise<T> => fn(
+        home,
+        key,
+        liveAgentStates ? turnId : undefined,
+        credentialKind,
+        credentialProvider,
+        durableAgentAdmission
+          ? {
+              agentAdmissionManaged: true,
+              ...(slotHeld ? { agentSlotGranted: true } : {}),
             }
+          : undefined,
+      );
+      const admitted = async (): Promise<T> => {
+        if (durableAgentAdmission) {
+          if (!world) throw new Error('agent world is not ready');
+          const usesHostCapacity = await core.agentUsesHostCapacity({
+            role,
+            task: turnTask,
+            worldHandle: world as any,
+            accountConfigHome: home,
+            accountApiKeyHandle: key,
+            accountCredentialKind: credentialKind,
+            accountCredentialProvider: credentialProvider,
+          });
+          if (usesHostCapacity) {
+            slotRequested = true;
+            let admission;
+            for (;;) {
+              admission = await coordinator.requestAgentSlot({
+                taskId,
+                turnId,
+                role,
+                provider,
+                title: input.title,
+                projectId: input.projectId,
+              });
+              agentQueueIdentity = admission.queueId;
+              if (!admission.blocked) break;
+              showWait({ kind: 'agentSlot', provider, detail: admission.detail });
+              await publish();
+              await condition(() => cancelled || stopRequested(), '30 seconds');
+              if (cancelled || stopRequested()) throw new Cancelled();
+            }
+            slotHeld = admission.granted || agentSlotGrants.delete(turnId);
+            if (!slotHeld) {
+              showWait({
+                kind: 'agentSlot',
+                provider,
+                detail: admission.detail ?? 'Waiting for host capacity to start agent',
+              });
+              await publish();
+              await condition(() => agentSlotGrants.has(turnId) || cancelled || stopRequested());
+              slotHeld = agentSlotGrants.delete(turnId);
+            }
+            if ((cancelled || stopRequested()) && !slotHeld) throw new Cancelled();
+            showWait({ kind: 'agentSlot', provider, detail: 'Starting agent' });
+            if (!compactStart) await publish();
           }
-          if (patched('agent-turn-cancel-before-start-v1') && (cancelled || halted())) throw new Cancelled();
-          if (compactStart && liveAgentStates) {
-            waitingFor = { kind: 'agentSlot', provider, detail: 'Starting agent' };
-            await publish();
-            // A cancel delivered while that view was being published must still
-            // stop the turn before it starts (WF-11).
-            if (cancelled || halted()) throw new Cancelled();
+        }
+        if (patched('agent-turn-cancel-before-start-v1') && (cancelled || stopRequested())) throw new Cancelled();
+        if (compactStart && liveAgentStates) {
+          showWait({ kind: 'agentSlot', provider, detail: 'Starting agent' });
+          await publish();
+          // A cancel delivered while that view was being published must still
+          // stop the turn before it starts (WF-11).
+          if (cancelled || stopRequested()) throw new Cancelled();
+        }
+        // The checkout is the main line's while its turn runs: no agent's
+        // work lands in it meanwhile, and its turn waits for a landing that
+        // already started (concurrent agents).
+        if (concurrentAgents && !line) {
+          const speaker = role === 'do' ? MAIN_AGENT : role;
+          const roots = world ? worldRepos(world as WorldHandle).map((repo) => repo.root) : [];
+          mainLineTurns++;
+          try {
+            await condition(() => landingNow === undefined || cancelled);
+            if (cancelled) throw new Cancelled();
+            notePeer(speaker, true, roots);
+            return await runTurn();
+          } finally {
+            mainLineTurns--;
+            notePeer(speaker, false, roots);
           }
-          return await fn(
-            home,
-            key,
-            liveAgentStates ? turnId : undefined,
-            credentialKind,
-            credentialProvider,
-            durableAgentAdmission
-              ? {
-                  agentAdmissionManaged: true,
-                  ...(slotHeld ? { agentSlotGranted: true } : {}),
-                }
-              : undefined,
-          );
-        });
+        }
+        return await runTurn();
+      };
+      try {
+        return await (line ? lineCancellable(line, admitted) : runCancellable(admitted));
       } finally {
         agentSlotGrants.delete(turnId);
         if (durableAgentAdmission && slotRequested) {
           if (slotHeld) await coordinator.releaseAgentSlot(taskId, turnId, agentQueueIdentity).catch(() => undefined);
           else await coordinator.cancelAgentSlot(taskId, turnId, agentQueueIdentity).catch(() => undefined);
         }
-        if (liveAgentStates && agentTurn?.turnId === turnId) {
+        if (line) {
+          line.turn = undefined;
+          line.wait = undefined;
+          await publish();
+        } else if (liveAgentStates && agentTurn?.turnId === turnId) {
           agentTurn = undefined;
           waitingFor = undefined;
           if (status === 'waiting') status = agentTurnResumeStatus;
@@ -3605,7 +3778,7 @@ async function softwareDevImpl(
     };
 
     const prepared = compactStart
-      ? await turnPreparation.prepareAgentTurn({ taskId, role, task: liveInput }) : undefined;
+      ? await turnPreparation.prepareAgentTurn({ taskId, role, task: turnTask }) : undefined;
     if (prepared) accountPool = prepared.accountPool;
     else if (patched('agent-turn-account-pool-refresh-v1')) accountPool = await coordinator.accountPoolSize();
     // v1 took this exact zero-activity passthrough. v1.1 still exposes host-slot
@@ -3615,7 +3788,7 @@ async function softwareDevImpl(
       return await admittedTurn(agentTurnId(taskId, turnSeq++), undefined, status);
     }
     const prov = compactStart ? prepared?.provider
-      : await core.resolveProvider({ role, task: liveInput }).catch(() => undefined);
+      : await core.resolveProvider({ role, task: turnTask }).catch(() => undefined);
     const credentialProvider = typeof prov === 'string' && prov ? prov : undefined;
     if (!credentialProvider) {
       if (!liveAgentStates) return await runCancellable(() => fn(undefined, undefined));
@@ -3629,7 +3802,7 @@ async function softwareDevImpl(
     // Credential-policy allow-list for real providers (precedence + enable/disable,
     // resolved global→project→task); mock uses the coordinator's provider fallback.
     const resolveAllowed = async () => credentialProvider !== 'mock'
-      ? await core.resolveCredentialOrder({ taskId, projectId: input.projectId, provider: credentialProvider, role, task: liveInput }).catch(() => undefined)
+      ? await core.resolveCredentialOrder({ taskId, projectId: input.projectId, provider: credentialProvider, role, task: turnTask }).catch(() => undefined)
       : undefined;
     // Histories recorded before credential re-listing resolved the first allow-list
     // BEFORE this turn's id; later ones resolve it after. Only the run's first
@@ -3653,33 +3826,35 @@ async function softwareDevImpl(
         : await resolveAllowed(), credentialProvider);
       const lease = await coordinator.leaseAccount(taskId, turnId, credentialProvider, allowed);
       if (requests++ === 0) priorStatus = status;
-      status = 'waiting';
+      if (!line) status = 'waiting';
       // The existing publication command is retained for replay. New activity
       // results say whether the request really parked; old recorded void results
       // keep the historical account-wait state.
-      waitingFor = lease?.waiting === false
+      showWait(lease?.waiting === false
         ? { kind: 'agentSlot', provider: displayProvider, detail: 'Starting agent' }
         : { kind: 'account', provider: credentialProvider,
             ...(lease?.earliestResetAt !== undefined ? { earliestResetAt: lease.earliestResetAt } : {}),
-            ...(lease?.detail ? { detail: lease.detail } : {}) };
+            ...(lease?.detail ? { detail: lease.detail } : {}) });
       if (!compactStart || lease?.waiting !== false) await publish();
       if (liveAgentStates) {
         // The coordinator owns refresh timers and signals every grant. An arbitrary
         // workflow-side timeout used to fall through with no grant and accidentally
         // run on the profile credential, bypassing the exhausted account policy.
-        await condition(() => accountGrants.has(turnId) || cancelled || halted());
+        await condition(() => accountGrants.has(turnId) || cancelled || stopRequested());
       } else {
         // Immutable v1 command history: extant executions recorded this timer.
         await condition(() => accountGrants.has(turnId) || cancelled, '6 hours');
       }
       grant = accountGrants.get(turnId);
       accountGrants.delete(turnId);
-      if (grant?.accountId !== RELIST_ACCOUNT_GRANT || cancelled || halted()) break;
+      if (grant?.accountId !== RELIST_ACCOUNT_GRANT || cancelled || stopRequested()) break;
     }
     // A stopped agent gives up its place in the credential queue, as a cancel does.
-    const stopped = cancelled || halted();
+    const stopped = cancelled || stopRequested();
     if (liveAgentStates && stopped && !grant) await coordinator.cancelAccount(taskId, turnId).catch(() => undefined);
-    if (!liveAgentStates) {
+    if (line) {
+      if (stopped || grant?.accountId === '(denied)') { line.wait = undefined; await publish(); }
+    } else if (!liveAgentStates) {
       // Preserve v1's in-memory transition. It intentionally did not publish here;
       // changing that command sequence would break every extant v1 history.
       waitingFor = undefined;
@@ -3784,6 +3959,21 @@ async function softwareDevImpl(
       });
     } finally {
       activeTurn = undefined;
+    }
+  }
+
+  /** A concurrent agent's turn in its own cancellable scope: its own Stop
+   * ends only it; the task's cancel ends every line (`watchLines`). */
+  async function lineCancellable<T>(line: AgentLine, fn: () => Promise<T>): Promise<T> {
+    const scope = new CancellationScope({ cancellable: true });
+    line.scope = scope;
+    try {
+      return await scope.run(async () => {
+        if (cancelled || line.stop) throw new Cancelled();
+        return await fn();
+      });
+    } finally {
+      line.scope = undefined;
     }
   }
 
@@ -3899,6 +4089,7 @@ async function softwareDevImpl(
           ...(multiAgent ? { participant: MAIN_AGENT } : {}),
           worldHandle: world as any,
           ...turnMessages(msgs, 'do'),
+          ...(concurrentAgents && peersOf(MAIN_AGENT) ? { peers: peersOf(MAIN_AGENT) } : {}),
           session: resume,
           ...(carryFrom ? { sessionHome: carryFrom } : {}),
           deliveredMessages: resume ? seen : 0,
@@ -3951,8 +4142,7 @@ async function softwareDevImpl(
     if (turn.output?.trim()) {
       const reply: Message = { id: `a${delivered}`, role: 'agent', text: turn.output, ts: Date.now(),
         ...(turn.finalActivity ? { sourceActivity: turn.finalActivity } : {}) };
-      msgs.splice(delivered, 0, reply);
-      seen = delivered + 1;
+      seen = placeReply(reply, delivered);
       // The people who spoke to the agent hear its answer. A sub-task's turn
       // ends with its parent, so it goes back to them now (#533); a top-level
       // question also asks them (`askOf`).
@@ -4486,21 +4676,42 @@ async function softwareDevImpl(
   };
 
   /**
+   * Put agent `reply` into the conversation right after the `delivered`
+   * messages it answered, and return how many its author has now read. While
+   * several agents work at once their turns hold indices into `msgs`, so a
+   * reply that is not the newest message goes at the end instead: its author
+   * then reads what came between (and its own reply) as context next turn.
+   */
+  function placeReply(reply: Message, delivered: number): number {
+    if (concurrentAgents && delivered < msgs.length) {
+      msgs.push(reply);
+      return delivered;
+    }
+    msgs.splice(delivered, 0, reply);
+    return delivered + 1;
+  }
+
+  /**
    * One turn of agent `key` on the shared conversation (v1.27): it resumes its
    * own provider session, reads everything said since its last turn (the
    * activity labels each speaker), works in this world, and its reply joins
    * `msgs` right after what it answered. Returns the turn, with `reply` set when
    * it said something, or undefined when the turn failed.
    */
-  async function participantTurn(key: string): Promise<(AgentTurnResult & { reply?: Message }) | undefined> {
+  async function participantTurn(key: string, line?: AgentLine): Promise<(AgentTurnResult & { reply?: Message }) | undefined> {
     const role = participantRole(key);
     const spec = participantSpec(key) as Partial<ConfirmLayer> | undefined;
     const { kind: _kind, audience: _audience, prompt, ...harness } = spec ?? {};
     // The role's turn machinery (credential lease, profile, provider) reads the
     // spec from `liveInput.agents[role]`, as for the historical auxiliary roles.
+    // A concurrent agent's line has its own copy: another line may be in its
+    // turn with the same role.
     const { [role]: _previous, ...otherAgents } = liveInput.agents ?? {};
     const participantAgent = routeAgentSpec(harness as Partial<AgentSpec>);
-    liveInput.agents = participantAgent ? { ...otherAgents, [role]: participantAgent } : otherAgents;
+    const agents = participantAgent ? { ...otherAgents, [role]: participantAgent } : otherAgents;
+    if (line) line.task = { ...liveInput, agents };
+    else liveInput.agents = agents;
+    const turnTask = line?.task ?? liveInput;
     const state = participantSessions[key] ?? { seen: 0 };
     let home: string | undefined;
     let deliveredNow = state.seen;
@@ -4509,10 +4720,10 @@ async function softwareDevImpl(
     // asked, which ends that wait; any other pause goes on unless this turn
     // chooses otherwise (participantPauses), as the main agent's does.
     if (participantWaits[key]?.ask && !stagePaused.has(key)) endParticipantWait(key);
-    runningParticipant = key;
+    if (!line) runningParticipant = key;
     let turn: AgentTurnResult | undefined;
     try {
-      const ran = await stoppableTurn(key, () => withResolve(role, () => leasedTurn(role, (
+      const run = () => leasedTurn(role, (
         accountConfigHome,
         accountApiKeyHandle,
         agentTurnId,
@@ -4528,16 +4739,24 @@ async function softwareDevImpl(
         const carryFrom = !matches && state.session && state.home && patched(PARTICIPANT_CARRY_SESSION) ? state.home : undefined;
         const resume = matches || carryFrom ? state.session : undefined;
         deliveredNow = msgs.length;
+        const peers = peersOf(key);
+        if (line) {
+          line.live = true;
+          notePeer(key, true, line.checkout?.repos.map((repo) => repo.root) ?? []);
+          deliveredNow = msgs.length;
+        }
         return agentTurns.runAgentTurn({
           taskId,
           role,
           participant: key,
           worldHandle: world as any,
-          ...turnMessages(msgs, 'do'),
+          ...turnMessages(msgs, 'do', line ? key : undefined),
           session: resume,
           ...(carryFrom ? { sessionHome: carryFrom } : {}),
           deliveredMessages: resume ? state.seen : 0,
-          task: liveInput,
+          task: turnTask,
+          ...(line?.checkout ? { agentCheckout: line.checkout } : {}),
+          ...(peers ? { peers } : {}),
           bindings: {
             participant: participantLabel(key),
             agentInstructions: agentInstructions(prompt),
@@ -4551,31 +4770,42 @@ async function softwareDevImpl(
           ...(agentTurnId ? { agentTurnId } : {}),
           ...admission,
         });
-      })));
+      }, line);
+      const ran = line ? await lineStoppable(line, () => lineResolve(line, run))
+        : await stoppableTurn(key, () => withResolve(role, run));
       if (!ran) return undefined;
       turn = ran.value;
     } catch (e) {
       if (isCancellation(e)) throw e;
       log.warn('agent turn failed', { participant: key, e: String(e) });
+      // Its caller hears why, rather than waiting on an agent that is not working.
+      if (line) msgs.push({ id: `failed-${msgs.length}`, role: 'system', ts: Date.now(),
+        to: calledBy[key] && selectorAgent(calledBy[key]!) ? [calledBy[key]!] : [],
+        text: `${participantLabel(key)}'s turn failed: ${clip(innermostMessage(e), 600)}` });
       return undefined;
     } finally {
-      runningParticipant = undefined;
+      if (line?.live) {
+        line.live = false;
+        notePeer(key, false, line.checkout?.repos.map((repo) => repo.root) ?? []);
+      } else if (!line) runningParticipant = undefined;
     }
     const delivered = Math.min(Math.max(turn.delivered ?? deliveredNow, deliveredNow), msgs.length);
     let reply: Message | undefined;
+    let seenNow = delivered;
     if (turn.output?.trim()) {
       reply = { id: `${key}-${msgs.length}`, role: 'agent', author: key, text: turn.output, ts: Date.now(), to: [],
         ...(turn.finalActivity ? { sourceActivity: turn.finalActivity } : {}) };
-      msgs.splice(delivered, 0, reply);
+      seenNow = placeReply(reply, delivered);
     }
     const session = turn.session ?? state.session;
-    participantSessions[key] = { ...(session ? { session } : {}), ...(home ? { home } : {}), seen: delivered + (reply ? 1 : 0) };
+    participantSessions[key] = { ...(session ? { session } : {}), ...(home ? { home } : {}), seen: seenNow };
     // A branch it added (create_branch) is in the world: adopt the handle that
     // names it, as for the main agent's, so Review and landing see it.
     if (multiPrEnabled && turn.worldHandle && patched(PARTICIPANT_WAITS)) world = turn.worldHandle as WorldHandleLike;
     // Someone called it again after its last delivery: it answers that next.
-    if (msgs.slice(participantSessions[key]!.seen).some((m) => addressedTo(m, key)))
-      agentQueue = enqueueAgents(agentQueue, [key]);
+    // (A quiet notice to a concurrent agent is for reading, not a call.)
+    if (msgs.slice(participantSessions[key]!.seen).some((m) => addressedTo(m, key) && !(concurrentAgents && quietNotice(m))))
+      queueAgents([key]);
     if (turn.subTasks?.length) await spawnSubTasks(turn.subTasks, key);
     await startQueuedSubTasks();
     if (turn.subTaskResponses?.length) await applySubTaskResponses(turn.subTaskResponses);
@@ -4615,6 +4845,7 @@ async function softwareDevImpl(
   async function deliverReply(reply: Message | undefined, to: string[], ask = true): Promise<void> {
     if (!reply) return;
     reply.to = [...new Set(to)];
+    capAgentPairs(reply);
     callAgents(reply);
     const people = reply.to.filter((selector) => !selectorAgent(selector));
     if (people.length) await core.recordEvent(taskId, 'task.mentioned', {
@@ -4630,7 +4861,8 @@ async function softwareDevImpl(
     for (;;) {
       // An agent whose stage holds its pause (stagePause) is resumed by that
       // stage, not here.
-      const key = agentQueue.find((queued) => !stagePaused.has(queued));
+      // A concurrent agent runs on its own line instead (`dispatchLines`).
+      const key = agentQueue.find((queued) => !stagePaused.has(queued) && !lineAgent(queued));
       if (key === undefined || cancelled || !world) break;
       if (!participantKeys().includes(key)) { agentQueue = agentQueue.filter((queued) => queued !== key); continue; }
       const resume = { status, waitingFor };
@@ -4664,7 +4896,342 @@ async function softwareDevImpl(
   }
 
   /** Agents queued that the queue would run now: not one its stage resumes. */
-  function agentsQueued(): boolean { return agentQueue.some((queued) => !stagePaused.has(queued)); }
+  function agentsQueued(): boolean { return agentQueue.some((queued) => !stagePaused.has(queued) && !lineAgent(queued)); }
+
+  // ── Concurrent agents: lines, landings, the Review hold ──
+
+  /** Start a line for each concurrent agent called and not on one yet. Runs
+   * for the whole run; the task's cancel ends every line's turn at once. */
+  async function dispatchLines(): Promise<void> {
+    void condition(() => cancelled).then(() => { for (const line of lines.values()) line.scope?.cancel(); });
+    for (;;) {
+      await condition(() => cancelled || nextLine() !== undefined);
+      if (cancelled) return;
+      const line: AgentLine = { key: nextLine()! };
+      lines.set(line.key, line);
+      linesVersion++;
+      void runLine(line);
+    }
+  }
+
+  /** The next agent to start on a line: called, not on one, not held by its
+   * stage, and none starts while continue-as-new drains. */
+  function nextLine(): string | undefined {
+    if (drainingLines || !world || cancelled) return undefined;
+    return agentQueue.find((key) => lineAgent(key) && !lines.has(key) && !stagePaused.has(key));
+  }
+
+  /** Agents at work on lines, or called to: what holds Review and the task's report. */
+  function linesBusy(): boolean {
+    return concurrentAgents && (lines.size > 0 || agentQueue.some((key) => lineAgent(key) && !stagePaused.has(key))
+      || Object.values(landings).some((landing) => landing.state === 'ready'));
+  }
+
+  /**
+   * Agent `line.key`'s line: its turns, one at a time, while it is called —
+   * each in its own checkout, admitted by memory, then settled: work that
+   * merges cleanly waits to land, a conflict goes back to it. Its reply goes
+   * to its caller as from the queue (`runCalledAgents`); a pause it asks for
+   * is watched beside the task, and ends the line until it is over.
+   */
+  async function runLine(line: AgentLine): Promise<void> {
+    const key = line.key;
+    try {
+      while (!cancelled && !line.stop && agentQueue.includes(key) && world) {
+        if (!participantKeys().includes(key)) { agentQueue = agentQueue.filter((queued) => queued !== key); break; }
+        if (!(await admitLine(line))) break;
+        // Its checkout: made at its first turn, refreshed at each (§ Decided 1-2).
+        line.busy = true;
+        await condition(() => landingNow !== key || cancelled);
+        if (cancelled) break;
+        try {
+          line.checkout = await agentCheckouts.prepareAgentCheckout({ taskId, worldHandle: world as WorldHandle, agent: key,
+            from: mainLineTurns > 0 ? 'head' : 'working-tree' });
+        } catch (error) {
+          if (cancelled) break;
+          // No checkout of its own (a world without Git, say): it takes turns
+          // with the others, as before.
+          serialAgents.add(key);
+          msgs.push({ id: `serial-${msgs.length}`, role: 'system', to: [], ts: Date.now(),
+            text: `${participantLabel(key)} could not get its own copy of the code (${clip(innermostMessage(error), 300)}): it takes turns with the others.` });
+          break;
+        }
+        linesVersion++;
+        await publish();
+        const turn = await participantTurn(key, line);
+        linesVersion++;
+        if (cancelled) break;
+        if (line.stop) break;
+        if (!turn) { line.busy = false; continue; }
+        const conflict = await settleLine(line, turn);
+        line.busy = false;
+        linesVersion++;
+        // Handed back: it is not done, so its caller hears from it when it is.
+        if (conflict) { await publish(); continue; }
+        const caller = calledBy[key];
+        if (await participantPauses(key, turn)) { await publish(); continue; }
+        delete calledBy[key];
+        await deliverReply(turn.reply, caller ? [caller] : [], false);
+        await publish();
+      }
+    } catch (error) {
+      if (!cancelled && !isCancellation(error)) {
+        log.warn('agent line failed', { participant: key, e: String(error) });
+        // Not started again on its own: the next message to it calls it.
+        agentQueue = agentQueue.filter((queued) => queued !== key);
+        msgs.push({ id: `line-failed-${msgs.length}`, role: 'system', to: [], ts: Date.now(),
+          text: `${participantLabel(key)} stopped: ${clip(innermostMessage(error), 300)}` });
+      }
+    } finally {
+      if (line.stop && !cancelled) {
+        noteStopped(key, line.stop);
+        delete calledBy[key];
+      }
+      lines.delete(key);
+      linesVersion++;
+    }
+    if (!cancelled) await publish();
+  }
+
+  /** A second or later live turn starts only with LINE_MIN_FREE_MB free in
+   * the world (§ Decided 3): two harnesses and a build in a small computer
+   * would kill both. Meanwhile the agent shows "Waiting for memory", checked
+   * again when a turn ends and every minute. False when stopped or cancelled. */
+  async function admitLine(line: AgentLine): Promise<boolean> {
+    for (;;) {
+      if (cancelled || line.stop) return false;
+      const others = mainLineTurns + [...lines.values()].filter((other) => other !== line && other.live).length;
+      if (!others) break;
+      let freeMb: number | undefined;
+      try { ({ freeMb } = await agentCheckouts.worldFreeMemory({ taskId, worldHandle: world as WorldHandle })); }
+      catch { freeMb = undefined; }
+      if (freeMb === undefined || freeMb >= LINE_MIN_FREE_MB) break;
+      line.turn = { turnId: `${taskId}:${line.key}:memory`, state: 'waiting-memory' };
+      line.wait = { kind: 'agentSlot', summary: 'Waiting for memory',
+        detail: `${freeMb} MB free; another agent starts at ${LINE_MIN_FREE_MB} MB. A bigger computer runs more at once.` };
+      linesVersion++;
+      await publish();
+      const version = linesVersion;
+      const main = mainLineTurns;
+      await condition(() => cancelled || !!line.stop || linesVersion !== version || mainLineTurns < main, '60 seconds');
+    }
+    if (line.turn?.state === 'waiting-memory') { line.turn = undefined; line.wait = undefined; }
+    return !cancelled && !line.stop;
+  }
+
+  /** A concurrent agent's turn so its own Stop ends it: undefined when stopped. */
+  async function lineStoppable<T>(line: AgentLine, fn: () => Promise<T>): Promise<{ value: T } | undefined> {
+    try {
+      return { value: await fn() };
+    } catch (e) {
+      if (cancelled || !line.stop) throw e;
+      return undefined;
+    }
+  }
+
+  /** A concurrent agent's failures: an outage of the world waits and tries
+   * again, a provider limit re-leases another login; anything else ends its
+   * turn, and its caller is told (participantTurn). It never escalates the
+   * task: the main line's stages are not its to change. */
+  async function lineResolve<T>(line: AgentLine, run: () => Promise<T>): Promise<T> {
+    let infra = 0;
+    let limits = 0;
+    for (;;) {
+      try {
+        return await run();
+      } catch (err) {
+        if (cancelled || line.stop || isCancellation(err)) throw err;
+        const limit = limitFailureClassification(err);
+        if (limit?.limited && !limit.hard && !limit.taskScoped && limits++ < 3) continue;
+        if (!isInfraFailure(err) || infra >= INFRA_BACKOFF_MS.length) throw err;
+        const wait = INFRA_BACKOFF_MS[infra++]!;
+        line.wait = { kind: 'retry', detail: `Retry ${infra} of ${INFRA_BACKOFF_MS.length}`, until: Date.now() + wait };
+        await publish();
+        await condition(() => cancelled || !!line.stop, wait);
+        line.wait = undefined;
+        if (cancelled || line.stop) throw new Cancelled();
+      }
+    }
+  }
+
+  /** After agent `line.key`'s turn: commit what it left and check it against
+   * the checkout. Clean work waits to land (the main agent, if working, is
+   * told live); a conflict goes back to it. True when handed back. */
+  async function settleLine(line: AgentLine, turn: AgentTurnResult & { reply?: Message }): Promise<boolean> {
+    const key = line.key;
+    const label = participantLabel(key);
+    const branch = line.checkout?.repos[0]?.branch;
+    let settled: AgentSettle;
+    try {
+      settled = await agentCheckouts.settleAgentCheckout({ taskId, worldHandle: world as WorldHandle, agent: key,
+        message: `${label}: ${clip(turn.reply?.text.split('\n').find((text) => text.trim())?.trim() ?? 'its work', 72)}` });
+    } catch (error) {
+      if (cancelled || isCancellation(error)) throw error;
+      msgs.push({ id: `settle-${msgs.length}`, role: 'system', to: [], ts: Date.now(),
+        text: `${label}'s work could not be checked (${clip(innermostMessage(error), 300)}): it stays in its checkout${branch ? ` on ${branch}` : ''}.` });
+      return false;
+    }
+    if (settled.state === 'nothing') { delete landings[key]; return false; }
+    if (settled.state === 'conflict') return handBack(key, settled.files, settled.conflicts ?? [], branch);
+    landings[key] = { state: 'ready', files: settled.files.length, rounds: 0, ...(branch ? { branch } : {}) };
+    if (mainLineTurns > 0) msgs.push({ id: `${QUIET_NOTICE}ready-${msgs.length}`, role: 'system', to: [agentSelector(MAIN_AGENT)], ts: Date.now(),
+      text: `${label}'s work is ready (${filesText(settled.files.length)}${branch ? `, branch ${branch}` : ''}): it lands in your checkout when your turn ends`
+        + `${branch ? `; \`git merge ${branch}\` takes it now` : ''}.` });
+    return false;
+  }
+
+  /** A conflict goes back to the agent whose work lands, in its own checkout
+   * where the merge is left in progress; after LANDING_ROUNDS rounds in a row
+   * its caller decides and the work stays on its branch. True when handed back. */
+  function handBack(key: string, files: string[], conflicts: string[], branch: string | undefined): boolean {
+    const label = participantLabel(key);
+    const rounds = (landings[key]?.state === 'conflict' ? landings[key]!.rounds : 0) + 1;
+    landings[key] = { state: 'conflict', files: files.length, conflicts, rounds, ...(branch ? { branch } : {}) };
+    linesVersion++;
+    const where = conflicts.length ? conflicts.slice(0, 8).map((file) => `\`${file}\``).join(', ')
+      + (conflicts.length > 8 ? ` and ${conflicts.length - 8} more` : '') : 'its files';
+    if (rounds > LANDING_ROUNDS) {
+      const caller = calledBy[key];
+      msgs.push({ id: `conflict-${msgs.length}`, role: 'system', ts: Date.now(), to: caller && selectorAgent(caller) ? [caller] : [],
+        text: `${label}'s work still conflicts with the task's branch in ${where} after ${LANDING_ROUNDS} tries: it stays on ${branch ?? 'its branch'}, not merged.` });
+      return false;
+    }
+    msgs.push({ id: `conflict-${msgs.length}`, role: 'system', to: [agentSelector(key)], ts: Date.now(),
+      text: `${label}'s work conflicts with the task's branch in ${where}: back to ${label}. `
+        + 'The merge is in progress in your checkout: resolve it, commit, and end your turn.' });
+    queueAgents([key]);
+    return true;
+  }
+
+  /** The next agent whose work may land now: only in Do, while no main-line
+   * turn works in the checkout (a paused main agent is not working) and its
+   * own line is not preparing or in a turn. */
+  function landable(): string | undefined {
+    if (!concurrentAgents || !world || cancelled || stage !== 'do' || mainLineTurns > 0 || landingNow) return undefined;
+    return Object.keys(landings).find((key) => landings[key]!.state === 'ready' && !lines.get(key)?.busy
+      && (landRetryAt[key] ?? 0) <= Date.now());
+  }
+
+  /** Land every agent's ready work in the task's checkout. The main line calls
+   * it where it waits or before it works, so nothing else uses the checkout
+   * meanwhile; a conflict found now (the checkout moved) goes back too. */
+  async function landReady(): Promise<void> {
+    for (let key = landable(); key !== undefined; key = landable()) {
+      const label = participantLabel(key);
+      const branch = landings[key]!.branch;
+      landingNow = key;
+      let landed: AgentLanded | undefined;
+      try {
+        landed = await agentCheckouts.landAgentCheckout({ taskId, worldHandle: world as WorldHandle, agent: key, label });
+      } catch (error) {
+        if (cancelled || isCancellation(error)) throw error;
+        // Not now (the checkout has a merge in progress, say): it stays ready,
+        // tried again a minute later at the main line's next wait or turn.
+        if (!landRetryAt[key]) msgs.push({ id: `${QUIET_NOTICE}landing-${msgs.length}`, role: 'system', to: [], ts: Date.now(),
+          text: `${label}'s work could not land yet (${clip(innermostMessage(error), 300)}): tavya tries again.` });
+        landRetryAt[key] = Date.now() + 60_000;
+      } finally {
+        landingNow = undefined;
+      }
+      if (landed) delete landRetryAt[key];
+      if (landed?.state === 'landed') {
+        delete landings[key];
+        changedFilesStale = true;
+        msgs.push({ id: `landed-${msgs.length}`, role: 'system', to: [], ts: Date.now(),
+          text: `${label}'s work landed · ${filesText(landed.files.length)}` });
+      } else if (landed?.state === 'conflict') handBack(key, landed.files, landed.conflicts ?? [], branch);
+      else if (landed) delete landings[key];
+      linesVersion++;
+      await publish();
+    }
+  }
+
+  /** The task is ending: stop every concurrent agent's turn and wait (at
+   * most two minutes) for each to stop, so nothing works in a world that is
+   * about to go; say which agents' work never landed (it stays on its branch). */
+  async function endLines(why: 'landed' | 'cancelled'): Promise<void> {
+    if (!concurrentAgents) return;
+    drainingLines = true;
+    for (const line of lines.values()) {
+      line.stop ??= {};
+      line.scope?.cancel();
+    }
+    agentQueue = agentQueue.filter((key) => !lineAgent(key));
+    if (lines.size) await condition(() => !lines.size, '2 minutes');
+    const unlanded = Object.entries(landings).filter(([, landing]) => landing.files > 0);
+    if (unlanded.length && why === 'landed') msgs.push({ id: `unlanded-${msgs.length}`, role: 'system', to: [], ts: Date.now(),
+      text: unlanded.map(([key, landing]) => `${participantLabel(key)}'s work did not land: it stays on ${landing.branch ?? 'its branch'}.`).join('\n') });
+  }
+
+  type TurnPeer = { agent: string; label: string; roots: Array<{ name: string; root: string }> };
+  /** The other agents working in this world as agent `key`'s turn starts,
+   * and their trees (concurrent agents; its prompt lists them read-only): the
+   * task checkout while a main-line turn works, and each live line's worktree. */
+  function peersOf(key: string): TurnPeer[] | undefined {
+    if (!concurrentAgents || !world) return undefined;
+    const peers: TurnPeer[] = [];
+    if (lineAgent(key) ? mainLineTurns > 0 : false)
+      peers.push({ agent: MAIN_AGENT, label: participantLabel(MAIN_AGENT),
+        roots: worldRepos(world as WorldHandle).map((repo) => ({ name: repo.name, root: repo.root })) });
+    for (const line of lines.values()) if (line.key !== key && line.live && line.checkout)
+      peers.push({ agent: line.key, label: participantLabel(line.key), roots: line.checkout.repos.map((repo) => ({ name: repo.name, root: repo.root })) });
+    return peers.length ? peers : undefined;
+  }
+
+  /** Tell every other agent working now that agent `key` started or stopped
+   * working beside them, and where its tree is (read-only to them). Quiet:
+   * it reaches them live and wakes no one. */
+  function notePeer(key: string, started: boolean, roots: string[]): void {
+    const to = [...(mainLineTurns > 0 && key !== MAIN_AGENT ? [MAIN_AGENT] : []),
+      ...[...lines.values()].filter((line) => line.key !== key && line.live).map((line) => line.key)];
+    if (!to.length) return;
+    const label = participantLabel(key);
+    msgs.push({ id: `${QUIET_NOTICE}peer-${msgs.length}`, role: 'system', to: to.map(agentSelector), ts: Date.now(),
+      text: started ? `${label} started working in ${roots.map((root) => `\`${root}\``).join(', ')} (read-only to you: read its files, \`git -C <path> diff\` shows its uncommitted edits).`
+        : `${label} stopped working${roots.length ? `; its tree stays at ${roots.map((root) => `\`${root}\``).join(', ')}` : ''}.` });
+  }
+
+  /** What the task shows while it waits for concurrent agents at work. */
+  function linesWaitView(): NonNullable<TaskView['waitingFor']> {
+    const first = [...lines.keys()][0] ?? agentQueue.find(lineAgent) ?? Object.keys(landings)[0];
+    return { kind: 'subagent', summary: `Waiting for ${first ? participantLabel(first) : 'the agents'}`, ...(first ? { participant: first } : {}) };
+  }
+
+  /** Continue-as-new only at a moment with no live line (§ 4): while lines
+   * work it waits for a later boundary, and only once history has grown twice
+   * as far does it stop starting lines and wait for the live ones to end. */
+  async function linesDrained(): Promise<boolean> {
+    if (!concurrentAgents || (!lines.size && landingNow === undefined)) return true;
+    const grown = workflowInfo().historyLength - runStart.events;
+    if (grown < 2 * (input.continueAfterEvents ?? CONTINUE_AFTER_EVENTS)) return false;
+    drainingLines = true;
+    await condition(() => cancelled || (!lines.size && landingNow === undefined));
+    return !cancelled;
+  }
+
+  /** open_pr while agents still work (concurrent agents): Review starts once
+   * every running agent turn has ended and its work landed. Paused agents do
+   * not hold it, nor does work handed back LANDING_ROUNDS times. Ends early
+   * when the main agent has something to read. */
+  async function reviewAfterLines(): Promise<void> {
+    while (linesBusy() && !cancelled && !mainUnread()) {
+      await landReady();
+      if (!linesBusy()) break;
+      const first = [...lines.keys()][0] ?? agentQueue.find(lineAgent) ?? Object.keys(landings)[0];
+      status = 'waiting';
+      waitingFor = { kind: 'subagent', summary: `Review after ${first ? participantLabel(first) : 'the agents'}`,
+        ...(first ? { participant: first } : {}) };
+      await publish();
+      const version = linesVersion;
+      // Work that could not land yet is tried again within a minute.
+      const retry = Object.keys(landRetryAt).length > 0;
+      const wake = () => cancelled || linesVersion !== version || landable() !== undefined || mainUnread();
+      if (retry) await condition(wake, '1 minute');
+      else await condition(wake);
+    }
+    waitingFor = undefined;
+    if (changedFilesStale) await refreshChangedFiles();
+  }
 
   /** Waits of agents other than the main one, beside the task's (PARTICIPANT_WAITS). */
   function agentsWaiting(): boolean { return Object.keys(participantWaits).some((key) => !stagePaused.has(key)); }
@@ -4742,7 +5309,7 @@ async function softwareDevImpl(
       endParticipantWait(key);
       msgs.push({ id: `wait-${msgs.length}`, role: 'user', to: [agentSelector(key)], ts: Date.now(),
         text: note ?? '(Resumed: your pause is over.)' });
-      agentQueue = enqueueAgents(agentQueue, [key], runningParticipant);
+      queueAgents([key], runningParticipant);
       await publish();
     }, (error) => {
       if (isCancellation(error)) return;
@@ -4751,7 +5318,7 @@ async function softwareDevImpl(
       endParticipantWait(key);
       msgs.push({ id: `wait-${msgs.length}`, role: 'user', to: [agentSelector(key)], ts: Date.now(),
         text: `(Resumed: tavya could not keep watching your pause: ${String(error).slice(0, 300)}. Call pause again to keep waiting.)` });
-      agentQueue = enqueueAgents(agentQueue, [key], runningParticipant);
+      queueAgents([key], runningParticipant);
     });
   }
 
@@ -4792,7 +5359,7 @@ async function softwareDevImpl(
     if (routedInputResponder && liveResponder?.kind === 'agent' && key !== 'responder' && participantKeys().includes('responder')) {
       question.to = [agentSelector('responder')];
       calledBy.responder = agentSelector(key);
-      agentQueue = enqueueAgents(agentQueue, ['responder'], runningParticipant);
+      queueAgents(['responder'], runningParticipant);
       return { kind: 'responder', detail, items };
     }
     const audience = liveResponder?.kind === 'human' && liveResponder.audience?.length ? [...liveResponder.audience] : ['@creator'];
@@ -4834,7 +5401,7 @@ async function softwareDevImpl(
       const reminder = unattendedJobsReminder(turn);
       if (reminder && patched(PARTICIPANT_WAITS)) {
         msgs.push({ id: `jobs-${msgs.length}`, role: 'user', to: [agentSelector(key)], text: reminder, ts: Date.now() });
-        agentQueue = enqueueAgents(agentQueue, [key]);
+        queueAgents([key]);
       }
       return false;
     }
@@ -4913,13 +5480,17 @@ async function softwareDevImpl(
    * for the main agent, which called it) would miss the report. */
   async function waitForAgents(): Promise<void> {
     const decided = () => cancelled || mainUnread() || prRequested || raises.length > 0 || settled.length > 0;
-    while (!decided() && (agentsWaiting() || agentsQueued())) {
+    // Concurrent agents at work hold it too (linesBusy), as their pauses do.
+    const busy = () => agentsWaiting() || agentsQueued() || linesBusy();
+    while (!decided() && busy()) {
       if (agentsQueued()) { await runCalledAgents(); continue; }
       const version = participantWaitsVersion;
+      const lineVersion = linesVersion;
       status = 'waiting';
-      waitingFor = agentsWaitView();
+      waitingFor = agentsWaiting() ? agentsWaitView() : linesWaitView();
       await publish();
-      await waitServing(() => decided() || agentsQueued() || !agentsWaiting() || participantWaitsVersion !== version);
+      await waitServing(() => decided() || agentsQueued() || !busy() || participantWaitsVersion !== version || linesVersion !== lineVersion,
+        Object.keys(landRetryAt).length ? 60_000 : undefined);
     }
     waitingFor = undefined;
   }
@@ -5006,12 +5577,14 @@ async function softwareDevImpl(
       }
     }
     for (;;) {
-      const wake = () => ready() || (agentsQueued() && !cancelled) || landed();
+      // Concurrent agents' finished work lands while the main line waits.
+      const wake = () => ready() || (agentsQueued() && !cancelled) || landed() || landable() !== undefined;
       const woke = deadline === undefined ? (await condition(wake), true)
         : await condition(wake, Math.max(0, deadline - Date.now()));
       if (ready()) return true;
       if (!woke) return false;
       if (landed()) { await refreshChangedFiles(); continue; }
+      if (landable() !== undefined) { await landReady(); continue; }
       await runCalledAgents();
     }
   }
@@ -5579,7 +6152,7 @@ Inspect the complete current diff and specifically compare its delta from the re
     const infrastructure = isInfraFailure(err) && patched(SUBTASK_PREPARE_WAITS_FOR_WORLD);
     if (!infrastructure) tell();
     if (stage === 'do' && !infrastructure) {
-      if (addressed) agentQueue = enqueueAgents(agentQueue, [requester]);
+      if (addressed) queueAgents([requester]);
       await publish();
       return;
     }
@@ -5742,7 +6315,8 @@ Inspect the complete current diff and specifically compare its delta from the re
         ...(error ? { error } : {}),
         counters: { responderRounds, subtaskNags, subagentNudges, shellNudges, landingWatchSequence, resourceReviewSequence },
         ...(multiAgent ? { participants: { sessions: participantSessions, queue: agentQueue, calledBy, revisions: automatedRevisions,
-          ...(carriedWaits() ? { waits: carriedWaits() } : {}), ...(parentAsker ? { parentAsker } : {}) } } : {}),
+          ...(carriedWaits() ? { waits: carriedWaits() } : {}), ...(parentAsker ? { parentAsker } : {}),
+          ...(concurrentAgents ? { landings, pairs: pairCounts, serialAgents: [...serialAgents] } : {}) } } : {}),
       },
     } };
   }
@@ -6090,6 +6664,8 @@ Inspect the complete current diff and specifically compare its delta from the re
   };
   /** v1.30: the agent finished and every pull request it opened has settled. */
   let pullRequestsSettled = false;
+  // Concurrent agents start on their own lines from here on, as they are called.
+  if (concurrentAgents) void dispatchLines();
   proposalCycle: for (;;) {
   // ── Do ⇄ Needs input ⇒ PR ⇄ Review ──
   if (!restoredReviewApproved
@@ -6119,6 +6695,9 @@ Inspect the complete current diff and specifically compare its delta from the re
     // review that returned here) speaks before the main agent's next turn.
     await runCalledAgents();
     if (cancelled) return await abort();
+    // Concurrent agents' finished work lands before the main agent works again.
+    await landReady();
+    if (cancelled) return await abort();
     // Learned from the world (the store's handle), never the creation-time snapshot.
     if (adoptsAttachedRepositories && world && patched(ADOPT_ATTACHED_REPOSITORIES)) {
       const adopted: AdoptedRepositories | undefined = await enrollment.adoptAttachedRepositories(world as WorldHandle, taskId);
@@ -6134,8 +6713,9 @@ Inspect the complete current diff and specifically compare its delta from the re
         if (cancelled) return await abort();
       }
     }
-    if (continuesAsNew && historyGrown() && patched('software-dev-continue-as-new-v1')) {
+    if (continuesAsNew && historyGrown() && patched('software-dev-continue-as-new-v1') && await linesDrained()) {
       await continueRun();
+      drainingLines = false;
       if (cancelled) return await abort();
     }
 
@@ -6278,8 +6858,13 @@ Inspect the complete current diff and specifically compare its delta from the re
           // Agents called while the main agent is paused run now; its pause goes
           // on unless what they say is for it.
           // A pull request landing meanwhile refreshes "Changed files".
-          serveable: () => (multiAgent && agentsQueued() && !cancelled) || (changedFilesStale && !cancelled),
-          serve: async () => { if (changedFilesStale && !cancelled) await refreshChangedFiles(); else await runCalledAgents(); },
+          // A paused main agent is not working: concurrent agents' work lands.
+          serveable: () => (multiAgent && agentsQueued() && !cancelled) || (changedFilesStale && !cancelled) || landable() !== undefined,
+          serve: async () => {
+            if (changedFilesStale && !cancelled) await refreshChangedFiles();
+            else if (landable() !== undefined) await landReady();
+            else await runCalledAgents();
+          },
         }).finally(() => { if (multiAgent) turnOwners.pop(); });
         // Only the edit ended it: ask again, by the new route.
         if (rerouting() && !cancelled && !mainUnread() && !raises.length && !settled.length && !prRequested && !halted()
@@ -6676,7 +7261,7 @@ Inspect the complete current diff and specifically compare its delta from the re
         // task's finished report while it waits. The task waits for it, as
         // for sub-tasks, and the main agent hears what it says to it
         // (PARTICIPANT_WAITS; #1260's report rule must not fire under it).
-        if (!prRequested && turnFinished && !turn.raise && !permanentCoordinator && !mainUnread() && (agentsWaiting() || agentsQueued())
+        if (!prRequested && turnFinished && !turn.raise && !permanentCoordinator && !mainUnread() && (agentsWaiting() || agentsQueued() || linesBusy())
           && patched(PARTICIPANT_WAITS)) {
           await waitForAgents();
           if (cancelled) return await abort();
@@ -6799,6 +7384,15 @@ Inspect the complete current diff and specifically compare its delta from the re
             status = 'active';
             continue;
           }
+        }
+
+        // Agents still at work (concurrent agents): Review starts once their
+        // turns have ended and their work has landed; paused ones do not hold it.
+        if (linesBusy()) {
+          await reviewAfterLines();
+          if (cancelled) return await abort();
+          status = 'active';
+          if (mainUnread()) { stage = 'do'; continue; }
         }
 
         // Several branches: the agent finished. The task's own repositories —
@@ -8134,6 +8728,7 @@ Inspect the complete current diff and specifically compare its delta from the re
     };
   }
   if (fullWorld) { world = fullWorld; fullWorld = undefined; }
+  await endLines('landed');
   stage = 'done';
   status = 'done';
   // What it proposed has landed: "Changed files" no longer lists it.
@@ -8181,6 +8776,7 @@ Inspect the complete current diff and specifically compare its delta from the re
   async function abort() {
     // Whatever happens to the world now happens to all of it.
     if (fullWorld) { world = fullWorld; fullWorld = undefined; }
+    await endLines('cancelled');
     if (finishing) return await finish();
     terminalOrigin = stage;
     stage = 'cancelled';

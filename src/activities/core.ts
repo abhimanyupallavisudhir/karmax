@@ -776,6 +776,10 @@ export interface RunAgentTurnArgs {
    * there (directory, World section of the prompt, `PORT`, `TAVYA_AGENT`);
    * `worldHandle` stays the world's. */
   agentCheckout?: import('../domain/types.js').AgentCheckout;
+  /** Concurrent agents: the other agents working in this world as the turn
+   * starts, and their trees (read-only to this agent): the task checkout
+   * (`do`) and each live Agent N's worktrees. Its prompt lists them. */
+  peers?: Array<{ agent: string; label: string; roots: Array<{ name: string; root: string }> }>;
 }
 
 export interface PrepareChildArgs {
