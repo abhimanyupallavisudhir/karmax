@@ -8800,6 +8800,29 @@ export class Store {
     });
   }
 
+  /** Changes only the fields `patch` names: a value sets one, null removes it
+   * (the scope then inherits it); every other stored field stays as it was.
+   * Shared fields named for a workflow row change in the shared row, where they
+   * live (SHARED_SETTING_NAMES). One transaction under the row's lock, so two
+   * saves of different fields at once both land; the result is checked as a
+   * full save is (setSettings). */
+  async patchSettings(scopeKey: string, workflow: string, patch: Record<string, unknown>): Promise<void> {
+    return this.db.transaction(async () => {
+      const { own, shared } = splitSharedSettings(workflow, patch);
+      const parts = [[workflow, own], [COMMON_SETTINGS_WORKFLOW, shared]] as const;
+      for (const [row, changes] of parts) {
+        if (!Object.keys(changes).length) continue;
+        (await this.db.lock(`settings:${scopeKey}:${row}`));
+        const next = { ...(await this.getSettings(scopeKey, row)) };
+        for (const [key, value] of Object.entries(changes)) {
+          if (value === null || value === undefined) delete next[key];
+          else next[key] = value;
+        }
+        (await this.setSettings(scopeKey, row, next));
+      }
+    });
+  }
+
   async setSettings(scopeKey: string, workflow: string, requested: Record<string, unknown>) {
     return this.db.transaction(async () => {
     let values = requested; // per attempt: a retried transaction re-runs this callback

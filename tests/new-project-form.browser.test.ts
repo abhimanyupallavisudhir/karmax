@@ -34,7 +34,7 @@ async function form(options: { github?: boolean; hosted?: boolean; hostsReposito
     if (method === 'POST' && path === '/api/organizations/o/github/refresh')
       return { repositories: options.refreshed ?? options.repositories ?? [site], count: (options.refreshed ?? []).length };
     if (method === 'POST' && path === '/api/projects/n/secrets') return { imported: ['API_KEY'] };
-    if (method === 'PUT' && path === '/api/projects/n/environment') return { spec: body };
+    if (method === 'PATCH' && path === '/api/projects/n/environment') return { spec: body };
     return undefined;
   }, { projects, meta: { ...(options.hosted ? { hosted: true, hostLocal: false } : {}),
     ...(options.hostsRepositories ? { hostsRepositories: true } : {}) } }) });
@@ -135,7 +135,7 @@ describe('New project form', () => {
       body: { name: 'Clients/Site', config: {}, repos: ['git@github.com:acme/site.git'] } });
     expect(writes.slice(1)).toEqual(expect.arrayContaining([
       { method: 'POST', path: '/api/projects/n/secrets', body: { env: 'API_KEY=abc' } },
-      { method: 'PUT', path: '/api/projects/n/environment', body: { setup: [], install: { site: ['npm ci'] }, boot: [] } },
+      { method: 'PATCH', path: '/api/projects/n/environment', body: { setup: [], install: { site: ['npm ci'] }, boot: [] } },
     ]));
     expect(writes).toHaveLength(3);
     expect(ui.errors).toEqual([]);

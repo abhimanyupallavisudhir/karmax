@@ -125,7 +125,7 @@ export const PLATFORM_API_CATALOG = {
     'DELETE /api/projects/:projectId/secrets/:name',
     'POST /api/projects/:projectId/secrets/values (project:secret:use; body {names?}; plaintext values for your own machine, audited per name; what `tavya run` injects)',
     'GET|POST|DELETE /api/projects/:projectId/services', 'GET /api/projects/:projectId/services/compose-import',
-    'GET|PUT /api/projects/:projectId/environment', 'GET /api/projects/:projectId/environment/proposal',
+    'GET|PUT|PATCH /api/projects/:projectId/environment (PATCH {image?, setup?, install?: {repo: commands}, boot?, includeDocker?} changes only the fields it names, install per repository, an empty value clears one; PUT replaces the recipe and is refused when it leaves out a stored field unless If-Match names its GET\'s ETag)', 'GET /api/projects/:projectId/environment/proposal',
     'POST /api/projects/:projectId/environment/build',
     'GET /api/projects/:projectId/environment/ready-image — the project\'s ready image per provider (a snapshot of a set-up computer new tasks start from: wiki features/ready-images)',
     'POST /api/projects/:projectId/environment/ready-image/rebuild — {provider?}: build it again within a minute',
@@ -160,7 +160,7 @@ export const PLATFORM_API_CATALOG = {
     'GET|POST /api/organizations/:organizationId/teams', 'PATCH|DELETE /api/organizations/:organizationId/teams/:teamId',
     'GET|POST /api/organizations/:organizationId/teams/:teamId/members',
     'DELETE /api/organizations/:organizationId/teams/:teamId/members/:userId',
-    'GET|PUT /api/organizations/:organizationId/settings/:workflow (organization:read/edit; Administrator authority)',
+    'GET|PUT|PATCH /api/organizations/:organizationId/settings/:workflow (organization:read/edit; Administrator authority; PATCH changes only the fields it names, null = inherit again; PUT replaces the row, refused when it leaves out a stored field unless If-Match names its GET\'s ETag)',
     ...(EXPLANATIONS_ENABLED ? ['GET|PUT /api/organizations/:organizationId/explanation-settings'] : []),
   ],
   sourceControl: [
@@ -312,7 +312,7 @@ export const PLATFORM_API_CATALOG = {
     'GET|PUT /api/profiles', 'DELETE /api/profiles/:id',
     'GET /api/models|schema|events/catalog|contributions', 'GET /api/defaults/:projectId/:workflow',
     'GET /api/models/benchmarks (Artificial Analysis intelligence, cost per answer and time of each runnable provider:model:effort)',
-    'GET|PUT /api/settings/global/:workflow (shared installation; settings:read/write; God authority)', 'GET|PUT /api/settings/project/:projectId/:workflow',
+    'GET|PUT|PATCH /api/settings/global/:workflow (shared installation; settings:read/write; God authority)', 'GET|PUT|PATCH /api/settings/project/:projectId/:workflow (PATCH {values} changes only the fields it names, null = inherit again, and keeps every other stored field — use it to change a setting; the same field saved twice: the last save wins. PUT {values} replaces the row: refused (409) when it leaves out a stored field, unless it sends If-Match with the ETag its GET answered (412 once the row changed). The same holds for every settings row route and PUT|PATCH /api/projects/:id/environment)',
     ...(EXPLANATIONS_ENABLED ? ['GET|PUT /api/projects/:projectId/explanation-settings'] : []),
 
     'POST /api/skills',
