@@ -1,0 +1,37 @@
+{
+  "at": "2026-12-09T07:33:42.473Z",
+  "src": "/tmp/kbase",
+  "host": {
+    "cpus": 8,
+    "memoryGb": 8
+  },
+  "git": {
+    "commits": 20000,
+    "root": {
+      "folder": "big",
+      "entries": 5001,
+      "datedFirst": 0,
+      "dated": 0,
+      "coldMs": 34.2,
+      "completeMs": 68.5,
+      "warmMs": 28.3
+    },
+    "other": {
+      "folder": "big/other",
+      "entries": 50,
+      "datedFirst": 0,
+      "dated": 0,
+      "coldMs": 25.6,
+      "completeMs": 52.3,
+      "warmMs": 24.4
+    }
+  },
+  "data": {
+    "folder": "photos",
+    "entries": 50000,
+    "dated": 0,
+    "importMs": 5666.1,
+    "coldMs": 1914,
+    "warmMs": 22
+  }
+}

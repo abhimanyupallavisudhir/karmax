@@ -5671,6 +5671,60 @@ pre.files-term-screen:focus { box-shadow: inset 0 0 0 2px var(--accent-weak); }
 .files-badge { flex: none; padding: 1px 7px; border-radius: 999px; background: var(--surface-2); color: var(--ink-3); font-size: var(--fs-11); }
 .mount-data .files-badge { background: var(--merged-weak); color: var(--merged); }
 .files-size { flex: none; color: var(--ink-3); font-size: var(--fs-12); font-variant-numeric: tabular-nums; }
+/* Columns, sort and views (wiki features/project-files § Columns, sort and views):
+   Name · Modified · Size, the same widths in the header and every row. */
+.files-body { --files-modified-w: 132px; --files-size-w: 72px; }
+.files-row > .files-modified, .files-row > .files-size { width: var(--files-modified-w); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.files-row > .files-size { width: var(--files-size-w); text-align: right; }
+.files-modified { flex: none; color: var(--ink-3); font-size: var(--fs-12); font-variant-numeric: tabular-nums; }
+.files-head { display: flex; align-items: center; gap: 12px; padding: 6px 16px 5px 6px; border-bottom: 1px solid var(--line); }
+/* The row's ⋯ (the console's) has a place in the header too. */
+.files-body[data-managed] .files-head:not(.files-grid-head)::after { content: ""; flex: none; width: 20px; }
+.files-col { flex: none; display: inline-flex; align-items: center; gap: 4px; padding: 2px 0; border: 0; background: none;
+  color: var(--ink-3); font: inherit; font-size: var(--fs-12); font-weight: 500; text-align: left; white-space: nowrap; }
+.files-head .files-col-name { flex: 1; min-width: 0; padding-left: 36px; }
+.files-head .files-col-modified { width: var(--files-modified-w); }
+.files-head .files-col-size { width: var(--files-size-w); justify-content: flex-end; }
+button.files-col { cursor: pointer; border-radius: 4px; }
+button.files-col:hover { color: var(--ink); }
+button.files-col:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.files-col.sorted { color: var(--ink); font-weight: 600; }
+.files-sort-arrow { font-size: var(--fs-11); }
+/* Grid: tiles with pictures; its sort is the header's three, as a compact strip. */
+.files-grid-head { justify-content: flex-end; gap: 14px; border-bottom: 0; padding: 8px 14px 0; }
+.files-grid-head .files-col { width: auto; }
+.files-grid-head .files-col-name { flex: none; padding-left: 0; }
+.files-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(132px, 1fr)); gap: 10px; padding: 10px 12px 12px; }
+.files-row.files-tile { position: relative; display: block; padding: 0; border-radius: 8px; }
+.files-row.files-tile + .files-row.files-tile { border-top: 0; }
+.files-row.files-tile:hover { background: var(--surface-2); }
+.files-tile .files-link { flex-direction: column; align-items: stretch; gap: 6px; padding: 6px; border-radius: 8px; }
+.files-tile-media { position: relative; display: grid; place-items: center; aspect-ratio: 4 / 3; overflow: hidden; border: 1px solid var(--line);
+  border-radius: 6px; background: var(--surface-2); color: var(--ink-3); }
+.files-tile-icon svg { width: 34px; height: 34px; stroke-width: 1.4; }
+.files-tile.kind-directory .files-tile-icon, .files-tile.kind-submodule .files-tile-icon { color: var(--accent); }
+.files-tile.mount-data .files-tile-icon { color: var(--merged); }
+.files-tile-type { font: 700 var(--fs-13)/1 var(--font-mono); letter-spacing: .06em; }
+.files-tile-media .files-thumb { position: absolute; inset: 0; left: 0; top: 0; width: 100%; height: 100%; border-radius: 0; object-fit: cover; }
+.files-tile-media.has-thumb .files-tile-type { visibility: hidden; }
+.files-tile-play { position: absolute; right: 6px; bottom: 6px; display: grid; place-items: center; width: 22px; height: 22px; border-radius: 50%;
+  background: rgb(0 0 0 / .55); color: #fff; font-size: 10px; }
+.files-tile .files-name { text-align: center; }
+.files-tile .files-badge { align-self: center; }
+.files-tile .files-more { position: absolute; top: 10px; right: 10px; margin: 0; background: var(--surface); box-shadow: 0 0 0 1px var(--line); }
+.files-row.files-tile.selected .files-tile-media { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent); }
+/* Photos: dense squares, a group per day. */
+.files-photos { padding: 4px 12px 12px; }
+.files-day-title { margin: 10px 2px 6px; color: var(--ink-2); font-size: var(--fs-12); font-weight: 600; }
+.files-photo-grid { grid-template-columns: repeat(auto-fill, minmax(118px, 1fr)); gap: 4px; padding: 0; }
+.files-photo-grid .files-link { padding: 0; gap: 0; }
+.files-photo-grid .files-row.files-tile { border-radius: 4px; }
+.files-photo-grid .files-tile-media { aspect-ratio: 1; border-radius: 4px; }
+.files-photo-grid .files-more { top: 4px; right: 4px; width: 22px; height: 22px; background: rgb(0 0 0 / .45); color: #fff; box-shadow: none; }
+.files-photo-grid .files-more:hover { background: rgb(0 0 0 / .65); color: #fff; }
+.files-layout { flex: none; }
+.files-layout button { display: inline-grid; place-items: center; height: 26px; padding: 0 8px; }
+.files-layout[hidden] { display: none; }
 .files-file-head { display: flex; align-items: center; gap: 8px; min-height: 48px; padding: 8px 10px 8px 16px; border-bottom: 1px solid var(--line); background: var(--surface-2); }
 .files-file-name { font-weight: 600; font-size: var(--fs-13); overflow-wrap: anywhere; }
 .files-file-meta { color: var(--ink-3); font-size: var(--fs-12); white-space: nowrap; }
@@ -5715,6 +5769,16 @@ pre.files-term-screen:focus { box-shadow: inset 0 0 0 2px var(--accent-weak); }
 @media (max-width: 720px) {
   .files-source > .files-chip { display: none; }
   .files-row { padding-right: 10px; }
+  /* A phone: the address gets its own line, the tools the next; Name and Modified stay. */
+  .files-bar { flex-wrap: wrap; row-gap: 8px; }
+  .files-bar > .files-address { flex: 1 1 calc(100% - 124px); order: -2; }
+  .files-bar > .files-layout { order: -1; }
+  .files-body { --files-modified-w: 112px; }
+  .files-row > .files-size, .files-head .files-col-size { display: none; }
+  .files-head { padding-right: 10px; }
+  .files-grid { grid-template-columns: repeat(auto-fill, minmax(104px, 1fr)); gap: 6px; padding: 8px; }
+  .files-photo-grid { grid-template-columns: repeat(auto-fill, minmax(84px, 1fr)); gap: 3px; padding: 0; }
+  .files-photos { padding: 2px 8px 8px; }
   .files-ln { width: 40px; padding-right: 8px; }
   .files-rendered.md { padding: 14px 16px; }
   .files-file-meta { display: none; }

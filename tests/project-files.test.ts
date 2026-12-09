@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { splitPath, worldFilesPath, worldFilesPaths } from '../src/world/project-files.js';
 import { projectFilesFixture, sh } from './helpers/project-files-fixture.js';
 
@@ -29,10 +30,11 @@ it('lays the project out as a world: repositories, the wiki, and data where it i
   expect(site.entries.find((entry: any) => entry.name === 'README.md').size).toBe(40);
 
   const data = await (await f.get('site/data', f.viewer)).json();
-  expect(data.entries).toEqual([{ name: 'raw', kind: 'directory', mount: 'data' }]);
+  expect(data.entries).toEqual([{ name: 'raw', kind: 'directory', mount: 'data', size: expect.any(Number), modified: expect.any(Number) }]);
   const raw = await (await f.get('site/data/raw', f.viewer)).json();
   expect(raw).toMatchObject({ kind: 'directory', source: { kind: 'data', id: f.data.id, name: 'raw_data', access: 'write' } });
   expect(raw.entries.map((entry: any) => [entry.name, entry.kind, entry.size])).toEqual([['pages', 'directory', undefined], ['big.bin', 'file', 300_000]]);
+  expect(raw.entries.every((entry: any) => typeof entry.modified === 'number')).toBe(true);
   const pages = await (await f.get('site/data/raw/pages', f.viewer)).json();
   expect(pages.entries.map((entry: any) => entry.name)).toEqual(['a.txt', 'b.csv']);
 
@@ -351,4 +353,117 @@ it('reads a relative citation from the working folder, then from each checkout',
   expect(worldFilesPaths(world, '../../rw-data/x.md')).toEqual(['x.md']);
   expect(() => worldFilesPaths(world, '../../../x.md')).toThrow(/outside the task’s world/);
   expect(worldFilesPaths({ id: 'w' } as any, 'a/b.md')).toEqual(['a/b.md']);
+});
+
+// ── Modified (wiki features/project-files § Columns, sort and views) ──
+
+/** A commit on the fixture's "GitHub" remote at a chosen time. */
+function commitAt(f: { site: { work: string; bare: string } }, when: string, files: Record<string, string>, message = 'change') {
+  const env = { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@x', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@x',
+    GIT_AUTHOR_DATE: when, GIT_COMMITTER_DATE: when };
+  for (const [file, content] of Object.entries(files)) {
+    fs.mkdirSync(path.dirname(path.join(f.site.work, file)), { recursive: true });
+    fs.writeFileSync(path.join(f.site.work, file), content);
+  }
+  execFileSync('git', ['add', '-A'], { cwd: f.site.work, env });
+  execFileSync('git', ['commit', '-qm', message], { cwd: f.site.work, env });
+  execFileSync('git', ['push', '-q', f.site.bare, 'main'], { cwd: f.site.work, env });
+}
+const at = (iso: string) => Date.parse(iso);
+const modifiedOf = (node: { entries?: Array<{ name: string; modified?: number }> }) =>
+  Object.fromEntries((node.entries ?? []).map((entry) => [entry.name, entry.modified]));
+
+it('dates each Git entry by the last commit that touched it, from one walk per folder tree', async () => {
+  const f = await fixture();
+  const initial = Number(sh(f.site.work, 'log', '-1', '--format=%ct').trim()) * 1000;
+  commitAt(f, '2026-01-02T10:00:00Z', { 'src/app.ts': 'export const answer = 43;\n' });
+  commitAt(f, '2026-02-03T11:00:00Z', { 'docs/new.md': '# New\n' });
+  const site = await (await f.get('site', f.viewer)).json();
+  expect(site.modifiedPending).toBeUndefined();
+  expect(modifiedOf(site)).toMatchObject({ src: at('2026-01-02T10:00:00Z'), docs: at('2026-02-03T11:00:00Z'),
+    'README.md': initial, 'logo.bin': initial, 'link-to-app': initial });
+  const src = await (await f.get('site/src', f.viewer)).json();
+  expect(modifiedOf(src)).toEqual({ 'app.ts': at('2026-01-02T10:00:00Z'), 'weird name #1.txt': initial });
+  // The wiki is a repository like any other.
+  expect(typeof (await (await f.get('site-wiki', f.viewer)).json()).entries[0].modified).toBe('number');
+});
+
+it('walks a folder’s history once per tree, keeps it in a bounded cache, and leaves entries past the bound undated', async () => {
+  const f = await fixture();
+  commitAt(f, '2026-01-02T10:00:00Z', { 'src/app.ts': 'export const answer = 43;\n' });
+  commitAt(f, '2026-02-03T11:00:00Z', { 'docs/new.md': '# New\n' });
+  const { ProjectFiles } = await import('../src/world/project-files.js');
+  const { GitTimes } = await import('../src/world/git-times.js');
+  const { forgetMirroredTip } = await import('../src/world/git-mirror.js');
+  const workspaces = { project: async () => ({ repositories: [{ name: 'site', role: 'development', sshUrl: `git@github.com:${f.owner}/site.git`, branch: 'main' }], resources: [] }) as any };
+  const times = new GitTimes({ maxCommits: 1000, maxNames: 10_000 });
+  const reader = new ProjectFiles({ store: f.store, workspaces, gitCredential: async () => ({}), gitTimes: times });
+  await reader.stat(f.project.id, 'site', { data: true });
+  await reader.stat(f.project.id, 'site/src', { data: true });
+  expect(times.walks).toBe(2);
+  // Trees are immutable: asking again walks nothing.
+  await reader.stat(f.project.id, 'site', { data: true });
+  await reader.stat(f.project.id, 'site/src', { data: true });
+  expect(times.walks).toBe(2);
+  // A new commit outside src/ leaves src/'s tree (and its dates) as they were.
+  commitAt(f, '2026-03-04T12:00:00Z', { 'docs/newer.md': '# Newer\n' });
+  forgetMirroredTip(`git@github.com:${f.owner}/site.git`, undefined, 'main');
+  const site = await reader.stat(f.project.id, 'site', { data: true });
+  expect(modifiedOf(site).docs).toBe(at('2026-03-04T12:00:00Z'));
+  await reader.stat(f.project.id, 'site/src', { data: true });
+  expect(times.walks).toBe(3);
+
+  // The bound: three commits walked (of four), so what only the first commit touched stays undated.
+  const bounded = new ProjectFiles({ store: f.store, workspaces, gitCredential: async () => ({}), gitTimes: new GitTimes({ maxCommits: 3 }) });
+  const shallow = modifiedOf(await bounded.stat(f.project.id, 'site', { data: true }));
+  expect(shallow.docs).toBe(at('2026-03-04T12:00:00Z'));
+  expect(shallow.src).toBe(at('2026-01-02T10:00:00Z'));
+  expect(shallow['README.md']).toBeUndefined();
+
+  // A listing never waits long: without time to wait it answers at once, says
+  // the dates are pending, and the walk it started finishes in the background.
+  const lazy = new GitTimes({ waitMs: 0 });
+  const quick = new ProjectFiles({ store: f.store, workspaces, gitCredential: async () => ({}), gitTimes: lazy });
+  const first = await quick.stat(f.project.id, 'site', { data: true });
+  expect(first.modifiedPending).toBe(true);
+  expect(first.entries!.map((entry) => entry.name)).toContain('README.md');
+  let later = first;
+  for (let tries = 0; later.modifiedPending && tries < 100; tries++) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    later = await quick.stat(f.project.id, 'site', { data: true });
+  }
+  expect(later.modifiedPending).toBeUndefined();
+  expect(modifiedOf(later).src).toBe(at('2026-01-02T10:00:00Z'));
+  expect(lazy.walks).toBe(1);
+
+  // The cache holds at most maxNames names (src/ has 2, site/ 5): the least recently used tree goes first.
+  const small = new GitTimes({ maxNames: 6 });
+  const tiny = new ProjectFiles({ store: f.store, workspaces, gitCredential: async () => ({}), gitTimes: small });
+  await tiny.stat(f.project.id, 'site/src', { data: true });
+  await tiny.stat(f.project.id, 'site', { data: true });
+  await tiny.stat(f.project.id, 'site/src', { data: true });
+  expect(small.walks).toBe(3);
+  expect(small.size).toBeLessThanOrEqual(6);
+});
+
+it('dates data entries from their restic tree nodes, and a data mount by its version', async () => {
+  const f = await fixture();
+  const source = fs.mkdtempSync(path.join(os.tmpdir(), 'files-modified-data-'));
+  cleanups.push(() => fs.rmSync(source, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(source, 'pages'));
+  fs.writeFileSync(path.join(source, 'pages/a.txt'), 'alpha\n');
+  fs.writeFileSync(path.join(source, 'big.bin'), 'big\n');
+  fs.utimesSync(path.join(source, 'pages/a.txt'), new Date('2025-05-06T07:08:09Z'), new Date('2025-05-06T07:08:09Z'));
+  fs.utimesSync(path.join(source, 'big.bin'), new Date('2024-01-01T00:00:00Z'), new Date('2024-01-01T00:00:00Z'));
+  fs.utimesSync(path.join(source, 'pages'), new Date('2025-05-06T07:08:10Z'), new Date('2025-05-06T07:08:10Z'));
+  const revision = await f.resources.importDirectory(f.data.id, source);
+  const raw = await (await f.get('site/data/raw', f.viewer)).json();
+  expect(modifiedOf(raw)).toEqual({ pages: at('2025-05-06T07:08:10Z'), 'big.bin': at('2024-01-01T00:00:00Z') });
+  expect(modifiedOf(await (await f.get('site/data/raw/pages', f.viewer)).json())).toEqual({ 'a.txt': at('2025-05-06T07:08:09Z') });
+  // The mount's row: when its current version was made, and how big it is.
+  const data = await (await f.get('site/data', f.viewer)).json();
+  expect(data.entries).toEqual([{ name: 'raw', kind: 'directory', mount: 'data', size: revision.bytes, modified: revision.createdAt }]);
+  // Without the right to read data, the mount shows, but nothing about its contents.
+  const noData = await f.tokenFor(['project:read', 'repository:read']);
+  expect((await (await f.get('site/data', noData)).json()).entries).toEqual([{ name: 'raw', kind: 'directory', mount: 'data' }]);
 });
