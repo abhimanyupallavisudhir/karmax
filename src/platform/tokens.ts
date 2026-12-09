@@ -141,6 +141,9 @@ export interface HumanDelegationArgs {
  * and the granting user — issuing a token scoped to the effective capability
  * set. The platform MCP server checks each call against this token.
  */
+/** How a refusal in someone else's My files reads: as a project that is not there. */
+export const PERSONAL_NOT_FOUND = 'project not found';
+
 export interface ScopedToken {
   identitySessionId?: string;
   id: string;
@@ -800,9 +803,14 @@ export class TokenAuthority {
     if (taskProjectId && scope?.projectId && taskProjectId !== scope.projectId)
       return { ok: false, record, reason: 'task belongs to another project' };
     const projectId = scope?.projectId ?? taskProjectId;
-    const projectOrganization = projectId ? await this.store?.projectOrganizationAsync(projectId) : undefined;
+    const tenancy = projectId ? await this.store?.projectTenancyAsync(projectId) : undefined;
+    const projectOrganization = tenancy?.organizationId;
     if (projectOrganization && record.organizationId && projectOrganization !== record.organizationId)
       return { ok: false, record, reason: 'project belongs to another organization' };
+    // A person's My files: only its owner, or an organization administrator while the policy lets
+    // them (rules/personal-files.ts); to anyone else it is not there.
+    const personal = tenancy?.personalOwner && record.kind !== 'system' ? await this.personalRefusal(record, projectId!, tenancy.personalOwner, capability) : undefined;
+    if (personal) return { ok: false, record, reason: personal };
     if (projectId && !capability.endsWith(':read') && !capability.startsWith('project:transfer-')) {
       const lock = await this.store?.kvGet(`project-transfer-lock:${projectId}`);
       if (lock && JSON.parse(lock).expiresAt > Date.now()
@@ -847,6 +855,21 @@ export class TokenAuthority {
     // Origin task identity restricts only the explicit task:manage-own fallback.
     // Ordinary named capabilities continue to authorize peer work in scope.
     return { ok: true, record };
+  }
+
+  /** Why `record` may not use `capability` in `projectId` when that is someone's
+   * My files (undefined when it may, or it is no one's): whoever it acts for must
+   * be its owner, or an organization administrator now (`personalFilesAccess`,
+   * asked through the person's live capabilities there); a token acting for no
+   * person only from inside that project (its own tasks). */
+  private async personalRefusal(record: ScopedToken, projectId: string, owner: string, capability: Capability): Promise<string | undefined> {
+    const person = record.personBound?.userId ?? record.humanSubject?.userId
+      ?? (record.kind === 'human' && record.principal.startsWith('user:') ? record.principal.slice(5) : undefined);
+    if (!person) return record.projectId === projectId || record.projectIds?.includes(projectId) ? undefined : PERSONAL_NOT_FOUND;
+    if (!this.personCapabilities) return person === owner || record.projectId === projectId ? undefined : PERSONAL_NOT_FOUND;
+    const held = await this.personCapabilities(person, projectId, undefined).catch(() => [] as Capability[]);
+    return allows(held, capability) || (person === owner && OWN_TASK_CAPABILITIES.has(capability) && allows(held, 'task:manage-own'))
+      ? undefined : PERSONAL_NOT_FOUND;
   }
 
   /** Whether `userId` created `taskId` or one of its ancestors (their own work, which `task:manage-own` covers). */

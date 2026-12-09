@@ -294,7 +294,7 @@ export class ProjectFiles {
     if (options.view?.kind === 'task') return undefined;
     const segments = splitPath(relative);
     const layout = await this.projectLayout(projectId, options);
-    const mount = layout.mounts.filter((candidate) => startsWith(segments, candidate.segments)).sort((a, b) => b.segments.length - a.segments.length)[0];
+    const { mount, checkout } = placeOf(segments, layout.mounts, layout.checkouts);
     if (mount) {
       if (!options.data) throw new FileAccessError('Viewing data needs access to project settings (project:settings:read).');
       const inside = segments.slice(mount.segments.length);
@@ -313,7 +313,6 @@ export class ProjectFiles {
       }
       return undefined;
     }
-    const checkout = layout.checkouts.filter((candidate) => startsWith(segments, candidate.segments)).sort((a, b) => b.segments.length - a.segments.length)[0];
     if (!checkout || !/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(version)) return undefined;
     return this.withRepository(projectId, checkout, async (mirror) => {
       const kind = await git(mirror, ['cat-file', '-t', version]);
@@ -349,9 +348,7 @@ export class ProjectFiles {
       if (files.length > max) throw new ManifestTooLargeError(max);
     };
     const components: unknown[] = [];
-    const mount = layout.mounts.filter((candidate) => startsWith(segments, candidate.segments)).sort((a, b) => b.segments.length - a.segments.length)[0];
-    const checkout = mount ? undefined : layout.checkouts.filter((candidate) => startsWith(segments, candidate.segments))
-      .sort((a, b) => b.segments.length - a.segments.length)[0];
+    const { mount, checkout } = placeOf(segments, layout.mounts, layout.checkouts);
     if (mount) {
       if (!options.data) throw new FileAccessError('Viewing data needs access to project settings (project:settings:read).');
       const place = await this.dataPlace(mount, segments.slice(mount.segments.length), files ? add : undefined);
@@ -454,7 +451,7 @@ export class ProjectFiles {
         let segments: string[];
         try { segments = splitPath(wanted); } catch { continue; }
         if (segments.length <= checkout.segments.length || !startsWith(segments, checkout.segments)) continue;
-        if (layout.mounts.some((mount) => startsWith(segments, mount.segments))) continue;
+        if (placeOf(segments, layout.mounts, layout.checkouts).mount) continue;
         inside.set(segments.slice(checkout.segments.length).join('/'), wanted);
       }
       if (!inside.size) return;
@@ -633,7 +630,7 @@ export class ProjectFiles {
     const { limits } = options;
     const pattern = new RegExp(options.pattern.source, options.pattern.flags);
     const overlaps = (other: string[]) => startsWith(segments, other) || startsWith(other, segments);
-    const dataAt = (full: string[]) => layout.mounts.some((mount) => startsWith(full, mount.segments));
+    const dataAt = (full: string[]) => Boolean(placeOf(full, layout.mounts, layout.checkouts).mount);
     for (const mount of layout.mounts) if (overlaps(mount.segments)) (result.skipped.data ??= []).push(mount.segments.join('/'));
     if (dataAt(segments)) return;
     const owner = (full: string[]) => layout.checkouts.filter((checkout) => startsWith(full, checkout.segments))
@@ -765,8 +762,7 @@ export class ProjectFiles {
         ...(pins ? { commit: pins.repositories[repository.sshUrl] } : {}) }));
     const mounts = manifest.resources.filter((resource) => !pins || resource.id in pins.data)
       .map(({ revisionId, bytes, ...resource }) => ({ ...resource, segments: splitPath(resource.path),
-        ...(pins ? (pins.data[resource.id] ? { revisionId: pins.data[resource.id]! } : {}) : { ...(revisionId ? { revisionId } : {}), ...(bytes !== undefined ? { bytes } : {}) }) }))
-      .filter((mount) => mount.segments.length > 0);
+        ...(pins ? (pins.data[resource.id] ? { revisionId: pins.data[resource.id]! } : {}) : { ...(revisionId ? { revisionId } : {}), ...(bytes !== undefined ? { bytes } : {}) }) }));
     return { checkouts, mounts, ...(branch ? { view: { kind: 'branch' as const, name: branch } } : {}) };
   }
 
@@ -813,7 +809,7 @@ export class ProjectFiles {
           ?? (attachment && this.deps.resources ? await this.deps.resources.workspaceRevision(attachment, taskId) : current);
         return { ...resource, segments: splitPath(resource.path), ...(revisionId ? { revisionId } : {}) };
       }));
-      return { checkouts, mounts: mounts.filter((mount) => mount.segments.length > 0), ...(root.size ? { rootOverlay: { files: root, read: saved.read } } : {}),
+      return { checkouts, mounts, ...(root.size ? { rootOverlay: { files: root, read: saved.read } } : {}),
         view: { ...info, mode: 'saved', savedAt: checkpoint.createdAt } };
     }
     // Never saved: what the task published (its branch on GitHub, else its base).
@@ -824,8 +820,8 @@ export class ProjectFiles {
       checkouts.push({ name, segments: repo.root === handle.root ? [] : [name], role: repo.role === 'project-wiki' ? 'project-wiki' : 'development',
         sshUrl, branch: repo.branch, ...(repo.base && repo.base !== repo.branch ? { fallbackBranch: repo.base } : {}) });
     }
-    return { checkouts, mounts: project.resources.map(({ bytes: _bytes, ...resource }) => ({ ...resource, segments: splitPath(resource.path) }))
-      .filter((mount) => mount.segments.length > 0), view: { ...info, mode: 'published' } };
+    return { checkouts, mounts: project.resources.map(({ bytes: _bytes, ...resource }) => ({ ...resource, segments: splitPath(resource.path) })),
+      view: { ...info, mode: 'published' } };
   }
 
   private savedFiles(checkpoint: WorldCheckpoint) {
@@ -844,19 +840,19 @@ export class ProjectFiles {
     const withView = (node: FileNode): FileNode => layout.view ? { ...node, view: layout.view } : node;
     const folder = (stat: () => Promise<FileNode>): Located => ({ stat: async () => withView(await stat()),
       open: () => { throw new FileAccessError('This is a folder.'); } });
-    const mount = layout.mounts.filter((candidate) => startsWith(segments, candidate.segments))
-      .sort((a, b) => b.segments.length - a.segments.length)[0];
+    const { mount, checkout } = placeOf(segments, layout.mounts, layout.checkouts);
     if (mount) {
       if (!options.data) throw new FileAccessError('Viewing data needs access to project settings (project:settings:read).');
       const inside = segments.slice(mount.segments.length);
+      // Data at the root (My files, wiki features/my-files) still shows each repository below it as its folder.
+      const repositories = layout.checkouts.filter((candidate) => candidate.segments.length === segments.length + 1 && startsWith(candidate.segments, segments))
+        .map((repository): FileEntry => ({ name: repository.segments.at(-1)!, kind: 'directory', mount: repository.role === 'project-wiki' ? 'wiki' : 'repository' }));
       return {
-        stat: async () => withView(await this.dataStat(mount, inside, display, layout.mounts, segments)),
+        stat: async () => withView(await this.dataStat(mount, inside, display, layout.mounts, segments, repositories)),
         open: (consume) => this.dataOpen(mount, inside, display, (file) => consume({ ...file, node: withView(file.node) })),
       };
     }
     const mounts = (directory: string[]) => overlayEntries(layout.mounts, directory);
-    const checkout = layout.checkouts.filter((candidate) => startsWith(segments, candidate.segments))
-      .sort((a, b) => b.segments.length - a.segments.length)[0];
     if (checkout) {
       const inside = segments.slice(checkout.segments.length);
       // The root checkout of a one-repository world sits beside the world's other saved files.
@@ -1074,10 +1070,10 @@ export class ProjectFiles {
     return (await this.listing(repository, snapshot, '')).find((entry) => entry.type === 'file');
   }
 
-  private async dataStat(mount: Mount, inside: string[], display: string, mounts: Mount[], segments: string[]): Promise<FileNode> {
+  private async dataStat(mount: Mount, inside: string[], display: string, mounts: Mount[], segments: string[], repositories: FileEntry[] = []): Promise<FileNode> {
     const version = await this.dataVersion(mount);
     const source: FileSource = version?.source ?? { kind: 'data', id: mount.id, name: mount.name, access: mount.access };
-    const nested = overlayEntries(mounts.filter((other) => other !== mount), segments);
+    const nested = merge(overlayEntries(mounts.filter((other) => other !== mount), segments), repositories);
     if (mount.shape === 'file') {
       if (inside.length) throw new FileNotFoundError(`Nothing at ${display}`);
       const file = version ? await this.onlyFile(version.repository, version.snapshotOf([])!) : undefined;
@@ -1317,6 +1313,27 @@ export function splitPath(value: string): string[] {
 
 function startsWith(segments: string[], prefix: string[]): boolean {
   return prefix.length <= segments.length && prefix.every((segment, index) => segments[index] === segment);
+}
+
+/**
+ * The one place `segments` is in: the deepest data mount or repository
+ * checkout whose folder holds it (a mount replaces what its own folder has,
+ * so it wins a tie). Data at the project root (segments []) then holds
+ * everything except what lies in a repository or deeper data, instead of
+ * swallowing them (wiki features/my-files).
+ */
+export function placeOf<M extends { segments: string[] }, C extends { segments: string[] }>(segments: string[], mounts: readonly M[],
+  checkouts: readonly C[]): { mount?: M; checkout?: C } {
+  const deepest = <T extends { segments: string[] }>(places: readonly T[]) => places.filter((candidate) => startsWith(segments, candidate.segments))
+    .sort((a, b) => b.segments.length - a.segments.length)[0];
+  const mount = deepest(mounts), checkout = deepest(checkouts);
+  if (checkout && (!mount || checkout.segments.length > mount.segments.length)) return { checkout };
+  return mount ? { mount } : {};
+}
+
+/** Whether another place (a repository, or other data) lies strictly inside `segments`. */
+export function holdsOtherPlace(segments: string[], places: ReadonlyArray<{ segments: string[] }>, own?: { segments: string[] }): boolean {
+  return places.some((place) => place !== own && place.segments.length > segments.length && startsWith(place.segments, segments));
 }
 
 /** What data mounts add to `directory`: the mount itself, or the folder on the way to one. */

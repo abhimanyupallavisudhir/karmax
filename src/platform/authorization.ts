@@ -2,6 +2,7 @@ import * as __asyncCollections from '../util/async-collections.js';
 import type { Store } from '../store/db.js';
 import { Capability, CAPABILITIES, DEVELOPER_WORKSPACE_CAPABILITIES, allows, attenuate } from './capabilities.js';
 import { SHIPPED_BUILTIN_PROFILES } from './builtin-profile-history.js';
+import { personalFilesAccess } from './authz/rules/personal-files.js';
 import { ConflictError, NotFoundError, ValidationError } from './errors.js';
 import type { AuthorizationSelection, ProjectMembership } from '../domain/types.js';
 
@@ -250,7 +251,7 @@ function sameCapabilities(a: Capability[], b: Capability[]): boolean {
 export const projectScope = (projectId: string): AuthorizationScope => `project:${projectId}`;
 export const organizationScope = (organizationId: string): AuthorizationScope => `organization:${organizationId}`;
 
-export type CapabilityRead = { kind: 'organization' | 'grants' | 'profile' | 'projectMembers' | 'teamMember' | 'orgMember'; args: string[] };
+export type CapabilityRead = { kind: 'organization' | 'personalOwner' | 'grants' | 'profile' | 'projectMembers' | 'teamMember' | 'orgMember'; args: string[] };
 function* capabilityRead<T>(kind: CapabilityRead['kind'], ...args: string[]): Generator<CapabilityRead, T, unknown> {
   return (yield { kind, args }) as T;
 }
@@ -268,9 +269,16 @@ export function* capabilityPolicy(principalId: string, projectId?: string, organ
   if (!principalId) return [];
   const out = new Set<Capability>();
   const resolvedOrganizationId = organizationId ?? (projectId ? (yield* capabilityRead<string | undefined>('organization', projectId)) : undefined);
+  // A person's My files (rules/personal-files.ts): its owner while a member, else an
+  // organization administrator by their organization grant alone, else nobody.
+  const personalOwner = projectId ? yield* capabilityRead<string | undefined>('personalOwner', projectId) : undefined;
+  const person = principalId.startsWith('user:') ? principalId.slice(5) : undefined;
+  const othersPersonal = Boolean(personalOwner && person !== personalOwner);
+  if (personalOwner && !othersPersonal
+    && !(resolvedOrganizationId && (yield* capabilityRead<boolean>('orgMember', resolvedOrganizationId, personalOwner)))) return [];
   const relevant = (yield* capabilityRead<PrincipalGrant[]>('grants', principalId)).filter((g) => g.scopeKey === 'global'
     || (resolvedOrganizationId && g.scopeKey === organizationScope(resolvedOrganizationId))
-    || (projectId && g.scopeKey === projectScope(projectId)));
+    || (projectId && !othersPersonal && g.scopeKey === projectScope(projectId)));
   for (const grant of relevant) {
     // A project overlay must not silently redefine an account's global grant.
     const p = grant.scopeKey === 'global' ? yield* capabilityProfile(grant.profileId) : yield* capabilityProfile(grant.profileId, projectId, resolvedOrganizationId);
@@ -280,6 +288,8 @@ export function* capabilityPolicy(principalId: string, projectId?: string, organ
     else if (grant.scopeKey.startsWith('organization:')) caps = attenuate(caps, ORGANIZATION_GRANT_CEILING);
     for (const cap of caps) out.add(cap);
   }
+  if (othersPersonal) return personalFilesAccess({ owner: personalOwner!, person, ownerIsMember: true, adminCapabilities: () => [...out] }, allows) === 'admin'
+    ? [...out] : [];
   // Team and @all project access are durable principals, not UI aliases.
   // Their selected profile applies dynamically, including to people added to
   // the team/organization later, so group authorization is never cosmetic.
@@ -530,6 +540,7 @@ export class AuthorizationService {
     const known = ({ kind, args: [a, b] }: CapabilityRead): { value: unknown } | undefined => {
       switch (kind) {
         case 'organization': return a === projectId ? { value: projectOrganization } : undefined;
+        case 'personalOwner': return a === projectId ? { value: rows.find((row) => row.kind === 'organization')?.c ?? undefined } : undefined;
         // In the separate reads' order (scope key; join time), which the capability list follows.
         case 'grants': return a === principalId ? { value: of('grant').sort((x, y) => (x.b! < y.b! ? -1 : x.b! > y.b! ? 1 : 0))
           .map((row) => ({ ...JSON.parse(row.c!), principalId: row.a, scopeKey: row.b })) } : undefined;
@@ -566,6 +577,7 @@ export class AuthorizationService {
   private async readCapability({ kind, args: [a, b] }: CapabilityRead): Promise<unknown> {
     switch (kind) {
       case 'organization': return (await this.store.getProject(a!))?.organizationId;
+      case 'personalOwner': return (await this.store.getProject(a!))?.personalOwner;
       case 'grants': return (await this.store.listPrincipalGrants(a!));
       case 'profile': return (await this.store.getAuthorizationProfile(a!, b!));
       case 'projectMembers': return (await this.store.listProjectMemberships(a!));
@@ -577,6 +589,7 @@ export class AuthorizationService {
   private readCapabilityAsync({ kind, args: [a, b] }: CapabilityRead): Promise<unknown> {
     switch (kind) {
       case 'organization': return this.store.projectOrganizationAsync(a!);
+      case 'personalOwner': return this.store.getProject(a!).then((project) => project?.personalOwner);
       case 'grants': return this.store.listPrincipalGrantsAsync(a!);
       case 'profile': return this.store.getAuthorizationProfileAsync(a!, b!);
       case 'projectMembers': return this.store.listProjectMembershipsAsync(a!);

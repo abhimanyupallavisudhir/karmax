@@ -1,3 +1,4 @@
+import { listableBy } from '../domain/my-files.js';
 import { prepareRelaySession, relayBrowser, relayPromptNote } from '../agent/relay-session.js';
 import { SignInHandovers } from '../platform/sign-in-handover.js';
 import { reviewedBy } from '../domain/sub-task-responses.js';
@@ -4518,7 +4519,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             if (creator?.kind !== 'user') return { organizationId };
             const reachable = new Set((await store.listProjectsReachableBy(creator.userId)).map((project) => project.id));
             const projects = (await store.listOrganizationProjects(organizationId))
-              .filter((project) => reachable.has(project.id) || project.id === args.task.projectId)
+              .filter((project) => (reachable.has(project.id) && listableBy(project, creator.userId)) || project.id === args.task.projectId)
               .map((project) => ({ id: project.id, name: project.name }));
             return { organizationId, projects };
           } catch { return {}; }

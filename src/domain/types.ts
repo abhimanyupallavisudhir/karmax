@@ -718,6 +718,10 @@ export interface Project {
    * one per organization, where its organization-wide work (Ask) lives; it
    * cannot be deleted, renamed or moved to another organization. */
   coordinator?: true;
+  /** The person whose My files this is (Store.ensurePersonalProject, wiki
+   * features/my-files): private to them, one per person per organization,
+   * never listed to anyone else, and it keeps its name. */
+  personalOwner?: string;
 }
 
 export interface ProjectConfig {

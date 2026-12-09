@@ -3,6 +3,8 @@ import { historyTime } from '../platform/task-history.js';
 import { once } from 'node:events';
 import { computerDefaults, saveOrganizationComputer, saveProjectComputer, splitComputerValues } from '../platform/computer-settings.js';
 import { ASK_SETTINGS, ASK_TARGETS, askTarget, coordinatorRolePrompt, COORDINATOR_ROLE_VERSION } from '../domain/coordinator.js';
+import { listableBy } from '../domain/my-files.js';
+import { PERSONAL_FILES_ACCESS_AUDIT } from '../platform/authz/rules/personal-files.js';
 import { CEO_CREDENTIAL_GRANTS, CEO_PRINCIPAL, ceoAuthorization, ceoScopeOf, coordinatorRoleKind, ensureCeo } from '../platform/ceo.js';
 import { taskPath } from '../domain/console-links.js';
 import { type AutonomyScope, type ProjectAutonomy } from '../domain/autonomous-projects.js';
@@ -379,6 +381,8 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   if (/^\/api\/organizations\/[^/]+\/ask$/.test(p) && !read) return 'task:create';
   if (/^\/api\/organizations\/[^/]+\/ask-settings$/.test(p)) return read ? 'organization:read' : 'organization:edit';
   if (/^\/api\/organizations\/[^/]+\/projects/.test(p)) return read ? 'project:read' : 'project:create';
+  // A person's own My files there (wiki features/my-files): any member reads or makes theirs.
+  if (/^\/api\/organizations\/[^/]+\/my-files$/.test(p)) return 'organization:read';
   if (/^\/api\/organizations\/[^/]+\/runner-pools/.test(p)) return read ? 'organization:read' : 'organization:edit';
   if (/^\/api\/organizations\/[^/]+\/world-providers/.test(p)) return read ? 'organization:read' : 'organization:edit';
   // Each project is authorized in listComputers (task:read), as search's are.
@@ -3130,6 +3134,10 @@ export class Gateway {
         }
       })().catch(() => { /* a page that missed it reads again when it next comes into view */ });
     });
+    // A project or task that is not there is not there, to whoever asks: one answer, the same as
+    // someone else's My files gives (wiki features/my-files).
+    if (decision.required && (requestedScope.projectMissing || requestedScope.taskMissing))
+      return this.json(res, 404, { error: requestedScope.taskMissing ? 'task not found' : 'project not found' });
     if (decision.required) {
       const { checked } = decision;
       const auditedIdentity = resolveCallerIdentity(checked.record ?? authRecord, session.userId);
@@ -3138,8 +3146,14 @@ export class Gateway {
         (await this.deps.authorization?.audit(principal, `http.denied.${required}`, auditScope,
           { path: p, method, reason: checked.reason ?? `missing capability ${required}`,
             ...identityAuditDetail(auditedIdentity), ...this.requestOrigin(req, session) }));
+        // Someone else's My files answers exactly as a project (or task) that is not there (wiki features/my-files).
+        if (requestedScope.personalOwner) return this.json(res, 404, { error: p.startsWith('/api/tasks/') ? 'task not found' : 'project not found' });
         return this.json(res, 403, { error: await this.routeRefusal(decision, authRecord) });
       }
+      // Every request someone other than its owner makes in a person's My files is audited.
+      if (requestedScope.personalOwner && auditedIdentity.humanSubject?.userId !== requestedScope.personalOwner)
+        (await this.deps.authorization?.audit(principal, PERSONAL_FILES_ACCESS_AUDIT, auditScope,
+          { path: p, method, owner: requestedScope.personalOwner, ...identityAuditDetail(auditedIdentity), ...this.requestOrigin(req, session) }));
       if (checked.ok && checked.record) {
         authRecord = checked.record;
         callerIdentity = resolveCallerIdentity(authRecord, session.userId);
@@ -3528,7 +3542,7 @@ export class Gateway {
           vault: (await new VaultItems(store, this.deps.broker, undefined, organizationId).list())
             .some((item) => item.type === 'login' && item.fields.includes('password')),
           card: (await store.listOrganizationCards(organizationId)).length > 0,
-          project: (await store.listOrganizationProjects(organizationId)).some((project) => !project.coordinator),
+          project: (await store.listOrganizationProjects(organizationId)).some((project) => !project.coordinator && !project.personalOwner),
         };
         if (finishReplay && record?.replay && hostedOnboardingRequired(facts).every(Boolean)) {
           record = { display: record.display, completedAt: Date.now() };
@@ -4073,7 +4087,7 @@ export class Gateway {
           // Someone who joins through an invitation came for that team: it becomes
           // where they land, unless their own workspace already holds projects.
           const home = (await store.defaultOrganization(subject.userId));
-          if (!home || (home.kind === 'personal' && !(await store.listOrganizationProjects(home.id)).some((project) => !project.coordinator)))
+          if (!home || (home.kind === 'personal' && !(await store.listOrganizationProjects(home.id)).some((project) => !project.coordinator && !project.personalOwner)))
             (await store.setDefaultOrganization(subject.userId, membership.organizationId));
           void this.deps.subscriptions?.syncSeats(membership.organizationId).catch((error) =>
             console.error('[subscription] seat sync failed:', error instanceof Error ? error.message : String(error)));
@@ -4927,6 +4941,24 @@ export class Gateway {
           // Whether POST …/ask lets them (its route's check): without it, Ask goes to a project of their own.
           projectId: project?.id ?? null, canAsk: (await this.authz.check(token, 'task:create', { organizationId })).ok });
       }
+      // A person's own My files in an organization (wiki features/my-files): GET says
+      // whether it exists yet (a read never makes one), POST makes it on first use.
+      const myFiles = p.match(/^\/api\/organizations\/([^/]+)\/my-files$/);
+      if (myFiles) {
+        const organizationId = myFiles[1]!;
+        const person = callerIdentity.humanSubject?.userId;
+        if (!person || !(await store.hasOrganizationMembershipAsync(organizationId, person)))
+          return this.json(res, 403, { error: 'My files is for members of this organization.' });
+        if (method === 'GET') {
+          const project = await store.personalProject(organizationId, person);
+          return this.json(res, 200, { project: project ? await store.projectView(project) : null });
+        }
+        if (method !== 'POST') return this.json(res, 405, { error: 'Method not allowed.' });
+        const { project, created } = await store.ensurePersonalProject(organizationId, person);
+        if (created) await this.deps.authorization?.audit(actorPrincipal(callerIdentity.actor), 'files.personal.create',
+          `project:${project.id}`, { organizationId, owner: person });
+        return this.json(res, created ? 201 : 200, { project: await store.projectView(project), created });
+      }
       const organizationProjects = p.match(/^\/api\/organizations\/([^/]+)\/projects$/);
       if (organizationProjects) {
         const organizationId = organizationProjects[1]!;
@@ -4934,8 +4966,9 @@ export class Gateway {
           // Same per-project filter as GET /api/projects: an organization member
           // sees the projects they can read, not every project in the tenant.
           const person = session.userId && this.deps.authorization && !authRecord?.projectId;
+          const lister = callerIdentity.humanSubject?.userId;
           return this.json(res, 200, (await store.projectViews(await __asyncCollections.filter((await store.listProjects()), async (project) => project.organizationId === organizationId
-            && (!person || allows((await this.personCaps(session, project.id, project.organizationId)), 'project:read'))))));
+            && listableBy(project, lister) && (!person || allows((await this.personCaps(session, project.id, project.organizationId)), 'project:read'))))));
         }
         if (method === 'POST') {
           const b = await this.body(req);
@@ -5060,6 +5093,7 @@ export class Gateway {
           includeSpend: await may('payment:read', { organizationId }),
           includeLogins: await may('credential:read', { organizationId }),
           computeCredit: store.hosted && managed.length > 0,
+          viewer: callerIdentity.humanSubject?.userId,
           ...(managed.length && await may('settings:read')
             ? { managedBudgets: managed.map((account) => ({ provider: account.provider, ...(account.limits?.pool ? { pool: account.limits.pool } : {}) })) } : {}),
         }));
@@ -5080,7 +5114,7 @@ export class Gateway {
           ...(projectId ? { projectId } : {}),
           ...(person ? { userId: person.startsWith('user:') ? person : `user:${person}` } : {}),
           coverageFrom: (await new AttentionLedger(store).coverage())?.from,
-          readable: async (id) => await this.authz.can(token, 'task:read', { projectId: id, organizationId }),
+          readable: async (id) => await this.listedFor(callerIdentity, id) && await this.authz.can(token, 'task:read', { projectId: id, organizationId }),
         }));
       }
       const metrics = p.match(/^\/api\/organizations\/([^/]+)\/metrics(\/thresholds)?$/);
@@ -5113,7 +5147,7 @@ export class Gateway {
           ...(projectId ? { projectId } : {}),
           ...(incidents === 'all' || incidents === 'none' ? { incidents } : {}),
           coverageFrom: (await new MetricsLedger(store).coverage())?.from,
-          readable: async (id) => await this.authz.can(token, 'project:read', { projectId: id, organizationId }),
+          readable: async (id) => await this.listedFor(callerIdentity, id) && await this.authz.can(token, 'project:read', { projectId: id, organizationId }),
         });
         // Money only for whoever may see it, as on Insights.
         const money = await this.authz.can(token, 'payment:read', { organizationId });
@@ -5123,7 +5157,8 @@ export class Gateway {
       // Every project's artifact gallery, as one (each project the caller may read the tasks of).
       const organizationArtifacts = p.match(/^\/api\/organizations\/([^/]+)\/artifacts$/);
       if (organizationArtifacts && method === 'GET') {
-        const projects = await store.listOrganizationProjects(organizationArtifacts[1]!);
+        const projects = (await store.listOrganizationProjects(organizationArtifacts[1]!))
+          .filter((project) => listableBy(project, callerIdentity.humanSubject?.userId));
         res.setHeader('cache-control', 'private, no-cache');
         return this.json(res, 200, { artifacts: await this.artifactGallery(token, projects.map((project) => project.id)) });
       }
@@ -5557,7 +5592,9 @@ export class Gateway {
 
       // projects
       if (p === '/api/projects' && method === 'GET') {
-        const projects = (await store.projectViews(await store.listProjects()));
+        // Someone else's My files is never listed, to anyone (wiki features/my-files).
+        const lister = callerIdentity.humanSubject?.userId;
+        const projects = (await store.projectViews((await store.listProjects()).filter((project) => listableBy(project, lister))));
         if (authRecord?.projectId) return this.json(res, 200, projects.filter((x) => x.id === authRecord!.projectId));
         if (authRecord?.projectIds?.length) return this.json(res, 200,
           projects.filter((x) => authRecord!.projectIds!.includes(x.id)));
@@ -13626,6 +13663,12 @@ export class Gateway {
     return { error: 'op must be write, mkdir, delete, copy or move', status: 400 };
   }
 
+  /** Whether project `id` may be named in a list shown to this caller: not someone else's My files. */
+  private async listedFor(identity: CallerIdentity, id: string): Promise<boolean> {
+    const owner = (await this.deps.store.projectTenancyAsync(id))?.personalOwner;
+    return !owner || owner === identity.humanSubject?.userId;
+  }
+
   /** Who a commit made on the Files page is by. */
   private async commitAuthor(session: Session): Promise<{ name: string; email: string }> {
     const user = session.userId ? await this.deps.identity?.userById(session.userId).catch(() => undefined) : undefined;
@@ -13957,9 +14000,12 @@ export class Gateway {
     const { store, tokens } = this.deps;
     const member = this.searchMember(session);
     let projects: Project[];
+    // Lists never name someone else's My files (wiki features/my-files).
+    let viewer = member;
     if (member) projects = await store.listProjectsReachableBy(member);
     else {
       const record = await tokens.verify(session.apiToken);
+      viewer = record?.humanSubject?.userId;
       if (!record || !allows(record.caps, 'project:read') || !allows(record.caps, 'task:read')) return [];
       const ids = record.projectId ? [record.projectId] : record.projectIds;
       projects = ids?.length ? (await Promise.all(ids.map(id => store.getProject(id)))).filter((p): p is Project => !!p)
@@ -13971,6 +14017,7 @@ export class Gateway {
       if (res.destroyed) break;
       const projectOrganization = project.organizationId ?? 'org_personal';
       if (organizationId && projectOrganization !== organizationId) continue;
+      if (!listableBy(project, viewer)) continue;
       if (member) {
         const caps = await this.personCaps(session, project.id, projectOrganization);
         if (!allows(caps, 'project:read') || !allows(caps, 'task:read')
@@ -14213,7 +14260,11 @@ export class Gateway {
     return `mailbox:${provider}:${organizationId}:auth`;
   }
 
-  private async requestScope(pathname: string, url: URL): Promise<{ projectId?: string; taskId?: string; organizationId?: string; conflict?: string }> {
+  private async requestScope(pathname: string, url: URL): Promise<{ projectId?: string; taskId?: string; organizationId?: string; conflict?: string;
+    /** The project is someone's My files: theirs (wiki features/my-files). */
+    personalOwner?: string;
+    /** The project (or the task, `/api/tasks/:id`) it names is not there. */
+    projectMissing?: boolean; taskMissing?: boolean }> {
     // Routes whose only identifier is a bare record id still belong to exactly
     // one project. Resolving that project here is what arms the tenant guard in
     // `TokenAuthority.check` — without it a `task:edit` token from any project
@@ -14246,11 +14297,15 @@ export class Gateway {
     const projects = [recordProject, pathProject, queryProject].filter((value): value is string => Boolean(value));
     if (new Set(projects).size > 1) return { conflict: 'projectId does not match the addressed record' };
     const resolvedProjectId = projects[0];
-    const projectOrganization = resolvedProjectId ? await this.deps.store.projectOrganizationAsync(resolvedProjectId) : undefined;
+    const tenancy = resolvedProjectId ? await this.deps.store.projectTenancyAsync(resolvedProjectId) : undefined;
+    const projectOrganization = tenancy?.organizationId;
     const organizations = [pathname.match(/^\/api\/organizations\/([^/]+)/)?.[1], url.searchParams.get('organizationId') ?? undefined,
       projectOrganization, viewRecord?.organizationId, templateRecord?.organizationId].filter((value): value is string => Boolean(value));
     if (new Set(organizations).size > 1) return { conflict: 'organizationId does not match the addressed record' };
-    return { projectId: resolvedProjectId, organizationId: organizations[0], ...(taskId ? { taskId } : {}) };
+    return { projectId: resolvedProjectId, organizationId: organizations[0], ...(taskId ? { taskId } : {}),
+      ...(tenancy?.personalOwner ? { personalOwner: tenancy.personalOwner } : {}),
+      ...(resolvedProjectId && !tenancy ? { projectMissing: true } : {}),
+      ...(pathname.match(/^\/api\/tasks\/([^/]+)/) && taskId && !recordProject ? { taskMissing: true } : {}) };
   }
   private async sendWebResponse(res: http.ServerResponse, response: Response) {
     const body = Buffer.from(await response.arrayBuffer());

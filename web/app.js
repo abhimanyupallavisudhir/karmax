@@ -629,15 +629,43 @@ function slugify(s) {
   return String(s || '').normalize('NFC').toLowerCase().replace(/[^\p{L}\p{N}\p{M}]+/gu, '-').replace(/^-+|-+$/g, '').slice(0, 48) || 'item';
 }
 function projectSlug(p) { return p ? slugify(p.name) : ''; }
-function projectPath(p) { return p ? [p.folder, p.name].filter(Boolean).join('/') : ''; }
+function projectPath(p) { return p ? p.personalOwner ? projectName(p) : [p.folder, p.name].filter(Boolean).join('/') : ''; }
+// A person's My files (wiki features/my-files): a project of their own, reached through Files, never in the sidebar.
+// Theirs reads "My files"; someone else's (an administrator opening it by its address) "Personal files".
+const MY_FILES_SLUG = 'my-files';
+function projectName(p) { return !p ? '' : p.personalOwner ? (p.personalOwner === S.user?.id ? 'My files' : 'Personal files') : p.name; }
+function ownMyFiles(organizationId = S.organizationId) {
+  return (S.projects || []).find((p) => p.organizationId === organizationId && p.personalOwner && p.personalOwner === S.user?.id) || null;
+}
+// Opening My files makes it on first use (POST: reading never writes).
+async function openMyFiles(organizationId = S.organizationId) {
+  const answer = await api(`/api/organizations/${encodeURIComponent(organizationId)}/my-files`, { method: 'POST' });
+  return rememberProject(answer?.project);
+}
+// A project opened by its address that no list names (someone's My files, opened by an administrator).
+async function projectByAddress(id) {
+  if (!/^proj_[A-Za-z0-9_-]+$/.test(String(id || ''))) return null;
+  return rememberProject(await api(`/api/projects/${encodeURIComponent(id)}`).catch(() => null));
+}
+function rememberProject(project) {
+  if (!project?.id) return null;
+  S.projects = [...(S.projects || []).filter((p) => p.id !== project.id), project];
+  if (!project.personalOwner || project.personalOwner !== S.user?.id) (S.openedProjects ||= new Map()).set(project.id, project);
+  return project;
+}
+// The folder a project is on the organization's Files page: its slug, `my-files` for one's own My files.
+function orgFilesFolder(p) { return p?.personalOwner && p.personalOwner === S.user?.id ? MY_FILES_SLUG : projectSlug(p); }
+function orgFilesProject(folder) {
+  return folder === MY_FILES_SLUG ? ownMyFiles() : projectBySlug(folder, S.organizationId);
+}
 function projectById(pid) { return (S.projects || []).find((p) => p.id === pid); }
 // The organization's own projects come before its co-ordinator project (where
 // Ask's conversations live), which is only the answer when it is the only one.
 function firstProjectForOrganization(organizationId) {
-  return ordinaryProjectForOrganization(organizationId) || (S.projects || []).find((p) => p.organizationId === organizationId);
+  return ordinaryProjectForOrganization(organizationId) || (S.projects || []).find((p) => p.organizationId === organizationId && !p.personalOwner);
 }
 function ordinaryProjectForOrganization(organizationId) {
-  return (S.projects || []).find((p) => p.organizationId === organizationId && !p.coordinator);
+  return (S.projects || []).find((p) => p.organizationId === organizationId && !p.coordinator && !p.personalOwner);
 }
 const COORDINATOR_PROJECT_TIP = 'The organization’s own project, where its CEO and what you Ask live. It can’t be renamed, moved or deleted.';
 // Resolve a URL slug back to a project, optionally scoped to one organization
@@ -811,7 +839,7 @@ function wikiRoute(pid, view = '', entry = '') {
 // On the organization's Files page the same place is /<org>/files/<project>/<path>.
 function filesRoute(pid, filePath = '', view = pid === filesProjectId() ? S.filesView || '' : '') {
   const parts = String(filePath).split('/').filter(Boolean);
-  const base = S.tab === 'orgfiles' ? `${orgFilesRoute()}/${encodeURIComponent(projectSlug(projectById(pid)))}` : projectRoute(pid, 'files');
+  const base = S.tab === 'orgfiles' ? `${orgFilesRoute()}/${encodeURIComponent(orgFilesFolder(projectById(pid)))}` : projectRoute(pid, 'files');
   return `${base}${parts.length ? `/${parts.map(encodeURIComponent).join('/')}` : ''}${filesViewQuery(view, '?')}`;
 }
 // The organization's Files page (a folder per project, and every project's artifacts).
@@ -1043,13 +1071,16 @@ async function applyRoute() {
     if (r.tab === 'orgfiles') {
       // A project's folder: its files, as on its own Files tab.
       const [slug, ...rest] = String(r.filesPath || '').split('/').filter(Boolean);
-      const project = slug ? projectBySlug(slug, S.organizationId) : null;
+      // My files is made the first time it is opened; a project no list names opens by its id.
+      let project = slug ? orgFilesProject(slug) : null;
+      if (slug && !project) project = await (slug === MY_FILES_SLUG ? openMyFiles().catch((error) => { toast(error.message, true); return null; }) : projectByAddress(slug));
+      if (!routeIsCurrent()) return;
       if (slug && !project) { toast('Project not found', true); return go(orgFilesRoute(), { replace: true }); }
       const pid = project?.id || null;
       const filePath = rest.join('/');
       // Coming back up focuses where you were: a folder in this project, or the project's own row.
       S.filesFrom = S.tab === 'orgfiles' && (S.filesView || '') === (r.filesView || '')
-        ? (pid && pid === S.filesProjectId ? S.filesPath : !pid && S.filesProjectId && !S.filesPath ? projectSlug(projectById(S.filesProjectId)) : null) : null;
+        ? (pid && pid === S.filesProjectId ? S.filesPath : !pid && S.filesProjectId && !S.filesPath ? orgFilesFolder(projectById(S.filesProjectId)) : null) : null;
       S.filesProjectId = pid;
       S.filesPath = filePath;
       S.filesView = pid ? r.filesView || '' : '';
@@ -1072,7 +1103,8 @@ async function applyRoute() {
     if (!routeOrganization) { toast('Organization not found', true); return go('/', { replace: true }); }
     S.organizationId = routeOrganization.id;
   }
-  const proj = projectBySlug(r.slug, routeOrganization?.id);
+  const proj = projectBySlug(r.slug, routeOrganization?.id) || await projectByAddress(r.slug);
+  if (!routeIsCurrent()) return;
   if (!proj) { toast('Project not found', true); return go('/', { replace: true }); }
   // A link naming the project by its id (agents link other projects so) shows its readable address.
   if (!r.legacy && r.slug === proj.id && projectSlug(proj) !== proj.id) {
@@ -6019,7 +6051,9 @@ function installRepaintGuard() {
 }
 
 async function loadProjects(request = api('/api/projects')) {
-  S.projects = await request;
+  const listed = await request;
+  // A project opened by its address stays open (lists never name someone else's My files).
+  S.projects = [...listed, ...[...(S.openedProjects?.values() || [])].filter((p) => !listed.some((x) => x.id === p.id))];
   if (!S.projectId) S.projectId = firstProjectForOrganization(S.organizationId)?.id || null;
   if (S.projectId) S.organizationId = projectById(S.projectId)?.organizationId || S.organizationId;
 }
@@ -7235,17 +7269,17 @@ function consolePageTitle() {
   if (form) return [form.dataset.title || 'New task'];
   const loading = $('#main > .route-loading b')?.textContent;
   if (loading) return [loading];
-  const project = projectById(S.projectId)?.name;
+  const project = projectName(projectById(S.projectId)) || undefined;
   const org = currentOrg()?.name;
   if (S.selected) {
     const task = S.view?.taskId === S.selected ? { ...taskRecord(S.selected), ...S.view } : taskRecord(S.selected);
-    const name = projectById(task?.projectId)?.name || project;
+    const name = projectName(projectById(task?.projectId)) || project;
     return [task?.title || 'Task', task?.num != null ? `${name || ''} #${task.num}`.trim() : name];
   }
   const fileName = String(S.filesPath || '').split('/').filter(Boolean).pop();
   return {
     home: [org], inbox: ['Inbox'], insights: ['Insights', org], orgwiki: ['Wiki', org], organization: ['Settings', org],
-    orgfiles: [fileName || projectById(S.filesProjectId)?.name || 'Files', S.filesProjectId ? projectById(S.filesProjectId)?.name : org],
+    orgfiles: [fileName || projectName(projectById(S.filesProjectId)) || 'Files', S.filesProjectId ? projectName(projectById(S.filesProjectId)) : org],
     installation: ['Installation'], profile: ['Profile'],
     tasks: [project], queue: ['Queues', project], activity: ['Activity', project],
     files: [fileName || 'Files', project], wiki: ['Wiki', project], settings: ['Settings', project],
@@ -7778,7 +7812,7 @@ function inSidebarOrder(projects) {
 // project, so navigating into a tucked-away project never blanks the selection.
 function railProjectRows(projectScoped) {
   const query = (S.projectSearch || '').trim().toLocaleLowerCase();
-  const matching = S.projects.filter((p) => (!S.organizationId || p.organizationId === S.organizationId)
+  const matching = S.projects.filter((p) => (!S.organizationId || p.organizationId === S.organizationId) && !p.personalOwner
     && projectPath(p).toLocaleLowerCase().includes(query));
   // The organization's CEO project leads, on its own: never in a folder, dragged or renamed.
   const ceo = matching.find((p) => p.coordinator);
@@ -7838,7 +7872,7 @@ function refreshForMeCounts(delay = 300) {
 const RAIL_ORG_NAV = [
   ['rail-home', 'Home', 'home', ['home'], () => homeRoute(), 'Home — every project, what needs you first', 'nav.home'],
   ['rail-insights', 'Insights', 'insights', ['insights'], () => globalRoute('insights'), 'Insights', 'nav.insights'],
-  ['rail-files', 'Files', 'files', ['orgfiles'], () => orgFilesRoute(), 'Files — every project’s repositories, data and artifacts', 'nav.orgfiles'],
+  ['rail-files', 'Files', 'files', ['orgfiles'], () => orgFilesRoute(), 'Files — My files and every project’s repositories, data and artifacts', 'nav.orgfiles'],
   ['rail-wiki', 'Wiki', 'wiki', ['orgwiki'], () => globalRoute('orgwiki'), 'Wiki — organization-wide skills, memories, and the general agent prompt', 'nav.orgwiki'],
   ['rail-organization', 'Settings', 'settings', ['organization', 'global'], () => globalRoute('organization'), 'Organization settings', 'nav.global'],
 ];
@@ -8139,7 +8173,7 @@ function renderMain() {
   // A phone has no sidebar on screen to show which project (or organization) this is: the top bar names it.
   const context = $('#topbar-context');
   if (context) context.textContent = S.selected ? ''
-    : PROJECT_SCOPED_TABS.includes(S.tab) ? projectById(S.projectId)?.name || ''
+    : PROJECT_SCOPED_TABS.includes(S.tab) ? projectName(projectById(S.projectId)) || ''
     : ['home', 'insights', 'orgfiles', 'orgwiki', 'organization'].includes(S.tab) ? currentOrg()?.name || '' : '';
   syncDocumentTitle();
   // A preload begun on the task list must not survive a trip through settings,
@@ -8167,7 +8201,8 @@ function renderMain() {
   const proj = S.projects.find((p) => p.id === S.projectId);
   // Activity remains available by direct URL for debugging, but is deliberately
   // absent from user-facing navigation.
-  const tabs = ['tasks', 'queue', 'files', 'wiki', 'settings'];
+  // My files holds only files: no wiki (wiki features/my-files).
+  const tabs = ['tasks', 'queue', 'files', 'wiki', 'settings'].filter((t) => !(t === 'wiki' && proj?.personalOwner));
   const labels = { tasks: 'Tasks', queue: 'Queues', files: 'Files', wiki: 'Wiki', settings: 'Settings' };
   const TAB_CONCEPTS = { files: 'files', wiki: 'wiki' };
   const projectScoped = PROJECT_SCOPED_TABS.includes(S.tab);
@@ -8939,7 +8974,8 @@ function projectPickerHtml(id, projectId, editable = true, keep = () => true) {
   if (!project) return '';
   // The task form names its project as the task page does: by name, not slug.
   const label = (p) => `<span class="task-project project-name">${esc(projectPath(p) || p.name)}</span>`;
-  const choices = editable ? (S.projects || []).filter((p) => p.organizationId === project.organizationId && (p.id === project.id || keep(p))) : [];
+  const choices = editable ? (S.projects || []).filter((p) => p.organizationId === project.organizationId && (p.id === project.id || (keep(p)
+    && (!p.personalOwner || p.personalOwner === S.user?.id)))) : [];
   if (choices.length < 2) return `<span class="project-pick static" id="${esc(id)}" title="${esc(projectPath(project))}">${label(project)}</span>`;
   return `<span class="project-pick-wrap">
     <button type="button" class="project-pick" id="${esc(id)}" data-project="${esc(project.id)}" aria-haspopup="listbox" aria-expanded="false" title="Project: ${esc(projectPath(project))}">${label(project)}${CHEVRON}</button>
@@ -24996,20 +25032,42 @@ function filesCrumbsHtml(proj, parts) {
   // On the organization's page the path starts at the organization, then the project's folder.
   const crumbs = S.tab === 'orgfiles'
     ? [`<a class="files-crumb files-crumb-root" data-spa href="${esc(orgFilesRoute())}">${esc(orgSlug(currentOrg()))}</a>`,
-      `<span class="files-sep" aria-hidden="true">/</span><a class="files-crumb" data-spa href="${esc(filesRoute(proj.id))}"${parts.length ? '' : ' aria-current="page"'}>${esc(projectSlug(proj))}</a>`]
-    : [`<a class="files-crumb files-crumb-root" data-spa href="${esc(filesRoute(proj.id))}">${esc(projectSlug(proj))}</a>`];
+      `<span class="files-sep" aria-hidden="true">/</span><a class="files-crumb" data-spa href="${esc(filesRoute(proj.id))}"${parts.length ? '' : ' aria-current="page"'}>${esc(filesFolderLabel(proj))}</a>`]
+    : [`<a class="files-crumb files-crumb-root" data-spa href="${esc(filesRoute(proj.id))}">${esc(filesFolderLabel(proj))}</a>`];
   // (Each crumb keeps the view: filesRoute carries it.)
   parts.forEach((part, i) => crumbs.push(`<span class="files-sep" aria-hidden="true">/</span><a class="files-crumb" data-spa href="${esc(filesRoute(proj.id, parts.slice(0, i + 1).join('/')))}"${i === parts.length - 1 ? ' aria-current="page"' : ''}>${esc(part)}</a>`));
   return `<nav class="files-crumbs" aria-label="Path">${crumbs.join('')}</nav>`;
 }
 
+// A project's folder as Files names it: its slug, or My files.
+function filesFolderLabel(p) { return p?.personalOwner ? projectName(p) : projectSlug(p); }
+
 // The organization's projects in its Files (each project's folder), most recent first in the rail's order.
+// My files is its own row, first (orgFilesNode).
 function orgFilesProjects() {
-  return (S.projects || []).filter((p) => p.organizationId === S.organizationId);
+  return (S.projects || []).filter((p) => p.organizationId === S.organizationId && !p.personalOwner);
+}
+// The page's rows: My files (made when first opened; pinned first whatever the sort), then every project the person can read.
+function orgFilesNode() {
+  // (A console with no accounts — one person on their own computer — has no My files.)
+  return { path: '', kind: 'directory', entries: [...(S.user?.id ? [{ name: MY_FILES_SLUG, kind: 'directory', pinned: true }] : []),
+    ...orgFilesProjects().map((p) => ({ name: projectSlug(p), kind: 'directory' }))] };
+}
+const MY_FILES_ICON = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/></svg>';
+// The My files row reads "My files" with a person: a touch on the shared listing, kept apart from it.
+function decorateMyFilesRow(body) {
+  const row = body?.querySelector(`.files-row[data-name="${MY_FILES_SLUG}"]`);
+  if (!row) return;
+  row.classList.add('files-row-mine');
+  const icon = row.querySelector('.files-icon');
+  if (icon) icon.innerHTML = MY_FILES_ICON;
+  const name = row.querySelector('.files-name');
+  if (name) name.textContent = 'My files';
+  row.querySelector('.files-link')?.setAttribute('title', 'Your own files: only you see them here');
 }
 
-// The organization's Files: a folder per project, and every project's artifacts.
-const ORG_FILES_TITLE = '<h1 class="page-title files-title">Organization files</h1>';
+// The organization's Files: My files, a folder per project, and every project's artifacts.
+const ORG_FILES_TITLE = '<h1 class="page-title files-title">Files</h1>';
 function orgFilesView() {
   const org = currentOrg();
   return `<div class="files-page" id="files-page" data-scope="org" data-project="" data-path="" data-view="">
@@ -25023,11 +25081,11 @@ function wireOrgFilesView() {
   const bar = $('#files-address');
   bar?.addEventListener('click', (event) => { if (!event.target.closest('a, input')) editFilesAddress(); });
   installFilesKeys();
-  const node = { path: '', kind: 'directory', entries: orgFilesProjects().map((p) => ({ name: projectSlug(p), kind: 'directory' })) };
-  FV.render($('#files-body'), node, {
+  FV.render($('#files-body'), orgFilesNode(), {
     href: (where) => `${orgFilesRoute()}/${FV.parts(where).map(encodeURIComponent).join('/')}`, link: ' data-spa',
     raw: () => '', from: S.filesFrom, emptyRoot: 'This organization has no projects yet.',
   });
+  decorateMyFilesRow($('#files-body'));
   loadArtifactGallery({ organizationId: S.organizationId });
 }
 
@@ -25039,7 +25097,7 @@ function editFilesAddress() {
   if (!bar || !page || bar.querySelector('input')) return bar?.querySelector('input')?.focus();
   const org = page.dataset.scope === 'org';
   const pid = page.dataset.project;
-  const prefix = org && pid ? projectSlug(projectById(pid)) : '';
+  const prefix = org && pid ? orgFilesFolder(projectById(pid)) : '';
   const current = FV.join(prefix, page.dataset.path || '');
   const crumbs = bar.innerHTML;
   bar.classList.add('editing');
@@ -25052,7 +25110,7 @@ function editFilesAddress() {
   const place = (value) => {
     if (!org) return { pid, path: value };
     const [slug, ...rest] = FV.parts(value);
-    return { pid: slug ? projectBySlug(slug, S.organizationId)?.id : null, slug, path: rest.join('/') };
+    return { pid: slug ? orgFilesProject(slug)?.id : null, slug, path: rest.join('/') };
   };
   // Suggest what the folder being typed holds.
   const suggest = async () => {
@@ -25061,7 +25119,7 @@ function editFilesAddress() {
     if (dir === asked) return;
     asked = dir;
     let names;
-    if (org && !dir) names = orgFilesProjects().map((p) => ({ name: projectSlug(p), kind: 'directory' }));
+    if (org && !dir) names = orgFilesNode().entries;
     else {
       const where = place(dir);
       const node = where.pid ? await filesLoad(where.pid, where.path).catch(() => null) : null;
@@ -25165,7 +25223,8 @@ async function wireFilesView(proj) {
   }
   if (!shows()) return;
   S.filesNode = node;
-  const paintSource = () => { $('#files-source').innerHTML = FV.sourceHtml(node.source) + filesToDefaultHtml(pid, node); };
+  // (In My files everything is its one data resource: no chip to say so.)
+  const paintSource = () => { $('#files-source').innerHTML = (projectById(pid)?.personalOwner && node.source?.kind === 'data' ? '' : FV.sourceHtml(node.source)) + filesToDefaultHtml(pid, node); };
   paintSource();
   // The way back names the default branch: the picker's list knows it.
   if (node.view && !filesState().views.get(pid)?.data) filesViews(pid).then(() => { if (shows() && S.filesNode === node) paintSource(); }, () => {});
@@ -25176,7 +25235,7 @@ async function wireFilesView(proj) {
   const from = S.filesFrom && FV.parent(S.filesFrom) === node.path ? FV.parts(S.filesFrom).pop() : null;
   FV.render($('#files-body'), node, {
     href: (where) => filesRoute(pid, where), link: ' data-spa', raw: (where, download) => filesApi(pid, where, true, download),
-    from, emptyRoot: 'This project has no repositories or data yet.', shows,
+    from, emptyRoot: projectById(pid)?.personalOwner ? 'No files yet' : 'This project has no repositories or data yet.', shows,
     fetch: (url) => feedbackFetch(url, { headers: S.token ? { authorization: `Bearer ${S.token}` } : {} }),
     markdown: (el, text, after) => mountMarkdownSurface(el, (math) => renderMarkdown(text, { math }), after),
     markdownTools: texToggleHtml(), wireTools: wireTexToggles,
@@ -25573,7 +25632,7 @@ async function uploadFilesInto(pid, dir, itemsOrPromise) {
       }
       const byPath = new Map(plans.map((plan) => [plan.path, plan]));
       items = recommendLargeFolders(items.map((item) => ({ ...item, plan: byPath.get(FV.join(dir, item.rel)) || { keep: 'git' } })));
-      if (items.some((item) => item.plan.keep !== 'git' && !item.plan.fixed)) {
+      if (items.some((item) => (item.plan.keep !== 'git' && !item.plan.fixed) || item.plan.secret)) {
         items = await chooseUploadPlaces(dir, items, canKeep);
         if (!items?.length) return tray.remove();
       }
@@ -25679,13 +25738,16 @@ function uploadRows(dir, items) {
   const rows = [], folders = new Map();
   for (const item of items) {
     const parts = FV.parts(item.rel);
-    if (parts.length > 1 && item.plan.keep !== 'secret') {
+    if (parts.length > 1 && item.plan.keep !== 'secret' && !item.plan.secret) {
       const name = parts[0];
       let row = folders.get(name);
-      if (!row) { row = { name, folder: true, items: [], size: 0, keep: 'git' }; folders.set(name, row); rows.push(row); }
+      if (!row) { row = { name, folder: true, items: [], size: 0, keep: 'git', fixed: true }; folders.set(name, row); rows.push(row); }
       row.items.push(item); row.size += item.file.size;
+      row.fixed &&= !!item.plan.fixed;
       if (item.plan.keep === 'data' && row.keep !== 'data') { row.keep = 'data'; row.why = item.plan.why; }
-    } else rows.push({ name: item.rel, folder: false, items: [item], size: item.file.size, keep: item.plan.keep, why: item.plan.why, fixed: item.plan.fixed });
+    } else rows.push({ name: item.rel, folder: false, items: [item], size: item.file.size, keep: item.plan.keep, why: item.plan.why, fixed: item.plan.fixed,
+      // In data (My files) a file that looks like credentials starts left out: never uploaded unasked.
+      ...(item.plan.secret ? { secret: true } : {}) });
   }
   return rows;
 }
@@ -25696,6 +25758,7 @@ function chooseUploadPlaces(dir, items, canKeep) {
       row.recommended = row.keep;
       // Nothing secret may reach Git: without settings access a secret is left out.
       if (!canKeep && row.keep !== 'git' && !row.fixed) { row.keep = row.keep === 'secret' ? 'skip' : 'git'; }
+      if (row.secret) row.keep = 'skip';
     }
     const dialog = document.createElement('dialog');
     dialog.className = 'modal-card files-upload-dialog';
@@ -25707,7 +25770,7 @@ function chooseUploadPlaces(dir, items, canKeep) {
       return `<li class="files-upload-row${row.keep === 'skip' ? ' skipped' : ''}" data-i="${i}">
         <span class="files-icon">${row.folder ? FV.ICONS.directory : FV.ICONS.file}</span>
         <span class="files-upload-name"><span class="files-name" title="${esc(FV.join(dir, row.name))}">${esc(row.name)}${row.folder ? '/' : ''}</span>
-          <span class="files-upload-meta">${row.folder ? `${row.items.length.toLocaleString()} files · ` : ''}${esc(FV.formatBytes(row.size))}${row.recommended !== 'git' && row.why ? ` · ${esc(row.why)}` : ''}</span></span>
+          <span class="files-upload-meta">${row.folder ? `${row.items.length.toLocaleString()} files · ` : ''}${esc(FV.formatBytes(row.size))}${(row.recommended !== 'git' && row.why && !row.fixed) || row.secret ? ` · ${esc(row.why)}` : ''}</span></span>
         <span class="segmented sm files-upload-keep" role="radiogroup" aria-label="Keep ${esc(row.name)} in">${choices.map((keep) => {
           const disabled = keep !== 'git' && !canKeep && !row.fixed;
           return `<button type="button" role="radio" data-keep="${keep}" aria-checked="${row.keep === keep}" aria-pressed="${row.keep === keep}"${disabled ? ' disabled' : ''}
@@ -25731,7 +25794,7 @@ function chooseUploadPlaces(dir, items, canKeep) {
       if (!row) { if (event.target.closest('.files-upload-cancel')) dialog.close(); return; }
       const choice = event.target.closest('[data-keep]:not(:disabled)');
       if (choice) { row.keep = choice.dataset.keep; paint(); dialog.querySelector(`.files-upload-row[data-i="${rows.indexOf(row)}"] [data-keep="${row.keep}"]`)?.focus(); }
-      if (event.target.closest('.files-upload-skip')) { row.keep = row.keep === 'skip' ? (canKeep ? row.recommended : 'git') : 'skip'; paint(); }
+      if (event.target.closest('.files-upload-skip')) { row.keep = row.keep === 'skip' ? (canKeep || row.fixed ? row.recommended : 'git') : 'skip'; paint(); }
     });
     dialog.addEventListener('keydown', (event) => event.stopPropagation());
     dialog.addEventListener('close', () => {
@@ -26767,6 +26830,8 @@ function filesViewLabelHtml(pid, view) {
   }
   if (kind === 'branch') return `${branchIcon}<span class="files-view-name">${esc(value)}</span>${caret}`;
   if (view === 'offline') return `${OFFLINE_ICON}<span class="files-view-name">Available offline</span>${caret}`;
+  // My files has no branches: its default view is simply its files as they are now.
+  if (projectById(pid)?.personalOwner) return `${FV.ICONS.directory}<span class="files-view-name">Latest</span>${caret}`;
   const views = filesState().views.get(pid)?.data;
   const defaults = [...new Set((views?.repositories || []).filter((r) => r.role !== 'project-wiki').map((r) => r.default))];
   return `${branchIcon}<span class="files-view-name">${esc(defaults.length === 1 ? defaults[0] : 'Default branches')}</span>${caret}`;
@@ -38165,7 +38230,7 @@ const HOST_COMMANDS = [
   { id: 'files.upload', title: 'Upload files', key: 'U', group: 'Files', available: () => isFilesTab() && !!$('#files-upload'), run: () => pickFilesToUpload(filesProjectId(), false) },
   { id: 'files.edit', title: 'Edit file', key: 'e', group: 'Files', available: () => (isFilesTab() || S.tab === 'offline') && !!$('#files-edit'), run: () => $('#files-edit')?.click() },
   { id: 'files.terminal', title: 'Terminal', key: 'ctrl+`', group: 'Files', available: () => isFilesTab() && !!$('#files-terminal'), run: () => $('#files-terminal')?.click() },
-  { id: 'nav.orgfiles', title: 'Go to organization files', key: 'g F', ...navCommand(() => orgFilesRoute()) },
+  { id: 'nav.orgfiles', title: 'Go to Files', key: 'g F', ...navCommand(() => orgFilesRoute()) },
   { id: 'nav.orgwiki', title: 'Go to organization wiki', key: 'g W', ...navCommand(() => globalRoute('orgwiki')) },
   { id: 'nav.global', title: 'Go to organization settings', key: 'g S', ...navCommand(() => tabRoute('global')) },
   { id: 'nav.projects', title: 'Go to projects', key: 'g P', run: () => focusRail() },

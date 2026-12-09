@@ -109,6 +109,7 @@ import { hostLocal as deploymentHostLocal } from '../config/deployment.js';
 import { FileAccessError, FileNotFoundError, projectRepositoryCredential, worldRunning } from '../world/project-files.js';
 import { TaskFiles } from './task-files.js';
 import { secretScope, TaskSecrets } from '../autonomy/task-secrets.js';
+import { listableBy } from '../domain/my-files.js';
 import { AuthorizationGrantError, LEVEL_AUDIENCES, type AuthorizationGap, type AuthorizationService, type EffectiveAuthorization } from './authorization.js';
 import { PermissionRequests, exactCapability, type PermissionRequest } from './permission-requests.js';
 import { AccessRequestError, RepositoryAccessRequests, taskRepositoryAccessRequests, withdrawRepositoryAccessRequests, type RepositoryAccessRequest } from '../integrations/repository-access.js';
@@ -10052,6 +10053,9 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
    *  an organization's lists are not one CEO per project). */
   private async evaluateProjects(projects: Project[], query: string | TaskQuery, principalId: string, now: number,
     ceos: 'project' | 'organization'): Promise<{ result: EvalResult; tags: Tag[]; ceos: Set<string> }> {
+    // An organization's lists never show someone else's My files (wiki features/my-files); one project's list is its own.
+    const caller = principalRefOf(principalId);
+    if (ceos === 'organization') projects = projects.filter((project) => listableBy(project, caller?.kind === 'user' ? caller.userId : undefined));
     const q: TaskQuery = typeof query === 'string' ? parseQuery(query) : query ?? {};
     const needsConversation = q.filters?.some((clause) =>
       clause.field === 'conversation' || clause.field === 'says') ?? false;
@@ -12227,7 +12231,8 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
    */
   async listComputers(token: string, organizationId: string): Promise<{ computers: HeldComputer[] }> {
     if (!(await this.deps.store.getOrganization(organizationId))) throw new NotFoundError(`no such organization ${organizationId}`);
-    const projects = await this.deps.store.listOrganizationProjects(organizationId);
+    const viewer = (await this.deps.tokens.verify(token))?.humanSubject?.userId;
+    const projects = (await this.deps.store.listOrganizationProjects(organizationId)).filter((project) => listableBy(project, viewer));
     const readable: Project[] = [];
     for (const project of projects)
       if ((await this.authz.check(token, 'task:read', { projectId: project.id, organizationId })).ok) readable.push(project);
