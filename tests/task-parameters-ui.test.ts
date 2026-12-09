@@ -32,6 +32,15 @@ const paramsSection = new Function(
   'agentAuthorityHtml',
   'mainAuthorityParams',
   'conceptTip',
+  'coordinatorSelectable',
+  'conceptText',
+  'wikiRefMatches',
+  'wikiRefChipLabel',
+  'projectRoute',
+  'globalRoute',
+  'organizationById',
+  'projectById',
+  'currentOrg',
   `${source}; return paramsSection;`,
 )(
   () => ({ params: { prompt: 'Ship the retained configuration' } }),
@@ -55,6 +64,15 @@ const paramsSection = new Function(
   () => '',
   () => ({ html: '', summary: '' }),
   () => '',
+  () => false,
+  () => '',
+  (token: string) => [{ kind: 'label', raw: token }],
+  () => '',
+  () => '/project/settings',
+  () => '/organization/settings',
+  () => undefined,
+  () => undefined,
+  () => undefined,
 ) as (view: Record<string, unknown>) => string;
 
 describe('completed task parameters', () => {

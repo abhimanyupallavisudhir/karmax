@@ -13703,6 +13703,7 @@ async function openTask(taskId, wantTab, explicitAttempt = false) {
   S.forkHistory = {};
   S.widgets = [];
   S.paramDefaults = {};
+  S.paramEffective = null;
   S.attemptGroup = null;
   S.approvalRequests = [];
   S.connections = [];
@@ -13772,6 +13773,7 @@ async function openTask(taskId, wantTab, explicitAttempt = false) {
     S.paramDefaults = d;
     if (S.taskTab === 'parameters') renderTaskPage();
   });
+
 }
 // A live update's refresh of the open task: at once, then at most once a
 // second with every reason since. What the person does refreshes it directly.
@@ -13899,7 +13901,7 @@ function closeTaskDom() {
   S.checkinSel = null;
   S.conversationFullscreen = false;
   S.liveOutput = {}; // drop any streamed live text so it can't reappear on the next task page
-  S.sessions = {}; S.widgets = []; S.paramDefaults = {}; // per-task derived state — don't carry into the next page
+  S.sessions = {}; S.widgets = []; S.paramDefaults = {}; S.paramEffective = null; // per-task derived state — don't carry into the next page
   if (term && term.ws) { try { term.ws.close(); } catch {} term = null; } // leaving the page kills the check-in shell
   if (reviewActionWs) { try { reviewActionWs.close(); } catch {} reviewActionWs = null; } // …and stops streaming a review action into the next page
 }
@@ -21029,6 +21031,9 @@ function paramFields(v) {
     ...keys.map((key) => ({ name: `agent:${key}`, type: 'agent', role: key, scopes: ['task'], calledAgent: true,
       label: agentParticipantLabel(key), participant: participants?.find((p) => p.key === key) })),
     ...(rec?.params?.coordinator ? [{ name: 'coordinator', type: 'coordinator', label: 'Permanent co-ordinator', scopes: ['task'] }] : []),
+    // The task form's Long-running switch (wiki features/long-running), switchable until the task ends.
+    ...(coordinatorSelectable(schemaFor(v.workflow)) || v.longRunning
+      ? [{ name: 'longRunning', type: 'boolean', label: 'Long-running', help: conceptText('long-running'), scopes: ['task'] }] : []),
   ];
 }
 
@@ -21051,11 +21056,72 @@ function taskAuthorityOf(rec) {
   };
 }
 
+// ── Where a Parameters value comes from (wiki features/task-parameters) ──
+// GET /api/tasks/:id/params answers `effective`: each field's value in the
+// task's run (recorded when it started) and its source. A task's own value
+// carries no mark; an inherited one says where it is set, and one its run
+// fixed at start, while the defaults changed since, says so.
+const PARAM_SOURCE_LABEL = { project: 'from project', organization: 'from organization', default: 'default', start: 'fixed at start' };
+// Read when the Parameters tab is drawn (opening a task costs nothing more), and again after a save.
+async function loadParamEffective(taskId) {
+  const rec = taskRecord(taskId);
+  if (!rec || rec.params?.draft || S.paramEffectiveLoading === taskId) return;
+  S.paramEffectiveLoading = taskId;
+  const answer = await api(`/api/tasks/${encodeURIComponent(taskId)}/params`).catch(() => null);
+  if (S.paramEffectiveLoading === taskId) S.paramEffectiveLoading = null;
+  if (S.selected !== taskId) return;
+  S.paramEffective = { taskId, ...(answer?.effective || { fields: {} }) };
+  if (S.taskTab === 'parameters') renderTaskPage();
+}
+function paramEffective(v, name) {
+  return S.paramEffective?.taskId === v.taskId ? S.paramEffective.fields?.[name] : undefined;
+}
+// Where a source is set: the project's or the organization's Task defaults.
+function paramSourcePlace(source, rec) {
+  const pid = rec?.projectId || S.projectId;
+  return source === 'organization'
+    ? { href: `${globalRoute('organization', organizationById(projectById(pid)?.organizationId) || currentOrg())}#settings-defaults`, words: 'the organization’s Task defaults' }
+    : { href: `${projectRoute(pid, 'settings')}#project-defaults`, words: 'the project’s Task defaults' };
+}
+// The quiet mark beside a label: hover says where it is set; a click (or a
+// tap, on a phone) says it with a link there.
+function paramSourceHtml(f, v, rec, editable) {
+  const e = paramEffective(v, f.name);
+  if (!e || e.source === 'task' || !PARAM_SOURCE_LABEL[e.source]) return '';
+  // An edit made here is the task's own at once, before the next read says so.
+  if (editable && S.paramEditDrafts?.[v.taskId]?.dirtyNames?.includes(f.name)) return '';
+  const place = paramSourcePlace(e.source === 'start' ? e.now?.source : e.source, rec);
+  const tip = e.source === 'start'
+    ? `Fixed when the task started. Task defaults now: ${displayParam(f, e.now?.value ?? f.default)}`
+    : e.source === 'default' ? 'Built-in default: not set in Task defaults' : `Set in ${place.words}`;
+  return `<button type="button" class="pf-src" data-source="${esc(e.source)}" data-href="${esc(place.href)}" title="${esc(tip)}">${esc(PARAM_SOURCE_LABEL[e.source])}</button>`;
+}
+globalThis.document?.addEventListener('click', (event) => {
+  const mark = event.target?.closest?.('.pf-src');
+  if (!mark) return;
+  event.preventDefault();
+  toast(mark.title, false, { label: 'Task defaults', href: mark.dataset.href });
+});
+// The value a field has in the task's run: its recorded value, the view's
+// for the branches it names, else (before the run's values load) its own or
+// what it inherits now.
+function paramRunValue(f, v, rec, inherited) {
+  if (f.name === 'base' && v.base) return v.base;
+  if (f.name === 'target' && v.targetBranch) return v.targetBranch;
+  const e = paramEffective(v, f.name);
+  if (e) return e.value;
+  return eff(paramCurrentValue(f, v, rec), eff(inherited, f.default));
+}
+
+// Fields its run uses that the task form leaves to Task defaults: shown, fixed.
+const RUN_ONLY_PARAMS = ['remote', 'landingAuthority'];
+
 function paramsSection(v) {
   const rec = taskRecord(v.taskId);
   // Drafts are composed in the full task form (all fields editable pre-queue).
   if (rec?.params?.draft) return `<button class="btn sm" id="edit-draft-params">Edit parameters…</button>`;
   const fields = paramFields(v);
+  if (S.paramEffective?.taskId !== v.taskId) loadParamEffective(v.taskId);
   // Finishing a task freezes its configuration; it does not erase the record of
   // what ran. Keep terminal-task parameters visible, but defensively ignore any
   // stale editable window left on an older persisted view.
@@ -21063,21 +21129,35 @@ function paramsSection(v) {
   const editable = new Set(editableParamNames(v));
   const editDraft = S.paramEditDrafts?.[v.taskId];
   const inheritedAll = S.paramDefaults || {};
-  const frozenTitle = terminal
-    ? 'Frozen — this task has finished'
-    : 'Frozen — this parameter has already been used (send a follow-up to change direction)';
-  const lock = `<span class="pf-lock" title="${frozenTitle}">🔒</span>`;
-  const frozenLabel = (f) => `<div class="label-row"><label>${esc(f.label)}</label>${lock}<span class="label-row-fill"></span></div>`;
+  const frozenTitle = terminal ? 'Fixed: this task has finished' : 'Fixed once the task started';
+  const lock = `<button type="button" class="info-dot pf-lock" title="${frozenTitle}" aria-label="${frozenTitle}">🔒</button>`;
+  // A label as the form has it (its tip), with the lock when fixed and where its value comes from.
+  const head = (f, isEditable) => `<div class="label-row"><label>${esc(f.label)}</label>${f.help ? policyTip(f.help) : ''}${isEditable ? '' : lock}${paramSourceHtml(f, v, rec, isEditable)}<span class="label-row-fill"></span></div>`;
+  const frozenLabel = (f) => head(f, false);
+  // An editable field's own label (resets and all), with where its value comes from.
+  const marked = (html, f) => html.replace('<span class="label-row-fill"></span>', `${paramSourceHtml(f, v, rec, true)}<span class="label-row-fill"></span>`);
   const mainAgent = fields.find((f) => f.type === 'agent' && (f.role || f.name) === 'do') || fields.find((f) => f.type === 'agent' && !f.calledAgent);
+  // A fixed field in the form's own control, disabled.
+  const frozenControl = (f, value) => {
+    if (f.type === 'boolean')
+      return `<div class="form-row pf-frozen" data-row="${esc(f.name)}"><div class="switch"><input type="checkbox" disabled ${value ? 'checked' : ''} aria-label="${esc(f.label)}"><label>${esc(f.label)}</label>${f.help ? policyTip(f.help) : ''}${lock}${paramSourceHtml(f, v, rec, false)}<span style="flex:1"></span></div></div>`;
+    const shown = value === undefined || value === null || value === '' ? '' : displayParam(f, value);
+    const control = f.type === 'select'
+      ? `<select disabled aria-label="${esc(f.label)}"><option selected>${esc(shown || displayParam(f, f.default))}</option></select>`
+      : f.bind === 'prompt' || (f.type === 'text' && shown.includes('\n')) ? `<div class="pf-ro">${esc(shown)}</div>`
+        : `<input type="text" disabled value="${esc(shown)}" placeholder="${esc(f.placeholder || '')}" aria-label="${esc(f.label)}">`;
+    return `<div class="form-row pf-frozen" data-row="${esc(f.name)}">${frozenLabel(f)}${control}${f.bind === 'prompt' ? promptExtrasHtml(rec) : ''}</div>`;
+  };
   const rowFor = (f) => {
     // Live workflow events repaint this page frequently. If the operator has
     // an unsaved value, render that value back into its control instead of
     // replacing it with the last server snapshot during the repaint.
     const isEditable = editable.has(f.name);
-    const own = isEditable && isParamDraftField(editDraft, f.name)
-      ? editDraft.values[f.name] ?? ''
-      : paramCurrentValue(f, v, rec);
-    const inherited = isEditable && isParamDraftField(editDraft, f.name) ? undefined : inheritedAll[f.name];
+    const drafted = isEditable && isParamDraftField(editDraft, f.name);
+    const own = drafted ? editDraft.values[f.name] ?? '' : paramCurrentValue(f, v, rec);
+    // What the run has: its recorded value, the controls' starting point.
+    const ran = paramEffective(v, f.name);
+    const inherited = drafted ? undefined : ran && 'value' in ran ? ran.value : inheritedAll[f.name];
     // Every agent is the same block as in the task form — interactive when
     // editable, its controls disabled when frozen. The main agent's row also
     // holds the task's own (separately editable) authorization.
@@ -21086,7 +21166,7 @@ function paramsSection(v) {
         ? { frozen: !isEditable, authority: { ...mainAuthorityParams(v), open: !!S.mainAuthorityOpen?.[v.taskId] } }
         : { frozen: !isEditable, ...(f.calledAgent ? { authority: { label: 'Agent' } } : {}) };
       const state = f.participant ? participantStateChip(f.participant) : '';
-      const label = isEditable ? fieldLabel(f) : frozenLabel(f);
+      const label = isEditable ? marked(fieldLabel(f), f) : frozenLabel(f);
       const block = renderAgentField(f, own || undefined, inherited, opts);
       const row = `<div class="form-row">${label.replace('</label>', `</label>${state}`)}${block}</div>`;
       return isEditable ? `<div class="pf-edit-row" data-row="${esc(f.name)}">${row}</div>`
@@ -21096,38 +21176,61 @@ function paramsSection(v) {
     // hibernation change; the provider, experience and network stay.
     if (f.type === 'computer') {
       const block = computerBlockHtml(f.name, own || undefined, inherited, { inFlight: true, frozen: !isEditable, task: true, priceBy: rec?.params?._maxPriceBy });
-      const label = (isEditable ? fieldLabel(f) : frozenLabel(f)).replace('</label>', `</label>${computerPendingChip(v.computerChange)}`);
+      const label = (isEditable ? marked(fieldLabel(f), f) : frozenLabel(f)).replace('</label>', `</label>${computerPendingChip(v.computerChange)}`);
       return `<div class="${isEditable ? 'pf-edit-row' : 'pf-frozen'}" data-row="${esc(f.name)}"><div class="form-row">${label}${block}</div></div>`;
     }
     if (f.type === 'coordinator') return coordinatorParamRow(f, own, isEditable, frozenLabel);
-    if (isEditable) return `<div class="pf-edit-row" data-row="${esc(f.name)}">${renderField(f, own, inherited)}</div>`;
+    if (isEditable) return `<div class="pf-edit-row" data-row="${esc(f.name)}">${f.type === 'boolean'
+      ? renderField(f, own, inherited).replace('<span style="flex:1"></span>', `${paramSourceHtml(f, v, rec, true)}<span style="flex:1"></span>`)
+      : marked(renderField(f, own, inherited), f)}</div>`;
     // A frozen route keeps its shape (who, in order, and each agent's block).
     if (f.type === 'confirmer' || f.type === 'responder') {
       const value = own === undefined || own === null || own === '' ? inherited : own;
       const control = f.type === 'confirmer' ? renderConfirmerField(f, value, inherited) : renderResponderField(f, value, inherited);
       return `<div class="form-row pf-frozen" data-row="${esc(f.name)}">${frozenLabel(f)}<fieldset disabled class="pf-fieldset">${control}</fieldset></div>`;
     }
-    // frozen scalar: read-only effective value (own override, else inherited default)
-    return `<div class="form-row pf-frozen" data-row="${esc(f.name)}">${frozenLabel(f)}
-      <div class="pf-ro">${esc(displayParam(f, eff(own, eff(inherited, f.default))))}</div></div>`;
+    return frozenControl(f, f.bind === 'prompt' ? paramCurrentValue(f, v, rec) : paramRunValue(f, v, rec, inheritedAll[f.name]));
   };
   // The task form's order: the prompt, its agents, then where it runs.
   const rank = (f) => (f.bind === 'prompt' ? -1 : f.type === 'agent' && !f.calledAgent ? 0 : f.type === 'responder' ? 1
     : f.type === 'confirmer' ? 2 : f.calledAgent ? 3 : f.type === 'computer' ? 3.5 : 4);
-  const agentFields = fields.filter((f) => rank(f) < 4).sort((a, b) => rank(a) - rank(b));
-  const whereFields = fields.filter((f) => rank(f) === 4);
-  // Base and target share one row, as in the task form; a task with branches
-  // per repository lists them under it.
+  const agentFields = fields.filter((f) => rank(f) < 4 && f.type !== 'coordinator').sort((a, b) => rank(a) - rank(b));
+  const whereFields = fields.filter((f) => rank(f) === 4 && f.type !== 'coordinator' && f.name !== 'longRunning');
+  // As the task form groups them: a command (folded, open when it has one),
+  // base and target in one row with the per-repository branches under it,
+  // then the rest; then what the run takes from Task defaults alone.
   const pair = ['base', 'target'].map((name) => whereFields.find((f) => f.name === name)).filter(Boolean);
   const perRepo = whereFields.find((f) => f.type === 'repoBranches');
-  const where = [
-    pair.length > 1 ? `<div class="branch-pair">${pair.map(rowFor).join('')}</div>` : '',
-    perRepo ? repoBranchesFrozenRow(perRepo, paramCurrentValue(perRepo, v, rec), lock) : '',
-    ...whereFields.filter((f) => f !== perRepo && (pair.length < 2 || !pair.includes(f))).map(rowFor),
+  const onFailure = whereFields.find((f) => f.name === 'onCommandFailure');
+  const where = [];
+  for (const f of whereFields) {
+    if (f === perRepo || f === onFailure || (pair.length > 1 && f === pair[1])) continue;
+    if (f.name === 'command' && onFailure) {
+      const set = !!String(paramRunValue(f, v, rec, inheritedAll[f.name]) ?? '').trim();
+      where.push(`<details class="tf-command pf-command" data-row="__command" ${set ? 'open' : ''}><summary>Run a command instead of the agent${set ? '' : '<span class="pf-summary">Off</span>'}</summary>${rowFor(f)}${rowFor(onFailure)}</details>`);
+    } else if (pair.length > 1 && f === pair[0]) {
+      where.push(`<div class="branch-pair">${pair.map(rowFor).join('')}</div>`);
+      if (perRepo) where.push(repoBranchesFrozenRow(perRepo, paramCurrentValue(perRepo, v, rec), lock));
+    } else where.push(rowFor(f));
+  }
+  const schema = schemaFor(v.workflow);
+  const runOnly = [...RUN_ONLY_PARAMS, ...((S.attemptGroup?.attempts?.length || 0) > 1 ? ['otherAttempts'] : [])]
+    .map((name) => schema.find((f) => f.name === name)).filter(Boolean);
+  where.push(...runOnly.map((f) => frozenControl(f, paramRunValue(f, v, rec, inheritedAll[f.name]))));
+  // When it started, its authorized-agent setting, and whether it is a
+  // co-ordinator or long-running: the form's last rows.
+  const starts = Array.isArray(rec?.params?.triggers) ? rec.params.triggers : [];
+  const triggers = `<div class="form-row pf-frozen" data-row="__triggers"><div class="label-row"><label>Triggers</label>${conceptTip('trigger')}${lock}<span class="label-row-fill"></span></div>
+    <div class="pf-ro">${esc(starts.length ? triggerSummary(starts) : 'None')}</div></div>`;
+  const avatar = rec?.params?.avatar;
+  const avatarRow = `<div class="form-row pf-frozen" data-row="__avatar"><div class="switch"><input type="checkbox" disabled ${avatar ? 'checked' : ''} aria-label="Authorized agent"><label>Authorized agent</label>${conceptTip('avatar')}${lock}<span style="flex:1"></span></div></div>`;
+  const coordinatorField = fields.find((f) => f.type === 'coordinator');
+  const longRunning = fields.find((f) => f.name === 'longRunning');
+  const coordinatorRows = [
+    coordinatorField ? rowFor(coordinatorField) : coordinatorSelectable(schema)
+      ? `<div class="form-row pf-frozen" data-row="__coordinator"><div class="switch"><input type="checkbox" disabled aria-label="Permanent co-ordinator"><label>Permanent co-ordinator</label>${conceptTip('coordinator')}${lock}<span style="flex:1"></span></div></div>` : '',
+    longRunning ? rowFor(longRunning) : '',
   ].join('');
-  const triggers = Array.isArray(rec?.params?.triggers) && rec.params.triggers.length
-    ? `<div class="form-row pf-frozen" data-row="__triggers"><div class="label-row"><label>Triggers</label>${lock}<span class="label-row-fill"></span></div>
-        <div class="pf-ro">${esc(triggerSummary(rec.params.triggers))}</div></div>` : '';
   const footer = editable.size
     ? `<div class="params-save-bar" data-save-state="${editDraft?.dirtyNames?.length ? 'dirty' : 'saved'}">
         <span class="save-state" id="params-save-status" role="status" data-state="${editDraft?.dirtyNames?.length ? 'dirty' : ''}">${editDraft?.dirtyNames?.length ? 'Unsaved changes' : ''}</span>
@@ -21140,17 +21243,35 @@ function paramsSection(v) {
   // events retain the connected controls, preserving native editing state.
   const renderKey = JSON.stringify([v.taskId, v.workflow, terminal, fields.map(({ participant: _p, ...f }) => f), [...editable], inheritedAll,
     fields.filter((f) => !editable.has(f.name)).map((f) => paramCurrentValue(f, v, rec)),
-    TERMINAL_STAGES.includes(v.stage) || !!v.pointOfNoReturnPassed,
+    TERMINAL_STAGES.includes(v.stage) || !!v.pointOfNoReturnPassed, S.paramEffective?.taskId === v.taskId ? S.paramEffective : null,
+    starts, !!avatar, (S.attemptGroup?.attempts?.length || 0) > 1, rec?.params?.wikiContext ?? null,
     authorizationLiveKey(v.taskId), paymentsLiveKey(v), v.computerChange || null, followUpsKey(v, rec)]);
   // A workflow without an agent field still shows the task's own authority.
   const authorityOnly = mainAgent ? '' : `<section class="tp-section"><div class="form-row" data-row="__authorization">
     ${agentAuthorityHtml('tp-main', null, { ...mainAuthorityParams(v), open: !!S.mainAuthorityOpen?.[v.taskId] })}</div></section>`;
+  const followUps = followUpPanel(v, rec);
   return `<div id="tp-params" class="parameter-fields" data-render-key="${esc(renderKey)}">
     ${authorityOnly}
     ${agentFields.map((f) => `<section class="tp-section tp-${esc(f.type)}">${rowFor(f)}</section>`).join('')}
-    ${where || triggers ? `<section class="tp-section tp-where">${where}${triggers}</section>` : ''}
-    ${followUpPanel(v, rec)}
+    ${where.length ? `<section class="tp-section tp-where">${where.join('')}</section>` : ''}
+    <section class="tp-section tp-triggers">${triggers}${followUps}</section>
+    <section class="tp-section tp-avatar">${avatarRow}</section>
+    ${coordinatorRows ? `<section class="tp-section tp-coordinator">${coordinatorRows}</section>` : ''}
     ${footer}</div>`;
+}
+
+// Under a fixed prompt, as the task form has them under its box: the files
+// it came with and the wiki pages its agent reads (absent: the default ones).
+function promptExtrasHtml(rec) {
+  const files = [...(rec?.params?.files || []).map((file) => file.name), ...(rec?.params?.images || []).map(() => 'image')];
+  const context = Array.isArray(rec?.params?.wikiContext) ? rec.params.wikiContext.map(String) : null;
+  const tokens = (context ?? ['[[proj:tag:default]]', '[[org:tag:default]]'])
+    .map((token) => (/^@(proj|org):\S+$/i.test(token) ? `[[${token.slice(1)}]]` : token))
+    .filter((token) => wikiRefMatches(token).length);
+  return `${files.length ? `<div class="img-chips attachment-chips pf-files">${files.map((name) => `<span class="pc-chip">${esc(name)}</span>`).join('')}</div>` : ''}
+    <div class="prompt-context-row pf-context" data-row="__context"><span class="pc-prefix">Context</span>${policyTip('Wiki pages the agent reads before it starts.')}<span class="pc-chips">${tokens.length
+      ? tokens.map((token) => { const ref = wikiRefMatches(token)[0]; return `<span class="pc-chip wiki-ref-${esc(ref.kind)}" title="${esc(wikiRefChipLabel(ref))}">${esc(token)}</span>`; }).join('')
+      : '<span class="pf-summary">None</span>'}</span>${context ? '' : `<button type="button" class="pf-src" data-source="default" data-href="${esc(paramSourcePlace('default', rec).href)}" title="Built-in default: the wiki pages labelled default">default</button>`}</div>`;
 }
 
 // When a started task hears about something later (wiki features/follow-up-triggers).
@@ -21208,6 +21329,7 @@ function isParamDraftField(draft, name) {
 function paramCurrentValue(f, v, rec) {
   const own = (rec && rec.params) || {};
   if (f.calledAgent) return own[f.name] ?? v.agents?.[f.role] ?? f.participant?.spec;
+  if (f.name === 'longRunning') return !!v.longRunning;
   if (f.bind === 'prompt') return own.prompt ?? (v.conversationWindow?.roles?.do?.from ? [] : v.messages || []).find((m) => m.role === 'user')?.text ?? '';
   if (f.name === 'target') return v.targetBranch ?? own.target ?? '';
   if (f.name === 'base') return v.base ?? own.base ?? '';
@@ -21398,6 +21520,7 @@ function wireParams(v) {
         S.view = { ...S.view, ...fresh };
       }
       toast('Parameter changes saved');
+      loadParamEffective(v.taskId);
       draft.saving = false;
       draft.sync(); // use the current form, even when a refresh replaced the submitting DOM
       setTimeout(refreshTask, 250);
