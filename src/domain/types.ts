@@ -449,6 +449,11 @@ export interface WorldCheckpoint {
     target?: string;
     targetPinned?: boolean;
     role?: 'project-wiki';
+    /** Concurrent agents' branches (`<branch>-agent-N`) with their unlanded
+     * work: carried in the delta as a Git bundle when `bundled`
+     * (src/world/agent-checkout.ts), and re-made on restore and fork. */
+    agentBranches?: Array<{ agent: string; branch: string; headSha: string; startSha?: string }>;
+    agentBundle?: string;
   }>;
   /** `format: 2` is a sealed manifest of chunks in `storageLocationId`
    * (src/world/checkpoint-chunks.ts); without it, one legacy KMX1 document. */
