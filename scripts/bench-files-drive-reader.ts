@@ -19,6 +19,7 @@
 // restic cache, nothing read; warm = the repository already used (restic's
 // cache, the native index) but the measured trees not cached. Writes
 // benchmarks/results/files-drive-reader-<date>.json.
+import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -103,6 +104,12 @@ const { a, b } = corpus.snapshots;
 const bigSize = Math.round(5 * 1024 * MiB * corpus.scale);
 const expectedTail = crypto.createHash('sha256').update(content(corpus.seed, corpus.folders.big, bigSize).subarray(bigSize - MiB)).digest('hex');
 
+// Cold also means the disk: the kernel's page cache is dropped before each cold
+// run where this user may (sudo without a password), so packs come off the disk
+// as they would come off the object store, not out of RAM. Recorded in the report.
+const pageCacheDropped = () => spawnSync('sudo', ['-n', 'sh', '-c', 'sync; echo 3 > /proc/sys/vm/drop_caches'], { stdio: 'ignore' }).status === 0;
+let dropsPageCache = true;
+
 // ── what is measured ────────────────────────────────────────────────────────
 type Mode = 'binary' | 'native';
 type Reads = ReturnType<typeof service>;
@@ -157,6 +164,7 @@ for (const mode of ['binary', 'native'] as Mode[]) {
       forgetReads();
       const cacheDir = fs.mkdtempSync(path.join(home, 'restic-cache-'));
       const resources = service(cacheDir);
+      dropsPageCache = pageCacheDropped() && dropsPageCache;
       let started = performance.now();
       entry.result = await measure(resources, mode);
       entry.cold.push(performance.now() - started);
@@ -186,6 +194,7 @@ const report = {
   host: { cpus: os.cpus().length, cpu: os.cpus()[0]?.model, memoryGb: Math.round(os.totalmem() / 1024 ** 3), node: process.version },
   corpus: { files: corpus.files, bytes: corpus.bytes, scale: corpus.scale, seed: corpus.seed, changedInB: corpus.changed.length,
     generator: 'scripts/files-drive-corpus.ts', store: 'local disk (LocalObjectStore), restic over the repository server on loopback' },
+  cold: `a new service and restic cache${dropsPageCache ? ', the page cache dropped' : ' (page cache not dropped: no sudo)'}`,
   nativeIndex: native && { ...native, bytesPerBlob: Math.round(native.indexBytes / native.blobs) },
   runs,
   results: Object.fromEntries(Object.entries(results).map(([name, modes]) => [name, {
