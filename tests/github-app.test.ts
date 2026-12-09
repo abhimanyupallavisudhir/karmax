@@ -1374,8 +1374,10 @@ describe('GitHub App failure and suspension handling', () => {
 
 // Production check 46745600565 (2026-12-01): its rerun started and passed, yet a repair
 // task opened. Organizations that share an installation each have their own repository
-// row, so each asks for the rerun; GitHub takes the first and refuses the rest.
-it('opens no recovery task in any organization sharing an installation once GitHub reruns', async () => {
+// row, and hear the same delivery at once. Production check 48370363385 (2026-12-09)
+// again: each asked for the rerun, GitHub took one and refused the other, and its run
+// still read attempt 1 to the refused one. So one claim per GitHub run asks once.
+async function sharedInstallationFailure(rerunStatus: number) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-github-shared-rerun-'));
   const store = await Store.create(':memory:');
   const broker = new CredentialBroker(new Vault(dir));
@@ -1384,21 +1386,25 @@ it('opens no recovery task in any organization sharing an installation once GitH
     const { privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048,
       privateKeyEncoding: { format: 'pem', type: 'pkcs8' }, publicKeyEncoding: { format: 'pem', type: 'spki' } });
     await broker.registerHandle(GITHUB_APP_PRIVATE_KEY_HANDLE, privateKey, INSTALLATION_SCOPE);
-    let attempt = 1;
+    let rerunning = false;
     const answers: number[] = [];
-    const service = await GitHubAppService.create(store, broker, { appId: '123', sleep: async () => {},
+    const service = await GitHubAppService.create(store, broker, { appId: '123',
+      sleep: (ms) => new Promise((resolve) => setTimeout(resolve, Math.min(ms, 5))),
       fetch: (async (input: string | URL | Request, init: RequestInit = {}) => {
         const { pathname } = new URL(String(input));
         if (pathname === '/app/installations/42/access_tokens')
           return Response.json({ token: 'installation-token', expires_at: new Date(Date.now() + 3600_000).toISOString() });
         if (pathname.endsWith('/rerun-failed-jobs') && init.method === 'POST') {
-          const status = attempt === 1 ? 201 : 403;
-          attempt = 2;
+          // GitHub answers a while later, as over the network.
+          await new Promise((resolve) => setTimeout(resolve, 20));
+          const status = rerunning ? 403 : rerunStatus;
+          if (status === 201) rerunning = true;
           answers.push(status);
           return status === 201 ? new Response(null, { status })
-            : Response.json({ message: 'This workflow is already running' }, { status });
+            : Response.json({ message: rerunning ? 'This workflow is already running' : 'Resource not accessible by integration' }, { status });
         }
-        if (pathname === '/repos/acme/app/actions/runs/7') return Response.json({ id: 7, run_attempt: attempt, status: 'queued' });
+        // Its run reads attempt 1 for a while after a rerun is taken.
+        if (pathname === '/repos/acme/app/actions/runs/7') return Response.json({ id: 7, run_attempt: 1, status: 'completed' });
         return Response.json({ total_count: 0, workflow_runs: [] });
       }) as typeof fetch });
     for (const name of ['First', 'Second']) {
@@ -1418,9 +1424,20 @@ it('opens no recovery task in any organization sharing an installation once GitH
         html_url: 'https://github.com/acme/app/actions/runs/7' } }));
     const result = await service.handleWebhook('workflow_run', 'delivery', raw,
       `sha256=${crypto.createHmac('sha256', 'webhook-secret').update(raw).digest('hex')}`);
-    expect(answers).toEqual([201, 403]);
-    expect(result.projectEvents ?? []).toEqual([]);
+    return { answers, projectEvents: result.projectEvents ?? [] };
   } finally { await store.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+}
+
+it('opens no recovery task in any organization sharing an installation once GitHub reruns', async () => {
+  const { answers, projectEvents } = await sharedInstallationFailure(201);
+  expect(answers).toEqual([201]);
+  expect(projectEvents).toEqual([]);
+});
+
+it('opens a recovery task in every organization sharing an installation when GitHub refuses the rerun', async () => {
+  const { answers, projectEvents } = await sharedInstallationFailure(403);
+  expect(answers).toEqual([403]);
+  expect(projectEvents.map((event) => event.type)).toEqual(['github.workflow.failed', 'github.workflow.failed']);
 });
 
 it('bounds GitHub provisioning requests with an abort signal (PS-7)', async () => {

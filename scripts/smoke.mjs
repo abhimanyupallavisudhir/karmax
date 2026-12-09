@@ -19,7 +19,8 @@
 // project's computer, one turn of the project's agent (or the agent and
 // computer SMOKE_TASK_PARAMS names, as task params JSON), which must pick the
 // second of two random codes: a choice no model gets wrong, in whatever case or
-// words it answers, that the prompt echoed back cannot pass for (it holds both).
+// words it answers, that the prompt echoed back cannot pass for (it holds the
+// instruction). A reply may name both codes, as long as it ends on the second.
 // Not a sum (a small model gets those wrong) nor a code in capitals (a small
 // model repeats it as written): the check is of tavya, not of the model. The
 // task is then cancelled and archived.
@@ -157,10 +158,16 @@ export async function runSmoke(options, env = process.env, log = console.log) {
       const decoy = randomCode();
       let answer = randomCode();
       while (answer === decoy) answer = randomCode();
-      const answered = (text) => text.toLowerCase().includes(answer) && !text.toLowerCase().includes(decoy);
+      const ask = 'reply with only the second, then end your turn';
+      // 2026-12-09 (Production check 48370363385): "sfsxqtakxn is the first code. The second
+      // is: ddnmfjtyxe" is right, yet failed while any mention of the first code did.
+      const answered = (text) => {
+        const reply = text.toLowerCase();
+        return reply.includes(answer) && !reply.includes(ask) && reply.lastIndexOf(answer) > reply.lastIndexOf(decoy);
+      };
       const created = await request('POST', `/api/projects/${encodeURIComponent(projectId)}/tasks`, {
         title: `Smoke check ${new Date().toISOString().slice(0, 16)}Z${options.revision ? ` ${options.revision.slice(0, 8)}` : ''}`,
-        prompt: `This is an automated check of tavya. Of the two codes ${decoy} and ${answer}, reply with only the second, then end your turn. Do not use any tools.`,
+        prompt: `This is an automated check of tavya. Of the two codes ${decoy} and ${answer}, ${ask}. Do not use any tools.`,
         ...(taskParams ? { params: taskParams } : {}),
       }, true);
       expectStatus(created, 200, 'creating the task');
