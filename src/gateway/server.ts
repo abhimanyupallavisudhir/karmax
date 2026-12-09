@@ -3134,10 +3134,6 @@ export class Gateway {
         }
       })().catch(() => { /* a page that missed it reads again when it next comes into view */ });
     });
-    // A project or task that is not there is not there, to whoever asks: one answer, the same as
-    // someone else's My files gives (wiki features/my-files).
-    if (decision.required && (requestedScope.projectMissing || requestedScope.taskMissing))
-      return this.json(res, 404, { error: requestedScope.taskMissing ? 'task not found' : 'project not found' });
     if (decision.required) {
       const { checked } = decision;
       const auditedIdentity = resolveCallerIdentity(checked.record ?? authRecord, session.userId);
@@ -3146,8 +3142,10 @@ export class Gateway {
         (await this.deps.authorization?.audit(principal, `http.denied.${required}`, auditScope,
           { path: p, method, reason: checked.reason ?? `missing capability ${required}`,
             ...identityAuditDetail(auditedIdentity), ...this.requestOrigin(req, session) }));
-        // Someone else's My files answers exactly as a project (or task) that is not there (wiki features/my-files).
-        if (requestedScope.personalOwner) return this.json(res, 404, { error: p.startsWith('/api/tasks/') ? 'task not found' : 'project not found' });
+        // Refused, someone else's My files and a project (or task) that is not there answer alike:
+        // not found (wiki features/my-files). Whoever may go on gets the route's own answer.
+        if (requestedScope.personalOwner || requestedScope.projectMissing || requestedScope.taskMissing)
+          return this.json(res, 404, { error: requestedScope.taskMissing || (requestedScope.personalOwner && p.startsWith('/api/tasks/')) ? 'task not found' : 'project not found' });
         return this.json(res, 403, { error: await this.routeRefusal(decision, authRecord) });
       }
       // Every request someone other than its owner makes in a person's My files is audited.
