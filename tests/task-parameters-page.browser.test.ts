@@ -61,8 +61,9 @@ async function openParameters(address: string, viewport: { width: number; height
 
 it('shows every task-form field with the value its run uses and where it comes from', async () => {
   const organization = (await api('GET', '/api/organizations'))[0];
-  const project = (await api('GET', '/api/projects')).find((candidate: { coordinator?: boolean }) => !candidate.coordinator)
-    ?? await api('POST', '/api/projects', { name: 'Params' });
+  // A project with a repository: without one, a task ignores "Allow several
+  // branches" and its Parameters leave it out (task #1351).
+  const project = await h.store.createProject('Params', { repos: [await h.makeRepo('params')], defaultBase: 'main', defaultTarget: 'main' }, organization.id);
   // The organization allows several branches (as tavya's did on 2026-12-07) and
   // lets an external system land pull requests; the project hands a failing
   // command to the agent; the task names its own Responder.

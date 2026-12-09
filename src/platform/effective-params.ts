@@ -7,9 +7,10 @@ import type { ValueMap } from './params.js';
 /**
  * What a task's run actually uses, field by field, and where each value comes
  * from (GET /api/tasks/:id/params → `effective`; the Parameters tab). A started
- * task's values are its run's, recorded when it started (`basis: 'start'`): a
- * default changed since does not reach it, so such a value says what the
- * defaults give now instead (`source: 'start'`, `now`). A task not started
+ * task's values are its run's, recorded when it first started (`basis:
+ * 'start'`) and kept by every later run of it: a default changed since does
+ * not reach it, so such a value says what the defaults give now instead
+ * (`source: 'start'`, `now`). A task not started
  * yet, or one whose start record is gone, shows what it would get now.
  */
 
@@ -32,9 +33,9 @@ export interface EffectiveTaskParams {
   fields: Record<string, EffectiveParam>;
 }
 
-/** The start snapshot a task keeps (kv `task-start-params:<id>`): its run's
- *  field values as `inputParamValues` read them from the run's input. */
-export const startParamsKey = (taskId: string) => `task-start-params:${taskId}`;
+/** The start record a task keeps (kv `task-start-params:<id>`, domain/task-start.ts):
+ *  its first run's field values as `inputParamValues` read them from its input. */
+export { startParamsKey } from '../domain/task-start.js';
 
 /** An empty value at a layer means "not set here" (params.ts `pick`). */
 export function isSet(value: unknown): boolean {

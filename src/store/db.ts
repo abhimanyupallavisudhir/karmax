@@ -17,6 +17,7 @@ export interface TaskHeader extends TaskNumber { id: string; title: string; proj
   pullRequest?: { taskId: string; checkout: string } }
 import { CEO_PROJECT_NAME, LEGACY_CEO_PROJECT_NAME, RESERVED_PROJECT_SLUGS } from '../domain/coordinator.js';
 import { forkSourceId, isDerivedTaskTitle } from '../domain/task-title.js';
+import { parseTaskStart, startComputer, startParamsKey, type TaskStart } from '../domain/task-start.js';
 import { ANY_PROVIDER, applyComputer, normalizeComputer, LOCAL_WORLD_KINDS, runsOnHost, defaultLoginSandboxes, type ComputerSpec,
   QUOTED_MAX_PRICE_SINCE, pricesSeen, quotedMaxPrices, withoutMaxPrice } from '../domain/computer.js';
 /** The local world kinds as an SQL list (`NOT IN (…)`): constants, never input. */
@@ -2476,16 +2477,36 @@ export class Store {
     return config;
   }
 
-  /** A task's effective execution config: its project's, with the task's own
-   * Computer (`params.computer`) layered on. Every world creation, restore and
+  /** A task's effective execution config: its project's, with the Computer it
+   * started on (its start record, domain/task-start.ts) and then its own
+   * Computer (`params.computer`) layered on — so a Task defaults change after
+   * it started never moves or resizes it. Every world creation, restore and
    * lifecycle decision for the task reads this. */
-  async effectiveTaskConfig(project: Project | string, taskId: string): Promise<ProjectConfig> {
+  async effectiveTaskConfig(project: Project | string, taskId: string, options: { asStarted?: boolean } = {}): Promise<ProjectConfig> {
     const config = (await this.effectiveProjectConfig(project));
     const params = (await this.getTask(taskId))?.params;
     let computer: ComputerSpec | undefined;
     // Validated when stored; a value that predates validation is ignored, never fatal.
     try { computer = normalizeComputer(params?.computer); } catch { computer = undefined; }
-    return applyComputer(config, computer);
+    // `asStarted: false`: what its Computer gives now, as for a task starting now.
+    let started: ComputerSpec | undefined;
+    try { started = options.asStarted === false ? undefined : normalizeComputer(startComputer(await this.taskStart(taskId))); }
+    catch { started = undefined; }
+    return applyComputer(applyComputer(config, started), computer);
+  }
+
+  /** The settings a task's first run started with (domain/task-start.ts). */
+  async taskStart(taskId: string): Promise<TaskStart | undefined> {
+    return parseTaskStart(await this.kvGet(startParamsKey(taskId)));
+  }
+
+  /** Record a task's start settings unless it already has them: written once,
+   * at its first start, and never replaced by a later run's. Returns the record
+   * the task keeps. */
+  async claimTaskStart(taskId: string, values: Record<string, unknown>, from: NonNullable<TaskStart['from']>): Promise<TaskStart> {
+    const record: TaskStart = { at: Date.now(), values, from };
+    if (await this.kvClaim(startParamsKey(taskId), JSON.stringify(record))) return record;
+    return (await this.taskStart(taskId)) ?? record;
   }
 
   async setProjectExecutionPolicy(id: string, override: Partial<Record<keyof OrganizationExecutionPolicy, unknown>>): Promise<Project> {

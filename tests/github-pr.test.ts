@@ -2186,7 +2186,7 @@ describe('GitHub-authoritative merge activity', () => {
   // copy of landingAuthority, which Task defaults never showed. They read Task
   // defaults now, like every other step (task #1323): here a project whose
   // Task defaults say external, with nothing in its config.
-  it('reads the landing authority from Task defaults when the workflow names none', async () => {
+  it('reads the landing authority the task started with, else Task defaults, when the workflow names none', async () => {
     const mutations: string[] = [];
     const fetcher = (async (input: string | URL | Request, init: RequestInit = {}) => {
       const url = new URL(String(input));
@@ -2228,8 +2228,8 @@ describe('GitHub-authoritative merge activity', () => {
     const ref = { repo: 'widgets', slug: SLUG, number: 42, nodeId: 'PR_td',
       url: 'https://github.test/acme/widgets/pull/42', state: 'open', headSha: 'td-head' } as TaskPullRequest;
     const modes = ['review-ci', 'inspect-exact', 'submit-exact'] as const;
-    const decide = async () => Object.fromEntries(await Promise.all(modes.map(async (mode) =>
-      [mode, (await core.mergeGithubPrs({ id: task.id } as any, [ref], { mode })).status] as const)));
+    const decide = async (taskId = task.id) => Object.fromEntries(await Promise.all(modes.map(async (mode) =>
+      [mode, (await core.mergeGithubPrs({ id: taskId } as any, [ref], { mode })).status] as const)));
 
     const external = await decide();
     // External: tavya observes the pending checks, with nobody needing merge rights.
@@ -2242,6 +2242,22 @@ describe('GitHub-authoritative merge activity', () => {
     // The organization's Task defaults are inherited the same way.
     (await core.store.setSettings('organization:org_personal', '__common__', { landingAuthority: 'external' }));
     expect(await decide()).toEqual(external);
+
+    // That task has no start record (it predates them, and this test has no
+    // Temporal to read its first run from): it reads Task defaults now. A task
+    // that started under external keeps it when the defaults change after
+    // (task #1351), as the run's own preflight and claim do.
+    const started = (await core.store.createTask({ projectId: project.id, title: 'Started under external', workflow: 'software-dev',
+      workflowVersion: '1.21.0', params: { prompt: 'x' }, createdBy: { kind: 'user', userId: 'owner' } }));
+    (await core.store.claimTaskStart(started.id, { landingAuthority: 'external' }, 'start'));
+    (await core.store.appendEvent({ taskId: started.id, type: 'task.confirmation-voted', ts: 3, payload: {
+      userId: 'owner', satisfied: true, githubMergeAuthorized: true, githubMergeIntentAuthorized: true,
+      githubPrHeads: [{ slug: SLUG, number: 42, headSha: 'td-head' }],
+    } }));
+    (await core.store.setSettings('organization:org_personal', '__common__', {}));
+    expect(await decide()).toEqual({ 'review-ci': 'needs-authorizer', 'inspect-exact': 'needs-authorizer', 'submit-exact': 'needs-authorizer' });
+    expect(await decide(started.id)).toEqual(external);
+    expect(mutations).toEqual([]);
   });
 
   it('v1.21 preflights every PR before claiming any provider and assigns canonical owners per target', async () => {

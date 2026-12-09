@@ -11875,7 +11875,8 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
   // runs on, then its branches and when it starts.
   const agentRank = (f) => (f.type === 'agent' ? 0 : f.type === 'responder' ? 1 : f.type === 'confirmer' ? 2 : f.type === 'computer' ? 2.5 : 3);
   const agentFields = restFields.filter((f) => agentRank(f) < 3).sort((a, b) => agentRank(a) - agentRank(b));
-  const otherFields = restFields.filter((f) => agentRank(f) === 3);
+  // "Allow several branches" does nothing for a task without repositories.
+  const otherFields = restFields.filter((f) => agentRank(f) === 3 && (f.name !== 'multiPr' || worksInRepositories(projectId, inherited)));
   const mainAgentField = agentFields.find((f) => f.type === 'agent' && (f.role || f.name) === 'do') || agentFields.find((f) => f.type === 'agent');
   // The main agent acts with the task's own authority: its level and projects,
   // vault credentials, cards and budget — the same API fields as always.
@@ -21279,6 +21280,10 @@ function paramRunValue(f, v, rec, inherited) {
 
 // Fields its run uses that the task form leaves to Task defaults: shown, fixed.
 const RUN_ONLY_PARAMS = ['remote', 'landingAuthority'];
+// A list of repositories as stored (an array, or one per line), without blanks.
+function repositoryList(value) {
+  return (Array.isArray(value) ? value : String(value || '').split('\n')).map((item) => String(item).trim()).filter(Boolean);
+}
 
 function paramsSection(v) {
   const rec = taskRecord(v.taskId);
@@ -21359,7 +21364,11 @@ function paramsSection(v) {
   const rank = (f) => (f.bind === 'prompt' ? -1 : f.type === 'agent' && !f.calledAgent ? 0 : f.type === 'responder' ? 1
     : f.type === 'confirmer' ? 2 : f.calledAgent ? 3 : f.type === 'computer' ? 3.5 : 4);
   const agentFields = fields.filter((f) => rank(f) < 4 && f.type !== 'coordinator').sort((a, b) => rank(a) - rank(b));
-  const whereFields = fields.filter((f) => rank(f) === 4 && f.type !== 'coordinator' && f.name !== 'longRunning');
+  // A run started without repositories ignores "Allow several branches" (worksInRepositories).
+  const startedRepos = paramEffective(v, 'repos');
+  const repositoryless = !!startedRepos && repositoryList(startedRepos.value).length === 0;
+  const whereFields = fields.filter((f) => rank(f) === 4 && f.type !== 'coordinator' && f.name !== 'longRunning'
+    && !(repositoryless && f.name === 'multiPr'));
   // As the task form groups them: a command (folded, open when it has one),
   // base and target in one row with the per-repository branches under it,
   // then the rest; then what the run takes from Task defaults alone.
@@ -25049,6 +25058,13 @@ function readAvatarSection(root) {
     ...(root.querySelector('#tf-avatar-forks')?.checked ? { forksMayBeAvatars: true } : {}),
     // Every role ticked is no restriction; the project's authorized agent has none to tick (it only approves).
     ...(root.querySelector('.tf-avatar-roles') && roles.length < AVATAR_ROLE_CHOICES.length ? { roles } : {}) };
+}
+// Whether a project's tasks work in repositories: without one, software-dev
+// ignores "Allow several branches" (it has no branch to split), so the task
+// form and Parameters leave it out. Unknown (project not loaded): shown.
+function worksInRepositories(projectId, inherited) {
+  const project = projectById(projectId);
+  return !project || repositoryList(inherited?.repos).length > 0 || repositoryList(project.config?.repos).length > 0;
 }
 // ── Permanent co-ordinator (wiki features/coordinator) ─────────────────────
 // The task form's last row: a task that runs the project like its CEO, and

@@ -14,7 +14,7 @@ const { fakeConsole, launch } = require('../tests/helpers/fake-console.cjs');
   try {
     const context = await browser.newContext({ serviceWorkers: 'block', viewport: { width: 1280, height: 900 } });
     const errors = [];
-    const project = { id: 'p', organizationId: 'o', name: 'Workspace', config: {} };
+    const project = { id: 'p', organizationId: 'o', name: 'Workspace', config: { repos: ['git@github.com:acme/app.git'] } };
     const running = { id: 'ceo', projectId: 'p', num: 3, title: 'Run the firm', workflow: 'software-dev', tags: [],
       params: { prompt: 'Grow the product', coordinator: { wakeHours: 24 } },
       lastView: { taskId: 'ceo', title: 'Run the firm', workflow: 'software-dev', stage: 'do', status: 'waiting',

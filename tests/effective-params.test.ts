@@ -10,6 +10,8 @@ import { ContributionRegistry } from '../src/contrib/registry.js';
 import { Overlays } from '../src/store/overlays.js';
 import { WorldRegistry } from '../src/world/registry.js';
 import { startParamsKey } from '../src/platform/effective-params.js';
+import { startedLandingAuthority } from '../src/platform/task-start.js';
+import { landingAuthorityOf } from '../src/domain/types.js';
 
 // GET /api/tasks/:id/params → `effective` (wiki features/task-parameters): what
 // each field is in a task's run and where it comes from. The owner could not
@@ -28,13 +30,31 @@ async function setup() {
   const org = (await store.createOrganization({ name: 'Workspace', ownerUserId: 'owner' }));
   const project = (await store.createProject('Params', {}, org.id));
   const starts: any[] = [];
-  // Temporal: starts are recorded; a run's history answers its start input.
+  const updates: Array<{ taskId: string; patch: Record<string, unknown> }> = [];
+  // Temporal: each start is a run of its workflow id; a run's history answers
+  // its start input, and listing an id answers its runs (newest first).
+  const runsOf = (workflowId: string) => starts.map((start, index) => ({ start, runId: `run-${index}`, startTime: new Date(1_000 + index) }))
+    .filter(({ start }) => start[1]?.workflowId === workflowId);
   const client = {
     options: { namespace: 'default' },
-    workflow: { start: async (...args: any[]) => { starts.push(args); return { workflowId: args[1]?.workflowId }; } },
+    workflow: {
+      start: async (...args: any[]) => { starts.push(args); return { workflowId: args[1]?.workflowId, firstExecutionRunId: `run-${starts.length - 1}` }; },
+      list: ({ query }: { query: string }) => (async function* () {
+        const workflowId = /WorkflowId = '([^']+)'/.exec(query)?.[1] ?? '';
+        for (const run of runsOf(workflowId).reverse()) yield { workflowId, runId: run.runId, startTime: run.startTime };
+      })(),
+      // In-flight edits: the workflow accepts every field it is sent.
+      getHandle: (taskId: string) => ({
+        executeUpdate: async (_name: string, { args: [patch] }: { args: [Record<string, unknown>] }) => {
+          updates.push({ taskId, patch });
+          return { applied: Object.keys(patch) };
+        },
+      }),
+    },
     workflowService: {
-      getWorkflowExecutionHistory: async ({ execution }: { execution: { workflowId: string } }) => {
-        const input = starts.find((start) => start[1]?.workflowId === execution.workflowId)?.[1]?.args?.[0];
+      getWorkflowExecutionHistory: async ({ execution }: { execution: { workflowId: string; runId?: string } }) => {
+        const runs = runsOf(execution.workflowId);
+        const input = (execution.runId ? runs.find((run) => run.runId === execution.runId) : runs.at(-1))?.start[1]?.args?.[0];
         if (!input) throw new Error('workflow not found');
         return { history: { events: [{ workflowExecutionStartedEventAttributes: { input: { payloads: [defaultPayloadConverter.toPayload(input)] } } }] } };
       },
@@ -68,7 +88,7 @@ async function setup() {
     expect(read.status).toBe(200);
     return read.body.effective as { basis: string; fields: Record<string, any> };
   };
-  return { store, org, project, call, token, effective, api, starts };
+  return { store, org, project, call, token, effective, api, starts, updates, client };
 }
 
 describe('a task’s effective parameters', () => {
@@ -142,5 +162,134 @@ describe('a task’s effective parameters', () => {
     expect(fields.multiPr).toEqual({ value: true, source: 'organization' });
     expect(fields.onCommandFailure).toEqual({ value: 'fail', source: 'default' });
     expect(f.starts.at(-1)[1].args[0].project.multiPr).toBe(true);
+  });
+});
+
+// Task #1351 (follow-up of #1340): a task keeps the settings it started with
+// for its life. Every later run of it — an escalation, a hold, a stage move or
+// a recovery all start one through buildStart — re-resolved its parameters
+// from the Task defaults of the moment, so "Allow several branches", the
+// landing authority or its Computer changed under a running task when someone
+// edited project or organization Task defaults; and each start overwrote the
+// start record, so "fixed at start" meant "latest run's start".
+describe('a task keeps the settings it started with', () => {
+  /** A later run of the task, started as every replacement is (startTransitionReplacement, recoverFailedTask). */
+  async function replacementRun(f: Awaited<ReturnType<typeof setup>>, taskId: string) {
+    const task = (await f.store.getTask(taskId))!;
+    const { startType, input } = await (f.api as any).buildStart(task, true);
+    await f.client.workflow.start(startType, { workflowId: taskId, args: [input] });
+    return input;
+  }
+  const organizationDefaults = (f: Awaited<ReturnType<typeof setup>>, values: Record<string, unknown>) =>
+    f.call('PUT', `/api/organizations/${f.org.id}/settings/__common__`, { values });
+
+  it('a replacement run after a Task defaults change keeps several branches and the landing authority it started with', async () => {
+    const f = await setup();
+    await organizationDefaults(f, { multiPr: true, landingAuthority: 'karmax' });
+    const task = await f.api.createTask(await f.token(), { projectId: f.project.id, workflow: 'software-dev', params: { prompt: 'work' } });
+    expect(f.starts.at(-1)[1].args[0].project).toMatchObject({ multiPr: true, landingAuthority: 'karmax' });
+
+    await organizationDefaults(f, { multiPr: false, landingAuthority: 'external' });
+    const replaced = await replacementRun(f, task.id);
+    expect(replaced.project).toMatchObject({ multiPr: true, landingAuthority: 'karmax' });
+    // And the next one, and the run after a project-level change too.
+    await f.call('PUT', `/api/settings/project/${f.project.id}/__common__`, { values: { multiPr: false, landingAuthority: 'auto' } });
+    expect((await replacementRun(f, task.id)).project).toMatchObject({ multiPr: true, landingAuthority: 'karmax' });
+
+    // Its Parameters still say the start's values, and what the defaults give now.
+    const fields = (await f.effective(task.id)).fields;
+    expect(fields.multiPr).toEqual({ value: true, source: 'start', now: { value: false, source: 'project' } });
+    expect(fields.landingAuthority).toEqual({ value: 'karmax', source: 'start', now: { value: 'auto', source: 'project' } });
+    // A task starting now gets the new defaults.
+    const later = await f.api.createTask(await f.token(), { projectId: f.project.id, workflow: 'software-dev', params: { prompt: 'later' } });
+    expect(f.starts.at(-1)[1].args[0].project).toMatchObject({ multiPr: false, landingAuthority: 'auto' });
+    expect((await f.effective(later.id)).fields.multiPr).toEqual({ value: false, source: 'project' });
+  });
+
+  it('records the start once: a later run never replaces it', async () => {
+    const f = await setup();
+    await organizationDefaults(f, { multiPr: true });
+    const task = await f.api.createTask(await f.token(), { projectId: f.project.id, workflow: 'software-dev', params: { prompt: 'work' } });
+    const recorded = await f.store.taskStart(task.id);
+    expect(recorded).toMatchObject({ from: 'start', values: { multiPr: true } });
+    await organizationDefaults(f, { multiPr: false });
+    // A run whose input differs (as a legacy re-queue could) still leaves the first start's record.
+    const input = { ...f.starts.at(-1)[1].args[0], project: { ...f.starts.at(-1)[1].args[0].project, multiPr: false } };
+    const manifest = (f.api as any).resolveStart('software-dev', task.workflowVersion, f.org.id).manifest;
+    await (f.api as any).saveAgentSnapshot(task.id, manifest, input);
+    expect(await f.store.taskStart(task.id)).toEqual(recorded);
+  });
+
+  it('the landing fallback uses the task’s own landing authority, not the Task defaults of now', async () => {
+    const f = await setup();
+    await organizationDefaults(f, { landingAuthority: 'karmax' });
+    const task = await f.api.createTask(await f.token(), { projectId: f.project.id, workflow: 'software-dev', params: { prompt: 'work' } });
+    await organizationDefaults(f, { landingAuthority: 'external' });
+    expect(landingAuthorityOf(await f.store.effectiveProjectConfig(f.project.id))).toBe('external');
+    expect(await startedLandingAuthority(f.store, f.client, task)).toBe('karmax');
+
+    // A task started before start records: its first Temporal run's input,
+    // even after a later run started under other defaults.
+    (await f.store.kvDelete(startParamsKey(task.id)));
+    await f.client.workflow.start('software-dev', { workflowId: task.id,
+      args: [{ ...f.starts.at(-1)[1].args[0], project: { ...f.starts.at(-1)[1].args[0].project, landingAuthority: 'external' } }] });
+    expect(await startedLandingAuthority(f.store, f.client, task)).toBe('karmax');
+    // That run gone too: what the defaults give now.
+    expect(await startedLandingAuthority(f.store, undefined, task)).toBe('external');
+  });
+
+  it('a task started before start records keeps its first run’s values, else is fixed at its next run', async () => {
+    const f = await setup();
+    await organizationDefaults(f, { multiPr: false });
+    const legacy = await f.api.createTask(await f.token(), { projectId: f.project.id, workflow: 'software-dev', params: { prompt: 'work' } });
+    (await f.store.kvDelete(startParamsKey(legacy.id)));
+    await organizationDefaults(f, { multiPr: true });
+    expect((await replacementRun(f, legacy.id)).project.multiPr).toBe(false);
+    expect(await f.store.taskStart(legacy.id)).toMatchObject({ from: 'first-run', values: { multiPr: false } });
+
+    // Its first run gone from Temporal: the defaults of its next run, kept from then on.
+    const gone = await f.api.createTask(await f.token(), { projectId: f.project.id, workflow: 'software-dev', params: { prompt: 'work' } });
+    (await f.store.kvDelete(startParamsKey(gone.id)));
+    f.starts.splice(0, f.starts.length, ...f.starts.filter((start) => start[1]?.workflowId !== gone.id));
+    await organizationDefaults(f, { multiPr: false });
+    expect((await replacementRun(f, gone.id)).project.multiPr).toBe(false);
+    expect(await f.store.taskStart(gone.id)).toMatchObject({ from: 'resolved', values: { multiPr: false } });
+    await organizationDefaults(f, { multiPr: true });
+    expect((await replacementRun(f, gone.id)).project.multiPr).toBe(false);
+  });
+
+  it('keeps the Computer it started on: a later run and every machine it gets', async () => {
+    const f = await setup();
+    await f.store.setProjectExecutionPolicy(f.project.id, { resources: { cpu: 4, memoryMb: 4096 } });
+    const task = await f.api.createTask(await f.token(), { projectId: f.project.id, workflow: 'software-dev', params: { prompt: 'work' } });
+    await f.store.setProjectExecutionPolicy(f.project.id, { resources: { cpu: 8, memoryMb: 16384 } });
+    expect((await f.store.effectiveTaskConfig(f.project.id, task.id)).resources).toMatchObject({ cpu: 4, memoryMb: 4096 });
+    expect((await replacementRun(f, task.id)).project.resources).toMatchObject({ cpu: 4, memoryMb: 4096 });
+    // What it would get now, for a task that never got a machine (createWorld's first world).
+    expect((await f.store.effectiveTaskConfig(f.project.id, task.id, { asStarted: false })).resources).toMatchObject({ cpu: 8 });
+    const computer = (await f.effective(task.id)).fields.computer;
+    expect(computer).toMatchObject({ source: 'start', value: { cpu: 4, memoryMb: 4096 }, now: { value: { cpu: 8, memoryMb: 16384 }, source: 'project' } });
+    // Its own Computer still applies over the one it started on.
+    (await f.store.patchTaskParams(task.id, { computer: { cpu: 2 } }));
+    expect((await f.store.effectiveTaskConfig(f.project.id, task.id)).resources).toMatchObject({ cpu: 2, memoryMb: 4096 });
+  });
+
+  it('the task’s own edits still take effect in its later runs', async () => {
+    const f = await setup();
+    await organizationDefaults(f, { multiPr: true, responder: { kind: 'human', audience: ['@creator'] } });
+    const task = await f.api.createTask(await f.token(), { projectId: f.project.id, workflow: 'software-dev',
+      params: { prompt: 'work', 'agent:do': { provider: 'mock', model: 'first' } } });
+    // A Parameters edit while it runs: another Responder, and a retuned agent.
+    const route = { kind: 'human', audience: ['user:owner'] };
+    await f.api.updateParams(await f.token(), task.id, { responder: route, 'agent:do': { model: 'retuned' } });
+    expect(f.updates.map((update) => Object.keys(update.patch).sort())).toEqual([['agent:do', 'responder']]);
+    await organizationDefaults(f, { multiPr: false, responder: { kind: 'human', audience: ['@creator', 'user:owner'] } });
+    const replaced = await replacementRun(f, task.id);
+    expect(replaced.responder).toEqual(route);
+    expect(replaced.agents.do).toMatchObject({ provider: 'mock', model: 'retuned' });
+    expect(replaced.project.multiPr).toBe(true);
+    // An own value set on the task itself wins over what it started with.
+    (await f.store.patchTaskParams(task.id, { multiPr: false }));
+    expect((await replacementRun(f, task.id)).project.multiPr).toBe(false);
   });
 });
