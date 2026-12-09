@@ -12954,7 +12954,7 @@ function taskTabOf(segment) {
 // Timing only where the installation records it; Status once a task has started
 // (a draft has no card yet: its rail offers none either).
 function visibleTaskTabs() {
-  const draft = !!(S.view?.state?.draft || taskRecord(S.view?.taskId)?.params?.draft);
+  const draft = !!S.view?.state?.draft; // as defaultTaskTab reads it (a top-level draft opens the task form instead)
   return TASK_TABS.filter((t) => (t.key !== 'timing' || S.meta?.timingEnabled === true) && (t.key !== 'status' || !draft));
 }
 
