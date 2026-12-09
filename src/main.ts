@@ -49,7 +49,7 @@ import { BrowserDeliveryAdapter, DeliveryDispatcher, WebhookDeliveryAdapter } fr
 import { PushDeliveryAdapter, vaultVapidKeys } from './collaboration/push-delivery.js';
 import { DesktopPushSockets } from './collaboration/desktop-push.js';
 import { NativePush } from './collaboration/native-push.js';
-import { hydrateEnvFile, hydrateSecretFiles, validateDeployment } from './config/deployment.js';
+import { hydrateEnvFile, loadSecretFiles, validateDeployment } from './config/deployment.js';
 import { WorldHandoffService } from './world/handoff.js';
 import { sweepOrphanedServiceContainers } from './world/services.js';
 import { spawnReplacementProcess, worldLandedInCheckout } from './util/live-restart.js';
@@ -96,7 +96,7 @@ async function main() {
   // Both before anything reads process.env, and in this order: the env file may
   // itself name a NAME_FILE secret.
   const envFile = hydrateEnvFile(process.env, (filename) => fs.readFileSync(filename, 'utf8'));
-  hydrateSecretFiles(process.env, (filename) => fs.readFileSync(filename, 'utf8'));
+  await loadSecretFiles(process.env, (filename) => fs.readFileSync(filename, 'utf8'));
   const deployment = validateDeployment();
   const workerMode = process.env.KARMAX_WORKER_MODE ?? 'combined';
   if (!['combined', 'process'].includes(workerMode)) throw new Error('invalid KARMAX_WORKER_MODE');

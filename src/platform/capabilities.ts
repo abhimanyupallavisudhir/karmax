@@ -102,6 +102,20 @@ export const IRREVERSIBLE_CAPABILITIES: Capability[] = [
 const GRANTABLE: Capability[] = [...CAPABILITIES, 'use-credential:*',
   'create-sub-task', 'create-review-info', 'signal-completion', 'save-skill'];
 
+/**
+ * Everything but vault read (`*` without `credential:reveal`), as patterns:
+ * every family of a grantable capability (`credential:*` never covers
+ * `credential:reveal`, see capMatches) and each one that has none. What the
+ * installation's God holds in an organization it is not a member of (OB-1,
+ * wiki planned/operator-blind-secrets); unlike `withoutCapabilities`, it keeps
+ * whole families, so levels granted from it are not attenuated.
+ */
+export function withoutVaultRead(caps: Capability[]): Capability[] {
+  return [...new Set(caps.flatMap((cap) => cap === '*'
+    ? GRANTABLE.map((known) => known.includes(':') ? `${known.split(':')[0]}:*` : known)
+    : capMatches(cap, 'credential:reveal') ? [] : [cap]))];
+}
+
 /** `grant` without `held` (exact capabilities or families). Wildcards in the
  * grant expand to the concrete capabilities they cover, so `*` or `task:*`
  * cannot carry a held-back one through. */

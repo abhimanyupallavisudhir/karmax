@@ -3,6 +3,7 @@ import path from 'node:path';
 import { parseEnv } from 'node:util';
 import { launchConfig } from '../launch/legal.js';
 import { ANY_PROVIDER, CLOUD_WORLD_PROVIDERS } from '../domain/computer.js';
+import { unsealSecrets, type KmsOptions } from './sealed-secrets.js';
 
 export interface DeploymentConfig {
   hosted: boolean;
@@ -60,16 +61,31 @@ const SECRET_FILE_ENV = [
   'ARTIFICIAL_ANALYSIS_API_KEY',
 ] as const;
 
+/** The access key that unseals the others (OB-2): never itself sealed. */
+const KMS_CREDENTIALS_ENV = 'KARMAX_KMS_CREDENTIALS';
+
 /** Resolve Docker/Kubernetes-style NAME_FILE secrets before any subsystem reads
  * process.env. Explicit NAME values win, making local and managed-secret
  * deployments use the same downstream configuration. */
-export function hydrateSecretFiles(env: NodeJS.ProcessEnv = process.env,
-  read: (filename: string) => string, names: readonly (typeof SECRET_FILE_ENV)[number][] = SECRET_FILE_ENV): void {
+function hydrateSecretFiles(env: NodeJS.ProcessEnv, read: (filename: string) => string, names: readonly string[]): void {
   for (const name of names) {
     if (env[name]) continue;
     const filename = env[`${name}_FILE`]?.trim();
     if (filename) env[name] = read(filename).trimEnd();
   }
+}
+
+/**
+ * Load the deployment's secrets into `env` before any subsystem reads it:
+ * NAME_FILE files (explicit NAME values win), then any of them sealed by a
+ * cloud KMS (src/config/sealed-secrets.ts) opened with `KARMAX_KMS_CREDENTIALS`.
+ * Every entry point calls this, so no process ever reads a sealed value as a key.
+ */
+export async function loadSecretFiles(env: NodeJS.ProcessEnv = process.env,
+  read: (filename: string) => string, names: readonly (typeof SECRET_FILE_ENV)[number][] = SECRET_FILE_ENV,
+  kms: KmsOptions = {}): Promise<void> {
+  hydrateSecretFiles(env, read, [...names, KMS_CREDENTIALS_ENV]);
+  await unsealSecrets(env, names, kms);
 }
 
 /**

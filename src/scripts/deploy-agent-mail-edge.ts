@@ -1,5 +1,5 @@
 import fs from 'node:fs';
-import { hydrateEnvFile, hydrateSecretFiles } from '../config/deployment.js';
+import { hydrateEnvFile, loadSecretFiles } from '../config/deployment.js';
 import { cloudflareAccount } from '../ops/repository-edge-deploy.js';
 import { deployMailEdge } from '../ops/agent-mail-edge-deploy.js';
 import { agentMailIngestKey } from '../autonomy/agent-mail.js';
@@ -9,7 +9,7 @@ import { agentMailIngestKey } from '../autonomy/agent-mail.js';
 // mail domain, and prints the Worker's script name last.
 const read = (filename: string) => fs.readFileSync(filename, 'utf8');
 hydrateEnvFile(process.env, read);
-hydrateSecretFiles(process.env, read, ['KARMAX_AUTH_SECRET']);
+await loadSecretFiles(process.env, read, ['KARMAX_AUTH_SECRET']);
 try {
   const apiToken = process.env.CLOUDFLARE_API_TOKEN?.trim();
   if (!apiToken) throw new Error('CLOUDFLARE_API_TOKEN is not set');
