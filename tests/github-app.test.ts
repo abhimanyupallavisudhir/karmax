@@ -842,7 +842,7 @@ describe('GitHub App integration', () => {
     // The release workflows run after CI, on a schedule or on a dispatch, never
     // on a push; a failure of one on the default branch still needs a repair.
     for (const [index, [name, event]] of [['Deploy', 'workflow_run'], ['Promote', 'schedule'],
-      ['Production check', 'schedule'], ['Promote', 'workflow_dispatch']].entries()) {
+      ['Production check', 'schedule'], ['Promote', 'workflow_dispatch'], ['CLI release check', 'schedule']].entries()) {
       const release = await deliver('workflow_run', `release-${index}`, {
         installation: { id: 42 }, action: 'completed', repository: { id: 99, full_name: 'acme/app' },
         workflow_run: { event, head_repository: { id: 99 }, id: 710 + index, name, run_attempt: 1, conclusion: 'failure',

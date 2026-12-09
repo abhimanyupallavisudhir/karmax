@@ -23,6 +23,9 @@ export const METRICS = {
   'turn.attempt': 'model',
   /** An attempt after the first: the turn was killed, lost or crashed and resumed. dim: the model. */
   'turn.restarted': 'model',
+  /** The restarts a release of tavya caused (the attempt before ran in a process of the previous release), also in `turn.restarted`.
+   * Reported, never read as a regression by the restarts rule. dim: the model. */
+  'turn.restarted-by-deploy': 'model',
   /** dim: what grew (memory, disk, cpu), else "smaller". */
   'world.resized': 'what',
   /** dim: infrastructure | shared | own (src/integrations/ci-triage.ts). */
@@ -182,7 +185,7 @@ export interface ThresholdRule {
   hours?: number;
 }
 export const THRESHOLD_RULES = {
-  restarts: { label: 'Agent turns restarted', tip: 'The share of agent-turn attempts that were restarts (a turn killed, lost or crashed and resumed) doubled against the 7 days before, or since the last deploy.' },
+  restarts: { label: 'Agent turns restarted', tip: 'The share of agent-turn attempts that were restarts (a turn killed, lost or crashed and resumed) doubled against the 7 days before, or since the last deploy. Turns restarted by a tavya update are not counted.' },
   setupFailures: { label: 'Setup failures', tip: 'Setup failures per task started doubled against the 7 days before, or since the last deploy.' },
   projectSetup: { label: 'A project failing setup', tip: 'One project’s tasks failed setup this many times in the last hours.' },
   masterRed: { label: 'Default branch red', tip: 'A CI workflow has failed on the newest commit of a repository’s default branch for longer than this (push runs; manual release runs do not count).' },
@@ -328,4 +331,4 @@ export function metricsReportPath(args: { organization_id?: unknown; days?: unkn
   return `/api/organizations/${encodeURIComponent(String(args?.organization_id ?? ''))}/metrics${q ? `?${q}` : ''}`;
 }
 
-export const METRICS_REPORT_DESCRIPTION = 'Operational metrics of the organization (optionally one project): tasks started, and how the tasks that ended did — each task once, by its final outcome: landed (a merged pull request or a report), failed (still failed, or cancelled while stopped), cancelled by decision — the landed share (landed ÷ landed + failed), tasks still open, and stops (each time a task stopped on an error, whatever came of it); median and p90 time to land; agent turns restarted; setup failures by cause; computers resized; CI failures by whose they were (infrastructure, shared with the target branch, the task\'s own), reruns, time pull requests waited on a red target, default branches whose CI is red now (push runs of the newest commit), release runs failing (manual dispatches, reported apart); model and compute spend per landed task, by project, model and role; people\'s attention per landed task. Each value with the previous period and the change; daily and weekly series; the threshold incidents open (or all, with incidents: "all"). Needs organization:read.';
+export const METRICS_REPORT_DESCRIPTION = 'Operational metrics of the organization (optionally one project): tasks started, and how the tasks that ended did — each task once, by its final outcome: landed (a merged pull request or a report), failed (still failed, or cancelled while stopped), cancelled by decision — the landed share (landed ÷ landed + failed), tasks still open, and stops (each time a task stopped on an error, whatever came of it); median and p90 time to land; agent turns restarted (and how many of them a deploy of tavya restarted); setup failures by cause; computers resized; CI failures by whose they were (infrastructure, shared with the target branch, the task\'s own), reruns, time pull requests waited on a red target, default branches whose CI is red now (push runs of the newest commit), release runs failing (manual dispatches, reported apart); model and compute spend per landed task, by project, model and role; people\'s attention per landed task. Each value with the previous period and the change; daily and weekly series; the threshold incidents open (or all, with incidents: "all"). Needs organization:read.';
