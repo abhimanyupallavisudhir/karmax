@@ -46,7 +46,7 @@ const CAPTIONS: Record<string, Record<Platform, [string, string]>> = {
   review: { ios: ['Review from anywhere', 'Confirm it, or ask for changes'], android: ['Review from anywhere', 'Confirm it, or ask for changes'] },
   share: { ios: ['Share to tavya', 'Links, photos and files into a task'], android: ['Share to tavya', 'Links, photos and files into a task'] },
   ask: { ios: ['“Hey Siri, ask tavya”', 'Or ask in the app'], android: ['Ask, hands-free', 'Your assistant, a tile or the widget'] },
-  offline: { ios: ['Available offline', 'Keep project files on your iPhone'], android: ['Available offline', 'Keep project files on your phone'] },
+  offline: { ios: ['Keep on this device', 'Project files on your iPhone'], android: ['Keep on this device', 'Project files on your phone'] },
 };
 const SCENES = Object.keys(CAPTIONS);
 
@@ -291,14 +291,14 @@ const scenes: Record<string, (page: Page, platform: Platform) => Promise<void>> 
       await page.goto(`${g.url}/${DEMO.slug}/research/files/${folder}`);
       const row = page.locator('#files-body .files-row', { hasText: name }).first();
       await row.click({ button: 'right' });
-      await page.locator('.files-menu [role="menuitemcheckbox"]', { hasText: 'Available offline' }).click();
+      await page.locator('.files-menu [role="menuitemcheckbox"]', { hasText: 'Keep on this device' }).click();
       if (!name.includes('.')) {
         await page.locator('.offline-keep-dialog').waitFor();
         await page.keyboard.press('Control+Enter');
       }
       await row.locator('.offline-mark[data-state="current"]').waitFor();
     }
-    await page.goto(`${g.url}/${DEMO.slug}/research/files?offline`);
+    await page.goto(`${g.url}/${DEMO.slug}/research/files?device`);
     await page.locator('.offline-view .files-row', { hasText: 'Lisbon venue quote' }).waitFor();
     // On a phone the address and the pins' names are readable, not squeezed to a letter.
     expect(await page.evaluate(() => {
