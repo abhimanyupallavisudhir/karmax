@@ -772,6 +772,10 @@ export interface RunAgentTurnArgs {
   /** `session` was made under this other login (its config home): the turn
    *  carries it to the leased one, or starts afresh where it cannot. */
   sessionHome?: string;
+  /** Concurrent agents: the called-in agent's own checkout. Its turn runs
+   * there (directory, World section of the prompt, `PORT`, `TAVYA_AGENT`);
+   * `worldHandle` stays the world's. */
+  agentCheckout?: import('../domain/types.js').AgentCheckout;
 }
 
 export interface PrepareChildArgs {
