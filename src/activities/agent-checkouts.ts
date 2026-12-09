@@ -37,21 +37,22 @@ export interface LandAgentCheckoutArgs extends AgentCheckoutArgs {
   label: string;
 }
 
-export function makeAgentCheckoutActivities(_deps: { openWorld?: (handle: WorldHandle, taskId?: string) => Promise<unknown> } = {}) {
-  const unbuilt = (name: string) => new Error(`${name}: concurrent agents' checkouts are not built yet (#1357 part B)`);
+export function makeAgentCheckoutActivities(deps: { openWorld?: (handle: WorldHandle, taskId?: string) => Promise<unknown> } = {}) {
+  const unbuilt = (name: string, args: { taskId: string; agent?: string }) =>
+    new Error(`${name} (${args.agent ?? args.taskId}): concurrent agents' checkouts are not built yet (#1357 part B${deps.openWorld ? '' : ', no world registry'})`);
   return {
     /** Make (first turn) or refresh (later turns: overlay snapshots, data
      * links) the agent's own checkout, and say where it works. */
-    async prepareAgentCheckout(_args: PrepareAgentCheckoutArgs): Promise<AgentCheckout> { throw unbuilt('prepareAgentCheckout'); },
+    async prepareAgentCheckout(args: PrepareAgentCheckoutArgs): Promise<AgentCheckout> { throw unbuilt('prepareAgentCheckout', args); },
     /** After its turn: commit what it left, then check its branch against the
      * checkout's HEAD; a conflict is left as a merge in progress in its worktree. */
-    async settleAgentCheckout(_args: SettleAgentCheckoutArgs): Promise<AgentSettle> { throw unbuilt('settleAgentCheckout'); },
+    async settleAgentCheckout(args: SettleAgentCheckoutArgs): Promise<AgentSettle> { throw unbuilt('settleAgentCheckout', args); },
     /** Merge its branch into the checkout, never leaving conflict markers there. */
-    async landAgentCheckout(_args: LandAgentCheckoutArgs): Promise<AgentLanded> { throw unbuilt('landAgentCheckout'); },
+    async landAgentCheckout(args: LandAgentCheckoutArgs): Promise<AgentLanded> { throw unbuilt('landAgentCheckout', args); },
     /** Unmount its overlays and remove its worktree (its branch stays). */
-    async releaseAgentCheckout(_args: AgentCheckoutArgs): Promise<void> { throw unbuilt('releaseAgentCheckout'); },
+    async releaseAgentCheckout(args: AgentCheckoutArgs): Promise<void> { throw unbuilt('releaseAgentCheckout', args); },
     /** The world's free memory, cgroup-aware (§ Decided 3); undefined when unknown. */
-    async worldFreeMemory(_args: { taskId: string; worldHandle: WorldHandle }): Promise<{ freeMb?: number }> { throw unbuilt('worldFreeMemory'); },
+    async worldFreeMemory(args: { taskId: string; worldHandle: WorldHandle }): Promise<{ freeMb?: number }> { throw unbuilt('worldFreeMemory', args); },
   };
 }
 export type AgentCheckoutActivities = ReturnType<typeof makeAgentCheckoutActivities>;
