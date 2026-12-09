@@ -39512,7 +39512,7 @@ function renderLanding() {
   const menuIcon = '<svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M3.5 6h13M3.5 10h13M3.5 14h13"/></svg>';
   installPublicLinks();
   document.body.classList.add('landing-active');
-  document.title = `${siteName()} — do anything with agents`;
+  document.title = `${siteName()} — the best agent workspace for all your work`;
   $('#app').innerHTML = `<div class="landing-page">
     <a class="landing-skip" href="#landing-main">Skip to content</a>
     <header class="landing-nav" aria-label="Primary navigation"><div class="landing-nav-inner">
@@ -39539,8 +39539,8 @@ function renderLanding() {
 
     <main id="landing-main">
       <section class="lp-hero" aria-labelledby="landing-title">
-        <h1 id="landing-title">Do <em>anything</em> with agents.</h1>
-        <p class="lp-lede">Write it down. An agent does it.</p>
+        <h1 id="landing-title">The <em>best</em> agent workspace for all your work.</h1>
+        <p class="lp-lede">Any model on its own computer — across your code, files, accounts and budget.</p>
         <div class="lp-actions">
           <a class="landing-start lp-large" id="landing-hero-start" href="/signup">Get started</a>
         </div>
