@@ -67,6 +67,10 @@ export interface TodoAskContext {
   dismissals?: AskDismissals;
   /** Questions their asker withdrew or replaced (kv `todo-asks-closed:<task>`). */
   closures?: AskClosures;
+  /** The task's own start of the rule that questions stay open until answered (conversationAsks `openFrom`), if moved. */
+  openFrom?: number;
+  /** The tasks whose messages answer its questions: those it reports to (its parent, the task that created it). */
+  answeringTasks?: string[];
   /** The current wait's question: whether this reader is whom it asks. */
   question?: { mayDecide: boolean; waitingOn?: string };
   /** The Review: named reviewers decide it (a confirmation policy), and whom it waits on when not on the reader. */
@@ -170,7 +174,7 @@ export class TaskTodos {
       const withdrawnByLabel = ask.withdrawn && (ask.withdrawn.byLabel ?? await this.label(ask.withdrawn.by as TodoActor));
       const withdrawn = ask.withdrawn && { ...ask.withdrawn, ...(withdrawnByLabel ? { byLabel: withdrawnByLabel } : {}) };
       const updatedAt = ask.withdrawn?.at ?? ask.replaced?.at ?? ask.dismissed?.at ?? ask.doneAt ?? ask.createdAt;
-      return { ...ask, section: 'you', owner: 'you', createdBy: 'system:asks', updatedAt, changedAt: updatedAt,
+      return { ...ask, open: askOpen(ask), section: 'you', owner: 'you', createdBy: 'system:asks', updatedAt, changedAt: updatedAt,
         ...(doneByLabel ? { doneByLabel } : {}), ...(dismissed ? { dismissed } : {}), ...(withdrawn ? { withdrawn } : {}), ...(asked.path ? { path: asked.path } : {}) };
     }));
     const you = (closed: boolean) => items.filter((item) => item.section === 'you' && todoClosed(item) === closed);
@@ -273,7 +277,8 @@ export class TaskTodos {
     const requests = requestAsks(asked.requests ?? []);
     const questions = (view?.messages || view?.waitingFor
       ? conversationAsks({ messages: view.messages ?? [], waitingFor: view.waitingFor, status: view.status ?? 'active' },
-        { requestsOpen: requests.some((ask) => !ask.done), ...(asked.closures ? { closed: asked.closures } : {}) }) : [])
+        { requestsOpen: requests.some((ask) => !ask.done), ...(asked.closures ? { closed: asked.closures } : {}),
+          ...(asked.openFrom !== undefined ? { openFrom: asked.openFrom } : {}), ...(asked.answeringTasks ? { answeringTasks: asked.answeringTasks } : {}) }) : [])
       .map((ask): TodoAsk => {
         if (!askOpen(ask)) return ask;
         const decision = ask.wait ? asked.question : undefined;

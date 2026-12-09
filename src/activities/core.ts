@@ -1,4 +1,5 @@
 import { prepareRelaySession, relayBrowser, relayPromptNote } from '../agent/relay-session.js';
+import { DatabaseCapacityError, DatabaseQueueTimeoutError, DatabaseUnavailableError } from '../store/async-sql.js';
 import { SignInHandovers } from '../platform/sign-in-handover.js';
 import { reviewedBy } from '../domain/sub-task-responses.js';
 import { ANY_PROVIDER, applyComputer, isAnyProvider, isCloudProvider, isComputerless, machineShape, normalizeComputer, withoutCheckoutsIfComputerless, worldMachine, type MachineShape,
@@ -316,6 +317,17 @@ function unfitFailure(error: unknown): ApplicationFailure | undefined {
   return undefined;
 }
 
+/** tavya's own database out of reach or overloaded while the turn recorded
+ * what it did: infrastructure the retry rides out (it resumes the session),
+ * never the model provider's outage, which its 503 looked like (2026-12-09:
+ * turns "provider unavailable" after a PostgreSQL restart). */
+function tavyaDatabaseOutage(error: unknown): boolean {
+  for (let cause = error, depth = 0; cause && depth < 8; cause = (cause as { cause?: unknown }).cause, depth++)
+    if (cause instanceof DatabaseUnavailableError || cause instanceof DatabaseCapacityError || cause instanceof DatabaseQueueTimeoutError)
+      return true;
+  return false;
+}
+
 /**
  * Tag a thrown turn error for Temporal's retry policy (the `turns` proxy in the
  * workflows) — see src/workflows/failures.ts for the taxonomy. Original
@@ -332,7 +344,7 @@ function classifyTurnError(err: unknown, provider?: Provider, sandbox?: { diagno
   // their retryable infrastructure classification through this outer boundary.
   if (err instanceof AdmissionBackpressureError || err instanceof AgentAdmissionInfrastructureError
     || err instanceof AgentResourcesUnavailableError || err instanceof AgentChannelLost || err instanceof RemoteAgentCliUnavailable
-    || err instanceof AgentToolsUnavailable) {
+    || err instanceof AgentToolsUnavailable || tavyaDatabaseOutage(err)) {
     return ApplicationFailure.create({ message: msg, type: 'agent-infra', nonRetryable: false, cause });
   }
   if (err instanceof ProviderPolicyFailure || isProviderPolicyRejection(err)) {

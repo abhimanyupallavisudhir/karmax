@@ -874,9 +874,13 @@ password, since the old app process held it:
 ```
 
 It changes the password through psql's standard input (never a command line
-`ps` would show), rewrites `.turnkey.env`, and recreates PostgreSQL, Temporal
-and the setup jobs without rebuilding images: expect a minute of downtime while
-they restart; in-flight workflows resume once Temporal is back.
+`ps` would show), rewrites `.turnkey.env`, and recreates Temporal, pg-backup
+and the setup jobs without rebuilding images; in-flight workflows resume once
+Temporal is back (under a minute). PostgreSQL keeps running, so the app keeps
+its database: PostgreSQL reads the password only to initialise an empty data
+directory, as a secret drawn from `POSTGRES_PASSWORD`, whose value is not part
+of its container's configuration. As a plain variable it was, and every
+rotation restarted PostgreSQL under the app.
 
 Larger installations can use `compose.hosted.yml` with managed PostgreSQL,
 managed Temporal, S3, and one active Karmax cell. Copy `.env.example`, provide
