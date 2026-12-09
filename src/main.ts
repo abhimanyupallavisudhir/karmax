@@ -672,16 +672,18 @@ async function main() {
   startupJobs.push(() => managedStorageTimer.run());
   // Older agent conversation records move to the object store (wiki
   // features/agent-history-archive): only to a store off this host, a few GB per run.
+  let historyTimer: AsyncInterval | undefined;
   if (process.env.KARMAX_OBJECT_STORE === 's3') {
     const { historyArchiveDays } = await import('./agent/history-archive.js');
-    const historyTimer = new AsyncInterval(async () => {
+    historyTimer = new AsyncInterval(async () => {
       const result = await histories.run({ days: historyArchiveDays(), maxBytes: HISTORY_ARCHIVE_RUN_BYTES });
       if (result.archived.sessions || result.failed.length)
         console.log(`  • Agent conversation records: moved ${result.archived.sessions} session(s), ${result.archived.bytes} bytes `
           + `(${result.archived.storedBytes} stored) to the object store${result.failed.length ? `; ${result.failed.length} failed, first: ${result.failed[0]!.error}` : ''}`);
     }, 3600_000);
     historyTimer.unref();
-    startupJobs.push(() => historyTimer.run());
+    const archive = historyTimer;
+    startupJobs.push(() => archive.run());
   }
   // Managed compute (and the included model, which shares its credit): tell owners when the compute credit is spent, hibernate
   // parked disks after their grace (wiki features/managed-compute § Spent credit),
@@ -1062,6 +1064,8 @@ async function main() {
       retentionTimer.stop(), serviceLimitsTimer.stop(), computeQueueTimer.stop(), inboxCleanup.stop(), credentialAttentionTimer.stop(), subscriptionEntitlementTimer.stop(),
       subscriptionSeatTimer.stop(),
       reconcileSweep.stop(), deploymentSweep.stop(), sharedCiRepairTimer.stop(),
+      managedStorageTimer.stop(), historyTimer?.stop(), computeNoticeTimer.stop(), billingNoticeTimer.stop(),
+      computeTopUpTimer.stop(), coordinatorRevival.stop(),
       triggerScheduler.stop(), mailPoller.stop(), worldLifecycle.stop(), delivery.stop(), githubCalls.stop(),
     ]);
     await withTimeout(Promise.resolve(entitlementQueues.stop()), 3500).catch(() => {});

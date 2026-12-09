@@ -66,6 +66,9 @@ export class DeployDrain {
   private watch?: NodeJS.Timeout;
   private lock?: () => void;
   private ended?: Promise<void>;
+  /** Resolves at the hand-off: until then this app still serves people. */
+  private handedOff!: () => void;
+  private readonly handOver = new Promise<void>((resolve) => { this.handedOff = resolve; });
 
   constructor(private dir: string, private home: string, private hooks: DrainHooks, private options: {
     pollMs?: number; handoffBackstopMs?: number; requestOwners?: number[]; now?: () => number;
@@ -136,7 +139,8 @@ export class DeployDrain {
       this.timers.push(setTimeout(() => { void this.end('deadline'); }, window * 60_000));
       this.timers.push(setTimeout(() => this.handOff(), this.options.handoffBackstopMs ?? 10 * 60_000));
       for (const timer of this.timers) timer.unref();
-      void this.hooks.workerDone().then(() => this.end('done'));
+      // Its work done, it still serves people until the new release takes them.
+      void this.hooks.workerDone().then(() => this.handOver).then(() => this.end('done'));
     } catch (error) {
       // A drain that fails ends like a stop: what runs is retried on the new release.
       this.hooks.log(`drain failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -148,6 +152,7 @@ export class DeployDrain {
     if (this.phase !== 'draining') return;
     this.phase = 'handed-off';
     this.hooks.handOff();
+    this.handedOff();
     this.write({ phase: 'handed-off', at: this.now() });
     this.hooks.log('handed off: the new release serves people');
   }

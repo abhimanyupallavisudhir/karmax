@@ -88,6 +88,17 @@ describe('deploy drain controller', () => {
     drain.stop();
   });
 
+  linux('keeps serving people after its last turn ends, until the new release takes them', async () => {
+    const { control, calls, drain, state, finish } = setup();
+    fs.writeFileSync(path.join(control, 'drain'), JSON.stringify({ minutes: 30 }));
+    await expect.poll(() => state().phase).toBe('draining');
+    finish();
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(calls.some((call) => call.startsWith('exit'))).toBe(false);
+    drain.handOff();
+    await expect.poll(() => calls.at(-1)).toBe('exit:drain-done');
+  });
+
   linux('ends at its deadline: what still runs stops, then it exits', async () => {
     const { control, calls, drain, state } = setup();
     fs.writeFileSync(path.join(control, 'drain'), JSON.stringify({ minutes: 30 }));
