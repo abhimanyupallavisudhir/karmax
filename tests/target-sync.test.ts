@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { ensureIdentity, git, gitOrThrow } from '../src/world/git.js';
+import { ensureIdentity, gitOrThrow } from '../src/world/git.js';
 import { syncLocalTarget } from '../src/world/target-sync.js';
 
 describe('provider-owned target mirror', () => {

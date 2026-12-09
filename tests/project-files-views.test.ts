@@ -121,6 +121,20 @@ it('reads a running task live, hiding tavya’s folder, Git, .env and secret fil
   expect(opened).toBeGreaterThan(0);
 });
 
+it('dates a running task’s entries by their modification time', async () => {
+  const f = await fixture();
+  fs.utimesSync(path.join(f.root, 'README.md'), new Date('2025-04-05T06:07:08Z'), new Date('2025-04-05T06:07:08Z'));
+  fs.utimesSync(path.join(f.root, 'notes'), new Date('2025-04-06T00:00:00Z'), new Date('2025-04-06T00:00:00Z'));
+  const files = new ProjectFiles({ store: f.store, workspaces: f.workspaces, gitCredential: async () => ({}), checkpoints: f.checkpoints,
+    openWorld: async () => ({ world: f.world, release: async () => {} }) });
+  const root = await files.stat(f.project.id, '', { data: true, view: f.view });
+  expect(root.view).toMatchObject({ mode: 'live' });
+  const modified = Object.fromEntries(root.entries!.map((entry) => [entry.name, entry.modified]));
+  expect(modified['README.md']).toBe(Date.parse('2025-04-05T06:07:08Z'));
+  expect(modified.notes).toBe(Date.parse('2025-04-06T00:00:00Z'));
+  expect(typeof modified.src).toBe('number');
+});
+
 it('shows a task that never saved its world by its branch, else its base', async () => {
   const f = await fixture();
   // The worktree world shares the repository's refs, so its branch is "published" here.
