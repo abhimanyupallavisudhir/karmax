@@ -18274,7 +18274,9 @@ function conversationPresence(v, t) {
     const running = v.participants.find((p) => p.state === 'running');
     if (running) return { label: v.agentTurn?.state === 'running' || running.key !== 'do' ? `${running.label} working` : startingText(v), tone: 'working' };
     const waiting = stoppableAgent(v);
-    if (waiting) return { label: `${waiting.label} · ${v.waitingFor ? waitingText(v.waitingFor) : 'waiting'}`, tone: 'waiting' };
+    // Its own pause (a called-in agent's job, time or question), else the task's wait it is in.
+    const w = waiting?.waitingFor || v.waitingFor;
+    if (waiting) return { label: `${waiting.label} · ${w ? waitingText({ ...w, participant: undefined }) : 'waiting'}`, tone: 'waiting' };
   }
   if (v.agentTurn?.role === t.role) {
     return v.agentTurn.state === 'running'
@@ -18953,6 +18955,8 @@ function startingText(v) {
 }
 
 function waitingText(w) {
+  // Another agent's own wait the task waits on: whose it is.
+  if (w?.participant) return `${agentParticipantLabel(w.participant)} · ${waitingText({ ...w, participant: undefined })}`;
   // A turn whose computer is being restored says so, not "Waiting for agent".
   if (w?.kind === 'agentSlot' && typeof w.summary === 'string' && w.summary.trim()) return w.summary.trim().slice(0, 72);
   if (w?.kind === 'human' && typeof w.summary === 'string') {
@@ -21807,14 +21811,18 @@ function activeAgentsHtml(v) {
   if (!(v.participants?.length > 1)) return '';
   const tone = { running: 'working', waiting: 'waiting', queued: 'queued' };
   const hint = { running: 'Working now', waiting: v.waitingFor ? waitingText(v.waitingFor) : 'Waiting', queued: 'Called — runs when the current turn ends' };
-  return v.participants.filter((p) => tone[p.state]).map((p) => `<span class="conversation-presence ck-agent ${tone[p.state]}" title="${esc(hint[p.state])}">
-      <span class="presence-dot"></span>${esc(p.label)}${stopAgentButton(p, 'ck-stop')}</span>`).join('');
+  // An agent waiting on its own pause (a job, a time, an answer) says what for.
+  const own = (p) => p.state === 'waiting' && p.waitingFor ? waitingText({ ...p.waitingFor, participant: undefined }) : '';
+  return v.participants.filter((p) => tone[p.state]).map((p) => `<span class="conversation-presence ck-agent ${tone[p.state]}" title="${esc(own(p) || hint[p.state])}">
+      <span class="presence-dot"></span>${esc(p.label)}${own(p) ? `<span class="presence-wait">${esc(own(p))}</span>` : ''}${stopAgentButton(p, 'ck-stop')}</span>`).join('');
 }
 // The agent the composer's Stop button stops: the one working now, else the
 // innermost one waiting in its turn (for a credential, capacity, a retry or people).
 function stoppableAgent(v) {
   const listed = v?.participants || [];
-  return listed.find((p) => p.state === 'running') || [...listed].reverse().find((p) => p.state === 'waiting');
+  // One waiting in the task's turn first; one waiting on its own pause after.
+  return listed.find((p) => p.state === 'running') || [...listed].reverse().find((p) => p.state === 'waiting' && !p.waitingFor)
+    || [...listed].reverse().find((p) => p.state === 'waiting');
 }
 function stopAgentButton(p, cls) {
   return `<button type="button" class="${cls}" data-stop-agent="${esc(p.key)}" title="Stop ${esc(p.label)}" aria-label="Stop ${esc(p.label)}">${ICON.stop}</button>`;

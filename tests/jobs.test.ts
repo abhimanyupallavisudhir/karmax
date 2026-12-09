@@ -291,6 +291,31 @@ exec /bin/cat "$@"
 
     // An agent that paused while waiting on someone's answer read "Paused", and
     // nobody was told. needs_input makes the same pause an ask.
+    // Several agents share a task's world (software-dev-participant-waits-v1):
+    // each pause answers for the jobs its own agent started; another agent's
+    // job is watched by that agent's own wait, which keeps the world running.
+    it("each agent's pause answers for its own jobs, not another agent's", async () => {
+      const as = (agent: string, role: string, ctx: { started: string[]; waits: AgentWait[] }) => platformToolHandlers(world, {
+        agent, role, jobStarted: (id: string) => { ctx.started.push(id); }, requestWait: (wait: AgentWait) => { ctx.waits.push(wait); }, emit: () => {},
+      } as any);
+      const main = { started: [] as string[], waits: [] as AgentWait[] };
+      const helper = { started: [] as string[], waits: [] as AgentWait[] };
+      const build = (await as('t1:do', 'do', main).start_job!({ command: 'sleep 30', name: 'build' })).match(/job-[a-f0-9]{8}/)![0];
+      const fit = (await as('t1:agent-1', 'agent', helper).start_job!({ command: 'sleep 30', name: 'fit' })).match(/job-[a-f0-9]{8}/)![0];
+      expect((await jobStatuses(world, [build, fit])).map((job) => job.owner)).toEqual(['t1:do', 't1:agent-1']);
+      // Agent 1 pauses for its own job while the main agent's runs.
+      expect(await as('t1:agent-1', 'agent', helper).pause!({ minutes: 30, jobs: [fit] })).toContain('Waiting for fit');
+      expect(helper.waits).toEqual([{ minutes: 30, jobs: [fit], jobNames: ['fit'] }]);
+      // A timed pause of the main agent still has to name its own running job, and only that.
+      expect(await as('t1:do', 'do', main).pause!({ minutes: 10 })).toBe(`error: ${build} is still running. Pass it in jobs: a pause without it lets the world be suspended, which freezes it. You are still resumed after minutes at the latest.`);
+      expect(await as('t1:do', 'do', main).pause!({ minutes: 10, jobs: [build] })).toContain('Waiting for build');
+      // A job from before owners were recorded was the main agent's.
+      const legacy = await startJob(world, { command: 'sleep 30' });
+      expect((await jobStatuses(world, [legacy.id]))[0]!.owner).toBeUndefined();
+      expect(await as('t1:do', 'do', main).pause!({ minutes: 10, jobs: [build] })).toBe(`error: ${legacy.id} is still running. Pass it in jobs: a pause without it lets the world be suspended, which freezes it. You are still resumed after minutes at the latest.`);
+      expect(await as('t1:agent-1', 'agent', helper).pause!({ minutes: 10, jobs: [fit] })).toContain('Waiting for fit');
+    });
+
     it('a job may be named, and the name follows it to every wait on it', async () => {
       const ctx = { started: [] as string[], waits: [] as AgentWait[] };
       const t = tools(ctx);

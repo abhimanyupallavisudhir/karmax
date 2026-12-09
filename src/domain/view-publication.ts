@@ -1,4 +1,4 @@
-import type { Message, TaskView } from './types.js';
+import type { Message, TaskParticipant, TaskView } from './types.js';
 
 export type ViewConversation = Pick<TaskView, 'messages' | 'transcripts'>;
 export type PublishedView = Omit<TaskView, 'messages' | 'transcripts'> & Partial<ViewConversation>
@@ -223,12 +223,17 @@ export function conversationPublisher(
 /** Only lifecycle routing/state crosses the maintenance activity boundary. */
 export type LifecyclePublication = Pick<TaskView, 'world' | 'stage' | 'status' | 'waitingFor' | 'updatedAt'> & {
   state: { recoveryWorld?: unknown };
+  /** Agents waiting on their own jobs (software-dev-participant-waits-v1). */
+  participants?: Array<Pick<TaskParticipant, 'key' | 'waitingFor'>>;
 };
 
 export function lifecyclePublication(view: PublishedView): LifecyclePublication {
+  const watching = (view.participants ?? []).filter((p) => p.waitingFor?.jobs?.length)
+    .map(({ key, waitingFor }) => ({ key, waitingFor }));
   return { world: view.world, stage: view.stage, status: view.status,
     waitingFor: view.waitingFor, updatedAt: view.updatedAt,
-    state: { recoveryWorld: view.state?.recoveryWorld } };
+    state: { recoveryWorld: view.state?.recoveryWorld },
+    ...(watching.length ? { participants: watching } : {}) };
 }
 
 /** The payload of a `view.updated` event: the task lifecycle feed that
@@ -260,14 +265,17 @@ export function lifecycleEventPayload(view: Pick<TaskView, 'stage' | 'status' | 
 }
 
 /** A wait on durable jobs needs its world running: parking would freeze them.
- * `job` waits before `jobs` was recorded still say so by their kind. */
-export function watchesJobs(view: Pick<TaskView, 'waitingFor'>): boolean {
-  return view.waitingFor?.kind === 'job' || Boolean(view.waitingFor?.jobs?.length);
+ * `job` waits before `jobs` was recorded still say so by their kind. Any of
+ * the task's agents may be waiting on its own jobs while the task waits on
+ * something else (software-dev-participant-waits-v1). */
+export function watchesJobs(view: Pick<TaskView, 'waitingFor'> & { participants?: Array<Pick<TaskParticipant, 'waitingFor'>> }): boolean {
+  return view.waitingFor?.kind === 'job' || Boolean(view.waitingFor?.jobs?.length)
+    || Boolean(view.participants?.some((p) => p.waitingFor?.kind === 'job' || p.waitingFor?.jobs?.length));
 }
 
 /** Whether a task in this state leaves its world idle: waiting, with no turn
- * about to run in it and no job of its agent's running there. */
-export function leavesWorldIdle(view: Pick<TaskView, 'status' | 'waitingFor'>): boolean {
+ * about to run in it and no job of its agents' running there. */
+export function leavesWorldIdle(view: Pick<TaskView, 'status' | 'waitingFor'> & { participants?: Array<Pick<TaskParticipant, 'waitingFor'>> }): boolean {
   return (view.status === 'waiting' || view.status === 'blocked') && !hasLiveWorldWork(view) && !watchesJobs(view);
 }
 

@@ -1327,8 +1327,8 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   {
     name: 'open_pr',
     description:
-      'Do agents ONLY. Open (or refresh) this task\'s pull request and send its exact committed proposal to Review. Call this only as your final action after the requested work is truly complete, all intended files are committed, unwanted files are ignored or removed, and relevant tests pass. Ending a turn or asking a human for input does not open a PR. '
-      + 'Tasks allowing several branches: pass `branch` (committed; a repository\'s checkout name counts) to open that branch\'s pull request now and keep working: it is reviewed and lands on its own, and you are told if it needs a change (make it in that branch, commit, open_pr with the same branch again). Without `branch`, you are finished: pull requests already open take your latest commits and settle first, then every other branch with new work goes through ONE Review together and lands at once. So when separate pull requests are wanted (e.g. one per repository), open each with `branch` before finishing.',
+      'The task\'s main agent finishes with this: open (or refresh) this task\'s pull request and send its exact committed proposal to Review. Call this only as your final action after the requested work is truly complete, all intended files are committed, unwanted files are ignored or removed, and relevant tests pass. Ending a turn or asking a human for input does not open a PR. An agent called into the task says in its reply that its part is ready instead. '
+      + 'Tasks allowing several branches (any agent working on the change): pass `branch` (committed; a repository\'s checkout name counts) to open that branch\'s pull request now and keep working: it is reviewed and lands on its own, and you are told if it needs a change (make it in that branch, commit, open_pr with the same branch again). Without `branch`, you are finished: pull requests already open take your latest commits and settle first, then every other branch with new work goes through ONE Review together and lands at once. So when separate pull requests are wanted (e.g. one per repository), open each with `branch` before finishing.',
     parameters: {
       type: 'object',
       properties: {
@@ -1364,7 +1364,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   {
     name: 'confirm_decision',
     description:
-      'Confirm agents, or a Do agent explicitly asked by the workflow to perform final exact-candidate verification. Review the already-open proposal; do NOT keep building it in this turn. action: "confirm" (accept the candidate), "revise" (return specific repair feedback in `text`), or "reject" (require human Review when the workflow says so). Calling this ends your turn.',
+      'Your verdict, when the workflow asked this turn for one: a Reviewer\'s turn, or the main agent\'s final exact-candidate verification. Review the already-open proposal; do NOT keep building it in this turn. action: "confirm" (accept the candidate), "revise" (return specific repair feedback in `text`), or "reject" (require human Review when the workflow says so). Calling this ends your turn.',
     parameters: {
       type: 'object',
       properties: {
@@ -1593,7 +1593,7 @@ export function platformToolHandlers(
       try {
         const env = workEnv?.();
         const job = await startJob(world, { command, ...(args?.cwd ? { cwd: String(args.cwd) } : {}),
-          ...(args?.name ? { name: String(args.name) } : {}), ...(env ? { env } : {}) });
+          ...(args?.name ? { name: String(args.name) } : {}), ...(env ? { env } : {}), ...(ctx.agent ? { owner: ctx.agent } : {}) });
         await ctx.jobStarted(job.id);
         ctx.emit(`$ ${command} (job ${job.id})`);
         return `Started job ${job.id}${job.name ? ` (${job.name})` : ''}. Log: ${job.log}\nIt keeps running after this turn. Call pause with jobs ["${job.id}"] to be resumed when it finishes.`;
@@ -1647,8 +1647,12 @@ export function platformToolHandlers(
           // Nothing left to wait for: hand the results back now, no turn needed.
           if (!jobs.length) return `Every job has already finished — nothing to wait for.\n\n${describeJobs(statuses)}`;
         }
+        // Its own jobs only: another agent of the task waits on its own, and
+        // that wait keeps the world running. Jobs from before owners were
+        // recorded were all the main agent's.
+        const mine = (owner?: string) => !ctx.agent || (owner ? owner === ctx.agent : ctx.role === 'do');
         unlisted = (await jobStatuses(world, await listJobs(world)))
-          .filter((job) => job.state === 'running' && !jobs.includes(job.id)).map((job) => job.id);
+          .filter((job) => job.state === 'running' && !jobs.includes(job.id) && mine(job.owner)).map((job) => job.id);
       } catch (e: any) {
         return `error: ${e?.message ?? e}`;
       }
@@ -2345,6 +2349,10 @@ export function platformToolHandlers(
       return `resolution recorded: ${t.do}`;
     },
     async confirm_decision(args) {
+      // A verdict decides a Review the workflow asked for: a Reviewer's turn,
+      // or the main agent's exact-candidate verification. An agent called in
+      // was asked for nothing to decide, so its call would be dropped unseen.
+      if (ctx.role === 'agent') return 'error: no Review asked you for a verdict in this turn. Say what you found in your reply; it goes to whoever called you, and the people and Reviewers deciding the Review read it.';
       const action = String(args?.action ?? '');
       if (!['confirm', 'revise', 'reject'].includes(action)) return 'invalid confirm decision — use action: confirm | revise | reject';
       if (args?.otherAttempts !== undefined && !['keep', 'cancel'].includes(args.otherAttempts)) return 'otherAttempts must be keep or cancel';

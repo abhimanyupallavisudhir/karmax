@@ -99,16 +99,25 @@ describe('who may add a branch', () => {
     expect(res.worldHandle?.repos?.map((r) => r.name)).toEqual(['alpha', 'docs']);
   });
 
+  // An agent called in works on the change as the main agent does: its branch
+  // is adopted by the workflow and reaches Review (software-dev-participant-waits-v1).
+  it('lets an agent called into the task add a branch too', async () => {
+    const added: string[] = [];
+    const res = await turn('agent', added);
+    expect(added).toEqual(['docs']);
+    expect(res.worldHandle?.repos?.map((r) => r.name)).toEqual(['alpha', 'docs']);
+  });
+
   // Every activity re-opens the world from the DURABLE handle, so a branch added by
-  // another role would be persisted and then landed by a merge nobody reviewed —
-  // while the Do transcript that owns the partitioning never mentioned it.
-  for (const role of ['merge', 'resolve', 'confirm']) {
+  // a turn that runs after or beside a Review (a Reviewer, a Responder, an older
+  // run's Merge/Resolve step) would be persisted and then landed by a merge nobody reviewed.
+  for (const role of ['merge', 'resolve', 'confirm', 'responder']) {
     it(`refuses the ${role} agent, leaving the world untouched`, async () => {
       const added: string[] = [];
       const res = await turn(role, added);
       expect(added).toEqual([]);
       expect(res.worldHandle).toBeUndefined();
-      expect(res.output).toMatch(/cannot add branches/);
+      expect(res.output).toMatch(/does not add branches/);
     });
   }
 });

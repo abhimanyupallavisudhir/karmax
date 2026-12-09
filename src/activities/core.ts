@@ -4502,7 +4502,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       } catch { /* the World section then names the machine as the workflow knows it */ }
       const turnDisk = await turnDiskReady;
       // A sub-task's siblings at work, which it may message directly.
-      const siblings = args.role === 'do' && promptTask.parentTaskId
+      const siblings = (args.role === 'do' || args.role === 'agent') && promptTask.parentTaskId
         ? (await store.childTasks(promptTask.parentTaskId).catch(() => [] as TaskRecord[]))
           .filter((sibling) => sibling.id !== args.taskId && !sibling.params?.draft
             && !['done', 'cancelled', 'failed'].includes(sibling.lastView?.status ?? ''))
@@ -5034,6 +5034,9 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           ...(longRunning ? { longRunning } : {}),
           systemPrompt: systemPrompt + diskPromptNotice + relayNote + skippedEnvNotice(skippedEnv) + onceEnvNotice(onceEnv) + (unreadyTools.length ? `\n\n${toolsUnavailableNotice(unreadyTools)}` : '') + (profile.mcpConnections?.some(id => id.startsWith('composio:')) ? '\nSelected app accounts (use list_connections and the connection tools; existing sharing permissions still apply): ' + profile.mcpConnections.filter(id => id.startsWith('composio:')).map(id => id.slice(9)).join(', ') : ''),
           role: args.role,
+          // An agent of a shared conversation is resumed after its pause
+          // (software-dev-participant-waits-v1).
+          ...(args.participant ? { resumable: true } : {}),
           maxTurns: profile.maxTurns,
           ...(resolvedAuth ? { resolvedAuth } : {}),
           ...turnEnv,
@@ -5067,11 +5070,12 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           pullFollowUps,
           // `open_pr` with `branch` (SPEC §11.1): the workflow ships it while this
           // turn goes on, and answers once the sub-task owning it exists.
-          ...(deps.client && args.role === 'do' ? { shipBranch: async (request: import('../agent/runtime.js').ShipBranchRequest) => {
+          ...(deps.client && (args.role === 'do' || args.role === 'agent') ? { shipBranch: async (request: import('../agent/runtime.js').ShipBranchRequest) => {
             const turnId = args.agentTurnId ?? legacyAgentTurnId ?? 'turn';
             try {
               return await deps.client!.workflow.getHandle(args.taskId).executeUpdate('shipBranch', {
-                args: [{ ...request, requestId: `${turnId}:${request.name}:${request.head}` }],
+                args: [{ ...request, ...(args.participant && args.participant !== 'do' ? { participant: args.participant } : {}),
+                  requestId: `${turnId}:${request.name}:${request.head}` }],
               }) as import('../agent/runtime.js').ShipBranchOutcome;
             } catch (error) {
               return { ok: false as const, reason: `this task cannot open one branch's pull request on its own right now (${error instanceof Error ? error.message : String(error)}); finish with open_pr instead` };

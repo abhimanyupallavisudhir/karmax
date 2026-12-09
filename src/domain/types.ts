@@ -1087,6 +1087,9 @@ export interface ShipBranchRequest {
    *  published when the pull request is approved, before its code lands.
    *  `false`: it publishes none. Omitted: it keeps what it carries. */
   data?: boolean;
+  /** The task's agent that shipped it (participant key; absent: the main
+   *  agent). What its pull request later needs is said to that agent. */
+  participant?: string;
 }
 /** One writable resource a pull request publishes: a snapshot of the task's
  *  copy taken when the agent opened it, published only on top of the version
@@ -1129,6 +1132,9 @@ export interface TaskShipment {
   requestId: string;
   /** The task's data it publishes, if the agent opened it with its data. */
   data?: PullRequestData[];
+  /** The agent of the task that opened it, when not the main one: what the
+   *  pull request needs later is said to it. */
+  by?: string;
 }
 
 export interface TaskPullRequest {
@@ -1861,6 +1867,24 @@ export interface TaskParticipant {
   state: 'idle' | 'queued' | 'running' | 'waiting';
   /** Messages this agent has authored. */
   messages: number;
+  /** What it waits on between its turns: its own pause (a job, a time, an
+   * answer, its sub-tasks), beside the task's. Absent for an agent the task
+   * itself waits on in its turn (that is the task's `waitingFor`). */
+  waitingFor?: TaskView['waitingFor'];
+}
+
+/** A wait of an agent other than the main one (software-dev ≥1.27,
+ * `software-dev-participant-waits-v1`): its own pause, watched beside the
+ * task's, carried across continue-as-new. */
+export interface ParticipantWait {
+  wait: AgentWait;
+  /** When it ends at the latest (epoch ms); absent for an ask without one. */
+  until?: number;
+  /** Its question, when it asked: whom, and the ask items it opened. */
+  ask?: { kind: 'human'; audience: HumanAudience; detail: string; urgency?: Urgency; items?: string[] }
+    | { kind: 'parent' | 'responder'; detail: string; items?: string[] };
+  /** `wait_for_subtasks`: the sub-tasks it waits for (any finishing resumes it). */
+  subTasks?: string[];
 }
 
 /** A per-use agent override collected by the `agent` field (SPEC §10.5). */
@@ -2184,7 +2208,11 @@ export interface TaskView {
     reviewerTask?: string;
     /** Durable jobs this wait watches (a `job` wait, or an ask that also waits
      * on jobs): their world must keep running, or parking it freezes them. */
-    jobs?: string[] };
+    jobs?: string[];
+    /** Whose wait this is, when it is not the main agent's: an agent called in
+     * (`agent-1`), a Reviewer or the Responder pausing on its own
+     * (software-dev-participant-waits-v1). */
+    participant?: string };
   /** In Review: the task whose agent reviews this one (ConfirmLayer.live), while
    * it may still decide with respond_to_sub_task — asked itself, or while a fork
    * of it reviews (the first decision wins). */
@@ -2458,6 +2486,11 @@ export interface TaskContinuation {
     calledBy?: Record<string, string>;
     /** Reviewer "revise" rounds in a row since a person last spoke. */
     revisions?: Record<string, number>;
+    /** Agents other than the main one waiting on their own pause
+     * (software-dev-participant-waits-v1), resumed by the next run. */
+    waits?: Record<string, ParticipantWait>;
+    /** The agent whose question this sub-task's parent answers next. */
+    parentAsker?: string;
   };
 }
 

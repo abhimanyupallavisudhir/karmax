@@ -16,6 +16,7 @@ import { ensureWorldExcluded } from './secret-exclude.js';
  *
  *   .karmax-injection/jobs/<id>/command   the command, run with `bash`
  *                               name      what the agent called it, if anything
+ *                               owner     the agent that started it (`<task>:<participant>`)
  *                               cwd       where it runs
  *                               pid       session leader (= process group)
  *                               pidstart  /proc start tick, a PID-reuse guard
@@ -46,6 +47,9 @@ export interface JobStatus {
   command?: string;
   /** What the agent called it, shown to people while a task waits on it. */
   name?: string;
+  /** The agent that started it (`<task id>:<participant>`); absent for jobs
+   *  started before several agents could (all were the main agent's). */
+  owner?: string;
   startedAt?: number;
   endedAt?: number;
   /** World path of the job's combined output. */
@@ -96,10 +100,11 @@ const ALIVE = `alive() { p=$(cat "$1/pid" 2>/dev/null) || return 1; [ -n "$p" ] 
 // script works on the host, in a container (root mounted elsewhere), and in a
 // remote sandbox.
 const launch = (root: string) => `set -e
-id=$1; cwd=$2; name=$3; d=${root}/$id
+id=$1; cwd=$2; name=$3; owner=$4; d=${root}/$id
 mkdir -p "$d"; d=$(cd "$d" && pwd)
 cat > "$d/command"
 [ -z "$name" ] || printf '%s\n' "$name" > "$d/name"
+[ -z "$owner" ] || printf '%s\n' "$owner" > "$d/owner"
 printf '%s\\n' "$cwd" > "$d/cwd"; date +%s > "$d/started"
 cd -- "$cwd"
 KARMAX_JOB=$id setsid bash -c 'd=$1; echo $$ > "$d/pid.tmp"; cut -d" " -f22 /proc/$$/stat > "$d/pidstart" 2>/dev/null || true
@@ -115,6 +120,8 @@ export const MAX_JOB_NAME = 60;
 /** Start `command` as a durable job. `cwd` is relative to the agent's working
  * directory unless absolute. `env` carries the project's work secrets. */
 export async function startJob(world: World, spec: { command: string; cwd?: string; name?: string; env?: Record<string, string>;
+  /** The agent starting it (`<task>:<participant>`): its pause answers for it. */
+  owner?: string;
   /** Where the job lives; the platform's own jobs keep out of the agent's. */
   root?: string }): Promise<JobStatus> {
   const jobs = jobRoot(spec.root);
@@ -132,11 +139,12 @@ export async function startJob(world: World, spec: { command: string; cwd?: stri
   const launchCwd = !inside ? '.' : inside.startsWith('..') || path.posix.isAbsolute(inside) ? cwd : inside;
   await ensureWorldExcluded(world, '.karmax-injection').catch(() => {});
   const id = `job-${crypto.randomBytes(4).toString('hex')}`;
-  const result = await world.exec('bash', ['-c', launch(jobs), 'karmax-job-launch', id, launchCwd, name ?? ''], {
+  const owner = spec.owner?.replace(/\s+/g, '') || '';
+  const result = await world.exec('bash', ['-c', launch(jobs), 'karmax-job-launch', id, launchCwd, name ?? '', owner], {
     cwd: world.handle.root, input: `${command}\n`, timeoutMs: 30_000, ...(spec.env ? { env: spec.env } : {}),
   });
   if (result.code !== 0) throw new Error(`could not start job: ${(result.stderr || result.stdout).trim().slice(0, 500) || `exit ${result.code}`}`);
-  return { id, state: 'running', command, ...(name ? { name } : {}), log: `${jobDirectory(world, id, jobs)}/log` };
+  return { id, state: 'running', command, ...(name ? { name } : {}), ...(owner ? { owner } : {}), log: `${jobDirectory(world, id, jobs)}/log` };
 }
 
 /** Platform jobs (a resource save or restore) are not the agent's to list or stop. */
@@ -155,6 +163,7 @@ for id in "$@"; do d=${root}/$id
   if alive "$d" && [ ! -f "$d/exit" ]; then s=running; elif [ -f "$d/exit" ]; then s="exited $(cat "$d/exit")"; else s=lost; fi
   printf '%s %s %s %s %s\\n' "$b" "$id" "$s" "$(cat "$d/started" 2>/dev/null)" "$(cat "$d/ended" 2>/dev/null)"
   printf '%s\\n' "$(head -n 1 "$d/name" 2>/dev/null)"
+  printf '%s\\n' "$(head -n 1 "$d/owner" 2>/dev/null)"
   head -c 300 "$d/command" 2>/dev/null | head -n 1; echo
   # A log may end mid-line (progress output): end it, or the next header joins it.
   if [ "$lines" -gt 0 ] && [ -f "$d/log" ]; then tail -c 6000 "$d/log" | tail -n "$lines"; echo; fi
@@ -176,8 +185,9 @@ export async function jobStatuses(world: World, ids: string[], opts: { tailLines
     let body: string[] = [];
     const flush = () => {
       if (!current) return;
-      const [name, command, ...tail] = body;
+      const [name, owner, command, ...tail] = body;
       if (name) current.name = name;
+      if (owner) current.owner = owner;
       if (command) current.command = command;
       const text = tail.join('\n').replace(/^\n+/, '').trimEnd();
       if (opts.tailLines && text) current.tail = text;

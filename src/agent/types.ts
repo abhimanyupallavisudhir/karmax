@@ -14,9 +14,12 @@ export interface PlatformToolContext {
   taskId?: string;
   /** The role this turn's agent plays in it (a Reviewer is `confirm`). */
   role?: AgentRole;
-  /** Do-agent ONLY: declare that the completed, committed proposal is ready to
-   *  publish and enter Review. This is deliberately distinct from merely ending
-   *  a model turn or asking a human for input. */
+  /** Who this agent is in its world (`<task id>:<participant>`): the jobs it
+   *  starts are its own, and its pause answers for those alone. */
+  agent?: string;
+  /** The main agent's finish: declare that the completed, committed proposal
+   *  is ready to publish and enter Review. This is deliberately distinct from
+   *  merely ending a model turn or asking a human for input. */
   openPr(): void | Promise<void>;
   /** Optional structured completion summary; provider terminal success is authoritative. */
   signalCompletion(summary?: string): void | Promise<void>;
@@ -165,6 +168,12 @@ export interface TurnInput {
    *  stops only this agent's earlier process (remoteAgentProcessFiles). Absent:
    *  the turn's task and role. */
   agent?: string;
+  /** The workflow resumes this agent after it pauses (`pause`, a job it waits
+   *  for, `wait_for_subtasks`): every agent of a shared conversation
+   *  (software-dev ≥1.27). Absent: only the Do agent — the one-shot steps of
+   *  older runs (a legacy Merge or Resolve turn, a pre-1.27 Reviewer or
+   *  Responder) end with their turn, so a pause there would wait for nothing. */
+  resumable?: boolean;
   /** Max tool/agent iterations for this turn. */
   maxTurns?: number;
   /** Credentials resolved JIT by the broker (never journaled); preferred over env. */
