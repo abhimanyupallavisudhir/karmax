@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { Context as activityContext } from '@temporalio/activity';
 import { acquireFileLock, FileLockTimeout } from '../util/file-lock.js';
+import { foreignProcessesLive, holdProcessAnchor } from '../util/process-liveness.js';
 
 /** How long an operation on a world waits while another process runs one on
  * it (waking or parking its machine, scanning a large resource: minutes). An
@@ -48,6 +49,8 @@ export class SharedWorldCoordination {
   constructor(private directory: string, private procLocks = '/proc/locks') {
     if (process.platform !== 'linux') throw new Error('shared world coordination requires Linux');
     fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+    // So a process of another pid namespace knows its /proc/locks cannot see ours.
+    holdProcessAnchor();
   }
 
   private filename(worldId: string, kind: 'operation' | 'access'): string {
@@ -127,11 +130,19 @@ export class SharedWorldCoordination {
       return false;
     }
     // `1: FLOCK  ADVISORY  READ 1234 00:2f:5678 0 EOF`, or `1: -> FLOCK …` for a waiter.
-    return locks.split('\n').some((line) => {
+    const listed = locks.split('\n').some((line) => {
       const fields = line.trim().split(/\s+/);
       if (!fields.includes('FLOCK')) return false;
       const id = fields.find((field) => /^[0-9a-f]+:[0-9a-f]+:\d+$/i.test(field));
       return id?.split(':')[2] === inode;
     });
+    if (listed || !foreignProcessesLive()) return listed;
+    // /proc/locks lists only this pid namespace's locks. While a process of
+    // another (an app draining beside this one, on the same volume) lives, ask
+    // the lock itself, which answers the same in every namespace.
+    const release = await acquireFileLock(filename, { waitMs: 0 });
+    if (!release) return true;
+    release();
+    return false;
   }
 }

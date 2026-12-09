@@ -37,7 +37,7 @@ it('names a profile after its owner process and reaps one whose pid was recycled
     const profile = codexWorkProfile({ secretEnv: { APP_TOKEN: 'test' }, resolvedAuth: { configHome: home } } as any);
     expect(fs.existsSync(recycled)).toBe(false);
     const [own] = fs.readdirSync(home);
-    expect(own).toMatch(new RegExp(`^karmax-work-${process.pid}-${ownerTag(processStartTick(process.pid)!)}-[a-f0-9-]{36}\\.config\\.toml$`));
+    expect(own).toMatch(new RegExp(`^karmax-work-${process.pid}-${ownerTag(processStartTick(process.pid)!)}-(?:n\\d+-)?[a-f0-9-]{36}\\.config\\.toml$`));
     expect(profile.args).toEqual(['--profile', own!.replace(/\.config\.toml$/, '')]);
     // The live owner's own profile survives another turn's sweep.
     const second = codexWorkProfile({ secretEnv: { APP_TOKEN: 'test' }, resolvedAuth: { configHome: home } } as any);
