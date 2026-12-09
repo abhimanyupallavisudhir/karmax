@@ -325,7 +325,7 @@ global.SEND_KEYS = 'meta+Enter';
 eval(extractFn('taskPlacesLinks'));
 eval(extractFn('conversationBar'));
 for (const fn of ['humanWaitDetail', 'conversationOutline', 'foldDuration', 'foldSpan', 'foldPreview', 'conversationFoldHead']) eval(extractFn(fn));
-eval(extractFn('liveOutputFor'));
+for (const fn of ['liveOutputFor', 'liveOutputsFor', 'liveTextOf', 'turnStartSeq', 'liveBubblesHtml']) eval(extractFn(fn));
 eval(extractFn('forkBranchDefaults'));
 eval(extractFn('taskRecord'));
 eval(`async ${extractFn('loadTaskRecord')}`);
