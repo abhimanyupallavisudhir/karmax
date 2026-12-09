@@ -13,8 +13,13 @@ import { TASK_QUEUE } from '../src/temporal/config.js';
 
 let h: Harness;
 beforeAll(async () => {
-  // Production's managed worker shuts down with a 45-minute grace (src/temporal/worker-pool.ts).
-  h = await bootHarness('mock', undefined, { shutdownGraceTime: '45 minutes' });
+  // How long a stopped worker's running activities live on. A release that
+  // drains keeps its process for the drain: production's managed worker shuts
+  // down with a 45-minute grace (src/temporal/worker-pool.ts). A release before
+  // the drain exits 3.5 s after SIGTERM (src/main.ts), taking its activities
+  // along; in one test process, a 1-second grace ends them the same way.
+  const drains = await import('../src/temporal/drain-signals.js').then(() => true, () => false);
+  h = await bootHarness('mock', undefined, { shutdownGraceTime: drains ? '45 minutes' : '1 second' });
 }, 120_000);
 afterAll(async () => { await h?.stop(); }, 180_000);
 
