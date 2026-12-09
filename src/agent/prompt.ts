@@ -2,7 +2,7 @@ import { describeMachine, isComputerless, isVmWorldProvider, sameMachine, worldM
 import { autoReason } from '../domain/auto-size.js';
 import { computerLimits, diskGrowsAtStart, providerFeatures as computerFeatures, providerLabel, type ComputerLimits, type EffectiveComputerLimits } from '../domain/computer-limits.js';
 import type { DiskSpace } from '../world/disk.js';
-import { AgentProfile, AgentRole, TaskInput } from '../domain/types.js';
+import { AgentProfile, AgentRole, TaskInput, type AgentCheckout } from '../domain/types.js';
 import { WorldHandle, worldRepos, worldWorkingDirectory } from '../world/types.js';
 import { agentRoleDef, manifest } from '../contrib/manifests.js';
 import { untrustedBlock } from '../domain/untrusted.js';
@@ -133,6 +133,12 @@ export interface AssembleArgs {
   role: AgentRole;
   task: TaskInput;
   world: WorldHandle;
+  /** A called-in agent of a concurrent task works in its own checkout
+   * (wiki planned/concurrent-agents § Files): its World is its worktrees. */
+  agentCheckout?: AgentCheckout;
+  /** Concurrent agents: every other live tree at this turn's start (the task's
+   * checkout as `do`, each live called-in agent's worktrees). */
+  peers?: AgentPeer[];
   globalInstructions?: string;
   projectInstructions?: string;
   /** The machine the task's Computer asks for now (its world may still run on another). */
@@ -162,6 +168,8 @@ export interface AssembleArgs {
    *  so the agent links what it mentions without looking anything up. */
   links?: PromptLinks;
 }
+
+export interface AgentPeer { agent: string; label: string; roots: Array<{ name: string; root: string }> }
 
 export interface PromptLinks { task: string; project: string; organization?: string }
 
@@ -199,14 +207,16 @@ Input routing for this task: its ordinary Waiting-for-input Responder is an agen
 
 Git ancestry for recovered, forked, or retargeted work: "recorded base" is the immutable commit this task world was provisioned from; "target" is only the branch the proposal will merge into; current HEAD is the tip you are editing. Retargeting does not rewrite the recorded base. Keep the initially provisioned task HEAD as an ancestor: do not reset, recreate, or replace the task branch with a source/target branch. Integrate the selected target into the existing task branch and apply recovered changes as descendant commits. ${BRAND} checks this before publication and refuses unrelated or reparented history.`;
   }
+  const own = args.agentCheckout;
   const values: Record<string, string> = {
     toolsPreamble: preamble,
     title: args.task.title,
     prompt: args.task.prompt,
-    worldPath: worldWorkingDirectory(args.world),
-    worldRepos: [describeRepos(args.world), describeEnvironment(args.world), describeComputer(args.world, args.task.taskId, args.computer, args.disk, args.limits, args.providers, args.moveTo, args.anyProvider),
+    worldPath: own ? own.workdir : worldWorkingDirectory(args.world),
+    worldRepos: [own ? describeAgentCheckout(args.world, own) : describeRepos(args.world), describePeers(args.peers), describeEnvironment(args.world, own),
+      describeComputer(args.world, args.task.taskId, args.computer, args.disk, args.limits, args.providers, args.moveTo, args.anyProvider),
       describeData(args.world)].filter(Boolean).join('\n'),
-    branch: args.world.branch,
+    branch: own ? agentCheckoutBranch(args.world, own) : args.world.branch,
     base: args.world.base,
     target,
     instructions,
@@ -274,8 +284,10 @@ You are a sub-task of task ${parentTaskId}, which answers your questions and rev
  * missing step belongs so later tasks get it. Agents used to read these as
  * already run, and not as the setting itself, so a step they had skipped came
  * back as a "missing" step to add to the very setting that listed it. */
-function describeEnvironment(world: WorldHandle): string {
+function describeEnvironment(world: WorldHandle, own?: AgentCheckout): string {
   if (!world.meta?.projectId) return '';
+  if (own) return 'The checkout\'s Git-ignored files (dependencies, build output) are already in your worktree as your own copy: '
+    + 'run the project\'s install commands there only if you change dependency files.';
   const installs = Array.isArray(world.meta.environmentInstall)
     ? world.meta.environmentInstall as Array<{ repository?: string; root: string; commands: string[] }> : [];
   if (!installs.length) return 'This project has no install commands in Project Settings → Environment, so nothing beyond its '
@@ -444,6 +456,36 @@ function describeData(world: WorldHandle): string {
 function gigabytes(bytes: number): string {
   return bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : bytes >= 1e6 ? `${Math.round(bytes / 1e6)} MB`
     : bytes >= 1e3 ? `${Math.round(bytes / 1e3)} KB` : `${bytes} B`;
+}
+
+/** The other agents' trees, live as this turn starts (the workflow tells it
+ * live when one starts or ends): readable, never to be written. */
+function describePeers(peers: AgentPeer[] | undefined): string {
+  if (!peers?.length) return '';
+  const listed = peers.map((peer) => `- ${peer.label}: ${peer.roots.length === 1 ? peer.roots[0]!.root
+    : peer.roots.map((root) => `${root.root} (${root.name})`).join(', ')}`).join('\n');
+  return `Other agents' trees (read-only to you; they are working there now):\n${listed}\n`
+    + 'Read their files there. `git -C <path> status` / `git -C <path> diff` show their uncommitted edits; '
+    + '`git -C <path> diff | git apply` builds on them (identical hunks merge cleanly later). Never write there.';
+}
+
+/** The branch a called-in agent works on: its worktree of the world's workdir repository's. */
+function agentCheckoutBranch(world: WorldHandle, own: AgentCheckout): string {
+  const workdir = own.workdir.replace(/\/+$/, '');
+  return (own.repos.find((repo) => workdir === repo.root || workdir.startsWith(`${repo.root}/`)) ?? own.repos[0])?.branch ?? world.branch;
+}
+
+/** A called-in agent's World: its own worktrees, how its work lands, and
+ * what it shares with the other agents working on this computer. */
+function describeAgentCheckout(world: WorldHandle, own: AgentCheckout): string {
+  const worktrees = own.repos.map((repo) => `- ${repo.root}/ — your worktree of ${repo.name} on branch ${repo.branch} `
+    + `(the task's checkout, ${repo.checkoutRoot}, is the main agent's: do not edit there)`).join('\n');
+  return `Other agents of this task work on this computer at the same time. Your Git files are your own:\n${worktrees}\n`
+    + `When your turn ends, everything there that is not ignored is committed and lands in the task's branch ${world.branch} by a clean merge; `
+    + 'delete scratch files or keep them in an ignored path. If your work conflicts with the task\'s branch, the conflict comes back to you '
+    + 'in your worktree to resolve and commit. Files outside your worktrees (project data, $HOME, /tmp) are shared with the other agents.'
+    + (own.port ? ` Your PORT is ${own.port}: serve on it; other ports may be another agent's.` : '')
+    + (own.notices?.length ? `\n${own.notices.join('\n')}` : '');
 }
 
 /**

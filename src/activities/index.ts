@@ -4,7 +4,6 @@ import { makeChildActivities } from './children.js';
 import { pingActivities } from './ping.js';
 import { makeCoreActivities, CoreActivityDeps } from './core.js';
 import { makeCoordinatorActivities } from './coordinator.js';
-import { makeAgentCheckoutActivities } from './agent-checkouts.js';
 
 /**
  * Dependencies activities close over. Activities are the only place side effects
@@ -21,7 +20,7 @@ export function buildActivities(deps: ActivityDeps = {}) {
   const activities: Record<string, (...args: any[]) => any> = { ...pingActivities };
   const core = deps.store && deps.worlds && deps.adapters && deps.profiles
     ? makeCoreActivities(deps as CoreActivityDeps) : undefined;
-  if (core) Object.assign(activities, core, makeAgentCheckoutActivities());
+  if (core) Object.assign(activities, core);
   if (deps.client && deps.taskQueue) {
     const coordinator = makeCoordinatorActivities({
       client: deps.client,
