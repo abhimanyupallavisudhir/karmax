@@ -73,7 +73,7 @@
   // is extra attributes for in-page links (the console's data-spa).
   // `ctx.layout`: list (Name · Modified · Size), grid (tiles), or photos (only
   // images and videos, newest first, by day). `ctx.sort` = {key: name |
-  // modified | size, dir: 1 | -1}: `pinned` entries come first, then folders; what has no date
+  // modified | size, dir: 1 | -1}: folders always come first; what has no date
   // or size goes last either way. `ctx.onSort(key)` makes the headers clickable.
   const SORTS = { name: 'Name', modified: 'Modified', size: 'Size' };
   /** The direction a column sorts in when first chosen: names A→Z, the newest and largest first. */
@@ -89,9 +89,6 @@
     const byName = (a, b) => (collator ? collator.compare(a.name, b.name) : 0) || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
     const value = (entry) => (key === 'modified' ? entry.modified : key === 'size' && !isFolder(entry) ? entry.size : undefined);
     return [...entries].sort((a, b) => {
-      // A pinned entry (the organization page's My files) leads whatever the sort.
-      const pinned = Number(!!b.pinned) - Number(!!a.pinned);
-      if (pinned) return pinned;
       const folders = Number(isFolder(b)) - Number(isFolder(a));
       if (folders) return folders;
       if (key === 'name') return dir * byName(a, b);
