@@ -331,6 +331,8 @@ eval(extractFn('taskRecord'));
 eval(`async ${extractFn('loadTaskRecord')}`);
 eval(extractFn('withEndedGrants'));
 eval(`async ${extractFn('forkTaskAgent')}`);
+global.AGENT_PROVIDERS = ['claude', 'codex', 'opencode'];
+global.availableForkAgent = (agent) => ({ spec: { provider: agent.provider, ...(agent.model ? { model: agent.model } : {}), ...(agent.effort ? { effort: agent.effort } : {}) }, note: '' });
 eval(extractFn('wireCheckinSidebar'));
 eval(extractFn('wireStopAgents'));
 global.conversationApprovalRequests = () => '<div>Pending approvals</div>';
@@ -380,6 +382,9 @@ const forkFormsChecked = Promise.all(forkClicks).then(() => {
     ok(opts.fork.task.id === 'source-task' && opts.fork.resumeFrom === params['agent:do'].resumeFrom
       && opts.fork.session === S.sessions[role],
       `${status} ${role} fork picks its archived source the way the form's picker does`);
+    // It opens on the agent it forks, not the default (#1339).
+    ok(params['agent:do'].provider === S.sessions[role]?.provider,
+      `${status} ${role} fork opens on its source's harness`);
   }
 });
 // A source that ran with grants is read with what it ended with, approvals made while it ran included (auto-rubric#3).

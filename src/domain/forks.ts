@@ -1,4 +1,4 @@
-import type { Message } from './types.js';
+import type { AgentSpec, Message } from './types.js';
 import { MAIN_AGENT } from './participants.js';
 /**
  * A task-agent fork is stored on the NEW task as `resumeFrom.taskId`. Agent
@@ -28,6 +28,21 @@ export function taskForkSourceIds(params: unknown): string[] {
 export function forkSourceRole(resumeFrom: { role?: string }, role: string): string {
   return resumeFrom.role ?? (role === 'agent' ? 'do' : role);
 }
+
+/** The harness, model and effort a fork of an agent starts on: the agent that
+ * last ran its session (`ran`, from the turn or session record), else the
+ * source's configured agent (`configured`). Only that agent can take the
+ * session as it is, so a fork that names no harness of its own runs on it,
+ * never on the project's default. A record from before sessions kept their
+ * model borrows it from the configured agent of the same harness. */
+export function forkedAgent(ran: Partial<AgentSpec> | undefined, configured: Partial<AgentSpec> | undefined): AgentChoice | undefined {
+  const pick = (spec: Partial<AgentSpec> & Pick<AgentSpec, 'provider'>): AgentChoice => ({ provider: spec.provider,
+    ...(spec.model ? { model: spec.model } : {}), ...(spec.effort ? { effort: spec.effort } : {}) });
+  if (!ran?.provider) return configured?.provider ? pick({ ...configured, provider: configured.provider }) : undefined;
+  if (ran.model || !configured || configured.provider !== ran.provider) return pick({ ...ran, provider: ran.provider });
+  return pick({ provider: ran.provider, model: configured.model, effort: ran.effort ?? configured.effort });
+}
+export type AgentChoice = Pick<AgentSpec, 'provider'> & Partial<Pick<AgentSpec, 'model' | 'effort'>>;
 
 /** Where a fork at a message ("Fork from here") leaves its source. */
 export interface ForkCut {
