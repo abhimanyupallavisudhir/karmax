@@ -1,12 +1,14 @@
 import { afterEach, expect, it } from 'vitest';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { projectFilesFixture } from './helpers/project-files-fixture.js';
 import { LocalObjectStore, type ByteRange } from '../src/store/objects.js';
 import { hostResticBinary } from '../src/world/restic.js';
 import { forgetReads, storedRef } from '../src/world/restic-engine.js';
+import { readBudget } from '../src/world/restic-native/index.js';
 
 // Files and offline files read data natively (wiki features/resource-storage §
 // Native reader): the same answers as through the restic binary
@@ -189,4 +191,53 @@ it('reads an on-demand version (in parts) the same natively, and goes back to re
   const counted = runs();
   expect(await (await f.get('site/data/corpus/ocr/page.json', f.viewer, true)).text()).toBe('{"page":1}\n');
   expect(runs()).toBeGreaterThan(counted);
+}, 300_000);
+
+it('serves other files at once while a client that stopped reading a range stays connected', async () => {
+  const MiB = 1024 * 1024;
+  const f = await projectFilesFixture(cleanups);
+  const source = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-native-paused-'));
+  cleanups.push(() => fs.rmSync(source, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(source, 'video.bin'), seeded('video', 40 * MiB));
+  fs.writeFileSync(path.join(source, 'small.txt'), seeded('small', 10_000));
+  fs.writeFileSync(path.join(source, 'six.bin'), seeded('six', 6 * MiB));
+  await f.resources.importDirectory(f.data.id, source);
+  const previous = { native: process.env.KARMAX_RESTIC_NATIVE, cap: process.env.KARMAX_RESTIC_NATIVE_READ_MB };
+  process.env.KARMAX_RESTIC_NATIVE = '1';
+  process.env.KARMAX_RESTIC_NATIVE_READ_MB = '20';
+  cleanups.push(() => {
+    for (const [name, value] of [['KARMAX_RESTIC_NATIVE', previous.native], ['KARMAX_RESTIC_NATIVE_READ_MB', previous.cap]] as const)
+      if (value === undefined) delete process.env[name]; else process.env[name] = value;
+  });
+  forgetReads();
+  const url = (file: string) => `${f.server.url}/api/projects/${f.project.id}/files/raw?path=${encodeURIComponent(`site/data/raw/${file}`)}`;
+  // Players that read the start of the file or of a range and then stop
+  // reading, still connected.
+  const paused = await Promise.all([0, 8, 16, 24].map((at) => new Promise<http.ClientRequest>((resolve, reject) => {
+    const request = http.get(url('video.bin'), { headers: { authorization: `Bearer ${f.viewer}`, ...(at ? { range: `bytes=${at * MiB}-` } : {}) } }, (response) => {
+      if (response.statusCode !== (at ? 206 : 200)) reject(new Error(`status ${response.statusCode}`));
+      response.once('data', () => { response.pause(); resolve(request); });
+    });
+    request.on('error', reject);
+  })));
+  cleanups.push(() => { for (const request of paused) request.destroy(); });
+  // Let the server fill its socket buffers and stop at the read budget.
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  const timed = async (file: string, headers: Record<string, string> = {}) => {
+    const began = Date.now();
+    const reply = await fetch(url(file), { headers: { authorization: `Bearer ${f.viewer}`, ...headers } });
+    const body = sha(Buffer.from(await reply.arrayBuffer()));
+    return { status: reply.status, body, ms: Date.now() - began };
+  };
+  const small = await timed('small.txt');
+  const tail = await timed('six.bin', { range: `bytes=${5 * MiB}-` });
+  expect(small).toMatchObject({ status: 200, body: sha(seeded('small', 10_000)) });
+  expect(tail).toMatchObject({ status: 206, body: sha(seeded('six', 6 * MiB).subarray(5 * MiB)) });
+  expect(small.ms).toBeLessThan(1_000);
+  expect(tail.ms).toBeLessThan(1_000);
+  expect(readBudget.held).toBeLessThanOrEqual(20 * MiB);
+  // The clients gone, everything they held is given back.
+  for (const request of paused) request.destroy();
+  for (let tries = 0; readBudget.held && tries < 50; tries++) await new Promise((resolve) => setTimeout(resolve, 100));
+  expect(readBudget.held).toBe(0);
 }, 300_000);

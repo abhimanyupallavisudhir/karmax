@@ -318,6 +318,62 @@ describe('reads in flight', () => {
     expect(readBudget.held).toBe(0);
   });
 
+  it('serves new reads at once while other streams are paused, holding at most the cap', async () => {
+    const MiB = 1024 * 1024;
+    const fixture = makeRepository({ version: 2, compression: 'off' });
+    fs.writeFileSync(path.join(fixture.source, 'video.bin'), seeded('video', 40 * MiB));
+    fs.writeFileSync(path.join(fixture.source, 'small.txt'), seeded('small', 10_000));
+    fs.writeFileSync(path.join(fixture.source, 'six.bin'), seeded('six', 6 * MiB));
+    const snapshot = fixture.snapshot();
+    const slow = slowly(fixture.backend, 20);
+    const repository = await NativeRepository.open(slow.backend, PASSWORD);
+    const tree = (await repository.snapshot(snapshot)).tree;
+    const contentOf = async (name: string) => (await repository.node(tree, [name]))!.content!;
+    const video = await contentOf('video.bin');
+    const previous = process.env.KARMAX_RESTIC_NATIVE_READ_MB;
+    process.env.KARMAX_RESTIC_NATIVE_READ_MB = '20';
+    readBudget.peak = 0;
+    const revokedBefore = readBudget.revoked;
+    try {
+      // Eight players read a little, then stop reading and stay connected: more
+      // than the cap holds, so the later ones only start by taking back what
+      // the paused ones hold.
+      const starts = [0, 20, 5, 33, 1, 12, 27, 38].map((at) => at * MiB);
+      const paused = await Promise.all(starts.map(async (start) => {
+        const read = repository.stream(video, { start });
+        const chunks: Buffer[] = [];
+        await new Promise<void>((resolve) => read.stream.once('data', (chunk: Buffer) => { chunks.push(chunk); read.stream.pause(); resolve(); }));
+        return { read, chunks, start };
+      }));
+      // What a paused stream keeps outside the budget: its buffer and one piece.
+      for (const { read } of paused) expect(read.stream.readableLength).toBeLessThanOrEqual(2 * MiB);
+      const timed = async (read: () => Promise<Buffer>) => { const began = Date.now(); const data = await read(); return { data, ms: Date.now() - began }; };
+      const small = await timed(async () => readAll(repository, await contentOf('small.txt')));
+      const tail = await timed(async () => readAll(repository, await contentOf('six.bin'), { start: 5 * MiB, end: 6 * MiB - 1 }));
+      expect(sha(small.data)).toBe(sha(seeded('small', 10_000)));
+      expect(sha(tail.data)).toBe(sha(seeded('six', 6 * MiB).subarray(5 * MiB)));
+      expect(small.ms).toBeLessThan(1_000);
+      expect(tail.ms).toBeLessThan(1_000);
+      expect(readBudget.revoked).toBeGreaterThan(revokedBefore);
+      // Resumed, each paused stream reads on with the right bytes (what was
+      // taken back is fetched again).
+      const whole = seeded('video', 40 * MiB);
+      for (const { read, chunks, start } of paused) {
+        read.stream.on('data', (chunk: Buffer) => chunks.push(chunk));
+        read.stream.resume();
+        await read.done;
+        expect(sha(Buffer.concat(chunks))).toBe(sha(whole.subarray(start)));
+      }
+    } finally {
+      if (previous === undefined) delete process.env.KARMAX_RESTIC_NATIVE_READ_MB; else process.env.KARMAX_RESTIC_NATIVE_READ_MB = previous;
+    }
+    // Bytes held, and bytes being read from the store, never exceed the cap.
+    expect(readBudget.peak).toBeLessThanOrEqual(20 * 1024 * 1024);
+    expect(slow.peak()).toBeLessThanOrEqual(20 * 1024 * 1024);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(readBudget.held).toBe(0);
+  }, 120_000);
+
   it('finds a blob saved after a refresh it joined had listed the index', async () => {
     const fixture = makeRepository({ version: 2 });
     fs.writeFileSync(path.join(fixture.source, 'a.txt'), 'first');
