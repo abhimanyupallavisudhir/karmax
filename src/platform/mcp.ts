@@ -643,16 +643,16 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
     'escalate_to_human',
     {
       description:
-        'Ask named people, teams, or authorized agents for what only a person can give: an approval, a secret, an action in the real world, a personal decision. ' +
+        'Ask named people, teams, or Authorizers for what only a person can give: an approval, a secret, an action in the real world, a personal decision. ' +
         'For anything an agent could answer, ask with pause (needs_input, no minutes) instead; it goes to your task\'s usual input route (a sub-task\'s parent, else its Responder). ' +
         'This pauses your task at its exact stage and ends your turn. A reply resumes you, and the answer or question you end that turn with reaches them too. ' +
-        'Audience selectors: authorized-agent:<task id>, user:<id>, @team:<slug>, @creator, @maintainers, @admins, @superadmins, @owners, @project, or @all. ' +
+        'Audience selectors: authorizer:<task id>, user:<id>, @team:<slug>, @creator, @maintainers, @admins, @superadmins, @owners, @project, or @all. ' +
         'Discover valid choices with platform_request GET /api/agent/escalation-targets. ' +
         'urgency orders the human\'s inbox and decides whether their device alerts them: use high only when the ' +
         'person is genuinely blocking progress, and critical only for something that goes wrong if it waits. ' + ASK_ONCE,
       inputSchema: {
         // Required, but checked by the platform, whose refusal lists who can be asked.
-        audience: z.array(z.string()).max(32).optional().describe('Required. Who to ask: person/team/authorized agent selectors; any of them may answer.'),
+        audience: z.array(z.string()).max(32).optional().describe('Required. Who to ask: person/team/Authorizer selectors; any of them may answer.'),
         message: z.string().trim().min(1).max(4_000),
         urgency: z.enum(URGENCY_LEVELS as [Urgency, ...Urgency[]]).optional(),
         replaces: z.string().trim().min(1).optional().describe('The id of an open question of yours this one replaces (as update_status lists it, e.g. "question:ask-7"); it is closed as Replaced.'),
@@ -668,7 +668,7 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
         'Notify a person only when you need them to do something; never for updates on your work. ' +
         'It leaves their list once they have read it: when you cannot go on without them, ask instead (pause with needs_input, or escalate_to_human). ' +
         'People (user:<id>, @team:<slug>, ' +
-        '@creator, @owners, @project, @maintainers, @admins, @all) and authorized agents (authorized-agent:<task id>) are notified now and keep ' +
+        '@creator, @owners, @project, @maintainers, @admins, @all) and Authorizers (authorizer:<task id>) are notified now and keep ' +
         'their own pace; agents of this task (agent:do for the main agent, agent:responder, agent:confirm, ' +
         'agent:agent-<n>) are called when your turn ends, in order. The message is said in the task conversation. ' +
         '`agents` calls new agents in, after `to`; each becomes the next agent:agent-<n> (the returned message\'s `to` names them).',
@@ -695,7 +695,7 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
         'Redirect a request you received but cannot answer yourself to people who can — the question you were asked ' +
         'as a Responder, or a request a sub-task routed to you (pass its task_id). A sub-task\'s credential, permission and app ' +
         'requests that came through you go to them with your note, the context they lack. The request waits for them instead; ' +
-        'your own work is not interrupted. Audience selectors as for notify (people, teams, authorized agents).',
+        'your own work is not interrupted. Audience selectors as for notify (people, teams, Authorizers).',
       inputSchema: {
         to: z.array(z.string()).min(1).max(32),
         note: z.string().trim().min(1).max(4_000),
@@ -707,15 +707,16 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
   server.registerTool(
     'my_authorization',
     {
-      description: 'What your authorization covers: level, projects/organization, the capabilities you hold and the exact ones you lack (ask for those with request_permission). Pass method and path to learn whether that platform_request would be allowed, and what to request if not, without making it. Pass capability (optionally with task_id for another task you can read, and project_id), authorized_agent_id, or request (credential:<id>, spend:<id>, permission:<id>, authorization:<id>) with verb to get why it is allowed or refused, step by step, with what is missing and who could grant it. Check here before asking a person to do something for you.',
+      description: 'What your authorization covers: level, projects/organization, the capabilities you hold and the exact ones you lack (ask for those with request_permission). Pass method and path to learn whether that platform_request would be allowed, and what to request if not, without making it. Pass capability (optionally with task_id for another task you can read, and project_id), authorizer_id, or request (credential:<id>, spend:<id>, permission:<id>, authorization:<id>) with verb to get why it is allowed or refused, step by step, with what is missing and who could grant it. Check here before asking a person to do something for you.',
       inputSchema: {
         method: z.enum(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']).optional(),
         path: z.string().startsWith('/api/').optional(),
         capability: z.string().optional(),
         task_id: z.string().optional(),
         project_id: z.string().optional(),
-        authorized_agent_id: z.string().optional(),
-        avatar_id: z.string().optional().describe('The old name of authorized_agent_id.'),
+        authorizer_id: z.string().optional(),
+        authorized_agent_id: z.string().optional().describe('An old name of authorizer_id.'),
+        avatar_id: z.string().optional().describe('An old name of authorizer_id.'),
         request: z.string().optional(),
         verb: z.enum(['approve', 'deny', 'dismiss']).optional(),
       },
@@ -731,7 +732,7 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
     {
       description:
         'Request exact capabilities and/or additional projectIds for this task. Project expansion retains existing projects and applies the task authorization in added projects. The request appears in the task Approval requests ' +
-        'and is routed to the selected tasks, people, teams, or authorized agents. ' + PERMISSION_ROUTING +
+        'and is routed to the selected tasks, people, teams, or Authorizers. ' + PERMISSION_ROUTING +
         'Routing decides who is told: anyone who holds the requested capabilities across the expanded scope may approve it, told or not; approval resumes the task ' +
         'with a newly scoped token. Do not request wildcards. Approval requests are high urgency by default; ' +
         'pass urgency to raise or lower how loudly the human is alerted. ' + REQUEST_FOR_TASK + ' ' + ASK_ONCE,
@@ -974,7 +975,7 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
     description: 'List the app accounts this task can use now (usable: true), and people’s own accounts it may ask for (usable: false); tokens stay server-side. Each account says whose it is (owner: a project, or a person — you: true when it is the person this task acts for). For an app not listed, call request_connection: the user may already have it connected and only needs to allow it.', inputSchema: {},
   }, async () => wrap(async () => (await ops.platformRequest('GET', '/api/connections'))));
   server.registerTool('request_connection', {
-    description: 'Request access to an app for this task. Prefer a native MCP server: pass mcp as its MCP Registry name (e.g. com.example/gmail, find one with GET /api/mcp/registry?search=) or its public HTTPS URL; Google’s own Workspace servers, not in the Registry, are https://gmailmcp.googleapis.com/mcp/v1 (likewise drivemcp, calendarmcp, docsmcp, sheetsmcp, slidesmcp, chatmcp, tasksmcp). Use toolkit (a Composio slug such as gmail or googlecalendar) only as the fallback when no suitable remote MCP server exists. The user allows an account they already connected or signs in; a Connect button appears in this task and it resumes automatically. Continue independent work; you may end your turn while it is pending, and the task resumes once it is connected. Reuse accounts from list_connections. When one falls short (the provider refuses for a missing permission or scope, or access was withdrawn), pass reconnect as its connection id instead, with why naming what is missing: its owner signs in again and the same account gets the new sign-in. A sign-in that did not finish keeps its card in the task for another try: do not request the app again because an attempt expired (a repeat only refreshes that card, answered refreshed: true). By app, tavya picks the account: this task\'s own, then its person\'s, then the project\'s, and only if none of those another member\'s that they show their organization; a person\'s own account is allowed by that person (or their authorized agent) alone. Pass connection as an account id from list_connections only when you mean that very account.',
+    description: 'Request access to an app for this task. Prefer a native MCP server: pass mcp as its MCP Registry name (e.g. com.example/gmail, find one with GET /api/mcp/registry?search=) or its public HTTPS URL; Google’s own Workspace servers, not in the Registry, are https://gmailmcp.googleapis.com/mcp/v1 (likewise drivemcp, calendarmcp, docsmcp, sheetsmcp, slidesmcp, chatmcp, tasksmcp). Use toolkit (a Composio slug such as gmail or googlecalendar) only as the fallback when no suitable remote MCP server exists. The user allows an account they already connected or signs in; a Connect button appears in this task and it resumes automatically. Continue independent work; you may end your turn while it is pending, and the task resumes once it is connected. Reuse accounts from list_connections. When one falls short (the provider refuses for a missing permission or scope, or access was withdrawn), pass reconnect as its connection id instead, with why naming what is missing: its owner signs in again and the same account gets the new sign-in. A sign-in that did not finish keeps its card in the task for another try: do not request the app again because an attempt expired (a repeat only refreshes that card, answered refreshed: true). By app, tavya picks the account: this task\'s own, then its person\'s, then the project\'s, and only if none of those another member\'s that they show their organization; a person\'s own account is allowed by that person (or their Authorizer) alone. Pass connection as an account id from list_connections only when you mean that very account.',
     inputSchema: { mcp: z.string().optional(), toolkit: z.string().optional(), reconnect: z.string().optional().describe('A connection id from list_connections to have signed in again.'), connection: z.string().optional().describe('An account id from list_connections (a person’s, usable: false) to ask for that very account.'), why: z.string() },
   }, async a => wrap(async () => (await ops.platformRequest('POST', '/api/connections/request', a))));
   server.registerTool('search_connection_tools', {

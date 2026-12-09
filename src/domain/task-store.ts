@@ -222,14 +222,14 @@ export const STORE_TASKS: readonly StoreTask[] = [
     },
   },
   {
-    // The project's authorized agent (src/domain/judge.ts): saved, never run, it decides
+    // The project's Authorizer (src/domain/judge.ts): saved, never run, it decides
     // for the project. In the organization's CEO project it is the
     // organization's: Super-administrator, organization scope (the API picks
     // the level from the project; installing with `scope: 'organization'` puts
     // it in the CEO project from any of the organization's projects).
     id: JUDGE_TEMPLATE_ID,
     name: JUDGE_TITLE,
-    summary: 'An authorized agent with the full authority of a project, or of the whole organization, approves agents’ requests for permissions, credentials and app accounts, so they need not wait for a person.',
+    summary: 'An Authorizer with the full authority of a project, or of the whole organization, approves agents’ requests for permissions, credentials and app accounts, so they need not wait for a person.',
     task: { title: JUDGE_TITLE, prompt: judgeAvatarPrompt('project'), authorization: { level: 'maintainer' }, credentialGrants: ['use-credential:*'],
       params: { avatar: JUDGE_AVATAR, judge: ALL_DUTIES } },
   },
@@ -240,13 +240,13 @@ export function storeTaskRepeatable(template: Pick<StoreTask, 'task'>): boolean 
   return template.task.params.repeatable === true;
 }
 
-/** Whether choosing it saves an authorized agent (never run) rather than a task that runs. */
+/** Whether choosing it saves an Authorizer (never run) rather than a task that runs. */
 export function storeTaskIsAvatar(template: Pick<StoreTask, 'task'>): boolean {
   return !!template.task.params.avatar;
 }
 
 /** Whether a task is one the project took from store task `template`: a
- *  repeatable one's armed series, an ordinary one's runs, an authorized agent (saved
+ *  repeatable one's armed series, an ordinary one's runs, an Authorizer (saved
  *  without running, so a draft). Another draft is not taken yet, and a series'
  *  runs belong to their series. */
 export function takenFromStore(task: { params?: Record<string, unknown> }, template: Pick<StoreTask, 'id' | 'task'>): boolean {

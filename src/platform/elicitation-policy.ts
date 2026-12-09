@@ -6,7 +6,7 @@
  *   on the card. The default — but for an autonomous project's own account
  *   (or one of a project of an autonomous organization), `avatar`: nobody is
  *   there to answer (wiki features/autonomy).
- * - `avatar`: the project's authorized agent decides, when it approves requests
+ * - `avatar`: the project's Authorizer decides, when it approves requests
  *   (src/platform/judge.ts); people may still answer first. Without one, it asks.
  * - `auto`: tavya accepts at once with the server's defaults (and a required
  *   choice's narrowest approval: `automaticAnswer`).
@@ -83,5 +83,5 @@ export async function setElicitationPolicy(store: Pick<Store, 'kvSet' | 'appendA
 
 /** In words, for a card, a tooltip or a refusal. */
 export const ELICITATION_POLICY_LABELS: Record<ElicitationPolicy, string> = {
-  ask: 'Ask me', avatar: 'Let the authorized agent decide', auto: 'Approve automatically',
+  ask: 'Ask me', avatar: 'Let the Authorizer decide', auto: 'Approve automatically',
 };

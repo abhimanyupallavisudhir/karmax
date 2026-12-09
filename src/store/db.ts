@@ -6578,11 +6578,11 @@ export class Store {
     return undefined;
   }
 
-  /** The person a task acts for, as whom it calls authorized agents (wiki features/avatars
-   * § Who calls an authorized agent): whose authority it uses — its delegation's person —
-   * or, when an authorized agent backs its authority instead, the person it was called for
+  /** The person a task acts for, as whom it calls Authorizers (wiki features/avatars
+   * § Who calls an Authorizer): whose authority it uses — its delegation's person —
+   * or, when an Authorizer backs its authority instead, the person it was called for
    * (`_authorization.calledFor`). A task with neither (one from before, a
-   * sub-task of an authorized agent's fork) acts for the person behind whoever made it: a
+   * sub-task of an Authorizer's fork) acts for the person behind whoever made it: a
    * person, or the task whose agent did. Undefined for a task tavya made for
    * nobody (GitHub recovery): it acts for no person. */
   async taskPersonUserId(taskId: string): Promise<string | undefined> {
@@ -8057,7 +8057,7 @@ export class Store {
       for (const value of [`session:${taskId}:`, `sessionmeta:${taskId}:`, `turnsession:${taskId}#`, `turnsession:${taskId}:`, `turnresult:${taskId}:`, `task-create:${taskId}:`,
         `turnend:${taskId}:`, `view-conversation:${taskId}:`, `view-publication-fence:${taskId}:`, `resource-checkpoint:${taskId}:`, `resource-stamp:${taskId}:`, `resource-changes:${taskId}:`,
         `secretref:${taskId}:`,
-        // An authorized agent called in to decide its requests (src/platform/avatar-decisions.ts).
+        // An Authorizer called in to decide its requests (src/platform/avatar-decisions.ts).
         `avatar-decision:${taskId}:`]) await this.kvDeletePrefix(value);
     }
   
@@ -11931,9 +11931,9 @@ export class Store {
       json_extract(t.params, '$._authorization.principal') AS authorizer,
       json_extract(t.params, '$."agent:do".resumeFrom.taskId') AS forks FROM tasks t
       JOIN projects p ON p.id=t.projectId WHERE p.organizationId=?`).all(organizationId) as any[];
-    // A fork acting for an authorized agent spends from the authorized agent's budget: the authorized agent
+    // A fork acting for an Authorizer spends from the Authorizer's budget: the Authorizer
     // is its budget parent, so every fork of it shares one pool. Only a fork:
-    // a task whose authority the authorized agent approved (also `principal:
+    // a task whose authority the Authorizer approved (also `principal:
     // avatar:<id>`) is an ordinary task, with its own cards and budget.
     const parents = new Map<string, string | undefined>(rows.map(row => {
       const creator = row.createdBy ? JSON.parse(row.createdBy) : undefined;

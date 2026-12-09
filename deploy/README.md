@@ -235,7 +235,7 @@ private laptop or workstation, not for this hosted stack.
 
 All of those operations have authenticated HTTP APIs. Provider discovery,
 connection, testing, rotation, and removal also have permission-checked platform
-MCP tools, so an authorized agent can connect E2B or Daytona without shell
+MCP tools, so an Authorizer can connect E2B or Daytona without shell
 access.
 
 ### Object storage on S3 or Cloudflare R2

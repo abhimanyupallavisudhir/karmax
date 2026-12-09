@@ -321,7 +321,7 @@ describe('platform MCP server (capability-checked tool calls)', () => {
     expect(names).not.toContain('read_world_file');
   });
 
-  it('lets an authorized agent connect and disconnect a provider without reading its secret', async () => {
+  it('lets an Authorizer connect and disconnect a provider without reading its secret', async () => {
     const organization = (await store.createOrganization({ name: 'Automation', ownerUserId: 'a' }));
     currentToken = (await tokens.mintPrincipal('user:a', ['organization:read', 'organization:edit'], undefined, 60_000, organization.id)).token;
     const connected: any = await client.callTool({ name: 'connect_world_provider', arguments: {

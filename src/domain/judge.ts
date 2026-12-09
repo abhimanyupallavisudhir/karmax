@@ -1,8 +1,8 @@
 import { ValidationError } from '../platform/errors.js';
 
 /**
- * The project's authorized agent — the judge (wiki features/avatars § The judge): an
- * authorized agent, saved and never run, that decides for the people of a project (or,
+ * The project's Authorizer — the judge (wiki features/avatars § The judge): an
+ * Authorizer, saved and never run, that decides for the people of a project (or,
  * in the organization's CEO project, of the organization). It comes from the
  * Task store (`JUDGE_TEMPLATE_ID`), and an autonomous project or organization
  * installs the same entry (wiki features/autonomy).
@@ -33,8 +33,8 @@ export const RETIRED_DUTIES = ['answers', 'reviews'] as const;
 export const ALL_DUTIES: JudgeDuties = { approves: true };
 export const NO_DUTIES: JudgeDuties = { approves: false };
 
-/** Its authorized agent setting: every task of the project may call it, only to decide
- * the requests routed to it (for an authorized agent, its Reviewer role covers that) —
+/** Its Authorizer setting: every task of the project may call it, only to decide
+ * the requests routed to it (for an Authorizer, its Reviewer role covers that) —
  * never as an agent someone directs, a Responder or a Reviewer: its duties
  * alone say what it is forked for (`avatarAllows`). */
 export const JUDGE_AVATAR_ROLES = ['confirm'] as const;
@@ -56,7 +56,7 @@ export function normalizeJudge(raw: unknown): JudgeDuties | undefined {
   if (typeof raw !== 'object' || Array.isArray(raw)) throw new ValidationError('judge must be { approves? }');
   const record = raw as Record<string, unknown>;
   const retired = Object.keys(record).filter((key) => (RETIRED_DUTIES as readonly string[]).includes(key));
-  if (retired.length) throw new ValidationError(`judge: ${retired.join(' and ')} ${retired.length > 1 ? 'are' : 'is'} no longer the authorized agent's: it only approves requests. The project's Responder and Reviewer are agents of their own (Task defaults)`);
+  if (retired.length) throw new ValidationError(`judge: ${retired.join(' and ')} ${retired.length > 1 ? 'are' : 'is'} no longer the Authorizer's: it only approves requests. The project's Responder and Reviewer are agents of their own (Task defaults)`);
   const unknown = Object.keys(record).filter((key) => !(JUDGE_DUTIES as readonly string[]).includes(key));
   if (unknown.length) throw new ValidationError(`judge: unknown ${unknown.join(', ')} (it takes ${JUDGE_DUTIES.join(', ')})`);
   if (record.approves !== undefined && typeof record.approves !== 'boolean') throw new ValidationError('judge.approves must be true or false');

@@ -5,11 +5,11 @@ import { AUTONOMY_KEY, type ProjectAutonomy } from '../domain/autonomous-project
 import { avatarSetting } from './avatars.js';
 
 /**
- * The project's authorized agent — the judge (src/domain/judge.ts, wiki features/avatars
+ * The project's Authorizer — the judge (src/domain/judge.ts, wiki features/avatars
  * § The judge): which task it is, and whether it decides yet.
  *
  * Kept at `judge:project:<id>`:
- * - `taskId`: the authorized agent.
+ * - `taskId`: the Authorizer.
  * - `active`: someone who may set the project's routes gave it all the
  *   authority it asks for (installing it, or approving its request): until
  *   then it decides nothing, whatever its duties say, so a person who cannot
@@ -18,7 +18,7 @@ import { avatarSetting } from './avatars.js';
  *   kept each Task default it wrote; the boot migration
  *   (src/platform/judge-migration.ts) reads it once and drops it.
  *
- * An autonomous project from before the store had no record: its authorized agent is the
+ * An autonomous project from before the store had no record: its Authorizer is the
  * judge, as it always behaved (`legacy`), until someone edits or deletes it.
  */
 export interface JudgeRecord {
@@ -34,7 +34,7 @@ export interface ProjectJudge {
   scope: JudgeScope;
   /** It decides: what its duties say happens. */
   active: boolean;
-  /** An autonomous project's authorized agent from before the store, never edited since. */
+  /** An autonomous project's Authorizer from before the store, never edited since. */
   legacy?: boolean;
 }
 
@@ -42,7 +42,7 @@ export function judgeScopeOf(task: Pick<TaskRecord, 'params'>): JudgeScope {
   return (task.params?._authorization as { scope?: string } | undefined)?.scope === 'organization' ? 'organization' : 'project';
 }
 
-/** Whether the authorized agent holds all it asked for, or its installer chose to give it less. */
+/** Whether the Authorizer holds all it asked for, or its installer chose to give it less. */
 export function judgeAuthorized(task: Pick<TaskRecord, 'params'>): boolean {
   const stored = task.params?._authorization as { profileAttenuated?: boolean; missingCredentialGrants?: string[]; attenuationAccepted?: boolean } | undefined;
   const limited = !!stored?.profileAttenuated || !!stored?.missingCredentialGrants?.length;
@@ -55,12 +55,12 @@ export async function readJudgeRecord(store: Store, projectId: string): Promise<
   try { return JSON.parse(raw) as JudgeRecord; } catch { return undefined; }
 }
 
-/** A task that can still be the judge: an authorized agent, not cancelled. */
+/** A task that can still be the judge: an Authorizer, not cancelled. */
 export function liveJudge(task: TaskRecord | undefined): task is TaskRecord {
   return !!task && !!avatarSetting(task.params) && task.lastView?.status !== 'cancelled';
 }
 
-/** An autonomous project's authorized agent made before the store, when its record names one. */
+/** An autonomous project's Authorizer made before the store, when its record names one. */
 export async function legacyAvatar(store: Store, projectId: string): Promise<TaskRecord | undefined> {
   const raw = await store.kvGet(AUTONOMY_KEY(projectId));
   if (!raw) return undefined;
@@ -119,7 +119,7 @@ export async function approvingJudges(store: Store, projectId: string): Promise<
   return [...(own?.active && own.duties.approves ? [own.task] : []), ...(organization ? [organization] : [])];
 }
 
-/** The nearest judge as a request route (`avatar:<id>`), among the authorized agents
+/** The nearest judge as a request route (`avatar:<id>`), among the Authorizers
  * that may decide this one. */
 export async function judgeRoute(store: Store, projectId: string, eligibleAvatarIds: string[]): Promise<string | undefined> {
   const judge = (await approvingJudges(store, projectId)).find((task) => eligibleAvatarIds.includes(task.id));
@@ -127,7 +127,7 @@ export async function judgeRoute(store: Store, projectId: string, eligibleAvatar
 }
 
 /** Make `judge:project:<id>` name `task` (a new judge, or an autonomous
- * project's authorized agent from before, adopted). */
+ * project's Authorizer from before, adopted). */
 export async function recordJudge(store: Store, projectId: string, task: TaskRecord, active: boolean): Promise<void> {
   if ((await readJudgeRecord(store, projectId))?.taskId === task.id) return;
   await store.kvSet(JUDGE_KEY(projectId), JSON.stringify({ taskId: task.id, active } satisfies JudgeRecord));

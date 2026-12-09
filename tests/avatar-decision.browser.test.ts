@@ -4,13 +4,13 @@ import { chromium } from 'playwright';
 import { expect, it } from 'vitest';
 
 /**
- * Task #1205: a request an authorized agent decides shows it at work, in the task's
- * conversation and its Status card (Needs you) — "✦ Authorized agent deciding…" linked to the task it
- * decides in, then "✦ Approved by the authorized agent · for this task" with its reason
+ * Task #1205: a request an Authorizer decides shows it at work, in the task's
+ * conversation and its Status card (Needs you) — "✦ Authorizer deciding…" linked to the task it
+ * decides in, then "✦ Approved by the Authorizer · for this task" with its reason
  * behind an ⓘ. The console's own markup and CSS, with the gateway's answers
  * stubbed. SHOTS=<dir> writes avatar-deciding.png and avatar-approved.png.
  */
-it('shows the authorized agent deciding, then what it decided, how far and why', async () => {
+it('shows the Authorizer deciding, then what it decided, how far and why', async () => {
   const browser = await chromium.launch({ headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 1060, height: 560 }, deviceScaleFactor: 2 });
@@ -50,10 +50,10 @@ it('shows the authorized agent deciding, then what it decided, how far and why',
           status: settled ? 'granted' : 'pending', avatarDecision: decision,
           // What the server says the owner may do (the permission engine's flags; none shows no button).
           ...(settled ? {} : { mayApprove: true, mayDeny: true }),
-          ...(settled ? { resolution: { action: 'task', by: 'avatar:task_judge' }, decidedBy: { by: 'avatar:task_judge', label: 'authorized agent Approve agent requests on your behalf (risky)', taskId: 'task_16', num: 16 } } : {}) };
+          ...(settled ? { resolution: { action: 'task', by: 'avatar:task_judge' }, decidedBy: { by: 'avatar:task_judge', label: 'Authorizer Approve agent requests on your behalf (risky)', taskId: 'task_16', num: 16 } } : {}) };
         S.approvalRequests = [request];
         const item = { id: 'credential:vreq', kind: 'credential', requestId: 'vreq', owner: 'you', section: 'you', title: request.ask, done: settled,
-          createdAt: 1, avatarDecision: decision, ...(settled ? { doneByLabel: 'Authorized agent', doneAt: Date.now() } : { mayDecide: true }) };
+          createdAt: 1, avatarDecision: decision, ...(settled ? { doneByLabel: 'Authorizer', doneAt: Date.now() } : { mayDecide: true }) };
         const agent = { id: 'a1', owner: 'agent', section: 'work', status: 'working', title: 'Upload build 2.4 to TestFlight', done: false, createdAt: 2 };
         S.view = { taskId: 'task_1190', stage: 'do', status: settled ? 'active' : 'waiting', actions: [], transcripts: [], todos: { items: [item, agent] } };
         document.getElementById('app').innerHTML = settled
@@ -67,13 +67,13 @@ it('shows the authorized agent deciding, then what it decided, how far and why',
     await render(deciding, false);
     const card = page.locator('#task-approval-requests [data-vreq="vreq"]');
     const chip = card.locator('.avatar-decision[data-state="deciding"] a.avatar-decision-link');
-    expect(await chip.textContent()).toBe('✦Authorized agent deciding…');
+    expect(await chip.textContent()).toBe('✦Authorizer deciding…');
     expect(await chip.getAttribute('href')).toBe('/acme/ceo/tasks/16');
     expect(await chip.getAttribute('title')).toBe('#16 is deciding. You can still answer.');
     // The person may still answer it themself.
     expect(await card.locator('[data-vreq-act="task"]').isVisible()).toBe(true);
     const todo = page.locator('#task-status .todo-item[data-todo-id="credential:vreq"] .avatar-decision.compact[data-state="deciding"]');
-    expect(await todo.textContent()).toBe('✦Authorized agent deciding…');
+    expect(await todo.textContent()).toBe('✦Authorizer deciding…');
     // Compact: one line beside the title, never a paragraph.
     expect((await todo.boundingBox())!.height).toBeLessThan(20);
     if (process.env.SHOTS) await page.screenshot({ path: path.join(process.env.SHOTS, 'avatar-deciding.png') });
@@ -82,7 +82,7 @@ it('shows the authorized agent deciding, then what it decided, how far and why',
     await render(approved, true);
     const decided = page.locator('.approval-history-row .avatar-decision[data-state="approved"]');
     // Its row says how far already ("Allowed for this task"): the chip does not repeat it.
-    expect(await decided.locator('a.avatar-decision-link').textContent()).toBe('✦Approved by the authorized agent');
+    expect(await decided.locator('a.avatar-decision-link').textContent()).toBe('✦Approved by the Authorizer');
     expect(await page.locator('.approval-history-row').textContent()).toContain('Allowed for this task');
     expect(await decided.locator('a.avatar-decision-link').getAttribute('href')).toBe('/acme/ceo/tasks/16');
     const why = decided.locator('.info-dot');
@@ -94,7 +94,7 @@ it('shows the authorized agent deciding, then what it decided, how far and why',
     await why.click();
     await expect.poll(() => shown).toEqual([approved.reason]);
     const done = page.locator('#task-status .todo-done-list .avatar-decision.compact[data-state="approved"]');
-    expect(await done.textContent()).toBe('✦Authorized agent approved');
+    expect(await done.textContent()).toBe('✦Authorizer approved');
     expect(await done.getAttribute('title')).toBe(`“${approved.reason}” Decided in #16.`);
     if (process.env.SHOTS) await page.screenshot({ path: path.join(process.env.SHOTS, 'avatar-approved.png') });
     expect(errors).toEqual([]);

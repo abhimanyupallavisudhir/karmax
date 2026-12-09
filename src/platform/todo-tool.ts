@@ -35,7 +35,7 @@ export async function updateTodos(request: PlatformRequester, taskId: string, ra
     ...(list.now?.text ? { now: list.now.text } : {}),
     items: (list.items ?? []).map(({ id, title, body, section, status, group, note, waitsOn, task, done, createdByLabel, doneByLabel, kind, waitingOn, dismissed, avatarDecision }) =>
       kind ? { id, kind, section: 'you', title, done, ...(dismissed ? { notNow: true } : {}), ...(waitingOn ? { waitingOn } : {}),
-        // An authorized agent called in to decide it (task #1205): which task, and why.
+        // An Authorizer called in to decide it (task #1205): which task, and why.
         ...(avatarDecision ? { avatar: avatarDecisionWords(avatarDecision as AvatarDecision) } : {}), readOnly: true }
         : { id, section, title, ...(body ? { body } : {}), ...(status ? { status } : section === 'you' ? { done } : {}),
           ...(group ? { group } : {}), ...(note ? { note } : {}), ...(waitsOn ? { waits_on: waitsOn } : {}), ...(task ? { task } : {}),
