@@ -299,10 +299,15 @@ describe('turnkey deployment secrets', () => {
   // An update runs the installed release's script, which cannot generate a
   // host secret a newer release adds; Compose would refuse to mount it. So
   // new credentials come from a job instead (postgres/karmax-role.sh).
-  it('generates every secret the compose profile mounts, and mounts no new one', () => {
+  // A secret drawn from a .turnkey.env variable (PostgreSQL's password) needs
+  // no file, so the installed release's script can start it.
+  it('generates every secret file the compose profile mounts, and mounts no new one', () => {
     const compose = fs.readFileSync(path.join(deployDir, 'compose.turnkey.yml'), 'utf8');
-    const mounted = Object.keys(parse(compose).secrets as Record<string, unknown>);
+    const declared = parse(compose).secrets as Record<string, { file?: string; environment?: string }>;
+    const mounted = Object.keys(declared).filter(name => declared[name]!.file !== undefined);
     expect(mounted.sort()).toEqual([...secrets, ...optional].sort());
+    expect(Object.fromEntries(Object.entries(declared).filter(([, source]) => source.file === undefined)))
+      .toEqual({ postgres_password: { environment: 'POSTGRES_PASSWORD' } });
     for (const name of [...secrets, ...optional]) {
       expect(fs.existsSync(path.join(secretsDir, name)), `${name} was not generated`).toBe(true);
     }
