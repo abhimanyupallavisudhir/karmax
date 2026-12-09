@@ -670,7 +670,7 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
         'People (user:<id>, @team:<slug>, ' +
         '@creator, @owners, @project, @maintainers, @admins, @all) and authorized agents (authorized-agent:<task id>) are notified now and keep ' +
         'their own pace; agents of this task (agent:do for the main agent, agent:responder, agent:confirm, ' +
-        'agent:agent-<n>) are called when your turn ends, in order. The message is said in the task conversation. ' +
+        'agent:agent-<n>) are called when your turn ends, in order (at once where agents work at the same time: a working agent hears it live). The message is said in the task conversation. ' +
         '`agents` calls new agents in, after `to`; each becomes the next agent:agent-<n> (the returned message\'s `to` names them).',
       inputSchema: {
         to: z.array(z.string()).max(32).optional(),
