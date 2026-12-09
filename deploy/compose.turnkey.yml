@@ -189,6 +189,9 @@ services:
       KARMAX_TRUSTED_PROXY_IP: gateway
       KARMAX_HOST: 0.0.0.0
       KARMAX_PORT: 4505
+      # Where deploy/karmax asks this app to drain (src/runtime/deploy-drain.ts):
+      # in the container's own filesystem, written by `docker exec -u 0` only.
+      KARMAX_DRAIN_CONTROL: /tmp/karmax-drain
       KARMAX_HOME: /var/lib/karmax
       # PostgreSQL-backed production cells isolate workflow work from HTTP.
       KARMAX_WORKER_MODE: ${KARMAX_WORKER_MODE:-process}
@@ -256,7 +259,10 @@ services:
     volumes:
       - karmax_data:/var/lib/karmax
       - karmax_database:/run/karmax-database:ro
-    ports: ["127.0.0.1:4505:4505"]
+    # One of two ports: during a deploy the old app drains beside the new one
+    # (wiki planned/deploy-drain), and Caddy health-checks both (Caddyfile).
+    ports: ["127.0.0.1:4505-4506:4505"]
+    # Also how long a stop gives a draining app to stop its turns and report them.
     stop_grace_period: 60s
 
   caddy:

@@ -112,6 +112,12 @@
    "last4": {"notnull":false,"default":false},
    "sharing": {"notnull":false,"default":false}
   },
+  "change_notices": {
+   "seq": {"notnull":true,"default":false},
+   "origin": {"notnull":true,"default":false},
+   "notice": {"notnull":true,"default":false},
+   "at": {"notnull":true,"default":false}
+  },
   "collaboration_requests": {
    "id": {"notnull":true,"default":false},
    "requesterTaskId": {"notnull":true,"default":false},
@@ -1138,7 +1144,8 @@
    "state": {"notnull":true,"default":false},
    "reservedCostMicros": {"notnull":true,"default":true},
    "createdAt": {"notnull":true,"default":false},
-   "releasedAt": {"notnull":false,"default":false}
+   "releasedAt": {"notnull":false,"default":false},
+   "restartCause": {"notnull":false,"default":false}
   },
   "usage_events": {
    "id": {"notnull":true,"default":false},

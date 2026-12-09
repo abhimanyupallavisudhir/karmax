@@ -104,7 +104,7 @@ describe('public edge (Caddy) rate limiting', () => {
     // share a few Cloudflare addresses: the app meters each verified grant.
     const site = read('Caddyfile').split('{$KARMAX_DOMAIN} {')[1]?.split('\n}')[0] ?? '';
     const repositories = site.split('handle /resource-repositories/* {')[1]?.split('\n\t}')[0] ?? '';
-    expect(repositories).toContain('reverse_proxy 127.0.0.1:4505');
+    expect(repositories).toContain('import karmax_app');
     expect(repositories).not.toContain('rate_limit');
     expect(repositories).not.toContain('import karmax_ratelimit');
     expect(read('Caddyfile')).not.toMatch(/key\s+\{http\.request\.header\./);
@@ -165,7 +165,7 @@ describe('public edge (Caddy) rate limiting', () => {
     // The preview block is lease-gated and serves someone's running app; a
     // shared control-plane budget there would throttle legitimate traffic.
     const previewBlock = read('Caddyfile').split('(karmax_preview) {')[1]?.split('\n}')[0] ?? '';
-    expect(previewBlock).toContain('reverse_proxy 127.0.0.1:4505');
+    expect(previewBlock).toContain('import karmax_app');
     expect(previewBlock).not.toContain('rate_limit');
   });
 });
@@ -225,11 +225,25 @@ describe('public edge (Caddy) canonical host', () => {
   });
 });
 
+// Two apps run during a deploy drain (wiki planned/deploy-drain): every route
+// reaches the app through one upstream block that tries both loopback ports,
+// sends requests to the one whose /api/health/serving answers, and retries a
+// refused connection on the other, so neither a boot nor the hand-off is a 502.
+it('reaches whichever app serves, through one health-checked upstream', () => {
+  const caddy = read('Caddyfile');
+  const app = caddy.slice(caddy.indexOf('(karmax_app) {'), caddy.indexOf('\n}\n', caddy.indexOf('(karmax_app) {')));
+  expect(app).toContain('reverse_proxy 127.0.0.1:4505 127.0.0.1:4506 {');
+  for (const line of ['lb_policy first', 'lb_try_duration', 'lb_try_interval', 'health_uri /api/health/serving', 'health_interval', 'fail_duration'])
+    expect(app).toContain(line);
+  expect(caddy.match(/reverse_proxy 127\.0\.0\.1:4505/g)).toHaveLength(1);
+  expect(caddy.match(/import karmax_app/g)!.length).toBeGreaterThanOrEqual(5);
+});
+
 describe('public edge (Caddy) image', () => {
   it('keeps signed legacy webhooks reachable without redirecting their POSTs', () => {
     const legacy = read('Caddyfile').split('{$KARMAX_LEGACY_DOMAIN:http://127.0.0.1:65535} {')[1]?.split('\n}')[0] ?? '';
     expect(legacy).toContain('import karmax_ratelimit');
-    expect(legacy).toContain('handle /api/github/webhook {\n\t\treverse_proxy 127.0.0.1:4505');
+    expect(legacy).toContain('handle /api/github/webhook {\n\t\timport karmax_app');
     expect(legacy).toContain('handle {\n\t\tredir https://{$KARMAX_DOMAIN}{uri} permanent');
   });
 
@@ -379,7 +393,8 @@ it('preserves public IPv6 peers and exposes the app only on host loopback (CI-8)
     const config = parse(read(name));
     expect(config.services.caddy.network_mode).toBe('host');
     expect(config.services.caddy.ports).toBeUndefined();
-    expect(config.services.app.ports).toEqual(['127.0.0.1:4505:4505']);
+    // One of two loopback ports: a draining app holds the other during a deploy (wiki planned/deploy-drain).
+    expect(config.services.app.ports).toEqual(['127.0.0.1:4505-4506:4505']);
     // The app trusts forwarded addresses only from its own bridge gateway, which
     // is where host-network Caddy's connections to the loopback port arrive
     // from. Nothing pins the Compose network, so updating an install never has
@@ -388,7 +403,8 @@ it('preserves public IPv6 peers and exposes the app only on host loopback (CI-8)
     expect(config.networks?.default?.ipam).toBeUndefined();
   }
   expect(read('Caddyfile')).not.toContain('app:4505');
-  expect(read('Caddyfile').match(/header_up X-Forwarded-For \{http.request.remote.host\}/g)).toHaveLength(4);
+  // Once, in the one upstream every route imports (karmax_app).
+  expect(read('Caddyfile').match(/header_up X-Forwarded-For \{http.request.remote.host\}/g)).toHaveLength(1);
 });
 
 it('keeps Caddy\'s admin API off now that Caddy shares the host network (CI-8)', () => {
@@ -467,7 +483,9 @@ describe('previews on their own domain, under one wildcard certificate', () => {
     expect(block('*.{$KARMAX_PREVIEW_DOMAIN}')).toContain('import preview_certificate_{$KARMAX_PREVIEW_TLS:on-demand}');
     expect(block('(preview_certificate_on-demand)')).toMatch(/tls \{\s+on_demand\s+\}/);
     // The Caddyfile's own ask stays: on demand, Caddy asks before issuing.
-    expect(caddyfile).toContain('ask http://127.0.0.1:4505/api/tls/preview-allow');
+    // Through the loopback-only internal site, to whichever app serves.
+    expect(caddyfile).toContain('ask http://127.0.0.1:4504/api/tls/preview-allow');
+    expect(caddyfile).toMatch(/http:\/\/127\.0\.0\.1:4504 \{\n\tbind 127\.0\.0\.1\n\timport karmax_app\n\}/);
   });
 
   it('proves the wildcard by DNS with a token read from a secret file, never the environment or the image', () => {
