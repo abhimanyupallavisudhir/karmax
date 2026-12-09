@@ -1,0 +1,43 @@
+name: CLI release check
+
+# Is the tavya CLI that users install current? Every hour, fails when master
+# has had changes to what the CLI ships that no npm version carries, or the
+# newest npm version has had no complete GitHub release (every platform's
+# executable), for more than 24 hours (scripts/cli-release-version.mjs --check).
+# A failure is a failed default-branch run, so tavya opens a recovery task for
+# it, one per incident: later failures tell that task instead
+# (src/integrations/github-app.ts RELEASE_WORKFLOWS, src/domain/task-store.ts
+# RECOVERY_TRIGGER). It watches cli-release.yml from outside, so it also sees
+# a release workflow that never runs. From 2026-11-07 to 2026-12-09 every
+# release was silently stuck at 1.4.9 (wiki incidents/lessons).
+on:
+  schedule:
+    - cron: '41 * * * *'
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cli-release-check
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: npm and GitHub release current
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # The commits since the newest npm version was built.
+          fetch-depth: 0
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: '22.16.0'
+      # esbuild, to list the files the bundle is made of.
+      - run: npm ci --prefix cli --ignore-scripts --no-audit --no-fund
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/cli-release-version.mjs --check
