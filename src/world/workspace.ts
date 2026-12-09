@@ -32,7 +32,9 @@ export interface WorkspaceManifest {
   repositories: Array<{ name: string; role: 'development' | 'project-wiki'; sshUrl: string; branch: string;
     base?: string; target?: string }>;
   resources: Array<{ id: string; name: string; driver: string; path: string; shape: 'file' | 'directory';
-    access: 'read' | 'write'; revisionId?: string; bytes?: number; files?: number; transferable: boolean }>;
+    access: 'read' | 'write'; revisionId?: string; bytes?: number; files?: number;
+    /** When that version was made (epoch ms). */
+    modifiedAt?: number; transferable: boolean }>;
   /** `variable` alone: exported to every command; `file`: the value is that
    * whole file; `variable` with `dotenv`: a line of that `.env` file. */
   secrets: Array<{ id: string; name: string; variable?: string; file?: string; dotenv?: string; configured: boolean }>;
@@ -101,7 +103,7 @@ export class WorkspaceService {
       resources.push({ id: attachment.id, name: attachment.name, driver: attachment.driver,
         path: place(attachment.target), shape: attachment.source.shape === 'file' ? 'file' : 'directory',
         access: attachment.access === 'write' ? 'write' : 'read',
-        ...(revision ? { revisionId: revision.id, bytes: revision.bytes, files: revision.files } : {}),
+        ...(revision ? { revisionId: revision.id, bytes: revision.bytes, files: revision.files, modifiedAt: revision.createdAt } : {}),
         transferable: !revision || revision.engine === RESTIC_ENGINE });
     }
     const install = Object.entries((await new ProjectEnvironment(this.store).spec(projectId))?.install ?? {})

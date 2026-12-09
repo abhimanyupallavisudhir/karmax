@@ -160,6 +160,20 @@ export function forgetMirroredTip(source: string, scope: string | undefined, bra
   recentTips.delete(`${persistentMirror(source, scope)}\n${branch}`);
 }
 
+/** Keep a persistent mirror from eviction while a read outlives the call
+ * that borrowed it (the Files page's dating walk, git-times.ts): a shared
+ * `.use` hold, taken at once or not at all. None for a scratch copy (not
+ * persistent) or a mirror being evicted. */
+export async function holdMirror(mirror: string): Promise<(() => void) | undefined> {
+  if (!isPersistentMirror(mirror)) return undefined;
+  return acquireFileLock(lockFile(mirror, 'use'), { shared: true, waitMs: 0 }).catch(() => undefined);
+}
+
+/** Whether `mirror` (as a read was given it) is the host's kept mirror, not a scratch copy gone after the read. */
+export function isPersistentMirror(mirror: string): boolean {
+  return usesPersistentMirrors() && path.dirname(mirror) === mirrorRoot();
+}
+
 function usesPersistentMirrors(): boolean { return maxBytes() > 0 && process.platform === 'linux'; }
 
 function persistentMirror(source: string, scope: string | undefined): string {
