@@ -1522,6 +1522,8 @@ async function softwareDevImpl(
   let pairCounts: Record<string, number> = { ...continued?.participants?.pairs };
   /** Main-line turns in their activity: the checkout is theirs. */
   let mainLineTurns = 0;
+  /** When each agent's work that could not land is tried again. */
+  const landRetryAt: Record<string, number> = {};
   /** The agent whose work is landing in the checkout now. */
   let landingNow: string | undefined;
   /** Bumped when a line starts or ends a turn, or work becomes ready to land. */
@@ -5106,7 +5108,8 @@ async function softwareDevImpl(
    * own line is not preparing or in a turn. */
   function landable(): string | undefined {
     if (!concurrentAgents || !world || cancelled || stage !== 'do' || mainLineTurns > 0 || landingNow) return undefined;
-    return Object.keys(landings).find((key) => landings[key]!.state === 'ready' && !lines.get(key)?.busy);
+    return Object.keys(landings).find((key) => landings[key]!.state === 'ready' && !lines.get(key)?.busy
+      && (landRetryAt[key] ?? 0) <= Date.now());
   }
 
   /** Land every agent's ready work in the task's checkout. The main line calls
@@ -5122,12 +5125,15 @@ async function softwareDevImpl(
         landed = await agentCheckouts.landAgentCheckout({ taskId, worldHandle: world as WorldHandle, agent: key, label });
       } catch (error) {
         if (cancelled || isCancellation(error)) throw error;
-        delete landings[key];
-        msgs.push({ id: `landing-${msgs.length}`, role: 'system', to: [], ts: Date.now(),
-          text: `${label}'s work could not land (${clip(innermostMessage(error), 300)}): it stays on ${branch ?? 'its branch'}.` });
+        // Not now (the checkout has a merge in progress, say): it stays ready,
+        // tried again a minute later at the main line's next wait or turn.
+        if (!landRetryAt[key]) msgs.push({ id: `${QUIET_NOTICE}landing-${msgs.length}`, role: 'system', to: [], ts: Date.now(),
+          text: `${label}'s work could not land yet (${clip(innermostMessage(error), 300)}): tavya tries again.` });
+        landRetryAt[key] = Date.now() + 60_000;
       } finally {
         landingNow = undefined;
       }
+      if (landed) delete landRetryAt[key];
       if (landed?.state === 'landed') {
         delete landings[key];
         changedFilesStale = true;
@@ -5217,7 +5223,11 @@ async function softwareDevImpl(
         ...(first ? { participant: first } : {}) };
       await publish();
       const version = linesVersion;
-      await condition(() => cancelled || linesVersion !== version || landable() !== undefined || mainUnread());
+      // Work that could not land yet is tried again within a minute.
+      const retry = Object.keys(landRetryAt).length > 0;
+      const wake = () => cancelled || linesVersion !== version || landable() !== undefined || mainUnread();
+      if (retry) await condition(wake, '1 minute');
+      else await condition(wake);
     }
     waitingFor = undefined;
     if (changedFilesStale) await refreshChangedFiles();
@@ -5479,7 +5489,8 @@ async function softwareDevImpl(
       status = 'waiting';
       waitingFor = agentsWaiting() ? agentsWaitView() : linesWaitView();
       await publish();
-      await waitServing(() => decided() || agentsQueued() || !busy() || participantWaitsVersion !== version || linesVersion !== lineVersion);
+      await waitServing(() => decided() || agentsQueued() || !busy() || participantWaitsVersion !== version || linesVersion !== lineVersion,
+        Object.keys(landRetryAt).length ? 60_000 : undefined);
     }
     waitingFor = undefined;
   }
