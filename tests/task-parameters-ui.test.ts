@@ -150,11 +150,12 @@ describe('several branches without repositories', () => {
       { name: 'prompt', label: 'Prompt', type: 'text', bind: 'prompt', scopes: ['task'] },
       { name: 'multiPr', label: 'Allow several branches per task', type: 'boolean', bind: 'project', scopes: ['task', 'project', 'global'] },
     ];
-    const withRepos = (repos?: string[]) => {
+    // The section as drawn once the run's values say which repositories it started with.
+    function withRepos(repos?: string[]) {
       state.paramEffective = { taskId: 'task-1', basis: 'start',
         fields: { multiPr: { value: true, source: 'default' }, repos: repos ? { value: repos, source: 'project' } : { source: 'default' } } };
       return paramsSection(view);
-    };
+    }
     expect(withRepos(['git@github.com:acme/app.git'])).toContain('data-row="multiPr"');
     expect(withRepos()).not.toContain('data-row="multiPr"');
     // Before the run's values load, it is shown.
