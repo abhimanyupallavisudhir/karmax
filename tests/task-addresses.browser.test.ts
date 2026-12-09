@@ -55,16 +55,46 @@ it('a task opens at its number from everywhere, and old links are rewritten in p
       await shows(`${base}/${main.num}`, 'Build the page');
     });
 
-    await step('the tabs: Parameters is spelled out, Chat never is', async () => {
+    await step('the tabs: Status and Parameters are spelled out, Chat never is; [ and ] cycle them, wrapping', async () => {
       expect(await page.locator('[data-tasktab="checkin"]').getAttribute('href')).toBe(`${base}/${main.num}`);
+      expect(await page.locator('.tp-views [data-tasktab]').evaluateAll((els) => els.map((el) => (el as any).dataset.tasktab))).toEqual(['checkin', 'status', 'parameters']);
+      expect(await page.locator('[data-tasktab="status"]').getAttribute('href')).toBe(`${base}/${main.num}/status`);
       await page.locator('[data-tasktab="parameters"]').click();
       await shows(`${base}/${main.num}/parameters`, 'Build the page');
       await page.locator('[data-tasktab="checkin"]').click();
       await shows(`${base}/${main.num}`, 'Build the page');
       await page.keyboard.press(']');
+      await shows(`${base}/${main.num}/status`, 'Build the page');
+      await page.locator('#status-tab').waitFor();
+      await page.keyboard.press(']');
+      await shows(`${base}/${main.num}/parameters`, 'Build the page');
+      await page.keyboard.press(']');
+      await shows(`${base}/${main.num}`, 'Build the page');
+      await page.keyboard.press('[');
       await shows(`${base}/${main.num}/parameters`, 'Build the page');
       await page.keyboard.press('[');
+      await shows(`${base}/${main.num}/status`, 'Build the page');
+      await page.keyboard.press('[');
       await shows(`${base}/${main.num}`, 'Build the page');
+    });
+
+    await step('the Status tab: kept by a reload, and by Back and Forward through the task', async () => {
+      await fresh(`${base}/${main.num}/status`);
+      await page.locator('#tp-body[data-tab="status"] #status-tab').waitFor();
+      await shows(`${base}/${main.num}/status`, 'Build the page');
+      await page.reload();
+      await page.locator('#tp-body[data-tab="status"] #status-tab').waitFor();
+      await shows(`${base}/${main.num}/status`, 'Build the page');
+      // Leave the task (←), then Back comes to it as it was, and Forward leaves again.
+      await page.locator('#tp-back').click();
+      await expect.poll(at).not.toContain(`/tasks/${main.num}`);
+      await page.goBack();
+      await page.locator('#tp-body[data-tab="status"] #status-tab').waitFor();
+      await shows(`${base}/${main.num}/status`, 'Build the page');
+      await page.goForward();
+      await expect.poll(at).not.toContain(`/tasks/${main.num}`);
+      await page.goBack();
+      await shows(`${base}/${main.num}/status`, 'Build the page');
     });
 
     await step('its sub-tasks and forks', async () => {
@@ -157,6 +187,7 @@ it('a task opens at its number from everywhere, and old links are rewritten in p
       ['an id under another project', `/acme/${other.name.toLowerCase()}/tasks/${child.id}/checkin`, `${base}/${child.num}`, 'Draw the logo'],
       ['an address from before organizations', `/projects/website/tasks/${main.id}/checkin`, `${base}/${main.num}`, 'Build the page'],
       ['an explicit Parameters', `${base}/${main.num}/parameters`, `${base}/${main.num}/parameters`, 'Build the page'],
+      ['an id on Status', `${base}/${main.id}/status`, `${base}/${main.num}/status`, 'Build the page'],
     ];
     for (const [what, path, address, title] of old) {
       await step(`${what}, followed in the page`, () => inPlace(path, address, title));

@@ -225,6 +225,7 @@ const ICON = {
   // The CEO project: a crown, the organization's own.
   ceo: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 8l4.5 4L12 5l4.5 7L21 8l-2 11H5z"/><path d="M5 19h14"/></svg>',
   chat: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>',
+  status: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m3 6 2 2 4-4M3 16l2 2 4-4M13 6h8M13 12h8M13 18h8"/></svg>',
   sliders: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/></svg>',
   clock: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>',
   // The task page's details rail: a panel with its right column.
@@ -975,8 +976,6 @@ async function applyRoute() {
   const routePath = location.pathname;
   const routeIsCurrent = () => S.routeEpoch === routeEpoch && location.pathname === routePath;
   const r = parseRoute(currentPath());
-  // The to-do overlay belongs to the page it was opened on.
-  if (S.todoOverlay && S.todoOverlay.path !== routePath) closeTodoOverlay();
   S.storeOpen = r.storeKey || null;
   const renamed = renamedOrganizationPath(r);
   if (renamed) return go(renamed, { replace: true });
@@ -8970,6 +8969,12 @@ const HOLD_REASONS = {
   merge: ['Needs merging', 'Waiting for you to merge'],
   ci: ['CI failed', 'CI failed and needs you'],
 };
+// A turn waiting for a model login only a person can add or sign in again
+// (src/domain/account-wait.ts): what it needs, and where to give it.
+function loginHold(w) {
+  if (w?.kind !== 'account' || accountWaitReason(w) !== 'login') return undefined;
+  return [waitingText(w), 'Add or sign in to a login in Settings → Agents'];
+}
 // What a task's pull request asks (SPEC §11.1): the task itself is not waiting on it.
 const PULL_REQUEST_REASONS = {
   'approval-requested': ['PR approval', 'waits for your approval'],
@@ -9001,7 +9006,7 @@ function attentionChip(t) {
   const { kind, pullRequest } = ask;
   const [label, title] = pullRequest
     ? [PULL_REQUEST_REASONS[kind][0], `The pull request for "${pullRequest}" ${PULL_REQUEST_REASONS[kind][1]}`]
-    : (kind === 'escalated' && HOLD_REASONS[t.lastView?.waitingFor?.reason]) || ATTENTION_REASONS[kind];
+    : (kind === 'escalated' && (HOLD_REASONS[t.lastView?.waitingFor?.reason] || loginHold(t.lastView?.waitingFor))) || ATTENTION_REASONS[kind];
   return statusHtml(label, 'human', { title, className: `attention ${kind}` });
 }
 // A row's project as a slug — `project` within an organization, `org/project`
@@ -12936,12 +12941,13 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
 // into #main as ONE page: the conversation (with the review, the pending
 // approvals and the composer at its end) beside a details rail (agents, the
 // terminal, sub-tasks, branches, priority/tags, notes). Parameters is the only
-// other view. Every fact appears once. The workflow still owns everything shown —
+// other view, and Status the whole Status card (wiki features/task-status). Every fact appears once. The workflow still owns everything shown —
 // actions, stages, params, widgets and transcripts all come off the declared view;
 // the host only lays them out. Declared actions (Confirm/Cancel/…) live in a
 // footer bar under the conversation that stays visible on every view.
 const TASK_TABS = [
   { key: 'checkin', label: 'Chat', icon: 'chat' },
+  { key: 'status', label: 'Status', icon: 'status', concept: 'todo' },
   { key: 'parameters', label: 'Parameters', icon: 'sliders', concept: 'parameters' },
   { key: 'timing', label: 'Timing', icon: 'clock' },
 ];
@@ -12952,7 +12958,12 @@ function taskTabOf(segment) {
   return TASK_TABS.some((t) => t.key === key) ? key : null;
 }
 
-function visibleTaskTabs() { return TASK_TABS.filter(t => t.key !== 'timing' || S.meta?.timingEnabled === true); }
+// Timing only where the installation records it; Status once a task has started
+// (a draft has no card yet: its rail offers none either).
+function visibleTaskTabs() {
+  const draft = !!S.view?.state?.draft; // as defaultTaskTab reads it (a top-level draft opens the task form instead)
+  return TASK_TABS.filter((t) => (t.key !== 'timing' || S.meta?.timingEnabled === true) && (t.key !== 'status' || !draft));
+}
 
 // The view a task page opens on when the URL doesn't pin one: a draft's
 // parameters (it has no conversation yet), else the conversation — what people
@@ -13813,6 +13824,7 @@ async function openTask(taskId, wantTab, explicitAttempt = false) {
   S.forkHistory = {};
   S.widgets = [];
   S.paramDefaults = {};
+  S.paramEffective = null;
   S.attemptGroup = null;
   S.approvalRequests = [];
   S.connections = [];
@@ -13882,6 +13894,7 @@ async function openTask(taskId, wantTab, explicitAttempt = false) {
     S.paramDefaults = d;
     if (S.taskTab === 'parameters') renderTaskPage();
   });
+
 }
 // A live update's refresh of the open task: at once, then at most once a
 // second with every reason since. What the person does refreshes it directly.
@@ -14009,7 +14022,7 @@ function closeTaskDom() {
   S.checkinSel = null;
   S.conversationFullscreen = false;
   S.liveOutput = {}; // drop any streamed live text so it can't reappear on the next task page
-  S.sessions = {}; S.widgets = []; S.paramDefaults = {}; // per-task derived state — don't carry into the next page
+  S.sessions = {}; S.widgets = []; S.paramDefaults = {}; S.paramEffective = null; // per-task derived state — don't carry into the next page
   if (term && term.ws) { try { term.ws.close(); } catch {} term = null; } // leaving the page kills the check-in shell
   if (reviewActionWs) { try { reviewActionWs.close(); } catch {} reviewActionWs = null; } // …and stops streaming a review action into the next page
 }
@@ -14497,7 +14510,7 @@ function renderTaskPage() {
   const v = S.view;
   const main = $('#main');
   if (!v || !main) return;
-  if (S.taskTab === 'timing' && !S.meta?.timingEnabled) S.taskTab = null;
+  if (S.taskTab && !visibleTaskTabs().some((t) => t.key === S.taskTab)) S.taskTab = null;
   if (!S.taskTab) S.taskTab = defaultTaskTab(v); // resolved once at open; never auto-switches under the user
   const tab = S.taskTab;
   syncTaskAddress();
@@ -14592,6 +14605,8 @@ function renderTaskPage() {
     wireConversationSearch();
     wireEarlierMessages(document.getElementById('ck-thread'));
     wireBookmarks(main, document.getElementById('ck-thread'));
+  } else if (tab === 'status') {
+    paintStatusTab();
   } else if (tab === 'parameters') {
     wireParams(v);
     paintParticipantStates(v);
@@ -14756,6 +14771,7 @@ function cycleTaskTab(delta) {
 
 function taskTabBody(v, tab) {
   if (tab === 'parameters') return parametersTab(v);
+  if (tab === 'status') return statusTabHtml(v);
   if (tab === 'timing') return timingTab(v);
   return checkinTab(v);
 }
@@ -14852,6 +14868,7 @@ function shouldFocusTaskBody(root, active, overlayOpen) {
   if (overlayOpen) return false;
   if (!active || active === document.body) return true; // fresh open: nothing focused
   if (!root.contains(active)) return false; // focus lives outside the page (e.g. an overlay)
+  if (active.closest?.('#status-tab')) return false; // a Status row or control keeps it (the tab is kept across repaints)
   if (active.matches?.('input, textarea, select') || active.isContentEditable || active.classList?.contains('term-screen')) return false;
   return true; // focus is the page body itself (or a non-field) — keep/take it
 }
@@ -16282,7 +16299,9 @@ function taskRail(v, rec = taskRecord(v.taskId)) {
     freeComputerButton(v),
   ].filter(Boolean).join('');
   const attempts = S.attemptGroup?.attempts?.length || 0;
-  const todos = statusSection(v);
+  // On the Status tab the card is the page itself: the rail does not repeat it.
+  const statusTab = S.taskTab === 'status';
+  const todos = statusTab ? '' : statusSection(v);
   return `<div class="rail-inner">
     ${todos}
     ${agentNotesSection(v, rec)}
@@ -16295,7 +16314,7 @@ function taskRail(v, rec = taskRecord(v.taskId)) {
     ${renderWidgetGroups(S.widgets)}
     ${notesSection(v)}
     <div class="rail-links">
-      ${rec?.params?.draft || todos ? '' : '<button type="button" class="btn tool rail-link" id="todo-plus" title="Add to the Status card: work for the agent, a note, or a step of your own">+ Status</button>'}
+      ${rec?.params?.draft || todos || statusTab ? '' : '<button type="button" class="btn tool rail-link" id="todo-plus" title="Add to the Status card: work for the agent, a note, or a step of your own">+ Status</button>'}
       ${!v.longRunning && (v.editableParams || []).includes('longRunning')
         ? '<button type="button" class="btn tool rail-link" id="long-running-on" title="Its agent works from Notes it keeps, starting fresh sessions as its work goes on for days">Long-running</button>' : ''}
       ${rec?.params?.draft ? '' : approvalHistoryLink(v)}
@@ -16898,9 +16917,11 @@ function followupPlaceholder(v, t, agentName) {
 function taskBar(v, tab) {
   const sel = tab === 'checkin' ? checkinSelection(v) : null;
   const t = sel && sel !== 'terminal' ? taskTranscripts(v).find((x) => x.role === sel) : null;
+  // Status counts what is new to the reader, as the card's heading does.
+  const unseen = (v.todos?.items || []).filter((item) => item.unseen).length;
   return `<div class="tp-bar">
     <nav class="tp-views segmented" aria-label="Task view">
-      ${visibleTaskTabs().map((x) => `<a class="tab${x.key === tab ? ' active' : ''}" data-tasktab="${x.key}" href="${esc(taskUrl(v.taskId, null, x.key))}" aria-label="${x.label}" title="${x.concept ? esc(conceptText(x.concept)) : x.label}"${x.key === tab ? ' aria-current="page"' : ''}>${ICON[x.icon]}<span class="tool-label">${x.label}</span></a>`).join('')}
+      ${visibleTaskTabs().map((x) => `<a class="tab${x.key === tab ? ' active' : ''}" data-tasktab="${x.key}" href="${esc(taskUrl(v.taskId, null, x.key))}" aria-label="${x.label}${x.key === 'status' && unseen ? `, ${unseen} new` : ''}" title="${x.concept ? esc(conceptText(x.concept)) : x.label}"${x.key === tab ? ' aria-current="page"' : ''}>${ICON[x.icon]}<span class="tool-label">${x.label}</span>${x.key === 'status' && unseen ? `<span class="status-new tab-count" aria-hidden="true">${unseen}</span>` : ''}</a>`).join('')}
     </nav>
     ${t ? `${conversationBar(v, t)}<span class="tool-sep tp-rail-sep" aria-hidden="true"></span>` : '<span class="tp-bar-fill"></span>'}
     <button type="button" class="btn tool icon tp-rail-toggle" id="tp-rail-toggle" data-shortcut="task.rail" aria-controls="tp-rail" aria-expanded="${taskRailOpen()}" aria-label="Details" title="Details (i)">${ICON.sidebar}</button>
@@ -19051,6 +19072,7 @@ function waitingLabel(w) {
 
 // Why a turn waits for a model login: the coordinator's reason, or, for a view
 // published before it gave one, what its detail says.
+// The same reading as src/domain/account-wait.ts (whose `login` puts the task in For me).
 function accountWaitReason(w) {
   if (w?.reason) return w.reason;
   const detail = typeof w?.detail === 'string' ? w.detail : '';
@@ -19859,8 +19881,8 @@ function wireNotes(v) {
 // now: an agent's many messages bury what matters, so the card holds it. At
 // the top of the rail: the Now line, then Needs you (steps outside tavya and
 // everything the task asks: forms, requests, Review), Answers, Info and the
-// Agent's work — headings only. Clicking one opens the whole card in an
-// overlay with it expanded. Seen is per person: Answers, Info and finished
+// Agent's work — headings only. Clicking one opens the task's Status tab
+// (the whole card) with it expanded. Seen is per person: Answers, Info and finished
 // work are marked seen (crossed out, folded under "N seen"); seen two weeks
 // ago, or put away, they go to the Archive. With nothing left open and a
 // Review waiting on the reader, the card's foot is the one Confirm.
@@ -19930,7 +19952,7 @@ function sortedTodos(items) {
       : (a.position ?? Number.MAX_SAFE_INTEGER) - (b.position ?? Number.MAX_SAFE_INTEGER) || (a.createdAt || 0) - (b.createdAt || 0) || index.get(a) - index.get(b)));
 }
 
-// What the card and the overlay show: the items, minus a Review the card's
+// What the card and the Status tab show: the items, minus a Review the card's
 // "All done → Confirm" already offers (one Confirm, never two).
 function todoView(v) {
   const all = sortedTodos(v.todos?.items || []);
@@ -19981,7 +20003,7 @@ function statusNowHtml(v, where) {
   const now = statusNow(v);
   if (!now.text) return '';
   const tip = now.own ? `The agent${now.at ? `, ${fmtWhen(now.at)}` : ''}` : 'From the task’s state';
-  return `<div class="status-now" data-tone="${now.tone}"${where === 'card' ? '' : ' id="status-ov-now"'} title="${esc(tip)}">
+  return `<div class="status-now" data-tone="${now.tone}"${where === 'card' ? '' : ' id="status-tab-now"'} title="${esc(tip)}">
     <span class="status-pulse" aria-hidden="true"></span><span class="status-now-text">${esc(now.text)}</span></div>`;
 }
 
@@ -20013,7 +20035,7 @@ function todoMarkHtml(item, where) {
   }
   if (section !== 'you') return `<span class="status-dot${item.unseen ? ' new' : ''}" title="${item.unseen ? (item.updated ? 'Updated since you saw it' : 'New') : 'Seen'}" aria-hidden="true"></span>`;
   const tip = item.done ? 'Not done' : todoAgentAsks(item) ? 'I did it' : 'Done';
-  return `<input type="checkbox" data-todo-tick="${esc(item.id)}" ${item.done ? 'checked' : ''} ${item.status === 'dropped' ? 'disabled' : ''} title="${tip}" aria-label="${esc(`${tip}: ${item.title}`)}"${where === 'overlay' ? ' tabindex="-1"' : ''}>`;
+  return `<input type="checkbox" data-todo-tick="${esc(item.id)}" ${item.done ? 'checked' : ''} ${item.status === 'dropped' ? 'disabled' : ''} title="${tip}" aria-label="${esc(`${tip}: ${item.title}`)}"${where === 'tab' ? ' tabindex="-1"' : ''}>`;
 }
 
 // What sits after an item's title: Updated, a closed ask's reason, a blocked
@@ -20078,7 +20100,7 @@ function statusSection(v) {
   const key = JSON.stringify([items.map((item) => [item.id, item.title, item.done, item.status, item.note, item.dismissed?.at, item.replaced?.at, item.withdrawn?.at,
     item.mayDecide, item.waitingOn, item.avatarDecision, item.unseen, item.updated, item.seenAt, item.archived]), targets, now, [...(S.statusFolds?.[v.taskId] || [])], S.todoPrsOpen === v.taskId, statusReplyKey(v)]);
   return `<section class="rail-sec todo-card status-card" id="task-status" data-live-key="${esc(key)}">
-    <div class="rail-h"><span class="status-h">Status${conceptTip('todo')}${unseen ? `<span class="status-new" title="New since you last looked" aria-label="${unseen} new">${unseen}</span>` : ''}</span><span class="todo-h-tools"><button type="button" class="todo-plus" id="todo-expand" title="Open Status" aria-label="Open the Status card">${ICON.expand}</button><button type="button" class="todo-plus" id="todo-plus" title="Add to Status" aria-label="Add to the Status card">+</button></span></div>
+    <div class="rail-h"><span class="status-h">Status${conceptTip('todo')}${unseen ? `<span class="status-new" title="New since you last looked" aria-label="${unseen} new">${unseen}</span>` : ''}</span><span class="todo-h-tools"><button type="button" class="todo-plus" id="todo-expand" title="Open the Status tab" aria-label="Open the Status tab">${ICON.expand}</button><button type="button" class="todo-plus" id="todo-plus" title="Add to Status" aria-label="Add to the Status card">+</button></span></div>
     ${statusNowHtml(v, 'card')}
     ${sections}${archive}
     ${allDone ? todoAllDoneHtml(v, targets) : ''}
@@ -20086,17 +20108,17 @@ function statusSection(v) {
 }
 
 // On a phone the card is a bar at the foot of the conversation: the Now line
-// and what is new; a tap opens the whole card full-screen.
+// and what is new; a tap opens the Status tab.
 function statusPeekHtml(v) {
   const { items, allDone } = todoView(v);
   if (!items.length && !allDone) return '';
   const needs = items.filter((item) => itemSection(item) === 'you' && !todoClosed(item) && item.mayDecide !== false).length;
   const unseen = items.filter((item) => item.unseen).length;
   const now = statusNow(v);
-  return `<button type="button" class="status-peek" id="status-peek" data-tone="${now.tone}" aria-label="Open the Status card">
+  return `<button type="button" class="status-peek" id="status-peek" data-tone="${now.tone}" aria-label="Open the Status tab">
     <span class="status-pulse" aria-hidden="true"></span><span class="status-peek-now">${esc(now.text || 'Status')}</span>
     ${needs ? `<span class="status-peek-count you">${needs} need${needs === 1 ? 's' : ''} you</span>` : ''}${unseen ? `<span class="status-peek-count">${unseen} new</span>` : ''}${allDone ? '<span class="status-peek-count you">Review</span>' : ''}
-    <span class="status-peek-up" aria-hidden="true">▴</span></button>`;
+    <span class="status-peek-up" aria-hidden="true">›</span></button>`;
 }
 
 // The link back from a message to the Status items it wrote.
@@ -20108,7 +20130,7 @@ function statusBackLink(v, messageId) {
 
 // ── Replying to a Status item ──
 // Any item's Reply opens a small box right under it, on the card and in the
-// overlay alike, so the person answers without leaving the card. Send posts
+// Status tab alike, so the person answers without leaving the card. Send posts
 // an ordinary message to the task — the same postReply as the message box and
 // a form's answer, so it is delivered, queued or continues a confirmed task as
 // they do — headed by a compact quote of the item, a `>` block as a form's
@@ -20184,20 +20206,21 @@ function statusReplyState(v) {
   if (!followUp || (followUp.roles?.length && !followUp.roles.includes('do'))) return 'hidden';
   return followUp.enabled ? 'enabled' : 'disabled';
 }
-// On the card, a faint icon at the row's end; in the overlay, a full button in
-// the open item's foot, beside Mark as seen (the overlay's rows have no icon).
+// On the card, a faint icon at the row's end; in the Status tab, a full button
+// in the open item's foot, beside Mark as seen (the tab's rows have no icon).
 function statusReplyButton(item, reply, where) {
   if (reply === 'hidden' || String(item.id).startsWith('pending-')) return '';
   const open = S.statusReply?.itemId === item.id && S.statusReply.where === where;
-  const overlay = where === 'overlay';
-  return `<button type="button" class="${overlay ? 'btn sm status-reply-btn' : 'status-reply'}${open ? ' on' : ''}" data-status-reply="${esc(item.id)}" title="${overlay ? 'Reply (R)' : 'Reply'}" aria-label="${esc(`Reply: ${item.title}`)}" aria-expanded="${open}"${reply === 'disabled' ? ' disabled' : ''}>${overlay ? 'Reply' : ICON.reply}</button>`;
+  const full = where === 'tab';
+  return `<button type="button" class="${full ? 'btn sm status-reply-btn' : 'status-reply'}${open ? ' on' : ''}" data-status-reply="${esc(item.id)}" title="${full ? 'Reply (R)' : 'Reply'}" aria-label="${esc(`Reply: ${item.title}`)}" aria-expanded="${open}"${reply === 'disabled' ? ' disabled' : ''}>${full ? 'Reply' : ICON.reply}</button>`;
 }
+const statusReplyScope = (where) => document.getElementById(where === 'tab' ? 'status-tab' : 'task-status');
 // Where the keyboard goes when a box closes or sends: the item's Reply, else
-// (the overlay's item folded, opened with R) its row.
+// (the tab's item folded, opened with R) its row.
 function focusStatusReplyOrigin(where, itemId) {
-  const scope = where === 'overlay' ? document.getElementById('status-overlay') : document.getElementById('task-status');
+  const scope = statusReplyScope(where);
   (scope?.querySelector(`[data-status-reply="${CSS.escape(itemId)}"]:not([disabled])`)
-    || (where === 'overlay' ? scope?.querySelector(`.todo-ov-item[data-todo-id="${CSS.escape(itemId)}"]`) : null))?.focus({ preventScroll: true });
+    || (where === 'tab' ? scope?.querySelector(`.todo-ov-item[data-todo-id="${CSS.escape(itemId)}"]`) : null))?.focus({ preventScroll: true });
 }
 const statusReplyDraftKey = (taskId, itemId) => `${taskId}/status:${itemId}`;
 // The item's reply box when it is open here, else its "Sent" moment.
@@ -20216,18 +20239,16 @@ function statusReplyHtml(v, item, where) {
   return `<div class="status-reply-sent" role="status"><span>${sent.queued ? 'Queued' : 'Sent'}</span>${sent.messageId
     ? `<button type="button" class="status-reply-show" data-status-reply-show="${esc(sent.messageId)}" title="Show it in the conversation">Show</button>` : ''}</div>`;
 }
-// What the card and overlay keys hold of replying, so either repaints when it changes.
+// What the card's and the tab's keys hold of replying, so either repaints when it changes.
 function statusReplyKey(v) {
   return [statusReplyState(v), S.statusReply?.taskId === v.taskId ? `${S.statusReply.where}:${S.statusReply.itemId}` : '',
     S.statusReplySent?.taskId === v.taskId ? `${S.statusReplySent.itemId}:${S.statusReplySent.at}` : ''];
 }
 function repaintStatusReply() {
   renderTaskPage();
-  if (S.todoOverlay) paintTodoOverlay();
 }
 function statusReplyField(where, itemId) {
-  const scope = where === 'overlay' ? document.getElementById('status-overlay') : document.getElementById('task-status');
-  return scope?.querySelector(`.status-reply-box[data-reply-to="${CSS.escape(itemId)}"] textarea`);
+  return statusReplyScope(where)?.querySelector(`.status-reply-box[data-reply-to="${CSS.escape(itemId)}"] textarea`);
 }
 // Its height follows its text: one line empty, growing as the person types.
 function sizeStatusReply(field) {
@@ -20292,7 +20313,7 @@ async function sendStatusReply(v, item, box) {
     }
   }
 }
-// One handler for the card and the overlay: Reply, the box's Send and ✕, Show.
+// One handler for the card and the Status tab: Reply, the box's Send and ✕, Show.
 // True when it handled the click.
 async function statusReplyClick(v, target, where) {
   const item = (id) => (v?.todos?.items || []).find((candidate) => candidate.id === id);
@@ -20301,14 +20322,12 @@ async function statusReplyClick(v, target, where) {
     else openStatusReply(v, item(target.dataset.statusReply), where);
   } else if (target.dataset.statusReplySend) await sendStatusReply(v, item(target.dataset.statusReplySend), target.closest('.status-reply-box'));
   else if (target.dataset.statusReplyClose) closeStatusReply();
-  else if (target.dataset.statusReplyShow) {
-    if (S.todoOverlay) closeTodoOverlay();
-    await revealMessage('do', target.dataset.statusReplyShow);
-  } else return false;
+  else if (target.dataset.statusReplyShow) await revealMessage('do', target.dataset.statusReplyShow);
+  else return false;
   return true;
 }
 // Typing in a box: its draft, its height; ⌘/Ctrl+Enter sends, Esc closes.
-function wireStatusReplyField(scope, where) {
+function wireStatusReplyField(scope) {
   if (!scope || scope.statusReplyWired) return;
   scope.statusReplyWired = true;
   scope.addEventListener('input', (event) => {
@@ -20322,7 +20341,6 @@ function wireStatusReplyField(scope, where) {
     if (!box) return;
     if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); closeStatusReply(); }
     else if (isSendKey(event)) { event.preventDefault(); event.stopPropagation(); box.querySelector('.status-reply-send')?.click(); }
-    else if (where === 'overlay') event.stopPropagation();
   });
 }
 // A repaint that redrew the item keeps the open box itself: its text, caret
@@ -20460,7 +20478,7 @@ function todoPatchLocal(v, id, change) {
   const item = items?.find((candidate) => candidate.id === id);
   if (item) Object.assign(item, change);
   scheduleTaskPageRender();
-  paintTodoOverlay();
+  paintStatusTab();
 }
 
 // Ignore or Not now, by the route the server named for it (its request's own
@@ -20506,7 +20524,7 @@ async function reorderTodos(v, order) {
   const items = v.todos?.items || [];
   order.forEach((id, index) => { const item = items.find((candidate) => candidate.id === id); if (item) item.position = index + 1; });
   scheduleTaskPageRender();
-  paintTodoOverlay();
+  paintStatusTab();
   try {
     await api(`/api/tasks/${encodeURIComponent(v.taskId)}/status`, { method: 'PUT', body: JSON.stringify({ order }) });
   } catch (e) { toast(e.message, true); }
@@ -20532,7 +20550,7 @@ async function markStatusSeen(v, ids, seen = true) {
   }
   if (v.todos && seen) v.todos.unseen = Math.max(0, (v.todos.unseen || 0) - ids.length);
   scheduleTaskPageRender();
-  paintTodoOverlay();
+  paintStatusTab();
   try {
     await api(`/api/tasks/${encodeURIComponent(v.taskId)}/status/seen`, { method: 'POST', body: JSON.stringify({ ids, seen }) });
   } catch (e) { toast(e.message, true); }
@@ -20551,24 +20569,23 @@ function wireTodos() {
   const card = document.getElementById('task-status');
   const plus = document.getElementById('todo-plus');
   const peek = document.getElementById('status-peek');
-  paintTodoOverlay();
   const view = () => S.view;
   if (!document.statusLinksWired) {
     document.statusLinksWired = true;
     document.addEventListener('click', (event) => {
       const link = event.target.closest?.('.msg-status-link[data-status-item], .status-quote[data-status-item]');
-      if (link && S.view) openTodoOverlay(S.view, link.dataset.statusItem);
+      if (link && S.view) openStatusTab(S.view, link.dataset.statusItem);
     });
   }
   if (peek && !peek.statusWired) {
     peek.statusWired = true;
-    peek.addEventListener('click', () => openTodoOverlay(view()));
+    peek.addEventListener('click', () => openStatusTab(view()));
   }
   if (plus && !plus.statusWired) {
     plus.statusWired = true;
-    plus.addEventListener('click', () => openTodoOverlay(view(), null, { add: true }));
+    plus.addEventListener('click', () => openStatusTab(view(), null, { add: true }));
   }
-  wireStatusReplyField(card, 'card');
+  wireStatusReplyField(card);
   if (!card || card.todoWired) return;
   card.todoWired = true;
   card.addEventListener('change', (event) => {
@@ -20594,9 +20611,9 @@ function wireTodos() {
     } else if (await statusReplyClick(view(), target, 'card')) {
       // Reply, its box's Send and ✕, and Show (statusReplyClick).
     } else if (target.dataset.todoOpen) {
-      openTodoOverlay(view(), target.dataset.todoOpen);
+      openStatusTab(view(), target.dataset.todoOpen);
     } else if (target.id === 'todo-expand') {
-      openTodoOverlay(view());
+      openStatusTab(view());
     } else if (target.id === 'todo-confirm') {
       await confirmFromTodos(view(), target, todoConfirmTargets(view()).filter((t) => t.mine));
     } else if (target.dataset.todoConfirmOne) {
@@ -20608,21 +20625,29 @@ function wireTodos() {
 // Kept for the page's render loop: the card no longer has a field of its own.
 function restoreTodoFocus() {}
 
-// ── Status overlay ──
-// The whole card as a dialog (full-screen on a phone and in the phone apps),
-// worked like a small to-do app: each item's markdown, forms answered in
-// place, ticking, a work item's status, marking seen, putting away, adding,
-// editing title and body (Write/Preview), deleting one's own, dragging to
-// reorder; at its foot what else waits on the person: the Review, its pull
-// requests' Confirm, changed files, resources. ↑/↓ move, Enter opens, Space
-// ticks (or marks seen), Alt+↑/↓ moves an item, Esc closes. `S.todoOverlay`:
-// { taskId, expanded (Set of ids), focus (id), folds (Set), edit, add }.
+// ── Status tab ──
+// The whole card as a view of the task beside Chat and Parameters (/status in
+// its address; [ and ] cycle to it), worked like a small to-do app: each
+// item's markdown, forms answered in place, ticking, a work item's status,
+// marking seen, putting away, adding, editing title and body (Write/Preview),
+// deleting one's own, dragging to reorder; at its foot what else waits on the
+// person: the Review, its pull requests' Confirm, changed files, resources.
+// On a focused row ↑/↓ move, Enter opens, Space ticks (or marks seen), R
+// replies, Alt+↑/↓ moves an item; every other key is the page's. While it is
+// open the rail does not repeat the card. `S.statusTab`, per task:
+// { taskId, expanded (Set of ids), focus (id), folds (Set), edit, add, statusDraft }.
 
-function openTodoOverlay(v, itemId, options) {
+function statusTabState(v) {
+  if (S.statusTab?.taskId !== v.taskId) S.statusTab = { taskId: v.taskId, expanded: new Set(), folds: new Set() };
+  return S.statusTab;
+}
+
+// The way to the tab from the card, the phone's bar, a message's "In Status"
+// and a reply's quote: on an item (expanded, focused, in view) or the Add row.
+function openStatusTab(v, itemId, options) {
+  if (!v) return;
   const opts = options || {};
-  const state = S.todoOverlay?.taskId === v.taskId ? S.todoOverlay
-    : { taskId: v.taskId, expanded: new Set(), folds: new Set(), returnFocus: document.activeElement };
-  if (!S.todoOverlay) state.returnFocus = document.activeElement;
+  const state = statusTabState(v);
   if (itemId) {
     state.expanded.add(itemId);
     state.focus = itemId;
@@ -20632,21 +20657,20 @@ function openTodoOverlay(v, itemId, options) {
   }
   if (opts.add) { state.add = state.add || { section: 'work', title: '', body: '' }; state.focusField = 'add'; }
   state.scrollTo = itemId || (opts.add ? 'add' : null);
-  state.path = location.pathname;
-  S.todoOverlay = state;
-  paintTodoOverlay();
+  if (S.taskTab === 'status') paintStatusTab();
+  else setTaskTab('status');
 }
 
-function closeTodoOverlay() {
-  const state = S.todoOverlay;
-  S.todoOverlay = null;
-  if (S.statusReply?.where === 'overlay') S.statusReply = null;
-  const host = document.getElementById('status-overlay');
-  host?.statusCleanup?.();
-  host?.remove();
-  const back = state?.returnFocus;
-  if (back?.isConnected) back.focus?.();
-  else document.querySelector(`#task-status [data-todo-open="${CSS.escape(state?.focus || '')}"]`)?.focus?.();
+
+// The tab's frame; paintStatusTab fills it. Its live key never changes, so a
+// repaint of the page keeps it, and with it every row, open editor and caret.
+function statusTabHtml(v) {
+  return `<section class="status-tab" id="status-tab" data-task-id="${esc(v.taskId)}" data-live-key="${esc(v.taskId)}" aria-label="Status">
+    <div class="status-tab-head"><div class="status-tab-now" id="status-tab-now-slot"></div>
+      <button type="button" class="btn sm ghost status-tab-add" id="todo-ov-add" title="Add work for the agent, a note, or a step of your own" aria-label="Add to Status">${ICON.plus}<span>Add</span></button></div>
+    <ul class="todo-ov-list" id="todo-ov-list" role="tree" aria-label="Status"></ul>
+    <div class="status-foot" id="status-foot" hidden></div>
+  </section>`;
 }
 
 // A markdown body, through the console's renderer and its sanitising.
@@ -20689,8 +20713,8 @@ function statusPickerHtml(item, state) {
   </div>`;
 }
 
-// One item of the overlay; its key changes only with what it shows.
-function todoOverlayItemHtml(v, item, state) {
+// One item of the Status tab; its key changes only with what it shows.
+function statusTabItemHtml(v, item, state) {
   const expanded = state.expanded.has(item.id);
   const editing = state.edit?.id === item.id;
   const derived = todoIsDerived(item);
@@ -20724,7 +20748,7 @@ function todoOverlayItemHtml(v, item, state) {
       : `<button type="button" class="btn sm ghost" data-status-unseen="${esc(item.id)}" title="Show it as new again">Mark as new</button>`) : '';
     const picker = section === 'work' && !derived ? statusPickerHtml(item, state) : '';
     // Reply and Mark as seen wrap as one: never apart on a narrow screen.
-    const replyAndSeen = [statusReplyButton(item, reply, 'overlay'), seen].filter(Boolean);
+    const replyAndSeen = [statusReplyButton(item, reply, 'tab'), seen].filter(Boolean);
     const replyAndSeenHtml = replyAndSeen.length > 1 ? `<span class="status-foot-pair">${replyAndSeen.join('')}</span>` : replyAndSeen.join('');
     const note = item.note && ['blocked', 'dropped'].includes(item.status) ? `<div class="status-detail-note" data-status="${esc(item.status)}">${esc(item.note)}</div>` : '';
     const meta = [by && `<span class="todo-meta">${esc(by)}</span>`, statusFromHtml(item)].filter(Boolean).join('');
@@ -20738,24 +20762,24 @@ function todoOverlayItemHtml(v, item, state) {
   const key = JSON.stringify([item.id, item.title, item.body, item.done, item.status, item.note, item.waitsOn, item.task, item.taskLink?.path, item.dismissed?.at, item.replaced?.at, item.withdrawn?.at,
     item.mayDecide, item.waitingOn, item.form, item.mine, item.doneByLabel, item.avatarDecision, item.unseen, item.updated, item.seenAt, item.putAway, item.from?.messageId,
     expanded, editing && `editing:${!!state.edit.preview}`, item.position, state.statusDraft?.id === item.id && JSON.stringify(state.statusDraft), reply,
-    S.statusReply?.itemId === item.id && S.statusReply.where === 'overlay', S.statusReplySent?.itemId === item.id && S.statusReplySent.at]);
+    S.statusReply?.itemId === item.id && S.statusReply.where === 'tab', S.statusReplySent?.itemId === item.id && S.statusReplySent.at]);
   return `<li class="todo-ov-item${struck ? ' done' : ''}${muted ? ' muted' : ''}${expanded ? ' open' : ''}${item.unseen ? ' unseen' : ''}" data-todo-id="${esc(item.id)}" data-section="${section}"
       data-key="${esc(key)}" tabindex="-1" role="treeitem" aria-expanded="${expanded}"${draggable ? ' data-draggable' : ''}>
     <div class="todo-ov-row">
       ${draggable ? '<span class="todo-grip" title="Drag to reorder (Alt+↑/↓)" aria-hidden="true">⋮⋮</span>' : '<span class="todo-grip-gap"></span>'}
-      ${todoMarkHtml(item, 'overlay')}
+      ${todoMarkHtml(item, 'tab')}
       <button type="button" class="todo-ov-title" data-todo-toggle="${esc(item.id)}" tabindex="-1"${muted && item.waitingOn ? ` title="${esc(`Waiting on ${item.waitingOn}`)}"` : ''}>${esc(item.title)}</button>
-      ${statusTagsHtml(item, 'overlay')}${dismiss}
+      ${statusTagsHtml(item, 'tab')}${dismiss}
       <span class="todo-chevron" aria-hidden="true">${expanded ? '▾' : '▸'}</span>
     </div>
-    ${detail}${statusReplyHtml(v, item, 'overlay')}
+    ${detail}${statusReplyHtml(v, item, 'tab')}
   </li>`;
 }
 
-// The overlay's rows: section headings, items, folds, the add row — one flat
+// The tab's rows: section headings, items, folds, the add row — one flat
 // list, so a repaint keeps every row whose key is unchanged (an open editor,
 // a half-filled form, the caret) and replaces only what changed.
-function todoOverlayRows(v, state) {
+function statusTabRows(v, state) {
   const { items } = todoView(v);
   const rows = [];
   for (const [key, label] of STATUS_SECTIONS) {
@@ -20774,28 +20798,28 @@ function todoOverlayRows(v, state) {
         group = item.group;
         rows.push(`<li class="todo-ov-sub" data-key="${esc(`sub:${group}`)}" role="presentation">${esc(group)}</li>`);
       }
-      rows.push(todoOverlayItemHtml(v, item, state));
+      rows.push(statusTabItemHtml(v, item, state));
     }
     if (seen.length) {
       const fold = `seen:${key}`;
       const open = state.folds.has(fold);
       rows.push(`<li class="todo-ov-fold" data-key="${esc(`fold:${fold}:${seen.length}:${open}`)}" role="presentation"><button type="button" class="todo-done-toggle" data-status-fold="${fold}" aria-expanded="${open}">${seen.length} ${key === 'you' ? 'done' : 'seen'}</button></li>`);
-      if (open) rows.push(...seen.map((item) => todoOverlayItemHtml(v, item, state)));
+      if (open) rows.push(...seen.map((item) => statusTabItemHtml(v, item, state)));
     }
   }
   const archived = items.filter((item) => item.archived);
   if (archived.length) {
     const open = state.folds.has('archive');
     rows.push(`<li class="todo-ov-fold" data-key="${esc(`fold:archive:${archived.length}:${open}`)}" role="presentation"><button type="button" class="todo-done-toggle status-archive" data-status-fold="archive" aria-expanded="${open}" title="Seen over two weeks ago, or put away">Archive ${archived.length}</button></li>`);
-    if (open) rows.push(...archived.map((item) => todoOverlayItemHtml(v, item, state)));
+    if (open) rows.push(...archived.map((item) => statusTabItemHtml(v, item, state)));
   }
   if (!rows.length && !state.add) rows.push('<li class="todo-ov-empty setting-muted" data-key="empty" role="presentation">Nothing here yet</li>');
   if (state.add) rows.push(`<li class="todo-ov-add" data-key="${esc(`add:${state.add.section}:${!!state.add.preview}`)}" role="presentation">${todoEditorHtml('add', state.add)}</li>`);
   return rows.join('');
 }
 
-// The overlay's foot: what else waits on the person, otherwise on the
-// conversation page — the Review's caption and actions, its pull requests
+// The tab's foot: what else waits on the person, otherwise at the end of the
+// conversation — the Review's caption and actions, its pull requests
 // with All done → Confirm, the changed files, and the resources to include.
 function statusFootHtml(v) {
   const { targets, allDone } = todoView(v);
@@ -20814,48 +20838,28 @@ function statusFootHtml(v) {
   const widgets = renderWidgetGroups(S.widgets);
   const resources = atReview ? '<div class="status-resources" data-status-resources></div>' : '';
   if (!review && !allDone && !prs && !widgets && !resources) return '';
-  return `<div class="status-foot-head">Review</div>${allDone ? todoAllDoneHtml(v, targets) : ''}${prs}${review}${widgets}${resources}`;
+  // The task's own Confirm is docked right below the tab (the page's actions):
+  // "All done" offers its own only for what that one does not confirm, other
+  // branches' pull requests — one Confirm, never two.
+  const footerConfirms = targets.every((target) => target.kind === 'own') && (v.actions || []).some((action) => action.name === 'confirm' && action.enabled);
+  const done = !allDone ? '' : footerConfirms
+    ? '<div class="todo-alldone" id="todo-alldone"><span class="todo-alldone-text" title="Confirm below">All done</span></div>' : todoAllDoneHtml(v, targets);
+  return `<div class="status-foot-head">Review</div>${done}${prs}${review}${widgets}${resources}`;
 }
 
-// Draw (or redraw) the overlay from S.view, keeping rows that did not change.
-function paintTodoOverlay() {
-  const state = S.todoOverlay;
+// Draw (or redraw) the Status tab from S.view, keeping rows that did not change.
+function paintStatusTab() {
   const v = S.view;
-  const existing = document.getElementById('status-overlay');
-  if (!state || !v || v.taskId !== state.taskId) { if (existing) { S.todoOverlay = null; existing.statusCleanup?.(); existing.remove(); } return; }
-  const sheet = nativeApp() || !!window.matchMedia?.('(max-width: 640px)').matches;
-  let host = existing;
-  if (!host) {
-    host = document.createElement('div');
-    host.id = 'status-overlay';
-    host.className = 'todo-scrim';
-    host.innerHTML = `<div class="todo-dialog status-dialog" role="dialog" aria-modal="true" aria-labelledby="todo-ov-title">
-      <div class="todo-ov-head"><span id="todo-ov-title">Status</span><span class="status-new" id="status-ov-new" hidden></span><span class="q-spacer"></span>
-        <button type="button" class="icon-btn" id="todo-ov-add" title="Add to Status" aria-label="Add to the Status card">${ICON.plus}</button>
-        <button type="button" class="icon-btn" id="todo-ov-close" title="Close (Esc)" aria-label="Close">✕</button></div>
-      <div class="status-ov-now" id="status-ov-now-slot"></div>
-      <div class="todo-ov-scroll" id="todo-ov-scroll">
-        <ul class="todo-ov-list" id="todo-ov-list" role="tree" aria-labelledby="todo-ov-title"></ul>
-        <div class="status-foot" id="status-foot"></div>
-      </div>
-    </div>`;
-    (document.getElementById('modal-root') || document.body).appendChild(host);
-    wireTodoOverlay(host);
-  }
-  host.classList.toggle('sheet', sheet);
-  const unseen = (v.todos?.items || []).filter((item) => item.unseen).length;
-  const badge = host.querySelector('#status-ov-new');
-  badge.hidden = !unseen;
-  badge.textContent = unseen ? String(unseen) : '';
-  badge.title = 'New since you last looked';
-  const nowSlot = host.querySelector('#status-ov-now-slot');
-  const nowHtml = statusNowHtml(v, 'overlay');
+  const host = document.getElementById('status-tab');
+  if (!v || !host || S.taskTab !== 'status' || host.dataset.taskId !== v.taskId) return;
+  const state = statusTabState(v);
+  if (!host.statusWired) { host.statusWired = true; wireStatusTab(host); }
+  const nowSlot = host.querySelector('#status-tab-now-slot');
+  const nowHtml = statusNowHtml(v, 'tab');
   if (nowSlot.dataset.html !== nowHtml) { nowSlot.innerHTML = nowHtml; nowSlot.dataset.html = nowHtml; }
   const list = host.querySelector('#todo-ov-list');
-  const scroller = host.querySelector('#todo-ov-scroll');
-  const scroll = scroller.scrollTop;
   const template = document.createElement('template');
-  template.innerHTML = todoOverlayRows(v, state);
+  template.innerHTML = statusTabRows(v, state);
   const carryReply = takeStatusReplyBox(list);
   const old = new Map([...list.children].map((row) => [row.dataset.key, row]));
   const next = [...template.content.children].map((row) => old.get(row.dataset.key) || row);
@@ -20876,21 +20880,17 @@ function paintTodoOverlay() {
     const resources = foot.querySelector('[data-status-resources]');
     if (resources) wireResourceReview(v, false, resources);
   }
-  scroller.scrollTop = scroll;
   // One row is reached by Tab (roving): the focused one, else the first.
   const rowEls = [...list.querySelectorAll('.todo-ov-item')];
   const current = rowEls.find((row) => row.dataset.todoId === state.focus) || rowEls[0];
   rowEls.forEach((row) => { row.tabIndex = row === current ? 0 : -1; });
-  if (active && active.isConnected && host.contains(active) && document.activeElement !== active) active.focus();
+  if (active && active.isConnected && host.contains(active) && document.activeElement !== active) active.focus({ preventScroll: true });
   wireMessageForms(list, v);
   typesetMath(list);
   if (state.scrollTo) {
     const row = state.scrollTo === 'add' ? list.querySelector('.todo-ov-add') : list.querySelector(`.todo-ov-item[data-todo-id="${CSS.escape(state.scrollTo)}"]`);
     state.scrollTo = null;
     if (row) { row.scrollIntoView({ block: 'nearest' }); if (row.matches('.todo-ov-item')) row.focus({ preventScroll: true }); }
-  } else if (!host.contains(document.activeElement)) {
-    const row = state.focus && list.querySelector(`.todo-ov-item[data-todo-id="${CSS.escape(state.focus)}"]`);
-    (row || host.querySelector('#todo-ov-close')).focus({ preventScroll: true });
   }
   if (state.focusField) {
     const field = list.querySelector(`[data-todo-editor="${state.focusField}"] [data-todo-field="${state.focusFieldName || 'title'}"]`);
@@ -20899,26 +20899,17 @@ function paintTodoOverlay() {
   }
 }
 
-// Which item a row of the overlay is.
-function todoOverlayItem(id) { return (S.view?.todos?.items || []).find((item) => item.id === id); }
+// Which item a row of the tab is.
+function statusTabItem(id) { return (S.view?.todos?.items || []).find((item) => item.id === id); }
 
-function wireTodoOverlay(host) {
+function wireStatusTab(host) {
   const list = host.querySelector('#todo-ov-list');
-  // Before the dialog's own keys: Esc in a reply box closes the box, not the dialog.
-  wireStatusReplyField(list, 'overlay');
-  // Esc closes it wherever focus fell (a row redrawn under it leaves it on the page).
-  const outsideEscape = (event) => {
-    if (event.key !== 'Escape' || host.contains(event.target) || !S.todoOverlay) return;
-    event.preventDefault();
-    event.stopPropagation();
-    closeTodoOverlay();
-  };
-  document.addEventListener('keydown', outsideEscape, true);
-  host.statusCleanup = () => document.removeEventListener('keydown', outsideEscape, true);
-  const state = () => S.todoOverlay;
+  // Before the tab's own keys: Esc in a reply box closes the box, and stops there.
+  wireStatusReplyField(list);
+  const state = () => statusTabState(S.view);
   const v = () => S.view;
   const rows = () => [...list.querySelectorAll('.todo-ov-item')];
-  const repaint = () => paintTodoOverlay();
+  const repaint = () => paintStatusTab();
   const focusRow = (row) => { if (!row) return; state().focus = row.dataset.todoId; row.focus(); row.scrollIntoView({ block: 'nearest' }); };
   const toggle = (id) => {
     const expanded = state().expanded;
@@ -20927,14 +20918,14 @@ function wireTodoOverlay(host) {
     repaint();
   };
   const tick = (id) => {
-    const item = todoOverlayItem(id);
+    const item = statusTabItem(id);
     if (!item || todoIsDerived(item) || itemSection(item) !== 'you' || item.status === 'dropped') return;
     const done = !item.done;
     todoPatchLocal(v(), id, { done });
     todoRequest(v(), 'PATCH', id, { done });
   };
   const setStatus = async (id, status, note) => {
-    const item = todoOverlayItem(id);
+    const item = statusTabItem(id);
     if (!item) return;
     state().statusDraft = null;
     todoPatchLocal(v(), id, { status, done: status === 'done', ...(note !== undefined ? { note } : {}) });
@@ -20943,8 +20934,8 @@ function wireTodoOverlay(host) {
   const listOrder = () => sortedTodos((v().todos?.items || []).filter((item) => !todoIsDerived(item))).map((item) => item.id);
   // Move one item next to another of its section (by drag or Alt+↑/↓).
   const moveItem = (id, beforeId, after) => {
-    const moving = todoOverlayItem(id);
-    const target = todoOverlayItem(beforeId);
+    const moving = statusTabItem(id);
+    const target = statusTabItem(beforeId);
     if (!moving || !target || moving === target || todoIsDerived(target) || itemSection(target) !== itemSection(moving)) return;
     const order = listOrder().filter((candidate) => candidate !== id);
     order.splice(order.indexOf(beforeId) + (after ? 1 : 0), 0, id);
@@ -20968,7 +20959,7 @@ function wireTodoOverlay(host) {
       await todoRequest(v(), 'POST', null, { title, section, ...(body.trim() ? { body } : {}) });
     } else {
       st.edit = null;
-      const item = todoOverlayItem(draft.id);
+      const item = statusTabItem(draft.id);
       const change = { ...(item?.title !== title ? { title } : {}), ...((item?.body || '') !== body.trim() ? { body: body.trim() || null } : {}) };
       todoPatchLocal(v(), draft.id, { title, body: body.trim() || undefined });
       if (Object.keys(change).length) await todoRequest(v(), 'PATCH', draft.id, change);
@@ -20978,14 +20969,10 @@ function wireTodoOverlay(host) {
     if (which === 'add') state().add = null; else state().edit = null;
     repaint();
     const row = state().focus && list.querySelector(`.todo-ov-item[data-todo-id="${CSS.escape(state().focus)}"]`);
-    (row || host.querySelector('#todo-ov-close')).focus();
+    (row || host.querySelector('#todo-ov-add')).focus();
   };
 
   host.addEventListener('click', async (event) => {
-    if (event.target === host) { closeTodoOverlay(); return; }
-    // A link to another page of the console (in a body) leaves the overlay behind.
-    const link = event.target.closest('a[data-spa]:not([data-todo-go]), a[data-app-link]');
-    if (link && link.target !== '_blank' && !isNewTabClick(event)) { setTimeout(closeTodoOverlay); return; }
     const button = event.target.closest('button, a[data-todo-go]');
     if (!button) {
       const row = event.target.closest('.todo-ov-item');
@@ -20995,28 +20982,24 @@ function wireTodoOverlay(host) {
     // The foot's own controls (Confirm, review actions, resources) are wired where they are drawn.
     if (button.closest('#status-foot') && !button.closest('.todo-alldone, .todo-prs')) return;
     const st = state();
-    if (await statusReplyClick(v(), button, 'overlay')) return;
-    if (button.id === 'todo-ov-close') closeTodoOverlay();
-    else if (button.id === 'todo-ov-add') { st.add = st.add || { section: 'work', title: '', body: '' }; st.focusField = 'add'; st.scrollTo = 'add'; repaint(); }
+    if (await statusReplyClick(v(), button, 'tab')) return;
+    if (button.id === 'todo-ov-add') { st.add = st.add || { section: 'work', title: '', body: '' }; st.focusField = 'add'; st.scrollTo = 'add'; repaint(); }
     else if (button.dataset.statusFold) { const fold = button.dataset.statusFold; if (st.folds.has(fold)) st.folds.delete(fold); else st.folds.add(fold); repaint(); }
     else if (button.dataset.statusSeen) await markStatusSeen(v(), [button.dataset.statusSeen]);
     else if (button.dataset.statusUnseen) await markStatusSeen(v(), [button.dataset.statusUnseen], false);
     else if (button.dataset.statusSeenAll) await markStatusSeen(v(), statusUnseenIds(v(), button.dataset.statusSeenAll));
-    else if (button.dataset.statusFrom) {
-      const id = button.dataset.statusFrom;
-      closeTodoOverlay();
-      await revealMessage('do', id);
-    } else if (button.dataset.statusNoteSave) {
+    else if (button.dataset.statusFrom) await revealMessage('do', button.dataset.statusFrom);
+    else if (button.dataset.statusNoteSave) {
       const id = button.dataset.statusNoteSave;
-      const draft = st.statusDraft?.id === id ? st.statusDraft : { status: todoOverlayItem(id)?.status };
+      const draft = st.statusDraft?.id === id ? st.statusDraft : { status: statusTabItem(id)?.status };
       const note = String(list.querySelector(`[data-status-note="${CSS.escape(id)}"]`)?.value || '').trim();
       if (!note) { list.querySelector(`[data-status-note="${CSS.escape(id)}"]`)?.focus(); return; }
       await setStatus(id, draft.status, note);
     } else if (button.dataset.todoToggle) toggle(button.dataset.todoToggle);
-    else if (button.dataset.todoDismiss) await dismissTodo(v(), todoOverlayItem(button.dataset.todoDismiss));
-    else if (button.dataset.todoAction !== undefined) await answerTodo(v(), todoOverlayItem(button.dataset.todoOf), Number(button.dataset.todoAction), button);
+    else if (button.dataset.todoDismiss) await dismissTodo(v(), statusTabItem(button.dataset.todoDismiss));
+    else if (button.dataset.todoAction !== undefined) await answerTodo(v(), statusTabItem(button.dataset.todoOf), Number(button.dataset.todoAction), button);
     else if (button.dataset.todoEdit) {
-      const item = todoOverlayItem(button.dataset.todoEdit);
+      const item = statusTabItem(button.dataset.todoEdit);
       st.edit = { id: item.id, title: item.title, body: item.body || '' };
       st.focusField = 'edit';
       repaint();
@@ -21036,8 +21019,7 @@ function wireTodoOverlay(host) {
     } else if (button.hasAttribute('data-todo-save')) await saveEditor(button.closest('[data-todo-editor]').dataset.todoEditor);
     else if (button.hasAttribute('data-todo-cancel')) cancelEditor(button.closest('[data-todo-editor]').dataset.todoEditor);
     else if (button.hasAttribute('data-todo-go')) {
-      // The task's own page: the request's card is in the conversation.
-      closeTodoOverlay();
+      // The task's own page (its link opens Chat): the request's card is in the conversation.
       setTimeout(() => document.getElementById('task-approval-requests')?.scrollIntoView({ block: 'center' }), 50);
     } else if (button.id === 'todo-prs-toggle') {
       S.todoPrsOpen = S.todoPrsOpen === v().taskId ? null : v().taskId;
@@ -21057,7 +21039,7 @@ function wireTodoOverlay(host) {
     const status = event.target.value;
     // Blocked and Dropped say on what, or why, before they are set.
     if (status === 'blocked' || status === 'dropped') {
-      state().statusDraft = { id: statusId, status, note: todoOverlayItem(statusId)?.note || '' };
+      state().statusDraft = { id: statusId, status, note: statusTabItem(statusId)?.note || '' };
       repaint();
       list.querySelector(`[data-status-note="${CSS.escape(statusId)}"]`)?.focus();
       return;
@@ -21089,7 +21071,7 @@ function wireTodoOverlay(host) {
   });
   list.addEventListener('dragover', (event) => {
     const row = event.target.closest?.('.todo-ov-item[data-draggable]');
-    const moving = dragging && todoOverlayItem(dragging);
+    const moving = dragging && statusTabItem(dragging);
     if (!moving || !row || row.dataset.section !== itemSection(moving)) return;
     event.preventDefault();
     const after = event.clientY > row.getBoundingClientRect().top + row.getBoundingClientRect().height / 2;
@@ -21108,26 +21090,18 @@ function wireTodoOverlay(host) {
     list.querySelectorAll('[draggable="true"]').forEach((el) => { el.draggable = false; });
     dragging = null;
   });
-  // Keys stay in the dialog: the page's shortcuts never see them.
+  // The rows' own keys; the page's shortcuts ([ ], j/k, Esc, …) get every other.
   host.addEventListener('keydown', async (event) => {
-    event.stopPropagation();
+    if (event.defaultPrevented || event.isComposing) return;
     const typing = event.target.matches?.('input:not([type=checkbox]):not([type=radio]), textarea, select, [contenteditable]');
     const editor = event.target.closest?.('[data-todo-editor]');
     if (event.key === 'Escape') {
+      // Esc puts down what is half done here (an edit, a status's reason); else it is the page's.
+      if (!editor && !state().statusDraft) return;
       event.preventDefault();
+      event.stopPropagation();
       if (editor) cancelEditor(editor.dataset.todoEditor);
-      else if (state().statusDraft) { state().statusDraft = null; repaint(); }
-      else closeTodoOverlay();
-      return;
-    }
-    if (event.key === 'Tab') {
-      // Focus stays in the dialog.
-      const focusable = [...host.querySelectorAll('button:not([disabled]):not([tabindex="-1"]), [href], input:not([tabindex="-1"]), textarea, select, .todo-ov-item[tabindex="0"]')]
-        .filter((el) => el.offsetParent !== null || el === document.activeElement);
-      const first = focusable[0];
-      const last = focusable.at(-1);
-      if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last?.focus(); }
-      else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus(); }
+      else { state().statusDraft = null; repaint(); }
       return;
     }
     if (editor && event.key === 'Enter' && (event.metaKey || event.ctrlKey || (event.target.dataset.todoField === 'title' && !event.isComposing))) {
@@ -21142,8 +21116,10 @@ function wireTodoOverlay(host) {
     }
     if (typing || event.target.closest?.('form')) return;
     const row = event.target.closest?.('.todo-ov-item');
+    // Away from the rows (the Add button, the foot) the keys scroll the page as anywhere else.
+    if (!row || event.metaKey || event.ctrlKey) return;
     const all = rows();
-    const at = row ? all.indexOf(row) : -1;
+    const at = all.indexOf(row);
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
       event.preventDefault();
       const down = event.key === 'ArrowDown';
@@ -21157,15 +21133,15 @@ function wireTodoOverlay(host) {
     } else if (event.key === 'Home' || event.key === 'End') {
       event.preventDefault();
       focusRow(event.key === 'Home' ? all[0] : all.at(-1));
-    } else if (row && event.target === row && (event.key === 'r' || event.key === 'R') && !event.metaKey && !event.ctrlKey && !event.altKey) {
+    } else if (event.target === row && (event.key === 'r' || event.key === 'R') && !event.altKey) {
       event.preventDefault();
-      openStatusReply(v(), todoOverlayItem(row.dataset.todoId), 'overlay');
-    } else if (row && event.target === row && event.key === 'Enter') {
+      openStatusReply(v(), statusTabItem(row.dataset.todoId), 'tab');
+    } else if (event.target === row && event.key === 'Enter') {
       event.preventDefault();
       toggle(row.dataset.todoId);
-    } else if (row && event.target === row && event.key === ' ') {
+    } else if (event.target === row && event.key === ' ') {
       event.preventDefault();
-      const item = todoOverlayItem(row.dataset.todoId);
+      const item = statusTabItem(row.dataset.todoId);
       if (item && !todoIsDerived(item) && itemSection(item) === 'you') tick(item.id);
       else if (item?.unseen && statusSeeable(item)) await markStatusSeen(v(), [item.id]);
       else toggle(row.dataset.todoId);
@@ -21219,6 +21195,9 @@ function paramFields(v) {
     ...keys.map((key) => ({ name: `agent:${key}`, type: 'agent', role: key, scopes: ['task'], calledAgent: true,
       label: agentParticipantLabel(key), participant: participants?.find((p) => p.key === key) })),
     ...(rec?.params?.coordinator ? [{ name: 'coordinator', type: 'coordinator', label: 'Permanent co-ordinator', scopes: ['task'] }] : []),
+    // The task form's Long-running switch (wiki features/long-running), switchable until the task ends.
+    ...(coordinatorSelectable(schemaFor(v.workflow)) || v.longRunning
+      ? [{ name: 'longRunning', type: 'boolean', label: 'Long-running', help: conceptText('long-running'), scopes: ['task'] }] : []),
   ];
 }
 
@@ -21241,11 +21220,72 @@ function taskAuthorityOf(rec) {
   };
 }
 
+// ── Where a Parameters value comes from (wiki features/task-parameters) ──
+// GET /api/tasks/:id/params answers `effective`: each field's value in the
+// task's run (recorded when it started) and its source. A task's own value
+// carries no mark; an inherited one says where it is set, and one its run
+// fixed at start, while the defaults changed since, says so.
+const PARAM_SOURCE_LABEL = { project: 'from project', organization: 'from organization', default: 'default', start: 'fixed at start' };
+// Read when the Parameters tab is drawn (opening a task costs nothing more), and again after a save.
+async function loadParamEffective(taskId) {
+  const rec = taskRecord(taskId);
+  if (!rec || rec.params?.draft || S.paramEffectiveLoading === taskId) return;
+  S.paramEffectiveLoading = taskId;
+  const answer = await api(`/api/tasks/${encodeURIComponent(taskId)}/params`).catch(() => null);
+  if (S.paramEffectiveLoading === taskId) S.paramEffectiveLoading = null;
+  if (S.selected !== taskId) return;
+  S.paramEffective = { taskId, ...(answer?.effective || { fields: {} }) };
+  if (S.taskTab === 'parameters') renderTaskPage();
+}
+function paramEffective(v, name) {
+  return S.paramEffective?.taskId === v.taskId ? S.paramEffective.fields?.[name] : undefined;
+}
+// Where a source is set: the project's or the organization's Task defaults.
+function paramSourcePlace(source, rec) {
+  const pid = rec?.projectId || S.projectId;
+  return source === 'organization'
+    ? { href: `${globalRoute('organization', organizationById(projectById(pid)?.organizationId) || currentOrg())}#settings-defaults`, words: 'the organization’s Task defaults' }
+    : { href: `${projectRoute(pid, 'settings')}#project-defaults`, words: 'the project’s Task defaults' };
+}
+// The quiet mark beside a label: hover says where it is set; a click (or a
+// tap, on a phone) says it with a link there.
+function paramSourceHtml(f, v, rec, editable) {
+  const e = paramEffective(v, f.name);
+  if (!e || e.source === 'task' || !PARAM_SOURCE_LABEL[e.source]) return '';
+  // An edit made here is the task's own at once, before the next read says so.
+  if (editable && S.paramEditDrafts?.[v.taskId]?.dirtyNames?.includes(f.name)) return '';
+  const place = paramSourcePlace(e.source === 'start' ? e.now?.source : e.source, rec);
+  const tip = e.source === 'start'
+    ? `Fixed when the task started. Task defaults now: ${displayParam(f, e.now?.value ?? f.default)}`
+    : e.source === 'default' ? 'Built-in default: not set in Task defaults' : `Set in ${place.words}`;
+  return `<button type="button" class="pf-src" data-source="${esc(e.source)}" data-href="${esc(place.href)}" title="${esc(tip)}">${esc(PARAM_SOURCE_LABEL[e.source])}</button>`;
+}
+globalThis.document?.addEventListener('click', (event) => {
+  const mark = event.target?.closest?.('.pf-src');
+  if (!mark) return;
+  event.preventDefault();
+  toast(mark.title, false, { label: 'Task defaults', href: mark.dataset.href });
+});
+// The value a field has in the task's run: its recorded value, the view's
+// for the branches it names, else (before the run's values load) its own or
+// what it inherits now.
+function paramRunValue(f, v, rec, inherited) {
+  if (f.name === 'base' && v.base) return v.base;
+  if (f.name === 'target' && v.targetBranch) return v.targetBranch;
+  const e = paramEffective(v, f.name);
+  if (e) return e.value;
+  return eff(paramCurrentValue(f, v, rec), eff(inherited, f.default));
+}
+
+// Fields its run uses that the task form leaves to Task defaults: shown, fixed.
+const RUN_ONLY_PARAMS = ['remote', 'landingAuthority'];
+
 function paramsSection(v) {
   const rec = taskRecord(v.taskId);
   // Drafts are composed in the full task form (all fields editable pre-queue).
   if (rec?.params?.draft) return `<button class="btn sm" id="edit-draft-params">Edit parameters…</button>`;
   const fields = paramFields(v);
+  if (S.paramEffective?.taskId !== v.taskId) loadParamEffective(v.taskId);
   // Finishing a task freezes its configuration; it does not erase the record of
   // what ran. Keep terminal-task parameters visible, but defensively ignore any
   // stale editable window left on an older persisted view.
@@ -21253,21 +21293,35 @@ function paramsSection(v) {
   const editable = new Set(editableParamNames(v));
   const editDraft = S.paramEditDrafts?.[v.taskId];
   const inheritedAll = S.paramDefaults || {};
-  const frozenTitle = terminal
-    ? 'Frozen — this task has finished'
-    : 'Frozen — this parameter has already been used (send a follow-up to change direction)';
-  const lock = `<span class="pf-lock" title="${frozenTitle}">🔒</span>`;
-  const frozenLabel = (f) => `<div class="label-row"><label>${esc(f.label)}</label>${lock}<span class="label-row-fill"></span></div>`;
+  const frozenTitle = terminal ? 'Fixed: this task has finished' : 'Fixed once the task started';
+  const lock = `<button type="button" class="info-dot pf-lock" title="${frozenTitle}" aria-label="${frozenTitle}">🔒</button>`;
+  // A label as the form has it (its tip), with the lock when fixed and where its value comes from.
+  const head = (f, isEditable) => `<div class="label-row"><label>${esc(f.label)}</label>${f.help ? policyTip(f.help) : ''}${isEditable ? '' : lock}${paramSourceHtml(f, v, rec, isEditable)}<span class="label-row-fill"></span></div>`;
+  const frozenLabel = (f) => head(f, false);
+  // An editable field's own label (resets and all), with where its value comes from.
+  const marked = (html, f) => html.replace('<span class="label-row-fill"></span>', `${paramSourceHtml(f, v, rec, true)}<span class="label-row-fill"></span>`);
   const mainAgent = fields.find((f) => f.type === 'agent' && (f.role || f.name) === 'do') || fields.find((f) => f.type === 'agent' && !f.calledAgent);
+  // A fixed field in the form's own control, disabled.
+  const frozenControl = (f, value) => {
+    if (f.type === 'boolean')
+      return `<div class="form-row pf-frozen" data-row="${esc(f.name)}"><div class="switch"><input type="checkbox" disabled ${value ? 'checked' : ''} aria-label="${esc(f.label)}"><label>${esc(f.label)}</label>${f.help ? policyTip(f.help) : ''}${lock}${paramSourceHtml(f, v, rec, false)}<span style="flex:1"></span></div></div>`;
+    const shown = value === undefined || value === null || value === '' ? '' : displayParam(f, value);
+    const control = f.type === 'select'
+      ? `<select disabled aria-label="${esc(f.label)}"><option selected>${esc(shown || displayParam(f, f.default))}</option></select>`
+      : f.bind === 'prompt' || (f.type === 'text' && shown.includes('\n')) ? `<div class="pf-ro">${esc(shown)}</div>`
+        : `<input type="text" disabled value="${esc(shown)}" placeholder="${esc(f.placeholder || '')}" aria-label="${esc(f.label)}">`;
+    return `<div class="form-row pf-frozen" data-row="${esc(f.name)}">${frozenLabel(f)}${control}${f.bind === 'prompt' ? promptExtrasHtml(rec) : ''}</div>`;
+  };
   const rowFor = (f) => {
     // Live workflow events repaint this page frequently. If the operator has
     // an unsaved value, render that value back into its control instead of
     // replacing it with the last server snapshot during the repaint.
     const isEditable = editable.has(f.name);
-    const own = isEditable && isParamDraftField(editDraft, f.name)
-      ? editDraft.values[f.name] ?? ''
-      : paramCurrentValue(f, v, rec);
-    const inherited = isEditable && isParamDraftField(editDraft, f.name) ? undefined : inheritedAll[f.name];
+    const drafted = isEditable && isParamDraftField(editDraft, f.name);
+    const own = drafted ? editDraft.values[f.name] ?? '' : paramCurrentValue(f, v, rec);
+    // What the run has: its recorded value, the controls' starting point.
+    const ran = paramEffective(v, f.name);
+    const inherited = drafted ? undefined : ran && 'value' in ran ? ran.value : inheritedAll[f.name];
     // Every agent is the same block as in the task form — interactive when
     // editable, its controls disabled when frozen. The main agent's row also
     // holds the task's own (separately editable) authorization.
@@ -21276,7 +21330,7 @@ function paramsSection(v) {
         ? { frozen: !isEditable, authority: { ...mainAuthorityParams(v), open: !!S.mainAuthorityOpen?.[v.taskId] } }
         : { frozen: !isEditable, ...(f.calledAgent ? { authority: { label: 'Agent' } } : {}) };
       const state = f.participant ? participantStateChip(f.participant) : '';
-      const label = isEditable ? fieldLabel(f) : frozenLabel(f);
+      const label = isEditable ? marked(fieldLabel(f), f) : frozenLabel(f);
       const block = renderAgentField(f, own || undefined, inherited, opts);
       const row = `<div class="form-row">${label.replace('</label>', `</label>${state}`)}${block}</div>`;
       return isEditable ? `<div class="pf-edit-row" data-row="${esc(f.name)}">${row}</div>`
@@ -21286,38 +21340,61 @@ function paramsSection(v) {
     // hibernation change; the provider, experience and network stay.
     if (f.type === 'computer') {
       const block = computerBlockHtml(f.name, own || undefined, inherited, { inFlight: true, frozen: !isEditable, task: true, priceBy: rec?.params?._maxPriceBy });
-      const label = (isEditable ? fieldLabel(f) : frozenLabel(f)).replace('</label>', `</label>${computerPendingChip(v.computerChange)}`);
+      const label = (isEditable ? marked(fieldLabel(f), f) : frozenLabel(f)).replace('</label>', `</label>${computerPendingChip(v.computerChange)}`);
       return `<div class="${isEditable ? 'pf-edit-row' : 'pf-frozen'}" data-row="${esc(f.name)}"><div class="form-row">${label}${block}</div></div>`;
     }
     if (f.type === 'coordinator') return coordinatorParamRow(f, own, isEditable, frozenLabel);
-    if (isEditable) return `<div class="pf-edit-row" data-row="${esc(f.name)}">${renderField(f, own, inherited)}</div>`;
+    if (isEditable) return `<div class="pf-edit-row" data-row="${esc(f.name)}">${f.type === 'boolean'
+      ? renderField(f, own, inherited).replace('<span style="flex:1"></span>', `${paramSourceHtml(f, v, rec, true)}<span style="flex:1"></span>`)
+      : marked(renderField(f, own, inherited), f)}</div>`;
     // A frozen route keeps its shape (who, in order, and each agent's block).
     if (f.type === 'confirmer' || f.type === 'responder') {
       const value = own === undefined || own === null || own === '' ? inherited : own;
       const control = f.type === 'confirmer' ? renderConfirmerField(f, value, inherited) : renderResponderField(f, value, inherited);
       return `<div class="form-row pf-frozen" data-row="${esc(f.name)}">${frozenLabel(f)}<fieldset disabled class="pf-fieldset">${control}</fieldset></div>`;
     }
-    // frozen scalar: read-only effective value (own override, else inherited default)
-    return `<div class="form-row pf-frozen" data-row="${esc(f.name)}">${frozenLabel(f)}
-      <div class="pf-ro">${esc(displayParam(f, eff(own, eff(inherited, f.default))))}</div></div>`;
+    return frozenControl(f, f.bind === 'prompt' ? paramCurrentValue(f, v, rec) : paramRunValue(f, v, rec, inheritedAll[f.name]));
   };
   // The task form's order: the prompt, its agents, then where it runs.
   const rank = (f) => (f.bind === 'prompt' ? -1 : f.type === 'agent' && !f.calledAgent ? 0 : f.type === 'responder' ? 1
     : f.type === 'confirmer' ? 2 : f.calledAgent ? 3 : f.type === 'computer' ? 3.5 : 4);
-  const agentFields = fields.filter((f) => rank(f) < 4).sort((a, b) => rank(a) - rank(b));
-  const whereFields = fields.filter((f) => rank(f) === 4);
-  // Base and target share one row, as in the task form; a task with branches
-  // per repository lists them under it.
+  const agentFields = fields.filter((f) => rank(f) < 4 && f.type !== 'coordinator').sort((a, b) => rank(a) - rank(b));
+  const whereFields = fields.filter((f) => rank(f) === 4 && f.type !== 'coordinator' && f.name !== 'longRunning');
+  // As the task form groups them: a command (folded, open when it has one),
+  // base and target in one row with the per-repository branches under it,
+  // then the rest; then what the run takes from Task defaults alone.
   const pair = ['base', 'target'].map((name) => whereFields.find((f) => f.name === name)).filter(Boolean);
   const perRepo = whereFields.find((f) => f.type === 'repoBranches');
-  const where = [
-    pair.length > 1 ? `<div class="branch-pair">${pair.map(rowFor).join('')}</div>` : '',
-    perRepo ? repoBranchesFrozenRow(perRepo, paramCurrentValue(perRepo, v, rec), lock) : '',
-    ...whereFields.filter((f) => f !== perRepo && (pair.length < 2 || !pair.includes(f))).map(rowFor),
+  const onFailure = whereFields.find((f) => f.name === 'onCommandFailure');
+  const where = [];
+  for (const f of whereFields) {
+    if (f === perRepo || f === onFailure || (pair.length > 1 && f === pair[1])) continue;
+    if (f.name === 'command' && onFailure) {
+      const set = !!String(paramRunValue(f, v, rec, inheritedAll[f.name]) ?? '').trim();
+      where.push(`<details class="tf-command pf-command" data-row="__command" ${set ? 'open' : ''}><summary>Run a command instead of the agent${set ? '' : '<span class="pf-summary">Off</span>'}</summary>${rowFor(f)}${rowFor(onFailure)}</details>`);
+    } else if (pair.length > 1 && f === pair[0]) {
+      where.push(`<div class="branch-pair">${pair.map(rowFor).join('')}</div>`);
+      if (perRepo) where.push(repoBranchesFrozenRow(perRepo, paramCurrentValue(perRepo, v, rec), lock));
+    } else where.push(rowFor(f));
+  }
+  const schema = schemaFor(v.workflow);
+  const runOnly = [...RUN_ONLY_PARAMS, ...((S.attemptGroup?.attempts?.length || 0) > 1 ? ['otherAttempts'] : [])]
+    .map((name) => schema.find((f) => f.name === name)).filter(Boolean);
+  where.push(...runOnly.map((f) => frozenControl(f, paramRunValue(f, v, rec, inheritedAll[f.name]))));
+  // When it started, its authorized-agent setting, and whether it is a
+  // co-ordinator or long-running: the form's last rows.
+  const starts = Array.isArray(rec?.params?.triggers) ? rec.params.triggers : [];
+  const triggers = `<div class="form-row pf-frozen" data-row="__triggers"><div class="label-row"><label>Triggers</label>${conceptTip('trigger')}${lock}<span class="label-row-fill"></span></div>
+    <div class="pf-ro">${esc(starts.length ? triggerSummary(starts) : 'None')}</div></div>`;
+  const avatar = rec?.params?.avatar;
+  const avatarRow = `<div class="form-row pf-frozen" data-row="__avatar"><div class="switch"><input type="checkbox" disabled ${avatar ? 'checked' : ''} aria-label="Authorized agent"><label>Authorized agent</label>${conceptTip('avatar')}${lock}<span style="flex:1"></span></div></div>`;
+  const coordinatorField = fields.find((f) => f.type === 'coordinator');
+  const longRunning = fields.find((f) => f.name === 'longRunning');
+  const coordinatorRows = [
+    coordinatorField ? rowFor(coordinatorField) : coordinatorSelectable(schema)
+      ? `<div class="form-row pf-frozen" data-row="__coordinator"><div class="switch"><input type="checkbox" disabled aria-label="Permanent co-ordinator"><label>Permanent co-ordinator</label>${conceptTip('coordinator')}${lock}<span style="flex:1"></span></div></div>` : '',
+    longRunning ? rowFor(longRunning) : '',
   ].join('');
-  const triggers = Array.isArray(rec?.params?.triggers) && rec.params.triggers.length
-    ? `<div class="form-row pf-frozen" data-row="__triggers"><div class="label-row"><label>Triggers</label>${lock}<span class="label-row-fill"></span></div>
-        <div class="pf-ro">${esc(triggerSummary(rec.params.triggers))}</div></div>` : '';
   const footer = editable.size
     ? `<div class="params-save-bar" data-save-state="${editDraft?.dirtyNames?.length ? 'dirty' : 'saved'}">
         <span class="save-state" id="params-save-status" role="status" data-state="${editDraft?.dirtyNames?.length ? 'dirty' : ''}">${editDraft?.dirtyNames?.length ? 'Unsaved changes' : ''}</span>
@@ -21330,17 +21407,35 @@ function paramsSection(v) {
   // events retain the connected controls, preserving native editing state.
   const renderKey = JSON.stringify([v.taskId, v.workflow, terminal, fields.map(({ participant: _p, ...f }) => f), [...editable], inheritedAll,
     fields.filter((f) => !editable.has(f.name)).map((f) => paramCurrentValue(f, v, rec)),
-    TERMINAL_STAGES.includes(v.stage) || !!v.pointOfNoReturnPassed,
+    TERMINAL_STAGES.includes(v.stage) || !!v.pointOfNoReturnPassed, S.paramEffective?.taskId === v.taskId ? S.paramEffective : null,
+    starts, !!avatar, (S.attemptGroup?.attempts?.length || 0) > 1, rec?.params?.wikiContext ?? null,
     authorizationLiveKey(v.taskId), paymentsLiveKey(v), v.computerChange || null, followUpsKey(v, rec)]);
   // A workflow without an agent field still shows the task's own authority.
   const authorityOnly = mainAgent ? '' : `<section class="tp-section"><div class="form-row" data-row="__authorization">
     ${agentAuthorityHtml('tp-main', null, { ...mainAuthorityParams(v), open: !!S.mainAuthorityOpen?.[v.taskId] })}</div></section>`;
+  const followUps = followUpPanel(v, rec);
   return `<div id="tp-params" class="parameter-fields" data-render-key="${esc(renderKey)}">
     ${authorityOnly}
     ${agentFields.map((f) => `<section class="tp-section tp-${esc(f.type)}">${rowFor(f)}</section>`).join('')}
-    ${where || triggers ? `<section class="tp-section tp-where">${where}${triggers}</section>` : ''}
-    ${followUpPanel(v, rec)}
+    ${where.length ? `<section class="tp-section tp-where">${where.join('')}</section>` : ''}
+    <section class="tp-section tp-triggers">${triggers}${followUps}</section>
+    <section class="tp-section tp-avatar">${avatarRow}</section>
+    ${coordinatorRows ? `<section class="tp-section tp-coordinator">${coordinatorRows}</section>` : ''}
     ${footer}</div>`;
+}
+
+// Under a fixed prompt, as the task form has them under its box: the files
+// it came with and the wiki pages its agent reads (absent: the default ones).
+function promptExtrasHtml(rec) {
+  const files = [...(rec?.params?.files || []).map((file) => file.name), ...(rec?.params?.images || []).map(() => 'image')];
+  const context = Array.isArray(rec?.params?.wikiContext) ? rec.params.wikiContext.map(String) : null;
+  const tokens = (context ?? ['[[proj:tag:default]]', '[[org:tag:default]]'])
+    .map((token) => (/^@(proj|org):\S+$/i.test(token) ? `[[${token.slice(1)}]]` : token))
+    .filter((token) => wikiRefMatches(token).length);
+  return `${files.length ? `<div class="img-chips attachment-chips pf-files">${files.map((name) => `<span class="pc-chip">${esc(name)}</span>`).join('')}</div>` : ''}
+    <div class="prompt-context-row pf-context" data-row="__context"><span class="pc-prefix">Context</span>${policyTip('Wiki pages the agent reads before it starts.')}<span class="pc-chips">${tokens.length
+      ? tokens.map((token) => { const ref = wikiRefMatches(token)[0]; return `<span class="pc-chip wiki-ref-${esc(ref.kind)}" title="${esc(wikiRefChipLabel(ref))}">${esc(token)}</span>`; }).join('')
+      : '<span class="pf-summary">None</span>'}</span>${context ? '' : `<button type="button" class="pf-src" data-source="default" data-href="${esc(paramSourcePlace('default', rec).href)}" title="Built-in default: the wiki pages labelled default">default</button>`}</div>`;
 }
 
 // When a started task hears about something later (wiki features/follow-up-triggers).
@@ -21398,6 +21493,7 @@ function isParamDraftField(draft, name) {
 function paramCurrentValue(f, v, rec) {
   const own = (rec && rec.params) || {};
   if (f.calledAgent) return own[f.name] ?? v.agents?.[f.role] ?? f.participant?.spec;
+  if (f.name === 'longRunning') return !!v.longRunning;
   if (f.bind === 'prompt') return own.prompt ?? (v.conversationWindow?.roles?.do?.from ? [] : v.messages || []).find((m) => m.role === 'user')?.text ?? '';
   if (f.name === 'target') return v.targetBranch ?? own.target ?? '';
   if (f.name === 'base') return v.base ?? own.base ?? '';
@@ -21588,6 +21684,7 @@ function wireParams(v) {
         S.view = { ...S.view, ...fresh };
       }
       toast('Parameter changes saved');
+      loadParamEffective(v.taskId);
       draft.saving = false;
       draft.sync(); // use the current form, even when a refresh replaced the submitting DOM
       setTimeout(refreshTask, 250);
@@ -38415,8 +38512,8 @@ function allCommands() {
   add({ id: 'task.attempt.prev', title: 'Previous attempt', keybinding: '{', group: 'Task', help: false, available: attemptsAvailable, run: () => cycleAttempt(-1) });
   add({ id: 'task.attempt.next', title: 'Next attempt', keybinding: '}', group: 'Task', help: false, available: attemptsAvailable, run: () => cycleAttempt(1) });
   add({ id: 'task.attempt.new', title: 'New attempt', keybinding: 'a n', group: 'Task', help: false, available: !!(S.selected && S.view && $('#add-attempt:not(:disabled)')), run: () => $('#add-attempt:not(:disabled)')?.click() });
-  add({ id: 'task.tab.prev', title: 'Chat / Parameters', keybinding: '[', group: 'Task', help: false, available: !!(S.selected && S.view), run: () => cycleTaskTab(-1) });
-  add({ id: 'task.tab.next', title: 'Chat / Parameters', keybinding: ']', group: 'Task', help: false, available: !!(S.selected && S.view), run: () => cycleTaskTab(1) });
+  add({ id: 'task.tab.prev', title: 'Chat / Status / Parameters', keybinding: '[', group: 'Task', help: false, available: !!(S.selected && S.view), run: () => cycleTaskTab(-1) });
+  add({ id: 'task.tab.next', title: 'Chat / Status / Parameters', keybinding: ']', group: 'Task', help: false, available: !!(S.selected && S.view), run: () => cycleTaskTab(1) });
   add({ id: 'task.rail', title: 'Show / hide details', keybinding: 'i', group: 'Task', help: false, available: !!(S.selected && S.view && $('#tp-rail-toggle')), run: toggleTaskRail });
   // ⌘F finds in the conversation; pressed again in its box, the browser's own find.
   add({ id: 'task.find', title: 'Find in conversation', keybinding: 'meta+f', group: 'Task', help: false,
@@ -38972,7 +39069,7 @@ function openHelp() {
       + row('. 1–9', 'Find, Share, Fork, Work locally, Save as template, Full screen')
       + row(fmtKeys('meta+f'), 'Find in conversation')
       + row('b / B', 'Next / previous bookmark')
-      + row('[ / ]', 'Chat / Parameters')
+      + row('[ / ]', 'Chat / Status / Parameters')
       + row('{ / }', 'Previous / next attempt')
       + row('a n', 'New attempt')
       + row('i', 'Show / hide details')

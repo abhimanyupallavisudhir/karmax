@@ -153,25 +153,27 @@ const DAY = 24 * 3600 * 1000;
     await page.waitForFunction(() => document.querySelector('#task-status [data-status-fold="seen:you"]')?.textContent === '1 done');
     assert.deepEqual(requests.at(-1), { method: 'PATCH', path: '/api/tasks/t1/status/dns', body: { done: true } });
 
-    // + opens the whole card with a new item's fields, for the agent's work by default.
+    // + opens the Status tab with a new item's fields, for the agent's work by default.
     await card.locator('#todo-plus').click();
-    const overlay = page.locator('#status-overlay');
-    await overlay.locator('[data-todo-editor="add"] [data-todo-field="title"]').waitFor();
-    assert.equal(await overlay.locator('[data-todo-add-section]').innerText(), "Agent's work");
-    await overlay.locator('[data-todo-add-section]').click();
+    await page.waitForFunction(() => document.getElementById('tp-body')?.dataset.tab === 'status');
+    const pane = page.locator('#status-tab');
+    await pane.locator('[data-todo-editor="add"] [data-todo-field="title"]').waitFor();
+    assert.equal(await pane.locator('[data-todo-add-section]').innerText(), "Agent's work");
+    await pane.locator('[data-todo-add-section]').click();
     await page.waitForFunction(() => document.querySelector('[data-todo-add-section]')?.textContent === 'Info');
-    await overlay.locator('[data-todo-editor="add"] [data-todo-field="title"]').fill('Check the staging site');
-    await overlay.locator('[data-todo-editor="add"] [data-todo-field="title"]').press('Enter');
-    await page.waitForFunction(() => /Check the staging site/.test(document.querySelector('#task-status .status-sec[data-section="info"]')?.textContent || ''));
+    await pane.locator('[data-todo-editor="add"] [data-todo-field="title"]').fill('Check the staging site');
+    await pane.locator('[data-todo-editor="add"] [data-todo-field="title"]').press('Enter');
+    await page.waitForFunction(() => /Check the staging site/.test([...document.querySelectorAll('#status-tab .todo-ov-item[data-section="info"]')].map((el) => el.textContent).join(' ')));
     assert.deepEqual(requests.at(-1), { method: 'POST', path: '/api/tasks/t1/status', body: { title: 'Check the staging site', section: 'info' } });
     // One's own item can be deleted; the agent's cannot.
-    await overlay.locator('[data-todo-toggle]', { hasText: 'Check the staging site' }).click();
-    assert.equal(await overlay.locator('[data-todo-delete]').count(), 1);
-    await overlay.locator('[data-todo-delete]').click();
-    await page.waitForFunction(() => !/Check the staging site/.test(document.querySelector('#task-status')?.textContent || ''));
+    await pane.locator('[data-todo-toggle]', { hasText: 'Check the staging site' }).click();
+    assert.equal(await pane.locator('[data-todo-delete]').count(), 1);
+    await pane.locator('[data-todo-delete]').click();
+    await page.waitForFunction(() => !/Check the staging site/.test(document.querySelector('#status-tab')?.textContent || ''));
     assert.equal(requests.at(-1).method, 'DELETE');
-    await page.keyboard.press('Escape');
-    await overlay.waitFor({ state: 'detached' });
+    await page.locator('[data-tasktab="checkin"]').click();
+    await pane.waitFor({ state: 'detached' });
+    await card.waitFor();
 
     // The Now line says the task's state once it is no longer what the agent wrote it in.
     stage = { ...doStage, status: 'waiting', agentTurn: undefined, waitingFor: { kind: 'job', summary: 'Waiting for tests until 15:20' } };
