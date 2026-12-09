@@ -8969,6 +8969,12 @@ const HOLD_REASONS = {
   merge: ['Needs merging', 'Waiting for you to merge'],
   ci: ['CI failed', 'CI failed and needs you'],
 };
+// A turn waiting for a model login only a person can add or sign in again
+// (src/domain/account-wait.ts): what it needs, and where to give it.
+function loginHold(w) {
+  if (w?.kind !== 'account' || accountWaitReason(w) !== 'login') return undefined;
+  return [waitingText(w), 'Add or sign in to a login in Settings → Agents'];
+}
 // What a task's pull request asks (SPEC §11.1): the task itself is not waiting on it.
 const PULL_REQUEST_REASONS = {
   'approval-requested': ['PR approval', 'waits for your approval'],
@@ -9000,7 +9006,7 @@ function attentionChip(t) {
   const { kind, pullRequest } = ask;
   const [label, title] = pullRequest
     ? [PULL_REQUEST_REASONS[kind][0], `The pull request for "${pullRequest}" ${PULL_REQUEST_REASONS[kind][1]}`]
-    : (kind === 'escalated' && HOLD_REASONS[t.lastView?.waitingFor?.reason]) || ATTENTION_REASONS[kind];
+    : (kind === 'escalated' && (HOLD_REASONS[t.lastView?.waitingFor?.reason] || loginHold(t.lastView?.waitingFor))) || ATTENTION_REASONS[kind];
   return statusHtml(label, 'human', { title, className: `attention ${kind}` });
 }
 // A row's project as a slug — `project` within an organization, `org/project`
@@ -19050,6 +19056,7 @@ function waitingLabel(w) {
 
 // Why a turn waits for a model login: the coordinator's reason, or, for a view
 // published before it gave one, what its detail says.
+// The same reading as src/domain/account-wait.ts (whose `login` puts the task in For me).
 function accountWaitReason(w) {
   if (w?.reason) return w.reason;
   const detail = typeof w?.detail === 'string' ? w.detail : '';
