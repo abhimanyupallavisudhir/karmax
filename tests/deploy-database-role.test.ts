@@ -14,7 +14,7 @@ const roleSql = read('postgres/karmax-role.sql');
 
 type Service = { environment?: Record<string, string>; secrets?: string[]; depends_on?: Record<string, { condition: string }>;
   entrypoint?: string[]; volumes?: string[]; image?: string };
-const turnkey = parse(read('compose.turnkey.yml')) as { services: Record<string, Service>; secrets: Record<string, { file: string }>;
+const turnkey = parse(read('compose.turnkey.yml')) as { services: Record<string, Service>; secrets: Record<string, { file?: string; environment?: string }>;
   volumes: Record<string, unknown> };
 
 // The turnkey app used to connect as `temporal`, the cluster's bootstrap
@@ -32,8 +32,10 @@ describe('turnkey PostgreSQL credentials', () => {
     expect(app.environment?.KARMAX_DATABASE_URL_FILE).toBe('/run/karmax-database/database_url');
     expect(app.volumes).toContain('karmax_database:/run/karmax-database:ro');
     expect(app.secrets).not.toContain('database_url');
+    expect(app.secrets).not.toContain('postgres_password');
     expect(Object.keys(turnkey.secrets).sort()).toEqual(['auth_secret', 'cloudflare_dns_api_token', 'pg_backup_access_key_id',
-      'pg_backup_public_key', 'pg_backup_secret_access_key', 's3_access_key_id', 's3_secret_access_key', 'vault_key', 'world_ref_key']);
+      'pg_backup_public_key', 'pg_backup_secret_access_key', 'postgres_password', 's3_access_key_id', 's3_secret_access_key', 'vault_key',
+      'world_ref_key']);
     expect(Object.keys(turnkey.volumes)).toContain('karmax_database');
     expect(JSON.stringify(app)).not.toContain('POSTGRES_PASSWORD');
   });
@@ -159,6 +161,50 @@ cmd_rotate_postgres_password
     expect(result.env).toBe(before);
     expect(result.operations).not.toContain('up -d');
     expect(fs.readdirSync(result.deploy).sort()).toEqual(['.turnkey.env', 'fixture-rotate']);
+  });
+});
+
+// Rotating the password restarted PostgreSQL under the running app, which had
+// no database for 13 s and reported it from every loop that met it
+// (tavya-error 7d24bf3cfe971d6f, 2026-12-09 21:17:54 UTC). Compose recreates a
+// container whose configuration changed, and the password was part of
+// PostgreSQL's, though PostgreSQL reads it only to initialise an empty data
+// directory: afterwards it lives in the catalog, where ALTER ROLE changed it.
+// Temporal and pg-backup sign in with it, so they do restart.
+describe('a password rotation leaves PostgreSQL running', () => {
+  const postgresql = turnkey.services.postgresql!;
+
+  it('keeps the password out of PostgreSQL\'s container configuration', () => {
+    expect(JSON.stringify(postgresql)).not.toMatch(/\$\{POSTGRES_PASSWORD\b/);
+    expect(postgresql.environment?.POSTGRES_PASSWORD).toBeUndefined();
+    expect(postgresql.environment?.POSTGRES_PASSWORD_FILE).toBe('/run/secrets/postgres_password');
+    expect(postgresql.secrets).toContain('postgres_password');
+    // From the variable, not a host file: an update runs the installed
+    // release's deploy/karmax, which could not write a file this one adds.
+    expect(turnkey.secrets.postgres_password).toEqual({ environment: 'POSTGRES_PASSWORD' });
+  });
+
+  // What Compose compares to decide on a recreate. Rendering needs only the
+  // Compose CLI, not a daemon; CI always has it.
+  const compose = spawnSync('docker', ['compose', 'version'], { encoding: 'utf8' }).status === 0;
+  it.skipIf(!compose)('gives PostgreSQL the same configuration hash whatever the password, and Temporal a new one', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-compose-hash-'));
+    try {
+      const hashes = (password: string) => {
+        const env = path.join(dir, 'turnkey.env');
+        fs.writeFileSync(env, `KARMAX_DOMAIN=karmax.example.com\nKARMAX_PREVIEW_DOMAIN=preview.karmax.example.com\nPOSTGRES_PASSWORD=${password}\n`);
+        const result = spawnSync('docker', ['compose', '--project-directory', deployDir, '--env-file', env,
+          '-f', path.join(deployDir, 'compose.turnkey.yml'), 'config', '--hash', '*'], { encoding: 'utf8' });
+        expect(result.status, result.stderr).toBe(0);
+        return Object.fromEntries(result.stdout.trim().split('\n').map(line => line.split(' ') as [string, string]));
+      };
+      const before = hashes('a'.repeat(64));
+      const after = hashes('b'.repeat(64));
+      expect(after.postgresql).toBe(before.postgresql);
+      for (const service of ['temporal', 'pg-backup', 'temporal-schema', 'karmax-database'])
+        expect(after[service], service).not.toBe(before[service]);
+      expect(after.app).toBe(before.app);
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
   });
 });
 

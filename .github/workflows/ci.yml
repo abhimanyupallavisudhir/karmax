@@ -391,6 +391,30 @@ jobs:
           grep -E 'karmax-postgresql-1 +[0-9.]+[KMG]i?B / 768MiB' "$RUNNER_TEMP/doctor-memory.log"
           grep -F 'PostgreSQL: shared_buffers 192MB, effective_cache_size 576MB, work_mem 4MB, maintenance_work_mem 64MB;' "$RUNNER_TEMP/doctor-memory.log"
 
+      # PostgreSQL reads its password only to initialise (a secret drawn from
+      # POSTGRES_PASSWORD), so rotating it must restart Temporal, which signs
+      # in with it, and leave PostgreSQL, and the app's database, running.
+      - name: Rotate the PostgreSQL password without restarting PostgreSQL
+        if: steps.scope.outputs.artifacts == 'true'
+        env:
+          COMPOSE_FILE: deploy/compose.turnkey.yml
+          COMPOSE_ENV_FILES: deploy/.turnkey.env
+        run: |
+          started() { docker inspect -f '{{.Id}} {{.State.StartedAt}}' "$(docker compose ps -q "$1")"; }
+          postgresql=$(started postgresql) temporal=$(started temporal)
+          old=$(sed -n 's/^POSTGRES_PASSWORD=//p' deploy/.turnkey.env)
+          ./deploy/karmax rotate-postgres-password
+          new=$(sed -n 's/^POSTGRES_PASSWORD=//p' deploy/.turnkey.env)
+          [ -n "$new" ] && [ "$new" != "$old" ]
+          [ "$(started postgresql)" = "$postgresql" ] || { echo 'the rotation restarted PostgreSQL' >&2; exit 1; }
+          [ "$(started temporal)" != "$temporal" ] || { echo 'Temporal kept the old password' >&2; exit 1; }
+          # PostgreSQL takes the new password, not the old, across the network as
+          # Temporal signs in (its loopback trusts everyone).
+          signs_in() { docker compose exec -T -e PGPASSWORD="$1" pg-backup psql -h postgresql -U temporal -d postgres -Atc 'SELECT 1'; }
+          signs_in "$new"
+          if signs_in "$old" 2>/dev/null; then echo 'PostgreSQL still accepts the old password' >&2; exit 1; fi
+          docker compose exec -T caddy wget -qO- http://127.0.0.1:4505/api/health/ready
+
       - name: Load native runtime modules in the image
         if: steps.scope.outputs.artifacts == 'true'
         run: docker run --rm karmax-app node -e "require('node:sqlite'); require('node-pty')"
