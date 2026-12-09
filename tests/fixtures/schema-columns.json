@@ -1,0 +1,1258 @@
+{
+ "epoch": 6,
+ "tables": {
+  "agent_history_archives": {
+   "id": {"notnull":true,"default":false},
+   "organizationId": {"notnull":true,"default":false},
+   "home": {"notnull":true,"default":false},
+   "provider": {"notnull":true,"default":false},
+   "session": {"notnull":true,"default":false},
+   "files": {"notnull":true,"default":false},
+   "bases": {"notnull":true,"default":false},
+   "bytes": {"notnull":true,"default":false},
+   "storedBytes": {"notnull":true,"default":false},
+   "archivedAt": {"notnull":true,"default":false},
+   "restoredAt": {"notnull":false,"default":false}
+  },
+  "agent_history_uses": {
+   "session": {"notnull":true,"default":false},
+   "usedAt": {"notnull":true,"default":false}
+  },
+  "agent_steps": {
+   "taskId": {"notnull":true,"default":false},
+   "turn": {"notnull":true,"default":false},
+   "step": {"notnull":true,"default":false},
+   "first": {"notnull":true,"default":false},
+   "last": {"notnull":true,"default":false},
+   "detail": {"notnull":false,"default":false},
+   "startedAt": {"notnull":true,"default":false},
+   "endedAt": {"notnull":true,"default":false},
+   "open": {"notnull":true,"default":false},
+   "role": {"notnull":false,"default":false},
+   "participant": {"notnull":false,"default":false}
+  },
+  "agent_steps_pending": {
+   "taskId": {"notnull":true,"default":false}
+  },
+  "agent_turns": {
+   "taskId": {"notnull":true,"default":false},
+   "turn": {"notnull":true,"default":false},
+   "first": {"notnull":true,"default":false},
+   "last": {"notnull":true,"default":false},
+   "startedAt": {"notnull":true,"default":false},
+   "endedAt": {"notnull":true,"default":false},
+   "steps": {"notnull":true,"default":false},
+   "role": {"notnull":false,"default":false},
+   "participant": {"notnull":false,"default":false}
+  },
+  "attachment_scopes": {
+   "attachmentId": {"notnull":true,"default":false},
+   "projectId": {"notnull":true,"default":false}
+  },
+  "attention_tasks": {
+   "taskId": {"notnull":true,"default":false},
+   "state": {"notnull":true,"default":false},
+   "updatedAt": {"notnull":true,"default":false}
+  },
+  "attention_touches": {
+   "id": {"notnull":true,"default":false},
+   "organizationId": {"notnull":true,"default":false},
+   "projectId": {"notnull":true,"default":false},
+   "taskId": {"notnull":true,"default":false},
+   "kind": {"notnull":true,"default":false},
+   "action": {"notnull":true,"default":false},
+   "userId": {"notnull":false,"default":false},
+   "subject": {"notnull":false,"default":false},
+   "raisedAt": {"notnull":true,"default":false},
+   "answeredAt": {"notnull":true,"default":false},
+   "cause": {"notnull":true,"default":false},
+   "verdict": {"notnull":true,"default":false},
+   "confidence": {"notnull":true,"default":false},
+   "judgedBy": {"notnull":true,"default":false},
+   "detail": {"notnull":false,"default":false},
+   "acts": {"notnull":true,"default":true}
+  },
+  "audit_log": {
+   "seq": {"notnull":true,"default":false},
+   "ts": {"notnull":true,"default":false},
+   "principalId": {"notnull":true,"default":false},
+   "action": {"notnull":true,"default":false},
+   "scopeKey": {"notnull":true,"default":false},
+   "detail": {"notnull":true,"default":false}
+  },
+  "authorization_profiles": {
+   "scopeKey": {"notnull":true,"default":false},
+   "id": {"notnull":true,"default":false},
+   "json": {"notnull":true,"default":false}
+  },
+  "automation_templates": {
+   "id": {"notnull":true,"default":false},
+   "organizationId": {"notnull":true,"default":false},
+   "name": {"notnull":true,"default":false},
+   "summary": {"notnull":true,"default":false},
+   "task": {"notnull":true,"default":false},
+   "needs": {"notnull":false,"default":false},
+   "createdBy": {"notnull":false,"default":false},
+   "createdAt": {"notnull":true,"default":false}
+  },
+  "cards": {
+   "id": {"notnull":true,"default":false},
+   "provider": {"notnull":true,"default":false},
+   "scope": {"notnull":true,"default":false},
+   "scopeId": {"notnull":false,"default":false},
+   "label": {"notnull":true,"default":false},
+   "cap": {"notnull":true,"default":false},
+   "available": {"notnull":true,"default":false},
+   "merchantLock": {"notnull":false,"default":false},
+   "createdAt": {"notnull":true,"default":false},
+   "externalId": {"notnull":false,"default":false},
+   "currency": {"notnull":true,"default":true},
+   "status": {"notnull":true,"default":true},
+   "cardholderId": {"notnull":false,"default":false},
+   "last4": {"notnull":false,"default":false},
+   "sharing": {"notnull":false,"default":false}
+  },
+  "collaboration_requests": {
+   "id": {"notnull":true,"default":false},
+   "requesterTaskId": {"notnull":true,"default":false},
+   "targetTaskId": {"notnull":true,"default":false},
+   "targetRole": {"notnull":true,"default":false},
+   "action": {"notnull":true,"default":false},
+   "status": {"notnull":true,"default":false},
+   "afterSeq": {"notnull":true,"default":false},
+   "createdAt": {"notnull":true,"default":false},
+   "updatedAt": {"notnull":true,"default":false},
+   "settledAt": {"notnull":false,"default":false},
+   "result": {"notnull":false,"default":false},
+   "notifiedAt": {"notnull":false,"default":false}
+  },
+  "compute_credit_draws": {
+   "organizationId": {"notnull":true,"default":false},
+   "month": {"notnull":true,"default":false},
+   "topUpId": {"notnull":true,"default":false},
+   "drawnMicros": {"notnull":true,"default":false}
+  },
+  "compute_credit_months": {
+   "organizationId": {"notnull":true,"default":false},
+   "month": {"notnull":true,"default":false},
+   "allowanceMicros": {"notnull":true,"default":false},
+   "drawnMicros": {"notnull":false,"default":false}
+  },
+  "compute_holds": {
+   "id": {"notnull":true,"default":false},
+   "organizationId": {"notnull":true,"default":false},
+   "taskId": {"notnull":false,"default":false},
+   "worldId": {"notnull":false,"default":false},
+   "provider": {"notnull":true,"default":false},
+   "purpose": {"notnull":true,"default":false},
+   "activeMicrosPerHour": {"notnull":true,"default":false},
+   "diskMicrosPerHour": {"notnull":true,"default":false},
+   "startedAt": {"notnull":true,"default":false},
+   "endsAt": {"notnull":true,"default":false},
+   "closedAt": {"notnull":false,"default":false},
+   "amountMicros": {"notnull":false,"default":false}
+  },
+  "compute_pack_gifts": {
+   "organizationId": {"notnull":true,"default":false},
+   "packs": {"notnull":true,"default":false},
+   "grantedBy": {"notnull":true,"default":false},
+   "grantedAt": {"notnull":true,"default":false}
+  },
+  "compute_price_changes": {
+   "organizationId": {"notnull":true,"default":false},
+   "effectiveFrom": {"notnull":true,"default":false},
+   "markupPercent": {"notnull":false,"default":false},
+   "grantedBy": {"notnull":true,"default":false}
+  },
+  "compute_topups": {
+   "id": {"notnull":true,"default":false},
+   "organizationId": {"notnull":true,"default":false},
+   "state": {"notnull":true,"default":false},
+   "creditMicros": {"notnull":true,"default":false},
+   "amountCents": {"notnull":true,"default":false},
+   "subscriptionId": {"notnull":false,"default":false},
+   "transactionId": {"notnull":false,"default":false},
+   "error": {"notnull":false,"default":false},
+   "requestedAt": {"notnull":true,"default":false},
+   "settledAt": {"notnull":false,"default":false},
+   "kind": {"notnull":false,"default":false},
+   "packs": {"notnull":false,"default":false},
+   "expiresAt": {"notnull":false,"default":false},
+   "requestKey": {"notnull":false,"default":false},
+   "requestedBy": {"notnull":false,"default":false},
+   "method": {"notnull":false,"default":false},
+   "checkoutUrl": {"notnull":false,"default":false},
+   "taxCents": {"notnull":false,"default":false},
+   "totalCents": {"notnull":false,"default":false},
+   "expiredMicros": {"notnull":false,"default":false}
+  },
+  "compute_trials": {
+   "userId": {"notnull":true,"default":false},
+   "organizationId": {"notnull":true,"default":false},
+   "creditMicros": {"notnull":true,"default":false},
+   "startsAt": {"notnull":true,"default":false},
+   "endsAt": {"notnull":true,"default":false}
+  },
+  "confirmation_votes": {
+   "taskId": {"notnull":true,"default":false},
+   "cycle": {"notnull":true,"default":false},
+   "userId": {"notnull":true,"default":false},
+   "votedAt": {"notnull":true,"default":false}
+  },
+  "conversation_exports": {
+   "objectKey": {"notnull":true,"default":false},
+   "organizationId": {"notnull":true,"default":false},
+   "projectId": {"notnull":true,"default":false},
+   "taskId": {"notnull":true,"default":false},
+   "role": {"notnull":true,"default":false},
+   "exportId": {"notnull":true,"default":false},
+   "bytes": {"notnull":true,"default":false},
+   "createdAt": {"notnull":true,"default":false},
+   "usedAt": {"notnull":true,"default":false}
+  },
+  "credential_refresh_leases": {
+   "credential": {"notnull":true,"default":false},
+   "holder": {"notnull":true,"default":false},
+   "expiresAt": {"notnull":true,"default":false}
+  },
+  "delivery_outbox": {
+   "id": {"notnull":true,"default":false},
+   "inboxId": {"notnull":true,"default":false},
+   "channel": {"notnull":true,"default":false},
+   "state": {"notnull":true,"default":false},
+   "attempts": {"notnull":true,"default":false},
+   "nextAt": {"notnull":true,"default":false},
+   "claimedAt": {"notnull":false,"default":false},
+   "lastError": {"notnull":false,"default":false},
+   "createdAt": {"notnull":true,"default":false},
+   "deliveredAt": {"notnull":false,"default":false}
+  },
+  "delivery_preferences": {
+   "userId": {"notnull":true,"default":false},
+   "organizationId": {"notnull":true,"default":false},
+   "json": {"notnull":true,"default":false}
+  },
+  "events": {
+   "seq": {"notnull":true,"default":false},
+   "taskId": {"notnull":true,"default":false},
+   "type": {"notnull":true,"default":false},
+   "ts": {"notnull":true,"default":false},
+   "payload": {"notnull":true,"default":false},
+   "origin": {"notnull":false,"default":false}
+  },
+  "execution_frames": {
+   "executionId": {"notnull":true,"default":false},
+   "seq": {"notnull":true,"default":false},
+   "ts": {"notnull":true,"default":false},
+   "stream": {"notnull":true,"default":false},
+   "data": {"notnull":true,"default":false}
+  },
+  "executions": {
+   "id": {"notnull":true,"default":false},
+   "organizationId": {"notnull":true,"default":false},
+   "projectId": {"notnull":true,"default":false},
+   "taskId": {"notnull":true,"default":false},
+   "worldId": {"notnull":true,"default":false},
+   "generation": {"notnull":true,"default":false},
+   "kind": {"notnull":true,"default":false},
+   "label": {"notnull":true,"default":false},
+   "command": {"notnull":false,"default":false},
+   "server": {"notnull":true,"default":false},
+   "openUrls": {"notnull":true,"default":false},
+   "state": {"notnull":true,"default":false},
+   "startedAt": {"notnull":true,"default":false},
+   "heartbeatAt": {"notnull":true,"default":false},
+   "endedAt": {"notnull":false,"default":false},
+   "exitCode": {"notnull":false,"default":false},
+   "runnerLeaseId": {"notnull":false,"default":false}
+  },
+  "git_connections": {
+   "id": {"notnull":true,"default":false},
+   "organizationId": {"notnull":true,"default":false},
+   "provider": {"notnull":true,"default":false},
+   "installationId": {"notnull":true,"default":false},
+   "accountLogin": {"notnull":true,"default":false},
+   "accountType": {"notnull":false,"default":false},
+   "createdAt": {"notnull":true,"default":false},
+   "suspendedAt": {"notnull":false,"default":false}
+  },
+  "github_install_states": {
+   "tokenHash": {"notnull":true,"default":false},
+   "organizationId": {"notnull":true,"default":false},
+   "userId": {"notnull":true,"default":false},
+   "createdAt": {"notnull":true,"default":false},
+   "expiresAt": {"notnull":true,"default":false},
+   "usedAt": {"notnull":false,"default":false},
+   "returnTo": {"notnull":false,"default":false},
+   "githubAccountId": {"notnull":false,"default":false},
+   "githubLogin": {"notnull":false,"default":false},
+   "selectAccount": {"notnull":false,"default":false},
+   "purpose": {"notnull":false,"default":false},
+   "installationId": {"notnull":false,"default":false}
+  },
+  "github_pr_observations": {
+   "digest": {"notnull":true,"default":false},
+   "createdAt": {"notnull":true,"default":false}
+  },
+  "github_webhook_deliveries": {
+   "deliveryId": {"notnull":true,"default":false},
+   "event": {"notnull":true,"default":false},
+   "receivedAt": {"notnull":true,"default":false}
+  },
+  "hosted_repositories": {
+   "repositoryId": {"notnull":true,"default":false},
+   "organizationId": {"notnull":true,"default":false},
+   "head": {"notnull":true,"default":false},
+   "refs": {"notnull":true,"default":false},
+   "packs": {"notnull":true,"default":false},
+   "bytes": {"notnull":true,"default":false},
+   "version": {"notnull":true,"default":false},
+   "updatedAt": {"notnull":true,"default":false}
+  },
+  "human_delegations": {
+   "id": {"notnull":true,"default":false},
+   "json": {"notnull":true,"default":false},
+   "expiresAt": {"notnull":true,"default":false},
+   "revokedAt": {"notnull":false,"default":false}
+  },
+  "inbox": {
+   "id": {"notnull":true,"default":false},
+   "organizationId": {"notnull":true,"default":false},
+   "userId": {"notnull":true,"default":false},
+   "eventSeq": {"notnull":true,"default":false},
+   "taskId": {"notnull":true,"default":false},
+   "kind": {"notnull":true,"default":false},
+   "urgency": {"notnull":true,"default":true},
+   "unread": {"notnull":true,"default":false},
+   "actionable": {"notnull":true,"default":false},
+   "createdAt": {"notnull":true,"default":false},
+   "readAt": {"notnull":false,"default":false},
+   "subject": {"notnull":false,"default":false}
+  },
+  "keyed_runs": {
+   "seriesId": {"notnull":true,"default":false},
+   "runKey": {"notnull":true,"default":false},
+   "projectId": {"notnull":true,"default":false},
+   "organizationId": {"notnull":true,"default":false},
+   "taskId": {"notnull":false,"default":false},
+   "state": {"notnull":true,"default":false},
+   "reason": {"notnull":false,"default":false},
+   "seen": {"notnull":true,"default":true},
+   "liveAt": {"notnull":false,"default":false},
+   "createdAt": {"notnull":true,"default":false},
+   "updatedAt": {"notnull":true,"default":false}
+  },
+  "kv": {
+   "k": {"notnull":true,"default":false},
+   "v": {"notnull":true,"default":false}
+  },
+  "metric_days": {
+   "organizationId": {"notnull":true,"default":false},
+   "day": {"notnull":true,"default":false},
+   "metric": {"notnull":true,"default":false},
+   "dim": {"notnull":true,"default":false},
+   "projectId": {"notnull":true,"default":false},
+   "count": {"notnull":true,"default":false},
+   "total": {"notnull":true,"default":false}
+  },
+  "metric_facts": {
+   "id": {"notnull":true,"default":false},
+   "organizationId": {"notnull":true,"default":false},
+   "projectId": {"notnull":true,"default":false},
+   "taskId": {"notnull":false,"default":false},
+   "metric": {"notnull":true,"default":false},
+   "dim": {"notnull":true,"default":false},
+   "at": {"notnull":true,"default":false},
+   "value": {"notnull":true,"default":false}
+  },
+  "metric_incidents": {
+   "id": {"notnull":true,"default":false},
+   "organizationId": {"notnull":true,"default":false},
+   "rule": {"notnull":true,"default":false},
+   "scope": {"notnull":true,"default":false},
+   "projectId": {"notnull":false,"default":false},
+   "openedAt": {"notnull":true,"default":false},
+   "lastSeenAt": {"notnull":true,"default":false},
+   "clearingSince": {"notnull":false,"default":false},
+   "closedAt": {"notnull":false,"default":false},
+   "summary": {"notnull":true,"default":false},
+   "detail": {"notnull":true,"default":false}
+  },
+  "metric_outcomes": {
+   "taskId": {"notnull":true,"default":false},
+   "organizationId": {"notnull":true,"default":false},
+   "projectId": {"notnull":true,"default":false},
+   "outcome": {"notnull":true,"default":false},
+   "dim": {"notnull":true,"default":false},
+   "startedAt": {"notnull":true,"default":false},
+   "at": {"notnull":true,"default":false},
+   "value": {"notnull":true,"default":false}
+  },
+  "metric_tasks": {
+   "taskId": {"notnull":true,"default":false},
+   "state": {"notnull":true,"default":false},
+   "updatedAt": {"notnull":true,"default":false}
+  },
+  "object_tombstones": {
+   "objectKey": {"notnull":true,"default":false},
+   "deletedAt": {"notnull":true,"default":false},
+   "purgeAfter": {"notnull":true,"default":false}
+  },
+  "organization_aliases": {
+   "slug": {"notnull":true,"default":false},
+   "organizationId": {"notnull":true,"default":false},
+   "createdAt": {"notnull":true,"default":false}
+  },
+  "organization_identity_policy": {
+   "organizationId": {"notnull":true,"default":false},
+   "oidcProviderId": {"notnull":false,"default":false},
+   "verifiedDomains": {"notnull":true,"default":false},
+   "enforceSso": {"notnull":true,"default":false},
+   "scimTokenId": {"notnull":false,"default":false},
+   "scimTokenHash": {"notnull":false,"default":false},
+   "updatedAt": {"notnull":true,"default":false}
+  },
+  "organization_invitations": {
+   "id": {"notnull":true,"default":false},
+   "organizationId": {"notnull":true,"default":false},
+   "email": {"notnull":true,"default":false},
+   "role": {"notnull":true,"default":false},
+   "tokenHash": {"notnull":true,"default":false},
+   "invitedBy": {"notnull":true,"default":false},
+   "createdAt": {"notnull":true,"default":false},
+   "expiresAt": {"notnull":true,"default":false},
+   "acceptedAt": {"notnull":false,"default":false},
+   "authorizationJson": {"notnull":false,"default":false},
+   "profileId": {"notnull":false,"default":false}
+  },
+  "organization_memberships": {
+   "organizationId": {"notnull":true,"default":false},
+   "userId": {"notnull":true,"default":false},
+   "role": {"notnull":true,"default":false},
+   "joinedAt": {"notnull":true,"default":false}
+  },
+  "organization_wiki_versions": {
+   "id": {"notnull":true,"default":false},
+   "organizationId": {"notnull":true,"default":false},
+   "path": {"notnull":true,"default":false},
+   "version": {"notnull":true,"default":false},
+   "operation": {"notnull":true,"default":false},
+   "kind": {"notnull":false,"default":false},
+   "content": {"notnull":false,"default":false},
+   "principal": {"notnull":false,"default":false},
+   "previousPath": {"notnull":false,"default":false},
+   "createdAt": {"notnull":true,"default":false}
+  },
+  "organizations": {
+   "id": {"notnull":true,"default":false},
+   "name": {"notnull":true,"default":false},
+   "slug": {"notnull":true,"default":false},
+   "kind": {"notnull":true,"default":false},
+   "plan": {"notnull":true,"default":true},
+   "createdAt": {"notnull":true,"default":false},
+   "nameVisibility": {"notnull":true,"default":true},
+   "storagePacks": {"notnull":true,"default":true},
+   "computePacks": {"notnull":true,"default":true},
+   "seatLimit": {"notnull":false,"default":false}
+  },
+  "payment_connections": {
+   "organizationId": {"notnull":true,"default":false},
+   "provider": {"notnull":true,"default":false},
+   "accountId": {"notnull":true,"default":false},
+   "status": {"notnull":true,"default":false},
+   "livemode": {"notnull":true,"default":false},
+   "details": {"notnull":true,"default":false},
+   "createdAt": {"notnull":true,"default":false},
+   "updatedAt": {"notnull":true,"default":false}
+  },
+  "payment_events": {
+   "provider": {"notnull":true,"default":false},
+   "eventId": {"notnull":true,"default":false},
+   "organizationId": {"notnull":false,"default":false},
+   "type": {"notnull":true,"default":false},
+   "decision": {"notnull":false,"default":false},
+   "createdAt": {"notnull":true,"default":false}
+  },
+  "payment_oauth_states": {
+   "stateHash": {"notnull":true,"default":false},
+   "organizationId": {"notnull":true,"default":false},
+   "userId": {"notnull":false,"default":false},
+   "redirectUri": {"notnull":true,"default":false},
+   "createdAt": {"notnull":true,"default":false},
+   "expiresAt": {"notnull":true,"default":false},
+   "usedAt": {"notnull":false,"default":false}
+  },
+  "payment_spend_requests": {
+   "id": {"notnull":true,"default":false},
+   "organizationId": {"notnull":true,"default":false},
+   "projectId": {"notnull":true,"default":false},
+   "taskId": {"notnull":true,"default":false},
+   "cardId": {"notnull":false,"default":false},
+   "amount": {"notnull":true,"default":false},
+   "currency": {"notnull":true,"default":false},
+   "merchant": {"notnull":false,"default":false},
+   "why": {"notnull":false,"default":false},
+   "status": {"notnull":true,"default":false},
+   "reason": {"notnull":false,"default":false},
+   "shortfall": {"notnull":false,"default":false},
+   "providerAuthorizationId": {"notnull":false,"default":false},
+   "createdAt": {"notnull":true,"default":false},
+   "updatedAt": {"notnull":true,"default":false},
+   "expiresAt": {"notnull":true,"default":false},
+   "resolvedBy": {"notnull":false,"default":false},
+   "participant": {"notnull":false,"default":false}
+  },
+  "payment_transactions": {
+   "id": {"notnull":true,"default":false},
+   "organizationId": {"notnull":true,"default":false},
+   "projectId": {"notnull":false,"default":false},
+   "taskId": {"notnull":false,"default":false},
+   "cardId": {"notnull":false,"default":false},
+   "spendRequestId": {"notnull":false,"default":false},
+   "provider": {"notnull":true,"default":false},
+   "providerId": {"notnull":true,"default":false},
+   "kind": {"notnull":true,"default":false},
+   "status": {"notnull":true,"default":false},
+   "amount": {"notnull":true,"default":false},
+   "currency": {"notnull":true,"default":false},
+   "merchant": {"notnull":false,"default":false},
+   "raw": {"notnull":true,"default":false},
+   "createdAt": {"notnull":true,"default":false},
+   "updatedAt": {"notnull":true,"default":false}
+  },
+  "pending_object_writes": {
+   "objectKey": {"notnull":true,"default":false},
+   "startedAt": {"notnull":true,"default":false}
+  },
+  "policy_acceptances": {
+   "id": {"notnull":true,"default":false},
+   "userId": {"notnull":true,"default":false},
+   "email": {"notnull":false,"default":false},
+   "organizationId": {"notnull":false,"default":false},
+   "context": {"notnull":true,"default":false},
+   "versionsJson": {"notnull":true,"default":false},
+   "acceptedAt": {"notnull":true,"default":false},
+   "checkoutRequestReference": {"notnull":false,"default":false},
+   "checkoutSessionReference": {"notnull":false,"default":false},
+   "commercialTermsJson": {"notnull":false,"default":false}
+  },
+  "preview_leases": {
+   "id": {"notnull":true,"default":false},
+   "organizationId": {"notnull":true,"default":false},
+   "projectId": {"notnull":true,"default":false},
+   "taskId": {"notnull":true,"default":false},
+   "worldId": {"notnull":true,"default":false},
+   "generation": {"notnull":true,"default":false},
+   "port": {"notnull":true,"default":false},
+   "public": {"notnull":true,"default":false},
+   "tokenHash": {"notnull":false,"default":false},
+   "runnerLeaseId": {"notnull":false,"default":false},
+   "provider": {"notnull":true,"default":false},
+   "createdBy": {"notnull":true,"default":false},
+   "createdAt": {"notnull":true,"default":false},
+   "expiresAt": {"notnull":true,"default":false},
+   "revokedAt": {"notnull":false,"default":false},
+   "hostname": {"notnull":false,"default":false},
+   "tlsRequestedAt": {"notnull":false,"default":false}
+  },
+  "principal_grants": {
+   "principalId": {"notnull":true,"default":false},
+   "scopeKey": {"notnull":true,"default":false},
+   "json": {"notnull":true,"default":false}
+  },
+  "profiles": {
+   "id": {"notnull":true,"default":false},
+   "json": {"notnull":true,"default":false}
+  },
+  "project_event_claims": {
+   "eventId": {"notnull":true,"default":false},
+   "taskId": {"notnull":true,"default":false},
+   "state": {"notnull":true,"default":false},
+   "reason": {"notnull":false,"default":false},
+   "runId": {"notnull":false,"default":false},
+   "concurrencyKey": {"notnull":false,"default":false},
+   "receivedAt": {"notnull":true,"default":false},
+   "updatedAt": {"notnull":true,"default":false},
+   "gated": {"notnull":true,"default":true},
+   "gateReason": {"notnull":false,"default":false}
+  },
+  "project_events": {
+   "id": {"notnull":true,"default":false},
+   "organizationId": {"notnull":true,"default":false},
+   "projectId": {"notnull":true,"default":false},
+   "source": {"notnull":true,"default":false},
+   "type": {"notnull":true,"default":false},
+   "eventKey": {"notnull":true,"default":false},
+   "subject": {"notnull":false,"default":false},
+   "occurredAt": {"notnull":true,"default":false},
+   "receivedAt": {"notnull":true,"default":false},
+   "payload": {"notnull":true,"default":false},
+   "origin": {"notnull":true,"default":false},
+   "hops": {"notnull":true,"default":false},
+   "dispatchedAt": {"notnull":false,"default":false},
+   "actsAs": {"notnull":false,"default":false},
+   "count": {"notnull":true,"default":true},
+   "lastSeenAt": {"notnull":false,"default":false},
+   "recent": {"notnull":false,"default":false},
+   "distinctValues": {"notnull":false,"default":false},
+   "dispatchedCount": {"notnull":true,"default":true}
+  },
+  "project_memberships": {
+   "projectId": {"notnull":true,"default":false},
+   "principalKey": {"notnull":true,"default":false},
+   "principal": {"notnull":true,"default":false},
+   "role": {"notnull":true,"default":false},
+   "joinedAt": {"notnull":true,"default":false}
+  },
+  "project_repositories": {
+   "projectId": {"notnull":true,"default":false},
+   "repositoryId": {"notnull":true,"default":false},
+   "baseBranch": {"notnull":false,"default":false},
+   "targetBranch": {"notnull":false,"default":false},
+   "ord": {"notnull":true,"default":false}
+  },
+  "project_wikis": {
+   "projectId": {"notnull":true,"default":false},
+   "repositoryId": {"notnull":false,"default":false},
+   "createdAt": {"notnull":true,"default":false},
+   "updatedAt": {"notnull":true,"default":false}
+  },
+  "projects": {
+   "id": {"notnull":true,"default":false},
+   "organizationId": {"notnull":false,"default":false},
+   "name": {"notnull":true,"default":false},
+   "createdAt": {"notnull":true,"default":false},
+   "config": {"notnull":true,"default":false},
+   "ord": {"notnull":true,"default":true},
+   "folder": {"notnull":false,"default":false},
+   "coordinator": {"notnull":true,"default":true}
+  },
+  "promoted_artifacts": {
+   "id": {"notnull":true,"default":false},
+   "organizationId": {"notnull":true,"default":false},
+   "projectId": {"notnull":true,"default":false},
+   "taskId": {"notnull":true,"default":false},
+   "objectKey": {"notnull":true,"default":false},
+   "sha256": {"notnull":true,"default":false},
+   "bytes": {"notnull":true,"default":false},
+   "mediaType": {"notnull":true,"default":false},
+   "name": {"notnull":true,"default":false},
+   "createdAt": {"notnull":true,"default":false},
+   "expiresAt": {"notnull":false,"default":false}
+  },
+  "push_subscriptions": {
+   "id": {"notnull":true,"default":false},
+   "userId": {"notnull":true,"default":false},
+   "endpoint": {"notnull":true,"default":false},
+   "p256dh": {"notnull":true,"default":false},
+   "auth": {"notnull":true,"default":false},
+   "label": {"notnull":false,"default":false},
+   "createdAt": {"notnull":true,"default":false},
+   "lastPushedAt": {"notnull":false,"default":false},
+   "kind": {"notnull":true,"default":true},
+   "platform": {"notnull":false,"default":false}
+  },
+  "ready_image_plans": {
+   "projectId": {"notnull":true,"default":false},
+   "provider": {"notnull":true,"default":false},
+   "organizationId": {"notnull":true,"default":false},
+   "plan": {"notnull":true,"default":false},
+   "recordedAt": {"notnull":true,"default":false},
+   "dueReason": {"notnull":false,"default":false},
+   "dueAt": {"notnull":false,"default":false}
+  },
+  "ready_images": {
+   "id": {"notnull":true,"default":false},
+   "projectId": {"notnull":true,"default":false},
+   "organizationId": {"notnull":true,"default":false},
+   "provider": {"notnull":true,"default":false},
+   "state": {"notnull":true,"default":false},
+   "ref": {"notnull":false,"default":false},
+   "reason": {"notnull":false,"default":false},
+   "error": {"notnull":false,"default":false},
+   "cpu": {"notnull":false,"default":false},
+   "memoryMb": {"notnull":false,"default":false},
+   "diskGb": {"notnull":false,"default":false},
+   "inputs": {"notnull":false,"default":false},
+   "detail": {"notnull":false,"default":false},
+   "createdAt": {"notnull":true,"default":false},
+   "heartbeatAt": {"notnull":true,"default":false},
+   "readyAt": {"notnull":false,"default":false},
+   "endedAt": {"notnull":false,"default":false}
+  },
+  "repositories": {
+   "id": {"notnull":true,"default":false},
+   "organizationId": {"notnull":true,"default":false},
+   "provider": {"notnull":true,"default":false},
+   "providerId": {"notnull":false,"default":false},
+   "owner": {"notnull":true,"default":false},
+   "name": {"notnull":true,"default":false},
+   "sshUrl": {"notnull":true,"default":false},
+   "defaultBranch": {"notnull":true,"default":false},
+   "private": {"notnull":true,"default":false},
+   "gitConnectionId": {"notnull":false,"default":false},
+   "createdAt": {"notnull":true,"default":false},
+   "updatedAt": {"notnull":true,"default":false},
+   "upstream": {"notnull":false,"default":false}
+  },
+  "repository_deploy_keys": {
+   "repositoryId": {"notnull":true,"default":false},
+   "cloneKeyId": {"notnull":true,"default":false},
+   "writeKeyId": {"notnull":true,"default":false},
+   "cloneHandle": {"notnull":true,"default":false},
+   "writeHandle": {"notnull":true,"default":false},
+   "createdAt": {"notnull":true,"default":false}
+  },
+  "resource_attachments": {
+   "id": {"notnull":true,"default":false},
+   "organizationId": {"notnull":true,"default":false},
+   "projectId": {"notnull":true,"default":false},
+   "name": {"notnull":true,"default":false},
+   "driver": {"notnull":true,"default":false},
+   "target": {"notnull":true,"default":false},
+   "access": {"notnull":true,"default":false},
+   "isolation": {"notnull":true,"default":false},
+   "source": {"notnull":true,"default":false},
+   "credentialHandles": {"notnull":true,"default":false},
+   "currentRevisionId": {"notnull":false,"default":false},
+   "publish": {"notnull":true,"default":false},
+   "storageLocationId": {"notnull":false,"default":false},
+   "enabled": {"notnull":true,"default":false},
+   "createdAt": {"notnull":true,"default":false},
+   "updatedAt": {"notnull":true,"default":false},
+   "onDemand": {"notnull":true,"default":true}
+  },
+  "resource_candidates": {
+   "id": {"notnull":true,"default":false},
+   "organizationId": {"notnull":true,"default":false},
+   "projectId": {"notnull":true,"default":false},
+   "taskId": {"notnull":true,"default":false},
+   "worldId": {"notnull":true,"default":false},
+   "worldGeneration": {"notnull":true,"default":false},
+   "attachmentId": {"notnull":true,"default":false},
+   "sourceKind": {"notnull":true,"default":false},
+   "sourcePath": {"notnull":false,"default":false},
+   "vaultItemId": {"notnull":false,"default":false},
+   "vaultField": {"notnull":false,"default":false},
+   "state": {"notnull":true,"default":false},
+   "createdAt": {"notnull":true,"default":false},
+   "resolvedAt": {"notnull":false,"default":false},
+   "resolvedBy": {"notnull":false,"default":false},
+   "error": {"notnull":false,"default":false}
+  },
+  "resource_leases": {
+   "id": {"notnull":true,"default":false},
+   "attachmentId": {"notnull":true,"default":false},
+   "revisionId": {"notnull":false,"default":false},
+   "taskId": {"notnull":true,"default":false},
+   "worldId": {"notnull":true,"default":false},
+   "worldGeneration": {"notnull":true,"default":false},
+   "access": {"notnull":true,"default":false},
+   "state": {"notnull":true,"default":false},
+   "sealedDriverRef": {"notnull":false,"default":false},
+   "createdAt": {"notnull":true,"default":false},
+   "expiresAt": {"notnull":false,"default":false},
+   "releasedAt": {"notnull":false,"default":false}
+  },
+  "resource_repository_files": {
+   "repository": {"notnull":true,"default":false},
+   "attachmentId": {"notnull":true,"default":false},
+   "organizationId": {"notnull":true,"default":false},
+   "storageLocationId": {"notnull":false,"default":false},
+   "kind": {"notnull":true,"default":false},
+   "name": {"notnull":true,"default":false},
+   "bytes": {"notnull":true,"default":false},
+   "content": {"notnull":false,"default":false},
+   "createdAt": {"notnull":true,"default":false}
+  },
+  "resource_revisions": {
+   "id": {"notnull":true,"default":false},
+   "attachmentId": {"notnull":true,"default":false},
+   "parentRevisionId": {"notnull":false,"default":false},
+   "engine": {"notnull":true,"default":false},
+   "sealedRef": {"notnull":true,"default":false},
+   "rootDigest": {"notnull":true,"default":false},
+   "bytes": {"notnull":true,"default":false},
+   "files": {"notnull":false,"default":false},
+   "metadata": {"notnull":false,"default":false},
+   "createdByTaskId": {"notnull":false,"default":false},
+   "storageLocationId": {"notnull":false,"default":false},
+   "createdAt": {"notnull":true,"default":false}
+  },
+  "resource_snapshot_chunks": {
+   "organizationId": {"notnull":true,"default":false},
+   "chunkId": {"notnull":true,"default":false},
+   "storageLocationId": {"notnull":false,"default":false},
+   "refs": {"notnull":true,"default":false},
+   "bytes": {"notnull":true,"default":false}
+  },
+  "runner_pools": {
+   "id": {"notnull":true,"default":false},
+   "organizationId": {"notnull":true,"default":false},
+   "name": {"notnull":true,"default":false},
+   "provider": {"notnull":true,"default":false},
+   "region": {"notnull":false,"default":false},
+   "mode": {"notnull":true,"default":false},
+   "capacity": {"notnull":true,"default":false},
+   "enabled": {"notnull":true,"default":false},
+   "createdAt": {"notnull":true,"default":false}
+  },
+  "saved_views": {
+   "id": {"notnull":true,"default":false},
+   "projectId": {"notnull":true,"default":false},
+   "name": {"notnull":true,"default":false},
+   "query": {"notnull":true,"default":false},
+   "icon": {"notnull":false,"default":false},
+   "ord": {"notnull":true,"default":false},
+   "createdAt": {"notnull":true,"default":false},
+   "organizationId": {"notnull":false,"default":false}
+  },
+  "scoped_token_projects": {
+   "tokenHash": {"notnull":true,"default":false},
+   "projectId": {"notnull":true,"default":false}
+  },
+  "scoped_tokens": {
+   "tokenHash": {"notnull":true,"default":false},
+   "tokenId": {"notnull":true,"default":false},
+   "json": {"notnull":true,"default":false},
+   "expiresAt": {"notnull":true,"default":false},
+   "revokedAt": {"notnull":false,"default":false},
+   "principal": {"notnull":false,"default":false},
+   "organizationId": {"notnull":false,"default":false}
+  },
+  "service_usage_counts": {
+   "meter": {"notnull":true,"default":false},
+   "day": {"notnull":true,"default":false},
+   "count": {"notnull":true,"default":true}
+  },
+  "settings": {
+   "scopeKey": {"notnull":true,"default":false},
+   "workflow": {"notnull":true,"default":false},
+   "json": {"notnull":true,"default":false}
+  },
+  "site_analytics": {
+   "day": {"notnull":true,"default":false},
+   "kind": {"notnull":true,"default":false},
+   "path": {"notnull":true,"default":false},
+   "source": {"notnull":true,"default":false},
+   "count": {"notnull":true,"default":true}
+  },
+  "site_salts": {
+   "day": {"notnull":true,"default":false},
+   "salt": {"notnull":true,"default":false}
+  },
+  "site_visitors": {
+   "day": {"notnull":true,"default":false},
+   "mark": {"notnull":true,"default":false},
+   "hash": {"notnull":true,"default":false}
+  },
+  "storage_locations": {
+   "id": {"notnull":true,"default":false},
+   "organizationId": {"notnull":true,"default":false},
+   "name": {"notnull":true,"default":false},
+   "kind": {"notnull":true,"default":false},
+   "config": {"notnull":true,"default":false},
+   "credentialHandle": {"notnull":false,"default":false},
+   "isDefault": {"notnull":true,"default":false},
+   "status": {"notnull":true,"default":false},
+   "lastCheckedAt": {"notnull":false,"default":false},
+   "lastError": {"notnull":false,"default":false},
+   "quotaBytes": {"notnull":false,"default":false},
+   "createdAt": {"notnull":true,"default":false},
+   "updatedAt": {"notnull":true,"default":false}
+  },
+  "storage_pack_gifts": {
+   "organizationId": {"notnull":true,"default":false},
+   "packs": {"notnull":true,"default":false},
+   "grantedBy": {"notnull":true,"default":false},
+   "grantedAt": {"notnull":true,"default":false}
+  },
+  "storage_upload_reservations": {
+   "uploadId": {"notnull":true,"default":false},
+   "organizationId": {"notnull":true,"default":false},
+   "storageLocationId": {"notnull":true,"default":false},
+   "bytes": {"notnull":true,"default":false},
+   "expiresAt": {"notnull":true,"default":false}
+  },
+  "subscription_billing_accounts": {
+   "organizationId": {"notnull":true,"default":false},
+   "provider": {"notnull":true,"default":false},
+   "customerId": {"notnull":false,"default":false},
+   "subscriptionId": {"notnull":false,"default":false},
+   "plan": {"notnull":true,"default":false},
+   "status": {"notnull":true,"default":false},
+   "seats": {"notnull":true,"default":false},
+   "storagePacks": {"notnull":true,"default":true},
+   "itemsJson": {"notnull":true,"default":false},
+   "currentPeriodEnd": {"notnull":false,"default":false},
+   "cancelAtPeriodEnd": {"notnull":true,"default":false},
+   "lastEventAt": {"notnull":true,"default":false},
+   "lastEventRank": {"notnull":true,"default":true},
+   "verifiedAt": {"notnull":false,"default":false},
+   "pastDueAt": {"notnull":false,"default":false},
+   "lastError": {"notnull":false,"default":false},
+   "createdAt": {"notnull":true,"default":false},
+   "updatedAt": {"notnull":true,"default":false},
+   "computePacks": {"notnull":true,"default":true}
+  },
+  "subscription_billing_checkouts": {
+   "provider": {"notnull":true,"default":false},
+   "checkoutId": {"notnull":true,"default":false},
+   "organizationId": {"notnull":true,"default":false},
+   "createdAt": {"notnull":true,"default":false},
+   "subscriptionId": {"notnull":false,"default":false},
+   "state": {"notnull":true,"default":true}
+  },
+  "subscription_billing_events": {
+   "provider": {"notnull":true,"default":false},
+   "eventId": {"notnull":true,"default":false},
+   "type": {"notnull":true,"default":false},
+   "createdAt": {"notnull":true,"default":false},
+   "processedAt": {"notnull":false,"default":false}
+  },
+  "subscription_billing_locks": {
+   "organizationId": {"notnull":true,"default":false},
+   "requestKey": {"notnull":true,"default":false},
+   "intentJson": {"notnull":false,"default":false},
+   "providerReference": {"notnull":true,"default":false},
+   "createdAt": {"notnull":true,"default":false}
+  },
+  "subscription_billing_requests": {
+   "requestKey": {"notnull":true,"default":false},
+   "organizationId": {"notnull":true,"default":false},
+   "operation": {"notnull":true,"default":false},
+   "requestHash": {"notnull":true,"default":false},
+   "responseJson": {"notnull":false,"default":false},
+   "createdAt": {"notnull":true,"default":false}
+  },
+  "subscription_gifts": {
+   "organizationId": {"notnull":true,"default":false},
+   "plan": {"notnull":true,"default":false},
+   "seats": {"notnull":false,"default":false},
+   "grantedBy": {"notnull":true,"default":false},
+   "grantedAt": {"notnull":true,"default":false}
+  },
+  "tags": {
+   "id": {"notnull":true,"default":false},
+   "projectId": {"notnull":true,"default":false},
+   "name": {"notnull":true,"default":false},
+   "parentId": {"notnull":false,"default":false},
+   "color": {"notnull":false,"default":false},
+   "kind": {"notnull":false,"default":false},
+   "description": {"notnull":false,"default":false},
+   "createdAt": {"notnull":true,"default":false}
+  },
+  "task_bookmarks": {
+   "taskId": {"notnull":true,"default":false},
+   "role": {"notnull":true,"default":false},
+   "messageId": {"notnull":true,"default":false},
+   "messageRole": {"notnull":true,"default":false},
+   "author": {"notnull":false,"default":false},
+   "authorLabel": {"notnull":true,"default":false},
+   "messageTs": {"notnull":true,"default":false},
+   "text": {"notnull":true,"default":false},
+   "createdBy": {"notnull":true,"default":false},
+   "createdAt": {"notnull":true,"default":false}
+  },
+  "task_confirmation": {
+   "taskId": {"notnull":true,"default":false},
+   "cycle": {"notnull":true,"default":false},
+   "policy": {"notnull":true,"default":false},
+   "createdAt": {"notnull":true,"default":false},
+   "satisfiedAt": {"notnull":false,"default":false}
+  },
+  "task_follows": {
+   "id": {"notnull":true,"default":false},
+   "taskId": {"notnull":true,"default":false},
+   "projectId": {"notnull":true,"default":false},
+   "filter": {"notnull":true,"default":false},
+   "once": {"notnull":true,"default":true},
+   "createdAt": {"notnull":true,"default":false}
+  },
+  "task_history": {
+   "id": {"notnull":true,"default":false},
+   "taskId": {"notnull":true,"default":false},
+   "ref": {"notnull":true,"default":false},
+   "ts": {"notnull":true,"default":false},
+   "kind": {"notnull":true,"default":false},
+   "who": {"notnull":true,"default":false},
+   "scope": {"notnull":true,"default":false},
+   "text": {"notnull":true,"default":false},
+   "digest": {"notnull":true,"default":false}
+  },
+  "task_history_fts": {
+   "scope": {"notnull":false,"default":false},
+   "who": {"notnull":false,"default":false},
+   "text": {"notnull":false,"default":false}
+  },
+  "task_history_fts_config": {
+   "k": {"notnull":true,"default":false},
+   "v": {"notnull":false,"default":false}
+  },
+  "task_history_fts_data": {
+   "id": {"notnull":true,"default":false},
+   "block": {"notnull":false,"default":false}
+  },
+  "task_history_fts_docsize": {
+   "id": {"notnull":true,"default":false},
+   "sz": {"notnull":false,"default":false}
+  },
+  "task_history_fts_idx": {
+   "segid": {"notnull":true,"default":false},
+   "term": {"notnull":true,"default":false},
+   "pgno": {"notnull":false,"default":false}
+  },
+  "task_history_state": {
+   "taskId": {"notnull":true,"default":false},
+   "steps": {"notnull":true,"default":true},
+   "conversation": {"notnull":false,"default":false},
+   "secrets": {"notnull":true,"default":true}
+  },
+  "task_intents": {
+   "id": {"notnull":true,"default":false},
+   "principalAttemptId": {"notnull":true,"default":false},
+   "committedAttemptId": {"notnull":false,"default":false},
+   "confirmer": {"notnull":false,"default":false},
+   "createdAt": {"notnull":true,"default":false}
+  },
+  "task_lists": {
+   "id": {"notnull":true,"default":false},
+   "projectId": {"notnull":true,"default":false},
+   "name": {"notnull":true,"default":false},
+   "createdAt": {"notnull":true,"default":false},
+   "ord": {"notnull":true,"default":false}
+  },
+  "task_status_seen": {
+   "taskId": {"notnull":true,"default":false},
+   "userId": {"notnull":true,"default":false},
+   "itemId": {"notnull":true,"default":false},
+   "at": {"notnull":true,"default":false},
+   "putAway": {"notnull":true,"default":true}
+  },
+  "task_subscribers": {
+   "taskId": {"notnull":true,"default":false},
+   "principalKey": {"notnull":true,"default":false},
+   "principal": {"notnull":true,"default":false},
+   "createdAt": {"notnull":true,"default":false}
+  },
+  "task_tags": {
+   "taskId": {"notnull":true,"default":false},
+   "tagId": {"notnull":true,"default":false}
+  },
+  "task_templates": {
+   "id": {"notnull":true,"default":false},
+   "organizationId": {"notnull":true,"default":false},
+   "projectId": {"notnull":true,"default":false},
+   "name": {"notnull":true,"default":false},
+   "workflow": {"notnull":true,"default":false},
+   "content": {"notnull":true,"default":false},
+   "createdBy": {"notnull":false,"default":false},
+   "createdAt": {"notnull":true,"default":false},
+   "updatedAt": {"notnull":true,"default":false}
+  },
+  "task_todos": {
+   "taskId": {"notnull":true,"default":false},
+   "id": {"notnull":true,"default":false},
+   "text": {"notnull":true,"default":false},
+   "body": {"notnull":false,"default":false},
+   "position": {"notnull":false,"default":false},
+   "owner": {"notnull":true,"default":false},
+   "done": {"notnull":true,"default":true},
+   "doneBy": {"notnull":false,"default":false},
+   "doneAt": {"notnull":false,"default":false},
+   "createdBy": {"notnull":true,"default":false},
+   "createdAt": {"notnull":true,"default":false},
+   "updatedAt": {"notnull":true,"default":false},
+   "deletedAt": {"notnull":false,"default":false},
+   "notice": {"notnull":false,"default":false},
+   "noticeBy": {"notnull":false,"default":false},
+   "section": {"notnull":false,"default":false},
+   "status": {"notnull":false,"default":false},
+   "grp": {"notnull":false,"default":false},
+   "note": {"notnull":false,"default":false},
+   "waitsOn": {"notnull":false,"default":false},
+   "changedAt": {"notnull":false,"default":false},
+   "sourceAt": {"notnull":false,"default":false},
+   "seenAllAt": {"notnull":false,"default":false},
+   "task": {"notnull":false,"default":false}
+  },
+  "tasks": {
+   "id": {"notnull":true,"default":false},
+   "projectId": {"notnull":true,"default":false},
+   "listId": {"notnull":true,"default":false},
+   "title": {"notnull":true,"default":false},
+   "workflow": {"notnull":true,"default":false},
+   "workflowVersion": {"notnull":true,"default":false},
+   "params": {"notnull":true,"default":false},
+   "createdAt": {"notnull":true,"default":false},
+   "ord": {"notnull":true,"default":false},
+   "parentTaskId": {"notnull":false,"default":false},
+   "lastView": {"notnull":false,"default":false},
+   "completedAt": {"notnull":false,"default":false},
+   "statusChangedAt": {"notnull":false,"default":false},
+   "createdBy": {"notnull":false,"default":false},
+   "assignee": {"notnull":false,"default":false},
+   "delegate": {"notnull":false,"default":false},
+   "confirmationPolicy": {"notnull":false,"default":false},
+   "createdVia": {"notnull":false,"default":false},
+   "titleManual": {"notnull":true,"default":true},
+   "credentialSelections": {"notnull":false,"default":false},
+   "conversation": {"notnull":false,"default":false},
+   "conversationRef": {"notnull":false,"default":false},
+   "intentId": {"notnull":false,"default":false},
+   "attemptNumber": {"notnull":false,"default":false},
+   "notes": {"notnull":false,"default":false},
+   "executionWorkflow": {"notnull":false,"default":false},
+   "num": {"notnull":false,"default":false}
+  },
+  "team_aliases": {
+   "teamId": {"notnull":true,"default":false},
+   "organizationId": {"notnull":true,"default":false},
+   "projectId": {"notnull":false,"default":false},
+   "slug": {"notnull":true,"default":false},
+   "createdAt": {"notnull":true,"default":false}
+  },
+  "team_memberships": {
+   "teamId": {"notnull":true,"default":false},
+   "userId": {"notnull":true,"default":false},
+   "role": {"notnull":true,"default":false},
+   "joinedAt": {"notnull":true,"default":false}
+  },
+  "teams": {
+   "id": {"notnull":true,"default":false},
+   "organizationId": {"notnull":true,"default":false},
+   "projectId": {"notnull":false,"default":false},
+   "name": {"notnull":true,"default":false},
+   "slug": {"notnull":true,"default":false},
+   "createdAt": {"notnull":true,"default":false}
+  },
+  "usage_admissions": {
+   "id": {"notnull":true,"default":false},
+   "organizationId": {"notnull":true,"default":false},
+   "projectId": {"notnull":true,"default":false},
+   "taskId": {"notnull":true,"default":false},
+   "kind": {"notnull":true,"default":false},
+   "provider": {"notnull":true,"default":false},
+   "model": {"notnull":false,"default":false},
+   "fundingSource": {"notnull":true,"default":false},
+   "state": {"notnull":true,"default":false},
+   "reservedCostMicros": {"notnull":true,"default":true},
+   "createdAt": {"notnull":true,"default":false},
+   "releasedAt": {"notnull":false,"default":false}
+  },
+  "usage_events": {
+   "id": {"notnull":true,"default":false},
+   "organizationId": {"notnull":true,"default":false},
+   "projectId": {"notnull":false,"default":false},
+   "taskId": {"notnull":false,"default":false},
+   "worldId": {"notnull":false,"default":false},
+   "provider": {"notnull":true,"default":false},
+   "kind": {"notnull":true,"default":false},
+   "quantity": {"notnull":true,"default":false},
+   "unit": {"notnull":true,"default":false},
+   "costMicros": {"notnull":true,"default":false},
+   "startedAt": {"notnull":true,"default":false},
+   "endedAt": {"notnull":true,"default":false},
+   "metadata": {"notnull":false,"default":false},
+   "fundingSource": {"notnull":true,"default":true},
+   "costClassification": {"notnull":true,"default":true}
+  },
+  "user_preferences": {
+   "userId": {"notnull":true,"default":false},
+   "defaultOrganizationId": {"notnull":false,"default":false},
+   "dismissed": {"notnull":false,"default":false}
+  },
+  "vault_entries": {
+   "handle": {"notnull":true,"default":false},
+   "scope": {"notnull":true,"default":false},
+   "blob": {"notnull":true,"default":false},
+   "previous": {"notnull":true,"default":true},
+   "unresolved": {"notnull":true,"default":true},
+   "version": {"notnull":true,"default":false},
+   "updatedAt": {"notnull":true,"default":false}
+  },
+  "vault_kek_canaries": {
+   "kek": {"notnull":true,"default":false},
+   "record": {"notnull":true,"default":false}
+  },
+  "vault_keyrings": {
+   "scope": {"notnull":true,"default":false},
+   "ring": {"notnull":true,"default":false},
+   "version": {"notnull":true,"default":false}
+  },
+  "vault_quarantine": {
+   "id": {"notnull":true,"default":false},
+   "handle": {"notnull":false,"default":false},
+   "scope": {"notnull":false,"default":false},
+   "record": {"notnull":true,"default":false},
+   "reason": {"notnull":true,"default":false},
+   "createdAt": {"notnull":true,"default":false}
+  },
+  "world_checkpoints": {
+   "id": {"notnull":true,"default":false},
+   "worldId": {"notnull":true,"default":false},
+   "generation": {"notnull":true,"default":false},
+   "projectId": {"notnull":true,"default":false},
+   "manifest": {"notnull":true,"default":false},
+   "createdAt": {"notnull":true,"default":false}
+  },
+  "world_instances": {
+   "worldId": {"notnull":true,"default":false},
+   "generation": {"notnull":true,"default":false},
+   "handle": {"notnull":true,"default":false},
+   "state": {"notnull":true,"default":false},
+   "createdAt": {"notnull":true,"default":false},
+   "updatedAt": {"notnull":true,"default":false}
+  },
+  "world_leases": {
+   "id": {"notnull":true,"default":false},
+   "runnerPoolId": {"notnull":true,"default":false},
+   "organizationId": {"notnull":true,"default":false},
+   "projectId": {"notnull":true,"default":false},
+   "taskId": {"notnull":true,"default":false},
+   "worldId": {"notnull":true,"default":false},
+   "cpu": {"notnull":true,"default":false},
+   "memoryMb": {"notnull":true,"default":false},
+   "gpu": {"notnull":true,"default":false},
+   "priority": {"notnull":true,"default":false},
+   "state": {"notnull":true,"default":false},
+   "createdAt": {"notnull":true,"default":false},
+   "acquiredAt": {"notnull":false,"default":false},
+   "releasedAt": {"notnull":false,"default":false},
+   "queuedSince": {"notnull":false,"default":false}
+  },
+  "world_provider_connections": {
+   "id": {"notnull":true,"default":false},
+   "organizationId": {"notnull":true,"default":false},
+   "provider": {"notnull":true,"default":false},
+   "name": {"notnull":true,"default":false},
+   "credentialHandle": {"notnull":true,"default":false},
+   "config": {"notnull":true,"default":false},
+   "enabled": {"notnull":true,"default":false},
+   "status": {"notnull":true,"default":false},
+   "lastCheckedAt": {"notnull":false,"default":false},
+   "lastError": {"notnull":false,"default":false},
+   "createdAt": {"notnull":true,"default":false},
+   "updatedAt": {"notnull":true,"default":false},
+   "limits": {"notnull":false,"default":false}
+  },
+  "world_usage": {
+   "taskId": {"notnull":true,"default":false},
+   "generation": {"notnull":true,"default":false},
+   "projectId": {"notnull":true,"default":false},
+   "provider": {"notnull":true,"default":false},
+   "cpu": {"notnull":false,"default":false},
+   "memoryMb": {"notnull":false,"default":false},
+   "diskGb": {"notnull":false,"default":false},
+   "auto": {"notnull":true,"default":true},
+   "peakMemoryMb": {"notnull":false,"default":false},
+   "peakDiskMb": {"notnull":false,"default":false},
+   "peakLoadCenti": {"notnull":false,"default":false},
+   "memoryKills": {"notnull":true,"default":true},
+   "outOfMemory": {"notnull":true,"default":true},
+   "outOfDisk": {"notnull":true,"default":true},
+   "startedAt": {"notnull":true,"default":false},
+   "updatedAt": {"notnull":true,"default":false}
+  }
+ }
+}
