@@ -11,7 +11,8 @@
 //     Checked by version (never shown as current once tavya has newer), not
 //     fetched again when it changes, and evicted least recently used first
 //     when a pin, another cached file or a lower limit needs the room. Files
-//     over a share of the limit (CACHE_SHARE) and task views are not cached.
+//     over a share of the limit (CACHE_SHARE) or over CACHE_MAX_FILE, and task
+//     views, are not cached.
 //
 // A pin is (project, view: default or `branch:<name>`, path, file or folder).
 // The server never learns what is pinned: one POST /api/offline-files/check
@@ -51,8 +52,12 @@
   const READ_CHUNK = MiB;
   /** Default limit: phones keep less than computers. */
   const DEFAULT_LIMIT = { phone: 2 * GiB, desktop: 10 * GiB };
-  /** A cached file may take at most this share of the limit (one video must not empty the cache). */
+  /** A cached file may take at most this share of the limit (one video must not empty the cache)… */
   const CACHE_SHARE = 0.1;
+  /** …and at most this much: the plugin downloads an opened file a second time (the viewer's bytes
+   * never reach it), so on a phone's data plan only what people reopen (photos, documents, PDFs,
+   * code) is worth it. Bigger files are kept by choosing Keep on this device. */
+  const CACHE_MAX_FILE = 25 * MiB;
 
   // ── where pins live ───────────────────────────────────────────────────────
   // IndexedDB `tavya-offline`: `pins` (by id), `meta` (owner, limit,
@@ -450,7 +455,7 @@
     }
 
     // ── the cache of opened files ───────────────────────────────────────────
-    const cacheBound = async () => Math.floor((await limit()) * cacheShare);
+    const cacheBound = async () => Math.min(Math.floor((await limit()) * cacheShare), CACHE_MAX_FILE);
     function checkOf(place) {
       return { projectId: place.projectId, path: place.path, ...(branchOf(place.view) ? { branch: branchOf(place.view) } : {}),
         revision: place.cached ? place.files[0].version : place.pending?.revision ?? place.revision ?? '' };
@@ -754,5 +759,5 @@
     };
   }
 
-  globalThis.KarmaxOffline = { create, idbStore, memoryStore, pinId, branchOf, formatBytes, unreachable, DEFAULT_LIMIT, CACHE_SHARE, DB_VERSION };
+  globalThis.KarmaxOffline = { create, idbStore, memoryStore, pinId, branchOf, formatBytes, unreachable, DEFAULT_LIMIT, CACHE_SHARE, CACHE_MAX_FILE, DB_VERSION };
 })();

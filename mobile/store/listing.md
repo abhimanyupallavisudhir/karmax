@@ -58,7 +58,7 @@ ON YOUR PHONE
 • Get a notification when an agent needs you or a task is ready for review.
 • Share links, text, photos and files from any app into a new task, or add them to one you already have.
 • Ask hands-free: make tavya your digital assistant app, or use its Quick Settings tile or home-screen widget, which also shows how many tasks wait on you.
-• Keep project files on your phone: read them, and edit text, without a connection; files you open stay there too until the space is needed.
+• Keep project files on your phone, offline: read them and edit text without a connection. Files you open stay too, until space is needed.
 • Sign in with your existing account in your phone's browser.
 
 The work keeps running in the cloud while your phone is in your pocket. You need a tavya account; you can create one when you sign in.
@@ -118,7 +118,7 @@ ON YOUR IPHONE AND IPAD
 • Get a notification when an agent needs you or a task is ready for review.
 • Share links, text, photos and files from any app into a new task, or add them to one you already have.
 • Ask hands-free: “Hey Siri, ask tavya”, “New task in tavya” and “What’s for me in tavya” work from Siri, Spotlight and the Shortcuts app.
-• Keep project files on your phone: read them, and edit text, without a connection; files you open stay there too until the space is needed.
+• Keep project files on your phone, offline: read them and edit text without a connection. Files you open stay too, until space is needed.
 • Sign in with your existing account in the system's sign-in sheet.
 
 The work keeps running in the cloud while your phone is in your pocket. You need a tavya account; you can create one when you sign in.

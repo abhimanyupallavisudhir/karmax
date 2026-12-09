@@ -414,7 +414,16 @@ test('a file over the per-file bound, of a task view, or that won’t fit, is no
   // 10% of the limit: 200 bytes.
   assert.equal((await w.engine.cacheOpened(w.opened('big'))).skipped, 'large');
   assert.equal((await w.engine.cacheOpened(w.opened('small', { view: 'task:12' }))).skipped, 'view');
+  // However big the limit, no more than 25 MiB: an opened file is downloaded twice (the viewer's bytes, then the cache's).
+  await w.engine.setLimit(10 * 1024 ** 3);
+  assert.equal(load().CACHE_MAX_FILE, 25 * 1024 ** 2);
+  assert.equal((await w.engine.cacheOpened({ projectId: 'p', path: 'video.mp4', version: 'v-video', size: 30 * 1024 ** 2 })).skipped, 'large');
+  assert.equal((await w.engine.cacheOpened({ projectId: 'p', path: 'video.mp4', version: 'v-video', size: 25 * 1024 ** 2 + 1 })).skipped, 'large');
   assert.equal(w.plugin.downloads.length, 0);
+  // Exactly 25 MiB is within the bound: it goes to the plugin (which finds no such file here).
+  assert.equal((await w.engine.cacheOpened({ projectId: 'p', path: 'video.mp4', version: 'v-video', size: 25 * 1024 ** 2 })).failed, 'missing');
+  w.plugin.downloads.length = 0;
+  await w.engine.setLimit(2000);
   // Branch views are cached (as they are kept).
   await w.engine.cacheOpened(w.opened('small', { view: 'branch:dev' }));
   assert.equal(w.engine.cachedFor('p', 'branch:dev', 'small').files[0].hash, sha('y'.repeat(100)));
