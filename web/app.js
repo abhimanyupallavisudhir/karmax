@@ -20003,10 +20003,20 @@ function statusReplyState(v) {
   if (!followUp || (followUp.roles?.length && !followUp.roles.includes('do'))) return 'hidden';
   return followUp.enabled ? 'enabled' : 'disabled';
 }
+// On the card, a faint icon at the row's end; in the overlay, a full button in
+// the open item's foot, beside Mark as seen (the overlay's rows have no icon).
 function statusReplyButton(item, reply, where) {
   if (reply === 'hidden' || String(item.id).startsWith('pending-')) return '';
   const open = S.statusReply?.itemId === item.id && S.statusReply.where === where;
-  return `<button type="button" class="status-reply${open ? ' on' : ''}" data-status-reply="${esc(item.id)}" title="${where === 'overlay' ? 'Reply (R)' : 'Reply'}" aria-label="${esc(`Reply: ${item.title}`)}" aria-expanded="${open}"${reply === 'disabled' ? ' disabled' : ''}>${ICON.reply}</button>`;
+  const overlay = where === 'overlay';
+  return `<button type="button" class="${overlay ? 'btn sm status-reply-btn' : 'status-reply'}${open ? ' on' : ''}" data-status-reply="${esc(item.id)}" title="${overlay ? 'Reply (R)' : 'Reply'}" aria-label="${esc(`Reply: ${item.title}`)}" aria-expanded="${open}"${reply === 'disabled' ? ' disabled' : ''}>${overlay ? 'Reply' : ICON.reply}</button>`;
+}
+// Where the keyboard goes when a box closes or sends: the item's Reply, else
+// (the overlay's item folded, opened with R) its row.
+function focusStatusReplyOrigin(where, itemId) {
+  const scope = where === 'overlay' ? document.getElementById('status-overlay') : document.getElementById('task-status');
+  (scope?.querySelector(`[data-status-reply="${CSS.escape(itemId)}"]:not([disabled])`)
+    || (where === 'overlay' ? scope?.querySelector(`.todo-ov-item[data-todo-id="${CSS.escape(itemId)}"]`) : null))?.focus({ preventScroll: true });
 }
 const statusReplyDraftKey = (taskId, itemId) => `${taskId}/status:${itemId}`;
 // The item's reply box when it is open here, else its "Sent" moment.
@@ -20065,8 +20075,7 @@ function closeStatusReply() {
   if (!open) return;
   S.statusReply = null;
   repaintStatusReply();
-  const scope = open.where === 'overlay' ? document.getElementById('status-overlay') : document.getElementById('task-status');
-  scope?.querySelector(`[data-status-reply="${CSS.escape(open.itemId)}"]`)?.focus({ preventScroll: true });
+  focusStatusReplyOrigin(open.where, open.itemId);
 }
 async function sendStatusReply(v, item, box) {
   const field = box?.querySelector('textarea');
@@ -20089,8 +20098,7 @@ async function sendStatusReply(v, item, box) {
     S.statusReplySent = { taskId: v.taskId, itemId: item.id, messageId: result?.message?.id, queued, at };
     const where = box.dataset.where;
     repaintStatusReply();
-    const scope = where === 'overlay' ? document.getElementById('status-overlay') : document.getElementById('task-status');
-    scope?.querySelector(`[data-status-reply="${CSS.escape(item.id)}"]`)?.focus({ preventScroll: true });
+    focusStatusReplyOrigin(where, item.id);
     setTimeout(refreshTask, 250);
     setTimeout(refreshTasks, 400);
     setTimeout(() => { if (S.statusReplySent?.at === at) { S.statusReplySent = null; repaintStatusReply(); } }, STATUS_REPLY_SENT_MS);
@@ -20522,11 +20530,10 @@ function todoOverlayItemHtml(v, item, state) {
   else if (expanded) {
     const form = derived && item.form && !todoClosed(item) && item.mayDecide !== false
       ? withMessageForms(renderMarkdown(`\`\`\`form\n${item.form}\n\`\`\``), { key: `todo:${item.id}`, live: true, askId: item.id }, v) : '';
-    const act = derived && !todoClosed(item) && item.mayDecide !== false && !form
-      ? (item.kind === 'question' || item.kind === 'attention'
-        ? (reply === 'hidden' ? '' : `<button type="button" class="btn sm" data-status-reply="${esc(item.id)}"${reply === 'disabled' ? ' disabled' : ''}>Reply</button>`)
-        // Decided right here, through the request's own routes.
-        : item.actions?.length ? item.actions.map((action, index) => `<button type="button" class="btn sm${action.primary ? ' primary' : ''}" data-todo-action="${index}" data-todo-of="${esc(item.id)}"${action.tip ? ` title="${esc(action.tip)}"` : ''}>${esc(action.label)}</button>`).join('')
+    // A question's answer is its Reply (below), like any item's.
+    const act = derived && !todoClosed(item) && item.mayDecide !== false && !form && item.kind !== 'question' && item.kind !== 'attention'
+      // Decided right here, through the request's own routes.
+      ? (item.actions?.length ? item.actions.map((action, index) => `<button type="button" class="btn sm${action.primary ? ' primary' : ''}" data-todo-action="${index}" data-todo-of="${esc(item.id)}"${action.tip ? ` title="${esc(action.tip)}"` : ''}>${esc(action.label)}</button>`).join('')
         : item.path ? `<a class="btn sm" data-spa href="${esc(item.path)}" data-todo-go>Open</a>` : '') : '';
     const waiting = muted && item.waitingOn ? `<span class="setting-muted">Waiting on ${esc(item.waitingOn)}</span>` : '';
     const own = item.mine && !derived
@@ -20535,13 +20542,16 @@ function todoOverlayItemHtml(v, item, state) {
       ? `<button type="button" class="btn sm" data-status-seen="${esc(item.id)}">Mark as seen</button>`
       : `<button type="button" class="btn sm ghost" data-status-unseen="${esc(item.id)}" title="Show it as new again">Mark as new</button>`) : '';
     const picker = section === 'work' && !derived ? statusPickerHtml(item, state) : '';
+    // Reply and Mark as seen wrap as one: never apart on a narrow screen.
+    const replyAndSeen = [statusReplyButton(item, reply, 'overlay'), seen].filter(Boolean);
+    const replyAndSeenHtml = replyAndSeen.length > 1 ? `<span class="status-foot-pair">${replyAndSeen.join('')}</span>` : replyAndSeen.join('');
     const note = item.note && ['blocked', 'dropped'].includes(item.status) ? `<div class="status-detail-note" data-status="${esc(item.status)}">${esc(item.note)}</div>` : '';
     const meta = [by && `<span class="todo-meta">${esc(by)}</span>`, statusFromHtml(item)].filter(Boolean).join('');
     detail = `<div class="todo-detail">
       ${note}${item.status === 'blocked' ? statusWaitsOnHtml(v, item) : ''}${statusByTaskHtml(item)}
       ${item.body ? todoMarkdownHtml(item.body) : ''}
       ${form ? `<div class="todo-form" data-form-author="${esc(item.formAuthor || '')}">${form}</div>` : ''}
-      <div class="todo-detail-foot">${picker}${act}${seen}${waiting}${avatarDecisionHtml(item.avatarDecision)}${meta}<span class="q-spacer"></span>${own}</div>
+      <div class="todo-detail-foot">${picker}${act}${replyAndSeenHtml}${waiting}${avatarDecisionHtml(item.avatarDecision)}${meta}<span class="q-spacer"></span>${own}</div>
     </div>`;
   }
   const key = JSON.stringify([item.id, item.title, item.body, item.done, item.status, item.note, item.waitsOn, item.task, item.taskLink?.path, item.dismissed?.at, item.replaced?.at, item.withdrawn?.at,
@@ -20554,8 +20564,7 @@ function todoOverlayItemHtml(v, item, state) {
       ${draggable ? '<span class="todo-grip" title="Drag to reorder (Alt+↑/↓)" aria-hidden="true">⋮⋮</span>' : '<span class="todo-grip-gap"></span>'}
       ${todoMarkHtml(item, 'overlay')}
       <button type="button" class="todo-ov-title" data-todo-toggle="${esc(item.id)}" tabindex="-1"${muted && item.waitingOn ? ` title="${esc(`Waiting on ${item.waitingOn}`)}"` : ''}>${esc(item.title)}</button>
-      ${statusTagsHtml(item, 'overlay')}
-      ${statusReplyButton(item, reply, 'overlay')}${dismiss}
+      ${statusTagsHtml(item, 'overlay')}${dismiss}
       <span class="todo-chevron" aria-hidden="true">${expanded ? '▾' : '▸'}</span>
     </div>
     ${detail}${statusReplyHtml(v, item, 'overlay')}
@@ -20969,7 +20978,7 @@ function wireTodoOverlay(host) {
       focusRow(event.key === 'Home' ? all[0] : all.at(-1));
     } else if (row && event.target === row && (event.key === 'r' || event.key === 'R') && !event.metaKey && !event.ctrlKey && !event.altKey) {
       event.preventDefault();
-      row.querySelector(':scope > .todo-ov-row .status-reply:not([disabled])')?.click();
+      openStatusReply(v(), todoOverlayItem(row.dataset.todoId), 'overlay');
     } else if (row && event.target === row && event.key === 'Enter') {
       event.preventDefault();
       toggle(row.dataset.todoId);
