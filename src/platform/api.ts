@@ -1,4 +1,6 @@
 import { reviewedBy } from '../domain/sub-task-responses.js';
+import { featureEnabled } from './early-access.js';
+import { CONCURRENT_AGENTS_FLAG } from '../config/feature-flags.js';
 import * as __asyncCollections from '../util/async-collections.js';
 import { CEO_KEY, RETIRE_NEEDS_PERSON, RETIRE_NOT_CANCEL, RETIRE_TARGET, retireLabel } from '../domain/coordinator.js';
 import { cleanedReviewFiles } from '../domain/changed-files.js';
@@ -2827,6 +2829,7 @@ export class KarmaxApi {
     input.delegationId = delegation?.id;
     input.authorizationProfile = authorization.profileId;
     input.resolveAgentEnabled = RESOLVE_AGENT_ENABLED;
+    if (await featureEnabled(this.deps.store, project.organizationId, CONCURRENT_AGENTS_FLAG)) input.concurrentAgents = true;
     input.intentId = task.intentId ?? task.id;
     if (args.profiles) input.profiles = args.profiles;
     const initialImages = taskOverrides.images as ImageRef[] | undefined;
@@ -3219,6 +3222,7 @@ export class KarmaxApi {
     input.delegationId = auth?.delegationId;
     input.authorizationProfile = auth?.profileId ?? 'legacy';
     input.resolveAgentEnabled = RESOLVE_AGENT_ENABLED;
+    if (await featureEnabled(this.deps.store, project.organizationId, CONCURRENT_AGENTS_FLAG)) input.concurrentAgents = true;
     input.intentId = task.intentId ?? task.id;
     if (profiles) input.profiles = profiles as Record<string, string>;
     if ((images as ImageRef[] | undefined)?.length) input.images = images as ImageRef[];
