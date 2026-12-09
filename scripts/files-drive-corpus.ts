@@ -79,6 +79,15 @@ export function content(seed: string, file: string, size: number, version = ''):
   return crypto.createCipheriv('aes-256-ctr', key, Buffer.alloc(16)).update(Buffer.alloc(size));
 }
 
+/** Bytes [start, start + length) of a file: the keystream seeked to its block (CTR counter = start / 16). */
+export function contentRange(seed: string, file: string, start: number, length: number, version = ''): Buffer {
+  const key = crypto.createHash('sha256').update(`${seed}\0${file}\0${version}`).digest();
+  const iv = Buffer.alloc(16);
+  iv.writeBigUInt64BE(BigInt(Math.floor(start / 16)), 8);
+  const skip = start % 16;
+  return crypto.createCipheriv('aes-256-ctr', key, iv).update(Buffer.alloc(skip + length)).subarray(skip);
+}
+
 /** Write a file's bytes in 64 MiB pieces (a 5 GiB file never sits in memory). */
 function writeContent(target: string, seed: string, file: string, size: number, version = ''): void {
   fs.mkdirSync(path.dirname(target), { recursive: true });

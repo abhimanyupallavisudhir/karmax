@@ -36,7 +36,7 @@ import { forgetReads, RESTIC_ENGINE, type Repository } from '../src/world/restic
 import { ProjectFiles } from '../src/world/project-files.js';
 import { diffTrees } from '../src/world/restic-native/index.js';
 import { RESTIC_VERSION } from '../src/world/restic.js';
-import { buildCorpus, content, type Corpus } from './files-drive-corpus.js';
+import { buildCorpus, contentRange, type Corpus } from './files-drive-corpus.js';
 
 const { values } = parseArgs({ options: { dir: { type: 'string' }, scale: { type: 'string', default: '1' }, seed: { type: 'string', default: 'tavya' },
   runs: { type: 'string', default: '3' }, out: { type: 'string' } } });
@@ -102,7 +102,7 @@ async function adopt(kind: string, name: string, file: string) {
 }
 const { a, b } = corpus.snapshots;
 const bigSize = Math.round(5 * 1024 * MiB * corpus.scale);
-const expectedTail = crypto.createHash('sha256').update(content(corpus.seed, corpus.folders.big, bigSize).subarray(bigSize - MiB)).digest('hex');
+const expectedTail = crypto.createHash('sha256').update(contentRange(corpus.seed, corpus.folders.big, bigSize - MiB, MiB)).digest('hex');
 
 // Cold also means the disk: the kernel's page cache is dropped before each cold
 // run where this user may (sudo without a password), so packs come off the disk
