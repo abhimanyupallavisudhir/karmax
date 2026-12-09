@@ -305,7 +305,7 @@ export class ResourceRepositoryServer {
       try { body = await objects.get(key); }
       catch (error) {
         // Missing for good: restic gives up at once instead of retrying.
-        if (missing(error)) throw new HttpError(404, 'not found');
+        if (objectMissing(error)) throw new HttpError(404, 'not found');
         throw error;
       }
     }
@@ -436,7 +436,8 @@ async function readBody(req: http.IncomingMessage, declared: number): Promise<Bu
   return Buffer.concat(chunks, received);
 }
 
-function missing(error: unknown): boolean {
+/** Whether a store's error means the object is not there (for good). */
+export function objectMissing(error: unknown): boolean {
   return (error as NodeJS.ErrnoException)?.code === 'ENOENT' || /\(404\)/.test(error instanceof Error ? error.message : '');
 }
 

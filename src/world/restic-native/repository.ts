@@ -1,0 +1,314 @@
+import { Readable } from 'node:stream';
+import { isFastKey, openKeyFile, type ResticKeyFile } from '../restic-keys.js';
+import { BlobIndex, type IndexEntry, type IndexFile } from './blob-index.js';
+import { RepositoryFileMissing, type RepositoryBackend } from './backend.js';
+import { masterKeyOf, sha256, type CipherKey } from './crypto.js';
+import { blobSize, openBlob, openUnpacked, RepositoryIntegrityError, type BlobType } from './format.js';
+
+/**
+ * A restic repository read in-process (wiki features/resource-storage §
+ * Native reader): no restic process, no key derivation per command, only the
+ * files a read needs. Opened once with its password (a fast key first), then
+ * kept: its index in memory, loaded incrementally; trees cached by id (they
+ * never change); file bytes fetched blob by blob, by range, so a read of the
+ * end of a large file fetches only the blobs it covers.
+ */
+
+/** `config` (design doc, "Repository Layout"). */
+export interface RepositoryConfig { version: number; id: string; chunker_polynomial: string }
+
+/** A snapshot file's JSON (the fields tavya reads). */
+export interface Snapshot { time: string; tree: string; paths?: string[]; hostname?: string; parent?: string; [field: string]: unknown }
+
+/** One node of a tree blob, as restic stores it. */
+export interface TreeNode {
+  name: string; type: 'dir' | 'file' | 'symlink' | 'dev' | 'chardev' | 'fifo' | 'socket' | 'irregular' | string;
+  mode?: number; mtime?: string; atime?: string; ctime?: string; uid?: number; gid?: number; user?: string; group?: string;
+  inode?: number; device_id?: number; size?: number; links?: number; linktarget?: string; linktarget_raw?: string;
+  content?: string[] | null; subtree?: string | null; [field: string]: unknown;
+}
+
+/** What a repository did since it was opened: what benchmarks and tests count. */
+export interface ReaderStats { indexFiles: number; trees: number; blobs: number; requests: number; bytes: number }
+
+/** Coalesced reads of adjacent blobs stop at this many bytes. */
+const GROUP_BYTES = 16 * 1024 * 1024;
+/** Reads of a file kept in flight ahead of the one being sent. */
+const READ_AHEAD = 3;
+/** Index files read at once. */
+const INDEX_READS = 8;
+
+/** Trees parsed, kept across repositories by id, up to a byte budget
+ * (`KARMAX_RESTIC_NATIVE_TREE_MB`, default 128; a tree's weight is its JSON's
+ * length, the parsed nodes take about twice that). */
+class TreeCache {
+  private entries = new Map<string, { nodes: TreeNode[]; weight: number }>();
+  private total = 0;
+  constructor(private budget: () => number) {}
+  get(key: string): TreeNode[] | undefined {
+    const hit = this.entries.get(key);
+    if (!hit) return undefined;
+    this.entries.delete(key);
+    this.entries.set(key, hit);
+    return hit.nodes;
+  }
+  set(key: string, nodes: TreeNode[], weight: number): void {
+    if (this.entries.has(key)) return;
+    this.entries.set(key, { nodes, weight });
+    this.total += weight;
+    const budget = this.budget();
+    for (const [old, entry] of this.entries) {
+      if (this.total <= budget || old === key) break;
+      this.entries.delete(old);
+      this.total -= entry.weight;
+    }
+  }
+  get bytes(): number { return this.total; }
+  clear(): void { this.entries.clear(); this.total = 0; }
+}
+export const treeCache = new TreeCache(() => Number(process.env.KARMAX_RESTIC_NATIVE_TREE_MB || 128) * 1024 * 1024);
+
+export class NativeRepository {
+  readonly stats: ReaderStats = { indexFiles: 0, trees: 0, blobs: 0, requests: 0, bytes: 0 };
+  private refreshing?: Promise<void>;
+  private loading = new Map<string, Promise<TreeNode[]>>();
+
+  private constructor(readonly backend: RepositoryBackend, private readonly key: CipherKey, readonly config: RepositoryConfig,
+    private index: BlobIndex, readonly keyName: string) {}
+
+  /** Open a repository with its password. Keys are tried in this order: the
+   * hint (the repository's fast key), other fast keys, then the rest (each of
+   * those costs restic's scrypt, ~0.5 s). Refused, without saying more, when
+   * none opens. */
+  static async open(backend: RepositoryBackend, password: string, options: { keyHint?: string } = {}): Promise<NativeRepository> {
+    const names = await backend.list('keys');
+    const hinted = options.keyHint && names.includes(options.keyHint) ? [options.keyHint] : [];
+    const keys: Array<{ name: string; file: ResticKeyFile }> = [];
+    let master: CipherKey | undefined;
+    let used = '';
+    const tryKey = async (name: string, file: ResticKeyFile) => {
+      const opened = await openKeyFile(file, password).catch(() => undefined);
+      if (opened) { master = masterKeyOf(opened); used = name; }
+    };
+    for (const name of hinted) {
+      const file = await readKey(backend, name);
+      if (file) await tryKey(name, file);
+    }
+    if (!master) {
+      for (const name of names) {
+        if (hinted.includes(name)) continue;
+        const file = await readKey(backend, name);
+        if (file) keys.push({ name, file });
+      }
+      keys.sort((a, b) => Number(isFastKey(b.file)) - Number(isFastKey(a.file)));
+      for (const { name, file } of keys) { await tryKey(name, file); if (master) break; }
+    }
+    if (!master) throw new RepositoryKeyError();
+    const config = openUnpacked<RepositoryConfig>(master, await backend.read('config', 'config'), 'the configuration');
+    if (config.version !== 1 && config.version !== 2) throw new RepositoryIntegrityError(`unsupported repository version ${config.version}`);
+    const repository = new NativeRepository(backend, master, config, new BlobIndex(), used);
+    await repository.refreshIndex();
+    return repository;
+  }
+
+  /** Bytes the in-memory index holds. */
+  indexBytes(): number { return this.index.bytes(); }
+  get blobCount(): number { return this.index.size; }
+
+  /** Read the index files not read yet. Index files are immutable and named
+   * by their content, so only new ones are read; one that disappeared (a prune
+   * rewrote the index) means the index is read again from scratch. */
+  refreshIndex(): Promise<void> {
+    if (this.refreshing) return this.refreshing;
+    this.refreshing = (async () => {
+      const names = await this.backend.list('index');
+      const present = new Set(names);
+      const rebuild = [...this.index.loaded].some((name) => !present.has(name));
+      const index = rebuild ? new BlobIndex() : this.index;
+      const fresh = names.filter((name) => !index.loaded.has(name));
+      const files: Array<[string, IndexFile]> = [];
+      for (let at = 0; at < fresh.length; at += INDEX_READS) {
+        files.push(...await Promise.all(fresh.slice(at, at + INDEX_READS).map(async (name): Promise<[string, IndexFile]> => {
+          const data = await this.backend.read('index', name);
+          this.stats.indexFiles++; this.stats.requests++; this.stats.bytes += data.length;
+          return [name, openUnpacked<IndexFile>(this.key, data, 'an index file')];
+        })));
+      }
+      // Sorted, so which copy of a blob stored twice is used does not depend on timing.
+      files.sort((a, b) => a[0] < b[0] ? -1 : 1);
+      for (const [name, file] of files) index.addIndexFile(name, file);
+      this.index = index;
+    })().finally(() => { this.refreshing = undefined; });
+    return this.refreshing;
+  }
+
+  /** Where a blob is; the index is read again once if it is not known (it
+   * may have been saved since). */
+  async entry(id: string): Promise<IndexEntry> {
+    let entry = this.index.lookup(id);
+    if (!entry) { await this.refreshIndex(); entry = this.index.lookup(id); }
+    if (!entry) throw new RepositoryIntegrityError('a blob is missing from the index');
+    return entry;
+  }
+
+  /** A snapshot file. */
+  async snapshot(id: string): Promise<Snapshot> {
+    if (!/^[0-9a-f]{64}$/.test(id)) throw new RepositoryFileMissing('snapshots');
+    const data = await this.backend.read('snapshots', id);
+    this.stats.requests++; this.stats.bytes += data.length;
+    const snapshot = openUnpacked<Snapshot>(this.key, data, 'a snapshot');
+    if (typeof snapshot.tree !== 'string') throw new RepositoryIntegrityError('a snapshot without a tree');
+    return snapshot;
+  }
+
+  /** Every snapshot id. */
+  snapshots(): Promise<string[]> { return this.backend.list('snapshots'); }
+
+  /** One blob's plaintext, checked against its id. */
+  async blob(id: string, type?: BlobType): Promise<Buffer> {
+    const entry = await this.entry(id);
+    if (type && entry.type !== type) throw new RepositoryIntegrityError(`a ${type} blob is stored as ${entry.type}`);
+    const [plain] = await this.fetch([{ id, entry }]);
+    return plain!;
+  }
+
+  /** The nodes of a tree, kept by id (`treeCache`). */
+  async tree(id: string): Promise<TreeNode[]> {
+    const key = `${this.config.id}:${id}`;
+    const known = treeCache.get(key);
+    if (known) return known;
+    const pending = this.loading.get(key);
+    if (pending) return pending;
+    const load = (async () => {
+      const plain = await this.blob(id, 'tree');
+      this.stats.trees++;
+      const parsed = JSON.parse(plain.toString('utf8')) as { nodes?: TreeNode[] | null };
+      const nodes = Array.isArray(parsed.nodes) ? parsed.nodes : [];
+      treeCache.set(key, nodes, plain.length);
+      return nodes;
+    })().finally(() => this.loading.delete(key));
+    this.loading.set(key, load);
+    return load;
+  }
+
+  /** The node at `segments` under the tree `root` (none for the root itself,
+   * or when nothing is there). */
+  async node(root: string, segments: readonly string[]): Promise<TreeNode | undefined> {
+    let tree = root;
+    for (let at = 0; at < segments.length; at++) {
+      const node = (await this.tree(tree)).find((candidate) => candidate.name === segments[at]);
+      if (!node) return undefined;
+      if (at === segments.length - 1) return node;
+      if (node.type !== 'dir' || typeof node.subtree !== 'string') return undefined;
+      tree = node.subtree;
+    }
+    return undefined;
+  }
+
+  /** The id of the folder's tree at `segments` under `root` ('' segments: root). */
+  async subtree(root: string, segments: readonly string[]): Promise<string | undefined> {
+    if (!segments.length) return root;
+    const node = await this.node(root, segments);
+    return node?.type === 'dir' && typeof node.subtree === 'string' ? node.subtree : undefined;
+  }
+
+  /** A file's size from its content blobs (what its bytes add up to). */
+  async contentSize(content: readonly string[]): Promise<number> {
+    let size = 0;
+    for (const id of content) size += blobSize(await this.entry(id));
+    return size;
+  }
+
+  /** A file's bytes `start`..`end` (inclusive; default: all of it), fetching
+   * only the blobs that cover them, a few reads ahead. */
+  async *read(content: readonly string[], range: { start?: number; end?: number } = {}): AsyncGenerator<Buffer> {
+    const blobs: Array<{ id: string; entry: IndexEntry; size: number }> = [];
+    for (const id of content) { const entry = await this.entry(id); blobs.push({ id, entry, size: blobSize(entry) }); }
+    const total = blobs.reduce((sum, blob) => sum + blob.size, 0);
+    const start = Math.max(0, range.start ?? 0);
+    const end = Math.min(total - 1, range.end ?? total - 1);
+    if (start > end) return;
+    // The blobs covering start..end, and where the first begins in the file.
+    let first = 0, at = 0;
+    while (first < blobs.length && at + blobs[first]!.size <= start) at += blobs[first++]!.size;
+    let last = first, until = at + (blobs[first]?.size ?? 0);
+    while (last < blobs.length - 1 && until <= end) until += blobs[++last]!.size;
+    const groups = coalesce(blobs.slice(first, last + 1));
+    const inflight: Array<Promise<Buffer[]>> = [];
+    let next = 0;
+    const launch = () => { while (inflight.length < READ_AHEAD && next < groups.length) { const p = this.fetch(groups[next++]!); p.catch(() => {}); inflight.push(p); } };
+    let offset = at;
+    try {
+      launch();
+      while (inflight.length) {
+        const plains = await inflight.shift()!;
+        launch();
+        for (const plain of plains) {
+          const from = Math.max(0, start - offset), to = Math.min(plain.length, end + 1 - offset);
+          offset += plain.length;
+          if (to > from) yield from === 0 && to === plain.length ? plain : plain.subarray(from, to);
+        }
+      }
+    } finally { inflight.length = 0; }
+  }
+
+  /** `read` as a byte stream; `stop` ends it early (no error). */
+  stream(content: readonly string[], range: { start?: number; end?: number } = {}): { stream: Readable; done: Promise<void>; stop: () => void } {
+    const source = this.read(content, range);
+    const stream = Readable.from(source, { objectMode: false, highWaterMark: 1024 * 1024 });
+    let stopped = false;
+    const done = new Promise<void>((resolve, reject) => {
+      stream.once('end', resolve);
+      stream.once('close', resolve);
+      stream.once('error', (error) => (stopped ? resolve() : reject(error)));
+    });
+    done.catch(() => {});
+    return { stream, done, stop: () => { if (!stream.destroyed) { stopped = true; stream.destroy(); } } };
+  }
+
+  /** The plaintexts of blobs adjacent in one pack, read with one ranged request.
+   * A pack gone since the index was read (a prune repacked it) reads the
+   * index again and the blobs from where they are now, once. */
+  private async fetch(group: Array<{ id: string; entry: IndexEntry }>, retried = false): Promise<Buffer[]> {
+    const first = group[0]!.entry, last = group.at(-1)!.entry;
+    let bytes: Buffer;
+    try {
+      bytes = await this.backend.readRange('data', first.pack, first.offset, last.offset + last.length - first.offset);
+    } catch (error) {
+      if (!(error instanceof RepositoryFileMissing) || retried) throw error;
+      await this.refreshIndex();
+      const moved = await Promise.all(group.map(async ({ id }) => ({ id, entry: await this.entry(id) })));
+      return (await Promise.all(coalesce(moved.map((blob) => ({ ...blob, size: blobSize(blob.entry) }))).map((part) => this.fetch(part, true)))).flat();
+    }
+    this.stats.requests++; this.stats.bytes += bytes.length;
+    return group.map(({ id, entry }) => {
+      const plain = openBlob(this.key, bytes.subarray(entry.offset - first.offset, entry.offset - first.offset + entry.length), entry.uncompressedLength);
+      if (sha256(plain) !== id) throw new RepositoryIntegrityError('a blob does not match its id');
+      this.stats.blobs++;
+      return plain;
+    });
+  }
+}
+
+/** No key opens with the password given. Says nothing else. */
+export class RepositoryKeyError extends Error {
+  constructor() { super('no key of the repository opens with its password'); this.name = 'RepositoryKeyError'; }
+}
+
+async function readKey(backend: RepositoryBackend, name: string): Promise<ResticKeyFile | undefined> {
+  try { return JSON.parse((await backend.read('keys', name)).toString('utf8')) as ResticKeyFile; }
+  catch { return undefined; }
+}
+
+/** Consecutive blobs stored back to back in one pack, in groups of at most GROUP_BYTES. */
+function coalesce<T extends { entry: IndexEntry }>(blobs: T[]): T[][] {
+  const groups: T[][] = [];
+  for (const blob of blobs) {
+    const group = groups.at(-1);
+    const tail = group?.at(-1)?.entry;
+    if (group && tail && tail.pack === blob.entry.pack && tail.offset + tail.length === blob.entry.offset
+      && blob.entry.offset + blob.entry.length - group[0]!.entry.offset <= GROUP_BYTES) group.push(blob);
+    else groups.push([blob]);
+  }
+  return groups;
+}

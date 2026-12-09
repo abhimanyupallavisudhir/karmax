@@ -1,0 +1,410 @@
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { execFileSync, spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { hostResticBinary } from '../src/world/restic.js';
+import { fastKeyFile, openKeyFile, type ResticKeyFile } from '../src/world/restic-keys.js';
+import { BlobIndex, DirectoryBackend, NativeRepository, RepositoryIntegrityError, RepositoryKeyError, RepositoryPool, contentIdentity,
+  decrypt, diffTrees, encrypt, masterKeyOf, readPack, treeCache, type RepositoryBackend, type TreeNode } from '../src/world/restic-native/index.js';
+
+// The native restic reader (wiki features/resource-storage § Native reader)
+// against real repositories written by the restic worlds pin
+// (src/world/restic-release.json): every format and compression, every kind
+// of node, files spanning many packs, a 100k-entry folder, a prune that
+// repacked, a rewrite, a wrong key, a damaged blob. Bytes are compared by
+// hash, never as buffers (vitest's equality on MBs: wiki features/resource-storage).
+
+const PASSWORD = 'a repository password';
+const sha = (data: Uint8Array) => crypto.createHash('sha256').update(data).digest('hex');
+const roots: string[] = [];
+afterAll(() => { for (const root of roots) fs.rmSync(root, { recursive: true, force: true }); });
+
+/** Deterministic random bytes (AES-CTR of zeros under a seed's key). */
+function seeded(seed: string, size: number): Buffer {
+  const cipher = crypto.createCipheriv('aes-256-ctr', crypto.createHash('sha256').update(seed).digest(), Buffer.alloc(16));
+  return cipher.update(Buffer.alloc(size));
+}
+
+interface Fixture { dir: string; repo: string; source: string; restic(args: string[], env?: Record<string, string>): string;
+  dump(snapshot: string, file: string): Buffer; snapshot(): string; backend: RepositoryBackend }
+
+function makeRepository(options: { version: 1 | 2; compression?: 'auto' | 'max' | 'off' }): Fixture {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-restic-native-'));
+  roots.push(dir);
+  const repo = path.join(dir, 'repo');
+  const source = path.join(dir, 'source');
+  fs.mkdirSync(source);
+  const env = { PATH: process.env.PATH ?? '', HOME: dir, RESTIC_REPOSITORY: repo, RESTIC_PASSWORD: PASSWORD, RESTIC_CACHE_DIR: path.join(dir, 'cache') };
+  const restic = (args: string[], extra: Record<string, string> = {}) => execFileSync(hostResticBinary(), args,
+    { env: { ...env, ...extra }, cwd: source, encoding: 'utf8', stdio: 'pipe', maxBuffer: 256 * 1024 * 1024 });
+  restic(['init', '-q', '--repository-version', String(options.version)]);
+  const compression = options.version === 2 ? ['--compression', options.compression ?? 'auto'] : [];
+  return {
+    dir, repo, source, restic,
+    dump: (snapshot, file) => execFileSync(hostResticBinary(), ['dump', '--no-lock', snapshot, `/${file}`],
+      { env, maxBuffer: 256 * 1024 * 1024 }),
+    snapshot: () => {
+      restic(['backup', '-q', '--host', 'tavya', '--pack-size', '4', ...compression, '.']);
+      return JSON.parse(restic(['snapshots', '--json', '--latest', '1'])).at(-1).id as string;
+    },
+    backend: new DirectoryBackend(repo),
+  };
+}
+
+/** Every kind of node: folders (deep and empty), text that compresses, random
+ * bytes over many packs, an empty file, a symlink, a FIFO, odd names. */
+function populate(source: string) {
+  const write = (file: string, data: Buffer | string) => {
+    fs.mkdirSync(path.dirname(path.join(source, file)), { recursive: true });
+    fs.writeFileSync(path.join(source, file), data);
+  };
+  write('docs/deep/a/b/c/notes.txt', 'a line of notes that repeats\n'.repeat(8_000));
+  write('text.log', Array.from({ length: 60_000 }, (_, i) => `${i} GET /api/files?path=${i % 97} 200\n`).join(''));
+  write('big.bin', seeded('big', 24 * 1024 * 1024));
+  write('empty.txt', '');
+  write('weird name #1 ü.txt', 'spaces, a hash and an umlaut\n');
+  fs.mkdirSync(path.join(source, 'emptydir'));
+  fs.symlinkSync('docs/deep/a/b/c/notes.txt', path.join(source, 'link'));
+  spawnSync('mkfifo', [path.join(source, 'fifo')]);
+}
+
+/** Every folder and file of a source directory (relative). */
+function walk(source: string): { dirs: string[]; files: string[] } {
+  const dirs = [''], files: string[] = [];
+  const visit = (relative: string) => {
+    for (const entry of fs.readdirSync(path.join(source, relative), { withFileTypes: true })) {
+      const child = relative ? `${relative}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) { dirs.push(child); visit(child); }
+      else if (entry.isFile()) files.push(child);
+    }
+  };
+  visit('');
+  return { dirs, files };
+}
+
+async function readAll(repository: NativeRepository, content: readonly string[], range?: { start: number; end: number }): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of repository.read(content, range)) chunks.push(chunk);
+  return Buffer.concat(chunks);
+}
+
+/** The raw tree blob restic prints for a folder of a snapshot. */
+function resticTree(fixture: Fixture, snapshot: string, dir: string): TreeNode[] {
+  return JSON.parse(fixture.restic(['cat', '--no-lock', 'tree', dir ? `${snapshot}:/${dir}` : snapshot])).nodes ?? [];
+}
+
+describe.each([
+  { version: 2 as const, compression: 'auto' as const },
+  { version: 2 as const, compression: 'max' as const },
+  { version: 2 as const, compression: 'off' as const },
+  { version: 1 as const },
+])('a format $version repository, compression $compression, written by restic', (options) => {
+  let fixture: Fixture;
+  let snapshot: string;
+  let repository: NativeRepository;
+  beforeAll(async () => {
+    fixture = makeRepository(options);
+    populate(fixture.source);
+    snapshot = fixture.snapshot();
+    repository = await NativeRepository.open(fixture.backend, PASSWORD);
+  }, 120_000);
+
+  it('reads the config, the snapshot and every folder exactly as restic does', async () => {
+    expect(repository.config.version).toBe(options.version);
+    expect(repository.config.chunker_polynomial).toMatch(/^[0-9a-f]+$/);
+    const root = (await repository.snapshot(snapshot)).tree;
+    expect(root).toBe(JSON.parse(fixture.restic(['cat', '--no-lock', 'snapshot', snapshot])).tree);
+    for (const dir of walk(fixture.source).dirs) {
+      const tree = await repository.subtree(root, dir.split('/').filter(Boolean));
+      expect(await repository.tree(tree!), dir).toEqual(resticTree(fixture, snapshot, dir));
+    }
+    // Every kind of node, as restic recorded it.
+    const nodes = await repository.tree(root);
+    expect(Object.fromEntries(nodes.map((node) => [node.name, node.type]))).toEqual({ 'big.bin': 'file', docs: 'dir', 'empty.txt': 'file',
+      emptydir: 'dir', fifo: 'fifo', link: 'symlink', 'text.log': 'file', 'weird name #1 ü.txt': 'file' });
+    expect(nodes.find((node) => node.name === 'empty.txt')!.content ?? []).toEqual([]);
+    expect(nodes.find((node) => node.name === 'link')!.linktarget).toBe('docs/deep/a/b/c/notes.txt');
+    // A path that is not a folder, or not there, has no tree.
+    expect(await repository.subtree(root, ['big.bin'])).toBeUndefined();
+    expect(await repository.subtree(root, ['nope', 'deeper'])).toBeUndefined();
+  });
+
+  it('reads every file byte-identically to restic dump, whole and in ranges', async () => {
+    const root = (await repository.snapshot(snapshot)).tree;
+    for (const file of walk(fixture.source).files) {
+      const node = (await repository.node(root, file.split('/')))!;
+      const content = node.content ?? [];
+      const dumped = fixture.dump(snapshot, file);
+      expect(sha(await readAll(repository, content)), file).toBe(sha(dumped));
+      expect(await repository.contentSize(content)).toBe(dumped.length);
+      const size = dumped.length;
+      if (!size) { expect((await readAll(repository, content, { start: 0, end: 0 })).length).toBe(0); continue; }
+      const ranges = [[0, 0], [0, Math.min(99, size - 1)], [size - 1, size - 1], [Math.max(0, size - 1024 * 1024), size - 1],
+        [Math.floor(size / 3), Math.floor(size / 3) + Math.min(5 * 1024 * 1024, size - Math.floor(size / 3) - 1)], [7, size - 8]];
+      for (const [start, end] of ranges) {
+        if (start! > end!) continue;
+        expect(sha(await readAll(repository, content, { start: start!, end: end! })), `${file} ${start}-${end}`)
+          .toBe(sha(dumped.subarray(start!, end! + 1)));
+      }
+    }
+  });
+
+  it('fetches only the blobs covering a range, so the end of a file spanning many packs costs a blob or two', async () => {
+    const root = (await repository.snapshot(snapshot)).tree;
+    const content = (await repository.node(root, ['big.bin']))!.content!;
+    const packs = new Set(await Promise.all(content.map(async (id) => (await repository.entry(id)).pack)));
+    expect(packs.size).toBeGreaterThanOrEqual(5);
+    const size = 24 * 1024 * 1024;
+    // The blobs that hold the last MiB, from the end.
+    const covering: Array<{ length: number }> = [];
+    for (let at = content.length - 1, held = 0; at >= 0 && held < 1024 * 1024; at--) {
+      const entry = await repository.entry(content[at]!);
+      covering.push(entry);
+      held += entry.uncompressedLength || entry.length - 32;
+    }
+    const before = { ...repository.stats };
+    const tail = await readAll(repository, content, { start: size - 1024 * 1024, end: size - 1 });
+    expect(sha(tail)).toBe(sha(seeded('big', size).subarray(size - 1024 * 1024)));
+    expect(repository.stats.blobs - before.blobs).toBe(covering.length);
+    expect(repository.stats.requests - before.requests).toBeLessThanOrEqual(covering.length);
+    expect(repository.stats.bytes - before.bytes).toBe(covering.reduce((sum, entry) => sum + entry.length, 0));
+    expect(repository.stats.bytes - before.bytes).toBeLessThan(size / 3);
+  });
+
+  it('indexes data and tree blobs, compressed exactly when the repository compresses', async () => {
+    const root = (await repository.snapshot(snapshot)).tree;
+    const text = (await repository.node(root, ['text.log']))!.content!;
+    const big = (await repository.node(root, ['big.bin']))!.content!;
+    const compressed = (id: string) => repository.entry(id).then((entry) => Boolean(entry.uncompressedLength));
+    expect((await repository.entry(root)).type).toBe('tree');
+    expect((await repository.entry(text[0]!)).type).toBe('data');
+    const compresses = options.version === 2 && options.compression !== 'off';
+    expect(await compressed(text[0]!)).toBe(compresses);
+    expect(await compressed(big[0]!)).toBe(compresses);
+    // Format 2 compresses trees whatever --compression says (it applies to file contents).
+    expect(await compressed(root)).toBe(options.version === 2);
+  });
+
+  it('gives the content identity Files has always given', async () => {
+    const root = (await repository.snapshot(snapshot)).tree;
+    for (const node of await repository.tree(root)) {
+      if (node.type !== 'file') continue;
+      const restic = resticTree(fixture, snapshot, '').find((candidate) => candidate.name === node.name)!;
+      expect(contentIdentity(node.content ?? [])).toBe(contentIdentity(Array.isArray(restic.content) ? restic.content : []));
+    }
+  });
+});
+
+describe('opening', () => {
+  it('opens with the fast key first, reading no other key, and refuses a wrong password saying nothing more', async () => {
+    const fixture = makeRepository({ version: 2 });
+    fs.writeFileSync(path.join(fixture.source, 'a.txt'), 'a');
+    fixture.snapshot();
+    const [slow] = fs.readdirSync(path.join(fixture.repo, 'keys'));
+    const master = (await openKeyFile(JSON.parse(fs.readFileSync(path.join(fixture.repo, 'keys', slow!), 'utf8')) as ResticKeyFile, PASSWORD))!;
+    const fast = await fastKeyFile(master, PASSWORD);
+    fs.writeFileSync(path.join(fixture.repo, 'keys', fast.name), fast.body);
+    const reads: string[] = [];
+    const counting: RepositoryBackend = { list: (kind) => fixture.backend.list(kind),
+      read: (kind, name) => { reads.push(`${kind}/${name}`); return fixture.backend.read(kind, name); },
+      readRange: (kind, name, offset, length) => fixture.backend.readRange(kind, name, offset, length) };
+    const started = performance.now();
+    const opened = await NativeRepository.open(counting, PASSWORD, { keyHint: fast.name });
+    expect(performance.now() - started).toBeLessThan(400);
+    expect(opened.keyName).toBe(fast.name);
+    expect(reads.filter((read) => read.startsWith('keys/'))).toEqual([`keys/${fast.name}`]);
+    // Without a hint, fast keys are still tried before restic's own.
+    expect((await NativeRepository.open(fixture.backend, PASSWORD)).keyName).toBe(fast.name);
+    const refusal = await NativeRepository.open(fixture.backend, 'not the password').catch((error) => error);
+    expect(refusal).toBeInstanceOf(RepositoryKeyError);
+    expect(refusal.message).toBe('no key of the repository opens with its password');
+  });
+
+  it('keeps open repositories under an index budget, closing the one used longest ago', async () => {
+    const one = makeRepository({ version: 2 }), two = makeRepository({ version: 2 });
+    for (const fixture of [one, two]) { fs.writeFileSync(path.join(fixture.source, 'a.txt'), fixture.dir); fixture.snapshot(); }
+    let budget = 1024 * 1024 * 1024;
+    const pool = new RepositoryPool(() => budget);
+    const first = await pool.get('one', () => NativeRepository.open(one.backend, PASSWORD));
+    await pool.get('two', () => NativeRepository.open(two.backend, PASSWORD));
+    expect(pool.size).toBe(2);
+    expect(await pool.get('one', async () => { throw new Error('opened again'); })).toBe(first);
+    budget = 1;
+    await pool.get('two', () => NativeRepository.open(two.backend, PASSWORD));
+    expect(pool.size).toBe(1);
+    let reopened = false;
+    await pool.get('one', () => { reopened = true; return NativeRepository.open(one.backend, PASSWORD); });
+    expect(reopened).toBe(true);
+  });
+});
+
+describe('a repository restic keeps changing', () => {
+  it('reads only new index files after a backup, and recovers after a prune repacked what it had read', async () => {
+    const fixture = makeRepository({ version: 2 });
+    fs.writeFileSync(path.join(fixture.source, 'keep.bin'), seeded('keep', 3 * 1024 * 1024));
+    fs.writeFileSync(path.join(fixture.source, 'drop.bin'), seeded('drop', 6 * 1024 * 1024));
+    const first = fixture.snapshot();
+    const repository = await NativeRepository.open(fixture.backend, PASSWORD);
+    const indexFiles = () => fs.readdirSync(path.join(fixture.repo, 'index')).length;
+    const loaded = repository.stats.indexFiles;
+    expect(loaded).toBe(indexFiles());
+
+    fs.writeFileSync(path.join(fixture.source, 'new.txt'), 'new');
+    const second = fixture.snapshot();
+    const root = (await repository.snapshot(second)).tree;
+    // The new snapshot's tree is not in the index read at open: read once more, only the new files.
+    const node = (await repository.node(root, ['new.txt']))!;
+    expect(sha(await readAll(repository, node.content!))).toBe(sha(Buffer.from('new')));
+    expect(repository.stats.indexFiles - loaded).toBe(indexFiles() - loaded);
+
+    // A prune that repacks: drop.bin's blobs go, keep.bin's packs are rewritten.
+    const keep = (await repository.node((await repository.snapshot(first)).tree, ['keep.bin']))!.content!;
+    fs.rmSync(path.join(fixture.source, 'drop.bin'));
+    const third = fixture.snapshot();
+    fixture.restic(['forget', '-q', first, second]);
+    fixture.restic(['prune', '-q', '--max-unused', '0', '--repack-small']);
+    // Read through the stale index: the pack is gone, the index is read again, the bytes are the same.
+    expect(sha(await readAll(repository, keep))).toBe(sha(seeded('keep', 3 * 1024 * 1024)));
+    const kept = (await repository.node((await repository.snapshot(third)).tree, ['keep.bin']))!.content!;
+    expect(sha(await readAll(repository, kept))).toBe(sha(fixture.dump(third, 'keep.bin')));
+
+    // A rewrite (what splitting an on-demand version does): a new snapshot, same blobs.
+    const ids = () => (JSON.parse(fixture.restic(['snapshots', '--json'])) as Array<{ id: string }>).map((entry) => entry.id);
+    const existing = new Set(ids());
+    fixture.restic(['rewrite', '-q', '--exclude', 'new.txt', third]);
+    const rewritten = ids().find((id) => !existing.has(id))!;
+    expect(rewritten).toMatch(/^[0-9a-f]{64}$/);
+    const rewrittenRoot = (await repository.snapshot(rewritten)).tree;
+    expect((await repository.tree(rewrittenRoot)).map((entry) => entry.name)).toEqual(['keep.bin']);
+    expect(sha(await readAll(repository, (await repository.node(rewrittenRoot, ['keep.bin']))!.content!))).toBe(sha(seeded('keep', 3 * 1024 * 1024)));
+  }, 120_000);
+
+  it('detects a damaged blob and says only that the repository is damaged', async () => {
+    const fixture = makeRepository({ version: 2 });
+    fs.writeFileSync(path.join(fixture.source, 'file.bin'), seeded('file', 2 * 1024 * 1024));
+    const snapshot = fixture.snapshot();
+    const repository = await NativeRepository.open(fixture.backend, PASSWORD);
+    const content = (await repository.node((await repository.snapshot(snapshot)).tree, ['file.bin']))!.content!;
+    const entry = await repository.entry(content.at(-1)!);
+    const pack = path.join(fixture.repo, 'data', entry.pack.slice(0, 2), entry.pack);
+    fs.chmodSync(pack, 0o600);
+    const bytes = fs.readFileSync(pack);
+    bytes[entry.offset + 40] ^= 0x01;
+    fs.writeFileSync(pack, bytes);
+    const failure = await readAll(repository, content).catch((error) => error);
+    expect(failure).toBeInstanceOf(RepositoryIntegrityError);
+    expect(failure.message).toBe('the repository is damaged: a blob does not authenticate');
+    // Bytes before the damaged blob still read.
+    expect((await readAll(repository, content, { start: 0, end: 0 })).length).toBe(1);
+  });
+
+  it('lists a folder of 100,000 entries as restic does', async () => {
+    const fixture = makeRepository({ version: 2 });
+    const folder = path.join(fixture.source, 'many');
+    fs.mkdirSync(folder);
+    for (let i = 0; i < 100_000; i++) fs.writeFileSync(path.join(folder, `file-${String(i).padStart(6, '0')}.txt`), String(i % 1000));
+    const snapshot = fixture.snapshot();
+    treeCache.clear();
+    const repository = await NativeRepository.open(fixture.backend, PASSWORD);
+    const root = (await repository.snapshot(snapshot)).tree;
+    const tree = (await repository.subtree(root, ['many']))!;
+    const nodes = await repository.tree(tree);
+    expect(nodes).toHaveLength(100_000);
+    const restic = JSON.parse(fixture.restic(['cat', '--no-lock', 'blob', tree])).nodes as TreeNode[];
+    expect(sha(Buffer.from(JSON.stringify(nodes)))).toBe(sha(Buffer.from(JSON.stringify(restic))));
+  }, 300_000);
+});
+
+describe('tree diff', () => {
+  it('lists what changed between two versions, reading only the subtrees whose ids differ', async () => {
+    const fixture = makeRepository({ version: 2 });
+    const write = (file: string, text: string) => {
+      fs.mkdirSync(path.dirname(path.join(fixture.source, file)), { recursive: true });
+      fs.writeFileSync(path.join(fixture.source, file), text);
+    };
+    for (let i = 0; i < 20; i++) write(`untouched/${i}/file.txt`, `same ${i}`);
+    write('a/b/changed.txt', 'before');
+    write('a/b/same.txt', 'same');
+    write('a/touched.txt', 'only its time changes');
+    write('gone/one.txt', '1');
+    write('gone/sub/two.txt', '2');
+    write('kind', 'a file that becomes a folder');
+    fs.symlinkSync('a/b/same.txt', path.join(fixture.source, 'link'));
+    const before = fixture.snapshot();
+
+    write('a/b/changed.txt', 'after');
+    fs.utimesSync(path.join(fixture.source, 'a/touched.txt'), new Date(2020, 1, 1), new Date(2020, 1, 1));
+    fs.rmSync(path.join(fixture.source, 'gone'), { recursive: true });
+    fs.rmSync(path.join(fixture.source, 'kind'));
+    write('kind/inside.txt', 'now a folder');
+    write('new/deep/file.txt', 'added');
+    fs.rmSync(path.join(fixture.source, 'link'));
+    fs.symlinkSync('a/b/changed.txt', path.join(fixture.source, 'link'));
+    const after = fixture.snapshot();
+
+    treeCache.clear();
+    const repository = await NativeRepository.open(fixture.backend, PASSWORD);
+    const [from, to] = [(await repository.snapshot(before)).tree, (await repository.snapshot(after)).tree];
+    const trees = repository.stats.trees;
+    const changes = await diffTrees(repository, from, to);
+    expect(changes.map(({ path: file, op, before: was, after: now }) => `${op} ${file} ${was?.type ?? ''}>${now?.type ?? ''}`)).toEqual([
+      'change a/b/changed.txt file>file',
+      'delete gone >dir',
+      'delete gone/one.txt file>',
+      'delete gone/sub dir>',
+      'delete gone/sub/two.txt file>',
+      'delete kind file>',
+      'add kind >dir',
+      'add kind/inside.txt >file',
+      'change link symlink>symlink',
+      'add new >dir',
+      'add new/deep >dir',
+      'add new/deep/file.txt >file',
+    ].map((line) => line.replace('delete gone >dir', 'delete gone dir>')));
+    expect(changes.find((change) => change.path === 'a/b/changed.txt')!.after!.identity).toBe(contentIdentity(
+      (await repository.node(to, ['a', 'b', 'changed.txt']))!.content!));
+    // Roots, a, a/b, gone, gone/sub, kind, new, new/deep on the sides that have them: never untouched/*.
+    expect(repository.stats.trees - trees).toBeLessThanOrEqual(11);
+    expect(await diffTrees(repository, to, to)).toEqual([]);
+    // From nothing: everything is added; several roots form one (an on-demand version's parts).
+    expect((await diffTrees(repository, undefined, to)).filter((change) => change.after?.type === 'file')).toHaveLength(25);
+    expect(await diffTrees(repository, [from], [from])).toEqual([]);
+  }, 60_000);
+});
+
+describe('the blob index', () => {
+  it('holds a blob in under 100 bytes and finds every one', () => {
+    const index = new BlobIndex();
+    const blobs = Array.from({ length: 200_000 }, (_, i) => ({ id: sha(Buffer.from(`blob ${i}`)), type: (i % 5 ? 'data' : 'tree') as 'data' | 'tree',
+      offset: (i % 16) * 1_000_000, length: 1_000_000, ...(i % 2 ? { uncompressedLength: 2_000_000 } : {}) }));
+    for (let at = 0; at < blobs.length; at += 16) index.addPack(sha(Buffer.from(`pack ${at}`)), blobs.slice(at, at + 16));
+    expect(index.size).toBe(200_000);
+    expect(index.bytes() / index.size).toBeLessThan(100);
+    for (const blob of [blobs[0]!, blobs[77_777]!, blobs.at(-1)!]) expect(index.lookup(blob.id)).toMatchObject({ type: blob.type, offset: blob.offset, length: blob.length });
+    expect(index.lookup(sha(Buffer.from('never stored')))).toBeUndefined();
+  });
+});
+
+describe('the pieces a writer shares', () => {
+  it('encrypts what decrypts, refuses a changed byte, and reads a pack header restic wrote', async () => {
+    const key = masterKeyOf(JSON.stringify({ mac: { k: crypto.randomBytes(16).toString('base64'), r: crypto.randomBytes(16).toString('base64') },
+      encrypt: crypto.randomBytes(32).toString('base64') }));
+    const plain = crypto.randomBytes(100_000);
+    const sealed = encrypt(key, plain);
+    expect(sha(decrypt(key, sealed)!)).toBe(sha(plain));
+    sealed[50] ^= 1;
+    expect(decrypt(key, sealed)).toBeUndefined();
+
+    const fixture = makeRepository({ version: 2 });
+    fs.writeFileSync(path.join(fixture.source, 'a.txt'), 'x'.repeat(10_000));
+    fixture.snapshot();
+    const [slow] = fs.readdirSync(path.join(fixture.repo, 'keys'));
+    const master = masterKeyOf((await openKeyFile(JSON.parse(fs.readFileSync(path.join(fixture.repo, 'keys', slow!), 'utf8')), PASSWORD))!);
+    const repository = await NativeRepository.open(fixture.backend, PASSWORD);
+    const index = new BlobIndex();
+    for (const pack of await fixture.backend.list('data')) index.addPack(pack, readPack(master, await fixture.backend.read('data', pack)));
+    expect(index.size).toBe(repository.blobCount);
+  });
+});

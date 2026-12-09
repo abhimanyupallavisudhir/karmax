@@ -15,6 +15,7 @@ import { storedRef } from '../src/world/restic-engine.js';
 import { ensureIdentity, git, gitOrThrow } from '../src/world/git.js';
 import type { World } from '../src/world/types.js';
 import type { ResourceRevision } from '../src/domain/types.js';
+import { readsBothWays } from './helpers/restic-reads.js';
 
 // pramana#3 (2026-10): `raw_data` is 10.5 GB of per-source folders, and every
 // world restored all of it. Ten sub-tasks filled their disks. An on-demand
@@ -169,6 +170,12 @@ describe('on-demand resources', () => {
     delete expected['gretil/b.txt'];
     expect(after).toEqual(expected);
     expect(after['ocr/page-1.txt']).toBe(sha('paid ocr 1'));
+    // The parts this world saved read the same in-process as through restic (wiki features/resource-storage § Native reader).
+    const repository = f.resources.restic.of((await f.store.getResourceAttachment(f.data.id))!, published);
+    for (const name of ['mt', 'gretil', 'translations', '.']) {
+      const { native, binary } = await readsBothWays(f.resources.restic, repository, f.parts(published)[name]!.snapshot);
+      expect(native, name).toEqual(binary);
+    }
   }, 180_000);
 
   it('keeps a dropped part, and refuses to drop unsaved changes unless discarded', async () => {
