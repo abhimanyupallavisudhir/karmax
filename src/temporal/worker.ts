@@ -7,7 +7,7 @@ import { TASK_QUEUE, TemporalConn } from './config.js';
 import { buildActivities, ActivityDeps } from '../activities/index.js';
 import { memoryBudget, separateWorkerMode, type HeapUsage, type MemoryBudget } from '../runtime/memory-budget.js';
 import { rememberTaskFailure } from '../platform/error-reports.js';
-import { activityDrain } from './drain-signals.js';
+import { activityDrain, inWorkerDrain, WorkerDrain } from './drain-signals.js';
 
 /** Activities that stop themselves on their drain signal (an agent turn stops
  * its harness first); the worker fails them only if they have not within this. */
@@ -20,6 +20,8 @@ export interface WorkerHandle {
   /** A deploy drain (wiki planned/deploy-drain): stop polling and resolve once
    * no poller can take another task; running activities go on. */
   drain(): Promise<void>;
+  /** The drain's end: what still runs stops (retryable, picked up by the new worker). */
+  endDrain(): void;
   /** Activities running on this worker now. */
   inFlight(): number;
   /** Fail, as retryable, every running activity that does not heartbeat, so
@@ -155,6 +157,8 @@ export async function makeWorker(conn: TemporalConn, deps: ActivityDeps = {}, op
   const running = new Set<(error: Error) => void>();
   /** Activities this worker is running now. */
   let inFlight = 0;
+  /** This worker's deploy drain, as its activities see it (drain-signals.ts). */
+  const workerDrain = new WorkerDrain();
   const worker = await Worker.create({
     connection,
     namespace: conn.namespace,
@@ -187,7 +191,7 @@ export async function makeWorker(conn: TemporalConn, deps: ActivityDeps = {}, op
     // harness boot in the test suite (main.ts has its own exit backstop for a
     // truly wedged drain).
     shutdownGraceTime: opts.shutdownGraceTime ?? '1 second',
-    interceptors: { activity: [() => ({ inbound: { execute: async (input, next) => {
+    interceptors: { activity: [() => ({ inbound: { execute: (input, next) => inWorkerDrain(workerDrain, async () => {
       // Where a task's failure was thrown, for its error report: the task
       // itself only says what failed (wiki features/error-reports).
       const failed = (error: unknown): never => {
@@ -201,6 +205,8 @@ export async function makeWorker(conn: TemporalConn, deps: ActivityDeps = {}, op
       // retryable failure the new worker picks up at once: an agent turn and a
       // job watch stop themselves cleanly on their own drain signal; anything
       // else (and they, a minute late) is failed here.
+      // Work a long-poll brought after the drain began runs on the new worker instead.
+      if (workerDrain.state !== 'serving') throw workerDrain.handover.signal.reason;
       const drain = activityDrain(false);
       const selfDraining = SELF_DRAINING.has(Context.current().info.activityType);
       const drained = new Promise<never>((_, reject) => drain.signal.addEventListener('abort', () => {
@@ -219,7 +225,7 @@ export async function makeWorker(conn: TemporalConn, deps: ActivityDeps = {}, op
         try { return await Promise.race([next(input).catch(failed), abandoned, drained]); }
         finally { running.delete(abandon); }
       } finally { inFlight--; }
-    } } })] },
+    }) } })] },
   });
 
   let runPromise: Promise<void> | undefined;
@@ -230,18 +236,26 @@ export async function makeWorker(conn: TemporalConn, deps: ActivityDeps = {}, op
       await connection.close();
     },
     shutdown() {
-      worker.shutdown();
+      // Idempotent: a drained worker is already shutting down.
+      if (['RUNNING', 'INITIALIZED'].includes(worker.getState())) worker.shutdown();
     },
     async drain() {
-      // Stop polling; running activities go on. Resolves once neither poller
-      // can take another task (DRAINED), or the worker has stopped.
+      // Stop polling; running activities go on, except what is handed over
+      // at once. Resolves once neither poller can take another task (DRAINED),
+      // or the worker has stopped.
+      workerDrain.begin();
       if (worker.getState() === 'RUNNING') worker.shutdown();
-      const deadline = Date.now() + 60_000;
-      while (!['DRAINED', 'STOPPED', 'FAILED'].includes(worker.getState())) {
-        if (Date.now() > deadline) throw new Error(`the worker still polls a minute after shutdown (${worker.getState()})`);
-        await new Promise((resolve) => setTimeout(resolve, 100));
+      // DRAINING: Core issues no new poll. A long-poll already waiting at the
+      // server can still bring one task for up to a minute: an activity is
+      // refused at its start below (it runs on the new worker a second later);
+      // a workflow task is processed, as in the minute before any deploy.
+      const deadline = Date.now() + 30_000;
+      while (['RUNNING', 'STOPPING', 'INITIALIZED'].includes(worker.getState())) {
+        if (Date.now() > deadline) throw new Error(`the worker did not stop polling (${worker.getState()})`);
+        await new Promise((resolve) => setTimeout(resolve, 50));
       }
     },
+    endDrain: () => workerDrain.end(),
     inFlight: () => inFlight,
     abandonActivities() {
       // A deploy killed the worker holding task #826's GitHub check: Temporal

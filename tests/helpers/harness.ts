@@ -66,6 +66,11 @@ export interface Harness {
   authorization: AuthorizationService;
   checkpoints?: WorldCheckpointService;
   restartWorker(): Promise<void>;
+  /** A deploy as the drain does it (wiki planned/deploy-drain): the live worker
+   * stops polling but keeps its running activities, and a new worker takes the
+   * queue. Without a drain (a release before it), the old worker shuts down as a
+   * restart does. Resolves with the old worker and its run. */
+  deploy(): Promise<{ old: WorkerHandle; oldRun: Promise<void> }>;
   /** The live worker, for diagnostics (cache and workflow-thread heap). */
   worker(): WorkerHandle;
   stop(): Promise<void>;
@@ -104,6 +109,8 @@ export async function bootHarness(
      * own levels (`ownAuthority`, the Ask box) and task grants resolve as in
      * production instead of from the caller's token alone. */
     apiAuthorization?: boolean;
+    /** The worker's shutdown grace (src/temporal/worker.ts): production's managed worker has 45 minutes. */
+    shutdownGraceTime?: string;
   } = {},
 ): Promise<Harness> {
   const server = await startDevServer({ headless: true, logLevel: 'never' });
@@ -178,9 +185,14 @@ export async function bootHarness(
     loginSandboxes: overrides.loginSandboxes?.(store, worlds),
     checkpoints,
   };
-  const workerOpts = overrides.patchActivation
-    ? { patchActivationCallback: ({ patchId, workflowInfo }: { patchId: string; workflowInfo: { workflowId: string } }) =>
-      overrides.patchActivation!(patchId, workflowInfo.workflowId) } : {};
+  const workerOpts = {
+    ...(overrides.patchActivation
+      ? { patchActivationCallback: ({ patchId, workflowInfo }: { patchId: string; workflowInfo: { workflowId: string } }) =>
+        overrides.patchActivation!(patchId, workflowInfo.workflowId) } : {}),
+    ...(overrides.shutdownGraceTime ? { shutdownGraceTime: overrides.shutdownGraceTime } : {}),
+  };
+  /** Old workers a deploy left draining. */
+  const draining: Promise<void>[] = [];
   let worker: WorkerHandle = await makeWorker(conn, activityDeps, workerOpts);
   let runPromise = worker.run();
   let serverStopped = false;
@@ -209,6 +221,15 @@ export async function bootHarness(
     authorization,
     checkpoints,
     worker: () => worker,
+    async deploy() {
+      const old = worker;
+      const oldRun = runPromise;
+      if (typeof old.drain === 'function') await old.drain(); else old.shutdown();
+      worker = await makeWorker(conn, activityDeps, workerOpts);
+      runPromise = worker.run();
+      draining.push(oldRun.catch(() => {}));
+      return { old, oldRun };
+    },
     async restartWorker() {
       worker.shutdown();
       await runPromise.catch(() => {});
@@ -289,7 +310,7 @@ export async function bootHarness(
       await stopPhase('workerDrain', async () => {
         worker.shutdown();
         const drained = await Promise.race([
-          runPromise.then(() => true, () => true),
+          Promise.all([runPromise.catch(() => {}), ...draining]).then(() => true, () => true),
           new Promise<false>((resolve) => setTimeout(() => resolve(false), WORKER_DRAIN_ESCALATION_MS)),
         ]);
         if (!drained) {

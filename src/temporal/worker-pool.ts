@@ -5,7 +5,6 @@ import { ActivityDeps } from '../activities/index.js';
 import { makeWorker, workflowCacheSize, WorkerHandle, WorkerStatus } from './worker.js';
 import { buildVersionedBundle, ExternalWorkflowRef } from '../packages/bundle.js';
 import { governorConfig, governWorkflowCache, type GovernorState } from './heap-governor.js';
-import { beginActivityHandover, endActivityDrain } from './drain-signals.js';
 
 /** How long a stopping worker lets running activities finish before it
  * abandons the ones that do not heartbeat (`WorkerHandle.abandonActivities`).
@@ -176,13 +175,13 @@ export class WorkerManager {
     clearInterval(this.governTimer);
     await this.starting?.catch(() => {});
     await this.refreshing?.catch(() => {});
-    beginActivityHandover();
+    // Workers rolled out by an earlier refresh are past polling already; they drain alike.
     await this.handle?.drain();
   }
 
   /** The drain's end: what still runs stops now (an agent turn stops its
    * harness first) and is retried on the new worker. */
-  endDrain(): void { endActivityDrain(); }
+  endDrain(): void { for (const handle of [this.handle, ...this.draining.keys()]) handle?.endDrain(); }
 
   /** Whether this worker is draining. */
   get drainingNow(): boolean { return this.draining_; }
