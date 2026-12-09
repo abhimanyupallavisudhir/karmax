@@ -1381,11 +1381,13 @@ export class GitHubAppService {
    * run of the same workflow on a later commit decides instead (its own
    * failure arrives here in turn). A first attempt that failed in its jobs gets
    * one rerun of the failed jobs; a flaky test passes it, and a real failure
-   * comes back as attempt 2. A request that fails may still have a rerun behind
-   * it (GitHub took it and the answer was lost, or another organization on the
-   * same installation asked first, and GitHub refuses a second), so the run
-   * itself decides. Unknowns (no Actions access, an API error, no rerun) answer
-   * false, so an unclassifiable failure still gets a task.
+   * comes back as attempt 2. The rerun belongs to GitHub's run, not to an
+   * organization: every organization on the installation hears the same
+   * delivery at once, so one claim per run asks GitHub once and the others take
+   * its verdict. A request that fails may still have a rerun behind it (GitHub
+   * took it and the answer was lost), so the run itself decides. Unknowns (no
+   * Actions access, an API error, no rerun) answer false, so an unclassifiable
+   * failure still gets a task.
    */
   private async workflowFailureSettlesItself(repository: Repository, run: {
     runId: number; attempt: number; conclusion: string; headSha: string; branch: string;
@@ -1403,13 +1405,22 @@ export class GitHubAppService {
       } catch { /* cannot tell; judge this run on its own */ }
     }
     if (run.attempt !== 1 || !['failure', 'timed_out'].includes(run.conclusion)) return false;
-    // One rerun per run, however many deliveries describe it.
-    const key = `github:workflow-rerun:${repository.id}:${run.runId}`;
+    // One rerun per GitHub run, however many deliveries and organizations
+    // describe it. Keyed by organization, each asked at once; GitHub took one,
+    // refused the rest, and still showed attempt 1 to the refused, which opened
+    // a repair task beside a rerun that passed (Production check 48370363385).
+    const key = `github:workflow-rerun:${repository.provider}:${repository.providerId ?? repository.id}:${run.runId}`;
     if (!(await this.store.kvClaim(key, `pending:${Date.now()}`))) {
-      const state = (await this.store.kvGet(key)) ?? '';
-      if (state === 'requested') return true;
-      // A claim abandoned by a crash before the request stops holding the run.
-      return state.startsWith('pending:') && Date.now() - Number(state.slice('pending:'.length)) < 10 * 60_000;
+      // Another delivery or organization is asking: take its answer when it has one.
+      for (let wait = 0; ; wait++) {
+        const state = (await this.store.kvGet(key)) ?? '';
+        if (state === 'requested') return true;
+        if (!state.startsWith('pending:')) return false;
+        // A claim abandoned by a crash before the request stops holding the run.
+        if (Date.now() - Number(state.slice('pending:'.length)) >= 10 * 60_000) return false;
+        if (wait >= 30) return true;
+        await this.sleep(500);
+      }
     }
     const rerunning = await actions.rerun(slug, run.runId, true).then(() => true,
       () => actions.getRun(slug, run.runId).then((current) => current.attempt > run.attempt, () => false));

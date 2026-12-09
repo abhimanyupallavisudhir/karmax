@@ -125,6 +125,10 @@ describe('smoke suite', () => {
     expect(await passes((text) => second(text))).toEqual([]);
     expect(await passes((text) => second(text).toUpperCase())).toEqual([]);
     expect(await passes((text) => `The second code is ${second(text)}.`)).toEqual([]);
+    // 2026-12-09, Production check 48370363385: a right answer that names the first code too.
+    const first = (text: string) => text.match(/codes ([a-z]+) and/)![1]!;
+    expect(await passes((text) => `${first(text)} is the first code. The second is:\n\n${second(text)}`)).toEqual([]);
+    expect((await passes((text) => `The second is ${second(text)}? No: ${first(text)}.`))[0]).toMatch(/^task: task task_smoke answered/);
 
     const echoed = await passes((text) => text);
     expect(echoed[0]).toMatch(/^task: task task_smoke answered "This is an automated check/);
