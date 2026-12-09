@@ -1,4 +1,5 @@
 import { afterAll, afterEach, beforeAll, expect, it } from 'vitest';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -14,7 +15,10 @@ import { productionProxy } from './helpers/production-proxy.js';
 // that downloads with fetch and keeps bytes by SHA-256 in localStorage (so
 // they outlive a reload, as a phone's files do). Pin, the marks, refresh on a
 // change notice, out of date when the download can't happen, unpin frees,
-// the limit refuses, and the app opening offline through the service worker.
+// the limit refuses, and the app opening offline through the service worker;
+// then the cache of opened files (Keep on this device's other half): opened →
+// cached → listed under Recently opened → read offline; checked by version
+// online; Clear cache; least recently used evicted; an old database migrated.
 // Screens: SHOTS=1 writes design/offline-files/*.png (not tracked).
 
 declare const window: any, localStorage: any, indexedDB: any, navigator: any, caches: any;
@@ -64,15 +68,16 @@ it('keeps files and folders offline, refreshes them when tavya changes, and free
   cleanups.push(() => context.close());
   await context.addInitScript(fakeOfflineApp);
 
-  await step('a file: ⋯ → Available offline downloads it and marks its row', async () => {
+  await step('a file: ⋯ → Keep on this device downloads it and marks its row', async () => {
     await page.goto(`${f.server.url}/personal/site-builder/files/site/docs`);
     await page.locator('.files-row', { hasText: 'guide.md' }).waitFor();
     const menu = await menuFor(page, 'guide.md');
-    const item = menu.locator('[role="menuitemcheckbox"]', { hasText: 'Available offline' });
+    const item = menu.locator('[role="menuitemcheckbox"]', { hasText: 'Keep on this device' });
     expect(await item.getAttribute('aria-checked')).toBe('false');
+    expect(await item.getAttribute('title')).toBe('Always keep a copy here, kept up to date. Files you open are kept until space is needed.');
     await item.click();
     await mark(page, 'guide.md').and(page.locator('[data-state="current"]')).waitFor();
-    expect(await mark(page, 'guide.md').getAttribute('title')).toMatch(/^Available offline · checked /);
+    expect(await mark(page, 'guide.md').getAttribute('title')).toMatch(/^Kept on this device · checked /);
     expect(await stored(page)).toBe(1);
   });
 
@@ -80,9 +85,11 @@ it('keeps files and folders offline, refreshes them when tavya changes, and free
     await page.goto(`${f.server.url}/personal/site-builder/files/site`);
     await page.locator('.files-row', { hasText: 'src' }).first().waitFor();
     await page.locator('.files-row', { hasText: 'src' }).first().click({ button: 'right' });
-    await page.locator('.files-menu [role="menuitemcheckbox"]', { hasText: 'Available offline' }).click();
+    await page.locator('.files-menu [role="menuitemcheckbox"]', { hasText: 'Keep on this device' }).click();
     const dialog = page.locator('.offline-keep-dialog');
     await dialog.waitFor();
+    expect(await dialog.locator('h2').innerText()).toBe('Keep src on this device?');
+    expect(await dialog.locator('[data-keep]').innerText()).toBe('Keep');
     expect(await dialog.locator('.offline-keep-meta').innerText()).toBe('2 files · 44 B');
     await shoot(page, 'keep-folder');
     await page.keyboard.press(`${process.platform === 'darwin' ? 'Meta' : 'Control'}+Enter`);
@@ -94,13 +101,15 @@ it('keeps files and folders offline, refreshes them when tavya changes, and free
     const inside = (await menuFor(page, 'app.ts')).locator('[role="menuitemcheckbox"]');
     expect(await inside.getAttribute('aria-checked')).toBe('true');
     expect(await inside.isDisabled()).toBe(true);
+    expect(await inside.getAttribute('title')).toBe('In a folder kept on this device');
     await page.keyboard.press('Escape');
   });
 
-  await step('the Offline view lists what this device keeps, with the meter and the limit', async () => {
+  await step('the device view lists what this device keeps, with the meter and the limit', async () => {
     await page.locator('#files-view').click();
-    await page.locator('.files-view-menu [role="option"]', { hasText: 'Available offline' }).click();
-    await page.waitForURL(/\/files\?offline$/);
+    await page.locator('.files-view-menu [role="option"]', { hasText: 'Kept on this device' }).click();
+    await page.waitForURL(/\/files\?device$/);
+    await page.locator('#files-view .files-view-name', { hasText: 'Kept on this device' }).waitFor();
     await page.locator('.offline-view .files-row', { hasText: 'src' }).waitFor();
     expect(await page.locator('.offline-view .files-row .files-name').allInnerTexts()).toEqual(['guide.md', 'src']);
     expect(await page.locator('#offline-meter').innerText()).toMatch(/^53 B of/);
@@ -150,7 +159,7 @@ it('keeps files and folders offline, refreshes them when tavya changes, and free
   });
 
   await step('letting go frees the bytes at once', async () => {
-    await (await menuFor(page, 'src')).locator('[role="menuitemcheckbox"]', { hasText: 'Available offline' }).click();
+    await (await menuFor(page, 'src')).locator('[role="menuitemcheckbox"]', { hasText: 'Keep on this device' }).click();
     await page.waitForFunction(() => Object.keys(JSON.parse(localStorage.getItem('fake-offline-files') || '{}')).length === 1);
     expect(await mark(page, 'src').count()).toBe(0);
   });
@@ -162,7 +171,7 @@ it('keeps files and folders offline, refreshes them when tavya changes, and free
     }));
     await page.reload();
     await page.locator('.files-row', { hasText: 'data' }).first().waitFor();
-    await (await menuFor(page, 'data')).locator('[role="menuitemcheckbox"]', { hasText: 'Available offline' }).click();
+    await (await menuFor(page, 'data')).locator('[role="menuitemcheckbox"]', { hasText: 'Keep on this device' }).click();
     const dialog = page.locator('.offline-keep-dialog');
     await dialog.waitFor();
     expect(await dialog.locator('.offline-keep-refused').innerText()).toMatch(/^Needs 293 KB · 91 B free$/);
@@ -194,10 +203,11 @@ it('opens without a network into what the device keeps (the service worker’s o
   await page.reload();
   await page.waitForFunction(() => !!navigator.serviceWorker.controller);
   await page.locator('.files-row', { hasText: 'README.md' }).waitFor();
-  await (await menuFor(page, 'README.md')).locator('[role="menuitemcheckbox"]', { hasText: 'Available offline' }).click();
+  await (await menuFor(page, 'README.md')).locator('[role="menuitemcheckbox"]', { hasText: 'Keep on this device' }).click();
   await mark(page, 'README.md').and(page.locator('[data-state="current"]')).waitFor();
   await expect.poll(() => page.evaluate(async () => (await (await caches.open('tavya-shell-v2')).keys()).some((request: Request) => /\/app\.js\?v=[0-9a-f]{16}$/.test(request.url))), { timeout: 15_000 }).toBe(true);
 
+  expect(await page.locator('#files-body').innerText()).not.toContain('Available offline');
   // No network: the app still opens, into Files with what it keeps.
   await context.setOffline(true);
   await page.reload();
@@ -210,5 +220,150 @@ it('opens without a network into what the device keeps (the service worker’s o
   // Back online, the console proper.
   await context.setOffline(false);
   await page.locator('#files-page:not(.offline-view)').waitFor();
+  expect(errors).toEqual([]);
+});
+
+const sha256 = (text: string) => crypto.createHash('sha256').update(text).digest('hex');
+/** The device's meta store, written as the app would (a limit chosen earlier). */
+const setLimit = (page: Page, bytes: number) => page.evaluate((value: number) => new Promise((resolve) => {
+  const open = indexedDB.open('tavya-offline');
+  open.onsuccess = () => { const tx = open.result.transaction('meta', 'readwrite'); tx.objectStore('meta').put(value, 'limit'); tx.oncomplete = () => { open.result.close(); resolve(null); }; };
+}), bytes);
+async function step(page: Page, name: string, run: () => Promise<void>) {
+  try { await run(); } catch (error: any) {
+    const body = await page.locator('body').innerText({ timeout: 1000 }).catch(() => '(unreadable)');
+    throw new Error(`${name}: ${error?.message ?? error}\nURL: ${page.url()}\nPage: ${body.slice(0, 2000)}`);
+  }
+}
+const recentNames = (page: Page) => page.locator('.offline-recent .files-row .files-name').allInnerTexts();
+
+it('caches files opened in Files: Recently opened, read offline, checked by version, cleared, evicted oldest first; an older database is migrated', async () => {
+  const f = await setup();
+  const context: BrowserContext = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  cleanups.push(() => context.close());
+  context.setDefaultTimeout(15_000);
+  await context.addInitScript(fakeOfflineApp);
+  const page = await context.newPage();
+  const errors: string[] = [];
+  page.on('pageerror', (error) => errors.push(error.message));
+  const origin = await productionProxy(f.server.url, cleanups);
+  const developer = await f.tokenFor(capsOf('developer') as string[]);
+  const readme = '# Site\n\nSee [the guide](docs/guide.md).\n';
+
+  await step(page, 'an app from before the cache (database version 2, a kept README) opens with what it kept', async () => {
+    const manifest: any = await (await fetch(`${f.server.url}/api/projects/${f.project.id}/files/manifest?path=site/README.md`, { headers: { authorization: `Bearer ${developer}` } })).json();
+    const file = manifest.files[0];
+    const pin = { id: `${f.project.id}||site/README.md`, projectId: f.project.id, view: '', path: 'site/README.md', kind: 'file', revision: file.version,
+      files: [{ path: '', size: file.size, version: file.version, hash: sha256(readme) }], pending: null, state: 'current', reason: null,
+      checkedAt: 1, pinnedAt: 1, name: 'README.md', projectName: 'Site builder' };
+    await page.goto(`${origin}/api/meta`);
+    await page.evaluate(({ pin, bytes }: { pin: any; bytes: string }) => new Promise((resolve) => {
+      localStorage.setItem('fake-offline-files', JSON.stringify({ [pin.files[0].hash]: bytes }));
+      const open = indexedDB.open('tavya-offline', 2);
+      open.onupgradeneeded = () => { const db = open.result; db.createObjectStore('pins', { keyPath: 'id' }); db.createObjectStore('meta'); db.createObjectStore('edits', { keyPath: 'id' }); };
+      open.onsuccess = () => { const tx = open.result.transaction('pins', 'readwrite'); tx.objectStore('pins').put(pin); tx.oncomplete = () => { open.result.close(); resolve(null); }; };
+    }), { pin, bytes: Buffer.from(readme).toString('base64') });
+    // Its first address still works.
+    await page.goto(`${origin}/personal/site-builder/files?offline`);
+    await page.locator('.offline-view .files-row', { hasText: 'README.md' }).waitFor();
+    expect(await page.evaluate(() => new Promise((resolve) => {
+      const open = indexedDB.open('tavya-offline');
+      open.onsuccess = () => { const db = open.result; resolve({ version: db.version, stores: [...db.objectStoreNames].sort() }); db.close(); };
+    }))).toEqual({ version: 3, stores: ['cache', 'edits', 'meta', 'pins'] });
+    await expect.poll(() => page.evaluate(async () => !!(await navigator.serviceWorker.getRegistration())?.active?.scriptURL.endsWith('/service-worker.js?shell=1')), { timeout: 15_000 }).toBe(true);
+    await page.reload();
+    await page.waitForFunction(() => !!navigator.serviceWorker.controller);
+  });
+
+  await step(page, 'files opened in Files are cached, listed under Recently opened, newest first', async () => {
+    for (const [where, text] of [['site/docs/guide.md', 'Guide'], ['site/src/app.ts', 'export const answer = 42;']] as Array<[string, string]>) {
+      await page.goto(`${origin}/personal/site-builder/files/${where}`);
+      await page.locator('#files-body', { hasText: text }).waitFor();
+      await page.waitForFunction((name: string) => window.__offline.downloads.some((url: string) => url.includes(encodeURIComponent(name))), where);
+    }
+    // A folder is not a file: nothing downloads for it.
+    await page.goto(`${origin}/personal/site-builder/files/site`);
+    await page.locator('.files-row', { hasText: 'README.md' }).waitFor();
+    await (await menuFor(page, 'docs')).locator('[role="menuitemcheckbox"]', { hasText: 'Keep on this device' }).waitFor();
+    await shoot(page, 'phone-keep-menu');
+    await page.keyboard.press('Escape');
+    await page.locator('#files-view').click();
+    const option = page.locator('.files-view-menu [role="option"]', { hasText: 'Kept on this device' });
+    await expect.poll(() => option.locator('.files-view-note').innerText()).toBe('1 kept · 2 recent');
+    await option.click();
+    await page.waitForURL(/\/files\?device$/);
+    const recent = page.locator('.offline-recent');
+    await recent.waitFor();
+    expect(await recent.evaluate((el: any) => el.open)).toBe(false);
+    expect(await recent.locator('summary').innerText()).toMatch(/^Recently opened\s+2\s+Clear cache$/);
+    expect(await page.locator('.offline-view > .files-body > .files-list .files-name').allInnerTexts()).toEqual(['README.md']);
+    expect(await page.locator('.offline-meter-used').getAttribute('title')).toBe('Kept: 40 B · Recently opened: 35 B, cleared first when space is needed');
+    await recent.locator('summary .offline-recent-title').click();
+    expect(await recentNames(page)).toEqual(['app.ts', 'guide.md']);
+    expect(await recent.locator('.files-size').allInnerTexts()).toEqual(['26 B', '9 B']);
+    expect(await stored(page)).toBe(3);
+    await shoot(page, 'recently-opened');
+  });
+
+  await step(page, 'a cached file is checked with tavya before it is shown online', async () => {
+    await page.locator('.offline-recent .files-link', { hasText: 'guide.md' }).click();
+    await page.locator('.files-rendered', { hasText: 'Guide' }).waitFor();
+    expect(await page.locator('.offline-place').innerText()).toMatch(/^Opened recently · checked /);
+    // Changed on tavya: the copy says so, with the way to the newer one.
+    const upload = await fetch(`${f.server.url}/api/projects/${f.project.id}/files/changes`, { method: 'POST',
+      headers: { authorization: `Bearer ${developer}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ changes: [{ op: 'write', path: 'site/docs/guide.md', text: '## Guide 2\n' }] }) });
+    expect(upload.status).toBe(200);
+    await page.locator('.files-crumb-root').click();
+    await page.locator('.offline-recent .files-link', { hasText: 'guide.md' }).click();
+    await page.locator('.offline-place', { hasText: 'Out of date: newer on tavya' }).waitFor();
+    await shoot(page, 'cached-out-of-date');
+    await page.locator('#offline-show').click();
+    await page.locator('#files-body', { hasText: 'Guide 2' }).waitFor();
+    // The page opened it, so its newer bytes replace the cached copy (window.__offline is this page's).
+    await page.waitForFunction(() => window.__offline.downloads.some((url: string) => url.includes('guide.md')));
+    await expect.poll(() => stored(page)).toBe(3);
+  });
+
+  await step(page, 'without a network the app opens into what it keeps and what was opened', async () => {
+    await context.setOffline(true);
+    await page.reload();
+    await page.locator('.offline-shell .files-row', { hasText: 'README.md' }).waitFor();
+    await page.locator('.offline-shell .offline-recent summary .offline-recent-title').click();
+    expect(await recentNames(page)).toEqual(['guide.md', 'app.ts']);
+    await shoot(page, 'offline-shell-recent');
+    await page.locator('.offline-shell .offline-recent .files-link', { hasText: 'app.ts' }).click();
+    await page.locator('.files-content', { hasText: 'export const answer = 42;' }).waitFor();
+    await context.setOffline(false);
+    await page.locator('#files-page:not(.offline-view)').waitFor();
+  });
+
+  await step(page, 'Clear cache frees what was opened and keeps what is kept', async () => {
+    await page.goto(`${origin}/personal/site-builder/files?device`);
+    await page.locator('.offline-recent summary .offline-clear').click();
+    await page.locator('.offline-recent').waitFor({ state: 'detached' });
+    await page.waitForFunction(() => Object.keys(JSON.parse(localStorage.getItem('fake-offline-files') || '{}')).length === 1);
+    await page.locator('.offline-view .files-row', { hasText: 'README.md' }).waitFor();
+  });
+
+  await step(page, 'a lower limit evicts the least recently opened first, never what is kept', async () => {
+    for (const [where, text] of [['site/docs/guide.md', 'Guide 2'], ['site/src/app.ts', 'export const answer = 42;']] as Array<[string, string]>) {
+      await page.goto(`${origin}/personal/site-builder/files/${where}`);
+      await page.locator('#files-body', { hasText: text }).waitFor();
+      await expect.poll(() => stored(page)).toBe(where.endsWith('guide.md') ? 2 : 3);
+    }
+    // Kept 40 + guide 11 + app 26 = 77 bytes; 70 leaves room for app.ts, the newest.
+    await setLimit(page, 70);
+    await page.goto(`${origin}/personal/site-builder/files?device`);
+    await page.locator('.offline-recent summary .offline-recent-title').click();
+    await expect.poll(() => recentNames(page)).toEqual(['app.ts']);
+    await expect.poll(() => stored(page)).toBe(2);
+    await page.locator('.offline-view .files-row', { hasText: 'README.md' }).waitFor();
+    // Over a tenth of the limit (7 bytes): not cached at all.
+    await page.goto(`${origin}/personal/site-builder/files/site/src/weird%20name%20%231.txt`);
+    await page.locator('#files-body', { hasText: 'spaces and a hash' }).waitFor();
+    await page.waitForTimeout(500);
+    expect(await page.evaluate(() => window.__offline.downloads.some((url: string) => url.includes('weird')))).toBe(false);
+  });
   expect(errors).toEqual([]);
 });

@@ -58,7 +58,7 @@ ON YOUR PHONE
 • Get a notification when an agent needs you or a task is ready for review.
 • Share links, text, photos and files from any app into a new task, or add them to one you already have.
 • Ask hands-free: make tavya your digital assistant app, or use its Quick Settings tile or home-screen widget, which also shows how many tasks wait on you.
-• Keep project files available offline: read them, and edit text, without a connection.
+• Keep project files on your phone: read them, and edit text, without a connection; files you open stay there too until the space is needed.
 • Sign in with your existing account in your phone's browser.
 
 The work keeps running in the cloud while your phone is in your pocket. You need a tavya account; you can create one when you sign in.
@@ -67,7 +67,7 @@ The work keeps running in the cloud while your phone is in your pocket. You need
 ### Release notes (500)
 
 ```
-First release: tasks, review and notifications on your phone; dictation; Share to tavya; tavya as your assistant app, with a Quick Settings tile and a home-screen widget; project files available offline, with offline edits.
+First release: tasks, review and notifications on your phone; dictation; Share to tavya; tavya as your assistant app, with a Quick Settings tile and a home-screen widget; project files kept on your phone, with offline edits.
 ```
 
 ### Graphics
@@ -118,7 +118,7 @@ ON YOUR IPHONE AND IPAD
 • Get a notification when an agent needs you or a task is ready for review.
 • Share links, text, photos and files from any app into a new task, or add them to one you already have.
 • Ask hands-free: “Hey Siri, ask tavya”, “New task in tavya” and “What’s for me in tavya” work from Siri, Spotlight and the Shortcuts app.
-• Keep project files available offline: read them, and edit text, without a connection.
+• Keep project files on your phone: read them, and edit text, without a connection; files you open stay there too until the space is needed.
 • Sign in with your existing account in the system's sign-in sheet.
 
 The work keeps running in the cloud while your phone is in your pocket. You need a tavya account; you can create one when you sign in.
@@ -129,7 +129,7 @@ The work keeps running in the cloud while your phone is in your pocket. You need
 Not shown for the first version; for the next one, say what changed since. The first TestFlight build's "What to Test":
 
 ```
-Sign in, then try: dictating a reply (the mic in a task's message box); Share to tavya from Safari or Photos; “Hey Siri, ask tavya”; Available offline from a file's ⋯ menu in Files, then opening it in airplane mode; turning on Push to this device in Profile → Notifications.
+Sign in, then try: dictating a reply (the mic in a task's message box); Share to tavya from Safari or Photos; “Hey Siri, ask tavya”; Keep on this device from a file's ⋯ menu in Files, then opening it in airplane mode; turning on Push to this device in Profile → Notifications.
 ```
 
 ### Screenshots
@@ -156,5 +156,5 @@ tavya in its own window on your Mac or Linux computer: what's for you in the men
 A blurb for elsewhere (a post, a newsletter, the changelog) (300):
 
 ```
-tavya now has a desktop app for Mac and Linux. Ask from any app with one shortcut, see what's waiting for you in the menu bar, get notified when an agent needs you, dictate replies, and keep project files available offline. It updates itself. tavya.io/download
+tavya now has a desktop app for Mac and Linux. Ask from any app with one shortcut, see what's waiting for you in the menu bar, get notified when an agent needs you, dictate replies, and keep project files on your computer. It updates itself. tavya.io/download
 ```
