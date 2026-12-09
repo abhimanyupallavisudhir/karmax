@@ -133,6 +133,8 @@ interface State {
   resumed: string[];
   /** What the FROM revision could not seed through its API, and why. */
   gaps: string[];
+  /** The turn a deploy drain rehearsal runs through the update (`drain-start`). */
+  drain?: { taskId: string; startedAt: number; seconds: number };
 }
 
 const readState = (): State => JSON.parse(fs.readFileSync(stateFile, 'utf8')) as State;
@@ -563,7 +565,7 @@ async function owner(): Promise<Session> {
 
 async function drainStart() {
   const session = await owner();
-  const state = readState() as State & { drain?: JsonObject };
+  const state = readState();
   const seconds = Number(option('seconds') ?? '180');
   const taskId = await createTask(session, state.projects[0]!.id, 'A turn running through a deploy',
     `@sleep ${seconds * 1000}\n@say ${DRAIN_ANSWER}`);
@@ -574,7 +576,7 @@ async function drainStart() {
 
 async function drainCheck() {
   const session = await owner();
-  const state = readState() as State & { drain?: { taskId: string; startedAt: number; seconds: number } };
+  const state = readState();
   const { taskId } = state.drain ?? (() => { throw new Error('no drain turn was started'); })();
   await until('the turn to answer', 600_000, async () =>
     (await conversation(session, taskId)).some((text) => text.includes(DRAIN_ANSWER)) ? true : undefined);
