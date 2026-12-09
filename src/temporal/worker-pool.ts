@@ -5,6 +5,7 @@ import { ActivityDeps } from '../activities/index.js';
 import { makeWorker, workflowCacheSize, WorkerHandle, WorkerStatus } from './worker.js';
 import { buildVersionedBundle, ExternalWorkflowRef } from '../packages/bundle.js';
 import { governorConfig, governWorkflowCache, type GovernorState } from './heap-governor.js';
+import { beginActivityHandover, endActivityDrain } from './drain-signals.js';
 
 /** How long a stopping worker lets running activities finish before it
  * abandons the ones that do not heartbeat (`WorkerHandle.abandonActivities`).
@@ -109,7 +110,7 @@ export class WorkerManager {
    * worker before draining the old so the queue is never unserved.
    */
   async refresh(externals: ExternalWorkflowRef[], prepared?: WorkflowBundle): Promise<void> {
-    if (this.stopRequested) throw new Error('worker manager is stopping');
+    if (this.stopRequested || this.draining_) throw new Error(this.draining_ ? 'worker manager is draining' : 'worker manager is stopping');
     // Chain onto any in-progress refresh so swaps stay ordered.
     const run = async () => {
       await this.starting;
@@ -142,7 +143,7 @@ export class WorkerManager {
    * sustained pressure, and grow it back after a long calm (heap-governor.ts).
    * The roll reuses the live bundle: no rebuild while memory is short. */
   private async govern(): Promise<void> {
-    if (this.governing || this.stopRequested) return;
+    if (this.governing || this.stopRequested || this.draining_) return;
     this.governing = true;
     try {
       const status = await this.handle?.status();
@@ -161,6 +162,40 @@ export class WorkerManager {
     } catch (error) {
       console.error('[worker] workflow cache governor failed:', error);
     } finally { this.governing = false; }
+  }
+
+  /**
+   * A deploy drain (wiki planned/deploy-drain): stop taking work but let the
+   * running activities finish, while the new release's worker serves the
+   * queue. Watches and turns still waiting to start are handed over at once.
+   * Resolves once no poller of this process can take another task.
+   */
+  async drain(): Promise<void> {
+    if (this.stopRequested) throw new Error('worker manager is stopping');
+    this.draining_ = true;
+    clearInterval(this.governTimer);
+    await this.starting?.catch(() => {});
+    await this.refreshing?.catch(() => {});
+    beginActivityHandover();
+    await this.handle?.drain();
+  }
+
+  /** The drain's end: what still runs stops now (an agent turn stops its
+   * harness first) and is retried on the new worker. */
+  endDrain(): void { endActivityDrain(); }
+
+  /** Whether this worker is draining. */
+  get drainingNow(): boolean { return this.draining_; }
+  private draining_ = false;
+
+  /** Activities still running here (the live handle and rolled-out ones). */
+  inFlight(): number {
+    return (this.handle?.inFlight() ?? 0) + [...this.draining.keys()].reduce((sum, handle) => sum + handle.inFlight(), 0);
+  }
+
+  /** Resolves once a drained worker has no activity left. */
+  async idle(): Promise<void> {
+    await Promise.allSettled([this.runPromise, ...this.draining.values()]);
   }
 
   async stop(): Promise<void> {

@@ -34,6 +34,8 @@ export interface SqlDatabase {
   lock(...keys: string[]): Promise<void>;
   inTransaction(): boolean;
   afterCommit(operation: () => unknown): void;
+  /** Hold the connection pool to at most `max` (PostgreSQL; a no-op on SQLite). */
+  limitConnections?(max: number): void;
   close(): Promise<void>;
 }
 interface Scope { active: boolean; rollback: boolean; afterCommit: Array<() => unknown>; locks: Set<string>; external: boolean }
@@ -83,6 +85,8 @@ class AsyncDatabase implements SqlDatabase {
     this.queue = new DatabaseQueue({ concurrency: this.postgres && !this.serialized
       ? Math.max(1, this.postgres.maxConnections - 1) : 1 });
   }
+  /** Hold a PostgreSQL pool to at most `max` connections (see AsyncPostgres.limit); SQLite has one. */
+  limitConnections(max: number): void { this.postgres?.limit(max); }
   private async access<T>(operation: () => Promise<T>): Promise<T> {
     const scope = this.scope.getStore();
     if (this.closed || (this.closing && !scope?.active)) throw new Error('database is closed');

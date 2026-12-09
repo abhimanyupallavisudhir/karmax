@@ -461,6 +461,10 @@ export class Store {
   constructor(private readonly dbPath = ':memory:', options: { hosted?: boolean } = {}) {
   }
 
+  /** Hold this process's database pool to at most `max` connections (an app
+   * draining beside its successor, wiki planned/deploy-drain). */
+  limitConnections(max: number): void { this.db.limitConnections?.(max); }
+
   static async create(dbPath = ':memory:', options: { hosted?: boolean } = {}) {
     const instance = new Store(dbPath, options);
     await instance.initialize(dbPath, options);
@@ -1252,6 +1256,12 @@ export class Store {
       CREATE TABLE IF NOT EXISTS events (
         seq INTEGER PRIMARY KEY AUTOINCREMENT, taskId TEXT NOT NULL,
         type TEXT NOT NULL, ts INTEGER NOT NULL, payload TEXT NOT NULL, origin TEXT
+      );
+      -- Change notices (src/gateway/change-notices.ts) a gateway published, for
+      -- the other gateways of this installation (an app draining beside its
+      -- successor, wiki planned/deploy-drain). Short-lived: kept an hour.
+      CREATE TABLE IF NOT EXISTS change_notices (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT, origin TEXT NOT NULL, notice TEXT NOT NULL, at INTEGER NOT NULL
       );
       CREATE TABLE IF NOT EXISTS collaboration_requests (
         id TEXT PRIMARY KEY, requesterTaskId TEXT NOT NULL, targetTaskId TEXT NOT NULL,
@@ -8620,6 +8630,24 @@ export class Store {
 
   /** Current durable event cursor without materializing or parsing the event
    * log: the newest final event, so a reader starting here misses nothing. */
+  /** Record a change notice `origin` published, for the other gateways (`ChangeNoticeRelay`). */
+  async appendChangeNotice(origin: string, notice: string, now = Date.now()): Promise<void> {
+    await this.db.prepare('INSERT INTO change_notices (origin, notice, at) VALUES (?, ?, ?)').run(origin, notice, now);
+  }
+  /** The newest change notice's number (0 when none). */
+  async latestChangeNoticeSeq(): Promise<number> {
+    return Number(((await this.db.prepare('SELECT COALESCE(MAX(seq), 0) AS seq FROM change_notices').get()) as { seq?: number } | undefined)?.seq ?? 0);
+  }
+  /** Change notices after `seq`, oldest first. */
+  async changeNoticesAfter(seq: number, limit = 500): Promise<{ seq: number; origin: string; notice: string }[]> {
+    return (await this.db.prepare('SELECT seq, origin, notice FROM change_notices WHERE seq > ? ORDER BY seq LIMIT ?').all(seq, limit) as
+      { seq: number; origin: string; notice: string }[]).map((row) => ({ ...row, seq: Number(row.seq) }));
+  }
+  /** Forget change notices older than `before`: they are hints, not history. */
+  async pruneChangeNotices(before: number): Promise<number> {
+    return Number((await this.db.prepare('DELETE FROM change_notices WHERE at < ?').run(before)).changes ?? 0);
+  }
+
   async latestEventSeq(): Promise<number> {
     const final = await this.eventWatermark();
     return Number(((await this.db.prepare('SELECT COALESCE(MAX(seq), 0) AS seq FROM events WHERE seq <= ?').get(Math.max(final, 0))) as

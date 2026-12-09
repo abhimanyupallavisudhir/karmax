@@ -56,6 +56,7 @@ import { cacheUsageReading, cappedModelLogins, probeClaudeUsage, probeCodexUsage
 import { clearBranchUnpublished, markBranchUnpublished, markCheckpointStale } from '../world/checkpoint-staleness.js';
 import { usageAdmissionId as admissionIdFor, type RestartCause } from '../domain/turn-admission.js';
 import { attemptRestartCause } from './attempt-process.js';
+import { activityDrain } from '../temporal/drain-signals.js';
 import { hostStats, hostMemoryTight } from './agent-slots.js';
 import { Store, type ViewPublicationOrder } from '../store/db.js';
 import { WorldRegistry } from '../world/registry.js';
@@ -3656,6 +3657,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       // cut, host slept, heartbeat timeout) RESUMES the interrupted session from
       // heartbeat details instead of replaying the whole turn from scratch.
       let signal: AbortSignal | undefined;
+      const turnDrain = activityDrain(true);
       let legacyAgentTurnId: string | undefined;
       let turnSessionKey: string | undefined;
       let resumedActivityAttempt = false;
@@ -3671,7 +3673,10 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       try {
         const actx = activityContext.current();
         activityAttempt = actx.info.attempt;
-        signal = actx.cancellationSignal;
+        // A deploy drain (wiki planned/deploy-drain) stops this turn like a
+        // cancel, with a retryable failure instead: at once while it has not
+        // started its harness yet, else at the drain's end.
+        signal = AbortSignal.any([actx.cancellationSignal, turnDrain.signal]);
         heartbeat = () => actx.heartbeat(hbSession ? { session: hbSession } : undefined);
         // v1 workflows cannot add the new agentTurnId argument without changing
         // their recorded activity command. Derive a stable compatibility id from
@@ -5038,6 +5043,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           } catch (error) { warn(error); }
         }
         let priorUsage: AdapterTurn['usage'];
+        // The harness starts now: a deploy drain lets it finish (up to the drain's end).
+        turnDrain.draining();
         const turnInput: TurnInput = {
           profile,
           world,
@@ -6359,7 +6366,9 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
      * task gets a message or is cancelled. */
     async awaitJobs(handle: WorldHandleRef, jobs: string[], untilMs: number): Promise<{ finished: boolean; summary: string; disk?: boolean }> {
       const ctx = activityContext.current();
-      const signal = ctx.cancellationSignal;
+      // A deploy drain hands the watch to the new worker at once: it re-reads the jobs' files there.
+      const handover = activityDrain(true);
+      const signal = AbortSignal.any([ctx.cancellationSignal, handover.signal]);
       const beat = setInterval(() => ctx.heartbeat(), 5_000);
       let diskWatch: ReturnType<typeof setInterval> | undefined;
       let holdId: string | undefined;
@@ -6441,6 +6450,10 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           signal.removeEventListener('abort', abort);
           if (signal.aborted || diskAlert) await Promise.resolve(waiter.kill()).catch(() => undefined);
         }
+      } catch (error) {
+        // Stopped for the drain, not cancelled: run again on the new worker.
+        if (handover.signal.aborted && !ctx.cancellationSignal.aborted) throw handover.signal.reason;
+        throw error;
       } finally {
         clearInterval(beat); if (diskWatch) clearInterval(diskWatch);
         if (holdId) (await store.closeComputeHold(holdId).catch(() => undefined));

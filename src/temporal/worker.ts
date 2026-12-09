@@ -7,10 +7,21 @@ import { TASK_QUEUE, TemporalConn } from './config.js';
 import { buildActivities, ActivityDeps } from '../activities/index.js';
 import { memoryBudget, separateWorkerMode, type HeapUsage, type MemoryBudget } from '../runtime/memory-budget.js';
 import { rememberTaskFailure } from '../platform/error-reports.js';
+import { activityDrain } from './drain-signals.js';
+
+/** Activities that stop themselves on their drain signal (an agent turn stops
+ * its harness first); the worker fails them only if they have not within this. */
+const SELF_DRAINING = new Set(['runAgentTurn', 'awaitJobs']);
+const SELF_DRAIN_BACKSTOP_MS = 60_000;
 
 export interface WorkerHandle {
   run(): Promise<void>;
   shutdown(): void;
+  /** A deploy drain (wiki planned/deploy-drain): stop polling and resolve once
+   * no poller can take another task; running activities go on. */
+  drain(): Promise<void>;
+  /** Activities running on this worker now. */
+  inFlight(): number;
   /** Fail, as retryable, every running activity that does not heartbeat, so
    * Temporal retries it on the next worker now. Only for a worker about to
    * exit: the abandoned work still runs here until the process ends. */
@@ -142,6 +153,8 @@ export async function makeWorker(conn: TemporalConn, deps: ActivityDeps = {}, op
     : { workflowsPath: fileURLToPath(new URL('../workflows/index.ts', import.meta.url)) };
   /** Running activities without a heartbeat, by how to abandon them. */
   const running = new Set<(error: Error) => void>();
+  /** Activities this worker is running now. */
+  let inFlight = 0;
   const worker = await Worker.create({
     connection,
     namespace: conn.namespace,
@@ -184,14 +197,28 @@ export async function makeWorker(conn: TemporalConn, deps: ActivityDeps = {}, op
         } catch { /* never the activity's problem */ }
         throw error;
       };
-      // A heartbeating activity of a dead worker is retried at its heartbeat
-      // timeout; one that does not heartbeat only at its start-to-close.
-      if (Context.current().info.heartbeatTimeoutMs) return next(input).catch(failed);
-      let abandon!: (error: Error) => void;
-      const abandoned = new Promise<never>((_, reject) => { abandon = reject; });
-      running.add(abandon);
-      try { return await Promise.race([next(input).catch(failed), abandoned]); }
-      finally { running.delete(abandon); }
+      // A deploy drain (wiki planned/deploy-drain) ends this activity with a
+      // retryable failure the new worker picks up at once: an agent turn and a
+      // job watch stop themselves cleanly on their own drain signal; anything
+      // else (and they, a minute late) is failed here.
+      const drain = activityDrain(false);
+      const selfDraining = SELF_DRAINING.has(Context.current().info.activityType);
+      const drained = new Promise<never>((_, reject) => drain.signal.addEventListener('abort', () => {
+        if (!selfDraining) reject(drain.signal.reason);
+        else setTimeout(() => reject(drain.signal.reason), SELF_DRAIN_BACKSTOP_MS).unref();
+      }, { once: true }));
+      drained.catch(() => undefined);
+      inFlight++;
+      try {
+        // A heartbeating activity of a dead worker is retried at its heartbeat
+        // timeout; one that does not heartbeat only at its start-to-close.
+        if (Context.current().info.heartbeatTimeoutMs) return await Promise.race([next(input).catch(failed), drained]);
+        let abandon!: (error: Error) => void;
+        const abandoned = new Promise<never>((_, reject) => { abandon = reject; });
+        running.add(abandon);
+        try { return await Promise.race([next(input).catch(failed), abandoned, drained]); }
+        finally { running.delete(abandon); }
+      } finally { inFlight--; }
     } } })] },
   });
 
@@ -205,6 +232,17 @@ export async function makeWorker(conn: TemporalConn, deps: ActivityDeps = {}, op
     shutdown() {
       worker.shutdown();
     },
+    async drain() {
+      // Stop polling; running activities go on. Resolves once neither poller
+      // can take another task (DRAINED), or the worker has stopped.
+      if (worker.getState() === 'RUNNING') worker.shutdown();
+      const deadline = Date.now() + 60_000;
+      while (!['DRAINED', 'STOPPED', 'FAILED'].includes(worker.getState())) {
+        if (Date.now() > deadline) throw new Error(`the worker still polls a minute after shutdown (${worker.getState()})`);
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+    },
+    inFlight: () => inFlight,
     abandonActivities() {
       // A deploy killed the worker holding task #826's GitHub check: Temporal
       // retried it after its 5-minute start-to-close, and the task's Confirm

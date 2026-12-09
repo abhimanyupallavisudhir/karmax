@@ -99,6 +99,13 @@ export class AsyncPostgres {
     this.pool.on('error', error => console.error('[postgres] idle connection failed:', error.message));
     keepLostConnectionsCaught(this.pool);
   }
+  /** Hold this pool to at most `max` connections from now on (an app draining
+   * beside its successor, wiki planned/deploy-drain): checkouts beyond it wait,
+   * and connections over it close as they idle. Never above its configured size. */
+  limit(max: number): void {
+    this.pool.options.max = Math.max(1, Math.min(Math.floor(max), this.maxConnections));
+  }
+
 
   get stats() { return { pending: this.pending, connections: this.pool.totalCount, waiting: this.pool.waitingCount }; }
 

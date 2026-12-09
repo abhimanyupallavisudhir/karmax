@@ -5,7 +5,7 @@ import type { StoreMetricsSnapshot } from '../store/transaction-metrics.js';
 import type { WorkflowCacheStatus } from '../runtime/memory-budget.js';
 
 export interface WorkerProcessRequest {
-  type: 'worker.request'; id: number; action: 'start' | 'refresh' | 'stop' | 'ping';
+  type: 'worker.request'; id: number; action: 'start' | 'refresh' | 'stop' | 'ping' | 'drain' | 'drain-end';
   packages?: ExternalWorkflowRef[];
 }
 export interface WorkerProcessReply {
@@ -14,6 +14,8 @@ export interface WorkerProcessReply {
   store?: StoreMetricsSnapshot;
   /** On a ping: the worker's heaps, for metrics and the service-limits page. */
   heap?: WorkerHeap;
+  /** On a drain: the activities still running when polling stopped. */
+  inFlight?: number;
 }
 /** V8 heap in use against its limit (`--max-old-space-size`, from the memory
  * budget), and, where the worker runs, its workflow thread's separate heap and
@@ -68,7 +70,8 @@ export class WorkerProcessManager {
   private refreshing: Promise<void> = Promise.resolve();
   private heartbeat?: NodeJS.Timeout;
   private externals: ExternalWorkflowRef[] = [];
-  private pending = new Map<number, { resolve(): void; reject(error: Error): void; timer: NodeJS.Timeout }>();
+  private pending = new Map<number, { resolve(): void; reject(error: Error): void; timer: NodeJS.Timeout;
+    onReply?: (reply: WorkerProcessReply) => void }>();
   failure?: Error;
   /** The child's Store timings as of its last answered liveness ping. */
   storeMetrics?: StoreMetricsSnapshot;
@@ -129,7 +132,8 @@ export class WorkerProcessManager {
     this.journaledTasks.add(taskId);
   }
 
-  private request(action: WorkerProcessRequest['action'], packages?: ExternalWorkflowRef[], timeoutMs?: number): Promise<void> {
+  private request(action: WorkerProcessRequest['action'], packages?: ExternalWorkflowRef[], timeoutMs?: number,
+    onReply?: (reply: WorkerProcessReply) => void): Promise<void> {
     if (!this.child?.connected || this.failure) return Promise.reject(this.failure ?? new Error('worker process is unavailable'));
     if (this.pending.size >= 16) return Promise.reject(new Error('worker control admission is full'));
     const id = ++this.serial;
@@ -139,7 +143,7 @@ export class WorkerProcessManager {
     return new Promise<void>((resolve, reject) => {
       const timer = setTimeout(() => this.terminate(new Error(`worker ${action} timed out`)),
         timeoutMs ?? this.options.requestTimeoutMs ?? 60_000);
-      this.pending.set(id, { resolve, reject, timer });
+      this.pending.set(id, { resolve, reject, timer, onReply });
       this.child!.send(request, error => { if (error) this.terminate(new Error('worker control send failed')); });
     });
   }
@@ -158,8 +162,10 @@ export class WorkerProcessManager {
       this.exited = new Promise<void>(resolve => {
         child.once('close', (code, signal) => {
           this.ready = false;
-          if (!this.stopRequested || this.pending.size || code !== 0 || signal)
+          // A drained child exits by itself once its activities are done.
+          if (!(this.stopRequested || this.drainRequested) || this.pending.size || code !== 0 || signal)
             this.fail(new Error('worker process exited before completing its accepted work'));
+          clearInterval(this.heartbeat);
           resolve();
         });
       });
@@ -182,6 +188,7 @@ export class WorkerProcessManager {
         this.pending.delete(reply.id);
         clearTimeout(request.timer);
         if (reply.store && typeof reply.store === 'object') this.storeMetrics = reply.store;
+        try { request.onReply?.(reply as WorkerProcessReply); } catch { /* the reply still settles */ }
         if (reply.ok) request.resolve();
         else request.reject(new Error(typeof reply.error === 'string' ? reply.error.slice(0, 2_000) : 'worker request failed'));
       });
@@ -222,6 +229,30 @@ export class WorkerProcessManager {
     this.refreshing = accepted.catch(() => {});
     return accepted;
   }
+
+  private drainRequested = false;
+  /**
+   * A deploy drain (wiki planned/deploy-drain): the child stops polling, gives
+   * up this home's worker lock and runs its activities to their end, then
+   * exits; `exited` resolves then. Resolves with the activities still running
+   * when polling stopped. A child that cannot drain is a failure, as ever.
+   */
+  async drain(): Promise<{ inFlight: number }> {
+    if (!this.isReady) throw this.failure ?? new Error('worker process is not running');
+    this.drainRequested = true;
+    let inFlight = 0;
+    await this.request('drain', undefined, 90_000, (reply) => { inFlight = reply.inFlight ?? 0; });
+    return { inFlight };
+  }
+
+  /** The drain's end: the child stops what still runs (retried on the new worker) and exits. */
+  endDrain(): void {
+    if (!this.drainRequested || !this.child?.connected || this.failure) return;
+    void this.request('drain-end', undefined, 120_000).catch(() => { /* the child's own deadline ends it */ });
+  }
+
+  /** Resolves when the child process has exited (after a drain, by itself). */
+  get exitedPromise(): Promise<void> { return this.exited ?? Promise.resolve(); }
 
   async stop(): Promise<void> {
     this.stopRequested = true;

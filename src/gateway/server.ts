@@ -154,7 +154,8 @@ import { newId } from '../util/id.js';
 import { DurableEventFanout, MAX_RESUME_EVENTS, type FanoutAudience, type FanoutSubscription } from './fanout.js';
 import { APPLE_APP_SITE_ASSOCIATION_PATH, ASSET_LINKS_PATH, appLinkSettings, appStores, appleAppSiteAssociation, assetLinks, parseAppLinkSettings,
   saveAppLinkSettings } from '../platform/app-links.js';
-import { ChangeNotices, changeNoticeFor, clientId, filesChangedByEvent, filesChangedByRequest, writtenScope, type NumberedNotice } from './change-notices.js';
+import { ChangeNotices, changeNoticeFor, clientId, filesChangedByEvent, filesChangedByRequest, writtenScope, type ChangeNotice, type NumberedNotice } from './change-notices.js';
+import { ChangeNoticeRelay } from './notice-relay.js';
 import { affects, authorityChanged, authoritySeq, changedSince, onAuthorityChange, type AuthorityChange, type AuthoritySubject } from '../store/authorization-epoch.js';
 import { AGENT_MAIL_MAX_BYTES, MAIL_FROM_HEADER, MAIL_SIGNATURE_HEADER, MAIL_TO_HEADER, verifyMail } from '../edge/agent-mail-signature.js';
 import { configuredPreviewOrigin, hashPreviewToken, newPreviewToken, previewCookieHeader,
@@ -210,6 +211,10 @@ import { CHECKOUT_DISCLOSURES, assertPaidLaunchReady, assertPolicyAcceptance,
 export interface GatewayDeps {
   /** Primary startup/recovery and worker liveness, independent of DB health. */
   runtimeReady?: () => boolean;
+  /** Carry change notices between this installation's gateways through the
+   * database (`ChangeNoticeRelay`): on by default on PostgreSQL, where two apps
+   * can serve one installation (wiki planned/deploy-drain). */
+  shareChangeNotices?: boolean;
   /** The separate activity process's Store transaction timings, if any. */
   workerStoreMetrics?: () => import('../store/transaction-metrics.js').StoreMetricsSnapshot | undefined;
   /** The worker's memory for /api/metrics (RT-35): its child's last report,
@@ -1002,6 +1007,11 @@ export class Gateway {
   private sessions = new Map<string, Session>();
   private passwordlessSession?: Promise<{ sid: string; session: Session }>;
   private closing = false;
+  /** Handed off to a new release beside this one (wiki planned/deploy-drain):
+   * the edge sends it nothing new, its browsers move over, and it serves only
+   * its own draining turns (and a straggling request). */
+  private handedOff = false;
+  private socketServers: WebSocketServer[] = [];
   /** Browsing relays and the task computers they serve (wiki features/browsing-relay). */
   relayHub?: RelayHub;
   private terminalStarts = new Set<Promise<void>>();
@@ -1037,6 +1047,13 @@ export class Gateway {
   private identityTokens = new Map<string, { apiToken: string; fingerprint: string; expiresAt: number; userId: string }>();
   private fanout!: DurableEventFanout;
   private changes = new ChangeNotices();
+  private noticeRelay?: ChangeNoticeRelay;
+  /** Publish a notice on this gateway's sockets and, unless it is derived from a
+   * durable event every gateway hears itself, on the other gateways'. */
+  private publishChange(notice: ChangeNotice, share = true): void {
+    this.changes.publish(notice);
+    if (share) this.noticeRelay?.share(notice);
+  }
   /** Remotes verified during this gateway process. Persisted links are retried
    * once after every restart so interrupted first pushes self-heal. */
   private wikiWork = new Set<Promise<void>>();
@@ -1166,7 +1183,7 @@ export class Gateway {
     // A task landing or a branch moving changes its project's files (change-notices.ts):
     // one listener for the whole gateway, whichever process recorded the event.
     this.fanout.on((event, projectId) => {
-      if (projectId && filesChangedByEvent(event)) return this.filesChanged([projectId]);
+      if (projectId && filesChangedByEvent(event)) return this.filesChanged([projectId], undefined, false);
     });
     // Device OAuth finishes in the provider CLI after `/accounts/connect` has
     // returned. Refreshing only in that request races the eventual auth.json and
@@ -1224,11 +1241,11 @@ export class Gateway {
 
   /** Tell the projects' readers their files changed (`area: 'files'`; wiki
    * features/live-updates): the apps' offline copies re-check their pins. */
-  private async filesChanged(projectIds: Iterable<string>, client?: unknown): Promise<void> {
+  private async filesChanged(projectIds: Iterable<string>, client?: unknown, share = true): Promise<void> {
     for (const projectId of new Set(projectIds)) {
       const organizationId = await this.deps.store.projectOrganizationAsync(projectId).catch(() => undefined);
       const tab = clientId(client);
-      if (organizationId) this.changes.publish({ area: 'files', organizationId, projectId, ...(tab ? { client: tab } : {}) });
+      if (organizationId) this.publishChange({ area: 'files', organizationId, projectId, ...(tab ? { client: tab } : {}) }, share);
     }
   }
 
@@ -1913,7 +1930,24 @@ export class Gateway {
     return record ? record.principal : undefined;
   }
 
+  /**
+   * A new release now serves this installation (wiki planned/deploy-drain):
+   * the edge stops sending requests here (`/api/health/serving` answers 503),
+   * no new socket is accepted, and every open one closes, so browsers,
+   * extensions and relays reconnect — through the edge, to the new release.
+   * Requests keep being answered: this app's own draining turns call it.
+   */
+  handOff(): void {
+    if (this.handedOff) return;
+    this.handedOff = true;
+    for (const wss of this.socketServers) for (const ws of wss.clients) ws.close(1012, 'tavya was updated; reconnect');
+  }
+
   async listen(preferredPort = DEFAULT_GATEWAY_PORT): Promise<{ url: string; internalUrl: string; port: number; close: () => Promise<void> }> {
+    if (this.deps.shareChangeNotices ?? this.deps.store.db.dialect === 'postgres') {
+      this.noticeRelay = new ChangeNoticeRelay(this.deps.store, this.changes);
+      await this.noticeRelay.start();
+    }
     const port = await findFreePortFrom(preferredPort);
     const bindHost = process.env.KARMAX_HOST?.trim() || '127.0.0.1';
     this.operationalMetrics = new GatewayMetrics(this.deps.memory);
@@ -1940,9 +1974,10 @@ export class Gateway {
     this.relayHub = new RelayHub({ store: this.deps.store, tokens: this.deps.tokens });
     let pendingUpgrades = 0;
     const socketCounts = new Map<string, number>();
+    this.socketServers = [wssEvents, wssTerm, wssAction, wssPreview, wssRelay, wssBrowser];
     server.on('upgrade', (req, socket, head) => {
       const total = wssEvents.clients.size + wssTerm.clients.size + wssAction.clients.size + wssPreview.clients.size + wssRelay.clients.size + wssBrowser.clients.size;
-      if (this.closing || this.deps.runtimeReady?.() === false || pendingUpgrades >= 64 || total + pendingUpgrades >= 1024) {
+      if (this.closing || this.handedOff || this.deps.runtimeReady?.() === false || pendingUpgrades >= 64 || total + pendingUpgrades >= 1024) {
         socket.destroy(); return;
       }
       pendingUpgrades++;
@@ -2062,6 +2097,7 @@ export class Gateway {
           this.gitPassAutoSyncTimer = undefined;
           try { await this.reviewActions.stopAll(); } finally {
           this.fanout.close();
+          await this.noticeRelay?.stop().catch(() => undefined);
           this.operationalMetrics?.close();
           // `WebSocketServer.close()` does not terminate existing upgraded
           // sockets, and `http.Server.close()` waits for them forever. A stale
@@ -3027,6 +3063,13 @@ export class Gateway {
     const revision = releaseRevision();
     const revisionField = revision ? { revision } : {};
     if (p === '/api/health/live' && method === 'GET') return this.json(res, 200, { ok: true, ...revisionField, ts: Date.now() });
+    // Whether the edge should send this app new requests (deploy/Caddyfile's
+    // health check): ready to serve, and not handed off to a new release
+    // beside it. Reads no database, so a database blip never empties the edge.
+    if (p === '/api/health/serving' && method === 'GET') {
+      const serving = this.deps.runtimeReady?.() !== false && !this.handedOff;
+      return this.json(res, serving ? 200 : 503, { ok: serving, ...(this.handedOff ? { handedOff: true } : {}), ...revisionField, ts: Date.now() });
+    }
     if (p === '/api/health/ready' && method === 'GET') {
       try {
         await withTimeout(this.deps.store.checkDatabaseAsync(), 2_000);
@@ -3124,7 +3167,7 @@ export class Gateway {
         const notice = changeNoticeFor({ method, path: p, status: res.statusCode, capability: required,
           scope: await writtenScope(requestedScope, authRecord, store),
           userId: callerIdentity.humanSubject?.userId, client: req.headers[CONSOLE_CLIENT_HEADER] });
-        if (notice) this.changes.publish(notice);
+        if (notice) this.publishChange(notice);
         if (filesChangedByRequest({ method, path: p, status: res.statusCode })) {
           const scope = await writtenScope(requestedScope, authRecord, store);
           if (scope.projectId) await this.filesChanged([scope.projectId], req.headers[CONSOLE_CLIENT_HEADER]);

@@ -8,9 +8,17 @@ import { followUpJournaled } from '../activities/follow-up-wakes.js';
 import { storeMetricsSnapshot } from '../store/transaction-metrics.js';
 
 export interface WorkerProcessRuntime {
-  worker: Pick<WorkerManager, 'start' | 'refresh' | 'stop'> & { status?(): Pick<WorkerHeap, 'workflows' | 'workflowCache'> };
+  worker: Pick<WorkerManager, 'start' | 'refresh' | 'stop'> & { status?(): Pick<WorkerHeap, 'workflows' | 'workflowCache'> }
+    & Partial<Pick<WorkerManager, 'drain' | 'endDrain' | 'idle' | 'inFlight'>>;
   close(): Promise<void>;
+  /** A deploy drain: give up this home's worker lock once polling has stopped,
+   * and hold the database pool to a drainer's share (wiki planned/deploy-drain). */
+  drained?(): void;
 }
+
+/** How long a drain's end waits for its activities to stop and report before
+ * the process exits (an agent turn stops its harness first). */
+export const DRAIN_END_WAIT_MS = 45_000;
 
 /** A separate event loop enforces parent lifetime even if provider parsing
  * wedges the activity thread. PID start time prevents mistaking a recycled PID
@@ -88,7 +96,24 @@ export function serveWorkerProcess(create: () => Promise<WorkerProcessRuntime>, 
     const timer = setTimeout(() => process.kill(process.pid, 'SIGKILL'), options.stopTimeoutMs ?? 3_000);
     timer.unref();
   };
+  // A deploy drain (wiki planned/deploy-drain): polling stopped, activities
+  // still running. The process exits by itself once none is left, or once its
+  // end (the supervisor's deadline, or a stop) has stopped them.
+  let draining = false;
+  const finish = () => {
+    if (closing) return;
+    closing = true;
+    deadline();
+    void drain().then(() => process.exit(0), () => process.exit(1));
+  };
+  const endDrain = (waitMs = DRAIN_END_WAIT_MS) => {
+    runtime?.worker.endDrain?.();
+    const waited = setTimeout(finish, waitMs);
+    waited.unref();
+    void runtime?.worker.idle?.().then(() => { clearTimeout(waited); finish(); });
+  };
   const stop = () => {
+    if (draining) { endDrain(20_000); return; }
     if (closing) return;
     closing = true;
     deadline();
@@ -107,7 +132,7 @@ export function serveWorkerProcess(create: () => Promise<WorkerProcessRuntime>, 
     }
     const request = value as Partial<WorkerProcessRequest>;
     if (request.type !== 'worker.request' || !Number.isSafeInteger(request.id)
-      || !['start', 'refresh', 'stop', 'ping'].includes(String(request.action))) return;
+      || !['start', 'refresh', 'stop', 'ping', 'drain', 'drain-end'].includes(String(request.action))) return;
     const id = request.id!;
     if (closing || (pending >= 16 && request.action !== 'stop')) { void reply(id, false, 'worker is not accepting commands'); return; }
     if (request.action === 'ping') {
@@ -115,6 +140,29 @@ export function serveWorkerProcess(create: () => Promise<WorkerProcessRuntime>, 
         { heap: heapNow(runtime?.worker.status?.()), store: storeMetricsSnapshot() });
       return;
     }
+    if (request.action === 'drain-end') {
+      if (draining) endDrain();
+      void reply(id, draining, draining ? undefined : 'worker is not draining');
+      return;
+    }
+    if (request.action === 'drain') {
+      if (!runtime?.worker.drain || draining) { void reply(id, false, draining ? 'worker is already draining' : 'worker cannot drain'); return; }
+      draining = true;
+      pending++;
+      queue = queue.then(async () => {
+        try {
+          await runtime!.worker.drain!();
+          runtime!.drained?.();
+          await reply(id, true, undefined, { inFlight: runtime!.worker.inFlight?.() ?? 0 });
+          void runtime!.worker.idle?.().then(finish);
+        } catch (error) {
+          await reply(id, false, error instanceof Error ? error.message : 'worker could not drain');
+          endDrain(5_000);
+        } finally { pending--; }
+      });
+      return;
+    }
+    if (draining) { void reply(id, false, 'worker is draining'); return; }
     if (request.action !== 'stop' && (!Array.isArray(request.packages) || request.packages.some(ref =>
       !ref || typeof ref.type !== 'string' || typeof ref.entryFile !== 'string'))) {
       void reply(id, false, 'invalid workflow package references'); return;
