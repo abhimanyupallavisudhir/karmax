@@ -175,3 +175,59 @@ it('tells a lease request a decision is coming while a credential has room, so a
   expect(answer).toEqual({ waiting: true, planning: true, reason: 'planning' });
   expect(state.handlers.get('accountLease')!({ taskId: 't', turnId: 'x' })).toEqual({ waiting: false });
 });
+
+// pramana#231: a turn whose model the credit pays for asks with an empty
+// allow-list (nothing to spend, a passthrough). Asked while the coordinator was
+// still sending grants to other tasks, the query read it as "No opencode
+// credential": the task showed "Needs an OpenCode account" and parked its
+// computer, then got its grant a moment later and ran.
+it('answers a passthrough queued behind other grants as not waiting, never as a missing credential', async () => {
+  state.plan.mockResolvedValue({ grants: [{ taskId: 'other', turnId: '1', accountId: 'a' }], holds: [], recheckMs: 60_000 });
+  let answer: unknown;
+  state.signal.mockImplementationOnce(async () => {
+    // The grant to `other` is on its way when the credit-paid turn asks.
+    state.handlers.get('leaseAccount')!({ taskId: 'credit', turnId: '2', provider: 'opencode', allowed: [] });
+    answer = state.handlers.get('accountLease')!({ taskId: 'credit', turnId: '2' });
+  });
+  state.condition.mockImplementation(async (predicate: () => boolean, timeout?: number) => {
+    if (timeout !== undefined || !predicate()) throw stop;
+    return true;
+  });
+  await expect(run([{ taskId: 'other', turnId: '1', provider: 'claude', allowed: ['a'] }])).rejects.toBe(stop);
+  expect(answer).toEqual({ waiting: false });
+  expect(grants()).toEqual([['other', 'a'], ['credit', '(passthrough)']]);
+});
+
+// Without the scheduler (a coordinator whose history predates it) a request a
+// login has room for is served at the loop's next pass: a moment away, not
+// "every login is running all it may".
+it('answers a servable request the loop has not reached yet as a decision coming', async () => {
+  state.patches.delete('account-quota-scheduler-v1');
+  let answer: unknown;
+  state.signal.mockImplementationOnce(async () => {
+    state.handlers.get('leaseAccount')!({ taskId: 'next', turnId: '2', provider: 'claude', allowed: ['b'] });
+    answer = state.handlers.get('accountLease')!({ taskId: 'next', turnId: '2' });
+  });
+  state.condition.mockImplementation(async (predicate: () => boolean, timeout?: number) => {
+    if (timeout !== undefined || !predicate()) throw stop;
+    return true;
+  });
+  await expect(run([{ taskId: 'first', turnId: '1', provider: 'claude', allowed: ['a'] }])).rejects.toBe(stop);
+  expect(answer).toEqual({ waiting: true, planning: true, reason: 'planning' });
+  expect(grants()).toEqual([['first', 'a'], ['next', 'b']]);
+});
+
+// A credential that really is missing still says so, once the loop has parked it.
+it('still names a missing vendor once the loop has parked the request', async () => {
+  let answer: unknown;
+  state.condition.mockImplementation(async (predicate: () => boolean, timeout?: number) => {
+    if (timeout === undefined) { if (!predicate()) throw stop; return true; }
+    answer = state.handlers.get('accountLease')!({ taskId: 'vendorless', turnId: '1' });
+    throw stop;
+  });
+  await expect(run([{ taskId: 'vendorless', turnId: '1', provider: 'opencode', allowed: ['missing:org_1:openrouter'] }]))
+    .rejects.toBe(stop);
+  expect(answer).toEqual({ waiting: true, reason: 'login', need: { provider: 'openrouter' },
+    detail: 'No openrouter credential — add one, or stop this agent' });
+  expect(grants()).toEqual([]);
+});
