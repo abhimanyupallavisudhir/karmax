@@ -1,4 +1,5 @@
 import type { Store } from '../store/db.js';
+import { foreignProcessesLive } from '../util/process-liveness.js';
 import type { KarmaxBus } from '../contrib/bus.js';
 import type { KarmaxEvent, TaskRecord, TaskTrigger } from '../domain/types.js';
 import type { KarmaxApi } from './api.js';
@@ -113,6 +114,8 @@ export interface TriggerSchedulerDeps {
   setTimer?: (fn: () => void, ms: number) => unknown;
   clearTimer?: (h: unknown) => void;
   log?: (msg: string) => void;
+  /** Whether another app of this installation lives (tests); default: another container's process holds its anchor. */
+  othersLive?: () => boolean;
   /** How often armed dependency triggers are re-derived from the store
    *  (default one minute; `0` disables — tests that count store reads). */
   reconcileMs?: number;
@@ -184,6 +187,8 @@ interface ArmedEntry {
   retryDelay: number;
   /** A started task's follow-up triggers, not a task waiting to start. */
   followUp?: boolean;
+  /** When this process armed it: the store-sync never takes back one younger than a pass. */
+  registeredAt?: number;
 }
 
 // Node's setTimeout caps at ~24.8 days; re-arm long waits in chunks below this.
@@ -221,6 +226,7 @@ export class TriggerScheduler {
   /** Claims whose gate is being asked right now, `<event>:<task>`. */
   private gating = new Set<string>();
   private armed = new Map<string, ArmedEntry>();
+  private othersWereLive = false;
   private eventTail: Promise<void> = Promise.resolve();
   private pendingOperations = new Set<Promise<unknown>>();
   private epoch = 0;
@@ -307,11 +313,56 @@ export class TriggerScheduler {
     if (!(every > 0)) return;
     this.reconcileTimer = this.setTimer(async () => {
       if (this.epoch !== epoch) return;
-      const pass = this.eventTail.then(() => this.epoch === epoch ? this.reconcileDependencies() : undefined);
+      const pass = this.eventTail.then(async () => {
+        if (this.epoch !== epoch) return;
+        await this.syncArmedFromStore(epoch);
+        if (this.epoch === epoch) await this.reconcileDependencies();
+      });
       this.eventTail = pass.catch(error => this.log(`dependency reconciliation failed: ${String(error)}`));
       await this.eventTail;
       if (this.epoch === epoch) this.scheduleDependencyReconcile(epoch);
     }, every);
+  }
+
+  /**
+   * Take up what another app of this installation armed or ended in the store:
+   * the one draining beside this one at a deploy keeps serving its turns' tool
+   * calls, and serves people until this one is ready (wiki planned/deploy-drain),
+   * but no longer runs a scheduler. Boot reads the armed set once; this keeps it
+   * current. A task armed here within the last pass is left alone, its own
+   * write may not be visible yet.
+   */
+  private async syncArmedFromStore(epoch: number): Promise<void> {
+    // Only while another container's app lives, and once after: no other app
+    // can have armed anything otherwise, and the read is of every armed task.
+    const others = (this.deps.othersLive ?? foreignProcessesLive)();
+    if (!others && !this.othersWereLive) return;
+    this.othersWereLive = others;
+    const armedTasks = await this.deps.store.listArmedTasks();
+    if (this.epoch !== epoch) return;
+    const stored = new Set(armedTasks.map((task) => task.id));
+    for (const task of armedTasks) {
+      const entry = this.armed.get(task.id);
+      if (entry && !entry.followUp
+        && JSON.stringify(normalizeTriggers(entry.task.params)) === JSON.stringify(normalizeTriggers(task.params))) continue;
+      try {
+        if (this.epoch !== epoch) return;
+        await this.arm(task);
+        this.log(`armed ${task.id}, armed elsewhere`);
+      } catch (e) { this.log(`refusing to arm ${task.id}: ${e instanceof Error ? e.message : String(e)}`); }
+    }
+    const settled = this.now() - (this.deps.reconcileMs ?? DEPENDENCY_RECONCILE_MS);
+    for (const [id, entry] of this.armed)
+      if (!entry.followUp && !entry.fired && !stored.has(id) && (entry.registeredAt ?? 0) < settled) {
+        this.disarm(id);
+        this.log(`disarmed ${id}, no longer armed in the store`);
+      }
+    for (const task of await this.deps.store.listFollowUpTasks()) {
+      if (this.epoch !== epoch) return;
+      if (this.armed.has(task.id)) continue;
+      try { await this.armFollowUps(task); }
+      catch (e) { this.log(`refusing to arm follow-ups of ${task.id}: ${e instanceof Error ? e.message : String(e)}`); }
+    }
   }
 
   /** Fire every armed entry whose dependencies became satisfied without the
@@ -460,6 +511,7 @@ export class TriggerScheduler {
 
   private async register(task: TaskRecord, triggers: TaskTrigger[], followUp?: boolean): Promise<void> {
     const entry = this.entryFor(task, triggers, followUp);
+    entry.registeredAt = this.now();
     this.armed.set(task.id, entry);
 
     // Seed dependency satisfaction from already-recorded statuses (a dep may have

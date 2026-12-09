@@ -808,6 +808,7 @@ export class KarmaxApi {
 
   constructor(private deps: KarmaxApiDeps) {
     deps.bus?.onAny((event) => {
+      if (this.draining) return; // the new release's app routes and flushes
       void this.routeCollaborationEvent(event).catch(() => {
         // Settlement is durable and startup reconciliation retries notification.
       });
@@ -828,7 +829,23 @@ export class KarmaxApi {
   }
 
   /** Attach the trigger dispatcher after construction (resolves the ctor cycle). */
+  /**
+   * This app is draining beside a new release (wiki planned/deploy-drain): it
+   * still answers its own turns' tool calls, and people until the new one is
+   * ready, but the new one's scheduler and router act. What this app arms or
+   * records stays in the store, where the new one takes it up
+   * (`TriggerScheduler.syncArmedFromStore`, its inbox sweep, its startup flush).
+   */
+  setDraining(): void {
+    if (this.draining) return;
+    this.draining = true;
+    const validation = this.armer?.validationErrors?.bind(this.armer);
+    this.armer = { arm: () => undefined, disarm: () => undefined, ...(validation ? { validationErrors: validation } : {}) };
+  }
+  private draining = false;
+
   setTriggerArmer(armer: TriggerArmer) {
+    if (this.draining) return;
     this.armer = armer;
   }
 
