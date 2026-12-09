@@ -19,7 +19,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { paths } from '../config/paths.js';
-import { hydrateEnvFile, hydrateSecretFiles } from '../config/deployment.js';
+import { hydrateEnvFile, loadSecretFiles } from '../config/deployment.js';
 import { openSqlDatabase } from '../store/sql.js';
 import { askClosuresKey, conversationAsks, readAskClosures, type TodoAsk } from '../domain/task-asks.js';
 import { formFences, parseForm } from '../domain/message-forms.js';
@@ -27,7 +27,7 @@ import type { Message, TaskView } from '../domain/types.js';
 
 hydrateEnvFile(process.env, (filename) => fs.readFileSync(filename, 'utf8'));
 const p = paths();
-try { hydrateSecretFiles(process.env, (filename) => fs.readFileSync(filename, 'utf8'), ['KARMAX_DATABASE_URL']); } catch { /* SQLite */ }
+try { await loadSecretFiles(process.env, (filename) => fs.readFileSync(filename, 'utf8'), ['KARMAX_DATABASE_URL']); } catch { /* SQLite */ }
 const db = openSqlDatabase(process.env.KARMAX_DATABASE_URL ?? path.join(p.state, 'karmax.db'), { readOnly: !process.env.KARMAX_DATABASE_URL });
 
 type Rule = typeof conversationAsks;

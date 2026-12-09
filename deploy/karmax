@@ -508,6 +508,16 @@ cmd_doctor() {
     [ -s "$SECRETS_DIR/$secret" ] || die "missing secret: $secret"
   done
   note 'Durable secrets are present.'
+  sealed_now='' plain_now=''
+  for pair in $SEALED_SECRETS; do
+    if is_sealed "$SECRETS_DIR/${pair%%:*}"; then sealed_now="$sealed_now ${pair%%:*}"; else plain_now="$plain_now ${pair%%:*}"; fi
+  done
+  if [ -n "$sealed_now" ]; then
+    if unopened=$(sealed_secrets_open); then note "Sealed by AWS KMS:$sealed_now (KMS opens them from this machine)"
+    else die "Sealed by AWS KMS:$sealed_now, but KMS will not open$unopened from this machine: the app could not start again. If this server's address changed, add it to the KMS access key's IAM policy (aws:SourceIp)."
+    fi
+  fi
+  [ -z "$plain_now" ] || note "In the clear on this disk:$plain_now (./deploy/karmax seal-secrets seals them)"
   preview_tls_ready || die 'previews cannot get certificates'
   if [ -e "$SECRETS_DIR/vault_key.next" ] || [ -e "$SECRETS_DIR/vault_key.previous" ]; then
     echo 'karmax: warning: a vault key rotation is unfinished; run ./deploy/karmax rotate-vault-key to finish it' >&2
@@ -1030,6 +1040,7 @@ cmd_update() {
     esac
   done
   requested=${requested:-origin/master}
+  require_sealed_secrets_open
   git -C "$ROOT_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1 \
     || die 'the deployment source is not a Git checkout'
   if [ -n "$(git -C "$ROOT_DIR" status --porcelain --untracked-files=no)" ]; then
@@ -1257,7 +1268,10 @@ cmd_rotate_postgres_password() {
     rm -f "$staged"; die 'PostgreSQL refused the new password; nothing was changed'
   fi
   mv "$staged" "$ENV_FILE"
-  note 'Password changed. Restarting PostgreSQL and Temporal with it…'
+  # PostgreSQL keeps running: the password is not part of its container's
+  # configuration (compose.turnkey.yml, postgres_password), so Compose
+  # recreates only what signs in with it.
+  note 'Password changed. Restarting Temporal and the backups with it…'
   dc up -d --no-build --remove-orphans
   wait_ready || die 'Karmax failed its readiness check after the password change'
   report_app_role
@@ -1278,6 +1292,7 @@ cmd_rotate_vault_key() {
   [ -f "$ENV_FILE" ] || die 'this instance is not configured'
   current="$SECRETS_DIR/vault_key" next="$SECRETS_DIR/vault_key.next" previous="$SECRETS_DIR/vault_key.previous"
   [ -s "$current" ] || die 'missing secret: vault_key'
+  require_sealed_secrets_open
   wrap_under_next() {
     dc "$@" -v "$next:/run/secrets/vault_key_next:ro" app npm run --silent vault-key -- add /run/secrets/vault_key_next
   }
@@ -1299,6 +1314,11 @@ cmd_rotate_vault_key() {
       dc up -d --no-build app || true
       die 'could not wrap the data keys created meanwhile; the app was restarted on the current key, and running this again resumes'
     fi
+    # A vault key sealed by KMS stays sealed: the new one is sealed under the same KMS key.
+    if is_sealed "$current" && ! is_sealed "$next"; then
+      seal_file KARMAX_VAULT_KEY "$next" "$(sealed_key_id "$current")" \
+        || { dc up -d --no-build app || true; die 'could not seal the new vault key with KMS; the app was restarted on the current key, and running this again resumes'; }
+    fi
     ( umask 077 && cp -p "$current" "$previous.tmp" && mv "$previous.tmp" "$previous" ) || die 'could not save the previous vault key; the app is stopped on the current key: start it with ./deploy/karmax up'
     mv "$next" "$current" || die "could not move the new vault key into place; run this again (the app is stopped)"
   fi
@@ -1313,6 +1333,87 @@ cmd_rotate_vault_key() {
   note 'Vault key rotated.'
   note "Backups taken before now still need the previous key: copy $retired off-host, keep it as long as those backups, then delete it here."
   note "Keep a copy of the new $current off-host too: backups never carry it."
+}
+
+# Deployment secrets sealed by AWS KMS (OB-2, wiki features/vault-encryption
+# § KMS): each file holds the secret encrypted by a KMS key instead of the
+# secret, and the app asks KMS to open it once at start with the access key
+# KARMAX_KMS_CREDENTIALS in .turnkey.env, whose IAM policy admits only this
+# host's address.
+# The disk, its snapshots and backups then hold no usable key.
+SEALED_SECRETS='vault_key:KARMAX_VAULT_KEY auth_secret:KARMAX_AUTH_SECRET world_ref_key:KARMAX_WORLD_REF_KEY'
+is_sealed() { grep -q '"karmax-sealed"' "$1" 2>/dev/null; }
+sealed_key_id() { sed -n 's/.*"keyId":"\([^"]*\)".*/\1/p' "$1"; }
+
+# sealed_secrets_open: whether KMS opens every sealed secret from this machine
+# now, asked before anything restarts the app. The KMS access key's policy
+# admits only this host's address, so a changed address (a new server, a
+# provider renumbering) would otherwise surface as an app that cannot start.
+# Prints the names it could not open; succeeds when none is sealed.
+sealed_secrets_open() {
+  unopened=''
+  for pair in $SEALED_SECRETS; do
+    file="$SECRETS_DIR/${pair%%:*}"
+    is_sealed "$file" || continue
+    dc run --rm --no-deps -T -v "$file:/run/seal/sealed:ro" app \
+      npm run --silent seal-secret -- check "${pair#*:}" /run/seal/sealed >/dev/null 2>&1 \
+      || unopened="$unopened ${pair%%:*}"
+  done
+  [ -z "$unopened" ] && return 0
+  echo "$unopened"
+  return 1
+}
+
+# Refuse to restart the app on sealed secrets KMS will not open (see above).
+require_sealed_secrets_open() {
+  unopened=$(sealed_secrets_open) && return 0
+  die "AWS KMS will not open$unopened from this machine, so the app could not start again; nothing was changed. If this server's address changed, add it to the KMS access key's IAM policy (aws:SourceIp), or put the plain secrets back into .secrets/ from their off-host copies. See deploy/README § Sealing the deployment secrets with AWS KMS."
+}
+
+# seal_file NAME FILE KEY_ARN: replace FILE's secret by its sealed copy, once
+# the app's image has proven the copy opens to the same secret on this host.
+seal_file() (
+  name=$1 file=$2 key=$3
+  umask 077
+  dc run --rm --no-deps -T app npm run --silent seal-secret -- seal --key "$key" "$name" < "$file" > "$file.sealed.tmp" \
+    && [ -s "$file.sealed.tmp" ] \
+    && dc run --rm --no-deps -T -v "$file.sealed.tmp:/run/seal/sealed:ro" -v "$file:/run/seal/plain:ro" app \
+      npm run --silent seal-secret -- same "$name" /run/seal/sealed /run/seal/plain \
+    && secret_mode "$file.sealed.tmp" && mv "$file.sealed.tmp" "$file" \
+    || { rm -f "$file.sealed.tmp"; exit 1; }
+)
+
+cmd_seal_secrets() {
+  need_docker
+  [ -f "$ENV_FILE" ] || die 'this instance is not configured'
+  key=${1:-}
+  case "$key" in arn:aws*:kms:*) ;; *) die 'usage: ./deploy/karmax seal-secrets arn:aws:kms:REGION:ACCOUNT:key/ID' ;; esac
+  grep -q '^KARMAX_KMS_CREDENTIALS=..*' "$ENV_FILE" || die "add KARMAX_KMS_CREDENTIALS=ACCESS_KEY_ID:SECRET (the KMS access key) to $ENV_FILE first"
+  if [ -e "$SECRETS_DIR/vault_key.next" ] || [ -e "$SECRETS_DIR/vault_key.previous" ]; then
+    die 'a vault key rotation is unfinished; finish it with ./deploy/karmax rotate-vault-key first'
+  fi
+  # The app must already have the access key, so its next start can unseal.
+  dc up -d --no-build app && wait_ready || die 'the app is not ready; fix that before sealing its secrets'
+  sealed=''
+  for pair in $SEALED_SECRETS; do
+    file="$SECRETS_DIR/${pair%%:*}" name=${pair#*:}
+    [ -s "$file" ] || continue
+    if is_sealed "$file"; then note "${pair%%:*} is already sealed"; continue; fi
+    ( umask 077 && cp -p "$file" "$file.unsealed" ) || die "could not keep a copy of ${pair%%:*} while sealing it"
+    seal_file "$name" "$file" "$key" || die "could not seal ${pair%%:*} with KMS (is kms:Encrypt and kms:Decrypt allowed for this host?); it is unchanged"
+    sealed="$sealed ${pair%%:*}"
+    note "Sealed ${pair%%:*}"
+  done
+  [ -n "$sealed" ] || { note 'Nothing to seal.'; return 0; }
+  note 'Restarting the app on the sealed secrets…'
+  if ! { dc up -d --force-recreate --no-build app && wait_ready; }; then
+    for secret in $sealed; do mv "$SECRETS_DIR/$secret.unsealed" "$SECRETS_DIR/$secret"; done
+    dc up -d --force-recreate --no-build app || true
+    die 'the app did not start on the sealed secrets; the plain ones are back and the app restarted on them. See ./deploy/karmax logs'
+  fi
+  for secret in $sealed; do rm -f "$SECRETS_DIR/$secret.unsealed"; done
+  note "Sealed:$sealed. This disk no longer holds them in the clear."
+  note 'Keep your off-host copy of vault_key: if the KMS key or its access is lost, nothing else opens the vault.'
 }
 
 usage() {
@@ -1332,6 +1433,8 @@ Usage: ./deploy/karmax COMMAND
                                Backup, check the vault, deploy an exact master revision, and restart
   rotate-postgres-password      Replace PostgreSQL's superuser password
   rotate-vault-key              Replace the vault's key encryption key (resumable)
+  seal-secrets KMS-KEY-ARN      Seal vault_key, auth_secret and world_ref_key with AWS KMS
+                               (access key: KARMAX_KMS_CREDENTIALS in .turnkey.env)
   migrate-objects [--verify-only] [--concurrency N]
                                Copy local objects to the configured S3 store
   reconcile-storage [--orphans N]
@@ -1368,6 +1471,7 @@ case "$command" in
   update) cmd_update "$@" ;;
   rotate-postgres-password) cmd_rotate_postgres_password "$@" ;;
   rotate-vault-key) cmd_rotate_vault_key "$@" ;;
+  seal-secrets) cmd_seal_secrets "$@" ;;
   migrate-objects) cmd_migrate_objects "$@" ;;
   reconcile-storage) cmd_reconcile_storage "$@" ;;
   storage-retention) cmd_storage_retention "$@" ;;

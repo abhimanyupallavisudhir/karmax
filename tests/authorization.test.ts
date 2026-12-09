@@ -94,6 +94,8 @@ describe('durable authorization policy', () => {
     const organization = (await store.createOrganization({ name: 'Acme' }));
     const project = (await store.createProject('One', {}, organization.id));
     (await authz.grant('root', { principalId: 'user:god', scopeKey: 'global', profileId: 'god' }));
+    // A member: outside its organizations God holds everything but vault read (tests/operator-vault.test.ts).
+    (await store.setOrganizationMembership(organization.id, 'god', 'member'));
 
     expect((await authz.taskGrant('user:god', project.id, { level: 'administrator', scope: 'organization' })))
       .toMatchObject({ level: 'administrator', scope: 'organization', organizationId: organization.id, attenuated: false });

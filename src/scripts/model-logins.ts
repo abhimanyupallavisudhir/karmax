@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { paths } from '../config/paths.js';
-import { hydrateEnvFile, hydrateSecretFiles } from '../config/deployment.js';
+import { hydrateEnvFile, loadSecretFiles } from '../config/deployment.js';
 import { Vault, movedToDatabase } from '../autonomy/vault.js';
 import { DatabaseVault } from '../autonomy/vault-database.js';
 import { databaseKek } from '../autonomy/vault-backend.js';
@@ -15,8 +15,8 @@ import { openSqlDatabase } from '../store/sql.js';
 //
 //   npm run model-logins -- status
 hydrateEnvFile(process.env, (filename) => fs.readFileSync(filename, 'utf8'));
-hydrateSecretFiles(process.env, (filename) => fs.readFileSync(filename, 'utf8'), ['KARMAX_VAULT_KEY']);
-try { hydrateSecretFiles(process.env, (filename) => fs.readFileSync(filename, 'utf8'), ['KARMAX_DATABASE_URL']); } catch { /* SQLite */ }
+await loadSecretFiles(process.env, (filename) => fs.readFileSync(filename, 'utf8'), ['KARMAX_VAULT_KEY']);
+try { await loadSecretFiles(process.env, (filename) => fs.readFileSync(filename, 'utf8'), ['KARMAX_DATABASE_URL']); } catch { /* SQLite */ }
 const p = paths();
 const db = openSqlDatabase(process.env.KARMAX_DATABASE_URL ?? path.join(p.state, 'karmax.db'), { readOnly: !process.env.KARMAX_DATABASE_URL });
 try {

@@ -27,7 +27,7 @@ import { TokenAuthority, type HumanDelegationArgs, type RevokedBy, type ScopedTo
 import { TOOL_CAPABILITY, Capability, IRREVERSIBLE_CAPABILITIES, ORGANIZATION_WIKI_WRITE_DENIED, allows, attenuate, heldBackCapabilities, withoutCapabilities } from './capabilities.js';
 import { engineFor, type Decision } from './authz/index.js';
 import { intendedDisagreement } from './authz/shadow.js';
-import { ORGANIZATION_OWNER_CAPABILITY, PROJECT_OWNER_CAPABILITY, ownerAuthority } from './owner-authority.js';
+import { ORGANIZATION_OWNER_CAPABILITY, PROJECT_OWNER_CAPABILITY, operatorOutside, ownerAuthority } from './owner-authority.js';
 import { AppGrants, sessionCapabilities } from '../auth/app-grants.js';
 import { WORKFLOW_TYPE, SIG, pinnedType, TASK_WORKFLOW_TASK_TIMEOUT } from '../workflows/names.js';
 import { isDelegationStop, isOutOfDiskEscalation, priceMayFreeMachine } from '../domain/escalation.js';
@@ -182,7 +182,7 @@ import { TaskBookmarks, type BookmarkCaller } from './task-bookmarks.js';
 import type { BookmarkView } from '../domain/bookmarks.js';
 import { OWN_AGENT, statusTask, type StatusNow, type TodoItemView, type TodoList } from '../domain/todos.js';
 import { offeredOwners, personalRequestTitle, taskRequests, type RawRequest } from './task-asks.js';
-import { askClosuresKey, askDismissalsKey, askOpen, readAskClosures, readAskDismissals, waitSignature, type AskClosure, type RequestRecord, type AskClosures, type AskDismissals, type AskDismissalState } from '../domain/task-asks.js';
+import { askClosuresKey, askDismissalsKey, askOpen, readAskClosures, readAsksOpenFrom, readAskDismissals, waitSignature, type AskClosure, type RequestRecord, type AskClosures, type AskDismissals, type AskDismissalState } from '../domain/task-asks.js';
 import type { TodoAskContext } from './task-todos.js';
 import type { TodoRoute } from '../domain/todos.js';
 import { messageAnchor, taskPath } from '../domain/console-links.js';
@@ -5117,8 +5117,13 @@ export class KarmaxApi {
       const reviewers = await this.deps.store.reviewAudienceOf(task.id).catch(() => [] as string[]);
       review = { named: !!task.confirmationPolicy, ...(await names(reviewers) ? { waitingOn: await names(reviewers) } : {}) };
     }
+    const closureRecord = await this.askClosureRecord(task.id);
+    // Its questions are answered by people, and by the tasks it reports to — never by a task reporting to it.
+    const answeringTasks = [task.parentTaskId, task.createdBy?.kind === 'task-agent' ? task.createdBy.taskId : undefined]
+      .filter((id): id is string => !!id && id !== task.id);
     return { path: await this.todoTaskPath(task), requests, dismissals: await this.askDismissals(task.id),
-      closures: await this.askClosures(task.id), question, review,
+      closures: readAskClosures(closureRecord), ...(readAsksOpenFrom(closureRecord) !== undefined ? { openFrom: readAsksOpenFrom(closureRecord) } : {}),
+      answeringTasks, question, review,
       ...(reader && reader.taskId !== task.id ? { notNowRoute } : {}) };
   }
 
@@ -5282,7 +5287,8 @@ export class KarmaxApi {
     const parentDeclines = caller.kind === 'agent' && (await store.getTask(request.taskId))?.parentTaskId === caller.taskId;
     const item = request.itemId ? await new VaultItems(store, undefined, undefined, organizationId).get(request.itemId).catch(() => undefined) : undefined;
     const reveals = await check(ORGANIZATION_OWNER_CAPABILITY.reveal, { organizationId })
-      || (!!item?.ownerProjectId && await check(PROJECT_OWNER_CAPABILITY, { projectId: item.ownerProjectId, organizationId }));
+      || (!!item?.ownerProjectId && await check(PROJECT_OWNER_CAPABILITY, { projectId: item.ownerProjectId, organizationId })
+        && !(await operatorOutside(store, (await this.deps.tokens.verify(token))?.principal, organizationId)));
     const mayApprove = writes && (!item || reveals);
     const waitingOn = mayApprove ? undefined : await this.holdersText(organizationId, [
       { capabilities: [ORGANIZATION_OWNER_CAPABILITY.reveal, ORGANIZATION_OWNER_CAPABILITY.manage] },
@@ -5291,10 +5297,10 @@ export class KarmaxApi {
     return { mayApprove, mayDeny: writes || parentDeclines, ...(waitingOn ? { waitingOn } : {}) };
   }
 
-  /** Questions their asker withdrew or replaced, by item id. */
-  private async askClosures(taskId: string): Promise<AskClosures> {
+  /** A task's record of the questions its asker withdrew or replaced (kv `todo-asks-closed:<task>`), as stored. */
+  private async askClosureRecord(taskId: string): Promise<unknown> {
     const raw = await this.deps.store.kvGet(askClosuresKey(taskId)).catch(() => undefined);
-    try { return readAskClosures(raw ? JSON.parse(raw) : undefined); } catch { return {}; }
+    try { return raw ? JSON.parse(raw) : undefined; } catch { return undefined; }
   }
 
   /** Questions (and spends) people put aside on a task's list, by item id. */
@@ -5418,12 +5424,14 @@ export class KarmaxApi {
         const how: AskClosure['how'] = input.replaced ? 'replaced' : 'withdrawn';
         const at = opts.at ?? Date.now();
         const { kvUpdate } = await import('../scheduling/state.js');
-        await kvUpdate<{ items: AskClosures }>(this.deps.store, askClosuresKey(taskId), (previous) => {
+        await kvUpdate<{ items: AskClosures; openFrom?: number }>(this.deps.store, askClosuresKey(taskId), (previous) => {
           const items = readAskClosures(previous);
+          const openFrom = readAsksOpenFrom(previous);
           // The task's own agent, as the list names it ("Agent").
           items[itemId] = { how, by: OWN_AGENT, at, reason };
           // Bounded: the oldest closures go first (their messages have long left the open asks).
-          return { items: Object.fromEntries(Object.entries(items).sort(([, a], [, b]) => a.at - b.at).slice(-200)) };
+          return { items: Object.fromEntries(Object.entries(items).sort(([, a], [, b]) => a.at - b.at).slice(-200)),
+            ...(openFrom !== undefined ? { openFrom } : {}) };
         });
         await this.deps.store.appendAudit({ principalId: by, action: `ask.${how}`, scopeKey: `project:${task.projectId}`,
           detail: { taskId, itemId, title: item.title, reason } });

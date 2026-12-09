@@ -392,6 +392,7 @@ release their execution lease when finished.
 ./deploy/karmax down                # preserves all volumes and certificates
 ./deploy/karmax restore BACKUP_DIR  # verified and signature-checked, explicit destructive prompt
 ./deploy/karmax rotate-vault-key    # replace the vault's key encryption key (resumable)
+./deploy/karmax seal-secrets ARN    # seal vault_key, auth_secret, world_ref_key with AWS KMS (below)
 ./deploy/karmax configure-backups … # stream PostgreSQL off-host continuously (below)
 ./deploy/karmax pg-restore …        # point-in-time restore of those into a scratch volume
 ```
@@ -423,6 +424,51 @@ last one, so an interrupted rotation is finished by running the command again
 (`doctor` warns about one). Backups taken before the rotation still need the
 retired key (`restore --vault-key .secrets/vault_key.retired-…`): copy it
 off-host, keep it as long as those backups, then delete it from the host.
+
+#### Sealing the deployment secrets with AWS KMS
+
+Left as they are, `vault_key`, `auth_secret` and `world_ref_key` lie on the
+host's disk in the clear, so anyone who gets a copy of that disk (a provider's
+daily image, a stolen snapshot) gets every tenant's secrets. Sealing replaces
+each file with the secret encrypted by an AWS KMS key; the app asks KMS to
+decrypt it once when it starts and keeps it in memory. The disk, its images and
+backups then hold only ciphertext, and AWS logs every decrypt (CloudTrail),
+where the host cannot erase it. Nothing in the vault is re-encrypted: the
+vault key itself does not change.
+
+1. In AWS KMS, create a symmetric key (about $1 a month).
+2. Create an IAM user whose only policy allows `kms:Decrypt` and `kms:Encrypt`
+   on that key, **only from this host's IP address** (`aws:SourceIp`), and only
+   for this installation's encryption context
+   (`kms:EncryptionContext:karmax-installation` = the host of
+   `KARMAX_PUBLIC_URL`). A copy of the disk, which holds this access key, then
+   opens nothing anywhere else.
+3. Add its access key to `.turnkey.env` as
+   `KARMAX_KMS_CREDENTIALS=ACCESS_KEY_ID:SECRET_ACCESS_KEY`.
+4. Keep the off-host copy of `vault_key` you already have: losing the KMS key,
+   the AWS account or this access key otherwise makes the vault unreadable.
+5. Run `./deploy/karmax seal-secrets arn:aws:kms:REGION:ACCOUNT:key/ID`. Each
+   secret's sealed copy is proven to open to the same secret before it
+   replaces the file; the app is then restarted on them, and if it does not
+   become ready the plain files are put back. Run it again at any time:
+   sealed secrets are left alone.
+
+`doctor` says which secrets are sealed and checks that KMS still opens them
+from this machine. `rotate-vault-key` seals the new key under the same KMS key.
+
+**If the server's address changes** (a move to a new server, a provider
+renumbering, outbound traffic switching to IPv6), KMS refuses it, and the app
+could not start again. A running app is not affected: it opened its secrets
+when it started. `update`, `rotate-vault-key` and `doctor` ask KMS first and
+stop, changing nothing, with that reason. Then either add the new address to
+the access key's IAM policy (`aws:SourceIp`; a list may hold the old and the
+new address during a move), or put the plain secrets back into `.secrets/` from
+their off-host copies. Before a planned move, add the new address first. Restoring a backup on another host needs that host's
+address admitted by the IAM policy, or the plain off-host `vault_key`
+(`restore --vault-key`). If KMS cannot be reached when the app starts, the app
+does not start (it retries for about half a minute); a running app is not
+affected. To unseal (for example, to roll back to a release from before
+sealing), copy the off-host plain secrets back into `.secrets/`.
 
 On Linux hosts with the util-linux `hardlink` command, completed backups share
 identical large files (object-store checkpoints, agent transcripts)
@@ -763,6 +809,12 @@ quarantined. A missing or damaged canary alone is not an error.
 pre-upgrade format sits in a bound vault: a file was copied in from an older
 vault or backup. Restore that secret from the backup it belongs to.
 
+Sealed secrets (`./deploy/karmax seal-secrets`) are opened only by releases
+that know how: before rolling back to an earlier release, put the plain
+`vault_key`, `auth_secret` and `world_ref_key` back into `.secrets/`. An earlier
+release would otherwise read the sealed text as the key, and its vault canary
+refuses to start rather than write anything with it.
+
 ### Upgrade notes
 
 - **Remote policy and landing authority live in Task defaults only (task #1323).**
@@ -822,9 +874,13 @@ password, since the old app process held it:
 ```
 
 It changes the password through psql's standard input (never a command line
-`ps` would show), rewrites `.turnkey.env`, and recreates PostgreSQL, Temporal
-and the setup jobs without rebuilding images: expect a minute of downtime while
-they restart; in-flight workflows resume once Temporal is back.
+`ps` would show), rewrites `.turnkey.env`, and recreates Temporal, pg-backup
+and the setup jobs without rebuilding images; in-flight workflows resume once
+Temporal is back (under a minute). PostgreSQL keeps running, so the app keeps
+its database: PostgreSQL reads the password only to initialise an empty data
+directory, as a secret drawn from `POSTGRES_PASSWORD`, whose value is not part
+of its container's configuration. As a plain variable it was, and every
+rotation restarted PostgreSQL under the app.
 
 Larger installations can use `compose.hosted.yml` with managed PostgreSQL,
 managed Temporal, S3, and one active Karmax cell. Copy `.env.example`, provide

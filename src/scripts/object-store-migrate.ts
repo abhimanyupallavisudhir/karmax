@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { paths } from '../config/paths.js';
-import { hydrateEnvFile, hydrateSecretFiles } from '../config/deployment.js';
+import { hydrateEnvFile, loadSecretFiles } from '../config/deployment.js';
 import { S3ObjectStore, managedS3Options } from '../store/objects.js';
 import {
   formatInventory, inventoryObjects, loadObjectReferences, localObjects, migrateObjects, migrationFailed, openReferenceDatabase,
@@ -29,7 +29,7 @@ const { values: args } = parseArgs({ options: {
 } });
 
 hydrateEnvFile(process.env, (filename) => fs.readFileSync(filename, 'utf8'));
-hydrateSecretFiles(process.env, (filename) => fs.readFileSync(filename, 'utf8'),
+await loadSecretFiles(process.env, (filename) => fs.readFileSync(filename, 'utf8'),
   ['KARMAX_S3_ACCESS_KEY_ID', 'KARMAX_S3_SECRET_ACCESS_KEY', 'KARMAX_S3_SESSION_TOKEN', 'KARMAX_DATABASE_URL']);
 const root = path.resolve(args.source ?? paths().objects);
 if (!fs.statSync(root, { throwIfNoEntry: false })?.isDirectory()) throw new Error(`no local object store at ${root}`);

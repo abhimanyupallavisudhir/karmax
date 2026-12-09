@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { restoreBackup, verifyBackup, verifyDeploymentBackup } from '../ops/backup.js';
-import { hydrateSecretFiles } from '../config/deployment.js';
+import { loadSecretFiles } from '../config/deployment.js';
 
 // npm run restore -- [--verify [--check-vault-key]] [--vault-key-file FILE] [--trust-key SHA256:…]… [--accept-unsigned-v1] BACKUP_DIR
 // npm run restore -- --verify-deployment [--check-vault-key] [--trust-key …] [--accept-unsigned-v1] DEPLOY_BACKUP_DIR
@@ -10,7 +10,7 @@ import { hydrateSecretFiles } from '../config/deployment.js';
 // changes anything, that the key the app will use opens the backup's vault:
 // KARMAX_VAULT_KEY (or KARMAX_VAULT_KEY_FILE), else --vault-key-file (a copy of
 // vault/vault.key, installed by the restore), else this home's vault.key.
-hydrateSecretFiles(process.env, (filename) => fs.readFileSync(filename, 'utf8'), ['KARMAX_VAULT_KEY']);
+await loadSecretFiles(process.env, (filename) => fs.readFileSync(filename, 'utf8'), ['KARMAX_VAULT_KEY']);
 const args = process.argv.slice(2);
 const flag = (name: string) => {
   const i = args.indexOf(name);

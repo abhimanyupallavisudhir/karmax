@@ -13,7 +13,7 @@
  */
 import type { CredentialAccessRequest, VaultItem } from '../../../autonomy/vault-items.js';
 import { normalizeSharing, sharingShows, type PersonalSharing } from '../../../domain/personal-items.js';
-import { ORGANIZATION_OWNER_CAPABILITY, PROJECT_OWNER_CAPABILITY } from '../../owner-authority.js';
+import { ORGANIZATION_OWNER_CAPABILITY, PROJECT_OWNER_CAPABILITY, operatorOutside } from '../../owner-authority.js';
 import { allowed, refused, step, type Decision } from '../decision.js';
 import type { AuthorizationEngine, Rule } from '../engine.js';
 import type { Principal } from '../principal.js';
@@ -131,7 +131,8 @@ async function credential(engine: AuthorizationEngine, principal: Principal, act
   if (!item) return allowed(how, step('vault.item', true, 'the item is chosen when approving; its reveal authority is checked then'));
   if (item.ownerUserId) return refused([how, step('vault.item.personal', false, 'a request may be answered with a personal item only when the task asked for it itself')]);
   const reveals = await may(engine, principal, ORGANIZATION_OWNER_CAPABILITY.reveal, scope)
-    || (!!item.ownerProjectId && await may(engine, principal, PROJECT_OWNER_CAPABILITY, { projectId: item.ownerProjectId, organizationId }));
+    || (!!item.ownerProjectId && await may(engine, principal, PROJECT_OWNER_CAPABILITY, { projectId: item.ownerProjectId, organizationId })
+      && !(await operatorOutside(engine.store, principal.token.principal, organizationId)));
   if (reveals) return allowed(how, step('vault.reveal', true, `may read “${item.label}”`));
   return engine.withGrantors({ ...refused([how, step('vault.reveal', false, `approving hands over “${item.label}”, which needs credential:reveal${item.ownerProjectId ? ' (or its project\'s maintainers)' : ''}`)],
     { capability: ORGANIZATION_OWNER_CAPABILITY.reveal, text: 'credential:reveal' }),
