@@ -41,6 +41,8 @@ const paramsSection = new Function(
   'organizationById',
   'projectById',
   'currentOrg',
+  'api',
+  'renderTaskPage',
   `${source}; return paramsSection;`,
 )(
   () => ({ params: { prompt: 'Ship the retained configuration' } }),
@@ -73,6 +75,9 @@ const paramsSection = new Function(
   () => undefined,
   () => undefined,
   () => undefined,
+  // The run's effective values load when the section is drawn (loadParamEffective).
+  async () => ({ effective: { basis: 'start', fields: {} } }),
+  () => {},
 ) as (view: Record<string, unknown>) => string;
 
 describe('completed task parameters', () => {
