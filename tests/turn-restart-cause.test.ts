@@ -1,7 +1,11 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { asyncLocalStorage, Context } from '@temporalio/activity';
 import { restartCause } from '../src/domain/turn-admission.js';
 import { attemptRestartCause, type AttemptProcess } from '../src/activities/attempt-process.js';
+import { makeCoreActivities } from '../src/activities/core.js';
+import { ProfileResolver } from '../src/agent/profiles.js';
 import { Store } from '../src/store/db.js';
+import { WorldRegistry } from '../src/world/registry.js';
 
 // Why an agent turn ran again (incident restarts:organization:1796849376824,
 // 2026-12-09): 20 of the 22 restarts since 2026-12-08 were turns a deploy of
@@ -47,5 +51,48 @@ describe('why a turn restarted', () => {
       const rows = await store.db.prepare('SELECT id, restartCause FROM usage_admissions ORDER BY id').all();
       expect(rows).toEqual([{ id: 'turn', restartCause: null }, { id: 'turn:attempt:2', restartCause: 'deploy' }]);
     } finally { await store.close(); }
+  });
+
+  // Review of #1366: recording the process shares runAgentTurn's first bookkeeping block; a failed write must
+  // neither skip the rest of that block nor fail the turn, and warns once per process.
+  it('goes on with the turn’s bookkeeping when the process record cannot be written', async () => {
+    const store = await Store.create(':memory:');
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const worlds = new WorldRegistry();
+    try {
+      const project = await store.createProject('Restarts');
+      const task = await store.createTask({ projectId: project.id, title: 'Work', workflow: 'just-do', workflowVersion: '1.0.0', params: { prompt: 'work' } as any });
+      await store.setSettings('global', 'timing', { enabled: true, revision: 1 });
+      const kvSet = store.kvSet.bind(store);
+      store.kvSet = (async (key: string, value: string) => {
+        if (key.endsWith(':process')) throw new Error('database unavailable');
+        return kvSet(key, value);
+      }) as typeof store.kvSet;
+      const world = await worlds.create('memory', { taskId: task.id, base: 'main' });
+      const core = makeCoreActivities({ store, worlds, adapters: new Map() as any, profiles: new ProfileResolver(store, 'claude') });
+      const attempt = (n: number) => {
+        const controller = new AbortController();
+        const context = new Context({
+          attempt: n, activityId: '7', activityType: 'runAgentTurn', heartbeatDetails: { session: 'session-1' },
+          currentAttemptScheduledTimestampMs: Date.now() - 1_000, workflowExecution: { workflowId: task.id, runId: 'run-1' },
+        } as any, new Promise<never>(() => {}), controller.signal, () => {}, undefined, console as any, undefined as any, undefined as any);
+        return asyncLocalStorage.run(context, () => core.runAgentTurn({ taskId: task.id, role: 'do', agentTurnId: `${task.id}:run-1#0`,
+          agentSlotGranted: true, agentAdmissionManaged: true, worldHandle: world.handle,
+          messages: [{ id: 'm0', role: 'user', text: 'work', ts: 0 }],
+          task: { taskId: task.id, projectId: project.id, title: task.title, prompt: 'work', project: {},
+            workflow: 'just-do', agents: { do: { provider: 'claude', model: 'test' } } } } as any)).catch(() => undefined);
+      };
+      await attempt(2);
+      await attempt(3);
+      const events = await store.eventsSince(task.id, 0);
+      const started = events.filter((event: any) => event.type === 'timing' && event.payload.name === 'activity.started');
+      expect(started).toHaveLength(2);
+      for (const event of started as any[]) expect(event.payload.metadata.scheduleToStartWallEstimateMs).toBeGreaterThanOrEqual(1_000);
+      // The session the attempt before was working in is resumed, cause unknown.
+      expect(events.filter((event: any) => event.type === 'turn.resumed').map((event: any) => event.payload)).toEqual([
+        { role: 'do', attempt: 2 }, { role: 'do', attempt: 3 }]);
+      expect(warn.mock.calls.filter(([text]) => String(text).includes('restart cause'))).toHaveLength(1);
+      await world.destroy();
+    } finally { warn.mockRestore(); await store.close(); }
   });
 });

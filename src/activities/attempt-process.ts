@@ -17,13 +17,26 @@ export const THIS_PROCESS: AttemptProcess = { id: randomUUID(), ...(revision ? {
 
 const key = (turnId: string) => `turnsession:${turnId}:process`;
 
-/** Record that `attempt` of `turnId` runs in `current`; for an attempt after the first, why it runs. */
+let warned = false;
+
+/** Record that `attempt` of `turnId` runs in `current`; for an attempt after the first, why it runs.
+ * Never throws: the cause is a label for the metrics, never a reason to stop or skip a turn's own bookkeeping.
+ * A failure is warned about once per process; the restart then counts with no cause, as before. */
 export async function attemptRestartCause(store: { kvGet(key: string): Promise<string | undefined>; kvSet(key: string, value: string): Promise<unknown> },
   turnId: string, attempt: number, current: AttemptProcess = THIS_PROCESS): Promise<RestartCause | undefined> {
-  let previous: AttemptProcess | undefined;
-  if (attempt > 1) {
-    try { previous = JSON.parse((await store.kvGet(key(turnId))) ?? 'null') ?? undefined; } catch { previous = undefined; }
+  try {
+    let previous: AttemptProcess | undefined;
+    if (attempt > 1) {
+      try { previous = JSON.parse((await store.kvGet(key(turnId))) ?? 'null') ?? undefined; } catch { previous = undefined; }
+    }
+    await store.kvSet(key(turnId), JSON.stringify(current));
+    return attempt > 1 ? restartCause(previous, current) : undefined;
+  } catch (error) {
+    if (!warned) {
+      warned = true;
+      console.warn(`[agent turn] could not record the process of ${turnId} attempt ${attempt}; its restart cause stays unknown (warned once per process):`,
+        error instanceof Error ? error.message : error);
+    }
+    return undefined;
   }
-  await store.kvSet(key(turnId), JSON.stringify(current));
-  return attempt > 1 ? restartCause(previous, current) : undefined;
 }
