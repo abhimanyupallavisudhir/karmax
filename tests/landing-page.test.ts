@@ -23,7 +23,7 @@ describe('public landing page', () => {
   it('names the installation in its title, header, film and footer', async () => {
     const ui = await landing();
     const { page } = ui;
-    expect(await page.title()).toBe('tavya — do anything with agents');
+    expect(await page.title()).toBe('tavya — the best agent workspace for all your work');
     expect(await page.locator('.landing-nav .landing-brand span').textContent()).toBe('tavya');
     expect(await page.locator('#lp-film').getAttribute('aria-label')).toBe('tavya’s launch film, 1:02');
     expect((await page.locator('.lp-end .landing-start').innerText()).replace(/\s+/g, ' ')).toBe('Get started with tavya');
@@ -95,9 +95,9 @@ describe('public landing page', () => {
   it('opens on its line, then the launch film, playing silently on the first screen', async () => {
     const ui = await landing({ viewport: { width: 1440, height: 900 } });
     const { page } = ui;
-    expect(await page.locator('#landing-title').innerText()).toBe('Do anything with agents.');
-    expect(await page.locator('#landing-title em').innerText()).toBe('anything');
-    expect(await page.locator('.lp-lede').innerText()).toBe('Write it down. An agent does it.');
+    expect(await page.locator('#landing-title').innerText()).toBe('The best agent workspace for all your work.');
+    expect(await page.locator('#landing-title em').innerText()).toBe('best');
+    expect(await page.locator('.lp-lede').innerText()).toBe('Any model on its own computer — across your code, files, accounts and budget.');
     expect(await page.locator('.lp-hero .landing-start').innerText()).toBe('Get started');
     const film = page.locator('#lp-film');
     expect(await film.getAttribute('src')).toBe('/media/tavya-launch.mp4');
@@ -156,7 +156,7 @@ describe('public landing page', () => {
     expect(await page.locator('.lp-automations span').allInnerTexts()).toEqual(['when the server reports an error', 'when a dependency releases',
       'after the release task lands', 'every Monday', 'every night at 3:00']);
     expect(await page.locator('.lp-feature h3').allInnerTexts()).toEqual(['Big jobs fan out', 'Accounts, keys and a card',
-      'Any model, your subscription', 'Not just code']);
+      'Any model, your subscription', 'Like Google Drive, with agents']);
     // Each screenshot comes in the light and the dark look; the page shows the one it wears, fitted cleanly inside its frame.
     for (const [scheme, shown] of [['light', 'lp-light'], ['dark', 'lp-dark']] as const) {
       await page.emulateMedia({ colorScheme: scheme });
