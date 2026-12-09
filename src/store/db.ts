@@ -27,6 +27,7 @@ import { utf8Tail } from '../util/utf8-tail.js';
 import * as __asyncCollections from '../util/async-collections.js';
 import { DELEGATION_NO_EXPIRY } from '../domain/delegation-expiry.js';
 import { isDelegationWithdrawal } from '../domain/escalation.js';
+import { accountWaitNeedsPerson, LOGIN_WAIT_ALERT_DELAY_MS, LOGIN_WAIT_AUDIENCE } from '../domain/account-wait.js';
 import { humanAudience, reviewAudience, runAudience, runAudienceAsync } from './task-audience.js';
 import { credentialIds, taskSelectionTimes, decayVaultUsage, type VaultSelectionUsage, type VaultUsage } from '../util/vault-usage.js';
 import { assertAccountNameAllowed, canonicalAccountName } from '../domain/account-names.js';
@@ -6454,7 +6455,7 @@ export class Store {
    * and push when they have a device subscribed.
    */
   private async queueDeliveries(inboxId: string, userId: string, preferences: DeliveryPreferences, urgency: Urgency,
-    at: number, options: { email?: boolean } = {}): Promise<void> {
+    at: number, options: { email?: boolean; delayMs?: number } = {}): Promise<void> {
     const channels: DeliveryChannel[] = [];
     if (preferences.browser) channels.push('browser');
     if (options.email !== false && (preferences.emailUrgencies?.[urgency] ?? preferences.email)) channels.push('email');
@@ -6463,7 +6464,7 @@ export class Store {
       && (await this.db.prepare('SELECT 1 FROM push_subscriptions WHERE userId=? LIMIT 1').get(userId))) channels.push('push');
     for (const channel of channels) (await this.db.prepare(`INSERT OR IGNORE INTO delivery_outbox
       (id, inboxId, channel, state, attempts, nextAt, createdAt) VALUES (?, ?, ?, 'pending', 0, ?, ?)`)
-      .run(newId('delivery'), inboxId, channel, at, at));
+      .run(newId('delivery'), inboxId, channel, at + (options.delayMs ?? 0), at));
   }
 
   /** Subscribe a device to a person's pushes. An endpoint (a browser), an
@@ -6671,6 +6672,18 @@ export class Store {
   }
 
   /**
+   * Does an outstanding approval stand in for a task's hold on a person? Only
+   * while it is listed for someone: a newer ask on the task replaces a person's
+   * approval row ("one actionable row per person and task"), and once that ask
+   * is answered the approval, still pending, would otherwise keep the hold off
+   * every list (#952 sat in Review in nobody's For me so).
+   */
+  private async approvalStandsForHold(taskId: string): Promise<boolean> {
+    return !!(await this.db.prepare("SELECT 1 FROM inbox WHERE taskId=? AND kind='approval-requested' AND subject IS NULL LIMIT 1").get(taskId))
+      && (await this.hasPendingApprovals(taskId));
+  }
+
+  /**
    * An inbox row is a LIVE ask (or the task's latest outcome), never a copy of
    * the event log. Three invariants keep the panel readable, and every one of
    * them is a bug this replaced:
@@ -6703,6 +6716,11 @@ export class Store {
     // features/coordinator). It retries on its own, backing off.
     const coordinatorFailed = ev.type === 'view.updated' && !!coordinatorSetting(task.params)
       && (status === 'failed' || status === 'blocked' || escalated);
+    // A turn waiting for a model login only a person can add, sign in again or
+    // switch on (src/domain/account-wait.ts): an ask, unlike quota or a busy login.
+    const loginWait = ev.type === 'view.updated' && !finished && !escalated && ev.payload.waitingFor === 'account'
+      && accountWaitNeedsPerson({ detail: typeof ev.payload.waitingDetail === 'string' ? ev.payload.waitingDetail : undefined,
+        earliestResetAt: typeof ev.payload.waitingResetAt === 'number' ? ev.payload.waitingResetAt : undefined });
 
     // ── Discharge: drop what the task no longer needs from anybody ───────────
     if (APPROVAL_DECISION_TYPES.includes(ev.type) || APPROVAL_DISMISSAL_TYPES.includes(ev.type)) {
@@ -6722,8 +6740,8 @@ export class Store {
     else if (ev.type === 'view.updated') {
       // The task is live again, so its last outcome has stopped being news — and
       // any ask it had parked on is answered unless it is STILL on a human.
-      const stale = ev.payload.waitingFor === 'human' || escalated
-        ? ["'update'"] : ["'update'", "'review-requested'", "'escalated'"];
+      const stale = ev.payload.waitingFor === 'human' || escalated ? ["'update'"]
+        : loginWait ? ["'update'", "'review-requested'"] : ["'update'", "'review-requested'", "'escalated'"];
       (await this.deleteInbox(`taskId=? AND kind IN (${stale.join(', ')})`, [task.id]));
     }
 
@@ -6754,6 +6772,7 @@ export class Store {
     let kind: InboxItem['kind'] | undefined;
     let actionable = false;
     let users: string[] = [];
+    let alertDelayMs = 0;
     if (ev.type === 'task.responsibility-changed' || ev.type === 'task.assigned') {
       kind = 'assigned'; actionable = true;
       if (task.assignee) users = (await this.expandPrincipal(task.assignee, task.projectId));
@@ -6817,10 +6836,13 @@ export class Store {
       // already routed to exactly the people who can answer it. An ignored one
       // asks nobody, so it does not stand in for the hold: no workflow waits on
       // an ignored request (`requestHoldsTask`), so the hold is the task's own.
-      if ((await this.hasPendingApprovals(task.id))) return;
+      if ((await this.approvalStandsForHold(task.id))) return;
       kind = ev.payload.stage === 'review' ? 'review-requested' : 'escalated';
       actionable = true;
       users = (await this.escalationAudience(task));
+    } else if (loginWait) {
+      kind = 'escalated'; actionable = true; alertDelayMs = LOGIN_WAIT_ALERT_DELAY_MS;
+      users = (await this.humanAudience(task.id, [...LOGIN_WAIT_AUDIENCE]));
     } else if (finished) {
       kind = 'update';
       for (const subscriber of (await this.subscribersFor(task.id))) users.push(...(await this.expandPrincipal(subscriber, task.projectId)));
@@ -6873,7 +6895,7 @@ export class Store {
         (id, organizationId, userId, eventSeq, taskId, kind, urgency, unread, actionable, createdAt)
         VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`).run(item.id, item.organizationId, item.userId, item.eventSeq,
           item.taskId, item.kind, urgencyRank(item.urgency), item.actionable ? 1 : 0, item.createdAt));
-      if (Number(inserted.changes)) (await this.queueDeliveries(item.id, userId, preferences, item.urgency, item.createdAt));
+      if (Number(inserted.changes)) (await this.queueDeliveries(item.id, userId, preferences, item.urgency, item.createdAt, { delayMs: alertDelayMs }));
     }
   
     });
@@ -6894,10 +6916,21 @@ export class Store {
       WHERE json_extract(lastView, '$.status')='failed')`, []));
     dropped += (await this.deleteInbox(`kind='update' AND taskId IN (SELECT id FROM tasks
       WHERE COALESCE(json_extract(lastView, '$.status'), 'setup') NOT IN ('done', 'failed', 'cancelled'))`, []));
-    dropped += (await this.deleteInbox(`kind IN ('review-requested', 'escalated') AND taskId IN (SELECT id FROM tasks
+    dropped += (await this.deleteInbox(`kind='review-requested' AND taskId IN (SELECT id FROM tasks
       WHERE COALESCE(json_extract(lastView, '$.waitingFor.kind'), '') <> 'human'
         AND (COALESCE(json_extract(lastView, '$.stage'), '') <> 'escalated'
           OR COALESCE(json_extract(lastView, '$.waitingFor.kind'), '') = 'parent'))`, []));
+    // An escalation stays while its task is held on a person: Needs input, an
+    // escalated stage, or a model login only a person can restore.
+    const unheld = (await this.db.prepare(`SELECT DISTINCT i.taskId, json_extract(t.lastView, '$.waitingFor.kind') waiting,
+        json_extract(t.lastView, '$.waitingFor.detail') detail, json_extract(t.lastView, '$.waitingFor.earliestResetAt') resetAt
+      FROM inbox i JOIN tasks t ON t.id=i.taskId WHERE i.kind='escalated' AND i.subject IS NULL
+        AND COALESCE(json_extract(t.lastView, '$.waitingFor.kind'), '') <> 'human'
+        AND (COALESCE(json_extract(t.lastView, '$.stage'), '') <> 'escalated'
+          OR COALESCE(json_extract(t.lastView, '$.waitingFor.kind'), '') = 'parent')`).all()) as
+      Array<{ taskId: string; waiting?: string | null; detail?: string | null; resetAt?: number | null }>;
+    for (const row of unheld) if (!accountWaitNeedsPerson({ kind: row.waiting, detail: row.detail, earliestResetAt: row.resetAt }))
+      dropped += (await this.deleteInbox("taskId=? AND kind='escalated' AND subject IS NULL", [String(row.taskId)]));
     if ((await this.db.prepare("SELECT 1 FROM inbox WHERE kind='approval-requested' LIMIT 1").get())) {
       dropped += (await this.deleteInbox(`subject IS NULL AND kind='approval-requested' AND taskId NOT IN (
         SELECT e.taskId FROM events e
@@ -6916,7 +6949,7 @@ export class Store {
    * that may be weeks old. */
   private async backfillEscalations(): Promise<void> {
     const rows = (await this.db.prepare(`SELECT id FROM tasks WHERE (json_extract(lastView, '$.stage')='escalated'
-        OR json_extract(lastView, '$.waitingFor.kind')='human')
+        OR json_extract(lastView, '$.waitingFor.kind') IN ('human', 'account'))
       AND COALESCE(json_extract(lastView, '$.status'), '') NOT IN ('done', 'failed', 'cancelled')
       AND COALESCE(json_extract(lastView, '$.waitingFor.kind'), '') <> 'parent'
       AND id NOT IN (SELECT taskId FROM inbox WHERE actionable=1 AND kind<>'mentioned')`).all()) as Array<{ id: string }>;
@@ -6937,19 +6970,24 @@ export class Store {
   private async raiseHold(taskId: string, eventSeq: number, at?: number): Promise<void> {
     const state = (await this.db.prepare(`SELECT json_extract(lastView, '$.stage') stage,
       json_extract(lastView, '$.status') status, json_extract(lastView, '$.waitingFor.kind') waiting,
+      json_extract(lastView, '$.waitingFor.detail') detail, json_extract(lastView, '$.waitingFor.earliestResetAt') resetAt,
       json_extract(lastView, '$.updatedAt') updatedAt FROM tasks WHERE id=?`).get(taskId)) as
-      { stage?: string | null; status?: string | null; waiting?: string | null; updatedAt?: number | string | null } | undefined;
+      { stage?: string | null; status?: string | null; waiting?: string | null; detail?: string | null;
+        resetAt?: number | string | null; updatedAt?: number | string | null } | undefined;
     if (!state || ['done', 'failed', 'cancelled'].includes(String(state.status ?? ''))) return;
-    if (state.waiting === 'parent' || (state.waiting !== 'human' && state.stage !== 'escalated')) return;
-    if ((await this.hasPendingApprovals(taskId))) return;
+    const loginWait = state.stage !== 'escalated'
+      && accountWaitNeedsPerson({ kind: state.waiting, detail: state.detail, earliestResetAt: state.resetAt });
+    if (!loginWait && (state.waiting === 'parent' || (state.waiting !== 'human' && state.stage !== 'escalated'))) return;
+    if (!loginWait && (await this.approvalStandsForHold(taskId))) return;
     const task = (await this.getTaskShallow(taskId));
     const project = task && (await this.getProject(task.projectId));
     if (!task || !project?.organizationId) return;
     // A run stopped with its series asks nothing of its own (materializeInbox).
     if (stoppedWithItsSeries(task)) return;
-    const kind: InboxItem['kind'] = state.stage === 'review' ? 'review-requested' : 'escalated';
+    const kind: InboxItem['kind'] = !loginWait && state.stage === 'review' ? 'review-requested' : 'escalated';
     const createdAt = at ?? (Number(state.updatedAt) || Date.now());
-    for (const userId of new Set(await this.escalationAudience(task))) {
+    const audience = loginWait ? (await this.humanAudience(taskId, [...LOGIN_WAIT_AUDIENCE])) : (await this.escalationAudience(task));
+    for (const userId of new Set(audience)) {
       if ((await this.db.prepare("SELECT 1 FROM inbox WHERE userId=? AND taskId=? AND actionable=1 AND kind<>'mentioned'").get(userId, taskId))) continue;
       (await this.deleteInbox("userId=? AND taskId=? AND kind='mentioned'", [userId, taskId]));
       (await this.db.prepare(`INSERT OR IGNORE INTO inbox
