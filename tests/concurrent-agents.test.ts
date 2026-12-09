@@ -99,7 +99,8 @@ describe('concurrent agents: the workflow (real Temporal, mock agents, stand-in 
   it('a message to a working agent reaches it live, with what others said before it as context', async () => {
     const repo = await h.makeRepo('live');
     const taskId = newId('task');
-    const handle = await start(taskId, input({ taskId, repo, title: 'Live', prompt: 'Work.\n@sleep 5000\n@write a.txt :: x' }));
+    // Long enough that Agent 1 starts and speaks while it is still working, also on a loaded machine.
+    const handle = await start(taskId, input({ taskId, repo, title: 'Live', prompt: 'Work.\n@sleep 12000\n@write a.txt :: x' }));
     await expect.poll(async () => (await view(handle)).agentTurn?.state, { timeout: 20_000 }).toBe('running');
     await callAgent1(handle, 'Long look.\n@sleep 3000');
     await expect.poll(async () => agent1(await view(handle))?.state, { timeout: 15_000 }).toBe('running');
