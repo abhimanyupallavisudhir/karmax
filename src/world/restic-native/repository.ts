@@ -4,6 +4,7 @@ import { BlobIndex, type IndexEntry, type IndexFile } from './blob-index.js';
 import { RepositoryFileMissing, type RepositoryBackend } from './backend.js';
 import { masterKeyOf, sha256, type CipherKey } from './crypto.js';
 import { blobSize, openBlob, openUnpacked, RepositoryIntegrityError, type BlobType } from './format.js';
+import { readBudget } from './read-budget.js';
 
 /**
  * A restic repository read in-process (wiki features/resource-storage §
@@ -33,14 +34,19 @@ export interface ReaderStats { indexFiles: number; trees: number; blobs: number;
 
 /** Coalesced reads of adjacent blobs stop at this many bytes. */
 const GROUP_BYTES = 16 * 1024 * 1024;
-/** Reads of a file kept in flight ahead of the one being sent. */
+/** Reads of a file kept in flight ahead of the one being sent, while the
+ * process's read budget (read-budget.ts) has room. */
 const READ_AHEAD = 3;
+/** A parsed tree's heap per byte of its JSON. Measured on Node 22 (heap
+ * after a full GC): 0.8–1.0 for 100k-node trees, 1.1–1.3 for 20-node trees
+ * with short names (each node's fixed cost weighs more); 1.5 covers both. */
+export const TREE_HEAP_FACTOR = 1.5;
 /** Index files read at once. */
 const INDEX_READS = 8;
 
 /** Trees parsed, kept across repositories by id, up to a byte budget
- * (`KARMAX_RESTIC_NATIVE_TREE_MB`, default 128; a tree's weight is its JSON's
- * length, the parsed nodes take about twice that). */
+ * (`KARMAX_RESTIC_NATIVE_TREE_MB`, default 128) of heap: a tree weighs its
+ * JSON's length times TREE_HEAP_FACTOR, what its parsed nodes take. */
 class TreeCache {
   private entries = new Map<string, { nodes: TreeNode[]; weight: number }>();
   private total = 0;
@@ -119,7 +125,14 @@ export class NativeRepository {
    * may have been saved since). */
   async entry(id: string): Promise<IndexEntry> {
     let entry = this.index.lookup(id);
-    if (!entry) { await this.refreshIndex(); entry = this.index.lookup(id); }
+    if (!entry) {
+      // A refresh already running may have listed the index before the file
+      // holding this blob was saved: after joining one, read the index again.
+      const joined = this.refreshing !== undefined;
+      await this.refreshIndex();
+      entry = this.index.lookup(id);
+      if (!entry && joined) { await this.refreshIndex(); entry = this.index.lookup(id); }
+    }
     if (!entry) throw new RepositoryIntegrityError('a blob is missing from the index');
     return entry;
   }
@@ -157,7 +170,7 @@ export class NativeRepository {
       this.stats.trees++;
       const parsed = JSON.parse(plain.toString('utf8')) as { nodes?: TreeNode[] | null };
       const nodes = Array.isArray(parsed.nodes) ? parsed.nodes : [];
-      treeCache.set(key, nodes, plain.length);
+      treeCache.set(key, nodes, plain.length * TREE_HEAP_FACTOR);
       return nodes;
     })().finally(() => this.loading.delete(key));
     this.loading.set(key, load);
@@ -193,8 +206,10 @@ export class NativeRepository {
   }
 
   /** A file's bytes `start`..`end` (inclusive; default: all of it), fetching
-   * only the blobs that cover them, a few reads ahead. */
-  async *read(content: readonly string[], range: { start?: number; end?: number } = {}): AsyncGenerator<Buffer> {
+   * only the blobs that cover them, a few reads ahead within the process's
+   * read budget. `signal` aborting (or the reader returning) abandons the
+   * store reads still in flight. */
+  async *read(content: readonly string[], range: { start?: number; end?: number } = {}, signal?: AbortSignal): AsyncGenerator<Buffer> {
     const blobs: Array<{ id: string; entry: IndexEntry; size: number }> = [];
     for (const id of content) { const entry = await this.entry(id); blobs.push({ id, entry, size: blobSize(entry) }); }
     const total = blobs.reduce((sum, blob) => sum + blob.size, 0);
@@ -207,27 +222,57 @@ export class NativeRepository {
     let last = first, until = at + (blobs[first]?.size ?? 0);
     while (last < blobs.length - 1 && until <= end) until += blobs[++last]!.size;
     const groups = coalesce(blobs.slice(first, last + 1));
-    const inflight: Array<Promise<Buffer[]>> = [];
-    let next = 0;
-    const launch = () => { while (inflight.length < READ_AHEAD && next < groups.length) { const p = this.fetch(groups[next++]!); p.catch(() => {}); inflight.push(p); } };
+    const abort = new AbortController();
+    const forward = () => abort.abort(signal!.reason);
+    if (signal?.aborted) forward(); else signal?.addEventListener('abort', forward, { once: true });
+    type Flight = { plains: Promise<Buffer[]>; taken: number };
+    const inflight: Flight[] = [];
+    let next = 0, current: Flight | undefined;
+    const begin = (taken: number) => {
+      const plains = this.fetch(groups[next++]!, false, abort.signal);
+      plains.catch(() => {});
+      inflight.push({ plains, taken });
+    };
+    // Reads ahead only while the budget has room now.
+    const ahead = () => {
+      while (inflight.length < READ_AHEAD && next < groups.length) {
+        const taken = readBudget.tryAcquire(weightOf(groups[next]!));
+        if (taken === undefined) return;
+        begin(taken);
+      }
+    };
     let offset = at;
     try {
-      launch();
-      while (inflight.length) {
-        const plains = await inflight.shift()!;
-        launch();
+      while (inflight.length || next < groups.length) {
+        // The part needed next waits for room (holding nothing meanwhile).
+        if (!inflight.length) begin(await readBudget.acquire(weightOf(groups[next]!), abort.signal));
+        current = inflight.shift()!;
+        const plains = await current.plains;
+        ahead();
         for (const plain of plains) {
           const from = Math.max(0, start - offset), to = Math.min(plain.length, end + 1 - offset);
           offset += plain.length;
           if (to > from) yield from === 0 && to === plain.length ? plain : plain.subarray(from, to);
         }
+        readBudget.release(current.taken);
+        current = undefined;
       }
-    } finally { inflight.length = 0; }
+    } finally {
+      signal?.removeEventListener('abort', forward);
+      abort.abort();
+      if (current) readBudget.release(current.taken);
+      // Released once each abandoned read has stopped holding its bytes.
+      for (const flight of inflight.splice(0)) void flight.plains.then(() => readBudget.release(flight.taken), () => readBudget.release(flight.taken));
+    }
   }
 
-  /** `read` as a byte stream; `stop` ends it early (no error). */
-  stream(content: readonly string[], range: { start?: number; end?: number } = {}): { stream: Readable; done: Promise<void>; stop: () => void } {
-    const source = this.read(content, range);
+  /** `read` as a byte stream; `stop` ends it early (no error) and abandons
+   * the store reads in flight at once, as does `signal` aborting. */
+  stream(content: readonly string[], range: { start?: number; end?: number } = {}, signal?: AbortSignal)
+    : { stream: Readable; done: Promise<void>; stop: () => void } {
+    const abort = new AbortController();
+    const forward = () => stop();
+    const source = this.read(content, range, abort.signal);
     const stream = Readable.from(source, { objectMode: false, highWaterMark: 1024 * 1024 });
     let stopped = false;
     const done = new Promise<void>((resolve, reject) => {
@@ -236,22 +281,26 @@ export class NativeRepository {
       stream.once('error', (error) => (stopped ? resolve() : reject(error)));
     });
     done.catch(() => {});
-    return { stream, done, stop: () => { if (!stream.destroyed) { stopped = true; stream.destroy(); } } };
+    void done.finally(() => signal?.removeEventListener('abort', forward)).catch(() => {});
+    const stop = () => { if (!stream.destroyed) { stopped = true; abort.abort(); stream.destroy(); } };
+    if (signal?.aborted) stop(); else signal?.addEventListener('abort', forward, { once: true });
+    return { stream, done, stop };
   }
 
   /** The plaintexts of blobs adjacent in one pack, read with one ranged request.
    * A pack gone since the index was read (a prune repacked it) reads the
    * index again and the blobs from where they are now, once. */
-  private async fetch(group: Array<{ id: string; entry: IndexEntry }>, retried = false): Promise<Buffer[]> {
+  private async fetch(group: Array<{ id: string; entry: IndexEntry }>, retried = false, signal?: AbortSignal): Promise<Buffer[]> {
     const first = group[0]!.entry, last = group.at(-1)!.entry;
     let bytes: Buffer;
     try {
-      bytes = await this.backend.readRange('data', first.pack, first.offset, last.offset + last.length - first.offset);
+      signal?.throwIfAborted();
+      bytes = await this.backend.readRange('data', first.pack, first.offset, last.offset + last.length - first.offset, signal);
     } catch (error) {
-      if (!(error instanceof RepositoryFileMissing) || retried) throw error;
+      if (!(error instanceof RepositoryFileMissing) || retried || signal?.aborted) throw error;
       await this.refreshIndex();
       const moved = await Promise.all(group.map(async ({ id }) => ({ id, entry: await this.entry(id) })));
-      return (await Promise.all(coalesce(moved.map((blob) => ({ ...blob, size: blobSize(blob.entry) }))).map((part) => this.fetch(part, true)))).flat();
+      return (await Promise.all(coalesce(moved.map((blob) => ({ ...blob, size: blobSize(blob.entry) }))).map((part) => this.fetch(part, true, signal)))).flat();
     }
     this.stats.requests++; this.stats.bytes += bytes.length;
     return group.map(({ id, entry }) => {
@@ -300,6 +349,12 @@ export class RepositoryKeyError extends Error {
 async function readKey(backend: RepositoryBackend, name: string): Promise<ResticKeyFile | undefined> {
   try { return JSON.parse((await backend.read('keys', name)).toString('utf8')) as ResticKeyFile; }
   catch { return undefined; }
+}
+
+/** What reading a group holds at once: its pack bytes and their plaintext. */
+function weightOf(group: Array<{ entry: IndexEntry }>): number {
+  const first = group[0]!.entry, last = group.at(-1)!.entry;
+  return last.offset + last.length - first.offset + group.reduce((sum, { entry }) => sum + blobSize(entry), 0);
 }
 
 /** Consecutive blobs stored back to back in one pack, in groups of at most GROUP_BYTES. */

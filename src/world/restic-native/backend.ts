@@ -15,8 +15,8 @@ export type FileKind = 'config' | 'keys' | 'snapshots' | 'index' | 'data' | 'loc
 export interface RepositoryBackend {
   list(kind: Exclude<FileKind, 'config'>): Promise<string[]>;
   read(kind: FileKind, name: string): Promise<Buffer>;
-  /** `length` bytes from `offset` of a file. */
-  readRange(kind: FileKind, name: string, offset: number, length: number): Promise<Buffer>;
+  /** `length` bytes from `offset` of a file; `signal` aborting abandons the read. */
+  readRange(kind: FileKind, name: string, offset: number, length: number, signal?: AbortSignal): Promise<Buffer>;
 }
 
 /** A file the repository does not have (any more: a prune removed it). */
@@ -47,19 +47,25 @@ export class StoreBackend implements RepositoryBackend {
     catch (error) { throw missing(error) ? new RepositoryFileMissing(kind) : error; }
   }
 
-  async readRange(kind: FileKind, name: string, offset: number, length: number): Promise<Buffer> {
+  async readRange(kind: FileKind, name: string, offset: number, length: number, signal?: AbortSignal): Promise<Buffer> {
     if (length <= 0) return Buffer.alloc(0);
+    signal?.throwIfAborted();
     const objects = await this.deps.objects();
     const key = repositoryObjectKey(this.deps.repository, kind, name);
-    try {
-      if (!objects.getStream) return (await objects.get(key)).subarray(offset, offset + length);
-      const { body } = await objects.getStream(key, { start: offset, end: offset + length - 1 });
-      const chunks: Buffer[] = [];
-      for await (const chunk of body) chunks.push(Buffer.from(chunk));
-      const bytes = Buffer.concat(chunks);
-      if (bytes.length !== length) throw new RepositoryFileMissing(kind);
-      return bytes;
-    } catch (error) { throw missing(error) ? new RepositoryFileMissing(kind) : error; }
+    const read = async () => {
+      try {
+        if (!objects.getStream) return (await objects.get(key)).subarray(offset, offset + length);
+        const { body } = await objects.getStream(key, { start: offset, end: offset + length - 1 });
+        const chunks: Buffer[] = [];
+        // Leaving the loop ends the object read (the body's own cleanup).
+        for await (const chunk of body) { if (signal?.aborted) break; chunks.push(Buffer.from(chunk)); }
+        signal?.throwIfAborted();
+        const bytes = Buffer.concat(chunks);
+        if (bytes.length !== length) throw new RepositoryFileMissing(kind);
+        return bytes;
+      } catch (error) { throw missing(error) ? new RepositoryFileMissing(kind) : error; }
+    };
+    return abortable(read(), signal);
   }
 }
 
@@ -82,7 +88,8 @@ export class DirectoryBackend implements RepositoryBackend {
     catch (error) { throw missing(error) ? new RepositoryFileMissing(kind) : error; }
   }
 
-  async readRange(kind: FileKind, name: string, offset: number, length: number): Promise<Buffer> {
+  async readRange(kind: FileKind, name: string, offset: number, length: number, signal?: AbortSignal): Promise<Buffer> {
+    signal?.throwIfAborted();
     let handle: fs.promises.FileHandle;
     try { handle = await fs.promises.open(this.file(kind, name), 'r'); }
     catch (error) { throw missing(error) ? new RepositoryFileMissing(kind) : error; }
@@ -90,6 +97,7 @@ export class DirectoryBackend implements RepositoryBackend {
       const bytes = Buffer.alloc(length);
       let read = 0;
       while (read < length) {
+        signal?.throwIfAborted();
         const { bytesRead } = await handle.read(bytes, read, length - read, offset + read);
         if (!bytesRead) throw new RepositoryFileMissing(kind);
         read += bytesRead;
@@ -103,4 +111,16 @@ export class DirectoryBackend implements RepositoryBackend {
     if (!/^[0-9a-f]{64}$/.test(name)) throw new RepositoryFileMissing(kind);
     return kind === 'data' ? path.join(this.root, 'data', name.slice(0, 2), name) : path.join(this.root, kind, name);
   }
+}
+
+/** `work`, or `signal`'s reason as soon as it aborts (the work then stops on its own). */
+function abortable<T>(work: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return work;
+  work.catch(() => {});
+  return new Promise<T>((resolve, reject) => {
+    const abort = () => reject(signal.reason);
+    if (signal.aborted) return abort();
+    signal.addEventListener('abort', abort, { once: true });
+    work.then(resolve, reject).finally(() => signal.removeEventListener('abort', abort));
+  });
 }

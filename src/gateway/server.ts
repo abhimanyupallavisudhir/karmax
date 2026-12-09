@@ -13741,7 +13741,11 @@ export class Gateway {
     // Media the browser shows as itself; everything else is shown as text
     // (the page decides how to render it) unless it is binary.
     const media = extension === '.svg' ? 'image/svg+xml' : /^(?:image|video|audio)\/|^application\/pdf/.test(ARTIFACT_MIME[extension] ?? '') ? ARTIFACT_MIME[extension]! : undefined;
-    const range = /^bytes=(\d*)-(\d*)$/.exec(String(req.headers.range ?? ''));
+    // A range only of the version the client holds (If-Range, compared
+    // strongly; no Last-Modified is sent, so a date never matches): else the whole file.
+    const ifRange = req.headers['if-range'];
+    const ranged = ifRange === undefined || (etag !== undefined && String(ifRange).trim() === etag);
+    const range = ranged ? /^bytes=(\d*)-(\d*)$/.exec(String(req.headers.range ?? '')) : null;
     let start = 0, end = file.size - 1;
     if (range && file.size > 0 && (range[1] || range[2])) {
       start = range[1] ? Number(range[1]) : Math.max(0, file.size - Number(range[2]));
@@ -13767,6 +13771,10 @@ export class Gateway {
     // The content type of a non-media file still comes from its first bytes.
     let source: { stream: Readable; done: Promise<void>; stop: () => void } = file;
     let offset = 0;
+    // The response closing early (a client gone, a player seeking elsewhere)
+    // stops the read and abandons its store reads; the request's own 'close'
+    // only means its body was read.
+    res.on('close', () => { if (!res.writableFinished) source.stop(); });
     if (file.range && (partial || req.method === 'HEAD')) {
       file.stop(); file.done.catch(() => {});
       try {
@@ -13774,14 +13782,12 @@ export class Gateway {
         if (req.method === 'HEAD') return;
         source = await file.range(start, end);
         offset = start;
+        if (res.destroyed) return void source.stop();
       } catch (error) {
         if (!headWritten) return void this.json(res, 502, { error: error instanceof Error ? error.message : String(error) });
         return void res.destroy();
       }
     }
-    // The response closing early (a client gone) stops the read; the request's
-    // own 'close' only means its body was read.
-    res.on('close', () => { if (!res.writableFinished) source.stop(); });
     await new Promise<void>((resolve) => {
       source.stream.on('data', (chunk: Buffer) => {
         if (!headWritten) writeHead(chunk.subarray(0, 8192));

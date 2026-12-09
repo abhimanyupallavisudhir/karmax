@@ -7,7 +7,7 @@ import path from 'node:path';
 import { hostResticBinary } from '../src/world/restic.js';
 import { fastKeyFile, openKeyFile, type ResticKeyFile } from '../src/world/restic-keys.js';
 import { BlobIndex, DirectoryBackend, NativeRepository, RepositoryIntegrityError, RepositoryKeyError, RepositoryPool, contentIdentity,
-  decrypt, diffTrees, encrypt, masterKeyOf, readPack, treeCache, type RepositoryBackend, type TreeNode } from '../src/world/restic-native/index.js';
+  decrypt, diffTrees, encrypt, masterKeyOf, readPack, readBudget, treeCache, type RepositoryBackend, type TreeNode } from '../src/world/restic-native/index.js';
 
 // The native restic reader (wiki features/resource-storage § Native reader)
 // against real repositories written by the restic worlds pin
@@ -238,6 +238,114 @@ describe('opening', () => {
     await pool.get('one', () => { reopened = true; return NativeRepository.open(one.backend, PASSWORD); });
     expect(reopened).toBe(true);
   });
+
+  it('serves a repository already open while another one is still opening', async () => {
+    const one = makeRepository({ version: 2 }), two = makeRepository({ version: 2 });
+    for (const fixture of [one, two]) { fs.writeFileSync(path.join(fixture.source, 'a.txt'), fixture.dir); fixture.snapshot(); }
+    const pool = new RepositoryPool(() => 1);
+    const first = await pool.get('one', () => NativeRepository.open(one.backend, PASSWORD));
+    let release!: () => void;
+    const slow = new Promise<void>((resolve) => { release = resolve; });
+    const opening = pool.get('two', async () => { await slow; return NativeRepository.open(two.backend, PASSWORD); });
+    const again = await Promise.race([pool.get('one', async () => { throw new Error('opened again'); }),
+      new Promise((resolve) => setTimeout(() => resolve('waited'), 1_000))]);
+    expect(again).toBe(first);
+    expect(pool.size).toBe(2);
+    release();
+    await opening;
+    // Once it is open its index counts: over the budget, the other closes.
+    expect(pool.size).toBe(1);
+  });
+});
+
+describe('reads in flight', () => {
+  /** A backend whose ranged reads take a while, recording each and its signal. */
+  const slowly = (backend: RepositoryBackend, ms: number) => {
+    const reads: Array<{ length: number; signal?: AbortSignal; done: boolean }> = [];
+    let outstanding = 0, peak = 0;
+    const wrapped: RepositoryBackend = { list: (kind) => backend.list(kind), read: (kind, name) => backend.read(kind, name),
+      readRange: async (kind, name, offset, length, signal) => {
+        const read = { length, signal, done: false };
+        reads.push(read);
+        outstanding += length; peak = Math.max(peak, outstanding);
+        try {
+          await new Promise((resolve) => setTimeout(resolve, ms));
+          return await backend.readRange(kind, name, offset, length, signal);
+        } finally { outstanding -= length; read.done = true; }
+      } };
+    return { backend: wrapped, reads, peak: () => peak };
+  };
+
+  it('stops reading from the store as soon as a stream is stopped', async () => {
+    const fixture = makeRepository({ version: 2, compression: 'off' });
+    fs.writeFileSync(path.join(fixture.source, 'video.bin'), seeded('video', 40 * 1024 * 1024));
+    const snapshot = fixture.snapshot();
+    const slow = slowly(fixture.backend, 50);
+    const repository = await NativeRepository.open(slow.backend, PASSWORD);
+    const content = (await repository.node((await repository.snapshot(snapshot)).tree, ['video.bin']))!.content!;
+    const read = repository.stream(content);
+    await new Promise<void>((resolve) => read.stream.once('data', () => resolve()));
+    read.stop();
+    await read.done;
+    const started = slow.reads.length;
+    expect(started).toBeLessThan(8);
+    // Every read still in flight was told to stop; none started after.
+    expect(slow.reads.filter((entry) => !entry.done).every((entry) => entry.signal?.aborted)).toBe(true);
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(slow.reads.length).toBe(started);
+    expect(readBudget.held).toBe(0);
+  });
+
+  it('keeps concurrent streams under the read budget, each reading the right bytes', async () => {
+    const fixture = makeRepository({ version: 2, compression: 'off' });
+    fs.writeFileSync(path.join(fixture.source, 'a.bin'), seeded('a', 24 * 1024 * 1024));
+    const snapshot = fixture.snapshot();
+    const slow = slowly(fixture.backend, 20);
+    const repository = await NativeRepository.open(slow.backend, PASSWORD);
+    const content = (await repository.node((await repository.snapshot(snapshot)).tree, ['a.bin']))!.content!;
+    const previous = process.env.KARMAX_RESTIC_NATIVE_READ_MB;
+    process.env.KARMAX_RESTIC_NATIVE_READ_MB = '20';
+    readBudget.peak = 0;
+    try {
+      const results = await Promise.all(Array.from({ length: 6 }, (_, at) => readAll(repository, content, at % 2 ? { start: 5_000_000, end: 23_000_000 } : undefined)));
+      const whole = seeded('a', 24 * 1024 * 1024);
+      results.forEach((result, at) => expect(sha(result)).toBe(sha(at % 2 ? whole.subarray(5_000_000, 23_000_001) : whole)));
+    } finally {
+      if (previous === undefined) delete process.env.KARMAX_RESTIC_NATIVE_READ_MB; else process.env.KARMAX_RESTIC_NATIVE_READ_MB = previous;
+    }
+    expect(readBudget.peak).toBeLessThanOrEqual(20 * 1024 * 1024);
+    expect(slow.peak()).toBeLessThanOrEqual(20 * 1024 * 1024);
+    expect(readBudget.held).toBe(0);
+  });
+
+  it('finds a blob saved after a refresh it joined had listed the index', async () => {
+    const fixture = makeRepository({ version: 2 });
+    fs.writeFileSync(path.join(fixture.source, 'a.txt'), 'first');
+    fixture.snapshot();
+    let gate: Promise<void> | undefined, stale: string[] | undefined;
+    const gated: RepositoryBackend = { ...fixture.backend, read: (kind, name) => fixture.backend.read(kind, name),
+      readRange: (kind, name, offset, length, signal) => fixture.backend.readRange(kind, name, offset, length, signal),
+      list: async (kind) => {
+        if (kind !== 'index' || !gate) return fixture.backend.list(kind);
+        const names = stale!; const wait = gate; gate = undefined;
+        await wait;
+        return names;
+      } };
+    const repository = await NativeRepository.open(gated, PASSWORD);
+    // A refresh lists the index as it was…
+    stale = await fixture.backend.list('index');
+    let release!: () => void;
+    gate = new Promise((resolve) => { release = resolve; });
+    const refreshing = repository.refreshIndex();
+    // …then restic saves a new snapshot, and a read of it joins that refresh.
+    fs.writeFileSync(path.join(fixture.source, 'b.txt'), 'second');
+    const second = fixture.snapshot();
+    const root = (await repository.snapshot(second)).tree;
+    const listing = repository.tree(root);
+    release();
+    await refreshing;
+    expect((await listing).map((node) => node.name).sort()).toEqual(['a.txt', 'b.txt']);
+  });
 });
 
 describe('a repository restic keeps changing', () => {
@@ -283,10 +391,13 @@ describe('a repository restic keeps changing', () => {
 
   it('detects a damaged blob and says only that the repository is damaged', async () => {
     const fixture = makeRepository({ version: 2 });
-    fs.writeFileSync(path.join(fixture.source, 'file.bin'), seeded('file', 2 * 1024 * 1024));
+    // Over restic's largest chunk (8 MiB), so always at least two blobs
+    // whatever the repository's random chunker polynomial.
+    fs.writeFileSync(path.join(fixture.source, 'file.bin'), seeded('file', 12 * 1024 * 1024));
     const snapshot = fixture.snapshot();
     const repository = await NativeRepository.open(fixture.backend, PASSWORD);
     const content = (await repository.node((await repository.snapshot(snapshot)).tree, ['file.bin']))!.content!;
+    expect(content.length).toBeGreaterThan(1);
     const entry = await repository.entry(content.at(-1)!);
     const pack = path.join(fixture.repo, 'data', entry.pack.slice(0, 2), entry.pack);
     fs.chmodSync(pack, 0o600);

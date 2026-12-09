@@ -11,6 +11,7 @@ export { BlobIndex, type IndexEntry, type IndexFile } from './blob-index.js';
 export { DirectoryBackend, RepositoryFileMissing, StoreBackend, type FileKind, type RepositoryBackend } from './backend.js';
 export { NativeRepository, RepositoryKeyError, unlock, treeCache, type ReaderStats, type RepositoryConfig, type Snapshot, type TreeNode } from './repository.js';
 export { RepositoryPool } from './pool.js';
+export { ReadBudget, readBudget } from './read-budget.js';
 export { diffTrees, factsOf, type DiffRoot, type NodeFacts, type TreeChange } from './tree-diff.js';
 export { contentIdentity, contentIdentityOf } from './identity.js';
 

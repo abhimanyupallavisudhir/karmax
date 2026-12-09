@@ -109,6 +109,9 @@ it('answers Files, files/raw (ranges, ETags, 304/412/416, HEAD) and manifests th
       whole: {}, first: { range: 'bytes=0-0' }, middle: { range: 'bytes=1000000-3000000' }, tail: { range: `bytes=${size - 1024 * 1024}-` },
       suffix: { range: 'bytes=-100' }, past: { range: `bytes=${size}-` }, beyond: { range: `bytes=5-${size * 2}` },
       cached: { 'if-none-match': etag }, stale: { 'if-match': '"not-the-version"' }, current: { 'if-match': etag, range: 'bytes=10-20' },
+      // If-Range: a range only of the version the client holds, else the whole file.
+      'if-range same': { 'if-range': etag, range: 'bytes=10-20' }, 'if-range changed': { 'if-range': '"an-older-version"', range: 'bytes=10-20' },
+      'if-range weak': { 'if-range': `W/${etag}`, range: 'bytes=10-20' }, 'if-range date': { 'if-range': 'Wed, 21 Oct 2015 07:28:00 GMT', range: 'bytes=10-20' },
     };
     for (const [name, headers] of Object.entries(asks)) answers[`raw video ${name}`] = await request('site/data/raw/video.bin', true, headers);
     answers['head video'] = await request('site/data/raw/video.bin', true, {}, 'HEAD');
@@ -133,6 +136,9 @@ it('answers Files, files/raw (ranges, ETags, 304/412/416, HEAD) and manifests th
   expect(native['raw video past']!.status).toBe(416);
   expect(native['raw video cached']!.status).toBe(304);
   expect(native['raw video stale']!.status).toBe(412);
+  expect(native['raw video if-range same']).toMatchObject({ status: 206, headers: { 'content-range': `bytes 10-20/${40 * 1024 * 1024}` } });
+  for (const changed of ['changed', 'weak', 'date'])
+    expect(native[`raw video if-range ${changed}`], changed).toEqual(native['raw video whole']);
   expect(JSON.parse(native['stat site/data/raw/link']!.body)).toMatchObject({ kind: 'symlink', target: 'pages/a.txt' });
 
   // Natively: not one restic process, and the end of the 40 MiB file costs the blobs that hold it.
