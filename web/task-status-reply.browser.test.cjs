@@ -1,7 +1,7 @@
 // Real browser: Reply on a task's Status items (wiki features/task-status § Reply).
-// Every item of every section, on the card and in the overlay, folded or open,
-// has a small reply icon (shown on hover or focus, and on an open item: how a
-// phone reaches it). It opens a compact box right under the item — one line,
+// Every item of every section has a Reply: on the card a small icon (shown on
+// hover or focus); in the overlay a full button in the open item's foot, beside
+// Mark as seen / Mark as new, on a phone too (R opens a folded row's). It opens a compact box right under the item — one line,
 // a send icon and ✕ — without leaving the card; one at a time; Esc or ✕ closes
 // it and its draft stays. Send posts an ordinary follow-up headed by a quote
 // naming the item for the agent ("> Re: Status · answers · <id> — <title>");
@@ -187,28 +187,73 @@ const LONG = 'Postgres, because the hosted install already runs it and every que
     const overlay = page.locator('#status-overlay');
     await overlay.locator('.todo-ov-item.open[data-todo-id="q-db"]').waitFor();
 
-    // In the overlay: every item, folded or open; R opens the focused row's box; Esc closes the box, not the dialog.
-    assert.deepEqual(await overlay.locator('.todo-ov-row .status-reply').evaluateAll((els) => els.map((el) => el.dataset.statusReply)), ['form:m1:0', 'dns', 'q-db', 'card']);
-    assert.equal(await overlay.locator('[data-todo-id="q-db"] .status-reply').getAttribute('title'), 'Reply (R)');
-    await overlay.locator('[data-status-fold="seen:info"]').click();
-    await overlay.locator('[data-todo-id="design"] .status-reply').waitFor();
-    await overlay.locator('[data-todo-id="dns"]').focus();
-    await page.keyboard.press('r');
-    const ovBox = overlay.locator('[data-todo-id="dns"] > .status-reply-box');
+    // In the overlay: no icon on the rows; an open item's foot has a full Reply beside Mark as seen.
+    assert.equal(await overlay.locator('.todo-ov-row [data-status-reply]').count(), 0, 'one Reply per item, not two');
+    const foot = overlay.locator('[data-todo-id="q-db"] .todo-detail-foot');
+    const big = foot.locator('[data-status-reply="q-db"]');
+    assert.equal(await big.innerText(), 'Reply');
+    assert.equal(await big.getAttribute('title'), 'Reply (R)');
+    assert.equal(await big.getAttribute('aria-label'), 'Reply: Which database should we use?');
+    const seenBtn = foot.locator('[data-status-seen="q-db"]');
+    assert.equal(await seenBtn.innerText(), 'Mark as seen');
+    const sideBySide = async (a, b) => {
+      const [ra, rb] = [await a.boundingBox(), await b.boundingBox()];
+      assert.equal(Math.round(ra.y), Math.round(rb.y), 'on one line');
+      assert.equal(Math.round(ra.height), Math.round(rb.height), 'the same size');
+      assert.ok(ra.x + ra.width <= rb.x, 'Reply first, then Mark as seen');
+      assert.ok(rb.x - (ra.x + ra.width) <= 8, 'next to each other');
+      assert.deepEqual(await a.evaluate((el) => [...el.classList].filter((c) => c === 'btn' || c === 'sm')), ['btn', 'sm']);
+      assert.deepEqual(await b.evaluate((el) => [...el.classList].filter((c) => c === 'btn' || c === 'sm')), ['btn', 'sm']);
+      assert.equal(await a.evaluate((el) => getComputedStyle(el).fontSize), await b.evaluate((el) => getComputedStyle(el).fontSize));
+    };
+    await sideBySide(big, seenBtn);
+    if (process.env.SCREENSHOT_DIR) {
+      // The screen without the earlier reply's "Sent" line.
+      await page.evaluate(() => { window.replyTest.S.statusReplySent = null; });
+      await refresh();
+      await overlay.locator('[data-todo-id="q-db"] .status-reply-sent').waitFor({ state: 'detached' });
+    }
+    await shot('reply-4-overlay-buttons.png', overlay.locator('.todo-dialog'));
+    await big.click();
+    const ovBox = overlay.locator('[data-todo-id="q-db"] > .status-reply-box');
     await ovBox.waitFor();
     assert.ok(await activeIs('#status-overlay .status-reply-input'));
-    await shot('reply-4-overlay-box.png', overlay.locator('.todo-dialog'));
+    assert.equal(await big.getAttribute('aria-expanded'), 'true');
+    await ovBox.locator('textarea').fill('Postgres it is.');
+    await shot('reply-5-overlay-box.png', overlay.locator('.todo-dialog'));
+    // Esc closes the box, not the dialog, and the keyboard goes back to Reply; Reply again toggles it.
     await page.keyboard.press('Escape');
     await ovBox.waitFor({ state: 'detached' });
     assert.equal(await overlay.count(), 1, 'the dialog stays');
-    // A question the agent asked: its Reply is the same box, naming the ask.
+    assert.ok(await activeIs('#status-overlay [data-status-reply="q-db"]'));
+    await big.click();
+    await ovBox.waitFor();
+    await big.click();
+    await ovBox.waitFor({ state: 'detached' });
+    // An item already seen has it too, beside Mark as new.
+    await overlay.locator('[data-status-fold="seen:info"]').click();
+    await overlay.locator('[data-todo-toggle="design"]').click();
+    const designFoot = overlay.locator('[data-todo-id="design"] .todo-detail-foot');
+    await sideBySide(designFoot.locator('[data-status-reply="design"]'), designFoot.locator('[data-status-unseen="design"]'));
+    // R on a folded row opens its box; Esc gives the keyboard back to the row.
+    await overlay.locator('[data-todo-id="dns"]').focus();
+    await page.keyboard.press('r');
+    const dnsBox = overlay.locator('[data-todo-id="dns"] > .status-reply-box');
+    await dnsBox.waitFor();
+    assert.ok(await activeIs('#status-overlay .status-reply-input'));
+    await page.keyboard.press('Escape');
+    await dnsBox.waitFor({ state: 'detached' });
+    assert.ok(await activeIs('#status-overlay .todo-ov-item[data-todo-id="dns"]'));
+    // A question the agent asked: its one Reply is the same box, naming the ask.
     await overlay.locator('[data-todo-toggle="form:m1:0"]').click();
+    assert.equal(await overlay.locator('[data-todo-id="form:m1:0"] [data-status-reply]').count(), 1);
     await overlay.locator('.todo-detail [data-status-reply="form:m1:0"]', { hasText: 'Reply' }).click();
     const askBox = overlay.locator('[data-todo-id="form:m1:0"] > .status-reply-box');
     await askBox.locator('textarea').fill('eu-west');
     await askBox.locator('.status-reply-send').click();
     await overlay.locator('[data-todo-id="form:m1:0"] .status-reply-sent').waitFor();
     assert.equal(signals.at(-1).text, '> Re: Status · you · form:m1:0 — Which region?\n\neu-west');
+    assert.ok(await activeIs('#status-overlay [data-status-reply="form:m1:0"]'), 'sent: the keyboard goes back to Reply');
     await page.keyboard.press('Escape');
     await overlay.waitFor({ state: 'detached' });
 
@@ -220,6 +265,10 @@ const LONG = 'Postgres, because the hosted install already runs it and every que
     assert.equal(await card.locator('.status-reply[disabled]').count(), 4);
     await card.locator('[data-status-reply="q-db"]').click({ force: true });
     assert.equal(await card.locator('.status-reply-box').count(), 0, 'a disabled Reply does nothing');
+    await card.locator('[data-todo-open="q-db"]').click();
+    await page.locator('#status-overlay [data-todo-id="q-db"] .todo-detail-foot [data-status-reply="q-db"][disabled]').waitFor();
+    await page.keyboard.press('Escape');
+    await page.locator('#status-overlay').waitFor({ state: 'detached' });
     actions = [{ ...followUp, roles: ['merge'] }];
     await refresh();
     await page.waitForFunction(() => !document.querySelector('#task-status .status-reply'));
@@ -231,32 +280,54 @@ const LONG = 'Postgres, because the hosted install already runs it and every que
     await card.locator('.status-reply').first().waitFor({ state: 'attached' });
     await page.close();
 
-    // On a phone: the bar opens the card full-screen; a tap opens an item, whose Reply is on its row.
-    const phone = await browser.newContext({ viewport: { width: 390, height: 780 }, hasTouch: true, isMobile: true });
+    // On a phone: the bar opens the card full-screen; a tap opens an item, whose Reply sits beside Mark as seen.
+    // Finished work, new to the reader: the fullest foot — its status, Reply and Mark as seen.
+    todos.items.push(item({ id: 'shipped', title: 'Big Reply beside Mark as seen', status: 'done', unseen: true, body: 'Both buttons, one line.' }));
+    const phone = await browser.newContext({ viewport: { width: 360, height: 760 }, hasTouch: true, isMobile: true });
     const mobile = await phone.newPage();
     await serve(mobile);
     await mobile.locator('#status-peek').tap();
     const sheet = mobile.locator('#status-overlay.sheet');
     await sheet.waitFor();
-    const row = sheet.locator('[data-todo-id="card"]');
-    assert.equal(await row.locator('.status-reply').evaluate((el) => getComputedStyle(el).opacity), '0', 'folded: no clutter');
+    const row = sheet.locator('[data-todo-id="shipped"]');
+    assert.equal(await sheet.locator('.todo-ov-row [data-status-reply]').count(), 0, 'folded rows stay clean');
     await row.locator('.todo-ov-title').tap();
-    await sheet.locator('.todo-ov-item.open[data-todo-id="card"]').waitFor();
-    const tapTarget = await row.locator('.todo-ov-row .status-reply').boundingBox();
-    assert.ok(tapTarget.width >= 32 && tapTarget.height >= 32, 'big enough to tap');
-    assert.equal(await row.locator('.todo-ov-row .status-reply').evaluate((el) => getComputedStyle(el).opacity), '0.8');
-    await row.locator('.todo-ov-row .status-reply').tap();
+    await sheet.locator('.todo-ov-item.open[data-todo-id="shipped"]').waitFor();
+    const phoneFoot = row.locator('.todo-detail-foot');
+    const phoneReply = phoneFoot.locator('[data-status-reply="shipped"]');
+    await shot('reply-6-phone-buttons.png', mobile);
+    await sideBySide(phoneReply, phoneFoot.locator('[data-status-seen="shipped"]'));
+    const selectBox = await phoneFoot.locator('.status-select').boundingBox();
+    assert.ok(selectBox.y + selectBox.height <= (await phoneReply.boundingBox()).y, 'too narrow for all three: the status above, the pair kept together');
+    const oneLine = (el) => { const range = document.createRange(); range.selectNodeContents(el); return range.getClientRects().length === 1; };
+    assert.ok(await phoneReply.evaluate(oneLine), 'Reply on one line');
+    assert.ok(await phoneFoot.locator('[data-status-seen="shipped"]').evaluate(oneLine), 'Mark as seen on one line');
+    const sheetBox = await sheet.locator('.todo-dialog').boundingBox();
+    const seenRect = await phoneFoot.locator('[data-status-seen="shipped"]').boundingBox();
+    assert.ok(seenRect.x + seenRect.width <= sheetBox.x + sheetBox.width, 'inside the screen');
+    await phoneReply.tap();
     const phoneBox = row.locator('> .status-reply-box');
     await phoneBox.waitFor();
     assert.ok(await mobile.evaluate(() => document.activeElement?.classList.contains('status-reply-input')));
     await phoneBox.locator('textarea').fill('Looks good — ship it.');
-    await shot('reply-5-phone-box.png', mobile);
+    await shot('reply-7-phone-box.png', mobile);
     await phoneBox.locator('.status-reply-send').tap();
     await row.locator('.status-reply-sent').waitFor();
     assert.equal(await sheet.count(), 1, 'still on the card');
-    assert.equal(signals.at(-1).text, "> Re: Status · work · card — Reply on Status items\n\nLooks good — ship it.");
-    await shot('reply-6-phone-sent.png', mobile);
+    assert.equal(signals.at(-1).text, "> Re: Status · work · shipped — Big Reply beside Mark as seen\n> Both buttons, one line.\n\nLooks good — ship it.");
+    await shot('reply-8-phone-sent.png', mobile);
     await phone.close();
+
+    // The desktop app at its narrowest window (380 px, a mouse): the same full-screen card, the pair side by side.
+    const narrow = await browser.newPage({ viewport: { width: 380, height: 760 } });
+    await serve(narrow);
+    await narrow.locator('#status-peek').click();
+    const narrowSheet = narrow.locator('#status-overlay.sheet');
+    await narrowSheet.locator('[data-todo-toggle="shipped"]').click();
+    const narrowFoot = narrowSheet.locator('[data-todo-id="shipped"] .todo-detail-foot');
+    await sideBySide(narrowFoot.locator('[data-status-reply="shipped"]'), narrowFoot.locator('[data-status-seen="shipped"]'));
+    await shot('reply-9-desktop-app-narrow.png', narrow);
+    await narrow.close();
 
     assert.deepEqual(errors, []);
     console.log('task Status reply browser test: ok');

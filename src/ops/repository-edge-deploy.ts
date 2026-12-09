@@ -1,7 +1,8 @@
+import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
-import { EDGE_MARKER } from '../edge/resource-repository-worker.js';
+import { EDGE_MARKER } from '../edge/markers.js';
 
 /**
  * Deploys the resource repositories' edge (src/edge/resource-repository-worker.ts)
@@ -38,8 +39,43 @@ export function bundleRepositoryEdge(): Promise<string> {
   return bundleWorker(SOURCE);
 }
 
+/** The resource edge as uploaded: it knows only tavya's URL. */
+export async function repositoryEdgeWorker(origin: string, script = EDGE_SCRIPT): Promise<EdgeWorkerUpload> {
+  return { script, module: await bundleRepositoryEdge(), bindings: [{ type: 'plain_text', name: 'ORIGIN', text: origin.replace(/\/+$/, '') }] };
+}
+
+/** What `/` answers once this build is live: the Worker's marker, then its build. */
+export function edgeAnswer(marker: string, build: string): string {
+  return `${marker}\nbuild ${build}\n`;
+}
+
 export type WorkerBinding = { type: 'plain_text' | 'secret_text'; name: string; text: string }
   | { type: 'r2_bucket'; name: string; bucket_name: string; jurisdiction?: string };
+
+/** One Worker as it is uploaded: its script name, its module and its bindings. */
+export interface EdgeWorkerUpload {
+  script: string;
+  module: string;
+  bindings: WorkerBinding[];
+}
+
+const sha256 = (text: string) => createHash('sha256').update(text).digest('hex');
+
+/**
+ * The Worker's build: a SHA-256 of everything an upload sets — module,
+ * compatibility date and bindings. A secret takes part only as a digest of its
+ * value, so a changed key (a rotated auth secret) is a new build while the
+ * build, which `/` shows anyone, reveals nothing of it. Uploaded as the
+ * Worker's `BUILD` text binding; a deploy compares it with the live one's
+ * (src/ops/edge-sync.ts).
+ */
+export function edgeBuild(module: string, bindings: WorkerBinding[]): string {
+  const canonical = bindings.filter((binding) => binding.name !== 'BUILD')
+    .map((binding) => binding.type === 'secret_text' ? { type: binding.type, name: binding.name, sha256: sha256(binding.text) } : binding)
+    .map((binding) => Object.fromEntries(Object.entries(binding).sort(([a], [b]) => a.localeCompare(b))))
+    .sort((a, b) => String(a.name).localeCompare(String(b.name)));
+  return sha256(JSON.stringify({ compatibility_date: COMPATIBILITY_DATE, module, bindings: canonical }));
+}
 
 /** Cloudflare's Workers API for one account, with errors that say which
  * permission a refused token lacks. */
@@ -59,13 +95,28 @@ export function workersApi(apiToken: string, accountId: string, fetcher: typeof 
   };
   return {
     account, call,
-    /** Replace the script `name` with this module and these bindings (secrets included). */
-    upload: async (name: string, module: string, bindings: WorkerBinding[]) => {
+    /** Replace the script `name` with this module and these bindings
+     * (secrets included), adding its `BUILD`; returns the build. */
+    upload: async (name: string, module: string, bindings: WorkerBinding[]): Promise<string> => {
+      const build = edgeBuild(module, bindings);
       const form = new FormData();
-      form.set('metadata', new Blob([JSON.stringify({ main_module: 'worker.js', compatibility_date: COMPATIBILITY_DATE, bindings })],
-        { type: 'application/json' }));
+      form.set('metadata', new Blob([JSON.stringify({ main_module: 'worker.js', compatibility_date: COMPATIBILITY_DATE,
+        bindings: [...bindings.filter((binding) => binding.name !== 'BUILD'), { type: 'plain_text', name: 'BUILD', text: build }] })],
+      { type: 'application/json' }));
       form.set('worker.js', new Blob([module], { type: 'application/javascript+module' }), 'worker.js');
       await call('PUT', `${account}/scripts/${name}`, form);
+      return build;
+    },
+    /** The `BUILD` the script `name` was last uploaded with, from its settings
+     * (secrets are never readable); undefined for a script that does not
+     * exist or predates builds. */
+    liveBuild: async (name: string): Promise<string | undefined> => {
+      const settings = await call<{ bindings?: Array<{ name?: string; type?: string; text?: string }> }>('GET', `${account}/scripts/${name}/settings`)
+        .catch((error: Error) => {
+          if (/\(10007\)/.test(error.message)) return undefined;
+          throw error;
+        });
+      return settings?.bindings?.find((binding) => binding.name === 'BUILD' && binding.type === 'plain_text')?.text;
     },
   };
 }
@@ -86,15 +137,14 @@ export interface EdgeDeployment {
 /** Upload the Worker and serve it on the account's workers.dev subdomain; returns its URL. */
 export async function deployRepositoryEdge(options: EdgeDeployment): Promise<string> {
   const fetcher = options.fetch ?? fetch;
-  const script = options.script ?? EDGE_SCRIPT;
-  const { upload } = workersApi(options.apiToken, options.accountId, fetcher);
-  await upload(script, await bundleRepositoryEdge(),
-    [{ type: 'plain_text', name: 'ORIGIN', text: options.origin.replace(/\/+$/, '') }]);
-  return serveOnWorkersDev(options.apiToken, options.accountId, script, EDGE_MARKER, options, fetcher);
+  const worker = await repositoryEdgeWorker(options.origin, options.script);
+  const build = await workersApi(options.apiToken, options.accountId, fetcher).upload(worker.script, worker.module, worker.bindings);
+  return serveOnWorkersDev(options.apiToken, options.accountId, worker.script, edgeAnswer(EDGE_MARKER, build), options, fetcher);
 }
 
 /** Serve the uploaded script `script` on the account's workers.dev subdomain
- * and wait until its URL answers `marker`; returns the URL. */
+ * and wait until its URL answers with `marker` (its marker and build: the
+ * upload, not an earlier version, is what serves); returns the URL. */
 export async function serveOnWorkersDev(apiToken: string, accountId: string, script: string, marker: string,
   options: { readyTimeoutMs?: number; readyIntervalMs?: number }, fetcher: typeof fetch = fetch): Promise<string> {
   const { account, call } = workersApi(apiToken, accountId, fetcher);

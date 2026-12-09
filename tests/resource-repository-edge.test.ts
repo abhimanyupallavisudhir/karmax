@@ -4,7 +4,6 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { Readable } from 'node:stream';
 import type { AddressInfo } from 'node:net';
 import { Store } from '../src/store/db.js';
 import { DeferredDeleteObjectStore } from '../src/store/deferred-delete.js';
@@ -18,7 +17,9 @@ import { REPOSITORY_ROUTE, repositoryObjectKey } from '../src/world/resource-rep
 import { ObjectReconciler } from '../src/store/object-reconciliation.js';
 import { checksumHeader } from '../src/store/objects.js';
 import { SYSTEM_JOB_ROOT } from '../src/world/jobs.js';
-import edge, { type EdgeEnv } from '../src/edge/resource-repository-worker.js';
+import type { EdgeEnv } from '../src/edge/resource-repository-worker.js';
+import { bundleRepositoryEdge } from '../src/ops/repository-edge-deploy.js';
+import { serveWorkerd } from './helpers/workerd.js';
 import { fakeS3 } from './helpers/fake-s3.js';
 import { ensureIdentity, gitOrThrow } from '../src/world/git.js';
 
@@ -70,19 +71,13 @@ async function fixture(options: { verifiesChecksums?: boolean } = {}) {
     if (req.method === 'POST' && !req.headers['x-tavya-edge']) origin.uploadBytes += Number(req.headers['content-length'] ?? 0);
     void resources.repositoryServer.handle(req, res, url.pathname.slice(REPOSITORY_ROUTE.length) + url.search);
   });
-  // The Worker, knowing only tavya's URL.
+  // The Worker, knowing only tavya's URL, bundled as deployed and served by
+  // workerd, Cloudflare's own runtime: what it does to a request's body and
+  // headers (a length, a stream, a redirect) is workerd's, not Node's.
   const env: EdgeEnv = { ORIGIN: originUrl };
-  edgeUrl = await listen(async (req, res) => {
-    // Buffered: workerd forwards a body of known length with its content-length, where Node's fetch would stream it chunked.
-    const chunks: Buffer[] = [];
-    if (req.method !== 'GET' && req.method !== 'HEAD') for await (const chunk of req) chunks.push(chunk as Buffer);
-    const body = req.method === 'GET' || req.method === 'HEAD' ? undefined : Buffer.concat(chunks);
-    const request = new Request(`http://edge${req.url}`, { method: req.method, headers: req.headers as Record<string, string>,
-      ...(body ? { body: new Uint8Array(body) } : {}) });
-    const response = await edge.fetch(request, env);
-    res.writeHead(response.status, Object.fromEntries(response.headers));
-    if (response.body) Readable.fromWeb(response.body as any).pipe(res); else res.end();
-  });
+  const worker = await serveWorkerd({ modules: [{ name: 'worker.js', esModule: await bundleRepositoryEdge() }], bindings: { ORIGIN: originUrl } });
+  cleanups.push(() => worker.close());
+  edgeUrl = worker.url;
   const attachment = await store.createResourceAttachment({ organizationId: project.organizationId!, projectId: project.id,
     name: 'Data', driver: 'volume@1', target: { kind: 'path', path: 'data' }, access: 'write', isolation: 'fork', source: {},
     credentialHandles: [], storageLocationId: managed.id, publish: 'review' });

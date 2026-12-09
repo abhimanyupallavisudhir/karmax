@@ -398,14 +398,13 @@ describe('task forms, drafts, settings, agent resume (end-to-end)', () => {
     await post(`/api/tasks/${forked.id}/signal`, { signal: 'confirm' });
     await poll(forked.id, 'done');
 
-    // Omitting destination overrides must still preserve resumeFrom while the
-    // unified-agent defaults are materialized.
+    // Naming no agent, the fork runs on the one it forks, never the default (#1339).
     const inherited = await post(`/api/tasks/${a.id}/fork-agent`, {
       role: 'do', title: 'Tool fork defaults', message: '@write tool-fork-defaults.txt :: done\n@review tool fork defaults',
     });
     await poll(inherited.id, 'review');
     expect((await h.store.getTask(inherited.id))?.params['agent:do']).toMatchObject({
-      resumeFrom: { taskId: a.id, role: 'do' },
+      provider: 'mock', model: 'source-model', effort: 'high', resumeFrom: { taskId: a.id, role: 'do' },
     });
     await post(`/api/tasks/${inherited.id}/signal`, { signal: 'confirm' });
     await poll(inherited.id, 'done');

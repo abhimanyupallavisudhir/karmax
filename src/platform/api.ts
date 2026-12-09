@@ -161,7 +161,7 @@ import type { AccountLeaseAnswer, AccountQueueView } from '../coordinators/accou
 import type { SchedulingQueueTask, SchedulingQueueView } from '../scheduling/view.js';
 import { assertAgentSpec, childComputer, childPriceBy, inheritedComputer, subTaskParams } from './agent-params.js';
 import { CALLED_AGENT_FIELD, agentSpecsByParticipant, authorityKey, normalizeAgentAuthority, type StoredAgentAuthorization } from './agent-authority.js';
-import { continuesInNewTask, endedTaskAnswer, endedTaskAsk, forkConversation, forkCut, forkSourceRole, type EndedTaskAsk, type ForkCut } from '../domain/forks.js';
+import { continuesInNewTask, endedTaskAnswer, endedTaskAsk, forkConversation, forkCut, forkedAgent, forkSourceRole, type AgentChoice, type EndedTaskAsk, type ForkCut } from '../domain/forks.js';
 import { EndedRunError } from './ended-run.js';
 import { forkFilesFor, sourceConversation } from '../world/fork-files.js';
 import { turnAgent } from '../agent/fork-at.js';
@@ -1634,10 +1634,32 @@ export class KarmaxApi {
         throw new CapabilityError(`You can’t fork ${reference}: its conversation is in project ${name}, which you can’t read. An administrator of this organization can give you access to ${name} (${error.message})`);
       }));
       const at = (resumeFrom as Record<string, unknown>).at;
-      if (at === undefined) continue;
-      if (typeof at !== 'string' || !(await this.sourceCut(resumeFrom as { taskId: string; role?: string; at: string })).cut.last)
+      if (at !== undefined && (typeof at !== 'string' || !(await this.sourceCut(resumeFrom as { taskId: string; role?: string; at: string })).cut.last))
         throw new ValidationError('nothing was said before that message; start a new task instead');
+      // A fork that names no harness or model runs on its source's agent, never
+      // on the project's default (#1339): the API, the CLI and `fork_agent`
+      // store exactly what the task form shows.
+      const spec = value as Partial<AgentSpec>;
+      if (!spec.provider && !spec.model) {
+        const agent = await this.forkSourceAgent(resumeFrom as NonNullable<AgentSpec['resumeFrom']>);
+        if (agent) Object.assign(spec, agent, spec.effort ? { effort: spec.effort } : {});
+      }
     }
+  }
+
+  /** The harness, model and effort a fork of `from` starts on (`forkedAgent`):
+   *  at a message, the agent of that turn (`turnAgent`); else the agent that
+   *  last ran the session; else the source's configured agent. */
+  private async forkSourceAgent(from: { taskId?: string; role?: string; at?: string }): Promise<AgentChoice | undefined> {
+    const source = from.taskId ? await this.deps.store.getTask(from.taskId) : undefined;
+    if (!source) return undefined;
+    const role = from.role ?? MAIN_AGENT;
+    // A Reviewer's session belongs to the task's first attempt (its intent).
+    const sessionTask = role === 'confirm' ? source.intentId ?? source.id : source.id;
+    const last = from.at ? (await this.sourceCut({ taskId: source.id, role, at: from.at })).cut.last : undefined;
+    const ran = await turnAgent(this.deps.store, sessionTask, role, last);
+    const configured = await this.continuedAgentSpec(source, role).catch(() => undefined);
+    return forkedAgent(ran, configured);
   }
 
   /** Where a fork at a message leaves its source's agent (`forkCut`). */
@@ -9745,9 +9767,10 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     const resumeFrom = cut && !cut.last ? await this.beforeFirstMessage(source, role)
       : { taskId: args.taskId, role, ...(cut ? { at: String(args.at) } : {}) };
     const previous = args.reauthorize ? (await endedTaskGrants(this.deps.store, this.deps.authorization, source)) : undefined;
-    // The agent of that turn, which alone can take its session as it is; the
-    // caller may choose another, whose own settings these would not be.
-    const ran = cut?.last && resumeFrom?.taskId ? await turnAgent(this.deps.store, args.taskId, role, cut.last) : undefined;
+    // The agent of that turn (or, for a whole fork, the one that last ran the
+    // session), which alone can take its session as it is; the caller may
+    // choose another, whose own settings these would not be.
+    const ran = resumeFrom?.taskId ? await this.forkSourceAgent(resumeFrom) : undefined;
     const agent = {
       ...(ran && (!args.provider || args.provider === ran.provider) ? ran : {}),
       ...(args.provider ? { provider: args.provider } : {}),

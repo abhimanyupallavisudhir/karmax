@@ -1631,6 +1631,65 @@ function effortTip(spec) {
   return levels.length ? `This model has no ${spec.effort} effort` : NO_EFFORT_TIP;
 }
 
+// The agent a fork of `agent` (the source's harness, model and effort) starts
+// on here: the same, unless this installation no longer offers it — its harness
+// is switched off, or the model is missing from a list read from this
+// organization's own logins (Claude's is additive, so it never proves a model
+// gone) — then the closest one offered, and an effort the model takes. `note`
+// says plainly what changed; empty when nothing did.
+function availableForkAgent(agent) {
+  const want = { provider: agent?.provider || '', model: agent?.model || '', effort: agent?.effort || '' };
+  const harnesses = offeredHarnesses();
+  const listed = (provider, model) => modelOptions(provider).some((option) => modelIdOf(option) === model);
+  const proven = (provider) => provider !== 'claude' && !!S.modelCatalog?.[provider]?.length;
+  let chosen = want;
+  if (!harnesses.includes(want.provider) || (want.model && proven(want.provider) && !listed(want.provider, want.model)))
+    chosen = { ...closestOfferedModel(want, harnesses), effort: want.effort };
+  const levels = catalogEffort(chosen.provider, chosen.model);
+  if (chosen.effort && levels && !levels.includes(chosen.effort)) chosen = { ...chosen, effort: closestEffort(levels, chosen.effort) };
+  const name = (spec) => `${modelLabel(spec.provider, spec.model)}${spec.provider !== want.provider ? ` (${harnessLabel(spec.provider)})` : ''}`;
+  const wanted = `${knownModelName(want.provider, want.model)}${harnesses.includes(want.provider) ? '' : ` (${harnessLabel(want.provider)})`}`;
+  const note = chosen.provider !== want.provider || chosen.model !== want.model
+    ? `${wanted} isn’t available here, so this fork uses ${name(chosen)}${chosen.effort ? ` · ${chosen.effort}` : ''}.`
+    : chosen.effort !== want.effort ? `${wanted} has no ${want.effort} effort here, so this fork uses ${chosen.effort || 'auto'}.` : '';
+  return { spec: { provider: chosen.provider, ...(chosen.model ? { model: chosen.model } : {}), ...(chosen.effort ? { effort: chosen.effort } : {}) }, note };
+}
+// A model's name also once no list here offers it: as another harness's list
+// names the same model, else its id without the vendor path.
+function knownModelName(provider, model) {
+  const label = modelLabel(provider, model);
+  if (!model || label !== model) return label;
+  const name = model.split('/').pop();
+  for (const harness of AGENT_PROVIDERS) for (const option of modelOptions(harness)) {
+    if (typeof option !== 'string' && option.displayName && option.id.split('/').pop() === name)
+      return option.displayName.replace(/\s*\([^()]*\)$/, '');
+  }
+  return name;
+}
+// The offered model most like `want`: the same name under another harness
+// first (Gemini 4 Neon on OpenRouter ↔ on Antigravity), then the most shared
+// words in its name and id, its own harness breaking ties; else the first
+// offered harness's default.
+function closestOfferedModel(want, harnesses) {
+  const words = (text) => new Set(String(text || '').toLowerCase().split(/[/:._\s-]+/).filter(Boolean));
+  const likeness = (a, b) => { const x = words(a), y = words(b); let n = 0; for (const w of x) if (y.has(w)) n++; return x.size && y.size ? 2 * n / (x.size + y.size) : 0; };
+  const nameOf = (model) => String(model || '').split('/').pop();
+  let best = null;
+  for (const provider of harnesses) for (const option of modelOptions(provider)) {
+    const model = modelIdOf(option);
+    if (!model || !want.model) continue;
+    const score = 2 * likeness(nameOf(want.model), nameOf(model)) + likeness(want.model, model) + (provider === want.provider ? 0.1 : 0);
+    if (score > 0.1 && (!best || score > best.score)) best = { provider, model, score };
+  }
+  return best ? { provider: best.provider, model: best.model } : { provider: harnesses.includes(want.provider) ? want.provider : agentProviderChoice(harnesses[0]), model: '' };
+}
+// The level nearest `effort` that a model takes, the lower one on a tie.
+function closestEffort(levels, effort) {
+  if (!levels.length) return '';
+  const at = EFFORT_ORDER.indexOf(effort);
+  return [...levels].sort((a, b) => Math.abs(EFFORT_ORDER.indexOf(a) - at) - Math.abs(EFFORT_ORDER.indexOf(b) - at) || EFFORT_ORDER.indexOf(a) - EFFORT_ORDER.indexOf(b))[0];
+}
+
 // Models someone picks, most frequent and recent first (per browser, like the
 // @-mention order): each pick's weight halves every two weeks.
 const MODEL_FRECENCY_KEY = 'tavya.models';
@@ -2697,8 +2756,9 @@ function agentBlockHtml(prefix, spec, opts) {
   prefix ||= `agent-block-${agentBlockHtml.nextId = (agentBlockHtml.nextId || 0) + 1}`;
   const inh = opts.inherited || {};
   const role = opts.role || 'do';
-  // Prefill with the effective spec. One that names no harness (the Fork
-  // button's: only its source) runs on the inherited agent, so show that.
+  // Prefill with the effective spec. One that names no harness runs on the
+  // inherited agent, so show that. (A fork names its source's: forkTaskAgent,
+  // and the server fills it in for one that does not.)
   const e = spec?.provider ? spec : { ...spec, provider: inh.provider, model: inh.model, effort: inh.effort };
   const providerVisible = !e.provider || AGENT_PROVIDERS.includes(e.provider);
   const provider = agentProviderChoice(e.provider);
@@ -3006,7 +3066,7 @@ function resumeChosenInner(rf, task) {
       : `<label class="af-resume-reauth" hidden title="Start this fork with the grants the source task ended with — its authorization and the vault credentials it held, including those approved while it ran — instead of the defaults. You can still adjust them in Authorization and Vault credentials."><input type="checkbox" class="af-resume-reauthorize"> Re-authorize previous grants? <span class="af-resume-reauth-summary">${esc(grants)}</span></label>`
     : ''}${t && (t.lastView?.status || t.status) !== 'done'
     ? `<label class="af-resume-dependency" hidden title="Wait for this source task to complete successfully before starting."><input type="checkbox" class="af-resume-add-dependency" data-task-id="${esc(rf.taskId)}"> Also add as dependency?</label>`
-    : ''}<label class="af-resume-model" title="Copy this agent’s provider, model and reasoning effort."><input type="checkbox" class="af-resume-reuse-model"> Re-use same AI model</label>`;
+    : ''}`;
 }
 
 // The grants a task ended with, in the task form's own vocabulary: its
@@ -4165,43 +4225,65 @@ function wireAgentBox(box) {
     if (!grants) return;
     box.dispatchEvent(new CustomEvent('af-reauthorize', { bubbles: true, detail: { taskId: task.id, enabled: on, ...grants } }));
   };
-  // Reuse fills the ordinary fields, so task creation and parameter editing
-  // persist the same AgentSpec as a manual selection. Keep the previous values
-  // only until the source is withdrawn or the user customizes these controls.
+  // A fork starts on its source's agent (harness, model, effort), filled into
+  // the ordinary field, so task creation and parameter editing persist the
+  // same AgentSpec as a manual selection; the person may still change it (a
+  // cross-provider fork stays allowed). The previous selection is kept only
+  // until the source is withdrawn or the person edits the field.
   let modelStash = null;
   let modelRequest = 0;
   const modelSelection = () => readModelField(controls);
   const applyModelSelection = (spec) => {
     setModelField(controls, { provider: spec.provider, model: spec.model || '', effort: spec.effort || '' });
   };
+  // What the field would hold without a fork: the agent this box inherits.
+  const inheritedModel = () => {
+    const inh = JSON.parse(box.getAttribute('data-inherit') || 'null') || {};
+    return { provider: agentProviderChoice(inh.provider), model: inh.model || '', effort: inh.effort || '' };
+  };
+  // Says when the source's own model could not be kept (availableForkAgent).
+  const showModelNote = (text) => {
+    let note = box.querySelector(':scope > .af-model-note, :scope > fieldset > .af-model-note');
+    if (!text) { note?.remove(); return; }
+    if (!note) {
+      note = document.createElement('p');
+      note.className = 'task-sub af-model-note';
+      controls?.after(note);
+    }
+    note.textContent = text;
+  };
+  box._modelNote = showModelNote;
   const withdrawModel = () => {
     modelRequest++;
     if (modelStash) applyModelSelection(modelStash);
     modelStash = null;
+    showModelNote('');
   };
-  const reuseModel = async (option) => {
-    if (!option.checked) { withdrawModel(); return; }
+  const applySourceAgent = (agent) => {
+    if (!agent?.provider || !AGENT_PROVIDERS.includes(agent.provider)) return;
+    const { spec, note } = availableForkAgent(agent);
+    const current = modelSelection();
+    const same = modelRefKey(current) === modelRefKey(spec);
+    // Opened on its source already (the Fork button), it was the inherited agent before.
+    modelStash = modelStash || (same ? inheritedModel() : current);
+    showModelNote(note);
+    if (same) return;
+    applyModelSelection(spec);
+    box.dispatchEvent(new Event('change', { bubbles: true }));
+  };
+  // Known with the pick (the picker's and the task page's session metadata),
+  // it is applied at once, before anything paints; otherwise it is read.
+  const reuseSourceAgent = (rf, session) => {
     const request = ++modelRequest;
-    try {
-      const rf = JSON.parse(chosen.dataset.resume);
-      const session = chosen._sourceSession || (await api(`/api/tasks/${encodeURIComponent(rf.taskId)}/sessions?metadata=1`))[rf.role || 'do'];
-      if (request !== modelRequest || !option.checked) return;
-      if (!session?.provider || !AGENT_PROVIDERS.includes(session.provider)) throw new Error('The source agent’s model settings are unavailable.');
-      modelStash = modelStash || modelSelection();
-      applyModelSelection(session);
-      box.dispatchEvent(new Event('change', { bubbles: true }));
-    } catch (error) {
-      if (request !== modelRequest) return;
-      option.checked = false;
-      toast(error.message, true);
-    }
+    if (session?.provider) return applySourceAgent(session);
+    api(`/api/tasks/${encodeURIComponent(rf.taskId)}/sessions?metadata=1`)
+      .then((sessions) => { if (request === modelRequest) applySourceAgent(sessions?.[rf.role || 'do']); }, () => {});
   };
   const releaseModel = (event) => {
     if (!event.target.matches('.af-ref')) return;
     modelRequest++;
     modelStash = null;
-    const option = chosen?.querySelector('.af-resume-reuse-model');
-    if (option) option.checked = false;
+    showModelNote('');
   };
   // A re-wired box (kept around a retained section, its controls re-rendered)
   // replaces its listeners.
@@ -4219,7 +4301,7 @@ function wireAgentBox(box) {
   // agent reads the conversation it forks with its own grants), and starts with
   // the source's grants and waiting for it — both still optional. A source that
   // failed or was cancelled may never succeed, so the fork does not wait on it.
-  const applyForkDefaults = (task) => {
+  const applyForkDefaults = (task, { dependency: wait = true } = {}) => {
     if (!mainAgent) return;
     box.dispatchEvent(new CustomEvent('af-other-project', { bubbles: true, detail: { enabled: true, projectId: task.projectId } }));
     const reauthorize = chosen.querySelector('.af-resume-reauthorize');
@@ -4227,6 +4309,7 @@ function wireAgentBox(box) {
       reauthorize.checked = true;
       announceReauthorize(true);
     }
+    if (!wait) return;
     const dependency = chosen.querySelector('.af-resume-add-dependency');
     if (dependency && !dependency.closest('.af-resume-dependency')?.hidden && !dependency.checked
       && !['failed', 'cancelled'].includes(task.lastView?.status || task.status)) {
@@ -4238,7 +4321,6 @@ function wireAgentBox(box) {
     if (!chosen) return;
     withdrawReauthorize();
     withdrawModel();
-    chosen._sourceSession = undefined;
     chosen.dataset.resume = 'null';
     chosen.innerHTML = '';
     syncAvatar();
@@ -4258,10 +4340,10 @@ function wireAgentBox(box) {
     }
     withdrawReauthorize();
     withdrawModel();
-    chosen._sourceSession = rf ? session : undefined;
     chosen._sourceTask = rf ? task : undefined;
     chosen.dataset.resume = JSON.stringify(rf ?? null);
     chosen.innerHTML = rf ? resumeChosenInner(rf, task) : '';
+    if (rf?.taskId) reuseSourceAgent(rf, session);
     if (rf && task) prefillForkBranch(box, task);
     syncForkState();
     syncAvatar();
@@ -4272,8 +4354,6 @@ function wireAgentBox(box) {
   chosen?.addEventListener('change', (e) => {
     const option = e.target.closest?.('.af-resume-reauthorize');
     if (option) announceReauthorize(option.checked);
-    const modelOption = e.target.closest?.('.af-resume-reuse-model');
-    if (modelOption) reuseModel(modelOption);
   });
   enabled?.addEventListener('change', () => {
     if (!enabled.checked) {
@@ -4354,12 +4434,24 @@ function wireAgentBox(box) {
   });
   // The Fork button picks its source the way the picker does.
   box._pickResume = setResume;
+  // "Fork from here" opens a saved draft whose agent the server chose (that
+  // turn's) and whose files are pinned to that point: its source's record,
+  // read before the form opened, names it at once and brings its grants as
+  // the Fork button does — but no wait for it, which would move the start.
+  box._adoptForkSource = (task) => {
+    const rf = readResume(box);
+    if (!chosen || !rf?.taskId || task?.id !== rf.taskId) return;
+    chosen._sourceTask = task;
+    chosen.innerHTML = resumeChosenInner(rf, task);
+    syncForkState();
+    applyForkDefaults(task, { dependency: false });
+  };
   // A stored source (a reopened draft, the Parameters view) that is not in the
   // task list is fetched, so its chip names it and offers its options.
   const stored = chosen?.dataset.resume;
   const storedId = (() => { try { return JSON.parse(stored || 'null')?.taskId; } catch { return undefined; } })();
   if (storedId && !sourceTask()) loadTaskRecord(storedId).then((task) => withEndedGrants(task)).then((task) => {
-    if (!task || signal.aborted || chosen.dataset.resume !== stored) return;
+    if (!task || signal.aborted || chosen.dataset.resume !== stored || chosen._sourceTask?.id === task.id) return;
     chosen._sourceTask = task;
     chosen.innerHTML = resumeChosenInner(JSON.parse(stored), task);
     syncForkState();
@@ -5168,8 +5260,20 @@ async function forkFromMessage(button) {
   try {
     const draft = await api(`/api/tasks/${encodeURIComponent(forkTask)}/fork-agent`, {
       method: 'POST', body: JSON.stringify({ at, role, draft: true }) });
+    // It runs on the agent of that turn; one no longer offered here is
+    // replaced by the closest, and the form says so.
+    const agent = draft.params?.['agent:do'];
+    const { spec, note } = agent?.provider ? availableForkAgent(agent) : { note: '' };
+    if (note) {
+      const { model: _model, effort: _effort, ...kept } = agent;
+      draft.params = { ...draft.params, 'agent:do': { ...kept, ...spec } };
+    }
+    // Its source (an inherited message's is the task it was said in), read
+    // before the form draws, so its grants are there from the start.
+    const sourceId = agent?.resumeFrom?.taskId;
+    const source = sourceId ? await loadTaskRecord(sourceId).then(withEndedGrants).catch(() => null) : null;
     // Someone who went elsewhere meanwhile finds it among the drafts.
-    if (S.taskOpenEpoch === epoch) await openTaskForm(draft.workflow, draft);
+    if (S.taskOpenEpoch === epoch) await openTaskForm(draft.workflow, draft, undefined, undefined, { ...(note ? { modelNote: note } : {}), ...(source ? { forkSource: source } : {}) });
     else toast('Fork saved as a draft');
   } catch (error) { toast(error.message, true); }
   finally { button.disabled = false; }
@@ -12344,6 +12448,11 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
     });
     syncTitle();
   }
+  // "Fork from here": a fork whose source's model is gone says what it runs
+  // on instead, and its source's grants come in as the Fork button's do.
+  const mainBox = $('#tf-body').querySelector('.agent-field[data-agent="do"], .agent-field[data-agent="unified"]');
+  if (opts?.modelNote) mainBox?._modelNote?.(opts.modelNote);
+  if (opts?.forkSource) mainBox?._adoptForkSource?.(opts.forkSource);
   // The Fork button: the source is picked as in the form (its grants, waiting
   // for it), and that is what the form opened with — not yet worth a draft.
   if (opts?.fork) {
@@ -18399,11 +18508,18 @@ async function openConversationShare(v, role) {
  * button; an Avatar's row). */
 async function forkTaskAgent(taskId, role, view) {
   const resumeFrom = { taskId, role };
-  const task = await withEndedGrants(await loadTaskRecord(taskId));
+  // The form opens on the agent it forks (its harness, model and effort), not
+  // the project's default: read with the source before anything is drawn.
+  const known = view?.taskId === taskId ? S.sessions?.[role] : undefined;
+  const [task, session] = await Promise.all([
+    loadTaskRecord(taskId).then(withEndedGrants),
+    known?.provider ? known : api(`/api/tasks/${encodeURIComponent(taskId)}/sessions?metadata=1`).then((sessions) => sessions?.[role], () => undefined),
+  ]);
+  const agent = session?.provider && AGENT_PROVIDERS.includes(session.provider) ? availableForkAgent(session).spec : {};
   openTaskForm('software-dev', undefined, undefined, {
     ...forkBranchDefaults(task || view || {}),
-    'agent:do': { resumeFrom },
-  }, task ? { fork: { resumeFrom, task, session: view ? S.sessions?.[role] : undefined } } : undefined);
+    'agent:do': { ...agent, resumeFrom },
+  }, task ? { fork: { resumeFrom, task, session } } : undefined);
 }
 
 function wireCheckinSidebar(v) {
@@ -20005,10 +20121,20 @@ function statusReplyState(v) {
   if (!followUp || (followUp.roles?.length && !followUp.roles.includes('do'))) return 'hidden';
   return followUp.enabled ? 'enabled' : 'disabled';
 }
+// On the card, a faint icon at the row's end; in the overlay, a full button in
+// the open item's foot, beside Mark as seen (the overlay's rows have no icon).
 function statusReplyButton(item, reply, where) {
   if (reply === 'hidden' || String(item.id).startsWith('pending-')) return '';
   const open = S.statusReply?.itemId === item.id && S.statusReply.where === where;
-  return `<button type="button" class="status-reply${open ? ' on' : ''}" data-status-reply="${esc(item.id)}" title="${where === 'overlay' ? 'Reply (R)' : 'Reply'}" aria-label="${esc(`Reply: ${item.title}`)}" aria-expanded="${open}"${reply === 'disabled' ? ' disabled' : ''}>${ICON.reply}</button>`;
+  const overlay = where === 'overlay';
+  return `<button type="button" class="${overlay ? 'btn sm status-reply-btn' : 'status-reply'}${open ? ' on' : ''}" data-status-reply="${esc(item.id)}" title="${overlay ? 'Reply (R)' : 'Reply'}" aria-label="${esc(`Reply: ${item.title}`)}" aria-expanded="${open}"${reply === 'disabled' ? ' disabled' : ''}>${overlay ? 'Reply' : ICON.reply}</button>`;
+}
+// Where the keyboard goes when a box closes or sends: the item's Reply, else
+// (the overlay's item folded, opened with R) its row.
+function focusStatusReplyOrigin(where, itemId) {
+  const scope = where === 'overlay' ? document.getElementById('status-overlay') : document.getElementById('task-status');
+  (scope?.querySelector(`[data-status-reply="${CSS.escape(itemId)}"]:not([disabled])`)
+    || (where === 'overlay' ? scope?.querySelector(`.todo-ov-item[data-todo-id="${CSS.escape(itemId)}"]`) : null))?.focus({ preventScroll: true });
 }
 const statusReplyDraftKey = (taskId, itemId) => `${taskId}/status:${itemId}`;
 // The item's reply box when it is open here, else its "Sent" moment.
@@ -20067,8 +20193,7 @@ function closeStatusReply() {
   if (!open) return;
   S.statusReply = null;
   repaintStatusReply();
-  const scope = open.where === 'overlay' ? document.getElementById('status-overlay') : document.getElementById('task-status');
-  scope?.querySelector(`[data-status-reply="${CSS.escape(open.itemId)}"]`)?.focus({ preventScroll: true });
+  focusStatusReplyOrigin(open.where, open.itemId);
 }
 async function sendStatusReply(v, item, box) {
   const field = box?.querySelector('textarea');
@@ -20091,8 +20216,7 @@ async function sendStatusReply(v, item, box) {
     S.statusReplySent = { taskId: v.taskId, itemId: item.id, messageId: result?.message?.id, queued, at };
     const where = box.dataset.where;
     repaintStatusReply();
-    const scope = where === 'overlay' ? document.getElementById('status-overlay') : document.getElementById('task-status');
-    scope?.querySelector(`[data-status-reply="${CSS.escape(item.id)}"]`)?.focus({ preventScroll: true });
+    focusStatusReplyOrigin(where, item.id);
     setTimeout(refreshTask, 250);
     setTimeout(refreshTasks, 400);
     setTimeout(() => { if (S.statusReplySent?.at === at) { S.statusReplySent = null; repaintStatusReply(); } }, STATUS_REPLY_SENT_MS);
@@ -20524,11 +20648,10 @@ function todoOverlayItemHtml(v, item, state) {
   else if (expanded) {
     const form = derived && item.form && !todoClosed(item) && item.mayDecide !== false
       ? withMessageForms(renderMarkdown(`\`\`\`form\n${item.form}\n\`\`\``), { key: `todo:${item.id}`, live: true, askId: item.id }, v) : '';
-    const act = derived && !todoClosed(item) && item.mayDecide !== false && !form
-      ? (item.kind === 'question' || item.kind === 'attention'
-        ? (reply === 'hidden' ? '' : `<button type="button" class="btn sm" data-status-reply="${esc(item.id)}"${reply === 'disabled' ? ' disabled' : ''}>Reply</button>`)
-        // Decided right here, through the request's own routes.
-        : item.actions?.length ? item.actions.map((action, index) => `<button type="button" class="btn sm${action.primary ? ' primary' : ''}" data-todo-action="${index}" data-todo-of="${esc(item.id)}"${action.tip ? ` title="${esc(action.tip)}"` : ''}>${esc(action.label)}</button>`).join('')
+    // A question's answer is its Reply (below), like any item's.
+    const act = derived && !todoClosed(item) && item.mayDecide !== false && !form && item.kind !== 'question' && item.kind !== 'attention'
+      // Decided right here, through the request's own routes.
+      ? (item.actions?.length ? item.actions.map((action, index) => `<button type="button" class="btn sm${action.primary ? ' primary' : ''}" data-todo-action="${index}" data-todo-of="${esc(item.id)}"${action.tip ? ` title="${esc(action.tip)}"` : ''}>${esc(action.label)}</button>`).join('')
         : item.path ? `<a class="btn sm" data-spa href="${esc(item.path)}" data-todo-go>Open</a>` : '') : '';
     const waiting = muted && item.waitingOn ? `<span class="setting-muted">Waiting on ${esc(item.waitingOn)}</span>` : '';
     const own = item.mine && !derived
@@ -20537,13 +20660,16 @@ function todoOverlayItemHtml(v, item, state) {
       ? `<button type="button" class="btn sm" data-status-seen="${esc(item.id)}">Mark as seen</button>`
       : `<button type="button" class="btn sm ghost" data-status-unseen="${esc(item.id)}" title="Show it as new again">Mark as new</button>`) : '';
     const picker = section === 'work' && !derived ? statusPickerHtml(item, state) : '';
+    // Reply and Mark as seen wrap as one: never apart on a narrow screen.
+    const replyAndSeen = [statusReplyButton(item, reply, 'overlay'), seen].filter(Boolean);
+    const replyAndSeenHtml = replyAndSeen.length > 1 ? `<span class="status-foot-pair">${replyAndSeen.join('')}</span>` : replyAndSeen.join('');
     const note = item.note && ['blocked', 'dropped'].includes(item.status) ? `<div class="status-detail-note" data-status="${esc(item.status)}">${esc(item.note)}</div>` : '';
     const meta = [by && `<span class="todo-meta">${esc(by)}</span>`, statusFromHtml(item)].filter(Boolean).join('');
     detail = `<div class="todo-detail">
       ${note}${item.status === 'blocked' ? statusWaitsOnHtml(v, item) : ''}${statusByTaskHtml(item)}
       ${item.body ? todoMarkdownHtml(item.body) : ''}
       ${form ? `<div class="todo-form" data-form-author="${esc(item.formAuthor || '')}">${form}</div>` : ''}
-      <div class="todo-detail-foot">${picker}${act}${seen}${waiting}${avatarDecisionHtml(item.avatarDecision)}${meta}<span class="q-spacer"></span>${own}</div>
+      <div class="todo-detail-foot">${picker}${act}${replyAndSeenHtml}${waiting}${avatarDecisionHtml(item.avatarDecision)}${meta}<span class="q-spacer"></span>${own}</div>
     </div>`;
   }
   const key = JSON.stringify([item.id, item.title, item.body, item.done, item.status, item.note, item.waitsOn, item.task, item.taskLink?.path, item.dismissed?.at, item.replaced?.at, item.withdrawn?.at,
@@ -20556,8 +20682,7 @@ function todoOverlayItemHtml(v, item, state) {
       ${draggable ? '<span class="todo-grip" title="Drag to reorder (Alt+↑/↓)" aria-hidden="true">⋮⋮</span>' : '<span class="todo-grip-gap"></span>'}
       ${todoMarkHtml(item, 'overlay')}
       <button type="button" class="todo-ov-title" data-todo-toggle="${esc(item.id)}" tabindex="-1"${muted && item.waitingOn ? ` title="${esc(`Waiting on ${item.waitingOn}`)}"` : ''}>${esc(item.title)}</button>
-      ${statusTagsHtml(item, 'overlay')}
-      ${statusReplyButton(item, reply, 'overlay')}${dismiss}
+      ${statusTagsHtml(item, 'overlay')}${dismiss}
       <span class="todo-chevron" aria-hidden="true">${expanded ? '▾' : '▸'}</span>
     </div>
     ${detail}${statusReplyHtml(v, item, 'overlay')}
@@ -20971,7 +21096,7 @@ function wireTodoOverlay(host) {
       focusRow(event.key === 'Home' ? all[0] : all.at(-1));
     } else if (row && event.target === row && (event.key === 'r' || event.key === 'R') && !event.metaKey && !event.ctrlKey && !event.altKey) {
       event.preventDefault();
-      row.querySelector(':scope > .todo-ov-row .status-reply:not([disabled])')?.click();
+      openStatusReply(v(), todoOverlayItem(row.dataset.todoId), 'overlay');
     } else if (row && event.target === row && event.key === 'Enter') {
       event.preventDefault();
       toggle(row.dataset.todoId);
