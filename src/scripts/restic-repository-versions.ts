@@ -19,7 +19,8 @@ import { StoreBackend, unlock } from '../world/restic-native/index.js';
 //   npm run --silent restic-versions            (in the app's environment)
 //   node --import tsx src/scripts/restic-repository-versions.ts
 hydrateEnvFile(process.env, (filename) => fs.readFileSync(filename, 'utf8'));
-hydrateSecretFiles(process.env, (filename) => fs.readFileSync(filename, 'utf8'), ['KARMAX_VAULT_KEY']);
+hydrateSecretFiles(process.env, (filename) => fs.readFileSync(filename, 'utf8'),
+  ['KARMAX_VAULT_KEY', 'KARMAX_S3_ACCESS_KEY_ID', 'KARMAX_S3_SECRET_ACCESS_KEY', 'KARMAX_S3_SESSION_TOKEN']);
 try { hydrateSecretFiles(process.env, (filename) => fs.readFileSync(filename, 'utf8'), ['KARMAX_DATABASE_URL']); } catch { /* SQLite */ }
 const p = paths();
 const db = openSqlDatabase(process.env.KARMAX_DATABASE_URL ?? path.join(p.state, 'karmax.db'), { readOnly: !process.env.KARMAX_DATABASE_URL });
