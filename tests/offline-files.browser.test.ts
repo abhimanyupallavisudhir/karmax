@@ -235,6 +235,17 @@ async function step(page: Page, name: string, run: () => Promise<void>) {
     throw new Error(`${name}: ${error?.message ?? error}\nURL: ${page.url()}\nPage: ${body.slice(0, 2000)}`);
   }
 }
+/** The cache entries the device's database holds, `path:size` each: what is cached once the write is done
+ * (the plugin's download starts before; leaving the page before the entry is written loses it). */
+const cachedEntries = (page: Page) => page.evaluate(() => new Promise<string[]>((resolve) => {
+  const open = indexedDB.open('tavya-offline');
+  open.onsuccess = () => {
+    const db = open.result;
+    if (!db.objectStoreNames.contains('cache')) { db.close(); return resolve([]); }
+    const all = db.transaction('cache').objectStore('cache').getAll();
+    all.onsuccess = () => { resolve(all.result.map((entry: any) => `${entry.path}:${entry.files[0].size}`).sort()); db.close(); };
+  };
+}));
 const recentNames = (page: Page) => page.locator('.offline-recent .files-row .files-name').allInnerTexts();
 
 it('caches files opened in Files: Recently opened, read offline, checked by version, cleared, evicted oldest first; an older database is migrated', async () => {
@@ -279,7 +290,7 @@ it('caches files opened in Files: Recently opened, read offline, checked by vers
     for (const [where, text] of [['site/docs/guide.md', 'Guide'], ['site/src/app.ts', 'export const answer = 42;']] as Array<[string, string]>) {
       await page.goto(`${origin}/personal/site-builder/files/${where}`);
       await page.locator('#files-body', { hasText: text }).waitFor();
-      await page.waitForFunction((name: string) => window.__offline.downloads.some((url: string) => url.includes(encodeURIComponent(name))), where);
+      await expect.poll(() => cachedEntries(page)).toContain(`${where}:${where.endsWith('guide.md') ? 9 : 26}`);
     }
     // A folder is not a file: nothing downloads for it.
     await page.goto(`${origin}/personal/site-builder/files/site`);
@@ -287,9 +298,13 @@ it('caches files opened in Files: Recently opened, read offline, checked by vers
     await (await menuFor(page, 'docs')).locator('[role="menuitemcheckbox"]', { hasText: 'Keep on this device' }).waitFor();
     await shoot(page, 'phone-keep-menu');
     await page.keyboard.press('Escape');
-    await page.locator('#files-view').click();
     const option = page.locator('.files-view-menu [role="option"]', { hasText: 'Kept on this device' });
-    await expect.poll(() => option.locator('.files-view-note').innerText()).toBe('1 kept · 2 recent');
+    // The note is counted as the picker opens: reopened until the device's copies have loaded.
+    await expect.poll(async () => {
+      if (await page.locator('.files-view-menu').count()) await page.keyboard.press('Escape');
+      await page.locator('#files-view').click();
+      return option.locator('.files-view-note').innerText();
+    }).toBe('1 kept · 2 recent');
     await option.click();
     await page.waitForURL(/\/files\?device$/);
     const recent = page.locator('.offline-recent');
@@ -322,6 +337,7 @@ it('caches files opened in Files: Recently opened, read offline, checked by vers
     await page.locator('#files-body', { hasText: 'Guide 2' }).waitFor();
     // The page opened it, so its newer bytes replace the cached copy (window.__offline is this page's).
     await page.waitForFunction(() => window.__offline.downloads.some((url: string) => url.includes('guide.md')));
+    await expect.poll(() => cachedEntries(page)).toContain('site/docs/guide.md:11');
     await expect.poll(() => stored(page)).toBe(3);
   });
 
@@ -350,6 +366,7 @@ it('caches files opened in Files: Recently opened, read offline, checked by vers
     for (const [where, text] of [['site/docs/guide.md', 'Guide 2'], ['site/src/app.ts', 'export const answer = 42;']] as Array<[string, string]>) {
       await page.goto(`${origin}/personal/site-builder/files/${where}`);
       await page.locator('#files-body', { hasText: text }).waitFor();
+      await expect.poll(() => cachedEntries(page)).toContain(`${where}:${where.endsWith('guide.md') ? 11 : 26}`);
       await expect.poll(() => stored(page)).toBe(where.endsWith('guide.md') ? 2 : 3);
     }
     // Kept 40 + guide 11 + app 26 = 77 bytes; 70 leaves room for app.ts, the newest.
