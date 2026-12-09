@@ -61,7 +61,7 @@ async function setup() {
     const row = page.locator('#files-body .files-row', { hasText: 'notes.md' }).first();
     await row.hover();
     await row.locator('.files-more').click();
-    await page.locator('.files-menu [role="menuitemcheckbox"]', { hasText: 'Available offline' }).click();
+    await page.locator('.files-menu [role="menuitemcheckbox"]', { hasText: 'Keep on this device' }).click();
     await row.locator('.offline-mark[data-state="current"]').waitFor();
   };
   const edit = async (text: string) => {
@@ -91,7 +91,7 @@ it('saves an edit on the device while tavya is out of reach, keeps it through a 
     await f.page.locator('#offline-edit-bar .offline-edit-chip').waitFor();
     await f.page.goto(`${f.server.url}/personal/site-builder/files/site`);
     await f.page.locator('#files-body .files-row', { hasText: 'notes.md' }).locator('.offline-edit-chip', { hasText: 'Edited offline' }).waitFor();
-    await f.page.goto(`${f.server.url}/personal/site-builder/files?offline`);
+    await f.page.goto(`${f.server.url}/personal/site-builder/files?device`);
     await f.page.locator('.offline-view .files-row', { hasText: 'notes.md' }).locator('.offline-edit-chip').waitFor();
     await f.page.locator('.offline-view .files-link', { hasText: 'notes.md' }).click();
     await f.page.locator('.files-content', { hasText: 'FIVE (from the phone)' }).waitFor();
@@ -118,7 +118,7 @@ it('edits in the Offline view, and keeps both files when the change conflicts', 
   const f = await setup();
   await f.step('in the Offline view, the device’s copy is edited and kept', async () => {
     await f.pin();
-    await f.page.goto(`${f.server.url}/personal/site-builder/files?offline`);
+    await f.page.goto(`${f.server.url}/personal/site-builder/files?device`);
     await f.page.locator('.offline-view .files-link', { hasText: 'notes.md' }).click();
     await f.page.locator('.files-content', { hasText: 'three' }).waitFor();
     await f.offline();
