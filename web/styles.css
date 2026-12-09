@@ -1369,6 +1369,7 @@ a.git-repo-name:hover { color:var(--accent); }
 .todo-md > :last-child { margin-bottom: 0; }
 .todo-md img { max-width: 100%; height: auto; }
 .todo-detail-foot { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.status-foot-pair { display: inline-flex; flex: none; gap: 6px; }
 .todo-meta { color: var(--ink-3); font-size: var(--fs-12); }
 .todo-form .ask-form { margin: 0; }
 .todo-editor { display: grid; gap: 8px; }
@@ -1435,16 +1436,15 @@ a.git-repo-name:hover { color:var(--accent); }
 .todo-item:hover .status-seen-btn, .todo-ov-item:hover .status-seen-btn, .status-seen-btn:focus-visible { opacity: 1; }
 .status-seen-btn:hover { color: var(--merged); background: var(--merged-weak); }
 @media (hover: none) { .status-seen-btn { opacity: .7; } }
-/* Reply to an item (wiki features/task-status § Reply): a faint icon on the row
-   you point at or focus, and on an open item (how a phone reaches it: a tap opens it). */
+/* Reply to an item (wiki features/task-status § Reply): on the card, a faint icon on
+   the row you point at or focus; in the overlay, a full button in the open item's foot. */
 .status-reply { flex: none; display: inline-grid; place-items: center; width: 18px; height: 18px; padding: 0; border: 0; border-radius: var(--r-sm); background: none; color: var(--ink-3); opacity: 0; cursor: pointer; }
 .status-reply svg { width: 13px; height: 13px; }
-.todo-ov-row .status-reply { margin-top: 2px; }
-.todo-item:is(:hover, :focus-within) .status-reply:not(.on), .todo-ov-item:is(:hover, :focus, :focus-within, .open) > .todo-ov-row .status-reply:not(.on), .status-reply:not(.on):focus-visible { opacity: .8; }
+.todo-item:is(:hover, :focus-within) .status-reply:not(.on), .status-reply:not(.on):focus-visible { opacity: .8; }
 .status-reply:not(:disabled):hover { opacity: 1; color: var(--accent); background: var(--accent-weak); }
 .status-reply:disabled { cursor: default; }
-.todo-item:is(:hover, :focus-within) .status-reply:disabled, .todo-ov-item:is(:hover, :focus, :focus-within, .open) > .todo-ov-row .status-reply:disabled { opacity: .3; }
-.todo-scrim.sheet .status-reply { width: 32px; height: 32px; margin: -6px -6px -6px 0; }
+.todo-item:is(:hover, :focus-within) .status-reply:disabled { opacity: .3; }
+.status-reply-btn.on { border-color: var(--accent); color: var(--accent); }
 /* A reply's quote, at the head of the message it heads. */
 .status-quote { display: flex; flex-direction: column; gap: 1px; box-sizing: border-box; max-width: 100%; margin: 2px 0 6px; padding: 2px 0 2px 9px; border: 0; border-left: 3px solid var(--line-strong); border-radius: 0; background: none; color: var(--ink-2); font: var(--fs-12)/1.4 var(--font-ui); text-align: left; }
 button.status-quote { cursor: pointer; }
