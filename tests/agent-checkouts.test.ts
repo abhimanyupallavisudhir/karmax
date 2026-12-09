@@ -294,6 +294,54 @@ describe('landing an agent\'s branch', () => {
     expect((await f.activities.landAgentCheckout({ ...f.args, agent: 'agent-1', label: 'Agent 1' })).state).toBe('conflict');
     expect(fingerprint(f.root)).toBe(before);
   });
+
+  it('hands a conflict with the checkout\'s uncommitted edits back as a merge in its worktree, and lands the resolution', async () => {
+    const f = await fixture();
+    const wt = (await f.activities.prepareAgentCheckout({ ...f.args, agent: 'agent-1', from: 'head' })).repos[0]!.root;
+    fs.writeFileSync(path.join(wt, 'a.txt'), lines('a').replace('a7\n', 'agent\'s a7\n'));
+    await f.activities.settleAgentCheckout({ ...f.args, agent: 'agent-1', message: 'Agent 1: a7' });
+    f.write('a.txt', lines('a').replace('a7\n', 'main\'s a7\n'));
+    f.write('notes.md', 'main\'s untracked notes\n');
+    const before = fingerprint(f.root);
+    expect(await f.activities.landAgentCheckout({ ...f.args, agent: 'agent-1', label: 'Agent 1' }))
+      .toEqual({ state: 'conflict', files: ['a.txt'], conflicts: ['a.txt'] });
+    expect(fingerprint(f.root)).toBe(before);
+    // The merge is in progress in its worktree, against the checkout as it is (uncommitted edits too).
+    const merging = fs.readFileSync(path.join(wt, 'a.txt'), 'utf8');
+    expect(merging).toContain('main\'s a7');
+    expect(merging).toMatch(/^<<<<<<< /m);
+    expect(fs.readFileSync(path.join(wt, 'notes.md'), 'utf8')).toBe('main\'s untracked notes\n');
+    // A retried landing does not start a second merge.
+    expect((await f.activities.landAgentCheckout({ ...f.args, agent: 'agent-1', label: 'Agent 1' })).state).toBe('conflict');
+    // Its next turn keeps the merge and resolves it.
+    await f.activities.prepareAgentCheckout({ ...f.args, agent: 'agent-1', from: 'head' });
+    expect(fs.readFileSync(path.join(wt, 'a.txt'), 'utf8')).toMatch(/^<<<<<<< /m);
+    fs.writeFileSync(path.join(wt, 'a.txt'), lines('a').replace('a7\n', 'both a7\n'));
+    expect(await f.activities.settleAgentCheckout({ ...f.args, agent: 'agent-1', message: 'Agent 1: resolved' }))
+      .toEqual({ state: 'clean', files: ['a.txt'] });
+    const tip = f.git(['rev-parse', 'HEAD'], wt);
+    // The checkout's edits are still exactly those it was merged with: they become its commit, and the branch fast-forwards.
+    expect(await f.activities.landAgentCheckout({ ...f.args, agent: 'agent-1', label: 'Agent 1' })).toMatchObject({ state: 'landed' });
+    expect(f.git(['rev-parse', 'HEAD'])).toBe(tip);
+    expect(f.read('a.txt')).toContain('both a7');
+    expect(f.read('notes.md')).toBe('main\'s untracked notes\n');
+    expect(f.git(['status', '--porcelain'])).toBe('');
+  });
+
+  it('hands a conflict with the checkout\'s commits back as a merge in its worktree', async () => {
+    const f = await fixture();
+    const wt = (await f.activities.prepareAgentCheckout({ ...f.args, agent: 'agent-1', from: 'head' })).repos[0]!.root;
+    fs.writeFileSync(path.join(wt, 'a.txt'), lines('a').replace('a7\n', 'agent\'s a7\n'));
+    await f.activities.settleAgentCheckout({ ...f.args, agent: 'agent-1', message: 'Agent 1: a7' });
+    f.write('a.txt', lines('a').replace('a7\n', 'main\'s a7\n'));
+    await gitOrThrow(f.root, ['commit', '-qam', 'main a7']);
+    expect((await f.activities.landAgentCheckout({ ...f.args, agent: 'agent-1', label: 'Agent 1' })).state).toBe('conflict');
+    expect(fs.readFileSync(path.join(wt, 'a.txt'), 'utf8')).toMatch(/^<<<<<<< /m);
+    fs.writeFileSync(path.join(wt, 'a.txt'), lines('a').replace('a7\n', 'both a7\n'));
+    expect((await f.activities.settleAgentCheckout({ ...f.args, agent: 'agent-1', message: 'Agent 1: resolved' })).state).toBe('clean');
+    expect((await f.activities.landAgentCheckout({ ...f.args, agent: 'agent-1', label: 'Agent 1' })).state).toBe('landed');
+    expect(f.read('a.txt')).toContain('both a7');
+  });
 });
 
 describe('ignored files and data in an agent\'s worktree', () => {

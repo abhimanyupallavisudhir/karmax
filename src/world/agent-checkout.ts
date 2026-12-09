@@ -25,6 +25,11 @@ const LAYERS = fs.readFileSync(fileURLToPath(new URL('./agent-layers.sh', import
 export const AGENTS_DIR = `${PLATFORM_DIR}/agents`;
 /** Where the snapshot commit an agent's branch started from is kept, per branch. */
 const START_REF = 'refs/tavya/agent-start/';
+/** The checkout's uncommitted edits an agent's conflict was handed back
+ * against (a commit on the checkout's HEAD, `<branch>` per agent): once the
+ * agent merged it and the checkout still is exactly that, it becomes the
+ * checkout's commit and the agent's branch fast-forwards. */
+const EDITS_REF = 'refs/tavya/agent-edits/';
 /** Agents whose branches the world's checkpoint carries (`<branch>-agent-N`). */
 const AGENT_KEY = /^agent-[0-9]+$/;
 /** Never run the repository's hooks or fsmonitor for tavya's own Git work. */
@@ -340,9 +345,31 @@ async function unlanded(world: World, place: RepoPlace) {
   if (!tip || await isAncestor(world, repo.root, tip, head)) return { head, tip, files: [] as string[] };
   const start = await revision(world, repo.root, `${START_REF}${branch}`);
   const fromStart = start && start !== tip && await isAncestor(world, repo.root, start, tip) && !(await isAncestor(world, repo.root, start, head));
-  const from = start === tip ? tip : fromStart ? start : (await must(world, repo.root, ['merge-base', head, tip])).trim();
+  // Merged the checkout's uncommitted edits (a hand-back): what it changes is what it adds to them.
+  const edits = await mergedEdits(world, place, head, tip);
+  const from = start === tip ? tip : fromStart ? start : edits ?? (await must(world, repo.root, ['merge-base', head, tip])).trim();
   const files = nul(await must(world, repo.root, ['diff', '-z', '--name-only', '--no-renames', from, tip]));
   return { head, tip, start: fromStart ? start : undefined, files };
+}
+
+/** The checkout's edits the agent's branch merged after a hand-back, while
+ * they still sit on the checkout's HEAD. */
+async function mergedEdits(world: World, place: RepoPlace, head: string, tip: string): Promise<string | undefined> {
+  const edits = await revision(world, place.repo.root, `${EDITS_REF}${place.branch}`);
+  if (!edits || await revision(world, place.repo.root, `${edits}^`) !== head) return undefined;
+  return await isAncestor(world, place.repo.root, edits, tip) ? edits : undefined;
+}
+
+/** A conflict found at landing goes back as the agent's own merge of what it
+ * conflicts with (the checkout's HEAD, or a commit of its uncommitted edits),
+ * left in progress in its worktree as settling does; never twice. */
+async function handBackMerge(world: World, place: RepoPlace, target: string): Promise<string[]> {
+  const { worktree } = place;
+  const present = (await worktreeList(world, place.repo.root)).some((entry) => entry.path === worktree && !entry.prunable);
+  if (!present) return [];
+  if (!await revision(world, worktree, 'MERGE_HEAD'))
+    await run(world, worktree, ['-c', 'commit.gpgSign=false', 'merge', '--no-edit', '--no-ff', target], await identityEnv(world, worktree));
+  return nul(await must(world, worktree, ['diff', '-z', '--name-only', '--diff-filter=U']));
 }
 
 /** `git merge-tree --write-tree`: the merged tree, or the conflicted paths. */
@@ -355,6 +382,18 @@ async function mergeTree(world: World, root: string, ours: string, theirs: strin
 
 function labelled(all: RepoPlace[], name: string, files: string[]): string[] {
   return all.length > 1 ? files.map((file) => `${name}/${file}`) : files;
+}
+
+/** Which of these files of the worktree still hold conflict markers. */
+async function stillMarked(world: World, worktree: string, files: string[]): Promise<string[]> {
+  const found: string[] = [];
+  for (let offset = 0; offset < files.length; offset += 128) {
+    const batch = files.slice(offset, offset + 128);
+    const result = await world.exec('bash', ['-c', 'for f in "$@"; do [ -e "$f" ] || continue; grep -qE "^<{7}( |$)" -- "$f" && printf "%s\\0" "$f"; done; exit 0',
+      'tavya-marked', ...batch], { cwd: worktree });
+    found.push(...nul(result.stdout));
+  }
+  return found;
 }
 
 /** Files that still hold conflict markers in the index but did not in either side. */
@@ -390,8 +429,10 @@ export async function settleAgentWorktrees(world: World, agent: string, message:
     if (present) {
       const merging = await revision(world, worktree, 'MERGE_HEAD');
       if (merging) {
+        // Unmerged files it edited free of conflict markers are resolved, `git add` or not.
         const unmerged = nul(await must(world, worktree, ['diff', '-z', '--name-only', '--diff-filter=U']));
-        if (unmerged.length) { conflicts.push(...labelled(all, repo.name, unmerged)); continue; }
+        const open = await stillMarked(world, worktree, unmerged);
+        if (open.length) { conflicts.push(...labelled(all, repo.name, open)); continue; }
       }
       await must(world, worktree, ['add', '-A']);
       if (merging) {
@@ -418,7 +459,7 @@ export async function settleAgentWorktrees(world: World, agent: string, message:
   return { state: clean ? 'clean' : 'nothing', files };
 }
 
-type LandPlan = { place: RepoPlace; tip: string; files: string[]; how: 'snapshot' | 'keep' | 'merge' };
+type LandPlan = { place: RepoPlace; tip: string; files: string[]; how: 'snapshot' | 'edits' | 'keep' | 'merge'; edits?: string };
 
 const LANDED_NOTE = 'landed.json';
 
@@ -428,6 +469,7 @@ export async function landAgentWorktrees(world: World, agent: string, label: str
   assertAgentKey(agent);
   const all = places(world.handle, agent);
   const plans: LandPlan[] = [];
+  const conflicted: Array<{ repo: string; files: string[]; conflicts: string[] }> = [];
   const tips: Record<string, string> = {};
   for (const place of all) {
     const { repo } = place;
@@ -450,17 +492,35 @@ export async function landAgentWorktrees(world: World, agent: string, label: str
     const dirty = parseStatus(await must(world, repo.root, ['status', '--porcelain=v1', '-z', '--untracked-files=all']));
     const onHead = await mergeTree(world, repo.root, state.head, tip);
     if (!dirty.length) {
-      if (onHead.conflicts) return { state: 'conflict', files: labelled(all, repo.name, state.files), conflicts: labelled(all, repo.name, onHead.conflicts) };
+      if (onHead.conflicts) {
+        const unmerged = await handBackMerge(world, place, state.head);
+        conflicted.push({ repo: repo.name, files: state.files, conflicts: unmerged.length ? unmerged : onHead.conflicts });
+        continue;
+      }
       plans.push({ place, tip, files: state.files, how: 'merge' });
       continue;
     }
+    // The agent merged these very edits after a hand-back: they become the checkout's commit.
+    const edits = await mergedEdits(world, place, state.head, tip);
+    if (edits && await snapshot(world, repo.root, 'tree') === (await must(world, repo.root, ['rev-parse', `${edits}^{tree}`])).trim()) {
+      plans.push({ place, tip, files: state.files, how: 'edits', edits });
+      continue;
+    }
     // Judged with the checkout's uncommitted edits as they are.
-    const withEdits = await mergeTree(world, repo.root, await snapshot(world, repo.root, 'commit', 'Checkout as it is'), tip);
-    if (withEdits.conflicts) return { state: 'conflict', files: labelled(all, repo.name, state.files), conflicts: labelled(all, repo.name, withEdits.conflicts) };
+    const asIs = await snapshot(world, repo.root, 'commit', `Agent's uncommitted edits, kept before ${label}'s work landed`);
+    const withEdits = await mergeTree(world, repo.root, asIs, tip);
+    if (withEdits.conflicts) {
+      await must(world, repo.root, ['update-ref', `${EDITS_REF}${place.branch}`, asIs]);
+      const unmerged = await handBackMerge(world, place, asIs);
+      conflicted.push({ repo: repo.name, files: state.files, conflicts: unmerged.length ? unmerged : withEdits.conflicts });
+      continue;
+    }
     const changing = onHead.tree ? nul(await must(world, repo.root, ['diff', '-z', '--name-only', '--no-renames', state.head, onHead.tree])) : [];
     const overlap = !!onHead.conflicts || dirty.some((file) => changing.some((changed) => changed === file || changed.startsWith(`${file}/`) || file.startsWith(`${changed}/`)));
     plans.push({ place, tip, files: state.files, how: overlap ? 'keep' : 'merge' });
   }
+  if (conflicted.length) return { state: 'conflict', files: conflicted.flatMap((one) => labelled(all, one.repo, one.files)),
+    conflicts: conflicted.flatMap((one) => labelled(all, one.repo, one.conflicts)) };
   const notePath = path.posix.join(path.posix.relative(world.handle.root.replace(/\\/g, '/'), stateDirectory(world.handle, agent)), LANDED_NOTE);
   if (!plans.length) {
     // A retry of a landing that went through answers as it did.
@@ -470,11 +530,15 @@ export async function landAgentWorktrees(world: World, agent: string, label: str
   }
   let keptEdits = false;
   const files: string[] = [];
-  for (const { place, tip, files: changed, how } of plans) {
+  for (const plan of plans) {
+    const { place, tip, files: changed, how } = plan;
     const { repo, branch } = place;
     const identity = await identityEnv(world, repo.root);
     if (how === 'snapshot') {
       await must(world, repo.root, ['reset', '-q', (await revision(world, repo.root, `${START_REF}${branch}`))!]);
+    } else if (how === 'edits') {
+      await must(world, repo.root, ['reset', '-q', plan.edits!]);
+      keptEdits = true;
     } else if (how === 'keep') {
       await must(world, repo.root, ['add', '-A']);
       await must(world, repo.root, ['-c', 'commit.gpgSign=false', 'commit', '-q', '--no-verify', '-m',
@@ -487,6 +551,7 @@ export async function landAgentWorktrees(world: World, agent: string, label: str
       throw new Error(`${label}'s work could not be merged into ${repo.root}: ${(merged.stderr || merged.stdout).trim().slice(0, 500)}`);
     }
     await run(world, repo.root, ['update-ref', '-d', `${START_REF}${branch}`]);
+    await run(world, repo.root, ['update-ref', '-d', `${EDITS_REF}${branch}`]);
     files.push(...labelled(all, repo.name, changed));
   }
   const result: AgentLanded = { state: 'landed', files, ...(keptEdits ? { keptEdits } : {}) };
