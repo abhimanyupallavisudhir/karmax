@@ -453,8 +453,17 @@ vault key itself does not change.
    become ready the plain files are put back. Run it again at any time:
    sealed secrets are left alone.
 
-`doctor` says which secrets are sealed. `rotate-vault-key` seals the new key
-under the same KMS key. Restoring a backup on another host needs that host's
+`doctor` says which secrets are sealed and checks that KMS still opens them
+from this machine. `rotate-vault-key` seals the new key under the same KMS key.
+
+**If the server's address changes** (a move to a new server, a provider
+renumbering, outbound traffic switching to IPv6), KMS refuses it, and the app
+could not start again. A running app is not affected: it opened its secrets
+when it started. `update`, `rotate-vault-key` and `doctor` ask KMS first and
+stop, changing nothing, with that reason. Then either add the new address to
+the access key's IAM policy (`aws:SourceIp`; a list may hold the old and the
+new address during a move), or put the plain secrets back into `.secrets/` from
+their off-host copies. Before a planned move, add the new address first. Restoring a backup on another host needs that host's
 address admitted by the IAM policy, or the plain off-host `vault_key`
 (`restore --vault-key`). If KMS cannot be reached when the app starts, the app
 does not start (it retries for about half a minute); a running app is not

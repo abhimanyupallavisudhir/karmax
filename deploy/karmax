@@ -512,7 +512,11 @@ cmd_doctor() {
   for pair in $SEALED_SECRETS; do
     if is_sealed "$SECRETS_DIR/${pair%%:*}"; then sealed_now="$sealed_now ${pair%%:*}"; else plain_now="$plain_now ${pair%%:*}"; fi
   done
-  [ -z "$sealed_now" ] || note "Sealed by AWS KMS:$sealed_now"
+  if [ -n "$sealed_now" ]; then
+    if unopened=$(sealed_secrets_open); then note "Sealed by AWS KMS:$sealed_now (KMS opens them from this machine)"
+    else die "Sealed by AWS KMS:$sealed_now, but KMS will not open$unopened from this machine: the app could not start again. If this server's address changed, add it to the KMS access key's IAM policy (aws:SourceIp)."
+    fi
+  fi
   [ -z "$plain_now" ] || note "In the clear on this disk:$plain_now (./deploy/karmax seal-secrets seals them)"
   preview_tls_ready || die 'previews cannot get certificates'
   if [ -e "$SECRETS_DIR/vault_key.next" ] || [ -e "$SECRETS_DIR/vault_key.previous" ]; then
@@ -1036,6 +1040,7 @@ cmd_update() {
     esac
   done
   requested=${requested:-origin/master}
+  require_sealed_secrets_open
   git -C "$ROOT_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1 \
     || die 'the deployment source is not a Git checkout'
   if [ -n "$(git -C "$ROOT_DIR" status --porcelain --untracked-files=no)" ]; then
@@ -1284,6 +1289,7 @@ cmd_rotate_vault_key() {
   [ -f "$ENV_FILE" ] || die 'this instance is not configured'
   current="$SECRETS_DIR/vault_key" next="$SECRETS_DIR/vault_key.next" previous="$SECRETS_DIR/vault_key.previous"
   [ -s "$current" ] || die 'missing secret: vault_key'
+  require_sealed_secrets_open
   wrap_under_next() {
     dc "$@" -v "$next:/run/secrets/vault_key_next:ro" app npm run --silent vault-key -- add /run/secrets/vault_key_next
   }
@@ -1335,6 +1341,31 @@ cmd_rotate_vault_key() {
 SEALED_SECRETS='vault_key:KARMAX_VAULT_KEY auth_secret:KARMAX_AUTH_SECRET world_ref_key:KARMAX_WORLD_REF_KEY'
 is_sealed() { grep -q '"karmax-sealed"' "$1" 2>/dev/null; }
 sealed_key_id() { sed -n 's/.*"keyId":"\([^"]*\)".*/\1/p' "$1"; }
+
+# sealed_secrets_open: whether KMS opens every sealed secret from this machine
+# now, asked before anything restarts the app. The KMS access key's policy
+# admits only this host's address, so a changed address (a new server, a
+# provider renumbering) would otherwise surface as an app that cannot start.
+# Prints the names it could not open; succeeds when none is sealed.
+sealed_secrets_open() {
+  unopened=''
+  for pair in $SEALED_SECRETS; do
+    file="$SECRETS_DIR/${pair%%:*}"
+    is_sealed "$file" || continue
+    dc run --rm --no-deps -T -v "$file:/run/seal/sealed:ro" app \
+      npm run --silent seal-secret -- check "${pair#*:}" /run/seal/sealed >/dev/null 2>&1 \
+      || unopened="$unopened ${pair%%:*}"
+  done
+  [ -z "$unopened" ] && return 0
+  echo "$unopened"
+  return 1
+}
+
+# Refuse to restart the app on sealed secrets KMS will not open (see above).
+require_sealed_secrets_open() {
+  unopened=$(sealed_secrets_open) && return 0
+  die "AWS KMS will not open$unopened from this machine, so the app could not start again; nothing was changed. If this server's address changed, add it to the KMS access key's IAM policy (aws:SourceIp), or put the plain secrets back into .secrets/ from their off-host copies. See deploy/README § Sealing the deployment secrets with AWS KMS."
+}
 
 # seal_file NAME FILE KEY_ARN: replace FILE's secret by its sealed copy, once
 # the app's image has proven the copy opens to the same secret on this host.

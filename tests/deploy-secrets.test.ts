@@ -513,7 +513,32 @@ exit 0`,
     expect(again.stdout).toMatch(/Nothing to seal/);
     expect(box.log().split('\n').filter((line) => line.includes('seal-secret -- seal'))).toHaveLength(3);
     const doctor = box.run(['doctor']);
-    expect(doctor.stdout).toMatch(/Sealed by AWS KMS: vault_key auth_secret world_ref_key/);
+    expect(doctor.stdout).toMatch(/Sealed by AWS KMS: vault_key auth_secret world_ref_key \(KMS opens them from this machine\)/);
+  });
+
+  // The KMS access key opens only from this host's address: if it changed,
+  // nothing may restart the app on secrets it can no longer open.
+  it('refuses to update or rotate, and doctor fails, when KMS no longer opens a sealed secret here', () => {
+    const box = instance();
+    withKmsKey(box);
+    expect(box.run(['seal-secrets', KEY]).status).toBe(0);
+    const before = box.log();
+    for (const command of [['update'], ['rotate-vault-key'], ['doctor']]) {
+      box.failOn('seal-secret -- check KARMAX_AUTH_SECRET');
+      const result = box.run(command);
+      expect(result.status, command[0]).not.toBe(0);
+      expect(result.stderr, command[0]).toMatch(/KMS will not open auth_secret from this machine/);
+      expect(result.stderr, command[0]).toMatch(/address changed.*aws:SourceIp/);
+    }
+    const after = box.log().slice(before.length);
+    expect(after).not.toMatch(/ stop app| up -d|vault-key -- add| build /);
+    expect(box.read('vault_key')).toContain('"karmax-sealed"');
+  });
+
+  it('asks KMS nothing before an update when no secret is sealed', () => {
+    const box = instance();
+    box.run(['update']);
+    expect(box.log()).not.toMatch(/seal-secret/);
   });
 
   it('keeps a secret whose sealed copy does not open, and the plain ones if the app does not start on them', () => {
