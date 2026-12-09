@@ -5542,6 +5542,8 @@ input.toggle:disabled { opacity:.45; cursor:not-allowed; }
 .ins-unrecorded .ins-login-share b { width: auto; color: var(--ink-3); }
 /* A wait's ways out sit on its line, upright like any button. */
 .msg.system.wait-notice .setup-fix { font-style: normal; margin-left: 6px; vertical-align: baseline; }
+/* What Check again found when nothing changed: a word, beside the button. */
+.msg.system.wait-notice .recheck-note { margin-left: 6px; color: var(--ink-3); font-size: var(--fs-12); white-space: nowrap; }
 
 /* ── Files (wiki features/project-files) ────────────────────────────────────
    One bar (view, address, tools, where it comes from), then a folder's rows or a file. */

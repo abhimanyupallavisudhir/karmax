@@ -6094,6 +6094,7 @@ function installShellListeners() {
   installInfoDotTips();
   installComputerPriceFix();
   installRunNow();
+  installAccountRecheck();
   installRepaintGuard();
   window.addEventListener('popstate', () => { if (backClosedOverlay()) return; closeTaskFormPage(); applyRoute(); });
 }
@@ -19149,11 +19150,75 @@ function conversationWaitNotice(v) {
     return `<div class="msg system wait-notice" role="status">${esc(waitingText(w))} <button type="button" class="btn sm ghost" data-run-now="${esc(v.taskId)}" title="${esc(RUN_NOW_TIP)}">Run now</button></div>`;
   // The label says what it waits for and until when; another login runs it now.
   if (reason === 'quota' || reason === 'slot')
-    return `<div class="msg system wait-notice" role="status">${esc(waitingText(w))}${fixesHtml([addLoginFix(w.provider)])}</div>`;
+    return `<div class="msg system wait-notice" role="status">${esc(waitingText(w))}${fixesHtml([addLoginFix(w.provider)])}${recheckHtml(v)}</div>`;
   if (reason === 'planning') return `<div class="msg system wait-notice" role="status">${esc(waitingText(w))}</div>`;
   const detail = presenceDetail(v);
   const raw = typeof w?.detail === 'string' ? w.detail.trim() : '';
-  return detail ? `<div class="msg system wait-notice" role="status"${raw && raw !== detail ? ` title="${esc(raw)}"` : ''}>${esc(waitingText(v.waitingFor))} · ${esc(detail)}${setupFixHtml(w?.detail, v.projectId, v.taskId)}</div>` : '';
+  return detail ? `<div class="msg system wait-notice" role="status"${raw && raw !== detail ? ` title="${esc(raw)}"` : ''}>${esc(waitingText(v.waitingFor))} · ${esc(detail)}${setupFixHtml(w?.detail, v.projectId, v.taskId)}${recheckHtml(v)}</div>` : '';
+}
+
+// ── Check again, beside a model-login wait's own fix ─────────────────────────
+// The footer's Check again (the `retry` action the server offers on an account
+// wait: it re-reads the logins and the coordinator grants the turn if one is
+// usable) also sits on the wait's line, where a person looks after adding an
+// account. Both buttons run checkAccountsAgain; its state lives here, not in
+// the button, so the page's re-renders keep "Checking…" and the outcome.
+const ACCOUNT_RECHECK_POLL_MS = 700;
+const ACCOUNT_RECHECK_TRIES = 5;
+const accountRechecks = new Map(); // taskId → { checking } | { missing: waitKey, at }
+const accountWaitKey = (w) => w?.kind === 'account' ? `${accountWaitReason(w)}\u0000${w.provider || ''}\u0000${w.detail || ''}` : '';
+function offersAccountRecheck(v) {
+  return v?.status === 'waiting' && v.waitingFor?.kind === 'account'
+    && !!v.actions?.some((action) => action.name === 'retry' && action.enabled !== false);
+}
+function recheckHtml(v) {
+  if (!offersAccountRecheck(v)) return '';
+  const state = accountRechecks.get(v.taskId);
+  const checking = !!state?.checking;
+  // Checked, and the wait is the same one: say so, until it changes.
+  const missing = !checking && state?.missing === accountWaitKey(v.waitingFor)
+    ? ` <span class="recheck-note" title="Checked at ${esc(waitDeadline(state.at))}">${accountWaitReason(v.waitingFor) === 'login' ? 'Still missing' : 'No change'}</span>` : '';
+  return ` <button type="button" class="btn sm ghost setup-fix" data-account-recheck="${esc(v.taskId)}"${checking ? ' disabled aria-busy="true"' : ''}>${checking ? 'Checking…' : 'Check again'}</button>${missing}`;
+}
+async function checkAccountsAgain(v, btn) {
+  const taskId = v.taskId;
+  if (accountRechecks.get(taskId)?.checking) return;
+  accountRechecks.set(taskId, { checking: true });
+  const feedback = beginActionFeedback(btn);
+  const repaint = () => { if (S.selected === taskId) scheduleTaskPageRender(); };
+  repaint();
+  let ok = false;
+  try {
+    await api(`/api/tasks/${taskId}/signal`, { method: 'POST', body: JSON.stringify({ signal: 'retry' }) });
+    ok = true;
+    // A usable login is granted at once; the published view takes a moment.
+    // Look a few times, then say what it found: never an endless spinner.
+    let view = S.view?.taskId === taskId ? S.view : null;
+    for (let tries = 0; tries < ACCOUNT_RECHECK_TRIES; tries++) {
+      await new Promise((resolve) => setTimeout(resolve, ACCOUNT_RECHECK_POLL_MS));
+      view = await api(`/api/tasks/${encodeURIComponent(taskId)}?messages=1`).catch(() => view);
+      if (!offersAccountRecheck(view)) break;
+    }
+    if (offersAccountRecheck(view)) accountRechecks.set(taskId, { missing: accountWaitKey(view.waitingFor), at: Date.now() });
+    else accountRechecks.delete(taskId);
+    setTimeout(refreshTasks, 0);
+  } catch (e) {
+    accountRechecks.delete(taskId);
+    toast(e.message, true);
+  } finally {
+    if (accountRechecks.get(taskId)?.checking) accountRechecks.delete(taskId);
+    finishActionFeedback(feedback, ok);
+    if (S.selected === taskId) { await refreshTask(); repaint(); }
+  }
+}
+function installAccountRecheck() {
+  document.addEventListener('click', (ev) => {
+    const b = ev.target.closest('[data-account-recheck]');
+    if (!b || b.disabled) return;
+    ev.preventDefault();
+    const v = S.view?.taskId === b.dataset.accountRecheck ? S.view : { taskId: b.dataset.accountRecheck };
+    checkAccountsAgain(v, b);
+  });
 }
 
 // A targeted human hold carries the actual question a person must answer. Keep
@@ -21645,14 +21710,15 @@ function taskActions(v) {
   let slot = 0; // digits 1–9 press the Nth ENABLED button (see the command registry)
   for (const a of simple) {
     const cls = a.name === 'confirm' || a.name === 'openPr' ? 'primary' : a.danger ? 'danger' : '';
-    const label = taskActionLabel(v, a);
+    const checking = a.name === 'retry' && offersAccountRecheck(v) && !!accountRechecks.get(v.taskId)?.checking;
+    const label = checking ? 'Checking…' : taskActionLabel(v, a);
     const kbd = a.enabled && slot < 9 ? `<span class="kbd">${++slot}</span>` : '';
     // `data-label` carries the bare label because the keyboard digit renders
     // INSIDE the button: reading `textContent` yields "Confirm1", which fails
     // actionToast's standard-verb match and produced "Confirm1 — done" instead
     // of "Confirmed" on the most-used control in the app.
     const tip = taskActionTip(v, a);
-    html += `<button class="btn ${cls}" data-act="${esc(a.name)}" data-label="${esc(label)}"${tip ? ` title="${esc(tip)}"` : ''} ${a.enabled ? '' : 'disabled'}>${esc(label)}${kbd}</button>`;
+    html += `<button class="btn ${cls}" data-act="${esc(a.name)}" data-label="${esc(label)}"${tip ? ` title="${esc(tip)}"` : ''} ${a.enabled && !checking ? '' : 'disabled'}${checking ? ' aria-busy="true"' : ''}>${esc(label)}${kbd}</button>`;
   }
   // Target-branch editing lives in the Parameters tab (paramsSection), which
   // renders it editable/frozen per the workflow's window — no separate input here.
@@ -21771,6 +21837,8 @@ function wireActions(v) {
 // checks, dialogs, signal and feedback.
 async function runTaskAction(v, act, btn) {
   if (btn.disabled || !confirmTaskAction(act, v)) return;
+  // Check again on a login wait: the same check as the one beside the wait.
+  if (act === 'retry' && offersAccountRecheck(v)) return checkAccountsAgain(v, btn);
   const feedback = beginActionFeedback(btn);
   let succeeded = false;
   const cancelling = act === 'cancel';
