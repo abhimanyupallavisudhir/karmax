@@ -76,37 +76,10 @@ export class NativeRepository {
   private constructor(readonly backend: RepositoryBackend, private readonly key: CipherKey, readonly config: RepositoryConfig,
     private index: BlobIndex, readonly keyName: string) {}
 
-  /** Open a repository with its password. Keys are tried in this order: the
-   * hint (the repository's fast key), other fast keys, then the rest (each of
-   * those costs restic's scrypt, ~0.5 s). Refused, without saying more, when
-   * none opens. */
+  /** Open a repository with its password ({@link unlock}) and read its index. */
   static async open(backend: RepositoryBackend, password: string, options: { keyHint?: string } = {}): Promise<NativeRepository> {
-    const names = await backend.list('keys');
-    const hinted = options.keyHint && names.includes(options.keyHint) ? [options.keyHint] : [];
-    const keys: Array<{ name: string; file: ResticKeyFile }> = [];
-    let master: CipherKey | undefined;
-    let used = '';
-    const tryKey = async (name: string, file: ResticKeyFile) => {
-      const opened = await openKeyFile(file, password).catch(() => undefined);
-      if (opened) { master = masterKeyOf(opened); used = name; }
-    };
-    for (const name of hinted) {
-      const file = await readKey(backend, name);
-      if (file) await tryKey(name, file);
-    }
-    if (!master) {
-      for (const name of names) {
-        if (hinted.includes(name)) continue;
-        const file = await readKey(backend, name);
-        if (file) keys.push({ name, file });
-      }
-      keys.sort((a, b) => Number(isFastKey(b.file)) - Number(isFastKey(a.file)));
-      for (const { name, file } of keys) { await tryKey(name, file); if (master) break; }
-    }
-    if (!master) throw new RepositoryKeyError();
-    const config = openUnpacked<RepositoryConfig>(master, await backend.read('config', 'config'), 'the configuration');
-    if (config.version !== 1 && config.version !== 2) throw new RepositoryIntegrityError(`unsupported repository version ${config.version}`);
-    const repository = new NativeRepository(backend, master, config, new BlobIndex(), used);
+    const { key, config, keyName } = await unlock(backend, password, options);
+    const repository = new NativeRepository(backend, key, config, new BlobIndex(), keyName);
     await repository.refreshIndex();
     return repository;
   }
@@ -288,6 +261,35 @@ export class NativeRepository {
       return plain;
     });
   }
+}
+
+/** A repository's master key and config, from its password. Keys are tried
+ * in this order: the hint (the repository's fast key), other fast keys, then
+ * the rest (each of those costs restic's scrypt, ~0.5 s). Refused, without
+ * saying more, when none opens. */
+export async function unlock(backend: RepositoryBackend, password: string, options: { keyHint?: string } = {})
+  : Promise<{ key: CipherKey; config: RepositoryConfig; keyName: string }> {
+  const names = await backend.list('keys');
+  const hinted = options.keyHint && names.includes(options.keyHint) ? options.keyHint : undefined;
+  const open = async (name: string, file: ResticKeyFile | undefined) => {
+    const opened = file && await openKeyFile(file, password).catch(() => undefined);
+    return opened ? { key: masterKeyOf(opened), keyName: name } : undefined;
+  };
+  let found = hinted ? await open(hinted, await readKey(backend, hinted)) : undefined;
+  if (!found) {
+    const keys: Array<{ name: string; file: ResticKeyFile }> = [];
+    for (const name of names) {
+      if (name === hinted) continue;
+      const file = await readKey(backend, name);
+      if (file) keys.push({ name, file });
+    }
+    keys.sort((a, b) => Number(isFastKey(b.file)) - Number(isFastKey(a.file)));
+    for (const { name, file } of keys) if ((found = await open(name, file))) break;
+  }
+  if (!found) throw new RepositoryKeyError();
+  const config = openUnpacked<RepositoryConfig>(found.key, await backend.read('config', 'config'), 'the configuration');
+  if (config.version !== 1 && config.version !== 2) throw new RepositoryIntegrityError(`unsupported repository version ${config.version}`);
+  return { ...found, config };
 }
 
 /** No key opens with the password given. Says nothing else. */

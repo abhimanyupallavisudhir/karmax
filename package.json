@@ -31,6 +31,7 @@
     "audit-check": "tsx scripts/audit.ts",
     "vault-key": "tsx src/scripts/vault-key.ts",
     "model-logins": "tsx src/scripts/model-logins.ts",
+    "restic-versions": "tsx src/scripts/restic-repository-versions.ts",
     "migrate-objects": "tsx src/scripts/object-store-migrate.ts",
     "reconcile-storage": "tsx src/scripts/reconcile-storage.ts",
     "storage-retention": "tsx src/scripts/storage-retention.ts",

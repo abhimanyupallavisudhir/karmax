@@ -9,7 +9,7 @@ export { blobSize, openBlob, openUnpacked, parsePackHeader, readPack, Repository
   type BlobType, type PackedBlob } from './format.js';
 export { BlobIndex, type IndexEntry, type IndexFile } from './blob-index.js';
 export { DirectoryBackend, RepositoryFileMissing, StoreBackend, type FileKind, type RepositoryBackend } from './backend.js';
-export { NativeRepository, RepositoryKeyError, treeCache, type ReaderStats, type RepositoryConfig, type Snapshot, type TreeNode } from './repository.js';
+export { NativeRepository, RepositoryKeyError, unlock, treeCache, type ReaderStats, type RepositoryConfig, type Snapshot, type TreeNode } from './repository.js';
 export { RepositoryPool } from './pool.js';
 export { diffTrees, factsOf, type DiffRoot, type NodeFacts, type TreeChange } from './tree-diff.js';
 export { contentIdentity, contentIdentityOf } from './identity.js';
