@@ -88,9 +88,11 @@ async function draw(page: Page, html: string, where = '#files-body', extra = '')
 const row = (icon: string, name: string, modified: string, size: string, opts: { mine?: boolean; mark?: boolean; pin?: boolean; sel?: boolean } = {}) =>
   `<div class="mk-row${opts.sel ? ' sel' : ''}"><span class="n"><span class="i${opts.mine ? ' mine' : ''}">${icon}</span><span>${name}</span>${opts.mark ? `<span class="mk-badge" title="Bookmarked">${MARK}</span>` : ''}${opts.pin ? `<span class="mk-pin" title="Kept on this device">${PIN}</span>` : ''}</span><span class="m">${modified}</span><span class="m">${size}</span><span class="m">⋯</span></div>`;
 const head = (sort: string) => `<div class="mk-head"><span>${sort === 'name' ? '<b>Name ↑</b>' : 'Name'}</span><span>${sort === 'modified' ? '<b>Modified ↓</b>' : 'Modified'}</span><span>${sort === 'size' ? '<b>Size</b>' : 'Size'}</span><span></span></div>`;
+const tile = (bg: string, label: string, meta: string, mark = false) =>
+  `<button type="button" class="review-tile gallery-tile"><span class="review-tile-media" style="background:${bg}">${bg.startsWith('url') || bg.startsWith('linear') ? '' : ''}</span><span class="review-tile-label">${mark ? `<span class="mk-badge" style="margin:0 4px 0 0">${MARK}</span>` : ''}${label}</span><span class="gallery-tile-meta">${meta}</span></button>`;
 const typeTile = (type: string, label: string, meta: string, mark = false) =>
   `<button type="button" class="review-tile gallery-tile"><span class="review-tile-media"><span class="review-tile-file">${type}</span></span><span class="review-tile-label">${mark ? `<span class="mk-badge" style="margin:0 4px 0 0">${MARK}</span>` : ''}${label}</span><span class="gallery-tile-meta">${meta}</span></button>`;
-const msgTile = (text: string) =>
+const msgTile = (text: string, meta: string) =>
   `<button type="button" class="review-tile gallery-tile gallery-message"><span class="review-tile-media" style="place-items:start;padding:10px;text-align:left;font-size:12px;line-height:1.4;color:var(--ink-2)">${text}</span><span class="review-tile-label"><span class="mk-badge" style="margin:0 4px 0 0">${MARK}</span>Message · Claude</span><span class="gallery-tile-meta">site-builder #12</span></button>`;
 
 const barTools = (opts: { grid?: boolean; photo?: boolean; meter?: boolean } = {}) => `<span class="mk-tools">
@@ -138,7 +140,7 @@ it('draws the proposed Files screens', async () => {
     grid?.insertAdjacentHTML('afterbegin', tiles);
     const h = document.querySelector('#files-artifacts-title');
     h?.insertAdjacentHTML('afterend', '<div class="mk-chips"><span class="mk-chip on">All</span><span class="mk-chip">Bookmarked</span><span class="mk-chip">From tasks</span></div>');
-  }, { tiles: typeTile('XLSX', 'Q4 forecast.xlsx', 'My files', true) + msgTile('Use the 2026 rates; the 2025 ones in the sheet are wrong. I fixed rows 4–19 and left a note…') });
+  }, { tiles: typeTile('XLSX', 'Q4 forecast.xlsx', 'My files', true) + msgTile('Use the 2026 rates; the 2025 ones in the sheet are wrong. I fixed rows 4–19 and left a note…', '') });
   await shoot('01-files-root');
 
   // 2. A folder of My files: columns, sort by modified, the ⋯ menu.

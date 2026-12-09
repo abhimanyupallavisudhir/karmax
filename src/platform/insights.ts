@@ -1,4 +1,3 @@
-import { listableBy } from '../domain/my-files.js';
 import type { Store } from '../store/db.js';
 import type { AccountPool } from '../domain/computer-limits.js';
 import {
@@ -80,8 +79,6 @@ export async function organizationInsights(store: Store, organizationId: string,
   computeCredit?: boolean;
   /** Operators (installation settings:read): the managed accounts' budgets. */
   managedBudgets?: Array<{ provider: string; pool?: AccountPool }>;
-  /** Who is looking: someone else's My files is left out (wiki features/my-files). */
-  viewer?: string;
 } = {}): Promise<OrganizationInsights> {
   const days = (INSIGHT_PERIODS as readonly number[]).includes(Number(options.days)) ? Number(options.days) : 30;
   const offset = Math.max(-14 * 60, Math.min(14 * 60, Math.round(Number(options.utcOffsetMinutes) || 0))) * 60_000;
@@ -96,8 +93,7 @@ export async function organizationInsights(store: Store, organizationId: string,
   const inWindow = (ts: number) => ts >= from && ts <= now;
   const inPrevious = (ts: number) => ts >= previousFrom && ts < from;
 
-  const projects = (await store.listProjects()).filter((project) => (project.organizationId ?? 'org_personal') === organizationId
-    && listableBy(project, options.viewer));
+  const projects = (await store.listProjects()).filter((project) => (project.organizationId ?? 'org_personal') === organizationId);
   const projectName = new Map(projects.map((project) => [project.id, project.name]));
   const summaries = (await Promise.all(projects.map((project) => store.listTaskSummaries(project.id)))).flat();
   const taskById = new Map(summaries.map((task) => [task.id, task]));

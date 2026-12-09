@@ -840,11 +840,12 @@ export class ProjectFiles {
     const withView = (node: FileNode): FileNode => layout.view ? { ...node, view: layout.view } : node;
     const folder = (stat: () => Promise<FileNode>): Located => ({ stat: async () => withView(await stat()),
       open: () => { throw new FileAccessError('This is a folder.'); } });
-    const { mount, checkout } = placeOf(segments, layout.mounts, layout.checkouts);
+    // Whoever may not view data still sees the repositories at the top level, without the files kept there.
+    const { mount, checkout } = placeOf(segments, options.data ? layout.mounts : layout.mounts.filter((candidate) => candidate.segments.length), layout.checkouts);
     if (mount) {
       if (!options.data) throw new FileAccessError('Viewing data needs access to project settings (project:settings:read).');
       const inside = segments.slice(mount.segments.length);
-      // Data at the root (My files, wiki features/my-files) still shows each repository below it as its folder.
+      // Data at the root (wiki features/project-files) still shows each repository below it as its folder.
       const repositories = layout.checkouts.filter((candidate) => candidate.segments.length === segments.length + 1 && startsWith(candidate.segments, segments))
         .map((repository): FileEntry => ({ name: repository.segments.at(-1)!, kind: 'directory', mount: repository.role === 'project-wiki' ? 'wiki' : 'repository' }));
       return {
@@ -1320,15 +1321,33 @@ function startsWith(segments: string[], prefix: string[]): boolean {
  * checkout whose folder holds it (a mount replaces what its own folder has,
  * so it wins a tie). Data at the project root (segments []) then holds
  * everything except what lies in a repository or deeper data, instead of
- * swallowing them (wiki features/my-files).
+ * swallowing them (wiki features/project-files).
  */
 export function placeOf<M extends { segments: string[] }, C extends { segments: string[] }>(segments: string[], mounts: readonly M[],
   checkouts: readonly C[]): { mount?: M; checkout?: C } {
   const deepest = <T extends { segments: string[] }>(places: readonly T[]) => places.filter((candidate) => startsWith(segments, candidate.segments))
     .sort((a, b) => b.segments.length - a.segments.length)[0];
   const mount = deepest(mounts), checkout = deepest(checkouts);
-  if (checkout && (!mount || checkout.segments.length > mount.segments.length)) return { checkout };
+  // A repository checked out at the root (a one-repository world) is never shadowed by data there.
+  if (checkout && (!mount || checkout.segments.length > mount.segments.length || checkout.segments.length === 0)) return { checkout };
   return mount ? { mount } : {};
+}
+
+/**
+ * Whether the project's top level may get data of its own (wiki
+ * features/project-files): not when it has some already, and never when the
+ * project has exactly one repository, whose checkout is a world's working
+ * folder (data there would land inside that repository).
+ */
+export function topLevelOpen(places: Extract<WritePlaces, { kind: 'branch' }>): boolean {
+  return !places.mounts.some((mount) => mount.segments.length === 0)
+    && places.checkouts.filter((checkout) => checkout.role === 'development').length !== 1;
+}
+
+/** Whether `segments` lies in no place at all: at the top level, outside every repository and data. */
+export function outsidePlaces(segments: string[], places: Extract<WritePlaces, { kind: 'branch' }>): boolean {
+  const { mount, checkout } = placeOf(segments, places.mounts, places.checkouts);
+  return !mount && !checkout && !holdsOtherPlace(segments, [...places.mounts, ...places.checkouts]);
 }
 
 /** Whether another place (a repository, or other data) lies strictly inside `segments`. */

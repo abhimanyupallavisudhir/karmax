@@ -16,7 +16,6 @@ export interface TaskHeader extends TaskNumber { id: string; title: string; proj
   /** Set when the row is a pull request of its task (SPEC §11.1): the header is its task's. */
   pullRequest?: { taskId: string; checkout: string } }
 import { CEO_PROJECT_NAME, LEGACY_CEO_PROJECT_NAME, RESERVED_PROJECT_SLUGS } from '../domain/coordinator.js';
-import { isMyFilesSlug, MY_FILES_NAME, MY_FILES_RESOURCE, personalProjectName } from '../domain/my-files.js';
 import { forkSourceId, isDerivedTaskTitle } from '../domain/task-title.js';
 import { ANY_PROVIDER, applyComputer, normalizeComputer, LOCAL_WORLD_KINDS, runsOnHost, defaultLoginSandboxes, type ComputerSpec,
   QUOTED_MAX_PRICE_SINCE, pricesSeen, quotedMaxPrices, withoutMaxPrice } from '../domain/computer.js';
@@ -1865,10 +1864,6 @@ export class Store {
     // An organization's co-ordinator project (ensureOrganizationCoordinatorProject): one each.
     if (!projectCols.some((c) => c.name === 'coordinator')) (await this.db.exec('ALTER TABLE projects ADD COLUMN coordinator INTEGER NOT NULL DEFAULT 0'));
     (await this.db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_projects_coordinator ON projects(organizationId) WHERE coordinator = 1'));
-    // A person's My files (ensurePersonalProject, wiki features/my-files): one per person per organization.
-    // Additive and reversible: DROP INDEX idx_projects_personal_owner; ALTER TABLE projects DROP COLUMN personalOwner.
-    if (!projectCols.some((c) => c.name === 'personalOwner')) (await this.db.exec('ALTER TABLE projects ADD COLUMN personalOwner TEXT'));
-    (await this.db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_projects_personal_owner ON projects(organizationId, personalOwner) WHERE personalOwner IS NOT NULL'));
     if (!cols.some((c) => c.name === 'credentialSelections')) (await this.db.exec('ALTER TABLE tasks ADD COLUMN credentialSelections TEXT'));
     if (!cols.some((c) => c.name === 'conversation')) (await this.db.exec('ALTER TABLE tasks ADD COLUMN conversation TEXT'));
     if (!cols.some((c) => c.name === 'conversationRef')) (await this.db.exec('ALTER TABLE tasks ADD COLUMN conversationRef TEXT'));
@@ -2052,7 +2047,7 @@ export class Store {
    * project members belong to the project's organization, and needs no
    * membership to reach it. */
   async createProject(name: string, requested: ProjectConfig = {}, organizationId = 'org_personal',
-    options: { coordinator?: boolean; creator?: string; personalOwner?: string } = {}): Promise<Project> {
+    options: { coordinator?: boolean; creator?: string } = {}): Promise<Project> {
     return this.db.transaction(async () => {
     // Slugs are unique per organization; transfers hold both organizations.
     (await this.lockOrganization(organizationId));
@@ -2060,7 +2055,7 @@ export class Store {
     if (!(await this.getOrganization(organizationId))) throw new Error(`no organization ${organizationId}`);
     const path = parseProjectPath(name);
     assertRoutableName('project', path.name);
-    if (!options.coordinator && !options.personalOwner) assertUnreservedProjectName(path.name);
+    if (!options.coordinator) assertUnreservedProjectName(path.name);
     (await this.assertUniqueProjectName(organizationId, path.name));
     const { rest, owned } = splitSettingsOwnedConfig(requested as Record<string, unknown>);
     for (const [key, value] of Object.entries(owned)) settingsOwnedConfigValue(key as SettingsOwnedProjectConfig, value);
@@ -2070,11 +2065,10 @@ export class Store {
       .prepare('SELECT COALESCE(MAX(ord), -1) AS m FROM projects WHERE organizationId = ?')
       .get(organizationId)) as any).m + 1;
     const p: Project = { id: newId('proj'), organizationId, name: path.name, createdAt: Date.now(), config, order: ord,
-      ...(path.folder ? { folder: path.folder } : {}), ...(options.coordinator ? { coordinator: true as const } : {}),
-      ...(options.personalOwner ? { personalOwner: options.personalOwner } : {}) };
+      ...(path.folder ? { folder: path.folder } : {}), ...(options.coordinator ? { coordinator: true as const } : {}) };
     (await this.db
-      .prepare('INSERT INTO projects (id, organizationId, name, createdAt, config, ord, folder, coordinator, personalOwner) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
-      .run(p.id, organizationId, p.name, p.createdAt, JSON.stringify(p.config), ord, p.folder ?? null, options.coordinator ? 1 : 0, options.personalOwner ?? null));
+      .prepare('INSERT INTO projects (id, organizationId, name, createdAt, config, ord, folder, coordinator) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(p.id, organizationId, p.name, p.createdAt, JSON.stringify(p.config), ord, p.folder ?? null, options.coordinator ? 1 : 0));
     (await this.writeSettingsOwnedConfig(p.id, owned, config));
     // every project gets a default task list
     (await this.createList(p.id, 'Tasks'));
@@ -2148,38 +2142,6 @@ export class Store {
     });
   }
 
-  /** `userId`'s My files in `organizationId`, if it has been made (wiki features/my-files). */
-  async personalProject(organizationId: string, userId: string): Promise<Project | undefined> {
-    const [row] = await this.readRows<any>('SELECT * FROM projects WHERE organizationId=? AND personalOwner=?', [organizationId, userId]);
-    return row ? rowToProject(row) : undefined;
-  }
-
-  /**
-   * `userId`'s My files in `organizationId` (wiki features/my-files): the one
-   * it has, else a new one — owned by them, members them alone, holding one
-   * empty on-demand data resource at its root. Only for a member of the
-   * organization. One per person even when several first opens race: they
-   * queue on the organization's lock, and the unique index
-   * (organizationId, personalOwner) refuses a second. Coming back to an
-   * organization finds the same one, and makes them its owner again.
-   */
-  async ensurePersonalProject(organizationId: string, userId: string): Promise<{ project: Project; created: boolean }> {
-    return this.db.transaction(async () => {
-      (await this.lockOrganization(organizationId));
-      if (!(await this.organizationMembership(organizationId, userId))) throw new Error(`${userId} is not a member of ${organizationId}`);
-      let project = await this.personalProject(organizationId, userId);
-      const created = !project;
-      project ??= await this.createProject(personalProjectName(userId), {}, organizationId, { personalOwner: userId, creator: userId });
-      if (!created && !(await this.listProjectMemberships(project.id)).some((member) => member.principal.kind === 'user' && member.principal.userId === userId))
-        (await this.setProjectMembership(project.id, { kind: 'user', userId }, 'owner'));
-      const resources = await this.listResourceAttachments(project.id, true);
-      if (!resources.some((resource) => resource.target.kind === 'path' && resource.target.path.split('/').every((segment) => !segment || segment === '.')))
-        (await this.createResourceAttachment({ organizationId, projectId: project.id, name: MY_FILES_RESOURCE, driver: 'volume@1',
-          target: { kind: 'path', path: '.' }, access: 'write', isolation: 'fork', source: {}, credentialHandles: [], publish: 'review', onDemand: true }));
-      return { project, created };
-    });
-  }
-
   /** One organization's projects, without reading any other tenant's rows. */
   async listOrganizationProjects(organizationId: string): Promise<Project[]> {
     return (await this.readRows<any>(`SELECT * FROM projects WHERE COALESCE(organizationId, 'org_personal')=?
@@ -2194,9 +2156,7 @@ export class Store {
     const path = parseProjectPath(name);
     assertRoutableName('project', path.name);
     if (existing.coordinator && path.name !== existing.name) throw new Error(COORDINATOR_KEEPS_NAME);
-    if (existing.personalOwner && path.name !== existing.name) throw new Error(PERSONAL_KEEPS_NAME);
-    // A name it already has stays its own (one taken before it was reserved still moves between folders).
-    if (!existing.coordinator && !existing.personalOwner && path.name !== existing.name) assertUnreservedProjectName(path.name);
+    if (!existing.coordinator) assertUnreservedProjectName(path.name);
     (await this.assertUniqueProjectName(existing.organizationId ?? 'org_personal', path.name, id));
     (await this.db.prepare('UPDATE projects SET name = ?, folder = ? WHERE id = ?').run(path.name, path.folder ?? null, id));
     const { folder: _, ...rest } = existing;
@@ -2594,7 +2554,6 @@ export class Store {
     const project = (await this.lockedProject(id));
     if (!project) throw new Error('project not found');
     if (project.coordinator) throw new Error(COORDINATOR_UNDELETABLE);
-    if (project.personalOwner) throw new Error(PERSONAL_UNDELETABLE);
     const tasks = (await selectRows(this.db, 'tasks', 'projectId=?', [id]));
     const taskIds = tasks.map((row) => String(row.id));
     const intentIds = tasks.map((row) => String(row.intentId)).filter(Boolean);
@@ -3912,21 +3871,17 @@ export class Store {
     return this.db.transaction(async () => {
     (await this.lockOrganization(organizationId));
 
-    const projects = (await this.listProjects()).filter((project) => project.organizationId === organizationId);
+    const projectIds = (await this.listProjects()).filter((project) => project.organizationId === organizationId).map((project) => project.id);
     const teamIds = (await this.listTeams(organizationId)).map((team) => team.id);
     (await this.db.exec('BEGIN IMMEDIATE'));
     try {
-      for (const { id: projectId, personalOwner } of projects) {
-        if (!(await this.db.prepare('SELECT 1 FROM project_memberships WHERE projectId=? AND principalKey=?').get(projectId, `user:${userId}`))) continue;
-        // Their My files stays, with no owner there: only administrators reach it (wiki features/my-files).
-        if (personalOwner === userId) {
-          (await this.db.prepare('DELETE FROM project_memberships WHERE projectId=? AND principalKey=?').run(projectId, `user:${userId}`));
-          this.notifyAccessChanged(`project:${projectId}`);
-        } else (await this.removeProjectMembership(projectId, { kind: 'user', userId }));
+      for (const projectId of projectIds) {
+        if ((await this.db.prepare('SELECT 1 FROM project_memberships WHERE projectId=? AND principalKey=?').get(projectId, `user:${userId}`)))
+          (await this.removeProjectMembership(projectId, { kind: 'user', userId }));
       }
       (await this.removeOrganizationMembership(organizationId, userId));
       for (const teamId of teamIds) (await this.removeTeamMembership(teamId, userId));
-      for (const { id: projectId } of projects)
+      for (const projectId of projectIds)
         (await this.db.prepare('DELETE FROM principal_grants WHERE principalId=? AND scopeKey=?').run(`user:${userId}`, `project:${projectId}`));
       (await this.db.prepare('DELETE FROM principal_grants WHERE principalId=? AND scopeKey=?').run(`user:${userId}`, `organization:${organizationId}`));
       (await this.db.prepare('UPDATE scoped_tokens SET revokedAt=? WHERE principal=? AND revokedAt IS NULL')
@@ -7794,7 +7749,7 @@ export class Store {
   async capabilityInputsAsync(principalId: string, projectId?: string, organizationId?: string): Promise<Array<{ kind: string; a: string | null; b: string | null; c: string | null }>> {
     const userId = principalId.startsWith('user:') ? principalId.slice(5) : '';
     const project = projectId ?? '';
-    return this.readRows(`SELECT 'organization' AS kind, CAST(id AS TEXT) AS a, CAST(COALESCE(organizationId, 'org_personal') AS TEXT) AS b, CAST(personalOwner AS TEXT) AS c FROM projects WHERE id = ?
+    return this.readRows(`SELECT 'organization' AS kind, CAST(id AS TEXT) AS a, CAST(COALESCE(organizationId, 'org_personal') AS TEXT) AS b, CAST(NULL AS TEXT) AS c FROM projects WHERE id = ?
       UNION ALL SELECT 'grant', CAST(principalId AS TEXT), CAST(scopeKey AS TEXT), CAST(json AS TEXT) FROM principal_grants WHERE principalId = ?
       UNION ALL SELECT 'profile', CAST(scopeKey AS TEXT), CAST(id AS TEXT), CAST(json AS TEXT) FROM authorization_profiles
         WHERE scopeKey IN ('global', ?, ?, 'organization:' || COALESCE((SELECT organizationId FROM projects WHERE id = ?), 'org_personal'))
@@ -10512,13 +10467,6 @@ export class Store {
   async projectOrganizationAsync(projectId: string): Promise<string | undefined> {
     const [row] = await this.readRows<{ organizationId: string | null }>('SELECT organizationId FROM projects WHERE id=?', [projectId]);
     return row ? row.organizationId ?? 'org_personal' : undefined;
-  }
-
-  /** A project's organization and, for someone's My files, its owner: in the one read every token check makes. */
-  async projectTenancyAsync(projectId: string): Promise<{ organizationId: string; personalOwner?: string } | undefined> {
-    const [row] = await this.readRows<{ organizationId: string | null; personalOwner: string | null }>(
-      'SELECT organizationId, personalOwner FROM projects WHERE id=?', [projectId]);
-    return row ? { organizationId: row.organizationId ?? 'org_personal', ...(row.personalOwner ? { personalOwner: row.personalOwner } : {}) } : undefined;
   }
 
   async checkDatabaseAsync(): Promise<void> { await this.readRows('SELECT 1'); }
@@ -13704,8 +13652,7 @@ function legacyTaskDefaults(config: Record<string, unknown>): Record<string, unk
 
 function rowToProject(r: any): Project {
   return { id: r.id, organizationId: r.organizationId ?? 'org_personal', name: r.name, createdAt: r.createdAt, config: JSON.parse(r.config), order: r.ord ?? 0,
-    ...(r.folder ? { folder: r.folder } : {}), ...(Number(r.coordinator) ? { coordinator: true as const } : {}),
-    ...(r.personalOwner ? { personalOwner: String(r.personalOwner) } : {}) };
+    ...(r.folder ? { folder: r.folder } : {}), ...(Number(r.coordinator) ? { coordinator: true as const } : {}) };
 }
 
 /** The organization's wiki repository, in the key-value store. */
@@ -13713,15 +13660,12 @@ export const ORGANIZATION_WIKI_REPOSITORY_KEY = (organizationId: string): string
 
 const COORDINATOR_KEEPS_NAME = `The ${CEO_PROJECT_NAME} project keeps its name.`;
 const COORDINATOR_UNDELETABLE = `The ${CEO_PROJECT_NAME} project belongs to the organization and cannot be deleted.`;
-const PERSONAL_KEEPS_NAME = `${MY_FILES_NAME} keeps its name.`;
-const PERSONAL_UNDELETABLE = `${MY_FILES_NAME} can't be deleted: delete the files in it instead.`;
 /** The CEO project's name, and what it was called before (with or without the hyphen), are its alone. */
 export function isReservedProjectName(name: string): boolean {
   return RESERVED_PROJECT_SLUGS.includes(slugify(name));
 }
 function assertUnreservedProjectName(name: string): void {
   if (isReservedProjectName(name)) throw new Error(`“${name.trim()}” is reserved for the organization's ${CEO_PROJECT_NAME} project.`);
-  if (isMyFilesSlug(slugify(name))) throw new Error(`“${name.trim()}” is reserved for ${MY_FILES_NAME}.`);
 }
 
 /** Canonical form of a sidebar folder path: segments trimmed, empties dropped,

@@ -29,8 +29,6 @@ function* authority<T>(policy: Generator<CapabilityRead, T, unknown>): Read<T> {
     let answer: unknown;
     if (kind === 'organization')
       answer = (yield* rows("SELECT COALESCE(organizationId, 'org_personal') AS organizationId FROM projects WHERE id=?", [a]))[0]?.organizationId;
-    else if (kind === 'personalOwner')
-      answer = (yield* rows('SELECT personalOwner FROM projects WHERE id=?', [a]))[0]?.personalOwner ?? undefined;
     else if (kind === 'grants')
       answer = (yield* rows('SELECT principalId, scopeKey, json FROM principal_grants WHERE principalId = ? ORDER BY scopeKey', [a]))
         .map((row) => ({ ...JSON.parse(row.json), principalId: row.principalId, scopeKey: row.scopeKey }));
@@ -41,9 +39,7 @@ function* authority<T>(policy: Generator<CapabilityRead, T, unknown>): Read<T> {
       answer = (yield* projectMembers(a!)).map((row) => ({ ...row, principal: JSON.parse(row.principal) }));
     else if (kind === 'teamMember')
       answer = (yield* rows('SELECT 1 FROM team_memberships WHERE teamId=? AND userId=?', [a, b])).length > 0;
-    else if (kind === 'orgMember')
-      answer = (yield* rows('SELECT 1 FROM organization_memberships WHERE organizationId=? AND userId=?', [a, b])).length > 0;
-    else throw new Error(`task audience: unanswered capability read ${kind satisfies never}`);
+    else answer = (yield* rows('SELECT 1 FROM organization_memberships WHERE organizationId=? AND userId=?', [a, b])).length > 0;
     step = policy.next(answer);
   }
   return step.value;
