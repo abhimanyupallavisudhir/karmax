@@ -55,7 +55,8 @@ import { SetupClock } from '../world/setup-clock.js';
 import { AgentChannelLost, AgentToolsUnavailable, modelProviderUnavailable, toolsUnavailableActivity, toolsUnavailableNotice, ProviderCapacityFull, ProviderOutage, ProviderPolicyFailure, SandboxProviderFailure, confirmSandboxFailure, isProviderPolicyRejection, classifyProviderTurnError, isTransportError, isResourceKill, agentStopSignal, isUnsendableSession, freshSessionNotice, type LimitClassification } from '../agent/limits.js';
 import { cacheUsageReading, cappedModelLogins, probeClaudeUsage, probeCodexUsage, type UsageResult } from '../agent/usage.js';
 import { clearBranchUnpublished, markBranchUnpublished, markCheckpointStale } from '../world/checkpoint-staleness.js';
-import { usageAdmissionId as admissionIdFor } from '../domain/turn-admission.js';
+import { usageAdmissionId as admissionIdFor, type RestartCause } from '../domain/turn-admission.js';
+import { attemptRestartCause } from './attempt-process.js';
 import { hostStats, hostMemoryTight } from './agent-slots.js';
 import { Store, type ViewPublicationOrder } from '../store/db.js';
 import { WorldRegistry } from '../world/registry.js';
@@ -3509,6 +3510,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       let workflowRunId: string | undefined;
       let scheduleToStartWallEstimateMs: number | undefined;
       let computeHoldId: string | undefined;
+      let attemptCause: RestartCause | undefined;
       try {
         const activity = activityContext.current();
         timingAttempt = activity.info.attempt;
@@ -3518,6 +3520,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         hbSession = (activity.info.heartbeatDetails as { session?: string } | undefined)?.session
           ?? (activity.info.attempt > 1 ? (await store.kvGet(`turnsession:${timingTurnId}`)) : undefined);
         heartbeat = () => activity.heartbeat(hbSession ? { session: hbSession } : undefined);
+        // First, before anything can fail: which process runs this attempt, and so what ended the one before.
+        attemptCause = await attemptRestartCause(store, timingTurnId, activity.info.attempt);
         // Cross-clock estimate only: Temporal schedule to worker receipt.
         if ((await timingEnabled(store))) scheduleToStartWallEstimateMs = Date.now() - activity.info.currentAttemptScheduledTimestampMs;
       } catch { /* direct fixture */ }
@@ -3721,12 +3725,14 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
                 ? `(This turn was interrupted mid-run: ${interruption.summary}.${interruption.memoryExhausted
                   ? ' Keep memory-hungry commands (type checks, test suites, builds) within the memory `free -m` reports as available.' : ''}`
                   + ` ${INTERRUPTED_COMMANDS} ${INTERRUPTED_REPLY})`
-                // The only undiagnosed cause left is a lost heartbeat: turns have no time limit.
-                : `(This turn was interrupted mid-run — the worker restarted, the connection dropped, or the host slept. ${INTERRUPTED_COMMANDS} ${INTERRUPTED_REPLY})`,
+                : attemptCause === 'deploy'
+                  ? `(This turn was interrupted mid-run: ${BRAND} was updated to a new release. ${INTERRUPTED_COMMANDS} ${INTERRUPTED_REPLY})`
+                  // The only undiagnosed cause left is a lost heartbeat: turns have no time limit.
+                  : `(This turn was interrupted mid-run — the worker restarted, the connection dropped, or the host slept. ${INTERRUPTED_COMMANDS} ${INTERRUPTED_REPLY})`,
               ts: Date.now(),
             },
           ];
-          (await record(args.taskId, 'turn.resumed', { role: args.role, attempt: actx.info.attempt }));
+          (await record(args.taskId, 'turn.resumed', { role: args.role, attempt: actx.info.attempt, ...(attemptCause ? { cause: attemptCause } : {}) }));
         }
       } catch {
         /* not running inside a Temporal activity (e.g. a direct unit test) */
@@ -4882,7 +4888,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           (await store.admitAgentUsage({ id: admissionId, organizationId, projectId: args.task.projectId,
             taskId: args.taskId, provider: modelProvider, model: profile.model, fundingSource,
             ...(activityAttempt > 1 ? { retryOf: Array.from({ length: activityAttempt - 1 },
-              (_, index) => admissionIdFor(turnId, index + 1)) } : {}),
+              (_, index) => admissionIdFor(turnId, index + 1)), ...(attemptCause ? { restartCause: attemptCause } : {}) } : {}),
           }));
           // A rejected admission does not own the existing reservation and must
           // not release it in finally (it may belong to a different live turn).

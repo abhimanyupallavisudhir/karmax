@@ -937,6 +937,7 @@
   "tests/turn-platform-request.test.ts": 0.1,
   "tests/turn-preparation-replay.test.ts": 4.2,
   "tests/turn-preparation.test.ts": 0,
+  "tests/turn-restart-cause.test.ts": 0.2,
   "tests/ui-agent-settings.test.ts": 3.9,
   "tests/ui-deverbosification.test.ts": 8.1,
   "tests/unified-apps.browser.test.ts": 9.2,

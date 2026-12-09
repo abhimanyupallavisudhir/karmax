@@ -34,9 +34,9 @@ async function seed(now = NOW) {
   const event = (taskId: string, type: string, payload: Record<string, unknown>, ts: number) => store.appendEvent({ taskId, type, ts, payload });
   const view = (taskId: string, view: Record<string, unknown>, ts: number) => event(taskId, 'view.updated', {
     stage: 'do', status: 'active', waitingFor: null, waitingDetail: null, ...view }, ts);
-  const admission = (id: string, taskId: string, projectId: string, createdAt: number, model = 'claude-opus-5-5') => store.db.prepare(`INSERT INTO usage_admissions
-    (id, organizationId, projectId, taskId, kind, provider, model, fundingSource, state, reservedCostMicros, createdAt) VALUES (?, ?, ?, ?, 'agent', 'anthropic', ?, 'byok', 'completed', 0, ?)`)
-    .run(id, organization.id, projectId, taskId, model, createdAt);
+  const admission = (id: string, taskId: string, projectId: string, createdAt: number, model = 'claude-opus-5-5', restartCause: string | null = null) => store.db.prepare(`INSERT INTO usage_admissions
+    (id, organizationId, projectId, taskId, kind, provider, model, fundingSource, state, reservedCostMicros, createdAt, restartCause) VALUES (?, ?, ?, ?, 'agent', 'anthropic', ?, 'byok', 'completed', 0, ?, ?)`)
+    .run(id, organization.id, projectId, taskId, model, createdAt, restartCause);
   const usage = (row: { id: string; projectId: string; taskId?: string; kind: string; provider: string; costMicros?: number; quantity?: number;
     metadata?: Record<string, unknown>; startedAt: number; endedAt?: number }) => store.db.prepare(`INSERT INTO usage_events
     (id, organizationId, projectId, taskId, worldId, provider, kind, quantity, unit, costMicros, startedAt, endedAt, metadata, fundingSource, costClassification)
@@ -357,6 +357,42 @@ for (const name of BACKENDS) {
       await watch.evaluate(f.organization.id);
       expect(told.at(-1)).toBe('**Recovered: Default branch red** (open 1 h) — the default branch’s CI is green.');
       expect((await f.days('ci.red')).map((row) => row.total)).toEqual([3 * HOUR + 10 * MIN]);
+      await f.store.close();
+    });
+
+    // 2026-12-09 20:49 UTC, org_personal: "since the deploy at 12:50 UTC, 6 of 75 agent turn attempts restarted (8.0 %)
+    // vs 2.2 %". All six were turns the next deploy (20:39) killed: the window since one deploy held the next one's kills,
+    // and nothing told a turn a deploy restarted from one that crashed. A deploy's restarts are reported, not alarmed on.
+    it('does not read the turns a deploy restarted as a regression, and reports them apart', async () => {
+      backend = name;
+      const f = await seed();
+      const t = await f.task(f.web.id, 'Work');
+      const killed = await f.task(f.web.id, 'Running at the deploy');
+      const deployed = (revision: string, at: number) => f.store.recordProjectEvent({ organizationId: f.organization.id, projectId: f.web.id,
+        source: 'tavya', type: 'tavya.deployed', key: `deploy:${revision}`, occurredAt: at, receivedAt: at, origin: 'external', hops: 0, payload: { revision } } as any);
+      // A week of 1 restart in 40 attempts (a provider error).
+      for (let i = 0; i < 40; i++) await f.admission(`old${i}${i === 0 ? ':attempt:2' : ''}`, t.id, f.web.id, NOW - 6 * DAY + i * 3 * HOUR,
+        undefined, i === 0 ? 'failure' : null);
+      await deployed('a', NOW - 8 * HOUR);
+      for (let i = 0; i < 20; i++) await f.admission(`new${i}`, t.id, f.web.id, NOW - 7 * HOUR + i * 10 * MIN);
+      // The next deploy kills the six turns running then; each resumes.
+      await deployed('b', NOW - 20 * MIN);
+      for (let i = 0; i < 6; i++) await f.admission(`new${14 + i}:attempt:2`, killed.id, f.web.id, NOW - 18 * MIN, undefined, 'deploy');
+      await f.ledger.project();
+      const findings = await evaluateThresholds(f.store, f.organization.id, await readThresholds(f.store, f.organization.id), NOW);
+      const restarts = findings.find((finding) => finding.rule === 'restarts')!;
+      expect(restarts.firing).toBe(false);
+      expect(restarts.examples).not.toContain(killed.id);
+      // Every restart is still counted, with the deploys' share.
+      const report = await metricsReport(f.store, f.organization.id, { now: NOW, days: 7 });
+      expect(report.reliability).toMatchObject({ restarts: { now: 7 }, deployRestarts: { now: 6 } });
+      // Six restarts that are not a deploy's do fire.
+      for (let i = 0; i < 6; i++) await f.admission(`new${i}:attempt:2`, t.id, f.web.id, NOW + 10 * MIN, undefined, 'failure');
+      await new MetricsLedger(f.store, { now: () => NOW + HOUR }).project();
+      const after = (await evaluateThresholds(f.store, f.organization.id, await readThresholds(f.store, f.organization.id), NOW + HOUR))
+        .find((finding) => finding.rule === 'restarts')!;
+      expect(after.firing).toBe(true);
+      expect(after.summary).toContain('Since the deploy at 2026-12-03 04:00 UTC: 6 restarted of 32 turn attempts');
       await f.store.close();
     });
 

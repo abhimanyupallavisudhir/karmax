@@ -219,11 +219,13 @@ export async function metricProjectEvents(db: SqlDatabase, after: number, throug
 
 /** Agent-turn admissions (one per attempt) made in (after, through]. */
 export async function admissionsBetween(db: SqlDatabase, after: number, through: number):
-  Promise<Array<{ id: string; organizationId: string; projectId: string; taskId: string; provider: string; model: string | null; createdAt: number }>> {
-  const rows = await db.prepare(`SELECT id, organizationId, projectId, taskId, provider, model, createdAt FROM usage_admissions
+  Promise<Array<{ id: string; organizationId: string; projectId: string; taskId: string; provider: string; model: string | null; createdAt: number;
+    restartCause: string | null }>> {
+  const rows = await db.prepare(`SELECT id, organizationId, projectId, taskId, provider, model, createdAt, restartCause FROM usage_admissions
     WHERE createdAt > ? AND createdAt <= ? AND kind = 'agent' ORDER BY createdAt`).all(after, through) as Row[];
   return rows.map((row) => ({ id: String(row.id), organizationId: String(row.organizationId), projectId: String(row.projectId),
-    taskId: String(row.taskId), provider: String(row.provider), model: row.model == null ? null : String(row.model), createdAt: Number(row.createdAt) }));
+    taskId: String(row.taskId), provider: String(row.provider), model: row.model == null ? null : String(row.model), createdAt: Number(row.createdAt),
+    restartCause: row.restartCause == null ? null : String(row.restartCause) }));
 }
 
 /** Usage rows that cost something, of one organization, overlapping [from, to). Long rows start at most `reach` before `from`. */
