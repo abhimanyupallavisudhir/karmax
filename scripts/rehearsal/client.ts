@@ -545,6 +545,50 @@ async function verify() {
 
 const escape = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
+// ---------------------------------------------------------------- deploy drain
+// wiki planned/deploy-drain: a turn that runs while the update deploys.
+// `drain-start` starts it (its agent works --seconds, then answers) and waits
+// until it runs; `drain-check` says whether it finished where it started (no
+// attempt resumed it) and when.
+
+const DRAIN_ANSWER = 'finished the turn the deploy found running';
+
+async function owner(): Promise<Session> {
+  const state = readState();
+  const session = new Session('owner');
+  await waitForApp(session);
+  await session.call('POST', '/api/login', { email: state.owner.email, password: state.owner.password });
+  return session;
+}
+
+async function drainStart() {
+  const session = await owner();
+  const state = readState() as State & { drain?: JsonObject };
+  const seconds = Number(option('seconds') ?? '180');
+  const taskId = await createTask(session, state.projects[0]!.id, 'A turn running through a deploy',
+    `@sleep ${seconds * 1000}\n@say ${DRAIN_ANSWER}`);
+  await settle(session, taskId, 'its turn to run', (task) => str(obj(task.agentTurn).state) === 'running', 300_000);
+  writeState({ ...state, drain: { taskId, startedAt: Date.now(), seconds } });
+  console.log(`turn of ${taskId} running; it answers in ${seconds}s`);
+}
+
+async function drainCheck() {
+  const session = await owner();
+  const state = readState() as State & { drain?: { taskId: string; startedAt: number; seconds: number } };
+  const { taskId } = state.drain ?? (() => { throw new Error('no drain turn was started'); })();
+  await until('the turn to answer', 600_000, async () =>
+    (await conversation(session, taskId)).some((text) => text.includes(DRAIN_ANSWER)) ? true : undefined);
+  const events = arr(await session.call('GET', `/api/tasks/${taskId}/events`)).map(obj);
+  const resumed = events.filter((event) => str(event.type) === 'turn.resumed');
+  const answered = events.find((event) => str(event.type) === 'conversation.message' && str(obj(obj(event.payload).message).text).includes(DRAIN_ANSWER));
+  const result = { taskId, resumed: resumed.map((event) => obj(event.payload)), answeredAt: answered ? Number(answered.ts) : undefined };
+  console.log(JSON.stringify(result));
+  if (option('expect') === 'finished' && resumed.length) { console.log('the turn was resumed: the deploy ended it'); process.exit(1); }
+  if (option('expect') === 'resumed' && !resumed.length) { console.log('the turn was never resumed'); process.exit(1); }
+}
+
 if (command === 'seed') await seed();
 else if (command === 'verify') await verify();
-else throw new Error('usage: client.ts seed|verify --app URL --origin URL --state FILE [--phase NAME] [--resume]');
+else if (command === 'drain-start') await drainStart();
+else if (command === 'drain-check') await drainCheck();
+else throw new Error('usage: client.ts seed|verify|drain-start|drain-check --app URL --origin URL --state FILE [--phase NAME] [--resume] [--seconds N] [--expect finished|resumed]');
