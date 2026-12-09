@@ -778,6 +778,10 @@ export interface RunAgentTurnArgs {
    * there (directory, World section of the prompt, `PORT`, `TAVYA_AGENT`);
    * `worldHandle` stays the world's. */
   agentCheckout?: import('../domain/types.js').AgentCheckout;
+  /** Concurrent agents: the other agents working in this world as the turn
+   * starts, and their trees (read-only to this agent): the task checkout
+   * (`do`) and each live Agent N's worktrees. Its prompt lists them. */
+  peers?: Array<{ agent: string; label: string; roots: Array<{ name: string; root: string }> }>;
 }
 
 export interface PrepareChildArgs {
@@ -4563,8 +4567,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         world: promptWorld,
         ...(args.agentCheckout ? { agentCheckout: args.agentCheckout } : {}),
         // The other live trees at this turn's start (#1357 part A passes them).
-        ...((args as { peers?: import('../agent/prompt.js').AgentPeer[] }).peers?.length
-          ? { peers: (args as { peers?: import('../agent/prompt.js').AgentPeer[] }).peers } : {}),
+        ...(args.peers?.length ? { peers: args.peers } : {}),
         ...(requestedComputer ? { computer: requestedComputer } : {}),
         ...(turnDisk?.check ? { disk: turnDisk.check.disk } : {}),
         ...(otherProviders.length ? { providers: otherProviders } : {}),

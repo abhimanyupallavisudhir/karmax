@@ -2412,6 +2412,10 @@ export interface TaskInput {
    * means enabled for historical executions created before the flag existed.
    */
   resolveAgentEnabled?: boolean;
+  /** Agents called into the task run their turns at the same time, each in
+   * its own checkout (`concurrent-agents` flag, read when the run starts;
+   * wiki planned/concurrent-agents). */
+  concurrentAgents?: boolean;
   /**
    * Per-field in-flight editability windows (SPEC §4.5/§5.5), copied from the
    * workflow manifest at assembly time. Lets the deterministic workflow validate
@@ -2550,6 +2554,13 @@ export interface TaskContinuation {
     waits?: Record<string, ParticipantWait>;
     /** The agent whose question this sub-task's parent answers next. */
     parentAsker?: string;
+    /** Concurrent agents (software-dev-concurrent-agents-v1): work of each
+     * agent not yet in the task's checkout, messages between each pair of
+     * agents since a person spoke, and agents that take turns as before
+     * because their own checkout could not be made. */
+    landings?: Record<string, { state: 'ready' | 'conflict'; files: number; conflicts?: string[]; rounds: number; branch?: string }>;
+    pairs?: Record<string, number>;
+    serialAgents?: string[];
   };
 }
 
