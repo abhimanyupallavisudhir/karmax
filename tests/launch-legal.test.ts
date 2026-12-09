@@ -121,6 +121,7 @@ describe('paid-launch policies', () => {
     expect(data).toContain('applicable period or expiry criteria');
     expect(data).toContain('completed deletion requests reapplied');
     expect(JSON.stringify(policyDocument('terms'))).toContain('mandatory consumer rights');
+    expect(JSON.stringify(policyDocument('security'))).not.toMatch(/this draft/i);
   });
 
   it('says how visits to the public site are counted (wiki features/site-analytics)', () => {

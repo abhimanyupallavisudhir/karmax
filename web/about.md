@@ -14,7 +14,7 @@ Every piece of work is a task on a list. A task gets its own agent (Claude Code,
 
 ## Built with itself
 
-Since June 2026 nearly every change to tavya has been made by a task in tavya: more than 900 tasks and 4,000 commits by November 2026. Its launch film, its documentation and this page were made the same way.
+Since June 2026 nearly every change to tavya has been made by a task in tavya: more than 1,200 tasks and 5,500 commits by December 2026. Its launch film, its documentation and this page were made the same way.
 
 ## Open source
 

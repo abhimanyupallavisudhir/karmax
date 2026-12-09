@@ -1,6 +1,6 @@
 # tavya vs Devin
 
-How tavya differs from Devin, Cognition's AI software engineer, as of November 2026, and when to choose which.
+How tavya differs from Devin, Cognition's AI software engineer, as of December 2026, and when to choose which.
 
 ## What Devin is
 
@@ -20,7 +20,7 @@ A cloud computer per task, a coordinator that hands work to parallel workers, a 
 
 - **Your choice of agent, not only of model.** A task runs Claude Code, Codex or OpenCode as their makers ship them, on your own Claude or ChatGPT plan or API key. Devin is its own agent on its own plans.
 - **Reviewers you choose.** Each review step is a person or an agent on any vendor's model, and an agent can answer the working agent's questions in your place ([Let one agent review another](/docs/agent-review)). Devin's reviewer is Devin.
-- **A mailbox and a wallet.** Agents receive mail at their own address and pay from a card with a budget per task; anything above it waits for your approval ([Give an agent a card with a budget](/docs/agent-payments)). Devin's budgets cap what Devin itself costs, and its documentation suggests creating a mail account for it yourself.
+- **Real-world agency & built-in media generation.** Blind-use vault + live 1Password/Bitwarden/pass, your own browser & residential IP relay, a dedicated agent mailbox, payment cards with per-task budgets ([Give an agent a card with a budget](/docs/agent-payments)), and built-in image, video and speech generation on one credit. Devin's budgets cap what Devin itself costs, and Devin Memory is personal to one user rather than a shared team wiki.
 - **Projects that run themselves, in money as well as code.** In a fully autonomous project, agents answer, review, approve and land each other's work within a budget, and a permanent co-ordinator creates the tasks. Devin has a coordinating Devin and, in beta, an agent that approves pull requests.
 - **Data in versions.** Datasets and databases are kept in versions beside the code, and `.env` and credential files are written back at their paths ([Files Git ignores](/docs/ignored-files)). Devin starts each session from a snapshot of a prepared machine, with secrets as variables.
 - **Not only engineering.** Papers, websites, video and errands are tasks like any other, reviewed the same way.

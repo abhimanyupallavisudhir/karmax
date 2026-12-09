@@ -1,10 +1,10 @@
 # tavya vs Claude Code on the web
 
-How tavya differs from Anthropic's own cloud agents (Claude Code on the web, Projects and cloud scheduled tasks), as of November 2026, and when to choose which.
+How tavya differs from Anthropic's own cloud agents (Claude Code on the web, Projects and cloud scheduled tasks), as of December 2026, and when to choose which.
 
 ## What Claude Code on the web is
 
-Anthropic runs Claude Code for you: "a Claude Code session that runs on cloud infrastructure instead of on your machine". **Projects** (public beta on Pro, Max and Ultra) is one conversation in which Claude starts a parallel cloud session for each task. **Scheduled tasks** (research preview) run on a schedule, an API call or a GitHub event. Cloud sessions count toward your plan's usage, with "no separate charge for the cloud VM". Plans start at $20 a month.
+Anthropic runs Claude Code for you: "a Claude Code session that runs on cloud infrastructure instead of on your machine". **Projects** (public beta on Pro, Max, Ultra, Team and Enterprise) is one conversation in which Claude starts a parallel cloud session for each task — though each project stays private to its creator and isn't shared with teammates, and Projects are unavailable with ZDR, HIPAA, CMEK or Bedrock. **Scheduled tasks** run on a schedule, an API call or a GitHub event. Cloud sessions count toward your plan's usage, with "no separate charge for the cloud VM". Plans start at $20 a month.
 
 ## What is the same
 
@@ -23,10 +23,9 @@ Each task gets its own cloud computer and keeps working when your laptop is clos
 - **Reviewers you choose.** Each review step is a person or an agent on the model you pick, so Codex can check what Claude Code wrote, and an agent can answer the working agent's questions in your place ([Let one agent review another](/docs/agent-review)). Claude's review is Claude's own, and it "never approves or blocks the pull request".
 - **Tasks that wait for other tasks.** A task can start when another lands, a parent reviews its sub-tasks, and approved changes land through a merge queue ([Schedule tasks and react to events](/docs/scheduled-tasks)). Claude's documentation describes sub-agents and scripted workflows inside a session, not one thread waiting for another.
 - **Projects that run themselves.** Make a project fully autonomous and agents answer, review and approve each other's work within a budget, while a permanent co-ordinator creates the tasks. A Claude Project has a coordinator too, but "the decision to merge stays with your team".
-- **Logins, passwords, a mailbox and a wallet.** Beside apps and secrets, agents get saved browser sessions, a password vault they fill from without seeing, an address for mail and a card with a budget per task ([Give an agent a card with a budget](/docs/agent-payments)). Claude's documentation describes none of the four for cloud sessions.
-- **The whole project comes along.** `.env` and credential files are kept as secrets and written back at their paths; datasets and databases are kept in versions beside the code ([Files Git ignores](/docs/ignored-files)). Claude's cloud environments take environment variables and uploaded files.
-- **Your own cloud account on any plan**: E2B, Daytona, Fly.io, Hetzner, AWS or Google Cloud ([Cloud computers](/docs/computers)).
-- **Teams.** People and agents share one set of permissions; an agent never has more access than the person who started its task.
+- **Logins, passwords, 1Password/Bitwarden, a mailbox, a wallet & residential browsing.** Beside apps and secrets, agents get saved browser sessions, a blind-use password vault plus live 1Password/Bitwarden/pass, your own browser and a residential IP relay, a dedicated agent mailbox to sign up for accounts, payment cards with per-task budgets ([Give an agent a card with a budget](/docs/agent-payments)), and built-in image, video and speech generation on one credit.
+- **The whole project comes along — plus shared wiki memory.** `.env` and credential files are kept as secrets and written back at their paths; datasets and databases are kept in versions beside the code ([Files Git ignores](/docs/ignored-files)); and shared project/org wikis give every agent durable team memory. Claude's cloud environments take environment variables and uploaded files, and Project memory stays private to one user.
+- **Shared team workspaces.** People and agents share one set of permissions inside shared projects; an agent never has more access than the person who started its task. Claude Projects are private to the member who created them.
 - **Without GitHub.** tavya can host the repositories itself.
 - **Open source**, under the GNU AGPL-3.0.
 

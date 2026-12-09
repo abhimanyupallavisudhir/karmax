@@ -76,7 +76,7 @@ describe('public pages for search engines and link previews (hosted)', () => {
     expect(page.body).toContain('<li><b>Review and approve</b>: Or leave the review to an agent.</li>');
     expect(page.body).toContain('<h2>Build the autonomous company</h2>');
     expect(page.body).toContain('<li>Dream, every night at 3:00</li>');
-    expect(page.body).toContain('<blockquote>Every man a CEO, and no one has a moat. — N.H.</blockquote>');
+    expect(page.body).not.toContain('no one has a moat');
     // Who makes it and where else it lives tell this tavya from the others of that name.
     const organization = data['@graph'].find((node: { '@type': string }) => node['@type'] === 'Organization');
     expect(organization.sameAs).toEqual(expect.arrayContaining(['https://github.com/abhimanyupallavisudhir/karmax', 'https://www.npmjs.com/package/@tavya/cli']));
@@ -97,7 +97,8 @@ describe('public pages for search engines and link previews (hosted)', () => {
     expect(page.body).toContain(`<h2>${compare.title}</h2>`);
     expect(page.body).toContain('<th><a href="/compare/claude-code">Claude Code</a></th>');
     expect(page.body).toContain('<tr><th>Open source</th><td>yes</td><td>no</td><td>CLI only</td>');
-    expect(page.body).toContain('<tr><th>App integrations</th><td>Apps<br>Logins<br>Passwords<br>Secrets<br>Mailbox<br>Wallet</td><td>Apps<br>Secrets</td>');
+    expect(page.body).toContain('<th colspan="7">Real-world agency</th>');
+    expect(page.body).toContain('<tr><th>Payment cards with task budgets &amp; approval</th><td>yes</td><td>no</td>');
     expect(page.body).toContain('<a href="/compare">The comparison in full</a>');
     expect(page.body).toContain(`<h2>${landing.answers[0]}</h2>`);
     expect(page.body).toMatch(/<h3>What about files Git ignores\?<\/h3>\n<p[^>]*>They come along\. <code[^>]*>\.env<\/code> values are kept as project secrets/);
@@ -121,9 +122,8 @@ describe('public pages for search engines and link previews (hosted)', () => {
     expect(hub.body).not.toContain('{{comparison}}');
     expect(hub.body).toMatch(/<th[^>]*><a href="\/compare\/devin"[^>]*>Devin<\/a><\/th>/);
     expect(hub.body).toContain('Git hosts');
-    // A cell that lists several things holds them one to a line, in the page and in its Markdown source.
-    expect(hub.body).toMatch(/<td[^>]*>Apps<br>Logins<br>Passwords<br>Secrets<br>Mailbox<br>Wallet<\/td>/);
-    expect((await get('/compare/index.md')).body).toContain('| App integrations | Apps<br>Logins<br>Passwords<br>Secrets<br>Mailbox<br>Wallet | Apps<br>Secrets |');
+    expect((await get('/compare/index.md')).body).toContain('| Payment cards with task budgets & approval | ✓ | ✕ | asks each time | ✕ | ✕ | ✕ |');
+    expect((await get('/legal/security')).body).not.toMatch(/this draft/i);
     // Every comparison says where tavya is ahead, and where the other is.
     expect(hub.body).toMatch(/<h2[^>]*>Where tavya is ahead<\/h2>/);
     for (const product of ['claude-code', 'codex', 'devin', 'cursor', 'paperclip', 'warp', 'manus', 'openclaw']) {

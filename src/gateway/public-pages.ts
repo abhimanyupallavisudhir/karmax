@@ -99,8 +99,9 @@ function renderMarkdown(staticDir: string, source: string): string {
   return markdown.render(source);
 }
 
-/** A cell of the comparison: the product does it, does not, or does in part (said in a few words). */
-type Compared = 'yes' | 'no' | string | string[];
+/** A cell of the comparison: 'yes', 'no', a shortfall string, or [tone, text]. */
+type Compared = 'yes' | 'no' | string | [string, string];
+type CompareRow = [string, Record<string, Compared>];
 type LandingPart = [shot: string, title: string, line: string, alt: string];
 
 /** web/site.js: the pages beside the console, the landing's words and the glossary, shared with web/app.js. */
@@ -117,9 +118,9 @@ export interface Site {
     quotes: Array<[string, string]>;
     answers: [string, Array<[string, string]>];
   };
-  /** `rows` are the landing's; `more` is what the comparison in full adds. */
+  /** `groups` (and flat `rows`) are the landing's; `more` is what /compare adds. */
   compare: { title: string; asOf: string; products: Array<{ id: string; name: string; path?: string }>;
-    rows: Array<[string, Record<string, Compared>]>; more: Array<[string, Record<string, Compared>]> };
+    groups: Array<[string, CompareRow[]]>; rows: CompareRow[]; more: CompareRow[] };
   source: string;
   sameAs: string[];
 }
@@ -219,10 +220,15 @@ function landingBody(ctx: PublicPageContext, description: string): string {
   const [autonomyTitle, autonomyLine, autonomy] = landing.autonomy;
   const [featuresTitle, features] = landing.features;
   const [answersTitle] = landing.answers;
-  const cell = (value: Compared | undefined) => (value === 'yes' ? 'yes' : !value || value === 'no' ? 'no' : [value].flat().map(esc).join('<br>'));
-  const comparison = compare.rows.length ? `<h2>${esc(compare.title)}</h2>
+  const cell = (value: Compared | undefined) => {
+    if (value === 'yes') return 'yes';
+    if (!value || value === 'no') return 'no';
+    return esc(Array.isArray(value) ? value[1] : value);
+  };
+  const colSpan = compare.products.length + 1;
+  const comparison = compare.groups.length ? `<h2>${esc(compare.title)}</h2>
 <table><thead><tr><th></th>${compare.products.map((product) => `<th>${product.path ? `<a href="${esc(product.path)}">${esc(product.name)}</a>` : esc(product.name)}</th>`).join('')}</tr></thead>
-<tbody>${compare.rows.map(([label, values]) => `<tr><th>${esc(label)}</th>${compare.products.map((product) => `<td>${cell(values[product.id])}</td>`).join('')}</tr>`).join('')}</tbody></table>
+<tbody>${compare.groups.map(([group, rows]) => `<tr><th colspan="${colSpan}">${esc(group)}</th></tr>${rows.map(([label, values]) => `<tr><th>${esc(label)}</th>${compare.products.map((product) => `<td>${cell(values[product.id])}</td>`).join('')}</tr>`).join('')}`).join('')}</tbody></table>
 <p>As of ${esc(compare.asOf)}. <a href="/compare">The comparison in full</a></p>` : '';
   const answers = landingAnswers(ctx);
   return `<h1>Do anything with agents.</h1>
@@ -237,7 +243,7 @@ ${parts(autonomy)}
 <h2>${esc(featuresTitle)}</h2>
 ${parts(features)}
 ${comparison}
-${landing.quotes.map(([quote, who]) => `<blockquote>${emphasis(quote)} — ${esc(who)}</blockquote>`).join('\n')}
+${landing.quotes.length ? landing.quotes.map(([quote, who]) => `<blockquote>${emphasis(quote)} — ${esc(who)}</blockquote>`).join('\n') : ''}
 ${answers.length ? `<h2>${esc(answersTitle)}</h2>\n${answers.map(([question, answer]) => `<h3>${esc(question)}</h3>\n${renderMarkdown(ctx.staticDir, answer)}`).join('\n')}` : ''}
 <p><a href="/signup">Get started</a> · <a href="/login">Sign in</a></p>`;
 }
@@ -286,8 +292,13 @@ function page(ctx: PublicPageContext, pathname: string): PublicPage | 'not-found
   if (slug !== undefined || /^\/legal\/[^/]+$/.test(pathname)) {
     const policy = slug === undefined ? undefined : ctx.policy(slug);
     if (!policy) return 'not-found';
+    const contacts = Object.entries(policy.contacts ?? {}).filter(([, address]) => Boolean(address));
+    const operatorHtml = policy.operator
+      ? `<p>Operator: ${esc(policy.operator.name)} (${esc(policy.operator.country)}). ${esc(policy.operator.legalNoticeAddress)}</p>` : '';
+    const contactsHtml = contacts.length
+      ? `<h2>Contacts</h2><ul>${contacts.map(([role, address]) => `<li>${esc(role)}: <a href="mailto:${esc(address)}">${esc(address)}</a></li>`).join('')}</ul>` : '';
     return { path: `/legal/${policy.slug}`, title: `${policy.title} · ${site}`, name: policy.title, description: clip(policy.summary),
-      body: `<h1>${esc(policy.title)}</h1><p>Version ${esc(policy.version)} · Effective ${esc(policy.effectiveDate)}</p><p>${esc(policy.summary)}</p>${policy.sections.map((section) => `<h2>${esc(section.heading)}</h2>${section.paragraphs.map((text) => `<p>${esc(text)}</p>`).join('')}${section.bullets?.length ? `<ul>${section.bullets.map((text) => `<li>${esc(text)}</li>`).join('')}</ul>` : ''}`).join('')}` };
+      body: `<h1>${esc(policy.title)}</h1><p>Version ${esc(policy.version)} · Effective ${esc(policy.effectiveDate)}</p><p>${esc(policy.summary)}</p>${policy.sections.map((section) => `<h2>${esc(section.heading)}</h2>${section.paragraphs.map((text) => `<p>${esc(text)}</p>`).join('')}${section.bullets?.length ? `<ul>${section.bullets.map((text) => `<li>${esc(text)}</li>`).join('')}</ul>` : ''}`).join('')}${operatorHtml}${contactsHtml}` };
   }
   // A page of Markdown: a docs page, a comparison, About, the changelog.
   const doc = markdownPages(ctx.staticDir).find((candidate) => candidate.path === pathname);

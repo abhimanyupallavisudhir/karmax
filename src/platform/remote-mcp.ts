@@ -28,6 +28,37 @@ export const REMOTE_MCP_TOOLS: ReadonlySet<string> = new Set(REMOTE_MCP_TOOL_NAM
 
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 
+let cachedServerCard: Promise<Record<string, unknown>> | undefined;
+
+/** SEP-1649 static server card (`/.well-known/mcp/server-card.json`): lets MCP
+ * directories and scanners discover tavya's remote tools and OAuth requirement
+ * without failing on `/mcp`'s 401 challenge. Built once from the live server's
+ * own `tools/list`, so it can never drift from `/mcp`. */
+export function remoteMcpServerCard(): Promise<Record<string, unknown>> {
+  return cachedServerCard ??= (async () => {
+    const handler = createMcpHandler(() => createPlatformMcpServer({} as never, { tools: REMOTE_MCP_TOOLS, structured: true, name: BRAND }));
+    try {
+      const res = await handler.fetch(new Request('http://mcp.local/mcp', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+      }));
+      const raw = await res.text();
+      const jsonLine = raw.trim().startsWith('{') ? raw : raw.split('\n').find((line) => line.startsWith('data: '))?.slice(6) ?? '{}';
+      const parsed = JSON.parse(jsonLine) as { result?: { tools?: unknown[] } };
+      return {
+        serverInfo: { name: BRAND, version: '1.0.0' },
+        authentication: { required: true, schemes: ['oauth2'] },
+        tools: parsed.result?.tools ?? [],
+        resources: [],
+        prompts: [],
+      };
+    } finally {
+      await handler.close();
+    }
+  })();
+}
+
 export async function serveRemoteMcp(req: http.IncomingMessage, res: http.ServerResponse, options: {
   /** The verified bearer the client sent. */
   bearer: string;

@@ -38967,10 +38967,15 @@ async function renderSitePage(path = '/docs') {
   const response = await feedbackFetch(`/${page.file}`).catch(() => null);
   if (location.pathname.replace(/\/$/, '') !== page.path) return; // navigated on meanwhile
   const source = (response?.ok ? await response.text() : `# ${page.title}\n\nThis page could not be loaded. Reload to try again.`)
-    .replaceAll('{{comparison}}', () => globalThis.KarmaxSite.comparisonTable())
+    .replaceAll('{{comparison}}', () => (page.path === '/compare' ? 'TAVYA_COMPARE_TABLE_PLACEHOLDER' : globalThis.KarmaxSite.comparisonTable()))
     .replaceAll('{{glossary}}', () => globalThis.KarmaxSite.glossaryList());
   const template = document.createElement('template');
   template.innerHTML = renderMarkdown(source.replaceAll('{{origin}}', location.origin));
+  for (const p of template.content.querySelectorAll('p')) {
+    if (p.textContent.trim() === 'TAVYA_COMPARE_TABLE_PLACEHOLDER') {
+      p.outerHTML = `<div class="lp-compare-scroll docs-compare" tabindex="0" role="region" aria-label="Comparison table">${renderCompareTable({ full: true, cornerTag: 'th', brand: esc(globalThis.KarmaxSite.compare.products[0].name) })}</div>`;
+    }
+  }
   // Every section is linkable (the console points at them), links between
   // public pages stay in this tab, wide tables scroll on their own, and a
   // command copies with one click.
@@ -38981,6 +38986,7 @@ async function renderSitePage(path = '/docs') {
     if (PUBLIC_PATH.test(anchor.getAttribute('href'))) anchor.dataset.public = '';
   }
   for (const table of template.content.querySelectorAll('table')) {
+    if (table.closest('.docs-compare')) continue;
     const scroller = table.closest('.md-table-scroll');
     if (scroller) { scroller.classList.add('docs-table'); continue; }
     const wrap = document.createElement('div');
@@ -39104,7 +39110,7 @@ function renderPricing() {
         : plan.id === 'free' && S.launch?.trial ? `${credit(S.launch.trial.creditMicros)} of ${siteName()} credits free for ${S.launch.trial.days} days`
         : 'Your own cloud computer account'] : [])];
     const priceLine = plan.id === 'free' ? money(0, plan.currency)
-      : `${money(plan.monthlyBasePriceCents, plan.currency)}<small> / month${isTeam ? ` + ${money(plan.monthlyAdditionalActiveUserPriceCents, plan.currency)} per extra person` : ''}</small>`;
+      : `${money(plan.monthlyBasePriceCents, plan.currency)}<small> / month</small>${isTeam ? `<span class="price-extra">+ ${money(plan.monthlyAdditionalActiveUserPriceCents, plan.currency)} per extra person</span>` : ''}`;
     return `<article class="price-card" data-plan="${esc(plan.id)}"><div class="price-name">${esc(plan.name)}</div>
       <div class="price-value">${priceLine}</div><ul>${items.map((item) => `<li>${esc(item)}</li>`).join('')}</ul>
       ${plan.id === 'free' || checkoutReady ? '<a class="btn primary" href="/signup">Create account</a>' : '<span class="price-unavailable">Paid checkout is not yet enabled.</span>'}</article>`;
@@ -39141,8 +39147,34 @@ const landingFilmCut = () => LANDING_FILM[matchMedia(LANDING_FILM.upright).match
 // compares, what people say, the questions) are web/site.js's, which the gateway reads too.
 
 // Each screenshot's size in CSS pixels (the files are 2×), so it shows at the console's own scale.
-const LANDING_SHOT_SIZES = { write: [756, 583], work: [652, 470], review: [652, 419], 'fan-out': [305, 520], vault: [960, 420],
-  autonomous: [520, 432], models: [726, 380], errand: [652, 406] };
+const LANDING_SHOT_SIZES = { write: [756, 583], work: [652, 470], review: [636, 363], 'fan-out': [319, 367], vault: [960, 420],
+  autonomous: [520, 432], models: [650, 357], errand: [652, 406] };
+
+// Shared grouped comparison table for the landing page and /compare.
+function renderCompareTable({ full = false, cornerTag = 'td', brand = siteNameMarkup() } = {}) {
+  const { compare, compareCell } = globalThis.KarmaxSite;
+  const colSpan = compare.products.length + 1;
+  const compared = (value) => {
+    const parsed = compareCell(value);
+    if (parsed.tone === 'yes') {
+      return parsed.text
+        ? `<td class="yes note"><span class="cmp-badge"><i aria-hidden="true">✓</i> ${esc(parsed.text)}</span></td>`
+        : '<td class="yes"><span aria-label="Yes">✓</span></td>';
+    }
+    if (parsed.tone === 'no') {
+      return parsed.text
+        ? `<td class="no note"><span class="cmp-badge"><i aria-hidden="true">✕</i> ${esc(parsed.text)}</span></td>`
+        : '<td class="no"><span aria-label="No">✕</span></td>';
+    }
+    return `<td class="limit"><span class="cmp-badge">${esc(parsed.text)}</span></td>`;
+  };
+  const sections = full ? [...compare.groups, ['Where others differ', compare.more]] : compare.groups;
+  const corner = cornerTag === 'th' ? '<th></th>' : '<td></td>';
+  return `<table>
+    <thead><tr>${corner}${compare.products.map((product) => `<th scope="col"${product.path ? '' : ' class="us"'}>${product.path ? `<a href="${esc(product.path)}" data-public>${esc(product.name)}</a>` : brand}</th>`).join('')}</tr></thead>
+    <tbody>${sections.map(([group, rows]) => `<tr class="lp-compare-group"><th scope="colgroup" colspan="${colSpan}">${esc(group)}</th></tr>${rows.map(([label, values]) => `<tr><th scope="row">${esc(label)}</th>${compare.products.map((product) => compared(values[product.id])).join('')}</tr>`).join('')}`).join('')}</tbody>
+  </table>`;
+}
 
 function renderLanding() {
   const site = siteNameMarkup();
@@ -39159,22 +39191,19 @@ function renderLanding() {
     return ['light', 'dark'].map((look) => `<img class="lp-${look}" src="/media/landing/${name}-${look}.webp" alt="${look === 'light' ? esc(alt) : ''}"${look === 'dark' ? ' aria-hidden="true"' : ''} width="${width}" height="${height}" style="--w:${width}" loading="lazy" decoding="async">`).join('');
   };
   const automations = () => `<ul class="lp-automations">${landing.automations.map(([title, when]) => `<li><b>${esc(title)}</b><i>Repeatable</i><span>${esc(when)}</span></li>`).join('')}</ul>`;
-  // How it compares: a tick, a dash, a few words where it is neither, or a list of what it has, one to a line.
-  const compared = (value) => (value === 'yes' ? '<td class="yes"><span aria-label="Yes">✓</span></td>'
-    : !value || value === 'no' ? '<td class="no"><span aria-label="No">—</span></td>' : `<td class="part${Array.isArray(value) ? ' list' : ''}">${[value].flat().map(esc).join('<br>')}</td>`);
-  const comparison = compare.rows.length ? `<section class="lp-compare" aria-labelledby="lp-compare-title">
+  const comparison = compare.groups.length ? `<section class="lp-compare" aria-labelledby="lp-compare-title">
         <h2 id="lp-compare-title">${esc(compare.title)}</h2>
-        <div class="lp-compare-scroll" tabindex="0" role="region" aria-labelledby="lp-compare-title"><table>
-          <thead><tr><td></td>${compare.products.map((product) => `<th scope="col"${product.path ? '' : ' class="us"'}>${product.path ? `<a href="${esc(product.path)}" data-public>${esc(product.name)}</a>` : site}</th>`).join('')}</tr></thead>
-          <tbody>${compare.rows.map(([label, values]) => `<tr><th scope="row">${esc(label)}</th>${compare.products.map((product) => compared(values[product.id])).join('')}</tr>`).join('')}</tbody>
-        </table></div>
+        <div class="lp-compare-scroll" tabindex="0" role="region" aria-labelledby="lp-compare-title">${renderCompareTable({ full: false, cornerTag: 'td' })}</div>
         <p class="lp-compare-foot">${esc(compare.asOf)} · <a href="/compare" data-public>The comparison in full</a></p>
       </section>` : '';
   // The questions, with this installation's numbers; an answer's links to public pages stay in this tab.
   const trial = S.launch?.trial && (S.launch.managedCompute || []).length ? { trialCredit: formatCatalogPrice(Number(S.launch.trial.creditMicros) / 10_000), trialDays: String(S.launch.trial.days) } : {};
   const answer = (markdown) => renderMarkdown(markdown).replace(/<a href="(\/[^"]*)"[^>]*>/g, (_, href) => `<a href="${href}"${PUBLIC_PATH.test(href) ? ' data-public' : ''}>`);
   const answers = globalThis.KarmaxSite.answers(trial);
+  const heroMeta = ['Open source (AGPL)', 'Claude Code, Codex & OpenCode',
+    ...(trial.trialCredit ? [`${trial.trialCredit} free credits for ${trial.trialDays} days, no card needed`] : [])].join(' · ');
   const play = '<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M6.5 4.6v10.8a.6.6 0 0 0 .9.5l8.6-5.4a.6.6 0 0 0 0-1L7.4 4.1a.6.6 0 0 0-.9.5z"/></svg>';
+  const menuIcon = '<svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M3.5 6h13M3.5 10h13M3.5 14h13"/></svg>';
   installPublicLinks();
   document.body.classList.add('landing-active');
   document.title = `${siteName()} — do anything with agents`;
@@ -39189,6 +39218,16 @@ function renderLanding() {
         <a href="${source}" class="landing-text-link">GitHub</a>
         <a class="landing-sign-in" id="landing-sign-in" href="/login">Sign in</a>
         <a class="landing-start" id="landing-start" href="/signup">Get started</a>
+        <details class="landing-menu">
+          <summary aria-label="Menu">${menuIcon}</summary>
+          <div class="landing-menu-panel">
+            <a href="/docs" data-public>Docs</a>
+            <a href="/pricing" data-public>Pricing</a>
+            <a href="/download" data-public>Download</a>
+            <a href="/compare" data-public>Compare</a>
+            <a href="${source}">GitHub ↗</a>
+          </div>
+        </details>
       </nav>
     </div></header>
 
@@ -39199,6 +39238,7 @@ function renderLanding() {
         <div class="lp-actions">
           <a class="landing-start lp-large" id="landing-hero-start" href="/signup">Get started</a>
         </div>
+        <p class="lp-meta">${esc(heroMeta)}</p>
         <figure class="lp-film">
           <video id="lp-film" src="${film.src}" poster="${film.poster}" width="${film.width}" height="${film.height}" muted loop playsinline disableremoteplayback preload="metadata"
             aria-label="${site}’s launch film, ${LANDING_FILM.length}"></video>
@@ -39232,9 +39272,9 @@ function renderLanding() {
 
       ${comparison}
 
-      <section class="lp-quotes" aria-label="What people say">${landing.quotes.map(([quote, who]) => `
+      ${landing.quotes.length ? `<section class="lp-quotes" aria-label="What people say">${landing.quotes.map(([quote, who]) => `
         <figure class="lp-quote"><blockquote>${esc(quote).replace(/\*([^*]+)\*/g, '<em>$1</em>')}</blockquote><figcaption>${esc(who)}</figcaption></figure>`).join('')}
-      </section>
+      </section>` : ''}
 
       ${answers.length ? `<section class="lp-answers" aria-labelledby="lp-answers-title">
         <h2 id="lp-answers-title">${esc(landing.answers[0])}</h2>
