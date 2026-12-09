@@ -67,7 +67,10 @@ export class KmsError extends Error {
   constructor(message: string, readonly retryable: boolean) { super(message); this.name = 'KmsError'; }
 }
 
-async function kms(region: string, target: 'Encrypt' | 'Decrypt', body: Record<string, unknown>, options: KmsOptions): Promise<any> {
+/** The fields of a KMS answer this module reads (Encrypt, Decrypt, or an error). */
+interface KmsAnswer { CiphertextBlob?: unknown; Plaintext?: unknown; KeyId?: unknown; __type?: unknown; message?: unknown }
+
+async function kms(region: string, target: 'Encrypt' | 'Decrypt', body: Record<string, unknown>, options: KmsOptions): Promise<KmsAnswer> {
   if (!/^[a-z]{2}(-[a-z]+)+-\d$/.test(region)) throw new KmsError(`not an AWS region: ${JSON.stringify(region)}`, false);
   if (!options.credentials) throw new KmsError('KMS needs credentials: set KARMAX_KMS_CREDENTIALS (or KARMAX_KMS_CREDENTIALS_FILE) to an access key ID and secret', false);
   const url = new URL(options.endpoint ?? `https://kms.${region}.amazonaws.com/`);
@@ -78,7 +81,7 @@ async function kms(region: string, target: 'Encrypt' | 'Decrypt', body: Record<s
   let response: Response;
   try { response = await (options.fetch ?? fetch)(url, { method: 'POST', headers, body: text, signal: AbortSignal.timeout(15_000) }); }
   catch (error) { throw new KmsError(`AWS KMS could not be reached (${(error as Error).message})`, true); }
-  const answer = await response.json().catch(() => ({})) as any;
+  const answer: KmsAnswer = await response.json().then((value: unknown) => value && typeof value === 'object' ? value as KmsAnswer : {}, () => ({}));
   if (!response.ok) {
     // Never echo a request: its body holds the plaintext (Encrypt) or ciphertext.
     const kind = String(answer.__type ?? '').split('#').pop() || `HTTP ${response.status}`;
