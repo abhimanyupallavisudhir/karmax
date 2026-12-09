@@ -19,7 +19,7 @@ import { checkoutBranches, expectedTaskRemoteHeads, recordTaskPublication } from
 import { recordHumanConfirmation } from './review-confirmation.js';
 import { notifyChildSettlement } from './child-settlement.js';
 import { WorkflowExecutionAlreadyStartedError, WorkflowNotFoundError, type Client, type WorkflowExecutionDescription } from '@temporalio/client';
-import { WorkflowIdReusePolicy, defaultPayloadConverter } from '@temporalio/common';
+import { WorkflowIdReusePolicy } from '@temporalio/common';
 import { Store, slugify, type CollaborationRequest, type PersonDelegationScope } from '../store/db.js';
 import { TokenAuthority, type HumanDelegationArgs, type RevokedBy, type ScopedToken } from './tokens.js';
 import { TOOL_CAPABILITY, Capability, IRREVERSIBLE_CAPABILITIES, ORGANIZATION_WIKI_WRITE_DENIED, allows, attenuate, heldBackCapabilities, withoutCapabilities } from './capabilities.js';
@@ -83,6 +83,7 @@ import { coordinatorRetryMinutes, coordinatorSetting, normalizeCoordinatorSettin
   readRolePromptMarker, ROLE_PROMPT_PARAM, type RolePromptMarker } from '../domain/coordinator.js';
 import { REPOSITORY_BRANCHES_RESOLVED_PARAM, TARGET_CHOSEN_PARAM, applyRepoBranches, normalizeRepoBranches, planRepositoryBranches, repoBranchesFor, repositoryBranchDefaults, targetChosen } from './branch-defaults.js';
 import { withTimeout } from '../util/timeout.js';
+import { firstRunInput } from './task-start.js';
 import path from 'node:path';
 import fs from 'node:fs';
 import { paths } from '../config/paths.js';
@@ -95,7 +96,7 @@ import { copyRemoteWiki, RemoteWikiSnapshots } from '../wiki/remote-snapshot.js'
 import { ensureOrganizationWiki, organizationWikiPublishTarget } from '../wiki/organization-wiki.js';
 import { commitProjectWiki, wikiPageAt, ensureProjectWikiRepository, fetchProjectWikiBranch, mutateAndPublishProjectWiki, projectWikiBranches, projectWikiBranchView, removeProjectWikiRepository, serializeProjectWikiOperation, WikiBranchMissing, PROJECT_WIKI_BRANCH } from '../wiki/repository.js';
 import { applyAgentSpec, defaultModel, defaultEffort, ProfileResolver, organizationProfileId, profileVisibleTo, projectProfileId } from '../agent/profiles.js';
-import { effectiveParams, inputParamValues, isSet, sameValue, startParamsKey, type EffectiveTaskParams, type ParamSource } from './effective-params.js';
+import { effectiveParams, inputParamValues, isSet, sameValue, type EffectiveTaskParams, type ParamSource } from './effective-params.js';
 import { defaultAgentProfile } from './readiness.js';
 import { assertQuote, computerRoute, readQuote, type ComputeQuote } from './computer-route.js';
 import { capacityCause, type RoutePreview, type RouterConnections } from '../world/compute-router.js';
@@ -389,6 +390,10 @@ const TERMINAL_CLEANUP_TIMEOUT_MS = 10_000;
  * removed first, not just a name in this set.
  */
 const RECOVERABLE_WORKFLOWS = new Set(['software-dev', 'goal']);
+/** Fields a later run of a task does not take from its first run's start
+ * record (startLayer): its branches are its own once it starts, its project's
+ * repositories are the project's. */
+const UNKEPT_START_FIELDS: ReadonlySet<string> = new Set(['base', 'target', 'repoBranches', 'repos']);
 
 /** Decisions a task page shows as under way once accepted (`acceptedAction`). */
 const ACCEPTED_ACTIONS = new Set<string>([SIG.confirm, SIG.openPr, SIG.retry]);
@@ -2871,14 +2876,18 @@ export class KarmaxApi {
    * Resolve a task's effective field values from its own overrides layered over
    * the CURRENT project + global defaults (SPEC §10.4 overlay). Shared by task
    * creation and draft queueing so both pick up the live defaults, and so an
-   * unqueued task inherits any default change made after it was saved.
+   * unqueued task inherits any default change made after it was saved. A task
+   * that has started passes `started`, what its first run started with
+   * (startLayer): it sits between its own values and the defaults, so a later
+   * run of it keeps what it inherited then (wiki features/task-parameters).
    */
-  private async resolveTaskParams(manifest: WorkflowManifest, project: Project, taskOverrides: ValueMap): Promise<ValueMap> {
+  private async resolveTaskParams(manifest: WorkflowManifest, project: Project, taskOverrides: ValueMap, started?: ValueMap): Promise<ValueMap> {
     const getSettings = async (s: string, w: string) => (await this.deps.store.getSettings(s, w));
     const projectVals = (await projectSettingsFor(getSettings, project, manifest.name));
     const globalVals = (await globalSettingsFor(getSettings, manifest.name, project.organizationId));
-    // One chain for every task: its own values, then the project's, then the organization's.
-    const layers: (ValueMap | undefined)[] = [taskOverrides, projectVals, globalVals];
+    // One chain for every task: its own values, then (once it has started) what
+    // its first run started with, then the project's, then the organization's.
+    const layers: (ValueMap | undefined)[] = [taskOverrides, ...(started ? [started] : []), projectVals, globalVals];
     const resolved = resolveParamsLayers(manifest, layers);
     // The Computer's defaults are the execution policy (already in the project's
     // effective config); only the task's own override is a param. A legacy
@@ -3044,9 +3053,10 @@ export class KarmaxApi {
   private async saveAgentSnapshot(taskId: string, manifest: WorkflowManifest, input: TaskInput): Promise<void> {
     const agents = (await this.effectiveAgents(manifest, input));
     if (Object.keys(agents).length) (await this.deps.store.kvSet(agentSnapshotKey(taskId), JSON.stringify(agents)));
-    // Every field as this run starts with it, for its Parameters (effectiveTaskParams)
-    // after Temporal no longer keeps the run's history.
-    (await this.deps.store.kvSet(startParamsKey(taskId), JSON.stringify({ at: Date.now(), values: inputParamValues(manifest, input) })));
+    // Every field as the task's first run starts with it: what its later runs
+    // keep (startLayer) and its Parameters show (effectiveTaskParams). Written
+    // once; a later run of it never replaces it.
+    (await this.deps.store.claimTaskStart(taskId, inputParamValues(manifest, input), 'start'));
   }
 
   private async readAgentSnapshot(taskId: string): Promise<Record<string, AgentSpec> | undefined> {
@@ -3153,7 +3163,11 @@ export class KarmaxApi {
     // default (SPEC §10.4). Meta fields (profiles/draft/archived/triggers) aren't overrides.
     const { profiles, draft: _d, archived: _a, triggers: _t, triggerState: _ts, images, files, _authorization,
       _discardProgress, _workflowRunId, ...overrides } = task.params as Record<string, unknown>;
-    const resolved = await this.resolveTaskParams(manifest, project, overrides as ValueMap);
+    // A task that has run keeps what its first run started with: an escalation,
+    // a hold, a stage move or a recovery does not pick up a Task defaults change.
+    const replacing = migrateToLatest || typeof _workflowRunId === 'string';
+    const pinned = await this.startLayer(task, manifest, replacing);
+    const resolved = await this.resolveTaskParams(manifest, project, { ...overrides, ...pinned?.agents } as ValueMap, pinned?.layer);
     if (caller) (await this.validateTaskAgents(caller, project, manifest, resolved, task.id));
     // Drafts re-resolve at queue time. Stamp that the resulting common branch
     // values already include repository fallback so provisioning must not apply
@@ -3182,7 +3196,8 @@ export class KarmaxApi {
       taskId: task.id,
       projectId: task.projectId,
       title: task.title,
-      project: (await this.deps.store.effectiveProjectConfig(project)),
+      // Its Computer too: the one it started on, under its own (effectiveTaskConfig).
+      project: (await this.deps.store.effectiveTaskConfig(project, task.id)),
       // A sub-task's run is its parent's confirmer route and raise target. Every
       // replacement (escalation, hold, stage move, recovery) starts here, and
       // without this the new run took itself for a top-level task: its Review and
@@ -3225,7 +3240,41 @@ export class KarmaxApi {
       || await this.deps.store.kvGet(`project-transfer-history:${task.id}`))
       throw new ValidationError('Project moved or is moving. Reload and start a new task.');
     withCoordinator(input, task.params);
+    // A task that ran before start records, whose first run Temporal no longer
+    // keeps, is fixed from here at what the defaults give now (`resolved`).
+    if (replacing && !pinned) (await this.deps.store.claimTaskStart(task.id, inputParamValues(manifest, input), 'resolved'));
     return { startType, input, version: manifest.version };
+  }
+
+  /**
+   * What a later run of a started task keeps (domain/task-start.ts): its first
+   * run's values (`layer`, between its own values and the defaults) and the
+   * agents it runs as now (`agents`, above its own: they follow every retune).
+   * Undefined for a task never started. A task started before start records is
+   * read from its first Temporal run and recorded (`first-run`).
+   *
+   * Not kept: the prompt (the start of its conversation), its branches (its
+   * own once it starts: buildStart stores them) and its project's repositories
+   * (the project's, adopted live: adopted-repositories.ts). Its Computer is
+   * kept by effectiveTaskConfig, which every machine it gets reads.
+   */
+  private async startLayer(task: TaskRecord, manifest: WorkflowManifest, replacing: boolean): Promise<{ layer: ValueMap; agents: ValueMap } | undefined> {
+    let start = await this.deps.store.taskStart(task.id);
+    if (!start && replacing) {
+      const first = await firstRunInput(this.deps.client, task.id);
+      if (first) start = await this.deps.store.claimTaskStart(task.id, inputParamValues(manifest, first), 'first-run');
+    }
+    if (!start) return undefined;
+    const ranAs = await this.readAgentSnapshot(task.id);
+    const layer: ValueMap = {};
+    const agents: ValueMap = {};
+    for (const field of manifest.params) {
+      if (field.bind === 'prompt' || field.bind === 'computer' || UNKEPT_START_FIELDS.has(field.name)) continue;
+      const agent = field.type === 'agent' && field.role ? ranAs?.[field.role] : undefined;
+      if (agent) agents[field.name] = agent as unknown as ValueMap[string];
+      else if (start.values[field.name] !== undefined) layer[field.name] = start.values[field.name] as ValueMap[string];
+    }
+    return { layer, agents };
   }
 
   private async assertHumanRoutes(task: TaskRecord, manifest: WorkflowManifest, resolved: ValueMap): Promise<void> {
@@ -6286,9 +6335,9 @@ export class KarmaxApi {
 
   /**
    * What each of a task's fields is in its run and where it comes from
-   * (src/platform/effective-params.ts): a started task's values from its run's
-   * start record — the snapshot taken when it started, else the input its
-   * Temporal run started with — each traced to the layer that gives it now
+   * (src/platform/effective-params.ts): a started task's values from its start
+   * record — taken when it first started and kept by every later run, else the
+   * input its first Temporal run started with — each traced to the layer that gives it now
    * (the resolver a task starting now uses, resolveTaskParams), or `start`
    * when the defaults have changed since. A task not started yet, or whose
    * start record is gone, shows what it would get now.
@@ -6314,11 +6363,15 @@ export class KarmaxApi {
     const sourceOwn = { ...own };
     for (const key of branchKeys)
       if (isSet(own[key]) && sameValue({ name: key, type: 'branch' } as FieldSpec, own[key], inherited[key])) delete sourceOwn[key];
-    // The Computer is the execution policy layered with the task's own.
+    // The Computer is the execution policy layered with the task's own: a task
+    // starting now gets the policy as it is now; one with its own Computer has
+    // it over the Computer it started on (effectiveTaskConfig).
     const computerField = manifest.params.find((field) => field.type === 'computer');
     const sources: Record<string, Exclude<ParamSource, 'start'>> = {};
     if (computerField) {
-      now[computerField.name] = computerOf(await this.deps.store.effectiveTaskConfig(project, record.id));
+      now[computerField.name] = computerOf(ownComputerSet(own[computerField.name])
+        ? await this.deps.store.effectiveTaskConfig(project, record.id)
+        : await this.deps.store.effectiveProjectConfig(project));
       const organizationPolicy = await this.deps.store.getOrganizationExecutionPolicy(project.organizationId ?? 'org_personal');
       sources[computerField.name] = ownComputerSet(own[computerField.name]) ? 'task'
         : Object.keys(computerOf(project.config)).length ? 'project'
@@ -6349,30 +6402,14 @@ export class KarmaxApi {
     return effective;
   }
 
-  /** A started task's run values: its start snapshot, else what its Temporal
-   *  run started with (tasks started before snapshots, sub-tasks), else none. */
+  /** A started task's run values: its start record, else what its first
+   *  Temporal run started with (tasks started before start records), else none.
+   *  Only read: the record is written when a run starts (buildStart). */
   private async runParamValues(taskId: string, manifest: WorkflowManifest): Promise<ValueMap | undefined> {
-    const raw = await this.deps.store.kvGet(startParamsKey(taskId));
-    if (raw) {
-      try { return (JSON.parse(raw) as { values: ValueMap }).values; } catch { /* read the run instead */ }
-    }
-    const input = await this.startedInput(taskId);
+    const start = await this.deps.store.taskStart(taskId);
+    if (start) return start.values as ValueMap;
+    const input = await firstRunInput(this.deps.client, taskId);
     return input ? inputParamValues(manifest, input) : undefined;
-  }
-
-  /** The input a task's current Temporal run started with: the first event of
-   *  its history. Undefined once Temporal no longer has it. */
-  private async startedInput(taskId: string): Promise<TaskInput | undefined> {
-    try {
-      const client = this.deps.client;
-      const response = await withTimeout(client.workflowService.getWorkflowExecutionHistory({
-        namespace: client.options.namespace, execution: { workflowId: taskId }, maximumPageSize: 1 }), 3_000);
-      const payload = response.history?.events?.[0]?.workflowExecutionStartedEventAttributes?.input?.payloads?.[0];
-      const input = payload ? defaultPayloadConverter.fromPayload<TaskInput>(payload) : undefined;
-      return input && typeof input === 'object' && input.taskId === taskId ? input : undefined;
-    } catch {
-      return undefined;
-    }
   }
 
   private async projectDraftView(record: TaskRecord, group?: { committedAttemptId?: string }, token?: string): Promise<TaskView> {

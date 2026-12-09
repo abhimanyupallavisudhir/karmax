@@ -197,9 +197,11 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { manifest, roleCeiling } from '../contrib/manifests.js';
 import { assembleTaskInput } from '../platform/params.js';
+import { inputParamValues } from '../platform/effective-params.js';
+import { startedLandingAuthority } from '../platform/task-start.js';
 import { childComputer, childPriceBy, inheritedAgent, subTaskParams } from '../platform/agent-params.js';
 import { allows, attenuate, CHILD_TASK_CEILING, IRREVERSIBLE_CAPABILITIES, withoutCapabilities } from '../platform/capabilities.js';
-import { Provider, Message, TaskInput, TaskView, AgentRole, remotePolicyOf, landingAuthorityOf, type Repository, type TaskPullRequest,
+import { Provider, Message, TaskInput, TaskView, AgentRole, remotePolicyOf, type Repository, type TaskPullRequest,
   type GitHubMergeAuthorization, type GithubLandingParticipant, type LandingAuthority, type UpstreamProposal, type SubTaskRequest, type SubTaskResponse, type TaskRecord, type WorldHandleRef, type AdoptedRepositories, type KeptWorkspace, type FileRef, type ImageRef } from '../domain/types.js';
 import { newId } from '../util/id.js';
 import { SIG_AGENT_TURN_STATE } from '../workflows/names.js';
@@ -2663,7 +2665,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         ? { _githubAccountId: humanDelegation.externalIdentities.githubAccountId } : {}),
     }));
     child = (await store.getTask(child.id))!;
-    return {
+    const input: TaskInput = {
       taskId: child.id,
       projectId: args.projectId,
       title: args.title,
@@ -2684,6 +2686,10 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       delegationId: humanDelegation?.id,
       authorizationProfile: DELEGATED_PROFILE,
     };
+    // What its later runs keep and its Parameters show, as for any task (buildStart).
+    const childManifest = manifest(child.workflow);
+    if (childManifest) (await store.claimTaskStart(child.id, inputParamValues(childManifest, input), 'start'));
+    return input;
   }
 
   const activities = {
@@ -2727,10 +2733,14 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       const projectId = args.projectId ?? (await store.getTask(args.taskId))?.projectId;
       const project = projectId ? (await store.getProject(projectId)) : undefined;
       // The workflow passes the provider its task had when it started. A new
-      // world goes where the task's Computer (else its project's, else its
-      // organization's default) says now: someone may have picked another
-      // provider, or the default may have become "Any", since then.
-      const current = project ? (await store.effectiveTaskConfig(project, args.taskId)).worldProvider : undefined;
+      // world goes where the task's Computer says: its own, else the one it
+      // started on (effectiveTaskConfig) — someone may have picked another
+      // provider since. A task that never got a machine has none to keep: its
+      // first goes where its project's or organization's default says now,
+      // which may have become "Any" since (1d9fcff3: a task started while
+      // tavya.io defaulted to an E2B the organization never connected).
+      const current = project ? (await store.effectiveTaskConfig(project, args.taskId,
+        { asStarted: Boolean(await store.currentWorld(args.taskId)) })).worldProvider : undefined;
       const kind = (isCloudProvider(args.kind) && isCloudProvider(current) ? current : args.kind) as WorldKind;
       // A task without a computer (wiki features/computerless-tasks): nothing to
       // allocate, clone, restore or bill, so no lease, no compute wait and no
@@ -6984,8 +6994,10 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       const workflowMinor = Number(String(task.workflowVersion ?? '').split('.')[1] ?? 0);
       const intentAuthorizedLanding = workflowMinor >= 16;
       const fairLanding = workflowMinor >= 20;
-      const landingAuthority = options?.authority
-        ?? landingAuthorityOf((await store.effectiveProjectConfig(task.projectId)));
+      // Its own landing authority, as it started (domain/task-start.ts): never
+      // the Task defaults of now, which the run's own checks before landing do
+      // not see either.
+      const landingAuthority = options?.authority ?? (await startedLandingAuthority(store, deps.client, task));
       const observeOnly = intentAuthorizedLanding && options?.mode === 'observe';
       const participantPreflight = workflowMinor >= 21 && options?.mode === 'preflight';
       const claimProviderOnly = workflowMinor >= 21 && options?.mode === 'claim-provider';
