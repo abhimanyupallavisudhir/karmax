@@ -132,3 +132,12 @@ wiki's `ops/performance-history`, "Replay time".
 `resource-sync-400k-2026-12-07.json`: `scripts/bench-resource-sync.ts` on 400k files, master `e703c76b` against
 fast sync (task #1293): "Bringing in sub-tasks' data" 263.5 → 67.6 s, "Bringing in newer data" for an untouched copy
 286.1 → 1.5 s. Wiki `features/resource-storage` § Fast sync, `reviews/2026-12-07-data-sync`.
+
+## Files → Drive native restic reader (files-drive-reader-*)
+
+`files-drive-reader-2026-12-09.json`: `scripts/bench-files-drive-reader.ts` on the seeded corpus of
+`scripts/files-drive-corpus.ts` (1.6M files, 202 GB, a 100k-file folder, a 5 GiB file; a second snapshot changes 8k
+files), restic binary (`KARMAX_RESTIC_NATIVE=0`) against the native reader, cold and warm, median of 3 (task #1347).
+[Results](files-drive-reader-2026-12-09.json): 1 MiB at the end of the 5 GiB file 50.3 → 3.2 s cold, 15.0 → 0.033 s
+warm; offline manifest of a 20k-file folder 127.5 → 3.2 s cold. Wiki `features/resource-storage` § Measured (native
+reader), `planned/files-drive`.
