@@ -1,3 +1,4 @@
+import { agentBundlePath, bundleAgentBranches, restoreAgentBranches } from './agent-checkout.js';
 import { hostedCloneCredential, isHostedRepository } from './hosted-git.js';
 import { isAnyProvider, machineShape, normalizeComputer } from '../domain/computer.js';
 import { diskHolding, providerLabel } from '../domain/computer-limits.js';
@@ -132,6 +133,8 @@ export class WorldCheckpointService {
     const linked = (await this.store.listProjectRepositories(projectId));
     const organizationRepositories = (await this.store.listRepositories(project.organizationId));
     const files: Array<{ repo: string; path: string; deleted?: boolean; readPath?: string }> = [];
+    /** Agent-branch bundles: regenerated each time, so not what makes a world dirty. */
+    const bundles = new Set<string>();
     const repos: WorldCheckpoint['repos'] = [];
     const resourceRefs = await this.resources?.checkpoint(handle, options.checkContinue) ?? [];
     await options.checkContinue?.();
@@ -160,6 +163,13 @@ export class WorldCheckpointService {
         }
       }
       const head = await world.exec('git', ['rev-parse', 'HEAD'], { cwd: repo.root });
+      // Concurrent agents' branches travel with the world (their unlanded work).
+      const checkoutPath = repo.root === world.handle.root ? '.' : repo.name;
+      const carried = await bundleAgentBranches(world, repo, agentBundlePath(checkoutPath));
+      if (carried.bundled) {
+        bundles.add(agentBundlePath(checkoutPath));
+        files.push({ repo: '', path: agentBundlePath(checkoutPath), readPath: agentBundlePath(checkoutPath) });
+      }
       const source = worldRepoSource(repo);
       const name = await world.exec('git', ['config', 'user.name'], { cwd: repo.root });
       const email = await world.exec('git', ['config', 'user.email'], { cwd: repo.root });
@@ -174,7 +184,9 @@ export class WorldCheckpointService {
         branch: repo.branch, headSha: head.code === 0 ? head.stdout.trim() : undefined,
         base: repo.base, ...(repo.target ? { target: repo.target } : {}),
         ...(repo.targetPinned !== undefined ? { targetPinned: repo.targetPinned } : {}),
-        ...(repo.role ? { role: repo.role } : {}) });
+        ...(repo.role ? { role: repo.role } : {}),
+        ...(carried.branches.length ? { agentBranches: carried.branches } : {}),
+        ...(carried.bundled ? { agentBundle: agentBundlePath(checkoutPath) } : {}) });
     }
     // Files outside every checkout are task output too: all of a world without
     // repositories, and whatever sits beside nested checkouts (a world that
@@ -197,7 +209,7 @@ export class WorldCheckpointService {
     };
     // Git cleanliness alone is insufficient: resources, runtime settings and a
     // previous dirty delta must also agree before reusing portable recovery data.
-    const cleanFingerprint = files.length === 0 ? sha256(Buffer.from(JSON.stringify(manifest))) : undefined;
+    const cleanFingerprint = files.every((file) => bundles.has(file.path)) ? sha256(Buffer.from(JSON.stringify(manifest))) : undefined;
     const clean = handle.meta?.cleanCheckpoint as { id?: string; fingerprint?: string } | undefined;
     if (options.reuseClean && cleanFingerprint && clean?.id === handle.checkpointId && clean?.fingerprint === cleanFingerprint) {
       const previous = await this.store.getWorldCheckpoint(clean.id!);
@@ -630,6 +642,12 @@ export class WorldCheckpointService {
         else writes.push([relative, file]);
       }
       await writeDeltaFiles(world, writes);
+      for (const [index, manifestRepo] of checkpoint.repos.entries()) {
+        const restoredRepo = worldRepos(world.handle)[index];
+        if (!manifestRepo.agentBranches?.length || !restoredRepo) continue;
+        const lost = await restoreAgentBranches(world, restoredRepo, manifestRepo.agentBranches, manifestRepo.agentBundle);
+        if (lost.length) world.handle.warnings = [...(world.handle.warnings ?? []), agentBranchesLost(lost)];
+      }
       const runtime = await activateProjectRuntime({ world, store: this.store, projectId: checkpoint.projectId,
         taskId: checkpoint.worldId, selection: environment, resources: this.resources,
         services: checkpoint.services, runSetupIfUnbuilt: true });
@@ -719,6 +737,13 @@ export class WorldCheckpointService {
     }
     await writeDeltaFiles(world, writes, options.signal);
     options.signal?.throwIfAborted();
+    // Concurrent agents' unlanded work, on the fork's own branches.
+    for (const repo of checkpoint.repos) {
+      const destination = destinations.get(repo.checkoutPath === '.' ? worldRepos(world.handle)[0]!.name : repo.checkoutPath);
+      if (!repo.agentBranches?.length || !destination) continue;
+      const lost = await restoreAgentBranches(world, destination, repo.agentBranches, repo.agentBundle);
+      if (lost.length) world.handle.warnings = [...(world.handle.warnings ?? []), agentBranchesLost(lost)];
+    }
   }
 
   /** A checkpoint's files in order, chunked or legacy. Each file's bytes are
@@ -771,6 +796,10 @@ export class WorldCheckpointService {
 interface RestoredFile { repo: string; path: string; deleted?: true; link?: string; executable?: true; content?: () => AsyncIterable<Buffer> }
 
 const noticeKey = (taskId: string) => `checkpoint-notice:${taskId}`;
+
+function agentBranchesLost(branches: string[]): string {
+  return `Unlanded work of called-in agents could not be restored: ${branches.join(', ')}. Their branches start again from the task's branch.`;
+}
 const taskNoticeKey = (taskId: string) => `task-notice:${taskId}`;
 
 function refusalNotice(error: CheckpointRefusedError): string {
