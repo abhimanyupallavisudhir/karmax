@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest';
-import { EDGE_SCRIPT, bundleRepositoryEdge, cloudflareAccount, deployRepositoryEdge } from '../src/ops/repository-edge-deploy.js';
-import { EDGE_MARKER } from '../src/edge/resource-repository-worker.js';
+import { EDGE_SCRIPT, bundleRepositoryEdge, cloudflareAccount, deployRepositoryEdge, edgeBuild } from '../src/ops/repository-edge-deploy.js';
+import { EDGE_MARKER } from '../src/edge/markers.js';
 
 const ACCOUNT = '35e42bcea7b0b9f09dce2860d587d418';
 
@@ -23,17 +23,22 @@ it('bundles the Worker as one web-standard module', async () => {
 it('uploads the Worker with only tavya\'s URL, and serves it on workers.dev once the route is live', async () => {
   const calls: Array<{ method: string; path: string; body?: unknown }> = [];
   // The new route answers Cloudflare's 404 at first, then alternates for a while (measured), then the Worker.
-  const route = ['404', 'worker', '404', 'worker', 'worker', 'worker', 'worker', 'worker'];
+  // An answer without the new build (the Worker before this upload) does not count.
+  const route = ['404', 'worker', '404', 'old', 'worker', 'worker', 'worker', 'worker', 'worker'];
+  let build = '';
   const fake: typeof fetch = async (input, init) => {
     if (String(input) === `https://${EDGE_SCRIPT}.tavya.workers.dev/`) {
       calls.push({ method: 'GET', path: 'edge /' });
-      return route.shift() === 'worker' ? new Response(`${EDGE_MARKER}\n`) : new Response('There is nothing here yet', { status: 404 });
+      const next = route.shift();
+      return next === 'worker' ? new Response(`${EDGE_MARKER}\nbuild ${build}\n`) : next === 'old' ? new Response(`${EDGE_MARKER}\n`)
+        : new Response('There is nothing here yet', { status: 404 });
     }
     const path = String(input).replace(`https://api.cloudflare.com/client/v4/accounts/${ACCOUNT}/workers`, '');
     let body: unknown;
     if (init?.body instanceof FormData) {
       body = { metadata: JSON.parse(await (init.body.get('metadata') as Blob).text()),
         module: await (init.body.get('worker.js') as Blob).text() };
+      build = (body as { metadata: { bindings: Array<{ name: string; text: string }> } }).metadata.bindings.find((b) => b.name === 'BUILD')!.text;
     } else if (typeof init?.body === 'string') body = JSON.parse(init.body);
     expect(new Headers(init?.headers).get('authorization')).toBe('Bearer cf-token');
     calls.push({ method: init?.method ?? 'GET', path, ...(body ? { body } : {}) });
@@ -43,12 +48,13 @@ it('uploads the Worker with only tavya\'s URL, and serves it on workers.dev once
   const url = await deployRepositoryEdge({ apiToken: 'cf-token', accountId: ACCOUNT, origin: 'https://tavya.io/', fetch: fake, readyIntervalMs: 1 });
   expect(url).toBe(`https://${EDGE_SCRIPT}.tavya.workers.dev`);
   expect(calls.map((call) => `${call.method} ${call.path}`)).toEqual([`PUT /scripts/${EDGE_SCRIPT}`, 'GET /subdomain',
-    `POST /scripts/${EDGE_SCRIPT}/subdomain`, ...Array(8).fill('GET edge /')]);
+    `POST /scripts/${EDGE_SCRIPT}/subdomain`, ...Array(9).fill('GET edge /')]);
   expect(route).toEqual([]); // five answers in a row, after the last 404
   const upload = calls[0]!.body as { metadata: { main_module: string; bindings: unknown[] }; module: string };
   expect(upload.metadata.main_module).toBe('worker.js');
-  // No secret and no bucket: tavya decides every upload and signs where it goes.
-  expect(upload.metadata.bindings).toEqual([{ type: 'plain_text', name: 'ORIGIN', text: 'https://tavya.io' }]);
+  // No secret and no bucket: tavya decides every upload and signs where it goes. And its build, which `/` shows.
+  const origin = { type: 'plain_text', name: 'ORIGIN', text: 'https://tavya.io' } as const;
+  expect(upload.metadata.bindings).toEqual([origin, { type: 'plain_text', name: 'BUILD', text: edgeBuild(upload.module, [origin]) }]);
   expect(upload.module).toContain('resource-repositories/');
   expect(calls[2]!.body).toEqual({ enabled: true, previews_enabled: false });
 });

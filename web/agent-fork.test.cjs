@@ -146,9 +146,8 @@ const source = {
 const chip = resumeChosenInner({ taskId: 'task_source', role: 'do' }, source);
 ok(chip.includes('<a class="af-resume-source" data-spa href="/acme/p1/tasks/42"'), 'the "fork of" text links to the source task');
 ok(chip.includes('>#42 Ship &lt;billing&gt;</a>'), 'the link carries the task number and escaped title');
-ok(chip.includes('class="af-resume-reuse-model"') && chip.includes('Re-use same AI model'), 'known task offers model reuse');
-ok(!chip.includes('class="af-resume-reuse-model" checked'), 'model reuse starts unchecked');
-ok(resumeChosenInner({ taskId: 'missing' }).includes('af-resume-reuse-model'), 'saved forks can reuse a source outside the current task list');
+// A fork starts on its source's agent; the model field is where to change it (#1339).
+ok(!chip.includes('af-resume-reuse-model') && !chip.includes('Re-use same AI model'), 'no separate model-reuse option');
 ok(chip.includes('class="af-resume-clear"'), 'the chip keeps its clear button');
 ok(chip.includes('class="af-resume-reauthorize"') && chip.includes('Re-authorize previous grants?'), 'a source with known grants offers to re-authorize them');
 // An authorized agent one may call: its authorization, granted without approval, lowerable in the form.
@@ -241,6 +240,9 @@ global.Event = class Event { constructor(type) { this.type = type; } };
 let picker;
 global.openTaskPicker = (config) => { picker = config; };
 global.withEndedGrants = (task) => task; // read already (its record carries _endedGrants)
+// What this installation still offers is fork-agent-model.browser.test.ts's to check.
+global.availableForkAgent = (agent) => ({ spec: agent, note: '' });
+global.modelRefKey = (spec) => `${spec.provider}:${spec.model || ''}:${spec.effort || ''}`;
 global.ACTIVE_VIEW_QUERY = '-is:archived';
 eval(extractFn('wireAgentBox'));
 
@@ -254,7 +256,7 @@ picker.onPick({
   task: { id: 'task_source', num: 42, title: 'Source', projectId: 'p1' }, role: 'do',
   session: { id: 'session-1', provider: 'codex', model: 'gpt-source', effort: 'high' },
 });
-ok(ref.value === 'claude' && !ref.disabled, 'source selection leaves the destination agent editable, without overwriting its model');
+ok(ref.value === 'codex:gpt-source:high' && !ref.disabled, 'a picked source brings its agent, and the field stays editable (#1339)');
 ok(readResume(box)?.taskId === 'task_source', 'checked selection is collected as a task fork');
 ok(chosen.innerHTML.includes('href="/acme/p1/tasks/42"'), 'the picked source renders as a link even when the task list does not hold it');
 ok(!chosen.innerHTML.includes('af-resume-reauthorize'), 'a picked source without grants offers nothing to re-authorize');

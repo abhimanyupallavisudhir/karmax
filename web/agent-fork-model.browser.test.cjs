@@ -1,4 +1,4 @@
-// Real DOM coverage for model reuse, including serialization and stale requests.
+// Real DOM coverage for a fork starting on its source's agent, including serialization and stale requests.
 // Run: node web/agent-fork-model.browser.test.cjs
 const { chromium } = require('playwright');
 const fs = require('node:fs');
@@ -41,62 +41,47 @@ const assert = require('node:assert/strict');
       await page.locator('.af-resume-pick').click();
       await page.evaluate(({ source, role, session }) => window.forkTest.pick({ task: source, role, session }), { source, role, session });
     };
-    const reuse = page.locator('.af-resume-reuse-model');
     const pointer = role => ({ resumeFrom: { taskId: source.id, role } });
+    // A picked source brings its agent: the fork starts on what it forks (#1339).
     await page.locator('.af-resume-enabled').check();
     await pick('merge');
-    await reuse.waitFor();
-    assert.equal(await reuse.isChecked(), false);
-    assert.deepEqual(await read(), { ...original, ...pointer('merge') });
-    await reuse.check();
+    assert.equal(await page.locator('.af-resume-reuse-model').count(), 0, 'no separate model-reuse option');
     assert.deepEqual(await read(), { ...copied, ...pointer('merge') });
     assert.deepEqual(await page.evaluate(() => window.saved), await read(), 'copied fields reach autosave');
-    await reuse.uncheck();
-    assert.deepEqual(await read(), { ...original, ...pointer('merge') });
-    await reuse.check();
     await page.locator('.af-resume-clear').click();
     assert.deepEqual(await read(), original, 'clearing restores original controls');
     await pick('confirm', { provider: 'codex', model: 'gpt-6-sol' });
-    await reuse.check();
     assert.deepEqual(await read(), { provider: 'codex', model: 'gpt-6-sol', ...pointer('confirm') }, 'absent effort clears previous effort');
     await pick('do', { provider: 'opencode' });
-    assert.deepEqual(await read(), { ...original, ...pointer('do') }, 'switching source withdraws copied values');
-    await reuse.check();
-    assert.deepEqual(await read(), { provider: 'opencode', ...pointer('do') }, 'absent model clears previous model');
+    assert.deepEqual(await read(), { provider: 'opencode', ...pointer('do') }, 'switching source brings the new one; absent model clears the model');
     await page.locator('.af-resume-enabled').uncheck();
     assert.deepEqual(await read(), original);
     await page.locator('.af-resume-enabled').check();
     await pick();
-    await reuse.check();
     await page.locator('.af-ref').fill('codex:gpt-6-astra');
-    assert.equal(await reuse.isChecked(), false, 'manual edits release the reuse selection');
     await page.locator('.af-resume-clear').click();
     assert.equal((await read()).model, 'gpt-6-astra', 'clearing preserves manual edits');
-    // A prefilled fork has no cached picker session; fetch the selected role.
-    await page.evaluate(({ source, original }) => {
+    // A pick without its session metadata reads the selected role's.
+    await page.evaluate((original) => {
       const t = window.forkTest;
-      document.querySelector('#app').innerHTML = t.renderAgentField({ role: 'do' }, { ...original, resumeFrom: { taskId: source.id, role: 'confirm' } }, {});
+      document.querySelector('#app').innerHTML = t.renderAgentField({ role: 'do' }, original, {});
       t.S.tasks = []; // Archived source is absent from the current task list.
       t.wireAgentBox(document.querySelector('.agent-field')); t.defer();
-    }, { source, original });
-    await reuse.check();
+    }, original);
+    await page.locator('.af-resume-enabled').check();
+    await pick('confirm', null);
     await page.evaluate(copied => window.resolveSource({ do: { provider: 'opencode' }, confirm: copied }), copied);
     await page.waitForFunction(() => document.querySelector('.af-ref').value.startsWith('codex:'));
     assert.deepEqual(await read(), { ...copied, ...pointer('confirm') });
-    await reuse.uncheck();
-    await reuse.check();
+    await pick('confirm', null);
     await page.locator('.af-resume-clear').click();
     await page.evaluate(copied => window.resolveSource({ confirm: copied }), copied);
     assert.deepEqual(await read(), original, 'late source fetch cannot change a cleared fork');
     await pick('confirm', null);
-    await reuse.check();
     await page.evaluate(() => window.resolveSource({}));
-    await page.waitForFunction(() => !document.querySelector('.af-resume-reuse-model').checked);
     assert.deepEqual(await read(), { ...original, ...pointer('confirm') }, 'missing metadata leaves the selection intact');
-    assert.match(await page.locator('.toast.err').last().innerText(), /unavailable/);
-    // The Fork button opens the form with only the source ({resumeFrom}): the
-    // field shows the model the task inherits, not the harness's bare default,
-    // and that is what the fork keeps.
+    // A spec naming only its source (a draft saved before #1339) shows the
+    // agent it inherits, not the harness's bare default: that is what it keeps.
     const inheritedAgent = { provider: 'opencode', model: 'openrouter/z-ai/glm-5', effort: 'high' };
     await page.evaluate(({ source, inheritedAgent }) => {
       const t = window.forkTest;
@@ -105,7 +90,7 @@ const assert = require('node:assert/strict');
       t.wireAgentBox(document.querySelector('.agent-field'));
     }, { source, inheritedAgent });
     assert.doesNotMatch(await page.locator('.agent-field').innerText(), /Default model/);
-    assert.deepEqual(await read(), { ...inheritedAgent, ...pointer('do') }, 'a fork runs on the inherited agent');
+    assert.deepEqual(await read(), { ...inheritedAgent, ...pointer('do') });
     // Forking an Avatar one may call acts with its authorization: the agent's
     // Authorization row says so, and stops saying so once the fork is cleared.
     await page.evaluate(({ original }) => {
@@ -122,11 +107,11 @@ const assert = require('node:assert/strict');
     assert.equal(await authority.evaluate((el) => el.classList.contains('acts-for-avatar')), true);
     assert.match(await authority.locator('.aa-summary').innerText(), /Writer/);
     assert.match(await page.locator('.af-resume-chosen').innerText(), /✦ Authorized agent/);
-    assert.deepEqual(await read(), { ...original, ...pointer('do') });
+    assert.deepEqual(await read(), { ...copied, ...pointer('do') });
     await page.locator('.af-resume-clear').click();
     assert.equal(await authority.evaluate((el) => el.classList.contains('acts-for-avatar')), false);
     assert.match(await authority.locator('.aa-summary').innerText(), /Same as Agent/);
     assert.deepEqual(errors, []);
-    console.log('PASS: model reuse copies and serializes exact role settings; undo, missing values, manual edits, and stale responses');
+    console.log('PASS: a picked source brings its exact role settings; undo, missing values, manual edits, and stale responses');
   } finally { await browser.close(); }
 })().catch(error => { console.error(error); process.exitCode = 1; });

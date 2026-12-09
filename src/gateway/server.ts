@@ -83,6 +83,7 @@ import { LOCAL_WORLD_KINDS, NO_COMPUTER, browseViaOf, isComputerless, machineSha
 import { projectSettingsFor, globalSettingsFor, settingsToProjectConfig, resolveParams, effectiveRepos } from '../platform/params.js';
 import { defaultProvider } from '../agent/adapters.js';
 import { exportLocalOpenCodeSession } from '../agent/fork-at.js';
+import { forkedAgent } from '../domain/forks.js';
 import { hostAcpSessionFile, readHostAcpSession } from '../agent/remote-acp.js';
 import { isMessagesSession } from '../agent/messages-session.js';
 import { validAcpSessionId } from '../agent/remote-process.js';
@@ -8632,7 +8633,9 @@ export class Gateway {
         const view = await api.getTaskView(token, id).catch(liveViewUnavailable);
         const agents = view?.agents;
         const transcriptRoles = (view?.transcripts ?? []).map((transcript) => transcript.role);
-        const roles = [...new Set(['do', 'merge', ...(RESOLVE_AGENT_ENABLED ? ['resolve'] : []), 'confirm', ...transcriptRoles])];
+        // Agents called in with @ (Agent 1…) keep sessions of their own: forkable too.
+        const participantRoles = (view?.participants ?? []).map((participant) => participant.key);
+        const roles = [...new Set(['do', 'merge', ...(RESOLVE_AGENT_ENABLED ? ['resolve'] : []), 'confirm', ...transcriptRoles, ...participantRoles])];
         const out: Record<string, { id: string; home?: string; provider?: string; model?: string; effort?: AgentSpec['effort'];
           exportId?: string; downloadable?: boolean; generated?: boolean; filename?: string;
           downloadUrl?: string; requiredCodexVersion?: string; exportError?: string }> = {};
@@ -8653,10 +8656,16 @@ export class Gateway {
               effort = m.effort || undefined;
             } catch { /* ignore */ }
           }
-          const spec = agents?.[role];
+          const spec = agents?.[role] ?? view?.participants?.find((participant) => participant.key === role)?.spec;
+          // What a fork of it starts on (`forkedAgent`): the model and effort
+          // that ran the session, never another harness's.
+          const ranAs = (harness: string | undefined) => harness ? forkedAgent(
+            { provider: harness as Provider, ...(provider === harness ? { model, effort } : {}) },
+            spec) : undefined;
           const openCode = await storedOpenCodeSession(store, id, role);
           if (openCode) {
-            out[role] = { id: openCode.id, provider: 'opencode', ...(model ? { model } : {}), ...(effort ? { effort } : {}),
+            const ran = ranAs('opencode');
+            out[role] = { id: openCode.id, provider: 'opencode', ...(ran?.model ? { model: ran.model } : {}), ...(ran?.effort ? { effort: ran.effort } : {}),
               ...(home ? { home } : {}), ...(openCode.available ? { downloadable: true, filename: `opencode-${openCode.id}.json` } : {}) };
             continue;
           }
@@ -8684,13 +8693,14 @@ export class Gateway {
                 downloadUrl: `/api/tasks/${encodeURIComponent(id)}/conversation.jsonl?role=${encodeURIComponent(role)}&exportId=${exportId}` };
             }
             if (!s && !exportId) continue;
+            const ran = ranAs(resolvedProvider);
             out[role] = {
               id: s ?? exportId!,
               ...exportMetadata,
               ...((stored.home ?? home) ? { home: stored.home ?? home } : {}),
               ...(resolvedProvider ? { provider: resolvedProvider } : {}),
-              ...(spec?.model || model ? { model: spec?.model ?? model } : {}),
-              ...(spec?.effort || effort ? { effort: spec?.effort ?? effort } : {}),
+              ...(ran?.model ? { model: ran.model } : {}),
+              ...(ran?.effort ? { effort: ran.effort } : {}),
               ...(exportId ? { ...(!metadataOnly ? { exportId } : {}), downloadable: true, ...(generated ? { generated: true } : {}) } : {}),
             };
           } catch (error) {

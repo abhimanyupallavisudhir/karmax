@@ -737,6 +737,22 @@ cmd_deploy_artifact_edge() {
   note 'Saved Review files are now served from the edge.'
 }
 
+# Every edge Worker this installation runs (the artifact edge, the resource
+# edge, agent mail: those whose URL or domain .turnkey.env records), brought to
+# the release that runs: each is bundled from it and uploaded only when its
+# build differs from the live Worker's (wiki features/edge-worker-deploy).
+# Deploy runs it after every production update, with the token on stdin.
+# Takes CLOUDFLARE_API_TOKEN (Workers Scripts: Edit) from the environment and
+# stores it nowhere. Never edits .turnkey.env nor restarts the app: a Worker
+# whose URL moved is for its own deploy-*-edge command.
+cmd_deploy_edge() {
+  need_docker
+  [ -f "$ENV_FILE" ] || die 'this instance is not configured'
+  [ -n "${CLOUDFLARE_API_TOKEN:-}" ] || die 'set CLOUDFLARE_API_TOKEN (Workers Scripts: Edit)'
+  dc run --rm --no-deps -T -e CLOUDFLARE_API_TOKEN -e CLOUDFLARE_ACCOUNT_ID app npm run --silent deploy-edge < /dev/null \
+    || die 'an edge Worker is not on this release; see above'
+}
+
 cmd_backup() {
   need_docker
   [ -f "$ENV_FILE" ] || die 'this instance is not configured'
@@ -1327,6 +1343,8 @@ Usage: ./deploy/karmax COMMAND
                                Deploy the Cloudflare Email Worker agent mail arrives through
   deploy-artifact-edge         Deploy the Cloudflare Worker that serves saved Review files
                                (needs CLOUDFLARE_API_TOKEN), and use it
+  deploy-edge                  Bring every edge Worker above to this release, uploading only
+                               those that changed (needs CLOUDFLARE_API_TOKEN)
   configure-backups s3://BUCKET/PREFIX https://ENDPOINT PUBLIC_KEY
                                Stream PostgreSQL WAL and base backups off-host (key in
                                KARMAX_PG_BACKUP_ACCESS_KEY_ID / _SECRET_ACCESS_KEY)
@@ -1356,6 +1374,7 @@ case "$command" in
   deploy-repository-edge) cmd_deploy_repository_edge "$@" ;;
   deploy-agent-mail-edge) cmd_deploy_agent_mail_edge "$@" ;;
   deploy-artifact-edge) cmd_deploy_artifact_edge "$@" ;;
+  deploy-edge) cmd_deploy_edge "$@" ;;
   configure-backups) cmd_configure_backups "$@" ;;
   pg-restore) cmd_pg_restore "$@" ;;
   down) need_docker; [ -f "$ENV_FILE" ] || die 'not configured'; dc down ;;

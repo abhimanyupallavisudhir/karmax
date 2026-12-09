@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import http from 'node:http';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { signArtifactEdgeToken, type ArtifactEdgeClaims } from '../src/edge/artifact-edge-token.js';
+import { ARTIFACT_EDGE_MARKER } from '../src/edge/markers.js';
 import { startArtifactEdge, type ArtifactEdgeServer } from './helpers/artifact-edge-workerd.js';
 
 /**
@@ -20,11 +21,12 @@ const FILE = crypto.randomBytes(512 * 1024 + 17);
 const SHA = crypto.createHash('sha256').update(FILE).digest('hex');
 const ORIGIN = 'https://tavya.example';
 const OBJECT = 'artifacts/o/p/t/review-1/u';
+const BUILD = 'b'.repeat(64);
 
 let edge: ArtifactEdgeServer;
 let port = 0;
 beforeAll(async () => {
-  edge = await startArtifactEdge({ objects: { [OBJECT]: FILE }, key: KEY, origin: `${ORIGIN}/` });
+  edge = await startArtifactEdge({ objects: { [OBJECT]: FILE }, key: KEY, origin: `${ORIGIN}/`, build: BUILD });
   port = Number(new URL(edge.url).port);
 }, 60_000);
 afterAll(() => edge?.close());
@@ -83,4 +85,10 @@ describe('the artifact edge Worker in workerd', () => {
     expect(wrong.body.length).toBeLessThan(FILE.length);
     expect(FILE.subarray(0, wrong.body.length).equals(wrong.body)).toBe(true);
   });
+});
+
+it('answers / with its marker and the build it was deployed as, which a deploy compares', async () => {
+  const answer = await get('/');
+  expect(answer.status).toBe(200);
+  expect(answer.body.toString()).toBe(`${ARTIFACT_EDGE_MARKER}\nbuild ${BUILD}\n`);
 });
