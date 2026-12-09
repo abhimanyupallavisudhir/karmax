@@ -1,4 +1,7 @@
-import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { ApplicationFailure } from '@temporalio/common';
+import { Worker, bundleWorkflowCode } from '@temporalio/worker';
+import { fileURLToPath } from 'node:url';
 import { bootHarness, type Harness } from './helpers/harness.js';
 import { TASK_QUEUE } from '../src/temporal/config.js';
 import { newId } from '../src/util/id.js';
@@ -17,39 +20,36 @@ import type { AgentCheckout, AgentLanded, AgentSettle } from '../src/domain/type
 describe('concurrent agents: the workflow (real Temporal, mock agents, stand-in checkouts)', () => {
   let h: Harness;
   /** What each stand-in answers next, and what it was asked. */
-  const fake = {
-    settle: [] as AgentSettle[],
-    land: [] as AgentLanded[],
-    freeMb: 8000 as number | undefined,
-    prepareFails: false,
-    calls: [] as Array<{ name: string; agent: string; at: number; from?: string }>,
+  // Keyed by task: a cancelled task of an earlier test may still be ending.
+  type Script = { settle: AgentSettle[]; land: AgentLanded[]; freeMb?: number; prepareFails?: boolean };
+  const scripts = new Map<string, Script>();
+  const calls: Array<{ taskId: string; name: string; agent: string; at: number; from?: string }> = [];
+  const script = (taskId: string, over: Partial<Script> = {}): Script => {
+    const made = { settle: [], land: [], freeMb: 8000, ...over };
+    scripts.set(taskId, made);
+    return made;
   };
-  beforeEach(() => {
-    fake.settle = [];
-    fake.land = [];
-    fake.freeMb = 8000;
-    fake.prepareFails = false;
-    fake.calls = [];
-  });
+  const callsOf = (taskId: string) => calls.filter((call) => call.taskId === taskId);
+  const of = (taskId: string): Script => scripts.get(taskId) ?? script(taskId);
   beforeAll(async () => {
     h = await bootHarness('mock', undefined, {
       agentCheckoutActivities: {
         async prepareAgentCheckout(args): Promise<AgentCheckout> {
-          fake.calls.push({ name: 'prepare', agent: args.agent, at: Date.now(), from: args.from });
-          if (fake.prepareFails) throw new Error('this world has no Git');
+          calls.push({ taskId: args.taskId, name: 'prepare', agent: args.agent, at: Date.now(), from: args.from });
+          if (of(args.taskId).prepareFails) throw ApplicationFailure.nonRetryable('this world has no Git');
           return { agent: args.agent, repos: [{ name: 'repo', root: `/tmp/${args.agent}/repo`, branch: `t-${args.agent}`, checkoutRoot: '/tmp/checkout' }],
             workdir: `/tmp/${args.agent}/repo` };
         },
         async settleAgentCheckout(args): Promise<AgentSettle> {
-          fake.calls.push({ name: 'settle', agent: args.agent, at: Date.now() });
-          return fake.settle.shift() ?? { state: 'nothing', files: [] };
+          calls.push({ taskId: args.taskId, name: 'settle', agent: args.agent, at: Date.now() });
+          return of(args.taskId).settle.shift() ?? { state: 'nothing', files: [] };
         },
         async landAgentCheckout(args): Promise<AgentLanded> {
-          fake.calls.push({ name: 'land', agent: args.agent, at: Date.now() });
-          return fake.land.shift() ?? { state: 'landed', files: ['a.txt'] };
+          calls.push({ taskId: args.taskId, name: 'land', agent: args.agent, at: Date.now() });
+          return of(args.taskId).land.shift() ?? { state: 'landed', files: ['a.txt'] };
         },
         async releaseAgentCheckout() {},
-        async worldFreeMemory() { return { freeMb: fake.freeMb }; },
+        async worldFreeMemory(args) { return { freeMb: of(args.taskId).freeMb }; },
       },
     });
   }, 60_000);
@@ -72,9 +72,9 @@ describe('concurrent agents: the workflow (real Temporal, mock agents, stand-in 
   it('an agent called while the main agent works starts at once, beside it, and its reply goes to its caller', async () => {
     const repo = await h.makeRepo('together');
     const taskId = newId('task');
-    const handle = await start(taskId, input({ taskId, repo, title: 'Together', prompt: 'Work.\n@sleep 4000\n@write a.txt :: x' }));
+    const handle = await start(taskId, input({ taskId, repo, title: 'Together', prompt: 'Work.\n@sleep 9000\n@write a.txt :: x' }));
     await expect.poll(async () => (await view(handle)).agentTurn?.state, { timeout: 20_000 }).toBe('running');
-    await callAgent1(handle, 'Look too.\n@sleep 1500\n@heard');
+    await callAgent1(handle, 'Look too.\n@sleep 3000\n@heard');
     // Both work at once: Agent 1 is running while the main agent still is.
     await expect.poll(async () => {
       const v = await view(handle);
@@ -87,7 +87,7 @@ describe('concurrent agents: the workflow (real Temporal, mock agents, stand-in 
     const reply = v.messages.find((m: any) => m.author === 'agent-1');
     expect(reply.to).toEqual(['user:ann']);
     // Its checkout started from HEAD: the main agent was working when it was called.
-    expect(fake.calls.find((c) => c.name === 'prepare')?.from).toBe('head');
+    expect(callsOf(taskId).find((c) => c.name === 'prepare')?.from).toBe('head');
     await expect.poll(async () => (await view(handle)).stage, { timeout: 30_000 }).toBe('review');
     v = await view(handle);
     // The main agent's reply follows Agent 1's (it ended later) and it was not woken by it.
@@ -105,20 +105,23 @@ describe('concurrent agents: the workflow (real Temporal, mock agents, stand-in 
     await expect.poll(async () => agent1(await view(handle))?.state, { timeout: 15_000 }).toBe('running');
     // Agent 1 tells the main agent something mid-turn (as notify posts it) ...
     await handle.signal('followUp', { id: 'a1-note', role: 'agent', author: 'agent-1', ts: Date.now(),
-      text: 'parse() now takes a stream.\n@heardlast', to: ['agent:do'] });
+      text: 'parse() now takes a stream.\n@say main heard the stream note', to: ['agent:do'] });
     // ... and Ann sends Agent 1 more, which it hears in the same turn.
     await handle.signal('followUp', { id: 'ann-more', role: 'user', author: 'user:ann', authorLabel: 'Ann', ts: Date.now(),
-      text: 'Also check b.\n@heardlast', to: ['agent:agent-1'] });
-    await expect.poll(async () => authored(await view(handle)), { timeout: 20_000 }).toContain('agent-1');
+      text: 'Also check b.\n@say agent 1 heard Ann live', to: ['agent:agent-1'] });
+    await expect.poll(async () => (await view(handle)).messages.some((m: any) => m.author === 'agent-1' && m.id !== 'a1-note'),
+      { timeout: 20_000 }).toBe(true);
     let v = await view(handle);
     const replies = v.messages.filter((m: any) => m.author === 'agent-1' && m.role === 'agent' && m.id !== 'a1-note');
     expect(replies).toHaveLength(1);
-    expect(replies[0].text).toContain('heard last: Ann: Also check b.');
+    expect(replies[0].text).toContain('agent 1 heard Ann live');
     // The main agent heard Agent 1 live, in the turn it was in.
     await expect.poll(async () => (await view(handle)).stage, { timeout: 30_000 }).toBe('review');
     v = await view(handle);
     const main = v.messages.filter((m: any) => m.role === 'agent' && !m.author);
-    expect(main[0].text).toContain('heard last: Agent 1: parse() now takes a stream.');
+    expect(main[0].text).toContain('main heard the stream note');
+    // ... and Agent 1 never acted on what was for the main agent.
+    expect(replies[0].text).not.toContain('main heard');
     await finish(handle);
   }, 60_000);
 
@@ -148,8 +151,7 @@ describe('concurrent agents: the workflow (real Temporal, mock agents, stand-in 
   it('work that merges cleanly lands only after the main agent\'s turn; the main agent is told live', async () => {
     const repo = await h.makeRepo('land');
     const taskId = newId('task');
-    fake.settle = [{ state: 'clean', files: ['b.txt', 'c.txt'] }];
-    fake.land = [{ state: 'landed', files: ['b.txt', 'c.txt'] }];
+    script(taskId, { settle: [{ state: 'clean', files: ['b.txt', 'c.txt'] }], land: [{ state: 'landed', files: ['b.txt', 'c.txt'] }] });
     const handle = await start(taskId, input({ taskId, repo, title: 'Land', prompt: 'Work.\n@sleep 4000\n@write a.txt :: x' }));
     await expect.poll(async () => (await view(handle)).agentTurn?.state, { timeout: 20_000 }).toBe('running');
     await callAgent1(handle, 'Add b and c.');
@@ -157,14 +159,14 @@ describe('concurrent agents: the workflow (real Temporal, mock agents, stand-in 
     await expect.poll(async () => agent1(await view(handle))?.landing, { timeout: 15_000 }).toEqual({ state: 'ready', files: 2, after: 'do' });
     let v = await view(handle);
     expect(v.agentTurn?.state).toBe('running');
-    expect(fake.calls.some((c) => c.name === 'land')).toBe(false);
-    expect(v.messages.find((m: any) => m.to?.includes('agent:do') && m.role === 'system')?.text)
+    expect(callsOf(taskId).some((c) => c.name === 'land')).toBe(false);
+    expect(v.messages.find((m: any) => m.to?.includes('agent:do') && m.role === 'system' && m.text.includes('is ready'))?.text)
       .toMatch(/^Agent 1's work is ready \(2 files, branch t-agent-1\): it lands in your checkout when your turn ends; `git merge t-agent-1` takes it now\.$/);
     await expect.poll(async () => (await view(handle)).messages.some((m: any) => m.text === "Agent 1's work landed · 2 files"), { timeout: 30_000 }).toBe(true);
     v = await view(handle);
     expect(agent1(v)?.landing).toBeUndefined();
     // It landed after the main agent's turn ended, before Review.
-    const landedAt = fake.calls.find((c) => c.name === 'land')!.at;
+    const landedAt = callsOf(taskId).find((c) => c.name === 'land')!.at;
     await expect.poll(async () => (await view(handle)).stage, { timeout: 30_000 }).toBe('review');
     const mainReply = (await view(handle)).messages.find((m: any) => m.role === 'agent' && !m.author);
     expect(landedAt).toBeGreaterThanOrEqual(mainReply.ts - 50);
@@ -174,11 +176,13 @@ describe('concurrent agents: the workflow (real Temporal, mock agents, stand-in 
   it('a conflict goes back to the agent whose work lands, which resolves it in another turn', async () => {
     const repo = await h.makeRepo('conflict');
     const taskId = newId('task');
-    fake.settle = [{ state: 'conflict', files: ['parser.ts'], conflicts: ['parser.ts'] }, { state: 'clean', files: ['parser.ts'] }];
+    script(taskId, { settle: [{ state: 'conflict', files: ['parser.ts'], conflicts: ['parser.ts'] }, { state: 'clean', files: ['parser.ts'] }] });
     const handle = await start(taskId, input({ taskId, repo, title: 'Conflict', prompt: 'Work.\n@write a.txt :: x' }));
     await expect.poll(async () => (await view(handle)).stage, { timeout: 20_000 }).toBe('review');
     await callAgent1(handle, 'Change the parser.\n@heardlast');
-    await expect.poll(async () => (await view(handle)).messages.filter((m: any) => m.author === 'agent-1').length, { timeout: 20_000 }).toBe(2);
+    // Its second reply goes to Ann once that turn has settled.
+    await expect.poll(async () => (await view(handle)).messages.filter((m: any) => m.author === 'agent-1').map((m: any) => m.to),
+      { timeout: 20_000 }).toEqual([[], ['user:ann']]);
     const v = await view(handle);
     const conflict = v.messages.find((m: any) => m.role === 'system' && m.text.includes('conflicts'));
     expect(conflict).toMatchObject({ to: ['agent:agent-1'] });
@@ -191,7 +195,7 @@ describe('concurrent agents: the workflow (real Temporal, mock agents, stand-in 
     // In Review its work waits: the proposal does not change under the reviewer.
     expect(v.stage).toBe('review');
     expect(agent1(v)?.landing).toMatchObject({ state: 'ready', files: 1 });
-    expect(fake.calls.some((c) => c.name === 'land')).toBe(false);
+    expect(callsOf(taskId).some((c) => c.name === 'land')).toBe(false);
     await finish(handle);
   }, 60_000);
 
@@ -203,9 +207,9 @@ describe('concurrent agents: the workflow (real Temporal, mock agents, stand-in 
     await callAgent1(handle, 'Long job.\n@sleep 60000');
     await expect.poll(async () => (await view(handle)).waitingFor, { timeout: 20_000 })
       .toMatchObject({ kind: 'subagent', summary: 'Review after Agent 1', participant: 'agent-1' });
+    await expect.poll(async () => agent1(await view(handle))?.state, { timeout: 10_000 }).toBe('running');
     let v = await view(handle);
     expect(v.stage).toBe('do');
-    expect(agent1(v)?.state).toBe('running');
     await handle.signal('stopAgent', { key: 'agent-1', by: 'user:ann', byLabel: 'Ann' });
     await expect.poll(async () => (await view(handle)).stage, { timeout: 20_000 }).toBe('review');
     v = await view(handle);
@@ -234,7 +238,7 @@ describe('concurrent agents: the workflow (real Temporal, mock agents, stand-in 
   it('a second live turn waits for memory, on its own chip, and starts when a turn ends', async () => {
     const repo = await h.makeRepo('memory');
     const taskId = newId('task');
-    fake.freeMb = 600;
+    script(taskId, { freeMb: 600 });
     const handle = await start(taskId, input({ taskId, repo, title: 'Memory', prompt: 'Work.\n@sleep 3000\n@write a.txt :: x' }));
     await expect.poll(async () => (await view(handle)).agentTurn?.state, { timeout: 20_000 }).toBe('running');
     await callAgent1(handle, 'Look.\n@heard');
@@ -253,7 +257,7 @@ describe('concurrent agents: the workflow (real Temporal, mock agents, stand-in 
   it('an agent whose own checkout cannot be made takes turns as before', async () => {
     const repo = await h.makeRepo('serial');
     const taskId = newId('task');
-    fake.prepareFails = true;
+    script(taskId, { prepareFails: true });
     const handle = await start(taskId, input({ taskId, repo, title: 'Serial', prompt: 'Work.\n@sleep 2500\n@write a.txt :: x' }));
     await expect.poll(async () => (await view(handle)).agentTurn?.state, { timeout: 20_000 }).toBe('running');
     await callAgent1(handle, 'Look.\n@heard');
@@ -266,6 +270,22 @@ describe('concurrent agents: the workflow (real Temporal, mock agents, stand-in 
     await finish(handle);
   }, 60_000);
 
+  it('a concurrent run replays deterministically: two agents, a landing, a hand-back, Review and Confirm', async () => {
+    const repo = await h.makeRepo('replay');
+    const taskId = newId('task');
+    script(taskId, { settle: [{ state: 'conflict', files: ['x.ts'], conflicts: ['x.ts'] }, { state: 'clean', files: ['x.ts'] }] });
+    const handle = await start(taskId, input({ taskId, repo, title: 'Replay', prompt: 'Work.\n@sleep 4000\n@write a.txt :: x' }));
+    await expect.poll(async () => (await view(handle)).agentTurn?.state, { timeout: 20_000 }).toBe('running');
+    await callAgent1(handle, 'Help.\n@sleep 500');
+    await handle.signal('followUp', { id: 'a1-ping', role: 'agent', author: 'agent-1', ts: Date.now(), text: 'ping', to: ['agent:do'] });
+    await expect.poll(async () => (await view(handle)).messages.some((m: any) => m.text === "Agent 1's work landed · 1 file"), { timeout: 40_000 }).toBe(true);
+    await expect.poll(async () => (await view(handle)).stage, { timeout: 40_000 }).toBe('review');
+    await handle.signal('confirm');
+    expect((await handle.result()).stage).toBe('done');
+    const workflowBundle = await bundleWorkflowCode({ workflowsPath: fileURLToPath(new URL('../src/workflows/index.ts', import.meta.url)) });
+    await Worker.runReplayHistory({ workflowBundle }, await handle.fetchHistory(), taskId);
+  }, 180_000);
+
   it('without the flag, a called agent still waits for the running turn (runs keep their mode)', async () => {
     const repo = await h.makeRepo('serial-run');
     const taskId = newId('task');
@@ -274,7 +294,7 @@ describe('concurrent agents: the workflow (real Temporal, mock agents, stand-in 
     await expect.poll(async () => (await view(handle)).agentTurn?.state, { timeout: 20_000 }).toBe('running');
     await callAgent1(handle, 'Look.\n@heard');
     await expect.poll(async () => agent1(await view(handle))?.state, { timeout: 10_000 }).toBe('queued');
-    expect(fake.calls).toEqual([]);
+    expect(callsOf(taskId)).toEqual([]);
     await finish(handle);
   }, 60_000);
 });
