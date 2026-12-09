@@ -4906,17 +4906,20 @@ async function softwareDevImpl(
   }
 
   /** The main agent's turn asked nothing while other agents still wait on their
-   * own pauses: the task waits for them (as for sub-tasks), serving whoever is
-   * called meanwhile, until the main agent has something to read, Open PR, a
-   * sub-task's news, or none of them waits any more. */
+   * own pauses: the task waits for them (as for sub-tasks), until the main
+   * agent has something to read, Open PR, a sub-task's news, or none of them
+   * waits or is queued any more. An agent whose wait just ended is queued, not
+   * waiting: it runs here before anything is decided, or its result (often
+   * for the main agent, which called it) would miss the report. */
   async function waitForAgents(): Promise<void> {
-    while (!cancelled && agentsWaiting() && !mainUnread() && !prRequested && !raises.length && !settled.length) {
+    const decided = () => cancelled || mainUnread() || prRequested || raises.length > 0 || settled.length > 0;
+    while (!decided() && (agentsWaiting() || agentsQueued())) {
+      if (agentsQueued()) { await runCalledAgents(); continue; }
       const version = participantWaitsVersion;
       status = 'waiting';
       waitingFor = agentsWaitView();
       await publish();
-      await waitServing(() => cancelled || !agentsWaiting() || mainUnread() || prRequested || raises.length > 0 || settled.length > 0
-        || participantWaitsVersion !== version);
+      await waitServing(() => decided() || agentsQueued() || !agentsWaiting() || participantWaitsVersion !== version);
     }
     waitingFor = undefined;
   }
@@ -6673,7 +6676,7 @@ Inspect the complete current diff and specifically compare its delta from the re
         // task's finished report while it waits. The task waits for it, as
         // for sub-tasks, and the main agent hears what it says to it
         // (PARTICIPANT_WAITS; #1260's report rule must not fire under it).
-        if (!prRequested && turnFinished && !turn.raise && !permanentCoordinator && !mainUnread() && agentsWaiting()
+        if (!prRequested && turnFinished && !turn.raise && !permanentCoordinator && !mainUnread() && (agentsWaiting() || agentsQueued())
           && patched(PARTICIPANT_WAITS)) {
           await waitForAgents();
           if (cancelled) return await abort();
