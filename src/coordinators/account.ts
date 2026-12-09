@@ -535,8 +535,16 @@ export async function accountCoordinator(input: { state?: AccountCoordinatorStat
     const compatible = accounts.filter((a) => req.allowed !== undefined
       ? req.allowed.includes(a.id) : a.provider === req.provider);
     const hold = holds.get(`${req.taskId}:${req.turnId}`);
-    // A credential has room and the scheduler is about to decide: the answer is a moment away.
-    if (scheduling && !hold && serveable(req) && !(req.allowed?.length === 0)) return { waiting: true, planning: true as const, reason: 'planning' };
+    // No login to spend (an empty allow-list: a model the credit pays for, or
+    // a provider with no accounts): the loop grants it at its next pass, with
+    // nothing to decide. It is still queued only because the loop is busy
+    // serving others, so it waits for nothing. Read as "no credential" it
+    // showed "Needs an … account" and parked the task's computer before every
+    // such turn (pramana#231, 2026-12-09).
+    if (serveable(req) && !pickFor(req)) return { waiting: false };
+    // A credential has room: the scheduler is about to decide, or the loop to
+    // serve it in arrival order. The answer is a moment away.
+    if (!hold && serveable(req)) return { waiting: true, planning: true as const, reason: 'planning' };
     if (hold?.status === 'held') return { waiting: true, reason: 'held', detail: 'Held for higher-priority work', ...(hold.until ? { heldUntil: hold.until } : {}) };
     // The scheduler reads every allowed login's windows as used up (its readings
     // and what was spent since), although none has been refused yet: that is a
