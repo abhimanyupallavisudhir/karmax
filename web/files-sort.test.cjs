@@ -9,18 +9,17 @@ const entries = [
   { name: 'file10.txt', kind: 'file', size: 10, modified: 3 },
   { name: 'file2.txt', kind: 'file', size: 300, modified: 9 },
   { name: 'link', kind: 'symlink' },
-  { name: 'my-files', kind: 'directory', pinned: true },
   { name: 'a', kind: 'directory', modified: 7 },
 ];
 const order = (sort) => FV.sortEntries(entries, sort).map((entry) => entry.name);
-// Pinned first, then folders, then natural name order (file2 before file10).
-assert.deepEqual(order(undefined), ['my-files', 'a', 'b', 'file2.txt', 'file10.txt', 'link']);
-assert.deepEqual(order({ key: 'name', dir: -1 }), ['my-files', 'b', 'a', 'link', 'file10.txt', 'file2.txt']);
+// Folders first, then natural name order (file2 before file10).
+assert.deepEqual(order(undefined), ['a', 'b', 'file2.txt', 'file10.txt', 'link']);
+assert.deepEqual(order({ key: 'name', dir: -1 }), ['b', 'a', 'link', 'file10.txt', 'file2.txt']);
 // What has no size or date goes last either way.
-assert.deepEqual(order({ key: 'size', dir: -1 }), ['my-files', 'a', 'b', 'file2.txt', 'file10.txt', 'link']);
-assert.deepEqual(order({ key: 'size', dir: 1 }), ['my-files', 'a', 'b', 'file10.txt', 'file2.txt', 'link']);
-assert.deepEqual(order({ key: 'modified', dir: -1 }), ['my-files', 'a', 'b', 'file2.txt', 'file10.txt', 'link']);
-assert.deepEqual(order({ key: 'modified', dir: 1 }), ['my-files', 'b', 'a', 'file10.txt', 'file2.txt', 'link']);
+assert.deepEqual(order({ key: 'size', dir: -1 }), ['a', 'b', 'file2.txt', 'file10.txt', 'link']);
+assert.deepEqual(order({ key: 'size', dir: 1 }), ['a', 'b', 'file10.txt', 'file2.txt', 'link']);
+assert.deepEqual(order({ key: 'modified', dir: -1 }), ['a', 'b', 'file2.txt', 'file10.txt', 'link']);
+assert.deepEqual(order({ key: 'modified', dir: 1 }), ['b', 'a', 'file10.txt', 'file2.txt', 'link']);
 assert.deepEqual(entries.map((entry) => entry.name)[0], 'b', 'sorting copies, never reorders its input');
 // A column first chosen: names A→Z, the newest and largest first.
 assert.equal(FV.firstDir('name'), 1);

@@ -467,3 +467,20 @@ it('dates data entries from their restic tree nodes, and a data mount by its ver
   const noData = await f.tokenFor(['project:read', 'repository:read']);
   expect((await (await f.get('site/data', noData)).json()).entries).toEqual([{ name: 'raw', kind: 'directory', mount: 'data' }]);
 });
+
+it('a file read whose Git cannot start rejects its `done` without an unhandled rejection', async () => {
+  // A thumbnail still being served when its repository's mirror is removed
+  // (files-views.browser.test.ts in CI): `git` fails to spawn at once, before
+  // the server awaits `done` after the stream ends.
+  const { catBlob } = await import('../src/world/git.js');
+  const unhandled: unknown[] = [];
+  const listener = (reason: unknown) => { unhandled.push(reason); };
+  process.on('unhandledRejection', listener);
+  try {
+    const blob = catBlob(path.join(os.tmpdir(), `no-such-mirror-${crypto.randomBytes(4).toString('hex')}`), '0'.repeat(40));
+    blob.stream.resume();
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    await expect(blob.done).rejects.toThrow(/ENOENT/);
+    expect(unhandled).toEqual([]);
+  } finally { process.off('unhandledRejection', listener); }
+});
