@@ -2136,6 +2136,7 @@ textarea.ask-input { resize: vertical; min-height: 4.5em; }
 .presence-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--ink-3); }
 .conversation-presence.working .presence-dot { background: var(--accent); animation: pulse 1.4s ease-in-out infinite; }
 .conversation-presence.waiting .presence-dot { background: var(--working); }
+.conversation-presence .presence-wait { color: var(--ink-3); max-width: 22ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .conversation-presence.done .presence-dot { background: var(--merged); }
 .conversation-presence.failed .presence-dot { background: var(--danger); }
 

@@ -4,7 +4,8 @@ import type { AgentWait, HumanAudience, Message, TaskView, Urgency, WorldHandleL
 import { messageAskIds } from '../domain/task-asks.js';
 
 /**
- * The Do-stage half of the agent's `pause` tool: park the task, then resume the agent when its jobs exit, when
+ * The workflow half of an agent's `pause` tool: park (the task, or for an agent
+ * other than the main one, that agent beside it), then resume the agent when its jobs exit, when
  * the time is up, or when something else needs it — a message, a child event,
  * a cancellation. Shared by software-dev and just-do.
  *
@@ -70,6 +71,10 @@ export interface AgentWaitHooks {
     | { kind: 'parent'; detail: string; items?: string[] };
   /** Length of one minute (ms); only tests shorten it. */
   minuteMs?: number;
+  /** The wait's deadline when it was set earlier (an agent's pause carried
+   * into a continued run): it ends then, and its note still names the
+   * minutes the agent asked for. */
+  untilMs?: number;
   /** Record the wait in the task view (status `waiting`) and publish it. */
   park(waitingFor: NonNullable<TaskView['waitingFor']>): Promise<void>;
   /** Something other than the wait itself needs the agent (or the task was cancelled). */
@@ -91,7 +96,7 @@ export interface AgentWaitHooks {
 export async function waitForAgent(wait: AgentWait, hooks: AgentWaitHooks): Promise<string | undefined> {
   // An ask without a deadline (pause with needs_input and no minutes) waits
   // until it is answered: nothing but an interruption ends it.
-  const untilMs = wait.minutes === undefined ? undefined : Date.now() + wait.minutes * (hooks.minuteMs ?? 60_000);
+  const untilMs = hooks.untilMs ?? (wait.minutes === undefined ? undefined : Date.now() + wait.minutes * (hooks.minuteMs ?? 60_000));
   const jobs = wait.jobs ?? [];
   const list = jobs.join(', ');
   // A wait is shown by what it waits for: the jobs' names when every one has one.

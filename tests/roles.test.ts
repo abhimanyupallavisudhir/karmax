@@ -142,7 +142,8 @@ describe('prompt assembly derives from the declared role (not a hardcoded map)',
     expect(out).toContain('- pause(minutes?, jobs?, needs_input?):');
     // It is also how an agent asks: a turn that ends otherwise goes to Review (#1119).
     expect(out).toContain('It is also how you ask: to get an answer, call pause with needs_input and no minutes');
-    expect(out).toContain('a turn that ends otherwise goes to Review');
+    // The main agent's: an agent called in ends its turn with its reply (participant waits, #1335).
+    expect(out).toContain("a main agent's turn that ends otherwise goes to Review");
     expect(GLOBAL_INSTRUCTIONS).toContain('To get an answer, ask explicitly');
     expect(`${out}\n${GLOBAL_INSTRUCTIONS}`).not.toMatch(/end your turn with (the|a) question/i);
     expect(out).toContain('- stop_job(jobs):');

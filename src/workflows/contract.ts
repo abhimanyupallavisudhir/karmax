@@ -35,6 +35,7 @@ export type {
   SubTaskResponse,
   RaiseToParent,
   AgentWait,
+  ParticipantWait,
   HumanAudience,
   Urgency,
   RaiseType,

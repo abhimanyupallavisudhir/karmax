@@ -140,4 +140,25 @@ assert.strictEqual(stoppableAgent({ participants: [{ key: 'do', state: 'idle' },
 assert.ok(!list.includes('Reviewer'), 'an idle agent is not listed');
 assert.strictEqual(activeAgentsHtml({ participants: [{ key: 'do', label: 'Agent', state: 'running' }] }), '', 'a lone agent’s state is the header’s');
 
+// Agents waiting on their own pause (software-dev-participant-waits-v1): each
+// says what it waits on; the composer's Stop prefers one waiting in the task's turn.
+global.waitDeadline = () => '2:05 PM';
+global.agentParticipantLabel = (key) => (/^agent-(\d+)$/.exec(key) ? `Agent ${key.slice(6)}` : key === 'confirm' ? 'Reviewer' : 'Agent');
+const paused = { taskId: 't', messages: [], waitingFor: { kind: 'job', summary: 'build', until: 1 }, participants: [
+  { key: 'do', label: 'Agent', state: 'waiting' },
+  { key: 'agent-1', label: 'Agent 1', state: 'waiting', waitingFor: { kind: 'job', summary: 'fit', until: 1, jobs: ['job-1'], participant: 'agent-1' } },
+  { key: 'agent-2', label: 'Agent 2', state: 'waiting', waitingFor: { kind: 'human', audience: ['@creator'], participant: 'agent-2' } }] };
+const chips = activeAgentsHtml(paused);
+assert.ok(chips.includes('<span class="presence-wait">Waiting for fit until 2:05 PM</span>'), chips);
+assert.ok(chips.includes('<span class="presence-wait">Needs input</span>'), chips);
+assert.ok(!/Agent 1 · /.test(chips), 'its chip already names it');
+assert.strictEqual(stoppableAgent(paused).key, 'do', 'the one waiting in the task\'s turn');
+assert.deepStrictEqual(conversationPresence({ ...paused, participants: paused.participants.slice(1) }, { shared: true, role: 'do' }),
+  { label: 'Agent 2 · Needs input', tone: 'waiting' });
+// Nobody waiting or working: no presence from the shared branch, and no throw.
+global.liveRoleFor = () => 'do';
+assert.strictEqual(conversationPresence({ participants: [{ key: 'do', label: 'Agent', state: 'idle' }] }, { shared: true, role: 'do' }).tone, 'idle');
+// The task waits on another agent's own wait (a main turn ended while it waits): whose it is.
+assert.strictEqual(waitingText({ kind: 'job', summary: 'fit', until: 1, participant: 'agent-1' }), 'Agent 1 · Waiting for fit until 2:05 PM');
+
 console.log('shared-conversation: ok');
