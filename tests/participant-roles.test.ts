@@ -3,7 +3,7 @@ import { runTurn } from '../src/agent/runtime.js';
 import { MockAdapter } from '../src/agent/mock.js';
 import { watchesJobs, leavesWorldIdle, lifecyclePublication } from '../src/domain/view-publication.js';
 import { agentRoleDef } from '../src/contrib/manifests.js';
-import fs from 'node:fs';
+import { assemblePrompt } from '../src/agent/prompt.js';
 import { TOOL_SCHEMAS } from '../src/agent/tools.js';
 
 /**
@@ -63,8 +63,17 @@ describe('what each agent of a task can do in its turn', () => {
       expect(called).toContain(said);
     expect(called).not.toMatch(/do not call open_pr/);
     for (const role of ['agent', 'confirm', 'responder']) expect(agentRoleDef(role)!.promptTemplate).not.toMatch(/do not call open_pr|only the Do agent|Do agents only/i);
-    // The tools preamble every agent reads, and every tool description.
-    expect(fs.readFileSync(new URL('../src/agent/prompt.ts', import.meta.url), 'utf8')).not.toMatch(/Do agents only/i);
+    // The prompt each of them is given (tools preamble included), and every tool description.
+    const world = { id: 'w', root: '/tmp/w', branch: 'tavya/t', base: 'main', target: 'main' } as any;
+    const task = { taskId: 't', projectId: 'p', title: 'Fit', prompt: 'fit it', responder: { kind: 'agent' } } as any;
+    for (const role of ['do', 'agent', 'confirm', 'responder'] as const) {
+      const prompt = assemblePrompt({ profile: { id: role, name: role, provider: 'claude', role } as any, role, task, world });
+      expect(prompt).not.toMatch(/Do agents only|only the Do agent|do not call open_pr/i);
+      expect(prompt).toContain('- pause(minutes?, jobs?, needs_input?):');
+    }
+    // A called-in agent asks the task's agent Responder as the main agent does, and is answered itself.
+    const calledPrompt = assemblePrompt({ profile: { id: 'agent', name: 'agent', provider: 'claude', role: 'agent' } as any, role: 'agent', task, world });
+    expect(calledPrompt).toContain('returns the answer to you, in this same conversation');
     for (const tool of TOOL_SCHEMAS) expect(tool.description).not.toMatch(/Do agents only|only the Do agent/i);
     expect(agentRoleDef('confirm')!.promptTemplate).toContain('start_job, then pause');
   });
