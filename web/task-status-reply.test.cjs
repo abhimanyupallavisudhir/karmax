@@ -72,9 +72,9 @@ test('Reply follows the message box: offered, disabled or not there', () => {
   assert.equal(ctx.statusReplyButton(item, 'hidden', 'card'), '');
   assert.equal(ctx.statusReplyButton({ id: 'pending-1', title: 'x' }, 'enabled', 'card'), '', 'not before the server has the item');
   assert.match(ctx.statusReplyButton(item, 'enabled', 'card'), /^<button type="button" class="status-reply" data-status-reply="q-db" title="Reply" aria-label="Reply: Which &quot;DB&quot;\?" aria-expanded="false"><svg\/><\/button>$/);
-  assert.match(ctx.statusReplyButton(item, 'disabled', 'overlay'), /title="Reply \(R\)".* disabled>/);
-  assert.match(ctx.statusReplyButton(item, 'enabled', 'overlay'), /^<button type="button" class="btn sm status-reply-btn" data-status-reply="q-db" title="Reply \(R\)"[^>]*>Reply<\/button>$/, 'in the overlay, a full button like Mark as seen');
+  assert.match(ctx.statusReplyButton(item, 'disabled', 'tab'), /title="Reply \(R\)".* disabled>/);
+  assert.match(ctx.statusReplyButton(item, 'enabled', 'tab'), /^<button type="button" class="btn sm status-reply-btn" data-status-reply="q-db" title="Reply \(R\)"[^>]*>Reply<\/button>$/, 'in the Status tab, a full button like Mark as seen');
   ctx.S.statusReply = { taskId: 't1', itemId: 'q-db', where: 'card' };
   assert.match(ctx.statusReplyButton(item, 'enabled', 'card'), /class="status-reply on".*aria-expanded="true"/, 'its box is open');
-  assert.match(ctx.statusReplyButton(item, 'enabled', 'overlay'), /aria-expanded="false"/, 'open on the card, not in the overlay');
+  assert.match(ctx.statusReplyButton(item, 'enabled', 'tab'), /aria-expanded="false"/, 'open on the card, not in the tab');
 });

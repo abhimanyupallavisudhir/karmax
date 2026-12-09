@@ -32,6 +32,17 @@ const paramsSection = new Function(
   'agentAuthorityHtml',
   'mainAuthorityParams',
   'conceptTip',
+  'coordinatorSelectable',
+  'conceptText',
+  'wikiRefMatches',
+  'wikiRefChipLabel',
+  'projectRoute',
+  'globalRoute',
+  'organizationById',
+  'projectById',
+  'currentOrg',
+  'api',
+  'renderTaskPage',
   `${source}; return paramsSection;`,
 )(
   () => ({ params: { prompt: 'Ship the retained configuration' } }),
@@ -55,6 +66,18 @@ const paramsSection = new Function(
   () => '',
   () => ({ html: '', summary: '' }),
   () => '',
+  () => false,
+  () => '',
+  (token: string) => [{ kind: 'label', raw: token }],
+  () => '',
+  () => '/project/settings',
+  () => '/organization/settings',
+  () => undefined,
+  () => undefined,
+  () => undefined,
+  // The run's effective values load when the section is drawn (loadParamEffective).
+  async () => ({ effective: { basis: 'start', fields: {} } }),
+  () => {},
 ) as (view: Record<string, unknown>) => string;
 
 describe('completed task parameters', () => {

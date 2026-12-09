@@ -41,10 +41,10 @@ test('the home project filter is one project: clause in the query', () => {
 });
 
 test('a row says why it waits on you, briefly, with the reason in its tooltip', () => {
-  const ctx = vm.createContext({ esc: (value) => String(value), S: { searchResult: { reasons: {
+  const ctx = vm.createContext({ esc: (value) => String(value), ACCOUNT_PROVIDER_LABELS: { claude: 'Claude' }, S: { searchResult: { reasons: {
     a: ['review-requested'], b: ['escalated'], c: ['mentioned', 'escalated'], d: ['draft'], e: ['escalated'],
   } } } });
-  vm.runInContext([constant('ATTENTION_REASONS'), constant('HOLD_REASONS'), constant('PULL_REQUEST_REASONS'), fn('rowAsk'), fn('statusHtml'), fn('attentionChip')].join('\n'), ctx);
+  vm.runInContext([constant('ATTENTION_REASONS'), constant('HOLD_REASONS'), constant('PULL_REQUEST_REASONS'), fn('rowAsk'), fn('statusHtml'), fn('attentionChip'), fn('accountWaitReason'), fn('waitingText'), fn('loginHold')].join('\n'), ctx);
   const chip = (id, lastView = {}) => ctx.attentionChip({ id, lastView });
   assert.match(chip('a'), />Needs review</);
   assert.match(chip('a'), /title="Waiting for your review"/);
@@ -52,6 +52,10 @@ test('a row says why it waits on you, briefly, with the reason in its tooltip', 
   assert.match(chip('c'), />Needs input</, 'an ask outranks a mention');
   assert.equal(chip('d'), '', 'a draft row already says it is a draft');
   assert.match(chip('e', { waitingFor: { kind: 'human', reason: 'error' } }), />Failed</);
+  // so-arena#2: a turn waiting for a login only a person can add says which.
+  const login = chip('e', { waitingFor: { kind: 'account', provider: 'claude', detail: 'Every allowed credential needs attention — sign in again or add one' } });
+  assert.match(login, />Needs a Claude account</);
+  assert.match(login, /title="Add or sign in to a login in Settings → Agents"/);
   assert.equal(chip('zz'), '', 'an "Active" row has no reason');
 });
 
@@ -62,7 +66,7 @@ test('a row whose pull request asks says so, and the task keeps its own status',
     reasons: { a: ['review-requested'], b: ['review-requested'] },
     pullRequestAsks: { a: [{ checkout: 'pramana', kind: 'review-requested' }] },
   } } });
-  vm.runInContext([constant('ATTENTION_REASONS'), constant('HOLD_REASONS'), constant('PULL_REQUEST_REASONS'), fn('rowAsk'), fn('statusHtml'), fn('attentionChip')].join('\n'), ctx);
+  vm.runInContext([constant('ATTENTION_REASONS'), constant('HOLD_REASONS'), constant('PULL_REQUEST_REASONS'), fn('rowAsk'), fn('statusHtml'), fn('attentionChip'), fn('accountWaitReason'), fn('waitingText'), fn('loginHold')].join('\n'), ctx);
   const chip = (id) => ctx.attentionChip({ id, lastView: { stage: 'do', status: 'waiting', waitingFor: { kind: 'timer' } } });
   assert.match(chip('a'), />PR review</);
   assert.match(chip('a'), /title="The pull request for "pramana" waits for your review"/);

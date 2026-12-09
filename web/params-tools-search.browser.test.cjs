@@ -24,7 +24,8 @@ const root = __dirname;
       const url = new URL(request.url()), p = url.pathname;
       if (p.startsWith('/api/')) {
         let data = [];
-        if (p === '/api/tasks/fixture/params') { patches.push(request.postDataJSON().params); data = { view }; }
+        if (p === '/api/tasks/fixture/params' && request.method() === 'GET') data = {};
+        else if (p === '/api/tasks/fixture/params') { patches.push(request.postDataJSON().params); data = { view }; }
         else if (p === '/api/tasks/fixture') data = view;
         else if (p === '/api/mcp/registry') {
           searches.push(url.searchParams.get('search'));

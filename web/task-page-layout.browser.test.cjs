@@ -74,7 +74,7 @@ const root = __dirname;
     await page.waitForSelector('#tp-rail .subtask-row');
     await page.waitForSelector('.review-info');
     await shot('task-page.png');
-    assert.deepEqual(await page.locator('.tp-views .tab').evaluateAll((tabs) => tabs.map((a) => a.getAttribute('aria-label'))), ['Chat', 'Parameters'], 'two views, no Overview or Approval Requests');
+    assert.deepEqual(await page.locator('.tp-views .tab').evaluateAll((tabs) => tabs.map((a) => a.getAttribute('aria-label'))), ['Chat', 'Status', 'Parameters'], 'three views, no Overview or Approval Requests');
     assert.equal(await page.locator('.tp-views .tab.active').getAttribute('aria-label'), 'Chat', 'a task opens on its conversation');
     const text = await page.locator('.task-page').innerText();
     const count = (needle) => text.split(needle).length - 1;
@@ -162,7 +162,7 @@ const root = __dirname;
     }));
     const shown = await chrome();
     assert.equal(shown.tucked, false);
-    assert.deepEqual(await page.locator('.tp-views .tab').evaluateAll((tabs) => tabs.map((a) => a.innerText.trim())), ['', ''], 'a phone shows the views as icons alone');
+    assert.deepEqual(await page.locator('.tp-views .tab').evaluateAll((tabs) => tabs.map((a) => a.innerText.trim())), ['', '', ''], 'a phone shows the views as icons alone');
     assert.ok(shown.height <= 125, `the phone header and toolbar are compact (${shown.height}px)`);
     await page.evaluate(() => {
       document.querySelector('#ck-thread .thread').insertAdjacentHTML('afterbegin', '<div style="height:3000px"></div>');
