@@ -19,7 +19,7 @@ import { checkoutBranches, expectedTaskRemoteHeads, recordTaskPublication } from
 import { recordHumanConfirmation } from './review-confirmation.js';
 import { notifyChildSettlement } from './child-settlement.js';
 import { WorkflowExecutionAlreadyStartedError, WorkflowNotFoundError, type Client, type WorkflowExecutionDescription } from '@temporalio/client';
-import { WorkflowIdReusePolicy } from '@temporalio/common';
+import { WorkflowIdReusePolicy, defaultPayloadConverter } from '@temporalio/common';
 import { Store, slugify, type CollaborationRequest, type PersonDelegationScope } from '../store/db.js';
 import { TokenAuthority, type HumanDelegationArgs, type RevokedBy, type ScopedToken } from './tokens.js';
 import { TOOL_CAPABILITY, Capability, IRREVERSIBLE_CAPABILITIES, ORGANIZATION_WIKI_WRITE_DENIED, allows, attenuate, heldBackCapabilities, withoutCapabilities } from './capabilities.js';
@@ -94,7 +94,8 @@ import { longRunningToldKey, notesNoticeKey, notesWrittenKey } from '../activiti
 import { copyRemoteWiki, RemoteWikiSnapshots } from '../wiki/remote-snapshot.js';
 import { ensureOrganizationWiki, organizationWikiPublishTarget } from '../wiki/organization-wiki.js';
 import { commitProjectWiki, wikiPageAt, ensureProjectWikiRepository, fetchProjectWikiBranch, mutateAndPublishProjectWiki, projectWikiBranches, projectWikiBranchView, removeProjectWikiRepository, serializeProjectWikiOperation, WikiBranchMissing, PROJECT_WIKI_BRANCH } from '../wiki/repository.js';
-import { applyAgentSpec, defaultModel, defaultEffort, ProfileResolver, profileVisibleTo } from '../agent/profiles.js';
+import { applyAgentSpec, defaultModel, defaultEffort, ProfileResolver, organizationProfileId, profileVisibleTo, projectProfileId } from '../agent/profiles.js';
+import { effectiveParams, inputParamValues, isSet, sameValue, startParamsKey, type EffectiveTaskParams, type ParamSource } from './effective-params.js';
 import { defaultAgentProfile } from './readiness.js';
 import { assertQuote, computerRoute, readQuote, type ComputeQuote } from './computer-route.js';
 import { capacityCause, type RoutePreview, type RouterConnections } from '../world/compute-router.js';
@@ -407,6 +408,11 @@ function withPriceBy(setter: MaxPriceSetter | undefined): Record<string, MaxPric
   return setter ? { [MAX_PRICE_BY_PARAM]: setter } : {};
 }
 
+/** Whether a task's own Computer sets anything (a stale value that no longer validates sets nothing). */
+function ownComputerSet(raw: unknown): boolean {
+  try { return Object.keys(normalizeComputer(raw) ?? {}).length > 0; } catch { return false; }
+}
+
 function stripPlatformMetadata<T extends Record<string, unknown>>(params: T): T {
   for (const key of Object.keys(params)) if (key.startsWith('_')) delete params[key];
   return params;
@@ -678,6 +684,9 @@ export interface TaskParamsView {
   editable: 'all' | string[];
   /** In plain words, what an edit does to it. */
   edit: string;
+  /** Each field's value in its run (or, not started, what it would get now)
+   *  and where it comes from (src/platform/effective-params.ts). */
+  effective?: EffectiveTaskParams;
 }
 
 /** What a fork at a message says about where it starts: the reply it follows,
@@ -3035,6 +3044,9 @@ export class KarmaxApi {
   private async saveAgentSnapshot(taskId: string, manifest: WorkflowManifest, input: TaskInput): Promise<void> {
     const agents = (await this.effectiveAgents(manifest, input));
     if (Object.keys(agents).length) (await this.deps.store.kvSet(agentSnapshotKey(taskId), JSON.stringify(agents)));
+    // Every field as this run starts with it, for its Parameters (effectiveTaskParams)
+    // after Temporal no longer keeps the run's history.
+    (await this.deps.store.kvSet(startParamsKey(taskId), JSON.stringify({ at: Date.now(), values: inputParamValues(manifest, input) })));
   }
 
   private async readAgentSnapshot(taskId: string): Promise<Record<string, AgentSpec> | undefined> {
@@ -6263,8 +6275,104 @@ export class KarmaxApi {
           ? `A draft. ${patch} changes only the fields you send; it stays a draft until someone runs it.`
           : `Started: its prompt is the start of its conversation and no longer changes; tell its agent instead (message_agent).${
             inFlight.length ? ` These can still change with PATCH /api/tasks/${taskId}/params: ${inFlight.join(', ')}.` : ''}`;
+    const effective = await this.effectiveTaskParams(record, state === 'started').catch((error) => {
+      console.warn(`[karmax] ${taskId}: could not resolve its effective parameters:`, error instanceof Error ? error.message : error);
+      return undefined;
+    });
     return { taskId, ...(record.num != null ? { num: record.num } : {}), title: record.title, workflow: record.workflow,
-      projectId: record.projectId, state, params, editable: state === 'started' ? inFlight : 'all', edit };
+      projectId: record.projectId, state, params, editable: state === 'started' ? inFlight : 'all', edit,
+      ...(effective ? { effective } : {}) };
+  }
+
+  /**
+   * What each of a task's fields is in its run and where it comes from
+   * (src/platform/effective-params.ts): a started task's values from its run's
+   * start record — the snapshot taken when it started, else the input its
+   * Temporal run started with — each traced to the layer that gives it now
+   * (the resolver a task starting now uses, resolveTaskParams), or `start`
+   * when the defaults have changed since. A task not started yet, or whose
+   * start record is gone, shows what it would get now.
+   */
+  private async effectiveTaskParams(record: TaskRecord, started: boolean): Promise<EffectiveTaskParams | undefined> {
+    const project = await this.deps.store.getProject(record.projectId);
+    const manifest = project && this.resolveStart(record.workflow, record.workflowVersion, project.organizationId)?.manifest;
+    if (!project || !manifest) return undefined;
+    const { profiles: _p, draft: _d, archived: _a, triggers: _t, triggerState: _ts, images: _i, files: _f, _authorization: _auth,
+      _discardProgress: _dp, _workflowRunId: _run, ...stored } = record.params as Record<string, unknown>;
+    const own = stripPlatformMetadata({ ...stored }) as ValueMap;
+    const getSettings = async (scope: string, workflow: string) => (await this.deps.store.getSettings(scope, workflow));
+    const projectValues = await projectSettingsFor(getSettings, project, manifest.name);
+    const organizationValues = await globalSettingsFor(getSettings, manifest.name, project.organizationId);
+    // A started task stores the branches it resolved (buildStart), so they
+    // are its own only where they differ from what it would inherit.
+    const branchKeys = ['base', 'target', 'repoBranches'];
+    const inheriting = Object.fromEntries(Object.entries(own).filter(([key]) => !branchKeys.includes(key)));
+    const resolve = (values: ValueMap) => this.resolveTaskParams(manifest, project, values)
+      .catch(() => resolveParamsLayers(manifest, [values, projectValues, organizationValues]));
+    const inherited = await resolve(inheriting);
+    const now = Object.keys(inheriting).length === Object.keys(own).length ? inherited : await resolve(own);
+    const sourceOwn = { ...own };
+    for (const key of branchKeys)
+      if (isSet(own[key]) && sameValue({ name: key, type: 'branch' } as FieldSpec, own[key], inherited[key])) delete sourceOwn[key];
+    // The Computer is the execution policy layered with the task's own.
+    const computerField = manifest.params.find((field) => field.type === 'computer');
+    const sources: Record<string, Exclude<ParamSource, 'start'>> = {};
+    if (computerField) {
+      now[computerField.name] = computerOf(await this.deps.store.effectiveTaskConfig(project, record.id));
+      const organizationPolicy = await this.deps.store.getOrganizationExecutionPolicy(project.organizationId ?? 'org_personal');
+      sources[computerField.name] = ownComputerSet(own[computerField.name]) ? 'task'
+        : Object.keys(computerOf(project.config)).length ? 'project'
+          : Object.keys(computerOf(organizationPolicy)).length ? 'organization' : 'default';
+    }
+    // Agents: the task's own harness, else the role's Agent profile.
+    for (const field of manifest.params.filter((candidate) => candidate.type === 'agent' && candidate.role)) {
+      const role = field.role!;
+      if ((own[field.name] as Partial<AgentSpec> | undefined)?.provider) { sources[field.name] = 'task'; continue; }
+      const [projectProfile, organizationProfile] = await Promise.all([
+        this.deps.store.getProfile(projectProfileId(project.id, role)),
+        this.deps.store.getProfile(organizationProfileId(project.organizationId ?? 'org_personal', role))]);
+      sources[field.name] = projectProfile ? 'project' : organizationProfile ? 'organization' : 'default';
+      if (!(now[field.name] as Partial<AgentSpec> | undefined)?.provider) {
+        const { profile } = await this.defaultAgent(role, project);
+        const provider = (profile?.provider ?? this.deps.defaultAgentProvider ?? defaultProvider().provider) as Provider;
+        now[field.name] = { ...(now[field.name] as object | undefined), provider, model: profile?.model ?? defaultModel(provider) };
+      }
+    }
+    let run = started ? await this.runParamValues(record.id, manifest) : undefined;
+    // An agent's value is what it runs as now: its snapshot follows every retune.
+    const agents = started ? await this.readAgentSnapshot(record.id) : undefined;
+    const ranAs = Object.fromEntries(manifest.params.filter((field) => field.type === 'agent' && field.role && agents?.[field.role])
+      .map((field) => [field.name, agents![field.role!]]));
+    if (run || Object.keys(ranAs).length) run = { ...run, ...ranAs };
+    const effective = effectiveParams(manifest, { own: sourceOwn, project: projectValues, organization: organizationValues, now, sources }, run);
+    for (const [name, spec] of Object.entries(ranAs)) if (effective.fields[name]) effective.fields[name]!.value = spec;
+    return effective;
+  }
+
+  /** A started task's run values: its start snapshot, else what its Temporal
+   *  run started with (tasks started before snapshots, sub-tasks), else none. */
+  private async runParamValues(taskId: string, manifest: WorkflowManifest): Promise<ValueMap | undefined> {
+    const raw = await this.deps.store.kvGet(startParamsKey(taskId));
+    if (raw) {
+      try { return (JSON.parse(raw) as { values: ValueMap }).values; } catch { /* read the run instead */ }
+    }
+    const input = await this.startedInput(taskId);
+    return input ? inputParamValues(manifest, input) : undefined;
+  }
+
+  /** The input a task's current Temporal run started with: the first event of
+   *  its history. Undefined once Temporal no longer has it. */
+  private async startedInput(taskId: string): Promise<TaskInput | undefined> {
+    try {
+      const client = this.deps.client;
+      const response = await withTimeout(client.workflowService.getWorkflowExecutionHistory({
+        namespace: client.options.namespace, execution: { workflowId: taskId }, maximumPageSize: 1 }), 3_000);
+      const payload = response.history?.events?.[0]?.workflowExecutionStartedEventAttributes?.input?.payloads?.[0];
+      const input = payload ? defaultPayloadConverter.fromPayload<TaskInput>(payload) : undefined;
+      return input && typeof input === 'object' && input.taskId === taskId ? input : undefined;
+    } catch {
+      return undefined;
+    }
   }
 
   private async projectDraftView(record: TaskRecord, group?: { committedAttemptId?: string }, token?: string): Promise<TaskView> {
