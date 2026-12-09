@@ -53,6 +53,8 @@ const DIAGNOSIS_WINDOW_MS = 30 * 60_000;
 const LIFECYCLE_PAGES_PER_READ = 100;
 // Resuming a paused sandbox takes seconds; a frozen one never answers.
 const REATTACH_REQUEST_MS = 60_000;
+// Environment boot commands replayed after a cold boot, as at create.
+const BOOT_HOOK_TIMEOUT_MS = 30 * 60_000;
 // A stream reattached right after E2B resumes may drop once more (live-tested);
 // one that keeps dropping is not a pause.
 const REATTACH_LIMIT = 3;
@@ -84,8 +86,9 @@ export interface E2BSandboxLike {
     /** Follow a running PTY again after its stream dropped. */
     connect?(pid: number, options: { onData: (data: unknown) => void; timeoutMs: number; requestTimeoutMs: number }): Promise<any>;
   };
-  /** Resume this sandbox if paused (a no-op while it runs). */
-  connect?(options: { timeoutMs: number; requestTimeoutMs: number }): Promise<unknown>;
+  /** Resume this sandbox if paused (a no-op while it runs); `reboot`
+   * cold-boots it from its disk instead of restoring its memory. */
+  connect?(options: { timeoutMs: number; requestTimeoutMs: number; onResume?: 'reboot' }): Promise<unknown>;
   pause(): Promise<unknown>;
   kill(): Promise<unknown>;
   updateNetwork(network: { allowInternetAccess?: boolean; allowOut?: string[]; denyOut?: string[] }): Promise<unknown>;
@@ -106,7 +109,10 @@ export interface E2BFactory {
   create(options: { template?: string; desktop?: boolean; apiKey?: string; timeoutMs: number; requestTimeoutMs: number; lifecycle: { onTimeout: 'pause'; autoResume: true };
     metadata: Record<string, string>; allowInternetAccess?: boolean;
     network?: { allowOut?: string[]; denyOut?: string[]; allowPublicTraffic: false }; signal?: AbortSignal }): Promise<E2BSandboxLike>;
-  connect(id: string, options: { timeoutMs: number; requestTimeoutMs?: number; apiKey?: string; desktop?: boolean; signal?: AbortSignal }): Promise<E2BSandboxLike>;
+  /** Connect to a sandbox, resuming it if paused: from its memory, or with
+   * `onResume: 'reboot'` by a cold boot from its disk. */
+  connect(id: string, options: { timeoutMs: number; requestTimeoutMs?: number; apiKey?: string; desktop?: boolean; signal?: AbortSignal;
+    onResume?: 'reboot' }): Promise<E2BSandboxLike>;
   /** Control-plane state lookup that must not resume a paused sandbox; absent
    * (or undefined result) means the provider cannot answer cheaply. */
   info?(id: string, options: { apiKey?: string }): Promise<{ state?: string } | undefined>;
@@ -347,20 +353,35 @@ export class E2BWorldProvider implements WorldProvider {
     const reference = this.refOf(handle);
     const sandboxId = reference.sandboxId;
     let sandbox = this.sandboxes.get(sandboxId);
+    let rebooted = false;
     if (!sandbox || this.states.get(sandboxId) === 'parked') {
       const connection = await this.connection(reference.organizationId);
-      sandbox = await timed('e2b.connect', () => this.factory.connect(sandboxId, { timeoutMs: this.idleMs,
-        requestTimeoutMs: envPositiveInt('KARMAX_E2B_REQUEST_TIMEOUT_MS', DEFAULT_REQUEST_TIMEOUT_MS),
-        ...(handle.meta?.environmentFlavor === 'desktop' ? { desktop: true } : {}),
-        ...(connection?.apiKey ? { apiKey: connection.apiKey } : {}) }));
+      ({ sandbox, rebooted } = await timed('e2b.connect', () => this.connectSandbox(sandboxId, handle, connection)));
       this.sandboxes.set(sandboxId, sandbox);
     }
     this.states.set(sandboxId, 'ready');
-    return new E2BWorld(handle, sandbox, this.idleMs, () => {
-        this.sandboxes.delete(sandbox.sandboxId);
-        this.states.delete(sandbox.sandboxId);
+    const world = new E2BWorld(handle, sandbox, this.idleMs, () => {
+        this.sandboxes.delete(sandboxId);
+        this.states.delete(sandboxId);
         this.destroyed.add(handle);
       });
+    if (rebooted) await world.replayBootHooks();
+    return world;
+  }
+
+  /** Connects to a sandbox by id, resuming it if paused. E2B refuses to
+   * restore a memory snapshot taken while the sandbox's guest agent was not
+   * responding (a sandbox that ran out of memory, then paused on its timeout:
+   * task_mxgl882eca118ac33e), since that memory would freeze it again. A cold
+   * boot from its disk is then the only way back: files stay, processes do not. */
+  private async connectSandbox(sandboxId: string, handle: WorldHandle | undefined, connection: ResolvedWorldProviderConnection | undefined,
+  ): Promise<{ sandbox: E2BSandboxLike; rebooted: boolean }> {
+    const options = { timeoutMs: this.idleMs,
+      requestTimeoutMs: envPositiveInt('KARMAX_E2B_REQUEST_TIMEOUT_MS', DEFAULT_REQUEST_TIMEOUT_MS),
+      ...(handle?.meta?.environmentFlavor === 'desktop' ? { desktop: true } : {}),
+      ...(connection?.apiKey ? { apiKey: connection.apiKey } : {}) };
+    return resumeOrColdBoot(sandboxId, (onResume) =>
+      this.factory.connect(sandboxId, { ...options, ...(onResume ? { onResume } : {}) }));
   }
 
   async destroy(handle: WorldHandle): Promise<void> {
@@ -378,10 +399,7 @@ export class E2BWorldProvider implements WorldProvider {
     const sandboxId = reference.sandboxId;
     if (this.states.get(sandboxId) === 'parked') return handle;
     const connection = (await this.connection(reference.organizationId));
-    const sandbox = this.sandboxes.get(sandboxId) ?? await this.factory.connect(sandboxId, { timeoutMs: this.idleMs,
-      requestTimeoutMs: envPositiveInt('KARMAX_E2B_REQUEST_TIMEOUT_MS', DEFAULT_REQUEST_TIMEOUT_MS),
-      ...(handle.meta?.environmentFlavor === 'desktop' ? { desktop: true } : {}),
-      ...(connection?.apiKey ? { apiKey: connection.apiKey } : {}) });
+    const sandbox = this.sandboxes.get(sandboxId) ?? (await this.connectSandbox(sandboxId, handle, connection)).sandbox;
     await timed('e2b.pause', () => sandbox.pause());
     this.sandboxes.set(sandboxId, sandbox);
     this.states.set(sandboxId, 'parked');
@@ -462,7 +480,7 @@ export class E2BWorldProvider implements WorldProvider {
       },
       destroy: async () => {
         if (this.factory.kill) await this.factory.kill(sandbox.sandboxId, apiKey);
-        else await (await this.factory.connect(sandbox.sandboxId, { timeoutMs: this.idleMs, ...apiKey })).kill();
+        else await (await this.connectSandbox(sandbox.sandboxId, undefined, connection)).sandbox.kill();
         this.sandboxes.delete(sandbox.sandboxId);
         this.states.delete(sandbox.sandboxId);
       },
@@ -560,7 +578,8 @@ export class E2BWorldProvider implements WorldProvider {
         this.factory.kill!(candidate.sandboxId, options.apiKey ? { apiKey: options.apiKey } : {}).catch(() => undefined)));
       throw new Error(`multiple E2B sandboxes exist for task generation ${metadata.karmaxTaskId}/${metadata.karmaxGeneration}`);
     }
-    return this.factory.connect(matches[0]!.sandboxId, options);
+    const id = matches[0]!.sandboxId;
+    return (await resumeOrColdBoot(id, (onResume) => this.factory.connect(id, { ...options, ...(onResume ? { onResume } : {}) }))).sandbox;
   }
 
   private async connection(organizationId: string | undefined, options?: { new?: boolean }): Promise<ResolvedWorldProviderConnection | undefined> {
@@ -582,7 +601,60 @@ class E2BWorld implements World {
    * every 10 minutes for an hour, until the save gave up). */
   async exec(cmd: string, args: string[], opts: ExecOptions = {}): Promise<ExecResult> {
     const release = this.keepAlive();
-    try { return await this.execOnce(cmd, args, opts); } finally { release(); }
+    try { return await this.envd(() => this.execOnce(cmd, args, opts)); } finally { release(); }
+  }
+
+  /**
+   * A request into a paused sandbox resumes it from its memory (auto-resume).
+   * When E2B cannot do that — its memory snapshot was taken while envd was not
+   * responding — its edge answers the request itself, HTTP 409, before envd
+   * sees it, so the request never ran. Such a sandbox comes back only through
+   * an explicit resume, which can cold-boot it (resumeOrColdBoot), and the
+   * request is then sent once more. Without this, a sandbox E2B paused while
+   * this process held it as running failed every command for good
+   * (task_mxgl882eca118ac33e: no park could push its branch, so it never
+   * hibernated either).
+   */
+  private async envd<T>(request: () => Promise<T>): Promise<T> {
+    try {
+      return await request();
+    } catch (error) {
+      if (!autoResumeRefused(error) || !this.sandbox.connect) throw error;
+      await this.resume(error);
+      return request();
+    }
+  }
+
+  private resuming?: Promise<void>;
+  /** One explicit resume for every request that met the refusal at once. */
+  private resume(refusal: unknown): Promise<void> {
+    const sandbox = this.sandbox;
+    this.resuming ??= (async () => {
+      const { rebooted } = await resumeOrColdBoot(sandbox.sandboxId, (onResume) => sandbox.connect!({ timeoutMs: this.idleMs,
+        requestTimeoutMs: REATTACH_REQUEST_MS, ...(onResume ? { onResume } : {}) }))
+        .catch((error: unknown) => { throw new Error(`E2B could not resume sandbox ${sandbox.sandboxId} (${errorText(refusal)}): ${errorText(error)}`, { cause: error }); });
+      if (rebooted) await this.replayBootHooks();
+    })().finally(() => { this.resuming = undefined; });
+    return this.resuming;
+  }
+
+  /** A cold boot keeps the disk, not the processes: run the project's boot
+   * commands again, as a VM world does after a restart (`machineHooks`,
+   * project-runtime.ts). Setup is not replayed: what it installed is on the
+   * disk. Failures are warnings, as at create. Never through envd(): it runs
+   * inside a resume, which must not wait on itself. */
+  async replayBootHooks(): Promise<void> {
+    const hooks = this.handle.meta?.machineHooks as { boot?: string[] } | undefined;
+    if (!hooks?.boot?.length) return;
+    const release = this.keepAlive();
+    try {
+      for (const command of hooks.boot) {
+        const result = await this.execOnce('bash', ['-lc', command], { timeoutMs: BOOT_HOOK_TIMEOUT_MS })
+          .catch((error: unknown) => ({ code: -1, stdout: '', stderr: errorText(error) }));
+        if (result.code !== 0)
+          console.warn(`[e2b] ${this.handle.id}: environment command "${command}" failed after a cold boot: ${(result.stderr || result.stdout).slice(-300)}`);
+      }
+    } finally { release(); }
   }
 
   private async execOnce(cmd: string, args: string[], opts: ExecOptions): Promise<ExecResult> {
@@ -655,7 +727,7 @@ class E2BWorld implements World {
   async fileSize(relPath: string): Promise<number> {
     const file = this.filePath(relPath);
     if (this.sandbox.files.getInfo) {
-      const info = await this.sandbox.files.getInfo(file);
+      const info = await this.envd(() => this.sandbox.files.getInfo!(file));
       if (info.type !== 'file' || typeof info.size !== 'number') throw new Error('not a regular file');
       return info.size;
     }
@@ -709,7 +781,7 @@ class E2BWorld implements World {
    */
   private async transfer<T>(viaSession: () => Promise<T>, direct: () => Promise<T>): Promise<T> {
     const release = this.keepAlive();
-    try { return await this.transferOnce(viaSession, direct); } finally { release(); }
+    try { return await this.envd(() => this.transferOnce(viaSession, direct)); } finally { release(); }
   }
 
   private async transferOnce<T>(viaSession: () => Promise<T>, direct: () => Promise<T>): Promise<T> {
@@ -771,7 +843,7 @@ class E2BWorld implements World {
       if (!attached) pending.push(chunk);
       for (const listener of outputs) listener(chunk);
     };
-    const command = await this.sandbox.commands.run(spec.command, {
+    const command = await this.envd(() => this.sandbox.commands.run(spec.command, {
       background: true,
       cwd: this.cwd(spec.cwd),
       envs: this.remoteEnv(spec.env),
@@ -783,7 +855,7 @@ class E2BWorld implements World {
       timeoutMs: 0,
       onStdout: (data: unknown) => emit(data, stdoutDecoder),
       onStderr: (data: unknown) => emit(data, stderrDecoder),
-    });
+    }));
     let exited = false;
     let exitCode: number | null = null;
     const stopKeepAlive = this.keepAlive();
@@ -839,14 +911,14 @@ class E2BWorld implements World {
       if (!attached) pending.push(chunk);
       for (const listener of outputs) listener(chunk);
     };
-    let terminal = await this.sandbox.pty.create({
+    let terminal = await this.envd(() => this.sandbox.pty.create({
       cols: spec.cols ?? 80,
       rows: spec.rows ?? 24,
       cwd: this.cwd(spec.cwd),
       envs: this.remoteEnv(spec.env),
       timeoutMs: 0,
       onData,
-    });
+    }));
     const remotePid = Number(terminal.pid);
     const stopKeepAlive = this.keepAlive();
     if (spec.command) await sandbox.pty.sendInput(remotePid, new TextEncoder().encode(`${spec.command}\n`));
@@ -1033,6 +1105,41 @@ function ptyEnding(error: any): { code: number | null; termination?: WorldPtyTer
 function processExitCode(error: any): number | undefined {
   const code = error?.exitCode;
   return typeof code === 'number' && Number.isInteger(code) && code >= 0 ? code : undefined;
+}
+
+/** E2B's 409 to a resume that would restore a memory snapshot taken while the
+ * sandbox's guest agent was not responding; it names the way out, a resume
+ * without memory. Any other conflict (say, a resume already under way) is
+ * not this, and must not cost the sandbox its processes. */
+export function memoryRestoreRefused(error: unknown): boolean {
+  const value = error as { statusCode?: number; status?: number; message?: unknown } | undefined;
+  const text = String(value?.message ?? '');
+  return (value?.statusCode === 409 || value?.status === 409 || /^409\b/.test(text)) && /\bmemory\b/i.test(text);
+}
+
+/** The edge's answer, before envd, to a request into a paused sandbox it
+ * cannot auto-resume: HTTP 409, as the SDK's RPC (`2: [unknown] HTTP 409`),
+ * envd API (`409: …`) or a signed-URL transfer (`… failed: HTTP 409`) reports it. */
+export function autoResumeRefused(error: unknown): boolean {
+  const value = error as { statusCode?: number; message?: unknown } | undefined;
+  const text = String(value?.message ?? '');
+  return value?.statusCode === 409 || /\bHTTP 409\b/.test(text) || text.startsWith('409: ');
+}
+
+/** Resume a sandbox from its memory, else, when E2B refuses that memory, by a
+ * cold boot from its disk. */
+export async function resumeOrColdBoot<T>(sandboxId: string, connect: (onResume?: 'reboot') => Promise<T>): Promise<{ sandbox: T; rebooted: boolean }> {
+  try {
+    return { sandbox: await connect(), rebooted: false };
+  } catch (error) {
+    if (!memoryRestoreRefused(error)) throw error;
+    console.warn(`[e2b] ${sandboxId}: its memory cannot be restored (${errorText(error)}), so it is cold-booted from its disk; its processes are gone`);
+    return { sandbox: await connect('reboot'), rebooted: true };
+  }
+}
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
 /** E2B uses CommandExitError with a numeric exitCode for ordinary process
