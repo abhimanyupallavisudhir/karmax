@@ -4,6 +4,8 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import v8 from 'node:v8';
+import vm from 'node:vm';
 import { hostResticBinary } from '../src/world/restic.js';
 import { fastKeyFile, openKeyFile, type ResticKeyFile } from '../src/world/restic-keys.js';
 import { BlobIndex, DirectoryBackend, NativeRepository, RepositoryIntegrityError, RepositoryKeyError, RepositoryPool, contentIdentity,
@@ -321,7 +323,11 @@ describe('reads in flight', () => {
   it('serves new reads at once while other streams are paused, holding at most the cap', async () => {
     const MiB = 1024 * 1024;
     const fixture = makeRepository({ version: 2, compression: 'off' });
+    // video.bin saved alone first, so its blobs fill whole packs in order
+    // (saved beside six.bin, restic may interleave them): the paused streams
+    // then hold more than the cap, whatever the chunker cut.
     fs.writeFileSync(path.join(fixture.source, 'video.bin'), seeded('video', 40 * MiB));
+    fixture.snapshot();
     fs.writeFileSync(path.join(fixture.source, 'small.txt'), seeded('small', 10_000));
     fs.writeFileSync(path.join(fixture.source, 'six.bin'), seeded('six', 6 * MiB));
     const snapshot = fixture.snapshot();
@@ -358,18 +364,77 @@ describe('reads in flight', () => {
       // Resumed, each paused stream reads on with the right bytes (what was
       // taken back is fetched again).
       const whole = seeded('video', 40 * MiB);
+      const fetchedBefore = repository.stats.bytes;
+      let sentAfter = 0;
       for (const { read, chunks, start } of paused) {
-        read.stream.on('data', (chunk: Buffer) => chunks.push(chunk));
+        read.stream.on('data', (chunk: Buffer) => { chunks.push(chunk); sentAfter += chunk.length; });
         read.stream.resume();
         await read.done;
         expect(sha(Buffer.concat(chunks))).toBe(sha(whole.subarray(start)));
       }
+      // Store bytes fetched per byte sent once they resume: a stream taken back
+      // refetches from the blob holding the next byte, not the whole group.
+      const ratio = (repository.stats.bytes - fetchedBefore) / sentAfter;
+      expect(ratio).toBeLessThan(1.5);
     } finally {
       if (previous === undefined) delete process.env.KARMAX_RESTIC_NATIVE_READ_MB; else process.env.KARMAX_RESTIC_NATIVE_READ_MB = previous;
     }
     // Bytes held, and bytes being read from the store, never exceed the cap.
     expect(readBudget.peak).toBeLessThanOrEqual(20 * 1024 * 1024);
     expect(slow.peak()).toBeLessThanOrEqual(20 * 1024 * 1024);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(readBudget.held).toBe(0);
+  }, 120_000);
+
+  it('keeps no more memory than the cap plus each paused stream\'s buffer and one piece', async () => {
+    const MiB = 1024 * 1024, N = 16, CAP = 20 * MiB;
+    const fixture = makeRepository({ version: 2, compression: 'off' });
+    fs.writeFileSync(path.join(fixture.source, 'video.bin'), seeded('video', 40 * MiB));
+    fixture.snapshot();
+    fs.writeFileSync(path.join(fixture.source, 'small.txt'), seeded('small', 10_000));
+    const snapshot = fixture.snapshot();
+    const repository = await NativeRepository.open(slowly(fixture.backend, 20).backend, PASSWORD);
+    const tree = (await repository.snapshot(snapshot)).tree;
+    const video = (await repository.node(tree, ['video.bin']))!.content!;
+    const small = (await repository.node(tree, ['small.txt']))!.content!;
+    const starts = Array.from({ length: N }, (_, at) => Math.floor((at * 39 * MiB) / N));
+    const expected = ((whole: Buffer) => starts.map((start) => sha(whole.subarray(start))))(seeded('video', 40 * MiB));
+    v8.setFlagsFromString('--expose-gc');
+    const gc = vm.runInNewContext('gc') as () => void;
+    const arrayBuffers = () => { gc(); gc(); return process.memoryUsage().arrayBuffers; };
+    const previous = process.env.KARMAX_RESTIC_NATIVE_READ_MB;
+    process.env.KARMAX_RESTIC_NATIVE_READ_MB = String(CAP / MiB);
+    const revokedBefore = readBudget.revoked;
+    try {
+      const baseline = arrayBuffers();
+      // N players read a little at different places, then stop reading and stay connected.
+      const paused: Array<{ read: ReturnType<NativeRepository['stream']>; hash: crypto.Hash }> = [];
+      for (const start of starts) {
+        const read = repository.stream(video, { start });
+        const hash = crypto.createHash('sha256');
+        await new Promise<void>((resolve) => read.stream.once('data', (chunk: Buffer) => { hash.update(chunk); read.stream.pause(); resolve(); }));
+        paused.push({ read, hash });
+      }
+      expect(sha(await readAll(repository, small))).toBe(sha(seeded('small', 10_000)));
+      expect(readBudget.revoked).toBeGreaterThan(revokedBefore);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      const real = arrayBuffers() - baseline;
+      const buffered = paused.reduce((sum, { read }) => sum + read.stream.readableLength, 0);
+      const highWaterMark = paused[0]!.read.stream.readableHighWaterMark;
+      // What is held: the budget's bytes, and per paused stream its buffer and
+      // the one piece its reader holds (the last one it buffered).
+      expect(real).toBeLessThanOrEqual(CAP + N * (highWaterMark + MiB) + 2 * MiB);
+      expect(real).toBeLessThanOrEqual(readBudget.held + buffered + N * MiB / 4 + 2 * MiB);
+      // Resumed, each reads on with exact bytes (what was taken back is fetched again).
+      for (const [at, { read, hash }] of paused.entries()) {
+        read.stream.on('data', (chunk: Buffer) => hash.update(chunk));
+        read.stream.resume();
+        await read.done;
+        expect(hash.digest('hex')).toBe(expected[at]);
+      }
+    } finally {
+      if (previous === undefined) delete process.env.KARMAX_RESTIC_NATIVE_READ_MB; else process.env.KARMAX_RESTIC_NATIVE_READ_MB = previous;
+    }
     await new Promise((resolve) => setTimeout(resolve, 100));
     expect(readBudget.held).toBe(0);
   }, 120_000);

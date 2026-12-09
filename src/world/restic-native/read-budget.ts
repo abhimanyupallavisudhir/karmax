@@ -13,9 +13,13 @@
  * longest-idle; a group being sent is taken back only once its consumer has
  * not pulled for PARKED_MS, so streams that are being read do not thrash.
  * So a paused stream never makes another read wait more than PARKED_MS plus
- * the store reads in flight, and the bytes held never exceed the cap (wiki
- * features/resource-storage § Native reader). A weight larger than the cap
- * takes the whole cap.
+ * the store reads in flight. What is bounded: the leases held never exceed
+ * the cap, and a lease taken back leaves its bytes unreachable (the reader
+ * keeps them only where `revoke` clears them). Outside the budget, each
+ * consumer that stopped pulling keeps its stream's buffer (one highWaterMark)
+ * and the one piece its reader last yielded (≤ 1 MiB): so memory is at most
+ * the cap plus that per paused consumer (wiki features/resource-storage §
+ * Native reader). A weight larger than the cap takes the whole cap.
  */
 
 /** How long a group being sent must have waited for its consumer before a
@@ -23,8 +27,8 @@
 export const PARKED_MS = 250;
 
 export class ReadLease {
-  /** Set while lent: drops the bytes and calls `release` (now, or once a
-   * store read it aborts has stopped). */
+  /** Set while lent: makes the bytes unreachable and calls `release` (now,
+   * or once a store read it aborts has stopped). */
   revoke?: () => void;
   /** When it was lent. */
   since = 0;

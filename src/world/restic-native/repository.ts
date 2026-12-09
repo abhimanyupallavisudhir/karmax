@@ -210,10 +210,12 @@ export class NativeRepository {
   /** A file's bytes `start`..`end` (inclusive; default: all of it), fetching
    * only the blobs that cover them, a few reads ahead, within the process's
    * read budget (read-budget.ts): while it waits for its consumer, what it
-   * holds is lent back, and fetched again if taken. Yields pieces of at most
-   * SLICE_BYTES, copied out of larger blobs, so what a paused consumer's
-   * buffers keep alive stays small. `signal` aborting (or the reader
-   * returning) abandons the store reads still in flight. */
+   * holds is lent back; taken back, it becomes unreachable at once and is
+   * fetched again from the next byte to send. Yields pieces of at most
+   * SLICE_BYTES, copied out of larger blobs: beyond the budget's bytes, a
+   * paused consumer keeps alive only its own buffer and the one piece last
+   * yielded. `signal` aborting (or the reader returning) abandons the store
+   * reads still in flight. */
   async *read(content: readonly string[], range: { start?: number; end?: number } = {}, signal?: AbortSignal): AsyncGenerator<Buffer> {
     const blobs: Array<{ id: string; entry: IndexEntry; size: number }> = [];
     for (const id of content) { const entry = await this.entry(id); blobs.push({ id, entry, size: blobSize(entry) }); }
@@ -234,30 +236,39 @@ export class NativeRepository {
     const forward = () => abort.abort(signal!.reason);
     if (signal?.aborted) forward(); else signal?.addEventListener('abort', forward, { once: true });
 
-    /** Blobs from..to-1 being fetched under a lease. */
-    type Flight = { from: number; lease: ReadLease; stop: AbortController; plains: Promise<Buffer[]>; dropped: boolean };
+    /** Blobs from..to-1 fetched under a lease. Its plaintexts live only in
+     * `buffers` (never in a promise or a local kept across a yield), so a
+     * lease taken back (`drop`) leaves them unreachable. */
+    type Flight = { from: number; lease: ReadLease; stop: AbortController; settled: Promise<void>; buffers?: Buffer[]; dropped: boolean };
     const flights = new Set<Flight>();
+    const ahead = new Map<number, Flight>();
     const launch = (from: number, to: number, lease: ReadLease): Flight => {
       const stop = new AbortController();
       const cancel = () => stop.abort(abort.signal.reason);
       abort.signal.addEventListener('abort', cancel, { once: true });
-      const plains = this.fetch(blobs.slice(from, to), false, stop.signal);
-      const flight: Flight = { from, lease, stop, plains, dropped: false };
+      const flight: Flight = { from, lease, stop, settled: Promise.resolve(), dropped: false };
+      flight.settled = this.fetch(blobs.slice(from, to), false, stop.signal).then((parts) => {
+        if (flight.dropped) return;
+        flight.buffers = parts;
+        // The pack bytes are gone once decrypted: only the plaintext stays held.
+        lease.shrink(parts.reduce((sum, part) => sum + part.length, 0));
+      }).finally(() => abort.signal.removeEventListener('abort', cancel));
+      // A read ahead that fails is thrown when the stream reaches it, not before.
+      flight.settled.catch(() => {});
       flights.add(flight);
-      // The pack bytes are gone once decrypted: only the plaintext stays held.
-      plains.then((parts) => lease.shrink(parts.reduce((sum, part) => sum + part.length, 0)), () => {})
-        .finally(() => abort.signal.removeEventListener('abort', cancel));
       return flight;
     };
-    /** Stop holding a flight's bytes: abort its store read; released once it has stopped. */
+    /** Stop holding a flight's bytes: let go of its plaintexts, abort its
+     * store read, and release its lease once that read has stopped. */
     const drop = (flight: Flight) => {
       if (flight.dropped) return;
       flight.dropped = true;
+      flight.buffers = undefined;
       flight.stop.abort();
       flights.delete(flight);
-      void flight.plains.then(() => flight.lease.release(), () => flight.lease.release());
+      for (const [group, held] of ahead) if (held === flight) ahead.delete(group);
+      void flight.settled.then(() => flight.lease.release(), () => flight.lease.release());
     };
-    const ahead = new Map<number, Flight>();
     let nextAhead = 0;
     const readAhead = () => {
       while (ahead.size < READ_AHEAD && nextAhead < groups.length) {
@@ -269,41 +280,53 @@ export class NativeRepository {
         lease.lend(() => drop(flight));
       }
     };
+    /** The next piece of `flight` from byte `sent` (none once it was dropped
+     * or is used up): a function, so the generator's frame never holds the
+     * group's buffers across a yield. */
+    const pieceOf = (flight: Flight, to: number, sent: number): Buffer | undefined => {
+      const buffers = flight.buffers;
+      if (!buffers || sent > end) return undefined;
+      let at = flight.from;
+      while (at < to && begins[at]! + buffers[at - flight.from]!.length <= sent) at++;
+      if (at >= to) return undefined;
+      const plain = buffers[at - flight.from]!, low = sent - begins[at]!;
+      const high = Math.min(plain.length, end + 1 - begins[at]!, low + SLICE_BYTES);
+      return low === 0 && high === plain.length ? plain : Buffer.from(plain.subarray(low, high));
+    };
 
     let sent = start;
     try {
       for (let group = 0; group < groups.length; group++) {
         nextAhead = Math.max(nextAhead, group + 1);
         const to = groups[group]![1];
-        let flight = ahead.get(group);
+        const groupEnd = begins[to - 1]! + blobs[to - 1]!.size;
+        let current = ahead.get(group);
         ahead.delete(group);
-        if (flight) { flight.lease.keep(); flight.lease.promote(); }
-        // From the blob holding the next byte to send, to the group's end.
-        while (sent <= end && begins[to - 1]! + blobs[to - 1]!.size > sent) {
-          let from = groups[group]![0];
-          while (begins[from]! + blobs[from]!.size <= sent) from++;
-          if (!flight || flight.dropped) {
-            // The part needed next waits for room (holding nothing meanwhile).
+        if (current) { current.lease.keep(); current.lease.promote(); }
+        while (sent <= end && sent < groupEnd) {
+          if (!current || current.dropped) {
+            // From the blob holding the next byte to send, to the group's end;
+            // the part needed next waits for room (holding nothing meanwhile).
+            let from = groups[group]![0];
+            while (begins[from]! + blobs[from]!.size <= sent) from++;
             const lease = await readBudget.acquire(weightOf(blobs.slice(from, to)), abort.signal);
-            flight = launch(from, to, lease);
+            current = launch(from, to, lease);
           }
-          const current = flight;
-          const plains = await current.plains;
+          const flight: Flight = current;
+          await flight.settled;
           readAhead();
-          for (let at = current.from; at < to && !current.dropped; at++) {
-            const plain = plains[at - current.from]!, begin = begins[at]!;
-            while (sent <= end && sent < begin + plain.length && !current.dropped) {
-              const low = sent - begin, high = Math.min(plain.length, end + 1 - begin, low + SLICE_BYTES);
-              const piece = low === 0 && high === plain.length ? plain : Buffer.from(plain.subarray(low, high));
-              // Waiting for the consumer: lend the group back.
-              current.lease.lend(() => drop(current));
-              yield piece;
-              current.lease.keep();
-              sent += piece.length;
-            }
+          for (let piece = pieceOf(flight, to, sent); piece; piece = pieceOf(flight, to, sent)) {
+            // Waiting for the consumer: lend the group back. Taken back
+            // meanwhile, its buffers are gone and the loop fetches from `sent`.
+            flight.lease.lend(() => drop(flight));
+            sent += piece.length;
+            yield piece;
+            piece = undefined;
+            flight.lease.keep();
           }
-          if (!current.dropped) { flights.delete(current); current.lease.release(); }
-          flight = undefined;
+          if (flight.dropped) continue;
+          flights.delete(flight); flight.buffers = undefined; flight.lease.release(); current = undefined;
+          if (sent <= end && sent < groupEnd) throw new RepositoryIntegrityError('a blob is shorter than the index says');
         }
       }
     } finally {
