@@ -8201,13 +8201,14 @@ function renderMain() {
   const proj = S.projects.find((p) => p.id === S.projectId);
   // Activity remains available by direct URL for debugging, but is deliberately
   // absent from user-facing navigation.
-  // My files holds only files: no wiki (wiki features/my-files).
-  const tabs = ['tasks', 'queue', 'files', 'wiki', 'settings'].filter((t) => !(t === 'wiki' && proj?.personalOwner));
+  const tabs = ['tasks', 'queue', 'files', 'wiki', 'settings'];
   const labels = { tasks: 'Tasks', queue: 'Queues', files: 'Files', wiki: 'Wiki', settings: 'Settings' };
   const TAB_CONCEPTS = { files: 'files', wiki: 'wiki' };
   const projectScoped = PROJECT_SCOPED_TABS.includes(S.tab);
   const tabbar = projectScoped
+    // My files holds only files: no wiki (wiki features/my-files).
     ? `<div class="tabs">${tabs
+        .filter((t) => !(t === 'wiki' && proj?.personalOwner))
         .map((t) => `<a class="tab ${S.tab === t ? 'active' : ''}" data-spa href="${projectRoute(proj?.id, t)}" data-tab="${t}"${PROJECT_TAB_COMMANDS[t] ? ` data-shortcut="${PROJECT_TAB_COMMANDS[t]}"` : ''}${TAB_CONCEPTS[t] ? ` title="${esc(conceptText(TAB_CONCEPTS[t]))}"` : ''}>${labels[t]}</a>`)
         .join('')}${S.meta?.hosted ? `<span class="tabs-spacer"></span><button class="btn tool tabs-action" id="project-local-checkout" data-tool="Work locally" title="Check out this project on your computer" aria-label="Work locally">${ICON.laptop}<span class="tab-wide">Work locally</span></button>` : ''}</div>`
     : '';

@@ -2195,7 +2195,8 @@ export class Store {
     assertRoutableName('project', path.name);
     if (existing.coordinator && path.name !== existing.name) throw new Error(COORDINATOR_KEEPS_NAME);
     if (existing.personalOwner && path.name !== existing.name) throw new Error(PERSONAL_KEEPS_NAME);
-    if (!existing.coordinator && !existing.personalOwner) assertUnreservedProjectName(path.name);
+    // A name it already has stays its own (one taken before it was reserved still moves between folders).
+    if (!existing.coordinator && !existing.personalOwner && path.name !== existing.name) assertUnreservedProjectName(path.name);
     (await this.assertUniqueProjectName(existing.organizationId ?? 'org_personal', path.name, id));
     (await this.db.prepare('UPDATE projects SET name = ?, folder = ? WHERE id = ?').run(path.name, path.folder ?? null, id));
     const { folder: _, ...rest } = existing;

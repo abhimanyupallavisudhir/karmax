@@ -807,9 +807,10 @@ export class TokenAuthority {
     const projectOrganization = tenancy?.organizationId;
     if (projectOrganization && record.organizationId && projectOrganization !== record.organizationId)
       return { ok: false, record, reason: 'project belongs to another organization' };
-    // An organization's token acts only on projects shown to be in it: one that is not there is
-    // refused, so it answers like someone else's My files (wiki features/my-files).
-    if (projectId && record.organizationId && this.store && !tenancy)
+    // An organization-wide token acts only on projects shown to be in it: one that is not there is
+    // refused, so it answers like someone else's My files (wiki features/my-files). A token bound to
+    // a project is fenced by that binding instead.
+    if (projectId && record.organizationId && projectId !== record.projectId && this.store && !tenancy)
       return { ok: false, record, reason: 'project not found' };
     // A person's My files: only its owner, or an organization administrator while the policy lets
     // them (rules/personal-files.ts); to anyone else it is not there.

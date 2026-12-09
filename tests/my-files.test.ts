@@ -50,7 +50,16 @@ describe.each(storeBackends)('My files in the store ($name)', ({ open }) => {
     await expect(store.createProject(personalProjectName('user_ada').replace(/.$/, 'x'), {}, org.id, { personalOwner: 'user_ada' })).rejects.toThrow();
     // Its name is its own: no project may take a My files name; it keeps its name and is not deleted.
     await expect(store.createProject('My files', {}, org.id)).rejects.toThrow(/reserved for My files/);
-    await expect(store.createProject('my-files-abc', {}, org.id)).rejects.toThrow(/reserved for My files/);
+    await expect(store.createProject('my-files-0123456789ab', {}, org.id)).rejects.toThrow(/reserved for My files/);
+    // Only the names My files uses are reserved: "My files 2025" is an ordinary project, renamed and moved freely.
+    const yearly = await store.createProject('My files 2025', {}, org.id);
+    expect(yearly.name).toBe('My files 2025');
+    expect(isMyFilesSlug('my-files-2025')).toBe(false);
+    expect(await store.renameProject(yearly.id, 'Archive/My files 2025')).toMatchObject({ name: 'My files 2025', folder: 'Archive' });
+    await expect(store.renameProject(yearly.id, 'my-files-0123456789ab')).rejects.toThrow(/reserved for My files/);
+    // A project that took such a name before it was reserved keeps it, and still moves between folders.
+    await store.db.prepare('UPDATE projects SET name = ? WHERE id = ?').run('my-files-0123456789ab', yearly.id);
+    expect(await store.renameProject(yearly.id, 'Old/my-files-0123456789ab')).toMatchObject({ name: 'my-files-0123456789ab', folder: 'Old' });
     await expect(store.renameProject(mine.id, 'Archive')).rejects.toThrow(/keeps its name/);
     await expect(store.deleteProject(mine.id)).rejects.toThrow(/can't be deleted/);
     // Only for members.
