@@ -291,7 +291,7 @@ describe('a repository restic keeps changing', () => {
     const pack = path.join(fixture.repo, 'data', entry.pack.slice(0, 2), entry.pack);
     fs.chmodSync(pack, 0o600);
     const bytes = fs.readFileSync(pack);
-    bytes[entry.offset + 40] ^= 0x01;
+    bytes[entry.offset + 40] = bytes[entry.offset + 40]! ^ 0x01;
     fs.writeFileSync(pack, bytes);
     const failure = await readAll(repository, content).catch((error) => error);
     expect(failure).toBeInstanceOf(RepositoryIntegrityError);
@@ -394,7 +394,7 @@ describe('the pieces a writer shares', () => {
     const plain = crypto.randomBytes(100_000);
     const sealed = encrypt(key, plain);
     expect(sha(decrypt(key, sealed)!)).toBe(sha(plain));
-    sealed[50] ^= 1;
+    sealed[50] = sealed[50]! ^ 1;
     expect(decrypt(key, sealed)).toBeUndefined();
 
     const fixture = makeRepository({ version: 2 });
