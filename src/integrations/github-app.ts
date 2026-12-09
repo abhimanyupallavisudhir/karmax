@@ -51,11 +51,13 @@ export type GitHubAppPermissionLevel = 'write' | 'read';
 /** The webhook events a new App subscribes to. An existing App's owner adds new
  *  ones in its settings (GitHub has no API for an App's event subscriptions). */
 /**
- * The release workflows (.github/workflows/{deploy,promote,production-check}.yml;
- * wiki ops/release-and-deploy): a failure of one on the default branch opens a
- * recovery task like a failed push run, whatever started it.
+ * The release workflows (.github/workflows/{deploy,promote,production-check,
+ * cli-release-check}.yml; wiki ops/release-and-deploy): a failure of one on the
+ * default branch opens a recovery task like a failed push run, whatever started
+ * it. The two checks run on a schedule and watch something running (tavya.io,
+ * the CLI users install), so their red run is the operator's alert.
  */
-export const RELEASE_WORKFLOWS = new Set(['Deploy', 'Promote', 'Production check']);
+export const RELEASE_WORKFLOWS = new Set(['Deploy', 'Promote', 'Production check', 'CLI release check']);
 const RELEASE_WORKFLOW_EVENTS = new Set(['workflow_run', 'schedule', 'workflow_dispatch']);
 /** Of those, the ones that change a running instance: never rerun automatically. */
 const DEPLOYING_WORKFLOWS = new Set(['Deploy', 'Promote']);
@@ -1330,7 +1332,7 @@ export class GitHubAppService {
     const repositoryId = payload.repository?.id;
     const name = String(workflowRun?.name ?? '');
     // The release workflows never run on a push: Deploy follows CI, Promote and
-    // Production check follow a schedule or a dispatch. On the default branch
+    // the checks follow a schedule or a dispatch. On the default branch
     // those run the default branch's own workflow file, so they are as trusted.
     const trustedEvent = workflowRun?.event === 'push'
       || (RELEASE_WORKFLOWS.has(name) && RELEASE_WORKFLOW_EVENTS.has(String(workflowRun?.event ?? '')));
