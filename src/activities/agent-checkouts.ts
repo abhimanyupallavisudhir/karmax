@@ -1,6 +1,7 @@
 import { Context as activityContext } from '@temporalio/activity';
 import type { World, WorldHandle } from '../world/types.js';
-import type { AgentCheckout, AgentLanded, AgentSettle } from '../domain/types.js';
+import type { AgentCheckout, AgentLanded, AgentSettle, ShareGuardOverwrite } from '../domain/types.js';
+import { readShareGuardEvents, startShareGuard, stopShareGuard } from '../world/share-guard.js';
 import {
   landAgentWorktrees, prepareAgentWorktrees, releaseAgentWorktrees, settleAgentWorktrees, worldFreeMemoryMb,
   type PrepareOptions,
@@ -41,11 +42,31 @@ export interface LandAgentCheckoutArgs extends AgentCheckoutArgs {
   label: string;
 }
 
+export interface ShareGuardWatchArgs extends AgentCheckoutArgsBase {
+  /** Bytes of the guard's events already reported; -1 at a new stretch (from the end now). */
+  offset: number;
+  /** Return with nothing new after this long (default 5 minutes). */
+  maxWaitMs?: number;
+}
+interface AgentCheckoutArgsBase { taskId: string; worldHandle: WorldHandle }
+
+/** What the share guard did: `running` with what it saw, `none` (no writable
+ * project data), or `unavailable` (no root or no fanotify here: data is
+ * shared unguarded). */
+export interface ShareGuardWatch {
+  state: 'running' | 'none' | 'unavailable';
+  offset: number;
+  overwrites: ShareGuardOverwrite[];
+  reason?: string;
+}
+
 export interface AgentCheckoutDeps {
   /** Opens (wakes, leases) the task's world, as the task's own turns do. */
   openWorld?: (handle: WorldHandle, taskId?: string) => Promise<World>;
   /** Tests: the no-root fallback and its copy limit. */
   prepare?: PrepareOptions;
+  /** Tests: the guard's deadline, and how often it is read. */
+  shareGuard?: { deadlineMs?: number; pollMs?: number };
 }
 
 /** One change at a time per world and agent within this worker; landings of
@@ -99,6 +120,39 @@ export function makeAgentCheckoutActivities(deps: AgentCheckoutDeps = {}) {
     /** Unmount its overlays and remove its worktree (its branch stays). */
     async releaseAgentCheckout(args: AgentCheckoutArgs): Promise<void> {
       return serialized(perAgent(args), () => heartbeating(async () => releaseAgentWorktrees(await open(args), args.agent)));
+    },
+    /** Start the share guard over the task's writable data (while two or
+     * more agents work at once; idempotent) and wait for what it sees: returns
+     * as soon as an agent overwrote another's file, or after `maxWaitMs`. */
+    async watchShareGuard(args: ShareGuardWatchArgs): Promise<ShareGuardWatch> {
+      const world = await open(args);
+      let offset = args.offset < 0 ? (await readShareGuardEvents(world, -1)).offset : args.offset;
+      const started = await startShareGuard(world, deps.shareGuard?.deadlineMs ? { deadlineMs: deps.shareGuard.deadlineMs } : {});
+      if (started.state !== 'running') return { state: started.state, offset, overwrites: [], ...(started.state === 'unavailable' ? { reason: started.reason } : {}) };
+      // A new stretch: say at once where its events begin, then watch.
+      if (args.offset < 0) return { state: 'running', offset, overwrites: [] };
+      const until = Date.now() + (args.maxWaitMs ?? 5 * 60_000);
+      let ctx: ReturnType<typeof activityContext.current> | undefined;
+      try { ctx = activityContext.current(); } catch { ctx = undefined; }
+      for (;;) {
+        const read = await readShareGuardEvents(world, offset);
+        offset = read.offset;
+        if (read.overwrites.length) return { state: 'running', offset, overwrites: read.overwrites };
+        if (read.off) return { state: 'unavailable', offset, overwrites: [], reason: read.off };
+        // Stopped (its lease ran out, the world slept): the next call starts it again.
+        if (!read.running || Date.now() >= until) return { state: 'running', offset, overwrites: [] };
+        const pollMs = deps.shareGuard?.pollMs ?? 2_000;
+        if (ctx) { ctx.heartbeat(); await ctx.sleep(pollMs); }
+        else await new Promise((resolve) => setTimeout(resolve, pollMs));
+      }
+    },
+    /** Stop the share guard (fewer than two agents work now), with what it
+     * saw after `offset` that no watch reported yet. */
+    async stopShareGuard(args: AgentCheckoutArgsBase & { offset?: number }): Promise<{ overwrites: ShareGuardOverwrite[] }> {
+      const world = await open(args);
+      const last = args.offset !== undefined && args.offset >= 0 ? (await readShareGuardEvents(world, args.offset).catch(() => undefined))?.overwrites ?? [] : [];
+      await stopShareGuard(world);
+      return { overwrites: last };
     },
     /** The world's free memory, cgroup-aware (§ Decided 3); undefined when unknown. */
     async worldFreeMemory(args: { taskId: string; worldHandle: WorldHandle }): Promise<{ freeMb?: number }> {

@@ -1930,6 +1930,27 @@ export interface AgentLanded {
   conflicts?: string[];
   /** The checkout's uncommitted edits were committed first (§ Files step 4). */
   keptEdits?: boolean;
+  /** Those commits, per repository (its name in the world): the main agent is
+   * told where its edits went (`git diff` no longer shows them). */
+  kept?: Array<{ repo: string; sha: string }>;
+}
+
+/** The share guard saw an agent open for writing a file another agent wrote
+ * (wiki planned/concurrent-agents § Data; src/world/share-guard.ts). */
+export interface ShareGuardOverwrite {
+  kind: 'overwrite';
+  at: number;
+  /** Absolute path of the file in the world. */
+  path: string;
+  /** The agent whose version was overwritten (participant key), and when it opened it for writing. */
+  writer: string;
+  writerAt?: number;
+  /** The agent that opened it for writing now. */
+  opener: string;
+  /** Its earlier version was copied to `shelf` (absolute); false: not in time, or the copy failed (`reason`). */
+  kept: boolean;
+  shelf?: string;
+  reason?: string;
 }
 
 /** A wait of an agent other than the main one (software-dev ≥1.27,

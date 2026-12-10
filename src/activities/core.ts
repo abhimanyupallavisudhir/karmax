@@ -111,7 +111,8 @@ import { restoreLapsedDelegations } from '../platform/delegation-restore.js';
 import { followActiveGithubAccount, recordGithubAccountKept } from '../platform/coordinator-github-account.js';
 import { GitProfiles, userGitScope } from '../autonomy/git-profiles.js';
 import { recordedBase, worldRepos, worldRepoSource, worldRepoTarget } from '../world/types.js';
-import { agentCheckoutEnv, agentCheckoutWorld } from '../world/agent-checkout.js';
+import { agentCheckoutEnv, agentCheckoutWorld, agentEnvWorld } from '../world/agent-checkout.js';
+import { turnIsolation } from '../world/turn-isolation.js';
 import { makeAgentCheckoutActivities } from './agent-checkouts.js';
 import { pullRequestHandle, pullRequestView, isPullRequestView, proposalCheckouts } from '../world/pr-view.js';
 import { git as hostGit, isolatedGitEnvironment } from '../world/git.js';
@@ -798,6 +799,10 @@ export interface RunAgentTurnArgs {
    * starts, and their trees (read-only to this agent): the task checkout
    * (`do`) and each live Agent N's worktrees. Its prompt lists them. */
   peers?: Array<{ agent: string; label: string; roots: Array<{ name: string; root: string }> }>;
+  /** Concurrent agents (part C): its processes carry `TAVYA_AGENT` (the share
+   * guard tells agents apart by it) and, where the world gives root, it runs
+   * in its own mount namespace with the other agents' trees read only. */
+  concurrent?: boolean;
 }
 
 export interface PrepareChildArgs {
@@ -5092,13 +5097,22 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             relayNote = relayPromptNote(session.mode);
           } catch (error) { warn(error); }
         }
+        // Concurrent agents (part C): who this turn is to the share guard, the
+        // other agents' trees read only where the world allows, and what its
+        // prompt says about both. Never holds the turn back.
+        const agentKey = args.agentCheckout?.agent ?? args.participant ?? (args.role === 'do' ? 'do' : args.role);
+        const agentEnv: Record<string, string> = args.concurrent || args.agentCheckout ? { TAVYA_AGENT: agentKey } : {};
+        const isolation = !computerless && (args.agentCheckout || args.peers?.length)
+          ? await turnIsolation(world, { agent: agentKey, ...(args.agentCheckout ? { checkout: args.agentCheckout } : {}), ...(args.peers ? { peers: args.peers } : {}) })
+            .catch((error: unknown) => { console.warn(`[isolation] ${args.taskId}: ${error instanceof Error ? error.message : String(error)}`); return undefined; })
+          : undefined;
         let priorUsage: AdapterTurn['usage'];
         const turnInput: TurnInput = {
           profile,
           // A called-in agent of a concurrent task works in its own checkout
           // (its worktrees, PORT, TAVYA_AGENT); everything else of this turn
           // (changed files, checkpoint, branch adoption) keeps the world's.
-          world: args.agentCheckout ? agentCheckoutWorld(world, args.agentCheckout) : world,
+          world: args.agentCheckout ? agentCheckoutWorld(world, args.agentCheckout) : Object.keys(agentEnv).length ? agentEnvWorld(world, agentEnv) : world,
           ...(harnessWorld ? { harnessWorld } : {}),
           messages: turnMessages,
           session,
@@ -5106,7 +5120,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           fork,
           agent,
           ...(longRunning ? { longRunning } : {}),
-          systemPrompt: systemPrompt + diskPromptNotice + relayNote + skippedEnvNotice(skippedEnv) + onceEnvNotice(onceEnv) + (unreadyTools.length ? `\n\n${toolsUnavailableNotice(unreadyTools)}` : '') + (profile.mcpConnections?.some(id => id.startsWith('composio:')) ? '\nSelected app accounts (use list_connections and the connection tools; existing sharing permissions still apply): ' + profile.mcpConnections.filter(id => id.startsWith('composio:')).map(id => id.slice(9)).join(', ') : ''),
+          systemPrompt: systemPrompt + (isolation?.notice ? `\n\n${isolation.notice}` : '') + diskPromptNotice + relayNote + skippedEnvNotice(skippedEnv) + onceEnvNotice(onceEnv) + (unreadyTools.length ? `\n\n${toolsUnavailableNotice(unreadyTools)}` : '') + (profile.mcpConnections?.some(id => id.startsWith('composio:')) ? '\nSelected app accounts (use list_connections and the connection tools; existing sharing permissions still apply): ' + profile.mcpConnections.filter(id => id.startsWith('composio:')).map(id => id.slice(9)).join(', ') : ''),
           role: args.role,
           // An agent of a shared conversation is resumed after its pause
           // (software-dev-participant-waits-v1).
@@ -5114,8 +5128,9 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           maxTurns: profile.maxTurns,
           ...(resolvedAuth ? { resolvedAuth } : {}),
           ...turnEnv,
-          ...(args.agentCheckout ? { extraEnv: { ...(turnEnv as { extraEnv?: Record<string, string> }).extraEnv,
-            ...agentCheckoutEnv(args.agentCheckout) } } : {}),
+          ...(args.agentCheckout || Object.keys(agentEnv).length ? { extraEnv: { ...(turnEnv as { extraEnv?: Record<string, string> }).extraEnv,
+            ...agentEnv, ...(args.agentCheckout ? agentCheckoutEnv(args.agentCheckout) : {}) } } : {}),
+          ...(isolation?.wrapper ? { launchWrapper: isolation.wrapper } : {}),
           // MCP servers the workflow gives its agents (SPEC §7.5).
           agentMcp: computerless ? [] : [...(args.task.workflow ? manifest(args.task.workflow)?.agentMcp ?? [] : []), ...chosenMcp],
           ...(activityAttempt > 1 ? { toolsOptional: true } : {}),
