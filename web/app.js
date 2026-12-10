@@ -25011,7 +25011,7 @@ function orgFilesProjects() {
 }
 
 // The organization's Files: a folder per project, and every project's artifacts.
-const ORG_FILES_TITLE = '<h1 class="page-title files-title">Organization files</h1>';
+const ORG_FILES_TITLE = '<h1 class="page-title files-title">Files</h1>';
 function orgFilesView() {
   const org = currentOrg();
   return `<div class="files-page" id="files-page" data-scope="org" data-project="" data-path="" data-view="">
@@ -25712,7 +25712,7 @@ async function uploadFilesInto(pid, dir, itemsOrPromise) {
       }
       const byPath = new Map(plans.map((plan) => [plan.path, plan]));
       items = recommendLargeFolders(items.map((item) => ({ ...item, plan: byPath.get(FV.join(dir, item.rel)) || { keep: 'git' } })));
-      if (items.some((item) => item.plan.keep !== 'git' && !item.plan.fixed)) {
+      if (items.some((item) => (item.plan.keep !== 'git' && !item.plan.fixed) || item.plan.secret)) {
         items = await chooseUploadPlaces(dir, items, canKeep);
         if (!items?.length) return tray.remove();
       }
@@ -25818,13 +25818,16 @@ function uploadRows(dir, items) {
   const rows = [], folders = new Map();
   for (const item of items) {
     const parts = FV.parts(item.rel);
-    if (parts.length > 1 && item.plan.keep !== 'secret') {
+    if (parts.length > 1 && item.plan.keep !== 'secret' && !item.plan.secret) {
       const name = parts[0];
       let row = folders.get(name);
-      if (!row) { row = { name, folder: true, items: [], size: 0, keep: 'git' }; folders.set(name, row); rows.push(row); }
+      if (!row) { row = { name, folder: true, items: [], size: 0, keep: 'git', fixed: true }; folders.set(name, row); rows.push(row); }
       row.items.push(item); row.size += item.file.size;
+      row.fixed &&= !!item.plan.fixed;
       if (item.plan.keep === 'data' && row.keep !== 'data') { row.keep = 'data'; row.why = item.plan.why; }
-    } else rows.push({ name: item.rel, folder: false, items: [item], size: item.file.size, keep: item.plan.keep, why: item.plan.why, fixed: item.plan.fixed });
+    } else rows.push({ name: item.rel, folder: false, items: [item], size: item.file.size, keep: item.plan.keep, why: item.plan.why, fixed: item.plan.fixed,
+      // Inside data a file that looks like credentials starts left out: never uploaded unasked.
+      ...(item.plan.secret ? { secret: true } : {}) });
   }
   return rows;
 }
@@ -25835,6 +25838,7 @@ function chooseUploadPlaces(dir, items, canKeep) {
       row.recommended = row.keep;
       // Nothing secret may reach Git: without settings access a secret is left out.
       if (!canKeep && row.keep !== 'git' && !row.fixed) { row.keep = row.keep === 'secret' ? 'skip' : 'git'; }
+      if (row.secret) row.keep = 'skip';
     }
     const dialog = document.createElement('dialog');
     dialog.className = 'modal-card files-upload-dialog';
@@ -25846,7 +25850,7 @@ function chooseUploadPlaces(dir, items, canKeep) {
       return `<li class="files-upload-row${row.keep === 'skip' ? ' skipped' : ''}" data-i="${i}">
         <span class="files-icon">${row.folder ? FV.ICONS.directory : FV.ICONS.file}</span>
         <span class="files-upload-name"><span class="files-name" title="${esc(FV.join(dir, row.name))}">${esc(row.name)}${row.folder ? '/' : ''}</span>
-          <span class="files-upload-meta">${row.folder ? `${row.items.length.toLocaleString()} files · ` : ''}${esc(FV.formatBytes(row.size))}${row.recommended !== 'git' && row.why ? ` · ${esc(row.why)}` : ''}</span></span>
+          <span class="files-upload-meta">${row.folder ? `${row.items.length.toLocaleString()} files · ` : ''}${esc(FV.formatBytes(row.size))}${(row.recommended !== 'git' && row.why && !row.fixed) || row.secret ? ` · ${esc(row.why)}` : ''}</span></span>
         <span class="segmented sm files-upload-keep" role="radiogroup" aria-label="Keep ${esc(row.name)} in">${choices.map((keep) => {
           const disabled = keep !== 'git' && !canKeep && !row.fixed;
           return `<button type="button" role="radio" data-keep="${keep}" aria-checked="${row.keep === keep}" aria-pressed="${row.keep === keep}"${disabled ? ' disabled' : ''}
@@ -25870,7 +25874,7 @@ function chooseUploadPlaces(dir, items, canKeep) {
       if (!row) { if (event.target.closest('.files-upload-cancel')) dialog.close(); return; }
       const choice = event.target.closest('[data-keep]:not(:disabled)');
       if (choice) { row.keep = choice.dataset.keep; paint(); dialog.querySelector(`.files-upload-row[data-i="${rows.indexOf(row)}"] [data-keep="${row.keep}"]`)?.focus(); }
-      if (event.target.closest('.files-upload-skip')) { row.keep = row.keep === 'skip' ? (canKeep ? row.recommended : 'git') : 'skip'; paint(); }
+      if (event.target.closest('.files-upload-skip')) { row.keep = row.keep === 'skip' ? (canKeep || row.fixed ? row.recommended : 'git') : 'skip'; paint(); }
     });
     dialog.addEventListener('keydown', (event) => event.stopPropagation());
     dialog.addEventListener('close', () => {
@@ -38386,7 +38390,7 @@ const HOST_COMMANDS = [
   { id: 'files.upload', title: 'Upload files', key: 'U', group: 'Files', available: () => isFilesTab() && !!$('#files-upload'), run: () => pickFilesToUpload(filesProjectId(), false) },
   { id: 'files.edit', title: 'Edit file', key: 'e', group: 'Files', available: () => (isFilesTab() || S.tab === 'offline') && !!$('#files-edit'), run: () => $('#files-edit')?.click() },
   { id: 'files.terminal', title: 'Terminal', key: 'ctrl+`', group: 'Files', available: () => isFilesTab() && !!$('#files-terminal'), run: () => $('#files-terminal')?.click() },
-  { id: 'nav.orgfiles', title: 'Go to organization files', key: 'g F', ...navCommand(() => orgFilesRoute()) },
+  { id: 'nav.orgfiles', title: 'Go to Files', key: 'g F', ...navCommand(() => orgFilesRoute()) },
   { id: 'nav.orgwiki', title: 'Go to organization wiki', key: 'g W', ...navCommand(() => globalRoute('orgwiki')) },
   { id: 'nav.global', title: 'Go to organization settings', key: 'g S', ...navCommand(() => tabRoute('global')) },
   { id: 'nav.projects', title: 'Go to projects', key: 'g P', run: () => focusRail() },

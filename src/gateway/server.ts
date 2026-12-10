@@ -115,7 +115,8 @@ import { materializeGitCredential } from '../world/git-credential.js';
 type Repository = import('../domain/types.js').Repository;
 import { projectArtifactGallery, projectBookmarkGallery, type GalleryEntry } from '../platform/artifact-gallery.js';
 import { checkOfflinePins, OFFLINE_CHECK_MAX } from '../world/offline-files.js';
-import { FileAccessError, FileNotFoundError, ManifestTooLargeError, ProjectFiles, projectRepositoryCredential, splitPath, type FileNode, type FileView, type OpenedFile } from '../world/project-files.js';
+import { filesTopLevelData } from '../world/data-disk.js';
+import { FileAccessError, FileNotFoundError, ManifestTooLargeError, ProjectFiles, projectRepositoryCredential, splitPath, topLevelOpen, type FileNode, type FileView, type OpenedFile } from '../world/project-files.js';
 import { attemptKey, filesViewOpens, linkedTaskView, listTaskBranchViews, projectTaskByKey, taskBranchView, taskViewLabel } from '../platform/task-branch-views.js';
 import { CHANGE_LIMITS, FileConflictError, ProjectFileChanges, type FileChange, type FileKeeping, type OfflineEditOrigin } from '../world/project-file-changes.js';
 import { createFileShare, currentFileShare, projectFileShares, publicFileShare, publicFilesHtml, revokeFileShare, type FileShare } from './file-sharing.js';
@@ -6155,6 +6156,9 @@ export class Gateway {
           // the resource grants itself their use (AU-40).
           if (b.credentialHandles !== undefined)
             return this.json(res, 400, { error: 'a resource\'s credential is set by sending its secret, not a vault handle' });
+          // Saved part by part, it never takes the repositories beside it (wiki features/project-files); whole, it would.
+          if (b.onDemand === false && filesTopLevelData(resource))
+            return this.json(res, 400, { error: 'the project\'s top-level files are always fetched on demand' });
           try {
             let secretUpdate: { handle: string; value: string } | undefined;
             let source = b.source && typeof b.source === 'object' ? withReservedSource(b.source, resource.source) : undefined;
@@ -13501,6 +13505,35 @@ export class Gateway {
           detail: { resourceId: id, driver: 'volume@1', via: 'files' } });
         return name;
       },
+      // The project's top-level data (wiki features/project-files): one per project, even when two first uploads race,
+      // on this host or another. A claim in kv makes one of them the maker; a claim older than a minute is a maker that died.
+      topLevel: async (projectId) => {
+        const key = `files-top-level:${projectId}`;
+        for (let attempt = 0; ; attempt++) {
+          const top = (await store.listResourceAttachments(projectId, true)).find(topLevelResource);
+          if (top) return { segments: [], id: top.id, name: top.name, shape: 'directory' as const };
+          const claim = JSON.stringify({ at: Date.now(), by: newId('claim') });
+          if (await store.kvClaim(key, claim)) {
+            try {
+              const project = await store.getProject(projectId);
+              if (!project?.organizationId) throw new FileNotFoundError('project not found');
+              const id = newId('resource');
+              const made = await store.createResourceAttachment({ id, organizationId: project.organizationId, projectId, name: 'Files', driver: 'volume@1',
+                target: { kind: 'path', path: '.' }, access: 'write', isolation: 'fork', source: { topLevel: true }, credentialHandles: [],
+                storageLocationId: await resources.storageLocationFor(project.organizationId), publish: 'review', onDemand: true });
+              await store.appendAudit({ principalId: principal(), action: 'resource:create', scopeKey: `project:${projectId}`,
+                detail: { resourceId: id, driver: 'volume@1', via: 'files', topLevel: true } });
+              return { segments: [], id: made.id, name: made.name, shape: 'directory' as const };
+            } finally { await store.kvCompareAndSet(key, claim, undefined).catch(() => false); }
+          }
+          const held = await store.kvGet(key);
+          let at = 0;
+          try { at = Number(JSON.parse(held ?? '{}').at) || 0; } catch { /* unreadable: stale */ }
+          if (held !== undefined && Date.now() - at > 60_000) await store.kvCompareAndSet(key, held, undefined).catch(() => false);
+          if (attempt >= 300) throw new FileConflictError('The project’s top-level files are being made: try again.');
+          await new Promise((resolve) => setTimeout(resolve, 100));
+        }
+      },
       secret: async (projectId, place, source) => {
         const project = await store.getProject(projectId);
         if (!project?.organizationId) throw new FileNotFoundError('project not found');
@@ -13641,6 +13674,11 @@ export class Gateway {
     }
     // Data shows its current version in every view: changing it is a settings write.
     if (node.source.kind === 'data') return (await this.authz.check(session.apiToken, 'project:settings:write', { projectId })).ok;
+    // A top level that can hold files of its own takes them from whoever may add data in Settings (wiki features/project-files).
+    if (!node.path && node.kind === 'directory') {
+      const places = await this.projectFiles().writePlaces(projectId, view).catch(() => undefined);
+      if (places?.kind === 'branch' && topLevelOpen(places)) return (await this.authz.check(session.apiToken, 'project:settings:write', { projectId })).ok;
+    }
     if (node.source.kind !== 'repository') return false;
     // A branch view writes only to repositories that have that branch.
     if (view.kind === 'branch' && node.source.branch !== view.name) return false;
@@ -14852,6 +14890,12 @@ async function projectRepositoryNames(project: Project, store: Store): Promise<s
  * (`web/.env`, as the console shows places), else the only one. A pinned
  * location stays put when a project gains a second repository (an unpinned
  * one would move from that checkout to the workspace root). */
+/** A project's top-level data: a folder resource at the root of its world (wiki features/project-files). */
+function topLevelResource(resource: ResourceAttachment): boolean {
+  return resource.target.kind === 'path' && resource.target.repository === undefined && !resource.target.path.replace(/^\.\/?/, '').replace(/\/+$/, '')
+    && resource.source.shape !== 'file';
+}
+
 function anchorLocation(location: WorldLocation, repositories: string[]): WorldLocation {
   if (location.repository !== undefined) return location;
   const normalized = location.path.replace(/\\/g, '/').replace(/^\.\//, '');
@@ -14918,7 +14962,7 @@ function redactResource(resource: ResourceAttachment): Omit<ResourceAttachment, 
 /** Source keys that carry a resource's provenance and authority: which vault
  * item it projects, and whether it is a task's staged candidate. Only the
  * server sets them; a request keeps whatever is stored. */
-const RESERVED_SOURCE_KEYS = ['vaultItemId', 'vaultField', 'vaultItemLabel', 'vaultItemType', 'candidate', 'createdByTaskId'];
+const RESERVED_SOURCE_KEYS = ['vaultItemId', 'vaultField', 'vaultItemLabel', 'vaultItemType', 'candidate', 'createdByTaskId', 'topLevel'];
 
 function withReservedSource(requested: Record<string, unknown>, stored: Record<string, unknown>): Record<string, unknown> {
   const source = Object.fromEntries(Object.entries(requested).filter(([key]) => !RESERVED_SOURCE_KEYS.includes(key)));

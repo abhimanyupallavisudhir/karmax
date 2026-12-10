@@ -93,7 +93,7 @@ import { GLOBAL_INSTRUCTIONS } from '../agent/instructions.js';
 import { jobStatuses, listJobs, startJob, startJobWaiter, stopJobs, describeJobs } from '../world/jobs.js';
 import { autoResolve as runAutoResolve } from '../resolve/cases.js';
 import { reachesTavya } from '../world/tavya-reach.js';
-import { setupDataNeed } from '../world/data-disk.js';
+import { nestsCheckouts, setupDataNeed } from '../world/data-disk.js';
 import { KarmaxBus } from '../contrib/bus.js';
 import { TokenAuthority } from '../platform/tokens.js';
 import type { AuthorizationService } from '../platform/authorization.js';
@@ -2954,6 +2954,10 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           : requestedSources.map((source) => ({ source }));
       const transportSources = sourceResolutions.map((resolved) => resolved.source);
       const worldSources = remote ? transportSources : requestedSources;
+      // A project whose top level holds files (wiki features/project-files) nests even a lone checkout: that data
+      // lives at the world's root. With no development repository, that root is also the agent's working folder.
+      const topLevelFiles = projectId ? await nestsCheckouts(store, projectId) : false;
+      const nested = Boolean(args.multiPr) || topLevelFiles;
       for (let i = 0; i < sourceResolutions.length; i++) {
         if (remote && sourceResolutions[i]!.localPath)
           (await record(args.taskId, 'world.repository-resolved', {
@@ -3097,7 +3101,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         // world will look like is the plan of the next one; whether it may
         // start from the current one, or why not, is recorded either way.
         const readyPlan = { sources: worldSources, bases: Object.fromEntries(worldSources.map((source) =>
-          [source, repositoryBranches[source]?.base ?? args.base])), ...(args.multiPr ? { nested: true } : {}),
+          [source, repositoryBranches[source]?.base ?? args.base])), ...(nested ? { nested: true } : {}),
           ...(wikiCheckedOut && remote ? { wiki: worldSources[worldSources.length - 1] } : {}) };
         if (remote && projectId && deps.readyImages && !forkSource && !childStack)
           await deps.readyImages.recordPlan({ projectId, organizationId, provider: kind, plan: readyPlan }).catch(() => undefined);
@@ -3120,8 +3124,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
               organizationId: project?.organizationId,
               repo: worldSources.length === 1 ? worldSources[0] : undefined,
               repos: worldSources.length > 1 ? worldSources : undefined,
-              scratch: developmentSources.length === 0,
-              ...(args.multiPr ? { layout: 'nested' as const } : {}),
+              scratch: developmentSources.length === 0 && !topLevelFiles,
+              ...(nested ? { layout: 'nested' as const } : {}),
               base: args.base,
               target: args.target,
               // Nobody chose the common target: a repository lacking it lands on its own default.
@@ -3160,6 +3164,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             // The wiki's role and the agent's working folder (world/workdir.ts; a ready image's builder does the same).
             const developmentRepos = selectWorkdir(world.handle,
               wikiRoot && requestedSources.includes(wikiRoot) ? (remote ? worldSources[worldSources.length - 1] : wikiRoot) : undefined);
+            if (topLevelFiles && !developmentRepos.length) world.handle.workdir = world.handle.root;
             // Provisioning may have replaced a missing base with an actual named
             // branch. Persist that fact, so views, retries and new attempts do not
             // reintroduce the missing name. Never let a companion wiki set task policy.

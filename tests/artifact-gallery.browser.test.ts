@@ -151,7 +151,7 @@ it('gives the organization one Files page: a folder per project, and every proje
     await page.locator('.files-row', { hasText: 'site-builder' }).waitFor();
     expect(await rows()).toEqual(['site-builder']);
     expect(await page.locator('.tabs').count()).toBe(0);
-    expect(await page.locator('h1').innerText()).toBe('Organization files');
+    expect(await page.locator('h1').innerText()).toBe('Files');
     await page.locator('#files-artifacts .gallery-tile').first().waitFor();
     expect(await page.locator('#files-artifacts .gallery-tile').count()).toBe(5);
     // Across projects each tile names its project too.

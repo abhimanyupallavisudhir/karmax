@@ -160,6 +160,40 @@ it('clones, pulls and pushes an on-demand resource whole, part by part', async (
   expect(fs.existsSync(path.join(two, 'pages', '0.txt'))).toBe(false);
 });
 
+// A project's top-level data (wiki features/project-files) is the workspace's
+// root, beside the checkouts and `.tavya`: a push never takes them, and a pull
+// (which makes the folder exactly the version) never removes them.
+it('pushes and pulls a project’s top-level data without taking or removing the checkouts beside it', async () => {
+  const f = await fixture();
+  const top = await f.store.createResourceAttachment({ organizationId: f.project.organizationId!, projectId: f.project.id, name: 'Files',
+    driver: 'volume@1', target: { kind: 'path', path: '.' }, access: 'write', isolation: 'fork', source: { topLevel: true },
+    credentialHandles: [], publish: 'review', onDemand: true });
+  await f.resources.importFiles(top.id, [{ path: 'notes.md', data: Buffer.from('notes') }, { path: 'plans/q1.md', data: Buffer.from('q1') }]);
+  expect((await f.tavya(f.laptop, ['clone', f.project.id, 'one'])).code).toBe(0);
+  expect((await f.tavya(f.laptop, ['clone', f.project.id, 'two'])).code).toBe(0);
+  const one = path.join(f.laptop, 'one'); const two = path.join(f.laptop, 'two');
+  expect(fs.readFileSync(path.join(one, 'notes.md'), 'utf8')).toBe('notes');
+  expect(fs.readFileSync(path.join(one, 'site', 'README.md'), 'utf8')).toBe('# site\n');
+
+  fs.writeFileSync(path.join(one, 'top.md'), 'top');
+  fs.writeFileSync(path.join(one, 'site', 'feature.txt'), 'in git');
+  fs.writeFileSync(path.join(one, 'site', 'data', 'mine.txt'), 'other data');
+  const pushed = await f.tavya(one, ['push', '--json']);
+  expect(pushed.code, pushed.stderr).toBe(0);
+  const revision = (await f.store.getResourceRevision((await f.store.getResourceAttachment(top.id))!.currentRevisionId!))!;
+  expect(Object.keys(JSON.parse(revision.sealedRef).parts).sort()).toEqual(['.', 'plans']);
+  const verified = await f.resources.verifyRevision(f.project.id, top.id, revision.id, 0, 1000);
+  expect(verified.files.map((file) => file.path).sort()).toEqual(['notes.md', 'plans/q1.md', 'top.md']);
+
+  fs.writeFileSync(path.join(two, 'stray.txt'), 'in no part');
+  const pulled = await f.tavya(two, ['pull', '--force', '--json']);
+  expect(pulled.code, pulled.stderr).toBe(0);
+  expect(fs.readFileSync(path.join(two, 'top.md'), 'utf8')).toBe('top');
+  expect(fs.existsSync(path.join(two, 'stray.txt'))).toBe(false);
+  for (const kept of ['site/README.md', 'site/.git', 'site-wiki/.git', '.tavya/workspace.json']) expect(fs.existsSync(path.join(two, kept)), kept).toBe(true);
+  for (const file of f.corpus) expect(fs.existsSync(path.join(two, 'site', 'data', file.path))).toBe(true);
+});
+
 // Size + mtime is the fast check (as rsync's and git's); --force is the content check (rsync --checksum).
 it('pull --force compares contents with the version and repairs an edit that kept size and mtime; plain pull trusts them', async () => {
   const f = await fixture();
