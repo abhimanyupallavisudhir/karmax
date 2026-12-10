@@ -12,7 +12,7 @@ and its score (`../first-cut/music.py`, timed to these cuts). 60 fps, 1920×1080
 | 1 | 0:04.6–0:11.6 | Only on tavya 1/5: "Any model. *They check each other.*" | the model picker (Claude Opus 5.5, Codex GPT-6.2-Sol, OpenCode Gemini 4 Neon / DeepSeek V4.1 / Kimi K2.5), then a task where Codex builds rate limiting and Claude reviews it, sends it back over a spoofable header, and confirms the fix |
 | 2 | 0:11.6–0:18.6 | 2/5: "Real logins. A card. *Its own inbox.*" | the vault's Blind use / Agent sees columns; "Use "flights/united" without seeing it?" → Allow for this task; booked on the card within budget, browsing through your own connection, the confirmation in the task's own mailbox |
 | 3 | 0:18.6–0:25.6 | 3/5: "Not just Git. *All your files.*" | a project's Files (a repository with two versioned data mounts), its .env's secrets in place, then a task's Review gallery of what `generate` made (cover, narration, clip) |
-| 4 | 0:25.6–0:32.6 | 4/5: "Agents that *run the company.*" | an agent finds the task that built the limiter and asks its agent (`message_agent`), creates a follow-up that starts after it, a request "Approved by the authorized agent", the project wiki |
+| 4 | 0:25.6–0:32.6 | 4/5: "Agents that *run the company.*" | an agent finds the task that built the limiter and asks its agent (`message_agent`), creates a follow-up that starts after it, a request "Approved by the Authorizer", the project wiki |
 | 5 | 0:32.6–0:39.2 | 5/5: "Your team. Your cloud. *Open source.*" | People & authorization (members, invitations, a team), Connect a computer (E2B, Daytona, Fly.io, Hetzner, AWS, Google Cloud, Agent37), AGPL-3.0 |
 | 6 | 0:39.2–0:44.2 | Built with *tavya.* — "This entire platform" | tavya's own task list (production titles), the desktop app |
 | 7 | 0:44.2–0:49.0 | — Pramāṇa | indike.org/pramana: home and timeline (the public site only) |
@@ -57,7 +57,7 @@ Staged, and why:
   the task. Every agent in a take is the mock.
 - **The model picker** is curated to five rows (the full list scrolls), and OpenCode's
   OpenRouter models are added to its catalogue as a person with an OpenRouter key sees them.
-- **The authorized agent's decision** is a request record served to the console (the shape
+- **The Authorizer's decision** is a request record served to the console (the shape
   `src/platform/avatar-decisions.ts` gives it), not a decide task that ran.
 - **Durations** ("Worked 6 min") replace the mock's seconds.
 - **The generated media** are real (`assets/`: the cover by Gemini 3.1 Flash Image and the

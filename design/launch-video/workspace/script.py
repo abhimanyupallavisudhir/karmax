@@ -115,7 +115,7 @@ entry(r'^Customers say the API rejects their whole office', [
     '@tool save_skill {"name": "api/rate-limits", "content": "---\\nname: API rate limits\\ndescription: Read before changing rate limiting.\\nlabels: [api]\\n---\\n\\n- 100 requests a minute per API key (#__RL__).\\n- Keyless calls: by socket address; /v1/public gets its own quota."}',
     '@say ' + esc('''Asked the agent that built the limiter (**#__RL__**): keys get their own buckets since its review, but **keyless calls to `/v1/public` still share one**, and that is what the dashboard sends.
 
-- Raised the edge limit for `/v1/public` at Cloudflare for now (your authorized agent approved the key).
+- Raised the edge limit for `/v1/public` at Cloudflare for now (your Authorizer approved the key).
 - Created **"Give keyless /v1/public calls their own quota"**; it starts as soon as this task lands.
 - Wrote what I learned to the wiki (`api/rate-limits`) for the next agent.'''),
 ], pace=800)

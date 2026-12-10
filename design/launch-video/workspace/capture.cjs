@@ -53,7 +53,7 @@ async function shot(name, marks = {}) {
 async function realisticDurations(durations) {
   await page.evaluate((durations) => {
     const fix = () => {
-      const labels = [...document.querySelectorAll('.fold-label')].filter((l) => /^Worked /.test(l.textContent));
+      const labels = [...document.querySelectorAll('.fold-label')].filter((l) => l.textContent.startsWith('Worked '));
       labels.forEach((l, i) => { const want = `Worked ${durations[i % durations.length]}`; if (l.textContent !== want) l.textContent = want; });
     };
     fix(); new MutationObserver(fix).observe(document.body, { subtree: true, childList: true, characterData: true });
@@ -72,7 +72,6 @@ const openSteps = (re) => page.evaluate((src) => {
   const re = new RegExp(src);
   for (const d of document.querySelectorAll('#tp-body details')) if (!d.querySelector('summary.fold-head') && re.test(d.parentElement?.textContent || '')) d.open = true;
 }, re);
-const unfold = (selector = '#tp-body') => page.evaluate((s) => { for (const d of document.querySelectorAll(`${s} details`)) d.open = true; }, selector);
 
 // The OpenCode models a person with an OpenRouter key picks from, beside Claude's and Codex's.
 const OPENCODE = [
@@ -213,8 +212,8 @@ const task = (project, prompt, params = {}) => api('POST', `/api/projects/${proj
     await openSteps('search_tasks|message_agent|create_task|fill_credential'); await sleep(800);
     await page.getByText('search_tasks').last().scrollIntoViewIfNeeded(); await sleep(500);
     await shot('auto', { ask: page.getByText('message_agent').last(), created: page.getByText('create_task').last(), msg: page.locator('#tp-body .msg.agent').last() });
-    // The key it used at Cloudflare, approved by the organization's authorized agent (src/platform/avatar-decisions.ts):
-    // the request as the console reads it, decided the way an authorized agent decides one.
+    // The key it used at Cloudflare, approved by the organization's Authorizer (src/platform/avatar-decisions.ts):
+    // the request as the console reads it, decided the way an Authorizer decides one.
     const items = await api('GET', '/api/vault/items');
     const cf = (items.items || items).find((i) => i.label === 'cloudflare.com');
     await context.route((u) => u.pathname === '/api/vault/requests' && u.searchParams.get('taskId') === auto.id, (route) => route.fulfill({ json: [{
@@ -226,7 +225,7 @@ const task = (project, prompt, params = {}) => api('POST', `/api/projects/${proj
     await realisticDurations(['5 min']);
     await hideNoChanges();
     await page.locator('#approval-history-open').click(); await sleep(1500);
-    await shot('auto-decision', { row: page.getByText('Approved by the authorized agent').first(), dialog: page.locator('dialog[open], [role="dialog"]').filter({ visible: true }).first() });
+    await shot('auto-decision', { row: page.getByText('Approved by the Authorizer').first(), dialog: page.locator('dialog[open], [role="dialog"]').filter({ visible: true }).first() });
     await page.keyboard.press('Escape'); await sleep(400);
     // The created task, waiting on this one.
     const made = ((await api('GET', `/api/projects/${projects['acme-app']}/search?q=${encodeURIComponent('sort:created-desc')}`)).tasks || []).find((t) => t.title.startsWith('Give keyless'));

@@ -69,7 +69,7 @@ import json, os, re, subprocess
 projects = json.load(open('$D/projects.json'))
 W = f"$D/home/content/wiki/project/{projects['tavya']}"
 subprocess.run(f"git -C $WIKI archive HEAD | tar -x -C {W} && rm -rf {W}/ops/launch-video", shell=True, check=True)
-private = [(rf'{t}[-a-z]*', 'acme') for t in json.load(open('$D/prod/private-terms.json'))] + [(r'Avat[aā]rs?', 'authorized agent'), (r'Pallavi Sudhir|Sudhir', '')]
+private = [(rf'{t}[-a-z]*', 'acme') for t in json.load(open('$D/prod/private-terms.json'))] + [(r'Avat[aā]rs?', 'Authorizer'), (r'Pallavi Sudhir|Sudhir', '')]
 for root, _, files in os.walk(W):
     if '/.git' in root: continue
     for f in files:

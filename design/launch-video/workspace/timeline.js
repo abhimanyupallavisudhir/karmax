@@ -138,16 +138,7 @@ function pointerAt(w, lt, keys, clicks = [], visible = 1) {
 const getJSON = (u) => { try { const x = new XMLHttpRequest(); x.open('GET', u, false); x.send(); return JSON.parse(x.responseText); } catch { return {}; } };
 const SHOTS = getJSON(A + 'shots.json');
 const bx = (shot, key) => SHOTS[shot]?.boxes?.[key] ?? null;
-/** Camera [z, fx, fy] aimed at a box: its centre, or for a big box its top-left part. */
-const at = (shot, key, z, dx = 0, dy = 0) => {
-  const b = bx(shot, key);
-  if (!b) return [z, 720, 450];
-  return [z, b.x + Math.min(b.w / 2, 0.42 * WIN.vw / z) + dx, b.y + Math.min(b.h / 2, 0.36 * WIN.vh / z) + dy];
-};
-/** at(), but in portrait never so close that the box is wider than the viewport (a prompt's lines stay whole). */
-const fit = (shot, key, z, dx, dy) => { const b = bx(shot, key); return at(shot, key, PORTRAIT && b ? Math.min(z, (WIN.vw - 24) / b.w) : z, dx, dy); };
 const mid = (shot, key, fallback = [720, 450]) => { const b = bx(shot, key); return b ? [b.x + b.w / 2, b.y + b.h / 2] : fallback; };
-const seqFrames = (name) => SHOTS[name]?.frames ?? 1;
 
 // ── scenes ──────────────────────────────────────────────────────────────────
 const scenes = [];
@@ -179,20 +170,6 @@ const showAt = (w, lt, list, x = 0.22) => {
 
 
 // ── this cut's parts ───────────────────────────────────────────────────────────
-/** Pills under a headline, each popping in at its own moment ([text, at]), with a brief glow. */
-function pills(parent, items, top = 128) {
-  const row = el('div', 'pills', parent.band ?? parent); row.style.top = `${top}px`;
-  const nodes = items.map(([text]) => el('span', 'pill', row, text));
-  return (lt) => nodes.forEach((n, i) => {
-    const t0 = items[i][1];
-    const q = ramp(lt, t0, t0 + 0.45, ease.outQuint);
-    n.style.opacity = q;
-    n.style.transform = `translateY(${(1 - q) * 18}px) scale(${0.86 + 0.14 * q})`;
-    n.style.filter = `blur(${(1 - q) * 6}px)`;
-    const glow = Math.max(0, 1 - Math.abs(lt - t0 - 0.35) / 0.45);
-    n.style.boxShadow = `0 0 ${28 * glow}px rgba(240,191,85,${0.45 * glow}), inset 0 0 0 1px rgba(240,191,85,${0.25 + 0.5 * glow})`;
-  });
-}
 /** A prominent line under the headline that swaps: variants [{at, text}], words arriving one by one. */
 function lead(parent, variants, top = 126) {
   const box = el('div', 'lead', parent.band ?? parent); box.style.top = `${top}px`;
@@ -276,7 +253,7 @@ const msgBox = (shot, i) => (bx(shot, 'msgs') || [])[i] || null;
 const msgLabel = (shot, i) => { const b = msgBox(shot, i); return b ? [b.x + 150, b.y + 14] : [520, 200]; };
 
 // 0 · The hook: what every agent workspace does, and where it stops.
-scene(...next(4.6), (L, dur) => {
+scene(...next(4.6), (L) => {
   L.id = 'hook';
   const line = lead(L, [{ at: 0.0, text: 'Cloud agents write code, open PRs, run on schedules.' }], PORTRAIT ? 0 : 390);
   const big = el('div', 'big hook-big', L.band ?? L);
@@ -386,7 +363,7 @@ scene(...next(7.0), (L, dur) => {
   const k = kicker(L, 'Only on tavya · 4 / 5');
   const h = headline(L, 'Agents that *run the company.*', 'They find each other’s tasks and ask the agent that did the work.');
   const s = subs(L.querySelector('.headline'), [{ at: 0, text: 'They find each other’s tasks and ask the agent that did the work.' },
-    { at: 2.4, text: 'They create tasks that start on events, schedules or other tasks.' }, { at: 4.0, text: 'An authorized agent approves requests within its budget.' },
+    { at: 2.4, text: 'They create tasks that start on events, schedules or other tasks.' }, { at: 4.0, text: 'An Authorizer approves requests within its budget.' },
     { at: 5.5, text: 'And they keep a shared wiki, in Git.' }]);
   const w = browserWindow(L, { screens: ['auto', 'auto-created', 'auto-decision', 'wiki'] });
   const dec = bx('auto-decision', 'row') || { x: 700, y: 330, w: 220, h: 18 };
