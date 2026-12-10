@@ -414,6 +414,8 @@ export class MetricsLedger {
       // `<turn>:attempt:<n>` (src/domain/turn-admission.ts): the activity ran again after its turn had started.
       const attempt = Number(/:attempt:(\d+)$/.exec(row.id)?.[1] ?? 1);
       if (attempt > 1) facts.push({ ...base, id: factId('restart', row.id), metric: 'turn.restarted' });
+      // A release of tavya restarted it: counted with the rest, but no sign of a regression (wiki features/metrics § Restarts).
+      if (attempt > 1 && row.restartCause === 'deploy') facts.push({ ...base, id: factId('restart-deploy', row.id), metric: 'turn.restarted-by-deploy' });
     }
     if (!facts.length) return 0;
     let written = 0;
@@ -582,10 +584,20 @@ export async function evaluateThresholds(store: Store, organizationId: string, t
   // A deploy at least 6 hours ago, within the week: its window is compared with the week before it.
   const deploy = (await readFacts(store.db, '*', ['deploy'], now - week, now - 6 * HOUR_MS)).at(-1)?.at;
   const facts = await readFacts(store.db, organizationId,
-    ['turn.attempt', 'turn.restarted', 'task.started', 'setup.failed'], Math.min(from, (deploy ?? now) - week), now + 1);
+    ['turn.attempt', 'turn.restarted', 'turn.restarted-by-deploy', 'task.started', 'setup.failed'], Math.min(from, (deploy ?? now) - week), now + 1);
   const of = (metric: MetricName) => facts.filter((fact) => fact.metric === metric);
-  const windows = (count: MetricName, base: MetricName): RateWindows => {
-    const c = of(count), b = of(base);
+  // The restarts a deploy caused say how many turns were running when it happened, not whether it broke anything:
+  // without them, a window since one deploy no longer holds the next one's restarts as a regression of its own.
+  // Both facts of a deploy's restart come from its one admission: same task, same time.
+  const byDeploy = new Map<string, number>();
+  for (const fact of of('turn.restarted-by-deploy')) byDeploy.set(`${fact.taskId}\u0000${fact.at}`, (byDeploy.get(`${fact.taskId}\u0000${fact.at}`) ?? 0) + 1);
+  const restarts = of('turn.restarted').filter((fact) => {
+    const key = `${fact.taskId}\u0000${fact.at}`, left = byDeploy.get(key) ?? 0;
+    if (left) byDeploy.set(key, left - 1);
+    return !left;
+  });
+  const windows = (count: MetricName | ReadonlyArray<{ at: number }>, base: MetricName): RateWindows => {
+    const c = typeof count === 'string' ? of(count) : count, b = of(base);
     return {
       now: { count: countIn(c, period.from, end), base: countIn(b, period.from, end) },
       previous: { count: countIn(c, from, period.from), base: countIn(b, from, period.from) },
@@ -598,8 +610,8 @@ export async function evaluateThresholds(store: Store, organizationId: string, t
   const rules = thresholds;
 
   if (rules.restarts.enabled) {
-    const result = rateRose(windows('turn.restarted', 'turn.attempt'), rules.restarts, { count: 'restarted', base: 'turn attempts' });
-    findings.push({ rule: 'restarts', scope: '', ...result, examples: examplesOf(of('turn.restarted').filter((f) => f.at >= period.from)) });
+    const result = rateRose(windows(restarts, 'turn.attempt'), rules.restarts, { count: 'restarted', base: 'turn attempts' });
+    findings.push({ rule: 'restarts', scope: '', ...result, examples: examplesOf(restarts.filter((f) => f.at >= period.from)) });
   }
   if (rules.setupFailures.enabled) {
     const result = rateRose(windows('setup.failed', 'task.started'), rules.setupFailures, { count: 'setup failures', base: 'tasks started' });
@@ -808,7 +820,9 @@ export interface MetricsReport {
     open: Compared; stuck: number; landedShare: Compared; hoursToLand: { median: Compared; p90: Compared };
     /** The tasks that failed in the period, newest first, with how each ended. */
     failures: Array<{ task: string; outcome: string }> };
-  reliability: { turnAttempts: Compared; restarts: Compared; restartRate: Compared; setupFailures: Compared;
+  reliability: { turnAttempts: Compared; restarts: Compared; restartRate: Compared;
+    /** Of the restarts, those a release of tavya caused: how many turns were running at each deploy. */
+    deployRestarts: Compared; setupFailures: Compared;
     setupByCause: Array<{ cause: string; label: string; now: number; prev: number }>; resized: Record<string, number>;
     /** Each time a task stopped on an error for someone to fix, whatever came of it; by the stage it stopped in. */
     stops: Compared; stopsByStage: Record<string, number> };
@@ -965,6 +979,7 @@ export async function metricsReport(store: Store, organizationId: string, option
     reliability: {
       turnAttempts: compared(attempts, attemptsPrev), restarts: compared(restarts, restartsPrev),
       restartRate: compared(ratio(restarts, attempts), ratio(restartsPrev, attemptsPrev), 3),
+      deployRestarts: cmp('turn.restarted-by-deploy'),
       setupFailures: cmp('setup.failed'),
       setupByCause: [...new Set([...Object.keys(setupNow), ...Object.keys(setupPrev)])]
         .map((cause) => ({ cause, label: SETUP_CAUSES[cause as keyof typeof SETUP_CAUSES] ?? cause, now: setupNow[cause] ?? 0, prev: setupPrev[cause] ?? 0 }))

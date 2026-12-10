@@ -194,6 +194,8 @@ export const setAccountAvailabilityUpdate = defineUpdate<void, [{ accountId: str
 export const accountsQuery = defineQuery<AccountsView>(QRY_ACCOUNTS);
 export interface AccountLeaseAnswer {
   waiting: boolean; earliestResetAt?: number; detail?: string; continuingAsNew?: true; heldUntil?: number; planning?: true;
+  /** Held, and `heldUntil` is when a login out of quota now resets: the turn can start there then. */
+  untilReset?: true;
   reason?: AccountWaitReason;
   /** `login`: whose account the turn lacks (the harness, or an OpenCode
    * model's vendor), and whether one is only switched off — by the
@@ -545,7 +547,11 @@ export async function accountCoordinator(input: { state?: AccountCoordinatorStat
     // A credential has room: the scheduler is about to decide, or the loop to
     // serve it in arrival order. The answer is a moment away.
     if (!hold && serveable(req)) return { waiting: true, planning: true as const, reason: 'planning' };
-    if (hold?.status === 'held') return { waiting: true, reason: 'held', detail: 'Held for higher-priority work', ...(hold.until ? { heldUntil: hold.until } : {}) };
+    // Held where a login has quota; if a login out of quota resets before that
+    // quota is released, it waits for that login (#1378).
+    if (hold?.status === 'held') return { waiting: true, reason: 'held',
+      detail: hold.untilReset ? 'Held until a login resets' : 'Held for higher-priority work',
+      ...(hold.until ? { heldUntil: hold.until } : {}), ...(hold.untilReset ? { untilReset: true as const } : {}) };
     // The scheduler reads every allowed login's windows as used up (its readings
     // and what was spent since), although none has been refused yet: that is a
     // wait for quota, not for a credential.
@@ -635,7 +641,16 @@ export async function accountCoordinator(input: { state?: AccountCoordinatorStat
       refreshDue();
       // The quota scheduler decides which turns a credential with room goes to,
       // and keeps quota back for higher-priority work. A passthrough (no login to
-      // spend) needs no decision; a failed plan falls back to arrival order.
+      // spend) needs no decision: it is granted on its own, and the others are
+      // still planned. Before, one queued passthrough sent the whole queue down
+      // the arrival-order path, which gave every held turn the first login in its
+      // list whatever its quota (#1378: 275 held turns in a week, ten at once onto
+      // a login out of its 5-hour window). A failed plan falls back to arrival order.
+      const passthrough = scheduling ? queue.findIndex((q) => serveable(q) && !pickFor(q)) : -1;
+      if (passthrough >= 0 && patched('account-coordinator-passthrough-apart-v1')) {
+        await grant_(queue.splice(passthrough, 1)[0]!, undefined);
+        continue;
+      }
       if (scheduling && !queue.some((q) => serveable(q) && !pickFor(q)) && queue.some((q) => serveable(q))) {
         const plan = await planGrants();
         if (plan) {

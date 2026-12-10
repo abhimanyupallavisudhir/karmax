@@ -19,18 +19,18 @@ import { removeJudge } from '../src/platform/judge.js';
 import type { Project } from '../src/domain/types.js';
 
 /**
- * The project's authorized agent in the Task store (wiki features/avatars § The judge):
+ * The project's Authorizer in the Task store (wiki features/avatars § The judge):
  * titled for what it does, with where it decides under it; on the
  * organization home Install asks "Whole organization or a specific project?"
  * first, and its form does too (the project picker only for a project); one
- * click installs it after the authorized agent notice (the risk warning and Install,
+ * click installs it after the Authorizer notice (the risk warning and Install,
  * nothing else), its row then opens it, and its form says what it can do,
  * switches whether it approves requests — all it does — and installs on
  * ⌘/Ctrl+Enter. It never touches the Responder or Review route: Task defaults
- * offer people and agents there, never the authorized agent.
+ * offer people and agents there, never the Authorizer.
  * `SHOTS=<dir>` writes the store row, the notice, the form and Task defaults.
  */
-describe('the authorized agent in the Task store', () => {
+describe('the Authorizer in the Task store', () => {
   let dir: string, store: Store, factory: Project, plant: Project, browser: Browser, base: string, close: () => Promise<void>;
   const shots = process.env.SHOTS;
 
@@ -73,7 +73,7 @@ describe('the authorized agent in the Task store', () => {
   const TITLE = 'Approve agent requests on your behalf (risky)';
   const segment = (page: Page, scope: string) => page.locator(`.tf-where-scope [data-scope="${scope}"]`);
 
-  it('is titled for what it does, says where under it, and installs in one click after the authorized agent notice', async () => {
+  it('is titled for what it does, says where under it, and installs in one click after the Authorizer notice', async () => {
     const { page, errors } = await open('/personal/factory?q=is%3Astore');
     const row = page.locator('.store-row[data-store-task="avatar"]');
     await row.waitFor();
@@ -89,7 +89,7 @@ describe('the authorized agent in the Task store', () => {
     await row.locator('[data-store-run]').click();
     const notice = page.locator('.avatar-notice');
     await notice.waitFor();
-    expect(await notice.textContent()).toMatch(/At your own risk|Authorized agents automatically grant/);
+    expect(await notice.textContent()).toMatch(/At your own risk|Authorizers automatically grant/);
     // Just the risk warning and Install: no Responder or Reviewer choices, no way to Task defaults.
     expect(await notice.locator('.avatar-notice-ok').textContent()).toBe('Install');
     expect(await notice.locator('input[type="checkbox"]').count()).toBe(1); // Don't show this again
@@ -107,7 +107,7 @@ describe('the authorized agent in the Task store', () => {
     expect(avatar.params).toMatchObject({ draft: true, judge: { approves: true }, avatar: { callableBy: ['@project'], roles: ['confirm'] } });
     expect(await store.getSettings(factory.id, '__common__')).toBeUndefined();
     if (shots) { await page.waitForTimeout(500); await row.screenshot({ path: path.join(shots, 'store-row-installed.png') }); }
-    // Never recommended: an authorized agent is at your own risk.
+    // Never recommended: an Authorizer is at your own risk.
     await page.goto(`${base}/personal/plant`);
     await page.locator('.store-recs').waitFor();
     expect(await page.locator('.store-recs [data-store-task="avatar"]').count()).toBe(0);
@@ -220,7 +220,7 @@ describe('the authorized agent in the Task store', () => {
     // Its one duty: no Answers questions or Reviews work.
     expect(await form.locator('.tf-judge-duties label').allTextContents()).toEqual([expect.stringMatching(/^ ?Approves requests/)]);
     expect(await form.locator('.tf-judge-duties .info-dot').count()).toBe(1);
-    // It is forked only to decide requests, so no "Forked as" and no authorized agent forks;
+    // It is forked only to decide requests, so no "Forked as" and no Authorizer forks;
     // who may call it stays (who can get its approvals).
     expect(await form.locator('.tf-avatar-roles').count()).toBe(0);
     expect(await form.locator('#tf-avatar-forks').count()).toBe(0);
@@ -278,15 +278,15 @@ describe('the authorized agent in the Task store', () => {
     expect(errors).toEqual([]);
   });
 
-  it('Task defaults offer people or agents for the Responder and the Review route — never the authorized agent, installed or not', async () => {
+  it('Task defaults offer people or agents for the Responder and the Review route — never the Authorizer, installed or not', async () => {
     expect(await judgeOf(plant.id)).toBeTruthy();
     const { page, errors } = await open('/personal/plant/settings#project-defaults');
     const responder = page.locator('#task-defaults-project .responder-field').first();
     await responder.waitFor();
     const review = page.locator('#task-defaults-project .confirmer-field').first();
     await review.waitFor();
-    for (const field of [responder, review]) expect(await field.textContent()).not.toMatch(/authorized agent/);
-    expect(await page.locator('#task-defaults-project').textContent()).not.toMatch(/Install authorized agent|✦ Authorized agent|Approver/);
+    for (const field of [responder, review]) expect(await field.textContent()).not.toMatch(/Authorizer/);
+    expect(await page.locator('#task-defaults-project').textContent()).not.toMatch(/Install Authorizer|✦ Authorizer|Approver/);
     expect(await page.locator('#task-defaults-project .route-avatar').count()).toBe(0);
     if (shots) {
       await responder.scrollIntoViewIfNeeded();

@@ -233,8 +233,11 @@ export class MockAdapter implements AgentAdapter {
       for (;;) {
         const news = await ctx.pullFollowUps(deliveredIndex);
         if (!news.length) break;
+        // A message for another agent reaches this one as context only
+        // (concurrent agents): it reads it, it does not act on it.
+        const me = input.agent?.slice(input.agent.lastIndexOf(':') + 1);
         for (const m of news) {
-          if (m.role !== 'system' && m.role !== 'agent') {
+          if (m.role !== 'system' && m.role !== 'agent' && !(me && m.to?.length && !m.to.includes(`agent:${me}`))) {
             await processText(scriptedDirectives(m.text, input.role, input.systemPrompt) + m.text);
             injected++;
           }

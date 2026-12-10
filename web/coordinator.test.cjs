@@ -1,5 +1,5 @@
 // A permanent co-ordinator (wiki features/coordinator): the task form's last
-// row, after authorized agent — a checkbox and its check-in interval in hours.
+// row, after Authorizer — a checkbox and its check-in interval in hours.
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -27,10 +27,10 @@ function context() {
   return ctx;
 }
 
-test('the row sits at the very bottom of the form, right after authorized agent', () => {
+test('the row sits at the very bottom of the form, right after Authorizer', () => {
   const avatar = app.indexOf('<section class="tf-section tf-avatar">');
   const coordinator = app.indexOf('<section class="tf-section tf-coordinator">');
-  assert.ok(avatar > 0 && coordinator > avatar, 'after the authorized agent row');
+  assert.ok(avatar > 0 && coordinator > avatar, 'after the Authorizer row');
   assert.match(app.slice(avatar, coordinator + 200), /tf-avatar[\s\S]*?\n\s*\$\{coordinatorSelectable\(fields\)[^\n]*\n\s*<\/div>\n\s*<aside class="tf-side">/,
     'nothing follows it in the main column');
 });

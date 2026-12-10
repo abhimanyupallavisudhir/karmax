@@ -283,7 +283,7 @@ const taskCan = (s: Services, principal: Parameters<AuthorizationEngine['authori
 
 /**
  * The token a task's Do turn is minted, as `turnAuthority` (src/activities/core.ts) mints it for a task acting
- * for a person (no authorized agent): its grant bounded by its person now, a sub-task's by its parent's authority now,
+ * for a person (no Authorizer): its grant bounded by its person now, a sub-task's by its parent's authority now,
  * what was approved for it since, and — `beyondPerson` — what of it the person did not give, so every later
  * check bounds the rest by them, live.
  */
@@ -360,29 +360,29 @@ async function assertWithinPerson(s: Services, world: World, label: string): Pro
   return checked;
 }
 
-// ── authorized agents, agents and the tasks they decide for ───────────────────────────────
+// ── Authorizers, agents and the tasks they decide for ───────────────────────────────
 
-/** An authorized agent a person saves (a draft task marked authorized agent), at the level they may grant: `level`, else Viewer. */
+/** An Authorizer a person saves (a draft task marked Authorizer), at the level they may grant: `level`, else Viewer. */
 async function makeAvatar(s: Services, world: World, by: string, projectId: string, setting: Record<string, unknown>, level: Level = 'developer') {
   for (const candidate of [level, 'viewer'] as Level[]) {
     const selection: AuthorizationSelection = ORG_LEVELS.includes(candidate as never) ? { level: candidate, scope: 'organization' }
       : { level: candidate, scope: 'projects', projectIds: [projectId] };
     try {
       return await s.api.createTask(await world.session(by, projectId), { projectId, workflow: 'just-do', draft: true, title: unique('Avatar'),
-        prompt: 'You are an authorized agent.', authorization: selection, params: { avatar: setting } });
+        prompt: 'You are an Authorizer.', authorization: selection, params: { avatar: setting } });
     } catch { /* they cannot grant that level here */ }
   }
   return undefined;
 }
 
-/** A fork of an authorized agent as tavya starts one (`callAvatar`): it resumes the authorized agent, acts with its authority, called for a person and a role. */
+/** A fork of an Authorizer as tavya starts one (`callAvatar`): it resumes the Authorizer, acts with its authority, called for a person and a role. */
 async function avatarFork(s: Services, avatarId: string, projectId: string, calledFor: string | undefined, role: string) {
   return s.store.createTask({ projectId, title: 'Fork', workflow: 'just-do', workflowVersion: '1', params: { prompt: 'decide',
     'agent:do': { resumeFrom: { taskId: avatarId, role: 'do' } }, _avatarRole: role,
     _authorization: { principal: `avatar:${avatarId}`, ...(calledFor ? { calledFor } : {}) } } });
 }
 
-/** The token an authorized agent fork's turn works with: the authorized agent's principal, its authority now. */
+/** The token an Authorizer fork's turn works with: the Authorizer's principal, its authority now. */
 async function forkToken(s: Services, world: World, avatarId: string, forkId: string) {
   const authority = await taskAuthorityNow(s.store, s.authorization, (await s.store.getTask(forkId))!);
   return (await s.tokens.mint({ taskId: forkId, profileId: 'do', role: 'do', principal: `avatar:${avatarId}`,
@@ -398,7 +398,7 @@ async function noPersonTask(s: Services, world: World, projectId: string) {
   return { task, token };
 }
 
-/** Who may call an authorized agent, worked out from the store alone (not the rule): Callable by, read live. */
+/** Who may call an Authorizer, worked out from the store alone (not the rule): Callable by, read live. */
 async function callableOracle(s: Services, world: World, avatar: { id: string; projectId: string; ownerUserId?: string; callableBy: string[] },
   person: string | undefined): Promise<boolean> {
   if (avatar.callableBy.includes('@everyone')) return true;
@@ -548,7 +548,7 @@ describe.each(storeBackends)('permission engine properties ($name)', ({ name, op
     }), options(name, 10));
   }, 180_000);
 
-  it('3. owner-only items are decided only by their owner, or their chosen authorized agent\'s decision fork', async () => {
+  it('3. owner-only items are decided only by their owner, or their chosen Authorizer\'s decision fork', async () => {
     const s = await services(open);
     let judged = 0;
     await fc.assert(fc.asyncProperty(worldSpec, fc.nat(4), fc.boolean(), fc.subarray(DECIDERS, { minLength: 1 }),
@@ -558,10 +558,10 @@ describe.each(storeBackends)('permission engine properties ($name)', ({ name, op
         const owner = world.people[ownerIndex % world.people.length]!;
         const projectId = world.projects[0]!;
         const others = world.people.filter((person) => person !== owner);
-        // Their personal authorized agent (a Reviewer may decide), chosen for their items in this organization — or not.
+        // Their personal Authorizer (a Reviewer may decide), chosen for their items in this organization — or not.
         const personal = await makeAvatar(s, world, owner, projectId, { callableBy: [`user:${owner}`], roles: ['confirm', 'do'] }, 'viewer');
         if (personal && chooses) await s.store.kvSet(personalAvatarKey(owner, world.organizationId), personal.id);
-        // Another authorized agent (the organization's or a project's, an admin's): it never decides for a person's items.
+        // Another Authorizer (the organization's or a project's, an admin's): it never decides for a person's items.
         const another = others.length ? await makeAvatar(s, world, world.owner === owner ? others[0]! : world.owner, projectId,
           { callableBy: ['@everyone'] }, 'maintainer') : undefined;
         const ownersTask = world.tasks.find((task) => task.person === owner && !task.parentId);
@@ -608,7 +608,7 @@ describe.each(storeBackends)('permission engine properties ($name)', ({ name, op
     process.stderr.write(`[authz properties ${name}] 3: ${judged} owner-only decisions\n`);
   }, 180_000);
 
-  it('4. a task for nobody calls an authorized agent only when Everyone may; its own person always may; Callable by is live', async () => {
+  it('4. a task for nobody calls an Authorizer only when Everyone may; its own person always may; Callable by is live', async () => {
     const s = await services(open);
     let judged = 0;
     await fc.assert(fc.asyncProperty(worldSpec, fc.array(callerSpec, { minLength: 1, maxLength: 2 }), fc.array(mutation, { maxLength: 2 }),
@@ -647,7 +647,7 @@ describe.each(storeBackends)('permission engine properties ($name)', ({ name, op
         await check('as made');
         for (const change of changes) { const what = await mutate(s, world, change); if (what) await check(`after ${what}`); }
       }), options(name, 50));
-    process.stderr.write(`[authz properties ${name}] 4: ${judged} authorized agent calls\n`);
+    process.stderr.write(`[authz properties ${name}] 4: ${judged} Authorizer calls\n`);
   }, 180_000);
 
   /** A credential request one of a world's tasks asks (of the organization's item, the project's own, or none yet),
@@ -830,7 +830,7 @@ describe.each(storeBackends)('permission engine properties ($name)', ({ name, op
     process.stderr.write(`[authz properties ${name}] 8: ${judged} sub-tasks\n`);
   }, 180_000);
 
-  it.skipIf(postgres)('9. an authorized agent\'s fork never exceeds the authorized agent, nor the authorized agent\'s backing person now', async () => {
+  it.skipIf(postgres)('9. an Authorizer\'s fork never exceeds the Authorizer, nor the Authorizer\'s backing person now', async () => {
     const s = await services(open);
     let judged = 0;
     await fc.assert(fc.asyncProperty(worldSpec, callerSpec, fc.constantFrom(...LEVELS), fc.array(mutation, { maxLength: 2 }),
@@ -855,8 +855,8 @@ describe.each(storeBackends)('permission engine properties ($name)', ({ name, op
           for (const forkId of forks) {
             const now = await taskAuthorityNow(s.store, s.authorization, (await s.store.getTask(forkId))!);
             for (const capability of now.capabilities) {
-              expect(allows(avatarNow, capability), `${label}: fork holds ${capability} beyond its authorized agent`).toBe(true);
-              expect(allows(backerNow, capability), `${label}: fork holds ${capability} beyond ${backer}, who backs the authorized agent`).toBe(true);
+              expect(allows(avatarNow, capability), `${label}: fork holds ${capability} beyond its Authorizer`).toBe(true);
+              expect(allows(backerNow, capability), `${label}: fork holds ${capability} beyond ${backer}, who backs the Authorizer`).toBe(true);
             }
             judged++;
           }
@@ -867,7 +867,7 @@ describe.each(storeBackends)('permission engine properties ($name)', ({ name, op
     process.stderr.write(`[authz properties ${name}] 9: ${judged} forks\n`);
   }, 180_000);
 
-  it('10. only an authorized agent\'s forks share its budget pool, never a task it merely approved (#1189, generalized)', async () => {
+  it('10. only an Authorizer\'s forks share its budget pool, never a task it merely approved (#1189, generalized)', async () => {
     const s = await services(open);
     let judged = 0;
     const shape = fc.record({ principal: fc.constantFrom('avatar', 'other-avatar', 'person', 'none'), forks: fc.constantFrom('avatar', 'other-avatar', 'none'),
@@ -1122,7 +1122,7 @@ describe('the eight bugs of the week (fixed examples)', () => {
     expect((await f.engine.check(turn.token, 'project:read', { projectId: docs.id })).ok).toBe(true);
   });
 
-  it('#1177: an authorized agent call-in mints its own token, and Callable by Everyone covers tasks for nobody', async () => {
+  it('#1177: an Authorizer call-in mints its own token, and Callable by Everyone covers tasks for nobody', async () => {
     const f = await organization();
     const owner = await f.session('owner', f.site.id);
     const make = (callableBy: string[]) => f.api.createTask(owner, { projectId: f.site.id, workflow: 'just-do', draft: true, title: unique('Judge'),
@@ -1146,7 +1146,7 @@ describe('the eight bugs of the week (fixed examples)', () => {
     expect(fork?.params._authorization).toMatchObject({ principal: `avatar:${everyone.id}` });
   });
 
-  it('#1188: what the organization\'s authorized agent approves in another project of its organization holds there', async () => {
+  it('#1188: what the organization\'s Authorizer approves in another project of its organization holds there', async () => {
     const f = await organization();
     const { project: ceoProject } = await f.store.ensureOrganizationCoordinatorProject(f.org.id);
     await f.store.setProjectMembership(ceoProject.id, { kind: 'user', userId: 'owner' }, 'owner');
@@ -1168,7 +1168,7 @@ describe('the eight bugs of the week (fixed examples)', () => {
     expect((await taskCan(f, reader, approved.id, 'project:read')).allow).toBe(false);
   });
 
-  it('#1189: only an authorized agent\'s forks share its budget pool, not the tasks it approved', async () => {
+  it('#1189: only an Authorizer\'s forks share its budget pool, not the tasks it approved', async () => {
     const f = await organization();
     const make = (title: string, params: Record<string, unknown>, parentTaskId?: string) => f.store.createTask({ projectId: f.site.id, title,
       workflow: 'just-do', workflowVersion: '1', ...(parentTaskId ? { parentTaskId } : {}), params: { prompt: '', ...params } });

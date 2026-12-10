@@ -1087,6 +1087,10 @@ export function spawnRemoteAgentProcess(opts: {
   relay?: { script: string; socket: string };
   /** Shell run once the CLI is resolved (as "$bin"), before it is started. */
   prelude?: string;
+  /** Concurrent agents: `[agent-ns, spec]` (src/world/agent-namespace.ts). The
+   * launcher execs through it, so the agent keeps this pid in its own mount
+   * namespace; a helper that is gone (or fails) runs the agent as before. */
+  wrapper?: string[];
 }): RemoteSpawnedProcess {
   const executable = remoteAgentCommand(opts.provider, opts.command, opts.args);
   const home = opts.home ?? opts.env[opts.provider === 'codex' ? 'CODEX_HOME' : 'CLAUDE_CONFIG_DIR']!;
@@ -1185,6 +1189,11 @@ export function spawnRemoteAgentProcess(opts: {
     // PTY streams that coalesce partial output.
     trace('protocol-ready'),
     "printf '\\036KARMAX_AGENT_%s\\036\\n' READY",
+    ...(opts.wrapper?.length ? [
+      // A set-user-ID helper drops these from its environment: pass them on.
+      `set --; for v in ${SETUID_DROPPED_ENV.join(' ')}; do val=$(printenv "$v") && set -- "$@" "$v=$val"; done`,
+      `[ -u ${quote(opts.wrapper[0]!)} ] && [ -r ${quote(opts.wrapper[1] ?? '/')} ] && exec ${opts.wrapper.map(quote).join(' ')} -- env "$@" ${commandLine} 2>${quote(stderr)}`,
+    ] : []),
     `exec ${commandLine} 2>${quote(stderr)}`,
   ].join('; ');
   // Never type the launcher itself. Providers type the PTY command into an
@@ -1199,6 +1208,10 @@ export function spawnRemoteAgentProcess(opts: {
   return new RemoteSpawnedProcess(opts.world, `exec sh ${quote(launcher)}`, opts.cwd, opts.env, opts.signal,
     stderr, startupTrace, { path: relative, script: `rm -f -- "$0"; ${shell}\n` }, packageSpec);
 }
+
+/** Variables glibc removes from a set-user-ID program's environment. */
+const SETUID_DROPPED_ENV = ['TMPDIR', 'LD_LIBRARY_PATH', 'LD_PRELOAD', 'TZDIR', 'LOCPATH', 'NLSPATH', 'GCONV_PATH', 'HOSTALIASES',
+  'LOCALDOMAIN', 'RES_OPTIONS', 'RESOLV_HOST_CONF', 'MALLOC_ARENA_MAX', 'GLIBC_TUNABLES'];
 
 export class RemoteSpawnedProcess extends EventEmitter {
   readonly stdin: Writable;
@@ -1436,6 +1449,27 @@ function configFiles(root: string): Array<{ relative: string; content: Buffer }>
  * sandbox can be seeded with it (a login sandbox: src/agent/login-sandbox.ts). */
 export function hostHoldsSession(root: string, provider: Provider, session: string): boolean {
   try { return hostHistoryFiles(root, provider, session).length > 0; } catch { return false; }
+}
+
+/**
+ * Whether Claude Code can resume `session` on the login whose host home is
+ * `configHome`: the host holds its transcript (the turn's harness reads it, or
+ * a sandbox is seeded with it), or, in a cloud world, the sandbox's home for
+ * that login does (an attempt cut off before its history came back to the
+ * host). A sandbox that cannot be asked counts as holding it: the turn then
+ * resumes, or fails on the sandbox, as it would have.
+ */
+export async function claudeHomeHoldsSession(world: World, configHome: string, session: string): Promise<boolean> {
+  if (hostHoldsSession(configHome, 'claude', session)) return true;
+  if (!isRemoteAgentWorld(world)) return false;
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(session)) return true;
+  const projects = path.posix.join(world.handle.root, remoteAgentHomeRelative('claude', configHome), 'projects');
+  try {
+    const found = await world.exec('find', [projects, '-maxdepth', '2', '-name', `${session}.jsonl`, '-print', '-quit']);
+    // find: 0 searched, 1 the directory is not there (no session was ever made in it).
+    if (found.code !== 0 && found.code !== 1) return true;
+    return found.stdout.trim().length > 0;
+  } catch { return true; }
 }
 
 /**

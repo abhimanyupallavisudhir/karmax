@@ -32,7 +32,7 @@ const { fakeConsole, launch, reply } = require('../tests/helpers/fake-console.cj
     await command.waitFor();
     await page.waitForTimeout(1000);
     const update = () => sockets.at(-1).send(JSON.stringify({ type: 'view.updated', taskId: 't1', projectId: 'p', payload: { stage: 'do', status: 'waiting', waitingFor: 'human' } }));
-    const saves = () => log.filter((line) => line === 'PUT /api/settings/project/p/software-dev').length;
+    const saves = () => log.filter((line) => line === 'PATCH /api/settings/project/p/software-dev').length;
 
     // A refresh of the page's own meets the limit; more updates then read nothing.
     log = []; limitReads = true;

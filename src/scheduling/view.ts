@@ -23,6 +23,8 @@ export interface SchedulingQueueView {
   running: (SchedulingQueueTask & { turnId: string; accountId: string; since?: number; runNow?: boolean })[];
   /** Turns waiting, in the order they will get quota. */
   waiting: (SchedulingQueueTask & { turnId: string; status: Exclude<QueueStatus, 'admit'>; until?: number;
+    /** Held, and `until` is when a login out of quota now resets: it can start there then. */
+    untilReset?: true;
     /** Orders someone set for this task by dragging. */
     pins?: { above: string; below: string; by?: string }[];
     /** Someone said to run its task now: never held back for better work. */

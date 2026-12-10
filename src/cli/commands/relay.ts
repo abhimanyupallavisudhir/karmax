@@ -12,7 +12,7 @@ export const RELAY_HELP = `  relay                                  Route your a
         [--allow-lan <host[:port]>]…     … also reach this LAN host (refused otherwise, like every private address)
         [--max-connections N] [--max-mbps N] [--daily-gb N]   … limits (${DEFAULT_CAPS.maxConnections}, ${DEFAULT_CAPS.mbps} Mbit/s, ${DEFAULT_CAPS.dailyGb} GB a day)
   relay status | log                     Whether your relay is online, and which task reached which host
-  relay share [--visible org|private] [--own allow|ask] [--decides me|authorized-agent] [--unshare <user id>]
+  relay share [--visible org|private] [--own allow|ask] [--decides me|authorizer] [--unshare <user id>]
 `;
 
 /** `tavya relay …` (wiki features/browsing-relay). */
@@ -120,6 +120,6 @@ async function share(api: Api, out: Output, flags: Record<string, any>): Promise
   if (flags.unshare) { const people = { ...current.people }; delete people[String(flags.unshare)]; sharing.people = people; }
   if (!Object.keys(sharing).length) throw new CliError('say what to change: --visible, --own, --decides or --unshare', EXIT.usage);
   const view = await api.request<RelayView>('PATCH', '/api/user/relay', { sharing });
-  out.result(view.sharing, `Visible: ${view.sharing.visibility}; own tasks: ${view.sharing.ownTasks}; decides: ${view.sharing.decides === 'avatar' ? 'your authorized agent' : view.sharing.decides}`);
+  out.result(view.sharing, `Visible: ${view.sharing.visibility}; own tasks: ${view.sharing.ownTasks}; decides: ${view.sharing.decides === 'avatar' ? 'your Authorizer' : view.sharing.decides}`);
   return 0;
 }

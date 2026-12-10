@@ -583,7 +583,7 @@ export class CodexAdapter implements AgentAdapter {
     // Detached group is the fallback; the inherited custody marker crosses groups.
     const startupEnd = (await (await currentTiming())?.start('process.startup'));
     const child: any = remote
-      ? spawnRemoteAgentProcess({ world: runtimeWorld, provider: 'codex', agent: turnAgent(input, ctx), command: cmd, args: ['app-server', ...mcpFlags, ...gatewayFlags], cwd, env, signal: ctx.signal })
+      ? spawnRemoteAgentProcess({ world: runtimeWorld, provider: 'codex', agent: turnAgent(input, ctx), command: cmd, args: ['app-server', ...mcpFlags, ...gatewayFlags], cwd, env, signal: ctx.signal, ...(input.launchWrapper ? { wrapper: input.launchWrapper } : {}) })
       : spawn(cmd, ['app-server', ...mcpFlags, ...gatewayFlags], { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], detached: true });
     if (child.pid) registerAgent({ pid: child.pid, cmd: path.basename(cmd), provider: 'codex', taskId: input.world.handle.id, role: input.role, owner: process.pid, ...(custody ? { custodyId: custody.custodyId } : {}), startedAt: Date.now() });
     const client = new CodexAppServerClient(child.stdin!, child.stdout!);

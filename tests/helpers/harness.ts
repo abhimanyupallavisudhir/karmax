@@ -104,6 +104,8 @@ export async function bootHarness(
      * own levels (`ownAuthority`, the Ask box) and task grants resolve as in
      * production instead of from the caller's token alone. */
     apiAuthorization?: boolean;
+    /** Stand-ins for agent-checkout activities (concurrent agents' tests). */
+    agentCheckoutActivities?: import('../../src/activities/index.js').ActivityDeps['agentCheckoutActivities'];
   } = {},
 ): Promise<Harness> {
   const server = await startDevServer({ headless: true, logLevel: 'never' });

@@ -71,7 +71,7 @@ describe('platform MCP server (capability-checked tool calls)', () => {
     expect(catalog.sourceControl).toContain('GET|POST /api/projects/:projectId/repositories');
     expect(catalog.projects.some((route: string) => route.startsWith('GET|POST /api/projects/:projectId/secrets ('))).toBe(true);
     expect(catalog.projects).toContain('GET|POST|DELETE /api/projects/:projectId/services');
-    expect(catalog.projects).toContain('GET|PUT /api/projects/:projectId/environment');
+    expect(catalog.projects.some((route: string) => route.startsWith('GET|PUT|PATCH /api/projects/:projectId/environment ('))).toBe(true);
     const fork = tools.find((tool) => tool.name === 'fork_agent') as any;
     expect(fork.inputSchema.properties).toMatchObject({
       provider: { enum: expect.arrayContaining(['claude', 'codex', 'opencode']) },
@@ -321,7 +321,7 @@ describe('platform MCP server (capability-checked tool calls)', () => {
     expect(names).not.toContain('read_world_file');
   });
 
-  it('lets an authorized agent connect and disconnect a provider without reading its secret', async () => {
+  it('lets an Authorizer connect and disconnect a provider without reading its secret', async () => {
     const organization = (await store.createOrganization({ name: 'Automation', ownerUserId: 'a' }));
     currentToken = (await tokens.mintPrincipal('user:a', ['organization:read', 'organization:edit'], undefined, 60_000, organization.id)).token;
     const connected: any = await client.callTool({ name: 'connect_world_provider', arguments: {

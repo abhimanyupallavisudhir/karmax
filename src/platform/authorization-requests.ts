@@ -80,7 +80,7 @@ export class AuthorizationRequests {
     const recipients = [...new Set(input.recipients.map(String).filter(Boolean))];
     const avatarRecipients = [...new Set((input.avatarRecipients ?? []).map(String).filter(Boolean))];
     if (!audience.length || (!recipients.length && !avatarRecipients.length))
-      throw new Error('choose at least one eligible person, team, or authorized agent');
+      throw new Error('choose at least one eligible person, team, or Authorizer');
     const all = (await this.requests());
     const keyOf = (target: AuthorizationRequestTarget) => `task:${target.taskId}${target.participant ? `#${target.participant}` : ''}`;
     const existing = all.find((request) => request.status === 'pending' && keyOf(request.target) === keyOf(input.target));
@@ -162,7 +162,7 @@ export class AuthorizationRequests {
     });
   }
 
-  /** Ask more people: the summon an authorized agent's undecided call leaves it to
+  /** Ask more people: the summon an Authorizer's undecided call leaves it to
    * (KarmaxApi.settleAvatarCalls). Undefined when it no longer waits. */
   async addRecipients(id: string, audience: string[], recipients: string[]): Promise<AuthorizationRequest | undefined> {
     return this.store.transaction(async () => {

@@ -14,7 +14,7 @@ import { JUDGE_KEY, JUDGE_TEMPLATE_ID, JUDGE_TITLE } from '../src/domain/judge.j
 import { VaultItems } from '../src/autonomy/vault-items.js';
 
 /**
- * The project's authorized agent from the Task store (wiki features/avatars § The judge):
+ * The project's Authorizer from the Task store (wiki features/avatars § The judge):
  * one per project, saved and never run; it approves requests — its one duty
  * (owner, 2026-12-02). It never answers or reviews: the project's Responder
  * and Reviewer stay whatever its Task defaults say, and it touches them never.
@@ -71,7 +71,7 @@ async function permissionAudience(f: Fixture) {
   return asked.audience;
 }
 
-describe('the authorized agent from the Task store', () => {
+describe('the Authorizer from the Task store', () => {
   it('installs in a plain project: it approves requests, never touches the Responder or Review route, and a second install opens it', async () => {
     const f = await fixture();
     const offered = await entry(f);
@@ -91,7 +91,7 @@ describe('the authorized agent from the Task store', () => {
     expect(String(stored.params.prompt)).toMatch(/Judge every request on its merits/);
     expect(String(stored.params.prompt)).not.toMatch(/answer the questions|review their work/);
 
-    // Questions and reviews are not its: the Task defaults stay as they were, and a task's Responder and Reviewer act for no authorized agent.
+    // Questions and reviews are not its: the Task defaults stay as they were, and a task's Responder and Reviewer act for no Authorizer.
     expect(await common(f)).toEqual(defaults);
     const task = await f.api.createTask(await f.tokenFor('dev'), { projectId: f.project.id, prompt: 'Ship it', draft: true });
     for (const role of ['responder', 'confirm'])
@@ -114,7 +114,7 @@ describe('the authorized agent from the Task store', () => {
     await f.store.setSettings(f.project.id, '__common__', defaults);
     for (const judge of [{ approves: true, answers: true }, { reviews: false }]) {
       await expect(f.api.runStoreTask(f.owner, f.project.id, JUDGE_TEMPLATE_ID, { params: { judge } }))
-        .rejects.toThrow(/no longer the authorized agent's: it only approves requests\. The project's Responder and Reviewer are agents of their own/);
+        .rejects.toThrow(/no longer the Authorizer's: it only approves requests\. The project's Responder and Reviewer are agents of their own/);
     }
     expect((await entry(f)).installed).toEqual([]);
     const avatar = await f.api.runStoreTask(f.owner, f.project.id, JUDGE_TEMPLATE_ID, { params: { judge: { approves: false } } });
@@ -123,7 +123,7 @@ describe('the authorized agent from the Task store', () => {
     await f.api.updateArmedParams(f.owner, avatar.id, { judge: { approves: true } }, { keepArmed: false });
     expect(await permissionAudience(f)).toEqual([`avatar:${avatar.id}`]);
     await expect(f.api.updateArmedParams(f.owner, avatar.id, { judge: { approves: true, reviews: true } }, { keepArmed: false }))
-      .rejects.toThrow(/reviews is no longer the authorized agent's/);
+      .rejects.toThrow(/reviews is no longer the Authorizer's/);
     // A full-form save that does not mention it changes nothing it does — also one stored before, naming the retired duties.
     await f.store.patchTaskParams(avatar.id, { judge: { approves: true, answers: true, reviews: false } });
     const { judge: _judge, ...form } = (await f.store.getTask(avatar.id))!.params;
@@ -184,12 +184,12 @@ describe('the authorized agent from the Task store', () => {
     expect(stored.params._authorization).toMatchObject({ level: 'superadmin', scope: 'organization' });
     expect(String(stored.params.prompt)).toMatch(/this organization/);
     expect(await common(f, ceo.id)).toEqual({});
-    // An organization's authorized agent decides vault requests for every item.
+    // An organization's Authorizer decides vault requests for every item.
     const vault = new VaultItems(f.store, undefined, undefined, 'org_personal');
     const item = await vault.save({ type: 'note', label: 'Stripe', domains: ['stripe.com'], policy: { use: 'ask', reveal: 'never' } });
     const task = await f.api.createTask(f.owner, { projectId: ceo.id, prompt: 'Refund', draft: true });
     await f.api.routeCredentialRequest(f.owner, { id: 'vreq_1', taskId: task.id, itemId: item.id, mode: 'use', status: 'pending', createdAt: Date.now() });
-    expect((await f.store.listTasks(ceo.id)).some((t) => t.params?._avatarRole === 'decide' && /^Authorized agent: (#\d+|a task) may (use|see) /.test(t.title))).toBe(true);
+    expect((await f.store.listTasks(ceo.id)).some((t) => t.params?._avatarRole === 'decide' && /^Authorizer: (#\d+|a task) may (use|see) /.test(t.title))).toBe(true);
     // The other projects are their own: nothing changed there.
     expect((await entry(f)).installed).toEqual([]);
   });
@@ -201,7 +201,7 @@ describe('the authorized agent from the Task store', () => {
     const { project: ceo } = await f.store.ensureOrganizationCoordinatorProject('org_personal');
     await expect(f.api.runStoreTask(f.owner, f.project.id, JUDGE_TEMPLATE_ID, { scope: 'everywhere' })).rejects.toThrow(/scope must be organization or project/);
     await expect(f.api.runStoreTask(f.owner, ceo.id, JUDGE_TEMPLATE_ID, { scope: 'project' })).rejects.toThrow(/CEO project/);
-    await expect(f.api.runStoreTask(f.owner, f.project.id, 'tag-tasks', { scope: 'organization' })).rejects.toThrow(/authorized agent only/);
+    await expect(f.api.runStoreTask(f.owner, f.project.id, 'tag-tasks', { scope: 'organization' })).rejects.toThrow(/Authorizer only/);
     // Someone who may not create tasks in the CEO project cannot put it there from theirs.
     await expect(f.api.runStoreTask(await f.tokenFor('lead'), f.project.id, JUDGE_TEMPLATE_ID, { scope: 'organization' })).rejects.toThrow();
 
@@ -219,11 +219,11 @@ describe('the authorized agent from the Task store', () => {
   });
 });
 
-describe('what the organization’s authorized agent approves in another project', () => {
+describe('what the organization’s Authorizer approves in another project', () => {
   // #1185: the organization's judge (CEO project) approved a held task in
   // another project, and the task ran with task:escalate only — its live
-  // check knew authorized agents of the task's own project alone.
-  it('the task holds it, every turn; switching approving off keeps it; deleting the authorized agent takes it away', async () => {
+  // check knew Authorizers of the task's own project alone.
+  it('the task holds it, every turn; switching approving off keeps it; deleting the Authorizer takes it away', async () => {
     const f = await fixture();
     const { project: ceo } = await f.store.ensureOrganizationCoordinatorProject('org_personal');
     await f.store.setProjectMembership(ceo.id, { kind: 'user', userId: 'owner' }, 'owner');
@@ -265,7 +265,7 @@ describe('what the organization’s authorized agent approves in another project
 });
 
 /**
- * Approving is all it does: a request's fork acts with the authorized agent's authority,
+ * Approving is all it does: a request's fork acts with the Authorizer's authority,
  * and nothing else may fork it. Requests here (the decision is an API call);
  * the Responder and Reviewer in real workflows: tests/judge-workflow.test.ts.
  */
@@ -292,7 +292,7 @@ describe('Approves requests', () => {
     // It is called in: a task forking it, there to decide this request.
     const decider = (await f.store.listTasks(f.project.id)).find((task) => task.params._avatarRole === 'decide')!;
     expect(decider.params['agent:do']).toMatchObject(fork(avatar.id));
-    // Its agent acts with the authorized agent's authority, as its turn's token does, and decides.
+    // Its agent acts with the Authorizer's authority, as its turn's token does, and decides.
     const authority = await taskAuthorityNow(f.store, f.authorization, decider);
     expect(authority.capabilities).toContain('review:approve');
     const token = (await f.tokens.mint({ taskId: decider.id, profileId: 'do', role: 'do', principal: `avatar:${avatar.id}`,
@@ -318,31 +318,31 @@ describe('Approves requests', () => {
     expect((await taskAuthorityNow(f.store, f.authorization, decider)).capabilities).toContain('review:approve');
   });
 
-  it('an app\'s question whose account lets the authorized agent decide is called in to it — as for any request', async () => {
+  it('an app\'s question whose account lets the Authorizer decide is called in to it — as for any request', async () => {
     const f = await fixture();
     const task = await f.api.createTask(await f.tokenFor('dev'), { projectId: f.project.id, prompt: 'Archive old mail', draft: true });
     const card = { id: 'el_1', taskId: task.id, tool: 'archive_thread', source: { kind: 'account', connectionId: 'conn_1', label: 'Gmail', server: 'mail.example' },
       request: { mode: 'form', message: 'Archive the thread?', requestedSchema: { type: 'object', properties: { confirm: { type: 'boolean' } } } } } as any;
     const token = await agentToken(f, task.id, 'dev');
-    // No authorized agent yet, or one that does not approve requests: nobody to route it to.
+    // No Authorizer yet, or one that does not approve requests: nobody to route it to.
     expect(await f.api.elicitationAvatar(token, task.id, { ownerId: 'dev', label: 'Gmail' }).judge()).toBeUndefined();
     const avatar = await f.api.runStoreTask(f.owner, f.project.id, JUDGE_TEMPLATE_ID, { params: { judge: { approves: false } } });
     expect(await f.api.elicitationAvatar(token, task.id, { ownerId: 'dev', label: 'Gmail' }).judge()).toBeUndefined();
     await f.api.updateArmedParams(f.owner, avatar.id, { judge: { approves: true } }, { keepArmed: false });
-    // The project's own account (its maintainer's authority) — never a person's own: only the authorized agent
+    // The project's own account (its maintainer's authority) — never a person's own: only the Authorizer
     // they chose for their personal items decides for it (wiki features/personal-items; tests/personal-connections.test.ts).
     expect(await f.api.elicitationAvatar(token, task.id, { ownerId: 'dev', label: 'Gmail' }).judge()).toBeUndefined();
     const route = f.api.elicitationAvatar(token, task.id, { ownerProjectId: f.project.id, label: 'Gmail' });
     expect(await route.judge()).toBe(avatar.id);
     expect(await route.call(card)).toBe(true);
     // Its fork decides it, through the card's own route.
-    const decider = (await f.store.listTasks(f.project.id)).find((t) => t.title === 'Authorized agent: a task may run archive_thread on Gmail?')!;
+    const decider = (await f.store.listTasks(f.project.id)).find((t) => t.title === 'Authorizer: a task may run archive_thread on Gmail?')!;
     expect(decider.params).toMatchObject({ _avatarRole: 'decide', 'agent:do': fork(avatar.id) });
     expect(String(decider.params.prompt)).toContain(`POST /api/tasks/${task.id}/elicitations/el_1`);
     expect(String(decider.params.prompt)).toContain('"action":"defer"');
   });
 
-  it('its authorized agent setting is fixed but for who may call it: the form cannot give it roles or authorized agent forks', async () => {
+  it('its Authorizer setting is fixed but for who may call it: the form cannot give it roles or Authorizer forks', async () => {
     const f = await fixture();
     const avatar = await f.api.runStoreTask(f.owner, f.project.id, JUDGE_TEMPLATE_ID, { params: {
       avatar: { callableBy: ['@maintainers'], roles: ['do', 'responder', 'agent'], forksMayBeAvatars: true } } });
@@ -352,7 +352,7 @@ describe('Approves requests', () => {
   });
 });
 
-describe('autonomy installs the same authorized agent', () => {
+describe('autonomy installs the same Authorizer', () => {
   it('an autonomous project shows it installed and behaves as before, also one set up before the store', async () => {
     const f = await fixture();
     const autonomy = await f.api.makeAutonomous(f.owner, f.project.id);

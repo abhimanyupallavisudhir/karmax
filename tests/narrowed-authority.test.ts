@@ -15,12 +15,12 @@ import { JUDGE_TEMPLATE_ID } from '../src/domain/judge.js';
  * Task #1307 (#1269's "delegation is scoped to selected projects"). The end
  * to end sequence is tests/avatar-project-access-workflow.test.ts; these are
  * its regressions, without Temporal:
- * - an approver cannot grant beyond its own authority: an authorized agent whose reach
+ * - an approver cannot grant beyond its own authority: an Authorizer whose reach
  *   is one project is not asked for another, and its approval is refused,
  *   naming who can, with nothing recorded;
  * - the owner's own approval re-makes the task's permission to act for them
  *   across every project, so its next turn's token reaches them;
- * - a task an authorized agent approved may ask for more (only a fork of one may not);
+ * - a task an Authorizer approved may ask for more (only a fork of one may not);
  * - `narrowToDelegation`, what a turn keeps when its grant outreaches its person's permission.
  */
 async function fixture() {
@@ -77,10 +77,10 @@ async function fixture() {
 }
 
 describe('approving project access for a task (#1269)', () => {
-  it('never asks an authorized agent for more than it holds, refuses its approval naming who can, and records nothing', async () => {
+  it('never asks an Authorizer for more than it holds, refuses its approval naming who can, and records nothing', async () => {
     const f = await fixture();
     try {
-      // tavya's own authorized agent: Project maintainer of tavya, nothing in lvpm.
+      // tavya's own Authorizer: Project maintainer of tavya, nothing in lvpm.
       const judge = await f.api.runStoreTask(await f.owner(), f.tavya.id, JUDGE_TEMPLATE_ID);
       const task = await f.ownersTask();
       const before = (await f.store.getTask(task.id))!.params._authorization;
@@ -137,13 +137,13 @@ describe('approving project access for a task (#1269)', () => {
     } finally { await f.close(); }
   });
 
-  it('a task an authorized agent approved may ask for more projects; a fork of an authorized agent may not', async () => {
+  it('a task an Authorizer approved may ask for more projects; a fork of an Authorizer may not', async () => {
     const f = await fixture();
     try {
       const judge = await f.api.runStoreTask(await f.owner(), f.tavya.id, JUDGE_TEMPLATE_ID);
       const task = await f.ownersTask();
       const stored = (await f.store.getTask(task.id))!.params._authorization as Record<string, unknown>;
-      // Approved by the authorized agent: backed by it, acting for no one's delegation (as setTaskAuthorization stores it).
+      // Approved by the Authorizer: backed by it, acting for no one's delegation (as setTaskAuthorization stores it).
       const { delegationId: _gone, ...rest } = stored;
       await f.store.patchTaskParams(task.id, { _authorization: { ...rest, principal: `avatar:${judge.id}`, calledFor: 'owner' } });
       const backed = await f.turn(task.id, `avatar:${judge.id}`);
@@ -155,20 +155,20 @@ describe('approving project access for a task (#1269)', () => {
           _authorization: { ...rest, principal: `avatar:${judge.id}`, calledFor: 'owner' } } });
       const forkToken = await f.turn(fork.id, `avatar:${judge.id}`);
       await expect(f.api.requestPermission(forkToken.token, { projectIds: [f.lvpm.id], reason: 'More.' }))
-        .rejects.toThrow(/update the authorized agent’s authorization before expanding its project access/);
+        .rejects.toThrow(/update the Authorizer’s authorization before expanding its project access/);
     } finally { await f.close(); }
   });
 });
 
 /**
- * The CEO's review of #1307's first answer: an authorized agent's approval must not
+ * The CEO's review of #1307's first answer: an Authorizer's approval must not
  * change whose task it is. Approving re-made the task's authorization from
- * the authorized agent's bearer, which acts for nobody: #1269 then held no delegation of
+ * the Authorizer's bearer, which acts for nobody: #1269 then held no delegation of
  * the owner's, so Sign out everywhere missed it, sub-tasks lost its person and
  * GitHub account, and the owner's live authority no longer bounded it.
  */
 describe('an approval never changes whose task it is', () => {
-  /** The organization's authorized agent (Super-administrator, organization-wide), and a call of it to decide `requestId`. */
+  /** The organization's Authorizer (Super-administrator, organization-wide), and a call of it to decide `requestId`. */
   async function organizationJudge(f: Awaited<ReturnType<typeof fixture>>) {
     const { project: ceo } = await f.store.ensureOrganizationCoordinatorProject('org_personal');
     await f.store.setProjectMembership(ceo.id, { kind: 'user', userId: 'owner' }, 'owner');
@@ -182,7 +182,7 @@ describe('an approval never changes whose task it is', () => {
     return { judge, decide };
   }
 
-  it('an authorized agent\'s approval widens the owner\'s permission: still theirs for sign-out, personal items, GitHub and sub-tasks', async () => {
+  it('an Authorizer\'s approval widens the owner\'s permission: still theirs for sign-out, personal items, GitHub and sub-tasks', async () => {
     const f = await fixture();
     try {
       const { judge, decide } = await organizationJudge(f);
@@ -196,12 +196,12 @@ describe('an approval never changes whose task it is', () => {
 
       const after = (await f.store.getTask(task.id))!;
       const stored = after.params._authorization as Record<string, any>;
-      // Its own selection and principal are as the owner gave them; the authorized agent's projects are recorded beside them.
+      // Its own selection and principal are as the owner gave them; the Authorizer's projects are recorded beside them.
       expect(stored).toMatchObject({ principal: 'user:owner', level: 'developer', projectIds: [f.tavya.id], approvedProjectIds: [f.lvpm.id, f.thesis.id] });
       expect(stored.calledFor).toBeUndefined();
       expect(after.params._githubAccountId).toBe('abhimanyu');
       expect(await f.store.taskPersonUserId(task.id)).toBe('owner');
-      // Its delegation: the owner's, widened from the one it had, by the authorized agent's approval.
+      // Its delegation: the owner's, widened from the one it had, by the Authorizer's approval.
       const delegation = (await f.store.getHumanDelegation(stored.delegationId)) as Record<string, any>;
       expect(delegation).toMatchObject({ humanUserId: 'owner', taskId: task.id, projectIds: [f.tavya.id, f.lvpm.id, f.thesis.id],
         widenedFrom: before.delegationId, widenedBy: { requestId: asked.requestId } });
@@ -242,7 +242,7 @@ describe('an approval never changes whose task it is', () => {
     } finally { await f.close(); }
   });
 
-  it('an authorized agent approving a held task\'s authorization keeps it acting for the person whose agent asked', async () => {
+  it('an Authorizer approving a held task\'s authorization keeps it acting for the person whose agent asked', async () => {
     const f = await fixture();
     try {
       const { judge, decide } = await organizationJudge(f);
@@ -254,7 +254,7 @@ describe('an approval never changes whose task it is', () => {
       expect(await f.store.taskPersonUserId(held.id)).toBe('owner');
       await f.api.resolveAuthorizationRequest(await decide(), { organizationId: 'org_personal', requestId: held.authorizationRequest!.id, action: 'approve' });
       const stored = (await f.store.getTask(held.id))!.params._authorization as Record<string, any>;
-      // Granted by the authorized agent (bounded by it every turn), for the owner: their delegation, not none.
+      // Granted by the Authorizer (bounded by it every turn), for the owner: their delegation, not none.
       expect(stored).toMatchObject({ principal: `avatar:${judge.id}`, level: 'maintainer' });
       expect(await f.store.getHumanDelegation(stored.delegationId)).toMatchObject({ humanUserId: 'owner', taskId: held.id, projectIds: [f.tavya.id] });
       expect(await f.store.taskPersonUserId(held.id)).toBe('owner');

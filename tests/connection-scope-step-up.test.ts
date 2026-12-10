@@ -100,7 +100,7 @@ describe('a call refused for a permission the sign-in lacks', () => {
     expect(refused._meta[SIGN_IN_META]).toEqual({ id: card!.id, status: 'waiting', scopes: [SETTINGS] });
     expect(card).toMatchObject({ reconnects: (await account()).id, scopes: [SETTINGS], status: 'requested', why: 'Gmail needs one more permission to run create_filter.' });
     expect(service.view(card!)).toMatchObject({ adds: [{ scope: SETTINGS, label: 'Manage your Gmail filters and settings' }] });
-    // The task's parent or authorized agent hears of the card once.
+    // The task's parent or Authorizer hears of the card once.
     expect(cards.map((c) => c.id)).toEqual([card!.id]);
     // One card per app: refused again, the same card.
     await execute('create_filter', { from: 'gitlab.com' });

@@ -68,7 +68,7 @@ describe('the glossary', () => {
     const parsed = parseGlossary(body);
     expect(parsed.map((entry) => entry.tip)).toEqual(glossary.map((entry) => entry.tip));
     expect(parsed.map((entry) => entry.also ?? '')).toEqual(glossary.map((entry) => entry.also ?? ''));
-    expect(findInGlossary(parsed, 'avatar').map((entry) => entry.term)).toEqual(['Authorized agent']);
+    expect(findInGlossary(parsed, 'avatar').map((entry) => entry.term)).toEqual(['Authorizer']);
     // Another name finds the idea: the API's "series" is the console's repeatable task.
     expect(findInGlossary(parsed, 'series').map((entry) => entry.term)).toEqual(['Repeatable task']);
     expect(findInGlossary(parsed, 'nothing like this')).toEqual([]);

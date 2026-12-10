@@ -4,12 +4,19 @@ name: CLI release
 # executables for each platform on the GitHub release `cli-v<version>`
 # (installed by https://tavya.io/cli/install.sh). Runs on every master push that
 # may change what the CLI ships; scripts/cli-release-version.mjs decides whether
-# it did, and the version: the next patch after the newest cli-v* tag, or
-# cli/package.json's version when a pull request raised it (a minor or major
-# release). Pull requests never pick patch versions, so two of them can no
-# longer conflict on that line. Also runs when a cli-v* tag is pushed, or by
-# hand (workflow_dispatch) to republish an existing tag. npm publishes through
-# trusted publishing (no token; job `npm`).
+# it did, and the version: the next patch after the newest released version
+# (on npm or tagged cli-v*), or cli/package.json's version when a pull request
+# raised it (a minor or major release). Pull requests never pick patch
+# versions, so two of them can no longer conflict on that line. Also runs when
+# a cli-v* tag is pushed, or by hand (workflow_dispatch) to republish an
+# existing tag. npm publishes through trusted publishing (no token; job `npm`).
+#
+# npm and the GitHub release are independent: a platform whose runner is
+# missing must not hold the others back (macos-14 was retired on 2026-11-07 and
+# blocked every release for a month). npm publishes as soon as the bundle is
+# built; the release is made with whatever executables were built and the run
+# then fails, naming the missing ones. Publishing a version npm already has
+# fails too. cli-release-check.yml alerts when either stalls for a day.
 on:
   push:
     branches: [master]
@@ -41,6 +48,8 @@ jobs:
       version: ${{ steps.version.outputs.version }}
       sha: ${{ steps.sha.outputs.sha }}
       release: ${{ steps.version.outputs.release }}
+      # npm already has this version: only a republished tag may say so.
+      published: ${{ steps.version.outputs.published }}
     steps:
       - uses: actions/checkout@v4
         # Every tag and the history between them: the version follows the newest
@@ -67,16 +76,29 @@ jobs:
       - if: steps.version.outputs.release == 'true'
         uses: actions/upload-artifact@v4
         with: { name: tavya-mjs, path: cli/dist/tavya.mjs }
+      - name: Summary
+        env: { VERSION: '${{ steps.version.outputs.version }}', RELEASE: '${{ steps.version.outputs.release }}', PUBLISHED: '${{ steps.version.outputs.published }}' }
+        run: |
+          if [ "$RELEASE" != true ]; then echo "No release: what the CLI ships is unchanged since $VERSION." >> "$GITHUB_STEP_SUMMARY"
+          elif [ "$PUBLISHED" = true ]; then echo "Republishing the GitHub release of $VERSION (npm already has it)." >> "$GITHUB_STEP_SUMMARY"
+          else echo "Releasing @tavya/cli $VERSION." >> "$GITHUB_STEP_SUMMARY"; fi
 
   executable:
     needs: bundle
     if: needs.bundle.outputs.release == 'true'
     strategy:
+      # One platform failing must not cancel the others.
+      fail-fast: false
+      # The executable is the official node of setup-node with the bundle
+      # injected, so the runner image does not change it: `-latest` labels
+      # follow GitHub's images instead of being retired under us (macos-14,
+      # 2026-11). macos-15-intel is GitHub's last Intel image (until 2027-08).
+      # PLATFORMS in scripts/cli-release-version.mjs lists the same targets.
       matrix:
         include:
           - { os: ubuntu-latest, target: linux-x64 }
           - { os: ubuntu-24.04-arm, target: linux-arm64 }
-          - { os: macos-14, target: darwin-arm64 }
+          - { os: macos-latest, target: darwin-arm64 }
           - { os: macos-15-intel, target: darwin-x64 }
           - { os: windows-latest, target: windows-x64 }
     runs-on: ${{ matrix.os }}
@@ -116,32 +138,69 @@ jobs:
       - uses: actions/upload-artifact@v4
         with: { name: 'tavya-${{ matrix.target }}', path: 'tavya-${{ matrix.target }}*' }
 
+  # Runs whatever the executables did: a release with the platforms that were
+  # built beats none (and its tag records the version), and the run then fails
+  # naming each missing one. Marked latest only when complete, so
+  # releases/latest always has every platform.
   release:
     needs: [bundle, executable]
+    if: always() && needs.bundle.result == 'success' && needs.bundle.outputs.release == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with: { ref: '${{ needs.bundle.outputs.sha }}', sparse-checkout: scripts }
       - uses: actions/download-artifact@v4
         with: { path: assets, merge-multiple: true }
+      - name: Missing executables
+        id: missing
+        run: |
+          missing=$(node --input-type=module -e "
+            import fs from 'node:fs';
+            import { releaseAssets } from './scripts/cli-release-version.mjs';
+            const have = fs.readdirSync('assets');
+            console.log(releaseAssets().filter((name) => name !== 'SHA256SUMS' && !have.includes(name)).join(' '));")
+          echo "missing=$missing" >> "$GITHUB_OUTPUT"
       - name: Checksums
         working-directory: assets
         run: sha256sum tavya-* tavya.mjs > SHA256SUMS && cat SHA256SUMS
       - name: GitHub release
-        env: { GH_TOKEN: '${{ github.token }}', TAG: '${{ needs.bundle.outputs.tag }}', SHA: '${{ needs.bundle.outputs.sha }}' }
+        env:
+          GH_TOKEN: '${{ github.token }}'
+          TAG: '${{ needs.bundle.outputs.tag }}'
+          SHA: '${{ needs.bundle.outputs.sha }}'
+          MISSING: '${{ steps.missing.outputs.missing }}'
         run: |
-          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
-            || gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$SHA" --title "tavya CLI ${TAG#cli-v}" \
-                 --notes "Install: \`curl -fsSL https://tavya.io/cli/install.sh | sh\` or \`npm install -g @tavya/cli\`."
+          notes="Install: \`curl -fsSL https://tavya.io/cli/install.sh | sh\` or \`npm install -g @tavya/cli\`."
+          if [ -n "$MISSING" ]; then notes="$notes
+
+          Not built for this version: $MISSING (use npm there, or the previous release)."; fi
+          latest=true; [ -z "$MISSING" ] || latest=false
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            # Republishing: which release is latest stays as it was.
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes "$notes"
+          else
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$SHA" --title "tavya CLI ${TAG#cli-v}" --notes "$notes" --latest="$latest"
+          fi
           gh release upload "$TAG" assets/* --repo "$GITHUB_REPOSITORY" --clobber
+      - name: Every platform released
+        env: { MISSING: '${{ steps.missing.outputs.missing }}', TAG: '${{ needs.bundle.outputs.tag }}' }
+        run: |
+          if [ -n "$MISSING" ]; then
+            echo "::error title=Release incomplete::$TAG has no $MISSING: see the failed executable jobs above. npm and the other platforms are released."
+            exit 1
+          fi
 
   # npm trusted publishing (configured 2026-10-07 for this repository and file):
   # npm exchanges this job's GitHub OIDC token for a short-lived publish token,
   # so no npm token is stored anywhere. Needs npm >= 11.5.1.
   npm:
     needs: bundle
-    if: needs.bundle.outputs.release == 'true'
+    # A republished tag that npm already has skips npm; a computed version
+    # never is on npm (the version counts npm's), and Publish refuses one that is.
+    if: needs.bundle.outputs.release == 'true' && !(needs.bundle.outputs.published == 'true' && (inputs.tag != '' || github.ref_type == 'tag'))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -159,7 +218,10 @@ jobs:
       - name: Publish
         run: |
           version="$(node -p "require('./cli/package.json').version")"
-          if npm view "@tavya/cli@${version}" version >/dev/null 2>&1; then echo "@tavya/cli@${version} is already on npm"; exit 0; fi
+          if npm view "@tavya/cli@${version}" version >/dev/null 2>&1; then
+            echo "::error title=Already on npm::@tavya/cli@${version} is already published: nothing new would reach users. scripts/cli-release-version.mjs must not choose a published version."
+            exit 1
+          fi
           chmod +x cli/dist/tavya.mjs
           cp LICENSE cli/LICENSE # the package carries the licence it names
           cd cli && npm publish --access public --provenance

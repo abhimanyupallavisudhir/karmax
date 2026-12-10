@@ -867,6 +867,7 @@ export class ClaudeAdapter implements AgentAdapter {
               cwd: worldWorkingDirectory(runtimeWorld.handle),
               env: remoteEnv,
               signal: o.signal,
+              ...(input.launchWrapper ? { wrapper: input.launchWrapper } : {}),
             });
             const spawned = remoteProcess;
             spawned.once('exit', () => expectStreamEnd(() => spawned.lost

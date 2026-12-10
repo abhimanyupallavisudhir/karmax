@@ -358,6 +358,8 @@ export interface ServiceLimitServiceView {
   id: string; name: string; tip: string;
   plan?: string; planSource?: LimitSource;
   link?: { url: string; label: string };
+  /** `entered`: the operator's own link, shown in the editor so a save keeps it. */
+  linkSource?: LimitSource;
   status: 'ok' | 'not-connected' | 'not-needed' | 'failed' | 'unchecked';
   error?: string; connect?: string;
   /** Why the limit doesn't apply here (`not-needed`). */
@@ -686,7 +688,7 @@ export class ServiceLimitsService {
         return {
           id: spec.id, name: spec.name, tip: spec.tip,
           ...(plan ? { plan, planSource: entered?.plan ? 'entered' as const : stored?.plan ? 'api' as const : 'published' as const } : {}),
-          ...(link ? { link } : {}),
+          ...(link ? { link, linkSource: entered?.link ? 'entered' as const : 'published' as const } : {}),
           status: stored?.status ?? 'unchecked',
           ...(stored?.status === 'failed' ? { error: stored.error } : {}),
           ...(stored?.status === 'not-connected' && spec.connect ? { connect: spec.connect } : {}),

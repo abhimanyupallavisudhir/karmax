@@ -424,7 +424,7 @@ describe('events in the console', () => {
       const row = page.locator('.store-row[data-store-task="triage-issues"]');
       await row.waitFor();
       // Nothing about a project nobody chose: no installed/needs state, no one-click run —
-      // the authorized agent too, with no CEO project to be the whole organization's.
+      // the Authorizer too, with no CEO project to be the whole organization's.
       expect(await page.locator('.store-row [data-store-run]').count()).toBe(0);
       expect(await page.locator('.store-row[data-store-task="avatar"] button[data-store-choose]').textContent()).toBe('Install…');
       expect(await row.locator('[data-store-choose]').first().textContent()).toBe('Install…');

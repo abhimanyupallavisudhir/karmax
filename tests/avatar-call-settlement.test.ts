@@ -15,11 +15,11 @@ import { JUDGE_TEMPLATE_ID } from '../src/domain/judge.js';
 import { AVATAR_CALL_PREFIX, afterAvatarCall, avatarCallKey, type AvatarCall } from '../src/domain/avatar-calls.js';
 
 /**
- * An authorized agent's call that ends without a decision (#1208, staging's avatar-chain
- * canary): the organization's authorized agent's decide task failed in Setup — every
+ * An Authorizer's call that ends without a decision (#1208, staging's avatar-chain
+ * canary): the organization's Authorizer's decide task failed in Setup — every
  * computer was full — and its authorization request stayed pending for good,
  * nobody told. Now a decide task runs without a computer (it only uses tavya's
- * platform tools), keeping the authorized agent's whole authority; a call whose task
+ * platform tools), keeping the Authorizer's whole authority; a call whose task
  * fails is made once more, on a computer; and a request still undecided after
  * that — or after a task someone cancelled or that finished without deciding —
  * goes to the people who can decide it, as the console's summon sends it.
@@ -63,7 +63,7 @@ async function agentToken(f: Fixture, taskId: string, userId: string) {
     organizationId: 'org_personal', ceiling: caps, grantorCaps: caps })).token;
 }
 
-/** A developer's task asks for what it lacks: the authorized agent is called to decide. */
+/** A developer's task asks for what it lacks: the Authorizer is called to decide. */
 async function askPermission(f: Fixture) {
   const task = await f.api.createTask(await f.tokenFor('dev'), { projectId: f.project.id, prompt: 'Merge the release', draft: true });
   await f.store.saveView(task.id, { taskId: task.id, title: task.title, workflow: task.workflow, stage: 'do', status: 'active',
@@ -83,14 +83,14 @@ const events = async (f: Fixture, taskId: string, type: string) => (await f.stor
 const permission = async (f: Fixture, requestId: string) =>
   (await new PermissionRequests(f.store, 'org_personal').requests()).find((request) => request.id === requestId)!;
 
-describe('an authorized agent’s decide call that ends without a decision', () => {
-  it('decides without a computer, holding the authorized agent’s whole authority: nothing irreversible is held back', async () => {
+describe('an Authorizer’s decide call that ends without a decision', () => {
+  it('decides without a computer, holding the Authorizer’s whole authority: nothing irreversible is held back', async () => {
     const f = await fixture();
     await askPermission(f);
     const [decider] = await deciders(f);
     expect(decider!.params.computer).toMatchObject({ provider: 'none' });
     expect((decider!.params._authorization as { heldBack?: string[] }).heldBack).toBeUndefined();
-    // Its authority is the authorized agent's (a Project maintainer's, with every vault
+    // Its authority is the Authorizer's (a Project maintainer's, with every vault
     // credential): an approver must hold what it grants, and the vault's
     // requests need its read authority over the item.
     const held = (await taskAuthorityNow(f.store, f.authorization, decider!)).capabilities;
@@ -104,7 +104,7 @@ describe('an authorized agent’s decide call that ends without a decision', () 
     expect(call).toMatchObject({ avatarId: f.avatar.id, subject: { kind: 'permission' }, attempt: 1, computerless: true });
   });
 
-  it('calls the authorized agent once more, on a computer, when its task failed; then asks the people who can decide, notified', async () => {
+  it('calls the Authorizer once more, on a computer, when its task failed; then asks the people who can decide, notified', async () => {
     const f = await fixture();
     const { task, requestId } = await askPermission(f);
     const [first] = await deciders(f);
@@ -173,7 +173,7 @@ describe('an authorized agent’s decide call that ends without a decision', () 
     expect(await events(f, task.id, 'avatar.call-repeated')).toEqual([]);
   });
 
-  it('routes an authorization request the authorized agent left to the summon, notified (the staging case)', async () => {
+  it('routes an authorization request the Authorizer left to the summon, notified (the staging case)', async () => {
     const f = await fixture();
     // A developer's task made a draft with more than it could grant: it waits for approval.
     const draft = await f.api.createTask(await f.tokenFor('dev'), { projectId: f.project.id, prompt: 'Tune the settings', draft: true });

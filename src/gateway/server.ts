@@ -300,7 +300,7 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   const read = method === 'GET';
   if (p === '/api/connections/config') return read ? 'credential:read' : 'settings:write';
   // Allowing (or ignoring) a request for a person's account is its owner's (or
-  // their authorized agent's) whatever their level (wiki features/personal-items): the
+  // their Authorizer's) whatever their level (wiki features/personal-items): the
   // handler checks who decides; an Ignore otherwise needs the asking task's
   // edit authority or its project's maintainers', checked there too.
   if (/^\/api\/connections\/[^/]+\/(?:allow|dismiss)$/.test(p)) return 'none';
@@ -349,7 +349,7 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   if (/^\/api\/user\/password-managers(?:\/[^/]+(?:\/items)?)?$/.test(p)) return 'none';
   if (/^\/api\/user\/cards(?:\/[^/]+)?$/.test(p)) return 'none';
   // A person's browsing relay (wiki features/browsing-relay): theirs; only its
-  // owner (or their authorized agent) decides a request for it — the handlers check.
+  // owner (or their Authorizer) decides a request for it — the handlers check.
   if (p === '/api/user/relay' || /^\/api\/relay\/requests\/[^/]+\/(?:allow|deny)$/.test(p)) return 'none';
   if (/^\/api\/tasks\/[^/]+\/relay\/requests$/.test(p)) return read ? 'task:read' : 'none';
   if (/^\/api\/organizations\/[^/]+\/relay-settings$/.test(p)) return read ? 'organization:read' : 'organization:edit';
@@ -1521,7 +1521,7 @@ export class Gateway {
     if (service && !service.elicitations) service.elicitations = this.elicitations();
     return service;
   }
-  /** " Decided by authorized agent Atlas in task #16 (…)." for an agent's note, when an authorized agent decided `requestId` (avatar-decisions.ts). */
+  /** " Decided by Authorizer Atlas in task #16 (…)." for an agent's note, when an Authorizer decided `requestId` (avatar-decisions.ts). */
   private async avatarDecisionLine(taskId: string | undefined, requestId: string, by?: string): Promise<string> {
     return taskId ? avatarDecidedLine(this.deps.store, { taskId, requestId }, by).catch(() => '') : '';
   }
@@ -5032,7 +5032,8 @@ export class Gateway {
           try {
             return this.json(res, 200, (await this.deps.providerConnections.save({ organizationId, provider,
               apiKey: b.apiKey ? String(b.apiKey) : undefined, name: b.name ? String(b.name) : undefined,
-              config: b.config && typeof b.config === 'object' ? b.config as any : {}, enabled: b.enabled !== false })));
+              // Left out, a field keeps its stored value (a new account starts on).
+              config: b.config && typeof b.config === 'object' ? b.config as any : {}, enabled: b.enabled === undefined ? undefined : b.enabled !== false })));
           } catch (error) { return this.json(res, 400, { error: error instanceof Error ? error.message : String(error) }); }
         }
         if (method === 'DELETE') {
@@ -5201,7 +5202,11 @@ export class Gateway {
           return this.json(res, 200, (await store.setDeliveryPreferences({ userId: subject.userId, organizationId: requestedScope.organizationId,
             emailUrgencies: b.emailUrgencies ?? previous.emailUrgencies,
             pushUrgencies: { ...previous.pushUrgencies, ...b.pushUrgencies },
-            browser: b.browser !== false, email: Boolean(b.email), slack: Boolean(b.slack), routine: b.routine !== false })));
+            // A field the body leaves out keeps its value: a save changes what it names.
+            browser: b.browser === undefined ? previous.browser : b.browser !== false,
+            email: b.email === undefined ? previous.email : Boolean(b.email),
+            slack: b.slack === undefined ? previous.slack : Boolean(b.slack),
+            routine: b.routine === undefined ? previous.routine : b.routine !== false })));
         }
       }
 
@@ -5891,7 +5896,7 @@ export class Gateway {
         }
       }
       const projectEnvironment = p.match(/^\/api\/projects\/([^/]+)\/environment(?:\/(proposal|build(?:\/recover)?))?$/);
-      if (projectEnvironment && ['GET', 'PUT', 'POST'].includes(method)) {
+      if (projectEnvironment && ['GET', 'PUT', 'PATCH', 'POST'].includes(method)) {
         const project = (await store.getProject(projectEnvironment[1]!));
         if (!project?.organizationId) return this.json(res, 404, { error: 'project not found' });
         const buildScope = { organizationId: project.organizationId,
@@ -5915,17 +5920,33 @@ export class Gateway {
               builds.push({ ...build, recoveryRevision: environmentBuildRevision(build),
                 ...(base !== undefined && build.base !== base ? { stale: true } : {}) });
             }
+            res.setHeader('etag', recordEtag(spec ?? {}));
             return this.json(res, 200, { spec: spec ?? null, repositories,
               digest: spec ? environments.digest(spec) : null, builds });
           }
-          if (method === 'PUT' && !sub) {
+          // PATCH changes only the fields it names (`install` per repository;
+          // null or empty clears one). PUT replaces the recipe (wholeRecordRefusal).
+          if ((method === 'PUT' || method === 'PATCH') && !sub) {
             const body = await this.body(req);
             const list = (value: unknown) => Array.isArray(value) ? value.map(String)
               : typeof value === 'string' ? value.split('\n') : [];
-            const spec = (await environments.setSpec(project.id, { image: body.image ? String(body.image) : undefined,
-              setup: list(body.setup), install: body.install && typeof body.install === 'object' && !Array.isArray(body.install)
-                ? Object.fromEntries(Object.entries(body.install).map(([name, commands]) => [name, list(commands)])) : undefined,
-              boot: list(body.boot), includeDocker: Boolean(body.includeDocker) }));
+            const installs = (value: unknown) => value && typeof value === 'object' && !Array.isArray(value)
+              ? Object.fromEntries(Object.entries(value).map(([name, commands]) => [name, list(commands)])) : undefined;
+            let spec;
+            if (method === 'PATCH') {
+              const has = (key: string) => Object.prototype.hasOwnProperty.call(body, key);
+              spec = (await environments.patchSpec(project.id, {
+                ...(has('image') ? { image: body.image ? String(body.image) : undefined } : {}),
+                ...(has('setup') ? { setup: list(body.setup) } : {}),
+                ...(has('install') ? { install: installs(body.install) ?? {} } : {}),
+                ...(has('boot') ? { boot: list(body.boot) } : {}),
+                ...(has('includeDocker') ? { includeDocker: Boolean(body.includeDocker) } : {}) }));
+            } else {
+              const refused = wholeRecordRefusal(req, (await environments.spec(project.id)) as Record<string, unknown> | undefined, body);
+              if (refused) return this.json(res, refused.status, refused.body);
+              spec = (await environments.setSpec(project.id, { image: body.image ? String(body.image) : undefined,
+                setup: list(body.setup), install: installs(body.install), boot: list(body.boot), includeDocker: Boolean(body.includeDocker) }));
+            }
             return this.json(res, 200, { spec, digest: environments.digest(spec) });
           }
           if (method === 'GET' && sub === 'proposal') {
@@ -7005,8 +7026,8 @@ export class Gateway {
         const task = await store.getTask(elicitationMatch[1]!);
         if (!task || !(await this.authz.check(token, 'task:read', { projectId: task.projectId })).ok) return this.json(res, 404, { error: 'Task not found' });
         // A person reads it as one of those it asks (or not); an agent, by the agents' rule (wiki features/mcp-elicitation § Who answers).
-        // An authorized agent's principal alone proves nothing (every fork of it has it, whoever
-        // started it): only a fork tavya started to decide answers as the authorized agent.
+        // An Authorizer's principal alone proves nothing (every fork of it has it, whoever
+        // started it): only a fork tavya started to decide answers as the Authorizer.
         const decisionFork = authRecord.kind !== 'human' && authRecord.principal.startsWith('avatar:') && authRecord.taskId && authRecord.taskId !== '*'
           && (await store.getTask(authRecord.taskId))?.params?._avatarRole === 'decide';
         const agentReader = authRecord.kind !== 'human' && authRecord.taskId && authRecord.taskId !== '*'
@@ -7020,7 +7041,7 @@ export class Gateway {
           const content = b.content && typeof b.content === 'object' && !Array.isArray(b.content) ? b.content : undefined;
           try {
             if (agentReader) {
-              // An agent answers only as the authorized agent the card was routed to, or for an approval the account's policy makes automatic;
+              // An agent answers only as the Authorizer the card was routed to, or for an approval the account's policy makes automatic;
               // never the asking task's own agent, which is the party being checked.
               const record = await service.get(task.id, elicitationId);
               if (!record) return this.json(res, 404, { error: 'Request not found' });
@@ -7368,7 +7389,7 @@ export class Gateway {
           await api.setTaskPaymentPolicy(token, task.id, body);
           if (this.deps.paymentRegistry || this.deps.payments) {
             const service = new BudgetService(store, this.deps.paymentRegistry ?? this.deps.payments!);
-            // The budget may be a pool (an authorized agent's, shared by its forks): what
+            // The budget may be a pool (an Authorizer's, shared by its forks): what
             // now fits anywhere in it is released, each task told of its own.
             const family = (await store.paymentBudgetFamily(task.id)).taskIds;
             for (const memberId of [task.id, ...family.filter((id) => id !== task.id)]) {
@@ -7388,7 +7409,7 @@ export class Gateway {
         return this.json(res, 200, { ...policy, cards,
           canEdit: (!!task.params?.avatar || !['done', 'cancelled', 'failed'].includes(task.lastView?.status ?? ''))
             && (await this.authz.check(token, 'payment:write', { projectId: task.projectId })).ok,
-          // An authorized agent's budget is shared by its forks: what all of them spent.
+          // An Authorizer's budget is shared by its forks: what all of them spent.
           spent: (await store.paymentSpent(task.id, !!task.params?.avatar, policy.currency)), released });
       }
       const deliverData = p.match(/^\/api\/tasks\/([^/]+)\/deliver-data$/);
@@ -9050,7 +9071,10 @@ export class Gateway {
           capabilities: _legacyCapabilities,
           ...rest
         } = b;
-        (await store.upsertProfile({ provider: 'claude', ...rest, name: definition.label, id }));
+        // No console form shows the prompt template: left out, it keeps its value (null clears it).
+        const { promptTemplate, ...knobs } = rest;
+        const template = promptTemplate === undefined ? (await store.getProfile(id))?.promptTemplate : promptTemplate ?? undefined;
+        (await store.upsertProfile({ provider: 'claude', ...knobs, ...(template ? { promptTemplate: template } : {}), name: definition.label, id }));
         return this.json(res, 200, (await store.getProfile(id)) ?? null);
       }
       // Reset one scoped override back to the next inherited layer.
@@ -9245,15 +9269,15 @@ export class Gateway {
         const maintains = async (owner: string | undefined) => !!owner
           && (await this.authz.check(token, PROJECT_OWNER_CAPABILITY, { projectId: owner, organizationId: org })).ok;
         const actingPrincipal = callerTaskId ? `task:${callerTaskId}` : ownerId;
-        /** A task's new card for an app: told to its parent and its project's authorized agent, if any. */
+        /** A task's new card for an app: told to its parent and its project's Authorizer, if any. */
         const routeRequest = async (asking: string, c: ServiceConnection) => {
           // A sub-task's new request comes through its parent, whose agent is told (src/platform/sub-task-asks.ts).
           if (c.via && c.status === 'requested' && c.taskId === asking) await api.tellParentOf(asking, { connection: c });
-          // An autonomous project's authorized agent may connect it for the project or decline it (wiki features/autonomy).
+          // An autonomous project's Authorizer may connect it for the project or decline it (wiki features/autonomy).
           // Best effort: people are told of the request either way.
           if (c.status === 'requested' && c.taskId === asking && typeof api.routeConnectionRequest === 'function')
             await api.routeConnectionRequest(token, c).catch((error: unknown) =>
-              console.warn(`[autonomy] could not route connection request ${c.id} to the authorized agent:`, error instanceof Error ? error.message : error));
+              console.warn(`[autonomy] could not route connection request ${c.id} to the Authorizer:`, error instanceof Error ? error.message : error));
         };
         try {
           if (p === '/api/connections/config') {
@@ -9286,7 +9310,7 @@ export class Gateway {
                 : (await store.userDisplayName(c.ownerId!)) ?? undefined);
               // Who answers its app's questions (wiki features/mcp-elicitation § Answer policy): an account's own setting.
               const answers = c.mcp && !c.grantedConnectionId && !c.instant && (c.ownerId || c.ownerProjectId) ? (await elicitationPolicy(store, c.id)).policy : undefined;
-              // An authorized agent called in to decide it (avatar-decisions.ts), for its card.
+              // An Authorizer called in to decide it (avatar-decisions.ts), for its card.
               const decision = c.taskId ? await avatarDecision(store, { taskId: c.taskId, requestId: c.id }, { open: OPEN_CONNECTION.includes(c.status), declined: c.status === 'denied' }) : undefined;
               return { ...c, canManage, ...(mayConnect === undefined ? {} : { mayConnect }), ...(waitingOn ? { waitingOn } : {}), ...(answers ? { elicitationPolicy: answers } : {}),
                 ...(decision ? { avatarDecision: decision } : {}),
@@ -9347,7 +9371,7 @@ export class Gateway {
               connection: service.view(c), ...(refreshed ? { refreshed: true } : {}), detail: refreshed
                 ? `You already asked for this: the same request (${c.id}) is in this task’s Approval requests${cards.get(c.id) === 'expired' ? ', asking again after its last sign-in did not finish' : ''}, now with your reason. Do not ask again; continue independent work, and the task resumes after sign-in.`
                 : c.offers?.length
-                ? `${await this.offeredText(c)} asked to allow it from this task’s Approval requests: only they (or the authorized agent they chose) decide. Continue independent work; the task resumes once it is allowed.`
+                ? `${await this.offeredText(c)} asked to allow it from this task’s Approval requests: only they (or the Authorizer they chose) decide. Continue independent work; the task resumes once it is allowed.`
                 : c.reconnects
                 ? 'The account’s owner is asked to sign in again from this task’s Approval requests; the account keeps working meanwhile. Continue independent work; the task resumes after sign-in.'
                 : 'A Connect button is available in this task’s Approval requests. Continue independent work; the task resumes after sign-in.' });
@@ -9424,8 +9448,8 @@ export class Gateway {
             }
             if (action === 'allow') {
               // A task's request answered with a person's own account: its owner
-              // decides, or the authorized agent they chose — never organization authority
-              // or the organization's authorized agent (wiki features/personal-items).
+              // decides, or the Authorizer they chose — never organization authority
+              // or the organization's Authorizer (wiki features/personal-items).
               if (method !== 'POST') return this.json(res, 405, { error: 'POST /api/connections/:id/allow {account?, action?: task|always|deny}' });
               const mine = ownerId ? await this.offersOf(org, c, ownerId) : [];
               const accountId = typeof b.account === 'string' && b.account ? b.account : c.offers?.length === 1 ? c.offers[0] : mine[0];
@@ -9433,7 +9457,7 @@ export class Gateway {
               const account = (await service.get(org, accountId));
               if (!account.ownerId || account.grantedConnectionId || account.ownerProjectId)
                 return this.json(res, 400, { error: 'Only a person’s own account is allowed this way; a project’s is used by its tasks already' });
-              // Its owner decides, or their authorized agent — only what the request asks of them, as their sharing lets it,
+              // Its owner decides, or their Authorizer — only what the request asks of them, as their sharing lets it,
               // and only while they still show it to the asking task's person (src/platform/authz/rules/requests.ts).
               const answer0 = b.action ?? 'task';
               const decider = await this.authz.principalOf(authRecord, token);
@@ -9497,7 +9521,7 @@ export class Gateway {
                 res.once('close', () => { if (!res.writableFinished) gone.abort(); });
                 return this.json(res, 200, await withTiming(trace, () => trace.measure('service.execution', () => service.execute(org, id, callerTaskId, projectId, String(b.tool ?? ''), b.arguments,
                   { role: authRecord.role ?? 'do', signal: gone.signal, asked: (card) => routeRequest(callerTaskId, card),
-                    // An account whose answer policy lets the project's authorized agent decide its app's questions (wiki features/mcp-elicitation).
+                    // An account whose answer policy lets the project's Authorizer decide its app's questions (wiki features/mcp-elicitation).
                     ...(typeof api.elicitationAvatar === 'function' ? { elicitationAvatar: (account: ServiceConnection) => api.elicitationAvatar(token, callerTaskId, account) } : {}) }),
                   undefined, undefined, toolFailed)));
               }
@@ -9534,7 +9558,7 @@ export class Gateway {
             } else if (callerTaskId && ['disconnect', 'dismiss'].includes(action) && method === 'POST' && !c.ownerId && c.taskId
               && OPEN_CONNECTION.includes(c.status) && (await maintains((await store.getTask(c.taskId))?.projectId))) {
               // A request of a project's task is also its maintainers' to decline or ignore —
-              // an autonomous project's authorized agent among them (wiki features/autonomy).
+              // an autonomous project's Authorizer among them (wiki features/autonomy).
               if (action === 'disconnect') {
                 const declined = await service.disconnect(org, id, `task:${callerTaskId}`);
                 if (c.taskId) await recordAvatarDecision(store, authRecord, { taskId: c.taskId, requestId: id }, 'disconnect', b.reason).catch(() => false);
@@ -10105,7 +10129,7 @@ export class Gateway {
           // Decided already: that is the answer, before whether this caller could have.
           if (asking && asking.status !== 'pending')
             return this.json(res, 409, { error: `credential request ${asking.id} was already ${await decidedText(store, asking)}; nothing to do` });
-          // A person's item is decided by its owner (or the authorized agent they chose)
+          // A person's item is decided by its owner (or the Authorizer they chose)
           // alone, never by organization authority (wiki features/personal-items).
           // The asking task's parent may still decline, and anyone it asks may Ignore.
           // Who decides is the engine's (src/platform/authz/rules/requests.ts): the same rule the
@@ -11017,7 +11041,7 @@ export class Gateway {
         }
       }
 
-      // ── a person's own vault items and the authorized agent deciding for them (wiki features/personal-items) ──
+      // ── a person's own vault items and the Authorizer deciding for them (wiki features/personal-items) ──
       const userVault = p.match(/^\/api\/user\/vault\/items(?:\/([^/]+)(\/reveal)?)?$/);
       if (userVault || p === '/api/user/personal-avatars') return this.personalVaultRoute(req, res, method, url, callerIdentity, userVault);
       const userConnection = p.match(/^\/api\/user\/connections(?:\/([^/]+))?$/);
@@ -11418,26 +11442,55 @@ export class Gateway {
       const organizationSettings = p.match(/^\/api\/organizations\/([^/]+)\/settings\/([^/]+)$/);
       if (organizationSettings) {
         const [_, organizationId, wf] = organizationSettings;
-        if (method === 'GET') return this.json(res, 200, (await globalSettingsFor(async (s, w) => (await store.getSettings(s, w)), wf!, organizationId)));
-        if (method === 'PUT') {
+        const scopeKey = `organization:${organizationId}`;
+        if (method === 'GET') {
+          res.setHeader('etag', recordEtag(await store.getSettings(scopeKey, wf!)));
+          return this.json(res, 200, (await globalSettingsFor(async (s, w) => (await store.getSettings(s, w)), wf!, organizationId)));
+        }
+        // PATCH changes only the fields it names (null: inherit again) and keeps
+        // the rest — what the console sends. PUT replaces the row (wholeRecordRefusal).
+        if (method === 'PUT' || method === 'PATCH') {
           const b = await this.body(req);
           const { rest: values, computer } = splitComputerValues(hostedSettingsValues(b.values ?? {}, this.deps.hosted === true));
+          const refused = method === 'PUT' ? wholeRecordRefusal(req, (await store.getSettings(scopeKey, wf!)), values) : undefined;
+          if (refused) return this.json(res, refused.status, refused.body);
           // The Computer is the organization's execution policy (§11). Save it
           // first: a refused provider must not leave half the form saved.
           const options = { hosted: this.deps.hosted === true, providerConnections: this.deps.providerConnections };
           try {
             if (computer) (await saveOrganizationComputer(store, organizationId!, computer.value, options));
-          } catch (error) { return this.json(res, 400, { error: error instanceof Error ? error.message : String(error) }); }
-          (await store.setSettings(`organization:${organizationId}`, wf!, values));
+            if (method === 'PUT') (await store.setSettings(scopeKey, wf!, values));
+            else (await store.patchSettings(scopeKey, wf!, values));
+          } catch (error) { return this.badRequest(res, error); }
           return this.json(res, 200, { ok: true });
         }
       }
       const gset = p.match(/^\/api\/settings\/global\/([^/]+)$/);
       if (gset) {
         const wf = gset[1]!;
-        if (method === 'GET') return this.json(res, 200, wf === 'timing' ? { enabled: (await this.cachedTimingEnabled()) } : (await globalSettingsFor(async (s, w) => (await store.getSettings(s, w)), wf)));
-        if (method === 'PUT') {
+        if (method === 'GET') {
+          res.setHeader('etag', recordEtag(await store.getSettings('global', wf)));
+          return this.json(res, 200, wf === 'timing' ? { enabled: (await this.cachedTimingEnabled()) } : (await globalSettingsFor(async (s, w) => (await store.getSettings(s, w)), wf)));
+        }
+        // These rows are each one card's own, saved whole and checked below:
+        // PATCH lays its fields over the stored row first.
+        const ownCard = ['timing', 'agent-queue', 'appearance'].includes(wf);
+        // PATCH changes only the fields it names (null: back to the default).
+        if (method === 'PATCH' && !ownCard) {
           const b = await this.body(req);
+          try {
+            (await store.patchSettings('global', wf, hostedSettingsValues(b.values ?? {}, this.deps.hosted === true)));
+          } catch (error) { return this.badRequest(res, error); }
+          return this.json(res, 200, { ok: true });
+        }
+        if (method === 'PUT' || method === 'PATCH') {
+          const b = await this.body(req);
+          if (method === 'PATCH') b.values = Object.fromEntries(Object.entries({ ...(await store.getSettings('global', wf)), ...b.values })
+            .filter(([key, value]) => value !== null && key !== 'revision'));
+          // Appearance always merges; timing's revision is the server's own.
+          const refused = method === 'PUT' && !['appearance', 'timing'].includes(wf)
+            ? wholeRecordRefusal(req, (await store.getSettings('global', wf)), b.values ?? {}) : undefined;
+          if (refused) return this.json(res, refused.status, refused.body);
           if (wf === 'timing' && typeof b.values?.enabled !== 'boolean') return this.json(res, 400, { error: 'enabled must be a boolean' });
           if (wf === 'agent-queue' && (!Number.isFinite(Number(b.values?.capacity)) || Number(b.values.capacity) < 1)) {
             return this.json(res, 400, { error: 'Concurrent agent turns must be at least 1' });
@@ -11468,22 +11521,30 @@ export class Gateway {
         if (method === 'GET') {
           const project = (await store.getProject(projectId));
           if (!project) return this.json(res, 404, { error: 'no project' });
+          res.setHeader('etag', recordEtag(await store.getSettings(projectId, wf)));
           return this.json(res, 200, (await projectSettingsFor(async (s, w) => (await store.getSettings(s, w)), project, wf)));
         }
-        if (method === 'PUT') {
+        // PATCH changes only the fields it names (null: inherit again) and keeps
+        // the rest — what the console sends. PUT replaces the row (wholeRecordRefusal).
+        if (method === 'PUT' || method === 'PATCH') {
           const b = await this.body(req);
           const { rest: values, computer } = splitComputerValues(hostedSettingsValues(b.values ?? {}, this.deps.hosted === true));
           const project = (await store.getProject(projectId));
           if (!project) return this.json(res, 404, { error: 'no project' });
+          const refused = method === 'PUT' ? wholeRecordRefusal(req, (await store.getSettings(projectId, wf)), values) : undefined;
+          if (refused) return this.json(res, refused.status, refused.body);
           // The Computer is the project's execution-policy override (§11); empty inherits the organization's.
           const options = { hosted: this.deps.hosted === true, providerConnections: this.deps.providerConnections };
           try {
             if (computer) (await saveProjectComputer(store, project, computer.value, options));
-          } catch (error) { return this.json(res, 400, { error: error instanceof Error ? error.message : String(error) }); }
-          (await store.setSettings(projectId, wf, values));
+            if (method === 'PUT') (await store.setSettings(projectId, wf, values));
+            else (await store.patchSettings(projectId, wf, values));
+          } catch (error) { return this.badRequest(res, error); }
           // Mirror bound-project fields into ProjectConfig for back-compat.
           const m = manifest(wf);
-          if (m) (await store.updateProjectConfig(projectId, settingsToProjectConfig(m, values)));
+          const saved = method === 'PUT' ? values
+            : { ...(await store.getSettings(projectId, '__common__')), ...(await store.getSettings(projectId, wf)) };
+          if (m) (await store.updateProjectConfig(projectId, settingsToProjectConfig(m, saved)));
           return this.json(res, 200, { ok: true });
         }
       }
@@ -12788,14 +12849,14 @@ export class Gateway {
   /**
    * Approve or deny a waiting spend as `caller`. An organization's or a
    * project's card is decided with `payment:write` there; a person's only by
-   * its owner — their own session or app grant — or the authorized agent they chose
+   * its owner — their own session or app grant — or the Authorizer they chose
    * for it, never organization authority (wiki features/personal-items §
    * Cards); the asking task's parent may still decline it. `always` (a
    * person's card) lets the asking task's person pay with it from now on.
    */
   private async decideSpend(token: string, caller: ScopedToken, identity: CallerIdentity, request: any,
     decision: 'approve' | 'deny', opts: { always?: boolean;
-      /** An authorized agent's one-sentence reason (avatar-decisions.ts); ignored from anyone else. */
+      /** An Authorizer's one-sentence reason (avatar-decisions.ts); ignored from anyone else. */
       reason?: unknown } = {}): Promise<{ status: number; body: Record<string, unknown> }> {
     const store = this.deps.store;
     if (!this.deps.paymentRegistry && !this.deps.payments) return { status: 503, body: { error: 'payments are unavailable' } };
@@ -12863,7 +12924,7 @@ export class Gateway {
   /**
    * `POST /api/payments/requests/:id/route`: a spend on a person's card that
    * asks them goes to them — their inbox — and, when the card lets their
-   * authorized agent decide, to the authorized agent they chose (called for them). Called by the
+   * Authorizer decide, to the Authorizer they chose (called for them). Called by the
    * asking task's own agent turn once; again, it changes nothing.
    */
   private async routeSpend(caller: ScopedToken, request: any): Promise<{ status: number; body: Record<string, unknown> }> {
@@ -12880,7 +12941,7 @@ export class Gateway {
     return { status: 200, body: routed ? { routed: true, ...routed } : { routed: true, again: true } };
   }
 
-  /** Ask a person's card's owner (their inbox; their authorized agent when the card says so), once per request. */
+  /** Ask a person's card's owner (their inbox; their Authorizer when the card says so), once per request. */
   private async routeToOwner(request: any, card: import('../autonomy/payments.js').Card): Promise<{ audience: string[]; avatarId?: string } | undefined> {
     const key = `spend-routed:${request.id}`;
     if (await this.deps.store.kvGet(key)) return undefined;
@@ -12898,7 +12959,7 @@ export class Gateway {
    *   another person to let it use their relay (its own agent, or whoever may
    *   edit it);
    * - `POST /api/relay/requests/:id/allow {always?, reason?}` | `/deny {reason?}`: only the
-   *   relay's owner, or the authorized agent they chose, decides (reason: its one sentence).
+   *   relay's owner, or the Authorizer they chose, decides (reason: its one sentence).
    */
   private async relayRoute(req: http.IncomingMessage, res: http.ServerResponse, method: string, p: string,
     identity: CallerIdentity, token: string, authRecord: ScopedToken) {
@@ -13057,7 +13118,7 @@ export class Gateway {
    * `/api/user/vault/items[/:id[/reveal]]` and `/api/user/personal-avatars`:
    * a person's own vault. Their session or app grant (the CLI) does
    * everything; an agent acting for them may add a private item, rotate or
-   * narrow, never widen who reaches one, reveal one or choose their authorized agent.
+   * narrow, never widen who reaches one, reveal one or choose their Authorizer.
    */
   private async personalVaultRoute(req: http.IncomingMessage, res: http.ServerResponse, method: string, url: URL,
     identity: CallerIdentity, match: RegExpMatchArray | null) {
@@ -13086,7 +13147,7 @@ export class Gateway {
         if (!interactive) return onlyYou('choose who decides for your items');
         const b = await this.body(req);
         if (typeof b.organizationId !== 'string') return this.json(res, 400, { error: 'organizationId required' });
-        if (b.avatarId !== null && typeof b.avatarId !== 'string') return this.json(res, 400, { error: 'avatarId must be an authorized agent task id or null' });
+        if (b.avatarId !== null && typeof b.avatarId !== 'string') return this.json(res, 400, { error: 'avatarId must be an Authorizer task id or null' });
         await setPersonalAvatar(store, userId, b.organizationId, b.avatarId);
         return this.json(res, 200, { organizationId: b.organizationId, avatarId: b.avatarId });
       }
@@ -13275,12 +13336,12 @@ export class Gateway {
       const item = raised.itemId ? await vault.get(raised.itemId) : undefined;
       await this.deps.api.tellParentOf(args.taskId, { credential: raised, label: item?.label ?? raised.domain ?? raised.name ?? 'credential' });
     }
-    // An autonomous project's authorized agent decides it when it may (wiki features/autonomy).
+    // An autonomous project's Authorizer decides it when it may (wiki features/autonomy).
     // Best effort: people are told of the request either way, so a failure to call
-    // the authorized agent in never refuses the agent's request.
+    // the Authorizer in never refuses the agent's request.
     if (raised && typeof this.deps.api?.routeCredentialRequest === 'function')
       await this.deps.api.routeCredentialRequest(token, raised).catch((error: unknown) =>
-        console.warn(`[autonomy] could not route credential request ${raised.id} to the authorized agent:`, error instanceof Error ? error.message : error));
+        console.warn(`[autonomy] could not route credential request ${raised.id} to the Authorizer:`, error instanceof Error ? error.message : error));
     return decision;
   }
 
@@ -14338,7 +14399,7 @@ export class Gateway {
    * caller or — with `task=<id>` — for that task as its next turn holds it;
    * `avatar=<id>` (may the caller, or `task`, call it in); `request=<kind>:<id>`
    * with `verb` (approve | deny | dismiss). It explains only what the caller
-   * may see: another task, an authorized agent or a request it cannot read is "not found".
+   * may see: another task, an Authorizer or a request it cannot read is "not found".
    */
   private async explainAuthorization(reader: Principal, token: string, url: URL): Promise<{ status: number; body: unknown }> {
     const store = this.deps.store;
@@ -14360,7 +14421,7 @@ export class Gateway {
     }
     if (avatarId) {
       const avatar = await store.getAvatar(avatarId);
-      if (!avatar || !(await readable(avatarId))) return { status: 404, body: { error: `no authorized agent ${avatarId} you can see` } };
+      if (!avatar || !(await readable(avatarId))) return { status: 404, body: { error: `no Authorizer ${avatarId} you can see` } };
       const { avatarEnabled } = await import('../platform/avatars.js');
       const task = subject ? await store.getTask(subject) : undefined;
       const person = task ? (await store.taskPersonUserId(task.id)) ?? null : undefined;
@@ -14793,6 +14854,29 @@ function normalizeConfig(
     return { ...config, repos: config.repos.filter(Boolean).map(expandPath) };
   }
   return config;
+}
+
+/** A stored record's version, as its GET reports it (ETag). A whole-record PUT
+ * that carries it as If-Match replaces the record only if nobody changed it since. */
+function recordEtag(record: unknown): string {
+  return `"${crypto.createHash('sha256').update(JSON.stringify(record ?? {})).digest('base64url').slice(0, 22)}"`;
+}
+
+/** Why a whole-record PUT may not replace `stored` with `values`, or undefined
+ * to let it. With If-Match it must name the version it read (412 otherwise).
+ * Without one it may not leave out a key the record holds: a client that never
+ * loaded a field (an old console, a form saved before it loaded) would remove it
+ * (2026-12-07: an organization's base and target branch). PATCH changes only
+ * the fields it names; null clears one. */
+function wholeRecordRefusal(req: http.IncomingMessage, stored: Record<string, unknown> | undefined,
+  values: Record<string, unknown>): { status: number; body: Record<string, unknown> } | undefined {
+  const ifMatch = req.headers['if-match'];
+  if (ifMatch) return ifMatch === '*' || ifMatch === recordEtag(stored) ? undefined
+    : { status: 412, body: { error: 'These settings changed since you loaded them. Reload and try again.' } };
+  const left = Object.keys(stored ?? {}).filter((key) => !Object.prototype.hasOwnProperty.call(values, key));
+  return left.length ? { status: 409, body: {
+    error: `This save would remove ${left.join(', ')}, which it did not include. Reload the page and try again. To clear a setting, send PATCH with it set to null; to replace every field, send PUT with If-Match set to the ETag from GET.`,
+    left } } : undefined;
 }
 
 function hostedSettingsValues(values: Record<string, unknown>, hosted: boolean): Record<string, unknown> {

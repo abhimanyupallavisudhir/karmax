@@ -23,8 +23,8 @@ import { findFreePortFrom } from '../src/util/ports.js';
  * A person's own app accounts (wiki features/personal-items § App
  * connections): who reaches each (visible in the organization, or only their
  * tasks), whose tasks use it at once, and who allows the rest — its owner or
- * the authorized agent they chose, never an Administrator, a Super-administrator or the
- * organization's authorized agent. tavya picks the account for a need in order: the
+ * the Authorizer they chose, never an Administrator, a Super-administrator or the
+ * organization's Authorizer. tavya picks the account for a need in order: the
  * task's own, its person's, the project's, then another member's.
  */
 let directory: string;
@@ -76,7 +76,7 @@ async function person(userId: string, projectId?: string) {
   const caps = await authorization.capabilities(`user:${userId}`, projectId, org);
   return (await tokens.mintPrincipal(`user:${userId}`, caps, projectId, undefined, org)).token;
 }
-/** A task's agent; `principal` an authorized agent's (`avatar:<id>`) for its fork. */
+/** A task's agent; `principal` an Authorizer's (`avatar:<id>`) for its fork. */
 async function agent(taskId: string, userId: string, principal = `user:${userId}`) {
   const caps = await authorization.capabilities(`user:${userId}`, shop.id, org);
   return (await tokens.mint({ taskId, profileId: 'do', role: 'do', principal, projectId: shop.id,
@@ -135,7 +135,7 @@ describe('a person’s own app account', () => {
     expect(todo).toMatchObject({ title: expect.stringMatching(/^Let your task #\d+ use your abhi mail account\?$/), mayDecide: true });
   });
 
-  it('visible: another member’s task may ask for it, and only its owner allows it — not admins, Super-administrators or the organization’s authorized agent', async () => {
+  it('visible: another member’s task may ask for it, and only its owner allows it — not admins, Super-administrators or the organization’s Authorizer', async () => {
     const id = await account('abhi');
     const janes = await task('jane');
     const asker = await agent(janes, 'jane');
@@ -151,7 +151,7 @@ describe('a person’s own app account', () => {
     const todo = (await api.listTodos(await person('owner', shop.id), janes)).items.find((item: any) => item.kind && String(item.id).includes(card));
     expect(todo).toMatchObject({ title: expect.stringMatching(/^Let Jane’s task #\d+ use Abhimanyu’s abhi mail account\?$/), mayDecide: false, waitingOn: 'Abhimanyu' });
 
-    const judge = await task('owner', 'Org authorized agent', { avatar: { callableBy: ['@everyone'], roles: ['confirm'] } });
+    const judge = await task('owner', 'Org Authorizer', { avatar: { callableBy: ['@everyone'], roles: ['confirm'] } });
     for (const token of [await person('owner'), await person('admin'), await person('jane'),
       await agent(await task('owner', 'decide'), 'owner', `avatar:${judge}`), await agent(await task('abhi'), 'abhi')]) {
       const refused = await call(token, 'POST', `/api/connections/${card}/allow?organizationId=${org}`, { account: id });
@@ -193,14 +193,14 @@ describe('a person’s own app account', () => {
     expect((await ask(await agent(await task('abhi'), 'abhi'))).body).toMatchObject({ status: 'connected', connection: { id } });
   });
 
-  it('the authorized agent its owner chose decides when the account lets it, never the project’s or organization’s', async () => {
+  it('the Authorizer its owner chose decides when the account lets it, never the project’s or organization’s', async () => {
     const id = await account('abhi', { sharing: { ...DEFAULT_SHARING, decides: 'avatar' } });
-    const avatar = await task('abhi', 'Abhi’s authorized agent', { avatar: { callableBy: [], roles: ['confirm'] } });
+    const avatar = await task('abhi', 'Abhi’s Authorizer', { avatar: { callableBy: [], roles: ['confirm'] } });
     const called = vi.spyOn(api as any, 'callAvatar').mockResolvedValue(true);
     // Not chosen yet: nobody is called, and its fork may not decide.
     const first = (await ask(await agent(await task('jane'), 'jane'))).body.connection.id;
     expect(called).not.toHaveBeenCalled();
-    // The fork tavya starts for Abhi's authorized agent to decide (callAvatar(…, 'decide', {person: 'abhi'})).
+    // The fork tavya starts for Abhi's Authorizer to decide (callAvatar(…, 'decide', {person: 'abhi'})).
     const fork = await agent(await task('abhi', 'decide', { _avatarRole: 'decide', _authorization: { calledFor: 'abhi' } }), 'abhi', `avatar:${avatar}`);
     expect((await call(fork, 'POST', `/api/connections/${first}/allow?organizationId=${org}`, { account: id })).status).toBe(403);
     await setPersonalAvatar(store, 'abhi', org, avatar);
@@ -213,7 +213,7 @@ describe('a person’s own app account', () => {
     expect(prompt).toContain(`POST /api/connections/${second}/allow?organizationId=${org}`);
     const decided = await call(fork, 'POST', `/api/connections/${second}/allow?organizationId=${org}`, { account: id });
     expect(decided.body).toMatchObject({ status: 'active', grantedBy: `avatar:${avatar}` });
-    // Its grant holds only while Abhi keeps that authorized agent.
+    // Its grant holds only while Abhi keeps that Authorizer.
     const janes = (await store.getTask(decided.body.taskId))!.id;
     const asker = await agent(janes, 'jane');
     expect((await run(asker, second)).status).toBe(200);
@@ -221,12 +221,12 @@ describe('a person’s own app account', () => {
     expect((await run(asker, second)).body.error).toMatch(/no longer decides/);
   });
 
-  it('an app’s questions on a person’s account go to the authorized agent they chose, never the project’s judge', async () => {
+  it('an app’s questions on a person’s account go to the Authorizer they chose, never the project’s judge', async () => {
     const janes = await task('jane');
     const token = await agent(janes, 'jane');
     const route = api.elicitationAvatar(token, janes, { ownerId: 'abhi', label: 'Gmail' });
     expect(await route.judge()).toBeUndefined();
-    const avatar = await task('abhi', 'Abhi’s authorized agent', { avatar: { callableBy: [], roles: ['confirm'] } });
+    const avatar = await task('abhi', 'Abhi’s Authorizer', { avatar: { callableBy: [], roles: ['confirm'] } });
     await setPersonalAvatar(store, 'abhi', org, avatar);
     const called = vi.spyOn(api as any, 'callAvatar').mockResolvedValue(true);
     const chosen = api.elicitationAvatar(token, janes, { ownerId: 'abhi', label: 'Gmail' });
@@ -333,9 +333,9 @@ describe('review fixes', () => {
     expect((await run(await agent(janes, 'jane'), card)).body.error).toMatch(/no longer a member/);
   });
 
-  it('the owner’s authorized agent cannot allow an account its owner has since made Only my tasks', async () => {
+  it('the owner’s Authorizer cannot allow an account its owner has since made Only my tasks', async () => {
     const id = await account('abhi', { sharing: { ...DEFAULT_SHARING, decides: 'avatar' } });
-    const avatar = await task('abhi', 'Abhi’s authorized agent', { avatar: { callableBy: [], roles: ['confirm'] } });
+    const avatar = await task('abhi', 'Abhi’s Authorizer', { avatar: { callableBy: [], roles: ['confirm'] } });
     await setPersonalAvatar(store, 'abhi', org, avatar);
     vi.spyOn(api as any, 'callAvatar').mockResolvedValue(true);
     const card = (await ask(await agent(await task('jane'), 'jane'))).body.connection.id;
@@ -373,17 +373,17 @@ describe('review fixes', () => {
     expect(declined.body).toMatchObject({ status: 'denied' });
   });
 
-  it('the project’s authorized agent is not called for a request offering people’s accounts, though it is for others', async () => {
+  it('the project’s Authorizer is not called for a request offering people’s accounts, though it is for others', async () => {
     const { JUDGE_TEMPLATE_ID } = await import('../src/domain/judge.js');
     // (Callable by @project: Jane is one of its people.)
     await store.setProjectMembership(shop.id, { kind: 'user', userId: 'jane' }, 'member');
     await api.runStoreTask(await person('owner', shop.id), shop.id, JUDGE_TEMPLATE_ID);
     const called = vi.spyOn(api as any, 'callAvatar').mockResolvedValue(true);
-    // No account anywhere: the project's authorized agent is asked (the control).
+    // No account anywhere: the project's Authorizer is asked (the control).
     await ask(await agent(await task('jane'), 'jane'), { toolkit: 'slack' });
     expect(called).toHaveBeenCalledTimes(1);
     expect(called.mock.calls[0]![1]).toBe('decide');
-    // Abhi's Gmail offered: nobody's authorized agent but his own would be, and he chose none.
+    // Abhi's Gmail offered: nobody's Authorizer but his own would be, and he chose none.
     await account('abhi');
     const offered = (await ask(await agent(await task('jane'), 'jane'))).body.connection;
     expect(offered.offers).toHaveLength(1);

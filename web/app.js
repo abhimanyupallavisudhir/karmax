@@ -3056,12 +3056,12 @@ function resumeChosenInner(rf, task) {
   const link = t && projectById(t.projectId)
     ? `<a class="af-resume-source" data-spa href="${esc(taskUrl(t.id, t))}" title="Open the source task">${esc(ref)}</a>`
     : esc(ref);
-  // A fork of an authorized agent starts from its authorization, granted without
+  // A fork of an Authorizer starts from its authorization, granted without
   // approval; the form's controls can only lower it.
   const grants = t ? previousGrantsSummary(t) : '';
-  return `<span class="af-resume-label">⑂ forking ${esc(source)} of ${link}${avatar ? ` <span class="chip avatar-chip" title="${esc(conceptText('avatar'))}">✦ Authorized agent</span>` : ''}</span><button type="button" class="af-resume-clear" title="Clear">✕</button>${grants
+  return `<span class="af-resume-label">⑂ forking ${esc(source)} of ${link}${avatar ? ` <span class="chip avatar-chip" title="${esc(conceptText('avatar'))}">✦ Authorizer</span>` : ''}</span><button type="button" class="af-resume-clear" title="Clear">✕</button>${grants
     ? avatar
-      ? `<label class="af-resume-reauth" hidden title="Granted from this authorized agent without approval. Lower it in Authorization and Vault credentials to give the fork less."><input type="checkbox" class="af-resume-reauthorize"> Its authorization <span class="af-resume-reauth-summary">${esc(grants)}</span></label>`
+      ? `<label class="af-resume-reauth" hidden title="Granted from this Authorizer without approval. Lower it in Authorization and Vault credentials to give the fork less."><input type="checkbox" class="af-resume-reauthorize"> Its authorization <span class="af-resume-reauth-summary">${esc(grants)}</span></label>`
       : `<label class="af-resume-reauth" hidden title="Start this fork with the grants the source task ended with — its authorization and the vault credentials it held, including those approved while it ran — instead of the defaults. You can still adjust them in Authorization and Vault credentials."><input type="checkbox" class="af-resume-reauthorize"> Re-authorize previous grants? <span class="af-resume-reauth-summary">${esc(grants)}</span></label>`
     : ''}${t && (t.lastView?.status || t.status) !== 'done'
     ? `<label class="af-resume-dependency" hidden title="Wait for this source task to complete successfully before starting."><input type="checkbox" class="af-resume-add-dependency" data-task-id="${esc(rf.taskId)}"> Also add as dependency?</label>`
@@ -3084,7 +3084,7 @@ function previousTaskGrants(task) {
     credentialGrantIds: (ended?.credentialGrants ?? stored.capabilities ?? [])
       .filter((c) => c.startsWith('use-credential:item:')).map((c) => c.slice('use-credential:item:'.length)),
     credentialPolicies: JSON.parse(JSON.stringify(ended?.credentialPolicies ?? stored.credentialPolicies ?? {})),
-    // An authorized agent's forks share its cards and budget (wiki features/avatars).
+    // An Authorizer's forks share its cards and budget (wiki features/avatars).
     ...(task.params.avatar && task.params.paymentPolicy ? { paymentPolicy: JSON.parse(JSON.stringify(task.params.paymentPolicy)) } : {}),
   };
 }
@@ -3881,7 +3881,7 @@ async function chooseAuthorizationGrant(projectId, authorization, targetLabel = 
     ...targets.users.map((user) => ({ value: user.selector, label: user.name || user.email || user.id,
       detail: user.name && user.email ? user.email : '', kind: 'person' })),
     ...targets.teams.map((team) => ({ value: team.selector, label: team.name, detail: `Team · ${count(team.eligibleUserIds)}`, kind: 'team' })),
-    ...targets.avatars.map((avatar) => ({ value: avatar.selector, label: avatar.name, detail: 'Authorized agent', kind: 'avatar' })),
+    ...targets.avatars.map((avatar) => ({ value: avatar.selector, label: avatar.name, detail: 'Authorizer', kind: 'avatar' })),
     ...targets.special.filter((item) => item.selector !== targets.summon).map((item) => ({ value: item.selector,
       label: SUMMON_GROUP_LABELS[item.selector] || item.selector, detail: `${item.selector} · ${count(item.eligibleUserIds)}`, kind: 'group' })),
   ];
@@ -4180,7 +4180,7 @@ function wireAgentBox(box) {
     if (avatar) {
       if (summary.dataset.own === undefined) summary.dataset.own = summary.textContent;
       summary.textContent = `✦ ${avatar.name}’s`;
-      summary.title = `Acts with authorized agent ${avatar.name}’s authorization unless you give it less`;
+      summary.title = `Acts with Authorizer ${avatar.name}’s authorization unless you give it less`;
     } else if (summary.dataset.own !== undefined) {
       summary.textContent = summary.dataset.own;
       delete summary.dataset.own;
@@ -5511,6 +5511,8 @@ function providerBillingFix(text) {
     ?? [PROVIDER_BILLING[2], PROVIDER_BILLING[0], PROVIDER_BILLING[1]].find(([, named]) => named.test(text));
   return found ? { label: `Add ${found[2]} credits`, href: found[3], external: true } : null;
 }
+// A bigger computer for the task: its Parameters, where its size is.
+function biggerComputerFix(taskId) { return { label: 'Bigger computer', href: taskUrl(taskId, null, 'parameters') }; }
 function setupFixes(text, projectId, taskId) {
   const raw = String(text || '');
   const settings = globalRoute('organization');
@@ -5584,7 +5586,7 @@ function setupFixes(text, projectId, taskId) {
   if (/waiting ahead of this one for \S+'s |\S+'s? disks take \d+ of (?:their|its) \d+ GB/.test(raw)) return [own];
   // The task's computer ran out of memory: a bigger one, in its Parameters.
   if (taskId && /more memory than it has|ran out of memory and was stopped|out of memory: killed process/i.test(raw))
-    return [{ label: 'Bigger computer', href: taskUrl(taskId, null, 'parameters') }];
+    return [biggerComputerFix(taskId)];
   // Otherwise: the places it names.
   return namedPlaces(raw, projectId, taskId);
 }
@@ -6772,7 +6774,7 @@ const LIST_RELOAD_EVENTS = new Set([
   'repository-access.approval-requested',
   'repository-access.approval-resolved',
   'mcp.elicitation-requested', 'mcp.elicitation-resolved', 'mcp.elicitation-dismissed',
-  // An authorized agent called in to decide a request, or its task ended (src/platform/avatar-decisions.ts).
+  // An Authorizer called in to decide a request, or its task ended (src/platform/avatar-decisions.ts).
   'avatar.decision-called', 'avatar.decision-missing',
   // A task started or stopped waiting for a machine (its runner lease): rows read it from the server.
   'world.machine-wait',
@@ -8696,14 +8698,14 @@ function storeInstalledRoute(item, projectId) {
   return item.installed.length === 1 ? taskUrl(item.installed[0], taskRecord(item.installed[0]) || { projectId })
     : listRoute(projectBase(projectId), `store:${item.id} is:series`);
 }
-// The project's authorized agent (src/domain/judge.ts): one per project, saved rather than run.
+// The project's Authorizer (src/domain/judge.ts): one per project, saved rather than run.
 function storeItemIsAvatar(item) { return !!item?.task?.params?.avatar; }
 // Kept rather than run: what it installed is there to open.
 function storeItemKept(item) { return item.repeatable || storeItemIsAvatar(item); }
 function organizationCeoProjectId(organizationId = S.organizationId) {
   return (S.projects || []).find((p) => p.organizationId === organizationId && p.coordinator)?.id || null;
 }
-// Where the authorized agent decides, as the store says it: its CEO project's is the whole organization's.
+// Where the Authorizer decides, as the store says it: its CEO project's is the whole organization's.
 function judgeWhereLabel(project) { return project?.coordinator ? 'Whole organization' : project?.name || ''; }
 // "A specific project": the one new tasks go to, unless that is the CEO project.
 function judgeProjectChoice(organizationId = S.organizationId) {
@@ -8711,7 +8713,7 @@ function judgeProjectChoice(organizationId = S.organizationId) {
   return preferred && !preferred.coordinator && preferred.organizationId === organizationId ? preferred.id
     : ordinaryProjectForOrganization(organizationId)?.id || null;
 }
-// The store authorized agent form's first question, in its head: the whole organization
+// The store Authorizer form's first question, in its head: the whole organization
 // (its CEO project) or a specific project (then, and only then, which one).
 // The route's project answers it; an answer there is no project for is off.
 function judgeWhereHtml(project) {
@@ -8725,7 +8727,7 @@ function judgeWhereHtml(project) {
     </span>${organization ? '' : projectPickerHtml('tf-project', project.id, true, (p) => !p.coordinator)}`;
 }
 // The project a store row is about: on the organization home, the
-// organization's authorized agent is its CEO project's, and every other row's project is chosen.
+// organization's Authorizer is its CEO project's, and every other row's project is chosen.
 function storeItemProjectId(item) {
   return S.tab === 'home' && storeItemIsAvatar(item) ? organizationCeoProjectId() || storeProjectId() : storeProjectId();
 }
@@ -8748,7 +8750,7 @@ function storeAsksProject() {
 }
 function storeRowHtml(listed) {
   const avatar = storeItemIsAvatar(listed);
-  // On the organization home the authorized agent is the organization's (its CEO
+  // On the organization home the Authorizer is the organization's (its CEO
   // project's) until asked otherwise; with no CEO project it can only be a
   // project's, chosen like any other row's.
   const ceo = avatar && S.tab === 'home' ? organizationCeoProjectId() : null;
@@ -8767,7 +8769,7 @@ function storeRowHtml(listed) {
   const where = avatar && !home && !asksWhere ? projectById(projectId) : null;
   const whereTip = !where ? '' : where.coordinator ? 'In the CEO project: it decides for the whole organization'
     : S.tab === 'home' ? `In ${where.name}, the only project` : `In ${where.name}, the project you are in`;
-  // The project's authorized agent, once there, opens itself: there is only ever one.
+  // The project's Authorizer, once there, opens itself: there is only ever one.
   const href = avatar && installed ? storeInstalledRoute(item, projectId) : storeTaskRoute(projectId, item.id);
   const link = home ? `<a class="row-link" href="${esc(href)}" data-store-choose="${esc(item.id)}" draggable="false" tabindex="-1" aria-hidden="true"></a>`
     : `<a class="row-link" data-spa href="${esc(href)}" draggable="false" tabindex="-1" aria-hidden="true"></a>`;
@@ -8799,7 +8801,7 @@ async function applyStoreTaskRoute(projectId, id, routeIsCurrent) {
     toast('Not in the Task store', true);
     return go(listRoute(projectBase(projectId), STORE_VIEW_QUERY), { replace: true });
   }
-  // A second install of the project's authorized agent opens the one it has.
+  // A second install of the project's Authorizer opens the one it has.
   if (storeItemIsAvatar(item) && item.installed?.length) return go(storeInstalledRoute(item, projectId), { replace: true });
   const carried = carriedStoreForm?.projectId === projectId && carriedStoreForm.id === id ? carriedStoreForm.params : null;
   carriedStoreForm = null;
@@ -8844,7 +8846,7 @@ function storeViewHtml() {
 // in place of the search). The default view loads it alongside, to recommend from.
 function taskStoreForQuery() {
   if (isStoreQuery(S.search)) {
-    // On the organization home the authorized agent row is the CEO project's.
+    // On the organization home the Authorizer row is the CEO project's.
     const ceo = S.tab === 'home' ? organizationCeoProjectId() : null;
     return Promise.all([loadTaskStore(storeProjectId(), { force: true }), ceo && ceo !== storeProjectId() ? loadTaskStore(ceo, { force: true }) : false])
       .then((changed) => changed.some(Boolean));
@@ -8876,7 +8878,7 @@ async function dismissStoreRecs(projectId) {
 function storeRecsHtml() {
   const projectId = storeProjectId();
   if (S.tab === 'inbox' || viewIdForQuery(S.search) !== FOR_ME_VIEW || !projectId || !S.preferences || storeRecsDismissed(projectId)) return '';
-  // An authorized agent is at your own risk: there to take, never recommended.
+  // An Authorizer is at your own risk: there to take, never recommended.
   const items = (S.taskStore?.[projectId] || []).filter((item) => !item.installed?.length && !storeItemIsAvatar(item));
   // Only what can run now: the rest wait in the store, and the one thing most of
   // them lack (a GitHub repository) is said once, not on every row.
@@ -8908,7 +8910,7 @@ function wireTaskStore() {
 async function runStoreItem(projectId, id, button) {
   const item = (S.taskStore?.[projectId] || []).find((candidate) => candidate.id === id);
   const avatar = storeItemIsAvatar(item);
-  // Installing an authorized agent says what it risks first, as making one does.
+  // Installing an Authorizer says what it risks first, as making one does.
   if (avatar && !(await confirmAvatar({ judge: true }))) return;
   if (button) button.disabled = true;
   try {
@@ -8920,7 +8922,7 @@ async function runStoreItem(projectId, id, button) {
     const run = item?.runOnInstall ? await newestRun(task.id) : null;
     if (run) { toast('Installed'); go(taskUrl(run.id, run)); }
     else if (storeItemKept(item || {})) {
-      // A project's authorized agent installed from the organization home is not the row's: say where it went.
+      // A project's Authorizer installed from the organization home is not the row's: say where it went.
       const elsewhere = avatar && S.tab === 'home' && projectId !== organizationCeoProjectId();
       toast(elsewhere ? `Installed in ${projectById(projectId)?.name || 'the project'}` : 'Installed', false,
         elsewhere ? { label: 'Open', fn: () => go(taskUrl(task.id, task)) } : undefined);
@@ -8933,7 +8935,7 @@ async function runStoreItem(projectId, id, button) {
     showTaskError(e, projectId);
   }
 }
-// The store authorized agent's first question on the organization home: the whole
+// The store Authorizer's first question on the organization home: the whole
 // organization (its CEO project) or a specific project — and only then which.
 // A project that has one already opens it.
 function chooseJudgeWhere(id, button) {
@@ -9253,7 +9255,7 @@ function awaitingApprovalStatus() {
 }
 /** Saved as an Avatar without running: it rests in the Avatar stage, editable like a draft. */
 function restingAvatar(t) { return !!t?.params?.avatar && !!t.params.draft && !t.lastView; }
-const avatarChip = () => `<span class="chip avatar-chip" title="${esc(conceptText('avatar'))}">✦ Authorized agent</span>`;
+const avatarChip = () => `<span class="chip avatar-chip" title="${esc(conceptText('avatar'))}">✦ Authorizer</span>`;
 
 function unreadRow(t) { return taskHasUnreadAsk(t.id) ? ' unread' : ''; }
 // How many items of its Status card are new to the reader (wiki features/task-status § Unseen).
@@ -9385,7 +9387,7 @@ let rowAskEpoch = 0; // a stream that dropped may have missed some
 const rowAnswering = new Set(); // request ids whose answer is on its way
 const rowAnswered = new Set(); // and answered: gone from the row before its reload says so
 function rowDecisionKey(t) { return `${t.lastView?.pendingDecisions ?? ''}:${rowAskVersions.get(t.id) ?? 0}:${rowAskEpoch}`; }
-// (`avatar.decision-called|missing`: an authorized agent called in to decide one of its requests, or it left one to people, src/platform/avatar-decisions.ts.)
+// (`avatar.decision-called|missing`: an Authorizer called in to decide one of its requests, or it left one to people, src/platform/avatar-decisions.ts.)
 const ROW_ASK_EVENT = /\.approval-(?:requested|resolved|dismissed)$|^connection\.(?:requested|resolved|updated|dismissed)$|^avatar\.decision-(?:called|missing)$/;
 function noteRowAskEvent(ev) {
   if (ev.taskId && ROW_ASK_EVENT.test(ev.type || '')) rowAskVersions.set(ev.taskId, (rowAskVersions.get(ev.taskId) ?? 0) + 1);
@@ -10393,7 +10395,7 @@ function wireTasksView() {
       ev.stopPropagation();
       // Deleting a draft is a hard delete with no undo, so confirm first.
       const record = taskRecord(b.dataset.deldraft);
-      const kind = restingAvatar(record) ? 'Authorized agent' : 'draft';
+      const kind = restingAvatar(record) ? 'Authorizer' : 'draft';
       if (!confirm(`Delete ${kind} "${record?.title || `this ${kind}`}"? This cannot be undone.`)) return;
       if (await deleteDraft(b.dataset.deldraft)) toast(`${kind[0].toUpperCase()}${kind.slice(1)} removed`);
     }),
@@ -11570,7 +11572,7 @@ function taskFormTitle(draft) {
     return `<span class="task-num">#${draft.num}</span> ${statusHtml(triggerSummary(p.triggers) || 'Waiting for trigger', 'waiting', { title: 'Starts by itself when its trigger fires' })}`;
   if (awaitingApproval(draft) && draft.num != null)
     return `<span class="task-num">#${draft.num}</span> ${awaitingApprovalStatus()}`;
-  return !draft ? 'New task' : p.triggerState === 'armed' || isSeries(p) ? 'Edit task' : restingAvatar(draft) ? 'Edit authorized agent' : 'Edit draft';
+  return !draft ? 'New task' : p.triggerState === 'armed' || isSeries(p) ? 'Edit task' : restingAvatar(draft) ? 'Edit Authorizer' : 'Edit draft';
 }
 
 // ── title field (wiki features/task-titles) ──────────────────────────────────
@@ -11802,7 +11804,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
   const templateEdit = opts?.templateEdit || null;
   const seed = draft ? null : templateEdit?.template || opts?.template || null;
   const store = draft ? null : opts?.store || null;
-  // The project's authorized agent (src/domain/judge.ts): saved, never run, it says what it does.
+  // The project's Authorizer (src/domain/judge.ts): saved, never run, it says what it does.
   const judgeForm = !!(values.avatar && values.judge);
   // Priority and tags: a task's own once it has an id; until then a
   // template's (its tags where this project has them), applied on create.
@@ -11887,7 +11889,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
         <span>Vault credentials</span><span class="tf-vault-count" id="tf-vault-count">Loading…</span></button></div>
       ${taskPaymentsHtml('tf-payments')}
     </div>`;
-  // The authorized agent row; the project's authorized agent's comes first, under its instructions:
+  // The Authorizer row; the project's Authorizer's comes first, under its instructions:
   // what it can and does is the point of it, and nothing else of it runs.
   const avatarSectionTag = `<section class="tf-section tf-avatar">${avatarSectionHtml(values.avatar, judgeForm
     ? { duties: values.judge, can: store?.can || judgeCanText({ ...selectedAuthorization, capabilities: draft?.params?._authorization?.capabilities }) }
@@ -11970,7 +11972,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
           ${judgeForm ? '' : `<button class="btn" id="tf-draft" title="${esc(conceptText('draft'))}">${editInPlace ? 'Return to draft' : 'Save draft'}</button>`}`}
           <button class="btn primary" id="tf-queue">${templateEdit ? 'Save template' : editInPlace ? 'Save' : judgeForm ? (store ? 'Install' : 'Save')
             : store?.repeatable && values.repeatable ? 'Install' : 'Run task'}<span class="kbd">${esc(fmtKeys(SEND_KEYS))}</span></button>
-          ${judgeForm || templateEdit ? '' : `<button class="btn" id="tf-save-avatar" hidden title="Saved, never run: its forks act for it">Save as authorized agent<span class="kbd">${esc(fmtKeys(SEND_KEYS))}</span></button>`}
+          ${judgeForm || templateEdit ? '' : `<button class="btn" id="tf-save-avatar" hidden title="Saved, never run: its forks act for it">Save as Authorizer<span class="kbd">${esc(fmtKeys(SEND_KEYS))}</span></button>`}
         </div>
       </div>
     </div>`;
@@ -11995,7 +11997,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
     const hadAttachments = formImages.length + formFiles.length > 0;
     // A store task keeps what it is (its triggers, title, store link) and your prompt.
     const edited = store ? formState().body : {};
-    // The store authorized agent's words and authority are its new place's; what you chose
+    // The store Authorizer's words and authority are its new place's; what you chose
     // (what it does, who may call it, instructions you rewrote) comes along.
     const storeParams = !store ? null : judgeForm
       ? { judge: readJudgeSection($('#tf-body')), avatar: { ...seedParams.avatar, ...readAvatarSection($('#tf-body')) },
@@ -12003,7 +12005,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
       : { ...seedParams, triggers: edited.triggers, repeatable: edited.repeatable,
         ...(promptName && carried.trim() ? { [promptName]: carried } : {}) };
     clearTimeout(saveTimer);
-    // The CEO project is where the organization's authorized agent goes, not where new tasks
+    // The CEO project is where the organization's Authorizer goes, not where new tasks
     // do: leaving a project for it remembers that project, which "A specific
     // project" then comes back to.
     if (!projectById(nextProjectId)?.coordinator) rememberNewTaskProject(nextProjectId);
@@ -12030,7 +12032,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
       ...(opts?.share ? { share: { ...opts.share, text: carried.trim() } } : {}) });
   };
   wireProjectPicker($('#tf-project'), moveForm);
-  // The store authorized agent's "Whole organization or a specific project?": each is a
+  // The store Authorizer's "Whole organization or a specific project?": each is a
   // project of its own (the CEO project, or one to pick), so choosing moves the form.
   root.querySelector('.tf-where-scope')?.addEventListener('click', (event) => {
     const choice = event.target.closest('[data-scope]');
@@ -12189,7 +12191,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
   const storedVaultGrants = draft?.params?._authorization?.capabilities ?? seed?.credentialGrants ?? store?.task?.credentialGrants ?? inheritedVault.credentialGrants ?? [];
   const vaultGrantIds = new Set(storedVaultGrants
     .filter((c) => c.startsWith('use-credential:item:')).map((c) => c.slice('use-credential:item:'.length)));
-  // The project's authorized agent's "every credential", which the picker does not list, stays as it is.
+  // The project's Authorizer's "every credential", which the picker does not list, stays as it is.
   const vaultOtherGrants = judgeForm ? storedVaultGrants.filter((c) => c === 'use-credential:*') : [];
   let vaultCredentialPolicies = JSON.parse(JSON.stringify(draft?.params?._authorization?.credentialPolicies ?? seed?.credentialPolicies ?? inheritedVault.credentialPolicies ?? {}));
   let refreshVaultCount = () => {};
@@ -12273,7 +12275,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
     // An Avatar only once its risk was acknowledged: auto-save never makes one.
     const avatar = avatarCommitted ? readAvatarSection($('#tf-body')) : undefined;
     if (avatar) body.avatar = avatar;
-    // What the project's authorized agent does; no longer an authorized agent, it decides nothing.
+    // What the project's Authorizer does; no longer an Authorizer, it decides nothing.
     if (judgeForm) body.judge = avatar ? readJudgeSection($('#tf-body')) : false;
     const coordinator = readCoordinatorSection($('#tf-body'));
     if (coordinator) body.coordinator = coordinator;
@@ -12655,7 +12657,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
       let primaryId = draftId || draft?.id || null;
       let createdWithAttempts = false;
       let knownDraftAttemptIds = [];
-      // Installing the project's authorized agent is a grant like running a task: one its
+      // Installing the project's Authorizer is a grant like running a task: one its
       // installer cannot make asks whom to ask (below), never saves it quietly weaker.
       const lenient = draftMode && !judgeForm;
       const authorizationOptions = {
@@ -12772,7 +12774,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
       // user could not tell whether they had just made a duplicate.
       toast(editInPlace
         ? (draftMode ? 'Returned to draft' : 'Saved')
-        : draftMode ? (st.body.avatar ? 'Saved as authorized agent' : 'Draft saved') : 'Task started');
+        : draftMode ? (st.body.avatar ? 'Saved as Authorizer' : 'Draft saved') : 'Task started');
       refreshTasks();
     } catch (e) {
       // The computer now costs more than the line said: show the new one; the next Run starts at it.
@@ -12817,7 +12819,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
               await api(`/api/tasks/${targetId}/attempts`, { method: 'POST', body: '{}' });
           }
           await api(`/api/authorization-requests?projectId=${encodeURIComponent(projectId)}`, { method: 'POST', body: JSON.stringify({
-            // The project's authorized agent is never run: approving it is what makes it decide.
+            // The project's Authorizer is never run: approving it is what makes it decide.
             projectId, target: { kind: 'task', taskId: targetId, queueAfterApproval: !judgeForm, ...(participant ? { participant } : {}) },
             authorization: participant ? e.authorization || st.authorization : st.authorization,
             ...(credentialGrants.length ? { credentialGrants } : {}), audience: decision.audience, reason: decision.reason,
@@ -12854,7 +12856,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
   const avatarBox = $('#tf-avatar');
   const avatarCombo = root.querySelector('.tf-avatar .audience-combo');
   if (avatarCombo) wireCombo(avatarCombo, humanAudienceOptions, null, { multiple: true });
-  // Ticked, an authorized agent is saved rather than run: "Save as authorized agent" is the primary
+  // Ticked, an Authorizer is saved rather than run: "Save as Authorizer" is the primary
   // button and ⌘/Ctrl+Enter, Run task stays beside it as a plain one, and Save
   // draft (the same save) goes. Editing an armed task in place keeps its Save first.
   const avatarSaves = () => !!avatarBox?.checked && !judgeForm && !editInPlace;
@@ -12896,7 +12898,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
   wireRolePrompt(root, projectId, draft);
   wireDraftPending(root, draft);
   $('#tf-draft')?.addEventListener('click', () => submitCommitted(true));
-  // The project's authorized agent's one button saves it (it never runs).
+  // The project's Authorizer's one button saves it (it never runs).
   $('#tf-queue').addEventListener('click', () => submitCommitted(judgeForm));
   // A repeatable store task installs; unticked, it runs once.
   if (store?.repeatable) $('#trig-repeatable')?.addEventListener('change', (event) => {
@@ -13331,16 +13333,50 @@ function supersedesLiveOutput(ev) {
 function liveOutputFor(v, role) {
   const turn = v?.agentTurn;
   if (v?.status !== 'active' || turn?.state !== 'running' || !turn.turnId) return null;
-  const [speaker, live] = Object.entries(S.liveOutput || {}).find(([, output]) => output.turnId === turn.turnId) || [];
+  return liveTextOf(turn.turnId, role);
+}
+// The text streaming now for the turn `turnId` into the conversation of `role`, or null.
+function liveTextOf(turnId, role) {
+  const [speaker, live] = Object.entries(S.liveOutput || {}).find(([, output]) => output.turnId === turnId) || [];
   // Every agent of a shared conversation speaks in its one thread.
   if (!live?.text || (live.participant ? 'do' : live.role) !== role) return null;
   if (live.seq != null && (S.taskEvents || []).some((event) => event.type === 'agent.activity' && liveSpeaker(event.payload) === speaker
     && event.seq != null && Number(event.seq) > Number(live.seq) && supersedesLiveOutput(event))) return null;
-  return { text: live.text, speaker };
+  return { text: live.text, speaker, turnId };
+}
+// Concurrent agents (wiki planned/concurrent-agents § 6): one live text per
+// running turn, the main agent's (agentTurn) and each participant's own
+// (`participants[].turn`), in the order the turns started. Without any
+// participant turn this is liveOutputFor's one, as before the flag.
+function liveOutputsFor(v, role) {
+  const own = (v?.participants || []).filter((p) => p.turn?.state === 'running' && p.turn.turnId);
+  if (!own.length || ['done', 'failed', 'cancelled'].includes(v?.status)) { const one = liveOutputFor(v, role); return one ? [one] : []; }
+  const main = v.status === 'active' && v.agentTurn?.state === 'running' && v.agentTurn.turnId ? [v.agentTurn.turnId] : [];
+  const turnIds = [...new Set([...main, ...own.map((p) => p.turn.turnId)])];
+  const started = new Map(turnIds.map((turnId) => [turnId, turnStartSeq(turnId)]));
+  return turnIds.sort((a, b) => started.get(a) - started.get(b)).map((turnId) => liveTextOf(turnId, role)).filter(Boolean);
+}
+// When a turn started, as far as this page knows: its first event's seq.
+function turnStartSeq(turnId) {
+  let first = Infinity;
+  for (const event of S.taskEvents || []) if (event.payload?.turnId === turnId && event.seq != null) first = Math.min(first, Number(event.seq));
+  for (const output of Object.values(S.liveOutput || {})) if (output.turnId === turnId && output.seq != null) first = Math.min(first, Number(output.seq));
+  return first;
 }
 // The live bubble's label: which agent is speaking, when several share the thread.
 function liveBubbleRole(v, live) {
   return `${sharedConversation(v) ? participantLabelOf(live.speaker, v) : 'agent'} · live`;
+}
+// The open conversation's live bubbles: one (#live-bubble, hidden while
+// nothing streams) as always, or, while several agents' turns stream at once,
+// one per turn, each with its own Stop.
+function liveBubblesHtml(v, lives) {
+  if (lives.length < 2) {
+    const live = lives[0];
+    return `<div class="msg agent ${live ? '' : 'hidden'}" id="live-bubble"><div class="role">${live ? esc(liveBubbleRole(v, live)) : ''}</div>${esc(live?.text || '')}</div>`;
+  }
+  return lives.map((live) => `<div class="msg agent live-bubble" data-live-turn="${esc(live.turnId)}"><div class="role">${esc(liveBubbleRole(v, live))}${
+    stopAgentButton({ key: live.speaker, label: participantLabelOf(live.speaker, v) }, 'ck-stop live-stop')}</div><span class="live-text">${esc(live.text)}</span></div>`).join('');
 }
 
 // A task page reads the newest CONVERSATION_WINDOW messages of its conversation,
@@ -16797,10 +16833,9 @@ function conversationPane(v, t) {
     : S.taskHistoryError
       ? `<div class="msg system" role="alert">${esc(S.taskHistoryError)} <button class="btn sm" data-reload-history>Retry loading history</button></div>`
       : '';
-  // The open conversation's #live-bubble shows its own agent's streamed text
-  // (one per page, patched by the WS stream).
-  const liveText = liveOutputFor(v, t.role);
-  const live = `<div class="msg agent ${liveText ? '' : 'hidden'}" id="live-bubble"><div class="role">${liveText ? esc(liveBubbleRole(v, liveText)) : ''}</div>${esc(liveText?.text || '')}</div>`;
+  // The open conversation's live bubbles show its agents' streamed text (one
+  // per running turn, patched by the WS stream).
+  const live = liveBubblesHtml(v, liveOutputsFor(v, t.role));
   // The follow-up affordance (SPEC §5.6) lives inside each agent's conversation,
   // so a human can address any agent — Do, Merge, or Confirm — not just Do. It
   // appears only when the workflow currently allows follow-ups.
@@ -16824,7 +16859,7 @@ function conversationPane(v, t) {
     entry === entries[resourceRequestIndex] ? { ...entry, resourceReview: true }
       : forms.has(entry) ? { ...entry, formLive: true, forms: forms.get(entry) } : entry, v)
     .replace(' ', ` data-conversation-key="${esc(conversationEntryKey(entry))}"${attrs} `);
-  const working = t.shared ? v.participants.some((p) => p.state === 'running') : v.agentTurn?.role === t.role;
+  const working = t.shared ? workingAgents(v).length > 0 : v.agentTurn?.role === t.role;
   const outline = conversationOutline(entries, { live: working, asking: !!humanWaitDetail(v) });
   // Opening the task lands on the latest thing said to people (renderTaskPage).
   const last = outline.findLast((item) => !item.fold);
@@ -16848,7 +16883,7 @@ function conversationPane(v, t) {
         inner: t.shared ? newAgentFormsHtml(v, `${v.taskId}/${t.role}`) : '',
         tip: `Drop or paste files here (25 MB each, 50 MB per message). Type ${t.shared ? '@ to bring in an agent or a person, ' : ''}[[ to add a wiki page.`,
         mic: followUp.enabled ? `followup:${v.taskId}/${t.role}` : '',
-        buttons: `${t.shared && stoppableAgent(v) ? stopAgentButton(stoppableAgent(v), 'btn followup-stop') : ''}
+        buttons: `${t.shared ? composerStopHtml(v, draft.text, `${v.taskId}/${t.role}`) : ''}
               <button class="btn primary followup-send" data-keys="${SEND_KEYS}" ${followUp.enabled ? '' : 'disabled'} title="${continues ? `Continue (${esc(fmtKeys(SEND_KEYS))}): the approved PR lands as it is; the agent carries on in a new task.` : `Send (${esc(fmtKeys(SEND_KEYS))})`}">${continues ? 'Continue' : 'Send'}</button>`,
       })}</div></div>`
     : '';
@@ -18403,7 +18438,9 @@ function wireExplainMessages(v) {
 
 function conversationPresence(v, t) {
   if (t.shared) {
-    const running = v.participants.find((p) => p.state === 'running');
+    const working = workingAgents(v), running = working[0];
+    // Several at once: "Agent, Agent 1 working".
+    if (working.length > 1) return { label: `${working.map((p) => p.label).join(', ')} working`, tone: 'working' };
     if (running) return { label: v.agentTurn?.state === 'running' || running.key !== 'do' ? `${running.label} working` : startingText(v), tone: 'working' };
     const waiting = stoppableAgent(v);
     // Its own pause (a called-in agent's job, time or question), else the task's wait it is in.
@@ -18811,11 +18848,11 @@ function parametersTab(v) {
 }
 
 // Who created the task (TaskView.creator), first on Parameters: a person, an
-// agent — linked to its task —, an authorized agent or tavya's own automation, and the
+// agent — linked to its task —, an Authorizer or tavya's own automation, and the
 // app it came through (a CLI login, an MCP app, a personal token) when it was
 // not the console.
 // A task not started yet has no view: its creator comes from its list record,
-// the task behind an agent or authorized agent named when the reader has it loaded.
+// the task behind an agent or Authorizer named when the reader has it loaded.
 function recordCreator(rec) {
   if (!rec?.createdBy && !rec?.createdVia) return undefined;
   const by = rec.createdBy;
@@ -18833,7 +18870,7 @@ function taskCreatorHtml(v) {
   const source = c.task ? numberedTaskTitle(c.task) : '';
   const who = by?.kind === 'task-agent'
     ? (source ? `${esc(agentRoleLabel(by.role))} of ${linked(source)}` : esc(agentRoleLabel(by.role)))
-    : by?.kind === 'avatar' ? `authorized agent ${linked(source || principalLabel(by))}`
+    : by?.kind === 'avatar' ? `Authorizer ${linked(source || principalLabel(by))}`
     : by?.kind === 'user' && by.userId === S.user?.id ? 'You'
     : by ? esc(principalLabel(by))
     : c.via?.kind === 'system' ? esc(siteName()) : 'Someone';
@@ -19123,7 +19160,11 @@ function waitingText(w) {
     const who = w.provider ? ACCOUNT_PROVIDER_LABELS[w.provider] || w.provider : '';
     switch (accountWaitReason(w)) {
       // The quota scheduler keeps this login's quota for higher-priority work until then.
-      case 'held': return Number.isFinite(w.until) ? `Held for higher-priority work until ${waitDeadline(w.until)}` : 'Held for higher-priority work';
+      case 'held':
+        // A login out of quota now resets before quota elsewhere is released: it waits for that login (#1378).
+        if (w.untilReset || String(w.detail || '').startsWith('Held until a login resets'))
+          return `Waiting for ${who ? `${/^[aeiou]/i.test(who) ? 'an' : 'a'} ${who}` : 'a model'} login${Number.isFinite(w.until) ? ` · ~${waitDeadline(w.until)}` : ''}`;
+        return Number.isFinite(w.until) ? `Held for higher-priority work until ${waitDeadline(w.until)}` : 'Held for higher-priority work';
       case 'quota': return `Waiting for ${who ? `${who} ` : ''}quota${w.earliestResetAt > Date.now() ? ` until ${waitDeadline(w.earliestResetAt)}` : ''}`;
       case 'slot': return `Waiting for a free ${who ? `${who} ` : ''}login`;
       case 'planning': return who ? `Queued for ${who}` : 'Queued';
@@ -19997,6 +20038,9 @@ function statusNow(v) {
   else if (v.waitingFor && v.status !== 'active') text = v.waitingFor.summary || stageLabel(v);
   else if (running) text = 'Working';
   else text = stageLabel(v);
+  // Several agents at once (wiki planned/concurrent-agents): "Agent, Agent 1 working".
+  const working = workingAgents(v);
+  if (working.length > 1 && !['done', 'cancelled', 'failed'].includes(v.status)) return { text: `${working.map((p) => p.label).join(', ')} working`, tone: 'working', own: false };
   return { text, tone, own: false };
 }
 
@@ -20046,7 +20090,7 @@ function statusTagsHtml(item, where) {
   if (item.updated) tags.push('<span class="status-tag updated" title="Changed since you saw it">Updated</span>');
   const closed = statusClosedTag(item);
   if (closed) tags.push(`<span class="todo-tag">${closed}</span>`);
-  // An authorized agent called in to decide a request (task #1205).
+  // An Authorizer called in to decide a request (task #1205).
   if (item.avatarDecision) tags.push(avatarDecisionHtml(item.avatarDecision, { compact: true }));
   if (where === 'card' && item.note && ['blocked', 'dropped'].includes(item.status)) tags.push(`<span class="status-note" title="${esc(item.note)}">${esc(item.note)}</span>`);
   if (item.unseen && statusSeeable(item))
@@ -21390,13 +21434,13 @@ function paramsSection(v) {
   const runOnly = [...RUN_ONLY_PARAMS, ...((S.attemptGroup?.attempts?.length || 0) > 1 ? ['otherAttempts'] : [])]
     .map((name) => schema.find((f) => f.name === name)).filter(Boolean);
   where.push(...runOnly.map((f) => frozenControl(f, paramRunValue(f, v, rec, inheritedAll[f.name]))));
-  // When it started, its authorized-agent setting, and whether it is a
+  // When it started, its Authorizer setting, and whether it is a
   // co-ordinator or long-running: the form's last rows.
   const starts = Array.isArray(rec?.params?.triggers) ? rec.params.triggers : [];
   const triggers = `<div class="form-row pf-frozen" data-row="__triggers"><div class="label-row"><label>Triggers</label>${conceptTip('trigger')}${lock}<span class="label-row-fill"></span></div>
     <div class="pf-ro">${esc(starts.length ? triggerSummary(starts) : 'None')}</div></div>`;
   const avatar = rec?.params?.avatar;
-  const avatarRow = `<div class="form-row pf-frozen" data-row="__avatar"><div class="switch"><input type="checkbox" disabled ${avatar ? 'checked' : ''} aria-label="Authorized agent"><label>Authorized agent</label>${conceptTip('avatar')}${lock}<span style="flex:1"></span></div></div>`;
+  const avatarRow = `<div class="form-row pf-frozen" data-row="__avatar"><div class="switch"><input type="checkbox" disabled ${avatar ? 'checked' : ''} aria-label="Authorizer"><label>Authorizer</label>${conceptTip('avatar')}${lock}<span style="flex:1"></span></div></div>`;
   const coordinatorField = fields.find((f) => f.type === 'coordinator');
   const longRunning = fields.find((f) => f.name === 'longRunning');
   const coordinatorRows = [
@@ -22092,7 +22136,7 @@ function messageSpeaker(m, v) {
 function recipientLabel(selector, v) {
   if (selector.startsWith('agent:')) return participantLabelOf(selector.slice(6), v);
   if (selector.startsWith('user:')) return principalLabel({ kind: 'user', userId: selector.slice(5) });
-  const agentRoute = /^(?:avatar|authorized-agent):/i.exec(selector);
+  const agentRoute = /^(?:avatar|authorizer|authorized-agent):/i.exec(selector);
   if (agentRoute) return principalLabel({ kind: 'avatar', avatarId: selector.slice(agentRoute[0].length) });
   if (selector.startsWith('@team:')) return S.teams.find((t) => t.slug === selector.slice(6))?.name || selector;
   return selector;
@@ -22106,14 +22150,44 @@ function recipientsHtml(m, v) {
 // The task's agents beside the conversation. Clicking one starts a message to it.
 // In a conversation several agents share: the ones not idle (working, waiting
 // or called), each with its Stop. A lone agent's state is the header's.
+// Concurrent agents (wiki planned/concurrent-agents § 6): ● working, ◌ waiting
+// for memory or a free slot, ↧ work ready to land, ! a conflict handed back.
 function activeAgentsHtml(v) {
   if (!(v.participants?.length > 1)) return '';
   const tone = { running: 'working', waiting: 'waiting', queued: 'queued' };
   const hint = { running: 'Working now', waiting: v.waitingFor ? waitingText(v.waitingFor) : 'Waiting', queued: 'Called — runs when the current turn ends' };
+  const held = { 'waiting-memory': ['Waiting for memory', 'Starts once this computer has enough free memory for another agent'],
+    'waiting-slot': ['Waiting for a free slot', 'Starts once another agent of your organization finishes its turn'] };
   // An agent waiting on its own pause (a job, a time, an answer) says what for.
   const own = (p) => p.state === 'waiting' && p.waitingFor ? waitingText({ ...p.waitingFor, participant: undefined }) : '';
-  return v.participants.filter((p) => tone[p.state]).map((p) => `<span class="conversation-presence ck-agent ${tone[p.state]}" title="${esc(own(p) || hint[p.state])}">
-      <span class="presence-dot"></span>${esc(p.label)}${own(p) ? `<span class="presence-wait">${esc(own(p))}</span>` : ''}${stopAgentButton(p, 'ck-stop')}</span>`).join('');
+  return v.participants.map((p) => {
+    const wait = held[p.turn?.state];
+    const state = p.turn?.state === 'running' ? 'working' : wait ? 'queued' : tone[p.state] || (p.landing ? 'landing' : '');
+    if (!state) return '';
+    const said = wait?.[0] || own(p);
+    const title = wait?.[1] || own(p) || hint[p.turn?.state === 'running' ? 'running' : p.state] || landingTip(p.landing);
+    const fix = p.turn?.state === 'waiting-memory' ? fixesHtml([{ ...biggerComputerFix(v.taskId), title: 'Give this task a computer with more memory' }], true) : '';
+    const mark = p.landing && state !== 'landing' ? landingMark(p.landing) : '';
+    return `<span class="conversation-presence ck-agent ${state}" title="${esc(title)}">
+      ${state === 'landing' ? landingMark(p.landing) : '<span class="presence-dot"></span>'}${esc(p.label)}${said ? `<span class="presence-wait">${esc(said)}</span>` : ''}${
+      state === 'landing' && p.landing.state === 'ready' && p.landing.after ? `<span class="presence-wait">lands after ${esc(p.landing.after)}</span>` : ''}${fix}${mark}${state === 'landing' ? '' : stopAgentButton(p, 'ck-stop')}</span>`;
+  }).join('');
+}
+// An agent's work not yet in the task's checkout: ↧ ready to land, ! its conflict handed back to it.
+function landingTip(landing) {
+  if (landing?.state === 'conflict') return 'Conflict handed back to it';
+  const files = `${landing?.files ?? 0} file${landing?.files === 1 ? '' : 's'}`;
+  return landing?.after ? `${files} · lands when ${landing.after}'s turn ends` : `${files} · ready to land`;
+}
+function landingMark(landing) {
+  const conflict = landing.state === 'conflict';
+  return `<span class="landing-mark${conflict ? ' conflict' : ''}" title="${esc(landingTip(landing))}" aria-label="${esc(landingTip(landing))}">${conflict ? '!' : '↧'}</span>`;
+}
+// Concurrent agents: each agent's own turn is in the view.
+function concurrentAgents(v) { return !!v?.participants?.some((p) => p.turn); }
+// Whose turn is live now: every agent working, main agent first.
+function workingAgents(v) {
+  return (v?.participants || []).filter((p) => p.state === 'running' || p.turn?.state === 'running');
 }
 // The agent the composer's Stop button stops: the one working now, else the
 // innermost one waiting in its turn (for a credential, capacity, a retry or people).
@@ -22122,6 +22196,37 @@ function stoppableAgent(v) {
   // One waiting in the task's turn first; one waiting on its own pause after.
   return listed.find((p) => p.state === 'running') || [...listed].reverse().find((p) => p.state === 'waiting' && !p.waitingFor)
     || [...listed].reverse().find((p) => p.state === 'waiting');
+}
+// The agent a box's text addresses: its first @-agent, else whom it replies to.
+function addressedAgent(v, text, mentions) {
+  const to = composeRecipients(text, locateMentions(text, mentions), defaultRecipientFor(v)).find((selector) => selector.startsWith('agent:'));
+  return to ? to.slice(6) : 'do';
+}
+// What the composer's Stop stops: while several agents work at once, the one
+// the box addresses (else none: each has its own Stop); else stoppableAgent.
+function composerStopTarget(v, text, key) {
+  if (!concurrentAgents(v)) return stoppableAgent(v);
+  const p = v.participants.find((x) => x.key === addressedAgent(v, text, followupMentions(key)));
+  return p && (p.state !== 'idle' || p.turn) ? p : undefined;
+}
+// The composer's Stop. While several agents work at once it follows whom the
+// text addresses, so it is always drawn, hidden while that agent is idle.
+function composerStopHtml(v, text, key) {
+  const p = composerStopTarget(v, text, key);
+  if (!p) return concurrentAgents(v) ? '<button type="button" class="btn followup-stop" data-stop-agent="" hidden></button>' : '';
+  return stopAgentButton(p, 'btn followup-stop');
+}
+function syncComposerStop(ta, key) {
+  const v = S.view;
+  const btn = ta.closest('.followup-box')?.querySelector('.followup-stop');
+  if (!btn || !concurrentAgents(v) || `${v.taskId}/do` !== key) return;
+  const p = composerStopTarget(v, ta.value, key);
+  btn.hidden = !p;
+  if (!p) return;
+  btn.dataset.stopAgent = p.key;
+  btn.title = `Stop ${p.label}`;
+  btn.setAttribute('aria-label', btn.title);
+  if (!btn.innerHTML) btn.innerHTML = ICON.stop;
 }
 function stopAgentButton(p, cls) {
   return `<button type="button" class="${cls}" data-stop-agent="${esc(p.key)}" title="Stop ${esc(p.label)}" aria-label="Stop ${esc(p.label)}">${ICON.stop}</button>`;
@@ -22334,7 +22439,7 @@ function wireAgentMention(ta, box, wiredView, key) {
       if (item.kind === 'agent' || item.kind === 'new') sawAgent = true;
       const key = item.kind === 'agent' ? `[${item.index}]` : item.kind === 'new' ? '[+]' : '';
       const hint = item.kind === 'agent' ? (item.state === 'running' ? 'working' : item.state === 'queued' ? 'queued' : item.state === 'new' ? 'new' : '')
-        : item.kind === 'people' ? '›' : item.kind === 'avatar' ? 'Authorized agent' : '';
+        : item.kind === 'people' ? '›' : item.kind === 'avatar' ? 'Authorizer' : '';
       const named = item.kind === 'group' || item.kind === 'team';
       return `${sep}<div class="wm-opt am-opt ${i === active ? 'active' : ''}" data-i="${i}" role="option">
         <span class="am-key">${key}</span><span class="wm-main"><span class="wm-ref">${esc(named ? item.token : item.label)}</span>${
@@ -22460,7 +22565,7 @@ function wireFollowups(v) {
     const draft = messageDraft(key);
     const { images, files } = draft;
     // The field outlives repaints (retainedComposer): what is wired on it is wired once.
-    if (!ta.followupWired) ta.addEventListener('input', () => setMessageDraft(key, ta.value));
+    if (!ta.followupWired) ta.addEventListener('input', () => { setMessageDraft(key, ta.value); syncComposerStop(ta, key); });
     ta.followupWired = true;
     const projectId = taskRecord(v.taskId)?.projectId || S.projectId;
     // An upload outlives this render: paint whichever box is on the page when it lands.
@@ -22576,11 +22681,23 @@ async function unsendPending(v, btn) {
   }
 }
 
-// The open conversation's bubble shows whichever turn streams into it now.
+// The open conversation's bubble shows whichever turn streams into it now;
+// while several turns stream at once, each its own (liveBubblesHtml).
 function updateLiveBubble() {
   const b = document.getElementById('live-bubble');
   const thread = document.getElementById('ck-thread');
-  const live = liveOutputFor(S.view, thread?.dataset?.role || 'do');
+  const lives = liveOutputsFor(S.view, thread?.dataset?.role || 'do');
+  const several = [...(thread?.querySelectorAll('.live-bubble[data-live-turn]') || [])];
+  if (lives.length > 1 || several.length) {
+    // A turn started or ended: draw the bubbles again; else only their text changes.
+    if (several.map((el) => el.dataset.liveTurn).join('\n') !== lives.map((live) => live.turnId).join('\n')) { scheduleTaskPageRender(); return; }
+    const before = captureConversationScroll(thread);
+    several.forEach((el, i) => { el.querySelector('.live-text').textContent = lives[i].text; });
+    restoreConversationScroll(thread, before);
+    paintConversationEnd(thread, true);
+    return;
+  }
+  const live = lives[0];
   if (!b) { if (thread && live) scheduleTaskPageRender(); return; } // this conversation gains its bubble
   if (!live) { b.classList.add('hidden'); return; }
   // Follow the stream only when the reader is already parked at the bottom; if
@@ -22787,9 +22904,13 @@ const WORK_STATUS = {
   running: ['Running', 'Using a login now'],
   next: ['Next', 'Starts when a login has room'],
   held: ['Held', 'Its quota is kept for higher-priority work expected before then'],
+  heldReset: ['Held', 'Starts when a login it may use resets. Until then, quota on the others is kept for higher-priority work'],
   quota: ['Quota used up', 'Every login it may use has run out until it resets'],
 };
-function workStatusText(status, until) {
+/** WORK_STATUS key: a held row whose `until` is a login's reset explains itself as such. */
+function workStatusKey(status, untilReset) { return status === 'held' && untilReset ? 'heldReset' : status; }
+function workStatusText(status, until, untilReset) {
+  if (status === 'held' && untilReset && Number.isFinite(until)) return `Login resets ~${waitDeadline(until)}`;
   if (status === 'held' && Number.isFinite(until)) return `Held until ${waitDeadline(until)}`;
   if (status === 'quota' && Number.isFinite(until)) return `Quota resets ${waitDeadline(until)}`;
   return WORK_STATUS[status]?.[0] || status;
@@ -22813,6 +22934,7 @@ function agentWorkGroups(view) {
     const best = g.waiting.slice().sort((a, b) => rank[a.status] - rank[b.status])[0];
     g.status = best ? best.status : 'running';
     g.until = best?.until;
+    g.untilReset = best?.untilReset;
   }
   return [...groups.values()];
 }
@@ -22852,18 +22974,18 @@ function agentWorkPanel() {
     const subRows = subs.length ? `<div class="work-subs" data-root="${esc(g.root)}">${subs.map((t) => {
       const w = t.waiting[0];
       const status = w ? w.status : 'running';
-      return `<div class="work-sub" data-task="${esc(t.taskId)}" ${w ? 'draggable="true"' : ''} title="${esc(WORK_STATUS[status]?.[1] || '')}">
+      return `<div class="work-sub" data-task="${esc(t.taskId)}" ${w ? 'draggable="true"' : ''} title="${esc(WORK_STATUS[workStatusKey(status, w?.untilReset)]?.[1] || '')}">
         ${w ? '<span class="drag-handle" title="Drag to reorder within this task">⠿</span>' : '<span class="drag-handle placeholder"></span>'}
         <span class="work-sub-title">${t.num != null ? `<span class="task-num">#${t.num}</span> ` : ''}${esc(t.title)}</span>
-        <span class="chip">${esc(w ? workStatusText(w.status, w.until) : 'Running')}</span>
+        <span class="chip">${esc(w ? workStatusText(w.status, w.until, w.untilReset) : 'Running')}</span>
         ${t.pins?.length ? `<button type="button" class="work-pin" data-unpin="${esc(t.taskId)}" title="${esc(workPinTitle(t.pins, numOf))}" aria-label="Return to automatic order">📌</button>` : ''}
       </div>`;
     }).join('')}</div>` : '';
-    return `${divider}<div class="queue-item work-tree ${waiting ? '' : 'current'}" data-id="${esc(g.root)}" data-root="${esc(g.root)}" tabindex="0" role="group" aria-label="${esc(queueRowLabel({ num: g.num, title: g.title }, workStatusText(g.status, g.until), waiting ? position : null))}" ${waiting ? 'draggable="true"' : ''}>
+    return `${divider}<div class="queue-item work-tree ${waiting ? '' : 'current'}" data-id="${esc(g.root)}" data-root="${esc(g.root)}" tabindex="0" role="group" aria-label="${esc(queueRowLabel({ num: g.num, title: g.title }, workStatusText(g.status, g.until, g.untilReset), waiting ? position : null))}" ${waiting ? 'draggable="true"' : ''}>
       ${waiting ? '<span class="drag-handle" title="Drag to reorder">⠿</span>' : '<span class="drag-handle placeholder"></span>'}
       <span class="pos">${waiting ? position : '▶'}</span>
       <div style="flex:1;min-width:0"><div class="task-title">${g.num != null ? `<span class="task-num">#${g.num}</span> ` : ''}${esc(g.title)} ${prio}</div>
-        <div class="task-sub" title="${esc(WORK_STATUS[g.status]?.[1] || '')}">${esc(workStatusText(g.status, g.until))}${g.running && waiting ? ` · ${g.running} running` : g.running > 1 ? ` · ${g.running}` : ''}</div>
+        <div class="task-sub" title="${esc(WORK_STATUS[workStatusKey(g.status, g.untilReset)]?.[1] || '')}">${esc(workStatusText(g.status, g.until, g.untilReset))}${g.running && waiting ? ` · ${g.running} running` : g.running > 1 ? ` · ${g.running}` : ''}</div>
         ${subRows}</div>
       ${runNow}${pinned ? `<button type="button" class="work-pin" data-unpin="${esc(g.root)}" title="${esc(workPinTitle(rootTask.pins, numOf))}" aria-label="Return to automatic order">📌</button>` : ''}
     </div>`;
@@ -24341,8 +24463,10 @@ function operationsHtml(m) {
       t.landedShare.now != null ? `${pct(t.landedShare.now)} landed` : '', series(m.daily.series.failed)),
     tile('Time to land', 'Median time from a task starting to landing; p90 below', hours(t.hoursToLand.median.now), d(t.hoursToLand.median, 'down'),
       t.hoursToLand.p90.now != null ? `p90 ${hours(t.hoursToLand.p90.now)}` : ''),
-    tile('Restarts', 'Agent turns killed, lost or crashed and resumed, as a share of turn attempts', pct(r.restartRate.now), d(r.restartRate, 'down'),
-      `${insNum(r.restarts.now ?? 0)} of ${insNum(r.turnAttempts.now ?? 0)} turns`, series(m.daily.series.restarts)),
+    tile('Restarts', 'Agent turns killed, lost or crashed and resumed, as a share of turn attempts. Turns restarted by a tavya update count here but never raise an alert',
+      pct(r.restartRate.now), d(r.restartRate, 'down'),
+      `${insNum(r.restarts.now ?? 0)} of ${insNum(r.turnAttempts.now ?? 0)} turns${r.deployRestarts?.now ? `, ${insNum(r.deployRestarts.now)} at deploys` : ''}`,
+      series(m.daily.series.restarts)),
     tile('Setup failures', 'Tasks that could not get their computer ready', insNum(r.setupFailures.now ?? 0), d(r.setupFailures, 'down'),
       topCause ? `mostly ${CAUSE_SHORT[topCause.cause] || topCause.cause}` : '', series(m.daily.series.setupFailures)),
     tile('CI failures', 'Failed pull-request checks that were the change’s own; shared ones fail on the target branch too, infrastructure ones on GitHub’s side',
@@ -24694,18 +24818,44 @@ const commonSettingsFields = (scope) => settingsFields('software-dev', scope).fi
   && !['confirm', 'responder'].includes(field.name) && field.type !== 'computer');
 // The Computer has its own section of the card, like the Agent.
 const computerSettingsFields = (scope) => settingsFields('software-dev', scope).filter((field) => field.type === 'computer');
-// The stored `__common__` row is shared by several forms (task defaults here; the
-// agent routes and Git profile elsewhere) and a settings PUT replaces the whole
-// row — so every save read-merge-writes: fetch the raw row, drop exactly the keys
-// this form owns, and lay the collected values on top.
-async function saveCommonSettings(scope, projectId, organizationId, ownNames, collected) {
-  const url = scope === 'project' ? `/api/settings/project/${encodeURIComponent(projectId)}/__common__`
-    : organizationId ? `/api/organizations/${encodeURIComponent(organizationId)}/settings/__common__`
-    : '/api/settings/global/__common__';
-  const values = await api(url).catch(() => ({}));
-  for (const name of ownNames) delete values[name];
-  Object.assign(values, collected);
-  await api(url, { method: 'PUT', body: JSON.stringify({ values }) });
+// A settings form remembers what it showed once its values loaded
+// (`rememberLoaded`); a save sends only the fields that differ from that
+// (`changedSettings`; null = inherit again) with PATCH, which keeps every other
+// stored field. So a field nobody touched, or a form that never loaded, can
+// never change or remove a stored value (2026-12-07: an organization's base and
+// target branch were removed by a Task defaults save of a form showing nothing).
+function rememberLoaded(form, fields) {
+  if (!form) return;
+  form._loaded = collectForm(form, fields);
+  form.dataset.load = 'loaded';
+  syncSettingsSave(form);
+}
+// A form's values could not load: say so with Retry, and nothing to save.
+function settingsLoadFailed(form, error, retry) {
+  form._loaded = undefined;
+  paneError(form, error, () => { form.dataset.load = 'loading'; form.textContent = 'Loading…'; syncSettingsSave(form); retry(); });
+  form.dataset.load = 'failed';
+  syncSettingsSave(form);
+}
+// A card's Save stays off until every form in it has loaded (`data-load`).
+function syncSettingsSave(form) {
+  const region = form?.closest?.('[data-unsaved]');
+  const button = region?.querySelector('[data-save-task-defaults], [data-save]');
+  if (button) button.disabled = [...region.querySelectorAll('[data-load]')].some((el) => el.dataset.load !== 'loaded');
+}
+function changedSettings(form, fields) {
+  if (!form?._loaded) return {};
+  const now = collectForm(form, fields);
+  return Object.fromEntries(fields.filter((f) => !sameJson(now[f.name], form._loaded[f.name])).map((f) => [f.name, now[f.name] ?? null]));
+}
+async function patchSettings(url, values) {
+  if (Object.keys(values).length) await api(url, { method: 'PATCH', body: JSON.stringify({ values }) });
+}
+// The settings row Task defaults save, and the URL of another workflow's row.
+function settingsUrl(scope, projectId, organizationId, workflow = '__common__') {
+  return scope === 'project' ? `/api/settings/project/${encodeURIComponent(projectId)}/${workflow}`
+    : organizationId ? `/api/organizations/${encodeURIComponent(organizationId)}/settings/${workflow}`
+    : `/api/settings/global/${workflow}`;
 }
 // Agent defaults live in the profile editor, so manifests correctly declare
 // these controls as task-scoped. Task defaults still need the same task-agent picker:
@@ -24720,14 +24870,14 @@ function settingsForms(scope, projectId) {
   // saved together.
   const common = `<div class="card task-defaults parameter-fields" id="task-defaults-${scope}" data-unsaved>
       <section class="td-section td-agent"><div id="profiles-list-${scope}">Loading…</div></section>
-      <section class="td-section td-routes"><div id="review-route-${scope}">Loading…</div></section>
+      <section class="td-section td-routes"><div id="review-route-${scope}"><div class="wf-form parameter-fields" data-load="loading">Loading…</div></div></section>
       <section class="td-section td-computer" data-wf="__common__" data-schema-wf="software-dev" data-part="computer">
-        <div class="wf-form parameter-fields">Loading…</div>
+        <div class="wf-form parameter-fields" data-load="loading">Loading…</div>
       </section>
       <section class="td-section td-where" data-wf="__common__" data-schema-wf="software-dev">
-        <div class="wf-form parameter-fields">${renderFields(commonSettingsFields(scope))}</div>
+        <div class="wf-form parameter-fields" data-load="loading">Loading…</div>
       </section>
-      <div class="td-actions"><button class="btn primary sm" data-save-task-defaults data-unsaved-save>Save task defaults</button><span class="resource-error" role="status"></span></div>
+      <div class="td-actions"><button class="btn primary sm" data-save-task-defaults data-unsaved-save disabled>Save task defaults</button><span class="resource-error" role="status"></span></div>
     </div>`;
   const unique = wfs
     .map((s) => {
@@ -24737,8 +24887,8 @@ function settingsForms(scope, projectId) {
       if (!html.trim()) return '';
       return `<details class="card" data-wf="${esc(s.name)}" data-unsaved ${s.name === 'software-dev' ? 'open' : ''}>
         <summary style="cursor:pointer;font-weight:600">${esc(workflowLabel(s.name))}</summary>
-        <div class="wf-form parameter-fields" style="margin-top:10px">${html}</div>
-        <button class="btn primary sm" data-save="${esc(s.name)}" data-unsaved-save>Save</button>
+        <div class="wf-form parameter-fields" style="margin-top:10px" data-load="loading">Loading…</div>
+        <button class="btn primary sm" data-save="${esc(s.name)}" data-unsaved-save disabled>Save</button>
       </details>`;
     })
     .join('');
@@ -24770,17 +24920,14 @@ function wireTaskDefaultsSave(scope, projectId, organizationId) {
     error.textContent = '';
     try {
       for (const save of Object.values(card._savers || {})) await save();
-      const routes = card.querySelector(`#review-route-${scope} .wf-form`);
-      const where = card.querySelector('[data-wf="__common__"]:not([data-part]) .wf-form');
-      const computer = card.querySelector('[data-part="computer"] .wf-form');
-      const owned = [...(routes ? agentRouteSettingsFields(scope) : []), ...(where ? commonSettingsFields(scope) : [])];
-      const values = { ...(routes ? collectForm(routes, agentRouteSettingsFields(scope)) : {}),
-        ...(where ? collectForm(where, commonSettingsFields(scope)) : {}) };
-      // Always sent: the Computer is stored as the execution policy, and null
-      // (nothing changed from what it inherits) resets this scope to inherit.
-      if (computer?.querySelector('.computer-field'))
-        for (const field of computerSettingsFields(scope)) values[field.name] = collectForm(computer, [field])[field.name] ?? null;
-      await saveCommonSettings(scope, projectId, organizationId, owned.map((field) => field.name), values);
+      // Only what the person changed: the Responder and Review route, the
+      // branches and policies, and the Computer (stored as the execution
+      // policy; null resets this scope to inherit).
+      const parts = [[card.querySelector(`#review-route-${scope} .wf-form`), agentRouteSettingsFields(scope)],
+        [card.querySelector('[data-wf="__common__"]:not([data-part]) .wf-form'), commonSettingsFields(scope)],
+        [card.querySelector('[data-part="computer"] .wf-form'), computerSettingsFields(scope)]];
+      await patchSettings(settingsUrl(scope, projectId, organizationId), Object.assign({}, ...parts.map(([form, fields]) => changedSettings(form, fields))));
+      for (const [form, fields] of parts) if (form?._loaded) rememberLoaded(form, fields);
       if (scope === 'project') await loadProjects();
       flashSaved(button);
     } catch (e) { error.textContent = plainError(e); toast(e.message, true); }
@@ -24848,23 +24995,21 @@ async function hydrateResourceDefaults(scope, projectId, organizationId) {
     if (card) (card._savers ||= {}).resources = async () => {
       if (authorizationDirty) {
         const value = readAuthorizationEditor(editor);
-        await api(`${base}/authorization`, { method: 'PUT', body: JSON.stringify({ values: value.scope === 'projects'
-          ? { level: value.level, scope: 'projects', ...(value.projectIds?.length ? { projectIds: value.projectIds } : {}) }
-          : { level: value.level, scope: value.scope } }) });
+        await patchSettings(`${base}/authorization`, { level: value.level, scope: value.scope,
+          projectIds: value.scope === 'projects' && value.projectIds?.length ? value.projectIds : null });
       }
-      if (vaultDirty) await api(`${base}/vault`, { method: 'PUT', body: JSON.stringify({ values: { credentialGrants: [...ids].map(id => `use-credential:item:${id}`), credentialPolicies: policies } }) });
+      if (vaultDirty) await patchSettings(`${base}/vault`, { credentialGrants: [...ids].map(id => `use-credential:item:${id}`), credentialPolicies: policies });
       if (paymentDirty.size) {
         const payment = readTaskPayments(payments); if (!payment) throw new Error('Payment defaults are still loading');
-        await api(`${base}/payments`, { method: 'PUT', body: JSON.stringify({ values: { ...await api(`${base}/payments`), ...Object.fromEntries([...paymentDirty].map(key => [key, payment[key]])) } }) });
+        await patchSettings(`${base}/payments`, Object.fromEntries([...paymentDirty].map(key => [key, payment[key] ?? null])));
       }
       authorizationDirty = false; vaultDirty = false; paymentDirty.clear();
     };
     box.querySelector('.resource-reset').onclick = async () => {
       try {
-        await api(`${base}/authorization`, { method: 'PUT', body: JSON.stringify({ values: {} }) });
-        await api(`${base}/vault`, { method: 'PUT', body: JSON.stringify({ values: {} }) });
-        const { cardIds, budget, currency, allowance, threshold, ...rest } = await api(`${base}/payments`);
-        await api(`${base}/payments`, { method: 'PUT', body: JSON.stringify({ values: rest }) });
+        await patchSettings(`${base}/authorization`, { level: null, scope: null, projectIds: null });
+        await patchSettings(`${base}/vault`, { credentialGrants: null, credentialPolicies: null });
+        await patchSettings(`${base}/payments`, { cardIds: null, budget: null, currency: null, allowance: null, threshold: null });
         await hydrateResourceDefaults(scope, projectId, organizationId);
       } catch (error) { toast(error.message, true); }
     };
@@ -24931,9 +25076,8 @@ function hostCapacityRows(fields, own = {}) {
   }).join('');
 }
 function hostCapacityCard() {
-  const fields = settingsFields('agent-queue', 'global');
   return `<div class="card" id="host-capacity-card"><div class="setting-rows">
-    <div class="setting-rows host-capacity-fields" data-unsaved>${hostCapacityRows(fields)}</div>
+    <div class="setting-rows host-capacity-fields" data-unsaved>Loading…</div>
     <div class="setting-row">
       <label class="setting-label" for="timing-enabled">Response timing ${policyTip('Record response measurements and show the Timing tab. Existing measurements are kept when off.')}</label>
       <span class="setting-value"></span>
@@ -24946,15 +25090,20 @@ async function wireHostCapacityCard() {
   const card = $('#host-capacity-card');
   if (!card) return;
   const fields = settingsFields('agent-queue', 'global');
-  let own = {};
-  try { own = await api('/api/settings/global/agent-queue'); } catch {}
   const box = card.querySelector('.host-capacity-fields');
+  let own;
+  try { own = await api('/api/settings/global/agent-queue'); }
+  catch (error) { return paneError(box, error, () => { box.textContent = 'Loading…'; wireHostCapacityCard(); }); }
   box.innerHTML = hostCapacityRows(fields, own);
+  rememberLoaded(box, fields);
   card.querySelector('#host-capacity-save')?.addEventListener('click', async (event) => {
     const button = event.currentTarget; // null once the save has been awaited
-    const values = collectForm(box, fields);
+    // Only what changed; back to the default is saved as the default (the row needs a capacity).
+    const changes = changedSettings(box, fields);
+    for (const field of fields) if (changes[field.name] === null) changes[field.name] = field.default;
     try {
-      await api('/api/settings/global/agent-queue', { method: 'PUT', body: JSON.stringify({ values }) });
+      await patchSettings('/api/settings/global/agent-queue', changes);
+      rememberLoaded(box, fields);
       flashSaved(button);
     } catch (error) { toast(error.message, true); }
   });
@@ -24962,44 +25111,48 @@ async function wireHostCapacityCard() {
 
 async function hydrateSettingsForms(scope, projectId, organizationId) {
   // load saved (own) values + inherited defaults per workflow and fill the inputs
-  for (const sec of $('#main').querySelectorAll('[data-wf]')) {
-    const wf = sec.dataset.wf;
-    const schemaWf = sec.dataset.schemaWf || wf;
-    let own = {};
-    let inherited = {};
-    try {
-      const orgQuery = organizationId && wf !== 'agent-queue' ? `?organizationId=${encodeURIComponent(organizationId)}` : '';
-      const d = await api(`/api/defaults/${projectId || 'global'}/${schemaWf}${orgQuery}`);
-      own = d[scope].own;
-      inherited = d[scope].inherited;
-    } catch {}
-    const fields = wf === '__common__' ? (sec.dataset.part === 'computer' ? computerSettingsFields(scope) : commonSettingsFields(scope))
-      : settingsFields(wf, scope).filter((field) => !COMMON_DEFAULT_NAMES.has(field.name));
-    sec.querySelector('.wf-form').innerHTML = renderFields(fields, own, inherited);
-    if (wf !== '__common__' && !sec.querySelector('.wf-form').innerHTML.trim()) { sec.hidden = true; continue; }
-    sec.dataset.mcpScope = mcpScope(projectId || null, organizationId);
-    wireAgentFields(sec);
-    wireFieldResets(sec, fields);
+  for (const sec of $('#main').querySelectorAll('[data-wf]')) await hydrateSettingsSection(sec, scope, projectId, organizationId);
+}
+async function hydrateSettingsSection(sec, scope, projectId, organizationId) {
+  const wf = sec.dataset.wf;
+  const schemaWf = sec.dataset.schemaWf || wf;
+  const form = sec.querySelector('.wf-form');
+  let own, inherited;
+  try {
+    const orgQuery = organizationId && wf !== 'agent-queue' ? `?organizationId=${encodeURIComponent(organizationId)}` : '';
+    const d = await api(`/api/defaults/${projectId || 'global'}/${schemaWf}${orgQuery}`);
+    own = d[scope].own;
+    inherited = d[scope].inherited;
+  } catch (error) {
+    return settingsLoadFailed(form, error, () => hydrateSettingsSection(sec, scope, projectId, organizationId));
   }
+  const fields = wf === '__common__' ? (sec.dataset.part === 'computer' ? computerSettingsFields(scope) : commonSettingsFields(scope))
+    : settingsFields(wf, scope).filter((field) => !COMMON_DEFAULT_NAMES.has(field.name));
+  form.innerHTML = renderFields(fields, own, inherited);
+  if (wf !== '__common__' && !form.innerHTML.trim()) { sec.hidden = true; return; }
+  sec.dataset.mcpScope = mcpScope(projectId || null, organizationId);
+  wireAgentFields(sec);
+  wireFieldResets(sec, fields);
+  rememberLoaded(form, fields);
 }
 
 // ── Avatars (wiki features/avatars) ─────────────────────
 // What making or enabling an Avatar risks, in the same words everywhere.
 // Callable by lists people: an agent's task is judged as the person it acts
-// for (wiki features/avatars § Who calls an authorized agent).
+// for (wiki features/avatars § Who calls an Authorizer).
 const AVATAR_CALLERS_TIP = 'People; their agents’ tasks count as them.';
 // "Everyone" (`@everyone`): every task, a person behind it or not — on for an autonomous project's.
 const AVATAR_EVERYONE = '@everyone';
 const AVATAR_EVERYONE_TIP = 'Any task, also tavya’s own that act for no one — they read untrusted input like CI logs.';
-const AVATAR_DISCLAIMER = 'Forks of an authorized agent act with its authorization — its level, projects, vault credentials and its creator’s GitHub account — without anyone approving it again. Anyone it is callable by can fork it, as a task’s agent, Responder or Reviewer, and a prompt injection in anything a fork reads can steer it. Give an authorized agent only what you would trust all of them with.';
+const AVATAR_DISCLAIMER = 'Forks of an Authorizer act with its authorization — its level, projects, vault credentials and its creator’s GitHub account — without anyone approving it again. Anyone it is callable by can fork it, as a task’s agent, Responder or Reviewer, and a prompt injection in anything a fork reads can steer it. Give an Authorizer only what you would trust all of them with.';
 
-// The same risk for the Task store's authorized agent, which is forked only to decide requests.
+// The same risk for the Task store's Authorizer, which is forked only to decide requests.
 const JUDGE_DISCLAIMER = 'Its forks decide agents’ requests with its authorization — its level, projects, vault credentials and its creator’s GitHub account — without anyone approving it again. Every task it is callable by can ask it, and a prompt injection in anything a fork reads can steer it. Give it only what you would trust all of them with.';
 
-// The roles a fork of an authorized agent may play (`params.avatar.roles`; none listed: all).
+// The roles a fork of an Authorizer may play (`params.avatar.roles`; none listed: all).
 const AVATAR_ROLE_CHOICES = [['do', 'Agent'], ['responder', 'Responder'], ['confirm', 'Reviewer'], ['agent', 'Called in']];
 
-// The project's authorized agent (src/domain/judge.ts): what it does — approving requests
+// The project's Authorizer (src/domain/judge.ts): what it does — approving requests
 // only; the project's Responder and Reviewer are plain agents (Task defaults).
 const JUDGE_DUTY_CHOICES = [
   ['approves', 'Approves requests', 'Requests for permissions, vault credentials and app accounts that it can grant go to it instead of to people.'],
@@ -25027,7 +25180,7 @@ function readJudgeSection(root) {
 
 // The task form's Avatar row, at its bottom like Repeatable: the setting
 // (`params.avatar`), who may call it, the roles its forks may play and whether
-// they may be Avatars; for the project's authorized agent (`judge`), what it can and
+// they may be Avatars; for the project's Authorizer (`judge`), what it can and
 // does instead — approving requests is the only thing it is forked for.
 function avatarSectionHtml(value, judge) {
   const setting = value && typeof value === 'object' ? value : null;
@@ -25035,7 +25188,7 @@ function avatarSectionHtml(value, judge) {
   const callers = (setting?.callableBy?.length && !everyone ? setting.callableBy : ['@project']).join(', ');
   return `<div class="form-row" data-row="__avatar">
     <div class="tf-avatar-line">
-      <label class="tf-avatar-toggle"><input type="checkbox" class="toggle" id="tf-avatar" ${setting ? 'checked' : ''}> Authorized agent</label>${conceptTip('avatar')}
+      <label class="tf-avatar-toggle"><input type="checkbox" class="toggle" id="tf-avatar" ${setting ? 'checked' : ''}> Authorizer</label>${conceptTip('avatar')}
       <span class="risk-chip">! At your own risk</span>${policyTip(judge ? JUDGE_DISCLAIMER : AVATAR_DISCLAIMER)}
     </div>
     <div class="tf-avatar-options" ${setting ? '' : 'hidden'}>
@@ -25044,8 +25197,8 @@ function avatarSectionHtml(value, judge) {
         <span class="tf-avatar-people" ${everyone ? 'hidden' : ''}>${audienceComboHtml('tf-avatar-callers', callers, 'Callable by')}</span></span>
       ${judge ? judgeSectionHtml(judge) : `<span class="tb-label">Forked as</span><span class="tf-avatar-roles">${AVATAR_ROLE_CHOICES.map(([role, label]) =>
         `<label><input type="checkbox" value="${role}" ${!setting?.roles?.length || setting.roles.includes(role) ? 'checked' : ''}> ${label}</label>`).join('')}</span>
-      <label class="tf-avatar-forks"><input type="checkbox" id="tf-avatar-forks" ${setting?.forksMayBeAvatars ? 'checked' : ''}> Forks can be authorized agents
-        ${policyTip('A fork acting with this task’s authorization may itself be made an authorized agent, passing that authorization on to whoever may call it.')}</label>`}
+      <label class="tf-avatar-forks"><input type="checkbox" id="tf-avatar-forks" ${setting?.forksMayBeAvatars ? 'checked' : ''}> Forks can be Authorizers
+        ${policyTip('A fork acting with this task’s authorization may itself be made an Authorizer, passing that authorization on to whoever may call it.')}</label>`}
     </div>
   </div>`;
 }
@@ -25056,7 +25209,7 @@ function readAvatarSection(root) {
   const roles = [...(root.querySelectorAll?.('.tf-avatar-roles input:checked') || [])].map((input) => input.value);
   return { callableBy: callableBy.length ? callableBy : ['@project'],
     ...(root.querySelector('#tf-avatar-forks')?.checked ? { forksMayBeAvatars: true } : {}),
-    // Every role ticked is no restriction; the project's authorized agent has none to tick (it only approves).
+    // Every role ticked is no restriction; the project's Authorizer has none to tick (it only approves).
     ...(root.querySelector('.tf-avatar-roles') && roles.length < AVATAR_ROLE_CHOICES.length ? { roles } : {}) };
 }
 // Whether a project's tasks work in repositories: without one, software-dev
@@ -25219,7 +25372,7 @@ function coordinatorIntervalText(setting) {
 const coordinatorChip = (t) => `<span class="chip coordinator-chip" title="Permanent co-ordinator: checks in ${esc(coordinatorIntervalText(t.params.coordinator))}">Co-ordinator</span>`;
 
 // Making a task an Avatar says what it risks, until "Don't show this again";
-// The Task store's authorized agent (`judge`) says its own risk, and its button is Install.
+// The Task store's Authorizer (`judge`) says its own risk, and its button is Install.
 const AVATAR_NOTICE_KEY = 'tavya.avatarNoticeDismissed';
 function confirmAvatar({ judge = false } = {}) {
   try { if (localStorage.getItem(AVATAR_NOTICE_KEY) === '1') return Promise.resolve(true); } catch { /* private mode */ }
@@ -25227,11 +25380,11 @@ function confirmAvatar({ judge = false } = {}) {
     const overlay = document.createElement('div');
     overlay.className = 'modal-overlay avatar-notice-overlay';
     overlay.innerHTML = `<div class="modal-card avatar-notice" role="dialog" aria-modal="true" aria-labelledby="avatar-notice-title">
-      <h2 id="avatar-notice-title">Authorized agents automatically grant their authorizations to their future forks.</h2>
+      <h2 id="avatar-notice-title">Authorizers automatically grant their authorizations to their future forks.</h2>
       <p>${esc(judge ? JUDGE_DISCLAIMER : AVATAR_DISCLAIMER)}</p>
       <label class="avatar-notice-dismiss"><input type="checkbox"> Don’t show this again</label>
       <div class="avatar-notice-actions"><button type="button" class="btn avatar-notice-cancel">Cancel</button>
-        <button type="button" class="btn primary avatar-notice-ok">${judge ? 'Install' : 'Make it an authorized agent'}</button></div>
+        <button type="button" class="btn primary avatar-notice-ok">${judge ? 'Install' : 'Make it an Authorizer'}</button></div>
     </div>`;
     document.body.appendChild(overlay);
     const finish = (ok) => {
@@ -28620,8 +28773,8 @@ async function hydrateAvatarAvailability(scope, id) {
     const enabled = scope === 'organization' ? policy.enabled : policy.effective;
     // A project following the organization says so; one set for itself offers the way back.
     const inherited = scope === 'project' && policy.project === 'inherit';
-    box.innerHTML = `<div class="setting-row"><span class="setting-label">Authorized agents ${policyTip(`Tasks whose forks act with their authorization. ${AVATAR_DISCLAIMER} ${scope === 'organization' ? 'Projects can override this.' : ''} Off, authorized agents stay tasks, but forks get no authorization from them.`)}</span>
-      <span class="setting-value"><input type="checkbox" class="toggle avatar-availability-toggle" aria-label="Authorized agents"${enabled ? ' checked' : ''}>${inherited ? '<span class="setting-muted">Organization’s</span>' : ''}</span>
+    box.innerHTML = `<div class="setting-row"><span class="setting-label">Authorizers ${policyTip(`Tasks whose forks act with their authorization. ${AVATAR_DISCLAIMER} ${scope === 'organization' ? 'Projects can override this.' : ''} Off, Authorizers stay tasks, but forks get no authorization from them.`)}</span>
+      <span class="setting-value"><input type="checkbox" class="toggle avatar-availability-toggle" aria-label="Authorizers"${enabled ? ' checked' : ''}>${inherited ? '<span class="setting-muted">Organization’s</span>' : ''}</span>
       <span class="setting-actions">${scope === 'project' && !inherited ? '<button type="button" class="btn sm ghost avatar-availability-inherit">Use organization’s</button>' : ''}</span></div>`;
     const save = async (button, body) => {
       button.disabled = true;
@@ -28629,7 +28782,7 @@ async function hydrateAvatarAvailability(scope, id) {
         await api(url, { method: 'PUT', body: JSON.stringify(body) });
         await loadAvatars().catch(() => {});
         renderMain();
-        toast('Authorized agent availability saved');
+        toast('Authorizer availability saved');
       } catch (error) {
         button.disabled = false;
         if (button.type === 'checkbox') button.checked = enabled;
@@ -28891,6 +29044,24 @@ async function hydrateProjectServices(proj) {
   } catch (error) { if (renderIsCurrent()) paneError(box, error, () => hydrateProjectServices(proj)); }
 }
 
+// The Environment card's recipe as its fields show it.
+function environmentRecipe(box) {
+  const lines = (el) => el.value.split('\n').map((value) => value.trim()).filter(Boolean);
+  return {
+    image: box.querySelector('#environment-image').value.trim(),
+    setup: lines(box.querySelector('#environment-setup')),
+    install: Object.fromEntries([...box.querySelectorAll('[data-environment-install]')].map((field) => [field.dataset.environmentInstall, lines(field)])),
+    boot: lines(box.querySelector('#environment-boot')),
+    includeDocker: box.querySelector('#environment-docker').checked,
+  };
+}
+// What a save sends: the fields that changed since `loaded` (an emptied one clears it).
+function environmentChanges(loaded, now) {
+  const changes = Object.fromEntries(['image', 'setup', 'boot', 'includeDocker'].filter((key) => !sameJson(now[key], loaded[key])).map((key) => [key, now[key]]));
+  const install = Object.fromEntries([...new Set([...Object.keys(loaded.install), ...Object.keys(now.install)])]
+    .filter((name) => !sameJson(now.install[name] ?? [], loaded.install[name] ?? [])).map((name) => [name, now.install[name] ?? []]));
+  return Object.keys(install).length ? { ...changes, install } : changes;
+}
 async function hydrateProjectEnvironment(proj) {
   const box = $('#project-environment-box'); if (!box || S.projectId !== proj.id) return;
   const renderIsCurrent = beginAsyncElementRender(box);
@@ -28963,16 +29134,12 @@ async function hydrateProjectEnvironment(proj) {
         checkUnsaved(box);
       } catch (error) { toast(error.message, true); }
     });
+    // Saved: only what differs from the recipe as it loaded (install per repository).
+    const loadedRecipe = environmentRecipe(box);
     box.querySelector('#environment-save')?.addEventListener('click', async () => {
       try {
-        await api(`/api/projects/${proj.id}/environment`, { method: 'PUT', body: JSON.stringify({
-          image: box.querySelector('#environment-image').value.trim() || undefined,
-          setup: box.querySelector('#environment-setup').value.split('\n').map((value) => value.trim()).filter(Boolean),
-          install: Object.fromEntries([...box.querySelectorAll('[data-environment-install]')].map((field) =>
-            [field.dataset.environmentInstall, field.value.split('\n').map((value) => value.trim()).filter(Boolean)])),
-          boot: box.querySelector('#environment-boot').value.split('\n').map((value) => value.trim()).filter(Boolean),
-          includeDocker: box.querySelector('#environment-docker').checked,
-        }) }); toast('Environment recipe saved'); await hydrateProjectEnvironment(proj);
+        await api(`/api/projects/${proj.id}/environment`, { method: 'PATCH', body: JSON.stringify(environmentChanges(loadedRecipe, environmentRecipe(box))) });
+        toast('Environment recipe saved'); await hydrateProjectEnvironment(proj);
       } catch (error) { toast(error.message, true); }
     });
     box.querySelector('#environment-build')?.addEventListener('click', async () => {
@@ -29702,13 +29869,11 @@ function wireSettingsView(proj) {
   $('#main').querySelectorAll('[data-save]').forEach((b) =>
     b.addEventListener('click', async () => {
       const wf = b.dataset.save;
-      const sec = b.closest('[data-wf]');
-      const fields = wf === '__common__' ? commonSettingsFields('project')
-        : settingsFields(wf, 'project').filter((field) => !COMMON_DEFAULT_NAMES.has(field.name));
-      const values = collectForm(sec.querySelector('.wf-form'), fields);
+      const form = b.closest('[data-wf]').querySelector('.wf-form');
+      const fields = settingsFields(wf, 'project').filter((field) => !COMMON_DEFAULT_NAMES.has(field.name));
       try {
-        if (wf === '__common__') await saveCommonSettings('project', proj.id, undefined, fields.map((f) => f.name), values);
-        else await api(`/api/settings/project/${proj.id}/${wf}`, { method: 'PUT', body: JSON.stringify({ values }) });
+        await patchSettings(settingsUrl('project', proj.id, undefined, wf), changedSettings(form, fields));
+        rememberLoaded(form, fields);
         await loadProjects(); flashSaved(b);
       } catch (e) { toast(e.message, true); }
     }),
@@ -29942,7 +30107,7 @@ async function wireAppearanceCard() {
       const value = group.dataset.value || '';
       apply(value);
       try {
-        await api('/api/settings/global/appearance', { method: 'PUT', body: JSON.stringify({ values: { [key]: value } }) });
+        await patchSettings('/api/settings/global/appearance', { [key]: value });
         if (S.meta) S.meta[key] = value;
         toast(`${choices.find((choice) => choice.id === value)?.label || choices[0].label} ${noun}`);
       } catch (e) {
@@ -29981,7 +30146,7 @@ async function wireAppearanceCard() {
       current = icon;
       mark(icon);
       try {
-        await api('/api/settings/global/appearance', { method: 'PUT', body: JSON.stringify({ values: { icon } }) });
+        await patchSettings('/api/settings/global/appearance', { icon });
         refreshBrandAssets();
       } catch (e) {
         current = previous;
@@ -30735,7 +30900,9 @@ async function wirePaidLaunchCard() {
           individualProductId: box.querySelector('.paid-stripe-individual-product').value,
           teamProductId: box.querySelector('.paid-stripe-team-product').value,
         },
-        completedTasks: [...box.querySelectorAll('.paid-launch-task:checked')].map((input) => input.value),
+        // Ticks shown here, and those of steps this billing provider hides (kept).
+        completedTasks: [...box.querySelectorAll('.paid-launch-task:checked')].map((input) => input.value)
+          .concat((state.completedTasks || []).filter((id) => !(state.tasks || []).some((task) => task.id === id))),
       }) });
       toast('Paid launch saved');
       S.launch = await api('/api/launch');
@@ -31226,7 +31393,7 @@ function decidedByHtml(request) {
   return `<span class="task-sub">by ${who}</span>`;
 }
 
-// An authorized agent called in to decide a request (the GET routes' `avatarDecision`,
+// An Authorizer called in to decide a request (the GET routes' `avatarDecision`,
 // src/platform/avatar-decisions.ts): one compact chip wherever the request shows —
 // deciding, what it decided and how far, or that it stopped and the request is
 // the people's again. It links the task it decides in; its reason is an ⓘ
@@ -31236,12 +31403,12 @@ function avatarDecisionHtml(decision, options) {
   const compact = !!options?.compact;
   const where = decision.num != null ? `#${decision.num}` : 'its task';
   let [label, tip] = ({
-    deciding: ['Authorized agent deciding…', `${where} is deciding. You can still answer.`],
-    approved: [compact ? 'Authorized agent approved' : 'Approved by the authorized agent', `Decided in ${where}.`],
-    denied: [compact ? 'Authorized agent denied' : 'Denied by the authorized agent', `Decided in ${where}.`],
+    deciding: ['Authorizer deciding…', `${where} is deciding. You can still answer.`],
+    approved: [compact ? 'Authorizer approved' : 'Approved by the Authorizer', `Decided in ${where}.`],
+    denied: [compact ? 'Authorizer denied' : 'Denied by the Authorizer', `Decided in ${where}.`],
     stopped: decision.stopped === 'failed'
-      ? ['Authorized agent couldn’t decide', `It couldn’t be called in${decision.error ? ` (${decision.error})` : ''}. It’s yours to decide.`]
-      : ['Authorized agent didn’t decide', `${where} ended without deciding. It’s yours to decide.`],
+      ? ['Authorizer couldn’t decide', `It couldn’t be called in${decision.error ? ` (${decision.error})` : ''}. It’s yours to decide.`]
+      : ['Authorizer didn’t decide', `${where} ended without deciding. It’s yours to decide.`],
   })[decision.state] || [];
   if (!label) return '';
   // Compact (a list's narrow row): the reason joins the tooltip instead of an ⓘ.
@@ -31253,7 +31420,7 @@ function avatarDecisionHtml(decision, options) {
     : `<span class="avatar-decision-link" title="${esc(tip)}">${text}</span>`;
   return ` <span class="avatar-decision" data-state="${esc(decision.state)}">${body}${decision.reason ? policyTip(decision.reason) : ''}</span>`;
 }
-// Who decided a settled request: the authorized agent's chip when it was the authorized agent, else "by <who>".
+// Who decided a settled request: the Authorizer's chip when it was the Authorizer, else "by <who>".
 function decisionHtml(request) {
   const decision = request.avatarDecision;
   // (Its row already says how far — "Allowed for this task" — so no scope twice.)
@@ -31688,7 +31855,7 @@ function connectionRows(connections, inTask = false) {
         ${attemptError ? `<p class="task-sub connection-attempt-error">Last sign-in: ${esc(attemptError)}</p>` : ''}
         ${open ? subTaskAskLine(c) : ''}
         <p class="task-sub">${c.reconnects && open ? 'The account keeps working meanwhile.' : c.ownerProjectId ? 'This project’s account: only its tasks use it.' : c.taskId ? 'This account may be used by the requesting task.' : 'Private until you share it with a project.'}</p>
-        ${own && !inTask && !c.reconnects ? `<details data-unsaved><summary>Project access</summary><p class="task-sub">Selected projects may run app actions using this account, within the permissions you granted at sign-in.</p>
+        ${own && !inTask && !c.reconnects ? `<details data-unsaved data-shared-elsewhere="${esc(JSON.stringify(c.projectIds.filter((id) => !projects.some((p) => p.id === id))))}"><summary>Project access</summary><p class="task-sub">Selected projects may run app actions using this account, within the permissions you granted at sign-in.</p>
           ${projects.map(p => `<label class="connection-project"><input type="checkbox" value="${esc(p.id)}" ${c.projectIds.includes(p.id) ? 'checked' : ''}> ${esc(p.name)}</label>`).join('')}
           <button type="button" class="btn sm" data-connection-action="access" data-unsaved-save>Save access</button></details>` : ''}
         <span data-connection-result role="status"></span>
@@ -31740,9 +31907,9 @@ function elicitationRows(cards, { history = false } = {}) {
       <div class="approval-request-main">${title}${form ? KarmaxMarkdown.renderForm(form, { key: `elicit-${card.id}`, live: may, values: S.elicitDrafts[card.id] || {}, note: may ? no : '' }) : ''}
       ${may ? '' : `<div class="approval-request-actions">${no}</div>`}</div></div>`;
   };
-  // Who answered: a person, the authorized agent, or the account's policy (wiki features/mcp-elicitation § Answer policy).
+  // Who answered: a person, the Authorizer, or the account's policy (wiki features/mcp-elicitation § Answer policy).
   const done = (card) => card.decidedAs === 'auto' ? ['Approved automatically', 'done']
-    : card.decidedAs === 'avatar' ? [{ accepted: 'Approved by the authorized agent', declined: 'Declined by the authorized agent', cancelled: 'Cancelled by the authorized agent' }[card.status] || card.status, card.status === 'accepted' ? 'done' : card.status === 'declined' ? 'failed' : '']
+    : card.decidedAs === 'avatar' ? [{ accepted: 'Approved by the Authorizer', declined: 'Declined by the Authorizer', cancelled: 'Cancelled by the Authorizer' }[card.status] || card.status, card.status === 'accepted' ? 'done' : card.status === 'declined' ? 'failed' : '']
     : ({ accepted: ['Accepted', 'done'], declined: ['Declined', 'failed'], cancelled: ['Cancelled', ''], expired: ['Expired', ''] }[card.status] || [card.status, '']);
   const historyHtml = settled.length ? `<div class="approval-history"><div class="section-h">Apps' questions</div>${settled.map((card) =>
     `<div class="approval-history-row">${card.decidedAs === 'avatar' && card.avatarDecision ? avatarDecisionHtml(card.avatarDecision) : `<span class="chip ${done(card)[1]}">${esc(done(card)[0])}</span>`}<span>${esc(card.source?.label || '')}: ${esc(String(card.message || '').replace(/[*_`#>]+/g, '').replace(/\s+/g, ' ').trim())}</span></div>`).join('')}</div>` : '';
@@ -31769,18 +31936,18 @@ function browserAskRow(card) {
 }
 
 // Who answers an app account's questions: its answer policy (wiki features/mcp-elicitation § Answer policy).
-const ELICITATION_POLICY_CHOICES = [['ask', 'Ask me'], ['avatar', 'Authorized agent decides'], ['auto', 'Approve automatically']];
+const ELICITATION_POLICY_CHOICES = [['ask', 'Ask me'], ['avatar', 'Authorizer decides'], ['auto', 'Approve automatically']];
 function elicitationPolicyTip(app) {
-  return `When ${app} asks to confirm something an agent does: Ask me — you answer on the task. Authorized agent decides — the project's authorized agent answers for you, when it approves requests. Approve automatically — ${siteName()} says yes at once. Sign-ins, passwords, card numbers and personal details always come to you.`;
+  return `When ${app} asks to confirm something an agent does: Ask me — you answer on the task. Authorizer decides — the project's Authorizer answers for you, when it approves requests. Approve automatically — ${siteName()} says yes at once. Sign-ins, passwords, card numbers and personal details always come to you.`;
 }
 const ELICITATION_PERSON_ONLY = { url: 'it opens a page only you can use', secret: 'it asks for a secret', personal: 'it asks for personal details' };
-// On an open card: that the authorized agent is deciding it, or that it came to the person although the account answers without them.
+// On an open card: that the Authorizer is deciding it, or that it came to the person although the account answers without them.
 function elicitationRouteChip(card) {
-  // Called in: the authorized agent's own chip, linked to the task it decides in (src/platform/avatar-decisions.ts).
+  // Called in: the Authorizer's own chip, linked to the task it decides in (src/platform/avatar-decisions.ts).
   if (card.avatarDecision && (card.status === 'open' || ['approved', 'denied'].includes(card.avatarDecision.state))) return avatarDecisionHtml(card.avatarDecision);
   if (card.status !== 'open') return '';
   const app = card.source?.label || 'This app';
-  if (card.avatar) return ` <span class="chip" title="${esc(card.source?.kind === 'browser' ? 'You let your authorized agent approve actions on this site. You can still answer.' : `${app}'s account lets the project's authorized agent decide. You can still answer.`)}">Authorized agent deciding</span>`;
+  if (card.avatar) return ` <span class="chip" title="${esc(card.source?.kind === 'browser' ? 'You let your Authorizer approve actions on this site. You can still answer.' : `${app}'s account lets the project's Authorizer decide. You can still answer.`)}">Authorizer deciding</span>`;
   if (card.personOnly && card.policy && card.policy !== 'ask') return ` <span class="chip" title="${esc(`Never answered without you: ${ELICITATION_PERSON_ONLY[card.personOnly] || 'only you can answer it'}.`)}">Needs you</span>`;
   return '';
 }
@@ -31841,6 +32008,13 @@ function ignoreRequestButton(attribute) {
 }
 
 /** Distinct names for a person's accounts of one app: its name, then when each was connected. */
+// The projects an account is shared with, as its Project access list now says:
+// those ticked, and those the list cannot show (a project you can no longer
+// see), which a save keeps instead of unsharing.
+function connectionShares(root) {
+  const ticked = [...root.querySelectorAll('.connection-project input:checked')].map((input) => input.value);
+  return [...new Set([...ticked, ...JSON.parse(root.querySelector('[data-shared-elsewhere]')?.dataset.sharedElsewhere || '[]')])];
+}
 function connectionAccountNames(accounts) {
   const when = (a, time) => new Date(a.createdAt).toLocaleString(undefined, { month: 'short', day: 'numeric', ...(time ? { hour: 'numeric', minute: '2-digit' } : {}) });
   const named = accounts.map(a => accounts.some(b => b !== a && b.label === a.label) ? `${a.label} · ${when(a, false)}` : a.label);
@@ -31906,7 +32080,7 @@ function wireConnectionActions(root, organizationId, refresh, query) {
           button.hidden = true;
         } else { popup?.close(); await refresh(); }
       } else {
-        const body = action === 'access' ? { projectIds: [...row.querySelectorAll('input:checked')].map(input => input.value) } : {};
+        const body = action === 'access' ? { projectIds: connectionShares(row) } : {};
         await api(`/api/connections/${encodeURIComponent(id)}/${action}${oq}`, { method: action === 'access' ? 'PUT' : 'POST', body: JSON.stringify(body) });
         if (action === 'dismiss') toast('Request ignored');
         await refresh();
@@ -32060,7 +32234,7 @@ async function hydratePersonalBrowser(card) {
       <span class="setting-label mono" title="${esc(site)}">${esc(site)}</span>
       <span class="setting-value"><select class="personal-select" data-site="${esc(site)}" data-site-access aria-label="${esc(`Agents on ${site}`)}">
         <option value="allowed"${rule.access === 'allowed' ? ' selected' : ''}>Allowed</option><option value="blocked"${rule.access === 'blocked' ? ' selected' : ''}>Blocked</option></select>
-        ${toggle(site, 'approvals', rule.approvals === 'avatar', 'A', 'My authorized agent approves sending, buying, deleting and account changes here')}
+        ${toggle(site, 'approvals', rule.approvals === 'avatar', 'A', 'Your Authorizer approves sending, buying, deleting and account changes here (else you do)')}
         ${toggle(site, 'downloads', !!rule.downloads, '↓', 'Allow downloads from this site')}
         ${toggle(site, 'uploads', !!rule.uploads, '↑', 'Let agents upload files here without asking')}</span>
       <span class="setting-actions"><button type="button" class="icon-btn" data-site-forget="${esc(site)}" aria-label="${esc(`Forget ${site}`)}" title="Forget: agents ask again">×</button></span>
@@ -32210,7 +32384,7 @@ async function openConnectorEditor(query, changed, app, existing, ownerProjectId
     event.currentTarget.disabled = true;
     try {
       const inputs = [...dialog.querySelectorAll('.connection-project input')];
-      if (inputs.length) connection = await api(`/api/connections/${encodeURIComponent(connection.id)}/access${scope.query}`, { method: 'PUT', body: JSON.stringify({ projectIds: inputs.filter(input => input.checked).map(input => input.value) }) });
+      if (inputs.length) connection = await api(`/api/connections/${encodeURIComponent(connection.id)}/access${scope.query}`, { method: 'PUT', body: JSON.stringify({ projectIds: connectionShares(dialog) }) });
       if (scope.projectId && !connection.projectIds.includes(scope.projectId)) throw new Error('Share this account with this project before selecting it.');
       await changed({ ...connection, id: `composio:${connection.id}`, enabled: true, connected: true, connector: connection });
       dialog.close();
@@ -33343,20 +33517,26 @@ async function hydrateReviewRoute(scope, projectId, organizationId) {
   const renderIsCurrent = beginAsyncElementRender(box);
   const fields = agentRouteSettingsFields(scope);
   if (!fields.length) { box.innerHTML = ''; return; }
-  let own = {};
-  let inherited = {};
+  let own, inherited;
   try {
     const orgQuery = organizationId ? `?organizationId=${encodeURIComponent(organizationId)}` : '';
     const d = await api(`/api/defaults/${projectId || 'global'}/software-dev${orgQuery}`);
     own = d[scope].own;
     inherited = d[scope].inherited;
-  } catch {}
+  } catch (error) {
+    if (renderIsCurrent()) {
+      box.innerHTML = '<div class="wf-form parameter-fields"></div>';
+      settingsLoadFailed(box.firstChild, error, () => hydrateReviewRoute(scope, projectId, organizationId));
+    }
+    return;
+  }
   if (!renderIsCurrent()) return;
   // Saved by the card's "Save task defaults" (wireTaskDefaultsSave).
   box.innerHTML = `<div class="wf-form parameter-fields">${renderFields(fields, own, inherited)}</div>`;
   box.dataset.mcpScope = mcpScope(projectId || null, organizationId);
   wireAgentFields(box, { projectId, organizationId, inheritedAuthority: () => taskDefaultsAuthority(scope) });
   wireFieldResets(box, fields);
+  rememberLoaded(box.querySelector('.wf-form'), fields);
 }
 
 // The organization's logins and API keys, one row each (#cred-editor-global in
@@ -33436,18 +33616,11 @@ function wireGlobalSettings(organizationId) {
   $('#main').querySelectorAll('[data-save]').forEach((b) =>
     b.addEventListener('click', async () => {
       const wf = b.dataset.save;
-      const sec = b.closest('[data-wf]');
-      const fields = wf === '__common__' ? commonSettingsFields('global')
-        : settingsFields(wf, 'global').filter((field) => !COMMON_DEFAULT_NAMES.has(field.name));
-      const values = collectForm(sec.querySelector('.wf-form'), fields);
+      const form = b.closest('[data-wf]').querySelector('.wf-form');
+      const fields = settingsFields(wf, 'global').filter((field) => !COMMON_DEFAULT_NAMES.has(field.name));
       try {
-        if (wf === '__common__') {
-          await saveCommonSettings('global', undefined, organizationId, fields.map((f) => f.name), values);
-        } else {
-          const endpoint = organizationId && wf !== 'agent-queue'
-            ? `/api/organizations/${organizationId}/settings/${wf}` : `/api/settings/global/${wf}`;
-          await api(endpoint, { method: 'PUT', body: JSON.stringify({ values }) });
-        }
+        await patchSettings(settingsUrl('global', undefined, organizationId, wf), changedSettings(form, fields));
+        rememberLoaded(form, fields);
         flashSaved(b);
       } catch (e) { toast(e.message, true); }
     }),
@@ -34933,14 +35106,14 @@ function profileWalkthroughRow(userId) {
 const PERSONAL_VISIBILITY = [['organization', 'Visible to my organizations', 'Other members’ tasks see its name, sites and that it is yours (never the secret), and may ask you for it.'],
   ['private', 'Only my tasks', 'Nobody else’s task sees it at all.']];
 const PERSONAL_OWN_TASKS = [['allow', 'My tasks: allow', 'Your own tasks use it without asking.'], ['ask', 'My tasks: ask', 'Your own tasks ask first, too.']];
-const PERSONAL_DECIDES = [['me', 'I decide', 'Requests come to you.'], ['avatar', 'My authorized agent decides', 'Requests go to the authorized agent you chose below for that organization (you can still answer). Without one, they come to you.']];
+const PERSONAL_DECIDES = [['me', 'I decide', 'Requests come to you.'], ['avatar', 'My Authorizer decides', 'Requests go to the Authorizer you chose below for that organization (you can still answer). Without one, they come to you.']];
 // The card's other sections: [id, heading, tip, hydrate(card)], each shown
 // once its kind defines its hydrate function (a function declaration, so it
 // may live beside its kind's other console code): it fills `.personal-<id>`.
 function personalSections() {
   // (`typeof` of a name nothing declares is 'undefined', never an error.)
   return [
-    ['cards', 'Cards', 'Payment cards of your own. Your tasks spend within each task’s budget as you choose; anyone else’s task asks you (or your authorized agent) for every payment, within the card’s limit.',
+    ['cards', 'Cards', 'Payment cards of your own. Your tasks spend within each task’s budget as you choose; anyone else’s task asks you (or your Authorizer) for every payment, within the card’s limit.',
       typeof hydratePersonalCards === 'function' ? hydratePersonalCards : undefined],
     ['apps', 'Apps', 'Your own app accounts (MCP or Composio), in each organization where you connected them.',
       typeof hydratePersonalApps === 'function' ? hydratePersonalApps : undefined],
@@ -34990,7 +35163,7 @@ function personalCard() {
     ${personalSections().map(([id, heading, tip]) => `<div class="personal-section" data-personal="${esc(id)}">
       <div class="section-sub">${esc(heading)} ${policyTip(tip)}</div><div class="setting-rows ruled personal-${esc(id)}">Loading…</div></div>`).join('')}
     <div class="personal-section" data-personal="avatars">
-      <div class="section-sub">My authorized agent ${policyTip('Where an item says “My authorized agent decides”, this authorized agent answers requests for it in that organization. Only your own authorized agents that can review can be chosen.')}</div>
+      <div class="section-sub">My Authorizer ${policyTip('An agent that approves requests for you, where you switch it on: items set to “My Authorizer decides” in that organization. Only your own Authorizers that can review can be chosen.')}</div>
       <div class="setting-rows personal-avatars">Loading…</div>
     </div>
   </div>`;
@@ -35054,9 +35227,9 @@ async function hydratePersonalAvatars() {
   catch (error) { box.innerHTML = `<div class="setting-muted">${esc(plainError(error.message))}</div>`; return; }
   box.innerHTML = organizations.length ? organizations.map((org) => `<div class="setting-row">
     <span class="setting-label">${esc(org.name)}</span>
-    <span class="setting-value">${org.candidates.length ? `<select class="personal-select" data-avatar-org="${esc(org.organizationId)}" aria-label="${esc(`Authorized agent deciding for you in ${org.name}`)}">
+    <span class="setting-value">${org.candidates.length ? `<select class="personal-select" data-avatar-org="${esc(org.organizationId)}" aria-label="${esc(`Authorizer deciding for you in ${org.name}`)}">
       <option value="">None: ask me</option>${org.candidates.map((candidate) => `<option value="${esc(candidate.id)}"${candidate.id === org.avatarId ? ' selected' : ''}>${esc(candidate.name)}${candidate.num != null ? ` #${candidate.num}` : ''}</option>`).join('')}
-    </select>` : `<span class="setting-muted" title="Save a task as an authorized agent that can be forked as a Reviewer, then choose it here.">No authorized agent of yours yet</span>`}</span>
+    </select>` : `<span class="setting-muted" title="Save a task as an Authorizer that can be forked as a Reviewer, then choose it here.">No Authorizer of yours yet</span>`}</span>
   </div>`).join('') : '<div class="queue-empty">No organizations yet.</div>';
   box.querySelectorAll('select[data-avatar-org]').forEach((select) => select.addEventListener('change', async () => {
     select.disabled = true;
@@ -35331,7 +35504,8 @@ function wireNotificationsCard() {
         const field = `${behaviour}Urgencies`;
         const levels = Object.fromEntries(URGENCY_LEVELS.map((key) => [key, behaviour === 'email' ? prefs.emailUrgencies?.[key] ?? prefs.email : !!prefs.pushUrgencies?.[key]]));
         levels[level] = box.checked;
-        const saved = await api(`/api/inbox/preferences?organizationId=${encodeURIComponent(organizationId)}`, { method: 'PUT', body: JSON.stringify({ ...prefs, [field]: levels }) });
+        // Only the field this switch changes: the server keeps the rest.
+        const saved = await api(`/api/inbox/preferences?organizationId=${encodeURIComponent(organizationId)}`, { method: 'PUT', body: JSON.stringify({ [field]: levels }) });
         if (S.organizationId === organizationId) S.deliveryPreferences = saved;
       } catch (error) { box.checked = !box.checked; toast(error.message, true); }
       finally { boxes.forEach((input) => input.disabled = false); }
@@ -36154,7 +36328,7 @@ function serviceLimitEditorMarkup(view, service) {
   return `<div class="limits-editor" data-limits-editor="${esc(service.id)}" data-unsaved>
     ${field('Plan', `<input data-plan maxlength="60" value="${esc(service.planSource === 'entered' ? service.plan : '')}" placeholder="${esc(service.planSource !== 'entered' && service.plan ? service.plan : 'Plan name')}">`)}
     ${limits}${cloudflare}${organization}
-    ${field('Link', `<input type="url" data-link value="" placeholder="${esc(service.link?.url || 'https://…')}">`, 'The provider page that ↗ opens, such as its plans or billing.')}
+    ${field('Link', `<input type="url" data-link value="${esc(service.linkSource === 'entered' ? service.link.url : '')}" placeholder="${esc(service.linkSource === 'entered' ? 'https://…' : service.link?.url || 'https://…')}">`, 'The provider page that ↗ opens, such as its plans or billing.')}
     <div class="limits-editor-actions"><button type="button" class="btn sm primary" data-limits-save data-unsaved-save>Save</button>
       <button type="button" class="btn sm" data-limits-reset title="Use the published plan, limits and link">Reset</button>
       <button type="button" class="btn sm" data-limits-cancel>Cancel</button></div>
@@ -36274,6 +36448,9 @@ function managedComputeMarkup(view, extra = '') {
 // tavya's included model (wiki features/included-model): one OpenRouter
 // account, a key per organization, charged to the compute credit.
 function includedModelRow(settings) {
+  if (settings?.loadError) return `<div class="computer-providers included-model"><div class="computer-provider"><b>Included model</b>
+    <span class="setting-muted" title="${esc(settings.loadError.message || '')}">Couldn’t load</span><span class="label-row-fill"></span>
+    <button class="btn sm included-model-retry" type="button">Retry</button></div></div>`;
   const money = (micros) => `$${(Number(micros || 0) / 1e6).toFixed(2)}`;
   const state = !settings ? null : settings.enabled && settings.keyConfigured ? ['On', 'done'] : ['Off', ''];
   return `<div class="computer-providers included-model"><div class="computer-provider"><b>Included model</b>
@@ -36555,7 +36732,8 @@ async function wireManagedComputeCard() {
   catch (error) { if (card.isConnected) paneError(card, error, () => wireManagedComputeCard()); return; }
   // The included model shares the compute credit: its row sits beside the computers.
   const [included, gateways, generationProviders] = await Promise.all([
-    api('/api/settings/included-model').then((value) => value.settings, () => undefined),
+    // Not loaded is not "not connected": its dialog would save defaults over it.
+    api('/api/settings/included-model').then((value) => value.settings, (error) => ({ loadError: error })),
     api('/api/settings/model-gateways').then((value) => value.gateways || [], () => undefined),
     api('/api/settings/generation-providers').then((value) => value.providers || [], () => undefined)]);
   if (!card.isConnected) return;
@@ -36572,6 +36750,7 @@ async function wireManagedComputeCard() {
     });
   });
   card.querySelector('.included-model-edit')?.addEventListener('click', () => openIncludedModelDialog(included, wireManagedComputeCard));
+  card.querySelector('.included-model-retry')?.addEventListener('click', () => wireManagedComputeCard());
   card.querySelector('.model-gateway-add')?.addEventListener('click', () => openModelGatewayDialog(null, wireManagedComputeCard));
   card.querySelectorAll('.model-gateway[data-gateway]').forEach((row) => {
     const gateway = gateways.find((candidate) => candidate.id === row.dataset.gateway);
@@ -37343,7 +37522,7 @@ function wireInstallationSettings() {
   $('#timing-enabled')?.addEventListener('change', async event => {
     const control = event.currentTarget; control.disabled = true;
     try {
-      await api('/api/settings/global/timing', { method: 'PUT', body: JSON.stringify({ values: { enabled: control.checked } }) });
+      await patchSettings('/api/settings/global/timing', { enabled: control.checked });
       applyTimingSetting(control.checked);
     } catch (error) { control.checked = S.meta?.timingEnabled === true; toast(error.message, true); }
     finally { control.disabled = false; }
@@ -37890,7 +38069,8 @@ async function hydrateOrganizationView(panes = ORGANIZATION_PANES) {
       const [gitConnections, githubApp, githubIdentity, cliGit] = await Promise.all([
         read('git-connections').catch(error => { githubLoadError = error; return []; }),
         read('github/app').catch(error => { githubLoadError = error; return { configured: false }; }),
-        read('github/identity').catch(() => ({ profile: null })),
+        // Not loaded is not "no custom identity": its dialog would save blanks over it.
+        read('github/identity').catch((error) => ({ loadError: error })),
         read('cli-git-credentials').catch(() => null),
       ]);
       if (!live('github')) return;
@@ -37933,7 +38113,8 @@ async function hydrateOrganizationView(panes = ORGANIZATION_PANES) {
         history.replaceState(history.state, '', returned);
         connectOrganizationGithub(organizationId, () => refresh('github')).catch(error => toast(error.message, true));
       }
-      setEventHandler($('#org-github-custom'), 'click', () => openGitIdentityDialog({
+      setEventHandler($('#org-github-custom'), 'click', () => githubIdentity.loadError
+        ? (toast('Couldn’t load the automation identity. Try again.', true), refresh('github')) : openGitIdentityDialog({
         title: 'Custom automation identity', profile: githubIdentity.profile,
         endpoint: `/api/organizations/${S.organizationId}/github/identity`, onSaved: () => refresh('github'),
       }));
@@ -38087,8 +38268,8 @@ const commandLines = (text) => text.split('\n').map((line) => line.trim()).filte
 
 /** What the "Fully autonomous" switches mean (wiki features/autonomy). */
 // The glossary's autonomous project, then what each switch sets up.
-const AUTONOMOUS_TIP = 'Its authorized agent holds Project maintainer in this project. Spending starts at a $50 budget.';
-const AUTONOMOUS_ORGANIZATION_TIP = 'Here the CEO starts and steers every project, and the authorized agent holds Super-administrator. Spending starts at a $50 budget.';
+const AUTONOMOUS_TIP = 'Its Authorizer holds Project maintainer in this project. Spending starts at a $50 budget.';
+const AUTONOMOUS_ORGANIZATION_TIP = 'Here the CEO starts and steers every project, and the Authorizer holds Super-administrator. Spending starts at a $50 budget.';
 
 // New project: the name, the project's GitHub repository, and folded Secrets
 // and Environment — what Project settings holds that a project needs to start.
@@ -38335,7 +38516,7 @@ function newProject(options) {
     const saves = [
       secrets && ['secrets', api(`${base}/secrets`, { method: 'POST', body: JSON.stringify({ env: secrets }) })],
       (environment.setup.length || environment.boot.length || Object.keys(install).length)
-        && ['environment', api(`${base}/environment`, { method: 'PUT', body: JSON.stringify(environment) })],
+        && ['environment', api(`${base}/environment`, { method: 'PATCH', body: JSON.stringify(environment) })],
     ].filter(Boolean);
     const failed = (await Promise.allSettled(saves.map(([, save]) => save)))
       .map((result, index) => result.status === 'rejected' ? `${saves[index][0]}: ${result.reason?.message}` : null).filter(Boolean);
@@ -40386,7 +40567,7 @@ async function wireTaskPayments(box, projectId, initial, taskId, organizationId)
       box.dispatchEvent(new Event('change', { bubbles: true }));
     }
     box._setCards = next => { cards = next.filter(c => c.status !== 'canceled' && c.status !== 'inactive'); paint(); };
-    // A host filling the whole policy in (forking an authorized agent starts from its cards and budget).
+    // A host filling the whole policy in (forking an Authorizer starts from its cards and budget).
     box._setPolicy = (next) => {
       selected = new Set(next.cardIds ?? cards.map(c => c.id));
       if (next.currency && [...currency.options].some((option) => option.value === next.currency)) currency.value = next.currency;

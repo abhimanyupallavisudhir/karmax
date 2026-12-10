@@ -1,4 +1,5 @@
 import { prepareRelaySession, relayBrowser, relayPromptNote } from '../agent/relay-session.js';
+import { DatabaseCapacityError, DatabaseQueueTimeoutError, DatabaseUnavailableError } from '../store/async-sql.js';
 import { SignInHandovers } from '../platform/sign-in-handover.js';
 import { reviewedBy } from '../domain/sub-task-responses.js';
 import { ANY_PROVIDER, applyComputer, isAnyProvider, isCloudProvider, isComputerless, machineShape, normalizeComputer, withoutCheckoutsIfComputerless, worldMachine, type MachineShape,
@@ -54,7 +55,8 @@ import { SetupClock } from '../world/setup-clock.js';
 import { AgentChannelLost, AgentToolsUnavailable, modelProviderUnavailable, toolsUnavailableActivity, toolsUnavailableNotice, ProviderCapacityFull, ProviderOutage, ProviderPolicyFailure, SandboxProviderFailure, confirmSandboxFailure, isProviderPolicyRejection, classifyProviderTurnError, isTransportError, isResourceKill, agentStopSignal, isUnsendableSession, freshSessionNotice, type LimitClassification } from '../agent/limits.js';
 import { cacheUsageReading, cappedModelLogins, probeClaudeUsage, probeCodexUsage, type UsageResult } from '../agent/usage.js';
 import { clearBranchUnpublished, markBranchUnpublished, markCheckpointStale } from '../world/checkpoint-staleness.js';
-import { usageAdmissionId as admissionIdFor } from '../domain/turn-admission.js';
+import { usageAdmissionId as admissionIdFor, type RestartCause } from '../domain/turn-admission.js';
+import { attemptRestartCause } from './attempt-process.js';
 import { hostStats, hostMemoryTight } from './agent-slots.js';
 import { Store, type ViewPublicationOrder } from '../store/db.js';
 import { WorldRegistry } from '../world/registry.js';
@@ -109,6 +111,9 @@ import { restoreLapsedDelegations } from '../platform/delegation-restore.js';
 import { followActiveGithubAccount, recordGithubAccountKept } from '../platform/coordinator-github-account.js';
 import { GitProfiles, userGitScope } from '../autonomy/git-profiles.js';
 import { recordedBase, worldRepos, worldRepoSource, worldRepoTarget } from '../world/types.js';
+import { agentCheckoutEnv, agentCheckoutWorld, agentEnvWorld } from '../world/agent-checkout.js';
+import { turnIsolation } from '../world/turn-isolation.js';
+import { makeAgentCheckoutActivities } from './agent-checkouts.js';
 import { pullRequestHandle, pullRequestView, isPullRequestView, proposalCheckouts } from '../world/pr-view.js';
 import { git as hostGit, isolatedGitEnvironment } from '../world/git.js';
 import { brokerFinalizeMerge, brokerPublishBranch, brokerPushBranches, describeGitPushError, describePublishFailures,
@@ -173,7 +178,7 @@ import { CodexHistoryError } from '../agent/codex-history.js';
 import { importWithPanagent, reuseNativeImport, stableImportSessionId, looksLikeConversationUrl, publicConversationShare, type PanagentSource } from '../agent/panagent.js';
 import { SHARE_APPS } from '../agent/conversation-shares.js';
 import { publicShare, publicConversationHtml } from '../gateway/conversation-sharing.js';
-import { carryClaudeSession, hostHoldsSession, remoteAgentHomeRelative, isRemoteAgentWorld, materializeRemoteSession, prewarmRemoteAgentHome, readRemoteImport, RemoteAgentCliUnavailable } from '../agent/remote-process.js';
+import { carryClaudeSession, claudeHomeHoldsSession, hostHoldsSession, remoteAgentHomeRelative, isRemoteAgentWorld, materializeRemoteSession, prewarmRemoteAgentHome, readRemoteImport, RemoteAgentCliUnavailable } from '../agent/remote-process.js';
 import { checkWorldDisk, diskNotice, diskRatio, diskWasFull, DISK_REARM_RATIO, DISK_WARN_RATIO, isDiskFullMessage, largestWorldPaths,
   outOfDiskMessage, worldUsage, type DiskCheck } from '../world/disk.js';
 import { ComputerUnfit, DISK_CANNOT_HOLD_DATA, computerLimits, diskGrowsAtStart, diskHolding, providerLabel, type ComputerLimits } from '../domain/computer-limits.js';
@@ -315,6 +320,17 @@ function unfitFailure(error: unknown): ApplicationFailure | undefined {
   return undefined;
 }
 
+/** tavya's own database out of reach or overloaded while the turn recorded
+ * what it did: infrastructure the retry rides out (it resumes the session),
+ * never the model provider's outage, which its 503 looked like (2026-12-09:
+ * turns "provider unavailable" after a PostgreSQL restart). */
+function tavyaDatabaseOutage(error: unknown): boolean {
+  for (let cause = error, depth = 0; cause && depth < 8; cause = (cause as { cause?: unknown }).cause, depth++)
+    if (cause instanceof DatabaseUnavailableError || cause instanceof DatabaseCapacityError || cause instanceof DatabaseQueueTimeoutError)
+      return true;
+  return false;
+}
+
 /**
  * Tag a thrown turn error for Temporal's retry policy (the `turns` proxy in the
  * workflows) — see src/workflows/failures.ts for the taxonomy. Original
@@ -331,7 +347,7 @@ function classifyTurnError(err: unknown, provider?: Provider, sandbox?: { diagno
   // their retryable infrastructure classification through this outer boundary.
   if (err instanceof AdmissionBackpressureError || err instanceof AgentAdmissionInfrastructureError
     || err instanceof AgentResourcesUnavailableError || err instanceof AgentChannelLost || err instanceof RemoteAgentCliUnavailable
-    || err instanceof AgentToolsUnavailable) {
+    || err instanceof AgentToolsUnavailable || tavyaDatabaseOutage(err)) {
     return ApplicationFailure.create({ message: msg, type: 'agent-infra', nonRetryable: false, cause });
   }
   if (err instanceof ProviderPolicyFailure || isProviderPolicyRejection(err)) {
@@ -400,6 +416,9 @@ interface StoppedTurn {
   at: number;
   reason?: 'compute' | 'provider';
   detail?: string;
+  /** The config home of the login the stopped turn ran on, which holds its
+   * session ('(profile)' for none): the continuation may be leased another. */
+  home?: string;
 }
 const stoppedTurnKey = (taskId: string, speaker: string) => `turn-stopped:${taskId}:${speaker}`;
 
@@ -772,6 +791,18 @@ export interface RunAgentTurnArgs {
   /** `session` was made under this other login (its config home): the turn
    *  carries it to the leased one, or starts afresh where it cannot. */
   sessionHome?: string;
+  /** Concurrent agents: the called-in agent's own checkout. Its turn runs
+   * there (directory, World section of the prompt, `PORT`, `TAVYA_AGENT`);
+   * `worldHandle` stays the world's. */
+  agentCheckout?: import('../domain/types.js').AgentCheckout;
+  /** Concurrent agents: the other agents working in this world as the turn
+   * starts, and their trees (read-only to this agent): the task checkout
+   * (`do`) and each live Agent N's worktrees. Its prompt lists them. */
+  peers?: Array<{ agent: string; label: string; roots: Array<{ name: string; root: string }> }>;
+  /** Concurrent agents (part C): its processes carry `TAVYA_AGENT` (the share
+   * guard tells agents apart by it) and, where the world gives root, it runs
+   * in its own mount namespace with the other agents' trees read only. */
+  concurrent?: boolean;
 }
 
 export interface PrepareChildArgs {
@@ -906,7 +937,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
     return `\nThe other attempts:\n${lines.join('\n')}\nCompare them before choosing: get_conversation(task_id) shows an attempt's conversation, and import_task_branch(task_id) fetches its branch so you can diff it against this one.`;
   };
   /** The agent spec a Responder's or Reviewer's turn runs with. A task keeps
-   * the routes it was made with; one forking the project's authorized agent (made while
+   * the routes it was made with; one forking the project's Authorizer (made while
    * it still answered and reviewed, before 2026-12-02), or any task that is
    * gone, runs as the role's default agent — the plain agent its project's
    * routes now are (wiki features/avatars § The judge) — rather than a fork
@@ -1994,7 +2025,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       approvedProjectIds?: string[];
     } | undefined;
     // Projects approved for it by someone not acting for its person (an
-    // authorized agent, another person) widen where it acts, as its person's (task #1307).
+    // Authorizer, another person) widen where it acts, as its person's (task #1307).
     const approvedProjects = !agentAuthorization && !avatar ? storedAuthorization?.approvedProjectIds ?? [] : [];
     const ownReach = storedAuthorization?.scope === 'projects' && storedAuthorization.projectIds?.length
       ? storedAuthorization.projectIds : [args.task.projectId];
@@ -2058,7 +2089,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       // its having none) with it: every re-authorization re-makes or drops it
       // there, while the workflow input keeps the one the task started with.
       // That one only stands in for a task stored with no authorization at all
-      // (tavya-error 4d13b46f42765a30, task #1307: an authorized agent widened #1269 to
+      // (tavya-error 4d13b46f42765a30, task #1307: an Authorizer widened #1269 to
       // more projects and dropped its delegation; the frozen one, for the
       // first project only, refused every turn).
       delegationId: avatar ? undefined : agentAuthorization ? agentAuthorization.delegationId
@@ -2087,7 +2118,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
     // A turn acting for a person holds what came from them only while they still do: every check of
     // it asks again (TokenAuthority.check, `personBound`). What others gave it — approved permissions and
     // credentials, what it holds that its person did not hold even now — is kept
-    // for the turn. An authorized agent's fork, or a task an authorized agent authorized, is bounded by the authorized agent instead.
+    // for the turn. An Authorizer's fork, or a task an Authorizer authorized, is bounded by the Authorizer instead.
     let beyondPerson: string[] | undefined;
     if (!avatar && !authorizingAvatarId && mintScope.delegationId && deps.authorization && deps.tokens) {
       const person = (await deps.tokens.delegationIdentity(mintScope.delegationId))?.humanUserId;
@@ -3497,6 +3528,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       let workflowRunId: string | undefined;
       let scheduleToStartWallEstimateMs: number | undefined;
       let computeHoldId: string | undefined;
+      let attemptCause: RestartCause | undefined;
       try {
         const activity = activityContext.current();
         timingAttempt = activity.info.attempt;
@@ -3506,6 +3538,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         hbSession = (activity.info.heartbeatDetails as { session?: string } | undefined)?.session
           ?? (activity.info.attempt > 1 ? (await store.kvGet(`turnsession:${timingTurnId}`)) : undefined);
         heartbeat = () => activity.heartbeat(hbSession ? { session: hbSession } : undefined);
+        // First, before anything can fail: which process runs this attempt, and so what ended the one before.
+        attemptCause = await attemptRestartCause(store, timingTurnId, activity.info.attempt);
         // Cross-clock estimate only: Temporal schedule to worker receipt.
         if ((await timingEnabled(store))) scheduleToStartWallEstimateMs = Date.now() - activity.info.currentAttemptScheduledTimestampMs;
       } catch { /* direct fixture */ }
@@ -3709,12 +3743,14 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
                 ? `(This turn was interrupted mid-run: ${interruption.summary}.${interruption.memoryExhausted
                   ? ' Keep memory-hungry commands (type checks, test suites, builds) within the memory `free -m` reports as available.' : ''}`
                   + ` ${INTERRUPTED_COMMANDS} ${INTERRUPTED_REPLY})`
-                // The only undiagnosed cause left is a lost heartbeat: turns have no time limit.
-                : `(This turn was interrupted mid-run — the worker restarted, the connection dropped, or the host slept. ${INTERRUPTED_COMMANDS} ${INTERRUPTED_REPLY})`,
+                : attemptCause === 'deploy'
+                  ? `(This turn was interrupted mid-run: ${BRAND} was updated to a new release. ${INTERRUPTED_COMMANDS} ${INTERRUPTED_REPLY})`
+                  // The only undiagnosed cause left is a lost heartbeat: turns have no time limit.
+                  : `(This turn was interrupted mid-run — the worker restarted, the connection dropped, or the host slept. ${INTERRUPTED_COMMANDS} ${INTERRUPTED_REPLY})`,
               ts: Date.now(),
             },
           ];
-          (await record(args.taskId, 'turn.resumed', { role: args.role, attempt: actx.info.attempt }));
+          (await record(args.taskId, 'turn.resumed', { role: args.role, attempt: actx.info.attempt, ...(attemptCause ? { cause: attemptCause } : {}) }));
         }
       } catch {
         /* not running inside a Temporal activity (e.g. a direct unit test) */
@@ -3726,6 +3762,9 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       // reached the conversation meanwhile (a person's message ending the wait)
       // follows the notice, so it is read now, not after the continued work.
       let stoppedResumed: { seen: number } | undefined;
+      // The config home of the login that made `session`, when it may be another
+      // than this turn's: the session is carried here (below), else dropped.
+      let sessionHome = args.sessionHome;
       if (!resumedActivityAttempt) {
         let stopped: StoppedTurn | undefined;
         for (const key of [stoppedTurnKey(args.taskId, speaker), `compute-stopped:${args.taskId}:${speaker}`]) {
@@ -3738,6 +3777,10 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           catch { restoredJournal = undefined; }
           session = stopped.session;
           hbSession = stopped.session;
+          // Its session is in the home of the login the stopped turn ran on; the
+          // wait may have ended on another (tavya-error e3bd1d135d18dce3). A
+          // record from before it names none: the workflow's, as before.
+          sessionHome = stopped.home ?? sessionHome;
           liveChannel = false;
           deliveredMessages = 0;
           const read = Math.min(Math.max(Number(stopped.seen) || 0, restoredJournal?.delivered ?? 0), messages.length);
@@ -4281,23 +4324,43 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       // login (Claude Code's are plain files on this host, nothing in them the
       // login's own), else it is started afresh as before. A Codex thread is
       // not carried: its reasoning items are encrypted for the account.
-      if (session && !fork && args.sessionHome) {
-        const carried = profile.provider === 'claude' && !apiRail && !isMessagesSession(session)
-          && !!resolvedAuth?.configHome && args.sessionHome !== '(profile)'
-          && carryClaudeSession(args.sessionHome, resolvedAuth.configHome, session);
-        (await record(args.taskId, 'session.carried', { role: args.role, ...(sharedConversation ? { participant: speaker } : {}),
-          session, carried, ...(schedulingAccount ? { account: schedulingAccount } : {}) }));
-        if (!carried) {
-          session = undefined;
-          messages = ownView;
-          deliveredMessages = 0;
-        }
-      }
-      if (session && !fork && profile.provider === 'claude' && (isMessagesSession(session) !== apiRail
-        || (apiRail && !messagesSessionExists(session)))) {
+      // A session this turn cannot resume: the agent starts a fresh one with the
+      // whole conversation (or, long-running, a briefing: planned below), never
+      // the continuation notice of a turn it no longer holds.
+      const dropSession = () => {
         session = undefined;
+        hbSession = undefined;
         messages = ownView;
         deliveredMessages = 0;
+        resumedActivityAttempt = false;
+        stoppedResumed = undefined;
+        liveChannel = true;
+      };
+      if (session && !fork && sessionHome && sessionHome !== (resolvedAuth?.configHome ?? '(profile)')) {
+        const carried = profile.provider === 'claude' && !apiRail && !isMessagesSession(session)
+          && !!resolvedAuth?.configHome && sessionHome !== '(profile)'
+          && carryClaudeSession(sessionHome, resolvedAuth.configHome, session);
+        (await record(args.taskId, 'session.carried', { role: args.role, ...(sharedConversation ? { participant: speaker } : {}),
+          session, carried, ...(schedulingAccount ? { account: schedulingAccount } : {}) }));
+        if (!carried) dropSession();
+      }
+      if (session && !fork && profile.provider === 'claude' && (isMessagesSession(session) !== apiRail
+        || (apiRail && !messagesSessionExists(session)))) dropSession();
+      // Whatever led here, Claude Code resumes a session only from its login's
+      // home (the host's copy, or the sandbox's for that login): one neither
+      // holds fails at once with "No conversation found with session ID", and
+      // the task would stop for a person who can do nothing but the same again.
+      // Start afresh instead, and say so (tavya-error e3bd1d135d18dce3).
+      if (session && !fork && profile.provider === 'claude' && !apiRail && !isMessagesSession(session)
+        && resolvedAuth?.configHome && loginCli !== 'sandbox'
+        && !(await claudeHomeHoldsSession(world, resolvedAuth.configHome, session))) {
+        (await record(args.taskId, 'session.missing', { role: args.role, ...(sharedConversation ? { participant: speaker } : {}),
+          session, ...(schedulingAccount ? { account: schedulingAccount } : {}) }));
+        (await record(args.taskId, 'agent.activity', { id: 'session-missing', kind: 'status', phase: 'completed',
+          title: "Started a new session: the agent's last one was not on this login",
+          role: args.role, ...(sharedConversation ? { participant: speaker } : {}), attempt: activityAttempt, workflowRunId,
+          ...((args.agentTurnId ?? legacyAgentTurnId) ? { turnId: args.agentTurnId ?? legacyAgentTurnId } : {}) }));
+        dropSession();
       }
 
       // A login of a task without a computer: its sandbox (the task's own,
@@ -4555,6 +4618,9 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         role: args.role,
         task: promptTask,
         world: promptWorld,
+        ...(args.agentCheckout ? { agentCheckout: args.agentCheckout } : {}),
+        // The other live trees at this turn's start (#1357 part A passes them).
+        ...(args.peers?.length ? { peers: args.peers } : {}),
         ...(requestedComputer ? { computer: requestedComputer } : {}),
         ...(turnDisk?.check ? { disk: turnDisk.check.disk } : {}),
         ...(otherProviders.length ? { providers: otherProviders } : {}),
@@ -4870,7 +4936,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           (await store.admitAgentUsage({ id: admissionId, organizationId, projectId: args.task.projectId,
             taskId: args.taskId, provider: modelProvider, model: profile.model, fundingSource,
             ...(activityAttempt > 1 ? { retryOf: Array.from({ length: activityAttempt - 1 },
-              (_, index) => admissionIdFor(turnId, index + 1)) } : {}),
+              (_, index) => admissionIdFor(turnId, index + 1)), ...(attemptCause ? { restartCause: attemptCause } : {}) } : {}),
           }));
           // A rejected admission does not own the existing reservation and must
           // not release it in finally (it may belong to a different live turn).
@@ -5031,10 +5097,22 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             relayNote = relayPromptNote(session.mode);
           } catch (error) { warn(error); }
         }
+        // Concurrent agents (part C): who this turn is to the share guard, the
+        // other agents' trees read only where the world allows, and what its
+        // prompt says about both. Never holds the turn back.
+        const agentKey = args.agentCheckout?.agent ?? args.participant ?? (args.role === 'do' ? 'do' : args.role);
+        const agentEnv: Record<string, string> = args.concurrent || args.agentCheckout ? { TAVYA_AGENT: agentKey } : {};
+        const isolation = !computerless && (args.agentCheckout || args.peers?.length)
+          ? await turnIsolation(world, { agent: agentKey, ...(args.agentCheckout ? { checkout: args.agentCheckout } : {}), ...(args.peers ? { peers: args.peers } : {}) })
+            .catch((error: unknown) => { console.warn(`[isolation] ${args.taskId}: ${error instanceof Error ? error.message : String(error)}`); return undefined; })
+          : undefined;
         let priorUsage: AdapterTurn['usage'];
         const turnInput: TurnInput = {
           profile,
-          world,
+          // A called-in agent of a concurrent task works in its own checkout
+          // (its worktrees, PORT, TAVYA_AGENT); everything else of this turn
+          // (changed files, checkpoint, branch adoption) keeps the world's.
+          world: args.agentCheckout ? agentCheckoutWorld(world, args.agentCheckout) : Object.keys(agentEnv).length ? agentEnvWorld(world, agentEnv) : world,
           ...(harnessWorld ? { harnessWorld } : {}),
           messages: turnMessages,
           session,
@@ -5042,7 +5120,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           fork,
           agent,
           ...(longRunning ? { longRunning } : {}),
-          systemPrompt: systemPrompt + diskPromptNotice + relayNote + skippedEnvNotice(skippedEnv) + onceEnvNotice(onceEnv) + (unreadyTools.length ? `\n\n${toolsUnavailableNotice(unreadyTools)}` : '') + (profile.mcpConnections?.some(id => id.startsWith('composio:')) ? '\nSelected app accounts (use list_connections and the connection tools; existing sharing permissions still apply): ' + profile.mcpConnections.filter(id => id.startsWith('composio:')).map(id => id.slice(9)).join(', ') : ''),
+          systemPrompt: systemPrompt + (isolation?.notice ? `\n\n${isolation.notice}` : '') + diskPromptNotice + relayNote + skippedEnvNotice(skippedEnv) + onceEnvNotice(onceEnv) + (unreadyTools.length ? `\n\n${toolsUnavailableNotice(unreadyTools)}` : '') + (profile.mcpConnections?.some(id => id.startsWith('composio:')) ? '\nSelected app accounts (use list_connections and the connection tools; existing sharing permissions still apply): ' + profile.mcpConnections.filter(id => id.startsWith('composio:')).map(id => id.slice(9)).join(', ') : ''),
           role: args.role,
           // An agent of a shared conversation is resumed after its pause
           // (software-dev-participant-waits-v1).
@@ -5050,6 +5128,9 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           maxTurns: profile.maxTurns,
           ...(resolvedAuth ? { resolvedAuth } : {}),
           ...turnEnv,
+          ...(args.agentCheckout || Object.keys(agentEnv).length ? { extraEnv: { ...(turnEnv as { extraEnv?: Record<string, string> }).extraEnv,
+            ...agentEnv, ...(args.agentCheckout ? agentCheckoutEnv(args.agentCheckout) : {}) } } : {}),
+          ...(isolation?.wrapper ? { launchWrapper: isolation.wrapper } : {}),
           // MCP servers the workflow gives its agents (SPEC §7.5).
           agentMcp: computerless ? [] : [...(args.task.workflow ? manifest(args.task.workflow)?.agentMcp ?? [] : []), ...chosenMcp],
           ...(activityAttempt > 1 ? { toolsOptional: true } : {}),
@@ -5179,7 +5260,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
                 onSpend: async (req: any, outcome: any) => {
                   await record(args.taskId, 'spend.requested', { ...req, status: outcome.status, reason: outcome.reason,
                     ...(outcome.requestId ? { requestId: outcome.requestId } : {}), ...(outcome.ownerUserId ? { ownerUserId: outcome.ownerUserId } : {}) });
-                  // A person's card asks its owner (or their authorized agent): the gateway routes it (wiki features/personal-items § Cards).
+                  // A person's card asks its owner (or their Authorizer): the gateway routes it (wiki features/personal-items § Cards).
                   if (outcome.ownerUserId && outcome.status === 'needs_approval' && outcome.requestId && token)
                     await turnPlatformRequest({ token, method: 'POST', path: `/api/payments/requests/${encodeURIComponent(outcome.requestId)}/route`, signal })
                       .catch(async (error: unknown) => { await record(args.taskId, 'spend.route-failed', { requestId: outcome.requestId, error: error instanceof Error ? error.message : String(error) }); });
@@ -5380,7 +5461,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           const record: StoppedTurn = { role: args.role, session: session_, baseSession: args.session ?? null,
             journalKey: turnSessionKey ? `${turnSessionKey}:journal` : undefined,
             seen: Math.max(stoppedResumed?.seen ?? args.messages.length, restoredJournal?.delivered ?? 0), at: Date.now(),
-            reason, ...(detail ? { detail } : {}) };
+            reason, ...(detail ? { detail } : {}), home: resolvedAuth?.configHome ?? '(profile)' };
           (await store.kvSet(stoppedTurnKey(args.taskId, speaker), JSON.stringify(record)));
         };
         if (computeStop.signal.aborted && !signal?.aborted) {
@@ -9204,6 +9285,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       return newId('task');
     },
   };
+  // Concurrent agents' own checkouts open the world as the task's turns do.
+  Object.assign(activities, makeAgentCheckoutActivities({ openWorld: (handle, taskId) => openWorld(handle, taskId) }));
   const agentTurn = activities.runAgentTurn;
   activities.runAgentTurn = async (args) => {
     const holds: Array<(failure?: unknown) => void> = [];
@@ -9212,7 +9295,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
     catch (error) { failure = error ?? new Error('agent turn failed'); throw error; }
     finally { for (const release of holds) release(failure); }
   };
-  return activities;
+  return activities as typeof activities & import('./agent-checkouts.js').AgentCheckoutActivities;
 }
 
 /** The host's own Claude or Codex sign-in or key: what a self-hosted
