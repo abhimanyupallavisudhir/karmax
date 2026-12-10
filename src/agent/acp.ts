@@ -58,6 +58,7 @@ import { ClaudeAdapter } from './claude.js';
 import { BRAND } from '../domain/brand.js';
 import { KIMI_CODE_EFFORT, OPENCODE_REFUSED_EFFORT } from './effort.js';
 import { ModelRequestStalled, ProviderOutage, ProviderStreamError, SandboxProviderFailure } from './limits.js';
+import { AgentMadeNoProgress, lostResponsesMessage } from './no-progress.js';
 import { ensureOpenCodeLoginFresh, OPENCODE_SANDBOX_REFRESH_MARGIN_MS, openCodeRefresher, staleOpenCodeEntries } from './opencode-logins.js';
 
 interface HarnessSpec {
@@ -782,17 +783,20 @@ export class AcpAdapter implements AgentAdapter {
       thought = undefined;
     };
     const finalText = () => { endThought(); endMessage(); return messages.join('\n\n'); };
-    /** The stall guard's record of this session (opencode-stall-guard.mjs), as
-     * the turn's failure; undefined when it left none. */
-    const modelRequestStalled = async (): Promise<ModelRequestStalled | undefined> => {
+    /** The OpenCode guard's record of this session (opencode-stall-guard.mjs), as
+     * the turn's failure: a request left silent, or responses lost before
+     * anything ran (task #1337); undefined when it left none. */
+    const modelRequestStalled = async (): Promise<ModelRequestStalled | AgentMadeNoProgress | undefined> => {
       const file = this.provider === 'opencode' ? spec.env.KARMAX_OPENCODE_STALL_FILE : undefined;
       if (!file || !sessionId) return undefined;
-      let record: { sessionID?: unknown; message?: unknown } | undefined;
+      let record: { sessionID?: unknown; message?: unknown; kind?: unknown; responses?: unknown; finish?: unknown; outputTokens?: unknown; at?: unknown } | undefined;
       try {
         const text = remote ? (await runtimeWorld.exec('cat', ['--', file], { timeoutMs: 30_000 })).stdout : fs.readFileSync(file, 'utf8');
         record = JSON.parse(text);
       } catch { return undefined; }
       if (record?.sessionID !== sessionId) return undefined;
+      if (record.kind === 'lost')
+        return new AgentMadeNoProgress(Number(record.responses) || 0, 0, lostResponsesMessage(record));
       const message = typeof record.message === 'string' ? record.message : '';
       const waited = Number(/after (\d+)\s*ms/i.exec(message)?.[1]) || openCodeTimeouts(openCodeModel(input.profile)).chunkTimeout;
       return new ModelRequestStalled(vendorName(credentialProvider(input.profile)), waited, message || undefined);
@@ -1160,7 +1164,7 @@ export class AcpAdapter implements AgentAdapter {
       // it produced; the retry resumes the session (task 348).
       if (remoteProcess?.lost) throw remoteProcess.lost;
       if (remoteProcess?.unavailable) throw remoteProcess.unavailable;
-      if (error instanceof ModelRequestStalled) throw error;
+      if (error instanceof ModelRequestStalled || error instanceof AgentMadeNoProgress) throw error;
       const stalled = ctx.signal?.aborted ? undefined : await modelRequestStalled();
       if (stalled) throw stalled;
       const detail = stderr.trim();

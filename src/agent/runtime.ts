@@ -12,6 +12,7 @@ import { worldRepos } from '../world/types.js';
 import { BRAND } from '../domain/brand.js';
 import { formatMinorUnits } from '../util/currency.js';
 import { assertRunnableProvider } from './provider-registry.js';
+import { AgentMadeNoProgress, noProgressGuard, type NoProgressState } from './no-progress.js';
 
 /** An amount in minor units of `currency`, as the approver reads it: 1250 JPY, 12.500 KWD. */
 const money = (minor: number | undefined, currency = 'usd') => `${formatMinorUnits(minor ?? 0, currency)} ${currency.toUpperCase()}`;
@@ -53,6 +54,9 @@ export interface TurnJournal {
   shipped?: Array<{ checkout: string; childTaskId: string; branch: string }>;
   /** Absolute `msgs` index delivered so far (initial snapshot + mid-turn follow-ups). */
   delivered?: number;
+  /** The no-progress guard's count since the turn last moved (no-progress.ts),
+   *  so a retried or continued attempt keeps counting. */
+  noProgress?: NoProgressState;
 }
 
 export interface RunTurnDeps {
@@ -246,6 +250,12 @@ export async function runTurn(input: TurnInput, deps: RunTurnDeps): Promise<Turn
   let worldHandle: import('../world/types.js').WorldHandle | undefined = restored.worldHandle;
   const shipped: NonNullable<TurnJournal['shipped']> = [...(restored.shipped ?? [])];
   let delivered = restored.delivered;
+  // A model answering again and again without doing anything ends the turn,
+  // counted across this turn's attempts (no-progress.ts, task #1337).
+  const progress = noProgressGuard(restored.noProgress);
+  let stalled: AgentMadeNoProgress | undefined;
+  const guardStop = new AbortController();
+  const turnSignal = deps.signal ? AbortSignal.any([deps.signal, guardStop.signal]) : guardStop.signal;
   // Saves are serialized so a later snapshot can never be overwritten by an earlier one.
   let journalSaves = Promise.resolve();
   const journal = (): Promise<void> => {
@@ -261,6 +271,7 @@ export async function runTurn(input: TurnInput, deps: RunTurnDeps): Promise<Turn
       ...(skills.length ? { skills: [...skills] } : {}),
       ...(worldHandle ? { worldHandle } : {}), ...(shipped.length ? { shipped: [...shipped] } : {}),
       ...(delivered !== undefined ? { delivered } : {}),
+      ...(progress.state() ? { noProgress: progress.state() } : {}),
     };
     // A failed save leaves this attempt's in-memory outcome intact; only a later
     // retry would lose it, which is no worse than before the journal existed.
@@ -497,7 +508,11 @@ export async function runTurn(input: TurnInput, deps: RunTurnDeps): Promise<Turn
     emitActivity(given) {
       // Every harness's ids, however long, are recorded and sent short.
       const id = boundedStepId(given.id), activity = id === given.id ? given : { ...given, id };
-      output.flush(); answer.observe(activity); return observe(async () => {
+      output.flush(); answer.observe(activity);
+      const counted = stalled ? {} : progress.observe(activity);
+      if (counted.save) void journal();
+      if (counted.fired) { stalled = counted.fired; guardStop.abort(counted.fired); }
+      return observe(async () => {
       const output = outputObserved();
       const firstText = activity.kind === 'message' && activity.title?.trim() ? trace?.markOnce('first.text') : undefined;
       await Promise.all([saysSomethingNew(activity) ? deps.onActivity?.(activity) : undefined, output, firstText]);
@@ -513,7 +528,7 @@ export async function runTurn(input: TurnInput, deps: RunTurnDeps): Promise<Turn
     onSession: deps.onSession ? session => observe(() => deps.onSession!(session)) : undefined,
     reportUsage: deps.onProviderUsage,
     reportQuota: deps.onQuotaReading,
-    signal: deps.signal,
+    signal: turnSignal,
     heartbeat: deps.heartbeat,
     ...(liveSecretEnv ? { onSecretEnvChange(listener: () => void | Promise<void>) {
       secretEnvListeners.add(listener);
@@ -535,6 +550,8 @@ export async function runTurn(input: TurnInput, deps: RunTurnDeps): Promise<Turn
     // A task without a computer: tavya's own tools only, host-side on an API
     // key, or its login's CLI in the machine the activity gave it (harnessWorld).
     turn = isComputerlessWorld(input.world) ? await runComputerlessTurn(adapter, input, ctx) : await adapter.runTurn(input, ctx);
+    // An adapter may return what it had once stopped: the turn still did nothing.
+    if (stalled) throw stalled;
     deps.onProviderResult?.(turn);
     if (!deps.signal?.aborted) output.flush();
     await drainObservers();
@@ -565,7 +582,9 @@ export async function runTurn(input: TurnInput, deps: RunTurnDeps): Promise<Turn
       ...(turn.termination.reason ? { detail: turn.termination.reason } : {}),
     }));
     if (observerFailed) throw observerError;
-  } catch (error) {
+  } catch (caught) {
+    // The guard stopped the adapter: whatever it threw for that, the cause is the guard's.
+    const error = stalled && !deps.signal?.aborted ? stalled : caught;
     output.discard();
     // Someone stopped the agent or cancelled the task (not a worker shutdown,
     // which resumes the turn): that is not a failure.

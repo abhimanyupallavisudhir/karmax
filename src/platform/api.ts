@@ -162,7 +162,7 @@ import { CEO_PRINCIPAL, ensureCeo, untouchedCeoDraft } from './ceo.js';
 import { acceptsQueuedMessages, parsePending, pendingForView, pendingMessagesKey, PENDING_MESSAGES_PREFIX, QUEUED_FOLLOW_UP_ACTION, type PendingMessage, type SentMessage } from './pending-messages.js';
 import type { AccountLeaseAnswer, AccountQueueView } from '../coordinators/account.js';
 import type { SchedulingQueueTask, SchedulingQueueView } from '../scheduling/view.js';
-import { assertAgentSpec, childComputer, childPriceBy, inheritedComputer, subTaskParams } from './agent-params.js';
+import { assertAgentSpec, childComputer, childPriceBy, inheritedComputer, subTaskParams, colonAgentKeys } from './agent-params.js';
 import { CALLED_AGENT_FIELD, agentSpecsByParticipant, authorityKey, normalizeAgentAuthority, type StoredAgentAuthorization } from './agent-authority.js';
 import { continuesInNewTask, endedTaskAnswer, endedTaskAsk, forkConversation, forkCut, forkedAgent, forkSourceRole, type AgentChoice, type EndedTaskAsk, type ForkCut } from '../domain/forks.js';
 import { EndedRunError } from './ended-run.js';
@@ -2352,6 +2352,8 @@ export class KarmaxApi {
       maxPriceFrom?: { price?: number; setter?: MaxPriceSetter } } = {},
   ): Promise<TaskRecord & { authorizationGap?: AuthorizationGap & { participant?: string };
     authorizationRequest?: { id: string; audience: string[] } }> {
+    // `agent_do` is `agent:do` (Gemini cannot write a key with a colon).
+    if (args.params) args = { ...args, params: colonAgentKeys(args.params) };
     if (args.templateId) {
       const { templateId, ...plain } = args;
       return this.createTask(token, await this.withTemplate(token, templateId, plain), receivedAt, internal);
@@ -12027,7 +12029,7 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     // Replacing every param is how a draft's or an armed task's form saves; one
     // arriving here was sent before the task started (#805).
     if (options.replace) throw new TaskStartedError('This task has already started');
-    patch = stripPlatformMetadata({ ...patch });
+    patch = colonAgentKeys(stripPlatformMetadata({ ...patch }));
     // Cards and budget are the task's, not the workflow's. A policy equal to the
     // one in force (a form sends it back whole) is no edit; a change needs
     // payment authority, checked before anything else is applied.

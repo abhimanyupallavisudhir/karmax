@@ -1,22 +1,34 @@
 /**
- * tavya's OpenCode plugin: a model request the provider never answers ends the
- * turn after one retry, instead of after OpenCode's five (task #1243).
+ * tavya's OpenCode plugin: OpenCode must not wait or loop on a model that
+ * never moves the turn on. Two guards, each ending the turn with a plain
+ * message the adapter reads from KARMAX_OPENCODE_STALL_FILE (acp.ts):
  *
- * OpenCode 1.18 aborts a request whose provider sends nothing at all, neither
- * headers nor a byte of the stream, for its `headerTimeout` or `chunkTimeout`
- * (tavya sets both: acp.ts openCodeTimeouts), and retries it up to five times.
- * A keep-alive or a thinking delta is a byte, so a request that is thinking,
- * however long, never times out. Five retries of a silent provider kept a turn
- * waiting half an hour before it failed with OpenCode's own words for it.
+ * 1. A request the provider never answers ends the turn after one retry,
+ * instead of after OpenCode's five (task #1243). OpenCode 1.18 aborts a
+ * request whose provider sends nothing at all, neither headers nor a byte of
+ * the stream, for its `headerTimeout` or `chunkTimeout` (tavya sets both:
+ * acp.ts openCodeTimeouts), and retries it up to five times. A keep-alive or a
+ * thinking delta is a byte, so a request that is thinking, however long, never
+ * times out. Five retries of a silent provider kept a turn waiting half an hour
+ * before it failed with OpenCode's own words for it. Here the second timeout in
+ * a row (the request and its one retry) stops the session's request. Any other
+ * answer between two timeouts starts the count again.
  *
- * Here the second timeout in a row (the request and its one retry) stops the
- * session's request, and the plugin leaves a record at
- * KARMAX_OPENCODE_STALL_FILE for the adapter, which ends the turn with a plain
- * message (acp.ts `modelRequestStalled`). Any other answer between two
- * timeouts starts the count again. Dependency-free: it runs from the world's
- * injection directory in a sandbox, as the attachments plugin does. Its only
- * export is the plugin (OpenCode may load every export of a plugin module as
- * one); the rule it applies hangs off it, for tests.
+ * 2. A response lost before any of it ran reaches the model (task #1337).
+ * OpenRouter ends a response Gemini could not finish (its
+ * MALFORMED_FUNCTION_CALL: a tool call whose arguments it failed to write) with
+ * `finish_reason: "error"`, no usage and no error object; OpenCode records that
+ * as finish `unknown` and asks the model again with nothing new, so it planned
+ * the same call 741 times over 15 hours. A response cut off at the output cap
+ * (`length`) ends the turn silently instead. Before each model call, a note
+ * after the latest lost responses says what happened and what to do instead
+ * (lostResponseNote), and the earlier lost ones are left out; when
+ * LOST_RESPONSES_LIMIT came in a row anyway, the session's request is stopped.
+ *
+ * Dependency-free: it runs from the world's injection directory in a sandbox,
+ * as the attachments plugin does. Its only export is the plugin (OpenCode may
+ * load every export of a plugin module as one); the rules it applies hang off
+ * it, for tests.
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -57,6 +69,91 @@ function stallRecord(seen, event, now = Date.now()) {
   return { sessionID, attempts: count, message: String(status.message), at: now };
 }
 
+/** How a response ended when it did nothing: OpenCode's finish for a provider
+ * finish it does not know (OpenRouter's "error"), and the output cap. */
+const LOST_FINISHES = new Set(['unknown', 'other', 'error', 'length']);
+
+/** Lost responses in a row, the model's last being lost, before the session's
+ * request is stopped: the first, then three more each after a note. */
+const LOST_RESPONSES_LIMIT = 4;
+
+/** A response that ended before any of it ran: a finish above, no tool call,
+ * no words, and no error (OpenCode's own failures end the turn). */
+function isLost(message) {
+  const info = message?.info;
+  if (info?.role !== 'assistant' || info.error || !LOST_FINISHES.has(info.finish)) return false;
+  return !(message.parts ?? []).some((part) => part.type === 'tool' || (part.type === 'text' && String(part.text ?? '').trim()));
+}
+
+/** Where the conversation's newest model responses end: before the messages
+ * sent since (a person's, a new turn's prompt), which it has not answered yet. */
+function answeredEnd(messages) {
+  let end = messages.length;
+  while (end > 0 && messages[end - 1]?.info?.role === 'user') end--;
+  return end;
+}
+
+/** The lost responses the model's newest answers end with (oldest first), else []. */
+function trailingLost(messages, end = answeredEnd(messages)) {
+  let start = end;
+  while (start > 0 && isLost(messages[start - 1])) start--;
+  return messages.slice(start, end);
+}
+
+/** What the model reads after its lost responses: what happened, that nothing
+ * ran, and what to do instead. */
+function lostResponseNote(lost) {
+  const last = lost.at(-1).info;
+  if (last.finish === 'length') {
+    const written = (Number(last.tokens?.output) || 0) + (Number(last.tokens?.reasoning) || 0);
+    return `(tavya: your last response was cut off at ${written ? `${written.toLocaleString('en-US')} output tokens, ` : ''}`
+      + 'the most one response may write here (thinking included), before it did or said anything: nothing from it ran. '
+      + 'Think less before you act, and put long text in a file: write it with your write tool, then pass a short argument '
+      + 'that names the file.)';
+  }
+  const count = lost.length > 1 ? `last ${lost.length} responses` : 'last response';
+  return `(tavya: your ${count} ended before any of it ran: the model provider rejected what you were writing, `
+    + `with no error you could see (finish reason "${last.finish}"). This is most often a tool call whose arguments `
+    + 'were not valid: a key you cannot write (one holding a colon: write agent_do, not agent:do) or a very long text argument. '
+    + 'Nothing from it ran: no tool was called. Do not repeat it as it was. '
+    + 'Put long text (a brief, a prompt, a document) in a file first with your write tool, then make the call with short '
+    + 'arguments that name the file: for create_sub_task, a short prompt that tells the sub-task to read it.)';
+}
+
+/** Add the note after the model's newest lost responses (leaving out all but
+ * the last of them: they only repeat a plan that never ran), before anything
+ * sent since, and say whether the session's request must stop: only when the
+ * model is asked again with nothing new. Changes `messages` in place, which
+ * OpenCode passes to the model and does not store. */
+function noteLostResponses(messages, now = Date.now()) {
+  const end = answeredEnd(messages);
+  const lost = trailingLost(messages, end);
+  if (!lost.length) return undefined;
+  const last = lost.at(-1);
+  const info = last.info;
+  const id = `${info.id}-tavya-lost`;
+  const note = {
+    info: { id, sessionID: info.sessionID, role: 'user', time: { created: (info.time?.completed ?? info.time?.created ?? now) + 1 },
+      agent: info.agent ?? info.mode ?? 'build', model: { providerID: info.providerID, modelID: info.modelID } },
+    parts: [{ id: `${id}-text`, sessionID: info.sessionID, messageID: id, type: 'text', text: lostResponseNote(lost), synthetic: true }],
+  };
+  const nothingNew = end === messages.length;
+  messages.splice(end - lost.length, lost.length, last, note);
+  if (!nothingNew || lost.length < LOST_RESPONSES_LIMIT) return undefined;
+  return { sessionID: info.sessionID, kind: 'lost', responses: lost.length, finish: info.finish,
+    outputTokens: (Number(info.tokens?.output) || 0) + (Number(info.tokens?.reasoning) || 0), at: now };
+}
+
+/** Leave the adapter the record of why the turn stopped (a missing file only says less). */
+function writeRecord(record) {
+  const file = process.env.KARMAX_OPENCODE_STALL_FILE;
+  if (!file) return;
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify(record));
+  } catch { /* the turn still ends; the adapter then says less */ }
+}
+
 const plugin = async (input) => {
   const client = input?.client;
   const seen = new Map();
@@ -64,18 +161,23 @@ const plugin = async (input) => {
     event: async ({ event }) => {
       const record = stallRecord(seen, event);
       if (!record) return;
-      const file = process.env.KARMAX_OPENCODE_STALL_FILE;
-      if (file) {
-        try {
-          fs.mkdirSync(path.dirname(file), { recursive: true });
-          fs.writeFileSync(file, JSON.stringify(record));
-        } catch { /* the turn still ends; the adapter then says less */ }
-      }
+      writeRecord(record);
       await client?.session?.abort({ path: { id: record.sessionID } }).catch(() => undefined);
+    },
+    'experimental.chat.messages.transform': async (_input, output) => {
+      if (!Array.isArray(output?.messages)) return;
+      const record = noteLostResponses(output.messages);
+      if (!record) return;
+      writeRecord(record);
+      // Not awaited: this hook runs inside the session's loop, which the abort ends.
+      void client?.session?.abort({ path: { id: record.sessionID } })?.catch?.(() => undefined);
     },
   };
 };
 
 plugin.stallRecord = stallRecord;
 plugin.STALLED_ATTEMPTS = STALLED_ATTEMPTS;
+plugin.noteLostResponses = noteLostResponses;
+plugin.lostResponseNote = lostResponseNote;
+plugin.LOST_RESPONSES_LIMIT = LOST_RESPONSES_LIMIT;
 export default plugin;
