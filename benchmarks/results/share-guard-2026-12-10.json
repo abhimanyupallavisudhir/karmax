@@ -1,0 +1,16 @@
+{
+  "what": "Cost of one open()+close() of a 1 KiB file, mean over 20,000 (share-guard bench), with and without the share guard watching its folder",
+  "where": "E2B sandbox, 8 vCPU / 8 GB, KVM (kvm-clock), Linux 6.1.158, ext4; task #1377, 2026-12-10",
+  "how": "tests/share-guard.test.ts 'measures what a guarded open costs'; the do-nothing responder is a 20-line C program that answers every FAN_OPEN_PERM event 'allow' at once",
+  "unit": "microseconds per open",
+  "results": {
+    "unguarded": 1.1,
+    "share-guard (static binary)": 37.3,
+    "share-guard, guard and opener pinned to one CPU": 7.7,
+    "do-nothing fanotify responder (kernel round trip only)": 33.4,
+    "do-nothing responder, both pinned to one CPU": 4.7,
+    "do-nothing responder, busy-polling (FAN_NONBLOCK spin)": 18.7,
+    "Python prototype (planned/concurrent-agents, 2026-12-09)": 84
+  },
+  "reading": "The 10 µs target is not met on this sandbox: a permission event's round trip alone costs ~33 µs here, almost all of it the two cross-CPU wake-ups (opener -> guard -> opener) through the hypervisor; the guard's own work (fstat, /proc/<tid>/syscall, the table) adds ~4 µs. Only opens inside the task's writable data folders pay it, only while two or more turns are live."
+}

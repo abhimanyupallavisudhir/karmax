@@ -42,6 +42,7 @@ function extractConst(name) {
     extractFn('accountWaitReason'),
     extractFn('waitDeadline'),
     extractFn('conversationPresence'),
+    extractFn('workingAgents'),
     extractFn('startingText'),
     // Stubbed: the real one walks the transcript list, which isn't what's under
     // test here — we only need it to agree that "do" is the live role.

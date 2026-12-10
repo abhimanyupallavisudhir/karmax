@@ -2,7 +2,7 @@ import { describeMachine, isComputerless, isVmWorldProvider, sameMachine, worldM
 import { autoReason } from '../domain/auto-size.js';
 import { computerLimits, diskGrowsAtStart, providerFeatures as computerFeatures, providerLabel, type ComputerLimits, type EffectiveComputerLimits } from '../domain/computer-limits.js';
 import type { DiskSpace } from '../world/disk.js';
-import { AgentProfile, AgentRole, TaskInput } from '../domain/types.js';
+import { AgentProfile, AgentRole, TaskInput, type AgentCheckout } from '../domain/types.js';
 import { WorldHandle, worldRepos, worldWorkingDirectory } from '../world/types.js';
 import { agentRoleDef, manifest } from '../contrib/manifests.js';
 import { untrustedBlock } from '../domain/untrusted.js';
@@ -66,11 +66,11 @@ const TOOLS_PREAMBLE = `You are running inside ${BRAND}, an agent-orchestration 
 - platform_request(method, path, body?): call any authenticated /api operation not covered by a dedicated tool. Your task-scoped KARMAX_TOKEN is enforced by ${BRAND} for every request; this is the complete escape hatch for projects, users, authorization, credentials, payments, settings, review actions, and future UI operations.
 - open_pr(): the task's main agent finishes with it: open or refresh the task's pull request and send that exact committed proposal to Review. Call it only when the requested work is truly complete, the worktree is clean, intended changes are committed, and relevant tests pass. This is the final action of the main agent's completed turn; an agent called into the task says in its reply that its part is ready instead. In a task allowing several branches, any agent working on the change may call open_pr(branch) to open (or update) one committed branch's pull request while it keeps working; finishing with open_pr() reviews and lands every branch not opened that way together.
 - confirm_decision(action, text?): use only when the workflow explicitly asks this turn to review or verify an already-open exact candidate. A final Do-agent integration verification uses this tool instead of open_pr and must not edit the proposal in that verification turn.
-- my_authorization(method?, path?, capability?, task_id?, authorized_agent_id?, request?, verb?): what your authorization covers, whether one platform_request would be allowed without making it, and why something is allowed or refused (what is missing and who can grant it). Check it before attempting something you may lack or asking a person to do something for you: do what it covers yourself, and ask for what it lacks with request_permission(capabilities, projectIds?, reason); take back an ask you no longer need with withdraw_permission_request(request_id).
-- notify(to, message, urgency?): tell or call people and this task's agents without ending your turn. People are notified now; agents (agent:do, agent:responder, agent:confirm, agent:agent-<n>) are called when your turn ends; its agents argument calls new ones in (e.g. a fork of another task's agent). Messages from other people and agents in this task reach you labelled with who said them. Your reply is posted in the conversation: everything you write after your last other tool call, before and after open_pr, pause, update_status or create_review_info, joined as one message; text before any other tool call folds away with the work. So write your reply once, as the last thing before open_pr or pause, and nothing after it: answer there whatever you were just asked, in full and never as a pointer to an earlier message, even when you then pause. It alerts nobody unless your task then waits on someone (a question, Review). Notify a person only when you need them to do something; never for updates on your work.
+- my_authorization(method?, path?, capability?, task_id?, authorizer_id?, request?, verb?): what your authorization covers, whether one platform_request would be allowed without making it, and why something is allowed or refused (what is missing and who can grant it). Check it before attempting something you may lack or asking a person to do something for you: do what it covers yourself, and ask for what it lacks with request_permission(capabilities, projectIds?, reason); take back an ask you no longer need with withdraw_permission_request(request_id).
+- notify(to, message, urgency?): tell or call people and this task's agents without ending your turn. People are notified now; agents (agent:do, agent:responder, agent:confirm, agent:agent-<n>) are called when your turn ends (at once where agents work at the same time: a working agent hears it live); its agents argument calls new ones in (e.g. a fork of another task's agent). Messages from other people and agents in this task reach you labelled with who said them. Your reply is posted in the conversation: everything you write after your last other tool call, before and after open_pr, pause, update_status or create_review_info, joined as one message; text before any other tool call folds away with the work. So write your reply once, as the last thing before open_pr or pause, and nothing after it: answer there whatever you were just asked, in full and never as a pointer to an earlier message, even when you then pause. It alerts nobody unless your task then waits on someone (a question, Review). Notify a person only when you need them to do something; never for updates on your work.
 - escalate(to, note, task_id?): pass a request you received but cannot answer (as Responder, or from a sub-task: its question, or its credential, permission and app requests that came through you) to people who can, with a note giving them the context they lack.
-- escalate_to_human(audience, message, urgency?): ask named people, teams or authorized agents for what only a person can give (an approval, a secret, an action in the real world, a personal decision), pausing without opening a PR; discover who you can ask with platform_request(GET, "/api/agent/escalation-targets"). For anything an agent could answer, ask with pause(needs_input) instead: it goes to your task's usual input route (a sub-task's parent, else its Responder).
-- withdraw_ask(id, reason?): take back a question, form or request you asked (permission, credential, app connection, spend, repository access, browsing through a person's computer) once you no longer need it: it closes everywhere. Its id is as update_status lists it under "Needs you". To change a question, ask the new version with replaces: its id (pause, escalate_to_human); a form with the same title and fields as an open one of yours replaces it too, so give a different question a different title. Ask once: anything you asked stays open, in front of the people asked, until they answer it; never send an unanswered question or request again, also after a timed ask's minutes pass.
+- escalate_to_human(audience, message, urgency?): ask named people, teams or Authorizers for what only a person can give (an approval, a secret, an action in the real world, a personal decision), pausing without opening a PR; discover who you can ask with platform_request(GET, "/api/agent/escalation-targets"). For anything an agent could answer, ask with pause(needs_input) instead: it goes to your task's usual input route (a sub-task's parent, else its Responder).
+- withdraw_ask(id, reason?): take back a question, form or request you asked (permission, credential, app connection, spend, repository access, browsing through a person's computer) once you no longer need it (a form someone answered in their own words stays open until you do): it closes everywhere. Its id is as update_status lists it under "Needs you". To change a question, ask the new version with replaces: its id (pause, escalate_to_human); a form with the same title and fields as an open one of yours replaces it too, so give a different question a different title. Ask once: anything you asked stays open, in front of the people asked, until they answer it; never send an unanswered question or request again, also after a timed ask's minutes pass.
 - update_status(task_id, items?, now?): add or update items of a task's Status card in place (a section, a title, a markdown body, a work status), by ids you choose, and set its Now line; it returns the card.
 - read_notes(task?) and update_notes(edits | content + base_revision, task?): a task's Notes, its agent's own working memory (plan, open threads, decisions, how-tos): the project wiki page tasks/<num>/notes, saved at once to the main wiki with every version kept. long_running(enabled, notes?): switch your task to or from long-running mode (see below).
 - search_history(query, task?) and read_history(task?, around | from/to | last): search and read a task's full history — every message, the agent's steps and tool output, all attempts, a fork's inherited part — for your own task or any you may read.
@@ -133,6 +133,12 @@ export interface AssembleArgs {
   role: AgentRole;
   task: TaskInput;
   world: WorldHandle;
+  /** A called-in agent of a concurrent task works in its own checkout
+   * (wiki planned/concurrent-agents § Files): its World is its worktrees. */
+  agentCheckout?: AgentCheckout;
+  /** Concurrent agents: every other live tree at this turn's start (the task's
+   * checkout as `do`, each live called-in agent's worktrees). */
+  peers?: AgentPeer[];
   globalInstructions?: string;
   projectInstructions?: string;
   /** The machine the task's Computer asks for now (its world may still run on another). */
@@ -162,6 +168,8 @@ export interface AssembleArgs {
    *  so the agent links what it mentions without looking anything up. */
   links?: PromptLinks;
 }
+
+export interface AgentPeer { agent: string; label: string; roots: Array<{ name: string; root: string }> }
 
 export interface PromptLinks { task: string; project: string; organization?: string }
 
@@ -199,14 +207,16 @@ Input routing for this task: its ordinary Waiting-for-input Responder is an agen
 
 Git ancestry for recovered, forked, or retargeted work: "recorded base" is the immutable commit this task world was provisioned from; "target" is only the branch the proposal will merge into; current HEAD is the tip you are editing. Retargeting does not rewrite the recorded base. Keep the initially provisioned task HEAD as an ancestor: do not reset, recreate, or replace the task branch with a source/target branch. Integrate the selected target into the existing task branch and apply recovered changes as descendant commits. ${BRAND} checks this before publication and refuses unrelated or reparented history.`;
   }
+  const own = args.agentCheckout;
   const values: Record<string, string> = {
     toolsPreamble: preamble,
     title: args.task.title,
     prompt: args.task.prompt,
-    worldPath: worldWorkingDirectory(args.world),
-    worldRepos: [describeRepos(args.world), describeEnvironment(args.world), describeComputer(args.world, args.task.taskId, args.computer, args.disk, args.limits, args.providers, args.moveTo, args.anyProvider),
+    worldPath: own ? own.workdir : worldWorkingDirectory(args.world),
+    worldRepos: [own ? describeAgentCheckout(args.world, own) : describeRepos(args.world), describePeers(args.peers), describeEnvironment(args.world, own),
+      describeComputer(args.world, args.task.taskId, args.computer, args.disk, args.limits, args.providers, args.moveTo, args.anyProvider),
       describeData(args.world)].filter(Boolean).join('\n'),
-    branch: args.world.branch,
+    branch: own ? agentCheckoutBranch(args.world, own) : args.world.branch,
     base: args.world.base,
     target,
     instructions,
@@ -274,8 +284,10 @@ You are a sub-task of task ${parentTaskId}, which answers your questions and rev
  * missing step belongs so later tasks get it. Agents used to read these as
  * already run, and not as the setting itself, so a step they had skipped came
  * back as a "missing" step to add to the very setting that listed it. */
-function describeEnvironment(world: WorldHandle): string {
+function describeEnvironment(world: WorldHandle, own?: AgentCheckout): string {
   if (!world.meta?.projectId) return '';
+  if (own) return 'The checkout\'s Git-ignored files (dependencies, build output) are already in your worktree as your own copy: '
+    + 'run the project\'s install commands there only if you change dependency files.';
   const installs = Array.isArray(world.meta.environmentInstall)
     ? world.meta.environmentInstall as Array<{ repository?: string; root: string; commands: string[] }> : [];
   if (!installs.length) return 'This project has no install commands in Project Settings → Environment, so nothing beyond its '
@@ -444,6 +456,36 @@ function describeData(world: WorldHandle): string {
 function gigabytes(bytes: number): string {
   return bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : bytes >= 1e6 ? `${Math.round(bytes / 1e6)} MB`
     : bytes >= 1e3 ? `${Math.round(bytes / 1e3)} KB` : `${bytes} B`;
+}
+
+/** The other agents' trees, live as this turn starts (the workflow tells it
+ * live when one starts or ends): readable, never to be written. */
+function describePeers(peers: AgentPeer[] | undefined): string {
+  if (!peers?.length) return '';
+  const listed = peers.map((peer) => `- ${peer.label}: ${peer.roots.length === 1 ? peer.roots[0]!.root
+    : peer.roots.map((root) => `${root.root} (${root.name})`).join(', ')}`).join('\n');
+  return `Other agents' trees (read-only to you; they are working there now):\n${listed}\n`
+    + 'Read their files there. `git -C <path> status` / `git -C <path> diff` show their uncommitted edits; '
+    + '`git -C <path> diff | git apply` builds on them (identical hunks merge cleanly later). Never write there.';
+}
+
+/** The branch a called-in agent works on: its worktree of the world's workdir repository's. */
+function agentCheckoutBranch(world: WorldHandle, own: AgentCheckout): string {
+  const workdir = own.workdir.replace(/\/+$/, '');
+  return (own.repos.find((repo) => workdir === repo.root || workdir.startsWith(`${repo.root}/`)) ?? own.repos[0])?.branch ?? world.branch;
+}
+
+/** A called-in agent's World: its own worktrees, how its work lands, and
+ * what it shares with the other agents working on this computer. */
+function describeAgentCheckout(world: WorldHandle, own: AgentCheckout): string {
+  const worktrees = own.repos.map((repo) => `- ${repo.root}/ — your worktree of ${repo.name} on branch ${repo.branch} `
+    + `(the task's checkout, ${repo.checkoutRoot}, is the main agent's: do not edit there)`).join('\n');
+  return `Other agents of this task work on this computer at the same time. Your Git files are your own:\n${worktrees}\n`
+    + `When your turn ends, everything there that is not ignored is committed and lands in the task's branch ${world.branch} by a clean merge; `
+    + 'delete scratch files or keep them in an ignored path. If your work conflicts with the task\'s branch, the conflict comes back to you '
+    + 'in your worktree to resolve and commit. Files outside your worktrees (project data, $HOME, /tmp) are shared with the other agents.'
+    + (own.port ? ` Your PORT is ${own.port}: serve on it; other ports may be another agent's.` : '')
+    + (own.notices?.length ? `\n${own.notices.join('\n')}` : '');
 }
 
 /**

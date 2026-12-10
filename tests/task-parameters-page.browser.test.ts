@@ -86,7 +86,7 @@ it('shows every task-form field with the value its run uses and where it comes f
 
   // Every field the task form has for software-dev: its declared task fields
   // (the per-repository branches only appear, as in the form, with several
-  // repositories), its wiki context, triggers, authorized agent, co-ordinator and
+  // repositories), its wiki context, triggers, Authorizer, co-ordinator and
   // long-running rows, and the Task defaults its run takes them from.
   const schema = (await api('GET', '/api/schema')).find((workflow: { name: string }) => workflow.name === 'software-dev');
   const formFields = schema.params.filter((field: { scopes: string[]; name: string }) => field.scopes.includes('task') && field.name !== 'repoBranches')

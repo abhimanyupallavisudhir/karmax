@@ -725,7 +725,7 @@ export class AcpAdapter implements AgentAdapter {
       remoteEnv.PATH = `${remoteTurn!.home.runtimeBin}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`;
       remoteProcess = spawnRemoteAgentProcess({ world: runtimeWorld, provider: this.provider, agent: turnAgent(input, ctx), command: this.provider,
         args: spec.args, cwd, env: remoteEnv, home: remoteTurn!.home.absolute, relay: remoteTurn!.relay,
-        ...(remoteTurn!.prelude ? { prelude: remoteTurn!.prelude } : {}), signal: ctx.signal });
+        ...(remoteTurn!.prelude ? { prelude: remoteTurn!.prelude } : {}), ...(input.launchWrapper ? { wrapper: input.launchWrapper } : {}), signal: ctx.signal });
       remoteProcess.on('error', () => {});
       const channel = multiplexAcpChannel(remoteProcess, (frame) => remoteBridge?.serve(frame, (reply) => channel.sendControl(reply)));
       child = remoteProcess;

@@ -127,6 +127,7 @@ import {
 } from '../domain/entitlements.js';
 import { newId } from '../util/id.js';
 import type { TaskTemplateContent } from '../domain/task-templates.js';
+import type { RestartCause } from '../domain/turn-admission.js';
 import { TODO_TITLE_SPLIT, settledByTaskEnd, splitTodoText, type SeenMark, type TodoChange, type TodoRow } from '../domain/todos.js';
 import { BookmarkLimitError, type BookmarkRow } from '../domain/bookmarks.js';
 import { askDismissalsKey, readAskDismissals, waitSignature } from '../domain/task-asks.js';
@@ -1118,7 +1119,8 @@ export class Store {
       CREATE TABLE IF NOT EXISTS usage_admissions (
         id TEXT PRIMARY KEY, organizationId TEXT NOT NULL, projectId TEXT NOT NULL, taskId TEXT NOT NULL,
         kind TEXT NOT NULL, provider TEXT NOT NULL, model TEXT, fundingSource TEXT NOT NULL,
-        state TEXT NOT NULL, reservedCostMicros INTEGER NOT NULL DEFAULT 0, createdAt INTEGER NOT NULL, releasedAt INTEGER
+        state TEXT NOT NULL, reservedCostMicros INTEGER NOT NULL DEFAULT 0, createdAt INTEGER NOT NULL, releasedAt INTEGER,
+        restartCause TEXT
       );
       CREATE TABLE IF NOT EXISTS compute_holds (
         id TEXT PRIMARY KEY, organizationId TEXT NOT NULL, taskId TEXT, worldId TEXT, provider TEXT NOT NULL,
@@ -1839,6 +1841,9 @@ export class Store {
     const usageAdmissionCols = (await this.db.prepare('PRAGMA table_info(usage_admissions)').all()) as { name: string }[];
     if (!usageAdmissionCols.some((c) => c.name === 'reservedCostMicros'))
       (await this.db.exec('ALTER TABLE usage_admissions ADD COLUMN reservedCostMicros INTEGER NOT NULL DEFAULT 0'));
+    // Why a turn's attempt after the first ran (src/domain/turn-admission.ts restartCause).
+    if (!usageAdmissionCols.some((c) => c.name === 'restartCause'))
+      (await this.db.exec('ALTER TABLE usage_admissions ADD COLUMN restartCause TEXT'));
     const githubStateCols = (await this.db.prepare('PRAGMA table_info(github_install_states)').all()) as { name: string }[];
     if (!githubStateCols.some((c) => c.name === 'returnTo'))
       (await this.db.exec('ALTER TABLE github_install_states ADD COLUMN returnTo TEXT'));
@@ -6578,11 +6583,11 @@ export class Store {
     return undefined;
   }
 
-  /** The person a task acts for, as whom it calls authorized agents (wiki features/avatars
-   * § Who calls an authorized agent): whose authority it uses — its delegation's person —
-   * or, when an authorized agent backs its authority instead, the person it was called for
+  /** The person a task acts for, as whom it calls Authorizers (wiki features/avatars
+   * § Who calls an Authorizer): whose authority it uses — its delegation's person —
+   * or, when an Authorizer backs its authority instead, the person it was called for
    * (`_authorization.calledFor`). A task with neither (one from before, a
-   * sub-task of an authorized agent's fork) acts for the person behind whoever made it: a
+   * sub-task of an Authorizer's fork) acts for the person behind whoever made it: a
    * person, or the task whose agent did. Undefined for a task tavya made for
    * nobody (GitHub recovery): it acts for no person. */
   async taskPersonUserId(taskId: string): Promise<string | undefined> {
@@ -8057,7 +8062,7 @@ export class Store {
       for (const value of [`session:${taskId}:`, `sessionmeta:${taskId}:`, `turnsession:${taskId}#`, `turnsession:${taskId}:`, `turnresult:${taskId}:`, `task-create:${taskId}:`,
         `turnend:${taskId}:`, `view-conversation:${taskId}:`, `view-publication-fence:${taskId}:`, `resource-checkpoint:${taskId}:`, `resource-stamp:${taskId}:`, `resource-changes:${taskId}:`,
         `secretref:${taskId}:`,
-        // An authorized agent called in to decide its requests (src/platform/avatar-decisions.ts).
+        // An Authorizer called in to decide its requests (src/platform/avatar-decisions.ts).
         `avatar-decision:${taskId}:`]) await this.kvDeletePrefix(value);
     }
   
@@ -8797,6 +8802,29 @@ export class Store {
       const row = rows.get(project.id) ?? {};
       const own = Object.fromEntries(SETTINGS_OWNED_PROJECT_CONFIG.filter((key) => row[key] !== undefined).map((key) => [key, row[key]]));
       return { ...project, config: { ...splitSettingsOwnedConfig(project.config as Record<string, unknown>).rest, ...own } as ProjectConfig };
+    });
+  }
+
+  /** Changes only the fields `patch` names: a value sets one, null removes it
+   * (the scope then inherits it); every other stored field stays as it was.
+   * Shared fields named for a workflow row change in the shared row, where they
+   * live (SHARED_SETTING_NAMES). One transaction under the row's lock, so two
+   * saves of different fields at once both land; the result is checked as a
+   * full save is (setSettings). */
+  async patchSettings(scopeKey: string, workflow: string, patch: Record<string, unknown>): Promise<void> {
+    return this.db.transaction(async () => {
+      const { own, shared } = splitSharedSettings(workflow, patch);
+      const parts = [[workflow, own], [COMMON_SETTINGS_WORKFLOW, shared]] as const;
+      for (const [row, changes] of parts) {
+        if (!Object.keys(changes).length) continue;
+        (await this.db.lock(`settings:${scopeKey}:${row}`));
+        const next = { ...(await this.getSettings(scopeKey, row)) };
+        for (const [key, value] of Object.entries(changes)) {
+          if (value === null || value === undefined) delete next[key];
+          else next[key] = value;
+        }
+        (await this.setSettings(scopeKey, row, next));
+      }
     });
   }
 
@@ -10565,7 +10593,9 @@ export class Store {
 
   async admitAgentUsage(input: { id: string; organizationId: string; projectId: string; taskId: string;
     provider: string; model?: string; fundingSource: 'managed' | 'byok' | 'customer';
-    now?: number; retryOf?: string | string[] }): Promise<{ reused: boolean }> {
+    now?: number; retryOf?: string | string[];
+    /** An attempt after the first: what ended the one before (src/domain/turn-admission.ts). */
+    restartCause?: RestartCause }): Promise<{ reused: boolean }> {
     return this.db.transaction(async () => {
 
     const now = input.now ?? Date.now();
@@ -10632,9 +10662,9 @@ export class Store {
         WHERE organizationId=? AND kind='agent' AND state='active'`).get(input.organizationId)) as any).n);
       if (active >= policy.effectiveMaxActiveAgentTurns) throw new AdmissionBackpressureError('organization active model turn limit reached');
       (await this.db.prepare(`INSERT INTO usage_admissions (id, organizationId, projectId, taskId, kind, provider, model,
-        fundingSource, state, reservedCostMicros, createdAt) VALUES (?, ?, ?, ?, 'agent', ?, ?, ?, 'active', ?, ?)`)
+        fundingSource, state, reservedCostMicros, createdAt, restartCause) VALUES (?, ?, ?, ?, 'agent', ?, ?, ?, 'active', ?, ?, ?)`)
         .run(input.id, input.organizationId, input.projectId, input.taskId, input.provider, input.model ?? null,
-          input.fundingSource, 0, now));
+          input.fundingSource, 0, now, input.restartCause ?? null));
       (await this.db.exec('COMMIT'));
       return { reused: false };
     } catch (error) {
@@ -11931,9 +11961,9 @@ export class Store {
       json_extract(t.params, '$._authorization.principal') AS authorizer,
       json_extract(t.params, '$."agent:do".resumeFrom.taskId') AS forks FROM tasks t
       JOIN projects p ON p.id=t.projectId WHERE p.organizationId=?`).all(organizationId) as any[];
-    // A fork acting for an authorized agent spends from the authorized agent's budget: the authorized agent
+    // A fork acting for an Authorizer spends from the Authorizer's budget: the Authorizer
     // is its budget parent, so every fork of it shares one pool. Only a fork:
-    // a task whose authority the authorized agent approved (also `principal:
+    // a task whose authority the Authorizer approved (also `principal:
     // avatar:<id>`) is an ordinary task, with its own cards and budget.
     const parents = new Map<string, string | undefined>(rows.map(row => {
       const creator = row.createdBy ? JSON.parse(row.createdBy) : undefined;

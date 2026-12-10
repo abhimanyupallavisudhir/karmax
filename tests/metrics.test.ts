@@ -34,9 +34,9 @@ async function seed(now = NOW) {
   const event = (taskId: string, type: string, payload: Record<string, unknown>, ts: number) => store.appendEvent({ taskId, type, ts, payload });
   const view = (taskId: string, view: Record<string, unknown>, ts: number) => event(taskId, 'view.updated', {
     stage: 'do', status: 'active', waitingFor: null, waitingDetail: null, ...view }, ts);
-  const admission = (id: string, taskId: string, projectId: string, createdAt: number, model = 'claude-opus-5-5') => store.db.prepare(`INSERT INTO usage_admissions
-    (id, organizationId, projectId, taskId, kind, provider, model, fundingSource, state, reservedCostMicros, createdAt) VALUES (?, ?, ?, ?, 'agent', 'anthropic', ?, 'byok', 'completed', 0, ?)`)
-    .run(id, organization.id, projectId, taskId, model, createdAt);
+  const admission = (id: string, taskId: string, projectId: string, createdAt: number, model = 'claude-opus-5-5', restartCause: string | null = null) => store.db.prepare(`INSERT INTO usage_admissions
+    (id, organizationId, projectId, taskId, kind, provider, model, fundingSource, state, reservedCostMicros, createdAt, restartCause) VALUES (?, ?, ?, ?, 'agent', 'anthropic', ?, 'byok', 'completed', 0, ?, ?)`)
+    .run(id, organization.id, projectId, taskId, model, createdAt, restartCause);
   const usage = (row: { id: string; projectId: string; taskId?: string; kind: string; provider: string; costMicros?: number; quantity?: number;
     metadata?: Record<string, unknown>; startedAt: number; endedAt?: number }) => store.db.prepare(`INSERT INTO usage_events
     (id, organizationId, projectId, taskId, worldId, provider, kind, quantity, unit, costMicros, startedAt, endedAt, metadata, fundingSource, costClassification)
@@ -360,6 +360,42 @@ for (const name of BACKENDS) {
       await f.store.close();
     });
 
+    // 2026-12-09 20:49 UTC, org_personal: "since the deploy at 12:50 UTC, 6 of 75 agent turn attempts restarted (8.0 %)
+    // vs 2.2 %". All six were turns the next deploy (20:39) killed: the window since one deploy held the next one's kills,
+    // and nothing told a turn a deploy restarted from one that crashed. A deploy's restarts are reported, not alarmed on.
+    it('does not read the turns a deploy restarted as a regression, and reports them apart', async () => {
+      backend = name;
+      const f = await seed();
+      const t = await f.task(f.web.id, 'Work');
+      const killed = await f.task(f.web.id, 'Running at the deploy');
+      const deployed = (revision: string, at: number) => f.store.recordProjectEvent({ organizationId: f.organization.id, projectId: f.web.id,
+        source: 'tavya', type: 'tavya.deployed', key: `deploy:${revision}`, occurredAt: at, receivedAt: at, origin: 'external', hops: 0, payload: { revision } } as any);
+      // A week of 1 restart in 40 attempts (a provider error).
+      for (let i = 0; i < 40; i++) await f.admission(`old${i}${i === 0 ? ':attempt:2' : ''}`, t.id, f.web.id, NOW - 6 * DAY + i * 3 * HOUR,
+        undefined, i === 0 ? 'failure' : null);
+      await deployed('a', NOW - 8 * HOUR);
+      for (let i = 0; i < 20; i++) await f.admission(`new${i}`, t.id, f.web.id, NOW - 7 * HOUR + i * 10 * MIN);
+      // The next deploy kills the six turns running then; each resumes.
+      await deployed('b', NOW - 20 * MIN);
+      for (let i = 0; i < 6; i++) await f.admission(`new${14 + i}:attempt:2`, killed.id, f.web.id, NOW - 18 * MIN, undefined, 'deploy');
+      await f.ledger.project();
+      const findings = await evaluateThresholds(f.store, f.organization.id, await readThresholds(f.store, f.organization.id), NOW);
+      const restarts = findings.find((finding) => finding.rule === 'restarts')!;
+      expect(restarts.firing).toBe(false);
+      expect(restarts.examples).not.toContain(killed.id);
+      // Every restart is still counted, with the deploys' share.
+      const report = await metricsReport(f.store, f.organization.id, { now: NOW, days: 7 });
+      expect(report.reliability).toMatchObject({ restarts: { now: 7 }, deployRestarts: { now: 6 } });
+      // Six restarts that are not a deploy's do fire.
+      for (let i = 0; i < 6; i++) await f.admission(`new${i}:attempt:2`, t.id, f.web.id, NOW + 10 * MIN, undefined, 'failure');
+      await new MetricsLedger(f.store, { now: () => NOW + HOUR }).project();
+      const after = (await evaluateThresholds(f.store, f.organization.id, await readThresholds(f.store, f.organization.id), NOW + HOUR))
+        .find((finding) => finding.rule === 'restarts')!;
+      expect(after.firing).toBe(true);
+      expect(after.summary).toContain('Since the deploy at 2026-12-03 04:00 UTC: 6 restarted of 32 turn attempts');
+      await f.store.close();
+    });
+
     // 2026-12-05 08:05 UTC, org_personal: "232 of 318 finished tasks landed (73 %) vs 98 %" while metrics_report
     // said 215/296 vs 91 %. Failure episodes were counted as failed tasks (59 on 2026-11-30, the agent_steps_pkey
     // outage, whose tasks were retried and landed), cancellations by the owner counted against the share, and the
@@ -401,7 +437,7 @@ for (const name of BACKENDS) {
       await f.view(fork.id, { stage: 'do', status: 'failed', error: '502 Bad Gateway' }, NOW - 2 * DAY + HOUR);
       await f.view(fork.id, { stage: 'review', status: 'waiting', waitingFor: { kind: 'human' } }, NOW - DAY);
       // #1186-like: cancelled by the owner's decision while it worked: not a failure, not an example.
-      const decided = await f.task(f.web.id, 'Organization authorized agent answers');
+      const decided = await f.task(f.web.id, 'Organization Authorizer answers');
       await f.view(decided.id, { stage: 'do' }, NOW - 3 * DAY);
       await f.view(decided.id, { stage: 'cancelled', status: 'cancelled' }, NOW - 3 * DAY + HOUR);
       // Given up after failing: cancelled while stopped on an error.
@@ -423,7 +459,7 @@ for (const name of BACKENDS) {
       await f.ledger.project();
 
       expect(await f.outcomes()).toMatchObject({ 'Fix agent_steps_pkey': 'landed/pr', 'Harness comparison': 'landed/pr', 'Is the PDF updated?': 'landed/report',
-        'Fork of #3': 'open/working', 'Organization authorized agent answers': 'cancelled/decided', 'HOTFIX superseded': 'failed/abandoned', 'Still broken': 'failed/do' });
+        'Fork of #3': 'open/working', 'Organization Authorizer answers': 'cancelled/decided', 'HOTFIX superseded': 'failed/abandoned', 'Still broken': 'failed/do' });
       expect(Object.keys(await f.outcomes())).not.toContain('CEO');
 
       const r = await metricsReport(f.store, f.organization.id, { now: NOW, days: 7 });

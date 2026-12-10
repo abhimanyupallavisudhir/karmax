@@ -18,7 +18,7 @@ import { DEPLOY_EVENT_TYPE, ERROR_EVENT_SOURCE, ERROR_EVENT_TYPE, ERROR_REPORTS_
  *
  * It is an ordinary series: its prompt, gate, limits, agent and authority are
  * edited in its task form. To let its runs reach production without asking,
- * fork an authorized agent that holds that access (its "Fork a previous agent" field).
+ * fork an Authorizer that holds that access (its "Fork a previous agent" field).
  */
 
 export const ERROR_FIXER_TEMPLATE_ID = FIX_ERRORS_TEMPLATE_ID;

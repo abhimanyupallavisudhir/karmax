@@ -11,6 +11,11 @@ RUN apt-get update \
     && npm ci --omit=dev \
     && npm cache clean --force \
     && rm -rf /var/lib/apt/lists/*
+# Static tools tavya runs inside worlds (the share guard, agents' mount namespaces):
+# built here, so worlds without a compiler get them too (src/world/world-tools.ts).
+COPY scripts/build-world-tools.mjs ./scripts/
+COPY src/world/tools ./src/world/tools
+RUN node scripts/build-world-tools.mjs /app/world-tools
 
 FROM node:22-bookworm-slim@sha256:43ac6c60b8f89723f746e8a92ce91abd5017e627ce1ddfe4238355d3a30b772c
 
@@ -28,6 +33,7 @@ RUN apt-get update \
 
 WORKDIR /app
 COPY --from=dependencies /app/node_modules ./node_modules
+COPY --from=dependencies /app/world-tools ./world-tools
 COPY package.json package-lock.json tsconfig.json ./
 COPY src ./src
 COPY web ./web

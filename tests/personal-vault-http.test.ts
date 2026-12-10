@@ -20,8 +20,8 @@ import { findFreePortFrom } from '../src/util/ports.js';
 /**
  * A person's own vault through the gateway (wiki features/personal-items): they
  * manage it on their own page; a request for it is decided by them or the
- * authorized agent they chose, never by an Administrator, a Super-administrator or the
- * organization's authorized agent; agents see whose each item is.
+ * Authorizer they chose, never by an Administrator, a Super-administrator or the
+ * organization's Authorizer; agents see whose each item is.
  */
 let directory: string;
 let store: Store;
@@ -66,7 +66,7 @@ async function person(userId: string, projectId?: string) {
   const caps = await authorization.capabilities(`user:${userId}`, projectId, org);
   return (await tokens.mintPrincipal(`user:${userId}`, caps, projectId, undefined, org)).token;
 }
-/** A task's agent; `principal` an authorized agent's (`avatar:<id>`) for its fork. */
+/** A task's agent; `principal` an Authorizer's (`avatar:<id>`) for its fork. */
 async function agent(taskId: string, userId: string, principal = `user:${userId}`) {
   const caps = await authorization.capabilities(`user:${userId}`, shop.id, org);
   return (await tokens.mint({ taskId, profileId: 'do', role: 'do', principal, projectId: shop.id,
@@ -81,7 +81,7 @@ const task = (userId: string, title = 'Work', params: Record<string, unknown> = 
   workflowVersion: '1', params: { prompt: '', ...params }, createdBy: { kind: 'user', userId } });
 
 describe('a request for a person’s item', () => {
-  it('only its owner decides: Administrators, Super-administrators and the organization’s authorized agent are refused', async () => {
+  it('only its owner decides: Administrators, Super-administrators and the organization’s Authorizer are refused', async () => {
     const item = await VaultItems.personal(store, broker, 'abhi', directory).save({ type: 'login', label: 'GitHub', domains: ['github.com'], secrets: { password: 'pw' } });
     const janesTask = await task('jane');
     const asker = await agent(janesTask.id, 'jane');
@@ -96,8 +96,8 @@ describe('a request for a person’s item', () => {
     expect(listed).toMatchObject({ ownerUserId: 'abhi', owner: { name: 'Abhimanyu' }, mayApprove: false, waitingOn: 'Abhimanyu' });
     expect(listed.ask).toMatch(/^Let Jane’s task #\d+ use Abhimanyu’s GitHub login\?$/);
 
-    // The organization's judge: an authorized agent holding Super-administrator authority, not Abhi's.
-    const judge = await store.createTask({ projectId: shop.id, title: 'Org authorized agent', workflow: 'just-do', workflowVersion: '1',
+    // The organization's judge: an Authorizer holding Super-administrator authority, not Abhi's.
+    const judge = await store.createTask({ projectId: shop.id, title: 'Org Authorizer', workflow: 'just-do', workflowVersion: '1',
       params: { prompt: 'judge', avatar: { callableBy: ['@everyone'], roles: ['confirm'] } }, createdBy: { kind: 'user', userId: 'owner' } });
     const judgeFork = await task('owner', 'decide');
     // (and Abhi's own agent is not Abhi)
@@ -131,7 +131,7 @@ describe('a request for a person’s item', () => {
     expect(replaced.body.status).toBe('needs_approval');
   });
 
-  it('a Viewer decides for their own item too; the authorized agent they chose decides for them', async () => {
+  it('a Viewer decides for their own item too; the Authorizer they chose decides for them', async () => {
     const item = await VaultItems.personal(store, broker, 'viewer', directory).save({ type: 'api-key', label: 'Maps key',
       sharing: { decides: 'avatar' }, secrets: { secret: 'k' } });
     const janesTask = await task('jane');
@@ -139,15 +139,15 @@ describe('a request for a person’s item', () => {
     const first = (await call(asker, 'POST', '/api/vault/requests', { itemId: item.id, mode: 'use' })).body.requestId;
     expect((await call(await person('viewer', shop.id), 'POST', `/api/vault/requests/${first}/resolve`, { action: 'once' })).body).toMatchObject({ status: 'granted' });
 
-    // Abhi's authorized agent may decide for Abhi only once he chose it.
+    // Abhi's Authorizer may decide for Abhi only once he chose it.
     const abhiItem = await VaultItems.personal(store, broker, 'abhi', directory).save({ type: 'api-key', label: 'Stripe key',
       sharing: { decides: 'avatar' }, secrets: { secret: 's' } });
-    const avatar = await store.createTask({ projectId: shop.id, title: 'Abhi’s authorized agent', workflow: 'just-do', workflowVersion: '1',
+    const avatar = await store.createTask({ projectId: shop.id, title: 'Abhi’s Authorizer', workflow: 'just-do', workflowVersion: '1',
       params: { prompt: 'decide for me', avatar: { callableBy: [], roles: ['confirm'] } }, createdBy: { kind: 'user', userId: 'abhi' } });
     const fork = await agent((await task('abhi', 'decide')).id, 'abhi', `avatar:${avatar.id}`);
     const second = (await call(asker, 'POST', '/api/vault/requests', { itemId: abhiItem.id, mode: 'use' })).body.requestId;
     expect((await call(fork, 'POST', `/api/vault/requests/${second}/resolve`, { action: 'task' })).status).toBe(403);
-    // Someone else's authorized agent cannot be chosen; his own can.
+    // Someone else's Authorizer cannot be chosen; his own can.
     await expect(setPersonalAvatar(store, 'abhi', org, (await task('jane', 'x', { avatar: { callableBy: [] } })).id)).rejects.toThrow(/isn't yours/);
     await setPersonalAvatar(store, 'abhi', org, avatar.id);
     // Its principal alone proves nothing: every fork has it, whoever started it.

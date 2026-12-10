@@ -142,7 +142,7 @@ export interface TodoItemView extends TodoItem {
    *  buttons'); false: it waits on someone else, named in `waitingOn`. */
   mayDecide?: boolean;
   waitingOn?: string;
-  /** A request an authorized agent was called in to decide: deciding, what it decided,
+  /** A request an Authorizer was called in to decide: deciding, what it decided,
    *  or that it stopped (src/platform/avatar-decisions.ts, task #1205). */
   avatarDecision?: import('./avatar-decision.js').AvatarDecision;
   /** What its ✕ does for this reader (src/domain/decision-kinds.ts), and the
@@ -173,6 +173,9 @@ export interface TodoItemView extends TodoItem {
   replaced?: { by?: string; at: number };
   /** Taken back by whoever asked it: closed, as a replaced one. */
   withdrawn?: { by: string; at: number; byLabel?: string; reason?: string };
+  /** A derived item (an ask): whether it still waits on someone — not answered, put aside, replaced or withdrawn.
+   *  `done` says only whether it was answered. */
+  open?: boolean;
 }
 
 /** The line at the top of the card the agent may set: what it does, waits on or is blocked on. */

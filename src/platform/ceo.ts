@@ -30,7 +30,7 @@ export interface CeoDeps { api: KarmaxApi; store: Store; tokens: TokenAuthority 
 /** Who made a draft the platform made for a project. */
 export const CEO_PRINCIPAL = 'system:ceo';
 
-/** What a CEO acts with: the same as an autonomous project's or organization's authorized agent. */
+/** What a CEO acts with: the same as an autonomous project's or organization's Authorizer. */
 export function ceoAuthorization(scope: CeoScope, projectId: string): AuthorizationSelection {
   return scope === 'organization' ? { level: 'superadmin', scope: 'organization' }
     : { level: 'maintainer', scope: 'projects', projectIds: [projectId] };

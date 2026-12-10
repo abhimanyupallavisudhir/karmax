@@ -1,13 +1,13 @@
 import { noteExternalEffect } from '../store/transaction-effects.js';
 import { identitySqliteDatabase } from '../store/identity-sqlite.js';
-import { keepLostConnectionsCaught } from '../store/async-sql.js';
+import { keepLostConnectionsCaught, PatientPool } from '../store/async-sql.js';
 import { betterAuth } from 'better-auth';
 import { admin, genericOAuth } from 'better-auth/plugins';
 import { createAuthEndpoint } from 'better-auth/api';
 import { setSessionCookie } from 'better-auth/cookies';
 import { getMigrations } from 'better-auth/db/migration';
 import { symmetricDecrypt, symmetricEncrypt } from 'better-auth/crypto';
-import { Pool } from 'pg';
+import type { Pool } from 'pg';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -254,7 +254,8 @@ export class IdentityService {
   private async initialize(dbFile: string, opts: IdentityOptions = {}) {
 
     this.db = openSqlDatabase(opts.databaseUrl ?? dbFile);
-    this.pool = opts.databaseUrl ? new Pool({ connectionString: opts.databaseUrl, application_name: 'karmax' }) : undefined;
+    // Its sign-ins wait out a PostgreSQL restart like the store's statements do.
+    this.pool = opts.databaseUrl ? new PatientPool({ connectionString: opts.databaseUrl, application_name: 'karmax' }) : undefined;
     // A PostgreSQL restart or idle kill ends pooled connections; without a
     // listener that 'error' event crashes the process (DB-18). The pool
     // replaces the connection on the next query.
