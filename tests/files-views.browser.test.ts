@@ -13,7 +13,7 @@ import { projectFilesFixture } from './helpers/project-files-fixture.js';
 // viewer stepping through them, and a phone. Screens land in
 // design/files/views-*.png when SHOTS=1.
 
-declare const document: any, localStorage: any, getComputedStyle: any;
+declare const document: any, localStorage: any, getComputedStyle: any, window: any;
 
 const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
@@ -517,3 +517,78 @@ it('moves, jumps, selects, previews, filters and opens with the keyboard in List
   });
   expect(errors).toEqual([]);
 }, 120_000);
+
+// A large folder answers every key at once (#1342's review): a camera folder
+// of 20k photos is ordinary. What the keys' own script costs is held under
+// 100 ms; the frame after it is the browser drawing a folder whose every row is
+// in the page, measured beside a bare focus change for comparison.
+it('keeps ↓, a typed letter and a / filter keystroke cheap in a 20k-row folder', async () => {
+  const f = await viewsFixture();
+  const { page, errors, step, context } = await openConsole(browser, { viewport: { width: 1280, height: 820 } });
+  cleanups.push(() => context.close());
+  const ROWS = 20_000;
+  await page.route(/\/api\/projects\/[^/]+\/files\?path=site(&|$)/, async (route) => {
+    const response = await route.fetch();
+    const node = await response.json();
+    node.entries = Array.from({ length: ROWS }, (_, i) => ({ name: `img_${String(i).padStart(5, '0')}.jpg`, kind: 'file', size: 2_000_000 + i, modified: Date.now() - i * 60_000 }));
+    delete node.modifiedPending;
+    await route.fulfill({ response, json: node });
+  });
+  // One key: the script its keydown and input run (capture to bubble), and the time to the frame after.
+  const timed = async (key: string) => {
+    await page.evaluate(() => {
+      const w = window as any;
+      w.keyCost = null;
+      let script = 0, began = 0, started = 0;
+      const open = () => { began = performance.now(); started ||= began; };
+      const close = () => { script += performance.now() - began; };
+      for (const type of ['keydown', 'input']) {
+        document.addEventListener(type, open, { capture: true });
+        window.addEventListener(type, close);
+      }
+      document.addEventListener('keyup', () => window.requestAnimationFrame(() => setTimeout(() => {
+        w.keyCost = { script, frame: performance.now() - started };
+        for (const type of ['keydown', 'input']) { document.removeEventListener(type, open, { capture: true }); window.removeEventListener(type, close); }
+      })), { capture: true, once: true });
+    });
+    await page.keyboard.press(key);
+    await page.waitForFunction(() => (window as any).keyCost !== null, null, { timeout: 30_000 });
+    return page.evaluate(() => (window as any).keyCost as { script: number; frame: number });
+  };
+  const focused = () => page.evaluate(() => document.activeElement?.closest?.('#files-body .files-row')?.dataset.name ?? null);
+  const cost: Record<string, { script: number; frame: number }> = {};
+
+  await step(`${ROWS} rows`, async () => {
+    await page.goto(`${f.server.url}/personal/site-builder/files/site`);
+    await page.locator(`.files-row[data-name="img_${ROWS - 1}.jpg"]`).waitFor({ state: 'attached', timeout: 60_000 });
+    await page.keyboard.press('ArrowDown');
+    await page.waitForTimeout(1100);
+  });
+  await step('↓ moves', async () => {
+    cost.down = await timed('ArrowDown');
+    expect(await focused()).toBe('img_00001.jpg');
+  });
+  await step('a typed letter jumps', async () => {
+    await page.keyboard.press('End');
+    await page.waitForTimeout(1100);
+    cost.typeAhead = await timed('i');
+    expect(await focused()).toBe('img_00000.jpg');
+  });
+  await step('a / filter keystroke narrows the rows', async () => {
+    await page.waitForTimeout(1100);
+    await page.keyboard.press('/');
+    await page.locator('#files-filter-input').waitFor();
+    cost.filter = await timed('7');
+    expect(await page.locator('#files-filter-count').innerText()).toMatch(/ of 20000$/);
+  });
+  const floor = await page.evaluate(() => new Promise<number>((done) => {
+    const links = document.querySelectorAll('#files-body .files-row:not([hidden]) .files-link') as any;
+    const started = performance.now();
+    links[3].focus();
+    window.requestAnimationFrame(() => setTimeout(() => done(performance.now() - started)));
+  }));
+  // On stdout itself: a passing test's console output is not shown.
+  process.stdout.write(`\nFiles keys at ${ROWS} rows (ms): ${JSON.stringify(Object.fromEntries(Object.entries(cost).map(([k, v]) => [k, { script: Math.round(v.script), frame: Math.round(v.frame) }])))} · a bare focus change: ${Math.round(floor)}\n`);
+  for (const [key, { script }] of Object.entries(cost)) expect(script, `${key}: its script`).toBeLessThan(100);
+  expect(errors).toEqual([]);
+}, 180_000);
