@@ -418,6 +418,14 @@ it('in the Android app, dictation goes through tavya\'s transcription too, never
     await mic.tap();
     await expect.poll(() => page.evaluate('window.__mic.live')).toBe(0);
     expect(await page.evaluate('window.__plugin')).toEqual([]); // the plugin was never asked to listen
+    // An app built before its manifest let the WebView record: the mic is refused
+    // there, and the app's own recognizer goes on, unannounced (nothing was said yet).
+    await page.evaluate(`navigator.mediaDevices.getUserMedia = async () => { throw new DOMException('Permission denied', 'NotAllowedError'); }`);
+    await mic.tap();
+    await expect.poll(() => page.evaluate('window.__plugin.includes("start")')).toBe(true);
+    expect(await mic.getAttribute('aria-pressed')).toBe('true');
+    expect(await page.locator('.toast').count()).toBe(0);
+    await mic.tap();
     expect(errors).toEqual([]);
   } finally {
     await context.close();

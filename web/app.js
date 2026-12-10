@@ -34308,13 +34308,17 @@ function toggleDictation(key) {
       if (event.error === 'network') { lostConnection = true; disconnected(); return; }
       // tavya's transcription cannot be used (out of credits, not set up, down):
       // dictation goes on at once with the platform's recognizer, said once.
-      if (event.error === 'unusable' && next && state.recognition === recognition && S.dictation === state) {
+      // In the app, a WebView refused the microphone (an app built before it declared
+      // MODIFY_AUDIO_SETTINGS) while the app's own recognizer has its permission:
+      // that one goes on, unannounced, as nothing was recorded yet.
+      const appMicRefused = event.error === 'not-allowed' && Recognition === ServerSpeechRecognition && next?.native;
+      if ((event.error === 'unusable' || appMicRefused) && next && state.recognition === recognition && S.dictation === state) {
         if (event.reason === 'down') serverDictationDownUntil = Date.now() + SERVER_DICTATION_DOWN_MS;
         state.said = joinHeard(state.said, session);
         state.Recognition = next;
         connected();
         micField(key).button?.classList.remove('transcribing');
-        toast(dictationHandoverText(event.reason, event.lost, !!next.native), false, event.reason === 'credit' ? setupFix('Out of credits') : undefined);
+        if (!appMicRefused) toast(dictationHandoverText(event.reason, event.lost, !!next.native), false, event.reason === 'credit' ? setupFix('Out of credits') : undefined);
         return listen();
       }
       fatal = true;
