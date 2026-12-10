@@ -7,6 +7,7 @@ import { ArrivalForecast } from '../src/scheduling/forecast.js';
 import { PRIOR, fitModel } from '../src/scheduling/model.js';
 import { planGrants, type PlanInput } from '../src/scheduling/planner.js';
 import { meterKey } from '../src/domain/long-running.js';
+import { readFileSync } from 'node:fs';
 
 /**
  * Agent work in quota order, and the orders people (or agents) set by dragging
@@ -181,6 +182,52 @@ describe('planner', () => {
     // … when it starts.
     expect((await plan(reset + min)).grants).toEqual([{ taskId: hog.id, turnId: 't', accountId: expect.stringMatching(/^login:[ab]$/) }]);
     (await store.close());
+  });
+
+  // tavya.io 2026-12-10 01:12 (#1378), replayed from production's kv: redwood's
+  // 5-hour window full until 02:10 (its week nearly unused), claude-manyu-old
+  // weekly-only (13% used, resets Dec 14). #1357 (high, $41 spent, rank 0.29) and
+  // #1354 (medium, $13, rank 0.18) both read "Held for higher-priority work until"
+  // Dec 12–14; redwood took #1357 at 02:10.
+  describe('production, 2026-12-10 01:12', () => {
+    const fixture = JSON.parse(readFileSync(new URL('./fixtures/scheduling-2026-12-10.json', import.meta.url), 'utf8'));
+    const redwood = 'login:claude:redwood', weekly = 'login:claude:claude-manyu-old';
+    const resetAt: number = fixture.kv[`quota:observed:${redwood}`].session.resetsAt;
+    const replay = async (num: '#1357' | '#1354') => {
+      const { store, project, task } = await setup();
+      const org = project.organizationId ?? 'org_personal';
+      const tree = fixture.trees[num];
+      const turn = await task(num, { params: { prompt: num, priority: tree.priority } });
+      await store.kvSet(`scheduling:tree:${turn.id}`, JSON.stringify({ ...tree.ledger, organizationId: org }));
+      for (const [k, v] of Object.entries(fixture.kv)) if (!k.startsWith('scheduling:model:')) await store.kvSet(k, JSON.stringify(v));
+      const input: PlanInput = { accounts: [redwood, weekly].map((id) => ({ id, provider: 'claude', kind: 'login' as const, status: 'available', inUse: 0, maxConcurrent: 10 })),
+        queue: [{ taskId: turn.id, turnId: 't', provider: 'claude', allowed: [redwood, weekly] }], granted: [] };
+      const plan = async (at: number) => {
+        await store.kvSet(modelKey(org), JSON.stringify({ ...fixture.kv['scheduling:model:org_personal'], fittedAt: at }));
+        return planGrants(store, input, at);
+      };
+      return { store, org, turn, plan };
+    };
+
+    it('says the high-priority turn waits for redwood\'s reset, and starts it then', async () => {
+      const { store, org, turn, plan } = await replay('#1357');
+      const held = await plan(fixture.at);
+      expect(held.grants).toEqual([]);
+      expect(held.holds).toEqual([{ taskId: turn.id, turnId: 't', status: 'held', until: resetAt, untilReset: true }]);
+      expect(JSON.parse((await store.kvGet(queueKey(org)))!).waiting[0]).toMatchObject({ status: 'held', until: resetAt, untilReset: true });
+      // Once redwood is back, its week counts in the supply again and the turn starts (either login: they are priced alike then).
+      expect((await plan(resetAt + 60_000)).grants).toEqual([{ taskId: turn.id, turnId: 't', accountId: expect.stringMatching(/redwood|manyu-old/) }]);
+      (await store.close());
+    });
+
+    it('does not promise the medium one redwood\'s reset: the week there would still keep it for better work', async () => {
+      const { store, turn, plan } = await replay('#1354');
+      const held = await plan(fixture.at);
+      expect(held.grants).toEqual([]);
+      expect(held.holds).toEqual([{ taskId: turn.id, turnId: 't', status: 'held', until: expect.any(Number) }]);
+      expect(held.holds[0]!.until!).toBeGreaterThan(resetAt);
+      (await store.close());
+    });
   });
 
   it('runs a held task when someone says to run it now, shows that, and forgets it once the task is done', async () => {

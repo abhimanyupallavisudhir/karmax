@@ -271,15 +271,20 @@ export function schedule(input: ScheduleInput, cache?: DemandCache): ScheduleRes
    * counts: before a 5-hour reset, the quota there is now; within a week, also
    * the 5-hour windows that open meanwhile, but not another login's next week.
    */
-  const ahead = (login: LoginState, kind: QuotaWindow['kind']): number => {
+  const ahead = (login: LoginState, kind: QuotaWindow['kind'], returning?: { id: string; at: number }): number => {
     const horizon = expiry(windowOf(login, kind)!, now);
     let total = 0;
     for (const other of logins) {
       if (other.provider !== login.provider) continue;
       const session = windowOf(other, 'session'), week = windowOf(other, 'week');
-      const open = hasQuota(other, now);
-      const sessionTotal = session ? (open ? left(session) : 0)
-        + (kind === 'week' ? Math.max(0, Math.ceil((horizon - expiry(session, now)) / session.length)) * session.capacity : 0) : Infinity;
+      // `returning`: a login out of quota now, as it will be once back at `at`: open,
+      // with fresh 5-hour windows from then (what the planner will see then).
+      const back = returning?.id === other.id ? returning.at : undefined;
+      const open = back !== undefined || hasQuota(other, now);
+      const sessionTotal = !session ? Infinity : back !== undefined
+        ? (kind === 'week' ? Math.max(1, Math.ceil((horizon - back) / session.length)) : 1) * session.capacity
+        : (open ? left(session) : 0)
+          + (kind === 'week' ? Math.max(0, Math.ceil((horizon - expiry(session, now)) / session.length)) * session.capacity : 0);
       const usable = Math.min(sessionTotal, week ? (open ? left(week) : 0) : Infinity);
       if (Number.isFinite(usable)) total += usable - other.committed;
     }
@@ -314,8 +319,15 @@ export function schedule(input: ScheduleInput, cache?: DemandCache): ScheduleRes
     const week = windowOf(login, 'week'), session = windowOf(login, 'session');
     const weekLeft = week ? left(week) > week.capacity * 1e-3 || expiry(week, now) <= back : true;
     if (!weekLeft) return Infinity;
-    const weekPrice = week && expiry(week, now) > back ? priceOf(login, rank).week : 0;
-    const weekAt = weekPrice > rank ? now + demandFor(login, 'week')!.releaseIn(rank, ahead(login, 'week')) : now;
+    // Its week, priced as it will be once it is back: its own week counts in the supply then.
+    let weekPrice = 0, weekAt = now;
+    if (week && expiry(week, now) > back) {
+      const demand = demandFor(login, 'week')!;
+      const c = ahead(login, 'week', { id: login.id, at: back });
+      const from = Math.min(demand.slices - 1, Math.floor((back - now) / demand.horizon * demand.slices));
+      weekPrice = demand.price(c, 0, from, rank);
+      if (weekPrice > rank) weekAt = now + demand.releaseIn(rank, c, 0, from);
+    }
     if (!session) return Math.max(back, weekAt);
     const end = back + session.length;
     const demand = demandFor(login, 'session', end)!;
