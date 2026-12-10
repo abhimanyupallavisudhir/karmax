@@ -6494,7 +6494,7 @@ export class KarmaxApi {
       if (!lease.waiting) return view;
       // The coordinator's answer replaces the published one whole: a stale
       // "Held until 14:20" must not survive into a wait for quota, nor its time.
-      const { detail: _detail, earliestResetAt: _reset, until: _until, reason: _reason, ...rest } = view.waitingFor;
+      const { detail: _detail, earliestResetAt: _reset, until: _until, reason: _reason, untilReset: _untilReset, ...rest } = view.waitingFor;
       return { ...view, waitingFor: { ...rest,
         // Whose account is missing: an OpenCode model's vendor, not the harness.
         ...(lease.need ? { provider: lease.need.provider } : {}),
@@ -6502,6 +6502,7 @@ export class KarmaxApi {
         ...(lease.detail ? { detail: lease.detail } : {}),
         ...(lease.earliestResetAt !== undefined ? { earliestResetAt: lease.earliestResetAt } : {}),
         ...(lease.heldUntil !== undefined ? { until: lease.heldUntil } : {}),
+        ...(lease.untilReset ? { untilReset: true } : {}),
       } };
     } catch {
       // A coordinator outage must not block reading the task.
@@ -12708,8 +12709,10 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
       const plan = planned.get(key), hold = holds.get(key);
       const status = hold?.status ?? plan?.status ?? 'next';
       const until = hold?.until ?? plan?.until;
+      const untilReset = hold ? hold.untilReset : plan?.untilReset;
       const pins = pinsOf(q.taskId, row.root).map((c) => ({ above: c.above, below: c.below, ...(c.by ? { by: c.by } : {}) }));
       waiting.push({ ...row, turnId: q.turnId, status: status === 'admit' ? 'next' : status, ...(until !== undefined ? { until } : {}),
+        ...(untilReset && status === 'held' ? { untilReset: true as const } : {}),
         ...(pins.length ? { pins } : {}), ...(runNow.has(row.root) ? { runNow: true } : {}), index: plan?.index ?? Number.MAX_SAFE_INTEGER });
     }
     waiting.sort((a, b) => a.index - b.index);

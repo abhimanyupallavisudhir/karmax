@@ -229,6 +229,19 @@ it('answers a passthrough queued behind other grants as not waiting, never as a 
   expect(grants()).toEqual([['other', 'a'], ['credit', '(passthrough)']]);
 });
 
+// #1378: held where a login has quota, but a login out of quota resets sooner.
+it('says a held turn waits for a login to reset when the plan says that comes first', async () => {
+  state.plan.mockResolvedValue({ grants: [], holds: [{ taskId: 'repair', turnId: '1', status: 'held', until: 77, untilReset: true }], recheckMs: 60_000 });
+  let answer: unknown;
+  state.condition.mockImplementation(async (predicate: () => boolean, timeout?: number) => {
+    if (timeout === undefined) { if (!predicate()) throw stop; return true; }
+    answer = state.handlers.get('accountLease')!({ taskId: 'repair', turnId: '1' });
+    throw stop;
+  });
+  await expect(run([{ taskId: 'repair', turnId: '1', provider: 'claude', allowed: ['a'] }])).rejects.toBe(stop);
+  expect(answer).toEqual({ waiting: true, reason: 'held', detail: 'Held until a login resets', heldUntil: 77, untilReset: true });
+});
+
 // Without the scheduler (a coordinator whose history predates it) a request a
 // login has room for is served at the loop's next pass: a moment away, not
 // "every login is running all it may".

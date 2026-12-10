@@ -19123,7 +19123,11 @@ function waitingText(w) {
     const who = w.provider ? ACCOUNT_PROVIDER_LABELS[w.provider] || w.provider : '';
     switch (accountWaitReason(w)) {
       // The quota scheduler keeps this login's quota for higher-priority work until then.
-      case 'held': return Number.isFinite(w.until) ? `Held for higher-priority work until ${waitDeadline(w.until)}` : 'Held for higher-priority work';
+      case 'held':
+        // A login out of quota now resets before quota elsewhere is released: it waits for that login (#1378).
+        if (w.untilReset || String(w.detail || '').startsWith('Held until a login resets'))
+          return `Waiting for ${who ? `${/^[aeiou]/i.test(who) ? 'an' : 'a'} ${who}` : 'a model'} login${Number.isFinite(w.until) ? ` · ~${waitDeadline(w.until)}` : ''}`;
+        return Number.isFinite(w.until) ? `Held for higher-priority work until ${waitDeadline(w.until)}` : 'Held for higher-priority work';
       case 'quota': return `Waiting for ${who ? `${who} ` : ''}quota${w.earliestResetAt > Date.now() ? ` until ${waitDeadline(w.earliestResetAt)}` : ''}`;
       case 'slot': return `Waiting for a free ${who ? `${who} ` : ''}login`;
       case 'planning': return who ? `Queued for ${who}` : 'Queued';
@@ -22787,9 +22791,13 @@ const WORK_STATUS = {
   running: ['Running', 'Using a login now'],
   next: ['Next', 'Starts when a login has room'],
   held: ['Held', 'Its quota is kept for higher-priority work expected before then'],
+  heldReset: ['Held', 'Starts when a login it may use resets. Until then, quota on the others is kept for higher-priority work'],
   quota: ['Quota used up', 'Every login it may use has run out until it resets'],
 };
-function workStatusText(status, until) {
+/** WORK_STATUS key: a held row whose `until` is a login's reset explains itself as such. */
+function workStatusKey(status, untilReset) { return status === 'held' && untilReset ? 'heldReset' : status; }
+function workStatusText(status, until, untilReset) {
+  if (status === 'held' && untilReset && Number.isFinite(until)) return `Login resets ~${waitDeadline(until)}`;
   if (status === 'held' && Number.isFinite(until)) return `Held until ${waitDeadline(until)}`;
   if (status === 'quota' && Number.isFinite(until)) return `Quota resets ${waitDeadline(until)}`;
   return WORK_STATUS[status]?.[0] || status;
@@ -22813,6 +22821,7 @@ function agentWorkGroups(view) {
     const best = g.waiting.slice().sort((a, b) => rank[a.status] - rank[b.status])[0];
     g.status = best ? best.status : 'running';
     g.until = best?.until;
+    g.untilReset = best?.untilReset;
   }
   return [...groups.values()];
 }
@@ -22852,18 +22861,18 @@ function agentWorkPanel() {
     const subRows = subs.length ? `<div class="work-subs" data-root="${esc(g.root)}">${subs.map((t) => {
       const w = t.waiting[0];
       const status = w ? w.status : 'running';
-      return `<div class="work-sub" data-task="${esc(t.taskId)}" ${w ? 'draggable="true"' : ''} title="${esc(WORK_STATUS[status]?.[1] || '')}">
+      return `<div class="work-sub" data-task="${esc(t.taskId)}" ${w ? 'draggable="true"' : ''} title="${esc(WORK_STATUS[workStatusKey(status, w?.untilReset)]?.[1] || '')}">
         ${w ? '<span class="drag-handle" title="Drag to reorder within this task">⠿</span>' : '<span class="drag-handle placeholder"></span>'}
         <span class="work-sub-title">${t.num != null ? `<span class="task-num">#${t.num}</span> ` : ''}${esc(t.title)}</span>
-        <span class="chip">${esc(w ? workStatusText(w.status, w.until) : 'Running')}</span>
+        <span class="chip">${esc(w ? workStatusText(w.status, w.until, w.untilReset) : 'Running')}</span>
         ${t.pins?.length ? `<button type="button" class="work-pin" data-unpin="${esc(t.taskId)}" title="${esc(workPinTitle(t.pins, numOf))}" aria-label="Return to automatic order">📌</button>` : ''}
       </div>`;
     }).join('')}</div>` : '';
-    return `${divider}<div class="queue-item work-tree ${waiting ? '' : 'current'}" data-id="${esc(g.root)}" data-root="${esc(g.root)}" tabindex="0" role="group" aria-label="${esc(queueRowLabel({ num: g.num, title: g.title }, workStatusText(g.status, g.until), waiting ? position : null))}" ${waiting ? 'draggable="true"' : ''}>
+    return `${divider}<div class="queue-item work-tree ${waiting ? '' : 'current'}" data-id="${esc(g.root)}" data-root="${esc(g.root)}" tabindex="0" role="group" aria-label="${esc(queueRowLabel({ num: g.num, title: g.title }, workStatusText(g.status, g.until, g.untilReset), waiting ? position : null))}" ${waiting ? 'draggable="true"' : ''}>
       ${waiting ? '<span class="drag-handle" title="Drag to reorder">⠿</span>' : '<span class="drag-handle placeholder"></span>'}
       <span class="pos">${waiting ? position : '▶'}</span>
       <div style="flex:1;min-width:0"><div class="task-title">${g.num != null ? `<span class="task-num">#${g.num}</span> ` : ''}${esc(g.title)} ${prio}</div>
-        <div class="task-sub" title="${esc(WORK_STATUS[g.status]?.[1] || '')}">${esc(workStatusText(g.status, g.until))}${g.running && waiting ? ` · ${g.running} running` : g.running > 1 ? ` · ${g.running}` : ''}</div>
+        <div class="task-sub" title="${esc(WORK_STATUS[workStatusKey(g.status, g.untilReset)]?.[1] || '')}">${esc(workStatusText(g.status, g.until, g.untilReset))}${g.running && waiting ? ` · ${g.running} running` : g.running > 1 ? ` · ${g.running}` : ''}</div>
         ${subRows}</div>
       ${runNow}${pinned ? `<button type="button" class="work-pin" data-unpin="${esc(g.root)}" title="${esc(workPinTitle(rootTask.pins, numOf))}" aria-label="Return to automatic order">📌</button>` : ''}
     </div>`;
