@@ -33,7 +33,7 @@ import { handleRef, recordSecretRefs } from '../autonomy/task-secrets.js';
 import { ensureWorldExcluded } from './secret-exclude.js';
 import { dataFilledDisk, ComputerUnfit } from '../domain/computer-limits.js';
 import { checkWorldDisk, describeDisk, diskWasFull, isDiskFullMessage } from './disk.js';
-import { onDemandResource } from './data-disk.js';
+import { filesTopLevelData, onDemandResource } from './data-disk.js';
 import { expandPath } from '../util/expand.js';
 import { managedRepoPath } from './worktree.js';
 import { screenEnvironment, type SkippedEnv } from '../util/work-env.js';
@@ -50,7 +50,7 @@ import { clearUndo, insideCopy, readUndo, writeUndo, type MergeUndo } from './re
 import type { SetupTime } from './setup-clock.js';
 import { applyMerged, clearMerge, conflictKind, mergeFiles, type FileMerge } from './resource-file-merge.js';
 import { policyFor, readPolicies, type PolicyRule } from './resource-policy.js';
-import { installTool, mergeParts, partChanges, readFetched, readGrant, readManifest, removeGrants, saveParts, topLevel,
+import { installTool, mergeParts, otherPlaces, ownEntries, partChanges, readFetched, readGrant, readManifest, removeGrants, saveParts, topLevel, worldPlaces, type OtherPlaces,
   writeFetched, writeGrant, writeManifest } from './resource-on-demand.js';
 
 const COPY_GLOB_SECRET_BYTES = 64 * 1024;
@@ -585,8 +585,21 @@ export class ProjectResourceService {
         scopeKey: `project:${projectId}`, detail: { attachmentId: attachment.id, leaseId: lease.id,
           revisionId, access: attachment.access, worldGeneration: generation } }));
     };
-    for (const attachment of (await this.store.listResourceAttachments(projectId))) {
+    const attachments = await this.store.listResourceAttachments(projectId);
+    // Every place this world will have, for what a resource at its root never holds (wiki features/project-files).
+    const places = worldPlaces(world.handle, attachments.flatMap((attachment) => {
+      const location = attachment.target.kind === 'path' ? attachment.target : secretLocation(attachment);
+      const target = location && !absentRepository(world.handle, attachment) ? attachmentPath(world.handle, attachment, location) : undefined;
+      return target ? [target] : [];
+    }));
+    for (const attachment of attachments) {
       options.signal?.throwIfAborted();
+      // Files' top-level data lives at the world's root: never inside a checkout there (a world made before it, with one repository).
+      if (filesTopLevelData(attachment) && worldRepos(world.handle).some((repo) => repo.root === world.handle.root)) {
+        await this.store.appendEvent({ taskId, type: 'world.warning', ts: Date.now(), payload: { warning:
+          `resource "${attachment.name}" (the project's top-level files) is not here: this world's root is a repository checkout` } });
+        continue;
+      }
       const missing = absentRepository(world.handle, attachment);
       if (missing) {
         await this.store.appendEvent({ taskId, type: 'world.warning', ts: Date.now(), payload: { warning:
@@ -611,12 +624,12 @@ export class ProjectResourceService {
           }
           await settle(attachment, lease, undefined, revisionId);
         } else if (isSnapshotDriver(attachment.driver)) {
-          const target = attachment.target.kind === 'path' ? worldLocationPath(world.handle, attachment.target) : undefined;
+          const target = attachment.target.kind === 'path' ? attachmentPath(world.handle, attachment, attachment.target) : undefined;
           if (!target) throw new Error(`resource "${attachment.name}" requires a path target`);
           if (onDemand(attachment)) {
             if (target !== '.') await ensureWorldExcluded(world, target);
             // Its listing, not its bytes: only the parts this task had fetched before it parked come back.
-            const listing = await this.materializeOnDemand(world, taskId, attachment, target, lease.id, revisionId, options.signal);
+            const listing = await this.materializeOnDemand(world, taskId, attachment, target, lease.id, revisionId, otherPlaces(target, places), options.signal);
             projections[attachment.id] = { target, revisionId, access: attachment.access, onDemand: true, ...listing };
             await settle(attachment, lease, target, revisionId);
           } else if (revisionId) {
@@ -767,7 +780,7 @@ export class ProjectResourceService {
     for (const attachment of await this.store.listResourceAttachments(projectId)) {
       if (isSecretLike(attachment) || !isSnapshotDriver(attachment.driver) || onDemand(attachment) || !attachment.currentRevisionId) continue;
       if (absentRepository(world.handle, attachment) || attachment.target.kind !== 'path') continue;
-      const target = worldLocationPath(world.handle, attachment.target);
+      const target = attachmentPath(world.handle, attachment, attachment.target);
       if (!target || target === '.' || target.startsWith('..')) continue;
       const revision = await this.store.getResourceRevision(attachment.currentRevisionId);
       if (!revision || revision.engine !== RESTIC_ENGINE) continue;
@@ -796,7 +809,7 @@ export class ProjectResourceService {
    * last parked are restored (none for anyone else: a sub-task fetches what it
    * needs), and `tavya-data` gets the listing and a grant to fetch the rest. */
   private async materializeOnDemand(world: World, taskId: string, attachment: ResourceAttachment, target: string, leaseId: string,
-    revisionId: string | undefined, signal?: AbortSignal): Promise<{ name: string; bytes: number; files: number; parts: number; held: number }> {
+    revisionId: string | undefined, others: OtherPlaces, signal?: AbortSignal): Promise<{ name: string; bytes: number; files: number; parts: number; held: number }> {
     const revision = revisionId ? await this.store.getResourceRevision(revisionId) : undefined;
     if (revisionId && !revision) throw new Error(`resource "${attachment.name}" revision is missing`);
     const parts = revision ? await this.partsOf(attachment, revision) : {};
@@ -804,7 +817,7 @@ export class ProjectResourceService {
     const absolute = path.posix.join(world.handle.root, target);
     const made = await world.exec('mkdir', ['-p', '--', absolute], { cwd: world.handle.root });
     if (made.code !== 0) throw new Error(`could not create ${target}: ${made.stderr.trim()}`);
-    const held = (await this.heldBefore(taskId, attachment.id)).filter((name) => parts[name]);
+    const held = (await this.heldBefore(taskId, attachment.id)).filter((name) => parts[name] && !others.names.includes(name));
     if (held.length) {
       const startedAt = Date.now();
       const began = performance.now();
@@ -816,7 +829,7 @@ export class ProjectResourceService {
       await this.store.appendEvent({ taskId, type: 'world.resource-restored', ts: startedAt + durationMs,
         payload: { attachmentId: attachment.id, revisionId, durationMs } });
     }
-    await this.writeDataFiles(world, attachment, target, repository, parts, held);
+    await this.writeDataFiles(world, attachment, target, repository, parts, held, others);
     // For the agent's prompt: what there is, and how much of it is here.
     return { name: attachment.name, ...partsTotals(parts), parts: Object.keys(parts).length,
       held: held.reduce((sum, name) => sum + parts[name]!.bytes, 0) };
@@ -824,7 +837,7 @@ export class ProjectResourceService {
 
   /** What `tavya-data` works from: the version's parts, the parts here, the grant. */
   private async writeDataFiles(world: World, attachment: ResourceAttachment, target: string, repository: Repository, parts: Parts,
-    held?: Iterable<string>): Promise<void> {
+    held?: Iterable<string>, others?: OtherPlaces): Promise<void> {
     await ensureWorldExcluded(world, '.karmax-injection').catch(() => undefined);
     const reader = await this.restic.worldReader(world, repository);
     await installTool(world);
@@ -832,7 +845,8 @@ export class ProjectResourceService {
     this.grants.set(`${world.handle.id}\0${attachment.id}`, { expiresAt: reader.expiresAt, base: reader.env.RESTIC_REPOSITORY! });
     await writeManifest(world, { version: 1, attachmentId: attachment.id, name: attachment.name, path: path.posix.join(world.handle.root, target),
       label: attachment.target.kind === 'path' ? locationLabel(attachment.target) : attachment.name, access: attachment.access,
-      restic: reader.binary, parts, ...(repository.storageLocationId ? { storageLocationId: repository.storageLocationId } : {}) });
+      restic: reader.binary, parts, ...(repository.storageLocationId ? { storageLocationId: repository.storageLocationId } : {}),
+      ...(others && (others.names.length || others.inside.length) ? { others } : {}) });
     if (held) await writeFetched(world, attachment.id, held);
   }
   private grants = new Map<string, { expiresAt: number; base: string }>();
@@ -2529,6 +2543,7 @@ export class ProjectResourceService {
     // A world that holds no record of what it fetched (it got the whole resource) holds every part.
     const held = (await readFetched(world, attachment.id)) ?? (projectionOf(handle, attachment.id)?.onDemand ? new Set<string>() : new Set(Object.keys(base)));
     const saved = await saveParts(this.restic, { world, path: target }, repository, base, held, { ...options,
+      others: otherPlaces(resourcePath(handle, attachment), worldPlaces(handle)),
       ...(options.checkContinue ? { checkContinue: options.checkContinue } : {}) });
     if (!sameSet(held, saved.fetched)) await writeFetched(world, attachment.id, saved.fetched);
     return { base, ...(baseline ? { baseline } : {}), repository, capture: saved.capture, fetched: saved.fetched };
@@ -2580,7 +2595,8 @@ export class ProjectResourceService {
     const [baseParts, currentParts] = [base ? await this.partsOf(attachment, base) : {}, await this.partsOf(attachment, current)];
     if (options.ownChangesOnly && sameParts(baseParts, mine.parts)) return { merged: 'none', fetched: held };
     const label = attachment.target.kind === 'path' ? path.posix.basename(attachment.target.path) : attachment.name;
-    const result = await mergeParts(this.restic, place, repository, baseParts, currentParts, mine.parts, held, { ...options, label, theirsId: currentId });
+    const others = otherPlaces(resourcePath(place.world.handle, attachment), worldPlaces(place.world.handle));
+    const result = await mergeParts(this.restic, place, repository, baseParts, currentParts, mine.parts, held, { ...options, label, theirsId: currentId, others });
     return { ...(result.merged ? { merged: result.merged } : {}), fetched: result.fetched };
   }
 
@@ -2718,7 +2734,8 @@ export class ProjectResourceService {
       repository, snapshot, { key: `workspace:${lease.id}:${snapshot.slice(0, 16)}`, mirror: true });
     // The world now holds the whole resource: every part is its own.
     if (projectionOf(world.handle, attachmentId)?.onDemand || await readFetched(world, attachmentId)) {
-      const disk = await topLevel(world, resourceAbsolutePath(world.handle, attachment));
+      const disk = ownEntries(await topLevel(world, resourceAbsolutePath(world.handle, attachment)),
+        otherPlaces(resourcePath(world.handle, attachment), worldPlaces(world.handle)));
       await writeFetched(world, attachmentId, [...disk.folders, ...(disk.loose.length ? [ROOT_PART] : [])]);
     }
     // A push into a task comes while it is in Review, which then shows what it changed.
@@ -3440,7 +3457,7 @@ function resourcePath(handle: WorldHandle, attachment: ResourceAttachment): stri
   // Historical file secrets were root-relative and recorded only as ephemeral.
   if (location.repository === undefined && Array.isArray(handle.meta?.ephemeralPaths)
     && handle.meta.ephemeralPaths.includes(location.path)) return safePath(location.path);
-  const target = worldLocationPath(handle, location);
+  const target = attachmentPath(handle, attachment, location);
   if (target === undefined) throw new Error(`this world has no checkout of the ${location.repository} repository`);
   return target;
 }
@@ -3457,6 +3474,11 @@ function secretLocation(attachment: ResourceAttachment): WorldLocation | undefin
     : attachment.target.kind === 'environment' ? attachment.target.dotenv : undefined;
 }
 /** The repository a resource is placed in, when this world has no checkout of it. */
+/** Where a resource's location is in a world: Files' top-level data is always at the world's root
+ * (wiki features/project-files), whatever the agent's working folder; anything else as its location says. */
+function attachmentPath(handle: WorldHandle, attachment: ResourceAttachment, location: WorldLocation): string | undefined {
+  return filesTopLevelData(attachment) && location === attachment.target ? '.' : worldLocationPath(handle, location);
+}
 function absentRepository(handle: WorldHandle, attachment: ResourceAttachment): string | undefined {
   const location = attachment.target.kind === 'path' ? attachment.target
     : attachment.target.kind === 'environment' ? attachment.target.dotenv : undefined;

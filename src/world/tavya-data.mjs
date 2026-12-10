@@ -45,6 +45,24 @@ function resources() {
   return found.sort((a, b) => a.label.localeCompare(b.label));
 }
 
+/** What lies in a resource's folder but is another place (a checkout, other
+ * data, tavya's own folder): never one of its parts (resource-on-demand.ts
+ * `otherPlaces`, written into its manifest). */
+function elsewhere(resource, relative) {
+  const others = resource.others ?? { names: [], inside: [] };
+  return others.names.includes(relative.split('/')[0]) || others.inside.some((place) => relative === place || relative.startsWith(`${place}/`));
+}
+
+/** Its parts, without any named as another place. */
+function ownParts(resource) {
+  return Object.keys(resource.parts).filter((name) => !elsewhere(resource, name));
+}
+
+/** The files beside its folders that are its own. */
+function looseFiles(resource) {
+  return fs.readdirSync(resource.path).filter((entry) => !elsewhere(resource, entry) && !fs.lstatSync(path.join(resource.path, entry)).isDirectory());
+}
+
 function fetched(resource) {
   try {
     const value = JSON.parse(fs.readFileSync(path.join(resource.dir, 'fetched.json'), 'utf8'));
@@ -62,10 +80,13 @@ function writeFetched(resource, names) {
 /** The resource and part a path names (`part` undefined: the whole resource). */
 function resolve(argument, all) {
   const absolute = path.resolve(process.cwd(), argument);
-  let resource = all.find((candidate) => absolute === candidate.path || absolute.startsWith(`${candidate.path}/`));
+  const inside = (candidate) => absolute.startsWith(`${candidate.path}/`) ? absolute.slice(candidate.path.length + 1).replace(/\/+$/, '') : '';
+  // The deepest resource holding the path, and never one whose folder only holds the place it lies in (a checkout beside top-level data).
+  let resource = all.filter((candidate) => (absolute === candidate.path || absolute.startsWith(`${candidate.path}/`)) && !elsewhere(candidate, inside(candidate)))
+    .sort((a, b) => b.path.length - a.path.length)[0];
   if (!resource) resource = all.find((candidate) => argument.replace(/\/+$/, '') === candidate.label || argument === candidate.name);
   if (!resource) throw new Refusal(`${argument} is not in on-demand data (${all.map((candidate) => candidate.label).join(', ') || 'there is none here'})`);
-  const relative = absolute.startsWith(`${resource.path}/`) ? absolute.slice(resource.path.length + 1).replace(/\/+$/, '') : '';
+  const relative = inside(resource);
   // `<resource>/.` names the files beside its folders.
   if (!relative && /(^|\/)\.\/*$/.test(argument)) return { resource, relative: '.', part: ROOT_PART };
   if (!relative) return { resource, relative: '' };
@@ -137,7 +158,7 @@ async function list(argument) {
   for (const { resource, relative, part } of chosen) {
     const held = fetched(resource);
     if (!relative) {
-      const names = Object.keys(resource.parts).sort((a, b) => a === ROOT_PART ? 1 : b === ROOT_PART ? -1 : a.localeCompare(b));
+      const names = ownParts(resource).sort((a, b) => a === ROOT_PART ? 1 : b === ROOT_PART ? -1 : a.localeCompare(b));
       const total = names.reduce((sum, name) => sum + resource.parts[name].bytes, 0);
       const local = names.filter((name) => held.has(name)).reduce((sum, name) => sum + resource.parts[name].bytes, 0);
       console.log(`${resource.label}  ${size(total)} in ${names.length} part${names.length === 1 ? '' : 's'}, ${size(local)} on this disk${resource.access === 'read' ? ' (read-only)' : ''}`);
@@ -175,7 +196,7 @@ async function list(argument) {
 
 function parts(argument, all, verb) {
   const { resource, relative, part } = resolve(argument, all);
-  if (!relative) return { resource, names: Object.keys(resource.parts) };
+  if (!relative) return { resource, names: ownParts(resource) };
   if (relative.includes('/')) throw new Refusal(`${verb} works on whole top-level folders: ${verb} ${path.posix.join(resource.label, part)}`);
   if (part === ROOT_PART && !resource.parts[ROOT_PART] && !fetched(resource).has(ROOT_PART)) throw new Refusal(`${argument} is not in ${resource.label}`);
   if (part !== ROOT_PART && !resource.parts[part] && verb === 'get') throw new Refusal(`${argument} is not in ${resource.label}`);
@@ -231,9 +252,7 @@ async function get(argumentsList) {
       writing(resource.path, () => merge(scratch, resource.path));
       fs.rmSync(scratch, { recursive: true, force: true });
       if (resource.access === 'read') {
-        const targets = name === ROOT_PART
-          ? fs.readdirSync(resource.path).filter((entry) => !fs.lstatSync(path.join(resource.path, entry)).isDirectory())
-          : [name];
+        const targets = name === ROOT_PART ? looseFiles(resource) : [name];
         for (const target of targets) makeReadOnly(path.join(resource.path, target));
       }
       const now = fetched(resource); now.add(name); writeFetched(resource, now);
@@ -275,6 +294,7 @@ async function changes(resource, name) {
   for (const [type, bytes, mtime, link, file] of await listing(resource, name)) if (type !== 'dir') saved.set(file, { type, bytes, mtime: BigInt(mtime), link });
   const changed = [];
   const visit = (relative) => {
+    if (relative && elsewhere(resource, relative)) return;
     const absolute = path.join(resource.path, relative);
     const stat = fs.lstatSync(absolute, { bigint: true });
     if (stat.isDirectory()) {
@@ -311,17 +331,27 @@ async function drop(argumentsList) {
         throw new Refusal(`${label(resource, name)} has changes that are not saved yet (${changed.slice(0, 5).join(', ')}${changed.length > 5 ? ', …' : ''}). `
           + 'They are saved when the task parks or is confirmed; drop it after that, or drop --discard to lose them.');
       const freed = resource.parts[name]?.bytes ?? 0;
-      const entries = name === ROOT_PART
-        ? fs.readdirSync(resource.path).filter((entry) => !fs.lstatSync(path.join(resource.path, entry)).isDirectory())
+      const entries = name === ROOT_PART ? looseFiles(resource)
         : fs.existsSync(path.join(resource.path, name)) ? [name] : [];
-      for (const entry of entries) {
-        const target = path.join(resource.path, entry);
-        makeWritable(target);
-        writing(resource.path, () => fs.rmSync(target, { recursive: true, force: true }));
-      }
+      for (const entry of entries) removeOwn(resource, entry);
       held.delete(name); writeFetched(resource, held);
       console.log(`dropped ${label(resource, name)}: ${size(freed)} freed; it is still in the project`);
     }
+  }
+}
+
+/** Remove `relative` from the resource's folder, but not another place inside it (data deeper in a part). */
+function removeOwn(resource, relative) {
+  const target = path.join(resource.path, relative);
+  const holds = (resource.others?.inside ?? []).some((place) => place.startsWith(`${relative}/`));
+  if (!holds) {
+    makeWritable(target);
+    writing(path.dirname(target), () => fs.rmSync(target, { recursive: true, force: true }));
+    return;
+  }
+  for (const entry of fs.readdirSync(target)) {
+    const child = `${relative}/${entry}`;
+    if (!elsewhere(resource, child)) removeOwn(resource, child);
   }
 }
 
