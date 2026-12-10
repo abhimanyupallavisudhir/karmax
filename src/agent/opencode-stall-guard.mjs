@@ -114,7 +114,8 @@ function lostResponseNote(lost) {
   const count = lost.length > 1 ? `last ${lost.length} responses` : 'last response';
   return `(tavya: your ${count} ended before any of it ran: the model provider rejected what you were writing, `
     + `with no error you could see (finish reason "${last.finish}"). This is most often a tool call whose arguments `
-    + 'were not valid, such as a very long text argument. Nothing from it ran: no tool was called. Do not repeat it as it was. '
+    + 'were not valid: a key you cannot write (one holding a colon: write agent_do, not agent:do) or a very long text argument. '
+    + 'Nothing from it ran: no tool was called. Do not repeat it as it was. '
     + 'Put long text (a brief, a prompt, a document) in a file first with your write tool, then make the call with short '
     + 'arguments that name the file: for create_sub_task, a short prompt that tells the sub-task to read it.)';
 }

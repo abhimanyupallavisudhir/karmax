@@ -288,8 +288,8 @@ describe('OpenCode\'s lost responses (opencode-stall-guard.mjs)', () => {
     expect(note.info).toMatchObject({ role: 'user', sessionID: 's', agent: 'build', model: { providerID: 'openrouter', modelID: 'google/gemini-4-neon' } });
     expect(note.parts[0]).toMatchObject({ type: 'text', synthetic: true, messageID: 'a2-tavya-lost' });
     expect(note.parts[0].text).toBe('(tavya: your last 2 responses ended before any of it ran: the model provider rejected what you were writing, '
-      + 'with no error you could see (finish reason "unknown"). This is most often a tool call whose arguments were not valid, such as a '
-      + 'very long text argument. Nothing from it ran: no tool was called. Do not repeat it as it was. Put long text (a brief, a prompt, '
+      + 'with no error you could see (finish reason "unknown"). This is most often a tool call whose arguments were not valid: a key you '
+      + 'cannot write (one holding a colon: write agent_do, not agent:do) or a very long text argument. Nothing from it ran: no tool was called. Do not repeat it as it was. Put long text (a brief, a prompt, '
       + 'a document) in a file first with your write tool, then make the call with short arguments that name the file: for '
       + 'create_sub_task, a short prompt that tells the sub-task to read it.)');
   });
