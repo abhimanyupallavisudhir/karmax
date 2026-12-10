@@ -15398,7 +15398,7 @@ async function showArtifactViewer({ name, path, url, view, text, images, refresh
   // Consume Escape before the shell dispatcher can also close the task behind us.
   dialog.addEventListener('keydown', (event) => {
     const plain = !event.metaKey && !event.ctrlKey && !event.altKey;
-    const free = !event.target.closest?.('video, audio, input, textarea, select, iframe');
+    const free = !event.target?.closest?.('video, audio, input, textarea, select, iframe');
     // ← → (and j k, as on a Files page) step; Space closes a preview.
     const stepBy = { ArrowLeft: -1, ArrowRight: 1, k: -1, j: 1 }[event.key];
     if (gallery && plain && free && stepBy) {
