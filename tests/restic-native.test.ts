@@ -323,9 +323,8 @@ describe('reads in flight', () => {
   it('serves new reads at once while other streams are paused, holding at most the cap', async () => {
     const MiB = 1024 * 1024;
     const fixture = makeRepository({ version: 2, compression: 'off' });
-    // video.bin saved alone first, so its blobs fill whole packs in order
-    // (saved beside six.bin, restic may interleave them): the paused streams
-    // then hold more than the cap, whatever the chunker cut.
+    // video.bin saved alone first, so its blobs fill its own packs (saved
+    // beside six.bin, restic may interleave them).
     fs.writeFileSync(path.join(fixture.source, 'video.bin'), seeded('video', 40 * MiB));
     fixture.snapshot();
     fs.writeFileSync(path.join(fixture.source, 'small.txt'), seeded('small', 10_000));
@@ -341,9 +340,7 @@ describe('reads in flight', () => {
     readBudget.peak = 0;
     const revokedBefore = readBudget.revoked;
     try {
-      // Eight players read a little, then stop reading and stay connected: more
-      // than the cap holds, so the later ones only start by taking back what
-      // the paused ones hold.
+      // Eight players read a little, then stop reading and stay connected.
       const starts = [0, 20, 5, 33, 1, 12, 27, 38].map((at) => at * MiB);
       const paused = await Promise.all(starts.map(async (start) => {
         const read = repository.stream(video, { start });
@@ -351,6 +348,21 @@ describe('reads in flight', () => {
         await new Promise<void>((resolve) => read.stream.once('data', (chunk: Buffer) => { chunks.push(chunk); read.stream.pause(); resolve(); }));
         return { read, chunks, start };
       }));
+      // Once nothing is in flight (no store read, every group decrypted and
+      // its lease shrunk to the plaintext, no change for 100 ms), the cap
+      // becomes exactly what they hold. How much that is depends on where
+      // restic cut the blobs and how it packed them (its chunker polynomial
+      // is random per repository), and whatever stayed free would let the
+      // reads below start without taking anything back: so the cap is made
+      // full rather than counted on to be.
+      let held = -1;
+      for (;;) {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        if (!slow.reads.some((read) => !read.done) && readBudget.held === held) break;
+        held = readBudget.held;
+      }
+      expect(held, 'the paused streams hold their groups').toBeGreaterThan(4 * MiB);
+      process.env.KARMAX_RESTIC_NATIVE_READ_MB = String(held / MiB);
       // What a paused stream keeps outside the budget: its buffer and one piece.
       for (const { read } of paused) expect(read.stream.readableLength).toBeLessThanOrEqual(2 * MiB);
       const timed = async (read: () => Promise<Buffer>) => { const began = Date.now(); const data = await read(); return { data, ms: Date.now() - began }; };
