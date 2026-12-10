@@ -507,7 +507,13 @@ export async function landAgentWorktrees(world: World, agent: string, label: str
       continue;
     }
     // Judged with the checkout's uncommitted edits as they are.
-    const asIs = await snapshot(world, repo.root, 'commit', `Agent's uncommitted edits, kept before ${label}'s work landed`);
+    // A retried landing reuses the commit it handed back while the edits are unchanged:
+    // a new one (another second, another hash) would not be what the agent is merging.
+    const handed = await revision(world, repo.root, `${EDITS_REF}${place.branch}`);
+    const asIs = handed && await revision(world, repo.root, `${handed}^`) === state.head
+      && await snapshot(world, repo.root, 'tree') === (await must(world, repo.root, ['rev-parse', `${handed}^{tree}`])).trim()
+      ? handed
+      : await snapshot(world, repo.root, 'commit', `Agent's uncommitted edits, kept before ${label}'s work landed`);
     const withEdits = await mergeTree(world, repo.root, asIs, tip);
     if (withEdits.conflicts) {
       await must(world, repo.root, ['update-ref', `${EDITS_REF}${place.branch}`, asIs]);

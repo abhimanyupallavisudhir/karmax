@@ -199,6 +199,8 @@ describe('concurrent agents: the workflow (real Temporal, mock agents, stand-in 
     await expect.poll(async () => (await view(handle)).messages.filter((m: any) => m.author === 'agent-1').map((m: any) => m.to),
       { timeout: 20_000 }).toEqual([[], ['user:ann']]);
     const v = await view(handle);
+    // Its checkout started from a snapshot of the working tree: the main agent was idle when it was called.
+    expect(callsOf(taskId).find((c) => c.name === 'prepare')?.from).toBe('working-tree');
     const conflict = v.messages.find((m: any) => m.role === 'system' && m.text.includes('conflicts'));
     expect(conflict).toMatchObject({ to: ['agent:agent-1'] });
     expect(conflict.text).toContain("Agent 1's work conflicts with the task's branch in `parser.ts`: back to Agent 1.");

@@ -311,8 +311,12 @@ describe('landing an agent\'s branch', () => {
     expect(merging).toContain('main\'s a7');
     expect(merging).toMatch(/^<<<<<<< /m);
     expect(fs.readFileSync(path.join(wt, 'notes.md'), 'utf8')).toBe('main\'s untracked notes\n');
-    // A retried landing does not start a second merge.
+    // A retried landing, a second later (a new commit of the same edits would have another hash),
+    // does not start a second merge and keeps the edits it handed back.
+    const handed = f.git(['rev-parse', `refs/tavya/agent-edits/${f.world.handle.branch}-agent-1`]);
+    await new Promise((resolve) => setTimeout(resolve, 1100));
     expect((await f.activities.landAgentCheckout({ ...f.args, agent: 'agent-1', label: 'Agent 1' })).state).toBe('conflict');
+    expect(f.git(['rev-parse', `refs/tavya/agent-edits/${f.world.handle.branch}-agent-1`])).toBe(handed);
     // Its next turn keeps the merge and resolves it.
     await f.activities.prepareAgentCheckout({ ...f.args, agent: 'agent-1', from: 'head' });
     expect(fs.readFileSync(path.join(wt, 'a.txt'), 'utf8')).toMatch(/^<<<<<<< /m);
