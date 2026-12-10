@@ -25403,7 +25403,7 @@ function selectFilesRow(name, { toggle = false, range = false } = {}) {
   const node = S.filesNode, sel = filesSelection();
   if (sel.dir !== node.path) { sel.dir = node.path; sel.names = new Set(); sel.anchor = null; }
   if (range && sel.anchor) {
-    const names = filesRowLinks().map(filesRowName);
+    const names = filesRows().map((row) => row.dataset.name);
     const [a, b] = [names.indexOf(sel.anchor), names.indexOf(name)].sort((x, y) => x - y);
     if (a >= 0 && b >= 0) { if (!toggle) sel.names = new Set(); names.slice(a, b + 1).forEach((n) => sel.names.add(n)); }
   } else if (toggle) { if (sel.names.has(name)) sel.names.delete(name); else sel.names.add(name); sel.anchor = name; }
@@ -26101,9 +26101,17 @@ function filesKeyTarget(el) {
 }
 function filesKeysHere(offline = false) {
   if (!(isFilesTab() || (offline && S.tab === 'offline')) || !$('#files-page')) return false;
-  if (document.querySelector('dialog[open], .files-menu, body > .modal-overlay')) return false;
-  if ($('#overlay-root')?.childElementCount || $('#modal-root')?.childElementCount) return false;
+  if (filesCovered() || $('#overlay-root')?.childElementCount || $('#modal-root')?.childElementCount) return false;
   return filesKeyTarget(document.activeElement);
+}
+// A dialog, a menu or a modal is open over the page. They are all children of
+// <body>: looking there, not through the document, keeps a key cheap beside a
+// folder of tens of thousands of rows (each command asks, every keydown).
+function filesCovered() {
+  for (const el of document.body.children) {
+    if ((el.tagName === 'DIALOG' && el.open) || el.classList.contains('files-menu') || el.classList.contains('modal-overlay')) return true;
+  }
+  return false;
 }
 // Keys and the clipboard on the Files page, for a place the manager knows.
 function filesKeysApply(event) {
@@ -26115,7 +26123,10 @@ function filesListing() {
   return body?.querySelector('.files-list') ? body : null;
 }
 // The rows that show (a filter hides the rest), as links, in order.
-function filesRowLinks() { return [...document.querySelectorAll('#files-body .files-row:not([hidden]) .files-link')]; }
+function filesRows() { return [...($('#files-body')?.querySelectorAll('.files-row:not([hidden])') || [])]; }
+function filesRowLinks() { return filesRows().map((row) => row.querySelector('.files-link')); }
+// Tiles (Grid or Photos): what the listing was drawn as.
+function filesTiled() { const layout = $('#files-body')?.dataset.layout; return layout === 'grid' || layout === 'photos'; }
 function filesFocusedRow() { return document.activeElement?.closest?.('#files-body .files-row') || null; }
 const filesRowName = (link) => link.closest('.files-row').dataset.name;
 // The arrows and Home/End move in the listing when it has the focus, nothing
@@ -26134,10 +26145,11 @@ function filesHasSelection() { const sel = filesSelection(); return !!S.filesNod
 
 // Move the focus (`dir`: see FV.moveTarget); with Shift, the selection follows from its anchor.
 function filesMove(dir, extend = false) {
-  const links = filesRowLinks();
   const from = filesFocusedRow();
-  const target = FV.moveTarget(links, links.findIndex((link) => link === document.activeElement), dir,
-    !!$('#files-body .files-grid'), Math.max(200, innerHeight * 0.85));
+  const target = filesNearMove(from, dir) || (() => {
+    const links = filesRowLinks();
+    return FV.moveTarget(links, links.findIndex((link) => link === document.activeElement), dir, filesTiled(), Math.max(200, innerHeight * 0.85));
+  })();
   if (!target) return;
   if (extend && S.filesNode?.kind === 'directory') {
     const sel = filesSelection();
@@ -26147,18 +26159,38 @@ function filesMove(dir, extend = false) {
   filesFocusLink(target);
 }
 
+// A step to a neighbouring row of a list (or Home/End) without gathering every
+// row: a key stays cheap in a folder of tens of thousands. null: work it out in full.
+function filesNearMove(from, dir) {
+  if (filesTiled()) return null;
+  const list = $('#files-body .files-list');
+  if (!list) return null;
+  const shown = (row) => row && !row.hidden;
+  let row = null;
+  if (dir === 'home') { row = list.firstElementChild; while (row && !shown(row)) row = row.nextElementSibling; }
+  else if (dir === 'end') { row = list.lastElementChild; while (row && !shown(row)) row = row.previousElementSibling; }
+  else if (from && ['next', 'down', 'prev', 'up'].includes(dir)) {
+    const forward = dir === 'next' || dir === 'down';
+    row = from;
+    do row = forward ? row.nextElementSibling : row.previousElementSibling; while (row && !shown(row));
+    row ||= from; // at an end: stay
+  }
+  return row?.querySelector('.files-link') || null;
+}
+
 // A name's first match among the rows, from what was typed (case aside); the
 // same letter again goes on to the next name it starts. -1: nothing starts so.
+// Linear in the names: a camera folder holds tens of thousands.
 function typeAheadPick(names, query) {
   const q = String(query).toLowerCase();
-  const starts = (prefix) => names.reduce((at, name, i) => (String(name).toLowerCase().startsWith(prefix) ? [...at, i] : at), []);
-  const exact = starts(q);
-  if (exact.length) return exact[0];
-  if (q.length > 1 && [...q].every((ch) => ch === q[0])) {
-    const same = starts(q[0]);
-    if (same.length) return same[(q.length - 1) % same.length];
-  }
-  return -1;
+  const starts = (name, prefix) => String(name).toLowerCase().startsWith(prefix);
+  const exact = names.findIndex((name) => starts(name, q));
+  if (exact >= 0 || q.length < 2 || [...q].some((ch) => ch !== q[0])) return exact;
+  let count = 0;
+  for (const name of names) if (starts(name, q[0])) count++;
+  if (!count) return -1;
+  let skip = (q.length - 1) % count;
+  return names.findIndex((name) => starts(name, q[0]) && skip-- === 0);
 }
 // Typing in a folder whose row has the focus: true when the key was a name's.
 function filesTypeAhead(e) {
@@ -26168,20 +26200,20 @@ function filesTypeAhead(e) {
     filesKeyState.typed = '';
     return false;
   }
-  const now = Date.now();
+  // The pause is between key presses (the event's own time), not between their handling: a slow frame must not split a name.
+  const now = e.timeStamp || performance.now();
   const going = !!filesKeyState.typed && now - filesKeyState.at < FILES_TYPEAHEAD_MS;
   // A name starts with a small letter, a digit or a sign: Space and Shift+letters (T, F, U, N, A) stay shortcuts.
   if (!going && (e.key === ' ' || /\p{Lu}/u.test(e.key))) return false;
   const query = `${going ? filesKeyState.typed : ''}${e.key}`;
-  const links = filesRowLinks();
-  const at = typeAheadPick(links.map(filesRowName), query);
+  const rows = filesRows();
+  const at = typeAheadPick(rows.map((row) => row.dataset.name), query);
   // Nothing starts so: a fresh key keeps its shortcut, and so does Space (preview what you jumped to).
   if (at < 0 && (!going || e.key === ' ')) { filesKeyState.typed = ''; return false; }
   e.preventDefault();
   filesKeyState.typed = query;
   filesKeyState.at = now;
-  echoKeys(query, 'Jump to a name');
-  if (at >= 0) filesFocusLink(links[at]);
+  if (at >= 0) filesFocusLink(rows[at].querySelector('.files-link'));
   return true;
 }
 
@@ -26314,7 +26346,11 @@ function filesFind(query) {
   const q = String(query || '').trim().toLowerCase();
   const rows = [...document.querySelectorAll('#files-body .files-row')];
   let shown = 0;
-  for (const row of rows) { row.hidden = !!q && !row.dataset.name.toLowerCase().includes(q); if (!row.hidden) shown++; }
+  for (const row of rows) {
+    const hide = !!q && !row.dataset.name.toLowerCase().includes(q);
+    if (row.hidden !== hide) row.hidden = hide;
+    if (!hide) shown++;
+  }
   document.querySelectorAll('#files-body .files-day').forEach((day) => { day.hidden = !day.querySelector('.files-row:not([hidden])'); });
   // What a filter hides is not selected: a Delete acts only on what shows.
   const sel = filesSelection();
@@ -26359,12 +26395,13 @@ function openFilesRowMenu() {
 // allCommands; the ? panel sums them up in a row each.
 function filesMoveCommands() {
   const here = filesInListing();
-  const grid = here && !!$('#files-body .files-grid');
+  const grid = here && filesTiled();
   const row = here ? filesFocusedRow() : null;
   const out = [];
+  // A move shows itself (the focus goes there): no echo of its key, which would also cost a layout beside a huge folder.
   const move = (id, key, title, dir, available = here) => {
-    out.push({ id: `files.move.${id}`, title, keybinding: key, group: 'Files', palette: false, help: false, available, run: () => filesMove(dir) });
-    out.push({ id: `files.extend.${id}`, title: `Select to ${title.toLowerCase()}`, keybinding: `shift+${key}`, group: 'Files', palette: false, help: false, available, run: () => filesMove(dir, true) });
+    out.push({ id: `files.move.${id}`, title, keybinding: key, group: 'Files', palette: false, help: false, echo: false, available, run: () => filesMove(dir) });
+    out.push({ id: `files.extend.${id}`, title: `Select to ${title.toLowerCase()}`, keybinding: `shift+${key}`, group: 'Files', palette: false, help: false, echo: false, available, run: () => filesMove(dir, true) });
   };
   move('down', 'ArrowDown', 'Down', 'down');
   move('up', 'ArrowUp', 'Up', 'up');
@@ -38997,7 +39034,8 @@ function echoKeys(keys, title = '', pending = false) {
   el.textContent = keys || '';
   el.title = title;
   el.classList.toggle('pending', pending);
-  el.style.animation = 'none'; void el.offsetWidth; el.style.animation = ''; // restart the fade
+  // Restart the fade without forcing a layout (a forced one costs a frame beside a huge Files folder).
+  requestAnimationFrame(() => { for (const animation of el.getAnimations?.() || []) animation.currentTime = 0; });
 }
 function clearPendingEcho() { if ($('#key-echo.pending')) echoKeys(''); }
 function controlShortcut(control) {
@@ -39173,7 +39211,7 @@ function dispatchKey(e) {
   e.preventDefault();
   const exact = candidates.find((c) => c.keys.length === CHORD.pending.length + 1);
   const longer = candidates.some((c) => c.keys.length > CHORD.pending.length + 1);
-  if (exact && !longer) { resetChord(); echoKeys(fmtKeys(exact.keybinding), exact.title); exact.run(); return true; }
+  if (exact && !longer) { resetChord(); if (exact.echo !== false) echoKeys(fmtKeys(exact.keybinding), exact.title); exact.run(); return true; }
   CHORD.pending.push(snap); // a chord prefix ('g' …) — wait briefly for the rest
   echoKeys(fmtKeys(candidates[0].keybinding).split(' ').slice(0, CHORD.pending.length).join(' '), '', true);
   // The controls the prefix can reach show their next key; reading them takes longer.
