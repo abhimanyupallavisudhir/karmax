@@ -154,6 +154,8 @@ export const emptySettings: ApiHandler = ({ method, path: route }) => {
   if (pathname.endsWith('/secrets')) return { secrets: [], suggestions: [] };
   if (pathname.endsWith('/services')) return { services: [] };
   if (pathname.endsWith('/environment')) return { spec: {}, builds: [] };
+  // Nothing saved and nothing inherited, as /api/defaults answers it (a form shows no values until this loads).
+  if (pathname.startsWith('/api/defaults/')) return Object.fromEntries(['task', 'project', 'global'].map((scope) => [scope, { own: {}, inherited: {} }]));
   if (pathname === '/api/users') return [];
   return undefined;
 };

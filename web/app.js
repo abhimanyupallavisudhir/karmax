@@ -24696,18 +24696,44 @@ const commonSettingsFields = (scope) => settingsFields('software-dev', scope).fi
   && !['confirm', 'responder'].includes(field.name) && field.type !== 'computer');
 // The Computer has its own section of the card, like the Agent.
 const computerSettingsFields = (scope) => settingsFields('software-dev', scope).filter((field) => field.type === 'computer');
-// The stored `__common__` row is shared by several forms (task defaults here; the
-// agent routes and Git profile elsewhere) and a settings PUT replaces the whole
-// row — so every save read-merge-writes: fetch the raw row, drop exactly the keys
-// this form owns, and lay the collected values on top.
-async function saveCommonSettings(scope, projectId, organizationId, ownNames, collected) {
-  const url = scope === 'project' ? `/api/settings/project/${encodeURIComponent(projectId)}/__common__`
-    : organizationId ? `/api/organizations/${encodeURIComponent(organizationId)}/settings/__common__`
-    : '/api/settings/global/__common__';
-  const values = await api(url).catch(() => ({}));
-  for (const name of ownNames) delete values[name];
-  Object.assign(values, collected);
-  await api(url, { method: 'PUT', body: JSON.stringify({ values }) });
+// A settings form remembers what it showed once its values loaded
+// (`rememberLoaded`); a save sends only the fields that differ from that
+// (`changedSettings`; null = inherit again) with PATCH, which keeps every other
+// stored field. So a field nobody touched, or a form that never loaded, can
+// never change or remove a stored value (2026-12-07: an organization's base and
+// target branch were removed by a Task defaults save of a form showing nothing).
+function rememberLoaded(form, fields) {
+  if (!form) return;
+  form._loaded = collectForm(form, fields);
+  form.dataset.load = 'loaded';
+  syncSettingsSave(form);
+}
+// A form's values could not load: say so with Retry, and nothing to save.
+function settingsLoadFailed(form, error, retry) {
+  form._loaded = undefined;
+  paneError(form, error, () => { form.dataset.load = 'loading'; form.textContent = 'Loading…'; syncSettingsSave(form); retry(); });
+  form.dataset.load = 'failed';
+  syncSettingsSave(form);
+}
+// A card's Save stays off until every form in it has loaded (`data-load`).
+function syncSettingsSave(form) {
+  const region = form?.closest?.('[data-unsaved]');
+  const button = region?.querySelector('[data-save-task-defaults], [data-save]');
+  if (button) button.disabled = [...region.querySelectorAll('[data-load]')].some((el) => el.dataset.load !== 'loaded');
+}
+function changedSettings(form, fields) {
+  if (!form?._loaded) return {};
+  const now = collectForm(form, fields);
+  return Object.fromEntries(fields.filter((f) => !sameJson(now[f.name], form._loaded[f.name])).map((f) => [f.name, now[f.name] ?? null]));
+}
+async function patchSettings(url, values) {
+  if (Object.keys(values).length) await api(url, { method: 'PATCH', body: JSON.stringify({ values }) });
+}
+// The settings row Task defaults save, and the URL of another workflow's row.
+function settingsUrl(scope, projectId, organizationId, workflow = '__common__') {
+  return scope === 'project' ? `/api/settings/project/${encodeURIComponent(projectId)}/${workflow}`
+    : organizationId ? `/api/organizations/${encodeURIComponent(organizationId)}/settings/${workflow}`
+    : `/api/settings/global/${workflow}`;
 }
 // Agent defaults live in the profile editor, so manifests correctly declare
 // these controls as task-scoped. Task defaults still need the same task-agent picker:
@@ -24722,14 +24748,14 @@ function settingsForms(scope, projectId) {
   // saved together.
   const common = `<div class="card task-defaults parameter-fields" id="task-defaults-${scope}" data-unsaved>
       <section class="td-section td-agent"><div id="profiles-list-${scope}">Loading…</div></section>
-      <section class="td-section td-routes"><div id="review-route-${scope}">Loading…</div></section>
+      <section class="td-section td-routes"><div id="review-route-${scope}"><div class="wf-form parameter-fields" data-load="loading">Loading…</div></div></section>
       <section class="td-section td-computer" data-wf="__common__" data-schema-wf="software-dev" data-part="computer">
-        <div class="wf-form parameter-fields">Loading…</div>
+        <div class="wf-form parameter-fields" data-load="loading">Loading…</div>
       </section>
       <section class="td-section td-where" data-wf="__common__" data-schema-wf="software-dev">
-        <div class="wf-form parameter-fields">${renderFields(commonSettingsFields(scope))}</div>
+        <div class="wf-form parameter-fields" data-load="loading">Loading…</div>
       </section>
-      <div class="td-actions"><button class="btn primary sm" data-save-task-defaults data-unsaved-save>Save task defaults</button><span class="resource-error" role="status"></span></div>
+      <div class="td-actions"><button class="btn primary sm" data-save-task-defaults data-unsaved-save disabled>Save task defaults</button><span class="resource-error" role="status"></span></div>
     </div>`;
   const unique = wfs
     .map((s) => {
@@ -24739,8 +24765,8 @@ function settingsForms(scope, projectId) {
       if (!html.trim()) return '';
       return `<details class="card" data-wf="${esc(s.name)}" data-unsaved ${s.name === 'software-dev' ? 'open' : ''}>
         <summary style="cursor:pointer;font-weight:600">${esc(workflowLabel(s.name))}</summary>
-        <div class="wf-form parameter-fields" style="margin-top:10px">${html}</div>
-        <button class="btn primary sm" data-save="${esc(s.name)}" data-unsaved-save>Save</button>
+        <div class="wf-form parameter-fields" style="margin-top:10px" data-load="loading">Loading…</div>
+        <button class="btn primary sm" data-save="${esc(s.name)}" data-unsaved-save disabled>Save</button>
       </details>`;
     })
     .join('');
@@ -24772,17 +24798,14 @@ function wireTaskDefaultsSave(scope, projectId, organizationId) {
     error.textContent = '';
     try {
       for (const save of Object.values(card._savers || {})) await save();
-      const routes = card.querySelector(`#review-route-${scope} .wf-form`);
-      const where = card.querySelector('[data-wf="__common__"]:not([data-part]) .wf-form');
-      const computer = card.querySelector('[data-part="computer"] .wf-form');
-      const owned = [...(routes ? agentRouteSettingsFields(scope) : []), ...(where ? commonSettingsFields(scope) : [])];
-      const values = { ...(routes ? collectForm(routes, agentRouteSettingsFields(scope)) : {}),
-        ...(where ? collectForm(where, commonSettingsFields(scope)) : {}) };
-      // Always sent: the Computer is stored as the execution policy, and null
-      // (nothing changed from what it inherits) resets this scope to inherit.
-      if (computer?.querySelector('.computer-field'))
-        for (const field of computerSettingsFields(scope)) values[field.name] = collectForm(computer, [field])[field.name] ?? null;
-      await saveCommonSettings(scope, projectId, organizationId, owned.map((field) => field.name), values);
+      // Only what the person changed: the Responder and Review route, the
+      // branches and policies, and the Computer (stored as the execution
+      // policy; null resets this scope to inherit).
+      const parts = [[card.querySelector(`#review-route-${scope} .wf-form`), agentRouteSettingsFields(scope)],
+        [card.querySelector('[data-wf="__common__"]:not([data-part]) .wf-form'), commonSettingsFields(scope)],
+        [card.querySelector('[data-part="computer"] .wf-form'), computerSettingsFields(scope)]];
+      await patchSettings(settingsUrl(scope, projectId, organizationId), Object.assign({}, ...parts.map(([form, fields]) => changedSettings(form, fields))));
+      for (const [form, fields] of parts) if (form?._loaded) rememberLoaded(form, fields);
       if (scope === 'project') await loadProjects();
       flashSaved(button);
     } catch (e) { error.textContent = plainError(e); toast(e.message, true); }
@@ -24850,23 +24873,21 @@ async function hydrateResourceDefaults(scope, projectId, organizationId) {
     if (card) (card._savers ||= {}).resources = async () => {
       if (authorizationDirty) {
         const value = readAuthorizationEditor(editor);
-        await api(`${base}/authorization`, { method: 'PUT', body: JSON.stringify({ values: value.scope === 'projects'
-          ? { level: value.level, scope: 'projects', ...(value.projectIds?.length ? { projectIds: value.projectIds } : {}) }
-          : { level: value.level, scope: value.scope } }) });
+        await patchSettings(`${base}/authorization`, { level: value.level, scope: value.scope,
+          projectIds: value.scope === 'projects' && value.projectIds?.length ? value.projectIds : null });
       }
-      if (vaultDirty) await api(`${base}/vault`, { method: 'PUT', body: JSON.stringify({ values: { credentialGrants: [...ids].map(id => `use-credential:item:${id}`), credentialPolicies: policies } }) });
+      if (vaultDirty) await patchSettings(`${base}/vault`, { credentialGrants: [...ids].map(id => `use-credential:item:${id}`), credentialPolicies: policies });
       if (paymentDirty.size) {
         const payment = readTaskPayments(payments); if (!payment) throw new Error('Payment defaults are still loading');
-        await api(`${base}/payments`, { method: 'PUT', body: JSON.stringify({ values: { ...await api(`${base}/payments`), ...Object.fromEntries([...paymentDirty].map(key => [key, payment[key]])) } }) });
+        await patchSettings(`${base}/payments`, Object.fromEntries([...paymentDirty].map(key => [key, payment[key] ?? null])));
       }
       authorizationDirty = false; vaultDirty = false; paymentDirty.clear();
     };
     box.querySelector('.resource-reset').onclick = async () => {
       try {
-        await api(`${base}/authorization`, { method: 'PUT', body: JSON.stringify({ values: {} }) });
-        await api(`${base}/vault`, { method: 'PUT', body: JSON.stringify({ values: {} }) });
-        const { cardIds, budget, currency, allowance, threshold, ...rest } = await api(`${base}/payments`);
-        await api(`${base}/payments`, { method: 'PUT', body: JSON.stringify({ values: rest }) });
+        await patchSettings(`${base}/authorization`, { level: null, scope: null, projectIds: null });
+        await patchSettings(`${base}/vault`, { credentialGrants: null, credentialPolicies: null });
+        await patchSettings(`${base}/payments`, { cardIds: null, budget: null, currency: null, allowance: null, threshold: null });
         await hydrateResourceDefaults(scope, projectId, organizationId);
       } catch (error) { toast(error.message, true); }
     };
@@ -24933,9 +24954,8 @@ function hostCapacityRows(fields, own = {}) {
   }).join('');
 }
 function hostCapacityCard() {
-  const fields = settingsFields('agent-queue', 'global');
   return `<div class="card" id="host-capacity-card"><div class="setting-rows">
-    <div class="setting-rows host-capacity-fields" data-unsaved>${hostCapacityRows(fields)}</div>
+    <div class="setting-rows host-capacity-fields" data-unsaved>Loading…</div>
     <div class="setting-row">
       <label class="setting-label" for="timing-enabled">Response timing ${policyTip('Record response measurements and show the Timing tab. Existing measurements are kept when off.')}</label>
       <span class="setting-value"></span>
@@ -24948,15 +24968,20 @@ async function wireHostCapacityCard() {
   const card = $('#host-capacity-card');
   if (!card) return;
   const fields = settingsFields('agent-queue', 'global');
-  let own = {};
-  try { own = await api('/api/settings/global/agent-queue'); } catch {}
   const box = card.querySelector('.host-capacity-fields');
+  let own;
+  try { own = await api('/api/settings/global/agent-queue'); }
+  catch (error) { return paneError(box, error, () => { box.textContent = 'Loading…'; wireHostCapacityCard(); }); }
   box.innerHTML = hostCapacityRows(fields, own);
+  rememberLoaded(box, fields);
   card.querySelector('#host-capacity-save')?.addEventListener('click', async (event) => {
     const button = event.currentTarget; // null once the save has been awaited
-    const values = collectForm(box, fields);
+    // Only what changed; back to the default is saved as the default (the row needs a capacity).
+    const changes = changedSettings(box, fields);
+    for (const field of fields) if (changes[field.name] === null) changes[field.name] = field.default;
     try {
-      await api('/api/settings/global/agent-queue', { method: 'PUT', body: JSON.stringify({ values }) });
+      await patchSettings('/api/settings/global/agent-queue', changes);
+      rememberLoaded(box, fields);
       flashSaved(button);
     } catch (error) { toast(error.message, true); }
   });
@@ -24964,25 +24989,29 @@ async function wireHostCapacityCard() {
 
 async function hydrateSettingsForms(scope, projectId, organizationId) {
   // load saved (own) values + inherited defaults per workflow and fill the inputs
-  for (const sec of $('#main').querySelectorAll('[data-wf]')) {
-    const wf = sec.dataset.wf;
-    const schemaWf = sec.dataset.schemaWf || wf;
-    let own = {};
-    let inherited = {};
-    try {
-      const orgQuery = organizationId && wf !== 'agent-queue' ? `?organizationId=${encodeURIComponent(organizationId)}` : '';
-      const d = await api(`/api/defaults/${projectId || 'global'}/${schemaWf}${orgQuery}`);
-      own = d[scope].own;
-      inherited = d[scope].inherited;
-    } catch {}
-    const fields = wf === '__common__' ? (sec.dataset.part === 'computer' ? computerSettingsFields(scope) : commonSettingsFields(scope))
-      : settingsFields(wf, scope).filter((field) => !COMMON_DEFAULT_NAMES.has(field.name));
-    sec.querySelector('.wf-form').innerHTML = renderFields(fields, own, inherited);
-    if (wf !== '__common__' && !sec.querySelector('.wf-form').innerHTML.trim()) { sec.hidden = true; continue; }
-    sec.dataset.mcpScope = mcpScope(projectId || null, organizationId);
-    wireAgentFields(sec);
-    wireFieldResets(sec, fields);
+  for (const sec of $('#main').querySelectorAll('[data-wf]')) await hydrateSettingsSection(sec, scope, projectId, organizationId);
+}
+async function hydrateSettingsSection(sec, scope, projectId, organizationId) {
+  const wf = sec.dataset.wf;
+  const schemaWf = sec.dataset.schemaWf || wf;
+  const form = sec.querySelector('.wf-form');
+  let own, inherited;
+  try {
+    const orgQuery = organizationId && wf !== 'agent-queue' ? `?organizationId=${encodeURIComponent(organizationId)}` : '';
+    const d = await api(`/api/defaults/${projectId || 'global'}/${schemaWf}${orgQuery}`);
+    own = d[scope].own;
+    inherited = d[scope].inherited;
+  } catch (error) {
+    return settingsLoadFailed(form, error, () => hydrateSettingsSection(sec, scope, projectId, organizationId));
   }
+  const fields = wf === '__common__' ? (sec.dataset.part === 'computer' ? computerSettingsFields(scope) : commonSettingsFields(scope))
+    : settingsFields(wf, scope).filter((field) => !COMMON_DEFAULT_NAMES.has(field.name));
+  form.innerHTML = renderFields(fields, own, inherited);
+  if (wf !== '__common__' && !form.innerHTML.trim()) { sec.hidden = true; return; }
+  sec.dataset.mcpScope = mcpScope(projectId || null, organizationId);
+  wireAgentFields(sec);
+  wireFieldResets(sec, fields);
+  rememberLoaded(form, fields);
 }
 
 // ── Avatars (wiki features/avatars) ─────────────────────
@@ -28893,6 +28922,24 @@ async function hydrateProjectServices(proj) {
   } catch (error) { if (renderIsCurrent()) paneError(box, error, () => hydrateProjectServices(proj)); }
 }
 
+// The Environment card's recipe as its fields show it.
+function environmentRecipe(box) {
+  const lines = (el) => el.value.split('\n').map((value) => value.trim()).filter(Boolean);
+  return {
+    image: box.querySelector('#environment-image').value.trim(),
+    setup: lines(box.querySelector('#environment-setup')),
+    install: Object.fromEntries([...box.querySelectorAll('[data-environment-install]')].map((field) => [field.dataset.environmentInstall, lines(field)])),
+    boot: lines(box.querySelector('#environment-boot')),
+    includeDocker: box.querySelector('#environment-docker').checked,
+  };
+}
+// What a save sends: the fields that changed since `loaded` (an emptied one clears it).
+function environmentChanges(loaded, now) {
+  const changes = Object.fromEntries(['image', 'setup', 'boot', 'includeDocker'].filter((key) => !sameJson(now[key], loaded[key])).map((key) => [key, now[key]]));
+  const install = Object.fromEntries([...new Set([...Object.keys(loaded.install), ...Object.keys(now.install)])]
+    .filter((name) => !sameJson(now.install[name] ?? [], loaded.install[name] ?? [])).map((name) => [name, now.install[name] ?? []]));
+  return Object.keys(install).length ? { ...changes, install } : changes;
+}
 async function hydrateProjectEnvironment(proj) {
   const box = $('#project-environment-box'); if (!box || S.projectId !== proj.id) return;
   const renderIsCurrent = beginAsyncElementRender(box);
@@ -28965,16 +29012,12 @@ async function hydrateProjectEnvironment(proj) {
         checkUnsaved(box);
       } catch (error) { toast(error.message, true); }
     });
+    // Saved: only what differs from the recipe as it loaded (install per repository).
+    const loadedRecipe = environmentRecipe(box);
     box.querySelector('#environment-save')?.addEventListener('click', async () => {
       try {
-        await api(`/api/projects/${proj.id}/environment`, { method: 'PUT', body: JSON.stringify({
-          image: box.querySelector('#environment-image').value.trim() || undefined,
-          setup: box.querySelector('#environment-setup').value.split('\n').map((value) => value.trim()).filter(Boolean),
-          install: Object.fromEntries([...box.querySelectorAll('[data-environment-install]')].map((field) =>
-            [field.dataset.environmentInstall, field.value.split('\n').map((value) => value.trim()).filter(Boolean)])),
-          boot: box.querySelector('#environment-boot').value.split('\n').map((value) => value.trim()).filter(Boolean),
-          includeDocker: box.querySelector('#environment-docker').checked,
-        }) }); toast('Environment recipe saved'); await hydrateProjectEnvironment(proj);
+        await api(`/api/projects/${proj.id}/environment`, { method: 'PATCH', body: JSON.stringify(environmentChanges(loadedRecipe, environmentRecipe(box))) });
+        toast('Environment recipe saved'); await hydrateProjectEnvironment(proj);
       } catch (error) { toast(error.message, true); }
     });
     box.querySelector('#environment-build')?.addEventListener('click', async () => {
@@ -29704,13 +29747,11 @@ function wireSettingsView(proj) {
   $('#main').querySelectorAll('[data-save]').forEach((b) =>
     b.addEventListener('click', async () => {
       const wf = b.dataset.save;
-      const sec = b.closest('[data-wf]');
-      const fields = wf === '__common__' ? commonSettingsFields('project')
-        : settingsFields(wf, 'project').filter((field) => !COMMON_DEFAULT_NAMES.has(field.name));
-      const values = collectForm(sec.querySelector('.wf-form'), fields);
+      const form = b.closest('[data-wf]').querySelector('.wf-form');
+      const fields = settingsFields(wf, 'project').filter((field) => !COMMON_DEFAULT_NAMES.has(field.name));
       try {
-        if (wf === '__common__') await saveCommonSettings('project', proj.id, undefined, fields.map((f) => f.name), values);
-        else await api(`/api/settings/project/${proj.id}/${wf}`, { method: 'PUT', body: JSON.stringify({ values }) });
+        await patchSettings(settingsUrl('project', proj.id, undefined, wf), changedSettings(form, fields));
+        rememberLoaded(form, fields);
         await loadProjects(); flashSaved(b);
       } catch (e) { toast(e.message, true); }
     }),
@@ -29944,7 +29985,7 @@ async function wireAppearanceCard() {
       const value = group.dataset.value || '';
       apply(value);
       try {
-        await api('/api/settings/global/appearance', { method: 'PUT', body: JSON.stringify({ values: { [key]: value } }) });
+        await patchSettings('/api/settings/global/appearance', { [key]: value });
         if (S.meta) S.meta[key] = value;
         toast(`${choices.find((choice) => choice.id === value)?.label || choices[0].label} ${noun}`);
       } catch (e) {
@@ -29983,7 +30024,7 @@ async function wireAppearanceCard() {
       current = icon;
       mark(icon);
       try {
-        await api('/api/settings/global/appearance', { method: 'PUT', body: JSON.stringify({ values: { icon } }) });
+        await patchSettings('/api/settings/global/appearance', { icon });
         refreshBrandAssets();
       } catch (e) {
         current = previous;
@@ -30737,7 +30778,9 @@ async function wirePaidLaunchCard() {
           individualProductId: box.querySelector('.paid-stripe-individual-product').value,
           teamProductId: box.querySelector('.paid-stripe-team-product').value,
         },
-        completedTasks: [...box.querySelectorAll('.paid-launch-task:checked')].map((input) => input.value),
+        // Ticks shown here, and those of steps this billing provider hides (kept).
+        completedTasks: [...box.querySelectorAll('.paid-launch-task:checked')].map((input) => input.value)
+          .concat((state.completedTasks || []).filter((id) => !(state.tasks || []).some((task) => task.id === id))),
       }) });
       toast('Paid launch saved');
       S.launch = await api('/api/launch');
@@ -31690,7 +31733,7 @@ function connectionRows(connections, inTask = false) {
         ${attemptError ? `<p class="task-sub connection-attempt-error">Last sign-in: ${esc(attemptError)}</p>` : ''}
         ${open ? subTaskAskLine(c) : ''}
         <p class="task-sub">${c.reconnects && open ? 'The account keeps working meanwhile.' : c.ownerProjectId ? 'This project’s account: only its tasks use it.' : c.taskId ? 'This account may be used by the requesting task.' : 'Private until you share it with a project.'}</p>
-        ${own && !inTask && !c.reconnects ? `<details data-unsaved><summary>Project access</summary><p class="task-sub">Selected projects may run app actions using this account, within the permissions you granted at sign-in.</p>
+        ${own && !inTask && !c.reconnects ? `<details data-unsaved data-shared-elsewhere="${esc(JSON.stringify(c.projectIds.filter((id) => !projects.some((p) => p.id === id))))}"><summary>Project access</summary><p class="task-sub">Selected projects may run app actions using this account, within the permissions you granted at sign-in.</p>
           ${projects.map(p => `<label class="connection-project"><input type="checkbox" value="${esc(p.id)}" ${c.projectIds.includes(p.id) ? 'checked' : ''}> ${esc(p.name)}</label>`).join('')}
           <button type="button" class="btn sm" data-connection-action="access" data-unsaved-save>Save access</button></details>` : ''}
         <span data-connection-result role="status"></span>
@@ -31843,6 +31886,13 @@ function ignoreRequestButton(attribute) {
 }
 
 /** Distinct names for a person's accounts of one app: its name, then when each was connected. */
+// The projects an account is shared with, as its Project access list now says:
+// those ticked, and those the list cannot show (a project you can no longer
+// see), which a save keeps instead of unsharing.
+function connectionShares(root) {
+  const ticked = [...root.querySelectorAll('.connection-project input:checked')].map((input) => input.value);
+  return [...new Set([...ticked, ...JSON.parse(root.querySelector('[data-shared-elsewhere]')?.dataset.sharedElsewhere || '[]')])];
+}
 function connectionAccountNames(accounts) {
   const when = (a, time) => new Date(a.createdAt).toLocaleString(undefined, { month: 'short', day: 'numeric', ...(time ? { hour: 'numeric', minute: '2-digit' } : {}) });
   const named = accounts.map(a => accounts.some(b => b !== a && b.label === a.label) ? `${a.label} · ${when(a, false)}` : a.label);
@@ -31908,7 +31958,7 @@ function wireConnectionActions(root, organizationId, refresh, query) {
           button.hidden = true;
         } else { popup?.close(); await refresh(); }
       } else {
-        const body = action === 'access' ? { projectIds: [...row.querySelectorAll('input:checked')].map(input => input.value) } : {};
+        const body = action === 'access' ? { projectIds: connectionShares(row) } : {};
         await api(`/api/connections/${encodeURIComponent(id)}/${action}${oq}`, { method: action === 'access' ? 'PUT' : 'POST', body: JSON.stringify(body) });
         if (action === 'dismiss') toast('Request ignored');
         await refresh();
@@ -32212,7 +32262,7 @@ async function openConnectorEditor(query, changed, app, existing, ownerProjectId
     event.currentTarget.disabled = true;
     try {
       const inputs = [...dialog.querySelectorAll('.connection-project input')];
-      if (inputs.length) connection = await api(`/api/connections/${encodeURIComponent(connection.id)}/access${scope.query}`, { method: 'PUT', body: JSON.stringify({ projectIds: inputs.filter(input => input.checked).map(input => input.value) }) });
+      if (inputs.length) connection = await api(`/api/connections/${encodeURIComponent(connection.id)}/access${scope.query}`, { method: 'PUT', body: JSON.stringify({ projectIds: connectionShares(dialog) }) });
       if (scope.projectId && !connection.projectIds.includes(scope.projectId)) throw new Error('Share this account with this project before selecting it.');
       await changed({ ...connection, id: `composio:${connection.id}`, enabled: true, connected: true, connector: connection });
       dialog.close();
@@ -33345,20 +33395,26 @@ async function hydrateReviewRoute(scope, projectId, organizationId) {
   const renderIsCurrent = beginAsyncElementRender(box);
   const fields = agentRouteSettingsFields(scope);
   if (!fields.length) { box.innerHTML = ''; return; }
-  let own = {};
-  let inherited = {};
+  let own, inherited;
   try {
     const orgQuery = organizationId ? `?organizationId=${encodeURIComponent(organizationId)}` : '';
     const d = await api(`/api/defaults/${projectId || 'global'}/software-dev${orgQuery}`);
     own = d[scope].own;
     inherited = d[scope].inherited;
-  } catch {}
+  } catch (error) {
+    if (renderIsCurrent()) {
+      box.innerHTML = '<div class="wf-form parameter-fields"></div>';
+      settingsLoadFailed(box.firstChild, error, () => hydrateReviewRoute(scope, projectId, organizationId));
+    }
+    return;
+  }
   if (!renderIsCurrent()) return;
   // Saved by the card's "Save task defaults" (wireTaskDefaultsSave).
   box.innerHTML = `<div class="wf-form parameter-fields">${renderFields(fields, own, inherited)}</div>`;
   box.dataset.mcpScope = mcpScope(projectId || null, organizationId);
   wireAgentFields(box, { projectId, organizationId, inheritedAuthority: () => taskDefaultsAuthority(scope) });
   wireFieldResets(box, fields);
+  rememberLoaded(box.querySelector('.wf-form'), fields);
 }
 
 // The organization's logins and API keys, one row each (#cred-editor-global in
@@ -33438,18 +33494,11 @@ function wireGlobalSettings(organizationId) {
   $('#main').querySelectorAll('[data-save]').forEach((b) =>
     b.addEventListener('click', async () => {
       const wf = b.dataset.save;
-      const sec = b.closest('[data-wf]');
-      const fields = wf === '__common__' ? commonSettingsFields('global')
-        : settingsFields(wf, 'global').filter((field) => !COMMON_DEFAULT_NAMES.has(field.name));
-      const values = collectForm(sec.querySelector('.wf-form'), fields);
+      const form = b.closest('[data-wf]').querySelector('.wf-form');
+      const fields = settingsFields(wf, 'global').filter((field) => !COMMON_DEFAULT_NAMES.has(field.name));
       try {
-        if (wf === '__common__') {
-          await saveCommonSettings('global', undefined, organizationId, fields.map((f) => f.name), values);
-        } else {
-          const endpoint = organizationId && wf !== 'agent-queue'
-            ? `/api/organizations/${organizationId}/settings/${wf}` : `/api/settings/global/${wf}`;
-          await api(endpoint, { method: 'PUT', body: JSON.stringify({ values }) });
-        }
+        await patchSettings(settingsUrl('global', undefined, organizationId, wf), changedSettings(form, fields));
+        rememberLoaded(form, fields);
         flashSaved(b);
       } catch (e) { toast(e.message, true); }
     }),
@@ -35333,7 +35382,8 @@ function wireNotificationsCard() {
         const field = `${behaviour}Urgencies`;
         const levels = Object.fromEntries(URGENCY_LEVELS.map((key) => [key, behaviour === 'email' ? prefs.emailUrgencies?.[key] ?? prefs.email : !!prefs.pushUrgencies?.[key]]));
         levels[level] = box.checked;
-        const saved = await api(`/api/inbox/preferences?organizationId=${encodeURIComponent(organizationId)}`, { method: 'PUT', body: JSON.stringify({ ...prefs, [field]: levels }) });
+        // Only the field this switch changes: the server keeps the rest.
+        const saved = await api(`/api/inbox/preferences?organizationId=${encodeURIComponent(organizationId)}`, { method: 'PUT', body: JSON.stringify({ [field]: levels }) });
         if (S.organizationId === organizationId) S.deliveryPreferences = saved;
       } catch (error) { box.checked = !box.checked; toast(error.message, true); }
       finally { boxes.forEach((input) => input.disabled = false); }
@@ -36156,7 +36206,7 @@ function serviceLimitEditorMarkup(view, service) {
   return `<div class="limits-editor" data-limits-editor="${esc(service.id)}" data-unsaved>
     ${field('Plan', `<input data-plan maxlength="60" value="${esc(service.planSource === 'entered' ? service.plan : '')}" placeholder="${esc(service.planSource !== 'entered' && service.plan ? service.plan : 'Plan name')}">`)}
     ${limits}${cloudflare}${organization}
-    ${field('Link', `<input type="url" data-link value="" placeholder="${esc(service.link?.url || 'https://…')}">`, 'The provider page that ↗ opens, such as its plans or billing.')}
+    ${field('Link', `<input type="url" data-link value="${esc(service.linkSource === 'entered' ? service.link.url : '')}" placeholder="${esc(service.linkSource === 'entered' ? 'https://…' : service.link?.url || 'https://…')}">`, 'The provider page that ↗ opens, such as its plans or billing.')}
     <div class="limits-editor-actions"><button type="button" class="btn sm primary" data-limits-save data-unsaved-save>Save</button>
       <button type="button" class="btn sm" data-limits-reset title="Use the published plan, limits and link">Reset</button>
       <button type="button" class="btn sm" data-limits-cancel>Cancel</button></div>
@@ -36276,6 +36326,9 @@ function managedComputeMarkup(view, extra = '') {
 // tavya's included model (wiki features/included-model): one OpenRouter
 // account, a key per organization, charged to the compute credit.
 function includedModelRow(settings) {
+  if (settings?.loadError) return `<div class="computer-providers included-model"><div class="computer-provider"><b>Included model</b>
+    <span class="setting-muted" title="${esc(settings.loadError.message || '')}">Couldn’t load</span><span class="label-row-fill"></span>
+    <button class="btn sm included-model-retry" type="button">Retry</button></div></div>`;
   const money = (micros) => `$${(Number(micros || 0) / 1e6).toFixed(2)}`;
   const state = !settings ? null : settings.enabled && settings.keyConfigured ? ['On', 'done'] : ['Off', ''];
   return `<div class="computer-providers included-model"><div class="computer-provider"><b>Included model</b>
@@ -36557,7 +36610,8 @@ async function wireManagedComputeCard() {
   catch (error) { if (card.isConnected) paneError(card, error, () => wireManagedComputeCard()); return; }
   // The included model shares the compute credit: its row sits beside the computers.
   const [included, gateways, generationProviders] = await Promise.all([
-    api('/api/settings/included-model').then((value) => value.settings, () => undefined),
+    // Not loaded is not "not connected": its dialog would save defaults over it.
+    api('/api/settings/included-model').then((value) => value.settings, (error) => ({ loadError: error })),
     api('/api/settings/model-gateways').then((value) => value.gateways || [], () => undefined),
     api('/api/settings/generation-providers').then((value) => value.providers || [], () => undefined)]);
   if (!card.isConnected) return;
@@ -36574,6 +36628,7 @@ async function wireManagedComputeCard() {
     });
   });
   card.querySelector('.included-model-edit')?.addEventListener('click', () => openIncludedModelDialog(included, wireManagedComputeCard));
+  card.querySelector('.included-model-retry')?.addEventListener('click', () => wireManagedComputeCard());
   card.querySelector('.model-gateway-add')?.addEventListener('click', () => openModelGatewayDialog(null, wireManagedComputeCard));
   card.querySelectorAll('.model-gateway[data-gateway]').forEach((row) => {
     const gateway = gateways.find((candidate) => candidate.id === row.dataset.gateway);
@@ -37345,7 +37400,7 @@ function wireInstallationSettings() {
   $('#timing-enabled')?.addEventListener('change', async event => {
     const control = event.currentTarget; control.disabled = true;
     try {
-      await api('/api/settings/global/timing', { method: 'PUT', body: JSON.stringify({ values: { enabled: control.checked } }) });
+      await patchSettings('/api/settings/global/timing', { enabled: control.checked });
       applyTimingSetting(control.checked);
     } catch (error) { control.checked = S.meta?.timingEnabled === true; toast(error.message, true); }
     finally { control.disabled = false; }
@@ -37892,7 +37947,8 @@ async function hydrateOrganizationView(panes = ORGANIZATION_PANES) {
       const [gitConnections, githubApp, githubIdentity, cliGit] = await Promise.all([
         read('git-connections').catch(error => { githubLoadError = error; return []; }),
         read('github/app').catch(error => { githubLoadError = error; return { configured: false }; }),
-        read('github/identity').catch(() => ({ profile: null })),
+        // Not loaded is not "no custom identity": its dialog would save blanks over it.
+        read('github/identity').catch((error) => ({ loadError: error })),
         read('cli-git-credentials').catch(() => null),
       ]);
       if (!live('github')) return;
@@ -37935,7 +37991,8 @@ async function hydrateOrganizationView(panes = ORGANIZATION_PANES) {
         history.replaceState(history.state, '', returned);
         connectOrganizationGithub(organizationId, () => refresh('github')).catch(error => toast(error.message, true));
       }
-      setEventHandler($('#org-github-custom'), 'click', () => openGitIdentityDialog({
+      setEventHandler($('#org-github-custom'), 'click', () => githubIdentity.loadError
+        ? (toast('Couldn’t load the automation identity. Try again.', true), refresh('github')) : openGitIdentityDialog({
         title: 'Custom automation identity', profile: githubIdentity.profile,
         endpoint: `/api/organizations/${S.organizationId}/github/identity`, onSaved: () => refresh('github'),
       }));
@@ -38337,7 +38394,7 @@ function newProject(options) {
     const saves = [
       secrets && ['secrets', api(`${base}/secrets`, { method: 'POST', body: JSON.stringify({ env: secrets }) })],
       (environment.setup.length || environment.boot.length || Object.keys(install).length)
-        && ['environment', api(`${base}/environment`, { method: 'PUT', body: JSON.stringify(environment) })],
+        && ['environment', api(`${base}/environment`, { method: 'PATCH', body: JSON.stringify(environment) })],
     ].filter(Boolean);
     const failed = (await Promise.allSettled(saves.map(([, save]) => save)))
       .map((result, index) => result.status === 'rejected' ? `${saves[index][0]}: ${result.reason?.message}` : null).filter(Boolean);

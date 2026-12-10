@@ -5032,7 +5032,8 @@ export class Gateway {
           try {
             return this.json(res, 200, (await this.deps.providerConnections.save({ organizationId, provider,
               apiKey: b.apiKey ? String(b.apiKey) : undefined, name: b.name ? String(b.name) : undefined,
-              config: b.config && typeof b.config === 'object' ? b.config as any : {}, enabled: b.enabled !== false })));
+              // Left out, a field keeps its stored value (a new account starts on).
+              config: b.config && typeof b.config === 'object' ? b.config as any : {}, enabled: b.enabled === undefined ? undefined : b.enabled !== false })));
           } catch (error) { return this.json(res, 400, { error: error instanceof Error ? error.message : String(error) }); }
         }
         if (method === 'DELETE') {
@@ -5201,7 +5202,11 @@ export class Gateway {
           return this.json(res, 200, (await store.setDeliveryPreferences({ userId: subject.userId, organizationId: requestedScope.organizationId,
             emailUrgencies: b.emailUrgencies ?? previous.emailUrgencies,
             pushUrgencies: { ...previous.pushUrgencies, ...b.pushUrgencies },
-            browser: b.browser !== false, email: Boolean(b.email), slack: Boolean(b.slack), routine: b.routine !== false })));
+            // A field the body leaves out keeps its value: a save changes what it names.
+            browser: b.browser === undefined ? previous.browser : b.browser !== false,
+            email: b.email === undefined ? previous.email : Boolean(b.email),
+            slack: b.slack === undefined ? previous.slack : Boolean(b.slack),
+            routine: b.routine === undefined ? previous.routine : b.routine !== false })));
         }
       }
 
@@ -5891,7 +5896,7 @@ export class Gateway {
         }
       }
       const projectEnvironment = p.match(/^\/api\/projects\/([^/]+)\/environment(?:\/(proposal|build(?:\/recover)?))?$/);
-      if (projectEnvironment && ['GET', 'PUT', 'POST'].includes(method)) {
+      if (projectEnvironment && ['GET', 'PUT', 'PATCH', 'POST'].includes(method)) {
         const project = (await store.getProject(projectEnvironment[1]!));
         if (!project?.organizationId) return this.json(res, 404, { error: 'project not found' });
         const buildScope = { organizationId: project.organizationId,
@@ -5915,17 +5920,33 @@ export class Gateway {
               builds.push({ ...build, recoveryRevision: environmentBuildRevision(build),
                 ...(base !== undefined && build.base !== base ? { stale: true } : {}) });
             }
+            res.setHeader('etag', recordEtag(spec ?? {}));
             return this.json(res, 200, { spec: spec ?? null, repositories,
               digest: spec ? environments.digest(spec) : null, builds });
           }
-          if (method === 'PUT' && !sub) {
+          // PATCH changes only the fields it names (`install` per repository;
+          // null or empty clears one). PUT replaces the recipe (wholeRecordRefusal).
+          if ((method === 'PUT' || method === 'PATCH') && !sub) {
             const body = await this.body(req);
             const list = (value: unknown) => Array.isArray(value) ? value.map(String)
               : typeof value === 'string' ? value.split('\n') : [];
-            const spec = (await environments.setSpec(project.id, { image: body.image ? String(body.image) : undefined,
-              setup: list(body.setup), install: body.install && typeof body.install === 'object' && !Array.isArray(body.install)
-                ? Object.fromEntries(Object.entries(body.install).map(([name, commands]) => [name, list(commands)])) : undefined,
-              boot: list(body.boot), includeDocker: Boolean(body.includeDocker) }));
+            const installs = (value: unknown) => value && typeof value === 'object' && !Array.isArray(value)
+              ? Object.fromEntries(Object.entries(value).map(([name, commands]) => [name, list(commands)])) : undefined;
+            let spec;
+            if (method === 'PATCH') {
+              const has = (key: string) => Object.prototype.hasOwnProperty.call(body, key);
+              spec = (await environments.patchSpec(project.id, {
+                ...(has('image') ? { image: body.image ? String(body.image) : undefined } : {}),
+                ...(has('setup') ? { setup: list(body.setup) } : {}),
+                ...(has('install') ? { install: installs(body.install) ?? {} } : {}),
+                ...(has('boot') ? { boot: list(body.boot) } : {}),
+                ...(has('includeDocker') ? { includeDocker: Boolean(body.includeDocker) } : {}) }));
+            } else {
+              const refused = wholeRecordRefusal(req, (await environments.spec(project.id)) as Record<string, unknown> | undefined, body);
+              if (refused) return this.json(res, refused.status, refused.body);
+              spec = (await environments.setSpec(project.id, { image: body.image ? String(body.image) : undefined,
+                setup: list(body.setup), install: installs(body.install), boot: list(body.boot), includeDocker: Boolean(body.includeDocker) }));
+            }
             return this.json(res, 200, { spec, digest: environments.digest(spec) });
           }
           if (method === 'GET' && sub === 'proposal') {
@@ -9050,7 +9071,10 @@ export class Gateway {
           capabilities: _legacyCapabilities,
           ...rest
         } = b;
-        (await store.upsertProfile({ provider: 'claude', ...rest, name: definition.label, id }));
+        // No console form shows the prompt template: left out, it keeps its value (null clears it).
+        const { promptTemplate, ...knobs } = rest;
+        const template = promptTemplate === undefined ? (await store.getProfile(id))?.promptTemplate : promptTemplate ?? undefined;
+        (await store.upsertProfile({ provider: 'claude', ...knobs, ...(template ? { promptTemplate: template } : {}), name: definition.label, id }));
         return this.json(res, 200, (await store.getProfile(id)) ?? null);
       }
       // Reset one scoped override back to the next inherited layer.
@@ -11418,26 +11442,55 @@ export class Gateway {
       const organizationSettings = p.match(/^\/api\/organizations\/([^/]+)\/settings\/([^/]+)$/);
       if (organizationSettings) {
         const [_, organizationId, wf] = organizationSettings;
-        if (method === 'GET') return this.json(res, 200, (await globalSettingsFor(async (s, w) => (await store.getSettings(s, w)), wf!, organizationId)));
-        if (method === 'PUT') {
+        const scopeKey = `organization:${organizationId}`;
+        if (method === 'GET') {
+          res.setHeader('etag', recordEtag(await store.getSettings(scopeKey, wf!)));
+          return this.json(res, 200, (await globalSettingsFor(async (s, w) => (await store.getSettings(s, w)), wf!, organizationId)));
+        }
+        // PATCH changes only the fields it names (null: inherit again) and keeps
+        // the rest — what the console sends. PUT replaces the row (wholeRecordRefusal).
+        if (method === 'PUT' || method === 'PATCH') {
           const b = await this.body(req);
           const { rest: values, computer } = splitComputerValues(hostedSettingsValues(b.values ?? {}, this.deps.hosted === true));
+          const refused = method === 'PUT' ? wholeRecordRefusal(req, (await store.getSettings(scopeKey, wf!)), values) : undefined;
+          if (refused) return this.json(res, refused.status, refused.body);
           // The Computer is the organization's execution policy (§11). Save it
           // first: a refused provider must not leave half the form saved.
           const options = { hosted: this.deps.hosted === true, providerConnections: this.deps.providerConnections };
           try {
             if (computer) (await saveOrganizationComputer(store, organizationId!, computer.value, options));
-          } catch (error) { return this.json(res, 400, { error: error instanceof Error ? error.message : String(error) }); }
-          (await store.setSettings(`organization:${organizationId}`, wf!, values));
+            if (method === 'PUT') (await store.setSettings(scopeKey, wf!, values));
+            else (await store.patchSettings(scopeKey, wf!, values));
+          } catch (error) { return this.badRequest(res, error); }
           return this.json(res, 200, { ok: true });
         }
       }
       const gset = p.match(/^\/api\/settings\/global\/([^/]+)$/);
       if (gset) {
         const wf = gset[1]!;
-        if (method === 'GET') return this.json(res, 200, wf === 'timing' ? { enabled: (await this.cachedTimingEnabled()) } : (await globalSettingsFor(async (s, w) => (await store.getSettings(s, w)), wf)));
-        if (method === 'PUT') {
+        if (method === 'GET') {
+          res.setHeader('etag', recordEtag(await store.getSettings('global', wf)));
+          return this.json(res, 200, wf === 'timing' ? { enabled: (await this.cachedTimingEnabled()) } : (await globalSettingsFor(async (s, w) => (await store.getSettings(s, w)), wf)));
+        }
+        // These rows are each one card's own, saved whole and checked below:
+        // PATCH lays its fields over the stored row first.
+        const ownCard = ['timing', 'agent-queue', 'appearance'].includes(wf);
+        // PATCH changes only the fields it names (null: back to the default).
+        if (method === 'PATCH' && !ownCard) {
           const b = await this.body(req);
+          try {
+            (await store.patchSettings('global', wf, hostedSettingsValues(b.values ?? {}, this.deps.hosted === true)));
+          } catch (error) { return this.badRequest(res, error); }
+          return this.json(res, 200, { ok: true });
+        }
+        if (method === 'PUT' || method === 'PATCH') {
+          const b = await this.body(req);
+          if (method === 'PATCH') b.values = Object.fromEntries(Object.entries({ ...(await store.getSettings('global', wf)), ...b.values })
+            .filter(([key, value]) => value !== null && key !== 'revision'));
+          // Appearance always merges; timing's revision is the server's own.
+          const refused = method === 'PUT' && !['appearance', 'timing'].includes(wf)
+            ? wholeRecordRefusal(req, (await store.getSettings('global', wf)), b.values ?? {}) : undefined;
+          if (refused) return this.json(res, refused.status, refused.body);
           if (wf === 'timing' && typeof b.values?.enabled !== 'boolean') return this.json(res, 400, { error: 'enabled must be a boolean' });
           if (wf === 'agent-queue' && (!Number.isFinite(Number(b.values?.capacity)) || Number(b.values.capacity) < 1)) {
             return this.json(res, 400, { error: 'Concurrent agent turns must be at least 1' });
@@ -11468,22 +11521,30 @@ export class Gateway {
         if (method === 'GET') {
           const project = (await store.getProject(projectId));
           if (!project) return this.json(res, 404, { error: 'no project' });
+          res.setHeader('etag', recordEtag(await store.getSettings(projectId, wf)));
           return this.json(res, 200, (await projectSettingsFor(async (s, w) => (await store.getSettings(s, w)), project, wf)));
         }
-        if (method === 'PUT') {
+        // PATCH changes only the fields it names (null: inherit again) and keeps
+        // the rest — what the console sends. PUT replaces the row (wholeRecordRefusal).
+        if (method === 'PUT' || method === 'PATCH') {
           const b = await this.body(req);
           const { rest: values, computer } = splitComputerValues(hostedSettingsValues(b.values ?? {}, this.deps.hosted === true));
           const project = (await store.getProject(projectId));
           if (!project) return this.json(res, 404, { error: 'no project' });
+          const refused = method === 'PUT' ? wholeRecordRefusal(req, (await store.getSettings(projectId, wf)), values) : undefined;
+          if (refused) return this.json(res, refused.status, refused.body);
           // The Computer is the project's execution-policy override (§11); empty inherits the organization's.
           const options = { hosted: this.deps.hosted === true, providerConnections: this.deps.providerConnections };
           try {
             if (computer) (await saveProjectComputer(store, project, computer.value, options));
-          } catch (error) { return this.json(res, 400, { error: error instanceof Error ? error.message : String(error) }); }
-          (await store.setSettings(projectId, wf, values));
+            if (method === 'PUT') (await store.setSettings(projectId, wf, values));
+            else (await store.patchSettings(projectId, wf, values));
+          } catch (error) { return this.badRequest(res, error); }
           // Mirror bound-project fields into ProjectConfig for back-compat.
           const m = manifest(wf);
-          if (m) (await store.updateProjectConfig(projectId, settingsToProjectConfig(m, values)));
+          const saved = method === 'PUT' ? values
+            : { ...(await store.getSettings(projectId, '__common__')), ...(await store.getSettings(projectId, wf)) };
+          if (m) (await store.updateProjectConfig(projectId, settingsToProjectConfig(m, saved)));
           return this.json(res, 200, { ok: true });
         }
       }
@@ -14793,6 +14854,29 @@ function normalizeConfig(
     return { ...config, repos: config.repos.filter(Boolean).map(expandPath) };
   }
   return config;
+}
+
+/** A stored record's version, as its GET reports it (ETag). A whole-record PUT
+ * that carries it as If-Match replaces the record only if nobody changed it since. */
+function recordEtag(record: unknown): string {
+  return `"${crypto.createHash('sha256').update(JSON.stringify(record ?? {})).digest('base64url').slice(0, 22)}"`;
+}
+
+/** Why a whole-record PUT may not replace `stored` with `values`, or undefined
+ * to let it. With If-Match it must name the version it read (412 otherwise).
+ * Without one it may not leave out a key the record holds: a client that never
+ * loaded a field (an old console, a form saved before it loaded) would remove it
+ * (2026-12-07: an organization's base and target branch). PATCH changes only
+ * the fields it names; null clears one. */
+function wholeRecordRefusal(req: http.IncomingMessage, stored: Record<string, unknown> | undefined,
+  values: Record<string, unknown>): { status: number; body: Record<string, unknown> } | undefined {
+  const ifMatch = req.headers['if-match'];
+  if (ifMatch) return ifMatch === '*' || ifMatch === recordEtag(stored) ? undefined
+    : { status: 412, body: { error: 'These settings changed since you loaded them. Reload and try again.' } };
+  const left = Object.keys(stored ?? {}).filter((key) => !Object.prototype.hasOwnProperty.call(values, key));
+  return left.length ? { status: 409, body: {
+    error: `This save would remove ${left.join(', ')}, which it did not include. Reload the page and try again. To clear a setting, send PATCH with it set to null; to replace every field, send PUT with If-Match set to the ETag from GET.`,
+    left } } : undefined;
 }
 
 function hostedSettingsValues(values: Record<string, unknown>, hosted: boolean): Record<string, unknown> {

@@ -71,7 +71,7 @@ describe('platform MCP server (capability-checked tool calls)', () => {
     expect(catalog.sourceControl).toContain('GET|POST /api/projects/:projectId/repositories');
     expect(catalog.projects.some((route: string) => route.startsWith('GET|POST /api/projects/:projectId/secrets ('))).toBe(true);
     expect(catalog.projects).toContain('GET|POST|DELETE /api/projects/:projectId/services');
-    expect(catalog.projects).toContain('GET|PUT /api/projects/:projectId/environment');
+    expect(catalog.projects.some((route: string) => route.startsWith('GET|PUT|PATCH /api/projects/:projectId/environment ('))).toBe(true);
     const fork = tools.find((tool) => tool.name === 'fork_agent') as any;
     expect(fork.inputSchema.properties).toMatchObject({
       provider: { enum: expect.arrayContaining(['claude', 'codex', 'opencode']) },

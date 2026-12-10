@@ -823,6 +823,7 @@
   "tests/session-holds.browser.test.ts": 2.1,
   "tests/session-vault-ui.browser.test.ts": 2.7,
   "tests/settings-design-ui.test.ts": 2.9,
+  "tests/settings-patch.test.ts": 0.4,
   "tests/settings-persistence.browser.test.ts": 13.1,
   "tests/settled-requests.test.ts": 0.7,
   "tests/setup-fix-ui.test.ts": 4,
