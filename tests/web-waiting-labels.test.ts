@@ -506,3 +506,16 @@ describe('waiting labels in task summaries', () => {
     expect(stageLabel(context.S.tasks[0].lastView)).toBe(`Needs input until ${waitDeadline(until.getTime())}`);
   });
 });
+
+describe('settings places a message names', () => {
+  const namedPlaces = context.namedPlaces as (text: string) => Array<{ label: string; href: string }>;
+  it('links Early access in Advanced, also where a message still says People', () => {
+    const early = [{ label: 'Early access', href: '/org/settings#settings-early-access' }];
+    expect(namedPlaces('Turn it on in Settings → Advanced → Early access.')).toEqual(early);
+    expect(namedPlaces('Turn it on in Settings → People → Early access.')).toEqual(early);
+    expect(namedPlaces('Turn it on in Organization settings → Early access.')).toEqual(early);
+    // The operator's Installation → Early access is not the organization's switch.
+    expect(namedPlaces('Moved in Installation → Early access.')).toEqual([]);
+    expect(namedPlaces('Invite them in Settings → People.')).toEqual([{ label: 'Members', href: '/org/settings#settings-people' }]);
+  });
+});
