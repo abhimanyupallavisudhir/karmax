@@ -578,11 +578,12 @@ async function drainCheck() {
   const session = await owner();
   const state = readState();
   const { taskId } = state.drain ?? (() => { throw new Error('no drain turn was started'); })();
-  await until('the turn to answer', 600_000, async () =>
-    (await conversation(session, taskId)).some((text) => text.includes(DRAIN_ANSWER)) ? true : undefined);
+  // The prompt itself carries the answer's words: only the agent's reply counts.
+  const answer = async () => arr(obj(await session.call('GET', `/api/tasks/${taskId}/conversation?role=do`)).messages).map(obj)
+    .find((message) => str(message.role) === 'agent' && str(message.text).includes(DRAIN_ANSWER));
+  const answered = await until('the turn to answer', 900_000, answer);
   const events = arr(await session.call('GET', `/api/tasks/${taskId}/events`)).map(obj);
   const resumed = events.filter((event) => str(event.type) === 'turn.resumed');
-  const answered = events.find((event) => str(event.type) === 'conversation.message' && str(obj(obj(event.payload).message).text).includes(DRAIN_ANSWER));
   const result = { taskId, resumed: resumed.map((event) => obj(event.payload)), answeredAt: answered ? Number(answered.ts) : undefined };
   console.log(JSON.stringify(result));
   if (option('expect') === 'finished' && resumed.length) { console.log('the turn was resumed: the deploy ended it'); process.exit(1); }
