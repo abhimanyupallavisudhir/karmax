@@ -397,7 +397,7 @@ scene(...next(6.6), (L, dur) => {
     k(lt); h(lt); s(lt); enter(w, lt, dur);
     showAt(w, lt, [[0, 'people'], [2.7, 'computers']], 0.2);
     w.url(host('/personal/settings'));
-    const [z, fx, fy] = kf(lt, [[0.3, [1, 720, 450]], [1.4, [1.4, 900, 300]], [2.6, [1.42, 900, 320]], [2.7, [1.3, menu.x + 260, menu.y + 140]], [dur, [1.45, menu.x + 240, menu.y + 150]]]);
+    const [z, fx, fy] = kf(lt, [[0.3, [1, 720, 450]], [1.4, PORTRAIT ? [1.4, 860, 376] : [1.4, 900, 300]], [2.6, PORTRAIT ? [1.42, 860, 386] : [1.42, 900, 320]], [2.7, [1.3, menu.x + 260, menu.y + 140]], [dur, [1.45, menu.x + 240, menu.y + 150]]]);
     w.camera(z, fx, fy); w.pointer(0, 0, 0);
     const q = ramp(lt, 4.7, 5.2, ease.outQuint);
     stamp.style.opacity = q; stamp.style.transform = `translate(-50%, ${(1 - q) * 30}px) scale(${0.92 + 0.08 * q})`;

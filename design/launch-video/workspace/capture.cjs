@@ -139,6 +139,8 @@ const task = (project, prompt, params = {}) => api('POST', `/api/projects/${proj
         const shows = (text, id) => text.includes(id) && (id.includes('/') || !text.includes(`/${id}`));
         for (const row of rows) if (!picked.some((id) => shows(row.dataset.value || row.textContent || '', id))) row.style.display = 'none';
       }, PICKED);
+      // The search box opens holding the current model's name; shown empty, as a person opening it to choose sees it.
+      await page.locator('#tf-page .model-field input[aria-label="Model"]').first().evaluate((i) => { i.value = ''; });
       await sleep(500);
       await shot('models', { field: page.locator('#tf-page .model-field').first(), list: page.locator('#tf-page .model-field [role="listbox"], #tf-page .model-field ul').first() });
       await page.keyboard.press('Escape'); await page.keyboard.press('Escape'); await sleep(500);
@@ -247,7 +249,14 @@ const task = (project, prompt, params = {}) => api('POST', `/api/projects/${proj
 
     // Built with tavya: tavya itself (its real task list), the Drive.
     await go(`/personal/tavya?q=${encodeURIComponent('is:done sort:created-desc')}`, 2500);
-    await shot('tavya-list', { first: page.locator('.task-title').first() });
+    // What tavya shipped: bug hunts, fixes and stalls are real work, but a poor first frame for "Built with tavya".
+    // (A title in lower case is a note, not a feature.)
+    await page.evaluate((re) => {
+      const hide = (text) => /^#\d+\s+[a-z]/.test(text) || new RegExp(re, 'i').test(text);
+      for (const t of document.querySelectorAll('.task-row .task-title')) if (hide(t.textContent)) t.closest('.task-row').style.display = 'none';
+    }, String.raw`^#\d+\s+(Check:|Fix:)|\b(stuck|again|cancelled|wipes?|broken|bugs?|fails?|read-only)\b|"Needs an account"`);
+    await sleep(300);
+    await shot('tavya-list', { first: page.locator('.task-row:visible .task-title').first() });
     await go('/personal/Drive/files/Photos', 2000);
     await shot('drive', { list: page.locator('#main').first() });
     await go('/personal/Drive/files/Photos/2026-02%20New%20York', 2500);
