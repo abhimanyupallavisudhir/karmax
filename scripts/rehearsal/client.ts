@@ -581,10 +581,17 @@ async function drainCheck() {
   // The prompt itself carries the answer's words: only the agent's reply counts.
   const answer = async () => arr(obj(await session.call('GET', `/api/tasks/${taskId}/conversation?role=do`)).messages).map(obj)
     .find((message) => str(message.role) === 'agent' && str(message.text).includes(DRAIN_ANSWER));
-  const answered = await until('the turn to answer', 900_000, answer);
-  const events = arr(await session.call('GET', `/api/tasks/${taskId}/events`)).map(obj);
-  const resumed = events.filter((event) => str(event.type) === 'turn.resumed');
-  const result = { taskId, resumed: resumed.map((event) => obj(event.payload)), answeredAt: answered ? Number(answered.ts) : undefined };
+  const resumes = async () => arr(await session.call('GET', `/api/tasks/${taskId}/events`)).map(obj)
+    .filter((event) => str(event.type) === 'turn.resumed');
+  // A resumed retry hands the mock agent only the continuation nudge, so it
+  // never says the answer: the turn is over once it resumed and stopped running.
+  const ended = async () => (await resumes()).length > 0
+    && str(obj(obj(await session.call('GET', `/api/tasks/${taskId}`)).agentTurn).state) !== 'running';
+  await until('the turn to answer or to be resumed and end', 900_000, async () => (await answer()) ?? ((await ended()) || undefined));
+  const answered = await answer();
+  const resumed = await resumes();
+  const result = { taskId, resumed: resumed.map((event) => ({ ...obj(event.payload), at: Number(event.ts) })),
+    answeredAt: answered ? Number(answered.ts) : undefined };
   console.log(JSON.stringify(result));
   if (option('expect') === 'finished' && resumed.length) { console.log('the turn was resumed: the deploy ended it'); process.exit(1); }
   if (option('expect') === 'resumed' && !resumed.length) { console.log('the turn was never resumed'); process.exit(1); }

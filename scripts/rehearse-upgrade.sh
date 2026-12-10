@@ -468,6 +468,9 @@ drain_report() {
   client drain-check --expect "$expect" | tee "$LOGS/drain-check.json" || return 1
   answered=$(sed -n 's/.*"answeredAt":\([0-9]*\).*/\1/p' "$LOGS/drain-check.json" | tail -n 1)
   [ -z "$answered" ] || echo "The turn answered $(( answered / 1000 - update_ended ))s after the update returned."
+  node -e 'const r = JSON.parse(process.argv[1]); for (const x of r.resumed)
+    console.log(`Resumed as attempt ${x.attempt} (cause ${x.cause ?? "unrecorded"}) ${Math.round(x.at / 1000) - Number(process.argv[2])}s after the update returned.`)' \
+    "$(grep "^{" "$LOGS/drain-check.json" | tail -n 1)" "$update_ended" 2>/dev/null || true
   kill $MONITORS 2>/dev/null || true
   awk -v from="$update_started" '$1 >= from { total++; if ($2 !~ /^2/) { bad++; codes[$2]++ } } END {
     printf "Edge during the update and drain: %d requests, %d not 2xx", total, bad
