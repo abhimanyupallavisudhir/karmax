@@ -87,7 +87,7 @@
   "tests/authorization-summon-ui.test.ts": 14.5,
   "tests/authorization-summon.test.ts": 3.8,
   "tests/authorization.test.ts": 1.4,
-  "tests/authorized-agent-words.test.ts": 6.4,
+  "tests/authorizer-words.test.ts": 6.4,
   "tests/authz-engine.test.ts": 18,
   "tests/authz-properties.test.ts": 57.5,
   "tests/auto-size.test.ts": 3,

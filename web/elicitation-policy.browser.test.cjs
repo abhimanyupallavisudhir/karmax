@@ -37,7 +37,7 @@ const styles = fs.readFileSync(`${__dirname}/styles.css`, 'utf8');
     ` });
     const mine = page.locator('[data-connection="conn_mine"]');
     const select = mine.getByRole('combobox', { name: "Who answers Gmail's confirmations" });
-    assert.deepEqual(await select.locator('option').allInnerTexts(), ['Ask me', 'Authorized agent decides', 'Approve automatically']);
+    assert.deepEqual(await select.locator('option').allInnerTexts(), ['Ask me', 'Authorizer decides', 'Approve automatically']);
     assert.equal(await select.inputValue(), 'ask');
     assert.match(await mine.locator('.info-dot').getAttribute('title'), /Sign-ins, passwords, card numbers and personal details always come to you/);
     // Someone else's account: shown, not chosen. A project's: its maintainers choose. No confirmations from a Composio app: nothing shown.

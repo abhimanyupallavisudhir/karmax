@@ -33,9 +33,9 @@ function section(value) {
 
 test('the form’s Avatar row: the setting, its red risk label and full disclaimer, then its options', () => {
   const off = section(undefined);
-  assert.match(off, /<input type="checkbox" class="toggle" id="tf-avatar" > Authorized agent/);
+  assert.match(off, /<input type="checkbox" class="toggle" id="tf-avatar" > Authorizer/);
   assert.doesNotMatch(off, /automatically grants/, 'what it grants is in the disclaimer tip, not a line beside it');
-  assert.match(off, /<span class="risk-chip">! At your own risk<\/span><button class="info-dot" title="Forks of an authorized agent act with its authorization/);
+  assert.match(off, /<span class="risk-chip">! At your own risk<\/span><button class="info-dot" title="Forks of an Authorizer act with its authorization/);
   assert.match(off, /class="tf-avatar-options" hidden/);
   assert.match(off, /class="tf-avatar-callers" value="@project"/, 'callable by the project by default');
   // Callable by lists people, and says so in one line: an agent's task is its person's.
@@ -72,26 +72,26 @@ test('reading the row: nothing unticked, the callers and the forks option ticked
   assert.deepEqual(read(true, ' @team:ops, user:dev ', false), { callableBy: ['@team:ops', 'user:dev'] });
   assert.deepEqual(read(true, '', true), { callableBy: ['@project'], forksMayBeAvatars: true });
   assert.deepEqual(read(true, '@project', false, ['responder', 'confirm']), { callableBy: ['@project'], roles: ['responder', 'confirm'] });
-  // The project's authorized agent has no "Forked as" (its duties are its roles): it sends none.
+  // The project's Authorizer has no "Forked as" (its duties are its roles): it sends none.
   assert.deepEqual(read(true, '@project', false, [], false), { callableBy: ['@project'] });
   assert.deepEqual(read(true, '@everyone', false, [], false), { callableBy: ['@everyone'] });
 });
 
-test('the project’s authorized agent shows one set of switches: what it does, not "Forked as"', () => {
+test('the project’s Authorizer shows one set of switches: what it does, not "Forked as"', () => {
   const html = fn('avatarSectionHtml');
   assert.match(html, /\$\{judge \? judgeSectionHtml\(judge\) : `<span class="tb-label">Forked as<\/span>/);
-  assert.match(html, /Forks can be authorized agents[\s\S]*`\}/);
+  assert.match(html, /Forks can be Authorizers[\s\S]*`\}/);
 });
 
 test('the form saves an Avatar only once its risk is acknowledged, and offers saving one without running', () => {
   assert.match(app, /const avatar = avatarCommitted \? readAvatarSection\(\$\('#tf-body'\)\) : undefined;/);
-  assert.match(app, /<button class="btn" id="tf-save-avatar" hidden title="[^"]+">Save as authorized agent<span class="kbd">/);
+  assert.match(app, /<button class="btn" id="tf-save-avatar" hidden title="[^"]+">Save as Authorizer<span class="kbd">/);
   assert.match(app, /\$\('#tf-save-avatar'\)\?\.addEventListener\('click', \(\) => submitCommitted\(true\)\);/);
-  // The primary button runs the task — except on the store authorized agent's form, which only ever saves it.
+  // The primary button runs the task — except on the store Authorizer's form, which only ever saves it.
   assert.match(app, /\$\('#tf-queue'\)\.addEventListener\('click', \(\) => submitCommitted\(judgeForm\)\);/);
-  // Ticked, Save as authorized agent is the primary button and ⌘/Ctrl+Enter.
+  // Ticked, Save as Authorizer is the primary button and ⌘/Ctrl+Enter.
   assert.match(app, /if \(action === 'submit'\) submitCommitted\(judgeForm \|\| avatarSaves\(\)\);/);
-  assert.match(fn('confirmAvatar'), /Authorized agents automatically grant their authorizations to their future forks\./);
+  assert.match(fn('confirmAvatar'), /Authorizers automatically grant their authorizations to their future forks\./);
   assert.match(fn('confirmAvatar'), /Don’t show this again/);
 });
 
@@ -153,7 +153,7 @@ for (const scope of ['organization', 'project']) {
         if (options) { writes.push({ url, body: JSON.parse(options.body) }); return {}; }
         return scope === 'organization' ? { enabled: true } : { organization: true, project: 'inherit', effective: true };
       },
-      AVATAR_DISCLAIMER: 'Forks of an authorized agent act with its authorization.',
+      AVATAR_DISCLAIMER: 'Forks of an Authorizer act with its authorization.',
       loadAvatars: async () => {}, renderMain: () => { renders++; }, toast: () => {},
       policyTip: (text) => `<button class="info-dot" title="${text}">ⓘ</button>`,
       ...require('../tests/helpers/console-glossary.cjs')((text) => `<button class="info-dot" title="${text}">ⓘ</button>`),
@@ -161,8 +161,8 @@ for (const scope of ['organization', 'project']) {
     });
     vm.runInContext(hydrateSource, context);
     await context.hydrateAvatarAvailability(scope, 'example');
-    assert.match(box.innerHTML, /class="toggle avatar-availability-toggle" aria-label="Authorized agents" checked>/, 'a switch, on by default');
-    assert.match(box.innerHTML, /Forks of an authorized agent act with its authorization/);
+    assert.match(box.innerHTML, /class="toggle avatar-availability-toggle" aria-label="Authorizers" checked>/, 'a switch, on by default');
+    assert.match(box.innerHTML, /Forks of an Authorizer act with its authorization/);
     await listeners['.avatar-availability-toggle']({ currentTarget: {} });
     assert.deepEqual(writes[0], { url: `/api/${scope === 'project' ? 'projects' : 'organizations'}/example/avatar-settings`, body: scope === 'project' ? { value: 'disabled' } : { enabled: false } });
     assert.equal(renders, 1);

@@ -3056,12 +3056,12 @@ function resumeChosenInner(rf, task) {
   const link = t && projectById(t.projectId)
     ? `<a class="af-resume-source" data-spa href="${esc(taskUrl(t.id, t))}" title="Open the source task">${esc(ref)}</a>`
     : esc(ref);
-  // A fork of an authorized agent starts from its authorization, granted without
+  // A fork of an Authorizer starts from its authorization, granted without
   // approval; the form's controls can only lower it.
   const grants = t ? previousGrantsSummary(t) : '';
-  return `<span class="af-resume-label">⑂ forking ${esc(source)} of ${link}${avatar ? ` <span class="chip avatar-chip" title="${esc(conceptText('avatar'))}">✦ Authorized agent</span>` : ''}</span><button type="button" class="af-resume-clear" title="Clear">✕</button>${grants
+  return `<span class="af-resume-label">⑂ forking ${esc(source)} of ${link}${avatar ? ` <span class="chip avatar-chip" title="${esc(conceptText('avatar'))}">✦ Authorizer</span>` : ''}</span><button type="button" class="af-resume-clear" title="Clear">✕</button>${grants
     ? avatar
-      ? `<label class="af-resume-reauth" hidden title="Granted from this authorized agent without approval. Lower it in Authorization and Vault credentials to give the fork less."><input type="checkbox" class="af-resume-reauthorize"> Its authorization <span class="af-resume-reauth-summary">${esc(grants)}</span></label>`
+      ? `<label class="af-resume-reauth" hidden title="Granted from this Authorizer without approval. Lower it in Authorization and Vault credentials to give the fork less."><input type="checkbox" class="af-resume-reauthorize"> Its authorization <span class="af-resume-reauth-summary">${esc(grants)}</span></label>`
       : `<label class="af-resume-reauth" hidden title="Start this fork with the grants the source task ended with — its authorization and the vault credentials it held, including those approved while it ran — instead of the defaults. You can still adjust them in Authorization and Vault credentials."><input type="checkbox" class="af-resume-reauthorize"> Re-authorize previous grants? <span class="af-resume-reauth-summary">${esc(grants)}</span></label>`
     : ''}${t && (t.lastView?.status || t.status) !== 'done'
     ? `<label class="af-resume-dependency" hidden title="Wait for this source task to complete successfully before starting."><input type="checkbox" class="af-resume-add-dependency" data-task-id="${esc(rf.taskId)}"> Also add as dependency?</label>`
@@ -3084,7 +3084,7 @@ function previousTaskGrants(task) {
     credentialGrantIds: (ended?.credentialGrants ?? stored.capabilities ?? [])
       .filter((c) => c.startsWith('use-credential:item:')).map((c) => c.slice('use-credential:item:'.length)),
     credentialPolicies: JSON.parse(JSON.stringify(ended?.credentialPolicies ?? stored.credentialPolicies ?? {})),
-    // An authorized agent's forks share its cards and budget (wiki features/avatars).
+    // An Authorizer's forks share its cards and budget (wiki features/avatars).
     ...(task.params.avatar && task.params.paymentPolicy ? { paymentPolicy: JSON.parse(JSON.stringify(task.params.paymentPolicy)) } : {}),
   };
 }
@@ -3881,7 +3881,7 @@ async function chooseAuthorizationGrant(projectId, authorization, targetLabel = 
     ...targets.users.map((user) => ({ value: user.selector, label: user.name || user.email || user.id,
       detail: user.name && user.email ? user.email : '', kind: 'person' })),
     ...targets.teams.map((team) => ({ value: team.selector, label: team.name, detail: `Team · ${count(team.eligibleUserIds)}`, kind: 'team' })),
-    ...targets.avatars.map((avatar) => ({ value: avatar.selector, label: avatar.name, detail: 'Authorized agent', kind: 'avatar' })),
+    ...targets.avatars.map((avatar) => ({ value: avatar.selector, label: avatar.name, detail: 'Authorizer', kind: 'avatar' })),
     ...targets.special.filter((item) => item.selector !== targets.summon).map((item) => ({ value: item.selector,
       label: SUMMON_GROUP_LABELS[item.selector] || item.selector, detail: `${item.selector} · ${count(item.eligibleUserIds)}`, kind: 'group' })),
   ];
@@ -4180,7 +4180,7 @@ function wireAgentBox(box) {
     if (avatar) {
       if (summary.dataset.own === undefined) summary.dataset.own = summary.textContent;
       summary.textContent = `✦ ${avatar.name}’s`;
-      summary.title = `Acts with authorized agent ${avatar.name}’s authorization unless you give it less`;
+      summary.title = `Acts with Authorizer ${avatar.name}’s authorization unless you give it less`;
     } else if (summary.dataset.own !== undefined) {
       summary.textContent = summary.dataset.own;
       delete summary.dataset.own;
@@ -6772,7 +6772,7 @@ const LIST_RELOAD_EVENTS = new Set([
   'repository-access.approval-requested',
   'repository-access.approval-resolved',
   'mcp.elicitation-requested', 'mcp.elicitation-resolved', 'mcp.elicitation-dismissed',
-  // An authorized agent called in to decide a request, or its task ended (src/platform/avatar-decisions.ts).
+  // An Authorizer called in to decide a request, or its task ended (src/platform/avatar-decisions.ts).
   'avatar.decision-called', 'avatar.decision-missing',
   // A task started or stopped waiting for a machine (its runner lease): rows read it from the server.
   'world.machine-wait',
@@ -8696,14 +8696,14 @@ function storeInstalledRoute(item, projectId) {
   return item.installed.length === 1 ? taskUrl(item.installed[0], taskRecord(item.installed[0]) || { projectId })
     : listRoute(projectBase(projectId), `store:${item.id} is:series`);
 }
-// The project's authorized agent (src/domain/judge.ts): one per project, saved rather than run.
+// The project's Authorizer (src/domain/judge.ts): one per project, saved rather than run.
 function storeItemIsAvatar(item) { return !!item?.task?.params?.avatar; }
 // Kept rather than run: what it installed is there to open.
 function storeItemKept(item) { return item.repeatable || storeItemIsAvatar(item); }
 function organizationCeoProjectId(organizationId = S.organizationId) {
   return (S.projects || []).find((p) => p.organizationId === organizationId && p.coordinator)?.id || null;
 }
-// Where the authorized agent decides, as the store says it: its CEO project's is the whole organization's.
+// Where the Authorizer decides, as the store says it: its CEO project's is the whole organization's.
 function judgeWhereLabel(project) { return project?.coordinator ? 'Whole organization' : project?.name || ''; }
 // "A specific project": the one new tasks go to, unless that is the CEO project.
 function judgeProjectChoice(organizationId = S.organizationId) {
@@ -8711,7 +8711,7 @@ function judgeProjectChoice(organizationId = S.organizationId) {
   return preferred && !preferred.coordinator && preferred.organizationId === organizationId ? preferred.id
     : ordinaryProjectForOrganization(organizationId)?.id || null;
 }
-// The store authorized agent form's first question, in its head: the whole organization
+// The store Authorizer form's first question, in its head: the whole organization
 // (its CEO project) or a specific project (then, and only then, which one).
 // The route's project answers it; an answer there is no project for is off.
 function judgeWhereHtml(project) {
@@ -8725,7 +8725,7 @@ function judgeWhereHtml(project) {
     </span>${organization ? '' : projectPickerHtml('tf-project', project.id, true, (p) => !p.coordinator)}`;
 }
 // The project a store row is about: on the organization home, the
-// organization's authorized agent is its CEO project's, and every other row's project is chosen.
+// organization's Authorizer is its CEO project's, and every other row's project is chosen.
 function storeItemProjectId(item) {
   return S.tab === 'home' && storeItemIsAvatar(item) ? organizationCeoProjectId() || storeProjectId() : storeProjectId();
 }
@@ -8748,7 +8748,7 @@ function storeAsksProject() {
 }
 function storeRowHtml(listed) {
   const avatar = storeItemIsAvatar(listed);
-  // On the organization home the authorized agent is the organization's (its CEO
+  // On the organization home the Authorizer is the organization's (its CEO
   // project's) until asked otherwise; with no CEO project it can only be a
   // project's, chosen like any other row's.
   const ceo = avatar && S.tab === 'home' ? organizationCeoProjectId() : null;
@@ -8767,7 +8767,7 @@ function storeRowHtml(listed) {
   const where = avatar && !home && !asksWhere ? projectById(projectId) : null;
   const whereTip = !where ? '' : where.coordinator ? 'In the CEO project: it decides for the whole organization'
     : S.tab === 'home' ? `In ${where.name}, the only project` : `In ${where.name}, the project you are in`;
-  // The project's authorized agent, once there, opens itself: there is only ever one.
+  // The project's Authorizer, once there, opens itself: there is only ever one.
   const href = avatar && installed ? storeInstalledRoute(item, projectId) : storeTaskRoute(projectId, item.id);
   const link = home ? `<a class="row-link" href="${esc(href)}" data-store-choose="${esc(item.id)}" draggable="false" tabindex="-1" aria-hidden="true"></a>`
     : `<a class="row-link" data-spa href="${esc(href)}" draggable="false" tabindex="-1" aria-hidden="true"></a>`;
@@ -8799,7 +8799,7 @@ async function applyStoreTaskRoute(projectId, id, routeIsCurrent) {
     toast('Not in the Task store', true);
     return go(listRoute(projectBase(projectId), STORE_VIEW_QUERY), { replace: true });
   }
-  // A second install of the project's authorized agent opens the one it has.
+  // A second install of the project's Authorizer opens the one it has.
   if (storeItemIsAvatar(item) && item.installed?.length) return go(storeInstalledRoute(item, projectId), { replace: true });
   const carried = carriedStoreForm?.projectId === projectId && carriedStoreForm.id === id ? carriedStoreForm.params : null;
   carriedStoreForm = null;
@@ -8844,7 +8844,7 @@ function storeViewHtml() {
 // in place of the search). The default view loads it alongside, to recommend from.
 function taskStoreForQuery() {
   if (isStoreQuery(S.search)) {
-    // On the organization home the authorized agent row is the CEO project's.
+    // On the organization home the Authorizer row is the CEO project's.
     const ceo = S.tab === 'home' ? organizationCeoProjectId() : null;
     return Promise.all([loadTaskStore(storeProjectId(), { force: true }), ceo && ceo !== storeProjectId() ? loadTaskStore(ceo, { force: true }) : false])
       .then((changed) => changed.some(Boolean));
@@ -8876,7 +8876,7 @@ async function dismissStoreRecs(projectId) {
 function storeRecsHtml() {
   const projectId = storeProjectId();
   if (S.tab === 'inbox' || viewIdForQuery(S.search) !== FOR_ME_VIEW || !projectId || !S.preferences || storeRecsDismissed(projectId)) return '';
-  // An authorized agent is at your own risk: there to take, never recommended.
+  // An Authorizer is at your own risk: there to take, never recommended.
   const items = (S.taskStore?.[projectId] || []).filter((item) => !item.installed?.length && !storeItemIsAvatar(item));
   // Only what can run now: the rest wait in the store, and the one thing most of
   // them lack (a GitHub repository) is said once, not on every row.
@@ -8908,7 +8908,7 @@ function wireTaskStore() {
 async function runStoreItem(projectId, id, button) {
   const item = (S.taskStore?.[projectId] || []).find((candidate) => candidate.id === id);
   const avatar = storeItemIsAvatar(item);
-  // Installing an authorized agent says what it risks first, as making one does.
+  // Installing an Authorizer says what it risks first, as making one does.
   if (avatar && !(await confirmAvatar({ judge: true }))) return;
   if (button) button.disabled = true;
   try {
@@ -8920,7 +8920,7 @@ async function runStoreItem(projectId, id, button) {
     const run = item?.runOnInstall ? await newestRun(task.id) : null;
     if (run) { toast('Installed'); go(taskUrl(run.id, run)); }
     else if (storeItemKept(item || {})) {
-      // A project's authorized agent installed from the organization home is not the row's: say where it went.
+      // A project's Authorizer installed from the organization home is not the row's: say where it went.
       const elsewhere = avatar && S.tab === 'home' && projectId !== organizationCeoProjectId();
       toast(elsewhere ? `Installed in ${projectById(projectId)?.name || 'the project'}` : 'Installed', false,
         elsewhere ? { label: 'Open', fn: () => go(taskUrl(task.id, task)) } : undefined);
@@ -8933,7 +8933,7 @@ async function runStoreItem(projectId, id, button) {
     showTaskError(e, projectId);
   }
 }
-// The store authorized agent's first question on the organization home: the whole
+// The store Authorizer's first question on the organization home: the whole
 // organization (its CEO project) or a specific project — and only then which.
 // A project that has one already opens it.
 function chooseJudgeWhere(id, button) {
@@ -9253,7 +9253,7 @@ function awaitingApprovalStatus() {
 }
 /** Saved as an Avatar without running: it rests in the Avatar stage, editable like a draft. */
 function restingAvatar(t) { return !!t?.params?.avatar && !!t.params.draft && !t.lastView; }
-const avatarChip = () => `<span class="chip avatar-chip" title="${esc(conceptText('avatar'))}">✦ Authorized agent</span>`;
+const avatarChip = () => `<span class="chip avatar-chip" title="${esc(conceptText('avatar'))}">✦ Authorizer</span>`;
 
 function unreadRow(t) { return taskHasUnreadAsk(t.id) ? ' unread' : ''; }
 // How many items of its Status card are new to the reader (wiki features/task-status § Unseen).
@@ -9385,7 +9385,7 @@ let rowAskEpoch = 0; // a stream that dropped may have missed some
 const rowAnswering = new Set(); // request ids whose answer is on its way
 const rowAnswered = new Set(); // and answered: gone from the row before its reload says so
 function rowDecisionKey(t) { return `${t.lastView?.pendingDecisions ?? ''}:${rowAskVersions.get(t.id) ?? 0}:${rowAskEpoch}`; }
-// (`avatar.decision-called|missing`: an authorized agent called in to decide one of its requests, or it left one to people, src/platform/avatar-decisions.ts.)
+// (`avatar.decision-called|missing`: an Authorizer called in to decide one of its requests, or it left one to people, src/platform/avatar-decisions.ts.)
 const ROW_ASK_EVENT = /\.approval-(?:requested|resolved|dismissed)$|^connection\.(?:requested|resolved|updated|dismissed)$|^avatar\.decision-(?:called|missing)$/;
 function noteRowAskEvent(ev) {
   if (ev.taskId && ROW_ASK_EVENT.test(ev.type || '')) rowAskVersions.set(ev.taskId, (rowAskVersions.get(ev.taskId) ?? 0) + 1);
@@ -10393,7 +10393,7 @@ function wireTasksView() {
       ev.stopPropagation();
       // Deleting a draft is a hard delete with no undo, so confirm first.
       const record = taskRecord(b.dataset.deldraft);
-      const kind = restingAvatar(record) ? 'Authorized agent' : 'draft';
+      const kind = restingAvatar(record) ? 'Authorizer' : 'draft';
       if (!confirm(`Delete ${kind} "${record?.title || `this ${kind}`}"? This cannot be undone.`)) return;
       if (await deleteDraft(b.dataset.deldraft)) toast(`${kind[0].toUpperCase()}${kind.slice(1)} removed`);
     }),
@@ -11570,7 +11570,7 @@ function taskFormTitle(draft) {
     return `<span class="task-num">#${draft.num}</span> ${statusHtml(triggerSummary(p.triggers) || 'Waiting for trigger', 'waiting', { title: 'Starts by itself when its trigger fires' })}`;
   if (awaitingApproval(draft) && draft.num != null)
     return `<span class="task-num">#${draft.num}</span> ${awaitingApprovalStatus()}`;
-  return !draft ? 'New task' : p.triggerState === 'armed' || isSeries(p) ? 'Edit task' : restingAvatar(draft) ? 'Edit authorized agent' : 'Edit draft';
+  return !draft ? 'New task' : p.triggerState === 'armed' || isSeries(p) ? 'Edit task' : restingAvatar(draft) ? 'Edit Authorizer' : 'Edit draft';
 }
 
 // ── title field (wiki features/task-titles) ──────────────────────────────────
@@ -11802,7 +11802,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
   const templateEdit = opts?.templateEdit || null;
   const seed = draft ? null : templateEdit?.template || opts?.template || null;
   const store = draft ? null : opts?.store || null;
-  // The project's authorized agent (src/domain/judge.ts): saved, never run, it says what it does.
+  // The project's Authorizer (src/domain/judge.ts): saved, never run, it says what it does.
   const judgeForm = !!(values.avatar && values.judge);
   // Priority and tags: a task's own once it has an id; until then a
   // template's (its tags where this project has them), applied on create.
@@ -11887,7 +11887,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
         <span>Vault credentials</span><span class="tf-vault-count" id="tf-vault-count">Loading…</span></button></div>
       ${taskPaymentsHtml('tf-payments')}
     </div>`;
-  // The authorized agent row; the project's authorized agent's comes first, under its instructions:
+  // The Authorizer row; the project's Authorizer's comes first, under its instructions:
   // what it can and does is the point of it, and nothing else of it runs.
   const avatarSectionTag = `<section class="tf-section tf-avatar">${avatarSectionHtml(values.avatar, judgeForm
     ? { duties: values.judge, can: store?.can || judgeCanText({ ...selectedAuthorization, capabilities: draft?.params?._authorization?.capabilities }) }
@@ -11970,7 +11970,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
           ${judgeForm ? '' : `<button class="btn" id="tf-draft" title="${esc(conceptText('draft'))}">${editInPlace ? 'Return to draft' : 'Save draft'}</button>`}`}
           <button class="btn primary" id="tf-queue">${templateEdit ? 'Save template' : editInPlace ? 'Save' : judgeForm ? (store ? 'Install' : 'Save')
             : store?.repeatable && values.repeatable ? 'Install' : 'Run task'}<span class="kbd">${esc(fmtKeys(SEND_KEYS))}</span></button>
-          ${judgeForm || templateEdit ? '' : `<button class="btn" id="tf-save-avatar" hidden title="Saved, never run: its forks act for it">Save as authorized agent<span class="kbd">${esc(fmtKeys(SEND_KEYS))}</span></button>`}
+          ${judgeForm || templateEdit ? '' : `<button class="btn" id="tf-save-avatar" hidden title="Saved, never run: its forks act for it">Save as Authorizer<span class="kbd">${esc(fmtKeys(SEND_KEYS))}</span></button>`}
         </div>
       </div>
     </div>`;
@@ -11995,7 +11995,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
     const hadAttachments = formImages.length + formFiles.length > 0;
     // A store task keeps what it is (its triggers, title, store link) and your prompt.
     const edited = store ? formState().body : {};
-    // The store authorized agent's words and authority are its new place's; what you chose
+    // The store Authorizer's words and authority are its new place's; what you chose
     // (what it does, who may call it, instructions you rewrote) comes along.
     const storeParams = !store ? null : judgeForm
       ? { judge: readJudgeSection($('#tf-body')), avatar: { ...seedParams.avatar, ...readAvatarSection($('#tf-body')) },
@@ -12003,7 +12003,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
       : { ...seedParams, triggers: edited.triggers, repeatable: edited.repeatable,
         ...(promptName && carried.trim() ? { [promptName]: carried } : {}) };
     clearTimeout(saveTimer);
-    // The CEO project is where the organization's authorized agent goes, not where new tasks
+    // The CEO project is where the organization's Authorizer goes, not where new tasks
     // do: leaving a project for it remembers that project, which "A specific
     // project" then comes back to.
     if (!projectById(nextProjectId)?.coordinator) rememberNewTaskProject(nextProjectId);
@@ -12030,7 +12030,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
       ...(opts?.share ? { share: { ...opts.share, text: carried.trim() } } : {}) });
   };
   wireProjectPicker($('#tf-project'), moveForm);
-  // The store authorized agent's "Whole organization or a specific project?": each is a
+  // The store Authorizer's "Whole organization or a specific project?": each is a
   // project of its own (the CEO project, or one to pick), so choosing moves the form.
   root.querySelector('.tf-where-scope')?.addEventListener('click', (event) => {
     const choice = event.target.closest('[data-scope]');
@@ -12189,7 +12189,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
   const storedVaultGrants = draft?.params?._authorization?.capabilities ?? seed?.credentialGrants ?? store?.task?.credentialGrants ?? inheritedVault.credentialGrants ?? [];
   const vaultGrantIds = new Set(storedVaultGrants
     .filter((c) => c.startsWith('use-credential:item:')).map((c) => c.slice('use-credential:item:'.length)));
-  // The project's authorized agent's "every credential", which the picker does not list, stays as it is.
+  // The project's Authorizer's "every credential", which the picker does not list, stays as it is.
   const vaultOtherGrants = judgeForm ? storedVaultGrants.filter((c) => c === 'use-credential:*') : [];
   let vaultCredentialPolicies = JSON.parse(JSON.stringify(draft?.params?._authorization?.credentialPolicies ?? seed?.credentialPolicies ?? inheritedVault.credentialPolicies ?? {}));
   let refreshVaultCount = () => {};
@@ -12273,7 +12273,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
     // An Avatar only once its risk was acknowledged: auto-save never makes one.
     const avatar = avatarCommitted ? readAvatarSection($('#tf-body')) : undefined;
     if (avatar) body.avatar = avatar;
-    // What the project's authorized agent does; no longer an authorized agent, it decides nothing.
+    // What the project's Authorizer does; no longer an Authorizer, it decides nothing.
     if (judgeForm) body.judge = avatar ? readJudgeSection($('#tf-body')) : false;
     const coordinator = readCoordinatorSection($('#tf-body'));
     if (coordinator) body.coordinator = coordinator;
@@ -12655,7 +12655,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
       let primaryId = draftId || draft?.id || null;
       let createdWithAttempts = false;
       let knownDraftAttemptIds = [];
-      // Installing the project's authorized agent is a grant like running a task: one its
+      // Installing the project's Authorizer is a grant like running a task: one its
       // installer cannot make asks whom to ask (below), never saves it quietly weaker.
       const lenient = draftMode && !judgeForm;
       const authorizationOptions = {
@@ -12772,7 +12772,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
       // user could not tell whether they had just made a duplicate.
       toast(editInPlace
         ? (draftMode ? 'Returned to draft' : 'Saved')
-        : draftMode ? (st.body.avatar ? 'Saved as authorized agent' : 'Draft saved') : 'Task started');
+        : draftMode ? (st.body.avatar ? 'Saved as Authorizer' : 'Draft saved') : 'Task started');
       refreshTasks();
     } catch (e) {
       // The computer now costs more than the line said: show the new one; the next Run starts at it.
@@ -12817,7 +12817,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
               await api(`/api/tasks/${targetId}/attempts`, { method: 'POST', body: '{}' });
           }
           await api(`/api/authorization-requests?projectId=${encodeURIComponent(projectId)}`, { method: 'POST', body: JSON.stringify({
-            // The project's authorized agent is never run: approving it is what makes it decide.
+            // The project's Authorizer is never run: approving it is what makes it decide.
             projectId, target: { kind: 'task', taskId: targetId, queueAfterApproval: !judgeForm, ...(participant ? { participant } : {}) },
             authorization: participant ? e.authorization || st.authorization : st.authorization,
             ...(credentialGrants.length ? { credentialGrants } : {}), audience: decision.audience, reason: decision.reason,
@@ -12854,7 +12854,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
   const avatarBox = $('#tf-avatar');
   const avatarCombo = root.querySelector('.tf-avatar .audience-combo');
   if (avatarCombo) wireCombo(avatarCombo, humanAudienceOptions, null, { multiple: true });
-  // Ticked, an authorized agent is saved rather than run: "Save as authorized agent" is the primary
+  // Ticked, an Authorizer is saved rather than run: "Save as Authorizer" is the primary
   // button and ⌘/Ctrl+Enter, Run task stays beside it as a plain one, and Save
   // draft (the same save) goes. Editing an armed task in place keeps its Save first.
   const avatarSaves = () => !!avatarBox?.checked && !judgeForm && !editInPlace;
@@ -12896,7 +12896,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
   wireRolePrompt(root, projectId, draft);
   wireDraftPending(root, draft);
   $('#tf-draft')?.addEventListener('click', () => submitCommitted(true));
-  // The project's authorized agent's one button saves it (it never runs).
+  // The project's Authorizer's one button saves it (it never runs).
   $('#tf-queue').addEventListener('click', () => submitCommitted(judgeForm));
   // A repeatable store task installs; unticked, it runs once.
   if (store?.repeatable) $('#trig-repeatable')?.addEventListener('change', (event) => {
@@ -18811,11 +18811,11 @@ function parametersTab(v) {
 }
 
 // Who created the task (TaskView.creator), first on Parameters: a person, an
-// agent — linked to its task —, an authorized agent or tavya's own automation, and the
+// agent — linked to its task —, an Authorizer or tavya's own automation, and the
 // app it came through (a CLI login, an MCP app, a personal token) when it was
 // not the console.
 // A task not started yet has no view: its creator comes from its list record,
-// the task behind an agent or authorized agent named when the reader has it loaded.
+// the task behind an agent or Authorizer named when the reader has it loaded.
 function recordCreator(rec) {
   if (!rec?.createdBy && !rec?.createdVia) return undefined;
   const by = rec.createdBy;
@@ -18833,7 +18833,7 @@ function taskCreatorHtml(v) {
   const source = c.task ? numberedTaskTitle(c.task) : '';
   const who = by?.kind === 'task-agent'
     ? (source ? `${esc(agentRoleLabel(by.role))} of ${linked(source)}` : esc(agentRoleLabel(by.role)))
-    : by?.kind === 'avatar' ? `authorized agent ${linked(source || principalLabel(by))}`
+    : by?.kind === 'avatar' ? `Authorizer ${linked(source || principalLabel(by))}`
     : by?.kind === 'user' && by.userId === S.user?.id ? 'You'
     : by ? esc(principalLabel(by))
     : c.via?.kind === 'system' ? esc(siteName()) : 'Someone';
@@ -20046,7 +20046,7 @@ function statusTagsHtml(item, where) {
   if (item.updated) tags.push('<span class="status-tag updated" title="Changed since you saw it">Updated</span>');
   const closed = statusClosedTag(item);
   if (closed) tags.push(`<span class="todo-tag">${closed}</span>`);
-  // An authorized agent called in to decide a request (task #1205).
+  // An Authorizer called in to decide a request (task #1205).
   if (item.avatarDecision) tags.push(avatarDecisionHtml(item.avatarDecision, { compact: true }));
   if (where === 'card' && item.note && ['blocked', 'dropped'].includes(item.status)) tags.push(`<span class="status-note" title="${esc(item.note)}">${esc(item.note)}</span>`);
   if (item.unseen && statusSeeable(item))
@@ -21390,13 +21390,13 @@ function paramsSection(v) {
   const runOnly = [...RUN_ONLY_PARAMS, ...((S.attemptGroup?.attempts?.length || 0) > 1 ? ['otherAttempts'] : [])]
     .map((name) => schema.find((f) => f.name === name)).filter(Boolean);
   where.push(...runOnly.map((f) => frozenControl(f, paramRunValue(f, v, rec, inheritedAll[f.name]))));
-  // When it started, its authorized-agent setting, and whether it is a
+  // When it started, its Authorizer setting, and whether it is a
   // co-ordinator or long-running: the form's last rows.
   const starts = Array.isArray(rec?.params?.triggers) ? rec.params.triggers : [];
   const triggers = `<div class="form-row pf-frozen" data-row="__triggers"><div class="label-row"><label>Triggers</label>${conceptTip('trigger')}${lock}<span class="label-row-fill"></span></div>
     <div class="pf-ro">${esc(starts.length ? triggerSummary(starts) : 'None')}</div></div>`;
   const avatar = rec?.params?.avatar;
-  const avatarRow = `<div class="form-row pf-frozen" data-row="__avatar"><div class="switch"><input type="checkbox" disabled ${avatar ? 'checked' : ''} aria-label="Authorized agent"><label>Authorized agent</label>${conceptTip('avatar')}${lock}<span style="flex:1"></span></div></div>`;
+  const avatarRow = `<div class="form-row pf-frozen" data-row="__avatar"><div class="switch"><input type="checkbox" disabled ${avatar ? 'checked' : ''} aria-label="Authorizer"><label>Authorizer</label>${conceptTip('avatar')}${lock}<span style="flex:1"></span></div></div>`;
   const coordinatorField = fields.find((f) => f.type === 'coordinator');
   const longRunning = fields.find((f) => f.name === 'longRunning');
   const coordinatorRows = [
@@ -22092,7 +22092,7 @@ function messageSpeaker(m, v) {
 function recipientLabel(selector, v) {
   if (selector.startsWith('agent:')) return participantLabelOf(selector.slice(6), v);
   if (selector.startsWith('user:')) return principalLabel({ kind: 'user', userId: selector.slice(5) });
-  const agentRoute = /^(?:avatar|authorized-agent):/i.exec(selector);
+  const agentRoute = /^(?:avatar|authorizer|authorized-agent):/i.exec(selector);
   if (agentRoute) return principalLabel({ kind: 'avatar', avatarId: selector.slice(agentRoute[0].length) });
   if (selector.startsWith('@team:')) return S.teams.find((t) => t.slug === selector.slice(6))?.name || selector;
   return selector;
@@ -22334,7 +22334,7 @@ function wireAgentMention(ta, box, wiredView, key) {
       if (item.kind === 'agent' || item.kind === 'new') sawAgent = true;
       const key = item.kind === 'agent' ? `[${item.index}]` : item.kind === 'new' ? '[+]' : '';
       const hint = item.kind === 'agent' ? (item.state === 'running' ? 'working' : item.state === 'queued' ? 'queued' : item.state === 'new' ? 'new' : '')
-        : item.kind === 'people' ? '›' : item.kind === 'avatar' ? 'Authorized agent' : '';
+        : item.kind === 'people' ? '›' : item.kind === 'avatar' ? 'Authorizer' : '';
       const named = item.kind === 'group' || item.kind === 'team';
       return `${sep}<div class="wm-opt am-opt ${i === active ? 'active' : ''}" data-i="${i}" role="option">
         <span class="am-key">${key}</span><span class="wm-main"><span class="wm-ref">${esc(named ? item.token : item.label)}</span>${
@@ -24988,20 +24988,20 @@ async function hydrateSettingsForms(scope, projectId, organizationId) {
 // ── Avatars (wiki features/avatars) ─────────────────────
 // What making or enabling an Avatar risks, in the same words everywhere.
 // Callable by lists people: an agent's task is judged as the person it acts
-// for (wiki features/avatars § Who calls an authorized agent).
+// for (wiki features/avatars § Who calls an Authorizer).
 const AVATAR_CALLERS_TIP = 'People; their agents’ tasks count as them.';
 // "Everyone" (`@everyone`): every task, a person behind it or not — on for an autonomous project's.
 const AVATAR_EVERYONE = '@everyone';
 const AVATAR_EVERYONE_TIP = 'Any task, also tavya’s own that act for no one — they read untrusted input like CI logs.';
-const AVATAR_DISCLAIMER = 'Forks of an authorized agent act with its authorization — its level, projects, vault credentials and its creator’s GitHub account — without anyone approving it again. Anyone it is callable by can fork it, as a task’s agent, Responder or Reviewer, and a prompt injection in anything a fork reads can steer it. Give an authorized agent only what you would trust all of them with.';
+const AVATAR_DISCLAIMER = 'Forks of an Authorizer act with its authorization — its level, projects, vault credentials and its creator’s GitHub account — without anyone approving it again. Anyone it is callable by can fork it, as a task’s agent, Responder or Reviewer, and a prompt injection in anything a fork reads can steer it. Give an Authorizer only what you would trust all of them with.';
 
-// The same risk for the Task store's authorized agent, which is forked only to decide requests.
+// The same risk for the Task store's Authorizer, which is forked only to decide requests.
 const JUDGE_DISCLAIMER = 'Its forks decide agents’ requests with its authorization — its level, projects, vault credentials and its creator’s GitHub account — without anyone approving it again. Every task it is callable by can ask it, and a prompt injection in anything a fork reads can steer it. Give it only what you would trust all of them with.';
 
-// The roles a fork of an authorized agent may play (`params.avatar.roles`; none listed: all).
+// The roles a fork of an Authorizer may play (`params.avatar.roles`; none listed: all).
 const AVATAR_ROLE_CHOICES = [['do', 'Agent'], ['responder', 'Responder'], ['confirm', 'Reviewer'], ['agent', 'Called in']];
 
-// The project's authorized agent (src/domain/judge.ts): what it does — approving requests
+// The project's Authorizer (src/domain/judge.ts): what it does — approving requests
 // only; the project's Responder and Reviewer are plain agents (Task defaults).
 const JUDGE_DUTY_CHOICES = [
   ['approves', 'Approves requests', 'Requests for permissions, vault credentials and app accounts that it can grant go to it instead of to people.'],
@@ -25029,7 +25029,7 @@ function readJudgeSection(root) {
 
 // The task form's Avatar row, at its bottom like Repeatable: the setting
 // (`params.avatar`), who may call it, the roles its forks may play and whether
-// they may be Avatars; for the project's authorized agent (`judge`), what it can and
+// they may be Avatars; for the project's Authorizer (`judge`), what it can and
 // does instead — approving requests is the only thing it is forked for.
 function avatarSectionHtml(value, judge) {
   const setting = value && typeof value === 'object' ? value : null;
@@ -25037,7 +25037,7 @@ function avatarSectionHtml(value, judge) {
   const callers = (setting?.callableBy?.length && !everyone ? setting.callableBy : ['@project']).join(', ');
   return `<div class="form-row" data-row="__avatar">
     <div class="tf-avatar-line">
-      <label class="tf-avatar-toggle"><input type="checkbox" class="toggle" id="tf-avatar" ${setting ? 'checked' : ''}> Authorized agent</label>${conceptTip('avatar')}
+      <label class="tf-avatar-toggle"><input type="checkbox" class="toggle" id="tf-avatar" ${setting ? 'checked' : ''}> Authorizer</label>${conceptTip('avatar')}
       <span class="risk-chip">! At your own risk</span>${policyTip(judge ? JUDGE_DISCLAIMER : AVATAR_DISCLAIMER)}
     </div>
     <div class="tf-avatar-options" ${setting ? '' : 'hidden'}>
@@ -25046,8 +25046,8 @@ function avatarSectionHtml(value, judge) {
         <span class="tf-avatar-people" ${everyone ? 'hidden' : ''}>${audienceComboHtml('tf-avatar-callers', callers, 'Callable by')}</span></span>
       ${judge ? judgeSectionHtml(judge) : `<span class="tb-label">Forked as</span><span class="tf-avatar-roles">${AVATAR_ROLE_CHOICES.map(([role, label]) =>
         `<label><input type="checkbox" value="${role}" ${!setting?.roles?.length || setting.roles.includes(role) ? 'checked' : ''}> ${label}</label>`).join('')}</span>
-      <label class="tf-avatar-forks"><input type="checkbox" id="tf-avatar-forks" ${setting?.forksMayBeAvatars ? 'checked' : ''}> Forks can be authorized agents
-        ${policyTip('A fork acting with this task’s authorization may itself be made an authorized agent, passing that authorization on to whoever may call it.')}</label>`}
+      <label class="tf-avatar-forks"><input type="checkbox" id="tf-avatar-forks" ${setting?.forksMayBeAvatars ? 'checked' : ''}> Forks can be Authorizers
+        ${policyTip('A fork acting with this task’s authorization may itself be made an Authorizer, passing that authorization on to whoever may call it.')}</label>`}
     </div>
   </div>`;
 }
@@ -25058,7 +25058,7 @@ function readAvatarSection(root) {
   const roles = [...(root.querySelectorAll?.('.tf-avatar-roles input:checked') || [])].map((input) => input.value);
   return { callableBy: callableBy.length ? callableBy : ['@project'],
     ...(root.querySelector('#tf-avatar-forks')?.checked ? { forksMayBeAvatars: true } : {}),
-    // Every role ticked is no restriction; the project's authorized agent has none to tick (it only approves).
+    // Every role ticked is no restriction; the project's Authorizer has none to tick (it only approves).
     ...(root.querySelector('.tf-avatar-roles') && roles.length < AVATAR_ROLE_CHOICES.length ? { roles } : {}) };
 }
 // Whether a project's tasks work in repositories: without one, software-dev
@@ -25221,7 +25221,7 @@ function coordinatorIntervalText(setting) {
 const coordinatorChip = (t) => `<span class="chip coordinator-chip" title="Permanent co-ordinator: checks in ${esc(coordinatorIntervalText(t.params.coordinator))}">Co-ordinator</span>`;
 
 // Making a task an Avatar says what it risks, until "Don't show this again";
-// The Task store's authorized agent (`judge`) says its own risk, and its button is Install.
+// The Task store's Authorizer (`judge`) says its own risk, and its button is Install.
 const AVATAR_NOTICE_KEY = 'tavya.avatarNoticeDismissed';
 function confirmAvatar({ judge = false } = {}) {
   try { if (localStorage.getItem(AVATAR_NOTICE_KEY) === '1') return Promise.resolve(true); } catch { /* private mode */ }
@@ -25229,11 +25229,11 @@ function confirmAvatar({ judge = false } = {}) {
     const overlay = document.createElement('div');
     overlay.className = 'modal-overlay avatar-notice-overlay';
     overlay.innerHTML = `<div class="modal-card avatar-notice" role="dialog" aria-modal="true" aria-labelledby="avatar-notice-title">
-      <h2 id="avatar-notice-title">Authorized agents automatically grant their authorizations to their future forks.</h2>
+      <h2 id="avatar-notice-title">Authorizers automatically grant their authorizations to their future forks.</h2>
       <p>${esc(judge ? JUDGE_DISCLAIMER : AVATAR_DISCLAIMER)}</p>
       <label class="avatar-notice-dismiss"><input type="checkbox"> Don’t show this again</label>
       <div class="avatar-notice-actions"><button type="button" class="btn avatar-notice-cancel">Cancel</button>
-        <button type="button" class="btn primary avatar-notice-ok">${judge ? 'Install' : 'Make it an authorized agent'}</button></div>
+        <button type="button" class="btn primary avatar-notice-ok">${judge ? 'Install' : 'Make it an Authorizer'}</button></div>
     </div>`;
     document.body.appendChild(overlay);
     const finish = (ok) => {
@@ -28622,8 +28622,8 @@ async function hydrateAvatarAvailability(scope, id) {
     const enabled = scope === 'organization' ? policy.enabled : policy.effective;
     // A project following the organization says so; one set for itself offers the way back.
     const inherited = scope === 'project' && policy.project === 'inherit';
-    box.innerHTML = `<div class="setting-row"><span class="setting-label">Authorized agents ${policyTip(`Tasks whose forks act with their authorization. ${AVATAR_DISCLAIMER} ${scope === 'organization' ? 'Projects can override this.' : ''} Off, authorized agents stay tasks, but forks get no authorization from them.`)}</span>
-      <span class="setting-value"><input type="checkbox" class="toggle avatar-availability-toggle" aria-label="Authorized agents"${enabled ? ' checked' : ''}>${inherited ? '<span class="setting-muted">Organization’s</span>' : ''}</span>
+    box.innerHTML = `<div class="setting-row"><span class="setting-label">Authorizers ${policyTip(`Tasks whose forks act with their authorization. ${AVATAR_DISCLAIMER} ${scope === 'organization' ? 'Projects can override this.' : ''} Off, Authorizers stay tasks, but forks get no authorization from them.`)}</span>
+      <span class="setting-value"><input type="checkbox" class="toggle avatar-availability-toggle" aria-label="Authorizers"${enabled ? ' checked' : ''}>${inherited ? '<span class="setting-muted">Organization’s</span>' : ''}</span>
       <span class="setting-actions">${scope === 'project' && !inherited ? '<button type="button" class="btn sm ghost avatar-availability-inherit">Use organization’s</button>' : ''}</span></div>`;
     const save = async (button, body) => {
       button.disabled = true;
@@ -28631,7 +28631,7 @@ async function hydrateAvatarAvailability(scope, id) {
         await api(url, { method: 'PUT', body: JSON.stringify(body) });
         await loadAvatars().catch(() => {});
         renderMain();
-        toast('Authorized agent availability saved');
+        toast('Authorizer availability saved');
       } catch (error) {
         button.disabled = false;
         if (button.type === 'checkbox') button.checked = enabled;
@@ -31228,7 +31228,7 @@ function decidedByHtml(request) {
   return `<span class="task-sub">by ${who}</span>`;
 }
 
-// An authorized agent called in to decide a request (the GET routes' `avatarDecision`,
+// An Authorizer called in to decide a request (the GET routes' `avatarDecision`,
 // src/platform/avatar-decisions.ts): one compact chip wherever the request shows —
 // deciding, what it decided and how far, or that it stopped and the request is
 // the people's again. It links the task it decides in; its reason is an ⓘ
@@ -31238,12 +31238,12 @@ function avatarDecisionHtml(decision, options) {
   const compact = !!options?.compact;
   const where = decision.num != null ? `#${decision.num}` : 'its task';
   let [label, tip] = ({
-    deciding: ['Authorized agent deciding…', `${where} is deciding. You can still answer.`],
-    approved: [compact ? 'Authorized agent approved' : 'Approved by the authorized agent', `Decided in ${where}.`],
-    denied: [compact ? 'Authorized agent denied' : 'Denied by the authorized agent', `Decided in ${where}.`],
+    deciding: ['Authorizer deciding…', `${where} is deciding. You can still answer.`],
+    approved: [compact ? 'Authorizer approved' : 'Approved by the Authorizer', `Decided in ${where}.`],
+    denied: [compact ? 'Authorizer denied' : 'Denied by the Authorizer', `Decided in ${where}.`],
     stopped: decision.stopped === 'failed'
-      ? ['Authorized agent couldn’t decide', `It couldn’t be called in${decision.error ? ` (${decision.error})` : ''}. It’s yours to decide.`]
-      : ['Authorized agent didn’t decide', `${where} ended without deciding. It’s yours to decide.`],
+      ? ['Authorizer couldn’t decide', `It couldn’t be called in${decision.error ? ` (${decision.error})` : ''}. It’s yours to decide.`]
+      : ['Authorizer didn’t decide', `${where} ended without deciding. It’s yours to decide.`],
   })[decision.state] || [];
   if (!label) return '';
   // Compact (a list's narrow row): the reason joins the tooltip instead of an ⓘ.
@@ -31255,7 +31255,7 @@ function avatarDecisionHtml(decision, options) {
     : `<span class="avatar-decision-link" title="${esc(tip)}">${text}</span>`;
   return ` <span class="avatar-decision" data-state="${esc(decision.state)}">${body}${decision.reason ? policyTip(decision.reason) : ''}</span>`;
 }
-// Who decided a settled request: the authorized agent's chip when it was the authorized agent, else "by <who>".
+// Who decided a settled request: the Authorizer's chip when it was the Authorizer, else "by <who>".
 function decisionHtml(request) {
   const decision = request.avatarDecision;
   // (Its row already says how far — "Allowed for this task" — so no scope twice.)
@@ -31742,9 +31742,9 @@ function elicitationRows(cards, { history = false } = {}) {
       <div class="approval-request-main">${title}${form ? KarmaxMarkdown.renderForm(form, { key: `elicit-${card.id}`, live: may, values: S.elicitDrafts[card.id] || {}, note: may ? no : '' }) : ''}
       ${may ? '' : `<div class="approval-request-actions">${no}</div>`}</div></div>`;
   };
-  // Who answered: a person, the authorized agent, or the account's policy (wiki features/mcp-elicitation § Answer policy).
+  // Who answered: a person, the Authorizer, or the account's policy (wiki features/mcp-elicitation § Answer policy).
   const done = (card) => card.decidedAs === 'auto' ? ['Approved automatically', 'done']
-    : card.decidedAs === 'avatar' ? [{ accepted: 'Approved by the authorized agent', declined: 'Declined by the authorized agent', cancelled: 'Cancelled by the authorized agent' }[card.status] || card.status, card.status === 'accepted' ? 'done' : card.status === 'declined' ? 'failed' : '']
+    : card.decidedAs === 'avatar' ? [{ accepted: 'Approved by the Authorizer', declined: 'Declined by the Authorizer', cancelled: 'Cancelled by the Authorizer' }[card.status] || card.status, card.status === 'accepted' ? 'done' : card.status === 'declined' ? 'failed' : '']
     : ({ accepted: ['Accepted', 'done'], declined: ['Declined', 'failed'], cancelled: ['Cancelled', ''], expired: ['Expired', ''] }[card.status] || [card.status, '']);
   const historyHtml = settled.length ? `<div class="approval-history"><div class="section-h">Apps' questions</div>${settled.map((card) =>
     `<div class="approval-history-row">${card.decidedAs === 'avatar' && card.avatarDecision ? avatarDecisionHtml(card.avatarDecision) : `<span class="chip ${done(card)[1]}">${esc(done(card)[0])}</span>`}<span>${esc(card.source?.label || '')}: ${esc(String(card.message || '').replace(/[*_`#>]+/g, '').replace(/\s+/g, ' ').trim())}</span></div>`).join('')}</div>` : '';
@@ -31771,18 +31771,18 @@ function browserAskRow(card) {
 }
 
 // Who answers an app account's questions: its answer policy (wiki features/mcp-elicitation § Answer policy).
-const ELICITATION_POLICY_CHOICES = [['ask', 'Ask me'], ['avatar', 'Authorized agent decides'], ['auto', 'Approve automatically']];
+const ELICITATION_POLICY_CHOICES = [['ask', 'Ask me'], ['avatar', 'Authorizer decides'], ['auto', 'Approve automatically']];
 function elicitationPolicyTip(app) {
-  return `When ${app} asks to confirm something an agent does: Ask me — you answer on the task. Authorized agent decides — the project's authorized agent answers for you, when it approves requests. Approve automatically — ${siteName()} says yes at once. Sign-ins, passwords, card numbers and personal details always come to you.`;
+  return `When ${app} asks to confirm something an agent does: Ask me — you answer on the task. Authorizer decides — the project's Authorizer answers for you, when it approves requests. Approve automatically — ${siteName()} says yes at once. Sign-ins, passwords, card numbers and personal details always come to you.`;
 }
 const ELICITATION_PERSON_ONLY = { url: 'it opens a page only you can use', secret: 'it asks for a secret', personal: 'it asks for personal details' };
-// On an open card: that the authorized agent is deciding it, or that it came to the person although the account answers without them.
+// On an open card: that the Authorizer is deciding it, or that it came to the person although the account answers without them.
 function elicitationRouteChip(card) {
-  // Called in: the authorized agent's own chip, linked to the task it decides in (src/platform/avatar-decisions.ts).
+  // Called in: the Authorizer's own chip, linked to the task it decides in (src/platform/avatar-decisions.ts).
   if (card.avatarDecision && (card.status === 'open' || ['approved', 'denied'].includes(card.avatarDecision.state))) return avatarDecisionHtml(card.avatarDecision);
   if (card.status !== 'open') return '';
   const app = card.source?.label || 'This app';
-  if (card.avatar) return ` <span class="chip" title="${esc(card.source?.kind === 'browser' ? 'You let your authorized agent approve actions on this site. You can still answer.' : `${app}'s account lets the project's authorized agent decide. You can still answer.`)}">Authorized agent deciding</span>`;
+  if (card.avatar) return ` <span class="chip" title="${esc(card.source?.kind === 'browser' ? 'You let your Authorizer approve actions on this site. You can still answer.' : `${app}'s account lets the project's Authorizer decide. You can still answer.`)}">Authorizer deciding</span>`;
   if (card.personOnly && card.policy && card.policy !== 'ask') return ` <span class="chip" title="${esc(`Never answered without you: ${ELICITATION_PERSON_ONLY[card.personOnly] || 'only you can answer it'}.`)}">Needs you</span>`;
   return '';
 }
@@ -32062,7 +32062,7 @@ async function hydratePersonalBrowser(card) {
       <span class="setting-label mono" title="${esc(site)}">${esc(site)}</span>
       <span class="setting-value"><select class="personal-select" data-site="${esc(site)}" data-site-access aria-label="${esc(`Agents on ${site}`)}">
         <option value="allowed"${rule.access === 'allowed' ? ' selected' : ''}>Allowed</option><option value="blocked"${rule.access === 'blocked' ? ' selected' : ''}>Blocked</option></select>
-        ${toggle(site, 'approvals', rule.approvals === 'avatar', 'A', 'My authorized agent approves sending, buying, deleting and account changes here')}
+        ${toggle(site, 'approvals', rule.approvals === 'avatar', 'A', 'Your Authorizer approves sending, buying, deleting and account changes here (else you do)')}
         ${toggle(site, 'downloads', !!rule.downloads, '↓', 'Allow downloads from this site')}
         ${toggle(site, 'uploads', !!rule.uploads, '↑', 'Let agents upload files here without asking')}</span>
       <span class="setting-actions"><button type="button" class="icon-btn" data-site-forget="${esc(site)}" aria-label="${esc(`Forget ${site}`)}" title="Forget: agents ask again">×</button></span>
@@ -34935,14 +34935,14 @@ function profileWalkthroughRow(userId) {
 const PERSONAL_VISIBILITY = [['organization', 'Visible to my organizations', 'Other members’ tasks see its name, sites and that it is yours (never the secret), and may ask you for it.'],
   ['private', 'Only my tasks', 'Nobody else’s task sees it at all.']];
 const PERSONAL_OWN_TASKS = [['allow', 'My tasks: allow', 'Your own tasks use it without asking.'], ['ask', 'My tasks: ask', 'Your own tasks ask first, too.']];
-const PERSONAL_DECIDES = [['me', 'I decide', 'Requests come to you.'], ['avatar', 'My authorized agent decides', 'Requests go to the authorized agent you chose below for that organization (you can still answer). Without one, they come to you.']];
+const PERSONAL_DECIDES = [['me', 'I decide', 'Requests come to you.'], ['avatar', 'My Authorizer decides', 'Requests go to the Authorizer you chose below for that organization (you can still answer). Without one, they come to you.']];
 // The card's other sections: [id, heading, tip, hydrate(card)], each shown
 // once its kind defines its hydrate function (a function declaration, so it
 // may live beside its kind's other console code): it fills `.personal-<id>`.
 function personalSections() {
   // (`typeof` of a name nothing declares is 'undefined', never an error.)
   return [
-    ['cards', 'Cards', 'Payment cards of your own. Your tasks spend within each task’s budget as you choose; anyone else’s task asks you (or your authorized agent) for every payment, within the card’s limit.',
+    ['cards', 'Cards', 'Payment cards of your own. Your tasks spend within each task’s budget as you choose; anyone else’s task asks you (or your Authorizer) for every payment, within the card’s limit.',
       typeof hydratePersonalCards === 'function' ? hydratePersonalCards : undefined],
     ['apps', 'Apps', 'Your own app accounts (MCP or Composio), in each organization where you connected them.',
       typeof hydratePersonalApps === 'function' ? hydratePersonalApps : undefined],
@@ -34992,7 +34992,7 @@ function personalCard() {
     ${personalSections().map(([id, heading, tip]) => `<div class="personal-section" data-personal="${esc(id)}">
       <div class="section-sub">${esc(heading)} ${policyTip(tip)}</div><div class="setting-rows ruled personal-${esc(id)}">Loading…</div></div>`).join('')}
     <div class="personal-section" data-personal="avatars">
-      <div class="section-sub">My authorized agent ${policyTip('Where an item says “My authorized agent decides”, this authorized agent answers requests for it in that organization. Only your own authorized agents that can review can be chosen.')}</div>
+      <div class="section-sub">My Authorizer ${policyTip('An agent that approves requests for you, where you switch it on: items set to “My Authorizer decides” in that organization. Only your own Authorizers that can review can be chosen.')}</div>
       <div class="setting-rows personal-avatars">Loading…</div>
     </div>
   </div>`;
@@ -35056,9 +35056,9 @@ async function hydratePersonalAvatars() {
   catch (error) { box.innerHTML = `<div class="setting-muted">${esc(plainError(error.message))}</div>`; return; }
   box.innerHTML = organizations.length ? organizations.map((org) => `<div class="setting-row">
     <span class="setting-label">${esc(org.name)}</span>
-    <span class="setting-value">${org.candidates.length ? `<select class="personal-select" data-avatar-org="${esc(org.organizationId)}" aria-label="${esc(`Authorized agent deciding for you in ${org.name}`)}">
+    <span class="setting-value">${org.candidates.length ? `<select class="personal-select" data-avatar-org="${esc(org.organizationId)}" aria-label="${esc(`Authorizer deciding for you in ${org.name}`)}">
       <option value="">None: ask me</option>${org.candidates.map((candidate) => `<option value="${esc(candidate.id)}"${candidate.id === org.avatarId ? ' selected' : ''}>${esc(candidate.name)}${candidate.num != null ? ` #${candidate.num}` : ''}</option>`).join('')}
-    </select>` : `<span class="setting-muted" title="Save a task as an authorized agent that can be forked as a Reviewer, then choose it here.">No authorized agent of yours yet</span>`}</span>
+    </select>` : `<span class="setting-muted" title="Save a task as an Authorizer that can be forked as a Reviewer, then choose it here.">No Authorizer of yours yet</span>`}</span>
   </div>`).join('') : '<div class="queue-empty">No organizations yet.</div>';
   box.querySelectorAll('select[data-avatar-org]').forEach((select) => select.addEventListener('change', async () => {
     select.disabled = true;
@@ -38089,8 +38089,8 @@ const commandLines = (text) => text.split('\n').map((line) => line.trim()).filte
 
 /** What the "Fully autonomous" switches mean (wiki features/autonomy). */
 // The glossary's autonomous project, then what each switch sets up.
-const AUTONOMOUS_TIP = 'Its authorized agent holds Project maintainer in this project. Spending starts at a $50 budget.';
-const AUTONOMOUS_ORGANIZATION_TIP = 'Here the CEO starts and steers every project, and the authorized agent holds Super-administrator. Spending starts at a $50 budget.';
+const AUTONOMOUS_TIP = 'Its Authorizer holds Project maintainer in this project. Spending starts at a $50 budget.';
+const AUTONOMOUS_ORGANIZATION_TIP = 'Here the CEO starts and steers every project, and the Authorizer holds Super-administrator. Spending starts at a $50 budget.';
 
 // New project: the name, the project's GitHub repository, and folded Secrets
 // and Environment — what Project settings holds that a project needs to start.
@@ -40388,7 +40388,7 @@ async function wireTaskPayments(box, projectId, initial, taskId, organizationId)
       box.dispatchEvent(new Event('change', { bubbles: true }));
     }
     box._setCards = next => { cards = next.filter(c => c.status !== 'canceled' && c.status !== 'inactive'); paint(); };
-    // A host filling the whole policy in (forking an authorized agent starts from its cards and budget).
+    // A host filling the whole policy in (forking an Authorizer starts from its cards and budget).
     box._setPolicy = (next) => {
       selected = new Set(next.cardIds ?? cards.map(c => c.id));
       if (next.currency && [...currency.options].some((option) => option.value === next.currency)) currency.value = next.currency;

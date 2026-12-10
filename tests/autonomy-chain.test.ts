@@ -16,19 +16,19 @@ import { newId } from '../src/util/id.js';
  * Autonomy without friction (task #1177): a chain of agents' tasks gets what it
  * needs with nobody asked. A CEO makes task A, A makes sub-task B, and B asks
  * for what A cannot give it — a permission, a vault credential, an app account.
- * Each is decided by an agent — the authorized agent (the Task store's "Approve agent
+ * Each is decided by an agent — the Authorizer (the Task store's "Approve agent
  * requests on your behalf"), or a task up the chain that holds it — and never
  * waits for a person. Real Temporal, activities and gateway; the mock agent
  * acts on a script (KARMAX_MOCK_SCRIPT) that answers each ask as a competent
- * agent would: A's CEO approves what it holds, the authorized agent's forks approve what
+ * agent would: A's CEO approves what it holds, the Authorizer's forks approve what
  * is routed to them.
  *
  * (a) an autonomous organization: its CEO (Super-administrator) works from the
- *     CEO project and makes A in another project, which has no authorized agent of its
+ *     CEO project and makes A in another project, which has no Authorizer of its
  *     own — the organization's decides there.
- * (b) an ordinary project with the store's authorized agent (approves on, callable by
+ * (b) an ordinary project with the store's Authorizer (approves on, callable by
  *     @project) and a CEO a person started with developer authority: nobody in
- *     the chain holds what B asks for, so every request goes to the authorized agent.
+ *     the chain holds what B asks for, so every request goes to the Authorizer.
  */
 describe('autonomy without friction: CEO → A → B, B’s requests decided with no person (real Temporal + gateway, mock agent)', () => {
   let h: Harness;
@@ -90,7 +90,7 @@ describe('autonomy without friction: CEO → A → B, B’s requests decided wit
         tool('request_connection', { toolkit: 'gmail', why: 'Answer customers' }),
         tool('request_permission', { capabilities: ['project:settings:write'], reason: 'Set the shop’s webhook secret' }),
       ].join('\n') },
-      // A task asked to grant what it holds (askTaskToGrant), or an authorized agent's fork asked to decide.
+      // A task asked to grant what it holds (askTaskToGrant), or an Authorizer's fork asked to decide.
       { match: 'platform_request\\(POST, "(/api/permission-requests/[^"]+)", \\{"action": "approve"\\}\\)',
         directives: '@tool platform_request {"method":"POST","path":"{{1}}","body":{"action":"approve"}}' },
       { match: 'POST (/api/permission-requests/\\S+) and body \\{"action":"approve"\\}',
@@ -153,14 +153,14 @@ describe('autonomy without friction: CEO → A → B, B’s requests decided wit
     for (const task of deciders) expect(await h.client.workflow.getHandle(task.id).result()).toMatchObject({ stage: 'done' });
   }
   const humanDecided = (by: string | undefined) => !!by && by.startsWith('user:');
-  /** The authorized agent that made a decision: as its principal, or a task it called in to decide (`_avatarRole: decide`). */
+  /** The Authorizer that made a decision: as its principal, or a task it called in to decide (`_avatarRole: decide`). */
   const forkedBy = async (by: string | undefined) => {
     if (by?.startsWith('avatar:')) return by.slice(7);
     const task = await h.store.getTask(by?.match(/^task-agent:([^:]+):/)?.[1] ?? '');
     return task?.params._avatarRole === 'decide' ? (task.params['agent:do'] as any)?.resumeFrom?.taskId : undefined;
   };
 
-  it('(a) autonomous organization: the CEO grants what it holds, the organization’s authorized agent decides the credential and the app in another project', async () => {
+  it('(a) autonomous organization: the CEO grants what it holds, the organization’s Authorizer decides the credential and the app in another project', async () => {
     const { project: hq } = await h.store.ensureOrganizationCoordinatorProject('org_personal');
     await h.store.setProjectMembership(hq.id, { kind: 'user', userId: 'owner' }, 'owner');
     const owner = await tokenFor('owner', hq.id);
@@ -183,24 +183,24 @@ describe('autonomy without friction: CEO → A → B, B’s requests decided wit
     }, { timeout: 180_000, interval: 1_000 }).toEqual(['granted', 'granted', expect.stringMatching(/^(connecting|active)$/), 'granted'])
       .catch(async (error) => { await dump(hq.id, shop.id); throw error; });
     const d = (await decisions(shop.id))!;
-    // Nobody: the CEO's agent granted the permission it holds; the authorized agent's forks decided the rest.
+    // Nobody: the CEO's agent granted the permission it holds; the Authorizer's forks decided the rest.
     expect(d.permission!.resolution?.by).toMatch(new RegExp(`^task-agent:${autonomy.coordinatorTaskId}:`));
     expect(await forkedBy(d.credential!.resolution?.by)).toBe(autonomy.avatarTaskId);
     expect(d.connection).toMatchObject({ ownerProjectId: shop.id });
     for (const by of [d.permission!.resolution?.by, d.credential!.resolution?.by]) expect(humanDecided(by)).toBe(false);
-    // B2's authorization too: the organization's authorized agent approved it, and B2 runs with it.
+    // B2's authorization too: the organization's Authorizer approved it, and B2 runs with it.
     expect(await forkedBy(d.authorization!.resolution?.by)).toBe(autonomy.avatarTaskId);
     await expect.poll(async () => (await h.store.getTask(d.b2!.id))?.params._authorization, { timeout: 60_000 })
       .toMatchObject({ level: 'maintainer' });
-    // …and holds it in its turn: the authorized agent is in the CEO project, B2 in Shop (#1185 ran with task:escalate only).
+    // …and holds it in its turn: the Authorizer is in the CEO project, B2 in Shop (#1185 ran with task:escalate only).
     await expectB2Holds(d.b2!.id, item.id, hq.id, shop.id);
-    // The organization's authorized agent decided in its own (CEO) project, for tasks of another.
+    // The organization's Authorizer decided in its own (CEO) project, for tasks of another.
     await decidersFinished(hq.id, 3);
-    // The project the CEO made runs itself: its authorized agent decides (active), for every task of it.
+    // The project the CEO made runs itself: its Authorizer decides (active), for every task of it.
     const lab = (await h.store.listProjects()).find((candidate) => candidate.name === 'Lab')!;
     const labJudge = (await projectJudge(h.store, lab.id))!;
     expect(labJudge).toMatchObject({ active: true, duties: { approves: true } });
-    // Its Responder and Reviewer are plain agents: nobody waits for a person, and nobody answers or reviews with the authorized agent's authority.
+    // Its Responder and Reviewer are plain agents: nobody waits for a person, and nobody answers or reviews with the Authorizer's authority.
     expect(await h.store.getSettings(lab.id, '__common__')).toMatchObject({ responder: { kind: 'agent' }, confirm: { layers: [{ kind: 'agent', maxRevisions: 3 }] } });
     expect(labJudge.task.params.avatar).toMatchObject({ callableBy: ['@everyone'] });
     expect(await h.store.taskPersonUserId(labJudge.task.id)).toBe('owner');
@@ -211,7 +211,7 @@ describe('autonomy without friction: CEO → A → B, B’s requests decided wit
       await h.client.workflow.getHandle(id).cancel().catch(() => undefined);
   }, 300_000);
 
-  it('(b) ordinary project with the store’s authorized agent: a developer CEO’s B gets the permission, the credential and the app from the authorized agent', async () => {
+  it('(b) ordinary project with the store’s Authorizer: a developer CEO’s B gets the permission, the credential and the app from the Authorizer', async () => {
     const shop = await project('Firm');
     await h.store.setProjectMembership(shop.id, { kind: 'user', userId: 'owner' }, 'owner');
     const owner = await tokenFor('owner', shop.id);
@@ -246,18 +246,18 @@ describe('autonomy without friction: CEO → A → B, B’s requests decided wit
       await h.client.workflow.getHandle(id).cancel().catch(() => undefined);
   }, 300_000);
 
-  it('(c) escalated up: an authorized agent nothing routes to gets all three of B’s requests from A, which passes them on, and decides them', async () => {
+  it('(c) escalated up: an Authorizer nothing routes to gets all three of B’s requests from A, which passes them on, and decides them', async () => {
     const shop = await project('Studio');
     await h.store.setProjectMembership(shop.id, { kind: 'user', userId: 'owner' }, 'owner');
     const owner = await tokenFor('owner', shop.id);
-    // An ordinary authorized agent (no judge here): nothing is routed to it by itself.
+    // An ordinary Authorizer (no judge here): nothing is routed to it by itself.
     const treasurer = await h.api.createTask(owner, { projectId: shop.id, draft: true, title: 'Treasurer', prompt: 'You decide requests.',
       authorization: { level: 'maintainer', scope: 'projects', projectIds: [shop.id] }, credentialGrants: ['use-credential:*'],
       params: { avatar: { callableBy: ['@project'], roles: ['confirm'] } } });
     const vault = new VaultItems(h.store, h.broker, undefined, 'org_personal');
     const item = await vault.save({ type: 'note', label: 'Payment provider', domains: ['pay.example'], ownerProjectId: shop.id,
       policy: { use: 'ask', reveal: 'never' } });
-    // The organization's authorized agent (scenario a) would decide for this project too: here it approves nothing.
+    // The organization's Authorizer (scenario a) would decide for this project too: here it approves nothing.
     const organizationAvatar = await organizationJudge(h.store, shop.id);
     if (organizationAvatar) await h.api.updateArmedParams(await tokenFor('owner', organizationAvatar.projectId), organizationAvatar.id,
       { judge: { approves: false } }, { keepArmed: false });

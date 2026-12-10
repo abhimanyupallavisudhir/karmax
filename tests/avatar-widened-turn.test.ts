@@ -16,7 +16,7 @@ import type { TaskInput, TaskView } from '../src/domain/types.js';
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); });
 
 /**
- * tavya-error 4d13b46f42765a30 (#1269, 2026-12-07): an authorized agent approved a
+ * tavya-error 4d13b46f42765a30 (#1269, 2026-12-07): an Authorizer approved a
  * person's task working in two more projects. Its decision fork holds no
  * person, so the task's authorization was re-made without a human delegation
  * (`setTaskAuthorization`, principal `avatar:…`). The next turn still minted
@@ -24,10 +24,10 @@ afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); });
  * first project only, and every turn failed with "delegation is scoped to
  * selected projects …". The stored authorization is the task's authority:
  * its delegation, or its having none, is the one a turn mints with — and,
- * since task #1307, an authorized agent's approval keeps it its person's: their
+ * since task #1307, an Authorizer's approval keeps it its person's: their
  * delegation, widened to the approved project.
  */
-describe('a turn after an authorized agent widened its task to more projects', () => {
+describe('a turn after an Authorizer widened its task to more projects', () => {
   it('mints with the stored authorization, never the delegation its workflow started with', async () => {
     vi.spyOn(connectionRuntime, 'prepareConnections').mockResolvedValue([]);
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-avatar-widened-'));
@@ -66,11 +66,11 @@ describe('a turn after an authorized agent widened its task to more projects', (
       const input = { projectId: site.id, title: task.title, prompt: '', project: {}, workflow: 'software-dev',
         grant: started.capabilities, grantPrincipal: 'user:owner', delegationId: started.delegationId } as unknown as TaskInput;
 
-      // The person's authorized agent, which approves for them across the organization.
+      // The person's Authorizer, which approves for them across the organization.
       const avatar = await api.createTask(await session(), { projectId: site.id, workflow: 'just-do', draft: true, title: 'Approver',
         prompt: 'You approve.', authorization: { level: 'maintainer', scope: 'organization' }, params: { avatar: { callableBy: ['@project'] } } });
 
-      // The task's agent asks for Docs too; the authorized agent's decision fork approves.
+      // The task's agent asks for Docs too; the Authorizer's decision fork approves.
       const agent = (await tokens.mint({ taskId: task.id, profileId: 'do', role: 'do', principal: 'user:owner', organizationId: org.id,
         projectIds: [site.id], ceiling: [...started.capabilities, 'task:escalate'], grantorCaps: [...started.capabilities, 'task:escalate'],
         delegationId: started.delegationId })).token;
@@ -87,7 +87,7 @@ describe('a turn after an authorized agent widened its task to more projects', (
         .toBe('granted');
       const widened = (await store.getTask(task.id))!.params._authorization as { principal: string; projectIds: string[]; delegationId?: string };
       // Still the owner's task (task #1307): its own selection, Docs approved beside it, and the
-      // owner's delegation widened to Docs (an authorized agent's fork acts for no person to delegate from).
+      // owner's delegation widened to Docs (an Authorizer's fork acts for no person to delegate from).
       expect(widened).toMatchObject({ principal: 'user:owner', projectIds: [site.id], approvedProjectIds: [docs.id] });
       expect(widened.delegationId).not.toBe(started.delegationId);
       expect(await store.getHumanDelegation(widened.delegationId!)).toMatchObject({ humanUserId: 'owner', projectIds: [site.id, docs.id],

@@ -1,6 +1,6 @@
 /**
  * `tavya personal`: your own logins, keys and payment cards, usable in every
- * organization you belong to, and the authorized agent deciding for them (wiki features/personal-items).
+ * organization you belong to, and the Authorizer deciding for them (wiki features/personal-items).
  * The same routes as Profile → Personal.
  */
 import type { Api } from '../api.js';
@@ -15,12 +15,12 @@ const VISIBLE: Record<string, string> = { org: 'organization', organization: 'or
 export const PERSONAL_HELP = `  personal [list]                        Your own logins and keys (every organization you belong to)
   personal add <name> [--type login|api-key|ssh-key|env|note] [--site <domain>]… [--user <name>]
                [--value <secret>|--file <path>|stdin]   Add one (visible to your organizations unless --private)
-  personal share <id> [--visible org|private] [--own allow|ask] [--decides me|authorized-agent] [--unshare <user id>]
+  personal share <id> [--visible org|private] [--own allow|ask] [--decides me|authorizer] [--unshare <user id>]
   personal show <id>                     Print its secret (you yourself, not an agent acting for you)
   personal rm <id>                       Delete it; tasks using it lose it at once
-  personal authorized-agent [<organization> <task id>|none]   The authorized agent deciding for your items there
+  personal authorizer [<organization> <task id>|none]   The Authorizer deciding for your items there
   personal apps [list]                   Your own app accounts, in each organization where you connected them
-  personal apps share <id> [--visible org|private] [--own allow|ask] [--decides me|authorized-agent] [--unshare <user id>]
+  personal apps share <id> [--visible org|private] [--own allow|ask] [--decides me|authorizer] [--unshare <user id>]
   personal managers [list]               Your linked password managers (1Password, Bitwarden)
   personal managers link 1password [--name <label>] < token      A service account token, on stdin
   personal managers link bitwarden --bitwarden-org <id> [--region us|eu] [--name <label>] < token
@@ -33,7 +33,7 @@ export const PERSONAL_HELP = `  personal [list]                        Your own 
   personal cards [list]                  Your own payment cards (every organization you belong to)
   personal cards add <name> --limit <amount> [--currency usd] [--private]
                card details on stdin: "<number> <cvc> <MM/YYYY>"   Register one you hold; its limit is your budget for it
-  personal cards share <id> [--visible org|private] [--own allow|ask] [--decides me|authorized-agent] [--unshare <user id>]
+  personal cards share <id> [--visible org|private] [--own allow|ask] [--decides me|authorizer] [--unshare <user id>]
   personal cards limit <id> <amount>     Change your budget for it
   personal cards rm <id>                 Remove it; tasks using it lose it at once
   personal cards approve|deny <payment request id> [--always]   Decide a payment someone's task asks of your card
@@ -55,9 +55,9 @@ function sharingFlags(flags: Record<string, any>, people?: Record<string, string
   }
   return sharing;
 }
-/** `--decides authorized-agent` is the API's `avatar` (its old word, also accepted). */
-export const decider = (value: string) => value === 'authorized-agent' ? 'avatar' : value;
-const sharingText = (sharing: PersonalItem['sharing']) => `${sharing.visibility === 'private' ? 'only your tasks' : 'visible to your organizations'}, your tasks ${sharing.ownTasks}, ${sharing.decides === 'avatar' ? 'your authorized agent decides' : 'you decide'}`;
+/** `--decides authorizer` is the API's `avatar` (as are the old words `authorized-agent` and `avatar`). */
+export const decider = (value: string) => ['authorizer', 'authorized-agent'].includes(value) ? 'avatar' : value;
+const sharingText = (sharing: PersonalItem['sharing']) => `${sharing.visibility === 'private' ? 'only your tasks' : 'visible to your organizations'}, your tasks ${sharing.ownTasks}, ${sharing.decides === 'avatar' ? 'your Authorizer decides' : 'you decide'}`;
 
 /** `tavya personal apps`: your own app accounts (wiki features/personal-items § App connections). */
 async function personalApps(api: Api, args: string[], out: Output, flags: Record<string, any>): Promise<void> {
@@ -66,12 +66,12 @@ async function personalApps(api: Api, args: string[], out: Output, flags: Record
     const apps = await api.get<PersonalApp[]>('/api/user/connections');
     return out.result(apps, apps.length ? table([['ID', 'APP', 'ORGANIZATION', 'VISIBLE', 'MY TASKS', 'DECIDES', 'ALWAYS FOR'],
       ...apps.map((app) => [app.id, app.label, app.organizationName, app.sharing.visibility === 'private' ? 'only mine' : 'organization',
-        app.sharing.ownTasks, app.sharing.decides === 'avatar' ? 'my authorized agent' : 'me',
+        app.sharing.ownTasks, app.sharing.decides === 'avatar' ? 'my Authorizer' : 'me',
         Object.keys(app.sharing.people ?? {}).map((person) => app.peopleNames?.[person] ?? person).join(', ') || '—'])])
       : 'No app accounts of yours yet: connect one in Settings → Connected apps.');
   }
   if (action === 'share') {
-    if (!id) throw new CliError('usage: tavya personal apps share <id> [--visible org|private] [--own allow|ask] [--decides me|authorized-agent] [--unshare <user id>]', EXIT.usage);
+    if (!id) throw new CliError('usage: tavya personal apps share <id> [--visible org|private] [--own allow|ask] [--decides me|authorizer] [--unshare <user id>]', EXIT.usage);
     const prior = flags.unshare ? (await api.get<PersonalApp[]>('/api/user/connections')).find((app) => app.id === id) : undefined;
     if (flags.unshare && !prior) throw new CliError(`no app account ${id} of yours`, EXIT.usage);
     const saved = await api.request<PersonalApp>('PATCH', `/api/user/connections/${encodeURIComponent(id)}`, { sharing: sharingFlags(flags, prior?.sharing.people) });
@@ -98,12 +98,12 @@ const shown = (minor: number, currency = 'usd') => {
 
 async function cards(api: Api, args: string[], out: Output, flags: Record<string, any>): Promise<void> {
   const [action = 'list', id, value] = args;
-  const sharingWords = (card: PersonalCard) => `${card.sharing.visibility === 'private' ? 'only your tasks' : 'visible to your organizations'}, your tasks ${card.sharing.ownTasks}, ${card.sharing.decides === 'avatar' ? 'your authorized agent decides' : 'you decide'}`;
+  const sharingWords = (card: PersonalCard) => `${card.sharing.visibility === 'private' ? 'only your tasks' : 'visible to your organizations'}, your tasks ${card.sharing.ownTasks}, ${card.sharing.decides === 'avatar' ? 'your Authorizer decides' : 'you decide'}`;
   if (action === 'list' || action === 'ls') {
     const list = await api.get<PersonalCard[]>('/api/user/cards');
     return out.result(list, list.length ? table([['ID', 'NAME', 'CARD', 'LIMIT', 'LEFT', 'VISIBLE', 'MY TASKS', 'DECIDES', 'ALWAYS FOR'],
       ...list.map((card) => [card.id, card.label, card.last4 ? `•••• ${card.last4}` : '—', shown(card.cap, card.currency), shown(card.remaining, card.currency),
-        card.sharing.visibility === 'private' ? 'only mine' : 'organizations', card.sharing.ownTasks, card.sharing.decides === 'avatar' ? 'my authorized agent' : 'me',
+        card.sharing.visibility === 'private' ? 'only mine' : 'organizations', card.sharing.ownTasks, card.sharing.decides === 'avatar' ? 'my Authorizer' : 'me',
         Object.keys(card.sharing.people ?? {}).map((person) => card.peopleNames?.[person] ?? person).join(', ') || '—'])]) : 'No cards yet.');
   }
   if (action === 'add') {
@@ -120,7 +120,7 @@ async function cards(api: Api, args: string[], out: Output, flags: Record<string
     return out.result(created, `Added ${created.label} (${created.id}), limit ${shown(created.cap, created.currency)}.`);
   }
   if (action === 'share') {
-    if (!id) throw new CliError('usage: tavya personal cards share <id> [--visible org|private] [--own allow|ask] [--decides me|authorized-agent] [--unshare <user id>]', EXIT.usage);
+    if (!id) throw new CliError('usage: tavya personal cards share <id> [--visible org|private] [--own allow|ask] [--decides me|authorizer] [--unshare <user id>]', EXIT.usage);
     const sharing: Record<string, unknown> = {};
     if (flags.visible) { sharing.visibility = VISIBLE[String(flags.visible)]; if (!sharing.visibility) throw new CliError('--visible is org or private', EXIT.usage); }
     if (flags.own) sharing.ownTasks = String(flags.own);
@@ -164,7 +164,7 @@ export async function personal(api: Api, args: string[], out: Output, flags: Rec
     const items = await api.get<PersonalItem[]>('/api/user/vault/items');
     return out.result(items, items.length ? table([['ID', 'NAME', 'TYPE', 'SITES', 'VISIBLE', 'MY TASKS', 'DECIDES', 'ALWAYS FOR'],
       ...items.map((item) => [item.id, item.label, item.type, (item.domains ?? []).join(',') || '—', item.sharing.visibility === 'private' ? 'only mine' : 'organizations',
-        item.sharing.ownTasks, item.sharing.decides === 'avatar' ? 'my authorized agent' : 'me',
+        item.sharing.ownTasks, item.sharing.decides === 'avatar' ? 'my Authorizer' : 'me',
         Object.keys(item.sharing.people ?? {}).map((id) => item.peopleNames?.[id] ?? id).join(', ') || '—'])]) : 'No personal items yet.');
   }
   if (action === 'add') {
@@ -182,7 +182,7 @@ export async function personal(api: Api, args: string[], out: Output, flags: Rec
   }
   const [id] = rest;
   if (action === 'share') {
-    if (!id) throw new CliError('usage: tavya personal share <id> [--visible org|private] [--own allow|ask] [--decides me|authorized-agent] [--unshare <user id>]', EXIT.usage);
+    if (!id) throw new CliError('usage: tavya personal share <id> [--visible org|private] [--own allow|ask] [--decides me|authorizer] [--unshare <user id>]', EXIT.usage);
     const item = flags.unshare ? (await api.get<PersonalItem[]>('/api/user/vault/items')).find((candidate) => candidate.id === id) : undefined;
     if (flags.unshare && !item) throw new CliError(`no personal item ${id}`, EXIT.usage);
     const saved = await api.post<PersonalItem>('/api/user/vault/items', { id, sharing: sharingFlags(flags, item?.sharing.people) });
@@ -198,20 +198,20 @@ export async function personal(api: Api, args: string[], out: Output, flags: Rec
     await api.request('DELETE', `/api/user/vault/items/${encodeURIComponent(id)}`);
     return out.result({ deleted: id }, `Deleted ${id}.`);
   }
-  if (['authorized-agent', 'authorized-agents', 'avatar', 'avatars'].includes(action)) {
+  if (['authorizer', 'authorizers', 'authorized-agent', 'authorized-agents', 'avatar', 'avatars'].includes(action)) {
     const [organizationId, avatarId] = rest;
     if (organizationId) {
-      if (!avatarId) throw new CliError('usage: tavya personal authorized-agent <organization id> <task id>|none', EXIT.usage);
+      if (!avatarId) throw new CliError('usage: tavya personal authorizer <organization id> <task id>|none', EXIT.usage);
       await api.request('PUT', '/api/user/personal-avatars', { organizationId, avatarId: avatarId === 'none' ? null : avatarId });
     }
     const { organizations } = await api.get<{ organizations: Array<{ organizationId: string; name: string; avatarId: string | null;
       candidates: Array<{ id: string; name: string }> }> }>('/api/user/personal-avatars');
-    return out.result(organizations, table([['ORGANIZATION', 'DECIDES FOR YOU', 'YOUR AVATĀRS'],
+    return out.result(organizations, table([['ORGANIZATION', 'DECIDES FOR YOU', 'YOUR AUTHORIZERS'],
       ...organizations.map((org) => [`${org.name} (${org.organizationId})`, org.candidates.find((c) => c.id === org.avatarId)?.name ?? 'you',
         org.candidates.map((c) => `${c.name} (${c.id})`).join(', ') || '—'])]));
   }
   if (action === 'managers' || action === 'manager') return managers(api, rest, out, flags);
-  throw new CliError(`unknown personal command "${action}" (list, add, share, show, rm, authorized-agent, apps, cards, managers)`, EXIT.usage);
+  throw new CliError(`unknown personal command "${action}" (list, add, share, show, rm, authorizer, apps, cards, managers)`, EXIT.usage);
 }
 
 interface ManagerLink { id: string; kind: string; label: string; createdAt: number; bitwarden?: { organizationId: string; region: string } }

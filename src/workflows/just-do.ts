@@ -64,7 +64,7 @@ const cancellationAwareTurns = proxyActivities<coreActivities>({
 const coord = proxyActivities<coordinatorActivities>({ startToCloseTimeout: '30s' });
 /** A full provider limit (`world-capacity`) at Setup or a turn waits for room,
  * as software-dev's stages do (failures.ts CAPACITY_WAIT_MS), and asks a person
- * once a day of it is spent, instead of failing the task at once: an authorized agent's
+ * once a day of it is spent, instead of failing the task at once: an Authorizer's
  * decide call failed so and left its request pending for good (#1208). */
 const JUST_DO_WAITS_FOR_CAPACITY = 'just-do-waits-for-capacity-v1';
 /** A turn whose model provider was unavailable waits and continues (failures.ts PROVIDER_WAIT_MS). */

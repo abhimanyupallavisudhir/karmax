@@ -300,7 +300,7 @@ describe('sites and actions', () => {
     expect(await f.run(own.id, 'click', { uid: '7' })).toMatchObject({ status: 'waiting' });
     expect((await f.service.log('ada')).map((e) => e.outcome)).toEqual(expect.arrayContaining(['approved', 'asked']));
   });
-  it('on a site where the person chose so, their authorized agent decides actions — never sites or sharing', async () => {
+  it('on a site where the person chose so, their Authorizer decides actions — never sites or sharing', async () => {
     const f = await fixture();
     const own = await f.task('ada');
     await f.service.setSite('ada', 'example.com', { access: 'allowed', approvals: 'avatar' }, 'user:ada');

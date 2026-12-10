@@ -69,7 +69,7 @@ describe('the canary report', () => {
 
   it('quarantines only the failure an entry names (`when`): any other failure of that scenario still fails the run', () => {
     const quarantine = { 'avatar-chain': { reason: 'decide fork fails on a full E2B (#1229)', when: UNPLACED_AVATAR_CALL } };
-    const stuck = { ...result('avatar-chain', 'failed', 'C runs with it'), error: `${UNPLACED_AVATAR_CALL} (Organization authorized agent: decide authorization request); C never reported what it holds (stage setup, status waiting)` };
+    const stuck = { ...result('avatar-chain', 'failed', 'C runs with it'), error: `${UNPLACED_AVATAR_CALL} (Organization Authorizer: decide authorization request); C never reported what it holds (stage setup, status waiting)` };
     stuck.steps[1]!.error = stuck.error;
     const known = summarize([result('land-single', 'passed'), stuck], quarantine);
     expect(known.state).toBe('success');
@@ -99,11 +99,11 @@ describe('the canary report', () => {
     if (entries.resize) expect(entries.resize.when).toBe(REDONE_AFTER_RESUME);
   });
 
-  // Run 47285570106: B replied APP=no while its app request was still open; the authorized agent approved it seconds later,
+  // Run 47285570106: B replied APP=no while its app request was still open; the Authorizer approved it seconds later,
   // and B, woken by that, would have reported again. The step judged B's first line and failed.
   it('judges what B holds by its latest report, not its first', () => {
     const said = (...texts: string[]) => texts.map((text) => ({ role: 'agent', text }));
-    expect(chainReport(said('Waiting on the authorized agent\'s decision.'))).toBeUndefined();
+    expect(chainReport(said('Waiting on the Authorizer\'s decision.'))).toBeUndefined();
     const early = chainReport(said('PERMISSION=yes CREDENTIAL=yes APP=no\n\nThe DeepWiki connection request is still open'));
     expect(early).toMatchObject({ missing: ['APP'] });
     expect(early.line).toContain('APP=no');
@@ -210,7 +210,7 @@ describe('the canary report', () => {
 
   // Deploy run 47800878487: every run's "Canary shop key" stayed behind, as its delete named no organization and was
   // refused (403) in silence. With 24 of them, B's list_credentials {query: "Canary shop key"} (20 matches, by label)
-  // left out its own, and B reported CREDENTIAL=no although the authorized agent had approved it.
+  // left out its own, and B reported CREDENTIAL=no although the Authorizer had approved it.
   it('avatar-chain deletes its vault item within the organization, and B checks it without a search', async () => {
     const cleanups: { what: string; undo: () => Promise<unknown>; keep: boolean }[] = [];
     const deleted: { route: string; options: unknown }[] = [];

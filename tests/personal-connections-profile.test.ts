@@ -86,7 +86,7 @@ describe('tavya personal apps (the CLI signed in as the person)', () => {
     expect(listed.stdout).toMatch(/Lab mail\s+Lab/);
     const shared = await tavya(['personal', 'apps', 'share', here, '--visible', 'private', '--own', 'ask', '--decides', 'avatar']);
     expect(shared.code, shared.stderr).toBe(0);
-    expect(shared.stdout).toMatch(/Acme mail \(Acme\): only your tasks, your tasks ask, your authorized agent decides/);
+    expect(shared.stdout).toMatch(/Acme mail \(Acme\): only your tasks, your tasks ask, your Authorizer decides/);
     expect((await tavya(['personal', 'apps', '--json'])).stdout).toContain('"visibility": "private"');
     expect((await tavya(['personal', 'apps', 'share', here, '--visible', 'org', '--own', 'allow', '--decides', 'me'])).code).toBe(0);
     expect((await tavya(['personal', 'apps', 'share'])).code).not.toBe(0);
