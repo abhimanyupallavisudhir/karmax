@@ -258,7 +258,8 @@ describe('landing an agent\'s branch', () => {
     f.write('a.txt', lines('a').replace('a2\n', 'main\'s a2\n'));
     f.write('b.txt', 'not overlapping\n');
     const landed = await f.activities.landAgentCheckout({ ...f.args, agent: 'agent-1', label: 'Agent 1' });
-    expect(landed).toEqual({ state: 'landed', files: ['a.txt'], keptEdits: true });
+    // The commit that keeps them is named, so the main agent can be told where its edits went.
+    expect(landed).toEqual({ state: 'landed', files: ['a.txt'], keptEdits: true, kept: [{ repo: expect.any(String), sha: f.git(['rev-parse', 'HEAD^1']) }] });
     expect(f.git(['log', '-2', '--format=%s'])).toBe("Agent 1's work\nAgent's uncommitted edits, kept before Agent 1's work landed");
     expect(f.read('a.txt')).toContain('main\'s a2');
     expect(f.read('a.txt')).toContain('agent\'s a18');

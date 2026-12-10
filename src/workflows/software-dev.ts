@@ -74,6 +74,7 @@ import {
   AgentCheckout,
   AgentSettle,
   AgentLanded,
+  ShareGuardOverwrite,
   TaskShipment,
   ShipBranchRequest,
   ShipBranchOutcome,
@@ -156,6 +157,13 @@ const AGENT_TURN_START_TO_CLOSE = '30 days';
 const agentCheckouts = proxyActivities<AgentCheckoutActivities>({
   startToCloseTimeout: '30 minutes',
   retry: { maximumAttempts: 3, initialInterval: '5s' },
+});
+// The share guard's watch: a long poll that heartbeats; cancelled when fewer
+// than two agents work.
+const shareGuards = proxyActivities<AgentCheckoutActivities>({
+  startToCloseTimeout: '15 minutes',
+  heartbeatTimeout: '1 minute',
+  retry: { maximumAttempts: 2, initialInterval: '5s' },
 });
 const turns = proxyActivities<coreActivities>({
   startToCloseTimeout: AGENT_TURN_START_TO_CLOSE,
@@ -587,6 +595,10 @@ const PARTICIPANT_WAITS = 'software-dev-participant-waits-v1';
  * each in its own checkout (wiki planned/concurrent-agents). Read once, at the
  * run's start, and only when its input asks for it (`concurrent-agents` flag). */
 const CONCURRENT_AGENTS = 'software-dev-concurrent-agents-v1';
+/** While two or more agents work at once, the share guard watches the task's
+ * writable project data and both agents hear of a cross-agent overwrite
+ * (wiki planned/concurrent-agents § Data, part C). */
+const SHARE_GUARD = 'software-dev-share-guard-v1';
 /** A concurrent agent's second (or later) live turn starts only with this much
  * free memory in the world (wiki planned/concurrent-agents § Decided 3). */
 const LINE_MIN_FREE_MB = 1500;
@@ -644,6 +656,14 @@ export function silentTurn(turn: { output?: string; raise?: unknown; wait?: unkn
 const quietNotice = (m: Message): boolean => m.id.startsWith(QUIET_NOTICE);
 /** "1 file", "3 files". */
 const filesText = (count: number): string => `${count} file${count === 1 ? '' : 's'}`;
+/** The main agent's uncommitted edits were committed for it so an agent's
+ * work could land: where they are now (short sha, per repository). */
+function keptEditsNotice(label: string, kept: Array<{ repo: string; sha: string }>): string {
+  const where = kept.length > 1 ? kept.map((one) => `${one.repo}: ${one.sha.slice(0, 10)}`).join(', ')
+    : kept[0] ? kept[0].sha.slice(0, 10) : '';
+  return `Your uncommitted edits overlapped ${label}'s work, so they were committed for you before it landed${where ? ` (${where})` : ''}, `
+    + `with the merge of ${label}'s work on top: \`git diff\` no longer shows them; \`git show${kept.length === 1 ? ` ${kept[0]!.sha.slice(0, 10)}` : ''}\` does.`;
+}
 const clip = (text: string, max: number) => text.length > max ? `${text.slice(0, max)}…` : text;
 /** The same checkouts at the same commits. */
 const sameHeads = (a: Record<string, string>, b: Record<string, string>): boolean =>
@@ -4090,6 +4110,7 @@ async function softwareDevImpl(
           worldHandle: world as any,
           ...turnMessages(msgs, 'do'),
           ...(concurrentAgents && peersOf(MAIN_AGENT) ? { peers: peersOf(MAIN_AGENT) } : {}),
+          ...(concurrentAgents ? { concurrent: true } : {}),
           session: resume,
           ...(carryFrom ? { sessionHome: carryFrom } : {}),
           deliveredMessages: resume ? seen : 0,
@@ -4757,6 +4778,7 @@ async function softwareDevImpl(
           task: turnTask,
           ...(line?.checkout ? { agentCheckout: line.checkout } : {}),
           ...(peers ? { peers } : {}),
+          ...(concurrentAgents ? { concurrent: true } : {}),
           bindings: {
             participant: participantLabel(key),
             agentInstructions: agentInstructions(prompt),
@@ -4912,6 +4934,80 @@ async function softwareDevImpl(
       linesVersion++;
       void runLine(line);
     }
+  }
+
+  /** Turns working now: the main line's and each called-in agent's. */
+  function liveTurns(): number {
+    return mainLineTurns + [...lines.values()].filter((line) => line.live).length;
+  }
+
+  /** The share guard (part C): on while two or more turns are live, over the
+   * task's writable project data. What it sees reaches both agents as a quiet
+   * notice. Fail-open: a world where it cannot run (no root, no fanotify)
+   * shares data unguarded — the turns' prompts say so. */
+  async function guardSharedData(): Promise<void> {
+    for (;;) {
+      await condition(() => cancelled || (liveTurns() >= 2 && !!world));
+      if (cancelled) return;
+      let offset = -1;
+      let over = false;
+      let state: string | undefined;
+      guardOn = true;
+      const scope = new CancellationScope();
+      const watching = scope.run(async () => {
+        while (!cancelled && world) {
+          const seen = await shareGuards.watchShareGuard({ taskId, worldHandle: world as WorldHandle, offset });
+          offset = seen.offset;
+          state = seen.state;
+          for (const overwrite of seen.overwrites) noteOverwrite(overwrite);
+          if (seen.overwrites.length) await publish();
+          if (seen.state !== 'running') {
+            if (seen.state === 'unavailable') log.info('share guard unavailable', { reason: seen.reason });
+            return;
+          }
+        }
+      }).catch((error) => {
+        if (!isCancellation(error)) log.warn('share guard failed', { e: String(error) });
+      }).finally(() => { over = true; });
+      await condition(() => cancelled || liveTurns() < 2 || over);
+      if (!over) scope.cancel();
+      await watching;
+      if (state === 'none' || state === 'unavailable') guardOn = false;
+      else {
+        // What it saw since the last watch returned (the stretch may end between two reads).
+        for (const overwrite of await stopShareGuard(offset)) noteOverwrite(overwrite);
+        await publish();
+      }
+      // It could not run: not again until this stretch of overlap ends.
+      await condition(() => cancelled || liveTurns() < 2);
+    }
+  }
+
+  /** Whether the share guard may be running (a stretch of overlap began). */
+  let guardOn = false;
+  /** Stop the share guard: its supervisor unmounts the data's bind mounts. */
+  async function stopShareGuard(offset = -1): Promise<ShareGuardOverwrite[]> {
+    if (!guardOn || !world) return [];
+    guardOn = false;
+    const handle = world as WorldHandle;
+    return (await CancellationScope.nonCancellable(() => shareGuards.stopShareGuard({ taskId, worldHandle: handle, offset }))
+      .catch(() => undefined))?.overwrites ?? [];
+  }
+
+  /** Agent `opener` opened for writing a file agent `writer` wrote: both hear
+   * it, quietly (live if working, else at their next turn). */
+  function noteOverwrite(overwrite: ShareGuardOverwrite): void {
+    const known = (key: string) => key === MAIN_AGENT || participantKeys().includes(key);
+    const to = [...new Set([overwrite.writer, overwrite.opener])].filter(known);
+    if (!to.length) return;
+    const root = (world as WorldHandle | undefined)?.root?.replace(/\/+$/, '') ?? '';
+    const shown = (file: string) => root && file.startsWith(`${root}/`) ? file.slice(root.length + 1) : file;
+    const writer = known(overwrite.writer) ? participantLabel(overwrite.writer) : overwrite.writer;
+    const opener = known(overwrite.opener) ? participantLabel(overwrite.opener) : overwrite.opener;
+    msgs.push({ id: `${QUIET_NOTICE}shared-${msgs.length}`, role: 'system', to: to.map(agentSelector), ts: Date.now(),
+      text: `${opener} is writing \`${shown(overwrite.path)}\`, which ${writer} wrote: `
+        + (overwrite.kept && overwrite.shelf ? `${writer}'s version is kept at \`${shown(overwrite.shelf)}\`.`
+          : `${writer}'s version was not kept (${overwrite.reason || 'not in time'}).`) });
   }
 
   /** The next agent to start on a line: called, not on one, not held by its
@@ -5139,6 +5235,10 @@ async function softwareDevImpl(
         changedFilesStale = true;
         msgs.push({ id: `landed-${msgs.length}`, role: 'system', to: [], ts: Date.now(),
           text: `${label}'s work landed · ${filesText(landed.files.length)}` });
+        // Its uncommitted edits went into a commit it did not make: say where,
+        // before it looks for them in `git diff` (read at its next turn).
+        if (landed.keptEdits) msgs.push({ id: `${QUIET_NOTICE}kept-${msgs.length}`, role: 'system', to: [agentSelector(MAIN_AGENT)], ts: Date.now(),
+          text: keptEditsNotice(label, landed.kept ?? []) });
       } else if (landed?.state === 'conflict') handBack(key, landed.files, landed.conflicts ?? [], branch);
       else if (landed) delete landings[key];
       linesVersion++;
@@ -5158,6 +5258,8 @@ async function softwareDevImpl(
     }
     agentQueue = agentQueue.filter((key) => !lineAgent(key));
     if (lines.size) await condition(() => !lines.size, '2 minutes');
+    // Nothing works beside anything now: the guard goes too (its lease would end it later).
+    await stopShareGuard();
     const unlanded = Object.entries(landings).filter(([, landing]) => landing.files > 0);
     if (unlanded.length && why === 'landed') msgs.push({ id: `unlanded-${msgs.length}`, role: 'system', to: [], ts: Date.now(),
       text: unlanded.map(([key, landing]) => `${participantLabel(key)}'s work did not land: it stays on ${landing.branch ?? 'its branch'}.`).join('\n') });
@@ -6666,6 +6768,7 @@ Inspect the complete current diff and specifically compare its delta from the re
   let pullRequestsSettled = false;
   // Concurrent agents start on their own lines from here on, as they are called.
   if (concurrentAgents) void dispatchLines();
+  if (concurrentAgents && patched(SHARE_GUARD)) void guardSharedData();
   proposalCycle: for (;;) {
   // ── Do ⇄ Needs input ⇒ PR ⇄ Review ──
   if (!restoredReviewApproved

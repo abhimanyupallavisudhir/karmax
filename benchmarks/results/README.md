@@ -26,6 +26,12 @@ active tenants) and its cause. Each run has a directory `load-<label>-<date>/`:
   `sut-setup.log`, `world-prepare.log`, `world-setup.log`, `driver.log`, `containers-at-end.txt`,
   `sandboxes-at-end.txt` and `kernel-oom.txt`.
 
+## Share guard (tests/share-guard.test.ts)
+
+[share-guard-2026-12-10.json](share-guard-2026-12-10.json): what an open in a guarded data folder costs
+(wiki `planned/concurrent-agents` § Decided 4, part C) — 37.3 µs against 1.1 µs unguarded on an E2B
+sandbox, of which ~33 µs is the kernel's permission round trip itself.
+
 ## Ready images (tests/ready-image-live.test.ts)
 
 `ready-image-live-<MB>mb-<date>.json`: a project's image built on the real E2B (this repository, tavya's install

@@ -13,6 +13,7 @@ export type {
   AgentCheckout,
   AgentSettle,
   AgentLanded,
+  ShareGuardOverwrite,
   TaskView,
   AccountWaitReason,
   Stage,

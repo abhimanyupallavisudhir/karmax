@@ -6,7 +6,7 @@ import { bootHarness, type Harness } from './helpers/harness.js';
 import { TASK_QUEUE } from '../src/temporal/config.js';
 import { newId } from '../src/util/id.js';
 import { input, view } from './helpers/pipeline-harness.js';
-import type { AgentCheckout, AgentLanded, AgentSettle } from '../src/domain/types.js';
+import type { AgentCheckout, AgentLanded, AgentSettle, ShareGuardOverwrite } from '../src/domain/types.js';
 
 /**
  * Concurrent agents, the workflow's side (wiki planned/concurrent-agents):
@@ -21,7 +21,7 @@ describe('concurrent agents: the workflow (real Temporal, mock agents, stand-in 
   let h: Harness;
   /** What each stand-in answers next, and what it was asked. */
   // Keyed by task: a cancelled task of an earlier test may still be ending.
-  type Script = { settle: AgentSettle[]; land: AgentLanded[]; freeMb?: number; prepareFails?: boolean };
+  type Script = { settle: AgentSettle[]; land: AgentLanded[]; freeMb?: number; prepareFails?: boolean; overwrites?: ShareGuardOverwrite[] };
   const scripts = new Map<string, Script>();
   const calls: Array<{ taskId: string; name: string; agent: string; at: number; from?: string }> = [];
   const script = (taskId: string, over: Partial<Script> = {}): Script => {
@@ -50,6 +50,13 @@ describe('concurrent agents: the workflow (real Temporal, mock agents, stand-in 
         },
         async releaseAgentCheckout() {},
         async worldFreeMemory(args) { return { freeMb: of(args.taskId).freeMb }; },
+        // The share guard (part C) as the workflow sees it: what it saw, then nothing to guard.
+        async watchShareGuard(args) {
+          calls.push({ taskId: args.taskId, name: 'guard', agent: '', at: Date.now() });
+          const seen = of(args.taskId).overwrites?.splice(0) ?? [];
+          return seen.length ? { state: 'running', offset: 1, overwrites: seen } : { state: 'none', offset: 0, overwrites: [] };
+        },
+        async stopShareGuard(args) { calls.push({ taskId: args.taskId, name: 'guard-stop', agent: '', at: Date.now() }); return { overwrites: [] }; },
       },
     });
   }, 60_000);
@@ -187,6 +194,53 @@ describe('concurrent agents: the workflow (real Temporal, mock agents, stand-in 
     expect(landedAt).toBeGreaterThanOrEqual(mainReply.ts - 50);
     await finish(handle);
   }, 60_000);
+
+  it('when the main agent\'s uncommitted edits were committed so an agent\'s work could land, its next turn is told the commit', async () => {
+    const repo = await h.makeRepo('kept');
+    const taskId = newId('task');
+    const sha = '0123456789abcdef0123456789abcdef01234567';
+    script(taskId, { settle: [{ state: 'clean', files: ['a.txt'] }],
+      land: [{ state: 'landed', files: ['a.txt'], keptEdits: true, kept: [{ repo: 'repo', sha }] }] });
+    const handle = await start(taskId, input({ taskId, repo, title: 'Kept', prompt: 'Work.\n@sleep 4000\n@write a.txt :: x' }));
+    await expect.poll(async () => (await view(handle)).agentTurn?.state, { timeout: 20_000 }).toBe('running');
+    await callAgent1(handle, 'Edit a too.');
+    await expect.poll(async () => (await view(handle)).messages.some((m: any) => m.text === "Agent 1's work landed · 1 file"), { timeout: 30_000 }).toBe(true);
+    let v = await view(handle);
+    const notice = v.messages.find((m: any) => m.role === 'system' && m.text.startsWith('Your uncommitted edits'));
+    expect(notice.to).toEqual(['agent:do']);
+    expect(notice.text).toBe("Your uncommitted edits overlapped Agent 1's work, so they were committed for you before it landed (0123456789), "
+      + "with the merge of Agent 1's work on top: `git diff` no longer shows them; `git show 0123456789` does.");
+    // Quiet: it does not wake the main agent; its next turn reads it.
+    await expect.poll(async () => (await view(handle)).stage, { timeout: 30_000 }).toBe('review');
+    await say(handle, { id: newId('m'), role: 'user', author: 'user:ann', authorLabel: 'Ann', ts: Date.now(), text: 'What changed?\n@heard', to: ['agent:do'] });
+    await expect.poll(async () => (await view(handle)).messages.filter((m: any) => m.role === 'agent' && !m.author).at(-1)?.text ?? '', { timeout: 30_000 })
+      .toContain('committed for you before it landed (0123456789)');
+    v = await view(handle);
+    expect(v.messages.filter((m: any) => m.text?.startsWith('Your uncommitted edits'))).toHaveLength(1);
+    await finish(handle);
+  }, 90_000);
+
+  it('the share guard runs while two turns are live; both agents hear of an overwrite, quietly', async () => {
+    const repo = await h.makeRepo('guard');
+    const taskId = newId('task');
+    script(taskId, { overwrites: [{ kind: 'overwrite', at: Date.now(), path: '/data/fit.json', writer: 'agent-1', opener: 'do', kept: true,
+      shelf: '/data/.shelf/fit.json' }] });
+    const handle = await start(taskId, input({ taskId, repo, title: 'Guard', prompt: 'Work.\n@sleep 6000\n@write a.txt :: x' }));
+    await expect.poll(async () => (await view(handle)).agentTurn?.state, { timeout: 20_000 }).toBe('running');
+    // One live turn: no guard.
+    expect(callsOf(taskId).some((c) => c.name === 'guard')).toBe(false);
+    await callAgent1(handle, 'Fit.\n@sleep 2000');
+    await expect.poll(async () => (await view(handle)).messages.find((m: any) => m.id.startsWith('prn-shared'))?.to, { timeout: 20_000 })
+      .toEqual(['agent:agent-1', 'agent:do']);
+    const v = await view(handle);
+    expect(v.messages.find((m: any) => m.id.startsWith('prn-shared')).text)
+      .toBe("Agent is writing `/data/fit.json`, which Agent 1 wrote: Agent 1's version is kept at `/data/.shelf/fit.json`.");
+    expect(callsOf(taskId).filter((c) => c.name === 'guard').length).toBeGreaterThanOrEqual(1);
+    await expect.poll(async () => (await view(handle)).stage, { timeout: 30_000 }).toBe('review');
+    // Fewer than two live turns: the watch ended; it said there was nothing to guard after the overwrite, so nothing to stop.
+    expect(callsOf(taskId).filter((c) => c.name === 'guard').length).toBe(2);
+    await finish(handle);
+  }, 90_000);
 
   it('a conflict goes back to the agent whose work lands, which resolves it in another turn', async () => {
     const repo = await h.makeRepo('conflict');

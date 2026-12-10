@@ -535,6 +535,7 @@ export async function landAgentWorktrees(world: World, agent: string, label: str
     return { state: 'nothing', files: [] };
   }
   let keptEdits = false;
+  const kept: Array<{ repo: string; sha: string }> = [];
   const files: string[] = [];
   for (const plan of plans) {
     const { place, tip, files: changed, how } = plan;
@@ -545,11 +546,13 @@ export async function landAgentWorktrees(world: World, agent: string, label: str
     } else if (how === 'edits') {
       await must(world, repo.root, ['reset', '-q', plan.edits!]);
       keptEdits = true;
+      kept.push({ repo: repo.name, sha: plan.edits! });
     } else if (how === 'keep') {
       await must(world, repo.root, ['add', '-A']);
       await must(world, repo.root, ['-c', 'commit.gpgSign=false', 'commit', '-q', '--no-verify', '-m',
         `Agent's uncommitted edits, kept before ${label}'s work landed`], identity);
       keptEdits = true;
+      kept.push({ repo: repo.name, sha: (await must(world, repo.root, ['rev-parse', 'HEAD'])).trim() });
     }
     const merged = await run(world, repo.root, ['-c', 'commit.gpgSign=false', 'merge', '--ff', '--no-edit', '-m', `${label}'s work`, tip], identity);
     if (merged.code !== 0) {
@@ -560,7 +563,7 @@ export async function landAgentWorktrees(world: World, agent: string, label: str
     await run(world, repo.root, ['update-ref', '-d', `${EDITS_REF}${branch}`]);
     files.push(...labelled(all, repo.name, changed));
   }
-  const result: AgentLanded = { state: 'landed', files, ...(keptEdits ? { keptEdits } : {}) };
+  const result: AgentLanded = { state: 'landed', files, ...(keptEdits ? { keptEdits, kept } : {}) };
   await world.writeFile(notePath, JSON.stringify({ tips, result })).catch(() => undefined);
   return result;
 }
@@ -614,28 +617,34 @@ export async function worldFreeMemoryMb(world: World): Promise<number | undefine
  * its own worktree, and every command, process and terminal started through
  * it carries `PORT` and `TAVYA_AGENT` (jobs it starts inherit them). */
 export function agentCheckoutWorld(world: World, checkout: AgentCheckout): World {
-  const env = agentCheckoutEnv(checkout);
+  return agentEnvWorld(world, agentCheckoutEnv(checkout), checkout.workdir);
+}
+
+/** The world with `env` on every command, process and terminal started
+ * through it, and `workdir` (when given) as its default directory. */
+export function agentEnvWorld(world: World, env: Record<string, string>, workdir?: string): World {
   let source: WorldHandle | undefined, view: WorldHandle | undefined;
   return new Proxy(world, {
     get(target, property, receiver) {
       if (property === 'handle') {
-        if (target.handle !== source) { source = target.handle; view = { ...source, workdir: checkout.workdir }; }
+        if (!workdir) return target.handle;
+        if (target.handle !== source) { source = target.handle; view = { ...source, workdir }; }
         return view;
       }
       if (property === 'withoutProjectEnvironment')
-        return () => agentCheckoutWorld(target.withoutProjectEnvironment?.() ?? target, checkout);
+        return () => agentEnvWorld(target.withoutProjectEnvironment?.() ?? target, env, workdir);
       if (property === 'exec') return (cmd: string, args: string[], opts: ExecOptions = {}) =>
-        target.exec(cmd, args, { ...opts, cwd: opts.cwd ?? checkout.workdir, env: { ...env, ...opts.env } });
+        target.exec(cmd, args, { ...opts, ...(opts.cwd ?? workdir ? { cwd: opts.cwd ?? workdir } : {}), env: { ...env, ...opts.env } });
       if (property === 'startProcess') return (spec: WorldProcessSpec) =>
-        target.startProcess({ ...spec, cwd: spec.cwd ?? checkout.workdir, env: { ...env, ...spec.env } });
+        target.startProcess({ ...spec, ...(spec.cwd ?? workdir ? { cwd: spec.cwd ?? workdir } : {}), env: { ...env, ...spec.env } });
       if (property === 'openPty') return (spec: WorldPtySpec = {}) =>
-        target.openPty({ ...spec, cwd: spec.cwd ?? checkout.workdir, env: { ...env, ...spec.env } });
+        target.openPty({ ...spec, ...(spec.cwd ?? workdir ? { cwd: spec.cwd ?? workdir } : {}), env: { ...env, ...spec.env } });
       const value = Reflect.get(target, property, receiver);
       return typeof value === 'function' ? value.bind(target) : value;
     },
     set(target, property, value) {
       // The world's own handle never takes the agent's directory.
-      if (property === 'handle') { target.handle = { ...value, workdir: target.handle.workdir }; return true; }
+      if (property === 'handle') { target.handle = workdir ? { ...value, workdir: target.handle.workdir } : value; return true; }
       return Reflect.set(target, property, value);
     },
   });

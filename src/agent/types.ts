@@ -194,6 +194,10 @@ export interface TurnInput {
    *  git profile's GIT_SSH_COMMAND / GH_TOKEN (wiki plans/PLAN-git-config §4B), so an agent
    *  that pushes or runs `gh` does so as the project's git account. */
   extraEnv?: Record<string, string>;
+  /** Concurrent agents, remote worlds: the harness starts through this
+   * (`[agent-ns, spec]`, src/world/agent-namespace.ts), in a mount namespace
+   * where the other agents' trees are read only. */
+  launchWrapper?: string[];
   /** Environment-shaped project secrets and per-world service endpoints, resolved
    *  JIT from resource leases/credential handles. Available only to work commands,
    *  never to the harness runtime or model authentication. Values are never
