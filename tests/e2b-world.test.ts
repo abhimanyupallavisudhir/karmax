@@ -856,6 +856,83 @@ describe('E2B cloud world provider', () => {
     expect(closed).toMatchObject({ ending: { code: null, termination: { lost: dropped } }, resumed: [] });
   });
 
+  // task_mxgl882eca118ac33e (tavya-error 7ab650018a999ce7): the sandbox ran out
+  // of memory, E2B paused it on its timeout while envd was not responding, and
+  // then refused every resume that restores that memory. Only a cold boot from
+  // the disk brings it back; without one the task stopped for a person and its
+  // world could never park or hibernate.
+  const memoryRefusal = (id: string) => Object.assign(new Error(`409: Sandbox '${id}' cannot be resumed with its memory: its snapshot `
+    + 'was taken while the sandbox guest agent was not responding, and resuming the memory would bring that back. Resume it without '
+    + 'memory (memory: false) to cold-boot it from its disk'), { name: 'SandboxError', statusCode: 409 });
+  const edgeRefusal = () => Object.assign(new Error('2: [unknown] HTTP 409'), { name: 'SandboxError' });
+
+  it('cold-boots a sandbox from its disk when E2B refuses to restore its memory, and replays the boot commands', async () => {
+    const commands: string[] = [];
+    const sandbox = fakeSandbox(() => undefined);
+    sandbox.commands.run = async (command) => { commands.push(command); return { stdout: '', stderr: '', exitCode: 0 }; };
+    const connects: Array<string | undefined> = [];
+    const factory: E2BFactory = {
+      async create() { return sandbox; },
+      async connect(id, options) {
+        connects.push(options.onResume);
+        if (!options.onResume) throw memoryRefusal(id);
+        return sandbox;
+      },
+    };
+    const made = await new E2BWorldProvider(factory).create({ taskId: 'frozen', base: 'main' });
+    const handle = { ...made.handle, meta: { ...made.handle.meta, machineHooks: { setup: ['apt-get install -y redis'], boot: ['service redis-server start'] } } };
+    commands.length = 0;
+    // Another process (a restarted worker) opens the paused world.
+    const world = await new E2BWorldProvider(factory).open(handle);
+    expect(connects).toEqual([undefined, 'reboot']);
+    expect(commands.join('\n')).toContain('service redis-server start');
+    expect(commands.join('\n')).not.toContain('apt-get install'); // setup's work is on the disk
+    expect((await world.exec('true', [])).code).toBe(0);
+
+    // Any other conflict is not this one: it never costs a sandbox its processes.
+    const busy = Object.assign(new Error('409: sandbox is already being resumed'), { name: 'SandboxError', statusCode: 409 });
+    connects.length = 0;
+    const other = new E2BWorldProvider({ ...factory, async connect(_id, options) { connects.push(options.onResume); throw busy; } });
+    await expect(other.open(handle)).rejects.toBe(busy);
+    expect(connects).toEqual([undefined]);
+  });
+
+  it('resumes a sandbox explicitly when its edge refuses to auto-resume it, cold-booting it if need be, and sends the request again', async () => {
+    const sandbox = fakeSandbox(() => undefined);
+    const provider = new E2BWorldProvider({ create: async () => sandbox, connect: async () => sandbox });
+    const created = await provider.create({ taskId: 'stale', base: 'main' });
+    created.handle.meta = { ...created.handle.meta, machineHooks: { boot: ['start-db'] } };
+    // E2B paused it behind this process's back; this process still holds it as running.
+    let paused = true;
+    const ran: string[] = [];
+    sandbox.commands.run = async (command) => {
+      if (paused) throw edgeRefusal();
+      ran.push(command);
+      return { stdout: 'ok', stderr: '', exitCode: 0 };
+    };
+    sandbox.files.read = async () => { if (paused) throw Object.assign(new Error('409: '), { name: 'SandboxError' }); return 'content'; };
+    const resumes: Array<string | undefined> = [];
+    sandbox.connect = async (options) => {
+      resumes.push(options.onResume);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      if (!options.onResume) throw memoryRefusal(sandbox.sandboxId);
+      paused = false;
+      return sandbox;
+    };
+    const world = await provider.open(created.handle);
+    // Several requests meet the refusal at once: one resume serves them all.
+    const [pushed, listed, file] = await Promise.all([world.exec('git', ['push']), world.exec('ls', []), world.readFile('notes.txt')]);
+    expect([pushed.code, pushed.stdout, listed.code, file]).toEqual([0, 'ok', 0, 'content']);
+    expect(resumes).toEqual([undefined, 'reboot']);
+    expect(ran.filter((command) => command.includes('start-db'))).toHaveLength(1);
+    expect(ran).toEqual(expect.arrayContaining(["'git' 'push'", "'ls'"]));
+
+    // A sandbox E2B cannot bring back at all says so, with the refusal that led there.
+    paused = true;
+    sandbox.connect = async () => { throw Object.assign(new Error('404: sandbox not found'), { statusCode: 404 }); };
+    await expect(world.exec('true', [])).rejects.toThrow(/could not resume sandbox .*HTTP 409.*404: sandbox not found/);
+  });
+
   it('diagnoses a sandbox that ran out of memory from provider metrics', async () => {
     const sandbox = fakeSandbox(() => undefined);
     const at = (time: string) => new Date(`2026-09-24T${time}Z`);
