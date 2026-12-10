@@ -1372,14 +1372,18 @@ require_sealed_secrets_open() {
 
 # seal_file NAME FILE KEY_ARN: replace FILE's secret by its sealed copy, once
 # the app's image has proven the copy opens to the same secret on this host.
+# The proof runs as the app's own user, which is not this script's (karmax,
+# uid 10001), so the sealed copy gets the secrets' mode before it is mounted:
+# a 0600 copy owned by the operator could not be read there (#1372).
 seal_file() (
   name=$1 file=$2 key=$3
   umask 077
   dc run --rm --no-deps -T app npm run --silent seal-secret -- seal --key "$key" "$name" < "$file" > "$file.sealed.tmp" \
     && [ -s "$file.sealed.tmp" ] \
+    && secret_mode "$file.sealed.tmp" \
     && dc run --rm --no-deps -T -v "$file.sealed.tmp:/run/seal/sealed:ro" -v "$file:/run/seal/plain:ro" app \
       npm run --silent seal-secret -- same "$name" /run/seal/sealed /run/seal/plain \
-    && secret_mode "$file.sealed.tmp" && mv "$file.sealed.tmp" "$file" \
+    && mv "$file.sealed.tmp" "$file" \
     || { rm -f "$file.sealed.tmp"; exit 1; }
 )
 
@@ -1400,7 +1404,13 @@ cmd_seal_secrets() {
     [ -s "$file" ] || continue
     if is_sealed "$file"; then note "${pair%%:*} is already sealed"; continue; fi
     ( umask 077 && cp -p "$file" "$file.unsealed" ) || die "could not keep a copy of ${pair%%:*} while sealing it"
-    seal_file "$name" "$file" "$key" || die "could not seal ${pair%%:*} with KMS (is kms:Encrypt and kms:Decrypt allowed for this host?); it is unchanged"
+    if ! seal_file "$name" "$file" "$key"; then
+      # All or nothing: the ones sealed before it get their plain files back
+      # (the app still runs on those), and no second plain copy is left behind.
+      rm -f "$file.unsealed"
+      for secret in $sealed; do mv "$SECRETS_DIR/$secret.unsealed" "$SECRETS_DIR/$secret"; done
+      die "could not seal ${pair%%:*} with KMS (is kms:Encrypt and kms:Decrypt allowed for this host?); nothing was changed"
+    fi
     sealed="$sealed ${pair%%:*}"
     note "Sealed ${pair%%:*}"
   done

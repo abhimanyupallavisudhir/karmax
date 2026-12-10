@@ -417,6 +417,13 @@ describe('the vault key in the operator script', () => {
       docker: `printf '%s\\n' "$*" >> "$(dirname "$0")/../docker.log"
 fail="$(dirname "$0")/../fail-on"
 if [ -s "$fail" ] && printf '%s' "$*" | grep -q -- "$(cat "$fail")"; then rm -f "$fail"; exit 1; fi
+# The app's container runs as its own user (karmax), not the operator's: a file
+# mounted into it must be readable by others unless the run is --user root (#1372).
+case "$*" in *" run "*) case "$*" in *"--user root"*) ;; *)
+  prev=''; for a; do
+    if [ "$prev" = -v ]; then src=\${a%%:*}; if [ -f "$src" ] && [ -z "$(find "$src" -perm -o=r)" ]; then echo "EACCES: permission denied, open $src" >&2; exit 1; fi; fi
+    prev=$a
+  done ;; esac ;; esac
 case "$*" in *" cp app:"*) for last; do :; done; mkdir -p "$last" && echo '{}' > "$last/manifest.json" ;; esac
 case "$*" in *"seal-secret -- seal"*)
   key=''; prev=''; for a; do [ "$prev" = --key ] && key=$a; prev=$a; done
@@ -555,6 +562,18 @@ exit 0`,
     expect(unproven.status).not.toBe(0);
     expect(unproven.stderr).toMatch(/could not seal vault_key/);
     expect(box.read('vault_key')).toBe(vaultKey);
+    expect(fs.readdirSync(box.secrets).filter((name) => /unsealed|sealed\.tmp/.test(name))).toEqual([]);
+
+    // A later secret failing puts the earlier sealed ones back: nothing changes.
+    const box3 = instance();
+    withKmsKey(box3);
+    const before = Object.fromEntries(['auth_secret', 'vault_key', 'world_ref_key'].map((name) => [name, box3.read(name)]));
+    box3.failOn('seal-secret -- same KARMAX_AUTH_SECRET');
+    const partial = box3.run(['seal-secrets', KEY]);
+    expect(partial.status).not.toBe(0);
+    expect(partial.stderr).toMatch(/could not seal auth_secret.*nothing was changed/);
+    for (const [name, value] of Object.entries(before)) expect(box3.read(name)).toBe(value);
+    expect(fs.readdirSync(box3.secrets).filter((name) => /unsealed|sealed\.tmp/.test(name))).toEqual([]);
 
     const box2 = instance();
     withKmsKey(box2);
