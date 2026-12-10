@@ -39625,8 +39625,8 @@ function openPublicAuth(path, render) {
 // The landing wears the console's look (light or dark, default or classic), like
 // Docs and Pricing: the launch film, then how a task goes, then what surrounds it, each pictured by a screenshot of the console in the
 // visitor's look (web/media/landing/<name>-light|dark.webp, design/landing-v3).
-// The film is one timeline in two cuts (design/launch-video/final): landscape, and portrait for a phone held upright.
-const LANDING_FILM = { length: '1:02', upright: '(max-width: 640px)',
+// The film is one timeline in two cuts (design/launch-video/workspace): landscape, and portrait for a phone held upright.
+const LANDING_FILM = { length: '1:04', upright: '(max-width: 640px)',
   landscape: { src: '/media/tavya-launch.mp4', poster: '/media/tavya-launch-poster.jpg', width: 1920, height: 1080 },
   portrait: { src: '/media/tavya-launch-portrait.mp4', poster: '/media/tavya-launch-portrait-poster.jpg', width: 1080, height: 1350 } };
 const landingFilmCut = () => LANDING_FILM[matchMedia(LANDING_FILM.upright).matches ? 'portrait' : 'landscape'];
@@ -39635,7 +39635,7 @@ const landingFilmCut = () => LANDING_FILM[matchMedia(LANDING_FILM.upright).match
 
 // Each screenshot's size in CSS pixels (the files are 2×), so it shows at the console's own scale.
 const LANDING_SHOT_SIZES = { write: [756, 583], work: [652, 470], review: [636, 363], 'fan-out': [319, 367], vault: [960, 420],
-  autonomous: [520, 432], models: [650, 357], errand: [652, 406] };
+  autonomous: [520, 432], models: [650, 357], files: [742, 304] };
 
 // Shared grouped comparison table for the landing page and /compare.
 function renderCompareTable({ full = false, cornerTag = 'td', brand = siteNameMarkup() } = {}) {
@@ -39693,7 +39693,7 @@ function renderLanding() {
   const menuIcon = '<svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M3.5 6h13M3.5 10h13M3.5 14h13"/></svg>';
   installPublicLinks();
   document.body.classList.add('landing-active');
-  document.title = `${siteName()} — do anything with agents`;
+  document.title = `${siteName()} — the best agent workspace for all your work`;
   $('#app').innerHTML = `<div class="landing-page">
     <a class="landing-skip" href="#landing-main">Skip to content</a>
     <header class="landing-nav" aria-label="Primary navigation"><div class="landing-nav-inner">
@@ -39720,8 +39720,8 @@ function renderLanding() {
 
     <main id="landing-main">
       <section class="lp-hero" aria-labelledby="landing-title">
-        <h1 id="landing-title">Do <em>anything</em> with agents.</h1>
-        <p class="lp-lede">Write it down. An agent does it.</p>
+        <h1 id="landing-title">The <em>best</em> agent workspace for all your work.</h1>
+        <p class="lp-lede">Any model on its own computer — across your code, files, accounts and budget.</p>
         <div class="lp-actions">
           <a class="landing-start lp-large" id="landing-hero-start" href="/signup">Get started</a>
         </div>

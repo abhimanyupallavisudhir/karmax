@@ -62,7 +62,7 @@
       ['fan-out', 'Big jobs fan out', 'A task splits into sub-tasks, each with its own agent.', 'A task’s sub-tasks, each done by its own agent'],
       ['vault', 'Accounts, keys and a card', 'Agents sign up, sign in and pay, only with what you allow.', 'The vault: logins and keys agents may use'],
       ['models', 'Any model, your subscription', 'Claude Code, Codex or OpenCode, on your plan or an API key.', 'The model picker'],
-      ['errand', 'Not just code', 'Papers. Websites. Images and video. Chores.', 'An agent asking to use a saved login before booking a flight'],
+      ['files', 'Like Google Drive, with agents', 'Keep repos, datasets, papers, photos and chores in one workspace — and let agents run straight on it.', 'A project’s Files: two repositories beside folders of datasets, docs and photos'],
     ]],
     // Quotes (named customers only; initial-only quotes removed).
     quotes: [],

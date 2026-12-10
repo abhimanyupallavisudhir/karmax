@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
 import { publicSite } from '../src/gateway/public-pages.js';
@@ -333,14 +333,21 @@ describe('Plan & billing', () => {
 
   it('shows a failed payment\'s date and Pay now beside a gift too (DB-6), the next bill (DB-2), packs left with their expiry, and names Paddle', () => {
     const graceEndsAt = Date.UTC(2026, 11, 10, 13, 35);
-    const html = markup(entitlements({ plan: 'team', planName: 'Team', maxMembers: null, currentMemberCount: 2,
-      compute: { usedMicros: 0, topUpMicros: 18_000_000, creditMicros: 13_000_000, from: Date.UTC(2026, 11, 1), to: Date.UTC(2027, 0, 1), providers: ['e2b'] } }),
-    status({ plan: 'team', billedPlan: 'free', status: 'past_due', access: 'active', gift: { plan: 'team', seats: 2 }, graceEndsAt,
-      teamSeats: { total: 3, used: 2, gifted: 2, paid: 1, included: 2, limit: 3, autoBill: false, priceCents: 500 },
-      monthlyComputePacks: 22, monthlyComputePacksUntil: Date.UTC(2027, 0, 3, 13, 34), billedMonthlyPriceCents: 22_500,
-      prepaid: { balanceMicros: 18_000_000, nextExpiry: { at: Date.UTC(2027, 10, 9), micros: 8_000_000 } },
-      organizationId: 'org_1' }));
+    const pastDue = (now: number) => {
+      vi.useFakeTimers({ toFake: ['Date'], now });  // the wording depends on whether the grace period has ended
+      try {
+        return markup(entitlements({ plan: 'team', planName: 'Team', maxMembers: null, currentMemberCount: 2,
+          compute: { usedMicros: 0, topUpMicros: 18_000_000, creditMicros: 13_000_000, from: Date.UTC(2026, 11, 1), to: Date.UTC(2027, 0, 1), providers: ['e2b'] } }),
+        status({ plan: 'team', billedPlan: 'free', status: 'past_due', access: 'active', gift: { plan: 'team', seats: 2 }, graceEndsAt,
+          teamSeats: { total: 3, used: 2, gifted: 2, paid: 1, included: 2, limit: 3, autoBill: false, priceCents: 500 },
+          monthlyComputePacks: 22, monthlyComputePacksUntil: Date.UTC(2027, 0, 3, 13, 34), billedMonthlyPriceCents: 22_500,
+          prepaid: { balanceMicros: 18_000_000, nextExpiry: { at: Date.UTC(2027, 10, 9), micros: 8_000_000 } },
+          organizationId: 'org_1' }));
+      } finally { vi.useRealTimers(); }
+    };
+    const html = pastDue(Date.UTC(2026, 11, 5));
     expect(text(html)).toContain(`Payment failed. 1 seat and 22 monthly $10 packs stop on ${new Date(graceEndsAt).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })} unless paid.`);
+    expect(text(pastDue(graceEndsAt + 60_000))).toContain('Payment failed. 1 seat and 22 monthly $10 packs stop until it is paid.');
     expect(html).toContain('class="btn sm primary billing-pay"');
     expect(info(html, 'compute')).toMatch(/22 × monthly \$10 packs · until Jan 3/);
     expect(info(html, 'compute')).toMatch(/Packs \$18\.00 left \$8\.00 expires Nov 9/);

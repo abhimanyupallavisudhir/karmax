@@ -52,7 +52,7 @@ export type PublicRoute =
   | { kind: 'console' };
 
 /** The tagline the landing and its title share. */
-export const LANDING_TAGLINE = 'do anything with agents';
+export const LANDING_TAGLINE = 'the best agent workspace for all your work';
 
 const DEFAULT_DOC = 'getting-started';
 
@@ -231,9 +231,9 @@ function landingBody(ctx: PublicPageContext, description: string): string {
 <tbody>${compare.groups.map(([group, rows]) => `<tr><th colspan="${colSpan}">${esc(group)}</th></tr>${rows.map(([label, values]) => `<tr><th>${esc(label)}</th>${compare.products.map((product) => `<td>${cell(values[product.id])}</td>`).join('')}</tr>`).join('')}`).join('')}</tbody></table>
 <p>As of ${esc(compare.asOf)}. <a href="/compare">The comparison in full</a></p>` : '';
   const answers = landingAnswers(ctx);
-  return `<h1>Do anything with agents.</h1>
+  return `<h1>The best agent workspace for all your work.</h1>
 <p>${esc(description)}</p>
-<p><a href="/media/tavya-launch.mp4">Watch the launch film (1:02)</a></p>
+<p><a href="/media/tavya-launch.mp4">Watch the launch film (1:04)</a></p>
 <h2>${esc(stepsTitle)}</h2>
 ${parts(steps)}
 <h2>${esc(autonomyTitle)}</h2>
@@ -259,7 +259,7 @@ function landingAnswers(ctx: PublicPageContext): Array<[string, string]> {
 function page(ctx: PublicPageContext, pathname: string): PublicPage | 'not-found' | undefined {
   const site = ctx.siteName;
   if (pathname === '/') {
-    const description = `Do anything with agents. ${site} gives each task its own agent and computer, with your accounts and card; you approve. Use your Claude or ChatGPT plan.`;
+    const description = `The best agent workspace for all your work. ${site} gives each task its own agent and computer, with your files, accounts and budget.`;
     const offers = ctx.launch.pricingCatalog.map((plan) => ({ '@type': 'Offer', name: plan.name,
       price: (plan.monthlyBasePriceCents / 100).toFixed(2), priceCurrency: plan.currency.toUpperCase(), url: `${ctx.origin}/pricing` }));
     // Who makes it and where else it lives: what tells this tavya from the other things of that name.
