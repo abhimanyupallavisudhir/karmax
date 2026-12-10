@@ -1,11 +1,14 @@
 #!/bin/bash
-# The landing's copy of a render: a web encode (H.264 CRF 26, 60 fps, AAC 128k, +faststart)
+# The landing's copy of a render: a web encode (H.264 two-pass at 830 kb/s, preset slower, 60 fps,
+# AAC 96k, +faststart: ~7.5 MB for 1:04, SSIM within 0.002 of CRF 26 at two thirds of its size)
 # and a poster (the close, settled: 2.6 s before the end). Usage: web.sh FILM.mp4 web/media/NAME
 #   → web/media/NAME.mp4 and web/media/NAME-poster.jpg
 set -euo pipefail
-film=$1; out=$2
-ffmpeg -loglevel error -y -i "$film" -c:v libx264 -preset slow -crf "${CRF:-26}" -profile:v high -pix_fmt yuv420p \
-  -c:a aac -b:a 128k -movflags +faststart "$out.mp4"
+film=$1; out=$2; log=$(mktemp -d)/x264
+v=(-c:v libx264 -preset slower -b:v "${VKBPS:-830}k" -profile:v high -pix_fmt yuv420p -passlogfile "$log")
+ffmpeg -loglevel error -y -i "$film" "${v[@]}" -pass 1 -an -f mp4 /dev/null
+ffmpeg -loglevel error -y -i "$film" "${v[@]}" -pass 2 -c:a aac -b:a 96k -movflags +faststart "$out.mp4"
+rm -rf "$(dirname "$log")"
 at=$(python3 -c "import sys;print(float(sys.argv[1]) - 2.6)" "$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$film")")
 ffmpeg -loglevel error -y -ss "$at" -i "$film" -frames:v 1 -q:v 3 "$out-poster.jpg"
 ls -la "$out.mp4" "$out-poster.jpg"

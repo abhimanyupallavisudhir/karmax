@@ -29,6 +29,7 @@ curl -H "Authorization: Bearer $KARMAX_TOKEN" -o /tmp/demo/src/so-arena.pdf \
 python3 ../fetch.py   # or just its photos part: /tmp/demo/photos-original + photo-albums.json
 python3 fetch.py      # tavya's and thesis's task lists, private ones dropped (needs KARMAX_TOKEN)
 bash build.sh                             # the clone → /tmp/demo/pristine.tgz (~5 min)
+python3 shipped.py                        # from karmax: which tasks reached master (Built with tavya lists only these)
 bash capture.sh /tmp/demo/ws-assets       # every console screen (~6 min); 'regex' re-shoots some
 PAPER=/tmp/demo/src/so-arena.pdf ./extras.sh /tmp/demo/ws-assets   # paper pages, Pramāṇa, desktop app
 ./make.sh out.mp4 --workers 6                       # landscape; --stills 6,30 for single frames
@@ -36,6 +37,7 @@ PAPER=/tmp/demo/src/so-arena.pdf ./extras.sh /tmp/demo/ws-assets   # paper pages
 ./web.sh out.mp4 ../../../web/media/tavya-launch                    # the landing's encode and poster
 ./web.sh portrait.mp4 ../../../web/media/tavya-launch-portrait
 ./contact.sh out.mp4 sheet.png                      # a frame every 3 s, to check every scene
+./ocr-sweep.py out.mp4 0.25                         # no banned words on screen (tesseract), every 0.25 s
 ```
 
 ## How the console screens are made
@@ -66,5 +68,10 @@ Staged, and why:
 - Task worlds in the clone are local worktrees, which take a path, not a tavya-hosted URL:
   thesis and acme-app run their tasks on local repositories, and thesis's hosted repository is
   attached again before its Files are shot.
+
+- **What is kept off camera:** a review with no code changes ("No file changes detected"), the owner's
+  role selector (the clone's owner is the installation's first user, whose global role is "God"; a
+  customer's owner never has it), and in "Built with tavya" every task that did not reach master
+  (the clone marks all of them done) or whose title reports a bug, a stall or an incident.
 
 What must never be shown is listed in the private wiki page `ops/launch-video`.

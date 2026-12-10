@@ -39635,7 +39635,7 @@ const landingFilmCut = () => LANDING_FILM[matchMedia(LANDING_FILM.upright).match
 
 // Each screenshot's size in CSS pixels (the files are 2×), so it shows at the console's own scale.
 const LANDING_SHOT_SIZES = { write: [756, 583], work: [652, 470], review: [636, 363], 'fan-out': [319, 367], vault: [960, 420],
-  autonomous: [520, 432], models: [650, 357], errand: [652, 406] };
+  autonomous: [520, 432], models: [650, 357], files: [742, 304] };
 
 // Shared grouped comparison table for the landing page and /compare.
 function renderCompareTable({ full = false, cornerTag = 'td', brand = siteNameMarkup() } = {}) {

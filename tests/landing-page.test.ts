@@ -157,6 +157,10 @@ describe('public landing page', () => {
       'after the release task lands', 'every Monday', 'every night at 3:00']);
     expect(await page.locator('.lp-feature h3').allInnerTexts()).toEqual(['Big jobs fan out', 'Accounts, keys and a card',
       'Any model, your subscription', 'Like Google Drive, with agents']);
+    // The Drive card shows a project's Files (repositories beside data folders), not some other screen.
+    const drive = page.locator('.lp-feature', { hasText: 'Like Google Drive, with agents' }).locator('.lp-shot img.lp-light');
+    expect(await drive.getAttribute('src')).toBe('/media/landing/files-light.webp');
+    expect(await drive.getAttribute('alt')).toMatch(/^A project’s Files: .*repositories.*datasets, docs and photos/);
     // Each screenshot comes in the light and the dark look; the page shows the one it wears, fitted cleanly inside its frame.
     for (const [scheme, shown] of [['light', 'lp-light'], ['dark', 'lp-dark']] as const) {
       await page.emulateMedia({ colorScheme: scheme });

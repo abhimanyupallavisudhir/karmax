@@ -40,6 +40,7 @@ const box = async (locator) => {
 const save = () => fs.writeFileSync(path.join(OUT, 'shots.json'), JSON.stringify(manifest, null, 1));
 /** A still, with the boxes of the named locators (the camera's and overlays' targets). */
 async function shot(name, marks = {}) {
+  await hideNoChanges();
   if (!want(name)) return;
   await sleep(300);
   await page.screenshot({ path: path.join(OUT, `${name}.png`) });
@@ -61,11 +62,15 @@ async function realisticDurations(durations) {
 }
 /** Never on camera: the review box of a task with no code changes ("No file changes detected"). */
 const hideNoChanges = () => page.evaluate(() => {
-  const leaf = [...document.querySelectorAll('#main *')].find((el) => !el.children.length && /No file changes detected/.test(el.textContent || ''));
-  if (!leaf) return;
-  let card = leaf;
-  while (card.parentElement && card.parentElement.textContent.trim().length < 60) card = card.parentElement;
-  card.style.display = 'none';
+  // A text node, not a leaf element: the review row is "<b>Review</b> No file changes detected."
+  const walk = document.createTreeWalker(document.querySelector('#main') || document.body, NodeFilter.SHOW_TEXT);
+  const hits = [];
+  for (let n = walk.nextNode(); n; n = walk.nextNode()) if (/No file changes detected/.test(n.nodeValue)) hits.push(n.parentElement);
+  for (const el of hits) {
+    let card = el;
+    while (card.parentElement && card.parentElement.textContent.trim().length < 60) card = card.parentElement;
+    card.style.display = 'none';
+  }
 });
 /** Opens the Details of the step rows whose text matches `re` (a step's output). */
 const openSteps = (re) => page.evaluate((src) => {
@@ -108,6 +113,18 @@ const task = (project, prompt, params = {}) => api('POST', `/api/projects/${proj
       const s = document.createElement('style');
       s.textContent = '*{caret-color:transparent!important} ::-webkit-scrollbar{width:0!important;height:0!important}';
       document.head.appendChild(s);
+      // Never on camera, however often the page redraws it: a review with no code changes.
+      const hide = () => {
+        const walk = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+        for (let n = walk.nextNode(); n; n = walk.nextNode()) {
+          if (!/No file changes detected/.test(n.nodeValue)) continue;
+          let card = n.parentElement;
+          while (card.parentElement && card.parentElement.textContent.trim().length < 60) card = card.parentElement;
+          if (card.style.display !== 'none') card.style.display = 'none';
+        }
+      };
+      new MutationObserver(hide).observe(document.body, { childList: true, subtree: true, characterData: true });
+      hide();
     });
   });
   page = await context.newPage();
@@ -241,6 +258,18 @@ const task = (project, prompt, params = {}) => api('POST', `/api/projects/${proj
     await api('POST', '/api/organizations/org_personal/teams', { name: 'Research' }).catch((e) => console.error('team', e.message));
     await go('/personal/settings', 1200);
     await page.getByText('People & authorization', { exact: true }).first().click(); await sleep(1800);
+    // The demo's owner is this installation's first user, so the console shows its global role, "God";
+    // a customer's owner never sees that role, so its selector stays off camera.
+    await page.evaluate(() => {
+      for (const s of document.querySelectorAll('#main select')) if (s.selectedOptions[0]?.textContent.trim() === 'God') s.style.visibility = 'hidden';
+      const walk = document.createTreeWalker(document.querySelector('#main'), NodeFilter.SHOW_TEXT);
+      for (let n = walk.nextNode(); n; n = walk.nextNode()) {
+        if (n.nodeValue.trim() !== 'God' || n.parentElement.closest('select')) continue;
+        let box = n.parentElement;
+        while (box.parentElement && box.parentElement.textContent.trim() === 'God') box = box.parentElement;
+        box.style.visibility = 'hidden';
+      }
+    });
     await shot('people', { people: page.getByText('People', { exact: true }).first(), roles: page.getByText('Roles', { exact: true }).first() });
     await page.getByText('Resources', { exact: true }).first().click(); await sleep(1200);
     await page.getByText('Connect a computer').first().click(); await sleep(1200);
@@ -254,7 +283,15 @@ const task = (project, prompt, params = {}) => api('POST', `/api/projects/${proj
     await page.evaluate((re) => {
       const hide = (text) => /^#\d+\s+[a-z]/.test(text) || new RegExp(re, 'i').test(text);
       for (const t of document.querySelectorAll('.task-row .task-title')) if (hide(t.textContent)) t.closest('.task-row').style.display = 'none';
-    }, String.raw`^#\d+\s+(Check:|Fix:)|\b(stuck|again|cancelled|wipes?|broken|bugs?|fails?|read-only)\b|"Needs an account"`);
+    }, String.raw`^#\d+\s+(Check:|Fix:|From #)|\?|\b(stuck|again|cancelled|wipes?|broken|bugs?|fails?|read-only|never|terrible|disagrees?|still appear|showed off|go stale|could not|leak(ed|s)?|unstyled|vi_\w+|wrong|lost|missing|crash(es|ed)?|error)\b|"Needs an account"`);
+    // Only work that reached master (shipped.py): the clone marks every task done, finished or not.
+    const shipped = JSON.parse(fs.readFileSync('/tmp/demo/prod/shipped.json', 'utf8'));
+    await page.evaluate((nums) => {
+      for (const t of document.querySelectorAll('.task-row .task-title')) {
+        const num = Number((/^#(\d+)/.exec(t.textContent.trim()) || [])[1]);
+        if (!nums.includes(num)) t.closest('.task-row').style.display = 'none';
+      }
+    }, shipped.tavya);
     await sleep(300);
     await shot('tavya-list', { first: page.locator('.task-row:visible .task-title').first() });
     await go('/personal/Drive/files/Photos', 2000);
