@@ -1102,7 +1102,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
       'It leaves their list once they have read it: when you cannot go on without them, ask instead (pause with needs_input, or escalate_to_human). ' +
       'People (user:<id>, @team:<slug>, @creator, ' +
       '@owners, @project, @maintainers, @admins, @all) and Authorizers (authorizer:<task id>) are notified now; agents of this task ' +
-      '(agent:do for the main agent, agent:responder, agent:confirm, agent:agent-<n>) are called when your turn ends, in order. ' +
+      '(agent:do for the main agent, agent:responder, agent:confirm, agent:agent-<n>) are called when your turn ends, in order (at once where agents work at the same time: a working agent hears it live). ' +
       'The message is said in the task conversation. `agents` calls new agents in, after `to`; each becomes the next ' +
       'agent:agent-<n> (the returned message\'s `to` names them).',
     parameters: {

@@ -449,6 +449,11 @@ export interface WorldCheckpoint {
     target?: string;
     targetPinned?: boolean;
     role?: 'project-wiki';
+    /** Concurrent agents' branches (`<branch>-agent-N`) with their unlanded
+     * work: carried in the delta as a Git bundle when `bundled`
+     * (src/world/agent-checkout.ts), and re-made on restore and fork. */
+    agentBranches?: Array<{ agent: string; branch: string; headSha: string; startSha?: string }>;
+    agentBundle?: string;
   }>;
   /** `format: 2` is a sealed manifest of chunks in `storageLocationId`
    * (src/world/checkpoint-chunks.ts); without it, one legacy KMX1 document. */
@@ -1871,6 +1876,60 @@ export interface TaskParticipant {
    * answer, its sub-tasks), beside the task's. Absent for an agent the task
    * itself waits on in its turn (that is the task's `waitingFor`). */
   waitingFor?: TaskView['waitingFor'];
+  /** Concurrent agents (wiki planned/concurrent-agents, `concurrent-agents`
+   * flag): this agent's own live turn, when it has one beside others. The
+   * main agent's is also `TaskView.agentTurn`. `waiting-memory`: admitted
+   * only once the world has room (§ Decided 3). */
+  turn?: { turnId: string; state: 'running' | 'waiting-slot' | 'waiting-memory'; provider?: Provider };
+  /** Its work not yet in the task's checkout: `ready` lands when the main
+   * line is not working (`after`: whose turn it waits for), `conflict` was
+   * handed back to it. */
+  landing?: { state: 'ready' | 'conflict'; files: number; after?: string };
+}
+
+/**
+ * A called-in agent's own checkout (wiki planned/concurrent-agents § Files):
+ * a Git worktree per repository of the world on its own branch
+ * (`<task branch>-<agent key>`), ignored entries as copy-on-write overlays
+ * over hard-link snapshots of the checkout's, data folders shared. The turn
+ * runs with `workdir` as its directory and these paths as its World; every
+ * other use of the world (checkpoint, changed files, Review) keeps the real
+ * handle.
+ */
+export interface AgentCheckout {
+  /** Participant key, e.g. `agent-1`. */
+  agent: string;
+  /** Its worktree of each repository of the world, by the checkout's name. */
+  repos: Array<{ name: string; root: string; branch: string; checkoutRoot: string }>;
+  /** Its default directory (the worktree of the world's workdir). */
+  workdir: string;
+  /** Its own `PORT`. */
+  port?: number;
+  /** What the agent is told about its files (overlay, copy, shared data). */
+  notices?: string[];
+}
+
+/** How a called-in agent's turn left its checkout (`settleAgentCheckout`). */
+export interface AgentSettle {
+  /** nothing: no work to land; clean: merges into the checkout without
+   * conflict; conflict: a merge of the checkout's branch is left in progress
+   * in its worktree, conflict markers in `conflicts`. */
+  state: 'nothing' | 'clean' | 'conflict';
+  /** Files its unlanded work changes, relative to its repository, `<repo>/<path>` when several. */
+  files: string[];
+  conflicts?: string[];
+}
+
+/** A landing of a called-in agent's branch into the checkout (`landAgentCheckout`). */
+export interface AgentLanded {
+  /** landed: merged (fast-forward or merge commit); conflict: the checkout
+   * moved since it settled and now conflicts (nothing changed in the
+   * checkout); nothing: nothing to land. */
+  state: 'landed' | 'conflict' | 'nothing';
+  files: string[];
+  conflicts?: string[];
+  /** The checkout's uncommitted edits were committed first (§ Files step 4). */
+  keptEdits?: boolean;
 }
 
 /** A wait of an agent other than the main one (software-dev ≥1.27,
@@ -2353,6 +2412,10 @@ export interface TaskInput {
    * means enabled for historical executions created before the flag existed.
    */
   resolveAgentEnabled?: boolean;
+  /** Agents called into the task run their turns at the same time, each in
+   * its own checkout (`concurrent-agents` flag, read when the run starts;
+   * wiki planned/concurrent-agents). */
+  concurrentAgents?: boolean;
   /**
    * Per-field in-flight editability windows (SPEC §4.5/§5.5), copied from the
    * workflow manifest at assembly time. Lets the deterministic workflow validate
@@ -2491,6 +2554,13 @@ export interface TaskContinuation {
     waits?: Record<string, ParticipantWait>;
     /** The agent whose question this sub-task's parent answers next. */
     parentAsker?: string;
+    /** Concurrent agents (software-dev-concurrent-agents-v1): work of each
+     * agent not yet in the task's checkout, messages between each pair of
+     * agents since a person spoke, and agents that take turns as before
+     * because their own checkout could not be made. */
+    landings?: Record<string, { state: 'ready' | 'conflict'; files: number; conflicts?: string[]; rounds: number; branch?: string }>;
+    pairs?: Record<string, number>;
+    serialAgents?: string[];
   };
 }
 

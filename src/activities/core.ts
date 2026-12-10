@@ -111,6 +111,8 @@ import { restoreLapsedDelegations } from '../platform/delegation-restore.js';
 import { followActiveGithubAccount, recordGithubAccountKept } from '../platform/coordinator-github-account.js';
 import { GitProfiles, userGitScope } from '../autonomy/git-profiles.js';
 import { recordedBase, worldRepos, worldRepoSource, worldRepoTarget } from '../world/types.js';
+import { agentCheckoutEnv, agentCheckoutWorld } from '../world/agent-checkout.js';
+import { makeAgentCheckoutActivities } from './agent-checkouts.js';
 import { pullRequestHandle, pullRequestView, isPullRequestView, proposalCheckouts } from '../world/pr-view.js';
 import { git as hostGit, isolatedGitEnvironment } from '../world/git.js';
 import { brokerFinalizeMerge, brokerPublishBranch, brokerPushBranches, describeGitPushError, describePublishFailures,
@@ -788,6 +790,14 @@ export interface RunAgentTurnArgs {
   /** `session` was made under this other login (its config home): the turn
    *  carries it to the leased one, or starts afresh where it cannot. */
   sessionHome?: string;
+  /** Concurrent agents: the called-in agent's own checkout. Its turn runs
+   * there (directory, World section of the prompt, `PORT`, `TAVYA_AGENT`);
+   * `worldHandle` stays the world's. */
+  agentCheckout?: import('../domain/types.js').AgentCheckout;
+  /** Concurrent agents: the other agents working in this world as the turn
+   * starts, and their trees (read-only to this agent): the task checkout
+   * (`do`) and each live Agent N's worktrees. Its prompt lists them. */
+  peers?: Array<{ agent: string; label: string; roots: Array<{ name: string; root: string }> }>;
 }
 
 export interface PrepareChildArgs {
@@ -4603,6 +4613,9 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         role: args.role,
         task: promptTask,
         world: promptWorld,
+        ...(args.agentCheckout ? { agentCheckout: args.agentCheckout } : {}),
+        // The other live trees at this turn's start (#1357 part A passes them).
+        ...(args.peers?.length ? { peers: args.peers } : {}),
         ...(requestedComputer ? { computer: requestedComputer } : {}),
         ...(turnDisk?.check ? { disk: turnDisk.check.disk } : {}),
         ...(otherProviders.length ? { providers: otherProviders } : {}),
@@ -5082,7 +5095,10 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         let priorUsage: AdapterTurn['usage'];
         const turnInput: TurnInput = {
           profile,
-          world,
+          // A called-in agent of a concurrent task works in its own checkout
+          // (its worktrees, PORT, TAVYA_AGENT); everything else of this turn
+          // (changed files, checkpoint, branch adoption) keeps the world's.
+          world: args.agentCheckout ? agentCheckoutWorld(world, args.agentCheckout) : world,
           ...(harnessWorld ? { harnessWorld } : {}),
           messages: turnMessages,
           session,
@@ -5098,6 +5114,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           maxTurns: profile.maxTurns,
           ...(resolvedAuth ? { resolvedAuth } : {}),
           ...turnEnv,
+          ...(args.agentCheckout ? { extraEnv: { ...(turnEnv as { extraEnv?: Record<string, string> }).extraEnv,
+            ...agentCheckoutEnv(args.agentCheckout) } } : {}),
           // MCP servers the workflow gives its agents (SPEC §7.5).
           agentMcp: computerless ? [] : [...(args.task.workflow ? manifest(args.task.workflow)?.agentMcp ?? [] : []), ...chosenMcp],
           ...(activityAttempt > 1 ? { toolsOptional: true } : {}),
@@ -9252,6 +9270,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       return newId('task');
     },
   };
+  // Concurrent agents' own checkouts open the world as the task's turns do.
+  Object.assign(activities, makeAgentCheckoutActivities({ openWorld: (handle, taskId) => openWorld(handle, taskId) }));
   const agentTurn = activities.runAgentTurn;
   activities.runAgentTurn = async (args) => {
     const holds: Array<(failure?: unknown) => void> = [];
@@ -9260,7 +9280,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
     catch (error) { failure = error ?? new Error('agent turn failed'); throw error; }
     finally { for (const release of holds) release(failure); }
   };
-  return activities;
+  return activities as typeof activities & import('./agent-checkouts.js').AgentCheckoutActivities;
 }
 
 /** The host's own Claude or Codex sign-in or key: what a self-hosted

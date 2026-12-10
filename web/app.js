@@ -5511,6 +5511,8 @@ function providerBillingFix(text) {
     ?? [PROVIDER_BILLING[2], PROVIDER_BILLING[0], PROVIDER_BILLING[1]].find(([, named]) => named.test(text));
   return found ? { label: `Add ${found[2]} credits`, href: found[3], external: true } : null;
 }
+// A bigger computer for the task: its Parameters, where its size is.
+function biggerComputerFix(taskId) { return { label: 'Bigger computer', href: taskUrl(taskId, null, 'parameters') }; }
 function setupFixes(text, projectId, taskId) {
   const raw = String(text || '');
   const settings = globalRoute('organization');
@@ -5584,7 +5586,7 @@ function setupFixes(text, projectId, taskId) {
   if (/waiting ahead of this one for \S+'s |\S+'s? disks take \d+ of (?:their|its) \d+ GB/.test(raw)) return [own];
   // The task's computer ran out of memory: a bigger one, in its Parameters.
   if (taskId && /more memory than it has|ran out of memory and was stopped|out of memory: killed process/i.test(raw))
-    return [{ label: 'Bigger computer', href: taskUrl(taskId, null, 'parameters') }];
+    return [biggerComputerFix(taskId)];
   // Otherwise: the places it names.
   return namedPlaces(raw, projectId, taskId);
 }
@@ -13331,16 +13333,50 @@ function supersedesLiveOutput(ev) {
 function liveOutputFor(v, role) {
   const turn = v?.agentTurn;
   if (v?.status !== 'active' || turn?.state !== 'running' || !turn.turnId) return null;
-  const [speaker, live] = Object.entries(S.liveOutput || {}).find(([, output]) => output.turnId === turn.turnId) || [];
+  return liveTextOf(turn.turnId, role);
+}
+// The text streaming now for the turn `turnId` into the conversation of `role`, or null.
+function liveTextOf(turnId, role) {
+  const [speaker, live] = Object.entries(S.liveOutput || {}).find(([, output]) => output.turnId === turnId) || [];
   // Every agent of a shared conversation speaks in its one thread.
   if (!live?.text || (live.participant ? 'do' : live.role) !== role) return null;
   if (live.seq != null && (S.taskEvents || []).some((event) => event.type === 'agent.activity' && liveSpeaker(event.payload) === speaker
     && event.seq != null && Number(event.seq) > Number(live.seq) && supersedesLiveOutput(event))) return null;
-  return { text: live.text, speaker };
+  return { text: live.text, speaker, turnId };
+}
+// Concurrent agents (wiki planned/concurrent-agents § 6): one live text per
+// running turn, the main agent's (agentTurn) and each participant's own
+// (`participants[].turn`), in the order the turns started. Without any
+// participant turn this is liveOutputFor's one, as before the flag.
+function liveOutputsFor(v, role) {
+  const own = (v?.participants || []).filter((p) => p.turn?.state === 'running' && p.turn.turnId);
+  if (!own.length || ['done', 'failed', 'cancelled'].includes(v?.status)) { const one = liveOutputFor(v, role); return one ? [one] : []; }
+  const main = v.status === 'active' && v.agentTurn?.state === 'running' && v.agentTurn.turnId ? [v.agentTurn.turnId] : [];
+  const turnIds = [...new Set([...main, ...own.map((p) => p.turn.turnId)])];
+  const started = new Map(turnIds.map((turnId) => [turnId, turnStartSeq(turnId)]));
+  return turnIds.sort((a, b) => started.get(a) - started.get(b)).map((turnId) => liveTextOf(turnId, role)).filter(Boolean);
+}
+// When a turn started, as far as this page knows: its first event's seq.
+function turnStartSeq(turnId) {
+  let first = Infinity;
+  for (const event of S.taskEvents || []) if (event.payload?.turnId === turnId && event.seq != null) first = Math.min(first, Number(event.seq));
+  for (const output of Object.values(S.liveOutput || {})) if (output.turnId === turnId && output.seq != null) first = Math.min(first, Number(output.seq));
+  return first;
 }
 // The live bubble's label: which agent is speaking, when several share the thread.
 function liveBubbleRole(v, live) {
   return `${sharedConversation(v) ? participantLabelOf(live.speaker, v) : 'agent'} · live`;
+}
+// The open conversation's live bubbles: one (#live-bubble, hidden while
+// nothing streams) as always, or, while several agents' turns stream at once,
+// one per turn, each with its own Stop.
+function liveBubblesHtml(v, lives) {
+  if (lives.length < 2) {
+    const live = lives[0];
+    return `<div class="msg agent ${live ? '' : 'hidden'}" id="live-bubble"><div class="role">${live ? esc(liveBubbleRole(v, live)) : ''}</div>${esc(live?.text || '')}</div>`;
+  }
+  return lives.map((live) => `<div class="msg agent live-bubble" data-live-turn="${esc(live.turnId)}"><div class="role">${esc(liveBubbleRole(v, live))}${
+    stopAgentButton({ key: live.speaker, label: participantLabelOf(live.speaker, v) }, 'ck-stop live-stop')}</div><span class="live-text">${esc(live.text)}</span></div>`).join('');
 }
 
 // A task page reads the newest CONVERSATION_WINDOW messages of its conversation,
@@ -16797,10 +16833,9 @@ function conversationPane(v, t) {
     : S.taskHistoryError
       ? `<div class="msg system" role="alert">${esc(S.taskHistoryError)} <button class="btn sm" data-reload-history>Retry loading history</button></div>`
       : '';
-  // The open conversation's #live-bubble shows its own agent's streamed text
-  // (one per page, patched by the WS stream).
-  const liveText = liveOutputFor(v, t.role);
-  const live = `<div class="msg agent ${liveText ? '' : 'hidden'}" id="live-bubble"><div class="role">${liveText ? esc(liveBubbleRole(v, liveText)) : ''}</div>${esc(liveText?.text || '')}</div>`;
+  // The open conversation's live bubbles show its agents' streamed text (one
+  // per running turn, patched by the WS stream).
+  const live = liveBubblesHtml(v, liveOutputsFor(v, t.role));
   // The follow-up affordance (SPEC §5.6) lives inside each agent's conversation,
   // so a human can address any agent — Do, Merge, or Confirm — not just Do. It
   // appears only when the workflow currently allows follow-ups.
@@ -16824,7 +16859,7 @@ function conversationPane(v, t) {
     entry === entries[resourceRequestIndex] ? { ...entry, resourceReview: true }
       : forms.has(entry) ? { ...entry, formLive: true, forms: forms.get(entry) } : entry, v)
     .replace(' ', ` data-conversation-key="${esc(conversationEntryKey(entry))}"${attrs} `);
-  const working = t.shared ? v.participants.some((p) => p.state === 'running') : v.agentTurn?.role === t.role;
+  const working = t.shared ? workingAgents(v).length > 0 : v.agentTurn?.role === t.role;
   const outline = conversationOutline(entries, { live: working, asking: !!humanWaitDetail(v) });
   // Opening the task lands on the latest thing said to people (renderTaskPage).
   const last = outline.findLast((item) => !item.fold);
@@ -16848,7 +16883,7 @@ function conversationPane(v, t) {
         inner: t.shared ? newAgentFormsHtml(v, `${v.taskId}/${t.role}`) : '',
         tip: `Drop or paste files here (25 MB each, 50 MB per message). Type ${t.shared ? '@ to bring in an agent or a person, ' : ''}[[ to add a wiki page.`,
         mic: followUp.enabled ? `followup:${v.taskId}/${t.role}` : '',
-        buttons: `${t.shared && stoppableAgent(v) ? stopAgentButton(stoppableAgent(v), 'btn followup-stop') : ''}
+        buttons: `${t.shared ? composerStopHtml(v, draft.text, `${v.taskId}/${t.role}`) : ''}
               <button class="btn primary followup-send" data-keys="${SEND_KEYS}" ${followUp.enabled ? '' : 'disabled'} title="${continues ? `Continue (${esc(fmtKeys(SEND_KEYS))}): the approved PR lands as it is; the agent carries on in a new task.` : `Send (${esc(fmtKeys(SEND_KEYS))})`}">${continues ? 'Continue' : 'Send'}</button>`,
       })}</div></div>`
     : '';
@@ -18403,7 +18438,9 @@ function wireExplainMessages(v) {
 
 function conversationPresence(v, t) {
   if (t.shared) {
-    const running = v.participants.find((p) => p.state === 'running');
+    const working = workingAgents(v), running = working[0];
+    // Several at once: "Agent, Agent 1 working".
+    if (working.length > 1) return { label: `${working.map((p) => p.label).join(', ')} working`, tone: 'working' };
     if (running) return { label: v.agentTurn?.state === 'running' || running.key !== 'do' ? `${running.label} working` : startingText(v), tone: 'working' };
     const waiting = stoppableAgent(v);
     // Its own pause (a called-in agent's job, time or question), else the task's wait it is in.
@@ -19997,6 +20034,9 @@ function statusNow(v) {
   else if (v.waitingFor && v.status !== 'active') text = v.waitingFor.summary || stageLabel(v);
   else if (running) text = 'Working';
   else text = stageLabel(v);
+  // Several agents at once (wiki planned/concurrent-agents): "Agent, Agent 1 working".
+  const working = workingAgents(v);
+  if (working.length > 1 && !['done', 'cancelled', 'failed'].includes(v.status)) return { text: `${working.map((p) => p.label).join(', ')} working`, tone: 'working', own: false };
   return { text, tone, own: false };
 }
 
@@ -22106,14 +22146,44 @@ function recipientsHtml(m, v) {
 // The task's agents beside the conversation. Clicking one starts a message to it.
 // In a conversation several agents share: the ones not idle (working, waiting
 // or called), each with its Stop. A lone agent's state is the header's.
+// Concurrent agents (wiki planned/concurrent-agents § 6): ● working, ◌ waiting
+// for memory or a free slot, ↧ work ready to land, ! a conflict handed back.
 function activeAgentsHtml(v) {
   if (!(v.participants?.length > 1)) return '';
   const tone = { running: 'working', waiting: 'waiting', queued: 'queued' };
   const hint = { running: 'Working now', waiting: v.waitingFor ? waitingText(v.waitingFor) : 'Waiting', queued: 'Called — runs when the current turn ends' };
+  const held = { 'waiting-memory': ['Waiting for memory', 'Starts once this computer has enough free memory for another agent'],
+    'waiting-slot': ['Waiting for a free slot', 'Starts once another agent of your organization finishes its turn'] };
   // An agent waiting on its own pause (a job, a time, an answer) says what for.
   const own = (p) => p.state === 'waiting' && p.waitingFor ? waitingText({ ...p.waitingFor, participant: undefined }) : '';
-  return v.participants.filter((p) => tone[p.state]).map((p) => `<span class="conversation-presence ck-agent ${tone[p.state]}" title="${esc(own(p) || hint[p.state])}">
-      <span class="presence-dot"></span>${esc(p.label)}${own(p) ? `<span class="presence-wait">${esc(own(p))}</span>` : ''}${stopAgentButton(p, 'ck-stop')}</span>`).join('');
+  return v.participants.map((p) => {
+    const wait = held[p.turn?.state];
+    const state = p.turn?.state === 'running' ? 'working' : wait ? 'queued' : tone[p.state] || (p.landing ? 'landing' : '');
+    if (!state) return '';
+    const said = wait?.[0] || own(p);
+    const title = wait?.[1] || own(p) || hint[p.turn?.state === 'running' ? 'running' : p.state] || landingTip(p.landing);
+    const fix = p.turn?.state === 'waiting-memory' ? fixesHtml([{ ...biggerComputerFix(v.taskId), title: 'Give this task a computer with more memory' }], true) : '';
+    const mark = p.landing && state !== 'landing' ? landingMark(p.landing) : '';
+    return `<span class="conversation-presence ck-agent ${state}" title="${esc(title)}">
+      ${state === 'landing' ? landingMark(p.landing) : '<span class="presence-dot"></span>'}${esc(p.label)}${said ? `<span class="presence-wait">${esc(said)}</span>` : ''}${
+      state === 'landing' && p.landing.state === 'ready' && p.landing.after ? `<span class="presence-wait">lands after ${esc(p.landing.after)}</span>` : ''}${fix}${mark}${state === 'landing' ? '' : stopAgentButton(p, 'ck-stop')}</span>`;
+  }).join('');
+}
+// An agent's work not yet in the task's checkout: ↧ ready to land, ! its conflict handed back to it.
+function landingTip(landing) {
+  if (landing?.state === 'conflict') return 'Conflict handed back to it';
+  const files = `${landing?.files ?? 0} file${landing?.files === 1 ? '' : 's'}`;
+  return landing?.after ? `${files} · lands when ${landing.after}'s turn ends` : `${files} · ready to land`;
+}
+function landingMark(landing) {
+  const conflict = landing.state === 'conflict';
+  return `<span class="landing-mark${conflict ? ' conflict' : ''}" title="${esc(landingTip(landing))}" aria-label="${esc(landingTip(landing))}">${conflict ? '!' : '↧'}</span>`;
+}
+// Concurrent agents: each agent's own turn is in the view.
+function concurrentAgents(v) { return !!v?.participants?.some((p) => p.turn); }
+// Whose turn is live now: every agent working, main agent first.
+function workingAgents(v) {
+  return (v?.participants || []).filter((p) => p.state === 'running' || p.turn?.state === 'running');
 }
 // The agent the composer's Stop button stops: the one working now, else the
 // innermost one waiting in its turn (for a credential, capacity, a retry or people).
@@ -22122,6 +22192,37 @@ function stoppableAgent(v) {
   // One waiting in the task's turn first; one waiting on its own pause after.
   return listed.find((p) => p.state === 'running') || [...listed].reverse().find((p) => p.state === 'waiting' && !p.waitingFor)
     || [...listed].reverse().find((p) => p.state === 'waiting');
+}
+// The agent a box's text addresses: its first @-agent, else whom it replies to.
+function addressedAgent(v, text, mentions) {
+  const to = composeRecipients(text, locateMentions(text, mentions), defaultRecipientFor(v)).find((selector) => selector.startsWith('agent:'));
+  return to ? to.slice(6) : 'do';
+}
+// What the composer's Stop stops: while several agents work at once, the one
+// the box addresses (else none: each has its own Stop); else stoppableAgent.
+function composerStopTarget(v, text, key) {
+  if (!concurrentAgents(v)) return stoppableAgent(v);
+  const p = v.participants.find((x) => x.key === addressedAgent(v, text, followupMentions(key)));
+  return p && (p.state !== 'idle' || p.turn) ? p : undefined;
+}
+// The composer's Stop. While several agents work at once it follows whom the
+// text addresses, so it is always drawn, hidden while that agent is idle.
+function composerStopHtml(v, text, key) {
+  const p = composerStopTarget(v, text, key);
+  if (!p) return concurrentAgents(v) ? '<button type="button" class="btn followup-stop" data-stop-agent="" hidden></button>' : '';
+  return stopAgentButton(p, 'btn followup-stop');
+}
+function syncComposerStop(ta, key) {
+  const v = S.view;
+  const btn = ta.closest('.followup-box')?.querySelector('.followup-stop');
+  if (!btn || !concurrentAgents(v) || `${v.taskId}/do` !== key) return;
+  const p = composerStopTarget(v, ta.value, key);
+  btn.hidden = !p;
+  if (!p) return;
+  btn.dataset.stopAgent = p.key;
+  btn.title = `Stop ${p.label}`;
+  btn.setAttribute('aria-label', btn.title);
+  if (!btn.innerHTML) btn.innerHTML = ICON.stop;
 }
 function stopAgentButton(p, cls) {
   return `<button type="button" class="${cls}" data-stop-agent="${esc(p.key)}" title="Stop ${esc(p.label)}" aria-label="Stop ${esc(p.label)}">${ICON.stop}</button>`;
@@ -22460,7 +22561,7 @@ function wireFollowups(v) {
     const draft = messageDraft(key);
     const { images, files } = draft;
     // The field outlives repaints (retainedComposer): what is wired on it is wired once.
-    if (!ta.followupWired) ta.addEventListener('input', () => setMessageDraft(key, ta.value));
+    if (!ta.followupWired) ta.addEventListener('input', () => { setMessageDraft(key, ta.value); syncComposerStop(ta, key); });
     ta.followupWired = true;
     const projectId = taskRecord(v.taskId)?.projectId || S.projectId;
     // An upload outlives this render: paint whichever box is on the page when it lands.
@@ -22576,11 +22677,23 @@ async function unsendPending(v, btn) {
   }
 }
 
-// The open conversation's bubble shows whichever turn streams into it now.
+// The open conversation's bubble shows whichever turn streams into it now;
+// while several turns stream at once, each its own (liveBubblesHtml).
 function updateLiveBubble() {
   const b = document.getElementById('live-bubble');
   const thread = document.getElementById('ck-thread');
-  const live = liveOutputFor(S.view, thread?.dataset?.role || 'do');
+  const lives = liveOutputsFor(S.view, thread?.dataset?.role || 'do');
+  const several = [...(thread?.querySelectorAll('.live-bubble[data-live-turn]') || [])];
+  if (lives.length > 1 || several.length) {
+    // A turn started or ended: draw the bubbles again; else only their text changes.
+    if (several.map((el) => el.dataset.liveTurn).join('\n') !== lives.map((live) => live.turnId).join('\n')) { scheduleTaskPageRender(); return; }
+    const before = captureConversationScroll(thread);
+    several.forEach((el, i) => { el.querySelector('.live-text').textContent = lives[i].text; });
+    restoreConversationScroll(thread, before);
+    paintConversationEnd(thread, true);
+    return;
+  }
+  const live = lives[0];
   if (!b) { if (thread && live) scheduleTaskPageRender(); return; } // this conversation gains its bubble
   if (!live) { b.classList.add('hidden'); return; }
   // Follow the stream only when the reader is already parked at the bottom; if
