@@ -4585,8 +4585,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         world: promptWorld,
         ...(args.agentCheckout ? { agentCheckout: args.agentCheckout } : {}),
         // The other live trees at this turn's start (#1357 part A passes them).
-        ...((args as { peers?: import('../agent/prompt.js').AgentPeer[] }).peers?.length
-          ? { peers: (args as { peers?: import('../agent/prompt.js').AgentPeer[] }).peers } : {}),
+        ...(args.peers?.length ? { peers: args.peers } : {}),
         ...(requestedComputer ? { computer: requestedComputer } : {}),
         ...(turnDisk?.check ? { disk: turnDisk.check.disk } : {}),
         ...(otherProviders.length ? { providers: otherProviders } : {}),
