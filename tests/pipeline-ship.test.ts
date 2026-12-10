@@ -495,6 +495,33 @@ describe('software-dev: every branch of a task lands as its own pull request', (
     expect((await git(repo, ['log', '--oneline', 'main'])).stdout).toContain(`merge tavya/${taskId} into main`);
   }, 150_000);
 
+  // pramana#230 (2026-12-10): paused on a long build, the agent was woken by a
+  // message, fixed an outage, opened that fix's own pull request (open_pr with
+  // a branch: "keep working") and ended its turn. The shipped branch counted
+  // as its decision to end the pause, so the turn became its finished report:
+  // once the fix landed, the half-done rest went to Review with Confirm PR.
+  it('opening one branch\'s pull request while answering a message keeps the pause it interrupted', async () => {
+    const repo = await h.makeRepo('ship-keeps-pause');
+    const { taskId, handle } = await start(repo, '@pause 600');
+    await expect.poll(async () => (await view(handle)).waitingFor?.kind, { timeout: 30_000 }).toBe('timer');
+    const until = (await view(handle)).waitingFor.until;
+    await handle.signal('followUp', { id: 'outage', role: 'user', ts: 0,
+      text: ['The site is down!', '@branch docs', docsCommit, '@ship docs', '@incomplete'].join('\n') });
+    const { child: docs } = await pullRequest(handle, 1);
+    // The pause goes on, to its own deadline: the task is not finishing.
+    await expect.poll(async () => (await view(handle)).waitingFor?.kind, { timeout: 30_000 }).toBe('timer');
+    const waiting = await view(handle);
+    expect(waiting.stage).toBe('do');
+    expect(Math.abs(waiting.waitingFor.until - until)).toBeLessThan(2_000);
+    // The pull request lands on its own, and nothing went to Review meanwhile.
+    // (Its landing wakes the agent with the news; the mock answers news with open_pr.)
+    expect((await h.store.eventsOfType(taskId, 'view.updated')).map((e: any) => e.payload.stage)).not.toContain('review');
+    await docs.signal('confirm');
+    expect((await docs.result()).stage).toBe('done');
+    await handle.signal('cancel').catch(() => undefined);
+    await handle.result();
+  }, 150_000);
+
   it('a task across several repositories lands them together through one Review (task #644)', async () => {
     const front = await h.makeRepo('ship-together-front');
     const back = await h.makeRepo('ship-together-back');
