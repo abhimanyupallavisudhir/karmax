@@ -2263,6 +2263,10 @@ export interface TaskView {
      * is resumed at the latest; `retry`: when a stage that failed on
      * infrastructure runs again (epoch ms). */
     until?: number;
+    /** An `account` wait the quota scheduler holds: `until` is when a login out of
+     * quota now resets, sooner than quota elsewhere is released ("Waiting for a
+     * Claude login · ~02:10", not "Held for higher-priority work"). */
+    untilReset?: boolean;
     /** A wait for a machine (`retry`, summary "Waiting for a machine"): the
      * tasks admitted before it in its queue (src/world/machine-wait.ts). */
     ahead?: number;

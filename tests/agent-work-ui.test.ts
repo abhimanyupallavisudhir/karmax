@@ -20,6 +20,8 @@ const queue = {
     { ...row('held', 3, { priority: 'low' }), turnId: 'w3', status: 'held', until: Date.UTC(2030, 0, 1, 14, 20) },
     { ...row('pinned', 4), turnId: 'w4', status: 'quota', until: Date.UTC(2030, 0, 1, 18, 50),
       pins: [{ above: 'held', below: 'pinned', by: 'user:1' }] },
+    // Held where a login has quota, but a login out of quota resets sooner (#1378).
+    { ...row('reset', 6, { priority: 'high' }), turnId: 'w6', status: 'held', until: Date.UTC(2030, 0, 1, 2, 10), untilReset: true },
   ],
 };
 
@@ -36,7 +38,7 @@ describe('Agent work on the Queues page', () => {
          status: rows.map((r) => r.querySelector('.task-sub').textContent.trim()),
          pins: $('#main').querySelectorAll('[data-unpin]').length })
     `);
-    expect(view.trees).toEqual(['run', 'next', 'held', 'pinned']);
+    expect(view.trees).toEqual(['run', 'next', 'held', 'pinned', 'reset']);
     expect(view.subs).toEqual(['sub']);
     // Running, the waiting tree that starts next, then the divider, then held and out-of-quota work.
     expect(view.divider).toBe(2);
@@ -44,6 +46,7 @@ describe('Agent work on the Queues page', () => {
     expect(view.status[1]).toBe('Next');
     expect(view.status[2]).toMatch(/^Held until /);
     expect(view.status[3]).toMatch(/^Quota resets /);
+    expect(view.status[4]).toMatch(/^Login resets ~/);
     expect(view.pins).toBe(1);
     expect(ui.errors).toEqual([]);
     await ui.close();
@@ -76,8 +79,8 @@ describe('Agent work on the Queues page', () => {
       S.agentWork = ${JSON.stringify(queue)};
       $('#main').innerHTML = agentWorkPanel() + '<div id="marked">' + (S.agentWork = ${JSON.stringify(marked)}, agentWorkPanel()) + '</div>';
     `);
-    // Only the held tree offers it.
-    expect(await ui.page.locator('#main > .work-list [data-run-now]').evaluateAll((bs) => bs.map((b) => b.getAttribute('data-run-now')))).toEqual(['held']);
+    // Only held trees offer it (one waiting for a login to reset is held too: Run now starts it on the login kept back).
+    expect(await ui.page.locator('#main > .work-list [data-run-now]').evaluateAll((bs) => bs.map((b) => b.getAttribute('data-run-now')))).toEqual(['held', 'reset']);
     await ui.page.locator('#main > .work-list [data-run-now="held"]').click();
     await expect.poll(() => ui.calls.some((c) => c.method === 'PUT' && c.path.startsWith('/api/scheduling/run-now/held'))).toBe(true);
     await ui.page.locator('#marked [data-run-now-undo="held"]').click();

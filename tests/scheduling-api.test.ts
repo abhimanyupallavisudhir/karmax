@@ -7,6 +7,7 @@ import { ArrivalForecast } from '../src/scheduling/forecast.js';
 import { PRIOR, fitModel } from '../src/scheduling/model.js';
 import { planGrants, type PlanInput } from '../src/scheduling/planner.js';
 import { meterKey } from '../src/domain/long-running.js';
+import { readFileSync } from 'node:fs';
 
 /**
  * Agent work in quota order, and the orders people (or agents) set by dragging
@@ -38,7 +39,7 @@ describe('scheduling queue API', () => {
     const org = project.organizationId ?? 'org_personal';
     setLive({ queue: [{ taskId: a.id, turnId: '1' }, { taskId: sub.id, turnId: '2' }],
       granted: [{ taskId: b.id, turnId: '0', accountId: 'login:x', grantedAt: 5 }],
-      holds: [{ taskId: a.id, turnId: '1', status: 'held', until: 1000 }] });
+      holds: [{ taskId: a.id, turnId: '1', status: 'held', until: 1000, untilReset: true }] });
     await store.kvSet(queueKey(org), JSON.stringify({ at: 1, running: [], prices: {}, waiting: [
       { taskId: sub.id, turnId: '2', root: b.id, status: 'next', priority: 'medium' },
       { taskId: a.id, turnId: '1', root: a.id, status: 'held', until: 900, priority: 'medium' }] }));
@@ -46,6 +47,9 @@ describe('scheduling queue API', () => {
     expect(view.running).toEqual([expect.objectContaining({ taskId: b.id, root: b.id, accountId: 'login:x', since: 5 })]);
     expect(view.waiting.map((w) => [w.taskId, w.root, w.status, w.until])).toEqual([[sub.id, b.id, 'next', undefined], [a.id, a.id, 'held', 1000]]);
     expect(view.waiting[0]).toMatchObject({ rootTitle: 'Beta', title: 'Beta part' });
+    // Held until a login out of quota resets (#1378): the row says so.
+    expect(view.waiting[1]).toMatchObject({ untilReset: true });
+    expect(view.waiting[0]).not.toHaveProperty('untilReset');
     (await store.close());
   });
 
@@ -86,6 +90,19 @@ describe('scheduling queue API', () => {
     expect(day('urgent')).toBeGreaterThan(0);
     expect(day('medium') / day('urgent')).toBeGreaterThan(0.8);
     expect(day('medium') / day('urgent')).toBeLessThan(1.25);
+    (await store.close());
+  });
+
+  // #1378: a task's wait shows the coordinator's answer whole, the login it waits for included, never a stale one.
+  it('reads a held turn\'s wait live: until a login resets, or held for better work', async () => {
+    const { store, setLive, api } = await setup();
+    const view = { waitingFor: { kind: 'account' as const, provider: 'claude', reason: 'held' as const, until: 3, untilReset: true } };
+    setLive({ waiting: true, reason: 'held', detail: 'Held until a login resets', heldUntil: 5, untilReset: true });
+    expect((await api.withLiveAccountWait('t', view)).waitingFor).toEqual({ kind: 'account', provider: 'claude', reason: 'held',
+      detail: 'Held until a login resets', until: 5, untilReset: true });
+    setLive({ waiting: true, reason: 'held', detail: 'Held for higher-priority work', heldUntil: 9 });
+    expect((await api.withLiveAccountWait('t', view)).waitingFor).toEqual({ kind: 'account', provider: 'claude', reason: 'held',
+      detail: 'Held for higher-priority work', until: 9 });
     (await store.close());
   });
 
@@ -133,6 +150,84 @@ describe('planner', () => {
     const busy = { ...input, accounts: accounts.map((a) => a.id === other ? { ...a, inUse: 10 } : a) };
     expect((await planGrants(store, busy, now)).grants).toEqual([{ taskId: ceo.id, turnId: 't', accountId: first }]);
     (await store.close());
+  });
+
+  // #1378: a held turn whose soonest start is a full login's reset says so, and is planned again then.
+  it('holds a turn until a full login resets when that comes first, plans again at the reset, and starts it then', async () => {
+    const { store, project, task } = await setup();
+    const org = project.organizationId ?? 'org_personal';
+    const min = 60_000, reset = Date.UTC(2030, 0, 7, 10, 5), now = reset - 5 * min;
+    const hog = await task('Big low tree', { params: { prompt: 'h', priority: 1 } });
+    await store.kvSet(`scheduling:tree:${hog.id}`, JSON.stringify({ organizationId: org, spent: 100, burn: 0.4 }));
+    // a: 5-hour window full until `reset`; b: 98% of its window used, resets hours later.
+    const probe = (session: number, sessionReset: number, weekReset: number) => JSON.stringify({ ok: true, at: now,
+      session: { pct: session, resetAt: sessionReset }, week: { pct: 11, resetAt: weekReset } });
+    await store.kvSet('usage:login:a', probe(100, reset, reset + 5 * 1440 * min));
+    await store.kvSet('usage:login:b', probe(98, reset + 205 * min, reset + 6 * 1440 * min));
+    // High-priority work arrives each day in the hour before the reset.
+    const daily = new ArrivalForecast();
+    for (let day = 21; day >= 1; day--) for (let i = 0; i < 3; i++) daily.observe((reset - 65 * min) / min - day * 1440 + 10 * i, 'high');
+    daily.advanceTo(now / min);
+    const plan = async (at: number) => {
+      await store.kvSet(modelKey(org), JSON.stringify({ fittedAt: at, forecast: daily.toJSON(), size: PRIOR.size, burn: 0.4, lanes: 1, trees: 0 }));
+      return planGrants(store, { accounts: ['login:a', 'login:b'].map((id) => ({ id, provider: 'claude', kind: 'login' as const, status: 'available', inUse: 0, maxConcurrent: 10 })),
+        queue: [{ taskId: hog.id, turnId: 't', provider: 'claude', allowed: ['login:a', 'login:b'] }], granted: [] }, at);
+    };
+    const held = await plan(now);
+    expect(held.grants).toEqual([]);
+    expect(held.holds).toEqual([{ taskId: hog.id, turnId: 't', status: 'held', until: reset, untilReset: true }]);
+    expect(JSON.parse((await store.kvGet(queueKey(org)))!).waiting[0]).toMatchObject({ status: 'held', until: reset, untilReset: true });
+    // Planned again at the reset, not up to ten minutes after it …
+    expect(held.recheckMs).toBe(5 * min);
+    // … when it starts.
+    expect((await plan(reset + min)).grants).toEqual([{ taskId: hog.id, turnId: 't', accountId: expect.stringMatching(/^login:[ab]$/) }]);
+    (await store.close());
+  });
+
+  // tavya.io 2026-12-10 01:12 (#1378), replayed from production's kv: redwood's
+  // 5-hour window full until 02:10 (its week nearly unused), claude-manyu-old
+  // weekly-only (13% used, resets Dec 14). #1357 (high, $41 spent, rank 0.29) and
+  // #1354 (medium, $13, rank 0.18) both read "Held for higher-priority work until"
+  // Dec 12–14; redwood took #1357 at 02:10.
+  describe('production, 2026-12-10 01:12', () => {
+    const fixture = JSON.parse(readFileSync(new URL('./fixtures/scheduling-2026-12-10.json', import.meta.url), 'utf8'));
+    const redwood = 'login:claude:redwood', weekly = 'login:claude:claude-manyu-old';
+    const resetAt: number = fixture.kv[`quota:observed:${redwood}`].session.resetsAt;
+    const replay = async (num: '#1357' | '#1354') => {
+      const { store, project, task } = await setup();
+      const org = project.organizationId ?? 'org_personal';
+      const tree = fixture.trees[num];
+      const turn = await task(num, { params: { prompt: num, priority: tree.priority } });
+      await store.kvSet(`scheduling:tree:${turn.id}`, JSON.stringify({ ...tree.ledger, organizationId: org }));
+      for (const [k, v] of Object.entries(fixture.kv)) if (!k.startsWith('scheduling:model:')) await store.kvSet(k, JSON.stringify(v));
+      const input: PlanInput = { accounts: [redwood, weekly].map((id) => ({ id, provider: 'claude', kind: 'login' as const, status: 'available', inUse: 0, maxConcurrent: 10 })),
+        queue: [{ taskId: turn.id, turnId: 't', provider: 'claude', allowed: [redwood, weekly] }], granted: [] };
+      const plan = async (at: number) => {
+        await store.kvSet(modelKey(org), JSON.stringify({ ...fixture.kv['scheduling:model:org_personal'], fittedAt: at }));
+        return planGrants(store, input, at);
+      };
+      return { store, org, turn, plan };
+    };
+
+    it('says the high-priority turn waits for redwood\'s reset, and starts it then', async () => {
+      const { store, org, turn, plan } = await replay('#1357');
+      const held = await plan(fixture.at);
+      expect(held.grants).toEqual([]);
+      expect(held.holds).toEqual([{ taskId: turn.id, turnId: 't', status: 'held', until: resetAt, untilReset: true }]);
+      expect(JSON.parse((await store.kvGet(queueKey(org)))!).waiting[0]).toMatchObject({ status: 'held', until: resetAt, untilReset: true });
+      // Once redwood is back, its week counts in the supply again and the turn starts (either login: they are priced alike then).
+      expect((await plan(resetAt + 60_000)).grants).toEqual([{ taskId: turn.id, turnId: 't', accountId: expect.stringMatching(/redwood|manyu-old/) }]);
+      (await store.close());
+    });
+
+    it('does not promise the medium one redwood\'s reset: the week there would still keep it for better work', async () => {
+      const { store, turn, plan } = await replay('#1354');
+      const held = await plan(fixture.at);
+      expect(held.grants).toEqual([]);
+      expect(held.holds).toEqual([{ taskId: turn.id, turnId: 't', status: 'held', until: expect.any(Number) }]);
+      expect(held.holds[0]!.until!).toBeGreaterThan(resetAt);
+      (await store.close());
+    });
   });
 
   it('runs a held task when someone says to run it now, shows that, and forgets it once the task is done', async () => {
