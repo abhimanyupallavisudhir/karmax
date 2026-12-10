@@ -184,6 +184,8 @@ describe('review artifact viewer', () => {
       renderMarkdown: () => '', texToggleHtml: () => '', mountMarkdownSurface: vi.fn(), wireTexToggles: vi.fn(), closeTask, S: state,
       $: select, resetChord: vi.fn(), inRail: () => false,
       focusedEnterAction: () => null,
+      // Esc tries the page's own Escape commands first (none here), then closes the top panel.
+      dispatchKey: () => false, filesTypeAhead: () => false,
     });
     vm.runInContext(source + '\n' + app.slice(app.indexOf('function closeTopOverlay()'),
       app.indexOf('// -- the dispatcher')) + '\n' + app.slice(app.indexOf('function bindKeys()'),
