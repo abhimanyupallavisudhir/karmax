@@ -11,6 +11,35 @@ import { ValidationError } from './errors.js';
 import { normalizeAgentAuthority } from './agent-authority.js';
 
 const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
+
+/** A task-form agent field written without its colon: `agent_do` for `agent:do`. */
+const COLON_FREE_AGENT = /^agent_([a-z][a-z0-9-]*)$/;
+
+/**
+ * Task-form params with every `agent_<role>` key read as `agent:<role>`.
+ * Gemini cannot write an object key that holds a colon in a tool call: asked
+ * for `{"agent:do": …}` it sends `{"agent": null}` (free-form params) or ends
+ * the response with MALFORMED_FUNCTION_CALL (a declared `agent:do`), which
+ * OpenCode answers by asking again (task #1337: 15 hours without the sub-task
+ * it meant to create; measured 2026-12-09, wiki features/no-progress-guard).
+ * So every way params come in (create_task, create_sub_task, an edit) takes
+ * either spelling; stored params keep the colon. Both spellings of one field
+ * with different values are refused, not guessed between.
+ */
+export function colonAgentKeys<T>(params: T): T {
+  if (!params || typeof params !== 'object' || Array.isArray(params)) return params;
+  const entries = Object.entries(params as Record<string, unknown>);
+  if (!entries.some(([key]) => COLON_FREE_AGENT.test(key))) return params;
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of entries) {
+    const role = COLON_FREE_AGENT.exec(key)?.[1];
+    const name = role ? `agent:${role}` : key;
+    if (Object.hasOwn(out, name) && JSON.stringify(out[name]) !== JSON.stringify(value))
+      throw new ValidationError(`params give "${name}" twice ("agent_${name.slice(6)}" and "${name}") with different values`);
+    out[name] = value;
+  }
+  return out as T;
+}
 const set = (value: unknown) => value !== undefined && value !== null && value !== '';
 
 /**
@@ -115,7 +144,7 @@ export function childPriceBy(parentParams: Record<string, unknown> | undefined, 
  */
 export async function subTaskParams(store: Store, args: { projectId: string; parentTaskId: string; params: unknown;
   computers?: ComputerChecks }): Promise<SubTaskParams | undefined> {
-  const { params } = args;
+  const params = colonAgentKeys(args.params);
   if (params === undefined || params === null) return undefined;
   if (typeof params !== 'object' || Array.isArray(params)) throw new ValidationError('params must map task-form fields to values');
   // Children always run software-dev (see prepareChildTask).
@@ -127,7 +156,8 @@ export async function subTaskParams(store: Store, args: { projectId: string; par
   const out: SubTaskParams = {};
   for (const [name, value] of Object.entries(params)) {
     const field = fields.find((candidate) => candidate.name === name);
-    if (!field) throw new ValidationError(`unknown field "${name}": a sub-task's params take ${ownFields.join(', ')}`);
+    if (!field) throw new ValidationError(`unknown field "${name}": a sub-task's params take `
+      + ownFields.map((own) => own.replace(/^agent:/, 'agent_')).join(', '));
     if (field.type === 'computer') {
       const computer = await subTaskComputer(store, project, args.parentTaskId, value, args.computers);
       if (computer) out.computer = computer;

@@ -83,6 +83,7 @@ import {
 import { enabledFeatures } from '../platform/early-access.js';
 import { AgentAdapter, type TurnResult, type AdapterTurn, type TurnInput } from '../agent/types.js';
 import { KARMAX_RUNTIME_PROTOCOL, runRuntimeTurn, type RunTurnDeps } from '../agent/runtime.js';
+import { AgentMadeNoProgress } from '../agent/no-progress.js';
 import { TaskSecrets, cardRef, handleRef, paymentCardDetails, recordSecretRefs, secretScope, taskRef } from '../autonomy/task-secrets.js';
 import { gateFollowUps } from './follow-up-gate.js';
 import { FOLLOW_UP_JOURNAL_TYPES, followUpMark } from './follow-up-wakes.js';
@@ -350,6 +351,9 @@ function classifyTurnError(err: unknown, provider?: Provider, sandbox?: { diagno
     || err instanceof AgentToolsUnavailable || tavyaDatabaseOutage(err)) {
     return ApplicationFailure.create({ message: msg, type: 'agent-infra', nonRetryable: false, cause });
   }
+  // The model kept answering without doing anything (no-progress.ts): a person
+  // decides, with Retry continuing the session; no Resolve turn, no blind retry.
+  if (err instanceof AgentMadeNoProgress) return ApplicationFailure.create({ message: msg, type: 'agent-stalled', nonRetryable: true, cause });
   if (err instanceof ProviderPolicyFailure || isProviderPolicyRejection(err)) {
     const failure = err instanceof ProviderPolicyFailure ? err : new ProviderPolicyFailure(err, provider);
     return ApplicationFailure.create({
@@ -414,7 +418,8 @@ interface StoppedTurn {
   /** How many of the conversation's messages the stopped turn had read. */
   seen: number;
   at: number;
-  reason?: 'compute' | 'provider';
+  /** `no-progress`: the no-progress guard stopped it (agent/no-progress.ts) and a person's Retry continues it. */
+  reason?: 'compute' | 'provider' | 'no-progress';
   detail?: string;
   /** The config home of the login the stopped turn ran on, which holds its
    * session ('(profile)' for none): the continuation may be leased another. */
@@ -3785,13 +3790,19 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           deliveredMessages = 0;
           const read = Math.min(Math.max(Number(stopped.seen) || 0, restoredJournal?.delivered ?? 0), messages.length);
           stoppedResumed = { seen: messages.length };
-          const provider = stopped.reason === 'provider';
-          messages = [{ id: `${provider ? 'provider' : 'compute'}-resumed-${Date.now()}`, role: 'user', ts: Date.now(),
-            text: provider
+          const reason = stopped.reason === 'provider' || stopped.reason === 'no-progress' ? stopped.reason : 'compute';
+          // A person chose to go on: the guard counts afresh.
+          if (reason === 'no-progress' && restoredJournal) delete restoredJournal.noProgress;
+          messages = [{ id: `${reason}-resumed-${Date.now()}`, role: 'user', ts: Date.now(),
+            text: reason === 'provider'
               ? `(This turn was interrupted mid-run because the model provider was unavailable${stopped.detail ? ` (${stopped.detail.replace(/[.\s]+$/, '')})` : ''}; ${BRAND} waited and is continuing it. ${INTERRUPTED_COMMANDS} ${INTERRUPTED_REPLY})`
-              : `(This turn was stopped because the organization ran out of ${BRAND} credits, and the computer was parked; there are credits again. ${INTERRUPTED_COMMANDS} ${INTERRUPTED_REPLY})` },
+              : reason === 'no-progress'
+                ? `(${BRAND} stopped this turn: ${stopped.detail?.replace(/\s*Retry continues[\s\S]*$/, '') ?? 'your responses did nothing for a long time.'} A person chose to continue it. `
+                  + 'Do not repeat what did not work: if a tool call kept failing, put any long text in a file first and make the call short. '
+                  + `${INTERRUPTED_REPLY})`
+                : `(This turn was stopped because the organization ran out of ${BRAND} credits, and the computer was parked; there are credits again. ${INTERRUPTED_COMMANDS} ${INTERRUPTED_REPLY})` },
           ...messages.slice(read)];
-          (await record(args.taskId, 'turn.resumed', { role: args.role, reason: provider ? 'provider' : 'compute' }));
+          (await record(args.taskId, 'turn.resumed', { role: args.role, reason }));
         }
       }
 
@@ -5551,6 +5562,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         if (!diagnosing) {
           const outage = providerOutageReason(failure);
           if (outage !== undefined) await rememberStopped('provider', outage);
+          // A person's Retry continues this session, told why it stopped.
+          if (failure instanceof ApplicationFailure && failure.type === 'agent-stalled') await rememberStopped('no-progress', failure.message);
           throw failure;
         }
         const diagnosis = await diagnosing;

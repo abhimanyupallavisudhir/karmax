@@ -359,7 +359,7 @@ describe('prompt preamble (SPEC §5.4)', () => {
   it('tells agents to hand post-landing work to a task that depends on theirs', () => {
     expect(GLOBAL_INSTRUCTIONS).toContain('If something must still be done after your changes land');
     expect(GLOBAL_INSTRUCTIONS).toContain('create a task that depends on yours');
-    expect(GLOBAL_INSTRUCTIONS).toContain('params["agent:do"].resumeFrom {taskId: <your task id>, role: "do"}');
+    expect(GLOBAL_INSTRUCTIONS).toContain('params.agent_do.resumeFrom {taskId: <your task id>, role: "do"}');
     // The trigger shape the instructions spell out is one tasks actually arm on.
     expect(GLOBAL_INSTRUCTIONS).toContain('params.triggers [{kind: "dependency", tasks: [<your task id>]}]');
     expect(normalizeTriggers({ triggers: [{ kind: 'dependency', tasks: ['task_a'] }] })).toEqual([{ kind: 'dependency', tasks: ['task_a'] }]);
