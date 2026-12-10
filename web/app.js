@@ -14463,6 +14463,7 @@ function adoptComposerState(live, fresh) {
   if (listening) S.dictation.placeholder = fresh.placeholder; // shown again once it stops
   else if (field.placeholder !== fresh.placeholder) field.placeholder = fresh.placeholder;
   if (field.disabled !== fresh.disabled) field.disabled = fresh.disabled;
+  if (field.title !== fresh.title) field.title = fresh.title;
   if (field.getAttribute('rows') !== fresh.getAttribute('rows')) {
     if (fresh.hasAttribute('rows')) field.setAttribute('rows', fresh.getAttribute('rows')); else field.removeAttribute('rows');
   }
@@ -16839,7 +16840,6 @@ function conversationPane(v, t) {
   // The follow-up affordance (SPEC §5.6) lives inside each agent's conversation,
   // so a human can address any agent — Do, Merge, or Confirm — not just Do. It
   // appears only when the workflow currently allows follow-ups.
-  const agentName = esc(t.label || t.role);
   const followUp = (v.actions || []).find((a) => a.name === 'followUp');
   // After Confirm the approved PR lands as it is: a message to the agent
   // carries the work on in a new task (wiki features/continue-after-confirm):
@@ -16879,9 +16879,9 @@ function conversationPane(v, t) {
   const pending = pendingMessagesHtml(v, t, entries, canFollowUp);
   const fu = canFollowUp
     ? `<div class="ck-compose"><div class="followup-box" data-task-id="${esc(v.taskId)}" data-role="${esc(t.role)}">${composerHtml({
-        field: `<textarea class="followup-input"${narrowViewport() ? ' rows="1"' : ''} placeholder="${followupPlaceholder(v, t, agentName)}" ${followUp.enabled ? '' : 'disabled'}>${esc(draft.text)}</textarea>`,
+        field: `<textarea class="followup-input"${narrowViewport() ? ' rows="1"' : ''} placeholder="${esc(followupPlaceholder(v, t))}" title="${esc(followupHint(t))}" ${followUp.enabled ? '' : 'disabled'}>${esc(draft.text)}</textarea>`,
         inner: t.shared ? newAgentFormsHtml(v, `${v.taskId}/${t.role}`) : '',
-        tip: `Drop or paste files here (25 MB each, 50 MB per message). Type ${t.shared ? '@ to bring in an agent or a person, ' : ''}[[ to add a wiki page.`,
+        tip: `${followupHint(t).replace(' · ', '. ')}. Drop or paste files here (25 MB each, 50 MB per message).`,
         mic: followUp.enabled ? `followup:${v.taskId}/${t.role}` : '',
         buttons: `${t.shared ? composerStopHtml(v, draft.text, `${v.taskId}/${t.role}`) : ''}
               <button class="btn primary followup-send" data-keys="${SEND_KEYS}" ${followUp.enabled ? '' : 'disabled'} title="${continues ? `Continue (${esc(fmtKeys(SEND_KEYS))}): the approved PR lands as it is; the agent carries on in a new task.` : `Send (${esc(fmtKeys(SEND_KEYS))})`}">${continues ? 'Continue' : 'Send'}</button>`,
@@ -16936,16 +16936,29 @@ function wireEarlierMessages(thread) {
   }, { passive: true });
 }
 
-// Who a message goes to, and on a computer how to call others in. A phone's box
-// keeps to one line; the ⓘ beside Attach files says the same. HTML-escaped
-// (`agentName` comes escaped).
-function followupPlaceholder(v, t, agentName) {
-  const to = t.shared
-    ? (defaultRecipientFor(v) === 'agent:do' ? 'Message the agent' : `Reply to ${esc(participantLabelOf(defaultRecipientFor(v).slice(6), v))}`)
-    : (t.role === 'do' ? 'Message the agent' : `Message ${agentName}`);
-  if (narrowViewport()) return to;
-  return `${to}${t.shared ? ' · @ to call an agent or person' : ''} · [[ for wiki`;
+// The agents in a shared conversation: the main agent and every other one that
+// has spoken or been called in (a Reviewer the route lists but has not run yet
+// is not in it).
+function conversationAgents(v) {
+  return (v?.participants || []).filter((p) => p.key === 'do' || p.messages > 0 || (p.state && p.state !== 'idle') || p.turn);
 }
+// Whom a box's text without an @mention goes to, by the name the thread shows
+// (defaultRecipientFor), once the conversation has more than one agent.
+function composerRecipient(v, t) {
+  if (!t.shared) return t.role === 'do' ? 'Message the agent' : `Message ${t.label || t.role}`;
+  const to = defaultRecipientFor(v).slice(6);
+  if (to !== 'do') return `Reply to ${participantLabelOf(to, v)}`;
+  return conversationAgents(v).length > 1 ? `Message ${participantLabelOf('do', v)}` : 'Message the agent';
+}
+// The box's placeholder: whom it messages and, on a computer, how to call others
+// in (it teaches: wiki features/settings-design). A phone's box keeps to one line.
+function followupPlaceholder(v, t) {
+  const to = composerRecipient(v, t);
+  return narrowViewport() ? to : `${to}${t.shared ? ' · @ to call an agent or person' : ''} · [[ for wiki`;
+}
+// How to address someone else and cite the wiki: the box's tooltip (hover) and
+// its ⓘ (tap), not visible text.
+function followupHint(t) { return t.shared ? '@ to message someone else · [[ to add a wiki page' : '[[ to add a wiki page'; }
 
 // The task page's one toolbar, under the title: its two views, then — on the
 // conversation — whose conversation and what is running, the conversation's

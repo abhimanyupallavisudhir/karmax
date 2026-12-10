@@ -49,7 +49,7 @@ const { fakeConsole, launch } = require('../tests/helpers/fake-console.cjs');
     const field = () => page.evaluate(() => {
       const el = document.querySelector('.followup-box[data-role="do"] .followup-input');
       return { kept: el?.marked === true, focused: document.activeElement === el, value: el?.value, caret: el?.selectionStart,
-        placeholder: el?.placeholder, disabled: el?.disabled };
+        placeholder: el?.placeholder, title: el?.title, disabled: el?.disabled };
     });
 
     await box.tap();
@@ -58,7 +58,7 @@ const { fakeConsole, launch } = require('../tests/helpers/fake-console.cjs');
 
     // 1. Plain typing between events: the same field, focused, its text and caret as they were.
     await agentWorks(3);
-    assert.deepEqual(await field(), { kept: true, focused: true, value: 'Make the header', caret: 15, placeholder: 'Message the agent', disabled: false },
+    assert.deepEqual(await field(), { kept: true, focused: true, value: 'Make the header', caret: 15, placeholder: 'Message the agent', title: '[[ to add a wiki page', disabled: false },
       'the agent working does not replace the field being typed in');
     await page.keyboard.type(' sticky');
     assert.equal((await field()).value, 'Make the header sticky', 'typing continues where it was');
