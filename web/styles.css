@@ -1857,6 +1857,8 @@ details.rail-widgets[open] > summary::after { transform: rotate(90deg); }
 .msg-meta { display: flex; align-items: center; gap: 8px; margin-bottom: 4px; }
 .msg-meta-gap { flex: 1; }
 .msg .role { font-size: var(--fs-12h); font-weight: 600; color: var(--ink-2); }
+/* The speaker's name never breaks; its recipients (.msg-to) shorten first. */
+.msg-meta > .role { flex-shrink: 0; white-space: nowrap; }
 .msg.user .role { color: var(--ink-3); font-weight: 500; }
 .msg.input-request { background: var(--accent-weak); border-color: color-mix(in srgb, var(--accent) 30%, var(--line)); border-inline-start: 3px solid var(--accent); }
 .msg.input-request .msg-meta { margin-bottom: 7px; }
