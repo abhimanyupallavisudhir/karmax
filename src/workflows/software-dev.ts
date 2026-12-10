@@ -498,6 +498,9 @@ const CAPACITY_WAIT_ENDS_IN_ASK = 'stages-capacity-wait-ends-in-ask-v1';
 const PROVIDER_OUTAGE_WAITS = 'provider-outage-waits-v1';
 /** A pause a message interrupted goes on after the turn that answered it. */
 const PAUSE_GOES_ON = 'pause-goes-on-after-interruption-v1';
+/** …also after a turn that opened one branch's pull request (open_pr with a
+ * branch says "keep working"): only open_pr alone finishes (pramana#230). */
+const SHIPPING_KEEPS_PAUSE = 'pause-goes-on-after-shipping-v1';
 /** A `needs_input` question asked only through pause's `message` is said in
  * the conversation, so it (and its form) outlives the wait (#1060). */
 const ASK_IN_CONVERSATION = 'needs-input-asked-in-conversation-v1';
@@ -6882,15 +6885,17 @@ Inspect the complete current diff and specifically compare its delta from the re
 
     // A pause a message (or a sub-task) interrupted goes on after the turn
     // that answered it, to its own deadline, unless that turn chose otherwise:
-    // its own pause, open_pr, a raise, sub-tasks, waiting for them. Every
-    // interruption used to need another pause call, and left a note behind.
+    // its own pause, open_pr (without a branch), a raise, sub-tasks, waiting
+    // for them. Every interruption used to need another pause call, and left a
+    // note behind. One branch's pull request is not a choice to stop waiting:
+    // it lands on its own while the agent keeps working (SHIPPING_KEEPS_PAUSE).
     let pauseWait = turn.wait;
     if (interruptedPause && patched(PAUSE_GOES_ON)) {
       const left = interruptedPause.until - Date.now();
       // Before the explicit Open PR cycle, ending a turn was finishing it.
       const decided = !explicitPrCycle || (modeSwitching && goalMode && !!turn.completed)
         || !!(turn.wait || turn.openPrRequested || turn.raise || turn.waitForSubtasks || turn.subTasks?.length
-        || turn.shipped?.length || prRequested);
+        || (turn.shipped?.length && !patched(SHIPPING_KEEPS_PAUSE)) || prRequested);
       if (!decided && left > 0 && !halted() && !cancelled)
         pauseWait = { ...interruptedPause.wait, minutes: left / (input.waitMinuteMs ?? 60_000) };
       interruptedPause = undefined;
