@@ -2989,10 +2989,11 @@ async function softwareDevImpl(
             error = lastError;
             break;
           }
-          // A model provider that sent nothing through a request and its retry,
-          // as recorded between tasks #1243 and #1250: the task says so and waits
-          // for a person's Retry, which continues the session. Turns since fail
-          // as a provider outage and wait above.
+          // The model kept answering without doing anything (no-progress.ts,
+          // task #1337; between tasks #1243 and #1250 also a provider that sent
+          // nothing through a request and its retry, which since fails as a
+          // provider outage and waits above): the task says so and waits for a
+          // person's Retry, which continues the session.
           if (failureHasType(err, 'agent-stalled')) {
             cause = 'task';
             lastError = describeError(err);

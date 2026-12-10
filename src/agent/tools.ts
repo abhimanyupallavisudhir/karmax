@@ -188,14 +188,14 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
     name: 'create_sub_task',
     description:
       'Delegate to a child task. It branches off your current work and merges back into YOUR branch (not main), and YOU are its confirmer: when it reaches Review or gets stuck it will raise to you (surfaced as a message) and you answer with respond_to_sub_task. It starts when your current turn ends, and first saves this task\'s writable project data for it to start from: stop anything writing into it (a server, a job, an open SQLite database) before you call it, or the save fails and no sub-task is created. You manage your children to completion before you finish. '
-      + 'It runs your agent on a computer like yours (your own Computer: provider and size) unless `params` choose others: create_task\'s task-form fields, e.g. {"agent:do": {"provider": "codex", "model": "gpt-6.2-sol", "effort": "high"}}, {"agent:do": {"avatarId": "…"}} or {"computer": {"cpu": 2, "memoryMb": 4096, "diskGb": 30}} (the sizes it names, over yours; "provider": "any" lets the platform pick whichever connected or managed computer fits and has room, a named provider such as "aws" pins it). Only the agent fields and the computer can be set; the branch and project stay yours. It acts with your authority, including whatever you are granted later, so there is nothing to grant it. An invalid or unavailable choice is refused and nothing is created. '
+      + 'It runs your agent on a computer like yours (your own Computer: provider and size) unless `params` choose others: create_task\'s task-form fields, e.g. {"agent_do": {"provider": "codex", "model": "gpt-6.2-sol", "effort": "high"}}, {"agent_do": {"avatarId": "…"}} or {"computer": {"cpu": 2, "memoryMb": 4096, "diskGb": 30}} (the sizes it names, over yours; "provider": "any" lets the platform pick whichever connected or managed computer fits and has room, a named provider such as "aws" pins it). Only the agent fields and the computer can be set; the branch and project stay yours. `agent_do` is the task form\'s `agent:do` field: write it without the colon (some models cannot write a key that holds one). It acts with your authority, including whatever you are granted later, so there is nothing to grant it. An invalid or unavailable choice is refused and nothing is created. '
       + 'With `draft: true` it is saved now and not started, and its task id returned: start it later with queue_task (people can also start it from your Sub-tasks). It then branches off your work as it is at that moment. Plan many sub-tasks as drafts and start them in batches when they should not all run at once (e.g. a cloud provider\'s machine limits).',
     parameters: {
       type: 'object',
       properties: {
         title: { type: 'string' },
         prompt: { type: 'string' },
-        params: { type: 'object', description: 'Task-form agent fields (e.g. "agent:do") and "computer" for the child, as in create_task; omit to run your agent on a computer like yours.' },
+        params: { type: 'object', description: 'Task-form agent fields ("agent_do", the form\'s agent:do) and "computer" for the child, as in create_task; omit to run your agent on a computer like yours.' },
         draft: { type: 'boolean', description: 'Save it without starting it; start it later with queue_task.' },
       },
       required: ['title', 'prompt'],
@@ -738,7 +738,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
         draft: { type: 'boolean' },
         priority: { type: 'string', enum: [...PRIORITY_NAMES] },
         tags: { type: 'array', items: { type: 'string' } },
-        params: { type: 'object', description: 'Full task-form field values for the workflow. Its "computer" is {provider?, cpu?, memoryMb?, diskGb?, region?: "eu"|"us", flavor?, network?}: provider "any" (the usual default) picks a computer that fits and has room; a named provider pins it. network {"basic": true} says basic internet (package registries, Git hosts, AI and cloud APIs) is enough, so "any" may also use computers limited to those; {"unrestricted": false, "allowDomains": [...]} is an allowlist.' },
+        params: { type: 'object', description: 'Full task-form field values for the workflow. Agent fields are "agent_do", "agent_responder", "agent_confirm", … (the form\'s agent:do, agent:responder, …; either spelling, the colon-free one for models that cannot write a colon in a key). Its "computer" is {provider?, cpu?, memoryMb?, diskGb?, region?: "eu"|"us", flavor?, network?}: provider "any" (the usual default) picks a computer that fits and has room; a named provider pins it. network {"basic": true} says basic internet (package registries, Git hosts, AI and cloud APIs) is enough, so "any" may also use computers limited to those; {"unrestricted": false, "allowDomains": [...]} is an allowlist.' },
         authorization: {
           type: 'object',
           properties: {

@@ -5,6 +5,7 @@ import path from 'node:path';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { AcpAdapter, openCodeTimeouts, OPENCODE_SILENCE_MS, OPENCODE_SLOW_HEADERS_MS } from '../src/agent/acp.js';
 import { ModelRequestStalled } from '../src/agent/limits.js';
+import { AgentMadeNoProgress } from '../src/agent/no-progress.js';
 import { localProviderCli } from '../src/agent/provider-cli.js';
 import stallGuard from '../src/agent/opencode-stall-guard.mjs';
 
@@ -267,4 +268,149 @@ describe('a turn whose model request stalled', () => {
       fs.rmSync(root, { recursive: true, force: true });
     }
   });
+});
+
+/**
+ * Responses lost before anything ran (task #1337). The vendor here answers as
+ * OpenRouter answered #1337's Gemini 4 Neon 741 times (recorded 2026-12-09):
+ * a thought, then `finish_reason: "error"`, `native_finish_reason:
+ * "MALFORMED_FUNCTION_CALL"`, zero usage and no error object. OpenCode 1.18.35
+ * records that as finish `unknown` and asks the model again with nothing new;
+ * tavya's plugin now tells the model what happened before the next request, and
+ * stops the session after LOST_RESPONSES_LIMIT in a row. A response cut off at
+ * the output limit (`length`) ends OpenCode's turn silently: the next request
+ * says so, naming the limit.
+ */
+describe.skipIf(!haveOpenCode)('an OpenCode turn whose model responses are lost before anything ran', () => {
+  let registry: http.Server;
+  let vendor: http.Server;
+  /** What each turn request (with tools) gets: 'malformed', 'length', a tool call reading the brief, or text. */
+  let script: Array<'malformed' | 'length' | 'read' | 'text'> = [];
+  let bodies: string[] = [];
+  let base = '';
+  let dir = '';
+  let world = '';
+  const saved = { ...process.env };
+  const ENV = ['KARMAX_OPENCODE_CMD', 'OPENCODE_MODELS_PATH', 'OPENCODE_DISABLE_MODELS_FETCH', 'KARMAX_HOME', 'npm_config_registry'];
+
+  const chunk = (delta: Record<string, unknown>, finish: string | null = null, extra: Record<string, unknown> = {}) =>
+    `data: ${JSON.stringify({ id: 'gen-1337', object: 'chat.completion.chunk', created: 1, model: 'google/gemini-4-neon', provider: 'Google',
+      choices: [{ index: 0, delta, finish_reason: finish, native_finish_reason: extra.native ?? null }],
+      ...(extra.usage ? { usage: extra.usage } : {}) })}\n\n`;
+  const thinking = (text: string) => chunk({ role: 'assistant', content: '', reasoning: text,
+    reasoning_details: [{ type: 'reasoning.text', text, format: 'google-gemini-v1', index: 0 }] });
+  const zero = { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0, cost: 0 };
+
+  beforeAll(async () => {
+    registry = http.createServer(() => { /* never answers: nothing may be installed */ });
+    vendor = http.createServer((req, res) => {
+      let body = '';
+      req.on('data', (part) => { body += part; });
+      req.on('end', () => {
+        res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
+        const turnRequest = /"tools"\s*:\s*\[/.test(body);
+        const next = turnRequest ? (bodies.push(body), script.shift() ?? 'text') : 'text';
+        if (next === 'malformed') {
+          res.write(thinking('I am now calling karmax_control_create_sub_task with the full brief.'));
+          res.write(chunk({ content: '', role: 'assistant', reasoning: null }, 'error', { native: 'MALFORMED_FUNCTION_CALL' }));
+          res.write(chunk({ content: '', role: 'assistant' }, 'error', { native: 'MALFORMED_FUNCTION_CALL', usage: zero }));
+        } else if (next === 'length') {
+          res.write(thinking('Thinking about every beat of the video at length.'));
+          res.write(chunk({ content: '', role: 'assistant' }, 'length', { native: 'MAX_TOKENS',
+            usage: { prompt_tokens: 1000, completion_tokens: 64000, total_tokens: 65000, completion_tokens_details: { reasoning_tokens: 64000 } } }));
+        } else if (next === 'read') {
+          res.write(thinking('The brief is in a file now; I will read it back.'));
+          res.write(chunk({ role: 'assistant', content: null, tool_calls: [{ index: 0, id: 'call_short', type: 'function',
+            function: { name: 'read', arguments: JSON.stringify({ filePath: path.join(world, 'BRIEF.md') }) } }] }));
+          res.write(chunk({}, 'tool_calls', { native: 'STOP', usage: { prompt_tokens: 1000, completion_tokens: 20, total_tokens: 1020 } }));
+        } else {
+          res.write(chunk({ role: 'assistant', content: 'Created the sub-task.' }));
+          res.write(chunk({}, 'stop', { native: 'STOP', usage: { prompt_tokens: 10, completion_tokens: 4, total_tokens: 14 } }));
+        }
+        res.end('data: [DONE]\n\n');
+      });
+    });
+    await Promise.all([registry, vendor].map((server) => new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))));
+    base = `http://127.0.0.1:${(vendor.address() as any).port}/v1`;
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-opencode-lost-'));
+    world = path.join(dir, 'world');
+    fs.mkdirSync(world, { recursive: true });
+    fs.writeFileSync(path.join(world, 'BRIEF.md'), '# Launch video brief\n');
+    Object.assign(process.env, {
+      KARMAX_OPENCODE_CMD: opencode,
+      OPENCODE_MODELS_PATH: FIXTURE,
+      OPENCODE_DISABLE_MODELS_FETCH: '1',
+      KARMAX_HOME: path.join(dir, 'karmax-home'),
+      npm_config_registry: `http://127.0.0.1:${(registry.address() as any).port}/`,
+    });
+  });
+  afterAll(() => {
+    for (const server of [registry, vendor]) { server?.closeAllConnections(); server?.close(); }
+    for (const key of ENV) {
+      if (saved[key] === undefined) delete process.env[key]; else process.env[key] = saved[key];
+    }
+    if (dir) fs.rmSync(dir, { recursive: true, force: true });
+  });
+  beforeEach(() => { bodies = []; });
+
+  /** A home whose vendor is the one here. */
+  function home(): string {
+    const at = path.join(dir, `home-${Math.random().toString(36).slice(2)}`);
+    fs.mkdirSync(path.join(at, 'config', 'opencode'), { recursive: true });
+    fs.writeFileSync(path.join(at, 'config', 'opencode', 'opencode.json'),
+      JSON.stringify({ provider: { openrouter: { options: { baseURL: base } } } }));
+    return at;
+  }
+  /** A turn as tavya runs it, in `configHome`, continuing `session` if given. */
+  function turn(configHome: string, session?: string) {
+    return new AcpAdapter('opencode').runTurn({
+      profile: { id: 'p', name: 'Agent', provider: 'opencode', modelProvider: 'openrouter', model: MODEL, role: 'do' },
+      world: { handle: { id: 'w', root: world, branch: 'task', base: 'main' } },
+      messages: [{ id: 'm', role: 'user', text: 'Create the launch-video sub-task.', ts: 0 }],
+      ...(session ? { session, deliveredMessages: 1 } : {}),
+      systemPrompt: 'Be brief.',
+      role: 'do',
+      resolvedAuth: { apiKey: 'test-key', configHome },
+    } as any, { emit() {}, emitActivity() {}, onSession() {} } as any);
+  }
+  /** The text the model was sent last in a request body. */
+  const lastUserText = (body: string) => {
+    const messages = JSON.parse(body).messages as Array<{ role: string; content: unknown }>;
+    const last = messages.filter((m) => m.role === 'user').at(-1)!;
+    return typeof last.content === 'string' ? last.content : (last.content as Array<{ text?: string }>).map((p) => p.text ?? '').join('');
+  };
+
+  it('tells the model its response was lost, and its next, shorter call runs', async () => {
+    script = ['malformed', 'read', 'text'];
+    const result = await turn(home());
+    expect(result.output).toBe('Created the sub-task.');
+    expect(bodies).toHaveLength(3);
+    // The first request carried no note; the second told the model what happened and what to do.
+    expect(lastUserText(bodies[0]!)).not.toMatch(/tavya:/);
+    expect(lastUserText(bodies[1]!)).toMatch(/^\(tavya: your last response ended before any of it ran: the model provider rejected what you were writing, with no error you could see \(finish reason "unknown"\)\./);
+    // Its shorter call ran: the file it read came back to it.
+    expect(bodies[2]).toContain('Launch video brief');
+  }, 120_000);
+
+  it('stops the turn when responses keep being lost even after the note', async () => {
+    script = Array(8).fill('malformed');
+    const error = await turn(home()).then(() => undefined, (caught) => caught);
+    expect(error).toBeInstanceOf(AgentMadeNoProgress);
+    expect(error.message).toMatch(/^The model's last 4 responses were lost: its provider rejected each before any of it ran \(finish reason "unknown"/);
+    // OpenCode alone asks again for ever (#1337: 741 times).
+    expect(bodies.length).toBeGreaterThanOrEqual(4);
+    expect(bodies.length).toBeLessThanOrEqual(5);
+  }, 120_000);
+
+  it('names the output limit to the model after a response cut off at it', async () => {
+    script = ['length'];
+    const configHome = home();
+    const first = await turn(configHome);
+    // OpenCode ends its turn on a cut-off response, saying nothing.
+    expect(first.output ?? '').toBe('');
+    script = ['text'];
+    const second = await turn(configHome, first.session);
+    expect(second.output).toBe('Created the sub-task.');
+    expect(bodies[1]).toMatch(/tavya: your last response was cut off at 64,000 output tokens, the most one response may write here \(thinking included\)/);
+  }, 120_000);
 });
