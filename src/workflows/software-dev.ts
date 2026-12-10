@@ -728,6 +728,12 @@ const SUBTASK_SNAPSHOT_TO_AGENT = 'software-dev-subtask-snapshot-to-agent-v1';
 /** A pull request that cannot move to the head its task's agent opened it at
  * tells that agent and stays where it was (pramana#137's pull request). */
 const PR_MOVE_FAILURE_TO_AGENT = 'software-dev-pr-move-failure-to-agent-v1';
+/** A pull request's agent Reviewer that asks for changes ("revise": an agent's
+ * message to the main agent) reaches its task's agent, as a person's request
+ * does. Before, only non-agent messages went on, so the pull request waited
+ * for an update its task's agent was never asked for (Deploy run 48490688215,
+ * canary land-several, 2026-12-10). */
+const PR_AGENT_REVISE_TO_AGENT = 'software-dev-pr-agent-revise-to-agent-v1';
 /** A continuation input is recorded by value: stay well inside the 2 MB payload limit. */
 const MAX_CONTINUATION_BYTES = 1024 * 1024;
 const CONTINUE_RETRY_EVENTS = 500;
@@ -5996,7 +6002,11 @@ Inspect the complete current diff and specifically compare its delta from the re
     const checkout = check.checkout;
     const title = request.title?.trim() || `${checkout.name}: ${input.title}`;
     const prompt = `The pull request for the branch "${checkout.name}" of task ${taskId} ("${input.title}"), landing on ${check.target}. `
-      + `That task's agent wrote it and makes any change it needs.`;
+      + `That task's agent wrote it and makes any change it needs. `
+      // Its Reviewer judged a branch against the whole task once, and asked it
+      // for another branch's change (Deploy run 48490688215, 2026-12-10).
+      + `Each of that task's branches lands as its own pull request: judge this branch's change on its own, `
+      + `and do not ask it for what the task's other branches change.`;
     const params = {
       multiPr: false,
       confirm: { layers: softwareDevConfirmLayers },
@@ -6084,7 +6094,12 @@ Inspect the complete current diff and specifically compare its delta from the re
         seen = msgs.length;
         return { completed: true, providerCompleted: true, output: '', openPrRequested: true };
       }
-      const asks = msgs.slice(seen).filter((m) => m.role !== 'agent' && !m.id.startsWith('pru-') && m.text.trim());
+      // What calls this pull request's (absent) agent is its task's agent's:
+      // a person's request, or an agent's message to it (a Reviewer's revise).
+      const pending = msgs.slice(seen).filter((m) => !m.id.startsWith('pru-') && m.text.trim());
+      const asks = pending.some((m) => m.role === 'agent' && addressedTo(m, MAIN_AGENT)) && patched(PR_AGENT_REVISE_TO_AGENT)
+        ? pending.filter((m) => m.role !== 'agent' || addressedTo(m, MAIN_AGENT))
+        : pending.filter((m) => m.role !== 'agent');
       seen = msgs.length;
       if (asks.length && input.parentTaskId) {
         await getExternalWorkflowHandle(input.parentTaskId).signal(pullRequestNoticeSignal,
