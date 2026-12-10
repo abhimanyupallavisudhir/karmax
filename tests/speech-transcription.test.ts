@@ -16,7 +16,7 @@ import { saveIncludedModel } from '../src/agent/included-model.js';
 import { GenerationUnavailable } from '../src/agent/generation.js';
 import { ComputeCreditExhausted, computeCredit, startComputeTrial } from '../src/world/managed-compute.js';
 import { TRANSCRIPTION_FALLBACK_MODEL, TRANSCRIPTION_KEYTERMS, TRANSCRIPTION_MODEL, TranscriptionAdmission, checkAudio,
-  resetTranscriptionCaches, transcribe, wavSeconds } from '../src/agent/transcription.js';
+  resetTranscriptionCaches, transcribe, transcriptionReadiness, wavSeconds } from '../src/agent/transcription.js';
 import { routeCapability } from '../src/gateway/server.js';
 import { PLATFORM_API_CATALOG } from '../src/platform/catalog.js';
 
@@ -187,6 +187,19 @@ describe('transcription', () => {
     expect((await computeCredit(f.store, f.organization.id)).heldMicros).toBe(0);
   });
 
+  it('says before anything is said whether a phrase would be transcribed, spending nothing', async () => {
+    const f = await fixture();
+    expect(await transcriptionReadiness(f.deps, f.organization.id)).toEqual({ ready: true });
+    expect((await computeCredit(f.store, f.organization.id)).heldMicros).toBe(0);
+    const own = await fixture({ ownKey: true, credit: false });
+    expect(await transcriptionReadiness(own.deps, own.organization.id)).toEqual({ ready: true });
+    const broke = await fixture({ credit: false });
+    expect(await transcriptionReadiness(broke.deps, broke.organization.id)).toEqual({ ready: false, reason: 'credit' });
+    const none = await fixture({ included: false, credit: false });
+    expect(await transcriptionReadiness(none.deps, none.organization.id)).toEqual({ ready: false, reason: 'setup' });
+    expect(calls).toHaveLength(0);
+  });
+
   it('falls back to the next model once when the first one\'s provider is down', async () => {
     const f = await fixture();
     refusals.push({ status: 503, message: 'provider unavailable' });
@@ -236,6 +249,8 @@ describe('POST /api/speech/transcriptions', () => {
   it('is in the API catalogue, for any member of the organization', () => {
     expect(routeCapability('POST', '/api/speech/transcriptions')).toBe('organization:read');
     expect(JSON.stringify(PLATFORM_API_CATALOG)).toContain('POST /api/speech/transcriptions');
+    expect(routeCapability('GET', '/api/speech/transcriptions')).toBe('organization:read');
+    expect(JSON.stringify(PLATFORM_API_CATALOG)).toContain('GET /api/speech/transcriptions');
   });
 
   it('turns a person\'s phrase into words on their organization\'s credit, and answers refusals with their own statuses', async () => {
@@ -276,7 +291,13 @@ describe('POST /api/speech/transcriptions', () => {
     const spent = await post(aliceBroke, broke, phrase('x'));
     expect(spent.status).toBe(402);
     expect(((await spent.json()) as { error: string }).error).toMatch(/Out of credits/);
-    expect((await fetch(`${running.url}/api/speech/transcriptions?organizationId=${f.organization.id}`, { headers: { authorization: `Bearer ${alice}` } })).status).toBe(405);
+    // Whether a phrase would be transcribed: asked as the mic starts, never counted as one.
+    const ready = (token: string, organizationId: string) => fetch(`${running.url}/api/speech/transcriptions?organizationId=${organizationId}`,
+      { headers: { authorization: `Bearer ${token}` } }).then(async (response) => [response.status, await response.json()]);
+    expect(await ready(alice, f.organization.id)).toEqual([200, { ready: true }]);
+    expect(await ready(aliceBroke, broke)).toEqual([200, { ready: false, reason: 'credit' }]);
+    expect((await ready(alice, other))[0]).toBe(403);
+    expect((await fetch(`${running.url}/api/speech/transcriptions?organizationId=${f.organization.id}`, { method: 'PUT', headers: { authorization: `Bearer ${alice}` } })).status).toBe(405);
     // 40 a minute per person, whichever organization pays: 6 so far (the 403 and 405 never reached it), 34 more, then refused.
     const answers: number[] = [];
     for (let i = 0; i < 35; i++) answers.push((await post(alice, f.organization.id, phrase(`phrase ${i}`))).status);

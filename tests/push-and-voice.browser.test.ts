@@ -185,7 +185,9 @@ it('dictates into the new-task prompt and the message box, editable, and hides t
     });
 
     await step('Chrome on Android, which repeats words in a continuous recognizer, gets one per sentence', async () => {
-      await page.evaluate(`Object.defineProperty(navigator, 'userAgent', { configurable: true, get: () => 'Mozilla/5.0 (Linux; Android 15; Pixel 9) Chrome/140.0 Mobile Safari/537.36' })`);
+      // Chrome on Android says so in its user agent and its client hints alike.
+      await page.evaluate(`Object.defineProperty(navigator, 'userAgent', { configurable: true, get: () => 'Mozilla/5.0 (Linux; Android 15; Pixel 9) Chrome/140.0 Mobile Safari/537.36' });
+        Object.defineProperty(navigator, 'userAgentData', { configurable: true, get: () => ({ platform: 'Android', mobile: true, brands: [] }) })`);
       await prompt.fill('');
       await mic.click();
       expect(await page.evaluate(`${recognizer()}.continuous`)).toBe(false);
@@ -257,13 +259,19 @@ it('dictates into the new-task prompt and the message box, editable, and hides t
 // (`no-speech`), when it drops one (`aborted`) and on any network hiccup
 // (`network`). Dictation must go on through all of them until the person ends
 // it, keeping every word once, and say it needs a connection only when the
-// phone stays offline, then go on by itself once it is back.
+// phone stays offline, then go on by itself once it is back. (Since task #1384
+// Chrome on Android dictates through tavya's transcription where the
+// installation has it; this gateway has none, so Web Speech, as on any
+// installation without an OpenRouter key and after a hand-over.)
 it('keeps dictating through silence, the browser\'s aborts and network blips, and waits out an outage, without losing or repeating words', async () => {
   await g.owner({ name: 'Cy', email: 'cy@example.test', password: PASSWORD, organization: 'Cyan' });
   const { page, errors, step, context } = await openConsole(browser, { ip: '192.0.2.83', viewport: { width: 1280, height: 860 } });
   await context.addInitScript(fakeBrowser, { speech: true, push: false });
-  await context.addInitScript(() => Object.defineProperty(navigator, 'userAgent', { configurable: true,
-    get: () => 'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Mobile Safari/537.36' }));
+  await context.addInitScript(() => {
+    Object.defineProperty(navigator, 'userAgent', { configurable: true,
+      get: () => 'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Mobile Safari/537.36' });
+    Object.defineProperty(navigator, 'userAgentData', { configurable: true, get: () => ({ platform: 'Android', mobile: true, brands: [] }) });
+  });
   try {
     await signIn(context, g.url, 'cy@example.test', PASSWORD);
     const organization = (await g.store.listOrganizations()).find((entry) => entry.name === 'Cyan')!;

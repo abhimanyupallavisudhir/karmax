@@ -33826,6 +33826,7 @@ function nativeRecognitionClass() {
   const plugin = nativePlugin('SpeechRecognition');
   if (!plugin) return null;
   return class NativeSpeechRecognition {
+    static native = true;
     constructor() { this.lang = 'en-US'; this.interimResults = true; this.continuous = false; this.onresult = this.onerror = this.onend = null; this.listeners = []; }
     start() {
       this.run().catch((error) => {
@@ -33864,16 +33865,22 @@ function nativeRecognitionClass() {
 }
 
 // ── dictation on the server (wiki features/push-and-voice § Server-side dictation)
-// Where neither the app nor the browser recognizes speech (the desktop app's
-// Electron, Firefox), the microphone is recorded here and each phrase, cut at a
-// pause, is sent to POST /api/speech/transcriptions, which answers its words on
-// the organization's credit. Same SpeechRecognition interface, so dictation
-// (toggleDictation) is the same code: each phrase's words arrive as a final
-// result, in the order spoken, while "…" by the mic says one is on its way.
+// On Android (Chrome, any browser or WebView, the phone app), and where neither
+// the app nor the browser recognizes speech (the desktop app's Electron,
+// Firefox), the microphone is recorded here and each phrase, cut at a pause, is
+// sent to POST /api/speech/transcriptions, which answers its words on the
+// organization's credit (dictationEngineOrder says which, and why). Same
+// SpeechRecognition interface, so dictation (toggleDictation) is the same code:
+// each phrase's words arrive as a final result, in the order spoken, while "…"
+// by the mic says one is on its way.
 const SERVER_SPEECH = {
   frameMs: 50,
-  /** Silence that ends a phrase: a breath between words is shorter. */
-  pauseMs: 700,
+  /** Silence that ends a phrase: a breath between words is shorter. 500 ms, as
+   * voice agents end a turn (OpenAI's realtime VAD; AssemblyAI's streaming 400 ms
+   * when sure): words show ~0.2 s sooner than at 700 ms (measured on a throttled
+   * phone, tests/server-dictation.browser.test.ts § latency), at the cost of a
+   * longer mid-sentence pause sometimes ending a phrase (its own capital and stop). */
+  pauseMs: 500,
   /** Less voice than this is a click or a cough, not sent. */
   minVoiceMs: 250,
   /** A phrase never runs past this (the server takes ≤ 30 s). */
@@ -33892,6 +33899,9 @@ const SERVER_SPEECH = {
   maxRetryMs: 15_000,
   /** Offline, a phrase waits for the browser's "online", checking again this often. */
   offlineCheckMs: 5_000,
+  /** Where there is another recognizer to hand over to: this many 5xx answers in a row
+   * for one phrase (1 + 2 + 4 s of waiting) mean transcription is down, not busy. */
+  downAfter: 4,
 };
 function serverRecognitionClass() {
   if (typeof window === 'undefined' || !S.meta?.serverDictation || !S.organizationId) return null;
@@ -33909,11 +33919,20 @@ class ServerSpeechRecognition {
     /** Called with false while phrases cannot be sent (offline, a dropped request), true once one is. */
     this.onconnection = null;
     this.onspeechstart = null;
+    /** Set where dictation has another recognizer to go on with (Chrome on
+     * Android): a refusal (402, 409) or transcription down (SERVER_SPEECH.downAfter)
+     * then ends this one with the error `unusable` ({reason: credit | setup | down,
+     * lost: phrases said but not transcribed}) instead of a message, and `ready`
+     * (serverDictationReadiness: null, or why it would be refused) is awaited
+     * before any phrase is sent, so a refusal usually comes before anything is said. */
+    this.fallback = false;
+    this.ready = null;
     this.results = []; this.queue = []; this.segment = null; this.listening = false; this.ended = false; this.failed = false;
     this.wakers = new Set();
   }
   start() {
     this.listening = true;
+    this.ready?.then((reason) => { if (reason) this.unusable(reason); });
     this.run().catch((error) => this.fail(error?.error || (/NotAllowed|Security/.test(error?.name) ? 'not-allowed'
       : /NotFound|NotReadable|Overconstrained|Abort/.test(error?.name) ? 'audio-capture' : 'service'), error?.message));
   }
@@ -33984,6 +34003,8 @@ class ServerSpeechRecognition {
     this.queue.push(entry);
     this.onpending?.(this.queue.length);
     const language = encodeURIComponent(String(this.lang || '').split('-')[0] || 'en');
+    if (this.ready) await this.ready;
+    let serverErrors = 0;
     for (let attempt = 0; !this.failed; attempt++) {
       if (navigator.onLine === false) {
         this.connection(false);
@@ -34006,6 +34027,8 @@ class ServerSpeechRecognition {
       }
       this.connection(true);
       if (response.ok) { entry.text = String(body.text || '').trim(); break; }
+      if (this.fallback && (response.status === 402 || response.status === 409)) { this.unusable(response.status === 402 ? 'credit' : 'setup'); break; }
+      if (this.fallback && response.status >= 500 && ++serverErrors >= SERVER_SPEECH.downAfter) { this.unusable('down'); break; }
       if (response.status === 429 || response.status >= 500) { await this.wait(response.status === 429 ? retryAfterMs(response) ?? backoff : backoff); continue; }
       this.fail('service', { 402: 'Out of credits to dictate.', 409: 'Dictation isn’t set up here.' }[response.status] || 'Dictation failed: try again.');
     }
@@ -34031,11 +34054,18 @@ class ServerSpeechRecognition {
       this.wakers.add(done);
     });
   }
+  /** Transcription cannot be used (`reason`): dictation goes on with another recognizer.
+   * What was said but not yet transcribed is counted, so the person can be told. */
+  unusable(reason) {
+    if (this.failed) return;
+    const lost = this.queue.filter((entry) => !entry.done).length + ((this.segment?.voicedMs ?? 0) >= SERVER_SPEECH.minVoiceMs ? 1 : 0);
+    this.fail('unusable', '', { reason, lost });
+  }
   /** A refusal ends dictation, with one message. */
-  fail(error, message) {
+  fail(error, message, detail) {
     if (this.failed) return;
     this.failed = true;
-    this.onerror?.({ error, message });
+    this.onerror?.({ error, message, ...detail });
     this.stop();
     for (const wake of this.wakers) wake(); // phrases still waiting to be sent go too (a Set may lose entries as it is iterated)
   }
@@ -34070,12 +34100,56 @@ class ServerSpeechRecognition {
 // sending. One field listens at a time; a second tap, the browser's end of
 // speech, typing or Esc stops it. Absent where the browser has no recognition.
 // Any prompt field gets one with micButtonHtml(key) in its `.prompt-attach-row`.
-function speechRecognitionClass() {
-  if (typeof window === 'undefined') return null;
-  // In the phone app the platform's recognizer (the Android WebView has none of
-  // its own); where there is none (the desktop app, Firefox), the server's.
-  if (nativeApp()) return nativeRecognitionClass() || serverRecognitionClass();
-  return window.SpeechRecognition || window.webkitSpeechRecognition || serverRecognitionClass();
+//
+// Which recognizer (wiki features/push-and-voice § Which recognizer), in order
+// of preference; the next one takes over for the session when the first cannot
+// be used. On Android, tavya's own (the server's): Android's recognizer, behind
+// Chrome's Web Speech and the phone app's plugin alike, ends at every pause and
+// plays its start tone at each restart, which no page or app may silence — a
+// tone every few seconds while someone stops to think (owner, 2026-12-10). It
+// costs the organization's credit (~$0.30 an hour of speech) and shows words a
+// phrase at a time. Elsewhere the platform's (the app's plugin, the browser's
+// Web Speech: free, words as they are said), and the server's only where there
+// is none (the desktop app's Electron, Firefox). `serverDown`: transcription
+// failed this page's last session, so it goes last for a while.
+function dictationEngineOrder({ android, native, browser, server, serverDown }) {
+  return (android && !serverDown ? [server, native, browser] : [native, browser, server]).filter(Boolean);
+}
+// Android, by the User-Agent Client Hints first: Chrome's "desktop site" sends
+// a Linux user agent but still says Android there. The user agent otherwise
+// (Firefox, Samsung Internet without hints, a WebView).
+function androidDevice(nav = typeof navigator === 'undefined' ? null : navigator) {
+  const platform = nav?.userAgentData?.platform;
+  if (typeof platform === 'string' && platform) return platform === 'Android';
+  return /\bAndroid\b/i.test(nav?.userAgent || '');
+}
+// After transcription was down (provider failing past retries), the next taps
+// go straight to the other recognizer for this long instead of losing words again.
+const SERVER_DICTATION_DOWN_MS = 10 * 60_000;
+let serverDictationDownUntil = 0;
+function dictationEngines() {
+  if (typeof window === 'undefined') return [];
+  // The phone app's WebView has no Web Speech of its own: its plugin is the platform's.
+  return dictationEngineOrder({ android: androidDevice(), native: nativeRecognitionClass(), server: serverRecognitionClass(),
+    browser: nativeApp() ? null : window.SpeechRecognition || window.webkitSpeechRecognition || null,
+    serverDown: Date.now() < serverDictationDownUntil });
+}
+function speechRecognitionClass() { return dictationEngines()[0] || null; }
+// Would a phrase be transcribed now (GET /api/speech/transcriptions)? null when
+// it would, or when that cannot be told quickly (offline: phrases wait, as
+// always); else why not: 'credit' or 'setup'. Asked as the mic starts, while it records.
+async function serverDictationReadiness() {
+  try {
+    const response = await fetch(`/api/speech/transcriptions?organizationId=${encodeURIComponent(S.organizationId)}`, { signal: AbortSignal.timeout(3_000),
+      headers: { ...(S.token ? { authorization: `Bearer ${S.token}` } : {}), ...(S.clientId ? { 'x-tavya-client': S.clientId } : {}) } });
+    const body = response.ok ? await response.json() : null;
+    return body?.ready === false && (body.reason === 'credit' || body.reason === 'setup') ? body.reason : null;
+  } catch { return null; }
+}
+// The one notice when tavya's transcription hands over to the platform's recognizer.
+function dictationHandoverText(reason, lost, native) {
+  const other = `your ${native ? 'phone' : 'browser'}’s dictation`;
+  return `${reason === 'credit' ? `Out of credits: using ${other}.` : `Using ${other} for now.`}${lost ? ' Say your last words again.' : ''}`;
 }
 function micButtonHtml(key) {
   if (typeof speechRecognitionClass() !== 'function') return '';
@@ -34133,7 +34207,7 @@ function beforeStopPhrase(text) {
 // Chrome on Android repeats earlier words in each result of a continuous
 // session, so there each sentence is a recognizer of its own.
 function continuousDictation(Recognition) {
-  return !!nativePlugin('SpeechRecognition') || Recognition === ServerSpeechRecognition || !/Android/i.test(navigator.userAgent || '');
+  return !!Recognition?.native || Recognition === ServerSpeechRecognition || !androidDevice();
 }
 function joinHeard(...parts) {
   return parts.reduce((text, part) => (!part ? text : !text || /\s$/.test(text) || /^\s/.test(part) ? text + part : `${text} ${part}`), '').trim();
@@ -34141,9 +34215,10 @@ function joinHeard(...parts) {
 function toggleDictation(key) {
   if (S.dictation?.key === key) return stopDictation();
   stopDictation();
-  const Recognition = speechRecognitionClass();
+  // The recognizer, and the one that takes over when it cannot be used (dictationEngineOrder).
+  const engines = dictationEngines();
   const { field } = micField(key);
-  if (!Recognition || !field || field.disabled) return;
+  if (!engines.length || !field || field.disabled) return;
   window.speechSynthesis?.cancel(); // never transcribe our own voice
   // Words go where the caret was, replacing any selection, spaced from their neighbours.
   const value = field.value, start = field.selectionStart ?? value.length, end = field.selectionEnd ?? value.length;
@@ -34151,8 +34226,8 @@ function toggleDictation(key) {
   // `said`: what earlier recognizers heard; `written`: the field as dictation last left it.
   // `retries`: recognizers in a row that ended at once with nothing heard;
   // `offlineSince`: when the connection was lost (0 while it works); `waiting`: for "online".
-  const state = { key, recognition: null, placeholder: field.placeholder, heard: '', said: '', written: value, silence: null, stopping: null,
-    retries: 0, restart: null, offlineSince: 0, notice: null, waiting: false, resume: null };
+  const state = { key, recognition: null, Recognition: engines[0], placeholder: field.placeholder, heard: '', said: '', written: value, silence: null, stopping: null,
+    retries: 0, restart: null, offlineSince: 0, notice: null, waiting: false, resume: null, readiness: null };
   S.dictation = state;
   // The field changed under dictation (sent, cleared, a form closed): it is no longer ours to write.
   const ours = () => { const target = micField(key).field; return target && !target.disabled && target.value === state.written ? target : null; };
@@ -34192,16 +34267,23 @@ function toggleDictation(key) {
   const listen = () => {
     if (S.dictation !== state) return;
     state.waiting = false;
+    const Recognition = state.Recognition;
     const recognition = new Recognition();
+    const next = engines[engines.indexOf(Recognition) + 1];
     const startedAt = Date.now();
     let session = '', fatal = false, lostConnection = false;
     recognition.lang = document.documentElement.lang || navigator.language || 'en-US';
     recognition.interimResults = true;
     recognition.continuous = continuousDictation(Recognition);
     // The server's recognizer: "…" by the mic while a phrase is on its way…
-    recognition.onpending = (count) => micField(key).button?.classList.toggle('transcribing', count > 0);
+    recognition.onpending = (count) => { if (state.recognition === recognition) micField(key).button?.classList.toggle('transcribing', count > 0); };
     // …and whether phrases can be sent; while they cannot, it records on and sends them later.
-    recognition.onconnection = (ok) => (ok ? connected() : disconnected());
+    recognition.onconnection = (ok) => { if (state.recognition === recognition) (ok ? connected : disconnected)(); };
+    // Where another recognizer can take over, the server's says when it cannot be used, before anything is sent if it can.
+    if (Recognition === ServerSpeechRecognition && next) {
+      recognition.fallback = true;
+      recognition.ready = state.readiness ||= serverDictationReadiness();
+    }
     // Someone speaking is not a mic left on, even before their words come back.
     recognition.onspeechstart = quiet;
     recognition.onresult = (event) => {
@@ -34224,9 +34306,21 @@ function toggleDictation(key) {
       // dictating: the next recognizer follows. Anything else ends it.
       if (event.error === 'no-speech' || event.error === 'aborted') return;
       if (event.error === 'network') { lostConnection = true; disconnected(); return; }
+      // tavya's transcription cannot be used (out of credits, not set up, down):
+      // dictation goes on at once with the platform's recognizer, said once.
+      if (event.error === 'unusable' && next && state.recognition === recognition && S.dictation === state) {
+        if (event.reason === 'down') serverDictationDownUntil = Date.now() + SERVER_DICTATION_DOWN_MS;
+        state.said = joinHeard(state.said, session);
+        state.Recognition = next;
+        connected();
+        micField(key).button?.classList.remove('transcribing');
+        toast(dictationHandoverText(event.reason, event.lost, !!next.native), false, event.reason === 'credit' ? setupFix('Out of credits') : undefined);
+        return listen();
+      }
       fatal = true;
-      const blocked = nativePlugin('SpeechRecognition') ? `Allow the microphone and speech recognition for ${siteName()} in your phone’s settings to dictate.`
-        : desktopShell() ? `Allow the microphone for ${siteName()} in your computer’s settings to dictate.` : 'Allow the microphone for this site to dictate.';
+      const blocked = Recognition.native ? `Allow the microphone and speech recognition for ${siteName()} in your phone’s settings to dictate.`
+        : desktopShell() ? `Allow the microphone for ${siteName()} in your computer’s settings to dictate.`
+        : nativeApp() ? `Allow the microphone for ${siteName()} in your phone’s settings to dictate.` : 'Allow the microphone for this site to dictate.';
       const message = { 'not-allowed': blocked, 'service-not-allowed': blocked,
         'audio-capture': 'No microphone found.', service: event.message }[event.error];
       if (message) toast(message, true);
@@ -34243,7 +34337,7 @@ function toggleDictation(key) {
       // Offline: the next recognizer waits for the connection (each start would beep, on a phone).
       if (lostConnection && navigator.onLine === false) { state.waiting = true; clearTimeout(state.silence); return; }
       // Android's own recognizer is busy for a moment after it ends; a browser's starts again at once.
-      const wait = Math.max(nativePlugin('SpeechRecognition') ? 250 : 0, DICTATION_RETRY_MS[Math.min(state.retries, DICTATION_RETRY_MS.length - 1)]);
+      const wait = Math.max(Recognition.native ? 250 : 0, DICTATION_RETRY_MS[Math.min(state.retries, DICTATION_RETRY_MS.length - 1)]);
       if (!wait) return listen();
       state.restart = setTimeout(() => { if (S.dictation === state && state.recognition === recognition) listen(); }, wait);
     };
