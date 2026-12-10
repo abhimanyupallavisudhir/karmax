@@ -173,6 +173,9 @@ export interface TodoItemView extends TodoItem {
   replaced?: { by?: string; at: number };
   /** Taken back by whoever asked it: closed, as a replaced one. */
   withdrawn?: { by: string; at: number; byLabel?: string; reason?: string };
+  /** A derived item (an ask): whether it still waits on someone — not answered, put aside, replaced or withdrawn.
+   *  `done` says only whether it was answered. */
+  open?: boolean;
 }
 
 /** The line at the top of the card the agent may set: what it does, waits on or is blocked on. */

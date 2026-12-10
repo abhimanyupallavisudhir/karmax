@@ -1268,7 +1268,10 @@ cmd_rotate_postgres_password() {
     rm -f "$staged"; die 'PostgreSQL refused the new password; nothing was changed'
   fi
   mv "$staged" "$ENV_FILE"
-  note 'Password changed. Restarting PostgreSQL and Temporal with it…'
+  # PostgreSQL keeps running: the password is not part of its container's
+  # configuration (compose.turnkey.yml, postgres_password), so Compose
+  # recreates only what signs in with it.
+  note 'Password changed. Restarting Temporal and the backups with it…'
   dc up -d --no-build --remove-orphans
   wait_ready || die 'Karmax failed its readiness check after the password change'
   report_app_role

@@ -127,6 +127,7 @@ import {
 } from '../domain/entitlements.js';
 import { newId } from '../util/id.js';
 import type { TaskTemplateContent } from '../domain/task-templates.js';
+import type { RestartCause } from '../domain/turn-admission.js';
 import { TODO_TITLE_SPLIT, settledByTaskEnd, splitTodoText, type SeenMark, type TodoChange, type TodoRow } from '../domain/todos.js';
 import { BookmarkLimitError, type BookmarkRow } from '../domain/bookmarks.js';
 import { askDismissalsKey, readAskDismissals, waitSignature } from '../domain/task-asks.js';
@@ -1118,7 +1119,8 @@ export class Store {
       CREATE TABLE IF NOT EXISTS usage_admissions (
         id TEXT PRIMARY KEY, organizationId TEXT NOT NULL, projectId TEXT NOT NULL, taskId TEXT NOT NULL,
         kind TEXT NOT NULL, provider TEXT NOT NULL, model TEXT, fundingSource TEXT NOT NULL,
-        state TEXT NOT NULL, reservedCostMicros INTEGER NOT NULL DEFAULT 0, createdAt INTEGER NOT NULL, releasedAt INTEGER
+        state TEXT NOT NULL, reservedCostMicros INTEGER NOT NULL DEFAULT 0, createdAt INTEGER NOT NULL, releasedAt INTEGER,
+        restartCause TEXT
       );
       CREATE TABLE IF NOT EXISTS compute_holds (
         id TEXT PRIMARY KEY, organizationId TEXT NOT NULL, taskId TEXT, worldId TEXT, provider TEXT NOT NULL,
@@ -1839,6 +1841,9 @@ export class Store {
     const usageAdmissionCols = (await this.db.prepare('PRAGMA table_info(usage_admissions)').all()) as { name: string }[];
     if (!usageAdmissionCols.some((c) => c.name === 'reservedCostMicros'))
       (await this.db.exec('ALTER TABLE usage_admissions ADD COLUMN reservedCostMicros INTEGER NOT NULL DEFAULT 0'));
+    // Why a turn's attempt after the first ran (src/domain/turn-admission.ts restartCause).
+    if (!usageAdmissionCols.some((c) => c.name === 'restartCause'))
+      (await this.db.exec('ALTER TABLE usage_admissions ADD COLUMN restartCause TEXT'));
     const githubStateCols = (await this.db.prepare('PRAGMA table_info(github_install_states)').all()) as { name: string }[];
     if (!githubStateCols.some((c) => c.name === 'returnTo'))
       (await this.db.exec('ALTER TABLE github_install_states ADD COLUMN returnTo TEXT'));
@@ -10588,7 +10593,9 @@ export class Store {
 
   async admitAgentUsage(input: { id: string; organizationId: string; projectId: string; taskId: string;
     provider: string; model?: string; fundingSource: 'managed' | 'byok' | 'customer';
-    now?: number; retryOf?: string | string[] }): Promise<{ reused: boolean }> {
+    now?: number; retryOf?: string | string[];
+    /** An attempt after the first: what ended the one before (src/domain/turn-admission.ts). */
+    restartCause?: RestartCause }): Promise<{ reused: boolean }> {
     return this.db.transaction(async () => {
 
     const now = input.now ?? Date.now();
@@ -10655,9 +10662,9 @@ export class Store {
         WHERE organizationId=? AND kind='agent' AND state='active'`).get(input.organizationId)) as any).n);
       if (active >= policy.effectiveMaxActiveAgentTurns) throw new AdmissionBackpressureError('organization active model turn limit reached');
       (await this.db.prepare(`INSERT INTO usage_admissions (id, organizationId, projectId, taskId, kind, provider, model,
-        fundingSource, state, reservedCostMicros, createdAt) VALUES (?, ?, ?, ?, 'agent', ?, ?, ?, 'active', ?, ?)`)
+        fundingSource, state, reservedCostMicros, createdAt, restartCause) VALUES (?, ?, ?, ?, 'agent', ?, ?, ?, 'active', ?, ?, ?)`)
         .run(input.id, input.organizationId, input.projectId, input.taskId, input.provider, input.model ?? null,
-          input.fundingSource, 0, now));
+          input.fundingSource, 0, now, input.restartCause ?? null));
       (await this.db.exec('COMMIT'));
       return { reused: false };
     } catch (error) {
