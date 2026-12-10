@@ -15209,11 +15209,12 @@ function middleCutHtml(name) {
 // On a desktop it is a card with every tool in the row; on a phone a
 // full-screen sheet whose tools fold into ⋯, a swipe turns the page, and Back
 // closes it.
-async function showArtifactViewer({ name, path, url, view, text, images, refresh, gallery, links: places, writer, tex }) {
+// `onClose(item)` gets the item shown last (Files focuses its row); `spaceCloses`: Space closes it too (a preview, as Quick Look).
+async function showArtifactViewer({ name, path, url, view, text, images, refresh, gallery, links: places, writer, tex, onClose, spaceCloses }) {
   const previousFocus = document.activeElement;
   const dialog = document.createElement('dialog');
   dialog.setAttribute('aria-labelledby', 'artifact-reader-title');
-  const steps = gallery ? `<span class="artifact-reader-steps"><button type="button" class="icon-btn" data-step="-1" aria-label="Previous" title="Previous (←)">${ICON.previous}</button><button type="button" class="icon-btn" data-step="1" aria-label="Next" title="Next (→)">${ICON.next}</button></span>` : '';
+  const steps = gallery ? `<span class="artifact-reader-steps"><button type="button" class="icon-btn" data-step="-1" aria-label="Previous" title="Previous (← or k)">${ICON.previous}</button><button type="button" class="icon-btn" data-step="1" aria-label="Next" title="Next (→ or j)">${ICON.next}</button></span>` : '';
   dialog.innerHTML = `<header class="artifact-reader-header">${viewerCloseHtml()}
     <div class="artifact-reader-heading"><h2 id="artifact-reader-title"><button type="button" class="artifact-reader-name" aria-expanded="false"></button></h2>${gallery ? '<span class="artifact-reader-count"></span>' : ''}</div>
     ${steps}<button type="button" class="icon-btn artifact-reader-more" aria-label="More" title="More" aria-expanded="false" aria-controls="artifact-reader-tools">${ICON.more}</button>
@@ -15396,13 +15397,17 @@ async function showArtifactViewer({ name, path, url, view, text, images, refresh
   }, { passive: true });
   // Consume Escape before the shell dispatcher can also close the task behind us.
   dialog.addEventListener('keydown', (event) => {
-    if (gallery && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')
-      && !event.target.closest?.('video, audio, input, textarea, select, iframe')) {
+    const plain = !event.metaKey && !event.ctrlKey && !event.altKey;
+    const free = !event.target.closest?.('video, audio, input, textarea, select, iframe');
+    // ← → (and j k, as on a Files page) step; Space closes a preview.
+    const stepBy = { ArrowLeft: -1, ArrowRight: 1, k: -1, j: 1 }[event.key];
+    if (gallery && plain && free && stepBy) {
       event.preventDefault();
       event.stopPropagation();
-      step(event.key === 'ArrowLeft' ? -1 : 1);
+      step(stepBy);
       return;
     }
+    if (spaceCloses && plain && free && event.key === ' ') { event.preventDefault(); event.stopPropagation(); dialog.close(); return; }
     if (event.key !== 'Escape') return;
     event.preventDefault();
     event.stopPropagation();
@@ -15415,7 +15420,9 @@ async function showArtifactViewer({ name, path, url, view, text, images, refresh
     stopMedia();
     backEntry.release();
     dialog.remove();
-    if (!leaving && previousFocus?.isConnected) previousFocus.focus();
+    if (leaving) return;
+    if (onClose) onClose(current);
+    else if (previousFocus?.isConnected) previousFocus.focus();
   }, { once: true });
   // An image sizes the card: show it decoded rather than as a strip that then
   // grows; one slow to arrive shows the card first, so the click still answers.
@@ -24987,7 +24994,7 @@ function filesView(proj) {
   return `<div class="files-page" id="files-page" data-scope="${scope}" data-project="${esc(proj.id)}" data-path="${esc(filePath)}" data-view="${esc(view)}">
     ${scope === 'org' ? ORG_FILES_TITLE : ''}${filesBarHtml({ pid: proj.id, view, crumbs: filesCrumbsHtml(proj, parts), tools: `<span class="files-actions" id="files-actions"></span><span class="files-source" id="files-source"></span>
       <button type="button" class="btn sm icon files-share" id="files-share" data-tool="Share" title="Share a public link" aria-label="Share"${sharing?.canShare && !view ? '' : ' hidden'}>${FV.ICONS.share}</button>
-      ${filesLayoutHtml(filesLayoutFor(proj.id, filePath))}` })}
+      ${filesFilterButtonHtml()}${filesLayoutHtml(filesLayoutFor(proj.id, filePath))}` })}
     <div class="files-body" id="files-body"><div class="files-status" role="status" aria-busy="true">Loading…</div></div>
     ${filesTermPanelHtml()}
     ${!parts.length && !view ? artifactGalleryShellHtml() : ''}
@@ -25015,25 +25022,33 @@ const ORG_FILES_TITLE = '<h1 class="page-title files-title">Organization files</
 function orgFilesView() {
   const org = currentOrg();
   return `<div class="files-page" id="files-page" data-scope="org" data-project="" data-path="" data-view="">
-    ${ORG_FILES_TITLE}${filesBarHtml({ pid: null, view: '', crumbs: `<nav class="files-crumbs" aria-label="Path"><a class="files-crumb files-crumb-root" data-spa href="${esc(orgFilesRoute())}" aria-current="page">${esc(orgSlug(org))}</a></nav>` })}
+    ${ORG_FILES_TITLE}${filesBarHtml({ pid: null, view: '', crumbs: `<nav class="files-crumbs" aria-label="Path"><a class="files-crumb files-crumb-root" data-spa href="${esc(orgFilesRoute())}" aria-current="page">${esc(orgSlug(org))}</a></nav>`, tools: filesFilterButtonHtml(false) })}
     <div class="files-body" id="files-body"></div>
     ${artifactGalleryShellHtml()}
   </div>`;
 }
 
+// `/` (or this) narrows the folder shown to the names holding what you type.
+function filesFilterButtonHtml(hidden = true) {
+  return `<button type="button" class="btn sm icon" id="files-filter-open" data-shortcut="files.filter" title="${esc(commandHint('Filter this folder', 'files.filter'))}" aria-label="Filter this folder"${hidden ? ' hidden' : ''}>
+    <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg></button>`;
+}
 function wireOrgFilesView() {
   const bar = $('#files-address');
   bar?.addEventListener('click', (event) => { if (!event.target.closest('a, input')) editFilesAddress(); });
+  $('#files-filter-open')?.addEventListener('click', () => openFilesFilter());
   installFilesKeys();
   // A folder per project. Modified and Size stay empty: nothing records a
   // project's last change or size cheaply, and this page never scans for them.
   const node = { path: '', kind: 'directory', entries: orgFilesProjects().map((p) => ({ name: projectSlug(p), kind: 'directory' })) };
   const draw = (from, focusSort) => {
-    FV.render($('#files-body'), node, {
+    const body = $('#files-body');
+    FV.render(body, node, {
       href: (where) => `${orgFilesRoute()}/${FV.parts(where).map(encodeURIComponent).join('/')}`, link: ' data-spa',
-      raw: () => '', from, emptyRoot: 'This organization has no projects yet.', sort: filesSortPref(),
-      onSort: (key) => { chooseFilesSort(key); draw(null, key); },
+      raw: () => '', from: filesFocusWanted(body, '', from), keys: false, emptyRoot: 'This organization has no projects yet.', sort: filesSortPref(),
+      onSort: (key) => { chooseFilesSort(key); draw(filesFocusedRow()?.dataset.name ?? null, key); },
     });
+    if (filesKeyState.filter?.place === filesFocusPlace('')) openFilesFilter({ focus: false });
     if (focusSort) $(`#files-body [data-sort="${focusSort}"]`)?.focus();
   };
   draw(S.filesFrom);
@@ -25116,21 +25131,11 @@ async function filesLoad(pid, filePath, { fresh = false, view = S.filesView } = 
   return node;
 }
 
-// Backspace goes up a folder wherever the focus is on the Files page (not in a field or dialog).
+// The Files keys are registry commands (files.*); each folder remembers the row you were on.
 function installFilesKeys() {
   if (installFilesKeys.done) return;
   installFilesKeys.done = true;
-  document.addEventListener('keydown', (event) => {
-    if (event.key !== 'Backspace' || event.metaKey || event.ctrlKey || event.altKey || event.defaultPrevented) return;
-    const page = $('#files-page');
-    if (!(isFilesTab() || S.tab === 'offline') || !page || document.querySelector('dialog[open], .files-menu')) return;
-    if (event.target.closest?.('input, textarea, select, [contenteditable], dialog, .modal-overlay')) return;
-    if (page.dataset.view === 'offline') { if (offlineUp()) event.preventDefault(); return; }
-    const up = filesUpRoute(page.dataset.project, page.dataset.path);
-    if (!up) return;
-    event.preventDefault();
-    go(up);
-  });
+  document.addEventListener('focusin', rememberFilesFocus);
 }
 
 async function wireFilesView(proj) {
@@ -25144,6 +25149,7 @@ async function wireFilesView(proj) {
   bar?.addEventListener('click', (event) => { if (!event.target.closest('a, input')) editFilesAddress(); });
   $('#files-share')?.addEventListener('click', () => openFilesShare(pid, filePath));
   $('#files-view')?.addEventListener('click', () => openFilesViewPicker(pid));
+  $('#files-filter-open')?.addEventListener('click', () => openFilesFilter());
   installFilesKeys();
   const tab = S.tab;
   const shows = () => filesPageShows(pid, filePath) && S.tab === tab;
@@ -25186,6 +25192,8 @@ async function wireFilesView(proj) {
   // Arriving from a subfolder: its row gets the focus, so ↑/↓ carry on from there.
   const from = S.filesFrom && FV.parent(S.filesFrom) === node.path ? FV.parts(S.filesFrom).pop() : null;
   wireFilesLayout(pid, node);
+  const filter = $('#files-filter-open');
+  if (filter) filter.hidden = node.kind !== 'directory';
   if (node.kind === 'directory') {
     drawFilesListing(pid, node, from, shows);
     wireFileManager(pid, node);
@@ -25273,10 +25281,12 @@ function drawFilesListing(pid, node, from = null, shows = () => true) {
   body.dataset.layout = layout;
   FV.render(body, node, {
     href: (where) => filesRoute(pid, where), link: ' data-spa', raw: (where, download) => filesApi(pid, where, true, download),
-    from, emptyRoot: 'This project has no repositories or data yet.', shows, layout, sort: filesSortPref(),
+    from: filesFocusWanted(body, node.path, from), keys: false, emptyRoot: 'This project has no repositories or data yet.', shows, layout, sort: filesSortPref(),
     onSort: (key) => { chooseFilesSort(key); redrawFilesListing(pid, node, key); },
     onPhoto: (name) => openFilesPhotos(pid, node, name).catch((error) => toast(plainError(error.message), true)),
   });
+  // A filter typed here stays through a re-draw.
+  if (filesKeyState.filter?.place === filesFocusPlace(node.path)) openFilesFilter({ focus: false });
 }
 // Another sort or view of the folder shown: its rows again, with the selection, menus and marks.
 function redrawFilesListing(pid, node, focusSort = null) {
@@ -25323,7 +25333,8 @@ async function openFilesPhotos(pid, node, name) {
       links: viewerLinkHtml(filesRoute(pid, where), ICON.files, 'Show in Files', where) };
   };
   const first = await load(at);
-  return showArtifactViewer({ ...first, ...(photos.length > 1 ? { gallery: { order: photos.map((_, i) => i), at, load } } : {}) });
+  // Closing it leaves the focus on the photo shown last.
+  return showArtifactViewer({ ...first, onClose: (shown) => filesFocusName(shown.name), ...(photos.length > 1 ? { gallery: { order: photos.map((_, i) => i), at, load } } : {}) });
 }
 
 // ── Files: the file manager (wiki features/project-files) ──
@@ -25392,7 +25403,7 @@ function selectFilesRow(name, { toggle = false, range = false } = {}) {
   const node = S.filesNode, sel = filesSelection();
   if (sel.dir !== node.path) { sel.dir = node.path; sel.names = new Set(); sel.anchor = null; }
   if (range && sel.anchor) {
-    const names = [...document.querySelectorAll('#files-body .files-row')].map((row) => row.dataset.name);
+    const names = filesRowLinks().map(filesRowName);
     const [a, b] = [names.indexOf(sel.anchor), names.indexOf(name)].sort((x, y) => x - y);
     if (a >= 0 && b >= 0) { if (!toggle) sel.names = new Set(); names.slice(a, b + 1).forEach((n) => sel.names.add(n)); }
   } else if (toggle) { if (sel.names.has(name)) sel.names.delete(name); else sel.names.add(name); sel.anchor = name; }
@@ -25468,6 +25479,7 @@ async function pasteFiles(pid) {
     changes.push({ op: clip.cut ? 'move' : 'copy', from, to: FV.join(dir, name), ...(clip.view !== view ? filesFromView(clip.view) : {}) });
   }
   if (!changes.length) return;
+  filesFocusAfter(FV.parts(changes[0].to).pop(), dir);
   try {
     await applyFileChanges(pid, changes, clip.cut ? 'Moved' : 'Pasted', { busy: clip.cut ? 'Moving…' : 'Pasting…' });
     if (clip.cut) setFilesClip(null);
@@ -25481,6 +25493,13 @@ async function deleteFilesTargets(pid) {
   // A branch keeps what a commit removed; a task's world does not.
   if (!confirm(`Delete ${what}?${filesShownView().startsWith('task:') ? ' This can’t be undone.' : ''}`)) return;
   const node = S.filesNode;
+  // The focus goes on to the next row, else the one before.
+  if (node.kind === 'directory') {
+    const names = filesRowLinks().map(filesRowName), gone = new Set(targets.map((target) => FV.parts(target.path).pop()));
+    const at = names.map((name, i) => (gone.has(name) ? i : -1)).filter((i) => i >= 0);
+    filesFocusAfter(names.slice((at.at(-1) ?? -1) + 1).find((name) => !gone.has(name))
+      ?? names.slice(0, at[0] ?? 0).reverse().find((name) => !gone.has(name)), node.path);
+  }
   try {
     await applyFileChanges(pid, targets.map((target) => ({ op: 'delete', path: target.path })), 'Deleted', { refresh: node.kind === 'directory', busy: 'Deleting…' });
     clearFilesSelection();
@@ -25498,6 +25517,7 @@ async function renameFilesTarget(pid) {
   if (name.includes('/')) return toast('A name can’t contain “/”', true);
   const to = FV.join(FV.parent(target.path), name);
   const folder = node.kind === 'directory';
+  if (folder) filesFocusAfter(name, node.path);
   try {
     await applyFileChanges(pid, [{ op: 'move', from: target.path, to }], 'Renamed', { refresh: folder, busy: 'Renaming…' });
     if (!folder) { filesState().cache.clear(); go(filesRoute(pid, to)); }
@@ -25512,7 +25532,7 @@ async function newFilesItem(pid, folder) {
   if (name.includes('/') && folder) return toast('A name can’t contain “/”', true);
   const where = FV.join(node.path, name);
   try {
-    if (folder) return await applyFileChanges(pid, [{ op: 'mkdir', path: where }], 'Created', { busy: 'Creating…' });
+    if (folder) { filesFocusAfter(FV.parts(where).pop(), FV.parent(where)); return await applyFileChanges(pid, [{ op: 'mkdir', path: where }], 'Created', { busy: 'Creating…' }); }
     await applyFileChanges(pid, [{ op: 'write', path: where, text: '', expect: null }], 'Created', { refresh: false, busy: 'Creating…' });
     filesState().cache.clear();
     S.filesEditOnOpen = where;
@@ -25688,6 +25708,7 @@ async function uploadFilesInto(pid, dir, itemsOrPromise) {
   const staged = new Map();
   let what = 'files';
   let landed = 0;
+  let first = null;
   // Where it goes is fixed now: moving to another view meanwhile must not move the upload.
   const view = filesShownView();
   try {
@@ -25695,6 +25716,7 @@ async function uploadFilesInto(pid, dir, itemsOrPromise) {
     if (tray.cancelled) return;
     if (!items?.length) return tray.remove();
     const top = [...new Set(items.map((item) => FV.parts(item.rel)[0]))];
+    first = top[0];
     what = top.length === 1 ? top[0] : `${items.length.toLocaleString()} files`;
     tray.title(`Preparing ${what}…`);
     const replacing = top.filter((name) => filesNamesHere().has(name));
@@ -25803,7 +25825,8 @@ async function uploadFilesInto(pid, dir, itemsOrPromise) {
     // What earlier rounds saved stays: say so, so the rest can follow.
     tray.end(landed ? `Uploaded ${landed.toLocaleString()} files, then stopped` : `Couldn’t upload ${what}`, { failed: true, why });
   } finally {
-    if (landed) refreshFilesPage();
+    // What came in has the focus.
+    if (landed) { filesFocusAfter(first, dir); refreshFilesPage(); }
     for (const { upload } of staged.values())
       fetch(`/api/projects/${encodeURIComponent(pid)}/files/uploads/${encodeURIComponent(upload)}`,
         { method: 'DELETE', headers: S.token ? { authorization: `Bearer ${S.token}` } : {} }).catch(() => {});
@@ -25952,8 +25975,12 @@ function openFilesMenu(at, items) {
   setTimeout(() => document.addEventListener('pointerdown', (event) => { if (!menu.contains(event.target)) closeFilesMenu(); }, { once: true }), 0);
   buttons[0]?.focus();
 }
-const FILES_KEYS = { cut: `${modKeyLabel()}X`, copy: `${modKeyLabel()}C`, paste: `${modKeyLabel()}V`, del: 'Del', rename: 'F2' };
-function modKeyLabel() { return /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent) ? '⌘' : 'Ctrl+'; }
+// A menu item's keys: the registry's binding for its command.
+function commandKeys(id) {
+  const declared = (S.contributions?.commands || []).find((command) => command.id === id);
+  const binding = declared ? declared.keybinding : HOST_COMMANDS.find((command) => command.id === id)?.key;
+  return binding ? fmtKeys(binding) : '';
+}
 // What can be done to the targets (a row's menu, the open file's ⋯).
 function filesItemMenu(pid) {
   const node = S.filesNode, targets = filesTargets();
@@ -25961,23 +25988,23 @@ function filesItemMenu(pid) {
   const writable = !!node?.writable;
   return [
     ...(targets.length === 1 && targets[0].kind !== 'directory' && node.kind === 'directory' ? [{ label: 'Open', run: () => go(filesRoute(pid, targets[0].path)) }] : []),
-    { label: 'Cut', keys: FILES_KEYS.cut, disabled: !writable || mounted, run: () => copyFilesTargets(true) },
-    { label: 'Copy', keys: FILES_KEYS.copy, run: () => copyFilesTargets(false) },
-    ...(node.kind === 'directory' ? [{ label: 'Paste', keys: FILES_KEYS.paste, disabled: !writable || !filesClip(), run: () => pasteFiles(pid) }] : []),
+    { label: 'Cut', keys: commandKeys('files.cut'), disabled: !writable || mounted, run: () => copyFilesTargets(true) },
+    { label: 'Copy', keys: commandKeys('files.copy'), run: () => copyFilesTargets(false) },
+    ...(node.kind === 'directory' ? [{ label: 'Paste', keys: commandKeys('files.paste'), disabled: !writable || !filesClip(), run: () => pasteFiles(pid) }] : []),
     '-',
-    { label: 'Rename', keys: FILES_KEYS.rename, disabled: !writable || mounted || targets.length !== 1, run: () => renameFilesTarget(pid) },
-    { label: 'Delete', keys: FILES_KEYS.del, disabled: !writable || mounted, run: () => deleteFilesTargets(pid) },
+    { label: 'Rename', keys: commandKeys('files.rename'), disabled: !writable || mounted || targets.length !== 1, run: () => renameFilesTarget(pid) },
+    { label: 'Delete', keys: commandKeys('files.delete'), disabled: !writable || mounted, run: () => deleteFilesTargets(pid) },
     ...offlineMenuItems(pid),
   ];
 }
 function filesFolderMenu(pid) {
   return [
-    { label: 'New file', keys: 'T', run: () => newFilesItem(pid, false) },
-    { label: 'New folder', keys: 'F', run: () => newFilesItem(pid, true) },
-    { label: 'Upload files', keys: 'U', run: () => pickFilesToUpload(pid, false) },
+    { label: 'New file', keys: commandKeys('files.newFile'), run: () => newFilesItem(pid, false) },
+    { label: 'New folder', keys: commandKeys('files.newFolder'), run: () => newFilesItem(pid, true) },
+    { label: 'Upload files', keys: commandKeys('files.upload'), run: () => pickFilesToUpload(pid, false) },
     { label: 'Upload a folder', run: () => pickFilesToUpload(pid, true) },
     '-',
-    { label: 'Paste', keys: FILES_KEYS.paste, disabled: !filesClip(), run: () => pasteFiles(pid) },
+    { label: 'Paste', keys: commandKeys('files.paste'), disabled: !filesClip(), run: () => pasteFiles(pid) },
   ];
 }
 
@@ -25985,13 +26012,13 @@ function filesFolderMenu(pid) {
 function filesActionsHtml(node) {
   const view = filesShownView();
   const folder = node.kind === 'directory' && node.writable;
-  const tool = (id, label, icon, shortcut, keys) => `<button type="button" class="btn sm icon" id="${id}" data-shortcut="${shortcut}" title="${esc(label)} (${keys})" aria-label="${esc(label)}">${icon}</button>`;
+  const tool = (id, label, icon, shortcut) => `<button type="button" class="btn sm icon" id="${id}" data-shortcut="${shortcut}" title="${esc(commandHint(label, shortcut))}" aria-label="${esc(label)}">${icon}</button>`;
   const terminal = view.startsWith('task:') && node.writable;
-  return `${folder ? tool('files-new-file', 'New file', FM_ICON.newFile, 'files.newFile', 'T') + tool('files-new-folder', 'New folder', FM_ICON.newFolder, 'files.newFolder', 'F')
-      + tool('files-upload', 'Upload', FM_ICON.upload, 'files.upload', 'U') : ''}
+  return `${folder ? tool('files-new-file', 'New file', FM_ICON.newFile, 'files.newFile') + tool('files-new-folder', 'New folder', FM_ICON.newFolder, 'files.newFolder')
+      + tool('files-upload', 'Upload', FM_ICON.upload, 'files.upload') : ''}
     ${node.kind !== 'directory' && node.path ? `<button type="button" class="btn sm icon" id="files-more" title="More" aria-label="More" aria-haspopup="menu">${FM_ICON.more}</button>` : ''}
     ${terminal ? `<button type="button" class="btn sm icon${S.filesTermOpen ? ' active' : ''}" id="files-terminal" data-shortcut="files.terminal" aria-pressed="${!!S.filesTermOpen}"
-      title="Terminal (Ctrl+\`)" aria-label="Terminal">${FM_ICON.terminal}</button>` : ''}`;
+      title="${esc(commandHint('Terminal', 'files.terminal'))}" aria-label="Terminal">${FM_ICON.terminal}</button>` : ''}`;
 }
 
 function wireFileManager(pid, node) {
@@ -26059,39 +26086,313 @@ function wireFilesRows() {
   });
 }
 
-// Keys and the clipboard on the Files page (not while typing, in a dialog or the terminal).
-function filesKeysApply(event) {
-  if (!isFilesTab() || !$('#files-page') || !S.filesNode || document.querySelector('dialog[open], .files-menu')) return false;
+// ── Files: the keyboard (wiki features/project-files § Keyboard) ──
+// Every key is a registry command (HOST_COMMANDS `files.*`, and the moves in
+// allCommands' grammar), so the ? panel, the chord hints and the tooltips name
+// it. Typing a name in a folder jumps to it (filesTypeAhead, before dispatch):
+// a key that starts no name keeps its shortcut, Shift+letters always do.
+const FILES_TYPEAHEAD_MS = 1000;
+const FILES_FOCUS_KEPT = 300;
+const filesKeyState = { typed: '', at: 0, focus: new Map(), next: null, filter: null, jump: null };
+
+// Not while typing, in a dialog, a menu or the terminal.
+function filesKeyTarget(el) {
+  return !el?.closest?.('input, textarea, select, [contenteditable], .term-screen, #files-editor, #files-term');
+}
+function filesKeysHere(offline = false) {
+  if (!(isFilesTab() || (offline && S.tab === 'offline')) || !$('#files-page')) return false;
+  if (document.querySelector('dialog[open], .files-menu, body > .modal-overlay')) return false;
   if ($('#overlay-root')?.childElementCount || $('#modal-root')?.childElementCount) return false;
-  const t = event.target;
-  if (t?.closest?.('input, textarea, select, [contenteditable], .term-screen, #files-editor')) return false;
+  return filesKeyTarget(document.activeElement);
+}
+// Keys and the clipboard on the Files page, for a place the manager knows.
+function filesKeysApply(event) {
+  return !!S.filesNode && filesKeysHere() && filesKeyTarget(event.target);
+}
+// The folder's rows, when one shows.
+function filesListing() {
+  const body = $('#files-body');
+  return body?.querySelector('.files-list') ? body : null;
+}
+// The rows that show (a filter hides the rest), as links, in order.
+function filesRowLinks() { return [...document.querySelectorAll('#files-body .files-row:not([hidden]) .files-link')]; }
+function filesFocusedRow() { return document.activeElement?.closest?.('#files-body .files-row') || null; }
+const filesRowName = (link) => link.closest('.files-row').dataset.name;
+// The arrows and Home/End move in the listing when it has the focus, nothing
+// has, or a button of the page's bar does (just chose Grid: ↓ goes into it).
+function filesInListing() {
+  const listing = filesListing(), active = document.activeElement;
+  return !!listing && filesKeysHere() && (!active || active === document.body || listing.contains(active) || !!active.closest?.('.files-bar'));
+}
+function filesFocusLink(link) {
+  if (!link) return;
+  link.focus({ focusVisible: true });
+  link.scrollIntoView?.({ block: 'nearest' });
+}
+function filesFocusName(name) { filesFocusLink(filesRowLinks().find((link) => filesRowName(link) === name)); }
+function filesHasSelection() { const sel = filesSelection(); return !!S.filesNode && sel.dir === S.filesNode.path && sel.names.size > 0; }
+
+// Move the focus (`dir`: see FV.moveTarget); with Shift, the selection follows from its anchor.
+function filesMove(dir, extend = false) {
+  const links = filesRowLinks();
+  const from = filesFocusedRow();
+  const target = FV.moveTarget(links, links.findIndex((link) => link === document.activeElement), dir,
+    !!$('#files-body .files-grid'), Math.max(200, innerHeight * 0.85));
+  if (!target) return;
+  if (extend && S.filesNode?.kind === 'directory') {
+    const sel = filesSelection();
+    if (sel.dir !== S.filesNode.path || !sel.names.size || !sel.anchor) { sel.dir = S.filesNode.path; sel.names = new Set(); sel.anchor = from?.dataset.name ?? filesRowName(target); }
+    selectFilesRow(filesRowName(target), { range: true });
+  }
+  filesFocusLink(target);
+}
+
+// A name's first match among the rows, from what was typed (case aside); the
+// same letter again goes on to the next name it starts. -1: nothing starts so.
+function typeAheadPick(names, query) {
+  const q = String(query).toLowerCase();
+  const starts = (prefix) => names.reduce((at, name, i) => (String(name).toLowerCase().startsWith(prefix) ? [...at, i] : at), []);
+  const exact = starts(q);
+  if (exact.length) return exact[0];
+  if (q.length > 1 && [...q].every((ch) => ch === q[0])) {
+    const same = starts(q[0]);
+    if (same.length) return same[(q.length - 1) % same.length];
+  }
+  return -1;
+}
+// Typing in a folder whose row has the focus: true when the key was a name's.
+function filesTypeAhead(e) {
+  if (isBareModifier(e.key)) return false;
+  // Any other key ends a name being typed (as an arrow does in Finder).
+  if (e.metaKey || e.ctrlKey || e.altKey || e.key.length !== 1 || CHORD.pending.length || !filesFocusedRow() || !filesKeysHere()) {
+    filesKeyState.typed = '';
+    return false;
+  }
+  const now = Date.now();
+  const going = !!filesKeyState.typed && now - filesKeyState.at < FILES_TYPEAHEAD_MS;
+  // A name starts with a small letter, a digit or a sign: Space and Shift+letters (T, F, U, N, A) stay shortcuts.
+  if (!going && (e.key === ' ' || /\p{Lu}/u.test(e.key))) return false;
+  const query = `${going ? filesKeyState.typed : ''}${e.key}`;
+  const links = filesRowLinks();
+  const at = typeAheadPick(links.map(filesRowName), query);
+  // Nothing starts so: a fresh key keeps its shortcut, and so does Space (preview what you jumped to).
+  if (at < 0 && (!going || e.key === ' ')) { filesKeyState.typed = ''; return false; }
+  e.preventDefault();
+  filesKeyState.typed = query;
+  filesKeyState.at = now;
+  echoKeys(query, 'Jump to a name');
+  if (at >= 0) filesFocusLink(links[at]);
   return true;
 }
+
+// Where the focus goes when a folder is drawn: what a change made or left next,
+// else the folder you came up from, else the row you were on here last.
+function filesFocusPlace(path) {
+  const page = $('#files-page');
+  return page ? [page.dataset.scope, page.dataset.project, page.dataset.view, path ?? page.dataset.path].join('\n') : '';
+}
+function filesFocusAfter(name, path) { if (name) filesKeyState.next = { place: filesFocusPlace(path), name }; }
+function filesFocusWanted(body, path, from) {
+  const place = filesFocusPlace(path);
+  const next = filesKeyState.next?.place === place ? filesKeyState.next.name : null;
+  if (next) filesKeyState.next = null;
+  const active = document.activeElement;
+  // Never taken from a field, the terminal or a dialog that has it.
+  if (active && active !== document.body && !body.contains(active)) return null;
+  return next || from || filesKeyState.focus.get(place) || null;
+}
+function rememberFilesFocus(event) {
+  const row = event.target.closest?.('#files-body .files-row');
+  if (!row) return;
+  const place = filesFocusPlace(), kept = filesKeyState.focus;
+  kept.delete(place);
+  kept.set(place, row.dataset.name);
+  if (kept.size > FILES_FOCUS_KEPT) kept.delete(kept.keys().next().value);
+}
+
+// Up a folder (Backspace, ←, Esc from a file): the folder you left keeps the focus.
+function filesUpTarget() {
+  const page = $('#files-page');
+  if (!page) return null;
+  if (page.dataset.view === 'offline') return offlineState().pin ? 'offline' : null;
+  return filesUpRoute(page.dataset.project, page.dataset.path);
+}
+function filesGoUp() {
+  const up = filesUpTarget();
+  if (up === 'offline') offlineUp();
+  else if (up) go(up);
+}
+function filesFileShown() { return filesKeysHere() && !!S.filesNode && S.filesNode.kind !== 'directory' && !$('#files-editor'); }
+// ← and → step through files only where the file shown does not use them: never
+// in a PDF, a video or the editor, nor with the focus in something that scrolls sideways.
+function filesStepKeysFree() {
+  const body = $('#files-body');
+  if (!filesFileShown() || !body || body.querySelector('.files-pdf, video, audio')) return false;
+  const active = document.activeElement;
+  return !active || active === document.body || !body.contains(active) || !scrollsSideways(active, body);
+}
+// The next or previous file of the open file's folder, as the folder shows them (round).
+async function filesStepFile(delta) {
+  const node = S.filesNode, pid = filesProjectId();
+  if (!node || node.kind === 'directory' || !pid) return;
+  const dir = FV.parent(node.path), name = FV.parts(node.path).pop();
+  let folder;
+  try { folder = await filesLoad(pid, dir); } catch (error) { return filesFail(error); }
+  if (S.filesNode !== node || folder?.kind !== 'directory') return;
+  const entries = filesLayoutFor(pid, dir) === 'photos' ? FV.photoEntries(folder.entries) : FV.sortEntries(folder.entries || [], filesSortPref());
+  const files = entries.filter((entry) => entry.kind !== 'directory');
+  const at = files.findIndex((entry) => entry.name === name);
+  if (at < 0 || files.length < 2) return;
+  // Stepping is not a journey: Back still leaves the viewer.
+  go(filesRoute(pid, FV.join(dir, files[(at + delta + files.length) % files.length].name)), { replace: true });
+}
+
+// Space: the focused file in the viewer, over the folder's files as shown; ← → step,
+// Space or Esc closes it onto the file shown last.
+const FILES_PREVIEW_TEXT_BYTES = 2 * 1024 * 1024;
+async function openFilesPreview(pid, node, name) {
+  const rows = filesRowLinks().map((link) => link.closest('.files-row')).filter((row) => row.dataset.kind === 'file');
+  const at = rows.findIndex((row) => row.dataset.name === name);
+  if (at < 0) return;
+  const sizes = new Map((node.entries || []).map((entry) => [entry.name, entry.size]));
+  const load = async (i) => {
+    const entry = { name: rows[i].dataset.name, kind: 'file', size: sizes.get(rows[i].dataset.name) };
+    const where = FV.join(node.path, entry.name);
+    const url = filesApi(pid, where, true);
+    const item = { name: entry.name, path: where, url, links: viewerLinkHtml(filesRoute(pid, where), ICON.files, 'Show in Files', where) };
+    if (FV.isPhoto(entry)) return { ...item, view: /\.(?:mp4|webm|mov|m4v)$/i.test(entry.name) ? 'video' : 'image' };
+    if (/\.pdf$/i.test(entry.name)) return { ...item, view: 'pdf' };
+    if (/\.(?:mp3|wav|ogg|oga|m4a|flac|aac|opus)$/i.test(entry.name)) return { ...item, view: 'audio' };
+    if ((entry.size ?? 0) > FILES_PREVIEW_TEXT_BYTES) return { ...item, view: null };
+    const res = await fetch(url, { headers: S.token ? { authorization: `Bearer ${S.token}` } : {} });
+    if (!res.ok) throw new Error(FV.statusText(res.status));
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    // A NUL near the start: not text.
+    if (bytes.subarray(0, 8192).includes(0)) return { ...item, view: null };
+    return { ...item, view: /\.(?:md|markdown)$/i.test(entry.name) ? 'markdown' : 'text', text: new TextDecoder().decode(bytes) };
+  };
+  const first = await load(at);
+  return showArtifactViewer({ ...first, spaceCloses: true, onClose: (shown) => filesFocusName(shown.name),
+    ...(rows.length > 1 ? { gallery: { order: rows.map((_, i) => i), at, load } } : {}) });
+}
+
+// `/`: the folder's rows narrowed to the names holding what is typed.
+// (Searching inside files, when it comes, offers itself from here: filesFind.)
+function openFilesFilter({ focus = true } = {}) {
+  const body = filesListing();
+  if (!body) return;
+  let box = $('#files-filter');
+  if (!box) {
+    body.insertAdjacentHTML('beforebegin', `<div class="files-filter" id="files-filter" role="search">
+      <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+      <input id="files-filter-input" type="search" placeholder="Filter this folder" aria-label="Filter this folder by name" title="Names holding this. ↓ goes to them; Esc shows everything." autocomplete="off" spellcheck="false">
+      <span class="files-filter-count" id="files-filter-count" aria-live="polite"></span>
+      <button type="button" class="icon-btn files-filter-close" id="files-filter-close" title="Show everything (Esc)" aria-label="Clear the filter">${ICON.dismiss}</button></div>`);
+    box = $('#files-filter');
+    const input = box.querySelector('input');
+    input.value = filesKeyState.filter?.place === filesFocusPlace() ? filesKeyState.filter.query : '';
+    input.addEventListener('input', () => { filesKeyState.filter = { place: filesFocusPlace(), query: input.value }; filesFind(input.value); });
+    input.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape') { event.preventDefault(); closeFilesFilter(); }
+      else if (event.key === 'ArrowDown' || event.key === 'Enter') { event.preventDefault(); filesFocusLink(filesRowLinks()[0]); }
+    });
+    box.querySelector('#files-filter-close').addEventListener('click', () => closeFilesFilter());
+  }
+  filesFind(box.querySelector('input').value);
+  if (focus) { box.querySelector('input').focus(); box.querySelector('input').select(); }
+}
+function closeFilesFilter() {
+  const had = filesFocusedRow()?.dataset.name;
+  filesKeyState.filter = null;
+  $('#files-filter')?.remove();
+  filesFind('');
+  const links = filesRowLinks();
+  filesFocusLink(links.find((link) => filesRowName(link) === had) || links.find((link) => filesRowName(link) === filesKeyState.focus.get(filesFocusPlace())) || links[0]);
+}
+// Show the rows whose names hold `query` (case aside); a day of Photos with none goes too.
+function filesFind(query) {
+  const q = String(query || '').trim().toLowerCase();
+  const rows = [...document.querySelectorAll('#files-body .files-row')];
+  let shown = 0;
+  for (const row of rows) { row.hidden = !!q && !row.dataset.name.toLowerCase().includes(q); if (!row.hidden) shown++; }
+  document.querySelectorAll('#files-body .files-day').forEach((day) => { day.hidden = !day.querySelector('.files-row:not([hidden])'); });
+  // What a filter hides is not selected: a Delete acts only on what shows.
+  const sel = filesSelection();
+  if (q && sel.names.size && rows.some((row) => row.hidden && sel.names.has(row.dataset.name))) {
+    for (const row of rows) if (row.hidden) sel.names.delete(row.dataset.name);
+    paintFilesSelection();
+  }
+  const count = $('#files-filter-count');
+  if (count) count.textContent = q ? `${shown} of ${rows.length}` : '';
+  return shown;
+}
+
+// `g a`: the Files page's Artifacts (the project's, or the organization's).
+function goFilesArtifacts() {
+  const page = $('#files-page');
+  filesKeyState.jump = 'artifacts';
+  if (page && !page.dataset.path && !page.dataset.view && $('#files-artifacts')) return jumpToFilesArtifacts();
+  go(S.tab === 'orgfiles' ? orgFilesRoute() : filesRoute(filesProjectId(), '', ''));
+}
+function jumpToFilesArtifacts() {
+  const section = $('#files-artifacts');
+  if (filesKeyState.jump !== 'artifacts' || !section?.dataset.loaded) return;
+  filesKeyState.jump = null;
+  if (section.hidden) return toast('No artifacts here yet');
+  section.scrollIntoView({ block: 'start' });
+  section.querySelector('.gallery-tile')?.focus({ focusVisible: true });
+}
+
+function selectAllFiles() {
+  const sel = filesSelection();
+  sel.dir = S.filesNode.path;
+  sel.names = new Set(filesRowLinks().map(filesRowName));
+  paintFilesSelection();
+}
+function openFilesRowMenu() {
+  const pid = filesProjectId(), row = filesFocusedRow();
+  if (row) { if (!filesSelection().names.has(row.dataset.name)) selectFilesRow(row.dataset.name); openFilesMenu(row, filesItemMenu(pid)); }
+  else if (S.filesNode?.writable && S.filesNode.kind === 'directory') openFilesMenu($('#files-actions') || document.body, filesFolderMenu(pid));
+}
+
+// The moves (interaction grammar, like the task list's j/k): host-owned, in
+// allCommands; the ? panel sums them up in a row each.
+function filesMoveCommands() {
+  const here = filesInListing();
+  const grid = here && !!$('#files-body .files-grid');
+  const row = here ? filesFocusedRow() : null;
+  const out = [];
+  const move = (id, key, title, dir, available = here) => {
+    out.push({ id: `files.move.${id}`, title, keybinding: key, group: 'Files', palette: false, help: false, available, run: () => filesMove(dir) });
+    out.push({ id: `files.extend.${id}`, title: `Select to ${title.toLowerCase()}`, keybinding: `shift+${key}`, group: 'Files', palette: false, help: false, available, run: () => filesMove(dir, true) });
+  };
+  move('down', 'ArrowDown', 'Down', 'down');
+  move('up', 'ArrowUp', 'Up', 'up');
+  move('home', 'Home', 'First', 'home');
+  move('end', 'End', 'Last', 'end');
+  move('pageDown', 'PageDown', 'A screen down', 'pageDown');
+  move('pageUp', 'PageUp', 'A screen up', 'pageUp');
+  // Tiles go sideways; in a list → goes into a folder and ← goes up.
+  move('right', 'ArrowRight', 'Next', 'next', grid);
+  move('left', 'ArrowLeft', 'Previous', 'prev', grid);
+  out.push({ id: 'files.into', title: 'Open the folder', keybinding: 'ArrowRight', group: 'Files', palette: false, help: false,
+    available: here && !grid && row?.dataset.kind === 'directory', run: () => row.querySelector('.files-link').click() });
+  out.push({ id: 'files.out', title: 'Up a folder', keybinding: 'ArrowLeft', group: 'Files', palette: false, help: false,
+    available: here && !grid && !!filesUpTarget(), run: filesGoUp });
+  // A file: → and ← step where it does not use them.
+  const step = filesStepKeysFree();
+  out.push({ id: 'files.nextFile.arrow', title: 'Next file', keybinding: 'ArrowRight', group: 'Files', palette: false, help: false, available: step, run: () => filesStepFile(1) });
+  out.push({ id: 'files.prevFile.arrow', title: 'Previous file', keybinding: 'ArrowLeft', group: 'Files', palette: false, help: false, available: step, run: () => filesStepFile(-1) });
+  out.push({ id: 'files.delete.mac', title: 'Delete', keybinding: 'meta+Backspace', group: 'Files', palette: false, help: false,
+    available: filesKeysHere() && !!S.filesNode?.writable, run: () => deleteFilesTargets(filesProjectId()) });
+  for (const [id, key] of [['files.menu.key', 'ContextMenu'], ['files.menu.shift', 'shift+F10']])
+    out.push({ id, title: 'Menu', keybinding: key, group: 'Files', palette: false, help: false, available: filesKeysHere() && !!S.filesNode, run: openFilesRowMenu });
+  return out;
+}
+
 function installFileManagerKeys() {
   if (installFileManagerKeys.done) return;
   installFileManagerKeys.done = true;
-  document.addEventListener('keydown', (event) => {
-    if (event.defaultPrevented || !filesKeysApply(event)) return;
-    const pid = filesProjectId(), mod = event.metaKey || event.ctrlKey;
-    const row = event.target.closest?.('#files-body .files-row');
-    if ((event.key === 'Delete' || (event.key === 'Backspace' && event.metaKey)) && !event.altKey) { event.preventDefault(); deleteFilesTargets(pid); return; }
-    if (event.key === 'F2') { event.preventDefault(); renameFilesTarget(pid); return; }
-    if (mod && event.key.toLowerCase() === 'a' && S.filesNode.kind === 'directory' && !event.shiftKey) {
-      event.preventDefault();
-      const sel = filesSelection();
-      sel.dir = S.filesNode.path;
-      sel.names = new Set([...document.querySelectorAll('#files-body .files-row')].map((r) => r.dataset.name));
-      paintFilesSelection();
-      return;
-    }
-    if (event.key === ' ' && row && !mod) { event.preventDefault(); selectFilesRow(row.dataset.name, { toggle: true }); return; }
-    if (event.key === 'Escape' && filesSelection().names.size) clearFilesSelection();
-    if (event.key === 'ContextMenu' || (event.key === 'F10' && event.shiftKey)) {
-      event.preventDefault();
-      if (row) { if (!filesSelection().names.has(row.dataset.name)) selectFilesRow(row.dataset.name); openFilesMenu(row, filesItemMenu(pid)); }
-      else if (S.filesNode.writable && S.filesNode.kind === 'directory') openFilesMenu($('#files-actions') || document.body, filesFolderMenu(pid));
-    }
-  });
   const textSelected = () => !!window.getSelection?.()?.toString();
   document.addEventListener('copy', (event) => { if (filesKeysApply(event) && !textSelected() && copyFilesTargets(false, event)) event.preventDefault(); });
   document.addEventListener('cut', (event) => { if (filesKeysApply(event) && !textSelected() && copyFilesTargets(true, event)) event.preventDefault(); });
@@ -26105,7 +26406,7 @@ function installFileManagerKeys() {
 
 // ── editing a text file ──
 function filesEditButtonHtml() {
-  return `<button type="button" class="btn sm icon" id="files-edit" data-shortcut="files.edit" title="Edit (E)" aria-label="Edit">${FM_ICON.edit}</button>`;
+  return `<button type="button" class="btn sm icon" id="files-edit" data-shortcut="files.edit" title="${esc(commandHint('Edit', 'files.edit'))}" aria-label="Edit">${FM_ICON.edit}</button>`;
 }
 function wireFilesEditButton(pid, node, body, text) {
   S.filesText = { path: node.path, text };
@@ -26120,7 +26421,7 @@ function openFilesEditor(pid, node, text, offline = null) {
   body.innerHTML = `<div class="files-file files-editor" id="files-editor">
     <div class="files-file-head"><span class="files-file-name">${esc(name)}</span><span class="files-file-meta" id="files-edit-state"></span><span class="files-spacer"></span>
       <button type="button" class="btn sm" id="files-edit-cancel" title="Cancel (Esc)">Cancel</button>
-      <button type="button" class="btn sm primary" id="files-edit-save" data-submit title="Save (${modKeyLabel()}S)">Save</button></div>
+      <button type="button" class="btn sm primary" id="files-edit-save" data-submit title="Save (${esc(fmtKeys('meta+s'))})">Save</button></div>
     <textarea class="files-edit-area" id="files-edit-area" spellcheck="false" autocapitalize="off" autocomplete="off" wrap="off" aria-label="Contents of ${esc(name)}"></textarea></div>`;
   const area = body.querySelector('#files-edit-area');
   area.value = text;
@@ -26232,7 +26533,7 @@ const ARTIFACT_GALLERY_FIRST = 24;
 
 function artifactGalleryShellHtml() {
   return `<section class="files-artifacts" id="files-artifacts" aria-labelledby="files-artifacts-title" hidden>
-    <h2 class="files-artifacts-title" id="files-artifacts-title">Artifacts ${conceptTip('artifact', 'Bookmarked messages are here too.')}</h2>
+    <h2 class="files-artifacts-title" id="files-artifacts-title" data-shortcut="files.artifacts">Artifacts ${conceptTip('artifact', 'Bookmarked messages are here too.')}</h2>
     <div class="review-gallery files-gallery" id="files-gallery" role="list"></div>
   </section>`;
 }
@@ -26254,8 +26555,11 @@ async function loadArtifactGallery(scope) {
   const section = $('#files-artifacts');
   if (!section) return;
   let items;
-  try { items = await artifactGallery(scope); } catch { return; }
-  if (!section.isConnected || !items.length) return;
+  try { items = await artifactGallery(scope); } catch { items = []; }
+  if (!section.isConnected) return;
+  // `g a` waits for this answer: the first tile, or "none yet".
+  section.dataset.loaded = '1';
+  if (!items.length) return jumpToFilesArtifacts();
   const grid = section.querySelector('#files-gallery');
   section.hidden = false;
   const across = !!scope.organizationId;
@@ -26279,6 +26583,7 @@ async function loadArtifactGallery(scope) {
     loadArtifactThumbnails(grid, items);
   };
   more();
+  jumpToFilesArtifacts();
 }
 
 function artifactGalleryTile(item, i, across) {
@@ -38285,7 +38590,7 @@ function newProject(options) {
 //      keybindings at all is still fully keyboard-operable.
 
 // -- keybinding strings ('meta+k', 'g t', '?', 'J') → step sequences ----------
-const KEY_NAMES = { esc: 'escape', return: 'enter', up: 'arrowup', down: 'arrowdown', left: 'arrowleft', right: 'arrowright', cmd: 'meta', mod: 'meta' };
+const KEY_NAMES = { esc: 'escape', return: 'enter', up: 'arrowup', down: 'arrowdown', left: 'arrowleft', right: 'arrowright', space: ' ', cmd: 'meta', mod: 'meta' };
 function parseKeybinding(binding) {
   return String(binding || '').trim().split(/\s+/).filter(Boolean).map((step) => {
     const parts = step.split('+').filter(Boolean);
@@ -38310,6 +38615,8 @@ function stepMatches(step, e) {
   const key = e.key.length === 1 ? e.key : e.key.toLowerCase();
   if (key !== step.key) return false;
   if (!!step.alt !== !!e.altKey) return false;
+  // A typed character carries its Shift ('?', 'N'); a named key and Space say it: Shift+↓ is not ↓.
+  if ((step.key.length > 1 || step.key === ' ') && !!step.shift !== !!e.shiftKey) return false;
   if (step.meta) return !!(e.metaKey || e.ctrlKey);
   if (step.ctrl) return !!e.ctrlKey && !e.metaKey;
   return !e.metaKey && !e.ctrlKey;
@@ -38326,7 +38633,8 @@ function chordCandidates(cmds, pending, snap) {
 // Human-readable keybinding for chips ('meta+k' → ⌘K / Ctrl+K).
 function fmtKeys(binding) {
   const mac = /Mac|iP/.test((typeof navigator !== 'undefined' && navigator.platform) || '');
-  const NAME = { escape: 'Esc', enter: '↵', arrowup: '↑', arrowdown: '↓', arrowleft: '←', arrowright: '→', ' ': 'Space' };
+  const NAME = { escape: 'Esc', enter: '↵', arrowup: '↑', arrowdown: '↓', arrowleft: '←', arrowright: '→', ' ': 'Space',
+    home: 'Home', end: 'End', pageup: 'PgUp', pagedown: 'PgDn', backspace: 'Backspace', delete: 'Del', f2: 'F2' };
   return parseKeybinding(binding)
     .map((s) => `${s.ctrl ? 'Ctrl+' : ''}${s.alt ? (mac ? '⌥' : 'Alt+') : ''}${s.meta ? (mac ? '⌘' : 'Ctrl+') : ''}${s.shift ? '⇧' : ''}${NAME[s.key] || s.key}`)
     .join(' ');
@@ -38372,7 +38680,7 @@ const HOST_COMMANDS = [
   { id: 'nav.newTask', title: 'New task from template', key: 'n', group: 'General', run: () => openTemplatePicker() },
   { id: 'nav.newTaskDefault', title: 'New task', key: 'N', group: 'General', run: () => openNewTaskForm() },
   { id: 'nav.ask', title: 'Ask tavya', key: 'A', group: 'General', run: () => askTavya() },
-  { id: 'nav.search', title: 'Search tasks', key: '/', group: 'General', run: () => { if (!isTaskListTab()) switchTab('tasks'); setTimeout(() => $('#task-search')?.focus(), 0); } },
+  { id: 'nav.search', title: 'Search tasks', key: '/', group: 'General', available: () => !(isFilesTab() && filesListing()), run: () => { if (!isTaskListTab()) switchTab('tasks'); setTimeout(() => $('#task-search')?.focus(), 0); } },
   { id: 'nav.home', title: 'Go home', key: 'g H', ...navCommand(() => homeRoute(currentOrg(), DEFAULT_LIST_QUERY)) },
   { id: 'nav.tasks', title: 'Go to tasks', key: 'g t', ...navCommand(() => tabRoute('tasks')) },
   { id: 'nav.queue', title: 'Go to queues', key: 'g q', ...navCommand(() => tabRoute('queue')) },
@@ -38386,6 +38694,29 @@ const HOST_COMMANDS = [
   { id: 'files.upload', title: 'Upload files', key: 'U', group: 'Files', available: () => isFilesTab() && !!$('#files-upload'), run: () => pickFilesToUpload(filesProjectId(), false) },
   { id: 'files.edit', title: 'Edit file', key: 'e', group: 'Files', available: () => (isFilesTab() || S.tab === 'offline') && !!$('#files-edit'), run: () => $('#files-edit')?.click() },
   { id: 'files.terminal', title: 'Terminal', key: 'ctrl+`', group: 'Files', available: () => isFilesTab() && !!$('#files-terminal'), run: () => $('#files-terminal')?.click() },
+  // The Files keyboard (wiki features/project-files § Keyboard); the moves are in allCommands.
+  { id: 'files.filter', title: 'Filter this folder', key: '/', group: 'Files', available: () => filesKeysHere() && !!filesListing(), run: () => openFilesFilter() },
+  { id: 'files.artifacts', title: 'Artifacts', key: 'g a', group: 'Files', available: () => isFilesTab() && !!$('#files-page'), run: () => goFilesArtifacts() },
+  { id: 'files.open', title: 'Open', key: 'Enter', group: 'Files', palette: false, available: () => filesKeysHere() && !!filesFocusedRow(), run: () => filesFocusedRow()?.querySelector('.files-link')?.click() },
+  { id: 'files.up', title: 'Up a folder', key: 'Backspace', group: 'Files', available: () => filesKeysHere(true) && !!filesUpTarget(), run: () => filesGoUp() },
+  { id: 'files.back', title: 'Back', key: 'alt+ArrowLeft', group: 'Files', available: () => filesKeysHere(), run: () => history.back() },
+  { id: 'files.forward', title: 'Forward', key: 'alt+ArrowRight', group: 'Files', available: () => filesKeysHere(), run: () => history.forward() },
+  { id: 'files.preview', title: 'Preview', key: 'Space', group: 'Files', available: () => filesKeysHere() && S.filesNode?.kind === 'directory' && filesFocusedRow()?.dataset.kind === 'file',
+    run: () => openFilesPreview(filesProjectId(), S.filesNode, filesFocusedRow().dataset.name).catch((error) => toast(plainError(error.message), true)) },
+  { id: 'files.select', title: 'Select', key: 'shift+Space', group: 'Files', available: () => filesKeysHere() && S.filesNode?.kind === 'directory' && !!filesFocusedRow(),
+    run: () => selectFilesRow(filesFocusedRow().dataset.name, { toggle: true }) },
+  { id: 'files.selectAll', title: 'Select all', key: 'meta+a', group: 'Files', available: () => filesKeysHere() && S.filesNode?.kind === 'directory' && !!filesListing(), run: () => selectAllFiles() },
+  { id: 'files.deselect', title: 'Clear the selection', key: 'Escape', group: 'Files', available: () => filesKeysHere() && filesHasSelection(), run: () => clearFilesSelection() },
+  { id: 'files.clearFilter', title: 'Clear the filter', key: 'Escape', group: 'Files', available: () => filesKeysHere() && !filesHasSelection() && !!$('#files-filter'), run: () => closeFilesFilter() },
+  { id: 'files.close', title: 'Back to the folder', key: 'Escape', group: 'Files', available: () => filesFileShown() && !!filesUpTarget(), run: () => filesGoUp() },
+  // ⌘C ⌘X ⌘V ride the browser's own copy/cut/paste events (`native`): a keydown binding would swallow a paste of files.
+  { id: 'files.copy', title: 'Copy', key: 'meta+c', group: 'Files', native: true, available: () => filesKeysHere() && !!S.filesNode, run: () => copyFilesTargets(false) },
+  { id: 'files.cut', title: 'Cut', key: 'meta+x', group: 'Files', native: true, available: () => filesKeysHere() && !!S.filesNode?.writable, run: () => copyFilesTargets(true) },
+  { id: 'files.paste', title: 'Paste', key: 'meta+v', group: 'Files', native: true, available: () => filesKeysHere() && !!S.filesNode?.writable && !!filesClip(), run: () => pasteFiles(filesProjectId()) },
+  { id: 'files.delete', title: 'Delete', key: 'Delete', group: 'Files', available: () => filesKeysHere() && !!S.filesNode?.writable, run: () => deleteFilesTargets(filesProjectId()) },
+  { id: 'files.rename', title: 'Rename', key: 'F2', group: 'Files', available: () => filesKeysHere() && !!S.filesNode?.writable, run: () => renameFilesTarget(filesProjectId()) },
+  { id: 'files.nextFile', title: 'Next file', key: 'j', group: 'Files', available: () => filesFileShown(), run: () => filesStepFile(1) },
+  { id: 'files.prevFile', title: 'Previous file', key: 'k', group: 'Files', available: () => filesFileShown(), run: () => filesStepFile(-1) },
   { id: 'nav.orgfiles', title: 'Go to organization files', key: 'g F', ...navCommand(() => orgFilesRoute()) },
   { id: 'nav.orgwiki', title: 'Go to organization wiki', key: 'g W', ...navCommand(() => globalRoute('orgwiki')) },
   { id: 'nav.global', title: 'Go to organization settings', key: 'g S', ...navCommand(() => tabRoute('global')) },
@@ -38408,12 +38739,13 @@ function allCommands() {
   for (const h of HOST_COMMANDS) {
     const d = declared.get(h.id);
     add({ id: h.id, title: d?.title || h.title, keybinding: d ? d.keybinding : h.key, group: h.group || 'Navigation', run: h.run, href: h.href,
-      ...(h.available ? { available: h.available() } : {}) });
+      ...(h.palette === false ? { palette: false } : {}), ...(h.native ? { native: true } : {}), ...(h.available ? { available: h.available() } : {}) });
   }
   // The list's views (`v 1`…`v 9`) and the page's toolbar buttons (`. 1`…`. 9`).
   viewCommands().forEach(add);
   toolbarCommands().forEach(add);
   templateCommands().forEach(add);
+  filesMoveCommands().forEach(add);
   // Interaction grammar (host-owned, not server-declared): a list cursor on the
   // tasks/queue views; with a task page open the same keys walk between tasks. When
   // focus sits in the projects rail (g p), the same keys walk the rail instead.
@@ -38834,7 +39166,8 @@ function takesTypedKeys(el) {
 function dispatchKey(e) {
   if (isBareModifier(e.key)) return false;
   const snap = { key: e.key, metaKey: e.metaKey, ctrlKey: e.ctrlKey, altKey: e.altKey, shiftKey: e.shiftKey };
-  const cmds = allCommands().filter((c) => c.keys && c.available);
+  // Copy/cut/paste stay the browser's events; Esc's fallback (nav.close) is the dispatcher's.
+  const cmds = allCommands().filter((c) => c.keys && c.available && !c.native && c.id !== 'nav.close');
   const candidates = chordCandidates(cmds, CHORD.pending, snap);
   if (!candidates.length) { resetChord(); return false; }
   e.preventDefault();
@@ -38909,8 +39242,12 @@ function bindKeys() {
     if (e.key === 'Escape') {
       resetChord();
       if (inRail()) return document.activeElement.blur(); // leave the rail, don't close panels
+      // A page's own Esc first (Files: clear the selection or filter, leave a file), else the panel's.
+      if (dispatchKey(e)) return;
       return closeTopOverlay();
     }
+    // In a folder whose row has the focus, a key that starts a name jumps to it.
+    if (filesTypeAhead(e)) return;
     if (dispatchKey(e)) return;
   });
 }
@@ -38987,6 +39324,8 @@ function openHelp() {
   const workflows = new Set(cmds.map((c) => c.workflow).filter(Boolean));
   const row = (k, title, sub) => `<div class="help-row"><span class="key">${esc(k)}</span><span>${esc(title)}${sub ? ` <span class="pal-sub">${esc(sub)}</span>` : ''}</span></div>`;
   const rows = (list) => list.map((c) => row(fmtKeys(c.keybinding), c.title, workflows.size > 1 && c.workflow ? workflowLabel(c.workflow) : '')).join('');
+  const every = allCommands();
+  const key = (id) => fmtKeys(every.find((c) => c.id === id)?.keybinding || '');
   const group = (g) => cmds.filter((c) => c.group === g);
   const sections = [
     ['General', rows(group('General'))
@@ -39007,9 +39346,17 @@ function openHelp() {
       + row('t', 'Terminal / conversation')
       + row('u', 'Back to the list')],
     ['Projects', rows(group('Projects'))],
-    ['Files', rows(group('Files')) + row('↑ / ↓', 'Move in a folder') + row('Backspace', 'Up a folder')
-      + row(`${fmtKeys('meta+c')} ${fmtKeys('meta+x')} ${fmtKeys('meta+v')}`, 'Copy, cut, paste') + row('Del', 'Delete') + row('F2', 'Rename')
-      + row(`Space · ${fmtKeys('meta+a')}`, 'Select · select all') + row(fmtKeys('meta+s'), 'Save an edit')],
+    // Files: the registry's keys (a rebinding shows), a move family or a pair to a row.
+    ['Files', row('a–z 0–9', 'Jump to a name') + row('↑ ↓ ← →', 'Move') + row('Home End', 'First, last') + row('PgUp PgDn', 'A screen up, down')
+      + row('⇧ + move', 'Select as you go')
+      + row(`${key('files.open')} / →`, 'Open') + row(`${key('files.up')} / ←`, 'Up a folder') + row(`${key('files.back')} ${key('files.forward')}`, 'Back / forward')
+      + row(key('files.preview'), 'Preview') + row(key('files.select'), 'Select') + row(key('files.selectAll'), 'Select all')
+      + row('Esc', 'Clear the selection or filter · back to the folder')
+      + row(key('files.filter'), 'Filter this folder') + row(key('files.address'), 'Type a path') + row(key('files.artifacts'), 'Artifacts')
+      + row(`${key('files.copy')} ${key('files.cut')} ${key('files.paste')}`, 'Copy, cut, paste') + row(key('files.delete'), 'Delete') + row(key('files.rename'), 'Rename')
+      + row(`${key('files.newFile')} ${key('files.newFolder')} ${key('files.upload')}`, 'New file, new folder, upload')
+      + row(key('files.edit'), 'Edit a file') + row(fmtKeys('meta+s'), 'Save an edit') + row(key('files.terminal'), 'Terminal')
+      + row(`${key('files.nextFile')} / ${key('files.prevFile')}`, 'Next / previous file')],
     ['Settings', row('{ / }', 'Previous / next section')],
   ];
   root.innerHTML = `<div class="palette-scrim" id="help-scrim"><div class="palette help-panel" role="dialog" aria-label="Keyboard shortcuts">

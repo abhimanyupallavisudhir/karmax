@@ -155,7 +155,7 @@ it('switches between List, Grid and Photos per folder, moves through tiles with 
     await page.keyboard.press('ArrowUp');
     await page.keyboard.press('ArrowLeft');
     expect(await page.evaluate(() => document.activeElement.closest('.files-row')?.dataset.name)).toBe(order[0]);
-    await page.keyboard.press(' ');
+    await page.keyboard.press('Shift+Space');
     const mod = process.platform === 'darwin' ? 'Meta' : 'Control';
     await page.locator(`.files-tile[data-name="${order[2]}"] .files-link`).click({ modifiers: [mod] });
     expect(await page.locator('.files-tile.selected').count()).toBe(2);
@@ -254,3 +254,266 @@ it('keeps Name and Modified on a phone', async () => {
   });
   expect(errors).toEqual([]);
 });
+
+// The keyboard (wiki features/project-files § Keyboard): the same keys in List,
+// Grid and Photos, on a project's Files and the organization's, all in the
+// command registry. Screens: design/files/keys-*.png when SHOTS=1.
+it('moves, jumps, selects, previews, filters and opens with the keyboard in List, Grid and Photos', async () => {
+  const f = await viewsFixture();
+  commitAt(f.site.work, f.site.bare, Date.now() + 2000, Object.fromEntries(Array.from({ length: 60 }, (_, i) => [`docs/long/f-${String(i + 1).padStart(2, '0')}.txt`, `${i}\n`])));
+  const { page, errors, step, context } = await openConsole(browser, { viewport: { width: 1280, height: 820 } });
+  cleanups.push(() => context.close());
+  const focused = () => page.evaluate(() => document.activeElement?.closest?.('#files-body .files-row')?.dataset.name ?? null);
+  const focusIs = (name: string) => page.waitForFunction((n) => document.activeElement?.closest?.('#files-body .files-row')?.dataset.name === n, name);
+  const selected = () => page.locator('#files-body .files-row.selected').evaluateAll((rows: any[]) => rows.map((row) => row.dataset.name));
+  const shown = () => page.locator('#files-body .files-row:not([hidden])').evaluateAll((rows: any[]) => rows.map((row) => row.dataset.name));
+  const site = async () => {
+    await page.goto(`${f.server.url}/personal/site-builder/files/site`);
+    await page.locator('.files-row[data-name="README.md"]').waitFor();
+  };
+
+  await step('List: ↓ from nothing focuses the first row; End, Home; PageDown and PageUp move by a screen', async () => {
+    await site();
+    await page.evaluate(() => document.activeElement?.blur());
+    await page.keyboard.press('ArrowDown');
+    expect(await focused()).toBe('data');
+    await page.keyboard.press('End');
+    expect(await focused()).toBe('README.md');
+    await page.keyboard.press('Home');
+    expect(await focused()).toBe('data');
+    // The focus shows.
+    expect(await page.evaluate(() => getComputedStyle(document.activeElement).outlineStyle)).not.toBe('none');
+    await page.goto(`${f.server.url}/personal/site-builder/files/site/docs/long`);
+    await page.locator('.files-row[data-name="f-60.txt"]').waitFor();
+    await page.keyboard.press('Home');
+    expect(await focused()).toBe('f-01.txt');
+    await page.keyboard.press('PageDown');
+    const after = Number((await focused())!.slice(2, 4));
+    expect(after).toBeGreaterThan(8);
+    expect(after).toBeLessThan(60);
+    await page.keyboard.press('PageUp');
+    expect(await focused()).toBe('f-01.txt');
+  });
+
+  await step('typing a name jumps to it; a pause starts afresh; the same letter again goes on to the next', async () => {
+    await site();
+    await page.keyboard.press('ArrowDown');
+    await page.keyboard.type('re');
+    expect(await focused()).toBe('README.md');
+    await page.waitForTimeout(1200);
+    await page.keyboard.type('s');
+    expect(await focused()).toBe('src');
+    await page.waitForTimeout(1200);
+    await page.keyboard.type('l');
+    expect(await focused()).toBe('link-to-app');
+    await page.keyboard.type('l');
+    expect(await focused()).toBe('logo.bin');
+    await page.waitForTimeout(1200);
+  });
+
+  await step('a key that starts no name keeps its shortcut (g l, ?), and the ? panel lists the Files keys', async () => {
+    expect(await focused()).toBe('logo.bin');
+    await page.keyboard.press('g');
+    await page.keyboard.press('l');
+    await page.locator('#files-path-input').waitFor();
+    await page.keyboard.press('Escape');
+    await page.locator('#files-path-input').waitFor({ state: 'detached' });
+    await page.locator('.files-row[data-name="logo.bin"] .files-link').focus();
+    await page.keyboard.press('?');
+    const help = page.locator('.help-panel');
+    await help.waitFor();
+    const section = help.locator('.help-section', { has: page.locator('.section-h', { hasText: /^Files$/ }) });
+    const files = await section.innerText();
+    for (const said of ['Jump to a name', 'Preview', 'Filter this folder', 'Select as you go', 'Next / previous file', 'Back / forward', 'Artifacts'])
+      expect(files).toContain(said);
+    if (shots) {
+      // The whole panel at once: a tall window.
+      await page.setViewportSize({ width: 1280, height: 1500 });
+      await help.screenshot({ path: path.join(shots, 'views-keys-help.png') });
+      await page.setViewportSize({ width: 1280, height: 820 });
+    }
+    await page.keyboard.press('Escape');
+    await help.waitFor({ state: 'detached' });
+  });
+
+  await step('→ opens a folder and ← comes back to it; Enter opens; Backspace goes up; Alt+← and Alt+→ go back and forward', async () => {
+    await page.locator('.files-row[data-name="logo.bin"] .files-link').focus();
+    await page.keyboard.type('sr');
+    await page.keyboard.press('ArrowRight');
+    await page.waitForURL(/\/files\/site\/src$/);
+    await page.locator('.files-row[data-name="app.ts"]').waitFor();
+    await page.keyboard.press('ArrowLeft');
+    await page.waitForURL(/\/files\/site$/);
+    await focusIs('src');
+    await page.waitForTimeout(1200);
+    await page.keyboard.type('do');
+    await page.keyboard.press('Enter');
+    await page.waitForURL(/\/files\/site\/docs$/);
+    await page.locator('.files-row[data-name="guide.md"]').waitFor();
+    await page.keyboard.press('Backspace');
+    await page.waitForURL(/\/files\/site$/);
+    await focusIs('docs');
+    await page.keyboard.press('Alt+ArrowLeft');
+    await page.waitForURL(/\/files\/site\/docs$/);
+    await page.locator('.files-row[data-name="guide.md"]').waitFor();
+    await page.keyboard.press('Alt+ArrowRight');
+    await page.waitForURL(/\/files\/site$/);
+    await focusIs('docs');
+  });
+
+  await step('Shift+arrows select from an anchor; Shift+Space toggles a row; ⌘A all; Esc clears and keeps the focus', async () => {
+    const mod = process.platform === 'darwin' ? 'Meta' : 'Control';
+    await page.keyboard.press('Home');
+    await page.keyboard.press('Shift+ArrowDown');
+    await page.keyboard.press('Shift+ArrowDown');
+    expect(await selected()).toEqual(['data', 'docs', 'photos']);
+    await page.keyboard.press('Shift+ArrowUp');
+    expect(await selected()).toEqual(['data', 'docs']);
+    expect(await focused()).toBe('docs');
+    await page.keyboard.press('Escape');
+    expect(await selected()).toEqual([]);
+    expect(await focused()).toBe('docs');
+    await page.keyboard.press('Shift+End');
+    expect(await selected()).toEqual(['docs', 'photos', 'src', 'link-to-app', 'logo.bin', 'README.md']);
+    expect(await focused()).toBe('README.md');
+    await page.keyboard.press('Escape');
+    await page.keyboard.press('Shift+Space');
+    expect(await selected()).toEqual(['README.md']);
+    await page.keyboard.press('ArrowUp');
+    await page.keyboard.press('Shift+Space');
+    expect(await selected()).toEqual(['logo.bin', 'README.md']);
+    await page.keyboard.press('Shift+Space');
+    expect(await selected()).toEqual(['README.md']);
+    await page.keyboard.press(`${mod}+a`);
+    expect((await selected()).length).toBe(7);
+    await shoot(page, 'keys-selection');
+    await page.keyboard.press('Escape');
+    expect(await selected()).toEqual([]);
+    // A second Esc does what it did before (nothing here): the focus stays.
+    await page.keyboard.press('Escape');
+    expect(await focused()).toBe('logo.bin');
+  });
+
+  await step('Space previews the focused file; ← → step through the folder’s files; Esc (or Space) returns with the last one focused', async () => {
+    await page.keyboard.type('rea');
+    expect(await focused()).toBe('README.md');
+    // Straight after a name: Space starts no longer name here, so it previews.
+    await page.keyboard.press('Space');
+    const viewer = page.locator('dialog .artifact-reader-name');
+    await viewer.waitFor();
+    expect(await viewer.innerText()).toBe('README.md');
+    await page.locator('dialog .artifact-reader-content h1', { hasText: 'Site, changed last' }).first().waitFor();
+    await page.keyboard.press('ArrowLeft');
+    await page.waitForFunction(() => document.querySelector('dialog .artifact-reader-name')?.textContent === 'logo.bin');
+    await page.keyboard.press('Escape');
+    await viewer.waitFor({ state: 'detached' });
+    await focusIs('logo.bin');
+    await page.waitForTimeout(1200);
+    await page.keyboard.press('Space');
+    await viewer.waitFor();
+    await page.keyboard.press('Space');
+    await viewer.waitFor({ state: 'detached' });
+    await focusIs('logo.bin');
+  });
+
+  await step('/ filters the folder by name; ↓ goes into what is left; Esc shows everything again', async () => {
+    await page.keyboard.press('/');
+    const input = page.locator('#files-filter-input');
+    await input.waitFor();
+    expect(await page.evaluate(() => document.activeElement?.id)).toBe('files-filter-input');
+    await input.type('o');
+    expect(await shown()).toEqual(['docs', 'photos', 'link-to-app', 'logo.bin']);
+    await input.type('g');
+    expect(await shown()).toEqual(['logo.bin']);
+    await shoot(page, 'keys-filter');
+    await page.keyboard.press('ArrowDown');
+    expect(await focused()).toBe('logo.bin');
+    await page.keyboard.press('Escape');
+    expect((await shown()).length).toBe(7);
+    expect(await page.locator('#files-filter-input').count()).toBe(0);
+    expect(await focused()).toBe('logo.bin');
+    // Still on this page: / filtered rather than searching tasks.
+    expect(new URL(page.url()).pathname).toMatch(/\/files\/site$/);
+  });
+
+  await step('Grid: the arrows go by the rendered columns; Home, End and typing a name', async () => {
+    await page.goto(`${f.server.url}/personal/site-builder/files/site/photos`);
+    await page.locator('.files-row[data-name="notes.txt"]').waitFor();
+    await page.locator('#files-layout [data-layout="grid"]').click();
+    const tiles = page.locator('#files-body .files-tile');
+    await tiles.first().waitFor();
+    const order = await names(page);
+    const columns = await tiles.evaluateAll((all: any[]) => all.filter((tile) => tile.offsetTop === all[0].offsetTop).length);
+    await page.keyboard.press('ArrowDown');
+    expect(await focused()).toBe(order[0]);
+    await page.keyboard.press('ArrowDown');
+    expect(await focused()).toBe(order[columns]);
+    await page.keyboard.press('ArrowRight');
+    expect(await focused()).toBe(order[columns + 1]);
+    await page.keyboard.press('End');
+    expect(await focused()).toBe(order.at(-1));
+    await page.keyboard.press('Home');
+    expect(await focused()).toBe(order[0]);
+    await page.keyboard.type('no');
+    expect(await focused()).toBe('notes.txt');
+    await shoot(page, 'keys-grid');
+  });
+
+  await step('Photos: the arrows move between photos; Enter opens the viewer; Esc returns to the photo shown last', async () => {
+    await page.locator('#files-layout [data-layout="photos"]').click();
+    await page.locator('.files-photos .files-tile').first().waitFor();
+    await page.keyboard.press('Home');
+    expect(await focused()).toBe('new-1.svg');
+    await page.keyboard.press('ArrowRight');
+    expect(await focused()).toBe('new-2.svg');
+    await page.keyboard.press('Enter');
+    const viewer = page.locator('dialog .artifact-reader-name');
+    await viewer.waitFor();
+    expect(await viewer.innerText()).toBe('new-2.svg');
+    await page.keyboard.press('ArrowRight');
+    await page.waitForFunction(() => document.querySelector('dialog .artifact-reader-name')?.textContent === 'new-3.svg');
+    await page.keyboard.press('Escape');
+    await viewer.waitFor({ state: 'detached' });
+    await focusIs('new-3.svg');
+  });
+
+  await step('a file: j/k and →/← go to the next and previous file of its folder; Esc goes back with it focused', async () => {
+    await page.goto(`${f.server.url}/personal/site-builder/files/site/photos/mid-1.svg`);
+    await page.locator('#files-body .files-image img').waitFor();
+    await page.keyboard.press('j');
+    await page.waitForURL(/\/photos\/mid-2\.svg$/);
+    await page.locator('#files-body .files-image img[src*="mid-2.svg"]').waitFor();
+    await page.keyboard.press('k');
+    await page.waitForURL(/\/photos\/mid-1\.svg$/);
+    await page.locator('#files-body .files-image img[src*="mid-1.svg"]').waitFor();
+    await page.keyboard.press('ArrowRight');
+    await page.waitForURL(/\/photos\/mid-2\.svg$/);
+    await page.locator('#files-body .files-image img[src*="mid-2.svg"]').waitFor();
+    await page.keyboard.press('Escape');
+    await page.waitForURL(/\/files\/site\/photos$/);
+    await focusIs('mid-2.svg');
+  });
+
+  await step('g a goes to the Files root’s Artifacts, and says when there are none yet', async () => {
+    await page.keyboard.press('g');
+    await page.keyboard.press('a');
+    await page.waitForURL(/\/site-builder\/files$/);
+    await page.locator('.toast', { hasText: 'No artifacts here yet' }).waitFor();
+  });
+
+  await step('the organization’s Files: the same keys over its projects', async () => {
+    await page.locator('#rail-files').click();
+    await page.locator('.files-row[data-name="site-builder"]').waitFor();
+    await page.evaluate(() => document.activeElement?.blur());
+    await page.keyboard.press('ArrowDown');
+    await page.keyboard.type('si');
+    expect(await focused()).toBe('site-builder');
+    await page.keyboard.press('ArrowRight');
+    await page.locator('.files-row[data-name="site-wiki"]').waitFor();
+    await page.keyboard.press('ArrowLeft');
+    await page.locator('#files-body .files-row[data-name="site-builder"]').waitFor();
+    await focusIs('site-builder');
+    await shoot(page, 'keys-org');
+  });
+  expect(errors).toEqual([]);
+}, 120_000);

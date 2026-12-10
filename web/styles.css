@@ -2790,8 +2790,8 @@ button.profile-plan-head:hover .profile-plan-org { color:var(--accent); }
 .help-grid { overflow: auto; padding: 14px 18px 16px; columns: 2 300px; column-gap: 32px; }
 .help-section { break-inside: avoid; padding-bottom: 12px; }
 .help-section .section-h { margin: 0 0 4px; }
-.help-row { display: grid; grid-template-columns: 72px 1fr; gap: 12px; padding: 3px 0; font-size: var(--fs-13); align-items: baseline; }
-.help-row .key { justify-self: start; font-family: var(--font-mono); font-size: var(--fs-11); color: var(--ink-2); background: var(--surface-2); border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 5px; padding: 0 6px; min-width: 22px; text-align: center; white-space: nowrap; }
+.help-row { display: grid; grid-template-columns: 84px 1fr; gap: 12px; padding: 3px 0; font-size: var(--fs-13); align-items: baseline; }
+.help-row .key { justify-self: start; max-width: 100%; font-family: var(--font-mono); font-size: var(--fs-11); color: var(--ink-2); background: var(--surface-2); border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 5px; padding: 0 6px; min-width: 22px; text-align: center; white-space: normal; }
 /* Chord hints: after a prefix key (g, v, .) each control the next key reaches
    wears that key at its top-right corner until the chord completes or lapses. */
 #chord-hints { position: fixed; inset: 0; pointer-events: none; z-index: 80; }
@@ -5624,6 +5624,14 @@ pre.files-term-screen:focus { box-shadow: inset 0 0 0 2px var(--accent-weak); }
 }
 .files-address::-webkit-scrollbar { display: none; }
 .files-address:hover { border-color: var(--line-strong); }
+/* `/` filters the folder shown (wiki features/project-files § Keyboard). */
+.files-filter { display: flex; align-items: center; gap: 8px; height: 32px; margin-top: 8px; padding: 0 4px 0 12px; border: 1px solid var(--line);
+  border-radius: var(--r-field); background: var(--surface); color: var(--ink-3); }
+.files-filter:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-weak); }
+.files-filter input { flex: 1; min-width: 0; height: 100%; border: 0; padding: 0; background: none; color: var(--ink); font: inherit; outline: none; box-shadow: none; }
+.files-filter input::-webkit-search-cancel-button { display: none; }
+.files-filter-count { font-size: var(--fs-12); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.files-row[hidden], .files-day[hidden] { display: none !important; }
 .files-address.editing { padding: 0; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-weak); }
 .files-crumbs { display: flex; align-items: center; gap: 2px; white-space: nowrap; font-family: var(--font-mono); font-size: var(--fs-12h); }
 .files-crumb { padding: 3px 5px; border-radius: 5px; color: var(--ink-2); text-decoration: none; }

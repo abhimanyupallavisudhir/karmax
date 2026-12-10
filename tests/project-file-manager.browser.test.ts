@@ -322,3 +322,77 @@ it('changes a task’s world and opens its terminal in the folder shown', async 
   expect(s.errors).toEqual([]);
   expect(s.toastErrors).toEqual([]);
 }, 120_000);
+
+// Focus is never lost (wiki features/project-files § Keyboard): what a change
+// made or left next has it once the folder is drawn again.
+it('keeps the focus after a new folder, a paste, an upload, a rename and a delete; Shift+letters stay commands', async () => {
+  const s = await setup();
+  const { page, step } = s;
+  const focusIs = (name: string) => page.waitForFunction((n) => document.activeElement?.closest?.('#files-body .files-row')?.dataset.name === n, name);
+
+  await step('Shift+F with a row focused makes a folder (no jump to a name), and the new folder has the focus', async () => {
+    await s.open('site');
+    await page.locator('.files-row', { hasText: 'README.md' }).waitFor();
+    await page.keyboard.press('ArrowDown');
+    await focusIs('data');
+    await page.keyboard.press('Shift+F');
+    await answer(page, 'drafts');
+    await page.locator('.files-row[data-name="drafts"]').waitFor();
+    await focusIs('drafts');
+  });
+
+  await step('a paste focuses what was pasted', async () => {
+    await s.open('site/src');
+    await page.locator('.files-row[data-name="app.ts"]').waitFor();
+    await page.keyboard.press('ArrowDown');
+    await page.keyboard.type('ap');
+    await focusIs('app.ts');
+    await page.keyboard.press(`${mod}+c`);
+    await s.open('site/drafts');
+    await page.locator('.files-row[data-name=".gitkeep"]').waitFor();
+    await page.keyboard.press(`${mod}+v`);
+    await page.locator('.files-row[data-name="app.ts"]').waitFor();
+    await focusIs('app.ts');
+  });
+
+  await step('an upload focuses what was uploaded', async () => {
+    const files = page.waitForEvent('filechooser');
+    await page.keyboard.press('Shift+U');
+    await (await files).setFiles([{ name: 'zeta.txt', mimeType: 'text/plain', buffer: Buffer.from('z\n') }]);
+    await page.locator('.files-row[data-name="zeta.txt"]').waitFor();
+    await focusIs('zeta.txt');
+  });
+
+  await step('a rename keeps the renamed row focused', async () => {
+    await page.keyboard.press('F2');
+    await answer(page, 'alpha.txt');
+    await page.locator('.files-row[data-name="alpha.txt"]').waitFor();
+    await focusIs('alpha.txt');
+    await s.shoot('keys-focus');
+  });
+
+  await step('a delete moves the focus to the next row, else the previous', async () => {
+    // .gitkeep, alpha.txt, app.ts
+    await page.keyboard.press('Delete');
+    await page.locator('.files-row[data-name="alpha.txt"]').waitFor({ state: 'detached' });
+    await focusIs('app.ts');
+    await page.keyboard.press('Delete');
+    await page.locator('.files-row[data-name="app.ts"]').waitFor({ state: 'detached' });
+    await focusIs('.gitkeep');
+  });
+
+  await step('in the editor ← and → move the caret, never to another file', async () => {
+    await s.open('site/README.md');
+    await page.locator('.files-rendered h1', { hasText: 'Site' }).waitFor();
+    await page.keyboard.press('e');
+    const area = page.locator('#files-edit-area');
+    await area.waitFor();
+    await page.keyboard.press('ArrowRight');
+    await page.keyboard.press('j');
+    expect(new URL(page.url()).pathname).toMatch(/\/README\.md$/);
+    await area.press('Escape');
+    await area.waitFor({ state: 'detached' });
+  });
+  expect(s.errors).toEqual([]);
+  expect(s.toastErrors).toEqual([]);
+}, 120_000);

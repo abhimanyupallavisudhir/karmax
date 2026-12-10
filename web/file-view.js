@@ -183,9 +183,46 @@
     return sortEntries((entries || []).filter(isPhoto), { key: 'modified', dir: -1 });
   }
 
+  /** Where a move from link `at` lands: `next`/`prev` (in order), `up`/`down`
+   *  (a list: the next row; tiles: the nearest tile in the row above or below, as
+   *  laid out), `home`/`end`, `pageUp`/`pageDown` (about a screen). From no link
+   *  (`at` < 0): the first, or the last for `prev`/`up`/`end`/`pageUp`. */
+  function moveTarget(links, at, dir, grid = false, page = 600) {
+    if (!links.length) return null;
+    const last = links.length - 1;
+    if (at < 0 || dir === 'home' || dir === 'end') return links[dir === 'end' || (at < 0 && ['prev', 'up', 'pageUp'].includes(dir)) ? last : 0];
+    if (dir === 'next' || dir === 'prev' || (!grid && (dir === 'down' || dir === 'up'))) return links[Math.max(0, Math.min(last, at + (dir === 'next' || dir === 'down' ? 1 : -1)))];
+    const box = (link) => link.getBoundingClientRect();
+    const here = box(links[at]), center = here.left + here.width / 2;
+    const down = dir === 'down' || dir === 'pageDown';
+    if (dir === 'up' || dir === 'down') {
+      // The nearest tile in the next row that way (a short last row: its last tile).
+      let best = null, bestRow = Infinity, bestX = Infinity;
+      for (const link of links) {
+        const other = box(link);
+        const row = down ? other.top - here.top : here.top - other.top;
+        if (row < here.height / 2) continue;
+        const x = Math.abs(other.left + other.width / 2 - center);
+        if (row < bestRow - 1 || (Math.abs(row - bestRow) <= 1 && x < bestX)) { best = link; bestRow = row; bestX = x; }
+      }
+      return best || links[down ? last : 0];
+    }
+    // A page: the farthest row within a screen that way, in this column.
+    let best = null, bestRow = 0, bestX = Infinity;
+    for (const link of links) {
+      const other = box(link);
+      const row = down ? other.top - here.top : here.top - other.top;
+      if (row < here.height / 2 || row > page - here.height) continue;
+      const x = Math.abs(other.left + other.width / 2 - center);
+      if (row > bestRow + 1 || (Math.abs(row - bestRow) <= 1 && x < bestX)) { best = link; bestRow = row; bestX = x; }
+    }
+    return best || links[down ? Math.min(last, at + 1) : Math.max(0, at - 1)];
+  }
+
   // ↑/↓ move through the rows (in a grid, all four arrows move between tiles);
   // `from` (a name) gets the focus, as when coming back up. `ctx.onSort(key)`
   // answers a header's click; `ctx.onPhoto(name)` opens a photo (a plain click).
+  // `ctx.keys === false`: the caller owns the keys (the console's command registry).
   function wireListing(body, from, ctx = {}) {
     const links = [...body.querySelectorAll('.files-link')];
     body.querySelectorAll('.files-thumb').forEach((img) => {
@@ -198,30 +235,15 @@
     listeners.get(body)?.abort();
     const wired = new AbortController();
     listeners.set(body, wired);
-    body.addEventListener('keydown', (event) => {
+    if (ctx.keys !== false) body.addEventListener('keydown', (event) => {
       if (event.target.closest?.('input, textarea, select, [contenteditable]')) return;
       const at = links.indexOf(document.activeElement);
       if (!['ArrowDown', 'ArrowUp', 'ArrowLeft', 'ArrowRight'].includes(event.key) || event.altKey || event.metaKey || event.ctrlKey) return;
       if (at < 0 && document.activeElement !== body && !body.contains(document.activeElement)) return;
       if (!grid && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')) return;
       event.preventDefault();
-      if (at < 0) return links[0]?.focus();
-      if (!grid || event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
-        const step = event.key === 'ArrowDown' || event.key === 'ArrowRight' ? 1 : -1;
-        return links[Math.max(0, Math.min(links.length - 1, at + step))]?.focus();
-      }
-      // Up or down a row of tiles: the nearest tile in the next row that way.
-      const box = (link) => link.getBoundingClientRect();
-      const here = box(links[at]), center = here.left + here.width / 2, down = event.key === 'ArrowDown';
-      let best = null, bestRow = Infinity, bestX = Infinity;
-      for (const link of links) {
-        const other = box(link);
-        const row = down ? other.top - here.top : here.top - other.top;
-        if (row < here.height / 2) continue;
-        const x = Math.abs(other.left + other.width / 2 - center);
-        if (row < bestRow - 1 || (Math.abs(row - bestRow) <= 1 && x < bestX)) { best = link; bestRow = row; bestX = x; }
-      }
-      (best || links[down ? links.length - 1 : 0])?.focus();
+      const dir = { ArrowDown: 'down', ArrowUp: 'up', ArrowLeft: 'prev', ArrowRight: 'next' }[event.key];
+      moveTarget(links, at, dir, grid)?.focus();
     }, { signal: wired.signal });
     if (ctx.onPhoto) body.querySelectorAll('.files-photos .files-link').forEach((link) => link.addEventListener('click', (event) => {
       if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0 || event.defaultPrevented) return;
@@ -229,7 +251,7 @@
       ctx.onPhoto(link.closest('.files-row').dataset.name);
     }));
     const back = from ? links.find((link) => link.closest('.files-row')?.dataset.name === from) : null;
-    if (back) back.focus();
+    if (back) back.focus({ focusVisible: true });
   }
 
   // ── files ─────────────────────────────────────────────────────────────────
@@ -506,5 +528,5 @@
   }
 
   globalThis.KarmaxFileView = { loadPdfView, ICONS, statusText, parts, join, parent, resolve, formatBytes, formatModified, dayLabel, sortEntries, photoEntries, firstDir,
-    isPhoto, render, sourceHtml, listingHtml, wireListing, language, splitHighlightedLines, parseDelimited, resolveImages };
+    isPhoto, render, sourceHtml, listingHtml, wireListing, moveTarget, language, splitHighlightedLines, parseDelimited, resolveImages };
 })();
