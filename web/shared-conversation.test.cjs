@@ -43,8 +43,8 @@ global.S = {
 };
 global.ICON = { stop: '<svg></svg>' };
 for (const fn of ['defaultRecipientFor', 'sharedConversation', 'participantLabelOf', 'messageOrigin', 'messageSpeaker', 'recipientLabel', 'recipientsHtml', 'composeRecipients',
-  'wikiMarkdownCodeRanges', 'wikiRefMatches', 'withWikiRefLinks', 'nextAgentKeyFor', 'locateMentions', 'taskTranscripts', 'conversationTextKey', 'unreadTurns', 'stepTurn', 'stepKey', 'conversationEntries', 'entryMessageId', 'bookmarkOf', 'bookmarkedBy', 'bookmarkMark', 'withRolePrompt', 'taskRecord', 'formEntryKey', 'formContext', 'messageLinkWriter', 'waitDismissHtml', 'todoDismissTip', 'statusBackLink', 'parseStatusQuote', 'statusSectionLabel', 'statusQuoteHtml', 'renderConversationEntry',
-  'activeAgentsHtml', 'waitingText', 'waitingLabel', 'accountWaitReason', 'stoppableAgent', 'stopAgentButton', 'conversationPresence',
+  'wikiMarkdownCodeRanges', 'wikiRefMatches', 'withWikiRefLinks', 'nextAgentKeyFor', 'locateMentions', 'taskTranscripts', 'conversationTextKey', 'unreadTurns', 'stepTurn', 'stepKey', 'conversationEntries', 'setupStep', 'setupEnded', 'setupGroupEntries', 'setupRunState', 'setupRestore', 'setupCause', 'setupOutput', 'setupWhatHtml', 'setupPhaseText', 'setupOwnsError', 'setupGroupHtml', 'setupFixesHtml', 'entryMessageId', 'bookmarkOf', 'bookmarkedBy', 'bookmarkMark', 'withRolePrompt', 'taskRecord', 'formEntryKey', 'formContext', 'messageLinkWriter', 'waitDismissHtml', 'todoDismissTip', 'statusBackLink', 'parseStatusQuote', 'statusSectionLabel', 'statusQuoteHtml', 'renderConversationEntry',
+  'activeAgentsHtml', 'waitingText', 'waitingLabel', 'accountWaitReason', 'stoppableAgent', 'stopAgentButton', 'conversationPresence', 'liveSetup', 'liveSetupText', 'setupPhaseText',
   'concurrentAgents', 'workingAgents', 'addressedAgent', 'landingTip', 'landingMark', 'biggerComputerFix', 'fixesHtml', 'composerStopHtml', 'composerStopTarget', 'followupMentions',
   'conversationAgents', 'composerRecipient', 'followupHint']) eval(extractFn(fn));
 

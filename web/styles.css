@@ -2113,6 +2113,36 @@ textarea.ask-input { resize: vertical; min-height: 4.5em; }
 .fold-body { display: flex; flex-direction: column; gap: 10px; margin: 6px 0 4px 19px; padding-left: 12px; border-left: 2px solid var(--line); }
 /* The work between answers reads a step down from them. */
 .ck-thread .fold-body { font-size: var(--fs-14); line-height: 1.55; }
+/* A task's setup (web/app.js setupGroupHtml): one line per run, its phases
+   inside; quiet when it went well, said plainly when it failed. */
+.setup-fold .fold-icon { color: var(--merged); }
+.setup-fold.failed .fold-icon, .setup-fold.warn .fold-icon { color: var(--danger); font-weight: 700; }
+.setup-fold.stopped .fold-icon, .setup-fold.interrupted .fold-icon { color: var(--ink-3); }
+.setup-fold.failed > .fold-head .fold-label { color: var(--danger); }
+.setup-fold .fold-preview code, .setup-phase code { font: var(--fs-12)/1.3 var(--font-mono); padding: 0 4px; border-radius: 4px; background: var(--surface-2); }
+.setup-fold .presence-dot { display: inline-block; background: var(--accent); animation: pulse 1.4s ease-in-out infinite; }
+.setup-fold > .fold-body { gap: 2px; }
+.setup-phase { display: flex; gap: 8px; width: min(92%, 760px); color: var(--ink-2); font-size: var(--fs-13); line-height: 1.5; }
+.setup-mark { width: 14px; flex: none; text-align: center; color: var(--merged); font-size: var(--fs-12); }
+.setup-phase.failed .setup-mark { color: var(--danger); font-weight: 700; }
+.setup-phase.stopped .setup-mark, .setup-phase.started .setup-mark, .setup-phase.updated .setup-mark { color: var(--ink-3); }
+.setup-phase-body { flex: 1; min-width: 0; }
+.setup-phase-head { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+.setup-what { flex: none; max-width: 60%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.setup-detail { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink-3); font-size: var(--fs-12); }
+.setup-phase.failed .setup-detail { color: var(--danger); }
+.setup-took { flex: none; margin-left: auto; color: var(--ink-3); font: var(--fs-11)/1.5 var(--font-ui); font-variant-numeric: tabular-nums; }
+.setup-fix-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 8px 0 2px 22px; font-size: var(--fs-13); }
+.setup-error { color: var(--ink-2); }
+.setup-fold .error-details { margin-left: 22px; }
+@media (max-width: 640px) {
+  /* A phone keeps a phase's detail, and a failure's cause, on a line of their own rather than cut to nothing. */
+  .setup-phase-head { flex-wrap: wrap; row-gap: 0; }
+  .setup-what { flex: 0 1 auto; max-width: calc(100% - 56px); }
+  .setup-detail { flex-basis: 100%; order: 3; white-space: normal; }
+  .setup-fold.failed > .fold-head, .setup-fold.warn > .fold-head { flex-wrap: wrap; row-gap: 2px; }
+  .setup-fold.failed > .fold-head .fold-preview, .setup-fold.warn > .fold-head .fold-preview { flex-basis: 100%; order: 3; padding-left: 28px; white-space: normal; }
+}
 /* Where a forked conversation branched off its source task: a rule naming it. */
 /* What a long conversation has not read yet: one quiet control at its top. */
 .conv-earlier { align-self: center; margin: 2px 0 6px; }

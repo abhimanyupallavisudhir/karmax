@@ -16760,6 +16760,153 @@ function wireConversationSearch() {
   bar.querySelector('[data-find-close]').addEventListener('click', closeConversationSearch);
 }
 
+// ── Setup steps (wiki features/setup-steps) ─────────────────────────────────
+// Each time tavya makes a task's computer, or brings one back from its
+// checkpoint, it records what it does as steps of a turn of its own (role
+// `setup`, src/world/setup-log.ts): picking a computer, starting it, checking
+// out the repositories, restoring the project's data, each environment
+// command. Each run is one group where the agent's turn would begin: one
+// folded line once it is done, open while it runs and, the latest, when it
+// failed, with what failed, why, its last output and what fixes it.
+function setupStep(activity) { return activity?.role === 'setup'; }
+function setupEnded(phase) { return phase === 'completed' || phase === 'failed' || phase === 'stopped'; }
+
+// One entry per run, from the conversation's steps. `latest`: the newest run;
+// `laterWork`: an agent worked after it (so it no longer runs, whatever it says).
+function setupGroupEntries(activities, t) {
+  const runs = new Map();
+  for (const entry of activities) {
+    if (!setupStep(entry.activity)) continue;
+    if (!runs.has(entry.activityGroup)) runs.set(entry.activityGroup, []);
+    runs.get(entry.activityGroup).push(entry);
+  }
+  const groups = [...runs].map(([group, list]) => {
+    list.sort((a, b) => a.sortTs - b.sortTs || a.order - b.order);
+    const head = list.find((entry) => entry.activity.kind === 'setup');
+    const first = head || list[0];
+    return { type: 'setup', group, head: head?.activity, phases: list.filter((entry) => entry !== head),
+      ts: first.ts, endTs: Math.max(...list.map((entry) => Number(entry.endTs || entry.ts) || 0)),
+      sortTs: first.sortTs, order: first.order, sourceKey: `setup:${group}`, conversationRole: t.role };
+  });
+  const newest = groups.reduce((top, group) => !top || group.sortTs > top.sortTs ? group : top, null);
+  for (const group of groups) {
+    group.latest = group === newest;
+    group.laterWork = activities.some((entry) => !setupStep(entry.activity) && entry.sortTs > group.sortTs);
+  }
+  return groups;
+}
+
+// live (running now), done, warn (done, but a phase failed), failed, stopped,
+// or interrupted (it never said how it ended, and something else came after it).
+function setupRunState(run, v) {
+  const phase = run.head?.phase;
+  if (phase === 'completed') return run.phases.some((entry) => entry.activity.phase === 'failed') ? 'warn' : 'done';
+  if (phase === 'failed' || phase === 'stopped') return phase;
+  const ended = ['done', 'cancelled', 'failed'].includes(v?.status) || v?.agentTurn?.state === 'running';
+  return run.latest && !run.laterWork && !ended ? 'live' : 'interrupted';
+}
+
+function setupRestore(run) { return run.head?.title === 'Restoring computer'; }
+// A phase's cause is its detail's first line; what it printed, the rest.
+function setupCause(activity) { return String(activity.detail || '').split('\n')[0]; }
+function setupOutput(activity) { return String(activity.detail || '').split('\n').slice(1).join('\n').replace(/^\n+/, ''); }
+function setupWhatHtml(activity) {
+  return activity.kind === 'command' ? `<code>${esc(activity.title)}</code>` : esc(activity.title);
+}
+// "Restoring project data · 120 GB of 207 GB": the phase under way.
+function setupPhaseText(activity) {
+  const detail = setupCause(activity);
+  return `${activity.title}${detail ? ` · ${detail}` : ''}`;
+}
+
+// The latest failed run owns the task's error while nothing came after it:
+// the error is said there, with its fixes, not again below the thread.
+function setupOwnsError(entry, v) {
+  return entry.type === 'setup' && entry.latest && !entry.laterWork && (!!v?.error || !!v?.outOfDisk)
+    && setupRunState(entry, v) === 'failed';
+}
+
+function setupGroupHtml(run, v) {
+  const restore = setupRestore(run);
+  const state = setupRunState(run, v);
+  const failed = run.phases.filter((entry) => entry.activity.phase === 'failed');
+  // A failed run is named by what ended it; a finished one by the first thing that failed on the way.
+  const named = (state === 'failed' ? failed.at(-1) : failed[0])?.activity;
+  const current = run.phases.findLast((entry) => !setupEnded(entry.activity.phase))?.activity;
+  const span = run.endTs > Number(run.ts) && state !== 'live' ? foldDuration(run.ts, run.endTs) : '';
+  const labels = {
+    live: restore ? 'Restoring computer' : 'Setting up computer',
+    done: restore ? 'Computer restored' : 'Computer set up',
+    warn: restore ? 'Computer restored' : 'Computer set up',
+    failed: restore ? 'Failed while restoring:' : 'Failed while setting up:',
+    stopped: restore ? 'Restore stopped' : 'Setup stopped',
+    interrupted: restore ? 'Restore interrupted' : 'Setup interrupted',
+  };
+  const preview = state === 'live' ? (current ? esc(setupPhaseText(current)) : '')
+    : state === 'failed' ? (named ? `${setupWhatHtml(named)} — ${esc(setupCause(named))}` : esc(run.head?.detail || ''))
+    : state === 'warn' && named ? `${setupWhatHtml(named)} failed — ${esc(setupCause(named))}` : '';
+  const tips = {
+    live: 'What tavya is doing to get the agent a computer',
+    interrupted: 'This attempt stopped without saying how; a later one took over',
+  };
+  const icon = { live: '<span class="presence-dot"></span>', done: '✓', warn: '!', failed: '!', stopped: '–', interrupted: '–' }[state];
+  const key = `setup:${run.group}`;
+  const owns = setupOwnsError(run, v);
+  const opened = S.conversationFolds?.[`${v.taskId}/${run.conversationRole}`]?.[key];
+  const open = opened ?? (state === 'live' || owns);
+  const title = state === 'failed' || state === 'warn' ? `${labels[state]} ${named ? `${named.title} — ${setupCause(named)}` : run.head?.detail || ''}` : tips[state] || '';
+  const head = `<summary class="fold-head"${title ? ` title="${esc(title)}"` : ''}><span class="fold-icon" aria-hidden="true">${icon}</span><span class="fold-label">${esc(labels[state])}</span>${preview ? `<span class="fold-preview">${preview}</span>` : '<span class="fold-gap"></span>'}${span ? `<span class="fold-count">${esc(span)}</span>` : ''}</summary>`;
+  const rows = run.phases.map((entry) => {
+    const a = entry.activity;
+    const ended = setupEnded(a.phase);
+    const mark = a.phase === 'failed' ? '✗' : a.phase === 'completed' ? '✓' : a.phase === 'stopped' || !ended && state !== 'live' ? '–' : '';
+    const took = ended && Number(entry.endTs) > Number(entry.ts) ? foldDuration(entry.ts, entry.endTs) : '';
+    const output = a.phase === 'failed' ? setupOutput(a) : '';
+    const detail = setupCause(a);
+    return `<div class="setup-phase ${esc(a.phase)}"><span class="setup-mark" aria-hidden="true">${mark || '<span class="presence-dot"></span>'}</span><div class="setup-phase-body"><div class="setup-phase-head"><span class="setup-what">${setupWhatHtml(a)}</span>${detail ? `<span class="setup-detail" title="${esc(detail)}">${esc(detail)}</span>` : ''}${took ? `<span class="setup-took">${esc(took)}</span>` : ''}</div>${output ? `<details class="activity-detail setup-output"><summary>Output</summary><pre>${esc(output)}</pre></details>` : ''}</div></div>`;
+  }).join('');
+  return `<details class="conv-fold setup-fold ${state}" data-fold="${esc(key)}" data-drawn-open="${open ? '1' : '0'}"${open ? ' open' : ''}>${head}<div class="fold-body">${rows}${owns ? setupFixesHtml(v) : ''}</div></details>`;
+}
+
+// What the error says and the buttons that fix it, under the run that failed.
+function setupFixesHtml(v) {
+  const retry = (v.actions || []).find((action) => action.name === 'retry');
+  const { summary, detail } = v.error ? plainTaskError(v.error) : { summary: '', detail: '' };
+  const disk = v.outOfDisk ? biggerDiskButton(v).replace('id="bigger-disk"', 'data-setup-act="bigger-disk"').replace('class="btn primary"', 'class="btn sm primary"') : '';
+  return `<div class="setup-fix-row">${summary ? `<span class="setup-error">${esc(summary)}</span>` : ''}${v.error ? setupFixHtml(v.error, v.projectId, v.taskId) : ''}${disk}${retry
+    ? ` <button type="button" class="btn sm${disk ? '' : ' primary'}" data-setup-act="retry"${retry.enabled ? '' : ' disabled'} title="${esc(taskActionTip(v, retry) || 'Try again')}">Retry</button>` : ''}</div>${detail
+    ? `<details class="error-details"><summary>Details</summary><pre>${esc(detail)}</pre></details>` : ''}`;
+}
+
+// The run under way now, from the task's steps: the conversation's live line
+// says its phase rather than "Starting agent".
+function liveSetup(v, events = S.taskEvents) {
+  if (!v || ['done', 'cancelled', 'failed'].includes(v.status) || v.agentTurn?.state === 'running') return null;
+  // One pass, in whatever order the events arrived: each step as its newest event says.
+  const runs = new Map();
+  let lastWork = 0;
+  for (const event of events || []) {
+    const p = event.payload;
+    if (event.type !== 'agent.activity' || !p) continue;
+    if (!setupStep(p)) { lastWork = Math.max(lastWork, Number(event.ts) || 0); continue; }
+    if (!p.turnId || !p.id) continue;
+    const run = runs.get(p.turnId) || { started: Infinity, steps: new Map() };
+    run.started = Math.min(run.started, Number(event.ts) || 0);
+    const seq = Number(event.seq ?? 0), known = run.steps.get(p.id);
+    if (!known || seq >= known.seq) run.steps.set(p.id, { ...p, seq, order: known?.order ?? (Number(event.ts) || 0) });
+    runs.set(p.turnId, run);
+  }
+  const run = [...runs.values()].reduce((top, candidate) => !top || candidate.started > top.started ? candidate : top, null);
+  const head = run?.steps.get('setup');
+  if (!run || setupEnded(head?.phase) || lastWork > run.started) return null;
+  const phase = [...run.steps.values()].filter((step) => step.kind !== 'setup' && !setupEnded(step.phase))
+    .reduce((top, step) => !top || step.order >= top.order ? step : top, null);
+  return { restore: head?.title === 'Restoring computer', phase };
+}
+function liveSetupText(setup) {
+  return setup.phase ? setupPhaseText(setup.phase) : setup.restore ? 'Restoring computer' : 'Setting up computer';
+}
+
 // One folded stretch of work; `opened` holds the folds a reader opened or closed.
 function conversationFoldHtml(item, key, opened, row) {
   const open = opened[key] ?? (item.live || item.silent);
@@ -16891,7 +17038,7 @@ function conversationPane(v, t) {
   // ends a forum thread: they scroll with it, so reading back gives the thread
   // the whole height, and ↓ (wireConversationEnd) brings them back.
   return `${conversationSearchBar(v, t)}
-    <div class="ck-thread" id="ck-thread" data-task-id="${esc(v.taskId)}" data-role="${esc(t.role)}" tabindex="-1"><div class="thread">${msgs}${pending}${live}${conversationWaitNotice(v)}${conversationError(v)}${conversationApprovalRequests()}${conversationPullRequestAsks(v)}${conversationReviewInfo(v, resourceRequestIndex >= 0)}</div><div class="ck-end">${fu}<div class="tp-foot" id="tp-foot"><div class="tp-foot-inner">${taskActions(v)}</div></div></div><div class="ck-latest-dock"><button type="button" class="ck-latest" hidden title="Latest" aria-label="Latest">${ICON.arrowDown}</button></div></div>
+    <div class="ck-thread" id="ck-thread" data-task-id="${esc(v.taskId)}" data-role="${esc(t.role)}" tabindex="-1"><div class="thread">${msgs}${pending}${live}${conversationWaitNotice(v)}${entries.some((entry) => setupOwnsError(entry, v)) ? '' : conversationError(v)}${conversationApprovalRequests()}${conversationPullRequestAsks(v)}${conversationReviewInfo(v, resourceRequestIndex >= 0)}</div><div class="ck-end">${fu}<div class="tp-foot" id="tp-foot"><div class="tp-foot-inner">${taskActions(v)}</div></div></div><div class="ck-latest-dock"><button type="button" class="ck-latest" hidden title="Latest" aria-label="Latest">${ICON.arrowDown}</button></div></div>
     ${t.role === 'do' || t.shared ? statusPeekHtml(v) : ''}`;
 }
 
@@ -17235,7 +17382,7 @@ function conversationBar(v, t) {
   const presence = conversationPresence(v, t);
   const transcripts = taskTranscripts(v);
   return `${transcripts.length > 1 ? `<select class="sel sm ck-switch" id="ck-transcript" aria-label="Conversation">${transcripts.map((x) => `<option value="${esc(x.role)}"${x.role === t.role ? ' selected' : ''}>${esc(x.label || x.role)}</option>`).join('')}</select>` : ''}
-    ${t.shared ? activeAgentsHtml(v)
+    ${t.shared && !liveSetup(v) ? activeAgentsHtml(v)
       : presence.tone === 'idle' || presence.tone === 'done' ? '' : `<span class="conversation-presence ${presence.tone}" title="${esc(presence.label)}"><span class="presence-dot"></span><span class="presence-label">${esc(presence.label)}</span></span>`}
     <span class="tp-bar-fill"></span>
     <div class="ck-tools">
@@ -17319,7 +17466,9 @@ function conversationEntries(t, events = S.taskEvents, steps = S.taskSteps) {
       return (Number(a.event.ts || 0) - Number(b.event.ts || 0)) || (a.index - b.index);
     })
     .map(({ event }) => event);
-  const inConversation = (agent) => (t.shared ? (agent?.participant ? true : agent?.role === 'do') : agent?.role === t.role);
+  // A setup's steps (setupGroupEntries) stand in the main agent's conversation, where its turn begins.
+  const inConversation = (agent) => (setupStep(agent) ? t.shared || t.role === 'do'
+    : t.shared ? (agent?.participant ? true : agent?.role === 'do') : agent?.role === t.role);
   const updates = orderedEvents.filter((event) => event.type === 'agent.activity' && inConversation(event.payload));
   const activities = new Map();
   const activityRefsBySource = new Map();
@@ -17497,8 +17646,10 @@ function conversationEntries(t, events = S.taskEvents, steps = S.taskSteps) {
   // says how many, after the last message before them.
   const gaps = (t.gaps || []).map((gap) => ({ type: 'gap', gap, ts: gap.afterTs, sortTs: gap.afterTs, order: Number.MAX_SAFE_INTEGER,
     sourceKey: `gap:${gap.from}`, conversationRole: t.role }));
-  let combined = [...messages, ...posted.values(), ...visibleActivities.filter((entry) => !inTranscript.has(entry.activityRef)),
-    ...unread, ...requests.values(), ...gaps];
+  const setups = setupGroupEntries(visibleActivities, t);
+  let combined = [...messages, ...posted.values(),
+    ...visibleActivities.filter((entry) => !inTranscript.has(entry.activityRef) && !setupStep(entry.activity)),
+    ...setups, ...unread, ...requests.values(), ...gaps];
   combined.sort((a, b) => (Number(a.sortTs || 0) - Number(b.sortTs || 0)) || (Number(a.order || 0) - Number(b.order || 0)));
   // A page that has not read the earlier messages (`from`), or those of a gap,
   // shows nothing from then: the rest comes with them.
@@ -17589,7 +17740,7 @@ function returnsWork(m) {
 function conversationOutline(entries, options) {
   const live = !!options?.live, asking = !!options?.asking;
   const kinds = entries.map((entry) => {
-    if (entry.type === 'input-request') return 'spine';
+    if (entry.type === 'input-request' || entry.type === 'setup') return 'spine';
     if (entry.type === 'explanation') return 'note';
     if (entry.type === 'earlier-steps') return 'work';
     if (entry.type === 'gap') return 'gap';
@@ -18364,6 +18515,7 @@ function renderConversationEntry(entry, v = S.view) {
     const mark = bookmarkMark(entry, v);
     return `<div class="msg ${m.role}${otherAgent}${platform}${mark.cls}"${asker}${mark.attrs}><div class="msg-meta"><span class="role">${esc(role)}</span>${shared ? recipientsHtml(m, v) : ''}${conversationTimeHtml(m.ts)}<span class="msg-meta-gap"></span>${m.role === 'agent' ? waitDismissHtml(v, (item) => item.messageId === m.id) + (entry.inherited ? '' : statusBackLink(v, m.id)) : ''}${mark.html}${messageForkButton(entry, v)}${messageCopyButton(m.text)}</div><div class="msg-text${md}">${body}</div>${renderMessageImages(m.images)}${renderMessageFiles(m.files)}${m.role === 'agent' ? explainMessageAffordance(entry, v) : ''}</div>`;
   }
+  if (entry.type === 'setup') return setupGroupHtml(entry, v);
   if (entry.type === 'explanation') {
     const e = entry.explanation;
     return `<div class="msg explanation"><div class="msg-meta"><span class="role">Explanation</span><span class="explanation-model">${esc(explanationModelLabel(e.model))}</span>${conversationTimeHtml(entry.ts)}<span class="msg-meta-gap"></span>${messageCopyButton(e.text)}</div><div class="msg-text${md}">${renderMessageBody(e.text, math)}</div></div>`;
@@ -18450,6 +18602,9 @@ function wireExplainMessages(v) {
 }
 
 function conversationPresence(v, t) {
+  // Its computer being made or restored: the phase under way, not "Starting agent".
+  const setup = t.role === 'do' || t.shared ? liveSetup(v) : null;
+  if (setup) return { label: liveSetupText(setup), tone: 'working' };
   if (t.shared) {
     const working = workingAgents(v), running = working[0];
     // Several at once: "Agent, Agent 1 working".
@@ -19212,6 +19367,8 @@ function waitDeadline(until) {
 // The generic header label alone would hide that diagnosis.
 function conversationWaitNotice(v) {
   const w = v.waitingFor;
+  // A computer being restored says so in its open setup group (setupGroupHtml).
+  if (w?.kind === 'agentSlot' && w.summary === 'Restoring its computer' && liveSetup(v)) return '';
   // A wait for a machine is one line; what is full and where is its tooltip.
   const machine = waitTitle(v);
   if (machine) return `<div class="msg system wait-notice" role="status" title="${esc(machine)}">${esc(waitingText(w))}${setupFixHtml(machine, v.projectId, v.taskId)}</div>`;
@@ -21976,23 +22133,29 @@ function reflectAcceptedTaskAction(taskId, action) {
   renderRail();
 }
 
+async function growTaskDisk(v, btn) {
+  if (btn.disabled) return;
+  btn.disabled = true;
+  try {
+    const grown = await api(`/api/tasks/${v.taskId}/bigger-disk`, { method: 'POST', body: JSON.stringify({}) });
+    toast(`Disk → ${grown.diskGb} GB`);
+    setTimeout(refreshTask, 250);
+  } catch (e) {
+    toast(e.message, true);
+    btn.disabled = false;
+  }
+}
 function wireActions(v) {
-  $('#bigger-disk')?.addEventListener('click', async (event) => {
-    const btn = event.currentTarget;
-    if (btn.disabled) return;
-    btn.disabled = true;
-    try {
-      const grown = await api(`/api/tasks/${v.taskId}/bigger-disk`, { method: 'POST', body: JSON.stringify({}) });
-      toast(`Disk → ${grown.diskGb} GB`);
-      setTimeout(refreshTask, 250);
-    } catch (e) {
-      toast(e.message, true);
-      btn.disabled = false;
-    }
-  });
+  $('#bigger-disk')?.addEventListener('click', (event) => growTaskDisk(v, event.currentTarget));
   $('#tp-foot').querySelectorAll('[data-act]').forEach((btn) =>
     btn.addEventListener('click', () => runTaskAction(v, btn.dataset.act, btn)),
   );
+  // The same two under a failed setup (setupFixesHtml).
+  $('#main')?.querySelectorAll('[data-setup-act]').forEach((btn) => {
+    if (btn.dataset.wired) return;
+    btn.dataset.wired = '1';
+    btn.addEventListener('click', () => btn.dataset.setupAct === 'bigger-disk' ? growTaskDisk(v, btn) : runTaskAction(S.view?.taskId === v.taskId ? S.view : v, 'retry', btn));
+  });
 }
 
 // A task's declared action, as its footer button runs it — and every other
