@@ -597,6 +597,7 @@
   "tests/opencode-tools.test.ts": 6.2,
   "tests/operator-vault.test.ts": 0.4,
   "tests/organization-ask.test.ts": 5.5,
+  "tests/organization-early-access.browser.test.ts": 4.3,
   "tests/organization-rename.browser.test.ts": 5.6,
   "tests/organization-role-http.test.ts": 0.5,
   "tests/organization-roles.test.ts": 1.8,

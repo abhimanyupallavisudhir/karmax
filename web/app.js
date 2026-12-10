@@ -5603,7 +5603,9 @@ function namedPlaces(text, projectId, taskId) {
     [/Settings \u2192 Agents\b/, 'Agents', `${settings}#settings-agents`],
     [/Project settings \u2192 Connected apps/i, 'Connected apps', project && `${project}#project-connections`],
     [/Settings \u2192 Connected apps/, 'Connected apps', `${settings}#settings-connections`],
-    [/Settings \u2192 People\b/, 'Members', `${settings}#settings-people`],
+    // Early access moved from People to Advanced: a message naming either place opens it.
+    [/\b(?:[Ss]ettings|People|Advanced) \u2192 Early access\b/, 'Early access', `${settings}#settings-early-access`],
+    [/Settings \u2192 People\b(?! \u2192 Early access)/, 'Members', `${settings}#settings-people`],
     [/Project settings \u2192 Task defaults/i, 'Task defaults', project && `${project}#project-defaults`],
     [/Settings \u2192 Environment\b/, 'Environment', project && `${project}#project-environment`],
     [/Settings \u2192 (?:Git & GitHub|Resources)\b|organization settings \u2192 GitHub/i, 'GitHub', `${settings}#settings-code`],
@@ -37804,13 +37806,15 @@ function openComputerDialog(provider, connection, organizationId, onSaved, { man
   overlay.querySelector('.computer-key, .computer-key-part').focus();
 }
 
+// Advanced shows to every member, unlike a project's: Early access is theirs to
+// see (organization:read); the cards only an editor can use stay hidden for others.
 function organizationView() {
   const org = S.organizations.find((o) => o.id === S.organizationId);
   const authorizationProjects = S.projects.filter((project) => project.organizationId === S.organizationId);
   return `<div class="organization-settings"><div class="settings-header">${scopeTitle('Organization settings', org?.name || '')}</div>
     ${S.inviteNotice ? `<div class="card"><b>${esc(S.inviteNotice)}</b></div>` : ''}
     <div class="settings-layout">
-    <nav class="settings-nav" aria-label="Settings sections"><a href="#settings-plan">Plan &amp; billing</a><a href="#settings-code">Resources</a><a href="#settings-agents">Agents</a><a href="#settings-defaults">Task defaults</a><a href="#settings-payments">Passwords &amp; payments</a><a href="#settings-people">People &amp; authorization</a><a href="#settings-installation">Workflows</a><a href="#settings-advanced" data-settings-advanced hidden>Advanced</a></nav>
+    <nav class="settings-nav" aria-label="Settings sections"><a href="#settings-plan">Plan &amp; billing</a><a href="#settings-code">Resources</a><a href="#settings-agents">Agents</a><a href="#settings-defaults">Task defaults</a><a href="#settings-payments">Passwords &amp; payments</a><a href="#settings-people">People &amp; authorization</a><a href="#settings-installation">Workflows</a><a href="#settings-advanced">Advanced</a></nav>
     <div class="settings-content">
 
     <div class="settings-section-title" id="settings-plan"><div>Plan &amp; billing</div></div>
@@ -37826,7 +37830,6 @@ function organizationView() {
         <option value="public" ${org?.nameVisibility === 'public' ? 'selected' : ''}>Everyone signed in</option>
       </select></span></div>
       <div id="organization-conversation-sharing"><div class="setting-row setting-muted">Loading…</div></div>
-      <div id="organization-early-access"><div class="setting-row setting-muted">Loading…</div></div>
       <div id="organization-relays"><div class="setting-row setting-muted">Loading…</div></div></div></div>
     <div class="card" id="organization-roles"><div class="setting-muted">Loading roles…</div></div>
     <div class="settings-section-title" id="settings-code"><div>Resources</div></div>
@@ -37836,7 +37839,7 @@ function organizationView() {
 
     ${globalSettingsView(true)}
 
-    <div class="settings-section-title" id="settings-advanced" data-settings-advanced hidden><div>Advanced</div></div>
+    <div class="settings-section-title" id="settings-advanced"><div>Advanced</div></div>
     <div class="card" data-settings-access="organization" hidden><div class="setting-rows">
       <div class="setting-row" data-unsaved><span class="setting-label">Name ${policyTip('Also its web address. Links to the old one keep working.')}</span>
         <span class="setting-value"><input id="organization-name" class="setting-input" value="${esc(org?.name || '')}" aria-label="Organization name"></span>
@@ -37849,7 +37852,8 @@ function organizationView() {
         <span class="setting-actions"><button class="btn sm danger" id="delete-organization">Delete…</button></span></div>` : ''}
     </div></div>
     <details class="card settings-disclosure" data-settings-access="organization" hidden><summary><b>Single sign-on &amp; directory sync ${policyTip('For companies with an identity provider: OIDC signs employees in through your company; SCIM adds, removes and groups them. Use the values your identity administrator gives you.')}</b></summary><div id="org-identity" data-unsaved>Loading…</div></details>
-    <div class="card" id="settings-experimental"><div class="section-h">Experimental</div><div id="organization-avatar-settings">Loading…</div><div id="organization-browser-settings"></div></div>
+    <div class="card" id="settings-early-access"><div class="setting-rows" id="organization-early-access"><div class="setting-row setting-muted">Loading…</div></div></div>
+    <div class="card" id="settings-experimental" data-settings-access="organization" hidden><div class="section-h">Experimental</div><div id="organization-avatar-settings">Loading…</div><div id="organization-browser-settings"></div></div>
     <div id="org-misc-slot"></div>
     </div></div></div>`;
 }
