@@ -132,3 +132,12 @@ wiki's `ops/performance-history`, "Replay time".
 `resource-sync-400k-2026-12-07.json`: `scripts/bench-resource-sync.ts` on 400k files, master `e703c76b` against
 fast sync (task #1293): "Bringing in sub-tasks' data" 263.5 → 67.6 s, "Bringing in newer data" for an untouched copy
 286.1 → 1.5 s. Wiki `features/resource-storage` § Fast sync, `reviews/2026-12-07-data-sync`.
+
+## Files listing (files-listing-*)
+
+`benchmarks/files-listing.ts` (task #1344, Files' Modified column): how long `GET …/files` takes to list a Git
+folder of 5,001 entries with 20,000 commits and a data folder of 50,000 entries, on the base branch
+(`files-listing-before-2026-12-09.json`, `--src` a worktree of `cef9246e`) and with Git dates
+(`files-listing-after-2026-12-09.json`). Git: first listing 34 → 339 ms (it waits ≤0.3 s for the dating walk, the rest
+arrives in the background: all dates after 5.3 s), warm 28 → 35 ms; data unchanged (1.9–2.0 s cold, 22–24 ms warm).
+Wiki `features/project-files` § Columns, sort and views.

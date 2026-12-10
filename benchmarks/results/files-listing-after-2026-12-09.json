@@ -1,0 +1,37 @@
+{
+  "at": "2026-12-09T08:12:00.708Z",
+  "src": "/home/user/karmax/karmax",
+  "host": {
+    "cpus": 8,
+    "memoryGb": 8
+  },
+  "git": {
+    "commits": 20000,
+    "root": {
+      "folder": "big",
+      "entries": 5001,
+      "datedFirst": 79,
+      "dated": 5001,
+      "coldMs": 338.9,
+      "completeMs": 5323.1,
+      "warmMs": 34.9
+    },
+    "other": {
+      "folder": "big/other",
+      "entries": 50,
+      "datedFirst": 45,
+      "dated": 50,
+      "coldMs": 328.2,
+      "completeMs": 11169.1,
+      "warmMs": 25.1
+    }
+  },
+  "data": {
+    "folder": "photos",
+    "entries": 50000,
+    "dated": 50000,
+    "importMs": 5364.9,
+    "coldMs": 1955.6,
+    "warmMs": 24
+  }
+}

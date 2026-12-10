@@ -24986,7 +24986,8 @@ function filesView(proj) {
   const scope = S.tab === 'orgfiles' ? 'org' : 'project';
   return `<div class="files-page" id="files-page" data-scope="${scope}" data-project="${esc(proj.id)}" data-path="${esc(filePath)}" data-view="${esc(view)}">
     ${scope === 'org' ? ORG_FILES_TITLE : ''}${filesBarHtml({ pid: proj.id, view, crumbs: filesCrumbsHtml(proj, parts), tools: `<span class="files-actions" id="files-actions"></span><span class="files-source" id="files-source"></span>
-      <button type="button" class="btn sm icon files-share" id="files-share" data-tool="Share" title="Share a public link" aria-label="Share"${sharing?.canShare && !view ? '' : ' hidden'}>${FV.ICONS.share}</button>` })}
+      <button type="button" class="btn sm icon files-share" id="files-share" data-tool="Share" title="Share a public link" aria-label="Share"${sharing?.canShare && !view ? '' : ' hidden'}>${FV.ICONS.share}</button>
+      ${filesLayoutHtml(filesLayoutFor(proj.id, filePath))}` })}
     <div class="files-body" id="files-body"><div class="files-status" role="status" aria-busy="true">Loading…</div></div>
     ${filesTermPanelHtml()}
     ${!parts.length && !view ? artifactGalleryShellHtml() : ''}
@@ -25024,11 +25025,18 @@ function wireOrgFilesView() {
   const bar = $('#files-address');
   bar?.addEventListener('click', (event) => { if (!event.target.closest('a, input')) editFilesAddress(); });
   installFilesKeys();
+  // A folder per project. Modified and Size stay empty: nothing records a
+  // project's last change or size cheaply, and this page never scans for them.
   const node = { path: '', kind: 'directory', entries: orgFilesProjects().map((p) => ({ name: projectSlug(p), kind: 'directory' })) };
-  FV.render($('#files-body'), node, {
-    href: (where) => `${orgFilesRoute()}/${FV.parts(where).map(encodeURIComponent).join('/')}`, link: ' data-spa',
-    raw: () => '', from: S.filesFrom, emptyRoot: 'This organization has no projects yet.',
-  });
+  const draw = (from, focusSort) => {
+    FV.render($('#files-body'), node, {
+      href: (where) => `${orgFilesRoute()}/${FV.parts(where).map(encodeURIComponent).join('/')}`, link: ' data-spa',
+      raw: () => '', from, emptyRoot: 'This organization has no projects yet.', sort: filesSortPref(),
+      onSort: (key) => { chooseFilesSort(key); draw(null, key); },
+    });
+    if (focusSort) $(`#files-body [data-sort="${focusSort}"]`)?.focus();
+  };
+  draw(S.filesFrom);
   loadArtifactGallery({ organizationId: S.organizationId });
 }
 
@@ -25177,6 +25185,14 @@ async function wireFilesView(proj) {
   $('#files-view').innerHTML = filesViewLabelHtml(pid, S.filesView);
   // Arriving from a subfolder: its row gets the focus, so ↑/↓ carry on from there.
   const from = S.filesFrom && FV.parent(S.filesFrom) === node.path ? FV.parts(S.filesFrom).pop() : null;
+  wireFilesLayout(pid, node);
+  if (node.kind === 'directory') {
+    drawFilesListing(pid, node, from, shows);
+    wireFileManager(pid, node);
+    paintOfflineState();
+    fillFilesDates(pid, node, shows);
+    return;
+  }
   FV.render($('#files-body'), node, {
     href: (where) => filesRoute(pid, where), link: ' data-spa', raw: (where, download) => filesApi(pid, where, true, download),
     from, emptyRoot: 'This project has no repositories or data yet.', shows,
@@ -25189,6 +25205,125 @@ async function wireFilesView(proj) {
   wireFileManager(pid, node);
   paintOfflineState();
   if (node.kind === 'file') cacheOpenedFile(pid, node);
+}
+
+// ── Files: columns, sort and views (wiki features/project-files § Columns, sort and views) ──
+// A folder shows as a list (Name · Modified · Size; a header click sorts by it,
+// again reverses; folders stay first), a grid of tiles, or Photos (its images
+// and videos by day; a click opens the viewer, ← → step through them). The
+// sort is one choice per person, the view one per folder: both on this device.
+const FILES_SORT_KEY = 'tavya-files-sort';
+const FILES_LAYOUT_KEY = 'tavya-files-layout';
+const FILES_LAYOUTS_KEPT = 300;
+const FILES_LAYOUTS = [
+  ['list', 'List', 'List: name, modified and size; click a column to sort',
+    '<path d="M8 6h13M8 12h13M8 18h13"/><path d="M3.5 6h.01M3.5 12h.01M3.5 18h.01"/>'],
+  ['grid', 'Grid', 'Grid: a tile per file and folder, with pictures',
+    '<rect x="3" y="3" width="7.5" height="7.5" rx="1.5"/><rect x="13.5" y="3" width="7.5" height="7.5" rx="1.5"/><rect x="3" y="13.5" width="7.5" height="7.5" rx="1.5"/><rect x="13.5" y="13.5" width="7.5" height="7.5" rx="1.5"/>'],
+  ['photos', 'Photos', 'Photos: only pictures and videos, newest first, by day',
+    '<rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="10" r="2"/><path d="m21 16-5-5-9 9"/>'],
+];
+function readFilesPref(key, fallback) {
+  try { const value = JSON.parse(localStorage.getItem(key) || 'null'); return value && typeof value === 'object' ? value : fallback; } catch { return fallback; }
+}
+function writeFilesPref(key, value) { try { localStorage.setItem(key, JSON.stringify(value)); } catch { /* private mode: this page only */ } }
+function filesSortPref() {
+  const sort = readFilesPref(FILES_SORT_KEY, null);
+  return sort && ['name', 'modified', 'size'].includes(sort.key) && (sort.dir === 1 || sort.dir === -1) ? sort : { key: 'name', dir: 1 };
+}
+// The same column again reverses it; another starts in its natural direction.
+function chooseFilesSort(key) {
+  const now = filesSortPref();
+  writeFilesPref(FILES_SORT_KEY, now.key === key ? { key, dir: -now.dir } : { key, dir: FV.firstDir(key) });
+}
+function filesLayoutFor(pid, filePath) {
+  const layout = pid ? readFilesPref(FILES_LAYOUT_KEY, {})[`${pid}:${filePath || ''}`] : null;
+  return layout === 'grid' || layout === 'photos' ? layout : 'list';
+}
+// Kept per folder, newest last; the oldest choices go past FILES_LAYOUTS_KEPT. List is the default and keeps nothing.
+function setFilesLayout(pid, filePath, layout) {
+  const kept = readFilesPref(FILES_LAYOUT_KEY, {});
+  const key = `${pid}:${filePath || ''}`;
+  delete kept[key];
+  if (layout !== 'list') kept[key] = layout;
+  const keys = Object.keys(kept);
+  for (const old of keys.slice(0, Math.max(0, keys.length - FILES_LAYOUTS_KEPT))) delete kept[old];
+  writeFilesPref(FILES_LAYOUT_KEY, kept);
+}
+function filesLayoutHtml(layout) {
+  return `<div class="segmented sm files-layout" id="files-layout" role="group" aria-label="View" hidden>${FILES_LAYOUTS.map(([id, label, hint, icon]) =>
+    `<button type="button" data-layout="${id}" aria-pressed="${layout === id}" aria-label="${label}" title="${esc(hint)}"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${icon}</svg></button>`).join('')}</div>`;
+}
+// The control shows for a folder; choosing re-draws it in place.
+function wireFilesLayout(pid, node) {
+  const control = $('#files-layout');
+  if (!control) return;
+  control.hidden = node.kind !== 'directory';
+  control.querySelectorAll('[data-layout]').forEach((button) => button.addEventListener('click', () => {
+    setFilesLayout(pid, node.path, button.dataset.layout);
+    control.querySelectorAll('[data-layout]').forEach((other) => other.setAttribute('aria-pressed', String(other === button)));
+    if (S.filesNode === node) redrawFilesListing(pid, node);
+  }));
+}
+// Draw a folder in its view and sort; `from` (a name) gets the focus.
+function drawFilesListing(pid, node, from = null, shows = () => true) {
+  const body = $('#files-body');
+  if (!body) return;
+  const layout = filesLayoutFor(pid, node.path);
+  body.dataset.layout = layout;
+  FV.render(body, node, {
+    href: (where) => filesRoute(pid, where), link: ' data-spa', raw: (where, download) => filesApi(pid, where, true, download),
+    from, emptyRoot: 'This project has no repositories or data yet.', shows, layout, sort: filesSortPref(),
+    onSort: (key) => { chooseFilesSort(key); redrawFilesListing(pid, node, key); },
+    onPhoto: (name) => openFilesPhotos(pid, node, name).catch((error) => toast(plainError(error.message), true)),
+  });
+}
+// Another sort or view of the folder shown: its rows again, with the selection, menus and marks.
+function redrawFilesListing(pid, node, focusSort = null) {
+  const focused = document.activeElement?.closest?.('#files-body .files-row')?.dataset.name ?? null;
+  drawFilesListing(pid, node, focused);
+  wireFilesRows(node);
+  paintFilesSelection();
+  paintOfflineState();
+  if (focusSort) $(`#files-body [data-sort="${focusSort}"]`)?.focus();
+}
+// A long Git history's dates come after the names (node.modifiedPending): ask
+// again, backing off, and fill them in; after the last try what is known stays.
+const FILES_DATE_RETRIES_MS = [800, 1500, 3000, 6000, 12000];
+function fillFilesDates(pid, node, shows, delays = FILES_DATE_RETRIES_MS) {
+  if (!node.modifiedPending || !delays.length) return;
+  setTimeout(async () => {
+    const current = () => shows() && S.filesNode === node;
+    if (!current()) return;
+    let next;
+    try { next = await filesLoad(pid, node.path, { fresh: true }); } catch { return fillFilesDates(pid, node, shows, delays.slice(1)); }
+    if (!current()) return;
+    const dates = new Map((next.entries || []).map((entry) => [entry.name, entry.modified]));
+    let changed = false;
+    for (const entry of node.entries || []) {
+      const at = dates.get(entry.name);
+      if (at !== undefined && at !== entry.modified) { entry.modified = at; changed = true; }
+    }
+    if (next.modifiedPending) node.modifiedPending = true; else delete node.modifiedPending;
+    // Not while you type in the listing or a menu is open: the next try (or a re-draw) shows them.
+    const busy = document.querySelector('.files-menu') || document.activeElement?.closest?.('#files-body input, #files-body textarea');
+    if (changed && !busy) redrawFilesListing(pid, node);
+    fillFilesDates(pid, node, shows, delays.slice(1));
+  }, delays[0]);
+}
+
+// The viewer over the folder's photos and videos, from `name`: ← and → step through them.
+async function openFilesPhotos(pid, node, name) {
+  const photos = FV.photoEntries(node.entries);
+  const at = Math.max(0, photos.findIndex((entry) => entry.name === name));
+  const load = async (i) => {
+    const entry = photos[i];
+    const where = FV.join(node.path, entry.name);
+    return { name: entry.name, path: where, url: filesApi(pid, where, true), view: /\.(?:mp4|webm|mov|m4v)$/i.test(entry.name) ? 'video' : 'image',
+      links: viewerLinkHtml(filesRoute(pid, where), ICON.files, 'Show in Files', where) };
+  };
+  const first = await load(at);
+  return showArtifactViewer({ ...first, ...(photos.length > 1 ? { gallery: { order: photos.map((_, i) => i), at, load } } : {}) });
 }
 
 // ── Files: the file manager (wiki features/project-files) ──
@@ -25875,16 +26010,16 @@ function wireFileManager(pid, node) {
   installFileManagerKeys();
   const body = $('#files-body');
   if (node.kind !== 'directory' || !body) return;
-  const list = body.querySelector('.files-list');
+  wireFilesRows(node);
   paintFilesSelection();
+  // The body's own handlers, once: a re-drawn listing (another sort or view) keeps them.
+  if (body.dataset.managed) return;
+  body.dataset.managed = '1';
   // ⌘/Ctrl-click toggles a row, Shift-click selects a range; a plain click opens it.
-  list?.addEventListener('click', (event) => {
+  body.addEventListener('click', (event) => {
     const row = event.target.closest('.files-row');
     if (!row || event.target.closest('.files-more')) return;
     if (event.metaKey || event.ctrlKey || event.shiftKey) { event.preventDefault(); selectFilesRow(row.dataset.name, { toggle: event.metaKey || event.ctrlKey, range: event.shiftKey }); }
-  });
-  body.querySelectorAll('.files-row').forEach((row) => {
-    row.insertAdjacentHTML('beforeend', `<button type="button" class="files-more" title="More" aria-label="More for ${esc(row.dataset.name)}" aria-haspopup="menu" tabindex="-1">${FM_ICON.more}</button>`);
   });
   body.addEventListener('click', (event) => {
     const more = event.target.closest('.files-more');
@@ -25917,6 +26052,14 @@ function wireFileManager(pid, node) {
     const row = event.target.closest('.files-row.kind-directory');
     const dir = row && !row.dataset.mount ? FV.join(node.path, row.dataset.name) : node.path;
     uploadFilesInto(pid, dir, droppedFiles(event.dataTransfer));
+  });
+}
+
+// Each row's (or tile's) ⋯.
+function wireFilesRows() {
+  document.querySelectorAll('#files-body .files-row').forEach((row) => {
+    if (row.querySelector('.files-more')) return;
+    row.insertAdjacentHTML('beforeend', `<button type="button" class="files-more" title="More" aria-label="More for ${esc(row.dataset.name)}" aria-haspopup="menu" tabindex="-1">${FM_ICON.more}</button>`);
   });
 }
 

@@ -13764,6 +13764,9 @@ export class Gateway {
   /** `GET /api/projects/:id/files/raw`: one file's bytes, in a single byte
    * range when asked (media seeking), with the content's version as ETag. */
   private async sendProjectFile(req: http.IncomingMessage, res: http.ServerResponse, file: OpenedFile, download: boolean): Promise<void> {
+    // A read that fails to start (its source removed meanwhile) rejects `done`
+    // before it is awaited below, once the stream ends: never an unhandled rejection.
+    file.done.catch(() => {});
     const etag = file.node.version ? `"${file.node.version}"` : undefined;
     if (etag && req.headers['if-none-match'] === etag) { file.stop(); file.done.catch(() => {}); res.writeHead(304, { etag }).end(); return; }
     // Only the version asked for (an app keeping it offline: wiki features/offline-files), never newer bytes under its name.
