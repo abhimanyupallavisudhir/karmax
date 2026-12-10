@@ -20,7 +20,7 @@ afterAll(async () => { await browser?.close(); });
 const IMG = `data:image/png;base64,${PNG.toString('base64')}`;
 const hue = (h: number) => `linear-gradient(135deg, hsl(${h} 60% 62%), hsl(${(h + 50) % 360} 55% 45%))`;
 const FOLDER = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>';
-const PERSON = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="8" r="4"/><path d="M4 21c1.5-4 4.5-6 8-6s6.5 2 8 6"/></svg>';
+const LOCKED = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><rect x="9.5" y="12" width="5" height="4" rx=".8"/><path d="M10.5 12v-1.2a1.5 1.5 0 0 1 3 0V12"/></svg>';
 const FILE = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6"/></svg>';
 const MARK = '<svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><path d="M6 3h12v18l-6-4-6 4z"/></svg>';
 const PIN = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M12 3v12m0 0-4-4m4 4 4-4M5 21h14"/></svg>';
@@ -94,7 +94,7 @@ const msgTile = (text: string) =>
   `<button type="button" class="review-tile gallery-tile gallery-message"><span class="review-tile-media" style="place-items:start;padding:10px;text-align:left;font-size:12px;line-height:1.4;color:var(--ink-2)">${text}</span><span class="review-tile-label"><span class="mk-badge" style="margin:0 4px 0 0">${MARK}</span>Message · Claude</span><span class="gallery-tile-meta">site-builder #12</span></button>`;
 
 const barTools = (opts: { grid?: boolean; photo?: boolean; meter?: boolean } = {}) => `<span class="mk-tools">
-  ${opts.meter ? '<span class="mk-meter" title="Your files: 18.2 GB. Organization: 61 GB of 150 GB">18.2 GB <i><b style="width:41%"></b></i> 150 GB</span>' : ''}
+  ${opts.meter ? '<span class="mk-meter" title="Organization storage: 62 GB of 150 GB">62 GB <i><b style="width:41%"></b></i> 150 GB</span>' : ''}
   <span class="mk-seg"><button class="${opts.grid || opts.photo ? '' : 'on'}" title="List">☰</button><button class="${opts.grid ? 'on' : ''}" title="Grid">▦</button><button class="${opts.photo ? 'on' : ''}" title="Photos">◱</button></span></span>`;
 
 it('draws the proposed Files screens', async () => {
@@ -105,17 +105,17 @@ it('draws the proposed Files screens', async () => {
   cleanups.push(() => context.close());
   const shoot = (name: string) => page.screenshot({ path: path.join(out, `${name}.png`) });
 
-  // 1. The Files root of an organization: My files first, then each project (a shared drive), then the sections.
+  // 1. The Files root of an organization: each project the person can read (a private one only they belong to, shared drives), then the sections.
   await page.goto(`${f.server.url}/projects/site-builder`);
   await page.locator('#rail-files').click();
   await page.locator('#files-artifacts .gallery-tile').first().waitFor();
   await page.evaluate(() => { const t = document.querySelector('.files-title'); if (t) t.textContent = 'Files'; });
   await page.evaluate((tools) => document.querySelector('.files-bar')?.insertAdjacentHTML('beforeend', tools), barTools({ meter: true }));
   await draw(page, `<div class="mk-box">${head('name')}
-    ${row(PERSON, '<b>My files</b>', 'Today 09:12', '18.2 GB', { mine: true })}
-    ${row(FOLDER, 'site-builder', 'Yesterday', '2.4 GB')}
     ${row(FOLDER, 'finance', '3 Dec', '640 MB')}
+    ${row(LOCKED, 'private <span class="m" style="margin-left:6px" title="Only you are a member">· only you</span>', 'Today 09:12', '18.2 GB')}
     ${row(FOLDER, 'research', '28 Nov', '41 GB')}
+    ${row(FOLDER, 'site-builder', 'Yesterday', '2.4 GB')}
   </div>`);
   await page.evaluate(({ recent, shared }) => {
     const art = document.querySelector('#files-artifacts');
@@ -123,9 +123,9 @@ it('draws the proposed Files screens', async () => {
     art.insertAdjacentHTML("beforebegin", shared);
   }, {
     recent: `<section class="mk-section"><h2>Recent <span class="mk-tip" title="Files you opened or changed, newest first">i</span><span class="more">Show all</span></h2><div class="mk-box">
-      ${row(FILE, 'Q4 forecast.xlsx <span class="m" style="margin-left:6px">· My files / Finance</span>', 'Today 09:12 · you', '84 KB')}
+      ${row(FILE, 'Q4 forecast.xlsx <span class="m" style="margin-left:6px">· private / Finance</span>', 'Today 09:12 · you', '84 KB')}
       ${row(FILE, 'pitch-deck.pptx <span class="m" style="margin-left:6px">· site-builder / docs</span>', 'Today 08:40 · Claude #14', '6.1 MB', { mark: true })}
-      ${row(FILE, 'IMG_2231.HEIC <span class="m" style="margin-left:6px">· My files / Photos</span>', 'Yesterday · you', '2.8 MB', { pin: true })}
+      ${row(FILE, 'IMG_2231.HEIC <span class="m" style="margin-left:6px">· private / Photos</span>', 'Yesterday · you', '2.8 MB', { pin: true })}
       ${row(FILE, 'contract-v3.pdf <span class="m" style="margin-left:6px">· finance / legal</span>', '6 Dec · Asha', '412 KB')}
     </div></section>`,
     shared: `<section class="mk-section"><h2>Shared with me <span class="mk-tip" title="Files and folders people shared with you by name, from any organization">i</span></h2><div class="mk-box">
@@ -138,10 +138,10 @@ it('draws the proposed Files screens', async () => {
     grid?.insertAdjacentHTML('afterbegin', tiles);
     const h = document.querySelector('#files-artifacts-title');
     h?.insertAdjacentHTML('afterend', '<div class="mk-chips"><span class="mk-chip on">All</span><span class="mk-chip">Bookmarked</span><span class="mk-chip">From tasks</span></div>');
-  }, { tiles: typeTile('XLSX', 'Q4 forecast.xlsx', 'My files', true) + msgTile('Use the 2026 rates; the 2025 ones in the sheet are wrong. I fixed rows 4–19 and left a note…') });
+  }, { tiles: typeTile('XLSX', 'Q4 forecast.xlsx', 'private', true) + msgTile('Use the 2026 rates; the 2025 ones in the sheet are wrong. I fixed rows 4–19 and left a note…') });
   await shoot('01-files-root');
 
-  // 2. A folder of My files: columns, sort by modified, the ⋯ menu.
+  // 2. A private project's top level (files held directly, like a shared drive): columns, sort by modified, the ⋯ menu.
   await draw(page, `<div class="mk-box" style="position:relative">${head('modified')}
     ${row(FOLDER, 'Photos', 'Today 09:01', '14.9 GB', { pin: true })}
     ${row(FOLDER, 'Finance', 'Today 09:12', '1.2 GB')}
@@ -155,14 +155,14 @@ it('draws the proposed Files screens', async () => {
       <div><span>Rename</span><kbd>F2</kbd></div><div><span>Move to…</span></div><div><span>Delete</span><kbd>⌘⌫</kbd></div>
     </div></div>`);
   await page.evaluate(() => { document.querySelectorAll('.mk-section, #files-artifacts').forEach((n: any) => n.remove());
-    const c = document.querySelector('.files-crumbs'); if (c) c.innerHTML = '<a class="files-crumb files-crumb-root">personal</a><span class="files-sep">/</span><a class="files-crumb" aria-current="page">My files</a>'; });
+    const c = document.querySelector('.files-crumbs'); if (c) c.innerHTML = '<a class="files-crumb files-crumb-root">personal</a><span class="files-sep">/</span><a class="files-crumb" aria-current="page">private</a>'; });
   await shoot('02-folder-list');
 
   // 3. Photos as a photo view (by day) and grid.
   const photos = Array.from({ length: 22 }, (_, i) => `<i style="background:${i % 5 === 3 ? `url(${IMG}) center/cover` : hue(i * 37)}"></i>`);
   await draw(page, `<div class="mk-photos"><div class="mk-day">Today</div>${photos.slice(0, 7).join('')}<div class="mk-day">7 December</div>${photos.slice(7, 15).join('')}<div class="mk-day">November 2026</div>${photos.slice(15).join('')}</div>`);
   await page.evaluate((tools) => { document.querySelector('.mk-tools')?.remove(); document.querySelector('.files-bar')?.insertAdjacentHTML('beforeend', tools);
-    const c = document.querySelector('.files-crumbs'); if (c) c.innerHTML = '<a class="files-crumb files-crumb-root">personal</a><span class="files-sep">/</span><a class="files-crumb">My files</a><span class="files-sep">/</span><a class="files-crumb" aria-current="page">Photos</a>'; }, barTools({ photo: true }));
+    const c = document.querySelector('.files-crumbs'); if (c) c.innerHTML = '<a class="files-crumb files-crumb-root">personal</a><span class="files-sep">/</span><a class="files-crumb">private</a><span class="files-sep">/</span><a class="files-crumb" aria-current="page">Photos</a>'; }, barTools({ photo: true }));
   await shoot('03-photo-view');
 
   // 4. Versions of a file.
@@ -180,13 +180,13 @@ it('draws the proposed Files screens', async () => {
   // 5. Trash: an entry of the view picker (where Available offline already is), not a tab.
   await draw(page, `<div class="mk-box">${head('modified').replace('Modified ↓', 'Deleted ↓').replace('>Modified<', '>Deleted<')}
     ${row(FILE, 'old-budget.xlsx <span class="m" style="margin-left:6px">· Finance</span>', 'Today 08:55 · you', '70 KB')}
-    ${row(FOLDER, 'Scans 2019 <span class="m" style="margin-left:6px">· My files</span>', '2 Dec · you', '2.2 GB')}
+    ${row(FOLDER, 'Scans 2019 <span class="m" style="margin-left:6px">· private</span>', '2 Dec · you', '2.2 GB')}
     ${row(FILE, 'draft.md <span class="m" style="margin-left:6px">· notes</span>', '22 Nov · Claude #9', '3 KB')}
   </div><p class="muted" style="font-size:var(--fs-12);margin:8px 2px">Restore puts an item back where it was. Items go for good 30 days after deletion.</p>`);
-  await page.evaluate(() => { const c = document.querySelector('.files-crumbs'); if (c) c.innerHTML = '<span class="files-crumb" style="display:inline-flex;gap:6px;align-items:center">🗑 Trash · My files</span>'; document.querySelector('.mk-tools')?.remove(); });
+  await page.evaluate(() => { const c = document.querySelector('.files-crumbs'); if (c) c.innerHTML = '<span class="files-crumb" style="display:inline-flex;gap:6px;align-items:center">🗑 Trash · private</span>'; document.querySelector('.mk-tools')?.remove(); });
   await shoot('05-trash');
 
-  await page.evaluate(() => { const c = document.querySelector('.files-crumbs'); if (c) c.innerHTML = '<a class="files-crumb files-crumb-root">personal</a><span class="files-sep">/</span><a class="files-crumb" aria-current="page">My files</a>'; });
+  await page.evaluate(() => { const c = document.querySelector('.files-crumbs'); if (c) c.innerHTML = '<a class="files-crumb files-crumb-root">personal</a><span class="files-sep">/</span><a class="files-crumb" aria-current="page">private</a>'; });
   // 6. Sharing with people, a live link, expiry, upload-only.
   await draw(page, `<div class="mk-box">${head('name')}${row(FOLDER, 'Photos', 'Today 09:01', '14.9 GB', { sel: true })}</div>`, '#files-body', `<div class="mk-modal"><div class="mk-card">
     <h3>Share “Photos”</h3>

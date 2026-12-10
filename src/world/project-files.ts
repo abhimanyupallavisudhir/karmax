@@ -13,12 +13,13 @@ import type { GitBrokerCredential } from './git-broker.js';
 import type { ManifestEntry } from './checkpoint-chunks.js';
 import type { World, WorldHandle } from './types.js';
 import { isRemoteWorldKind, worldRepos, worldRepoSource, worldWorkingDirectory } from './types.js';
-import { MirroredCommitMissing, readMirrored } from './git-mirror.js';
+import { holdMirror, isPersistentMirror, MirroredCommitMissing, readMirrored } from './git-mirror.js';
 import { catBlob, git, gitWithInput } from './git.js';
 import { materializeGitCredential } from './git-credential.js';
 import { sameRepository } from './repository-identity.js';
 import { RESTIC_ENGINE, ROOT_PART, storedRef, type Repository as ResticRepository, type SnapshotEntry } from './restic-engine.js';
 import { HIDDEN_TASK_FILE_RULES, hiddenTaskFile } from '../domain/task-files.js';
+import { GIT_TIMES, type GitTimes } from './git-times.js';
 
 /**
  * The project as a file tree (wiki features/project-files): the layout a
@@ -42,6 +43,10 @@ export interface FileEntry {
   name: string;
   kind: FileKind;
   size?: number;
+  /** When it last changed (epoch ms), where that is known: Git, the last
+   * commit that touched it; data, its tree node's mtime (a data mount, when
+   * its version was made); a live world, its mtime. */
+  modified?: number;
   /** What mounts here: a repository's checkout, the project wiki, or a data resource. */
   mount?: 'repository' | 'wiki' | 'data';
 }
@@ -72,6 +77,8 @@ export interface FileNode {
   view?: FileViewInfo;
   /** Entries a live directory leaves out: tavya's and Git's folders, secrets, and (`hideIgnored`) what Git ignores. */
   hidden?: number;
+  /** A Git folder whose dates are still being found (its history is long): ask again for the rest. */
+  modifiedPending?: true;
 }
 
 /** A snapshot of the tree (a public link): the commit of each repository it
@@ -157,6 +164,8 @@ export interface ProjectFilesDeps {
   checkpoints?: SavedCheckpointFiles;
   /** A running task world, borrowed (never resumed from a park); released after. */
   openWorld?: (taskId: string, handle: WorldHandle) => Promise<{ world: World; release(): Promise<void> }>;
+  /** When Git entries last changed (default: the process's shared cache). */
+  gitTimes?: GitTimes;
 }
 
 /** The credential the host reads a project's repository (or its wiki) with:
@@ -857,7 +866,7 @@ export class ProjectFiles {
         open: (consume) => this.dataOpen(mount, inside, display, (file) => consume({ ...file, node: withView(file.node) })),
       };
     }
-    const mounts = (directory: string[]) => overlayEntries(layout.mounts, directory);
+    const mounts = (directory: string[]) => overlayEntries(layout.mounts, directory, options.data);
     const checkout = layout.checkouts.filter((candidate) => startsWith(segments, candidate.segments))
       .sort((a, b) => b.segments.length - a.segments.length)[0];
     if (checkout) {
@@ -926,21 +935,25 @@ export class ProjectFiles {
     const saved = checkout.overlay?.files.get(rel);
     return this.withRepository(projectId, checkout, async (mirror, commit, base) => {
       const source = checkout.overlay ? { ...base, ...(saved || savedChildren(checkout.overlay, rel).length ? { changed: true as const } : {}) } : base;
-      const directory = async (tree: string | undefined, version?: string): Promise<FileNode> => ({ path: display, kind: 'directory', source,
-        entries: sortEntries(merge(applySaved(tree ? await listTree(mirror, tree) : [], checkout.overlay, rel), overlay)),
-        ...(version && !checkout.overlay ? { version } : {}) });
+      const directory = async (tree: string | undefined, version?: string): Promise<FileNode> => {
+        const listed = tree ? await listTree(mirror, tree) : [];
+        const complete = tree && listed.length ? await this.dateGitEntries(checkout.sshUrl, mirror, commit, rel, tree, listed) : true;
+        return { path: display, kind: 'directory', source,
+          entries: sortEntries(merge(applySaved(listed, checkout.overlay, rel), overlay)),
+          ...(version && !checkout.overlay ? { version } : {}), ...(complete ? {} : { modifiedPending: true as const }) };
+      };
       if (saved && !('deleted' in saved)) {
         if ('link' in saved) return { path: display, kind: 'symlink', source, target: saved.link };
         return { path: display, kind: 'file', source, size: saved.bytes, version: saved.sha256.slice(0, 40) };
       }
-      if (!inside.length) return directory(commit, `${commit}:`);
+      if (!inside.length) return directory(await revParse(mirror, `${commit}^{tree}`), `${commit}:`);
       const entry = saved ? undefined : await treeEntry(mirror, commit, rel);
       if (!entry) {
         // A folder only saved files or a data mount below it make.
         if (savedChildren(checkout.overlay, rel).length || overlay.length) return directory(undefined);
         throw new FileNotFoundError(`Nothing at ${display}`);
       }
-      if (entry.kind === 'directory') return directory(`${commit}:${rel}`, entry.object);
+      if (entry.kind === 'directory') return directory(entry.object, entry.object);
       if (entry.kind === 'submodule') return { path: display, kind: 'submodule', source, target: entry.object };
       if (entry.kind === 'symlink') {
         const target = await git(mirror, ['cat-file', 'blob', entry.object]);
@@ -948,6 +961,21 @@ export class ProjectFiles {
       }
       return { path: display, kind: 'file', source, size: entry.size ?? 0, version: entry.object };
     });
+  }
+
+  /** Give a Git folder's entries the time of the last commit that touched
+   * each (one bounded walk per tree, cached: git-times.ts); false while that
+   * walk still runs. Dates are a nicety: a walk that fails leaves them out,
+   * never the listing. */
+  private async dateGitEntries(repository: string, mirror: string, commit: string, dir: string, tree: string, entries: FileEntry[]): Promise<boolean> {
+    const { times, complete } = await (this.deps.gitTimes ?? GIT_TIMES)
+      .of(repository, { mirror, ...(isPersistentMirror(mirror) ? { hold: () => holdMirror(mirror) } : {}) }, commit, dir, tree, entries.map((entry) => entry.name))
+      .catch(() => ({ times: new Map<string, number>(), complete: true }));
+    for (const entry of entries) {
+      const at = times.get(entry.name);
+      if (at !== undefined) entry.modified = at;
+    }
+    return complete;
   }
 
   private gitOpen<T>(projectId: string, checkout: Checkout, inside: string[], display: string,
@@ -1017,7 +1045,8 @@ export class ProjectFiles {
         return repo ? (repo.role === 'project-wiki' ? 'wiki' : 'repository') : undefined;
       };
       const entries = (stat.entries ?? []).filter((entry) => !HIDDEN_NAMES.has(entry.name) && !hidden([...segments, entry.name].join('/')))
-        .map((entry): FileEntry => { const mount = marks(entry.name); return { name: entry.name, kind: entry.kind, ...(entry.size !== undefined ? { size: entry.size } : {}), ...(mount ? { mount } : {}) }; });
+        .map((entry): FileEntry => { const mount = marks(entry.name); return { name: entry.name, kind: entry.kind, ...(entry.size !== undefined ? { size: entry.size } : {}),
+          ...(entry.modified !== undefined ? { modified: entry.modified } : {}), ...(mount ? { mount } : {}) }; });
       const left = (stat.entries?.length ?? 0) - entries.length + (stat.ignoredEntries ?? 0);
       return withView({ path: display, kind: 'directory', source: { kind: 'world' }, entries: sortEntries(entries), ...(left ? { hidden: left } : {}) });
     };
@@ -1080,7 +1109,7 @@ export class ProjectFiles {
   private async dataStat(mount: Mount, inside: string[], display: string, mounts: Mount[], segments: string[]): Promise<FileNode> {
     const version = await this.dataVersion(mount);
     const source: FileSource = version?.source ?? { kind: 'data', id: mount.id, name: mount.name, access: mount.access };
-    const nested = overlayEntries(mounts.filter((other) => other !== mount), segments);
+    const nested = overlayEntries(mounts.filter((other) => other !== mount), segments, true);
     if (mount.shape === 'file') {
       if (inside.length) throw new FileNotFoundError(`Nothing at ${display}`);
       const file = version ? await this.onlyFile(version.repository, version.snapshotOf([])!) : undefined;
@@ -1091,7 +1120,8 @@ export class ProjectFiles {
       return { path: display, kind: 'directory', source, entries: sortEntries(nested) };
     }
     const asEntry = (entry: SnapshotEntry): FileEntry => ({ name: entry.name,
-      kind: entry.type === 'dir' ? 'directory' : entry.type === 'symlink' ? 'symlink' : 'file', ...(entry.size !== undefined ? { size: entry.size } : {}) });
+      kind: entry.type === 'dir' ? 'directory' : entry.type === 'symlink' ? 'symlink' : 'file', ...(entry.size !== undefined ? { size: entry.size } : {}),
+      ...(entry.modifiedAt !== undefined && Number.isFinite(entry.modifiedAt) ? { modified: entry.modifiedAt } : {}) });
     if (!inside.length && version.parts) {
       const folders = Object.keys(version.parts).filter((name) => name !== ROOT_PART).map((name): FileEntry => ({ name, kind: 'directory' }));
       const loose = version.parts[ROOT_PART] ? (await this.listing(version.repository, version.parts[ROOT_PART].snapshot, '')).map(asEntry) : [];
@@ -1148,7 +1178,7 @@ export class WorldAsleepError extends Error {}
 interface LiveStat {
   missing?: true; outside?: true; ignored?: true; ignoredEntries?: number;
   kind?: FileKind | 'other'; size?: number; target?: string; real?: string; version?: string;
-  entries?: Array<{ name: string; kind: FileKind; size?: number }>;
+  entries?: Array<{ name: string; kind: FileKind; size?: number; modified?: number }>;
 }
 
 /** Runs in the world: what one path is, never following a link out of the
@@ -1183,9 +1213,12 @@ const entries = [];
 for (const entry of fs.readdirSync(real, { withFileTypes: true }).slice(0, 10000)) {
   const kind = entry.isSymbolicLink() ? 'symlink' : entry.isDirectory() ? 'directory' : entry.isFile() ? 'file' : null;
   if (!kind) continue;
-  let size;
-  if (kind === 'file') { try { size = fs.lstatSync(path.join(real, entry.name)).size; } catch {} }
-  entries.push(size === undefined ? { name: entry.name, kind } : { name: entry.name, kind, size });
+  let s;
+  try { s = fs.lstatSync(path.join(real, entry.name)); } catch {}
+  const listed = { name: entry.name, kind };
+  if (s && kind === 'file') listed.size = s.size;
+  if (s) listed.modified = Math.floor(s.mtimeMs);
+  entries.push(listed);
 }
 const ignored = ignoredIn(real, entries.map((entry) => entry.name));
 const shown = entries.filter((entry) => !ignored.has(entry.name));
@@ -1322,15 +1355,18 @@ function startsWith(segments: string[], prefix: string[]): boolean {
   return prefix.length <= segments.length && prefix.every((segment, index) => segments[index] === segment);
 }
 
-/** What data mounts add to `directory`: the mount itself, or the folder on the way to one. */
-function overlayEntries(mounts: Mount[], directory: string[]): FileEntry[] {
+/** What data mounts add to `directory`: the mount itself, or the folder on the
+ * way to one. With `facts` (the reader may read the data), a mount's size and
+ * the time its version was made. */
+function overlayEntries(mounts: Mount[], directory: string[], facts: boolean): FileEntry[] {
   const entries = new Map<string, FileEntry>();
   for (const mount of mounts) {
     if (mount.segments.length <= directory.length || !startsWith(mount.segments, directory)) continue;
     const name = mount.segments[directory.length]!;
     if (mount.segments.length === directory.length + 1)
       entries.set(name, { name, kind: mount.shape === 'file' ? 'file' : 'directory', mount: 'data',
-        ...(mount.shape === 'file' && mount.bytes !== undefined ? { size: mount.bytes } : {}) });
+        ...(facts && mount.bytes !== undefined ? { size: mount.bytes } : {}),
+        ...(facts && mount.modifiedAt !== undefined ? { modified: mount.modifiedAt } : {}) });
     else if (!entries.has(name)) entries.set(name, { name, kind: 'directory' });
   }
   return [...entries.values()];

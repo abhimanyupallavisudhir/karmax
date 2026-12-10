@@ -27,7 +27,8 @@
       <div class="files-bar"><div class="files-address"><nav class="files-crumbs" aria-label="Path"></nav></div><span class="files-source"></span></div>
       <div class="files-body"><div class="files-status" role="status" aria-busy="true">Loading…</div></div></div>`;
   const body = root.querySelector('.files-body');
-  let revision = 0, previous = null;
+  // The sort holds while you browse the link (one page, so nothing is kept).
+  let revision = 0, previous = null, sort = { key: 'name', dir: 1 };
 
   const draw = async () => {
     const current = ++revision;
@@ -53,8 +54,13 @@
     const shown = node.shared?.kind === 'directory' ? node : { ...node, path: node.path || rootName };
     const from = previous && FV.parent(previous) === where ? FV.parts(previous).pop() : null;
     previous = where;
-    FV.render(body, shown, {
+    const ctx = {
       href, raw: (path, download) => raw(node.shared?.kind === 'directory' ? path : '', download), link: ' data-local', from,
+      sort, onSort: (key) => {
+        sort = sort.key === key ? { key, dir: -sort.dir } : { key, dir: FV.firstDir(key) };
+        FV.render(body, shown, { ...ctx, sort, from: null });
+        body.querySelector(`[data-sort="${key}"]`)?.focus();
+      },
       shows: () => current === revision, fetch: (url) => fetch(url),
       markdown: async (el, text, after) => {
         el.innerHTML = KarmaxMarkdown.renderMarkdown(text, { math });
@@ -63,7 +69,8 @@
         try { await window.MathJax.typesetPromise([...el.querySelectorAll('.md-math')]); } catch { /* readable TeX stays */ }
       },
       copy: (text) => navigator.clipboard.writeText(text),
-    });
+    };
+    FV.render(body, shown, ctx);
   };
 
   // Places inside the snapshot open here; everything else navigates normally.

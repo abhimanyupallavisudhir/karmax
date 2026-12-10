@@ -53,7 +53,7 @@ describe.skipIf(!runnable)('offline files in the desktop app', () => {
       const row = page.locator('#files-body .files-row', { hasText: name }).first();
       await row.hover();
       await row.locator('.files-more').click();
-      return page.locator('.files-menu [role="menuitemcheckbox"]', { hasText: 'Available offline' });
+      return page.locator('.files-menu [role="menuitemcheckbox"]', { hasText: 'Keep on this device' });
     };
 
     // The plugin is there, with the same methods as the phones'.
@@ -79,8 +79,15 @@ describe.skipIf(!runnable)('offline files in the desktop app', () => {
     expect(stored()).toHaveLength(4);
     await shot('desktop-marks');
 
+    // A file opened in Files is cached in the same store (Keep on this device's other half).
+    const appTs = sha256('export const answer = 42;\n');
+    await page.goto(`${f.server.url}/personal/site-builder/files/site/src/app.ts`);
+    await page.locator('#files-body', { hasText: 'export const answer = 42;' }).waitFor();
+    await expect.poll(() => stored()).toContain(appTs);
+    expect(stored()).toHaveLength(5);
+
     // Shown from the device's copy (tavya-offline://, past the console's CSP), and Open in… with the default app.
-    await page.goto(`${f.server.url}/personal/site-builder/files?offline`);
+    await page.goto(`${f.server.url}/personal/site-builder/files?device`);
     await page.locator('.offline-view .files-link', { hasText: 'guide.md' }).click();
     await page.locator('.files-rendered h2', { hasText: 'Guide' }).waitFor();
     expect(await page.evaluate(async () => (await (globalThis as any).Capacitor.Plugins.TavyaOfflineFiles.url({ hash: 'a'.repeat(64) })).url)).toBe(`tavya-offline://file/${'a'.repeat(64)}`);
@@ -104,6 +111,11 @@ describe.skipIf(!runnable)('offline files in the desktop app', () => {
     await page.locator('.offline-shell .files-link', { hasText: 'b.csv' }).click();
     await page.locator('.files-table td', { hasText: '2' }).first().waitFor();
     await shot('desktop-offline-shell');
+    // What was opened is there too, under Recently opened, from the device's copy.
+    await page.locator('.offline-shell .files-crumb-root').click();
+    await page.locator('.offline-shell .offline-recent summary .offline-recent-title').click();
+    await page.locator('.offline-shell .offline-recent .files-link', { hasText: 'app.ts' }).click();
+    await page.locator('.files-content', { hasText: 'export const answer = 42;' }).waitFor();
 
     // Letting go (here, offline) frees the bytes at once.
     await page.locator('.offline-shell .files-crumb-root').click();
@@ -111,7 +123,7 @@ describe.skipIf(!runnable)('offline files in the desktop app', () => {
     await raw.hover();
     await raw.locator('.files-more').click();
     await page.locator('.files-menu button', { hasText: 'Remove from this device' }).click();
-    await expect.poll(() => stored()).toEqual([sha256('## Guide\n')]);
+    await expect.poll(() => stored()).toEqual([sha256('## Guide\n'), appTs].sort());
     expect(errors).toEqual([]);
   }, 120_000);
 
@@ -139,7 +151,7 @@ describe.skipIf(!runnable)('offline files in the desktop app', () => {
     const row = first.page.locator('#files-body .files-row', { hasText: 'notes.md' }).first();
     await row.hover();
     await row.locator('.files-more').click();
-    await first.page.locator('.files-menu [role="menuitemcheckbox"]', { hasText: 'Available offline' }).click();
+    await first.page.locator('.files-menu [role="menuitemcheckbox"]', { hasText: 'Keep on this device' }).click();
     await row.locator('.offline-mark[data-state="current"]').waitFor();
     await first.page.goto(`${f.server.url}/personal/site-builder/files/site/notes.md`);
     await first.page.route('**/files/changes**', (route) => route.abort('internetdisconnected'));

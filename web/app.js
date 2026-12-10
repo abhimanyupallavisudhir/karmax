@@ -784,7 +784,7 @@ function attemptFromQuery(query) {
 }
 
 function filesViewFromQuery(query) {
-  return query.get('task') ? `task:${query.get('task')}` : query.get('branch') ? `branch:${query.get('branch')}` : query.has('offline') ? 'offline'
+  return query.get('task') ? `task:${query.get('task')}` : query.get('branch') ? `branch:${query.get('branch')}` : query.has('device') || query.has('offline') ? 'offline'
     : query.get('from') ? `from:${query.get('from')}` : '';
 }
 
@@ -820,7 +820,8 @@ function orgFilesRoute(org = currentOrg()) { return globalRoute('orgfiles', org)
 function filesProjectId() { return S.tab === 'orgfiles' ? S.filesProjectId || null : S.projectId; }
 function isFilesTab(tab = S.tab) { return tab === 'files' || tab === 'orgfiles'; }
 function filesViewQuery(view, lead = '&') {
-  if (view === 'offline') return `${lead}offline`;
+  // What this device keeps: `?device` (`?offline`, its first name, still opens it).
+  if (view === 'offline') return `${lead}device`;
   const [kind, ...rest] = String(view || '').split(':');
   const value = rest.join(':');
   return (kind === 'task' || kind === 'branch' || kind === 'from') && value ? `${lead}${kind}=${encodeURIComponent(value)}` : '';
@@ -17662,7 +17663,7 @@ function taskLinkHref(href, writer) {
   const url = new URL(inApp, location.origin);
   const route = parseRoute(`${url.pathname}${url.search}`);
   if (route.name !== 'project' || (route.tab !== 'wiki' && route.tab !== 'files')) return href;
-  if (['task', 'branch', 'from', 'offline'].some((name) => url.searchParams.has(name))) return href;
+  if (['task', 'branch', 'from', 'offline', 'device'].some((name) => url.searchParams.has(name))) return href;
   // A task's branch is in its own project; a number means a task only there.
   const project = projectBySlug(route.slug, organizationBySlug(route.org)?.id);
   if (writer.projectId ? project?.id !== writer.projectId : /^\d+$/.test(writer.key)) return href;
@@ -24985,7 +24986,8 @@ function filesView(proj) {
   const scope = S.tab === 'orgfiles' ? 'org' : 'project';
   return `<div class="files-page" id="files-page" data-scope="${scope}" data-project="${esc(proj.id)}" data-path="${esc(filePath)}" data-view="${esc(view)}">
     ${scope === 'org' ? ORG_FILES_TITLE : ''}${filesBarHtml({ pid: proj.id, view, crumbs: filesCrumbsHtml(proj, parts), tools: `<span class="files-actions" id="files-actions"></span><span class="files-source" id="files-source"></span>
-      <button type="button" class="btn sm icon files-share" id="files-share" data-tool="Share" title="Share a public link" aria-label="Share"${sharing?.canShare && !view ? '' : ' hidden'}>${FV.ICONS.share}</button>` })}
+      <button type="button" class="btn sm icon files-share" id="files-share" data-tool="Share" title="Share a public link" aria-label="Share"${sharing?.canShare && !view ? '' : ' hidden'}>${FV.ICONS.share}</button>
+      ${filesLayoutHtml(filesLayoutFor(proj.id, filePath))}` })}
     <div class="files-body" id="files-body"><div class="files-status" role="status" aria-busy="true">Loading…</div></div>
     ${filesTermPanelHtml()}
     ${!parts.length && !view ? artifactGalleryShellHtml() : ''}
@@ -25023,11 +25025,18 @@ function wireOrgFilesView() {
   const bar = $('#files-address');
   bar?.addEventListener('click', (event) => { if (!event.target.closest('a, input')) editFilesAddress(); });
   installFilesKeys();
+  // A folder per project. Modified and Size stay empty: nothing records a
+  // project's last change or size cheaply, and this page never scans for them.
   const node = { path: '', kind: 'directory', entries: orgFilesProjects().map((p) => ({ name: projectSlug(p), kind: 'directory' })) };
-  FV.render($('#files-body'), node, {
-    href: (where) => `${orgFilesRoute()}/${FV.parts(where).map(encodeURIComponent).join('/')}`, link: ' data-spa',
-    raw: () => '', from: S.filesFrom, emptyRoot: 'This organization has no projects yet.',
-  });
+  const draw = (from, focusSort) => {
+    FV.render($('#files-body'), node, {
+      href: (where) => `${orgFilesRoute()}/${FV.parts(where).map(encodeURIComponent).join('/')}`, link: ' data-spa',
+      raw: () => '', from, emptyRoot: 'This organization has no projects yet.', sort: filesSortPref(),
+      onSort: (key) => { chooseFilesSort(key); draw(null, key); },
+    });
+    if (focusSort) $(`#files-body [data-sort="${focusSort}"]`)?.focus();
+  };
+  draw(S.filesFrom);
   loadArtifactGallery({ organizationId: S.organizationId });
 }
 
@@ -25155,9 +25164,11 @@ async function wireFilesView(proj) {
   try { node = await filesLoad(pid, filePath); }
   catch (error) {
     if (!shows()) return;
-    // Out of reach, and this device keeps it: its copy.
-    const held = KarmaxOffline.unreachable(error) && offlineViewable() ? offlineFiles()?.covering(pid, S.filesView || '', filePath) : null;
-    if (held) { S.offlineAt = { pin: held.pin.id, sub: held.sub }; return go(filesRoute(pid, '', 'offline')); }
+    // Out of reach, and this device keeps it (or opened it before): its copy.
+    const reach = KarmaxOffline.unreachable(error) && offlineViewable() ? offlineFiles() : null;
+    const held = reach?.covering(pid, S.filesView || '', filePath);
+    const cached = held ? null : reach?.cachedFor(pid, S.filesView || '', filePath);
+    if (held || cached) { S.offlineAt = held ? { pin: held.pin.id, sub: held.sub } : { pin: `cache:${cached.id}`, sub: '' }; return go(filesRoute(pid, '', 'offline')); }
     $('#files-body').innerHTML = `<div class="files-status error" role="alert"><span>${esc(plainError(error.message))}</span>
       <button class="btn sm" id="files-retry">Try again</button></div>`;
     $('#files-retry')?.addEventListener('click', () => { filesState().cache.clear(); $('#files-page').dataset.path = '\u0000'; renderMain(); });
@@ -25174,6 +25185,14 @@ async function wireFilesView(proj) {
   $('#files-view').innerHTML = filesViewLabelHtml(pid, S.filesView);
   // Arriving from a subfolder: its row gets the focus, so ↑/↓ carry on from there.
   const from = S.filesFrom && FV.parent(S.filesFrom) === node.path ? FV.parts(S.filesFrom).pop() : null;
+  wireFilesLayout(pid, node);
+  if (node.kind === 'directory') {
+    drawFilesListing(pid, node, from, shows);
+    wireFileManager(pid, node);
+    paintOfflineState();
+    fillFilesDates(pid, node, shows);
+    return;
+  }
   FV.render($('#files-body'), node, {
     href: (where) => filesRoute(pid, where), link: ' data-spa', raw: (where, download) => filesApi(pid, where, true, download),
     from, emptyRoot: 'This project has no repositories or data yet.', shows,
@@ -25185,6 +25204,126 @@ async function wireFilesView(proj) {
   });
   wireFileManager(pid, node);
   paintOfflineState();
+  if (node.kind === 'file') cacheOpenedFile(pid, node);
+}
+
+// ── Files: columns, sort and views (wiki features/project-files § Columns, sort and views) ──
+// A folder shows as a list (Name · Modified · Size; a header click sorts by it,
+// again reverses; folders stay first), a grid of tiles, or Photos (its images
+// and videos by day; a click opens the viewer, ← → step through them). The
+// sort is one choice per person, the view one per folder: both on this device.
+const FILES_SORT_KEY = 'tavya-files-sort';
+const FILES_LAYOUT_KEY = 'tavya-files-layout';
+const FILES_LAYOUTS_KEPT = 300;
+const FILES_LAYOUTS = [
+  ['list', 'List', 'List: name, modified and size; click a column to sort',
+    '<path d="M8 6h13M8 12h13M8 18h13"/><path d="M3.5 6h.01M3.5 12h.01M3.5 18h.01"/>'],
+  ['grid', 'Grid', 'Grid: a tile per file and folder, with pictures',
+    '<rect x="3" y="3" width="7.5" height="7.5" rx="1.5"/><rect x="13.5" y="3" width="7.5" height="7.5" rx="1.5"/><rect x="3" y="13.5" width="7.5" height="7.5" rx="1.5"/><rect x="13.5" y="13.5" width="7.5" height="7.5" rx="1.5"/>'],
+  ['photos', 'Photos', 'Photos: only pictures and videos, newest first, by day',
+    '<rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="10" r="2"/><path d="m21 16-5-5-9 9"/>'],
+];
+function readFilesPref(key, fallback) {
+  try { const value = JSON.parse(localStorage.getItem(key) || 'null'); return value && typeof value === 'object' ? value : fallback; } catch { return fallback; }
+}
+function writeFilesPref(key, value) { try { localStorage.setItem(key, JSON.stringify(value)); } catch { /* private mode: this page only */ } }
+function filesSortPref() {
+  const sort = readFilesPref(FILES_SORT_KEY, null);
+  return sort && ['name', 'modified', 'size'].includes(sort.key) && (sort.dir === 1 || sort.dir === -1) ? sort : { key: 'name', dir: 1 };
+}
+// The same column again reverses it; another starts in its natural direction.
+function chooseFilesSort(key) {
+  const now = filesSortPref();
+  writeFilesPref(FILES_SORT_KEY, now.key === key ? { key, dir: -now.dir } : { key, dir: FV.firstDir(key) });
+}
+function filesLayoutFor(pid, filePath) {
+  const layout = pid ? readFilesPref(FILES_LAYOUT_KEY, {})[`${pid}:${filePath || ''}`] : null;
+  return layout === 'grid' || layout === 'photos' ? layout : 'list';
+}
+// Kept per folder, newest last; the oldest choices go past FILES_LAYOUTS_KEPT. List is the default and keeps nothing.
+function setFilesLayout(pid, filePath, layout) {
+  const kept = readFilesPref(FILES_LAYOUT_KEY, {});
+  const key = `${pid}:${filePath || ''}`;
+  delete kept[key];
+  if (layout !== 'list') kept[key] = layout;
+  const keys = Object.keys(kept);
+  for (const old of keys.slice(0, Math.max(0, keys.length - FILES_LAYOUTS_KEPT))) delete kept[old];
+  writeFilesPref(FILES_LAYOUT_KEY, kept);
+}
+function filesLayoutHtml(layout) {
+  return `<div class="segmented sm files-layout" id="files-layout" role="group" aria-label="View" hidden>${FILES_LAYOUTS.map(([id, label, hint, icon]) =>
+    `<button type="button" data-layout="${id}" aria-pressed="${layout === id}" aria-label="${label}" title="${esc(hint)}"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${icon}</svg></button>`).join('')}</div>`;
+}
+// The control shows for a folder; choosing re-draws it in place.
+function wireFilesLayout(pid, node) {
+  const control = $('#files-layout');
+  if (!control) return;
+  control.hidden = node.kind !== 'directory';
+  control.querySelectorAll('[data-layout]').forEach((button) => button.addEventListener('click', () => {
+    setFilesLayout(pid, node.path, button.dataset.layout);
+    control.querySelectorAll('[data-layout]').forEach((other) => other.setAttribute('aria-pressed', String(other === button)));
+    if (S.filesNode === node) redrawFilesListing(pid, node);
+  }));
+}
+// Draw a folder in its view and sort; `from` (a name) gets the focus.
+function drawFilesListing(pid, node, from = null, shows = () => true) {
+  const body = $('#files-body');
+  if (!body) return;
+  const layout = filesLayoutFor(pid, node.path);
+  body.dataset.layout = layout;
+  FV.render(body, node, {
+    href: (where) => filesRoute(pid, where), link: ' data-spa', raw: (where, download) => filesApi(pid, where, true, download),
+    from, emptyRoot: 'This project has no repositories or data yet.', shows, layout, sort: filesSortPref(),
+    onSort: (key) => { chooseFilesSort(key); redrawFilesListing(pid, node, key); },
+    onPhoto: (name) => openFilesPhotos(pid, node, name).catch((error) => toast(plainError(error.message), true)),
+  });
+}
+// Another sort or view of the folder shown: its rows again, with the selection, menus and marks.
+function redrawFilesListing(pid, node, focusSort = null) {
+  const focused = document.activeElement?.closest?.('#files-body .files-row')?.dataset.name ?? null;
+  drawFilesListing(pid, node, focused);
+  wireFilesRows(node);
+  paintFilesSelection();
+  paintOfflineState();
+  if (focusSort) $(`#files-body [data-sort="${focusSort}"]`)?.focus();
+}
+// A long Git history's dates come after the names (node.modifiedPending): ask
+// again, backing off, and fill them in; after the last try what is known stays.
+const FILES_DATE_RETRIES_MS = [800, 1500, 3000, 6000, 12000];
+function fillFilesDates(pid, node, shows, delays = FILES_DATE_RETRIES_MS) {
+  if (!node.modifiedPending || !delays.length) return;
+  setTimeout(async () => {
+    const current = () => shows() && S.filesNode === node;
+    if (!current()) return;
+    let next;
+    try { next = await filesLoad(pid, node.path, { fresh: true }); } catch { return fillFilesDates(pid, node, shows, delays.slice(1)); }
+    if (!current()) return;
+    const dates = new Map((next.entries || []).map((entry) => [entry.name, entry.modified]));
+    let changed = false;
+    for (const entry of node.entries || []) {
+      const at = dates.get(entry.name);
+      if (at !== undefined && at !== entry.modified) { entry.modified = at; changed = true; }
+    }
+    if (next.modifiedPending) node.modifiedPending = true; else delete node.modifiedPending;
+    // Not while you type in the listing or a menu is open: the next try (or a re-draw) shows them.
+    const busy = document.querySelector('.files-menu') || document.activeElement?.closest?.('#files-body input, #files-body textarea');
+    if (changed && !busy) redrawFilesListing(pid, node);
+    fillFilesDates(pid, node, shows, delays.slice(1));
+  }, delays[0]);
+}
+
+// The viewer over the folder's photos and videos, from `name`: ← and → step through them.
+async function openFilesPhotos(pid, node, name) {
+  const photos = FV.photoEntries(node.entries);
+  const at = Math.max(0, photos.findIndex((entry) => entry.name === name));
+  const load = async (i) => {
+    const entry = photos[i];
+    const where = FV.join(node.path, entry.name);
+    return { name: entry.name, path: where, url: filesApi(pid, where, true), view: /\.(?:mp4|webm|mov|m4v)$/i.test(entry.name) ? 'video' : 'image',
+      links: viewerLinkHtml(filesRoute(pid, where), ICON.files, 'Show in Files', where) };
+  };
+  const first = await load(at);
+  return showArtifactViewer({ ...first, ...(photos.length > 1 ? { gallery: { order: photos.map((_, i) => i), at, load } } : {}) });
 }
 
 // ── Files: the file manager (wiki features/project-files) ──
@@ -25867,16 +26006,16 @@ function wireFileManager(pid, node) {
   installFileManagerKeys();
   const body = $('#files-body');
   if (node.kind !== 'directory' || !body) return;
-  const list = body.querySelector('.files-list');
+  wireFilesRows(node);
   paintFilesSelection();
+  // The body's own handlers, once: a re-drawn listing (another sort or view) keeps them.
+  if (body.dataset.managed) return;
+  body.dataset.managed = '1';
   // ⌘/Ctrl-click toggles a row, Shift-click selects a range; a plain click opens it.
-  list?.addEventListener('click', (event) => {
+  body.addEventListener('click', (event) => {
     const row = event.target.closest('.files-row');
     if (!row || event.target.closest('.files-more')) return;
     if (event.metaKey || event.ctrlKey || event.shiftKey) { event.preventDefault(); selectFilesRow(row.dataset.name, { toggle: event.metaKey || event.ctrlKey, range: event.shiftKey }); }
-  });
-  body.querySelectorAll('.files-row').forEach((row) => {
-    row.insertAdjacentHTML('beforeend', `<button type="button" class="files-more" title="More" aria-label="More for ${esc(row.dataset.name)}" aria-haspopup="menu" tabindex="-1">${FM_ICON.more}</button>`);
   });
   body.addEventListener('click', (event) => {
     const more = event.target.closest('.files-more');
@@ -25909,6 +26048,14 @@ function wireFileManager(pid, node) {
     const row = event.target.closest('.files-row.kind-directory');
     const dir = row && !row.dataset.mount ? FV.join(node.path, row.dataset.name) : node.path;
     uploadFilesInto(pid, dir, droppedFiles(event.dataTransfer));
+  });
+}
+
+// Each row's (or tile's) ⋯.
+function wireFilesRows() {
+  document.querySelectorAll('#files-body .files-row').forEach((row) => {
+    if (row.querySelector('.files-more')) return;
+    row.insertAdjacentHTML('beforeend', `<button type="button" class="files-more" title="More" aria-label="More for ${esc(row.dataset.name)}" aria-haspopup="menu" tabindex="-1">${FM_ICON.more}</button>`);
   });
 }
 
@@ -26254,14 +26401,16 @@ function viewerLinkHtml(href, icon, label, hint = '', detail = '') {
   return `<a class="artifact-tool" data-spa data-viewer-leave href="${esc(href)}"${hint ? ` title="${esc(hint)}"` : ''}>${icon}<span class="artifact-tool-label">${esc(label)}</span>${detail ? `<span class="artifact-tool-detail">${esc(detail)}</span>` : ''}</a>`;
 }
 
-// ── Files: available offline (wiki features/offline-files) ──
+// ── Files: Keep on this device (wiki features/offline-files) ──
 // In the phone and desktop apps (a shell with the TavyaOfflineFiles plugin):
-// "Available offline" in a row's ⋯ and right-click menus keeps a file or a
-// folder of the default or a branch view on this device. web/offline-files.js
-// is the one engine (pins in IndexedDB, bytes by the plugin); this is its UI:
-// marks on pinned rows, the Offline view (pins, the meter and the limit), the
-// offline shell the app opens into without a network, and its triggers (start,
-// coming back, `online`, a `files` change notice, every 15 minutes).
+// "Keep on this device" in a row's ⋯ and right-click menus keeps a file or a
+// folder of the default or a branch view on this device, current; and every
+// file opened in Files is cached there until the space is needed.
+// web/offline-files.js is the one engine (pins and cached files in IndexedDB,
+// bytes by the plugin); this is its UI: marks on kept rows, the device view
+// (kept, then Recently opened; the meter and the limit), the offline shell the
+// app opens into without a network, and its triggers (start, coming back,
+// `online`, a `files` change notice, every 15 minutes).
 const OFFLINE_SYNC_MS = 15 * 60_000;
 const OFFLINE_LIMITS = [1, 2, 5, 10, 20, 50].map((gb) => gb * 1024 ** 3);
 function offlineFiles() {
@@ -26311,13 +26460,14 @@ function offlineSync() {
 // A project's files changed on tavya: its pins are checked again (once, for a burst of notices).
 function noteOfflineFilesChange(notice) {
   const engine = offlineFiles();
-  if (!engine || notice.area !== 'files' || !engine.pins().some((pin) => pin.projectId === notice.projectId)) return;
+  if (!engine || notice.area !== 'files' || ![...engine.pins(), ...engine.cached()].some((pin) => pin.projectId === notice.projectId)) return;
   clearTimeout(noteOfflineFilesChange.timer);
   noteOfflineFilesChange.timer = setTimeout(() => automatic('offline', offlineSync), 1500);
 }
 
 const OFFLINE_ICON = '<svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><circle cx="8" cy="8" r="6.5" fill="currentColor"/><path d="M8 4.6v5.2m-2.4-2.3L8 9.9l2.4-2.4" fill="none" stroke="var(--surface, #fff)" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
 const OFFLINE_REASONS = { limit: 'over this device’s limit', offline: 'offline', failed: 'couldn’t download' };
+const KEEP_TIP = 'Always keep a copy here, kept up to date. Files you open are kept until space is needed.';
 function offlineClock(at) {
   if (!at) return 'never';
   const date = new Date(at);
@@ -26333,8 +26483,9 @@ function offlineMarkTitle(pin) {
   const state = offlineMarkState(pin);
   if (state === 'updating') return 'Updating…';
   if (state === 'gone') return 'Not on tavya any more';
-  if (state === 'stale') return `Out of date${pin.reason && OFFLINE_REASONS[pin.reason] ? `: ${OFFLINE_REASONS[pin.reason]}` : ''} · checked ${offlineClock(pin.checkedAt)}`;
-  return `Available offline · checked ${offlineClock(pin.checkedAt)}`;
+  // A cached file is not fetched again when it changes: out of date means newer on tavya.
+  if (state === 'stale') return `Out of date${pin.cached ? ': newer on tavya' : pin.reason && OFFLINE_REASONS[pin.reason] ? `: ${OFFLINE_REASONS[pin.reason]}` : ''} · checked ${offlineClock(pin.checkedAt)}`;
+  return `${pin.cached ? 'Opened recently' : 'Kept on this device'} · checked ${offlineClock(pin.checkedAt)}`;
 }
 function offlineMarkHtml(pin) {
   return `<span class="offline-mark" data-state="${offlineMarkState(pin)}" title="${esc(offlineMarkTitle(pin))}" role="img" aria-label="${esc(offlineMarkTitle(pin))}">${OFFLINE_ICON}</span>`;
@@ -26423,7 +26574,7 @@ async function offlineEditAction(act, edit, opens) {
   else if (isFilesTab()) refreshFilesPage();
 }
 
-// ⋯ and right-click: keep the targets offline, or stop.
+// ⋯ and right-click: keep the targets on this device, or stop.
 function offlineMenuItems(pid) {
   const engine = offlineFiles();
   const view = S.filesView || '';
@@ -26431,15 +26582,25 @@ function offlineMenuItems(pid) {
   if (!engine || !offlineViewable(view) || targets.length !== 1 || !['file', 'directory'].includes(targets[0].kind)) return [];
   const [target] = targets;
   const held = engine.covering(pid, view, target.path);
-  const file = held && target.kind === 'file' ? engine.node(held.pin, held.sub) : null;
+  const cached = held || target.kind !== 'file' ? null : engine.cachedFor(pid, view, target.path);
+  const file = held && target.kind === 'file' ? engine.node(held.pin, held.sub) : cached ? engine.node(cached, '') : null;
   return ['-',
     held && !held.exact
-      ? { label: 'Available offline', checked: true, disabled: true, title: 'In a folder kept offline', run: () => {} }
-      : { label: 'Available offline', checked: !!held, run: () => held ? engine.unpin(held.pin.id) : keepOffline(pid, view, target) },
+      ? { label: 'Keep on this device', checked: true, disabled: true, title: 'In a folder kept on this device', run: () => {} }
+      : { label: 'Keep on this device', checked: !!held, title: KEEP_TIP, run: () => held ? engine.unpin(held.pin.id) : keepOffline(pid, view, target) },
     ...(file?.hash && engine.open ? [{ label: 'Open in…', run: () => openOfflineExternally(file, target.path) }] : [])];
 }
+// A file opened in Files (in the apps): into this device's cache, in the background.
+function cacheOpenedFile(pid, node) {
+  const engine = offlineFiles();
+  const view = S.filesView || '';
+  if (!engine || !offlineViewable(view) || !node.version || typeof node.size !== 'number') return;
+  const proj = projectById(pid);
+  engine.cacheOpened({ projectId: pid, view, path: node.path, version: node.version, size: node.size, data: node.source?.kind === 'data',
+    info: { name: FV.parts(node.path).pop() || '', projectName: proj?.name || '', organizationId: proj?.organizationId || '' } }).catch(() => {});
+}
 
-// Keep a place offline: a folder first says what it takes (and refuses past the limit).
+// Keep a place on this device: a folder first says what it takes (and refuses past the limit).
 async function keepOffline(pid, view, target) {
   const engine = offlineFiles();
   const name = FV.parts(target.path).pop() || projectSlug(projectById(pid));
@@ -26458,10 +26619,10 @@ function confirmKeepOffline(name, prepared) {
     dialog.className = 'modal-card offline-keep-dialog';
     dialog.setAttribute('aria-labelledby', 'offline-keep-title');
     const count = prepared.manifest.files.length;
-    dialog.innerHTML = `<h2 id="offline-keep-title">Keep <code>${esc(name)}</code> offline?</h2>
+    dialog.innerHTML = `<h2 id="offline-keep-title">Keep <code>${esc(name)}</code> on this device?</h2>
       <p class="offline-keep-meta">${count.toLocaleString()} file${count === 1 ? '' : 's'} · ${esc(FV.formatBytes(prepared.manifest.bytes))}</p>
       ${prepared.fits ? '' : `<p class="offline-keep-refused" role="alert">${esc(prepared.message)}</p>`}
-      <div class="offline-keep-actions"><button class="btn primary" type="button" data-keep${prepared.fits ? '' : ' disabled'}>Keep offline</button><button class="btn" type="button" data-cancel>Cancel</button></div>`;
+      <div class="offline-keep-actions"><button class="btn primary" type="button" data-keep${prepared.fits ? '' : ' disabled'}>Keep</button><button class="btn" type="button" data-cancel>Cancel</button></div>`;
     document.body.appendChild(dialog);
     const done = (value) => { dialog.close(); dialog.remove(); resolve(value); };
     dialog.querySelector('[data-keep]').addEventListener('click', () => done(true));
@@ -26477,10 +26638,18 @@ async function openOfflineExternally(file, filePath) {
   catch (error) { toast(plainError(error?.message || 'Couldn’t open it'), true); }
 }
 
-// ── the Offline view: what this device keeps (online in Files' view picker; offline, the whole app) ──
-// Pins first; inside one, its files as they were last downloaded, shown from
-// this device's copies. Where it is lives in S.offlineAt ({pin, sub}), not the URL.
+// ── the device view: what this device keeps (online in Files' view picker; offline, the whole app) ──
+// Kept places first; inside one, its files as they were last downloaded, shown
+// from this device's copies. Then, folded, Recently opened: the cache, newest
+// first, each checked with tavya before it is shown online. Where it is lives
+// in S.offlineAt ({pin: a pin's id or `cache:<id>`, sub}), not the URL.
 function offlineState() { return (S.offlineAt ||= { pin: null, sub: '' }); }
+// The pin or cached file a device-view key names.
+function offlinePlace(engine, key) {
+  if (!key) return null;
+  return String(key).startsWith('cache:') ? engine.cachedEntry(String(key).slice(6)) : engine.get(key);
+}
+const OFFLINE_CHECK_MS = 8_000;
 function offlinePinName(pin) { return pin.name || FV.parts(pin.path).pop() || pin.projectName || 'project'; }
 function offlinePinMeta(pin) {
   const branch = KarmaxOffline.branchOf(pin.view);
@@ -26501,7 +26670,7 @@ function offlineViewHtml({ shell = false, pid = null } = {}) {
 }
 async function wireOfflineView({ shell = false } = {}) {
   const engine = offlineFiles();
-  if (!engine) { $('#files-body').innerHTML = '<div class="files-status muted">Files are kept offline in the tavya apps.</div>'; return; }
+  if (!engine) { $('#files-body').innerHTML = '<div class="files-status muted">Files are kept on your device in the tavya apps.</div>'; return; }
   const pid = $('#files-page')?.dataset.project;
   if (pid) $('#files-view')?.addEventListener('click', () => openFilesViewPicker(pid));
   installFilesKeys();
@@ -26517,15 +26686,14 @@ async function paintOfflineView({ shell = $('#files-page')?.dataset.scope === 'o
   // An edit no pin holds any more (let go, or a cleared WebView): shown on its own.
   const loose = String(at.pin || '').startsWith('edit:') ? engine.edits().find((edit) => `edit:${edit.id}` === at.pin) : null;
   if (loose) return paintLooseEdit(body, loose);
-  const shown = at.pin ? engine.get(at.pin) : null;
-  if (!shown || engine.node(shown, at.sub)?.kind !== 'file') paintOfflineEditBar(null);
-  const pin = at.pin ? engine.get(at.pin) : null;
+  const pin = offlinePlace(engine, at.pin);
+  if (!pin || engine.node(pin, at.sub)?.kind !== 'file') paintOfflineEditBar(null);
   if (at.pin && !pin) { at.pin = null; at.sub = ''; }
   const crumbs = $('#offline-crumbs');
   const segments = pin ? FV.parts(at.sub) : [];
   if (crumbs) crumbs.innerHTML = [`<a class="files-crumb files-crumb-root" href="#" data-offline-go="" ${pin ? '' : 'aria-current="page"'} title="What this device keeps">This device</a>`,
-    ...(pin ? [`<span class="files-sep" aria-hidden="true">/</span><a class="files-crumb" href="#" data-offline-go="${esc(pin.id)}\n"${segments.length ? '' : ' aria-current="page"'}>${esc(offlinePinName(pin))}</a>`] : []),
-    ...segments.map((part, i) => `<span class="files-sep" aria-hidden="true">/</span><a class="files-crumb" href="#" data-offline-go="${esc(pin.id)}\n${esc(segments.slice(0, i + 1).join('/'))}"${i === segments.length - 1 ? ' aria-current="page"' : ''}>${esc(part)}</a>`)].join('');
+    ...(pin ? [`<span class="files-sep" aria-hidden="true">/</span><a class="files-crumb" href="#" data-offline-go="${esc(at.pin)}\n"${segments.length ? '' : ' aria-current="page"'}>${esc(offlinePinName(pin))}</a>`] : []),
+    ...segments.map((part, i) => `<span class="files-sep" aria-hidden="true">/</span><a class="files-crumb" href="#" data-offline-go="${esc(at.pin)}\n${esc(segments.slice(0, i + 1).join('/'))}"${i === segments.length - 1 ? ' aria-current="page"' : ''}>${esc(part)}</a>`)].join('');
   crumbs?.querySelectorAll('[data-offline-go]').forEach((link) => link.addEventListener('click', (event) => {
     event.preventDefault();
     const [id, sub = ''] = link.dataset.offlineGo.split('\n');
@@ -26539,10 +26707,12 @@ async function paintOfflineView({ shell = $('#files-page')?.dataset.scope === 'o
     const edits = engine.edits();
     const loose = edits.filter((edit) => !engine.covering(edit.projectId, edit.view, edit.path));
     const editsIn = (p) => edits.filter((edit) => engine.covering(edit.projectId, edit.view, edit.path)?.pin.id === p.id);
-    const shows = `root\n${pins.map((p) => `${p.id}:${offlineMarkState(p)}:${p.checkedAt}`).join(',')}\n${edits.map((edit) => `${edit.id}:${edit.rev}:${edit.state}`).join(',')}`;
+    const cached = engine.cached();
+    const shows = `root\n${pins.map((p) => `${p.id}:${offlineMarkState(p)}:${p.checkedAt}`).join(',')}\n${edits.map((edit) => `${edit.id}:${edit.rev}:${edit.state}`).join(',')}\n${
+      cached.map((entry) => `${entry.id}:${entry.state}:${entry.lastUsed}`).join(',')}`;
     if (body.dataset.shows === shows) return;
     body.dataset.shows = shows;
-    body.innerHTML = pins.length || loose.length ? `<ul class="files-list" role="list">${loose.map((edit) => `<li class="files-row kind-file" data-edit="${esc(edit.id)}" data-name="${esc(edit.name)}">
+    body.innerHTML = (pins.length || loose.length ? `<ul class="files-list" role="list">${loose.map((edit) => `<li class="files-row kind-file" data-edit="${esc(edit.id)}" data-name="${esc(edit.name)}">
         <a class="files-link" href="#" data-offline-go="edit:${esc(edit.id)}\n"><span class="files-icon">${FV.ICONS.file}</span>
           <span class="files-name">${esc(edit.name)}</span><span class="offline-pin-meta">${esc([edit.projectName, FV.parts(edit.path).slice(0, -1).join('/'), KarmaxOffline.branchOf(edit.view) && `branch ${KarmaxOffline.branchOf(edit.view)}`].filter(Boolean).join(' · '))}</span>${offlineEditChipHtml(edit)}</a>
         <span class="files-size">${esc(FV.formatBytes(new Blob([edit.content]).size))}</span></li>`).join('')}${pins.map((p) => `<li class="files-row kind-${p.kind === 'directory' ? 'directory' : 'file'}" data-pin="${esc(p.id)}" data-name="${esc(offlinePinName(p))}">
@@ -26550,34 +26720,51 @@ async function paintOfflineView({ shell = $('#files-page')?.dataset.scope === 'o
           <span class="files-name">${esc(offlinePinName(p))}</span><span class="offline-pin-meta">${esc(offlinePinMeta(p))}</span>${offlineMarkHtml(p)}${editsIn(p).length ? offlineEditChipHtml(editsIn(p)[0]) : ''}</a>
         <span class="files-size">${esc(FV.formatBytes(offlinePinSize(p)))}</span>
         <button type="button" class="files-more" title="More" aria-label="More for ${esc(offlinePinName(p))}" aria-haspopup="menu" tabindex="-1">${FM_ICON.more}</button></li>`).join('')}</ul>`
-      : `<div class="files-status muted">${shell ? 'You’re offline. Files you keep offline show here.' : 'Nothing yet. Choose Available offline in a file’s or folder’s ⋯ menu.'}</div>`;
+      : `<div class="files-status muted">${shell ? 'You’re offline. Files kept on this device show here.' : 'Nothing kept yet. Choose Keep on this device in a file’s or folder’s ⋯ menu.'}</div>`)
+      + (cached.length ? offlineRecentHtml(cached, { open: S.offlineRecentOpen ?? (shell && !pins.length) }) : '');
     body.querySelectorAll('[data-offline-go]').forEach((link) => link.addEventListener('click', (event) => { event.preventDefault(); offlineGo(link.dataset.offlineGo.split('\n')[0], ''); }));
+    const recent = body.querySelector('.offline-recent');
+    recent?.addEventListener('toggle', () => { S.offlineRecentOpen = recent.open; });
+    recent?.querySelector('.offline-clear')?.addEventListener('click', async (event) => {
+      // In the summary: clears, never folds.
+      event.preventDefault();
+      event.stopPropagation();
+      const { cached: bytes } = await engine.usage();
+      try { await engine.clearCache(); toast(`Cleared ${FV.formatBytes(bytes)}`); } catch (error) { filesFail(error); }
+    });
     const menu = (row, at) => {
-      const p = engine.get(row.dataset.pin || '');
+      const entry = row.dataset.cache ? engine.cachedEntry(row.dataset.cache) : null;
+      const p = entry || engine.get(row.dataset.pin || '');
       if (!p) return;
       const file = p.kind === 'file' ? engine.node(p, '') : null;
+      const online = !shell && projectById(p.projectId);
       openFilesMenu(at, [
-        ...(!shell && projectById(p.projectId) ? [{ label: 'Show on tavya', run: () => { S.offlineAt = null; go(filesRoute(p.projectId, p.path, p.view)); } }] : []),
+        ...(online ? [{ label: 'Show on tavya', run: () => { S.offlineAt = null; go(filesRoute(p.projectId, p.path, p.view)); } }] : []),
         ...(file?.hash ? [{ label: 'Open in…', run: () => openOfflineExternally(file, p.path) }] : []),
-        { label: 'Remove from this device', run: () => engine.unpin(p.id) },
+        ...(entry && online ? [{ label: 'Keep on this device', checked: false, title: KEEP_TIP, run: () => keepOffline(p.projectId, p.view, { path: p.path, kind: 'file' }) }] : []),
+        { label: 'Remove from this device', run: () => entry ? engine.clearCache([entry.id]) : engine.unpin(p.id) },
       ]);
     };
     body.querySelectorAll('.files-more').forEach((button) => button.addEventListener('click', () => menu(button.closest('.files-row'), button)));
-    body.querySelector('.files-list')?.addEventListener('contextmenu', (event) => {
+    body.querySelectorAll('.files-list').forEach((list) => list.addEventListener('contextmenu', (event) => {
       const row = event.target.closest('.files-row');
       if (!row) return;
       event.preventDefault();
       menu(row, { x: event.clientX, y: event.clientY });
-    });
+    }));
     wireOfflineListKeys(body);
     return;
   }
+  // A cached file is asked about first online: never shown as current once tavya has a newer one.
+  if (pin.cached && !shell && at.checked !== at.pin) return checkCachedBeforeShowing(engine, body, at.pin, pin);
   const node = engine.node(pin, at.sub);
-  const key = `${pin.id}\n${at.sub}\n${pin.revision}\n${offlineMarkState(pin)}\n${engine.edits().map((edit) => `${edit.id}:${edit.rev}:${edit.state}`).join(',')}`;
+  const key = `${at.pin}\n${at.sub}\n${pin.revision}\n${offlineMarkState(pin)}\n${pin.checkedAt}\n${engine.edits().map((edit) => `${edit.id}:${edit.rev}:${edit.state}`).join(',')}`;
   if (body.dataset.shows === key) return;
   body.dataset.shows = key;
   if (!node) { body.innerHTML = `<div class="files-status muted">Nothing here on this device.</div>`; return; }
-  const status = `<div class="offline-place">${offlineMarkHtml(pin)}<span>${esc(offlineMarkTitle(pin))}</span></div>`;
+  const newer = pin.cached && !shell && offlineMarkState(pin) === 'stale' && projectById(pin.projectId);
+  const status = `<div class="offline-place">${offlineMarkHtml(pin)}<span>${esc(offlineMarkTitle(pin))}</span>${newer
+    ? '<button type="button" class="btn sm" id="offline-show" title="Open the newer version">Show on tavya</button>' : ''}</div>`;
   if (node.kind === 'directory') {
     body.innerHTML = `${status}<div id="offline-listing"></div>`;
     FV.render(body.querySelector('#offline-listing'), { ...node, path: at.sub }, { href: () => '#', raw: () => '', emptyRoot: 'Empty folder', shows: () => true });
@@ -26592,21 +26779,53 @@ async function paintOfflineView({ shell = $('#files-page')?.dataset.scope === 'o
     wireOfflineListKeys(body);
     return;
   }
-  await showOfflineFile(body, pin, node, status);
+  await showOfflineFile(body, pin, node, status, at.pin);
+  body.querySelector('#offline-show')?.addEventListener('click', () => { S.offlineAt = null; go(filesRoute(pin.projectId, pin.path, pin.view)); });
+}
+// Recently opened: the cache, folded under what is kept, newest first; Clear cache in its heading.
+function offlineRecentHtml(cached, { open }) {
+  const total = cached.reduce((sum, entry) => sum + (entry.files[0]?.size || 0), 0);
+  return `<details class="offline-recent"${open ? ' open' : ''}><summary><span class="offline-recent-title">Recently opened</span>
+      <span class="offline-recent-count" title="${esc(`${cached.length} file${cached.length === 1 ? '' : 's'} · ${FV.formatBytes(total)}`)}">${cached.length}</span><span class="files-spacer"></span>
+      <button type="button" class="btn sm offline-clear" title="Remove recently opened files from this device. Kept files stay.">Clear cache</button></summary>
+    <ul class="files-list" role="list">${cached.map((entry) => `<li class="files-row kind-file" data-cache="${esc(entry.id)}" data-name="${esc(offlinePinName(entry))}">
+      <a class="files-link" href="#" data-offline-go="cache:${esc(entry.id)}\n"><span class="files-icon">${FV.ICONS.file}</span>
+        <span class="files-name">${esc(offlinePinName(entry))}</span><span class="offline-pin-meta">${esc(offlinePinMeta(entry))}</span>${offlineMarkState(entry) === 'current' ? '' : offlineMarkHtml(entry)}</a>
+      <span class="files-size">${esc(FV.formatBytes(entry.files[0]?.size || 0))}</span>
+      <button type="button" class="files-more" title="More" aria-label="More for ${esc(offlinePinName(entry))}" aria-haspopup="menu" tabindex="-1">${FM_ICON.more}</button></li>`).join('')}</ul></details>`;
+}
+// Online, a cached file is checked with tavya first (a bounded wait): current, out of date, gone, or no answer.
+function checkCachedBeforeShowing(engine, body, key, entry) {
+  const at = offlineState();
+  if (body.dataset.shows === `checking\n${key}`) return;
+  body.dataset.shows = `checking\n${key}`;
+  body.innerHTML = '<div class="files-status" role="status" aria-busy="true">Checking…</div>';
+  const timeout = new Promise((resolve) => setTimeout(() => resolve({ offline: true }), OFFLINE_CHECK_MS));
+  Promise.race([engine.checkCached(entry.id), timeout]).catch(() => ({ offline: true })).then((answer) => {
+    if (offlineState() !== at || at.pin !== key) return;
+    at.checked = key;
+    if (answer?.status === 'forbidden') { toast('You can’t read this any more', true); at.pin = null; }
+    delete body.dataset.shows;
+    paintOfflineView();
+  });
 }
 function wireOfflineListKeys(body) {
-  const links = [...body.querySelectorAll('.files-link')];
-  body.querySelector('.files-list')?.addEventListener('keydown', (event) => {
+  body.querySelectorAll('.files-list').forEach((list) => list.addEventListener('keydown', (event) => {
     if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
     event.preventDefault();
+    // Rows of a folded group can't take the focus.
+    const links = [...body.querySelectorAll('.files-link')].filter((link) => link.offsetParent);
     const at = links.indexOf(document.activeElement);
     links[Math.max(0, Math.min(links.length - 1, at < 0 ? 0 : at + (event.key === 'ArrowDown' ? 1 : -1)))]?.focus();
-  });
+  }));
 }
 function offlineGo(pinId, sub = '') {
   const at = offlineState();
   at.pin = pinId || null;
   at.sub = pinId ? sub : '';
+  // Opened again: asked about again (online), and the most recently used.
+  at.checked = null;
+  if (String(pinId || '').startsWith('cache:')) offlineFiles()?.useCached(pinId.slice(6)).catch(() => {});
   const body = $('#files-body');
   if (body) delete body.dataset.shows;
   paintOfflineView();
@@ -26619,9 +26838,9 @@ function offlineUp() {
   return true;
 }
 // A file from this device's copy, in the Files viewer; "Open in…" hands it to the OS.
-async function showOfflineFile(body, pin, node, status) {
+async function showOfflineFile(body, pin, node, status, key = pin.id) {
   const engine = offlineFiles();
-  const shows = () => body.isConnected && offlineState().pin === pin.id && body.dataset.shows?.startsWith(`${pin.id}\n${offlineState().sub}\n`);
+  const shows = () => body.isConnected && offlineState().pin === key && body.dataset.shows?.startsWith(`${key}\n${offlineState().sub}\n`);
   // An edit waiting to upload is what this device shows of the file.
   const edit = engine.editFor(pin.projectId, pin.view, node.path);
   let bytes;
@@ -26698,11 +26917,13 @@ async function paintOfflineMeter(shell) {
     meter.innerHTML = `<span class="offline-pill" title="Shows what this device keeps. Reconnects by itself.">Offline · checked ${esc(checkedAt ? fmtAgo(checkedAt) : 'never')}</span>`;
     return;
   }
-  const { used, limit } = await engine.usage();
+  const { used, pinned, cached, limit } = await engine.usage();
   const options = [...new Set([...OFFLINE_LIMITS, limit])].sort((a, b) => a - b);
-  meter.innerHTML = `<span class="offline-meter-bar" aria-hidden="true"><span style="width:${Math.min(100, Math.round(used / limit * 100))}%"></span></span>
-    <span>${esc(FV.formatBytes(used))} of</span>
-    <select id="offline-limit" class="offline-limit" aria-label="Limit on this device" title="Space this device may use for offline files">${options.map((bytes) =>
+  const share = (bytes) => Math.min(100, Math.round(bytes / limit * 1000) / 10);
+  const tip = `Kept: ${FV.formatBytes(pinned)} · Recently opened: ${FV.formatBytes(cached)}, cleared first when space is needed`;
+  meter.innerHTML = `<span class="offline-meter-used" title="${esc(tip)}"><span class="offline-meter-bar" aria-hidden="true"><span class="kept" style="width:${share(pinned)}%"></span><span class="cached" style="width:${Math.min(share(cached), 100 - share(pinned))}%"></span></span>
+    <span>${esc(FV.formatBytes(used))} of</span></span>
+    <select id="offline-limit" class="offline-limit" aria-label="Limit on this device" title="Space this device may use for kept and recently opened files">${options.map((bytes) =>
       `<option value="${bytes}"${bytes === limit ? ' selected' : ''}>${esc(FV.formatBytes(bytes))}</option>`).join('')}</select>`;
   meter.querySelector('#offline-limit').addEventListener('change', (event) => engine.setLimit(Number(event.target.value)).catch(() => {}));
 }
@@ -26766,7 +26987,7 @@ function filesViewLabelHtml(pid, view) {
     return `${FV.ICONS.directory}<span class="files-view-name">${esc(label)} ${esc(info?.title || task?.title || '')}</span>${mode}${caret}`;
   }
   if (kind === 'branch') return `${branchIcon}<span class="files-view-name">${esc(value)}</span>${caret}`;
-  if (view === 'offline') return `${OFFLINE_ICON}<span class="files-view-name">Available offline</span>${caret}`;
+  if (view === 'offline') return `${OFFLINE_ICON}<span class="files-view-name">Kept on this device</span>${caret}`;
   const views = filesState().views.get(pid)?.data;
   const defaults = [...new Set((views?.repositories || []).filter((r) => r.role !== 'project-wiki').map((r) => r.default))];
   return `${branchIcon}<span class="files-view-name">${esc(defaults.length === 1 ? defaults[0] : 'Default branches')}</span>${caret}`;
@@ -26860,8 +27081,8 @@ async function openFilesViewPicker(pid) {
     ];
     if (views.error) options.push({ group: 'Branches', value: S.filesView || '', search: '', html: `<span class="files-view-note">${esc(plainError(views.error))}</span>` });
     // What this device keeps (the apps).
-    if (offlineFiles()) options.push({ group: 'This device', value: 'offline', search: 'available offline device', html: 'Available offline',
-      note: `${offlineFiles().pins().length} kept` });
+    if (offlineFiles()) options.push({ group: 'This device', value: 'offline', search: 'kept keep on this device offline recently opened cache', html: 'Kept on this device',
+      note: [`${offlineFiles().pins().length} kept`, offlineFiles().cached().length && `${offlineFiles().cached().length} recent`].filter(Boolean).join(' · ') });
     active = Math.max(0, options.findIndex((option) => option.value === filesShownView()));
     paint();
     const label = $('#files-view');

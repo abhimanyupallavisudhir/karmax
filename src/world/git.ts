@@ -124,6 +124,9 @@ export function catBlob(repository: string, object: string): { stream: import('n
     child.on('error', reject);
     child.on('close', (code) => code === 0 ? resolve() : reject(new Error(stderr.trim() || `git cat-file exited ${code}`)));
   });
+  // A Git that cannot start (its repository gone) rejects at once, before a
+  // reader awaits `done` after the stream ends: observed here, still rejecting for it.
+  done.catch(() => {});
   return { stream: child.stdout, done, stop: () => { if (child.exitCode === null) child.kill('SIGTERM'); } };
 }
 

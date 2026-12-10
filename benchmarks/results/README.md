@@ -141,3 +141,12 @@ files), restic binary (`KARMAX_RESTIC_NATIVE=0`) against the native reader, cold
 [Results](files-drive-reader-2026-12-09.json): 1 MiB at the end of the 5 GiB file 50.3 → 3.2 s cold, 15.0 → 0.033 s
 warm; offline manifest of a 20k-file folder 127.5 → 3.2 s cold. Wiki `features/resource-storage` § Measured (native
 reader), `planned/files-drive`.
+
+## Files listing (files-listing-*)
+
+`benchmarks/files-listing.ts` (task #1344, Files' Modified column): how long `GET …/files` takes to list a Git
+folder of 5,001 entries with 20,000 commits and a data folder of 50,000 entries, on the base branch
+(`files-listing-before-2026-12-09.json`, `--src` a worktree of `cef9246e`) and with Git dates
+(`files-listing-after-2026-12-09.json`). Git: first listing 34 → 339 ms (it waits ≤0.3 s for the dating walk, the rest
+arrives in the background: all dates after 5.3 s), warm 28 → 35 ms; data unchanged (1.9–2.0 s cold, 22–24 ms warm).
+Wiki `features/project-files` § Columns, sort and views.
