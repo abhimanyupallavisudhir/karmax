@@ -26,7 +26,7 @@ import { accountCoordinator } from '../src/coordinators/account.js';
  */
 const stop = new Error('stop');
 const MARKERS = ['account-coordinator-return-identity-v1', 'account-coordinator-credential-wait-v1', 'account-coordinator-lease-sweep-v1',
-  'account-quota-scheduler-v1'];
+  'account-quota-scheduler-v1', 'account-coordinator-passthrough-apart-v1'];
 const login = (id: string) => ({ id, provider: 'claude', kind: 'login', configHome: `/home/${id}`, status: 'available', inUse: 0, maxConcurrent: 10 });
 const run = (queue: any[], accounts = [login('a'), login('b')]) =>
   accountCoordinator({ state: { accounts, queue, processed: 0, historyPolicyVersion: 2 } } as any);
@@ -131,6 +131,37 @@ it('grants a passthrough (no login to spend) without planning', async () => {
   await expect(run([{ taskId: 'key', turnId: '1', provider: 'claude', allowed: [] }])).rejects.toBe(stop);
   expect(state.plan).not.toHaveBeenCalled();
   expect(grants()).toEqual([['key', '(passthrough)']]);
+});
+
+// tavya.io, 2026-12-10 01:03:43 (#1378): pramana#231's credit-paid OpenCode turn
+// (an empty allow-list) arrived while the planner held ten Claude turns. Planning
+// ran only when every queued request needed a login, so the loop fell back to
+// arrival order and gave all ten to redwood, out of its 5-hour window, in 0.6 s.
+// Over the 7 days before, 275 held turns were let through this way.
+const heldWhileAPassthroughArrives = async () => {
+  state.plan.mockResolvedValue({ grants: [], holds: [{ taskId: 'low', turnId: '1', status: 'held', until: 9 }], recheckMs: 600_000 });
+  let parks = 0;
+  state.condition.mockImplementation(async (predicate: () => boolean, timeout?: number) => {
+    if (timeout === undefined) { if (!predicate()) throw stop; return true; }
+    if (++parks > 1) throw stop;
+    state.handlers.get('leaseAccount')!({ taskId: 'credit', turnId: '2', provider: 'opencode', allowed: [] });
+    return true;
+  });
+  await expect(run([{ taskId: 'low', turnId: '1', provider: 'claude', allowed: ['a'] }])).rejects.toBe(stop);
+};
+
+it('grants a passthrough that arrives while a turn is held, and keeps holding the held turn', async () => {
+  await heldWhileAPassthroughArrives();
+  expect(grants()).toEqual([['credit', '(passthrough)']]);
+  expect(state.plan).toHaveBeenCalledTimes(2);
+  expect(state.handlers.get('accountLease')!({ taskId: 'low', turnId: '1' }))
+    .toEqual({ waiting: true, reason: 'held', detail: 'Held for higher-priority work', heldUntil: 9 });
+});
+
+it('replays a history from before that change the way it ran (arrival order)', async () => {
+  state.patches.delete('account-coordinator-passthrough-apart-v1');
+  await heldWhileAPassthroughArrives();
+  expect(grants()).toEqual([['low', 'a'], ['credit', '(passthrough)']]);
 });
 
 it('keeps the arrival-order path for a coordinator whose history predates the scheduler', async () => {

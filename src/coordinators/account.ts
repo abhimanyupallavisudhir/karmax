@@ -635,7 +635,16 @@ export async function accountCoordinator(input: { state?: AccountCoordinatorStat
       refreshDue();
       // The quota scheduler decides which turns a credential with room goes to,
       // and keeps quota back for higher-priority work. A passthrough (no login to
-      // spend) needs no decision; a failed plan falls back to arrival order.
+      // spend) needs no decision: it is granted on its own, and the others are
+      // still planned. Before, one queued passthrough sent the whole queue down
+      // the arrival-order path, which gave every held turn the first login in its
+      // list whatever its quota (#1378: 275 held turns in a week, ten at once onto
+      // a login out of its 5-hour window). A failed plan falls back to arrival order.
+      const passthrough = scheduling ? queue.findIndex((q) => serveable(q) && !pickFor(q)) : -1;
+      if (passthrough >= 0 && patched('account-coordinator-passthrough-apart-v1')) {
+        await grant_(queue.splice(passthrough, 1)[0]!, undefined);
+        continue;
+      }
       if (scheduling && !queue.some((q) => serveable(q) && !pickFor(q)) && queue.some((q) => serveable(q))) {
         const plan = await planGrants();
         if (plan) {
