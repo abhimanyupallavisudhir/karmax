@@ -1439,6 +1439,27 @@ export function hostHoldsSession(root: string, provider: Provider, session: stri
 }
 
 /**
+ * Whether Claude Code can resume `session` on the login whose host home is
+ * `configHome`: the host holds its transcript (the turn's harness reads it, or
+ * a sandbox is seeded with it), or, in a cloud world, the sandbox's home for
+ * that login does (an attempt cut off before its history came back to the
+ * host). A sandbox that cannot be asked counts as holding it: the turn then
+ * resumes, or fails on the sandbox, as it would have.
+ */
+export async function claudeHomeHoldsSession(world: World, configHome: string, session: string): Promise<boolean> {
+  if (hostHoldsSession(configHome, 'claude', session)) return true;
+  if (!isRemoteAgentWorld(world)) return false;
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(session)) return true;
+  const projects = path.posix.join(world.handle.root, remoteAgentHomeRelative('claude', configHome), 'projects');
+  try {
+    const found = await world.exec('find', [projects, '-maxdepth', '2', '-name', `${session}.jsonl`, '-print', '-quit']);
+    // find: 0 searched, 1 the directory is not there (no session was ever made in it).
+    if (found.code !== 0 && found.code !== 1) return true;
+    return found.stdout.trim().length > 0;
+  } catch { return true; }
+}
+
+/**
  * Carry a Claude Code session to another login: copy its transcript from the
  * config home of the login that made it (`from`) into the one that will resume
  * it (`to`), at the same path (the world's working directory names it), so
