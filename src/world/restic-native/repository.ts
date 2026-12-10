@@ -214,9 +214,11 @@ export class NativeRepository {
    * fetched again from the next byte to send. Yields pieces of at most
    * SLICE_BYTES, copied out of larger blobs: beyond the budget's bytes, a
    * paused consumer keeps alive only its own buffer and the one piece last
-   * yielded. `signal` aborting (or the reader returning) abandons the store
-   * reads still in flight. */
-  async *read(content: readonly string[], range: { start?: number; end?: number } = {}, signal?: AbortSignal): AsyncGenerator<Buffer> {
+   * yielded (V8 keeps it in the generator's frame even once passed on, while
+   * the reader waits). `signal` aborting (or the reader returning) abandons
+   * the store reads still in flight; `yielded` hears each piece's length. */
+  async *read(content: readonly string[], range: { start?: number; end?: number } = {}, signal?: AbortSignal,
+    yielded?: (bytes: number) => void): AsyncGenerator<Buffer> {
     const blobs: Array<{ id: string; entry: IndexEntry; size: number }> = [];
     for (const id of content) { const entry = await this.entry(id); blobs.push({ id, entry, size: blobSize(entry) }); }
     const total = blobs.reduce((sum, blob) => sum + blob.size, 0);
@@ -320,6 +322,7 @@ export class NativeRepository {
             // meanwhile, its buffers are gone and the loop fetches from `sent`.
             flight.lease.lend(() => drop(flight));
             sent += piece.length;
+            yielded?.(piece.length);
             yield piece;
             piece = undefined;
             flight.lease.keep();
@@ -337,12 +340,15 @@ export class NativeRepository {
   }
 
   /** `read` as a byte stream; `stop` ends it early (no error) and abandons
-   * the store reads in flight at once, as does `signal` aborting. */
+   * the store reads in flight at once, as does `signal` aborting. `piece()`
+   * is the length of the piece last yielded: beyond the stream's buffer and
+   * the read budget, all a paused stream keeps alive (tests measure by it). */
   stream(content: readonly string[], range: { start?: number; end?: number } = {}, signal?: AbortSignal)
-    : { stream: Readable; done: Promise<void>; stop: () => void } {
+    : { stream: Readable; done: Promise<void>; stop: () => void; piece: () => number } {
     const abort = new AbortController();
     const forward = () => stop();
-    const source = this.read(content, range, abort.signal);
+    let last = 0;
+    const source = this.read(content, range, abort.signal, (bytes) => { last = bytes; });
     const stream = Readable.from(source, { objectMode: false, highWaterMark: 1024 * 1024 });
     let stopped = false;
     const done = new Promise<void>((resolve, reject) => {
@@ -354,7 +360,7 @@ export class NativeRepository {
     void done.finally(() => signal?.removeEventListener('abort', forward)).catch(() => {});
     const stop = () => { if (!stream.destroyed) { stopped = true; abort.abort(); stream.destroy(); } };
     if (signal?.aborted) stop(); else signal?.addEventListener('abort', forward, { once: true });
-    return { stream, done, stop };
+    return { stream, done, stop, piece: () => last };
   }
 
   /** The plaintexts of blobs adjacent in one pack, read with one ranged request.

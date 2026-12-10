@@ -432,11 +432,13 @@ describe('reads in flight', () => {
       await new Promise((resolve) => setTimeout(resolve, 50));
       const real = arrayBuffers() - baseline;
       const buffered = paused.reduce((sum, { read }) => sum + read.stream.readableLength, 0);
+      const pieces = paused.reduce((sum, { read }) => sum + read.piece(), 0);
       const highWaterMark = paused[0]!.read.stream.readableHighWaterMark;
       // What is held: the budget's bytes, and per paused stream its buffer and
-      // the one piece its reader holds (the last one it buffered).
+      // the piece its reader last yielded (V8 keeps it in the generator's
+      // frame, also once passed on, while the reader waits for room).
       expect(real).toBeLessThanOrEqual(CAP + N * (highWaterMark + MiB) + 2 * MiB);
-      expect(real).toBeLessThanOrEqual(readBudget.held + buffered + N * MiB / 4 + 2 * MiB);
+      expect(real).toBeLessThanOrEqual(readBudget.held + buffered + pieces + 2 * MiB);
       // Resumed, each reads on with exact bytes (what was taken back is fetched again).
       for (const [at, { read, hash }] of paused.entries()) {
         read.stream.on('data', (chunk: Buffer) => hash.update(chunk));
