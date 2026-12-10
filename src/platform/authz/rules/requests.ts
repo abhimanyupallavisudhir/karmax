@@ -141,7 +141,7 @@ async function credential(engine: AuthorizationEngine, principal: Principal, act
     ...(item.ownerProjectId ? [{ capabilities: [PROJECT_OWNER_CAPABILITY], projectId: item.ownerProjectId }] : [])]));
 }
 
-/** A spend: a person's card is its owner's (or their authorized agent's) alone; an organization's or project's, payment:write there. */
+/** A spend: a person's card is its owner's (or their Authorizer's) alone; an organization's or project's, payment:write there. */
 async function spend(engine: AuthorizationEngine, principal: Principal, action: DecideSpend): Promise<Decision> {
   const { request, card, organizationId, verb } = action;
   const owner = card?.scope === 'user' ? card.scopeId : undefined;
@@ -168,11 +168,11 @@ async function connection(engine: AuthorizationEngine, principal: Principal, act
     const decided = await personal(engine, principal, account.ownerId, organizationId, `${account.label} account`);
     if (!decided.allow) return { ...decided, whoCanGrant: [`user:${account.ownerId}`] };
     if (decided.reasons.some((reason) => reason.rule === 'owner.avatar')) {
-      // Their authorized agent decides only what the request asks of them, as their sharing lets it, and only while they show it to the asking task's person.
+      // Their Authorizer decides only what the request asks of them, as their sharing lets it, and only while they show it to the asking task's person.
       const asker = request.taskId ? await engine.store?.taskPersonUserId(request.taskId) : undefined;
       const fits = !!request.offers?.includes(account.id) && normalizeSharing(sharing).decides === 'avatar'
         && sharingShows(normalizeSharing(sharing), account.ownerId, asker ?? undefined);
-      if (!fits) return refused([...decided.reasons, step('owner.avatar.allowed', false, `its owner's sharing doesn't let their authorized agent decide this`)],
+      if (!fits) return refused([...decided.reasons, step('owner.avatar.allowed', false, `its owner's sharing doesn't let their Authorizer decide this`)],
         undefined, [`user:${account.ownerId}`]);
     }
     return decided;
@@ -205,7 +205,7 @@ async function connection(engine: AuthorizationEngine, principal: Principal, act
   }
   // A new connection a task asked for: a person who may edit the task connects it (with their own
   // account) or turns it down; an agent may decline or ignore it as the asking task's parent (decline)
-  // or a maintainer of its project — an autonomous project's authorized agent among them.
+  // or a maintainer of its project — an autonomous project's Authorizer among them.
   if (verb === 'deny' && await parentOf(engine, principal, request.taskId))
     return allowed(step('request.parent', true, `{task:${principal.taskId}} is the asking task's parent, which may decline it`));
   const projectId = task?.projectId;

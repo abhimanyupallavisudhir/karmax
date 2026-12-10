@@ -58,7 +58,7 @@ export interface ElicitationSource {
 /** Who may answer: the person whose account it is, or whoever holds `capability` where the connection is kept. */
 export type ElicitationDeciders = { userId: string } | { capability: Capability; projectId?: string };
 
-/** Who answers this time: one of the people it asks; the authorized agent it was routed
+/** Who answers this time: one of the people it asks; the Authorizer it was routed
  * to (`avatar:<id>` agents only); or the account's policy (`auto`), when an
  * agent other than the asking task's asks for it (`requestedBy`). */
 export type ElicitationDecider = { userId: string }
@@ -96,7 +96,7 @@ export interface McpElicitation {
   policy?: ElicitationPolicy;
   /** Only the person may answer it, whatever the policy (`personOnly`). */
   personOnly?: { reason: PersonOnlyReason; fields?: string[] };
-  /** Routed to the project's authorized agent (its task id), which may answer it; people may too. */
+  /** Routed to the project's Authorizer (its task id), which may answer it; people may too. */
   route?: { avatar: string };
   /** The call stopped waiting: the agent is told when the person answers. */
   waiting?: boolean;
@@ -115,20 +115,20 @@ export interface McpElicitation {
 export interface McpElicitationView {
   id: string; taskId: string; status: McpElicitation['status']; createdAt: number;
   source: ElicitationSource; tool?: string; mode: 'form' | 'url'; message: string;
-  /** The authorized agent called in to decide it, as its card shows (avatar-decisions.ts). */
+  /** The Authorizer called in to decide it, as its card shows (avatar-decisions.ts). */
   avatarDecision?: AvatarDecision;
   /** Form mode: the message-form source the console draws. */
   form?: string;
   /** URL mode: where the person is sent, and that page's host. */
   url?: string; host?: string;
   waiting?: boolean; completed?: boolean; dismissed?: boolean; decidedBy?: string; decidedAt?: number;
-  /** How it was answered: by a person, the authorized agent, or the account's policy. */
+  /** How it was answered: by a person, the Authorizer, or the account's policy. */
   decidedAs?: 'person' | 'avatar' | 'auto';
   /** The account's answer policy now (app accounts only). */
   policy?: ElicitationPolicy;
   /** Why only the person may answer, whatever the policy. */
   personOnly?: PersonOnlyReason;
-  /** The authorized agent it was routed to (its task id). */
+  /** The Authorizer it was routed to (its task id). */
   avatar?: string;
   /** For the reader: whether they may answer, else whom it waits on. */
   mayDecide?: boolean; waitingOn?: string;
@@ -136,7 +136,7 @@ export interface McpElicitationView {
   mayAlwaysAllow?: boolean;
 }
 
-/** An agent reading or answering a card: the authorized agent it acts as (`avatar:<id>` tokens), and its own task. */
+/** An agent reading or answering a card: the Authorizer it acts as (`avatar:<id>` tokens), and its own task. */
 export interface ElicitationReader { avatarId?: string; taskId: string }
 
 export interface ElicitationDeps {
@@ -165,8 +165,8 @@ export interface AskInput {
   /** `elicitation/create` params as the server sent them. */
   params: unknown;
   waitMs?: number; signal?: AbortSignal;
-  /** The account's policy lets the authorized agent decide: `judge` names the project's
-   * authorized agent that may (or none), `call` calls it in for the card (false: it
+  /** The account's policy lets the Authorizer decide: `judge` names the project's
+   * Authorizer that may (or none), `call` calls it in for the card (false: it
    * could not be, and the people are asked). */
   avatar?: { judge(): Promise<string | undefined>; call(record: McpElicitation): Promise<boolean> };
 }
@@ -223,7 +223,7 @@ export class McpElicitations {
         // Approved automatically: nobody is asked, and the card shows it was.
         await this.decide(record, { auto: true }, 'accept');
       } else if (avatar && await input.avatar!.call(record).catch(() => false)) {
-        // The authorized agent decides; people are not alerted (the account's owner chose so), but may still answer on the card.
+        // The Authorizer decides; people are not alerted (the account's owner chose so), but may still answer on the card.
         await this.deps.emit?.({ taskId: record.taskId, type: 'mcp.elicitation-requested', ts: Date.now(), payload: {
           requestId: record.id, recipients: [], avatar, mode: request.mode, connectionId: input.source.connectionId,
           ask: `${input.source.label} asks: ${request.message.slice(0, 200)}` } });
@@ -238,7 +238,7 @@ export class McpElicitations {
     return this.wait(record, input.waitMs ?? this.deps.waitMs ?? ELICITATION_WAIT_MS, input.signal);
   }
 
-  /** An open card the authorized agent it was routed to leaves to people (its "defer",
+  /** An open card the Authorizer it was routed to leaves to people (its "defer",
    * or a call that ended without an answer: KarmaxApi.settleAvatarCalls):
    * no longer routed, and its people told. Undefined once it is answered. */
   async leaveToPeople(taskId: string, id: string): Promise<McpElicitation | undefined> {
@@ -343,7 +343,7 @@ export class McpElicitations {
   }
 
   /** The card as `reader` sees it: never an answer's values. `reader`: a
-   * person (their user id), or an agent (`{agent}`: the authorized agent it acts as, if
+   * person (their user id), or an agent (`{agent}`: the Authorizer it acts as, if
    * any, and its task), for whom `mayDecide` follows the agents' rule. */
   async view(record: McpElicitation, reader?: string | ElicitationReader): Promise<McpElicitationView> {
     const open = record.status === 'open';
@@ -351,7 +351,7 @@ export class McpElicitations {
     const may = open && reader ? await this.readerMay(record, reader) : undefined;
     const decidedAs = !record.decidedBy || record.status === 'expired' ? undefined
       : record.decidedBy === AUTO_DECIDER ? 'auto' as const : record.decidedBy.startsWith('avatar:') ? 'avatar' as const : 'person' as const;
-    // The authorized agent called in for it (avatar-decisions.ts): deciding, what it decided, or that it left it to people.
+    // The Authorizer called in for it (avatar-decisions.ts): deciding, what it decided, or that it left it to people.
     const decision = await avatarDecision(this.deps.store, { taskId: record.taskId, requestId: record.id },
       { open, ...(record.decidedBy ? { by: record.decidedBy } : {}), declined: record.status === 'declined' || record.status === 'cancelled' }).catch(() => undefined);
     return {
@@ -386,7 +386,7 @@ export class McpElicitations {
   /**
    * Why an agent may not answer this card, in plain words, or undefined when
    * it may: never the asking task's own agent (it is the party being checked);
-   * otherwise only the authorized agent the card was routed to (while the account's
+   * otherwise only the Authorizer the card was routed to (while the account's
    * policy still says so), or anyone for an approval the policy makes
    * automatic anyway.
    */
@@ -402,12 +402,12 @@ export class McpElicitations {
       return !action || action === 'accept' ? undefined
         : `${app}'s account approves automatically: an agent may only accept its request, with what tavya would send.`;
     if (agent.avatarId && record.route?.avatar === agent.avatarId)
-      return `${app}'s account no longer lets the authorized agent decide; it waits for ${await this.peopleText(record)}.`;
-    return `Only ${await this.decidersText(record)} can answer ${app}'s request: its account's answer policy is "${policy === 'avatar' ? 'Let the authorized agent decide' : 'Ask me'}"`
-      + (policy === 'avatar' && !record.route ? ', and no authorized agent that approves requests took it.' : '.');
+      return `${app}'s account no longer lets the Authorizer decide; it waits for ${await this.peopleText(record)}.`;
+    return `Only ${await this.decidersText(record)} can answer ${app}'s request: its account's answer policy is "${policy === 'avatar' ? 'Let the Authorizer decide' : 'Ask me'}"`
+      + (policy === 'avatar' && !record.route ? ', and no Authorizer that approves requests took it.' : '.');
   }
 
-  /** The people a card asks (For me, notifications); none while the authorized agent decides. */
+  /** The people a card asks (For me, notifications); none while the Authorizer decides. */
   async recipients(record: McpElicitation): Promise<string[]> {
     if (record.route) return [];
     return this.people(record);
@@ -428,15 +428,15 @@ export class McpElicitations {
     return names.length ? names.join(' or ') : record.deciders.projectId ? 'a project maintainer' : 'an organization admin';
   }
 
-  /** Whom it waits on, in words: the authorized agent it was routed to (or a person), else the people. */
+  /** Whom it waits on, in words: the Authorizer it was routed to (or a person), else the people. */
   private async decidersText(record: McpElicitation): Promise<string> {
     const people = await this.peopleText(record);
     if (!record.route) return people;
     const name = (await this.deps.store.getAvatar(record.route.avatar).catch(() => undefined))?.name;
-    return `${name ? `Authorized agent ${name}` : 'the project’s authorized agent'} (or ${people})`;
+    return `${name ? `Authorizer ${name}` : 'the project’s Authorizer'} (or ${people})`;
   }
 
-  /** What the authorized agent called in for it decided, and why (avatar-decisions.ts). */
+  /** What the Authorizer called in for it decided, and why (avatar-decisions.ts). */
   private async noteAvatar(who: ElicitationDecider, record: Pick<McpElicitation, 'taskId' | 'id'>, action: string): Promise<void> {
     if (!('avatarId' in who) || !who.taskId) return;
     await recordAvatarDecision(this.deps.store, { principal: `avatar:${who.avatarId}`, taskId: who.taskId, kind: 'agent' },
@@ -448,8 +448,8 @@ export class McpElicitations {
     if (by.startsWith('avatar:')) {
       // Called in for it: the task it decided in, and its reason.
       const maker = await decisionMaker(this.deps.store, by, record && { taskId: record.taskId, requestId: record.id }).catch(() => undefined);
-      if (maker && maker.label !== 'an authorized agent') return makerWords(maker);
-      return 'The project’s authorized agent';
+      if (maker && maker.label !== 'an Authorizer') return makerWords(maker);
+      return 'The project’s Authorizer';
     }
     return (await this.deps.store.userDisplayName(by.replace(/^user:/, ''))) ?? 'The person';
   }
@@ -466,11 +466,11 @@ export class McpElicitations {
 
   /**
    * An answer (POST /api/tasks/:id/elicitations/:elicitationId): a person who
-   * may decide it, the authorized agent it was routed to, or the account's automatic
+   * may decide it, the Authorizer it was routed to, or the account's automatic
    * policy. A form's values are checked against its schema and kept in the
    * vault until the server gets them; an automatic answer is what
    * `automaticAnswer` sends. `always` (a person, with accept): the account
-   * approves automatically from now on ("Always allow from <app>"). The authorized agent
+   * approves automatically from now on ("Always allow from <app>"). The Authorizer
    * may also `defer`: leave it to the people, who are then alerted. The agent
    * is told if its call already stopped waiting.
    */
@@ -487,7 +487,7 @@ export class McpElicitations {
       if (refusal || record.route?.avatar !== who.avatarId) throw new ElicitationError(refusal ?? `Only ${await this.decidersText(record)} can answer ${record.source.label}'s request`, 403);
     }
     if (action === 'defer') {
-      if (!('avatarId' in who)) throw new ElicitationError('Only the authorized agent it was routed to can leave a request to people', 400);
+      if (!('avatarId' in who)) throw new ElicitationError('Only the Authorizer it was routed to can leave a request to people', 400);
       const next = await this.leaveToPeople(taskId, id);
       if (!next) throw new ElicitationError('This request was already answered', 409);
       await this.noteAvatar(who, record, 'defer');

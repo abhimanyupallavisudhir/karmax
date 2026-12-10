@@ -31,7 +31,7 @@ import { CLOUD_WORLD_PROVIDERS, COMPUTER_ROUTE_DESCRIPTION, computerRouteQuery, 
 import { NO_COMPUTER_MESSAGE } from '../world/none.js';
 import { ATTENTION_REPORT_DESCRIPTION, attentionReportPath } from '../domain/attention.js';
 import { METRICS_REPORT_DESCRIPTION, metricsReportPath } from '../domain/metrics.js';
-import { isAuthorizedAgentSelector } from '../domain/authorized-agent.js';
+import { isAuthorizerSelector } from '../domain/authorizer.js';
 import { PERSON_BROWSER_DESCRIPTION, PERSON_BROWSER_PARAMETERS, PERSON_BROWSER_SHOTS, PERSON_BROWSER_UPLOAD_MAX_BYTES, uploadMediaType } from '../domain/person-browser-tool.js';
 
 /** The longest a single wait may last: a week, after which a parked world may hibernate. */
@@ -90,7 +90,7 @@ const NEW_AGENTS_PARAMETER = {
   type: 'array',
   maxItems: 8,
   description: 'Agents to call in: {provider, model?, effort?, prompt? (its instructions), resumeFrom? ({taskId, role?}: ' +
-    'fork that task agent, role default do; forking an authorized agent you may call gives the agent its authorization)}.',
+    'fork that task agent, role default do; forking an Authorizer you may call gives the agent its authorization)}.',
   items: {
     type: 'object',
     properties: {
@@ -465,7 +465,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
     parameters: { type: 'object', properties: {} },
   },
   {
-    name: 'request_connection', description: 'Request access to an app for this task. Prefer a native MCP server: pass mcp as its MCP Registry name (e.g. com.example/gmail, find one with GET /api/mcp/registry?search=) or its public HTTPS URL; Google’s own Workspace servers, not in the Registry, are https://gmailmcp.googleapis.com/mcp/v1 (likewise drivemcp, calendarmcp, docsmcp, sheetsmcp, slidesmcp, chatmcp, tasksmcp). Use toolkit (a Composio slug such as gmail or googlecalendar) only as the fallback when no suitable remote MCP server exists. The user allows an account they already connected or signs in; a Connect button appears in this task and it resumes automatically. Continue independent work; you may end your turn while it is pending, and the task resumes once it is connected. Reuse accounts from list_connections. When one falls short (the provider refuses for a missing permission or scope, or access was withdrawn), pass reconnect as its connection id instead, with why naming what is missing: its owner signs in again and the same account gets the new sign-in. A sign-in that did not finish keeps its card in the task for another try: do not request the app again because an attempt expired (a repeat only refreshes that card, answered refreshed: true). By app, tavya picks the account: this task\'s own, then its person\'s, then the project\'s, and only if none of those another member\'s that they show their organization; a person\'s own account is allowed by that person (or their authorized agent) alone. Pass connection as an account id from list_connections only when you mean that very account.' + ' ' + ASK_ONCE,
+    name: 'request_connection', description: 'Request access to an app for this task. Prefer a native MCP server: pass mcp as its MCP Registry name (e.g. com.example/gmail, find one with GET /api/mcp/registry?search=) or its public HTTPS URL; Google’s own Workspace servers, not in the Registry, are https://gmailmcp.googleapis.com/mcp/v1 (likewise drivemcp, calendarmcp, docsmcp, sheetsmcp, slidesmcp, chatmcp, tasksmcp). Use toolkit (a Composio slug such as gmail or googlecalendar) only as the fallback when no suitable remote MCP server exists. The user allows an account they already connected or signs in; a Connect button appears in this task and it resumes automatically. Continue independent work; you may end your turn while it is pending, and the task resumes once it is connected. Reuse accounts from list_connections. When one falls short (the provider refuses for a missing permission or scope, or access was withdrawn), pass reconnect as its connection id instead, with why naming what is missing: its owner signs in again and the same account gets the new sign-in. A sign-in that did not finish keeps its card in the task for another try: do not request the app again because an attempt expired (a repeat only refreshes that card, answered refreshed: true). By app, tavya picks the account: this task\'s own, then its person\'s, then the project\'s, and only if none of those another member\'s that they show their organization; a person\'s own account is allowed by that person (or their Authorizer) alone. Pass connection as an account id from list_connections only when you mean that very account.' + ' ' + ASK_ONCE,
     parameters: { type: 'object', properties: { mcp: { type: 'string' }, toolkit: { type: 'string' }, reconnect: { type: 'string', description: 'A connection id from list_connections to have signed in again.' }, connection: { type: 'string', description: 'An account id from list_connections (a person’s, usable: false) to ask for that very account.' }, why: { type: 'string' } }, required: ['why'] },
   },
   {
@@ -487,7 +487,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   {
     name: 'list_credentials',
     description:
-      'List the accounts and other vault credentials this task is authorized to use, or with query search the whole vault, including items not granted yet (granted: false; get, fill or request them by item id and the human is asked). Query words match label, domains, username and tags, e.g. "aws" or "github totp". Returns non-secret metadata: item id, label, type, domains, username, stored field names, effective use/reveal policy. Search before concluding a credential is missing: a one-time-code seed is often its own item, such as "totp/aws", with no domains. Each item says whose it is (owner: the organization, a project, or a person — you: true when it is the person this task acts for). A person\'s own item is decided by that person (or their authorized agent) alone: name it by item id only when you mean theirs; by site, the task\'s own person\'s, the project\'s and the organization\'s come before anyone else\'s. An approval not used yet shows as `once` on its item (what it covers, and when).',
+      'List the accounts and other vault credentials this task is authorized to use, or with query search the whole vault, including items not granted yet (granted: false; get, fill or request them by item id and the human is asked). Query words match label, domains, username and tags, e.g. "aws" or "github totp". Returns non-secret metadata: item id, label, type, domains, username, stored field names, effective use/reveal policy. Search before concluding a credential is missing: a one-time-code seed is often its own item, such as "totp/aws", with no domains. Each item says whose it is (owner: the organization, a project, or a person — you: true when it is the person this task acts for). A person\'s own item is decided by that person (or their Authorizer) alone: name it by item id only when you mean theirs; by site, the task\'s own person\'s, the project\'s and the organization\'s come before anyone else\'s. An approval not used yet shows as `once` on its item (what it covers, and when).',
     parameters: {
       type: 'object',
       properties: {
@@ -1067,10 +1067,10 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   {
     name: 'escalate_to_human',
     description:
-      'Ask named people, teams, or authorized agents for what only a person can give: an approval, a secret, an action in the real world, a personal decision. ' +
+      'Ask named people, teams, or Authorizers for what only a person can give: an approval, a secret, an action in the real world, a personal decision. ' +
       'For anything an agent could answer, ask with pause (needs_input, no minutes) instead; it goes to your task\'s usual input route (a sub-task\'s parent, else its Responder). ' +
       'This pauses your task at its exact stage and ends your turn. A reply resumes you, and the answer or question you end that turn with reaches them too. ' +
-      'Audience selectors: authorized-agent:<task id>, user:<id>, @team:<slug>, @creator, @maintainers, @admins, @superadmins, @owners, @project, or @all. ' +
+      'Audience selectors: authorizer:<task id>, user:<id>, @team:<slug>, @creator, @maintainers, @admins, @superadmins, @owners, @project, or @all. ' +
       'Discover valid choices with platform_request(GET, "/api/agent/escalation-targets"). ' + ASK_ONCE,
     parameters: {
       type: 'object',
@@ -1081,7 +1081,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
           items: { type: 'string' },
           maxItems: 32,
           // Required, but checked by the platform, whose refusal lists who can be asked.
-          description: 'Required. Who to ask: person/team/authorized agent selectors; any of them may answer.',
+          description: 'Required. Who to ask: person/team/Authorizer selectors; any of them may answer.',
         },
         message: {
           type: 'string',
@@ -1101,7 +1101,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
       'Notify a person only when you need them to do something; never for updates on your work. ' +
       'It leaves their list once they have read it: when you cannot go on without them, ask instead (pause with needs_input, or escalate_to_human). ' +
       'People (user:<id>, @team:<slug>, @creator, ' +
-      '@owners, @project, @maintainers, @admins, @all) and authorized agents (authorized-agent:<task id>) are notified now; agents of this task ' +
+      '@owners, @project, @maintainers, @admins, @all) and Authorizers (authorizer:<task id>) are notified now; agents of this task ' +
       '(agent:do for the main agent, agent:responder, agent:confirm, agent:agent-<n>) are called when your turn ends, in order (at once where agents work at the same time: a working agent hears it live). ' +
       'The message is said in the task conversation. `agents` calls new agents in, after `to`; each becomes the next ' +
       'agent:agent-<n> (the returned message\'s `to` names them).',
@@ -1122,7 +1122,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
       'Redirect a request you received but cannot answer yourself to people who can — the question you were asked as a ' +
       'Responder, or a request a sub-task routed to you (pass its task_id). A sub-task\'s credential, permission and app requests ' +
       'that came through you go to them with your note, the context they lack. The request waits for them instead; your own ' +
-      'work is not interrupted. Audience selectors as for notify (people, teams, authorized agents).',
+      'work is not interrupted. Audience selectors as for notify (people, teams, Authorizers).',
     parameters: {
       type: 'object',
       properties: {
@@ -1135,17 +1135,18 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   },
   {
     name: 'my_authorization',
-    description: 'What your authorization covers: level, projects/organization, the capabilities you hold and the exact ones you lack (ask for those with request_permission). Pass method and path to learn whether that platform_request would be allowed, and what to request if not, without making it. Pass capability (optionally with task_id for another task you can read, and project_id), authorized_agent_id, or request (credential:<id>, spend:<id>, permission:<id>, authorization:<id>) with verb to get why it is allowed or refused, step by step, with what is missing and who could grant it. Check here before asking a person to do something for you.',
+    description: 'What your authorization covers: level, projects/organization, the capabilities you hold and the exact ones you lack (ask for those with request_permission). Pass method and path to learn whether that platform_request would be allowed, and what to request if not, without making it. Pass capability (optionally with task_id for another task you can read, and project_id), authorizer_id, or request (credential:<id>, spend:<id>, permission:<id>, authorization:<id>) with verb to get why it is allowed or refused, step by step, with what is missing and who could grant it. Check here before asking a person to do something for you.',
     parameters: {
       type: 'object',
       properties: {
         method: { type: 'string', enum: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'] },
         path: { type: 'string', description: 'A /api/... path, with its query string, as platform_request would call it.' },
         capability: { type: 'string', description: 'Explain this capability, e.g. task:edit or use-credential:item:<id>.' },
-        task_id: { type: 'string', description: 'With capability: explain it for this task (as its next turn holds it) instead of you. With authorized_agent_id: whether this task may call it.' },
+        task_id: { type: 'string', description: 'With capability: explain it for this task (as its next turn holds it) instead of you. With authorizer_id: whether this task may call it.' },
         project_id: { type: 'string' },
-        authorized_agent_id: { type: 'string', description: 'Explain whether you (or task_id) may call this authorized agent in.' },
-        avatar_id: { type: 'string', description: 'The old name of authorized_agent_id.' },
+        authorizer_id: { type: 'string', description: 'Explain whether you (or task_id) may call this Authorizer in.' },
+        authorized_agent_id: { type: 'string', description: 'An old name of authorizer_id.' },
+        avatar_id: { type: 'string', description: 'An old name of authorizer_id.' },
         request: { type: 'string', description: 'Explain who may decide this request: credential:<id>, spend:<id>, permission:<id> or authorization:<id>.' },
         verb: { type: 'string', enum: ['approve', 'deny', 'dismiss'] },
       },
@@ -1155,7 +1156,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
     name: 'request_permission',
     description:
       `Request exact ${BRAND} capabilities and/or additional projectIds for this task. Project expansion retains existing projects and applies the task authorization in added projects. The request appears in Approval requests and is routed ` +
-      'to the selected tasks, people, teams, or authorized agents. ' + PERMISSION_ROUTING + 'Routing decides who is told: anyone who ' +
+      'to the selected tasks, people, teams, or Authorizers. ' + PERMISSION_ROUTING + 'Routing decides who is told: anyone who ' +
       'holds the requested capabilities across the expanded scope may approve it, told or not. Do not request wildcards. An approval or denial resumes the task. '
       + REQUEST_FOR_TASK + ' ' + ASK_ONCE,
     parameters: {
@@ -1176,7 +1177,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
           items: { type: 'string' },
           minItems: 1,
           maxItems: 32,
-          description: 'Task/person/team/authorized agent selectors; any selected capable principal may decide. Omit to ask the nearest who can grant it.',
+          description: 'Task/person/team/Authorizer selectors; any selected capable principal may decide. Omit to ask the nearest who can grant it.',
         },
         reason: {
           type: 'string',
@@ -1450,7 +1451,7 @@ export function platformToolHandlers(
   };
   /** `pause`'s needs-input fields: who to ask, what, and how loudly. Routes are
    * checked against the ones escalate_to_human offers, so a typo cannot park the
-   * task on an ask nobody receives. Authorized agents answer through escalate_to_human. */
+   * task on an ask nobody receives. Authorizers answer through escalate_to_human. */
   const pauseInput = async (args: any): Promise<AgentWait['needsInput']> => {
     const asked = args?.message !== undefined || args?.audience !== undefined || args?.urgency !== undefined;
     if (args?.needs_input !== true) {
@@ -1468,8 +1469,8 @@ export function platformToolHandlers(
         .map((selector: unknown) => String(selector).trim()).filter(Boolean))] as string[];
       if (!audience.length) throw new Error('audience must name at least one person or team');
       if (audience.length > 32) throw new Error('at most 32 audience selectors may be used');
-      const avatars = audience.filter(isAuthorizedAgentSelector);
-      if (avatars.length) throw new Error(`${avatars.join(', ')}: ask an authorized agent with escalate_to_human`);
+      const avatars = audience.filter(isAuthorizerSelector);
+      if (avatars.length) throw new Error(`${avatars.join(', ')}: ask an Authorizer with escalate_to_human`);
       if (ctx.platformRequest) {
         const targets = await platformRequest('GET', '/api/agent/escalation-targets') as {
           users?: Array<{ selector: string }>; teams?: Array<{ selector: string }>; special?: Array<{ selector: string }>;

@@ -740,10 +740,10 @@ integration('PostgreSQL cutover', () => {
     } finally { (await store.close()); }
   });
 
-  it('pools an authorized agent’s forks with it, not the tasks it only approved', async () => {
+  it('pools an Authorizer’s forks with it, not the tasks it only approved', async () => {
     const store = (await Store.create(url!));
     try {
-      const project = (await store.createProject('Postgres authorized agent pool'));
+      const project = (await store.createProject('Postgres Authorizer pool'));
       const create = (title: string, params: Record<string, unknown>) => store.createTask({ projectId: project.id, title,
         workflow: 'just-do', workflowVersion: '1.0.0', params: { prompt: title, ...params } });
       const avatar = await create('Atlas', { draft: true, avatar: { callableBy: ['@project'] } });

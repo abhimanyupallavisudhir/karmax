@@ -38,7 +38,7 @@ export async function updateTodos(request: PlatformRequester, taskId: string, ra
       // form read as `done: false`, and its asker told the person it was waiting under Needs you).
       kind ? { id, kind, section: 'you', title, ...(replaced ? { replacedBy: (replaced as { by?: string }).by ?? '' } : withdrawn ? { withdrawn: true } : { done }),
         ...(dismissed ? { notNow: true } : {}), ...(waitingOn ? { waitingOn } : {}),
-        // An authorized agent called in to decide it (task #1205): which task, and why.
+        // An Authorizer called in to decide it (task #1205): which task, and why.
         ...(avatarDecision ? { avatar: avatarDecisionWords(avatarDecision as AvatarDecision) } : {}), readOnly: true }
         : { id, section, title, ...(body ? { body } : {}), ...(status ? { status } : section === 'you' ? { done } : {}),
           ...(group ? { group } : {}), ...(note ? { note } : {}), ...(waitsOn ? { waits_on: waitsOn } : {}), ...(task ? { task } : {}),

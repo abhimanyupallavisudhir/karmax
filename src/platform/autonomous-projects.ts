@@ -22,12 +22,12 @@ export const AUTONOMOUS_JUDGE_AVATAR = { ...JUDGE_AVATAR, callableBy: [EVERYONE]
 
 /**
  * Make a project run itself (wiki features/autonomy). Everything goes through
- * the caller's own authority, as if they had filled in the forms: the authorized agent
- * is a task they save as authorized agent (refused, like any task, when they cannot grant
+ * the caller's own authority, as if they had filled in the forms: the Authorizer
+ * is a task they save as Authorizer (refused, like any task, when they cannot grant
  * its authorization), the Task defaults are theirs to write, the wiki page is
  * written through the wiki API, and the co-ordinator is a draft they then run.
  *
- * - **Authorized agent**: the Task store's (src/domain/judge.ts, `JUDGE_TEMPLATE_ID`)
+ * - **Authorizer**: the Task store's (src/domain/judge.ts, `JUDGE_TEMPLATE_ID`)
  *   — the same install a person makes from the store. A project's holds
  *   Project maintainer on this project and every vault credential; an
  *   organization's, Super-administrator of the organization. Callable by
@@ -42,7 +42,7 @@ export const AUTONOMOUS_JUDGE_AVATAR = { ...JUDGE_AVATAR, callableBy: [EVERYONE]
  *   wiki, or the organization's for an organization (skipped when the
  *   organization already has one).
  * - **Co-ordinator:** the project's CEO (src/platform/ceo.ts): its untouched
- *   draft is replaced by one holding the same authority as the authorized agent.
+ *   draft is replaced by one holding the same authority as the Authorizer.
  *
  * Idempotent: a project already set up returns what it has.
  */
@@ -74,7 +74,7 @@ export async function setUpAutonomy(
     return written?.budget;
   };
   try {
-    // The judge is the Task store's authorized agent: it approves requests
+    // The judge is the Task store's Authorizer: it approves requests
     // (src/platform/judge.ts). One the project already took from the store is
     // the one: given all of this authority (by the caller, as any grant), its
     // duty on, and the autonomous words while its own are untouched.
@@ -96,7 +96,7 @@ export async function setUpAutonomy(
     const budgeted = await defaultBudget(store, tokens, token, projectId, organizationId, scope);
 
     // The co-ordinator is the project's CEO. One nobody has touched yet is
-    // replaced by one holding the same authority as the authorized agent, with its budget
+    // replaced by one holding the same authority as the Authorizer, with its budget
     // (the default above) as the pool of everything it starts; one someone has
     // already written to or started is theirs, and stays as it is.
     const ceo = await ensureCeo(deps, projectId);
@@ -128,7 +128,7 @@ export async function setUpAutonomy(
   } catch (error) {
     if (budgetWritten) await store.setSettings(budgetWritten.scopeKey, 'payments', budgetWritten.previous).catch(() => undefined);
     if (routesBefore) await store.setSettings(projectId, COMMON_SETTINGS_WORKFLOW, routesBefore).catch(() => undefined);
-    // Nothing half made is left behind: the authorized agent it installed goes, its
+    // Nothing half made is left behind: the Authorizer it installed goes, its
     // routes back as they were, and so do the drafts, so a retry starts clean.
     if (installedJudge) {
       await removeJudge(store, projectId, installedJudge).catch(() => undefined);
@@ -188,7 +188,7 @@ async function hasPage(api: KarmaxApi, token: string, scope: 'project' | 'organi
   return !!(read && 'page' in read && read.page);
 }
 
-/** What a project was set up with, while its authorized agent and co-ordinator still exist. */
+/** What a project was set up with, while its Authorizer and co-ordinator still exist. */
 export async function projectAutonomy(store: Store, projectId: string): Promise<ProjectAutonomy | undefined> {
   const raw = await store.kvGet(AUTONOMY_KEY(projectId));
   if (!raw) return undefined;

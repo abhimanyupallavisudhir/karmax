@@ -17,7 +17,7 @@ import { VaultItems } from '../src/autonomy/vault-items.js';
 
 /**
  * An autonomous project (wiki features/autonomy): nobody is asked anything.
- * One authorized agent holding the project's full authority approves requests, the
+ * One Authorizer holding the project's full authority approves requests, the
  * Responder and the Reviewer are plain agents, a `default` wiki page says
  * there is no human, and a permanent co-ordinator draft — holding the same
  * authority — waits to be run.
@@ -62,12 +62,12 @@ async function agentToken(f: Awaited<ReturnType<typeof fixture>>, taskId: string
 const stored = (params: Record<string, unknown>) => params._authorization as { principal?: string; level?: string; scope?: string; projectIds?: string[]; capabilities?: string[] };
 
 describe('autonomous project', () => {
-  it('sets up an authorized agent with the project’s full authority that approves requests, plain agent Responder and Reviewer, a $50 budget and a co-ordinator draft', async () => {
+  it('sets up an Authorizer with the project’s full authority that approves requests, plain agent Responder and Reviewer, a $50 budget and a co-ordinator draft', async () => {
     const f = await fixture();
     const autonomy = await f.api.makeAutonomous(f.owner, f.project.id);
     expect(autonomy).toMatchObject({ scope: 'project', wikiPage: { scope: 'project', path: AUTONOMY_WIKI_PATH } });
 
-    // The authorized agent: the most a project grant reaches — Project maintainer here — and every vault credential.
+    // The Authorizer: the most a project grant reaches — Project maintainer here — and every vault credential.
     const avatar = (await f.store.getTask(autonomy.avatarTaskId))!;
     // Every task may call it — tavya's own too: nobody else is there to ask — but only to decide requests.
     expect(avatar.params.avatar).toEqual({ callableBy: ['@everyone'], roles: ['confirm'] });
@@ -111,7 +111,7 @@ describe('autonomous project', () => {
     expect((await f.store.listAvatars(f.project.id))).toHaveLength(1);
   });
 
-  it('gives every task of the project — a developer’s too — a plain agent Responder and Reviewer, and nobody the authorized agent to direct, answer or review with', async () => {
+  it('gives every task of the project — a developer’s too — a plain agent Responder and Reviewer, and nobody the Authorizer to direct, answer or review with', async () => {
     const f = await fixture();
     const autonomy = await f.api.makeAutonomous(f.owner, f.project.id);
     const common = (await f.store.getSettings(f.project.id, '__common__'))!;
@@ -173,7 +173,7 @@ describe('autonomous project', () => {
       projectId: f.project.id, organizationId: 'org_personal', ceiling: held, grantorCaps: held })).token;
     const grantors = await f.api.permissionGrantorsFor(agent, { capabilities: ['review:approve'] });
     expect(grantors.avatars.map((avatar) => avatar.id)).toEqual([autonomy.avatarTaskId]);
-    expect(grantors.default).toBe(`authorized-agent:${autonomy.avatarTaskId}`);
+    expect(grantors.default).toBe(`authorizer:${autonomy.avatarTaskId}`);
     await f.api.updateArmedParams(f.owner, autonomy.avatarTaskId, { avatar: { callableBy: ['@project'], roles: ['responder', 'confirm'] } }, { keepArmed: false });
     expect((await f.api.permissionGrantorsFor(agent, { capabilities: ['review:approve'] })).avatars).toEqual([]);
     await expect(f.api.requestPermission(agent, { capabilities: ['review:approve'], reason: 'Approve the fix',
@@ -188,7 +188,7 @@ describe('autonomous project', () => {
     expect(await f.store.getSettings(f.project.id, 'payments')).toEqual({ budget: 0, currency: 'eur' });
   });
 
-  it('sends a permission request it can grant to the authorized agent, which decides it in a fork of its own', async () => {
+  it('sends a permission request it can grant to the Authorizer, which decides it in a fork of its own', async () => {
     const f = await fixture();
     const autonomy = await f.api.makeAutonomous(f.owner, f.project.id);
     const task = await f.api.createTask(await f.tokenFor('dev'), { projectId: f.project.id, prompt: 'Merge the release', draft: true });
@@ -197,12 +197,12 @@ describe('autonomous project', () => {
     const agent = await agentToken(f, task.id, 'dev');
     const asked = await f.api.requestPermission(agent, { capabilities: ['review:approve'], reason: 'Approve my own release review' });
     expect(asked).toMatchObject({ status: 'needs_approval', audience: [`avatar:${autonomy.avatarTaskId}`] });
-    const decider = (await f.store.listTasks(f.project.id)).find((candidate) => candidate.params?._avatarRole === 'decide' && candidate.title.startsWith('Authorized agent: Let '))!;
+    const decider = (await f.store.listTasks(f.project.id)).find((candidate) => candidate.params?._avatarRole === 'decide' && candidate.title.startsWith('Authorizer: Let '))!;
     expect(decider.params).toMatchObject({ _avatarRole: 'decide', 'agent:do': { resumeFrom: { taskId: autonomy.avatarTaskId } } });
     expect(String(decider.params.prompt)).toMatch(/Approve my own release review/);
   });
 
-  it('sends a vault request to the authorized agent when it may approve it: a project’s authorized agent for the project’s own items, an organization’s for all', async () => {
+  it('sends a vault request to the Authorizer when it may approve it: a project’s Authorizer for the project’s own items, an organization’s for all', async () => {
     for (const scope of ['project', 'organization'] as const) {
       const f = await fixture();
       await f.api.makeAutonomous(f.owner, f.project.id, scope);
@@ -211,7 +211,7 @@ describe('autonomous project', () => {
       const own = await vault.save({ type: 'note', label: 'Shop admin', domains: ['shop.example'], ownerProjectId: f.project.id, policy: { use: 'ask', reveal: 'ask' } });
       const task = await f.api.createTask(f.owner, { projectId: f.project.id, prompt: 'Refund the order', draft: true });
       const agent = await agentToken(f, task.id, 'owner');
-      const deciders = async () => (await f.store.listTasks(f.project.id)).filter((candidate) => candidate.params?._avatarRole === 'decide' && /^Authorized agent: (#\d+|a task) may (use|see) /.test(candidate.title));
+      const deciders = async () => (await f.store.listTasks(f.project.id)).filter((candidate) => candidate.params?._avatarRole === 'decide' && /^Authorizer: (#\d+|a task) may (use|see) /.test(candidate.title));
       await f.api.routeCredentialRequest(agent, { id: 'vreq_1', taskId: task.id, itemId: shared.id, mode: 'use', status: 'pending',
         why: 'to refund order 42', createdAt: Date.now() });
       if (scope === 'project') expect(await deciders()).toEqual([]);
@@ -224,14 +224,14 @@ describe('autonomous project', () => {
     }
   });
 
-  it('sends a task’s app connection request to a project’s authorized agent, which may connect it as the project’s own or decline it', async () => {
+  it('sends a task’s app connection request to a project’s Authorizer, which may connect it as the project’s own or decline it', async () => {
     const f = await fixture();
     await f.api.makeAutonomous(f.owner, f.project.id);
     const task = await f.api.createTask(f.owner, { projectId: f.project.id, prompt: 'Answer the shop’s mail', draft: true });
     const agent = await agentToken(f, task.id, 'dev');
     await f.api.routeConnectionRequest(agent, { id: 'conn_1', organizationId: 'org_personal', toolkit: 'gmail', label: 'gmail', projectIds: [],
       taskId: task.id, why: 'to answer customers', status: 'requested', createdAt: Date.now(), updatedAt: Date.now() });
-    const decider = (await f.store.listTasks(f.project.id)).find((candidate) => candidate.params?._avatarRole === 'decide' && /^Authorized agent: (#\d+|a task) may connect /.test(candidate.title))!;
+    const decider = (await f.store.listTasks(f.project.id)).find((candidate) => candidate.params?._avatarRole === 'decide' && /^Authorizer: (#\d+|a task) may connect /.test(candidate.title))!;
     expect(decider.params).toMatchObject({ _avatarRole: 'decide' });
     const prompt = String(decider.params.prompt);
     expect(prompt).toMatch(/gmail/);
@@ -259,7 +259,7 @@ describe('autonomous project', () => {
     f.api.saveWikiPageResolved = async () => { throw new Error('wiki offline'); };
     await f.store.setSettings(f.project.id, '__common__', { otherAttempts: 'keep' });
     await expect(f.api.makeAutonomous(f.owner, f.project.id)).rejects.toThrow('wiki offline');
-    // Only the project's own CEO is left, as untouched as it was: no authorized agent, and no CEO with its authority.
+    // Only the project's own CEO is left, as untouched as it was: no Authorizer, and no CEO with its authority.
     const left = (await f.store.listTasks(f.project.id)).filter((task) => task.params.avatar || task.params.coordinator);
     expect(left).toHaveLength(1);
     expect(await untouchedCeoDraft(f.store, left[0]!)).toBe(true);
@@ -270,7 +270,7 @@ describe('autonomous project', () => {
 });
 
 describe('autonomous organization', () => {
-  it('gives its co-ordinator project an organization-wide Super-administrator authorized agent and the organization wiki the page', async () => {
+  it('gives its co-ordinator project an organization-wide Super-administrator Authorizer and the organization wiki the page', async () => {
     const f = await fixture();
     const autonomy = await f.api.makeAutonomous(f.owner, f.project.id, 'organization');
     expect(autonomy.wikiPage).toEqual({ scope: 'organization', path: AUTONOMY_WIKI_PATH });

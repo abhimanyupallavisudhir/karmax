@@ -177,7 +177,7 @@ import { CodexHistoryError } from '../agent/codex-history.js';
 import { importWithPanagent, reuseNativeImport, stableImportSessionId, looksLikeConversationUrl, publicConversationShare, type PanagentSource } from '../agent/panagent.js';
 import { SHARE_APPS } from '../agent/conversation-shares.js';
 import { publicShare, publicConversationHtml } from '../gateway/conversation-sharing.js';
-import { carryClaudeSession, hostHoldsSession, remoteAgentHomeRelative, isRemoteAgentWorld, materializeRemoteSession, prewarmRemoteAgentHome, readRemoteImport, RemoteAgentCliUnavailable } from '../agent/remote-process.js';
+import { carryClaudeSession, claudeHomeHoldsSession, hostHoldsSession, remoteAgentHomeRelative, isRemoteAgentWorld, materializeRemoteSession, prewarmRemoteAgentHome, readRemoteImport, RemoteAgentCliUnavailable } from '../agent/remote-process.js';
 import { checkWorldDisk, diskNotice, diskRatio, diskWasFull, DISK_REARM_RATIO, DISK_WARN_RATIO, isDiskFullMessage, largestWorldPaths,
   outOfDiskMessage, worldUsage, type DiskCheck } from '../world/disk.js';
 import { ComputerUnfit, DISK_CANNOT_HOLD_DATA, computerLimits, diskGrowsAtStart, diskHolding, providerLabel, type ComputerLimits } from '../domain/computer-limits.js';
@@ -415,6 +415,9 @@ interface StoppedTurn {
   at: number;
   reason?: 'compute' | 'provider';
   detail?: string;
+  /** The config home of the login the stopped turn ran on, which holds its
+   * session ('(profile)' for none): the continuation may be leased another. */
+  home?: string;
 }
 const stoppedTurnKey = (taskId: string, speaker: string) => `turn-stopped:${taskId}:${speaker}`;
 
@@ -929,7 +932,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
     return `\nThe other attempts:\n${lines.join('\n')}\nCompare them before choosing: get_conversation(task_id) shows an attempt's conversation, and import_task_branch(task_id) fetches its branch so you can diff it against this one.`;
   };
   /** The agent spec a Responder's or Reviewer's turn runs with. A task keeps
-   * the routes it was made with; one forking the project's authorized agent (made while
+   * the routes it was made with; one forking the project's Authorizer (made while
    * it still answered and reviewed, before 2026-12-02), or any task that is
    * gone, runs as the role's default agent — the plain agent its project's
    * routes now are (wiki features/avatars § The judge) — rather than a fork
@@ -2017,7 +2020,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       approvedProjectIds?: string[];
     } | undefined;
     // Projects approved for it by someone not acting for its person (an
-    // authorized agent, another person) widen where it acts, as its person's (task #1307).
+    // Authorizer, another person) widen where it acts, as its person's (task #1307).
     const approvedProjects = !agentAuthorization && !avatar ? storedAuthorization?.approvedProjectIds ?? [] : [];
     const ownReach = storedAuthorization?.scope === 'projects' && storedAuthorization.projectIds?.length
       ? storedAuthorization.projectIds : [args.task.projectId];
@@ -2081,7 +2084,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       // its having none) with it: every re-authorization re-makes or drops it
       // there, while the workflow input keeps the one the task started with.
       // That one only stands in for a task stored with no authorization at all
-      // (tavya-error 4d13b46f42765a30, task #1307: an authorized agent widened #1269 to
+      // (tavya-error 4d13b46f42765a30, task #1307: an Authorizer widened #1269 to
       // more projects and dropped its delegation; the frozen one, for the
       // first project only, refused every turn).
       delegationId: avatar ? undefined : agentAuthorization ? agentAuthorization.delegationId
@@ -2110,7 +2113,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
     // A turn acting for a person holds what came from them only while they still do: every check of
     // it asks again (TokenAuthority.check, `personBound`). What others gave it — approved permissions and
     // credentials, what it holds that its person did not hold even now — is kept
-    // for the turn. An authorized agent's fork, or a task an authorized agent authorized, is bounded by the authorized agent instead.
+    // for the turn. An Authorizer's fork, or a task an Authorizer authorized, is bounded by the Authorizer instead.
     let beyondPerson: string[] | undefined;
     if (!avatar && !authorizingAvatarId && mintScope.delegationId && deps.authorization && deps.tokens) {
       const person = (await deps.tokens.delegationIdentity(mintScope.delegationId))?.humanUserId;
@@ -3754,6 +3757,9 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       // reached the conversation meanwhile (a person's message ending the wait)
       // follows the notice, so it is read now, not after the continued work.
       let stoppedResumed: { seen: number } | undefined;
+      // The config home of the login that made `session`, when it may be another
+      // than this turn's: the session is carried here (below), else dropped.
+      let sessionHome = args.sessionHome;
       if (!resumedActivityAttempt) {
         let stopped: StoppedTurn | undefined;
         for (const key of [stoppedTurnKey(args.taskId, speaker), `compute-stopped:${args.taskId}:${speaker}`]) {
@@ -3766,6 +3772,10 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           catch { restoredJournal = undefined; }
           session = stopped.session;
           hbSession = stopped.session;
+          // Its session is in the home of the login the stopped turn ran on; the
+          // wait may have ended on another (tavya-error e3bd1d135d18dce3). A
+          // record from before it names none: the workflow's, as before.
+          sessionHome = stopped.home ?? sessionHome;
           liveChannel = false;
           deliveredMessages = 0;
           const read = Math.min(Math.max(Number(stopped.seen) || 0, restoredJournal?.delivered ?? 0), messages.length);
@@ -4309,23 +4319,43 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       // login (Claude Code's are plain files on this host, nothing in them the
       // login's own), else it is started afresh as before. A Codex thread is
       // not carried: its reasoning items are encrypted for the account.
-      if (session && !fork && args.sessionHome) {
-        const carried = profile.provider === 'claude' && !apiRail && !isMessagesSession(session)
-          && !!resolvedAuth?.configHome && args.sessionHome !== '(profile)'
-          && carryClaudeSession(args.sessionHome, resolvedAuth.configHome, session);
-        (await record(args.taskId, 'session.carried', { role: args.role, ...(sharedConversation ? { participant: speaker } : {}),
-          session, carried, ...(schedulingAccount ? { account: schedulingAccount } : {}) }));
-        if (!carried) {
-          session = undefined;
-          messages = ownView;
-          deliveredMessages = 0;
-        }
-      }
-      if (session && !fork && profile.provider === 'claude' && (isMessagesSession(session) !== apiRail
-        || (apiRail && !messagesSessionExists(session)))) {
+      // A session this turn cannot resume: the agent starts a fresh one with the
+      // whole conversation (or, long-running, a briefing: planned below), never
+      // the continuation notice of a turn it no longer holds.
+      const dropSession = () => {
         session = undefined;
+        hbSession = undefined;
         messages = ownView;
         deliveredMessages = 0;
+        resumedActivityAttempt = false;
+        stoppedResumed = undefined;
+        liveChannel = true;
+      };
+      if (session && !fork && sessionHome && sessionHome !== (resolvedAuth?.configHome ?? '(profile)')) {
+        const carried = profile.provider === 'claude' && !apiRail && !isMessagesSession(session)
+          && !!resolvedAuth?.configHome && sessionHome !== '(profile)'
+          && carryClaudeSession(sessionHome, resolvedAuth.configHome, session);
+        (await record(args.taskId, 'session.carried', { role: args.role, ...(sharedConversation ? { participant: speaker } : {}),
+          session, carried, ...(schedulingAccount ? { account: schedulingAccount } : {}) }));
+        if (!carried) dropSession();
+      }
+      if (session && !fork && profile.provider === 'claude' && (isMessagesSession(session) !== apiRail
+        || (apiRail && !messagesSessionExists(session)))) dropSession();
+      // Whatever led here, Claude Code resumes a session only from its login's
+      // home (the host's copy, or the sandbox's for that login): one neither
+      // holds fails at once with "No conversation found with session ID", and
+      // the task would stop for a person who can do nothing but the same again.
+      // Start afresh instead, and say so (tavya-error e3bd1d135d18dce3).
+      if (session && !fork && profile.provider === 'claude' && !apiRail && !isMessagesSession(session)
+        && resolvedAuth?.configHome && loginCli !== 'sandbox'
+        && !(await claudeHomeHoldsSession(world, resolvedAuth.configHome, session))) {
+        (await record(args.taskId, 'session.missing', { role: args.role, ...(sharedConversation ? { participant: speaker } : {}),
+          session, ...(schedulingAccount ? { account: schedulingAccount } : {}) }));
+        (await record(args.taskId, 'agent.activity', { id: 'session-missing', kind: 'status', phase: 'completed',
+          title: "Started a new session: the agent's last one was not on this login",
+          role: args.role, ...(sharedConversation ? { participant: speaker } : {}), attempt: activityAttempt, workflowRunId,
+          ...((args.agentTurnId ?? legacyAgentTurnId) ? { turnId: args.agentTurnId ?? legacyAgentTurnId } : {}) }));
+        dropSession();
       }
 
       // A login of a task without a computer: its sandbox (the task's own,
@@ -5215,7 +5245,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
                 onSpend: async (req: any, outcome: any) => {
                   await record(args.taskId, 'spend.requested', { ...req, status: outcome.status, reason: outcome.reason,
                     ...(outcome.requestId ? { requestId: outcome.requestId } : {}), ...(outcome.ownerUserId ? { ownerUserId: outcome.ownerUserId } : {}) });
-                  // A person's card asks its owner (or their authorized agent): the gateway routes it (wiki features/personal-items § Cards).
+                  // A person's card asks its owner (or their Authorizer): the gateway routes it (wiki features/personal-items § Cards).
                   if (outcome.ownerUserId && outcome.status === 'needs_approval' && outcome.requestId && token)
                     await turnPlatformRequest({ token, method: 'POST', path: `/api/payments/requests/${encodeURIComponent(outcome.requestId)}/route`, signal })
                       .catch(async (error: unknown) => { await record(args.taskId, 'spend.route-failed', { requestId: outcome.requestId, error: error instanceof Error ? error.message : String(error) }); });
@@ -5416,7 +5446,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           const record: StoppedTurn = { role: args.role, session: session_, baseSession: args.session ?? null,
             journalKey: turnSessionKey ? `${turnSessionKey}:journal` : undefined,
             seen: Math.max(stoppedResumed?.seen ?? args.messages.length, restoredJournal?.delivered ?? 0), at: Date.now(),
-            reason, ...(detail ? { detail } : {}) };
+            reason, ...(detail ? { detail } : {}), home: resolvedAuth?.configHome ?? '(profile)' };
           (await store.kvSet(stoppedTurnKey(args.taskId, speaker), JSON.stringify(record)));
         };
         if (computeStop.signal.aborted && !signal?.aborted) {

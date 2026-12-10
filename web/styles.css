@@ -4464,7 +4464,7 @@ html[data-theme="dark"] .github-signin-btn:active,
 .tf-judge-duties label { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; }
 .tf-judge-duties input { width: auto; margin: 0; padding: 0; }
 .avatar-chip { color: var(--accent); }
-/* An authorized agent at work on a request (avatarDecisionHtml): its ✦ and a few words,
+/* An Authorizer at work on a request (avatarDecisionHtml): its ✦ and a few words,
    no pill — a status, its glyph coloured by whose move it is: accent while it
    decides (nobody's: it carries on by itself), green or red once it has, amber
    when the request is a person's again. The words link the task it decides in;
@@ -4478,7 +4478,7 @@ a.avatar-decision-link:focus-visible { outline: 2px solid var(--accent); outline
 .avatar-decision[data-state="approved"] .avatar-decision-mark { color: var(--merged); }
 .avatar-decision[data-state="denied"] .avatar-decision-mark { color: var(--danger); }
 .avatar-decision[data-state="stopped"] .avatar-decision-mark { color: var(--working); }
-/* Deciding: the star turns, slowly, while the authorized agent reads the task. */
+/* Deciding: the star turns, slowly, while the Authorizer reads the task. */
 .avatar-decision[data-state="deciding"] .avatar-decision-mark { animation: avatar-deciding 2.4s ease-in-out infinite; }
 @keyframes avatar-deciding { 0%, 100% { transform: rotate(0deg) scale(1); opacity: 1; } 50% { transform: rotate(90deg) scale(.8); opacity: .55; } }
 @media (prefers-reduced-motion: reduce) { .avatar-decision[data-state="deciding"] .avatar-decision-mark { animation: none; } }
@@ -4490,7 +4490,7 @@ a.avatar-decision-link:focus-visible { outline: 2px solid var(--accent); outline
 .todo-item > .avatar-decision.compact { flex-basis: 100%; padding-left: 21px; }
 .todo-ov-row .avatar-decision.compact { margin-top: 3px; }
 /* Permanent co-ordinator (wiki features/coordinator): the form's last row,
-   shaped like the authorized agent's; its interval sits on the same line. */
+   shaped like the Authorizer's; its interval sits on the same line. */
 .tf-coordinator .form-row { display: flex; flex-direction: column; gap: 10px; padding: 10px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface-2); }
 .tf-coordinator-line { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; }
 .tf-coordinator-toggle { display: inline-flex; align-items: center; gap: 6px; font-size: var(--fs-12); font-weight: 600; color: var(--ink-2); cursor: pointer; }

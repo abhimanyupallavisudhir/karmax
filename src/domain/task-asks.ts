@@ -321,7 +321,7 @@ export interface RequestRecord {
   dismissRoute?: TodoRoute;
   /** Its answers, when the reader may give them on the item itself. */
   actions?: TodoAction[];
-  /** The authorized agent called in to decide it (src/platform/avatar-decisions.ts). */
+  /** The Authorizer called in to decide it (src/platform/avatar-decisions.ts). */
   avatarDecision?: import('./avatar-decision.js').AvatarDecision;
 }
 

@@ -24,7 +24,7 @@ export interface TaskAuthority {
 type StoredAuthorization = Partial<TaskAuthority> & { principal?: string; level?: string; heldBack?: Capability[];
   /** A sub-task's projects approved beyond its parent's scope (`request_permission`). */
   addedProjectIds?: string[];
-  /** Projects approved for it by someone not acting for its person — an authorized agent, another person — which it
+  /** Projects approved for it by someone not acting for its person — an Authorizer, another person — which it
    * reaches beyond its own selection, still acting for its person (KarmaxApi.approveProjectsForPerson, task #1307). */
   approvedProjectIds?: string[] };
 
@@ -39,7 +39,7 @@ const scopeOf = (from: Partial<TaskAuthority> | undefined) => ({
  * same selection today. Delegations no longer expire (domain/delegation-expiry.ts),
  * so this is what bounds them: removing someone from a project or organization,
  * or lowering their role, narrows every task they authorized at its next turn,
- * a grant saved without a level too. Anything else (an authorized agent's) is unchanged.
+ * a grant saved without a level too. Anything else (an Authorizer's) is unchanged.
  *
  * Vault credentials (`use-credential:…`) are layered on top of a level when a
  * task is granted (KarmaxApi.applyCredentialGrants), never part of its package,
