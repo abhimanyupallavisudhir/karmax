@@ -14,7 +14,11 @@ else:
     frames = [(f'{(int(f[:5]) - 1) * step:6.2f}s', os.path.join(tmp, f)) for f in sorted(os.listdir(tmp))]
 def read(item):
     label, path = item
-    text = subprocess.run(['tesseract', path, '-', '--psm', '11'], capture_output=True, text=True).stdout
+    try:  # one OpenMP thread per worker: parallel tesseracts with their own thread pools stall each other
+        text = subprocess.run(['tesseract', path, '-', '--psm', '11'], capture_output=True, text=True, timeout=180,
+                              env={**os.environ, 'OMP_THREAD_LIMIT': '1'}).stdout
+    except subprocess.TimeoutExpired:
+        return label, ['UNREAD (tesseract timed out)']
     return label, [l.strip() for l in text.splitlines() if BANNED.search(l)]
 hits = 0
 with cf.ThreadPoolExecutor(jobs) as pool:
