@@ -1875,7 +1875,7 @@ describe('gateway HTTP API (real server end-to-end)', () => {
       const tasks = all.filter((task: any) => !task.params?.coordinator);
       expect(tasks.map((task: any) => ({ title: task.title, template: task.params?.template, armed: task.params?.triggerState,
         confirm: task.params?.confirm })), `new project via ${path}`)
-        .toEqual([{ title: 'Repair GitHub workflow {{workflow}}', template: 'repair-github-workflow', armed: 'armed',
+        .toEqual([{ title: 'Repair failed deploys', template: 'repair-github-workflow', armed: 'armed',
           // As the store installs it: an agent reviews its fix, nobody waits on it.
           confirm: { layers: [{ kind: 'agent', maxRevisions: 3 }] } }]);
       const store: any = await fetch(`${base}/api/projects/${project.id}/task-store`, { headers: auth() }).then((r) => r.json());

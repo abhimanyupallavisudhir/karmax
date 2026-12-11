@@ -16,7 +16,8 @@ export interface TaskHeader extends TaskNumber { id: string; title: string; proj
   /** Set when the row is a pull request of its task (SPEC §11.1): the header is its task's. */
   pullRequest?: { taskId: string; checkout: string } }
 import { CEO_PROJECT_NAME, LEGACY_CEO_PROJECT_NAME, RESERVED_PROJECT_SLUGS } from '../domain/coordinator.js';
-import { forkSourceId, isDerivedTaskTitle } from '../domain/task-title.js';
+import { forkSourceId, isDerivedTaskTitle, taskNaming } from '../domain/task-title.js';
+import { STORE_TASKS } from '../domain/task-store.js';
 import { parseTaskStart, startComputer, startParamsKey, type TaskStart } from '../domain/task-start.js';
 import { ANY_PROVIDER, applyComputer, normalizeComputer, LOCAL_WORLD_KINDS, runsOnHost, defaultLoginSandboxes, type ComputerSpec,
   QUOTED_MAX_PRICE_SINCE, pricesSeen, quotedMaxPrices, withoutMaxPrice } from '../domain/computer.js';
@@ -133,7 +134,7 @@ import { BookmarkLimitError, type BookmarkRow } from '../domain/bookmarks.js';
 import { askDismissalsKey, readAskDismissals, waitSignature } from '../domain/task-asks.js';
 import { normalizeFollowUpTriggers, taskUnstarted, type FollowUpTrigger } from '../domain/triggers.js';
 import { EVENT_RETENTION_MS as PROJECT_EVENT_RETENTION_MS, EVENT_DISTINCT_VALUES, EVENT_OCCURRENCE_BYTES, EVENT_RECENT_OCCURRENCES,
-  boundEventPayload, valuesAtPath, type EventFollow, type EventOccurrence, type KeyedRun, type ProjectEvent, type ProjectEventClaim, type ProjectEventRecord,
+  boundEventPayload, hasTemplate, valuesAtPath, type EventFollow, type EventOccurrence, type KeyedRun, type ProjectEvent, type ProjectEventClaim, type ProjectEventRecord,
   type ProjectEventClaimState } from '../domain/project-events.js';
 import { paymentMerchantMatches } from '../util/payment-merchant.js';
 import { previewHostname } from '../gateway/previews.js';
@@ -485,6 +486,7 @@ export class Store {
     (await this.migrateSavedViews());
     (await this.migrateSharedSettings());
     (await this.migrateSettingsOwnedConfig());
+    (await this.migrateRunTitles());
     (await this.paymentTransaction(async () => {
       if ((await this.kvGet('migration:unique-card-names'))) return;
       const rows = (await this.db.prepare(`SELECT c.id, c.label, c.scope, c.scopeId, p.organizationId
@@ -522,6 +524,34 @@ export class Store {
       const source = sourceId ? (await this.db.prepare('SELECT num, title FROM tasks WHERE id = ?').get(sourceId)) as { num?: number | null; title: string } | undefined : undefined;
       if (isDerivedTaskTitle(row.title, params, source)) (await this.db.prepare('UPDATE tasks SET titleManual = 0 WHERE id = ?').run(row.id));
     }
+  }
+
+  /** Once, when a title with `{{…}}` became the `title` of the event
+   *  triggers that fill it (taskNaming, task #1397): a series or armed task
+   *  saved with one moves it there and is named by its store item, else
+   *  automatically; a run made by hand from a store item's series, which had
+   *  no event to fill it, is named as the store item. */
+  private async migrateRunTitles(): Promise<void> {
+    return this.db.transaction(async () => {
+      (await this.db.lock('store-migration'));
+      if ((await this.kvGet('migration:run-titles'))) return;
+      const rows = (await this.db.prepare(`SELECT id, title, params FROM tasks WHERE title LIKE '%{{%'`).all()) as Array<{ id: string; title: string; params: string }>;
+      for (const row of rows) {
+        let params: Record<string, unknown>;
+        try { params = JSON.parse(row.params); } catch { continue; }
+        if (!params || typeof params !== 'object' || !hasTemplate(row.title)) continue;
+        if (taskUnstarted(params)) {
+          const naming = taskNaming(row.title, params);
+          if (!naming.triggers) continue;
+          (await this.db.prepare('UPDATE tasks SET params = ? WHERE id = ? AND params = ?').run(JSON.stringify({ ...params, triggers: naming.triggers }), row.id, row.params));
+          (await this.db.prepare('UPDATE tasks SET title = ?, titleManual = ? WHERE id = ? AND title = ?').run(naming.title, naming.manual ? 1 : 0, row.id, row.title));
+          continue;
+        }
+        const storeName = STORE_TASKS.find((entry) => entry.id === params.template)?.name;
+        if (storeName) (await this.db.prepare('UPDATE tasks SET title = ? WHERE id = ? AND title = ?').run(storeName, row.id, row.title));
+      }
+      (await this.kvSet('migration:run-titles', '1'));
+    });
   }
 
   private async migrateConversations(): Promise<void> {

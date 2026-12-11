@@ -16,13 +16,16 @@ import { Vault } from '../src/autonomy/vault.js';
 import { platformToolHandlers } from '../src/agent/tools.js';
 import { turnPlatformRequest } from '../src/agent/platform-request.js';
 import { DEFAULT_AUTHORIZATION_PROFILES } from '../src/platform/authorization.js';
+import { STORE_TASKS } from '../src/domain/task-store.js';
+import { hasTemplate, type TriggerContext } from '../src/domain/project-events.js';
+import { normalizeTriggers, runTitleOf, type TaskTrigger } from '../src/domain/triggers.js';
 
 /**
  * Everything the console does with events, an agent does with its task token
  * through the same API (project principle 2): webhooks, events, and triggers.
  */
 describe('events through an agent\'s task token', () => {
-  let dir: string, store: Store, tokens: TokenAuthority, base: string, close: () => Promise<void>, projectId: string;
+  let dir: string, store: Store, tokens: TokenAuthority, api: KarmaxApi, base: string, close: () => Promise<void>, projectId: string;
   const caps = (level: string) => DEFAULT_AUTHORIZATION_PROFILES.find((profile) => profile.id === level)!.capabilities;
 
   beforeAll(async () => {
@@ -32,7 +35,7 @@ describe('events through an agent\'s task token', () => {
     const worlds = new WorldRegistry();
     const broker = new CredentialBroker(new Vault(path.join(dir, 'vault')));
     const client = { workflow: { getHandle: () => ({ query: async () => [] }), start: async () => ({}) } } as any;
-    const api = new KarmaxApi({ store, tokens, worlds, client, taskQueue: 'test', contentDir: dir, broker });
+    api = new KarmaxApi({ store, tokens, worlds, client, taskQueue: 'test', contentDir: dir, broker });
     projectId = (await store.createProject('Agents')).id;
     const gateway = await Gateway.create({ store, tokens, worlds, client, api, broker, bus: new KarmaxBus(),
       contributions: new ContributionRegistry(), overlays: new Overlays(), taskQueue: 'test', staticDir: dir,
@@ -54,7 +57,7 @@ describe('events through an agent\'s task token', () => {
     const tools = platformToolHandlers({} as any, { platformRequest: (method: string, p: string, body?: unknown) =>
       turnPlatformRequest({ token, method, path: p, body }) } as any);
     const call = (name: string, args: Record<string, unknown>) => (tools as any)[name](args) as Promise<string>;
-    return { task, call, request: (method: string, p: string, body?: unknown) => call('platform_request', { method, path: p, ...(body ? { body } : {}) }),
+    return { task, token, call, request: (method: string, p: string, body?: unknown) => call('platform_request', { method, path: p, ...(body ? { body } : {}) }),
       restore: () => { process.env.KARMAX_GATEWAY_URL = previous; } };
   };
   const json = (text: string) => JSON.parse(text);
@@ -174,8 +177,8 @@ describe('events through an agent\'s task token', () => {
       // A repeatable one installs as often as asked; deleting its series takes it back.
       const installed = json(await dev.request('POST', `/api/projects/${projectId}/task-store/build-planned-issues`));
       const series = (await store.getTask(installed.id))!;
-      expect(series).toMatchObject({ title: '#{{issue.number}} {{issue.title}}', params: { repeatable: true, template: 'build-planned-issues',
-        triggerState: 'armed', triggers: [{ kind: 'event', type: 'github.issues.labeled', where: { 'label.name': 'planned' } }] } });
+      expect(series).toMatchObject({ title: 'Build planned issues', params: { repeatable: true, template: 'build-planned-issues',
+        triggerState: 'armed', triggers: [{ kind: 'event', type: 'github.issues.labeled', where: { 'label.name': 'planned' }, title: '#{{issue.number}} {{issue.title}}' }] } });
       expect(String(series.params.prompt)).toMatch(/comments on it reach you as messages/);
       const twice = json(await dev.request('POST', `/api/projects/${projectId}/task-store/build-planned-issues`));
       expect((await storeOf()).find((t: any) => t.id === 'build-planned-issues').installed.sort()).toEqual([installed.id, twice.id].sort());
@@ -302,10 +305,12 @@ describe('events through an agent\'s task token', () => {
       const draft = json(await form(true));
       created.push(draft.id);
       expect(await installedOf('build-planned-issues')).toEqual([]);
-      // Editing the draft keeps its store entry and its run title.
+      // Editing the draft keeps its store entry and its run title (the form sends its trigger back whole).
+      const ready = { kind: 'event', type: 'github.issues.labeled', where: { 'label.name': 'ready' }, recurring: true, title: '#{{issue.number}} {{issue.title}}' };
       json(await dev.request('PATCH', `/api/tasks/${draft.id}/params`, { replace: true,
-        params: { prompt: 'Build it smaller.', repeatable: true, triggers: [{ kind: 'event', type: 'github.issues.labeled', where: { 'label.name': 'ready' }, recurring: true }] } }));
-      expect((await store.getTask(draft.id))!).toMatchObject({ title: '#{{issue.number}} {{issue.title}}', params: { template: 'build-planned-issues', prompt: 'Build it smaller.' } });
+        params: { prompt: 'Build it smaller.', repeatable: true, triggers: [ready] } }));
+      expect((await store.getTask(draft.id))!).toMatchObject({ title: 'Build planned issues',
+        params: { template: 'build-planned-issues', prompt: 'Build it smaller.', triggers: [{ title: '#{{issue.number}} {{issue.title}}' }] } });
       const other = json(await form(true));
       created.push(other.id);
       json(await dev.request('POST', `/api/tasks/${draft.id}/queue`, {}));
@@ -316,14 +321,100 @@ describe('events through an agent\'s task token', () => {
       expect((await installedOf('build-planned-issues')).sort()).toEqual([draft.id, other.id, third.id].sort());
       // The installed series edits like any other, still the store's.
       json(await dev.request('PATCH', `/api/tasks/${draft.id}/params`, { replace: true,
-        params: { prompt: 'Build it.', repeatable: true, triggers: [{ kind: 'event', type: 'github.issues.labeled', where: { 'label.name': 'ready' }, recurring: true }] } }));
-      expect((await store.getTask(draft.id))!).toMatchObject({ title: '#{{issue.number}} {{issue.title}}', params: { template: 'build-planned-issues', triggerState: 'armed' } });
+        params: { prompt: 'Build it.', repeatable: true, triggers: [ready] } }));
+      expect((await store.getTask(draft.id))!).toMatchObject({ title: 'Build planned issues',
+        params: { template: 'build-planned-issues', triggerState: 'armed', triggers: [{ title: '#{{issue.number}} {{issue.title}}' }] } });
       expect(await installedOf('build-planned-issues')).toContain(draft.id);
       // A title derived from the prompt still follows it.
       const plain = json(await dev.request('POST', `/api/projects/${projectId}/tasks`, { draft: true, params: { prompt: 'First words' } }));
       created.push(plain.id);
       json(await dev.request('PATCH', `/api/tasks/${plain.id}/params`, { replace: true, params: { prompt: 'Second words' } }));
       expect((await store.getTask(plain.id))!.title).toBe('Second words');
+    } finally {
+      for (const id of created) await store.deleteTask(id);
+      dev.restore();
+    }
+  });
+
+  // A title with `{{…}}` is how an event trigger titles each run it starts;
+  // the series itself is listed by its name (task #1397: the list showed
+  // `Fix: {{summary ?? "an error"}}`).
+  it('lists a series installed from the store by its name, and titles each run from its event', async () => {
+    const dev = await agent('developer');
+    const created: string[] = [];
+    const listed = async (q: string) => json(await dev.request('GET', `/api/projects/${projectId}/search?q=${encodeURIComponent(q)}`)).tasks as any[];
+    const event = (payload: Record<string, unknown>): TriggerContext => ({ eventId: 'pev_1', source: 'test', type: 'x.y', key: 'k1',
+      receivedAt: Date.now(), hops: 0, payload });
+    const eventTrigger = (task: { params: Record<string, unknown> }) => (task.params.triggers as TaskTrigger[]).find((trigger) => trigger.kind === 'event')!;
+    // Every store item whose runs are titled from their event, and what one event makes of it.
+    const filled: Record<string, [Record<string, unknown>, string]> = {
+      'repair-github-workflow': [{ workflow: 'CI' }, 'Repair GitHub workflow CI'],
+      'build-planned-issues': [{ issue: { number: 7, title: 'Dark mode' } }, '#7 Dark mode'],
+      'fix-errors': [{ summary: 'TypeError in checkout' }, 'Fix: TypeError in checkout'],
+      'chat-requests': [{ text: 'Summarize the week' }, 'Summarize the week'],
+    };
+    // No store item is titled by a template; those are their triggers' run titles.
+    expect(STORE_TASKS.filter((entry) => hasTemplate(entry.task.title))).toEqual([]);
+    const templated = STORE_TASKS.filter((entry) => normalizeTriggers(entry.task.params).some((trigger) => hasTemplate(runTitleOf(trigger))));
+    expect(templated.map((entry) => entry.id).sort()).toEqual(Object.keys(filled).sort());
+    try {
+      for (const entry of templated) {
+        const installed = json(await dev.request('POST', `/api/projects/${projectId}/task-store/${entry.id}`));
+        created.push(installed.id);
+        // The list reads the series by its store item's name, never a template.
+        const row = (await listed(`store:${entry.id} is:series`)).find((task) => task.id === installed.id);
+        expect(row?.title).toBe(entry.name);
+        expect(row?.title).not.toContain('{{');
+        const series = (await store.getTask(installed.id))!;
+        const [payload, title] = filled[entry.id]!;
+        // Fired by its trigger, a run is titled from its event…
+        const run = await api.spawnRun(dev.token, installed.id, event(payload), eventTrigger(series));
+        created.push(run.id);
+        expect(run.title).toBe(title);
+        expect(run.params.triggers).toBeUndefined();
+        // …and run by hand, with no event to fill it, as its series.
+        const byHand = await api.spawnRun(dev.token, installed.id);
+        created.push(byHand.id);
+        expect(byHand.title).toBe(entry.name);
+      }
+
+      // The task form saves a series whole, its trigger with its run title.
+      const [repair] = created;
+      const saved = (await store.getTask(repair!))!;
+      json(await dev.request('PATCH', `/api/tasks/${repair}/params`, { replace: true, keepArmed: true, params: { ...saved.params, prompt: 'Fix it.' } }));
+      expect(eventTrigger((await store.getTask(repair!))!).title).toBe('Repair GitHub workflow {{workflow}}');
+      // A title with placeholders, given through the API, is how its runs are titled from now on.
+      json(await dev.request('PATCH', `/api/tasks/${repair}/title`, { title: 'Repair {{workflow}} on {{branch ?? "main"}}' }));
+      let after = (await store.getTask(repair!))!;
+      expect(after).toMatchObject({ title: 'Repair failed deploys', params: { prompt: 'Fix it.' } });
+      expect(eventTrigger(after).title).toBe('Repair {{workflow}} on {{branch ?? "main"}}');
+      // A plain one renames the series, not its runs.
+      json(await dev.request('PATCH', `/api/tasks/${repair}/title`, { title: 'Repair deploys' }));
+      after = (await store.getTask(repair!))!;
+      expect(after).toMatchObject({ title: 'Repair deploys', titleManual: true });
+      expect(eventTrigger(after).title).toBe('Repair {{workflow}} on {{branch ?? "main"}}');
+
+      // A series of someone's own, given a template title, is named by its prompt.
+      const own = json(await dev.request('POST', `/api/projects/${projectId}/tasks`, { title: 'Deploy {{ref}}',
+        params: { prompt: 'Deploy the pushed commit', repeatable: true, triggers: [{ kind: 'event', type: 'git.pushed', recurring: true }] } }));
+      created.push(own.id);
+      const ownSeries = (await store.getTask(own.id))!;
+      expect(ownSeries).toMatchObject({ title: 'Deploy the pushed commit', titleManual: false });
+      expect(eventTrigger(ownSeries).title).toBe('Deploy {{ref}}');
+      // A draft typed with one before it had an event trigger moves it there once it has one.
+      const typed = json(await dev.request('POST', `/api/projects/${projectId}/tasks`, { title: 'Triage {{issue.title}}', draft: true,
+        params: { prompt: 'Triage the issue' } }));
+      created.push(typed.id);
+      expect((await store.getTask(typed.id))!.title).toBe('Triage {{issue.title}}');
+      json(await dev.request('PATCH', `/api/tasks/${typed.id}/params`, { replace: true, params: { prompt: 'Triage the issue', repeatable: true,
+        triggers: [{ kind: 'event', type: 'github.issues.opened', recurring: true }] } }));
+      const moved = (await store.getTask(typed.id))!;
+      expect(moved).toMatchObject({ title: 'Triage the issue', titleManual: false });
+      expect(eventTrigger(moved).title).toBe('Triage {{issue.title}}');
+      // An ordinary task's braces are its words.
+      const words = json(await dev.request('POST', `/api/projects/${projectId}/tasks`, { title: 'Support {{var}} in templates', draft: true, params: { prompt: 'p' } }));
+      created.push(words.id);
+      expect((await store.getTask(words.id))!.title).toBe('Support {{var}} in templates');
     } finally {
       for (const id of created) await store.deleteTask(id);
       dev.restore();

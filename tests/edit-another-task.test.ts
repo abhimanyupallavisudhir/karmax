@@ -108,9 +108,16 @@ describe('an agent reads and edits another task of its project', () => {
         const after = (await store.getTask(task.id))!;
         expect(after.params.prompt).toBe(prompt);
         expect(after.params.draft).toBeFalsy();
-        expect(after.params.triggers).toEqual(task.params.triggers);
         expect(after.params.repeatable).toBe(task.params.repeatable);
-        expect(after.title).toBe('Fix: {{summary}}'); // a title of its own stays
+        if (task === waiting) {
+          expect(after.params.triggers).toEqual(task.params.triggers);
+          expect(after.title).toBe('Fix: {{summary}}'); // a title of its own stays: no event fills it
+        } else {
+          // A series saved with its runs' title as its own: the title moves to its
+          // event trigger, and the series is named by its prompt (task #1397).
+          expect(after.params.triggers).toEqual((task.params.triggers as any[]).map((trigger) => ({ ...trigger, title: 'Fix: {{summary}}' })));
+          expect(after.title).not.toContain('{{');
+        }
         expect(disarmed.filter((id) => id === task.id).length).toBeLessThanOrEqual(armed.filter((id) => id === task.id).length);
       }
       const after = (await store.getTask(waiting.id))!;
