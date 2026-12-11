@@ -25,7 +25,7 @@ describe('public landing page', () => {
     const { page } = ui;
     expect(await page.title()).toBe('tavya — the best agent workspace for all your work');
     expect(await page.locator('.landing-nav .landing-brand span').textContent()).toBe('tavya');
-    expect(await page.locator('#lp-film').getAttribute('aria-label')).toBe('tavya’s launch film, 1:04');
+    expect(await page.locator('#lp-film').getAttribute('aria-label')).toBe('tavya’s launch film, 1:32');
     expect((await page.locator('.lp-end .landing-start').innerText()).replace(/\s+/g, ' ')).toBe('Get started with tavya');
     expect(await page.locator('.landing-footer .landing-brand span').textContent()).toBe('tavya');
     // The issue-tracker URL is a repository identifier, not branding.
