@@ -59,13 +59,23 @@ const HIDDEN_LEVELS = new Set(['god', 'operator']);
  * publishing under its own name sets KARMAX_MCP_REGISTRY_AUTH instead. */
 export const MCP_REGISTRY_AUTH_PATH = '/.well-known/mcp-registry-auth';
 export const GLAMA_CLAIM_PATH = '/.well-known/glama.json';
+export const GLAMA_ENDPOINT_CLAIM_PATH = '/mcp/.well-known/glama.json';
 export const OPENAI_APPS_CHALLENGE_PATH = '/.well-known/openai-apps-challenge';
 export const MCP_SERVER_CARD_PATH = '/.well-known/mcp/server-card.json';
 const TAVYA_MCP_REGISTRY_KEY = '6oEDCCfsbXqtZvKsztgRTtzV7iOM9O5GHzuICOW1Fm0=';
+const TAVYA_GLAMA_CLAIM = 'glama_claim_rBb8GlHTWzmA2cXq4Y4_g6eLhUGbDAoI';
 export function mcpRegistryAuth(issuer: string | undefined, env = process.env): string | undefined {
   const own = env.KARMAX_MCP_REGISTRY_AUTH?.trim();
   if (own) return own;
   return issuer === 'https://tavya.io' ? `v=MCPv1; k=ed25519; p=${TAVYA_MCP_REGISTRY_KEY}` : undefined;
+}
+/** Glama's public domain/endpoint ownership token (wiki ops/mcp-registry).
+ * Answered for tavya.io only, so self-hosted installs never vouch for tavya's
+ * Glama account; a self-host sets KARMAX_GLAMA_CLAIM instead. */
+export function glamaClaim(issuer: string | undefined, env = process.env): string | undefined {
+  const own = env.KARMAX_GLAMA_CLAIM?.trim();
+  if (own) return own;
+  return issuer === 'https://tavya.io' ? TAVYA_GLAMA_CLAIM : undefined;
 }
 
 const CORS_PATHS = new Set(['/oauth/token', '/oauth/device', '/oauth/register', '/oauth/revoke', '/mcp']);
@@ -94,8 +104,8 @@ export class OAuthRoutes {
       res.end(proof ?? 'not found');
       return true;
     }
-    if (p === GLAMA_CLAIM_PATH && method === 'GET') {
-      const claim = process.env.KARMAX_GLAMA_CLAIM?.trim();
+    if ((p === GLAMA_CLAIM_PATH || p === GLAMA_ENDPOINT_CLAIM_PATH) && method === 'GET') {
+      const claim = glamaClaim(this.issuer(req));
       if (!claim) { res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-cache' }); res.end('not found'); return true; }
       json(res, 200, { $schema: 'https://glama.ai/mcp/schemas/connector.json', claim }, { 'cache-control': 'no-cache' });
       return true;
