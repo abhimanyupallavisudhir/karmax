@@ -81,7 +81,11 @@ Use `generate(kind: "speech")` on `org_personal` credit. Top December 2026 TTS m
 ### Beat 9 — The Payoff: "Congratulations, you just built tavya" + Built With tavya (~1:08–1:18)
 - **Narration:** *"Congratulations. You just built **tavya** — the **best** agent workspace for all your work."*
 - **Visual:**
-  - On *"Congratulations. You just built…"*: rapid, kinetic 4-card proof flash of **Built with tavya** (tavya's own shipped feature list + desktop app, **Pramāṇa** from public `indike.org/pramana`, the **`so-arena` research paper** with blank author line & figures, and **Drive & Photos**).
+  - On *"Congratulations. You just built…"*: rapid, kinetic 4-card proof flash of **Built with tavya** — show creators properly **on the slides (on-screen text ONLY, NOT spoken in voiceover)**:
+    1. **tavya itself** (shipped feature list + desktop app)
+    2. **Pramāṇa** (`indike.org/pramana`, public site only) — explicitly credited on-screen as **"by my X.com mutual Niṣāda"** (on the slide, NOT in the voiceover; allowlist this intentional credit in `ocr-sweep.py` while keeping `nisada` filtered from console task lists!)
+    3. **Research paper** (`so-arena` paper with figures; author line blanked or first-name only per `ops/launch-video` — no surname)
+    4. **Drive & Photos** (clean stock photos + album-sorting agent)
   - Resolving cleanly into the iconic evergreen end card: tavya mark + **`tavya`** + **`The *best* agent workspace for all your work.`** (`best` in gold italic) + gold `tavya.io` pill + `Open source · Free $5 trial`.
 
 ## 5. Cartoon / Animation Art Direction (CRITICAL FOR QUALITY)
