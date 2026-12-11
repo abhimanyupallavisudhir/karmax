@@ -52,7 +52,11 @@ const { fakeConsole, launch } = require('../tests/helpers/fake-console.cjs');
           sent.push(body);
           const message = { id: `r${sent.length}`, role: 'user', author: 'user:u', to: body.to, text: body.text, ts: Date.now() };
           // While another agent works the message waits for its recipient (#1388).
-          if (queue) return { message: { ...message, queued: true } };
+          // The view lists it as pending, as the server's does, so a refresh keeps it on the page.
+          if (queue) {
+            view.pendingMessages = [...(view.pendingMessages || []), { message, role: 'do', mine: true }];
+            return { message: { ...message, queued: true } };
+          }
           view.messages = [...view.messages, message];
           return { message };
         }
