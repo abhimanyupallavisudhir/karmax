@@ -13389,7 +13389,7 @@ function liveBubblesHtml(v, lives) {
     return `<div class="msg agent ${live ? '' : 'hidden'}" id="live-bubble"><div class="role">${live ? esc(liveBubbleRole(v, live)) : ''}</div>${esc(live?.text || '')}</div>`;
   }
   return lives.map((live) => `<div class="msg agent live-bubble" data-live-turn="${esc(live.turnId)}"><div class="role">${esc(liveBubbleRole(v, live))}${
-    stopAgentButton({ key: live.speaker, label: participantLabelOf(live.speaker, v) }, 'ck-stop live-stop')}</div><span class="live-text">${esc(live.text)}</span></div>`).join('');
+    stopAgentButton({ key: live.speaker }, 'ck-stop live-stop', v)}</div><span class="live-text">${esc(live.text)}</span></div>`).join('');
 }
 
 // A task page reads the newest CONVERSATION_WINDOW messages of its conversation,
@@ -14920,6 +14920,7 @@ function shouldFocusTaskBody(root, active, overlayOpen) {
   if (!active || active === document.body) return true; // fresh open: nothing focused
   if (!root.contains(active)) return false; // focus lives outside the page (e.g. an overlay)
   if (active.closest?.('#status-tab')) return false; // a Status row or control keeps it (the tab is kept across repaints)
+  if (active.classList?.contains('recipient-chip')) return false; // so does the message box's recipient chip (kept with its field)
   if (active.matches?.('input, textarea, select') || active.isContentEditable || active.classList?.contains('term-screen')) return false;
   return true; // focus is the page body itself (or a non-field) — keep/take it
 }
@@ -17113,7 +17114,9 @@ function composerRecipient(v, t) {
 // The box's placeholder: whom it messages and, on a computer, how to call others
 // in (it teaches: wiki features/settings-design). A phone's box keeps to one line.
 function followupPlaceholder(v, t) {
-  const to = composerRecipient(v, t);
+  // With the recipient chip the chip names whom; the words only say how.
+  const chip = t.shared ? recipientChip(v, `${v.taskId}/${t.role}`) : null;
+  const to = !chip ? composerRecipient(v, t) : chip.selector !== 'agent:do' && chip.selector === defaultRecipientFor(v) ? 'Reply' : 'Message';
   return narrowViewport() ? to : `${to}${t.shared ? ' · @ to call an agent or person' : ''} · [[ for wiki`;
 }
 // How to address someone else and cite the wiki: the box's tooltip (hover) and
@@ -18534,7 +18537,7 @@ function renderConversationEntry(entry, v = S.view) {
     return `<div class="msg explanation"><div class="msg-meta"><span class="role">Explanation</span><span class="explanation-model">${esc(explanationModelLabel(e.model))}</span>${conversationTimeHtml(entry.ts)}<span class="msg-meta-gap"></span>${messageCopyButton(e.text)}</div><div class="msg-text${md}">${renderMessageBody(e.text, math)}</div></div>`;
   }
   const a = entry.activity;
-  const speaker = entry.speaker ? participantLabelOf(entry.speaker, v) : 'Agent';
+  const speaker = participantLabelOf(entry.speaker || 'do', v);
   if (a.kind === 'message') {
     const asker = sharedConversation(v) && entry.formLive ? ` data-form-author="agent:${esc(entry.speaker || 'do')}"` : '';
     const mark = bookmarkMark(entry, v);
@@ -18621,7 +18624,7 @@ function conversationPresence(v, t) {
   if (t.shared) {
     const working = workingAgents(v), running = working[0];
     // Several at once: "Agent, Agent 1 working".
-    if (working.length > 1) return { label: `${working.map((p) => p.label).join(', ')} working`, tone: 'working' };
+    if (working.length > 1) return { label: `${working.map((p) => participantLabelOf(p.key, v)).join(', ')} working`, tone: 'working' };
     if (running) return { label: v.agentTurn?.state === 'running' || running.key !== 'do' ? `${running.label} working` : startingText(v), tone: 'working' };
     const waiting = stoppableAgent(v);
     // Its own pause (a called-in agent's job, time or question), else the task's wait it is in.
@@ -20240,7 +20243,7 @@ function statusNow(v) {
   else text = stageLabel(v);
   // Several agents at once (wiki planned/concurrent-agents): "Agent, Agent 1 working".
   const working = workingAgents(v);
-  if (working.length > 1 && !['done', 'cancelled', 'failed'].includes(v.status)) return { text: `${working.map((p) => p.label).join(', ')} working`, tone: 'working', own: false };
+  if (working.length > 1 && !['done', 'cancelled', 'failed'].includes(v.status)) return { text: `${working.map((p) => participantLabelOf(p.key, v)).join(', ')} working`, tone: 'working', own: false };
   return { text, tone, own: false };
 }
 
@@ -21436,7 +21439,9 @@ function paramFields(v) {
     ? participants.filter((p) => /^agent-\d+$/.test(p.key)).map((p) => p.key)
     : Object.keys(rec?.params || {}).map((name) => /^agent:(agent-\d+)$/.exec(name)?.[1]).filter(Boolean);
   return [
-    ...schemaFor(v.workflow).filter((f) => f.scopes.includes('task')),
+    // Beside its called-in agents the main agent's block reads "Agent 0", as the conversation names it.
+    ...schemaFor(v.workflow).filter((f) => f.scopes.includes('task'))
+      .map((f) => (f.name === 'agent:do' && keys.length ? { ...f, label: 'Agent 0' } : f)),
     ...keys.map((key) => ({ name: `agent:${key}`, type: 'agent', role: key, scopes: ['task'], calledAgent: true,
       label: agentParticipantLabel(key), participant: participants?.find((p) => p.key === key) })),
     ...(rec?.params?.coordinator ? [{ name: 'coordinator', type: 'coordinator', label: 'Permanent co-ordinator', scopes: ['task'] }] : []),
@@ -22299,7 +22304,7 @@ function caretOffset(ta) {
   if (ta.selectionEnd === ta.value.length) return Math.max(0, ta.scrollHeight - parseFloat(style.paddingBottom) - line);
   const mirror = caretOffset.mirror || (caretOffset.mirror = document.createElement('div'));
   for (const prop of ['boxSizing', 'paddingTop', 'paddingRight', 'paddingBottom', 'paddingLeft', 'borderTopWidth', 'borderRightWidth',
-    'borderBottomWidth', 'borderLeftWidth', 'fontFamily', 'fontSize', 'fontWeight', 'fontStyle', 'lineHeight', 'letterSpacing', 'wordSpacing', 'tabSize', 'textTransform'])
+    'borderBottomWidth', 'borderLeftWidth', 'fontFamily', 'fontSize', 'fontWeight', 'fontStyle', 'lineHeight', 'letterSpacing', 'wordSpacing', 'tabSize', 'textTransform', 'textIndent'])
     mirror.style[prop] = style[prop];
   Object.assign(mirror.style, { position: 'absolute', visibility: 'hidden', top: '0', left: '-9999px', width: `${ta.offsetWidth}px`,
     whiteSpace: 'pre-wrap', overflowWrap: 'break-word', borderStyle: 'solid', borderColor: 'transparent' });
@@ -22319,10 +22324,14 @@ function caretOffset(ta) {
 // A task's agents (the main one, its Responder and Reviewers, and agents called
 // in with @) speak in one thread. Mirrors src/domain/participants.ts.
 function sharedConversation(v) { return Array.isArray(v?.participants); }
+// The main agent is "Agent 0" once the task has an Agent 1 (any agent-N),
+// else "Agent" — everywhere, earlier messages too (mainAgentLabel in
+// participants.ts). Display only: it stays `agent:do`.
+function hasCalledAgents(v) { return !!v?.participants?.some((p) => /^agent-\d+$/.test(p.key)); }
 function participantLabelOf(key, v = S.view) {
+  if (!key || key === 'do') return hasCalledAgents(v) ? 'Agent 0' : 'Agent';
   const listed = v?.participants?.find((p) => p.key === key);
   if (listed) return listed.label;
-  if (!key || key === 'do') return 'Agent';
   if (key === 'responder') return 'Responder';
   if (key === 'confirm') return 'Reviewer';
   const review = /^confirm-(\d+)$/.exec(key);
@@ -22335,6 +22344,9 @@ function messageSpeaker(m, v) {
   if (m.role === 'system') return 'System';
   if (messageOrigin(m) === 'platform') return siteName();
   if (!m.author || (S.user?.id && m.author === `user:${S.user.id}`)) return 'You';
+  // An agent's words outside its own replies (a stop) by its name now, not the one recorded.
+  const agent = /^agent:(do|responder|confirm(?:-\d+)?|agent-\d+)$/.exec(m.author);
+  if (agent) return participantLabelOf(agent[1], v);
   if (m.authorLabel) return m.authorLabel;
   if (m.author.startsWith('user:')) return principalLabel({ kind: 'user', userId: m.author.slice(5) });
   return m.author;
@@ -22375,15 +22387,16 @@ function activeAgentsHtml(v) {
     const fix = p.turn?.state === 'waiting-memory' ? fixesHtml([{ ...biggerComputerFix(v.taskId), title: 'Give this task a computer with more memory' }], true) : '';
     const mark = p.landing && state !== 'landing' ? landingMark(p.landing) : '';
     return `<span class="conversation-presence ck-agent ${state}" title="${esc(title)}">
-      ${state === 'landing' ? landingMark(p.landing) : '<span class="presence-dot"></span>'}${esc(p.label)}${said ? `<span class="presence-wait">${esc(said)}</span>` : ''}${
-      state === 'landing' && p.landing.state === 'ready' && p.landing.after ? `<span class="presence-wait">lands after ${esc(p.landing.after)}</span>` : ''}${fix}${mark}${state === 'landing' ? '' : stopAgentButton(p, 'ck-stop')}</span>`;
+      ${state === 'landing' ? landingMark(p.landing) : '<span class="presence-dot"></span>'}${esc(participantLabelOf(p.key, v))}${said ? `<span class="presence-wait">${esc(said)}</span>` : ''}${
+      state === 'landing' && p.landing.state === 'ready' && p.landing.after ? `<span class="presence-wait">lands after ${esc(participantLabelOf(p.landing.after, v))}</span>` : ''}${fix}${mark}${state === 'landing' ? '' : stopAgentButton(p, 'ck-stop', v)}</span>`;
   }).join('');
 }
 // An agent's work not yet in the task's checkout: ↧ ready to land, ! its conflict handed back to it.
 function landingTip(landing) {
   if (landing?.state === 'conflict') return 'Conflict handed back to it';
   const files = `${landing?.files ?? 0} file${landing?.files === 1 ? '' : 's'}`;
-  return landing?.after ? `${files} · lands when ${landing.after}'s turn ends` : `${files} · ready to land`;
+  // `after` is the agent whose turn it waits for (its key; older views said its name).
+  return landing?.after ? `${files} · lands when ${participantLabelOf(landing.after)}'s turn ends` : `${files} · ready to land`;
 }
 function landingMark(landing) {
   const conflict = landing.state === 'conflict';
@@ -22412,7 +22425,8 @@ function addressedAgent(v, text, mentions) {
 // the box addresses (else none: each has its own Stop); else stoppableAgent.
 function composerStopTarget(v, text, key) {
   if (!concurrentAgents(v)) return stoppableAgent(v);
-  const p = v.participants.find((x) => x.key === addressedAgent(v, text, followupMentions(key)));
+  const said = chippedText(v, key, text);
+  const p = v.participants.find((x) => x.key === addressedAgent(v, said.text, said.mentions));
   return p && (p.state !== 'idle' || p.turn) ? p : undefined;
 }
 // The composer's Stop. While several agents work at once it follows whom the
@@ -22420,7 +22434,7 @@ function composerStopTarget(v, text, key) {
 function composerStopHtml(v, text, key) {
   const p = composerStopTarget(v, text, key);
   if (!p) return concurrentAgents(v) ? '<button type="button" class="btn followup-stop" data-stop-agent="" hidden></button>' : '';
-  return stopAgentButton(p, 'btn followup-stop');
+  return stopAgentButton(p, 'btn followup-stop', v);
 }
 function syncComposerStop(ta, key) {
   const v = S.view;
@@ -22430,12 +22444,13 @@ function syncComposerStop(ta, key) {
   btn.hidden = !p;
   if (!p) return;
   btn.dataset.stopAgent = p.key;
-  btn.title = `Stop ${p.label}`;
+  btn.title = `Stop ${participantLabelOf(p.key, v)}`;
   btn.setAttribute('aria-label', btn.title);
   if (!btn.innerHTML) btn.innerHTML = ICON.stop;
 }
-function stopAgentButton(p, cls) {
-  return `<button type="button" class="${cls}" data-stop-agent="${esc(p.key)}" title="Stop ${esc(p.label)}" aria-label="Stop ${esc(p.label)}">${ICON.stop}</button>`;
+function stopAgentButton(p, cls, v = S.view) {
+  const label = participantLabelOf(p.key, v);
+  return `<button type="button" class="${cls}" data-stop-agent="${esc(p.key)}" title="Stop ${esc(label)}" aria-label="Stop ${esc(label)}">${ICON.stop}</button>`;
 }
 // Like Ctrl+C: the agent's turn ends now (or, if queued, it does not run); the task goes on.
 function wireStopAgents(v) {
@@ -22565,9 +22580,107 @@ function wireNewAgentForms(box, v, key) {
         if (ta) ta.value = ta.value.split(mention.token).join('');
       }
       S.followupMentions[key] = mentions.filter((m) => m.selector !== `agent:${agentKey}`);
+      if (S.recipientChips?.[key]?.selector === `agent:${agentKey}`) delete S.recipientChips[key];
       if (ta) setMessageDraft(key, ta.value);
       renderTaskPage();
     });
+  });
+}
+
+// ── The recipient chip ────────────────────────────────────────────────────
+// In a conversation of several agents the box starts with whom it messages,
+// [@Agent 1 ▾]: the default recipient (defaultRecipientFor) as a mention, the
+// same token the @ menu inserts, and sent exactly as if typed in front of the
+// text. Clicking it (or Enter/↓ on it) opens that same menu, of the task's
+// agents and a new one; picking replaces it. Backspace removes it like any
+// mention, and the placeholder then names who gets the text by default.
+// Sending resets it to the new default. With one agent there is none.
+// A mention picked at the very start of the text takes its place.
+// S.recipientChips[key]: undefined — the default; null — removed; { selector, token?, newAgent? } — picked.
+function recipientChip(v, key) {
+  if (!sharedConversation(v) || conversationAgents(v).length < 2) return null;
+  let picked = S.recipientChips?.[key];
+  if (picked === null) return null;
+  // A new agent picked for it, since removed from the box: the default again.
+  if (picked?.newAgent && !followupNewAgents(key)[picked.selector.slice(6)]) picked = undefined;
+  const selector = picked?.selector || defaultRecipientFor(v);
+  // An agent by the name it has now; a person or group as the @ menu wrote it.
+  const token = !selector.startsWith('agent:') && picked?.token || `@${recipientLabel(selector, v)}`;
+  return { selector, token, ...(picked?.newAgent ? { newAgent: true } : {}) };
+}
+// A box's text as it is sent — after the chip's mention — and its mentions.
+function chippedText(v, key, text) {
+  const chip = recipientChip(v, key);
+  if (!chip) return { text, mentions: followupMentions(key) };
+  return { text: `${chip.token} ${text}`.trimEnd(), mentions: [{ token: chip.token, selector: chip.selector }, ...followupMentions(key)] };
+}
+function setRecipientChip(key, value) {
+  (S.recipientChips ||= {})[key] = value;
+  renderTaskPage();
+}
+// The chip sits on the field's first line, inside the kept field's shell
+// (retainedComposer), so a repaint neither replaces it nor moves its focus;
+// the text (and its painted copy) starts after it.
+function syncRecipientChip(ta, v, key) {
+  const shell = ta.parentNode?.classList?.contains('wiki-ref-editor') ? ta.parentNode : null;
+  if (!shell) return;
+  const backdrop = shell.querySelector(':scope > .wiki-ref-backdrop');
+  let el = shell.querySelector(':scope > .recipient-chip');
+  const chip = v ? recipientChip(v, key) : null;
+  const indent = (value) => {
+    if (ta.style.textIndent === value) return;
+    ta.style.textIndent = value;
+    if (backdrop) backdrop.style.textIndent = value;
+    ta.sizing?.grow();
+  };
+  if (!chip) {
+    if (el) { if (document.activeElement === el) ta.focus(); el.remove(); }
+    indent('');
+    return;
+  }
+  if (!el) {
+    el = document.createElement('button');
+    el.type = 'button';
+    el.className = 'recipient-chip';
+    el.setAttribute('aria-haspopup', 'listbox');
+    el.setAttribute('aria-expanded', 'false');
+    shell.insertBefore(el, ta);
+    wireRecipientChip(el, ta, key);
+  }
+  const label = chip.token.slice(1);
+  if (el.dataset.selector !== chip.selector || el.dataset.label !== label) {
+    el.dataset.selector = chip.selector;
+    el.dataset.label = label;
+    el.innerHTML = `${esc(chip.token)}<span class="rc-caret" aria-hidden="true">▾</span>`;
+    el.setAttribute('aria-label', `To ${label}. Change`);
+  }
+  el.disabled = ta.disabled;
+  const style = getComputedStyle(ta);
+  const line = parseFloat(style.lineHeight) || 24;
+  el.style.left = `${parseFloat(style.paddingLeft) + parseFloat(style.borderLeftWidth)}px`;
+  el.style.top = `${Math.round(parseFloat(style.paddingTop) + parseFloat(style.borderTopWidth) + (line - el.offsetHeight) / 2)}px`;
+  indent(`${el.offsetWidth + 6}px`);
+}
+function wireRecipientChip(el, ta, key) {
+  const menu = () => ta.recipientMenu;
+  const remove = () => { menu()?.close(); ta.focus(); setRecipientChip(key, null); };
+  el.addEventListener('click', () => (menu()?.isOpen() ? menu().close() : menu()?.open(el)));
+  el.addEventListener('keydown', (ev) => {
+    if (menu()?.isOpen()) { if (menu().keydown(ev)) { ev.preventDefault(); ev.stopPropagation(); } return; }
+    if (ev.key === 'Enter' || ev.key === ' ' || ev.key === 'ArrowDown') { ev.preventDefault(); menu()?.open(el); }
+    else if (ev.key === 'Backspace' || ev.key === 'Delete') { ev.preventDefault(); remove(); }
+  });
+  el.addEventListener('blur', () => setTimeout(() => { if (document.activeElement !== el && menu()?.isOpen()) menu().close(); }, 150));
+  if (ta.recipientChipWired) return;
+  ta.recipientChipWired = true;
+  const current = () => ta.parentNode?.querySelector(':scope > .recipient-chip');
+  ta.addEventListener('scroll', () => { const chip = current(); if (chip) chip.style.transform = ta.scrollTop ? `translateY(${-ta.scrollTop}px)` : ''; });
+  // Backspace at the very start of the text deletes it, as it would a typed mention.
+  ta.addEventListener('keydown', (ev) => {
+    if (ev.key !== 'Backspace' || ev.defaultPrevented || ta.selectionStart !== 0 || ta.selectionEnd !== 0 || !current()) return;
+    ev.preventDefault();
+    ta.recipientMenu?.close();
+    setRecipientChip(key, null);
   });
 }
 
@@ -22581,9 +22694,12 @@ function wireAgentMention(ta, box, wiredView, key) {
   ta.dataset.amWired = '1';
   // The field outlives repaints (retainedComposer): read the task as it is now.
   const live = () => (S.view?.taskId === wiredView.taskId ? S.view : wiredView);
-  let menu = null, items = [], active = 0, token = null, peopleMode = false;
+  // fromChip: the recipient chip this menu was opened from (it picks whom, inserting nothing).
+  let menu = null, items = [], active = 0, token = null, peopleMode = false, fromChip = null;
   const close = () => {
     menu?.remove(); menu = null; items = []; token = null; peopleMode = false;
+    fromChip?.setAttribute('aria-expanded', 'false');
+    fromChip = null;
     if (openAgentMention?.owner === ta) openAgentMention = null;
   };
   const tokenAt = () => {
@@ -22596,7 +22712,7 @@ function wireAgentMention(ta, box, wiredView, key) {
     const v = live();
     const pending = Object.keys(followupNewAgents(key));
     const listed = [...(v.participants || []), ...pending.map((k) => ({ key: k, label: participantLabelOf(k, v), state: 'new' }))];
-    return listed.map((p, index) => ({ kind: 'agent', index, selector: `agent:${p.key}`, label: p.label, state: p.state }));
+    return listed.map((p, index) => ({ kind: 'agent', index, selector: `agent:${p.key}`, label: participantLabelOf(p.key, v), state: p.state }));
   };
   const build = () => {
     const q = (token?.query || '').toLowerCase();
@@ -22613,6 +22729,17 @@ function wireAgentMention(ta, box, wiredView, key) {
     return [...agents, { kind: 'new', label: 'New agent…' }, ...frequent, { kind: 'people', label: 'People' }];
   };
   const insert = (text, selector, extra = {}) => {
+    // Picked at the very start of the text, a mention takes the recipient
+    // chip's place (the box's leading mention), as it always addressed only
+    // them: "@Agent 1 hi" in an empty box still goes to Agent 1 alone.
+    if (token.start === 0 && recipientChip(live(), key)) {
+      ta.value = ta.value.slice(token.end).replace(/^ /, '');
+      close();
+      ta.setSelectionRange(0, 0);
+      ta.focus();
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      return setRecipientChip(key, { selector, ...(selector.startsWith('agent:') ? {} : { token: text }), ...(extra.newAgent ? { newAgent: true } : {}) });
+    }
     const value = `${text} `;
     ta.value = ta.value.slice(0, token.start) + value + ta.value.slice(token.end);
     const caret = token.start + value.length;
@@ -22623,15 +22750,26 @@ function wireAgentMention(ta, box, wiredView, key) {
     // As typing would: the painted text, the draft and the box's height follow.
     ta.dispatchEvent(new Event('input', { bubbles: true }));
   };
+  // A new agent for this message, harnessed like the main agent until configured.
+  const addAgent = () => {
+    const v = live();
+    const agentKey = nextAgentKeyFor([...(v.participants || []).map((p) => p.key), ...Object.keys(followupNewAgents(key))]);
+    const main = v.participants?.find((p) => p.key === 'do')?.spec || v.agents?.do || {};
+    followupNewAgents(key)[agentKey] = { provider: main.provider || 'claude', ...(main.model ? { model: main.model } : {}) };
+    return agentKey;
+  };
   const choose = (item) => {
     if (!item || !token || !ta.isConnected) return close();
+    if (fromChip) {
+      const picked = item.kind === 'new' ? { selector: `agent:${addAgent()}`, newAgent: true } : { selector: item.selector };
+      close();
+      ta.focus();
+      return setRecipientChip(key, picked);
+    }
     if (item.kind === 'people') { peopleMode = true; active = 0; items = build(); return render(); }
     if (item.kind === 'new') {
-      const v = live();
-      const agentKey = nextAgentKeyFor([...(v.participants || []).map((p) => p.key), ...Object.keys(followupNewAgents(key))]);
-      const main = v.participants?.find((p) => p.key === 'do')?.spec || v.agents?.do || {};
-      followupNewAgents(key)[agentKey] = { provider: main.provider || 'claude', ...(main.model ? { model: main.model } : {}) };
-      insert(`@${participantLabelOf(agentKey, v)}`, `agent:${agentKey}`, { newAgent: true });
+      const agentKey = addAgent();
+      insert(`@${participantLabelOf(agentKey, live())}`, `agent:${agentKey}`, { newAgent: true });
       return renderTaskPage();
     }
     insert(item.token || `@${item.label}`, item.selector);
@@ -22655,10 +22793,13 @@ function wireAgentMention(ta, box, wiredView, key) {
       el.addEventListener('mousedown', (ev) => { ev.preventDefault(); choose(items[+el.dataset.i]); });
       el.addEventListener('mouseenter', () => { active = +el.dataset.i; menu.querySelectorAll('.am-opt').forEach((o, j) => o.classList.toggle('active', j === active)); });
     });
-    placeCaretMenu(menu, ta, token.start);
+    if (fromChip) {
+      const r = fromChip.getBoundingClientRect();
+      placeCaretMenu(menu, ta, 0, { lineTop: r.top, top: r.bottom + 2, left: r.left });
+    } else placeCaretMenu(menu, ta, token.start);
     menu.scrollTop = scrolled;
     revealActiveOption(menu);
-    openAgentMention = { key, owner: ta, peopleMode, active };
+    if (!fromChip) openAgentMention = { key, owner: ta, peopleMode, active };
   };
   const update = () => {
     token = tokenAt();
@@ -22675,16 +22816,39 @@ function wireAgentMention(ta, box, wiredView, key) {
     active = Math.min(active, Math.max(0, items.length - 1));
     render();
   };
+  // The menu's keys, wherever focus is (the field, or the recipient chip): true when one was used.
+  const navigate = (ev) => {
+    if (!menu) return false;
+    if (ev.key === 'Escape') close();
+    else if (!items.length) return false;
+    else if (ev.key === 'ArrowDown') { active = (active + 1) % items.length; render(); }
+    else if (ev.key === 'ArrowUp') { active = (active - 1 + items.length) % items.length; render(); }
+    else if (ev.key === 'Enter' || ev.key === 'Tab') choose(items[active]);
+    else return false;
+    return true;
+  };
   ta.addEventListener('input', update);
   ta.addEventListener('keydown', (ev) => {
-    if (!menu) return;
-    if (ev.key === 'Escape') { ev.preventDefault(); ev.stopImmediatePropagation(); close(); }
-    else if (!items.length) return;
-    else if (ev.key === 'ArrowDown') { ev.preventDefault(); ev.stopImmediatePropagation(); active = (active + 1) % items.length; render(); }
-    else if (ev.key === 'ArrowUp') { ev.preventDefault(); ev.stopImmediatePropagation(); active = (active - 1 + items.length) % items.length; render(); }
-    else if (ev.key === 'Enter' || ev.key === 'Tab') { ev.preventDefault(); ev.stopImmediatePropagation(); choose(items[active]); }
+    if (navigate(ev)) { ev.preventDefault(); ev.stopImmediatePropagation(); }
   });
-  ta.addEventListener('blur', () => setTimeout(close, 150));
+  ta.addEventListener('blur', () => setTimeout(() => { if (!fromChip) close(); }, 150));
+  // The recipient chip opens this same menu: the task's agents and a new one.
+  ta.recipientMenu = {
+    open(el) {
+      const v = live();
+      if (!menu || !fromChip) close();
+      fromChip = el;
+      token = { start: 0, end: 0, query: '' };
+      items = [...agentItems(), { kind: 'new', label: 'New agent…' }];
+      const current = recipientChip(v, key)?.selector;
+      active = Math.max(0, items.findIndex((item) => item.selector === current));
+      el.setAttribute('aria-expanded', 'true');
+      render();
+    },
+    isOpen: () => !!menu && !!fromChip,
+    close,
+    keydown: navigate,
+  };
   // Focus is given back before the caret is (restoreFollowupFocus), so look once
   // both are in place.
   ta.addEventListener('focus', () => queueMicrotask(() => {
@@ -22787,6 +22951,7 @@ function wireFollowups(v) {
       wireAgentMention(ta, box, v, key);
       wireNewAgentForms(box, v, key);
     }
+    syncRecipientChip(ta, shared ? v : null, key);
     wireFollowupSizing(ta, key);
     const send = async () => {
       // What is sent is what the box shows: the mic stops here, not into an emptied box.
@@ -22801,15 +22966,20 @@ function wireFollowups(v) {
       const waiting = uploading ? beginActionFeedback(btn) : null;
       let sent = false;
       try {
-        const message = await composedMessage(text, images, files);
+        // The recipient chip is the message's first mention, sent as if typed —
+        // but after Confirm the message starts a new task (Continue), whose
+        // prompt names no agent of this one: there it only picks who carries on.
+        const said = shared ? chippedText(v, key, text) : { text, mentions: [] };
+        const sealed = (v.actions || []).find((a) => a.name === 'followUp')?.label === 'Continue';
+        const message = await composedMessage(sealed ? text : said.text, images, files);
         if (!text && !images.length && !files.length) return;
         // A shared conversation addresses whoever was mentioned, in order;
         // new agents travel with the message that calls them.
-        const picked = shared ? locateMentions(text, followupMentions(key)) : [];
-        const mentions = shared ? [...picked, ...typedMentions(text).filter((t) => !picked.some((m) => m.index === t.index))] : [];
+        const picked = shared ? locateMentions(said.text, said.mentions) : [];
+        const mentions = shared ? [...picked, ...typedMentions(said.text).filter((t) => !picked.some((m) => m.index === t.index))] : [];
         const newAgents = shared ? Object.fromEntries(Object.entries(followupNewAgents(key))
           .filter(([agentKey]) => mentions.some((m) => m.selector === `agent:${agentKey}`))) : {};
-        const to = shared ? composeRecipients(text, mentions, defaultRecipientFor(v)) : undefined;
+        const to = shared ? composeRecipients(said.text, mentions, defaultRecipientFor(v)) : undefined;
         const result = await postReply(v, role, { ...message, ...(shared ? { to } : {}),
           ...(Object.keys(newAgents).length ? { agents: newAgents } : {}) });
         sent = true;
@@ -22817,6 +22987,8 @@ function wireFollowups(v) {
           countMentions(to);
           delete S.followupMentions[key];
           delete S.followupNewAgents[key];
+          // Sent: the chip names the new default again.
+          delete S.recipientChips?.[key];
         }
         if (result?.continuedIn) {
           clearMessageDraft(key);
@@ -28174,8 +28346,9 @@ function openCaretMenu(className) {
   document.body.appendChild(menu);
   return menu;
 }
-function placeCaretMenu(menu, ta, pos) {
-  const edge = 8, xy = textareaCaretXY(ta, pos);
+// `xy`: where to open instead of the caret (a control's own corner).
+function placeCaretMenu(menu, ta, pos, xy = textareaCaretXY(ta, pos)) {
+  const edge = 8;
   const below = window.innerHeight - xy.top - edge, above = xy.lineTop - edge;
   menu.style.maxHeight = '';
   const natural = menu.offsetHeight;

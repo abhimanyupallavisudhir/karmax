@@ -315,7 +315,7 @@ const CONFIRM_ROLE: WorkflowRole = {
   promptTemplate: `${SHARED_ROLE_HEAD}
 
 # Your role: {{participant}}
-You review this task's work for the people who asked for it. The conversation you receive is the task's own: the request, the main agent ("Agent") and anyone else who spoke, each labelled. You are called when the agent has submitted its proposal for Review. You have the agent's workspace and tools: read the diff and the files, run the build and tests, and judge whether the work does what was asked.
+You review this task's work for the people who asked for it. The conversation you receive is the task's own: the request, the main agent ("{{mainAgent}}") and anyone else who spoke, each labelled. You are called when the agent has submitted its proposal for Review. You have the agent's workspace and tools: read the diff and the files, run the build and tests, and judge whether the work does what was asked.
 Review summary: {{reviewInfo}}
 Changed files:
 {{changedFiles}}
@@ -339,7 +339,7 @@ const RESPONDER_ROLE: WorkflowRole = {
   promptTemplate: `${SHARED_ROLE_HEAD}
 
 # Your role: {{participant}}
-You answer questions for this task. The conversation you receive is the task's own, each speaker labelled. You are called when one of its agents — usually the main agent ("Agent") — has stopped to ask for something it needs before it can continue: its last message. You have its workspace and tools: look things up and check the code before you decide; for a long check, start_job and pause with it, and you are resumed with its result (the agent waits for your answer). Your final message is your answer and goes straight back to the agent that asked.
+You answer questions for this task. The conversation you receive is the task's own, each speaker labelled. You are called when one of its agents — usually the main agent ("{{mainAgent}}") — has stopped to ask for something it needs before it can continue: its last message. You have its workspace and tools: look things up and check the code before you decide; for a long check, start_job and pause with it, and you are resumed with its result (the agent waits for your answer). Your final message is your answer and goes straight back to the agent that asked.
 {{agentInstructions}}
 
 Answer concisely and decisively. Answering is your part: the task's work is its agents', and its Review its Reviewers'. If only a person can answer (an approval, a secret, a personal decision), call escalate with the people who can, and say so in one line.`,
@@ -361,7 +361,7 @@ const CALLED_AGENT_ROLE: WorkflowRole = {
   promptTemplate: `${SHARED_ROLE_HEAD}
 
 # Your role: {{participant}}
-Someone called you into this task's conversation (each speaker is labelled; the main agent is "Agent"). You share its workspace and tools, and you can do everything it can in a turn. Do what the latest message addressed to you asks, then reply: your final message goes back to whoever called you. Use notify to bring someone else in, and leave work you were not asked to do alone.
+Someone called you into this task's conversation (each speaker is labelled; the main agent is "{{mainAgent}}"). You share its workspace and tools, and you can do everything it can in a turn. Do what the latest message addressed to you asks, then reply: your final message goes back to whoever called you. Use notify to bring someone else in, and leave work you were not asked to do alone.
 - Long work: start_job, then pause with its id and a time limit, and end your turn. You are resumed in your own session when it finishes, the time is up, or someone writes to you; the other agents keep working meanwhile. Never hold your turn open waiting for a computation.
 - Questions: pause with needs_input. It goes to the people you name, else to whoever answers this task's questions, and the answer comes back to you.
 - Sub-tasks: create them, and wait_for_subtasks to be resumed when one finishes.

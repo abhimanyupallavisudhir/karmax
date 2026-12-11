@@ -57,7 +57,7 @@ const { fakeConsole, launch } = require('../tests/helpers/fake-console.cjs');
     const bubbles = page.locator('#ck-thread .live-bubble');
     await page.waitForFunction(() => document.querySelectorAll('#ck-thread .live-bubble').length === 2);
     // Agent's turn started first (seq 1), so its bubble is first.
-    assert.deepEqual(await bubbles.locator('.role').allTextContents(), ['Agent · live', 'Agent 1 · live']);
+    assert.deepEqual(await bubbles.locator('.role').allTextContents(), ['Agent 0 · live', 'Agent 1 · live']);
     assert.equal(await page.locator('#live-bubble').count(), 0);
     // Text grows in place.
     send('agent.output', { role: 'do', participant: 'agent-1', turnId: 'turn-b', attempt: 1, source: 'assistant', text: 'parser.ts: switching to a stream reader; parse() now takes a ReadableStream.' });
@@ -83,7 +83,7 @@ const { fakeConsole, launch } = require('../tests/helpers/fake-console.cjs');
     const composerStop = page.locator('.followup-box .followup-stop');
     assert.equal(await composerStop.getAttribute('data-stop-agent'), 'do');
     await page.locator('.followup-input').fill('hold on');
-    assert.equal(await composerStop.getAttribute('title'), 'Stop Agent');
+    assert.equal(await composerStop.getAttribute('title'), 'Stop Agent 0');
 
     // Agent 1's own Stop stops Agent 1 only.
     await bubbles.nth(1).locator('[data-stop-agent]').click();
@@ -96,7 +96,7 @@ const { fakeConsole, launch } = require('../tests/helpers/fake-console.cjs');
     send('agent.activity', { role: 'do', participant: 'agent-1', turnId: 'turn-b', attempt: 1, id: 'turn-b', kind: 'turn', phase: 'completed', title: 'Turn' });
     send('view.updated', { stage: 'do', status: 'active', agentTurn: 'running', agentRole: 'do' });
     await page.waitForFunction(() => document.querySelectorAll('#ck-thread .live-bubble').length === 0
-      && document.getElementById('live-bubble')?.textContent.startsWith('Agent · live'));
+      && document.getElementById('live-bubble')?.textContent.startsWith('Agent 0 · live'));
     assert.ok(!(await page.locator('#ck-thread').textContent()).includes('ReadableStream'), 'a turn that ended shows no live text');
     assert.equal(errors.length, 0, errors.join('\n'));
     console.log('concurrent-agents.browser: ok');

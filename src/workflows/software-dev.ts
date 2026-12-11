@@ -1613,6 +1613,9 @@ async function softwareDevImpl(
     }
     return keys;
   };
+  /** What people call agent `key` now: the main agent is "Agent 0" once the
+   * task lists an Agent 1 (participants.ts mainAgentLabel). */
+  const agentLabel = (key: string): string => participantLabel(key, participantKeys());
   /** The harness selection an agent runs with (its authority is the activity's). */
   const participantSpec = (key: string): (Partial<AgentSpec> & { prompt?: string }) | undefined => {
     if (key === 'responder') return liveResponder?.kind === 'agent' ? liveResponder : undefined;
@@ -1890,7 +1893,7 @@ async function softwareDevImpl(
         : line.turn?.state === 'running' ? 'running' : line.turn || line.wait || line.busy ? 'waiting' : undefined;
       const lineWait = line?.wait ? { ...line.wait, participant: key } : undefined;
       return {
-        key, label: participantLabel(key), role: participantRole(key),
+        key, label: agentLabel(key), role: participantRole(key),
         ...(Object.keys(harness).length ? { spec: harness } : {}),
         state: lineState ?? state,
         messages: authored.get(key) ?? 0,
@@ -2478,7 +2481,7 @@ async function softwareDevImpl(
         waitingFor = {
           kind: 'human',
           ...(undecided !== undefined ? { summary: REVIEWER_UNDECIDED, detail: undecided.trim() || `${REVIEWER_UNDECIDED}.` }
-            : revisionBound ? { detail: `${participantLabel(reviewer)} asked for changes ${automatedRevisions[reviewer]} times in a row. Confirm, or send guidance.` }
+            : revisionBound ? { detail: `${agentLabel(reviewer)} asked for changes ${automatedRevisions[reviewer]} times in a row. Confirm, or send guidance.` }
             : gateDetail ? { detail: gateDetail } : {}),
           audience: layer.kind === 'human' && layer.audience?.length ? layer.audience : ['@creator'],
         };
@@ -2620,7 +2623,7 @@ async function softwareDevImpl(
       const key = selectorAgent(selector);
       if (!key || key === from) return true;
       const pair = [from, key].sort().join('|');
-      if ((pairCounts[pair] ?? 0) >= AGENT_PAIR_CAP) { refused.push(participantLabel(key)); return false; }
+      if ((pairCounts[pair] ?? 0) >= AGENT_PAIR_CAP) { refused.push(agentLabel(key)); return false; }
       pairCounts[pair] = (pairCounts[pair] ?? 0) + 1;
       return true;
     });
@@ -4812,7 +4815,7 @@ async function softwareDevImpl(
           ...(peers ? { peers } : {}),
           ...(concurrentAgents ? { concurrent: true } : {}),
           bindings: {
-            participant: participantLabel(key),
+            participant: agentLabel(key),
             agentInstructions: agentInstructions(prompt),
             reviewInfo: reviewInfo?.summary ?? '',
             changedFiles: (reviewInfo?.changedFiles ?? []).join('\n'),
@@ -4835,7 +4838,7 @@ async function softwareDevImpl(
       // Its caller hears why, rather than waiting on an agent that is not working.
       if (line) msgs.push({ id: `failed-${msgs.length}`, role: 'system', ts: Date.now(),
         to: calledBy[key] && selectorAgent(calledBy[key]!) ? [calledBy[key]!] : [],
-        text: `${participantLabel(key)}'s turn failed: ${clip(innermostMessage(e), 600)}` });
+        text: `${agentLabel(key)}'s turn failed: ${clip(innermostMessage(e), 600)}` });
       return undefined;
     } finally {
       if (line?.live) {
@@ -4890,7 +4893,7 @@ async function softwareDevImpl(
   function noteStopped(key: string, stop?: { by?: string; byLabel?: string }): void {
     lastStoppedBy = stop?.by;
     msgs.push({ id: `stop-${msgs.length}`, role: 'system', to: [], ts: Date.now(),
-      text: `${stop?.byLabel ? `${stop.byLabel} stopped` : 'Stopped'} ${participantLabel(key)}.` });
+      text: `${stop?.byLabel ? `${stop.byLabel} stopped` : 'Stopped'} ${agentLabel(key)}.` });
   }
 
   /** Address `reply` and act on it: agents it names are called, people it names
@@ -5034,8 +5037,8 @@ async function softwareDevImpl(
     if (!to.length) return;
     const root = (world as WorldHandle | undefined)?.root?.replace(/\/+$/, '') ?? '';
     const shown = (file: string) => root && file.startsWith(`${root}/`) ? file.slice(root.length + 1) : file;
-    const writer = known(overwrite.writer) ? participantLabel(overwrite.writer) : overwrite.writer;
-    const opener = known(overwrite.opener) ? participantLabel(overwrite.opener) : overwrite.opener;
+    const writer = known(overwrite.writer) ? agentLabel(overwrite.writer) : overwrite.writer;
+    const opener = known(overwrite.opener) ? agentLabel(overwrite.opener) : overwrite.opener;
     msgs.push({ id: `${QUIET_NOTICE}shared-${msgs.length}`, role: 'system', to: to.map(agentSelector), ts: Date.now(),
       text: `${opener} is writing \`${shown(overwrite.path)}\`, which ${writer} wrote: `
         + (overwrite.kept && overwrite.shelf ? `${writer}'s version is kept at \`${shown(overwrite.shelf)}\`.`
@@ -5081,7 +5084,7 @@ async function softwareDevImpl(
           // with the others, as before.
           serialAgents.add(key);
           msgs.push({ id: `serial-${msgs.length}`, role: 'system', to: [], ts: Date.now(),
-            text: `${participantLabel(key)} could not get its own copy of the code (${clip(innermostMessage(error), 300)}): it takes turns with the others.` });
+            text: `${agentLabel(key)} could not get its own copy of the code (${clip(innermostMessage(error), 300)}): it takes turns with the others.` });
           break;
         }
         linesVersion++;
@@ -5108,7 +5111,7 @@ async function softwareDevImpl(
         // Not started again on its own: the next message to it calls it.
         agentQueue = agentQueue.filter((queued) => queued !== key);
         msgs.push({ id: `line-failed-${msgs.length}`, role: 'system', to: [], ts: Date.now(),
-          text: `${participantLabel(key)} stopped: ${clip(innermostMessage(error), 300)}` });
+          text: `${agentLabel(key)} stopped: ${clip(innermostMessage(error), 300)}` });
       }
     } finally {
       if (line.stop && !cancelled) {
@@ -5187,7 +5190,7 @@ async function softwareDevImpl(
    * told live); a conflict goes back to it. True when handed back. */
   async function settleLine(line: AgentLine, turn: AgentTurnResult & { reply?: Message }): Promise<boolean> {
     const key = line.key;
-    const label = participantLabel(key);
+    const label = agentLabel(key);
     const branch = line.checkout?.repos[0]?.branch;
     let settled: AgentSettle;
     try {
@@ -5212,7 +5215,7 @@ async function softwareDevImpl(
    * where the merge is left in progress; after LANDING_ROUNDS rounds in a row
    * its caller decides and the work stays on its branch. True when handed back. */
   function handBack(key: string, files: string[], conflicts: string[], branch: string | undefined): boolean {
-    const label = participantLabel(key);
+    const label = agentLabel(key);
     const rounds = (landings[key]?.state === 'conflict' ? landings[key]!.rounds : 0) + 1;
     landings[key] = { state: 'conflict', files: files.length, conflicts, rounds, ...(branch ? { branch } : {}) };
     linesVersion++;
@@ -5245,7 +5248,7 @@ async function softwareDevImpl(
    * meanwhile; a conflict found now (the checkout moved) goes back too. */
   async function landReady(): Promise<void> {
     for (let key = landable(); key !== undefined; key = landable()) {
-      const label = participantLabel(key);
+      const label = agentLabel(key);
       const branch = landings[key]!.branch;
       landingNow = key;
       let landed: AgentLanded | undefined;
@@ -5294,7 +5297,7 @@ async function softwareDevImpl(
     await stopShareGuard();
     const unlanded = Object.entries(landings).filter(([, landing]) => landing.files > 0);
     if (unlanded.length && why === 'landed') msgs.push({ id: `unlanded-${msgs.length}`, role: 'system', to: [], ts: Date.now(),
-      text: unlanded.map(([key, landing]) => `${participantLabel(key)}'s work did not land: it stays on ${landing.branch ?? 'its branch'}.`).join('\n') });
+      text: unlanded.map(([key, landing]) => `${agentLabel(key)}'s work did not land: it stays on ${landing.branch ?? 'its branch'}.`).join('\n') });
   }
 
   type TurnPeer = { agent: string; label: string; roots: Array<{ name: string; root: string }> };
@@ -5305,10 +5308,10 @@ async function softwareDevImpl(
     if (!concurrentAgents || !world) return undefined;
     const peers: TurnPeer[] = [];
     if (lineAgent(key) ? mainLineTurns > 0 : false)
-      peers.push({ agent: MAIN_AGENT, label: participantLabel(MAIN_AGENT),
+      peers.push({ agent: MAIN_AGENT, label: agentLabel(MAIN_AGENT),
         roots: worldRepos(world as WorldHandle).map((repo) => ({ name: repo.name, root: repo.root })) });
     for (const line of lines.values()) if (line.key !== key && line.live && line.checkout)
-      peers.push({ agent: line.key, label: participantLabel(line.key), roots: line.checkout.repos.map((repo) => ({ name: repo.name, root: repo.root })) });
+      peers.push({ agent: line.key, label: agentLabel(line.key), roots: line.checkout.repos.map((repo) => ({ name: repo.name, root: repo.root })) });
     return peers.length ? peers : undefined;
   }
 
@@ -5319,7 +5322,7 @@ async function softwareDevImpl(
     const to = [...(mainLineTurns > 0 && key !== MAIN_AGENT ? [MAIN_AGENT] : []),
       ...[...lines.values()].filter((line) => line.key !== key && line.live).map((line) => line.key)];
     if (!to.length) return;
-    const label = participantLabel(key);
+    const label = agentLabel(key);
     msgs.push({ id: `${QUIET_NOTICE}peer-${msgs.length}`, role: 'system', to: to.map(agentSelector), ts: Date.now(),
       text: started ? `${label} started working in ${roots.map((root) => `\`${root}\``).join(', ')} (read-only to you: read its files, \`git -C <path> diff\` shows its uncommitted edits).`
         : `${label} stopped working${roots.length ? `; its tree stays at ${roots.map((root) => `\`${root}\``).join(', ')}` : ''}.` });
@@ -5328,7 +5331,7 @@ async function softwareDevImpl(
   /** What the task shows while it waits for concurrent agents at work. */
   function linesWaitView(): NonNullable<TaskView['waitingFor']> {
     const first = [...lines.keys()][0] ?? agentQueue.find(lineAgent) ?? Object.keys(landings)[0];
-    return { kind: 'subagent', summary: `Waiting for ${first ? participantLabel(first) : 'the agents'}`, ...(first ? { participant: first } : {}) };
+    return { kind: 'subagent', summary: `Waiting for ${first ? agentLabel(first) : 'the agents'}`, ...(first ? { participant: first } : {}) };
   }
 
   /** Continue-as-new only at a moment with no live line (§ 4): while lines
@@ -5353,7 +5356,7 @@ async function softwareDevImpl(
       if (!linesBusy()) break;
       const first = [...lines.keys()][0] ?? agentQueue.find(lineAgent) ?? Object.keys(landings)[0];
       status = 'waiting';
-      waitingFor = { kind: 'subagent', summary: `Review after ${first ? participantLabel(first) : 'the agents'}`,
+      waitingFor = { kind: 'subagent', summary: `Review after ${first ? agentLabel(first) : 'the agents'}`,
         ...(first ? { participant: first } : {}) };
       await publish();
       const version = linesVersion;
@@ -5476,7 +5479,7 @@ async function softwareDevImpl(
       const state = participantSessions[key];
       const caughtUp = !!state && state.seen === msgs.length;
       question = { id: `ask-${msgs.length}`, role: 'agent', author: key, ts: Date.now(), to: [],
-        text: text || `${participantLabel(key)} paused for your input.` };
+        text: text || `${agentLabel(key)} paused for your input.` };
       msgs.push(question);
       if (caughtUp) state!.seen = msgs.length;
     }
@@ -5488,7 +5491,7 @@ async function softwareDevImpl(
       await deliverReply(question, needsInput.audience, true);
       return { kind: 'human', audience: [...needsInput.audience], detail, ...urgency, items };
     }
-    if (managedByParent && await notifyParent(raiseType ?? 'needs_info', `${participantLabel(key)} asks: ${detail}`)) {
+    if (managedByParent && await notifyParent(raiseType ?? 'needs_info', `${agentLabel(key)} asks: ${detail}`)) {
       parentAsker = key;
       return { kind: 'parent', detail, items };
     }

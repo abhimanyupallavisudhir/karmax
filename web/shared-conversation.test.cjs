@@ -42,7 +42,7 @@ global.S = {
   ],
 };
 global.ICON = { stop: '<svg></svg>' };
-for (const fn of ['defaultRecipientFor', 'sharedConversation', 'participantLabelOf', 'messageOrigin', 'messageSpeaker', 'recipientLabel', 'recipientsHtml', 'composeRecipients',
+for (const fn of ['defaultRecipientFor', 'sharedConversation', 'hasCalledAgents', 'participantLabelOf', 'messageOrigin', 'messageSpeaker', 'recipientLabel', 'recipientsHtml', 'composeRecipients',
   'wikiMarkdownCodeRanges', 'wikiRefMatches', 'withWikiRefLinks', 'nextAgentKeyFor', 'locateMentions', 'taskTranscripts', 'conversationTextKey', 'unreadTurns', 'stepTurn', 'stepKey', 'conversationEntries', 'setupStep', 'setupEnded', 'setupGroupEntries', 'setupRunState', 'setupRestore', 'setupCause', 'setupOutput', 'setupWhatHtml', 'setupPhaseText', 'setupOwnsError', 'setupGroupHtml', 'setupFixesHtml', 'entryMessageId', 'bookmarkOf', 'bookmarkedBy', 'bookmarkMark', 'withRolePrompt', 'taskRecord', 'formEntryKey', 'formContext', 'messageLinkWriter', 'waitDismissHtml', 'todoDismissTip', 'statusBackLink', 'parseStatusQuote', 'statusSectionLabel', 'statusQuoteHtml', 'renderConversationEntry',
   'activeAgentsHtml', 'waitingText', 'waitingLabel', 'accountWaitReason', 'stoppableAgent', 'stopAgentButton', 'conversationPresence', 'liveSetup', 'liveSetupText', 'setupPhaseText',
   'concurrentAgents', 'workingAgents', 'addressedAgent', 'landingTip', 'landingMark', 'biggerComputerFix', 'fixesHtml', 'composerStopHtml', 'composerStopTarget', 'followupMentions',
@@ -135,25 +135,25 @@ assert.strictEqual(defaultRecipientFor(asked), 'agent:do');
   assert.strictEqual(placeholder([main], [{ id: 'a', role: 'agent', text: 'Hi', ts: 1 }]), 'Message the agent');
   assert.strictEqual(placeholder([main, { key: 'responder', label: 'Responder', state: 'idle', messages: 0 },
     { key: 'confirm', label: 'Reviewer', state: 'idle', messages: 0 }], []), 'Message the agent');
-  // Two agents, default the main agent: its name.
-  assert.strictEqual(placeholder([main, helper], [{ id: 'u', role: 'user', author: 'user:user-1', text: 'Go', ts: 1 }]), 'Message Agent');
+  // Two agents, default the main agent: its name, "Agent 0" beside Agent 1.
+  assert.strictEqual(placeholder([main, helper], [{ id: 'u', role: 'user', author: 'user:user-1', text: 'Go', ts: 1 }]), 'Message Agent 0');
   // An agent called in but not yet spoken (queued, working) is in the conversation too.
-  assert.strictEqual(placeholder([main, { ...helper, messages: 0, state: 'queued' }], []), 'Message Agent');
-  assert.strictEqual(placeholder([main, { ...helper, messages: 0, state: 'running' }], []), 'Message Agent');
+  assert.strictEqual(placeholder([main, { ...helper, messages: 0, state: 'queued' }], []), 'Message Agent 0');
+  assert.strictEqual(placeholder([main, { ...helper, messages: 0, state: 'running' }], []), 'Message Agent 0');
   // A helper asked you: reply to it, until you answer.
   const msgs = [{ id: 'q', role: 'agent', author: 'agent-1', to: ['user:user-1'], text: 'Which region?', ts: 1 }];
   assert.strictEqual(placeholder([main, helper], msgs), 'Reply to Agent 1');
   msgs.push({ id: 'r', role: 'user', author: 'user:user-1', to: ['agent:agent-1'], text: 'EU', ts: 2 });
-  assert.strictEqual(placeholder([main, helper], msgs), 'Message Agent');
+  assert.strictEqual(placeholder([main, helper], msgs), 'Message Agent 0');
   // Asked through a group (@creator) too; the main agent speaking takes it back.
   msgs.push({ id: 'q2', role: 'agent', author: 'agent-1', to: ['@creator'], text: 'Which zone?', ts: 3 });
   assert.strictEqual(placeholder([main, helper], msgs), 'Reply to Agent 1');
   msgs.push({ id: 'm', role: 'agent', text: 'Done.', ts: 4 });
-  assert.strictEqual(placeholder([main, helper], msgs), 'Message Agent');
+  assert.strictEqual(placeholder([main, helper], msgs), 'Message Agent 0');
   // A helper talking to another agent, or asking someone else, does not change it.
   msgs.push({ id: 'h', role: 'agent', author: 'agent-1', to: ['agent:do'], text: 'Looks fine.', ts: 5 },
     { id: 'b', role: 'agent', author: 'agent-1', to: ['user:user-2'], text: 'Bea, which zone?', ts: 6 });
-  assert.strictEqual(placeholder([main, helper], msgs), 'Message Agent');
+  assert.strictEqual(placeholder([main, helper], msgs), 'Message Agent 0');
   // A Responder that asked you is replied to by its name.
   assert.strictEqual(placeholder([main, { key: 'responder', label: 'Responder', state: 'idle', messages: 1 }],
     [{ id: 'q', role: 'agent', author: 'responder', to: ['user:user-1'], text: 'Which?', ts: 1 }]), 'Reply to Responder');
@@ -174,7 +174,7 @@ const busy = { taskId: 't', participants: [
   { key: 'confirm', label: 'Reviewer', state: 'idle' }], waitingFor: { kind: 'account' }, messages: [] };
 const list = activeAgentsHtml(busy);
 assert.deepStrictEqual([...list.matchAll(/data-stop-agent="([^"]+)" title="([^"]+)"/g)].map((m) => [m[1], m[2]]),
-  [['do', 'Stop Agent'], ['agent-1', 'Stop Agent 1'], ['agent-2', 'Stop Agent 2']]);
+  [['do', 'Stop Agent 0'], ['agent-1', 'Stop Agent 1'], ['agent-2', 'Stop Agent 2']]);
 assert.strictEqual(stoppableAgent(busy).key, 'agent-1', 'the innermost waiting agent');
 assert.deepStrictEqual(conversationPresence(busy, { shared: true, role: 'do' }), { label: 'Agent 1 · Waiting for a model login', tone: 'waiting' });
 busy.participants[2].state = 'running';

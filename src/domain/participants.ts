@@ -33,15 +33,47 @@ export function participantRole(key: string): AgentRole {
   return 'agent';
 }
 
-/** What people call it. Reviewers are numbered from the second. */
-export function participantLabel(key: string): string {
-  if (key === MAIN_AGENT) return 'Agent';
+/** An agent someone called in with `@` (`agent-N`), numbered from 1. */
+export function isCalledAgent(key: unknown): boolean {
+  return typeof key === 'string' && /^agent-[1-9][0-9]{0,2}$/.test(key);
+}
+
+/** The main agent is "Agent 0" once a task has an Agent 1 (any `agent-N`),
+ * else "Agent": the number exists to tell it from its numbered siblings, so a
+ * Responder or Reviewer alone leaves it "Agent". Display only: its key and
+ * selector stay `do` / `agent:do`. */
+export function mainAgentLabel(agents: Iterable<string> = []): string {
+  for (const key of agents) if (isCalledAgent(key)) return 'Agent 0';
+  return 'Agent';
+}
+
+/** What people call it, among the task's `agents` (keys). Reviewers are
+ * numbered from the second; the main agent per mainAgentLabel. */
+export function participantLabel(key: string, agents?: Iterable<string>): string {
+  if (key === MAIN_AGENT) return mainAgentLabel(agents);
   if (key === 'responder') return 'Responder';
   if (key === 'confirm') return 'Reviewer';
   const review = /^confirm-(\d+)$/.exec(key);
   if (review) return `Reviewer ${review[1]}`;
   const agent = /^agent-(\d+)$/.exec(key);
   return agent ? `Agent ${agent[1]}` : key;
+}
+
+/** Every agent a conversation shows: authors and agents addressed. */
+export function conversationAgentKeys(messages: ReadonlyArray<Pick<Message, 'role' | 'author' | 'to'>>): string[] {
+  const keys = new Set<string>([MAIN_AGENT]);
+  for (const m of messages) {
+    const author = messageAuthor(m);
+    if (author && isParticipantKey(author)) keys.add(author);
+    for (const selector of m.to ?? []) { const key = selectorAgent(selector); if (key) keys.add(key); }
+  }
+  return [...keys];
+}
+
+/** participantLabel bound to a task's agents. */
+export function participantLabels(agents: Iterable<string>): (key: string) => string {
+  const listed = [...agents];
+  return (key) => participantLabel(key, listed);
 }
 
 /** Participant key of the reviewer playing agent Review layer `agentIndex`
@@ -148,7 +180,7 @@ export function composeRecipients(text: string, mentions: Array<{ selector: stri
  * (delivered counts, live-delivery cursors) mean the same in both arrays.
  */
 export function conversationFor(messages: readonly Message[], key: string,
-  labelOf: (participant: string) => string = participantLabel,
+  labelOf: (participant: string) => string = participantLabels(conversationAgentKeys(messages)),
   workOf?: (m: Message) => string | undefined): Message[] {
   return messages.map((m) => {
     if (m.role === 'system') return m;
@@ -189,4 +221,9 @@ export function workDigest(items: ReadonlyArray<{ kind?: string; title?: string;
     return item.kind === 'command' ? `ran \`${title}\`${mark}` : `${title}${mark}`;
   });
   return `(${done.length > max ? `… ${done.length - max} earlier steps; ` : ''}${shown.join('; ')})`;
+}
+
+/** A task's agent keys as its last saved view lists them. */
+export function taskAgentKeys(task: { lastView?: { participants?: ReadonlyArray<{ key: string }> } } | undefined): string[] {
+  return task?.lastView?.participants?.map((p) => p.key) ?? [];
 }

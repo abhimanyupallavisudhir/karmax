@@ -213,7 +213,8 @@ describe('agents called in with @ keep their own Notes (wiki features/long-runni
     const agent1 = await called(f);
     const owner = await f.tokenFor('user:owner');
     expect(await f.api.taskNotes(agent1, f.task.id)).toMatchObject({ path: `tasks/${f.num}/notes-agent-1`, agent: 'agent-1', exists: false,
-      pages: [{ agent: 'do', label: 'Agent', path: `tasks/${f.num}/notes` }, { agent: 'agent-1', label: 'Agent 1', path: `tasks/${f.num}/notes-agent-1` }] });
+      // The Notes switch names them as the conversation does: "Agent 0" beside Agent 1.
+      pages: [{ agent: 'do', label: 'Agent 0', path: `tasks/${f.num}/notes` }, { agent: 'agent-1', label: 'Agent 1', path: `tasks/${f.num}/notes-agent-1` }] });
     await f.api.saveTaskNotes(agent1, f.task.id, { content: '- Ann: never touch prod', baseRevision: '' });
     await f.api.saveTaskNotes(f.agentToken, f.task.id, { content: '- main plan', baseRevision: '' });
     const page = readWikiPage(f.canonical, `tasks/${f.num}/notes-agent-1`)!;

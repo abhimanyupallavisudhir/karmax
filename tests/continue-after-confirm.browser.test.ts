@@ -125,8 +125,9 @@ it('on a finished task with several agents, replying to Agent 1 carries Agent 1 
     const box = page.locator('.followup-box[data-role="do"]');
     const send = box.locator('.followup-send');
     await send.waitFor();
-    // Agent 1 spoke last, to its people: the box replies to it, and Continue carries it on.
-    expect(await box.locator('.followup-input').getAttribute('placeholder')).toBe('Reply to Agent 1 · @ to call an agent or person · [[ for wiki');
+    // Agent 1 spoke last, to its people: the box replies to it (its chip), and Continue carries it on.
+    await expect.poll(() => box.locator('.recipient-chip').textContent()).toBe('@Agent 1▾');
+    expect(await box.locator('.followup-input').getAttribute('placeholder')).toBe('Reply · @ to call an agent or person · [[ for wiki');
     expect((await send.textContent())?.trim()).toBe('Continue');
     await box.locator('.followup-input').fill('Then fix lemma 2');
     const screenshots = process.env.KARMAX_SCREENSHOT_DIR;

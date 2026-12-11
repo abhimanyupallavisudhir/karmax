@@ -119,7 +119,7 @@ describe('software-dev 1.27: one conversation, several agents (real Temporal + g
     let v = await view(handle);
     expect(v.stage).toBe('do');
     expect(v.participants.map((p: any) => p.state)).toEqual(['idle', 'idle']);
-    expect(v.messages.filter((m: any) => m.role === 'system').map((m: any) => m.text)).toEqual(['Ann stopped Agent 1.', 'Ann stopped Agent.']);
+    expect(v.messages.filter((m: any) => m.role === 'system').map((m: any) => m.text)).toEqual(['Ann stopped Agent 1.', 'Ann stopped Agent 0.']);
     expect(authored(v)).not.toContain('do');
     // Nothing runs until someone writes to it; then it carries on.
     await new Promise((resolve) => setTimeout(resolve, 1500));
@@ -130,7 +130,7 @@ describe('software-dev 1.27: one conversation, several agents (real Temporal + g
     expect(authored(v)).not.toContain('agent-1');
     // It reads what it was working on, that it was stopped, and the new message.
     expect(v.messages.find((m: any) => m.author === undefined && m.role === 'agent')?.text)
-      .toContain('heard: user: Work. | user: Have a look. | system: Ann stopped Agent 1. | system: Ann stopped Agent. | user: Carry on.');
+      .toContain('heard: user: Work. | user: Have a look. | system: Ann stopped Agent 1. | system: Ann stopped Agent 0. | user: Carry on.');
     await handle.signal('cancel');
     await handle.result();
   }, 60_000);

@@ -109,7 +109,8 @@ it('shows, edits and follows a long-running task\'s Notes, its mode, and a fresh
     await api.saveTaskNotes(agent1, task.id, { content: '- Ann (rule): never touch prod', baseRevision: '' });
     const pages = card.locator('.notes-pages');
     await pages.locator('button', { hasText: 'Agent 1' }).waitFor();
-    expect(await pages.locator('button[aria-pressed="true"]').innerText()).toBe('Agent');
+    // Beside Agent 1 the main agent's page is "Agent 0", as the conversation names it.
+    expect(await pages.locator('button[aria-pressed="true"]').innerText()).toBe('Agent 0');
     await card.locator('.notes-body', { hasText: 'Ann wants it by Friday' }).waitFor();
     await pages.locator('button', { hasText: 'Agent 1' }).click();
     await card.locator('.notes-body', { hasText: 'never touch prod' }).waitFor();
