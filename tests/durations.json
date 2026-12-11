@@ -833,6 +833,7 @@
   "tests/settings-persistence.browser.test.ts": 13.1,
   "tests/settled-requests.test.ts": 0.7,
   "tests/setup-fix-ui.test.ts": 4,
+  "tests/setup-steps.test.ts": 2.4,
   "tests/several-branches-setting.test.ts": 1.8,
   "tests/share-guard.test.ts": 12,
   "tests/shared-ci-failures.test.ts": 1.4,

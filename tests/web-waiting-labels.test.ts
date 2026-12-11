@@ -86,6 +86,8 @@ vm.runInContext(
     extractFunction('runSubRow'),
     extractFunction('runPageRow'),
     extractFunction('conversationPresence'),
+    // Its computer being set up: the phase under way (web/app.js liveSetup).
+    ...['setupStep', 'setupEnded', 'setupCause', 'setupPhaseText', 'liveSetup', 'liveSetupText'].map(extractFunction),
   ].join('\n'),
   context,
 );
