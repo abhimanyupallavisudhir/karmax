@@ -816,14 +816,18 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   },
   {
     name: 'read_notes',
-    description: 'Read a task\'s Notes: its agent\'s working memory (plan, open threads, decisions, how-tos), the wiki page tasks/<num>/notes of its project, always as the main wiki has it. Returns the markdown and its revision (what a whole rewrite names). Defaults to your own task.',
-    parameters: { type: 'object', properties: { task: { type: 'string', description: 'A task id or its number in your project; omit for your own.' } } },
+    description: 'Read a task\'s Notes: an agent\'s working memory (plan, open threads, decisions, how-tos), the wiki page tasks/<num>/notes of its project (an agent called in with @ keeps its own, tasks/<num>/notes-agent-N), always as the main wiki has it. Returns the markdown, its revision (what a whole rewrite names) and the task\'s pages. Defaults to your own task and your own Notes.',
+    parameters: { type: 'object', properties: {
+      task: { type: 'string', description: 'A task id or its number in your project; omit for your own.' },
+      agent: { type: 'string', description: 'Whose Notes: do (the main agent) or agent-1, …; omit for your own.' },
+    } },
   },
   {
     name: 'update_notes',
     description: 'Write your task\'s Notes, saved at once to the main wiki (no pull request; every version kept in its history; people read and can edit them too). Prefer edits: [{old, new}], each replacing text found exactly once in the Notes as they are now. To replace them whole, send content with base_revision (the revision you read; "" when there are none yet): refused if someone changed them since. Keep in them what a fresh session would otherwise lose (at most 64000 characters): instructions, preferences and promises from people (who, when), facts to act on, the plan, open threads and why they wait.',
     parameters: { type: 'object', properties: {
       task: { type: 'string', description: 'Omit for your own task.' },
+      agent: { type: 'string', description: 'Whose Notes: do (the main agent) or agent-1, …; omit for your own.' },
       edits: { type: 'array', items: { type: 'object', properties: { old: { type: 'string' }, new: { type: 'string' } }, required: ['old', 'new'] } },
       content: { type: 'string', description: 'The whole Notes (markdown, no frontmatter).' },
       base_revision: { type: 'string' },
@@ -1445,6 +1449,8 @@ export function platformToolHandlers(
   /** Read per command: project secrets can change mid-turn. */
   workEnv?: () => Record<string, string>,
 ): Record<string, (args: any) => Promise<string>> {
+  /** Whose Notes a read_notes/update_notes call names (absent: the caller's own). */
+  const notesAgentQuery = (agent: unknown) => typeof agent === 'string' && agent.trim() ? `?agent=${encodeURIComponent(agent.trim())}` : '';
   const platformRequest = (method: string, requestPath: string, body?: unknown) => {
     if (!ctx.platformRequest) throw new Error(`${BRAND} gateway is unavailable to this agent`);
     return ctx.platformRequest(method, requestPath, body);
@@ -2009,12 +2015,14 @@ export function platformToolHandlers(
     },
     async read_notes(args) {
       const task = encodeURIComponent(String(args?.task ?? ctx.taskId ?? ''));
-      const notes = await platformRequest('GET', `/api/tasks/${task}/agent-notes`) as { path: string; content: string; revision: string; exists: boolean; longRunning: boolean };
-      return JSON.stringify({ path: notes.path, revision: notes.revision, longRunning: notes.longRunning, content: notes.exists ? notes.content : '(none yet)' });
+      const notes = await platformRequest('GET', `/api/tasks/${task}/agent-notes${notesAgentQuery(args?.agent)}`) as { path: string; content: string;
+        revision: string; exists: boolean; longRunning: boolean; pages?: Array<{ agent: string; label: string; path: string }> };
+      return JSON.stringify({ path: notes.path, revision: notes.revision, longRunning: notes.longRunning, content: notes.exists ? notes.content : '(none yet)',
+        ...((notes.pages?.length ?? 0) > 1 ? { pages: notes.pages!.map((page) => ({ agent: page.agent, label: page.label, path: page.path })) } : {}) });
     },
     async update_notes(args) {
       const task = encodeURIComponent(String(args?.task ?? ctx.taskId ?? ''));
-      return JSON.stringify(await platformRequest('PUT', `/api/tasks/${task}/agent-notes`, {
+      return JSON.stringify(await platformRequest('PUT', `/api/tasks/${task}/agent-notes${notesAgentQuery(args?.agent)}`, {
         ...(Array.isArray(args?.edits) ? { edits: args.edits } : {}),
         ...(typeof args?.content === 'string' ? { content: args.content } : {}),
         ...(typeof args?.base_revision === 'string' ? { baseRevision: args.base_revision } : {}),

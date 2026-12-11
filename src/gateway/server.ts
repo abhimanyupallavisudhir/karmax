@@ -7885,15 +7885,18 @@ export class Gateway {
         try { return this.json(res, 200, await api.importTaskBranch(token, String(b.sourceTaskId ?? ''), Number.isInteger(attempt) ? { attempt } : {})); }
         catch (error) { return this.json(res, errorStatus(error, 409), { error: error instanceof Error ? error.message : String(error) }); }
       }
-      // A task's Notes (wiki features/long-running): its project wiki's tasks/<num>/notes, on the main wiki.
+      // A task's Notes (wiki features/long-running): its project wiki's tasks/<num>/notes (an agent called in: tasks/<num>/notes-agent-N), on the main wiki.
       const taskNotes = p.match(/^\/api\/tasks\/([^/]+)\/agent-notes$/);
       if (taskNotes && (method === 'GET' || method === 'PUT')) {
         const key = decodeURIComponent(taskNotes[1]!);
         try {
           res.setHeader('cache-control', 'private, no-store');
-          if (method === 'GET') return this.json(res, 200, await api.taskNotes(token, key));
+          // Whose page: ?agent=do|agent-N (absent: the caller's own, else the main agent's).
+          const agent = url.searchParams.get('agent') ?? undefined;
+          if (method === 'GET') return this.json(res, 200, await api.taskNotes(token, key, agent ? { agent } : {}));
           const b = await this.body(req);
           return this.json(res, 200, await api.saveTaskNotes(token, key, {
+            ...(agent ?? (typeof b.agent === 'string' ? b.agent : undefined) ? { agent: agent ?? b.agent } : {}),
             ...(typeof b.content === 'string' ? { content: b.content } : {}),
             ...(Array.isArray(b.edits) ? { edits: b.edits.map((edit: { old?: unknown; new?: unknown }) => ({ old: String(edit?.old ?? ''), new: String(edit?.new ?? '') })) } : {}),
             ...(typeof b.baseRevision === 'string' ? { baseRevision: b.baseRevision } : {}),

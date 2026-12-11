@@ -1,5 +1,6 @@
 import type { Message } from './types.js';
 import { BRAND } from './brand.js';
+import { MAIN_AGENT, agentSelector, isParticipantKey, participantLabel, participantRole } from './participants.js';
 
 /**
  * Long-running mode (wiki features/long-running): a task's agent works from a
@@ -35,16 +36,44 @@ export function notesSizeText(chars: number | undefined): string {
  * for that task, so `[[proj:tag:task-<num>]]` inlines them all and
  * `[[proj:tasks/<num>/notes]]` just the Notes. Never `default`.
  */
-export const notesPath = (task: string | number) => `tasks/${task}/notes`;
+export const notesPath = (task: string | number, agent?: string) =>
+  agent && agent !== MAIN_AGENT ? `tasks/${task}/notes-${agent}` : `tasks/${task}/notes`;
 export const taskLabel = (task: string | number) => `task-${task}`;
+
+/**
+ * Whose Notes a page is. Each agent that works on a task — the main one and
+ * every agent called in with @ (`agent-N`) — keeps its own page: concurrent
+ * agents never contend on one revision, and each fresh session is pinned only
+ * its own memory. A called-in agent's page sits beside the main one
+ * (`tasks/<num>/notes-agent-1`), never under it: in the wiki a folder holding
+ * a page is a leaf, and anything inside it is that page's attached file.
+ * The Responder and Reviewers keep none. Undefined: not an agent with Notes.
+ */
+export function notesAgent(key: string | undefined): string | undefined {
+  if (!key || key === MAIN_AGENT || key === 'main') return MAIN_AGENT;
+  return isParticipantKey(key) && participantRole(key) === 'agent' ? key : undefined;
+}
+
+/** Is `role` one of the agents that work from Notes in long-running mode:
+ *  the main agent and those called in (not the Responder or Reviewers)? */
+export const keepsNotes = (role: string | undefined) => role === 'do' || role === 'agent';
+
+/** The agent whose Notes a page path is (`tasks/<num>/notes[-agent-N]`). */
+export function notesPageAgent(path: string): string | undefined {
+  const m = /^tasks\/[^/]+\/notes(?:-(agent-[1-9][0-9]{0,2}))?$/.exec(path);
+  return m ? (m[1] ?? MAIN_AGENT) : undefined;
+}
 
 /** The page a task's Notes are: frontmatter tavya keeps (labels a person
  *  added stay, `default` never), then the agent's markdown. */
-export function notesPageContent(args: { task: string | number; title?: string; body: string; labels?: string[] }): string {
+export function notesPageContent(args: { task: string | number; title?: string; body: string; labels?: string[]; agent?: string }): string {
   const labels = [taskLabel(args.task), ...(args.labels ?? []).filter((label) => label !== taskLabel(args.task) && label !== 'default')];
   const title = (args.title ?? '').replace(/[\r\n"]+/g, ' ').replace(/\s+/g, ' ').trim();
-  return ['---', `name: "Notes — #${args.task}${title ? ` ${title.slice(0, 120)}` : ''}"`,
-    `description: "Task #${args.task}'s working notes (its agent's plan, open threads, decisions, how-tos); read when working on or asking about #${args.task}."`,
+  const called = args.agent && args.agent !== MAIN_AGENT ? participantLabel(args.agent) : undefined;
+  return ['---', `name: "Notes${called ? ` of ${called}` : ''} — #${args.task}${title ? ` ${title.slice(0, 120)}` : ''}"`,
+    called
+      ? `description: "${called}'s working notes on task #${args.task} (an agent called into it: its plan, open threads, decisions, how-tos); read when working on or asking about #${args.task}."`
+      : `description: "Task #${args.task}'s working notes (its agent's plan, open threads, decisions, how-tos); read when working on or asking about #${args.task}."`,
     `labels: [${labels.join(', ')}]`, '---', '', args.body.trim(), ''].join('\n');
 }
 
@@ -150,18 +179,31 @@ export function clipped(text: string, max: number, ref: string): string {
   return `${text.slice(0, head)}\n[… ${text.length - head - tail} characters left out; read_history(around: "${ref}") reads it whole …]\n${text.slice(-tail)}`;
 }
 
-/** The last exchanges with people before `boundary` (the messages the old
- *  session already held), word for word: from the last few person messages
- *  on, with the agent's replies between them; the platform's notices and
- *  other agents' work stay out (the new messages after the boundary carry
- *  what changed). Oldest first. */
-export function recentExchanges(messages: Message[], boundary: number): Message[] {
+/** Is `m`, in agent `key`'s view of the conversation (participants.ts
+ *  `conversationFor`), one of its exchanges: its own reply, another agent's
+ *  message addressed to it (a called-in agent's report to its caller), or a
+ *  person's words — every one for the main agent, as always; those addressed
+ *  to it for an agent called in. The platform's notices and other agents'
+ *  messages to others stay out (the new messages carry what changed). */
+export function exchangeWith(message: Message, key: string = MAIN_AGENT): boolean {
+  if (message.id === 'm0') return false;
+  if (message.role === 'agent') return true;
+  if (message.role !== 'user') return false;
+  if (isParticipantKey(message.author)) return !!message.to?.includes(agentSelector(key));
+  if (!fromPerson(message)) return false;
+  return key === MAIN_AGENT || !!message.to?.includes(agentSelector(key));
+}
+
+/** The last exchanges of agent `key` before `boundary` (the messages the old
+ *  session already held), word for word: its own replies and what was said
+ *  to it (`exchangeWith`), the last few of them. Oldest first. */
+export function recentExchanges(messages: Message[], boundary: number, key: string = MAIN_AGENT): Message[] {
   const before = messages.slice(0, Math.max(0, Math.min(boundary, messages.length)));
   const kept: Message[] = [];
   let chars = 0;
   for (let index = before.length - 1; index >= 0 && kept.length < RECENT_EXCHANGE_MESSAGES; index--) {
     const message = before[index]!;
-    if (message.id === 'm0' || !(message.role === 'agent' || fromPerson(message))) continue;
+    if (!exchangeWith(message, key)) continue;
     const size = Math.min(message.text.length, RECENT_MESSAGE_CHARS);
     if (kept.length && chars + size > RECENT_EXCHANGE_CHARS) break;
     kept.unshift(message);
@@ -170,12 +212,36 @@ export function recentExchanges(messages: Message[], boundary: number): Message[
   return kept;
 }
 
+/** The most the briefing quotes of the message that called an agent in. */
+export const CALL_MESSAGE_CHARS = 4_000;
+
+/** The message that first called agent `key` into the task (none for the
+ *  main agent: the task's prompt is its call). */
+export function firstCall(messages: readonly Message[], key: string): Message | undefined {
+  if (key === MAIN_AGENT) return undefined;
+  return messages.find((message) => message.role !== 'agent' && !!message.to?.includes(agentSelector(key)));
+}
+
 const when = (ts: number) => Number.isFinite(ts) && ts > 100_000_000_000 ? new Date(ts).toISOString().slice(0, 16).replace('T', ' ') + ' UTC' : '';
 
 /** How the briefing labels a quoted message. */
 function speaker(message: Message): string {
   if (message.role === 'agent') return 'You';
-  return message.authorLabel ?? (message.author?.startsWith('task:') ? `Task ${message.author.slice(5)}` : 'Person');
+  const author: string | undefined = message.author;
+  if (author && isParticipantKey(author)) return participantLabel(author);
+  return message.authorLabel ?? (author?.startsWith('task:') ? `Task ${author.slice(5)}` : 'Person');
+}
+
+/** A quoted message's words, without the speaker's label its view adds. */
+function wordsOf(message: Message): string {
+  const label = message.role !== 'user' ? undefined
+    : isParticipantKey(message.author) ? participantLabel(message.author) : message.author ? message.authorLabel : undefined;
+  return label && message.text.startsWith(`${label}: `) ? message.text.slice(label.length + 2) : message.text;
+}
+
+function quote(message: Message, max: number): string {
+  const stamp = when(message.ts);
+  return `### ${speaker(message)}${stamp ? ` · ${stamp}` : ''}\n${clipped(wordsOf(message), max, `m:${message.id}`)}`;
 }
 
 export interface BriefingInput {
@@ -191,6 +257,8 @@ export interface BriefingInput {
   previousTokens?: number;
   /** The Notes' length now (the fresh session's are pinned as they stand). */
   notesChars?: number;
+  /** The agent it is for (participants.ts key); absent: the main agent. */
+  agent?: string;
 }
 
 /** The conversation's marker where a fresh session began. */
@@ -211,34 +279,43 @@ const REASONS: Record<BriefingInput['reason'], string> = {
 };
 
 /** The first message of a fresh session: its memory. Followed by the messages
- *  it has not read yet (what changed since its last turn, and what to answer). */
+ *  it has not read yet (what changed since its last turn, and what to answer).
+ *  An agent called in also reads how it was called: the first message
+ *  addressed to it, unless its last exchanges quote it already. */
 export function briefingText(input: BriefingInput): string {
-  const recent = recentExchanges(input.messages, input.boundary);
-  const quoted = recent.map((message) => {
-    const stamp = when(message.ts);
-    const text = message.role === 'user' && message.authorLabel && message.text.startsWith(`${message.authorLabel}: `)
-      ? message.text.slice(message.authorLabel.length + 2) : message.text;
-    return `### ${speaker(message)}${stamp ? ` · ${stamp}` : ''}\n${clipped(text, RECENT_MESSAGE_CHARS, `m:${message.id}`)}`;
-  }).join('\n\n');
+  const key = input.agent ?? MAIN_AGENT;
+  const recent = recentExchanges(input.messages, input.boundary, key);
+  const call = firstCall(input.messages.slice(0, Math.max(0, input.boundary)), key);
   return [
     `(${BRAND}: this is fresh session ${input.number} of this long-running task — ${REASONS[input.reason]}. `
       + 'Your earlier sessions are not in your context; your Notes (in your instructions) and what follows are your memory of them. '
       + 'search_history and read_history find anything older: every message, your steps and tool output.'
       + `${notesSizeText(input.notesChars) ? ` ${notesSizeText(input.notesChars)}` : ''})`,
+    call && !recent.includes(call) ? `## How you were called into this task\n${quote(call, CALL_MESSAGE_CHARS)}` : '',
     `## The task's Status card\n${input.status?.trim() || '(empty)'}`,
-    recent.length ? `## The last exchanges, word for word\n${quoted}` : '',
+    recent.length ? `## The last exchanges${key === MAIN_AGENT ? '' : ' addressed to you or from you'}, word for word\n${recent.map((message) => quote(message, RECENT_MESSAGE_CHARS)).join('\n\n')}` : '',
     '## New since your last turn\nThe messages below this one: answer what is asked there.',
   ].filter(Boolean).join('\n\n');
 }
 
-/** The one short step an old session gets before it is replaced. */
-export function upkeepText(reason: RenewalReason, notesEmpty: boolean): string {
+/** What a fresh session of agent `agent` sees (the guide and the upkeep step say it). */
+function freshSees(agent?: string): string {
+  return agent && agent !== MAIN_AGENT
+    ? 'your role and task prompt, how you were called, your Notes, the Status card, the last few exchanges addressed to you or from you and the new messages'
+    : 'your role and task prompt, your Notes, the Status card, the last few exchanges with people and the new messages';
+}
+
+/** The one short step an old session gets before it is replaced. An agent
+ *  called in keeps its Notes only: the Status card has one keeper, the main agent. */
+export function upkeepText(reason: RenewalReason, notesEmpty: boolean, agent?: string): string {
+  const called = !!agent && agent !== MAIN_AGENT;
   return `(${BRAND}: this session is about to be replaced — ${REASONS[reason]}. Your next turn starts a fresh session that sees only `
-    + 'your role and task prompt, your Notes, the Status card, the last few exchanges with people and the new messages. '
+    + `${freshSees(agent)}. `
     + (notesEmpty
       ? 'You have no Notes yet: write them now with update_notes, as Long-running mode in your instructions says. If you keep such a plan elsewhere (a wiki page), move its content here. '
       : 'Bring your Notes up to date now with update_notes, as Long-running mode in your instructions says; drop what is finished. ')
-    + 'Bring the Status card up to date with update_status. Do nothing else in this step (no other tools, no messages to anyone), and reply only "Saved.")';
+    + (called ? '' : 'Bring the Status card up to date with update_status. ')
+    + 'Do nothing else in this step (no other tools, no messages to anyone), and reply only "Saved.")';
 }
 
 /** The context meter on a long-running turn: how big its session is and what
@@ -254,16 +331,28 @@ export function meterText(contextTokens: number | undefined, costUsd: number | u
  *  its Notes must hold. Paid on every turn of every long-running task: keep
  *  it short. The system prompt carries it; a session that began outside the
  *  mode is handed it once (`longRunningSwitchedText`). */
-const GUIDE = `Long-running mode: your memory is your Notes (update_notes) and the Status card, not this session. Any turn may start a fresh session: when this one grows large or idles, and with no warning when it is lost. A fresh session sees only your role and task prompt, your Notes, the Status card, the last few exchanges with people and the new messages. All else is gone from its context: search_history and read_history find it only if you know to look.
+function guideText(own?: OwnNotes): string {
+  const called = !!own && own.agent !== MAIN_AGENT;
+  const memory = called
+    ? `your Notes (update_notes; your own page, ${own!.path}: the main agent's and other agents' Notes are theirs, read_notes(agent) reads them) and the Status card (the main agent keeps it)`
+    : 'your Notes (update_notes) and the Status card';
+  return `Long-running mode: your memory is ${memory}, not this session. Any turn may start a fresh session: when this one grows large or idles, and with no warning when it is lost. A fresh session sees only ${freshSees(own?.agent)}. All else is gone from its context: search_history and read_history find it only if you know to look.
 So before ending every turn that changed anything, put in your Notes what would otherwise be lost:
 - standing instructions and preferences people gave in conversation (who, when);
-- promises you made to people;
+- promises you made to people${called ? ' and to the agent that called you' : ''};
 - facts you need to act: ids, accounts, paths, how to check things;
 - the plan, each open thread with its task and why it waits, decisions (who, when), how-tos.
 Leave out finished work's detail and what the repo, the wiki or the Status card holds. Notes are a lean working memory (at most 64k characters), not a transcript or a report.`;
+}
 
-/** The standing instruction of a long-running task's agent (system prompt). */
-export const LONG_RUNNING_GUIDE = `\n\n${GUIDE}`;
+/** Whose Notes an agent keeps: an agent called in (`agent-N`) names its own page. */
+export interface OwnNotes { agent: string; path: string }
+
+/** The standing instruction of a long-running task's main agent (system prompt). */
+export const LONG_RUNNING_GUIDE = `\n\n${guideText()}`;
+
+/** The same for any agent: one called in reads its own page's name. */
+export const longRunningGuide = (own?: OwnNotes): string => `\n\n${guideText(own)}`;
 
 /** Said once to an agent whose Notes are empty while its context holds the
  *  work: a session switched to the mode, or a fork's inherited conversation. */
@@ -272,9 +361,10 @@ export const WRITE_NOTES_NOW = 'You have no Notes yet: write them now from every
 /** What a session that began outside long-running mode is told once, when it
  *  is switched on (its system prompt may never say: a Codex thread keeps the
  *  instructions it started with): the long_running tool's answer, or a note
- *  on its next turn when someone else switched it. */
-export function longRunningSwitchedText(notesEmpty: boolean): string {
-  return `${BRAND}: this task is now in long-running mode. ${GUIDE}${notesEmpty ? `\n${WRITE_NOTES_NOW}` : ''}`;
+ *  on its next turn when someone else switched it — or, for an agent called
+ *  in, when its session predates the mode reaching called-in agents. */
+export function longRunningSwitchedText(notesEmpty: boolean, own?: OwnNotes): string {
+  return `${BRAND}: this task is now in long-running mode. ${guideText(own)}${notesEmpty ? `\n${WRITE_NOTES_NOW}` : ''}`;
 }
 
 /** The instruction every other Do agent gets: when to switch. */

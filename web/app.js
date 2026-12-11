@@ -7086,7 +7086,11 @@ function connectWs() {
       if (ev.type === 'status.updated') refreshTaskSoon('status');
       // Its Notes or its mode changed (wiki features/long-running).
       if ((ev.type === 'notes.updated' || ev.type === 'long-running.changed') && S.view?.taskId === ev.taskId) {
-        if (S.view.longRunning || ev.payload?.longRunning) loadAgentNotes(S.view, true);
+        // Another agent's page re-reads only to list a page the card does not know yet.
+        const shown = agentNotesOf(S.view);
+        const other = ev.type === 'notes.updated' && ev.payload?.agent && ev.payload.agent !== (shown?.agent || 'do')
+          && (shown?.pages || []).some((page) => page.agent === ev.payload.agent);
+        if ((S.view.longRunning || ev.payload?.longRunning) && !other) loadAgentNotes(S.view, true);
         if (ev.type === 'long-running.changed') refreshTask('params');
       }
       // A message of mine that waited carried the work on in a new task (after Confirm).
@@ -19837,16 +19841,21 @@ function notesSection(v) {
   </section>`;
 }
 
-// ── Notes: the agent's memory (wiki features/long-running) ──
-// A page of the project wiki (tasks/<num>/notes), shown at the top of the rail
-// for a long-running task or one that has them; people read and edit them here.
+// ── Notes: the agents' memory (wiki features/long-running) ──
+// A page of the project wiki (tasks/<num>/notes; an agent called in with @
+// keeps its own, tasks/<num>/notes-agent-N), shown at the top of the rail
+// for a long-running task; people read and edit them here. With more than
+// one page, a switch picks whose is shown.
 function agentNotesOf(v) { return S.agentNotes?.[v.taskId]; }
+/** Whose Notes the card shows: the agent picked, else the main agent's. */
+function agentNotesPage(v) { return S.agentNotesPage?.[v.taskId] || 'do'; }
+const agentNotesUrl = (v) => `/api/tasks/${encodeURIComponent(v.taskId)}/agent-notes?agent=${encodeURIComponent(agentNotesPage(v))}`;
 function loadAgentNotes(v, force) {
   S.agentNotes ||= {};
   S.agentNotesLoading ||= {};
   if ((!force && S.agentNotes[v.taskId]) || S.agentNotesLoading[v.taskId]) return;
   S.agentNotesLoading[v.taskId] = true;
-  api(`/api/tasks/${encodeURIComponent(v.taskId)}/agent-notes`)
+  api(agentNotesUrl(v))
     .then((notes) => { S.agentNotes[v.taskId] = notes; })
     .catch(() => { S.agentNotes[v.taskId] = { exists: false, failed: true }; })
     .finally(() => { delete S.agentNotesLoading[v.taskId]; if (S.view?.taskId === v.taskId) scheduleTaskPageRender(); });
@@ -19862,14 +19871,21 @@ function agentNotesSection(v, rec) {
     ? `<label class="switch notes-mode" title="${esc(v.longRunning ? 'Its agent works from these Notes, starting a fresh session when its session grows large or sits idle' : 'Let its agent work from these Notes and fresh sessions')}"><input type="checkbox" id="long-running-toggle" ${v.longRunning ? 'checked' : ''}><span>Long-running</span></label>`
     : v.longRunning ? '<span class="notes-mode" title="Its agent worked from these Notes and fresh sessions">Long-running</span>' : '';
   const tools = editing ? '' : `<span class="todo-h-tools">${notes.path ? `<a class="todo-plus" href="${esc(wikiRoute(pid, '', notes.path))}" data-spa title="Open in the wiki" aria-label="Open the Notes in the wiki">${ICON.wiki}</a>` : ''}<button type="button" class="todo-plus" id="agent-notes-edit" title="Edit" aria-label="Edit the Notes">✎</button></span>`;
+  // Several agents keep Notes: a compact switch picks whose (the same edit and revision check).
+  const pages = notes.pages || [];
+  const switcher = pages.length > 1 && !editing
+    ? `<span class="segmented sm notes-pages" role="radiogroup" aria-label="Whose Notes">${pages.map((page) =>
+      `<button type="button" role="radio" data-notes-page="${esc(page.agent)}" aria-pressed="${page.agent === (notes.agent || 'do')}" aria-checked="${page.agent === (notes.agent || 'do')}">${esc(page.label)}</button>`).join('')}</span>`
+    : '';
   const body = editing
     ? `<textarea id="agent-notes-text" class="notes-edit" rows="12" aria-label="Notes">${esc(editing.text)}</textarea>
       <div class="notes-edit-actions"><button type="button" class="btn" id="agent-notes-cancel">Cancel</button><button type="button" class="btn primary" id="agent-notes-save" data-submit title="Save (⌘/Ctrl+Enter)">Save</button></div>`
     : notes.exists && notes.content ? `<div class="notes-body msg-text md">${renderMessageBody(notes.content)}</div>`
       : `<div class="notes-empty">${notes.failed ? 'Couldn’t load the Notes' : 'None yet: its agent writes them as it works'}</div>`;
-  return `<section class="rail-sec notes-card" id="agent-notes" data-live-key="${esc(JSON.stringify([notes.revision, v.longRunning, !!editing]))}">
-    <div class="rail-h">Notes<span class="tip" title="The agent’s memory: its plan, open threads, decisions and how-tos. A page of the project wiki.">ⓘ</span>${tools}</div>
+  return `<section class="rail-sec notes-card" id="agent-notes" data-live-key="${esc(JSON.stringify([notes.revision, notes.agent, pages.length, v.longRunning, !!editing]))}">
+    <div class="rail-h">Notes<span class="tip" title="The agent’s memory: its plan, open threads, decisions and how-tos. A page of the project wiki; each agent called in keeps its own.">ⓘ</span>${tools}</div>
     ${mode ? `<div class="notes-mode-row">${mode}</div>` : ''}
+    ${switcher}
     ${body}
   </section>`;
 }
@@ -19884,9 +19900,14 @@ async function setLongRunning(v, on) {
 function wireAgentNotes(v) {
   document.getElementById('long-running-on')?.addEventListener('click', () => setLongRunning(v, true));
   document.getElementById('long-running-toggle')?.addEventListener('change', (e) => setLongRunning(v, e.target.checked));
+  document.querySelectorAll('#agent-notes [data-notes-page]').forEach((button) => button.addEventListener('click', () => {
+    S.agentNotesPage ||= {};
+    S.agentNotesPage[v.taskId] = button.dataset.notesPage;
+    loadAgentNotes(v, true);
+  }));
   document.getElementById('agent-notes-edit')?.addEventListener('click', () => {
     const notes = agentNotesOf(v);
-    S.agentNotesEditing = { taskId: v.taskId, text: notes?.content || '', revision: notes?.revision ?? '' };
+    S.agentNotesEditing = { taskId: v.taskId, text: notes?.content || '', revision: notes?.revision ?? '', agent: notes?.agent || 'do' };
     renderTaskPage();
     document.getElementById('agent-notes-text')?.focus();
   });
@@ -19897,14 +19918,14 @@ function wireAgentNotes(v) {
     const editing = S.agentNotesEditing;
     if (!editing) return;
     try {
-      await api(`/api/tasks/${encodeURIComponent(v.taskId)}/agent-notes`, { method: 'PUT', body: JSON.stringify({ content: editing.text, baseRevision: editing.revision }) });
+      await api(`/api/tasks/${encodeURIComponent(v.taskId)}/agent-notes?agent=${encodeURIComponent(editing.agent || 'do')}`, { method: 'PUT', body: JSON.stringify({ content: editing.text, baseRevision: editing.revision }) });
       S.agentNotesEditing = null;
       toast('Notes saved');
     } catch (e) {
       // Someone (often the agent) changed them meanwhile: the text stays; Save
       // again replaces their version, knowingly, or Cancel keeps it.
       if (!/changed since/.test(e.message)) { toast(e.message, true); return; }
-      const current = await api(`/api/tasks/${encodeURIComponent(v.taskId)}/agent-notes`).catch(() => undefined);
+      const current = await api(`/api/tasks/${encodeURIComponent(v.taskId)}/agent-notes?agent=${encodeURIComponent(editing.agent || 'do')}`).catch(() => undefined);
       if (current) { S.agentNotes[v.taskId] = current; S.agentNotesEditing = { ...editing, revision: current.revision }; }
       toast('The Notes changed while you edited. Save again to replace them with yours, or Cancel to keep theirs', true);
       return;

@@ -6106,6 +6106,8 @@ a.att-ex:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; 
 .notes-card .notes-body { max-height: 320px; overflow: auto; font-size: var(--fs-13); padding-right: 4px; }
 .notes-card .notes-empty { font-size: var(--fs-12); color: var(--ink-3); }
 .notes-card .notes-mode-row { margin: 2px 0 6px; font-size: var(--fs-12); color: var(--ink-3); }
+.notes-card .notes-pages { margin: 0 0 6px; max-width: 100%; overflow-x: auto; }
+.notes-card .notes-pages button { padding: 2px 8px; white-space: nowrap; }
 .notes-card .notes-edit { width: 100%; font: inherit; font-size: var(--fs-13); resize: vertical; }
 .notes-card .notes-edit-actions { display: flex; justify-content: flex-end; gap: 6px; margin-top: 6px; }
 .notes-card .rail-h .tip { margin-left: 4px; color: var(--ink-3); cursor: help; }

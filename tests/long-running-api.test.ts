@@ -15,7 +15,7 @@ import { PLATFORM_API_CATALOG } from '../src/platform/catalog.js';
 import { readWikiPage, parseFrontmatter } from '../src/wiki/wiki.js';
 import { longRunningToldKey, notesNoticeKey, notesWrittenKey } from '../src/activities/long-running.js';
 import { assemblePrompt } from '../src/agent/prompt.js';
-import { LONG_RUNNING_GUIDE, LONG_RUNNING_HINT, WRITE_NOTES_NOW, longRunningSwitchedText } from '../src/domain/long-running.js';
+import { LONG_RUNNING_GUIDE, LONG_RUNNING_HINT, WRITE_NOTES_NOW, longRunningGuide, longRunningSwitchedText } from '../src/domain/long-running.js';
 import { coordinatorRolePrompt } from '../src/domain/coordinator.js';
 
 /**
@@ -200,6 +200,111 @@ describe('a task\'s Notes', () => {
   });
 });
 
+describe('agents called in with @ keep their own Notes (wiki planned/called-in-long-running)', () => {
+  async function called(f: Awaited<ReturnType<typeof fixture>>, participant = 'agent-1') {
+    const caps = ['project:read', 'skill:write', 'task:read', 'task:edit', 'task:conversation:read'] as any;
+    const tokens = (f.api as any).deps.tokens as TokenAuthority;
+    return (await tokens.mint({ taskId: f.task.id, profileId: 'do', role: 'agent', participant, principal: `task-agent:${f.task.id}`,
+      projectId: f.project.id, ceiling: caps, grantorCaps: caps })).token;
+  }
+
+  it('each agent reads and writes its own page by default, names another with agent, and sees every page listed', async () => {
+    const f = await fixture();
+    const agent1 = await called(f);
+    const owner = await f.tokenFor('user:owner');
+    expect(await f.api.taskNotes(agent1, f.task.id)).toMatchObject({ path: `tasks/${f.num}/notes-agent-1`, agent: 'agent-1', exists: false,
+      pages: [{ agent: 'do', label: 'Agent', path: `tasks/${f.num}/notes` }, { agent: 'agent-1', label: 'Agent 1', path: `tasks/${f.num}/notes-agent-1` }] });
+    await f.api.saveTaskNotes(agent1, f.task.id, { content: '- Ann: never touch prod', baseRevision: '' });
+    await f.api.saveTaskNotes(f.agentToken, f.task.id, { content: '- main plan', baseRevision: '' });
+    const page = readWikiPage(f.canonical, `tasks/${f.num}/notes-agent-1`)!;
+    expect(parseFrontmatter(page.content)).toMatchObject({ labels: [`task-${f.num}`], name: `Notes of Agent 1 — #${f.num} Run the firm` });
+    // Neither write touched the other's page (no shared revision to contend on).
+    expect((await f.api.taskNotes(agent1, f.task.id)).content).toBe('- Ann: never touch prod');
+    expect((await f.api.taskNotes(f.agentToken, f.task.id)).content).toBe('- main plan');
+    // Anyone reads any page by name; people see the main page unless they ask.
+    expect((await f.api.taskNotes(owner, f.task.id)).content).toBe('- main plan');
+    expect((await f.api.taskNotes(owner, f.task.id, { agent: 'agent-1' })).content).toBe('- Ann: never touch prod');
+    expect((await f.api.taskNotes(agent1, f.task.id, { agent: 'do' })).content).toBe('- main plan');
+    expect((await f.api.taskNotes(owner, f.task.id)).pages.map((listed) => listed.agent)).toEqual(['do', 'agent-1']);
+    await expect(f.api.taskNotes(owner, f.task.id, { agent: 'responder' })).rejects.toThrow(/keeps no Notes/);
+    // Its own writes are not news to it; anyone else's are, said by who wrote them.
+    expect(await f.store.kvGet(notesNoticeKey(f.task.id, 'agent-1'))).toBeUndefined();
+    expect(await f.store.kvGet(notesNoticeKey(f.task.id))).toBeUndefined();
+    await f.api.saveTaskNotes(owner, f.task.id, { agent: 'agent-1', edits: [{ old: 'prod', new: 'prod (Ann)' }] });
+    expect(await f.store.kvGet(notesNoticeKey(f.task.id, 'agent-1'))).toBe('Ann');
+    expect(await f.store.kvGet(notesNoticeKey(f.task.id))).toBeUndefined();
+    await f.api.saveTaskNotes(agent1, f.task.id, { agent: 'do', edits: [{ old: 'main plan', new: 'main plan (+ Agent 1 measured it)' }] });
+    expect(await f.store.kvGet(notesNoticeKey(f.task.id))).toBe('Agent 1');
+    // Its written mark is its page's, so the main agent's upkeep skip is unaffected.
+    expect(Number(await f.store.kvGet(notesWrittenKey(f.task.id, 'agent-1')))).toBeGreaterThan(0);
+    // The live update names the page.
+    expect((await f.store.eventsOfType(f.task.id, 'notes.updated')).map((event) => (event.payload as { agent: string }).agent))
+      .toEqual(['agent-1', 'do', 'agent-1', 'do']);
+  });
+
+  it('its tools default to its own page; an agent called in that switches the mode on reads the guide naming its page', async () => {
+    const f = await fixture();
+    const agent1 = await called(f);
+    const ctx = { taskId: f.task.id, platformRequest: async (method: string, requestPath: string, body?: unknown) => {
+      const url = new URL(requestPath, 'http://x');
+      const [, key] = url.pathname.match(/^\/api\/tasks\/([^/]+)\/(?:agent-notes|params)$/) ?? [];
+      const agent = url.searchParams.get('agent') ?? undefined;
+      if (url.pathname.endsWith('/agent-notes')) return method === 'GET' ? f.api.taskNotes(agent1, decodeURIComponent(key!), agent ? { agent } : {})
+        : f.api.saveTaskNotes(agent1, decodeURIComponent(key!), { ...(body as any), ...(agent ? { agent } : {}) });
+      return f.api.updateParams(agent1, decodeURIComponent(key!), (body as { params: Record<string, unknown> }).params);
+    } } as any;
+    const tools = platformToolHandlers({ handle: { id: f.task.id } } as any, ctx);
+    const switched = JSON.parse(await tools.long_running!({ enabled: true }));
+    expect(switched.note).toBe(longRunningSwitchedText(true, { agent: 'agent-1', path: `tasks/${f.num}/notes-agent-1` }));
+    expect(Number(await f.store.kvGet(longRunningToldKey(f.task.id, 'agent-1')))).toBeGreaterThan(0);
+    // The main agent was not told: it hears on its next turn.
+    expect(await f.store.kvGet(longRunningToldKey(f.task.id))).toBeUndefined();
+    await tools.update_notes!({ content: '- mine', base_revision: '' });
+    await tools.update_notes!({ agent: 'do', content: '- theirs', base_revision: '' });
+    expect(JSON.parse(await tools.read_notes!({}))).toMatchObject({ path: `tasks/${f.num}/notes-agent-1`, content: '- mine',
+      pages: [{ agent: 'do' }, { agent: 'agent-1' }] });
+    expect(JSON.parse(await tools.read_notes!({ agent: 'do' }))).toMatchObject({ path: `tasks/${f.num}/notes`, content: '- theirs' });
+    expect(TOOL_SCHEMAS.find((tool) => tool.name === 'read_notes')?.parameters).toMatchObject({ properties: { agent: { type: 'string' } } });
+    // The MCP surface too.
+    const ops = apiOps(f.api, () => agent1);
+    expect(await ops.taskNotes('GET', String(f.num))).toMatchObject({ content: '- mine' });
+    expect(await ops.taskNotes('GET', String(f.num), { agent: 'do' })).toMatchObject({ content: '- theirs' });
+  });
+
+  it('a fork of a called-in agent starts from that agent\'s Notes, by every way of forking it', async () => {
+    const f = await fixture();
+    const agent1 = await called(f);
+    const owner = await f.tokenFor('user:owner');
+    await f.api.saveTaskNotes(f.agentToken, f.task.id, { content: '- the main agent\'s plan', baseRevision: '' });
+    await f.api.saveTaskNotes(agent1, f.task.id, { content: '- Agent 1: measure, never touch prod', baseRevision: '' });
+    await f.store.updateTaskParams(f.task.id, { ...(await f.store.getTask(f.task.id))!.params, 'agent:agent-1': { provider: 'mock' } } as any);
+    await f.store.saveView(f.task.id, { taskId: f.task.id, title: 'Run the firm', workflow: 'software-dev', stage: 'do', status: 'active',
+      participants: [{ key: 'do', label: 'Agent' }, { key: 'agent-1', label: 'Agent 1', spec: { provider: 'mock' } }],
+      messages: [{ id: 'm0', role: 'user', text: 'run', ts: 1 }, { id: 'u1', role: 'user', text: 'measure', ts: 2, author: 'user:owner', to: ['agent:agent-1'] },
+        { id: 'agent-1-2', role: 'agent', author: 'agent-1', text: 'measured', ts: 3 }], actions: [], state: {}, updatedAt: 3 } as any);
+    // fork_agent / Fork from here with role agent-1: its Notes become the fork's main agent's.
+    const fork = await f.api.forkTaskAgent(owner, { taskId: f.task.id, role: 'agent-1', message: 'go on alone' });
+    expect((await f.api.taskNotes(owner, fork.id)).content).toBe('- Agent 1: measure, never touch prod');
+    // The task form's "Fork a previous agent" with role agent-1.
+    const form = await f.api.createTask(owner, { projectId: f.project.id, title: 'Fork', draft: true,
+      params: { prompt: 'go on', 'agent:do': { provider: 'mock', resumeFrom: { taskId: f.task.id, role: 'agent-1' } } } as any });
+    expect((await f.api.taskNotes(owner, form.id)).content).toBe('- Agent 1: measure, never touch prod');
+    // A main-agent fork still takes the main agent's.
+    const main = await f.api.forkTaskAgent(owner, { taskId: f.task.id, message: 'again' });
+    expect((await f.api.taskNotes(owner, main.id)).content).toBe('- the main agent\'s plan');
+    // An agent called into another task as a fork of Agent 1: onto its own page there.
+    const other = await f.store.createTask({ projectId: f.project.id, title: 'Other', workflow: 'software-dev', workflowVersion: '1.30.0',
+      createdBy: { kind: 'user', userId: 'owner' }, params: { prompt: 'x', 'agent:do': { provider: 'mock' } } as any });
+    await f.store.saveView(other.id, { taskId: other.id, title: 'Other', workflow: 'software-dev', stage: 'do', status: 'active',
+      participants: [{ key: 'do', label: 'Agent' }], messages: [{ id: 'm0', role: 'user', text: 'x', ts: 1 }], actions: [], state: {}, updatedAt: 2 } as any);
+    await f.api.postTaskMessage(owner, other.id, { text: 'help here', to: ['agent:agent-1'],
+      agents: { 'agent-1': { provider: 'mock', resumeFrom: { taskId: f.task.id, role: 'agent-1' } } as any } });
+    expect((await f.api.taskNotes(owner, other.id, { agent: 'agent-1' })).content).toBe('- Agent 1: measure, never touch prod');
+    expect((await f.api.taskNotes(owner, other.id)).exists).toBe(false);
+    expect(await f.store.kvGet(notesNoticeKey(other.id, 'agent-1'))).toBeUndefined();
+  });
+});
+
 describe('what agents are told', () => {
   const base = { profile: { id: 'p', provider: 'mock' } as any, role: 'do' as const,
     task: { taskId: 't', projectId: 'p', title: 'T', prompt: 'P', workflow: 'software-dev' } as any,
@@ -209,6 +314,14 @@ describe('what agents are told', () => {
     const ordinary = assemblePrompt(base);
     expect(ordinary).toContain(LONG_RUNNING_HINT.trim());
     expect(ordinary).not.toContain(LONG_RUNNING_GUIDE.trim());
+  });
+  it('an agent called in, in a long-running task, its own page; not outside the mode; the Responder never', () => {
+    const own = { agent: 'agent-2', path: 'tasks/9/notes-agent-2' };
+    const called = assemblePrompt({ ...base, role: 'agent', longRunning: true, ownNotes: own });
+    expect(called).toContain(longRunningGuide(own).trim());
+    expect(called).not.toContain(LONG_RUNNING_HINT.trim());
+    expect(assemblePrompt({ ...base, role: 'agent' })).not.toMatch(/Long-running mode:|Long-running work:/);
+    expect(assemblePrompt({ ...base, role: 'responder', longRunning: true })).not.toMatch(/Long-running mode:/);
   });
   it('a CEO keeps its plan in its Notes', () => {
     expect(coordinatorRolePrompt('organization')).toContain('in your Notes (update_notes');
