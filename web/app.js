@@ -39925,7 +39925,7 @@ function openPublicAuth(path, render) {
 // Docs and Pricing: the launch film, then how a task goes, then what surrounds it, each pictured by a screenshot of the console in the
 // visitor's look (web/media/landing/<name>-light|dark.webp, design/landing-v3).
 // The film is one timeline in two cuts (design/launch-video/workspace): landscape, and portrait for a phone held upright.
-const LANDING_FILM = { length: '1:32', upright: '(max-width: 640px)',
+const LANDING_FILM = { length: '1:29', upright: '(max-width: 640px)',
   landscape: { src: '/media/tavya-launch.mp4', poster: '/media/tavya-launch-poster.jpg', width: 1920, height: 1080 },
   portrait: { src: '/media/tavya-launch-portrait.mp4', poster: '/media/tavya-launch-portrait-poster.jpg', width: 1080, height: 1350 } };
 const landingFilmCut = () => LANDING_FILM[matchMedia(LANDING_FILM.upright).matches ? 'portrait' : 'landscape'];

@@ -233,7 +233,7 @@ function landingBody(ctx: PublicPageContext, description: string): string {
   const answers = landingAnswers(ctx);
   return `<h1>The best agent workspace for all your work.</h1>
 <p>${esc(description)}</p>
-<p><a href="/media/tavya-launch.mp4">Watch the launch film (1:32)</a></p>
+<p><a href="/media/tavya-launch.mp4">Watch the launch film (1:29)</a></p>
 <h2>${esc(stepsTitle)}</h2>
 ${parts(steps)}
 <h2>${esc(autonomyTitle)}</h2>

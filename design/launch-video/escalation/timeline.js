@@ -49,16 +49,17 @@ const getJSON = (u) => { try { const x = new XMLHttpRequest(); x.open('GET', u, 
 const NARR = getJSON(A + 'esc/narration.json');
 const LINE = Object.fromEntries((NARR.lines || []).map((l) => [l.id, l]));
 const line = (id) => LINE[id] || { start: 0, end: 0, words: [] };
-/** When `word` (the nth time in line `id`) starts: Whisper's time, kept inside the line. */
+/** When `word` (the nth time in line `id`; "a|b": either spelling Whisper may hear) starts: Whisper's time, kept inside the line. */
 function W(id, word, n = 1) {
-  const l = line(id), want = word.toLowerCase();
-  const hits = l.words.filter((w) => w.w.toLowerCase().replace(/[^a-z0-9.'-]/g, '').replace(/\.$/, '').startsWith(want));
+  const l = line(id), wants = word.toLowerCase().split('|');
+  const hits = l.words.filter((w) => { const x = w.w.toLowerCase().replace(/[^a-z0-9.'-]/g, '').replace(/\.$/, ''); return wants.some((want) => x.startsWith(want)); });
   const w = hits[n - 1];
   return w ? clamp(w.start, l.start, l.end) : l.start;
 }
 const S = (id) => line(id).start;
 const E = (id) => line(id).end;
 const LEAD = 0.12; // a cut lands this much before the word it shows
+const XF = 0.22; // a step dissolves over the one before it for this long, which holds until it is covered: never an empty stage
 
 // ── components (../workspace/timeline.js) ──────────────────────────────────
 /** A headline whose words arrive one by one (*…* in gold); variants swap at their times. */
@@ -192,10 +193,11 @@ function ring(w) {
 const msgBox = (shot, i) => (bx(shot, 'msgs') || [])[i] || null;
 const msgLabel = (shot, i) => { const b = msgBox(shot, i); return b ? [b.x + 150, b.y + 14] : [520, 200]; };
 const host = (path) => `<b>tavya.io</b>${path}`;
+// The window rises in (from 35% opacity: the step's dissolve does the rest) and drifts on while the next step covers it.
 const enter = (w, lt, dur, from = 60) => {
   const q = ramp(lt, 0.0, 0.7, ease.outQuint);
-  const out = ramp(lt, dur - 0.25, dur, ease.in);
-  w.place(WIN.x, WIN.y + (1 - q) * from + out * 20, WIN.scale * (0.97 + 0.03 * q), q * (1 - out), `perspective(2400px) rotateX(${(1 - q) * 8}deg)`);
+  const out = ramp(lt, dur, dur + XF, ease.in);
+  w.place(WIN.x, WIN.y + (1 - q) * from + out * 20, WIN.scale * (0.97 + 0.03 * q), 0.35 + 0.65 * q, `perspective(2400px) rotateX(${(1 - q) * 8}deg)`);
 };
 /** One screen of `list` per window [[t, screen], …], crossfading over `x` seconds. */
 const showAt = (w, lt, list, x = 0.18) => {
@@ -239,19 +241,21 @@ function cartoon(parent, clips) {
 }
 /** Back and forth over [a, b] of a clip: a loop with no jump (the smug finger-wag, the eager bounce). */
 const boomerang = (t, a, b) => { const d = b - a, p = ((t % (2 * d)) + 2 * d) % (2 * d); return a + (p < d ? p : 2 * d - p); };
-function bubble(parent, cls, text) {
-  const b = el('div', `bubble ${cls}`, parent, text);
+/** A speech bubble whose tail is at (x, y): its bottom-left corner, or with side 'right' its bottom-right (the bubble to the speaker's left). */
+function bubble(parent, cls, text, side = 'left') {
+  const b = el('div', `bubble ${cls} ${side}`, parent, text);
   return (lt, at, until, x, y) => {
     const q = ramp(lt, at, at + 0.35, ease.outBack) * (1 - ramp(lt, until - 0.15, until, ease.in));
-    // Kept inside the frame (the portrait cut is narrow): it shifts left rather than run off the edge.
-    b.style.opacity = clamp(q, 0, 1); b.style.left = `${Math.min(x, (PORTRAIT ? 1080 : 1920) - b.offsetWidth - 28)}px`; b.style.top = `${y}px`;
+    // Kept inside the frame (the portrait cut is narrow): it shifts rather than run off the edge.
+    const left = side === 'right' ? x - b.offsetWidth : x;
+    b.style.opacity = clamp(q, 0, 1); b.style.left = `${clamp(left, 28, (PORTRAIT ? 1080 : 1920) - b.offsetWidth - 28)}px`; b.style.top = `${y}px`;
     b.style.transform = `translateY(-100%) scale(${0.6 + 0.4 * q})`;
   };
 }
 
 // ── scenes ──────────────────────────────────────────────────────────────────
 const scenes = [];
-function scene(start, end, build, { fadeIn = 0.12, fadeOut = 0.12 } = {}) {
+function scene(start, end, build, { fadeIn = XF, fadeOut = 0 } = {}) {
   const layer = el('div', 'layer', stage);
   if (PORTRAIT) layer.band = el('div', 'band', layer);
   const update = build(layer, end - start, start);
@@ -275,9 +279,9 @@ scene(...T1, (L, dur) => {
   };
 }, { fadeIn: 0.01 });
 
-// 2 · So you move agents to cloud computers, in parallel — like Claude Projects, Codex, Devin, Cursor, Paperclip.
+// 2 · So you move agents to cloud computers, in parallel — like Claude Code on the web, Codex, Devin, Cursor, Paperclip.
 const VMS = [
-  ['Claude Projects', 'claude.svg', W('L03', 'claude')], ['Codex', 'openai.svg', W('L03', 'codex')], ['Devin', 'devin.svg', W('L03', 'devon')],
+  ['Claude Code', 'claude.svg', W('L03', 'claude|clod')], ['Codex', 'openai.svg', W('L03', 'codex|codec')], ['Devin', 'devin.svg', W('L03', 'dev')],
   ['Cursor', 'cursor.svg', W('L03', 'cursor')], ['Paperclip', 'paperclip.png', W('L03', 'paperclip')],
 ];
 scene(cut('L03'), cut('L04'), (L, dur, t0) => {
@@ -290,20 +294,21 @@ scene(cut('L03'), cut('L04'), (L, dur, t0) => {
     const bars = Array.from({ length: 9 }, (_, j) => { const b = el('b', '', term); b.style.background = ['#8e95ff', '#62d6a0', '#f0bf55', '#c9a7ff'][(i + j) % 4]; return b; });
     return { vm, bars, tile: vm.querySelector('.tile'), name: vm.querySelector('.name'), dot: vm.querySelector('.dot') };
   });
-  const up = W('L03', 'agents') - t0, par = W('L03', 'in') - t0;
-  for (let i = 0; i < 5; i++) sfx(t0 + up + i * 0.16, 'tick');
-  VMS.forEach(([, , at]) => sfx(at - 0.04, 'pop'));
+  // The five computers are up as the step lands; each logo lights ~0.15 s before its name is said.
+  const up = 0.06, par = W('L03', 'in') - t0, LOGO = 0.19;
+  for (let i = 0; i < 5; i++) sfx(t0 + up + i * 0.1, 'tick');
+  VMS.forEach(([, , at]) => sfx(at - LOGO, 'pop'));
   return (lt) => {
     k(lt); h(lt);
     boxes.forEach((b, i) => {
-      const q = ramp(lt, up + i * 0.16, up + i * 0.16 + 0.55, ease.outBack);
-      b.vm.style.opacity = clamp(q * 1.4, 0, 1) * (1 - ramp(lt, dur - 0.2, dur));
+      const q = ramp(lt, up + i * 0.1, up + i * 0.1 + 0.55, ease.outBack);
+      b.vm.style.opacity = clamp(0.2 + q * 1.4, 0, 1);
       b.vm.style.transform = `translateY(${(1 - q) * 60}px) scale(${0.9 + 0.1 * q})`;
       // Each terminal types: bars grow in turn, faster once they all run "in parallel".
-      const speed = lt < par ? 2.2 : 6.5, run = Math.max(0, lt - up - i * 0.16) * speed;
+      const speed = lt < par ? 2.2 : 6.5, run = Math.max(0, lt - up - i * 0.1) * speed;
       b.bars.forEach((bar, j) => { const p = clamp(run - j * 0.9, 0, 1); bar.style.width = `${p * (40 + ((i * 37 + j * 53) % 55))}%`; });
       b.dot.style.opacity = 0.4 + 0.6 * Math.abs(Math.sin((lt + i) * 4));
-      const at = VMS[i][2] - t0 - 0.04, l = ramp(lt, at, at + 0.4, ease.outBack);
+      const at = VMS[i][2] - t0 - LOGO, l = ramp(lt, at, at + 0.4, ease.outBack);
       b.tile.style.opacity = clamp(l * 1.5, 0, 1); b.tile.style.transform = `scale(${0.5 + 0.5 * l})`;
       b.name.style.opacity = clamp(l * 1.5, 0, 1); b.name.style.transform = `translateX(${(1 - l) * -12}px)`;
     });
@@ -328,7 +333,7 @@ scene(cut('L04'), cut('L07'), (L, dur, t0) => {
     w.url(host(pick(lt, [[0, '/personal/thesis/files/so-arena'], [tEnv, '/personal/thesis/settings'], [tData, '/personal/thesis/files/so-arena'],
       [tDrive, '/personal/Drive/files/Photos/2026-02 New York'], [tRun, '/personal/Drive/tasks/1']])));
     const [z, fx, fy] = kf(lt, [[0, [1, 720, 450]], [tEnv - 0.05, [1.2, 720, 400]], [tEnv, [1.35, sec.x + 200, sec.y - 40]], [tData - 0.05, [1.45, sec.x + 200, sec.y - 30]],
-      [tData, [1.45, pos(720, 610), 300]], [tDrive - 0.05, [1.5, pos(720, 610), 320]], [tDrive, [1.05, 720, 420]], [tRun - 0.05, [1.12, 720, 420]],
+      [tData, [1.45, pos(720, 610), 300]], [tDrive - 0.05, [1.5, pos(720, 610), 320]], [tDrive, pos([1.9, 640, 250], [1.6, 600, 250])], [tRun - 0.05, pos([1.96, 650, 255], [1.66, 610, 255])],
       [tRun, [1.25, sorted.x + sorted.w / 2, sorted.y + 20]], [dur, [1.4, sorted.x + sorted.w / 2, sorted.y + 30]]]);
     w.camera(z, fx, fy); w.pointer(0, 0, 0);
     if (lt >= tEnv && lt < tData) glow(lt, tEnv + 0.3, { x: sec.x - 90, y: sec.y - 90, w: 850, h: 180 }, tData - 0.25, 6);
@@ -372,9 +377,10 @@ scene(cut('L07'), cut('L09'), (L, dur, t0) => {
 });
 
 // 5 · Half the internet blocks cloud servers: a residential relay through your own computer.
+// 403 through "…blocks cloud servers."; "build" → the desktop switch; "residential" → on; "routing" → My computer online; "own" → you're in, held to the cut.
 scene(cut('L09'), cut('L11'), (L, dur, t0) => {
   const k = kicker(L, 'Step 5');
-  const tRelay = W('L10', 'residential') - t0 - LEAD, tFlip = W('L10', 'routing') - t0, tMine = W('L10', 'through') - t0 - LEAD, tOk = W('L10', 'ip') - t0 - 0.35;
+  const tRelay = W('L10', 'build') - t0 - LEAD, tFlip = W('L10', 'residential') - t0, tMine = W('L10', 'routing') - t0 - LEAD, tOk = W('L10', 'own') - t0 - LEAD;
   const h = headline(L, [{ at: 0.05, text: 'Cloud IPs get *blocked.*' }, { at: tRelay, text: 'Route through *your own computer.*' }]);
   const w = browserWindow(L, { screens: ['relay-off', 'relay-on', 'relay-mine'] });
   // The page a cloud browser is refused, and the same page through the relay.
@@ -389,24 +395,26 @@ scene(cut('L09'), cut('L11'), (L, dur, t0) => {
   const glow = ring(w);
   return (lt) => {
     k(lt); h(lt); enter(w, lt, dur);
-    const page = lt < tRelay || lt >= tOk;
-    w.extra.style.opacity = page ? 1 : 0;
-    good.style.opacity = ramp(lt, tOk, tOk + 0.25); bad.style.opacity = lt >= tOk ? 1 - ramp(lt, tOk, tOk + 0.2) : 1;
+    // The refused page until "build", the relay screens, then the page again, through the relay.
+    const pageIn = 1 - ramp(lt, tRelay - 0.12, tRelay + 0.06), pageBack = ramp(lt, tOk - 0.1, tOk + 0.08);
+    w.extra.style.opacity = Math.max(pageIn, pageBack);
+    good.style.opacity = lt >= tOk - 0.1 ? 1 : 0; bad.style.opacity = lt >= tOk - 0.1 ? 0 : 1;
+    good.style.transform = `scale(${0.94 + 0.06 * ramp(lt, tOk - 0.1, tOk + 0.3, ease.outBack)})`;
     // The refusal lands with a shake.
     const shake = lt > tBuzz && lt < tBuzz + 0.35 ? Math.sin((lt - tBuzz) * 70) * 10 * (1 - (lt - tBuzz) / 0.35) : 0;
     bad.style.transform = `translateX(${shake}px)`;
     showAt(w, lt, [[0, 'relay-off'], [tFlip + 0.08, 'relay-on'], [tMine, 'relay-mine']], 0.12);
     w.url(lt < tRelay || lt >= tOk ? '<b>tickets.example.com</b>/checkout' : '<b>tavya</b> · Profile');
     // Portrait: the whole row (its label and the switch) in a 1032 px window, so a little less zoom.
-    const rx = pos(toggle[0] - 300, row.x + row.w / 2), zr = pos(1.6, 1.42);
-    const [z, fx, fy] = kf(lt, [[0, [1, 720, 450]], [tRelay, [zr - 0.3, pos(toggle[0] - 330, rx), toggle[1]]], [tFlip, [zr, rx, toggle[1]]], [tMine - 0.05, [zr + 0.02, rx, toggle[1]]],
-      [tMine, [1.45, mine.x + mine.w / 2 - 60, mine.y + mine.h / 2]], [tOk, [1.55, mine.x + mine.w / 2 - 60, mine.y + mine.h / 2]], [dur, [1, 720, 450]]]);
+    const rx = pos(toggle[0] - 300, row.x + row.w / 2), zr = pos(1.6, 1.42), mx = mine.x + mine.w / 2 - pos(60, 0), my = mine.y + mine.h / 2;
+    const [z, fx, fy] = kf(lt, [[0, [1, 720, 450]], [tRelay - 0.06, [1, 720, 450]], [tRelay, [zr - 0.25, rx, toggle[1]]], [tFlip, [zr, rx, toggle[1]]], [tMine - 0.05, [zr + 0.02, rx, toggle[1]]],
+      [tMine, [zr - 0.1, mx, my]], [tOk - 0.1, [zr - 0.05, mx, my]]]);
     w.camera(z, fx, fy);
-    if (lt >= tFlip && lt < tMine) glow(lt, tFlip + 0.15, row, tMine - 0.15, 8);
-    else if (lt >= tMine && lt < tOk) glow(lt, tMine + 0.2, mine, tOk - 0.1, 8);
+    if (lt >= tFlip && lt < tMine) glow(lt, tFlip + 0.12, row, tMine - 0.1, 8);
+    else if (lt >= tMine && lt < tOk) glow(lt, tMine + 0.12, mine, tOk - 0.08, 8);
     else glow(-1, 0, null);
     pointerAt(w, lt, [[tRelay, toggle[0] - 140, toggle[1] + 90], [tFlip - 0.12, ...toggle], [tMine, toggle[0] + 6, toggle[1] + 8]], [tFlip],
-      ramp(lt, tRelay + 0.1, tRelay + 0.3) * (1 - ramp(lt, tMine - 0.15, tMine)));
+      ramp(lt, tRelay + 0.05, tRelay + 0.2) * (1 - ramp(lt, tMine - 0.12, tMine)));
   };
 });
 
@@ -442,7 +450,7 @@ scene(tGemini, tCheck, (L, dur, t0) => {
   const k = kicker(L, 'Step 7');
   const h = headline(L, [{ at: 0.05, text: 'Every model has *quirks.*' }]);
   const c = cartoon(L, ['gemini', 'claude']);
-  const gb = bubble(L, 'gemini', 'Absolutely! Brilliant point!!'), cb = bubble(L, 'claude', 'Well, actually…');
+  const gb = bubble(L, 'gemini', 'Absolutely! Brilliant point!!'), cb = bubble(L, 'claude', 'Well, actually…', 'right');
   const gShy = E('L15') - t0 - 0.1, swap = tClaude - t0, cShy = E('L16') - t0 - 0.05;
   sfx(W('L15', 'some') - 0.05, 'pop'); sfx(t0 + swap + 0.25, 'pop');
   return (lt) => {
@@ -453,11 +461,12 @@ scene(tGemini, tCheck, (L, dur, t0) => {
     if (ga > 0) c.pose('gemini', lt < gShy ? boomerang(lt + 0.25, 0.25, 1.75) : 3.25 + (lt - gShy), ga * ramp(lt, 0, 0.3, ease.out), z); else c.hide('gemini');
     // Claude: the smug glasses-push (0–0.75 s, back and forth) through "…well, Reddit.", sheepish (3.2 s on) in the beat after.
     if (lt >= swap - 0.08) c.pose('claude', lt < cShy ? boomerang(lt - swap, 0, 0.75) : 3.2 + (lt - cShy), ramp(lt, swap - 0.08, swap + 0.08, (p) => p), z); else c.hide('claude');
-    const [gx, gy] = c.at(1150, 300, z), [cx, cy] = c.at(1180, 280, z);
+    // Claude's bubble: to the left of his head, its tail at his top-left petals, clear of the ⇧ // ✱ his clip draws on his right.
+    const [gx, gy] = c.at(1150, 300, z), [cx, cy] = c.at(830, 240, z);
     gb(lt, W('L15', 'some') - t0 - 0.05, swap, gx, gy);
-    cb(lt, swap + 0.25, dur + 1, cx, cy);
+    cb(lt, swap + 0.25, cShy + 0.27, cx, cy);
   };
-}, { fadeOut: 0.12 });
+});
 // …so they check each other: the model picker, then Codex builds and Claude reviews.
 scene(tCheck, cut('L18'), (L, dur, t0) => {
   const k = kicker(L, 'Step 7');
@@ -488,13 +497,13 @@ scene(tCheck, cut('L18'), (L, dur, t0) => {
 // 8 · Triggers, a shared wiki, built-in media, your team: the project runs itself.
 scene(cut('L18'), cut('L20'), (L, dur, t0) => {
   const k = kicker(L, 'Step 8');
-  const tWiki = W('L19', 'shared') - t0 - LEAD, tMedia = W('L19', 'built') - t0 - LEAD, tTeam = W('L19', 'and', 2) - t0 - LEAD;
+  const tWiki = S('L19') - t0 - LEAD, tMedia = W('L19', 'image') - t0 + 0.08, tTeam = W('L19', 'and', 2) - t0 - LEAD;
   const h = headline(L, [{ at: 0.05, text: 'Tasks that *start themselves.*' }, { at: tWiki, text: 'A shared wiki. *Built-in media.*' }, { at: tTeam, text: 'And *your team.*' }]);
   const w = browserWindow(L, { screens: ['triggers', 'wiki', 'gen-review', 'people'] });
   const tDep = W('L18', 'dependencies') - t0 - 0.05, tSch = W('L18', 'schedules') - t0 - 0.05, tHook = W('L18', 'webhooks') - t0 - 0.05, tSelf = W('L18', 'runs') - t0 - 0.3;
   const tPkg = W('L18', 'package') - t0 - 0.05, tNews = W('L18', 'breaking') - t0 - 0.05;
   const listB = bx('triggers', 'list') || { x: 300, y: 200, w: 1100, h: 600 };
-  const stamp = el('div', 'stamp plain', L, '<b>AGPL-3.0</b><span></span>');
+  const stamp = el('div', 'stamp', L, '<b>AGPL-3.0</b><span>Open source · Self-host or cloud</span>');
   const genB = bx('gen-review', 'review') || { x: 384, y: 450, w: 608, h: 300 };
   const glow = ring(w);
   // The list's rows, as captured: the first armed row waits on another task; the series rows have schedules or events.
@@ -513,24 +522,28 @@ scene(cut('L18'), cut('L20'), (L, dur, t0) => {
     if (which && lt < tWiki) glow(lt, tDep, rowsAt(bx('triggers', which)), tSelf, 2);
     else if (lt >= tMedia && lt < tTeam) glow(lt, tMedia + 0.3, genB, tTeam - 0.1, 6);
     else glow(-1, 0, null);
-    const q = ramp(lt, tTeam + 0.35, tTeam + 0.75, ease.outQuint) * (1 - ramp(lt, dur - 0.2, dur));
+    const q = ramp(lt, tTeam + 0.35, tTeam + 0.75, ease.outQuint);
     stamp.style.opacity = q; stamp.style.transform = `translate(-50%, ${(1 - q) * 30}px) scale(${0.92 + 0.08 * q})`;
   };
 });
 
 // 9 · "Congratulations. You just built…": what has been built with tavya, credited on screen.
 const T9 = [cut('L20'), W('L21', 'tuvia') - 0.06];
+/** Each proof card's start and length (s from the step's start), by its weight. */
+const proofTimes = (dur) => {
+  const ws = PROOFS.map((p) => p.weight), unit = dur / ws.reduce((a, b) => a + b);
+  return { starts: ws.map((_, i) => ws.slice(0, i).reduce((a, b) => a + b, 0) * unit), lens: ws.map((w) => w * unit) };
+};
+// On screen only (never said). Pramāṇa's card carries a credit to read: it stays longest.
 const PROOFS = [
-  { title: 'tavya itself', sub: 'every feature shipped by its own agents', img: 'tavya-list.png', crop: { x: 300, y: 255, w: 1080, h: 600 }, url: '<b>tavya.io</b>/personal/tavya' },
-  { title: 'Pramāṇa', sub: 'by my X.com mutual Niṣāda · indike.org/pramana', img: 'pramana.png', url: '<b>indike.org</b>/pramana' },
-  { title: 'A research paper', sub: 'experiments, figures and the paper', img: 'paper-5.png', page: true },
-  { title: 'Drive & Photos', sub: 'an agent sorts the albums', img: 'drive-album.png', url: '<b>tavya.io</b>/personal/Drive' },
+  { title: 'tavya itself', sub: 'by Abhimanyu & tavya’s own agents', weight: 1, img: 'tavya-list.png', crop: { x: 300, y: 255, w: 1080, h: 600 }, url: '<b>tavya.io</b>/personal/tavya' },
+  { title: 'Pramāṇa', sub: 'by my X.com mutual Niṣāda · indike.org/pramana', weight: 1.7, img: 'pramana.png', url: '<b>indike.org</b>/pramana' },
+  { title: 'Research paper (so-arena)', sub: 'by Abhimanyu · experiments, figures & LaTeX', weight: 1, img: 'paper-5.png', page: true },
+  { title: 'Drive & Photos', sub: 'personal albums sorted by an agent', weight: 1, img: 'drive-album.png', url: '<b>tavya.io</b>/personal/Drive' },
 ];
 scene(...T9, (L, dur, t0) => {
   const k = kicker(L, 'Built with tavya');
-  // Pramāṇa's card carries a credit to read: it stays longest.
-  const weights = [0.8, 1.25, 0.8, 0.9], unit = dur / weights.reduce((a, b) => a + b);
-  const starts = weights.map((_, i) => weights.slice(0, i).reduce((a, b) => a + b, 0) * unit);
+  const { starts, lens } = proofTimes(dur);
   const cards = PROOFS.map((p, i) => {
     const [x, y, wpx] = pos([360, 190, 1200], [60, 330, 960]);
     const c = el('div', 'proof', L, p.page ? `<img src="${A}${p.img}">` : `<div class="ex browser" style="position:static;opacity:1;box-shadow:none;border-radius:0"><div class="chrome"><i></i><i></i><i></i><div class="url">${p.url}</div></div></div>`
@@ -540,18 +553,18 @@ scene(...T9, (L, dur, t0) => {
     else { c.style.maxHeight = `${pos(690, 760)}px`; }
     const cr = el('div', 'credit', L, `${p.title}<small>${p.sub}</small>`); cr.style.top = `${pos(905, 1170)}px`;
     sfx(t0 + starts[i] + 0.02, 'whoosh');
-    return { c, cr, at: starts[i], len: weights[i] * unit };
+    return { c, cr, at: starts[i], len: lens[i] };
   });
   return (lt) => {
     k(lt);
     cards.forEach(({ c, cr, at, len }, i) => {
       const q = ramp(lt, at, at + 0.22, ease.outQuint), last = i === cards.length - 1;
-      const out = last ? ramp(lt, dur - 0.12, dur) : ramp(lt, at + len, at + len + 0.15, ease.in);
+      const out = last ? 0 : ramp(lt, at + len, at + len + 0.15, ease.in);
       c.style.opacity = q * (1 - out); c.style.transform = `translateY(${(1 - q) * 90 - out * 40}px) rotate(${(1 - q) * (i % 2 ? 4 : -4)}deg) scale(${0.92 + 0.08 * q - out * 0.05})`;
       cr.style.opacity = q * (1 - out); cr.style.transform = `translateY(${(1 - q) * 18}px)`;
     });
   };
-}, { fadeIn: 0.12, fadeOut: 0.06 });
+});
 
 // 10 · …tavya: the best agent workspace for all your work.
 scene(T9[1], (NARR.duration || T9[1] + 7), (L, dur, t0) => {
@@ -577,17 +590,19 @@ scene(T9[1], (NARR.duration || T9[1] + 7), (L, dur, t0) => {
     const c = ramp(lt, tCta, tCta + 0.5, ease.outQuint); cta.style.opacity = c; cta.style.transform = `translateX(-50%) scale(${0.9 + 0.1 * c})`;
     sub.style.opacity = ramp(lt, tCta + 0.4, tCta + 0.9);
   };
-}, { fadeIn: 0.08, fadeOut: 0.8 });
+}, { fadeIn: 0.2, fadeOut: 0.8 });
 
 const DURATION = scenes[scenes.length - 1].end;
 async function seek(t) {
-  for (const s of scenes) {
-    const on = t >= s.start - 0.001 && t < s.end;
+  for (const [i, s] of scenes.entries()) {
+    const next = scenes[i + 1], hold = next && Math.abs(next.start - s.end) < 0.01 ? next.fadeIn : 0;
+    const on = t >= s.start - 0.001 && t < s.end + hold;
     if (!on) { s.layer.style.opacity = 0; s.layer.style.display = 'none'; continue; }
     s.layer.style.display = 'block';
     const dur = s.end - s.start, lt = t - s.start;
-    const fin = s.fadeIn ? ramp(lt, 0, s.fadeIn, (p) => p) : 1, fout = s.fadeOut ? 1 - ramp(lt, dur - s.fadeOut, dur, (p) => p) : 1;
-    s.layer.style.opacity = Math.min(fin, fout);
+    const fin = s.fadeIn ? ramp(lt, 0, s.fadeIn, ease.inOut) : 1, fout = s.fadeOut ? 1 - ramp(lt, dur - s.fadeOut, dur, (p) => p) : 1;
+    // A dissolve: this step fades out under the next while that one fades in over it.
+    s.layer.style.opacity = Math.min(fin, fout, hold ? 1 - ramp(lt, dur, dur + hold, ease.inOut) : 1);
     s.update(lt, dur);
   }
   const waits = [...pending].map((image) => image.decode().catch(() => {}));
@@ -602,6 +617,6 @@ window.SFX = SFX.sort((a, b) => a[0] - b[0]);
 // The score swells where nobody speaks: the beat after "…well, Reddit.", the proofs after "Congratulations.", the end card.
 window.SWELLS = [[E('L16'), S('L17')], [E('L20'), S('L21')], [E('L21'), DURATION]];
 // The Pramāṇa slide names a friend on purpose (the owner's credit): ocr-sweep.py allows her name there only.
-const PRAMANA = (() => { const w = [0.8, 1.25, 0.8, 0.9], u = (T9[1] - T9[0]) / w.reduce((a, b) => a + b); return [T9[0] + 0.8 * u, T9[0] + 2.05 * u]; })();
+const PRAMANA = (() => { const { starts, lens } = proofTimes(T9[1] - T9[0]), i = PROOFS.findIndex((p) => p.title === 'Pramāṇa'); return [T9[0] + starts[i], T9[0] + starts[i] + lens[i]]; })();
 window.ALLOW = [{ from: PRAMANA[0] - 0.05, to: PRAMANA[1] + 0.2, what: 'the Pramāṇa slide and its credit' }];
 window.POSTER = DURATION - 2.6;

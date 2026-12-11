@@ -13,29 +13,29 @@ import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUT = sys.argv[1] if len(sys.argv) > 1 else '/tmp/demo/esc'
-SR, TEMPO, LEAD, TAIL = 48000, 1.12, 0.4, 3.4
+SR, TEMPO, LEAD, TAIL = 48000, 1.15, 0.4, 2.2
 # id, what is said (as the TTS was asked: "tavya" spelled for its sound), the gap after it (s).
 LINES = [
     ('L01', "Give an AI a computer and a browser, and you've got an agent.", 0.20),
-    ('L02', "But you don't want to hold your laptop open, babysitting Claude Code all day.", 0.44),
-    ('L03', "So you move agents to cloud computers, in parallel — like Claude Projects, Codex, Devin, Cursor, or Paperclip.", 0.44),
+    ('L02', "But you don't want to hold your laptop open, babysitting Claude Code all day.", 0.26),
+    ('L03', "So you move agents to cloud computers, in parallel — like Claude Code on the web, Codex, Devin, Cursor, or Paperclip.", 0.26),
     ('L04', "But most workspaces stop at code.", 0.20),
     ('L05', "You've got dot-env secrets, huge datasets, papers, and videos.", 0.20),
-    ('L06', "So you make it like Google Drive — except agents run straight on it.", 0.44),
+    ('L06', "So you make it like Google Drive — except agents run straight on it.", 0.26),
     ('L07', "But real work needs logins, and money.", 0.20),
-    ('L08', "So you add a vault agents use without seeing, their own inbox, and a card with a hard budget.", 0.44),
+    ('L08', "So you add a vault agents use without seeing, their own inbox, and a card with a hard budget.", 0.26),
     ('L09', "But half the internet blocks cloud servers.", 0.20),
-    ('L10', "So you build a residential relay, routing agents right through your own computer's IP.", 0.44),
+    ('L10', "So you build a residential relay, routing agents right through your own computer's IP.", 0.26),
     ('L11', "Great. Except now you're stuck creating and reviewing tasks all day.", 0.20),
     ('L12', "Wait — agents can do that too.", 0.20),
-    ('L13', "So they message each other, spawn sub-tasks, review work, and approve requests through an Authorizer.", 0.44),
+    ('L13', "So they message each other, spawn sub-tasks, review work, and approve requests through an Authorizer.", 0.26),
     ('L14', "Of course, every model has quirks.", 0.20),
     ('L15', "Some are a little too eager to please...", 0.35),
     ('L16', "And some are a bit... well, Reddit.", 0.45),
-    ('L17', "So you let different models check each other's work.", 0.44),
+    ('L17', "So you let different models check each other's work.", 0.26),
     ('L18', "Now trigger tasks from dependencies, schedules, or webhooks — like package updates, or breaking news — and your project runs itself.", 0.20),
     ('L19', "Add a shared wiki, built-in image, video, and voice generation with no extra keys, and your human teammates.", 0.55),
-    ('L20', "Congratulations.", 1.50),  # the proof flash, with the score swelling, before the name
+    ('L20', "Congratulations.", 2.80),  # the proof flash, with the score swelling, before the name
     ('L21', "You just built Tuhhv yuh — the best agent workspace for all your work.", 0.0),
 ]
 
