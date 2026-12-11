@@ -1,10 +1,11 @@
 # Launch video
 
-Five versions live here:
+Six versions live here:
 
 | Version | Where | How it is made |
 | --- | --- | --- |
-| **Workspace** (1:04, dark, Dec 2026; on the landing) | `workspace/` | `BRIEF.md`'s competitor-first film: a hook, five "only on tavya" cuts, "Built with tavya", the close; screens captured from its own clone, landscape and portrait at 60 fps (`workspace/README.md`). |
+| **Escalation** (1:32, dark, narrated, Dec 2026; on the landing) | `escalation/` | `ESCALATION-BRIEF.md`'s "Congratulations, you just built tavya": nine steps from "give an AI a computer" to the end card, a voiceover (ElevenLabs) that times every cut, three animated cartoons, real console screens from the workspace cut's clone plus the desktop app's relay switch; landscape and portrait at 60 fps (`escalation/README.md`). |
+| Workspace (1:04, dark, Dec 2026) | `workspace/` | `BRIEF.md`'s competitor-first film: a hook, five "only on tavya" cuts, "Built with tavya", the close; screens captured from its own clone, landscape and portrait at 60 fps (`workspace/README.md`). |
 | Final (1:02, dark) | `final/` | The first cut's look and score, every screen captured fresh from this folder's clone; landscape (1920×1080) and, with `--portrait`, a phone cut (1080×1350) of the same timeline (`final/README.md`). |
 | First cut (0:59, dark) | `first-cut/` | Stills of a clone composited frame by frame (`first-cut/README.md`). |
 | Second (≈2:27, light) | this folder | One recorded take of the clone (below); `snappy.sh` makes it. |
