@@ -611,6 +611,12 @@ const AGENT_PAIR_CAP = 20;
 const LANDING_ROUNDS = 3;
 /** A called-in agent's session carried to another login, as the main agent's is. */
 const PARTICIPANT_CARRY_SESSION = 'software-dev-participant-carry-session-v1';
+/** An agent queued by something that arrives while another agent works (a
+ * person's message, a parent's answer, a pull request notice, the end of its
+ * own pause) is saved in the view at once, so the page shows it called
+ * ("runs when the current turn ends") instead of idle until that turn ends
+ * (pramana#231: the queue was right, the page said nothing). */
+const CALLED_AGENT_SHOWN = 'software-dev-called-agent-shown-v1';
 /** A Reviewer's or Responder's pauses inside one stage turn, at most. */
 const STAGE_PAUSE_RESUMES = 20;
 /** What the agent is told when its turn asked nothing while its work is open. */
@@ -2635,6 +2641,22 @@ async function softwareDevImpl(
       queueAgents([key], runningParticipant);
     }
   };
+  /** Save the view after something that arrived on its own queued an agent
+   * (CALLED_AGENT_SHOWN): the page reads the saved view, which otherwise
+   * keeps saying idle until the turn in progress ends. Turn ends publish
+   * already. A failed save is not this call's to report: the next one
+   * carries the same state. */
+  const showQueued = (before: readonly string[]): void => {
+    if (agentQueue.length === before.length && agentQueue.every((key, i) => key === before[i])) return;
+    if (!patched(CALLED_AGENT_SHOWN)) return;
+    void publish().catch(() => undefined);
+  };
+  /** callAgents for a signal: whoever it calls shows as queued now. */
+  const callAgentsShown = (m: Message): void => {
+    const before = agentQueue;
+    callAgents(m);
+    showQueued(before);
+  };
   setHandler(followUpSignal, (m, role) => {
     if (multiAgent && role !== 'merge' && role !== 'resolve') {
       // A follow-up addressed by role (the pre-1.27 API) calls that agent.
@@ -2653,7 +2675,7 @@ async function softwareDevImpl(
         const said: Message = { ...message, ts: message.ts || Date.now() };
         msgs.push(said);
         capAgentPairs(said);
-        callAgents(said);
+        callAgentsShown(said);
       });
       if (forMain && responsiveHumanHold && humanPauseActive)
         humanPauseWake = { kind: 'followUp', role: MAIN_AGENT };
@@ -2930,7 +2952,7 @@ async function softwareDevImpl(
         if (resp.text) whenLoaded(() => {
           const answer: Message = { id: `p-${msgs.length}`, role: 'user', text: resp.text!, ts: Date.now(), to: [agentSelector(asker)] };
           msgs.push(answer);
-          callAgents(answer);
+          callAgentsShown(answer);
         });
         return;
       }
@@ -2990,7 +3012,7 @@ async function softwareDevImpl(
     whenLoaded(() => {
       const notice: Message = { id: `pr-${msgs.length}`, role: 'user', text: said, ts: Date.now(), ...(by ? { to: [agentSelector(by)] } : {}) };
       msgs.push(notice);
-      if (by) callAgents(notice);
+      if (by) callAgentsShown(notice);
     });
   });
   // This task is a pull request (v1.30): its agent opened it again at `head`.
@@ -5430,7 +5452,9 @@ async function softwareDevImpl(
       endParticipantWait(key);
       msgs.push({ id: `wait-${msgs.length}`, role: 'user', to: [agentSelector(key)], ts: Date.now(),
         text: `(Resumed: tavya could not keep watching your pause: ${String(error).slice(0, 300)}. Call pause again to keep waiting.)` });
+      const before = agentQueue;
       queueAgents([key], runningParticipant);
+      showQueued(before);
     });
   }
 

@@ -101,4 +101,40 @@ describe('a called-in agent pauses on a job end to end (HTTP → API → real Te
     await call('POST', `/api/tasks/${task.id}/signal`, { signal: 'confirm' });
     await expect.poll(async () => (await view()).stage, { timeout: 60_000 }).toBe('done');
   }, 180_000);
+  // pramana#231 (task #1388): the owner asked the Agent something, then — while
+  // it worked on that — sent this exact message to Agent 1. The message reached
+  // Agent 1's queue, but the saved view the page reads still said Agent 1 was
+  // idle until the Agent's turn ended, so nothing showed it waiting
+  // (software-dev-called-agent-shown-v1).
+  it('a message to an idle agent while the Agent works shows that agent queued on the page at once', async () => {
+    const repo = await h.makeRepo('e2e-called-shown');
+    const project = await h.store.createProject('CalledShown', { repos: [repo], defaultBase: 'main', defaultTarget: 'main', openGithubPr: false });
+    const task = await call('POST', `/api/projects/${project.id}/tasks`, { title: 'Explorer', prompt: 'Prepare.\n@write a.txt :: one' });
+    // What the page reads: the saved view, not a live query.
+    const page = () => call('GET', `/api/tasks/${task.id}`);
+    const state = (v: any, key: string) => v.participants?.find((p: any) => p.key === key)?.state;
+    const said = (v: any, key: string) => v.messages.filter((m: any) => m.role === 'agent' && (m.author ?? 'do') === key);
+    await expect.poll(async () => (await page()).stage, { timeout: 60_000 }).toBe('review');
+    // Agent 1 joins, answers once, and is idle again.
+    await call('POST', `/api/tasks/${task.id}/messages`, { text: 'Hello.', to: ['agent:agent-1'], agents: { 'agent-1': { provider: 'mock' } } });
+    await expect.poll(async () => { const v = await page(); return said(v, 'agent-1').length > 0 && v.status === 'waiting' && state(v, 'agent-1'); },
+      { timeout: 60_000 }).toBe('idle');
+    // The Agent works on an earlier question (it takes a while)…
+    const quote = '> The BenjaminIndology additions encoded "JUB 4.6.1: Bhagīratha ↔ Dhṛtarāṣṭra" as one Vedic meeting. JUB 4.6.1 actually puts Bhagīratha Aikṣvāka with Baka Dālbhya. Dhṛtarāṣṭra only enters through another text, KS 10.6, where Vaka Dālbhya disputes with him.\n\nInteresting! So this *is* a Vedic placement of Bhagīratha right? Why doesn\'t Bhagiratha appear in the explorer?';
+    await call('POST', `/api/tasks/${task.id}/messages`, { text: `${quote}\n@sleep 12000`, to: ['agent:do'] });
+    await expect.poll(async () => state(await page(), 'do'), { timeout: 60_000 }).toBe('running');
+    // …when the same words go to Agent 1, as the composer sends "@Agent 1 > …".
+    await call('POST', `/api/tasks/${task.id}/messages`, { text: `@Agent 1 ${quote}`, to: ['agent:agent-1'] });
+    // While the Agent still works, the page lists Agent 1 as called (the
+    // "Called — runs when the current turn ends" chip), not idle.
+    await expect.poll(async () => { const v = await page(); return [state(v, 'do'), state(v, 'agent-1')]; }, { timeout: 6_000, interval: 100 })
+      .toEqual(['running', 'queued']);
+    // And it is Agent 1 that answers it, after the Agent's turn.
+    await expect.poll(async () => said(await page(), 'agent-1').length, { timeout: 60_000 }).toBe(2);
+    const v = await page();
+    const asked = v.messages.findIndex((m: any) => m.role === 'user' && m.text.startsWith('@Agent 1 > The BenjaminIndology'));
+    expect(v.messages[asked].to).toEqual(['agent:agent-1']);
+    expect(v.messages.indexOf(said(v, 'agent-1')[1])).toBeGreaterThan(asked);
+    await call('POST', `/api/tasks/${task.id}/signal`, { signal: 'cancel' });
+  }, 180_000);
 });
