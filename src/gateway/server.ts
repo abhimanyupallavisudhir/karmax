@@ -10510,10 +10510,12 @@ export class Gateway {
       // A phrase of dictation → its words (src/agent/transcription.ts): the
       // audio is the body, read into memory, sent on and dropped; never stored.
       if (p === '/api/speech/transcriptions') {
-        if (method !== 'POST') return this.json(res, 405, { error: 'POST the audio of one phrase (≤ 30 s) as the body, Content-Type audio/webm, audio/ogg or audio/wav' });
+        if (method !== 'POST' && method !== 'GET') return this.json(res, 405, { error: 'POST the audio of one phrase (≤ 30 s) as the body, Content-Type audio/webm, audio/ogg or audio/wav' });
         const organizationId = requestedScope.organizationId ?? authRecord.organizationId;
         if (!organizationId) return this.json(res, 400, { error: 'organizationId is required: the organization whose credit pays' });
         const transcription = await import('../agent/transcription.js');
+        // Would a phrase be transcribed now? {ready} or {ready: false, reason: setup | credit}; nothing spent.
+        if (method === 'GET') return this.json(res, 200, await transcription.transcriptionReadiness({ store, broker: this.deps.broker, configHomes: this.deps.configHomes }, organizationId));
         const dictation = this.transcriptionAdmission ??= new transcription.TranscriptionAdmission();
         const speaker = actorPrincipal(callerIdentity.actor);
         if (!dictation.admit(speaker)) {

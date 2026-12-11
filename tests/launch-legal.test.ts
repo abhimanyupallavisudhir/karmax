@@ -205,7 +205,7 @@ describe('paid-launch policies', () => {
     const apps = privacy.sections.find((section) => section.heading === 'Phone apps')!;
     const text = [...apps.paragraphs, ...(apps.bullets ?? [])].join(' ');
     expect(text).toContain('stores the device’s push token');
-    expect(text).toContain('tavya receives and keeps no audio');
+    expect(text).toContain('tavya keeps no audio');
     expect(text).toContain('never your password');
     expect(JSON.stringify(policyDocument('subprocessors'))).toContain('Google (Firebase Cloud Messaging)');
   });
@@ -218,6 +218,17 @@ describe('paid-launch policies', () => {
     const openRouter = (policyDocument('subprocessors')!.sections.flatMap((section) => section.bullets ?? [])).find((bullet) => bullet.startsWith('OpenRouter'))!;
     expect(openRouter).toContain('the audio of dictated phrases');
     expect(privacy.version).toBe(POLICY_VERSION);
+  });
+
+  it('says Android dictation goes to tavya\'s transcription, in the browser and the app, as a new policy version (2026-12-10.1)', () => {
+    const privacy = policyDocument('privacy')!;
+    const dictation = privacy.sections.find((section) => section.heading === 'Dictation')!.paragraphs.join(' ');
+    expect(dictation).toContain('On Android (in any browser and in the tavya app)');
+    expect(dictation).toContain('the browser’s or phone’s own recognizer takes over');
+    const apps = privacy.sections.find((section) => section.heading === 'Phone apps')!.bullets!.join(' ');
+    expect(apps).toContain('On Android the app records and tavya transcribes');
+    expect(apps).toContain('tavya keeps no audio');
+    expect(POLICY_VERSION).toBe('2026-12-10.1');
   });
 
   it('says what the browser extension reads, keeps and asks first (2026-12-04.1)', () => {
