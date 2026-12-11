@@ -184,7 +184,7 @@ describe('concurrent agents end to end (real Temporal, real checkouts, mock agen
     const notice = v.messages.find((m: any) => m.id.startsWith('prn-shared'));
     const shelf = /kept at `([^`]+)`/.exec(notice.text)?.[1];
     // Paths as the agents know them: relative to the world.
-    expect(notice.text).toMatch(/^Agent 1 is writing `([^`/]+\/)?data\/fit\.json`, which Agent wrote: Agent's version is kept at `\.karmax-injection\/shelf\/[^`]+\/fit\.json`\.$/);
+    expect(notice.text).toMatch(/^Agent 1 is writing `([^`/]+\/)?data\/fit\.json`, which Agent 0 wrote: Agent 0's version is kept at `\.karmax-injection\/shelf\/[^`]+\/fit\.json`\.$/);
     const root = fs.readFileSync(path.join(marks, 'main-root'), 'utf8').trim();
     // (The world holds the repository's checkout in a folder of its own.)
     const worldRoot = path.dirname(root);
