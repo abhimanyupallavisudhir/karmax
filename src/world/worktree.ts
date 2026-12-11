@@ -17,6 +17,7 @@ import { materializeGitCredential } from './git-credential.js';
 import { readRegularFilePrefix, regularFileSize } from './file-prefix.js';
 import { taskBranch } from '../domain/brand.js';
 import { PLATFORM_DIR, withoutPlatformPaths } from '../domain/changed-files.js';
+import { writeLocalFileStream } from './stream-to-world.js';
 
 const pexec = promisify(execFile);
 const managedRepoClones = new Map<string, Promise<string>>();
@@ -506,6 +507,9 @@ class WorktreeWorld implements World {
     const abs = this.filePath(relPath);
     await fs.promises.mkdir(path.dirname(abs), { recursive: true });
     await fs.promises.writeFile(abs, content);
+  }
+  writeFileStream(relPath: string, chunks: AsyncIterable<Uint8Array>, options?: { expectedBytes?: number }): Promise<number> {
+    return writeLocalFileStream(this.filePath(relPath), chunks, options);
   }
 
   async startProcess(spec: WorldProcessSpec): Promise<WorldProcess> {

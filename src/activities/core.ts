@@ -23,7 +23,7 @@ import { notifyChildSettlement } from '../platform/child-settlement.js';
 import { coordinatorTurnPrompt } from '../domain/coordinator.js';
 import { AdmissionBackpressureError } from '../domain/admission-error.js';
 import { snapshotReplayHistories } from './replay-histories.js';
-import { turnPlatformRequest } from '../agent/platform-request.js';
+import { turnPlatformAccess, turnPlatformRequest } from '../agent/platform-request.js';
 import { acquireConfirmLock } from './confirm-lock.js';
 import { scriptOutput, reviewFiles } from './result-bounds.js';
 import { mapBatches } from '../util/async-batch.js';
@@ -5405,8 +5405,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             : {}),
           ...(token
             ? {
-                platformRequest: (method: string, requestPath: string, body?: unknown) =>
-                  turnPlatformRequest({ token, method, path: requestPath, body, signal }),
+                ...turnPlatformAccess({ token, signal }),
                 createSubTaskDraft: async (t: SubTaskRequest) => (await turnPlatformRequest({ token, method: 'POST',
                   path: `/api/tasks/${encodeURIComponent(args.taskId)}/sub-tasks`, body: { title: t.title, prompt: t.prompt, params: t.params },
                   signal }) as { id: string }).id,

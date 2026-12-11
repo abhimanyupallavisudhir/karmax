@@ -10,6 +10,8 @@ import { continuedReply } from '../domain/forks.js';
 import { applicableSubTaskActions, reviewedBy } from '../domain/sub-task-responses.js';
 import { assertMessageForms } from '../domain/message-forms.js';
 import { readWorldFilePrefix } from '../world/file-prefix.js';
+import { writeWorldStream } from '../world/stream-to-world.js';
+import { GENERATION_REFERENCE_MAX_BYTES, GENERATION_REQUEST_MAX_BYTES } from '../domain/generation-limits.js';
 import { startJob, jobStatuses, describeJobs, listJobs, stopJobs, MAX_JOB_NAME } from '../world/jobs.js';
 import { ACTIONS_REPOSITORY, PLATFORM_API_CATALOG } from '../platform/catalog.js';
 import { updateTodos } from '../platform/todo-tool.js';
@@ -49,8 +51,6 @@ export interface ToolSchema {
 }
 
 const MAX_OUTPUT = 12_000;
-/** generate: input images read from the world, at most this large. */
-const MEDIA_REFERENCE_MAX_BYTES = 20_000_000;
 /** generate: how often a waiting video is polled (tests shorten it). */
 const mediaPollMs = () => Number(process.env.KARMAX_MEDIA_POLL_MS) || 15_000;
 const MEDIA_EXTENSIONS: Record<string, string> = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif',
@@ -1866,19 +1866,25 @@ export function platformToolHandlers(
       const otherProvider = !!args?.provider && args.provider !== 'openrouter';
       if (!target && (kind !== 'text' || otherProvider)) throw new Error('path is required: where to save it in this world');
       type Result = { status: string; jobId?: string; model?: string; quoteUsd?: number; costUsd?: number; funding?: string; error?: string; output?: unknown;
-        text?: string; files?: Array<{ mediaType: string; base64: string }> };
-      const job = (id: string) => `/api/organizations/${org}/generations/${encodeURIComponent(id)}?content=1`;
+        text?: string; outputs?: number; files?: Array<{ mediaType: string; base64: string }> };
+      // A job's files are never asked for as JSON: they stream from …/content into the world (#1396).
+      const job = (id: string) => `/api/organizations/${org}/generations/${encodeURIComponent(id)}`;
       let result: Result;
       if (args?.job_id) {
         result = await platformRequest('GET', job(String(args.job_id))) as Result;
       } else {
+        let encoded = 0;
         const references = await Promise.all(((Array.isArray(args?.references) ? args.references : []) as Array<{ path?: string; url?: string; role?: string }>).map(async (ref) => {
           const role = ref?.role ? { role: String(ref.role) } : {};
           if (!ref?.path) return { url: String(ref?.url ?? ''), ...role };
           const bytes = await world.readFileBuffer(String(ref.path));
-          if (bytes.length > MEDIA_REFERENCE_MAX_BYTES) throw new Error(`${ref.path} is larger than ${MEDIA_REFERENCE_MAX_BYTES / 1e6} MB`);
-          return { url: `data:${mediaTypeOf(String(ref.path))};base64,${bytes.toString('base64')}`, ...role };
+          if (bytes.length > GENERATION_REFERENCE_MAX_BYTES) throw new Error(`${ref.path} is larger than ${GENERATION_REFERENCE_MAX_BYTES / 1e6} MB`);
+          const url = `data:${mediaTypeOf(String(ref.path))};base64,${bytes.toString('base64')}`;
+          encoded += url.length;
+          return { url, ...role };
         }));
+        if (encoded > GENERATION_REQUEST_MAX_BYTES - 1024 * 1024)
+          throw new Error(`the reference images come to more than ${GENERATION_REQUEST_MAX_BYTES / 1024 / 1024 - 1} MiB as base64: send fewer or smaller ones (a JPEG, or scaled down), or https URLs to them`);
         result = await platformRequest('POST', `/api/organizations/${org}/generations`, {
           kind: args?.kind, provider: args?.provider, input: args?.input, prompt: args?.prompt, model: args?.model, maxCostUsd: args?.max_cost_usd, system: args?.system,
           maxTokens: args?.max_tokens, effort: args?.effort, aspectRatio: args?.aspect_ratio, resolution: args?.resolution,
@@ -1900,14 +1906,27 @@ export function platformToolHandlers(
         if (target) { await world.writeFile(target, result.text); ctx.emit(`generated ${target}`); }
         return JSON.stringify({ ...summary, ...(target ? { saved: [target] } : {}), text: result.text });
       }
-      if (result.status === 'completed' && result.files?.length) {
+      const jobOutputs = result.files ? 0 : result.jobId ? Math.max(0, Math.floor(Number(result.outputs ?? 1)) || 0) : 0;
+      if (result.status === 'completed' && (result.files?.length || jobOutputs)) {
         const saved: string[] = [];
-        for (const [index, file] of result.files.entries()) {
-          const where = mediaPath(target, file.mediaType, index, result.files.length);
-          const bytes = Buffer.from(file.base64, 'base64');
-          if (world.writeFileBuffer) await world.writeFileBuffer(where, bytes);
-          else throw new Error('this world cannot store binary files');
-          saved.push(where);
+        if (result.files?.length) {
+          // Images and speech come back in the answer itself.
+          for (const [index, file] of result.files.entries()) {
+            const where = mediaPath(target, file.mediaType, index, result.files.length);
+            if (world.writeFileBuffer) await world.writeFileBuffer(where, Buffer.from(file.base64, 'base64'));
+            else throw new Error('this world cannot store binary files');
+            saved.push(where);
+          }
+        } else {
+          // A job's files (a video, another provider's output) stream from the gateway straight into the world.
+          if (!ctx.platformDownload) throw new Error(`${BRAND} gateway is unavailable to this agent`);
+          for (let index = 0; index < jobOutputs; index++) {
+            const file = await ctx.platformDownload(`${job(result.jobId!)}/content?index=${index}`);
+            const where = mediaPath(target, file.mediaType, index, jobOutputs);
+            await writeWorldStream(world, where, file.body, { expectedBytes: file.bytes })
+              .catch((error: unknown) => { throw new Error(`${where} was not saved (${error instanceof Error ? error.message : String(error)}): call generate again with job_id ${result.jobId} and path to collect it`); });
+            saved.push(where);
+          }
         }
         ctx.emit(`generated ${saved.join(', ')}`);
         // Another provider's output says what each file is (clip ids, titles, durations…).
