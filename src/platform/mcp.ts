@@ -86,7 +86,7 @@ export interface PlatformOps {
   /** A task's Status card routes (wiki features/task-status), as `update_status` uses them. */
   todoRequest(method: string, path: string, body?: unknown): Promise<unknown>;
   /** A task's Notes (wiki features/long-running): GET reads them, PUT writes `{edits} | {content, baseRevision}`. */
-  taskNotes(method: 'GET' | 'PUT', taskId: string, body?: { content?: string; edits?: Array<{ old: string; new: string }>; baseRevision?: string }): Promise<unknown>;
+  taskNotes(method: 'GET' | 'PUT', taskId: string, body?: { content?: string; edits?: Array<{ old: string; new: string }>; baseRevision?: string; agent?: string }): Promise<unknown>;
   /** Switch a task's long-running mode. */
   setLongRunning(taskId: string, enabled: boolean): Promise<unknown>;
   getTask(taskId: string): Promise<unknown>;
@@ -190,7 +190,7 @@ export function apiOps(api: KarmaxApi, getToken: () => string): PlatformOps {
       await api.removeFollowUpTrigger(getToken(), taskId, triggerId);
       return { removed: triggerId };
     },
-    taskNotes: (method, taskId, body) => method === 'GET' ? api.taskNotes(getToken(), taskId) : api.saveTaskNotes(getToken(), taskId, body ?? {}),
+    taskNotes: (method, taskId, body) => method === 'GET' ? api.taskNotes(getToken(), taskId, body?.agent ? { agent: body.agent } : {}) : api.saveTaskNotes(getToken(), taskId, body ?? {}),
     setLongRunning: (taskId, enabled) => api.updateParams(getToken(), taskId, { longRunning: enabled }),
     getTask: (id) => api.getTaskView(getToken(), id) as Promise<unknown>,
     getTaskParams: (id) => api.taskParams(getToken(), id),
@@ -305,7 +305,8 @@ export function httpOps(baseUrl: string, token: string | (() => Promise<string |
     emitEvent: ({ projectId, ...event }) => req(`/api/projects/${encodeURIComponent(projectId)}/events`, { method: 'POST', body: JSON.stringify(event) }),
     addFollowUpTrigger: (taskId, trigger) => req(`/api/tasks/${encodeURIComponent(taskId)}/follow-up-triggers`, { method: 'POST', body: JSON.stringify(trigger) }),
     todoRequest: (method, path, body) => req(path, { method, ...(body === undefined ? {} : { body: JSON.stringify(body) }) }),
-    taskNotes: (method, taskId, body) => req(`/api/tasks/${encodeURIComponent(taskId)}/agent-notes`, { method, ...(body === undefined ? {} : { body: JSON.stringify(body) }) }),
+    taskNotes: (method, taskId, body) => req(`/api/tasks/${encodeURIComponent(taskId)}/agent-notes${body?.agent ? `?agent=${encodeURIComponent(body.agent)}` : ''}`,
+      { method, ...(body === undefined || method === 'GET' ? {} : { body: JSON.stringify(body) }) }),
     setLongRunning: (taskId, enabled) => req(`/api/tasks/${encodeURIComponent(taskId)}/params`, { method: 'PATCH', body: JSON.stringify({ params: { longRunning: enabled } }) }),
     removeFollowUpTrigger: async (taskId, triggerId) => {
       await req(`/api/tasks/${encodeURIComponent(taskId)}/follow-up-triggers/${encodeURIComponent(triggerId)}`, { method: 'DELETE' });
@@ -826,9 +827,10 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
     },
   }, async ({ taskId, items, now }) => wrap(async () => (await updateTodos((method, path, body) => ops.todoRequest(method, path, body), taskId, items, now))));
   server.registerTool('read_notes', {
-    description: 'Read a task\'s Notes: its agent\'s working memory (plan, open threads, decisions, how-tos), the wiki page tasks/<num>/notes of its project, as the main wiki has it. Returns the markdown and its revision.',
-    inputSchema: { taskId: z.string().describe('A task id, or its number in your project.') },
-  }, async ({ taskId }) => wrap(async () => (await ops.taskNotes('GET', taskId))));
+    description: 'Read a task\'s Notes: an agent\'s working memory (plan, open threads, decisions, how-tos), the wiki page tasks/<num>/notes of its project (an agent called in with @ keeps its own, tasks/<num>/notes-agent-N), as the main wiki has it. Returns the markdown, its revision and the task\'s pages.',
+    inputSchema: { taskId: z.string().describe('A task id, or its number in your project.'),
+      agent: z.string().optional().describe('Whose Notes: do (the main agent) or agent-1, …; default your own.') },
+  }, async ({ taskId, agent }) => wrap(async () => (await ops.taskNotes('GET', taskId, agent ? { agent } : undefined))));
   server.registerTool('update_notes', {
     description: 'Write a task\'s Notes, saved at once to the main wiki (no pull request; every version kept). Prefer edits: [{old, new}], each replacing text found exactly once in the Notes as they are now; or replace them whole with content and baseRevision (the revision read; "" for none yet), refused if they changed since.',
     inputSchema: {
@@ -836,6 +838,7 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
       edits: z.array(z.object({ old: z.string(), new: z.string() })).optional(),
       content: z.string().optional(),
       baseRevision: z.string().optional(),
+      agent: z.string().optional().describe('Whose Notes: do (the main agent) or agent-1, …; default your own.'),
     },
   }, async ({ taskId, ...body }) => wrap(async () => (await ops.taskNotes('PUT', taskId, body))));
   server.registerTool('long_running', {

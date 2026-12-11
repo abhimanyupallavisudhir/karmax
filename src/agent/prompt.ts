@@ -8,7 +8,7 @@ import { agentRoleDef, manifest } from '../contrib/manifests.js';
 import { untrustedBlock } from '../domain/untrusted.js';
 import { BRAND } from '../domain/brand.js';
 import { coordinatorBrief, coordinatorSetting } from '../domain/coordinator.js';
-import { LONG_RUNNING_GUIDE, LONG_RUNNING_HINT } from '../domain/long-running.js';
+import { LONG_RUNNING_HINT, longRunningGuide, type OwnNotes } from '../domain/long-running.js';
 
 /**
  * Prompt assembly (SPEC §5.4). Fills the role template (owned by the profile)
@@ -164,6 +164,8 @@ export interface AssembleArgs {
   projects?: Array<{ id: string; name: string }>;
   /** The task is in long-running mode (wiki features/long-running). */
   longRunning?: boolean;
+  /** Whose Notes the agent keeps (an agent called in names its own page). */
+  ownNotes?: OwnNotes;
   /** The console pages of this task, its project and organization (src/domain/console-links.ts),
    *  so the agent links what it mentions without looking anything up. */
   links?: PromptLinks;
@@ -198,7 +200,9 @@ Input routing for this task: its ordinary Waiting-for-input Responder is an agen
   if (coordinator) preamble += coordinatorBrief(coordinator, BRAND);
   if (args.role === 'do') preamble += STATUS_GUIDE;
   // Long-running mode (wiki features/long-running): how it works, or when to switch.
-  if (args.role === 'do') preamble += args.longRunning ? LONG_RUNNING_GUIDE : computerless ? '' : LONG_RUNNING_HINT;
+  if (args.role === 'do') preamble += args.longRunning ? longRunningGuide(args.ownNotes) : computerless ? '' : LONG_RUNNING_HINT;
+  // An agent called in with @ keeps its own Notes page in a long-running task.
+  else if (args.role === 'agent' && args.longRunning) preamble += longRunningGuide(args.ownNotes);
   if (works && args.task.parentTaskId) preamble += describeSiblings(args.task.parentTaskId, args.siblings ?? []);
   if (args.links) preamble += describeLinks(args.links);
   const target = args.task.target ?? args.world.target ?? args.world.base;

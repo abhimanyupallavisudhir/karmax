@@ -3,10 +3,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
-  IDLE_ROLL_CONTEXT_TOKENS, LONG_RUNNING_GUIDE, PROMPT_CACHE_TTL_MS, WRITE_NOTES_NOW, longRunningSwitchedText, ROLL_CONTEXT_TOKENS, ROLL_TURNS, briefingText, clipped, fromPerson, longRunningOn,
+  IDLE_ROLL_CONTEXT_TOKENS, LONG_RUNNING_GUIDE, PROMPT_CACHE_TTL_MS, WRITE_NOTES_NOW, longRunningSwitchedText, longRunningGuide, notesPath, notesAgent, notesPageAgent, keepsNotes, firstCall, exchangeWith, ROLL_CONTEXT_TOKENS, ROLL_TURNS, briefingText, clipped, fromPerson, longRunningOn,
   meterText, NOTES_PRUNE_CHARS, notesSizeText, notesPageContent, pageBodyOf, recentExchanges, rolloverReason, SESSION_RENEWED_TITLES, upkeepText, type SessionMeter,
 } from '../src/domain/long-running.js';
-import { addUsage, planLongRunningTurn, recordMeter, statusText, readMeter, notesWrittenKey, sessionModeNote } from '../src/activities/long-running.js';
+import { addUsage, planLongRunningTurn, recordMeter, statusText, readMeter, notesWrittenKey, notesNoticeKey, longRunningToldKey, sessionModeNote } from '../src/activities/long-running.js';
+import { conversationFor } from '../src/domain/participants.js';
 import { briefed, messagesToDeliver } from '../src/agent/history.js';
 import { ClaudeStreamUsage } from '../src/agent/claude-stream-usage.js';
 import { WikiConflict, buildWikiPromptContext, pageRevision, readWikiPage, renderWikiToc, listWiki, writeWikiPage, parseFrontmatter } from '../src/wiki/wiki.js';
@@ -301,5 +302,152 @@ describe('a session that began outside the mode hears how it works, once', () =>
     expect(sessionModeNote({ ...base, inheritsConversation: true })).toBeUndefined();
     // An ordinary fresh session: nothing.
     expect(sessionModeNote({ ...base, notesEmpty: true })).toBeUndefined();
+  });
+});
+
+describe('agents called in with @ (wiki features/long-running § Agents called in)', () => {
+  async function store() {
+    const s = await Store.create(':memory:');
+    cleanup.push(() => s.close());
+    return s;
+  }
+  it('each keeps its own page beside the main one, never under it; the Responder and Reviewers keep none', () => {
+    expect(notesPath(1392)).toBe('tasks/1392/notes');
+    expect(notesPath(1392, 'do')).toBe('tasks/1392/notes');
+    expect(notesPath(1392, 'agent-1')).toBe('tasks/1392/notes-agent-1');
+    expect(notesAgent(undefined)).toBe('do');
+    expect(notesAgent('main')).toBe('do');
+    expect(notesAgent('agent-12')).toBe('agent-12');
+    for (const none of ['responder', 'confirm', 'confirm-2', 'agent-0', 'nobody']) expect(notesAgent(none)).toBeUndefined();
+    expect(notesPageAgent('tasks/7/notes')).toBe('do');
+    expect(notesPageAgent('tasks/7/notes-agent-3')).toBe('agent-3');
+    expect(notesPageAgent('tasks/7/notes/agent-3')).toBeUndefined();
+    expect([keepsNotes('do'), keepsNotes('agent'), keepsNotes('responder'), keepsNotes('confirm')]).toEqual([true, true, false, false]);
+    // Its page names whose it is.
+    const page = notesPageContent({ task: 7, title: 'Ship', body: 'plan', agent: 'agent-2' });
+    expect(parseFrontmatter(page).name).toBe('Notes of Agent 2 — #7 Ship');
+    expect(parseFrontmatter(page).labels).toEqual(['task-7']);
+  });
+
+  it('keeps its marks apart: the main agent\'s keys are unchanged', () => {
+    expect([notesWrittenKey('t'), notesNoticeKey('t'), longRunningToldKey('t')]).toEqual(['notes-written:t', 'notes-notice:t', 'long-running-told:t']);
+    expect([notesWrittenKey('t', 'do'), notesNoticeKey('t', 'agent-1'), longRunningToldKey('t', 'agent-1')])
+      .toEqual(['notes-written:t', 'notes-notice:t:agent-1', 'long-running-told:t:agent-1']);
+  });
+
+  it('reads a guide naming its own page and what its fresh session sees; the main agent\'s is as before', () => {
+    expect(longRunningGuide()).toBe(LONG_RUNNING_GUIDE);
+    expect(longRunningGuide({ agent: 'do', path: 'tasks/7/notes' })).toBe(LONG_RUNNING_GUIDE);
+    const guide = longRunningGuide({ agent: 'agent-1', path: 'tasks/7/notes-agent-1' });
+    expect(guide).toContain('your own page, tasks/7/notes-agent-1');
+    expect(guide).toMatch(/read_notes\(agent\) reads them/);
+    expect(guide).toMatch(/Status card \(the main agent keeps it\)/);
+    expect(guide).toContain('sees only your role and task prompt, how you were called, your Notes, the Status card, the last few exchanges addressed to you or from you and the new messages');
+    expect(guide).toContain('promises you made to people and to the agent that called you');
+    // About +40 tokens over the main agent's.
+    expect(guide.length - LONG_RUNNING_GUIDE.length).toBeLessThan(300);
+    const told = longRunningSwitchedText(true, { agent: 'agent-1', path: 'tasks/7/notes-agent-1' });
+    expect(told).toContain('tasks/7/notes-agent-1');
+    expect(told.endsWith(WRITE_NOTES_NOW)).toBe(true);
+    expect(sessionModeNote({ session: 's1', pinned: false, toldAt: 0, inheritsConversation: false, notesEmpty: false,
+      meter: meter({ turnStartedAt: 100 }), own: { agent: 'agent-1', path: 'tasks/7/notes-agent-1' } })).toContain('your own page, tasks/7/notes-agent-1');
+  });
+
+  it('keeps its Notes only in the upkeep step: the Status card has one keeper', () => {
+    expect(upkeepText('size', false)).toMatch(/update_status/);
+    const called = upkeepText('size', false, 'agent-1');
+    expect(called).not.toMatch(/update_status|Status card up to date/);
+    expect(called).toMatch(/update_notes/);
+    expect(called).toContain('how you were called');
+  });
+
+  // One conversation, as Agent 1 reads it (conversationFor): its own replies, everyone else's labelled.
+  const said: Message[] = [
+    msg('m0', 'user', 'Build the thing.'),
+    msg('u1', 'user', 'make it blue', { author: 'user:ann', authorLabel: 'Ann' }),
+    msg('a1', 'agent', 'Working on it.'),
+    msg('u2', 'user', 'Check the docs, and remember: never touch prod.', { author: 'user:ann', authorLabel: 'Ann', to: ['agent:agent-1'] }),
+    msg('x1', 'agent', 'Docs checked; prod untouched.', { author: 'agent-1', to: ['user:ann'] }),
+    msg('a2', 'agent', 'Agent 1, please also measure the cost.', { to: ['agent:agent-1'] }),
+    msg('x2', 'agent', 'It costs $3.', { author: 'agent-1', to: ['agent:do'] }),
+    msg('u3', 'user', 'thanks both', { author: 'user:ann', authorLabel: 'Ann' }),
+    msg('a3', 'agent', 'You are welcome.'),
+    msg('n1', 'system', 'Checkpoint saved'),
+  ];
+  it('is briefed with how it was called and the exchanges addressed to it or from it', () => {
+    const view = conversationFor(said, 'agent-1');
+    expect(firstCall(view, 'agent-1')?.id).toBe('u2');
+    expect(firstCall(view, 'do')).toBeUndefined();
+    expect(recentExchanges(view, view.length, 'agent-1').map((m) => m.id)).toEqual(['u2', 'x1', 'a2', 'x2']);
+    const text = briefingText({ messages: view, boundary: view.length, number: 2, reason: 'size', agent: 'agent-1', status: '- [work: working] Ship (id ship)' });
+    expect(text).toContain('## The last exchanges addressed to you or from you, word for word');
+    expect(text).toContain('### Agent · ');
+    expect(text).toContain('\nAgent 1, please also measure the cost.');
+    expect(text).not.toContain('Agent: Agent 1, please');
+    expect(text).not.toContain('make it blue');
+    expect(text).not.toContain('thanks both');
+    // Its call is among its last exchanges here: quoted once.
+    expect(text.split('remember: never touch prod').length).toBe(2);
+    expect(text).not.toContain('## How you were called');
+  });
+
+  it('reads its call apart once its last exchanges have moved on', () => {
+    const later: Message[] = [...said];
+    for (let n = 0; n < 4; n++) later.push(msg(`a-x${n}`, 'agent', `Agent 1: step ${n}?`, { to: ['agent:agent-1'] }), msg(`x-${n}`, 'agent', `done ${n}`, { author: 'agent-1', to: ['agent:do'] }));
+    const view = conversationFor(later, 'agent-1');
+    const text = briefingText({ messages: view, boundary: view.length, number: 3, reason: 'lost', agent: 'agent-1' });
+    expect(text).toMatch(/## How you were called into this task\n### Ann · [^\n]+\nCheck the docs, and remember: never touch prod\./);
+    expect(text.indexOf('## How you were called')).toBeLessThan(text.indexOf("## The task's Status card"));
+  });
+
+  it('the main agent\'s briefing also quotes what agents addressed to it, still every person\'s words', () => {
+    const view = conversationFor(said, 'do');
+    expect(exchangeWith(view.find((m) => m.id === 'x2')!, 'do')).toBe(true);
+    expect(exchangeWith(view.find((m) => m.id === 'x1')!, 'do')).toBe(false);
+    expect(recentExchanges(view, view.length).map((m) => m.id)).toEqual(['a1', 'u2', 'a2', 'x2', 'u3', 'a3']);
+    const text = briefingText({ messages: view, boundary: view.length, number: 2, reason: 'idle' });
+    expect(text).toContain('### Agent 1 · ');
+    expect(text).toContain('\nIt costs $3.');
+    expect(text).toContain('## The last exchanges, word for word');
+  });
+
+  const conversation = [msg('m0', 'user', 'go'), msg('u1', 'user', 'Ann: do it', { author: 'user:ann', to: ['agent:agent-1'] }),
+    msg('x1', 'agent', 'done', { author: 'agent-1' }), msg('u2', 'user', 'Ann: next', { author: 'user:ann', to: ['agent:agent-1'] })];
+  const plan = (s: Store, over: Partial<Parameters<typeof planLongRunningTurn>[1]> = {}) => planLongRunningTurn(s, { taskId: 't', speaker: 'agent-1',
+    agent: 'agent-1', params: { longRunning: true }, messages: conversation, now: Date.now(), notesEmpty: false, ...over });
+
+  it('renews under the main agent\'s rules, with its own meter, page marks and Notes-only upkeep', async () => {
+    const s = await store();
+    const started = Date.now() - 5_000;
+    await recordMeter(s, { taskId: 't', speaker: 'agent-1', session: 'x1', context: { tokens: 130_000 }, turnStartedAt: started, now: Date.now() });
+    const renew = await plan(s, { session: 'x1', deliveredMessages: 3, notesEmpty: true });
+    expect(renew).toMatchObject({ reason: 'size', boundary: 3, number: 2, upkeep: expect.stringMatching(/no Notes yet/) });
+    expect(renew?.upkeep).not.toMatch(/update_status/);
+    // The main agent's Notes written: not its own.
+    await s.kvSet(notesWrittenKey('t'), String(started + 1));
+    expect((await plan(s, { session: 'x1', deliveredMessages: 3 }))?.upkeep).toBeDefined();
+    await s.kvSet(notesWrittenKey('t', 'agent-1'), String(started + 1));
+    expect((await plan(s, { session: 'x1', deliveredMessages: 3 }))?.upkeep).toBeUndefined();
+    // The main agent's meter is its own.
+    expect(await readMeter(s, 't', 'do')).toBeUndefined();
+    // Lost (a Codex thread on another login is not carried): briefed, not replayed.
+    expect(await plan(s, { notesEmpty: false })).toMatchObject({ reason: 'lost', boundary: 3, number: 2 });
+  });
+
+  it('a task from before: with no meter, or no Notes to brief from, it is handed the conversation as before and writes its Notes first', async () => {
+    const s = await store();
+    // Never metered under the mode, session resumed: no renewal; it is told the guide once (sessionModeNote).
+    await s.kvSet('x', '1');
+    expect(await plan(s, { session: 'old', deliveredMessages: 3, notesEmpty: true })).toMatchObject({ boundary: 3, number: 1 });
+    expect((await plan(s, { session: 'old', deliveredMessages: 3, notesEmpty: true }))?.reason).toBeUndefined();
+    // Its session lost before it ever wrote Notes: replayed whole, not briefed from nothing.
+    expect(await plan(s, { notesEmpty: true })).toBeUndefined();
+    await recordMeter(s, { taskId: 't', speaker: 'agent-1', session: 'x1', context: { tokens: 20_000 }, turnStartedAt: 1, now: Date.now() });
+    expect(await plan(s, { notesEmpty: true })).toBeUndefined();
+    // Once it has Notes, a lost session is briefed.
+    expect((await plan(s, { notesEmpty: false }))?.reason).toBe('lost');
+    // The main agent keeps its own rule (briefed when the mode was switched on).
+    expect((await planLongRunningTurn(s, { taskId: 't', speaker: 'do', params: { longRunning: true },
+      messages: [msg('m0', 'user', 'go'), msg('a1', 'agent', 'ok')], now: Date.now(), notesEmpty: true }))?.reason).toBe('switched');
   });
 });

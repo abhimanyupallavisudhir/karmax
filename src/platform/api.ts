@@ -92,7 +92,7 @@ import { paths } from '../config/paths.js';
 import { defaultProvider } from '../agent/adapters.js';
 import { MAX_FILE_BYTES, MAX_FILES_BYTES_PER_MESSAGE, MAX_FILES_PER_MESSAGE, sanitizeAttachmentName } from '../store/attachments.js';
 import { WikiScope, wikiRoot, listWiki, readWikiPage, writeWikiPage, deleteWikiPage, moveWikiPage, collectDefaultPages, isDefaultDelivered, searchWiki, suggestWiki, safeWikiPath, parseFrontmatter, renderWikiToc, resolveBuiltins, BUILTIN_WIKI_ENTRIES, BUILTIN_WIKI_PREFIX, WikiConflict } from '../wiki/wiki.js';
-import { NOTES_MAX_CHARS, longRunningOn, longRunningSwitchedText, notesPageContent, notesPath, pageBodyOf, taskLabel } from '../domain/long-running.js';
+import { NOTES_MAX_CHARS, longRunningOn, longRunningSwitchedText, notesAgent, notesPageAgent, notesPageContent, notesPath, pageBodyOf, taskLabel } from '../domain/long-running.js';
 import { longRunningToldKey, notesNoticeKey, notesWrittenKey } from '../activities/long-running.js';
 import { copyRemoteWiki, RemoteWikiSnapshots } from '../wiki/remote-snapshot.js';
 import { ensureOrganizationWiki, organizationWikiPublishTarget } from '../wiki/organization-wiki.js';
@@ -9595,11 +9595,43 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     return task;
   }
 
-  /** Where a task's Notes page is: by its number (shared by its attempts), else its id. */
-  private async notesPlace(task: TaskRecord): Promise<{ key: string; path: string; projectId: string }> {
+  /** Where an agent's Notes page of a task is: by the task's number (shared
+   *  by its attempts), else its id; the main agent's, or a called-in agent's. */
+  private async notesPlace(task: TaskRecord, agent: string = MAIN_AGENT): Promise<{ key: string; path: string; projectId: string; agent: string }> {
     const pointer = await this.deps.store.taskPointerAsync(task.id);
     const key = pointer?.num != null ? String(pointer.num) : task.id;
-    return { key, path: notesPath(key), projectId: task.projectId };
+    return { key, path: notesPath(key, agent), projectId: task.projectId, agent };
+  }
+
+  /** Whose Notes a request means: the agent it names (`do`, `agent-1`), else
+   *  the caller's own when it is an agent of this task called in with @, else
+   *  the main agent's. The Responder and Reviewers keep none, so theirs is the main page. */
+  private async notesAgentFor(token: string, task: TaskRecord, named?: string): Promise<string> {
+    if (named !== undefined && named.trim()) {
+      const agent = notesAgent(named.trim());
+      if (!agent) throw new ValidationError(`${named} keeps no Notes: name the main agent (do) or an agent called in (agent-1, …).`);
+      return agent;
+    }
+    const caller = await this.deps.tokens.verify(token);
+    const own = caller?.participant && caller.participant !== MAIN_AGENT ? notesAgent(caller.participant) : undefined;
+    if (!own || !caller?.taskId) return MAIN_AGENT;
+    const attempts = new Set((await this.deps.store.attemptsOf(task.id).catch(() => [task])).map((t) => t.id));
+    return attempts.has(caller.taskId) ? own : MAIN_AGENT;
+  }
+
+  /** The Notes pages a task has: the main agent's (always listed) and each
+   *  called-in agent's that exists, in agent order. */
+  private notesPages(projectId: string, key: string): Array<{ agent: string; label: string; path: string }> {
+    const root = wikiRoot(this.deps.contentDir ?? paths().content, 'project', projectId);
+    const folder = listWiki(root, path.posix.dirname(notesPath(key)));
+    const agents = new Set<string>([MAIN_AGENT]);
+    for (const entry of folder.children ?? []) {
+      const agent = entry.kind !== 'section' ? notesPageAgent(entry.path) : undefined;
+      if (agent) agents.add(agent);
+    }
+    const order = (agent: string) => agent === MAIN_AGENT ? 0 : Number(agent.slice(6));
+    return [...agents].sort((a, b) => order(a) - order(b))
+      .map((agent) => ({ agent, label: participantLabel(agent), path: notesPath(key, agent) }));
   }
 
   /**
@@ -9607,16 +9639,19 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
    * main wiki has it (never a task branch's copy). Read as any wiki page is:
    * `project:read`. `revision` is what a full rewrite names (`baseRevision`).
    */
-  async taskNotes(token: string, key: string): Promise<{ taskId: string; projectId: string; path: string; label: string;
-    content: string; revision: string; exists: boolean; longRunning: boolean; labels?: string[] }> {
+  async taskNotes(token: string, key: string, opts: { agent?: string } = {}): Promise<{ taskId: string; projectId: string; path: string; label: string;
+    agent: string; content: string; revision: string; exists: boolean; longRunning: boolean; labels?: string[];
+    pages: Array<{ agent: string; label: string; path: string }> }> {
     const task = await this.notesTask(token, key);
-    const place = await this.notesPlace(task);
+    const place = await this.notesPlace(task, await this.notesAgentFor(token, task, opts.agent));
     const read = await this.readWikiResolved(token, 'project', place.projectId, place.path, { mainline: true });
     const page = 'page' in read ? read.page as { content: string; revision?: string; labels?: string[]; kind?: string } : undefined;
     const exists = !!page && page.kind !== undefined;
-    return { taskId: task.id, projectId: place.projectId, path: place.path, label: taskLabel(place.key),
+    const pages = this.notesPages(place.projectId, place.key);
+    if (!pages.some((listed) => listed.agent === place.agent)) pages.push({ agent: place.agent, label: participantLabel(place.agent), path: place.path });
+    return { taskId: task.id, projectId: place.projectId, path: place.path, label: taskLabel(place.key), agent: place.agent,
       content: exists ? pageBodyOf(page!.content) : '', revision: exists ? page!.revision ?? '' : '', exists,
-      longRunning: longRunningOn(task.params as Record<string, unknown> | undefined), ...(page?.labels ? { labels: page.labels } : {}) };
+      longRunning: longRunningOn(task.params as Record<string, unknown> | undefined), ...(page?.labels ? { labels: page.labels } : {}), pages };
   }
 
   /**
@@ -9628,15 +9663,17 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
    * (409). Written by anyone who may edit the project wiki (`skill:write`).
    * Someone other than the task's own agent: its agent hears of it next turn.
    */
-  async saveTaskNotes(token: string, key: string, args: { content?: string; edits?: Array<{ old: string; new: string }>; baseRevision?: string }) {
+  async saveTaskNotes(token: string, key: string, args: { content?: string; edits?: Array<{ old: string; new: string }>; baseRevision?: string;
+    /** Whose page (`do`, `agent-1`); absent: the caller's own (an agent called in), else the main agent's. */
+    agent?: string }) {
     const task = await this.notesTask(token, key);
-    const place = await this.notesPlace(task);
+    const place = await this.notesPlace(task, await this.notesAgentFor(token, task, args.agent));
     if (args.content === undefined && !args.edits?.length) throw new ValidationError('Send content (the whole Notes) or edits ([{old, new}]).');
     if (args.content !== undefined && args.edits?.length) throw new ValidationError('Send content or edits, not both.');
     if (args.content !== undefined && args.baseRevision === undefined)
       throw Object.assign(new ValidationError('Replacing the whole Notes needs baseRevision: the revision you read (read_notes gives it; "" when there are none yet). Or send edits, which apply to the Notes as they are now.'), { status: 409 });
     for (let attempt = 0; ; attempt++) {
-      const current = await this.taskNotes(token, task.id);
+      const current = await this.taskNotes(token, task.id, { agent: place.agent });
       let body = args.content ?? current.content;
       for (const edit of args.edits ?? []) {
         const old = String(edit?.old ?? '');
@@ -9647,20 +9684,27 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
         body = body.slice(0, at) + String(edit.new ?? '') + body.slice(at + old.length);
       }
       if (body.length > NOTES_MAX_CHARS) throw new ValidationError(`Notes may be at most ${NOTES_MAX_CHARS} characters (these are ${body.length}): keep what a fresh session needs; finished threads can go (search_history finds them).`);
-      const content = notesPageContent({ task: place.key, title: task.title, body, labels: current.labels });
+      const content = notesPageContent({ task: place.key, title: task.title, body, labels: current.labels, agent: place.agent });
       try {
         const page = await this.saveWikiPageResolved(token, 'project', place.projectId,
           { path: place.path, content, kind: 'memory', baseRevision: args.content !== undefined ? args.baseRevision! : current.revision }, { mainline: true });
-        await this.deps.store.kvSet(notesWrittenKey(task.id), String(Date.now()));
+        await this.deps.store.kvSet(notesWrittenKey(task.id, place.agent), String(Date.now()));
+        // Anyone but the page's own agent — a person, another task, or another
+        // agent of this one — is someone its agent hears about on its next turn.
         const caller = await this.deps.tokens.verify(token);
         const attempts = new Set((await this.deps.store.attemptsOf(task.id).catch(() => [task])).map((t) => t.id));
-        if (!(caller?.taskId && attempts.has(caller.taskId))) {
-          const who = caller?.principal?.startsWith('user:') ? await this.deps.store.userDisplayName(caller.principal.slice(5)).catch(() => undefined) : undefined;
-          await this.deps.store.kvSet(notesNoticeKey(task.id), who || 'Someone');
+        const writer = caller?.participant ?? (caller?.role && caller.role !== 'do' ? caller.role : MAIN_AGENT);
+        const ownAgent = !!caller?.taskId && attempts.has(caller.taskId)
+          && (place.agent === MAIN_AGENT ? !notesAgent(writer) || notesAgent(writer) === MAIN_AGENT : writer === place.agent);
+        if (!ownAgent) {
+          const who = caller?.principal?.startsWith('user:') && !(caller?.taskId && attempts.has(caller.taskId))
+            ? await this.deps.store.userDisplayName(caller.principal.slice(5)).catch(() => undefined)
+            : caller?.taskId && attempts.has(caller.taskId) ? participantLabel(writer) : undefined;
+          await this.deps.store.kvSet(notesNoticeKey(task.id, place.agent), who || 'Someone');
         }
         // Open task pages re-read their Notes card (live updates).
         const event = { taskId: task.id, type: 'notes.updated', ts: Date.now(),
-          payload: { path: place.path, revision: (page as { revision?: string }).revision, chars: body.length } };
+          payload: { path: place.path, agent: place.agent, revision: (page as { revision?: string }).revision, chars: body.length } };
         const seq = await this.deps.store.appendEvent(event);
         this.deps.bus?.emit({ ...event, seq });
         return { path: place.path, revision: (page as { revision?: string }).revision ?? '', chars: body.length };
@@ -9862,20 +9906,28 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     } };
   }
 
-  /** The Notes of the task the main agent of `fork` resumes from, as they
-   *  stood at its fork point (`copyNotesToFork`). */
+  /** The Notes of the agent the main agent of `fork` resumes from — the
+   *  source's main agent, or one called into it (`resumeFrom.role`) — as they
+   *  stood at its fork point (`copyNotesToFork`): its memory becomes the
+   *  fork's main agent's. */
   private async copyForkSourceNotes(token: string, fork: TaskRecord): Promise<void> {
     const params = fork.params as Record<string, unknown>;
     const from = ((params['agent:do'] ?? params['agent:unified']) as Partial<AgentSpec> | undefined)?.resumeFrom;
+    await this.copyAgentSourceNotes(token, fork, from, MAIN_AGENT);
+  }
+
+  /** Agent `to` of `task` resumes from `from` (a fork, or an agent called in
+   *  as one): its Notes start as the forked agent's, as they stood at the fork point. */
+  private async copyAgentSourceNotes(token: string, task: TaskRecord, from: AgentSpec['resumeFrom'] | undefined, to: string): Promise<void> {
     if (!from?.taskId) return;
     try {
       const source = await this.deps.store.getTask(from.taskId);
       if (!source) return;
       const role = from.role ?? MAIN_AGENT;
       const until = from.at ? await this.forkPointTime(from.taskId, role, (await this.sourceCut({ taskId: from.taskId, role, at: from.at })).cut) : undefined;
-      await this.copyNotesToFork(token, source, fork, until);
+      await this.copyNotesToFork(token, source, task, until, { from: notesAgent(role) ?? MAIN_AGENT, to });
     } catch (error) {
-      console.warn(`[karmax] ${fork.id}: could not copy the Notes of ${from.taskId}:`, error instanceof Error ? error.message : error);
+      console.warn(`[karmax] ${task.id}: could not copy the Notes of ${from.taskId}:`, error instanceof Error ? error.message : error);
     }
   }
 
@@ -9886,20 +9938,21 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
    *  was written since, else the version the wiki's Git history holds, else
    *  none. Its own page from then on. Best effort: a caller who may not write
    *  the wiki forks without them, and the fork's agent writes its own. */
-  private async copyNotesToFork(token: string, source: TaskRecord, fork: TaskRecord, until?: number): Promise<void> {
+  private async copyNotesToFork(token: string, source: TaskRecord, fork: TaskRecord, until?: number,
+    agents: { from: string; to: string } = { from: MAIN_AGENT, to: MAIN_AGENT }): Promise<void> {
     try {
-      const notes = await this.taskNotes(token, source.id);
+      const notes = await this.taskNotes(token, source.id, { agent: agents.from });
       if (!notes.exists) return;
       let body = notes.content;
-      const written = Number(await this.deps.store.kvGet(notesWrittenKey(source.id))) || 0;
+      const written = Number(await this.deps.store.kvGet(notesWrittenKey(source.id, agents.from))) || 0;
       if (until !== undefined && written > until) {
         const then = wikiPageAt(ensureProjectWikiRepository(this.deps.contentDir ?? paths().content, notes.projectId), notes.path, until);
         body = then === undefined ? '' : pageBodyOf(then);
       }
       if (!body.trim()) return;
-      await this.saveTaskNotes(token, fork.id, { content: body, baseRevision: '' });
+      await this.saveTaskNotes(token, fork.id, { content: body, baseRevision: '', agent: agents.to });
       // Not an edit its agent must hear about: they are where it starts.
-      await this.deps.store.kvDelete(notesNoticeKey(fork.id));
+      await this.deps.store.kvDelete(notesNoticeKey(fork.id, agents.to));
     } catch (error) {
       console.warn(`[karmax] ${fork.id}: could not copy the Notes of ${source.id}:`, error instanceof Error ? error.message : error);
     }
@@ -10831,6 +10884,8 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
       (await this.updateParams(token, taskId, patch));
       const current = (await this.deps.store.getTask(taskId));
       if (current) (await this.deps.store.updateTaskParams(taskId, { ...current.params, ...patch }));
+      // An agent called in as a fork starts from the forked agent's Notes, on its own page.
+      for (const [key, spec] of newAgents) if (spec.resumeFrom?.taskId) await this.copyAgentSourceNotes(token, current ?? task, spec.resumeFrom, key);
     }
     for (const selector of to ?? []) {
       const key = selectorAgent(selector);
@@ -12183,11 +12238,17 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
         // How the mode works reaches a session that began without it once
         // (wiki features/long-running): the Do agent that switched itself on
         // reads it in this answer; anyone else's switch is told on its next turn.
-        if (longRunning && caller.taskId === taskId && (caller.participant ?? caller.role ?? 'do') === 'do') {
-          const notes = await this.taskNotes(token, taskId).catch(() => undefined);
-          (result as { note?: string }).note = longRunningSwitchedText(!!notes && !notes.content.trim());
-          (await this.deps.store.kvSet(longRunningToldKey(taskId), String(Date.now())));
-        } else (await this.deps.store.kvDelete(longRunningToldKey(taskId)));
+        // Each agent that keeps Notes (the main one, those called in) is told
+        // once, of its own page.
+        const switcher = caller.taskId === taskId ? notesAgent(caller.participant ?? (caller.role && caller.role !== 'do' ? caller.role : MAIN_AGENT)) : undefined;
+        for (const agent of new Set([MAIN_AGENT, ...this.taskAgentKeys(task).filter((key) => notesAgent(key)), ...(switcher ? [switcher] : [])])) {
+          if (longRunning && agent === switcher) {
+            const notes = await this.taskNotes(token, taskId, { agent }).catch(() => undefined);
+            (result as { note?: string }).note = longRunningSwitchedText(!!notes && !notes.content.trim(),
+              agent === MAIN_AGENT || !notes ? undefined : { agent, path: notes.path });
+            (await this.deps.store.kvSet(longRunningToldKey(taskId, agent), String(Date.now())));
+          } else (await this.deps.store.kvDelete(longRunningToldKey(taskId, agent)));
+        }
       }
       // Read at each spend, so it applies from the next one.
       if (paymentPolicy !== undefined) {

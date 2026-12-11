@@ -8,7 +8,7 @@ import { computerlessApiKey, computerlessModelNeed, runsLoginCli } from '../agen
 import { LoginSandboxes, type LoginSandbox } from '../agent/login-sandbox.js';
 import { taskEnded } from '../world/task-ended.js';
 import { CheckpointRefusedError } from '../world/checkpoint-chunks.js';
-import { conversationFor, participantLabel, withPlatformNotices, workDigest } from '../domain/participants.js';
+import { MAIN_AGENT, conversationFor, participantLabel, withPlatformNotices, workDigest } from '../domain/participants.js';
 import { forkCut, forkSourceRole } from '../domain/forks.js';
 import { currentSessionPoint, materializeForkAt, readTurnEnd, saveTurnEnd, turnCommits } from '../agent/fork-at.js';
 import { isMessagesSession, messagesSessionExists } from '../agent/messages-session.js';
@@ -238,7 +238,7 @@ import { BRAND } from '../domain/brand.js';
 import { ERROR_EVENT_TYPE, errorFingerprint, reportError, taskFailure } from '../platform/error-reports.js';
 import { isCapacityEscalation, isComputerChoiceEscalation, isDelegationWithdrawal, isOutOfDiskEscalation, isProviderOutageEscalation } from '../domain/escalation.js';
 import { onceEnvNotice, screenEnvironment, skippedEnvNotice, type SkippedEnv } from '../util/work-env.js';
-import { SESSION_RENEWED_TITLES, longRunningOn } from '../domain/long-running.js';
+import { SESSION_RENEWED_TITLES, keepsNotes, longRunningOn, notesAgent } from '../domain/long-running.js';
 import { NOTES_MARKER, addCost, addUsage, briefingFor, longRunningToldKey, notesNoticeKey, sessionModeNote, notesPinFor, pinNotes, pinnedNotes, planLongRunningTurn, readMeter, recordMeter } from './long-running.js';
 
 /** How often staging records its progress as a task event. */
@@ -4502,14 +4502,19 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       // on. At this turn boundary — never mid-turn; a retried or resumed attempt
       // keeps the session it had — resume the session, or start a fresh one
       // from a briefing (after one upkeep step in the old one).
+      // Every agent that works on the task — the main one and those called in
+      // with @ — keeps its own Notes page and sessions under the same rules
+      // (wiki features/long-running § Agents called in); the Responder and Reviewers do not.
       const turnParams = preparationTask?.params as Record<string, unknown> | undefined;
-      const longRunning = args.role === 'do' && longRunningOn(turnParams);
+      const notesOwner = args.role === 'agent' ? notesAgent(speaker) : args.role === 'do' ? MAIN_AGENT : undefined;
+      const calledIn = !!notesOwner && notesOwner !== MAIN_AGENT;
+      const longRunning = keepsNotes(args.role) && !!notesOwner && longRunningOn(turnParams);
       const turnStartedAt = Date.now();
-      const previousMeter = args.role === 'do' ? await readMeter(store, conversationTaskId, speaker).catch(() => undefined) : undefined;
+      const previousMeter = keepsNotes(args.role) ? await readMeter(store, conversationTaskId, speaker).catch(() => undefined) : undefined;
       // Its Notes ride in the project's inlined wiki pages, as they stood when
       // its session began: editing them never invalidates a running session's
       // prompt cache. The marker is filled in just before the provider call.
-      const notesPin = longRunning ? await notesPinFor(store, deps.contentDir ?? paths().content, args.taskId, args.task.projectId).catch(() => undefined) : undefined;
+      const notesPin = longRunning ? await notesPinFor(store, deps.contentDir ?? paths().content, args.taskId, args.task.projectId, notesOwner).catch(() => undefined) : undefined;
       const notesNow = notesPin ? await notesPin.read().catch(() => undefined) : undefined;
       const notesEmpty = !!notesPin && !notesNow?.body;
       // A fork's first turn holds its source's whole conversation, whatever
@@ -4519,7 +4524,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       const longRunningPlan = longRunning && !resumedActivityAttempt && !stoppedResumed && !fork && !forkNotice
         ? await planLongRunningTurn(store, { taskId: conversationTaskId, speaker, params: turnParams,
           messages, ...(session ? { session } : {}), ...(deliveredMessages !== undefined ? { deliveredMessages } : {}), now: turnStartedAt,
-          notesEmpty, ...(notesNow ? { notesChars: notesNow.body.length } : {}) })
+          notesEmpty, ...(notesNow ? { notesChars: notesNow.body.length } : {}), ...(calledIn ? { agent: notesOwner } : {}) })
           .catch((error) => { console.warn(`[karmax] ${args.taskId}: long-running plan failed, resuming as before:`, error instanceof Error ? error.message : error); return undefined; })
         : undefined;
       let projectInstructions: string | undefined;
@@ -4677,6 +4682,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         ...reach,
         ...(links ? { links } : {}),
         ...(longRunning ? { longRunning } : {}),
+        ...(longRunning && notesPin ? { ownNotes: notesPin.own } : {}),
         profile,
         role: args.role,
         task: promptTask,
@@ -4756,7 +4762,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       }
       // Long-running mode (planned above, before the wiki context).
       // What the agent should hear about its context and its Notes, on the newest message it has not read.
-      if (args.role === 'do' && !resumedActivityAttempt && messages.length > (deliveredMessages ?? 0)) {
+      if (keepsNotes(args.role) && !resumedActivityAttempt && messages.length > (deliveredMessages ?? 0)) {
         const notes: string[] = [];
         if (longRunningPlan?.meter && !longRunningPlan.reason && !deps.adapters.get(profile.provider)?.ownContextMeter) notes.push(longRunningPlan.meter);
         // Notes past half their cap: what to drop (a harness's own meter never says).
@@ -4766,16 +4772,21 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         // instructions it started with — unless the agent switched it on in
         // this session and read it in long_running's answer. With empty Notes,
         // also to write them from what this session holds: nothing else keeps it.
+        // A turn handed the whole conversation in a new session (an agent
+        // called in whose session could not be resumed, with nothing yet to
+        // brief from) holds the work as a fork's does: empty Notes are written now.
+        const replays = !session && messages.some((message) => message.role === 'agent');
         if (longRunning && !longRunningPlan?.reason) {
-          const note = sessionModeNote({ session, notesEmpty, inheritsConversation, meter: previousMeter,
+          const note = sessionModeNote({ session, notesEmpty, inheritsConversation: inheritsConversation || replays, meter: previousMeter,
             pinned: !!session && (await pinnedNotes(store, conversationTaskId, speaker, session)) !== undefined,
-            toldAt: Number(await store.kvGet(longRunningToldKey(args.taskId)).catch(() => undefined)) || 0 });
+            toldAt: Number(await store.kvGet(longRunningToldKey(args.taskId, notesOwner)).catch(() => undefined)) || 0,
+            ...(notesPin ? { own: notesPin.own } : {}) });
           if (note) notes.push(note);
         }
-        const edited = longRunning && !longRunningPlan?.reason ? await store.kvGet(notesNoticeKey(args.taskId)).catch(() => undefined) : undefined;
-        if (edited) { notes.push(`${edited} edited your Notes since you last read them (read_notes shows them).`); await store.kvDelete(notesNoticeKey(args.taskId)); }
+        const edited = longRunning && !longRunningPlan?.reason ? await store.kvGet(notesNoticeKey(args.taskId, notesOwner)).catch(() => undefined) : undefined;
+        if (edited) { notes.push(`${edited} edited your Notes since you last read them (read_notes shows them).`); await store.kvDelete(notesNoticeKey(args.taskId, notesOwner)); }
         // A session compacted outside long-running mode: suggest it, once.
-        if (!longRunning && previousMeter?.compacted && previousMeter.session === session && !(await store.kvGet(`long-running-suggested:${args.taskId}`))) {
+        if (args.role === 'do' && !longRunning && previousMeter?.compacted && previousMeter.session === session && !(await store.kvGet(`long-running-suggested:${args.taskId}`))) {
           notes.push('Your session was compacted (its history replaced by a summary). If this work goes on for days or many turns, switch to long-running mode: long_running(enabled: true, notes: your plan, open threads, decisions, how-tos).');
           await store.kvSet(`long-running-suggested:${args.taskId}`, String(Date.now()));
         }
@@ -5433,6 +5444,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           // The Notes as the upkeep step left them: pinned, and their size in the briefing.
           const notesFresh = notesPin ? await notesPin.read() : undefined;
           turnInput.briefing = await briefingFor(store, { taskId: conversationTaskId, messages: turnInput.messages, plan: longRunningPlan,
+            ...(calledIn ? { agent: notesOwner } : {}),
             ...(previousMeter?.contextTokens !== undefined ? { previousTokens: previousMeter.contextTokens } : {}),
             ...(notesFresh ? { notesChars: notesFresh.body.length } : {}) });
           pinnedText = notesPin?.section(notesFresh);
@@ -5673,7 +5685,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       // What this Do session is now, for the next turn's long-running choice
       // (kept for every task, so one switched on later already knows), and
       // the task's running model spend for the context meter.
-      if (args.role === 'do') {
+      if (keepsNotes(args.role)) {
         (await recordMeter(store, { taskId: conversationTaskId, speaker, ...(result.session ? { session: result.session } : {}),
           ...(previousMeter ? { previous: previousMeter } : {}), ...(result.context ? { context: result.context } : {}),
           ...(schedulingAccount ? { login: schedulingAccount } : {}),

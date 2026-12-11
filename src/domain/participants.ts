@@ -158,7 +158,9 @@ export function conversationFor(messages: readonly Message[], key: string,
       // What it did on the way, compactly (commands, edits, tools), so the
       // thread reads like the one people see, without its full output.
       const work = workOf?.(m);
-      return { ...m, role: 'user', text: `${labelOf(author!)}: ${work ? `${work}\n` : ''}${m.text}` };
+      // Its author named even for the main agent (whose own messages carry
+      // none), so a reader of this view knows which agent said it.
+      return { ...m, role: 'user', author, text: `${labelOf(author!)}: ${work ? `${work}\n` : ''}${m.text}` };
     }
     const speaker = m.authorLabel?.trim();
     const label = speaker && m.author ? `${speaker}: ` : '';

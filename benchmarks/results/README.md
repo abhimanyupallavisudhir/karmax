@@ -69,6 +69,17 @@ renewal and the cost. Wiki `features/long-running` § What agents are told: live
 - [long-running-live-codex-gpt-6.2-sol-2026-12-04-run3.json](long-running-live-codex-gpt-6.2-sol-2026-12-04-run3.json) — failed: the rule went to the Status card, whose `update_status` call failed.
 - [long-running-live-before-claude-2026-12-04.json](long-running-live-before-claude-2026-12-04.json) and [long-running-live-before-codex-2026-12-04.json](long-running-live-before-codex-2026-12-04.json) — the same test on master before #1256 (control): nothing written on the switch turn.
 
+## Long-running mode for agents called in (tests/called-in-long-running-live.test.ts)
+
+`called-in-long-running-live-<harness>-<model>-<date>.json`: the real Claude Code or Codex app-server, through
+OpenRouter, as Agent 1 called in with @. A rule given only in conversation, 87.5k characters of pasted background, a
+mid-session switch, then a size renewal; the fresh session's answer and its cost against a replay of the whole
+conversation (what a lost called-in session, or a Codex one on another login, got before). Wiki `features/long-running`
+§ Agents called in (task #1392).
+
+- [called-in-long-running-live-claude-claude-sonnet-5-5-2026-12-11.json](called-in-long-running-live-claude-claude-sonnet-5-5-2026-12-11.json) — passed; fresh $0.049 vs replay $0.104.
+- [called-in-long-running-live-codex-gpt-6.2-sol-2026-12-11.json](called-in-long-running-live-codex-gpt-6.2-sol-2026-12-11.json) — passed; fresh $0.049 vs replay $0.093.
+
 ## Long-running mode on a Claude API key (tests/long-running-api-key-live.test.ts)
 
 `long-running-api-key-live-<date>.json`: the same five-turn conversation (turn 1 reads a ~28k-token document,
