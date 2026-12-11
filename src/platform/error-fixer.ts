@@ -1,7 +1,7 @@
 import type { EventTrigger } from '../domain/triggers.js';
 import { normalizeTriggers } from '../domain/triggers.js';
 import { eventTypeMatches } from '../domain/project-events.js';
-import { AGENT_REVIEW, FIX_ERRORS_KEY_RULES, FIX_ERRORS_TEMPLATE_ID, FIX_ERRORS_TITLE, FIX_ERRORS_TRIGGER } from '../domain/task-store.js';
+import { AGENT_REVIEW, FIX_ERRORS_KEY_RULES, FIX_ERRORS_TEMPLATE_ID, FIX_ERRORS_TITLE, FIX_ERRORS_TRIGGER, STORE_TASKS } from '../domain/task-store.js';
 import { BRAND } from '../domain/brand.js';
 import type { KarmaxApi } from './api.js';
 import { DEPLOY_EVENT_TYPE, ERROR_EVENT_SOURCE, ERROR_EVENT_TYPE, ERROR_REPORTS_KEY, errorReporter } from './error-reports.js';
@@ -34,7 +34,10 @@ export const ERROR_FIXER_TRIGGER: EventTrigger = {
   ].join('\n') },
 };
 
+/** How each fixer is titled, from its error (its trigger's `title`). */
 export const ERROR_FIXER_TITLE = FIX_ERRORS_TITLE;
+/** The series' own name, its store item's. */
+export const ERROR_FIXER_NAME = STORE_TASKS.find((entry) => entry.id === FIX_ERRORS_TEMPLATE_ID)!.name;
 
 export const ERROR_FIXER_PROMPT = [
   `## Fix an error ${BRAND} could not recover from`,
@@ -94,7 +97,7 @@ export async function saveErrorReportSettings(store: SettingsStore, api: Pick<Ka
   let fixerTaskId = existing.projectId === projectId ? existing.fixerTaskId : undefined;
   fixerTaskId ??= armed?.id;
   if (!fixerTaskId) {
-    const task = await api.createTask(token, { projectId, title: ERROR_FIXER_TITLE, prompt: ERROR_FIXER_PROMPT,
+    const task = await api.createTask(token, { projectId, title: ERROR_FIXER_NAME, prompt: ERROR_FIXER_PROMPT,
       params: { repeatable: true, confirm: AGENT_REVIEW, triggers: [ERROR_FIXER_TRIGGER], template: ERROR_FIXER_TEMPLATE_ID } });
     fixerTaskId = task.id;
   }
@@ -122,7 +125,8 @@ export async function upgradeErrorFixer(store: SettingsStore, rearm: (taskId: st
   const wasOurs = typeof fixer.params.prompt === 'string' && fixer.params.prompt.startsWith(`## Fix an error ${BRAND} could not recover from`);
   await store.updateTaskParams(fixer.id, { ...fixer.params, triggers: [ERROR_FIXER_TRIGGER], template: ERROR_FIXER_TEMPLATE_ID,
     ...(wasOurs ? { prompt: ERROR_FIXER_PROMPT } : {}) } as never);
-  if (fixer.title === 'Fix: {{summary}}') await store.setTaskTitle(fixer.id, ERROR_FIXER_TITLE);
+  // Its trigger titles each run from its error; the series is called as the store's.
+  if (fixer.title === 'Fix: {{summary}}') await store.setTaskTitle(fixer.id, ERROR_FIXER_NAME);
   await rearm(fixer.id);
   return true;
 }

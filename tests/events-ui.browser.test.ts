@@ -89,6 +89,8 @@ describe('events in the console', () => {
     expect(await body.locator('#ev-gate').isHidden()).toBe(true);
     await body.locator('#ev-add-gate').click();
     await body.locator('#ev-gate').fill('Start only for issues a maintainer planned.');
+    // Each run is titled from its event; the task keeps its own name.
+    await body.locator('#ev-title').fill('#{{issue.number}} {{issue.title}}');
     await body.locator('.tf-command > summary').click();
     await body.locator('textarea[data-field="command"]').fill('python scripts/plan.py');
     await body.locator('select[data-field="onCommandFailure"]').selectOption('agent');
@@ -99,8 +101,10 @@ describe('events in the console', () => {
       command: 'python scripts/plan.py', onCommandFailure: 'agent', repeatable: true,
       triggers: [{ kind: 'event', type: 'github.issues.labeled', recurring: true,
         where: { 'label.name': 'planned', 'issue.number': { in: [12, 13] } },
-        concurrency: { key: '{{issue.number}}', mode: 'continue' }, gate: { prompt: 'Start only for issues a maintainer planned.' } }],
+        concurrency: { key: '{{issue.number}}', mode: 'continue' }, gate: { prompt: 'Start only for issues a maintainer planned.' },
+        title: '#{{issue.number}} {{issue.title}}' }],
     });
+    expect((await store.listTasks(project.id)).find((task) => task.params?.prompt === 'Implement the planned issue')?.title).toBe('Implement the planned issue');
     expect(errors).toEqual([]);
   });
 
@@ -284,6 +288,14 @@ describe('events in the console', () => {
     expect(await form.locator('#ev-type').inputValue()).toBe('github.issues.labeled');
     expect(await form.locator('#ev-conds .ev-path').inputValue()).toBe('label.name');
     expect(await form.locator('#ev-conds .ev-val').inputValue()).toBe('planned');
+    // Its name is its title; each run's comes from its issue.
+    expect(await form.locator('#tf-title').inputValue()).toBe('Build planned issues');
+    expect(await form.locator('#ev-title').inputValue()).toBe('#{{issue.number}} {{issue.title}}');
+    if (process.env.KARMAX_SCREENSHOT_DIR) {
+      await form.locator('#ev-title').scrollIntoViewIfNeeded();
+      await page.waitForTimeout(600);
+      await form.locator('.triggers-block').screenshot({ path: path.join(process.env.KARMAX_SCREENSHOT_DIR, 'store-run-title.png') });
+    }
     expect(await form.locator('#trig-repeatable').isChecked()).toBe(true);
     expect(await form.locator('#tf-queue').textContent()).toMatch(/^Install/);
     expect(await form.locator('.tf-foot .store-need').textContent()).toBe('Needs GitHub');
@@ -387,9 +399,9 @@ describe('events in the console', () => {
     await form.locator('#tf-queue').click();
     await expect.poll(() => page.url()).toMatch(/\/personal\/factory\?q=is(:|%3A)store$/);
     const series = (await store.listTasks(project.id)).find((task) => task.params?.template === 'build-planned-issues')!;
-    expect(series.title).toBe('#{{issue.number}} {{issue.title}}');
+    expect(series.title).toBe('Build planned issues');
     expect(series.params).toMatchObject({ repeatable: true, triggerState: 'armed', prompt: 'Build the issue below; keep the change small.',
-      triggers: [{ type: 'github.issues.labeled', where: { 'label.name': 'ready' } }] });
+      triggers: [{ type: 'github.issues.labeled', where: { 'label.name': 'ready' }, title: '#{{issue.number}} {{issue.title}}' }] });
     const row = page.locator('.store-row[data-store-task="build-planned-issues"]');
     // Said before its button, so nobody installs it again not knowing.
     await expect.poll(async () => row.locator('.task-right').innerText()).toMatch(/^✓ Installed\s*Open$/);
@@ -407,7 +419,17 @@ describe('events in the console', () => {
     await row.locator('a', { hasText: 'Open' }).click();
     await expect.poll(() => page.url()).toMatch(/q=store(:|%3A)build-planned-issues(\+|%20)is(:|%3A)series$/);
     await expect.poll(async () => page.locator('#main .series-row').count()).toBe(2);
-    for (const task of [...both, run, wiki]) await store.deleteTask(task.id);
+    // Listed by its name, never the template its runs are titled by (task #1397).
+    expect(await page.locator('#main .series-row .task-title').allInnerTexts()).toEqual(expect.arrayContaining([expect.stringMatching(/Build planned issues/)]));
+    expect((await page.locator('#main .series-row .task-title').allInnerTexts()).join(' ')).not.toContain('{{');
+    // So is the error fixer, as seen in the launch film (#1396).
+    const fixer = await api.runStoreTask((await tokens.mintPrincipal('user:test', ['*'], project.id)).token, project.id, 'fix-errors');
+    await page.goto(`${base}/personal/factory?q=${encodeURIComponent('is:series')}`);
+    const fixerRow = page.locator(`#main .series-row[data-series="${fixer.id}"] .task-title`);
+    await expect.poll(async () => fixerRow.count()).toBe(1);
+    expect(await fixerRow.innerText()).toMatch(/^#\d+ Fix reported errors\s+Repeatable$/);
+    if (process.env.KARMAX_SCREENSHOT_DIR) await page.screenshot({ path: path.join(process.env.KARMAX_SCREENSHOT_DIR, 'store-series-list.png') });
+    for (const task of [...both, run, wiki, fixer]) await store.deleteTask(task.id);
     expect(errors).toEqual([]);
   });
 

@@ -214,7 +214,8 @@ describe('project events start runs (real gateway + Temporal)', () => {
       headSha: `sha-${runId}`, branch: 'main', url: `https://github.com/acme/app/actions/runs/${runId}`, source: 'workflow_run' as const } });
     expect(await github.recordFailures([failure(900)])).toBe(1);
     await scheduler.drain();
-    const series = (await h.store.listTasks(projectId)).find((task) => task.title === 'Repair GitHub workflow {{workflow}}')!;
+    // Named as the store's; each run titled from its failure (task #1397).
+    const series = (await h.store.listTasks(projectId)).find((task) => task.title === 'Repair failed deploys')!;
     expect(series.params.repeatable).toBe(true);
     await expect.poll(async () => (await runsOf(series.id)).length, { timeout: 30_000 }).toBe(1);
     const [run] = await runsOf(series.id);

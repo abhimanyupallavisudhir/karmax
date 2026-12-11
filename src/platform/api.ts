@@ -56,12 +56,12 @@ import {
   AGENT_QUEUE_WORKFLOW,
 } from '../coordinators/names.js';
 import { templateContent, templateName, templateParams, templateAuthorization } from '../domain/task-templates.js';
-import { derivedTaskTitle, forkSourceId, givenTaskTitle, type ForkSource } from '../domain/task-title.js';
+import { derivedTaskTitle, forkSourceId, givenTaskTitle, taskNaming, type ForkSource } from '../domain/task-title.js';
 import { landsByPushOnTavya } from '../domain/hosted-repository.js';
 import { assertMessageForms } from '../domain/message-forms.js';
 import { TaskRecord, TaskView, AttentionAsk, Message, Project, TaskInput, ImageRef, FileRef, Tag, SavedView, TaskTemplate, TaskQuery, AgentRole, AgentSpec, AgentAuthority, FieldSpec, Provider, PrincipalRef, ConfirmationPolicy, OrganizationExecutionPolicy, Stage, StageTransition, TaskRecoveryCheckpoint, AuthorizationSelection, mergeQueueDomains, Urgency, DEFAULT_URGENCY, normalizeUrgency, remotePolicyOf, ResourceAccess, ResourceTarget, type Avatar, type InheritedConversation, type TaskCreatedVia, type TaskCreator, type ConfirmConfig, type Repository } from '../domain/types.js';
 import { hasActiveTriggers, cloneParamsWithoutTriggers, normalizeTriggers, validateTriggers, forcesRepeatable, awaitsSuccessOf, isSeries,
-  normalizeFollowUpTriggers, validateFollowUpTriggers, followUpTriggerSummary, followUpsAfterFiring, taskUnstarted, type FollowUpTrigger, type TaskTrigger, isTrigger } from '../domain/triggers.js';
+  normalizeFollowUpTriggers, validateFollowUpTriggers, followUpTriggerSummary, followUpsAfterFiring, taskUnstarted, eventRunTitle, type FollowUpTrigger, type TaskTrigger, isTrigger } from '../domain/triggers.js';
 import { STORE_TASKS, runsOnInstall, storeTaskIsAvatar, storeTaskNeeds, storeTaskRepeatable, takenFromStore, type StoreNeed, type StoreTask } from '../domain/task-store.js';
 import { EventRunRefused, applyTriggerContext, followUpMessage, normalizeEventInput, type KeyedRun, type ProjectEvent, type ProjectEventClaim,
   type ProjectEventInput, type ProjectEventOrigin, type TriggerContext } from '../domain/project-events.js';
@@ -2554,8 +2554,12 @@ export class KarmaxApi {
 
     // A title given is manual: nothing renames it. Without one the task is
     // named automatically, as the console's title field showed it.
-    const givenTitle = givenTaskTitle(args.title);
-    const title = givenTitle ?? derivedTaskTitle({ ...resolved, coordinator: taskOverrides.coordinator }, (await this.titleForkSource(taskOverrides)));
+    // One with `{{…}}` on a task an event starts is how it titles each run, and
+    // the task gets another name (taskNaming).
+    const naming = taskNaming(givenTaskTitle(args.title), { ...resolved, coordinator: taskOverrides.coordinator,
+      template: taskOverrides.template, triggers: taskOverrides.triggers }, undefined, (await this.titleForkSource(taskOverrides)));
+    const { title } = naming;
+    if (naming.triggers) taskOverrides.triggers = naming.triggers as unknown as ValueMap[string];
     const rolePrompt = coordinatorRoleMarker(taskOverrides, String(taskOverrides.prompt ?? resolved.prompt ?? ''));
     const createdBy = args.createdBy ?? (await this.taskCreator(caller, project.id));
     const principal = mainAvatar ? avatarPrincipal(mainAvatar.id) : caller.principal;
@@ -2591,7 +2595,7 @@ export class KarmaxApi {
       let task = (await this.deps.store.createTask({
         projectId: args.projectId,
         title,
-        titleManual: !!givenTitle,
+        titleManual: naming.manual,
         workflow,
         workflowVersion: manifest.version,
         params: {
@@ -4609,7 +4613,9 @@ export class KarmaxApi {
    * stripped so it's a plain one-off execution with its own history. Used on
    * each trigger fire of a repeatable series, and by "Run again".
    */
-  async spawnRun(token: string, seriesId: string, trigger?: TriggerContext): Promise<TaskRecord> {
+  async spawnRun(token: string, seriesId: string, trigger?: TriggerContext,
+    /** The trigger that fired, whose `title` names the run. */
+    cause?: TaskTrigger): Promise<TaskRecord> {
     const series = (await this.deps.store.getTask(seriesId));
     // Scope the check to the series' own project (the run inherits it), so a
     // project-scoped token cannot spawn a run from another project's series.
@@ -4626,12 +4632,13 @@ export class KarmaxApi {
     // Each run listens for the series' follow-up triggers; the series never runs.
     const followUpTriggers = normalizeFollowUpTriggers(series.params);
     const inherited = { ...cloneParamsWithoutTriggers(series.params), ...(followUpTriggers.length ? { followUpTriggers } : {}), runOf: seriesId };
-    const shaped = trigger ? applyTriggerContext(series.title, inherited, trigger) : { title: series.title, params: inherited };
+    // Its event fills the run title of the trigger that fired; a run by hand is named as its series.
+    const shaped = trigger ? applyTriggerContext(series.title, inherited, trigger, eventRunTitle(series.params, cause)) : { title: series.title, params: inherited };
     let run = (await this.deps.store.createTask({
       projectId: series.projectId,
       listId: series.listId,
       title: shaped.title,
-      titleManual: series.titleManual !== false,
+      titleManual: series.titleManual !== false || shaped.title !== series.title,
       workflow: series.workflow,
       workflowVersion: series.workflowVersion,
       params: shaped.params,
@@ -4704,7 +4711,7 @@ export class KarmaxApi {
     const caller = (await this.require(token, 'create_task', { projectId: armed?.projectId, taskId }));
     if (!armed) throw new NotFoundError(`no task ${taskId}`);
 
-    if (mode === 'clone') return { startedTaskId: (await this.spawnRun(token, taskId, trigger)).id };
+    if (mode === 'clone') return { startedTaskId: (await this.spawnRun(token, taskId, trigger, cause)).id };
     if (mode === 'followUp') return this.fireFollowUp(taskId, trigger, cause, text);
     // A one-off task stays its creator's; one a linked chat sender started does
     // only what both may do (wiki planned/assistant §3).
@@ -4715,7 +4722,7 @@ export class KarmaxApi {
     const { task, shaped, fired } = (await this.deps.store.transaction(async () => {
       (await this.deps.store.lockTask(taskId));
       const task = (await this.deps.store.getTask(taskId)) ?? armed;
-      const shaped = trigger ? applyTriggerContext(task.title, task.params as Record<string, unknown>, trigger) : undefined;
+      const shaped = trigger ? applyTriggerContext(task.title, task.params as Record<string, unknown>, trigger, eventRunTitle(task.params, cause)) : undefined;
       const fired: Record<string, unknown> = { ...(shaped?.params ?? task.params as Record<string, unknown>), triggerState: 'fired' };
       delete fired.triggerPending;
       if (asker) Object.assign(fired, this.narrowedToAsker(fired, asker.capabilities));
@@ -6065,13 +6072,16 @@ export class KarmaxApi {
     }
     // An automatic title follows the (edited) prompt (SPEC §10; wiki
     // features/task-titles) — through every edit, an emptied prompt too
-    // ("Task"). A manual one stays: someone named it, or a store automation's
-    // `#{{issue.number}} {{issue.title}}` names each of its runs. Written with
-    // the params, so an edit refused there renames nothing.
-    const retitled = task.titleManual === false ? derivedTaskTitle(base, (await this.titleForkSource(base))) : undefined;
+    // ("Task"). A manual one stays: someone named it. Written with the
+    // params, so an edit refused there renames nothing.
+    // A title with `{{…}}` becomes the run title of an event trigger the edit
+    // gives it, and the task is named otherwise (taskNaming).
+    const naming = taskNaming(task.titleManual === false ? undefined : task.title, base, task, (await this.titleForkSource(base)));
+    if (naming.triggers) base.triggers = naming.triggers;
     const write = async (params: Record<string, unknown>) => {
       (await this.writeUnstartedParams(taskId, params));
-      if (retitled !== undefined && retitled !== task.title) (await this.deps.store.setTaskTitle(taskId, retitled));
+      if (naming.title !== task.title || naming.manual !== (task.titleManual !== false))
+        (await this.deps.store.setTaskTitle(taskId, naming.title, naming.manual));
     };
     // No longer the project's Authorizer: its routes go back as they were.
     if (wasJudge && !duties) (await removeJudge(this.deps.store, task.projectId, taskId));
@@ -9821,8 +9831,14 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     const given = givenTaskTitle(rawTitle);
     const attempts = ((await this.deps.store.attemptGroup(task.intentId ?? task.id))?.attempts ?? []).filter((attempt) => attempt.projectId === task.projectId);
     for (const attempt of attempts.length ? attempts : [task]) {
-      const title = given ?? derivedTaskTitle(attempt.params, (await this.titleForkSource(attempt.params)));
-      (await this.deps.store.setTaskTitle(attempt.id, title, !!given));
+      // One with `{{…}}` on a task an event starts titles its runs (taskNaming).
+      const naming = taskNaming(given, attempt.params, attempt, (await this.titleForkSource(attempt.params)), true);
+      if (naming.triggers) {
+        (await this.deps.store.updateTaskParams(attempt.id, { ...attempt.params, triggers: naming.triggers }));
+        // An armed one fires with what it now says.
+        if (attempt.params?.triggerState === 'armed') (await this.armer?.arm((await this.deps.store.getTask(attempt.id))!));
+      }
+      (await this.deps.store.setTaskTitle(attempt.id, naming.title, naming.manual));
     }
     // Open pages hear of it from the gateway's change notice; a running task's
     // view takes its title from here (getTaskView), never from its workflow.

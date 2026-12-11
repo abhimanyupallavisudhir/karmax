@@ -694,7 +694,7 @@ describe('gateway request scope for bare-id routes', () => {
     method: 'POST', headers: { 'content-type': 'application/json', 'x-github-event': 'workflow_run', 'x-github-delivery': delivery },
     body: JSON.stringify({ action: 'completed' }),
   });
-  const repairTasks = async () => (await store.listTasks(mine)).filter((task) => task.title === 'Repair GitHub workflow {{workflow}}');
+  const repairTasks = async () => (await store.listTasks(mine)).filter((task) => task.title === 'Repair failed deploys');
 
   it('records a post-merge workflow failure once and gives the project its repair task', async () => {
     try {
@@ -703,7 +703,7 @@ describe('gateway request scope for bare-id routes', () => {
       expect(first.status).toBe(200);
       expect(await first.json()).toMatchObject({ accepted: true, recorded: 1 });
       const [repair] = await repairTasks();
-      expect(repair?.params).toMatchObject({ repeatable: true, triggers: [{ kind: 'event', type: 'github.workflow.failed',
+      expect(repair?.params).toMatchObject({ repeatable: true, triggers: [{ kind: 'event', type: 'github.workflow.failed', title: 'Repair GitHub workflow {{workflow}}',
         concurrency: { key: '{{repository}}/{{workflow}}', mode: 'tell' } }] });
       expect(repair?.params.prompt).toContain('workflow schema/registration');
       const events = await store.listProjectEvents(mine, { type: 'github.workflow.failed' });

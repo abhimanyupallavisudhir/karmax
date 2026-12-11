@@ -3718,13 +3718,14 @@ html[data-theme="dark"] .github-signin-btn:active,
 .triggers-block .tb-repeat input:not(.toggle) { width: auto; margin: 0; padding: 0; }
 /* On event: the type, then its conditions and what a repeat does. */
 .ev-trigger { display:flex; flex-direction:column; gap:6px; min-width:0; }
-.ev-trigger #ev-type, .ev-cond input, .ev-more #ev-key { padding:6px 9px; background:var(--surface); font-family:var(--mono, ui-monospace, monospace); font-size:var(--fs-12h); }
+.ev-trigger #ev-type, .ev-cond input, .ev-more #ev-key, .ev-more #ev-title { padding:6px 9px; background:var(--surface); font-family:var(--mono, ui-monospace, monospace); font-size:var(--fs-12h); }
 .ev-trigger #ev-type { max-width:320px; }
 .ev-cond { display:grid; grid-template-columns:minmax(0, 1.2fr) auto minmax(0, 1fr) auto; gap:6px; align-items:center; max-width:560px; }
 .ev-cond select, .ev-more select { padding:5px 8px; background:var(--surface); font-size:var(--fs-12h); }
 .ev-more { display:flex; flex-wrap:wrap; gap:6px; align-items:center; }
 .ev-more[hidden], .ev-more [hidden] { display:none; }
 .ev-more #ev-key { width:180px; }
+.ev-more #ev-title { flex:1 1 100%; max-width:560px; }
 .ev-more #ev-gate { flex:1 1 100%; min-height:44px; padding:6px 9px; background:var(--surface); font-size:var(--fs-12h); resize:vertical; }
 @media (max-width: 700px) {
   .triggers-block { grid-template-columns: minmax(0, 1fr); gap: 4px; }

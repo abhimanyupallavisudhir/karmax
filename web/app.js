@@ -11081,6 +11081,8 @@ function eventTriggerHtml(trigger, { followUp = false } = {}) {
       </select>
       <input id="ev-key" placeholder="per {{issue.number}}" value="${esc(trigger?.concurrency?.key || '')}" ${mode ? '' : 'hidden'}
         title="One run per value, e.g. {{issue.number}}; empty means one at a time" autocomplete="off" spellcheck="false">
+      ${followUp ? '' : `<input id="ev-title" placeholder="Run title: #{{issue.number}} {{issue.title}}" value="${esc(trigger?.title || '')}" aria-label="Run title"
+        title="Each run's title, filled from its event; empty: the task's title" maxlength="300" autocomplete="off" spellcheck="false">`}
       <button type="button" class="btn sm" id="ev-add-gate" title="A model reads each event first and decides whether it starts a run" ${followUp || trigger?.gate ? 'hidden' : ''}>＋ Ask first…</button>
       ${trigger?.gate ? eventGateHtml(trigger.gate.prompt) : ''}
     </div>
@@ -11109,11 +11111,13 @@ function collectEventTrigger(existing) {
     where[path] = op === 'eq' ? eventValue(value) : op === 'in' ? { in: value.split(',').map(eventValue).filter((v) => v !== '') }
       : { [op]: value.trim() };
   });
-  const { where: _w, concurrency: before, type: _t, kind: _k, recurring: _r, gate: asked, ...kept } = existing || {};
+  const { where: _w, concurrency: before, type: _t, kind: _k, recurring: _r, gate: asked, title: shown, ...kept } = existing || {};
   const mode = $('#ev-mode')?.value || '';
   const key = ($('#ev-key')?.value || '').trim();
   const gate = ($('#ev-gate')?.value || '').trim();
-  return { kind: 'event', type, ...kept, ...(Object.keys(where).length ? { where } : {}),
+  const titleInput = $('#ev-title');
+  const title = titleInput ? titleText(titleInput.value) : shown;
+  return { kind: 'event', type, ...kept, ...(title ? { title } : {}), ...(Object.keys(where).length ? { where } : {}),
     ...(mode ? { concurrency: { ...(key ? { key } : {}), mode, ...(mode === 'continue' && before?.after ? { after: before.after } : {}) } } : {}),
     ...(gate ? { gate: { ...asked, prompt: gate } } : {}),
     ...($('#trig-repeatable')?.checked ? { recurring: true } : {}) };
@@ -11904,8 +11908,8 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
     ? { duties: values.judge, can: store?.can || judgeCanText({ ...selectedAuthorization, capabilities: draft?.params?._authorization?.capabilities }) }
     : undefined)}</section>`;
   // Its title: someone's words, or empty for the automatic one (wiki features/task-titles).
-  // A store task's title is the store's (`#{{issue.number}} …` names each run); a
-  // form moved to another project keeps what was typed.
+  // A store task's title is the store's name (its event trigger titles each
+  // run: `#{{issue.number}} …`); a form moved to another project keeps what was typed.
   const initialTitle = draft ? (draft.titleManual === false ? '' : draft.title || '') : titleText(opts?.title ?? store?.task?.title ?? '');
   const initialAuto = draft?.titleManual === false ? draft.title : '';
   const agentSectionHtml = (f) => f === mainAgentField
@@ -12257,8 +12261,8 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
   // The id of the draft this form is editing. Starts as the passed-in draft; a
   // brand-new task gets one lazily the first time auto-save persists real content.
   let draftId = draft?.id || null;
-  // A title someone gave rides the first create (a store task's too: `#{{issue.number}} …`
-  // names each run of its series); none, and the server names it as the field showed.
+  // A title someone gave rides the first create (a store task's too: its name);
+  // none, and the server names it as the field showed.
   const orgSeed = (st) => ({ ...(st?.title ? { title: st.title } : {}), ...(orgRec.id || templateEdit ? {} : { ...(orgRec.params.priority ? { priority: orgRec.params.priority } : {}),
     ...(orgRec.tags.length ? { tags: orgRec.tags.map(tagPathStr) } : {}) }) });
   const hasPolicy = () => !!(taskCredPolicy.order?.length || taskCredPolicy.on?.length || taskCredPolicy.off?.length);
