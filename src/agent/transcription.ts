@@ -16,8 +16,9 @@
  */
 import type { Store } from '../store/db.js';
 import { BRAND } from '../domain/brand.js';
-import { holdGeneration } from '../world/managed-compute.js';
-import { GenerationRequestError, generationKey, openRouterFailure, settleGeneration, type GenerationDeps } from './generation.js';
+import { computeChargeMicros } from '../domain/entitlements.js';
+import { ComputeCreditExhausted, computeCredit, holdGeneration } from '../world/managed-compute.js';
+import { GenerationRequestError, GenerationUnavailable, generationKey, openRouterFailure, settleGeneration, type GenerationDeps } from './generation.js';
 import { openRouterApiBase } from './included-model.js';
 
 /** Chosen by measurement (scripts/speech-eval, 2026-11-28; wiki
@@ -151,16 +152,40 @@ const BRAND_WORD = new RegExp(`(?<![\\p{L}\\p{N}])${BRAND}(?![\\p{L}\\p{N}])`, '
  * it is always lower case. */
 const withBrandCase = (text: string) => text.replace(BRAND_WORD, BRAND);
 
+/** The most one phrase can cost (held on the credit before it is sent). */
+async function phraseQuoteMicros(): Promise<number> {
+  const perSecond = Math.max(await pricePerSecond(TRANSCRIPTION_MODEL) ?? 0, await pricePerSecond(TRANSCRIPTION_FALLBACK_MODEL) ?? 0);
+  return Math.ceil((perSecond > 0 ? perSecond * TRANSCRIPTION_MAX_SECONDS : QUOTE_CEILING_USD) * 1e6);
+}
+
+export type TranscriptionReadiness = { ready: true } | { ready: false; reason: 'setup' | 'credit' };
+/** Whether a phrase sent now would be transcribed rather than refused
+ * (`GET /api/speech/transcriptions`): the console asks as the mic starts, so
+ * where it has another recognizer (Chrome on Android) it can use that before
+ * the person says anything, instead of losing their first phrase to a 402.
+ * Nothing is held or spent. */
+export async function transcriptionReadiness(deps: GenerationDeps, organizationId: string): Promise<TranscriptionReadiness> {
+  let funding: 'credit' | 'own';
+  try { ({ funding } = await generationKey(deps, organizationId)); }
+  catch (error) {
+    if (error instanceof ComputeCreditExhausted) return { ready: false, reason: 'credit' };
+    if (error instanceof GenerationUnavailable) return { ready: false, reason: 'setup' };
+    throw error;
+  }
+  if (funding !== 'credit' || !deps.store.hosted) return { ready: true };
+  const credit = await computeCredit(deps.store, organizationId);
+  if (credit.availableMicros == null) return { ready: true };
+  const charge = computeChargeMicros(await phraseQuoteMicros(), await deps.store.computePriceMultiplier(organizationId));
+  return credit.availableMicros >= charge ? { ready: true } : { ready: false, reason: 'credit' };
+}
+
 /** Transcribe one phrase on the organization's credit (or its own OpenRouter key). */
 export async function transcribe(deps: GenerationDeps, organizationId: string, request: TranscriptionRequest): Promise<TranscriptionResult> {
   const { format, language } = checkAudio(request);
   const { key, funding } = await generationKey(deps, organizationId);
   const holdId = funding === 'credit' ? `transcription:${crypto.randomUUID()}` : undefined;
-  if (holdId) {
-    const perSecond = Math.max(await pricePerSecond(TRANSCRIPTION_MODEL) ?? 0, await pricePerSecond(TRANSCRIPTION_FALLBACK_MODEL) ?? 0);
-    const quoteUsd = perSecond > 0 ? perSecond * TRANSCRIPTION_MAX_SECONDS : QUOTE_CEILING_USD;
-    await holdGeneration(deps.store, { id: holdId, organizationId, costMicros: Math.ceil(quoteUsd * 1e6), until: Date.now() + HOLD_MS, what: 'this dictation' });
-  }
+  if (holdId)
+    await holdGeneration(deps.store, { id: holdId, organizationId, costMicros: await phraseQuoteMicros(), until: Date.now() + HOLD_MS, what: 'this dictation' });
   const audio = request.audio.toString('base64');
   const terms = await keyterms(deps.store, organizationId);
   const call = (model: string) => fetch(`${openRouterApiBase()}/audio/transcriptions`, { method: 'POST',

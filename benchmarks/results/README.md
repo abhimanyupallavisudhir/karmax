@@ -32,6 +32,15 @@ active tenants) and its cause. Each run has a directory `load-<label>-<date>/`:
 (wiki `planned/concurrent-agents` § Decided 4, part C) — 37.3 µs against 1.1 µs unguarded on an E2B
 sandbox, of which ~33 µs is the kernel's permission round trip itself.
 
+## Dictation latency (tests/server-dictation.browser.test.ts § latency)
+
+`dictation-latency-<date>.json`: from the end of a spoken phrase to its words in the field, on an emulated Pixel 7
+throttled as Lighthouse's mobile profile (CPU 4×, 150 ms RTT, 1.6/0.75 Mb/s), the provider stubbed to answer in
+250 ms; split into the pause and encoding, the request and drawing, at a 700 ms and a 500 ms phrase-ending pause
+(`KARMAX_DICTATION_LATENCY=1`). Wiki `features/push-and-voice` § Which recognizer.
+
+- [dictation-latency-2026-12-10.json](dictation-latency-2026-12-10.json) — median 1.13 s at 700 ms, 0.97 s at 500 ms (task #1384).
+
 ## Ready images (tests/ready-image-live.test.ts)
 
 `ready-image-live-<MB>mb-<date>.json`: a project's image built on the real E2B (this repository, tavya's install

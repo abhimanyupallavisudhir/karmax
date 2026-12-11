@@ -1,6 +1,6 @@
 # Privacy answers: Google Play Data safety and App Store App Privacy
 
-Filled answers for both stores' forms, from what the apps do (checked against the code on 2026-11-28) and the Privacy Policy, version `2026-11-28.2` (https://tavya.io/legal/privacy § Phone apps, § Desktop app, § Dictation; `src/launch/legal.ts`). When an app starts collecting something new, change the policy, this page and the forms together. The desktop app is not in a store, so it has no form; the policy's Desktop app section covers it.
+Filled answers for both stores' forms, from what the apps do (checked against the code on 2026-11-28) and the Privacy Policy, version `2026-12-10.1` (https://tavya.io/legal/privacy § Phone apps, § Desktop app, § Dictation; `src/launch/legal.ts`). When an app starts collecting something new, change the policy, this page and the forms together. The desktop app is not in a store, so it has no form; the policy's Desktop app section covers it.
 
 ## What the apps send, in short
 
@@ -8,7 +8,7 @@ Filled answers for both stores' forms, from what the apps do (checked against th
 | --- | --- | --- |
 | Account: name, email, account id | tavya | Sign-in happens in the system browser; the app gets a single-use code, never the password. |
 | Tasks, messages, Ask questions, review decisions | tavya | What the person types or dictates. Siri's question (iOS) is the text Siri heard. |
-| Speech | **Not to tavya** from the phone apps | iOS: Apple's speech recognition; Android: the phone's speech service (Google's on most phones). Either may process audio on the device or on Apple's/Google's servers; only the text reaches the app, and only what the person sends reaches tavya. The phone apps never use tavya's server dictation (`speechRecognitionClass` prefers the native plugin, always present in the apps). The desktop app and Firefox do: phrases go through tavya to OpenRouter (AssemblyAI, else Mistral; zero retention requested) and tavya stores no audio. |
+| Speech | iOS: **not to tavya**. Android (from 2026-12-10, task #1384): **to tavya**, processed ephemerally | iOS: Apple's speech recognition, on the device or Apple's servers; only the text reaches the app. Android: the app records only while the mic is on and sends each phrase to tavya, which passes it through OpenRouter to AssemblyAI (else Mistral; zero retention requested) and answers its words; tavya stores no audio (Android's own recognizer restarts at every pause with a start tone no app may silence). Only when tavya cannot transcribe (out of credit, unavailable) does the phone's speech service (Google's on most phones) take over, as before. The desktop app and Firefox use tavya's dictation too. |
 | Files and photos | tavya, only when attached or shared to the app | Share to tavya copies them into the app's storage (iOS: the app group shared with the Share Extension) until the form opens, then uploads them as ordinary attachments; never-opened shares go after a day. The extension makes no network requests. A photo taken in "Attach files" is the same. |
 | Available offline | **From** tavya to the device | Copies of project files the person chose, downloaded into the app's storage, excluded from backups (iOS `isExcludedFromBackup`; Android no-backup storage, and the app allows no backup at all), wiped at sign-out or another account. tavya is not told what is kept: the device sends only "has this changed?" for its pins. |
 | Offline edits | **From** the device to tavya | Text the person edited in a kept file while offline, held in the app's storage (excluded from backups, as above) until it uploads to that file on tavya, the same as saving it in Files. It outlives sign-out (never uploaded as another account) until its owner uploads or discards it. |
@@ -17,7 +17,7 @@ Filled answers for both stores' forms, from what the apps do (checked against th
 | Error reports | tavya, only when the person taps **Report** on an error | The task id and the error text tavya showed. No crash reporter or analytics SDK is in the apps. |
 | Vault items (passwords, API keys, payment cards for agents) | tavya (encrypted vault) | Only if the person adds them in the console; the app is the console, so the forms must count them as optional. |
 
-Not collected by the apps: location, contacts, calendar, health, SMS or call log, browsing history, installed apps, advertising id, audio.
+Not collected by the apps: location, contacts, calendar, health, SMS or call log, browsing history, installed apps, advertising id; audio by the iOS app.
 
 ## Google Play: Data safety
 
@@ -31,7 +31,7 @@ Not collected by the apps: location, contacts, calendar, health, SMS or call log
 | Do you provide a way for users to request that their data is deleted? | Yes: in the app (Profile → Data & account → Delete account) and https://tavya.io/legal/data |
 | Has your app been independently validated against a global security standard (MASA)? | No |
 
-**Data types.** "Shared" is No everywhere: Firebase is a service provider acting for tavya, and the model, repository and other services a person connects receive data at that person's direction (Play excludes both from "sharing"). Nothing is processed ephemerally except speech, which the app never sends.
+**Data types.** "Shared" is No everywhere: Firebase is a service provider acting for tavya, and the model, repository and other services a person connects receive data at that person's direction (Play excludes both from "sharing"). Nothing is processed ephemerally except dictated speech, which the Android app sends to be transcribed and tavya does not keep.
 
 | Category → type | Collected | Shared | Required or optional | Purposes |
 | --- | --- | --- | --- | --- |
@@ -44,7 +44,7 @@ Not collected by the apps: location, contacts, calendar, health, SMS or call log
 | Messages → Other in-app messages | Yes | No | Required | App functionality |
 | Photos and videos → Photos | Yes | No | Optional (attached or shared) | App functionality |
 | Photos and videos → Videos | Yes | No | Optional (attached or shared) | App functionality |
-| Audio → Voice or sound recordings | **No** (the phone's speech service turns speech into text; tavya gets text only) | | | |
+| Audio → Voice or sound recordings | Yes, **processed ephemerally** (dictated phrases, transcribed and dropped; never stored) | No (OpenRouter and its provider are service providers for tavya) | Optional (only while dictating) | App functionality |
 | Files and docs | Yes | No | Optional (attached or shared) | App functionality |
 | App activity → Other user-generated content | Yes (tasks, review decisions, notes) | No | Required | App functionality |
 | App activity → App interactions, In-app search history | No (no analytics) | | | |
@@ -86,6 +86,7 @@ The same types are declared in `mobile/ios/App/App/PrivacyInfo.xcprivacy` (the S
 | iOS | `UIBackgroundModes` | none (removed `remote-notification`: iPhone pushes are alerts; the app runs no code on them) | — |
 | iOS | Not needed | Photo library (the picker needs none), Siri (App Intents need no entitlement), location, contacts, tracking | — |
 | Android | `RECORD_AUDIO` | Dictation | First tap on a mic |
+| Android | `MODIFY_AUDIO_SETTINGS` (normal, not asked) | Dictation records in the WebView; Capacitor's WebChromeClient requires it with `RECORD_AUDIO` | — |
 | Android | `POST_NOTIFICATIONS` (13+) | Push | Turning on Push to this device |
 | Android | `INTERNET` | — | — |
 | Android | Backup | `allowBackup="false"` and `dataExtractionRules` excluding everything: the WebView's signed-in session never reaches Google's backups or a new phone | — |
