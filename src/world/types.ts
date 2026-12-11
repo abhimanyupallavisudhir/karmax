@@ -399,6 +399,9 @@ export interface World {
   fileSize?(relPath: string): Promise<number>;
   writeFile(relPath: string, content: string): Promise<void>;
   writeFileBuffer?(relPath: string, content: Buffer): Promise<void>;
+  /** Save a stream as a file, whole or not at all (a world on this host's
+   * disk); returns its length. Other worlds go through writeWorldStream. */
+  writeFileStream?(relPath: string, chunks: AsyncIterable<Uint8Array>, options?: { expectedBytes?: number }): Promise<number>;
   /** World-relative paths of the task's files: never `.git` internals or
    * tavya's own `.karmax-injection` (src/domain/changed-files.ts). */
   listFiles(): Promise<string[]>;

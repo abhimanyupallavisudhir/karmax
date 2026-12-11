@@ -258,7 +258,7 @@ jobs:
           path: ${{ runner.temp }}/cloudflared
       - run: sudo install "$RUNNER_TEMP/cloudflared" /usr/local/bin/cloudflared
       # The smoke checks, then a whole task: pause at Review, resume, teardown.
-      - run: npx vitest run tests/cloud-live.test.ts tests/e2b-workflow-live.test.ts tests/e2b-computer-live.test.ts tests/resource-on-demand-live.test.ts tests/subtask-computer-live.test.ts
+      - run: npx vitest run tests/cloud-live.test.ts tests/e2b-workflow-live.test.ts tests/e2b-computer-live.test.ts tests/generate-e2b-live.test.ts tests/resource-on-demand-live.test.ts tests/subtask-computer-live.test.ts
         env:
           KARMAX_RUN_LIVE: '1'
           KARMAX_LIVE_DATA_GB: '1'

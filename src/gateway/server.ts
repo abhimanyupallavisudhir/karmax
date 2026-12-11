@@ -10556,6 +10556,7 @@ export class Gateway {
         const jobId = orgGeneration[2] ? decodeURIComponent(orgGeneration[2]) : undefined;
         const generation = await import('../agent/generation.js');
         const { ComputeCreditExhausted } = await import('../world/managed-compute.js');
+        const { GENERATION_REQUEST_MAX_BYTES } = await import('../domain/generation-limits.js');
         const deps = { store, broker: this.deps.broker, configHomes: this.deps.configHomes };
         const callerTaskId = authRecord.taskId && authRecord.taskId !== '*' ? authRecord.taskId : undefined;
         const callerTask = callerTaskId ? await store.getTask(callerTaskId) : undefined;
@@ -10563,7 +10564,9 @@ export class Gateway {
           ? { taskId: callerTask.id, projectId: callerTask.projectId } : undefined;
         try {
           if (!jobId && method === 'POST') {
-            const result = await generation.generate(deps, organizationId, generation.parseGenerationRequest(await this.body(req)), task);
+            // Reference images ride in the body as base64 (#1396), so it may be larger than other bodies.
+            const result = await generation.generate(deps, organizationId,
+              generation.parseGenerationRequest(await this.body(req, GENERATION_REQUEST_MAX_BYTES)), task);
             return this.json(res, result.jobId ? 202 : 200, result);
           }
           if (jobId && !orgGeneration[3] && method === 'GET')
@@ -10584,6 +10587,7 @@ export class Gateway {
           const message = error instanceof Error ? error.message : String(error);
           if (error instanceof ComputeCreditExhausted) return this.json(res, 402, { error: message });
           if (error instanceof generation.GenerationUnavailable) return this.json(res, 409, { error: message });
+          if (error instanceof AttachmentError) return this.json(res, 413, { error: `this request is larger than ${GENERATION_REQUEST_MAX_BYTES / 1024 / 1024} MiB: send fewer or smaller reference images, or https URLs to them` });
           if (error instanceof generation.GenerationRequestError) return this.json(res, error.status, { error: message });
           throw error;
         }

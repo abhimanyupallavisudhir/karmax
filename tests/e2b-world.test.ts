@@ -1,5 +1,11 @@
 import { ReadyImageUnusable } from '../src/world/types.js';
 import { describe, expect, it, vi } from 'vitest';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { writeWorldStream } from '../src/world/stream-to-world.js';
 import { E2BWorldProvider, DEFAULT_E2B_TEMPLATE, type E2BFactory, type E2BSandboxLike } from '../src/world/e2b.js';
 import { serviceHomeLabel } from '../src/world/services.js';
 import { E2B_USED_DISK_MB, e2bDiskLimitGb, sizedBuildOptions, sizedTemplateName } from '../src/world/e2b-template.js';
@@ -7,6 +13,24 @@ import { isMissingSandbox } from '../src/world/provider-errors.js';
 import { ProviderCapacityFull } from '../src/agent/limits.js';
 
 describe('E2B cloud world provider', () => {
+  // #1396: generate streams a clip into the world in pieces, and reads references from it.
+  it('saves a stream larger than one piece into the sandbox byte-exact, and reads a 5 MB file back', async () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'e2b-directory-'));
+    try {
+      const sandbox = directorySandbox(home);
+      const provider = new E2BWorldProvider({ create: async () => sandbox, connect: async () => sandbox } as any);
+      const world = await provider.create({ taskId: 'stream', base: 'main' });
+      const clip = crypto.randomBytes(3 * 1024 * 1024 + 5);
+      async function* chunks() { for (let offset = 0; offset < clip.length; offset += 65_536) yield clip.subarray(offset, offset + 65_536); }
+      expect(await writeWorldStream(world, 'clips/one.mp4', chunks(), { pieceBytes: 1024 * 1024, expectedBytes: clip.length })).toBe(clip.length);
+      expect(fs.readFileSync(path.join(home, 'karmax/clips/one.mp4')).equals(clip)).toBe(true);
+      expect(fs.readdirSync(path.join(home, 'karmax/clips'))).toEqual(['one.mp4']);
+      const reference = crypto.randomBytes(5_000_000);
+      fs.writeFileSync(path.join(home, 'karmax/board.png'), reference);
+      expect((await world.readFileBuffer('board.png')).equals(reference)).toBe(true);
+    } finally { fs.rmSync(home, { recursive: true, force: true }); }
+  });
+
   it('rejects an unauthenticated legacy sandbox ID before any provider operation (WD-30)', async () => {
     const sandbox = fakeSandbox(() => undefined);
     const connect = vi.fn(async () => sandbox);
@@ -964,6 +988,29 @@ function lifecycleEvent(execution: string) {
   return { type: 'sandbox.lifecycle.paused', timestamp: '2026-07-31T10:05:00Z', sandbox_id: 'sandbox', sandbox_execution_id: execution,
     event_data: { sandbox_metadata: { karmaxHome: serviceHomeLabel() },
       execution: { started_at: '2026-07-31T10:00:00Z', execution_time: 1000, vcpu_count: 1, memory_mb: 512 } } };
+}
+
+/** A sandbox whose /home/user is a local directory: its files and commands are real. */
+function directorySandbox(home: string): E2BSandboxLike {
+  const local = (remote: string) => remote.replace(/^\/home\/user(?=\/|$)/, home);
+  return {
+    ...fakeSandbox(() => undefined),
+    commands: { run: async (command: string, options: Record<string, unknown> = {}) => {
+      const cwd = local(String(options.cwd ?? '/home/user'));
+      fs.mkdirSync(cwd, { recursive: true });
+      // Never the host's own /home/user: every path in it is the directory's.
+      const result = spawnSync('bash', ['-c', command.replaceAll('/home/user', home)], { cwd, encoding: 'utf8', env: { PATH: process.env.PATH, HOME: home } });
+      return { stdout: result.stdout, stderr: result.stderr, exitCode: result.status ?? 1 };
+    } },
+    files: {
+      read: async (remote: string) => new Uint8Array(fs.readFileSync(local(remote))),
+      // envd makes the directories a file goes in.
+      write: async (remote: string, data: string | Uint8Array) => {
+        fs.mkdirSync(path.dirname(local(remote)), { recursive: true });
+        fs.writeFileSync(local(remote), data);
+      },
+    },
+  };
 }
 
 function fakeSandbox(onKill: () => void): E2BSandboxLike {
