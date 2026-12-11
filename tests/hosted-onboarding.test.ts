@@ -133,7 +133,7 @@ describe('hosted onboarding status API', () => {
   it('counts gifted compute credit as tavya’s computers', async () => {
     const { store, request } = await boot(true);
     expect((await (await request()).json() as any).steps.compute.managed).toBe(false);
-    await store.setComputePackGift('org_personal', 1, 'operator');
+    await store.grantComputeGift({ organizationId: 'org_personal', packs: 1, grantedBy: 'operator' });
     expect((await (await request()).json() as any).steps.compute).toEqual({ complete: true, managed: true, own: false });
   });
 

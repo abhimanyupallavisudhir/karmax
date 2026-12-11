@@ -51,11 +51,17 @@ const screens = {
     computeCreditMicros: 5e6, includedComputeCreditMicros: 5e6, compute: { ...compute(9.2e6, 5e6), topUpMicros: 10e6, heldMicros: 0.85e6 } },
   { managed: true, providerConfigured: true, plan: 'individual', billedPlan: 'individual', status: 'active', catalog, canManage: true, ...packs,
     currentPeriodEnd: Date.UTC(2026, 10, 3), autoTopUp: { enabled: true, offered: true, capCents: 5000, amountCents: 1000, spentCents: 1000 } }],
+  // The operator's view of a gifted Team: $10 packs gifted once (one used in part, one to begin on the 1st), each removable.
   'plan-gifted-operator': [{ ...base, plan: 'team', planName: 'Team', currentMemberCount: 4, maxMembers: null, maxActiveAgentRuns: 35, monthlyAdditionalActiveUserPriceCents: 500,
     storageQuotaBytes: 330 * GB, includedStorageBytes: 130 * GB, giftedStoragePacks: 2, storageUsedBytes: 41 * GB,
-    computeCreditMicros: 29e6, includedComputeCreditMicros: 19e6, giftedComputePacks: 1, compute: compute(2.1e6, 29e6) },
+    computeCreditMicros: 19e6, includedComputeCreditMicros: 19e6, compute: { ...compute(31.4e6, 19e6), topUpMicros: 50e6 } },
   { managed: true, providerConfigured: true, plan: 'team', billedPlan: 'free', status: 'none', catalog, canManage: true, canGift: true, gift: { plan: 'team' },
-    giftedStoragePacks: 2, giftedComputePacks: 1, ...packs }],
+    giftedStoragePacks: 2, ...packs,
+    prepaid: { balanceMicros: 37.6e6, nextExpiry: { at: Date.UTC(2027, 9, 12), micros: 37.6e6 },
+      grants: [{ id: 'gift_1', kind: 'gift', packs: 5, creditMicros: 50e6, settledAt: Date.UTC(2026, 9, 12), expiresAt: Date.UTC(2027, 9, 12), leftMicros: 37.6e6,
+        note: 'Welcome — first month on us', grantedBy: 'user:operator' }],
+      upcoming: [{ id: 'gift_2', kind: 'gift', packs: 30, creditMicros: 300e6, settledAt: Date.UTC(2027, 0, 1), expiresAt: Date.UTC(2028, 0, 1), leftMicros: 300e6,
+        note: 'Your monthly gift of 30 $10 packs, once' }] } }, ['compute']],
   // A gifted Individual as its owner sees it: packs and Team are bought at checkout.
   'plan-gifted-individual': [{ ...base, plan: 'individual', planName: 'Individual', currentMonthlyPriceCents: 900, maxMembers: 1, maxActiveAgentRuns: 10,
     storageQuotaBytes: 50 * GB, includedStorageBytes: 50 * GB, storageUsedBytes: 31 * GB,
@@ -125,9 +131,12 @@ const managedCompute = { providers: [
     const siteName = () => 'tavya';
     const S = { launch: { paidLaunch: true, ready: true, acceptance: { checkout: { terms: 'v', billing: 'v' } } } };
     const policyLinks = () => '<a href="#">Terms</a> and <a href="#">Billing terms</a>';
+    const conceptText = (id) => ({ credits: 'What pays for tavya’s computers, its included models and what agents buy.',
+      'credit-pack': 'Credits bought once: $10 of them for $10 + tax. Each lasts until used or 12 months.' })[id] || '';
+    ${src.match(/^const PLAN_TAX = .*;$/m)[0]}
     ${constant('COMPUTER_PROVIDERS')}
     const PLAN_ACTIVE = ['active', 'trialing', 'past_due'];
-    ${['formatBytes', 'policyTip', 'policyAcceptanceMarkup', 'planMoney', 'planDollars', 'planMeter', 'planPackName', 'planStepper', 'planRow', 'planLines', 'planCreditUse', 'checkoutTermsTip', 'planBillingMarkup', 'profilePlansMarkup', 'managedRunning', 'managedComputeMarkup', 'includedModelRow'].map(fn).join('\n')}` });
+    ${['formatBytes', 'policyTip', 'policyAcceptanceMarkup', 'planMoney', 'planDollars', 'planMeter', 'planPackName', 'planStepper', 'planRow', 'planLines', 'planCreditUse', 'checkoutTermsTip', 'planCents', 'paymentProcessorNote', 'pastDueStops', 'planNextBillRow', 'planBillingMarkup', 'profilePlansMarkup', 'managedRunning', 'managedComputeMarkup', 'includedModelRow'].map(fn).join('\n')}` });
   for (const [name, [e, state, open]] of Object.entries(screens)) {
     await page.evaluate(([e, state, open]) => { S.planInfoOpen = new Set(open || []);
       document.querySelector('#shot').innerHTML = planBillingMarkup(e, state); document.querySelector('.plan-operator')?.setAttribute('open', ''); }, [e, state, open]);

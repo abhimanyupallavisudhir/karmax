@@ -2568,6 +2568,8 @@ a.ins-task-title:hover { color: var(--accent); }
 .plan-operator { margin-top:12px; font-size:var(--fs-13); }
 .plan-operator > summary { cursor:pointer; color:var(--ink-3); }
 .plan-gift-count { width:6em; }
+.plan-gift-note { width:12em; }
+.plan-gift-grant .setting-label { font-size:.92em; }
 .plan-foot { margin:10px 0 0; font-size:var(--fs-12); }
 .plan-limits .warn { color:var(--working); }
 /* A limit's label folds out, beneath its row, what lies behind its figure

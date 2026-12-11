@@ -37202,6 +37202,8 @@ function planBillingMarkup(e, state) {
     const packMicros = Number(pack.creditMicros ?? e.computePackCreditMicros ?? 0);
     const monthlyPacks = Number(state?.monthlyComputePacks ?? e.computePacks ?? 0);
     const prepaid = state?.prepaid;
+    const dayYear = (ms) => new Date(ms).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
+    const packGrants = [...(prepaid?.grants || []), ...(prepaid?.upcoming || [])];
     // Credits pay for tavya's computers, agents on its included models (and
     // model gateways), and what agents buy through tavya (generations, apps).
     const use = planCreditUse(e.compute.byProvider);
@@ -37213,10 +37215,13 @@ function planBillingMarkup(e, state) {
       credit ? ['This month', planLines([trial ? [planDollars(trial.creditMicros), `free trial · ${trialLive ? 'until' : 'ended'} ${day(trial.endsAt)}`] : null,
         e.includedComputeCreditMicros || !trial ? [planDollars(e.includedComputeCreditMicros), `with ${e.planName}`] : null,
         monthlyPacks ? [planDollars(monthlyPacks * packMicros), `${packsOf(monthlyPacks, 'monthly $10 pack')}${state?.monthlyComputePacksUntil ? ` · until ${day(state.monthlyComputePacksUntil)}` : ''}`] : null,
-        e.giftedComputePacks ? [planDollars(e.giftedComputePacks * packMicros), 'gifted a month'] : null,
+        // A monthly gift from before gifts were one-time, for its last month.
+        e.giftedComputePacks ? [planDollars(e.giftedComputePacks * packMicros), `gifted${state?.monthlyComputeGift?.endsAt ? ` · until ${day(state.monthlyComputeGift.endsAt - 1)}` : ' this month'}`] : null,
         topUp && !prepaid?.balanceMicros ? [planDollars(topUp), `${packName} packs`] : null])] : null,
-      prepaid?.balanceMicros ? ['Packs', planLines([[planDollars(prepaid.balanceMicros), 'left'],
-        prepaid.nextExpiry ? [planDollars(prepaid.nextExpiry.micros), `expires ${day(prepaid.nextExpiry.at)}`] : null])] : null,
+      // Packs bought or gifted: what each has left and when it expires; gifts to come.
+      packGrants.length ? ['Packs', planLines([(prepaid?.grants || []).length > 1 && prepaid?.balanceMicros ? [planDollars(prepaid.balanceMicros), 'left'] : null,
+        ...packGrants.map((grant) => [planDollars(grant.leftMicros),
+          `${grant.settledAt > Date.now() ? `from ${dayYear(grant.settledAt)} · ` : ''}${grant.kind === 'gift' ? 'gifted · ' : ''}${grant.expiresAt ? `expires ${dayYear(grant.expiresAt)}` : 'no expiry'}`])])] : null,
       use.computers || use.models || use.apps || held ? ['Used', planLines([use.computers ? [planDollars(use.computers), 'computers'] : null,
         use.models ? [planDollars(use.models), 'agents and models'] : null, use.apps ? [planDollars(use.apps), 'apps and media'] : null,
         held ? [planDollars(held), 'held for work running now'] : null])] : null,
@@ -37282,6 +37287,12 @@ function planBillingMarkup(e, state) {
   }
   // The operator's complimentary plan and packs, and this organization's compute price.
   const computePrice = state?.computePrice;
+  // Gifts of $10 packs still holding credit (or still to begin), each removable.
+  const giftDay = (ms) => new Date(ms).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
+  const giftRows = state?.canGift ? [...(state.prepaid?.grants || []), ...(state.prepaid?.upcoming || [])].filter((grant) => grant.kind === 'gift').map((grant) =>
+    `<div class="setting-row plan-gift-grant" data-gift="${esc(grant.id)}"><span class="setting-label setting-muted" title="${esc([grant.note, grant.grantedBy ? `by ${grant.grantedBy}` : ''].filter(Boolean).join(' · '))}">${esc(`${grant.packs} × $10 · ${grant.settledAt > Date.now() ? 'from ' : ''}${giftDay(grant.settledAt)}`)}</span>
+      <span class="setting-value">${esc(`${planDollars(grant.leftMicros)} left${grant.expiresAt ? ` · expires ${giftDay(grant.expiresAt)}` : ''}`)}</span>
+      <span class="setting-actions"><button class="btn sm ghost billing-gift-compute-remove" data-id="${esc(grant.id)}">Remove</button></span></div>`).join('') : '';
   const gifts = state?.canGift ? `<details class="plan-operator"><summary>Operator</summary><div class="setting-rows">
     ${planRow('gift-plan', 'Plan', 'Free access until removed. Paid billing, if any, continues separately. A gifted Team covers this many people; its owner buys more seats beside the gift.', `<span class="setting-value">
       <select id="billing-gift-plan" aria-label="Gift plan">${Object.values(catalog).filter((plan) => plan.id !== 'free').map((plan) => `<option value="${esc(plan.id)}" ${state.gift?.plan === plan.id ? 'selected' : ''}>${esc(plan.name)}</option>`).join('')}</select>
@@ -37290,9 +37301,11 @@ function planBillingMarkup(e, state) {
     ${planRow('gift-storage', `${esc(planPackName('storage', storagePack))} packs`, `${formatBytes(storagePack.bytes)} of storage credits each, on any plan, until set to 0. Nothing is billed.`, `<span class="setting-value">
       <input id="billing-gift-packs" type="number" min="0" max="1000" step="1" value="${esc(state.giftedStoragePacks || 0)}" class="plan-gift-count" aria-label="Gifted storage packs"></span>
       <span class="setting-actions"><button class="btn sm billing-gift-packs" data-kind="storage">Save</button></span>`)}
-    ${planRow('gift-compute', 'Monthly credits', `${planDollars(state.computePack?.creditMicros ?? e.computePackCreditMicros)} of ${siteName()} credits a month each, on any plan, until set to 0. Nothing is billed.`, `<span class="setting-value">
-      <input id="billing-gift-compute" type="number" min="0" max="1000" step="1" value="${esc(state.giftedComputePacks || 0)}" class="plan-gift-count" aria-label="Gifted compute packs"></span>
-      <span class="setting-actions"><button class="btn sm billing-gift-packs" data-kind="compute">Save</button></span>`)}
+    ${planRow('gift-compute', '$10 packs', `Given once, not monthly: ${planDollars(state.computePack?.creditMicros ?? e.computePackCreditMicros)} of ${siteName()} credits each, used like bought packs and expiring after 12 months. Nothing is billed. Remove takes back only what a gift has left.`, `<span class="setting-value">
+      <input id="billing-gift-compute" type="number" min="1" max="1000" step="1" value="1" class="plan-gift-count" aria-label="$10 packs to gift once">
+      <input id="billing-gift-compute-note" type="text" maxlength="500" placeholder="Note" class="plan-gift-note" aria-label="Gift note"></span>
+      <span class="setting-actions"><button class="btn sm billing-gift-compute">Gift once</button></span>`)}
+    ${giftRows}
     ${computePrice ? planRow('markup', 'Markup', `Over what providers charge, for everything this organization's ${siteName()} credits pay for. Applies from now on. Empty: the default, ${computePrice.defaultMarkupPercent}%.`, `<span class="setting-value">
       <input id="billing-compute-markup" type="number" min="0" max="1000" step="1" value="${computePrice.markupPercent ?? ''}" placeholder="${esc(computePrice.defaultMarkupPercent)}" class="plan-gift-count" aria-label="Compute markup"><span class="setting-muted">%</span></span>
       <span class="setting-actions"><button class="btn sm billing-compute-markup">Save</button></span>`) : ''}
@@ -37441,11 +37454,22 @@ async function hydratePlanAndBilling(organizationId, box = $('#org-plan')) {
     if (!confirm('Remove the gifted plan?')) return;
     await post('gift', { plan: null }); toast('Gift removed');
   });
-  act('.billing-gift-packs', async (button) => {
-    const kind = button.dataset.kind;
-    const packs = Number(box.querySelector(kind === 'compute' ? '#billing-gift-compute' : '#billing-gift-packs').value);
+  act('.billing-gift-packs', async () => {
+    const packs = Number(box.querySelector('#billing-gift-packs').value);
     if (!Number.isInteger(packs) || packs < 0 || packs > 1000) throw new Error('Enter a whole number from 0 to 1000');
-    await post(kind === 'compute' ? 'gift-compute' : 'gift-storage', { packs }); toast(packs ? 'Packs gifted' : 'Gifted packs removed');
+    await post('gift-storage', { packs }); toast(packs ? 'Packs gifted' : 'Gifted packs removed');
+  });
+  // $10 packs are gifted once: each Gift once is a new gift.
+  act('.billing-gift-compute', async () => {
+    const packs = Number(box.querySelector('#billing-gift-compute').value);
+    const note = box.querySelector('#billing-gift-compute-note')?.value.trim() || undefined;
+    if (!Number.isInteger(packs) || packs < 1 || packs > 1000) throw new Error('Enter a whole number from 1 to 1000');
+    if (!confirm(`Gift ${packs} × $10 pack${packs === 1 ? '' : 's'} (${planDollars(packs * 10_000_000)} of credits) once? They expire after 12 months.`)) return;
+    await post('gift-compute', { packs, ...(note ? { note } : {}) }); toast(`${packs} × $10 gifted once`);
+  });
+  act('.billing-gift-compute-remove', async (button) => {
+    if (!confirm('Take this gift back? Only what it has left is removed; what it already paid for stays paid.')) return;
+    await post('gift-compute-remove', { id: button.dataset.id }); toast('Gift removed');
   });
   act('.billing-compute-markup', async () => {
     const value = box.querySelector('#billing-compute-markup').value.trim();

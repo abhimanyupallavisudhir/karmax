@@ -73,7 +73,7 @@ describe('spent compute credit', () => {
     expect(inbox[0]!.subject).toMatchObject({ stage: 'hibernated', computers: 1 });
     expect(inbox[0]!.urgency).toBe('critical');
     // A pack: nothing is spent any more, and the notices are withdrawn.
-    await f.store.setComputePackGift(f.organization.id, 1, 'operator');
+    await f.store.grantComputeGift({ organizationId: f.organization.id, packs: 1, grantedBy: 'operator', at: T + 3 * DAY });
     await notifyComputeCredit(f.deps, T + 3 * DAY + 10 * 60_000);
     expect(await f.store.listInbox('owner', f.organization.id)).toHaveLength(0);
     expect(await f.store.kvGet(`compute-spent:${f.organization.id}`)).toBeUndefined();

@@ -66,6 +66,7 @@ describe('managed compute API', () => {
     expect(routeCapability('PUT', '/api/settings/managed-compute/e2b')).toBe('settings:write');
     expect(routeCapability('POST', '/api/settings/managed-compute/e2b/test')).toBe('settings:write');
     expect(routeCapability('POST', `/api/organizations/${organizationId}/subscription/gift-compute`)).toBe('subscription:gift');
+    expect(routeCapability('POST', `/api/organizations/${organizationId}/subscription/gift-compute-remove`)).toBe('subscription:gift');
     expect(routeCapability('POST', `/api/organizations/${organizationId}/subscription/compute-packs`)).toBe('payment:write');
     for (const action of ['credit', 'credit-preview', 'credit-cancel', 'preview', 'pay'])
       expect(routeCapability('POST', `/api/organizations/${organizationId}/subscription/${action}`)).toBe('payment:write');

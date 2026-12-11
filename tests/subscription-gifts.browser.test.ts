@@ -14,6 +14,7 @@ import { WorldRegistry } from '../src/world/registry.js';
 import { Overlays } from '../src/store/overlays.js';
 import { findFreePortFrom } from '../src/util/ports.js';
 import { FakeSubscriptionProvider, SubscriptionBillingService } from '../src/billing/subscriptions.js';
+import { computeCredit, prepaidExpiry } from '../src/world/managed-compute.js';
 import { IdentityService } from '../src/auth/identity.js';
 
 it('gifts, changes, and removes plans from the organization billing screen through the real API', async () => {
@@ -67,13 +68,23 @@ it('gifts, changes, and removes plans from the organization billing screen throu
     await plan.locator('[data-limit="storage"]').filter({ hasText: 'of 310 GB' }).waitFor();
     await plan.getByRole('button', { name: /^Storage credits/ }).click();
     expect(await plan.locator('#plan-info-storage').innerText()).toMatch(/110 GB\s+with Team\s+200 GB\s+2 × 100 GB packs · gifted/);
-    await page.getByRole('spinbutton', { name: 'Gifted compute packs' }).fill('1');
-    await plan.locator('.billing-gift-packs[data-kind="compute"]').click();
-    await expect.poll(async () => (await store.organizationEntitlements(recipient.id)).giftedComputePacks).toBe(1);
-    expect((await store.organizationEntitlements(recipient.id)).computeCreditMicros).toBe(13_000_000 + 10_000_000);
+    // $10 packs are gifted once: prepaid credit like bought packs, shown with its expiry and "gifted".
+    await page.getByRole('spinbutton', { name: '$10 packs to gift once' }).fill('3');
+    await page.getByRole('textbox', { name: 'Gift note' }).fill('Welcome');
+    await plan.locator('.billing-gift-compute').click();
+    await expect.poll(async () => (await computeCredit(store, recipient.id)).topUpMicros).toBe(30_000_000);
+    // The month's own credit is the plan's alone: nothing renews.
+    expect((await store.organizationEntitlements(recipient.id)).computeCreditMicros).toBe(13_000_000);
+    const [gift] = (await store.computeTopUps(recipient.id)).filter((row) => row.kind === 'gift');
+    expect(gift).toMatchObject({ packs: 3, amountCents: 0, state: 'paid', note: 'Welcome', kind: 'gift' });
+    expect(gift!.expiresAt).toBe(prepaidExpiry(gift!.settledAt!));
     expect(provider.calls).toHaveLength(0);
-    // The card re-renders after each save; typing before that is thrown away.
-    await expect.poll(() => plan.locator('.billing-gift-packs[data-kind="compute"]').isEnabled()).toBe(true);
+    await plan.locator('.plan-gift-grant').filter({ hasText: '3 × $10 · gifted' }).filter({ hasText: '$30.00 left · expires' }).waitFor();
+    // Taking it back removes only what it has left.
+    await plan.locator('.billing-gift-compute-remove').click();
+    await expect.poll(async () => (await store.computeTopUps(recipient.id)).find((row) => row.id === gift!.id)?.revokedAt).toBeGreaterThan(0);
+    await expect.poll(async () => (await computeCredit(store, recipient.id)).topUpMicros).toBe(0);
+    await expect.poll(() => plan.locator('.plan-gift-grant').count()).toBe(0);
     // The organization's compute markup: from now on, and empty goes back to the default.
     expect(await page.getByRole('spinbutton', { name: 'Compute markup' }).getAttribute('placeholder')).toBe('100');
     await page.getByRole('spinbutton', { name: 'Compute markup' }).fill('30');

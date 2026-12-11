@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import crypto from 'node:crypto';
 import { PaddleSubscriptionProvider, type PaddleRuntimeConfig } from '../src/billing/paddle.js';
 import { SubscriptionBillingService } from '../src/billing/subscriptions.js';
+import { computeCredit } from '../src/world/managed-compute.js';
 import { Store } from '../src/store/db.js';
 
 // Every plan path an owner takes, end to end: the real billing service and
@@ -213,17 +214,20 @@ describe('every plan path against a faithful Paddle', () => {
       // A better gifted plan wins; packs paid and gifted add up.
       await billing.gift(org.id, 'team', 'user:operator', k('gift'), 3);
       await billing.giftStoragePacks(org.id, 2, 'user:operator', k('gift-storage'));
+      // Gifted $10 packs are one-time credit beside the plan's monthly credit.
       await billing.giftComputePacks(org.id, 1, 'user:operator', k('gift-compute'));
       expect(await plan()).toMatchObject({ plan: 'team', storagePacks: 1, giftedStoragePacks: 2, storageQuotaBytes: 400 * GIB,
-        computeCreditMicros: 20_000_000, seatLimit: 3 });
+        computeCreditMicros: 10_000_000, seatLimit: 3 });
+      expect((await computeCredit(store, org.id)).topUpMicros).toBe(10_000_000);
       expect(await state()).toMatchObject({ billedPlan: 'individual', billedMonthlyPriceCents: 1_300, teamSeats: { total: 3, gifted: 3 } });
       // A gift never stops the subscription it sits beside, nor is cancelled by it.
       await billing.cancel(org.id, k('cancel'));
       await deliver(paddle.notify('subscription.canceled', 'sub_paid', { status: 'canceled' }));
       expect(await plan()).toMatchObject({ plan: 'team', storagePacks: 0, giftedStoragePacks: 2, storageQuotaBytes: 300 * GIB });
-      // The gift removed: Free, but gifted packs stay until the operator sets them to 0.
+      // The gift removed: Free, but gifted packs stay (storage until set to 0, credit until used or expired).
       await billing.gift(org.id, null, 'user:operator', k('ungift'));
-      expect(await plan()).toMatchObject({ plan: 'free', seatLimit: null, storageQuotaBytes: 205 * GIB, computeCreditMicros: 10_000_000 });
+      expect(await plan()).toMatchObject({ plan: 'free', seatLimit: null, storageQuotaBytes: 205 * GIB, computeCreditMicros: 0 });
+      expect((await computeCredit(store, org.id)).topUpMicros).toBe(10_000_000);
     } finally { await store.close(); }
   });
 });

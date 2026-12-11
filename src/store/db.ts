@@ -115,12 +115,15 @@ import {
 import { resourceDriver } from '../domain/resource-drivers.js';
 import {
   COMPUTE_MARKUP_MAX_PERCENT,
+  COMPUTE_PACK,
   COMPUTE_PRICE_MULTIPLIER,
   computeChargeMicros,
   type ComputePriceChange,
   EntitlementError,
   isHostedPlanId,
   organizationEntitlements,
+  prepaidExpiry,
+  MAX_GIFTED_COMPUTE_PACKS,
   type HostedPlanId,
   type OrganizationEntitlements,
   usageChargeMicros,
@@ -485,6 +488,7 @@ export class Store {
     (await this.migrateSavedViews());
     (await this.migrateSharedSettings());
     (await this.migrateSettingsOwnedConfig());
+    (await this.migrateMonthlyComputeGifts());
     (await this.paymentTransaction(async () => {
       if ((await this.kvGet('migration:unique-card-names'))) return;
       const rows = (await this.db.prepare(`SELECT c.id, c.label, c.scope, c.scopeId, p.organizationId
@@ -696,6 +700,44 @@ export class Store {
   /** The summaries of agents' steps and the triggers that keep them. Boot
    * counts nothing: a task from before them is only named pending, and is
    * counted when it is read or by `countPendingSteps`, whichever is first. */
+  /** Gifted compute packs became one-time (owner, 2026-12-11; wiki
+   * features/managed-compute § Gifted packs). Each monthly gift still in
+   * force keeps this month's credit until the month ends, and at that reset
+   * (the next UTC month's start) its amount is granted once as gifted $10
+   * packs, expiring 12 months later; the monthly renewal stops there. The
+   * amount is the gift's own unless MONTHLY_COMPUTE_GIFT_CONVERSIONS names
+   * another (0: none). One audit row per organization
+   * (`subscription.gift-compute-converted`) and one line with the counts.
+   * Converted gifts have `endsAt`, so a second boot finds nothing to do. */
+  async migrateMonthlyComputeGifts(now = Date.now(), conversions: Readonly<Record<string, number>> = MONTHLY_COMPUTE_GIFT_CONVERSIONS): Promise<{ organizations: number; packs: number } | undefined> {
+    const summary = await this.db.transaction(async () => {
+      (await this.db.lock('store-migration'));
+      const rows = (await this.db.prepare('SELECT organizationId, packs, grantedBy, grantedAt FROM compute_pack_gifts WHERE endsAt IS NULL ORDER BY organizationId')
+        .all()) as Array<{ organizationId: string; packs: number | string; grantedBy: string; grantedAt: number | string }>;
+      if (!rows.length) return undefined;
+      const date = new Date(now);
+      const reset = Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + 1, 1);
+      let packs = 0;
+      for (const row of rows) {
+        const monthly = Number(row.packs);
+        const granted = Math.min(MAX_GIFTED_COMPUTE_PACKS, Math.max(0, Math.floor(conversions[row.organizationId] ?? monthly)));
+        const gift = granted > 0 ? await this.grantComputeGift({ organizationId: row.organizationId, packs: granted, grantedBy: row.grantedBy,
+          note: `Your monthly gift of ${monthly} $10 packs, once`, requestKey: 'monthly-gift-conversion', at: now, startsAt: reset }) : undefined;
+        (await this.db.prepare('UPDATE compute_pack_gifts SET endsAt=? WHERE organizationId=? AND endsAt IS NULL').run(reset, row.organizationId));
+        (await this.db.prepare('INSERT INTO audit_log (ts, principalId, action, scopeKey, detail) VALUES (?, ?, ?, ?, ?)').run(now, 'system:migration',
+          'subscription.gift-compute-converted', `organization:${row.organizationId}`, JSON.stringify({
+            monthlyPacks: monthly, monthlyGrantedBy: row.grantedBy, monthlyGrantedAt: Number(row.grantedAt), monthlyEndsAt: reset,
+            grantedPacks: granted, ...(gift ? { giftId: gift.id, startsAt: reset, expiresAt: gift.expiresAt } : {}) })));
+        this.notifyOrganizationEntitlementsChanged(row.organizationId);
+        packs += granted;
+      }
+      return { organizations: rows.length, packs, reset };
+    });
+    if (!summary) return undefined;
+    console.log(`[karmax] Gifted compute packs are one-time now: ${summary.organizations} monthly gift${summary.organizations === 1 ? '' : 's'} end on ${new Date(summary.reset).toISOString().slice(0, 10)}, replaced then by ${summary.packs} one-time $10 pack${summary.packs === 1 ? '' : 's'} (audit: subscription.gift-compute-converted).`);
+    return { organizations: summary.organizations, packs: summary.packs };
+  }
+
   private async migrateAgentSteps(): Promise<void> {
     await this.db.exec(AGENT_STEP_TABLES);
     // What each world used at most: Auto sizes new tasks from it (store/world-usage.ts).
@@ -1920,6 +1962,10 @@ export class Store {
     if (!giftCols.some((c) => c.name === 'seats'))
       (await this.db.exec('ALTER TABLE subscription_gifts ADD COLUMN seats INTEGER'));
     (await this.migrateGiftSeats());
+    // Monthly compute gifts end at a month's start (migrateMonthlyComputeGifts).
+    const computeGiftCols = (await this.db.prepare('PRAGMA table_info(compute_pack_gifts)').all()) as { name: string }[];
+    if (!computeGiftCols.some((c) => c.name === 'endsAt'))
+      (await this.db.exec('ALTER TABLE compute_pack_gifts ADD COLUMN endsAt INTEGER'));
     const policyAcceptanceCols = (await this.db.prepare('PRAGMA table_info(policy_acceptances)').all()) as { name: string }[];
     if (!policyAcceptanceCols.some((c) => c.name === 'organizationId'))
       (await this.db.exec('ALTER TABLE policy_acceptances ADD COLUMN organizationId TEXT'));
@@ -1946,7 +1992,7 @@ export class Store {
     const topUpCols = (await this.db.prepare('PRAGMA table_info(compute_topups)').all()) as { name: string }[];
     for (const [name, type] of [['kind', 'TEXT'], ['packs', 'INTEGER'], ['expiresAt', 'INTEGER'], ['requestKey', 'TEXT'],
       ['requestedBy', 'TEXT'], ['method', 'TEXT'], ['checkoutUrl', 'TEXT'], ['taxCents', 'INTEGER'], ['totalCents', 'INTEGER'],
-      ['expiredMicros', 'INTEGER']] as const)
+      ['expiredMicros', 'INTEGER'], ['note', 'TEXT'], ['revokedAt', 'INTEGER'], ['revokedBy', 'TEXT']] as const)
       if (!topUpCols.some((c) => c.name === name)) (await this.db.exec(`ALTER TABLE compute_topups ADD COLUMN ${name} ${type}`));
     (await this.db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_compute_topups_request
       ON compute_topups(organizationId, requestKey) WHERE requestKey IS NOT NULL`));
@@ -2906,15 +2952,64 @@ export class Store {
     return this.packGift('storage_pack_gifts', organizationId);
   }
 
-  /** Compute packs the operator gifted, independent of billing. */
-  async computePackGift(organizationId: string): Promise<{ packs: number; grantedBy: string; grantedAt: number } | null> {
-    return this.packGift('compute_pack_gifts', organizationId);
+  /** A monthly compute gift from before gifts were one-time (wiki
+   * features/managed-compute § Gifted packs), while it still counts: until
+   * `endsAt`, the start of the month whose one-time grant replaced it. */
+  async computePackGift(organizationId: string, now = Date.now()): Promise<{ packs: number; grantedBy: string; grantedAt: number; endsAt?: number } | null> {
+    const row = (await this.db.prepare('SELECT packs, grantedBy, grantedAt, endsAt FROM compute_pack_gifts WHERE organizationId=? AND (endsAt IS NULL OR endsAt>?)')
+      .get(organizationId, now)) as { packs: number | string; grantedBy: string; grantedAt: number | string; endsAt: number | string | null } | undefined;
+    return row ? { packs: Number(row.packs), grantedBy: row.grantedBy, grantedAt: Number(row.grantedAt),
+      ...(row.endsAt != null ? { endsAt: Number(row.endsAt) } : {}) } : null;
   }
 
-  private async packGift(table: 'storage_pack_gifts' | 'compute_pack_gifts', organizationId: string) {
+  private async packGift(table: 'storage_pack_gifts', organizationId: string) {
     const row = (await this.db.prepare(`SELECT packs, grantedBy, grantedAt FROM ${table} WHERE organizationId=?`)
       .get(organizationId)) as { packs: number | string; grantedBy: string; grantedAt: number | string } | undefined;
     return row ? { packs: Number(row.packs), grantedBy: row.grantedBy, grantedAt: Number(row.grantedAt) } : null;
+  }
+
+  /** The operator gifts `packs` $10 packs once (wiki features/managed-compute
+   * § Gifted packs): prepaid credit like bought packs, with the same expiry
+   * and place in the spend order, recorded as gifted (who, when, note), with
+   * no charge. `startsAt` (default now) is when it counts from; a request key
+   * makes a retry return the same gift. */
+  async grantComputeGift(input: { organizationId: string; packs: number; grantedBy: string; note?: string; requestKey?: string;
+    at?: number; startsAt?: number }): Promise<ComputeTopUp> {
+    return this.db.transaction(async () => {
+      const { organizationId, packs } = input;
+      if (!Number.isSafeInteger(packs) || packs < 1 || packs > MAX_GIFTED_COMPUTE_PACKS)
+        throw new Error(`gifted $10 packs must be a whole number from 1 to ${MAX_GIFTED_COMPUTE_PACKS}`);
+      if (!(await this.getOrganization(organizationId))) throw new Error(`no organization ${organizationId}`);
+      if (input.requestKey) {
+        const prior = await this.computeTopUpByRequest(organizationId, input.requestKey);
+        if (prior) return prior;
+      }
+      const at = input.at ?? Date.now(), startsAt = input.startsAt ?? at;
+      const note = input.note?.trim().slice(0, 500) || null;
+      const id = newId('gift');
+      (await this.db.prepare(`INSERT INTO compute_topups (id, organizationId, state, creditMicros, amountCents, requestedAt, settledAt,
+        kind, packs, expiresAt, requestKey, requestedBy, note) VALUES (?, ?, 'paid', ?, 0, ?, ?, 'gift', ?, ?, ?, ?, ?)`)
+        .run(id, organizationId, packs * COMPUTE_PACK.creditMicros, at, startsAt, packs, prepaidExpiry(startsAt),
+          input.requestKey ?? null, input.grantedBy, note));
+      this.notifyOrganizationEntitlementsChanged(organizationId);
+      return (await this.computeTopUps(organizationId)).find((row) => row.id === id)!;
+    });
+  }
+
+  /** The operator takes a gift back: from `at` on it covers nothing, so it
+   * loses only what it had left then; what it already paid for stays paid. */
+  async removeComputeGift(organizationId: string, id: string, removedBy: string, at = Date.now()): Promise<ComputeTopUp> {
+    return this.db.transaction(async () => {
+      const gift = (await this.computeTopUps(organizationId)).find((row) => row.id === id && row.kind === 'gift');
+      if (!gift) throw new Error('gift not found');
+      if (gift.revokedAt === undefined) {
+        (await this.db.lock(`usage:${organizationId}`));
+        (await this.db.prepare("UPDATE compute_topups SET revokedAt=?, revokedBy=? WHERE id=? AND kind='gift' AND revokedAt IS NULL")
+          .run(at, removedBy, id));
+        this.notifyOrganizationEntitlementsChanged(organizationId);
+      }
+      return (await this.computeTopUps(organizationId)).find((row) => row.id === id)!;
+    });
   }
 
   /** Start `userId`'s free trial in `organizationId`, unless that person has
@@ -2938,11 +3033,6 @@ export class Store {
    * SubscriptionBillingService.giftStoragePacks is the caller. */
   async setStoragePackGift(organizationId: string, packs: number, grantedBy: string): Promise<void> {
     await this.setPackGift('storage_pack_gifts', organizationId, packs, grantedBy);
-  }
-
-  /** Gift `packs` compute packs (0 removes the gift). */
-  async setComputePackGift(organizationId: string, packs: number, grantedBy: string): Promise<void> {
-    await this.setPackGift('compute_pack_gifts', organizationId, packs, grantedBy);
   }
 
   /** The operator's changes to an organization's compute price, oldest
@@ -3003,7 +3093,7 @@ export class Store {
     });
   }
 
-  private async setPackGift(table: 'storage_pack_gifts' | 'compute_pack_gifts', organizationId: string, packs: number, grantedBy: string): Promise<void> {
+  private async setPackGift(table: 'storage_pack_gifts', organizationId: string, packs: number, grantedBy: string): Promise<void> {
     await this.db.transaction(async () => {
       if (!Number.isSafeInteger(packs) || packs < 0) throw new Error('gifted packs must be a non-negative integer');
       if (!(await this.getOrganization(organizationId))) throw new Error(`no organization ${organizationId}`);
@@ -13448,6 +13538,12 @@ export function isManagedComputePool(pool: { id: string; organizationId: string;
   return pool.mode === 'managed' && pool.id === `${pool.organizationId}:tavya-${pool.provider}`;
 }
 
+/** How each monthly compute gift converts (migrateMonthlyComputeGifts):
+ * packs granted once at its next reset, where it differs from the monthly
+ * amount (0: none). Decided per organization; see wiki
+ * features/managed-compute § Gifted packs. */
+export const MONTHLY_COMPUTE_GIFT_CONVERSIONS: Readonly<Record<string, number>> = Object.freeze({});
+
 export interface ComputeTopUp {
   id: string; organizationId: string;
   /** charging: written, the provider not yet answered; uncertain: the answer
@@ -13456,8 +13552,9 @@ export interface ComputeTopUp {
   state: 'charging' | 'uncertain' | 'pending' | 'paid' | 'failed';
   creditMicros: number; amountCents: number; subscriptionId?: string; transactionId?: string; error?: string;
   requestedAt: number; settledAt?: number;
-  /** auto: bought by auto top-up; manual: credit packs an owner bought. */
-  kind: 'auto' | 'manual';
+  /** auto: bought by auto top-up; manual: credit packs an owner bought;
+   * gift: packs the operator gave (no charge; requestedBy gave them). */
+  kind: 'auto' | 'manual' | 'gift';
   packs: number;
   /** When its unused credit expires; none for credit bought before credit expired. */
   expiresAt?: number;
@@ -13471,6 +13568,11 @@ export interface ComputeTopUp {
   totalCents?: number;
   /** Credit it still held when it expired (recorded once that month closed). */
   expiredMicros?: number;
+  /** A gift's note from the operator. */
+  note?: string;
+  /** A gift taken back: from then on it covers nothing (who did it: revokedBy). */
+  revokedAt?: number;
+  revokedBy?: string;
 }
 
 function computeTopUpRow(row: Record<string, unknown>): ComputeTopUp {
@@ -13480,10 +13582,11 @@ function computeTopUpRow(row: Record<string, unknown>): ComputeTopUp {
     creditMicros: Number(row.creditMicros), amountCents: Number(row.amountCents), subscriptionId: optionalString(row.subscriptionId),
     transactionId: optionalString(row.transactionId), error: optionalString(row.error),
     requestedAt: Number(row.requestedAt), settledAt: optionalNumber(row.settledAt),
-    kind: row.kind === 'manual' ? 'manual' : 'auto', packs: Number(row.packs ?? 0) || Math.max(1, Math.round(Number(row.amountCents) / 1_000)),
+    kind: row.kind === 'manual' || row.kind === 'gift' ? row.kind : 'auto', packs: Number(row.packs ?? 0) || Math.max(1, Math.round(Number(row.amountCents) / 1_000)),
     expiresAt: optionalNumber(row.expiresAt), requestKey: optionalString(row.requestKey), requestedBy: optionalString(row.requestedBy),
     method: row.method === 'checkout' ? 'checkout' : 'saved', checkoutUrl: optionalString(row.checkoutUrl),
-    taxCents: optionalNumber(row.taxCents), totalCents: optionalNumber(row.totalCents), expiredMicros: optionalNumber(row.expiredMicros) };
+    taxCents: optionalNumber(row.taxCents), totalCents: optionalNumber(row.totalCents), expiredMicros: optionalNumber(row.expiredMicros),
+    note: optionalString(row.note), revokedAt: optionalNumber(row.revokedAt), revokedBy: optionalString(row.revokedBy) };
 }
 
 /** How long after its end a compute hold still counts when the provider has

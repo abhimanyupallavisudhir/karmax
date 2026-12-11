@@ -138,10 +138,13 @@ describe('Plan & billing', () => {
   it('lets only an owner change the plan, and shows the operator\'s gifts folded away', () => {
     const member = markup(entitlements(), status({ canManage: false }));
     expect(member).toMatch(/billing-checkout" data-plan="individual" disabled/);
-    const operator = markup(entitlements(), status({ canGift: true, gift: { plan: 'team' }, giftedComputePacks: 2 }));
+    const operator = markup(entitlements(), status({ canGift: true, gift: { plan: 'team' } }));
     expect(operator).toContain('<details class="plan-operator">');
-    expect(operator).toContain('id="billing-gift-compute"');
-    expect(operator).toMatch(/value="2" class="plan-gift-count" aria-label="Gifted compute packs"/);
+    // $10 packs are gifted once: a count and a note, and each gift a new one.
+    expect(operator).toMatch(/id="billing-gift-compute" type="number" min="1" max="1000" step="1" value="1" class="plan-gift-count" aria-label="\$10 packs to gift once"/);
+    expect(operator).toContain('aria-label="Gift note"');
+    expect(text(operator)).toContain('Gift once');
+    expect(info(operator, 'gift-compute')).toMatch(/Given once, not monthly/);
     // A gifted plan is not for sale.
     expect(operator).not.toContain('billing-checkout');
     // The organization's compute markup: empty is the default, which the placeholder shows.
@@ -258,8 +261,30 @@ describe('Plan & billing', () => {
       status({ canGift: true, gift: { plan: 'team', seats: 4 } }));
     expect(operator).toMatch(/id="billing-gift-seats"[^>]*value="4"/);
     expect(text(operator)).toContain('100 GB packs');
-    expect(text(operator)).toContain('Monthly credits');
+    expect(text(operator)).toContain('$10 packs');
+    expect(text(operator)).not.toContain('Monthly credits');
     expect(markup(entitlements(), status({ canGift: true, gift: { plan: 'individual' } }))).toMatch(/id="billing-gift-seats"[^>]*hidden/);
+  });
+
+  it('shows gifted one-time packs like bought ones: amount, expiry, gifted; and the operator can take each back', () => {
+    const paid = entitlements({ plan: 'individual', planName: 'Individual', computeCreditMicros: 5_000_000, includedComputeCreditMicros: 5_000_000,
+      compute: { usedMicros: 1_000_000, heldMicros: 0, creditMicros: 5_000_000, topUpMicros: 40_000_000, from: Date.UTC(2026, 11, 1), to: Date.UTC(2027, 0, 1),
+        providers: ['e2b'], byProvider: [] } });
+    const prepaid = { balanceMicros: 40_000_000, nextExpiry: { at: Date.UTC(2027, 5, 3), micros: 10_000_000 },
+      grants: [{ id: 'topup_1', kind: 'manual', packs: 1, creditMicros: 10_000_000, settledAt: Date.UTC(2026, 5, 3), expiresAt: Date.UTC(2027, 5, 3), leftMicros: 10_000_000 },
+        { id: 'gift_1', kind: 'gift', packs: 3, creditMicros: 30_000_000, settledAt: Date.UTC(2026, 11, 11), expiresAt: Date.UTC(2027, 11, 11), leftMicros: 30_000_000,
+          note: 'Welcome', grantedBy: 'user:operator' }],
+      upcoming: [{ id: 'gift_2', kind: 'gift', packs: 30, creditMicros: 300_000_000, settledAt: Date.UTC(2099, 0, 1), expiresAt: Date.UTC(2100, 0, 1), leftMicros: 300_000_000 }] };
+    const owner = markup(paid, status({ plan: 'individual', billedPlan: 'individual', status: 'active', prepaid }));
+    const credits = info(owner, 'compute');
+    expect(credits).toMatch(/Packs \$40\.00 left \$10\.00 expires Jun 3, 2027 \$30\.00 gifted · expires Dec 11, 2027 \$300\.00 from Jan 1, 2099 · gifted · expires Jan 1, 2100/);
+    expect(credits).not.toMatch(/a month/);
+    // Owners see no operator controls; the operator sees each gift with Remove.
+    expect(owner).not.toContain('billing-gift-compute-remove');
+    const operator = markup(paid, status({ plan: 'individual', billedPlan: 'individual', status: 'active', prepaid, canGift: true }));
+    expect(operator).toMatch(/data-gift="gift_1"[\s\S]*title="Welcome · by user:operator"[\s\S]*3 × \$10 · Dec 11, 2026[\s\S]*\$30\.00 left · expires Dec 11, 2027[\s\S]*billing-gift-compute-remove" data-id="gift_1"/);
+    expect(operator).toMatch(/30 × \$10 · from Jan 1, 2099/);
+    expect(operator).not.toContain('data-gift="topup_1"');
   });
 
   it('folds what is behind each figure out beneath its row instead of a tooltip, and keeps it open across re-renders', () => {
@@ -268,7 +293,8 @@ describe('Plan & billing', () => {
       compute: { usedMicros: 6_000_000, heldMicros: 500_000, creditMicros: 15_000_000, from: Date.UTC(2026, 10, 1), to: Date.UTC(2026, 11, 1),
         providers: ['e2b'], includedModel: 'x/model', byProvider: [{ provider: 'e2b', usedMicros: 3_000_000 }, { provider: 'openrouter', usedMicros: 2_000_000 },
           { provider: 'gateway:claude', usedMicros: 500_000 }, { provider: 'composio', usedMicros: 500_000 }] } });
-    const state = status({ plan: 'individual', billedPlan: 'individual', status: 'active', computePacks: 1 });
+    const state = status({ plan: 'individual', billedPlan: 'individual', status: 'active', computePacks: 1,
+      monthlyComputeGift: { packs: 1, endsAt: Date.UTC(2026, 11, 1) } });
     const html = markup(paid, state);
     // No tooltips in the limits: each label is a button that folds its row's details out.
     const limits = html.slice(html.indexOf('plan-limits'));
@@ -278,7 +304,9 @@ describe('Plan & billing', () => {
     // Credits pay for computers, agents on included models and what agents buy through tavya.
     const credits = info(html, 'compute');
     expect(credits).toMatch(/Pays for Computers tavya runs for you \(E2B\) Agents on tavya’s included models What agents buy through tavya: images, video, speech, apps/);
-    expect(credits).toMatch(/\$5\.00 with Individual \$10\.00 1 × monthly \$10 pack \$10\.00 gifted a month/);
+    // A monthly gift from before gifts were one-time shows for its last month only.
+    expect(credits).toMatch(/\$5\.00 with Individual \$10\.00 1 × monthly \$10 pack \$10\.00 gifted · until Nov 30/);
+    expect(credits).not.toMatch(/a month/);
     expect(credits).toMatch(/Used \$3\.00 computers \$2\.50 agents and models \$0\.50 apps and media \$0\.50 held for work running now/);
     expect(credits).toMatch(/Renews Dec 1/);
     expect(info(html, 'agents')).toContain('How many agents can work at the same time.');
@@ -341,7 +369,9 @@ describe('Plan & billing', () => {
         status({ plan: 'team', billedPlan: 'free', status: 'past_due', access: 'active', gift: { plan: 'team', seats: 2 }, graceEndsAt,
           teamSeats: { total: 3, used: 2, gifted: 2, paid: 1, included: 2, limit: 3, autoBill: false, priceCents: 500 },
           monthlyComputePacks: 22, monthlyComputePacksUntil: Date.UTC(2027, 0, 3, 13, 34), billedMonthlyPriceCents: 22_500,
-          prepaid: { balanceMicros: 18_000_000, nextExpiry: { at: Date.UTC(2027, 10, 9), micros: 8_000_000 } },
+          prepaid: { balanceMicros: 18_000_000, nextExpiry: { at: Date.UTC(2027, 10, 9), micros: 8_000_000 },
+            grants: [{ id: 'a', kind: 'manual', packs: 1, creditMicros: 10_000_000, settledAt: Date.UTC(2026, 10, 9), expiresAt: Date.UTC(2027, 10, 9), leftMicros: 8_000_000 },
+              { id: 'b', kind: 'auto', packs: 1, creditMicros: 10_000_000, settledAt: Date.UTC(2026, 11, 2), expiresAt: Date.UTC(2027, 11, 2), leftMicros: 10_000_000 }] },
           organizationId: 'org_1' }));
       } finally { vi.useRealTimers(); }
     };
@@ -350,7 +380,7 @@ describe('Plan & billing', () => {
     expect(text(pastDue(graceEndsAt + 60_000))).toContain('Payment failed. 1 seat and 22 monthly $10 packs stop until it is paid.');
     expect(html).toContain('class="btn sm primary billing-pay"');
     expect(info(html, 'compute')).toMatch(/22 × monthly \$10 packs · until Jan 3/);
-    expect(info(html, 'compute')).toMatch(/Packs \$18\.00 left \$8\.00 expires Nov 9/);
+    expect(info(html, 'compute')).toMatch(/Packs \$18\.00 left \$8\.00 expires Nov 9, 2027 \$10\.00 expires Dec 2, 2027/);
     expect(html).toContain('data-next-bill');
     expect(html).toContain('Payments are handled by Paddle; your bank may show &quot;Paddle&quot;.');
     const bill = { at: Date.UTC(2027, 0, 3, 13, 34), currency: 'USD', subtotalCents: 500, taxCents: 90, totalCents: 590,

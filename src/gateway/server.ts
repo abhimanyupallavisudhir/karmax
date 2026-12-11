@@ -398,7 +398,7 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   if (/^\/api\/organizations\/[^/]+\/artifacts$/.test(p)) return 'organization:read';
   if (/^\/api\/organizations\/[^/]+\/entitlements$/.test(p)) return 'organization:read';
   if (/^\/api\/organizations\/[^/]+\/subscription\/(?:status|next-bill)$/.test(p)) return 'organization:read';
-  if (/^\/api\/organizations\/[^/]+\/subscription\/(?:gift|gift-storage|gift-compute|compute-markup)$/.test(p)) return 'subscription:gift';
+  if (/^\/api\/organizations\/[^/]+\/subscription\/(?:gift|gift-storage|gift-compute|gift-compute-remove|compute-markup)$/.test(p)) return 'subscription:gift';
   if (/^\/api\/organizations\/[^/]+\/subscription\/(?:checkout|portal|change|cancel|resume|seats|sync-seats|storage-packs|compute-packs|auto-top-up|reconcile|credit|credit-preview|credit-cancel|preview|pay)$/.test(p))
     return 'payment:write';
   if (/^\/api\/organizations\/[^/]+\/payments\/stripe\/platform$/.test(p)) return read ? 'settings:read' : 'settings:write';
@@ -4142,7 +4142,7 @@ export class Gateway {
           queuedAgentRuns,
         });
       }
-      const subscription = p.match(/^\/api\/organizations\/([^/]+)\/subscription\/(status|next-bill|checkout|portal|change|cancel|resume|seats|sync-seats|storage-packs|compute-packs|auto-top-up|reconcile|credit|credit-preview|credit-cancel|preview|pay|gift|gift-storage|gift-compute|compute-markup)$/);
+      const subscription = p.match(/^\/api\/organizations\/([^/]+)\/subscription\/(status|next-bill|checkout|portal|change|cancel|resume|seats|sync-seats|storage-packs|compute-packs|auto-top-up|reconcile|credit|credit-preview|credit-cancel|preview|pay|gift|gift-storage|gift-compute|gift-compute-remove|compute-markup)$/);
       if (subscription) {
         const organizationId = subscription[1]!;
         const action = subscription[2]!;
@@ -4162,10 +4162,20 @@ export class Gateway {
           const entitlementsNow = await store.organizationEntitlements(organizationId);
           const prepaid = entitlementsNow.computeCreditMicros == null ? null
             : await prepaidCredit(store, organizationId, entitlementsNow.computeCreditMicros);
+          // Gifts that begin later (a monthly gift's one-time grant, at its reset).
+          const now = Date.now();
+          const upcoming = prepaid ? (await store.computeTopUps(organizationId))
+            .filter((row) => row.kind === 'gift' && row.state === 'paid' && (row.settledAt ?? 0) > now && row.revokedAt === undefined)
+            .map((row) => ({ id: row.id, kind: row.kind, packs: row.packs, creditMicros: row.creditMicros, settledAt: row.settledAt!,
+              ...(row.expiresAt ? { expiresAt: row.expiresAt } : {}), leftMicros: row.creditMicros, ...(row.note ? { note: row.note } : {}),
+              ...(canGift && row.requestedBy ? { grantedBy: row.requestedBy } : {}) })) : [];
           return this.json(res, 200, { ...(await billing.current(organizationId)), autoTopUp, credit,
             prepaid: prepaid ? { balanceMicros: prepaid.balanceMicros, ...(prepaid.nextExpiry ? { nextExpiry: prepaid.nextExpiry } : {}),
-              grants: prepaid.grants.filter((grant) => grant.leftMicros > 0).map(({ id, kind, packs, creditMicros, settledAt, expiresAt, leftMicros }) =>
-                ({ id, kind, packs, creditMicros, settledAt, ...(expiresAt ? { expiresAt } : {}), leftMicros })) } : null,
+              // Gifted packs show like bought ones (amount, expiry, gifted); the note and giver to the operator.
+              grants: prepaid.grants.filter((grant) => grant.leftMicros > 0).map(({ id, kind, packs, creditMicros, settledAt, expiresAt, leftMicros, note, grantedBy }) =>
+                ({ id, kind, packs, creditMicros, settledAt, ...(expiresAt ? { expiresAt } : {}), leftMicros,
+                  ...(kind === 'gift' && note ? { note } : {}), ...(kind === 'gift' && canGift && grantedBy ? { grantedBy } : {}) })),
+              upcoming } : null,
             canManage, canGift });
         }
         if (action === 'next-bill') {
@@ -4187,15 +4197,20 @@ export class Gateway {
             return this.json(res, 400, { error: error instanceof Error ? error.message : String(error) });
           }
         }
-        if (action === 'gift-storage' || action === 'gift-compute') {
+        if (action === 'gift-storage' || action === 'gift-compute' || action === 'gift-compute-remove') {
           try {
             const body = await this.body(req);
             const key = typeof req.headers['idempotency-key'] === 'string' ? req.headers['idempotency-key'] : '';
             const actor = actorPrincipal(callerIdentity.actor);
             const result = action === 'gift-storage' ? await billing.giftStoragePacks(organizationId, body.packs, actor, key)
-              : await billing.giftComputePacks(organizationId, body.packs, actor, key);
+              : action === 'gift-compute' ? await billing.giftComputePacks(organizationId, body.packs, actor, key, body.note)
+                : await billing.removeComputeGift(organizationId, body.id, actor, key);
+            const granted = (result as { granted?: { id: string } }).granted;
             await this.deps.authorization?.audit(actor, `subscription.${action}`, `organization:${organizationId}`,
-              { packs: body.packs, requestKey: key, ...identityAuditDetail(callerIdentity) });
+              { ...(action === 'gift-compute-remove' ? { id: body.id } : { packs: body.packs }),
+                ...(action === 'gift-compute' && body.note ? { note: body.note } : {}),
+                ...(granted ? { giftId: granted.id } : {}),
+                requestKey: key, ...identityAuditDetail(callerIdentity) });
             return this.json(res, 200, result);
           } catch (error) {
             return this.json(res, 400, { error: error instanceof Error ? error.message : String(error) });

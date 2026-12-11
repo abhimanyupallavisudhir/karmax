@@ -155,7 +155,7 @@ describe('compute credit', () => {
     expect(spent.message).toMatch(/^Out of credits: this month's \$5\.00 of tavya credits is used up\. Add credits or turn on auto top-up in Plan & billing \(\S+\/settings#settings-plan\), or connect your own E2B account/);
 
     // A gifted pack makes room again.
-    await f.store.setComputePackGift(f.organization.id, 1, 'operator');
+    await f.store.grantComputeGift({ organizationId: f.organization.id, packs: 1, grantedBy: 'operator' });
     await expect(assertComputeCredit(f.store, f.organization.id, 'e2b')).resolves.toBeUndefined();
   });
 
@@ -435,7 +435,7 @@ describe('out-of-compute notices', () => {
     const slug = (await f.store.getOrganization(f.organization.id))!.slug;
     expect(sent[0]!.text).toMatch(/\$5\.00 of its \$5\.00 of tavya credits[\s\S]*add credits, turn on auto top-up/);
     expect(sent[0]!.text).toContain(`Add credits: https://tavya.test/${slug}/settings#settings-plan`);
-    await f.store.setComputePackGift(f.organization.id, 1, 'operator');
+    await f.store.grantComputeGift({ organizationId: f.organization.id, packs: 1, grantedBy: 'operator' });
     await notifyComputeCredit(deps, Date.now() + 30 * 60_000);
     expect(await f.store.listInbox('owner', f.organization.id)).toHaveLength(0);
   });
