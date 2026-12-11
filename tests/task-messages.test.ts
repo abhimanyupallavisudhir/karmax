@@ -111,7 +111,7 @@ describe('task messages, mentions, notify and escalation (real Temporal + git, m
     const reply = (await view(handle)).messages.find((m: any) => m.author === 'agent-1');
     // Its own past (the source agent's conversation) first, then this task's
     // conversation as it happened, the other speakers labelled.
-    expect(reply.text).toMatch(/heard: user: The codeword is heron\..* \| agent: .*\| user: .*Do\..*\| user: Agent: What was the codeword\?/);
+    expect(reply.text).toMatch(/heard: user: The codeword is heron\..* \| agent: .*\| user: .*Do\..*\| user: Agent 0: What was the codeword\?/);
     expect(reply.text).toContain(`instructed: forked from task #${sourceNum}'s Agent`);
     await expect.poll(async () => (await h.store.eventsOfType(task.id, ['session.forked'])).map((e: any) => e.payload.from), { timeout: 10_000 })
       .toContainEqual({ taskId: source.id });

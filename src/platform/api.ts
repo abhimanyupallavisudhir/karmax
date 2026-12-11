@@ -168,7 +168,7 @@ import { continuesInNewTask, endedTaskAnswer, endedTaskAsk, forkConversation, fo
 import { EndedRunError } from './ended-run.js';
 import { forkFilesFor, sourceConversation } from '../world/fork-files.js';
 import { turnAgent } from '../agent/fork-at.js';
-import { AGENT_SELECTOR, MAIN_AGENT, agentSelector, conversationFor, isParticipantKey, nextAgentKey, participantLabel, selectorAgent } from '../domain/participants.js';
+import { AGENT_SELECTOR, MAIN_AGENT, agentSelector, conversationFor, isParticipantKey, nextAgentKey, participantLabel, participantLabels, selectorAgent, taskAgentKeys } from '../domain/participants.js';
 import type { CredentialBroker } from '../autonomy/broker.js';
 import type { ProjectResourceService } from '../world/resources.js';
 import { lifecycleReplacementKey } from './lifecycle-replacement.js';
@@ -8294,7 +8294,7 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName} would 
     const ask = authorizationAsk({
       ...(request.target.queueAfterApproval ? { start: by ? { by } : {} } : {}),
       task: options.it ? 'it' : named,
-      agent: `${options.it ? 'its' : `${named}'s`} ${participant ? participantLabel(participant) : 'agent'}`,
+      agent: `${options.it ? 'its' : `${named}'s`} ${participant ? participantLabel(participant, taskAgentKeys(task)) : 'agent'}`,
       ...(level ? { level } : {}), scope, projects, credentials, missingCapabilities: request.missingCapabilities,
       ...(scope === 'organization' ? { organization: (await this.deps.store.getOrganization(request.organizationId))?.name } : {}),
     });
@@ -9657,8 +9657,11 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     const read = await this.readWikiResolved(token, 'project', place.projectId, place.path, { mainline: true });
     const page = 'page' in read ? read.page as { content: string; revision?: string; labels?: string[]; kind?: string } : undefined;
     const exists = !!page && page.kind !== undefined;
-    const pages = this.notesPages(place.projectId, place.key);
-    if (!pages.some((listed) => listed.agent === place.agent)) pages.push({ agent: place.agent, label: participantLabel(place.agent), path: place.path });
+    const listed = this.notesPages(place.projectId, place.key);
+    if (!listed.some((page) => page.agent === place.agent)) listed.push({ agent: place.agent, label: participantLabel(place.agent), path: place.path });
+    // Named as the conversation names them: "Agent 0" beside an Agent 1.
+    const agents = [...taskAgentKeys(task), ...listed.map((page) => page.agent)];
+    const pages = listed.map((page) => ({ ...page, label: participantLabel(page.agent, agents) }));
     return { taskId: task.id, projectId: place.projectId, path: place.path, label: taskLabel(place.key), agent: place.agent,
       content: exists ? pageBodyOf(page!.content) : '', revision: exists ? page!.revision ?? '' : '', exists,
       longRunning: longRunningOn(task.params as Record<string, unknown> | undefined), ...(page?.labels ? { labels: page.labels } : {}), pages };
@@ -9709,7 +9712,7 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
         if (!ownAgent) {
           const who = caller?.principal?.startsWith('user:') && !(caller?.taskId && attempts.has(caller.taskId))
             ? await this.deps.store.userDisplayName(caller.principal.slice(5)).catch(() => undefined)
-            : caller?.taskId && attempts.has(caller.taskId) ? participantLabel(writer) : undefined;
+            : caller?.taskId && attempts.has(caller.taskId) ? participantLabel(writer, taskAgentKeys(task)) : undefined;
           await this.deps.store.kvSet(notesNoticeKey(task.id, place.agent), who || 'Someone');
         }
         // Open task pages re-read their Notes card (live updates).
@@ -9738,7 +9741,7 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     if (!view) return { role, session, messages: [] };
     // A shared conversation is the same thread for every agent, read as that agent reads it.
     if (view.participants) return { role, session,
-      messages: conversationFor(view.messages, isParticipantKey(role) ? role : MAIN_AGENT).map((m) => ({ ...m })) };
+      messages: conversationFor(view.messages, isParticipantKey(role) ? role : MAIN_AGENT, participantLabels(view.participants.map((p) => p.key))).map((m) => ({ ...m })) };
     const transcript = role === 'do' ? undefined : view.transcripts?.find((t) => t.role === role);
     return { role, session, messages: (transcript?.messages ?? view.messages).map((m) => ({ ...m })) };
   }
@@ -11270,9 +11273,9 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     if (!this.sharedConversation(task)) throw new ValidationError('this task predates stopping one agent; cancel the task instead');
     const participant = task.lastView?.participants?.find((candidate) => candidate.key === key);
     if (!participant) throw new ValidationError(`${key} is not an agent on this task`);
-    if (participant.state === 'idle') throw new ValidationError(`${participantLabel(key)} is not working`);
+    if (participant.state === 'idle') throw new ValidationError(`${participantLabel(key, taskAgentKeys(task))} is not working`);
     const ownAgent = caller.kind === 'agent' && caller.taskId === taskId ? (caller.participant ?? MAIN_AGENT) : undefined;
-    const from = ownAgent ? { author: `agent:${ownAgent}`, authorLabel: participantLabel(ownAgent) } : await this.speaker(caller);
+    const from = ownAgent ? { author: `agent:${ownAgent}`, authorLabel: participantLabel(ownAgent, taskAgentKeys(task)) } : await this.speaker(caller);
     const by = from.author ?? caller.principal;
     const byLabel = from.authorLabel;
     await (await this.workflowHandle(taskId, task)).signal('stopAgent', { key, by, ...(byLabel ? { byLabel } : {}) });

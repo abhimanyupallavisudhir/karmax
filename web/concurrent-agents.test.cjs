@@ -28,9 +28,9 @@ global.waitingText = (w) => `Waiting for ${w.kind}`;
 global.startingText = () => 'Starting agent';
 global.S = { user: { id: 'user-1' }, liveOutput: {}, taskEvents: [] };
 for (const fn of ['liveOutputFor', 'liveOutputsFor', 'liveTextOf', 'turnStartSeq', 'liveSpeaker', 'supersedesLiveOutput', 'liveBubbleRole', 'liveBubblesHtml',
-  'sharedConversation', 'participantLabelOf', 'stopAgentButton', 'activeAgentsHtml', 'landingTip', 'landingMark', 'biggerComputerFix', 'fixesHtml',
+  'sharedConversation', 'hasCalledAgents', 'participantLabelOf', 'stopAgentButton', 'activeAgentsHtml', 'landingTip', 'landingMark', 'biggerComputerFix', 'fixesHtml',
   'concurrentAgents', 'workingAgents', 'stoppableAgent', 'addressedAgent', 'composerStopTarget', 'composeRecipients', 'locateMentions', 'defaultRecipientFor',
-  'followupMentions', 'composerStopHtml', 'conversationPresence', 'setupStep', 'setupEnded', 'setupCause', 'setupPhaseText', 'liveSetup', 'liveSetupText', 'wireStopAgents', 'updateLiveBubble', 'patchLifecycleView']) eval(extractFn(fn));
+  'followupMentions', 'followupNewAgents', 'conversationAgents', 'recipientLabel', 'recipientChip', 'chippedText', 'composerStopHtml', 'conversationPresence', 'setupStep', 'setupEnded', 'setupCause', 'setupPhaseText', 'liveSetup', 'liveSetupText', 'wireStopAgents', 'updateLiveBubble', 'patchLifecycleView']) eval(extractFn(fn));
 
 // ── Before the flag: one bubble, exactly as it always was ────────────────────
 const single = { taskId: 't', status: 'active', agentTurn: { turnId: 'turn-a', role: 'do', state: 'running' } };
@@ -43,7 +43,7 @@ assert.strictEqual(liveBubblesHtml(single, []),
 // A shared conversation whose agents have no turns of their own (flag off): the same one bubble, named.
 const sharedOff = { ...single, participants: [{ key: 'do', label: 'Agent', state: 'running' }, { key: 'agent-1', label: 'Agent 1', state: 'idle' }] };
 assert.strictEqual(liveBubblesHtml(sharedOff, liveOutputsFor(sharedOff, 'do')),
-  '<div class="msg agent " id="live-bubble"><div class="role">Agent · live</div>Fixing the loop</div>');
+  '<div class="msg agent " id="live-bubble"><div class="role">Agent 0 · live</div>Fixing the loop</div>');
 assert.ok(!concurrentAgents(sharedOff));
 assert.strictEqual(stoppableAgent(sharedOff).key, 'do', 'the composer stops the working agent, as before');
 
@@ -67,7 +67,7 @@ const lives = liveOutputsFor(both, 'do');
 assert.deepStrictEqual(lives.map((l) => [l.speaker, l.turnId]), [['agent-1', 'turn-b'], ['do', 'turn-a']], 'one per running turn, in start order');
 const html = liveBubblesHtml(both, lives);
 assert.deepStrictEqual([...html.matchAll(/data-live-turn="([^"]+)"><div class="role">([^<]+)<button[^>]*data-stop-agent="([^"]+)"/g)].map((m) => m.slice(1)),
-  [['turn-b', 'Agent 1 · live', 'agent-1'], ['turn-a', 'Agent · live', 'do']], 'each labelled, each with its own Stop');
+  [['turn-b', 'Agent 1 · live', 'agent-1'], ['turn-a', 'Agent 0 · live', 'do']], 'each labelled, each with its own Stop');
 assert.ok(html.includes('parser.ts: switching to a stream reader') && html.includes('Updating the render loop'));
 assert.ok(!html.includes('Done with the docs'), 'a turn that ended shows no live text');
 assert.ok(!html.includes('id="live-bubble"'));
@@ -144,7 +144,7 @@ wireStopAgents(both);
   assert.strictEqual(landingTip({ state: 'ready', files: 1 }), '1 file · ready to land');
 
   // ── Several working: the summary names them all ────────────────────────────
-  assert.deepStrictEqual(conversationPresence(both, { shared: true, role: 'do' }), { label: 'Agent, Agent 1 working', tone: 'working' });
+  assert.deepStrictEqual(conversationPresence(both, { shared: true, role: 'do' }), { label: 'Agent 0, Agent 1 working', tone: 'working' });
   assert.deepStrictEqual(conversationPresence(mainEnded, { shared: true, role: 'do' }), { label: 'Agent 1 working', tone: 'working' });
 
   // ── The composer's Stop: the agent the box addresses, else the main agent ──
@@ -153,7 +153,12 @@ wireStopAgents(both);
   assert.strictEqual(composerStopTarget(both, 'go on', key).key, 'do', 'unaddressed: the main agent');
   followupMentions(key).push({ token: '@Agent 1', selector: 'agent:agent-1' });
   assert.strictEqual(addressedAgent(both, '@Agent 1 stop there', followupMentions(key)), 'agent-1');
-  assert.match(composerStopHtml(both, '@Agent 1 stop there', key), /class="btn followup-stop" data-stop-agent="agent-1" title="Stop Agent 1"/);
+  // The recipient chip is the box's leading mention: it says whom the box addresses.
+  S.followupMentions = {};
+  S.recipientChips = { [key]: { selector: 'agent:agent-1' } };
+  assert.match(composerStopHtml(both, 'stop there', key), /class="btn followup-stop" data-stop-agent="agent-1" title="Stop Agent 1"/);
+  delete S.recipientChips[key];
+  assert.match(composerStopHtml(both, 'stop there', key), /data-stop-agent="do" title="Stop Agent 0"/);
   // The main agent idle while Agent 1 works: nothing of the box's to stop, but the button stays for typing.
   assert.strictEqual(composerStopHtml(mainEnded, 'go on', 'x/do'), '<button type="button" class="btn followup-stop" data-stop-agent="" hidden></button>');
   // Before the flag: the composer stops the one working, whoever is addressed.

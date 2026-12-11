@@ -381,9 +381,10 @@ describe('agents called in with @ (wiki features/long-running § Agents called i
     expect(recentExchanges(view, view.length, 'agent-1').map((m) => m.id)).toEqual(['u2', 'x1', 'a2', 'x2']);
     const text = briefingText({ messages: view, boundary: view.length, number: 2, reason: 'size', agent: 'agent-1', status: '- [work: working] Ship (id ship)' });
     expect(text).toContain('## The last exchanges addressed to you or from you, word for word');
-    expect(text).toContain('### Agent · ');
+    // Beside Agent 1 the main agent is "Agent 0", in the label and the words alike.
+    expect(text).toContain('### Agent 0 · ');
     expect(text).toContain('\nAgent 1, please also measure the cost.');
-    expect(text).not.toContain('Agent: Agent 1, please');
+    expect(text).not.toContain('Agent 0: Agent 1, please');
     expect(text).not.toContain('make it blue');
     expect(text).not.toContain('thanks both');
     // Its call is among its last exchanges here: quoted once.

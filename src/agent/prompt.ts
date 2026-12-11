@@ -230,6 +230,7 @@ Git ancestry for recovered, forked, or retargeted work: "recorded base" is the i
     transcript: '',
     skills: '',
     participant: agentRoleDef(args.role)?.label ?? args.role,
+    mainAgent: 'Agent',
     agentInstructions: '',
     ...(args.bindings ?? {}),
   };

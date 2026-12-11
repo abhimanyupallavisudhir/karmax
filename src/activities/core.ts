@@ -8,7 +8,7 @@ import { computerlessApiKey, computerlessModelNeed, runsLoginCli } from '../agen
 import { LoginSandboxes, type LoginSandbox } from '../agent/login-sandbox.js';
 import { taskEnded } from '../world/task-ended.js';
 import { CheckpointRefusedError } from '../world/checkpoint-chunks.js';
-import { MAIN_AGENT, conversationFor, participantLabel, withPlatformNotices, workDigest } from '../domain/participants.js';
+import { MAIN_AGENT, conversationAgentKeys, conversationFor, participantLabel, participantLabels, withPlatformNotices, workDigest } from '../domain/participants.js';
 import { forkCut, forkSourceRole } from '../domain/forks.js';
 import { currentSessionPoint, materializeForkAt, readTurnEnd, saveTurnEnd, turnCommits } from '../agent/fork-at.js';
 import { isMessagesSession, messagesSessionExists } from '../agent/messages-session.js';
@@ -3733,7 +3733,9 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         }
       }
       const said = withPlatformNotices(args.messages);
-      const ownView = sharedConversation ? conversationFor(said, speaker, undefined, workOf) : said;
+      // Its peers by the names people see ("Agent 0" once an Agent 1 exists).
+      const speakerLabels = participantLabels([speaker, ...conversationAgentKeys(said)]);
+      const ownView = sharedConversation ? conversationFor(said, speaker, speakerLabels, workOf) : said;
       let messages = ownView;
       let deliveredMessages = args.deliveredMessages;
       let fork = false; // true → the adapter branches a NEW session id from `session`
@@ -4077,7 +4079,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
               nonRetryable: true,
             });
           }
-          forkNotice = `You are now task #${preparationTask?.num ?? args.taskId}, a fork of task #${source.num ?? source.id}'s ${participantLabel(srcRole)}: `
+          forkNotice = `You are now task #${preparationTask?.num ?? args.taskId}, a fork of task #${source.num ?? source.id}'s ${participantLabel(srcRole, source.lastView?.participants?.map((p) => p.key))}: `
             + 'the conversation before this message happened there. Work here, in this task\'s own world and branch'
             + `${args.worldHandle.branch ? ` ${args.worldHandle.branch}` : ''}, and do what is asked yourself rather than creating a new task for it.`;
           // The fork carries the source's conversation, so what the source
@@ -4581,7 +4583,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       const agentForkSource = agentFork?.taskId ? (await store.getTask(agentFork.taskId)) : undefined;
       const agentForkContext = !agentFork ? ''
         : agentFork.taskId
-          ? `\n\nYour earlier conversation is forked from task #${agentForkSource?.num ?? agentFork.taskId}'s ${participantLabel(forkSourceRole(agentFork, args.role))}, which worked in its own world. You now work in this task's world: check the files, branches and processes you remember before relying on them.`
+          ? `\n\nYour earlier conversation is forked from task #${agentForkSource?.num ?? agentFork.taskId}'s ${participantLabel(forkSourceRole(agentFork, args.role), agentForkSource?.lastView?.participants?.map((p) => p.key))}, which worked in its own world. You now work in this task's world: check the files, branches and processes you remember before relying on them.`
             // A fork reviewing in place of that agent keeps its habits (#1121):
             // say plainly whose Review it is and how it is decided.
             + (args.role === 'confirm' ? ` Here you are not that agent: you are the REVIEWER of task #${preparationTask?.num ?? args.taskId}. End by calling confirm_decision ("confirm", "revise" with what to change, or "reject"); a report without it decides nothing. Your decision is the answer; nobody else is asked unless you do not decide.` : '')
@@ -4699,7 +4701,9 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         ...(siblings.length ? { siblings } : {}),
         globalInstructions: (globalInstructions ?? '') + forkContext + agentForkContext + attemptContext + paymentContext,
         projectInstructions,
-        bindings,
+        // In a shared conversation it is told its own name and the main
+        // agent's, as people see them ("Agent 1", "Agent 0").
+        bindings: sharedConversation ? { participant: speakerLabels(speaker), mainAgent: speakerLabels(MAIN_AGENT), ...bindings } : bindings,
       });
       // Snapshot the journaled turn input (SPEC §5.4).
       (await record(args.taskId, 'turn.prompt', { role: args.role, profile: profile.id, provider: profile.provider }));
@@ -4718,7 +4722,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
                 try {
                   const handle = deps.client!.workflow.getHandle(args.taskId);
                   const out = (await handle.query('pendingMessages', speaker, fromIndex)) as Message[] | undefined;
-                  const pending = Array.isArray(out) && sharedConversation ? conversationFor(out, speaker) : out;
+                  const pending = Array.isArray(out) && sharedConversation ? conversationFor(out, speaker, participantLabels([speaker, ...conversationAgentKeys([...said, ...out])])) : out;
                   return Array.isArray(pending) ? await materializeFileAttachments(world, pending) : [];
                 } catch {
                   return []; // query not registered / workflow gone / transient — no injection

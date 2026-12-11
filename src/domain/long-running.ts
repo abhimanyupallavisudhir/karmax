@@ -1,6 +1,6 @@
 import type { Message } from './types.js';
 import { BRAND } from './brand.js';
-import { MAIN_AGENT, agentSelector, isParticipantKey, participantLabel, participantRole } from './participants.js';
+import { MAIN_AGENT, agentSelector, conversationAgentKeys, isParticipantKey, participantLabel, participantLabels, participantRole } from './participants.js';
 
 /**
  * Long-running mode (wiki features/long-running): a task's agent works from a
@@ -224,23 +224,23 @@ export function firstCall(messages: readonly Message[], key: string): Message | 
 const when = (ts: number) => Number.isFinite(ts) && ts > 100_000_000_000 ? new Date(ts).toISOString().slice(0, 16).replace('T', ' ') + ' UTC' : '';
 
 /** How the briefing labels a quoted message. */
-function speaker(message: Message): string {
+function speaker(message: Message, labelOf: (key: string) => string): string {
   if (message.role === 'agent') return 'You';
   const author: string | undefined = message.author;
-  if (author && isParticipantKey(author)) return participantLabel(author);
+  if (author && isParticipantKey(author)) return labelOf(author);
   return message.authorLabel ?? (author?.startsWith('task:') ? `Task ${author.slice(5)}` : 'Person');
 }
 
 /** A quoted message's words, without the speaker's label its view adds. */
-function wordsOf(message: Message): string {
+function wordsOf(message: Message, labelOf: (key: string) => string): string {
   const label = message.role !== 'user' ? undefined
-    : isParticipantKey(message.author) ? participantLabel(message.author) : message.author ? message.authorLabel : undefined;
+    : isParticipantKey(message.author) ? labelOf(message.author) : message.author ? message.authorLabel : undefined;
   return label && message.text.startsWith(`${label}: `) ? message.text.slice(label.length + 2) : message.text;
 }
 
-function quote(message: Message, max: number): string {
+function quote(message: Message, max: number, labelOf: (key: string) => string): string {
   const stamp = when(message.ts);
-  return `### ${speaker(message)}${stamp ? ` · ${stamp}` : ''}\n${clipped(wordsOf(message), max, `m:${message.id}`)}`;
+  return `### ${speaker(message, labelOf)}${stamp ? ` · ${stamp}` : ''}\n${clipped(wordsOf(message, labelOf), max, `m:${message.id}`)}`;
 }
 
 export interface BriefingInput {
@@ -285,14 +285,16 @@ export function briefingText(input: BriefingInput): string {
   const key = input.agent ?? MAIN_AGENT;
   const recent = recentExchanges(input.messages, input.boundary, key);
   const call = firstCall(input.messages.slice(0, Math.max(0, input.boundary)), key);
+  // Its peers by the names the conversation gives them ("Agent 0" beside an Agent 1).
+  const labelOf = participantLabels([key, ...conversationAgentKeys(input.messages)]);
   return [
     `(${BRAND}: this is fresh session ${input.number} of this long-running task — ${REASONS[input.reason]}. `
       + 'Your earlier sessions are not in your context; your Notes (in your instructions) and what follows are your memory of them. '
       + 'search_history and read_history find anything older: every message, your steps and tool output.'
       + `${notesSizeText(input.notesChars) ? ` ${notesSizeText(input.notesChars)}` : ''})`,
-    call && !recent.includes(call) ? `## How you were called into this task\n${quote(call, CALL_MESSAGE_CHARS)}` : '',
+    call && !recent.includes(call) ? `## How you were called into this task\n${quote(call, CALL_MESSAGE_CHARS, labelOf)}` : '',
     `## The task's Status card\n${input.status?.trim() || '(empty)'}`,
-    recent.length ? `## The last exchanges${key === MAIN_AGENT ? '' : ' addressed to you or from you'}, word for word\n${recent.map((message) => quote(message, RECENT_MESSAGE_CHARS)).join('\n\n')}` : '',
+    recent.length ? `## The last exchanges${key === MAIN_AGENT ? '' : ' addressed to you or from you'}, word for word\n${recent.map((message) => quote(message, RECENT_MESSAGE_CHARS, labelOf)).join('\n\n')}` : '',
     '## New since your last turn\nThe messages below this one: answer what is asked there.',
   ].filter(Boolean).join('\n\n');
 }

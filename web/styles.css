@@ -6154,3 +6154,16 @@ a.att-ex:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; 
    (src/gateway/static-assets.ts consoleBuild); web/app.js compares it with its
    own as it starts. Last, so a stylesheet cut short lacks it too. */
 :root { --tavya-build: "__CONSOLE_BUILD__"; }
+
+/* The recipient chip (web/app.js syncRecipientChip): whom the message box
+   messages, as a mention on its first line; the text starts after it. */
+.recipient-chip {
+  position: absolute; z-index: 2; display: inline-flex; align-items: center; gap: 3px;
+  height: 22px; padding: 0 5px 0 7px; border: 0; border-radius: 6px; margin: 0;
+  font: 500 14px/1 var(--font-ui); white-space: nowrap; cursor: pointer;
+  color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+.recipient-chip:hover, .recipient-chip[aria-expanded="true"] { background: color-mix(in srgb, var(--accent) 20%, transparent); }
+.recipient-chip:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.recipient-chip:disabled { cursor: default; opacity: .55; }
+.recipient-chip .rc-caret { font-size: 10px; opacity: .7; }

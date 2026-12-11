@@ -11,7 +11,7 @@
  * the person.
  */
 import { BRAND } from '../domain/brand.js';
-import { isParticipantKey, MAIN_AGENT, participantLabel } from '../domain/participants.js';
+import { isParticipantKey, MAIN_AGENT, mainAgentLabel, participantLabel, taskAgentKeys } from '../domain/participants.js';
 import type { Store } from '../store/db.js';
 import { avatarDecision, readAvatarCall, type AvatarDecision, type RequestRef } from './avatar-decisions.js';
 import { actorPrincipal, legacyActor } from './identity.js';
@@ -72,8 +72,10 @@ export async function decisionMaker(store: MakerStore,
   if (by.startsWith('task:')) return { by, label: name, taskId, ...(task?.num != null ? { num: task.num } : {}) };
   // task-agent:<taskId>:<role or profile id>; a profile id may hold colons.
   const role = by.slice(`task-agent:${taskId}:`.length).split(':').pop()!.replace(/-default$/, '');
-  const agent = !role || role === MAIN_AGENT || role === 'agent' ? 'agent'
-    : isParticipantKey(role) ? participantLabel(role) : `${role} agent`;
+  // The main agent is "agent", or "Agent 0" beside an Agent 1.
+  const agents = taskAgentKeys(task);
+  const agent = !role || role === MAIN_AGENT || role === 'agent' ? (mainAgentLabel(agents) === 'Agent' ? 'agent' : mainAgentLabel(agents))
+    : isParticipantKey(role) ? participantLabel(role, agents) : `${role} agent`;
   return { by, label: `${name}'s ${agent}`, taskId, ...(task?.num != null ? { num: task.num } : {}) };
 }
 

@@ -1,6 +1,6 @@
 import { getDomain } from 'tldts';
 import { participantAuthorization } from '../platform/agent-authority.js';
-import { MAIN_AGENT, participantLabel } from '../domain/participants.js';
+import { MAIN_AGENT, participantLabel, taskAgentKeys } from '../domain/participants.js';
 import { allows, attenuate } from '../platform/capabilities.js';
 import { PermissionRequests } from '../platform/permission-requests.js';
 import { delegatedFromParent } from '../platform/delegation.js';
@@ -1050,7 +1050,7 @@ export class BudgetService {
   private async ownBudgetDecision(ctx: SpendCtx, amount: number, currency: string): Promise<SpendDecision | undefined> {
     const own = (await this.ownPolicy(ctx.taskId, ctx.participant));
     if (!own || own.budget === undefined || own.budget === null) return undefined;
-    const label = participantLabel(ctx.participant!);
+    const label = participantLabel(ctx.participant!, taskAgentKeys(await this.store.getTask(ctx.taskId)));
     if (own.currency && own.currency !== currency)
       return { status: 'needs_approval', reason: `the ${label}'s ${own.currency.toUpperCase()} budget cannot count this ${currency.toUpperCase()} payment` };
     const spent = (await this.store.paymentSpent(ctx.taskId, false, currency, ctx.participant));
