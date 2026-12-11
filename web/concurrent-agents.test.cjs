@@ -30,7 +30,7 @@ global.S = { user: { id: 'user-1' }, liveOutput: {}, taskEvents: [] };
 for (const fn of ['liveOutputFor', 'liveOutputsFor', 'liveTextOf', 'turnStartSeq', 'liveSpeaker', 'supersedesLiveOutput', 'liveBubbleRole', 'liveBubblesHtml',
   'sharedConversation', 'participantLabelOf', 'stopAgentButton', 'activeAgentsHtml', 'landingTip', 'landingMark', 'biggerComputerFix', 'fixesHtml',
   'concurrentAgents', 'workingAgents', 'stoppableAgent', 'addressedAgent', 'composerStopTarget', 'composeRecipients', 'locateMentions', 'defaultRecipientFor',
-  'followupMentions', 'composerStopHtml', 'conversationPresence', 'wireStopAgents', 'updateLiveBubble', 'patchLifecycleView']) eval(extractFn(fn));
+  'followupMentions', 'composerStopHtml', 'conversationPresence', 'setupStep', 'setupEnded', 'setupCause', 'setupPhaseText', 'liveSetup', 'liveSetupText', 'wireStopAgents', 'updateLiveBubble', 'patchLifecycleView']) eval(extractFn(fn));
 
 // ── Before the flag: one bubble, exactly as it always was ────────────────────
 const single = { taskId: 't', status: 'active', agentTurn: { turnId: 'turn-a', role: 'do', state: 'running' } };

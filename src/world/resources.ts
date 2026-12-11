@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import crypto from 'node:crypto';
+import { dataSize, setupPhase, setupProgress } from './setup-log.js';
 import { ProviderOutage } from '../agent/limits.js';
 import { transferResourceChunk } from './resource-transfer.js';
 import { forEachConcurrent } from '../util/async-batch.js';
@@ -664,6 +665,7 @@ export class ProjectResourceService {
       const durationMs = Math.max(0, Math.round(tookMs));
       await this.store.appendEvent({ taskId, type: 'world.resource-restored', ts: begun.has(entry) ? begun.get(entry)! + durationMs : Date.now(),
         payload: { attachmentId: entry.attachment.id, revisionId: entry.revisionId, durationMs } });
+      reachedBytes.set(entry, Number(entry.revision.bytes) || 0);
       await settle(entry.attachment, entry.lease, entry.target, entry.revisionId, madeReadOnly);
       unsettled.delete(entry);
     };
@@ -687,6 +689,7 @@ export class ProjectResourceService {
           options.signal?.throwIfAborted();
           await timed('resource.transfer', () => transferResourceChunk(world, relativeOf(file), data, offset,
             { compress: compression, signal: options.signal }));
+          reachedBytes.set(entry, (reachedBytes.get(entry) ?? 0) + data.length);
           progress();
         }, options), { itemId: attachment.id });
         await restored(entry, performance.now() - began, false);
@@ -703,7 +706,22 @@ export class ProjectResourceService {
     };
     const kept = restores.filter((entry) => entry.revision.engine === RESTIC_ENGINE && held(entry));
     const restic = restores.filter((entry) => entry.revision.engine === RESTIC_ENGINE && !held(entry));
-    const restoreAll = async (progress: () => void) => {
+    // How far restoring has got, as the setup under way shows it (setup-log.ts):
+    // finished copies whole, running ones as far as they have got.
+    const totalBytes = restores.reduce((sum, entry) => sum + (Number(entry.revision.bytes) || 0), 0);
+    const reachedBytes = new Map<Restore, number>();
+    const restoredSoFar = () => {
+      const bytes = [...reachedBytes.values()].reduce((sum, value) => sum + value, 0);
+      void setupProgress(totalBytes ? `${dataSize(Math.min(bytes, totalBytes))} of ${dataSize(totalBytes)}`
+        : `${restores.length - unsettled.size} of ${restores.length}`);
+    };
+    const restoreAll = async (moved: () => void) => {
+      const progress = (reached?: { index: number; bytes: number }) => {
+        moved();
+        const entry = reached ? restic[reached.index] : undefined;
+        if (entry) reachedBytes.set(entry, Math.max(reachedBytes.get(entry) ?? 0, reached!.bytes));
+        restoredSoFar();
+      };
       for (const entry of kept) {
         await announce(entry, Date.now());
         await restored(entry, 0, true);
@@ -727,6 +745,8 @@ export class ProjectResourceService {
     };
     try {
       if (excluded.length) await ensureWorldExcluded(world, excluded);
+      if (restores.length) await setupPhase('data', 'Restoring project data', totalBytes ? dataSize(totalBytes)
+        : `${restores.length} ${restores.length === 1 ? 'copy' : 'copies'}`);
       // Restoring takes as long as the data needs, not world setup's budget,
       // as long as it keeps moving (setup-clock.ts; pramana #191: 31 GB).
       await (options.clock && restores.length ? options.clock.offClock(restoreAll) : restoreAll(() => {}));

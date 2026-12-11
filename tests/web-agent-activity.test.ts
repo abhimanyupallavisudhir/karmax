@@ -63,7 +63,7 @@ const context = vm.createContext({
     ],
   },
 });
-for (const name of ['unreadTurns', 'stepTurn', 'stepKey', 'conversationEntries']) vm.runInContext(extractFunction(name), context);
+for (const name of ['unreadTurns', 'stepTurn', 'stepKey', 'setupStep', 'setupGroupEntries', 'conversationEntries']) vm.runInContext(extractFunction(name), context);
 
 const conversationEntries = context.conversationEntries as (transcript: Record<string, any>) => Record<string, any>[];
 
