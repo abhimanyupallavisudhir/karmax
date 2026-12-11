@@ -35,7 +35,7 @@ import type { AdapterTurn, AgentAdapter, PlatformToolContext as TurnContext, Tur
  * session is lost — a new session handed the whole conversation (a replay;
  * today a Codex thread on another login, never carried, is replayed so).
  *
- * Run with: KARMAX_RUN_LIVE=1 OPENROUTER_KEY=… npx vitest run tests/called-in-long-running-live.test.ts
+ * Run with: KARMAX_RUN_LIVE=1 OPENROUTER_API_KEY=… npx vitest run tests/called-in-long-running-live.test.ts
  * KARMAX_LIVE_LR_HARNESS=codex runs the Codex app-server; KARMAX_LIVE_LR_MODEL picks the model.
  * Writes benchmarks/results/called-in-long-running-live-<harness>-<model>-<date>.json.
  */

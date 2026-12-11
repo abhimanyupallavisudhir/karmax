@@ -229,6 +229,13 @@ jobs:
         env:
           KARMAX_RUN_LIVE: '1'
           OPENROUTER_API_KEY: ${{ secrets.LIVE_OPENROUTER_API_KEY }}
+      # The same for an agent called in with @: it renews and keeps a rule from its
+      # own Notes; fresh session vs replay cost (about $0.25 of Sonnet).
+      - run: npx vitest run tests/called-in-long-running-live.test.ts
+        if: ${{ !cancelled() }}
+        env:
+          KARMAX_RUN_LIVE: '1'
+          OPENROUTER_API_KEY: ${{ secrets.LIVE_OPENROUTER_API_KEY }}
 
   e2b:
     name: E2B sandboxes

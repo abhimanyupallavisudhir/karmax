@@ -9623,7 +9623,7 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
    *  called-in agent's that exists, in agent order. */
   private notesPages(projectId: string, key: string): Array<{ agent: string; label: string; path: string }> {
     const root = wikiRoot(this.deps.contentDir ?? paths().content, 'project', projectId);
-    const folder = listWiki(root, `tasks/${key}`);
+    const folder = listWiki(root, path.posix.dirname(notesPath(key)));
     const agents = new Set<string>([MAIN_AGENT]);
     for (const entry of folder.children ?? []) {
       const agent = entry.kind !== 'section' ? notesPageAgent(entry.path) : undefined;

@@ -36,8 +36,7 @@ export function notesSizeText(chars: number | undefined): string {
  * for that task, so `[[proj:tag:task-<num>]]` inlines them all and
  * `[[proj:tasks/<num>/notes]]` just the Notes. Never `default`.
  */
-export const notesPath = (task: string | number, agent?: string) =>
-  agent && agent !== MAIN_AGENT ? `tasks/${task}/notes-${agent}` : `tasks/${task}/notes`;
+export const notesPath = (task: string | number, agent?: string) => `tasks/${task}/notes${agent && agent !== MAIN_AGENT ? `-${agent}` : ''}`;
 export const taskLabel = (task: string | number) => `task-${task}`;
 
 /**
