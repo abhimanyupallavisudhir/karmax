@@ -21,6 +21,7 @@ import { AsyncInterval } from '../util/async-interval.js';
 import * as __asyncCollections from '../util/async-collections.js';
 import { GatewayMetrics, type MemorySource } from './metrics.js';
 import { MIME, ARTIFACT_MIME } from '../store/artifact-mime.js';
+import { savedMediaBytes } from '../store/mp4-faststart.js';
 import { assetExists, consoleBuild, MATHJAX_SCRIPT_SOURCE, SHARED_FILES_CONTENT_SECURITY_POLICY, serveStaticAsset, staticAssetRevision, unpublishedAsset, versionedAssets } from './static-assets.js';
 import { announceChangedPages, indexNowKeyFile } from './indexnow.js';
 import { DesktopReleases, serveDesktopDownload } from './desktop-downloads.js';
@@ -32,6 +33,7 @@ import { readWorldFilePrefix } from '../world/file-prefix.js';
 import { ArtifactUrls, artifactEdge } from './artifact-urls.js';
 import { signArtifactEdgeToken } from '../edge/artifact-edge-token.js';
 import { bufferSource, sendArtifact, type ArtifactSource } from './artifact-response.js';
+import { requestedRange } from '../edge/byte-range.js';
 import { TimingDelivery } from '../timing/delivery.js';
 import { timingEnabled, installationTiming, withTiming, toolFailed } from '../timing/index.js';
 import { probeConnection } from '../mcp/connections/probe.js';
@@ -8323,13 +8325,15 @@ export class Gateway {
         try {
           access = this.deps.worldAccess ? await this.deps.worldAccess.open(taskId, handle) : undefined;
           const world = access?.world ?? await this.deps.worlds.open(handle);
-          const data = await world.readFileBuffer(worldWorkingRelativePath(handle, relPath));
-          if (data.length > MAX_REVIEW_ARTIFACT_BYTES) return this.json(res, 413, { error: 'artifact exceeds 100 MiB' });
+          const read = await world.readFileBuffer(worldWorkingRelativePath(handle, relPath));
+          if (read.length > MAX_REVIEW_ARTIFACT_BYTES) return this.json(res, 413, { error: 'artifact exceeds 100 MiB' });
           const id = newId('artifact');
           const name = String(b.name ?? path.basename(relPath)).slice(0, 240) || 'artifact';
           // The type is derived from the name, never taken from the request: a
           // caller-chosen `text/html` would be echoed back inline on this origin.
           const mediaType = ARTIFACT_MIME[path.extname(name).toLowerCase()] ?? 'application/octet-stream';
+          // An MP4/MOV is kept with its index first (src/store/mp4-faststart.ts).
+          const data = savedMediaBytes(read, mediaType);
           const objectKey = `artifacts/${project.organizationId}/${project.id}/${taskId}/${id}`;
           const managedStorage = (await store.listStorageLocations(project.organizationId)).find((location) => location.kind === 'managed');
           if (managedStorage) (await store.reserveStorageUpload(`artifact:${id}`, project.organizationId, managedStorage.id,
@@ -13836,18 +13840,17 @@ export class Gateway {
     // Media the browser shows as itself; everything else is shown as text
     // (the page decides how to render it) unless it is binary.
     const media = extension === '.svg' ? 'image/svg+xml' : /^(?:image|video|audio)\/|^application\/pdf/.test(ARTIFACT_MIME[extension] ?? '') ? ARTIFACT_MIME[extension]! : undefined;
-    const range = /^bytes=(\d*)-(\d*)$/.exec(String(req.headers.range ?? ''));
-    let start = 0, end = file.size - 1;
-    if (range && file.size > 0 && (range[1] || range[2])) {
-      start = range[1] ? Number(range[1]) : Math.max(0, file.size - Number(range[2]));
-      end = range[1] && range[2] ? Math.min(Number(range[2]), file.size - 1) : file.size - 1;
-      if (start > end || start >= file.size) {
-        file.stop(); file.done.catch(() => {});
-        res.writeHead(416, { 'content-range': `bytes */${file.size}` }).end();
-        return;
-      }
+    // One range as the artifact routes read it: any satisfiable range is a 206,
+    // `bytes=0-` too (Safari and Chrome's media stack treat a 200 to a range as a
+    // server that cannot seek); none, several or junk is the whole file.
+    const range = file.size ? requestedRange(req.headers.range, file.size) : undefined;
+    if (range === null) {
+      file.stop(); file.done.catch(() => {});
+      res.writeHead(416, { 'content-range': `bytes */${file.size}`, 'accept-ranges': 'bytes' }).end();
+      return;
     }
-    const partial = start !== 0 || end !== file.size - 1;
+    const start = range?.start ?? 0, end = range?.end ?? file.size - 1;
+    const partial = range !== undefined;
     let headWritten = false;
     const writeHead = (head: Buffer) => {
       headWritten = true;

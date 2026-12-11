@@ -84,7 +84,7 @@ shard and `deploy artifacts` pass. To reproduce a failing shard, run the same
 slice locally:
 
 ```bash
-npx vitest run --shard=2/15
+npx vitest run --shard=2/17
 ```
 
 A few files take minutes while most take under a second, so shards are
@@ -108,10 +108,18 @@ gh run view <run-id> --log | npm run test:durations
 
 Durations drift: CI took a third longer than recorded by 2026-12-06 (CI #3874
 timed out shard 5 with every test passing), so refresh them whenever a shard
-runs well past its planned share, not only when files are added.
+runs well past its planned share, not only when files are added. A file
+measured where a leg of it skips can be recorded far below its CI time:
+`authz-properties.test.ts` was recorded at 58 s and took 260–370 s in CI
+(its PostgreSQL leg runs only with `KARMAX_TEST_POSTGRES_URL`). With the
+unmeasured `participant-waits-e2e.test.ts` (170 s) beside it, shard 8 timed
+out on master twice (CI #4133, 2026-12-11). Refresh from every shard's log of
+one CI run so all files are measured together; without `gh`, an agent can read
+the logs through `GET /api/agent/github/actions/runs/<run>?view=log&jobId=<job>`
+(paged with `offsetLines`).
 
 No shard can finish faster than the slowest single file
-(`pipeline.test.ts`, about 6.6 minutes in CI). Each shard must also fit in half
+(`github-pr-pipeline.test.ts`, about 7.4 minutes in CI). Each shard must also fit in half
 the `test` job's timeout, so a runner twice as slow still finishes
 (`tests/duration-sequencer.test.ts` checks this against the committed
 durations). When it does not, add a number to the `shard` list; that helps

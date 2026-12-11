@@ -1697,7 +1697,8 @@ export interface Message {
 export interface AgentActivity {
   /** Provider item/tool id. Repeated updates with the same id replace in-place. */
   id: string;
-  kind: 'message' | 'reasoning' | 'command' | 'file' | 'tool' | 'search' | 'subagent' | 'status' | 'turn' | 'error';
+  /** `setup`: a whole setup run of tavya's (src/world/setup-log.ts), whose phases are its other steps. */
+  kind: 'message' | 'reasoning' | 'command' | 'file' | 'tool' | 'search' | 'subagent' | 'status' | 'turn' | 'error' | 'setup';
   /** `stopped`: a turn someone stopped (or whose task was cancelled). */
   phase: 'started' | 'updated' | 'completed' | 'failed' | 'stopped';
   /** Compact human-facing label, e.g. "Read package.json" or "npm test". */

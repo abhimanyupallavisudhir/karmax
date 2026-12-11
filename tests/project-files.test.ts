@@ -60,6 +60,20 @@ it('reads files from Git and from data, as text, binary, ranges and 304s', async
   expect(ranged.status).toBe(206);
   expect(ranged.headers.get('content-range')).toBe(`bytes 100-199/${f.binary.length}`);
   expect(Buffer.from(await ranged.arrayBuffer()).equals(f.binary.subarray(100, 200))).toBe(true);
+  // A player's first request, `bytes=0-`, is a 206 like the artifact routes' (it was a 200:
+  // Safari and Chrome's media stack read that as a server that cannot seek).
+  const first = await f.get('site/logo.bin', f.viewer, true, { range: 'bytes=0-' });
+  expect(first.status).toBe(206);
+  expect(first.headers.get('content-range')).toBe(`bytes 0-${f.binary.length - 1}/${f.binary.length}`);
+  expect(first.headers.get('content-length')).toBe(String(f.binary.length));
+  expect(first.headers.get('accept-ranges')).toBe('bytes');
+  expect(Buffer.from(await first.arrayBuffer()).equals(f.binary)).toBe(true);
+  const unsatisfiable = await f.get('site/logo.bin', f.viewer, true, { range: `bytes=${f.binary.length}-` });
+  expect(unsatisfiable.status).toBe(416);
+  expect(unsatisfiable.headers.get('content-range')).toBe(`bytes */${f.binary.length}`);
+  // Several ranges, or an end before the start, are ignored (RFC 9110): the whole file.
+  expect((await f.get('site/logo.bin', f.viewer, true, { range: 'bytes=0-1,5-6' })).status).toBe(200);
+  expect((await f.get('site/logo.bin', f.viewer, true, { range: 'bytes=9-3' })).status).toBe(200);
   const unchanged = await f.get('site/README.md', f.viewer, true, { 'if-none-match': `"${(await (await f.get('site/README.md', f.viewer)).json()).version}"` });
   expect(unchanged.status).toBe(304);
 

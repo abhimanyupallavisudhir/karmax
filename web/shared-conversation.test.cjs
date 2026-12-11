@@ -43,8 +43,8 @@ global.S = {
 };
 global.ICON = { stop: '<svg></svg>' };
 for (const fn of ['defaultRecipientFor', 'sharedConversation', 'participantLabelOf', 'messageOrigin', 'messageSpeaker', 'recipientLabel', 'recipientsHtml', 'composeRecipients',
-  'wikiMarkdownCodeRanges', 'wikiRefMatches', 'withWikiRefLinks', 'nextAgentKeyFor', 'locateMentions', 'taskTranscripts', 'conversationTextKey', 'unreadTurns', 'stepTurn', 'stepKey', 'conversationEntries', 'entryMessageId', 'bookmarkOf', 'bookmarkedBy', 'bookmarkMark', 'withRolePrompt', 'taskRecord', 'formEntryKey', 'formContext', 'messageLinkWriter', 'waitDismissHtml', 'todoDismissTip', 'statusBackLink', 'parseStatusQuote', 'statusSectionLabel', 'statusQuoteHtml', 'renderConversationEntry',
-  'activeAgentsHtml', 'waitingText', 'waitingLabel', 'accountWaitReason', 'stoppableAgent', 'stopAgentButton', 'conversationPresence',
+  'wikiMarkdownCodeRanges', 'wikiRefMatches', 'withWikiRefLinks', 'nextAgentKeyFor', 'locateMentions', 'taskTranscripts', 'conversationTextKey', 'unreadTurns', 'stepTurn', 'stepKey', 'conversationEntries', 'setupStep', 'setupEnded', 'setupGroupEntries', 'setupRunState', 'setupRestore', 'setupCause', 'setupOutput', 'setupWhatHtml', 'setupPhaseText', 'setupOwnsError', 'setupGroupHtml', 'setupFixesHtml', 'entryMessageId', 'bookmarkOf', 'bookmarkedBy', 'bookmarkMark', 'withRolePrompt', 'taskRecord', 'formEntryKey', 'formContext', 'messageLinkWriter', 'waitDismissHtml', 'todoDismissTip', 'statusBackLink', 'parseStatusQuote', 'statusSectionLabel', 'statusQuoteHtml', 'renderConversationEntry',
+  'activeAgentsHtml', 'waitingText', 'waitingLabel', 'accountWaitReason', 'stoppableAgent', 'stopAgentButton', 'conversationPresence', 'liveSetup', 'liveSetupText', 'setupPhaseText',
   'concurrentAgents', 'workingAgents', 'addressedAgent', 'landingTip', 'landingMark', 'biggerComputerFix', 'fixesHtml', 'composerStopHtml', 'composerStopTarget', 'followupMentions',
   'conversationAgents', 'composerRecipient', 'followupHint']) eval(extractFn(fn));
 
@@ -181,6 +181,20 @@ busy.participants[2].state = 'running';
 assert.strictEqual(stoppableAgent(busy).key, 'agent-2');
 assert.strictEqual(stoppableAgent({ participants: [{ key: 'do', state: 'idle' }, { key: 'agent-1', state: 'queued' }] }), undefined);
 assert.ok(!list.includes('Reviewer'), 'an idle agent is not listed');
+// pramana#231: "@Agent 1 > …" (a mention right before a Markdown quote) goes to
+// Agent 1 alone; while the Agent works on an earlier message, the saved view
+// (software-dev-called-agent-shown-v1) lists Agent 1 queued, and the page says so.
+{
+  const text = '@Agent 1 > The BenjaminIndology additions encoded "JUB 4.6.1: Bhagīratha ↔ Dhṛtarāṣṭra" as one Vedic meeting. JUB 4.6.1 actually puts Bhagīratha Aikṣvāka with Baka Dālbhya. Dhṛtarāṣṭra only enters through another text, KS 10.6, where Vaka Dālbhya disputes with him.\n\nInteresting! So this *is* a Vedic placement of Bhagīratha right? Why doesn\'t Bhagiratha appear in the explorer?';
+  const picked = [{ token: '@Agent', selector: 'agent:do' }, { token: '@Agent 1', selector: 'agent:agent-1' }];
+  assert.deepStrictEqual(composeRecipients(text, locateMentions(text, picked)), ['agent:agent-1']);
+  const waiting = { taskId: 't', messages: [], participants: [
+    { key: 'do', label: 'Agent', state: 'running' }, { key: 'agent-1', label: 'Agent 1', state: 'queued' }] };
+  const chip = activeAgentsHtml(waiting);
+  assert.match(chip, /class="conversation-presence ck-agent queued" title="Called — runs when the current turn ends">\s*<span class="presence-dot"><\/span>Agent 1/, chip);
+  // What the page showed before: the saved view still said idle, and nothing named Agent 1.
+  assert.ok(!activeAgentsHtml({ ...waiting, participants: [waiting.participants[0], { ...waiting.participants[1], state: 'idle' }] }).includes('Agent 1'));
+}
 assert.strictEqual(activeAgentsHtml({ participants: [{ key: 'do', label: 'Agent', state: 'running' }] }), '', 'a lone agent’s state is the header’s');
 
 // Agents waiting on their own pause (software-dev-participant-waits-v1): each

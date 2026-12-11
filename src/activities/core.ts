@@ -2,7 +2,7 @@ import { prepareRelaySession, relayBrowser, relayPromptNote } from '../agent/rel
 import { DatabaseCapacityError, DatabaseQueueTimeoutError, DatabaseUnavailableError } from '../store/async-sql.js';
 import { SignInHandovers } from '../platform/sign-in-handover.js';
 import { reviewedBy } from '../domain/sub-task-responses.js';
-import { ANY_PROVIDER, applyComputer, isAnyProvider, isCloudProvider, isComputerless, machineShape, normalizeComputer, withoutCheckoutsIfComputerless, worldMachine, type MachineShape,
+import { ANY_PROVIDER, applyComputer, describeMachine, isAnyProvider, isCloudProvider, isComputerless, machineShape, normalizeComputer, withoutCheckoutsIfComputerless, worldMachine, type MachineShape,
   MAX_PRICE_BY_PARAM } from '../domain/computer.js';
 import { computerlessApiKey, computerlessModelNeed, runsLoginCli } from '../agent/computerless.js';
 import { LoginSandboxes, type LoginSandbox } from '../agent/login-sandbox.js';
@@ -52,6 +52,7 @@ import { capacityCause, ComputeRouter, type RouterConnections } from '../world/c
 import { accountKey, dequeue, enqueue, wakeFullKey } from '../world/compute-queue.js';
 import { MachineQueued, leaseWaitDeadline } from '../world/machine-wait.js';
 import { SetupClock } from '../world/setup-clock.js';
+import { candidatePick, errorFailure, failureLine, finishSetupLog, openSetupLog, withSetupLog } from '../world/setup-log.js';
 import { AgentChannelLost, AgentToolsUnavailable, modelProviderUnavailable, toolsUnavailableActivity, toolsUnavailableNotice, ProviderCapacityFull, ProviderOutage, ProviderPolicyFailure, SandboxProviderFailure, confirmSandboxFailure, isProviderPolicyRejection, classifyProviderTurnError, isTransportError, isResourceKill, agentStopSignal, isUnsendableSession, freshSessionNotice, type LimitClassification } from '../agent/limits.js';
 import { cacheUsageReading, cappedModelLogins, probeClaudeUsage, probeCodexUsage, type UsageResult } from '../agent/usage.js';
 import { clearBranchUnpublished, markBranchUnpublished, markCheckpointStale } from '../world/checkpoint-staleness.js';
@@ -294,6 +295,12 @@ function providerUnavailable(error: unknown): unknown {
  * frees it, so the workflow waits for room on its own schedule, for hours,
  * instead of the activity retrying at once and then a person being asked
  * after twenty minutes (failures.ts CAPACITY_WAIT_LIMIT_MS). */
+/** A refusal a task waits out (a full provider, every machine in use), not one a person must fix (credit spent). */
+function waitsForRoom(error: unknown): boolean {
+  const room = capacityCause(error);
+  return Boolean(room) && room!.name !== 'ComputeCreditExhausted';
+}
+
 function capacityFailure(error: unknown): ApplicationFailure | undefined {
   for (let cause = error, depth = 0; cause && depth < 8; cause = (cause as { cause?: unknown }).cause, depth++) {
     if (cause instanceof ProviderCapacityFull || (cause as { name?: string }).name === 'ProviderCapacityFull') {
@@ -1046,6 +1053,12 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       typeof profileName === 'string' ? profileName : undefined));
   };
 
+  /** What a setup's steps are scrubbed with: every secret the task has received, read again before each write. */
+  async function setupScrubber(taskId: string) {
+    const secrets = new TaskSecrets({ store, broker: deps.broker, cardDetails: paymentCardDetails(store, deps.paymentRegistry) },
+      (await secretScope(store, taskId)));
+    return () => secrets.refresh();
+  }
   async function record(taskId: string, type: string, payload: Record<string, unknown>) {
     const ev = { type, taskId, ts: Date.now(), payload };
     const seq = (await store.appendEvent(ev));
@@ -2746,6 +2759,12 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       // attempt). Its signal stands for the activity's everywhere below.
       const clock = new SetupClock({ parent: ctx?.cancellationSignal });
       activitySignal = clock.signal;
+      // Its phases, as they happen, in the task's conversation (wiki features/setup-steps).
+      // A run that stopped to wait for a machine goes on in the same group.
+      const setup = await openSetupLog(store, args.taskId, 'setup', {
+        record: (payload) => record(args.taskId, 'agent.activity', payload),
+        scrubber: await setupScrubber(args.taskId),
+      });
       // Temporal delivers activity cancellation at heartbeat boundaries. Keep
       // that boundary live while a provider allocates and provisions the
       // sandbox (again for each provider "Any" tries).
@@ -2765,7 +2784,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       trace.signal = clock.signal;
       // Out of time, setup fails at once as infrastructure, whether or not
       // the step it is in notices: as Temporal's own timeout once abandoned it.
-      return await clock.bound(withTiming(trace, () => trace.measure('world.prepare', async () => {
+      const made = await withSetupLog(setup, () => clock.bound(withTiming(trace, () => trace.measure('world.prepare', async () => {
       const projectId = args.projectId ?? (await store.getTask(args.taskId))?.projectId;
       const project = projectId ? (await store.getProject(projectId)) : undefined;
       // The workflow passes the provider its task had when it started. A new
@@ -2797,6 +2816,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       if (store.hosted && !remote)
         throw new Error(`hosted deployments cannot run task code in the control plane (${kind}); select a remote runner`);
       (await record(args.taskId, 'world.provisioning', { provider: kind }));
+      await setup.begin();
+      await setup.phase('pick', 'Picking a computer');
       const forkPlan = (await store.getTask(args.taskId))?.params._forkWorld as ForkWorldSource | undefined;
       const forkSource = forkPlan && forkPlan.base === args.base ? forkPlan : undefined;
       let forkCheckpoint: import('../domain/types.js').WorldCheckpoint | undefined;
@@ -2835,7 +2856,10 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
               if (view && ['done', 'cancelled', 'failed'].includes(view.status ?? '')) return false;
               return view?.status === 'active' || Boolean(view?.agentTurn);
             };
-            if ((await sourceBusy())) (await record(args.taskId, 'world.fork-waiting', { sourceTaskId: forkSource.taskId }));
+            if ((await sourceBusy())) {
+              (await record(args.taskId, 'world.fork-waiting', { sourceTaskId: forkSource.taskId }));
+              await setup.phase('fork-wait', 'Waiting for the forked task to pause');
+            }
             while ((await sourceBusy())) {
               let context: ReturnType<typeof activityContext.current> | undefined;
               try { context = activityContext.current(); } catch { /* direct activity test */ }
@@ -3119,10 +3143,25 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         // trusted provisioning and are removed before the agent starts.
         if (Object.keys(httpsTokens).length) gitCredentials = { ...gitCredentials, httpsTokens, ...(hostedGitBase ? { hostedGitBase } : {}) };
       }
-      const provisionOn = async (kind: WorldKind, routedReason?: string): Promise<WorldHandle> => {
+      // Whatever setup alone holds is never shown, even if a command prints it.
+      setup.hide(gitCredentials?.sshKey, ...(gitCredentials?.sshKey?.split('\n') ?? []),
+        ...Object.values(gitCredentials?.repositories ?? {}), ...Object.values(gitCredentials?.httpsTokens ?? {}));
+      /** `kind`'s machine, made and prepared; `pick`: what "Any" chose and why
+       * (setup's first phase says it). A failure fails the phase it was in. */
+      const provisionOn = async (kind: WorldKind, routedReason?: string, pick?: string): Promise<WorldHandle> => {
+        try { return await provisionOnce(kind, routedReason, pick); }
+        catch (error) {
+          // Waiting for a machine goes on in its phase; a machine refused for room fails its phase, uncounted.
+          const room = waitsForRoom(error);
+          if (!room || setup.phaseKey !== 'pick') await setup.failPhase(errorFailure(error), { counted: !room });
+          throw error;
+        }
+      };
+      const provisionOnce = async (kind: WorldKind, routedReason?: string, pick?: string): Promise<WorldHandle> => {
         startCancellationHeartbeat(kind);
         const fitted = await fittedFor(kind);
         const sized = sizedFor(kind, fitted.config);
+        await setup.phase('pick', 'Picking a computer', pick ?? `${providerLabel(kind)} · ${describeMachine(machineShape(sized))}`);
         const environmentSelection = projectId
           ? (await selectProjectEnvironment(store, projectId, kind, executionConfig?.environment, forkCheckpoint?.environment, sized?.resources))
           : { built: false, environment: executionConfig?.environment };
@@ -3138,6 +3177,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             // Managed compute that is spent or fully in use waits like a full provider limit.
             throw capacityFailure(error) ?? error;
           }
+          // Admitted: what it picked, not the wait it had.
+          await setup.phase('pick', 'Picking a computer', pick ?? `${providerLabel(kind)} · ${describeMachine(machineShape(sized))}`);
         }
         // The project's ready image (wiki features/ready-images): what this
         // world will look like is the plan of the next one; whether it may
@@ -3158,6 +3199,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         const provision = async (image?: import('../store/ready-images.js').ReadyImage) => {
           let world: World;
           const generation = (((await store.currentWorld(args.taskId))?.generation ?? 0) + 1);
+          await setup.phase('start', 'Starting the computer', image ? "from the project's ready image" : undefined);
           try {
             world = await worlds.create(kind, {
               taskId: args.taskId,
@@ -3234,6 +3276,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
 
             if (forkCheckpoint) {
               activitySignal?.throwIfAborted();
+              await setup.phase('fork', "Restoring the source task's files");
               await timed('world.fork-restore', () => deps.checkpoints!.applyFork(forkCheckpoint.id, world, projectId!, { signal: activitySignal }));
               if (forkCheckpoint.ignored?.entries.length || forkCheckpoint.ignored?.truncated)
                 world.handle.warnings = [...(world.handle.warnings ?? []),
@@ -3324,6 +3367,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             }
             const reason = await deps.readyImages!.failed(image, error);
             (await record(args.taskId, 'world.ready-image', { used: false, imageId: image.id, reason }));
+            // Made again without it: the phase it failed in says why.
+            await setup.failPhase({ cause: `the ready image could not be used: ${failureLine(reason)}` });
             startCancellationHeartbeat(kind);
             return provision();
           }
@@ -3369,15 +3414,22 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         ? DISK_CANNOT_HOLD_DATA : `can't reach ${BRAND}`}` : undefined;
       try {
         return (await router.run(organizationId, route,
-          (candidate, reason) => provisionOn(candidate.provider as WorldKind, instead ? `${instead}; ${reason}` : reason),
+          (candidate, reason) => provisionOn(candidate.provider as WorldKind, instead ? `${instead}; ${reason}` : reason, candidatePick(candidate)),
           async (decision) => { await record(args.taskId, 'world.routed', { ...decision,
             ...(gaveWay ? { gaveWay: { provider: kind, reason: gaveWay } } : {}) }); })).value;
       } catch (error) {
         stopCancellationHeartbeat();
         throw unfitFailure(error) ?? capacityFailure(error) ?? error;
       }
-      })));
+      }))));
+      await finishSetupLog(store, args.taskId, setup);
+      return made;
       } catch (error) {
+        // Waiting for room (a full provider, every machine in use): the next
+        // attempt carries the same group on. Cancelled (the task was stopped),
+        // it stopped; anything else, running out of time too, failed.
+        await finishSetupLog(store, args.taskId, setup, { error, waits: waitsForRoom(error),
+          stopped: Boolean(ctx?.cancellationSignal?.aborted) && !clock.expired });
         const expired = clock.expired;
         if (expired) throw ApplicationFailure.create({ message: expired.message, type: 'world-infra', nonRetryable: false, cause: expired });
         // A computer that can never hold the project's data (the router found
