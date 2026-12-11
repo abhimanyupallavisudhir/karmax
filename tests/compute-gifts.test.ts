@@ -59,6 +59,8 @@ describe.each(storeBackends)('gifted packs ($name)', ({ open }) => {
     // It never renews: next month has the same $30, not $30 more.
     const nextMonth = Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth() + 1, 3);
     expect(await computeCredit(f.store, f.organization.id, nextMonth)).toMatchObject({ creditMicros: 5_000_000, topUpMicros: 30_000_000 });
+    // The organization's export carries it.
+    expect(JSON.stringify(await f.store.exportOrganization(f.organization.id))).toMatch(/"compute_topups":\[\{[^\]]*Welcome to tavya/);
     // A gift is no liability: nothing was paid for it.
     const report = await prepaidCreditReport(f.store);
     expect(report.totals).toMatchObject({ liabilityMicros: 0, giftedMicros: 30_000_000, organizations: 0 });

@@ -3410,6 +3410,10 @@ export class Store {
       subscription_gifts: (await selectRows(this.db, 'subscription_gifts', 'organizationId=?', [organizationId])),
       storage_pack_gifts: (await selectRows(this.db, 'storage_pack_gifts', 'organizationId=?', [organizationId])),
       compute_pack_gifts: (await selectRows(this.db, 'compute_pack_gifts', 'organizationId=?', [organizationId])),
+      // Prepaid credit: packs bought and gifted, and what each month drew from them.
+      compute_topups: (await selectRows(this.db, 'compute_topups', 'organizationId=?', [organizationId])),
+      compute_credit_months: (await selectRows(this.db, 'compute_credit_months', 'organizationId=?', [organizationId])),
+      compute_credit_draws: (await selectRows(this.db, 'compute_credit_draws', 'organizationId=?', [organizationId])),
       compute_price_changes: (await selectRows(this.db, 'compute_price_changes', 'organizationId=?', [organizationId])),
       subscription_billing_accounts: (await selectRows(this.db, 'subscription_billing_accounts', 'organizationId=?', [organizationId])),
       subscription_billing_checkouts: (await selectRows(this.db, 'subscription_billing_checkouts', 'organizationId=?', [organizationId])),
