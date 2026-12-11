@@ -4452,7 +4452,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       // from a briefing (after one upkeep step in the old one).
       // Every agent that works on the task — the main one and those called in
       // with @ — keeps its own Notes page and sessions under the same rules
-      // (wiki planned/called-in-long-running); the Responder and Reviewers do not.
+      // (wiki features/long-running § Agents called in); the Responder and Reviewers do not.
       const turnParams = preparationTask?.params as Record<string, unknown> | undefined;
       const notesOwner = args.role === 'agent' ? notesAgent(speaker) : args.role === 'do' ? MAIN_AGENT : undefined;
       const calledIn = !!notesOwner && notesOwner !== MAIN_AGENT;

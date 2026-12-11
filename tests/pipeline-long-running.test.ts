@@ -250,7 +250,7 @@ describe('software-dev: long-running mode', () => {
     }
   }, 180_000);
 
-  // ── Agents called in with @ (wiki planned/called-in-long-running) ──
+  // ── Agents called in with @ (wiki features/long-running § Agents called in) ──
   const startWithAgent = (name: string, prompt: string, params: Record<string, unknown>, extra: Record<string, unknown> = {}) =>
     startArgs(name, prompt, params, { 'agent-1': { provider: 'mock' } }, extra);
   const startArgs = async (name: string, prompt: string, params: Record<string, unknown>, agents: Record<string, unknown>, extra: Record<string, unknown>) => {

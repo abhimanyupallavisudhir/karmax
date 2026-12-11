@@ -200,7 +200,7 @@ describe('a task\'s Notes', () => {
   });
 });
 
-describe('agents called in with @ keep their own Notes (wiki planned/called-in-long-running)', () => {
+describe('agents called in with @ keep their own Notes (wiki features/long-running § Agents called in)', () => {
   async function called(f: Awaited<ReturnType<typeof fixture>>, participant = 'agent-1') {
     const caps = ['project:read', 'skill:write', 'task:read', 'task:edit', 'task:conversation:read'] as any;
     const tokens = (f.api as any).deps.tokens as TokenAuthority;

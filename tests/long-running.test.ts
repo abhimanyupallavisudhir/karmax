@@ -305,7 +305,7 @@ describe('a session that began outside the mode hears how it works, once', () =>
   });
 });
 
-describe('agents called in with @ (wiki planned/called-in-long-running)', () => {
+describe('agents called in with @ (wiki features/long-running § Agents called in)', () => {
   async function store() {
     const s = await Store.create(':memory:');
     cleanup.push(() => s.close());
