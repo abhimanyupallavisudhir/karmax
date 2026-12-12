@@ -22,63 +22,13 @@ import pg from 'pg';
 import { Store } from '../src/store/db.js';
 import { checkRepositoryUsage } from '../src/store/repository-usage.js';
 import { storageUsageView } from '../src/platform/storage-usage.js';
+import { round, seed, timed } from './repository-usage-seed.js';
 
 const ROWS = Number(process.argv[2] ?? 2_000_000);
-const BIG_SHARE = 0.8;
-const BIG_RESOURCES = 40, SMALL_ORGS = 200;
-
-async function timed<T>(run: () => Promise<T>, times = 5): Promise<{ medianMs: number; minMs: number; result: T }> {
-  const samples: number[] = [];
-  let result!: T;
-  for (let i = 0; i < times; i++) { const start = performance.now(); result = await run(); samples.push(performance.now() - start); }
-  samples.sort((a, b) => a - b);
-  return { medianMs: round(samples[Math.floor(samples.length / 2)]!), minMs: round(samples[0]!), result };
-}
-const round = (ms: number) => Math.round(ms * 100) / 100;
-
-async function seed(store: Store) {
-  const big = await store.createOrganization({ name: 'Big', ownerUserId: 'owner' });
-  const bigProject = await store.createProject('Raw data', {}, big.id);
-  const attachment = async (organizationId: string, projectId: string, name: string) => (await store.createResourceAttachment({
-    organizationId, projectId, name, driver: 'volume@1', target: { kind: 'path', path: name }, access: 'write', isolation: 'fork',
-    source: {}, credentialHandles: [], publish: 'review' })).id;
-  const bigAttachments: string[] = [];
-  for (let i = 0; i < BIG_RESOURCES; i++) bigAttachments.push(await attachment(big.id, bigProject.id, `part${i}`));
-  const small: Array<{ organizationId: string; attachmentId: string }> = [];
-  for (let i = 0; i < SMALL_ORGS; i++) {
-    const org = await store.createOrganization({ name: `Org ${i}`, ownerUserId: `owner${i}` });
-    const project = await store.createProject(`P${i}`, {}, org.id);
-    small.push({ organizationId: org.id, attachmentId: await attachment(org.id, project.id, 'data') });
-  }
-  // Bulk rows: a VALUES table of (attachment, organization) joined to a series, so the database generates them.
-  const bigRows = Math.round(ROWS * BIG_SHARE), smallRows = ROWS - bigRows;
-  const owners = [...bigAttachments.map((attachmentId) => ({ organizationId: big.id, attachmentId, rows: Math.round(bigRows / BIG_RESOURCES) })),
-    ...small.map((entry) => ({ ...entry, rows: Math.round(smallRows / SMALL_ORGS) }))];
-  const postgres = store.db.dialect === 'postgres';
-  for (const owner of owners) {
-    const sql = postgres
-      ? `INSERT INTO resource_repository_files (repository, attachmentId, organizationId, storageLocationId, kind, name, bytes, content, createdAt)
-         SELECT 'res-${owner.attachmentId}', '${owner.attachmentId}', '${owner.organizationId}', NULL,
-           CASE WHEN g % 50 = 0 THEN 'index' WHEN g % 997 = 0 THEN 'snapshots' ELSE 'data' END, md5(g::text || '${owner.attachmentId}'),
-           (g * 7919) % 16777216 + 1, NULL, 0 FROM generate_series(1, ${owner.rows}) g`
-      : `WITH RECURSIVE g(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM g WHERE n < ${owner.rows})
-         INSERT INTO resource_repository_files (repository, attachmentId, organizationId, storageLocationId, kind, name, bytes, content, createdAt)
-         SELECT 'res-${owner.attachmentId}', '${owner.attachmentId}', '${owner.organizationId}', NULL,
-           CASE WHEN n % 50 = 0 THEN 'index' WHEN n % 997 = 0 THEN 'snapshots' ELSE 'data' END, hex(randomblob(16)) || n,
-           (n * 7919) % 16777216 + 1, NULL, 0 FROM g`;
-    await store.db.exec(sql);
-  }
-  if (postgres) await store.db.exec('ANALYZE resource_repository_files');
-  const managed = `loc_managed_${big.id}`;
-  await store.saveStorageLocation({ id: managed, organizationId: big.id, name: 'Managed storage', kind: 'managed', config: {},
-    isDefault: true, status: 'ready', quotaBytes: 10 * 1024 ** 4 });
-  return { big, bigProject, bigAttachments, managed };
-}
-
 async function run(name: string, store: Store) {
   await store.revertRepositoryUsage(); // seed as a database from before the totals
   const seedStart = performance.now();
-  const { big, bigAttachments, managed } = await seed(store);
+  const { big, bigAttachments, managed } = await seed(store, ROWS);
   const seedMs = round(performance.now() - seedStart);
   const count = Number(((await store.db.prepare('SELECT COUNT(*) AS n FROM resource_repository_files').get()) as { n: number }).n);
 

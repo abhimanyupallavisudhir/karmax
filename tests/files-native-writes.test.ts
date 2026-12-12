@@ -214,7 +214,8 @@ it('replaces a one-file resource’s file natively', async () => {
 
 it('refuses new data past the organization’s storage quota, saying so', async () => {
   const f = await fixture();
-  vi.spyOn(f.store, 'storageLocationUsage').mockResolvedValue({ locationId: 'loc', retainedBytes: 1000, quotaBytes: 1000, availableBytes: 0 });
+  // Decided on exact totals (C2b): the writer asks storageLocationUsageForQuota, as the repository server does.
+  vi.spyOn(f.store, 'storageLocationUsageForQuota').mockResolvedValue({ locationId: 'loc', retainedBytes: 1000, quotaBytes: 1000, availableBytes: 0 });
   const located = await f.store.createResourceAttachment({ organizationId: f.project.organizationId!, projectId: f.project.id,
     name: 'located', driver: 'volume@1', target: { kind: 'path', path: 'located' }, access: 'write', isolation: 'fork',
     source: {}, credentialHandles: [], publish: 'review', storageLocationId: 'loc' });

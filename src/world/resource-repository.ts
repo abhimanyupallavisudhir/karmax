@@ -422,7 +422,7 @@ export class RepositoryAppendOnly extends Error {
  * (RepositoryQuotaExceeded; locks never count). The repository server and the
  * native writer (restic-native/writer.ts) both add files this way.
  */
-export async function admitRepositoryFile(store: Pick<Store, 'repositoryFile' | 'storageLocationUsage'>, file: RepositoryFilePlace,
+export async function admitRepositoryFile(store: Pick<Store, 'repositoryFile' | 'storageLocationUsageForQuota'>, file: RepositoryFilePlace,
   declared: number, options: { quota: boolean }): Promise<'stored' | 'new'> {
   const existing = await store.repositoryFile(file.repository, file.kind, file.name);
   if (existing) {
@@ -433,9 +433,12 @@ export async function admitRepositoryFile(store: Pick<Store, 'repositoryFile' | 
   return 'new';
 }
 
-async function checkQuota(store: Pick<Store, 'storageLocationUsage'>, storageLocationId: string | undefined, declared: number): Promise<void> {
+/** Refuse when `declared` more bytes do not fit the location's quota: decided
+ * on the exact totals, never on stale ones (Store.storageLocationUsageForQuota). */
+async function checkQuota(store: Pick<Store, 'storageLocationUsageForQuota'>, storageLocationId: string | undefined, declared: number): Promise<void> {
   if (!storageLocationId) return;
-  const usage = await store.storageLocationUsage(storageLocationId);
+  const usage = await store.storageLocationUsageForQuota(storageLocationId,
+    (usage) => usage.quotaBytes != null && usage.retainedBytes + declared > usage.quotaBytes);
   if (usage.quotaBytes != null && usage.retainedBytes + declared > usage.quotaBytes) throw new RepositoryQuotaExceeded(usage.retainedBytes, usage.quotaBytes);
 }
 

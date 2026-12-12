@@ -190,6 +190,24 @@ describe('changing storage packs', () => {
     expect(room.provider.calls.at(-1)).toMatchObject({ method: 'updateStoragePacks', input: { storagePacks: 1 } });
     await room.store.close();
   });
+
+  it('decides on the exact stored data, not on running totals a rollback left stale', async () => {
+    const f = await subscribed('team', 2);
+    const id = managedStorageLocationId(f.organization.id);
+    await storeBytes(f.store, f.organization.id, 0);
+    await f.store.recordRepositoryFile({ repository: 'res-a', attachmentId: 'att_a', organizationId: f.organization.id,
+      storageLocationId: id, kind: 'data', name: 'p', bytes: 50 * GIB });
+    // The totals say 250 GB (the 200 GB quota with one pack fewer would not hold it); the rows say 50 GB.
+    await f.store.db.prepare('UPDATE resource_repository_usage SET bytes = bytes + ? WHERE organizationId = ?').run(200 * GIB, f.organization.id);
+    await f.billing.storagePacks(f.organization.id, 1, 'remove-stale');
+    expect(f.provider.calls.at(-1)).toMatchObject({ method: 'updateStoragePacks', input: { storagePacks: 1 } });
+    expect((await f.store.storageLocationUsage(id)).retainedBytes).toBe(50 * GIB);
+    // Truly too much stays refused, in the same words.
+    await f.store.recordRepositoryFile({ repository: 'res-a', attachmentId: 'att_a', organizationId: f.organization.id,
+      storageLocationId: id, kind: 'data', name: 'q', bytes: 100 * GIB });
+    await expect(f.billing.storagePacks(f.organization.id, 0, 'remove-all-stale')).rejects.toThrow(/Free 50 GB of stored data first/);
+    await f.store.close();
+  });
 });
 
 describe('gifted storage packs', () => {

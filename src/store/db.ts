@@ -155,7 +155,7 @@ import { AGENT_STEP_TABLES, AGENT_STEP_TABLE_NAMES, countSteps, countTurns, even
 import { ATTENTION_TABLES, ATTENTION_TABLE_NAMES } from './attention.js';
 import { METRIC_TABLES, METRIC_TABLE_NAMES, METRIC_TASK_TABLE_NAMES } from './metrics.js';
 import { REPOSITORY_USAGE_MARKER, REPOSITORY_USAGE_TABLES, REPOSITORY_USAGE_TABLE_NAMES, attachmentRepositoryBytes,
-  computeRepositoryUsage, countRepositoryFile, dropRepositoryUsage, locationRepositoryBytes, managedRepositoryBytesByAttachment,
+  checkRepositoryUsage, computeRepositoryUsage, countRepositoryFile, dropRepositoryUsage, locationRepositoryBytes, managedRepositoryBytesByAttachment,
   managedRepositoryBytesByProject } from './repository-usage.js';
 import type { SiteAnalyticsCount, SiteAnalyticsRow, SiteVisitorMark } from '../domain/site-analytics.js';
 
@@ -361,6 +361,16 @@ const purgedDelegation = (json: string): boolean => {
 type EventRow = { seq: number; type: string; taskId: string; ts: number; payload: string };
 const storedEvent = (row: EventRow): KarmaxEvent & { seq: number } =>
   ({ seq: row.seq, type: row.type, taskId: row.taskId, ts: row.ts, payload: JSON.parse(row.payload) });
+
+/** How long a recount of an organization's repository totals serves later
+ * refusals (Store.recountRepositoryUsage): a burst of refused uploads (restic
+ * sends several at once and retries) costs one scan, not one each. */
+export const RECOUNT_SERVES_MS = 5_000;
+
+/** A quota check that would refuse on the running totals alone (Store.refusingOnlyWhenExact). */
+class OverByTotals extends Error {
+  constructor() { super('the storage totals say this does not fit; recount before refusing'); }
+}
 
 export class Store {
   /** Compound service mutations must include their reads in this boundary. */
@@ -9184,6 +9194,64 @@ export class Store {
       ...(quotaBytes == null ? {} : { availableBytes: Math.max(0, quotaBytes - retainedBytes) }) };
   }
 
+  /**
+   * A location's usage for a decision that refuses (or deletes) when
+   * `over(usage)`: the running totals, which can only be stale for a day
+   * (wiki features/managed-storage § Usage totals). When they say over, the
+   * organization's totals are recounted from their file rows first
+   * (recountRepositoryUsage) and the usage read again, so a stale total never
+   * refuses: only the exact one can. The fast path is unchanged.
+   */
+  async storageLocationUsageForQuota(locationId: string, over: (usage: StorageLocationUsage) => boolean): Promise<StorageLocationUsage> {
+    const usage = await this.storageLocationUsage(locationId);
+    if (!over(usage)) return usage;
+    await this.recountRepositoryUsage((await this.getStorageLocation(locationId))!.organizationId);
+    return this.storageLocationUsage(locationId);
+  }
+
+  /** Whether `bytes` more fit the organization's managed storage (no location yet, or no limit: yes), on exact totals. */
+  async managedStorageFits(organizationId: string, bytes: number): Promise<boolean> {
+    const location = (await this.listStorageLocations(organizationId)).find((candidate) => candidate.kind === 'managed');
+    const fits = (usage: StorageLocationUsage) => usage.availableBytes === undefined || usage.availableBytes >= bytes;
+    return !location || fits(await this.storageLocationUsageForQuota(location.id, (usage) => !fits(usage)));
+  }
+
+  /** Recounts that refusals of the same organization share: running, or finished within RECOUNT_SERVES_MS. */
+  private usageRecounts = new Map<string, { done: Promise<void>; at?: number }>();
+
+  /**
+   * Recount one organization's repository totals from its file rows and
+   * correct any that drifted, each under its row's lock: the daily repair
+   * (checkRepositoryUsage), scoped to that organization. A refusal arriving
+   * while one runs, or within RECOUNT_SERVES_MS after, is served by it: the
+   * totals were exact then and every write since kept them. Inside a
+   * transaction it runs in it (and its corrections commit or roll back with it).
+   */
+  async recountRepositoryUsage(organizationId: string): Promise<void> {
+    if (this.db.inTransaction()) { await checkRepositoryUsage(this.db, { repair: true, organizationId }); return; }
+    const now = Date.now();
+    const recent = this.usageRecounts.get(organizationId);
+    if (recent && (recent.at === undefined || now - recent.at < RECOUNT_SERVES_MS)) return recent.done;
+    for (const [id, entry] of this.usageRecounts) if (entry.at !== undefined && now - entry.at >= RECOUNT_SERVES_MS) this.usageRecounts.delete(id);
+    const entry: { done: Promise<void>; at?: number } = { done: Promise.resolve() };
+    entry.done = checkRepositoryUsage(this.db, { repair: true, organizationId }).then(
+      () => { entry.at = Date.now(); },
+      (error) => { this.usageRecounts.delete(organizationId); throw error; });
+    this.usageRecounts.set(organizationId, entry);
+    return entry.done;
+  }
+
+  /** A write whose quota check, inside its own transaction, reads the running
+   * totals: `write(false)` throws OverByTotals where it would refuse; then the
+   * organization is recounted (outside that transaction, so the correction
+   * stands either way) and `write(true)` decides on the exact totals. */
+  private async refusingOnlyWhenExact<T>(organizationId: string, write: (recounted: boolean) => Promise<T>): Promise<T> {
+    try { return await write(false); }
+    catch (error) { if (!(error instanceof OverByTotals)) throw error; }
+    await this.recountRepositoryUsage(organizationId);
+    return write(true);
+  }
+
   /** What the organization's managed storage holds against its limit, also
    * before its location row exists (it is made on first use; a read never
    * makes it): then what it holds was recorded without a location. */
@@ -9239,7 +9307,7 @@ export class Store {
    * because a world that cannot checkpoint cannot park (it keeps running). */
   async reserveStorageUpload(uploadId: string, organizationId: string, storageLocationId: string,
     bytes: number, expiresAt: number, options: { enforceQuota?: boolean } = {}): Promise<void> {
-    return this.db.transaction(async () => {
+    return this.refusingOnlyWhenExact(organizationId, (recounted) => this.db.transaction(async () => {
 
     if (!Number.isSafeInteger(bytes) || bytes < 0) throw new Error('invalid storage upload reservation');
     // Usage plus pending reservations is checked against the quota under the
@@ -9253,15 +9321,17 @@ export class Store {
       const total = retained + Number(((await this.db.prepare(`SELECT COALESCE(SUM(bytes), 0) AS bytes
         FROM storage_upload_reservations WHERE storageLocationId=? AND uploadId<>?`)
         .get(storageLocationId, uploadId)) as any)?.bytes ?? 0) + bytes;
-      if (options.enforceQuota !== false && quotaBytes != null && total > quotaBytes)
+      if (options.enforceQuota !== false && quotaBytes != null && total > quotaBytes) {
+        if (!recounted) throw new OverByTotals();
         throw new Error(`managed upload quota exceeded (${total} retained or pending bytes, ${quotaBytes} byte limit)`);
+      }
       (await this.db.prepare(`INSERT INTO storage_upload_reservations (uploadId, organizationId, storageLocationId, bytes, expiresAt)
         VALUES (?, ?, ?, ?, ?) ON CONFLICT(uploadId) DO UPDATE SET bytes=excluded.bytes, expiresAt=excluded.expiresAt`)
         .run(uploadId, organizationId, storageLocationId, bytes, expiresAt));
       (await this.db.exec('COMMIT'));
-    } catch (error) { (await this.db.exec('ROLLBACK')); throw error; }
+    } catch (error) { if (!(error instanceof OverByTotals)) (await this.db.exec('ROLLBACK')); throw error; }
   
-    });
+    }));
   }
 
   async releaseStorageUpload(uploadId: string): Promise<void> {
@@ -9274,7 +9344,7 @@ export class Store {
 
   async retainResourceChunks(organizationId: string, chunks: Array<{ id: string; bytes: number }>, storageLocationId?: string,
     options: { enforceQuota?: boolean } = {}): Promise<void> {
-    return this.db.transaction(async () => {
+    return this.refusingOnlyWhenExact(organizationId, (recounted) => this.db.transaction(async () => {
 
     const insert = this.db.prepare(`INSERT INTO resource_snapshot_chunks (organizationId, chunkId, storageLocationId, refs, bytes)
       VALUES (?, ?, ?, 1, ?) ON CONFLICT(organizationId, chunkId) DO UPDATE SET refs=resource_snapshot_chunks.refs+1`);
@@ -9292,8 +9362,10 @@ export class Store {
         // The same total the quota is shown against: chunks, and for managed
         // storage also artifacts and checkpoints.
         const { retainedBytes: used, quotaBytes } = (await this.storageLocationUsage(storageLocationId));
-        if (quotaBytes != null && used + newBytes > quotaBytes)
+        if (quotaBytes != null && used + newBytes > quotaBytes) {
+          if (!recounted) throw new OverByTotals();
           throw new Error(`managed storage quota exceeded (${used + newBytes} bytes requested, ${quotaBytes} byte limit)`);
+        }
       }
       // A capture retains a reused baseline chunk without writing it again, so
       // a delete of that chunk still pending since its release must not purge it.
@@ -9304,9 +9376,9 @@ export class Store {
       }
       (await this.db.exec('COMMIT'));
     }
-    catch (error) { (await this.db.exec('ROLLBACK')); throw error; }
+    catch (error) { if (!(error instanceof OverByTotals)) (await this.db.exec('ROLLBACK')); throw error; }
   
-    });
+    }));
   }
 
   /** A resource repository's file, as its server recorded it (world/resource-repository.ts). */
