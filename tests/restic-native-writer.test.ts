@@ -7,6 +7,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { hostResticBinary } from '../src/world/restic.js';
 import { unpackedFile } from '../src/world/restic-native/writer.js';
+import { BlobWorkers } from '../src/world/restic-native/blob-workers.js';
 import { Chunker, DirectoryBackend, EditRefused, NativeRepository, PACK_BYTES, RepositoryLocked, contentIdentity, lockRepository, parseTree,
   treeJson, writeVersion, type FileEdit } from '../src/world/restic-native/index.js';
 
@@ -357,6 +358,24 @@ describe('a version written natively into a repository restic wrote', () => {
     const written = await writeVersion(await f.open(), { snapshot: base.id }, [[{ op: 'write', path: 'b/c.txt', source: fromBytes(seeded('v1', 900_000)) }]], { quota: false });
     f.check();
     expect(sha(fs.readFileSync(path.join(f.restore(written.snapshot!), 'b/c.txt')))).toBe(sha(seeded('v1', 900_000)));
+  }, 60_000);
+});
+
+describe('the writer’s worker threads', () => {
+  it('fail a write loudly, never hang it, when a worker fails or stops', async () => {
+    const pool = new BlobWorkers(() => 1);
+    const key = { encryption: crypto.randomBytes(32), macK: crypto.randomBytes(16), macR: crypto.randomBytes(16) };
+    try {
+      expect((await pool.seal(key, true, Buffer.from('fine'))).length).toBeGreaterThan(32);
+      await expect(pool.seal({ ...key, encryption: crypto.randomBytes(7) }, true, Buffer.from('a bad key'))).rejects.toThrow(/worker failed/);
+      const session = pool.chunker('3dea92648f6e83');
+      const cut = session.push(seeded('cut short', 4 << 20));
+      const stopping = pool.close();
+      await expect(cut).rejects.toThrow(/stopped/);
+      await stopping;
+      // A pool that lost its workers starts new ones.
+      expect((await pool.seal(key, false, Buffer.from('again'))).length).toBe(5 + 32);
+    } finally { await pool.close(); }
   }, 60_000);
 });
 

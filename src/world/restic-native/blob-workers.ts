@@ -9,10 +9,11 @@ import type { BlobWorkerReply, BlobWorkerRequest } from './blob-worker.js';
  * blobs (zstd, AES-256-CTR, Poly1305-AES, ~200 MiB/s) would otherwise hold the
  * gateway's main thread for ~10 s of every GiB uploaded. One file's chunking
  * stays on one worker (its chunker is a stream's state); seals go to whichever
- * worker has least to do, so a large upload uses several cores. Started on
- * first use, stopped after a minute without work; they never keep the process
- * alive. Up to `KARMAX_RESTIC_WRITER_THREADS` (default: the cores but one, at
- * most 4).
+ * worker has least to do. Started on first use, stopped after a minute
+ * without work; they never keep the process alive. Two threads (one on a
+ * machine of one or two cores): one chunks while both seal, ~125 MiB/s per
+ * upload. More barely add to that (the chunker is serial), and each holds
+ * ~100 MB more while busy: V8 frees a worker's large buffers lazily.
  */
 
 const IDLE_MS = 60_000;
@@ -31,7 +32,7 @@ export class BlobWorkers {
   private nextSession = 1;
   private idle: NodeJS.Timeout | undefined;
 
-  constructor(private readonly size = () => Math.max(1, Math.min(4, Number(process.env.KARMAX_RESTIC_WRITER_THREADS) || os.availableParallelism() - 1))) {}
+  constructor(private readonly size = () => Math.max(1, Math.min(2, os.availableParallelism() - 1))) {}
 
   /** A chunking session for one file, on the worker with fewest sessions. */
   chunker(polynomial: string): ChunkSession {
@@ -80,7 +81,7 @@ export class BlobWorkers {
   }
 
   private start(): Slot {
-    const worker = new Worker(BOOT, { eval: true });
+    const worker = new Worker(BOOT, { eval: true, resourceLimits: { maxOldGenerationSizeMb: 64, maxYoungGenerationSizeMb: 8 } });
     worker.unref();
     const slot: Slot = { worker, pending: new Map(), load: 0, sessions: 0 };
     const fail = (error: Error) => {
@@ -108,7 +109,8 @@ export class BlobWorkers {
     if (!slot.pending.size) slot.worker.ref();
     return new Promise<BlobWorkerReply>((resolve, reject) => {
       slot.pending.set(id, { resolve, reject });
-      slot.worker.postMessage({ ...request, id }, transfer);
+      try { slot.worker.postMessage({ ...request, id }, transfer); }
+      catch (error) { slot.pending.delete(id); reject(error); }
     }).finally(() => {
       slot.load -= bytes;
       if (!slot.pending.size) slot.worker.unref();
