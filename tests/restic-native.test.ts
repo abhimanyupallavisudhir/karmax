@@ -161,13 +161,13 @@ describe.each([
   it('fetches only the blobs covering a range, so the end of a file spanning many packs costs a blob or two', async () => {
     const root = (await repository.snapshot(snapshot)).tree;
     const content = (await repository.node(root, ['big.bin']))!.content!;
-    const packs = new Set(await Promise.all(content.map(async (id) => (await repository.entry(id)).pack)));
+    const packs = new Set(await Promise.all(content.map(async (id) => (await repository.entry(id, 'data')).pack)));
     expect(packs.size).toBeGreaterThanOrEqual(5);
     const size = BIG;
     // The blobs that hold the last MiB, from the end.
     const covering: Array<{ length: number }> = [];
     for (let at = content.length - 1, held = 0; at >= 0 && held < 1024 * 1024; at--) {
-      const entry = await repository.entry(content[at]!);
+      const entry = await repository.entry(content[at]!, 'data');
       covering.push(entry);
       held += entry.uncompressedLength || entry.length - 32;
     }
@@ -184,14 +184,17 @@ describe.each([
     const root = (await repository.snapshot(snapshot)).tree;
     const text = (await repository.node(root, ['text.log']))!.content!;
     const big = (await repository.node(root, ['big.bin']))!.content!;
-    const compressed = (id: string) => repository.entry(id).then((entry) => Boolean(entry.uncompressedLength));
-    expect((await repository.entry(root)).type).toBe('tree');
-    expect((await repository.entry(text[0]!)).type).toBe('data');
+    const compressed = (id: string, type: 'data' | 'tree' = 'data') => repository.entry(id, type).then((entry) => Boolean(entry.uncompressedLength));
+    expect((await repository.entry(root, 'tree')).type).toBe('tree');
+    expect((await repository.entry(text[0]!, 'data')).type).toBe('data');
+    // Indexed by type too: the tree is not a data blob, nor the content a tree.
+    expect(repository.has(root, 'data')).toBe(false);
+    expect(repository.has(text[0]!, 'tree')).toBe(false);
     const compresses = options.version === 2 && options.compression !== 'off';
     expect(await compressed(text[0]!)).toBe(compresses);
     expect(await compressed(big[0]!)).toBe(compresses);
     // Format 2 compresses trees whatever --compression says (it applies to file contents).
-    expect(await compressed(root)).toBe(options.version === 2);
+    expect(await compressed(root, 'tree')).toBe(options.version === 2);
   });
 
   it('gives the content identity Files has always given', async () => {
@@ -538,7 +541,7 @@ describe('a repository restic keeps changing', () => {
     const repository = await NativeRepository.open(fixture.backend, PASSWORD);
     const content = (await repository.node((await repository.snapshot(snapshot)).tree, ['file.bin']))!.content!;
     expect(content.length).toBeGreaterThan(1);
-    const entry = await repository.entry(content.at(-1)!);
+    const entry = await repository.entry(content.at(-1)!, 'data');
     const pack = path.join(fixture.repo, 'data', entry.pack.slice(0, 2), entry.pack);
     fs.chmodSync(pack, 0o600);
     const bytes = fs.readFileSync(pack);
@@ -633,8 +636,20 @@ describe('the blob index', () => {
     for (let at = 0; at < blobs.length; at += 16) index.addPack(sha(Buffer.from(`pack ${at}`)), blobs.slice(at, at + 16));
     expect(index.size).toBe(200_000);
     expect(index.bytes() / index.size).toBeLessThan(100);
-    for (const blob of [blobs[0]!, blobs[77_777]!, blobs.at(-1)!]) expect(index.lookup(blob.id)).toMatchObject({ type: blob.type, offset: blob.offset, length: blob.length });
-    expect(index.lookup(sha(Buffer.from('never stored')))).toBeUndefined();
+    for (const blob of [blobs[0]!, blobs[77_777]!, blobs.at(-1)!]) expect(index.lookup(blob.id, blob.type)).toMatchObject({ type: blob.type, offset: blob.offset, length: blob.length });
+    expect(index.lookup(sha(Buffer.from('never stored')), 'data')).toBeUndefined();
+  });
+
+  it('keeps a data blob and a tree blob of the same id apart, as restic does', () => {
+    const index = new BlobIndex();
+    const id = sha(Buffer.from('{"nodes":[]}\n'));
+    index.addPack(sha(Buffer.from('tree pack')), [{ id, type: 'tree', offset: 0, length: 40 }]);
+    expect(index.lookup(id, 'tree')).toMatchObject({ type: 'tree', length: 40 });
+    expect(index.has(id, 'data')).toBe(false);
+    index.addPack(sha(Buffer.from('data pack')), [{ id, type: 'data', offset: 100, length: 50 }]);
+    expect(index.size).toBe(2);
+    expect(index.lookup(id, 'data')).toMatchObject({ pack: sha(Buffer.from('data pack')), type: 'data', offset: 100, length: 50 });
+    expect(index.lookup(id, 'tree')).toMatchObject({ pack: sha(Buffer.from('tree pack')), offset: 0 });
   });
 });
 

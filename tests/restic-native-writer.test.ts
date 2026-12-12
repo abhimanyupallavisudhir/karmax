@@ -8,8 +8,9 @@ import { promisify } from 'node:util';
 import { hostResticBinary } from '../src/world/restic.js';
 import { unpackedFile } from '../src/world/restic-native/writer.js';
 import { BlobWorkers } from '../src/world/restic-native/blob-workers.js';
-import { Chunker, DirectoryBackend, EditRefused, NativeRepository, PACK_BYTES, RepositoryLocked, contentIdentity, lockRepository, parseTree,
+import { Chunker, DirectoryBackend, EditRefused, NativeRepository, PACK_BYTES, RepositoryLocked, RepositoryLockLost, contentIdentity, lockRepository, parseTree,
   treeJson, writeVersion, type FileEdit } from '../src/world/restic-native/index.js';
+import { ABORT_MS, REFRESH_MS } from '../src/world/restic-native/lock.js';
 
 // The native restic writer (wiki planned/files-drive D1, B1) against real
 // repositories of the restic worlds pin (0.19.1): what it writes, restic
@@ -247,6 +248,31 @@ describe('a version written natively into a repository restic wrote', () => {
     write(other, 'same-bytes.bin', fresh);
     expect(f.backup(other).summary.data_blobs).toBe(0);
     f.check();
+  }, 60_000);
+
+  it('stores a file whose bytes are a tree’s JSON as data, though a tree of that id exists', async () => {
+    // An empty folder's tree is `{"nodes":[]}` and a newline; a file of exactly
+    // those bytes is a data blob with the same id. restic indexes (id, type),
+    // so both must be stored.
+    const treeBytes = Buffer.from(treeJson([]));
+    expect(treeBytes.toString()).toBe('{"nodes":[]}\n');
+    const f = fixture();
+    fs.mkdirSync(path.join(f.source, 'empty'));
+    write(f.source, 'a.txt', 'a\n');
+    const base = f.backup();
+    const written = await writeVersion(await f.open(), { snapshot: base.id }, [[{ op: 'write', path: 'tree.json', source: fromBytes(treeBytes) }]], { quota: false });
+    expect(written.stats.dataBlobs).toBe(1);
+    f.check();
+    expect(fs.readFileSync(path.join(f.restore(written.snapshot!), 'tree.json'))).toEqual(treeBytes);
+
+    // And within one write: the file first (data), then a new empty folder (its tree).
+    const g = fixture();
+    write(g.source, 'a.txt', 'a\n');
+    const plain = g.backup();
+    const both = await writeVersion(await g.open(), { snapshot: plain.id }, [[{ op: 'write', path: 'tree.json', source: fromBytes(treeBytes) }, { op: 'mkdir', path: 'new-empty' }]], { quota: false });
+    expect(both.stats.dataBlobs).toBe(1);
+    g.check();
+    expect(listing(g.restore(both.snapshot!))).toMatchObject({ 'tree.json': `${sha(treeBytes)}:644`, 'new-empty/': 'dir' });
   }, 60_000);
 
   it('streams a file over many packs, each at most 16 MiB, and restic reads it back', async () => {
@@ -497,6 +523,101 @@ describe('restic’s lock protocol', () => {
       expect(lock.settled).toBe(2);
       expect(fs.readdirSync(path.join(f.repo, 'locks'))).toEqual([lock.name]);
     } finally { await lock.release(); }
+  }, 60_000);
+
+  it('never trusts an index read before its lock: what a prune deleted meanwhile is stored again', async () => {
+    const f = fixture();
+    const doomed = seeded(`doomed-${Math.random()}`, 300_000);
+    write(f.source, 'doomed.bin', doomed);
+    write(f.source, 'keep.txt', 'kept\n');
+    const base = f.backup().id;
+    // A backend whose index reads can be held open once read: a refresh then
+    // finishes with what it listed and read before a prune.
+    let gate: Promise<void> | undefined;
+    let open!: () => void;
+    let held!: () => void;
+    const holding = new Promise<void>((resolve) => { held = resolve; });
+    class Held extends DirectoryBackend {
+      override async read(kind: Parameters<DirectoryBackend['read']>[0], name: string): Promise<Buffer> {
+        const data = await super.read(kind, name);
+        if (kind === 'index' && gate) { held(); await gate; }
+        return data;
+      }
+    }
+    const repository = await NativeRepository.open(new Held(f.repo), PASSWORD);
+    fs.rmSync(path.join(f.source, 'doomed.bin'));
+    const kept = f.backup().id;
+    // A refresh begins before the write's lock (a reader's), reads the new index file, and is held.
+    gate = new Promise<void>((resolve) => { open = resolve; });
+    const early = repository.refreshIndex();
+    await holding;
+    // Meanwhile a prune deletes the doomed bytes and rewrites the index.
+    f.restic(['forget', base]);
+    f.restic(['prune', '--max-unused', '0']);
+    expect(f.restic(['list', 'blobs'])).not.toContain(sha(doomed));
+    // The write locks, then the early refresh finishes with its stale index.
+    const written = writeVersion(repository, { snapshot: kept }, [[{ op: 'write', path: 'again.bin', source: fromBytes(doomed) }]], { quota: false });
+    await waitFor(() => fs.readdirSync(path.join(f.repo, 'locks')).length > 0);
+    gate = undefined;
+    open();
+    await early;
+    const done = await written;
+    // The doomed blob was stored again, not taken as present.
+    expect(done.stats.dataBlobs).toBe(1);
+    f.check();
+    expect(sha(fs.readFileSync(path.join(f.restore(done.snapshot!), 'again.bin')))).toBe(sha(doomed));
+  }, 120_000);
+
+  it('gives a lock up once it could not be refreshed for 22.5 minutes, and writes nothing more under it', async () => {
+    const f = fixture();
+    write(f.source, 'a.txt', 'a\n');
+    const base = f.backup().id;
+    let failing = false;
+    class Failing extends DirectoryBackend {
+      override async write(kind: Parameters<DirectoryBackend['write']>[0], name: string, data: Buffer): Promise<void> {
+        if (failing && kind === 'locks') throw new Error('the storage stopped answering');
+        return super.write(kind, name, data);
+      }
+    }
+    const repository = await NativeRepository.open(new Failing(f.repo), PASSWORD);
+    let clock = Date.now();
+    const now = () => clock;
+    expect(ABORT_MS).toBe(22.5 * 60_000);
+
+    // A refresh that works keeps the lock; one that fails does not, once ABORT_MS passed since the last good one.
+    const lock = await lockRepository(repository, { now });
+    try {
+      clock += REFRESH_MS;
+      await lock.refresh();
+      clock += ABORT_MS - 1_000;
+      expect(() => lock.check()).not.toThrow();
+      failing = true;
+      await lock.refresh();
+      clock += 2_000;
+      expect(() => lock.check()).toThrow(RepositoryLockLost);
+      // Lost stays lost, even if the storage answers again.
+      failing = false;
+      await lock.refresh();
+      expect(() => lock.check()).toThrow(RepositoryLockLost);
+    } finally { await lock.release(); }
+    expect(fs.readdirSync(path.join(f.repo, 'locks'))).toEqual([]);
+
+    // A write whose lock is lost midway stops: no index, no snapshot.
+    const snapshots = fs.readdirSync(path.join(f.repo, 'snapshots'));
+    const indexes = fs.readdirSync(path.join(f.repo, 'index'));
+    async function* stalled() {
+      yield seeded('first', 100_000);
+      failing = true;
+      clock += ABORT_MS + 1;
+      yield seeded('second', 100_000);
+    }
+    await expect(writeVersion(repository, { snapshot: base }, [[{ op: 'write', path: 'b.bin', source: stalled }]], { quota: false, lock: { now } }))
+      .rejects.toBeInstanceOf(RepositoryLockLost);
+    expect(fs.readdirSync(path.join(f.repo, 'snapshots'))).toEqual(snapshots);
+    expect(fs.readdirSync(path.join(f.repo, 'index'))).toEqual(indexes);
+    expect(fs.readdirSync(path.join(f.repo, 'locks'))).toEqual([]);
+    failing = false;
+    f.check();
   }, 60_000);
 
   it('gives up when a lock stays past its wait, saying the repository is busy', async () => {

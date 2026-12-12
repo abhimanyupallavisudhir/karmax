@@ -16,7 +16,7 @@ export { diffTrees, factsOf, type DiffRoot, type NodeFacts, type TreeChange } fr
 export { contentIdentity, contentIdentityOf } from './identity.js';
 export { Chunker, MAX_CHUNK, MIN_CHUNK } from './chunker.js';
 export { PACK_BYTES, RepositoryWriter, type WriterStats } from './writer.js';
-export { acquire as lockRepository, RepositoryLocked, withLock, type LockOptions } from './lock.js';
+export { acquire as lockRepository, RepositoryLocked, RepositoryLockLost, withLock, type HeldLock, type LockOptions } from './lock.js';
 export { EditRefused, TreeEditor, parseTree, treeJson, type EditChange, type TreeEdit } from './tree-edit.js';
 export { writeVersion, type BatchResult, type FileEdit, type VersionBase, type VersionPart, type WriteOptions, type WrittenVersion } from './version.js';
 

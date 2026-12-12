@@ -8,6 +8,7 @@ import { capsOf, projectFilesFixture } from './helpers/project-files-fixture.js'
 import { hostResticBinary } from '../src/world/restic.js';
 import { forgetReads, storedRef } from '../src/world/restic-engine.js';
 import type { FileActivityInput, ResourceRevision } from '../src/domain/types.js';
+import { checkRepositoryUsage } from '../src/store/repository-usage.js';
 
 // Files' data edits written natively (wiki planned/files-drive D1, B1): one
 // new version per batch (or per burst of batches), made from the change
@@ -78,6 +79,8 @@ it.each(['1', '0'] as const)('changes data the same way with KARMAX_RESTIC_NATIV
   const f = await fixture();
   const photo = crypto.randomBytes(900_000);
   const uploaded = await f.upload(photo);
+  const stored = async () => Number(((await f.store.db.prepare('SELECT SUM(bytes) AS bytes FROM resource_repository_usage WHERE attachmentId=?').get(f.data.id)) as any)?.bytes ?? 0);
+  const before = await stored();
   const runs = countResticRuns();
   const result = await f.change(BATCH(uploaded));
   expect(result).toMatchObject({ status: 200, body: { commits: [], data: [{ name: 'raw_data' }] } });
@@ -92,6 +95,9 @@ it.each(['1', '0'] as const)('changes data the same way with KARMAX_RESTIC_NATIV
   expect(crypto.createHash('sha256').update(Buffer.from(await raw.arrayBuffer())).digest('hex')).toBe(crypto.createHash('sha256').update(photo).digest('hex'));
   const revision = await f.current();
   expect(revision).toMatchObject({ files: 4, bytes: 'alpha, replaced\n'.length + 900_000 + 2 * 'x,y\n1,2\n'.length });
+  // The new repository files count in the storage totals (C2) as they are recorded, in the same transaction.
+  expect(await stored()).toBeGreaterThan(before + 800_000);
+  expect(await checkRepositoryUsage(f.store.db)).toEqual([]);
   if (setting === '1') {
     // The revision row carries the file changes, written in its transaction, by whom and how.
     expect(f.activity).toHaveLength(1);

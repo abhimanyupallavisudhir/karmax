@@ -57,8 +57,10 @@ export async function writeVersion(repository: NativeRepository, base: VersionBa
   if (base?.parts && !options.partOf) throw new Error('a version kept in parts stays in parts');
   // What the version starts from is read while the lock settles (lock.ts), under it.
   const lock = await acquire(repository, options.lock, async () => {
-    // A prune may have rewritten the index since it was read: under the lock, it is current.
-    await repository.refreshIndex();
+    // A prune may have rewritten the index since it was read. Listed now,
+    // after our lock was written, the index is current (and stays so while
+    // the lock is held); a refresh begun before it may predate a prune.
+    await repository.refreshIndex({ fresh: true });
     const baseSnapshots = new Map<string, Snapshot>();
     const roots: string[] = [];
     const partNames = base?.parts ? Object.keys(base.parts) : [];
@@ -73,7 +75,7 @@ export async function writeVersion(repository: NativeRepository, base: VersionBa
     const { baseSnapshots, editor } = lock.settled;
     const partOf = options.partOf;
     const before = new Map(editor.entries().map((node) => [node.name, partOf?.(node)]));
-    const writer = new RepositoryWriter(repository, { quota: options.quota });
+    const writer = new RepositoryWriter(repository, { quota: options.quota, held: () => lock.check() });
     const results: BatchResult[] = [];
     for (const batch of batches) {
       try {

@@ -84,6 +84,10 @@ export function repositoryKey(repository: NativeRepository): CipherKey { return 
 export class NativeRepository {
   readonly stats: ReaderStats = { indexFiles: 0, trees: 0, blobs: 0, requests: 0, bytes: 0 };
   private refreshing?: Promise<void>;
+  /** A refresh that starts once the running one ends (refreshIndex `fresh`). */
+  private following?: Promise<void>;
+  /** Index files the writer saved while a refresh ran (it may have listed the index before them). */
+  private learnedDuring?: Array<[string, IndexFile]>;
   private loading = new Map<string, Promise<TreeNode[]>>();
 
   private constructor(readonly backend: RepositoryBackend, private readonly key: CipherKey, readonly config: RepositoryConfig,
@@ -103,9 +107,25 @@ export class NativeRepository {
 
   /** Read the index files not read yet. Index files are immutable and named
    * by their content, so only new ones are read; one that disappeared (a prune
-   * rewrote the index) means the index is read again from scratch. */
-  refreshIndex(): Promise<void> {
-    if (this.refreshing) return this.refreshing;
+   * rewrote the index) means the index is read again from scratch.
+   *
+   * A call joins a refresh already running, unless `fresh`: then the index
+   * is listed after the call (a refresh that began before it waits to end,
+   * then another starts). The writer needs that under its lock: a refresh
+   * listed before the lock was written may predate a prune that ended since,
+   * and would leave blobs it deleted looking stored. */
+  refreshIndex(options: { fresh?: boolean } = {}): Promise<void> {
+    if (!this.refreshing) return this.startRefresh();
+    if (!options.fresh) return this.refreshing;
+    // Anything started after the running refresh ends started after this call.
+    return this.following ??= this.refreshing.catch(() => undefined).then(() => {
+      this.following = undefined;
+      return this.refreshing ?? this.startRefresh();
+    });
+  }
+
+  private startRefresh(): Promise<void> {
+    const learned: Array<[string, IndexFile]> = this.learnedDuring = [];
     this.refreshing = (async () => {
       const names = await this.backend.list('index');
       const present = new Set(names);
@@ -123,29 +143,29 @@ export class NativeRepository {
       // Sorted, so which copy of a blob stored twice is used does not depend on timing.
       files.sort((a, b) => a[0] < b[0] ? -1 : 1);
       for (const [name, file] of files) index.addIndexFile(name, file);
+      for (const [name, file] of learned) index.addIndexFile(name, file);
       this.index = index;
-    })().finally(() => { this.refreshing = undefined; });
+    })().finally(() => { this.refreshing = undefined; this.learnedDuring = undefined; });
     return this.refreshing;
   }
 
-  /** Whether the index (as last read) lists a blob. */
-  has(id: string): boolean { return this.index.has(id); }
+  /** Whether the index (as last read) lists a blob of this type. */
+  has(id: string, type: BlobType): boolean { return this.index.has(id, type); }
 
   /** An index file the writer just saved: its blobs are readable at once, and
    * it is not read again. */
-  learn(name: string, file: IndexFile): void { this.index.addIndexFile(name, file); }
+  learn(name: string, file: IndexFile): void {
+    this.index.addIndexFile(name, file);
+    this.learnedDuring?.push([name, file]);
+  }
 
   /** Where a blob is; the index is read again once if it is not known (it
-   * may have been saved since). */
-  async entry(id: string): Promise<IndexEntry> {
-    let entry = this.index.lookup(id);
+   * may have been saved since: a refresh listed after this call). */
+  async entry(id: string, type: BlobType): Promise<IndexEntry> {
+    let entry = this.index.lookup(id, type);
     if (!entry) {
-      // A refresh already running may have listed the index before the file
-      // holding this blob was saved: after joining one, read the index again.
-      const joined = this.refreshing !== undefined;
-      await this.refreshIndex();
-      entry = this.index.lookup(id);
-      if (!entry && joined) { await this.refreshIndex(); entry = this.index.lookup(id); }
+      await this.refreshIndex({ fresh: true });
+      entry = this.index.lookup(id, type);
     }
     if (!entry) throw new RepositoryIntegrityError('a blob is missing from the index');
     return entry;
@@ -165,9 +185,8 @@ export class NativeRepository {
   snapshots(): Promise<string[]> { return this.backend.list('snapshots'); }
 
   /** One blob's plaintext, checked against its id. */
-  async blob(id: string, type?: BlobType): Promise<Buffer> {
-    const entry = await this.entry(id);
-    if (type && entry.type !== type) throw new RepositoryIntegrityError(`a ${type} blob is stored as ${entry.type}`);
+  async blob(id: string, type: BlobType): Promise<Buffer> {
+    const entry = await this.entry(id, type);
     const [plain] = await this.fetch([{ id, entry }]);
     return plain!;
   }
@@ -215,7 +234,7 @@ export class NativeRepository {
   /** A file's size from its content blobs (what its bytes add up to). */
   async contentSize(content: readonly string[]): Promise<number> {
     let size = 0;
-    for (const id of content) size += blobSize(await this.entry(id));
+    for (const id of content) size += blobSize(await this.entry(id, 'data'));
     return size;
   }
 
@@ -232,7 +251,7 @@ export class NativeRepository {
   async *read(content: readonly string[], range: { start?: number; end?: number } = {}, signal?: AbortSignal,
     yielded?: (bytes: number) => void): AsyncGenerator<Buffer> {
     const blobs: Array<{ id: string; entry: IndexEntry; size: number }> = [];
-    for (const id of content) { const entry = await this.entry(id); blobs.push({ id, entry, size: blobSize(entry) }); }
+    for (const id of content) { const entry = await this.entry(id, 'data'); blobs.push({ id, entry, size: blobSize(entry) }); }
     const total = blobs.reduce((sum, blob) => sum + blob.size, 0);
     const start = Math.max(0, range.start ?? 0);
     const end = Math.min(total - 1, range.end ?? total - 1);
@@ -386,8 +405,8 @@ export class NativeRepository {
       bytes = await this.backend.readRange('data', first.pack, first.offset, last.offset + last.length - first.offset, signal);
     } catch (error) {
       if (!(error instanceof RepositoryFileMissing) || retried || signal?.aborted) throw error;
-      await this.refreshIndex();
-      const moved = await Promise.all(group.map(async ({ id }) => ({ id, entry: await this.entry(id) })));
+      await this.refreshIndex({ fresh: true });
+      const moved = await Promise.all(group.map(async ({ id, entry }) => ({ id, entry: await this.entry(id, entry.type) })));
       return (await Promise.all(coalesce(moved.map((blob) => ({ ...blob, size: blobSize(blob.entry) }))).map((part) => this.fetch(part, true, signal)))).flat();
     }
     this.stats.requests++; this.stats.bytes += bytes.length;

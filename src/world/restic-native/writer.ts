@@ -39,7 +39,7 @@ interface OpenPack { blobs: PackedBlob[]; parts: Buffer[]; bytes: number }
 export class RepositoryWriter {
   readonly stats: WriterStats = { dataBlobs: 0, treeBlobs: 0, dataAdded: 0, dataAddedPacked: 0, packs: 0 };
   private readonly open: Record<BlobType, OpenPack | undefined> = { data: undefined, tree: undefined };
-  /** Blobs saved by this writer, in a pack not yet listed by an index (or still open). */
+  /** Blobs saved by this writer (`type:id`), in a pack not yet listed by an index (or still open). */
   private readonly pending = new Set<string>();
   private readonly finished: IndexFile['packs'] = [];
   private readonly uploads = new Set<Promise<void>>();
@@ -51,7 +51,8 @@ export class RepositoryWriter {
   private packing: Promise<void> = Promise.resolve();
   private readonly compressed: boolean;
 
-  constructor(readonly repository: NativeRepository, private readonly options: { quota: boolean }) {
+  /** `held` throws once the lock the writer works under is lost (lock.ts `check`): nothing more is stored then. */
+  constructor(readonly repository: NativeRepository, private readonly options: { quota: boolean; held?: () => void }) {
     if (!repository.backend.write) throw new Error('this repository cannot be written here');
     this.compressed = repository.config.version >= 2;
   }
@@ -103,8 +104,7 @@ export class RepositoryWriter {
   async saveBlob(type: BlobType, plaintext: Buffer): Promise<string> {
     this.check();
     const id = sha256(plaintext);
-    if (this.pending.has(id) || this.repository.has(id)) return id;
-    this.pending.add(id);
+    if (!this.claim(type, id)) return id;
     // In format 2 every blob is compressed, as restic does (whatever it saves).
     const body = this.compressed ? await zstdCompress(plaintext) : plaintext;
     await this.pack(type, id, plaintext.length, encrypt(repositoryKey(this.repository), body));
@@ -114,8 +114,7 @@ export class RepositoryWriter {
 
   /** A data blob a worker chunked: its id, sealed in a worker unless known. */
   private saveData(id: string, plaintext: Buffer): string {
-    if (this.pending.has(id) || this.repository.has(id)) return id;
-    this.pending.add(id);
+    if (!this.claim('data', id)) return id;
     const bytes = plaintext.length;
     this.sealingBytes += bytes;
     const sealing: Promise<void> = blobWorkers.seal(repositoryKey(this.repository), this.compressed, plaintext)
@@ -123,6 +122,15 @@ export class RepositoryWriter {
       .finally(() => { this.sealingBytes -= bytes; this.sealing.delete(sealing); });
     this.sealing.add(sealing);
     return id;
+  }
+
+  /** Whether a blob is new (neither in the index nor saved by this writer as
+   * this type); if so it is this writer's to store. */
+  private claim(type: BlobType, id: string): boolean {
+    const key = `${type}:${id}`;
+    if (this.pending.has(key) || this.repository.has(id, type)) return false;
+    this.pending.add(key);
+    return true;
   }
 
   /** Add a sealed blob to its type's open pack, one at a time (closing a full one waits for an upload). */
@@ -159,12 +167,13 @@ export class RepositoryWriter {
     const index: IndexFile = { packs: this.finished.splice(0) };
     const name = await this.saveUnpacked('index', index);
     this.repository.learn(name, index);
-    for (const pack of index.packs) for (const blob of pack.blobs) this.pending.delete(blob.id);
+    for (const pack of index.packs) for (const blob of pack.blobs) this.pending.delete(`${blob.type}:${blob.id}`);
     return name;
   }
 
   /** An encrypted JSON file (index, snapshot, lock), named by its stored bytes' SHA-256. */
   async saveUnpacked(kind: Exclude<WritableKind, 'data'>, value: unknown): Promise<string> {
+    if (kind !== 'locks') this.check();
     const data = unpackedFile(this.repository, value);
     const name = sha256(data);
     await this.repository.backend.write!(kind, name, data, { quota: this.options.quota && kind !== 'locks' });
@@ -205,7 +214,10 @@ export class RepositoryWriter {
     this.uploads.add(upload);
   }
 
-  private check(): void { if (this.failed) throw this.failed; }
+  private check(): void {
+    if (this.failed) throw this.failed;
+    this.options.held?.();
+  }
 }
 
 /** An unpacked file's stored bytes: JSON, in format 2 behind a version byte

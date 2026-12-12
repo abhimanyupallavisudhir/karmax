@@ -1,8 +1,11 @@
-import { blobSize, RepositoryIntegrityError, type BlobType, type PackedBlob } from './format.js';
+import { RepositoryIntegrityError, type BlobType, type PackedBlob } from './format.js';
 
 /**
- * Where every blob of a repository is: id → {pack, offset, length,
- * uncompressed length, type}, as restic's index files list them.
+ * Where every blob of a repository is: (id, type) → {pack, offset, length,
+ * uncompressed length}, as restic's index files list them. Keyed by type as
+ * well as id, as restic's index is (a BlobHandle): a file whose bytes equal
+ * a tree's JSON (`{"nodes":[]}` and a newline, an empty folder) is a data
+ * blob with the tree's id, and needs storing as data all the same.
  *
  * Kept compact, in typed arrays rather than one object per blob (a 200 GB
  * resource is ~200k data blobs and as many trees): 32 bytes of id, four
@@ -68,9 +71,9 @@ export class BlobIndex {
     for (const blob of blobs) {
       if (!/^[0-9a-f]{64}$/.test(blob.id)) throw new RepositoryIntegrityError('an index names a malformed blob');
       const id = Buffer.from(blob.id, 'hex');
-      if (this.find(id) >= 0) continue;
       const type = TYPES.indexOf(blob.type);
       if (type < 0) throw new RepositoryIntegrityError('an index names an unknown blob type');
+      if (this.find(id, type) >= 0) continue;
       const at = this.count++;
       this.ids.set(id, at * ID_BYTES);
       this.packOf[at] = number;
@@ -82,30 +85,25 @@ export class BlobIndex {
     }
   }
 
-  has(id: string): boolean { return /^[0-9a-f]{64}$/.test(id) && this.find(Buffer.from(id, 'hex')) >= 0; }
+  has(id: string, type: BlobType): boolean { return this.lookup(id, type) !== undefined; }
 
-  lookup(id: string): IndexEntry | undefined {
+  lookup(id: string, type: BlobType): IndexEntry | undefined {
     if (!/^[0-9a-f]{64}$/.test(id)) return undefined;
-    const at = this.find(Buffer.from(id, 'hex'));
+    const at = this.find(Buffer.from(id, 'hex'), TYPES.indexOf(type));
     if (at < 0) return undefined;
     const raw = this.raw[at]!;
-    return { pack: this.packs[this.packOf[at]!]!, type: TYPES[this.types[at]!]!, offset: this.offsets[at]!, length: this.lengths[at]!,
+    return { pack: this.packs[this.packOf[at]!]!, type, offset: this.offsets[at]!, length: this.lengths[at]!,
       ...(raw ? { uncompressedLength: raw } : {}) };
   }
 
-  /** A blob's plaintext size, without building an entry. */
-  plainSize(id: string): number | undefined {
-    const entry = this.lookup(id);
-    return entry && blobSize(entry);
-  }
-
-  private find(id: Uint8Array): number {
+  /** The blob numbered `at` whose id and type these are, or -1. */
+  private find(id: Uint8Array, type: number): number {
     const mask = this.table.length - 1;
-    if (mask < 0) return -1;
+    if (mask < 0 || type < 0) return -1;
     for (let slot = hash(id) & mask; ; slot = (slot + 1) & mask) {
       const value = this.table[slot]!;
       if (!value) return -1;
-      if (equalAt(this.ids, (value - 1) * ID_BYTES, id)) return value - 1;
+      if (this.types[value - 1] === type && equalAt(this.ids, (value - 1) * ID_BYTES, id)) return value - 1;
     }
   }
 

@@ -11,7 +11,7 @@ import { materializeGitCredential } from './git-credential.js';
 import { exampleEnvironmentFile, likelySecret, sqliteDatabase } from '../domain/ignored-files.js';
 import { dotenvFile } from '../domain/dotenv.js';
 import { mergeCopies } from './resource-file-merge.js';
-import { EditRefused, RepositoryLocked, RepositoryQuotaExceeded, nativeReads } from './restic-native/index.js';
+import { EditRefused, RepositoryLocked, RepositoryLockLost, RepositoryQuotaExceeded, nativeReads } from './restic-native/index.js';
 import { NativeWriteUnavailable } from './native-write.js';
 import { FileAccessError, FileNotFoundError, holdsOtherPlace, outsidePlaces, placeOf, splitPath, topLevelOpen, type DataPlace, type FileView, type ProjectFiles, type WritePlaces } from './project-files.js';
 
@@ -517,6 +517,7 @@ export class ProjectFileChanges {
         }
         if (error instanceof RepositoryQuotaExceeded) throw new FileAccessError('Not enough storage: the organization’s storage quota is used up.');
         if (error instanceof RepositoryLocked) throw new FileConflictError(`${mount.name} is busy (being cleaned up): try again in a few minutes.`);
+        if (error instanceof RepositoryLockLost) throw new FileConflictError(`${mount.name}: nothing was saved (its storage stopped answering): try again.`);
         if (!(error instanceof NativeWriteUnavailable)) throw error;
       }
     }

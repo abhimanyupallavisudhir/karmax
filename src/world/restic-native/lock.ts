@@ -20,13 +20,25 @@ import { sha256 } from './crypto.js';
  * - a held lock is rewritten every REFRESH_MS (a new file with a new time,
  *   then the old one removed), and one not rewritten for STALE_MS is a
  *   process that died: restic itself gives up a lock it could not refresh for
- *   that long, so nothing still works under it.
+ *   that long, so nothing still works under it;
+ * - so a holder whose lock was last written ABORT_MS ago (refreshes failing,
+ *   or the process suspended) stops (`check()` throws RepositoryLockLost):
+ *   a prune may soon count the lock as stale, so nothing more may be written
+ *   that names what the lock protected. restic cancels its own work at the
+ *   same point (its `refreshabilityTimeout`).
  */
 
 /** restic's own constants. */
 const LOCK_SETTLE_MS = 200;
 export const REFRESH_MS = 5 * 60_000;
 export const STALE_MS = 30 * 60_000;
+/** A lock not rewritten for this long is given up (restic: STALE_MS less 1.5 refresh intervals, 22.5 minutes). */
+export const ABORT_MS = STALE_MS - REFRESH_MS * 3 / 2;
+
+/** Our lock was not refreshed in time: what was written under it may no longer be protected. */
+export class RepositoryLockLost extends Error {
+  constructor() { super('the repository lock could not be kept (the storage stopped answering): nothing was saved, try again'); this.name = 'RepositoryLockLost'; }
+}
 
 /** What a lock file holds (restic's `Lock`). */
 interface LockFile { time: string; exclusive: boolean; hostname: string; username: string; pid: number; uid: number; gid: number }
@@ -45,13 +57,23 @@ export interface LockOptions {
 }
 
 /** Run `work` holding a lock of the repository; the lock goes when it ends. */
-export async function withLock<T>(repository: NativeRepository, work: () => Promise<T>, options: LockOptions = {}): Promise<T> {
+export async function withLock<T>(repository: NativeRepository, work: (lock: HeldLock) => Promise<T>, options: LockOptions = {}): Promise<T> {
   const lock = await acquire(repository, options);
-  try { return await work(); }
-  finally { await lock.release(); }
+  try {
+    const result = await work(lock);
+    lock.check();
+    return result;
+  } finally { await lock.release(); }
 }
 
-export interface HeldLock { release(): Promise<void>; readonly name: string }
+export interface HeldLock {
+  release(): Promise<void>;
+  readonly name: string;
+  /** Throw RepositoryLockLost once the lock went ABORT_MS without being written. */
+  check(): void;
+  /** Write the lock anew (the timer does, every REFRESH_MS). */
+  refresh(): Promise<void>;
+}
 
 /** Take a lock. `settling` (reads only) runs while the lock settles: it is
  * kept only if no conflicting lock showed up meanwhile, and then reads what
@@ -74,7 +96,8 @@ export async function acquire<T>(repository: NativeRepository, options: LockOpti
       await sleep(delay); delay = Math.min(delay * 2, 60_000);
       continue;
     }
-    const name = await write(repository, exclusive, now);
+    const written = now();
+    const name = await write(repository, exclusive, () => written);
     const settled = settling?.().then((value) => ({ value }), (error: unknown) => ({ error }));
     await sleep(LOCK_SETTLE_MS);
     const conflict = await conflicting(repository, exclusive, name, now).catch(async (error) => {
@@ -90,24 +113,40 @@ export async function acquire<T>(repository: NativeRepository, options: LockOpti
       continue;
     }
     if (read && 'error' in read) { await repository.backend.unlock(name); throw read.error; }
-    return Object.assign(hold(repository, name, exclusive, now), read ? { settled: read.value } : {});
+    return Object.assign(hold(repository, name, written, exclusive, now), read ? { settled: read.value } : {});
   }
 }
 
-function hold(repository: NativeRepository, first: string, exclusive: boolean, now: () => number): HeldLock {
+function hold(repository: NativeRepository, first: string, written: number, exclusive: boolean, now: () => number): HeldLock {
   let name = first;
+  /** The time in the newest lock file: what a prune judges it by. */
+  let refreshedAt = written;
+  let lost = false;
   let refreshing = Promise.resolve();
-  const timer = setInterval(() => {
+  const check = () => {
+    if (!lost && now() - refreshedAt > ABORT_MS) lost = true;
+    if (lost) throw new RepositoryLockLost();
+  };
+  const refresh = () => {
     refreshing = refreshing.then(async () => {
-      const next = await write(repository, exclusive, now);
+      if (lost) return;
+      const at = now();
+      const next = await write(repository, exclusive, () => at);
       const old = name;
       name = next;
+      // Too late counts as not at all: a prune may already have gone by it.
+      if (at - refreshedAt > ABORT_MS) lost = true;
+      else refreshedAt = at;
       await repository.backend.unlock!(old);
     }).catch((error) => console.warn(`native restic lock: not refreshed: ${error instanceof Error ? error.message : String(error)}`));
-  }, REFRESH_MS);
+    return refreshing;
+  };
+  const timer = setInterval(() => void refresh(), REFRESH_MS);
   timer.unref?.();
   return {
     get name() { return name; },
+    check,
+    refresh,
     async release() {
       clearInterval(timer);
       await refreshing;
