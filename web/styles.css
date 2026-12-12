@@ -4591,6 +4591,10 @@ a.avatar-decision-link:focus-visible { outline: 2px solid var(--accent); outline
 .artifact-audio .artifact-reader-content { display: grid; place-items: center; max-height: var(--reader-body); padding: 0; overflow: hidden; }
 .artifact-video .artifact-reader-content { background: #000; }
 .artifact-reader-content > img, .artifact-reader-content > video { display: block; max-width: 100%; max-height: var(--reader-body); }
+/* A video's box is the whole stage, its picture fitted inside: the native bar spans the card, and
+   shows wherever the pointer is on it. Boxed to its picture, a tall film in a wider card (a gallery's)
+   left the pointer on the black beside it, where a playing video hides its bar (#1419). */
+.artifact-reader-content > video { width: 100%; object-fit: contain; }
 .artifact-audio .artifact-reader-content { padding: 20px; }
 .artifact-reader-content > audio { width: 100%; }
 .artifact-pdf .artifact-reader-content, .artifact-page .artifact-reader-content { max-height: var(--reader-body); padding: 0; overflow: hidden; }
@@ -5743,7 +5747,9 @@ pre.files-term-screen:focus { box-shadow: inset 0 0 0 2px var(--accent-weak); }
 .files-ln:hover { color: var(--ink); opacity: 1; }
 .files-lc { white-space: pre; padding-right: 24px; }
 .files-media { display: grid; place-items: center; padding: 20px; }
-.files-media video { max-width: 100%; max-height: 70vh; }
+.files-media video { max-width: 100%; max-height: min(70vh, max(200px, calc(100dvh - var(--files-above, 250px)))); }
+/* A video's bar shows without scrolling: what the page puts above it (header, path, file head) is left out. */
+@media (max-width: 640px) { .files-media video { --files-above: 300px; } }
 .files-media audio { width: min(520px, 100%); }
 .files-image { background-color: var(--surface-2); background-image: linear-gradient(45deg, var(--line) 25%, transparent 25%, transparent 75%, var(--line) 75%),
   linear-gradient(45deg, var(--line) 25%, transparent 25%, transparent 75%, var(--line) 75%); background-size: 16px 16px; background-position: 0 0, 8px 8px; }
