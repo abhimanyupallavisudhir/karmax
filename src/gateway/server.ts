@@ -49,6 +49,7 @@ import { PersonBrowser } from '../platform/person-browser.js';
 import { publicModelFetch, publicUrl } from '../mcp/connections/http.js';
 import { sharingPolicy, currentShare, createShare, revokeShare, publicShare, publicConversationHtml } from './conversation-sharing.js';
 import http from 'node:http';
+import type { Readable } from 'node:stream';
 import { ServiceConnections, ConnectionError, accountSharing, type ServiceConnection } from '../integrations/service-connections.js';
 import { scopeLabels } from '../domain/oauth-scopes.js';
 import { ELICITATION_PREFIX, McpElicitations, type McpElicitation } from '../platform/mcp-elicitations.js';
@@ -13781,7 +13782,11 @@ export class Gateway {
     // Media the browser shows as itself; everything else is shown as text
     // (the page decides how to render it) unless it is binary.
     const media = extension === '.svg' ? 'image/svg+xml' : /^(?:image|video|audio)\/|^application\/pdf/.test(ARTIFACT_MIME[extension] ?? '') ? ARTIFACT_MIME[extension]! : undefined;
-    const range = /^bytes=(\d*)-(\d*)$/.exec(String(req.headers.range ?? ''));
+    // A range only of the version the client holds (If-Range, compared
+    // strongly; no Last-Modified is sent, so a date never matches): else the whole file.
+    const ifRange = req.headers['if-range'];
+    const ranged = ifRange === undefined || (etag !== undefined && String(ifRange).trim() === etag);
+    const range = ranged ? /^bytes=(\d*)-(\d*)$/.exec(String(req.headers.range ?? '')) : null;
     let start = 0, end = file.size - 1;
     if (range && file.size > 0 && (range[1] || range[2])) {
       start = range[1] ? Number(range[1]) : Math.max(0, file.size - Number(range[2]));
@@ -13802,24 +13807,42 @@ export class Gateway {
         ...(partial ? { 'content-range': `bytes ${start}-${end}/${file.size}` } : {}), ...(etag ? { etag } : {}) });
       if (req.method === 'HEAD') { file.stop(); res.end(); }
     };
+    // A file that can be read from any byte (data read natively) is read from
+    // `start`: a seek near the end of a large video reads only what it covers.
+    // The content type of a non-media file still comes from its first bytes.
+    let source: { stream: Readable; done: Promise<void>; stop: () => void } = file;
     let offset = 0;
-    // The response closing early (a client gone) stops the read; the request's
-    // own 'close' only means its body was read.
-    res.on('close', () => { if (!res.writableFinished) file.stop(); });
+    // The response closing early (a client gone, a player seeking elsewhere)
+    // stops the read and abandons its store reads; the request's own 'close'
+    // only means its body was read.
+    res.on('close', () => { if (!res.writableFinished) source.stop(); });
+    if (file.range && (partial || req.method === 'HEAD')) {
+      file.stop(); file.done.catch(() => {});
+      try {
+        writeHead(media || !file.size ? Buffer.alloc(0) : await firstBytes(await file.range(0, Math.min(8191, file.size - 1))));
+        if (req.method === 'HEAD') return;
+        source = await file.range(start, end);
+        offset = start;
+        if (res.destroyed) return void source.stop();
+      } catch (error) {
+        if (!headWritten) return void this.json(res, 502, { error: error instanceof Error ? error.message : String(error) });
+        return void res.destroy();
+      }
+    }
     await new Promise<void>((resolve) => {
-      file.stream.on('data', (chunk: Buffer) => {
+      source.stream.on('data', (chunk: Buffer) => {
         if (!headWritten) writeHead(chunk.subarray(0, 8192));
         if (req.method === 'HEAD' || res.destroyed) return;
         const from = Math.max(0, start - offset), to = Math.min(chunk.length, end + 1 - offset);
         offset += chunk.length;
-        if (to > from && !res.write(chunk.subarray(from, to))) { file.stream.pause(); res.once('drain', () => file.stream.resume()); }
-        if (offset > end) file.stop();
+        if (to > from && !res.write(chunk.subarray(from, to))) { source.stream.pause(); res.once('drain', () => source.stream.resume()); }
+        if (offset > end) source.stop();
       });
-      file.stream.on('end', resolve);
-      file.stream.on('error', resolve);
-      file.stream.on('close', resolve);
+      source.stream.on('end', resolve);
+      source.stream.on('error', resolve);
+      source.stream.on('close', resolve);
     });
-    try { await file.done; }
+    try { await source.done; }
     catch (error) {
       // Stopped on purpose (a range served, a client gone) is not a failure.
       if (offset <= end && !res.destroyed && !req.destroyed) {
@@ -15114,4 +15137,12 @@ function computerQuery(query: URLSearchParams): Record<string, unknown> | undefi
   else if (network === 'allowlist') out.network = { unrestricted: false };
   else if (network === 'full') out.network = { unrestricted: true };
   return Object.keys(out).length ? out : undefined;
+}
+
+/** The bytes of a (short) read, to tell text from binary. */
+async function firstBytes(read: { stream: Readable; done: Promise<void> }): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of read.stream) chunks.push(Buffer.from(chunk));
+  await read.done;
+  return Buffer.concat(chunks);
 }
