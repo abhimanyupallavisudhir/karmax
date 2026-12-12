@@ -119,7 +119,7 @@ const pageOf = (page: Page) => ({ before: page.before ?? Number.MAX_SAFE_INTEGER
 export async function fileHistory(db: SqlDatabase, projectId: string, place: string, path: string, page: Page): Promise<FileActivityRow[]> {
   const { before, limit } = pageOf(page);
   const rows = await db.prepare(`SELECT * FROM file_activity WHERE projectId = ? AND place = ? AND pathHash = ? AND at < ?
-    ORDER BY at DESC, id DESC LIMIT ?`).all(projectId, place, pathHash(path), before, limit) as Row[];
+    ORDER BY at DESC LIMIT ?`).all(projectId, place, pathHash(path), before, limit) as Row[];
   // The hash names the path; the path itself is checked too (no collision ever answers for another file).
   return rows.map(activityFromRow).filter((row) => row.path === path);
 }
@@ -185,7 +185,7 @@ function byTime(rows: FileActivityRow[]): FileActivityRow[] {
 /** Deletions in a project, newest first (Trash, C1). */
 export async function projectDeletions(db: SqlDatabase, projectId: string, page: Page): Promise<FileActivityRow[]> {
   const { before, limit } = pageOf(page);
-  return (await db.prepare(`SELECT * FROM file_activity WHERE projectId = ? AND op = 'delete' AND at < ? ORDER BY at DESC, id DESC LIMIT ?`)
+  return (await db.prepare(`SELECT * FROM file_activity WHERE projectId = ? AND op = 'delete' AND at < ? ORDER BY at DESC LIMIT ?`)
     .all(projectId, before, limit) as Row[]).map(activityFromRow);
 }
 
