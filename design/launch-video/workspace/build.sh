@@ -40,7 +40,7 @@ trap 'kill -TERM -$SERVER 2>/dev/null || true' EXIT
 for i in $(seq 180); do curl -sf $APP/api/meta >/dev/null && break; sleep 1; done
 cd $W && node setup.cjs && node seed.cjs
 . $T/api.sh
-for id in $(python3 -c "import sqlite3;print(' '.join(r[0] for r in sqlite3.connect('$D/home/state/karmax.db').execute(\"select id from tasks where title like 'Repair GitHub workflow%'\")))"); do api DELETE /api/tasks/$id >/dev/null; done
+for id in $(python3 -c "import sqlite3;print(' '.join(r[0] for r in sqlite3.connect('$D/home/state/karmax.db').execute(\"select id from tasks where title like 'Repair GitHub workflow%' or title = 'Repair failed deploys'\")))"); do api DELETE /api/tasks/$id >/dev/null; done
 python3 $W/seed-tasks.py
 python3 - <<'PY'
 import json, sqlite3

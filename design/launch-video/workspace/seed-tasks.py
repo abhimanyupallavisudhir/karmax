@@ -10,7 +10,7 @@ for name, pid in projects.items():
     tasks = json.load(open(f'/tmp/demo/prod/tasks-{name}.json'))
     lst = db.execute('select listId, createdBy, params, num, id from tasks where projectId=?', (pid,)).fetchone()
     list_id = lst['listId']; created_by = json.dumps({'kind':'user','userId':USER})
-    default_id = lst['id']; db.execute('update tasks set num=NULL where id=?', (default_id,))
+    default_id = lst['id']; db.execute('update tasks set num=NULL where projectId=?', (pid,))  # the project's own starter tasks give way to production's numbers
     n = 0
     for t in tasks:
         if t['num'] >= CUT.get(name, 10**9) or t['stage'] is None: continue

@@ -283,7 +283,7 @@ const task = (project, prompt, params = {}) => api('POST', `/api/projects/${proj
     await page.evaluate((re) => {
       const hide = (text) => /^#\d+\s+[a-z]/.test(text) || new RegExp(re, 'i').test(text);
       for (const t of document.querySelectorAll('.task-row .task-title')) if (hide(t.textContent)) t.closest('.task-row').style.display = 'none';
-    }, String.raw`^#\d+\s+(Check:|Fix:|From #)|\?|\b(stuck|again|cancelled|wipes?|broken|bugs?|fails?|read-only|never|terrible|disagrees?|still appear|showed off|go stale|could not|leak(ed|s)?|unstyled|vi_\w+|wrong|lost|missing|crash(es|ed)?|error)\b|"Needs an account"`);
+    }, String.raw`^#\d+\s+(Check:|Fix:|From #)|\?|\b(stuck|again|cancelled|wipes?|broken|bugs?|fails?|read-only|never|terrible|disagrees?|still appear|showed off|go stale|could not|leak(ed|s)?|unstyled|vi_\w+|wrong|lost|missing|crash(es|ed)?|error|sometimes|raw title|no progress|stay as|shown while|instead of|still|unread|stale|blank|doesn'?t|won'?t|can'?t)\b|"Needs an account"`);
     // Only work that reached master (shipped.py): the clone marks every task done, finished or not.
     const shipped = JSON.parse(fs.readFileSync('/tmp/demo/prod/shipped.json', 'utf8'));
     await page.evaluate((nums) => {
