@@ -67,10 +67,10 @@ export async function writeVersion(repository: NativeRepository, base: VersionBa
       baseSnapshots.set(id, snapshot);
       roots.push(snapshot.tree);
     }
-    return { baseSnapshots, partNames, editor: await TreeEditor.open(repository, roots, now) };
+    return { baseSnapshots, editor: await TreeEditor.open(repository, roots, now) };
   });
   try {
-    const { baseSnapshots, partNames, editor } = lock.settled;
+    const { baseSnapshots, editor } = lock.settled;
     const partOf = options.partOf;
     const before = new Map(editor.entries().map((node) => [node.name, partOf?.(node)]));
     const writer = new RepositoryWriter(repository, { quota: options.quota });
