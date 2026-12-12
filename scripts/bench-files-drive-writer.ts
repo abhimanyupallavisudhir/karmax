@@ -20,7 +20,7 @@
 // where the disk cannot hold 200 GB (scripts/files-drive-corpus.ts). The first
 // run builds the corpus and adopts it as a data resource, as
 // bench-files-drive-reader.ts does. Writes benchmarks/results/files-drive-b1.json.
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -196,7 +196,15 @@ for (const [name, { runs: fixed, measure }] of Object.entries(measures)) {
 const checker = service(fs.mkdtempSync(path.join(home, 'restic-cache-')));
 const env = await checker.restic.clientEnvironment(repository, await checker.loopbackUrl(), 'read');
 const checkStarted = performance.now();
-const check = spawnSync(hostResticBinary(), ['check', '--read-data', '--no-lock'], { env: { ...process.env, ...env, RESTIC_CACHE_DIR: path.join(home, 'check-cache') }, encoding: 'utf8' });
+// Async: restic reads through this process's loopback server, which a spawnSync would block.
+const check = await new Promise<{ status: number | null; stdout: string; stderr: string }>((resolve, reject) => {
+  const child = spawn(hostResticBinary(), ['check', '--read-data', '--no-lock'], { env: { ...process.env, ...env, RESTIC_CACHE_DIR: path.join(home, 'check-cache') } });
+  let stdout = ''; let stderr = '';
+  child.stdout.on('data', (chunk) => { stdout += chunk; });
+  child.stderr.on('data', (chunk) => { stderr += chunk; });
+  child.on('error', reject);
+  child.on('close', (status) => resolve({ status, stdout, stderr }));
+});
 const checked = { ok: check.status === 0, ms: Math.round(performance.now() - checkStarted), says: (check.stdout + check.stderr).trim().split('\n').slice(-2).join(' ') };
 log(`restic check --read-data: ${checked.ok ? 'ok' : 'FAILED'} in ${(checked.ms / 1000).toFixed(0)} s: ${checked.says}`);
 const median = (list: number[]) => { if (!list.length) return undefined; const sorted = [...list].sort((x, y) => x - y); return Math.round(sorted[Math.floor(sorted.length / 2)]!); };

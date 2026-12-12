@@ -2,7 +2,8 @@ import { promisify } from 'node:util';
 import zlib from 'node:zlib';
 import type { IndexFile } from './blob-index.js';
 import type { WritableKind } from './backend.js';
-import { Chunker } from './chunker.js';
+import { blobWorkers, type ChunkSession } from './blob-workers.js';
+import { MIN_CHUNK } from './chunker.js';
 import { encrypt, sha256 } from './crypto.js';
 import { RepositoryIntegrityError, type BlobType, type PackedBlob } from './format.js';
 import { repositoryKey, type NativeRepository } from './repository.js';
@@ -26,6 +27,8 @@ import { repositoryKey, type NativeRepository } from './repository.js';
 export const PACK_BYTES = 16 * 1024 * 1024;
 /** Packs uploaded at once (each holds up to PACK_BYTES until stored). */
 const UPLOADS = 2;
+/** Plaintext bytes of one file being sealed at once (each worker's share in its queue). */
+const SEALING = 64 * 1024 * 1024;
 const zstdCompress = promisify(zlib.zstdCompress);
 
 /** What a write added, as restic's snapshot summary counts it. */
@@ -41,6 +44,11 @@ export class RepositoryWriter {
   private readonly finished: IndexFile['packs'] = [];
   private readonly uploads = new Set<Promise<void>>();
   private failed: unknown;
+  /** Blobs being sealed in a worker, and their plaintext bytes. */
+  private readonly sealing = new Set<Promise<void>>();
+  private sealingBytes = 0;
+  /** The last blob added to a pack: the next waits for it. */
+  private packing: Promise<void> = Promise.resolve();
   private readonly compressed: boolean;
 
   constructor(readonly repository: NativeRepository, private readonly options: { quota: boolean }) {
@@ -48,16 +56,46 @@ export class RepositoryWriter {
     this.compressed = repository.config.version >= 2;
   }
 
-  /** A file's content (any size, as a stream): its blob ids and size. */
+  /** A file's content (any size, as a stream): its blob ids and size. Its
+   * first MIN_CHUNK bytes wait here: a file that small is one chunk, saved
+   * at once; a larger one is chunked in a worker (blob-workers.ts) and its new
+   * blobs sealed there, at most SEALING bytes at a time. */
   async saveFile(source: AsyncIterable<Uint8Array> | Iterable<Uint8Array>): Promise<{ content: string[]; size: number }> {
-    const chunker = new Chunker(this.repository.config.chunker_polynomial);
     const content: string[] = [];
     let size = 0;
-    for await (const piece of source) {
-      size += piece.length;
-      for (const chunk of chunker.push(piece)) content.push(await this.saveBlob('data', chunk));
+    const head: Buffer[] = [];
+    let headBytes = 0;
+    let session: ChunkSession | undefined;
+    const chunking: Array<Promise<Array<{ id: string; data: Buffer }>>> = [];
+    const take = (chunks: Array<{ id: string; data: Buffer }>) => { for (const chunk of chunks) content.push(this.saveData(chunk.id, chunk.data)); };
+    try {
+      for await (const piece of source) {
+        this.check();
+        size += piece.length;
+        if (!session) {
+          // A copy: the caller may reuse its buffer.
+          head.push(Buffer.from(piece));
+          headBytes += piece.length;
+          if (headBytes < MIN_CHUNK) continue;
+          session = blobWorkers.chunker(this.repository.config.chunker_polynomial);
+          chunking.push(session.push(Buffer.concat(head.splice(0))));
+        } else chunking.push(session.push(piece));
+        // Two pieces ahead in the chunker, then the chunks it cut are saved in order.
+        while (chunking.length > 2) take(await chunking.shift()!);
+        while (this.sealingBytes > SEALING && this.sealing.size) await Promise.race(this.sealing);
+      }
+      if (!session) {
+        if (headBytes) content.push(await this.saveBlob('data', Buffer.concat(head)));
+      } else {
+        chunking.push(session.end());
+        while (chunking.length) take(await chunking.shift()!);
+      }
+    } catch (error) {
+      for (const pending of chunking) pending.catch(() => undefined);
+      session?.drop();
+      throw error;
     }
-    for (const chunk of chunker.end()) content.push(await this.saveBlob('data', chunk));
+    this.check();
     return { content, size };
   }
 
@@ -69,17 +107,39 @@ export class RepositoryWriter {
     this.pending.add(id);
     // In format 2 every blob is compressed, as restic does (whatever it saves).
     const body = this.compressed ? await zstdCompress(plaintext) : plaintext;
-    const stored = encrypt(repositoryKey(this.repository), body);
-    let pack = this.open[type];
-    // The pack with this blob and its header entry (41 bytes, plus the header's own 36) must stay within PACK_BYTES.
-    if (pack && pack.bytes + stored.length + (pack.blobs.length + 1) * 41 + 36 > PACK_BYTES) { await this.close(type); pack = undefined; }
-    pack ??= this.open[type] = { blobs: [], parts: [], bytes: 0 };
-    pack.blobs.push({ id, type, offset: pack.bytes, length: stored.length, ...(this.compressed ? { uncompressedLength: plaintext.length } : {}) });
-    pack.parts.push(stored);
-    pack.bytes += stored.length;
-    if (type === 'data') { this.stats.dataBlobs++; this.stats.dataAdded += plaintext.length; this.stats.dataAddedPacked += stored.length; }
-    else this.stats.treeBlobs++;
+    await this.pack(type, id, plaintext.length, encrypt(repositoryKey(this.repository), body));
+    this.check();
     return id;
+  }
+
+  /** A data blob a worker chunked: its id, sealed in a worker unless known. */
+  private saveData(id: string, plaintext: Buffer): string {
+    if (this.pending.has(id) || this.repository.has(id)) return id;
+    this.pending.add(id);
+    const bytes = plaintext.length;
+    this.sealingBytes += bytes;
+    const sealing: Promise<void> = blobWorkers.seal(repositoryKey(this.repository), this.compressed, plaintext)
+      .then((stored) => this.pack('data', id, bytes, stored), (error) => { this.failed ??= error; })
+      .finally(() => { this.sealingBytes -= bytes; this.sealing.delete(sealing); });
+    this.sealing.add(sealing);
+    return id;
+  }
+
+  /** Add a sealed blob to its type's open pack, one at a time (closing a full one waits for an upload). */
+  private pack(type: BlobType, id: string, length: number, stored: Buffer): Promise<void> {
+    const packed = this.packing.then(async () => {
+      let pack = this.open[type];
+      // The pack with this blob and its header entry (41 bytes, plus the header's own 36) must stay within PACK_BYTES.
+      if (pack && pack.bytes + stored.length + (pack.blobs.length + 1) * 41 + 36 > PACK_BYTES) { await this.close(type); pack = undefined; }
+      pack ??= this.open[type] = { blobs: [], parts: [], bytes: 0 };
+      pack.blobs.push({ id, type, offset: pack.bytes, length: stored.length, ...(this.compressed ? { uncompressedLength: length } : {}) });
+      pack.parts.push(stored);
+      pack.bytes += stored.length;
+      if (type === 'data') { this.stats.dataBlobs++; this.stats.dataAdded += length; this.stats.dataAddedPacked += stored.length; }
+      else this.stats.treeBlobs++;
+    });
+    this.packing = packed.catch((error) => { this.failed ??= error; });
+    return this.packing;
   }
 
   /** A tree's id: its JSON, as restic saves trees (`{"nodes":[…]}` and a newline). */
@@ -88,6 +148,9 @@ export class RepositoryWriter {
   /** Close every pack, wait for their uploads, and save the index listing
    * them (none when nothing was new). Every blob saved is then readable. */
   async flush(): Promise<string | undefined> {
+    while (this.sealing.size) await Promise.all(this.sealing);
+    await this.packing;
+    this.check();
     await this.close('data');
     await this.close('tree');
     while (this.uploads.size) await Promise.race(this.uploads).catch(() => undefined);

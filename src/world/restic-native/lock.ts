@@ -53,7 +53,16 @@ export async function withLock<T>(repository: NativeRepository, work: () => Prom
 
 export interface HeldLock { release(): Promise<void>; readonly name: string }
 
-export async function acquire(repository: NativeRepository, options: LockOptions = {}): Promise<HeldLock> {
+/** Take a lock. `settling` (reads only) runs while the lock settles: it is
+ * kept only if no conflicting lock showed up meanwhile, and then reads what
+ * the lock protects (a prune that started would be seen by the re-check, and
+ * one that ended did so before). A small write spends restic's settle wait
+ * reading instead of waiting. */
+export async function acquire(repository: NativeRepository, options?: LockOptions): Promise<HeldLock>;
+export async function acquire<T>(repository: NativeRepository, options: LockOptions | undefined,
+  settling: () => Promise<T>): Promise<HeldLock & { settled: T }>;
+export async function acquire<T>(repository: NativeRepository, options: LockOptions = {},
+  settling?: () => Promise<T>): Promise<HeldLock & { settled?: T }> {
   const now = options.now ?? Date.now;
   const exclusive = options.exclusive ?? false;
   const deadline = now() + (options.waitMs ?? 0);
@@ -66,14 +75,22 @@ export async function acquire(repository: NativeRepository, options: LockOptions
       continue;
     }
     const name = await write(repository, exclusive, now);
+    const settled = settling?.().then((value) => ({ value }), (error: unknown) => ({ error }));
     await sleep(LOCK_SETTLE_MS);
-    if (await conflicting(repository, exclusive, name, now)) {
+    const conflict = await conflicting(repository, exclusive, name, now).catch(async (error) => {
+      await settled;
+      await repository.backend.unlock!(name).catch(() => undefined);
+      throw error;
+    });
+    const read = await settled;
+    if (conflict) {
       await repository.backend.unlock(name);
       if (now() + delay > deadline) throw new RepositoryLocked();
       await sleep(delay); delay = Math.min(delay * 2, 60_000);
       continue;
     }
-    return hold(repository, name, exclusive, now);
+    if (read && 'error' in read) { await repository.backend.unlock(name); throw read.error; }
+    return Object.assign(hold(repository, name, exclusive, now), read ? { settled: read.value } : {});
   }
 }
 

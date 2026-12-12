@@ -55,8 +55,8 @@ export async function writeVersion(repository: NativeRepository, base: VersionBa
   options: WriteOptions): Promise<WrittenVersion> {
   const now = options.now ?? Date.now;
   if (base?.parts && !options.partOf) throw new Error('a version kept in parts stays in parts');
-  const lock = await acquire(repository, options.lock);
-  try {
+  // What the version starts from is read while the lock settles (lock.ts), under it.
+  const lock = await acquire(repository, options.lock, async () => {
     // A prune may have rewritten the index since it was read: under the lock, it is current.
     await repository.refreshIndex();
     const baseSnapshots = new Map<string, Snapshot>();
@@ -67,7 +67,10 @@ export async function writeVersion(repository: NativeRepository, base: VersionBa
       baseSnapshots.set(id, snapshot);
       roots.push(snapshot.tree);
     }
-    const editor = await TreeEditor.open(repository, roots, now);
+    return { baseSnapshots, partNames, editor: await TreeEditor.open(repository, roots, now) };
+  });
+  try {
+    const { baseSnapshots, partNames, editor } = lock.settled;
     const partOf = options.partOf;
     const before = new Map(editor.entries().map((node) => [node.name, partOf?.(node)]));
     const writer = new RepositoryWriter(repository, { quota: options.quota });

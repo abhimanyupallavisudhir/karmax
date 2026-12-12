@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { hostResticBinary } from '../src/world/restic.js';
+import { unpackedFile } from '../src/world/restic-native/writer.js';
 import { Chunker, DirectoryBackend, EditRefused, NativeRepository, PACK_BYTES, RepositoryLocked, contentIdentity, lockRepository, parseTree,
   treeJson, writeVersion, type FileEdit } from '../src/world/restic-native/index.js';
 
@@ -261,6 +262,25 @@ describe('a version written natively into a repository restic wrote', () => {
     expect(sha(fs.readFileSync(path.join(f.restore(written.snapshot!), 'video/big.mp4')))).toBe(sha(big));
   }, 120_000);
 
+  it('chunks, hashes, compresses and encrypts a large file off the main thread', async () => {
+    const f = fixture();
+    write(f.source, 'seed.txt', 'seed\n');
+    const base = f.backup();
+    const size = 96 * 1024 * 1024;
+    const big = seeded('off the main thread', size);
+    async function* stream() { for (let at = 0; at < size; at += 1 << 20) yield big.subarray(at, at + (1 << 20)); }
+    const repository = await f.open();
+    // Warm the workers, so what is measured is the write, not their start.
+    await writeVersion(repository, { snapshot: base.id }, [[{ op: 'write', path: 'warm.bin', source: fromBytes(seeded('warm', 2 << 20)) }]], { quota: false });
+    const started = performance.eventLoopUtilization();
+    const written = await writeVersion(repository, { snapshot: base.id }, [[{ op: 'write', path: 'video/big.mp4', source: stream }]], { quota: false });
+    const busy = performance.eventLoopUtilization(started).utilization;
+    // Inline, the main thread is busy ~100% of the write; here it only reads the index and packs.
+    expect(busy).toBeLessThan(0.5);
+    f.check();
+    expect(sha(fs.readFileSync(path.join(f.restore(written.snapshot!), 'video/big.mp4')))).toBe(sha(big));
+  }, 120_000);
+
   it('applies a batch whole or not at all, and refuses what a world’s files refuse', async () => {
     const f = fixture();
     write(f.source, 'a/file.txt', 'a\n');
@@ -419,6 +439,30 @@ describe('restic’s lock protocol', () => {
     f.check();
     expect(fs.statSync(path.join(f.restore(done.snapshot!), 'slow/upload.bin')).size).toBe(2_000_004);
   }, 180_000);
+
+  it('reads while its lock settles, and drops what it read when an exclusive lock came meanwhile', async () => {
+    const f = fixture();
+    write(f.source, 'a.txt', 'a\n');
+    f.backup();
+    const repository = await f.open();
+    let reads = 0;
+    const lock = await lockRepository(repository, { waitMs: 10_000 }, async () => {
+      reads++;
+      if (reads === 1) {
+        // A prune locks between the write's two checks (it would see the write's lock and back off; here it stays a moment).
+        const data = unpackedFile(repository, { time: new Date().toISOString(), exclusive: true, hostname: 'upkeep', username: 'restic', pid: 1, uid: 0, gid: 0 });
+        const name = sha(data);
+        await repository.backend.write!('locks', name, data);
+        setTimeout(() => fs.rmSync(path.join(f.repo, 'locks', name)), 500);
+      }
+      return reads;
+    });
+    try {
+      // The first reads were dropped with the lock; the kept ones were made under the lock that held.
+      expect(lock.settled).toBe(2);
+      expect(fs.readdirSync(path.join(f.repo, 'locks'))).toEqual([lock.name]);
+    } finally { await lock.release(); }
+  }, 60_000);
 
   it('gives up when a lock stays past its wait, saying the repository is busy', async () => {
     const f = fixture();
