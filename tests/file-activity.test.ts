@@ -6,6 +6,7 @@ import { capsOf, projectFilesFixture, sh } from './helpers/project-files-fixture
 import { recordGitLandings } from '../src/world/git-file-activity.js';
 import { projectRepositoryCredential } from '../src/world/project-files.js';
 import { git } from '../src/world/git.js';
+import { addFileBookmark } from '../src/store/file-activity.js';
 
 /**
  * The file activity log, Recent and file bookmarks through the API (wiki
@@ -167,6 +168,25 @@ describe('Recent through the API', () => {
     expect((await f.opened(f.developer, 'nowhere.txt')).status).toBe(404);
   }, 120_000);
 
+  it("an organization's Recent is that organization's projects only, whoever asks", async () => {
+    const f = await fixture();
+    // Another organization's project reading the same repository; Alice opens a file in each.
+    const other = await f.store.createOrganization({ name: 'Elsewhere' });
+    const there = await f.store.createProject('Elsewhere site', {}, other.id);
+    const repository = await f.store.upsertRepository({ organizationId: other.id, provider: 'github', providerId: '9', owner: f.owner, name: 'site',
+      sshUrl: `git@github.com:${f.owner}/site.git`, defaultBranch: 'main', private: true });
+    await f.store.attachProjectRepository({ projectId: there.id, repositoryId: repository.id });
+    expect((await f.opened(f.developer, 'site/README.md')).status).toBe(200);
+    const elsewhere = await f.tokens.mintPrincipal('user:alice', capsOf('developer') as string[], there.id);
+    expect((await f.call('POST', `/api/projects/${there.id}/files/opens`, elsewhere.token, { path: 'site/src/app.ts' })).status).toBe(200);
+    // A token for every project and organization: each organization's Recent still holds only its own.
+    const everywhere = (await f.tokens.mintPrincipal('user:alice', [...capsOf('maintainer') as string[], 'organization:read'])).token;
+    const recentOf = async (organizationId: string) => (await f.call('GET', `/api/organizations/${organizationId}/files/recent`, everywhere)).body.recent
+      .map((row: any) => [row.projectId, row.path]);
+    expect(await recentOf(f.project.organizationId!)).toEqual([[f.project.id, 'site/README.md']]);
+    expect(await recentOf(other.id)).toEqual([[there.id, 'site/src/app.ts']]);
+  }, 120_000);
+
   it('leaves out data the caller may no longer read, and files deleted since', async () => {
     const f = await fixture();
     expect((await f.opened(f.maintainer, 'site/data/raw/pages/a.txt')).status).toBe(200);
@@ -216,6 +236,19 @@ describe('bookmarks for files through the API', () => {
     expect((await f.call('POST', marks, f.developer, { path: '' })).status).toBe(400);
     expect((await f.call('POST', marks, f.developer, { path: '/' })).status).toBe(404);
     expect((await f.call('POST', marks, f.developer, { path: 'site/nothing-here.txt' })).status).toBe(404);
+  }, 120_000);
+
+  it("Artifacts reads live only the bookmarks its first page shows", async () => {
+    const f = await fixture();
+    // 30 bookmarks of paths that hold nothing (as if deleted since), the oldest first.
+    for (let i = 0; i < 30; i++)
+      await addFileBookmark(f.store.db, { projectId: f.project.id, place: 'site', path: `gone/${i}.txt`, kind: 'file', createdBy: 'user:alice', createdAt: 1_000 + i });
+    const tiles = (await f.call('GET', f.projectRoute('/artifacts'), f.developer)).body.artifacts.filter((item: any) => item.kind === 'file');
+    expect(tiles.length).toBe(30);
+    // The first page's 24 say gone; the 6 past "Show all" were not read.
+    expect(tiles.map((item: any) => Boolean(item.gone))).toEqual([...Array(24).fill(true), ...Array(6).fill(false)]);
+    // The bookmark list itself still checks what it lists.
+    expect((await f.call('GET', f.projectRoute('/bookmarks'), f.developer)).body.bookmarks.every((row: any) => row.gone)).toBe(true);
   }, 120_000);
 
   it('never shows a bookmark of data to someone who may not read data, nor lets them learn it exists', async () => {

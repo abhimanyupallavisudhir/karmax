@@ -98,6 +98,29 @@ export interface GalleryFile {
 
 export type GalleryEntry = GalleryArtifact | GalleryMessage | GalleryFile;
 
+/** How many tiles the gallery shows before "Show all" (web/app.js ARTIFACT_GALLERY_FIRST). */
+export const GALLERY_FIRST_PAGE = 24;
+
+/**
+ * The bookmarked files and folders a gallery's first page shows, under All
+ * and under Bookmarked: the only ones worth reading live (gone, size), so a
+ * gallery's cost follows its page, not how many bookmarks there are.
+ * `entries` are newest first and only what the reader may see.
+ */
+export function shownFileBookmarks(entries: readonly GalleryEntry[], first = GALLERY_FIRST_PAGE): GalleryFile[] {
+  const kindOf = (entry: GalleryEntry) => ('kind' in entry ? entry.kind : 'artifact');
+  const shown = new Set<GalleryFile>();
+  for (const entry of entries.slice(0, first)) if (kindOf(entry) === 'file') shown.add(entry as GalleryFile);
+  let bookmarked = 0;
+  for (const entry of entries) {
+    if (bookmarked >= first) break;
+    if (kindOf(entry) === 'artifact') continue;
+    bookmarked++;
+    if (kindOf(entry) === 'file') shown.add(entry as GalleryFile);
+  }
+  return [...shown];
+}
+
 /** A project's bookmarked files and folders as gallery entries (FilesActivity.bookmarks says what the reader may see). */
 export function projectFileBookmarkGallery(bookmarks: ReadonlyArray<FileBookmarkView>): GalleryFile[] {
   return bookmarks.map((bookmark) => ({ kind: 'file' as const, projectId: bookmark.projectId, path: bookmark.path, name: bookmark.name, label: bookmark.name,

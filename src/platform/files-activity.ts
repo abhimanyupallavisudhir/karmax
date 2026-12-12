@@ -211,10 +211,10 @@ export class FilesActivity {
     : Promise<{ recent: RecentView[]; next?: string }> {
     const actor = activityActor(caller.principal);
     if (!actor) return { recent: [] };
-    const readable = [];
-    for (const projectId of projectIds) if ((await caller.access(projectId)).read) readable.push(projectId);
+    const readable = new Set<string>();
+    await forEachConcurrent([...projectIds], async (projectId) => { if ((await caller.access(projectId)).read) readable.add(projectId); }, 8);
     const cursor = decodeCursor(options.after);
-    const page = await recentFiles(this.deps.store.db, actor, { projects: readable, limit: options.limit ?? 20, ...(cursor ? { after: cursor } : {}),
+    const page = await recentFiles(this.deps.store.db, actor, { projects: projectIds.filter((projectId) => readable.has(projectId)), limit: options.limit ?? 20, ...(cursor ? { after: cursor } : {}),
       readable: async (projectId, place) => this.readable(caller, projectId, await this.placeInfo(projectId, place)) });
     const labels = new Labels(this.deps.store);
     const recent: RecentView[] = [];
@@ -248,16 +248,30 @@ export class FilesActivity {
         createdAt: row.createdAt, ...(actor && row.createdBy === actor ? { mine: true as const } : {}) });
     }
     if (options.check !== false) {
-      // Live: the path, now. A path that holds nothing says so; a read that fails says nothing.
-      await forEachConcurrent(views.slice(0, CHECKED_BOOKMARKS), async (view) => {
-        try {
-          const node = await this.deps.files.stat(projectId, view.path, { data: access.data, view: { kind: 'default' } });
-          if ((node.kind === 'directory') !== view.folder) view.gone = true;
-          else if (node.size !== undefined && node.kind === 'file') view.size = node.size;
-        } catch (error) { if (error instanceof FileNotFoundError) view.gone = true; }
-      }, 8);
+      const found = await this.checkBookmarks(caller, views.slice(0, CHECKED_BOOKMARKS));
+      found.forEach((state, i) => Object.assign(views[i]!, state));
     }
     return views;
+  }
+
+  /**
+   * Live, read as Files reads it: whether each bookmark's path still holds
+   * what was bookmarked (else gone), and a file's size. One read per
+   * bookmark, so callers pass only what they will show. A read that fails
+   * otherwise says nothing.
+   */
+  async checkBookmarks(caller: FilesCaller, marks: ReadonlyArray<{ projectId: string; path: string; folder: boolean }>)
+    : Promise<Array<{ gone?: true; size?: number }>> {
+    const found: Array<{ gone?: true; size?: number }> = marks.map(() => ({}));
+    await forEachConcurrent(marks.map((mark, i) => ({ mark, i })), async ({ mark, i }) => {
+      try {
+        const access = await caller.access(mark.projectId);
+        const node = await this.deps.files.stat(mark.projectId, mark.path, { data: access.data, view: { kind: 'default' } });
+        if ((node.kind === 'directory') !== mark.folder) found[i] = { gone: true };
+        else if (node.size !== undefined && node.kind === 'file') found[i] = { size: node.size };
+      } catch (error) { if (error instanceof FileNotFoundError) found[i] = { gone: true }; }
+    }, 8);
+    return found;
   }
 
   /** Whether `filesPath` is bookmarked, and whether the caller may change that: for a listing or a file's head. */

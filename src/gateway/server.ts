@@ -114,7 +114,7 @@ import { validGitBranch } from '../util/git-ref.js';
 import { HOSTED_GIT_ROUTE, hostedRepositoryUrl, isHostedRepository, isValidHostedName, landsByPushOnTavya } from '../domain/hosted-repository.js';
 import { materializeGitCredential } from '../world/git-credential.js';
 type Repository = import('../domain/types.js').Repository;
-import { projectArtifactGallery, projectBookmarkGallery, projectFileBookmarkGallery, type GalleryEntry } from '../platform/artifact-gallery.js';
+import { projectArtifactGallery, projectBookmarkGallery, projectFileBookmarkGallery, shownFileBookmarks, type GalleryEntry } from '../platform/artifact-gallery.js';
 import { FilesActivity, type FilesCaller } from '../platform/files-activity.js';
 import { activityActor } from '../domain/file-activity.js';
 import { checkOfflinePins, OFFLINE_CHECK_MAX } from '../world/offline-files.js';
@@ -6784,7 +6784,7 @@ export class Gateway {
           const limit = Number(url.searchParams.get('limit') || 0) || undefined;
           if (what === 'recent' && method === 'GET') {
             const projectIds = scope === 'projects' ? [scopeId!]
-              : (await store.listProjects()).filter((project) => project.organizationId === scopeId).map((project) => project.id);
+              : (await store.listOrganizationProjects(scopeId!)).map((project) => project.id);
             if (scope === 'projects' && !(await store.getProject(scopeId!))) return this.json(res, 404, { error: 'project not found' });
             res.setHeader('cache-control', 'private, no-cache');
             return this.json(res, 200, await service.recent(caller, projectIds, { ...(limit ? { limit } : {}),
@@ -13529,7 +13529,8 @@ export class Gateway {
   private async artifactGallery(token: string, projectIds: string[], caller: FilesCaller): Promise<GalleryEntry[]> {
     const galleries = await Promise.all(projectIds.map(async (projectId): Promise<GalleryEntry[]> => {
       // Files and folders people bookmarked (wiki planned/files-drive D8): whoever reads them, live at their path.
-      const bookmarked = projectFileBookmarkGallery(await this.filesActivity().bookmarks(caller, projectId).catch(() => []));
+      // Read live below, only those the first page shows.
+      const bookmarked = projectFileBookmarkGallery(await this.filesActivity().bookmarks(caller, projectId, { check: false }).catch(() => []));
       if (!(await this.authz.check(token, 'task:read', { projectId })).ok) return bookmarked;
       const repository = (await this.authz.check(token, 'repository:read', { projectId })).ok;
       // Files tasks attached for review, and messages people bookmarked (wiki features/bookmarks).
@@ -13537,7 +13538,14 @@ export class Gateway {
         projectBookmarkGallery(this.deps.store, projectId)]);
       return [...files, ...messages, ...bookmarked];
     }));
-    return galleries.flat().sort((a, b) => b.at - a.at);
+    const gallery = galleries.flat().sort((a, b) => b.at - a.at);
+    const shown = shownFileBookmarks(gallery);
+    const found = await this.filesActivity().checkBookmarks(caller, shown).catch(() => []);
+    found.forEach((state, i) => {
+      if (state.gone) shown[i]!.gone = true;
+      else if (state.size !== undefined) shown[i]!.bytes = state.size;
+    });
+    return gallery;
   }
 
   /** Store secret entries for a project: a stored one at the same place is

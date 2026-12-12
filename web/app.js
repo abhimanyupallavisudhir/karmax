@@ -26742,6 +26742,7 @@ function toggleFilesTerminal() {
 // unfinished tasks attach now, and what done ones left (a file in a
 // repository as it is there now; gone once deleted there). Newest first;
 // opening one steps through them all in the Review viewer.
+// The server reads the bookmarked files of this first page live (artifact-gallery.ts GALLERY_FIRST_PAGE).
 const ARTIFACT_GALLERY_FIRST = 24;
 
 function artifactGalleryShellHtml() {
