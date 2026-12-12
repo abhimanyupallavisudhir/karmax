@@ -98,7 +98,7 @@ it('keeps files and folders offline, refreshes them when tavya changes, and free
     await shoot(page, 'marks');
     // A file inside a kept folder is kept by it.
     await page.goto(`${f.server.url}/personal/site-builder/files/site/src`);
-    const inside = (await menuFor(page, 'app.ts')).locator('[role="menuitemcheckbox"]');
+    const inside = (await menuFor(page, 'app.ts')).locator('[role="menuitemcheckbox"]', { hasText: 'Keep on this device' });
     expect(await inside.getAttribute('aria-checked')).toBe('true');
     expect(await inside.isDisabled()).toBe(true);
     expect(await inside.getAttribute('title')).toBe('In a folder kept on this device');
