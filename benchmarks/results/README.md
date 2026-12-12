@@ -160,6 +160,13 @@ Wiki `features/project-files` § Columns, sort and views.
 migration up 1.9 s (1.2 s); a recorded file 0.53 → 1.06 ms (0.13 → 0.23 ms); the daily drift check 0.7 s (1.2 s).
 Wiki `features/managed-storage` § Usage totals.
 
+`benchmarks/quota-refusal.ts` (task #1414, a stale total never refuses a write), same 2,000,000 rows, the refused
+organization holding 1.6M (`quota-refusal-2026-12-12.json`). PostgreSQL 16 (SQLite in brackets): the quota read when
+the totals say it fits is unchanged, 1.85 ms (0.35 ms) beside 1.93 ms for the bare read, a whole reservation 4.25 ms;
+an upload that fits though its 40 totals were inflated far over the quota 1.10 s (1.34 s: a recount, then each drifted
+total recounted under its lock); a true refusal 571 ms (1.02 s: one recount, nothing drifted); a refusal within 5 s of
+a recount 10.9 ms (0.8 ms); 20 refusals at once 684 ms (1.0 s) with one recount. Wiki `features/managed-storage` § Usage totals.
+
 ## Recent at 1M activity rows (files-recent-*)
 
 `benchmarks/files-recent.ts` (task #1409, Files' Recent and file activity log): 1,000,000 `file_activity` rows over 50
