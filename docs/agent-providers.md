@@ -299,6 +299,90 @@ OpenCode. Profiles and task parameters do not have a second “Credential
 provider” setting.
 
 
+## December 12, 2026 Codex upgrade audit
+
+Codex is now **0.177.3** (from 0.174.0). The stable releases in between are
+0.175.0, 0.176.0, 0.176.1, 0.177.0 and 0.177.1. 0.175.1 and 0.177.2 were never
+released, and 0.176.1 and 0.177.1 are "Full Changelog" only. The watcher started
+this run for a new model, GPT-6.3 Astra (0.177.3). Read every release's notes
+and PR list. Diffed the generated app-server protocol, `codex features list`
+and the model catalog compiled into both binaries. Ran every `-c` key tavya
+sends through both binaries.
+
+- **New model: GPT-6.3 Astra (`gpt-6.3-astra`), now offered and the default.**
+  It is the bundled catalog's new default (priority 1; the old default,
+  GPT-6.2 Sol, is now 2), with `minimal_client_version` 0.177.0. Its context
+  window is 272K, growing to 872K. tavya offers it from the offline catalog
+  (`CODEX_FALLBACK_MODELS`, and the console's `MODELS.codex`), so a turn with no
+  login to ask (the metered Responses API, a model gateway) now names it. No
+  other slug was added or removed.
+- **New effort level `persistent` (GPT-6.3 Astra only), not offered.** Its
+  description is "Keep working on long-running tasks". It switches on Codex's
+  persistent mode: the model is told to keep going past each deliverable, sleep
+  while waiting, and treat a deadline refreshed every 12 hours as no reason to
+  stop. That is Codex running its own long-running loop inside one tavya turn,
+  while tavya keeps a long task going with its own turns, `pause` and
+  long-running mode. So it is left out, like `ultra`. Both the server
+  (`codexReasoningEffort`) and the console (`effortLevelsFor`) already drop
+  levels outside low…max; `web/model-picker.test.cjs` now pins that for
+  `persistent` too.
+- **`-c` is deprecated, and unknown keys are now refused (0.175.0, #65357,
+  #65578).** Its help now reads "Deprecated. Override a legacy configuration
+  key". Every command except app-server now **fails** on a key its config
+  schema lacks ("unknown configuration field `…` for -c/--config"). app-server
+  starts anyway and sends a `configWarning` ("… `…` is ignored"). tavya's
+  computerless turns passed `include_apply_patch_tool=false`, which Codex had
+  already dropped (0.174.0 ignored it silently), so it never turned anything
+  off. Removed. No setting turns off `apply_patch`: the model catalog declares
+  it (`apply_patch_tool_type`). The computerless turn's read-only sandbox still
+  keeps it from writing. Every other key tavya sends is still accepted:
+  `features.*`, `web_search`, `mcp_servers.*` (command, args, env, env_vars,
+  enabled, tool_timeout_sec, and `mcp_servers={}`), the gateway's
+  `model_provider`/`model_providers.*` (now `codexGatewayFlags`) and
+  `model_reasoning_effort`. `tests/codex-config-overrides.test.ts` runs each
+  set on the pinned binary, so a key a later Codex drops fails there first. If
+  Codex ever removes `-c`, these move to a per-turn `config.toml` (or
+  `--profile`).
+- **Protocol: additions only.** `CodexErrorInfo` is unchanged, so the limit
+  and safety codes are as in 0.174.0. Added: `Turn.clientTurnId`, a `unit` on
+  spend-limit snapshots, an optional `threadId` on `account/rateLimits/read`
+  (tavya's call omits it, so it reads the default provider as before),
+  `httpUrl` on MCP server status, `outputSchema` on dynamic tool specs, the
+  `thread/sample/textDelta` notification, turn-metadata reads, and plan types
+  `hc_consumption`, `law` and `finserv`. `thread/turns/list` now returns its
+  own turn type. tavya reads none of the new fields.
+- **Approvals:** 0.175.0 made eligible OpenAI sessions default to automatic
+  approval review (#65236), and 0.176.0 made manual review the default again
+  (#66480). This does not affect tavya: app-server turns ask
+  `approvalPolicy: 'never'`, and `codex exec` gets
+  `--dangerously-bypass-approvals-and-sandbox`.
+- **Feature defaults that changed:** `command_sessions_world_state` is on
+  (stable; before, it was "removed"). It controls command sessions'
+  `world_state` updates, a record type panagent already notes. Also on:
+  `defer_goal_tools`, `defer_async_user_messaging`,
+  `model_catalog_in_context` + `hide_model_catalog_in_context`,
+  `model_catalog_lookup`, `omit_skill_descriptions` and the TUI's `pets`.
+  Rollout compression (`local_thread_store_compression`) is still off.
+- **MCP startup:** the readiness probe is unaffected. Over three app-server
+  starts on one `CODEX_HOME`, `mcpServerStatus/list` started the pid-writing
+  fixture server every time and listed its tool, on 0.174.0 and on 0.177.3.
+  The legacy-initialization fallbacks (#65734, #65753–#65755) only add
+  servers that can connect.
+- **Rollouts: the same record types as 0.174.0.** The comparison covered real
+  `codex exec` turns with a shell call: GPT-6.2 Sol on both versions, and
+  GPT-6.3 Astra on 0.177.3. All three convert in panagent and in its vendored
+  copy with the same two known warnings (`codex_world_state_not_represented`,
+  `codex_turn_context_target_specific`). panagent's pinned and current native
+  Codex tests pass on 0.177.3.
+- Unchanged for tavya: `codex cloud` and `codex apply` were removed (tavya
+  uses neither), and 0.176.0 added sub-agent and phase events to
+  `codex exec --json`. The sub-agent fixture, re-recorded on 0.177.3, has
+  identical events. The rest is TUI, Cloud, Guardian, plugins, Bedrock/Vertex
+  and telemetry.
+- A trap for whoever tests by hand: `codex exec "<prompt>"` with stdin left
+  open (a backgrounded shell) waits on stdin and never starts its turn. Give
+  it `</dev/null`. tavya passes `-` and closes stdin itself.
+
 ## December 8, 2026 Codex upgrade audit
 
 Codex is now **0.174.0** (from 0.171.0). The stable releases in between are

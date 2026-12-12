@@ -7,7 +7,7 @@ ARG PLAYWRIGHT_VERSION=1.61.1
 # launch also verifies this version and falls back to the SDK-declared npx pin
 # when a user has not rebuilt an older template yet.
 ARG CLAUDE_CODE_VERSION=2.1.332
-ARG CODEX_VERSION=0.174.0
+ARG CODEX_VERSION=0.177.3
 # src/agent/acp-packages.ts OPENCODE_VERSION and KIMI_CODE_VERSION.
 ARG OPENCODE_VERSION=1.18.35
 ARG KIMI_CODE_VERSION=2.8.1
