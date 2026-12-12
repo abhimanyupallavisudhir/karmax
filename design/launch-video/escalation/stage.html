@@ -47,7 +47,7 @@
   .phone img { width: 372px; height: 805px; border-radius: 44px; display: block; object-fit: cover; object-position: top; }
   .chips { position: absolute; left: 0; right: 0; display: flex; justify-content: center; gap: 14px; flex-wrap: wrap; }
   .chip { font: 600 22px 'Inter', sans-serif; padding: 12px 20px; border-radius: 999px; background: rgba(255,255,255,.06); border: 1px solid rgba(255,255,255,.12); color: var(--text); }
-  #intro .mark, #end .mark { position: absolute; left: 50%; width: 168px; height: 168px; margin-left: -84px; border-radius: 38px; }
+  #intro .mark, .brand .mark { position: absolute; left: 50%; width: 168px; height: 168px; margin-left: -84px; border-radius: 38px; }
   .wordmark { position: absolute; left: 0; right: 0; text-align: center; font-size: 120px; font-weight: 700; letter-spacing: -0.045em; }
   .tagline { position: absolute; left: 0; right: 0; text-align: center; font-size: 40px; font-weight: 500; color: var(--muted); }
   .big { position: absolute; left: 0; right: 0; text-align: center; font-size: 88px; font-weight: 700; letter-spacing: -0.035em; line-height: 1.1; }
@@ -141,8 +141,8 @@
   .crop { position: relative; overflow: hidden; background: #f7f7f8; }
   .crop img { position: absolute; max-width: none; }
   .ex.app { border-radius: 12px; background: #111; }
-  #end .glow { position: absolute; left: 50%; width: 760px; height: 760px; margin-left: -380px; margin-top: -380px; border-radius: 50%; background: radial-gradient(circle, rgba(240,191,85,.24), transparent 65%); }
-  #end .wordmark { font-size: 130px; }
+  .brand .glow { position: absolute; left: 50%; width: 760px; height: 760px; margin-left: -380px; margin-top: -380px; border-radius: 50%; background: radial-gradient(circle, rgba(240,191,85,.24), transparent 65%); }
+  .brand .wordmark { font-size: 130px; }
   .end-tag { font-size: 52px; font-weight: 600; color: var(--text); letter-spacing: -.02em; }
   .end-tag em { font-style: italic; padding-right: .06em; }
   .end-sub { font-size: 28px; }
@@ -153,7 +153,7 @@
   .portrait .walls { top: 900px; left: 70px; right: 70px; flex-wrap: wrap; gap: 18px; }
   .portrait .wall { font-size: 36px; }
   .portrait .stamp { bottom: 60px; }
-  .portrait #end .wordmark { font-size: 150px; }
+  .portrait .brand .wordmark { font-size: 150px; }
   .portrait .end-tag { font-size: 60px; left: 60px; right: 60px; line-height: 1.2; }
   .portrait .end-sub { font-size: 34px; }
 
@@ -190,16 +190,36 @@
   .err .what { font-size: 44px; font-weight: 700; color: #1d1d29; }
   .err .why { font-size: 26px; color: #6b6b80; }
   .err.ok .code { color: #1f9d63; }
-  .proof { position: absolute; border-radius: 16px; overflow: hidden; box-shadow: 0 30px 90px rgba(0,0,0,.6), 0 0 0 1px rgba(255,255,255,.1); background: #fff; opacity: 0; }
-  .proof img { display: block; width: 100%; }
-  .credit { position: absolute; left: 0; right: 0; text-align: center; font-size: 46px; font-weight: 700; letter-spacing: -0.02em; opacity: 0; }
-  .credit small { display: block; margin-top: 8px; font: 500 26px 'Inter', sans-serif; color: var(--muted); letter-spacing: 0; }
-  #end .tagline em.gold { display: inline-block; }
   .portrait .bubble { font-size: 40px; }
-  .portrait .credit { font-size: 54px; left: 50px; right: 50px; line-height: 1.15; }
-  .portrait .credit small { font-size: 32px; }
   .portrait .clouds { left: 40px; right: 40px; gap: 26px; }
   .portrait .vm { width: 316px; }
+  .brand .tagline em.gold { display: inline-block; }
+  .proof-title { text-align: center; margin: 34px 0 30px; font-size: 64px; font-weight: 750; letter-spacing: -.04em; }
+  .proof-grid { display: grid; width: 1592px; margin: auto; grid-template-columns: repeat(2, 1fr); gap: 32px 52px; }
+  .art { height: 320px; position: relative; border-radius: 18px; overflow: hidden; background: #14131c;
+    box-shadow: 0 10px 28px #0005, 0 0 0 1px #ffffff20; }
+  .art img { position: absolute; width: 100%; }
+  .proof:first-child img { width: 170%; left: -33%; top: -66%; }
+  .proof:nth-child(3) img { height: calc(100% - 40px); object-fit: contain; }
+  .player { position: absolute; inset: auto 0 0; background: #262531; padding: 9px 18px; font-size: 18px; }
+  .player span { margin-right: 12px; }
+  .player b { color: var(--gold); float: right; }
+  .credit { text-align: center; margin-top: 14px; font-size: 36px; font-weight: 700; letter-spacing: -.025em; }
+  .credit small { display: block; margin-top: 4px; font: 500 25px/1.25 'Inter', sans-serif; color: #c7c4d7; letter-spacing: -.01em; text-wrap: balance; }
+  .portrait .proof-title { margin: 62px 0 52px; font-size: 76px; }
+  .portrait .proof-grid { width: 998px; gap: 54px 30px; }
+  .portrait .art { height: 344px; }
+  .portrait .credit { margin-top: 21px; font-size: 44px; }
+  .portrait .credit small { font-size: 29px; margin-top: 10px; }
+  .portrait .proof:first-child img { width: 171%; left: -33%; top: -43%; }
+  .proof:nth-child(2) img { width: 146%; left: -13%; top: -10%; }
+  .portrait .proof:nth-child(2) img { width: 162%; left: -14%; top: -8%; }
+  .proof:last-child .art { background: white; }
+  .proof:last-child .art > img { width: 225%; left: -57.5%; bottom: -172%; }
+  .album { position: absolute; inset: 0 0 136px; display: flex; gap: 3px; background: white; }
+  .album img { position: static; flex: 1; min-width: 0; object-fit: cover; }
+  .portrait .album { bottom: 92px; }
+  .portrait .proof:last-child .art > img { bottom: -99%; }
 </style>
 </head>
 <body>

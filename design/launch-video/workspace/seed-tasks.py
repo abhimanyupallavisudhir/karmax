@@ -8,7 +8,7 @@ links = []
 for name, pid in projects.items():
     if not os.path.exists(f'/tmp/demo/prod/tasks-{name}.json'): continue
     tasks = json.load(open(f'/tmp/demo/prod/tasks-{name}.json'))
-    lst = db.execute('select listId, createdBy, params, num, id from tasks where projectId=?', (pid,)).fetchone()
+    lst = db.execute('select listId, createdBy, params, num, id from tasks where projectId=? and num is not null', (pid,)).fetchone()
     list_id = lst['listId']; created_by = json.dumps({'kind':'user','userId':USER})
     default_id = lst['id']; db.execute('update tasks set num=NULL where id=?', (default_id,))
     n = 0

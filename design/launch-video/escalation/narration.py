@@ -3,7 +3,7 @@
 generate: elevenlabs/eleven-v4, voice "chris"), and the timeline it drives.
 
 Each take is cut to its speech (-40 dB below its peak, 40 ms kept either side), sped up TEMPO× with
-rubberband (pitch and formants kept; the last two lines keep their own pace), then laid end to end with the gaps below (the jokes' beats
+rubberband (pitch and formants kept; the last line keeps its own pace), then laid end to end with the gaps below (the jokes' beats
 included). Whisper (small.en) then times every word of the result.
   → narration.wav (48 kHz mono, -16 LUFS), narration.mp3, narration.json:
     {duration, lines: [{id, text, start, end, words: [{w, start, end}]}]}
@@ -13,30 +13,29 @@ import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUT = sys.argv[1] if len(sys.argv) > 1 else '/tmp/demo/esc'
-SR, TEMPO, LEAD, TAIL = 48000, 1.15, 0.4, 2.2
-# id, what is said (as the TTS was asked: "tavya" spelled for its sound), the gap after it (s).
+SR, TEMPO, LEAD, TAIL = 48000, 1.16, 0.22, 8.1
+# Line ID, transcript (tavya synthesized as तव्य), gap after it in seconds.
 LINES = [
-    ('L01', "Give an AI a computer and a browser, and you've got an agent.", 0.20),
-    ('L02', "But you don't want to hold your laptop open, babysitting Claude Code all day.", 0.26),
-    ('L03', "So you move agents to cloud computers, in parallel — like Claude Code on the web, Codex, Devin, Cursor, or Paperclip.", 0.26),
-    ('L04', "But most workspaces stop at code.", 0.20),
-    ('L05', "You've got dot-env secrets, huge datasets, papers, and videos.", 0.20),
-    ('L06', "So you make it like Google Drive — except agents run straight on it.", 0.26),
-    ('L07', "But real work needs logins, and money.", 0.20),
-    ('L08', "So you add a vault agents use without seeing, their own inbox, and a card with a hard budget.", 0.26),
-    ('L09', "But half the internet blocks cloud servers.", 0.20),
-    ('L10', "So you build a residential relay, routing agents right through your own computer's IP.", 0.26),
-    ('L11', "Great. Except now you're stuck creating and reviewing tasks all day.", 0.20),
-    ('L12', "Wait — agents can do that too.", 0.20),
-    ('L13', "So they message each other, spawn sub-tasks, review work, and approve requests through an Authorizer.", 0.26),
-    ('L14', "Of course, every model has quirks.", 0.20),
+    ('L01', "Give an AI a computer and a browser, and you've got an agent.", 0.10),
+    ('L02', "But you don't want to hold your laptop open, babysitting Claude Code all day.", 0.16),
+    ('L03', "So you move agents to cloud computers, in parallel — like Claude Code on the web, Codex, Devin, Cursor, or Paperclip.", 0.16),
+    ('L04', "But most workspaces stop at code.", 0.10),
+    ('L05', "You've got dot-env secrets, huge datasets and databases, and videos.", 0.10),
+    ('L06', "So you make it like Google Drive — except agents run straight on it.", 0.16),
+    ('L07', "But real work needs logins, and money.", 0.10),
+    ('L08', "So you add a password vault agents use without seeing, their own inbox, and a card with a hard budget.", 0.16),
+    ('L09', "But half the internet blocks cloud servers.", 0.10),
+    ('L10', "So you build a residential relay, routing agents right through your own computer's IP.", 0.16),
+    ('L11', "Great. Except now you're stuck creating and reviewing tasks all day.", 0.10),
+    ('L12', "Wait — agents can do that too.", 0.10),
+    ('L13', "So they message each other, spawn sub-tasks, review work, and approve requests through an Authorizer.", 0.16),
+    ('L14', "Of course, every model has quirks.", 0.10),
     ('L15', "Some are a little too eager to please...", 0.35),
     ('L16', "And some are a bit... well, Reddit.", 0.45),
-    ('L17', "So you let different models check each other's work.", 0.26),
-    ('L18', "Now trigger tasks from dependencies, schedules, or webhooks — like package updates, or breaking news — and your project runs itself.", 0.20),
-    ('L19', "Add a shared wiki, built-in image, video, and voice generation with no extra keys, and your human teammates.", 0.55),
-    ('L20', "Congratulations.", 2.80),  # the proof flash, with the score swelling, before the name
-    ('L21', "You just built Tuhhv yuh — the best agent workspace for all your work.", 0.0),
+    ('L17', "So you let different models check each other's work.", 0.16),
+    ('L18', "Now trigger tasks from dependencies, schedules, or webhooks — like package updates, or breaking news — and your project runs itself.", 0.10),
+    ('L19', "Add a shared wiki for agent memory, built-in image, video, and voice generation with no extra keys, and your human teammates.", 0.48),
+    ('L20', "Congratulations — you just built tavya, the best agent workspace for all your work.", 0.0),
 ]
 
 def decode(path):
@@ -51,8 +50,6 @@ def speech(x):
     y = x[a:b].copy(); f = int(0.008 * SR); y[:f] *= np.linspace(0, 1, f); y[-f:] *= np.linspace(1, 0, f)
     return y
 
-SLOW = {'L20', 'L21'}  # the payoff at its natural pace: sped up, "Tuhhv yuh" blurs toward /tʌvɚ/
-
 def stretch(x, tempo):
     if tempo == 1: return x
     p = subprocess.run(['ffmpeg', '-loglevel', 'error', '-f', 'f32le', '-ar', str(SR), '-ac', '1', '-i', '-', '-af',
@@ -63,7 +60,11 @@ def stretch(x, tempo):
 os.makedirs(OUT, exist_ok=True)
 parts, lines, t = [np.zeros(int(LEAD * SR), np.float32)], [], LEAD
 for id_, text, gap in LINES:
-    y = stretch(speech(decode(os.path.join(HERE, 'voice', f'{id_}.mp3'))), 1 if id_ in SLOW else TEMPO)
+    take = decode(os.path.join(HERE, 'voice', f'{id_}.mp3'))
+    if id_ == 'L20':
+        # One performance, with तव्य in the prompt. Close the two comma rests inside digital silence.
+        take = np.concatenate([take[:int(1.01*SR)], take[int(1.24*SR):int(2.49*SR)], take[int(2.74*SR):]])
+    y = stretch(speech(take), 1 if id_ == 'L20' else TEMPO)
     lines.append({'id': id_, 'text': text, 'start': round(t, 3), 'end': round(t + len(y) / SR, 3)})
     parts += [y, np.zeros(int(gap * SR), np.float32)]; t += len(y) / SR + gap
 parts.append(np.zeros(int(TAIL * SR), np.float32))
