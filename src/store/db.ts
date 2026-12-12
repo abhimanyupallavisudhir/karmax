@@ -9057,7 +9057,8 @@ export class Store {
   }
 
   /** The file changes a new version made, in its transaction (the file activity log, wiki planned/files-drive D2). */
-  private async recordFileActivity(_revision: ResourceRevision, _previousRevisionId: string | undefined, _activity: FileActivityInput): Promise<void> {}
+  // eslint-disable-next-line no-unused-vars -- empty here; B2 (#1409) writes the rows
+  private async recordFileActivity(revision: ResourceRevision, previousRevisionId: string | undefined, activity: FileActivityInput): Promise<void> {}
 
   async promoteResourceRevision(attachmentId: string, revisionId: string, expectedRevisionId?: string): Promise<ResourceAttachment> {
     return this.db.transaction(async () => {
