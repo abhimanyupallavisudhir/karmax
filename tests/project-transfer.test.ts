@@ -69,7 +69,8 @@ describe('project transfer', () => {
     (await store.setSettings(project.id, '__common__', { base: 'develop', landingAuthority: 'external', otherAttempts: 'cancel' }));
     const preview = (await transfers.preview(project.id, destination.id));
     await transfers.move(project.id, destination.id, preview.id);
-    expect(JSON.parse(JSON.stringify((await store.getProject(project.id))?.config))).toEqual({ defaultBase: 'develop', landingAuthority: 'external' });
+    // Several branches, remote policy and landing authority travel in the row alone (task #1323).
+    expect(JSON.parse(JSON.stringify((await store.getProject(project.id))?.config))).toEqual({ defaultBase: 'develop' });
     expect((await store.getSettings(project.id, '__common__'))).toEqual({ base: 'develop', landingAuthority: 'external' });
   });
 

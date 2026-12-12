@@ -253,7 +253,7 @@ describe('Paddle seats beside a gifted Team', () => {
     const api = paddle([item('pri_seat', 1), item('pri_pack', 2)]);
     await api.provider.updateAddOnSeats({ subscriptionId: 'sub_1', extraSeats: 3, idempotencyKey: 'k' });
     expect(api.writes.at(-1)).toEqual({ items: [{ price_id: 'pri_pack', quantity: 2 }, { price_id: 'pri_seat', quantity: 3 }],
-      proration_billing_mode: 'prorated_next_billing_period' });
+      proration_billing_mode: 'prorated_immediately', on_payment_failure: 'prevent_change' });
     await api.provider.updateStoragePacks({ subscriptionId: 'sub_1', storagePacks: 0, idempotencyKey: 'k' });
     expect(api.writes.at(-1).items).toEqual([{ price_id: 'pri_seat', quantity: 3 }]);
     await api.provider.updateAddOnSeats({ subscriptionId: 'sub_1', extraSeats: 0, idempotencyKey: 'k' });
@@ -261,7 +261,7 @@ describe('Paddle seats beside a gifted Team', () => {
     // A seat added back keeps it.
     await api.provider.updateAddOnSeats({ subscriptionId: 'sub_1', extraSeats: 1, idempotencyKey: 'k' });
     expect(api.writes.slice(-2)).toEqual([{ scheduled_change: null },
-      { items: [{ price_id: 'pri_seat', quantity: 1 }], proration_billing_mode: 'prorated_next_billing_period' }]);
+      { items: [{ price_id: 'pri_seat', quantity: 1 }], proration_billing_mode: 'prorated_immediately', on_payment_failure: 'prevent_change' }]);
     expect(await api.provider.reconcileRequest({ kind: 'seats', subscriptionId: 'sub_1', seats: 1 }, 'ref', Date.now()))
       .toEqual({ id: 'sub_1' });
     expect(await api.provider.reconcileRequest({ kind: 'seats', subscriptionId: 'sub_1', seats: 2 }, 'ref', Date.now()))
@@ -289,7 +289,7 @@ describe('Paddle seats beside a gifted Team', () => {
     await billing.handleWebhook(raw, `ts=${ts};h1=${crypto.createHmac('sha256', config.webhookSecret!).update(`${ts}:`).update(raw).digest('hex')}`);
     expect((await billing.current(org.id)).teamSeats).toMatchObject({ total: 2, gifted: 1, paid: 1 });
     await billing.seats(org.id, 3, 'paddle-seat-more');
-    expect(api.writes.at(-1)).toEqual({ items: [{ price_id: 'pri_seat', quantity: 2 }], proration_billing_mode: 'prorated_next_billing_period' });
+    expect(api.writes.at(-1)).toEqual({ items: [{ price_id: 'pri_seat', quantity: 2 }], proration_billing_mode: 'prorated_immediately', on_payment_failure: 'prevent_change' });
     await store.close();
   });
 });

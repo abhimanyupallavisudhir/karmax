@@ -62,7 +62,7 @@ const DISARM_REFUSAL = 'Not saved: it would have no trigger left, so it could no
     await page.locator('#tf-page').waitFor();
     assert.deepEqual(await page.evaluate(() => window.toasts), [], 'no error toast');
     // An edit the server refuses as a disarm: the note says what to do, the hover why.
-    await page.locator('#tf-body textarea').first().fill('Write them, briefly');
+    await page.locator('#tf-body textarea[data-field="prompt"]').fill('Write them, briefly');
     const note = page.locator('#tf-savestate');
     await page.waitForFunction(() => document.querySelector('#tf-savestate')?.dataset.state === 'error');
     assert.equal(await note.textContent(), 'Not saved — add a trigger, or Return to draft');

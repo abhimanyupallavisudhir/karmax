@@ -104,8 +104,10 @@ export interface FormSaveTarget { route: string; label: string; secret?: true }
 export const FORM_SAVE_TARGETS: readonly FormSaveTarget[] = [
   { route: 'POST /api/projects/:project/secrets', label: '[{body.name} · ]{project} secrets', secret: true },
   { route: 'PUT /api/projects/:project/environment', label: '{project} environment' },
+  { route: 'PATCH /api/projects/:project/environment', label: '{project} environment' },
   { route: 'PATCH /api/projects/:project', label: '{project} settings' },
   { route: 'PUT /api/settings/project/:project/:workflow', label: '{project} task defaults' },
+  { route: 'PATCH /api/settings/project/:project/:workflow', label: '{project} task defaults' },
   { route: 'PUT /api/settings/managed-compute/:provider', label: 'Managed compute · {provider}', secret: true },
   { route: 'PUT /api/settings/native-push', label: 'Phone apps · Firebase key', secret: true },
   { route: 'PUT /api/settings/included-model', label: 'Managed compute · Included model', secret: true },

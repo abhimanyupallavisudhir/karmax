@@ -9,7 +9,7 @@
  * the task answers to (its parent for a sub-task, otherwise its creator).
  * Pure: shared by the workflow sandbox, the gateway and tests.
  */
-import { BASIC_INTERNET_CANNOT_REACH, DISK_CANNOT_HOLD_DATA } from './computer-limits.js';
+import { BASIC_INTERNET_CANNOT_REACH, DISK_CANNOT_HOLD_DATA, MAX_PRICE_TOO_LOW } from './computer-limits.js';
 
 export type FailureCause = 'task' | 'project' | 'organization' | 'infrastructure';
 
@@ -79,8 +79,34 @@ export function isDelegationStop(error: string | undefined): boolean {
  * project's data from tavya (computer-limits.ts unreachableTavya,
  * world/tavya-reach.ts; tavya-error b2ed953c4946ea34), or a disk too small for
  * the project's data (computer-limits.ts dataTooLarge, dataFilledDisk;
- * tavya-error 3b4ed193f5ec0941). Another computer is people's to choose: not a
+ * tavya-error 3b4ed193f5ec0941), or a max price below every computer that
+ * fits (compute-router.ts ComputeCeilingTooLow, pramana #230). Another
+ * computer or price is people's to choose: not a
  * defect of tavya's, so it is not reported as an error. */
 export function isComputerChoiceEscalation(error: string | undefined): boolean {
-  return typeof error === 'string' && (error.includes(BASIC_INTERNET_CANNOT_REACH) || error.includes(DISK_CANNOT_HOLD_DATA));
+  return typeof error === 'string' && (error.includes(BASIC_INTERNET_CANNOT_REACH) || error.includes(DISK_CANNOT_HOLD_DATA)
+    || error.includes(`${MAX_PRICE_TOO_LOW}, `));
+}
+
+/** Whether a stop or wait is one a higher price ceiling may end: no machine
+ * for a day (any wording of any release: "… is full", "… Waiting for one to
+ * free up, or run on …"), a ceiling below every computer that fits, or any
+ * notice offering a dearer computer ("run on X at $Y/h", "allow $Y/h to wait
+ * for X"). POST …/computer-price retries such a task at once (pramana #230:
+ * the old wording saved the price and left the task stopped). */
+export function priceMayFreeMachine(said: string | undefined): boolean {
+  if (typeof said !== 'string') return false;
+  return said.includes(NO_MACHINE_FOR_A_DAY) || said.includes(`${MAX_PRICE_TOO_LOW}, `)
+    || /\brun on .+? at \$\d+(?:\.\d+)?\/h\b/i.test(said) || /\ballow \$\d+(?:\.\d+)?\/h to wait for\b/i.test(said);
+}
+
+/** How a task says its computer's disk filled (world/disk.ts outOfDiskMessage),
+ * offering a bigger one: the work outgrew the disk people chose, never a
+ * defect of tavya's, so it is not reported as an error (tavya-error
+ * 88b6473390db0033: reported under the stack of whatever first needed a byte).
+ * Tasks of software-dev also carry it as `outOfDisk` on their view. */
+export const OUT_OF_DISK = "Out of disk: this task's computer filled";
+
+export function isOutOfDiskEscalation(error: string | undefined): boolean {
+  return typeof error === 'string' && error.includes(OUT_OF_DISK);
 }

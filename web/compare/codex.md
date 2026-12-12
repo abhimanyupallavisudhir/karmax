@@ -1,6 +1,6 @@
 # tavya vs Codex cloud
 
-How tavya differs from OpenAI's Codex cloud tasks and automations, as of November 2026, and when to choose which.
+How tavya differs from OpenAI's Codex cloud tasks and automations, as of December 2026, and when to choose which.
 
 ## What Codex cloud is
 
@@ -22,7 +22,8 @@ A cloud computer per task, parallel work, sub-agents, schedules and events, secr
 - **Reviewers you choose.** Each review step is a person or an agent on the model you pick, so Claude Code can check what Codex wrote, and an agent can answer the working agent's questions in your place ([Let one agent review another](/docs/agent-review)). In Codex cloud you inspect the changes and open the pull request; its code review is Codex's own.
 - **Tasks that wait for other tasks.** A task can start when another lands, a parent reviews its sub-tasks, and approved changes land through a merge queue ([Schedule tasks and react to events](/docs/scheduled-tasks)). Codex's documentation describes no way for one cloud task to wait for another.
 - **Projects that run themselves.** Make a project fully autonomous and agents answer, review and approve each other's work within a budget, while a permanent co-ordinator creates the tasks.
-- **A mailbox and a wallet.** Agents receive mail at their own address and pay from a card with a budget per task; anything above it waits for your approval ([Give an agent a card with a budget](/docs/agent-payments)). ChatGPT's own browser keeps sign-ins and saved passwords, outside Codex cloud tasks, and asks you before every payment.
+- **Real-world agency & built-in media generation.** Agents get a blind-use vault + live 1Password/Bitwarden/pass, your own browser and a residential IP relay, a dedicated mailbox, payment cards with per-task budgets ([Give an agent a card with a budget](/docs/agent-payments)), and built-in image, video and speech generation on one credit. Codex includes image generation (`gpt-image-2`) but no video/speech generation; ChatGPT's browser asks before each payment and sits outside Codex cloud tasks.
+- **Shared team workspaces & wiki memory.** Shared multi-player projects with unified human/agent permissions and shared Git-backed project/org wikis.
 - **The whole project comes along.** `.env` and credential files are kept as secrets and written back at their paths; datasets and databases are kept in versions beside the code ([Files Git ignores](/docs/ignored-files)). Codex cloud environments take variables, secrets and a saved image of the prepared computer.
 - **Your own cloud account**: E2B, Daytona, Fly.io, Hetzner, AWS or Google Cloud ([Cloud computers](/docs/computers)).
 - **Open source**, under the GNU AGPL-3.0. Codex's command-line client is open source; Codex cloud is not.

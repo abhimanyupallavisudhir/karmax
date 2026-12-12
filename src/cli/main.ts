@@ -47,7 +47,9 @@ Workspaces (a project or task, assembled as its cloud world is)
   untrack <path>…                        Stop keeping data or a secret file in the project (files stay)
 
 Tasks
-  task new <title> [--prompt <text>]     Start a task (in the workspace's project, or --project)
+  task new <prompt> [--title <title>]   Start a task (in the workspace's project, or --project); without
+                                         --title it is named by its prompt. With --prompt, --prompt-file
+                                         or stdin, the words are its title
            [--template <number|name>]    … from a template, as numbered by 'task templates'
            [--draft]                     … saved, not started: run it later
            [--computer any|none|<provider>]  … on a computer: any (tavya picks one with room), none
@@ -58,6 +60,7 @@ Tasks
            [--dry-run]                   … only say where it would run and what an hour costs
   task list|templates|show|open|logs [-f]|say   Follow and steer tasks; list the templates
   task confirm|cancel|retry [<task>]     Confirm its Review (it lands), cancel it, or retry a failed step
+  task rename [<task>] [<title>]         Rename it, at any stage (no title: named by its prompt again)
   task retire [<task>]                   Stop a permanent co-ordinator (a CEO) for good; it has no cancel
   task files [<task>] [path]             A task's files, read-only, from its latest state (live, else as
   task cat [<task>] <path>               last saved, else its branch); never wakes it [--attempt <n>]
@@ -69,7 +72,7 @@ Tasks
   task status show [<task>] <id>         One item in full, its markdown body
   task status add [<task>] <title> [--you|--info]   Add one (default the agent's work) [--body <md>|--body-file <f>]
   task status edit [<task>] <id> [--title <t>] [--body <md>|--body-file <f>]   Change one you added
-  task status set [<task>] <id> <status> Work status: todo|working|blocked|done|dropped [--note <line>] [--waits-on <id|#N>]
+  task status set [<task>] <id> <status> Work status: todo|working|blocked|done|dropped [--note <line>] [--waits-on <id|#N>] [--by <#N|id>: the task doing it]
   task status done|undo|rm [<task>] <id> Tick a step, untick it, or delete one you added
   task status seen|unseen [<task>] <id>… Mark seen, or new again (--all: everything new)
   task status now [<task>] <text>        Set the Now line ('' clears it)
@@ -120,7 +123,7 @@ const OPTIONS = {
   type: { type: 'string' }, site: { type: 'string', multiple: true }, user: { type: 'string' }, private: { type: 'boolean' },
   visible: { type: 'string' }, own: { type: 'string' }, decides: { type: 'string' }, unshare: { type: 'string' }, 'bitwarden-org': { type: 'string' },
   limit: { type: 'string' }, currency: { type: 'string' }, always: { type: 'boolean' },
-  info: { type: 'boolean' }, section: { type: 'string' }, note: { type: 'string' }, 'waits-on': { type: 'string' },
+  info: { type: 'boolean' }, section: { type: 'string' }, note: { type: 'string' }, 'waits-on': { type: 'string' }, by: { type: 'string' },
   'allow-lan': { type: 'string', multiple: true }, 'max-connections': { type: 'string' }, 'max-mbps': { type: 'string' }, 'daily-gb': { type: 'string' },
   computer: { type: 'string' }, cpu: { type: 'string' }, memory: { type: 'string' }, disk: { type: 'string' }, region: { type: 'string' }, network: { type: 'string' }, 'max-price': { type: 'string' },
 } as const;

@@ -1,6 +1,6 @@
 # tavya vs Warp Factories
 
-How tavya differs from Warp Factories (and Oz, which it succeeds), as of November 2026, and when to choose which.
+How tavya differs from Warp Factories (and Oz, which it succeeds), as of December 2026, and when to choose which.
 
 ## What Warp Factories is
 

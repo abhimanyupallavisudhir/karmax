@@ -43,14 +43,15 @@ export const AGENT_REVIEW = { layers: [{ kind: 'agent', maxRevisions: 3 }] } as 
 
 export const REPAIR_TEMPLATE_ID = 'repair-github-workflow';
 
+/** Each repair's title, from its event (an event trigger's `title`). */
+export const RECOVERY_TITLE = 'Repair GitHub workflow {{workflow}}';
+
 export const RECOVERY_TRIGGER: EventTrigger = {
-  kind: 'event', type: 'github.workflow.failed', recurring: true,
+  kind: 'event', type: 'github.workflow.failed', recurring: true, title: RECOVERY_TITLE,
   // A workflow that is still red while its repair is open is that repair's
   // business (#554/#555): it hears about it instead of a second repair starting.
   concurrency: { key: '{{repository}}/{{workflow}}', mode: 'tell' },
 };
-
-export const RECOVERY_TITLE = 'Repair GitHub workflow {{workflow}}';
 
 export const RECOVERY_PROMPT = [
   'A post-merge GitHub workflow on the default branch failed, or GitHub never created its run. The event below names the repository, workflow, exact revision (`headSha`) and run (`url`).',
@@ -110,8 +111,11 @@ export const FIX_ERRORS_TEMPLATE_ID = 'fix-errors';
  * carry it on if the error comes back after its fix is out. At most three
  * work at once, the most-seen error first.
  */
+/** Each fixer's title, from its error (an event trigger's `title`). */
+export const FIX_ERRORS_TITLE = 'Fix: {{summary ?? "an error"}}';
+
 export const FIX_ERRORS_TRIGGER: EventTrigger = {
-  kind: 'event', type: 'app.error', recurring: true,
+  kind: 'event', type: 'app.error', recurring: true, title: FIX_ERRORS_TITLE,
   concurrency: { key: '{{$key}}', mode: 'continue', after: { type: 'app.deployed' } },
   settleMinutes: 5, maxRunning: 3, maxPerHour: 12,
   gate: { prompt: [
@@ -120,8 +124,6 @@ export const FIX_ERRORS_TRIGGER: EventTrigger = {
     'Merge one whose cause is plainly the same as that of a task already listed.',
   ].join('\n') },
 };
-
-export const FIX_ERRORS_TITLE = 'Fix: {{summary ?? "an error"}}';
 
 /** What every error fixer is told about being the one task for its error. */
 export const FIX_ERRORS_KEY_RULES = [
@@ -156,20 +158,21 @@ export const STORE_TASKS: readonly StoreTask[] = [
     id: REPAIR_TEMPLATE_ID,
     name: 'Repair failed deploys',
     summary: 'When a GitHub workflow fails on the default branch after a merge, an agent finds out why and fixes it.',
-    task: { title: RECOVERY_TITLE, prompt: RECOVERY_PROMPT, params: { repeatable: true, confirm: AGENT_REVIEW, triggers: [RECOVERY_TRIGGER] } },
+    task: { title: 'Repair failed deploys', prompt: RECOVERY_PROMPT, params: { repeatable: true, confirm: AGENT_REVIEW, triggers: [RECOVERY_TRIGGER] } },
   },
   {
     id: 'build-planned-issues',
     name: 'Build planned issues',
     summary: 'Label a GitHub issue “planned” and an agent builds it. Comments on the issue reach the agent while it works.',
     task: {
-      title: '#{{issue.number}} {{issue.title}}',
+      title: 'Build planned issues',
       prompt: [
         'Build what the GitHub issue below asks for, through the normal reviewed pull-request workflow.',
         'Read the whole issue and its comments first (`gh issue view <url> --comments`). If it is too unclear to build, ask on the issue and wait for the answer: comments on it reach you as messages.',
         'Reference the issue in the pull request (`Closes #<number>`).',
       ].join('\n'),
-      params: { repeatable: true, confirm: AGENT_REVIEW, triggers: [{ kind: 'event', type: 'github.issues.labeled', where: { 'label.name': 'planned' }, recurring: true }] },
+      params: { repeatable: true, confirm: AGENT_REVIEW, triggers: [{ kind: 'event', type: 'github.issues.labeled', where: { 'label.name': 'planned' }, recurring: true,
+        title: '#{{issue.number}} {{issue.title}}' }] },
     },
   },
   {
@@ -209,27 +212,27 @@ export const STORE_TASKS: readonly StoreTask[] = [
     name: 'Fix reported errors',
     needs: ['repository'],
     summary: 'Report your software’s errors as `app.error` events keyed by error: each error gets one task that fixes its cause, repeats are counted on it, and it carries on if the error comes back.',
-    task: { title: FIX_ERRORS_TITLE, prompt: FIX_ERRORS_PROMPT, params: { repeatable: true, confirm: AGENT_REVIEW, triggers: [FIX_ERRORS_TRIGGER] } },
+    task: { title: 'Fix reported errors', prompt: FIX_ERRORS_PROMPT, params: { repeatable: true, confirm: AGENT_REVIEW, triggers: [FIX_ERRORS_TRIGGER] } },
   },
   {
     id: 'chat-requests',
     name: 'Chat requests',
     summary: 'Each message to the project’s chat bot becomes a task. Replies in its thread reach the same task.',
     task: {
-      title: '{{text}}',
+      title: 'Chat requests',
       prompt: 'Do what this chat message asks. Your final message is posted back to the chat.',
-      params: { repeatable: true, confirm: AGENT_REVIEW, triggers: [{ kind: 'event', type: 'chat.mention', recurring: true }] },
+      params: { repeatable: true, confirm: AGENT_REVIEW, triggers: [{ kind: 'event', type: 'chat.mention', recurring: true, title: '{{text}}' }] },
     },
   },
   {
-    // The project's Avatār (src/domain/judge.ts): saved, never run, it decides
+    // The project's Authorizer (src/domain/judge.ts): saved, never run, it decides
     // for the project. In the organization's CEO project it is the
     // organization's: Super-administrator, organization scope (the API picks
     // the level from the project; installing with `scope: 'organization'` puts
     // it in the CEO project from any of the organization's projects).
     id: JUDGE_TEMPLATE_ID,
     name: JUDGE_TITLE,
-    summary: 'An Avatār with the full authority of a project, or of the whole organization, approves agents’ requests for permissions, credentials and app accounts, so they need not wait for a person.',
+    summary: 'An Authorizer with the full authority of a project, or of the whole organization, approves agents’ requests for permissions, credentials and app accounts, so they need not wait for a person.',
     task: { title: JUDGE_TITLE, prompt: judgeAvatarPrompt('project'), authorization: { level: 'maintainer' }, credentialGrants: ['use-credential:*'],
       params: { avatar: JUDGE_AVATAR, judge: ALL_DUTIES } },
   },
@@ -240,13 +243,13 @@ export function storeTaskRepeatable(template: Pick<StoreTask, 'task'>): boolean 
   return template.task.params.repeatable === true;
 }
 
-/** Whether choosing it saves an Avatār (never run) rather than a task that runs. */
+/** Whether choosing it saves an Authorizer (never run) rather than a task that runs. */
 export function storeTaskIsAvatar(template: Pick<StoreTask, 'task'>): boolean {
   return !!template.task.params.avatar;
 }
 
 /** Whether a task is one the project took from store task `template`: a
- *  repeatable one's armed series, an ordinary one's runs, an Avatār (saved
+ *  repeatable one's armed series, an ordinary one's runs, an Authorizer (saved
  *  without running, so a draft). Another draft is not taken yet, and a series'
  *  runs belong to their series. */
 export function takenFromStore(task: { params?: Record<string, unknown> }, template: Pick<StoreTask, 'id' | 'task'>): boolean {

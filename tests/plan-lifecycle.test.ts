@@ -111,7 +111,7 @@ describe('every plan path against a faithful Paddle', () => {
       await expect(billing.checkout(org.id, 'team', urls, k('second-checkout'))).rejects.toThrow(/Change plan/);
       await billing.changePlan(org.id, 'team', k('upgrade'));
       expect(paddle.writes.at(-1)).toMatchObject({ method: 'PATCH', body: { items: [{ price_id: 'pri_team', quantity: 1 }],
-        proration_billing_mode: 'prorated_next_billing_period' } });
+        proration_billing_mode: 'prorated_immediately', on_payment_failure: 'prevent_change' } });
       expect((await plan()).plan).toBe('individual');
       await deliver(paddle.notify('subscription.updated', 'sub_1'));
       expect(await state()).toMatchObject({ plan: 'team', billedMonthlyPriceCents: 1_900, teamSeats: { total: 1, used: 1, autoBill: true } });
@@ -139,15 +139,17 @@ describe('every plan path against a faithful Paddle', () => {
       expect(await state()).toMatchObject({ plan: 'individual', billedMonthlyPriceCents: 900 });
 
       // Packs, named by what they give, on the same subscription.
+      // Storage packs are monthly and charged at once; compute packs are no
+      // longer a monthly item (they are one-time credit, compute-topups.ts).
       await billing.storagePacks(org.id, 2, k('storage'));
-      await billing.computePacks(org.id, 1, k('compute'));
-      expect(paddle.writes.at(-1)?.body.items).toEqual([{ price_id: 'pri_individual', quantity: 1 },
-        { price_id: 'pri_storage', quantity: 2 }, { price_id: 'pri_compute', quantity: 1 }]);
+      await expect(billing.computePacks(org.id, 1, k('compute'))).rejects.toThrow(/no longer sold/);
+      expect(paddle.writes.at(-1)?.body).toEqual({ items: [{ price_id: 'pri_individual', quantity: 1 }, { price_id: 'pri_storage', quantity: 2 }],
+        proration_billing_mode: 'prorated_immediately', on_payment_failure: 'prevent_change' });
       await deliver(paddle.notify('subscription.updated', 'sub_1'));
-      expect(await plan()).toMatchObject({ storageQuotaBytes: 250 * GIB, computeCreditMicros: 15_000_000 });
+      expect(await plan()).toMatchObject({ storageQuotaBytes: 250 * GIB, computeCreditMicros: 5_000_000 });
       await billing.storagePacks(org.id, 1, k('storage-fewer'));
       await deliver(paddle.notify('subscription.updated', 'sub_1'));
-      expect(await state()).toMatchObject({ storagePacks: 1, computePacks: 1, billedMonthlyPriceCents: 900 + 400 + 1_000 });
+      expect(await state()).toMatchObject({ storagePacks: 1, computePacks: 0, billedMonthlyPriceCents: 900 + 400 });
 
       // Cancel at the period end: access goes on until then.
       await billing.cancel(org.id, k('cancel'));

@@ -1,0 +1,61 @@
+{
+  "date": "2026-12-07",
+  "host": "E2B sandbox, 4 CPU, 8 GB, local disk; restic 0.19.1 through tavya's repository server on loopback",
+  "before": "master e703c76b (production on 2026-12-07)",
+  "after": "this branch",
+  "files": 400000,
+  "changed": 200,
+  "published": 50000,
+  "cpus": 4,
+  "results": {
+    "before": {
+      "delivery": {
+        "seconds": 263.5,
+        "hostResticRuns": {
+          "backup": 4,
+          "diff": 3,
+          "restore": 1
+        },
+        "correct": true,
+        "taken": [
+          {
+            "added": 200,
+            "modified": 10,
+            "deleted": 100
+          }
+        ]
+      },
+      "integrateUntouched": {
+        "seconds": 286.1,
+        "hostResticRuns": {
+          "backup": 4,
+          "diff": 3,
+          "restore": 1
+        },
+        "broughtIn": true
+      }
+    },
+    "after": {
+      "delivery": {
+        "seconds": 67.6,
+        "hostResticRuns": {
+          "diff": 1,
+          "restore": 1
+        },
+        "correct": true,
+        "taken": [
+          {
+            "added": 200,
+            "modified": 10,
+            "deleted": 100
+          }
+        ]
+      },
+      "integrateUntouched": {
+        "seconds": 1.5,
+        "hostResticRuns": {},
+        "broughtIn": false
+      }
+    }
+  }
+}

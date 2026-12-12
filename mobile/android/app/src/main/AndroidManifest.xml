@@ -187,6 +187,10 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- Voice: also merged from @capacitor-community/speech-recognition; stated here so it can't silently disappear. -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- Dictation records in the WebView (getUserMedia: tavya's transcription, which Android uses
+         instead of its recognizer's start tone at every pause). Capacitor's WebChromeClient asks
+         for this with RECORD_AUDIO and denies the microphone unless both are granted. -->
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <!-- Voice is optional: don't hide the app from devices without a microphone. -->
     <uses-feature android:name="android.hardware.microphone" android:required="false" />
 

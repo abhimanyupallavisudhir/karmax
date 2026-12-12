@@ -64,31 +64,35 @@ ok(interactionInFlight(root) === false, 'a selection outside root does not defer
 
 // ── updateLiveBubble: follow the stream only when parked at the bottom ────────
 global.esc = (s) => s;
-global.S = { liveOutput: { do: { text: 'streaming text' } }, view: { status: 'active' } };
+global.S = { liveOutput: { do: { text: 'streaming text', turnId: 'turn-1', role: 'do' } }, view: { status: 'active', agentTurn: { turnId: 'turn-1', role: 'do', state: 'running' } } };
 let bubble, thread;
 global.document.getElementById = (id) => (id === 'live-bubble' ? bubble : id === 'ck-thread' ? thread : null);
 eval(extractFn('updateLiveBubble'));
-eval(extractFn('liveOutputFor'));
+for (const name of ['liveOutputFor', 'liveOutputsFor', 'liveTextOf', 'turnStartSeq', 'liveSpeaker', 'liveBubbleRole', 'sharedConversation', 'hasCalledAgents', 'participantLabelOf']) eval(extractFn(name));
+for (const name of ['captureConversationScroll', 'restoreConversationScroll', 'paintConversationEnd']) eval(extractFn(name));
 
 function makeBubble() {
-  return { innerHTML: '', _scrolled: false, classList: { remove() {} }, scrollIntoView() { this._scrolled = true; } };
+  return { innerHTML: '', classList: { remove() {} } };
 }
+// A thread of plain rows (the message box and its end are pinned by web/inline-composer.browser.test.cjs).
+const makeThread = (scrollTop, clientHeight) => ({ scrollHeight: 1000, scrollTop, clientHeight, dataset: {},
+  getBoundingClientRect: () => ({ top: 0, bottom: clientHeight }), querySelector: () => null, querySelectorAll: () => [] });
 // Reader parked at the bottom (scrollHeight - scrollTop - clientHeight <= 2).
 bubble = makeBubble();
-thread = { scrollHeight: 1000, scrollTop: 970, clientHeight: 30 };
-updateLiveBubble('do');
-ok(bubble._scrolled === true, 'at the bottom → the stream keeps the view pinned to the latest text');
+thread = makeThread(970, 30);
+updateLiveBubble();
+ok(thread.scrollTop === thread.scrollHeight, 'at the bottom → the stream keeps the view pinned to the latest text');
 
 // Reader scrolled up reading history — must NOT be yanked down.
 bubble = makeBubble();
-thread = { scrollHeight: 1000, scrollTop: 100, clientHeight: 300 };
-updateLiveBubble('do');
-ok(bubble._scrolled === false, 'scrolled up → streaming text does not steal the view');
+thread = makeThread(100, 300);
+updateLiveBubble();
+ok(thread.scrollTop === 100, 'scrolled up → streaming text does not steal the view');
 ok(bubble.innerHTML.includes('streaming text'), 'the bubble content still updates while scrolled up');
 bubble = makeBubble();
-thread = { scrollHeight: 1000, scrollTop: 680, clientHeight: 300 };
-updateLiveBubble('do');
-ok(bubble._scrolled === false, 'even a small upward scroll releases the live stream from the bottom');
+thread = makeThread(680, 300);
+updateLiveBubble();
+ok(thread.scrollTop === 680, 'even a small upward scroll releases the live stream from the bottom');
 
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

@@ -994,6 +994,19 @@ describe('GitHub-authoritative merge activity', () => {
         detail: expect.stringMatching(/conflicts with its target/i),
       });
     expect(methods).not.toContain('PUT');
+
+    // With several checkouts, it names which one, and its branch, so the
+    // agent repairs that one (pramana #137 repaired the other pull request's).
+    const several = { id: task.id, kind: 'worktree', branch: 'tavya/task_conflict', base: 'main', repo: tmp, root: tmp,
+      repos: [{ name: 'app', repo: tmp, root: `${tmp}/app`, branch: 'tavya/task_conflict', base: 'main' },
+        { name: 'widgets', repo: tmp, root: `${tmp}/widgets`, branch: 'tavya/task_conflict-widgets', base: 'main' }] } as any;
+    const named = await core.mergeGithubPrs(several, [{ repo: 'widgets', slug: SLUG, number: 17,
+      nodeId: 'PR_conflict', url: 'https://github.test/acme/widgets/pull/17', state: 'open', headSha: 'reviewed-head' }]);
+    expect(named).toMatchObject({ status: 'needs-revision' });
+    expect(named.detail).toContain(`${SLUG}#17 (checkout "widgets", branch tavya/task_conflict-widgets) conflicts with its target`);
+    const { prCheckoutPhrase } = await import('../src/activities/core.js');
+    expect(prCheckoutPhrase(several, { repo: 'app' })).toBe(' (checkout "app", branch tavya/task_conflict)');
+    expect(prCheckoutPhrase(several, { repo: 'gone' })).toBe('');
   });
 
   // #1214 (2026-12-04): its CI failed on a type error in its own new test
@@ -2165,6 +2178,85 @@ describe('GitHub-authoritative merge activity', () => {
 
     await expect(core.mergeGithubPrs({ id: task.id } as any, [ref], { mode: 'submit', authority: 'external' }))
       .resolves.toMatchObject({ status: 'queued', landingOwner: 'external' });
+    expect(mutations).toEqual([]);
+  });
+
+  // Landing steps the workflow calls without an authority (the Review CI check,
+  // the exact-candidate check and its submit) once read the project's config
+  // copy of landingAuthority, which Task defaults never showed. They read Task
+  // defaults now, like every other step (task #1323): here a project whose
+  // Task defaults say external, with nothing in its config.
+  it('reads the landing authority the task started with, else Task defaults, when the workflow names none', async () => {
+    const mutations: string[] = [];
+    const fetcher = (async (input: string | URL | Request, init: RequestInit = {}) => {
+      const url = new URL(String(input));
+      const method = init.method ?? 'GET';
+      const body = init.body ? JSON.parse(String(init.body)) : {};
+      if (url.pathname.endsWith('/update-branch') || url.pathname.endsWith('/merge') || url.pathname.includes('/git/refs/')
+        || String(body.query).includes('enqueuePullRequest') || String(body.query).includes('enablePullRequestAutoMerge'))
+        mutations.push(`${method} ${url.pathname}`);
+      if (url.pathname.endsWith('/reviews')) return Response.json({ id: 1 });
+      if (method === 'GET') return Response.json({ number: 42, node_id: 'PR_td', html_url: 'https://github.test/acme/widgets/pull/42',
+        state: 'open', merged: false, head: { ref: 'tavya/task_td', sha: 'td-head' }, base: { ref: 'main' } });
+      if (url.pathname === '/graphql' && String(body.query).includes('PullRequestReadiness'))
+        return Response.json({ data: { repository: { pullRequest: {
+          id: 'PR_td', url: 'https://github.test/acme/widgets/pull/42', state: 'OPEN', isDraft: false,
+          merged: false, headRefOid: 'td-head', mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN',
+          statusCheckRollup: { state: 'PENDING', contexts: { nodes: [] } },
+          viewerCanEnableAutoMerge: false, viewerCanMergeAsAdmin: false,
+        } } } });
+      return Response.json({ message: 'unexpected mutation' }, { status: 500 });
+    }) as typeof fetch;
+    // The creator may read the pull request but not merge it: only an external
+    // landing authority (which merges on its own) lets landing go on.
+    const app = {
+      activeUserAccountId: () => 'owner-account',
+      repositoryPermission: async () => ({ slug: SLUG, permission: 'read', canMerge: false }),
+      userAccessToken: async () => 'owner-token',
+    };
+    const core = await coreFor({ options: { apiBase: 'https://api.github.test', fetch: fetcher } }, app);
+    (await core.store.claimPersonalOrganization('owner'));
+    const project = (await core.store.createProject('Task defaults landing'));
+    (await core.store.setSettings(project.id, '__common__', { landingAuthority: 'external' }));
+    expect(project.config).not.toHaveProperty('landingAuthority');
+    const task = (await core.store.createTask({ projectId: project.id, title: 'Land by Task defaults', workflow: 'software-dev',
+      workflowVersion: '1.21.0', params: { prompt: 'x' }, createdBy: { kind: 'user', userId: 'owner' } }));
+    (await core.store.appendEvent({ taskId: task.id, type: 'task.confirmation-voted', ts: 3, payload: {
+      userId: 'owner', satisfied: true, githubMergeAuthorized: true, githubMergeIntentAuthorized: true,
+      githubPrHeads: [{ slug: SLUG, number: 42, headSha: 'td-head' }],
+    } }));
+    const ref = { repo: 'widgets', slug: SLUG, number: 42, nodeId: 'PR_td',
+      url: 'https://github.test/acme/widgets/pull/42', state: 'open', headSha: 'td-head' } as TaskPullRequest;
+    const modes = ['review-ci', 'inspect-exact', 'submit-exact'] as const;
+    const decide = async (taskId = task.id) => Object.fromEntries(await Promise.all(modes.map(async (mode) =>
+      [mode, (await core.mergeGithubPrs({ id: taskId } as any, [ref], { mode })).status] as const)));
+
+    const external = await decide();
+    // External: tavya observes the pending checks, with nobody needing merge rights.
+    expect(external).toEqual({ 'review-ci': 'waiting', 'inspect-exact': 'waiting', 'submit-exact': 'waiting' });
+    expect(mutations).toEqual([]);
+
+    // Task defaults back to inheriting (auto): the same steps need someone who can merge.
+    (await core.store.setSettings(project.id, '__common__', {}));
+    expect(await decide()).toEqual({ 'review-ci': 'needs-authorizer', 'inspect-exact': 'needs-authorizer', 'submit-exact': 'needs-authorizer' });
+    // The organization's Task defaults are inherited the same way.
+    (await core.store.setSettings('organization:org_personal', '__common__', { landingAuthority: 'external' }));
+    expect(await decide()).toEqual(external);
+
+    // That task has no start record (it predates them, and this test has no
+    // Temporal to read its first run from): it reads Task defaults now. A task
+    // that started under external keeps it when the defaults change after
+    // (task #1351), as the run's own preflight and claim do.
+    const started = (await core.store.createTask({ projectId: project.id, title: 'Started under external', workflow: 'software-dev',
+      workflowVersion: '1.21.0', params: { prompt: 'x' }, createdBy: { kind: 'user', userId: 'owner' } }));
+    (await core.store.claimTaskStart(started.id, { landingAuthority: 'external' }, 'start'));
+    (await core.store.appendEvent({ taskId: started.id, type: 'task.confirmation-voted', ts: 3, payload: {
+      userId: 'owner', satisfied: true, githubMergeAuthorized: true, githubMergeIntentAuthorized: true,
+      githubPrHeads: [{ slug: SLUG, number: 42, headSha: 'td-head' }],
+    } }));
+    (await core.store.setSettings('organization:org_personal', '__common__', {}));
+    expect(await decide()).toEqual({ 'review-ci': 'needs-authorizer', 'inspect-exact': 'needs-authorizer', 'submit-exact': 'needs-authorizer' });
+    expect(await decide(started.id)).toEqual(external);
     expect(mutations).toEqual([]);
   });
 

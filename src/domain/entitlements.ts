@@ -31,9 +31,17 @@ const GIB = 1024 ** 3;
  * chooses a plan first. */
 export const STORAGE_PACK = Object.freeze({ bytes: 100 * GIB, monthlyPriceCents: 400 });
 
-/** A compute pack adds managed compute credit each month, bought like a
- * storage pack: a dollar paid buys a dollar of compute at tavya's prices. */
-export const COMPUTE_PACK = Object.freeze({ creditMicros: 10_000_000, monthlyPriceCents: 1_000 });
+/** A credit pack is prepaid compute credit, bought once (by hand, or by auto
+ * top-up: the same thing) and charged at once: `priceCents` before tax buys
+ * `creditMicros` of credit at tavya's prices, usable until used or
+ * `expiryMonths` after it was paid for (wiki features/managed-compute §
+ * Prepaid credit). Every price tavya shows is before tax, as here. */
+export const COMPUTE_PACK = Object.freeze({ creditMicros: 10_000_000, priceCents: 1_000, expiryMonths: 12 });
+
+/** The monthly compute pack sold until 2026-12: $10 of credit each month on
+ * the subscription. No longer sold; subscriptions that still carry it are
+ * billed for it until their next renewal, which removes it (retired-packs.ts). */
+export const MONTHLY_COMPUTE_PACK = Object.freeze({ creditMicros: 10_000_000, monthlyPriceCents: 1_000 });
 
 /** Managed compute's rules that the billing terms state (src/launch/legal.ts;
  * wiki features/managed-compute): holds, auto top-up, and the grace before a
@@ -44,8 +52,6 @@ export const COMPUTE_TERMS = Object.freeze({
   holdMinutes: 15,
   /** …and starts only if this many fit. */
   minStartMinutes: 5,
-  /** One auto top-up: this much credit for this much money. */
-  topUpCents: 1_000,
   /** Days a spent organization's parked disks are kept… */
   graceDays: 3,
   /** …unless they would cost this much compute (at tavya's prices) past the credit first… */
@@ -196,7 +202,7 @@ export function hostedMonthlyPriceCents(plan: HostedPlanId, activeUsers: number,
   const count = (packs: number) => Math.max(0, Math.floor(Number(packs) || 0));
   return definition.monthlyBasePriceCents
     + additional * definition.monthlyAdditionalActiveUserPriceCents
-    + count(storagePacks) * STORAGE_PACK.monthlyPriceCents + count(computePacks) * COMPUTE_PACK.monthlyPriceCents;
+    + count(storagePacks) * STORAGE_PACK.monthlyPriceCents + count(computePacks) * MONTHLY_COMPUTE_PACK.monthlyPriceCents;
 }
 
 /** Shared agent concurrency for the organization's current active-user count. */
@@ -237,7 +243,7 @@ export function hostedIncludedComputeCreditMicros(plan: HostedPlanId, activeUser
 export function hostedComputeCreditMicros(plan: HostedPlanId, activeUsers: number, computePacks = 0, giftedComputePacks = 0): number {
   const packs = Math.max(0, Math.floor(Number(computePacks) || 0));
   const gifted = Math.max(0, Math.floor(Number(giftedComputePacks) || 0));
-  return hostedIncludedComputeCreditMicros(plan, activeUsers) + (packs + gifted) * COMPUTE_PACK.creditMicros;
+  return hostedIncludedComputeCreditMicros(plan, activeUsers) + (packs + gifted) * MONTHLY_COMPUTE_PACK.creditMicros;
 }
 
 /** Packs an organization holds: paid ones on the subscription, gifted ones from the operator. */

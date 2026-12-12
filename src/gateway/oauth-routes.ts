@@ -6,7 +6,7 @@ import { actorPrincipal, requireHumanSubject, type CallerIdentity } from '../pla
 import { allows, type Capability } from '../platform/capabilities.js';
 import { AppGrants, ceilingScope, type AppGrant, type AppGrantCeiling } from '../auth/app-grants.js';
 import { DEVICE_CODE_GRANT, OAuthError, OAuthServer, type Approval } from '../auth/oauth-server.js';
-import { serveRemoteMcp } from '../platform/remote-mcp.js';
+import { serveRemoteMcp, remoteMcpServerCard } from '../platform/remote-mcp.js';
 import { BRAND } from '../domain/brand.js';
 import { clientAddress } from './client-address.js';
 
@@ -58,6 +58,9 @@ const HIDDEN_LEVELS = new Set(['god', 'operator']);
  * install never vouches for tavya's key on its own domain; a self-host
  * publishing under its own name sets KARMAX_MCP_REGISTRY_AUTH instead. */
 export const MCP_REGISTRY_AUTH_PATH = '/.well-known/mcp-registry-auth';
+export const GLAMA_CLAIM_PATH = '/.well-known/glama.json';
+export const OPENAI_APPS_CHALLENGE_PATH = '/.well-known/openai-apps-challenge';
+export const MCP_SERVER_CARD_PATH = '/.well-known/mcp/server-card.json';
 const TAVYA_MCP_REGISTRY_KEY = '6oEDCCfsbXqtZvKsztgRTtzV7iOM9O5GHzuICOW1Fm0=';
 export function mcpRegistryAuth(issuer: string | undefined, env = process.env): string | undefined {
   const own = env.KARMAX_MCP_REGISTRY_AUTH?.trim();
@@ -89,6 +92,25 @@ export class OAuthRoutes {
       const proof = mcpRegistryAuth(this.issuer(req));
       res.writeHead(proof ? 200 : 404, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-cache' });
       res.end(proof ?? 'not found');
+      return true;
+    }
+    if (p === GLAMA_CLAIM_PATH && method === 'GET') {
+      const claim = process.env.KARMAX_GLAMA_CLAIM?.trim();
+      if (!claim) { res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-cache' }); res.end('not found'); return true; }
+      json(res, 200, { $schema: 'https://glama.ai/mcp/schemas/connector.json', claim }, { 'cache-control': 'no-cache' });
+      return true;
+    }
+    if (p === OPENAI_APPS_CHALLENGE_PATH && method === 'GET') {
+      const token = process.env.KARMAX_OPENAI_APPS_CHALLENGE?.trim();
+      res.writeHead(token ? 200 : 404, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-cache' });
+      res.end(token ?? 'not found');
+      return true;
+    }
+    if (p === MCP_SERVER_CARD_PATH && (method === 'GET' || method === 'OPTIONS')) {
+      res.setHeader('access-control-allow-origin', '*');
+      res.setHeader('access-control-allow-methods', 'GET, OPTIONS');
+      if (method === 'OPTIONS') { res.writeHead(204); res.end(); return true; }
+      json(res, 200, await remoteMcpServerCard(), { 'cache-control': 'public, max-age=300' });
       return true;
     }
     if (p === APP_SESSION_PATH) return this.appSession(req, res);

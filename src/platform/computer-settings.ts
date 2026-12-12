@@ -55,6 +55,7 @@ export async function saveOrganizationComputer(store: Store, organizationId: str
     hibernateAfterMs: chosen.hibernateAfterMs ?? fallback.hibernateAfterMs,
     region: chosen.region,
     browseVia: chosen.browseVia,
+    maxPriceMicrosPerHour: chosen.maxPriceMicrosPerHour,
   });
 }
 
@@ -81,6 +82,7 @@ export async function saveProjectComputer(store: Store, project: Project, raw: u
     hibernateAfterMs: chosen.hibernateAfterMs ?? null,
     region: chosen.region ?? null,
     browseVia: chosen.browseVia ?? null,
+    maxPriceMicrosPerHour: chosen.maxPriceMicrosPerHour ?? null,
   });
 }
 

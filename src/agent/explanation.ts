@@ -104,10 +104,22 @@ export async function requestExplanation(args: {
   userContext: string[];
   fetchImpl?: typeof fetch;
 }): Promise<string> {
+  return requestModelText({ ...args, input: explanationInput(args.userContext, args.message) });
+}
+
+/** One answer from the explanation model: `settings.prompt` as its
+ * instructions, `input` as the user's turn. Also what judges people's
+ * attention (src/platform/attention.ts), with its own prompt. */
+export async function requestModelText(args: {
+  settings: ExplanationSettings;
+  apiKey: string;
+  input: string;
+  fetchImpl?: typeof fetch;
+}): Promise<string> {
   const settings = normalizeExplanationSettings(args.settings);
   const provider = explanationProvider(settings.endpoint);
   const fetchImpl = args.fetchImpl ?? fetch;
-  const input = explanationInput(args.userContext, args.message);
+  const input = args.input;
   let url = settings.endpoint;
   let headers: Record<string, string> = { 'content-type': 'application/json' };
   let body: unknown;

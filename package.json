@@ -30,6 +30,7 @@
     "vault-preflight": "tsx src/scripts/vault-preflight.ts",
     "audit-check": "tsx scripts/audit.ts",
     "vault-key": "tsx src/scripts/vault-key.ts",
+    "seal-secret": "tsx src/scripts/seal-secret.ts",
     "model-logins": "tsx src/scripts/model-logins.ts",
     "migrate-objects": "tsx src/scripts/object-store-migrate.ts",
     "reconcile-storage": "tsx src/scripts/reconcile-storage.ts",
@@ -40,7 +41,8 @@
     "timing:report": "tsx src/scripts/timing-report.ts",
     "deploy-repository-edge": "tsx src/scripts/deploy-repository-edge.ts",
     "deploy-agent-mail-edge": "tsx src/scripts/deploy-agent-mail-edge.ts",
-    "deploy-artifact-edge": "tsx src/scripts/deploy-artifact-edge.ts"
+    "deploy-artifact-edge": "tsx src/scripts/deploy-artifact-edge.ts",
+    "deploy-edge": "tsx src/scripts/deploy-edge.ts"
   },
   "dependencies": {
     "@1password/sdk": "^0.4.1",
@@ -54,7 +56,7 @@
     "@modelcontextprotocol/sdk": "^1.32.1",
     "@modelcontextprotocol/server": "^2.4.0",
     "@moonshot-ai/kimi-code": "2.8.1",
-    "@openai/codex": "0.171.0",
+    "@openai/codex": "0.177.3",
     "@temporalio/activity": "^1.24.0",
     "@temporalio/client": "^1.24.0",
     "@temporalio/common": "^1.24.0",
@@ -89,7 +91,8 @@
     "oxlint": "1.85.0",
     "playwright": "1.63.0",
     "typescript": "^5.7.2",
-    "vitest": "^4.1.11"
+    "vitest": "^4.1.11",
+    "workerd": "1.20261207.1"
   },
   "overrides": {
     "cross-spawn": "^7.1.2",

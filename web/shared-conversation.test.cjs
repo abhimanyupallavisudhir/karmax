@@ -42,9 +42,11 @@ global.S = {
   ],
 };
 global.ICON = { stop: '<svg></svg>' };
-for (const fn of ['defaultRecipientFor', 'sharedConversation', 'participantLabelOf', 'messageOrigin', 'messageSpeaker', 'recipientLabel', 'recipientsHtml', 'composeRecipients',
-  'wikiMarkdownCodeRanges', 'wikiRefMatches', 'withWikiRefLinks', 'nextAgentKeyFor', 'locateMentions', 'taskTranscripts', 'conversationTextKey', 'unreadTurns', 'stepTurn', 'stepKey', 'conversationEntries', 'entryMessageId', 'bookmarkOf', 'bookmarkedBy', 'bookmarkMark', 'withRolePrompt', 'taskRecord', 'formEntryKey', 'formContext', 'messageLinkWriter', 'waitDismissHtml', 'todoDismissTip', 'statusBackLink', 'renderConversationEntry',
-  'activeAgentsHtml', 'waitingText', 'waitingLabel', 'accountWaitReason', 'stoppableAgent', 'stopAgentButton', 'conversationPresence']) eval(extractFn(fn));
+for (const fn of ['defaultRecipientFor', 'sharedConversation', 'hasCalledAgents', 'participantLabelOf', 'messageOrigin', 'messageSpeaker', 'recipientLabel', 'recipientsHtml', 'composeRecipients',
+  'wikiMarkdownCodeRanges', 'wikiRefMatches', 'withWikiRefLinks', 'nextAgentKeyFor', 'locateMentions', 'taskTranscripts', 'conversationTextKey', 'unreadTurns', 'stepTurn', 'stepKey', 'conversationEntries', 'setupStep', 'setupEnded', 'setupGroupEntries', 'setupRunState', 'setupRestore', 'setupCause', 'setupOutput', 'setupWhatHtml', 'setupPhaseText', 'setupOwnsError', 'setupGroupHtml', 'setupFixesHtml', 'entryMessageId', 'bookmarkOf', 'bookmarkedBy', 'bookmarkMark', 'withRolePrompt', 'taskRecord', 'formEntryKey', 'formContext', 'messageLinkWriter', 'waitDismissHtml', 'todoDismissTip', 'statusBackLink', 'parseStatusQuote', 'statusSectionLabel', 'statusQuoteHtml', 'renderConversationEntry',
+  'activeAgentsHtml', 'waitingText', 'waitingLabel', 'accountWaitReason', 'stoppableAgent', 'stopAgentButton', 'conversationPresence', 'liveSetup', 'liveSetupText', 'setupPhaseText',
+  'concurrentAgents', 'workingAgents', 'addressedAgent', 'landingTip', 'landingMark', 'biggerComputerFix', 'fixesHtml', 'composerStopHtml', 'composerStopTarget', 'followupMentions',
+  'conversationAgents', 'composerRecipient', 'followupHint']) eval(extractFn(fn));
 
 const view = {
   taskId: 'task-1',
@@ -122,6 +124,47 @@ assert.strictEqual(defaultRecipientFor(asked), 'agent:do');
 asked.messages.push({ id: 'b', role: 'agent', author: 'agent-3', to: ['user:user-2'], text: 'Bea, which zone?', ts: 6 });
 assert.strictEqual(defaultRecipientFor(asked), 'agent:do');
 
+// The message box names whom unaddressed text goes to, by the thread's name,
+// once the conversation has more than one agent; with one, "the agent".
+{
+  const shared = { shared: true, role: 'do' };
+  const main = { key: 'do', label: 'Agent', role: 'do', state: 'idle', messages: 1 };
+  const helper = { key: 'agent-1', label: 'Agent 1', role: 'agent', state: 'idle', messages: 1 };
+  const placeholder = (participants, messages) => composerRecipient({ participants, messages }, shared);
+  // One agent: today's words, also with a Responder and Reviewer the route lists but that never ran.
+  assert.strictEqual(placeholder([main], [{ id: 'a', role: 'agent', text: 'Hi', ts: 1 }]), 'Message the agent');
+  assert.strictEqual(placeholder([main, { key: 'responder', label: 'Responder', state: 'idle', messages: 0 },
+    { key: 'confirm', label: 'Reviewer', state: 'idle', messages: 0 }], []), 'Message the agent');
+  // Two agents, default the main agent: its name, "Agent 0" beside Agent 1.
+  assert.strictEqual(placeholder([main, helper], [{ id: 'u', role: 'user', author: 'user:user-1', text: 'Go', ts: 1 }]), 'Message Agent 0');
+  // An agent called in but not yet spoken (queued, working) is in the conversation too.
+  assert.strictEqual(placeholder([main, { ...helper, messages: 0, state: 'queued' }], []), 'Message Agent 0');
+  assert.strictEqual(placeholder([main, { ...helper, messages: 0, state: 'running' }], []), 'Message Agent 0');
+  // A helper asked you: reply to it, until you answer.
+  const msgs = [{ id: 'q', role: 'agent', author: 'agent-1', to: ['user:user-1'], text: 'Which region?', ts: 1 }];
+  assert.strictEqual(placeholder([main, helper], msgs), 'Reply to Agent 1');
+  msgs.push({ id: 'r', role: 'user', author: 'user:user-1', to: ['agent:agent-1'], text: 'EU', ts: 2 });
+  assert.strictEqual(placeholder([main, helper], msgs), 'Message Agent 0');
+  // Asked through a group (@creator) too; the main agent speaking takes it back.
+  msgs.push({ id: 'q2', role: 'agent', author: 'agent-1', to: ['@creator'], text: 'Which zone?', ts: 3 });
+  assert.strictEqual(placeholder([main, helper], msgs), 'Reply to Agent 1');
+  msgs.push({ id: 'm', role: 'agent', text: 'Done.', ts: 4 });
+  assert.strictEqual(placeholder([main, helper], msgs), 'Message Agent 0');
+  // A helper talking to another agent, or asking someone else, does not change it.
+  msgs.push({ id: 'h', role: 'agent', author: 'agent-1', to: ['agent:do'], text: 'Looks fine.', ts: 5 },
+    { id: 'b', role: 'agent', author: 'agent-1', to: ['user:user-2'], text: 'Bea, which zone?', ts: 6 });
+  assert.strictEqual(placeholder([main, helper], msgs), 'Message Agent 0');
+  // A Responder that asked you is replied to by its name.
+  assert.strictEqual(placeholder([main, { key: 'responder', label: 'Responder', state: 'idle', messages: 1 }],
+    [{ id: 'q', role: 'agent', author: 'responder', to: ['user:user-1'], text: 'Which?', ts: 1 }]), 'Reply to Responder');
+  // A historical per-role transcript keeps its own wording.
+  assert.strictEqual(composerRecipient({}, { role: 'do', label: 'Do agent' }), 'Message the agent');
+  assert.strictEqual(composerRecipient({}, { role: 'confirm', label: 'Confirm agent' }), 'Message Confirm agent');
+  // How to address someone else is a tooltip, not visible text.
+  assert.strictEqual(followupHint(shared), '@ to message someone else · [[ to add a wiki page');
+  assert.strictEqual(followupHint({ role: 'do' }), '[[ to add a wiki page');
+}
+
 // Stop (like Ctrl+C): every agent that is not idle shows, with its Stop, over the
 // conversation; the composer's Stop stops the one working now, else the one stuck waiting.
 const busy = { taskId: 't', participants: [
@@ -131,13 +174,48 @@ const busy = { taskId: 't', participants: [
   { key: 'confirm', label: 'Reviewer', state: 'idle' }], waitingFor: { kind: 'account' }, messages: [] };
 const list = activeAgentsHtml(busy);
 assert.deepStrictEqual([...list.matchAll(/data-stop-agent="([^"]+)" title="([^"]+)"/g)].map((m) => [m[1], m[2]]),
-  [['do', 'Stop Agent'], ['agent-1', 'Stop Agent 1'], ['agent-2', 'Stop Agent 2']]);
+  [['do', 'Stop Agent 0'], ['agent-1', 'Stop Agent 1'], ['agent-2', 'Stop Agent 2']]);
 assert.strictEqual(stoppableAgent(busy).key, 'agent-1', 'the innermost waiting agent');
 assert.deepStrictEqual(conversationPresence(busy, { shared: true, role: 'do' }), { label: 'Agent 1 · Waiting for a model login', tone: 'waiting' });
 busy.participants[2].state = 'running';
 assert.strictEqual(stoppableAgent(busy).key, 'agent-2');
 assert.strictEqual(stoppableAgent({ participants: [{ key: 'do', state: 'idle' }, { key: 'agent-1', state: 'queued' }] }), undefined);
 assert.ok(!list.includes('Reviewer'), 'an idle agent is not listed');
+// pramana#231: "@Agent 1 > …" (a mention right before a Markdown quote) goes to
+// Agent 1 alone; while the Agent works on an earlier message, the saved view
+// (software-dev-called-agent-shown-v1) lists Agent 1 queued, and the page says so.
+{
+  const text = '@Agent 1 > The BenjaminIndology additions encoded "JUB 4.6.1: Bhagīratha ↔ Dhṛtarāṣṭra" as one Vedic meeting. JUB 4.6.1 actually puts Bhagīratha Aikṣvāka with Baka Dālbhya. Dhṛtarāṣṭra only enters through another text, KS 10.6, where Vaka Dālbhya disputes with him.\n\nInteresting! So this *is* a Vedic placement of Bhagīratha right? Why doesn\'t Bhagiratha appear in the explorer?';
+  const picked = [{ token: '@Agent', selector: 'agent:do' }, { token: '@Agent 1', selector: 'agent:agent-1' }];
+  assert.deepStrictEqual(composeRecipients(text, locateMentions(text, picked)), ['agent:agent-1']);
+  const waiting = { taskId: 't', messages: [], participants: [
+    { key: 'do', label: 'Agent', state: 'running' }, { key: 'agent-1', label: 'Agent 1', state: 'queued' }] };
+  const chip = activeAgentsHtml(waiting);
+  assert.match(chip, /class="conversation-presence ck-agent queued" title="Called — runs when the current turn ends">\s*<span class="presence-dot"><\/span>Agent 1/, chip);
+  // What the page showed before: the saved view still said idle, and nothing named Agent 1.
+  assert.ok(!activeAgentsHtml({ ...waiting, participants: [waiting.participants[0], { ...waiting.participants[1], state: 'idle' }] }).includes('Agent 1'));
+}
 assert.strictEqual(activeAgentsHtml({ participants: [{ key: 'do', label: 'Agent', state: 'running' }] }), '', 'a lone agent’s state is the header’s');
+
+// Agents waiting on their own pause (software-dev-participant-waits-v1): each
+// says what it waits on; the composer's Stop prefers one waiting in the task's turn.
+global.waitDeadline = () => '2:05 PM';
+global.agentParticipantLabel = (key) => (/^agent-(\d+)$/.exec(key) ? `Agent ${key.slice(6)}` : key === 'confirm' ? 'Reviewer' : 'Agent');
+const paused = { taskId: 't', messages: [], waitingFor: { kind: 'job', summary: 'build', until: 1 }, participants: [
+  { key: 'do', label: 'Agent', state: 'waiting' },
+  { key: 'agent-1', label: 'Agent 1', state: 'waiting', waitingFor: { kind: 'job', summary: 'fit', until: 1, jobs: ['job-1'], participant: 'agent-1' } },
+  { key: 'agent-2', label: 'Agent 2', state: 'waiting', waitingFor: { kind: 'human', audience: ['@creator'], participant: 'agent-2' } }] };
+const chips = activeAgentsHtml(paused);
+assert.ok(chips.includes('<span class="presence-wait">Waiting for fit until 2:05 PM</span>'), chips);
+assert.ok(chips.includes('<span class="presence-wait">Needs input</span>'), chips);
+assert.ok(!/Agent 1 · /.test(chips), 'its chip already names it');
+assert.strictEqual(stoppableAgent(paused).key, 'do', 'the one waiting in the task\'s turn');
+assert.deepStrictEqual(conversationPresence({ ...paused, participants: paused.participants.slice(1) }, { shared: true, role: 'do' }),
+  { label: 'Agent 2 · Needs input', tone: 'waiting' });
+// Nobody waiting or working: no presence from the shared branch, and no throw.
+global.liveRoleFor = () => 'do';
+assert.strictEqual(conversationPresence({ participants: [{ key: 'do', label: 'Agent', state: 'idle' }] }, { shared: true, role: 'do' }).tone, 'idle');
+// The task waits on another agent's own wait (a main turn ended while it waits): whose it is.
+assert.strictEqual(waitingText({ kind: 'job', summary: 'fit', until: 1, participant: 'agent-1' }), 'Agent 1 · Waiting for fit until 2:05 PM');
 
 console.log('shared-conversation: ok');

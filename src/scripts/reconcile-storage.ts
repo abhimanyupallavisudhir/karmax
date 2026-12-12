@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { paths } from '../config/paths.js';
-import { hydrateEnvFile, hydrateSecretFiles } from '../config/deployment.js';
+import { hydrateEnvFile, loadSecretFiles } from '../config/deployment.js';
 import { LocalObjectStore, S3ObjectStore, managedS3Options, type ObjectStore } from '../store/objects.js';
 import { formatBytes, formatInventory, loadObjectReferences, ObjectInventory, RECONCILE_GRACE_MS } from '../store/object-reconciliation.js';
 import { openReferenceDatabase } from '../ops/object-store-migrate.js';
@@ -18,7 +18,7 @@ import { openReferenceDatabase } from '../ops/object-store-migrate.js';
 const { values: args } = parseArgs({ options: { orphans: { type: 'string', default: '20' } } });
 
 hydrateEnvFile(process.env, (filename) => fs.readFileSync(filename, 'utf8'));
-hydrateSecretFiles(process.env, (filename) => fs.readFileSync(filename, 'utf8'),
+await loadSecretFiles(process.env, (filename) => fs.readFileSync(filename, 'utf8'),
   ['KARMAX_S3_ACCESS_KEY_ID', 'KARMAX_S3_SECRET_ACCESS_KEY', 'KARMAX_S3_SESSION_TOKEN', 'KARMAX_DATABASE_URL']);
 const objects: ObjectStore = process.env.KARMAX_OBJECT_STORE === 's3' ? new S3ObjectStore(managedS3Options()) : new LocalObjectStore(paths().objects);
 const db = openReferenceDatabase(process.env.KARMAX_DATABASE_URL?.trim() || path.join(paths().state, 'karmax.db'));

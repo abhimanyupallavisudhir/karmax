@@ -12,6 +12,7 @@ import { MAIN_AGENT } from '../domain/participants.js';
 import { ownerAuthority, PROJECT_OWNER_CAPABILITY } from './owner-authority.js';
 import type { Approval, ApprovalPlace } from './approvals.js';
 import { principalTaskId } from './decision-maker.js';
+import { participantAuthorization } from './agent-authority.js';
 
 /** What a task may do and where (SPEC §8.2): its capabilities and the scope
  * its tokens are minted for. No scope ⇒ the task's own project. */
@@ -24,7 +25,10 @@ export interface TaskAuthority {
 
 type StoredAuthorization = Partial<TaskAuthority> & { principal?: string; level?: string; heldBack?: Capability[];
   /** A sub-task's projects approved beyond its parent's scope (`request_permission`). */
-  addedProjectIds?: string[] };
+  addedProjectIds?: string[];
+  /** Projects approved for it by someone not acting for its person — an Authorizer, another person — which it
+   * reaches beyond its own selection, still acting for its person (KarmaxApi.approveProjectsForPerson, task #1307). */
+  approvedProjectIds?: string[] };
 
 const scopeOf = (from: Partial<TaskAuthority> | undefined) => ({
   ...(from?.scope ? { scope: from.scope } : {}),
@@ -37,7 +41,7 @@ const scopeOf = (from: Partial<TaskAuthority> | undefined) => ({
  * same selection today. Delegations no longer expire (domain/delegation-expiry.ts),
  * so this is what bounds them: removing someone from a project or organization,
  * or lowering their role, narrows every task they authorized at its next turn,
- * a grant saved without a level too. Anything else (an Avatār's) is unchanged.
+ * a grant saved without a level too. Anything else (an Authorizer's) is unchanged.
  *
  * Vault credentials (`use-credential:…`) are layered on top of a level when a
  * task is granted (KarmaxApi.applyCredentialGrants), never part of its package,
@@ -92,7 +96,7 @@ export async function credentialGrantsNow(grants: Capability[], held: Capability
  * features/permission-engine § Approvals), where the task acts: a permission while they hold it there (what
  * approving its request took, `decisionHolds`), a vault credential while they could still decide its request
  * (credential:reveal, or the item's own project's maintainers: rules/requests.ts). The approver is a person (their
- * authority now; a closed account holds nothing), an Avatār (its authority now: disabled, nothing) or a task's agent
+ * authority now; a closed account holds nothing), an Authorizer (its authority now: disabled, nothing) or a task's agent
  * (a sub-task's parent that approved: that task's authority now).
  */
 export async function approverHoldsNow(store: Store, authorization: AuthorizationService, approval: Approval & { by: string },
@@ -126,7 +130,7 @@ export async function approverHoldsNow(store: Store, authorization: Authorizatio
  * What only an approval gives a turn (`effective`, beyond its own `principalGrant`), with who approved each: its
  * token checks each of them against its approver at every use (TokenAuthority.check, `approvedBy`), so an approval
  * ends mid-turn when its approver's authority does. tavya's own approvals, and ones recorded without an approver,
- * stand. `credentials: false` for a turn that does not use the task's vault approvals (an Avatār's fork).
+ * stand. `credentials: false` for a turn that does not use the task's vault approvals (an Authorizer's fork).
  * Shared by the turn (`turnAuthority`) and its tests.
  */
 export async function turnApprovals(store: Store, organizationId: string, taskId: string, role: string,
@@ -168,7 +172,7 @@ export async function baseTaskAuthority(store: Store, authorization: Authorizati
   const stored = task.params?._authorization as StoredAuthorization | undefined;
   const own = { capabilities: (await personGrantNow(authorization, stored, task.projectId, stored?.capabilities ?? options.grant ?? [], store)),
     ...scopeOf(stored) };
-  if (!delegatedFromParent(task)) return own;
+  if (!delegatedFromParent(task)) return withProjects(own, stored?.approvedProjectIds, task.projectId);
   const added = (scope: TaskAuthority) => withProjects(scope, stored?.addedProjectIds, task.projectId);
   if (seen.has(task.parentTaskId)) return added(own);
   const parentTask = await store.getTask(task.parentTaskId);
@@ -255,16 +259,32 @@ export async function taskGrants(store: Store, authorization: AuthorizationServi
  * approved through `request_permission` (`permissionGrants`). A continuation
  * and a re-authorized fork start from these. The record alone held none of the
  * three, so a continuation asked again for credentials its source had been
- * approved for (auto-rubric#3).
+ * approved for (auto-rubric#3). `agent`: of another agent of the task (one
+ * whose continuation this is), what that agent was approved for instead.
  */
 export async function endedTaskGrants(store: Store, authorization: AuthorizationService | undefined,
-  task: TaskRecord): Promise<ReturnType<typeof previousTaskGrants> & { permissionGrants: Capability[] }> {
-  const grants = await taskGrants(store, authorization, task);
+  task: TaskRecord, agent: string = MAIN_AGENT): Promise<ReturnType<typeof previousTaskGrants> & { permissionGrants: Capability[] }> {
   const organizationId = (await store.getProject(task.projectId))?.organizationId ?? 'org_personal';
+  const ownApprovals = await new PermissionRequests(store, organizationId).extensionCaps(task.id, agent);
+  // Another agent that held an authority of its own (wiki
+  // features/collaboration-model) carries that on, with what was approved for
+  // it: never the task's, which it did not act with.
+  const own = participantAuthorization(task.params, agent);
+  if (own) {
+    const level = own.level ?? own.profileId;
+    return {
+      ...(level && level !== DELEGATED_PROFILE ? { authorization: { level, scope: own.scope ?? 'projects',
+        ...(own.scope === 'organization' || own.scope === 'global' ? {}
+          : { projectIds: own.projectIds?.length ? own.projectIds : [task.projectId] }) } } : {}),
+      credentialGrants: [...new Set([...own.capabilities, ...ownApprovals].filter((capability) => capability.startsWith('use-credential:')))],
+      credentialPolicies: own.credentialPolicies ?? {},
+      permissionGrants: [...new Set(ownApprovals.filter((capability) => !capability.startsWith('use-credential:')))],
+    };
+  }
+  const grants = await taskGrants(store, authorization, task);
   const vault = new VaultItems(store, undefined, undefined, organizationId, undefined, task.projectId);
   const stored = await vault.createdCaps(task.id);
-  const approved = [...await vault.extensionCaps(task.id),
-    ...await new PermissionRequests(store, organizationId).extensionCaps(task.id, MAIN_AGENT)];
+  const approved = [...await vault.extensionCaps(task.id), ...ownApprovals];
   const credential = (capability: string) => capability.startsWith('use-credential:');
   return {
     ...grants,

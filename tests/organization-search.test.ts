@@ -95,6 +95,26 @@ describe('organization task list', () => {
     } finally { await f.store.close(); }
   });
 
+  /** so-arena#2: "Needs a Claude account" was in nobody's For me. */
+  it('lists a task stuck on a model login in For me and its count, for its creator and the organization\'s owners', async () => {
+    const f = await fixture();
+    try {
+      const stuck = await f.store.createTask({ projectId: f.web.id, title: 'needs a login', workflow: 'software-dev', workflowVersion: '1',
+        params: { prompt: 'p' }, createdBy: { kind: 'user', userId: 'ana' } });
+      const waitingFor = { kind: 'account', provider: 'claude', detail: 'Every allowed credential needs attention — sign in again or add one' };
+      await f.store.saveView(stuck.id, { taskId: stuck.id, title: stuck.title, workflow: 'software-dev', stage: 'do', status: 'waiting',
+        waitingFor, messages: [], actions: [], state: {}, updatedAt: Date.now() } as any, undefined, undefined, undefined, { lifecycleEvent: false });
+      await f.store.appendEvent({ taskId: stuck.id, type: 'view.updated', ts: Date.now(), payload: { stage: 'do', status: 'waiting',
+        waitingFor: 'account', waitingDetail: waitingFor.detail, waitingProvider: 'claude', waitingResetAt: null } });
+      const mine = (await f.call(f.ana, f.org.id, 'q=for:me')).body;
+      expect(titles(mine)).toEqual(['ana draft', 'needs a login', 'review the app']);
+      expect(mine.reasons[stuck.id]).toEqual(['escalated']);
+      const owner = { user: 'Olu', userId: 'owner', email: 'olu@example.com', apiToken: 'session' };
+      expect(titles((await f.call(owner, f.org.id, 'q=for:me')).body)).toContain('needs a login');
+      expect((await f.call(f.ana, f.org.id, `q=${encodeURIComponent('for:me -is:archived')}&countBy=project`)).body.counts[f.web.id]).toBe(1);
+    } finally { await f.store.close(); }
+  });
+
   it('says what each row asks of the caller on every list, so any row can be answered', async () => {
     const f = await fixture();
     try {

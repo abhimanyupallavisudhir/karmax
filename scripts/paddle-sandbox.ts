@@ -11,6 +11,9 @@ import { PaddleSubscriptionProvider, type PaddleRuntimeConfig } from '../src/bil
  *   PADDLE_SANDBOX_KEY_FILE=… npx tsx scripts/paddle-sandbox.ts subscribe packs  # a storage pack alone (beside a gifted plan)
  *   PADDLE_SANDBOX_KEY_FILE=… npx tsx scripts/paddle-sandbox.ts packs <sub_…>    # packs alone: add, end with the last, resume
  *   PADDLE_SANDBOX_KEY_FILE=… npx tsx scripts/paddle-sandbox.ts top-up <sub_…>   # one compute top-up, then find it
+ *   PADDLE_SANDBOX_KEY_FILE=… npx tsx scripts/paddle-sandbox.ts credit <sub_…>   # preview, then buy 2 credit packs on the saved card
+ *   PADDLE_SANDBOX_KEY_FILE=… npx tsx scripts/paddle-sandbox.ts charge-now <sub_…> # preview + add a storage pack charged at once; next bill; a line removed with do_not_bill
+ *   PADDLE_SANDBOX_KEY_FILE=… npx tsx scripts/paddle-sandbox.ts credit-checkout  # a credit pack bought at a checkout of its own, paid with the test card
  *   PADDLE_SANDBOX_KEY_FILE=… npx tsx scripts/paddle-sandbox.ts cancel <sub_…>   # cancel it now
  *
  * The sandbox key may not create customers, and checkout links must be on
@@ -52,6 +55,17 @@ async function subscribe(packsAlone = false) {
     collection_mode: 'automatic', custom_data: { karmax_harness: crypto.randomUUID() },
     checkout: { url: 'https://tavya.io/billing/checkout' } });
   console.log('transaction', transaction.id, transaction.status);
+  await payInBrowser(transaction.id);
+  for (let attempt = 0; attempt < 30; attempt++) {
+    const paid = await paddle(`/transactions/${transaction.id}`);
+    if (paid.subscription_id) { console.log('subscription', paid.subscription_id, 'transaction', paid.status); return; }
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+  }
+  throw new Error('the transaction never got a subscription');
+}
+
+/** Pays a transaction at tavya.io's checkout page (served from web/) with the test card. */
+async function payInBrowser(transactionId: string) {
   const web = path.resolve('web');
   const browser = await chromium.launch({ headless: true, args: ['--no-sandbox'] });
   const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
@@ -65,7 +79,7 @@ async function subscribe(packsAlone = false) {
       if (!full.startsWith(web + path.sep) || !fs.existsSync(full)) return route.fulfill({ status: 404, body: '' });
       return route.fulfill({ path: full });
     });
-    await page.goto(`https://tavya.io/billing/checkout?_ptxn=${transaction.id}`);
+    await page.goto(`https://tavya.io/billing/checkout?_ptxn=${transactionId}`);
     const frame = page.frameLocator('iframe[name="paddle_frame"], iframe.paddle-frame').first();
     // Step 1, without a customer on the transaction: email and location.
     await frame.getByTestId('authenticationEmailInput').fill('tavya-sandbox@example.com', { timeout: 60_000 });
@@ -87,12 +101,6 @@ async function subscribe(packsAlone = false) {
     console.error(`checkout stuck (screenshot ${shot}); test ids on the page: ${ids}`);
     throw error;
   } finally { await browser.close(); }
-  for (let attempt = 0; attempt < 30; attempt++) {
-    const paid = await paddle(`/transactions/${transaction.id}`);
-    if (paid.subscription_id) { console.log('subscription', paid.subscription_id, 'transaction', paid.status); return; }
-    await new Promise((resolve) => setTimeout(resolve, 2000));
-  }
-  throw new Error('the transaction never got a subscription');
 }
 
 async function topUp(subscriptionId: string) {
@@ -156,6 +164,77 @@ async function packs(subscriptionId: string) {
   if (planned.scheduled_change) throw new Error('adding a plan did not keep the subscription');
 }
 
+const items = (subscription: any) => subscription.items.map((item: any) => `${item.price.id}×${item.quantity}`).join(', ');
+// The sandbox has no compute pack product of the live kind: credit packs ride on the storage pack product there.
+const creditConfig = (): PaddleRuntimeConfig => ({ environment: 'sandbox', apiKey, webhookSecret: 'unused', ...SANDBOX,
+  computePackProductId: SANDBOX.storagePackProductId });
+
+/** Credit packs on the saved card: Paddle's preview (tax included), then one charge of two. */
+async function credit(subscriptionId: string) {
+  const provider = new PaddleSubscriptionProvider(creditConfig);
+  console.log('preview 2 packs', JSON.stringify(await provider.previewComputeTopUp({ subscriptionId, packs: 2, unitCents: 1000 })));
+  const topUpId = `topup_${crypto.randomUUID()}`;
+  const since = Date.now();
+  await provider.chargeComputeTopUp({ subscriptionId, topUpId, amountCents: 2000, packs: 2 });
+  for (let attempt = 0; attempt < 40; attempt++) {
+    const found = await provider.findComputeTopUp({ subscriptionId, topUpId, since });
+    console.log(new Date().toISOString(), 'findComputeTopUp', JSON.stringify(found));
+    if (found && 'state' in found && found.state !== 'pending') {
+      const transaction = await paddle(`/transactions/${found.transactionId}`);
+      console.log('transaction', JSON.stringify({ id: transaction.id, status: transaction.status, origin: transaction.origin, totals: transaction.details?.totals,
+        items: transaction.items.map((item: any) => ({ quantity: item.quantity, tax_mode: item.price.tax_mode, unit_price: item.price.unit_price, name: item.price.name })) }));
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 3000));
+  }
+  throw new Error('the purchase never settled');
+}
+
+/** A storage pack added and charged at once (preview first), the next bill,
+ * then a line removed billing nothing (as retired monthly packs are). */
+async function chargeNow(subscriptionId: string) {
+  const provider = new PaddleSubscriptionProvider(() => ({ environment: 'sandbox', apiKey, webhookSecret: 'unused', ...SANDBOX }));
+  const before = await paddle(`/subscriptions/${subscriptionId}`);
+  console.log('before', before.status, items(before), 'next', before.next_billed_at);
+  const current = before.items.find((item: any) => item.price.id === SANDBOX.storagePackPriceId)?.quantity ?? 0;
+  console.log('preview +1 storage pack', JSON.stringify(await provider.updateStoragePacks({ subscriptionId, storagePacks: current + 1, idempotencyKey: 'sandbox', preview: true })));
+  const since = new Date(Date.now() - 60_000).toISOString();
+  await provider.updateStoragePacks({ subscriptionId, storagePacks: current + 1, idempotencyKey: 'sandbox' });
+  await new Promise((resolve) => setTimeout(resolve, 5000));
+  const charged = await fetch(new URL(`/transactions?subscription_id=${subscriptionId}&created_at[GTE]=${encodeURIComponent(since)}`, API),
+    { headers: { authorization: `Bearer ${apiKey}` } }).then((response) => response.json()) as any;
+  console.log('transactions since', JSON.stringify(charged.data.map((transaction: any) => ({ id: transaction.id, origin: transaction.origin,
+    status: transaction.status, totals: transaction.details?.totals }))));
+  console.log('next bill', JSON.stringify(await provider.nextBill({ subscriptionId })));
+  // The removal retired monthly packs get, tried on the storage pack line.
+  const removing = new PaddleSubscriptionProvider(() => ({ environment: 'sandbox', apiKey, webhookSecret: 'unused', ...SANDBOX,
+    computePackPriceId: SANDBOX.storagePackPriceId, computePackProductId: SANDBOX.storagePackProductId }));
+  const removalSince = new Date().toISOString();
+  console.log('remove line (do_not_bill)', JSON.stringify(await removing.removeMonthlyComputePacks({ subscriptionId })));
+  await new Promise((resolve) => setTimeout(resolve, 5000));
+  const after = await paddle(`/subscriptions/${subscriptionId}`);
+  const billed = await fetch(new URL(`/transactions?subscription_id=${subscriptionId}&created_at[GTE]=${encodeURIComponent(removalSince)}`, API),
+    { headers: { authorization: `Bearer ${apiKey}` } }).then((response) => response.json()) as any;
+  console.log('after removal', after.status, items(after), 'next', after.next_billed_at, 'transactions made by it', billed.data.length);
+  console.log('removed again', JSON.stringify(await removing.removeMonthlyComputePacks({ subscriptionId })));
+}
+
+/** A credit pack bought at a checkout of its own (no subscription), paid with the test card. */
+async function creditCheckout() {
+  const provider = new PaddleSubscriptionProvider(creditConfig);
+  const topUpId = `topup_${crypto.randomUUID()}`;
+  const checkout = await provider.createCreditCheckout({ topUpId, packs: 1, unitCents: 1000, successUrl: 'https://tavya.io/settings?billing=credit' });
+  console.log('checkout', JSON.stringify(checkout), JSON.stringify(await provider.findCreditCheckout({ transactionId: checkout.id, topUpId })));
+  await payInBrowser(checkout.id);
+  for (let attempt = 0; attempt < 30; attempt++) {
+    const found = await provider.findCreditCheckout({ transactionId: checkout.id, topUpId });
+    console.log(new Date().toISOString(), 'findCreditCheckout', JSON.stringify(found));
+    if (found && 'state' in found && found.state === 'paid') return;
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+  }
+  throw new Error('the checkout never settled');
+}
+
 async function cancel(subscriptionId: string) {
   const result = await paddle(`/subscriptions/${subscriptionId}/cancel`, 'POST', { effective_from: 'immediately' });
   console.log('subscription', subscriptionId, result.status);
@@ -165,5 +244,8 @@ const [command, argument] = process.argv.slice(2);
 if (command === 'subscribe') await subscribe(argument === 'packs');
 else if (command === 'packs') await packs(guard(argument));
 else if (command === 'top-up') await topUp(guard(argument));
+else if (command === 'credit') await credit(guard(argument));
+else if (command === 'charge-now') await chargeNow(guard(argument));
+else if (command === 'credit-checkout') await creditCheckout();
 else if (command === 'cancel') await cancel(guard(argument));
 else throw new Error('usage: paddle-sandbox.ts subscribe [packs] | packs <sub_…> | top-up <sub_…> | cancel <sub_…>');

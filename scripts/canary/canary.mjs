@@ -204,10 +204,17 @@ async function cleanUp(api, s, log, failed) {
   }
 }
 
-/** What earlier runs left: chain projects a day old (kept after a failure, or a run that died), and their tasks. */
+/** What earlier runs left: chain projects a day old (kept after a failure, or a run that died), their tasks, and their
+ * organization vault items ("Canary shop key …"). */
 export async function sweep(api, org, log, now = Date.now()) {
+  const old = (at) => now - Number(at ?? now) > 24 * 60 * 60_000;
+  const items = await api.get(`/api/vault/items?organizationId=${org.id}`);
+  for (const item of (Array.isArray(items) ? items : items?.items ?? []).filter((candidate) => /^Canary shop key \d/.test(candidate.label) && old(candidate.provenance?.at))) {
+    const reply = await api.request('DELETE', `/api/vault/items/${item.id}?organizationId=${org.id}`, undefined, { expect: null }).catch(() => undefined);
+    log(`Swept ${item.label} from an earlier run (${reply?.status ?? 'no answer'})`);
+  }
   const projects = await api.get(`/api/organizations/${org.id}/projects`);
-  for (const project of projects.filter((candidate) => /^Shop \d/.test(candidate.name) && now - Number(candidate.createdAt ?? now) > 24 * 60 * 60_000)) {
+  for (const project of projects.filter((candidate) => /^Shop \d/.test(candidate.name) && old(candidate.createdAt))) {
     const tasks = await api.get(`/api/projects/${project.id}/tasks`).catch(() => []);
     for (const task of Array.isArray(tasks) ? tasks : tasks?.tasks ?? [])
       await api.request('POST', `/api/tasks/${task.id}/signal`, { signal: 'cancel' }, { expect: null }).catch(() => undefined);

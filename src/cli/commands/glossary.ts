@@ -24,7 +24,7 @@ export function parseGlossary(markdown: string): GlossaryEntry[] {
 /** Entries whose name, or one of their other names, contains `word`; all of them without one. */
 export function findInGlossary(entries: GlossaryEntry[], word?: string): GlossaryEntry[] {
   if (!word) return entries;
-  // "avatar" finds Avatār: letters compare without their accents.
+  // "naive" finds "naïve": letters compare without their accents.
   const plain = (text: string) => text.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase();
   const wanted = plain(word);
   const named = entries.filter((entry) => plain(entry.term).includes(wanted));

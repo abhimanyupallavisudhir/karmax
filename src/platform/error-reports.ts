@@ -11,7 +11,8 @@ import { buildHistory, buildRevision, namesCommit } from '../util/build-revision
  * What counts as unexpected: a task stopped for a person by a failure its
  * workflow could not recover from, a console/API request answered 500, a
  * rejection nothing caught, a lifecycle sweep step that failed, and an error a
- * person reported from the console. Expected outcomes — a refusal (4xx), a
+ * person reported from the console, and a console page that ran without its
+ * own stylesheet (console-reports.ts). Expected outcomes — a refusal (4xx), a
  * quota or credential the organization must fix, waiting for a machine — are
  * not errors here.
  *
@@ -37,7 +38,7 @@ export const ERROR_REPORTS_KEY = 'installation:error-reports';
 /** kv: the fingerprint a task's current error was reported under, so a person's report of it counts on the same bug. */
 export const taskErrorKey = (taskId: string) => `error-reports:task:${taskId}`;
 
-export type ErrorReportKind = 'escalation' | 'request' | 'rejection' | 'sweep' | 'reported';
+export type ErrorReportKind = 'escalation' | 'request' | 'rejection' | 'sweep' | 'reported' | 'console';
 
 export interface ErrorReportInput {
   kind: ErrorReportKind;

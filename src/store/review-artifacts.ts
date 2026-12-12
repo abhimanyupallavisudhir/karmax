@@ -8,6 +8,7 @@ import { readWorldFilePrefix } from '../world/file-prefix.js';
 import type { Store } from './db.js';
 import type { ObjectStore } from './objects.js';
 import { ARTIFACT_MIME } from './artifact-mime.js';
+import { savedMediaBytes } from './mp4-faststart.js';
 
 export const MAX_REVIEW_ARTIFACT_BYTES = 100 * 1024 * 1024;
 const indexKey = (taskId: string) => `review-artifacts:${taskId}`;
@@ -84,21 +85,24 @@ export async function preserveReviewArtifacts(store: Store, objects: ObjectStore
       const objectKey = `artifacts/${project.organizationId}/${project.id}/${taskId}/${id}/${uploadId.slice(9)}`;
       const name = path.posix.basename(normalized);
       const mediaType = ARTIFACT_MIME[path.extname(name).toLowerCase()] ?? 'application/octet-stream';
+      // The saved copy of an MP4/MOV has its index first, so a player shows the
+      // duration and seeks from the first bytes; `id` still names the agent's bytes.
+      const saved = savedMediaBytes(data, mediaType);
       const managed = (await store.listStorageLocations(project.organizationId)).find((location) => location.kind === 'managed');
       if (managed) (await store.reserveStorageUpload(uploadId, project.organizationId, managed.id,
-        data.length, Date.now() + 60 * 60_000));
+        saved.length, Date.now() + 60 * 60_000));
       try {
-        await objects.put(objectKey, data, mediaType);
+        await objects.put(objectKey, saved, mediaType);
         await store.transaction(async () => {
           // The task's row: its deletion, and another publish of this artifact, wait.
           await store.lockTask(taskId);
           if (!(await store.getTask(taskId))) throw new Error('review artifact task was deleted during upload');
           if (!(await store.getPromotedArtifact(id))) {
             (await store.savePromotedArtifact({ id, organizationId, projectId: project.id,
-              taskId, objectKey, sha256, bytes: data.length, mediaType, name, createdAt: Date.now() }));
+              taskId, objectKey, sha256: saved === data ? sha256 : hash(saved), bytes: saved.length, mediaType, name, createdAt: Date.now() }));
             (await store.recordUsage({ id: `usage:artifact:${id}`, organizationId,
               projectId: project.id, taskId, worldId: world.handle.id, provider: 'managed-object-store',
-              kind: 'resource.storage', quantity: data.length, unit: 'byte', costMicros: 0, fundingSource: 'managed',
+              kind: 'resource.storage', quantity: saved.length, unit: 'byte', costMicros: 0, fundingSource: 'managed',
               startedAt: Date.now(), endedAt: Date.now(), metadata: { artifactId: id, mediaType } }));
           }
         });

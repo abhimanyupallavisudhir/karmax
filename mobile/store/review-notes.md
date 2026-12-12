@@ -45,7 +45,7 @@ Tap "Sign in": the sign-in page opens in a Custom Tab. Enter the email and passw
 
 ### Where each feature is (Android; for Play's reviewers on request, and the closed-test testers)
 
-- Dictation: open the task "Which analytics provider should we use for the shop?" and tap the microphone in the message box. Android's speech recognizer turns speech into text; only the text reaches tavya.
+- Dictation: open the task "Which analytics provider should we use for the shop?" and tap the microphone in the message box. The app records only while the mic is on; each phrase is transcribed by tavya's speech service and the audio is not kept.
 - Notifications: Profile (avatar, bottom of the menu) → Notifications → "Push to this device".
 - Share to tavya: Share from Chrome, Photos or Files → tavya. A new task form opens with the text and files attached; "Add to task…" adds them to an existing task.
 - Assistant: Profile → This app → Digital assistant → Change, and pick tavya (or Settings → Apps → Default apps → Digital assistant app). Long-press the home button or power button: Ask opens, listening. Choosing tavya replaces Google's assistant for that person until they change it back.
@@ -63,7 +63,7 @@ Tap "Sign in": the sign-in page opens in a Custom Tab. Enter the email and passw
 | Account deletion | Yes: in the app (Profile → Data & account → Delete account) and on the web, https://tavya.io/legal/data. |
 | Target audience | 18 and over (a work tool; keeps the app out of the Families policy). |
 | Foreground services | **None.** The manifest declares no `<service android:foregroundServiceType>` and no `FOREGROUND_SERVICE` permission. Dictation runs only while the app is open; the tile and the widget open the app. |
-| Permissions | `INTERNET`; `POST_NOTIFICATIONS` (asked when push is turned on); `RECORD_AUDIO` (asked at the first dictation, used only while the mic is on). No location, contacts, SMS, call log, `QUERY_ALL_PACKAGES` (the `<queries>` name only the speech service, browsers and Custom Tabs), or exact alarms. |
+| Permissions | `INTERNET`; `POST_NOTIFICATIONS` (asked when push is turned on); `RECORD_AUDIO` (asked at the first dictation, used only while the mic is on); `MODIFY_AUDIO_SETTINGS` (normal permission the WebView's microphone needs). No location, contacts, SMS, call log, `QUERY_ALL_PACKAGES` (the `<queries>` name only the speech service, browsers and Custom Tabs), or exact alarms. |
 | Digital assistant (`ACTION_ASSIST`) | No declaration form exists for it: an app that handles `ACTION_ASSIST` may be chosen as the assistant app by the person, in system settings. The app cannot pick itself, does not ask in a dialog, and does no always-on listening (no `VoiceInteractionService`, no hotword). |
 | App Links | `LinkActivity` claims `https://tavya.io` (`autoVerify`); Play App Signing's SHA-256 goes into tavya.io Installation → Phone apps → Links so `/.well-known/assetlinks.json` lists it (features/phone-apps). |
 | Government, financial features, health, news, COVID-19 | Not applicable. |

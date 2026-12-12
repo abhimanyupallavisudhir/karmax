@@ -1,6 +1,6 @@
 # tavya vs Cursor cloud agents
 
-How tavya differs from Cursor's cloud agents and automations, as of November 2026, and when to choose which.
+How tavya differs from Cursor's cloud agents and automations, as of December 2026, and when to choose which.
 
 ## What Cursor cloud agents are
 

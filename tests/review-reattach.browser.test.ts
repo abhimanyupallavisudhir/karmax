@@ -107,10 +107,12 @@ describe('a file attached again', () => {
     // A control ignores clicks while it shows its request as pending (180 ms at least).
     await expect.poll(() => page.locator('.action-pending').count()).toBe(0);
   };
-  /** The PDF the viewer frames, as this browser reads it (its HTTP cache included), and its URL. */
+  /** The PDF the viewer shows, as this browser reads it (its HTTP cache included), and its URL. */
   const openPaper = async () => {
     await page.getByRole('button', { name: PAPER.label }).click();
-    const url = (await viewer().locator('iframe').getAttribute('src'))!;
+    // Drawn by pdf.js from the URL its "Open in a new tab" names.
+    await viewer().locator('.pdf-view:is([data-state="ready"], [data-state="error"])').waitFor();
+    const url = await viewer().locator('[data-new-tab]').evaluate((el: any) => el.href);
     const text = await page.evaluate(async (src) => (await fetch(src)).text(), url);
     await closeViewer();
     return { url, text };

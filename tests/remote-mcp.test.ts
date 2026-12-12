@@ -133,4 +133,50 @@ describe('MCP Registry domain proof', () => {
       if (previous === undefined) delete process.env.KARMAX_MCP_REGISTRY_AUTH; else process.env.KARMAX_MCP_REGISTRY_AUTH = previous;
     }
   });
+
+  it('serves Glama claim proof, OpenAI domain challenge, and a static MCP server card', async () => {
+    // Glama claim JSON: 404 unless configured.
+    expect((await fetch(`${f.g.url}/.well-known/glama.json`)).status).toBe(404);
+    const prevGlama = process.env.KARMAX_GLAMA_CLAIM;
+    process.env.KARMAX_GLAMA_CLAIM = 'glama_claim_test_token';
+    try {
+      const res = await fetch(`${f.g.url}/.well-known/glama.json`);
+      expect(res.status).toBe(200);
+      expect(res.headers.get('content-type')).toContain('application/json');
+      expect(await res.json()).toEqual({
+        $schema: 'https://glama.ai/mcp/schemas/connector.json',
+        claim: 'glama_claim_test_token',
+      });
+    } finally {
+      if (prevGlama === undefined) delete process.env.KARMAX_GLAMA_CLAIM; else process.env.KARMAX_GLAMA_CLAIM = prevGlama;
+    }
+
+    // OpenAI Apps domain challenge: 404 unless configured.
+    expect((await fetch(`${f.g.url}/.well-known/openai-apps-challenge`)).status).toBe(404);
+    const prevOpenai = process.env.KARMAX_OPENAI_APPS_CHALLENGE;
+    process.env.KARMAX_OPENAI_APPS_CHALLENGE = 'openai-challenge-abc123';
+    try {
+      const res = await fetch(`${f.g.url}/.well-known/openai-apps-challenge`);
+      expect(res.status).toBe(200);
+      expect(res.headers.get('content-type')).toContain('text/plain');
+      expect(await res.text()).toBe('openai-challenge-abc123');
+    } finally {
+      if (prevOpenai === undefined) delete process.env.KARMAX_OPENAI_APPS_CHALLENGE; else process.env.KARMAX_OPENAI_APPS_CHALLENGE = prevOpenai;
+    }
+
+    // SEP-1649 static server card: lets scanners & directories read tool metadata without auth.
+    const cardRes = await fetch(`${f.g.url}/.well-known/mcp/server-card.json`);
+    expect(cardRes.status).toBe(200);
+    expect(cardRes.headers.get('content-type')).toContain('application/json');
+    const card = await cardRes.json() as any;
+    expect(card.serverInfo).toMatchObject({ name: 'tavya' });
+    expect(card.authentication).toEqual({ required: true, schemes: ['oauth2'] });
+    expect(Array.isArray(card.tools)).toBe(true);
+    expect(card.tools.length).toBeGreaterThanOrEqual(25);
+    expect(card.tools.find((t: any) => t.name === 'search_tasks')).toMatchObject({
+      name: 'search_tasks',
+      title: 'Search tasks',
+      annotations: { readOnlyHint: true, destructiveHint: false },
+    });
+  });
 });

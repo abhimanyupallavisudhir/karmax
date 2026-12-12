@@ -58,7 +58,7 @@ vi.mock('@temporalio/workflow', async (importOriginal) => ({
 import { justDoV1_7 } from '../src/workflows/just-do.js';
 import { mergeOnlyV1_7 } from '../src/workflows/merge-only.js';
 import { softwareDevV1_20, softwareDevV1_26, softwareDevV1_27, softwareDevV1_28, softwareDevV1_29, softwareDevV1_30, subtaskRaiseText,
-  SILENT_TURN_NOTE, SILENT_TURN_DETAIL } from '../src/workflows/software-dev.js';
+  SILENT_TURN_NOTE, SILENT_TURN_DETAIL, REPEATED_REPAIR_NOTE } from '../src/workflows/software-dev.js';
 import { ActivityFailure, ApplicationFailure, RetryState } from '@temporalio/common';
 import { createAgentTurnLeaser } from '../src/workflows/agent-turn-lease.js';
 import { makeTurnPreparationActivities } from '../src/activities/turn-preparation.js';
@@ -66,6 +66,8 @@ import { TASK_WORKFLOW_TASK_TIMEOUT } from '../src/workflows/names.js';
 
 /** Recorded before #1119, a Do turn that asked nothing waited for input. */
 const EXPLICIT_ASKS = 'software-dev-explicit-asks-v1';
+/** A history recorded before EXPLICIT_ASKS lacks this too: it is recorded at the decision, live (#1320). */
+const EXPLICIT_ASKS_LIVE = 'software-dev-explicit-asks-live-v1';
 const input = { taskId: 'task', projectId: 'project', title: 'T', prompt: 'work',
   project: { repos: [] }, confirm: { layers: [] } } as any;
 beforeEach(() => {
@@ -322,7 +324,7 @@ it('WF-14: caps unanswered child nags and leaves a responsive human wait', async
 
 it('WF-4: a turn records its new messages, not the whole conversation', async () => {
   // A conversation whose replies wait for the next message, as every Do turn did before #1119.
-  wf.absentPatches = new Set([EXPLICIT_ASKS]);
+  wf.absentPatches = new Set([EXPLICIT_ASKS, EXPLICIT_ASKS_LIVE]);
   wf.activities.accountPoolSize.mockResolvedValue(0);
   const snapshots = new Map<string, any>();
   const { applyConversationPatch, transcriptOf } = await import('../src/domain/view-publication.js');
@@ -399,6 +401,7 @@ function repeatedLandingFailure() {
     withdrawGithubPrs: vi.fn(async () => ({ withdrawn: [], reconciled: prs })),
     enqueueMerge: vi.fn(async () => wf.handlers.get('mergeGranted')!()),
     mergeQueuePosition: vi.fn(async () => ({ position: 0, total: 1 })),
+    proposeUpstream: vi.fn(async () => ({ prs: [], pending: [] })),
   });
   return { failure, input: { ...input, project: { repos: ['/tmp/repo'], remote: 'pr' }, recovery: {
     resumeStage: 'merge', messages: [], prs, world: { id: 'task', kind: 'worktree', root: '/tmp/test', branch: 'b', base: 'main' },
@@ -406,7 +409,77 @@ function repeatedLandingFailure() {
       lastRepairFingerprint: 'test/repo#1:abc:ci', repairAttempts: 1 } } } };
 }
 
-it('LT-12: an unchanged landing failure waits in the watcher, not a parent poll', async () => {
+// pramana #137 (2026-12-04): its repair merged the target into another
+// checkout, #273 kept conflicting, and the task waited "outside every
+// admission queue" for hours with nobody asked.
+describe('a landing failure unchanged after its repair', () => {
+  const conflict = () => {
+    const made = repeatedLandingFailure();
+    const failure = { ...made.failure, detail: 'Pull request test/repo#1 (checkout "repo", branch b) conflicts with the latest target or landing candidate.',
+      repair: { kind: 'conflict', preserveAuthorization: true, fingerprint: 'test/repo#1:abc:base:conflict' } };
+    wf.activities.mergeGithubPrs = vi.fn(async () => failure);
+    made.input.recovery.landing.lastRepairFingerprint = failure.repair.fingerprint;
+    return { failure, input: made.input };
+  };
+
+  it('is a landing hold for the person, saying the repair changed nothing, not a silent GitHub wait', async () => {
+    const { failure, input: landingInput } = conflict();
+    wf.startChild = () => { throw new Error('no GitHub watch: someone decides'); };
+    const holds: any[] = [];
+    wf.wait = () => {
+      const view = wf.handlers.get('view')!();
+      holds.push(structuredClone(view));
+      wf.handlers.get('cancel')!();
+    };
+    expect(await softwareDevV1_30(landingInput)).toEqual({ stage: 'cancelled' });
+    const hold = holds[0];
+    expect(hold).toMatchObject({ stage: 'merge', status: 'waiting', waitingFor: { kind: 'human', summary: 'The repair left the pull request unchanged' } });
+    expect(hold.waitingFor.audience).toContain('@creator');
+    expect(hold.waitingFor.detail).toContain(failure.detail);
+    expect(hold.waitingFor.detail).toMatch(/last repair did not change what fails/);
+    expect(hold.waitingFor.detail).toMatch(/Confirm to send it back to the agent/);
+    expect(hold.landing.detail).toBe(hold.waitingFor.detail);
+    expect(hold.actions.map((action: any) => action.name)).toEqual(expect.arrayContaining(['confirm', 'cancel']));
+    // Not charged: it was the same observation.
+    expect(hold.landing.repairAttempts).toBe(1);
+  });
+
+  it('Confirm sends it back to the agent, told its repair did not reach the pull request', async () => {
+    const { failure, input: landingInput } = conflict();
+    let held = false;
+    wf.wait = () => {
+      const view = wf.handlers.get('view')!();
+      if (!held && view.stage === 'merge') { held = true; wf.handlers.get('confirm')!(); return; }
+      wf.handlers.get('cancel')!();
+    };
+    wf.activities.runAgentTurn.mockImplementation(async () => ({ output: 'Looking.', providerCompleted: true, wait: { needsInput: {} } }));
+    wf.activities.accountPoolSize.mockResolvedValue(0);
+    expect(await softwareDevV1_30(landingInput)).toEqual({ stage: 'cancelled' });
+    const told = wf.activities.runAgentTurn.mock.calls[0]?.[0];
+    expect(told).toBeDefined();
+    const view = wf.handlers.get('view')!();
+    const texts = view.messages.map((m: any) => m.text as string);
+    expect(texts.some((text: string) => text.startsWith('A human authorized another automated integration-repair attempt'))).toBe(true);
+    const revise = texts.find((text: string) => text.startsWith(REPEATED_REPAIR_NOTE))!;
+    expect(revise).toContain(failure.detail);
+    expect(view.landing.lastRepairFingerprint).toBeUndefined();
+  });
+
+  it('a CI failure the repair left unchanged is a CI hold: Retry CI or Send to the agent', async () => {
+    const { input: landingInput } = repeatedLandingFailure();
+    const holds: any[] = [];
+    wf.wait = () => {
+      holds.push(structuredClone(wf.handlers.get('view')!()));
+      wf.handlers.get('cancel')!();
+    };
+    expect(await softwareDevV1_30(landingInput)).toEqual({ stage: 'cancelled' });
+    expect(holds[0]?.waitingFor).toMatchObject({ kind: 'human', reason: 'ci', summary: 'The repair left the pull request unchanged' });
+    expect(holds[0].waitingFor.detail).toMatch(/Retry CI runs the failed jobs again/);
+  });
+});
+
+it('LT-12: an unchanged landing failure waits in the watcher, not a parent poll (recorded before the hold)', async () => {
+  wf.absentPatches = new Set(['software-dev-repeated-landing-failure-hold-v1']);
   const { failure, input: landingInput } = repeatedLandingFailure();
   const watches: any[] = [];
   wf.startChild = (_type: unknown, options: any) => {
@@ -422,6 +495,7 @@ it('LT-12: an unchanged landing failure waits in the watcher, not a parent poll'
 });
 
 it('LT-12: historical landing polls back off while GitHub is unchanged', async () => {
+  wf.absentPatches = new Set(['software-dev-repeated-landing-failure-hold-v1']);
   const { input: landingInput } = repeatedLandingFailure();
   const polls: unknown[] = [];
   wf.wait = () => {
@@ -530,7 +604,7 @@ async function continuedRun(taskInput = input) {
 
 it('WF-3/WF-4: signals that reach a continued run before it loads keep their effect', async () => {
   // A conversation whose replies wait for the next message, as every Do turn did before #1119.
-  wf.absentPatches = new Set([EXPLICIT_ASKS]);
+  wf.absentPatches = new Set([EXPLICIT_ASKS, EXPLICIT_ASKS_LIVE]);
   const { next, turns, full } = await continuedRun();
   // The child failed while run 1 continued; the collaboration settles and a
   // person writes before run 2 has loaded the conversation.
@@ -584,7 +658,7 @@ it('WF-3/WF-4: a mode switch that reaches a continued run first is kept and publ
 
 it('WF-3/WF-4: a refused continuation is retried once the run has grown further', async () => {
   // A conversation whose replies wait for the next message, as every Do turn did before #1119.
-  wf.absentPatches = new Set([EXPLICIT_ASKS]);
+  wf.absentPatches = new Set([EXPLICIT_ASKS, EXPLICIT_ASKS_LIVE]);
   const { applyConversationPatch } = await import('../src/domain/view-publication.js');
   const snapshots = new Map<string, any>();
   wf.activities.accountPoolSize.mockResolvedValue(0);
@@ -609,7 +683,7 @@ it('WF-3/WF-4: a refused continuation is retried once the run has grown further'
 
 it('WF-3/WF-4: a run does not continue when its carried input would exceed the payload budget in bytes', async () => {
   // A conversation whose replies wait for the next message, as every Do turn did before #1119.
-  wf.absentPatches = new Set([EXPLICIT_ASKS]);
+  wf.absentPatches = new Set([EXPLICIT_ASKS, EXPLICIT_ASKS_LIVE]);
   wf.activities.accountPoolSize.mockResolvedValue(0);
   wf.activities.releaseTaskRun = vi.fn(async () => 'unpinned');
   let turns = 0;
@@ -1225,6 +1299,65 @@ describe('out of disk', () => {
   });
 });
 
+// pramana#231: a full disk that tavya gave a bigger computer (the activity's
+// outgrewDisk) waits, quietly, while the world moves there, then the stage runs
+// again on it: no person, no Resolve turn. Only a world that never moves asks.
+describe('out of disk, moved to a bigger computer', () => {
+  const outgrown = async () => {
+    const { ActivityFailure, ApplicationFailure } = await import('@temporalio/workflow');
+    return new ActivityFailure('activity failed', 'runAgentTurn', '1', 'NON_RETRYABLE_FAILURE' as any, 'worker',
+      ApplicationFailure.nonRetryable('Moving to a bigger computer: needed ~50 GB, up from 22 GB', 'world-disk-outgrown'));
+  };
+  const child = { ...input, taskId: 'child', parentTaskId: 'parent' };
+  beforeEach(() => {
+    wf.activities.accountPoolSize.mockResolvedValue(0);
+    wf.activities.pendingResourceCandidates = vi.fn(async () => 0);
+    wf.activities.autoResolve = vi.fn(async () => ({ resolved: false }));
+    wf.activities.publishView.mockImplementation(async (_id: string, view: any) => {
+      if (view.stage === 'review' && view.waitingFor?.kind === 'parent') wf.handlers.get('parentResponse')!({ action: 'confirm' });
+    });
+  });
+
+  it('waits while it moves, then carries on by itself', async () => {
+    wf.activities.runAgentTurn = vi.fn().mockRejectedValueOnce(await outgrown())
+      .mockResolvedValue({ openPrRequested: true, completed: true });
+    const waits: any[] = [];
+    wf.wait = () => {
+      const view = wf.handlers.get('view')!();
+      if (view.waitingFor?.summary === 'Moving to a bigger computer') { waits.push(view); queueMicrotask(() => waits.push(wf.timeout)); }
+    };
+    const result = await softwareDevV1_27(child);
+    expect(result.stage).toBe('done');
+    expect(wf.activities.runAgentTurn).toHaveBeenCalledTimes(2);
+    expect(wf.activities.autoResolve).not.toHaveBeenCalled();
+    expect(waits[0]).toMatchObject({ status: 'waiting', waitingFor: { kind: 'retry', summary: 'Moving to a bigger computer',
+      detail: 'Moving to a bigger computer: needed ~50 GB, up from 22 GB' } });
+    expect(waits[0].outOfDisk).toBeUndefined();
+    expect(waits[0].error).toBeUndefined();
+    expect(waits[1]).toBe(180_000);
+    expect(wf.childSignal).not.toHaveBeenCalledWith('raiseFromChild', expect.objectContaining({ type: 'blocked' }));
+  });
+
+  it('asks a person, once, when the world has not moved after three waits', async () => {
+    wf.activities.runAgentTurn = vi.fn()
+      .mockRejectedValueOnce(await outgrown()).mockRejectedValueOnce(await outgrown())
+      .mockRejectedValueOnce(await outgrown()).mockRejectedValueOnce(await outgrown())
+      .mockResolvedValue({ openPrRequested: true, completed: true });
+    let stopped: any;
+    wf.wait = () => {
+      const view = wf.handlers.get('view')!();
+      if (view.status !== 'blocked' || stopped) return;
+      stopped = view;
+      wf.handlers.get('parentResponse')!({ action: 'retry' });
+    };
+    const result = await softwareDevV1_27(child);
+    expect(stopped).toMatchObject({ status: 'blocked', outOfDisk: true });
+    expect(stopped.error).toContain('Out of disk: Moving to a bigger computer: needed ~50 GB, up from 22 GB, but its computer has not moved after 3 tries.');
+    expect(wf.activities.autoResolve).not.toHaveBeenCalled();
+    expect(result.stage).toBe('done');
+  });
+});
+
 // Task #1250: the model provider unavailable (nonvf#6: an OpenRouter 502 after
 // 98 minutes of work sat 21 h for a person). The task waits 1, 5, 15 and 30
 // minutes (±20%), quietly, each time continuing the session; a person's message
@@ -1393,6 +1526,59 @@ describe('a stalled model request', () => {
     expect(wf.activities.autoResolve).not.toHaveBeenCalled();
     expect(wf.activities.runAgentTurn).toHaveBeenCalledTimes(2);
     expect(result.stage).toBe('done');
+  });
+});
+
+// Task #1337: a turn stopped because its model kept answering without doing
+// anything (agent/no-progress.ts) is the same `agent-stalled` failure. A task
+// of a person's own waits for that person, saying why (it shows in their For
+// me), and their Retry continues it; just-do waits too instead of failing.
+describe('a turn stopped for making no progress', () => {
+  const noProgress = async () => {
+    const { ActivityFailure, ApplicationFailure } = await import('@temporalio/workflow');
+    return new ActivityFailure('activity failed', 'runAgentTurn', '1', 'NON_RETRYABLE_FAILURE' as any, 'worker',
+      ApplicationFailure.nonRetryable('The agent made no progress for 34 minutes: 23 model responses in a row finished no tool call '
+        + 'and said nothing, so tavya stopped its turn. Retry continues where it left off; if it happens again, choose another model.', 'agent-stalled'));
+  };
+
+  it('waits for its person, saying why, without a Resolve turn, and Retry continues it', async () => {
+    wf.activities.accountPoolSize.mockResolvedValue(0);
+    wf.activities.pendingResourceCandidates = vi.fn(async () => 0);
+    wf.activities.runAgentTurn = vi.fn()
+      .mockRejectedValueOnce(await noProgress())
+      .mockResolvedValue({ openPrRequested: true, completed: true });
+    wf.activities.autoResolve = vi.fn(async () => ({ resolved: false }));
+    let stopped: any;
+    wf.wait = () => {
+      const view = wf.handlers.get('view')!();
+      if (view.stage === 'review') { wf.handlers.get('cancel')!(); return; }
+      if (view.status !== 'blocked' || stopped) return;
+      stopped = view;
+      wf.handlers.get('retry')!();
+    };
+    await softwareDevV1_27(input);
+    expect(stopped).toMatchObject({ status: 'blocked', waitingFor: { kind: 'human' } });
+    expect(stopped.error).toMatch(/The agent made no progress for 34 minutes/);
+    expect(wf.activities.autoResolve).not.toHaveBeenCalled();
+    expect(wf.activities.runAgentTurn).toHaveBeenCalledTimes(2);
+  });
+
+  it('waits for the creator in a just-do task, and Retry continues it', async () => {
+    wf.activities.accountPoolSize.mockResolvedValue(0);
+    wf.activities.runAgentTurn = vi.fn()
+      .mockRejectedValueOnce(await noProgress())
+      .mockResolvedValue({ output: 'done', providerCompleted: true, completed: true });
+    let stopped: any;
+    wf.wait = () => {
+      const view = wf.handlers.get('view')!();
+      if (view.waitingFor?.kind !== 'human' || stopped) return;
+      stopped = view;
+      wf.handlers.get('retry')!();
+    };
+    await justDoV1_7(input);
+    expect(stopped).toMatchObject({ status: 'waiting', waitingFor: { kind: 'human', audience: ['@creator'] } });
+    expect(stopped.waitingFor.detail).toMatch(/^The agent made no progress for 34 minutes/);
+    expect(wf.activities.runAgentTurn).toHaveBeenCalledTimes(2);
   });
 });
 
@@ -1765,7 +1951,7 @@ describe('a turn that ends without a reply (#1114)', () => {
   });
 
   it('keeps histories recorded before #1119: a second silence says so plainly, with Retry, which resumes it', async () => {
-    wf.absentPatches = new Set([EXPLICIT_ASKS]);
+    wf.absentPatches = new Set([EXPLICIT_ASKS, EXPLICIT_ASKS_LIVE]);
     let retried = false;
     const views = drive([{ output: '', providerCompleted: true }, { output: '', providerCompleted: true }, { output: 'Here it is.', providerCompleted: true }],
       (view) => {
@@ -1785,7 +1971,7 @@ describe('a turn that ends without a reply (#1114)', () => {
   });
 
   it('keeps histories recorded before it as they were', async () => {
-    wf.absentPatches = new Set(['software-dev-silent-turn-retry-v1', EXPLICIT_ASKS]);
+    wf.absentPatches = new Set(['software-dev-silent-turn-retry-v1', EXPLICIT_ASKS, EXPLICIT_ASKS_LIVE]);
     const views = drive([{ output: '', providerCompleted: true }]);
     await softwareDevV1_30(withRepo);
     expect(wf.activities.runAgentTurn).toHaveBeenCalledTimes(1);
@@ -1937,12 +2123,92 @@ describe('a Do turn that asks nothing goes to Review (#1119)', () => {
     expect(views[0]).toMatchObject({ stage: 'do', waitingFor: { kind: 'human', detail: REPORT } });
   });
 
-  it('keeps runs started before it (replayed or still going) waiting for input', async () => {
-    wf.absentPatches = new Set([EXPLICIT_ASKS]);
+  // pramana #137 (2026-12-04): "Next, I'll …" with 16 of its own work items
+  // open went to Review as the task's final proposal; Confirm would land it all.
+  describe('while its own work on the Status card is still open', () => {
+    const PROGRESS = 'F6b is merged and checks out. Next, I\'ll rebuild each source as a test.';
+    const OPEN = ['Rebuild each source as a test', 'Finish the coin work'];
+    const notes = (views: any[]) => (views.at(-1)?.messages ?? []).map((m: any) => m.text as string)
+      .filter((text: string) => text.startsWith('Your turn ended without open_pr, a pause or a question'));
+
+    it('is resumed once and told so, then waits for a person in Do, never Review', async () => {
+      const views = drive([{ output: PROGRESS, providerCompleted: true }]);
+      wf.activities.unfinishedWork = vi.fn(async () => OPEN);
+      await softwareDevV1_30(withRepo(HUMAN));
+      expect(doTurns()).toBe(2);
+      expect(wf.activities.unfinishedWork).toHaveBeenCalledWith('task');
+      expect(views.some((view) => view.stage === 'review')).toBe(false);
+      expect(wf.activities.openPr).not.toHaveBeenCalled();
+      // The note the second turn read: what is open, and what each way out does.
+      const note = notes(views)[0];
+      expect(notes(views)).toHaveLength(1);
+      expect(note).toContain('"Rebuild each source as a test", "Finish the coin work"');
+      expect(note).toMatch(/Confirm lands it and ends the task/);
+      expect(note).toMatch(/pause with needs_input/);
+      expect(note).not.toMatch(/open_pr with that branch/);
+      // Its second report waits for the person, with Open PR still theirs to press.
+      expect(views[0]).toMatchObject({ stage: 'do', status: 'waiting', waitingFor: { kind: 'human', detail: PROGRESS } });
+      expect(views[0].actions.map((action: any) => action.name)).toContain('openPr');
+    });
+
+    it('a person\'s answer earns a fresh note; once the work is done, the report goes to Review', async () => {
+      let answered = false;
+      const views = drive([{ output: PROGRESS, providerCompleted: true }], {
+        atWait: (view) => {
+          if (!answered && view.stage === 'do') { answered = true; wf.handlers.get('followUp')!({ id: 'u1', role: 'user', text: 'Go on.', ts: 2 }); return; }
+          wf.handlers.get('cancel')!();
+        },
+      });
+      let open = OPEN;
+      wf.activities.unfinishedWork = vi.fn(async () => open);
+      wf.activities.runAgentTurn.mockImplementation(async (args: any) => {
+        const turns = wf.activities.runAgentTurn.mock.calls.filter(([call]: any[]) => call.role === 'do').length;
+        // The fourth turn (after the answer and a second note) finishes the work.
+        if (turns >= 4) open = [];
+        return args.role === 'do' ? { output: turns >= 4 ? 'All done.' : PROGRESS, providerCompleted: true } : { output: '', providerCompleted: true };
+      });
+      await softwareDevV1_30(withRepo(HUMAN));
+      expect(doTurns()).toBe(4);
+      expect(notes(views)).toHaveLength(2);
+      expect(views.at(-1)).toMatchObject({ stage: 'review', waitingFor: { kind: 'human' } });
+    });
+
+    it('with several branches, the note offers a branch\'s pull request', async () => {
+      const views = drive([{ output: PROGRESS, providerCompleted: true }]);
+      wf.activities.unfinishedWork = vi.fn(async () => OPEN.slice(0, 1));
+      await softwareDevV1_30(withRepo(HUMAN, { project: { repos: ['/tmp/repo'], multiPr: true } }));
+      const note = notes(views)[0];
+      expect(note).toContain('1 item of your work');
+      expect(note).toMatch(/open_pr with that branch, and keep working/);
+    });
+
+    it('keeps runs started before it going to Review as their report', async () => {
+      wf.absentPatches = new Set(['software-dev-unfinished-work-not-report-v1']);
+      const views = drive([{ output: PROGRESS, providerCompleted: true }]);
+      wf.activities.unfinishedWork = vi.fn(async () => OPEN);
+      await softwareDevV1_30(withRepo(HUMAN));
+      expect(doTurns()).toBe(1);
+      expect(wf.activities.unfinishedWork).not.toHaveBeenCalled();
+      expect(views.at(-1)).toMatchObject({ stage: 'review', waitingFor: { kind: 'human' } });
+    });
+  });
+
+  it('replays the waits of runs started before it as they were', async () => {
+    wf.absentPatches = new Set([EXPLICIT_ASKS, EXPLICIT_ASKS_LIVE]);
     const views = drive([{ output: REPORT, providerCompleted: true }]);
     await softwareDevV1_30(withRepo(AUTO));
     expect(views[0]).toMatchObject({ stage: 'do', waitingFor: { kind: 'human', detail: REPORT } });
     expect(wf.activities.openRequests).not.toHaveBeenCalled();
+  });
+
+  // thesis #12 (#1320): a run begun before it read it once, at its start, and
+  // so parked every report as Needs input for the rest of its life.
+  it('gives a run started before it the rule at its next turn\'s end', async () => {
+    wf.absentPatches = new Set([EXPLICIT_ASKS]);
+    const views = drive([{ output: REPORT, providerCompleted: true }]);
+    await softwareDevV1_30(withRepo(AUTO));
+    expect(views.find((view) => view.stage === 'do' && view.waitingFor?.kind === 'human')).toBeUndefined();
+    expect(wf.activities.openRequests).toHaveBeenCalled();
   });
 });
 

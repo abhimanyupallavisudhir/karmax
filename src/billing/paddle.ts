@@ -90,24 +90,23 @@ export class PaddleSubscriptionProvider implements SubscriptionProvider {
   }
   // Paddle's PATCH replaces the whole item list: every write below sends every
   // item it keeps, including storage and compute packs it is not changing.
-  async changePlan(input: Parameters<SubscriptionProvider['changePlan']>[0]) {
+  async changePlan(input: Parameters<SubscriptionProvider['changePlan']>[0] & { preview?: boolean }): Promise<any> {
     const plan = await this.items(input.plan, input.seats);
     const current = await this.request(`/subscriptions/${encodeURIComponent(input.subscriptionId)}`, 'GET');
     const catalog = await this.catalog();
     const items = [...plan, ...packItems(catalog, current.items)];
-    if (sameItems(current.items, items)) return { id: input.subscriptionId };
+    if (sameItems(current.items, items)) return input.preview ? NOTHING_CHANGES : { id: input.subscriptionId };
     // A plan added to packs that were ending keeps the subscription.
-    if (packsEnding(catalog, current)) await this.keep(input.subscriptionId);
-    return this.request(`/subscriptions/${encodeURIComponent(input.subscriptionId)}`, 'PATCH', {
-      items, proration_billing_mode: 'prorated_next_billing_period',
-    });
+    if (packsEnding(catalog, current) && !input.preview) await this.keep(input.subscriptionId);
+    if (input.preview) return this.preview(input.subscriptionId, items);
+    return this.request(`/subscriptions/${encodeURIComponent(input.subscriptionId)}`, 'PATCH', { items, ...CHARGE_NOW });
   }
   async cancelAtPeriodEnd(input: Parameters<SubscriptionProvider['cancelAtPeriodEnd']>[0]) {
     const current = await this.request(`/subscriptions/${encodeURIComponent(input.subscriptionId)}`, 'GET');
     if (current.scheduled_change?.action === 'cancel' || current.status === 'canceled') return { id: input.subscriptionId };
     return this.request(`/subscriptions/${encodeURIComponent(input.subscriptionId)}/cancel`, 'POST', { effective_from: 'next_billing_period' });
   }
-  async updateSeats(input: Parameters<SubscriptionProvider['updateSeats']>[0]) {
+  async updateSeats(input: Parameters<SubscriptionProvider['updateSeats']>[0] & { preview?: boolean }): Promise<any> {
     const subscription = await this.request(`/subscriptions/${encodeURIComponent(input.subscriptionId)}`, 'GET');
     const catalog = await this.catalog();
     if (!catalog || !subscription.items?.some((item: any) => item.price?.id === catalog.teamBasePriceId))
@@ -116,10 +115,9 @@ export class PaddleSubscriptionProvider implements SubscriptionProvider {
       .includes(item.price?.id)))
       throw new BillingRequestRejected('Paddle subscription has unexpected items; reconcile before changing seats');
     const items = [...await this.items('team', input.seats), ...packItems(catalog, subscription.items)];
-    if (sameItems(subscription.items, items)) return { id: input.subscriptionId };
-    return this.request(`/subscriptions/${encodeURIComponent(input.subscriptionId)}`, 'PATCH', {
-      items, proration_billing_mode: 'prorated_next_billing_period',
-    });
+    if (sameItems(subscription.items, items)) return input.preview ? NOTHING_CHANGES : { id: input.subscriptionId };
+    if (input.preview) return this.preview(input.subscriptionId, items);
+    return this.request(`/subscriptions/${encodeURIComponent(input.subscriptionId)}`, 'PATCH', { items, ...CHARGE_NOW });
   }
   /** Withdraws a scheduled cancellation, alone in its PATCH as Paddle requires. */
   async resumeSubscription(input: { subscriptionId: string; idempotencyKey: string }) {
@@ -132,33 +130,68 @@ export class PaddleSubscriptionProvider implements SubscriptionProvider {
   /** Team seats beside a gifted Team: the seat line of a subscription with no
    * plan of its own, kept with its packs. A plan's seats go with the plan
    * (updateSeats). */
-  async updateAddOnSeats(input: { subscriptionId: string; extraSeats: number; idempotencyKey: string }) {
-    return this.updatePacks('seats', input.subscriptionId, input.extraSeats);
+  async updateAddOnSeats(input: { subscriptionId: string; extraSeats: number; idempotencyKey: string; preview?: boolean }) {
+    return this.updatePacks('seats', input.subscriptionId, input.extraSeats, input.preview);
   }
-  async updateStoragePacks(input: Parameters<SubscriptionProvider['updateStoragePacks']>[0]) {
-    return this.updatePacks('storage', input.subscriptionId, input.storagePacks);
+  async updateStoragePacks(input: Parameters<SubscriptionProvider['updateStoragePacks']>[0] & { preview?: boolean }) {
+    return this.updatePacks('storage', input.subscriptionId, input.storagePacks, input.preview);
   }
   async updateComputePacks(input: Parameters<SubscriptionProvider['updateComputePacks']>[0]) {
     return this.updatePacks('compute', input.subscriptionId, input.computePacks);
   }
-  /** A one-time charge on the subscription, billed now to its saved payment
-   * method: a non-catalog price of the compute pack product carrying the
-   * top-up's id, so its transaction can be found again (findComputeTopUp).
-   * A declined payment changes nothing (`prevent_change`). */
-  async chargeComputeTopUp(input: { subscriptionId: string; topUpId: string; amountCents: number }) {
+  /** The items of a one-time purchase of credit packs: a non-catalog price of
+   * the compute pack product carrying the purchase's id, so its transaction
+   * can be found again (findComputeTopUp). Tax-exclusive like every catalog
+   * price: a $10 pack is $10 of credit, and tax is added on top. */
+  private async creditPackItems(input: { topUpId: string; packs: number; unitCents: number }) {
     const catalog = await this.catalog();
     if (!catalog?.computePackProductId) throw new BillingRequestRejected('the Paddle compute pack product is not configured');
-    if (!Number.isSafeInteger(input.amountCents) || input.amountCents < 100) throw new BillingRequestRejected('invalid top-up amount');
+    if (!Number.isSafeInteger(input.unitCents) || input.unitCents < 100) throw new BillingRequestRejected('invalid pack price');
+    if (!Number.isSafeInteger(input.packs) || input.packs < 1 || input.packs > 1000) throw new BillingRequestRejected('invalid pack count');
+    return [{ quantity: input.packs, price: { product_id: catalog.computePackProductId, name: `$${input.unitCents / 100} credit pack`,
+      description: `Credit pack ${input.topUpId}`, tax_mode: 'external',
+      unit_price: { amount: String(input.unitCents), currency_code: 'USD' }, custom_data: { karmax_topup: input.topUpId } } }];
+  }
+  /** A one-time charge on the subscription, billed now to its saved payment
+   * method. A declined payment changes nothing (`prevent_change`). */
+  async chargeComputeTopUp(input: { subscriptionId: string; topUpId: string; amountCents: number; packs?: number }) {
+    const packs = input.packs ?? 1;
+    if (!Number.isSafeInteger(input.amountCents) || input.amountCents < 100 || input.amountCents % packs) throw new BillingRequestRejected('invalid top-up amount');
     return this.request(`/subscriptions/${encodeURIComponent(input.subscriptionId)}/charge`, 'POST', {
       effective_from: 'immediately', on_payment_failure: 'prevent_change',
-      items: [{ quantity: 1, price: { product_id: catalog.computePackProductId, name: 'Compute top-up',
-        description: `Compute top-up ${input.topUpId}`, tax_mode: 'account_setting',
-        unit_price: { amount: String(input.amountCents), currency_code: 'USD' }, custom_data: { karmax_topup: input.topUpId } } }],
+      items: await this.creditPackItems({ topUpId: input.topUpId, packs, unitCents: input.amountCents / packs }),
     });
+  }
+  /** What such a charge would come to now, tax included (nothing is charged). */
+  async previewComputeTopUp(input: { subscriptionId: string; packs: number; unitCents: number }): Promise<BillingPreview> {
+    const result = await this.request(`/subscriptions/${encodeURIComponent(input.subscriptionId)}/charge/preview`, 'POST', {
+      effective_from: 'immediately', on_payment_failure: 'prevent_change',
+      items: await this.creditPackItems({ topUpId: 'preview', packs: input.packs, unitCents: input.unitCents }),
+    });
+    return previewOf(result);
+  }
+  /** A checkout of its own for credit packs, for an organization with no
+   * subscription to charge (a gifted plan alone), or whose bank wants the
+   * payer present: Paddle shows the tax before payment. */
+  async createCreditCheckout(input: { topUpId: string; packs: number; unitCents: number; successUrl: string; customerId?: string }) {
+    const checkout = checkoutUrl(input.successUrl);
+    const transaction = await this.request('/transactions', 'POST', { items: await this.creditPackItems(input), collection_mode: 'automatic',
+      ...(input.customerId ? { customer_id: input.customerId } : {}),
+      custom_data: { karmax_topup: input.topUpId }, checkout: { url: checkout.toString() } });
+    if (!transaction?.id || !/^txn_[a-zA-Z0-9]+$/.test(transaction.id))
+      throw new Error('Paddle returned an invalid transaction; reconcile before retrying');
+    checkout.searchParams.set('_ptxn', transaction.id);
+    return { id: String(transaction.id), url: checkout.toString() };
+  }
+  /** Where a purchase's checkout stands. */
+  async findCreditCheckout(input: { transactionId: string; topUpId: string }): Promise<CreditPayment | { absent: true } | null> {
+    const transaction = await this.request(`/transactions/${encodeURIComponent(input.transactionId)}`, 'GET');
+    if (transaction?.custom_data?.karmax_topup !== input.topUpId) return null;
+    return paymentOf(transaction);
   }
   /** The subscription's one-time charge carrying `topUpId`, read from its
    * transactions since the top-up was asked for. */
-  async findComputeTopUp(input: { subscriptionId: string; topUpId: string; since: number }) {
+  async findComputeTopUp(input: { subscriptionId: string; topUpId: string; since: number }): Promise<CreditPayment | { absent: true } | null> {
     const config = await this.source();
     const base = config.environment === 'sandbox' ? 'https://sandbox-api.paddle.com' : 'https://api.paddle.com';
     let next: string | null = `/transactions?subscription_id=${encodeURIComponent(input.subscriptionId)}&origin=subscription_charge`
@@ -168,7 +201,8 @@ export class PaddleSubscriptionProvider implements SubscriptionProvider {
       const result = await this.request(next, 'GET', undefined, true);
       if (!Array.isArray(result.data)) throw new Error('Paddle returned invalid transactions');
       matches.push(...result.data.filter((transaction: any) => (transaction.items ?? []).some((item: any) =>
-        item.price?.custom_data?.karmax_topup === input.topUpId || item.price?.description === `Compute top-up ${input.topUpId}`)));
+        item.price?.custom_data?.karmax_topup === input.topUpId || item.price?.description === `Compute top-up ${input.topUpId}`
+        || item.price?.description === `Credit pack ${input.topUpId}`)));
       next = result.meta?.pagination?.has_more ? result.meta.pagination.next : null;
       if (next) {
         const url = new URL(next, base);
@@ -178,16 +212,64 @@ export class PaddleSubscriptionProvider implements SubscriptionProvider {
     }
     if (next || matches.length > 1) return null;
     if (!matches.length) return { absent: true } as const;
-    const transaction = matches[0];
-    // A past-due charge is declined for now, but Paddle may still collect it:
-    // it stays open, so its credit is given should it be paid after all.
-    const state = ['completed', 'paid'].includes(transaction.status) ? 'paid' as const
-      : transaction.status === 'canceled' ? 'failed' as const : transaction.status === 'past_due' ? 'declined' as const : 'pending' as const;
-    return { state, transactionId: String(transaction.id) };
+    return paymentOf(matches[0]);
+  }
+  /** What the subscription's next bill will be: its date, lines and tax. */
+  async nextBill(input: { subscriptionId: string }): Promise<NextBill | null> {
+    const subscription = await this.request(`/subscriptions/${encodeURIComponent(input.subscriptionId)}?include=next_transaction`, 'GET');
+    const next = subscription.next_transaction;
+    if (!subscription.next_billed_at || !next?.details?.totals || subscription.status === 'canceled') return null;
+    return { at: Date.parse(subscription.next_billed_at), currency: String(next.details.totals.currency_code ?? 'USD'),
+      ...totalsOf(next.details.totals),
+      lines: (next.details.line_items ?? []).map((line: any) => ({ name: String(line.product?.name ?? line.price?.name ?? line.price?.description ?? 'Item'),
+        quantity: Number(line.quantity) || 1, ...totalsOf(line.totals ?? {}),
+        ...(line.proration ? { prorated: true } : {}) })) };
+  }
+  /** The transaction a past-due subscription owes, to pay at checkout. */
+  async pastDueTransaction(input: { subscriptionId: string }): Promise<string | null> {
+    const owed = await this.request(`/transactions?subscription_id=${encodeURIComponent(input.subscriptionId)}&status=past_due&per_page=10`,
+      'GET', undefined, true);
+    const latest = (Array.isArray(owed.data) ? owed.data : []).filter((transaction: any) => /^txn_[a-zA-Z0-9]+$/.test(String(transaction.id)))
+      .sort((a: any, b: any) => Date.parse(b.created_at) - Date.parse(a.created_at))[0];
+    if (latest) return String(latest.id);
+    const update = await this.request(`/subscriptions/${encodeURIComponent(input.subscriptionId)}/update-payment-method-transaction`, 'GET');
+    return update?.id && /^txn_[a-zA-Z0-9]+$/.test(String(update.id)) ? String(update.id) : null;
+  }
+  /** A checkout link for one transaction of this account (`_ptxn`). */
+  checkoutLink(transactionId: string, successUrl: string): string {
+    const url = checkoutUrl(successUrl);
+    url.searchParams.set('_ptxn', transactionId);
+    return url.toString();
+  }
+  /** Removes the monthly compute pack line (sold before packs became one-time
+   * credit) without a charge or a credit (`do_not_bill`): the period it was
+   * paid for keeps its credit (wiki features/managed-compute § Retired monthly
+   * packs). A subscription left with nothing ends when its period does.
+   * Re-reads first, so a second call after an uncertain one changes nothing. */
+  async removeMonthlyComputePacks(input: { subscriptionId: string }): Promise<{ removed: number; ending: boolean }> {
+    const catalog = await this.catalog();
+    if (!catalog?.computePackPriceId) return { removed: 0, ending: false };
+    const subscription = await this.request(`/subscriptions/${encodeURIComponent(input.subscriptionId)}`, 'GET');
+    if (!Array.isArray(subscription.items)) throw new BillingRequestRejected('Paddle returned no subscription items');
+    const packs = packCount(catalog.computePackPriceId, subscription.items);
+    if (!packs || subscription.status === 'canceled' || subscription.scheduled_change?.action === 'cancel')
+      return { removed: 0, ending: subscription.scheduled_change?.action === 'cancel' || subscription.status === 'canceled' };
+    const items = subscription.items.filter((item: any) => item.price?.id !== catalog.computePackPriceId)
+      .map((item: any) => ({ price_id: String(item.price.id), quantity: Number(item.quantity) }));
+    if (!items.length) {
+      await this.request(`/subscriptions/${encodeURIComponent(input.subscriptionId)}/cancel`, 'POST', { effective_from: 'next_billing_period' });
+      return { removed: packs, ending: true };
+    }
+    await this.request(`/subscriptions/${encodeURIComponent(input.subscriptionId)}`, 'PATCH', { items, proration_billing_mode: 'do_not_bill' });
+    return { removed: packs, ending: false };
+  }
+  /** What an item change would cost now and on the next bill (nothing changes). */
+  private async preview(subscriptionId: string, items: Array<{ price_id: string; quantity: number }>): Promise<BillingPreview> {
+    return previewOf(await this.request(`/subscriptions/${encodeURIComponent(subscriptionId)}/preview`, 'PATCH', { items, ...CHARGE_NOW }));
   }
   /** Sets one kind of pack's quantity (or the seats beside a gifted Team),
    * keeping every other item as it is. */
-  private async updatePacks(kind: 'storage' | 'compute' | 'seats', subscriptionId: string, packs: number) {
+  private async updatePacks(kind: 'storage' | 'compute' | 'seats', subscriptionId: string, packs: number, preview = false): Promise<any> {
     const catalog = await this.catalog();
     if (!catalog) throw new BillingRequestRejected('Paddle prices are not configured');
     const pack = kind === 'storage' ? catalog.storagePackPriceId : kind === 'compute' ? catalog.computePackPriceId : catalog.teamSeatPriceId;
@@ -209,13 +291,12 @@ export class PaddleSubscriptionProvider implements SubscriptionProvider {
     const ending = packsEnding(catalog, subscription);
     // Packs alone end with the last one, when the period paid for ends (as
     // Cancel does: Paddle has no empty subscription); adding one back keeps it.
-    if (!items.length) return ending ? { id: subscriptionId }
+    if (!items.length) return preview ? NOTHING_CHANGES : ending ? { id: subscriptionId }
       : this.request(`/subscriptions/${encodeURIComponent(subscriptionId)}/cancel`, 'POST', { effective_from: 'next_billing_period' });
-    if (ending) await this.keep(subscriptionId);
-    if (sameItems(subscription.items, items)) return { id: subscriptionId };
-    return this.request(`/subscriptions/${encodeURIComponent(subscriptionId)}`, 'PATCH', {
-      items, proration_billing_mode: 'prorated_next_billing_period',
-    });
+    if (ending && !preview) await this.keep(subscriptionId);
+    if (sameItems(subscription.items, items)) return preview ? NOTHING_CHANGES : { id: subscriptionId };
+    if (preview) return this.preview(subscriptionId, items);
+    return this.request(`/subscriptions/${encodeURIComponent(subscriptionId)}`, 'PATCH', { items, ...CHARGE_NOW });
   }
   /** Removes the end that removing the last pack scheduled. Paddle takes that
    * change only on its own ("cannot combine updating scheduled_change with
@@ -385,6 +466,73 @@ export class PaddleSubscriptionProvider implements SubscriptionProvider {
       throw error;
     }
   }
+}
+
+/** Every change to what a subscription bills is charged (or credited) at
+ * once, prorated, and a declined payment leaves the subscription as it was:
+ * nothing waits for the next bill (wiki reviews/2026-12-05-dharmaartha-billing
+ * DB-1). */
+const CHARGE_NOW = { proration_billing_mode: 'prorated_immediately', on_payment_failure: 'prevent_change' } as const;
+
+/** Money as Paddle states it: cents, tax apart. */
+export interface BillingTotals { subtotalCents: number; taxCents: number; totalCents: number }
+
+/** What a change would cost (DB-3): now, credited, and on the next bill. */
+export interface BillingPreview {
+  /** Charged at once; null when nothing is. */
+  now: BillingTotals | null;
+  /** Credited for time already paid (a removal). */
+  creditCents: number;
+  next: (BillingTotals & { at: number }) | null;
+  currency: string;
+}
+
+const NOTHING_CHANGES: BillingPreview = { now: null, creditCents: 0, next: null, currency: 'USD' };
+
+export interface NextBill extends BillingTotals {
+  at: number;
+  currency: string;
+  lines: Array<BillingTotals & { name: string; quantity: number; prorated?: boolean }>;
+}
+
+/** A purchase's payment as Paddle's transaction shows it. */
+export interface CreditPayment {
+  state: 'paid' | 'pending' | 'declined' | 'failed' | 'open';
+  transactionId: string;
+  taxCents?: number;
+  totalCents?: number;
+}
+
+function cents(value: unknown): number {
+  const n = Number(value);
+  return Number.isFinite(n) ? Math.round(n) : 0;
+}
+
+function totalsOf(totals: any): BillingTotals {
+  return { subtotalCents: cents(totals?.subtotal), taxCents: cents(totals?.tax), totalCents: cents(totals?.total ?? totals?.grand_total) };
+}
+
+function previewOf(result: any): BillingPreview {
+  const now = result?.immediate_transaction?.details?.totals;
+  const next = result?.next_transaction?.details?.totals;
+  const summary = result?.update_summary;
+  return { now: now && cents(now.total) ? totalsOf(now) : null,
+    creditCents: summary?.result?.action === 'credit' ? cents(summary.result.amount) : 0,
+    next: next && result?.next_billed_at ? { ...totalsOf(next), at: Date.parse(result.next_billed_at) } : null,
+    currency: String(now?.currency_code ?? next?.currency_code ?? 'USD') };
+}
+
+/** A past-due charge is declined for now, but Paddle may still collect it:
+ * it stays open, so its credit is given should it be paid after all. A
+ * checkout not yet paid (draft, ready) is `open`. */
+function paymentOf(transaction: any): CreditPayment {
+  const status = String(transaction.status);
+  const state = ['completed', 'paid'].includes(status) ? 'paid' as const
+    : status === 'canceled' ? 'failed' as const : status === 'past_due' ? 'declined' as const
+      : ['draft', 'ready'].includes(status) ? 'open' as const : 'pending' as const;
+  const totals = transaction.details?.totals;
+  return { state, transactionId: String(transaction.id),
+    ...(state === 'paid' && totals ? { taxCents: cents(totals.tax), totalCents: cents(totals.grand_total ?? totals.total) } : {}) };
 }
 
 function packCount(pack: string, items: any[]): number {

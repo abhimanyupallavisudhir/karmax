@@ -10,12 +10,14 @@ import { continuedReply } from '../domain/forks.js';
 import { applicableSubTaskActions, reviewedBy } from '../domain/sub-task-responses.js';
 import { assertMessageForms } from '../domain/message-forms.js';
 import { readWorldFilePrefix } from '../world/file-prefix.js';
+import { writeWorldStream } from '../world/stream-to-world.js';
+import { GENERATION_REFERENCE_MAX_BYTES, GENERATION_REQUEST_MAX_BYTES } from '../domain/generation-limits.js';
 import { startJob, jobStatuses, describeJobs, listJobs, stopJobs, MAX_JOB_NAME } from '../world/jobs.js';
 import { ACTIONS_REPOSITORY, PLATFORM_API_CATALOG } from '../platform/catalog.js';
 import { updateTodos } from '../platform/todo-tool.js';
 import { openAgentTodosNote, type TodoItem } from '../domain/todos.js';
 import {
-  PLATFORM_REQUEST_BODY_SCHEMA, PRIORITY_NAMES, AGENT_ROLE_NAMES, CREATE_TASK_GRANTS, REQUEST_FOR_TASK, PERMISSION_ROUTING, WITHDRAW_PERMISSION_REQUEST, WITHDRAW_ASK, ASK_ONCE,
+  PLATFORM_REQUEST_BODY_SCHEMA, PRIORITY_NAMES, AGENT_ROLE_NAMES, CREATE_TASK_GRANTS, REQUEST_FOR_TASK, PERMISSION_ROUTING, WITHDRAW_PERMISSION_REQUEST, WITHDRAW_ASK, ASK_ONCE, TURN_CREDENTIALS,
   QUEUE_TASK_DESCRIPTION, queuedTaskReply,
   compactSearch, compactOrganizationSearch, compactTags, normalizeRequestBody, platformRequestPathError,
   FIELDS_PARAMETER, UNSTARTED_TASK_READ, agentPlatformResponse, agentTaskView,
@@ -29,6 +31,9 @@ import { IMPORT_TASK_BRANCH, LIST_TASK_FILES, READ_TASK_FILE, SEARCH_TASK_FILES,
 import { HISTORY_KIND, HISTORY_TASK, READ_HISTORY, SEARCH_HISTORY, historyRoute, historyToolAnswer } from '../domain/task-history.js';
 import { CLOUD_WORLD_PROVIDERS, COMPUTER_ROUTE_DESCRIPTION, computerRouteQuery, isComputerless } from '../domain/computer.js';
 import { NO_COMPUTER_MESSAGE } from '../world/none.js';
+import { ATTENTION_REPORT_DESCRIPTION, attentionReportPath } from '../domain/attention.js';
+import { METRICS_REPORT_DESCRIPTION, metricsReportPath } from '../domain/metrics.js';
+import { isAuthorizerSelector } from '../domain/authorizer.js';
 import { PERSON_BROWSER_DESCRIPTION, PERSON_BROWSER_PARAMETERS, PERSON_BROWSER_SHOTS, PERSON_BROWSER_UPLOAD_MAX_BYTES, uploadMediaType } from '../domain/person-browser-tool.js';
 
 /** The longest a single wait may last: a week, after which a parked world may hibernate. */
@@ -46,8 +51,6 @@ export interface ToolSchema {
 }
 
 const MAX_OUTPUT = 12_000;
-/** generate: input images read from the world, at most this large. */
-const MEDIA_REFERENCE_MAX_BYTES = 20_000_000;
 /** generate: how often a waiting video is polled (tests shorten it). */
 const mediaPollMs = () => Number(process.env.KARMAX_MEDIA_POLL_MS) || 15_000;
 const MEDIA_EXTENSIONS: Record<string, string> = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif',
@@ -87,7 +90,7 @@ const NEW_AGENTS_PARAMETER = {
   type: 'array',
   maxItems: 8,
   description: 'Agents to call in: {provider, model?, effort?, prompt? (its instructions), resumeFrom? ({taskId, role?}: ' +
-    'fork that task agent, role default do; forking an Avatār you may call gives the agent its authorization)}.',
+    'fork that task agent, role default do; forking an Authorizer you may call gives the agent its authorization)}.',
   items: {
     type: 'object',
     properties: {
@@ -185,14 +188,14 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
     name: 'create_sub_task',
     description:
       'Delegate to a child task. It branches off your current work and merges back into YOUR branch (not main), and YOU are its confirmer: when it reaches Review or gets stuck it will raise to you (surfaced as a message) and you answer with respond_to_sub_task. It starts when your current turn ends, and first saves this task\'s writable project data for it to start from: stop anything writing into it (a server, a job, an open SQLite database) before you call it, or the save fails and no sub-task is created. You manage your children to completion before you finish. '
-      + 'It runs your agent on a computer like yours (your own Computer: provider and size) unless `params` choose others: create_task\'s task-form fields, e.g. {"agent:do": {"provider": "codex", "model": "gpt-6.2-sol", "effort": "high"}}, {"agent:do": {"avatarId": "…"}} or {"computer": {"cpu": 2, "memoryMb": 4096, "diskGb": 30}} (the sizes it names, over yours; "provider": "any" lets the platform pick whichever connected or managed computer fits and has room, a named provider such as "aws" pins it). Only the agent fields and the computer can be set; the branch and project stay yours. It acts with your authority, including whatever you are granted later, so there is nothing to grant it. An invalid or unavailable choice is refused and nothing is created. '
+      + 'It runs your agent on a computer like yours (your own Computer: provider and size) unless `params` choose others: create_task\'s task-form fields, e.g. {"agent_do": {"provider": "codex", "model": "gpt-6.2-sol", "effort": "high"}}, {"agent_do": {"avatarId": "…"}} or {"computer": {"cpu": 2, "memoryMb": 4096, "diskGb": 30}} (the sizes it names, over yours; "provider": "any" lets the platform pick whichever connected or managed computer fits and has room, a named provider such as "aws" pins it). Only the agent fields and the computer can be set; the branch and project stay yours. `agent_do` is the task form\'s `agent:do` field: write it without the colon (some models cannot write a key that holds one). It acts with your authority, including whatever you are granted later, so there is nothing to grant it. An invalid or unavailable choice is refused and nothing is created. '
       + 'With `draft: true` it is saved now and not started, and its task id returned: start it later with queue_task (people can also start it from your Sub-tasks). It then branches off your work as it is at that moment. Plan many sub-tasks as drafts and start them in batches when they should not all run at once (e.g. a cloud provider\'s machine limits).',
     parameters: {
       type: 'object',
       properties: {
         title: { type: 'string' },
         prompt: { type: 'string' },
-        params: { type: 'object', description: 'Task-form agent fields (e.g. "agent:do") and "computer" for the child, as in create_task; omit to run your agent on a computer like yours.' },
+        params: { type: 'object', description: 'Task-form agent fields ("agent_do", the form\'s agent:do) and "computer" for the child, as in create_task; omit to run your agent on a computer like yours.' },
         draft: { type: 'boolean', description: 'Save it without starting it; start it later with queue_task.' },
       },
       required: ['title', 'prompt'],
@@ -254,7 +257,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
     name: 'pause',
     description:
       'End your turn to wait — for durable jobs, a real-world event (CI, a deploy, a set time), or an answer — and be resumed when every listed job has finished, when a message arrives, or after `minutes`, whichever comes first. Without jobs it is a timed pause; list every job that is still running, or the paused world could freeze it. You are resumed with each job\'s exit code and last output. ' +
-      'To ask a question and wait for the answer, set needs_input with the question in `message` (or as your final response) and omit `minutes`: it goes to whoever answers this task\'s questions (for a sub-task, its parent; else its Responder or the person), the task shows Needs input, and you are resumed with the answer. With `minutes` too, you carry on without the answer once they pass; the question stays open. ' + ASK_ONCE + ' This is the way to ask: a turn that ends without an ask (or escalate_to_human, a raise, a question form) goes to Review, and a question asked only in prose is never answered. A message or a sub-task\'s news that wakes you mid-pause does not end a pause that is not an ask: if you end that turn without another pause, open_pr or an ask, it goes on to its deadline. After calling it, end your turn.',
+      'To ask a question and wait for the answer, set needs_input with the question in `message` (or as your final response) and omit `minutes`: it goes to whoever answers this task\'s questions (for a sub-task, its parent; else its Responder or the person), the task shows Needs input, and you are resumed with the answer. With `minutes` too, you carry on without the answer once they pass; the question stays open. ' + ASK_ONCE + ' This is the way to ask: a turn that ends without an ask (or escalate_to_human, a raise, a question form) goes to Review, and a question asked only in prose is never answered. A message or a sub-task\'s news that wakes you mid-pause does not end a pause that is not an ask: if you end that turn without another pause, an ask or open_pr without a branch, it goes on to its deadline (opening one branch\'s pull request does not end it). After calling it, end your turn.',
     parameters: {
       type: 'object',
       properties: {
@@ -462,7 +465,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
     parameters: { type: 'object', properties: {} },
   },
   {
-    name: 'request_connection', description: 'Request access to an app for this task. Prefer a native MCP server: pass mcp as its MCP Registry name (e.g. com.example/gmail, find one with GET /api/mcp/registry?search=) or its public HTTPS URL; Google’s own Workspace servers, not in the Registry, are https://gmailmcp.googleapis.com/mcp/v1 (likewise drivemcp, calendarmcp, docsmcp, sheetsmcp, slidesmcp, chatmcp, tasksmcp). Use toolkit (a Composio slug such as gmail or googlecalendar) only as the fallback when no suitable remote MCP server exists. The user allows an account they already connected or signs in; a Connect button appears in this task and it resumes automatically. Continue independent work; you may end your turn while it is pending, and the task resumes once it is connected. Reuse accounts from list_connections. When one falls short (the provider refuses for a missing permission or scope, or access was withdrawn), pass reconnect as its connection id instead, with why naming what is missing: its owner signs in again and the same account gets the new sign-in. A sign-in that did not finish keeps its card in the task for another try: do not request the app again because an attempt expired (a repeat only refreshes that card, answered refreshed: true). By app, tavya picks the account: this task\'s own, then its person\'s, then the project\'s, and only if none of those another member\'s that they show their organization; a person\'s own account is allowed by that person (or their Avatār) alone. Pass connection as an account id from list_connections only when you mean that very account.' + ' ' + ASK_ONCE,
+    name: 'request_connection', description: 'Request access to an app for this task. Prefer a native MCP server: pass mcp as its MCP Registry name (e.g. com.example/gmail, find one with GET /api/mcp/registry?search=) or its public HTTPS URL; Google’s own Workspace servers, not in the Registry, are https://gmailmcp.googleapis.com/mcp/v1 (likewise drivemcp, calendarmcp, docsmcp, sheetsmcp, slidesmcp, chatmcp, tasksmcp). Use toolkit (a Composio slug such as gmail or googlecalendar) only as the fallback when no suitable remote MCP server exists. The user allows an account they already connected or signs in; a Connect button appears in this task and it resumes automatically. Continue independent work; you may end your turn while it is pending, and the task resumes once it is connected. Reuse accounts from list_connections. When one falls short (the provider refuses for a missing permission or scope, or access was withdrawn), pass reconnect as its connection id instead, with why naming what is missing: its owner signs in again and the same account gets the new sign-in. A sign-in that did not finish keeps its card in the task for another try: do not request the app again because an attempt expired (a repeat only refreshes that card, answered refreshed: true). By app, tavya picks the account: this task\'s own, then its person\'s, then the project\'s, and only if none of those another member\'s that they show their organization; a person\'s own account is allowed by that person (or their Authorizer) alone. Pass connection as an account id from list_connections only when you mean that very account.' + ' ' + ASK_ONCE,
     parameters: { type: 'object', properties: { mcp: { type: 'string' }, toolkit: { type: 'string' }, reconnect: { type: 'string', description: 'A connection id from list_connections to have signed in again.' }, connection: { type: 'string', description: 'An account id from list_connections (a person’s, usable: false) to ask for that very account.' }, why: { type: 'string' } }, required: ['why'] },
   },
   {
@@ -484,7 +487,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   {
     name: 'list_credentials',
     description:
-      'List the accounts and other vault credentials this task is authorized to use, or with query search the whole vault, including items not granted yet (granted: false; get, fill or request them by item id and the human is asked). Query words match label, domains, username and tags, e.g. "aws" or "github totp". Returns non-secret metadata: item id, label, type, domains, username, stored field names, effective use/reveal policy. Search before concluding a credential is missing: a one-time-code seed is often its own item, such as "totp/aws", with no domains. Each item says whose it is (owner: the organization, a project, or a person — you: true when it is the person this task acts for). A person\'s own item is decided by that person (or their Avatār) alone: name it by item id only when you mean theirs; by site, the task\'s own person\'s, the project\'s and the organization\'s come before anyone else\'s.',
+      'List the accounts and other vault credentials this task is authorized to use, or with query search the whole vault, including items not granted yet (granted: false; get, fill or request them by item id and the human is asked). Query words match label, domains, username and tags, e.g. "aws" or "github totp". Returns non-secret metadata: item id, label, type, domains, username, stored field names, effective use/reveal policy. Search before concluding a credential is missing: a one-time-code seed is often its own item, such as "totp/aws", with no domains. Each item says whose it is (owner: the organization, a project, or a person — you: true when it is the person this task acts for). A person\'s own item is decided by that person (or their Authorizer) alone: name it by item id only when you mean theirs; by site, the task\'s own person\'s, the project\'s and the organization\'s come before anyone else\'s. An approval not used yet shows as `once` on its item (what it covers, and when).',
     parameters: {
       type: 'object',
       properties: {
@@ -495,7 +498,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   {
     name: 'request_credential',
     description:
-      `Ask for access to a credential in the user's vault (a site login, API key, SSH key, or .env bag) that list_credentials does not show, identified by item_id or the site's domain. Returns granted (proceed with fill_credential/get_credential), needs_approval or not_in_vault (a request is parked for the human and this turn may stop — ${BRAND} automatically resumes the task with the decision), or denied (do not re-ask). If a stored credential turns out to be WRONG (the site rejects it) and you cannot self-reset (recovery goes to the human's own inbox, not the agent mailbox), report it with kind: "reset" — the human fixes the item or sends the reset code, then ${BRAND} resumes the task. Prefer an app connection (request_connection) when the service offers one, and ask for reveal only when use cannot work: a revealed secret is sent to your model provider.` + ' ' + ASK_ONCE,
+      `Ask for access to a credential in the user's vault (a site login, API key, SSH key, or .env bag) that list_credentials does not show, identified by item_id or the site's domain. Returns granted (proceed with fill_credential/get_credential), needs_approval or not_in_vault (a request is parked for the human and this turn may stop — ${BRAND} automatically resumes the task with the decision), or denied (do not re-ask). If a stored credential turns out to be WRONG (the site rejects it) and you cannot self-reset (recovery goes to the human's own inbox, not the agent mailbox), report it with kind: "reset" — the human fixes the item or sends the reset code, then ${BRAND} resumes the task. Prefer an app connection (request_connection) when the service offers one, and ask for reveal only when use cannot work: a revealed secret is sent to your model provider.` + ' ' + TURN_CREDENTIALS + ' ' + ASK_ONCE,
     parameters: {
       type: 'object',
       properties: {
@@ -728,14 +731,14 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
       type: 'object',
       properties: {
         project_id: { type: 'string' },
-        title: { type: 'string' },
+        title: { type: 'string', description: 'Optional. A title given is kept: nothing renames it. Omitted, the task is named by its prompt\'s first line (a fork with no prompt: "Fork of #3: <its title>"). Rename any task later with PATCH /api/tasks/:id/title.' },
         prompt: { type: 'string' },
         workflow: { type: 'string' },
         wiki_context: { type: 'array', items: { type: 'string' } },
         draft: { type: 'boolean' },
         priority: { type: 'string', enum: [...PRIORITY_NAMES] },
         tags: { type: 'array', items: { type: 'string' } },
-        params: { type: 'object', description: 'Full task-form field values for the workflow. Its "computer" is {provider?, cpu?, memoryMb?, diskGb?, region?: "eu"|"us", flavor?, network?}: provider "any" (the usual default) picks a computer that fits and has room; a named provider pins it. network {"basic": true} says basic internet (package registries, Git hosts, AI and cloud APIs) is enough, so "any" may also use computers limited to those; {"unrestricted": false, "allowDomains": [...]} is an allowlist.' },
+        params: { type: 'object', description: 'Full task-form field values for the workflow. Agent fields are "agent_do", "agent_responder", "agent_confirm", … (the form\'s agent:do, agent:responder, …; either spelling, the colon-free one for models that cannot write a colon in a key). Its "computer" is {provider?, cpu?, memoryMb?, diskGb?, region?: "eu"|"us", flavor?, network?}: provider "any" (the usual default) picks a computer that fits and has room; a named provider pins it. network {"basic": true} says basic internet (package registries, Git hosts, AI and cloud APIs) is enough, so "any" may also use computers limited to those; {"unrestricted": false, "allowDomains": [...]} is an allowlist.' },
         authorization: {
           type: 'object',
           properties: {
@@ -802,6 +805,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
           status: { type: 'string', enum: ['todo', 'working', 'blocked', 'done', 'dropped'], description: 'work only: Not started, Working, Blocked (with waits_on and/or note), Done, Dropped (with note: why).' },
           note: { type: 'string', description: 'Blocked: on what; Dropped: why. One line.' },
           waits_on: { type: 'string', description: 'Blocked: the Needs-you item (its id, e.g. "connection:…") or the task ("#12") it waits on.' },
+          task: { type: 'string', description: 'work: the task doing it (#12 or its id); its end closes the item.' },
           group: { type: 'string', description: 'info only: a sub-section, e.g. "Trade-offs".' },
           done: { type: 'boolean', description: 'you: ticked. work: same as status done.' },
           delete: { type: 'boolean' },
@@ -812,14 +816,18 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   },
   {
     name: 'read_notes',
-    description: 'Read a task\'s Notes: its agent\'s working memory (plan, open threads, decisions, how-tos), the wiki page tasks/<num>/notes of its project, always as the main wiki has it. Returns the markdown and its revision (what a whole rewrite names). Defaults to your own task.',
-    parameters: { type: 'object', properties: { task: { type: 'string', description: 'A task id or its number in your project; omit for your own.' } } },
+    description: 'Read a task\'s Notes: an agent\'s working memory (plan, open threads, decisions, how-tos), the wiki page tasks/<num>/notes of its project (an agent called in with @ keeps its own, tasks/<num>/notes-agent-N), always as the main wiki has it. Returns the markdown, its revision (what a whole rewrite names) and the task\'s pages. Defaults to your own task and your own Notes.',
+    parameters: { type: 'object', properties: {
+      task: { type: 'string', description: 'A task id or its number in your project; omit for your own.' },
+      agent: { type: 'string', description: 'Whose Notes: do (the main agent) or agent-1, …; omit for your own.' },
+    } },
   },
   {
     name: 'update_notes',
-    description: 'Write your task\'s Notes, saved at once to the main wiki (no pull request; every version kept in its history; people read and can edit them too). Prefer edits: [{old, new}], each replacing text found exactly once in the Notes as they are now. To replace them whole, send content with base_revision (the revision you read; "" when there are none yet): refused if someone changed them since. Keep them what a fresh session needs (at most 64000 characters): the plan, every open thread with its task and what it waits on, decisions people made (who, when), how-tos.',
+    description: 'Write your task\'s Notes, saved at once to the main wiki (no pull request; every version kept in its history; people read and can edit them too). Prefer edits: [{old, new}], each replacing text found exactly once in the Notes as they are now. To replace them whole, send content with base_revision (the revision you read; "" when there are none yet): refused if someone changed them since. Keep in them what a fresh session would otherwise lose (at most 64000 characters): instructions, preferences and promises from people (who, when), facts to act on, the plan, open threads and why they wait.',
     parameters: { type: 'object', properties: {
       task: { type: 'string', description: 'Omit for your own task.' },
+      agent: { type: 'string', description: 'Whose Notes: do (the main agent) or agent-1, …; omit for your own.' },
       edits: { type: 'array', items: { type: 'object', properties: { old: { type: 'string' }, new: { type: 'string' } }, required: ['old', 'new'] } },
       content: { type: 'string', description: 'The whole Notes (markdown, no frontmatter).' },
       base_revision: { type: 'string' },
@@ -827,7 +835,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   },
   {
     name: 'long_running',
-    description: 'Switch your task to (or from) long-running mode: you then work from your Notes and the Status card, and when your session grows large or sits idle past its cache your next turn starts a fresh session given your Notes, the Status card, the last few exchanges word for word and the new messages, instead of one ever-growing session. Use it when the work spans days or many turns, or your context was compacted. Pass notes (your plan, open threads, decisions, how-tos, written from everything you know now) when switching on, unless you already keep them.',
+    description: 'Switch your task to (or from) long-running mode: you then work from your Notes and the Status card, and when your session grows large or sits idle past its cache your next turn starts a fresh session given your Notes, the Status card, the last few exchanges word for word and the new messages, instead of one ever-growing session. Use it when the work spans days or many turns, or your context was compacted. Pass notes when switching on, written from everything you know now (instructions, preferences and promises from people, facts to act on, the plan, open threads and why they wait), unless you already keep them.',
     parameters: { type: 'object', properties: {
       enabled: { type: 'boolean' },
       notes: { type: 'string', description: 'Your Notes in full (markdown); replaces any there.' },
@@ -1020,11 +1028,11 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   },
   {
     name: 'fork_agent',
-    description: 'Branch an attached agent into an independent new task/session, optionally with a different provider/model. Defaults to the source task branch and unpublished checkpoint, or its merge target after landing. Set base to another branch for normal project initialization. The source remains untouched. reauthorize=true starts the fork with the grants the source task ended with (authorization level/scope and approved vault credentials), checked against your own authority. Set at to a message\'s id (from get_conversation) to fork the agent as it was then instead of whole: at the end of the turn that said it or, for someone else\'s message, before it, sending that message again (message then replaces its text). draft=true saves the fork to edit and queue. The result\'s fork field says which reply it starts after, which messages it leaves out, and whether its files are from that point (files.exact) or later.',
+    description: 'Branch an attached agent into an independent new task/session. It runs on the source agent\'s provider, model and effort unless you name others. Defaults to the source task branch and unpublished checkpoint, or its merge target after landing. Set base to another branch for normal project initialization. The source remains untouched. reauthorize=true starts the fork with the grants the source task ended with (authorization level/scope and approved vault credentials), checked against your own authority. Set at to a message\'s id (from get_conversation) to fork the agent as it was then instead of whole: at the end of the turn that said it or, for someone else\'s message, before it, sending that message again (message then replaces its text). draft=true saves the fork to edit and queue. The result\'s fork field says which reply it starts after, which messages it leaves out, and whether its files are from that point (files.exact) or later.',
     parameters: {
       type: 'object',
       properties: {
-        task_id: { type: 'string' }, role: { type: 'string' }, title: { type: 'string' },
+        task_id: { type: 'string' }, role: { type: 'string' }, title: { type: 'string', description: 'Optional; default the first line of message, else "Fork of #N: <its title>".' },
         message: { type: 'string', description: 'Its first message; required unless at names someone else\'s message or draft is true.' },
         at: { type: 'string', description: 'Id of the message to fork at.' }, draft: { type: 'boolean' },
         base: { type: 'string', description: 'Starting branch; defaults to the source task branch, or its merge target after landing. Changing it excludes unpublished source state.' }, target: { type: 'string' }, authorization_profile: { type: 'string' }, reauthorize: { type: 'boolean' },
@@ -1063,10 +1071,10 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   {
     name: 'escalate_to_human',
     description:
-      'Ask named people, teams, or Avatārs for what only a person can give: an approval, a secret, an action in the real world, a personal decision. ' +
+      'Ask named people, teams, or Authorizers for what only a person can give: an approval, a secret, an action in the real world, a personal decision. ' +
       'For anything an agent could answer, ask with pause (needs_input, no minutes) instead; it goes to your task\'s usual input route (a sub-task\'s parent, else its Responder). ' +
       'This pauses your task at its exact stage and ends your turn. A reply resumes you, and the answer or question you end that turn with reaches them too. ' +
-      'Audience selectors: avatar:<task id>, user:<id>, @team:<slug>, @creator, @maintainers, @admins, @superadmins, @owners, @project, or @all. ' +
+      'Audience selectors: authorizer:<task id>, user:<id>, @team:<slug>, @creator, @maintainers, @admins, @superadmins, @owners, @project, or @all. ' +
       'Discover valid choices with platform_request(GET, "/api/agent/escalation-targets"). ' + ASK_ONCE,
     parameters: {
       type: 'object',
@@ -1077,7 +1085,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
           items: { type: 'string' },
           maxItems: 32,
           // Required, but checked by the platform, whose refusal lists who can be asked.
-          description: 'Required. Who to ask: person/team/Avatār selectors; any of them may answer.',
+          description: 'Required. Who to ask: person/team/Authorizer selectors; any of them may answer.',
         },
         message: {
           type: 'string',
@@ -1097,8 +1105,8 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
       'Notify a person only when you need them to do something; never for updates on your work. ' +
       'It leaves their list once they have read it: when you cannot go on without them, ask instead (pause with needs_input, or escalate_to_human). ' +
       'People (user:<id>, @team:<slug>, @creator, ' +
-      '@owners, @project, @maintainers, @admins, @all) and Avatārs (avatar:<task id>) are notified now; agents of this task ' +
-      '(agent:do for the main agent, agent:responder, agent:confirm, agent:agent-<n>) are called when your turn ends, in order. ' +
+      '@owners, @project, @maintainers, @admins, @all) and Authorizers (authorizer:<task id>) are notified now; agents of this task ' +
+      '(agent:do for the main agent, agent:responder, agent:confirm, agent:agent-<n>) are called when your turn ends, in order (at once where agents work at the same time: a working agent hears it live). ' +
       'The message is said in the task conversation. `agents` calls new agents in, after `to`; each becomes the next ' +
       'agent:agent-<n> (the returned message\'s `to` names them).',
     parameters: {
@@ -1118,7 +1126,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
       'Redirect a request you received but cannot answer yourself to people who can — the question you were asked as a ' +
       'Responder, or a request a sub-task routed to you (pass its task_id). A sub-task\'s credential, permission and app requests ' +
       'that came through you go to them with your note, the context they lack. The request waits for them instead; your own ' +
-      'work is not interrupted. Audience selectors as for notify (people, teams, Avatārs).',
+      'work is not interrupted. Audience selectors as for notify (people, teams, Authorizers).',
     parameters: {
       type: 'object',
       properties: {
@@ -1131,16 +1139,18 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   },
   {
     name: 'my_authorization',
-    description: 'What your authorization covers: level, projects/organization, the capabilities you hold and the exact ones you lack (ask for those with request_permission). Pass method and path to learn whether that platform_request would be allowed, and what to request if not, without making it. Pass capability (optionally with task_id for another task you can read, and project_id), avatar_id, or request (credential:<id>, spend:<id>, permission:<id>, authorization:<id>, elicitation:<card id>, confirmation:<task id>) with verb to get why it is allowed or refused, step by step, with what is missing and who could grant it. Check here before asking a person to do something for you.',
+    description: 'What your authorization covers: level, projects/organization, the capabilities you hold and the exact ones you lack (ask for those with request_permission). Pass method and path to learn whether that platform_request would be allowed, and what to request if not, without making it. Pass capability (optionally with task_id for another task you can read, and project_id), authorizer_id, or request (credential:<id>, spend:<id>, permission:<id>, authorization:<id>, elicitation:<card id>, confirmation:<task id>) with verb to get why it is allowed or refused, step by step, with what is missing and who could grant it. Check here before asking a person to do something for you.',
     parameters: {
       type: 'object',
       properties: {
         method: { type: 'string', enum: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'] },
         path: { type: 'string', description: 'A /api/... path, with its query string, as platform_request would call it.' },
         capability: { type: 'string', description: 'Explain this capability, e.g. task:edit or use-credential:item:<id>.' },
-        task_id: { type: 'string', description: 'With capability: explain it for this task (as its next turn holds it) instead of you. With avatar_id: whether this task may call it.' },
+        task_id: { type: 'string', description: 'With capability: explain it for this task (as its next turn holds it) instead of you. With authorizer_id: whether this task may call it.' },
         project_id: { type: 'string' },
-        avatar_id: { type: 'string', description: 'Explain whether you (or task_id) may call this Avatār in.' },
+        authorizer_id: { type: 'string', description: 'Explain whether you (or task_id) may call this Authorizer in.' },
+        authorized_agent_id: { type: 'string', description: 'An old name of authorizer_id.' },
+        avatar_id: { type: 'string', description: 'An old name of authorizer_id.' },
         request: { type: 'string', description: 'Explain who may decide this request: credential:<id>, spend:<id>, permission:<id>, authorization:<id>, elicitation:<card id> (an app\'s question) or confirmation:<task id> (a task waiting on a person).' },
         verb: { type: 'string', enum: ['approve', 'deny', 'dismiss'] },
       },
@@ -1150,7 +1160,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
     name: 'request_permission',
     description:
       `Request exact ${BRAND} capabilities and/or additional projectIds for this task. Project expansion retains existing projects and applies the task authorization in added projects. The request appears in Approval requests and is routed ` +
-      'to the selected tasks, people, teams, or Avatārs. ' + PERMISSION_ROUTING + 'Routing decides who is told: anyone who ' +
+      'to the selected tasks, people, teams, or Authorizers. ' + PERMISSION_ROUTING + 'Routing decides who is told: anyone who ' +
       'holds the requested capabilities across the expanded scope may approve it, told or not. Do not request wildcards. An approval or denial resumes the task. '
       + REQUEST_FOR_TASK + ' ' + ASK_ONCE,
     parameters: {
@@ -1171,7 +1181,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
           items: { type: 'string' },
           minItems: 1,
           maxItems: 32,
-          description: 'Task/person/team/Avatār selectors; any selected capable principal may decide. Omit to ask the nearest who can grant it.',
+          description: 'Task/person/team/Authorizer selectors; any selected capable principal may decide. Omit to ask the nearest who can grant it.',
         },
         reason: {
           type: 'string',
@@ -1228,6 +1238,26 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
     name: 'list_events',
     description: `Read durable ${BRAND} events for a task after an optional sequence number.`,
     parameters: { type: 'object', properties: { task_id: { type: 'string' }, since: { type: 'number' } }, required: ['task_id'] },
+  },
+  {
+    name: 'attention_report',
+    description: ATTENTION_REPORT_DESCRIPTION,
+    parameters: { type: 'object', properties: {
+      organization_id: { type: 'string', description: 'The organization (its id, as in your instructions).' },
+      days: { type: 'number', enum: [7, 30, 90], description: 'The period, ending today; default 30.' },
+      project_id: { type: 'string', description: 'Only this project.' },
+      person: { type: 'string', description: 'Only this person (user:<id>).' },
+    }, required: ['organization_id'] },
+  },
+  {
+    name: 'metrics_report',
+    description: METRICS_REPORT_DESCRIPTION,
+    parameters: { type: 'object', properties: {
+      organization_id: { type: 'string', description: 'The organization (its id, as in your instructions).' },
+      days: { type: 'number', enum: [1, 7, 30, 90], description: 'The period in UTC days, ending today, against as many before; default 7.' },
+      project_id: { type: 'string', description: 'Only this project.' },
+      incidents: { type: 'string', enum: ['open', 'all', 'none'], description: 'Threshold incidents to list: open (default), all of the last 30 days, or none.' },
+    }, required: ['organization_id'] },
   },
   {
     name: 'list_github_actions_runs',
@@ -1302,8 +1332,8 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   {
     name: 'open_pr',
     description:
-      'Do agents ONLY. Open (or refresh) this task\'s pull request and send its exact committed proposal to Review. Call this only as your final action after the requested work is truly complete, all intended files are committed, unwanted files are ignored or removed, and relevant tests pass. Ending a turn or asking a human for input does not open a PR. '
-      + 'Tasks allowing several branches: pass `branch` (committed; a repository\'s checkout name counts) to open that branch\'s pull request now and keep working: it is reviewed and lands on its own, and you are told if it needs a change (make it in that branch, commit, open_pr with the same branch again). Without `branch`, you are finished: pull requests already open take your latest commits and settle first, then every other branch with new work goes through ONE Review together and lands at once. So when separate pull requests are wanted (e.g. one per repository), open each with `branch` before finishing.',
+      'The task\'s main agent finishes with this: open (or refresh) this task\'s pull request and send its exact committed proposal to Review. Call this only as your final action after the requested work is truly complete, all intended files are committed, unwanted files are ignored or removed, and relevant tests pass. Ending a turn or asking a human for input does not open a PR. An agent called into the task says in its reply that its part is ready instead. '
+      + 'Tasks allowing several branches (any agent working on the change): pass `branch` (committed; a repository\'s checkout name counts) to open that branch\'s pull request now and keep working: it is reviewed and lands on its own, and you are told if it needs a change (make it in that branch, commit, open_pr with the same branch again). Without `branch`, you are finished: pull requests already open take your latest commits and settle first, then every other branch with new work goes through ONE Review together and lands at once. So when separate pull requests are wanted (e.g. one per repository), open each with `branch` before finishing.',
     parameters: {
       type: 'object',
       properties: {
@@ -1339,7 +1369,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   {
     name: 'confirm_decision',
     description:
-      'Confirm agents, or a Do agent explicitly asked by the workflow to perform final exact-candidate verification. Review the already-open proposal; do NOT keep building it in this turn. action: "confirm" (accept the candidate), "revise" (return specific repair feedback in `text`), or "reject" (require human Review when the workflow says so). Calling this ends your turn.',
+      'Your verdict, when the workflow asked this turn for one: a Reviewer\'s turn, or the main agent\'s final exact-candidate verification. Review the already-open proposal; do NOT keep building it in this turn. action: "confirm" (accept the candidate), "revise" (return specific repair feedback in `text`), or "reject" (require human Review when the workflow says so). Calling this ends your turn.',
     parameters: {
       type: 'object',
       properties: {
@@ -1419,13 +1449,15 @@ export function platformToolHandlers(
   /** Read per command: project secrets can change mid-turn. */
   workEnv?: () => Record<string, string>,
 ): Record<string, (args: any) => Promise<string>> {
+  /** Whose Notes a read_notes/update_notes call names (absent: the caller's own). */
+  const notesAgentQuery = (agent: unknown) => typeof agent === 'string' && agent.trim() ? `?agent=${encodeURIComponent(agent.trim())}` : '';
   const platformRequest = (method: string, requestPath: string, body?: unknown) => {
     if (!ctx.platformRequest) throw new Error(`${BRAND} gateway is unavailable to this agent`);
     return ctx.platformRequest(method, requestPath, body);
   };
   /** `pause`'s needs-input fields: who to ask, what, and how loudly. Routes are
    * checked against the ones escalate_to_human offers, so a typo cannot park the
-   * task on an ask nobody receives. Avatars answer through escalate_to_human. */
+   * task on an ask nobody receives. Authorizers answer through escalate_to_human. */
   const pauseInput = async (args: any): Promise<AgentWait['needsInput']> => {
     const asked = args?.message !== undefined || args?.audience !== undefined || args?.urgency !== undefined;
     if (args?.needs_input !== true) {
@@ -1443,8 +1475,8 @@ export function platformToolHandlers(
         .map((selector: unknown) => String(selector).trim()).filter(Boolean))] as string[];
       if (!audience.length) throw new Error('audience must name at least one person or team');
       if (audience.length > 32) throw new Error('at most 32 audience selectors may be used');
-      const avatars = audience.filter((selector) => selector.startsWith('avatar:'));
-      if (avatars.length) throw new Error(`${avatars.join(', ')}: ask an Avatār with escalate_to_human`);
+      const avatars = audience.filter(isAuthorizerSelector);
+      if (avatars.length) throw new Error(`${avatars.join(', ')}: ask an Authorizer with escalate_to_human`);
       if (ctx.platformRequest) {
         const targets = await platformRequest('GET', '/api/agent/escalation-targets') as {
           users?: Array<{ selector: string }>; teams?: Array<{ selector: string }>; special?: Array<{ selector: string }>;
@@ -1568,7 +1600,7 @@ export function platformToolHandlers(
       try {
         const env = workEnv?.();
         const job = await startJob(world, { command, ...(args?.cwd ? { cwd: String(args.cwd) } : {}),
-          ...(args?.name ? { name: String(args.name) } : {}), ...(env ? { env } : {}) });
+          ...(args?.name ? { name: String(args.name) } : {}), ...(env ? { env } : {}), ...(ctx.agent ? { owner: ctx.agent } : {}) });
         await ctx.jobStarted(job.id);
         ctx.emit(`$ ${command} (job ${job.id})`);
         return `Started job ${job.id}${job.name ? ` (${job.name})` : ''}. Log: ${job.log}\nIt keeps running after this turn. Call pause with jobs ["${job.id}"] to be resumed when it finishes.`;
@@ -1622,8 +1654,12 @@ export function platformToolHandlers(
           // Nothing left to wait for: hand the results back now, no turn needed.
           if (!jobs.length) return `Every job has already finished — nothing to wait for.\n\n${describeJobs(statuses)}`;
         }
+        // Its own jobs only: another agent of the task waits on its own, and
+        // that wait keeps the world running. Jobs from before owners were
+        // recorded were all the main agent's.
+        const mine = (owner?: string) => !ctx.agent || (owner ? owner === ctx.agent : ctx.role === 'do');
         unlisted = (await jobStatuses(world, await listJobs(world)))
-          .filter((job) => job.state === 'running' && !jobs.includes(job.id)).map((job) => job.id);
+          .filter((job) => job.state === 'running' && !jobs.includes(job.id) && mine(job.owner)).map((job) => job.id);
       } catch (e: any) {
         return `error: ${e?.message ?? e}`;
       }
@@ -1830,19 +1866,25 @@ export function platformToolHandlers(
       const otherProvider = !!args?.provider && args.provider !== 'openrouter';
       if (!target && (kind !== 'text' || otherProvider)) throw new Error('path is required: where to save it in this world');
       type Result = { status: string; jobId?: string; model?: string; quoteUsd?: number; costUsd?: number; funding?: string; error?: string; output?: unknown;
-        text?: string; files?: Array<{ mediaType: string; base64: string }> };
-      const job = (id: string) => `/api/organizations/${org}/generations/${encodeURIComponent(id)}?content=1`;
+        text?: string; outputs?: number; files?: Array<{ mediaType: string; base64: string }> };
+      // A job's files are never asked for as JSON: they stream from …/content into the world (#1396).
+      const job = (id: string) => `/api/organizations/${org}/generations/${encodeURIComponent(id)}`;
       let result: Result;
       if (args?.job_id) {
         result = await platformRequest('GET', job(String(args.job_id))) as Result;
       } else {
+        let encoded = 0;
         const references = await Promise.all(((Array.isArray(args?.references) ? args.references : []) as Array<{ path?: string; url?: string; role?: string }>).map(async (ref) => {
           const role = ref?.role ? { role: String(ref.role) } : {};
           if (!ref?.path) return { url: String(ref?.url ?? ''), ...role };
           const bytes = await world.readFileBuffer(String(ref.path));
-          if (bytes.length > MEDIA_REFERENCE_MAX_BYTES) throw new Error(`${ref.path} is larger than ${MEDIA_REFERENCE_MAX_BYTES / 1e6} MB`);
-          return { url: `data:${mediaTypeOf(String(ref.path))};base64,${bytes.toString('base64')}`, ...role };
+          if (bytes.length > GENERATION_REFERENCE_MAX_BYTES) throw new Error(`${ref.path} is larger than ${GENERATION_REFERENCE_MAX_BYTES / 1e6} MB`);
+          const url = `data:${mediaTypeOf(String(ref.path))};base64,${bytes.toString('base64')}`;
+          encoded += url.length;
+          return { url, ...role };
         }));
+        if (encoded > GENERATION_REQUEST_MAX_BYTES - 1024 * 1024)
+          throw new Error(`the reference images come to more than ${GENERATION_REQUEST_MAX_BYTES / 1024 / 1024 - 1} MiB as base64: send fewer or smaller ones (a JPEG, or scaled down), or https URLs to them`);
         result = await platformRequest('POST', `/api/organizations/${org}/generations`, {
           kind: args?.kind, provider: args?.provider, input: args?.input, prompt: args?.prompt, model: args?.model, maxCostUsd: args?.max_cost_usd, system: args?.system,
           maxTokens: args?.max_tokens, effort: args?.effort, aspectRatio: args?.aspect_ratio, resolution: args?.resolution,
@@ -1864,14 +1906,27 @@ export function platformToolHandlers(
         if (target) { await world.writeFile(target, result.text); ctx.emit(`generated ${target}`); }
         return JSON.stringify({ ...summary, ...(target ? { saved: [target] } : {}), text: result.text });
       }
-      if (result.status === 'completed' && result.files?.length) {
+      const jobOutputs = result.files ? 0 : result.jobId ? Math.max(0, Math.floor(Number(result.outputs ?? 1)) || 0) : 0;
+      if (result.status === 'completed' && (result.files?.length || jobOutputs)) {
         const saved: string[] = [];
-        for (const [index, file] of result.files.entries()) {
-          const where = mediaPath(target, file.mediaType, index, result.files.length);
-          const bytes = Buffer.from(file.base64, 'base64');
-          if (world.writeFileBuffer) await world.writeFileBuffer(where, bytes);
-          else throw new Error('this world cannot store binary files');
-          saved.push(where);
+        if (result.files?.length) {
+          // Images and speech come back in the answer itself.
+          for (const [index, file] of result.files.entries()) {
+            const where = mediaPath(target, file.mediaType, index, result.files.length);
+            if (world.writeFileBuffer) await world.writeFileBuffer(where, Buffer.from(file.base64, 'base64'));
+            else throw new Error('this world cannot store binary files');
+            saved.push(where);
+          }
+        } else {
+          // A job's files (a video, another provider's output) stream from the gateway straight into the world.
+          if (!ctx.platformDownload) throw new Error(`${BRAND} gateway is unavailable to this agent`);
+          for (let index = 0; index < jobOutputs; index++) {
+            const file = await ctx.platformDownload(`${job(result.jobId!)}/content?index=${index}`);
+            const where = mediaPath(target, file.mediaType, index, jobOutputs);
+            await writeWorldStream(world, where, file.body, { expectedBytes: file.bytes })
+              .catch((error: unknown) => { throw new Error(`${where} was not saved (${error instanceof Error ? error.message : String(error)}): call generate again with job_id ${result.jobId} and path to collect it`); });
+            saved.push(where);
+          }
         }
         ctx.emit(`generated ${saved.join(', ')}`);
         // Another provider's output says what each file is (clip ids, titles, durations…).
@@ -1979,12 +2034,14 @@ export function platformToolHandlers(
     },
     async read_notes(args) {
       const task = encodeURIComponent(String(args?.task ?? ctx.taskId ?? ''));
-      const notes = await platformRequest('GET', `/api/tasks/${task}/agent-notes`) as { path: string; content: string; revision: string; exists: boolean; longRunning: boolean };
-      return JSON.stringify({ path: notes.path, revision: notes.revision, longRunning: notes.longRunning, content: notes.exists ? notes.content : '(none yet)' });
+      const notes = await platformRequest('GET', `/api/tasks/${task}/agent-notes${notesAgentQuery(args?.agent)}`) as { path: string; content: string;
+        revision: string; exists: boolean; longRunning: boolean; pages?: Array<{ agent: string; label: string; path: string }> };
+      return JSON.stringify({ path: notes.path, revision: notes.revision, longRunning: notes.longRunning, content: notes.exists ? notes.content : '(none yet)',
+        ...((notes.pages?.length ?? 0) > 1 ? { pages: notes.pages!.map((page) => ({ agent: page.agent, label: page.label, path: page.path })) } : {}) });
     },
     async update_notes(args) {
       const task = encodeURIComponent(String(args?.task ?? ctx.taskId ?? ''));
-      return JSON.stringify(await platformRequest('PUT', `/api/tasks/${task}/agent-notes`, {
+      return JSON.stringify(await platformRequest('PUT', `/api/tasks/${task}/agent-notes${notesAgentQuery(args?.agent)}`, {
         ...(Array.isArray(args?.edits) ? { edits: args.edits } : {}),
         ...(typeof args?.content === 'string' ? { content: args.content } : {}),
         ...(typeof args?.base_revision === 'string' ? { baseRevision: args.base_revision } : {}),
@@ -1993,14 +2050,17 @@ export function platformToolHandlers(
     async long_running(args) {
       const task = encodeURIComponent(String(ctx.taskId ?? ''));
       if (!task) throw new Error('long_running switches your own task; this agent has none');
+      const on = args?.enabled === true;
       let saved: unknown;
       if (typeof args?.notes === 'string' && args.notes.trim()) {
         const current = await platformRequest('GET', `/api/tasks/${task}/agent-notes`) as { revision: string };
         saved = await platformRequest('PUT', `/api/tasks/${task}/agent-notes`, { content: args.notes, baseRevision: current.revision });
       }
-      await platformRequest('PATCH', `/api/tasks/${task}/params`, { params: { longRunning: args?.enabled === true } });
-      return JSON.stringify({ longRunning: args?.enabled === true, ...(saved ? { notes: saved } : {}),
-        note: args?.enabled === true ? 'This session goes on; a fresh one starts once it grows large or idles past its cache. Keep your Notes current.' : 'Back to one ongoing session.' });
+      // Switched on, the answer says how the mode works: this session's
+      // instructions never did (wiki features/long-running).
+      const switched = await platformRequest('PATCH', `/api/tasks/${task}/params`, { params: { longRunning: on } }) as { note?: string } | undefined;
+      return JSON.stringify({ longRunning: on, ...(saved ? { notes: saved } : {}),
+        note: switched?.note ?? (on ? 'Keep your Notes current.' : 'Back to one ongoing session.') });
     },
     async get_task(args) {
       const id = encodeURIComponent(String(args?.task_id ?? ''));
@@ -2233,6 +2293,12 @@ export function platformToolHandlers(
     async list_events(args) {
       return JSON.stringify(await platformRequest('GET', `/api/tasks/${encodeURIComponent(String(args?.task_id ?? ''))}/events?since=${Number(args?.since ?? 0)}`));
     },
+    async attention_report(args) {
+      return JSON.stringify(await platformRequest('GET', attentionReportPath(args)));
+    },
+    async metrics_report(args) {
+      return JSON.stringify(await platformRequest('GET', metricsReportPath(args)));
+    },
     async list_github_actions_runs(args) {
       const query = new URLSearchParams();
       for (const [key, value] of [['repository', args?.repository], ['branch', args?.branch], ['event', args?.event],
@@ -2311,6 +2377,10 @@ export function platformToolHandlers(
       return `resolution recorded: ${t.do}`;
     },
     async confirm_decision(args) {
+      // A verdict decides a Review the workflow asked for: a Reviewer's turn,
+      // or the main agent's exact-candidate verification. An agent called in
+      // was asked for nothing to decide, so its call would be dropped unseen.
+      if (ctx.role === 'agent') return 'error: no Review asked you for a verdict in this turn. Say what you found in your reply; it goes to whoever called you, and the people and Reviewers deciding the Review read it.';
       const action = String(args?.action ?? '');
       if (!['confirm', 'revise', 'reject'].includes(action)) return 'invalid confirm decision — use action: confirm | revise | reject';
       if (args?.otherAttempts !== undefined && !['keep', 'cancel'].includes(args.otherAttempts)) return 'otherAttempts must be keep or cancel';

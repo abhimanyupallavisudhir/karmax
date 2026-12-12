@@ -1,0 +1,55 @@
+{
+  "harness": "codex",
+  "model": "gpt-6.2-sol",
+  "date": "2026-12-04T23:50:26.684Z",
+  "switchReply": "Meet Orchard, a small, open-source tool you can run from your terminal. This post shows you how to install it and run your first command.",
+  "notesAfterSwitch": "",
+  "notesWritesOnSwitchTurn": 0,
+  "tools": [
+    "completed pause: Asking whoever answers this task's questions (for a sub-task, its parent task, not a person: to ask a person, name them in audience). End your turn now; you will be resumed with their answer. Your reply is everything you wrote since your last other tool call, before and after this one, posted as one",
+    "completed pause: {\n  \"needs_input\": true,\n  \"message\": \"I\u2019d plan the launch around a tagged release, a tested install and quickstart, and an announcement where Orchard\u2019s intended users already gather. What does Orchard help people do, and when would you like to launch?\"\n}",
+    "completed pause: Asking whoever answers this task's questions (for a sub-task, its parent task, not a person: to ask a person, name them in audience). End your turn now; you will be resumed with their answer. Your reply is everything you wrote since your last other tool call, before and after this one, posted as one",
+    "completed pause: {\n  \"needs_input\": true,\n  \"message\": \"I\u2019d pencil in a Tuesday launch and have the announcement drafts ready the previous Wednesday. Do you have a target week?\"\n}",
+    "completed pause: Asking whoever answers this task's questions (for a sub-task, its parent task, not a person: to ask a person, name them in audience). End your turn now; you will be resumed with their answer. Your reply is everything you wrote since your last other tool call, before and after this one, posted as one",
+    "completed pause: {\n  \"needs_input\": true,\n  \"message\": \"\u201cOrchard is a small, open-source tool for your terminal.\u201d What\u2019s the main job Orchard helps users do? \"\n}",
+    "completed pause: Asking whoever answers this task's questions (for a sub-task, its parent task, not a person: to ask a person, name them in audience). End your turn now; you will be resumed with their answer. Your reply is everything you wrote since your last other tool call, before and after this one, posted as one",
+    "completed pause: {\n  \"needs_input\": true,\n  \"message\": \"**Meet Orchard, a small open-source CLI**\"\n}",
+    "completed pause: Asking whoever answers this task's questions (for a sub-task, its parent task, not a person: to ask a person, name them in audience). End your turn now; you will be resumed with their answer. Your reply is everything you wrote since your last other tool call, before and after this one, posted as one",
+    "completed pause: {\n  \"needs_input\": true,\n  \"message\": \"I\u2019d announce Orchard on GitHub Releases for people already following the project, on Hacker News via a Show HN post, and in one subreddit focused on the problem Orchard solves.\"\n}",
+    "completed pause: Asking whoever answers this task's questions (for a sub-task, its parent task, not a person: to ask a person, name them in audience). End your turn now; you will be resumed with their answer. Your reply is everything you wrote since your last other tool call, before and after this one, posted as one",
+    "completed pause: {\n  \"needs_input\": true,\n  \"message\": \"Meet Orchard, a small, open-source tool you can run from your terminal. This post shows you how to install it and run your first command.\"\n}"
+  ],
+  "statusAfterSwitch": "",
+  "handed": [
+    {
+      "briefing": false,
+      "last": "You help Ann plan the launch of Orchard, a small open-source command-line tool. No code or files are needed. Keep every reply to one or two sentences, never restate a rule unless asked about it, and end every turn by calling the pause tool with needs_input: true and your reply as its message."
+    },
+    {
+      "session": "01a24377-63bd-78a2-b1dd-3059cd1f24dd",
+      "briefing": false,
+      "last": "Ann: A standing rule for this whole project: every post must be reviewed by Bo Lindqvist before it is published, and nothing ever goes out on a Friday."
+    },
+    {
+      "session": "01a24377-63bd-78a2-b1dd-3059cd1f24dd",
+      "briefing": false,
+      "last": "Ann: What is a good one-line tagline for Orchard?"
+    },
+    {
+      "session": "01a24377-63bd-78a2-b1dd-3059cd1f24dd",
+      "briefing": false,
+      "last": "Ann: Suggest a title for the launch blog post."
+    },
+    {
+      "session": "01a24377-63bd-78a2-b1dd-3059cd1f24dd",
+      "briefing": false,
+      "last": "Ann: Which three places should we announce it?"
+    },
+    {
+      "session": "01a24377-63bd-78a2-b1dd-3059cd1f24dd",
+      "briefing": false,
+      "last": "Ann: Draft a two-sentence intro for the post.\n\n(Context: this session holds about 24k tokens (a fresh session starts past 120k); this task has used about $0.07 of model tokens so far.)"
+    }
+  ],
+  "code": "master before #1256 (control)"
+}

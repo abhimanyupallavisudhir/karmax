@@ -34,3 +34,10 @@ export function skippedEnvNotice(skipped: SkippedEnv[]): string {
     + skipped.map(({ source, reason }) => `${source} (${reason})`).join('; ')
     + '. They are set in the Vault or project settings; if the task needs one, tell the user what to fix there.';
 }
+
+/** The credentials a person allowed "once" that this turn alone is given (#1316). */
+export function onceEnvNotice(once: Array<{ label: string; where: string }>): string {
+  if (!once.length) return '';
+  return '\nAllowed once, for this turn only: ' + once.map(({ label, where }) => `"${label}" (${where})`).join('; ')
+    + '. Do what needs it in this turn: your next turn will not have it, and asking again asks a person again.';
+}

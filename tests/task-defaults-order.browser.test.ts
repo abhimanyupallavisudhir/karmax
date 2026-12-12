@@ -21,9 +21,11 @@ for (const scope of ['project', 'global'] as const) {
     const settings = scope === 'project' ? '/api/settings/project/project' : '/api/organizations/org/settings';
     const ui = await consolePage({ api: (call) => {
       const path = call.path.split('?')[0]!;
-      if (call.method === 'PUT') {
+      // Saves send only what changed (PATCH; null clears a field), merged as the server does.
+      if (call.method === 'PUT' || call.method === 'PATCH') {
         puts.push({ path, values: call.body.values });
-        if (path.endsWith('/__common__')) common = call.body.values;
+        if (path.endsWith('/__common__')) common = call.method === 'PUT' ? call.body.values
+          : Object.fromEntries(Object.entries({ ...common, ...call.body.values }).filter(([, value]) => value !== null));
         return { ok: true };
       }
       if (path.includes('/api/defaults/')) return { [scope]: { own: common, inherited } };
@@ -77,7 +79,7 @@ for (const scope of ['project', 'global'] as const) {
       await authority.locator('.authz-level-select').selectOption('maintainer');
       await card.locator('[data-save-task-defaults]').click();
       await expect.poll(() => puts.map((put) => put.path)).toEqual([`${settings}/authorization`, `${settings}/__common__`]);
-      expect(puts[0]!.values).toEqual({ level: 'maintainer', scope: 'projects' });
+      expect(puts[0]!.values).toEqual({ level: 'maintainer', scope: 'projects', projectIds: null });
       expect(common).toMatchObject({ base: 'develop', target: 'main', remote: 'pr', gitProfile: 'personal',
         responder: { kind: 'human', audience: ['@owners'] },
         confirm: { layers: [{ kind: 'agent', authority: { authorization: { level: 'viewer' }, credentialGrants: ['use-credential:item:gh'] } },

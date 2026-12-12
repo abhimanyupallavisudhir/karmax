@@ -15,11 +15,14 @@
  * nothing it serves can reach tavya's cookies or pages; the content-security
  * policy sandboxes it as well.
  *
- * Web-standard code only (no Node APIs): it runs in workerd, and in Node for tests.
+ * Web-standard code only (no Node APIs): it runs in workerd, and in Node for tests;
+ * tests/artifact-edge-workerd.test.ts runs it in workerd itself, which is what
+ * decides the headers a browser gets.
  */
 
 import { verifyArtifactEdgeToken, type ArtifactEdgeClaims } from './artifact-edge-token.js';
 import { requestedRange, type ByteRange } from './byte-range.js';
+import { ARTIFACT_EDGE_MARKER } from './markers.js';
 
 /** The parts of an R2 binding the Worker uses. */
 export interface ArtifactBucket {
@@ -33,15 +36,15 @@ export interface ArtifactEdgeEnv {
   URL_KEY: string;
   /** tavya's public URL: the console may read text artifacts from here. */
   ORIGIN: string;
+  /** The deployed build (src/ops/repository-edge-deploy.ts edgeBuild), which `/` shows. */
+  BUILD?: string;
 }
 
-/** What `/` answers: tells a deploy this Worker is live, not Cloudflare's 404 for a route still propagating. */
-export const ARTIFACT_EDGE_MARKER = 'tavya review artifact edge';
 
 export default {
   async fetch(request: Request, env: ArtifactEdgeEnv): Promise<Response> {
     const url = new URL(request.url);
-    if (url.pathname === '/') return new Response(`${ARTIFACT_EDGE_MARKER}\n`);
+    if (url.pathname === '/') return new Response(`${ARTIFACT_EDGE_MARKER}\n${env.BUILD ? `build ${env.BUILD}\n` : ''}`);
     const cors = { 'access-control-allow-origin': env.ORIGIN.replace(/\/+$/, '') };
     if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: { ...cors,
       'access-control-allow-methods': 'GET, HEAD', 'access-control-allow-headers': 'range', 'access-control-max-age': '86400' } });
@@ -70,7 +73,8 @@ async function serve(request: Request, bucket: ArtifactBucket, claims: ArtifactE
     // The bytes behind a URL never change: the browser keeps them while it lasts.
     'cache-control': `private, max-age=${Math.max(0, Math.floor((claims.expiresAt - Date.now()) / 1000))}, immutable`,
     'accept-ranges': 'bytes', etag,
-    'access-control-expose-headers': 'content-length, content-range, content-disposition' };
+    // The PDF viewer (pdf.js) reads a large file in ranges only once it can see they are offered.
+    'access-control-expose-headers': 'accept-ranges, content-length, content-range, content-disposition' };
   if (range === null) return text(416, 'range not satisfiable', { ...headers, 'content-range': `bytes */${size}` });
   if (request.method === 'HEAD') {
     const object = await bucket.head(claims.key);
@@ -84,8 +88,20 @@ async function serve(request: Request, bucket: ArtifactBucket, claims: ArtifactE
     await object.body.cancel().catch(() => undefined);
     return text(502, 'artifact integrity check failed', cors);
   }
-  return new Response(range ? object.body : verified(object.body, claims.sha256),
+  return new Response(range ? ofLength(object.body, range.end - range.start + 1) : ofLength(verified(object.body, claims.sha256), size),
     { status: range ? 206 : 200, headers: { ...headers, ...lengthHeaders(range, size) } });
+}
+
+/** The stream, with its length known to the runtime. Workers send a body of
+ * unknown length chunked and drop its Content-Length header, which a
+ * TransformStream (`verified`) makes of any body; pdf.js then never reads in
+ * ranges, since it needs the whole file's length from that first answer.
+ * `FixedLengthStream` keeps the length (and fails a body that is not exactly
+ * that long). R2's own bodies have a length, but nothing here relies on it.
+ * Node has none, and keeps the header without it. */
+function ofLength(body: ReadableStream<Uint8Array>, size: number): ReadableStream<Uint8Array> {
+  const Fixed = (globalThis as unknown as { FixedLengthStream?: new (length: number) => TransformStream<Uint8Array, Uint8Array> }).FixedLengthStream;
+  return Fixed ? body.pipeThrough(new Fixed(size)) : body;
 }
 
 function lengthHeaders(range: ByteRange | undefined, size: number): Record<string, string> {

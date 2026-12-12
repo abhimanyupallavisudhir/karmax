@@ -35,7 +35,7 @@ global.projectBase = () => '/personal/app';
 
 global.taskUrl = (id, record) => `/personal/app/tasks/${record?.num ?? id}`;
 
-for (const name of ['mayApproveRequest', 'mayDenyRequest', 'waitingOnHtml', 'policyTip', 'credentialRequestTaskLink', 'decidedByHtml', 'avatarDecisionHtml', 'decisionHtml', 'credentialChoices', 'credentialRequestRows', 'requestReasonLine', 'subTaskAskLine', 'permissionAskHtml', 'permissionRequestRows', 'ignoredChip', 'ignoreRequestButton', 'defaultTaskTab']) eval(extractFn(name));
+for (const name of ['mayApproveRequest', 'mayDenyRequest', 'waitingOnHtml', 'policyTip', 'credentialRequestTaskLink', 'decidedByHtml', 'avatarDecisionHtml', 'decisionHtml', 'turnDelivered', 'credentialChoices', 'credentialRequestRows', 'requestReasonLine', 'subTaskAskLine', 'permissionAskHtml', 'permissionRequestRows', 'ignoredChip', 'ignoreRequestButton', 'defaultTaskTab']) eval(extractFn(name));
 
 let pass = 0;
 let fail = 0;
@@ -69,6 +69,12 @@ ok(!/Allow once: .*3 minutes/.test(rows), 'other once-grants keep the one-operat
 // The answers say what they allow (the request said "Once / This task / Always"; owner, 2026-11-04).
 ok(rows.includes('>Allow once<') && rows.includes('>Allow for this task<') && rows.includes('>Always allow<') && rows.includes('>Deny<'), 'each answer is named by what it allows');
 ok(rows.includes('Use “Example login” without seeing it?'), 'the request asks a plain question');
+// #1316: a key file reaches the agent only as a turn starts, so "once" is one turn of it.
+const keyRows = credentialRequestRows([request], [{ id: 'vi_1', label: 'tavya.io SSH', type: 'ssh-key', envVar: 'K_FILE', fields: ['privateKey'] }]);
+ok(/Allow once: For one turn of the agent/.test(keyRows.replace(/&#39;|’/g, "'")), 'a key file once-grant says it covers one turn');
+ok(/Allow once: For one turn of the agent/.test(credentialRequestRows([request], [{ id: 'vi_1', label: 'env', type: 'env', fields: ['env'] }])), 'an .env bag once-grant too');
+ok(!/one turn/.test(credentialRequestRows([request], [{ id: 'vi_1', label: 'deploy key', type: 'ssh-key', fields: ['privateKey'] }])), 'a key without a variable is one fill');
+ok(!/one turn/.test(credentialRequestRows([{ ...request, mode: 'reveal' }], [{ id: 'vi_1', label: 'key', type: 'api-key', envVar: 'K', fields: ['secret'] }])), 'a reveal once is one reveal');
 const sessionRows = credentialRequestRows([request], [{ id: 'vi_1', label: 'notes.test (signed in)', type: 'session' }]);
 ok(/Allow once: Signs the agent's browser in to this site once/.test(sessionRows.replace(/&#39;|’/g, "'")), 'a session once-grant says it signs the browser in once');
 

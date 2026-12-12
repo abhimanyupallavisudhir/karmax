@@ -272,7 +272,7 @@ export class FreehandAdapter implements AgentAdapter {
       for (const [name, value] of Object.entries(work)) env[name] ??= value;
       env.PATH = `${remoteTurn!.home.runtimeBin}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`;
       remoteProcess = spawnRemoteAgentProcess({ world: runtimeWorld, provider: 'freehand', agent, command: 'freehand', args, cwd, env,
-        home, relay: remoteTurn!.relay, ...(remoteTurn!.prelude ? { prelude: remoteTurn!.prelude } : {}), ...(ctx.signal ? { signal: ctx.signal } : {}) });
+        home, relay: remoteTurn!.relay, ...(remoteTurn!.prelude ? { prelude: remoteTurn!.prelude } : {}), ...(input.launchWrapper ? { wrapper: input.launchWrapper } : {}), ...(ctx.signal ? { signal: ctx.signal } : {}) });
       remoteProcess.on('error', () => {});
       const channel = multiplexAcpChannel(remoteProcess, (frame) => remoteBridge?.serve(frame, (reply) => channel.sendControl(reply)));
       child = remoteProcess;

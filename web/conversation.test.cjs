@@ -29,7 +29,8 @@ global.messageCopyButton = () => '';
 global.messageForkButton = () => '';
 global.hostLocal = () => true;
 global.siteName = () => 'tavya';
-global.ICON = { more: '<svg></svg>', form: '<svg data-icon="file"></svg>' };
+global.ICON = { more: '<svg></svg>', form: '<svg data-icon="file"></svg>', reply: '<svg data-icon="reply"></svg>' };
+global.STATUS_SECTIONS = [['you', 'Needs you'], ['answers', 'Answers'], ['info', 'Info'], ['work', "Agent's work"]];
 global.taskRecord = () => ({ projectId: 'project-1' });
 global.projectById = () => ({ id: 'project-1', organizationId: 'org-1' });
 global.organizationById = () => ({ id: 'org-1' });
@@ -65,7 +66,7 @@ global.S = {
 };
 
 global.DEFAULT_EXPLANATION_SETTINGS = { model: 'google/gemini-3.6-flash' };
-for (const fn of ['wikiMarkdownCodeRanges', 'wikiRefMatches', 'wikiRefHref', 'withWikiRefLinks', 'safeHref', 'attachmentUrl', 'formatAttachmentBytes', 'renderMessageFiles', 'conversationTextKey', 'unreadTurns', 'stepTurn', 'stepKey', 'conversationEntries', 'entryMessageId', 'bookmarkOf', 'bookmarkedBy', 'bookmarkMark', 'conversationBookmarks', 'bookmarkNavHtml', 'withRolePrompt', 'conversationTime', 'conversationTimeHtml', 'worldFileTarget', 'fileTargetQuery', 'taskFileAddress', 'worldFileHref', 'worldWikiHref', 'worldFileAnchor', 'wikiRoute', 'decodeMarkdownAttribute', 'citedFileRaw', 'taskProjectId', 'taskLinkKey', 'taskLinkWriter', 'taskLinkHref', 'messageLinkWriter', 'withTaskLinks', 'renderConversationText', 'plainWithFormBlocks', 'annotateWorldFileLinks', 'renderAgentMessageBody', 'renderWaitDetail', 'explanationModelLabel', 'explanationsEnabled', 'texToggleHtml', 'hasMath', 'plainError', 'permissionSentence', 'plainTaskError', 'toolsDidNotStart', 'storageFull', 'namedPlaces', 'setupFixes', 'setupFix', 'setupFixHtml', 'fixesHtml', 'addLoginFix', 'addAccountHref', 'providerBillingFix', 'reportErrorHtml', 'taskErrorHtml', 'explainMessageAffordance', 'sharedConversation', 'participantLabelOf', 'messageOrigin', 'messageSpeaker', 'recipientLabel', 'recipientsHtml', 'formEntryKey', 'formContext', 'askClosedHtml', 'withMessageForms', 'waitDismissHtml', 'todoDismissTip', 'statusBackLink', 'renderConversationEntry']) eval(extractFn(fn));
+for (const fn of ['wikiMarkdownCodeRanges', 'wikiRefMatches', 'wikiRefHref', 'withWikiRefLinks', 'safeHref', 'attachmentUrl', 'formatAttachmentBytes', 'renderMessageFiles', 'conversationTextKey', 'unreadTurns', 'stepTurn', 'stepKey', 'conversationEntries', 'setupStep', 'setupEnded', 'setupGroupEntries', 'setupRunState', 'setupRestore', 'setupCause', 'setupOutput', 'setupWhatHtml', 'setupPhaseText', 'setupOwnsError', 'setupGroupHtml', 'setupFixesHtml', 'entryMessageId', 'bookmarkOf', 'bookmarkedBy', 'bookmarkMark', 'conversationBookmarks', 'bookmarkNavHtml', 'withRolePrompt', 'conversationTime', 'conversationTimeHtml', 'worldFileTarget', 'fileTargetQuery', 'taskFileAddress', 'worldFileHref', 'worldWikiHref', 'worldFileAnchor', 'wikiRoute', 'decodeMarkdownAttribute', 'citedFileRaw', 'taskProjectId', 'taskLinkKey', 'taskLinkWriter', 'taskLinkHref', 'messageLinkWriter', 'withTaskLinks', 'renderConversationText', 'plainWithFormBlocks', 'annotateWorldFileLinks', 'renderAgentMessageBody', 'renderWaitDetail', 'explanationModelLabel', 'explanationsEnabled', 'texToggleHtml', 'hasMath', 'plainError', 'permissionSentence', 'plainTaskError', 'toolsDidNotStart', 'storageFull', 'namedPlaces', 'setupFixes', 'setupFix', 'setupFixHtml', 'fixesHtml', 'addLoginFix', 'addAccountHref', 'providerBillingFix', 'reportErrorHtml', 'taskErrorHtml', 'explainMessageAffordance', 'sharedConversation', 'hasCalledAgents', 'participantLabelOf', 'messageOrigin', 'messageSpeaker', 'recipientLabel', 'recipientsHtml', 'formEntryKey', 'formContext', 'askClosedHtml', 'withMessageForms', 'waitDismissHtml', 'todoDismissTip', 'statusBackLink', 'parseStatusQuote', 'statusSectionLabel', 'statusQuoteHtml', 'renderConversationEntry']) eval(extractFn(fn));
 
 let pass = 0;
 let fail = 0;
@@ -92,6 +93,17 @@ const wikiSaid = renderConversationEntry(conversationEntries({ role: 'do', messa
   .find((entry) => entry.message?.id === 'u2'));
 ok(wikiSaid.includes('<a href="/org/project/settings#ops%2Fci" class="wiki-ref-link" data-app-link>[[proj:ops/ci]]</a>')
   && !wikiSaid.includes('>[[proj:x]]</a>'), 'a person\'s [[proj:…]] reference links to its wiki page');
+// A reply to a Status item (wiki features/task-status § Reply): its quote links to the item; the reference is the agent's.
+const statusReply = { id: 'u3', role: 'user', ts: 4, text: '> Re: Status · answers · q-db — Which <database>?\n> We picked Postgres.\n\nGo **ahead**.' };
+const replied = (v, extra = {}) => renderConversationEntry({ ...conversationEntries({ role: 'do', messages: [statusReply] }).find((entry) => entry.message?.id === 'u3'), ...extra }, v);
+const onCard = { todos: { items: [{ id: 'q-db', title: 'Which <database>?' }] } };
+ok(/<button type="button" class="status-quote" data-status-item="q-db" title="Open in Status">/.test(replied(onCard)), 'the quote opens its item on this card');
+ok(replied(onCard).includes('<span class="status-quote-ref">Answers</span><span class="status-quote-title">Which &lt;database&gt;?</span>')
+  && replied(onCard).includes('<span class="status-quote-excerpt">We picked Postgres.</span>'), 'section, title and first words, escaped');
+ok(!replied(onCard).includes('Re: Status') && !replied(onCard).includes('q-db —') && replied(onCard).includes('Go **ahead**.'), 'the words follow; the reference line is not shown');
+ok(/<div class="status-quote">/.test(replied({ todos: { items: [] } })), 'an item no longer on the card: the quote, not a link');
+ok(/<div class="status-quote">/.test(replied(onCard, { inherited: true })), 'in a fork\'s inherited part: the source task\'s item, not a link');
+ok(!renderConversationEntry({ type: 'message', message: { ...statusReply, role: 'agent' } }, onCard).includes('status-quote'), 'only a person\'s message is a reply');
 ok(html.includes('npm test') && html.includes('completed'), 'agent action and its state are visible');
 ok(html.includes('<time'), 'timestamps are rendered');
 ok((html.match(/All done/g) || []).length === 1, 'assistant final text is shown exactly once');
@@ -303,7 +315,7 @@ eval(extractFn('waitTitle'));
 eval(extractFn('conversationWaitNotice'));
 eval(extractFn('contentKey'));
 eval(extractFn('conversationFullscreenButton'));
-for (const fn of ['transcriptMessagesOf', 'heldRuns', 'conversationGaps', 'loadRunTurns', 'uncoveredSpans', 'readingTranscript', 'hasMessageForm', 'agentEntryText', 'personMessageText', 'messageFormsIn', 'formSubject', 'answersForm', 'messageFormStates', 'conversationEntryKey', 'conversationFoldHtml', 'loadForkHistory', 'loadEarlierTurns', 'inheritedConversationHtml', 'conversationSearchKey', 'conversationSearchOpen', 'conversationSearchBar', 'pendingMessagesHtml', 'followupPlaceholder', 'earlierMessagesHtml', 'loadingEarlierMessages', 'conversationPane']) eval(extractFn(fn));
+for (const fn of ['transcriptMessagesOf', 'heldRuns', 'conversationGaps', 'loadRunTurns', 'uncoveredSpans', 'readingTranscript', 'hasMessageForm', 'agentEntryText', 'personMessageText', 'messageFormsIn', 'formSubject', 'answersForm', 'messageFormStates', 'conversationEntryKey', 'conversationFoldHtml', 'loadForkHistory', 'loadEarlierTurns', 'inheritedConversationHtml', 'conversationSearchKey', 'conversationSearchOpen', 'conversationSearchBar', 'pendingMessagesHtml', 'followupPlaceholder', 'composerRecipient', 'followupHint', 'conversationAgents', 'earlierMessagesHtml', 'loadingEarlierMessages', 'conversationPane']) eval(extractFn(fn));
 global.narrowViewport = () => false;
 global.fmtKeys = (keys) => keys;
 global.micButtonHtml = () => '';
@@ -313,17 +325,21 @@ global.SEND_KEYS = 'meta+Enter';
 eval(extractFn('taskPlacesLinks'));
 eval(extractFn('conversationBar'));
 for (const fn of ['humanWaitDetail', 'conversationOutline', 'foldDuration', 'foldSpan', 'foldPreview', 'conversationFoldHead']) eval(extractFn(fn));
-eval(extractFn('liveOutputFor'));
+for (const fn of ['liveOutputFor', 'liveOutputsFor', 'liveTextOf', 'turnStartSeq', 'liveBubblesHtml']) eval(extractFn(fn));
 eval(extractFn('forkBranchDefaults'));
 eval(extractFn('taskRecord'));
 eval(`async ${extractFn('loadTaskRecord')}`);
 eval(extractFn('withEndedGrants'));
 eval(`async ${extractFn('forkTaskAgent')}`);
+global.AGENT_PROVIDERS = ['claude', 'codex', 'opencode'];
+global.availableForkAgent = (agent) => ({ spec: { provider: agent.provider, ...(agent.model ? { model: agent.model } : {}), ...(agent.effort ? { effort: agent.effort } : {}) }, note: '' });
 eval(extractFn('wireCheckinSidebar'));
 eval(extractFn('wireStopAgents'));
 global.conversationApprovalRequests = () => '<div>Pending approvals</div>';
 global.conversationPullRequestAsks = () => '';
 global.statusPeekHtml = () => '';
+global.taskActions = () => '';
+global.ICON.arrowDown = '<svg></svg>';
 global.liveRoleFor = () => 'do';
 global.taskTranscripts = () => [{ role: 'do' }];
 global.localWorldPath = () => false;
@@ -366,6 +382,9 @@ const forkFormsChecked = Promise.all(forkClicks).then(() => {
     ok(opts.fork.task.id === 'source-task' && opts.fork.resumeFrom === params['agent:do'].resumeFrom
       && opts.fork.session === S.sessions[role],
       `${status} ${role} fork picks its archived source the way the form's picker does`);
+    // It opens on the agent it forks, not the default (#1339).
+    ok(params['agent:do'].provider === S.sessions[role]?.provider,
+      `${status} ${role} fork opens on its source's harness`);
   }
 });
 // A source that ran with grants is read with what it ended with, approvals made while it ran included (auto-rubric#3).

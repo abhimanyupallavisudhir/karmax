@@ -33,15 +33,28 @@ describe('duration-balanced test shards', () => {
   });
 
   // An unmeasured file may be the longest in the suite (#597: a ~4-minute file
-  // weighed as a typical one overloaded its shard), so it is charged as the
-  // longest, which also spreads unmeasured files one to a shard.
-  it('charges a file without a measurement the longest measured duration, one to a shard', () => {
+  // weighed as a typical one overloaded its shard), so unmeasured files go one
+  // to a shard, each onto the lightest. They are placed after the measured
+  // files are balanced, so they move none of them: charged as the longest file
+  // instead (until 2026-12-06), each one's phantom weight pushed real work onto
+  // the shards that got none, and seven of them left four shards with 904 s of
+  // measured work against the 750 s ceiling (master CI #3874 timed out shard 5
+  // on both attempts).
+  it('spreads files without a measurement one to a shard, onto the lightest', () => {
     const weights = { 'a.test.ts': 1, 'b.test.ts': 2, 'c.test.ts': 6 };
     const plan = planShards([...Object.keys(weights), 'new.test.ts'], weights, 2);
-    expect(plan.map((shard) => [...shard].sort())).toEqual([['b.test.ts', 'c.test.ts'], ['a.test.ts', 'new.test.ts']]);
-    const fresh = ['n1.test.ts', 'n2.test.ts', 'n3.test.ts'];
+    expect(plan.map((shard) => [...shard].sort())).toEqual([['c.test.ts'], ['a.test.ts', 'b.test.ts', 'new.test.ts']]);
+    const fresh = ['n1.test.ts', 'n2.test.ts', 'n3.test.ts', 'n4.test.ts'];
     const spread = planShards([...Object.keys(weights), ...fresh], weights, 3);
-    expect(spread.map((shard) => shard.filter((file) => fresh.includes(file)).length)).toEqual([1, 1, 1]);
+    expect(spread.map((shard) => shard.filter((file) => fresh.includes(file)).length).sort()).toEqual([1, 1, 2]);
+  });
+
+  it('balances the measured files as if the unmeasured ones were not there', () => {
+    const weights = Object.fromEntries(Array.from({ length: 40 }, (_, i) => [`tests/m${i}.test.ts`, (i * 13) % 17 + 1]));
+    const fresh = Array.from({ length: 7 }, (_, i) => `tests/new${i}.test.ts`);
+    const alone = planShards(Object.keys(weights), weights, 11);
+    const withFresh = planShards([...Object.keys(weights), ...fresh], weights, 11);
+    expect(withFresh.map((shard) => shard.filter((file) => file in weights))).toEqual(alone);
   });
 
   it('divides the files evenly by count when nothing has been measured', () => {
@@ -78,15 +91,11 @@ describe('duration-balanced test shards', () => {
     const durations = readDurations(repoRoot);
     const ci = parse(fs.readFileSync(path.join(repoRoot, '.github', 'workflows', 'ci.yml'), 'utf8'));
     const count: number = ci.jobs.test.strategy.matrix.shard.length;
-    const unmeasured = ['tests', 'src'].flatMap((dir) =>
-      fs.readdirSync(path.join(repoRoot, dir), { recursive: true, encoding: 'utf8' })
-        .filter((file) => file.endsWith('.test.ts'))
-        .map((file) => `${dir}/${file.split(path.sep).join('/')}`))
-      .filter((file) => !(file in durations));
+    const unmeasured = suiteFiles().filter((file) => !(file in durations));
     expect(unmeasured.length, `Measure them: npx vitest run --reporter=default ${unmeasured.join(' ')} | npm run test:durations`)
       .toBeLessThanOrEqual(count);
     const longest = Math.max(...Object.values(durations));
-    const loads = load(planShards(Object.keys(durations), durations, count), durations);
+    const loads = load(planShards(suiteFiles(), durations, count), durations);
     expect(Math.max(...loads) + longest).toBeLessThan(testMinutes(ci) * 60);
   });
 
@@ -97,7 +106,8 @@ describe('duration-balanced test shards', () => {
     const durations = readDurations(repoRoot);
     const ci = parse(fs.readFileSync(path.join(repoRoot, '.github', 'workflows', 'ci.yml'), 'utf8'));
     const count: number = ci.jobs.test.strategy.matrix.shard.length;
-    const loads = load(planShards(Object.keys(durations), durations, count), durations);
+    // The plan CI runs: every test file there is, not only the measured ones.
+    const loads = load(planShards(suiteFiles(), durations, count), durations);
     expect(Math.max(...loads)).toBeLessThan(testMinutes(ci) * 60 / 2);
   });
 
@@ -110,6 +120,14 @@ describe('duration-balanced test shards', () => {
     expect(ci.jobs.test['timeout-minutes']).toBeGreaterThanOrEqual(testMinutes(ci) + 15);
   });
 });
+
+/** Every file `npm test` runs (vitest.config.ts `include`), project-relative. */
+function suiteFiles(): string[] {
+  return ['tests', 'src'].flatMap((dir) =>
+    fs.readdirSync(path.join(repoRoot, dir), { recursive: true, encoding: 'utf8' })
+      .filter((file) => file.endsWith('.test.ts'))
+      .map((file) => `${dir}/${file.split(path.sep).join('/')}`));
+}
 
 /** Minutes the npm test step of a shard may run (its own timeout-minutes). */
 function testMinutes(ci: any): number {

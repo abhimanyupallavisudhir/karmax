@@ -83,6 +83,6 @@ export async function artifactGalleryFixture(cleanups: Array<() => Promise<void>
   // #5, done: notes it attached but never committed, saved.
   const notes = await task('Take notes', 'done', [open(`${ROOT}/site/notes/never.md`, 'Notes')]);
   await save(notes.id, `${ROOT}/site/notes/never.md`, Buffer.from(NOTES), 2_000);
-  return { ...f, tasks: { first, cancelled, active, source, notes } };
+  return { ...f, tasks: { first, cancelled, active, source, notes }, task, save, open };
 }
 

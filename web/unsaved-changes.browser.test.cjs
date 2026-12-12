@@ -98,7 +98,7 @@ const { chromium } = require('playwright');
     assert.equal(await noteText(workflow), 'Unsaved changes', 'an edit during the save stays unsaved');
     await button.click();
     await page.waitForFunction(() => !document.querySelector('details[data-wf="software-dev"] .save-state')?.textContent);
-    assert.ok(saves.includes('PUT /api/settings/project/p/software-dev'));
+    assert.ok(saves.includes('PATCH /api/settings/project/p/software-dev'));
 
     // The Task defaults card: the note is prominent and its row stays in view.
     const defaults = page.locator('#task-defaults-project');

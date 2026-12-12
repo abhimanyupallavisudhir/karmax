@@ -1,5 +1,8 @@
+import { agentBundlePath, bundleAgentBranches, restoreAgentBranches } from './agent-checkout.js';
 import { hostedCloneCredential, isHostedRepository } from './hosted-git.js';
-import { isAnyProvider, machineShape, normalizeComputer } from '../domain/computer.js';
+import { describeMachine, isAnyProvider, machineShape, normalizeComputer } from '../domain/computer.js';
+import { candidatePick, currentSetupLog, errorFailure, finishSetupLog, openSetupLog, setupPhase, stoppedBy, withSetupLog } from './setup-log.js';
+import { TaskSecrets, secretScope } from '../autonomy/task-secrets.js';
 import { diskHolding, providerLabel } from '../domain/computer-limits.js';
 import { BRAND } from '../domain/brand.js';
 import { taskProvider } from './task-provider.js';
@@ -22,7 +25,7 @@ import { activateProjectRuntime, selectProjectEnvironment, snapshotProjectRuntim
 import { destroyWorldServices } from './services.js';
 import { RunnerPoolService } from './runners.js';
 import { leaseWaitDeadline } from './machine-wait.js';
-import { computeNeeds, rankComputeOptions, type ComputeRouter } from './compute-router.js';
+import { capacityCause, computeNeeds, rankComputeOptions, type ComputeRouter } from './compute-router.js';
 import { sameRepository } from './repository-identity.js';
 import { clearCheckpointStale } from './checkpoint-staleness.js';
 import { ChunkedCheckpointStore, CheckpointRefusedError, formatBytes, type CaptureEntry } from './checkpoint-chunks.js';
@@ -30,6 +33,8 @@ import { transferResourceChunk } from './resource-transfer.js';
 import { isPullRequestView, proposalCheckouts } from './pr-view.js';
 import { reachesTavya } from './tavya-reach.js';
 import { setupDataNeed } from './data-disk.js';
+import { settleDiskSetting, settledDiskLine } from './disk-settle.js';
+import { RESTORE_ENDED_EVENT, RESTORING_EVENT, clearRestoring, markRestoring } from './restoring.js';
 import { fitAutoFill, sizedTaskConfig } from './auto-size.js';
 import { isPlatformPath, PLATFORM_DIR } from '../domain/changed-files.js';
 
@@ -50,7 +55,9 @@ export interface RestoreOptions { signal?: AbortSignal; heartbeat?: () => void;
   /** When to stop waiting for a runner lease (machine-wait.ts leaseWaitDeadline). */
   waitUntil?: number;
   /** Why "Any" chose this provider, recorded on the restored world. */
-  routed?: string }
+  routed?: string;
+  /** What it picked, as the restore's first phase says it (setup-log.ts candidatePick). */
+  pick?: string }
 
 /**
  * `restore` is only ever reached from inside an activity (the openWorld recovery
@@ -130,6 +137,8 @@ export class WorldCheckpointService {
     const linked = (await this.store.listProjectRepositories(projectId));
     const organizationRepositories = (await this.store.listRepositories(project.organizationId));
     const files: Array<{ repo: string; path: string; deleted?: boolean; readPath?: string }> = [];
+    /** Agent-branch bundles: regenerated each time, so not what makes a world dirty. */
+    const bundles = new Set<string>();
     const repos: WorldCheckpoint['repos'] = [];
     const resourceRefs = await this.resources?.checkpoint(handle, options.checkContinue) ?? [];
     await options.checkContinue?.();
@@ -158,6 +167,13 @@ export class WorldCheckpointService {
         }
       }
       const head = await world.exec('git', ['rev-parse', 'HEAD'], { cwd: repo.root });
+      // Concurrent agents' branches travel with the world (their unlanded work).
+      const checkoutPath = repo.root === world.handle.root ? '.' : repo.name;
+      const carried = await bundleAgentBranches(world, repo, agentBundlePath(checkoutPath));
+      if (carried.bundled) {
+        bundles.add(agentBundlePath(checkoutPath));
+        files.push({ repo: '', path: agentBundlePath(checkoutPath), readPath: agentBundlePath(checkoutPath) });
+      }
       const source = worldRepoSource(repo);
       const name = await world.exec('git', ['config', 'user.name'], { cwd: repo.root });
       const email = await world.exec('git', ['config', 'user.email'], { cwd: repo.root });
@@ -172,7 +188,9 @@ export class WorldCheckpointService {
         branch: repo.branch, headSha: head.code === 0 ? head.stdout.trim() : undefined,
         base: repo.base, ...(repo.target ? { target: repo.target } : {}),
         ...(repo.targetPinned !== undefined ? { targetPinned: repo.targetPinned } : {}),
-        ...(repo.role ? { role: repo.role } : {}) });
+        ...(repo.role ? { role: repo.role } : {}),
+        ...(carried.branches.length ? { agentBranches: carried.branches } : {}),
+        ...(carried.bundled ? { agentBundle: agentBundlePath(checkoutPath) } : {}) });
     }
     // Files outside every checkout are task output too: all of a world without
     // repositories, and whatever sits beside nested checkouts (a world that
@@ -195,7 +213,7 @@ export class WorldCheckpointService {
     };
     // Git cleanliness alone is insufficient: resources, runtime settings and a
     // previous dirty delta must also agree before reusing portable recovery data.
-    const cleanFingerprint = files.length === 0 ? sha256(Buffer.from(JSON.stringify(manifest))) : undefined;
+    const cleanFingerprint = files.every((file) => bundles.has(file.path)) ? sha256(Buffer.from(JSON.stringify(manifest))) : undefined;
     const clean = handle.meta?.cleanCheckpoint as { id?: string; fingerprint?: string } | undefined;
     if (options.reuseClean && cleanFingerprint && clean?.id === handle.checkpointId && clean?.fingerprint === cleanFingerprint) {
       const previous = await this.store.getWorldCheckpoint(clean.id!);
@@ -282,6 +300,15 @@ export class WorldCheckpointService {
     }
   }
 
+  /** A restore's setup log: its steps are the task's, scrubbed of every secret it received. */
+  private async openSetupLog(taskId: string) {
+    const secrets = new TaskSecrets({ store: this.store, broker: this.broker }, await secretScope(this.store, taskId).catch(() => [taskId]));
+    return openSetupLog(this.store, taskId, 'restore', {
+      record: (payload) => this.store.appendEvent({ taskId, type: 'agent.activity', ts: Date.now(), payload }),
+      scrubber: () => secrets.refresh(),
+    });
+  }
+
   /**
    * Restore a world that is gone (hibernated or lost) where its task now runs:
    * on the provider its own Computer names when that differs (a move, wiki
@@ -291,6 +318,48 @@ export class WorldCheckpointService {
    * and the agent and the task's events say why.
    */
   async restoreWhereTaskRuns(checkpointId: string, handle: WorldHandle): Promise<WorldHandle> {
+    // People see the restore, not "Starting agent" (restoring.ts).
+    const checkpoint = await this.store.getWorldCheckpoint(checkpointId).catch(() => undefined);
+    const data = checkpoint ? await setupDataNeed(this.store, checkpoint.projectId, checkpointRevisions(checkpoint)).catch(() => undefined) : undefined;
+    const current = ((await this.store.currentWorld(handle.id).catch(() => undefined)) ?? handle) as WorldHandleRef;
+    await markRestoring(this.store, handle.id, current.generation ?? 1, data?.bytes).catch(() => undefined);
+    const told = (type: string, payload: Record<string, unknown> = {}) =>
+      this.store.appendEvent({ taskId: handle.id, type, ts: Date.now(), payload }).then(() => undefined, () => undefined);
+    await told(RESTORING_EVENT, { checkpointId, ...(data ? { dataBytes: data.bytes } : {}) });
+    // Its phases, as they happen, in the task's conversation (setup-log.ts).
+    const setup = await this.openSetupLog(handle.id);
+    await setup.begin();
+    await setup.phase('pick', 'Picking a computer');
+    try {
+      const restored = await withSetupLog(setup, async () => {
+        try { return await this.restoreWhereTaskRunsAt(checkpointId, handle); }
+        catch (error) {
+          // A disk no computer gives (pramana#231: 1024 GB, set by Bigger disk
+          // before tavya sized it by need) comes down to what the task needs,
+          // once, and the restore tries again at that size (disk-settle.ts).
+          if (!diskSizeMayBeWhy(error)) throw error;
+          const refused = error instanceof Error ? error.message : String(error);
+          const settled = await settleDiskSetting(this.store, handle.id, refused).catch(() => undefined);
+          if (!settled) throw error;
+          await this.addNotice(handle.id, `${settledDiskLine(settled, refused)}.`);
+          await setup.failPhase(errorFailure(error), { counted: false });
+          return await this.restoreWhereTaskRunsAt(checkpointId, handle);
+        }
+      });
+      await finishSetupLog(this.store, handle.id, setup);
+      return restored;
+    } catch (error) {
+      const room = capacityCause(error);
+      await finishSetupLog(this.store, handle.id, setup, { error, waits: Boolean(room) && room!.name !== 'ComputeCreditExhausted',
+        stopped: stoppedBy(error) });
+      throw error;
+    } finally {
+      await clearRestoring(this.store, handle.id).catch(() => undefined);
+      await told(RESTORE_ENDED_EVENT);
+    }
+  }
+
+  private async restoreWhereTaskRunsAt(checkpointId: string, handle: WorldHandle): Promise<WorldHandle> {
     const target = await taskProvider(this.store, handle.id);
     if (!target && this.router) {
       const routed = await this.restoreRouted(checkpointId, handle);
@@ -312,6 +381,8 @@ export class WorldCheckpointService {
         + 'build output, caches) and running processes did not carry over: reinstall or restart what you need.');
       return restored;
     } catch (error) {
+      // It comes back where it was instead: the phase that failed says why.
+      await currentSetupLog()?.failPhase(errorFailure(error), { counted: false });
       const reason = (error instanceof Error ? error.message : String(error)).trim().slice(0, 300);
       const task = await this.store.taskMetadataAsync(handle.id);
       let own: Record<string, unknown> = {};
@@ -349,7 +420,13 @@ export class WorldCheckpointService {
     if (!isAnyProvider(config.worldProvider) && !gaveWay) return undefined;
     const route = await this.router!.route(organizationId, config, handle.kind, { taskId: handle.id, worldId: handle.id }, autoNeeds);
     const { value: restored } = await this.router!.run(organizationId, route,
-      (candidate, reason) => this.restore(checkpointId, candidate.provider as WorldKind, { ...ambientActivityHooks(), routed: reason }),
+      (candidate, reason) => this.restore(checkpointId, candidate.provider as WorldKind, { ...ambientActivityHooks(), routed: reason, pick: candidatePick(candidate) })
+        .catch(async (error) => {
+          // A machine refused for room: the next candidate is tried, in the same phase if it was still picking.
+          const log = currentSetupLog();
+          if (!capacityCause(error) || log?.phaseKey !== 'pick') await log?.failPhase(errorFailure(error), { counted: !capacityCause(error) });
+          throw error;
+        }),
       (decision) => this.store.appendEvent({ taskId: handle.id, type: 'world.routed', ts: Date.now(),
         payload: { ...decision, restore: true, from: handle.kind, checkpointId, ...(gaveWay ? { gaveWay: { provider: handle.kind, reason: gaveWay } } : {}) } })
         .then(() => undefined));
@@ -516,14 +593,20 @@ export class WorldCheckpointService {
       if (previousLease?.worldId === checkpoint.worldId && previousLease.taskId === checkpoint.worldId)
         await this.runners.release(previousLeaseId, previousHandle!.provider ?? previousHandle!.kind);
     }
+    const pick = options?.pick ?? `${providerLabel(selected)} · ${describeMachine(machineShape({ resources }))}`;
+    await setupPhase('pick', 'Picking a computer', pick);
     const acquired = remote
       ? await this.runners.acquire({ project, taskId: checkpoint.worldId, worldId: checkpoint.worldId,
         provider: selected, priority: Number((await this.store.getTask(checkpoint.worldId))?.params.priority ?? 0),
         resources,
         signal: hooks.signal, heartbeat: hooks.heartbeat, waitUntil: hooks.waitUntil ?? ambientActivityHooks().waitUntil })
       : undefined;
+    // Admitted: what it picked, not the wait it had.
+    await setupPhase('pick', 'Picking a computer', pick);
+    currentSetupLog()?.hide(...Object.values(cloneCredentials ?? {}));
     let world: World;
     try {
+      await setupPhase('start', 'Starting the computer');
       // Recovery is a new provider allocation, just like createWorld: tenant
       // identity selects the organization-owned credential, while generation
       // keeps the provider's idempotency lookup away from the vanished sandbox.
@@ -587,6 +670,7 @@ export class WorldCheckpointService {
         world.handle = await this.resources.materialize(checkpoint.projectId, checkpoint.worldId, world,
           generation, revisions);
       }
+      await setupPhase('files', 'Restoring its files');
       const writes: Array<[string, RestoredFile]> = [];
       for await (const file of delta) {
         // `repo: ''` is a file outside every checkout, relative to the world root.
@@ -600,6 +684,12 @@ export class WorldCheckpointService {
         else writes.push([relative, file]);
       }
       await writeDeltaFiles(world, writes);
+      for (const [index, manifestRepo] of checkpoint.repos.entries()) {
+        const restoredRepo = worldRepos(world.handle)[index];
+        if (!manifestRepo.agentBranches?.length || !restoredRepo) continue;
+        const lost = await restoreAgentBranches(world, restoredRepo, manifestRepo.agentBranches, manifestRepo.agentBundle);
+        if (lost.length) world.handle.warnings = [...(world.handle.warnings ?? []), agentBranchesLost(lost)];
+      }
       const runtime = await activateProjectRuntime({ world, store: this.store, projectId: checkpoint.projectId,
         taskId: checkpoint.worldId, selection: environment, resources: this.resources,
         services: checkpoint.services, runSetupIfUnbuilt: true });
@@ -689,6 +779,13 @@ export class WorldCheckpointService {
     }
     await writeDeltaFiles(world, writes, options.signal);
     options.signal?.throwIfAborted();
+    // Concurrent agents' unlanded work, on the fork's own branches.
+    for (const repo of checkpoint.repos) {
+      const destination = destinations.get(repo.checkoutPath === '.' ? worldRepos(world.handle)[0]!.name : repo.checkoutPath);
+      if (!repo.agentBranches?.length || !destination) continue;
+      const lost = await restoreAgentBranches(world, destination, repo.agentBranches, repo.agentBundle);
+      if (lost.length) world.handle.warnings = [...(world.handle.warnings ?? []), agentBranchesLost(lost)];
+    }
   }
 
   /** A checkpoint's files in order, chunked or legacy. Each file's bytes are
@@ -741,6 +838,10 @@ export class WorldCheckpointService {
 interface RestoredFile { repo: string; path: string; deleted?: true; link?: string; executable?: true; content?: () => AsyncIterable<Buffer> }
 
 const noticeKey = (taskId: string) => `checkpoint-notice:${taskId}`;
+
+function agentBranchesLost(branches: string[]): string {
+  return `Unlanded work of called-in agents could not be restored: ${branches.join(', ')}. Their branches start again from the task's branch.`;
+}
 const taskNoticeKey = (taskId: string) => `task-notice:${taskId}`;
 
 function refusalNotice(error: CheckpointRefusedError): string {
@@ -873,4 +974,17 @@ async function checkoutPinnedHead(world: World, root: string, branch: string, he
   const here = await world.exec('git', ['checkout', '-B', branch], { cwd: root });
   if (here.code !== 0) throw new Error(`checkpoint commit ${headSha} is unavailable and ${branch} cannot be recreated: ${here.stderr}`);
   return 'its base';
+}
+
+/** A refusal a smaller disk could end: an account with no room for it, none
+ * within the task's price limit, or none whose disks are that big. Not an
+ * outage, spent credit or a full concurrency budget. */
+function diskSizeMayBeWhy(error: unknown): boolean {
+  for (let cause = error, depth = 0; cause && depth < 8; cause = (cause as { cause?: unknown }).cause, depth++) {
+    const name = (cause as { name?: string }).name;
+    if (name === 'ProviderCapacityFull' || name === 'ComputeAboveCeiling' || name === 'ComputerUnfit') return true;
+    if (name === 'ManagedComputeBusy' || name === 'ComputeCreditExhausted' || name === 'MachineQueued') return false;
+    if (String((cause as { message?: string }).message ?? '').startsWith('No computer this organization can use fits this task')) return true;
+  }
+  return false;
 }

@@ -1,6 +1,6 @@
 # tavya vs Paperclip
 
-How tavya differs from Paperclip, the open-source orchestrator for teams of AI agents, as of November 2026, and when to choose which.
+How tavya differs from Paperclip, the open-source orchestrator for teams of AI agents, as of December 2026, and when to choose which.
 
 ## What Paperclip is
 
@@ -20,7 +20,8 @@ Both are open source and put several vendors' agents in one place. Both have tas
 
 ## Where tavya is ahead
 
-- **Hosted, with a computer for every task.** Sign up and a task has its own cloud computer with your repositories, data and secrets; nothing to install or keep running. Or connect your own E2B, Daytona, Fly.io, Hetzner, AWS or Google Cloud account ([Cloud computers](/docs/computers)). Paperclip runs on your machine by default.
+- **Hosted, durable cloud orchestration (Temporal) — with a computer for every task.** Sign up and every task gets its own crash-proof cloud computer with your repositories, data and secrets; nothing to install, maintain across breaking releases, or wait on a waitlist for. Or connect your own E2B, Daytona, Fly.io, Hetzner, AWS or Google Cloud account ([Cloud computers](/docs/computers)). Paperclip runs local processes by default and Paperclip Cloud remains an invite-only waitlist.
+- **Built-in media generation & shared wiki memory.** Agents generate images, video and speech on one credit with no extra accounts, and read/update shared Git-backed project and organization wikis (Paperclip's LLM Wiki is an alpha plugin).
 - **A wallet.** Agents pay from a card with a budget per task; anything above it waits for your approval ([Give an agent a card with a budget](/docs/agent-payments)). Paperclip's budgets cap what agents spend on models: "Paperclip does not auto-detect 'this code is about to spend money.'"
 - **Logins, passwords and a mailbox built in.** Saved browser sessions, a password vault agents fill from without seeing, and an address for mail come with every organization. Paperclip reaches saved logins and an agent mailbox through accounts you bring at Browser Use Cloud and AgentMail.
 - **Work that lands.** A task's result arrives as a pull request or files with a live preview, and lands through a merge queue when its review route approves. Paperclip "does not push them to a remote git host on your behalf".

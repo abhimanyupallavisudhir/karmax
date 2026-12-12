@@ -314,7 +314,7 @@ describe('Paddle storage pack items', () => {
     const api = paddle([item('pri_team', 1), item('pri_seat', 2)]);
     await api.provider.updateStoragePacks({ subscriptionId: 'sub_1', storagePacks: 3, idempotencyKey: 'k' });
     expect(api.writes.at(-1)).toEqual({ items: [{ price_id: 'pri_team', quantity: 1 }, { price_id: 'pri_seat', quantity: 2 },
-      { price_id: 'pri_pack', quantity: 3 }], proration_billing_mode: 'prorated_next_billing_period' });
+      { price_id: 'pri_pack', quantity: 3 }], proration_billing_mode: 'prorated_immediately', on_payment_failure: 'prevent_change' });
     await api.provider.updateStoragePacks({ subscriptionId: 'sub_1', storagePacks: 1, idempotencyKey: 'k' });
     expect(api.writes.at(-1).items).toEqual([{ price_id: 'pri_team', quantity: 1 }, { price_id: 'pri_seat', quantity: 2 },
       { price_id: 'pri_pack', quantity: 1 }]);
@@ -348,14 +348,14 @@ describe('Paddle storage pack items', () => {
     const change = paddle([item('pri_team', 1), item('pri_seat', 2), item('pri_pack', 2)]);
     await change.provider.changePlan({ subscriptionId: 'sub_1', plan: 'individual', seats: 1, items: {}, idempotencyKey: 'k' });
     expect(change.writes.at(-1)).toEqual({ items: [{ price_id: 'pri_individual', quantity: 1 }, { price_id: 'pri_pack', quantity: 2 }],
-      proration_billing_mode: 'prorated_next_billing_period' });
+      proration_billing_mode: 'prorated_immediately', on_payment_failure: 'prevent_change' });
     await change.provider.changePlan({ subscriptionId: 'sub_1', plan: 'individual', seats: 1, items: {}, idempotencyKey: 'k' });
     expect(change.writes).toHaveLength(1);
 
     const seats = paddle([item('pri_team', 1), item('pri_seat', 2), item('pri_pack', 1)]);
     await seats.provider.updateSeats({ subscriptionId: 'sub_1', seats: 5, idempotencyKey: 'k' });
     expect(seats.writes.at(-1)).toEqual({ items: [{ price_id: 'pri_team', quantity: 1 }, { price_id: 'pri_seat', quantity: 4 },
-      { price_id: 'pri_pack', quantity: 1 }], proration_billing_mode: 'prorated_next_billing_period' });
+      { price_id: 'pri_pack', quantity: 1 }], proration_billing_mode: 'prorated_immediately', on_payment_failure: 'prevent_change' });
     await seats.provider.updateSeats({ subscriptionId: 'sub_1', seats: 1, idempotencyKey: 'k' });
     expect(seats.writes.at(-1).items).toEqual([{ price_id: 'pri_team', quantity: 1 }, { price_id: 'pri_pack', quantity: 1 }]);
   });
@@ -450,7 +450,7 @@ describe('Paddle compute pack items', () => {
     expect(await reconcile({ kind: 'change', subscriptionId: 'sub_1', plan: 'individual', seats: 1 })).toEqual({ id: 'sub_1' });
   });
 
-  it('grants compute packs only from the signed subscription, and none on a lapsed one', async () => {
+  it('grants monthly compute packs a subscription still carries only from the signed subscription, and none on a lapsed one; sells no more', async () => {
     const store = await Store.create(':memory:', { hosted: true });
     const organization = await store.createOrganization({ name: 'Paddle compute', ownerUserId: 'owner' });
     const api = paddle([item('pri_individual', 1)], compute);
@@ -461,8 +461,10 @@ describe('Paddle compute pack items', () => {
       data: { id: 'sub_1', customer_id: 'ctm_1', transaction_id: 'txn_packs', status, items, scheduled_change: null } });
     let delivery = snapshot('evt_created', '2026-10-01T00:00:00Z', [item('pri_individual', 1)]);
     await billing.handleWebhook(delivery.raw, delivery.signature);
-    expect(await billing.computePacks(organization.id, 2, 'compute-packs-1')).toMatchObject({ id: 'sub_1' });
-    expect((await store.organizationEntitlements(organization.id)).computePacks).toBe(0);
+    // Monthly packs are no longer sold (credit packs are one-time).
+    await expect(billing.computePacks(organization.id, 2, 'compute-packs-1')).rejects.toThrow(/no longer sold/);
+    expect(api.writes).toHaveLength(0);
+    // A subscription bought before still carries them, and they count.
     delivery = snapshot('evt_packs', '2026-10-01T00:01:00Z', [item('pri_individual', 1), computeItem(2)]);
     await billing.handleWebhook(delivery.raw, delivery.signature);
     expect(await billing.current(organization.id)).toMatchObject({ computePacks: 2, computePack: { available: true } });
@@ -531,13 +533,15 @@ describe('packs beside a gifted plan', () => {
 
   it('lets a gifted Individual take Team onto its packs, and keeps paid packs when the gift goes', async () => {
     const f = await gifted('individual');
-    await f.billing.checkoutPacks(f.organization.id, { computePacks: 1 }, urls, 'gift-compute-pack');
-    await f.deliver('customer.subscription.created', f.snapshot('active', 0, 1));
+    // Credit packs are one-time and bought apart (compute-topups.ts), never at a subscription checkout.
+    await expect(f.billing.checkoutPacks(f.organization.id, { computePacks: 1 }, urls, 'gift-compute-pack')).rejects.toThrow(/one-time/);
+    await f.billing.checkoutPacks(f.organization.id, { storagePacks: 1 }, urls, 'gift-storage-pack');
+    await f.deliver('customer.subscription.created', f.snapshot('active', 1, 0));
     await f.billing.changePlan(f.organization.id, 'team', 'gift-to-team');
     expect(f.provider.calls.at(-1)).toMatchObject({ method: 'changePlan', input: { subscriptionId: 'sub_alone', plan: 'team', seats: 1 } });
-    await f.deliver('customer.subscription.updated', f.snapshot('active', 0, 1, 'team'));
-    expect(await f.billing.current(f.organization.id)).toMatchObject({ plan: 'team', billedPlan: 'team', computePacks: 1,
-      billedMonthlyPriceCents: 1_900 + 1_000 });
+    await f.deliver('customer.subscription.updated', f.snapshot('active', 1, 0, 'team'));
+    expect(await f.billing.current(f.organization.id)).toMatchObject({ plan: 'team', billedPlan: 'team', storagePacks: 1,
+      billedMonthlyPriceCents: 1_900 + 400 });
 
     const alone = await gifted('team');
     await alone.billing.checkoutPacks(alone.organization.id, { storagePacks: 2 }, urls, 'gift-team-packs');
@@ -569,7 +573,7 @@ describe('packs beside a gifted plan', () => {
     await expect(f.billing.checkoutPacks(f.organization.id, { storagePacks: 1 }, urls, '')).rejects.toThrow(/Idempotency-Key/);
     vi.spyOn(f.provider, 'catalog').mockReturnValue({ individualPriceId: 'price_individual',
       teamBasePriceId: 'price_team_base', teamSeatPriceId: 'price_team_seat', storagePackPriceId: 'price_storage_pack' });
-    await expect(f.billing.checkoutPacks(f.organization.id, { computePacks: 1 }, urls, 'unpriced-compute')).rejects.toThrow(/not available/);
+    await expect(f.billing.checkoutPacks(f.organization.id, { computePacks: 1 }, urls, 'unpriced-compute')).rejects.toThrow(/one-time/);
     expect(f.provider.calls.filter((call) => call.method === 'createCheckout')).toHaveLength(0);
     await f.store.close();
   });
@@ -598,7 +602,7 @@ describe('Paddle subscriptions of packs alone', () => {
     const api = paddle([item('pri_pack', 1)], compute);
     await api.provider.updateComputePacks({ subscriptionId: 'sub_1', computePacks: 2, idempotencyKey: 'k' });
     expect(api.writes.at(-1)).toEqual({ items: [{ price_id: 'pri_pack', quantity: 1 }, { price_id: 'pri_compute', quantity: 2 }],
-      proration_billing_mode: 'prorated_next_billing_period' });
+      proration_billing_mode: 'prorated_immediately', on_payment_failure: 'prevent_change' });
     await api.provider.updateStoragePacks({ subscriptionId: 'sub_1', storagePacks: 0, idempotencyKey: 'k' });
     expect(api.writes.at(-1).items).toEqual([{ price_id: 'pri_compute', quantity: 2 }]);
     // Paddle has no empty subscription: the last pack cancels it when the period paid for ends.
@@ -616,7 +620,7 @@ describe('Paddle subscriptions of packs alone', () => {
     await api.provider.updateComputePacks({ subscriptionId: 'sub_1', computePacks: 0, idempotencyKey: 'k' });
     await api.provider.updateComputePacks({ subscriptionId: 'sub_1', computePacks: 3, idempotencyKey: 'k' });
     expect(api.writes.slice(-2)).toEqual([{ scheduled_change: null },
-      { items: [{ price_id: 'pri_compute', quantity: 3 }], proration_billing_mode: 'prorated_next_billing_period' }]);
+      { items: [{ price_id: 'pri_compute', quantity: 3 }], proration_billing_mode: 'prorated_immediately', on_payment_failure: 'prevent_change' }]);
     await api.provider.updateComputePacks({ subscriptionId: 'sub_1', computePacks: 2, idempotencyKey: 'k' });
     expect(await reconcile({ kind: 'compute', subscriptionId: 'sub_1', computePacks: 2 })).toEqual({ id: 'sub_1' });
   });
@@ -626,7 +630,7 @@ describe('Paddle subscriptions of packs alone', () => {
     await api.provider.updateStoragePacks({ subscriptionId: 'sub_1', storagePacks: 0, idempotencyKey: 'k' });
     await api.provider.changePlan({ subscriptionId: 'sub_1', plan: 'team', seats: 1, items: {}, idempotencyKey: 'k' });
     expect(api.writes.slice(-2)).toEqual([{ scheduled_change: null },
-      { items: [{ price_id: 'pri_team', quantity: 1 }, { price_id: 'pri_pack', quantity: 1 }], proration_billing_mode: 'prorated_next_billing_period' }]);
+      { items: [{ price_id: 'pri_team', quantity: 1 }, { price_id: 'pri_pack', quantity: 1 }], proration_billing_mode: 'prorated_immediately', on_payment_failure: 'prevent_change' }]);
     expect(api.subscription.scheduled_change).toBeNull();
 
     const planned = paddle([item('pri_individual', 1), item('pri_pack', 2)]);

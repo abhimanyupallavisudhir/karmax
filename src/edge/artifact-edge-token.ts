@@ -4,6 +4,13 @@
  * a key the Worker holds as a secret. The Worker decides nothing itself: tavya
  * checked who may open the file when it minted the URL, and chose the headers.
  * Web-standard (WebCrypto), for the gateway and the Worker alike.
+ *
+ * Changing the format: the app and the Worker go live minutes apart (Deploy
+ * uploads the Worker right after the app, wiki features/edge-worker-deploy),
+ * a URL lives an hour, and either can fail alone. So a release that changes it
+ * must keep both sides reading the previous format (the Worker accepting old
+ * URLs, the app minting what the live Worker reads) for one release, and drop
+ * the old one only in the next.
  */
 
 export interface ArtifactEdgeClaims {

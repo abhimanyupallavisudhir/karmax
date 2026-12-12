@@ -22,7 +22,7 @@ import type { TaskRecord } from '../../../domain/types.js';
 import type { Capability } from '../../capabilities.js';
 import { elicitationPolicy, type ElicitationPolicy } from '../../elicitation-policy.js';
 import type { McpElicitation } from '../../mcp-elicitations.js';
-import { ORGANIZATION_OWNER_CAPABILITY, PROJECT_OWNER_CAPABILITY } from '../../owner-authority.js';
+import { ORGANIZATION_OWNER_CAPABILITY, PROJECT_OWNER_CAPABILITY, operatorOutside } from '../../owner-authority.js';
 import { allowed, refused, step, type Decision } from '../decision.js';
 import type { AuthorizationEngine, Rule } from '../engine.js';
 import type { Principal } from '../principal.js';
@@ -160,7 +160,8 @@ async function credential(engine: AuthorizationEngine, principal: Principal, act
   if (!item) return allowed(how, step('vault.item', true, 'the item is chosen when approving; its reveal authority is checked then'));
   if (item.ownerUserId) return refused([how, step('vault.item.personal', false, 'a request may be answered with a personal item only when the task asked for it itself')]);
   const reveals = await may(engine, principal, ORGANIZATION_OWNER_CAPABILITY.reveal, scope)
-    || (!!item.ownerProjectId && await may(engine, principal, PROJECT_OWNER_CAPABILITY, { projectId: item.ownerProjectId, organizationId }));
+    || (!!item.ownerProjectId && await may(engine, principal, PROJECT_OWNER_CAPABILITY, { projectId: item.ownerProjectId, organizationId })
+      && !(await operatorOutside(engine.store, principal.token.principal, organizationId)));
   if (reveals) return allowed(how, step('vault.reveal', true, `may read “${item.label}”`));
   return engine.withGrantors({ ...refused([how, step('vault.reveal', false, `approving hands over “${item.label}”, which needs credential:reveal${item.ownerProjectId ? ' (or its project\'s maintainers)' : ''}`)],
     { capability: ORGANIZATION_OWNER_CAPABILITY.reveal, text: 'credential:reveal' }),
@@ -169,7 +170,7 @@ async function credential(engine: AuthorizationEngine, principal: Principal, act
     ...(item.ownerProjectId ? [{ capabilities: [PROJECT_OWNER_CAPABILITY], projectId: item.ownerProjectId }] : [])]));
 }
 
-/** A spend: a person's card is its owner's (or their Avatār's) alone; an organization's or project's, payment:write there. */
+/** A spend: a person's card is its owner's (or their Authorizer's) alone; an organization's or project's, payment:write there. */
 async function spend(engine: AuthorizationEngine, principal: Principal, action: DecideSpend): Promise<Decision> {
   const { request, card, organizationId, verb } = action;
   const owner = card?.scope === 'user' ? card.scopeId : undefined;
@@ -196,11 +197,11 @@ async function connection(engine: AuthorizationEngine, principal: Principal, act
     const decided = await personal(engine, principal, account.ownerId, organizationId, `${account.label} account`);
     if (!decided.allow) return { ...decided, whoCanGrant: [`user:${account.ownerId}`] };
     if (decided.reasons.some((reason) => reason.rule === 'owner.avatar')) {
-      // Their Avatār decides only what the request asks of them, as their sharing lets it, and only while they show it to the asking task's person.
+      // Their Authorizer decides only what the request asks of them, as their sharing lets it, and only while they show it to the asking task's person.
       const asker = request.taskId ? await engine.store?.taskPersonUserId(request.taskId) : undefined;
       const fits = !!request.offers?.includes(account.id) && normalizeSharing(sharing).decides === 'avatar'
         && sharingShows(normalizeSharing(sharing), account.ownerId, asker ?? undefined);
-      if (!fits) return refused([...decided.reasons, step('owner.avatar.allowed', false, `its owner's sharing doesn't let their Avatār decide this`)],
+      if (!fits) return refused([...decided.reasons, step('owner.avatar.allowed', false, `its owner's sharing doesn't let their Authorizer decide this`)],
         undefined, [`user:${account.ownerId}`]);
     }
     return decided;
@@ -233,7 +234,7 @@ async function connection(engine: AuthorizationEngine, principal: Principal, act
   }
   // A new connection a task asked for: a person who may edit the task connects it (with their own
   // account) or turns it down; an agent may decline or ignore it as the asking task's parent (decline)
-  // or a maintainer of its project — an autonomous project's Avatār among them.
+  // or a maintainer of its project — an autonomous project's Authorizer among them.
   if (verb === 'deny' && await parentOf(engine, principal, request.taskId))
     return allowed(step('request.parent', true, `{task:${principal.taskId}} is the asking task's parent, which may decline it`));
   const projectId = task?.projectId;
@@ -268,7 +269,7 @@ export interface ElicitationAudience {
 }
 
 /** Who is answering, as facts: a person (and whether they hold a capability, where), an agent of a task
- * (the Avatār it decides as, when it is a fork tavya started to decide), or nobody tavya knows. */
+ * (the Authorizer it decides as, when it is a fork tavya started to decide), or nobody tavya knows. */
 export type ElicitationAnswerer =
   | { kind: 'person'; userId: string; holds(capability: Capability, projectId?: string): Promise<boolean> }
   | { kind: 'agent'; taskId: string; avatarId?: string }
@@ -283,12 +284,12 @@ export async function elicitationPeopleText(audience: ElicitationAudience, recor
   return names.length ? names.join(' or ') : deciders.projectId ? 'a project maintainer' : 'an organization admin';
 }
 
-/** Whom a card waits on, in words: the Avatār it was routed to (or the people), else the people. */
+/** Whom a card waits on, in words: the Authorizer it was routed to (or the people), else the people. */
 export async function elicitationDecidersText(audience: ElicitationAudience, record: Pick<McpElicitation, 'deciders' | 'route'>): Promise<string> {
   const people = await elicitationPeopleText(audience, record);
   if (!record.route) return people;
   const name = (await audience.store.getAvatar(record.route.avatar).catch(() => undefined))?.name;
-  return `${name ? `Avatār ${name}` : 'the project’s Avatār'} (or ${people})`;
+  return `${name ? `Authorizer ${name}` : 'the project’s Authorizer'} (or ${people})`;
 }
 
 /**
@@ -297,7 +298,7 @@ export async function elicitationDecidersText(audience: ElicitationAudience, rec
  * `mayDecide` / `agentRefusal` wrap. A person: the account's owner, or whoever
  * holds the connection's settings authority where it is kept. An agent: never
  * the asking task's own (it is the party being checked), never to Ignore;
- * otherwise only the Avatār the card was routed to while the account's policy
+ * otherwise only the Authorizer the card was routed to while the account's policy
  * still says so, or anyone for an approval the policy makes automatic anyway —
  * never for a question only the person may answer.
  */
@@ -335,18 +336,18 @@ export async function judgeElicitation(audience: ElicitationAudience, record: Mc
       `only {grantors} can answer ${app}'s request: ${PERSON_ONLY_TEXT[record.personOnly.reason]}`, 'people');
   const routed = !!who.avatarId && record.route?.avatar === who.avatarId;
   if (routed && policy === 'avatar')
-    return allowed(step('elicitation.avatar', true, `{avatar:${who.avatarId}} decides ${app}'s request: it was routed to it, and its account lets the Avatār decide`));
+    return allowed(step('elicitation.avatar', true, `{avatar:${who.avatarId}} decides ${app}'s request: it was routed to it, and its account lets the Authorizer decide`));
   if (policy === 'auto' && automaticAnswer(record.request))
     return verb === 'approve' ? allowed(step('elicitation.auto', true, `${app}'s account approves automatically; an agent may accept with what tavya would send`))
       : refuse([step('elicitation.auto', false, `${app}'s account approves automatically: an agent may only accept`)],
         `${app}'s account approves automatically: an agent may only accept its request, with what tavya would send`, 'people');
   if (routed)
-    return refuse([step('elicitation.avatar', false, `${app}'s account no longer lets the Avatār decide`)],
-      `${app}'s account no longer lets the Avatār decide; it waits for {grantors}`, 'people');
-  return refuse([step('elicitation.policy', false, `${app}'s account's answer policy is "${policy === 'avatar' ? 'Let the Avatār decide' : 'Ask me'}"`
-    + (policy === 'avatar' && !record.route ? ', and no Avatār that approves requests took it' : ''))],
-  `only {grantors} can answer ${app}'s request: its account's answer policy is "${policy === 'avatar' ? 'Let the Avatār decide' : 'Ask me'}"`
-    + (policy === 'avatar' && !record.route ? ', and no Avatār that approves requests took it' : ''));
+    return refuse([step('elicitation.avatar', false, `${app}'s account no longer lets the Authorizer decide`)],
+      `${app}'s account no longer lets the Authorizer decide; it waits for {grantors}`, 'people');
+  return refuse([step('elicitation.policy', false, `${app}'s account's answer policy is "${policy === 'avatar' ? 'Let the Authorizer decide' : 'Ask me'}"`
+    + (policy === 'avatar' && !record.route ? ', and no Authorizer that approves requests took it' : ''))],
+  `only {grantors} can answer ${app}'s request: its account's answer policy is "${policy === 'avatar' ? 'Let the Authorizer decide' : 'Ask me'}"`
+    + (policy === 'avatar' && !record.route ? ', and no Authorizer that approves requests took it' : ''));
 }
 
 /** The principal as an elicitation's answerer (the gateway's reading: a person's token, or an agent's task). */
@@ -357,8 +358,8 @@ export function elicitationAnswerer(engine: AuthorizationEngine, principal: Prin
       holds: (capability, projectId) => may(engine, principal, capability, projectId ? { projectId, organizationId } : { organizationId }) };
   }
   if (principal.taskId && principal.kind !== 'system' && principal.kind !== 'person') {
-    // An Avatār's principal alone proves nothing (every fork of it has it, whoever started it):
-    // only a fork tavya started to decide answers as the Avatār.
+    // An Authorizer's principal alone proves nothing (every fork of it has it, whoever started it):
+    // only a fork tavya started to decide answers as the Authorizer.
     const avatarId = principal.kind === 'avatar' && principal.avatarRole === 'decide' ? principal.avatarId : undefined;
     return { kind: 'agent', taskId: principal.taskId, ...(avatarId ? { avatarId } : {}) };
   }

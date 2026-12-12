@@ -16,7 +16,11 @@ export interface TaskHeader extends TaskNumber { id: string; title: string; proj
   /** Set when the row is a pull request of its task (SPEC §11.1): the header is its task's. */
   pullRequest?: { taskId: string; checkout: string } }
 import { CEO_PROJECT_NAME, LEGACY_CEO_PROJECT_NAME, RESERVED_PROJECT_SLUGS } from '../domain/coordinator.js';
-import { ANY_PROVIDER, applyComputer, normalizeComputer, LOCAL_WORLD_KINDS, runsOnHost, defaultLoginSandboxes, type ComputerSpec } from '../domain/computer.js';
+import { forkSourceId, isDerivedTaskTitle, taskNaming } from '../domain/task-title.js';
+import { STORE_TASKS } from '../domain/task-store.js';
+import { parseTaskStart, startComputer, startParamsKey, type TaskStart } from '../domain/task-start.js';
+import { ANY_PROVIDER, applyComputer, normalizeComputer, LOCAL_WORLD_KINDS, runsOnHost, defaultLoginSandboxes, type ComputerSpec,
+  QUOTED_MAX_PRICE_SINCE, pricesSeen, quotedMaxPrices, withoutMaxPrice } from '../domain/computer.js';
 /** The local world kinds as an SQL list (`NOT IN (…)`): constants, never input. */
 const LOCAL_KINDS_SQL = LOCAL_WORLD_KINDS.map((kind) => `'${kind}'`).join(',');
 import { AdmissionBackpressureError } from '../domain/admission-error.js';
@@ -25,6 +29,7 @@ import { utf8Tail } from '../util/utf8-tail.js';
 import * as __asyncCollections from '../util/async-collections.js';
 import { DELEGATION_NO_EXPIRY } from '../domain/delegation-expiry.js';
 import { isDelegationWithdrawal } from '../domain/escalation.js';
+import { accountWaitNeedsPerson, LOGIN_WAIT_ALERT_DELAY_MS, LOGIN_WAIT_AUDIENCE } from '../domain/account-wait.js';
 import { humanAudience, reviewAudience, runAudience, runAudienceAsync } from './task-audience.js';
 import { credentialIds, taskSelectionTimes, decayVaultUsage, type VaultSelectionUsage, type VaultUsage } from '../util/vault-usage.js';
 import { assertAccountNameAllowed, canonicalAccountName } from '../domain/account-names.js';
@@ -41,7 +46,8 @@ import { watchAuthorityWrites } from './authorization-epoch.js';
 import { setImmediate as yieldTurn } from 'node:timers/promises';
 import { importSqliteDatabase, type SqliteImportResult } from './postgres-migration.js';
 import { passEntryMetadata } from '../autonomy/pass-path.js';
-import { COMMON_SETTINGS_WORKFLOW, SHARED_SETTING_NAMES, isWorkflowSettings, splitSharedSettings } from '../domain/shared-settings.js';
+import { COMMON_SETTINGS_WORKFLOW, SETTINGS_OWNED_PROJECT_CONFIG, SHARED_SETTING_NAMES, effectiveSettingsOwnedValue, isWorkflowSettings, settingsOwnedConfigValue,
+  splitSettingsOwnedConfig, splitSharedSettings, type SettingsOwnedProjectConfig } from '../domain/shared-settings.js';
 import {
   Project,
   ProjectConfig,
@@ -122,12 +128,13 @@ import {
 } from '../domain/entitlements.js';
 import { newId } from '../util/id.js';
 import type { TaskTemplateContent } from '../domain/task-templates.js';
-import { TODO_TITLE_SPLIT, splitTodoText, type SeenMark, type TodoChange, type TodoRow } from '../domain/todos.js';
+import type { RestartCause } from '../domain/turn-admission.js';
+import { TODO_TITLE_SPLIT, settledByTaskEnd, splitTodoText, type SeenMark, type TodoChange, type TodoRow } from '../domain/todos.js';
 import { BookmarkLimitError, type BookmarkRow } from '../domain/bookmarks.js';
 import { askDismissalsKey, readAskDismissals, waitSignature } from '../domain/task-asks.js';
 import { normalizeFollowUpTriggers, taskUnstarted, type FollowUpTrigger } from '../domain/triggers.js';
 import { EVENT_RETENTION_MS as PROJECT_EVENT_RETENTION_MS, EVENT_DISTINCT_VALUES, EVENT_OCCURRENCE_BYTES, EVENT_RECENT_OCCURRENCES,
-  boundEventPayload, valuesAtPath, type EventFollow, type EventOccurrence, type KeyedRun, type ProjectEvent, type ProjectEventClaim, type ProjectEventRecord,
+  boundEventPayload, hasTemplate, valuesAtPath, type EventFollow, type EventOccurrence, type KeyedRun, type ProjectEvent, type ProjectEventClaim, type ProjectEventRecord,
   type ProjectEventClaimState } from '../domain/project-events.js';
 import { paymentMerchantMatches } from '../util/payment-merchant.js';
 import { previewHostname } from '../gateway/previews.js';
@@ -148,6 +155,8 @@ import { READY_IMAGE_TABLES, READY_IMAGE_TABLE_NAMES } from './ready-images.js';
 import { TASK_HISTORY_TABLE_NAMES, forgetHistorySteps, taskHistoryTables } from './task-history.js';
 import { AGENT_STEP_TABLES, AGENT_STEP_TABLE_NAMES, countSteps, countTurns, eventTurns, mergeCountedSteps, postgresStepTriggers,
   sqliteStepTriggers, stepOf, turnOf } from './agent-steps.js';
+import { ATTENTION_TABLES, ATTENTION_TABLE_NAMES } from './attention.js';
+import { METRIC_TABLES, METRIC_TABLE_NAMES, METRIC_TASK_TABLE_NAMES } from './metrics.js';
 import type { SiteAnalyticsCount, SiteAnalyticsRow, SiteVisitorMark } from '../domain/site-analytics.js';
 
 /** How many dismissals a person's preferences keep (the newest). */
@@ -476,6 +485,8 @@ export class Store {
     (await this.migrateConversations());
     (await this.migrateSavedViews());
     (await this.migrateSharedSettings());
+    (await this.migrateSettingsOwnedConfig());
+    (await this.migrateRunTitles());
     (await this.paymentTransaction(async () => {
       if ((await this.kvGet('migration:unique-card-names'))) return;
       const rows = (await this.db.prepare(`SELECT c.id, c.label, c.scope, c.scopeId, p.organizationId
@@ -497,6 +508,52 @@ export class Store {
 
   /** Upgrade old snapshots in bounded pages before accepting traffic. The old
    * fields remain readable during imports; every new write uses the split form. */
+  /** Once, when titles became manual or automatic: an unstarted task (a
+   *  draft, a task armed on a trigger, a series) whose title is the one its
+   *  params give it — by today's rule, the rule before 2026-11, or a fork's
+   *  former "Fork of #3 do" — keeps following its prompt. Every other title is
+   *  kept as it is, as someone's. */
+  private async markAutomaticTitles(): Promise<void> {
+    const rows = (await this.db.prepare(`SELECT id, title, params FROM tasks
+      WHERE params LIKE '%"draft"%' OR params LIKE '%"triggerState"%' OR params LIKE '%"repeatable"%'`).all()) as Array<{ id: string; title: string; params: string }>;
+    for (const row of rows) {
+      let params: Record<string, unknown>;
+      try { params = JSON.parse(row.params); } catch { continue; }
+      if (!taskUnstarted(params)) continue;
+      const sourceId = forkSourceId(params);
+      const source = sourceId ? (await this.db.prepare('SELECT num, title FROM tasks WHERE id = ?').get(sourceId)) as { num?: number | null; title: string } | undefined : undefined;
+      if (isDerivedTaskTitle(row.title, params, source)) (await this.db.prepare('UPDATE tasks SET titleManual = 0 WHERE id = ?').run(row.id));
+    }
+  }
+
+  /** Once, when a title with `{{…}}` became the `title` of the event
+   *  triggers that fill it (taskNaming, task #1397): a series or armed task
+   *  saved with one moves it there and is named by its store item, else
+   *  automatically; a run made by hand from a store item's series, which had
+   *  no event to fill it, is named as the store item. */
+  private async migrateRunTitles(): Promise<void> {
+    return this.db.transaction(async () => {
+      (await this.db.lock('store-migration'));
+      if ((await this.kvGet('migration:run-titles'))) return;
+      const rows = (await this.db.prepare(`SELECT id, title, params FROM tasks WHERE title LIKE '%{{%'`).all()) as Array<{ id: string; title: string; params: string }>;
+      for (const row of rows) {
+        let params: Record<string, unknown>;
+        try { params = JSON.parse(row.params); } catch { continue; }
+        if (!params || typeof params !== 'object' || !hasTemplate(row.title)) continue;
+        if (taskUnstarted(params)) {
+          const naming = taskNaming(row.title, params);
+          if (!naming.triggers) continue;
+          (await this.db.prepare('UPDATE tasks SET params = ? WHERE id = ? AND params = ?').run(JSON.stringify({ ...params, triggers: naming.triggers }), row.id, row.params));
+          (await this.db.prepare('UPDATE tasks SET title = ?, titleManual = ? WHERE id = ? AND title = ?').run(naming.title, naming.manual ? 1 : 0, row.id, row.title));
+          continue;
+        }
+        const storeName = STORE_TASKS.find((entry) => entry.id === params.template)?.name;
+        if (storeName) (await this.db.prepare('UPDATE tasks SET title = ? WHERE id = ? AND title = ?').run(storeName, row.id, row.title));
+      }
+      (await this.kvSet('migration:run-titles', '1'));
+    });
+  }
+
   private async migrateConversations(): Promise<void> {
     return this.db.transaction(async () => {
     (await this.db.lock('store-migration'));
@@ -540,6 +597,75 @@ export class Store {
     }
     (await this.kvSet(marker, '1'));
     });
+  }
+
+  /** Settings-owned project config (SETTINGS_OWNED_PROJECT_CONFIG: several
+   * branches, remote policy, landing authority) leaves the stored config, once
+   * (owner's decision, task #1323, wiki features/project-settings-home):
+   * - The project's own row value wins where it has one: Task defaults showed
+   *   it and every top-level task ran with it.
+   * - A project with no settings row at all showed and used its config's
+   *   `remote` as its own Task default: that value moves into a new row (with
+   *   the base, target and copy globs the config gave it), unless it only
+   *   repeats what the project inherits, which is dropped.
+   * - Anything else is a copy Task defaults never showed (sub-tasks and some
+   *   landing steps read it): dropped, so the project inherits.
+   * Each project it changes is audited (`project.settings-moved`, old and new
+   * value per field) and, when it moved any, one summary line is printed.
+   * Re-running finds nothing to move. */
+  private async migrateSettingsOwnedConfig(force = false): Promise<void> {
+    const summary = await this.db.transaction(async () => {
+    (await this.db.lock('store-migration'));
+    const marker = 'migration:settings-owned-project-config:v2';
+    if (!force && await this.kvGet(marker)) return undefined;
+    const rows = (await this.db.prepare('SELECT id, organizationId, config FROM projects').all()) as Array<{ id: string; organizationId: string | null; config: string }>;
+    const update = this.db.prepare('UPDATE projects SET config=? WHERE id=? AND config=?');
+    const audit = this.db.prepare('INSERT INTO audit_log (ts, principalId, action, scopeKey, detail) VALUES (?, ?, ?, ?, ?)');
+    const counts: Record<string, Record<string, number>> = {};
+    let projects = 0;
+    let changedForTasks = 0;
+    for (const row of rows) {
+      let config: Record<string, unknown>;
+      try { config = JSON.parse(row.config) as Record<string, unknown>; } catch { continue; }
+      if (!config || typeof config !== 'object' || Array.isArray(config)) continue;
+      const { rest, owned } = splitSettingsOwnedConfig(config);
+      if (Object.keys(rest).length === Object.keys(config).length) continue;
+      const organizationId = row.organizationId ?? 'org_personal';
+      const common = (await this.getSettings(row.id, COMMON_SETTINGS_WORKFLOW));
+      const rowless = !common && !(await this.getSettings(row.id, 'software-dev'));
+      const inherited = (await this.inheritedTaskDefaults(organizationId));
+      const context = { hosted: process.env.KARMAX_DEPLOYMENT === 'hosted', landsByPush: landsByPushOnTavya(rest.repos as string[] | undefined) };
+      const moved: Record<string, unknown> = {};
+      const changes: Array<Record<string, unknown>> = [];
+      for (const key of SETTINGS_OWNED_PROJECT_CONFIG) {
+        if (owned[key] === undefined) continue;
+        let value: unknown;
+        try { value = settingsOwnedConfigValue(key, owned[key], false); } catch { value = undefined; }
+        const own = common?.[key];
+        const before = effectiveSettingsOwnedValue(key, value, context);
+        const inheritedValue = effectiveSettingsOwnedValue(key, inherited[key], context);
+        const outcome = own !== undefined ? 'row-wins'
+          : key === 'remote' && rowless && value !== undefined && before !== inheritedValue ? 'moved-to-row' : 'dropped';
+        if (outcome === 'moved-to-row') moved[key] = before;
+        const after = outcome === 'row-wins' ? effectiveSettingsOwnedValue(key, own, context) : outcome === 'moved-to-row' ? before : inheritedValue;
+        if (before !== after) changedForTasks++;
+        changes.push({ key, config: owned[key], ...(own !== undefined ? { row: own } : {}), outcome, before, after });
+        ((counts[key] ??= {})[outcome] = (counts[key][outcome] ?? 0) + 1);
+      }
+      if (Object.keys(moved).length) (await this.setSettings(row.id, COMMON_SETTINGS_WORKFLOW, { ...legacyTaskDefaults(rest), ...moved }));
+      (await update.run(JSON.stringify(rest), row.id, row.config));
+      (await audit.run(Date.now(), 'system:migration', 'project.settings-moved', `project:${row.id}`, JSON.stringify({
+        migration: marker, projectId: row.id, organizationId, changes,
+        ...(config.openGithubPr !== undefined ? { openGithubPr: config.openGithubPr } : {}) })));
+      projects++;
+    }
+    (await this.kvSet(marker, '1'));
+    return { projects, changedForTasks, counts };
+    });
+    // Said once, when it moved something; a database with nothing to move is quiet.
+    if (!summary?.projects) return;
+    const detail = Object.entries(summary.counts).map(([key, outcomes]) => `${key} ${Object.entries(outcomes).map(([outcome, n]) => `${n} ${outcome}`).join(', ')}`).join('; ');
+    console.log(`[karmax] Task defaults are the one home of several branches, remote policy and landing authority: ${summary.projects} project config${summary.projects === 1 ? '' : 's'} moved${detail ? ` (${detail})` : ''}; ${summary.changedForTasks} value${summary.changedForTasks === 1 ? '' : 's'} sub-tasks get changed (audit: project.settings-moved).`);
   }
 
   /** Two settings-row repairs, once:
@@ -806,7 +932,7 @@ export class Store {
         title TEXT NOT NULL, workflow TEXT NOT NULL, workflowVersion TEXT NOT NULL,
         params TEXT NOT NULL, createdAt INTEGER NOT NULL, ord INTEGER NOT NULL,
         parentTaskId TEXT, lastView TEXT, completedAt INTEGER, statusChangedAt INTEGER, createdBy TEXT, assignee TEXT,
-        delegate TEXT, confirmationPolicy TEXT, createdVia TEXT
+        delegate TEXT, confirmationPolicy TEXT, createdVia TEXT, titleManual INTEGER NOT NULL DEFAULT 1
       );
       CREATE TABLE IF NOT EXISTS organizations (
         id TEXT PRIMARY KEY, name TEXT NOT NULL, slug TEXT NOT NULL UNIQUE,
@@ -1023,7 +1149,8 @@ export class Store {
       CREATE TABLE IF NOT EXISTS usage_admissions (
         id TEXT PRIMARY KEY, organizationId TEXT NOT NULL, projectId TEXT NOT NULL, taskId TEXT NOT NULL,
         kind TEXT NOT NULL, provider TEXT NOT NULL, model TEXT, fundingSource TEXT NOT NULL,
-        state TEXT NOT NULL, reservedCostMicros INTEGER NOT NULL DEFAULT 0, createdAt INTEGER NOT NULL, releasedAt INTEGER
+        state TEXT NOT NULL, reservedCostMicros INTEGER NOT NULL DEFAULT 0, createdAt INTEGER NOT NULL, releasedAt INTEGER,
+        restartCause TEXT
       );
       CREATE TABLE IF NOT EXISTS compute_holds (
         id TEXT PRIMARY KEY, organizationId TEXT NOT NULL, taskId TEXT, worldId TEXT, provider TEXT NOT NULL,
@@ -1044,6 +1171,13 @@ export class Store {
       CREATE TABLE IF NOT EXISTS compute_credit_months (
         organizationId TEXT NOT NULL, month TEXT NOT NULL, allowanceMicros INTEGER NOT NULL, drawnMicros INTEGER,
         PRIMARY KEY (organizationId, month)
+      );
+      -- What each closed month drew from each prepaid credit purchase (wiki
+      -- features/managed-compute § Prepaid credit): the ledger behind every
+      -- balance, expiry and liability figure.
+      CREATE TABLE IF NOT EXISTS compute_credit_draws (
+        organizationId TEXT NOT NULL, month TEXT NOT NULL, topUpId TEXT NOT NULL, drawnMicros INTEGER NOT NULL,
+        PRIMARY KEY (organizationId, month, topUpId)
       );
       CREATE TABLE IF NOT EXISTS promoted_artifacts (
         id TEXT PRIMARY KEY, organizationId TEXT NOT NULL, projectId TEXT NOT NULL,
@@ -1304,13 +1438,14 @@ export class Store {
       -- info | work; \`owner\` kept for older readers), the work's \`status\`, an Info
       -- sub-section (\`grp\`), a blocked/dropped \`note\` and \`waitsOn\`; \`changedAt\` (what a
       -- reader sees changed: seen before, it is unseen again), \`sourceAt\` (when the agent wrote
-      -- it: its message), \`seenAllAt\` (seen by everyone then: items finished before seen marks).
+      -- it: its message), \`seenAllAt\` (seen by everyone then: items finished before seen marks),
+      -- \`task\` (the task that does a work item: its end closes it, § Work that ends by itself).
       CREATE TABLE IF NOT EXISTS task_todos (
         taskId TEXT NOT NULL, id TEXT NOT NULL, text TEXT NOT NULL, body TEXT, position REAL, owner TEXT NOT NULL,
         done INTEGER NOT NULL DEFAULT 0, doneBy TEXT, doneAt INTEGER,
         createdBy TEXT NOT NULL, createdAt INTEGER NOT NULL, updatedAt INTEGER NOT NULL,
         deletedAt INTEGER, notice TEXT, noticeBy TEXT,
-        section TEXT, status TEXT, grp TEXT, note TEXT, waitsOn TEXT, changedAt INTEGER, sourceAt INTEGER, seenAllAt INTEGER,
+        section TEXT, status TEXT, grp TEXT, note TEXT, waitsOn TEXT, changedAt INTEGER, sourceAt INTEGER, seenAllAt INTEGER, task TEXT,
         PRIMARY KEY (taskId, id)
       );
       -- Who has seen which item of a task's Status card (per person, wiki features/task-status § Seen):
@@ -1499,6 +1634,10 @@ export class Store {
       }
     }
     await this.migrateAgentSteps();
+    // People's attention (src/store/attention.ts): derived, rebuilt from events.
+    await this.db.exec(ATTENTION_TABLES);
+    // Operational metrics (src/store/metrics.ts): rollups derived from events and usage.
+    await this.db.exec(METRIC_TABLES);
     await this.migrateBoundedStepKeys();
     if (!(await this.kvGet('migration:auto-computer-size'))) {
       await this.autoSizeStoredDefaults();
@@ -1506,6 +1645,10 @@ export class Store {
     }
     // A task's searchable history (wiki features/history-search): derived, indexed on demand.
     for (const sql of taskHistoryTables(this.db.dialect)) await (this.db.dialect === 'postgres' ? this.db.exec(sql) : this.db.prepare(sql).run());
+    if (!(await this.kvGet('migration:quoted-max-prices'))) {
+      await this.clearQuotedMaxPrices();
+      await this.kvSet('migration:quoted-max-prices', '1');
+    }
     if (!(await this.kvGet('migration:delegations-without-expiry'))) {
       await this.extendDelegationsWithoutExpiry();
       await this.kvSet('migration:delegations-without-expiry', '1');
@@ -1591,6 +1734,9 @@ export class Store {
       for (const column of ['section TEXT', 'status TEXT', 'grp TEXT', 'note TEXT', 'waitsOn TEXT', 'changedAt INTEGER', 'sourceAt INTEGER', 'seenAllAt INTEGER'])
         await this.db.exec(`ALTER TABLE task_todos ADD COLUMN ${column}`);
     }
+    // The task that does a work item: its end closes the item (wiki features/task-status § Work that ends by itself).
+    if (!todoCols.some(column => column.name === 'task')) await this.db.exec('ALTER TABLE task_todos ADD COLUMN task TEXT');
+    await this.db.exec('CREATE INDEX IF NOT EXISTS idx_task_todos_task ON task_todos(task) WHERE task IS NOT NULL');
     await this.db.exec(`UPDATE task_todos SET
         section = CASE WHEN owner = 'you' THEN 'you' ELSE 'work' END,
         status = CASE WHEN owner = 'you' THEN NULL WHEN done = 1 THEN 'done' ELSE 'working' END,
@@ -1725,6 +1871,9 @@ export class Store {
     const usageAdmissionCols = (await this.db.prepare('PRAGMA table_info(usage_admissions)').all()) as { name: string }[];
     if (!usageAdmissionCols.some((c) => c.name === 'reservedCostMicros'))
       (await this.db.exec('ALTER TABLE usage_admissions ADD COLUMN reservedCostMicros INTEGER NOT NULL DEFAULT 0'));
+    // Why a turn's attempt after the first ran (src/domain/turn-admission.ts restartCause).
+    if (!usageAdmissionCols.some((c) => c.name === 'restartCause'))
+      (await this.db.exec('ALTER TABLE usage_admissions ADD COLUMN restartCause TEXT'));
     const githubStateCols = (await this.db.prepare('PRAGMA table_info(github_install_states)').all()) as { name: string }[];
     if (!githubStateCols.some((c) => c.name === 'returnTo'))
       (await this.db.exec('ALTER TABLE github_install_states ADD COLUMN returnTo TEXT'));
@@ -1777,6 +1926,12 @@ export class Store {
     }
     if (!cols.some((c) => c.name === 'createdBy')) (await this.db.exec('ALTER TABLE tasks ADD COLUMN createdBy TEXT'));
     if (!cols.some((c) => c.name === 'createdVia')) (await this.db.exec('ALTER TABLE tasks ADD COLUMN createdVia TEXT'));
+    // Whether a title is someone's (wiki features/task-titles): every stored one
+    // is, except an unstarted task's that is what its params name it now.
+    if (!cols.some((c) => c.name === 'titleManual')) {
+      (await this.db.exec('ALTER TABLE tasks ADD COLUMN titleManual INTEGER NOT NULL DEFAULT 1'));
+      (await this.markAutomaticTitles());
+    }
     if (!cols.some((c) => c.name === 'assignee')) (await this.db.exec('ALTER TABLE tasks ADD COLUMN assignee TEXT'));
     if (!cols.some((c) => c.name === 'delegate')) (await this.db.exec('ALTER TABLE tasks ADD COLUMN delegate TEXT'));
     if (!cols.some((c) => c.name === 'confirmationPolicy')) (await this.db.exec('ALTER TABLE tasks ADD COLUMN confirmationPolicy TEXT'));
@@ -1814,6 +1969,17 @@ export class Store {
       (await this.db.exec('ALTER TABLE subscription_billing_accounts ADD COLUMN storagePacks INTEGER NOT NULL DEFAULT 0'));
     if (!subscriptionBillingCols.some((c) => c.name === 'computePacks'))
       (await this.db.exec('ALTER TABLE subscription_billing_accounts ADD COLUMN computePacks INTEGER NOT NULL DEFAULT 0'));
+    // Compute packs became one-time prepaid credit (wiki features/managed-compute
+    // § Prepaid credit): a manual pack and an auto top-up are one kind of row;
+    // credit bought from then on expires a year after it was paid for. Rows
+    // from before keep no expiry (they were sold as lasting until used).
+    const topUpCols = (await this.db.prepare('PRAGMA table_info(compute_topups)').all()) as { name: string }[];
+    for (const [name, type] of [['kind', 'TEXT'], ['packs', 'INTEGER'], ['expiresAt', 'INTEGER'], ['requestKey', 'TEXT'],
+      ['requestedBy', 'TEXT'], ['method', 'TEXT'], ['checkoutUrl', 'TEXT'], ['taxCents', 'INTEGER'], ['totalCents', 'INTEGER'],
+      ['expiredMicros', 'INTEGER']] as const)
+      if (!topUpCols.some((c) => c.name === name)) (await this.db.exec(`ALTER TABLE compute_topups ADD COLUMN ${name} ${type}`));
+    (await this.db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_compute_topups_request
+      ON compute_topups(organizationId, requestKey) WHERE requestKey IS NOT NULL`));
     (await this.db.exec(`UPDATE subscription_billing_accounts SET lastEventRank=CASE status
       WHEN 'canceled' THEN 690 WHEN 'incomplete_expired' THEN 680
       WHEN 'unpaid' THEN 670 WHEN 'paused' THEN 660 WHEN 'incomplete' THEN 650
@@ -1928,7 +2094,9 @@ export class Store {
     assertRoutableName('project', path.name);
     if (!options.coordinator) assertUnreservedProjectName(path.name);
     (await this.assertUniqueProjectName(organizationId, path.name));
-    const config = writableProjectConfig(requested);
+    const { rest, owned } = splitSettingsOwnedConfig(requested as Record<string, unknown>);
+    for (const [key, value] of Object.entries(owned)) settingsOwnedConfigValue(key as SettingsOwnedProjectConfig, value);
+    const config = rest as ProjectConfig;
     validateProjectExecutionConfig(config);
     const ord = ((await this.db
       .prepare('SELECT COALESCE(MAX(ord), -1) AS m FROM projects WHERE organizationId = ?')
@@ -1938,6 +2106,7 @@ export class Store {
     (await this.db
       .prepare('INSERT INTO projects (id, organizationId, name, createdAt, config, ord, folder, coordinator) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
       .run(p.id, organizationId, p.name, p.createdAt, JSON.stringify(p.config), ord, p.folder ?? null, options.coordinator ? 1 : 0));
+    (await this.writeSettingsOwnedConfig(p.id, owned, config));
     // every project gets a default task list
     (await this.createList(p.id, 'Tasks'));
     if (options.creator && (await this.organizationMembership(organizationId, options.creator)))
@@ -2315,9 +2484,12 @@ export class Store {
     const organization = (await this.getOrganizationExecutionPolicy(value.organizationId ?? 'org_personal'));
     const providerChanged = Boolean(value.config.worldProvider
       && value.config.worldProvider !== organization.worldProvider);
-    const config = {
+    const config: ProjectConfig = {
       ...organization,
-      ...value.config,
+      ...splitSettingsOwnedConfig(value.config as Record<string, unknown>).rest as ProjectConfig,
+      // Several branches, remote policy and landing authority are Task defaults:
+      // read from the settings rows, never from a config copy (SETTINGS_OWNED_PROJECT_CONFIG).
+      ...(await this.projectTaskDefaults(value)),
       // A pool belongs to one provider. Selecting a different provider at the
       // project level therefore falls back to that provider's managed pool
       // unless the project explicitly selects a compatible pool of its own.
@@ -2340,16 +2512,36 @@ export class Store {
     return config;
   }
 
-  /** A task's effective execution config: its project's, with the task's own
-   * Computer (`params.computer`) layered on. Every world creation, restore and
+  /** A task's effective execution config: its project's, with the Computer it
+   * started on (its start record, domain/task-start.ts) and then its own
+   * Computer (`params.computer`) layered on — so a Task defaults change after
+   * it started never moves or resizes it. Every world creation, restore and
    * lifecycle decision for the task reads this. */
-  async effectiveTaskConfig(project: Project | string, taskId: string): Promise<ProjectConfig> {
+  async effectiveTaskConfig(project: Project | string, taskId: string, options: { asStarted?: boolean } = {}): Promise<ProjectConfig> {
     const config = (await this.effectiveProjectConfig(project));
     const params = (await this.getTask(taskId))?.params;
     let computer: ComputerSpec | undefined;
     // Validated when stored; a value that predates validation is ignored, never fatal.
     try { computer = normalizeComputer(params?.computer); } catch { computer = undefined; }
-    return applyComputer(config, computer);
+    // `asStarted: false`: what its Computer gives now, as for a task starting now.
+    let started: ComputerSpec | undefined;
+    try { started = options.asStarted === false ? undefined : normalizeComputer(startComputer(await this.taskStart(taskId))); }
+    catch { started = undefined; }
+    return applyComputer(applyComputer(config, started), computer);
+  }
+
+  /** The settings a task's first run started with (domain/task-start.ts). */
+  async taskStart(taskId: string): Promise<TaskStart | undefined> {
+    return parseTaskStart(await this.kvGet(startParamsKey(taskId)));
+  }
+
+  /** Record a task's start settings unless it already has them: written once,
+   * at its first start, and never replaced by a later run's. Returns the record
+   * the task keeps. */
+  async claimTaskStart(taskId: string, values: Record<string, unknown>, from: NonNullable<TaskStart['from']>): Promise<TaskStart> {
+    const record: TaskStart = { at: Date.now(), values, from };
+    if (await this.kvClaim(startParamsKey(taskId), JSON.stringify(record))) return record;
+    return (await this.taskStart(taskId)) ?? record;
   }
 
   async setProjectExecutionPolicy(id: string, override: Partial<Record<keyof OrganizationExecutionPolicy, unknown>>): Promise<Project> {
@@ -2360,7 +2552,8 @@ export class Store {
     const existing = (await this.lockedProject(id));
     if (!existing) throw new Error(`no project ${id}`);
     const config: Record<string, unknown> = { ...existing.config };
-    for (const key of ['worldProvider', 'runnerPoolId', 'resources', 'network', 'environment', 'monthlyBudgetMicros', 'hibernateAfterMs', 'region', 'browseVia'] as const) {
+    for (const key of ['worldProvider', 'runnerPoolId', 'resources', 'network', 'environment', 'monthlyBudgetMicros', 'hibernateAfterMs', 'region', 'browseVia',
+      'maxPriceMicrosPerHour'] as const) {
       if (!Object.prototype.hasOwnProperty.call(override, key)) continue;
       const value = override[key];
       if (value == null) delete config[key];
@@ -2385,10 +2578,12 @@ export class Store {
 
     const existing = (await this.lockedProject(id));
     if (!existing) throw new Error(`no project ${id}`);
-    const merged = writableProjectConfig({ ...existing.config, ...config });
+    const { rest, owned } = splitSettingsOwnedConfig(config as Record<string, unknown>);
+    const merged = splitSettingsOwnedConfig({ ...existing.config, ...rest } as Record<string, unknown>).rest as ProjectConfig;
     validateProjectExecutionConfig(merged);
     if (process.env.KARMAX_DEPLOYMENT === 'hosted' && runsOnHost(merged.worldProvider ?? 'e2b'))
       throw new Error('hosted projects require a remote world provider');
+    (await this.writeSettingsOwnedConfig(id, owned, merged));
     (await this.db.prepare('UPDATE projects SET config = ? WHERE id = ?').run(JSON.stringify(merged), id));
     // An unpinned resource or secret location is relative to the working folder,
     // which moves when the project gains a second repository or keeps only one:
@@ -2446,7 +2641,9 @@ export class Store {
       (await deleteRows(this.db, 'collaboration_requests', 'requesterTaskId', taskIds));
       (await deleteRows(this.db, 'collaboration_requests', 'targetTaskId', taskIds));
       (await deleteRows(this.db, 'events', 'taskId', taskIds));
-      for (const table of AGENT_STEP_TABLE_NAMES) (await deleteRows(this.db, table, 'taskId', taskIds));
+      for (const table of [...AGENT_STEP_TABLE_NAMES, ...ATTENTION_TABLE_NAMES, ...METRIC_TASK_TABLE_NAMES]) (await deleteRows(this.db, table, 'taskId', taskIds));
+      (await this.db.prepare('DELETE FROM metric_days WHERE projectId=?').run(id));
+      (await this.db.prepare('DELETE FROM metric_incidents WHERE projectId=?').run(id));
       (await deleteRows(this.db, WORLD_USAGE_TABLE, 'taskId', taskIds));
       for (const table of TASK_HISTORY_TABLE_NAMES) (await deleteRows(this.db, table, 'taskId', taskIds));
       (await deleteRows(this.db, 'world_instances', 'worldId', taskIds));
@@ -3426,7 +3623,9 @@ export class Store {
       (await deleteRows(this.db, 'collaboration_requests', 'requesterTaskId', taskIds));
       (await deleteRows(this.db, 'collaboration_requests', 'targetTaskId', taskIds));
       (await deleteRows(this.db, 'events', 'taskId', taskIds));
-      for (const table of AGENT_STEP_TABLE_NAMES) (await deleteRows(this.db, table, 'taskId', taskIds));
+      for (const table of [...AGENT_STEP_TABLE_NAMES, ...ATTENTION_TABLE_NAMES, ...METRIC_TASK_TABLE_NAMES]) (await deleteRows(this.db, table, 'taskId', taskIds));
+      (await this.db.prepare('DELETE FROM metric_days WHERE organizationId=?').run(organizationId));
+      (await this.db.prepare('DELETE FROM metric_incidents WHERE organizationId=?').run(organizationId));
       (await deleteRows(this.db, WORLD_USAGE_TABLE, 'taskId', taskIds));
       for (const table of TASK_HISTORY_TABLE_NAMES) (await deleteRows(this.db, table, 'taskId', taskIds));
       (await deleteRows(this.db, 'world_instances', 'worldId', taskIds));
@@ -4614,6 +4813,9 @@ export class Store {
     idempotencyKey?: string;
     listId?: string;
     title: string;
+    /** false: `title` is the automatic one (derivedTaskTitle), which follows the
+     *  task's prompt; default true, a title someone gave (wiki features/task-titles). */
+    titleManual?: boolean;
     workflow: string;
     workflowVersion: string;
     params: TaskParams;
@@ -4679,6 +4881,8 @@ export class Store {
       projectId: input.projectId,
       listId,
       title: input.title,
+      // A title is someone's unless the caller says it named the task itself.
+      titleManual: input.titleManual !== false,
       workflow: input.workflow,
       executionWorkflow: input.workflow,
       workflowVersion: input.workflowVersion,
@@ -4694,8 +4898,8 @@ export class Store {
     };
     (await this.db
       .prepare(
-        `INSERT INTO tasks (id, num, projectId, listId, title, workflow, executionWorkflow, workflowVersion, params, createdAt, ord, parentTaskId, lastView, notes, intentId, attemptNumber, createdBy, assignee, delegate, confirmationPolicy, createdVia)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO tasks (id, num, projectId, listId, title, workflow, executionWorkflow, workflowVersion, params, createdAt, ord, parentTaskId, lastView, notes, intentId, attemptNumber, createdBy, assignee, delegate, confirmationPolicy, createdVia, titleManual)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         t.id,
@@ -4719,6 +4923,7 @@ export class Store {
         jsonOrNull(t.delegate),
         jsonOrNull(t.confirmationPolicy),
         jsonOrNull(t.createdVia),
+        t.titleManual ? 1 : 0,
       ));
     // Alternate attempts inherit the logical task's selection times; simply
     // retrying an execution must not make its credentials more frequent/recent.
@@ -4799,7 +5004,7 @@ export class Store {
         t.id, t.num, t.projectId, t.listId, t.title, t.workflow,
         t.executionWorkflow, t.workflowVersion, t.params, t.createdAt, t.statusChangedAt, t.ord,
         t.parentTaskId, t.createdBy, t.createdVia, t.assignee, t.delegate,
-        t.confirmationPolicy, t.intentId, t.attemptNumber, t.notes,
+        t.confirmationPolicy, t.intentId, t.attemptNumber, t.notes, t.titleManual,
         CASE WHEN t.lastView IS NULL THEN NULL ELSE json_remove(
           t.lastView, '$.messages', '$.transcripts', '$.reviewInfo'
         ) END AS lastView,
@@ -4886,7 +5091,7 @@ export class Store {
     const params = [projectId, ...(ids ?? [])];
     const projection = includeConversation ? 't.*' : `t.id, t.num, t.projectId, t.listId, t.title, t.workflow,
       t.executionWorkflow, t.workflowVersion, t.params, t.createdAt, t.statusChangedAt, t.ord, t.parentTaskId,
-      t.createdBy, t.createdVia, t.assignee, t.delegate, t.confirmationPolicy, t.intentId, t.attemptNumber, t.notes,
+      t.createdBy, t.createdVia, t.assignee, t.delegate, t.confirmationPolicy, t.intentId, t.attemptNumber, t.notes, t.titleManual,
       json_remove(t.lastView, '$.messages', '$.transcripts', '$.reviewInfo') AS lastView`;
     const rows = await this.readRows<any>(`SELECT ${projection},
       COALESCE(t.num, root.num) AS resolvedNum${attempts ? ', CASE WHEN i.principalAttemptId=t.id THEN 0 ELSE 1 END AS otherAttempt' : ''} ${from}
@@ -5037,7 +5242,7 @@ export class Store {
     const row = (await this.db.prepare(`SELECT id, num, projectId, listId, title, workflow,
       executionWorkflow, workflowVersion, params, createdAt, statusChangedAt, ord, parentTaskId,
       createdBy, assignee, delegate, confirmationPolicy, intentId, attemptNumber,
-      notes, lastView FROM tasks WHERE id=?`).get(id)) as any;
+      notes, titleManual, lastView FROM tasks WHERE id=?`).get(id)) as any;
     return row ? rowToTask(row) : undefined;
   }
 
@@ -5045,7 +5250,7 @@ export class Store {
     const [row] = await this.readRows<any>(`SELECT t.id, t.num, t.projectId, t.listId, t.title, t.workflow,
       t.executionWorkflow, t.workflowVersion, t.params, t.createdAt, t.statusChangedAt, t.ord, t.parentTaskId,
       t.createdBy, t.createdVia, t.assignee, t.delegate, t.confirmationPolicy, t.intentId, t.attemptNumber,
-      t.notes, t.lastView, COALESCE(t.num, root.num) AS resolvedNum FROM tasks t
+      t.notes, t.titleManual, t.lastView, COALESCE(t.num, root.num) AS resolvedNum FROM tasks t
       LEFT JOIN tasks root ON root.id=t.intentId WHERE t.id=?`, [id]);
     return row ? rowToTask(row) : undefined;
   }
@@ -5532,6 +5737,8 @@ export class Store {
     if (['done', 'cancelled', 'failed'].includes(view.status)) (await this.retireTaskSpendRequests(taskId, view.status));
     if (prev && SETTLES_REQUESTS.has(view.status) && !SETTLES_REQUESTS.has(prev.lastView?.status ?? ''))
       (await this.settleRequests(prev.projectId, taskId, view.status));
+    // Its end closes the Status card work it does and its own card's open work (wiki features/task-status § Work that ends by itself).
+    if (prev && resolvedNow) (await this.settleStatusOnTaskEnd(taskId, view.status as 'done' | 'cancelled', { ownCard: true }));
     // `retentionSweep` measures its window from here: a workflow's `updatedAt`
     // is its history length, not a time. Resuming the task restarts the clock.
     if (['done', 'cancelled', 'failed'].includes(view.status))
@@ -5574,6 +5781,40 @@ export class Store {
 
   /** Atomically replace only the supplied top-level fields. Use after awaits:
    * a whole-record write can restore a superseded execution or authorization. */
+  /**
+   * Clear the max prices that were only the price a form showed
+   * (`quotedMaxPrices`; owner, 2026-12-07), once at boot. Each one cleared is
+   * in the audit log (`task.max-price.cleared`, with the price) to restore
+   * it from. Returns what it cleared.
+   */
+  async clearQuotedMaxPrices(since = QUOTED_MAX_PRICE_SINCE): Promise<Map<string, number>> {
+    const rows = (await this.db.prepare(`SELECT id, projectId, createdAt, params, parentTaskId, createdBy, createdVia FROM tasks
+      WHERE createdAt >= ? AND params LIKE ?`).all(since, '%maxPriceMicrosPerHour%')) as Array<{ id: string; projectId: string;
+        createdAt: number; params: string; parentTaskId: string | null; createdBy: string | null; createdVia: string | null }>;
+    const parsed = rows.map((row) => ({ id: row.id, projectId: row.projectId, createdAt: Number(row.createdAt), params: JSON.parse(row.params) as Record<string, unknown>,
+      ...(row.parentTaskId ? { parentTaskId: row.parentTaskId } : {}), createdBy: parseJsonOptional<PrincipalRef>(row.createdBy),
+      ...(row.createdVia ? { createdVia: row.createdVia } : {}) }));
+    // What each candidate's events say its max price was: one ever another was changed on purpose.
+    const seen = new Map<string, number[]>();
+    for (const id of quotedMaxPrices(parsed, since).keys()) {
+      const events = (await this.db.prepare(`SELECT payload FROM events WHERE taskId = ?
+        AND (payload LIKE ? OR payload LIKE ? OR payload LIKE ?)`).all(id, '%above $%', '%up to $%', '%max price%')) as Array<{ payload: string }>;
+      seen.set(id, events.flatMap((event) => pricesSeen(String(event.payload))));
+    }
+    const quoted = quotedMaxPrices(parsed, since, (id) => seen.get(id) ?? []);
+    for (const row of parsed) {
+      const price = quoted.get(row.id);
+      if (price == null) continue;
+      (await this.patchTaskParams(row.id, { computer: withoutMaxPrice(row.params.computer) ?? null }));
+      (await this.appendAudit({ principalId: 'system:migration', action: 'task.max-price.cleared', scopeKey: `project:${row.projectId}`,
+        detail: { taskId: row.id, maxPriceMicrosPerHour: price } }));
+    }
+    // One line for the operator, on stderr: commands that open the store print JSON on stdout.
+    if (seen.size) console.warn(`[store] max prices: cleared ${quoted.size} that were only the price shown at creation `
+      + `(audit task.max-price.cleared); kept ${seen.size - quoted.size} changed since`);
+    return quoted;
+  }
+
   async patchTaskParams(taskId: string, patch: Record<string, unknown>) {
     return this.db.transaction(async () => {
 
@@ -5675,11 +5916,14 @@ export class Store {
     });
   }
 
-  /** Update a task's display title (e.g. to track an edited prompt). */
-  async setTaskTitle(taskId: string, title: string) {
+  /** Update a task's display title (e.g. to track an edited prompt). `manual`
+   *  also says whose it is now (wiki features/task-titles); omitted, unchanged. */
+  async setTaskTitle(taskId: string, title: string, manual?: boolean) {
     return this.db.transaction(async () => {
 
-    if (title) (await this.db.prepare('UPDATE tasks SET title = ? WHERE id = ?').run(title, taskId));
+    if (!title) return;
+    if (manual === undefined) (await this.db.prepare('UPDATE tasks SET title = ? WHERE id = ?').run(title, taskId));
+    else (await this.db.prepare('UPDATE tasks SET title = ?, titleManual = ? WHERE id = ?').run(title, manual ? 1 : 0, taskId));
   
     });
   }
@@ -5797,7 +6041,7 @@ export class Store {
       (await deleteRows(this.db, 'delivery_outbox', 'inboxId', inboxIds));
       (await this.db.prepare('DELETE FROM inbox WHERE taskId = ?').run(taskId));
       (await this.db.prepare('DELETE FROM events WHERE taskId = ?').run(taskId));
-      for (const table of AGENT_STEP_TABLE_NAMES) (await this.db.prepare(`DELETE FROM ${table} WHERE taskId = ?`).run(taskId));
+      for (const table of [...AGENT_STEP_TABLE_NAMES, ...ATTENTION_TABLE_NAMES, ...METRIC_TASK_TABLE_NAMES]) (await this.db.prepare(`DELETE FROM ${table} WHERE taskId = ?`).run(taskId));
       (await this.db.prepare(`DELETE FROM ${WORLD_USAGE_TABLE} WHERE taskId = ?`).run(taskId));
       for (const table of TASK_HISTORY_TABLE_NAMES) (await this.db.prepare(`DELETE FROM ${table} WHERE taskId = ?`).run(taskId));
       (await this.db.prepare('DELETE FROM task_tags WHERE taskId = ?').run(taskId));
@@ -6159,6 +6403,39 @@ export class Store {
     });
   }
 
+  /** The payment-failed notice of a past-due subscription (DB-5;
+   * src/billing/past-due.ts): one item per owner and episode (`pastDueAt`),
+   * withdrawn once it is paid. Returns how many owners were newly told. */
+  async syncBillingInbox(organizationId: string, userIds: string[],
+    notice: Omit<import('../domain/types.js').BillingNotice, 'kind'> | undefined, createdAt = Date.now()): Promise<string[]> {
+    return this.db.transaction(async () => {
+      (await this.lockOrganization(organizationId));
+      const ids = new Map<string, string>();
+      if (notice) for (const userId of new Set(userIds)) ids.set(`inbox_billing_${crypto.createHash('sha256')
+        .update(JSON.stringify([organizationId, userId, notice.stage, notice.pastDueAt])).digest('hex').slice(0, 24)}`, userId);
+      const stale = ((await this.db.prepare(`SELECT id FROM inbox WHERE organizationId=? AND json_extract(subject, '$.kind')='billing'`)
+        .all(organizationId)) as Array<{ id: string }>).map((row) => String(row.id)).filter((id) => !ids.has(id));
+      if (stale.length) {
+        (await deleteRows(this.db, 'delivery_outbox', 'inboxId', stale));
+        (await deleteRows(this.db, 'inbox', 'id', stale));
+      }
+      if (!notice) return [];
+      const told: string[] = [];
+      for (const [id, userId] of ids) {
+        const inserted = (await this.db.prepare(`INSERT OR IGNORE INTO inbox
+          (id, organizationId, userId, eventSeq, taskId, kind, urgency, unread, actionable, createdAt, subject)
+          VALUES (?, ?, ?, ?, ?, 'escalated', ?, 1, 1, ?, ?)`).run(
+          id, organizationId, userId, createdAt * 1000, `billing:${organizationId}`, urgencyRank('critical'), createdAt,
+          JSON.stringify({ kind: 'billing', ...notice })));
+        if (!Number(inserted.changes)) continue;
+        told.push(userId);
+        // Email is the notifier's own (past-due.ts).
+        (await this.queueDeliveries(id, userId, (await this.getDeliveryPreferences(userId, organizationId)), 'critical', createdAt, { email: false }));
+      }
+      return told;
+    });
+  }
+
   async syncStorageInbox(organizationId: string, userIds: string[],
     notice: { stage: string; retainedBytes: number; quotaBytes: number; deleteAt: number } | undefined, createdAt = Date.now()): Promise<void> {
     return this.db.transaction(async () => {
@@ -6234,7 +6511,7 @@ export class Store {
    * and push when they have a device subscribed.
    */
   private async queueDeliveries(inboxId: string, userId: string, preferences: DeliveryPreferences, urgency: Urgency,
-    at: number, options: { email?: boolean } = {}): Promise<void> {
+    at: number, options: { email?: boolean; delayMs?: number } = {}): Promise<void> {
     const channels: DeliveryChannel[] = [];
     if (preferences.browser) channels.push('browser');
     if (options.email !== false && (preferences.emailUrgencies?.[urgency] ?? preferences.email)) channels.push('email');
@@ -6243,7 +6520,7 @@ export class Store {
       && (await this.db.prepare('SELECT 1 FROM push_subscriptions WHERE userId=? LIMIT 1').get(userId))) channels.push('push');
     for (const channel of channels) (await this.db.prepare(`INSERT OR IGNORE INTO delivery_outbox
       (id, inboxId, channel, state, attempts, nextAt, createdAt) VALUES (?, ?, ?, 'pending', 0, ?, ?)`)
-      .run(newId('delivery'), inboxId, channel, at, at));
+      .run(newId('delivery'), inboxId, channel, at + (options.delayMs ?? 0), at));
   }
 
   /** Subscribe a device to a person's pushes. An endpoint (a browser), an
@@ -6336,11 +6613,11 @@ export class Store {
     return undefined;
   }
 
-  /** The person a task acts for, as whom it calls Avatārs (wiki features/avatars
-   * § Who calls an Avatār): whose authority it uses — its delegation's person —
-   * or, when an Avatār backs its authority instead, the person it was called for
+  /** The person a task acts for, as whom it calls Authorizers (wiki features/avatars
+   * § Who calls an Authorizer): whose authority it uses — its delegation's person —
+   * or, when an Authorizer backs its authority instead, the person it was called for
    * (`_authorization.calledFor`). A task with neither (one from before, a
-   * sub-task of an Avatār's fork) acts for the person behind whoever made it: a
+   * sub-task of an Authorizer's fork) acts for the person behind whoever made it: a
    * person, or the task whose agent did. Undefined for a task tavya made for
    * nobody (GitHub recovery): it acts for no person. */
   async taskPersonUserId(taskId: string): Promise<string | undefined> {
@@ -6447,6 +6724,18 @@ export class Store {
   }
 
   /**
+   * Does an outstanding approval stand in for a task's hold on a person? Only
+   * while it is listed for someone: a newer ask on the task replaces a person's
+   * approval row ("one actionable row per person and task"), and once that ask
+   * is answered the approval, still pending, would otherwise keep the hold off
+   * every list (#952 sat in Review in nobody's For me so).
+   */
+  private async approvalStandsForHold(taskId: string): Promise<boolean> {
+    return !!(await this.db.prepare("SELECT 1 FROM inbox WHERE taskId=? AND kind='approval-requested' AND subject IS NULL LIMIT 1").get(taskId))
+      && (await this.hasPendingApprovals(taskId));
+  }
+
+  /**
    * An inbox row is a LIVE ask (or the task's latest outcome), never a copy of
    * the event log. Three invariants keep the panel readable, and every one of
    * them is a bug this replaced:
@@ -6479,6 +6768,11 @@ export class Store {
     // features/coordinator). It retries on its own, backing off.
     const coordinatorFailed = ev.type === 'view.updated' && !!coordinatorSetting(task.params)
       && (status === 'failed' || status === 'blocked' || escalated);
+    // A turn waiting for a model login only a person can add, sign in again or
+    // switch on (src/domain/account-wait.ts): an ask, unlike quota or a busy login.
+    const loginWait = ev.type === 'view.updated' && !finished && !escalated && ev.payload.waitingFor === 'account'
+      && accountWaitNeedsPerson({ detail: typeof ev.payload.waitingDetail === 'string' ? ev.payload.waitingDetail : undefined,
+        earliestResetAt: typeof ev.payload.waitingResetAt === 'number' ? ev.payload.waitingResetAt : undefined });
 
     // ── Discharge: drop what the task no longer needs from anybody ───────────
     if (APPROVAL_DECISION_TYPES.includes(ev.type) || APPROVAL_DISMISSAL_TYPES.includes(ev.type)) {
@@ -6498,8 +6792,8 @@ export class Store {
     else if (ev.type === 'view.updated') {
       // The task is live again, so its last outcome has stopped being news — and
       // any ask it had parked on is answered unless it is STILL on a human.
-      const stale = ev.payload.waitingFor === 'human' || escalated
-        ? ["'update'"] : ["'update'", "'review-requested'", "'escalated'"];
+      const stale = ev.payload.waitingFor === 'human' || escalated ? ["'update'"]
+        : loginWait ? ["'update'", "'review-requested'"] : ["'update'", "'review-requested'", "'escalated'"];
       (await this.deleteInbox(`taskId=? AND kind IN (${stale.join(', ')})`, [task.id]));
     }
 
@@ -6530,6 +6824,7 @@ export class Store {
     let kind: InboxItem['kind'] | undefined;
     let actionable = false;
     let users: string[] = [];
+    let alertDelayMs = 0;
     if (ev.type === 'task.responsibility-changed' || ev.type === 'task.assigned') {
       kind = 'assigned'; actionable = true;
       if (task.assignee) users = (await this.expandPrincipal(task.assignee, task.projectId));
@@ -6593,10 +6888,13 @@ export class Store {
       // already routed to exactly the people who can answer it. An ignored one
       // asks nobody, so it does not stand in for the hold: no workflow waits on
       // an ignored request (`requestHoldsTask`), so the hold is the task's own.
-      if ((await this.hasPendingApprovals(task.id))) return;
+      if ((await this.approvalStandsForHold(task.id))) return;
       kind = ev.payload.stage === 'review' ? 'review-requested' : 'escalated';
       actionable = true;
       users = (await this.escalationAudience(task));
+    } else if (loginWait) {
+      kind = 'escalated'; actionable = true; alertDelayMs = LOGIN_WAIT_ALERT_DELAY_MS;
+      users = (await this.humanAudience(task.id, [...LOGIN_WAIT_AUDIENCE]));
     } else if (finished) {
       kind = 'update';
       for (const subscriber of (await this.subscribersFor(task.id))) users.push(...(await this.expandPrincipal(subscriber, task.projectId)));
@@ -6649,7 +6947,7 @@ export class Store {
         (id, organizationId, userId, eventSeq, taskId, kind, urgency, unread, actionable, createdAt)
         VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`).run(item.id, item.organizationId, item.userId, item.eventSeq,
           item.taskId, item.kind, urgencyRank(item.urgency), item.actionable ? 1 : 0, item.createdAt));
-      if (Number(inserted.changes)) (await this.queueDeliveries(item.id, userId, preferences, item.urgency, item.createdAt));
+      if (Number(inserted.changes)) (await this.queueDeliveries(item.id, userId, preferences, item.urgency, item.createdAt, { delayMs: alertDelayMs }));
     }
   
     });
@@ -6670,10 +6968,21 @@ export class Store {
       WHERE json_extract(lastView, '$.status')='failed')`, []));
     dropped += (await this.deleteInbox(`kind='update' AND taskId IN (SELECT id FROM tasks
       WHERE COALESCE(json_extract(lastView, '$.status'), 'setup') NOT IN ('done', 'failed', 'cancelled'))`, []));
-    dropped += (await this.deleteInbox(`kind IN ('review-requested', 'escalated') AND taskId IN (SELECT id FROM tasks
+    dropped += (await this.deleteInbox(`kind='review-requested' AND taskId IN (SELECT id FROM tasks
       WHERE COALESCE(json_extract(lastView, '$.waitingFor.kind'), '') <> 'human'
         AND (COALESCE(json_extract(lastView, '$.stage'), '') <> 'escalated'
           OR COALESCE(json_extract(lastView, '$.waitingFor.kind'), '') = 'parent'))`, []));
+    // An escalation stays while its task is held on a person: Needs input, an
+    // escalated stage, or a model login only a person can restore.
+    const unheld = (await this.db.prepare(`SELECT DISTINCT i.taskId, json_extract(t.lastView, '$.waitingFor.kind') waiting,
+        json_extract(t.lastView, '$.waitingFor.detail') detail, json_extract(t.lastView, '$.waitingFor.earliestResetAt') resetAt
+      FROM inbox i JOIN tasks t ON t.id=i.taskId WHERE i.kind='escalated' AND i.subject IS NULL
+        AND COALESCE(json_extract(t.lastView, '$.waitingFor.kind'), '') <> 'human'
+        AND (COALESCE(json_extract(t.lastView, '$.stage'), '') <> 'escalated'
+          OR COALESCE(json_extract(t.lastView, '$.waitingFor.kind'), '') = 'parent')`).all()) as
+      Array<{ taskId: string; waiting?: string | null; detail?: string | null; resetAt?: number | null }>;
+    for (const row of unheld) if (!accountWaitNeedsPerson({ kind: row.waiting, detail: row.detail, earliestResetAt: row.resetAt }))
+      dropped += (await this.deleteInbox("taskId=? AND kind='escalated' AND subject IS NULL", [String(row.taskId)]));
     if ((await this.db.prepare("SELECT 1 FROM inbox WHERE kind='approval-requested' LIMIT 1").get())) {
       dropped += (await this.deleteInbox(`subject IS NULL AND kind='approval-requested' AND taskId NOT IN (
         SELECT e.taskId FROM events e
@@ -6692,7 +7001,7 @@ export class Store {
    * that may be weeks old. */
   private async backfillEscalations(): Promise<void> {
     const rows = (await this.db.prepare(`SELECT id FROM tasks WHERE (json_extract(lastView, '$.stage')='escalated'
-        OR json_extract(lastView, '$.waitingFor.kind')='human')
+        OR json_extract(lastView, '$.waitingFor.kind') IN ('human', 'account'))
       AND COALESCE(json_extract(lastView, '$.status'), '') NOT IN ('done', 'failed', 'cancelled')
       AND COALESCE(json_extract(lastView, '$.waitingFor.kind'), '') <> 'parent'
       AND id NOT IN (SELECT taskId FROM inbox WHERE actionable=1 AND kind<>'mentioned')`).all()) as Array<{ id: string }>;
@@ -6713,19 +7022,24 @@ export class Store {
   private async raiseHold(taskId: string, eventSeq: number, at?: number): Promise<void> {
     const state = (await this.db.prepare(`SELECT json_extract(lastView, '$.stage') stage,
       json_extract(lastView, '$.status') status, json_extract(lastView, '$.waitingFor.kind') waiting,
+      json_extract(lastView, '$.waitingFor.detail') detail, json_extract(lastView, '$.waitingFor.earliestResetAt') resetAt,
       json_extract(lastView, '$.updatedAt') updatedAt FROM tasks WHERE id=?`).get(taskId)) as
-      { stage?: string | null; status?: string | null; waiting?: string | null; updatedAt?: number | string | null } | undefined;
+      { stage?: string | null; status?: string | null; waiting?: string | null; detail?: string | null;
+        resetAt?: number | string | null; updatedAt?: number | string | null } | undefined;
     if (!state || ['done', 'failed', 'cancelled'].includes(String(state.status ?? ''))) return;
-    if (state.waiting === 'parent' || (state.waiting !== 'human' && state.stage !== 'escalated')) return;
-    if ((await this.hasPendingApprovals(taskId))) return;
+    const loginWait = state.stage !== 'escalated'
+      && accountWaitNeedsPerson({ kind: state.waiting, detail: state.detail, earliestResetAt: state.resetAt });
+    if (!loginWait && (state.waiting === 'parent' || (state.waiting !== 'human' && state.stage !== 'escalated'))) return;
+    if (!loginWait && (await this.approvalStandsForHold(taskId))) return;
     const task = (await this.getTaskShallow(taskId));
     const project = task && (await this.getProject(task.projectId));
     if (!task || !project?.organizationId) return;
     // A run stopped with its series asks nothing of its own (materializeInbox).
     if (stoppedWithItsSeries(task)) return;
-    const kind: InboxItem['kind'] = state.stage === 'review' ? 'review-requested' : 'escalated';
+    const kind: InboxItem['kind'] = !loginWait && state.stage === 'review' ? 'review-requested' : 'escalated';
     const createdAt = at ?? (Number(state.updatedAt) || Date.now());
-    for (const userId of new Set(await this.escalationAudience(task))) {
+    const audience = loginWait ? (await this.humanAudience(taskId, [...LOGIN_WAIT_AUDIENCE])) : (await this.escalationAudience(task));
+    for (const userId of new Set(audience)) {
       if ((await this.db.prepare("SELECT 1 FROM inbox WHERE userId=? AND taskId=? AND actionable=1 AND kind<>'mentioned'").get(userId, taskId))) continue;
       (await this.deleteInbox("userId=? AND taskId=? AND kind='mentioned'", [userId, taskId]));
       (await this.db.prepare(`INSERT OR IGNORE INTO inbox
@@ -7055,19 +7369,63 @@ export class Store {
         (await this.db.prepare('DELETE FROM task_todos WHERE taskId=? AND id=?').run(taskId, id));
         return undefined;
       }
-      (await this.db.prepare(`INSERT INTO task_todos (taskId, id, text, body, position, owner, done, doneBy, doneAt, createdBy, createdAt, updatedAt, deletedAt, notice, noticeBy,
-          section, status, grp, note, waitsOn, changedAt, sourceAt, seenAllAt)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT (taskId, id) DO UPDATE SET text=excluded.text, body=excluded.body, position=excluded.position, owner=excluded.owner,
-          done=excluded.done, doneBy=excluded.doneBy,
-          doneAt=excluded.doneAt, createdBy=excluded.createdBy, createdAt=excluded.createdAt, updatedAt=excluded.updatedAt,
-          deletedAt=excluded.deletedAt, notice=excluded.notice, noticeBy=excluded.noticeBy,
-          section=excluded.section, status=excluded.status, grp=excluded.grp, note=excluded.note, waitsOn=excluded.waitsOn,
-          changedAt=excluded.changedAt, sourceAt=excluded.sourceAt, seenAllAt=excluded.seenAllAt`)
-        .run(taskId, id, next.title, next.body ?? null, next.position ?? null, next.section === 'you' ? 'you' : 'agent', next.done ? 1 : 0, next.doneBy ?? null, next.doneAt ?? null, next.createdBy,
-          next.createdAt, next.updatedAt, next.deletedAt ?? null, next.notice ?? null, next.noticeBy ?? null,
-          next.section, next.status ?? null, next.group ?? null, next.note ?? null, next.waitsOn ?? null, next.changedAt, next.sourceAt ?? null, next.seenAllAt ?? null));
+      (await this.writeTodoRow(taskId, next));
       return next;
+    });
+  }
+
+  /** Write one row of a card whole (under its lock, in the caller's transaction). */
+  private async writeTodoRow(taskId: string, next: TodoRow): Promise<void> {
+    (await this.db.prepare(`INSERT INTO task_todos (taskId, id, text, body, position, owner, done, doneBy, doneAt, createdBy, createdAt, updatedAt, deletedAt, notice, noticeBy,
+        section, status, grp, note, waitsOn, changedAt, sourceAt, seenAllAt, task)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT (taskId, id) DO UPDATE SET text=excluded.text, body=excluded.body, position=excluded.position, owner=excluded.owner,
+        done=excluded.done, doneBy=excluded.doneBy,
+        doneAt=excluded.doneAt, createdBy=excluded.createdBy, createdAt=excluded.createdAt, updatedAt=excluded.updatedAt,
+        deletedAt=excluded.deletedAt, notice=excluded.notice, noticeBy=excluded.noticeBy,
+        section=excluded.section, status=excluded.status, grp=excluded.grp, note=excluded.note, waitsOn=excluded.waitsOn,
+        changedAt=excluded.changedAt, sourceAt=excluded.sourceAt, seenAllAt=excluded.seenAllAt, task=excluded.task`)
+      .run(taskId, next.id, next.title, next.body ?? null, next.position ?? null, next.section === 'you' ? 'you' : 'agent', next.done ? 1 : 0, next.doneBy ?? null, next.doneAt ?? null, next.createdBy,
+        next.createdAt, next.updatedAt, next.deletedAt ?? null, next.notice ?? null, next.noticeBy ?? null,
+        next.section, next.status ?? null, next.group ?? null, next.note ?? null, next.waitsOn ?? null, next.changedAt, next.sourceAt ?? null, next.seenAllAt ?? null, next.task ?? null));
+  }
+
+  /**
+   * What a task's end closes on Status cards (wiki features/task-status § Work
+   * that ends by itself; the rule is `settledByTaskEnd`): every open work item
+   * it does, on any card, and — `ownCard` — its own card's open work no other
+   * task does. In the caller's transaction (saveView's, on the transition to
+   * done or cancelled), so a crash never leaves a card half told. Each change
+   * is audited, the agent of each card hears it on its next turn (a notice),
+   * and another task's card records `status.updated` so a page showing it
+   * re-reads it. Returns the cards changed.
+   */
+  async settleStatusOnTaskEnd(taskId: string, status: 'done' | 'cancelled', opts: { ownCard: boolean; at?: number }): Promise<string[]> {
+    return this.db.transaction(async () => {
+      const at = opts.at ?? Date.now();
+      const tracking = (await this.db.prepare(`SELECT DISTINCT taskId FROM task_todos WHERE task=? AND deletedAt IS NULL AND section='work'
+        AND (status IS NULL OR status NOT IN ('done', 'dropped'))`).all(taskId)) as Array<{ taskId: string }>;
+      const cards = [...new Set([...(opts.ownCard ? [taskId] : []), ...tracking.map((row) => String(row.taskId))])].sort();
+      if (!cards.length) return [];
+      (await this.db.lock(...cards.map((card) => `task-todos:${card}`)));
+      const changed: string[] = [];
+      for (const card of cards) {
+        const settled = (await this.todoRows(card)).map((row) => settledByTaskEnd(row, { taskId, status, ownCard: card === taskId }, at))
+          .filter((row): row is TodoRow => !!row);
+        if (!settled.length) continue;
+        changed.push(card);
+        const projectId = (await this.taskProjectIdAsync(card)) ?? '';
+        for (const row of settled) {
+          (await this.writeTodoRow(card, row));
+          (await this.db.prepare('INSERT INTO audit_log (ts, principalId, action, scopeKey, detail) VALUES (?, ?, ?, ?, ?)')
+            .run(at, row.doneBy!, row.done ? 'todo.ticked' : 'todo.updated', `project:${projectId}`, JSON.stringify({ taskId: card, itemId: row.id, title: row.title,
+              section: row.section, owner: row.owner, status: row.status, ...(row.note ? { note: row.note } : {}), ...(row.task ? { task: row.task } : {}),
+              done: row.done, by: row.doneBy, ended: { taskId, status } })));
+        }
+        if (card !== taskId) (await this.appendEvent({ type: 'status.updated', taskId: card, ts: at,
+          payload: { by: taskId, ended: status, items: settled.map((row) => ({ id: row.id, status: row.status })) } }));
+      }
+      return changed;
     });
   }
 
@@ -7730,7 +8088,7 @@ export class Store {
       for (const value of [`session:${taskId}:`, `sessionmeta:${taskId}:`, `turnsession:${taskId}#`, `turnsession:${taskId}:`, `turnresult:${taskId}:`, `task-create:${taskId}:`,
         `turnend:${taskId}:`, `view-conversation:${taskId}:`, `view-publication-fence:${taskId}:`, `resource-checkpoint:${taskId}:`, `resource-stamp:${taskId}:`, `resource-changes:${taskId}:`,
         `secretref:${taskId}:`,
-        // An Avatār called in to decide its requests (src/platform/avatar-decisions.ts).
+        // An Authorizer called in to decide its requests (src/platform/avatar-decisions.ts).
         `avatar-decision:${taskId}:`]) await this.kvDeletePrefix(value);
     }
   
@@ -8395,6 +8753,105 @@ export class Store {
   async getSettings(scopeKey: string, workflow: string): Promise<Record<string, unknown> | undefined> {
     const r = (await this.db.prepare('SELECT json FROM settings WHERE scopeKey = ? AND workflow = ?').get(scopeKey, workflow)) as any;
     return r ? (JSON.parse(r.json) as Record<string, unknown>) : undefined;
+  }
+
+  /** The settings-owned fields of a project config write (SETTINGS_OWNED_PROJECT_CONFIG),
+   * into the project's shared row: a value sets the project's own, null removes it.
+   * A project's first row starts from what its config showed in Task defaults
+   * (legacyTaskDefaults), so the write changes only the fields it names. */
+  private async writeSettingsOwnedConfig(projectId: string, owned: Partial<Record<SettingsOwnedProjectConfig, unknown>>,
+    config?: ProjectConfig): Promise<void> {
+    const entries = Object.entries(owned) as Array<[SettingsOwnedProjectConfig, unknown]>;
+    if (!entries.length) return;
+    const values = entries.map(([key, value]) => [key, settingsOwnedConfigValue(key, value)] as const);
+    return this.db.transaction(async () => {
+      const common = (await this.getSettings(projectId, COMMON_SETTINGS_WORKFLOW));
+      // Seeded from the config as this write leaves it, so a base set together with them is kept.
+      const seed = common || (await this.getSettings(projectId, 'software-dev')) ? undefined
+        : config ?? (await this.getProject(projectId))?.config;
+      const row = { ...(common ?? (seed ? legacyTaskDefaults(seed as Record<string, unknown>) : {})) };
+      for (const [key, value] of values) {
+        if (value === undefined) delete row[key];
+        else row[key] = value;
+      }
+      (await this.setSettings(projectId, COMMON_SETTINGS_WORKFLOW, row));
+    });
+  }
+
+  /** What an organization's projects inherit of the settings-owned Task
+   * defaults: its shared row; the personal tenant, with no rows of its own,
+   * the installation's old `global` one (as globalSettingsFor reads them). */
+  private async inheritedTaskDefaults(organizationId: string): Promise<Record<string, unknown>> {
+    const scope = `organization:${organizationId}`;
+    const common = (await this.getSettings(scope, COMMON_SETTINGS_WORKFLOW));
+    if (common || (await this.getSettings(scope, 'software-dev'))) return common ?? {};
+    return organizationId === 'org_personal' ? ((await this.getSettings('global', COMMON_SETTINGS_WORKFLOW)) ?? {}) : {};
+  }
+
+  /** The settings-owned Task defaults a project's tasks get when they name none
+   * (SETTINGS_OWNED_PROJECT_CONFIG): the project's own row value, else its
+   * organization's; several branches falls back to its field default (on),
+   * remote policy and landing authority stay absent for their readers'
+   * defaults (remotePolicyOf, landingAuthorityOf, the hosted policy in
+   * effectiveProjectConfig). Top-level tasks resolve the same layers
+   * (resolveTaskParams), so Task defaults, new tasks, sub-tasks and landing agree. */
+  async projectTaskDefaults(project: Project): Promise<Pick<ProjectConfig, SettingsOwnedProjectConfig>> {
+    const own = (await this.getSettings(project.id, COMMON_SETTINGS_WORKFLOW)) ?? {};
+    const inherited = (await this.inheritedTaskDefaults(project.organizationId ?? 'org_personal'));
+    const set = (value: unknown) => value !== undefined && value !== null && value !== '';
+    const pick = (key: SettingsOwnedProjectConfig) => set(own[key]) ? own[key] : set(inherited[key]) ? inherited[key] : undefined;
+    const remote = pick('remote') as ProjectConfig['remote'];
+    const landingAuthority = pick('landingAuthority') as ProjectConfig['landingAuthority'];
+    return { multiPr: (pick('multiPr') as boolean | undefined) ?? true,
+      ...(remote ? { remote } : {}), ...(landingAuthority ? { landingAuthority } : {}) };
+  }
+
+  /** A project as the project API shows it: its config with the settings-owned
+   * fields the project itself has saved, read from its shared row — what a
+   * config write of them changes. Absent, the project inherits. */
+  async projectView(project: Project): Promise<Project> {
+    return (await this.projectViews([project]))[0]!;
+  }
+
+  /** projectView of several projects, in one read of their shared rows. */
+  async projectViews(projects: Project[]): Promise<Project[]> {
+    const rows = new Map<string, Record<string, unknown>>();
+    for (let index = 0; index < projects.length; index += 500) {
+      const ids = projects.slice(index, index + 500).map((project) => project.id);
+      const found = (await this.db.prepare(`SELECT scopeKey, json FROM settings WHERE workflow = ? AND scopeKey IN (${ids.map(() => '?').join(', ')})`)
+        .all(COMMON_SETTINGS_WORKFLOW, ...ids)) as Array<{ scopeKey: string; json: string }>;
+      for (const row of found) {
+        try { rows.set(row.scopeKey, JSON.parse(row.json) as Record<string, unknown>); } catch { /* an unreadable row shows nothing */ }
+      }
+    }
+    return projects.map((project) => {
+      const row = rows.get(project.id) ?? {};
+      const own = Object.fromEntries(SETTINGS_OWNED_PROJECT_CONFIG.filter((key) => row[key] !== undefined).map((key) => [key, row[key]]));
+      return { ...project, config: { ...splitSettingsOwnedConfig(project.config as Record<string, unknown>).rest, ...own } as ProjectConfig };
+    });
+  }
+
+  /** Changes only the fields `patch` names: a value sets one, null removes it
+   * (the scope then inherits it); every other stored field stays as it was.
+   * Shared fields named for a workflow row change in the shared row, where they
+   * live (SHARED_SETTING_NAMES). One transaction under the row's lock, so two
+   * saves of different fields at once both land; the result is checked as a
+   * full save is (setSettings). */
+  async patchSettings(scopeKey: string, workflow: string, patch: Record<string, unknown>): Promise<void> {
+    return this.db.transaction(async () => {
+      const { own, shared } = splitSharedSettings(workflow, patch);
+      const parts = [[workflow, own], [COMMON_SETTINGS_WORKFLOW, shared]] as const;
+      for (const [row, changes] of parts) {
+        if (!Object.keys(changes).length) continue;
+        (await this.db.lock(`settings:${scopeKey}:${row}`));
+        const next = { ...(await this.getSettings(scopeKey, row)) };
+        for (const [key, value] of Object.entries(changes)) {
+          if (value === null || value === undefined) delete next[key];
+          else next[key] = value;
+        }
+        (await this.setSettings(scopeKey, row, next));
+      }
+    });
   }
 
   async setSettings(scopeKey: string, workflow: string, requested: Record<string, unknown>) {
@@ -10162,7 +10619,9 @@ export class Store {
 
   async admitAgentUsage(input: { id: string; organizationId: string; projectId: string; taskId: string;
     provider: string; model?: string; fundingSource: 'managed' | 'byok' | 'customer';
-    now?: number; retryOf?: string | string[] }): Promise<{ reused: boolean }> {
+    now?: number; retryOf?: string | string[];
+    /** An attempt after the first: what ended the one before (src/domain/turn-admission.ts). */
+    restartCause?: RestartCause }): Promise<{ reused: boolean }> {
     return this.db.transaction(async () => {
 
     const now = input.now ?? Date.now();
@@ -10229,9 +10688,9 @@ export class Store {
         WHERE organizationId=? AND kind='agent' AND state='active'`).get(input.organizationId)) as any).n);
       if (active >= policy.effectiveMaxActiveAgentTurns) throw new AdmissionBackpressureError('organization active model turn limit reached');
       (await this.db.prepare(`INSERT INTO usage_admissions (id, organizationId, projectId, taskId, kind, provider, model,
-        fundingSource, state, reservedCostMicros, createdAt) VALUES (?, ?, ?, ?, 'agent', ?, ?, ?, 'active', ?, ?)`)
+        fundingSource, state, reservedCostMicros, createdAt, restartCause) VALUES (?, ?, ?, ?, 'agent', ?, ?, ?, 'active', ?, ?, ?)`)
         .run(input.id, input.organizationId, input.projectId, input.taskId, input.provider, input.model ?? null,
-          input.fundingSource, 0, now));
+          input.fundingSource, 0, now, input.restartCause ?? null));
       (await this.db.exec('COMMIT'));
       return { reused: false };
     } catch (error) {
@@ -10484,37 +10943,83 @@ export class Store {
     return out;
   }
 
-  /** Compute top-ups (wiki features/managed-compute § Auto top-up): one-time
-   * charges for credit that lasts until used. A row is written before the
-   * provider is asked (`charging`), so an uncertain charge is reconciled from
-   * the provider's records and never sent twice. */
+  /** Prepaid credit purchases (wiki features/managed-compute § Prepaid
+   * credit): credit packs bought by hand and auto top-ups, one-time charges
+   * for credit that lasts until used or until `expiresAt`. A row is written
+   * before the provider is asked (`charging`), so an uncertain charge is
+   * reconciled from the provider's records and never sent twice. */
   async createComputeTopUp(input: { id: string; organizationId: string; creditMicros: number; amountCents: number;
-    subscriptionId: string; requestedAt: number }): Promise<void> {
-    (await this.db.prepare(`INSERT INTO compute_topups (id, organizationId, state, creditMicros, amountCents, subscriptionId, requestedAt)
-      VALUES (?, ?, 'charging', ?, ?, ?, ?)`).run(input.id, input.organizationId, input.creditMicros, input.amountCents,
-      input.subscriptionId, input.requestedAt));
+    subscriptionId?: string; requestedAt: number; kind?: ComputeTopUp['kind']; packs?: number; requestKey?: string;
+    requestedBy?: string; method?: ComputeTopUp['method'] }): Promise<void> {
+    (await this.db.prepare(`INSERT INTO compute_topups (id, organizationId, state, creditMicros, amountCents, subscriptionId, requestedAt,
+      kind, packs, requestKey, requestedBy, method)
+      VALUES (?, ?, 'charging', ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(input.id, input.organizationId, input.creditMicros, input.amountCents,
+      input.subscriptionId ?? null, input.requestedAt, input.kind ?? 'auto', input.packs ?? (Math.round(input.amountCents / 1_000) || 1),
+      input.requestKey ?? null, input.requestedBy ?? null, input.method ?? 'saved'));
   }
 
-  async updateComputeTopUp(id: string, patch: { state: ComputeTopUp['state']; transactionId?: string; error?: string; settledAt?: number }): Promise<void> {
-    (await this.db.prepare(`UPDATE compute_topups SET state=?, transactionId=COALESCE(?, transactionId), error=?, settledAt=COALESCE(?, settledAt)
-      WHERE id=?`).run(patch.state, patch.transactionId ?? null, patch.error ?? null, patch.settledAt ?? null, id));
+  /** Moves a purchase on. Credit is given once, by the update that marks it
+   * `paid` (from any other state): its `expiresAt` is set then. */
+  async updateComputeTopUp(id: string, patch: { state: ComputeTopUp['state']; transactionId?: string; error?: string; settledAt?: number;
+    expiresAt?: number; checkoutUrl?: string; taxCents?: number; totalCents?: number }): Promise<void> {
+    (await this.db.prepare(`UPDATE compute_topups SET state=?, transactionId=COALESCE(?, transactionId), error=?, settledAt=COALESCE(?, settledAt),
+      expiresAt=COALESCE(?, expiresAt), checkoutUrl=COALESCE(?, checkoutUrl), taxCents=COALESCE(?, taxCents), totalCents=COALESCE(?, totalCents)
+      WHERE id=? AND state<>'paid'`).run(patch.state, patch.transactionId ?? null, patch.error ?? null, patch.settledAt ?? null,
+      patch.expiresAt ?? null, patch.checkoutUrl ?? null, patch.taxCents ?? null, patch.totalCents ?? null, id));
   }
 
-  /** An organization's top-ups, newest first; `organizationId` omitted lists every organization's unsettled ones. */
+  /** The purchase an Idempotency-Key already made, if any. */
+  async computeTopUpByRequest(organizationId: string, requestKey: string): Promise<ComputeTopUp | undefined> {
+    const row = await this.db.prepare('SELECT * FROM compute_topups WHERE organizationId=? AND requestKey=?').get(organizationId, requestKey);
+    return row ? computeTopUpRow(row as Record<string, unknown>) : undefined;
+  }
+
+  /** An organization's purchases, newest first; `organizationId` omitted lists every organization's unsettled ones. */
   async computeTopUps(organizationId?: string, since = 0): Promise<ComputeTopUp[]> {
     const rows = (await (organizationId
       ? this.db.prepare('SELECT * FROM compute_topups WHERE organizationId=? AND requestedAt>=? ORDER BY requestedAt DESC').all(organizationId, since)
       : this.db.prepare(`SELECT * FROM compute_topups WHERE state IN ('charging','uncertain','pending') ORDER BY requestedAt`).all())) as Array<Record<string, unknown>>;
-    return rows.map((row) => ({ id: String(row.id), organizationId: String(row.organizationId), state: String(row.state) as ComputeTopUp['state'],
-      creditMicros: Number(row.creditMicros), amountCents: Number(row.amountCents), subscriptionId: row.subscriptionId ? String(row.subscriptionId) : undefined,
-      transactionId: row.transactionId ? String(row.transactionId) : undefined, error: row.error ? String(row.error) : undefined,
-      requestedAt: Number(row.requestedAt), settledAt: row.settledAt != null ? Number(row.settledAt) : undefined }));
+    return rows.map(computeTopUpRow);
+  }
+
+  /** Records what an expired purchase still held when it expired (its
+   * breakage), once the month it expired in has closed. */
+  async setComputeTopUpExpired(id: string, expiredMicros: number): Promise<void> {
+    (await this.db.prepare('UPDATE compute_topups SET expiredMicros=? WHERE id=? AND expiredMicros IS NULL').run(expiredMicros, id));
   }
 
   /** Organizations with paid top-ups: their credit carries a balance across months. */
   async organizationsWithComputeTopUps(): Promise<string[]> {
     return ((await this.db.prepare(`SELECT DISTINCT organizationId FROM compute_topups WHERE state='paid'`).all()) as Array<{ organizationId: string }>)
       .map((row) => String(row.organizationId));
+  }
+
+  /** What closed months drew from each purchase, oldest month first. */
+  async computeCreditDraws(organizationId: string): Promise<Array<{ month: string; topUpId: string; drawnMicros: number }>> {
+    return ((await this.db.prepare('SELECT month, topUpId, drawnMicros FROM compute_credit_draws WHERE organizationId=? ORDER BY month, topUpId')
+      .all(organizationId)) as Array<Record<string, unknown>>)
+      .map((row) => ({ month: String(row.month), topUpId: String(row.topUpId), drawnMicros: Number(row.drawnMicros) }));
+  }
+
+  /** Closes a month for good: its allowance, its total draw and what it drew
+   * from each purchase, in one transaction. A month already closed stays as
+   * it was (a second closer changes nothing). */
+  async closeComputeCreditMonth(organizationId: string, month: string, value: { allowanceMicros: number;
+    draws: Array<{ topUpId: string; drawnMicros: number }> }): Promise<boolean> {
+    return this.db.transaction(async () => {
+      (await this.lockOrganization(organizationId));
+      const row = await this.db.prepare('SELECT drawnMicros FROM compute_credit_months WHERE organizationId=? AND month=?').get(organizationId, month) as
+        { drawnMicros: number | null } | undefined;
+      if (row?.drawnMicros != null) return false;
+      const total = value.draws.reduce((sum, draw) => sum + draw.drawnMicros, 0);
+      (await this.db.prepare(`INSERT INTO compute_credit_months (organizationId, month, allowanceMicros, drawnMicros) VALUES (?, ?, ?, ?)
+        ON CONFLICT(organizationId, month) DO UPDATE SET allowanceMicros=excluded.allowanceMicros, drawnMicros=excluded.drawnMicros`)
+        .run(organizationId, month, value.allowanceMicros, total));
+      for (const draw of value.draws.filter((entry) => entry.drawnMicros > 0))
+        (await this.db.prepare(`INSERT INTO compute_credit_draws (organizationId, month, topUpId, drawnMicros) VALUES (?, ?, ?, ?)
+          ON CONFLICT(organizationId, month, topUpId) DO NOTHING`).run(organizationId, month, draw.topUpId, draw.drawnMicros));
+      return true;
+    });
   }
 
   /** Per month: the included credit it had (recorded while it runs) and, once
@@ -11482,9 +11987,9 @@ export class Store {
       json_extract(t.params, '$._authorization.principal') AS authorizer,
       json_extract(t.params, '$."agent:do".resumeFrom.taskId') AS forks FROM tasks t
       JOIN projects p ON p.id=t.projectId WHERE p.organizationId=?`).all(organizationId) as any[];
-    // A fork acting for an Avatār spends from the Avatār's budget: the Avatār
+    // A fork acting for an Authorizer spends from the Authorizer's budget: the Authorizer
     // is its budget parent, so every fork of it shares one pool. Only a fork:
-    // a task whose authority the Avatār approved (also `principal:
+    // a task whose authority the Authorizer approved (also `principal:
     // avatar:<id>`) is an ordinary task, with its own cards and budget.
     const parents = new Map<string, string | undefined>(rows.map(row => {
       const creator = row.createdBy ? JSON.parse(row.createdBy) : undefined;
@@ -12703,6 +13208,7 @@ export class Store {
     (await this.migrateConversations());
     (await this.migrateSavedViews(true));
     (await this.migrateSharedSettings(true));
+    (await this.migrateSettingsOwnedConfig(true));
   
     });
   }
@@ -12717,7 +13223,7 @@ export async function openStore(sqliteFile: string, databaseUrl?: string,
     const migration = (await importSqliteDatabase(sqliteFile, store.db, 'store', {
       sentinelTable: 'tasks',
       // Counted from the events as they are copied.
-      skipTables: [...AGENT_STEP_TABLE_NAMES, ...TASK_HISTORY_TABLE_NAMES],
+      skipTables: [...AGENT_STEP_TABLE_NAMES, ...TASK_HISTORY_TABLE_NAMES, ...ATTENTION_TABLE_NAMES, ...METRIC_TABLE_NAMES],
       transformRows: (table, rows) => table === 'organizations'
         ? disambiguateLegacyOrganizationNames(rows as LegacyOrganizationNameRow[])
         : rows,
@@ -12971,10 +13477,39 @@ export function isManagedComputePool(pool: { id: string; organizationId: string;
 export interface ComputeTopUp {
   id: string; organizationId: string;
   /** charging: written, the provider not yet answered; uncertain: the answer
-   * was lost; pending: charged, waiting for the payment; paid: credit given. */
+   * was lost; pending: charged (or a checkout opened), waiting for the
+   * payment; paid: credit given. */
   state: 'charging' | 'uncertain' | 'pending' | 'paid' | 'failed';
   creditMicros: number; amountCents: number; subscriptionId?: string; transactionId?: string; error?: string;
   requestedAt: number; settledAt?: number;
+  /** auto: bought by auto top-up; manual: credit packs an owner bought. */
+  kind: 'auto' | 'manual';
+  packs: number;
+  /** When its unused credit expires; none for credit bought before credit expired. */
+  expiresAt?: number;
+  requestKey?: string;
+  requestedBy?: string;
+  /** saved: charged to the subscription's saved payment method; checkout: paid at a checkout. */
+  method: 'saved' | 'checkout';
+  checkoutUrl?: string;
+  /** What the payment came to, once paid: tax and the total with it. */
+  taxCents?: number;
+  totalCents?: number;
+  /** Credit it still held when it expired (recorded once that month closed). */
+  expiredMicros?: number;
+}
+
+function computeTopUpRow(row: Record<string, unknown>): ComputeTopUp {
+  const optionalNumber = (value: unknown) => value != null ? Number(value) : undefined;
+  const optionalString = (value: unknown) => value != null && value !== '' ? String(value) : undefined;
+  return { id: String(row.id), organizationId: String(row.organizationId), state: String(row.state) as ComputeTopUp['state'],
+    creditMicros: Number(row.creditMicros), amountCents: Number(row.amountCents), subscriptionId: optionalString(row.subscriptionId),
+    transactionId: optionalString(row.transactionId), error: optionalString(row.error),
+    requestedAt: Number(row.requestedAt), settledAt: optionalNumber(row.settledAt),
+    kind: row.kind === 'manual' ? 'manual' : 'auto', packs: Number(row.packs ?? 0) || Math.max(1, Math.round(Number(row.amountCents) / 1_000)),
+    expiresAt: optionalNumber(row.expiresAt), requestKey: optionalString(row.requestKey), requestedBy: optionalString(row.requestedBy),
+    method: row.method === 'checkout' ? 'checkout' : 'saved', checkoutUrl: optionalString(row.checkoutUrl),
+    taxCents: optionalNumber(row.taxCents), totalCents: optionalNumber(row.totalCents), expiredMicros: optionalNumber(row.expiredMicros) };
 }
 
 /** How long after its end a compute hold still counts when the provider has
@@ -13139,6 +13674,7 @@ function rowToTodo(row: TodoDbRow & { text?: unknown; grp?: unknown }): TodoRow 
     ...(row.position != null ? { position: Number(row.position) } : {}), section, owner: section === 'you' ? 'you' : 'agent', done: !!Number(row.done),
     ...(status ? { status } : section === 'work' ? { status: Number(row.done) ? 'done' : 'working' } : {}),
     ...(row.grp ? { group: String(row.grp) } : {}), ...(row.note ? { note: String(row.note) } : {}), ...(row.waitsOn ? { waitsOn: String(row.waitsOn) } : {}),
+    ...(row.task ? { task: String(row.task) } : {}),
     changedAt: Number(row.changedAt ?? row.updatedAt), ...(row.sourceAt != null ? { sourceAt: Number(row.sourceAt) } : {}),
     ...(row.seenAllAt != null ? { seenAllAt: Number(row.seenAllAt) } : {}),
     ...(row.doneBy ? { doneBy: String(row.doneBy) } : {}), ...(row.doneAt != null ? { doneAt: Number(row.doneAt) } : {}),
@@ -13218,18 +13754,15 @@ function providerDisplayName(provider: string): string {
   return provider.charAt(0).toUpperCase() + provider.slice(1);
 }
 
-/** New hosted configuration can never select the local-only `none` policy.
- * Keep this at the Store boundary as well as the HTTP boundary: agents and
- * future service callers write through the Store without necessarily using the
- * browser route. Legacy rows are tolerated by `effectiveProjectConfig` above
- * and resolve to `pr`; only a new write is rejected. */
-function writableProjectConfig(config: ProjectConfig): ProjectConfig {
-  if (process.env.KARMAX_DEPLOYMENT !== 'hosted') return config;
-  if (config.remote === 'none')
-    throw new Error('hosted GitHub projects require remote policy "pr" or the advanced direct-push policy');
-  // Absent is the hosted default, decided where it is read (effectiveProjectConfig):
-  // `pr`, or `push` on repositories tavya hosts.
-  return config;
+/** The Task defaults a project with no settings row showed from its config
+ * (projectSettingsFor's legacy derivation, shared fields only): its first row
+ * starts from them, so writing one setting does not drop the others. */
+function legacyTaskDefaults(config: Record<string, unknown>): Record<string, unknown> {
+  return {
+    ...(config.defaultBase ? { base: config.defaultBase } : {}),
+    ...(config.defaultTarget ? { target: config.defaultTarget } : {}),
+    ...(Array.isArray(config.copyGlobs) && config.copyGlobs.length ? { copyGlobs: config.copyGlobs } : {}),
+  };
 }
 
 function rowToProject(r: any): Project {
@@ -13323,6 +13856,7 @@ function rowToTask(r: any): TaskRecord {
     projectId: r.projectId,
     listId: r.listId,
     title: r.title,
+    ...(r.titleManual != null ? { titleManual: !!Number(r.titleManual) } : {}),
     workflow: r.workflow,
     executionWorkflow: r.executionWorkflow ?? r.workflow,
     workflowVersion: r.workflowVersion,

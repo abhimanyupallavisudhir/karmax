@@ -18,7 +18,7 @@ it('discovers and saves install commands per repository in Project Settings → 
       if (pathname === '/api/projects/project/environment/proposal') return route.fulfill({ json: {
         spec: { install: { web: ['npm ci', 'npx playwright install --with-deps chromium'] } },
         evidence: ['web: "npm ci" (package-lock.json)'], composeFiles: [] } });
-      if (pathname === '/api/projects/project/environment' && request.method() === 'PUT') {
+      if (pathname === '/api/projects/project/environment' && request.method() === 'PATCH') {
         saved.push(request.postDataJSON());
         return route.fulfill({ json: { spec: {}, digest: 'd' } });
       }
@@ -46,10 +46,8 @@ it('discovers and saves install commands per repository in Project Settings → 
 
     await page.click('#environment-save');
     await expect.poll(() => saved.length).toBe(1);
-    expect(saved[0]).toMatchObject({
-      setup: ['sudo apt-get install -y jq'], boot: [],
-      install: { web: ['npm ci', 'npx playwright install --with-deps chromium'], api: ['uv sync'] },
-    });
+    // Only what changed: the discovered install for web (api's and the setup are kept as they are).
+    expect(saved[0]).toEqual({ install: { web: ['npm ci', 'npx playwright install --with-deps chromium'] } });
     expect(errors).toEqual([]);
   } finally { await browser.close(); }
 });

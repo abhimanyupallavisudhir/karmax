@@ -26,6 +26,14 @@ it('forks a task at a message into a draft, and says what it leaves out', async 
   const json = JSON.parse((await f.tavya(f.laptop, ['fork', ref, '--at', 'a1', '--draft', '--prompt', 'Go on.', '--json'])).stdout);
   expect(json).toMatchObject({ params: { prompt: 'Go on.' }, fork: { after: 'a1' } });
 
+  // A whole fork names no agent: it runs on the one it forks (#1339).
+  await f.store.kvSet(`session:${task.id}:do`, 'ses_source');
+  await f.store.kvSet(`sessionmeta:${task.id}:do`, JSON.stringify({ provider: 'opencode', model: 'openrouter/google/gemini-4-neon', effort: 'xhigh' }));
+  const whole = await f.tavya(f.laptop, ['fork', ref, '--draft']);
+  expect(whole.code, whole.stderr).toBe(0);
+  expect((await f.store.getTask(whole.stdout.match(/\((task_\S+)\)/)![1]!))!.params['agent:do']).toEqual({
+    provider: 'opencode', model: 'openrouter/google/gemini-4-neon', effort: 'xhigh', resumeFrom: { taskId: task.id, role: 'do' } });
+
   // Nothing to say and not a draft: it starts no agent.
   const bare = await f.tavya(f.laptop, ['fork', ref]);
   expect(bare.code).not.toBe(0);

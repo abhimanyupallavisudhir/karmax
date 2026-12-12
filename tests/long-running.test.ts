@@ -3,10 +3,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
-  IDLE_ROLL_CONTEXT_TOKENS, PROMPT_CACHE_TTL_MS, ROLL_CONTEXT_TOKENS, ROLL_TURNS, briefingText, clipped, fromPerson, longRunningOn,
-  meterText, notesPageContent, pageBodyOf, recentExchanges, rolloverReason, SESSION_RENEWED_TITLES, upkeepText, type SessionMeter,
+  IDLE_ROLL_CONTEXT_TOKENS, LONG_RUNNING_GUIDE, PROMPT_CACHE_TTL_MS, WRITE_NOTES_NOW, longRunningSwitchedText, longRunningGuide, notesPath, notesAgent, notesPageAgent, keepsNotes, firstCall, exchangeWith, ROLL_CONTEXT_TOKENS, ROLL_TURNS, briefingText, clipped, fromPerson, longRunningOn,
+  meterText, NOTES_PRUNE_CHARS, notesSizeText, notesPageContent, pageBodyOf, recentExchanges, rolloverReason, SESSION_RENEWED_TITLES, upkeepText, type SessionMeter,
 } from '../src/domain/long-running.js';
-import { addUsage, planLongRunningTurn, recordMeter, statusText, readMeter, notesWrittenKey } from '../src/activities/long-running.js';
+import { addUsage, planLongRunningTurn, recordMeter, statusText, readMeter, notesWrittenKey, notesNoticeKey, longRunningToldKey, sessionModeNote } from '../src/activities/long-running.js';
+import { conversationFor } from '../src/domain/participants.js';
 import { briefed, messagesToDeliver } from '../src/agent/history.js';
 import { ClaudeStreamUsage } from '../src/agent/claude-stream-usage.js';
 import { WikiConflict, buildWikiPromptContext, pageRevision, readWikiPage, renderWikiToc, listWiki, writeWikiPage, parseFrontmatter } from '../src/wiki/wiki.js';
@@ -106,10 +107,24 @@ describe('what a fresh session is handed', () => {
         + '- [work: blocked] Sign the release — waits on the Apple ID (id d)\n2 done (update_status with no items lists them).');
   });
   it('asks the old session to write its Notes first, and says what the meter is', () => {
-    expect(upkeepText('size', true)).toMatch(/no Notes yet: write them now with update_notes .* \(a wiki page\), move its content here/);
+    expect(upkeepText('size', true)).toMatch(/no Notes yet: write them now with update_notes, as Long-running mode in your instructions says\. .*\(a wiki page\), move its content here/);
     expect(upkeepText('idle', false)).toMatch(/Bring your Notes up to date now/);
     expect(meterText(85_400, 12.345)).toBe('Context: this session holds about 85k tokens (a fresh session starts past 120k); this task has used about $12 of model tokens so far.');
     expect(meterText(undefined, undefined)).toBe('');
+  });
+  it('says when the Notes have grown past half their cap, and what to drop', () => {
+    // ceo #2 (#1231): 33.5k → 42.5k characters in a day, two thirds of its
+    // open threads finished, and never asked to prune.
+    expect(NOTES_PRUNE_CHARS).toBe(32_000);
+    expect(notesSizeText(42_500)).toBe('Your Notes are 42k of 64k characters: drop finished threads and their detail (search_history finds them).');
+    expect(notesSizeText(NOTES_PRUNE_CHARS)).toMatch(/^Your Notes are 32k of 64k/);
+    expect(notesSizeText(NOTES_PRUNE_CHARS - 1)).toBe('');
+    expect(notesSizeText(undefined)).toBe('');
+    // A fresh session hears it in its briefing's first paragraph.
+    const brief = (notesChars?: number) => briefingText({ messages: [], boundary: 0, number: 2, reason: 'size', ...(notesChars !== undefined ? { notesChars } : {}) });
+    expect(brief(42_500).split('\n')[0]).toMatch(/tool output\. Your Notes are 42k of 64k characters: drop finished threads and their detail \(search_history finds them\)\.\)$/);
+    expect(brief(10_000)).not.toContain('Your Notes are');
+    expect(brief()).not.toContain('Your Notes are');
   });
 });
 
@@ -146,6 +161,12 @@ describe('the turn\'s plan and meter', () => {
       deliveredMessages: 2, now: Date.now(), notesEmpty: false });
     expect(plan).toEqual({ boundary: 2, number: 1, meter: expect.stringMatching(/^Context: this session holds about 50k tokens/) });
     expect(await planLongRunningTurn(s, { taskId: 't', speaker: 'do', params: {}, messages: conversation, session: 's1', now: Date.now(), notesEmpty: false })).toBeUndefined();
+    // Notes past half their cap: a line of its own (also for a harness that shows its own context meter).
+    const large = await planLongRunningTurn(s, { taskId: 't', speaker: 'do', params: { longRunning: true }, messages: conversation, session: 's1',
+      deliveredMessages: 2, now: Date.now(), notesEmpty: false, notesChars: 42_500 });
+    expect(large?.notes).toBe(notesSizeText(42_500));
+    expect(await planLongRunningTurn(s, { taskId: 't', speaker: 'do', params: { longRunning: true }, messages: conversation, session: 's1',
+      deliveredMessages: 2, now: Date.now(), notesEmpty: false, notesChars: 20_000 })).not.toHaveProperty('notes');
   });
 
   it('replaces a large session after an upkeep step, skipped when its last turn wrote the Notes', async () => {
@@ -234,5 +255,200 @@ describe('Notes as a wiki page', () => {
     const tagged = buildWikiPromptContext({ contentDir, projectId: 'p1', builtinInstructions: '', contextTokens: ['[[proj:tag:task-9]]'] });
     expect(tagged).toContain('CURRENT NOTES');
     expect(tagged).toContain('DESIGN BODY');
+  });
+});
+
+describe('what the guide says (paid on every turn of every long-running task)', () => {
+  it('says what a fresh session sees, that any turn may be the last, and what Notes keep and leave out', () => {
+    const guide = LONG_RUNNING_GUIDE;
+    expect(guide).toMatch(/with no warning when it is lost/);
+    expect(guide).toMatch(/sees only your role and task prompt, your Notes, the Status card, the last few exchanges with people and the new messages/);
+    expect(guide).toMatch(/search_history and read_history find it only if you know to look/);
+    expect(guide).toMatch(/before ending every turn that changed anything/);
+    for (const kept of ['standing instructions and preferences people gave in conversation (who, when)', 'promises you made to people',
+      'ids, accounts, paths, how to check things', 'why it waits']) expect(guide).toContain(kept);
+    expect(guide).toMatch(/Leave out finished work's detail and what the repo, the wiki or the Status card holds/);
+    expect(guide).toMatch(/at most 64k characters/);
+    // Short: it is in the system prompt of every turn.
+    expect(guide.length).toBeLessThan(1_400);
+  });
+});
+
+describe('a session that began outside the mode hears how it works, once', () => {
+  const at = (session: string, turnStartedAt: number) => meter({ session, turnStartedAt });
+  const base = { pinned: false, toldAt: 0, inheritsConversation: false, notesEmpty: false };
+  it('switched on by someone else: the guide on its next turn, with "write them now" while Notes are empty', () => {
+    expect(sessionModeNote({ ...base, session: 's1', meter: at('s1', 100) })).toBe(longRunningSwitchedText(false));
+    const empty = sessionModeNote({ ...base, session: 's1', meter: at('s1', 100), notesEmpty: true })!;
+    expect(empty).toContain(LONG_RUNNING_GUIDE.trim());
+    expect(empty).toMatch(/now in long-running mode/);
+    expect(empty.endsWith(WRITE_NOTES_NOW)).toBe(true);
+  });
+  it('not when its agent switched it on during that session\'s last turn (long_running\'s answer said it), nor once pinned', () => {
+    expect(sessionModeNote({ ...base, session: 's1', meter: at('s1', 100), toldAt: 150 })).toBeUndefined();
+    // Told in an older session, or before this one's last turn: this one never read it.
+    expect(sessionModeNote({ ...base, session: 's2', meter: at('s2', 100), toldAt: 50 })).toBe(longRunningSwitchedText(false));
+    expect(sessionModeNote({ ...base, session: 's1', meter: at('s1', 100), pinned: true, notesEmpty: true })).toBeUndefined();
+  });
+  it('a fork with its source\'s native session (same harness): the guide, and to write Notes from the conversation it inherited', () => {
+    expect(sessionModeNote({ ...base, session: 'source-session', inheritsConversation: true, notesEmpty: true }))
+      .toBe(longRunningSwitchedText(true));
+    // Its source's Notes were copied: the guide alone.
+    expect(sessionModeNote({ ...base, session: 'source-session', inheritsConversation: true })).toBe(longRunningSwitchedText(false));
+  });
+  it('a fork whose conversation arrives as text in a fresh session (another harness, a converted or replayed transcript): write Notes from it', () => {
+    // Its system prompt has the guide; its Notes are what will keep the conversation.
+    expect(sessionModeNote({ ...base, inheritsConversation: true, notesEmpty: true })).toBe(WRITE_NOTES_NOW);
+    expect(sessionModeNote({ ...base, inheritsConversation: true })).toBeUndefined();
+    // An ordinary fresh session: nothing.
+    expect(sessionModeNote({ ...base, notesEmpty: true })).toBeUndefined();
+  });
+});
+
+describe('agents called in with @ (wiki features/long-running § Agents called in)', () => {
+  async function store() {
+    const s = await Store.create(':memory:');
+    cleanup.push(() => s.close());
+    return s;
+  }
+  it('each keeps its own page beside the main one, never under it; the Responder and Reviewers keep none', () => {
+    expect(notesPath(1392)).toBe('tasks/1392/notes');
+    expect(notesPath(1392, 'do')).toBe('tasks/1392/notes');
+    expect(notesPath(1392, 'agent-1')).toBe('tasks/1392/notes-agent-1');
+    expect(notesAgent(undefined)).toBe('do');
+    expect(notesAgent('main')).toBe('do');
+    expect(notesAgent('agent-12')).toBe('agent-12');
+    for (const none of ['responder', 'confirm', 'confirm-2', 'agent-0', 'nobody']) expect(notesAgent(none)).toBeUndefined();
+    expect(notesPageAgent('tasks/7/notes')).toBe('do');
+    expect(notesPageAgent('tasks/7/notes-agent-3')).toBe('agent-3');
+    expect(notesPageAgent('tasks/7/notes/agent-3')).toBeUndefined();
+    expect([keepsNotes('do'), keepsNotes('agent'), keepsNotes('responder'), keepsNotes('confirm')]).toEqual([true, true, false, false]);
+    // Its page names whose it is.
+    const page = notesPageContent({ task: 7, title: 'Ship', body: 'plan', agent: 'agent-2' });
+    expect(parseFrontmatter(page).name).toBe('Notes of Agent 2 — #7 Ship');
+    expect(parseFrontmatter(page).labels).toEqual(['task-7']);
+  });
+
+  it('keeps its marks apart: the main agent\'s keys are unchanged', () => {
+    expect([notesWrittenKey('t'), notesNoticeKey('t'), longRunningToldKey('t')]).toEqual(['notes-written:t', 'notes-notice:t', 'long-running-told:t']);
+    expect([notesWrittenKey('t', 'do'), notesNoticeKey('t', 'agent-1'), longRunningToldKey('t', 'agent-1')])
+      .toEqual(['notes-written:t', 'notes-notice:t:agent-1', 'long-running-told:t:agent-1']);
+  });
+
+  it('reads a guide naming its own page and what its fresh session sees; the main agent\'s is as before', () => {
+    expect(longRunningGuide()).toBe(LONG_RUNNING_GUIDE);
+    expect(longRunningGuide({ agent: 'do', path: 'tasks/7/notes' })).toBe(LONG_RUNNING_GUIDE);
+    const guide = longRunningGuide({ agent: 'agent-1', path: 'tasks/7/notes-agent-1' });
+    expect(guide).toContain('your own page, tasks/7/notes-agent-1');
+    expect(guide).toMatch(/read_notes\(agent\) reads them/);
+    expect(guide).toMatch(/Status card \(the main agent keeps it\)/);
+    expect(guide).toContain('sees only your role and task prompt, how you were called, your Notes, the Status card, the last few exchanges addressed to you or from you and the new messages');
+    expect(guide).toContain('promises you made to people and to the agent that called you');
+    // About +40 tokens over the main agent's.
+    expect(guide.length - LONG_RUNNING_GUIDE.length).toBeLessThan(300);
+    const told = longRunningSwitchedText(true, { agent: 'agent-1', path: 'tasks/7/notes-agent-1' });
+    expect(told).toContain('tasks/7/notes-agent-1');
+    expect(told.endsWith(WRITE_NOTES_NOW)).toBe(true);
+    expect(sessionModeNote({ session: 's1', pinned: false, toldAt: 0, inheritsConversation: false, notesEmpty: false,
+      meter: meter({ turnStartedAt: 100 }), own: { agent: 'agent-1', path: 'tasks/7/notes-agent-1' } })).toContain('your own page, tasks/7/notes-agent-1');
+  });
+
+  it('keeps its Notes only in the upkeep step: the Status card has one keeper', () => {
+    expect(upkeepText('size', false)).toMatch(/update_status/);
+    const called = upkeepText('size', false, 'agent-1');
+    expect(called).not.toMatch(/update_status|Status card up to date/);
+    expect(called).toMatch(/update_notes/);
+    expect(called).toContain('how you were called');
+  });
+
+  // One conversation, as Agent 1 reads it (conversationFor): its own replies, everyone else's labelled.
+  const said: Message[] = [
+    msg('m0', 'user', 'Build the thing.'),
+    msg('u1', 'user', 'make it blue', { author: 'user:ann', authorLabel: 'Ann' }),
+    msg('a1', 'agent', 'Working on it.'),
+    msg('u2', 'user', 'Check the docs, and remember: never touch prod.', { author: 'user:ann', authorLabel: 'Ann', to: ['agent:agent-1'] }),
+    msg('x1', 'agent', 'Docs checked; prod untouched.', { author: 'agent-1', to: ['user:ann'] }),
+    msg('a2', 'agent', 'Agent 1, please also measure the cost.', { to: ['agent:agent-1'] }),
+    msg('x2', 'agent', 'It costs $3.', { author: 'agent-1', to: ['agent:do'] }),
+    msg('u3', 'user', 'thanks both', { author: 'user:ann', authorLabel: 'Ann' }),
+    msg('a3', 'agent', 'You are welcome.'),
+    msg('n1', 'system', 'Checkpoint saved'),
+  ];
+  it('is briefed with how it was called and the exchanges addressed to it or from it', () => {
+    const view = conversationFor(said, 'agent-1');
+    expect(firstCall(view, 'agent-1')?.id).toBe('u2');
+    expect(firstCall(view, 'do')).toBeUndefined();
+    expect(recentExchanges(view, view.length, 'agent-1').map((m) => m.id)).toEqual(['u2', 'x1', 'a2', 'x2']);
+    const text = briefingText({ messages: view, boundary: view.length, number: 2, reason: 'size', agent: 'agent-1', status: '- [work: working] Ship (id ship)' });
+    expect(text).toContain('## The last exchanges addressed to you or from you, word for word');
+    // Beside Agent 1 the main agent is "Agent 0", in the label and the words alike.
+    expect(text).toContain('### Agent 0 · ');
+    expect(text).toContain('\nAgent 1, please also measure the cost.');
+    expect(text).not.toContain('Agent 0: Agent 1, please');
+    expect(text).not.toContain('make it blue');
+    expect(text).not.toContain('thanks both');
+    // Its call is among its last exchanges here: quoted once.
+    expect(text.split('remember: never touch prod').length).toBe(2);
+    expect(text).not.toContain('## How you were called');
+  });
+
+  it('reads its call apart once its last exchanges have moved on', () => {
+    const later: Message[] = [...said];
+    for (let n = 0; n < 4; n++) later.push(msg(`a-x${n}`, 'agent', `Agent 1: step ${n}?`, { to: ['agent:agent-1'] }), msg(`x-${n}`, 'agent', `done ${n}`, { author: 'agent-1', to: ['agent:do'] }));
+    const view = conversationFor(later, 'agent-1');
+    const text = briefingText({ messages: view, boundary: view.length, number: 3, reason: 'lost', agent: 'agent-1' });
+    expect(text).toMatch(/## How you were called into this task\n### Ann · [^\n]+\nCheck the docs, and remember: never touch prod\./);
+    expect(text.indexOf('## How you were called')).toBeLessThan(text.indexOf("## The task's Status card"));
+  });
+
+  it('the main agent\'s briefing also quotes what agents addressed to it, still every person\'s words', () => {
+    const view = conversationFor(said, 'do');
+    expect(exchangeWith(view.find((m) => m.id === 'x2')!, 'do')).toBe(true);
+    expect(exchangeWith(view.find((m) => m.id === 'x1')!, 'do')).toBe(false);
+    expect(recentExchanges(view, view.length).map((m) => m.id)).toEqual(['a1', 'u2', 'a2', 'x2', 'u3', 'a3']);
+    const text = briefingText({ messages: view, boundary: view.length, number: 2, reason: 'idle' });
+    expect(text).toContain('### Agent 1 · ');
+    expect(text).toContain('\nIt costs $3.');
+    expect(text).toContain('## The last exchanges, word for word');
+  });
+
+  const conversation = [msg('m0', 'user', 'go'), msg('u1', 'user', 'Ann: do it', { author: 'user:ann', to: ['agent:agent-1'] }),
+    msg('x1', 'agent', 'done', { author: 'agent-1' }), msg('u2', 'user', 'Ann: next', { author: 'user:ann', to: ['agent:agent-1'] })];
+  const plan = (s: Store, over: Partial<Parameters<typeof planLongRunningTurn>[1]> = {}) => planLongRunningTurn(s, { taskId: 't', speaker: 'agent-1',
+    agent: 'agent-1', params: { longRunning: true }, messages: conversation, now: Date.now(), notesEmpty: false, ...over });
+
+  it('renews under the main agent\'s rules, with its own meter, page marks and Notes-only upkeep', async () => {
+    const s = await store();
+    const started = Date.now() - 5_000;
+    await recordMeter(s, { taskId: 't', speaker: 'agent-1', session: 'x1', context: { tokens: 130_000 }, turnStartedAt: started, now: Date.now() });
+    const renew = await plan(s, { session: 'x1', deliveredMessages: 3, notesEmpty: true });
+    expect(renew).toMatchObject({ reason: 'size', boundary: 3, number: 2, upkeep: expect.stringMatching(/no Notes yet/) });
+    expect(renew?.upkeep).not.toMatch(/update_status/);
+    // The main agent's Notes written: not its own.
+    await s.kvSet(notesWrittenKey('t'), String(started + 1));
+    expect((await plan(s, { session: 'x1', deliveredMessages: 3 }))?.upkeep).toBeDefined();
+    await s.kvSet(notesWrittenKey('t', 'agent-1'), String(started + 1));
+    expect((await plan(s, { session: 'x1', deliveredMessages: 3 }))?.upkeep).toBeUndefined();
+    // The main agent's meter is its own.
+    expect(await readMeter(s, 't', 'do')).toBeUndefined();
+    // Lost (a Codex thread on another login is not carried): briefed, not replayed.
+    expect(await plan(s, { notesEmpty: false })).toMatchObject({ reason: 'lost', boundary: 3, number: 2 });
+  });
+
+  it('a task from before: with no meter, or no Notes to brief from, it is handed the conversation as before and writes its Notes first', async () => {
+    const s = await store();
+    // Never metered under the mode, session resumed: no renewal; it is told the guide once (sessionModeNote).
+    await s.kvSet('x', '1');
+    expect(await plan(s, { session: 'old', deliveredMessages: 3, notesEmpty: true })).toMatchObject({ boundary: 3, number: 1 });
+    expect((await plan(s, { session: 'old', deliveredMessages: 3, notesEmpty: true }))?.reason).toBeUndefined();
+    // Its session lost before it ever wrote Notes: replayed whole, not briefed from nothing.
+    expect(await plan(s, { notesEmpty: true })).toBeUndefined();
+    await recordMeter(s, { taskId: 't', speaker: 'agent-1', session: 'x1', context: { tokens: 20_000 }, turnStartedAt: 1, now: Date.now() });
+    expect(await plan(s, { notesEmpty: true })).toBeUndefined();
+    // Once it has Notes, a lost session is briefed.
+    expect((await plan(s, { notesEmpty: false }))?.reason).toBe('lost');
+    // The main agent keeps its own rule (briefed when the mode was switched on).
+    expect((await planLongRunningTurn(s, { taskId: 't', speaker: 'do', params: { longRunning: true },
+      messages: [msg('m0', 'user', 'go'), msg('a1', 'agent', 'ok')], now: Date.now(), notesEmpty: true }))?.reason).toBe('switched');
   });
 });

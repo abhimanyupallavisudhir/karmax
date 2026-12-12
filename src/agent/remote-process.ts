@@ -1087,6 +1087,10 @@ export function spawnRemoteAgentProcess(opts: {
   relay?: { script: string; socket: string };
   /** Shell run once the CLI is resolved (as "$bin"), before it is started. */
   prelude?: string;
+  /** Concurrent agents: `[agent-ns, spec]` (src/world/agent-namespace.ts). The
+   * launcher execs through it, so the agent keeps this pid in its own mount
+   * namespace; a helper that is gone (or fails) runs the agent as before. */
+  wrapper?: string[];
 }): RemoteSpawnedProcess {
   const executable = remoteAgentCommand(opts.provider, opts.command, opts.args);
   const home = opts.home ?? opts.env[opts.provider === 'codex' ? 'CODEX_HOME' : 'CLAUDE_CONFIG_DIR']!;
@@ -1185,6 +1189,11 @@ export function spawnRemoteAgentProcess(opts: {
     // PTY streams that coalesce partial output.
     trace('protocol-ready'),
     "printf '\\036KARMAX_AGENT_%s\\036\\n' READY",
+    ...(opts.wrapper?.length ? [
+      // A set-user-ID helper drops these from its environment: pass them on.
+      `set --; for v in ${SETUID_DROPPED_ENV.join(' ')}; do val=$(printenv "$v") && set -- "$@" "$v=$val"; done`,
+      `[ -u ${quote(opts.wrapper[0]!)} ] && [ -r ${quote(opts.wrapper[1] ?? '/')} ] && exec ${opts.wrapper.map(quote).join(' ')} -- env "$@" ${commandLine} 2>${quote(stderr)}`,
+    ] : []),
     `exec ${commandLine} 2>${quote(stderr)}`,
   ].join('; ');
   // Never type the launcher itself. Providers type the PTY command into an
@@ -1199,6 +1208,10 @@ export function spawnRemoteAgentProcess(opts: {
   return new RemoteSpawnedProcess(opts.world, `exec sh ${quote(launcher)}`, opts.cwd, opts.env, opts.signal,
     stderr, startupTrace, { path: relative, script: `rm -f -- "$0"; ${shell}\n` }, packageSpec);
 }
+
+/** Variables glibc removes from a set-user-ID program's environment. */
+const SETUID_DROPPED_ENV = ['TMPDIR', 'LD_LIBRARY_PATH', 'LD_PRELOAD', 'TZDIR', 'LOCPATH', 'NLSPATH', 'GCONV_PATH', 'HOSTALIASES',
+  'LOCALDOMAIN', 'RES_OPTIONS', 'RESOLV_HOST_CONF', 'MALLOC_ARENA_MAX', 'GLIBC_TUNABLES'];
 
 export class RemoteSpawnedProcess extends EventEmitter {
   readonly stdin: Writable;
@@ -1436,6 +1449,58 @@ function configFiles(root: string): Array<{ relative: string; content: Buffer }>
  * sandbox can be seeded with it (a login sandbox: src/agent/login-sandbox.ts). */
 export function hostHoldsSession(root: string, provider: Provider, session: string): boolean {
   try { return hostHistoryFiles(root, provider, session).length > 0; } catch { return false; }
+}
+
+/**
+ * Whether Claude Code can resume `session` on the login whose host home is
+ * `configHome`: the host holds its transcript (the turn's harness reads it, or
+ * a sandbox is seeded with it), or, in a cloud world, the sandbox's home for
+ * that login does (an attempt cut off before its history came back to the
+ * host). A sandbox that cannot be asked counts as holding it: the turn then
+ * resumes, or fails on the sandbox, as it would have.
+ */
+export async function claudeHomeHoldsSession(world: World, configHome: string, session: string): Promise<boolean> {
+  if (hostHoldsSession(configHome, 'claude', session)) return true;
+  if (!isRemoteAgentWorld(world)) return false;
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(session)) return true;
+  const projects = path.posix.join(world.handle.root, remoteAgentHomeRelative('claude', configHome), 'projects');
+  try {
+    const found = await world.exec('find', [projects, '-maxdepth', '2', '-name', `${session}.jsonl`, '-print', '-quit']);
+    // find: 0 searched, 1 the directory is not there (no session was ever made in it).
+    if (found.code !== 0 && found.code !== 1) return true;
+    return found.stdout.trim().length > 0;
+  } catch { return true; }
+}
+
+/**
+ * Carry a Claude Code session to another login: copy its transcript from the
+ * config home of the login that made it (`from`) into the one that will resume
+ * it (`to`), at the same path (the world's working directory names it), so
+ * `--resume` finds it there and a sandbox is seeded with it. Nothing in a
+ * transcript is the login's own: Opus thinking blocks are bound to the model
+ * and the conversation, and where a model binds them to the account (Sonnet
+ * and Haiku 5.5, Fable 5.2) the API drops another account's blocks and the
+ * request goes on with the text, tool calls and results. A session is
+ * append-only and `from` holds its last turn, so its copy replaces any other
+ * at `to`, except one that extends it (an earlier attempt of this very turn
+ * ran there), as a retry on the same login would resume that. False: `from`
+ * holds no such transcript.
+ */
+export function carryClaudeSession(from: string, to: string, session: string): boolean {
+  if (path.resolve(from) === path.resolve(to)) return hostHoldsSession(to, 'claude', session);
+  let files: Array<{ relative: string; content: Buffer }>;
+  try { files = hostHistoryFiles(from, 'claude', session); } catch { return false; }
+  if (!files.length) return false;
+  const root = path.resolve(to);
+  for (const file of files) {
+    const destination = path.resolve(root, file.relative);
+    if (!destination.startsWith(root + path.sep)) continue;
+    let held: Buffer | undefined;
+    try { held = fs.readFileSync(destination); } catch { held = undefined; }
+    if (held && held.length >= file.content.length && held.subarray(0, file.content.length).equals(file.content)) continue;
+    atomicPrivateWrite(destination, file.content);
+  }
+  return true;
 }
 
 function hostHistoryFiles(root: string, provider: Provider, session?: string): Array<{ relative: string; content: Buffer }> {

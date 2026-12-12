@@ -21,7 +21,8 @@ import { AsyncInterval } from '../util/async-interval.js';
 import * as __asyncCollections from '../util/async-collections.js';
 import { GatewayMetrics, type MemorySource } from './metrics.js';
 import { MIME, ARTIFACT_MIME } from '../store/artifact-mime.js';
-import { assetExists, MATHJAX_SCRIPT_SOURCE, serveStaticAsset, staticAssetRevision, unpublishedAsset, versionedAssets } from './static-assets.js';
+import { savedMediaBytes } from '../store/mp4-faststart.js';
+import { assetExists, consoleBuild, MATHJAX_SCRIPT_SOURCE, SHARED_FILES_CONTENT_SECURITY_POLICY, serveStaticAsset, staticAssetRevision, unpublishedAsset, versionedAssets } from './static-assets.js';
 import { announceChangedPages, indexNowKeyFile } from './indexnow.js';
 import { DesktopReleases, serveDesktopDownload } from './desktop-downloads.js';
 import { serveExtensionDownload } from './extension-download.js';
@@ -32,6 +33,7 @@ import { readWorldFilePrefix } from '../world/file-prefix.js';
 import { ArtifactUrls, artifactEdge } from './artifact-urls.js';
 import { signArtifactEdgeToken } from '../edge/artifact-edge-token.js';
 import { bufferSource, sendArtifact, type ArtifactSource } from './artifact-response.js';
+import { requestedRange } from '../edge/byte-range.js';
 import { TimingDelivery } from '../timing/delivery.js';
 import { timingEnabled, installationTiming, withTiming, toolFailed } from '../timing/index.js';
 import { probeConnection } from '../mcp/connections/probe.js';
@@ -83,6 +85,7 @@ import { LOCAL_WORLD_KINDS, NO_COMPUTER, browseViaOf, isComputerless, machineSha
 import { projectSettingsFor, globalSettingsFor, settingsToProjectConfig, resolveParams, effectiveRepos } from '../platform/params.js';
 import { defaultProvider } from '../agent/adapters.js';
 import { exportLocalOpenCodeSession } from '../agent/fork-at.js';
+import { forkedAgent } from '../domain/forks.js';
 import { hostAcpSessionFile, readHostAcpSession } from '../agent/remote-acp.js';
 import { isMessagesSession } from '../agent/messages-session.js';
 import { validAcpSessionId } from '../agent/remote-process.js';
@@ -95,7 +98,7 @@ import { repositoryBranchDefaults } from '../platform/branch-defaults.js';
 import { projectRepositorySource, sameRepository } from '../world/repository-identity.js';
 import { QRY_AGENT_QUEUE, accountCoordinatorId, agentQueueId } from '../coordinators/names.js';
 import { COMPUTE_PRICE_MULTIPLIER, hostedMonthlyPriceCents } from '../domain/entitlements.js';
-import { computeCredit, computeMonth, startComputeTrial } from '../world/managed-compute.js';
+import { computeCredit, computeMonth, prepaidCredit, prepaidCreditReport, startComputeTrial } from '../world/managed-compute.js';
 import { MANAGED_COMPUTE } from '../world/connections.js';
 import { SIG as WORKFLOW_SIG } from '../workflows/names.js';
 import { findFreePortFrom } from '../util/ports.js';
@@ -128,7 +131,7 @@ import { ARTIFICIAL_ANALYSIS_KEY_ENV, ArtificialAnalysis, toBenchmarks, type Mod
 import type { IdentityService } from '../auth/identity.js';
 import type { RepositoryFiles } from '../store/project-environment.js';
 import { AuthorizationGrantError, ORGANIZATION_GRANT_CEILING, type AuthorizationService } from '../platform/authorization.js';
-import { ORGANIZATION_OWNER_CAPABILITY, PROJECT_OWNER_CAPABILITY, type OwnerPower } from '../platform/owner-authority.js';
+import { ORGANIZATION_OWNER_CAPABILITY, PROJECT_OWNER_CAPABILITY, operatorOutside, type OwnerPower } from '../platform/owner-authority.js';
 import { ownerOnlyText, personalAvatar, personalDecider, setPersonalAvatar } from '../platform/personal-owner.js';
 import { offeredOwners, personalRequestTitle } from '../platform/task-asks.js';
 import { DEFAULT_SHARING, normalizeSharing, widensSharing, type OwnerView } from '../domain/personal-items.js';
@@ -178,13 +181,14 @@ import { ELICITATION_POLICY_LABELS, elicitationPolicy, isElicitationPolicy, loos
 import { defaultAgentProfile, projectReadiness, usableAgentCredentials, type ReadinessDeps } from '../platform/readiness.js';
 import { ComputeQuoteChanged } from '../platform/computer-route.js';
 import { errorReporter, reportError, reportFromPerson } from '../platform/error-reports.js';
+import { readStylesheetReport, reportStylesheet } from '../platform/console-reports.js';
 import { errorReportSettings, saveErrorReportSettings } from '../platform/error-fixer.js';
 import { includedModel, includedModelView, removeIncludedModelKey, saveIncludedModel } from '../agent/included-model.js';
 import { deleteModelGateway, GATEWAY_PROXY_PATH, modelGatewaysView, saveModelGateway } from '../agent/model-gateways.js';
 import { proxyModelGateway } from './model-gateway-proxy.js';
 import type { Effort } from '../agent/effort.js';
 import { credPolicyKey, gatherCredentialSources, parsePolicy, readPolicyLayers, remapCredentialPolicy } from '../platform/credential-sources.js';
-import { ITEM_FIELDS, VaultItems, itemHandle, loosensPolicy, relatedVaultItems, searchVaultItems, weakensProtection } from '../autonomy/vault-items.js';
+import { ITEM_FIELDS, VaultItems, credentialUseText, itemHandle, onceView, loosensPolicy, relatedVaultItems, searchVaultItems, weakensProtection } from '../autonomy/vault-items.js';
 import { MANAGER_NAMES, browseManager, getManager, linkManager, listManagers, managerView, unlinkManager } from '../autonomy/password-managers.js';
 import { INSTALLATION_SCOPE, organizationScope } from '../autonomy/vault-keys.js';
 import { pushEndpointAllowed, pushKeyBytes } from '../collaboration/web-push.js';
@@ -197,7 +201,7 @@ import { inheritPersonalGithubProfile } from '../autonomy/git-profiles.js';
 import { actorPrincipal, identityAuditDetail, requireHumanSubject, requireInteractiveHuman,
   resolveCallerIdentity, type CallerIdentity } from '../platform/identity.js';
 import { DEFAULT_EXPLANATION_SETTINGS, explanationProvider, knownProviderEndpoint, normalizeExplanationSettings,
-  requestExplanation, type ExplanationSettings } from '../agent/explanation.js';
+  requestExplanation, requestModelText, type ExplanationSettings } from '../agent/explanation.js';
 import { avatarAllows, avatarCallableBy } from '../platform/avatars.js';
 import { AccountErasureService, ErasureError } from '../privacy/account-erasure.js';
 import { hostedOnboardingKey, hostedOnboardingRequired, hostedOnboardingStatus, parseHostedOnboardingRecord,
@@ -298,7 +302,7 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   const read = method === 'GET';
   if (p === '/api/connections/config') return read ? 'credential:read' : 'settings:write';
   // Allowing (or ignoring) a request for a person's account is its owner's (or
-  // their Avatār's) whatever their level (wiki features/personal-items): the
+  // their Authorizer's) whatever their level (wiki features/personal-items): the
   // handler checks who decides; an Ignore otherwise needs the asking task's
   // edit authority or its project's maintainers', checked there too.
   if (/^\/api\/connections\/[^/]+\/(?:allow|dismiss)$/.test(p)) return 'none';
@@ -330,6 +334,8 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   // Anyone signed in may report an error they saw (wiki features/error-reports);
   // a task's is read from the task, which the handler checks they can see.
   if (p === '/api/error-reports' && !read) return 'none';
+  // A console page's own health: its stylesheet (counted like a person's report), its cache.
+  if ((p === '/api/console-reports' || p === '/api/console/cache-reset') && !read) return 'none';
   // The save it relays is checked as its own request (Gateway.asCaller).
   if (p === '/api/message-forms/save' && !read) return 'none';
   if (p === '/api/user/export' || p === '/api/user/default-organization' || p === '/api/user/preferences' || p === '/api/user/paid-subscriptions' || p === '/api/user/plans'
@@ -345,7 +351,7 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   if (/^\/api\/user\/password-managers(?:\/[^/]+(?:\/items)?)?$/.test(p)) return 'none';
   if (/^\/api\/user\/cards(?:\/[^/]+)?$/.test(p)) return 'none';
   // A person's browsing relay (wiki features/browsing-relay): theirs; only its
-  // owner (or their Avatār) decides a request for it — the handlers check.
+  // owner (or their Authorizer) decides a request for it — the handlers check.
   if (p === '/api/user/relay' || /^\/api\/relay\/requests\/[^/]+\/(?:allow|deny)$/.test(p)) return 'none';
   if (/^\/api\/tasks\/[^/]+\/relay\/requests$/.test(p)) return read ? 'task:read' : 'none';
   if (/^\/api\/organizations\/[^/]+\/relay-settings$/.test(p)) return read ? 'organization:read' : 'organization:edit';
@@ -385,12 +391,17 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   // Insights are every member's view of the organization's work; money inside
   // them is included only for callers who also hold payment:read (handler).
   if (/^\/api\/organizations\/[^/]+\/insights$/.test(p)) return 'organization:read';
+  // People's attention (wiki features/attention): counts for every member;
+  // task titles and excerpts only of projects the caller may read (handler).
+  if (/^\/api\/organizations\/[^/]+\/attention$/.test(p)) return 'organization:read';
+  // Operational metrics (wiki features/metrics): every member reads them; changing the thresholds that wake the CEO is an edit of the organization.
+  if (/^\/api\/organizations\/[^/]+\/metrics(?:\/thresholds)?$/.test(p)) return read ? 'organization:read' : 'organization:edit';
   // Each project's artifacts are then filtered by task:read (and repository:read for their latest version).
   if (/^\/api\/organizations\/[^/]+\/artifacts$/.test(p)) return 'organization:read';
   if (/^\/api\/organizations\/[^/]+\/entitlements$/.test(p)) return 'organization:read';
-  if (/^\/api\/organizations\/[^/]+\/subscription\/status$/.test(p)) return 'organization:read';
+  if (/^\/api\/organizations\/[^/]+\/subscription\/(?:status|next-bill)$/.test(p)) return 'organization:read';
   if (/^\/api\/organizations\/[^/]+\/subscription\/(?:gift|gift-storage|gift-compute|compute-markup)$/.test(p)) return 'subscription:gift';
-  if (/^\/api\/organizations\/[^/]+\/subscription\/(?:checkout|portal|change|cancel|resume|seats|sync-seats|storage-packs|compute-packs|auto-top-up|reconcile)$/.test(p))
+  if (/^\/api\/organizations\/[^/]+\/subscription\/(?:checkout|portal|change|cancel|resume|seats|sync-seats|storage-packs|compute-packs|auto-top-up|reconcile|credit|credit-preview|credit-cancel|preview|pay)$/.test(p))
     return 'payment:write';
   if (/^\/api\/organizations\/[^/]+\/payments\/stripe\/platform$/.test(p)) return read ? 'settings:read' : 'settings:write';
   if (/^\/api\/organizations\/[^/]+\/payments(?:\/|$)/.test(p)) return read ? 'payment:read' : 'payment:write';
@@ -1512,7 +1523,7 @@ export class Gateway {
     if (service && !service.elicitations) service.elicitations = this.elicitations();
     return service;
   }
-  /** " Decided by Avatār Atlas in task #16 (…)." for an agent's note, when an Avatār decided `requestId` (avatar-decisions.ts). */
+  /** " Decided by Authorizer Atlas in task #16 (…)." for an agent's note, when an Authorizer decided `requestId` (avatar-decisions.ts). */
   private async avatarDecisionLine(taskId: string | undefined, requestId: string, by?: string): Promise<string> {
     return taskId ? avatarDecidedLine(this.deps.store, { taskId, requestId }, by).catch(() => '') : '';
   }
@@ -1680,6 +1691,17 @@ export class Gateway {
       throw new ValidationError(error instanceof Error ? error.message : String(error));
     }
     return own;
+  }
+
+  /** People's attention (wiki features/attention): the organization's Explain
+   * model, with the organization's own key, judges touches no rule could.
+   * Without a key nothing is sent, and the touches stay "not judged". */
+  async judgeAttention(organizationId: string, touch: { projectId: string; taskId: string }, prompt: string, input: string): Promise<string | undefined> {
+    const settings = { ...(await this.explanationSettings(touch.projectId, organizationId)).effective, prompt };
+    const provider = explanationProvider(settings.endpoint);
+    const apiKey = await this.explanationApiKey(provider, organizationId, touch.projectId, touch.taskId);
+    if (!apiKey) return undefined;
+    return requestModelText({ settings, apiKey, input, ...(this.deps.hosted ? { fetchImpl: publicModelFetch } : {}) });
   }
 
   private async explanationApiKey(provider: string, organizationId: string, projectId: string, taskId: string): Promise<string | undefined> {
@@ -2389,7 +2411,7 @@ export class Gateway {
       const signedIn = !!(await this.deps.identity?.session(requestHeaders(req.headers)).catch(() => null));
       res.writeHead(share ? 200 : 404, { 'content-type': 'text/html; charset=utf-8',
         'cache-control': 'no-store', 'referrer-policy': 'no-referrer', 'x-robots-tag': 'noindex, nofollow',
-        'content-security-policy': `default-src 'none'; script-src 'self' ${MATHJAX_SCRIPT_SOURCE}; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' blob:; media-src 'self'; frame-src blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'` });
+        'content-security-policy': SHARED_FILES_CONTENT_SECURITY_POLICY });
       return void res.end(publicFilesHtml(share, { siteName: await this.siteName, signedIn,
         skin: skinOf(await this.deps.store.getSettings('global', 'appearance')) }));
     }
@@ -3442,6 +3464,26 @@ export class Gateway {
           ...(typeof b.note === 'string' ? { note: b.note } : {}) });
         return this.json(res, 200, { reported });
       }
+      // A console page that ran without its own stylesheet, and what it did
+      // about it (web/app.js `// ── One build`, task #1312): counted on one
+      // bug per cause. Same allowance as a person's reports.
+      if (p === '/api/console-reports' && method === 'POST') {
+        const report = readStylesheetReport(await this.body(req));
+        if (typeof report === 'string') return this.json(res, 400, { error: report });
+        const by = actorPrincipal(callerIdentity.actor);
+        if (!this.errorReportAdmission.admit(by)) return this.json(res, 429, { error: 'too many reports; try again later' });
+        const counted = await reportStylesheet(report, { by, userAgent: String(req.headers['user-agent'] ?? ''),
+          serverBuild: consoleBuild(this.deps.staticDir)?.id });
+        return this.json(res, 200, { counted });
+      }
+      // Forget every file this browser kept of tavya: pages it kept before
+      // they were sent never-keep reopen with a stylesheet from 2026-11-30
+      // and the newest script (task #1312). The console asks once per browser
+      // (web/app.js CONSOLE_CACHE_EPOCH) and when it finds such a page.
+      if (p === '/api/console/cache-reset' && method === 'POST') {
+        res.writeHead(204, { 'clear-site-data': '"cache"', 'cache-control': 'no-store' });
+        return void res.end();
+      }
       // A person's console preferences, the same on every device they sign in on.
       if (p === '/api/user/preferences' && (method === 'GET' || method === 'PATCH')) {
         const subject = requireHumanSubject(callerIdentity);
@@ -3642,6 +3684,13 @@ export class Gateway {
         const identity = this.deps.identity as { userCreationTimes?: () => Promise<number[]> } | undefined;
         return this.json(res, 200, await siteAnalyticsReport(store, { from, to,
           ...(identity?.userCreationTimes ? { accountsCreated: () => identity.userCreationTimes!() } : {}) }));
+      }
+      // Prepaid credit as a liability (wiki features/managed-compute § Prepaid
+      // credit): each organization's unused credit packs and when they expire,
+      // and what expired unused. Installation operators (settings:read).
+      if (p === '/api/settings/prepaid-credit') {
+        if (method !== 'GET') return this.json(res, 405, { error: 'method not allowed' });
+        return this.json(res, 200, await prepaidCreditReport(store));
       }
       // Error reports (wiki features/error-reports): GET where they go and the
       // task that fixes them; PUT {projectId} sends them there and makes that
@@ -4095,7 +4144,7 @@ export class Gateway {
           queuedAgentRuns,
         });
       }
-      const subscription = p.match(/^\/api\/organizations\/([^/]+)\/subscription\/(status|checkout|portal|change|cancel|resume|seats|sync-seats|storage-packs|compute-packs|auto-top-up|reconcile|gift|gift-storage|gift-compute|compute-markup)$/);
+      const subscription = p.match(/^\/api\/organizations\/([^/]+)\/subscription\/(status|next-bill|checkout|portal|change|cancel|resume|seats|sync-seats|storage-packs|compute-packs|auto-top-up|reconcile|credit|credit-preview|credit-cancel|preview|pay|gift|gift-storage|gift-compute|compute-markup)$/);
       if (subscription) {
         const organizationId = subscription[1]!;
         const action = subscription[2]!;
@@ -4110,7 +4159,21 @@ export class Gateway {
             && (await store.organizationMembership(organizationId, billingUserId))?.role === 'owner');
           const canGift = (await this.authz.check(token, 'subscription:gift', { organizationId })).ok;
           const autoTopUp = (await this.deps.computeTopUps?.status(organizationId)) ?? null;
-          return this.json(res, 200, { ...(await billing.current(organizationId)), autoTopUp, canManage, canGift });
+          // Credit packs: how they are bought now, the purchase under way, and the prepaid balance with its next expiry.
+          const credit = canManage ? (await this.deps.computeTopUps?.purchaseStatus(organizationId)) ?? null : null;
+          const entitlementsNow = await store.organizationEntitlements(organizationId);
+          const prepaid = entitlementsNow.computeCreditMicros == null ? null
+            : await prepaidCredit(store, organizationId, entitlementsNow.computeCreditMicros);
+          return this.json(res, 200, { ...(await billing.current(organizationId)), autoTopUp, credit,
+            prepaid: prepaid ? { balanceMicros: prepaid.balanceMicros, ...(prepaid.nextExpiry ? { nextExpiry: prepaid.nextExpiry } : {}),
+              grants: prepaid.grants.filter((grant) => grant.leftMicros > 0).map(({ id, kind, packs, creditMicros, settledAt, expiresAt, leftMicros }) =>
+                ({ id, kind, packs, creditMicros, settledAt, ...(expiresAt ? { expiresAt } : {}), leftMicros })) } : null,
+            canManage, canGift });
+        }
+        if (action === 'next-bill') {
+          if (method !== 'GET') return this.json(res, 405, { error: 'method not allowed' });
+          try { return this.json(res, 200, { nextBill: await billing.nextBill(organizationId) }); }
+          catch (error) { return this.json(res, 502, { error: error instanceof Error ? error.message : String(error) }); }
         }
         if (method !== 'POST') return this.json(res, 405, { error: 'method not allowed' });
         if (action === 'compute-markup') {
@@ -4210,7 +4273,40 @@ export class Gateway {
             return this.json(res, 200, result);
           }
           if (action === 'reconcile') return this.json(res, 200, await billing.reconcilePending(organizationId));
-          await billing.syncSeats(organizationId);
+          // DB-3: what a change would cost now, tax included, and on the next bill. Changes nothing.
+          if (action === 'preview') return this.json(res, 200, { preview: await billing.preview(organizationId, await this.body(req)) });
+          // DB-6: pay what a past-due subscription owes, at its checkout.
+          if (action === 'pay') {
+            const result = await billing.payUrl(organizationId, `${settingsBase}?billing=paid#settings-plan`);
+            if (!result) return this.json(res, 409, { error: 'nothing is owed' });
+            return this.json(res, 200, result);
+          }
+          // Credit packs (wiki features/managed-compute § Prepaid credit): one-time, charged at once.
+          if (action === 'credit' || action === 'credit-preview' || action === 'credit-cancel') {
+            const topUps = this.deps.computeTopUps;
+            if (!topUps) return this.json(res, 503, { error: 'credit packs are unavailable' });
+            const body = await this.body(req);
+            if (action === 'credit-preview') return this.json(res, 200, await topUps.preview(organizationId, body.packs, body.checkout === true));
+            if (action === 'credit-cancel') return this.json(res, 200, await topUps.cancelCheckout(organizationId, String(body.id ?? '')));
+            // A checkout is a purchase of its own: its policies are accepted as at any checkout.
+            const target = await topUps.target(organizationId, body.checkout === true);
+            const versions = 'method' in target && target.method === 'checkout'
+              ? assertPolicyAcceptance('checkout', body.acceptedPolicies, body.policyVersions) : undefined;
+            const purchase = await topUps.buy(organizationId, { packs: body.packs, checkout: body.checkout }, billingSubject.userId, idempotencyKey,
+              `${settingsBase}?billing=credit#settings-plan`);
+            if (versions && purchase.checkoutUrl) (await store.recordPolicyAcceptance({
+              userId: billingSubject.userId,
+              email: (await this.deps.identity?.listUsers())?.find((user) => user.id === billingSubject.userId)?.email ?? session.email,
+              organizationId, context: 'checkout', versions, checkoutRequestReference: idempotencyKey, checkoutSessionReference: purchase.id,
+              commercialTerms: { creditPacks: purchase.packs, amountCents: purchase.amountCents, creditMicros: purchase.creditMicros,
+                currency: 'usd', taxExclusive: true, expiresMonths: 12, ...CHECKOUT_DISCLOSURES, checkoutProvider: 'paddle-billing' },
+            }).catch((error) => console.warn(`[billing] policy acceptance for ${purchase.id}: ${error instanceof Error ? error.message : String(error)}`)));
+            await this.deps.authorization?.audit(actorPrincipal(callerIdentity.actor), 'subscription.credit', `organization:${organizationId}`,
+              { packs: purchase.packs, purchase: purchase.id, method: purchase.method, state: purchase.state, requestKey: idempotencyKey,
+                ...identityAuditDetail(callerIdentity) });
+            return this.json(res, purchase.state === 'failed' ? 402 : 200, purchase);
+          }
+          await billing.syncSeats(organizationId, true);
           return this.json(res, 202, { syncing: true });
         } catch (error) {
           return this.json(res, 400, { error: error instanceof Error ? error.message : String(error) });
@@ -4841,8 +4937,8 @@ export class Gateway {
           // Same per-project filter as GET /api/projects: an organization member
           // sees the projects they can read, not every project in the tenant.
           const person = session.userId && this.deps.authorization && !authRecord?.projectId;
-          return this.json(res, 200, (await __asyncCollections.filter((await store.listProjects()), async (project) => project.organizationId === organizationId
-            && (!person || allows((await this.personCaps(session, project.id, project.organizationId)), 'project:read')))));
+          return this.json(res, 200, (await store.projectViews(await __asyncCollections.filter((await store.listProjects()), async (project) => project.organizationId === organizationId
+            && (!person || allows((await this.personCaps(session, project.id, project.organizationId)), 'project:read'))))));
         }
         if (method === 'POST') {
           const b = await this.body(req);
@@ -4858,6 +4954,7 @@ export class Gateway {
           await this.ensureProjectWiki(project, callerIdentity.humanSubject?.userId);
           await this.installDefaultTasks(project);
           await this.giveCeo(project.id, callerIdentity.humanSubject?.userId);
+          project = (await store.projectView(project));
           return this.json(res, 200, b.autonomous === true ? { ...project, ...(await this.autonomous(token, project.id, 'project')) } : project);
         }
       }
@@ -4937,7 +5034,8 @@ export class Gateway {
           try {
             return this.json(res, 200, (await this.deps.providerConnections.save({ organizationId, provider,
               apiKey: b.apiKey ? String(b.apiKey) : undefined, name: b.name ? String(b.name) : undefined,
-              config: b.config && typeof b.config === 'object' ? b.config as any : {}, enabled: b.enabled !== false })));
+              // Left out, a field keeps its stored value (a new account starts on).
+              config: b.config && typeof b.config === 'object' ? b.config as any : {}, enabled: b.enabled === undefined ? undefined : b.enabled !== false })));
           } catch (error) { return this.json(res, 400, { error: error instanceof Error ? error.message : String(error) }); }
         }
         if (method === 'DELETE') {
@@ -4969,6 +5067,62 @@ export class Gateway {
           ...(managed.length && await may('settings:read')
             ? { managedBudgets: managed.map((account) => ({ provider: account.provider, ...(account.limits?.pool ? { pool: account.limits.pool } : {}) })) } : {}),
         }));
+      }
+      const attention = p.match(/^\/api\/organizations\/([^/]+)\/attention$/);
+      if (attention && method === 'GET') {
+        const organizationId = attention[1]!;
+        const { attentionReport, AttentionLedger } = await import('../platform/attention.js');
+        const projectId = url.searchParams.get('project') || undefined;
+        const person = url.searchParams.get('person') || undefined;
+        if (projectId && (await store.getProject(projectId))?.organizationId !== organizationId
+          && !(organizationId === 'org_personal' && !(await store.getProject(projectId))?.organizationId))
+          return this.json(res, 404, { error: 'project not found in this organization' });
+        res.setHeader('cache-control', 'private, no-cache');
+        return this.json(res, 200, await attentionReport(store, organizationId, {
+          days: Number(url.searchParams.get('days') ?? 30),
+          utcOffsetMinutes: Number(url.searchParams.get('utcOffset') ?? 0),
+          ...(projectId ? { projectId } : {}),
+          ...(person ? { userId: person.startsWith('user:') ? person : `user:${person}` } : {}),
+          coverageFrom: (await new AttentionLedger(store).coverage())?.from,
+          readable: async (id) => await this.authz.can(token, 'task:read', { projectId: id, organizationId }),
+        }));
+      }
+      const metrics = p.match(/^\/api\/organizations\/([^/]+)\/metrics(\/thresholds)?$/);
+      if (metrics) {
+        const organizationId = metrics[1]!;
+        if (!(await store.getOrganization(organizationId)) && organizationId !== 'org_personal') return this.json(res, 404, { error: 'organization not found' });
+        const { metricsReport, MetricsLedger, readThresholds, writeThresholds } = await import('../platform/metrics.js');
+        res.setHeader('cache-control', 'private, no-cache');
+        if (metrics[2]) {
+          if (method === 'PUT') {
+            const body = await this.body(req);
+            const { thresholdProblems } = await import('../domain/metrics.js');
+            const problems = thresholdProblems(body);
+            if (problems.length) return this.json(res, 400, { error: problems.join('; ') });
+            return this.json(res, 200, { thresholds: await writeThresholds(store, organizationId, body) });
+          }
+          if (method !== 'GET') return this.json(res, 405, { error: 'method not allowed' });
+          const { DEFAULT_THRESHOLDS, THRESHOLD_RULES } = await import('../domain/metrics.js');
+          return this.json(res, 200, { thresholds: await readThresholds(store, organizationId), defaults: DEFAULT_THRESHOLDS, rules: THRESHOLD_RULES,
+            canManage: await this.authz.can(token, 'organization:edit', { organizationId }) });
+        }
+        if (method !== 'GET') return this.json(res, 405, { error: 'method not allowed' });
+        const projectId = url.searchParams.get('project') || undefined;
+        if (projectId && (await store.getProject(projectId))?.organizationId !== organizationId
+          && !(organizationId === 'org_personal' && !(await store.getProject(projectId))?.organizationId))
+          return this.json(res, 404, { error: 'project not found in this organization' });
+        const incidents = url.searchParams.get('incidents');
+        const report = await metricsReport(store, organizationId, {
+          days: Number(url.searchParams.get('days') ?? 7),
+          ...(projectId ? { projectId } : {}),
+          ...(incidents === 'all' || incidents === 'none' ? { incidents } : {}),
+          coverageFrom: (await new MetricsLedger(store).coverage())?.from,
+          readable: async (id) => await this.authz.can(token, 'project:read', { projectId: id, organizationId }),
+        });
+        // Money only for whoever may see it, as on Insights.
+        const money = await this.authz.can(token, 'payment:read', { organizationId });
+        return this.json(res, 200, money ? report : { ...report, cost: null, daily: { ...report.daily, series: { ...report.daily.series, costUsd: undefined } },
+          weekly: { ...report.weekly, series: { ...report.weekly.series, costUsd: undefined } } });
       }
       // Every project's artifact gallery, as one (each project the caller may read the tasks of).
       const organizationArtifacts = p.match(/^\/api\/organizations\/([^/]+)\/artifacts$/);
@@ -5050,7 +5204,11 @@ export class Gateway {
           return this.json(res, 200, (await store.setDeliveryPreferences({ userId: subject.userId, organizationId: requestedScope.organizationId,
             emailUrgencies: b.emailUrgencies ?? previous.emailUrgencies,
             pushUrgencies: { ...previous.pushUrgencies, ...b.pushUrgencies },
-            browser: b.browser !== false, email: Boolean(b.email), slack: Boolean(b.slack), routine: b.routine !== false })));
+            // A field the body leaves out keeps its value: a save changes what it names.
+            browser: b.browser === undefined ? previous.browser : b.browser !== false,
+            email: b.email === undefined ? previous.email : Boolean(b.email),
+            slack: b.slack === undefined ? previous.slack : Boolean(b.slack),
+            routine: b.routine === undefined ? previous.routine : b.routine !== false })));
         }
       }
 
@@ -5407,7 +5565,7 @@ export class Gateway {
 
       // projects
       if (p === '/api/projects' && method === 'GET') {
-        const projects = (await store.listProjects());
+        const projects = (await store.projectViews(await store.listProjects()));
         if (authRecord?.projectId) return this.json(res, 200, projects.filter((x) => x.id === authRecord!.projectId));
         if (authRecord?.projectIds?.length) return this.json(res, 200,
           projects.filter((x) => authRecord!.projectIds!.includes(x.id)));
@@ -5439,6 +5597,7 @@ export class Gateway {
         await this.ensureProjectWiki(project, callerIdentity.humanSubject?.userId);
         await this.installDefaultTasks(project);
         await this.giveCeo(project.id, callerIdentity.humanSubject?.userId);
+        project = (await store.projectView(project));
         return this.json(res, 200, b.autonomous === true ? { ...project, ...(await this.autonomous(token, project.id, 'project')) } : project);
       }
       const projectAutonomyRoute = p.match(/^\/api\/projects\/([^/]+)\/autonomy$/);
@@ -5521,7 +5680,10 @@ export class Gateway {
       const projMatch = p.match(/^\/api\/projects\/([^/]+)$/);
       if (projMatch) {
         const id = projMatch[1]!;
-        if (method === 'GET') return this.json(res, 200, (await store.getProject(id)) ?? null);
+        if (method === 'GET') {
+          const project = (await store.getProject(id));
+          return this.json(res, 200, project ? (await store.projectView(project)) : null);
+        }
         if (method === 'PATCH') {
           const b = await this.body(req);
           try {
@@ -5550,7 +5712,7 @@ export class Gateway {
               if (!pool || pool.organizationId !== project?.organizationId) throw new Error('runner pool does not belong to this project organization');
               if (config.worldProvider && pool.provider !== config.worldProvider) throw new Error('runner pool provider must match the execution provider');
             }
-            return this.json(res, 200, (await store.updateProjectConfig(id, config)));
+            return this.json(res, 200, (await store.projectView(await store.updateProjectConfig(id, config))));
           } catch (error) { return this.json(res, 400, { error: error instanceof Error ? error.message : String(error) }); }
         }
         if (method === 'DELETE') {
@@ -5736,7 +5898,7 @@ export class Gateway {
         }
       }
       const projectEnvironment = p.match(/^\/api\/projects\/([^/]+)\/environment(?:\/(proposal|build(?:\/recover)?))?$/);
-      if (projectEnvironment && ['GET', 'PUT', 'POST'].includes(method)) {
+      if (projectEnvironment && ['GET', 'PUT', 'PATCH', 'POST'].includes(method)) {
         const project = (await store.getProject(projectEnvironment[1]!));
         if (!project?.organizationId) return this.json(res, 404, { error: 'project not found' });
         const buildScope = { organizationId: project.organizationId,
@@ -5760,17 +5922,33 @@ export class Gateway {
               builds.push({ ...build, recoveryRevision: environmentBuildRevision(build),
                 ...(base !== undefined && build.base !== base ? { stale: true } : {}) });
             }
+            res.setHeader('etag', recordEtag(spec ?? {}));
             return this.json(res, 200, { spec: spec ?? null, repositories,
               digest: spec ? environments.digest(spec) : null, builds });
           }
-          if (method === 'PUT' && !sub) {
+          // PATCH changes only the fields it names (`install` per repository;
+          // null or empty clears one). PUT replaces the recipe (wholeRecordRefusal).
+          if ((method === 'PUT' || method === 'PATCH') && !sub) {
             const body = await this.body(req);
             const list = (value: unknown) => Array.isArray(value) ? value.map(String)
               : typeof value === 'string' ? value.split('\n') : [];
-            const spec = (await environments.setSpec(project.id, { image: body.image ? String(body.image) : undefined,
-              setup: list(body.setup), install: body.install && typeof body.install === 'object' && !Array.isArray(body.install)
-                ? Object.fromEntries(Object.entries(body.install).map(([name, commands]) => [name, list(commands)])) : undefined,
-              boot: list(body.boot), includeDocker: Boolean(body.includeDocker) }));
+            const installs = (value: unknown) => value && typeof value === 'object' && !Array.isArray(value)
+              ? Object.fromEntries(Object.entries(value).map(([name, commands]) => [name, list(commands)])) : undefined;
+            let spec;
+            if (method === 'PATCH') {
+              const has = (key: string) => Object.prototype.hasOwnProperty.call(body, key);
+              spec = (await environments.patchSpec(project.id, {
+                ...(has('image') ? { image: body.image ? String(body.image) : undefined } : {}),
+                ...(has('setup') ? { setup: list(body.setup) } : {}),
+                ...(has('install') ? { install: installs(body.install) ?? {} } : {}),
+                ...(has('boot') ? { boot: list(body.boot) } : {}),
+                ...(has('includeDocker') ? { includeDocker: Boolean(body.includeDocker) } : {}) }));
+            } else {
+              const refused = wholeRecordRefusal(req, (await environments.spec(project.id)) as Record<string, unknown> | undefined, body);
+              if (refused) return this.json(res, refused.status, refused.body);
+              spec = (await environments.setSpec(project.id, { image: body.image ? String(body.image) : undefined,
+                setup: list(body.setup), install: installs(body.install), boot: list(body.boot), includeDocker: Boolean(body.includeDocker) }));
+            }
             return this.json(res, 200, { spec, digest: environments.digest(spec) });
           }
           if (method === 'GET' && sub === 'proposal') {
@@ -6851,8 +7029,8 @@ export class Gateway {
         if (!task || !(await this.authz.check(token, 'task:read', { projectId: task.projectId })).ok) return this.json(res, 404, { error: 'Task not found' });
         // Who may answer is the engine's rule (decide-request `elicitation`, wiki features/mcp-elicitation § Who answers):
         // the card's mayDecide/waitingOn and this route ask it alike. A person reads it as one of those it asks (or not);
-        // an agent by the agents' rule. An Avatār's principal alone proves nothing (every fork of it has it, whoever
-        // started it): only a fork tavya started to decide answers as the Avatār.
+        // an agent by the agents' rule. An Authorizer's principal alone proves nothing (every fork of it has it, whoever
+        // started it): only a fork tavya started to decide answers as the Authorizer.
         const asker = await this.authz.principalOf(authRecord, token);
         const decisionFork = asker.kind === 'avatar' && asker.avatarRole === 'decide' && !!asker.taskId;
         const agentReader = authRecord.kind !== 'human' && authRecord.taskId && authRecord.taskId !== '*'
@@ -6889,7 +7067,7 @@ export class Gateway {
               { taskId: task.id, elicitationId, verb });
             if (!decision.allow) return this.json(res, 403, { error: await this.authz.refusal(asker, decision) });
             if (agentReader) {
-              // An agent answers only as the Avatār the card was routed to, or for an approval the account's policy makes automatic.
+              // An agent answers only as the Authorizer the card was routed to, or for an approval the account's policy makes automatic.
               const avatarRouted = !!agentReader.avatarId && record.route?.avatar === agentReader.avatarId;
               return this.json(res, 200, await service.answer(task.id, elicitationId,
                 avatarRouted ? { avatarId: agentReader.avatarId!, taskId: agentReader.taskId, reason: b.reason }
@@ -7239,7 +7417,7 @@ export class Gateway {
           await api.setTaskPaymentPolicy(token, task.id, body);
           if (this.deps.paymentRegistry || this.deps.payments) {
             const service = new BudgetService(store, this.deps.paymentRegistry ?? this.deps.payments!);
-            // The budget may be a pool (an Avatār's, shared by its forks): what
+            // The budget may be a pool (an Authorizer's, shared by its forks): what
             // now fits anywhere in it is released, each task told of its own.
             const family = (await store.paymentBudgetFamily(task.id)).taskIds;
             for (const memberId of [task.id, ...family.filter((id) => id !== task.id)]) {
@@ -7259,12 +7437,14 @@ export class Gateway {
         return this.json(res, 200, { ...policy, cards,
           canEdit: (!!task.params?.avatar || !['done', 'cancelled', 'failed'].includes(task.lastView?.status ?? ''))
             && (await this.authz.check(token, 'payment:write', { projectId: task.projectId })).ok,
-          // An Avatār's budget is shared by its forks: what all of them spent.
+          // An Authorizer's budget is shared by its forks: what all of them spent.
           spent: (await store.paymentSpent(task.id, !!task.params?.avatar, policy.currency)), released });
       }
       const deliverData = p.match(/^\/api\/tasks\/([^/]+)\/deliver-data$/);
       if (deliverData && method === 'POST') {
-        try { return this.json(res, 200, await api.deliverSubTaskData(token, deliverData[1]!)); }
+        // `verify`: compare the parent's copy by content, not by its manifest (wiki features/resource-storage § Fast sync).
+        const b = (await this.body(req).catch(() => ({}))) as { verify?: unknown };
+        try { return this.json(res, 200, await api.deliverSubTaskData(token, deliverData[1]!, { verify: b?.verify === true })); }
         catch (e) {
           const status = (e as { status?: number })?.status;
           return this.json(res, status === 403 || status === 404 ? status : 400, { error: e instanceof Error ? e.message : String(e) });
@@ -7392,17 +7572,25 @@ export class Gateway {
       const archiveMatch = p.match(/^\/api\/tasks\/([^/]+)\/archive$/);
       if (archiveMatch && method === 'POST') {
         const b = await this.body(req);
-        const t = (await store.getTask(archiveMatch[1]!));
-        if (!t) return this.json(res, 404, { error: 'no such task' });
-        const archived = b.archived !== false; // default: archive
-        // Archiving only hides from the default list; it never touches the task's
-        // execution. It applies to the logical task, not just the selected attempt:
+        // Archiving only hides from the default list; it never touches a started
+        // task's execution. It applies to the logical task, not just the selected attempt:
         // list/search project one principal row, so divergent sibling flags would
         // make the task appear in the wrong section after principal re-election.
         // A running task keeps running while hidden, and the built-in `is:archived`
-        // view (or `includeArchived=1`) brings it back into view at any time.
-        (await store.setTaskArchived(archiveMatch[1]!, archived));
-        return this.json(res, 200, { ok: true, archived });
+        // view (or `includeArchived=1`) brings it back into view at any time. A
+        // draft is archived the same way; one waiting for its trigger is disarmed.
+        const result = await api.setArchived(token, archiveMatch[1]!, b.archived !== false); // default: archive
+        return this.json(res, 200, { ok: true, ...result });
+      }
+      // Rename a task at any stage; an empty title gives it back its automatic
+      // one (wiki features/task-titles). Never touches its prompt or wakes its agents.
+      const titleMatch = p.match(/^\/api\/tasks\/([^/]+)\/title$/);
+      if (titleMatch && method === 'PATCH') {
+        const b = await this.body(req);
+        try {
+          const task = await api.renameTask(token, titleMatch[1]!, b.title);
+          return this.json(res, 200, { ok: true, title: task.title, titleManual: task.titleManual !== false });
+        } catch (e) { return this.fail(res, e, req); }
       }
       const notesMatch = p.match(/^\/api\/tasks\/([^/]+)\/notes$/);
       if (notesMatch && method === 'PATCH') {
@@ -7417,6 +7605,11 @@ export class Gateway {
       const signalMatch = p.match(/^\/api\/tasks\/([^/]+)\/signal$/);
       if (signalMatch && method === 'POST') {
         const b = await this.body(req);
+        // A follow-up may carry a confirmed task on in a new task (wiki features/continue-after-confirm).
+        if (b.signal === 'followUp') {
+          const sent = await api.signalFollowUp(token, signalMatch[1]!, { text: b.text, role: b.role, images: b.images, files: b.files }, receivedAt);
+          return this.json(res, 200, { ok: true, ...sent, ...(sent.message ? { role: b.role ?? 'do' } : {}) });
+        }
         const message = await api.signalTask(token, signalMatch[1]!, b.signal, b.text, b.role, b.images, b.files, { otherAttempts: b.otherAttempts, saveOtherAttemptsDefault: b.saveOtherAttemptsDefault }, receivedAt);
         return this.json(res, 200, { ok: true, ...(message ? { message, role: b.role ?? 'do' } : {}) });
       }
@@ -7720,15 +7913,18 @@ export class Gateway {
         try { return this.json(res, 200, await api.importTaskBranch(token, String(b.sourceTaskId ?? ''), Number.isInteger(attempt) ? { attempt } : {})); }
         catch (error) { return this.json(res, errorStatus(error, 409), { error: error instanceof Error ? error.message : String(error) }); }
       }
-      // A task's Notes (wiki features/long-running): its project wiki's tasks/<num>/notes, on the main wiki.
+      // A task's Notes (wiki features/long-running): its project wiki's tasks/<num>/notes (an agent called in: tasks/<num>/notes-agent-N), on the main wiki.
       const taskNotes = p.match(/^\/api\/tasks\/([^/]+)\/agent-notes$/);
       if (taskNotes && (method === 'GET' || method === 'PUT')) {
         const key = decodeURIComponent(taskNotes[1]!);
         try {
           res.setHeader('cache-control', 'private, no-store');
-          if (method === 'GET') return this.json(res, 200, await api.taskNotes(token, key));
+          // Whose page: ?agent=do|agent-N (absent: the caller's own, else the main agent's).
+          const agent = url.searchParams.get('agent') ?? undefined;
+          if (method === 'GET') return this.json(res, 200, await api.taskNotes(token, key, agent ? { agent } : {}));
           const b = await this.body(req);
           return this.json(res, 200, await api.saveTaskNotes(token, key, {
+            ...(agent ?? (typeof b.agent === 'string' ? b.agent : undefined) ? { agent: agent ?? b.agent } : {}),
             ...(typeof b.content === 'string' ? { content: b.content } : {}),
             ...(Array.isArray(b.edits) ? { edits: b.edits.map((edit: { old?: unknown; new?: unknown }) => ({ old: String(edit?.old ?? ''), new: String(edit?.new ?? '') })) } : {}),
             ...(typeof b.baseRevision === 'string' ? { baseRevision: b.baseRevision } : {}),
@@ -8155,13 +8351,15 @@ export class Gateway {
         try {
           access = this.deps.worldAccess ? await this.deps.worldAccess.open(taskId, handle) : undefined;
           const world = access?.world ?? await this.deps.worlds.open(handle);
-          const data = await world.readFileBuffer(worldWorkingRelativePath(handle, relPath));
-          if (data.length > MAX_REVIEW_ARTIFACT_BYTES) return this.json(res, 413, { error: 'artifact exceeds 100 MiB' });
+          const read = await world.readFileBuffer(worldWorkingRelativePath(handle, relPath));
+          if (read.length > MAX_REVIEW_ARTIFACT_BYTES) return this.json(res, 413, { error: 'artifact exceeds 100 MiB' });
           const id = newId('artifact');
           const name = String(b.name ?? path.basename(relPath)).slice(0, 240) || 'artifact';
           // The type is derived from the name, never taken from the request: a
           // caller-chosen `text/html` would be echoed back inline on this origin.
           const mediaType = ARTIFACT_MIME[path.extname(name).toLowerCase()] ?? 'application/octet-stream';
+          // An MP4/MOV is kept with its index first (src/store/mp4-faststart.ts).
+          const data = savedMediaBytes(read, mediaType);
           const objectKey = `artifacts/${project.organizationId}/${project.id}/${taskId}/${id}`;
           const managedStorage = (await store.listStorageLocations(project.organizationId)).find((location) => location.kind === 'managed');
           if (managedStorage) (await store.reserveStorageUpload(`artifact:${id}`, project.organizationId, managedStorage.id,
@@ -8489,7 +8687,9 @@ export class Gateway {
         const view = await api.getTaskView(token, id).catch(liveViewUnavailable);
         const agents = view?.agents;
         const transcriptRoles = (view?.transcripts ?? []).map((transcript) => transcript.role);
-        const roles = [...new Set(['do', 'merge', ...(RESOLVE_AGENT_ENABLED ? ['resolve'] : []), 'confirm', ...transcriptRoles])];
+        // Agents called in with @ (Agent 1…) keep sessions of their own: forkable too.
+        const participantRoles = (view?.participants ?? []).map((participant) => participant.key);
+        const roles = [...new Set(['do', 'merge', ...(RESOLVE_AGENT_ENABLED ? ['resolve'] : []), 'confirm', ...transcriptRoles, ...participantRoles])];
         const out: Record<string, { id: string; home?: string; provider?: string; model?: string; effort?: AgentSpec['effort'];
           exportId?: string; downloadable?: boolean; generated?: boolean; filename?: string;
           downloadUrl?: string; requiredCodexVersion?: string; exportError?: string }> = {};
@@ -8510,10 +8710,16 @@ export class Gateway {
               effort = m.effort || undefined;
             } catch { /* ignore */ }
           }
-          const spec = agents?.[role];
+          const spec = agents?.[role] ?? view?.participants?.find((participant) => participant.key === role)?.spec;
+          // What a fork of it starts on (`forkedAgent`): the model and effort
+          // that ran the session, never another harness's.
+          const ranAs = (harness: string | undefined) => harness ? forkedAgent(
+            { provider: harness as Provider, ...(provider === harness ? { model, effort } : {}) },
+            spec) : undefined;
           const openCode = await storedOpenCodeSession(store, id, role);
           if (openCode) {
-            out[role] = { id: openCode.id, provider: 'opencode', ...(model ? { model } : {}), ...(effort ? { effort } : {}),
+            const ran = ranAs('opencode');
+            out[role] = { id: openCode.id, provider: 'opencode', ...(ran?.model ? { model: ran.model } : {}), ...(ran?.effort ? { effort: ran.effort } : {}),
               ...(home ? { home } : {}), ...(openCode.available ? { downloadable: true, filename: `opencode-${openCode.id}.json` } : {}) };
             continue;
           }
@@ -8541,13 +8747,14 @@ export class Gateway {
                 downloadUrl: `/api/tasks/${encodeURIComponent(id)}/conversation.jsonl?role=${encodeURIComponent(role)}&exportId=${exportId}` };
             }
             if (!s && !exportId) continue;
+            const ran = ranAs(resolvedProvider);
             out[role] = {
               id: s ?? exportId!,
               ...exportMetadata,
               ...((stored.home ?? home) ? { home: stored.home ?? home } : {}),
               ...(resolvedProvider ? { provider: resolvedProvider } : {}),
-              ...(spec?.model || model ? { model: spec?.model ?? model } : {}),
-              ...(spec?.effort || effort ? { effort: spec?.effort ?? effort } : {}),
+              ...(ran?.model ? { model: ran.model } : {}),
+              ...(ran?.effort ? { effort: ran.effort } : {}),
               ...(exportId ? { ...(!metadataOnly ? { exportId } : {}), downloadable: true, ...(generated ? { generated: true } : {}) } : {}),
             };
           } catch (error) {
@@ -8906,7 +9113,10 @@ export class Gateway {
           capabilities: _legacyCapabilities,
           ...rest
         } = b;
-        (await store.upsertProfile({ provider: 'claude', ...rest, name: definition.label, id }));
+        // No console form shows the prompt template: left out, it keeps its value (null clears it).
+        const { promptTemplate, ...knobs } = rest;
+        const template = promptTemplate === undefined ? (await store.getProfile(id))?.promptTemplate : promptTemplate ?? undefined;
+        (await store.upsertProfile({ provider: 'claude', ...knobs, ...(template ? { promptTemplate: template } : {}), name: definition.label, id }));
         return this.json(res, 200, (await store.getProfile(id)) ?? null);
       }
       // Reset one scoped override back to the next inherited layer.
@@ -9101,15 +9311,15 @@ export class Gateway {
         const maintains = async (owner: string | undefined) => !!owner
           && (await this.authz.check(token, PROJECT_OWNER_CAPABILITY, { projectId: owner, organizationId: org })).ok;
         const actingPrincipal = callerTaskId ? `task:${callerTaskId}` : ownerId;
-        /** A task's new card for an app: told to its parent and its project's Avatār, if any. */
+        /** A task's new card for an app: told to its parent and its project's Authorizer, if any. */
         const routeRequest = async (asking: string, c: ServiceConnection) => {
           // A sub-task's new request comes through its parent, whose agent is told (src/platform/sub-task-asks.ts).
           if (c.via && c.status === 'requested' && c.taskId === asking) await api.tellParentOf(asking, { connection: c });
-          // An autonomous project's Avatār may connect it for the project or decline it (wiki features/autonomy).
+          // An autonomous project's Authorizer may connect it for the project or decline it (wiki features/autonomy).
           // Best effort: people are told of the request either way.
           if (c.status === 'requested' && c.taskId === asking && typeof api.routeConnectionRequest === 'function')
             await api.routeConnectionRequest(token, c).catch((error: unknown) =>
-              console.warn(`[autonomy] could not route connection request ${c.id} to the Avatār:`, error instanceof Error ? error.message : error));
+              console.warn(`[autonomy] could not route connection request ${c.id} to the Authorizer:`, error instanceof Error ? error.message : error));
         };
         try {
           if (p === '/api/connections/config') {
@@ -9142,7 +9352,7 @@ export class Gateway {
                 : (await store.userDisplayName(c.ownerId!)) ?? undefined);
               // Who answers its app's questions (wiki features/mcp-elicitation § Answer policy): an account's own setting.
               const answers = c.mcp && !c.grantedConnectionId && !c.instant && (c.ownerId || c.ownerProjectId) ? (await elicitationPolicy(store, c.id)).policy : undefined;
-              // An Avatār called in to decide it (avatar-decisions.ts), for its card.
+              // An Authorizer called in to decide it (avatar-decisions.ts), for its card.
               const decision = c.taskId ? await avatarDecision(store, { taskId: c.taskId, requestId: c.id }, { open: OPEN_CONNECTION.includes(c.status), declined: c.status === 'denied' }) : undefined;
               return { ...c, canManage, ...(mayConnect === undefined ? {} : { mayConnect }), ...(waitingOn ? { waitingOn } : {}), ...(answers ? { elicitationPolicy: answers } : {}),
                 ...(decision ? { avatarDecision: decision } : {}),
@@ -9203,7 +9413,7 @@ export class Gateway {
               connection: service.view(c), ...(refreshed ? { refreshed: true } : {}), detail: refreshed
                 ? `You already asked for this: the same request (${c.id}) is in this task’s Approval requests${cards.get(c.id) === 'expired' ? ', asking again after its last sign-in did not finish' : ''}, now with your reason. Do not ask again; continue independent work, and the task resumes after sign-in.`
                 : c.offers?.length
-                ? `${await this.offeredText(c)} asked to allow it from this task’s Approval requests: only they (or the Avatār they chose) decide. Continue independent work; the task resumes once it is allowed.`
+                ? `${await this.offeredText(c)} asked to allow it from this task’s Approval requests: only they (or the Authorizer they chose) decide. Continue independent work; the task resumes once it is allowed.`
                 : c.reconnects
                 ? 'The account’s owner is asked to sign in again from this task’s Approval requests; the account keeps working meanwhile. Continue independent work; the task resumes after sign-in.'
                 : 'A Connect button is available in this task’s Approval requests. Continue independent work; the task resumes after sign-in.' });
@@ -9280,8 +9490,8 @@ export class Gateway {
             }
             if (action === 'allow') {
               // A task's request answered with a person's own account: its owner
-              // decides, or the Avatār they chose — never organization authority
-              // or the organization's Avatār (wiki features/personal-items).
+              // decides, or the Authorizer they chose — never organization authority
+              // or the organization's Authorizer (wiki features/personal-items).
               if (method !== 'POST') return this.json(res, 405, { error: 'POST /api/connections/:id/allow {account?, action?: task|always|deny}' });
               const mine = ownerId ? await this.offersOf(org, c, ownerId) : [];
               const accountId = typeof b.account === 'string' && b.account ? b.account : c.offers?.length === 1 ? c.offers[0] : mine[0];
@@ -9289,7 +9499,7 @@ export class Gateway {
               const account = (await service.get(org, accountId));
               if (!account.ownerId || account.grantedConnectionId || account.ownerProjectId)
                 return this.json(res, 400, { error: 'Only a person’s own account is allowed this way; a project’s is used by its tasks already' });
-              // Its owner decides, or their Avatār — only what the request asks of them, as their sharing lets it,
+              // Its owner decides, or their Authorizer — only what the request asks of them, as their sharing lets it,
               // and only while they still show it to the asking task's person (src/platform/authz/rules/requests.ts).
               const answer0 = b.action ?? 'task';
               const decider = await this.authz.principalOf(authRecord, token);
@@ -9347,7 +9557,7 @@ export class Gateway {
                 res.once('close', () => { if (!res.writableFinished) gone.abort(); });
                 return this.json(res, 200, await withTiming(trace, () => trace.measure('service.execution', () => service.execute(org, id, callerTaskId, projectId, String(b.tool ?? ''), b.arguments,
                   { role: authRecord.role ?? 'do', signal: gone.signal, asked: (card) => routeRequest(callerTaskId, card),
-                    // An account whose answer policy lets the project's Avatār decide its app's questions (wiki features/mcp-elicitation).
+                    // An account whose answer policy lets the project's Authorizer decide its app's questions (wiki features/mcp-elicitation).
                     ...(typeof api.elicitationAvatar === 'function' ? { elicitationAvatar: (account: ServiceConnection) => api.elicitationAvatar(token, callerTaskId, account) } : {}) }),
                   undefined, undefined, toolFailed)));
               }
@@ -9384,7 +9594,7 @@ export class Gateway {
             } else if (callerTaskId && ['disconnect', 'dismiss'].includes(action) && method === 'POST' && !c.ownerId && c.taskId
               && OPEN_CONNECTION.includes(c.status) && (await maintains((await store.getTask(c.taskId))?.projectId))) {
               // A request of a project's task is also its maintainers' to decline or ignore —
-              // an autonomous project's Avatār among them (wiki features/autonomy).
+              // an autonomous project's Authorizer among them (wiki features/autonomy).
               if (action === 'disconnect') {
                 const declined = await service.disconnect(org, id, `task:${callerTaskId}`);
                 if (c.taskId) await recordAvatarDecision(store, authRecord, { taskId: c.taskId, requestId: id }, 'disconnect', b.reason).catch(() => false);
@@ -9457,9 +9667,13 @@ export class Gateway {
         // Authority over an item is its owner's (owner-authority.ts): the
         // organization's vault capability, or for a project's own item writing
         // that project's settings.
+        // The installation's operator outside this organization reads none of
+        // its credentials, a project's own included (OB-1, owner-authority.ts).
+        const outsider = async () => operatorOutside(store, authRecord?.principal, organizationId);
         const ownerPower = async (owner: string | undefined, power: OwnerPower) =>
           (await this.authz.check(token, ORGANIZATION_OWNER_CAPABILITY[power], { organizationId })).ok
-          || (!!owner && (await this.authz.check(token, PROJECT_OWNER_CAPABILITY, { projectId: owner, organizationId })).ok);
+          || (!!owner && (await this.authz.check(token, PROJECT_OWNER_CAPABILITY, { projectId: owner, organizationId })).ok
+            && !(power === 'reveal' && await outsider()));
         const ownerRefusal = async (owner: string | undefined, power: OwnerPower, doing: string) => {
           if (await ownerPower(owner, power)) return undefined;
           const refused = (await this.refusal(token, ORGANIZATION_OWNER_CAPABILITY[power], { organizationId }))
@@ -9573,9 +9787,17 @@ export class Gateway {
           // With a query, the whole vault is searched — what a task may not use
           // yet is exactly what it needs to find before asking for it.
           const query = url.searchParams.get('query')?.trim();
+          // A person's approval not used yet ("once") shows with the item it is for (#1316).
+          const passes = await vault.pendingPasses(callerTaskId, authRecord?.executionId);
+          const once = (item: VaultItem) => {
+            const pass = passes.find((candidate) => candidate.itemId === item.id);
+            return pass ? { once: onceView(item, pass) } : {};
+          };
           if (query) return this.json(res, 200, (await __asyncCollections.map(searchVaultItems((await vault.list()), query),
-            async (item) => ({ ...(await itemSummary(item)), granted: await vault.covered(caps, callerTaskId, item) }))));
-          return this.json(res, 200, (await __asyncCollections.map((await __asyncCollections.filter((await vault.list()), async (item) => (await vault.covered(caps, callerTaskId, item)))), itemSummary)));
+            async (item) => ({ ...(await itemSummary(item)), granted: await vault.covered(caps, callerTaskId, item), ...once(item) }))));
+          const listed = await __asyncCollections.filter((await vault.list()), async (item) =>
+            passes.some((pass) => pass.itemId === item.id) || (await vault.covered(caps, callerTaskId, item)));
+          return this.json(res, 200, (await __asyncCollections.map(listed, async (item) => ({ ...(await itemSummary(item)), ...once(item) }))));
         }
         // Password managers linked live (password-managers.ts): the organization's
         // and, within a project, that project's own, managed by their owner's authority.
@@ -9687,14 +9909,30 @@ export class Gateway {
           if (!item) return this.json(res, 404, { error: `no vault item ${viReveal[1]}` });
           // A person's item is revealed to its owner on their own page, to a task only through its owner's decision.
           if (item.ownerUserId) return this.json(res, 403, { error: await ownerOnlyText(store, item.ownerUserId, item.label, 'revealing') });
-          const refused = (await ownerRefusal(item.ownerProjectId, 'reveal', `reveal "${item.label}"`));
-          if (refused) return this.json(res, 403, { error: refused });
           const b = await this.body(req);
+          const refused = (await ownerRefusal(item.ownerProjectId, 'reveal', `reveal "${item.label}"`));
+          // Break-glass (OB-1): the operator outside this organization may read
+          // one item with a stated reason, recorded in the organization's own
+          // audit log before anything is revealed.
+          let breakGlass: string | undefined;
+          if (refused) {
+            if (!(await outsider())) return this.json(res, 403, { error: refused });
+            if (b.breakGlass == null)
+              return this.json(res, 403, { error: `${refused} You run this installation but are not a member of this organization. `
+                + 'To read it once (break-glass), send {"breakGlass": {"reason": "…"}}: the read and its reason are recorded in the organization’s audit log.' });
+            breakGlass = String(b.breakGlass?.reason ?? '').trim();
+            if (breakGlass.length < 10)
+              return this.json(res, 400, { error: 'A break-glass reveal needs a reason of at least 10 characters (why you must read this secret).' });
+          }
           const field = String(b.field ?? defaultField(item.type)) as any;
           if (!ITEM_FIELDS[item.type].includes(field))
             return this.json(res, 400, { error: `item type ${item.type} has no field ${field}` });
           if (!item.fields.includes(field))
             return this.json(res, 400, { error: `item "${item.label}" has no stored ${field}` });
+          if (breakGlass)
+            (await this.deps.authorization!.audit(authRecord!.principal, 'vault.break-glass', `organization:${organizationId}`,
+              { itemId: item.id, label: item.label, field, reason: breakGlass, actor: principal,
+                ...(item.ownerProjectId ? { projectId: item.ownerProjectId } : {}) }));
           const value = (await vault.resolveField(item, field, { principal, mode: 'reveal', ...(callerTaskId ? { taskId: callerTaskId } : {}) }));
           res.setHeader('cache-control', 'private, no-store');
           return this.json(res, 200, { itemId: item.id, field, value });
@@ -9859,13 +10097,15 @@ export class Gateway {
           // The page origin is checked against the item's domains; an item without
           // any cannot be typed safely, but its one-time code can still be read.
           if (!item.domains?.length) return this.json(res, 400, { error: `browser fill requires credential domains; "${item.label}" has none${field === 'totp' ? ' — read its code with get_credential {itemId, field: "totp"} and type it' : ''}` });
-          const decision = (await vault.access(caps, callerTaskId, item, 'use'));
+          // A "once" that covers one turn covers this one (the turn the token is for).
+          const turn = authRecord?.executionId;
+          const decision = (await vault.access(caps, callerTaskId, item, 'use', { turn }));
           if (decision.status !== 'granted')
             return this.json(res, 200, (await this.autoRaiseCredential(vault, decision, { token, caps, taskId: callerTaskId, projectId: authRecord?.projectId, item, field: b.field, mode: 'use', why: b.why })));
           if (field === 'username' && !item.username) return this.json(res, 400, { error: `item "${item.label}" has no ${field}` });
           const resolveText = async () => {
             if (field === 'username') return item.username!;
-            const granted = await vault.access(caps, callerTaskId, item, 'use', { consume: true });
+            const granted = await vault.access(caps, callerTaskId, item, 'use', { consume: true, turn });
             if (granted.status !== 'granted') throw new Error('credential approval is no longer available');
             return field === 'totp'
               ? await vault.totp(item, { taskId: callerTaskId, principal })
@@ -9912,6 +10152,7 @@ export class Gateway {
             kind: b.kind === 'reset' ? 'reset' : undefined,
             why: b.why ? String(b.why) : undefined,
             ...(b.urgency ? { urgency: normalizeUrgency(b.urgency) } : {}),
+            ...(authRecord?.executionId ? { turn: authRecord.executionId } : {}),
           }));
           return this.json(res, 200, decision);
         }
@@ -9924,7 +10165,7 @@ export class Gateway {
           // Decided already: that is the answer, before whether this caller could have.
           if (asking && asking.status !== 'pending')
             return this.json(res, 409, { error: `credential request ${asking.id} was already ${await decidedText(store, asking)}; nothing to do` });
-          // A person's item is decided by its owner (or the Avatār they chose)
+          // A person's item is decided by its owner (or the Authorizer they chose)
           // alone, never by organization authority (wiki features/personal-items).
           // The asking task's parent may still decline, and anyone it asks may Ignore.
           // Who decides is the engine's (src/platform/authz/rules/requests.ts): the same rule the
@@ -9962,9 +10203,9 @@ export class Gateway {
             const item = resolved.itemId ? (await vault.decisionItem(resolved.itemId)) : undefined;
             const label = item?.label ?? resolved.domain ?? 'credential';
             const decidedBy = await this.avatarDecisionLine(resolved.taskId, resolved.id, resolved.resolution?.by);
-            const message = action === 'deny'
-              ? `[${(await this.siteName)} credential decision]\n\nAccess to "${label}" was denied.${decidedBy} Do not request it again; continue without it or explain why the task cannot proceed.`
-              : `[${(await this.siteName)} credential decision]\n\nAccess to "${label}" was approved (${action}).${decidedBy} Retry the blocked ${resolved.mode} operation now; the grant is already active.`;
+            const message = `[${(await this.siteName)} credential decision]\n\n` + (action === 'deny'
+              ? `Access to "${label}" was denied.${decidedBy} Do not request it again; continue without it or explain why the task cannot proceed.`
+              : `Access to "${label}" was approved (${action}).${decidedBy} ${credentialUseText(item, resolved.mode, action as "once" | "task" | "always")}`);
             const resume = await api.resumeAfterCredentialDecision(resolved.taskId, message);
             const task = (await store.getTask(resolved.taskId));
             if (task && (await store.getProject(task.projectId))?.organizationId === organizationId) {
@@ -10264,10 +10505,12 @@ export class Gateway {
       // A phrase of dictation → its words (src/agent/transcription.ts): the
       // audio is the body, read into memory, sent on and dropped; never stored.
       if (p === '/api/speech/transcriptions') {
-        if (method !== 'POST') return this.json(res, 405, { error: 'POST the audio of one phrase (≤ 30 s) as the body, Content-Type audio/webm, audio/ogg or audio/wav' });
+        if (method !== 'POST' && method !== 'GET') return this.json(res, 405, { error: 'POST the audio of one phrase (≤ 30 s) as the body, Content-Type audio/webm, audio/ogg or audio/wav' });
         const organizationId = requestedScope.organizationId ?? authRecord.organizationId;
         if (!organizationId) return this.json(res, 400, { error: 'organizationId is required: the organization whose credit pays' });
         const transcription = await import('../agent/transcription.js');
+        // Would a phrase be transcribed now? {ready} or {ready: false, reason: setup | credit}; nothing spent.
+        if (method === 'GET') return this.json(res, 200, await transcription.transcriptionReadiness({ store, broker: this.deps.broker, configHomes: this.deps.configHomes }, organizationId));
         const dictation = this.transcriptionAdmission ??= new transcription.TranscriptionAdmission();
         const speaker = actorPrincipal(callerIdentity.actor);
         if (!dictation.admit(speaker)) {
@@ -10301,6 +10544,7 @@ export class Gateway {
         const jobId = orgGeneration[2] ? decodeURIComponent(orgGeneration[2]) : undefined;
         const generation = await import('../agent/generation.js');
         const { ComputeCreditExhausted } = await import('../world/managed-compute.js');
+        const { GENERATION_REQUEST_MAX_BYTES } = await import('../domain/generation-limits.js');
         const deps = { store, broker: this.deps.broker, configHomes: this.deps.configHomes };
         const callerTaskId = authRecord.taskId && authRecord.taskId !== '*' ? authRecord.taskId : undefined;
         const callerTask = callerTaskId ? await store.getTask(callerTaskId) : undefined;
@@ -10308,7 +10552,9 @@ export class Gateway {
           ? { taskId: callerTask.id, projectId: callerTask.projectId } : undefined;
         try {
           if (!jobId && method === 'POST') {
-            const result = await generation.generate(deps, organizationId, generation.parseGenerationRequest(await this.body(req)), task);
+            // Reference images ride in the body as base64 (#1396), so it may be larger than other bodies.
+            const result = await generation.generate(deps, organizationId,
+              generation.parseGenerationRequest(await this.body(req, GENERATION_REQUEST_MAX_BYTES)), task);
             return this.json(res, result.jobId ? 202 : 200, result);
           }
           if (jobId && !orgGeneration[3] && method === 'GET')
@@ -10329,6 +10575,7 @@ export class Gateway {
           const message = error instanceof Error ? error.message : String(error);
           if (error instanceof ComputeCreditExhausted) return this.json(res, 402, { error: message });
           if (error instanceof generation.GenerationUnavailable) return this.json(res, 409, { error: message });
+          if (error instanceof AttachmentError) return this.json(res, 413, { error: `this request is larger than ${GENERATION_REQUEST_MAX_BYTES / 1024 / 1024} MiB: send fewer or smaller reference images, or https URLs to them` });
           if (error instanceof generation.GenerationRequestError) return this.json(res, error.status, { error: message });
           throw error;
         }
@@ -10789,7 +11036,7 @@ export class Gateway {
         }
       }
 
-      // ── a person's own vault items and the Avatār deciding for them (wiki features/personal-items) ──
+      // ── a person's own vault items and the Authorizer deciding for them (wiki features/personal-items) ──
       const userVault = p.match(/^\/api\/user\/vault\/items(?:\/([^/]+)(\/reveal)?)?$/);
       if (userVault || p === '/api/user/personal-avatars') return this.personalVaultRoute(req, res, method, url, callerIdentity, userVault);
       const userConnection = p.match(/^\/api\/user\/connections(?:\/([^/]+))?$/);
@@ -11199,26 +11446,55 @@ export class Gateway {
       const organizationSettings = p.match(/^\/api\/organizations\/([^/]+)\/settings\/([^/]+)$/);
       if (organizationSettings) {
         const [_, organizationId, wf] = organizationSettings;
-        if (method === 'GET') return this.json(res, 200, (await globalSettingsFor(async (s, w) => (await store.getSettings(s, w)), wf!, organizationId)));
-        if (method === 'PUT') {
+        const scopeKey = `organization:${organizationId}`;
+        if (method === 'GET') {
+          res.setHeader('etag', recordEtag(await store.getSettings(scopeKey, wf!)));
+          return this.json(res, 200, (await globalSettingsFor(async (s, w) => (await store.getSettings(s, w)), wf!, organizationId)));
+        }
+        // PATCH changes only the fields it names (null: inherit again) and keeps
+        // the rest — what the console sends. PUT replaces the row (wholeRecordRefusal).
+        if (method === 'PUT' || method === 'PATCH') {
           const b = await this.body(req);
           const { rest: values, computer } = splitComputerValues(hostedSettingsValues(b.values ?? {}, this.deps.hosted === true));
+          const refused = method === 'PUT' ? wholeRecordRefusal(req, (await store.getSettings(scopeKey, wf!)), values) : undefined;
+          if (refused) return this.json(res, refused.status, refused.body);
           // The Computer is the organization's execution policy (§11). Save it
           // first: a refused provider must not leave half the form saved.
           const options = { hosted: this.deps.hosted === true, providerConnections: this.deps.providerConnections };
           try {
             if (computer) (await saveOrganizationComputer(store, organizationId!, computer.value, options));
-          } catch (error) { return this.json(res, 400, { error: error instanceof Error ? error.message : String(error) }); }
-          (await store.setSettings(`organization:${organizationId}`, wf!, values));
+            if (method === 'PUT') (await store.setSettings(scopeKey, wf!, values));
+            else (await store.patchSettings(scopeKey, wf!, values));
+          } catch (error) { return this.badRequest(res, error); }
           return this.json(res, 200, { ok: true });
         }
       }
       const gset = p.match(/^\/api\/settings\/global\/([^/]+)$/);
       if (gset) {
         const wf = gset[1]!;
-        if (method === 'GET') return this.json(res, 200, wf === 'timing' ? { enabled: (await this.cachedTimingEnabled()) } : (await globalSettingsFor(async (s, w) => (await store.getSettings(s, w)), wf)));
-        if (method === 'PUT') {
+        if (method === 'GET') {
+          res.setHeader('etag', recordEtag(await store.getSettings('global', wf)));
+          return this.json(res, 200, wf === 'timing' ? { enabled: (await this.cachedTimingEnabled()) } : (await globalSettingsFor(async (s, w) => (await store.getSettings(s, w)), wf)));
+        }
+        // These rows are each one card's own, saved whole and checked below:
+        // PATCH lays its fields over the stored row first.
+        const ownCard = ['timing', 'agent-queue', 'appearance'].includes(wf);
+        // PATCH changes only the fields it names (null: back to the default).
+        if (method === 'PATCH' && !ownCard) {
           const b = await this.body(req);
+          try {
+            (await store.patchSettings('global', wf, hostedSettingsValues(b.values ?? {}, this.deps.hosted === true)));
+          } catch (error) { return this.badRequest(res, error); }
+          return this.json(res, 200, { ok: true });
+        }
+        if (method === 'PUT' || method === 'PATCH') {
+          const b = await this.body(req);
+          if (method === 'PATCH') b.values = Object.fromEntries(Object.entries({ ...(await store.getSettings('global', wf)), ...b.values })
+            .filter(([key, value]) => value !== null && key !== 'revision'));
+          // Appearance always merges; timing's revision is the server's own.
+          const refused = method === 'PUT' && !['appearance', 'timing'].includes(wf)
+            ? wholeRecordRefusal(req, (await store.getSettings('global', wf)), b.values ?? {}) : undefined;
+          if (refused) return this.json(res, refused.status, refused.body);
           if (wf === 'timing' && typeof b.values?.enabled !== 'boolean') return this.json(res, 400, { error: 'enabled must be a boolean' });
           if (wf === 'agent-queue' && (!Number.isFinite(Number(b.values?.capacity)) || Number(b.values.capacity) < 1)) {
             return this.json(res, 400, { error: 'Concurrent agent turns must be at least 1' });
@@ -11249,22 +11525,30 @@ export class Gateway {
         if (method === 'GET') {
           const project = (await store.getProject(projectId));
           if (!project) return this.json(res, 404, { error: 'no project' });
+          res.setHeader('etag', recordEtag(await store.getSettings(projectId, wf)));
           return this.json(res, 200, (await projectSettingsFor(async (s, w) => (await store.getSettings(s, w)), project, wf)));
         }
-        if (method === 'PUT') {
+        // PATCH changes only the fields it names (null: inherit again) and keeps
+        // the rest — what the console sends. PUT replaces the row (wholeRecordRefusal).
+        if (method === 'PUT' || method === 'PATCH') {
           const b = await this.body(req);
           const { rest: values, computer } = splitComputerValues(hostedSettingsValues(b.values ?? {}, this.deps.hosted === true));
           const project = (await store.getProject(projectId));
           if (!project) return this.json(res, 404, { error: 'no project' });
+          const refused = method === 'PUT' ? wholeRecordRefusal(req, (await store.getSettings(projectId, wf)), values) : undefined;
+          if (refused) return this.json(res, refused.status, refused.body);
           // The Computer is the project's execution-policy override (§11); empty inherits the organization's.
           const options = { hosted: this.deps.hosted === true, providerConnections: this.deps.providerConnections };
           try {
             if (computer) (await saveProjectComputer(store, project, computer.value, options));
-          } catch (error) { return this.json(res, 400, { error: error instanceof Error ? error.message : String(error) }); }
-          (await store.setSettings(projectId, wf, values));
+            if (method === 'PUT') (await store.setSettings(projectId, wf, values));
+            else (await store.patchSettings(projectId, wf, values));
+          } catch (error) { return this.badRequest(res, error); }
           // Mirror bound-project fields into ProjectConfig for back-compat.
           const m = manifest(wf);
-          if (m) (await store.updateProjectConfig(projectId, settingsToProjectConfig(m, values)));
+          const saved = method === 'PUT' ? values
+            : { ...(await store.getSettings(projectId, '__common__')), ...(await store.getSettings(projectId, wf)) };
+          if (m) (await store.updateProjectConfig(projectId, settingsToProjectConfig(m, saved)));
           return this.json(res, 200, { ok: true });
         }
       }
@@ -11890,7 +12174,12 @@ export class Gateway {
       const socialImage = site === BRAND ? { path: '/social-card.png', alt: `${BRAND} — ${LANDING_TAGLINE}` } : undefined;
       shell = {
         status: route.kind === 'not-found' ? 404 : 200,
-        headers: indexable && page ? {} : { 'x-robots-tag': 'noindex' },
+        // Never kept: a browser reuses a kept page unasked on Back, a restored
+        // or reopened tab, and that page then runs files of its own release —
+        // or, from before versioned addresses, the newest script beside a
+        // stylesheet from 2026-11-30: grey buttons (task #1312). The page is
+        // small; its scripts and stylesheet are what is kept.
+        headers: { 'cache-control': 'no-store', ...(indexable && page ? {} : { 'x-robots-tag': 'noindex' }) },
         transform: async (data) => {
           // Replacer functions: a price ("$19") is not a replacement pattern.
           const description = escapeHtml(page?.description ?? `Do anything with agents. ${site} gives each task its own agent and computer, with your accounts and card; you approve. Use your Claude or ChatGPT plan.`);
@@ -12564,14 +12853,14 @@ export class Gateway {
   /**
    * Approve or deny a waiting spend as `caller`. An organization's or a
    * project's card is decided with `payment:write` there; a person's only by
-   * its owner — their own session or app grant — or the Avatār they chose
+   * its owner — their own session or app grant — or the Authorizer they chose
    * for it, never organization authority (wiki features/personal-items §
    * Cards); the asking task's parent may still decline it. `always` (a
    * person's card) lets the asking task's person pay with it from now on.
    */
   private async decideSpend(token: string, caller: ScopedToken, identity: CallerIdentity, request: any,
     decision: 'approve' | 'deny', opts: { always?: boolean;
-      /** An Avatār's one-sentence reason (avatar-decisions.ts); ignored from anyone else. */
+      /** An Authorizer's one-sentence reason (avatar-decisions.ts); ignored from anyone else. */
       reason?: unknown } = {}): Promise<{ status: number; body: Record<string, unknown> }> {
     const store = this.deps.store;
     if (!this.deps.paymentRegistry && !this.deps.payments) return { status: 503, body: { error: 'payments are unavailable' } };
@@ -12625,7 +12914,7 @@ export class Gateway {
   /**
    * `POST /api/payments/requests/:id/route`: a spend on a person's card that
    * asks them goes to them — their inbox — and, when the card lets their
-   * Avatār decide, to the Avatār they chose (called for them). Called by the
+   * Authorizer decide, to the Authorizer they chose (called for them). Called by the
    * asking task's own agent turn once; again, it changes nothing.
    */
   private async routeSpend(caller: ScopedToken, request: any): Promise<{ status: number; body: Record<string, unknown> }> {
@@ -12642,7 +12931,7 @@ export class Gateway {
     return { status: 200, body: routed ? { routed: true, ...routed } : { routed: true, again: true } };
   }
 
-  /** Ask a person's card's owner (their inbox; their Avatār when the card says so), once per request. */
+  /** Ask a person's card's owner (their inbox; their Authorizer when the card says so), once per request. */
   private async routeToOwner(request: any, card: import('../autonomy/payments.js').Card): Promise<{ audience: string[]; avatarId?: string } | undefined> {
     const key = `spend-routed:${request.id}`;
     if (await this.deps.store.kvGet(key)) return undefined;
@@ -12660,7 +12949,7 @@ export class Gateway {
    *   another person to let it use their relay (its own agent, or whoever may
    *   edit it);
    * - `POST /api/relay/requests/:id/allow {always?, reason?}` | `/deny {reason?}`: only the
-   *   relay's owner, or the Avatār they chose, decides (reason: its one sentence).
+   *   relay's owner, or the Authorizer they chose, decides (reason: its one sentence).
    */
   private async relayRoute(req: http.IncomingMessage, res: http.ServerResponse, method: string, p: string,
     identity: CallerIdentity, token: string, authRecord: ScopedToken) {
@@ -12819,7 +13108,7 @@ export class Gateway {
    * `/api/user/vault/items[/:id[/reveal]]` and `/api/user/personal-avatars`:
    * a person's own vault. Their session or app grant (the CLI) does
    * everything; an agent acting for them may add a private item, rotate or
-   * narrow, never widen who reaches one, reveal one or choose their Avatār.
+   * narrow, never widen who reaches one, reveal one or choose their Authorizer.
    */
   private async personalVaultRoute(req: http.IncomingMessage, res: http.ServerResponse, method: string, url: URL,
     identity: CallerIdentity, match: RegExpMatchArray | null) {
@@ -12848,7 +13137,7 @@ export class Gateway {
         if (!interactive) return onlyYou('choose who decides for your items');
         const b = await this.body(req);
         if (typeof b.organizationId !== 'string') return this.json(res, 400, { error: 'organizationId required' });
-        if (b.avatarId !== null && typeof b.avatarId !== 'string') return this.json(res, 400, { error: 'avatarId must be an Avatār task id or null' });
+        if (b.avatarId !== null && typeof b.avatarId !== 'string') return this.json(res, 400, { error: 'avatarId must be an Authorizer task id or null' });
         await setPersonalAvatar(store, userId, b.organizationId, b.avatarId);
         return this.json(res, 200, { organizationId: b.organizationId, avatarId: b.avatarId });
       }
@@ -13037,12 +13326,12 @@ export class Gateway {
       const item = raised.itemId ? await vault.get(raised.itemId) : undefined;
       await this.deps.api.tellParentOf(args.taskId, { credential: raised, label: item?.label ?? raised.domain ?? raised.name ?? 'credential' });
     }
-    // An autonomous project's Avatār decides it when it may (wiki features/autonomy).
+    // An autonomous project's Authorizer decides it when it may (wiki features/autonomy).
     // Best effort: people are told of the request either way, so a failure to call
-    // the Avatār in never refuses the agent's request.
+    // the Authorizer in never refuses the agent's request.
     if (raised && typeof this.deps.api?.routeCredentialRequest === 'function')
       await this.deps.api.routeCredentialRequest(token, raised).catch((error: unknown) =>
-        console.warn(`[autonomy] could not route credential request ${raised.id} to the Avatār:`, error instanceof Error ? error.message : error));
+        console.warn(`[autonomy] could not route credential request ${raised.id} to the Authorizer:`, error instanceof Error ? error.message : error));
     return decision;
   }
 
@@ -13532,18 +13821,17 @@ export class Gateway {
     // Media the browser shows as itself; everything else is shown as text
     // (the page decides how to render it) unless it is binary.
     const media = extension === '.svg' ? 'image/svg+xml' : /^(?:image|video|audio)\/|^application\/pdf/.test(ARTIFACT_MIME[extension] ?? '') ? ARTIFACT_MIME[extension]! : undefined;
-    const range = /^bytes=(\d*)-(\d*)$/.exec(String(req.headers.range ?? ''));
-    let start = 0, end = file.size - 1;
-    if (range && file.size > 0 && (range[1] || range[2])) {
-      start = range[1] ? Number(range[1]) : Math.max(0, file.size - Number(range[2]));
-      end = range[1] && range[2] ? Math.min(Number(range[2]), file.size - 1) : file.size - 1;
-      if (start > end || start >= file.size) {
-        file.stop(); file.done.catch(() => {});
-        res.writeHead(416, { 'content-range': `bytes */${file.size}` }).end();
-        return;
-      }
+    // One range as the artifact routes read it: any satisfiable range is a 206,
+    // `bytes=0-` too (Safari and Chrome's media stack treat a 200 to a range as a
+    // server that cannot seek); none, several or junk is the whole file.
+    const range = file.size ? requestedRange(req.headers.range, file.size) : undefined;
+    if (range === null) {
+      file.stop(); file.done.catch(() => {});
+      res.writeHead(416, { 'content-range': `bytes */${file.size}`, 'accept-ranges': 'bytes' }).end();
+      return;
     }
-    const partial = start !== 0 || end !== file.size - 1;
+    const start = range?.start ?? 0, end = range?.end ?? file.size - 1;
+    const partial = range !== undefined;
     let headWritten = false;
     const writeHead = (head: Buffer) => {
       headWritten = true;
@@ -14103,7 +14391,7 @@ export class Gateway {
    * authorization request, an app's question (`elicitation:<card id>`) or a
    * task waiting on a person (`confirmation:<task id>`, `signal=openPr` for
    * opening its held proposal). It explains only what the caller
-   * may see: another task, an Avatār or a request it cannot read is "not found".
+   * may see: another task, an Authorizer or a request it cannot read is "not found".
    */
   private async explainAuthorization(reader: Principal, token: string, url: URL): Promise<{ status: number; body: unknown }> {
     const store = this.deps.store;
@@ -14125,7 +14413,7 @@ export class Gateway {
     }
     if (avatarId) {
       const avatar = await store.getAvatar(avatarId);
-      if (!avatar || !(await readable(avatarId))) return { status: 404, body: { error: `no Avatār ${avatarId} you can see` } };
+      if (!avatar || !(await readable(avatarId))) return { status: 404, body: { error: `no Authorizer ${avatarId} you can see` } };
       const { avatarEnabled } = await import('../platform/avatars.js');
       const task = subject ? await store.getTask(subject) : undefined;
       const person = task ? (await store.taskPersonUserId(task.id)) ?? null : undefined;
@@ -14628,6 +14916,29 @@ function normalizeConfig(
     return { ...config, repos: config.repos.filter(Boolean).map(expandPath) };
   }
   return config;
+}
+
+/** A stored record's version, as its GET reports it (ETag). A whole-record PUT
+ * that carries it as If-Match replaces the record only if nobody changed it since. */
+function recordEtag(record: unknown): string {
+  return `"${crypto.createHash('sha256').update(JSON.stringify(record ?? {})).digest('base64url').slice(0, 22)}"`;
+}
+
+/** Why a whole-record PUT may not replace `stored` with `values`, or undefined
+ * to let it. With If-Match it must name the version it read (412 otherwise).
+ * Without one it may not leave out a key the record holds: a client that never
+ * loaded a field (an old console, a form saved before it loaded) would remove it
+ * (2026-12-07: an organization's base and target branch). PATCH changes only
+ * the fields it names; null clears one. */
+function wholeRecordRefusal(req: http.IncomingMessage, stored: Record<string, unknown> | undefined,
+  values: Record<string, unknown>): { status: number; body: Record<string, unknown> } | undefined {
+  const ifMatch = req.headers['if-match'];
+  if (ifMatch) return ifMatch === '*' || ifMatch === recordEtag(stored) ? undefined
+    : { status: 412, body: { error: 'These settings changed since you loaded them. Reload and try again.' } };
+  const left = Object.keys(stored ?? {}).filter((key) => !Object.prototype.hasOwnProperty.call(values, key));
+  return left.length ? { status: 409, body: {
+    error: `This save would remove ${left.join(', ')}, which it did not include. Reload the page and try again. To clear a setting, send PATCH with it set to null; to replace every field, send PUT with If-Match set to the ETag from GET.`,
+    left } } : undefined;
 }
 
 function hostedSettingsValues(values: Record<string, unknown>, hosted: boolean): Record<string, unknown> {

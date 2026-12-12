@@ -14,9 +14,12 @@ export interface PlatformToolContext {
   taskId?: string;
   /** The role this turn's agent plays in it (a Reviewer is `confirm`). */
   role?: AgentRole;
-  /** Do-agent ONLY: declare that the completed, committed proposal is ready to
-   *  publish and enter Review. This is deliberately distinct from merely ending
-   *  a model turn or asking a human for input. */
+  /** Who this agent is in its world (`<task id>:<participant>`): the jobs it
+   *  starts are its own, and its pause answers for those alone. */
+  agent?: string;
+  /** The main agent's finish: declare that the completed, committed proposal
+   *  is ready to publish and enter Review. This is deliberately distinct from
+   *  merely ending a model turn or asking a human for input. */
   openPr(): void | Promise<void>;
   /** Optional structured completion summary; provider terminal success is authoritative. */
   signalCompletion(summary?: string): void | Promise<void>;
@@ -72,7 +75,7 @@ export interface PlatformToolContext {
     shortfall?: number;
     requestId?: string;
     cardId?: string;
-    /** The card is this person's own: they (or their Avatār) decide what it asks. */
+    /** The card is this person's own: they (or their Authorizer) decide what it asks. */
     ownerUserId?: string;
     fundingUrl?: string;
   }>;
@@ -84,6 +87,8 @@ export interface PlatformToolContext {
   }): Promise<{ filled: true; origin: string }>;
   /** Call the capability-checked karmax gateway under this turn's scoped token. */
   platformRequest?(method: string, path: string, body?: unknown): Promise<unknown>;
+  /** GET a file the gateway serves as bytes (a generated video), as a stream: no JSON answer limit applies. */
+  platformDownload?(path: string): Promise<import('./platform-request.js').PlatformDownload>;
   /** Stream live output to the task's event log. For `assistant`, `text` is the
    *  whole text so far of the block being generated (never a bare delta), so an
    *  adapter may call this per token; the runtime coalesces publication. */
@@ -141,6 +146,12 @@ export interface TurnInput {
    *  sent first, then only the messages after `deliveredMessages` — the old
    *  session held the rest. Set only with no `session`. */
   briefing?: string;
+  /** The task is in long-running mode: its sessions are replaced at a turn
+   *  boundary by the mode's own rules (src/activities/long-running.ts), so an
+   *  adapter that keeps its own conversation keeps it for as long as the
+   *  mode's rules allow (the Messages loop: 1-hour prompt cache, no size
+   *  renewal of its own; wiki features/long-running § Claude on an API key). */
+  longRunning?: boolean;
   /** Fork `session` into a NEW session instead of continuing it (SPEC §10.5): the
    *  source is left untouched. Claude → `--fork-session`; Codex → resume a copied rollout. */
   fork?: boolean;
@@ -159,6 +170,12 @@ export interface TurnInput {
    *  stops only this agent's earlier process (remoteAgentProcessFiles). Absent:
    *  the turn's task and role. */
   agent?: string;
+  /** The workflow resumes this agent after it pauses (`pause`, a job it waits
+   *  for, `wait_for_subtasks`): every agent of a shared conversation
+   *  (software-dev ≥1.27). Absent: only the Do agent — the one-shot steps of
+   *  older runs (a legacy Merge or Resolve turn, a pre-1.27 Reviewer or
+   *  Responder) end with their turn, so a pause there would wait for nothing. */
+  resumable?: boolean;
   /** Max tool/agent iterations for this turn. */
   maxTurns?: number;
   /** Credentials resolved JIT by the broker (never journaled); preferred over env. */
@@ -179,6 +196,10 @@ export interface TurnInput {
    *  git profile's GIT_SSH_COMMAND / GH_TOKEN (wiki plans/PLAN-git-config §4B), so an agent
    *  that pushes or runs `gh` does so as the project's git account. */
   extraEnv?: Record<string, string>;
+  /** Concurrent agents, remote worlds: the harness starts through this
+   * (`[agent-ns, spec]`, src/world/agent-namespace.ts), in a mount namespace
+   * where the other agents' trees are read only. */
+  launchWrapper?: string[];
   /** Environment-shaped project secrets and per-world service endpoints, resolved
    *  JIT from resource leases/credential handles. Available only to work commands,
    *  never to the harness runtime or model authentication. Values are never

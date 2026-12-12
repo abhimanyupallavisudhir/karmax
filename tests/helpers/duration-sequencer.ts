@@ -14,22 +14,30 @@ export function readDurations(root: string): Durations {
   return fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : {};
 }
 
-/** Splits `files` into `count` shards of near-equal total duration: longest
- *  first, each onto the currently lightest shard. A file without a measurement
- *  weighs the longest measured file, since it may be one: it is then placed
- *  among the first, one to a shard. With no measurements at all every file
- *  weighs the same, which is an even split by count. Ties break on path and
- *  then shard number, so every CI runner computes the same plan. */
+/** Splits `files` into `count` shards of near-equal total duration: the
+ *  measured files longest first, each onto the currently lightest shard; then
+ *  the unmeasured ones (which may be as long as any) one to a shard, each onto
+ *  the lightest of the shards with the fewest so far. Placed last, they move no
+ *  measured file, so a shard carries its balanced share plus at most one
+ *  unknown file per `count` of them. (Charged as the longest file instead,
+ *  until 2026-12-06, each pushed real work onto the shards that got none.)
+ *  With nothing measured this is an even split by count. Ties break on path
+ *  and then shard number, so every CI runner computes the same plan. */
 export function planShards(files: string[], durations: Durations, count: number): string[][] {
-  const measured = Object.values(durations);
-  const fallback = measured.length ? Math.max(...measured) : 1;
-  const weight = (file: string) => durations[file] ?? fallback;
-  const shards = Array.from({ length: count }, () => ({ files: [] as string[], load: 0 }));
-  const longestFirst = [...files].sort((a, b) => weight(b) - weight(a) || (a < b ? -1 : a > b ? 1 : 0));
-  for (const file of longestFirst) {
+  const shards = Array.from({ length: count }, () => ({ files: [] as string[], load: 0, unmeasured: 0 }));
+  const byPath = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+  const measured = files.filter((file) => file in durations)
+    .sort((a, b) => durations[b]! - durations[a]! || byPath(a, b));
+  for (const file of measured) {
     const lightest = shards.reduce((best, shard) => (shard.load < best.load ? shard : best));
     lightest.files.push(file);
-    lightest.load += weight(file);
+    lightest.load += durations[file]!;
+  }
+  for (const file of files.filter((entry) => !(entry in durations)).sort(byPath)) {
+    const next = shards.reduce((best, shard) =>
+      shard.unmeasured < best.unmeasured || (shard.unmeasured === best.unmeasured && shard.load < best.load) ? shard : best);
+    next.files.push(file);
+    next.unmeasured += 1;
   }
   return shards.map((shard) => shard.files);
 }

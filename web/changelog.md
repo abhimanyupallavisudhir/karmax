@@ -2,6 +2,17 @@
 
 This page lists what is new in tavya, newest first: the features, providers, plans, commands and docs added each month.
 
+## December 2026
+
+- **Agents in your own browser & residential IP relay** — install the [browser extension](/download) so agents work inside a tab group of your own signed-in browser (asking before sends, purchases, deletes or posts), and turn on the browsing relay in the desktop app or `tavya relay` so cloud agents bypass datacenter IP blocks.
+- **Live 1Password & Bitwarden** — connect 1Password or Bitwarden in Profile or Organization settings; secrets are fetched live on use and never kept past the task.
+- **Built-in image, video, speech & text generation** — agents generate images, videos, voiceovers and model calls directly on your tavya credit via OpenRouter, with upfront quotes and spend caps.
+- **Desktop apps & offline files** — native Mac and Linux apps ([Download](/download)) with a global Ask shortcut, tray badge, native dictation and project files pinned offline.
+- **Long-running mode & Task Status card** — multi-day tasks keep durable Notes in the wiki and run fresh sessions instead of overflowing one context window; every task gets a live Status card summarizing what needs you, answers and progress.
+- **Fork from here & conversation imports** — fork an agent at any past message with its exact files from that moment, or import a share link from ChatGPT, Claude, Gemini, Grok, Perplexity and more.
+- **Self-healing runs** — automatic recovery from model provider outages and out-of-disk computers (in-place growth or provider failover), plus **Insights → Operations** and **Your attention** reports.
+- **Concept glossary & cleaner console** — one plain-language [glossary](/docs/glossary) powering every ⓘ tooltip across the web console, CLI and docs.
+
 ## November 2026
 
 - **Open source** — tavya's source code is public under the GNU AGPL-3.0, and you can host it yourself on your own server.

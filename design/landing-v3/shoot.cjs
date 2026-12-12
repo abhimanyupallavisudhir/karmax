@@ -19,7 +19,6 @@ let browser, api;
 // How a task goes: one task, the launch video, written down, at work, then in review.
 const PROMPTS = {
   video: 'Create a launch video for tavya.io that shows just how great it is',
-  errand: 'Book me the cheapest direct flight to London on January 3 with reasonable timings. My passport, loyalty card numbers etc. are in this folder.',
 };
 
 async function context(look, viewport = { width: 1440, height: 900 }, scale = 2) {
@@ -139,9 +138,7 @@ const VAULT = [
     // The tasks the stills show, started at once.
     await start(driver, 'tavya', PROMPTS.video);
     const video = await findTask('tavya', 'Create a launch video');
-    await start(driver, 'admin_docs', PROMPTS.errand, 500);
     await waitFor('tavya', 'Create a launch video', (v) => v.stage === 'review');
-    const errand = await waitFor('admin_docs', 'Book me the cheapest', (v) => (v.stage === 'review' || v.waitingFor) && true);
     await sleep(4000);
 
     for (const look of LOOKS) {
@@ -204,9 +201,7 @@ const VAULT = [
       await crop(page, 'models', look, [page.locator('#tf-page .model-field')], { pad: 14, minH: 380 });
       await page.keyboard.press('Escape'); await page.keyboard.press('Escape'); await sleep(800);
       await dropDrafts();
-      // Not just code: an errand, asking before it uses your login.
-      await go(page, `/personal/admin_docs/tasks/${errand.num}`, 2500);
-      await crop(page, 'errand', look, [page.locator('.msg.agent', { hasText: 'United login' }).last(), page.getByRole('button', { name: /^(Allow for this task|This task)$/ }).first()], { pad: 22 });
+      // "Like Google Drive, with agents" is a project's Files: files.cjs (it adds a repository and data first).
       await ctx.close();
     }
   } catch (e) { failed = e; console.error('shoot failed:', e); await driver.screenshot({ path: path.join(OUT, 'failure.png') }).catch(() => {}); }

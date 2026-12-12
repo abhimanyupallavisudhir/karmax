@@ -14,7 +14,7 @@ import { TaskTodos } from '../src/platform/task-todos.js';
 import { apiOps } from '../src/platform/mcp.js';
 import { updateTodos } from '../src/platform/todo-tool.js';
 import { STATUS_GUIDE, assemblePrompt } from '../src/agent/prompt.js';
-import { STATUS_ARCHIVE_AFTER_MS, seenState, sourceMessage, statusSection, type TodoItem } from '../src/domain/todos.js';
+import { STATUS_ARCHIVE_AFTER_MS, seenState, settledByTaskEnd, sourceMessage, statusSection, type TodoItem, type TodoRow } from '../src/domain/todos.js';
 import { storeBackends } from './helpers/store-backends.js';
 
 /**
@@ -95,13 +95,44 @@ describe('Status rules', () => {
   it('tells the agent what the card is for, to update in place, keep work user-facing, ask with forms, and still reply in full', () => {
     for (const line of ['everything the people you work for need to know right now', 'what matters keeps getting buried', 'update items in place', 'never a second item',
       'never your implementation steps', 'Never use it to ask for input', 'still write a complete reply every turn', 'never "see Status"',
-      'blocked (waits_on', 'dropped (note: why)'])
+      'blocked (waits_on', 'dropped (note: why)', 'When another task does an item, name it in task ("#12" or its id): the item closes when that task ends.'])
       expect(STATUS_GUIDE.toLowerCase()).toContain(line.toLowerCase());
     const task = { taskId: 't', projectId: 'p', title: 'T', prompt: 'p', project: {} } as any;
     const world = { kind: 'worktree', path: '/w', root: '/w', branch: 'b', base: 'main', handle: { id: 'w' } } as any;
     const prompt = assemblePrompt({ profile: { id: 'p', name: 'p', provider: 'claude', role: 'do', capabilities: [] } as any, role: 'do', task, world });
     expect(prompt).toContain(STATUS_GUIDE.trim());
     expect(prompt).not.toContain('To-do: this task has a to-do list');
+  });
+});
+
+describe('work that ends by itself (rules)', () => {
+  const row = (over: Partial<TodoRow>): TodoRow => ({ id: 'w', title: 'Build it', section: 'work', owner: 'agent', status: 'working', done: false,
+    createdBy: 'agent', createdAt: 1, updatedAt: 1, changedAt: 1, ...over });
+  const B = 'task_bbbbbbbb';
+
+  it('closes what the ended task does: Done when it is done, Dropped "Cancelled" when cancelled; by that task, told to the card\'s agent', () => {
+    expect(settledByTaskEnd(row({ task: B, status: 'blocked', note: 'Waits on review', waitsOn: '#3' }), { taskId: B, status: 'done', ownCard: false }, 50))
+      .toMatchObject({ status: 'done', done: true, doneBy: `task:${B}`, doneAt: 50, changedAt: 50, notice: 'ticked', noticeBy: `task:${B}` });
+    const done = settledByTaskEnd(row({ task: B, status: 'blocked', note: 'x', waitsOn: '#3' }), { taskId: B, status: 'done', ownCard: false }, 50)!;
+    expect(done.note).toBeUndefined();
+    expect(done.waitsOn).toBeUndefined();
+    expect(settledByTaskEnd(row({ task: B, status: 'todo' }), { taskId: B, status: 'cancelled', ownCard: false }, 50))
+      .toMatchObject({ status: 'dropped', done: false, note: 'Cancelled', doneBy: `task:${B}`, notice: 'edited' });
+    // What a person added and the agent has not heard of yet stays news as "added".
+    expect(settledByTaskEnd(row({ task: B, notice: 'added', noticeBy: 'user:ann' }), { taskId: B, status: 'done', ownCard: false }, 50)).toMatchObject({ notice: 'added', noticeBy: `task:${B}` });
+  });
+
+  it('drops the ended task\'s own open work, never marks it Done; leaves finished work, other sections and work another task does', () => {
+    const own = { taskId: 'task_aaaaaaaa', status: 'done' as const, ownCard: true };
+    expect(settledByTaskEnd(row({}), own, 9)).toMatchObject({ status: 'dropped', done: false, note: 'Still open when the task ended', doneBy: 'system:task-end' });
+    expect(settledByTaskEnd(row({}), { ...own, status: 'cancelled' }, 9)).toMatchObject({ status: 'dropped', note: 'Cancelled' });
+    expect(settledByTaskEnd(row({ status: 'done', done: true }), own, 9)).toBeUndefined();
+    expect(settledByTaskEnd(row({ status: 'dropped', note: 'no' }), own, 9)).toBeUndefined();
+    expect(settledByTaskEnd(row({ section: 'you', owner: 'you', status: undefined }), own, 9)).toBeUndefined();
+    expect(settledByTaskEnd(row({ deletedAt: 3 }), own, 9)).toBeUndefined();
+    expect(settledByTaskEnd(row({ task: B }), own, 9)).toBeUndefined();
+    // Another card's work the ended task does not do is not its business.
+    expect(settledByTaskEnd(row({}), { ...own, ownCard: false }, 9)).toBeUndefined();
   });
 });
 
@@ -229,6 +260,83 @@ describe.each(storeBackends)('the Status card ($name)', ({ open }) => {
     // The old `owner` is still read: "you" is Needs you.
     const old = await updateTodos(request, f.task.id, [{ id: 'dns', title: 'Add the DNS record', owner: 'you', body: 'TXT.' }]);
     expect(old.items.find((entry) => entry.id === 'dns')).toMatchObject({ section: 'you', done: false });
+  });
+
+  it('closes an item when the task that does it ends; the agent hears it, may reopen it, and a page showing the card re-reads it', async () => {
+    const f = await fixture(open);
+    const child = async (title: string) => {
+      const task = await f.store.createTask({ projectId: f.project.id, title, workflow: 'software-dev', workflowVersion: '1.30.0',
+        createdBy: { kind: 'user', userId: 'owner' }, params: { prompt: title } as any });
+      await f.store.saveView(task.id, f.view({ taskId: task.id, title }));
+      return task;
+    };
+    const end = (id: string, status: 'done' | 'cancelled') => f.store.saveView(id, f.view({ taskId: id, stage: status, status }));
+    const sync = await child('Make sync fast'), relay = await child('Home relay');
+    const linked = await f.api.addTodo(f.agentToken, f.task.id, { id: 'sync', title: 'Make sync fast', status: 'working', task: `#${sync.num}` });
+    expect(linked.item).toMatchObject({ task: sync.id, taskLink: { num: sync.num, path: expect.stringContaining(`/tasks/${sync.num}`) }, status: 'working' });
+    await f.api.addTodo(f.agentToken, f.task.id, { id: 'relay', title: 'Home relay', status: 'blocked', note: 'Waits on its review', task: relay.id });
+    await f.api.addTodo(f.agentToken, f.task.id, { id: 'other', title: 'Something else', status: 'working' });
+    await f.api.takeTodoNotice(f.task.id);
+
+    await end(sync.id, 'done');
+    expect(await f.item(f.owner, 'sync')).toMatchObject({ status: 'done', done: true, doneBy: `task:${sync.id}`, doneByLabel: `Task #${sync.num}` });
+    expect(await f.item(f.owner, 'other')).toMatchObject({ status: 'working' });
+    await end(relay.id, 'cancelled');
+    expect(await f.item(f.owner, 'relay')).toMatchObject({ status: 'dropped', note: 'Cancelled', done: false });
+    const notice = await f.api.takeTodoNotice(f.task.id);
+    expect(notice).toContain(`Task #${sync.num} ticked off "Make sync fast" (Agent's work, id sync, Done)`);
+    expect(notice).toContain(`Task #${relay.num} changed "Home relay" (Agent's work, id relay, Dropped: Cancelled)`);
+    const events = await f.store.eventsOfType(f.task.id, 'status.updated');
+    expect(events.filter((event) => event.type === 'status.updated').map((event) => event.payload)).toEqual([
+      { by: sync.id, ended: 'done', items: [{ id: 'sync', status: 'done' }] }, { by: relay.id, ended: 'cancelled', items: [{ id: 'relay', status: 'dropped' }] }]);
+    const audit = await f.store.auditRecentByActionPrefix('todo.', 100);
+    expect(audit.find((entry) => entry.detail?.itemId === 'sync' && entry.action === 'todo.ticked')).toMatchObject({ principalId: `task:${sync.id}`,
+      detail: { taskId: f.task.id, ended: { taskId: sync.id, status: 'done' } } });
+
+    // Reopened by the agent, it stays open: only the task's end closes it, once.
+    expect(await f.api.updateTodo(f.agentToken, f.task.id, 'sync', { status: 'working' })).toMatchObject({ status: 'working' });
+    await f.store.saveView(sync.id, f.view({ taskId: sync.id, stage: 'done', status: 'done', updatedAt: 2 }));
+    expect(await f.item(f.owner, 'sync')).toMatchObject({ status: 'working' });
+    // Linked to a task that has already ended: closed at once.
+    expect(await f.api.updateTodo(f.agentToken, f.task.id, 'other', { task: sync.id })).toMatchObject({ status: 'done', doneBy: `task:${sync.id}` });
+  });
+
+  it('drops a task\'s own open work when it ends, never Done; work another live task does follows that task', async () => {
+    const f = await fixture(open);
+    const other = await f.store.createTask({ projectId: f.project.id, title: 'Docs', workflow: 'software-dev', workflowVersion: '1.30.0',
+      createdBy: { kind: 'user', userId: 'owner' }, params: { prompt: 'docs' } as any });
+    await f.store.saveView(other.id, f.view({ taskId: other.id }));
+    await f.api.addTodo(f.agentToken, f.task.id, { id: 'verify', title: 'Verify after deploy', status: 'working' });
+    await f.api.addTodo(f.agentToken, f.task.id, { id: 'built', title: 'Build it', status: 'done' });
+    await f.api.addTodo(f.agentToken, f.task.id, { id: 'docs', title: 'Docs', status: 'working', task: other.id });
+    await f.store.saveView(f.task.id, f.view({ stage: 'done', status: 'done' }));
+    expect(await f.item(f.owner, 'verify')).toMatchObject({ status: 'dropped', note: 'Still open when the task ended', doneByLabel: 'tavya' });
+    expect(await f.item(f.owner, 'built')).toMatchObject({ status: 'done', doneBy: 'agent' });
+    expect(await f.item(f.owner, 'docs')).toMatchObject({ status: 'working' });
+    // Its own card's page re-reads on its own view.updated: no status.updated for it.
+    expect((await f.store.eventsOfType(f.task.id, 'status.updated')).length > 0).toBe(false);
+    await f.store.saveView(other.id, f.view({ taskId: other.id, stage: 'done', status: 'done' }));
+    expect(await f.item(f.owner, 'docs')).toMatchObject({ status: 'done', doneBy: `task:${other.id}` });
+  });
+
+  it('names the task that does an item by #number in its project or by an id the caller may read', async () => {
+    const f = await fixture(open);
+    await f.api.addTodo(f.agentToken, f.task.id, { id: 'w', title: 'Work' });
+    await expect(f.api.updateTodo(f.agentToken, f.task.id, 'w', { task: '#999' })).rejects.toThrow(/no such task in this project/);
+    await expect(f.api.updateTodo(f.agentToken, f.task.id, 'w', { task: f.task.id })).rejects.toThrow(/own card/);
+    await expect(f.api.updateTodo(f.agentToken, f.task.id, 'w', { task: 'later' })).rejects.toThrow(/task must be the task that does this item/);
+    const elsewhere = await f.store.createProject('Elsewhere');
+    const hidden = await f.store.createTask({ projectId: elsewhere.id, title: 'Hidden', workflow: 'software-dev', workflowVersion: '1.30.0',
+      createdBy: { kind: 'user', userId: 'owner' }, params: { prompt: 'x' } as any });
+    await expect(f.api.updateTodo(f.agentToken, f.task.id, 'w', { task: hidden.id })).rejects.toThrow();
+    expect((await f.item(f.owner, 'w'))?.task).toBeUndefined();
+    // update_status says which task does it, and "" unlinks it.
+    const ops = apiOps(f.api, () => f.agentToken);
+    const request = (method: string, at: string, body?: unknown) => ops.todoRequest(method, at, body);
+    const sibling = await f.store.createTask({ projectId: f.project.id, title: 'Sibling', workflow: 'software-dev', workflowVersion: '1.30.0',
+      createdBy: { kind: 'user', userId: 'owner' }, params: { prompt: 'x' } as any });
+    expect((await updateTodos(request, f.task.id, [{ id: 'w', task: `#${sibling.num}` }])).items).toEqual([{ id: 'w', section: 'work', title: 'Work', status: 'todo', task: sibling.id }]);
+    expect((await updateTodos(request, f.task.id, [{ id: 'w', task: '' }])).items).toEqual([{ id: 'w', section: 'work', title: 'Work', status: 'todo' }]);
   });
 
   it('lists each task\'s new items and Needs-you steps for its person in lists and For me', async () => {

@@ -38,23 +38,21 @@ describe('Paddle automated setup', () => {
     expect(records.products).toHaveLength(4);
     expect(records.prices.map(p => p.unit_price)).toEqual([
       { amount: '900', currency_code: 'USD' }, { amount: '1900', currency_code: 'USD' }, { amount: '500', currency_code: 'USD' },
-      { amount: '400', currency_code: 'USD' }, { amount: '1000', currency_code: 'USD' },
+      { amount: '400', currency_code: 'USD' },
     ]);
-    const pack = records.prices.at(-2);
+    const pack = records.prices.at(-1);
     expect(pack).toMatchObject({ product_id: config.storagePackProductId, quantity: { minimum: 1, maximum: 999999 },
       billing_cycle: { interval: 'month', frequency: 1 }, custom_data: { karmax_billing_role: 'storagePackPriceId' } });
     expect(config.storagePackPriceId).toBe(pack.id);
-    const computePack = records.prices.at(-1);
-    expect(computePack).toMatchObject({ product_id: config.computePackProductId, quantity: { minimum: 1, maximum: 999999 },
-      name: '$10 compute pack monthly', custom_data: { karmax_billing_role: 'computePackPriceId' } });
-    expect(config.computePackPriceId).toBe(computePack.id);
+    // Credit packs are one-time charges priced per purchase: their product, no catalog price.
+    expect(config.computePackPriceId).toBeUndefined();
     expect(records.products.at(-2)).toMatchObject({ tax_category: 'saas', custom_data: { karmax_billing_role: 'storage' } });
-    expect(records.products.at(-1)).toMatchObject({ tax_category: 'saas', name: 'Tavya compute pack', custom_data: { karmax_billing_role: 'compute' } });
+    expect(records.products.at(-1)).toMatchObject({ tax_category: 'saas', name: 'Tavya $10 credit pack', custom_data: { karmax_billing_role: 'compute' } });
     expect(records['notification-settings'][0]).toMatchObject({ traffic_source: 'platform', subscribed_events: [...PADDLE_WEBHOOK_EVENTS] });
     expect(config.webhookSecret).toBe('pdl_ntfset_private');
     await provisionPaddle(config, 'https://tavya.test', 'Tavya', save, fetcher);
     expect(records.products).toHaveLength(4);
-    expect(records.prices).toHaveLength(5);
+    expect(records.prices).toHaveLength(4);
     expect(records['client-tokens']).toHaveLength(1);
     expect(records['notification-settings']).toHaveLength(1);
   });
@@ -65,7 +63,7 @@ describe('Paddle automated setup', () => {
     await provisionPaddle(config, 'https://tavya.test', 'Tavya', save, fetcher);
     records.prices[0].unit_price.amount = '90';
     await expect(provisionPaddle(config, 'https://tavya.test', 'Tavya', save, fetcher)).rejects.toThrow(/published/);
-    expect(records.prices).toHaveLength(5);
+    expect(records.prices).toHaveLength(4);
   });
   it('adds only the missing packs to a catalog provisioned before they existed (as tavya.io\'s live one was)', async () => {
     const { records, fetcher } = fixture();
@@ -73,20 +71,20 @@ describe('Paddle automated setup', () => {
     const save = async (patch: Partial<PaddleRuntimeConfig>) => { Object.assign(config, patch); };
     await provisionPaddle(config, 'https://tavya.test', 'Tavya', save, fetcher);
     // A catalog with the storage pack but no compute pack yet.
-    records.products.pop(); records.prices.pop();
-    delete config.computePackProductId; delete config.computePackPriceId;
+    records.products.pop();
+    delete config.computePackProductId;
     await provisionPaddle(config, 'https://tavya.test', 'Tavya', save, fetcher);
     expect(records.products).toHaveLength(4);
-    expect(records.prices).toHaveLength(5);
+    expect(records.prices).toHaveLength(4);
     // And one from before any pack.
-    records.products.splice(-2); records.prices.splice(-2);
+    records.products.splice(-2); records.prices.splice(-1);
     for (const key of ['storagePackProductId', 'storagePackPriceId', 'computePackProductId', 'computePackPriceId'] as const) delete config[key];
     fetcher.mockClear();
     await provisionPaddle(config, 'https://tavya.test', 'Tavya', save, fetcher);
     expect(records.products).toHaveLength(4);
-    expect(records.prices).toHaveLength(5);
+    expect(records.prices).toHaveLength(4);
     expect(fetcher.mock.calls.filter(([, init]: any) => init.method === 'POST').map(([url]: any) => new URL(url).pathname))
-      .toEqual(['/products', '/prices', '/products', '/prices']);
+      .toEqual(['/products', '/prices', '/products']);
   });
   it('never sends an API key to an untrusted pagination URL', async () => {
     const fetcher = vi.fn(async () => Response.json({ data: [], meta: { pagination: { has_more: true, next: 'https://attacker.test/steal' } } }));

@@ -205,9 +205,10 @@ describe.each(storeBackends)('what Review lists ($name)', ({ open }) => {
     // Without taking it in, and after (as Review does).
     await f.review(reader.id);
     expect(await f.resources.reviewChanges(reader.id)).toEqual([]);
-    await f.resources.integratePublished(reader.id);
+    // A copy without changes of its own takes nothing in: it publishes nothing (#1293).
+    expect(await f.resources.integratePublished(reader.id)).toEqual([]);
     await f.review(reader.id);
-    expect(fs.readFileSync(f.at(reader.world, 'a.txt'), 'utf8')).toBe('a2');
+    expect(fs.readFileSync(f.at(reader.world, 'a.txt'), 'utf8')).toBe('a');
     expect(await f.resources.reviewChanges(reader.id)).toEqual([]);
     await f.resources.settleReview(reader.id);
     expect(await f.current()).toBe(published);

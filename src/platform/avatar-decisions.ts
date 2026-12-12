@@ -1,20 +1,20 @@
 /**
- * An Avatār called in to decide a request, as the request remembers it
- * (task #1205): which Avatār, the task it decides in, and — once it has — what
+ * An Authorizer called in to decide a request, as the request remembers it
+ * (task #1205): which Authorizer, the task it decides in, and — once it has — what
  * it decided and why, in one sentence.
  *
  * Kept beside the request, under the asking task and the request's id
  * (`avatar-decision:<task>:<request>`, deleted with the task), rather than in each kind's own record
  * (permission, authorization, vault, app connection, app question, payment):
- * it is written by the platform when it calls the Avatār in, and by the
- * Avatār's own decision, never by the request's store, so neither write can
+ * it is written by the platform when it calls the Authorizer in, and by the
+ * Authorizer's own decision, never by the request's store, so neither write can
  * race the other's and every kind reads it the same way. Who decided stays
  * where it always was (`resolution.by`, decision-maker.ts); this adds what
  * only the call knows. It survives restarts: it is the store's.
  *
  * Read at every place a request shows (the GET routes, a task's "You" items,
  * For me): `avatarDecision` turns it into the card's state —
- * deciding, approved, denied, or stopped (the Avatār failed, or its task
+ * deciding, approved, denied, or stopped (the Authorizer failed, or its task
  * ended without deciding: the request is the people's again, as it always
  * was, and the card keeps the link).
  */
@@ -43,6 +43,23 @@ export type { AvatarDecision } from '../domain/avatar-decision.js';
 /** Appended to every decision prompt: the reason the asking task's cards and agent show. */
 export const AVATAR_REASON_ASK = 'In the body of your decision, add "reason": one plain sentence saying why (for example "reason": "It needs this login to deploy the site it was asked to deploy."). '
   + 'The asking task\'s people and agent see it beside your decision, so keep it short and never quote a secret.';
+
+/**
+ * Which task a call to an Authorizer is about, said so it cannot be mistaken: its
+ * id, and its number with the project that number belongs to. A task's number
+ * counts within its own project, and the Authorizer's fork runs in the Authorizer's
+ * project, where the same number is another task: the staging canary's
+ * Authorizer, asked about sub-task B "#4" of a Shop project, read #4 of its own
+ * CEO project and denied B's request for being there (Deploy run
+ * 47475053895). Only ids and the number: names and titles are other people's
+ * words, quoted where a prompt needs them.
+ */
+export function askingTaskLine(task: { id: string; num?: number | null; projectId: string }, avatarProjectId: string): string {
+  const home = task.projectId === avatarProjectId;
+  const place = home ? 'this project' : `project ${task.projectId}`;
+  const named = task.num == null ? `in ${place}` : `#${task.num} of ${place}${home ? '' : `, not #${task.num} of your own project`}`;
+  return `The task this is about: ${task.id}, ${named}. Task numbers count per project, so read it by that id (get_task, get_conversation).`;
+}
 
 /** A request, by the task that asked and its own id. */
 export interface RequestRef { taskId: string; requestId: string }
@@ -79,7 +96,7 @@ export async function recordAvatarCall(store: CallStore, call: Omit<AvatarCall, 
   }));
 }
 
-/** The Avatār did not decide and the request went to people: true the first time. */
+/** The Authorizer did not decide and the request went to people: true the first time. */
 export async function markAvatarCallEnded(store: CallStore, ref: RequestRef): Promise<boolean> {
   const next = await update(store, ref, (current) => current && !current.ended ? { ...current, ended: Date.now() } : undefined);
   return !!next;
@@ -94,8 +111,8 @@ export function oneLineReason(raw: unknown): string | undefined {
 }
 
 /**
- * Record what the Avatār called in for `ref` decided, when `caller` is
- * that Avatār deciding in its own task: anyone else's decision (a person who
+ * Record what the Authorizer called in for `ref` decided, when `caller` is
+ * that Authorizer deciding in its own task: anyone else's decision (a person who
  * answered first, another fork of it) is not its call's. Returns whether it
  * was recorded.
  */
@@ -124,7 +141,7 @@ const SCOPES: Record<string, string> = {
 };
 
 /**
- * The card's Avatār state for `ref`, or undefined when no Avatār was
+ * The card's Authorizer state for `ref`, or undefined when no Authorizer was
  * called in for it. `request` says what the request itself records: whether
  * it is still open, and who decided it (a principal) if not.
  */
@@ -148,7 +165,7 @@ export async function avatarDecision(store: Pick<Store, 'kvGet' | 'getTask'>, re
     const scope = decided && !denied ? SCOPES[decided.action] : undefined;
     return { ...base, state: denied ? 'denied' : 'approved', ...(scope ? { scope } : {}), ...(decided?.reason ? { reason: decided.reason } : {}) };
   }
-  // Someone else decided (or it was withdrawn): the card says who; the Avatār has nothing to add.
+  // Someone else decided (or it was withdrawn): the card says who; the Authorizer has nothing to add.
   if (!request.open) return undefined;
   if (call.error) return { ...base, state: 'stopped', stopped: 'failed', error: call.error };
   // Its task ended undecided: done or cancelled (people decide from here), gone, or
@@ -161,11 +178,14 @@ export async function avatarDecision(store: Pick<Store, 'kvGet' | 'getTask'>, re
 }
 
 /** A decision task's title names what it decides (task #1205), so the
- * Avatār's project lists them readably: "Avatār: #1190 may use general/apple_id?". */
+ * Authorizer's project lists them readably: "Authorizer: #1190 may use general/apple_id?". */
 export function avatarTitle(question: string): string {
   const line = question.replace(/\s+/g, ' ').trim();
-  const bounded = line.length > 140 ? `${line.slice(0, 139).trimEnd()}…` : line;
-  return `Avatār: ${bounded}`;
+  const prefix = 'Authorizer: ';
+  // At most 150 characters in all, as titles were before the longer word.
+  const room = 150 - prefix.length;
+  const bounded = line.length > room ? `${line.slice(0, room - 1).trimEnd()}…` : line;
+  return `${prefix}${bounded}`;
 }
 
 /** "#1190", or "a task" before it has a number. */

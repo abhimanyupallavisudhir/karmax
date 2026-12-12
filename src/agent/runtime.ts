@@ -12,6 +12,7 @@ import { worldRepos } from '../world/types.js';
 import { BRAND } from '../domain/brand.js';
 import { formatMinorUnits } from '../util/currency.js';
 import { assertRunnableProvider } from './provider-registry.js';
+import { AgentMadeNoProgress, noProgressGuard, type NoProgressState } from './no-progress.js';
 
 /** An amount in minor units of `currency`, as the approver reads it: 1250 JPY, 12.500 KWD. */
 const money = (minor: number | undefined, currency = 'usd') => `${formatMinorUnits(minor ?? 0, currency)} ${currency.toUpperCase()}`;
@@ -53,6 +54,9 @@ export interface TurnJournal {
   shipped?: Array<{ checkout: string; childTaskId: string; branch: string }>;
   /** Absolute `msgs` index delivered so far (initial snapshot + mid-turn follow-ups). */
   delivered?: number;
+  /** The no-progress guard's count since the turn last moved (no-progress.ts),
+   *  so a retried or continued attempt keeps counting. */
+  noProgress?: NoProgressState;
 }
 
 export interface RunTurnDeps {
@@ -111,6 +115,7 @@ export interface RunTurnDeps {
    *  added, rotated or disabled in project settings reaches the running turn. */
   pullSecretEnv?: () => Promise<Record<string, string>>;
   platformRequest?: (method: string, path: string, body?: unknown) => Promise<unknown>;
+  platformDownload?: (path: string) => Promise<import('./platform-request.js').PlatformDownload>;
   /** Ask the task's workflow to ship one branch as its own pull request (SPEC
    *  §11.1). It answers once the sub-task owning it exists, or with why not. */
   shipBranch?: (request: ShipBranchRequest) => Promise<ShipBranchOutcome>;
@@ -246,6 +251,12 @@ export async function runTurn(input: TurnInput, deps: RunTurnDeps): Promise<Turn
   let worldHandle: import('../world/types.js').WorldHandle | undefined = restored.worldHandle;
   const shipped: NonNullable<TurnJournal['shipped']> = [...(restored.shipped ?? [])];
   let delivered = restored.delivered;
+  // A model answering again and again without doing anything ends the turn,
+  // counted across this turn's attempts (no-progress.ts, task #1337).
+  const progress = noProgressGuard(restored.noProgress);
+  let stalled: AgentMadeNoProgress | undefined;
+  const guardStop = new AbortController();
+  const turnSignal = deps.signal ? AbortSignal.any([deps.signal, guardStop.signal]) : guardStop.signal;
   // Saves are serialized so a later snapshot can never be overwritten by an earlier one.
   let journalSaves = Promise.resolve();
   const journal = (): Promise<void> => {
@@ -261,6 +272,7 @@ export async function runTurn(input: TurnInput, deps: RunTurnDeps): Promise<Turn
       ...(skills.length ? { skills: [...skills] } : {}),
       ...(worldHandle ? { worldHandle } : {}), ...(shipped.length ? { shipped: [...shipped] } : {}),
       ...(delivered !== undefined ? { delivered } : {}),
+      ...(progress.state() ? { noProgress: progress.state() } : {}),
     };
     // A failed save leaves this attempt's in-memory outcome intact; only a later
     // retry would lose it, which is no worse than before the journal existed.
@@ -300,11 +312,28 @@ export async function runTurn(input: TurnInput, deps: RunTurnDeps): Promise<Turn
   // What the turn says to people: all its closing text, not just the last segment (#1099).
   const answer = new TurnAnswer();
 
+  // The Do agent always; every agent of a shared conversation when the
+  // workflow says it resumes them (TurnInput.resumable).
+  const resumable = input.role === 'do' || input.resumable === true;
+  // The agents that work on the change itself: the main one and those called in.
+  const changesWork = input.role === 'do' || input.role === 'agent';
+  const changesWorkRefusal = (what: string) => input.role === 'confirm'
+    ? `a Reviewer judges the change it was shown, so it does not ${what}: decide with confirm_decision, and say what should change ("revise").`
+    : input.role === 'responder'
+      ? `a Responder answers a question, so it does not ${what}: give your answer in your reply.`
+      : `this one-shot step of an older run does not ${what}: a branch added here would land without a Review.`;
   const ctx: PlatformToolContext = {
     taskId: deps.spendCtx?.taskId ?? input.world?.handle?.id,
     role: input.role,
+    ...(input.agent ? { agent: input.agent } : {}),
     openPr() {
-      if (input.role !== 'do') throw new Error('open_pr is available only to the Do agent');
+      // Finishing hands the task's whole proposal to Review: the main agent,
+      // which drives the task and knows when all of it is done, decides that
+      // (wiki features/collaboration-model § Kept exceptions). Another agent's
+      // part reaches Review with it, or as its own branch's pull request.
+      if (input.role !== 'do') throw new Error(input.role === 'agent'
+        ? 'open_pr without a branch finishes the whole task, which its main agent ("Agent") decides: say in your reply that your part is ready (it goes to whoever called you). To have a branch of your own reviewed and landed now, call open_pr with that branch.'
+        : `open_pr finishes the task's work, which its main agent ("Agent") decides; as ${input.role === 'confirm' ? 'its Reviewer, decide with confirm_decision' : input.role === 'responder' ? 'its Responder, give your answer in your reply' : 'this step, finish your turn'}.`);
       openPrRequested = true;
       completed = true;
       return journal();
@@ -368,12 +397,16 @@ export async function runTurn(input: TurnInput, deps: RunTurnDeps): Promise<Turn
       return journal();
     },
     waitForSubtasks() {
+      if (!resumable) throw new Error('nothing resumes this turn after a wait: it is a one-shot step of an older run. Finish the turn instead.');
       waitForSubtasks = true;
       return journal();
     },
     requestWait(next) {
-      // Only the Do loop parks and resumes an agent; other roles' turns are one-shot.
-      if (input.role !== 'do') throw new Error('wait is available only to the Do agent');
+      // Every agent of a shared conversation is resumed after its pause
+      // (software-dev-participant-waits-v1); only an older run's one-shot
+      // step (a legacy Merge/Resolve turn, a pre-1.27 Reviewer or Responder)
+      // has nothing that would resume it.
+      if (!resumable) throw new Error('nothing resumes this turn after a pause: it is a one-shot step of an older run. Finish the turn instead (a job you started keeps running; its log stays in .karmax-injection/jobs/<id>/).');
       wait = next;
       return journal();
     },
@@ -393,14 +426,14 @@ export async function runTurn(input: TurnInput, deps: RunTurnDeps): Promise<Turn
     // Do the checkout NOW, so the agent can work in the new branch for the rest
     // of this turn, and hand the updated handle back for the workflow to adopt.
     async addCheckout(spec) {
-      // Do-agent only. Every activity re-opens the world from the DURABLE handle
-      // (activities/core.ts `ensureRunnerLease`), so a branch added by the merge or
-      // resolve agent would be persisted and then landed by a merge that nobody
-      // reviewed — while the Do transcript, which owns the partitioning, never
-      // mentioned it. Partitioning the change is the Do agent's decision.
-      if (input.role !== 'do') {
-        throw new Error(`the ${input.role} agent cannot add branches — only the Do agent partitions a task's change`);
-      }
+      // The agents that work on the change: the main agent and agents called
+      // in (software-dev-participant-waits-v1 adopts their handle, and every
+      // branch reaches Review). Every activity re-opens the world from the
+      // DURABLE handle (activities/core.ts `ensureRunnerLease`), so a branch
+      // added by a Reviewer, Responder, or an older run's Merge/Resolve step —
+      // turns that run after or beside a Review — would be persisted and then
+      // landed by a merge nobody reviewed.
+      if (!changesWork) throw new Error(changesWorkRefusal('add branches'));
       if (!input.world.addCheckout) {
         throw new Error(`the "${input.world.handle.kind}" world backend cannot add branches`);
       }
@@ -413,7 +446,7 @@ export async function runTurn(input: TurnInput, deps: RunTurnDeps): Promise<Turn
     // The branch's pull request opens (or, opened before, moves to this commit)
     // as its own sub-task, while the agent keeps working in its checkout.
     async shipBranch({ name, title, data }) {
-      if (input.role !== 'do') throw new Error('only the Do agent opens pull requests');
+      if (!changesWork) throw new Error(changesWorkRefusal('open a branch\'s pull request'));
       const current = worldHandle ?? input.world.handle;
       // A retried turn asks again: the workflow answers a ship it already made.
       if (!deps.shipBranch) throw new Error('opening one branch\'s pull request is not available in this turn; finish with open_pr instead');
@@ -471,12 +504,20 @@ export async function runTurn(input: TurnInput, deps: RunTurnDeps): Promise<Turn
       if (!deps.platformRequest) throw new Error(`${BRAND} gateway is unavailable to this turn`);
       return deps.platformRequest(method, path, body);
     },
+    async platformDownload(path) {
+      if (!deps.platformDownload) throw new Error(`${BRAND} gateway is unavailable to this turn`);
+      return deps.platformDownload(path);
+    },
     fillPaymentCard: deps.fillPaymentCard,
     emit(text, source) { output.emit(text, source); },
     emitActivity(given) {
       // Every harness's ids, however long, are recorded and sent short.
       const id = boundedStepId(given.id), activity = id === given.id ? given : { ...given, id };
-      output.flush(); answer.observe(activity); return observe(async () => {
+      output.flush(); answer.observe(activity);
+      const counted = stalled ? {} : progress.observe(activity);
+      if (counted.save) void journal();
+      if (counted.fired) { stalled = counted.fired; guardStop.abort(counted.fired); }
+      return observe(async () => {
       const output = outputObserved();
       const firstText = activity.kind === 'message' && activity.title?.trim() ? trace?.markOnce('first.text') : undefined;
       await Promise.all([saysSomethingNew(activity) ? deps.onActivity?.(activity) : undefined, output, firstText]);
@@ -492,7 +533,7 @@ export async function runTurn(input: TurnInput, deps: RunTurnDeps): Promise<Turn
     onSession: deps.onSession ? session => observe(() => deps.onSession!(session)) : undefined,
     reportUsage: deps.onProviderUsage,
     reportQuota: deps.onQuotaReading,
-    signal: deps.signal,
+    signal: turnSignal,
     heartbeat: deps.heartbeat,
     ...(liveSecretEnv ? { onSecretEnvChange(listener: () => void | Promise<void>) {
       secretEnvListeners.add(listener);
@@ -514,6 +555,8 @@ export async function runTurn(input: TurnInput, deps: RunTurnDeps): Promise<Turn
     // A task without a computer: tavya's own tools only, host-side on an API
     // key, or its login's CLI in the machine the activity gave it (harnessWorld).
     turn = isComputerlessWorld(input.world) ? await runComputerlessTurn(adapter, input, ctx) : await adapter.runTurn(input, ctx);
+    // An adapter may return what it had once stopped: the turn still did nothing.
+    if (stalled) throw stalled;
     deps.onProviderResult?.(turn);
     if (!deps.signal?.aborted) output.flush();
     await drainObservers();
@@ -544,7 +587,9 @@ export async function runTurn(input: TurnInput, deps: RunTurnDeps): Promise<Turn
       ...(turn.termination.reason ? { detail: turn.termination.reason } : {}),
     }));
     if (observerFailed) throw observerError;
-  } catch (error) {
+  } catch (caught) {
+    // The guard stopped the adapter: whatever it threw for that, the cause is the guard's.
+    const error = stalled && !deps.signal?.aborted ? stalled : caught;
     output.discard();
     // Someone stopped the agent or cancelled the task (not a worker shutdown,
     // which resumes the turn): that is not a failure.

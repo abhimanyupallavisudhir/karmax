@@ -2,6 +2,7 @@ import { installationTiming, timingEnabled } from '../timing/index.js';
 import { WorkflowNotFoundError, type Client } from '@temporalio/client';
 import { Context } from '@temporalio/activity';
 import type { ProviderNativeDiagnostic } from '../agent/limits.js';
+import type { AccountLeaseAnswer } from '../coordinators/account.js';
 import {
   MERGE_QUEUE_WORKFLOW,
   AGENT_QUEUE_WORKFLOW,
@@ -61,9 +62,14 @@ function transitionProvenance(failure?: FailureTransitionInput) {
   };
 }
 
+/** How long a "needs a credential" answer must hold before a turn says so (leaseAccount). */
+const LOGIN_CONFIRM_MS = 1_000;
+
 export interface CoordinatorActivityDeps {
   client: Client;
   taskQueue: string;
+  /** Tests shorten LOGIN_CONFIRM_MS. */
+  loginConfirmMs?: number;
   store?: {
     readonly hosted: boolean;
     appendEvent?(event: import('../domain/types.js').KarmaxEvent): (number) | Promise<number>;
@@ -351,14 +357,24 @@ export function makeCoordinatorActivities(deps: CoordinatorActivityDeps) {
       // Retry that acknowledgement without issuing another lease request. While
       // the quota scheduler is deciding (a credential has room), wait for its
       // answer briefly, so a turn granted at once is acknowledged as granted.
+      // A wait that asks a person for a credential is published only once a
+      // second look agrees: the turn's task shows it as "Needs an … account"
+      // and parks its computer, so a passing state of the coordinator must
+      // never reach it (pramana#231).
       let planning: { waiting: boolean } | undefined;
+      let loginSeen = false;
       for (let attempt = 0; attempt < 12; attempt++) {
         const acknowledgement = await client.workflow.getHandle(accountCoordinatorId()).query(
           QRY_ACCOUNT_LEASE,
           { taskId, turnId },
-        ) as { waiting: boolean; earliestResetAt?: number; detail?: string; continuingAsNew?: true; planning?: true; heldUntil?: number };
+        ) as AccountLeaseAnswer;
         if (acknowledgement.planning) planning = { waiting: true };
-        else if (!acknowledgement.continuingAsNew) return acknowledgement;
+        else if (!acknowledgement.continuingAsNew) {
+          if (acknowledgement.reason !== 'login' || loginSeen) return acknowledgement;
+          loginSeen = true;
+          await new Promise((resolve) => setTimeout(resolve, deps.loginConfirmMs ?? LOGIN_CONFIRM_MS));
+          continue;
+        }
         await new Promise((resolve) => setTimeout(resolve, Math.min(100 * 2 ** attempt, 1000)));
       }
       if (planning) return planning;

@@ -1,4 +1,6 @@
 import { describe, it, expect, beforeAll, beforeEach, afterAll } from 'vitest';
+import { fileURLToPath } from 'node:url';
+import { Worker, bundleWorkflowCode } from '@temporalio/worker';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -73,6 +75,10 @@ let secondPrRun = false;
 const githubReadinessByPr = new Map<number, Record<string, unknown>>();
 /** Holds the turn of a "Repair GitHub workflow" run until the test is done. */
 let repairTaskGate: Promise<void> | undefined;
+/** What the Do agent says in a landing repair turn (it resolves the conflict first). */
+let landingRepairTurn: string | undefined;
+/** Patches a workflow (by id) runs without, as a run begun before they shipped. */
+const patchesOff = new Map<string, string[]>();
 
 async function remoteForBranch(branch: string, slug?: string): Promise<string | undefined> {
   if (slug && remoteBySlug.has(slug)) return remoteBySlug.get(slug);
@@ -354,6 +360,12 @@ describe('software-dev with remote policy "pr" (real Temporal + git, stub GitHub
       provider: 'mock',
       async runTurn(input, ctx) {
         if (publicationTurn && input.role === 'do') return publicationTurn(input, ctx);
+        if (landingRepairTurn !== undefined && input.role === 'do'
+          && /repair it against the newest target/.test(input.messages.at(-1)?.text ?? '')) {
+          githubReadiness = {};
+          return mock.runTurn({ ...input, messages: [...input.messages, { id: `landing-repair-${input.messages.length}`,
+            role: 'user', text: landingRepairTurn, ts: input.messages.length }] }, ctx);
+        }
         if (repairTaskGate && input.role === 'do' && input.messages.some((message) => message.text.includes('A post-merge GitHub workflow')))
           await repairTaskGate;
         if (input.role === 'do' && blockFrontHeldRepair
@@ -449,6 +461,7 @@ describe('software-dev with remote policy "pr" (real Temporal + git, stub GitHub
       },
     };
     h = await bootHarness('mock', adapter, {
+      patchActivation: (patchId, workflowId) => !patchesOff.get(workflowId)?.includes(patchId),
       githubPr: { apiBase: 'https://api.github.test', fetch: fetcher },
       githubApp: {
         status: () => ({ userAuthorized: true, oauthConfigured: true }),
@@ -508,6 +521,8 @@ describe('software-dev with remote policy "pr" (real Temporal + git, stub GitHub
     secondPrRun = false;
     githubReadinessByPr.clear();
     repairTaskGate = undefined;
+    landingRepairTurn = undefined;
+    patchesOff.clear();
   });
 
   /** origin reads as GitHub (so the PR is keyed on the slug) and pushes to a
@@ -1952,6 +1967,133 @@ describe('software-dev with remote policy "pr" (real Temporal + git, stub GitHub
     expect(views.slice(landingStarted).filter((payload: any) => payload.stage === 'review')).toEqual([]);
     expect((await view(handle)).landing).toMatchObject({ authorization: 'authorized', validation: 'passed' });
   }, 120_000);
+
+  // thesis #12 (2026-12-07): Confirm, then landing found a pull request
+  // conflicting with the target and sent the task back to Do to repair it. The
+  // agent resolved the conflict and reported, but did not call open_pr; its run
+  // had begun before #1119 (no explicit asks), and only front-held landing
+  // resubmitted a finished repair, so it waited 48 minutes in Do for a person's
+  // "Back to review" — for work that person had already approved.
+  const LANDING_REPAIR_RESUBMITS = 'software-dev-landing-repair-resubmits-v1';
+  const EXPLICIT_ASKS = 'software-dev-explicit-asks-v1';
+  const EXPLICIT_ASKS_LIVE = 'software-dev-explicit-asks-live-v1';
+  let replayBundle: Promise<{ code: string }> | undefined;
+  /** Replays the run's own history on today's code: what it recorded live, a
+   *  marker taken mid-run included, must decide the same again. */
+  async function replays(handle: { fetchHistory(): Promise<any>; workflowId: string }) {
+    replayBundle ??= bundleWorkflowCode({ workflowsPath: fileURLToPath(new URL('../src/workflows/index.ts', import.meta.url)) });
+    await Worker.runReplayHistory({ workflowBundle: await replayBundle }, await handle.fetchHistory(), handle.workflowId);
+  }
+  const markers = async (handle: { fetchHistory(): Promise<any> }) => ((await handle.fetchHistory()).events ?? [])
+    .filter((event: any) => event.markerRecordedEventAttributes?.markerName === 'core_patch')
+    .flatMap((event: any) => Object.values(event.markerRecordedEventAttributes.details ?? {})
+      .flatMap((data: any) => (data?.payloads ?? []).map((payload: any) => Buffer.from(payload.data).toString())))
+    .map((data: string) => { try { return JSON.parse(data).id ?? data; } catch { return data; } });
+
+  async function fairLandingTask(name: string, prompt: string, off: string[] = []) {
+    const repo = await repoWithOrigin(name);
+    const project = (await h.store.createProject(name, { repos: [repo], remote: 'pr' }));
+    const connection = (await h.store.upsertGitConnection({ organizationId: project.organizationId!, provider: 'github',
+      installationId: name, accountLogin: 'acme', accountType: 'Organization' }));
+    const enrolled = (await h.store.upsertRepository({ organizationId: project.organizationId!, provider: 'github',
+      providerId: `${name}-repo`, owner: 'acme', name: 'pipeline', sshUrl: REMOTE, defaultBranch: 'main',
+      private: true, gitConnectionId: connection.id }));
+    (await h.store.attachProjectRepository({ projectId: project.id, repositoryId: enrolled.id }));
+    const task = (await h.store.createTask({ projectId: project.id, title: name, workflow: 'software-dev',
+      workflowVersion: '1.30.0', params: { prompt: 'x', _githubAccountId: 'a-github' },
+      createdBy: { kind: 'user', userId: 'a' } }));
+    patchesOff.set(task.id, off);
+    const handle = await h.client.workflow.start('softwareDev@1.30.0', {
+      taskQueue: TASK_QUEUE, workflowId: task.id, args: [{
+        taskId: task.id, projectId: project.id, title: task.title, prompt, base: 'main', target: 'main',
+        project: { repos: [repo], defaultBase: 'main', defaultTarget: 'main', remote: 'pr' }, githubPollMs: 10,
+      }],
+    });
+    return { task, handle };
+  }
+  /** Confirm, and landing finds the pull request conflicting with its target. */
+  async function confirmIntoConflict(handle: any) {
+    await expect.poll(async () => (await view(handle)).stage, { timeout: 30_000 }).toBe('review');
+    githubReadiness = { mergeable: 'CONFLICTING', mergeStateStatus: 'DIRTY' };
+    await handle.signal('confirm');
+  }
+  /** Commits what the turn wrote, as the agent on thesis #12 did (and pushed). */
+  const COMMIT = '@run (git rev-parse --git-dir >/dev/null 2>&1 && git add -A && git commit -qm "Resolve the conflict") || for d in */; do git -C "$d" add -A && git -C "$d" commit -qm "Resolve the conflict"; done';
+  /** Ends a turn without open_pr (the mock agent otherwise calls it), as thesis #12's did: `completed:false`. */
+  const NO_OPEN_PR = '@incomplete';
+  const parkedInDo = async (handle: any) => {
+    const current = await view(handle);
+    return `${current.stage}/${current.status}/${current.waitingFor?.kind ?? ''}`;
+  };
+
+  for (const scenario of ['started before #1119', 'started after #1119'] as const) {
+    it(`lands a conflict repair whose agent forgot open_pr, without asking again (run ${scenario})`, async () => {
+      const { task, handle } = await fairLandingTask(`repair-resubmits-${scenario.split(' ')[1]}`,
+        '@write proposal.md :: proposal\n@openpr', scenario === 'started before #1119' ? [EXPLICIT_ASKS, EXPLICIT_ASKS_LIVE] : []);
+      // Its Status card still says Working: a report would be held for that; a repair is not.
+      if (scenario === 'started after #1119')
+        await h.store.changeTodo(task.id, 'resolve', () => ({ id: 'resolve', title: 'Resolve the conflict', section: 'work',
+          owner: 'agent', status: 'working', done: false, createdBy: 'agent',
+          createdAt: Date.now(), updatedAt: Date.now(), changedAt: Date.now() }));
+      landingRepairTurn = `@write resolved.md :: resolved against the newest target\n${COMMIT}\n@say The pull request now merges cleanly; I rebuilt and ran the tests.\n${NO_OPEN_PR}`;
+      await confirmIntoConflict(handle);
+
+      expect(await handle.result()).toMatchObject({ stage: 'done' });
+      expect(await gitOrThrow(remoteBySlug.get(SLUG)!, ['show', 'main:resolved.md'])).toBe('resolved against the newest target');
+      const views = (await h.store.eventsSince(task.id, 0)).filter((event) => event.type === 'view.updated').map((event) => event.payload as any);
+      const landing = views.findIndex((payload) => payload.stage === 'merge');
+      expect(landing).toBeGreaterThan(0);
+      // After Confirm nobody was asked anything: no Review, no Needs input, no second repair turn.
+      expect(views.slice(landing).filter((payload) => payload.stage === 'review' || payload.waitingFor === 'human')).toEqual([]);
+      expect((await view(handle)).messages.filter((message: any) => /repair it against the newest target/.test(message.text))).toHaveLength(1);
+      expect(await markers(handle)).toContain(LANDING_REPAIR_RESUBMITS);
+      await replays(handle);
+    }, 180_000);
+  }
+
+  it('without the repair rule, the same run waits in Do for a person (the old behaviour, thesis #12)', async () => {
+    const { handle } = await fairLandingTask('repair-waits-before',
+      '@write proposal.md :: proposal\n@openpr', [EXPLICIT_ASKS, EXPLICIT_ASKS_LIVE, LANDING_REPAIR_RESUBMITS]);
+    landingRepairTurn = `@write resolved.md :: resolved\n${COMMIT}\n@say The pull request now merges cleanly.\n${NO_OPEN_PR}`;
+    await confirmIntoConflict(handle);
+    await expect.poll(() => parkedInDo(handle), { timeout: 30_000 }).toBe('do/waiting/human');
+    // Replayed on today's code, the old decision stands: no marker, same wait.
+    expect(await markers(handle)).not.toContain(LANDING_REPAIR_RESUBMITS);
+    await replays(handle);
+    await handle.signal('openPr');
+    expect(await handle.result()).toMatchObject({ stage: 'done' });
+  }, 180_000);
+
+  it('a conflict repair that ends with a question still waits for the answer', async () => {
+    const { handle } = await fairLandingTask('repair-asks',
+      '@write proposal.md :: proposal\n@openpr', [EXPLICIT_ASKS, EXPLICIT_ASKS_LIVE]);
+    landingRepairTurn = '@write resolved.md :: half resolved\n' + COMMIT + '\n@say Both sides changed the abstract. Which should I keep?\\n```form\\n{"label": "Keep which abstract?", "options": ["Master\'s", "This branch\'s"]}\\n```\n' + NO_OPEN_PR;
+    await confirmIntoConflict(handle);
+    await expect.poll(() => parkedInDo(handle), { timeout: 30_000 }).toBe('do/waiting/human');
+    expect((await view(handle)).landing).toMatchObject({ provider: 'ejected' });
+    await handle.signal('cancel');
+    await expect(handle.result()).resolves.toMatchObject({ stage: 'cancelled' });
+  }, 180_000);
+
+  it('a run begun before explicit asks sends a report turn to Review from its next turn on', async () => {
+    // Off at its start, as for every run begun before #1119 deployed.
+    const { handle } = await fairLandingTask('explicit-asks-live',
+      `@write report.md :: findings\n${COMMIT}\n@say I wrote up the findings in report.md.\n${NO_OPEN_PR}`, [EXPLICIT_ASKS]);
+    await expect.poll(async () => (await view(handle)).stage, { timeout: 30_000 }).toBe('review');
+    expect(await markers(handle)).toEqual(expect.arrayContaining([EXPLICIT_ASKS_LIVE]));
+    expect(await markers(handle)).not.toContain(EXPLICIT_ASKS);
+    await replays(handle);
+    await handle.signal('cancel');
+    await expect(handle.result()).resolves.toMatchObject({ stage: 'cancelled' });
+
+    // Before this change such a run parked the same turn in Do as Needs input.
+    const old = await fairLandingTask('explicit-asks-old',
+      `@write report.md :: findings\n${COMMIT}\n@say I wrote up the findings in report.md.\n${NO_OPEN_PR}`, [EXPLICIT_ASKS, EXPLICIT_ASKS_LIVE]);
+    await expect.poll(() => parkedInDo(old.handle), { timeout: 30_000 }).toBe('do/waiting/human');
+    await replays(old.handle);
+    await old.handle.signal('cancel');
+    await expect(old.handle.result()).resolves.toMatchObject({ stage: 'cancelled' });
+  }, 180_000);
 
   // #597, #553 and others (2026-10-10..11): the upgrade rehearsal failed on
   // master itself. Every open PR failed it too, and each woke its Do agent to

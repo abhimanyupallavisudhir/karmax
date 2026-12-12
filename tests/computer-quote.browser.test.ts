@@ -31,14 +31,14 @@ it('shows where the task would run and its price, follows the Computer and the c
   await ui.run(`
     S.meta = { ...(S.meta || {}), hosted: true };
     S.worldProviderConnections = ${CONNECTIONS};
-    fixture().innerHTML = '<div id="tf-page">' + computerBlockHtml('computer', undefined, { provider: 'any', flavor: 'headless', network: { unrestricted: true } }, { price: true })
+    fixture().innerHTML = '<div id="tf-page">' + computerBlockHtml('computer', undefined, { provider: 'any', flavor: 'headless', network: { unrestricted: true } })
       + computerQuoteHtml() + '</div>';
     window.quote = wireComputerQuote(document.getElementById('tf-page'), 'p1');
   `);
   const row = ui.page.locator('#tf-quote');
   await expect.poll(() => row.textContent()).toBe('Hetzner · 2 CPU · 4 GB · 20 GB disk · $0.085/h of credits');
-  expect(await row.getAttribute('title')).toBe('Chosen: cheapest that fits. At most $0.085/h of credits: it never runs on a dearer computer, '
-    + 'and waits instead. Next: AWS $0.194/h.');
+  expect(await row.getAttribute('title')).toBe('Chosen: cheapest that fits. An estimate as things stand, not a limit: '
+    + 'set a max price under More to cap it. Next: AWS $0.194/h.');
   // What Run sends: the quote on the line.
   expect(await ui.run('quote.forStart()')).toEqual({ provider: 'hetzner', priceMicrosPerHour: 85_000 });
   // Any change to the Computer asks again.
@@ -63,10 +63,14 @@ it('shows where the task would run and its price, follows the Computer and the c
   expect(await row.textContent()).toBe('Hetzner · 2 CPU · 4 GB · 20 GB disk · $0.12/h of credits');
   expect(await row.evaluate((el) => el.classList.contains('flash'))).toBe(true);
   expect(await ui.run('quote.forStart()')).toEqual({ provider: 'hetzner', priceMicrosPerHour: 120_000 });
-  // The max price field, under More, is the ceiling; cleared, it says so.
+  // Run never makes the quote a max price: that is only what is typed under More, shown beside it.
   await ui.page.locator('#fixture summary').click();
+  expect(await ui.page.locator('#fixture .cf-max-price').getAttribute('placeholder')).toBe('No limit');
+  expect(await ui.page.locator('#fixture .cf-price-chip').count()).toBe(0);
   await ui.page.locator('#fixture .cf-max-price').fill('0.2');
+  await ui.page.locator('#fixture .cf-max-price').dispatchEvent('change');
   expect(await ui.run(`computerOverride(document.querySelector('#fixture .computer-field'))`)).toEqual({ maxPriceMicrosPerHour: 200_000 });
+  expect(await ui.page.locator('#fixture .cf-price-chip').textContent()).toBe('· Max $0.20/h');
   expect(ui.errors).toEqual([]);
   await ui.close();
 });
@@ -93,6 +97,62 @@ it('says when a task would use its own account, wait, or find no computer, and o
   await ui.run(`document.getElementById('main').innerHTML = '<div class="wait-notice">Waiting for a machine' + fixesHtml(setupFixes("No computer this task can use costs up to $0.00/h. Waiting for one, or run on Hetzner (tavya's) at $0.085/h.", 'p1', 't1')) + '</div>'; installComputerPriceFix();`);
   await ui.page.getByRole('button', { name: 'Run on Hetzner at $0.085/h' }).click();
   await expect.poll(() => ui.calls.find((call) => call.path === '/api/tasks/t1/computer-price')?.body).toEqual({ maxPriceMicrosPerHour: 85_000 });
+  expect(ui.errors).toEqual([]);
+  await ui.close();
+});
+
+it('stops a task whose max price is below every computer that fits with one short line, the detail folded, and both ways out (pramana #230)', async () => {
+  const ui = await consolePage();
+  const said = "This task's max price, $0.332/h, is below every computer that can take it: the cheapest is Hetzner (tavya's) at $0.352/h "
+    + "for 8 CPU · 8 GB · 217 GB disk (the disk holds this project's data, 193 GB); 16 of its 20 CPUs in use. "
+    + "Run on Google Cloud (tavya's) at $0.536/h to start now, or allow $0.352/h to wait for Hetzner (tavya's).";
+  expect(await ui.run(`plainTaskError(${JSON.stringify(said)})`)).toMatchObject({
+    summary: 'Its max price ($0.332/h) is below every computer that can take it.', detail: said, generic: false });
+  expect(await ui.run(`setupFixes(${JSON.stringify(said)}, 'p1', 't1')`)).toEqual([
+    { label: 'Run on Google Cloud at $0.536/h', title: 'Let it cost up to $0.536 an hour of credits, and try now', action: { computerPrice: 536_000, taskId: 't1' } },
+    { label: 'Allow $0.352/h', title: 'Let it cost up to $0.352 an hour of credits: it waits for Hetzner to have room', action: { computerPrice: 352_000, taskId: 't1' } }]);
+  // Only the cheaper way when none with room is left; only the one way when the cheapest has room.
+  expect(await ui.run(`setupFixes("This task's max price, $0.33/h, is below every computer that can take it: the cheapest is Hetzner (tavya's) at $0.352/h; all 4 in use. Allow $0.352/h to wait for Hetzner (tavya's).", 'p1', 't1').map((fix) => fix.label)`))
+    .toEqual(['Allow $0.352/h']);
+  // A named provider's: said as what it costs.
+  expect((await ui.run<{ summary: string }>(`plainTaskError("This task's max price, $0.10/h, is below AWS (tavya's), the computer it names, at $0.19/h. Run on AWS (tavya's) at $0.19/h to start it, or change its Computer.")`)).summary)
+    .toBe('Its max price ($0.10/h) is below what AWS costs.');
+  // On the page: the short line, both buttons (the second quieter), the full text folded under Details; the second raises the price too.
+  await ui.run(`document.getElementById('main').innerHTML = taskErrorHtml(${JSON.stringify(said)}, 'p1', 't1'); installComputerPriceFix();`);
+  expect(await ui.page.locator('#main .msg-text').textContent()).toMatch(/^Its max price \(\$0\.332\/h\) is below every computer that can take it\.\s*Run on Google Cloud at \$0\.536\/h\s*Allow \$0\.352\/h$/);
+  expect(await ui.page.getByRole('button', { name: 'Allow $0.352/h' }).evaluate((el) => el.classList.contains('ghost'))).toBe(true);
+  expect(await ui.page.locator('#main .error-details pre').textContent()).toBe(said);
+  await ui.page.getByRole('button', { name: 'Allow $0.352/h' }).click();
+  await expect.poll(() => ui.calls.find((call) => call.path === '/api/tasks/t1/computer-price')?.body).toEqual({ maxPriceMicrosPerHour: 352_000 });
+  // The Parameters line of such a task: what it takes, the reason on hover.
+  expect(await ui.run(`computerQuoteView({ provider: 'any', funding: 'managed', reason: ${JSON.stringify(said)}, ceilingMicrosPerHour: 332000, minimumMicrosPerHour: 352000, next: [], rejected: [] })`))
+    .toEqual({ text: 'Max price too low · needs $0.352/h', state: 'unfit', tip: said });
+  expect(ui.errors).toEqual([]);
+  await ui.close();
+});
+
+it('says what the price button did: trying now, or saved and press Retry (pramana #230)', async () => {
+  // pramana #230's card, in the release-before-last's words: stopped on "No machine for a day".
+  const said = "No machine for a day: Every computer this task can use at up to $0.332/h is full (Hetzner (tavya's): $0.352/h, above $0.332/h). "
+    + "Waiting for one to free up, or run on Google Cloud (tavya's) at $0.536/h.";
+  let answer: Record<string, unknown> = { maxPriceMicrosPerHour: 536_000, applied: ['computer'], retried: true, retryAvailable: true };
+  const ui = await consolePage({ api: ({ path }) => path === '/api/tasks/t1/computer-price' ? answer : undefined });
+  const press = async () => {
+    await ui.run(`document.querySelectorAll('.toast').forEach((t) => t.remove());
+      document.getElementById('main').innerHTML = taskErrorHtml(${JSON.stringify(said)}, 'p1', 't1');`);
+    await ui.page.getByRole('button', { name: 'Run on Google Cloud at $0.536/h' }).click();
+    const shown = ui.page.locator('.toast span').first();
+    await expect.poll(() => shown.textContent()).not.toBeNull();
+    return shown.textContent();
+  };
+  await ui.run('installComputerPriceFix()');
+  expect(await press()).toBe('Up to $0.536/h: trying now');
+  expect(ui.calls.find((call) => call.path === '/api/tasks/t1/computer-price')?.body).toEqual({ maxPriceMicrosPerHour: 536_000 });
+  // Saved, but nothing tried it: the toast says what to press, never "trying now".
+  answer = { maxPriceMicrosPerHour: 536_000, applied: ['computer'], retried: false, retryAvailable: true };
+  expect(await press()).toBe('Up to $0.536/h saved. Press Retry to run it');
+  answer = { maxPriceMicrosPerHour: 536_000, applied: ['computer'], retried: false, retryAvailable: false };
+  expect(await press()).toBe('Up to $0.536/h saved');
   expect(ui.errors).toEqual([]);
   await ui.close();
 });

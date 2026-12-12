@@ -25,6 +25,14 @@ describe('console static assets', () => {
     expect(policy).toContain("default-src 'none'");
   });
 
+  it('lets pdf.js’s worker compile its image decoders and nothing more', () => {
+    const policy = staticAssetHeaders('/srv/krmax/web/vendor/pdfjs/pdf.worker.min.mjs')['content-security-policy'];
+    expect(policy).toBe("default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'");
+    // Only that file: the library and the viewer run under the console's policy.
+    expect(staticAssetHeaders('/srv/krmax/web/vendor/pdfjs/pdf.min.mjs')['content-security-policy']).toBeUndefined();
+    expect(staticAssetHeaders('/srv/krmax/web/pdf.worker.min.mjs')['content-security-policy']).toBeUndefined();
+  });
+
   it('changes the console revision when a deploy replaces app.js', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-static-revision-'));
     dirs.push(dir);

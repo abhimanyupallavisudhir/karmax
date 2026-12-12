@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import net from 'node:net';
 import { Pool } from 'pg';
-import { AsyncPostgres, DatabaseUnavailableError, keepLostConnectionsCaught } from '../src/store/async-sql.js';
+import { AsyncPostgres, DatabaseUnavailableError, keepLostConnectionsCaught, PatientPool } from '../src/store/async-sql.js';
 
 const url = process.env.KARMAX_TEST_POSTGRES_URL;
 describe.skipIf(!url)('native asynchronous PostgreSQL', () => {
@@ -125,13 +126,56 @@ describe('a database out of reach', () => {
   let db: AsyncPostgres;
   afterEach(async () => { await db?.close(); });
 
-  it('is DatabaseUnavailableError, keeping what the driver said', async () => {
-    db = new AsyncPostgres('postgres://nobody:nothing@127.0.0.1:1/none', { max: 1 });
+  it('is DatabaseUnavailableError, keeping what the driver said, once its wait is over', async () => {
+    db = new AsyncPostgres('postgres://nobody:nothing@127.0.0.1:1/none', { max: 1, reachWaitMs: 400 });
+    const started = Date.now();
     const refused = await db.query('SELECT 1').catch((error: unknown) => error);
+    expect(Date.now() - started).toBeGreaterThanOrEqual(300);
     expect(refused).toBeInstanceOf(DatabaseUnavailableError);
     expect(refused).toMatchObject({ name: 'DatabaseUnavailableError', status: 503, code: 'ECONNREFUSED' });
     expect((refused as Error).message).toMatch(/^database unavailable: .*ECONNREFUSED/);
     await expect(db.transaction(async () => db.query('SELECT 1'))).rejects.toBeInstanceOf(DatabaseUnavailableError);
+  });
+
+  // PostgreSQL restarting under the app (tavya-error 7d24bf3cfe971d6f): the
+  // statements that met it waited instead of failing. Its port is a proxy here,
+  // closed (connection refused, as while the server is down) until it opens.
+  it.skipIf(!url)('waits out a server that comes back, for statements and transactions alike', async () => {
+    const target = new URL(url!);
+    const proxy = net.createServer(client => {
+      const server = net.connect(Number(target.port || 5432), target.hostname);
+      client.pipe(server).pipe(client);
+      client.on('error', () => server.destroy()); server.on('error', () => client.destroy());
+    });
+    const port = await new Promise<number>(resolve => {
+      const probe = net.createServer().listen(0, '127.0.0.1', () => {
+        const { port } = probe.address() as net.AddressInfo; probe.close(() => resolve(port));
+      });
+    });
+    const through = new URL(url!); through.hostname = '127.0.0.1'; through.port = String(port);
+    db = new AsyncPostgres(through.href, { max: 2, reachWaitMs: 10_000 });
+    const identity = new PatientPool({ connectionString: through.href, max: 1, reachWaitMs: 10_000 });
+    try {
+      const started = Date.now();
+      const read = db.query('SELECT 1 AS one');
+      const written = db.transaction(async () => db.query('SELECT 2 AS two'));
+      const checkedOut = identity.connect();
+      const viaCallback = new Promise<unknown>((resolve, reject) =>
+        identity.query('SELECT 3 AS three', (error, result) => error ? reject(error) : resolve(result.rows)));
+      await new Promise(resolve => setTimeout(resolve, 700));
+      await new Promise<void>(resolve => proxy.listen(port, '127.0.0.1', resolve));
+      expect(await read).toEqual([{ one: 1 }]);
+      expect(await written).toEqual([{ two: 2 }]);
+      const client = await checkedOut;
+      expect((await client.query('SELECT 4 AS four')).rows).toEqual([{ four: 4 }]);
+      client.release();
+      expect(await viaCallback).toEqual([{ three: 3 }]);
+      expect(Date.now() - started).toBeGreaterThanOrEqual(700);
+    } finally {
+      await identity.end();
+      await db.close();
+      await new Promise(resolve => proxy.close(resolve));
+    }
   });
 
   it.skipIf(!url)('never ends the process when it goes away under a connection someone holds', async () => {

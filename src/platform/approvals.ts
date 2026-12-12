@@ -26,7 +26,7 @@ export interface ApprovalPlace {
 }
 export type ApprovalBound = (approval: Approval & { by: string }, place: ApprovalPlace) => Promise<boolean>;
 
-/** Per store: the people, Avatārs and tasks an approver can be are that store's. */
+/** Per store: the people, Authorizers and tasks an approver can be are that store's. */
 const bounds = new WeakMap<object, ApprovalBound>();
 
 /** Connect the live check for `store` (production: `connectLiveAuthority`); `undefined` disconnects it. */

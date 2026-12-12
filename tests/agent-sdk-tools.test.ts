@@ -149,6 +149,14 @@ describe('Claude Agent-SDK tool exposure (no drift)', () => {
     expect(SDK_CONTROL_TOOL_SCHEMAS.map((tool) => tool.name)).not.toContain('request_permission');
   });
 
+  it('accepts a numeric enum (metrics_report days) and refuses values outside it', () => {
+    const schema = TOOL_SCHEMAS.find((t) => t.name === 'metrics_report')!;
+    const obj = z.object(jsonSchemaToZodShape(z, schema.parameters));
+    expect(obj.safeParse({ organization_id: 'org_a', days: 30 }).success).toBe(true);
+    expect(obj.safeParse({ organization_id: 'org_a', days: 9 }).success).toBe(false);
+    expect(obj.safeParse({ organization_id: 'org_a', incidents: 'all' }).success).toBe(true);
+  });
+
   it('enforces the review caption limit in the Agent-SDK input shape', () => {
     const schema = TOOL_SCHEMAS.find((t) => t.name === 'create_review_info')!;
     const obj = z.object(jsonSchemaToZodShape(z, schema.parameters));

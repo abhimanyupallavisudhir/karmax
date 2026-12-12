@@ -392,7 +392,12 @@ export function nativeProviderDiagnostic(
   const messageStatus = message?.match(/\b(?:unexpected\s+)?status\s+([1-5]\d{2})\b/i)
     ?? message?.match(/\bhttp\s*([1-5]\d{2})\b/i);
   const parsedStatus = Number.isInteger(structuredStatus) ? structuredStatus : Number(messageStatus?.[1]);
-  const code = diagnosticText(first('code', 'errorCode', 'error_code', 'codexErrorInfo'), 120);
+  // Codex's CodexErrorInfo is a tagged enum: a unit variant is a string, any
+  // other `{ variant: {...} }`, named by its variant (tavya-error
+  // 04bd4b786b22c16b read "[object Object]"). Any other object names nothing.
+  const rawCode = first('code', 'errorCode', 'error_code', 'codexErrorInfo');
+  const variants = rawCode && typeof rawCode === 'object' && !Array.isArray(rawCode) ? Object.keys(rawCode) : undefined;
+  const code = diagnosticText(variants ? (variants.length === 1 ? variants[0] : undefined) : rawCode, 120);
   const requestId = diagnosticText(first('request_id', 'requestId', 'xRequestId', 'x-request-id'), 200)
     ?? diagnosticText(message?.match(/\brequest[ _-]?id\s*:\s*([A-Za-z0-9._-]+)/i)?.[1], 200);
   const model = diagnosticText(context.model, 160);
@@ -791,6 +796,11 @@ export function classifyLimitError(message: string, options: LimitClassifierOpti
   // Machine codes and stable protocol statuses remain authoritative.
   const credential = /invalid_api_key|invalid x-api-key|\b401\b|unauthorized|access denied/.test(lc);
   const hardCode = /insufficient_quota|exceeded your current quota|payment required|\b402\b/.test(lc);
+  // A customer-set API spend limit (an API key's, project's or organization's)
+  // ends only when a person raises it: Codex's CodexErrorInfo and message since
+  // 0.172.0 (#62329), and OpenAI's own codes. New histories only, like below.
+  const spendLimit = !options.legacy
+    && /(?:api_?key|project|organization)_?spend_?limit_?exceeded|has reached its spend limit/.test(lc);
 
   // Stable human phrases retained for compatibility with old workflow histories and
   // with providers (notably subscription CLIs) that expose no machine error code.
@@ -819,7 +829,7 @@ export function classifyLimitError(message: string, options: LimitClassifierOpti
       /(?:no|zero|0)\s+credits?\s+(?:left|remaining|available)/.test(lc) ||
       /not enough\s+(?:usage\s+)?credits?/.test(lc));
 
-  const hard = credential || hardCode || knownHardCredit || semanticHardCredit;
+  const hard = credential || hardCode || spendLimit || knownHardCredit || semanticHardCredit;
   const limited = hard || knownLimit || semanticLimit;
   if (!limited) return { limited: false };
   if (hard) return { limited: true, hard: true, kind: credential ? 'credential' : 'quota' };

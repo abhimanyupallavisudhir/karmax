@@ -3,6 +3,8 @@ import { loadModel, schedulingPriority, type ModelSource, type SchedulingModel }
 import { pruneOrders, type OrderConstraint } from './order.js';
 import { DEFAULT_SCHEDULING, schedule, type LoginState, type QueueStatus, type TreeState, type TurnRequest } from './policy.js';
 import { SizeModel } from './size-model.js';
+import { meterKey, type SessionMeter } from '../domain/long-running.js';
+import { MAIN_AGENT } from '../domain/participants.js';
 import { kvJson, kvUpdate, loginWindows, orderKey, queueKey, runNowKey, treeKey, type RunNow, type TreeLedger } from './state.js';
 
 /**
@@ -28,7 +30,9 @@ export interface PlanInput {
   queue: { taskId: string; turnId: string; provider?: string; allowed?: string[] }[];
   granted: { taskId: string; turnId: string; accountId: string; grantedAt?: number }[];
 }
-export interface PlanHold { taskId: string; turnId: string; status: Exclude<QueueStatus, 'admit'>; until?: number }
+export interface PlanHold { taskId: string; turnId: string; status: Exclude<QueueStatus, 'admit'>; until?: number;
+  /** Held, and `until` is when a login out of quota now resets: it can start there then. */
+  untilReset?: true }
 export interface PlanOutput {
   grants: { taskId: string; turnId: string; accountId: string }[];
   holds: PlanHold[];
@@ -47,8 +51,8 @@ export const YIELD_AFTER_MS = 10 * 60_000;
 export interface QueueSnapshot {
   at: number;
   running: { taskId: string; turnId: string; root: string; accountId: string; grantedAt?: number }[];
-  waiting: { taskId: string; turnId: string; root: string; status: QueueStatus; until?: number; accountId?: string; placed?: boolean;
-    runNow?: boolean; priority: string }[];
+  waiting: { taskId: string; turnId: string; root: string; status: QueueStatus; until?: number; untilReset?: true; accountId?: string;
+    placed?: boolean; runNow?: boolean; priority: string }[];
   prices: Record<string, { session: number; week: number }>;
 }
 
@@ -149,8 +153,16 @@ async function planOrganization(store: PlannerStore, org: string, part: { queue:
       ...(blocked !== undefined ? { blockedUntil: blocked } : {}) });
   }
 
-  const requests: TurnRequest[] = part.queue.map((q, i) => ({ id: `${q.taskId}\u0000${q.turnId}`, treeId: root(q.taskId), taskId: q.taskId,
-    requestedAt: now - (part.queue.length - i) * 1e-6, logins: allowedFor(q) }));
+  // The login each waiting task's agent session is on (its Do session's meter,
+  // written after every Do turn): kept there while that login can take it.
+  const sessionLogins = new Map<string, string | undefined>();
+  for (const id of new Set(part.queue.map((q) => q.taskId)))
+    sessionLogins.set(id, (await kvJson<Pick<SessionMeter, 'login'>>(store, meterKey(id, MAIN_AGENT)).catch(() => undefined))?.login);
+  const requests: TurnRequest[] = part.queue.map((q, i) => {
+    const sessionLogin = sessionLogins.get(q.taskId);
+    return { id: `${q.taskId}\u0000${q.turnId}`, treeId: root(q.taskId), taskId: q.taskId,
+      requestedAt: now - (part.queue.length - i) * 1e-6, logins: allowedFor(q), ...(sessionLogin ? { sessionLogin } : {}) };
+  });
   const { order, runNow } = await manualChoices(store, org);
   for (const tree of trees) if (runNow.has(tree.id)) tree.runNow = true;
   const forecast = { arrivals: model ? ArrivalForecast.from(model.forecast) : new ArrivalForecast(), size, burnRate: defaultBurn,
@@ -160,7 +172,8 @@ async function planOrganization(store: PlannerStore, org: string, part: { queue:
   const split = (id: string) => { const [taskId, turnId] = id.split('\u0000') as [string, string]; return { taskId, turnId }; };
   const grants = result.admissions.map((a) => ({ ...split(a.requestId), accountId: a.loginId }));
   const holds: PlanHold[] = result.queue.filter((e) => e.status !== 'admit')
-    .map((e) => ({ ...split(e.requestId), status: e.status as PlanHold['status'], ...(e.until !== undefined ? { until: Math.round(e.until * 60_000) } : {}) }));
+    .map((e) => ({ ...split(e.requestId), status: e.status as PlanHold['status'], ...(e.until !== undefined ? { until: Math.round(e.until * 60_000) } : {}),
+      ...(e.untilReset ? { untilReset: true as const } : {}) }));
   // Ask the least important long-running turns to pause for far more important blocked work.
   const yields: { taskId: string; turnId: string }[] = [];
   const asked = new Set<string>();
@@ -183,7 +196,8 @@ async function planOrganization(store: PlannerStore, org: string, part: { queue:
       ...(g.grantedAt ? { grantedAt: g.grantedAt } : {}) })),
     waiting: result.queue.map((e) => ({ ...split(e.requestId), root: e.treeId, status: e.status,
       priority: trees.find((t) => t.id === e.treeId)!.priority,
-      ...(e.until !== undefined ? { until: Math.round(e.until * 60_000) } : {}), ...(e.loginId ? { accountId: e.loginId } : {}),
+      ...(e.until !== undefined ? { until: Math.round(e.until * 60_000) } : {}), ...(e.untilReset ? { untilReset: true as const } : {}),
+      ...(e.loginId ? { accountId: e.loginId } : {}),
       ...(e.placed ? { placed: true } : {}), ...(runNow.has(e.treeId) ? { runNow: true } : {}) })),
     prices: result.prices,
   };

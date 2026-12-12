@@ -26,6 +26,21 @@ active tenants) and its cause. Each run has a directory `load-<label>-<date>/`:
   `sut-setup.log`, `world-prepare.log`, `world-setup.log`, `driver.log`, `containers-at-end.txt`,
   `sandboxes-at-end.txt` and `kernel-oom.txt`.
 
+## Share guard (tests/share-guard.test.ts)
+
+[share-guard-2026-12-10.json](share-guard-2026-12-10.json): what an open in a guarded data folder costs
+(wiki `planned/concurrent-agents` § Decided 4, part C) — 37.3 µs against 1.1 µs unguarded on an E2B
+sandbox, of which ~33 µs is the kernel's permission round trip itself.
+
+## Dictation latency (tests/server-dictation.browser.test.ts § latency)
+
+`dictation-latency-<date>.json`: from the end of a spoken phrase to its words in the field, on an emulated Pixel 7
+throttled as Lighthouse's mobile profile (CPU 4×, 150 ms RTT, 1.6/0.75 Mb/s), the provider stubbed to answer in
+250 ms; split into the pause and encoding, the request and drawing, at a 700 ms and a 500 ms phrase-ending pause
+(`KARMAX_DICTATION_LATENCY=1`). Wiki `features/push-and-voice` § Which recognizer.
+
+- [dictation-latency-2026-12-10.json](dictation-latency-2026-12-10.json) — median 1.13 s at 700 ms, 0.97 s at 500 ms (task #1384).
+
 ## Ready images (tests/ready-image-live.test.ts)
 
 `ready-image-live-<MB>mb-<date>.json`: a project's image built on the real E2B (this repository, tavya's install
@@ -40,6 +55,39 @@ an image is a revision-pinned template; a world of another CPU/memory from it to
 
 - [ready-image-live-agent37-0mb-2026-12-04.json](ready-image-live-agent37-0mb-2026-12-04.json) — no project data, one start each way (task #1232).
 - [ready-image-live-agent37-8192mb-2026-12-04.json](ready-image-live-agent37-8192mb-2026-12-04.json) — 8 GB of project data, three starts each way, then a data change (task #1232).
+
+## Long-running mode (tests/long-running-live.test.ts)
+
+`long-running-live-<harness>-<model>-<date>.json`: the real Claude Code or Codex app-server, through OpenRouter. A rule
+given only in conversation, then a person switching long-running mode on mid-session, then a lost session (no upkeep
+step). Each holds the Notes the switch turn wrote, what every turn was handed, the fresh session's answer, the
+renewal and the cost. Wiki `features/long-running` § What agents are told: live check (task #1256).
+
+- [long-running-live-claude-claude-opus-5-5-2026-12-04.json](long-running-live-claude-claude-opus-5-5-2026-12-04.json) — passed, $0.81.
+- [long-running-live-claude-claude-sonnet-5-5-2026-12-04.json](long-running-live-claude-claude-sonnet-5-5-2026-12-04.json) — passed, $0.23.
+- [long-running-live-codex-gpt-6.2-sol-2026-12-04.json](long-running-live-codex-gpt-6.2-sol-2026-12-04.json) — kept the rule; its answer moved the day without saying "Friday" (the check now accepts that).
+- [long-running-live-codex-gpt-6.2-sol-2026-12-04-run3.json](long-running-live-codex-gpt-6.2-sol-2026-12-04-run3.json) — failed: the rule went to the Status card, whose `update_status` call failed.
+- [long-running-live-before-claude-2026-12-04.json](long-running-live-before-claude-2026-12-04.json) and [long-running-live-before-codex-2026-12-04.json](long-running-live-before-codex-2026-12-04.json) — the same test on master before #1256 (control): nothing written on the switch turn.
+
+## Long-running mode for agents called in (tests/called-in-long-running-live.test.ts)
+
+`called-in-long-running-live-<harness>-<model>-<date>.json`: the real Claude Code or Codex app-server, through
+OpenRouter, as Agent 1 called in with @. A rule given only in conversation, 87.5k characters of pasted background, a
+mid-session switch, then a size renewal; the fresh session's answer and its cost against a replay of the whole
+conversation (what a lost called-in session, or a Codex one on another login, got before). Wiki `features/long-running`
+§ Agents called in (task #1392).
+
+- [called-in-long-running-live-claude-claude-sonnet-5-5-2026-12-11.json](called-in-long-running-live-claude-claude-sonnet-5-5-2026-12-11.json) — passed; fresh $0.049 vs replay $0.104.
+- [called-in-long-running-live-codex-gpt-6.2-sol-2026-12-11.json](called-in-long-running-live-codex-gpt-6.2-sol-2026-12-11.json) — passed; fresh $0.049 vs replay $0.093.
+
+## Long-running mode on a Claude API key (tests/long-running-api-key-live.test.ts)
+
+`long-running-api-key-live-<date>.json`: the same five-turn conversation (turn 1 reads a ~28k-token document,
+turns 2–5 each ask one fact from it) on the real Messages API, resumed from the prompt cache (what ships) and
+briefed afresh every turn, with every request's usage (cache writes by TTL) and list-price cost. Wiki
+`features/long-running` § Claude on an API key.
+
+- [long-running-api-key-live-2026-12-05.json](long-running-api-key-live-2026-12-05.json) — `claude-opus-5-5`, effort medium: $0.021 vs $0.39 a turn after the first (task #1258).
 
 ## Generated reports
 
@@ -104,3 +152,9 @@ the conversation on every publication, and in 2.8 s after the fix. The committed
 fixture `tests/fixtures/history-long-v1_30-prechange.json.gz` (3,961 events)
 went from 11.6 s to 2.1 s; `tests/replay-time.test.ts` bounds it. Read in the
 wiki's `ops/performance-history`, "Replay time".
+
+## Data sync (resource-sync-*)
+
+`resource-sync-400k-2026-12-07.json`: `scripts/bench-resource-sync.ts` on 400k files, master `e703c76b` against
+fast sync (task #1293): "Bringing in sub-tasks' data" 263.5 → 67.6 s, "Bringing in newer data" for an untouched copy
+286.1 → 1.5 s. Wiki `features/resource-storage` § Fast sync, `reviews/2026-12-07-data-sync`.

@@ -4,7 +4,7 @@ import { applyComputer, normalizeComputer, withoutCheckoutsIfComputerless } from
 import { WorkflowManifest } from '../contrib/manifests.js';
 import { expandPath } from '../util/expand.js';
 import { RESOLVE_AGENT_ENABLED } from '../config/features.js';
-import { COMMON_SETTINGS_WORKFLOW, isWorkflowSettings, splitSharedSettings } from '../domain/shared-settings.js';
+import { COMMON_SETTINGS_WORKFLOW, SETTINGS_OWNED_PROJECT_CONFIG, isWorkflowSettings, splitSharedSettings } from '../domain/shared-settings.js';
 
 /**
  * Parameter resolution + assembly (SPEC §10.4). A single declared FieldSpec
@@ -290,8 +290,9 @@ export async function projectSettingsFor(
   if (c.defaultTarget) derived.target = c.defaultTarget;
   if (c.repos?.length) derived.repos = c.repos;
   if (c.copyGlobs?.length) derived.copyGlobs = c.copyGlobs;
-  // The deprecated openGithubPr flag surfaces as its successor (PLAN-git-config §5).
-  if (c.remote ?? c.openGithubPr) derived.remote = c.remote ?? 'pr';
+  // Remote policy and landing authority are never derived: a config holds
+  // neither since task #1323 (SETTINGS_OWNED_PROJECT_CONFIG; its migration
+  // moved a row-less project's `remote` into its row).
   if (c.gitProfile) derived.gitProfile = c.gitProfile;
   return derived;
 }
@@ -312,12 +313,13 @@ export async function globalSettingsFor(
   return (await withCommon(getSettings, 'global', workflow)) ?? {};
 }
 
-/** When project settings are saved, mirror bound-project fields into ProjectConfig (back-compat). */
+/** When project settings are saved, mirror bound-project fields into ProjectConfig (back-compat).
+ * Settings-owned fields are not mirrored: the settings row is their only home. */
 export function settingsToProjectConfig(manifest: WorkflowManifest, values: ValueMap): Partial<ProjectConfig> {
   const cfg: Partial<ProjectConfig> = {};
   for (const f of manifest.params) {
     const v = values[f.name];
-    if (v === undefined) continue;
+    if (v === undefined || (SETTINGS_OWNED_PROJECT_CONFIG as readonly string[]).includes(f.name)) continue;
     if (f.name === 'base') cfg.defaultBase = String(v);
     else if (f.name === 'target') cfg.defaultTarget = String(v);
     else if (f.bind === 'project') (cfg as any)[f.name] = f.type === 'list' ? expandList(f.name, toList(v)) : v;

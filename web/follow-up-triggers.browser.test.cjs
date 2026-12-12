@@ -26,7 +26,8 @@ const root = __dirname;
         const list = p.match(/^\/api\/tasks\/(run|done)\/follow-up-triggers$/);
         const task = p.match(/^\/api\/tasks\/(run|done)$/);
         const t = { run: running, done }[(params || list || task)?.[1]];
-        if (params) {
+        if (params && route.request().method() === 'GET') data = {};
+        else if (params) {
           const patch = route.request().postDataJSON().params;
           patches.push({ task: params[1], patch });
           t.params.followUpTriggers = patch.followUpTriggers.map((x, i) => ({ id: x.id || `new${i}`, ...x }));

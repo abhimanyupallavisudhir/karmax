@@ -162,7 +162,9 @@ function treeEntries(stdout: string): SnapshotEntry[] {
 }
 export interface Repository { attachment: ResourceAttachment; storageLocationId?: string; name: string }
 
-export interface ChangeSet { files: Map<string, '+' | 'M' | '-'>; removedDirectories: string[]; addedDirectories: string[] }
+export interface ChangeSet { files: Map<string, '+' | 'M' | '-'>; removedDirectories: string[]; addedDirectories: string[];
+  /** Bytes of content `to` adds (restic's count of new blobs): about what restoring its changes writes. */
+  bytes?: number }
 
 export interface ResticProgress { files: number; totalFiles: number; bytes: number; totalBytes: number }
 export interface ResticCapture { snapshot: string; files: number; bytes: number; added: number }
@@ -411,7 +413,9 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
    */
   async restoreMany(world: World, items: RestoreItem[], options: { key: string; hostConcurrency: number;
     checkContinue?: () => Promise<void>; started(index: number, at: number): Promise<void>;
-    finished(index: number, tookMs: number, error?: Error): Promise<void>; progress?: () => void }): Promise<void> {
+    finished(index: number, tookMs: number, error?: Error): Promise<void>;
+    /** `reached`: how many bytes of item `index` are restored, when a status line says. */
+    progress?: (reached?: { index: number; bytes: number }) => void }): Promise<void> {
     if (!items.length) return;
     if (!isRemoteWorldKind(world.handle.kind)) {
       await forEachConcurrent(items.map((item, index) => ({ item, index })), async ({ item, index }) => {
@@ -472,7 +476,7 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
         if (!status) continue;
         const i = Number(match![1]);
         const value = status.bytes + status.files;
-        if (value > (reached.get(i) ?? -1)) { reached.set(i, value); options.progress?.(); }
+        if (value > (reached.get(i) ?? -1)) { reached.set(i, value); options.progress?.({ index: i, bytes: status.bytes }); }
       }
     };
     let first: Error | undefined;
@@ -763,9 +767,11 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
     }
     const run = await this.onHost(attachment, 'read', false, ['diff', '--json', '--no-lock', from, to], { key: 'host' });
     if (run.code !== 0) throw resticFailure(run, 'comparing versions of the resource');
+    let bytes: number | undefined;
     for (const line of run.stdout.split('\n')) {
       if (!line.startsWith('{')) continue;
       const entry = JSON.parse(line);
+      if (entry.message_type === 'statistics') { bytes = Number(entry.added?.bytes ?? 0) || 0; continue; }
       if (entry.message_type !== 'change') continue;
       const modifier = String(entry.modifier ?? '');
       const relative = String(entry.path).replace(/^\/+/, '');
@@ -778,7 +784,7 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
       else if (modifier.includes('-')) files.set(relative, '-');
       else if (/[MT]/.test(modifier)) files.set(relative, 'M');
     }
-    return { files, removedDirectories, addedDirectories };
+    return { files, removedDirectories, addedDirectories, ...(bytes !== undefined ? { bytes } : {}) };
   }
 
   /** Make `paths` of a directory-shaped `place` what they are in `snapshot`,
@@ -1531,7 +1537,9 @@ function captureOf(stdout: string, dryRun = false): ResticCapture {
 }
 
 function progressOf(line: string): ResticProgress | undefined {
-  if (!line.startsWith('{"message_type":"status"')) return undefined;
+  // A restore's summary is its last figures: a short one prints no status at all.
+  const summary = line.startsWith('{"message_type":"summary"') && line.includes('"files_restored"');
+  if (!summary && !line.startsWith('{"message_type":"status"')) return undefined;
   try {
     const status = JSON.parse(line);
     return { files: Number(status.files_done ?? status.files_restored ?? 0), totalFiles: Number(status.total_files ?? 0),

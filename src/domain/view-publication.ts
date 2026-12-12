@@ -1,4 +1,4 @@
-import type { Message, TaskView } from './types.js';
+import type { Message, TaskParticipant, TaskView } from './types.js';
 
 export type ViewConversation = Pick<TaskView, 'messages' | 'transcripts'>;
 export type PublishedView = Omit<TaskView, 'messages' | 'transcripts'> & Partial<ViewConversation>
@@ -67,7 +67,7 @@ export function conversationPage(conversation: ViewConversation, offset: number,
 
 export type ConversationPublisher = ((view: TaskView) => Promise<void>) & {
   /** How `messages` extends the last acknowledged snapshot, when it does. */
-  turnBase(messages: Message[], role: string): { base?: TurnConversationBase; messages: Message[] };
+  turnBase(messages: Message[], role: string, holder?: string): { base?: TurnConversationBase; messages: Message[] };
   /** The acknowledged snapshot's reference, if it is exactly this conversation. */
   acknowledges(view: ViewConversation): string | undefined;
   /** Adopt a snapshot acknowledged by an earlier run of the same task. */
@@ -200,11 +200,12 @@ export function conversationPublisher(
     previous = { key, reference, print };
   };
   return Object.assign(publish, {
-    turnBase(messages: Message[], role: string) {
+    turnBase(messages: Message[], role: string, holder: string = role) {
       const count = previous ? printedPrefix(printedTranscript(previous.print, role), messages.map(fingerprint)) : 0;
-      // A role runs one turn at a time: its next turn releases this base.
-      if (count && previous) turnBases.set(role, previous.reference);
-      else turnBases.delete(role);
+      // A holder (a role, or a concurrent agent) runs one turn at a time: its
+      // next turn releases this base.
+      if (count && previous) turnBases.set(holder, previous.reference);
+      else turnBases.delete(holder);
       return count && previous
         ? { base: { reference: previous.reference, role, count }, messages: messages.slice(count) }
         : { messages };
@@ -223,19 +224,31 @@ export function conversationPublisher(
 /** Only lifecycle routing/state crosses the maintenance activity boundary. */
 export type LifecyclePublication = Pick<TaskView, 'world' | 'stage' | 'status' | 'waitingFor' | 'updatedAt'> & {
   state: { recoveryWorld?: unknown };
+  /** Agents waiting on their own jobs (software-dev-participant-waits-v1). */
+  participants?: Array<Pick<TaskParticipant, 'key' | 'waitingFor'>>;
 };
 
 export function lifecyclePublication(view: PublishedView): LifecyclePublication {
+  const watching = (view.participants ?? []).filter((p) => p.waitingFor?.jobs?.length)
+    .map(({ key, waitingFor }) => ({ key, waitingFor }));
   return { world: view.world, stage: view.stage, status: view.status,
     waitingFor: view.waitingFor, updatedAt: view.updatedAt,
-    state: { recoveryWorld: view.state?.recoveryWorld } };
+    state: { recoveryWorld: view.state?.recoveryWorld },
+    ...(watching.length ? { participants: watching } : {}) };
 }
 
 /** The payload of a `view.updated` event: the task lifecycle feed that
  * dependency triggers, the inbox, completion stamps, collaboration requests
  * and live consoles follow. One builder, so every writer reports alike. */
-export function lifecycleEventPayload(view: Pick<TaskView, 'stage' | 'status' | 'waitingFor' | 'agentTurn'>) {
+export function lifecycleEventPayload(view: Pick<TaskView, 'stage' | 'status' | 'waitingFor' | 'agentTurn'> & Partial<Pick<TaskView, 'error'>>) {
+  // Why people are asked, and what stopped a task that waits on them: what
+  // the attention record reads (wiki features/attention). Only when present,
+  // so a payload that says nothing new is the same as before.
+  const reason = view.waitingFor?.kind === 'human' ? view.waitingFor.reason : undefined;
+  const stopped = view.status === 'failed' || view.status === 'blocked' || reason === 'error';
   return {
+    ...(reason ? { waitingReason: reason } : {}),
+    ...(stopped && view.error ? { error: String(view.error).slice(0, 300) } : {}),
     stage: view.stage,
     status: view.status,
     waitingFor: view.waitingFor?.kind ?? null,
@@ -253,14 +266,17 @@ export function lifecycleEventPayload(view: Pick<TaskView, 'stage' | 'status' | 
 }
 
 /** A wait on durable jobs needs its world running: parking would freeze them.
- * `job` waits before `jobs` was recorded still say so by their kind. */
-export function watchesJobs(view: Pick<TaskView, 'waitingFor'>): boolean {
-  return view.waitingFor?.kind === 'job' || Boolean(view.waitingFor?.jobs?.length);
+ * `job` waits before `jobs` was recorded still say so by their kind. Any of
+ * the task's agents may be waiting on its own jobs while the task waits on
+ * something else (software-dev-participant-waits-v1). */
+export function watchesJobs(view: Pick<TaskView, 'waitingFor'> & { participants?: Array<Pick<TaskParticipant, 'waitingFor'>> }): boolean {
+  return view.waitingFor?.kind === 'job' || Boolean(view.waitingFor?.jobs?.length)
+    || Boolean(view.participants?.some((p) => p.waitingFor?.kind === 'job' || p.waitingFor?.jobs?.length));
 }
 
 /** Whether a task in this state leaves its world idle: waiting, with no turn
- * about to run in it and no job of its agent's running there. */
-export function leavesWorldIdle(view: Pick<TaskView, 'status' | 'waitingFor'>): boolean {
+ * about to run in it and no job of its agents' running there. */
+export function leavesWorldIdle(view: Pick<TaskView, 'status' | 'waitingFor'> & { participants?: Array<Pick<TaskParticipant, 'waitingFor'>> }): boolean {
   return (view.status === 'waiting' || view.status === 'blocked') && !hasLiveWorldWork(view) && !watchesJobs(view);
 }
 

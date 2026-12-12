@@ -24,6 +24,7 @@ describe('console links', () => {
 
   it('name a task by its number, and spell out only a chosen tab and another attempt', () => {
     expect(taskPath({ id: 'task_1', num: 12 }, project, organization, 'parameters')).toBe('/acme/web-site/tasks/12/parameters');
+    expect(taskPath({ id: 'task_1', num: 12 }, project, organization, 'status')).toBe('/acme/web-site/tasks/12/status');
     expect(taskPath({ id: 'task_1', num: 12, attempt: 2 }, project, organization, 'timing')).toBe('/acme/web-site/tasks/12/timing?attempt=2');
     expect(taskPath({ id: 'task_1', attempt: 2 }, project, organization)).toBe('/acme/web-site/tasks/task_1');
   });
@@ -33,7 +34,7 @@ describe('console links', () => {
     const source = app.match(/^function taskAddress\([\s\S]*?^}/m)![0];
     const taskAddress = Function(`${source}; return taskAddress;`)() as (base: string, task: object, tab?: string) => string;
     for (const task of [{ id: 'task_1', num: 12 }, { id: 'task_1', num: 12, attempt: 2 }, { id: 'task_1' }, { id: 'task_1', attempt: 2 }])
-      for (const tab of [undefined, 'parameters', 'timing'] as const)
+      for (const tab of [undefined, 'status', 'parameters', 'timing'] as const)
         expect(taskAddress('/acme/web-site', task, tab)).toBe(taskPath(task, project, organization, tab));
     expect(taskAddress('/acme/web-site', { num: 12 }, 'checkin')).toBe('/acme/web-site/tasks/12');
     // A message on a task's page (wiki features/bookmarks), as the console builds and reads it.

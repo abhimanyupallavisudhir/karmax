@@ -36,7 +36,18 @@ export function flagTermsTip(flag: Pick<FeatureFlag, 'terms'>): string | undefin
  * organization it appears nowhere there, and its logins and keys run nothing
  * (provider-registry.ts `planFlag`).
  */
+/** Concurrent agents' flag (wiki planned/concurrent-agents). */
+export const CONCURRENT_AGENTS_FLAG = 'concurrent-agents';
+
 export const FEATURE_FLAGS: Record<string, FeatureFlag> = {
+  // Agents of one task work at the same time (wiki planned/concurrent-agents).
+  // Read when a run starts (api.ts): a run keeps the mode it started in.
+  'concurrent-agents': {
+    title: 'Agents work at the same time',
+    description: 'Agents you call into a task start at once, each in its own copy of the code, instead of waiting for each other; their work comes back into the task when they finish.',
+    // Early access only (CEO, 2026-12-09), after the end-to-end test (tests/concurrent-agents-e2e.test.ts).
+    stage: 'early',
+  },
   // New tasks start from their project's ready image (wiki features/ready-images).
   'ready-images': {
     title: 'Ready images',

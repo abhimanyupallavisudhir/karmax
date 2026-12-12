@@ -21,7 +21,7 @@ const panel = source.slice(source.indexOf('async function hydrateNativeConnectio
       const beginAsyncElementRender = el => () => el.isConnected;
       const toast = message => {throw new Error(message);};
       const paneError = (_,error) => {throw error;};
-      const avatarDecisionHtml = () => ''; // (connection rows' Avatār chip: web/avatar-decision.test.cjs)
+      const avatarDecisionHtml = () => ''; // (connection rows' Authorizer chip: web/avatar-decision.test.cjs)
       const mayRequest = async () => true; // the gate lets this reader add a server (web/console-control-flags.test.cjs)
       let saved = [], failComposio = true, account; window.failComposio = true; window.requests = [];
       async function api(url, options={}) {

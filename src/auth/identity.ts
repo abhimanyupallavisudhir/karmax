@@ -1,12 +1,13 @@
 import { noteExternalEffect } from '../store/transaction-effects.js';
 import { identitySqliteDatabase } from '../store/identity-sqlite.js';
-import { keepLostConnectionsCaught } from '../store/async-sql.js';
+import { keepLostConnectionsCaught, PatientPool } from '../store/async-sql.js';
 import { betterAuth } from 'better-auth';
 import { admin, genericOAuth } from 'better-auth/plugins';
 import { createAuthEndpoint } from 'better-auth/api';
 import { setSessionCookie } from 'better-auth/cookies';
 import { getMigrations } from 'better-auth/db/migration';
-import { Pool } from 'pg';
+import { symmetricDecrypt, symmetricEncrypt } from 'better-auth/crypto';
+import type { Pool } from 'pg';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -48,6 +49,11 @@ export function emailHtml(heading: string, body: string, cta: string, url: strin
   <p style="font-size:12px;color:#888;line-height:1.5;margin:0 0 8px">Or paste this link into your browser:<br><a href="${esc(url)}" style="color:#666;word-break:break-all">${esc(url)}</a></p>
   <p style="font-size:12px;color:#888;line-height:1.5;margin:16px 0 0">${esc(footer)}</p>
 </div>`;
+}
+
+/** Better Auth's own test for a stored OAuth token it encrypted (src/oauth2/utils.ts). */
+function likelyEncryptedToken(token: string): boolean {
+  return token.startsWith('$ba$') || (token.length % 2 === 0 && /^[0-9a-f]+$/i.test(token));
 }
 
 function secretFor(dbFile: string, supplied?: string): string {
@@ -130,6 +136,8 @@ const appSessionPlugin = {
 export class IdentityService {
    auth!: any;
   private db!: SqlDatabase;
+  /** Better Auth's secret: it signs sessions and encrypts stored OAuth tokens. */
+  private authSecret!: string;
   private sqlite?: ReturnType<typeof identitySqliteDatabase>;
   private pool?: Pool;
   migration?: SqliteImportResult;
@@ -246,7 +254,8 @@ export class IdentityService {
   private async initialize(dbFile: string, opts: IdentityOptions = {}) {
 
     this.db = openSqlDatabase(opts.databaseUrl ?? dbFile);
-    this.pool = opts.databaseUrl ? new Pool({ connectionString: opts.databaseUrl, application_name: 'karmax' }) : undefined;
+    // Its sign-ins wait out a PostgreSQL restart like the store's statements do.
+    this.pool = opts.databaseUrl ? new PatientPool({ connectionString: opts.databaseUrl, application_name: 'karmax' }) : undefined;
     // A PostgreSQL restart or idle kill ends pooled connections; without a
     // listener that 'error' event crashes the process (DB-18). The pool
     // replaces the connection on the next query.
@@ -281,14 +290,19 @@ export class IdentityService {
         disableDefaultScope: opts.github.app === true,
       } } : {}),
     };
+    const authSecret = secretFor(dbFile, opts.secret);
+    this.authSecret = authSecret;
     const adoptGithubAuthorization = async (account: Record<string, any>) => {
       if (account.providerId !== 'github' || !account.accessToken || !opts.github?.onAuthorization) return;
       try {
+        // Stored encrypted (SS-5); the personal connection keeps its own copy in the vault.
+        const clear = async (token: unknown) => likelyEncryptedToken(String(token))
+          ? symmetricDecrypt({ key: authSecret, data: String(token) }) : String(token);
         await opts.github.onAuthorization({
           userId: String(account.userId),
           accountId: String(account.accountId),
-          accessToken: String(account.accessToken),
-          ...(account.refreshToken ? { refreshToken: String(account.refreshToken) } : {}),
+          accessToken: await clear(account.accessToken),
+          ...(account.refreshToken ? { refreshToken: await clear(account.refreshToken) } : {}),
           ...(account.accessTokenExpiresAt ? { accessTokenExpiresAt: new Date(account.accessTokenExpiresAt) } : {}),
           ...(account.refreshTokenExpiresAt ? { refreshTokenExpiresAt: new Date(account.refreshTokenExpiresAt) } : {}),
         });
@@ -303,7 +317,7 @@ export class IdentityService {
     this.buildAuth = async () => betterAuth({
       appName: (await siteName()),
       database: this.pool ?? { db: this.sqlite!, type: 'sqlite', transaction: true },
-      secret: secretFor(dbFile, opts.secret),
+      secret: authSecret,
       ...(opts.baseURL ? { baseURL: opts.baseURL } : {}),
       // Native Better Auth social sign-in. No gateway routes are needed:
       // /api/auth/* is proxied verbatim, including each provider callback.
@@ -354,10 +368,15 @@ export class IdentityService {
       //    happens for a verified local account and is refused (`account_not_linked`)
       //    otherwise — a real user-facing case that web/app.js explains on the
       //    sign-in card rather than leaving on Better Auth's bare error page.
-      ...(trustedSocialProviders.length ? { account: { accountLinking: {
-        enabled: true,
-        trustedProviders: trustedSocialProviders,
-      } } } : {}),
+      // Social sign-in access and refresh tokens are encrypted at rest under
+      // the auth secret (SS-5); `encryptStoredOAuthTokens` encrypts older rows.
+      account: {
+        encryptOAuthTokens: true,
+        ...(trustedSocialProviders.length ? { accountLinking: {
+          enabled: true,
+          trustedProviders: trustedSocialProviders,
+        } } : {}),
+      },
       emailAndPassword: {
         enabled: true, minPasswordLength: 10,
         // Password reset is delivered by the installation's outbound mailer. A
@@ -442,6 +461,7 @@ export class IdentityService {
     await runMigrations();
     if (opts.databaseUrl)
       service.migration = (await importSqliteDatabase(dbFile, service.db, 'identity', { sentinelTable: 'user' }));
+    await service.encryptStoredOAuthTokens();
     // Better Auth's first request checks the schema using a separate checkout.
     // Complete that check before bootstrap takes the SQLite transaction lock.
     await service.auth.api.getSession({ headers: new Headers() });
@@ -451,6 +471,29 @@ export class IdentityService {
     (await service.db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_user_name_nocase ON user(name COLLATE NOCASE)'));
     return service;
   
+  }
+
+  /**
+   * SS-5: encrypt the social sign-in tokens stored before Better Auth's
+   * `encryptOAuthTokens` was on. Every token written before is plaintext,
+   * whatever it looks like, so this runs once (a marker row records it) inside
+   * one transaction, and never touches a token Better Auth encrypted since.
+   * Returns how many accounts it rewrote.
+   */
+  async encryptStoredOAuthTokens(): Promise<number> {
+    const marker = 'oauth-tokens-encrypted';
+    return this.db.transaction(async () => {
+      (await this.db.exec('CREATE TABLE IF NOT EXISTS karmax_identity_migrations (name TEXT PRIMARY KEY)'));
+      if (await this.db.prepare('SELECT name FROM karmax_identity_migrations WHERE name = ?').get(marker)) return 0;
+      const rows = (await this.db.prepare('SELECT id, accessToken, refreshToken FROM account WHERE accessToken IS NOT NULL OR refreshToken IS NOT NULL').all()) as
+        Array<{ id: string; accessToken: string | null; refreshToken: string | null }>;
+      const seal = async (token: string | null) => token ? symmetricEncrypt({ key: this.authSecret, data: token }) : token;
+      for (const row of rows)
+        (await this.db.prepare('UPDATE account SET accessToken = ?, refreshToken = ? WHERE id = ?')
+          .run(await seal(row.accessToken), await seal(row.refreshToken), row.id));
+      (await this.db.prepare('INSERT INTO karmax_identity_migrations (name) VALUES (?)').run(marker));
+      return rows.length;
+    });
   }
 
   async hasUsers(): Promise<boolean> {

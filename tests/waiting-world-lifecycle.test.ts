@@ -11,6 +11,7 @@ import { WorldAccessService } from '../src/world/access.js';
 import { ProfileResolver } from '../src/agent/profiles.js';
 import { makeCoreActivities } from '../src/activities/core.js';
 import { lifecyclePublication } from '../src/domain/view-publication.js';
+import { saveFailure } from '../src/world/save-failure.js';
 import type { TaskView } from '../src/domain/types.js';
 
 function deferred() {
@@ -39,6 +40,16 @@ async function fixture(kind: 'memory' | 'e2b' | 'hetzner' = 'memory') {
     waitingFor: { kind: 'human', audience: ['@creator'] }, world: handle, state: {}, messages: [], actions: [], updatedAt: 1 } as TaskView;
   const publish = (next = view) => core.publishView(task.id, next, undefined, { separateLifecycle: true });
   return { store, project, task, handle, worlds, checkpoint, core, view, publish, open, park, runners, setParked: () => { parked = true; } };
+}
+
+/** A cloud world opened by the cancel holds the lease its task had (as the E2B case below). */
+async function leased(f: Awaited<ReturnType<typeof fixture>>, provider = 'hetzner') {
+  await f.store.createRunnerPool({ id: 'test', organizationId: f.project.organizationId!, name: 'Test', provider,
+    mode: 'customer', capacity: { activeWorlds: 1, cpu: 2, memoryMb: 2048, gpu: 0 }, enabled: true });
+  const lease = await f.store.requestWorldLease({ runnerPoolId: 'test', organizationId: f.project.organizationId!,
+    projectId: f.project.id, taskId: f.task.id, worldId: f.handle.id });
+  await f.store.updateWorldMeta(f.handle, { worldLeaseId: lease.id });
+  return lease;
 }
 
 describe('cancelled-world recovery', () => {
@@ -105,6 +116,57 @@ describe('cancelled-world recovery', () => {
     expect(await f.store.worldState(f.handle.id)).toBe('parked');
     expect(await f.store.eventsOfType(f.task.id, 'world.suspended')).toEqual([
       expect.objectContaining({ payload: expect.objectContaining({ alreadyParked: true }) })]);
+  });
+
+  // pramana #204 (2026-12-07, task #1297): the cancel's save woke its 16-CPU Fly
+  // machine, failed on a full disk, and left it running with no lease.
+  it('stops the machine and keeps its disk when the cancel\'s save fails, and says why on the task', async () => {
+    const f = await fixture('hetzner');
+    const lease = await leased(f);
+    const destroy = vi.fn();
+    (f.worlds.get('hetzner') as any).destroy = destroy;
+    f.checkpoint.mockRejectedValue(new Error('saving the resource failed (restic exit 1): write /tmp/restic-temp-pack-1: no space left on device'));
+    await f.store.saveView(f.task.id, { ...f.view, status: 'cancelled', stage: 'cancelled' });
+    await f.core.suspendWorldForRecovery(f.handle);
+    // Stopped, its disk kept: a park, never a destroy.
+    expect(f.park).toHaveBeenCalledOnce();
+    expect(destroy).not.toHaveBeenCalled();
+    expect(await f.store.worldState(f.handle.id)).toBe('parked');
+    expect((await f.store.eventsOfType(f.task.id, 'world.suspend_failed')).map((event: any) => event.payload))
+      .toEqual([expect.objectContaining({ stopped: true, error: expect.stringMatching(/no space left on device/) })]);
+    expect((await f.store.eventsOfType(f.task.id, 'world.parked')).at(-1)?.payload).toMatchObject({ reason: 'save-failed' });
+    expect(await saveFailure(f.store, f.handle)).toMatchObject({ generation: 1, error: expect.stringMatching(/no space left on device/) });
+    // Nothing holds it: its lease is given back.
+    expect((await f.store.worldLease(lease.id))?.state).not.toBe('active');
+  });
+
+  it('grows a full disk once and saves again before it gives up', async () => {
+    const f = await fixture('hetzner');
+    await leased(f);
+    await f.store.updateWorldMeta(f.handle, { projectId: f.project.id, machine: { cpu: 16, memoryMb: 32768, diskGb: 180 }, computer: { diskGb: 180 } });
+    const resize = vi.fn(async (_handle: any, to: { diskGb: number }) => ({ disk: 'grown', restart: false, machine: { cpu: 16, memoryMb: 32768, diskGb: to.diskGb } }));
+    (f.worlds.get('hetzner') as any).resize = resize;
+    f.checkpoint.mockRejectedValueOnce(new Error('Fatal: unable to save snapshot: no space left on device'));
+    await f.store.saveView(f.task.id, { ...f.view, status: 'cancelled', stage: 'cancelled' });
+    await f.core.suspendWorldForRecovery(f.handle);
+    expect(resize).toHaveBeenCalledOnce();
+    // #1268's rule (domain/disk-growth.ts): without project data, twice the disk that filled.
+    expect(resize.mock.calls[0]![1].diskGb).toBe(360);
+    expect(f.checkpoint).toHaveBeenCalledTimes(2);
+    expect(await f.store.worldState(f.handle.id)).toBe('parked');
+    expect(await f.store.eventsOfType(f.task.id, 'world.suspend_failed')).toEqual([]);
+    expect((await f.store.eventsOfType(f.task.id, 'world.resized')).at(-1)?.payload).toMatchObject({ reason: 'save-out-of-disk', to: { diskGb: 360 } });
+    expect(await saveFailure(f.store, f.handle)).toBeUndefined();
+    // Another failure is not a full disk: nothing grows, the machine stops all the same.
+    const g = await fixture('hetzner');
+    await leased(g);
+    const growG = vi.fn();
+    (g.worlds.get('hetzner') as any).resize = growG;
+    g.checkpoint.mockRejectedValue(new Error('could not persist branch for repo: remote refused'));
+    await g.store.saveView(g.task.id, { ...g.view, status: 'cancelled', stage: 'cancelled' });
+    await g.core.suspendWorldForRecovery(g.handle);
+    expect(growG).not.toHaveBeenCalled();
+    expect(await g.store.worldState(g.handle.id)).toBe('parked');
   });
 
   it('rechecks cancellation after slow checkpointing', async () => {

@@ -8,6 +8,111 @@ const $ = (sel, root = document) => root.querySelector(sel);
 const esc = (s) =>
   String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
+// ── One build: this script and its stylesheet ────────────────────────────────
+// The server stamps app.js and styles.css with the build they belong to
+// (src/gateway/static-assets.ts consoleBuild): this script below, the
+// stylesheet as --tavya-build. A page running this script with any other
+// stylesheet — one the browser kept from an older release, or none — draws
+// every newer feature as grey browser buttons (tasks #1275, #1312). So the
+// page checks as it starts and heals itself: it loads its own stylesheet once,
+// reloads once if that fails, and says so only if that fails too. Every
+// occurrence is counted on the server, with how the page got there.
+const CONSOLE_BUILD = '__CONSOLE_BUILD__';
+const STYLESHEET_HEAL_KEY = 'tavya:stylesheet-heal';
+// Raise it to make every browser forget what it kept of tavya once (POST
+// /api/console/cache-reset). 1: pages kept before they were sent never-keep.
+const CONSOLE_CACHE_EPOCH = '1';
+const CONSOLE_CACHE_EPOCH_KEY = 'tavya:cache-epoch';
+
+function stylesheetBuild() {
+  return getComputedStyle(document.documentElement).getPropertyValue('--tavya-build').trim().replace(/^["']|["']$/g, '');
+}
+const consoleStylesheets = () => [...document.querySelectorAll('link[rel="stylesheet"]')]
+  .filter((link) => /^\/styles\.css(?:\?|$)/.test(link.getAttribute('href') || ''));
+/** What is wrong with the page's stylesheet, or null. A fixture serving the raw files stamps nothing: nothing to check. */
+function stylesheetProblem() {
+  if (CONSOLE_BUILD.startsWith('__')) return null;
+  const found = stylesheetBuild();
+  if (found === CONSOLE_BUILD) return null;
+  const links = consoleStylesheets();
+  const script = document.querySelector('script[type="module"][src^="/app.js"]')?.getAttribute('src') ?? '';
+  // A page that names its files without versions is one the browser kept
+  // from before 2026-11-30: its other scripts are as old as its stylesheet.
+  const cause = !/[?&]v=/.test(script) ? 'stale-page' : !links.some((link) => link.sheet) ? 'missing' : found ? 'other-build' : 'unmarked';
+  return { cause, expected: CONSOLE_BUILD, found: found || null, href: links[0]?.getAttribute('href') ?? null };
+}
+function consoleClient() {
+  const platform = window.Capacitor?.getPlatform?.();
+  if (platform === 'electron') return 'desktop';
+  if (platform === 'android' || platform === 'ios') return platform;
+  return window.matchMedia?.('(display-mode: standalone)').matches ? 'installed' : 'browser';
+}
+function reportStylesheet(problem, outcome) {
+  const navigation = performance.getEntriesByType?.('navigation')?.[0];
+  return fetch('/api/console-reports', { method: 'POST', credentials: 'same-origin', keepalive: true, headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ kind: 'stylesheet', ...problem, outcome, client: consoleClient(), navigation: navigation?.type ?? null,
+      fromCache: navigation ? navigation.transferSize === 0 : null, serviceWorker: !!navigator.serviceWorker?.controller }) }).catch(() => {});
+}
+const resetConsoleCache = () => fetch('/api/console/cache-reset', { method: 'POST', credentials: 'same-origin' })
+  .then((response) => response.ok, () => false);
+/** Adds the stylesheet of this build; the link once it applies. An address of
+ *  its own: at the page's, the browser answers from what it already holds. */
+function loadOwnStylesheet() {
+  return new Promise((resolve) => {
+    const link = Object.assign(document.createElement('link'), { rel: 'stylesheet', href: `/styles.css?v=${CONSOLE_BUILD}&heal` });
+    const done = (ok) => { clearTimeout(timer); resolve(ok && stylesheetBuild() === CONSOLE_BUILD ? link : null); };
+    const timer = setTimeout(() => done(false), 15_000);
+    link.onload = () => done(true);
+    link.onerror = () => done(false);
+    document.head.append(link);
+  });
+}
+async function healStylesheet() {
+  let problem = stylesheetProblem();
+  // A stylesheet may still be on its way: decide once the page has loaded.
+  if (problem && document.readyState !== 'complete')
+    await new Promise((resolve) => { addEventListener('load', resolve, { once: true }); setTimeout(resolve, 15_000); });
+  problem = stylesheetProblem();
+  let reloaded = false;
+  try {
+    // Or web/release-check.js reloaded it already, for this very stylesheet.
+    reloaded = sessionStorage.getItem(STYLESHEET_HEAL_KEY) === CONSOLE_BUILD
+      || (sessionStorage.getItem('tavya:release-reload') ?? '').includes(`/styles.css?v=${CONSOLE_BUILD}`);
+    if (!problem) return void sessionStorage.removeItem(STYLESHEET_HEAL_KEY);
+  } catch { if (!problem) return; }
+  if (problem.cause !== 'stale-page') {
+    const own = await loadOwnStylesheet();
+    if (own) {
+      for (const link of consoleStylesheets()) if (link !== own) link.remove();
+      return void reportStylesheet(problem, 'loaded');
+    }
+  }
+  if (!reloaded) {
+    try { sessionStorage.setItem(STYLESHEET_HEAL_KEY, CONSOLE_BUILD); } catch { /* no reload without a guard against looping */ return; }
+    await Promise.race([Promise.all([reportStylesheet(problem, 'reloading'), problem.cause === 'stale-page' && resetConsoleCache()]),
+      new Promise((resolve) => setTimeout(resolve, 3_000))]);
+    return void location.reload();
+  }
+  reportStylesheet(problem, 'failed');
+  // Twice without its stylesheet: say so, in words that need none.
+  const notice = Object.assign(document.createElement('div'), { className: 'stylesheet-notice' });
+  notice.setAttribute('role', 'alert');
+  notice.style.cssText = 'position:fixed;left:50%;bottom:16px;transform:translateX(-50%);z-index:2147483647;display:flex;gap:12px;align-items:center;'
+    + 'padding:8px 14px;border-radius:8px;background:#1f1d24;color:#f4f2f7;font:14px/1.4 system-ui,sans-serif;box-shadow:0 4px 16px rgba(0,0,0,.25)';
+  notice.textContent = 'tavya’s styles didn’t load.';
+  const reload = Object.assign(document.createElement('button'), { type: 'button', textContent: 'Reload' });
+  reload.style.cssText = 'padding:4px 10px;border:0;border-radius:6px;background:#f4f2f7;color:#1f1d24;font:inherit;cursor:pointer';
+  reload.onclick = () => location.reload();
+  notice.append(reload);
+  document.body.append(notice);
+}
+healStylesheet().catch(() => {});
+// Once per browser (and epoch), signed in: forget what it kept of tavya under older rules.
+setTimeout(() => {
+  try { if (CONSOLE_BUILD.startsWith('__') || !S.user || localStorage.getItem(CONSOLE_CACHE_EPOCH_KEY) === CONSOLE_CACHE_EPOCH) return; } catch { return; }
+  resetConsoleCache().then((ok) => { if (ok) try { localStorage.setItem(CONSOLE_CACHE_EPOCH_KEY, CONSOLE_CACHE_EPOCH); } catch { /* next time */ } });
+}, 5_000);
+
 // Organization storage page: where data is kept and what uses the space.
 // Sizes are what is stored — every version of a resource deduplicated — so
 // the parts add up to the total the plan's limit counts (pramana's page once
@@ -111,6 +216,8 @@ const ICON = {
   share: globalThis.KarmaxFileView?.ICONS.share ?? '',
   find: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>',
   fork: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><circle cx="18" cy="6" r="3"/><path d="M18 9v2c0 .6-.4 1-1 1H7c-.6 0-1-.4-1-1V9"/><path d="M12 12v3"/></svg>',
+  // Reply to a Status item (statusReplyButton) and its quote in a message.
+  reply: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 17-5-5 5-5"/><path d="M20 18v-2a4 4 0 0 0-4-4H4"/></svg>',
   terminal: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 17 6-6-6-6"/><path d="M12 19h8"/></svg>',
   desktop: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg>',
   laptop: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 16V7a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v9m16 0H4m16 0 1.28 2.55a1 1 0 0 1-.9 1.45H3.62a1 1 0 0 1-.9-1.45L4 16"/></svg>',
@@ -118,6 +225,7 @@ const ICON = {
   // The CEO project: a crown, the organization's own.
   ceo: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 8l4.5 4L12 5l4.5 7L21 8l-2 11H5z"/><path d="M5 19h14"/></svg>',
   chat: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>',
+  status: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m3 6 2 2 4-4M3 16l2 2 4-4M13 6h8M13 12h8M13 18h8"/></svg>',
   sliders: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/></svg>',
   clock: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>',
   // The task page's details rail: a panel with its right column.
@@ -125,6 +233,13 @@ const ICON = {
   // Window controls: a matched pair, drawn on the same grid and stroke.
   minimize: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" aria-hidden="true"><path d="M6 12h12"/></svg>',
   close: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" aria-hidden="true"><path d="m7 7 10 10"/><path d="M17 7 7 17"/></svg>',
+  // The file viewer's header (showArtifactViewer).
+  previous: '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 5-7 7 7 7"/></svg>',
+  next: '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg>',
+  dismiss: '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m6 6 12 12"/><path d="M18 6 6 18"/></svg>',
+  arrowDown: '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14"/><path d="m6 13 6 6 6-6"/></svg>',
+  download: '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11"/><path d="m7 10 5 5 5-5"/><path d="M5 20h14"/></svg>',
+  external: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 4h6v6"/><path d="M20 4 10 14"/><path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></svg>',
   // Sidebar navigation: organization views at the top (with their names),
   // installation-wide tools at the foot (icons; the name is the aria-label and tooltip).
   home: '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 10.2a2 2 0 0 1 .7-1.5l7-6a2 2 0 0 1 2.6 0l7 6a2 2 0 0 1 .7 1.5V19a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/><path d="M9.5 21v-6.5a1 1 0 0 1 1-1h3a1 1 0 0 1 1 1V21"/></svg>',
@@ -192,7 +307,7 @@ const S = {
   approvalRequests: [], // credential decisions for the selected task
   permissionRequests: [], // exact capability elevations requested by the selected task
   approvalItems: [], // organization vault metadata used to label/bind those requests
-  liveOutput: {}, // role → { text, seq, turnId, attempt }: each agent's streamed text so far
+  liveOutput: {}, // speaker (participant, else role) → { text, seq, turnId, attempt, role, participant }: each agent's streamed text so far
   messageDrafts: {}, // half-typed messages (follow-ups by taskId/role, Ask by ask:<org>), read through messageDraft()
   followupHeights: {}, // manual minimum height for each draft, preserved across background renders
   // In-flight parameter edits are deliberately manual-save. Keep their working
@@ -861,8 +976,6 @@ async function applyRoute() {
   const routePath = location.pathname;
   const routeIsCurrent = () => S.routeEpoch === routeEpoch && location.pathname === routePath;
   const r = parseRoute(currentPath());
-  // The to-do overlay belongs to the page it was opened on.
-  if (S.todoOverlay && S.todoOverlay.path !== routePath) closeTodoOverlay();
   S.storeOpen = r.storeKey || null;
   const renamed = renamedOrganizationPath(r);
   if (renamed) return go(renamed, { replace: true });
@@ -1200,11 +1313,11 @@ function plainClick(fn) {
 // Navigate to an in-app path, remembering the list to return to when opening a
 // task from a non-task page (so Esc / j-k walking returns to the list, not the
 // previous task). Generalises the old goToTask logic to any SPA link.
-function spaNavigate(href) {
+function spaNavigate(href, opts) {
   const to = parseRoute(href);
   const from = parseRoute(currentPath());
   if (to && (to.taskKey || to.storeKey) && !from.taskKey && !from.storeKey) S.returnRoute = currentPath();
-  return go(href);
+  return go(href, opts);
 }
 
 // Every in-app link is a real `<a data-spa href="/…">` anchor, so the browser
@@ -1258,16 +1371,27 @@ function installInfoDotTips() {
 
 // "Run on <provider> at $X/h": raise a waiting task's price ceiling to what
 // the computer with room costs, and try again now. Delegated: the wait notice re-renders.
+function computerPriceToast(saved, price) {
+  if (saved?.retried) return `Up to ${price}: trying now`;
+  if (saved?.retryAvailable) return `Up to ${price} saved. Press Retry to run it`;
+  return `Up to ${price} saved`;
+}
 function installComputerPriceFix() {
   document.addEventListener('click', async (ev) => {
     const button = ev.target.closest('[data-computer-price]');
     if (!button) return;
     ev.preventDefault();
     button.disabled = true;
+    const price = hourlyPrice(Number(button.dataset.computerPrice));
     try {
-      await api(`/api/tasks/${encodeURIComponent(button.dataset.task)}/computer-price`, { method: 'POST',
+      const saved = await api(`/api/tasks/${encodeURIComponent(button.dataset.task)}/computer-price`, { method: 'POST',
         body: JSON.stringify({ maxPriceMicrosPerHour: Number(button.dataset.computerPrice) }) });
-      toast(`Up to ${hourlyPrice(Number(button.dataset.computerPrice))}: trying now`);
+      // Say what happened: trying now, or saved and Retry is the next step (pramana #230).
+      toast(computerPriceToast(saved, price));
+      if (saved?.retried) {
+        setTimeout(refreshTask, 250);
+        setTimeout(refreshTasks, 400);
+      }
     } catch (error) { toast(plainError(error.message), true); button.disabled = false; }
   });
 }
@@ -1401,7 +1525,7 @@ const featureOn = (flag, organizationId = S.organizationId) => !flag || (organiz
 const offeredHarnesses = () => AGENT_PROVIDERS.filter((provider) => featureOn(PLAN_FLAGS.harness[provider]));
 const MODELS = {
   claude: ['default', 'opus[1m]', { id: 'claude-opus-5-5', displayName: 'Opus 5.5' }, { id: 'claude-fable-5-2', displayName: 'Fable 5.2' }, { id: 'claude-fable-5-1', displayName: 'Fable 5.1' }, { id: 'claude-sonnet-5-5', displayName: 'Sonnet 5.5' }, { id: 'claude-haiku-5-5', displayName: 'Haiku 5.5' }, 'sonnet', 'haiku'],
-  codex: ['gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6-astra', 'gpt-6-sol', 'gpt-6-luna', 'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna'],
+  codex: ['gpt-6.3-astra', 'gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6-astra', 'gpt-6-sol', 'gpt-6-luna', 'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna'],
   opencode: ['kimi/k3', 'kimi/kimi-for-coding', 'openai/gpt-5.5', 'anthropic/claude-sonnet-5', 'google/gemini-3-pro', 'xai/grok-code-fast-1'],
   kimi: [{ id: 'kimi-for-coding', displayName: 'Kimi for coding' }],
   antigravity: [{ id: 'gemini-4-hydrogen', displayName: 'Gemini 4 Hydrogen' }, { id: 'gemini-4-carbon', displayName: 'Gemini 4 Carbon' },
@@ -1504,6 +1628,65 @@ function effortTip(spec) {
   const levels = spec?.effort ? catalogEffort(spec.provider, spec.model) : undefined;
   if (!levels || levels.includes(spec.effort)) return '';
   return levels.length ? `This model has no ${spec.effort} effort` : NO_EFFORT_TIP;
+}
+
+// The agent a fork of `agent` (the source's harness, model and effort) starts
+// on here: the same, unless this installation no longer offers it — its harness
+// is switched off, or the model is missing from a list read from this
+// organization's own logins (Claude's is additive, so it never proves a model
+// gone) — then the closest one offered, and an effort the model takes. `note`
+// says plainly what changed; empty when nothing did.
+function availableForkAgent(agent) {
+  const want = { provider: agent?.provider || '', model: agent?.model || '', effort: agent?.effort || '' };
+  const harnesses = offeredHarnesses();
+  const listed = (provider, model) => modelOptions(provider).some((option) => modelIdOf(option) === model);
+  const proven = (provider) => provider !== 'claude' && !!S.modelCatalog?.[provider]?.length;
+  let chosen = want;
+  if (!harnesses.includes(want.provider) || (want.model && proven(want.provider) && !listed(want.provider, want.model)))
+    chosen = { ...closestOfferedModel(want, harnesses), effort: want.effort };
+  const levels = catalogEffort(chosen.provider, chosen.model);
+  if (chosen.effort && levels && !levels.includes(chosen.effort)) chosen = { ...chosen, effort: closestEffort(levels, chosen.effort) };
+  const name = (spec) => `${modelLabel(spec.provider, spec.model)}${spec.provider !== want.provider ? ` (${harnessLabel(spec.provider)})` : ''}`;
+  const wanted = `${knownModelName(want.provider, want.model)}${harnesses.includes(want.provider) ? '' : ` (${harnessLabel(want.provider)})`}`;
+  const note = chosen.provider !== want.provider || chosen.model !== want.model
+    ? `${wanted} isn’t available here, so this fork uses ${name(chosen)}${chosen.effort ? ` · ${chosen.effort}` : ''}.`
+    : chosen.effort !== want.effort ? `${wanted} has no ${want.effort} effort here, so this fork uses ${chosen.effort || 'auto'}.` : '';
+  return { spec: { provider: chosen.provider, ...(chosen.model ? { model: chosen.model } : {}), ...(chosen.effort ? { effort: chosen.effort } : {}) }, note };
+}
+// A model's name also once no list here offers it: as another harness's list
+// names the same model, else its id without the vendor path.
+function knownModelName(provider, model) {
+  const label = modelLabel(provider, model);
+  if (!model || label !== model) return label;
+  const name = model.split('/').pop();
+  for (const harness of AGENT_PROVIDERS) for (const option of modelOptions(harness)) {
+    if (typeof option !== 'string' && option.displayName && option.id.split('/').pop() === name)
+      return option.displayName.replace(/\s*\([^()]*\)$/, '');
+  }
+  return name;
+}
+// The offered model most like `want`: the same name under another harness
+// first (Gemini 4 Neon on OpenRouter ↔ on Antigravity), then the most shared
+// words in its name and id, its own harness breaking ties; else the first
+// offered harness's default.
+function closestOfferedModel(want, harnesses) {
+  const words = (text) => new Set(String(text || '').toLowerCase().split(/[/:._\s-]+/).filter(Boolean));
+  const likeness = (a, b) => { const x = words(a), y = words(b); let n = 0; for (const w of x) if (y.has(w)) n++; return x.size && y.size ? 2 * n / (x.size + y.size) : 0; };
+  const nameOf = (model) => String(model || '').split('/').pop();
+  let best = null;
+  for (const provider of harnesses) for (const option of modelOptions(provider)) {
+    const model = modelIdOf(option);
+    if (!model || !want.model) continue;
+    const score = 2 * likeness(nameOf(want.model), nameOf(model)) + likeness(want.model, model) + (provider === want.provider ? 0.1 : 0);
+    if (score > 0.1 && (!best || score > best.score)) best = { provider, model, score };
+  }
+  return best ? { provider: best.provider, model: best.model } : { provider: harnesses.includes(want.provider) ? want.provider : agentProviderChoice(harnesses[0]), model: '' };
+}
+// The level nearest `effort` that a model takes, the lower one on a tie.
+function closestEffort(levels, effort) {
+  if (!levels.length) return '';
+  const at = EFFORT_ORDER.indexOf(effort);
+  return [...levels].sort((a, b) => Math.abs(EFFORT_ORDER.indexOf(a) - at) - Math.abs(EFFORT_ORDER.indexOf(b) - at) || EFFORT_ORDER.indexOf(a) - EFFORT_ORDER.indexOf(b))[0];
 }
 
 // Models someone picks, most frequent and recent first (per browser, like the
@@ -2004,9 +2187,19 @@ function computerProviderOptions(current, inFlight = false) {
   return [...new Set([...any, ...connected, ...local, ...none, ...(current ? [current] : [])])];
 }
 const gbOf = (mb) => (mb == null ? '' : String(Math.round((mb / 1024) * 100) / 100));
-// The task's price ceiling (wiki features/compute-routing § Quote), a task's own setting.
-const MAX_PRICE_TIP = 'The most an hour of its computer may take from your credits. Blank: the price shown below when you run it. It never runs on a dearer computer; it waits instead.';
-const MAX_PRICE_TIP_RUNNING = 'The most an hour of its computer may take from your credits. It never runs on a dearer computer; it waits instead. Blank: no limit.';
+// A task's max price (wiki features/compute-routing § Max price): only what
+// someone set, on the task or as a Task default; never the price shown.
+const MAX_PRICE_TIP = 'The most an hour of its computer may take from your credits. It never runs on a dearer computer: it waits, or stops to ask you. Blank: no limit.';
+// Where a Computer's max price comes from, for its tooltip: who set the
+// task's own (`_maxPriceBy`), else a Task default; nothing without one.
+function maxPriceOrigin(own, inherited, setter) {
+  if (own?.maxPriceMicrosPerHour != null) return setter?.label ? `Set by ${setter.label}` : 'Set on this task';
+  return inherited?.maxPriceMicrosPerHour != null ? 'From Task defaults' : '';
+}
+// "· Max $0.332/h" beside More, so a set max price is seen without opening it.
+function maxPriceChip(price, origin) {
+  return price != null ? `<span class="cf-price-chip"${origin ? ` title="${esc(origin)}"` : ''}>· Max ${esc(hourlyPrice(price))}</span>` : '';
+}
 function computerBlockHtml(name, value, inherited, opts = {}) {
   const inh = inherited || {};
   const v = { ...inh, ...value };
@@ -2020,6 +2213,8 @@ function computerBlockHtml(name, value, inherited, opts = {}) {
   const features = computerFeaturesFor(provider);
   const sizeAttrs = (key) => `max="${esc(size[key].max)}" placeholder="${esc(size[key].placeholder)}"`;
   const tip = (key) => (size[key].title ? ` title="${esc(size[key].title)}"` : '');
+  // Only a task's own Computer says where its price came from (not Task defaults or templates).
+  const priceOrigin = opts.task ? maxPriceOrigin(value, inh, opts.priceBy) : '';
   const body = `<div class="computer-controls">
       <span class="computer-pick"><select class="cf-provider" aria-label="Provider">${computerProviderOptions(provider, opts.inFlight).map((p) => `<option value="${esc(p)}" ${p === provider ? 'selected' : ''}>${esc(COMPUTER_PROVIDER_LABELS[p] || p)}</option>`).join('')}</select>
       <span class="cf-reach"${provider === 'any' ? '' : ' hidden'}>${policyTip(`Any: ${computerReachText()}. ${ANY_TIP}`)}</span>
@@ -2028,15 +2223,15 @@ function computerBlockHtml(name, value, inherited, opts = {}) {
       <label class="computer-size"${tip('memory')}${provider === NO_COMPUTER ? ' hidden' : ''}><input class="cf-memory" type="number" min="0.5" ${sizeAttrs('memory')} step="0.5" inputmode="decimal" value="${esc(gbOf(v.memoryMb))}" aria-label="Memory in GB"><span>GB RAM</span></label>
       <label class="computer-size"${tip('disk')}${provider === NO_COMPUTER ? ' hidden' : ''}><input class="cf-disk" type="number" min="1" ${sizeAttrs('disk')} step="1" inputmode="numeric" value="${esc(v.diskGb ?? '')}" aria-label="Disk in GB"><span>GB disk</span></label>
     </div>
-    <details class="computer-more"${opts.open ? ' open' : ''}${provider === NO_COMPUTER ? ' hidden' : ''}><summary>More</summary><div class="computer-more-grid">
+    <details class="computer-more"${opts.open ? ' open' : ''}${provider === NO_COMPUTER ? ' hidden' : ''}><summary>More ${maxPriceChip(v.maxPriceMicrosPerHour, priceOrigin)}</summary><div class="computer-more-grid">
       <label class="form-row"${features.desktop ? '' : ' hidden'}><span>Experience ${policyTip('Desktop adds a screen you can watch and take over.')}</span><select class="cf-flavor" ${fixed}>
         <option value="headless" ${v.flavor !== 'desktop' ? 'selected' : ''}>Headless</option><option value="desktop" ${v.flavor === 'desktop' ? 'selected' : ''}>Desktop</option></select></label>
       <label class="form-row"${provider === 'any' ? '' : ' hidden'}><span>Region ${policyTip('Where Any may put the computer, for data that must stay there.')}</span><select class="cf-region">
         <option value="" ${v.region ? '' : 'selected'}>Anywhere</option>${Object.entries(COMPUTER_REGION_LABELS).map(([key, label]) => `<option value="${key}" ${v.region === key ? 'selected' : ''}>${label}</option>`).join('')}</select></label>
       <label class="form-row"><span>Hibernate after (days) ${policyTip('How long a paused task keeps its computer before packing it away. Waking it afterwards takes a little longer.')}</span>
         <input class="cf-hibernate" type="number" min="0" max="365" step="1" value="${esc(v.hibernateAfterDays ?? '')}" placeholder="7"></label>
-      <label class="form-row"${opts.price ? '' : ' hidden'}><span>Max price ($/h) ${policyTip(opts.inFlight ? MAX_PRICE_TIP_RUNNING : MAX_PRICE_TIP)}</span>
-        <input class="cf-max-price" type="number" min="0" step="0.001" inputmode="decimal" value="${esc(v.maxPriceMicrosPerHour != null ? v.maxPriceMicrosPerHour / 1e6 : '')}"${v.maxPriceMicrosPerHour != null ? ' data-had-price="1"' : ''} placeholder="${opts.inFlight ? 'None' : 'As shown'}" aria-label="Max price in dollars an hour"></label>
+      <label class="form-row"><span>Max price ($/h) ${policyTip(priceOrigin ? `${priceOrigin}. ${MAX_PRICE_TIP}` : MAX_PRICE_TIP)}</span>
+        <input class="cf-max-price" type="number" min="0" step="0.001" inputmode="decimal" value="${esc(v.maxPriceMicrosPerHour != null ? v.maxPriceMicrosPerHour / 1e6 : '')}"${v.maxPriceMicrosPerHour != null ? ' data-had-price="1"' : ''} placeholder="No limit" aria-label="Max price in dollars an hour"></label>
       <label class="form-row"><span>Browse through your computer ${policyTip(BROWSE_VIA_TIP)}</span><select class="cf-browse">
         ${Object.entries(BROWSE_VIA).map(([key, label]) => `<option value="${key}" ${(v.browseVia || 'blocked') === key ? 'selected' : ''}>${label}</option>`).join('')}</select></label>
       <label class="form-row"${computerNetworks(features).length > 1 ? '' : ' hidden'}><span>Outbound network ${policyTip(NETWORK_TIP)}</span><select class="cf-network" ${fixed}>
@@ -2089,12 +2284,17 @@ function freeComputerButton(v) {
   const held = v?.heldComputer;
   if (!held) return '';
   const label = COMPUTER_PROVIDER_LABELS[held.provider] || held.provider;
-  const tip = v.status === 'done' && !v.state?.manuallyDoneFrom
+  // Stopped because its last save failed: its disk is kept until this, which lets the unsaved changes go.
+  const failed = held.saveFailed;
+  const tip = failed
+    ? `Its computer is stopped: saving it failed (${failed.error}). Its disk is kept, costing a little, until you free it. Freeing deletes the machine and disk; what changed since its last save is lost.`
+    : v.status === 'done' && !v.state?.manuallyDoneFrom
     ? `Delete this task's computer at ${label} now.`
     : `Delete this task's computer at ${label} now. Its files are saved and come back if it runs again; installed packages and running programs do not.`;
-  return `<button type="button" class="chip free-computer" id="free-computer" title="${esc(tip)}" aria-label="${esc(tip)}">Free computer</button>`;
+  const badge = failed ? `<span class="chip warn save-failed" title="${esc(tip)}" aria-label="${esc(tip)}">Not saved</span>` : '';
+  return `${badge}<button type="button" class="chip free-computer" id="free-computer" title="${esc(tip)}" aria-label="${esc(tip)}">Free computer</button>`;
 }
-// Bigger disk: the Out of disk fix, up to the account's ceiling.
+// Bigger disk: the Out of disk fix, to what the task needs, within the account's ceiling.
 function biggerDiskButton(v) {
   if (!v?.outOfDisk) return '';
   const usage = v.usage || {};
@@ -2103,7 +2303,7 @@ function biggerDiskButton(v) {
   const atCeiling = usage.maxDiskGb == null || (current != null && current >= usage.maxDiskGb);
   const title = usage.maxDiskGb == null ? 'This computer has no bigger disk to give'
     : atCeiling ? `Already the largest disk this ${label} account allows (${usage.maxDiskGb} GB). Free space in the terminal.`
-    : `Grow the disk ${current != null ? `from ${current} ` : ''}to ${usage.maxDiskGb} GB`;
+    : `Grow the disk${current != null ? ` from ${current} GB` : ''} to what this task needs (at most ${usage.maxDiskGb} GB)`;
   return `<button class="btn primary" id="bigger-disk" title="${esc(title)}" ${atCeiling ? 'disabled' : ''}>Bigger disk</button>`;
 }
 function describeMachineShape(shape) {
@@ -2156,7 +2356,7 @@ function computerOverride(box, attr = 'data-inherit') {
 // started now, the machine it gets and what an hour takes from the credit.
 // Nothing is reserved: Run sends what the line showed, and a start that would
 // now cost more comes back (409) with the new line, highlighted, so a person
-// has always seen what they start; what they saw is the task's price ceiling.
+// has always seen what they start. The line is an estimate, never the task's max price.
 const QUOTE_REFRESH_MS = 30_000;
 const hourlyPrice = (micros) => `$${(Math.max(0, micros) / 1e6).toFixed(3).replace(/0$/, '')}/h`;
 const quoteName = (option) => COMPUTER_PROVIDER_LABELS[option.provider] || option.provider;
@@ -2175,7 +2375,8 @@ function computerQuoteView(route) {
   const others = (list, cost) => list.map((option) => `${quoteName(option)}${cost && option.priceMicrosPerHour != null
     ? ` ${option.funding === 'own' ? '(yours)' : hourlyPrice(option.priceMicrosPerHour)}` : ` (${option.reason})`}`).join(', ');
   const cantUse = route.rejected?.length ? `Can’t use: ${others(route.rejected, false)}.` : '';
-  if (!route.quote) return { text: 'No computer fits', state: 'unfit', tip: route.reason };
+  if (!route.quote) return { text: route.minimumMicrosPerHour != null ? `Max price too low · needs ${hourlyPrice(route.minimumMicrosPerHour)}` : 'No computer fits',
+    state: 'unfit', tip: route.reason };
   if (route.waits) return { text: `Waits for a computer · up to ${hourlyPrice(route.quote.priceMicrosPerHour)}`, state: 'waits',
     tip: `${route.reason} ${cantUse}`.trim() };
   const m = route.machine || {};
@@ -2187,7 +2388,7 @@ function computerQuoteView(route) {
     auto ? `Auto: ${auto}.` : '',
     `Chosen: ${route.reason}.`,
     own ? `On your ${quoteName(route)} account${route.listMicrosPerHour ? `, about ${hourlyPrice(route.listMicrosPerHour)} on its bill` : ''}; nothing from credits.`
-      : route.priceMicrosPerHour ? `At most ${hourlyPrice(route.priceMicrosPerHour)} of credits: it never runs on a dearer computer, and waits instead.` : '',
+      : route.priceMicrosPerHour ? `An estimate as things stand, not a limit: set a max price under More to cap it.` : '',
     route.next?.length ? `Next: ${others(route.next, true)}.` : '',
     cantUse,
   ].filter(Boolean).join(' ');
@@ -2297,6 +2498,16 @@ function syncComputerBlock(box) {
   }
   const allowlist = box.querySelector('.cf-allowlist');
   if (allowlist) allowlist.hidden = !features.allowlist || box.querySelector('.cf-network')?.value !== 'restricted';
+  // The chip beside More follows the field; the price typed here is the editor's own.
+  const price = box.querySelector('.cf-max-price');
+  const summary = box.querySelector('.computer-more > summary');
+  if (price && summary) {
+    const dollars = price.value.trim() === '' ? undefined : Number(price.value);
+    const chip = summary.querySelector('.cf-price-chip');
+    const title = chip && Number(chip.textContent.match(/\$([\d.]+)/)?.[1]) === dollars ? chip.title : '';
+    chip?.remove();
+    if (dollars != null && Number.isFinite(dollars)) summary.insertAdjacentHTML('beforeend', maxPriceChip(Math.round(dollars * 1e6), title));
+  }
 }
 // One delegated listener keeps every Computer block's dependent controls in step.
 document.addEventListener('change', (event) => {
@@ -2307,7 +2518,8 @@ document.addEventListener('change', (event) => {
 function computerSummary(value) {
   const v = value || {};
   return [COMPUTER_PROVIDER_LABELS[v.provider] || v.provider, v.cpu != null ? `${v.cpu} CPU` : '', v.memoryMb != null ? `${gbOf(v.memoryMb)} GB` : '',
-    v.diskGb != null ? `${v.diskGb} GB disk` : '', v.flavor === 'desktop' ? 'desktop' : '', v.region ? COMPUTER_REGION_LABELS[v.region] : '']
+    v.diskGb != null ? `${v.diskGb} GB disk` : '', v.flavor === 'desktop' ? 'desktop' : '', v.region ? COMPUTER_REGION_LABELS[v.region] : '',
+    v.maxPriceMicrosPerHour != null ? `max ${hourlyPrice(v.maxPriceMicrosPerHour)}` : '']
     .filter(Boolean).join(' · ') || '(default)';
 }
 
@@ -2543,8 +2755,9 @@ function agentBlockHtml(prefix, spec, opts) {
   prefix ||= `agent-block-${agentBlockHtml.nextId = (agentBlockHtml.nextId || 0) + 1}`;
   const inh = opts.inherited || {};
   const role = opts.role || 'do';
-  // Prefill with the effective spec. One that names no harness (the Fork
-  // button's: only its source) runs on the inherited agent, so show that.
+  // Prefill with the effective spec. One that names no harness runs on the
+  // inherited agent, so show that. (A fork names its source's: forkTaskAgent,
+  // and the server fills it in for one that does not.)
   const e = spec?.provider ? spec : { ...spec, provider: inh.provider, model: inh.model, effort: inh.effort };
   const providerVisible = !e.provider || AGENT_PROVIDERS.includes(e.provider);
   const provider = agentProviderChoice(e.provider);
@@ -2843,16 +3056,16 @@ function resumeChosenInner(rf, task) {
   const link = t && projectById(t.projectId)
     ? `<a class="af-resume-source" data-spa href="${esc(taskUrl(t.id, t))}" title="Open the source task">${esc(ref)}</a>`
     : esc(ref);
-  // A fork of an Avatār starts from its authorization, granted without
+  // A fork of an Authorizer starts from its authorization, granted without
   // approval; the form's controls can only lower it.
   const grants = t ? previousGrantsSummary(t) : '';
-  return `<span class="af-resume-label">⑂ forking ${esc(source)} of ${link}${avatar ? ` <span class="chip avatar-chip" title="${esc(conceptText('avatar'))}">✦ Avatār</span>` : ''}</span><button type="button" class="af-resume-clear" title="Clear">✕</button>${grants
+  return `<span class="af-resume-label">⑂ forking ${esc(source)} of ${link}${avatar ? ` <span class="chip avatar-chip" title="${esc(conceptText('avatar'))}">✦ Authorizer</span>` : ''}</span><button type="button" class="af-resume-clear" title="Clear">✕</button>${grants
     ? avatar
-      ? `<label class="af-resume-reauth" hidden title="Granted from this Avatār without approval. Lower it in Authorization and Vault credentials to give the fork less."><input type="checkbox" class="af-resume-reauthorize"> Its authorization <span class="af-resume-reauth-summary">${esc(grants)}</span></label>`
+      ? `<label class="af-resume-reauth" hidden title="Granted from this Authorizer without approval. Lower it in Authorization and Vault credentials to give the fork less."><input type="checkbox" class="af-resume-reauthorize"> Its authorization <span class="af-resume-reauth-summary">${esc(grants)}</span></label>`
       : `<label class="af-resume-reauth" hidden title="Start this fork with the grants the source task ended with — its authorization and the vault credentials it held, including those approved while it ran — instead of the defaults. You can still adjust them in Authorization and Vault credentials."><input type="checkbox" class="af-resume-reauthorize"> Re-authorize previous grants? <span class="af-resume-reauth-summary">${esc(grants)}</span></label>`
     : ''}${t && (t.lastView?.status || t.status) !== 'done'
     ? `<label class="af-resume-dependency" hidden title="Wait for this source task to complete successfully before starting."><input type="checkbox" class="af-resume-add-dependency" data-task-id="${esc(rf.taskId)}"> Also add as dependency?</label>`
-    : ''}<label class="af-resume-model" title="Copy this agent’s provider, model and reasoning effort."><input type="checkbox" class="af-resume-reuse-model"> Re-use same AI model</label>`;
+    : ''}`;
 }
 
 // The grants a task ended with, in the task form's own vocabulary: its
@@ -2871,7 +3084,7 @@ function previousTaskGrants(task) {
     credentialGrantIds: (ended?.credentialGrants ?? stored.capabilities ?? [])
       .filter((c) => c.startsWith('use-credential:item:')).map((c) => c.slice('use-credential:item:'.length)),
     credentialPolicies: JSON.parse(JSON.stringify(ended?.credentialPolicies ?? stored.credentialPolicies ?? {})),
-    // An Avatār's forks share its cards and budget (wiki features/avatars).
+    // An Authorizer's forks share its cards and budget (wiki features/avatars).
     ...(task.params.avatar && task.params.paymentPolicy ? { paymentPolicy: JSON.parse(JSON.stringify(task.params.paymentPolicy)) } : {}),
   };
 }
@@ -3668,7 +3881,7 @@ async function chooseAuthorizationGrant(projectId, authorization, targetLabel = 
     ...targets.users.map((user) => ({ value: user.selector, label: user.name || user.email || user.id,
       detail: user.name && user.email ? user.email : '', kind: 'person' })),
     ...targets.teams.map((team) => ({ value: team.selector, label: team.name, detail: `Team · ${count(team.eligibleUserIds)}`, kind: 'team' })),
-    ...targets.avatars.map((avatar) => ({ value: avatar.selector, label: avatar.name, detail: 'Avatār', kind: 'avatar' })),
+    ...targets.avatars.map((avatar) => ({ value: avatar.selector, label: avatar.name, detail: 'Authorizer', kind: 'avatar' })),
     ...targets.special.filter((item) => item.selector !== targets.summon).map((item) => ({ value: item.selector,
       label: SUMMON_GROUP_LABELS[item.selector] || item.selector, detail: `${item.selector} · ${count(item.eligibleUserIds)}`, kind: 'group' })),
   ];
@@ -3967,7 +4180,7 @@ function wireAgentBox(box) {
     if (avatar) {
       if (summary.dataset.own === undefined) summary.dataset.own = summary.textContent;
       summary.textContent = `✦ ${avatar.name}’s`;
-      summary.title = `Acts with Avatār ${avatar.name}’s authorization unless you give it less`;
+      summary.title = `Acts with Authorizer ${avatar.name}’s authorization unless you give it less`;
     } else if (summary.dataset.own !== undefined) {
       summary.textContent = summary.dataset.own;
       delete summary.dataset.own;
@@ -4011,43 +4224,65 @@ function wireAgentBox(box) {
     if (!grants) return;
     box.dispatchEvent(new CustomEvent('af-reauthorize', { bubbles: true, detail: { taskId: task.id, enabled: on, ...grants } }));
   };
-  // Reuse fills the ordinary fields, so task creation and parameter editing
-  // persist the same AgentSpec as a manual selection. Keep the previous values
-  // only until the source is withdrawn or the user customizes these controls.
+  // A fork starts on its source's agent (harness, model, effort), filled into
+  // the ordinary field, so task creation and parameter editing persist the
+  // same AgentSpec as a manual selection; the person may still change it (a
+  // cross-provider fork stays allowed). The previous selection is kept only
+  // until the source is withdrawn or the person edits the field.
   let modelStash = null;
   let modelRequest = 0;
   const modelSelection = () => readModelField(controls);
   const applyModelSelection = (spec) => {
     setModelField(controls, { provider: spec.provider, model: spec.model || '', effort: spec.effort || '' });
   };
+  // What the field would hold without a fork: the agent this box inherits.
+  const inheritedModel = () => {
+    const inh = JSON.parse(box.getAttribute('data-inherit') || 'null') || {};
+    return { provider: agentProviderChoice(inh.provider), model: inh.model || '', effort: inh.effort || '' };
+  };
+  // Says when the source's own model could not be kept (availableForkAgent).
+  const showModelNote = (text) => {
+    let note = box.querySelector(':scope > .af-model-note, :scope > fieldset > .af-model-note');
+    if (!text) { note?.remove(); return; }
+    if (!note) {
+      note = document.createElement('p');
+      note.className = 'task-sub af-model-note';
+      controls?.after(note);
+    }
+    note.textContent = text;
+  };
+  box._modelNote = showModelNote;
   const withdrawModel = () => {
     modelRequest++;
     if (modelStash) applyModelSelection(modelStash);
     modelStash = null;
+    showModelNote('');
   };
-  const reuseModel = async (option) => {
-    if (!option.checked) { withdrawModel(); return; }
+  const applySourceAgent = (agent) => {
+    if (!agent?.provider || !AGENT_PROVIDERS.includes(agent.provider)) return;
+    const { spec, note } = availableForkAgent(agent);
+    const current = modelSelection();
+    const same = modelRefKey(current) === modelRefKey(spec);
+    // Opened on its source already (the Fork button), it was the inherited agent before.
+    modelStash = modelStash || (same ? inheritedModel() : current);
+    showModelNote(note);
+    if (same) return;
+    applyModelSelection(spec);
+    box.dispatchEvent(new Event('change', { bubbles: true }));
+  };
+  // Known with the pick (the picker's and the task page's session metadata),
+  // it is applied at once, before anything paints; otherwise it is read.
+  const reuseSourceAgent = (rf, session) => {
     const request = ++modelRequest;
-    try {
-      const rf = JSON.parse(chosen.dataset.resume);
-      const session = chosen._sourceSession || (await api(`/api/tasks/${encodeURIComponent(rf.taskId)}/sessions?metadata=1`))[rf.role || 'do'];
-      if (request !== modelRequest || !option.checked) return;
-      if (!session?.provider || !AGENT_PROVIDERS.includes(session.provider)) throw new Error('The source agent’s model settings are unavailable.');
-      modelStash = modelStash || modelSelection();
-      applyModelSelection(session);
-      box.dispatchEvent(new Event('change', { bubbles: true }));
-    } catch (error) {
-      if (request !== modelRequest) return;
-      option.checked = false;
-      toast(error.message, true);
-    }
+    if (session?.provider) return applySourceAgent(session);
+    api(`/api/tasks/${encodeURIComponent(rf.taskId)}/sessions?metadata=1`)
+      .then((sessions) => { if (request === modelRequest) applySourceAgent(sessions?.[rf.role || 'do']); }, () => {});
   };
   const releaseModel = (event) => {
     if (!event.target.matches('.af-ref')) return;
     modelRequest++;
     modelStash = null;
-    const option = chosen?.querySelector('.af-resume-reuse-model');
-    if (option) option.checked = false;
+    showModelNote('');
   };
   // A re-wired box (kept around a retained section, its controls re-rendered)
   // replaces its listeners.
@@ -4065,7 +4300,7 @@ function wireAgentBox(box) {
   // agent reads the conversation it forks with its own grants), and starts with
   // the source's grants and waiting for it — both still optional. A source that
   // failed or was cancelled may never succeed, so the fork does not wait on it.
-  const applyForkDefaults = (task) => {
+  const applyForkDefaults = (task, { dependency: wait = true } = {}) => {
     if (!mainAgent) return;
     box.dispatchEvent(new CustomEvent('af-other-project', { bubbles: true, detail: { enabled: true, projectId: task.projectId } }));
     const reauthorize = chosen.querySelector('.af-resume-reauthorize');
@@ -4073,6 +4308,7 @@ function wireAgentBox(box) {
       reauthorize.checked = true;
       announceReauthorize(true);
     }
+    if (!wait) return;
     const dependency = chosen.querySelector('.af-resume-add-dependency');
     if (dependency && !dependency.closest('.af-resume-dependency')?.hidden && !dependency.checked
       && !['failed', 'cancelled'].includes(task.lastView?.status || task.status)) {
@@ -4084,7 +4320,6 @@ function wireAgentBox(box) {
     if (!chosen) return;
     withdrawReauthorize();
     withdrawModel();
-    chosen._sourceSession = undefined;
     chosen.dataset.resume = 'null';
     chosen.innerHTML = '';
     syncAvatar();
@@ -4104,10 +4339,10 @@ function wireAgentBox(box) {
     }
     withdrawReauthorize();
     withdrawModel();
-    chosen._sourceSession = rf ? session : undefined;
     chosen._sourceTask = rf ? task : undefined;
     chosen.dataset.resume = JSON.stringify(rf ?? null);
     chosen.innerHTML = rf ? resumeChosenInner(rf, task) : '';
+    if (rf?.taskId) reuseSourceAgent(rf, session);
     if (rf && task) prefillForkBranch(box, task);
     syncForkState();
     syncAvatar();
@@ -4118,8 +4353,6 @@ function wireAgentBox(box) {
   chosen?.addEventListener('change', (e) => {
     const option = e.target.closest?.('.af-resume-reauthorize');
     if (option) announceReauthorize(option.checked);
-    const modelOption = e.target.closest?.('.af-resume-reuse-model');
-    if (modelOption) reuseModel(modelOption);
   });
   enabled?.addEventListener('change', () => {
     if (!enabled.checked) {
@@ -4200,15 +4433,29 @@ function wireAgentBox(box) {
   });
   // The Fork button picks its source the way the picker does.
   box._pickResume = setResume;
+  // "Fork from here" opens a saved draft whose agent the server chose (that
+  // turn's) and whose files are pinned to that point: its source's record,
+  // read before the form opened, names it at once and brings its grants as
+  // the Fork button does — but no wait for it, which would move the start.
+  box._adoptForkSource = (task) => {
+    const rf = readResume(box);
+    if (!chosen || !rf?.taskId || task?.id !== rf.taskId) return;
+    chosen._sourceTask = task;
+    chosen.innerHTML = resumeChosenInner(rf, task);
+    syncForkState();
+    applyForkDefaults(task, { dependency: false });
+  };
   // A stored source (a reopened draft, the Parameters view) that is not in the
   // task list is fetched, so its chip names it and offers its options.
   const stored = chosen?.dataset.resume;
   const storedId = (() => { try { return JSON.parse(stored || 'null')?.taskId; } catch { return undefined; } })();
   if (storedId && !sourceTask()) loadTaskRecord(storedId).then((task) => withEndedGrants(task)).then((task) => {
-    if (!task || signal.aborted || chosen.dataset.resume !== stored) return;
+    if (!task || signal.aborted || chosen.dataset.resume !== stored || chosen._sourceTask?.id === task.id) return;
     chosen._sourceTask = task;
     chosen.innerHTML = resumeChosenInner(JSON.parse(stored), task);
     syncForkState();
+    // Its name is now known: the title field can say "Fork of #3: …".
+    box.dispatchEvent(new Event('title-source', { bubbles: true }));
   });
   syncForkState();
   syncAvatar();
@@ -4961,8 +5208,9 @@ function paintMarkdownSurface(el) {
 }
 
 // The TeX button beside every conversation message and Markdown preview.
-function texToggleHtml(disabled = false) {
-  return `<button type="button" class="tex-toggle" aria-label="TeX: typeset math" aria-pressed="${mathjaxEnabled()}" title="${disabled ? 'Enable Markdown in Appearance to typeset math' : 'Typeset math everywhere'}" ${disabled ? 'disabled' : ''}><span class="tex-mark" aria-hidden="true">T<span>E</span>X</span></button>`;
+// `label` names it in words beside its mark, where a menu shows it (the file viewer's ⋯ on a phone).
+function texToggleHtml(disabled = false, label = '') {
+  return `<button type="button" class="tex-toggle" aria-label="TeX: typeset math" aria-pressed="${mathjaxEnabled()}" title="${disabled ? 'Enable Markdown in Appearance to typeset math' : 'Typeset math everywhere'}" ${disabled ? 'disabled' : ''}><span class="tex-mark" aria-hidden="true">T<span>E</span>X</span>${label ? `<span class="artifact-tool-label" aria-hidden="true">${esc(label)}</span>` : ''}</button>`;
 }
 function wireTexToggles(root) {
   root?.querySelectorAll('.tex-toggle').forEach((btn) => {
@@ -5017,8 +5265,20 @@ async function forkFromMessage(button) {
   try {
     const draft = await api(`/api/tasks/${encodeURIComponent(forkTask)}/fork-agent`, {
       method: 'POST', body: JSON.stringify({ at, role, draft: true }) });
+    // It runs on the agent of that turn; one no longer offered here is
+    // replaced by the closest, and the form says so.
+    const agent = draft.params?.['agent:do'];
+    const { spec, note } = agent?.provider ? availableForkAgent(agent) : { note: '' };
+    if (note) {
+      const { model: _model, effort: _effort, ...kept } = agent;
+      draft.params = { ...draft.params, 'agent:do': { ...kept, ...spec } };
+    }
+    // Its source (an inherited message's is the task it was said in), read
+    // before the form draws, so its grants are there from the start.
+    const sourceId = agent?.resumeFrom?.taskId;
+    const source = sourceId ? await loadTaskRecord(sourceId).then(withEndedGrants).catch(() => null) : null;
     // Someone who went elsewhere meanwhile finds it among the drafts.
-    if (S.taskOpenEpoch === epoch) await openTaskForm(draft.workflow, draft);
+    if (S.taskOpenEpoch === epoch) await openTaskForm(draft.workflow, draft, undefined, undefined, { ...(note ? { modelNote: note } : {}), ...(source ? { forkSource: source } : {}) });
     else toast('Fork saved as a draft');
   } catch (error) { toast(error.message, true); }
   finally { button.disabled = false; }
@@ -5167,7 +5427,10 @@ function plainTaskError(text) {
   const trial = /Out of (?:credits|compute): your (\$[\d.,]+) free trial (is used up or held|ended|is used up)/i.exec(body);
   const paidPlan = /Out of (?:credits|compute): \S+'s (computers|included models) come with a paid plan/i.exec(body);
   const priced = /Out of credits: (.+?) would cost up to (\$[\d.,]+) of \S+ credits; (\$[\d.,]+) is left/i.exec(body);
-  const summary = paidPlan ? `${siteName()}’s ${paidPlan[1]} come with a paid plan.`
+  // Its price ceiling is below every computer that fits (or the one it names): the fixes say what it takes.
+  const tooLow = /This task's max price, (\$[\d.]+\/h), is below (?:every computer that can take it|(.+?), the computer it names)/.exec(body);
+  const summary = tooLow ? `Its max price (${tooLow[1]}) is below ${tooLow[2] ? `what ${tooLow[2].replace(/ \([^)]*\)$/, '')} costs` : 'every computer that can take it'}.`
+    : paidPlan ? `${siteName()}’s ${paidPlan[1]} come with a paid plan.`
     : trial ? `Your ${trial[1]} free trial ${trial[2] === 'ended' ? 'has ended' : trial[2] === 'is used up or held' ? 'is used up or held by work running now' : 'is used up'}.`
     : spent ? `This month’s ${spent[1]} of ${siteName()} credits is used up${spent[2] ? ' or held by work running now' : ''}.`
     : priced ? `${priced[1][0].toUpperCase()}${priced[1].slice(1)} would cost up to ${priced[2]}; ${priced[3]} of ${siteName()} credits is left.`
@@ -5185,6 +5448,9 @@ function plainTaskError(text) {
     : /GitHub PR identity is not connected|reconnect GitHub on your profile|Connect GitHub on your profile/i.test(body) ? 'Connect GitHub on your profile, then press Retry.'
     : /^merge failed: conflict/i.test(body) ? 'These changes conflict with newer work on the same branch. Ask the agent to resolve the conflict.'
     : /^merge failed/i.test(body) ? 'The changes couldn’t be landed. Ask the agent to look into it, or Retry.'
+    // Temporal's timeouts: which activity stays in Details (tavya-error 33f6295a8ac41d4a).
+    : /\bactivity Heartbeat timeout\b/.test(body) ? 'A step of this task stopped responding. Retry usually fixes this.'
+    : /\bactivity StartToClose timeout\b/.test(body) ? 'A step of this task took longer than its time limit. Retry usually fixes this.'
     : /file lock admission (?:timed out|is full)/i.test(body) ? 'The task’s computer was busy with another operation (starting, saving or parking it). Retry usually fixes this.'
     : toolsDidNotStart(body) ? `The agent’s tools didn’t start (${toolsDidNotStart(body)}). Retry carries on without them if they still won’t.`
     : '';
@@ -5254,6 +5520,8 @@ function providerBillingFix(text) {
     ?? [PROVIDER_BILLING[2], PROVIDER_BILLING[0], PROVIDER_BILLING[1]].find(([, named]) => named.test(text));
   return found ? { label: `Add ${found[2]} credits`, href: found[3], external: true } : null;
 }
+// A bigger computer for the task: its Parameters, where its size is.
+function biggerComputerFix(taskId) { return { label: 'Bigger computer', href: taskUrl(taskId, null, 'parameters') }; }
 function setupFixes(text, projectId, taskId) {
   const raw = String(text || '');
   const settings = globalRoute('organization');
@@ -5264,10 +5532,16 @@ function setupFixes(text, projectId, taskId) {
   // Only computers dearer than the task's price ceiling have room: start it on the cheapest of them
   // at its price (wiki features/compute-routing § Quote). The message names it: "run on AWS (tavya's) at $0.19/h".
   const dearer = /\brun on (.+?) at \$(\d+(?:\.\d+)?)\/h\b/i.exec(raw);
-  if (dearer && taskId) {
-    const name = dearer[1].replace(/ \([^)]*\)$/, '');
-    return [{ label: `Run on ${name} at $${dearer[2]}/h`, title: `Let it cost up to $${dearer[2]} an hour of credits, and try now`,
-      action: { computerPrice: Math.round(Number(dearer[2]) * 1e6), taskId } }];
+  // Or the cheapest one that fits, which then waits for its room: "allow $0.35/h to wait for Hetzner (tavya's)".
+  const cheaper = /\ballow \$(\d+(?:\.\d+)?)\/h to wait for (.+?)\.?$/i.exec(raw);
+  if ((dearer || cheaper) && taskId) {
+    const bare = (name) => name.replace(/ \([^)]*\)$/, '');
+    return [
+      ...(dearer ? [{ label: `Run on ${bare(dearer[1])} at $${dearer[2]}/h`, title: `Let it cost up to $${dearer[2]} an hour of credits, and try now`,
+        action: { computerPrice: Math.round(Number(dearer[2]) * 1e6), taskId } }] : []),
+      ...(cheaper ? [{ label: `Allow $${cheaper[1]}/h`, title: `Let it cost up to $${cheaper[1]} an hour of credits: it waits for ${bare(cheaper[2])} to have room`,
+        action: { computerPrice: Math.round(Number(cheaper[1]) * 1e6), taskId } }] : []),
+    ];
   }
   // Never bought a plan, or spent this month's credits: more on the plan, or one's own account
   // (a generation refused for its price: only more credits). The message names the
@@ -5321,7 +5595,7 @@ function setupFixes(text, projectId, taskId) {
   if (/waiting ahead of this one for \S+'s |\S+'s? disks take \d+ of (?:their|its) \d+ GB/.test(raw)) return [own];
   // The task's computer ran out of memory: a bigger one, in its Parameters.
   if (taskId && /more memory than it has|ran out of memory and was stopped|out of memory: killed process/i.test(raw))
-    return [{ label: 'Bigger computer', href: taskUrl(taskId, null, 'parameters') }];
+    return [biggerComputerFix(taskId)];
   // Otherwise: the places it names.
   return namedPlaces(raw, projectId, taskId);
 }
@@ -5338,7 +5612,9 @@ function namedPlaces(text, projectId, taskId) {
     [/Settings \u2192 Agents\b/, 'Agents', `${settings}#settings-agents`],
     [/Project settings \u2192 Connected apps/i, 'Connected apps', project && `${project}#project-connections`],
     [/Settings \u2192 Connected apps/, 'Connected apps', `${settings}#settings-connections`],
-    [/Settings \u2192 People\b/, 'Members', `${settings}#settings-people`],
+    // Early access moved from People to Advanced: a message naming either place opens it.
+    [/\b(?:[Ss]ettings|People|Advanced) \u2192 Early access\b/, 'Early access', `${settings}#settings-early-access`],
+    [/Settings \u2192 People\b(?! \u2192 Early access)/, 'Members', `${settings}#settings-people`],
     [/Project settings \u2192 Task defaults/i, 'Task defaults', project && `${project}#project-defaults`],
     [/Settings \u2192 Environment\b/, 'Environment', project && `${project}#project-environment`],
     [/Settings \u2192 (?:Git & GitHub|Resources)\b|organization settings \u2192 GitHub/i, 'GitHub', `${settings}#settings-code`],
@@ -5573,7 +5849,7 @@ function catchUp(long = true) {
   releaseHeldReads();
   flushBgRender();
   // Streamed text arrived out of sight; its bubble shows the latest.
-  if (S.selected) for (const role of Object.keys(S.liveOutput || {})) updateLiveBubble(role);
+  if (S.selected) updateLiveBubble();
   readAsksOnScreen();
   if (S.onboarding?.display === 'expanded') refreshOnboarding();
 }
@@ -5830,8 +6106,9 @@ function installShellListeners() {
   installInfoDotTips();
   installComputerPriceFix();
   installRunNow();
+  installAccountRecheck();
   installRepaintGuard();
-  window.addEventListener('popstate', () => { closeTaskFormPage(); applyRoute(); });
+  window.addEventListener('popstate', () => { if (backClosedOverlay()) return; closeTaskFormPage(); applyRoute(); });
 }
 
 // A background repaint waits while a press, an open menu or a text selection
@@ -6508,7 +6785,7 @@ const LIST_RELOAD_EVENTS = new Set([
   'repository-access.approval-requested',
   'repository-access.approval-resolved',
   'mcp.elicitation-requested', 'mcp.elicitation-resolved', 'mcp.elicitation-dismissed',
-  // An Avatār called in to decide a request, or its task ended (src/platform/avatar-decisions.ts).
+  // An Authorizer called in to decide a request, or its task ended (src/platform/avatar-decisions.ts).
   'avatar.decision-called', 'avatar.decision-missing',
   // A task started or stopped waiting for a machine (its runner lease): rows read it from the server.
   'world.machine-wait',
@@ -6797,12 +7074,12 @@ function connectWs() {
         // rows of their own and never replace it. Each agent keeps its own text.
         if (ev.payload.source === 'assistant') {
           noteLiveOutput(ev);
-          if (!document.hidden) updateLiveBubble(ev.payload.role || 'do'); // else when shown (catchUp)
+          if (!document.hidden) updateLiveBubble(); // else when shown (catchUp)
         }
       } else if (ev.type === 'agent.activity' || ev.type === 'conversation.message' || ev.type === 'conversation.explanation') {
         // The completed message supersedes its agent's live text; a new or
         // failed attempt voids it, so a half message never lingers as if final.
-        if (ev.type === 'agent.activity' && supersedesLiveOutput(ev)) delete S.liveOutput[ev.payload?.role || 'do'];
+        if (ev.type === 'agent.activity' && supersedesLiveOutput(ev)) delete S.liveOutput[liveSpeaker(ev.payload)];
         scheduleTaskPageRender();
       }
       if (S.meta?.timingEnabled && ev.timingDeliveryId && document.visibilityState === 'visible' && S.taskTab === 'checkin') {
@@ -6814,9 +7091,15 @@ function connectWs() {
       }
       // The fork happened (its first turn copied the session): what it inherited is cut there.
       if (ev.type === 'session.forked') S.forkHistory = {};
+      // A task its card follows ended, and closed items of it (wiki features/task-status § Work that ends by itself).
+      if (ev.type === 'status.updated') refreshTaskSoon('status');
       // Its Notes or its mode changed (wiki features/long-running).
       if ((ev.type === 'notes.updated' || ev.type === 'long-running.changed') && S.view?.taskId === ev.taskId) {
-        if (S.view.longRunning || ev.payload?.longRunning) loadAgentNotes(S.view, true);
+        // Another agent's page re-reads only to list a page the card does not know yet.
+        const shown = agentNotesOf(S.view);
+        const other = ev.type === 'notes.updated' && ev.payload?.agent && ev.payload.agent !== (shown?.agent || 'do')
+          && (shown?.pages || []).some((page) => page.agent === ev.payload.agent);
+        if ((S.view.longRunning || ev.payload?.longRunning) && !other) loadAgentNotes(S.view, true);
         if (ev.type === 'long-running.changed') refreshTask('params');
       }
       // A message of mine that waited carried the work on in a new task (after Confirm).
@@ -6830,7 +7113,9 @@ function connectWs() {
       } else if (ev.type === 'session.started' || ev.type === 'review.updated' || ev.type.startsWith('connection.') || ev.type.endsWith('.approval-dismissed')
         // A draft sub-task saved, queued or started: only the server's summaries know it.
         || ev.type === 'subtask.created' || ev.type === 'subtask.queued' || ev.type === 'subtask.started'
-        || ev.type === 'conversation.pending' || ev.type === 'world.machine-wait') {
+        || ev.type === 'conversation.pending' || ev.type === 'world.machine-wait'
+        // Its world started or stopped coming back from its checkpoint, or tavya settled its disk (src/world/restoring.ts).
+        || ev.type === 'world.restoring' || ev.type === 'world.restore-ended' || ev.type === 'world.disk-settled') {
         // Mid-turn metadata changes must not clear output or patch lifecycle state.
         refreshTaskSoon(ev.type);
       } else if (ev.type !== 'agent.output') scheduleTaskPageRender(); // sub-task fan-out, pushes, PR/world events: sections derived from S.taskEvents
@@ -8428,14 +8713,14 @@ function storeInstalledRoute(item, projectId) {
   return item.installed.length === 1 ? taskUrl(item.installed[0], taskRecord(item.installed[0]) || { projectId })
     : listRoute(projectBase(projectId), `store:${item.id} is:series`);
 }
-// The project's Avatār (src/domain/judge.ts): one per project, saved rather than run.
+// The project's Authorizer (src/domain/judge.ts): one per project, saved rather than run.
 function storeItemIsAvatar(item) { return !!item?.task?.params?.avatar; }
 // Kept rather than run: what it installed is there to open.
 function storeItemKept(item) { return item.repeatable || storeItemIsAvatar(item); }
 function organizationCeoProjectId(organizationId = S.organizationId) {
   return (S.projects || []).find((p) => p.organizationId === organizationId && p.coordinator)?.id || null;
 }
-// Where the Avatār decides, as the store says it: its CEO project's is the whole organization's.
+// Where the Authorizer decides, as the store says it: its CEO project's is the whole organization's.
 function judgeWhereLabel(project) { return project?.coordinator ? 'Whole organization' : project?.name || ''; }
 // "A specific project": the one new tasks go to, unless that is the CEO project.
 function judgeProjectChoice(organizationId = S.organizationId) {
@@ -8443,7 +8728,7 @@ function judgeProjectChoice(organizationId = S.organizationId) {
   return preferred && !preferred.coordinator && preferred.organizationId === organizationId ? preferred.id
     : ordinaryProjectForOrganization(organizationId)?.id || null;
 }
-// The store Avatār form's first question, in its head: the whole organization
+// The store Authorizer form's first question, in its head: the whole organization
 // (its CEO project) or a specific project (then, and only then, which one).
 // The route's project answers it; an answer there is no project for is off.
 function judgeWhereHtml(project) {
@@ -8457,7 +8742,7 @@ function judgeWhereHtml(project) {
     </span>${organization ? '' : projectPickerHtml('tf-project', project.id, true, (p) => !p.coordinator)}`;
 }
 // The project a store row is about: on the organization home, the
-// organization's Avatār is its CEO project's, and every other row's project is chosen.
+// organization's Authorizer is its CEO project's, and every other row's project is chosen.
 function storeItemProjectId(item) {
   return S.tab === 'home' && storeItemIsAvatar(item) ? organizationCeoProjectId() || storeProjectId() : storeProjectId();
 }
@@ -8480,7 +8765,7 @@ function storeAsksProject() {
 }
 function storeRowHtml(listed) {
   const avatar = storeItemIsAvatar(listed);
-  // On the organization home the Avatār is the organization's (its CEO
+  // On the organization home the Authorizer is the organization's (its CEO
   // project's) until asked otherwise; with no CEO project it can only be a
   // project's, chosen like any other row's.
   const ceo = avatar && S.tab === 'home' ? organizationCeoProjectId() : null;
@@ -8499,7 +8784,7 @@ function storeRowHtml(listed) {
   const where = avatar && !home && !asksWhere ? projectById(projectId) : null;
   const whereTip = !where ? '' : where.coordinator ? 'In the CEO project: it decides for the whole organization'
     : S.tab === 'home' ? `In ${where.name}, the only project` : `In ${where.name}, the project you are in`;
-  // The project's Avatār, once there, opens itself: there is only ever one.
+  // The project's Authorizer, once there, opens itself: there is only ever one.
   const href = avatar && installed ? storeInstalledRoute(item, projectId) : storeTaskRoute(projectId, item.id);
   const link = home ? `<a class="row-link" href="${esc(href)}" data-store-choose="${esc(item.id)}" draggable="false" tabindex="-1" aria-hidden="true"></a>`
     : `<a class="row-link" data-spa href="${esc(href)}" draggable="false" tabindex="-1" aria-hidden="true"></a>`;
@@ -8531,7 +8816,7 @@ async function applyStoreTaskRoute(projectId, id, routeIsCurrent) {
     toast('Not in the Task store', true);
     return go(listRoute(projectBase(projectId), STORE_VIEW_QUERY), { replace: true });
   }
-  // A second install of the project's Avatār opens the one it has.
+  // A second install of the project's Authorizer opens the one it has.
   if (storeItemIsAvatar(item) && item.installed?.length) return go(storeInstalledRoute(item, projectId), { replace: true });
   const carried = carriedStoreForm?.projectId === projectId && carriedStoreForm.id === id ? carriedStoreForm.params : null;
   carriedStoreForm = null;
@@ -8576,7 +8861,7 @@ function storeViewHtml() {
 // in place of the search). The default view loads it alongside, to recommend from.
 function taskStoreForQuery() {
   if (isStoreQuery(S.search)) {
-    // On the organization home the Avatār row is the CEO project's.
+    // On the organization home the Authorizer row is the CEO project's.
     const ceo = S.tab === 'home' ? organizationCeoProjectId() : null;
     return Promise.all([loadTaskStore(storeProjectId(), { force: true }), ceo && ceo !== storeProjectId() ? loadTaskStore(ceo, { force: true }) : false])
       .then((changed) => changed.some(Boolean));
@@ -8608,7 +8893,7 @@ async function dismissStoreRecs(projectId) {
 function storeRecsHtml() {
   const projectId = storeProjectId();
   if (S.tab === 'inbox' || viewIdForQuery(S.search) !== FOR_ME_VIEW || !projectId || !S.preferences || storeRecsDismissed(projectId)) return '';
-  // An Avatār is at your own risk: there to take, never recommended.
+  // An Authorizer is at your own risk: there to take, never recommended.
   const items = (S.taskStore?.[projectId] || []).filter((item) => !item.installed?.length && !storeItemIsAvatar(item));
   // Only what can run now: the rest wait in the store, and the one thing most of
   // them lack (a GitHub repository) is said once, not on every row.
@@ -8640,7 +8925,7 @@ function wireTaskStore() {
 async function runStoreItem(projectId, id, button) {
   const item = (S.taskStore?.[projectId] || []).find((candidate) => candidate.id === id);
   const avatar = storeItemIsAvatar(item);
-  // Installing an Avatār says what it risks first, as making one does.
+  // Installing an Authorizer says what it risks first, as making one does.
   if (avatar && !(await confirmAvatar({ judge: true }))) return;
   if (button) button.disabled = true;
   try {
@@ -8652,7 +8937,7 @@ async function runStoreItem(projectId, id, button) {
     const run = item?.runOnInstall ? await newestRun(task.id) : null;
     if (run) { toast('Installed'); go(taskUrl(run.id, run)); }
     else if (storeItemKept(item || {})) {
-      // A project's Avatār installed from the organization home is not the row's: say where it went.
+      // A project's Authorizer installed from the organization home is not the row's: say where it went.
       const elsewhere = avatar && S.tab === 'home' && projectId !== organizationCeoProjectId();
       toast(elsewhere ? `Installed in ${projectById(projectId)?.name || 'the project'}` : 'Installed', false,
         elsewhere ? { label: 'Open', fn: () => go(taskUrl(task.id, task)) } : undefined);
@@ -8665,7 +8950,7 @@ async function runStoreItem(projectId, id, button) {
     showTaskError(e, projectId);
   }
 }
-// The store Avatār's first question on the organization home: the whole
+// The store Authorizer's first question on the organization home: the whole
 // organization (its CEO project) or a specific project — and only then which.
 // A project that has one already opens it.
 function chooseJudgeWhere(id, button) {
@@ -8701,6 +8986,12 @@ const HOLD_REASONS = {
   merge: ['Needs merging', 'Waiting for you to merge'],
   ci: ['CI failed', 'CI failed and needs you'],
 };
+// A turn waiting for a model login only a person can add or sign in again
+// (src/domain/account-wait.ts): what it needs, and where to give it.
+function loginHold(w) {
+  if (w?.kind !== 'account' || accountWaitReason(w) !== 'login') return undefined;
+  return [waitingText(w), 'Add or sign in to a login in Settings → Agents'];
+}
 // What a task's pull request asks (SPEC §11.1): the task itself is not waiting on it.
 const PULL_REQUEST_REASONS = {
   'approval-requested': ['PR approval', 'waits for your approval'],
@@ -8732,7 +9023,7 @@ function attentionChip(t) {
   const { kind, pullRequest } = ask;
   const [label, title] = pullRequest
     ? [PULL_REQUEST_REASONS[kind][0], `The pull request for "${pullRequest}" ${PULL_REQUEST_REASONS[kind][1]}`]
-    : (kind === 'escalated' && HOLD_REASONS[t.lastView?.waitingFor?.reason]) || ATTENTION_REASONS[kind];
+    : (kind === 'escalated' && (HOLD_REASONS[t.lastView?.waitingFor?.reason] || loginHold(t.lastView?.waitingFor))) || ATTENTION_REASONS[kind];
   return statusHtml(label, 'human', { title, className: `attention ${kind}` });
 }
 // A row's project as a slug — `project` within an organization, `org/project`
@@ -8932,6 +9223,7 @@ async function loadSeriesRuns(id) {
 // badge, the schedule/next-trigger summary, the run count + latest status, and
 // expands to list the individual runs. `where` is its project label (taskRow's).
 function seriesRow(t, where = '') {
+  const archived = !!t.params?.archived;
   const expanded = S.expandedSeries?.has(t.id);
   const runs = expanded ? seriesRuns(t.id) : S._runsBySeries?.[t.id] || [];
   // The search counts archived runs too; the live pool alone is only a preview.
@@ -8942,15 +9234,16 @@ function seriesRow(t, where = '') {
   const runsHtml = expanded ? runs.map(runSubRow).join('') : '';
   const summary = bits.join('  ·  ');
   return `
-    <div class="task-row series-row${unreadRow(t)}" data-series="${t.id}">
+    <div class="task-row series-row${archived ? ' archived' : ''}${unreadRow(t)}" data-series="${t.id}">
       <button class="icon-btn series-caret task-lead" data-expand="${t.id}" title="Show runs" aria-expanded="${expanded}">${expanded ? '▾' : '▸'}</button>
       <div class="task-main">
-        <div class="task-title">${t.num != null ? `<span class="task-num">#${t.num}</span> ` : ''}${esc(t.title)} <span class="chip">Repeatable</span></div>
+        <div class="task-title">${t.num != null ? `<span class="task-num">#${t.num}</span> ` : ''}${esc(t.title)} <span class="chip">Repeatable</span>${archived ? ' <span class="chip">archived</span>' : ''}</div>
         <div class="task-sub">${where}</div>
       </div>
       <div class="task-state" title="${esc(summary)}">${attentionChip(t)}<span class="task-state-more">${esc(summary)}</span></div>
       <div class="task-right">
-        <button class="btn sm" data-runagain="${t.id}">Run again</button>
+        ${archived ? '' : `<button class="btn sm" data-runagain="${t.id}">Run again</button>`}
+        ${archiveButtonHtml(t.id, archived, t.params?.triggerState === 'armed')}
         <button class="icon-btn danger" data-delseries="${t.id}" title="Delete" aria-label="Delete">${ICON.trash}</button>
       </div>
       ${rowAskHtml(t)}
@@ -8977,7 +9270,7 @@ function awaitingApprovalStatus() {
 }
 /** Saved as an Avatar without running: it rests in the Avatar stage, editable like a draft. */
 function restingAvatar(t) { return !!t?.params?.avatar && !!t.params.draft && !t.lastView; }
-const avatarChip = () => `<span class="chip avatar-chip" title="${esc(conceptText('avatar'))}">✦ Avatār</span>`;
+const avatarChip = () => `<span class="chip avatar-chip" title="${esc(conceptText('avatar'))}">✦ Authorizer</span>`;
 
 function unreadRow(t) { return taskHasUnreadAsk(t.id) ? ' unread' : ''; }
 // How many items of its Status card are new to the reader (wiki features/task-status § Unseen).
@@ -8993,11 +9286,30 @@ function statusUnseenChip(t) {
 // whose label is the status column's), the title with where it lives and its
 // labels, the status in words, then stage and age. Whose move it is reads down
 // the list's left edge.
+// Archive puts a task out of the active lists and Unarchive brings it back
+// (POST /api/tasks/:id/archive): one icon on every row that can be put away —
+// started or not, a draft beside its Delete — and on a draft's own page. A task
+// waiting for its trigger is disarmed by it, and Unarchive leaves it a draft.
+const ARCHIVE_ICON = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="4" rx="1"/><path d="M5 8v11a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8"/><path d="M10 12h4"/></svg>';
+const UNARCHIVE_ICON = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 14 4 9 9 4"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/></svg>';
+function archiveTitle(archived, armed = false) {
+  return archived ? 'Unarchive — restore to the list' : armed ? 'Archive — hide from the list; its trigger stops' : 'Archive — hide from the list';
+}
+function archiveButtonHtml(id, archived, armed = false) {
+  return archived
+    ? `<button class="icon-btn" data-unarchive="${id}" data-shortcut="list.archive" title="${archiveTitle(true)}" aria-label="Unarchive">${UNARCHIVE_ICON}</button>`
+    : `<button class="icon-btn" data-archive="${id}" data-shortcut="list.archive" title="${archiveTitle(false, armed)}" aria-label="Archive">${ARCHIVE_ICON}</button>`;
+}
+
 function taskRow(t, { showTags = true, project = false } = {}) {
   const isDraft = t.params?.draft;
   const archived = t.params?.archived;
   const where = project ? projectLabel(t) : '';
-  if (isSeries(t.params) && !archived) return seriesRow(t, where);
+  // A task that never started — a draft or a series — is only its stored form:
+  // archived, it keeps its own row (and opens as its form or series page) with
+  // Unarchive for Archive. One that ran shows as the task it was (below).
+  const storedForm = !t.lastView;
+  if (isSeries(t.params) && (!archived || storedForm)) return seriesRow(t, where);
   if (t.params?.triggerState === 'armed' && !archived) {
     const trigger = triggerSummary(t.params.triggers);
     const why = attentionChip(t);
@@ -9011,16 +9323,17 @@ function taskRow(t, { showTags = true, project = false } = {}) {
       <div class="task-state" title="${esc(`${trigger} · ${conceptText('armed')}`)}">${why}${statusHtml('Waiting for trigger', 'waiting')}<span class="task-state-more">${esc(trigger)}</span></div>
       <div class="task-right">
         <button class="btn sm" data-runnow="${t.id}">Run now</button>
+        ${archiveButtonHtml(t.id, false, true)}
         <button class="icon-btn" data-canceltrig="${t.id}" title="Cancel the trigger — keep it as a draft" aria-label="Cancel trigger">${ICON.close}</button>
       </div>
       ${rowAskHtml(t)}
     </div>`;
   }
   // An archived row represents the whole logical task even when its current
-  // principal is a draft, armed task, or series. Open the task page in that case
-  // so its history remains visible and the task can be unarchived; active special
-  // rows retain their direct editing controls.
-  if (isDraft && !archived) {
+  // principal is a draft that ran before, or an armed task. Open the task page in
+  // that case so its history remains visible; active special rows retain their
+  // direct editing controls.
+  if (isDraft && (!archived || storedForm)) {
     const awaiting = awaitingApproval(t);
     const avatar = restingAvatar(t);
     const why = attentionChip(t);
@@ -9028,17 +9341,18 @@ function taskRow(t, { showTags = true, project = false } = {}) {
     const state = awaiting ? (rowAsk(t)?.kind === 'approval-requested' ? '' : awaitingApprovalStatus())
       : avatar ? avatarChip() : statusHtml('Draft', 'draft');
     return `
-    <div class="task-row${unreadRow(t)}" data-draft="${t.id}" tabindex="0" role="group" aria-label="${esc(t.title)}">
+    <div class="task-row${archived ? ' archived' : ''}${unreadRow(t)}" data-draft="${t.id}" tabindex="0" role="group" aria-label="${esc(t.title)}">
       ${statusHtml('', awaiting || why || rowOwnAsk(t) === 'approval-requested' ? 'human' : 'draft', { className: 'task-lead' })}
       <div class="task-main">
-        <div class="task-title">${t.num != null ? `<span class="task-num">#${t.num}</span> ` : ''}${esc(t.title)}</div>
+        <div class="task-title">${t.num != null ? `<span class="task-num">#${t.num}</span> ` : ''}${esc(t.title)}${archived ? ' <span class="chip">archived</span>' : ''}</div>
         <div class="task-sub">${where}${priorityFlag(t)}${showTags ? tagChips(t) : ''}</div>
       </div>
       <div class="task-state">${why}${state}</div>
       <div class="task-right">
         ${rowWhen(t)}
-        ${avatar ? `<button class="btn sm" data-fork-avatar="${t.id}">${ICON.fork}Fork</button>`
+        ${archived ? '' : avatar ? `<button class="btn sm" data-fork-avatar="${t.id}">${ICON.fork}Fork</button>`
           : awaiting ? '' : `<button class="btn sm" data-queue="${t.id}">Run task</button>`}
+        ${archiveButtonHtml(t.id, archived)}
         <button class="icon-btn danger" data-deldraft="${t.id}" title="Delete" aria-label="Delete">${ICON.trash}</button>
       </div>
       ${rowAskHtml(t)}
@@ -9053,9 +9367,7 @@ function taskRow(t, { showTags = true, project = false } = {}) {
   const ownAsk = !!why && !rowAsk(t)?.pullRequest;
   // Any task can be archived/un-archived — archiving only hides it from the list,
   // it never affects a running task's execution.
-  const archiveBtn = archived
-    ? `<button class="icon-btn" data-unarchive="${t.id}" data-shortcut="list.archive" title="Unarchive — restore to the list"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 14 4 9 9 4"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/></svg></button>`
-    : `<button class="icon-btn" data-archive="${t.id}" data-shortcut="list.archive" title="Archive — hide from the list"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="4" rx="1"/><path d="M5 8v11a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8"/><path d="M10 12h4"/></svg></button>`;
+  const archiveBtn = archiveButtonHtml(t.id, archived);
   // The lead is the most pressing of the row's statuses: an ask of a person
   // (its reason, or a pending approval) over what the task itself is doing.
   const lead = why || (v.approvalRequests && !v.state?.draft) ? 'human' : tone;
@@ -9090,7 +9402,7 @@ let rowAskEpoch = 0; // a stream that dropped may have missed some
 const rowAnswering = new Set(); // request ids whose answer is on its way
 const rowAnswered = new Set(); // and answered: gone from the row before its reload says so
 function rowDecisionKey(t) { return `${t.lastView?.pendingDecisions ?? ''}:${rowAskVersions.get(t.id) ?? 0}:${rowAskEpoch}`; }
-// (`avatar.decision-called|missing`: an Avatār called in to decide one of its requests, or it left one to people, src/platform/avatar-decisions.ts.)
+// (`avatar.decision-called|missing`: an Authorizer called in to decide one of its requests, or it left one to people, src/platform/avatar-decisions.ts.)
 const ROW_ASK_EVENT = /\.approval-(?:requested|resolved|dismissed)$|^connection\.(?:requested|resolved|updated|dismissed)$|^avatar\.decision-(?:called|missing)$/;
 function noteRowAskEvent(ev) {
   if (ev.taskId && ROW_ASK_EVENT.test(ev.type || '')) rowAskVersions.set(ev.taskId, (rowAskVersions.get(ev.taskId) ?? 0) + 1);
@@ -10098,7 +10410,7 @@ function wireTasksView() {
       ev.stopPropagation();
       // Deleting a draft is a hard delete with no undo, so confirm first.
       const record = taskRecord(b.dataset.deldraft);
-      const kind = restingAvatar(record) ? 'Avatār' : 'draft';
+      const kind = restingAvatar(record) ? 'Authorizer' : 'draft';
       if (!confirm(`Delete ${kind} "${record?.title || `this ${kind}`}"? This cannot be undone.`)) return;
       if (await deleteDraft(b.dataset.deldraft)) toast(`${kind[0].toUpperCase()}${kind.slice(1)} removed`);
     }),
@@ -10134,22 +10446,11 @@ function wireTasksView() {
     b.addEventListener('click', async (ev) => { ev.stopPropagation(); if (await deleteSeries(b.dataset.delseries)) refreshTasks(); }),
   );
   $('#main').querySelectorAll('[data-series]').forEach((e) => wireTaskNav(e, () => e.dataset.series));
-  const setArchived = async (id, archived) => {
-    const title = taskRecord(id)?.title || 'task';
-    try {
-      await api(`/api/tasks/${id}/archive`, { method: 'POST', body: JSON.stringify({ archived }) });
-      // Archiving only hides — offer an immediate one-click Undo so an accidental
-      // click is trivially reversible (it isn't destructive, just filtered out).
-      if (archived) toast(`Archived “${title.slice(0, 40)}”`, false, { label: 'Undo', fn: () => setArchived(id, false) });
-      else toast('Unarchived');
-      refreshTasks();
-    } catch (e) { toast(e.message, true); }
-  };
   $('#main').querySelectorAll('[data-archive]').forEach((b) =>
-    b.addEventListener('click', (ev) => { ev.stopPropagation(); setArchived(b.dataset.archive, true); }),
+    b.addEventListener('click', (ev) => { ev.stopPropagation(); setTaskArchived(b.dataset.archive, true); }),
   );
   $('#main').querySelectorAll('[data-unarchive]').forEach((b) =>
-    b.addEventListener('click', (ev) => { ev.stopPropagation(); setArchived(b.dataset.unarchive, false); }),
+    b.addEventListener('click', (ev) => { ev.stopPropagation(); setTaskArchived(b.dataset.unarchive, false); }),
   );
   $('#retry-search')?.addEventListener('click', async () => { const search = runSearch(); renderMain(); await search; renderMain(); });
   $('#list-more')?.addEventListener('click', async () => {
@@ -10667,6 +10968,22 @@ function consumingField(fields) {
   );
 }
 
+// Archive or unarchive a task, from a row or a draft's page. Archiving only
+// hides — no confirm, and an immediate one-click Undo so an accidental click is
+// trivially reversible. A task it disarmed says so; Undo (Unarchive) brings it
+// back as a draft and never re-arms it: Run does that. Returns whether it worked.
+async function setTaskArchived(id, archived) {
+  const title = taskRecord(id)?.title || 'task';
+  let result;
+  try { result = await api(`/api/tasks/${id}/archive`, { method: 'POST', body: JSON.stringify({ archived }) }); }
+  catch (e) { toast(e.message, true); return false; }
+  if (archived) toast(`Archived “${title.slice(0, 40)}”${result?.disarmed?.length ? ' — its trigger stopped' : ''}`, false,
+    { label: 'Undo', fn: () => setTaskArchived(id, false) });
+  else toast('Unarchived');
+  refreshTasks();
+  return true;
+}
+
 // A series never ran a workflow of its own, so it is deleted like a draft; its
 // runs stay as ordinary tasks, and the task store offers it again.
 async function deleteSeries(id) {
@@ -10780,6 +11097,8 @@ function eventTriggerHtml(trigger, { followUp = false } = {}) {
       </select>
       <input id="ev-key" placeholder="per {{issue.number}}" value="${esc(trigger?.concurrency?.key || '')}" ${mode ? '' : 'hidden'}
         title="One run per value, e.g. {{issue.number}}; empty means one at a time" autocomplete="off" spellcheck="false">
+      ${followUp ? '' : `<input id="ev-title" placeholder="Run title: #{{issue.number}} {{issue.title}}" value="${esc(trigger?.title || '')}" aria-label="Run title"
+        title="Each run's title, filled from its event; empty: the task's title" maxlength="300" autocomplete="off" spellcheck="false">`}
       <button type="button" class="btn sm" id="ev-add-gate" title="A model reads each event first and decides whether it starts a run" ${followUp || trigger?.gate ? 'hidden' : ''}>＋ Ask first…</button>
       ${trigger?.gate ? eventGateHtml(trigger.gate.prompt) : ''}
     </div>
@@ -10808,11 +11127,13 @@ function collectEventTrigger(existing) {
     where[path] = op === 'eq' ? eventValue(value) : op === 'in' ? { in: value.split(',').map(eventValue).filter((v) => v !== '') }
       : { [op]: value.trim() };
   });
-  const { where: _w, concurrency: before, type: _t, kind: _k, recurring: _r, gate: asked, ...kept } = existing || {};
+  const { where: _w, concurrency: before, type: _t, kind: _k, recurring: _r, gate: asked, title: shown, ...kept } = existing || {};
   const mode = $('#ev-mode')?.value || '';
   const key = ($('#ev-key')?.value || '').trim();
   const gate = ($('#ev-gate')?.value || '').trim();
-  return { kind: 'event', type, ...kept, ...(Object.keys(where).length ? { where } : {}),
+  const titleInput = $('#ev-title');
+  const title = titleInput ? titleText(titleInput.value) : shown;
+  return { kind: 'event', type, ...kept, ...(title ? { title } : {}), ...(Object.keys(where).length ? { where } : {}),
     ...(mode ? { concurrency: { ...(key ? { key } : {}), mode, ...(mode === 'continue' && before?.after ? { after: before.after } : {}) } } : {}),
     ...(gate ? { gate: { ...asked, prompt: gate } } : {}),
     ...($('#trig-repeatable')?.checked ? { recurring: true } : {}) };
@@ -11273,14 +11594,66 @@ async function consumeTaskFormDefaults(projectId, workflow) {
 }
 
 // A waiting task is a real, numbered task already: its page names it and what
-// it waits for. (HTML: escaped here.)
+// it waits for; the title field below the head is its title. (HTML: escaped here.)
 function taskFormTitle(draft) {
   const p = draft?.params || {};
   if (p.triggerState === 'armed' && !isSeries(p) && draft.num != null)
-    return `<span class="task-num">#${draft.num}</span> ${esc(draft.title)} ${statusHtml(triggerSummary(p.triggers) || 'Waiting for trigger', 'waiting', { title: 'Starts by itself when its trigger fires' })}`;
+    return `<span class="task-num">#${draft.num}</span> ${statusHtml(triggerSummary(p.triggers) || 'Waiting for trigger', 'waiting', { title: 'Starts by itself when its trigger fires' })}`;
   if (awaitingApproval(draft) && draft.num != null)
-    return `<span class="task-num">#${draft.num}</span> ${esc(draft.title)} ${awaitingApprovalStatus()}`;
-  return !draft ? 'New task' : p.triggerState === 'armed' || isSeries(p) ? 'Edit task' : restingAvatar(draft) ? 'Edit Avatār' : 'Edit draft';
+    return `<span class="task-num">#${draft.num}</span> ${awaitingApprovalStatus()}`;
+  return !draft ? 'New task' : p.triggerState === 'armed' || isSeries(p) ? 'Edit task' : restingAvatar(draft) ? 'Edit Authorizer' : 'Edit draft';
+}
+
+// ── title field (wiki features/task-titles) ──────────────────────────────────
+// A task's title, set as its heading rather than a boxed input. Someone's own
+// words are its value; empty, it is automatic: the placeholder shows the title
+// the task gets (derivedTitle, the server's own function), muted, following
+// the prompt as it is typed. Typing makes it someone's; clearing it gives it
+// back. The textarea grows with what it shows (`data-shown`, a grid twin), so a
+// long title wraps like a heading. (HTML: escaped here.)
+function titleFieldHtml(id, { value = '', auto = '', editable = true, cls = '' } = {}) {
+  const placeholder = auto || 'Title';
+  return `<div class="title-field${value ? '' : ' auto'}${auto ? '' : ' untitled'}${cls ? ` ${cls}` : ''}" data-shown="${esc(value || placeholder)}">`
+    + `<textarea id="${esc(id)}" class="title-input" rows="1" maxlength="300" spellcheck="true" aria-label="Title" placeholder="${esc(placeholder)}"${editable ? '' : ' readonly'}>${esc(value)}</textarea></div>`;
+}
+// One line: what a title may hold (Enter saves or moves on, a paste's newlines become spaces).
+function titleText(value) {
+  return String(value ?? '').replace(/\s+/g, ' ').trim();
+}
+// Repaint a title field after its value or automatic title changed.
+function paintTitleField(input, auto) {
+  const field = input.closest('.title-field');
+  if (auto !== undefined) input.placeholder = auto || 'Title';
+  if (/\n/.test(input.value)) input.value = input.value.replace(/\s*\n\s*/g, ' ');
+  field.classList.toggle('auto', !input.value.trim());
+  field.classList.toggle('untitled', input.placeholder === 'Title');
+  field.dataset.shown = input.value || input.placeholder;
+}
+// The task a form's main agent forks, as its automatic title names it:
+// undefined when it forks none, null while that task is not known here yet.
+function formForkSource(root) {
+  const chosen = root?.querySelector('.agent-field[data-agent="do"] .af-resume-chosen, .agent-field[data-agent="unified"] .af-resume-chosen');
+  let id;
+  try { id = JSON.parse(chosen?.dataset.resume || 'null')?.taskId; } catch { id = undefined; }
+  if (!id) return undefined;
+  return (chosen._sourceTask?.id === id ? chosen._sourceTask : taskRecord(id)) || null;
+}
+// The automatic title of the task a form describes, as the server will name it
+// (undefined: not known yet, so the field keeps what it shows).
+function formAutoTitle(root, values, promptName) {
+  const text = (name) => root?.querySelector(`[data-field="${CSS.escape(name)}"]`)?.value;
+  const prompt = promptName ? text(promptName) ?? '' : '';
+  const command = text('command');
+  const fork = formForkSource(root);
+  if (fork === null) return undefined; // not known yet: keep what it shows
+  // A co-ordinator's prompt that is its role text (wireRolePrompt loads it) is named by its role.
+  const box = root?.querySelector('#tf-coordinator');
+  const role = root?.querySelector('.prompt-field textarea[data-field]')?._rolePrompt;
+  const rolePrompt = (box ? box.checked : !!values?.coordinator) && !!role && !!prompt.trim() && prompt.trim() === role.trim();
+  const titles = globalThis.TavyaTaskTitle; // web/task-title.js, from the shell
+  if (!titles) return undefined;
+  const title = titles.derivedTitle({ prompt, command }, { rolePrompt, forkOf: fork });
+  return title === titles.UNTITLED_TASK && !prompt.trim() && !command?.trim() ? '' : title;
 }
 
 // The browser tab's name for a task form page: what it edits, else what the page is.
@@ -11460,7 +11833,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
   const templateEdit = opts?.templateEdit || null;
   const seed = draft ? null : templateEdit?.template || opts?.template || null;
   const store = draft ? null : opts?.store || null;
-  // The project's Avatār (src/domain/judge.ts): saved, never run, it says what it does.
+  // The project's Authorizer (src/domain/judge.ts): saved, never run, it says what it does.
   const judgeForm = !!(values.avatar && values.judge);
   // Priority and tags: a task's own once it has an id; until then a
   // template's (its tags where this project has them), applied on create.
@@ -11470,6 +11843,8 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
   const armed = draft?.params?.triggerState === 'armed'; // a "waiting for trigger" task
   const series = isSeries(draft?.params); // a repeatable task
   const editInPlace = armed || series; // neither has a running workflow — edit its stored params
+  // A stored draft (or waiting task) can be put away from its own page, as from its row.
+  const archivable = !!draft?.id && !templateEdit && !judgeForm && !store;
   // A new task can start over from another template (a fork keeps its own form).
   const templatePickable = !draft && !templateEdit && !opts?.fork && !store;
   // Carry over seed text (or whatever was typed before switching
@@ -11531,7 +11906,8 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
   // runs on, then its branches and when it starts.
   const agentRank = (f) => (f.type === 'agent' ? 0 : f.type === 'responder' ? 1 : f.type === 'confirmer' ? 2 : f.type === 'computer' ? 2.5 : 3);
   const agentFields = restFields.filter((f) => agentRank(f) < 3).sort((a, b) => agentRank(a) - agentRank(b));
-  const otherFields = restFields.filter((f) => agentRank(f) === 3);
+  // "Allow several branches" does nothing for a task without repositories.
+  const otherFields = restFields.filter((f) => agentRank(f) === 3 && (f.name !== 'multiPr' || worksInRepositories(projectId, inherited)));
   const mainAgentField = agentFields.find((f) => f.type === 'agent' && (f.role || f.name) === 'do') || agentFields.find((f) => f.type === 'agent');
   // The main agent acts with the task's own authority: its level and projects,
   // vault credentials, cards and budget — the same API fields as always.
@@ -11542,22 +11918,27 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
         <span>Vault credentials</span><span class="tf-vault-count" id="tf-vault-count">Loading…</span></button></div>
       ${taskPaymentsHtml('tf-payments')}
     </div>`;
-  // The Avatār row; the project's Avatār's comes first, under its instructions:
+  // The Authorizer row; the project's Authorizer's comes first, under its instructions:
   // what it can and does is the point of it, and nothing else of it runs.
   const avatarSectionTag = `<section class="tf-section tf-avatar">${avatarSectionHtml(values.avatar, judgeForm
     ? { duties: values.judge, can: store?.can || judgeCanText({ ...selectedAuthorization, capabilities: draft?.params?._authorization?.capabilities }) }
     : undefined)}</section>`;
+  // Its title: someone's words, or empty for the automatic one (wiki features/task-titles).
+  // A store task's title is the store's name (its event trigger titles each
+  // run: `#{{issue.number}} …`); a form moved to another project keeps what was typed.
+  const initialTitle = draft ? (draft.titleManual === false ? '' : draft.title || '') : titleText(opts?.title ?? store?.task?.title ?? '');
+  const initialAuto = draft?.titleManual === false ? draft.title : '';
   const agentSectionHtml = (f) => f === mainAgentField
     ? renderField(f, values[f.name], inherited[f.name], false, undefined, { authority: { html: mainAuthorityHtml, summary: authorizationSummary(selectedAuthorization, authorizationProjects) } })
     : f.type === 'computer' && !templateEdit
-      ? `${renderField(f, values[f.name], inherited[f.name], false, undefined, { price: true })}${computerQuoteHtml()}`
+      ? `${renderField(f, values[f.name], inherited[f.name], false, undefined, { task: true, priceBy: draft?.params?._maxPriceBy })}${computerQuoteHtml()}`
       : renderField(f, values[f.name], inherited[f.name]);
   root.innerHTML = `
     <div class="task-form-page" id="tf-page" tabindex="-1" data-title="${esc(taskFormTabTitle(draft, formTitle))}">
       <div class="tf-head">
         <div class="tf-head-inner">
           <button class="icon-btn" id="tf-close" data-shortcut="nav.close" title="${editInPlace ? 'Back (Esc) — your changes are kept' : 'Back (Esc) — your work is kept as a draft'}">←</button>
-          <h2>${formTitle ? esc(formTitle) : taskFormTitle(draft)}</h2>${store?.summary ? policyTip(store.summary) : ''}
+          <h2>${formTitle ? esc(formTitle) : taskFormTitle(draft)}</h2>${store?.summary ? policyTip(store.summary) : ''}${archivable && draft.params.archived ? '<span class="chip" id="tf-archived">Archived</span>' : ''}
           ${templateEdit ? `<input id="tf-template-name" class="tf-template-name" placeholder="Template name" aria-label="Template name" maxlength="120" value="${esc(templateEdit.name ?? templateEdit.template?.name ?? '')}">`
             : proj && judgeForm && store ? judgeWhereHtml(proj)
             : proj ? `<span class="tf-crumb">in</span>${projectPickerHtml('tf-project', projectId, !draft)}` : ''}
@@ -11568,6 +11949,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
             <span class="tf-savestate save-state quiet" id="tf-savestate" role="status"></span>
             ${opts?.share ? `<button type="button" class="btn sm" id="tf-share-ask" title="Ask ${esc(siteName())} about it instead">Ask</button><button type="button" class="btn sm" id="tf-add-to-task" title="Send it to one of your tasks instead">Add to task…</button>` : ''}
             ${templatePickable ? `<button type="button" class="tf-template" id="tf-template" title="Start from a template" aria-label="Template${opts?.template ? `: ${esc(opts.template.name)}` : ''}">${ICON.template}${opts?.template ? `<span class="tf-template-label">${esc(opts.template.name)}</span>` : ''}</button>` : ''}
+            ${archivable ? `<button type="button" class="icon-btn" id="tf-archive" title="${archiveTitle(!!draft.params.archived, armed || draft.params.triggerState === 'armed')}" aria-label="${draft.params.archived ? 'Unarchive' : 'Archive'}">${draft.params.archived ? UNARCHIVE_ICON : ARCHIVE_ICON}</button>` : ''}
           </div>
         </div>
       </div>
@@ -11577,6 +11959,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
         <div class="tf-columns parameter-fields" id="tf-body" data-project-id="${esc(projectId)}">
           <div class="tf-main">
             ${templateEdit ? '' : '<div class="tf-ready" id="tf-ready" role="status" hidden></div>'}
+            ${templateEdit ? '' : `<h1 class="tf-title">${titleFieldHtml('tf-title', { value: initialTitle, auto: initialAuto })}</h1>`}
             ${draft?.id && !templateEdit ? taskCreatorHtml({ taskId: draft.id, creator: recordCreator(draft) }) : ''}
             ${promptField ? renderField(promptField, values[promptField.name], inherited[promptField.name], true) : ''}
             ${judgeForm ? avatarSectionTag : ''}
@@ -11618,7 +12001,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
           ${judgeForm ? '' : `<button class="btn" id="tf-draft" title="${esc(conceptText('draft'))}">${editInPlace ? 'Return to draft' : 'Save draft'}</button>`}`}
           <button class="btn primary" id="tf-queue">${templateEdit ? 'Save template' : editInPlace ? 'Save' : judgeForm ? (store ? 'Install' : 'Save')
             : store?.repeatable && values.repeatable ? 'Install' : 'Run task'}<span class="kbd">${esc(fmtKeys(SEND_KEYS))}</span></button>
-          ${judgeForm || templateEdit ? '' : `<button class="btn" id="tf-save-avatar" hidden title="Saved, never run: its forks act for it">Save as Avatār<span class="kbd">${esc(fmtKeys(SEND_KEYS))}</span></button>`}
+          ${judgeForm || templateEdit ? '' : `<button class="btn" id="tf-save-avatar" hidden title="Saved, never run: its forks act for it">Save as Authorizer<span class="kbd">${esc(fmtKeys(SEND_KEYS))}</span></button>`}
         </div>
       </div>
     </div>`;
@@ -11643,7 +12026,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
     const hadAttachments = formImages.length + formFiles.length > 0;
     // A store task keeps what it is (its triggers, title, store link) and your prompt.
     const edited = store ? formState().body : {};
-    // The store Avatār's words and authority are its new place's; what you chose
+    // The store Authorizer's words and authority are its new place's; what you chose
     // (what it does, who may call it, instructions you rewrote) comes along.
     const storeParams = !store ? null : judgeForm
       ? { judge: readJudgeSection($('#tf-body')), avatar: { ...seedParams.avatar, ...readAvatarSection($('#tf-body')) },
@@ -11651,7 +12034,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
       : { ...seedParams, triggers: edited.triggers, repeatable: edited.repeatable,
         ...(promptName && carried.trim() ? { [promptName]: carried } : {}) };
     clearTimeout(saveTimer);
-    // The CEO project is where the organization's Avatār goes, not where new tasks
+    // The CEO project is where the organization's Authorizer goes, not where new tasks
     // do: leaving a project for it remembers that project, which "A specific
     // project" then comes back to.
     if (!projectById(nextProjectId)?.coordinator) rememberNewTaskProject(nextProjectId);
@@ -11674,11 +12057,11 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
       carriedStoreForm = { projectId: nextProjectId, id: store.id, params: storeParams };
       return go(storeTaskRoute(nextProjectId, store.id), { replace: true });
     }
-    openTaskForm(wf, undefined, carried.trim(), undefined, { projectId: nextProjectId,
+    openTaskForm(wf, undefined, carried.trim(), undefined, { projectId: nextProjectId, title: titleText($('#tf-title')?.value),
       ...(opts?.share ? { share: { ...opts.share, text: carried.trim() } } : {}) });
   };
   wireProjectPicker($('#tf-project'), moveForm);
-  // The store Avatār's "Whole organization or a specific project?": each is a
+  // The store Authorizer's "Whole organization or a specific project?": each is a
   // project of its own (the CEO project, or one to pick), so choosing moves the form.
   root.querySelector('.tf-where-scope')?.addEventListener('click', (event) => {
     const choice = event.target.closest('[data-scope]');
@@ -11735,6 +12118,20 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
     openTaskForm(nextWorkflow, undefined, carried, params, { projectId, ...(template ? { template } : {}) });
   }));
   $('#tf-close').addEventListener('click', () => closeForm());
+  // Archive keeps what was typed (closing flushes it), then puts the draft away
+  // and leaves its page; an archived draft's page unarchives it and stays.
+  $('#tf-archive')?.addEventListener('click', async () => {
+    const button = $('#tf-archive');
+    const archived = !draft.params.archived;
+    button.disabled = true;
+    if (archived) { closeForm(); await saveChain; }
+    if (!(await setTaskArchived(draft.id, archived))) { if (button.isConnected) button.disabled = false; return; }
+    if (archived || !button.isConnected) return;
+    draft.params = { ...draft.params, archived: false };
+    Object.assign(button, { innerHTML: ARCHIVE_ICON, title: archiveTitle(false), disabled: false });
+    button.setAttribute('aria-label', 'Archive');
+    $('#tf-archived')?.remove();
+  });
   // The other agents' Authorization rows start from the main agent's, live.
   const mainAuthority = () => ({
     authorization: readAuthorizationEditor($('#tf-authorization')),
@@ -11823,7 +12220,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
   const storedVaultGrants = draft?.params?._authorization?.capabilities ?? seed?.credentialGrants ?? store?.task?.credentialGrants ?? inheritedVault.credentialGrants ?? [];
   const vaultGrantIds = new Set(storedVaultGrants
     .filter((c) => c.startsWith('use-credential:item:')).map((c) => c.slice('use-credential:item:'.length)));
-  // The project's Avatār's "every credential", which the picker does not list, stays as it is.
+  // The project's Authorizer's "every credential", which the picker does not list, stays as it is.
   const vaultOtherGrants = judgeForm ? storedVaultGrants.filter((c) => c === 'use-credential:*') : [];
   let vaultCredentialPolicies = JSON.parse(JSON.stringify(draft?.params?._authorization?.credentialPolicies ?? seed?.credentialPolicies ?? inheritedVault.credentialPolicies ?? {}));
   let refreshVaultCount = () => {};
@@ -11880,8 +12277,9 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
   // The id of the draft this form is editing. Starts as the passed-in draft; a
   // brand-new task gets one lazily the first time auto-save persists real content.
   let draftId = draft?.id || null;
-  // A store task's title rides the first create too: `#{{issue.number}} …` names each run of its series.
-  const orgSeed = () => ({ ...(store ? { title: store.task.title } : {}), ...(orgRec.id || templateEdit ? {} : { ...(orgRec.params.priority ? { priority: orgRec.params.priority } : {}),
+  // A title someone gave rides the first create (a store task's too: its name);
+  // none, and the server names it as the field showed.
+  const orgSeed = (st) => ({ ...(st?.title ? { title: st.title } : {}), ...(orgRec.id || templateEdit ? {} : { ...(orgRec.params.priority ? { priority: orgRec.params.priority } : {}),
     ...(orgRec.tags.length ? { tags: orgRec.tags.map(tagPathStr) } : {}) }) });
   const hasPolicy = () => !!(taskCredPolicy.order?.length || taskCredPolicy.on?.length || taskCredPolicy.off?.length);
   // Prompt attachments ride inside `params` (references only), so they flow
@@ -11906,7 +12304,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
     // An Avatar only once its risk was acknowledged: auto-save never makes one.
     const avatar = avatarCommitted ? readAvatarSection($('#tf-body')) : undefined;
     if (avatar) body.avatar = avatar;
-    // What the project's Avatār does; no longer an Avatār, it decides nothing.
+    // What the project's Authorizer does; no longer an Authorizer, it decides nothing.
     if (judgeForm) body.judge = avatar ? readJudgeSection($('#tf-body')) : false;
     const coordinator = readCoordinatorSection($('#tf-body'));
     if (coordinator) body.coordinator = coordinator;
@@ -11921,6 +12319,8 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
     if (ctx) body.wikiContext = wikiRefMatches(ctx.value).map((ref) => ref.raw);
     return {
       body, notes: $('#tf-notes')?.value ?? '',
+      // '' is the automatic title; absent on a template's form, which has none.
+      ...($('#tf-title') ? { title: titleText($('#tf-title').value) } : {}),
       authorization: readAuthorizationEditor($('#tf-authorization')),
       // Per-task vault item grants (wiki plans/PLAN-passwords §6) — the credential picker.
       credentialGrants: inheritedVault.error ? undefined : [...vaultOtherGrants, ...[...vaultGrantIds].map((id) => `use-credential:item:${id}`)],
@@ -11929,11 +12329,11 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
   };
   // Whether the user has actually put something worth keeping into a NEW task —
   // guards against spawning empty drafts just from opening the form.
-  const hasContent = ({ body, notes }) => {
+  const hasContent = ({ body, notes, title }) => {
     // Wiki context alone (default or edited) isn't "content" worth a draft — it
     // rides along once there's a real prompt/command. Exclude it from the scan.
     const { wikiContext: _wc, paymentPolicy: _paymentPolicy, ...rest } = body;
-    return notes.trim() !== '' ||
+    return notes.trim() !== '' || !!title ||
       hasPolicy() ||
       formImages.length > 0 ||
       formFiles.length > 0 ||
@@ -11966,6 +12366,14 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
   // newer edit. Chaining guarantees each save sees the previous one's `draftId`/
   // `lastSaved` and lands in order, so the most recent edit always wins.
   let saveChain = Promise.resolve();
+  // The title as last written: a rename is its own request (PATCH …/title), after
+  // the params, so going back to automatic names it by the prompt just saved.
+  let savedTitle = draft ? initialTitle : null;
+  const saveTitle = async (id, st) => {
+    if (st.title === undefined || st.title === savedTitle) return;
+    await api(`/api/tasks/${id}/title`, { method: 'PATCH', body: JSON.stringify({ title: st.title }) });
+    savedTitle = st.title;
+  };
   function persistDraft(st = formState()) {
     if (templateEdit) return saveChain; // a template is saved only by its Save button
     // Snapshot the signature at CALL time (the DOM may be gone by the time this link
@@ -11983,13 +12391,15 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
       if (current) paintSaveState($('#tf-savestate'), 'saving', editInPlace ? 'Saving…' : 'Saving draft…');
       try {
         if (!draftId) {
-          const created = await api(`/api/projects/${projectId}/tasks`, { method: 'POST', body: JSON.stringify({ ...orgSeed(), workflow: wf, params: st.body, notes: st.notes, authorization: st.authorization, credentialGrants: st.credentialGrants, credentialPolicies: st.credentialPolicies, draft: true, allowAttenuation: true }) });
+          const created = await api(`/api/projects/${projectId}/tasks`, { method: 'POST', body: JSON.stringify({ ...orgSeed(st), workflow: wf, params: st.body, notes: st.notes, authorization: st.authorization, credentialGrants: st.credentialGrants, credentialPolicies: st.credentialPolicies, draft: true, allowAttenuation: true }) });
           draftId = created.id;
+          savedTitle = st.title ?? null;
         } else {
           await Promise.all([
             api(`/api/tasks/${draftId}/params`, { method: 'PATCH', body: JSON.stringify({ params: st.body, replace: true, allowAttenuation: true }) }),
             api(`/api/tasks/${draftId}/notes`, { method: 'PATCH', body: JSON.stringify({ notes: st.notes }) }),
           ]);
+          await saveTitle(draftId, st);
           // Authorization is stored inside params, so it must follow the params
           // replacement. Notes use an independent column and can land alongside it.
           await api(`/api/tasks/${draftId}/authorization`, { method: 'PATCH', body: JSON.stringify({ authorization: st.authorization, credentialGrants: st.credentialGrants, credentialPolicies: st.credentialPolicies, allowAttenuation: true }) });
@@ -12061,6 +12471,26 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
   }
   $('#tf-body').addEventListener('input', autoSaveSoon);
   $('#tf-body').addEventListener('change', autoSaveSoon);
+  // The title field's automatic title follows the prompt, the fork it continues
+  // and a co-ordinator's role as they change (wiki features/task-titles).
+  const titleInput = $('#tf-title');
+  if (titleInput) {
+    const syncTitle = () => { if (titleInput.isConnected) paintTitleField(titleInput, formAutoTitle($('#tf-body'), values, promptField?.name)); };
+    for (const type of ['input', 'change', 'title-source']) $('#tf-body').addEventListener(type, syncTitle);
+    // Enter moves on to the prompt; the title is one line.
+    titleInput.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter' || e.isComposing || e.metaKey || e.ctrlKey || e.altKey) return;
+      e.preventDefault();
+      const prompt = promptField && $('#tf-body').querySelector(`[data-field="${CSS.escape(promptField.name)}"]`);
+      if (prompt) { prompt.focus(); prompt.setSelectionRange?.(prompt.value.length, prompt.value.length); }
+    });
+    syncTitle();
+  }
+  // "Fork from here": a fork whose source's model is gone says what it runs
+  // on instead, and its source's grants come in as the Fork button's do.
+  const mainBox = $('#tf-body').querySelector('.agent-field[data-agent="do"], .agent-field[data-agent="unified"]');
+  if (opts?.modelNote) mainBox?._modelNote?.(opts.modelNote);
+  if (opts?.forkSource) mainBox?._adoptForkSource?.(opts.forkSource);
   // The Fork button: the source is picked as in the form (its grants, waiting
   // for it), and that is what the form opened with — not yet worth a draft.
   if (opts?.fork) {
@@ -12094,8 +12524,9 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
     if (draftId) return draftId;
     // Empty form, but the user is organizing it — mint a bare draft to hold the tags.
     const state = formState();
-    const created = await api(`/api/projects/${projectId}/tasks`, { method: 'POST', body: JSON.stringify({ ...orgSeed(), workflow: wf, params: state.body, authorization: state.authorization, credentialGrants: state.credentialGrants, credentialPolicies: state.credentialPolicies, draft: true, allowAttenuation: true }) });
+    const created = await api(`/api/projects/${projectId}/tasks`, { method: 'POST', body: JSON.stringify({ ...orgSeed(state), workflow: wf, params: state.body, authorization: state.authorization, credentialGrants: state.credentialGrants, credentialPolicies: state.credentialPolicies, draft: true, allowAttenuation: true }) });
     draftId = created.id;
+    savedTitle = state.title ?? null;
     refreshTasks();
     return draftId;
   }
@@ -12255,7 +12686,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
       let primaryId = draftId || draft?.id || null;
       let createdWithAttempts = false;
       let knownDraftAttemptIds = [];
-      // Installing the project's Avatār is a grant like running a task: one its
+      // Installing the project's Authorizer is a grant like running a task: one its
       // installer cannot make asks whom to ask (below), never saves it quietly weaker.
       const lenient = draftMode && !judgeForm;
       const authorizationOptions = {
@@ -12274,6 +12705,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
           api(`/api/tasks/${draft.id}/params`, { method: 'PATCH', body: JSON.stringify({ params: st.body, replace: true, keepArmed: !draftMode, ...paramsOptions }) }),
           api(`/api/tasks/${draft.id}/notes`, { method: 'PATCH', body: JSON.stringify({ notes: st.notes }) }),
         ]);
+        await saveTitle(draft.id, st);
         await api(`/api/tasks/${draft.id}/authorization`, { method: 'PATCH', body: JSON.stringify({ authorization: st.authorization, credentialGrants: st.credentialGrants, credentialPolicies: st.credentialPolicies, ...authorizationOptions }) });
       } else if (draftId) {
         // Auto-save (or a prior edit) already materialised the draft — update it in place.
@@ -12288,6 +12720,8 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
             api(`/api/tasks/${draftId}/notes`, { method: 'PATCH', body: JSON.stringify({ notes: st.notes }) }),
           ]);
         }
+        // Named before it starts: its workflow keeps the title it started with.
+        await saveTitle(draftId, st);
         await Promise.all([
           api(`/api/tasks/${draftId}/authorization`, { method: 'PATCH', body: JSON.stringify({ authorization: st.authorization, credentialGrants: st.credentialGrants, credentialPolicies: st.credentialPolicies, ...authorizationOptions }) }),
           ...(localCred && hasPolicy()
@@ -12302,13 +12736,13 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
       } else if (hasPolicy()) {
         // Custom per-task credential order/enablement: create as a draft first so the
         // override is persisted BEFORE the workflow starts leasing, then queue.
-        const created = await api(`/api/projects/${projectId}/tasks`, { method: 'POST', body: JSON.stringify({ ...orgSeed(), workflow: wf, params: st.body, notes: st.notes, authorization: st.authorization, credentialGrants: st.credentialGrants, credentialPolicies: st.credentialPolicies, draft: true, attempts: attemptCount, ...createOptions, allowAttenuation: true }) });
+        const created = await api(`/api/projects/${projectId}/tasks`, { method: 'POST', body: JSON.stringify({ ...orgSeed(st), workflow: wf, params: st.body, notes: st.notes, authorization: st.authorization, credentialGrants: st.credentialGrants, credentialPolicies: st.credentialPolicies, draft: true, attempts: attemptCount, ...createOptions, allowAttenuation: true }) });
         draftId = created.id;
         createdWithAttempts = true;
         await api(`/api/organizations/${encodeURIComponent(projectById(projectId)?.organizationId || S.organizationId)}/credentials/policy`, { method: 'POST', body: JSON.stringify({ scope: 'task', taskId: created.id, policy: taskCredPolicy }) });
         primaryId = created.id;
       } else {
-        const created = await api(`/api/projects/${projectId}/tasks`, { method: 'POST', body: JSON.stringify({ ...orgSeed(), workflow: wf, params: st.body, notes: st.notes, authorization: st.authorization, credentialGrants: st.credentialGrants, credentialPolicies: st.credentialPolicies, draft: draftMode, attempts: attemptCount, ...createOptions, ...(computerQuote ? { computerQuote } : {}) }) });
+        const created = await api(`/api/projects/${projectId}/tasks`, { method: 'POST', body: JSON.stringify({ ...orgSeed(st), workflow: wf, params: st.body, notes: st.notes, authorization: st.authorization, credentialGrants: st.credentialGrants, credentialPolicies: st.credentialPolicies, draft: draftMode, attempts: attemptCount, ...createOptions, ...(computerQuote ? { computerQuote } : {}) }) });
         primaryId = created.id;
         createdWithAttempts = true;
       }
@@ -12369,7 +12803,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
       // user could not tell whether they had just made a duplicate.
       toast(editInPlace
         ? (draftMode ? 'Returned to draft' : 'Saved')
-        : draftMode ? (st.body.avatar ? 'Saved as Avatār' : 'Draft saved') : 'Task started');
+        : draftMode ? (st.body.avatar ? 'Saved as Authorizer' : 'Draft saved') : 'Task started');
       refreshTasks();
     } catch (e) {
       // The computer now costs more than the line said: show the new one; the next Run starts at it.
@@ -12397,7 +12831,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
           }
           let targetId = draftId || draft?.id;
           if (!targetId) {
-            const created = await api(`/api/projects/${projectId}/tasks`, { method: 'POST', body: JSON.stringify({ ...orgSeed(),
+            const created = await api(`/api/projects/${projectId}/tasks`, { method: 'POST', body: JSON.stringify({ ...orgSeed(st),
               workflow: wf, params: st.body, notes: st.notes, authorization: st.authorization,
               credentialGrants: st.credentialGrants, credentialPolicies: st.credentialPolicies,
               draft: true, attempts: attemptCount, allowAttenuation: true,
@@ -12405,6 +12839,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
             targetId = draftId = created.id;
           } else {
             await api(`/api/tasks/${targetId}/params`, { method: 'PATCH', body: JSON.stringify({ params: st.body, replace: true, allowAttenuation: true }) });
+            await saveTitle(targetId, st);
             await api(`/api/tasks/${targetId}/authorization`, { method: 'PATCH', body: JSON.stringify({
               authorization: st.authorization, credentialGrants: st.credentialGrants,
               credentialPolicies: st.credentialPolicies, allowAttenuation: true,
@@ -12413,7 +12848,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
               await api(`/api/tasks/${targetId}/attempts`, { method: 'POST', body: '{}' });
           }
           await api(`/api/authorization-requests?projectId=${encodeURIComponent(projectId)}`, { method: 'POST', body: JSON.stringify({
-            // The project's Avatār is never run: approving it is what makes it decide.
+            // The project's Authorizer is never run: approving it is what makes it decide.
             projectId, target: { kind: 'task', taskId: targetId, queueAfterApproval: !judgeForm, ...(participant ? { participant } : {}) },
             authorization: participant ? e.authorization || st.authorization : st.authorization,
             ...(credentialGrants.length ? { credentialGrants } : {}), audience: decision.audience, reason: decision.reason,
@@ -12450,7 +12885,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
   const avatarBox = $('#tf-avatar');
   const avatarCombo = root.querySelector('.tf-avatar .audience-combo');
   if (avatarCombo) wireCombo(avatarCombo, humanAudienceOptions, null, { multiple: true });
-  // Ticked, an Avatār is saved rather than run: "Save as Avatār" is the primary
+  // Ticked, an Authorizer is saved rather than run: "Save as Authorizer" is the primary
   // button and ⌘/Ctrl+Enter, Run task stays beside it as a plain one, and Save
   // draft (the same save) goes. Editing an armed task in place keeps its Save first.
   const avatarSaves = () => !!avatarBox?.checked && !judgeForm && !editInPlace;
@@ -12492,7 +12927,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
   wireRolePrompt(root, projectId, draft);
   wireDraftPending(root, draft);
   $('#tf-draft')?.addEventListener('click', () => submitCommitted(true));
-  // The project's Avatār's one button saves it (it never runs).
+  // The project's Authorizer's one button saves it (it never runs).
   $('#tf-queue').addEventListener('click', () => submitCommitted(judgeForm));
   // A repeatable store task installs; unticked, it runs once.
   if (store?.repeatable) $('#trig-repeatable')?.addEventListener('change', (event) => {
@@ -12538,12 +12973,13 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
 // into #main as ONE page: the conversation (with the review, the pending
 // approvals and the composer at its end) beside a details rail (agents, the
 // terminal, sub-tasks, branches, priority/tags, notes). Parameters is the only
-// other view. Every fact appears once. The workflow still owns everything shown —
+// other view, and Status the whole Status card (wiki features/task-status). Every fact appears once. The workflow still owns everything shown —
 // actions, stages, params, widgets and transcripts all come off the declared view;
 // the host only lays them out. Declared actions (Confirm/Cancel/…) live in a
 // footer bar under the conversation that stays visible on every view.
 const TASK_TABS = [
   { key: 'checkin', label: 'Chat', icon: 'chat' },
+  { key: 'status', label: 'Status', icon: 'status', concept: 'todo' },
   { key: 'parameters', label: 'Parameters', icon: 'sliders', concept: 'parameters' },
   { key: 'timing', label: 'Timing', icon: 'clock' },
 ];
@@ -12554,7 +12990,12 @@ function taskTabOf(segment) {
   return TASK_TABS.some((t) => t.key === key) ? key : null;
 }
 
-function visibleTaskTabs() { return TASK_TABS.filter(t => t.key !== 'timing' || S.meta?.timingEnabled === true); }
+// Timing only where the installation records it; Status once a task has started
+// (a draft has no card yet: its rail offers none either).
+function visibleTaskTabs() {
+  const draft = !!S.view?.state?.draft; // as defaultTaskTab reads it (a top-level draft opens the task form instead)
+  return TASK_TABS.filter((t) => (t.key !== 'timing' || S.meta?.timingEnabled === true) && (t.key !== 'status' || !draft));
+}
 
 // The view a task page opens on when the URL doesn't pin one: a draft's
 // parameters (it has no conversation yet), else the conversation — what people
@@ -12590,6 +13031,56 @@ function renderTaskLoadingPage(rec, error, notStarted = false) {
   $('#task-load-retry')?.addEventListener('click', () => openTask(rec?.id || S.selected, S.taskTab, !!S.viewingAttempt));
 }
 
+// A task page's title: the title field, renamed in place by whoever may edit
+// the task, at any stage — click, type, Enter or leaving it saves, Esc puts it
+// back (wiki features/task-titles). Kept across live repaints while the title
+// is unchanged (data-live-key), so a rename being typed survives them.
+function taskTitleHtml(taskId, title, editable) {
+  if (!editable) return `<h2 class="tp-title">${esc(title)}</h2>`;
+  return `<h2 class="tp-title" id="tp-title" data-live-key="${esc(JSON.stringify([taskId, title]))}" data-task-id="${esc(taskId)}">${
+    titleFieldHtml('tp-title-input', { value: title })}</h2>`;
+}
+function wireTaskTitle(root) {
+  const heading = root?.querySelector('#tp-title');
+  const input = heading?.querySelector('.title-input');
+  if (!input || input.dataset.wired) return;
+  input.dataset.wired = '1';
+  const taskId = heading.dataset.taskId;
+  let saved = input.value, cancelled = false;
+  input.addEventListener('input', () => paintTitleField(input));
+  input.addEventListener('keydown', (e) => {
+    if (e.isComposing) return;
+    if (e.key === 'Enter') { e.preventDefault(); input.blur(); }
+    else if (e.key === 'Escape') {
+      // Esc puts it back and stays on the page (it would otherwise go back).
+      e.preventDefault(); e.stopPropagation();
+      cancelled = true;
+      input.value = saved;
+      paintTitleField(input);
+      input.blur();
+    }
+  });
+  input.addEventListener('blur', async () => {
+    if (cancelled) { cancelled = false; return; }
+    const next = titleText(input.value);
+    if (next === saved) { input.value = saved; paintTitleField(input); return; }
+    try {
+      // Empty gives it back its automatic title, which the server names.
+      const renamed = await api(`/api/tasks/${encodeURIComponent(taskId)}/title`, { method: 'PATCH', body: JSON.stringify({ title: next }) });
+      saved = renamed.title;
+      if (document.activeElement !== input) input.value = saved;
+      paintTitleField(input);
+      for (const record of [taskRecord(taskId), S.view?.taskId === taskId ? S.view : null]) if (record) record.title = saved;
+      syncDocumentTitle();
+      refreshTasks();
+    } catch (error) {
+      toast(error.message, true);
+      input.value = saved;
+      paintTitleField(input);
+    }
+  });
+}
+
 // The config page for a repeatable series: edit its parameters + triggers, see
 // its runs, and Run again. Saved via the same in-place path as a waiting task
 // (updateArmedParams) — the series never runs its own workflow, so there is no
@@ -12611,7 +13102,7 @@ async function renderSeriesPage(rec) {
         <div class="row1">
           <a class="icon-btn" id="tp-back" href="${esc(taskBackRoute())}" data-shortcut="nav.close" title="Back (Esc)">←</a>
           ${rec.num != null ? `<span class="task-num">#${rec.num}</span>` : ''}
-          <h2>${esc(rec.title)}</h2>
+          ${taskTitleHtml(rec.id, rec.title, true)}
           <span class="chip">Repeatable</span>
         </div>
         <div class="meta">
@@ -12640,10 +13131,12 @@ async function renderSeriesPage(rec) {
       <div class="tp-foot" id="tp-foot"><div class="tp-foot-inner">
         <button class="btn" id="sd-runagain">Run again</button>
         <span style="flex:1"></span>
+        <button class="icon-btn" id="sd-archive" title="${archiveTitle(!!rec.params?.archived, rec.params?.triggerState === 'armed')}" aria-label="${rec.params?.archived ? 'Unarchive' : 'Archive'}">${rec.params?.archived ? UNARCHIVE_ICON : ARCHIVE_ICON}</button>
         <button class="btn danger" id="sd-delete">Delete</button>
         <button class="btn primary" id="sd-save">Save changes</button>
       </div></div>
     </div>`;
+  wireTaskTitle(main);
   $('#tp-back').addEventListener('click', plainClick(closeTask));
   wireAgentFields($('#tf-body'));
   wireFieldResets($('#tf-body'), fields);
@@ -12653,6 +13146,13 @@ async function renderSeriesPage(rec) {
   wireEventTrigger(rec.projectId);
   $('#tp-body').querySelectorAll('[data-runopen]').forEach((el) => wireTaskNav(el, () => el.dataset.runopen));
   $('#sd-delete').addEventListener('click', async () => { if (await deleteSeries(rec.id)) { closeTask(); refreshTasks(); } });
+  // Archived, it leaves for the list; unarchived, its page stays, as a draft's does.
+  $('#sd-archive').addEventListener('click', async () => {
+    const archived = !rec.params?.archived;
+    if (!(await setTaskArchived(rec.id, archived))) return;
+    if (archived) closeTask();
+    else if (S.selected === rec.id) { rec.params = { ...rec.params, archived: false }; renderSeriesPage(rec); }
+  });
   $('#sd-runagain').addEventListener('click', async () => {
     try { await api(`/api/tasks/${rec.id}/run-again`, { method: 'POST', body: '{}' }); toast('New run started'); closeTask(); refreshTasks(); }
     catch (e) { toast(e.message, true); }
@@ -12835,29 +13335,77 @@ function mergeTaskHistory(events) {
   for (const event of events) if (event.type === 'agent.output' && event.payload?.source === 'assistant' && event.payload.text) noteLiveOutput(event);
 }
 
+// Who said it: the participant in a conversation of several agents (Agent 1
+// and Agent 2 share a role), else the role.
+function liveSpeaker(payload) { return payload?.participant || payload?.role || 'do'; }
+
 // An agent's live text belongs to its turn and attempt and is ordered by
 // durable seq, so a late or replayed publication never replaces a newer one.
 function noteLiveOutput(ev) {
-  const role = ev.payload.role || 'do';
-  const prior = S.liveOutput[role];
+  const speaker = liveSpeaker(ev.payload);
+  const prior = S.liveOutput[speaker];
   if (prior?.seq != null && ev.seq != null && Number(ev.seq) < Number(prior.seq)) return;
-  S.liveOutput[role] = { text: ev.payload.text, seq: ev.seq, turnId: ev.payload.turnId, attempt: ev.payload.attempt };
+  S.liveOutput[speaker] = { text: ev.payload.text, seq: ev.seq, turnId: ev.payload.turnId, attempt: ev.payload.attempt,
+    role: ev.payload.role || 'do', participant: ev.payload.participant };
 }
 
 function supersedesLiveOutput(ev) {
   return ev.payload?.kind === 'turn' || ev.payload?.kind === 'message' && ev.payload?.phase === 'completed';
 }
 
-// The text to show live for `role`, or '' once it is no longer live: the task
-// stopped, the agent's running turn is another one, or history already holds a
-// later message completion or turn boundary for that agent.
+// The streamed text to show live in the conversation of `role`, or null. Only
+// the turn running now produces text (the view names it: agentTurn), so the
+// text of a turn that ended is never live, whichever agent runs next, however
+// far back its end is in history (pramana#231: the main agent's last words
+// before its ask came back under Agent 1's work after a reload). Within the
+// turn, a message that completed is no longer live either.
 function liveOutputFor(v, role) {
-  const live = S.liveOutput?.[role];
-  if (!live?.text || v?.status !== 'active') return '';
-  if (live.turnId && v.agentTurn?.role === role && v.agentTurn.turnId !== live.turnId) return '';
-  if (live.seq != null && (S.taskEvents || []).some((event) => event.type === 'agent.activity' && (event.payload?.role || 'do') === role
-    && event.seq != null && Number(event.seq) > Number(live.seq) && supersedesLiveOutput(event))) return '';
-  return live.text;
+  const turn = v?.agentTurn;
+  if (v?.status !== 'active' || turn?.state !== 'running' || !turn.turnId) return null;
+  return liveTextOf(turn.turnId, role);
+}
+// The text streaming now for the turn `turnId` into the conversation of `role`, or null.
+function liveTextOf(turnId, role) {
+  const [speaker, live] = Object.entries(S.liveOutput || {}).find(([, output]) => output.turnId === turnId) || [];
+  // Every agent of a shared conversation speaks in its one thread.
+  if (!live?.text || (live.participant ? 'do' : live.role) !== role) return null;
+  if (live.seq != null && (S.taskEvents || []).some((event) => event.type === 'agent.activity' && liveSpeaker(event.payload) === speaker
+    && event.seq != null && Number(event.seq) > Number(live.seq) && supersedesLiveOutput(event))) return null;
+  return { text: live.text, speaker, turnId };
+}
+// Concurrent agents (wiki planned/concurrent-agents § 6): one live text per
+// running turn, the main agent's (agentTurn) and each participant's own
+// (`participants[].turn`), in the order the turns started. Without any
+// participant turn this is liveOutputFor's one, as before the flag.
+function liveOutputsFor(v, role) {
+  const own = (v?.participants || []).filter((p) => p.turn?.state === 'running' && p.turn.turnId);
+  if (!own.length || ['done', 'failed', 'cancelled'].includes(v?.status)) { const one = liveOutputFor(v, role); return one ? [one] : []; }
+  const main = v.status === 'active' && v.agentTurn?.state === 'running' && v.agentTurn.turnId ? [v.agentTurn.turnId] : [];
+  const turnIds = [...new Set([...main, ...own.map((p) => p.turn.turnId)])];
+  const started = new Map(turnIds.map((turnId) => [turnId, turnStartSeq(turnId)]));
+  return turnIds.sort((a, b) => started.get(a) - started.get(b)).map((turnId) => liveTextOf(turnId, role)).filter(Boolean);
+}
+// When a turn started, as far as this page knows: its first event's seq.
+function turnStartSeq(turnId) {
+  let first = Infinity;
+  for (const event of S.taskEvents || []) if (event.payload?.turnId === turnId && event.seq != null) first = Math.min(first, Number(event.seq));
+  for (const output of Object.values(S.liveOutput || {})) if (output.turnId === turnId && output.seq != null) first = Math.min(first, Number(output.seq));
+  return first;
+}
+// The live bubble's label: which agent is speaking, when several share the thread.
+function liveBubbleRole(v, live) {
+  return `${sharedConversation(v) ? participantLabelOf(live.speaker, v) : 'agent'} · live`;
+}
+// The open conversation's live bubbles: one (#live-bubble, hidden while
+// nothing streams) as always, or, while several agents' turns stream at once,
+// one per turn, each with its own Stop.
+function liveBubblesHtml(v, lives) {
+  if (lives.length < 2) {
+    const live = lives[0];
+    return `<div class="msg agent ${live ? '' : 'hidden'}" id="live-bubble"><div class="role">${live ? esc(liveBubbleRole(v, live)) : ''}</div>${esc(live?.text || '')}</div>`;
+  }
+  return lives.map((live) => `<div class="msg agent live-bubble" data-live-turn="${esc(live.turnId)}"><div class="role">${esc(liveBubbleRole(v, live))}${
+    stopAgentButton({ key: live.speaker }, 'ck-stop live-stop', v)}</div><span class="live-text">${esc(live.text)}</span></div>`).join('');
 }
 
 // A task page reads the newest CONVERSATION_WINDOW messages of its conversation,
@@ -13258,8 +13806,9 @@ function ensureTaskApprovals(taskId, { force = false } = {}) {
 }
 
 // A draft has nothing to show but its parameters, so its page is its form —
-// however it is reached (attempt card, keyboard, permalink, New attempt). An
-// archived draft keeps its task page, which owns Unarchive.
+// however it is reached (attempt card, keyboard, permalink, New attempt) — and
+// archived too, its form's Unarchive brings it back. One that ran before keeps
+// its task page, where its history is.
 // A task with no execution yet — a draft, or one waiting for its trigger —
 // opens as its editable form.
 function showDraftPage(taskId) {
@@ -13267,7 +13816,7 @@ function showDraftPage(taskId) {
   // A view of its own means its trigger fired, whatever an older read said.
   const armed = rec?.params?.triggerState === 'armed' && !rec.lastView && S.view?.taskId !== taskId;
   const unstarted = rec?.params?.draft || armed;
-  if (S.selected !== taskId || !unstarted || rec.params.archived || $('#tf-page')) return false;
+  if (S.selected !== taskId || !unstarted || (rec.params.archived && rec.lastView) || $('#tf-page')) return false;
   // The URL leads: a late load must not reopen a draft the user just left
   // (its number is also its other attempts').
   const route = parseRoute(currentPath());
@@ -13341,6 +13890,7 @@ async function openTask(taskId, wantTab, explicitAttempt = false) {
   S.forkHistory = {};
   S.widgets = [];
   S.paramDefaults = {};
+  S.paramEffective = null;
   S.attemptGroup = null;
   S.approvalRequests = [];
   S.connections = [];
@@ -13410,6 +13960,7 @@ async function openTask(taskId, wantTab, explicitAttempt = false) {
     S.paramDefaults = d;
     if (S.taskTab === 'parameters') renderTaskPage();
   });
+
 }
 // A live update's refresh of the open task: at once, then at most once a
 // second with every reason since. What the person does refreshes it directly.
@@ -13537,7 +14088,7 @@ function closeTaskDom() {
   S.checkinSel = null;
   S.conversationFullscreen = false;
   S.liveOutput = {}; // drop any streamed live text so it can't reappear on the next task page
-  S.sessions = {}; S.widgets = []; S.paramDefaults = {}; // per-task derived state — don't carry into the next page
+  S.sessions = {}; S.widgets = []; S.paramDefaults = {}; S.paramEffective = null; // per-task derived state — don't carry into the next page
   if (term && term.ws) { try { term.ws.close(); } catch {} term = null; } // leaving the page kills the check-in shell
   if (reviewActionWs) { try { reviewActionWs.close(); } catch {} reviewActionWs = null; } // …and stops streaming a review action into the next page
 }
@@ -13719,11 +14270,62 @@ function captureConversationScroll(thread) {
   if (!thread) return null;
   const top = thread.getBoundingClientRect().top;
   // The Earlier controls stay put as what they read arrives above or below them: never the anchor.
-  const anchor = [...thread.querySelectorAll('[data-conversation-key]:not([data-conversation-key="earlier"], [data-conversation-key^="earlier-steps:"])')]
-    .find((row) => row.getBoundingClientRect().bottom > top);
+  // The message box, the thread's end, holds still while someone writes in it
+  // (output arriving above pushes the conversation up, not the caret away) and
+  // while it is all that shows.
+  const end = thread.querySelector(':scope > .ck-end');
+  const endShown = !!end && end.getBoundingClientRect().top < thread.getBoundingClientRect().bottom;
+  const writing = endShown && end.contains(document.activeElement);
+  const anchor = (writing ? null : [...thread.querySelectorAll('.thread [data-conversation-key]:not([data-conversation-key="earlier"], [data-conversation-key^="earlier-steps:"])')]
+    .find((row) => row.getBoundingClientRect().bottom > top)) || (endShown ? end : null);
   return { top: thread.scrollTop, atBottom: thread.scrollHeight - thread.scrollTop - thread.clientHeight <= 2,
-    key: anchor?.dataset.conversationKey, offset: anchor ? anchor.getBoundingClientRect().top - top : 0 };
+    key: anchor === end ? 'end' : anchor?.dataset.conversationKey, offset: anchor ? anchor.getBoundingClientRect().top - top : 0 };
 }
+// ↓ (Latest): offered while the end of the conversation — the latest, the
+// message box, the actions — is out of view, and marked when something arrived
+// since; it goes back there. Wired once per thread, painted on every render.
+function wireConversationEnd(thread, arrived) {
+  const button = thread.querySelector(':scope > .ck-latest-dock > .ck-latest');
+  if (!button) return;
+  if (!thread.endWired) {
+    thread.endWired = true;
+    let frame = 0;
+    thread.addEventListener('scroll', () => {
+      if (!frame) frame = requestAnimationFrame(() => { frame = 0; paintConversationEnd(thread); });
+    }, { passive: true });
+    // The thread shrinks as a phone's keyboard opens (the page resized, or fit
+    // to the visual viewport): the caret of the box being written in stays above it.
+    if (typeof ResizeObserver === 'function') new ResizeObserver(() => {
+      const active = document.activeElement;
+      if (active?.classList?.contains('followup-input') && thread.contains(active)) revealCaret(active);
+      paintConversationEnd(thread);
+    }).observe(thread);
+    thread.addEventListener('click', (event) => {
+      if (!event.target.closest('.ck-latest')) return;
+      thread.scrollTop = thread.scrollHeight;
+      paintConversationEnd(thread);
+    });
+  }
+  paintConversationEnd(thread, arrived);
+}
+function paintConversationEnd(thread, arrived = false) {
+  const button = thread.querySelector(':scope > .ck-latest-dock > .ck-latest');
+  if (!button) return;
+  const end = thread.querySelector(':scope > .ck-end');
+  const away = end?.offsetHeight ? end.getBoundingClientRect().top > thread.getBoundingClientRect().bottom - 24
+    : thread.scrollHeight - thread.scrollTop - thread.clientHeight > 80;
+  if (!away) thread.unseenOutput = false;
+  else if (arrived) thread.unseenOutput = true;
+  if (button.hidden !== !away) button.hidden = !away;
+  button.classList.toggle('unread', !!thread.unseenOutput);
+  const label = thread.unseenOutput ? 'New messages' : 'Latest';
+  if (button.title !== label) { button.title = label; button.setAttribute('aria-label', label); }
+}
+function lastConversationKey(thread) {
+  const rows = thread?.querySelectorAll(':scope > .thread > [data-conversation-key]');
+  return rows?.length ? rows[rows.length - 1].dataset.conversationKey : null;
+}
+
 // Where the conversation shows, as a reader would want it: opening it, or a
 // new answer landing while they follow along (at the end, or still where the
 // page last put them), shows the latest answer from its first line, with the
@@ -13770,7 +14372,7 @@ function rememberConversationFolds(thread) {
 }
 function restoreConversationScroll(thread, state) {
   if (!state || state.atBottom) { thread.scrollTop = thread.scrollHeight; return; }
-  const anchor = [...thread.querySelectorAll('[data-conversation-key]')]
+  const anchor = state.key === 'end' ? thread.querySelector(':scope > .ck-end') : [...thread.querySelectorAll('[data-conversation-key]')]
     .find((row) => row.dataset.conversationKey === state.key);
   const delta = anchor ? anchor.getBoundingClientRect().top - thread.getBoundingClientRect().top - state.offset : state.top - thread.scrollTop;
   // Even a redundant scrollTop assignment can interrupt touch momentum.
@@ -13822,7 +14424,10 @@ function patchTaskPage(main, html) {
     main.replaceChildren(template.content);
     return false;
   }
-  if (sameThread) patchConversationRows(previous, next);
+  if (sameThread) {
+    patchConversationRows(previous, next);
+    patchConversationEnd(previous, next, composer);
+  }
   for (const [fresh, old] of retained.ancestors) {
     // A container kept only for a retained section inside it (the parameter
     // form and the main agent's block around its authorization) is the fresh
@@ -13836,6 +14441,22 @@ function patchTaskPage(main, html) {
     patchChildren(old, fresh, retained.nodes);
   }
   return !!sameThread;
+}
+
+// A kept thread's messages are patched row by row (patchConversationRows); what
+// ends it — the message box with its live field, the actions, ↓ — is patched
+// here like the page around it: fresh but for the nodes that must live on.
+function patchConversationEnd(previous, next, composer) {
+  const own = (root, selector) => root.querySelector(`:scope > ${selector}`);
+  const pairs = [[own(previous, '.thread'), own(next, '.thread')], [own(previous, '.ck-latest-dock'), own(next, '.ck-latest-dock')]]
+    .filter(([old, fresh]) => old && fresh);
+  const field = composer && previous.contains(composer[0]) ? composer : null;
+  const retained = (field && retainedTaskNodes(previous, next, [...pairs, field])) || retainedTaskNodes(previous, next, pairs);
+  if (!retained) return;
+  for (const [fresh, old] of retained.ancestors) {
+    if (fresh !== next) syncAttributes(old, fresh); // the thread keeps what was set on it
+    patchChildren(old, fresh, retained.nodes);
+  }
 }
 
 // The message box's text field is kept across every repaint of its conversation:
@@ -13871,6 +14492,7 @@ function adoptComposerState(live, fresh) {
   if (listening) S.dictation.placeholder = fresh.placeholder; // shown again once it stops
   else if (field.placeholder !== fresh.placeholder) field.placeholder = fresh.placeholder;
   if (field.disabled !== fresh.disabled) field.disabled = fresh.disabled;
+  if (field.title !== fresh.title) field.title = fresh.title;
   if (field.getAttribute('rows') !== fresh.getAttribute('rows')) {
     if (fresh.hasAttribute('rows')) field.setAttribute('rows', fresh.getAttribute('rows')); else field.removeAttribute('rows');
   }
@@ -13955,7 +14577,7 @@ function renderTaskPage() {
   const v = S.view;
   const main = $('#main');
   if (!v || !main) return;
-  if (S.taskTab === 'timing' && !S.meta?.timingEnabled) S.taskTab = null;
+  if (S.taskTab && !visibleTaskTabs().some((t) => t.key === S.taskTab)) S.taskTab = null;
   if (!S.taskTab) S.taskTab = defaultTaskTab(v); // resolved once at open; never auto-switches under the user
   const tab = S.taskTab;
   syncTaskAddress();
@@ -13971,6 +14593,7 @@ function renderTaskPage() {
   // A conversation pins to the bottom (latest message) — keep it pinned across
   // re-renders unless the user has scrolled up to read history.
   const threadScroll = captureConversationScroll(prevThread);
+  const lastKey = lastConversationKey(prevThread);
   rememberConversationFolds(prevThread);
   // Changed messages may replace selected nodes; preserve the selection even
   // when the selected message cannot be retained.
@@ -13982,8 +14605,13 @@ function renderTaskPage() {
   // snapshot the active one by its agent role to re-focus the matching box after
   // the swap and carry over any half-typed follow-up.
   const fuState = captureFollowupFocus(main);
+  // An open Status reply box is kept itself if its item is redrawn.
+  const carryReply = takeStatusReplyBox(main);
   const rec = taskRecord(v.taskId);
   const base = taskUrl(v.taskId);
+  const body = taskTabBody(v, tab);
+  // A conversation ends with the task's actions (conversationPane); any other view docks them below.
+  const foot = body.includes('id="tp-foot"') ? '' : `<div class="tp-foot" id="tp-foot"><div class="tp-foot-inner">${taskActions(v)}</div></div>`;
   const retainedThread = patchTaskPage(main, `
     <div class="task-page${taskRailOpen() ? '' : ' rail-closed'}">
       <div class="tp-chrome"><div class="tp-chrome-inner">
@@ -13999,21 +14627,23 @@ function renderTaskPage() {
           <div class="row1">
             <a class="icon-btn" id="tp-back" href="${esc(taskBackRoute())}" data-shortcut="nav.close" title="Back to the list (Esc)">←</a>
             ${v.num != null ? `<span class="task-num" title="Task #${v.num} — permalink ${esc(base)}">#${v.num}</span>` : ''}
-            <h2>${esc(v.title)}</h2>
+            ${taskTitleHtml(v.taskId, v.title, !!v.mayEdit)}
           </div>
         </div>
         ${taskBar(v, tab)}
       </div></div>
       <div class="tp-main">
         <div class="tp-col">
-          <div class="tp-body" id="tp-body" data-tab="${tab}" tabindex="-1"><div class="tp-content">${taskTabBody(v, tab)}</div></div>
-          <div class="tp-foot" id="tp-foot"><div class="tp-foot-inner">${taskActions(v)}</div></div>
+          <div class="tp-body" id="tp-body" data-tab="${tab}" tabindex="-1"><div class="tp-content">${body}</div></div>
+          ${foot}
         </div>
         <aside class="tp-rail" id="tp-rail" aria-label="Task details">${taskRail(v, rec)}</aside>
       </div>
     </div>`);
+  carryReply();
   syncDocumentTitle();
   fitTaskBar(main.querySelector('.tp-bar'));
+  wireTaskTitle(main);
   $('#tp-back').addEventListener('click', plainClick(closeTask));
   // The tabs are real links (Ctrl/⌘-click or middle-click opens the pinned tab in
   // a new browser tab); a plain click switches in place without a refetch.
@@ -14042,6 +14672,8 @@ function renderTaskPage() {
     wireConversationSearch();
     wireEarlierMessages(document.getElementById('ck-thread'));
     wireBookmarks(main, document.getElementById('ck-thread'));
+  } else if (tab === 'status') {
+    paintStatusTab();
   } else if (tab === 'parameters') {
     wireParams(v);
     paintParticipantStates(v);
@@ -14058,7 +14690,10 @@ function renderTaskPage() {
   if (newBody && prevScroll != null) newBody.scrollTop = prevScroll;
   const thread = document.getElementById('ck-thread');
   if (thread) restoreConversationScroll(thread, retainedThread ? threadScroll : null);
+  const kept = thread?.scrollTop;
   if (thread) settleConversation(thread, !retainedThread, retainedThread ? threadScroll : null);
+  // Something new below a reader the page left where they were: ↓ says so.
+  if (thread) wireConversationEnd(thread, retainedThread && thread.scrollTop === kept && lastConversationKey(thread) !== lastKey);
   if (thread) {
     restoreThreadSelection(thread, threadSel);
     wireMessageCopies(thread);
@@ -14203,6 +14838,7 @@ function cycleTaskTab(delta) {
 
 function taskTabBody(v, tab) {
   if (tab === 'parameters') return parametersTab(v);
+  if (tab === 'status') return statusTabHtml(v);
   if (tab === 'timing') return timingTab(v);
   return checkinTab(v);
 }
@@ -14299,6 +14935,8 @@ function shouldFocusTaskBody(root, active, overlayOpen) {
   if (overlayOpen) return false;
   if (!active || active === document.body) return true; // fresh open: nothing focused
   if (!root.contains(active)) return false; // focus lives outside the page (e.g. an overlay)
+  if (active.closest?.('#status-tab')) return false; // a Status row or control keeps it (the tab is kept across repaints)
+  if (active.classList?.contains('recipient-chip')) return false; // so does the message box's recipient chip (kept with its field)
   if (active.matches?.('input, textarea, select') || active.isContentEditable || active.classList?.contains('term-screen')) return false;
   return true; // focus is the page body itself (or a non-field) — keep/take it
 }
@@ -14331,8 +14969,11 @@ function restoreFollowupFocus(root, st) {
   // follow-up empties it); never clobber text the box already holds.
   if (st.value && !el.value) el.value = st.value;
   // preventScroll: re-focusing the box must never scroll the conversation — that
-  // caused the box to jump to the top of the thread on every background refresh.
+  // caused the box to jump to the top of the thread on every background refresh
+  // (quietFocus: nor bring it into view, as other focuses do — wireFollowupSizing).
+  el.quietFocus = true;
   el.focus({ preventScroll: true });
+  el.quietFocus = false;
   if (typeof st.selectionStart === 'number' && typeof el.setSelectionRange === 'function') {
     try { el.setSelectionRange(st.selectionStart, st.selectionEnd); } catch {}
   }
@@ -14706,36 +15347,111 @@ function artifactView(mediaType, name) {
 // Larger text is downloaded rather than laid out in the page.
 const ARTIFACT_TEXT_PREVIEW_BYTES = 10 * 1024 * 1024;
 
+// An overlay Back closes (the file viewer) holds a history entry of its own
+// while it is open, at the same address: Back closes it rather than leaving the
+// page, and closing it any other way takes the entry with it, unseen by the router.
+const backOverlays = [];
+let backOverlaySwallow = 0;
+function holdBackEntry(close) {
+  const entry = { token: `${Date.now()}-${Math.random().toString(36).slice(2)}`, close, href: location.href };
+  history.pushState({ ...history.state, viewer: entry.token }, '', location.href);
+  backOverlays.push(entry);
+  return {
+    current: () => history.state?.viewer === entry.token,
+    // A navigation that replaced the entry (a link the overlay left by) leaves nothing to take back.
+    release() {
+      const at = backOverlays.indexOf(entry);
+      if (at < 0) return;
+      backOverlays.splice(at, 1);
+      if (history.state?.viewer !== entry.token) return;
+      backOverlaySwallow++;
+      history.back();
+    },
+  };
+}
+// From the popstate listener: true when this Back only closed an overlay.
+function backClosedOverlay() {
+  if (backOverlaySwallow) { backOverlaySwallow--; return true; }
+  const top = backOverlays.at(-1);
+  if (!top || history.state?.viewer === top.token) return false;
+  backOverlays.pop();
+  top.close();
+  return location.href === top.href;
+}
+
+// The viewer's ×: first in its header (a phone's sheet shows it on the left;
+// a desktop card, on the right).
+function viewerCloseHtml() {
+  return `<button type="button" class="icon-btn artifact-reader-close" data-close aria-label="Close" title="Close (Esc)">${ICON.dismiss}</button>`;
+}
+
+// A file name on one line, cut in the middle when it must be: its end (the
+// extension and a few letters before it) always shows.
+function middleCutHtml(name) {
+  const text = String(name || '');
+  const ext = text.match(/\.[a-z0-9]{1,8}$/i)?.[0] || '';
+  const tail = text.length > 18 ? text.slice(-Math.min(text.length - 8, ext.length + 5)) : '';
+  return `<span class="mid-start">${esc(text.slice(0, text.length - tail.length))}</span>${tail ? `<span class="mid-end">${esc(tail)}</span>` : ''}`;
+}
+
 // One in-page viewer for every Review artifact. Media plays straight from its
 // signed URL (the gateway streams it in byte ranges, so a video starts at once
 // and seeks), never through a popup the browser could block after an await.
 // The URL is served under a `sandbox` policy, so an HTML page in the frame
 // runs with an opaque origin, as it would in its own tab.
-async function showArtifactViewer({ name, url, view, text, images, refresh, gallery, links: places, writer, tex }) {
+// One header for every width: × · the name (and "2 / 12") · ‹ › · its tools.
+// On a desktop it is a card with every tool in the row; on a phone a
+// full-screen sheet whose tools fold into ⋯, a swipe turns the page, and Back
+// closes it.
+async function showArtifactViewer({ name, path, url, view, text, images, refresh, gallery, links: places, writer, tex }) {
   const previousFocus = document.activeElement;
   const dialog = document.createElement('dialog');
   dialog.setAttribute('aria-labelledby', 'artifact-reader-title');
-  const steps = gallery ? `<span class="artifact-reader-steps"><button type="button" class="btn sm icon" data-step="-1" aria-label="Previous" title="Previous (←)">‹</button><span class="artifact-reader-count"></span><button type="button" class="btn sm icon" data-step="1" aria-label="Next" title="Next (→)">›</button></span>` : '';
-  dialog.innerHTML = `<header class="artifact-reader-header"><h2 id="artifact-reader-title"></h2><span class="artifact-reader-tools"></span>
-    ${steps}<a class="btn sm" data-download>Download</a><button class="btn sm" data-close>Close</button></header>
+  const steps = gallery ? `<span class="artifact-reader-steps"><button type="button" class="icon-btn" data-step="-1" aria-label="Previous" title="Previous (←)">${ICON.previous}</button><button type="button" class="icon-btn" data-step="1" aria-label="Next" title="Next (→)">${ICON.next}</button></span>` : '';
+  dialog.innerHTML = `<header class="artifact-reader-header">${viewerCloseHtml()}
+    <div class="artifact-reader-heading"><h2 id="artifact-reader-title"><button type="button" class="artifact-reader-name" aria-expanded="false"></button></h2>${gallery ? '<span class="artifact-reader-count"></span>' : ''}</div>
+    ${steps}<button type="button" class="icon-btn artifact-reader-more" aria-label="More" title="More" aria-expanded="false" aria-controls="artifact-reader-tools">${ICON.more}</button>
+    <div class="artifact-reader-tools" id="artifact-reader-tools"></div></header>
     <div class="artifact-reader-content" tabindex="0"></div>`;
   const content = dialog.querySelector('.artifact-reader-content');
+  const tools = dialog.querySelector('.artifact-reader-tools');
+  const more = dialog.querySelector('.artifact-reader-more');
+  const nameButton = dialog.querySelector('.artifact-reader-name');
   const links = () => dialog.querySelectorAll('[data-download], [data-new-tab]');
-  let media = null, current = null, refreshedAt = 0, closed = false;
+  let media = null, pdf = null, current = null, refreshedAt = 0, closed = false, leaving = false;
   const point = (href) => href && links().forEach((link) => { link.href = link.hasAttribute('data-download') ? downloadHref(href) : href; });
-  const stopMedia = () => { if (media) { media.removeAttribute('src'); media.load?.(); } media = null; };
+  const stopMedia = () => {
+    if (media) { media.removeAttribute('src'); media.load?.(); }
+    media = null;
+    pdf?.destroy();
+    pdf = null;
+  };
+  const showMenu = (open) => {
+    dialog.classList.toggle('menu-open', open);
+    more.setAttribute('aria-expanded', String(open));
+    if (open) tools.querySelector('a:not([hidden]), button:not([hidden])')?.focus();
+  };
   // Show one file in the open card (the first, or the next one stepped to).
   const mount = (item) => {
     stopMedia();
+    showMenu(false);
     current = item;
     dialog.className = `modal-card artifact-reader artifact-${item.view || 'file'}${gallery ? ' artifact-gallery' : ''}`;
-    dialog.querySelector('#artifact-reader-title').textContent = item.name;
-    dialog.querySelector('.artifact-reader-tools').innerHTML = `${item.links || ''}${item.view === 'markdown' && item.tex !== false ? texToggleHtml() : ''}${item.view === 'pdf' || item.view === 'page'
-      ? '<a class="btn sm" data-new-tab target="_blank" rel="noopener" title="Open in a new tab">↗</a>' : ''}`;
+    nameButton.innerHTML = middleCutHtml(item.name);
+    nameButton.setAttribute('aria-expanded', 'false');
+    dialog.querySelector('#artifact-reader-title').classList.remove('whole');
+    dialog.querySelector('#artifact-reader-title').title = item.path || item.name;
+    // A PDF is drawn here by pdf.js (web/pdf-view.js): its page, zoom, contents
+    // and find join this header; a new tab still offers the browser's own viewer.
+    const frame = item.view === 'page';
+    tools.innerHTML = `${item.view === 'pdf' ? '<span class="pdf-controls"></span>' : ''}${item.links || ''}${item.view === 'markdown' && item.tex !== false ? texToggleHtml(false, 'Typeset math') : ''}${frame || item.view === 'pdf'
+      ? `<a class="artifact-tool icon-only" data-new-tab target="_blank" rel="noopener" title="Open in a new tab">${ICON.external}<span class="artifact-tool-label">Open in a new tab</span></a>` : ''}
+      <a class="artifact-tool icon-only" data-download title="Download">${ICON.download}<span class="artifact-tool-label">Download</span></a>`;
     point(item.url);
-    dialog.querySelector('[data-download]').download = item.name;
+    tools.querySelector('[data-download]').download = item.name;
     // A bookmarked message has no file to download.
-    dialog.querySelector('[data-download]').hidden = !item.url;
+    tools.querySelector('[data-download]').hidden = !item.url;
+    more.hidden = !tools.querySelector(':scope > :not([hidden])');
     content.className = 'artifact-reader-content';
     content.innerHTML = '';
     if (!item.view) {
@@ -14749,12 +15465,14 @@ async function showArtifactViewer({ name, url, view, text, images, refresh, gall
       const pre = document.createElement('pre');
       pre.textContent = item.text;
       content.appendChild(pre);
-    } else if (item.view === 'pdf' || item.view === 'page') {
-      const frame = document.createElement('iframe');
-      frame.title = item.name;
-      if (item.view === 'page') frame.setAttribute('sandbox', 'allow-scripts allow-forms allow-popups allow-modals allow-downloads');
-      frame.src = item.url;
-      content.appendChild(frame);
+    } else if (item.view === 'pdf') {
+      mountPdf(item, item.url, false);
+    } else if (frame) {
+      const frameEl = document.createElement('iframe');
+      frameEl.title = item.name;
+      if (item.view === 'page') frameEl.setAttribute('sandbox', 'allow-scripts allow-forms allow-popups allow-modals allow-downloads');
+      frameEl.src = item.url;
+      content.appendChild(frameEl);
     } else {
       media = document.createElement(item.view === 'image' ? 'img' : item.view);
       if (item.view === 'image') media.alt = item.name;
@@ -14784,6 +15502,34 @@ async function showArtifactViewer({ name, url, view, text, images, refresh, gall
     }
     if (gallery) dialog.querySelector('.artifact-reader-count').textContent = `${gallery.at + 1} / ${gallery.order.length}`;
   };
+  // A browser too old for pdf.js hands the file to its own viewer; a signed
+  // URL that expired is asked for again, once.
+  function mountPdf(item, url, retried) {
+    const host = document.createElement('div');
+    host.className = 'pdf-host';
+    content.replaceChildren(host);
+    const handoff = () => {
+      if (closed || current !== item) return;
+      content.innerHTML = `<div class="artifact-handoff"><span class="artifact-handoff-mark" aria-hidden="true">PDF</span><span class="artifact-handoff-name">${esc(item.name)}</span>
+        <a class="btn primary" href="${esc(safeHref(url))}" target="_blank" rel="noopener">${ICON.external} Open</a></div>`;
+    };
+    FV.loadPdfView().then((viewer) => {
+      if (closed || current !== item) return;
+      pdf = viewer.mount(host, {
+        url, name: item.name, controls: tools.querySelector('.pdf-controls'),
+        onError: async (_message, error) => {
+          if (retried || !item.refresh || closed || current !== item || !/Response|Missing|Unexpected/.test(error?.name || '')) return;
+          try {
+            const next = await item.refresh();
+            if (closed || current !== item) return;
+            point(next.url);
+            pdf?.destroy();
+            mountPdf(item, next.url, true);
+          } catch { /* the viewer already says it could not load */ }
+        },
+      });
+    }, handoff);
+  }
   let stepping = 0;
   const step = async (delta) => {
     if (!gallery) return;
@@ -14794,15 +15540,54 @@ async function showArtifactViewer({ name, url, view, text, images, refresh, gall
       if (closed || ticket !== stepping) return;
       gallery.at = at;
       mount(item);
+      content.scrollTo?.(0, 0);
     } catch (error) { toast(error.message, true); }
   };
-  mount({ name, url, view, text, images, refresh, links: places, writer, tex });
+  mount({ name, path, url, view, text, images, refresh, links: places, writer, tex });
   dialog.querySelectorAll('[data-step]').forEach((button) => button.addEventListener('click', () => step(Number(button.dataset.step))));
   dialog.querySelector('[data-close]').addEventListener('click', () => dialog.close());
-  // A link to somewhere else in the console (a gallery file's task, its place in Files) leaves the viewer.
-  dialog.addEventListener('click', (event) => { if (event.target.closest?.('[data-viewer-leave]')) dialog.close(); });
-  // A click outside the card lands on the dialog itself (its backdrop).
-  dialog.addEventListener('click', (event) => { if (event.target === dialog) dialog.close(); });
+  // The name, cut to one line, shows whole on a tap (its path is its tooltip).
+  nameButton.addEventListener('click', () => {
+    const whole = dialog.querySelector('#artifact-reader-title').classList.toggle('whole');
+    nameButton.setAttribute('aria-expanded', String(whole));
+  });
+  more.addEventListener('click', () => showMenu(!dialog.classList.contains('menu-open')));
+  const backEntry = holdBackEntry(() => dialog.close());
+  dialog.addEventListener('click', (event) => {
+    // A click outside the card lands on the dialog itself (its backdrop).
+    if (event.target === dialog) { dialog.close(); return; }
+    // ⋯ folds away once something in it, or anything else, is chosen.
+    if (dialog.classList.contains('menu-open') && !event.target.closest?.('.artifact-reader-more, .tex-toggle')) showMenu(false);
+    // A link to somewhere else in the console (a file's task, its place in
+    // Files, a link in the document) leaves the viewer, in place of its history entry.
+    const link = event.target.closest?.('a[data-spa], a[data-app-link], [data-viewer-leave]');
+    if (!link || isNewTabClick(event) || event.defaultPrevented) return;
+    const href = link.matches('a[data-app-link]:not([data-spa])') ? appRoutePath(link.getAttribute('href')) : link.getAttribute('href');
+    if (!href || href[0] !== '/') { if (link.hasAttribute('data-viewer-leave')) dialog.close(); return; }
+    event.preventDefault();
+    const replace = backEntry.current();
+    leaving = true;
+    dialog.close();
+    spaNavigate(href, { replace });
+  });
+  // A swipe across the content turns the page, unless the finger was on
+  // something that scrolls sideways (a wide table, code), on media, or zoomed in.
+  let touch = null;
+  content.addEventListener('touchstart', (event) => {
+    touch = gallery && event.touches.length === 1 ? { x: event.touches[0].clientX, y: event.touches[0].clientY, at: Date.now(), target: event.target } : null;
+  }, { passive: true });
+  content.addEventListener('touchcancel', () => { touch = null; }, { passive: true });
+  content.addEventListener('touchend', (event) => {
+    const start = touch;
+    touch = null;
+    const end = event.changedTouches[0];
+    if (!start || !end) return;
+    const dx = end.clientX - start.x, dy = end.clientY - start.y;
+    if (Math.abs(dx) < 60 || Math.abs(dx) < 2 * Math.abs(dy) || Date.now() - start.at > 1000) return;
+    if ((window.visualViewport?.scale || 1) > 1.01 || String(getSelection?.() || '')) return;
+    if (start.target.closest?.('video, audio') || scrollsSideways(start.target, content)) return;
+    step(dx < 0 ? 1 : -1);
+  }, { passive: true });
   // Consume Escape before the shell dispatcher can also close the task behind us.
   dialog.addEventListener('keydown', (event) => {
     if (gallery && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')
@@ -14815,14 +15600,16 @@ async function showArtifactViewer({ name, url, view, text, images, refresh, gall
     if (event.key !== 'Escape') return;
     event.preventDefault();
     event.stopPropagation();
+    if (dialog.classList.contains('menu-open')) { showMenu(false); more.focus(); return; }
     dialog.close();
   });
   dialog.addEventListener('close', () => {
     closed = true;
     // Stop the stream: a closed viewer must not keep downloading or playing.
     stopMedia();
+    backEntry.release();
     dialog.remove();
-    if (previousFocus?.isConnected) previousFocus.focus();
+    if (!leaving && previousFocus?.isConnected) previousFocus.focus();
   }, { once: true });
   // An image sizes the card: show it decoded rather than as a strip that then
   // grows; one slow to arrive shows the card first, so the click still answers.
@@ -14831,6 +15618,14 @@ async function showArtifactViewer({ name, url, view, text, images, refresh, gall
   dialog.showModal();
   dialog.querySelector('[data-close]').focus();
   return dialog;
+}
+
+// Whether something between `node` and `root` scrolls sideways (a wide table or code block).
+function scrollsSideways(node, root) {
+  for (let el = node?.nodeType === 1 ? node : node?.parentElement; el && el !== root.parentElement; el = el.parentElement) {
+    if (el.scrollWidth > el.clientWidth + 1 && /auto|scroll/.test(getComputedStyle(el).overflowX)) return true;
+  }
+  return false;
 }
 
 function safeHref(href) {
@@ -14874,9 +15669,9 @@ async function artifactItem(resolved, refresh, images) {
   return { name, url: resolved.url, view, text: await res.text(), ...(view === 'markdown' && images ? { images } : {}) };
 }
 
-async function openArtifact(resolved, refresh, images, writer) {
+async function openArtifact(resolved, refresh, images, writer, path) {
   const item = await artifactItem(resolved, refresh, images);
-  return item.view ? showArtifactViewer({ ...item, writer }) : downloadArtifact(item);
+  return item.view ? showArtifactViewer({ ...item, writer, path }) : downloadArtifact(item);
 }
 // Files the Review gallery shows (web pages stay links).
 function isReviewTile(a) { return a.kind === 'open' && !/^https?:\/\//i.test(a.target || ''); }
@@ -14953,8 +15748,9 @@ async function openReviewGallery(v, index) {
   // Only one file: what it can't show, the browser downloads.
   // Its links to the wiki and Files open on the task's branch, as its messages' do.
   const writer = taskLinkWriter(v);
-  if (order.length < 2) return openArtifact(await resolveReviewArtifact(v, index), refresh(index), images(index), writer);
-  const load = async (i) => ({ ...(await artifactItem(await resolveReviewArtifact(v, i), refresh(i), images(i))), writer });
+  const path = (i) => v.reviewInfo?.actions?.[i]?.target;
+  if (order.length < 2) return openArtifact(await resolveReviewArtifact(v, index), refresh(index), images(index), writer, path(index));
+  const load = async (i) => ({ ...(await artifactItem(await resolveReviewArtifact(v, i), refresh(i), images(i))), writer, path: path(i) });
   return showArtifactViewer({ ...(await load(index)), gallery: { order, at: order.indexOf(index), load } });
 }
 
@@ -15571,7 +16367,9 @@ function taskRail(v, rec = taskRecord(v.taskId)) {
     freeComputerButton(v),
   ].filter(Boolean).join('');
   const attempts = S.attemptGroup?.attempts?.length || 0;
-  const todos = statusSection(v);
+  // On the Status tab the card is the page itself: the rail does not repeat it.
+  const statusTab = S.taskTab === 'status';
+  const todos = statusTab ? '' : statusSection(v);
   return `<div class="rail-inner">
     ${todos}
     ${agentNotesSection(v, rec)}
@@ -15584,7 +16382,7 @@ function taskRail(v, rec = taskRecord(v.taskId)) {
     ${renderWidgetGroups(S.widgets)}
     ${notesSection(v)}
     <div class="rail-links">
-      ${rec?.params?.draft || todos ? '' : '<button type="button" class="btn tool rail-link" id="todo-plus" title="Add to the Status card: work for the agent, a note, or a step of your own">+ Status</button>'}
+      ${rec?.params?.draft || todos || statusTab ? '' : '<button type="button" class="btn tool rail-link" id="todo-plus" title="Add to the Status card: work for the agent, a note, or a step of your own">+ Status</button>'}
       ${!v.longRunning && (v.editableParams || []).includes('longRunning')
         ? '<button type="button" class="btn tool rail-link" id="long-running-on" title="Its agent works from Notes it keeps, starting fresh sessions as its work goes on for days">Long-running</button>' : ''}
       ${rec?.params?.draft ? '' : approvalHistoryLink(v)}
@@ -15682,6 +16480,7 @@ function wireTaskRail(v) {
   $('#free-computer')?.addEventListener('click', async (event) => {
     const btn = event.currentTarget;
     if (btn.disabled) return;
+    if (v.heldComputer?.saveFailed && !confirm('Free this computer? What changed since its last save is lost.')) return;
     btn.disabled = true;
     try {
       await api(`/api/tasks/${v.taskId}/release-computer`, { method: 'POST', body: JSON.stringify({}) });
@@ -15991,6 +16790,153 @@ function wireConversationSearch() {
   bar.querySelector('[data-find-close]').addEventListener('click', closeConversationSearch);
 }
 
+// ── Setup steps (wiki features/setup-steps) ─────────────────────────────────
+// Each time tavya makes a task's computer, or brings one back from its
+// checkpoint, it records what it does as steps of a turn of its own (role
+// `setup`, src/world/setup-log.ts): picking a computer, starting it, checking
+// out the repositories, restoring the project's data, each environment
+// command. Each run is one group where the agent's turn would begin: one
+// folded line once it is done, open while it runs and, the latest, when it
+// failed, with what failed, why, its last output and what fixes it.
+function setupStep(activity) { return activity?.role === 'setup'; }
+function setupEnded(phase) { return phase === 'completed' || phase === 'failed' || phase === 'stopped'; }
+
+// One entry per run, from the conversation's steps. `latest`: the newest run;
+// `laterWork`: an agent worked after it (so it no longer runs, whatever it says).
+function setupGroupEntries(activities, t) {
+  const runs = new Map();
+  for (const entry of activities) {
+    if (!setupStep(entry.activity)) continue;
+    if (!runs.has(entry.activityGroup)) runs.set(entry.activityGroup, []);
+    runs.get(entry.activityGroup).push(entry);
+  }
+  const groups = [...runs].map(([group, list]) => {
+    list.sort((a, b) => a.sortTs - b.sortTs || a.order - b.order);
+    const head = list.find((entry) => entry.activity.kind === 'setup');
+    const first = head || list[0];
+    return { type: 'setup', group, head: head?.activity, phases: list.filter((entry) => entry !== head),
+      ts: first.ts, endTs: Math.max(...list.map((entry) => Number(entry.endTs || entry.ts) || 0)),
+      sortTs: first.sortTs, order: first.order, sourceKey: `setup:${group}`, conversationRole: t.role };
+  });
+  const newest = groups.reduce((top, group) => !top || group.sortTs > top.sortTs ? group : top, null);
+  for (const group of groups) {
+    group.latest = group === newest;
+    group.laterWork = activities.some((entry) => !setupStep(entry.activity) && entry.sortTs > group.sortTs);
+  }
+  return groups;
+}
+
+// live (running now), done, warn (done, but a phase failed), failed, stopped,
+// or interrupted (it never said how it ended, and something else came after it).
+function setupRunState(run, v) {
+  const phase = run.head?.phase;
+  if (phase === 'completed') return run.phases.some((entry) => entry.activity.phase === 'failed') ? 'warn' : 'done';
+  if (phase === 'failed' || phase === 'stopped') return phase;
+  const ended = ['done', 'cancelled', 'failed'].includes(v?.status) || v?.agentTurn?.state === 'running';
+  return run.latest && !run.laterWork && !ended ? 'live' : 'interrupted';
+}
+
+function setupRestore(run) { return run.head?.title === 'Restoring computer'; }
+// A phase's cause is its detail's first line; what it printed, the rest.
+function setupCause(activity) { return String(activity.detail || '').split('\n')[0]; }
+function setupOutput(activity) { return String(activity.detail || '').split('\n').slice(1).join('\n').replace(/^\n+/, ''); }
+function setupWhatHtml(activity) {
+  return activity.kind === 'command' ? `<code>${esc(activity.title)}</code>` : esc(activity.title);
+}
+// "Restoring project data · 120 GB of 207 GB": the phase under way.
+function setupPhaseText(activity) {
+  const detail = setupCause(activity);
+  return `${activity.title}${detail ? ` · ${detail}` : ''}`;
+}
+
+// The latest failed run owns the task's error while nothing came after it:
+// the error is said there, with its fixes, not again below the thread.
+function setupOwnsError(entry, v) {
+  return entry.type === 'setup' && entry.latest && !entry.laterWork && (!!v?.error || !!v?.outOfDisk)
+    && setupRunState(entry, v) === 'failed';
+}
+
+function setupGroupHtml(run, v) {
+  const restore = setupRestore(run);
+  const state = setupRunState(run, v);
+  const failed = run.phases.filter((entry) => entry.activity.phase === 'failed');
+  // A failed run is named by what ended it; a finished one by the first thing that failed on the way.
+  const named = (state === 'failed' ? failed.at(-1) : failed[0])?.activity;
+  const current = run.phases.findLast((entry) => !setupEnded(entry.activity.phase))?.activity;
+  const span = run.endTs > Number(run.ts) && state !== 'live' ? foldDuration(run.ts, run.endTs) : '';
+  const labels = {
+    live: restore ? 'Restoring computer' : 'Setting up computer',
+    done: restore ? 'Computer restored' : 'Computer set up',
+    warn: restore ? 'Computer restored' : 'Computer set up',
+    failed: restore ? 'Failed while restoring:' : 'Failed while setting up:',
+    stopped: restore ? 'Restore stopped' : 'Setup stopped',
+    interrupted: restore ? 'Restore interrupted' : 'Setup interrupted',
+  };
+  const preview = state === 'live' ? (current ? esc(setupPhaseText(current)) : '')
+    : state === 'failed' ? (named ? `${setupWhatHtml(named)} — ${esc(setupCause(named))}` : esc(run.head?.detail || ''))
+    : state === 'warn' && named ? `${setupWhatHtml(named)} failed — ${esc(setupCause(named))}` : '';
+  const tips = {
+    live: 'What tavya is doing to get the agent a computer',
+    interrupted: 'This attempt stopped without saying how; a later one took over',
+  };
+  const icon = { live: '<span class="presence-dot"></span>', done: '✓', warn: '!', failed: '!', stopped: '–', interrupted: '–' }[state];
+  const key = `setup:${run.group}`;
+  const owns = setupOwnsError(run, v);
+  const opened = S.conversationFolds?.[`${v.taskId}/${run.conversationRole}`]?.[key];
+  const open = opened ?? (state === 'live' || owns);
+  const title = state === 'failed' || state === 'warn' ? `${labels[state]} ${named ? `${named.title} — ${setupCause(named)}` : run.head?.detail || ''}` : tips[state] || '';
+  const head = `<summary class="fold-head"${title ? ` title="${esc(title)}"` : ''}><span class="fold-icon" aria-hidden="true">${icon}</span><span class="fold-label">${esc(labels[state])}</span>${preview ? `<span class="fold-preview">${preview}</span>` : '<span class="fold-gap"></span>'}${span ? `<span class="fold-count">${esc(span)}</span>` : ''}</summary>`;
+  const rows = run.phases.map((entry) => {
+    const a = entry.activity;
+    const ended = setupEnded(a.phase);
+    const mark = a.phase === 'failed' ? '✗' : a.phase === 'completed' ? '✓' : a.phase === 'stopped' || !ended && state !== 'live' ? '–' : '';
+    const took = ended && Number(entry.endTs) > Number(entry.ts) ? foldDuration(entry.ts, entry.endTs) : '';
+    const output = a.phase === 'failed' ? setupOutput(a) : '';
+    const detail = setupCause(a);
+    return `<div class="setup-phase ${esc(a.phase)}"><span class="setup-mark" aria-hidden="true">${mark || '<span class="presence-dot"></span>'}</span><div class="setup-phase-body"><div class="setup-phase-head"><span class="setup-what">${setupWhatHtml(a)}</span>${detail ? `<span class="setup-detail" title="${esc(detail)}">${esc(detail)}</span>` : ''}${took ? `<span class="setup-took">${esc(took)}</span>` : ''}</div>${output ? `<details class="activity-detail setup-output"><summary>Output</summary><pre>${esc(output)}</pre></details>` : ''}</div></div>`;
+  }).join('');
+  return `<details class="conv-fold setup-fold ${state}" data-fold="${esc(key)}" data-drawn-open="${open ? '1' : '0'}"${open ? ' open' : ''}>${head}<div class="fold-body">${rows}${owns ? setupFixesHtml(v) : ''}</div></details>`;
+}
+
+// What the error says and the buttons that fix it, under the run that failed.
+function setupFixesHtml(v) {
+  const retry = (v.actions || []).find((action) => action.name === 'retry');
+  const { summary, detail } = v.error ? plainTaskError(v.error) : { summary: '', detail: '' };
+  const disk = v.outOfDisk ? biggerDiskButton(v).replace('id="bigger-disk"', 'data-setup-act="bigger-disk"').replace('class="btn primary"', 'class="btn sm primary"') : '';
+  return `<div class="setup-fix-row">${summary ? `<span class="setup-error">${esc(summary)}</span>` : ''}${v.error ? setupFixHtml(v.error, v.projectId, v.taskId) : ''}${disk}${retry
+    ? ` <button type="button" class="btn sm${disk ? '' : ' primary'}" data-setup-act="retry"${retry.enabled ? '' : ' disabled'} title="${esc(taskActionTip(v, retry) || 'Try again')}">Retry</button>` : ''}</div>${detail
+    ? `<details class="error-details"><summary>Details</summary><pre>${esc(detail)}</pre></details>` : ''}`;
+}
+
+// The run under way now, from the task's steps: the conversation's live line
+// says its phase rather than "Starting agent".
+function liveSetup(v, events = S.taskEvents) {
+  if (!v || ['done', 'cancelled', 'failed'].includes(v.status) || v.agentTurn?.state === 'running') return null;
+  // One pass, in whatever order the events arrived: each step as its newest event says.
+  const runs = new Map();
+  let lastWork = 0;
+  for (const event of events || []) {
+    const p = event.payload;
+    if (event.type !== 'agent.activity' || !p) continue;
+    if (!setupStep(p)) { lastWork = Math.max(lastWork, Number(event.ts) || 0); continue; }
+    if (!p.turnId || !p.id) continue;
+    const run = runs.get(p.turnId) || { started: Infinity, steps: new Map() };
+    run.started = Math.min(run.started, Number(event.ts) || 0);
+    const seq = Number(event.seq ?? 0), known = run.steps.get(p.id);
+    if (!known || seq >= known.seq) run.steps.set(p.id, { ...p, seq, order: known?.order ?? (Number(event.ts) || 0) });
+    runs.set(p.turnId, run);
+  }
+  const run = [...runs.values()].reduce((top, candidate) => !top || candidate.started > top.started ? candidate : top, null);
+  const head = run?.steps.get('setup');
+  if (!run || setupEnded(head?.phase) || lastWork > run.started) return null;
+  const phase = [...run.steps.values()].filter((step) => step.kind !== 'setup' && !setupEnded(step.phase))
+    .reduce((top, step) => !top || step.order >= top.order ? step : top, null);
+  return { restore: head?.title === 'Restoring computer', phase };
+}
+function liveSetupText(setup) {
+  return setup.phase ? setupPhaseText(setup.phase) : setup.restore ? 'Restoring computer' : 'Setting up computer';
+}
+
 // One folded stretch of work; `opened` holds the folds a reader opened or closed.
 function conversationFoldHtml(item, key, opened, row) {
   const open = opened[key] ?? (item.live || item.silent);
@@ -16065,18 +17011,17 @@ function conversationPane(v, t) {
     : S.taskHistoryError
       ? `<div class="msg system" role="alert">${esc(S.taskHistoryError)} <button class="btn sm" data-reload-history>Retry loading history</button></div>`
       : '';
-  // The open conversation's #live-bubble shows its own agent's streamed text
-  // (one per page, patched by the WS stream).
-  const liveText = liveOutputFor(v, t.role);
-  const live = `<div class="msg agent ${liveText ? '' : 'hidden'}" id="live-bubble"><div class="role">agent · live</div>${esc(liveText)}</div>`;
+  // The open conversation's live bubbles show its agents' streamed text (one
+  // per running turn, patched by the WS stream).
+  const live = liveBubblesHtml(v, liveOutputsFor(v, t.role));
   // The follow-up affordance (SPEC §5.6) lives inside each agent's conversation,
   // so a human can address any agent — Do, Merge, or Confirm — not just Do. It
   // appears only when the workflow currently allows follow-ups.
-  const agentName = esc(t.label || t.role);
   const followUp = (v.actions || []).find((a) => a.name === 'followUp');
   // After Confirm the approved PR lands as it is: a message to the agent
-  // carries the work on in a new task (wiki features/continue-after-confirm).
-  const continues = followUp?.label === 'Continue';
+  // carries the work on in a new task (wiki features/continue-after-confirm):
+  // the main agent's while it lands, any agent's once it is done.
+  const continues = followUp?.label === 'Continue' && (v.stage === 'done' || !t.shared || defaultRecipientFor(v) === 'agent:do');
   const canFollowUp = followUp && (!followUp.roles?.length || followUp.roles.includes(t.role));
   const requestedInput = canFollowUp ? conversationInputRequest(v, entries) : '';
   if (requestedInput && !entries.some((entry) => entry.type === 'input-request' && entry.request.text === requestedInput)) {
@@ -16091,7 +17036,7 @@ function conversationPane(v, t) {
     entry === entries[resourceRequestIndex] ? { ...entry, resourceReview: true }
       : forms.has(entry) ? { ...entry, formLive: true, forms: forms.get(entry) } : entry, v)
     .replace(' ', ` data-conversation-key="${esc(conversationEntryKey(entry))}"${attrs} `);
-  const working = t.shared ? v.participants.some((p) => p.state === 'running') : v.agentTurn?.role === t.role;
+  const working = t.shared ? workingAgents(v).length > 0 : v.agentTurn?.role === t.role;
   const outline = conversationOutline(entries, { live: working, asking: !!humanWaitDetail(v) });
   // Opening the task lands on the latest thing said to people (renderTaskPage).
   const last = outline.findLast((item) => !item.fold);
@@ -16111,17 +17056,20 @@ function conversationPane(v, t) {
   const pending = pendingMessagesHtml(v, t, entries, canFollowUp);
   const fu = canFollowUp
     ? `<div class="ck-compose"><div class="followup-box" data-task-id="${esc(v.taskId)}" data-role="${esc(t.role)}">${composerHtml({
-        field: `<textarea class="followup-input"${narrowViewport() ? ' rows="1"' : ''} placeholder="${followupPlaceholder(v, t, agentName)}" ${followUp.enabled ? '' : 'disabled'}>${esc(draft.text)}</textarea>`,
+        field: `<textarea class="followup-input"${narrowViewport() ? ' rows="1"' : ''} placeholder="${esc(followupPlaceholder(v, t))}" title="${esc(followupHint(t))}" ${followUp.enabled ? '' : 'disabled'}>${esc(draft.text)}</textarea>`,
         inner: t.shared ? newAgentFormsHtml(v, `${v.taskId}/${t.role}`) : '',
-        tip: `Drop or paste files here (25 MB each, 50 MB per message). Type ${t.shared ? '@ to bring in an agent or a person, ' : ''}[[ to add a wiki page.`,
+        tip: `${followupHint(t).replace(' · ', '. ')}. Drop or paste files here (25 MB each, 50 MB per message).`,
         mic: followUp.enabled ? `followup:${v.taskId}/${t.role}` : '',
-        buttons: `${t.shared && stoppableAgent(v) ? stopAgentButton(stoppableAgent(v), 'btn followup-stop') : ''}
+        buttons: `${t.shared ? composerStopHtml(v, draft.text, `${v.taskId}/${t.role}`) : ''}
               <button class="btn primary followup-send" data-keys="${SEND_KEYS}" ${followUp.enabled ? '' : 'disabled'} title="${continues ? `Continue (${esc(fmtKeys(SEND_KEYS))}): the approved PR lands as it is; the agent carries on in a new task.` : `Send (${esc(fmtKeys(SEND_KEYS))})`}">${continues ? 'Continue' : 'Send'}</button>`,
       })}</div></div>`
     : '';
+  // The message box and the task's actions end the thread, as an answer form
+  // ends a forum thread: they scroll with it, so reading back gives the thread
+  // the whole height, and ↓ (wireConversationEnd) brings them back.
   return `${conversationSearchBar(v, t)}
-    <div class="ck-thread" id="ck-thread" data-task-id="${esc(v.taskId)}" data-role="${esc(t.role)}" tabindex="-1"><div class="thread">${msgs}${pending}${live}${conversationWaitNotice(v)}${conversationError(v)}${conversationApprovalRequests()}${conversationPullRequestAsks(v)}${conversationReviewInfo(v, resourceRequestIndex >= 0)}</div></div>
-    ${t.role === 'do' || t.shared ? statusPeekHtml(v) : ''}${fu}`;
+    <div class="ck-thread" id="ck-thread" data-task-id="${esc(v.taskId)}" data-role="${esc(t.role)}" tabindex="-1"><div class="thread">${msgs}${pending}${live}${conversationWaitNotice(v)}${entries.some((entry) => setupOwnsError(entry, v)) ? '' : conversationError(v)}${conversationApprovalRequests()}${conversationPullRequestAsks(v)}${conversationReviewInfo(v, resourceRequestIndex >= 0)}</div><div class="ck-end">${fu}<div class="tp-foot" id="tp-foot"><div class="tp-foot-inner">${taskActions(v)}</div></div></div><div class="ck-latest-dock"><button type="button" class="ck-latest" hidden title="Latest" aria-label="Latest">${ICON.arrowDown}</button></div></div>
+    ${t.role === 'do' || t.shared ? statusPeekHtml(v) : ''}`;
 }
 
 // The control that reads a conversation's earlier messages; scrolling up to it
@@ -16165,16 +17113,31 @@ function wireEarlierMessages(thread) {
   }, { passive: true });
 }
 
-// Who a message goes to, and on a computer how to call others in. A phone's box
-// keeps to one line; the ⓘ beside Attach files says the same. HTML-escaped
-// (`agentName` comes escaped).
-function followupPlaceholder(v, t, agentName) {
-  const to = t.shared
-    ? (defaultRecipientFor(v) === 'agent:do' ? 'Message the agent' : `Reply to ${esc(participantLabelOf(defaultRecipientFor(v).slice(6), v))}`)
-    : (t.role === 'do' ? 'Message the agent' : `Message ${agentName}`);
-  if (narrowViewport()) return to;
-  return `${to}${t.shared ? ' · @ to call an agent or person' : ''} · [[ for wiki`;
+// The agents in a shared conversation: the main agent and every other one that
+// has spoken or been called in (a Reviewer the route lists but has not run yet
+// is not in it).
+function conversationAgents(v) {
+  return (v?.participants || []).filter((p) => p.key === 'do' || p.messages > 0 || (p.state && p.state !== 'idle') || p.turn);
 }
+// Whom a box's text without an @mention goes to, by the name the thread shows
+// (defaultRecipientFor), once the conversation has more than one agent.
+function composerRecipient(v, t) {
+  if (!t.shared) return t.role === 'do' ? 'Message the agent' : `Message ${t.label || t.role}`;
+  const to = defaultRecipientFor(v).slice(6);
+  if (to !== 'do') return `Reply to ${participantLabelOf(to, v)}`;
+  return conversationAgents(v).length > 1 ? `Message ${participantLabelOf('do', v)}` : 'Message the agent';
+}
+// The box's placeholder: whom it messages and, on a computer, how to call others
+// in (it teaches: wiki features/settings-design). A phone's box keeps to one line.
+function followupPlaceholder(v, t) {
+  // With the recipient chip the chip names whom; the words only say how.
+  const chip = t.shared ? recipientChip(v, `${v.taskId}/${t.role}`) : null;
+  const to = !chip ? composerRecipient(v, t) : chip.selector !== 'agent:do' && chip.selector === defaultRecipientFor(v) ? 'Reply' : 'Message';
+  return narrowViewport() ? to : `${to}${t.shared ? ' · @ to call an agent or person' : ''} · [[ for wiki`;
+}
+// How to address someone else and cite the wiki: the box's tooltip (hover) and
+// its ⓘ (tap), not visible text.
+function followupHint(t) { return t.shared ? '@ to message someone else · [[ to add a wiki page' : '[[ to add a wiki page'; }
 
 // The task page's one toolbar, under the title: its two views, then — on the
 // conversation — whose conversation and what is running, the conversation's
@@ -16182,9 +17145,11 @@ function followupPlaceholder(v, t, agentName) {
 function taskBar(v, tab) {
   const sel = tab === 'checkin' ? checkinSelection(v) : null;
   const t = sel && sel !== 'terminal' ? taskTranscripts(v).find((x) => x.role === sel) : null;
+  // Status counts what is new to the reader, as the card's heading does.
+  const unseen = (v.todos?.items || []).filter((item) => item.unseen).length;
   return `<div class="tp-bar">
     <nav class="tp-views segmented" aria-label="Task view">
-      ${visibleTaskTabs().map((x) => `<a class="tab${x.key === tab ? ' active' : ''}" data-tasktab="${x.key}" href="${esc(taskUrl(v.taskId, null, x.key))}" aria-label="${x.label}" title="${x.concept ? esc(conceptText(x.concept)) : x.label}"${x.key === tab ? ' aria-current="page"' : ''}>${ICON[x.icon]}<span class="tool-label">${x.label}</span></a>`).join('')}
+      ${visibleTaskTabs().map((x) => `<a class="tab${x.key === tab ? ' active' : ''}" data-tasktab="${x.key}" href="${esc(taskUrl(v.taskId, null, x.key))}" aria-label="${x.label}${x.key === 'status' && unseen ? `, ${unseen} new` : ''}" title="${x.concept ? esc(conceptText(x.concept)) : x.label}"${x.key === tab ? ' aria-current="page"' : ''}>${ICON[x.icon]}<span class="tool-label">${x.label}</span>${x.key === 'status' && unseen ? `<span class="status-new tab-count" aria-hidden="true">${unseen}</span>` : ''}</a>`).join('')}
     </nav>
     ${t ? `${conversationBar(v, t)}<span class="tool-sep tp-rail-sep" aria-hidden="true"></span>` : '<span class="tp-bar-fill"></span>'}
     <button type="button" class="btn tool icon tp-rail-toggle" id="tp-rail-toggle" data-shortcut="task.rail" aria-controls="tp-rail" aria-expanded="${taskRailOpen()}" aria-label="Details" title="Details (i)">${ICON.sidebar}</button>
@@ -16449,7 +17414,7 @@ function conversationBar(v, t) {
   const presence = conversationPresence(v, t);
   const transcripts = taskTranscripts(v);
   return `${transcripts.length > 1 ? `<select class="sel sm ck-switch" id="ck-transcript" aria-label="Conversation">${transcripts.map((x) => `<option value="${esc(x.role)}"${x.role === t.role ? ' selected' : ''}>${esc(x.label || x.role)}</option>`).join('')}</select>` : ''}
-    ${t.shared ? activeAgentsHtml(v)
+    ${t.shared && !liveSetup(v) ? activeAgentsHtml(v)
       : presence.tone === 'idle' || presence.tone === 'done' ? '' : `<span class="conversation-presence ${presence.tone}" title="${esc(presence.label)}"><span class="presence-dot"></span><span class="presence-label">${esc(presence.label)}</span></span>`}
     <span class="tp-bar-fill"></span>
     <div class="ck-tools">
@@ -16476,11 +17441,16 @@ function liveOnlyEvent(type) { return type === 'agent.output' || type === 'stagi
 
 // How far the save in flight has got: its latest progress event, unless that
 // is old enough that the figures may no longer be true.
+// How far saving data (or bringing it into the world: phase 'restore') has
+// got: bytes, else files, of the total. Figures a minute old are not shown.
 function stagingProgress() {
   const event = (S.taskEvents || []).findLast((e) => e.type === 'staging.progress');
   const p = event?.payload;
-  if (!p || !(Number(p.totalBytes) > 0) || Date.now() - Number(event.ts) > 60_000) return undefined;
-  return { text: `Saving ${p.path} · ${formatBytes(p.bytes)} of ${formatBytes(p.totalBytes)}`,
+  if (!p || Date.now() - Number(event.ts) > 60_000) return undefined;
+  const amount = Number(p.totalBytes) > 0 ? `${formatBytes(p.bytes)} of ${formatBytes(p.totalBytes)}`
+    : Number(p.totalFiles) > 0 ? `${Number(p.files).toLocaleString('en')} of ${Number(p.totalFiles).toLocaleString('en')} files` : '';
+  if (!amount) return undefined;
+  return { text: `${p.phase === 'restore' ? 'Bringing in' : 'Saving'} ${p.path} · ${amount}`,
     title: p.count > 1 ? `Resource ${p.index + 1} of ${p.count}` : '' };
 }
 
@@ -16528,7 +17498,9 @@ function conversationEntries(t, events = S.taskEvents, steps = S.taskSteps) {
       return (Number(a.event.ts || 0) - Number(b.event.ts || 0)) || (a.index - b.index);
     })
     .map(({ event }) => event);
-  const inConversation = (agent) => (t.shared ? (agent?.participant ? true : agent?.role === 'do') : agent?.role === t.role);
+  // A setup's steps (setupGroupEntries) stand in the main agent's conversation, where its turn begins.
+  const inConversation = (agent) => (setupStep(agent) ? t.shared || t.role === 'do'
+    : t.shared ? (agent?.participant ? true : agent?.role === 'do') : agent?.role === t.role);
   const updates = orderedEvents.filter((event) => event.type === 'agent.activity' && inConversation(event.payload));
   const activities = new Map();
   const activityRefsBySource = new Map();
@@ -16706,8 +17678,10 @@ function conversationEntries(t, events = S.taskEvents, steps = S.taskSteps) {
   // says how many, after the last message before them.
   const gaps = (t.gaps || []).map((gap) => ({ type: 'gap', gap, ts: gap.afterTs, sortTs: gap.afterTs, order: Number.MAX_SAFE_INTEGER,
     sourceKey: `gap:${gap.from}`, conversationRole: t.role }));
-  let combined = [...messages, ...posted.values(), ...visibleActivities.filter((entry) => !inTranscript.has(entry.activityRef)),
-    ...unread, ...requests.values(), ...gaps];
+  const setups = setupGroupEntries(visibleActivities, t);
+  let combined = [...messages, ...posted.values(),
+    ...visibleActivities.filter((entry) => !inTranscript.has(entry.activityRef) && !setupStep(entry.activity)),
+    ...setups, ...unread, ...requests.values(), ...gaps];
   combined.sort((a, b) => (Number(a.sortTs || 0) - Number(b.sortTs || 0)) || (Number(a.order || 0) - Number(b.order || 0)));
   // A page that has not read the earlier messages (`from`), or those of a gap,
   // shows nothing from then: the rest comes with them.
@@ -16798,12 +17772,10 @@ function returnsWork(m) {
 function conversationOutline(entries, options) {
   const live = !!options?.live, asking = !!options?.asking;
   const kinds = entries.map((entry) => {
-    if (entry.type === 'input-request') return 'spine';
+    if (entry.type === 'input-request' || entry.type === 'setup') return 'spine';
     if (entry.type === 'explanation') return 'note';
     if (entry.type === 'earlier-steps') return 'work';
     if (entry.type === 'gap') return 'gap';
-    // Where a long-running task's fresh session began: one quiet line, never folded.
-    if (entry.type === 'activity' && entry.activity?.id === 'session-renewed') return 'spine';
     if (entry.type === 'activity') return entry.activity?.kind !== 'message' ? 'work' : entry.answer ? 'answer' : 'said';
     const m = entry.message || {};
     const origin = messageOrigin(m);
@@ -17560,8 +18532,12 @@ function renderConversationEntry(entry, v = S.view) {
     const shared = sharedConversation(v);
     const role = shared ? messageSpeaker(m, v) : m.role === 'user' ? (messageOrigin(m) === 'platform' ? siteName() : 'You') : m.role === 'agent' ? 'Agent' : 'System';
     const sender = messageLinkWriter(m, v);
+    // A person's reply to a Status item: its quote, then what they said.
+    const replied = m.role === 'user' ? parseStatusQuote(m.text) : null;
+    const text = replied ? replied.rest : m.text;
     const said = m.role === 'agent' ? renderAgentMessageBody(m.text, v, math, formContext(entry))
-      : sender && markdownEnabled() ? withTaskLinks(renderMessageBody(m.text, math), sender) : renderMessageBody(m.text, math);
+      : (replied ? statusQuoteHtml(replied.quote, v, !entry.inherited) : '')
+        + (sender && markdownEnabled() ? withTaskLinks(renderMessageBody(text, math), sender) : renderMessageBody(text, math));
     // A person's [[wiki]] references open their pages, as in the box they were written in.
     const body = m.role === 'user' ? withWikiRefLinks(said, taskRecord(v.taskId)?.projectId || S.projectId) : said;
     const otherAgent = shared && m.role === 'agent' && m.author && m.author !== 'do' ? ' other-agent' : '';
@@ -17571,19 +18547,18 @@ function renderConversationEntry(entry, v = S.view) {
     const mark = bookmarkMark(entry, v);
     return `<div class="msg ${m.role}${otherAgent}${platform}${mark.cls}"${asker}${mark.attrs}><div class="msg-meta"><span class="role">${esc(role)}</span>${shared ? recipientsHtml(m, v) : ''}${conversationTimeHtml(m.ts)}<span class="msg-meta-gap"></span>${m.role === 'agent' ? waitDismissHtml(v, (item) => item.messageId === m.id) + (entry.inherited ? '' : statusBackLink(v, m.id)) : ''}${mark.html}${messageForkButton(entry, v)}${messageCopyButton(m.text)}</div><div class="msg-text${md}">${body}</div>${renderMessageImages(m.images)}${renderMessageFiles(m.files)}${m.role === 'agent' ? explainMessageAffordance(entry, v) : ''}</div>`;
   }
+  if (entry.type === 'setup') return setupGroupHtml(entry, v);
   if (entry.type === 'explanation') {
     const e = entry.explanation;
     return `<div class="msg explanation"><div class="msg-meta"><span class="role">Explanation</span><span class="explanation-model">${esc(explanationModelLabel(e.model))}</span>${conversationTimeHtml(entry.ts)}<span class="msg-meta-gap"></span>${messageCopyButton(e.text)}</div><div class="msg-text${md}">${renderMessageBody(e.text, math)}</div></div>`;
   }
   const a = entry.activity;
-  const speaker = entry.speaker ? participantLabelOf(entry.speaker, v) : 'Agent';
+  const speaker = participantLabelOf(entry.speaker || 'do', v);
   if (a.kind === 'message') {
     const asker = sharedConversation(v) && entry.formLive ? ` data-form-author="agent:${esc(entry.speaker || 'do')}"` : '';
     const mark = bookmarkMark(entry, v);
     return `<div class="msg agent${entry.speaker && entry.speaker !== 'do' ? ' other-agent' : ''}${mark.cls}"${asker}${mark.attrs}><div class="msg-meta"><span class="role">${esc(speaker)}</span>${conversationTimeHtml(entry.ts)}<span class="msg-meta-gap"></span>${entry.inherited ? '' : statusBackLink(v, entry.messageId)}${mark.html}${messageForkButton(entry, v)}${messageCopyButton(a.title)}</div><div class="msg-text${md}">${renderAgentMessageBody(a.title, v, math, formContext(entry))}</div>${explainMessageAffordance(entry, v)}</div>`;
   }
-  // A long-running task's agent started a fresh session here (wiki features/long-running).
-  if (a.id === 'session-renewed') return `<div class="session-marker" role="separator" title="${esc(a.detail || '')}"><span>${esc(a.title)}</span>${conversationTimeHtml(entry.ts)}</div>`;
   const icons = { reasoning: '◇', command: '›_', file: '±', tool: '⚙', search: '⌕', subagent: '⑂', status: '·', turn: '●', error: '!' };
   const detail = a.detail
     ? `<details class="activity-detail"><summary>Details</summary><pre>${esc(a.detail)}</pre></details>`
@@ -17659,11 +18634,18 @@ function wireExplainMessages(v) {
 }
 
 function conversationPresence(v, t) {
+  // Its computer being made or restored: the phase under way, not "Starting agent".
+  const setup = t.role === 'do' || t.shared ? liveSetup(v) : null;
+  if (setup) return { label: liveSetupText(setup), tone: 'working' };
   if (t.shared) {
-    const running = v.participants.find((p) => p.state === 'running');
-    if (running) return { label: v.agentTurn?.state === 'running' || running.key !== 'do' ? `${running.label} working` : 'Starting agent', tone: 'working' };
+    const working = workingAgents(v), running = working[0];
+    // Several at once: "Agent, Agent 1 working".
+    if (working.length > 1) return { label: `${working.map((p) => participantLabelOf(p.key, v)).join(', ')} working`, tone: 'working' };
+    if (running) return { label: v.agentTurn?.state === 'running' || running.key !== 'do' ? `${running.label} working` : startingText(v), tone: 'working' };
     const waiting = stoppableAgent(v);
-    if (waiting) return { label: `${waiting.label} · ${v.waitingFor ? waitingText(v.waitingFor) : 'waiting'}`, tone: 'waiting' };
+    // Its own pause (a called-in agent's job, time or question), else the task's wait it is in.
+    const w = waiting?.waitingFor || v.waitingFor;
+    if (waiting) return { label: `${waiting.label} · ${w ? waitingText({ ...w, participant: undefined }) : 'waiting'}`, tone: 'waiting' };
   }
   if (v.agentTurn?.role === t.role) {
     return v.agentTurn.state === 'running'
@@ -17746,7 +18728,7 @@ async function openConversationShare(v, role) {
           ? `Enable it in <a data-sharing-settings href="${esc(settingsUrl)}">${settingsLabel}</a>.`
           : `Ask ${settings.scope === 'organization' ? 'an organization' : 'a project'} administrator to enable it.`}`
         : 'Public sharing is disabled in organization or project settings.';
-      dialog.innerHTML = `<header class="artifact-reader-header"><h2 id="conversation-share-title">Share conversation</h2><button class="btn sm" data-close>Close</button></header>
+      dialog.innerHTML = `<header class="artifact-reader-header">${viewerCloseHtml()}<div class="artifact-reader-heading"><h2 id="conversation-share-title">Share conversation</h2></div></header>
         <div class="artifact-reader-content">${!state.enabled ? `<p role="status">${blocked}${state.url ? ' This link is unavailable until sharing is enabled again.' : ''}</p>` : ''}
         <p>Anyone with this link can read the user and agent message text, including any sensitive information in it. Attachments, system messages, and tool activity are excluded. Later messages will not be added.</p>
         ${state.url ? `<label class="form-row"><span>Public snapshot link</span><input data-link readonly value="${esc(new URL(state.url, location.origin).href)}"></label><p class="task-sub">Created ${esc(new Date(state.createdAt).toLocaleString())}. Revoke this link before creating a new snapshot.</p><div class="inline-form"><button class="btn sm" data-copy>Copy link</button><a class="btn sm" href="${esc(state.url)}" target="_blank" rel="noopener noreferrer">Open snapshot</a><button class="btn sm" data-revoke>Revoke link</button></div>` : `<details><summary>Preview message text</summary>${(preview?.messages || []).filter(m => m.role === 'user' || m.role === 'agent').map(m => `<article><b>${m.role === 'user' ? 'User' : 'Agent'}</b><pre style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(m.text)}</pre></article>`).join('')}</details><button class="btn primary" data-create ${state.enabled ? '' : 'disabled'}>Create public link</button>`}</div>`;
@@ -17784,11 +18766,18 @@ async function openConversationShare(v, role) {
  * button; an Avatar's row). */
 async function forkTaskAgent(taskId, role, view) {
   const resumeFrom = { taskId, role };
-  const task = await withEndedGrants(await loadTaskRecord(taskId));
+  // The form opens on the agent it forks (its harness, model and effort), not
+  // the project's default: read with the source before anything is drawn.
+  const known = view?.taskId === taskId ? S.sessions?.[role] : undefined;
+  const [task, session] = await Promise.all([
+    loadTaskRecord(taskId).then(withEndedGrants),
+    known?.provider ? known : api(`/api/tasks/${encodeURIComponent(taskId)}/sessions?metadata=1`).then((sessions) => sessions?.[role], () => undefined),
+  ]);
+  const agent = session?.provider && AGENT_PROVIDERS.includes(session.provider) ? availableForkAgent(session).spec : {};
   openTaskForm('software-dev', undefined, undefined, {
     ...forkBranchDefaults(task || view || {}),
-    'agent:do': { resumeFrom },
-  }, task ? { fork: { resumeFrom, task, session: view ? S.sessions?.[role] : undefined } } : undefined);
+    'agent:do': { ...agent, resumeFrom },
+  }, task ? { fork: { resumeFrom, task, session } } : undefined);
 }
 
 function wireCheckinSidebar(v) {
@@ -18059,11 +19048,11 @@ function parametersTab(v) {
 }
 
 // Who created the task (TaskView.creator), first on Parameters: a person, an
-// agent — linked to its task —, an Avatār or tavya's own automation, and the
+// agent — linked to its task —, an Authorizer or tavya's own automation, and the
 // app it came through (a CLI login, an MCP app, a personal token) when it was
 // not the console.
 // A task not started yet has no view: its creator comes from its list record,
-// the task behind an agent or Avatār named when the reader has it loaded.
+// the task behind an agent or Authorizer named when the reader has it loaded.
 function recordCreator(rec) {
   if (!rec?.createdBy && !rec?.createdVia) return undefined;
   const by = rec.createdBy;
@@ -18081,7 +19070,7 @@ function taskCreatorHtml(v) {
   const source = c.task ? numberedTaskTitle(c.task) : '';
   const who = by?.kind === 'task-agent'
     ? (source ? `${esc(agentRoleLabel(by.role))} of ${linked(source)}` : esc(agentRoleLabel(by.role)))
-    : by?.kind === 'avatar' ? `Avatār ${linked(source || principalLabel(by))}`
+    : by?.kind === 'avatar' ? `Authorizer ${linked(source || principalLabel(by))}`
     : by?.kind === 'user' && by.userId === S.user?.id ? 'You'
     : by ? esc(principalLabel(by))
     : c.via?.kind === 'system' ? esc(siteName()) : 'Someone';
@@ -18321,6 +19310,7 @@ function waitingLabel(w) {
 
 // Why a turn waits for a model login: the coordinator's reason, or, for a view
 // published before it gave one, what its detail says.
+// The same reading as src/domain/account-wait.ts (whose `login` puts the task in For me).
 function accountWaitReason(w) {
   if (w?.reason) return w.reason;
   const detail = typeof w?.detail === 'string' ? w.detail : '';
@@ -18334,7 +19324,18 @@ function accountWaitReason(w) {
 // Short status used by the task-page wait card and conversation presence. The
 // workflow's detailed diagnostic remains in durable state/history; copying it
 // into a status label made normal polling look like a stream of new problems.
+// Before its agent runs: what it waits on, when that is said (its computer
+// being restored from its checkpoint, src/world/restoring.ts).
+function startingText(v) {
+  const w = v.waitingFor;
+  return w?.kind === 'agentSlot' && typeof w.summary === 'string' && w.summary.trim() ? waitingText(w) : 'Starting agent';
+}
+
 function waitingText(w) {
+  // Another agent's own wait the task waits on: whose it is.
+  if (w?.participant) return `${agentParticipantLabel(w.participant)} · ${waitingText({ ...w, participant: undefined })}`;
+  // A turn whose computer is being restored says so, not "Waiting for agent".
+  if (w?.kind === 'agentSlot' && typeof w.summary === 'string' && w.summary.trim()) return w.summary.trim().slice(0, 72);
   if (w?.kind === 'human' && typeof w.summary === 'string') {
     const summary = w.summary.replace(/\s+/g, ' ').trim();
     if (summary) return summary.slice(0, 72);
@@ -18359,7 +19360,11 @@ function waitingText(w) {
     const who = w.provider ? ACCOUNT_PROVIDER_LABELS[w.provider] || w.provider : '';
     switch (accountWaitReason(w)) {
       // The quota scheduler keeps this login's quota for higher-priority work until then.
-      case 'held': return Number.isFinite(w.until) ? `Held for higher-priority work until ${waitDeadline(w.until)}` : 'Held for higher-priority work';
+      case 'held':
+        // A login out of quota now resets before quota elsewhere is released: it waits for that login (#1378).
+        if (w.untilReset || String(w.detail || '').startsWith('Held until a login resets'))
+          return `Waiting for ${who ? `${/^[aeiou]/i.test(who) ? 'an' : 'a'} ${who}` : 'a model'} login${Number.isFinite(w.until) ? ` · ~${waitDeadline(w.until)}` : ''}`;
+        return Number.isFinite(w.until) ? `Held for higher-priority work until ${waitDeadline(w.until)}` : 'Held for higher-priority work';
       case 'quota': return `Waiting for ${who ? `${who} ` : ''}quota${w.earliestResetAt > Date.now() ? ` until ${waitDeadline(w.earliestResetAt)}` : ''}`;
       case 'slot': return `Waiting for a free ${who ? `${who} ` : ''}login`;
       case 'planning': return who ? `Queued for ${who}` : 'Queued';
@@ -18394,6 +19399,8 @@ function waitDeadline(until) {
 // The generic header label alone would hide that diagnosis.
 function conversationWaitNotice(v) {
   const w = v.waitingFor;
+  // A computer being restored says so in its open setup group (setupGroupHtml).
+  if (w?.kind === 'agentSlot' && w.summary === 'Restoring its computer' && liveSetup(v)) return '';
   // A wait for a machine is one line; what is full and where is its tooltip.
   const machine = waitTitle(v);
   if (machine) return `<div class="msg system wait-notice" role="status" title="${esc(machine)}">${esc(waitingText(w))}${setupFixHtml(machine, v.projectId, v.taskId)}</div>`;
@@ -18409,11 +19416,75 @@ function conversationWaitNotice(v) {
     return `<div class="msg system wait-notice" role="status">${esc(waitingText(w))} <button type="button" class="btn sm ghost" data-run-now="${esc(v.taskId)}" title="${esc(RUN_NOW_TIP)}">Run now</button></div>`;
   // The label says what it waits for and until when; another login runs it now.
   if (reason === 'quota' || reason === 'slot')
-    return `<div class="msg system wait-notice" role="status">${esc(waitingText(w))}${fixesHtml([addLoginFix(w.provider)])}</div>`;
+    return `<div class="msg system wait-notice" role="status">${esc(waitingText(w))}${fixesHtml([addLoginFix(w.provider)])}${recheckHtml(v)}</div>`;
   if (reason === 'planning') return `<div class="msg system wait-notice" role="status">${esc(waitingText(w))}</div>`;
   const detail = presenceDetail(v);
   const raw = typeof w?.detail === 'string' ? w.detail.trim() : '';
-  return detail ? `<div class="msg system wait-notice" role="status"${raw && raw !== detail ? ` title="${esc(raw)}"` : ''}>${esc(waitingText(v.waitingFor))} · ${esc(detail)}${setupFixHtml(w?.detail, v.projectId, v.taskId)}</div>` : '';
+  return detail ? `<div class="msg system wait-notice" role="status"${raw && raw !== detail ? ` title="${esc(raw)}"` : ''}>${esc(waitingText(v.waitingFor))} · ${esc(detail)}${setupFixHtml(w?.detail, v.projectId, v.taskId)}${recheckHtml(v)}</div>` : '';
+}
+
+// ── Check again, beside a model-login wait's own fix ─────────────────────────
+// The footer's Check again (the `retry` action the server offers on an account
+// wait: it re-reads the logins and the coordinator grants the turn if one is
+// usable) also sits on the wait's line, where a person looks after adding an
+// account. Both buttons run checkAccountsAgain; its state lives here, not in
+// the button, so the page's re-renders keep "Checking…" and the outcome.
+const ACCOUNT_RECHECK_POLL_MS = 700;
+const ACCOUNT_RECHECK_TRIES = 5;
+const accountRechecks = new Map(); // taskId → { checking } | { missing: waitKey, at }
+const accountWaitKey = (w) => w?.kind === 'account' ? `${accountWaitReason(w)}\u0000${w.provider || ''}\u0000${w.detail || ''}` : '';
+function offersAccountRecheck(v) {
+  return v?.status === 'waiting' && v.waitingFor?.kind === 'account'
+    && !!v.actions?.some((action) => action.name === 'retry' && action.enabled !== false);
+}
+function recheckHtml(v) {
+  if (!offersAccountRecheck(v)) return '';
+  const state = accountRechecks.get(v.taskId);
+  const checking = !!state?.checking;
+  // Checked, and the wait is the same one: say so, until it changes.
+  const missing = !checking && state?.missing === accountWaitKey(v.waitingFor)
+    ? ` <span class="recheck-note" title="Checked at ${esc(waitDeadline(state.at))}">${accountWaitReason(v.waitingFor) === 'login' ? 'Still missing' : 'No change'}</span>` : '';
+  return ` <button type="button" class="btn sm ghost setup-fix" data-account-recheck="${esc(v.taskId)}"${checking ? ' disabled aria-busy="true"' : ''}>${checking ? 'Checking…' : 'Check again'}</button>${missing}`;
+}
+async function checkAccountsAgain(v, btn) {
+  const taskId = v.taskId;
+  if (accountRechecks.get(taskId)?.checking) return;
+  accountRechecks.set(taskId, { checking: true });
+  const feedback = beginActionFeedback(btn);
+  const repaint = () => { if (S.selected === taskId) scheduleTaskPageRender(); };
+  repaint();
+  let ok = false;
+  try {
+    await api(`/api/tasks/${taskId}/signal`, { method: 'POST', body: JSON.stringify({ signal: 'retry' }) });
+    ok = true;
+    // A usable login is granted at once; the published view takes a moment.
+    // Look a few times, then say what it found: never an endless spinner.
+    let view = S.view?.taskId === taskId ? S.view : null;
+    for (let tries = 0; tries < ACCOUNT_RECHECK_TRIES; tries++) {
+      await new Promise((resolve) => setTimeout(resolve, ACCOUNT_RECHECK_POLL_MS));
+      view = await api(`/api/tasks/${encodeURIComponent(taskId)}?messages=1`).catch(() => view);
+      if (!offersAccountRecheck(view)) break;
+    }
+    if (offersAccountRecheck(view)) accountRechecks.set(taskId, { missing: accountWaitKey(view.waitingFor), at: Date.now() });
+    else accountRechecks.delete(taskId);
+    setTimeout(refreshTasks, 0);
+  } catch (e) {
+    accountRechecks.delete(taskId);
+    toast(e.message, true);
+  } finally {
+    if (accountRechecks.get(taskId)?.checking) accountRechecks.delete(taskId);
+    finishActionFeedback(feedback, ok);
+    if (S.selected === taskId) { await refreshTask(); repaint(); }
+  }
+}
+function installAccountRecheck() {
+  document.addEventListener('click', (ev) => {
+    const b = ev.target.closest('[data-account-recheck]');
+    if (!b || b.disabled) return;
+    ev.preventDefault();
+    const v = S.view?.taskId === b.dataset.accountRecheck ? S.view : { taskId: b.dataset.accountRecheck };
+    checkAccountsAgain(v, b);
+  });
 }
 
 // A targeted human hold carries the actual question a person must answer. Keep
@@ -18954,16 +20025,21 @@ function notesSection(v) {
   </section>`;
 }
 
-// ── Notes: the agent's memory (wiki features/long-running) ──
-// A page of the project wiki (tasks/<num>/notes), shown at the top of the rail
-// for a long-running task or one that has them; people read and edit them here.
+// ── Notes: the agents' memory (wiki features/long-running) ──
+// A page of the project wiki (tasks/<num>/notes; an agent called in with @
+// keeps its own, tasks/<num>/notes-agent-N), shown at the top of the rail
+// for a long-running task; people read and edit them here. With more than
+// one page, a switch picks whose is shown.
 function agentNotesOf(v) { return S.agentNotes?.[v.taskId]; }
+/** Whose Notes the card shows: the agent picked, else the main agent's. */
+function agentNotesPage(v) { return S.agentNotesPage?.[v.taskId] || 'do'; }
+const agentNotesUrl = (v) => `/api/tasks/${encodeURIComponent(v.taskId)}/agent-notes?agent=${encodeURIComponent(agentNotesPage(v))}`;
 function loadAgentNotes(v, force) {
   S.agentNotes ||= {};
   S.agentNotesLoading ||= {};
   if ((!force && S.agentNotes[v.taskId]) || S.agentNotesLoading[v.taskId]) return;
   S.agentNotesLoading[v.taskId] = true;
-  api(`/api/tasks/${encodeURIComponent(v.taskId)}/agent-notes`)
+  api(agentNotesUrl(v))
     .then((notes) => { S.agentNotes[v.taskId] = notes; })
     .catch(() => { S.agentNotes[v.taskId] = { exists: false, failed: true }; })
     .finally(() => { delete S.agentNotesLoading[v.taskId]; if (S.view?.taskId === v.taskId) scheduleTaskPageRender(); });
@@ -18979,14 +20055,21 @@ function agentNotesSection(v, rec) {
     ? `<label class="switch notes-mode" title="${esc(v.longRunning ? 'Its agent works from these Notes, starting a fresh session when its session grows large or sits idle' : 'Let its agent work from these Notes and fresh sessions')}"><input type="checkbox" id="long-running-toggle" ${v.longRunning ? 'checked' : ''}><span>Long-running</span></label>`
     : v.longRunning ? '<span class="notes-mode" title="Its agent worked from these Notes and fresh sessions">Long-running</span>' : '';
   const tools = editing ? '' : `<span class="todo-h-tools">${notes.path ? `<a class="todo-plus" href="${esc(wikiRoute(pid, '', notes.path))}" data-spa title="Open in the wiki" aria-label="Open the Notes in the wiki">${ICON.wiki}</a>` : ''}<button type="button" class="todo-plus" id="agent-notes-edit" title="Edit" aria-label="Edit the Notes">✎</button></span>`;
+  // Several agents keep Notes: a compact switch picks whose (the same edit and revision check).
+  const pages = notes.pages || [];
+  const switcher = pages.length > 1 && !editing
+    ? `<span class="segmented sm notes-pages" role="radiogroup" aria-label="Whose Notes">${pages.map((page) =>
+      `<button type="button" role="radio" data-notes-page="${esc(page.agent)}" aria-pressed="${page.agent === (notes.agent || 'do')}" aria-checked="${page.agent === (notes.agent || 'do')}">${esc(page.label)}</button>`).join('')}</span>`
+    : '';
   const body = editing
     ? `<textarea id="agent-notes-text" class="notes-edit" rows="12" aria-label="Notes">${esc(editing.text)}</textarea>
       <div class="notes-edit-actions"><button type="button" class="btn" id="agent-notes-cancel">Cancel</button><button type="button" class="btn primary" id="agent-notes-save" data-submit title="Save (⌘/Ctrl+Enter)">Save</button></div>`
     : notes.exists && notes.content ? `<div class="notes-body msg-text md">${renderMessageBody(notes.content)}</div>`
       : `<div class="notes-empty">${notes.failed ? 'Couldn’t load the Notes' : 'None yet: its agent writes them as it works'}</div>`;
-  return `<section class="rail-sec notes-card" id="agent-notes" data-live-key="${esc(JSON.stringify([notes.revision, v.longRunning, !!editing]))}">
-    <div class="rail-h">Notes<span class="tip" title="The agent’s memory: its plan, open threads, decisions and how-tos. A page of the project wiki.">ⓘ</span>${tools}</div>
+  return `<section class="rail-sec notes-card" id="agent-notes" data-live-key="${esc(JSON.stringify([notes.revision, notes.agent, pages.length, v.longRunning, !!editing]))}">
+    <div class="rail-h">Notes<span class="tip" title="The agent’s memory: its plan, open threads, decisions and how-tos. A page of the project wiki; each agent called in keeps its own.">ⓘ</span>${tools}</div>
     ${mode ? `<div class="notes-mode-row">${mode}</div>` : ''}
+    ${switcher}
     ${body}
   </section>`;
 }
@@ -19001,9 +20084,14 @@ async function setLongRunning(v, on) {
 function wireAgentNotes(v) {
   document.getElementById('long-running-on')?.addEventListener('click', () => setLongRunning(v, true));
   document.getElementById('long-running-toggle')?.addEventListener('change', (e) => setLongRunning(v, e.target.checked));
+  document.querySelectorAll('#agent-notes [data-notes-page]').forEach((button) => button.addEventListener('click', () => {
+    S.agentNotesPage ||= {};
+    S.agentNotesPage[v.taskId] = button.dataset.notesPage;
+    loadAgentNotes(v, true);
+  }));
   document.getElementById('agent-notes-edit')?.addEventListener('click', () => {
     const notes = agentNotesOf(v);
-    S.agentNotesEditing = { taskId: v.taskId, text: notes?.content || '', revision: notes?.revision ?? '' };
+    S.agentNotesEditing = { taskId: v.taskId, text: notes?.content || '', revision: notes?.revision ?? '', agent: notes?.agent || 'do' };
     renderTaskPage();
     document.getElementById('agent-notes-text')?.focus();
   });
@@ -19014,14 +20102,14 @@ function wireAgentNotes(v) {
     const editing = S.agentNotesEditing;
     if (!editing) return;
     try {
-      await api(`/api/tasks/${encodeURIComponent(v.taskId)}/agent-notes`, { method: 'PUT', body: JSON.stringify({ content: editing.text, baseRevision: editing.revision }) });
+      await api(`/api/tasks/${encodeURIComponent(v.taskId)}/agent-notes?agent=${encodeURIComponent(editing.agent || 'do')}`, { method: 'PUT', body: JSON.stringify({ content: editing.text, baseRevision: editing.revision }) });
       S.agentNotesEditing = null;
       toast('Notes saved');
     } catch (e) {
       // Someone (often the agent) changed them meanwhile: the text stays; Save
       // again replaces their version, knowingly, or Cancel keeps it.
       if (!/changed since/.test(e.message)) { toast(e.message, true); return; }
-      const current = await api(`/api/tasks/${encodeURIComponent(v.taskId)}/agent-notes`).catch(() => undefined);
+      const current = await api(`/api/tasks/${encodeURIComponent(v.taskId)}/agent-notes?agent=${encodeURIComponent(editing.agent || 'do')}`).catch(() => undefined);
       if (current) { S.agentNotes[v.taskId] = current; S.agentNotesEditing = { ...editing, revision: current.revision }; }
       toast('The Notes changed while you edited. Save again to replace them with yours, or Cancel to keep theirs', true);
       return;
@@ -19055,8 +20143,8 @@ function wireNotes(v) {
 // now: an agent's many messages bury what matters, so the card holds it. At
 // the top of the rail: the Now line, then Needs you (steps outside tavya and
 // everything the task asks: forms, requests, Review), Answers, Info and the
-// Agent's work — headings only. Clicking one opens the whole card in an
-// overlay with it expanded. Seen is per person: Answers, Info and finished
+// Agent's work — headings only. Clicking one opens the task's Status tab
+// (the whole card) with it expanded. Seen is per person: Answers, Info and finished
 // work are marked seen (crossed out, folded under "N seen"); seen two weeks
 // ago, or put away, they go to the Archive. With nothing left open and a
 // Review waiting on the reader, the card's foot is the one Confirm.
@@ -19126,7 +20214,7 @@ function sortedTodos(items) {
       : (a.position ?? Number.MAX_SAFE_INTEGER) - (b.position ?? Number.MAX_SAFE_INTEGER) || (a.createdAt || 0) - (b.createdAt || 0) || index.get(a) - index.get(b)));
 }
 
-// What the card and the overlay show: the items, minus a Review the card's
+// What the card and the Status tab show: the items, minus a Review the card's
 // "All done → Confirm" already offers (one Confirm, never two).
 function todoView(v) {
   const all = sortedTodos(v.todos?.items || []);
@@ -19170,6 +20258,9 @@ function statusNow(v) {
   else if (v.waitingFor && v.status !== 'active') text = v.waitingFor.summary || stageLabel(v);
   else if (running) text = 'Working';
   else text = stageLabel(v);
+  // Several agents at once (wiki planned/concurrent-agents): "Agent, Agent 1 working".
+  const working = workingAgents(v);
+  if (working.length > 1 && !['done', 'cancelled', 'failed'].includes(v.status)) return { text: `${working.map((p) => participantLabelOf(p.key, v)).join(', ')} working`, tone: 'working', own: false };
   return { text, tone, own: false };
 }
 
@@ -19177,7 +20268,7 @@ function statusNowHtml(v, where) {
   const now = statusNow(v);
   if (!now.text) return '';
   const tip = now.own ? `The agent${now.at ? `, ${fmtWhen(now.at)}` : ''}` : 'From the task’s state';
-  return `<div class="status-now" data-tone="${now.tone}"${where === 'card' ? '' : ' id="status-ov-now"'} title="${esc(tip)}">
+  return `<div class="status-now" data-tone="${now.tone}"${where === 'card' ? '' : ' id="status-tab-now"'} title="${esc(tip)}">
     <span class="status-pulse" aria-hidden="true"></span><span class="status-now-text">${esc(now.text)}</span></div>`;
 }
 
@@ -19209,7 +20300,7 @@ function todoMarkHtml(item, where) {
   }
   if (section !== 'you') return `<span class="status-dot${item.unseen ? ' new' : ''}" title="${item.unseen ? (item.updated ? 'Updated since you saw it' : 'New') : 'Seen'}" aria-hidden="true"></span>`;
   const tip = item.done ? 'Not done' : todoAgentAsks(item) ? 'I did it' : 'Done';
-  return `<input type="checkbox" data-todo-tick="${esc(item.id)}" ${item.done ? 'checked' : ''} ${item.status === 'dropped' ? 'disabled' : ''} title="${tip}" aria-label="${esc(`${tip}: ${item.title}`)}"${where === 'overlay' ? ' tabindex="-1"' : ''}>`;
+  return `<input type="checkbox" data-todo-tick="${esc(item.id)}" ${item.done ? 'checked' : ''} ${item.status === 'dropped' ? 'disabled' : ''} title="${tip}" aria-label="${esc(`${tip}: ${item.title}`)}"${where === 'tab' ? ' tabindex="-1"' : ''}>`;
 }
 
 // What sits after an item's title: Updated, a closed ask's reason, a blocked
@@ -19219,7 +20310,7 @@ function statusTagsHtml(item, where) {
   if (item.updated) tags.push('<span class="status-tag updated" title="Changed since you saw it">Updated</span>');
   const closed = statusClosedTag(item);
   if (closed) tags.push(`<span class="todo-tag">${closed}</span>`);
-  // An Avatār called in to decide a request (task #1205).
+  // An Authorizer called in to decide a request (task #1205).
   if (item.avatarDecision) tags.push(avatarDecisionHtml(item.avatarDecision, { compact: true }));
   if (where === 'card' && item.note && ['blocked', 'dropped'].includes(item.status)) tags.push(`<span class="status-note" title="${esc(item.note)}">${esc(item.note)}</span>`);
   if (item.unseen && statusSeeable(item))
@@ -19227,14 +20318,14 @@ function statusTagsHtml(item, where) {
   return tags.join('');
 }
 
-function todoItemHtml(item) {
+function todoItemHtml(item, reply = 'hidden', v = null) {
   const by = todoByline(item);
   const muted = todoIsDerived(item) && item.mayDecide === false;
   const struck = statusStruck(item);
   return `<li class="todo-item${struck ? ' done' : ''}${muted ? ' muted' : ''}${item.unseen ? ' unseen' : ''}" data-todo-id="${esc(item.id)}" data-section="${itemSection(item)}"${by ? ` title="${esc(by)}"` : ''}>
     ${todoMarkHtml(item, 'card')}
     <button type="button" class="todo-text" data-todo-open="${esc(item.id)}">${esc(item.title)}</button>
-    ${statusTagsHtml(item, 'card')}
+    ${statusTagsHtml(item, 'card')}${statusReplyButton(item, reply, 'card')}${v ? statusReplyHtml(v, item, 'card') : ''}
   </li>`;
 }
 
@@ -19252,6 +20343,8 @@ function statusSection(v) {
   if (!items.length && !allDone && !(now.own && now.text)) return '';
   const unseen = items.filter((item) => item.unseen).length;
   const archived = items.filter((item) => item.archived);
+  const reply = statusReplyState(v);
+  const row = (item) => todoItemHtml(item, reply, v);
   const sections = STATUS_SECTIONS.map(([key, label]) => {
     const { live, seen } = statusParts(items, key);
     if (!live.length && !seen.length) return '';
@@ -19261,18 +20354,18 @@ function statusSection(v) {
     return `<div class="status-sec" data-section="${key}">
       <div class="status-sh"><span title="${esc(STATUS_SECTION_TIPS[key])}">${label}</span>${seeAll
         ? `<button type="button" class="status-seen-all" data-status-seen-all="${key}" title="Mark all as seen" aria-label="Mark all ${esc(label)} as seen">✓ all</button>` : ''}</div>
-      ${live.length ? `<ul class="todo-list">${live.map(todoItemHtml).join('')}</ul>` : ''}
+      ${live.length ? `<ul class="todo-list">${live.map(row).join('')}</ul>` : ''}
       ${seen.length ? `<button type="button" class="todo-done-toggle" data-status-fold="${fold}" aria-expanded="${open}">${seen.length} ${key === 'you' ? 'done' : 'seen'}</button>
-        ${open ? `<ul class="todo-list todo-done-list">${seen.map(todoItemHtml).join('')}</ul>` : ''}` : ''}
+        ${open ? `<ul class="todo-list todo-done-list">${seen.map(row).join('')}</ul>` : ''}` : ''}
     </div>`;
   }).join('');
   const archiveOpen = statusFoldOpen(v, 'archive');
   const archive = archived.length ? `<button type="button" class="todo-done-toggle status-archive" data-status-fold="archive" aria-expanded="${archiveOpen}" title="Seen over two weeks ago, or put away">Archive ${archived.length}</button>
-    ${archiveOpen ? `<ul class="todo-list todo-done-list">${archived.map(todoItemHtml).join('')}</ul>` : ''}` : '';
+    ${archiveOpen ? `<ul class="todo-list todo-done-list">${archived.map(row).join('')}</ul>` : ''}` : '';
   const key = JSON.stringify([items.map((item) => [item.id, item.title, item.done, item.status, item.note, item.dismissed?.at, item.replaced?.at, item.withdrawn?.at,
-    item.mayDecide, item.waitingOn, item.avatarDecision, item.unseen, item.updated, item.seenAt, item.archived]), targets, now, [...(S.statusFolds?.[v.taskId] || [])], S.todoPrsOpen === v.taskId]);
+    item.mayDecide, item.waitingOn, item.avatarDecision, item.unseen, item.updated, item.seenAt, item.archived]), targets, now, [...(S.statusFolds?.[v.taskId] || [])], S.todoPrsOpen === v.taskId, statusReplyKey(v)]);
   return `<section class="rail-sec todo-card status-card" id="task-status" data-live-key="${esc(key)}">
-    <div class="rail-h"><span class="status-h">Status${conceptTip('todo')}${unseen ? `<span class="status-new" title="New since you last looked" aria-label="${unseen} new">${unseen}</span>` : ''}</span><span class="todo-h-tools"><button type="button" class="todo-plus" id="todo-expand" title="Open Status" aria-label="Open the Status card">${ICON.expand}</button><button type="button" class="todo-plus" id="todo-plus" title="Add to Status" aria-label="Add to the Status card">+</button></span></div>
+    <div class="rail-h"><span class="status-h">Status${conceptTip('todo')}${unseen ? `<span class="status-new" title="New since you last looked" aria-label="${unseen} new">${unseen}</span>` : ''}</span><span class="todo-h-tools"><button type="button" class="todo-plus" id="todo-expand" title="Open the Status tab" aria-label="Open the Status tab">${ICON.expand}</button><button type="button" class="todo-plus" id="todo-plus" title="Add to Status" aria-label="Add to the Status card">+</button></span></div>
     ${statusNowHtml(v, 'card')}
     ${sections}${archive}
     ${allDone ? todoAllDoneHtml(v, targets) : ''}
@@ -19280,17 +20373,17 @@ function statusSection(v) {
 }
 
 // On a phone the card is a bar at the foot of the conversation: the Now line
-// and what is new; a tap opens the whole card full-screen.
+// and what is new; a tap opens the Status tab.
 function statusPeekHtml(v) {
   const { items, allDone } = todoView(v);
   if (!items.length && !allDone) return '';
   const needs = items.filter((item) => itemSection(item) === 'you' && !todoClosed(item) && item.mayDecide !== false).length;
   const unseen = items.filter((item) => item.unseen).length;
   const now = statusNow(v);
-  return `<button type="button" class="status-peek" id="status-peek" data-tone="${now.tone}" aria-label="Open the Status card">
+  return `<button type="button" class="status-peek" id="status-peek" data-tone="${now.tone}" aria-label="Open the Status tab">
     <span class="status-pulse" aria-hidden="true"></span><span class="status-peek-now">${esc(now.text || 'Status')}</span>
     ${needs ? `<span class="status-peek-count you">${needs} need${needs === 1 ? 's' : ''} you</span>` : ''}${unseen ? `<span class="status-peek-count">${unseen} new</span>` : ''}${allDone ? '<span class="status-peek-count you">Review</span>' : ''}
-    <span class="status-peek-up" aria-hidden="true">▴</span></button>`;
+    <span class="status-peek-up" aria-hidden="true">›</span></button>`;
 }
 
 // The link back from a message to the Status items it wrote.
@@ -19298,6 +20391,238 @@ function statusBackLink(v, messageId) {
   if (!messageId) return '';
   const item = (v?.todos?.items || []).find((candidate) => candidate.from?.messageId === messageId);
   return item ? `<button type="button" class="msg-status-link" data-status-item="${esc(item.id)}" title="${esc(`On the Status card: ${item.title}`)}">In Status</button>` : '';
+}
+
+// ── Replying to a Status item ──
+// Any item's Reply opens a small box right under it, on the card and in the
+// Status tab alike, so the person answers without leaving the card. Send posts
+// an ordinary message to the task — the same postReply as the message box and
+// a form's answer, so it is delivered, queued or continues a confirmed task as
+// they do — headed by a compact quote of the item, a `>` block as a form's
+// answer quotes its question when the conversation moved on (messageFormAnswer).
+// Its first line names the item exactly, as update_status does:
+//   > Re: Status · answers · q-db — Which database?
+//   > We picked Postgres because …
+//
+//   <the reply>
+// The agent reads the text as sent (src/agent/history.ts); the conversation
+// draws the quote as a link to the item (statusQuoteHtml). One box is open at
+// a time (S.statusReply); its text is a message draft (messageDraft), kept if
+// it is closed; once sent the item says "Sent · Show" for a moment
+// (S.statusReplySent). Replies live in the conversation only, never under the
+// item. (wiki features/task-status § Reply)
+const STATUS_QUOTE_EXCERPT_MAX = 160;
+const STATUS_REPLY_SENT_MS = 8000;
+const oneLine = (text) => String(text || '').replace(/\s+/g, ' ').trim();
+// The body's first words: its first line or two of prose, without markdown's
+// marks, cut at a word to STATUS_QUOTE_EXCERPT_MAX characters.
+function statusQuoteExcerpt(body) {
+  const lines = [];
+  let fenced = false;
+  for (const raw of String(body || '').split('\n')) {
+    if (/^\s*(```|~~~)/.test(raw)) { fenced = !fenced; continue; }
+    if (fenced) continue;
+    const line = oneLine(raw.replace(/^\s*(?:#{1,6}\s+|>\s?|[-*+]\s+(?:\[[ xX]\]\s+)?|\d+[.)]\s+)*/, '')
+      .replace(/(\*\*|__)(.+?)\1/g, '$2').replace(/<[^>]+>/g, ''));
+    if (!line || line.startsWith('|') || line.startsWith('$$')) continue;
+    lines.push(line);
+    if (lines.length === 2) break;
+  }
+  const text = lines.join(' ');
+  if (text.length <= STATUS_QUOTE_EXCERPT_MAX) return text;
+  const cut = text.slice(0, STATUS_QUOTE_EXCERPT_MAX);
+  return `${cut.slice(0, Math.max(cut.lastIndexOf(' '), STATUS_QUOTE_EXCERPT_MAX - 30)).trimEnd()}…`;
+}
+/** What a reply quotes of an item: its section and id (for the agent), title and first words. */
+function statusQuoteOf(item) {
+  return { section: itemSection(item), id: item.id, title: oneLine(item.title), excerpt: statusQuoteExcerpt(item.body) };
+}
+function statusQuoteText(quote) {
+  return `> Re: Status · ${quote.section} · ${quote.id} — ${oneLine(quote.title)}${quote.excerpt ? `\n> ${oneLine(quote.excerpt)}` : ''}`;
+}
+/** A message's text with its quote at the head, as the agent reads it. */
+function withStatusQuote(text, quote) {
+  return quote ? `${statusQuoteText(quote)}\n\n${text}` : text;
+}
+/** A message that replies to a Status item: `{ quote, rest }`, else null. */
+function parseStatusQuote(text) {
+  const match = /^> Re: Status · (you|answers|info|work) · (\S+) — ([^\n]*)(?:\n> ?([^\n]*))?(?:\n|$)/.exec(String(text || ''));
+  if (!match) return null;
+  const [whole, section, id, title, excerpt] = match;
+  return { quote: { section, id, title, excerpt: excerpt || '' }, rest: String(text).slice(whole.length).replace(/^\n+/, '') };
+}
+function statusSectionLabel(key) { return STATUS_SECTIONS.find(([section]) => section === key)?.[1] || key; }
+// The quote as a message shows it: the section and title, opening the item
+// when it is on this task's card; its first words under them.
+function statusQuoteHtml(quote, v, linked) {
+  const inner = `<span class="status-quote-head">${ICON.reply}<span class="status-quote-ref">${esc(statusSectionLabel(quote.section))}</span><span class="status-quote-title">${esc(quote.title)}</span></span>${
+    quote.excerpt ? `<span class="status-quote-excerpt">${esc(quote.excerpt)}</span>` : ''}`;
+  const there = linked && (v?.todos?.items || []).some((item) => item.id === quote.id);
+  return there
+    ? `<button type="button" class="status-quote" data-status-item="${esc(quote.id)}" title="Open in Status">${inner}</button>`
+    : `<div class="status-quote">${inner}</div>`;
+}
+
+// Whether a person may reply from the card now: exactly when the Do
+// conversation's message box is there ('hidden' without one), and disabled
+// when it is (the box's `followUp` action: one source of truth).
+function statusReplyState(v) {
+  const followUp = (v?.actions || []).find((action) => action.name === 'followUp');
+  if (!followUp || (followUp.roles?.length && !followUp.roles.includes('do'))) return 'hidden';
+  return followUp.enabled ? 'enabled' : 'disabled';
+}
+// On the card, a faint icon at the row's end; in the Status tab, a full button
+// in the open item's foot, beside Mark as seen (the tab's rows have no icon).
+function statusReplyButton(item, reply, where) {
+  if (reply === 'hidden' || String(item.id).startsWith('pending-')) return '';
+  const open = S.statusReply?.itemId === item.id && S.statusReply.where === where;
+  const full = where === 'tab';
+  return `<button type="button" class="${full ? 'btn sm status-reply-btn' : 'status-reply'}${open ? ' on' : ''}" data-status-reply="${esc(item.id)}" title="${full ? 'Reply (R)' : 'Reply'}" aria-label="${esc(`Reply: ${item.title}`)}" aria-expanded="${open}"${reply === 'disabled' ? ' disabled' : ''}>${full ? 'Reply' : ICON.reply}</button>`;
+}
+const statusReplyScope = (where) => document.getElementById(where === 'tab' ? 'status-tab' : 'task-status');
+// Where the keyboard goes when a box closes or sends: the item's Reply, else
+// (the tab's item folded, opened with R) its row.
+function focusStatusReplyOrigin(where, itemId) {
+  const scope = statusReplyScope(where);
+  (scope?.querySelector(`[data-status-reply="${CSS.escape(itemId)}"]:not([disabled])`)
+    || (where === 'tab' ? scope?.querySelector(`.todo-ov-item[data-todo-id="${CSS.escape(itemId)}"]`) : null))?.focus({ preventScroll: true });
+}
+const statusReplyDraftKey = (taskId, itemId) => `${taskId}/status:${itemId}`;
+// The item's reply box when it is open here, else its "Sent" moment.
+function statusReplyHtml(v, item, where) {
+  const open = S.statusReply;
+  if (open?.taskId === v.taskId && open.itemId === item.id && open.where === where && statusReplyState(v) === 'enabled') {
+    const text = messageDraft(statusReplyDraftKey(v.taskId, item.id)).text;
+    return `<div class="status-reply-box" data-reply-to="${esc(item.id)}" data-where="${where}">
+      <textarea class="status-reply-input" rows="1" placeholder="Reply" aria-label="${esc(`Reply to: ${item.title}`)}">${esc(text)}</textarea>
+      <button type="button" class="status-reply-send" data-status-reply-send="${esc(item.id)}" title="Send (${esc(fmtKeys(SEND_KEYS))})" aria-label="Send reply">${ICON.send}</button>
+      <button type="button" class="status-reply-close" data-status-reply-close="${esc(item.id)}" title="Close (Esc)" aria-label="Close reply">${ICON.close}</button>
+    </div>`;
+  }
+  const sent = S.statusReplySent;
+  if (sent?.taskId !== v.taskId || sent.itemId !== item.id) return '';
+  return `<div class="status-reply-sent" role="status"><span>${sent.queued ? 'Queued' : 'Sent'}</span>${sent.messageId
+    ? `<button type="button" class="status-reply-show" data-status-reply-show="${esc(sent.messageId)}" title="Show it in the conversation">Show</button>` : ''}</div>`;
+}
+// What the card's and the tab's keys hold of replying, so either repaints when it changes.
+function statusReplyKey(v) {
+  return [statusReplyState(v), S.statusReply?.taskId === v.taskId ? `${S.statusReply.where}:${S.statusReply.itemId}` : '',
+    S.statusReplySent?.taskId === v.taskId ? `${S.statusReplySent.itemId}:${S.statusReplySent.at}` : ''];
+}
+function repaintStatusReply() {
+  renderTaskPage();
+}
+function statusReplyField(where, itemId) {
+  return statusReplyScope(where)?.querySelector(`.status-reply-box[data-reply-to="${CSS.escape(itemId)}"] textarea`);
+}
+// Its height follows its text: one line empty, growing as the person types.
+function sizeStatusReply(field) {
+  if (!field) return;
+  field.style.height = 'auto';
+  field.style.height = `${field.scrollHeight + (field.offsetHeight - field.clientHeight)}px`;
+}
+function openStatusReply(v, item, where) {
+  if (!v || !item || statusReplyState(v) !== 'enabled') return;
+  if (S.statusReply?.taskId === v.taskId && S.statusReply.itemId === item.id && S.statusReply.where === where) {
+    statusReplyField(where, item.id)?.focus();
+    return;
+  }
+  S.statusReply = { taskId: v.taskId, itemId: item.id, where };
+  if (S.statusReplySent?.itemId === item.id) S.statusReplySent = null;
+  repaintStatusReply();
+  const field = statusReplyField(where, item.id);
+  if (!field) return;
+  sizeStatusReply(field);
+  field.focus();
+  field.setSelectionRange(field.value.length, field.value.length);
+}
+// Closed by ✕ or Esc (its draft stays), or once sent: the keyboard goes back to the item's Reply.
+function closeStatusReply() {
+  const open = S.statusReply;
+  if (!open) return;
+  S.statusReply = null;
+  repaintStatusReply();
+  focusStatusReplyOrigin(open.where, open.itemId);
+}
+async function sendStatusReply(v, item, box) {
+  const field = box?.querySelector('textarea');
+  const text = field?.value.trim();
+  if (!v || !item || !text || box.getAttribute('aria-busy') === 'true') return;
+  box.setAttribute('aria-busy', 'true');
+  box.querySelectorAll('textarea, button').forEach((el) => { el.disabled = true; });
+  const key = statusReplyDraftKey(v.taskId, item.id);
+  try {
+    const result = await postReply(v, 'do', { text: withStatusQuote(text, statusQuoteOf(item)), to: [defaultRecipientFor(v)] });
+    clearMessageDraft(key);
+    S.statusReply = null;
+    if (result?.continuedIn) return followContinuation(v, result);
+    const queued = !!result?.message?.queued;
+    if (queued) {
+      const { queued: _queued, ...message } = result.message;
+      S.view.pendingMessages = [...(S.view.pendingMessages || []).filter((p) => p.message.id !== message.id), { message, role: 'do', mine: true }];
+    } else showSentReply(v, 'do', result, false);
+    const at = Date.now();
+    S.statusReplySent = { taskId: v.taskId, itemId: item.id, messageId: result?.message?.id, queued, at };
+    const where = box.dataset.where;
+    repaintStatusReply();
+    focusStatusReplyOrigin(where, item.id);
+    setTimeout(refreshTask, 250);
+    setTimeout(refreshTasks, 400);
+    setTimeout(() => { if (S.statusReplySent?.at === at) { S.statusReplySent = null; repaintStatusReply(); } }, STATUS_REPLY_SENT_MS);
+  } catch (e) {
+    toast(e.message, true);
+    if (box.isConnected) {
+      box.removeAttribute('aria-busy');
+      box.querySelectorAll('textarea, button').forEach((el) => { el.disabled = false; });
+      field.focus();
+    }
+  }
+}
+// One handler for the card and the Status tab: Reply, the box's Send and ✕, Show.
+// True when it handled the click.
+async function statusReplyClick(v, target, where) {
+  const item = (id) => (v?.todos?.items || []).find((candidate) => candidate.id === id);
+  if (target.dataset.statusReply) {
+    if (S.statusReply?.itemId === target.dataset.statusReply && S.statusReply.where === where) closeStatusReply();
+    else openStatusReply(v, item(target.dataset.statusReply), where);
+  } else if (target.dataset.statusReplySend) await sendStatusReply(v, item(target.dataset.statusReplySend), target.closest('.status-reply-box'));
+  else if (target.dataset.statusReplyClose) closeStatusReply();
+  else if (target.dataset.statusReplyShow) await revealMessage('do', target.dataset.statusReplyShow);
+  else return false;
+  return true;
+}
+// Typing in a box: its draft, its height; ⌘/Ctrl+Enter sends, Esc closes.
+function wireStatusReplyField(scope) {
+  if (!scope || scope.statusReplyWired) return;
+  scope.statusReplyWired = true;
+  scope.addEventListener('input', (event) => {
+    const box = event.target.closest?.('.status-reply-box');
+    if (!box || !S.view) return;
+    setMessageDraft(statusReplyDraftKey(S.view.taskId, box.dataset.replyTo), event.target.value);
+    sizeStatusReply(event.target);
+  });
+  scope.addEventListener('keydown', (event) => {
+    const box = event.target.closest?.('.status-reply-box');
+    if (!box) return;
+    if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); closeStatusReply(); }
+    else if (isSendKey(event)) { event.preventDefault(); event.stopPropagation(); box.querySelector('.status-reply-send')?.click(); }
+  });
+}
+// A repaint that redrew the item keeps the open box itself: its text, caret
+// and a phone's keyboard composition stay. `take` before, the returned call after.
+function takeStatusReplyBox(root) {
+  const box = root?.querySelector('.status-reply-box');
+  if (!box) return () => {};
+  const field = box.querySelector('textarea');
+  const focused = document.activeElement === field;
+  const [start, end] = [field.selectionStart, field.selectionEnd];
+  return () => {
+    if (box.isConnected) return;
+    const slot = document.querySelector(`.status-reply-box[data-reply-to="${CSS.escape(box.dataset.replyTo)}"][data-where="${box.dataset.where}"]`);
+    if (!slot) return;
+    slot.replaceWith(box);
+    if (focused) { field.focus({ preventScroll: true }); field.setSelectionRange(start, end); }
+  };
 }
 
 // The moment an item came from: its message's time.
@@ -19322,6 +20647,14 @@ function statusWaitsOnHtml(v, item) {
   }
   const other = (v.todos?.items || []).find((candidate) => candidate.id === ref);
   return `<span class="status-waits">Waits on ${other ? `<button type="button" class="status-waits-item" data-todo-toggle="${esc(other.id)}">${esc(other.title)}</button>` : esc(ref)}</span>`;
+}
+
+// The task that does a work item: its end closes the item (wiki features/task-status § Work that ends by itself).
+function statusByTaskHtml(item) {
+  if (!item.task || item.section !== 'work') return '';
+  const label = item.taskLink?.num != null ? `#${item.taskLink.num}` : 'task';
+  const tip = 'The task doing this: when it ends, this item is closed';
+  return `<span class="status-waits" title="${tip}">By ${item.taskLink?.path ? `<a data-spa href="${esc(item.taskLink.path)}">${esc(label)}</a>` : esc(label)}</span>`;
 }
 
 // What the card's Confirm would act on: the task's own proposal in Review and
@@ -19410,7 +20743,7 @@ function todoPatchLocal(v, id, change) {
   const item = items?.find((candidate) => candidate.id === id);
   if (item) Object.assign(item, change);
   scheduleTaskPageRender();
-  paintTodoOverlay();
+  paintStatusTab();
 }
 
 // Ignore or Not now, by the route the server named for it (its request's own
@@ -19456,7 +20789,7 @@ async function reorderTodos(v, order) {
   const items = v.todos?.items || [];
   order.forEach((id, index) => { const item = items.find((candidate) => candidate.id === id); if (item) item.position = index + 1; });
   scheduleTaskPageRender();
-  paintTodoOverlay();
+  paintStatusTab();
   try {
     await api(`/api/tasks/${encodeURIComponent(v.taskId)}/status`, { method: 'PUT', body: JSON.stringify({ order }) });
   } catch (e) { toast(e.message, true); }
@@ -19482,7 +20815,7 @@ async function markStatusSeen(v, ids, seen = true) {
   }
   if (v.todos && seen) v.todos.unseen = Math.max(0, (v.todos.unseen || 0) - ids.length);
   scheduleTaskPageRender();
-  paintTodoOverlay();
+  paintStatusTab();
   try {
     await api(`/api/tasks/${encodeURIComponent(v.taskId)}/status/seen`, { method: 'POST', body: JSON.stringify({ ids, seen }) });
   } catch (e) { toast(e.message, true); }
@@ -19501,23 +20834,23 @@ function wireTodos() {
   const card = document.getElementById('task-status');
   const plus = document.getElementById('todo-plus');
   const peek = document.getElementById('status-peek');
-  paintTodoOverlay();
   const view = () => S.view;
   if (!document.statusLinksWired) {
     document.statusLinksWired = true;
     document.addEventListener('click', (event) => {
-      const link = event.target.closest?.('.msg-status-link[data-status-item]');
-      if (link && S.view) openTodoOverlay(S.view, link.dataset.statusItem);
+      const link = event.target.closest?.('.msg-status-link[data-status-item], .status-quote[data-status-item]');
+      if (link && S.view) openStatusTab(S.view, link.dataset.statusItem);
     });
   }
   if (peek && !peek.statusWired) {
     peek.statusWired = true;
-    peek.addEventListener('click', () => openTodoOverlay(view()));
+    peek.addEventListener('click', () => openStatusTab(view()));
   }
   if (plus && !plus.statusWired) {
     plus.statusWired = true;
-    plus.addEventListener('click', () => openTodoOverlay(view(), null, { add: true }));
+    plus.addEventListener('click', () => openStatusTab(view(), null, { add: true }));
   }
+  wireStatusReplyField(card);
   if (!card || card.todoWired) return;
   card.todoWired = true;
   card.addEventListener('change', (event) => {
@@ -19540,10 +20873,12 @@ function wireTodos() {
     } else if (target.id === 'todo-prs-toggle') {
       S.todoPrsOpen = S.todoPrsOpen === view().taskId ? null : view().taskId;
       scheduleTaskPageRender();
+    } else if (await statusReplyClick(view(), target, 'card')) {
+      // Reply, its box's Send and ✕, and Show (statusReplyClick).
     } else if (target.dataset.todoOpen) {
-      openTodoOverlay(view(), target.dataset.todoOpen);
+      openStatusTab(view(), target.dataset.todoOpen);
     } else if (target.id === 'todo-expand') {
-      openTodoOverlay(view());
+      openStatusTab(view());
     } else if (target.id === 'todo-confirm') {
       await confirmFromTodos(view(), target, todoConfirmTargets(view()).filter((t) => t.mine));
     } else if (target.dataset.todoConfirmOne) {
@@ -19555,21 +20890,29 @@ function wireTodos() {
 // Kept for the page's render loop: the card no longer has a field of its own.
 function restoreTodoFocus() {}
 
-// ── Status overlay ──
-// The whole card as a dialog (full-screen on a phone and in the phone apps),
-// worked like a small to-do app: each item's markdown, forms answered in
-// place, ticking, a work item's status, marking seen, putting away, adding,
-// editing title and body (Write/Preview), deleting one's own, dragging to
-// reorder; at its foot what else waits on the person: the Review, its pull
-// requests' Confirm, changed files, resources. ↑/↓ move, Enter opens, Space
-// ticks (or marks seen), Alt+↑/↓ moves an item, Esc closes. `S.todoOverlay`:
-// { taskId, expanded (Set of ids), focus (id), folds (Set), edit, add }.
+// ── Status tab ──
+// The whole card as a view of the task beside Chat and Parameters (/status in
+// its address; [ and ] cycle to it), worked like a small to-do app: each
+// item's markdown, forms answered in place, ticking, a work item's status,
+// marking seen, putting away, adding, editing title and body (Write/Preview),
+// deleting one's own, dragging to reorder; at its foot what else waits on the
+// person: the Review, its pull requests' Confirm, changed files, resources.
+// On a focused row ↑/↓ move, Enter opens, Space ticks (or marks seen), R
+// replies, Alt+↑/↓ moves an item; every other key is the page's. While it is
+// open the rail does not repeat the card. `S.statusTab`, per task:
+// { taskId, expanded (Set of ids), focus (id), folds (Set), edit, add, statusDraft }.
 
-function openTodoOverlay(v, itemId, options) {
+function statusTabState(v) {
+  if (S.statusTab?.taskId !== v.taskId) S.statusTab = { taskId: v.taskId, expanded: new Set(), folds: new Set() };
+  return S.statusTab;
+}
+
+// The way to the tab from the card, the phone's bar, a message's "In Status"
+// and a reply's quote: on an item (expanded, focused, in view) or the Add row.
+function openStatusTab(v, itemId, options) {
+  if (!v) return;
   const opts = options || {};
-  const state = S.todoOverlay?.taskId === v.taskId ? S.todoOverlay
-    : { taskId: v.taskId, expanded: new Set(), folds: new Set(), returnFocus: document.activeElement };
-  if (!S.todoOverlay) state.returnFocus = document.activeElement;
+  const state = statusTabState(v);
   if (itemId) {
     state.expanded.add(itemId);
     state.focus = itemId;
@@ -19579,20 +20922,20 @@ function openTodoOverlay(v, itemId, options) {
   }
   if (opts.add) { state.add = state.add || { section: 'work', title: '', body: '' }; state.focusField = 'add'; }
   state.scrollTo = itemId || (opts.add ? 'add' : null);
-  state.path = location.pathname;
-  S.todoOverlay = state;
-  paintTodoOverlay();
+  if (S.taskTab === 'status') paintStatusTab();
+  else setTaskTab('status');
 }
 
-function closeTodoOverlay() {
-  const state = S.todoOverlay;
-  S.todoOverlay = null;
-  const host = document.getElementById('status-overlay');
-  host?.statusCleanup?.();
-  host?.remove();
-  const back = state?.returnFocus;
-  if (back?.isConnected) back.focus?.();
-  else document.querySelector(`#task-status [data-todo-open="${CSS.escape(state?.focus || '')}"]`)?.focus?.();
+
+// The tab's frame; paintStatusTab fills it. Its live key never changes, so a
+// repaint of the page keeps it, and with it every row, open editor and caret.
+function statusTabHtml(v) {
+  return `<section class="status-tab" id="status-tab" data-task-id="${esc(v.taskId)}" data-live-key="${esc(v.taskId)}" aria-label="Status">
+    <div class="status-tab-head"><div class="status-tab-now" id="status-tab-now-slot"></div>
+      <button type="button" class="btn sm ghost status-tab-add" id="todo-ov-add" title="Add work for the agent, a note, or a step of your own" aria-label="Add to Status">${ICON.plus}<span>Add</span></button></div>
+    <ul class="todo-ov-list" id="todo-ov-list" role="tree" aria-label="Status"></ul>
+    <div class="status-foot" id="status-foot" hidden></div>
+  </section>`;
 }
 
 // A markdown body, through the console's renderer and its sanitising.
@@ -19635,8 +20978,8 @@ function statusPickerHtml(item, state) {
   </div>`;
 }
 
-// One item of the overlay; its key changes only with what it shows.
-function todoOverlayItemHtml(v, item, state) {
+// One item of the Status tab; its key changes only with what it shows.
+function statusTabItemHtml(v, item, state) {
   const expanded = state.expanded.has(item.id);
   const editing = state.edit?.id === item.id;
   const derived = todoIsDerived(item);
@@ -19645,6 +20988,7 @@ function todoOverlayItemHtml(v, item, state) {
   const struck = statusStruck(item);
   const draggable = !derived && !struck;
   const by = todoByline(item);
+  const reply = statusReplyState(v);
   const dismissTip = derived ? (item.dismiss && todoDismissTip(item.dismiss))
     : section === 'you' ? 'Not now: put this step aside. The agent hears.' : 'Put away: moves it to your Archive. Back if it changes.';
   const mayDismiss = derived ? item.dismiss && item.dismissRoute && !todoClosed(item) && item.mayDecide !== false
@@ -19656,11 +21000,10 @@ function todoOverlayItemHtml(v, item, state) {
   else if (expanded) {
     const form = derived && item.form && !todoClosed(item) && item.mayDecide !== false
       ? withMessageForms(renderMarkdown(`\`\`\`form\n${item.form}\n\`\`\``), { key: `todo:${item.id}`, live: true, askId: item.id }, v) : '';
-    const act = derived && !todoClosed(item) && item.mayDecide !== false && !form
-      ? (item.kind === 'question' || item.kind === 'attention'
-        ? '<button type="button" class="btn sm" data-todo-reply>Reply</button>'
-        // Decided right here, through the request's own routes.
-        : item.actions?.length ? item.actions.map((action, index) => `<button type="button" class="btn sm${action.primary ? ' primary' : ''}" data-todo-action="${index}" data-todo-of="${esc(item.id)}"${action.tip ? ` title="${esc(action.tip)}"` : ''}>${esc(action.label)}</button>`).join('')
+    // A question's answer is its Reply (below), like any item's.
+    const act = derived && !todoClosed(item) && item.mayDecide !== false && !form && item.kind !== 'question' && item.kind !== 'attention'
+      // Decided right here, through the request's own routes.
+      ? (item.actions?.length ? item.actions.map((action, index) => `<button type="button" class="btn sm${action.primary ? ' primary' : ''}" data-todo-action="${index}" data-todo-of="${esc(item.id)}"${action.tip ? ` title="${esc(action.tip)}"` : ''}>${esc(action.label)}</button>`).join('')
         : item.path ? `<a class="btn sm" data-spa href="${esc(item.path)}" data-todo-go>Open</a>` : '') : '';
     const waiting = muted && item.waitingOn ? `<span class="setting-muted">Waiting on ${esc(item.waitingOn)}</span>` : '';
     const own = item.mine && !derived
@@ -19669,36 +21012,39 @@ function todoOverlayItemHtml(v, item, state) {
       ? `<button type="button" class="btn sm" data-status-seen="${esc(item.id)}">Mark as seen</button>`
       : `<button type="button" class="btn sm ghost" data-status-unseen="${esc(item.id)}" title="Show it as new again">Mark as new</button>`) : '';
     const picker = section === 'work' && !derived ? statusPickerHtml(item, state) : '';
+    // Reply and Mark as seen wrap as one: never apart on a narrow screen.
+    const replyAndSeen = [statusReplyButton(item, reply, 'tab'), seen].filter(Boolean);
+    const replyAndSeenHtml = replyAndSeen.length > 1 ? `<span class="status-foot-pair">${replyAndSeen.join('')}</span>` : replyAndSeen.join('');
     const note = item.note && ['blocked', 'dropped'].includes(item.status) ? `<div class="status-detail-note" data-status="${esc(item.status)}">${esc(item.note)}</div>` : '';
     const meta = [by && `<span class="todo-meta">${esc(by)}</span>`, statusFromHtml(item)].filter(Boolean).join('');
     detail = `<div class="todo-detail">
-      ${note}${item.status === 'blocked' ? statusWaitsOnHtml(v, item) : ''}
+      ${note}${item.status === 'blocked' ? statusWaitsOnHtml(v, item) : ''}${statusByTaskHtml(item)}
       ${item.body ? todoMarkdownHtml(item.body) : ''}
       ${form ? `<div class="todo-form" data-form-author="${esc(item.formAuthor || '')}">${form}</div>` : ''}
-      <div class="todo-detail-foot">${picker}${act}${seen}${waiting}${avatarDecisionHtml(item.avatarDecision)}${meta}<span class="q-spacer"></span>${own}</div>
+      <div class="todo-detail-foot">${picker}${act}${replyAndSeenHtml}${waiting}${avatarDecisionHtml(item.avatarDecision)}${meta}<span class="q-spacer"></span>${own}</div>
     </div>`;
   }
-  const key = JSON.stringify([item.id, item.title, item.body, item.done, item.status, item.note, item.waitsOn, item.dismissed?.at, item.replaced?.at, item.withdrawn?.at,
+  const key = JSON.stringify([item.id, item.title, item.body, item.done, item.status, item.note, item.waitsOn, item.task, item.taskLink?.path, item.dismissed?.at, item.replaced?.at, item.withdrawn?.at,
     item.mayDecide, item.waitingOn, item.form, item.mine, item.doneByLabel, item.avatarDecision, item.unseen, item.updated, item.seenAt, item.putAway, item.from?.messageId,
-    expanded, editing && `editing:${!!state.edit.preview}`, item.position, state.statusDraft?.id === item.id && JSON.stringify(state.statusDraft)]);
+    expanded, editing && `editing:${!!state.edit.preview}`, item.position, state.statusDraft?.id === item.id && JSON.stringify(state.statusDraft), reply,
+    S.statusReply?.itemId === item.id && S.statusReply.where === 'tab', S.statusReplySent?.itemId === item.id && S.statusReplySent.at]);
   return `<li class="todo-ov-item${struck ? ' done' : ''}${muted ? ' muted' : ''}${expanded ? ' open' : ''}${item.unseen ? ' unseen' : ''}" data-todo-id="${esc(item.id)}" data-section="${section}"
       data-key="${esc(key)}" tabindex="-1" role="treeitem" aria-expanded="${expanded}"${draggable ? ' data-draggable' : ''}>
     <div class="todo-ov-row">
       ${draggable ? '<span class="todo-grip" title="Drag to reorder (Alt+↑/↓)" aria-hidden="true">⋮⋮</span>' : '<span class="todo-grip-gap"></span>'}
-      ${todoMarkHtml(item, 'overlay')}
+      ${todoMarkHtml(item, 'tab')}
       <button type="button" class="todo-ov-title" data-todo-toggle="${esc(item.id)}" tabindex="-1"${muted && item.waitingOn ? ` title="${esc(`Waiting on ${item.waitingOn}`)}"` : ''}>${esc(item.title)}</button>
-      ${statusTagsHtml(item, 'overlay')}
-      ${dismiss}
+      ${statusTagsHtml(item, 'tab')}${dismiss}
       <span class="todo-chevron" aria-hidden="true">${expanded ? '▾' : '▸'}</span>
     </div>
-    ${detail}
+    ${detail}${statusReplyHtml(v, item, 'tab')}
   </li>`;
 }
 
-// The overlay's rows: section headings, items, folds, the add row — one flat
+// The tab's rows: section headings, items, folds, the add row — one flat
 // list, so a repaint keeps every row whose key is unchanged (an open editor,
 // a half-filled form, the caret) and replaces only what changed.
-function todoOverlayRows(v, state) {
+function statusTabRows(v, state) {
   const { items } = todoView(v);
   const rows = [];
   for (const [key, label] of STATUS_SECTIONS) {
@@ -19717,28 +21063,28 @@ function todoOverlayRows(v, state) {
         group = item.group;
         rows.push(`<li class="todo-ov-sub" data-key="${esc(`sub:${group}`)}" role="presentation">${esc(group)}</li>`);
       }
-      rows.push(todoOverlayItemHtml(v, item, state));
+      rows.push(statusTabItemHtml(v, item, state));
     }
     if (seen.length) {
       const fold = `seen:${key}`;
       const open = state.folds.has(fold);
       rows.push(`<li class="todo-ov-fold" data-key="${esc(`fold:${fold}:${seen.length}:${open}`)}" role="presentation"><button type="button" class="todo-done-toggle" data-status-fold="${fold}" aria-expanded="${open}">${seen.length} ${key === 'you' ? 'done' : 'seen'}</button></li>`);
-      if (open) rows.push(...seen.map((item) => todoOverlayItemHtml(v, item, state)));
+      if (open) rows.push(...seen.map((item) => statusTabItemHtml(v, item, state)));
     }
   }
   const archived = items.filter((item) => item.archived);
   if (archived.length) {
     const open = state.folds.has('archive');
     rows.push(`<li class="todo-ov-fold" data-key="${esc(`fold:archive:${archived.length}:${open}`)}" role="presentation"><button type="button" class="todo-done-toggle status-archive" data-status-fold="archive" aria-expanded="${open}" title="Seen over two weeks ago, or put away">Archive ${archived.length}</button></li>`);
-    if (open) rows.push(...archived.map((item) => todoOverlayItemHtml(v, item, state)));
+    if (open) rows.push(...archived.map((item) => statusTabItemHtml(v, item, state)));
   }
   if (!rows.length && !state.add) rows.push('<li class="todo-ov-empty setting-muted" data-key="empty" role="presentation">Nothing here yet</li>');
   if (state.add) rows.push(`<li class="todo-ov-add" data-key="${esc(`add:${state.add.section}:${!!state.add.preview}`)}" role="presentation">${todoEditorHtml('add', state.add)}</li>`);
   return rows.join('');
 }
 
-// The overlay's foot: what else waits on the person, otherwise on the
-// conversation page — the Review's caption and actions, its pull requests
+// The tab's foot: what else waits on the person, otherwise at the end of the
+// conversation — the Review's caption and actions, its pull requests
 // with All done → Confirm, the changed files, and the resources to include.
 function statusFootHtml(v) {
   const { targets, allDone } = todoView(v);
@@ -19757,53 +21103,35 @@ function statusFootHtml(v) {
   const widgets = renderWidgetGroups(S.widgets);
   const resources = atReview ? '<div class="status-resources" data-status-resources></div>' : '';
   if (!review && !allDone && !prs && !widgets && !resources) return '';
-  return `<div class="status-foot-head">Review</div>${allDone ? todoAllDoneHtml(v, targets) : ''}${prs}${review}${widgets}${resources}`;
+  // The task's own Confirm is docked right below the tab (the page's actions):
+  // "All done" offers its own only for what that one does not confirm, other
+  // branches' pull requests — one Confirm, never two.
+  const footerConfirms = targets.every((target) => target.kind === 'own') && (v.actions || []).some((action) => action.name === 'confirm' && action.enabled);
+  const done = !allDone ? '' : footerConfirms
+    ? '<div class="todo-alldone" id="todo-alldone"><span class="todo-alldone-text" title="Confirm below">All done</span></div>' : todoAllDoneHtml(v, targets);
+  return `<div class="status-foot-head">Review</div>${done}${prs}${review}${widgets}${resources}`;
 }
 
-// Draw (or redraw) the overlay from S.view, keeping rows that did not change.
-function paintTodoOverlay() {
-  const state = S.todoOverlay;
+// Draw (or redraw) the Status tab from S.view, keeping rows that did not change.
+function paintStatusTab() {
   const v = S.view;
-  const existing = document.getElementById('status-overlay');
-  if (!state || !v || v.taskId !== state.taskId) { if (existing) { S.todoOverlay = null; existing.statusCleanup?.(); existing.remove(); } return; }
-  const sheet = nativeApp() || !!window.matchMedia?.('(max-width: 640px)').matches;
-  let host = existing;
-  if (!host) {
-    host = document.createElement('div');
-    host.id = 'status-overlay';
-    host.className = 'todo-scrim';
-    host.innerHTML = `<div class="todo-dialog status-dialog" role="dialog" aria-modal="true" aria-labelledby="todo-ov-title">
-      <div class="todo-ov-head"><span id="todo-ov-title">Status</span><span class="status-new" id="status-ov-new" hidden></span><span class="q-spacer"></span>
-        <button type="button" class="icon-btn" id="todo-ov-add" title="Add to Status" aria-label="Add to the Status card">${ICON.plus}</button>
-        <button type="button" class="icon-btn" id="todo-ov-close" title="Close (Esc)" aria-label="Close">✕</button></div>
-      <div class="status-ov-now" id="status-ov-now-slot"></div>
-      <div class="todo-ov-scroll" id="todo-ov-scroll">
-        <ul class="todo-ov-list" id="todo-ov-list" role="tree" aria-labelledby="todo-ov-title"></ul>
-        <div class="status-foot" id="status-foot"></div>
-      </div>
-    </div>`;
-    (document.getElementById('modal-root') || document.body).appendChild(host);
-    wireTodoOverlay(host);
-  }
-  host.classList.toggle('sheet', sheet);
-  const unseen = (v.todos?.items || []).filter((item) => item.unseen).length;
-  const badge = host.querySelector('#status-ov-new');
-  badge.hidden = !unseen;
-  badge.textContent = unseen ? String(unseen) : '';
-  badge.title = 'New since you last looked';
-  const nowSlot = host.querySelector('#status-ov-now-slot');
-  const nowHtml = statusNowHtml(v, 'overlay');
+  const host = document.getElementById('status-tab');
+  if (!v || !host || S.taskTab !== 'status' || host.dataset.taskId !== v.taskId) return;
+  const state = statusTabState(v);
+  if (!host.statusWired) { host.statusWired = true; wireStatusTab(host); }
+  const nowSlot = host.querySelector('#status-tab-now-slot');
+  const nowHtml = statusNowHtml(v, 'tab');
   if (nowSlot.dataset.html !== nowHtml) { nowSlot.innerHTML = nowHtml; nowSlot.dataset.html = nowHtml; }
   const list = host.querySelector('#todo-ov-list');
-  const scroller = host.querySelector('#todo-ov-scroll');
-  const scroll = scroller.scrollTop;
   const template = document.createElement('template');
-  template.innerHTML = todoOverlayRows(v, state);
+  template.innerHTML = statusTabRows(v, state);
+  const carryReply = takeStatusReplyBox(list);
   const old = new Map([...list.children].map((row) => [row.dataset.key, row]));
   const next = [...template.content.children].map((row) => old.get(row.dataset.key) || row);
   const active = document.activeElement;
   next.forEach((row, index) => { if (list.children[index] !== row) list.insertBefore(row, list.children[index] || null); });
   while (list.children.length > next.length) list.lastElementChild.remove();
+  carryReply();
   // The foot is drawn again only when what it shows changed (its resource rows load on their own).
   const foot = host.querySelector('#status-foot');
   const footHtml = statusFootHtml(v);
@@ -19817,21 +21145,17 @@ function paintTodoOverlay() {
     const resources = foot.querySelector('[data-status-resources]');
     if (resources) wireResourceReview(v, false, resources);
   }
-  scroller.scrollTop = scroll;
   // One row is reached by Tab (roving): the focused one, else the first.
   const rowEls = [...list.querySelectorAll('.todo-ov-item')];
   const current = rowEls.find((row) => row.dataset.todoId === state.focus) || rowEls[0];
   rowEls.forEach((row) => { row.tabIndex = row === current ? 0 : -1; });
-  if (active && active.isConnected && host.contains(active) && document.activeElement !== active) active.focus();
+  if (active && active.isConnected && host.contains(active) && document.activeElement !== active) active.focus({ preventScroll: true });
   wireMessageForms(list, v);
   typesetMath(list);
   if (state.scrollTo) {
     const row = state.scrollTo === 'add' ? list.querySelector('.todo-ov-add') : list.querySelector(`.todo-ov-item[data-todo-id="${CSS.escape(state.scrollTo)}"]`);
     state.scrollTo = null;
     if (row) { row.scrollIntoView({ block: 'nearest' }); if (row.matches('.todo-ov-item')) row.focus({ preventScroll: true }); }
-  } else if (!host.contains(document.activeElement)) {
-    const row = state.focus && list.querySelector(`.todo-ov-item[data-todo-id="${CSS.escape(state.focus)}"]`);
-    (row || host.querySelector('#todo-ov-close')).focus({ preventScroll: true });
   }
   if (state.focusField) {
     const field = list.querySelector(`[data-todo-editor="${state.focusField}"] [data-todo-field="${state.focusFieldName || 'title'}"]`);
@@ -19840,24 +21164,17 @@ function paintTodoOverlay() {
   }
 }
 
-// Which item a row of the overlay is.
-function todoOverlayItem(id) { return (S.view?.todos?.items || []).find((item) => item.id === id); }
+// Which item a row of the tab is.
+function statusTabItem(id) { return (S.view?.todos?.items || []).find((item) => item.id === id); }
 
-function wireTodoOverlay(host) {
+function wireStatusTab(host) {
   const list = host.querySelector('#todo-ov-list');
-  // Esc closes it wherever focus fell (a row redrawn under it leaves it on the page).
-  const outsideEscape = (event) => {
-    if (event.key !== 'Escape' || host.contains(event.target) || !S.todoOverlay) return;
-    event.preventDefault();
-    event.stopPropagation();
-    closeTodoOverlay();
-  };
-  document.addEventListener('keydown', outsideEscape, true);
-  host.statusCleanup = () => document.removeEventListener('keydown', outsideEscape, true);
-  const state = () => S.todoOverlay;
+  // Before the tab's own keys: Esc in a reply box closes the box, and stops there.
+  wireStatusReplyField(list);
+  const state = () => statusTabState(S.view);
   const v = () => S.view;
   const rows = () => [...list.querySelectorAll('.todo-ov-item')];
-  const repaint = () => paintTodoOverlay();
+  const repaint = () => paintStatusTab();
   const focusRow = (row) => { if (!row) return; state().focus = row.dataset.todoId; row.focus(); row.scrollIntoView({ block: 'nearest' }); };
   const toggle = (id) => {
     const expanded = state().expanded;
@@ -19866,14 +21183,14 @@ function wireTodoOverlay(host) {
     repaint();
   };
   const tick = (id) => {
-    const item = todoOverlayItem(id);
+    const item = statusTabItem(id);
     if (!item || todoIsDerived(item) || itemSection(item) !== 'you' || item.status === 'dropped') return;
     const done = !item.done;
     todoPatchLocal(v(), id, { done });
     todoRequest(v(), 'PATCH', id, { done });
   };
   const setStatus = async (id, status, note) => {
-    const item = todoOverlayItem(id);
+    const item = statusTabItem(id);
     if (!item) return;
     state().statusDraft = null;
     todoPatchLocal(v(), id, { status, done: status === 'done', ...(note !== undefined ? { note } : {}) });
@@ -19882,8 +21199,8 @@ function wireTodoOverlay(host) {
   const listOrder = () => sortedTodos((v().todos?.items || []).filter((item) => !todoIsDerived(item))).map((item) => item.id);
   // Move one item next to another of its section (by drag or Alt+↑/↓).
   const moveItem = (id, beforeId, after) => {
-    const moving = todoOverlayItem(id);
-    const target = todoOverlayItem(beforeId);
+    const moving = statusTabItem(id);
+    const target = statusTabItem(beforeId);
     if (!moving || !target || moving === target || todoIsDerived(target) || itemSection(target) !== itemSection(moving)) return;
     const order = listOrder().filter((candidate) => candidate !== id);
     order.splice(order.indexOf(beforeId) + (after ? 1 : 0), 0, id);
@@ -19907,7 +21224,7 @@ function wireTodoOverlay(host) {
       await todoRequest(v(), 'POST', null, { title, section, ...(body.trim() ? { body } : {}) });
     } else {
       st.edit = null;
-      const item = todoOverlayItem(draft.id);
+      const item = statusTabItem(draft.id);
       const change = { ...(item?.title !== title ? { title } : {}), ...((item?.body || '') !== body.trim() ? { body: body.trim() || null } : {}) };
       todoPatchLocal(v(), draft.id, { title, body: body.trim() || undefined });
       if (Object.keys(change).length) await todoRequest(v(), 'PATCH', draft.id, change);
@@ -19917,44 +21234,37 @@ function wireTodoOverlay(host) {
     if (which === 'add') state().add = null; else state().edit = null;
     repaint();
     const row = state().focus && list.querySelector(`.todo-ov-item[data-todo-id="${CSS.escape(state().focus)}"]`);
-    (row || host.querySelector('#todo-ov-close')).focus();
+    (row || host.querySelector('#todo-ov-add')).focus();
   };
 
   host.addEventListener('click', async (event) => {
-    if (event.target === host) { closeTodoOverlay(); return; }
-    // A link to another page of the console (in a body) leaves the overlay behind.
-    const link = event.target.closest('a[data-spa]:not([data-todo-go]), a[data-app-link]');
-    if (link && link.target !== '_blank' && !isNewTabClick(event)) { setTimeout(closeTodoOverlay); return; }
     const button = event.target.closest('button, a[data-todo-go]');
     if (!button) {
       const row = event.target.closest('.todo-ov-item');
-      if (row && !event.target.closest('.todo-detail, input, textarea, select, form')) toggle(row.dataset.todoId);
+      if (row && !event.target.closest('.todo-detail, .status-reply-box, .status-reply-sent, input, textarea, select, form')) toggle(row.dataset.todoId);
       return;
     }
     // The foot's own controls (Confirm, review actions, resources) are wired where they are drawn.
     if (button.closest('#status-foot') && !button.closest('.todo-alldone, .todo-prs')) return;
     const st = state();
-    if (button.id === 'todo-ov-close') closeTodoOverlay();
-    else if (button.id === 'todo-ov-add') { st.add = st.add || { section: 'work', title: '', body: '' }; st.focusField = 'add'; st.scrollTo = 'add'; repaint(); }
+    if (await statusReplyClick(v(), button, 'tab')) return;
+    if (button.id === 'todo-ov-add') { st.add = st.add || { section: 'work', title: '', body: '' }; st.focusField = 'add'; st.scrollTo = 'add'; repaint(); }
     else if (button.dataset.statusFold) { const fold = button.dataset.statusFold; if (st.folds.has(fold)) st.folds.delete(fold); else st.folds.add(fold); repaint(); }
     else if (button.dataset.statusSeen) await markStatusSeen(v(), [button.dataset.statusSeen]);
     else if (button.dataset.statusUnseen) await markStatusSeen(v(), [button.dataset.statusUnseen], false);
     else if (button.dataset.statusSeenAll) await markStatusSeen(v(), statusUnseenIds(v(), button.dataset.statusSeenAll));
-    else if (button.dataset.statusFrom) {
-      const id = button.dataset.statusFrom;
-      closeTodoOverlay();
-      await revealMessage('do', id);
-    } else if (button.dataset.statusNoteSave) {
+    else if (button.dataset.statusFrom) await revealMessage('do', button.dataset.statusFrom);
+    else if (button.dataset.statusNoteSave) {
       const id = button.dataset.statusNoteSave;
-      const draft = st.statusDraft?.id === id ? st.statusDraft : { status: todoOverlayItem(id)?.status };
+      const draft = st.statusDraft?.id === id ? st.statusDraft : { status: statusTabItem(id)?.status };
       const note = String(list.querySelector(`[data-status-note="${CSS.escape(id)}"]`)?.value || '').trim();
       if (!note) { list.querySelector(`[data-status-note="${CSS.escape(id)}"]`)?.focus(); return; }
       await setStatus(id, draft.status, note);
     } else if (button.dataset.todoToggle) toggle(button.dataset.todoToggle);
-    else if (button.dataset.todoDismiss) await dismissTodo(v(), todoOverlayItem(button.dataset.todoDismiss));
-    else if (button.dataset.todoAction !== undefined) await answerTodo(v(), todoOverlayItem(button.dataset.todoOf), Number(button.dataset.todoAction), button);
+    else if (button.dataset.todoDismiss) await dismissTodo(v(), statusTabItem(button.dataset.todoDismiss));
+    else if (button.dataset.todoAction !== undefined) await answerTodo(v(), statusTabItem(button.dataset.todoOf), Number(button.dataset.todoAction), button);
     else if (button.dataset.todoEdit) {
-      const item = todoOverlayItem(button.dataset.todoEdit);
+      const item = statusTabItem(button.dataset.todoEdit);
       st.edit = { id: item.id, title: item.title, body: item.body || '' };
       st.focusField = 'edit';
       repaint();
@@ -19973,13 +21283,8 @@ function wireTodoOverlay(host) {
       repaint();
     } else if (button.hasAttribute('data-todo-save')) await saveEditor(button.closest('[data-todo-editor]').dataset.todoEditor);
     else if (button.hasAttribute('data-todo-cancel')) cancelEditor(button.closest('[data-todo-editor]').dataset.todoEditor);
-    else if (button.hasAttribute('data-todo-reply')) {
-      closeTodoOverlay();
-      const input = document.querySelector('.followup-box[data-role="do"] .followup-input') || document.querySelector('.followup-input');
-      input?.focus();
-    } else if (button.hasAttribute('data-todo-go')) {
-      // The task's own page: the request's card is in the conversation.
-      closeTodoOverlay();
+    else if (button.hasAttribute('data-todo-go')) {
+      // The task's own page (its link opens Chat): the request's card is in the conversation.
       setTimeout(() => document.getElementById('task-approval-requests')?.scrollIntoView({ block: 'center' }), 50);
     } else if (button.id === 'todo-prs-toggle') {
       S.todoPrsOpen = S.todoPrsOpen === v().taskId ? null : v().taskId;
@@ -19999,7 +21304,7 @@ function wireTodoOverlay(host) {
     const status = event.target.value;
     // Blocked and Dropped say on what, or why, before they are set.
     if (status === 'blocked' || status === 'dropped') {
-      state().statusDraft = { id: statusId, status, note: todoOverlayItem(statusId)?.note || '' };
+      state().statusDraft = { id: statusId, status, note: statusTabItem(statusId)?.note || '' };
       repaint();
       list.querySelector(`[data-status-note="${CSS.escape(statusId)}"]`)?.focus();
       return;
@@ -20031,7 +21336,7 @@ function wireTodoOverlay(host) {
   });
   list.addEventListener('dragover', (event) => {
     const row = event.target.closest?.('.todo-ov-item[data-draggable]');
-    const moving = dragging && todoOverlayItem(dragging);
+    const moving = dragging && statusTabItem(dragging);
     if (!moving || !row || row.dataset.section !== itemSection(moving)) return;
     event.preventDefault();
     const after = event.clientY > row.getBoundingClientRect().top + row.getBoundingClientRect().height / 2;
@@ -20050,26 +21355,18 @@ function wireTodoOverlay(host) {
     list.querySelectorAll('[draggable="true"]').forEach((el) => { el.draggable = false; });
     dragging = null;
   });
-  // Keys stay in the dialog: the page's shortcuts never see them.
+  // The rows' own keys; the page's shortcuts ([ ], j/k, Esc, …) get every other.
   host.addEventListener('keydown', async (event) => {
-    event.stopPropagation();
+    if (event.defaultPrevented || event.isComposing) return;
     const typing = event.target.matches?.('input:not([type=checkbox]):not([type=radio]), textarea, select, [contenteditable]');
     const editor = event.target.closest?.('[data-todo-editor]');
     if (event.key === 'Escape') {
+      // Esc puts down what is half done here (an edit, a status's reason); else it is the page's.
+      if (!editor && !state().statusDraft) return;
       event.preventDefault();
+      event.stopPropagation();
       if (editor) cancelEditor(editor.dataset.todoEditor);
-      else if (state().statusDraft) { state().statusDraft = null; repaint(); }
-      else closeTodoOverlay();
-      return;
-    }
-    if (event.key === 'Tab') {
-      // Focus stays in the dialog.
-      const focusable = [...host.querySelectorAll('button:not([disabled]):not([tabindex="-1"]), [href], input:not([tabindex="-1"]), textarea, select, .todo-ov-item[tabindex="0"]')]
-        .filter((el) => el.offsetParent !== null || el === document.activeElement);
-      const first = focusable[0];
-      const last = focusable.at(-1);
-      if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last?.focus(); }
-      else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus(); }
+      else { state().statusDraft = null; repaint(); }
       return;
     }
     if (editor && event.key === 'Enter' && (event.metaKey || event.ctrlKey || (event.target.dataset.todoField === 'title' && !event.isComposing))) {
@@ -20084,8 +21381,10 @@ function wireTodoOverlay(host) {
     }
     if (typing || event.target.closest?.('form')) return;
     const row = event.target.closest?.('.todo-ov-item');
+    // Away from the rows (the Add button, the foot) the keys scroll the page as anywhere else.
+    if (!row || event.metaKey || event.ctrlKey) return;
     const all = rows();
-    const at = row ? all.indexOf(row) : -1;
+    const at = all.indexOf(row);
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
       event.preventDefault();
       const down = event.key === 'ArrowDown';
@@ -20099,12 +21398,15 @@ function wireTodoOverlay(host) {
     } else if (event.key === 'Home' || event.key === 'End') {
       event.preventDefault();
       focusRow(event.key === 'Home' ? all[0] : all.at(-1));
-    } else if (row && event.target === row && event.key === 'Enter') {
+    } else if (event.target === row && (event.key === 'r' || event.key === 'R') && !event.altKey) {
+      event.preventDefault();
+      openStatusReply(v(), statusTabItem(row.dataset.todoId), 'tab');
+    } else if (event.target === row && event.key === 'Enter') {
       event.preventDefault();
       toggle(row.dataset.todoId);
-    } else if (row && event.target === row && event.key === ' ') {
+    } else if (event.target === row && event.key === ' ') {
       event.preventDefault();
-      const item = todoOverlayItem(row.dataset.todoId);
+      const item = statusTabItem(row.dataset.todoId);
       if (item && !todoIsDerived(item) && itemSection(item) === 'you') tick(item.id);
       else if (item?.unseen && statusSeeable(item)) await markStatusSeen(v(), [item.id]);
       else toggle(row.dataset.todoId);
@@ -20154,10 +21456,15 @@ function paramFields(v) {
     ? participants.filter((p) => /^agent-\d+$/.test(p.key)).map((p) => p.key)
     : Object.keys(rec?.params || {}).map((name) => /^agent:(agent-\d+)$/.exec(name)?.[1]).filter(Boolean);
   return [
-    ...schemaFor(v.workflow).filter((f) => f.scopes.includes('task')),
+    // Beside its called-in agents the main agent's block reads "Agent 0", as the conversation names it.
+    ...schemaFor(v.workflow).filter((f) => f.scopes.includes('task'))
+      .map((f) => (f.name === 'agent:do' && keys.length ? { ...f, label: 'Agent 0' } : f)),
     ...keys.map((key) => ({ name: `agent:${key}`, type: 'agent', role: key, scopes: ['task'], calledAgent: true,
       label: agentParticipantLabel(key), participant: participants?.find((p) => p.key === key) })),
     ...(rec?.params?.coordinator ? [{ name: 'coordinator', type: 'coordinator', label: 'Permanent co-ordinator', scopes: ['task'] }] : []),
+    // The task form's Long-running switch (wiki features/long-running), switchable until the task ends.
+    ...(coordinatorSelectable(schemaFor(v.workflow)) || v.longRunning
+      ? [{ name: 'longRunning', type: 'boolean', label: 'Long-running', help: conceptText('long-running'), scopes: ['task'] }] : []),
   ];
 }
 
@@ -20180,11 +21487,76 @@ function taskAuthorityOf(rec) {
   };
 }
 
+// ── Where a Parameters value comes from (wiki features/task-parameters) ──
+// GET /api/tasks/:id/params answers `effective`: each field's value in the
+// task's run (recorded when it started) and its source. A task's own value
+// carries no mark; an inherited one says where it is set, and one its run
+// fixed at start, while the defaults changed since, says so.
+const PARAM_SOURCE_LABEL = { project: 'from project', organization: 'from organization', default: 'default', start: 'fixed at start' };
+// Read when the Parameters tab is drawn (opening a task costs nothing more), and again after a save.
+async function loadParamEffective(taskId) {
+  const rec = taskRecord(taskId);
+  if (!rec || rec.params?.draft || S.paramEffectiveLoading === taskId) return;
+  S.paramEffectiveLoading = taskId;
+  const answer = await api(`/api/tasks/${encodeURIComponent(taskId)}/params`).catch(() => null);
+  if (S.paramEffectiveLoading === taskId) S.paramEffectiveLoading = null;
+  if (S.selected !== taskId) return;
+  S.paramEffective = { taskId, ...(answer?.effective || { fields: {} }) };
+  if (S.taskTab === 'parameters') renderTaskPage();
+}
+function paramEffective(v, name) {
+  return S.paramEffective?.taskId === v.taskId ? S.paramEffective.fields?.[name] : undefined;
+}
+// Where a source is set: the project's or the organization's Task defaults.
+function paramSourcePlace(source, rec) {
+  const pid = rec?.projectId || S.projectId;
+  return source === 'organization'
+    ? { href: `${globalRoute('organization', organizationById(projectById(pid)?.organizationId) || currentOrg())}#settings-defaults`, words: 'the organization’s Task defaults' }
+    : { href: `${projectRoute(pid, 'settings')}#project-defaults`, words: 'the project’s Task defaults' };
+}
+// The quiet mark beside a label: hover says where it is set; a click (or a
+// tap, on a phone) says it with a link there.
+function paramSourceHtml(f, v, rec, editable) {
+  const e = paramEffective(v, f.name);
+  if (!e || e.source === 'task' || !PARAM_SOURCE_LABEL[e.source]) return '';
+  // An edit made here is the task's own at once, before the next read says so.
+  if (editable && S.paramEditDrafts?.[v.taskId]?.dirtyNames?.includes(f.name)) return '';
+  const place = paramSourcePlace(e.source === 'start' ? e.now?.source : e.source, rec);
+  const tip = e.source === 'start'
+    ? `Fixed when the task started. Task defaults now: ${displayParam(f, e.now?.value ?? f.default)}`
+    : e.source === 'default' ? 'Built-in default: not set in Task defaults' : `Set in ${place.words}`;
+  return `<button type="button" class="pf-src" data-source="${esc(e.source)}" data-href="${esc(place.href)}" title="${esc(tip)}">${esc(PARAM_SOURCE_LABEL[e.source])}</button>`;
+}
+globalThis.document?.addEventListener('click', (event) => {
+  const mark = event.target?.closest?.('.pf-src');
+  if (!mark) return;
+  event.preventDefault();
+  toast(mark.title, false, { label: 'Task defaults', href: mark.dataset.href });
+});
+// The value a field has in the task's run: its recorded value, the view's
+// for the branches it names, else (before the run's values load) its own or
+// what it inherits now.
+function paramRunValue(f, v, rec, inherited) {
+  if (f.name === 'base' && v.base) return v.base;
+  if (f.name === 'target' && v.targetBranch) return v.targetBranch;
+  const e = paramEffective(v, f.name);
+  if (e) return e.value;
+  return eff(paramCurrentValue(f, v, rec), eff(inherited, f.default));
+}
+
+// Fields its run uses that the task form leaves to Task defaults: shown, fixed.
+const RUN_ONLY_PARAMS = ['remote', 'landingAuthority'];
+// A list of repositories as stored (an array, or one per line), without blanks.
+function repositoryList(value) {
+  return (Array.isArray(value) ? value : String(value || '').split('\n')).map((item) => String(item).trim()).filter(Boolean);
+}
+
 function paramsSection(v) {
   const rec = taskRecord(v.taskId);
   // Drafts are composed in the full task form (all fields editable pre-queue).
   if (rec?.params?.draft) return `<button class="btn sm" id="edit-draft-params">Edit parameters…</button>`;
   const fields = paramFields(v);
+  if (S.paramEffective?.taskId !== v.taskId) loadParamEffective(v.taskId);
   // Finishing a task freezes its configuration; it does not erase the record of
   // what ran. Keep terminal-task parameters visible, but defensively ignore any
   // stale editable window left on an older persisted view.
@@ -20192,21 +21564,35 @@ function paramsSection(v) {
   const editable = new Set(editableParamNames(v));
   const editDraft = S.paramEditDrafts?.[v.taskId];
   const inheritedAll = S.paramDefaults || {};
-  const frozenTitle = terminal
-    ? 'Frozen — this task has finished'
-    : 'Frozen — this parameter has already been used (send a follow-up to change direction)';
-  const lock = `<span class="pf-lock" title="${frozenTitle}">🔒</span>`;
-  const frozenLabel = (f) => `<div class="label-row"><label>${esc(f.label)}</label>${lock}<span class="label-row-fill"></span></div>`;
+  const frozenTitle = terminal ? 'Fixed: this task has finished' : 'Fixed once the task started';
+  const lock = `<button type="button" class="info-dot pf-lock" title="${frozenTitle}" aria-label="${frozenTitle}">🔒</button>`;
+  // A label as the form has it (its tip), with the lock when fixed and where its value comes from.
+  const head = (f, isEditable) => `<div class="label-row"><label>${esc(f.label)}</label>${f.help ? policyTip(f.help) : ''}${isEditable ? '' : lock}${paramSourceHtml(f, v, rec, isEditable)}<span class="label-row-fill"></span></div>`;
+  const frozenLabel = (f) => head(f, false);
+  // An editable field's own label (resets and all), with where its value comes from.
+  const marked = (html, f) => html.replace('<span class="label-row-fill"></span>', `${paramSourceHtml(f, v, rec, true)}<span class="label-row-fill"></span>`);
   const mainAgent = fields.find((f) => f.type === 'agent' && (f.role || f.name) === 'do') || fields.find((f) => f.type === 'agent' && !f.calledAgent);
+  // A fixed field in the form's own control, disabled.
+  const frozenControl = (f, value) => {
+    if (f.type === 'boolean')
+      return `<div class="form-row pf-frozen" data-row="${esc(f.name)}"><div class="switch"><input type="checkbox" disabled ${value ? 'checked' : ''} aria-label="${esc(f.label)}"><label>${esc(f.label)}</label>${f.help ? policyTip(f.help) : ''}${lock}${paramSourceHtml(f, v, rec, false)}<span style="flex:1"></span></div></div>`;
+    const shown = value === undefined || value === null || value === '' ? '' : displayParam(f, value);
+    const control = f.type === 'select'
+      ? `<select disabled aria-label="${esc(f.label)}"><option selected>${esc(shown || displayParam(f, f.default))}</option></select>`
+      : f.bind === 'prompt' || (f.type === 'text' && shown.includes('\n')) ? `<div class="pf-ro">${esc(shown)}</div>`
+        : `<input type="text" disabled value="${esc(shown)}" placeholder="${esc(f.placeholder || '')}" aria-label="${esc(f.label)}">`;
+    return `<div class="form-row pf-frozen" data-row="${esc(f.name)}">${frozenLabel(f)}${control}${f.bind === 'prompt' ? promptExtrasHtml(rec) : ''}</div>`;
+  };
   const rowFor = (f) => {
     // Live workflow events repaint this page frequently. If the operator has
     // an unsaved value, render that value back into its control instead of
     // replacing it with the last server snapshot during the repaint.
     const isEditable = editable.has(f.name);
-    const own = isEditable && isParamDraftField(editDraft, f.name)
-      ? editDraft.values[f.name] ?? ''
-      : paramCurrentValue(f, v, rec);
-    const inherited = isEditable && isParamDraftField(editDraft, f.name) ? undefined : inheritedAll[f.name];
+    const drafted = isEditable && isParamDraftField(editDraft, f.name);
+    const own = drafted ? editDraft.values[f.name] ?? '' : paramCurrentValue(f, v, rec);
+    // What the run has: its recorded value, the controls' starting point.
+    const ran = paramEffective(v, f.name);
+    const inherited = drafted ? undefined : ran && 'value' in ran ? ran.value : inheritedAll[f.name];
     // Every agent is the same block as in the task form — interactive when
     // editable, its controls disabled when frozen. The main agent's row also
     // holds the task's own (separately editable) authorization.
@@ -20215,7 +21601,7 @@ function paramsSection(v) {
         ? { frozen: !isEditable, authority: { ...mainAuthorityParams(v), open: !!S.mainAuthorityOpen?.[v.taskId] } }
         : { frozen: !isEditable, ...(f.calledAgent ? { authority: { label: 'Agent' } } : {}) };
       const state = f.participant ? participantStateChip(f.participant) : '';
-      const label = isEditable ? fieldLabel(f) : frozenLabel(f);
+      const label = isEditable ? marked(fieldLabel(f), f) : frozenLabel(f);
       const block = renderAgentField(f, own || undefined, inherited, opts);
       const row = `<div class="form-row">${label.replace('</label>', `</label>${state}`)}${block}</div>`;
       return isEditable ? `<div class="pf-edit-row" data-row="${esc(f.name)}">${row}</div>`
@@ -20224,39 +21610,66 @@ function paramsSection(v) {
     // The Computer, like an agent, is one block. In flight only its size and
     // hibernation change; the provider, experience and network stay.
     if (f.type === 'computer') {
-      const block = computerBlockHtml(f.name, own || undefined, inherited, { inFlight: true, frozen: !isEditable, price: true });
-      const label = (isEditable ? fieldLabel(f) : frozenLabel(f)).replace('</label>', `</label>${computerPendingChip(v.computerChange)}`);
+      const block = computerBlockHtml(f.name, own || undefined, inherited, { inFlight: true, frozen: !isEditable, task: true, priceBy: rec?.params?._maxPriceBy });
+      const label = (isEditable ? marked(fieldLabel(f), f) : frozenLabel(f)).replace('</label>', `</label>${computerPendingChip(v.computerChange)}`);
       return `<div class="${isEditable ? 'pf-edit-row' : 'pf-frozen'}" data-row="${esc(f.name)}"><div class="form-row">${label}${block}</div></div>`;
     }
     if (f.type === 'coordinator') return coordinatorParamRow(f, own, isEditable, frozenLabel);
-    if (isEditable) return `<div class="pf-edit-row" data-row="${esc(f.name)}">${renderField(f, own, inherited)}</div>`;
+    if (isEditable) return `<div class="pf-edit-row" data-row="${esc(f.name)}">${f.type === 'boolean'
+      ? renderField(f, own, inherited).replace('<span style="flex:1"></span>', `${paramSourceHtml(f, v, rec, true)}<span style="flex:1"></span>`)
+      : marked(renderField(f, own, inherited), f)}</div>`;
     // A frozen route keeps its shape (who, in order, and each agent's block).
     if (f.type === 'confirmer' || f.type === 'responder') {
       const value = own === undefined || own === null || own === '' ? inherited : own;
       const control = f.type === 'confirmer' ? renderConfirmerField(f, value, inherited) : renderResponderField(f, value, inherited);
       return `<div class="form-row pf-frozen" data-row="${esc(f.name)}">${frozenLabel(f)}<fieldset disabled class="pf-fieldset">${control}</fieldset></div>`;
     }
-    // frozen scalar: read-only effective value (own override, else inherited default)
-    return `<div class="form-row pf-frozen" data-row="${esc(f.name)}">${frozenLabel(f)}
-      <div class="pf-ro">${esc(displayParam(f, eff(own, eff(inherited, f.default))))}</div></div>`;
+    return frozenControl(f, f.bind === 'prompt' ? paramCurrentValue(f, v, rec) : paramRunValue(f, v, rec, inheritedAll[f.name]));
   };
   // The task form's order: the prompt, its agents, then where it runs.
   const rank = (f) => (f.bind === 'prompt' ? -1 : f.type === 'agent' && !f.calledAgent ? 0 : f.type === 'responder' ? 1
     : f.type === 'confirmer' ? 2 : f.calledAgent ? 3 : f.type === 'computer' ? 3.5 : 4);
-  const agentFields = fields.filter((f) => rank(f) < 4).sort((a, b) => rank(a) - rank(b));
-  const whereFields = fields.filter((f) => rank(f) === 4);
-  // Base and target share one row, as in the task form; a task with branches
-  // per repository lists them under it.
+  const agentFields = fields.filter((f) => rank(f) < 4 && f.type !== 'coordinator').sort((a, b) => rank(a) - rank(b));
+  // A run started without repositories ignores "Allow several branches" (worksInRepositories).
+  const startedRepos = paramEffective(v, 'repos');
+  const repositoryless = !!startedRepos && repositoryList(startedRepos.value).length === 0;
+  const whereFields = fields.filter((f) => rank(f) === 4 && f.type !== 'coordinator' && f.name !== 'longRunning'
+    && !(repositoryless && f.name === 'multiPr'));
+  // As the task form groups them: a command (folded, open when it has one),
+  // base and target in one row with the per-repository branches under it,
+  // then the rest; then what the run takes from Task defaults alone.
   const pair = ['base', 'target'].map((name) => whereFields.find((f) => f.name === name)).filter(Boolean);
   const perRepo = whereFields.find((f) => f.type === 'repoBranches');
-  const where = [
-    pair.length > 1 ? `<div class="branch-pair">${pair.map(rowFor).join('')}</div>` : '',
-    perRepo ? repoBranchesFrozenRow(perRepo, paramCurrentValue(perRepo, v, rec), lock) : '',
-    ...whereFields.filter((f) => f !== perRepo && (pair.length < 2 || !pair.includes(f))).map(rowFor),
+  const onFailure = whereFields.find((f) => f.name === 'onCommandFailure');
+  const where = [];
+  for (const f of whereFields) {
+    if (f === perRepo || f === onFailure || (pair.length > 1 && f === pair[1])) continue;
+    if (f.name === 'command' && onFailure) {
+      const set = !!String(paramRunValue(f, v, rec, inheritedAll[f.name]) ?? '').trim();
+      where.push(`<details class="tf-command pf-command" data-row="__command" ${set ? 'open' : ''}><summary>Run a command instead of the agent${set ? '' : '<span class="pf-summary">Off</span>'}</summary>${rowFor(f)}${rowFor(onFailure)}</details>`);
+    } else if (pair.length > 1 && f === pair[0]) {
+      where.push(`<div class="branch-pair">${pair.map(rowFor).join('')}</div>`);
+      if (perRepo) where.push(repoBranchesFrozenRow(perRepo, paramCurrentValue(perRepo, v, rec), lock));
+    } else where.push(rowFor(f));
+  }
+  const schema = schemaFor(v.workflow);
+  const runOnly = [...RUN_ONLY_PARAMS, ...((S.attemptGroup?.attempts?.length || 0) > 1 ? ['otherAttempts'] : [])]
+    .map((name) => schema.find((f) => f.name === name)).filter(Boolean);
+  where.push(...runOnly.map((f) => frozenControl(f, paramRunValue(f, v, rec, inheritedAll[f.name]))));
+  // When it started, its Authorizer setting, and whether it is a
+  // co-ordinator or long-running: the form's last rows.
+  const starts = Array.isArray(rec?.params?.triggers) ? rec.params.triggers : [];
+  const triggers = `<div class="form-row pf-frozen" data-row="__triggers"><div class="label-row"><label>Triggers</label>${conceptTip('trigger')}${lock}<span class="label-row-fill"></span></div>
+    <div class="pf-ro">${esc(starts.length ? triggerSummary(starts) : 'None')}</div></div>`;
+  const avatar = rec?.params?.avatar;
+  const avatarRow = `<div class="form-row pf-frozen" data-row="__avatar"><div class="switch"><input type="checkbox" disabled ${avatar ? 'checked' : ''} aria-label="Authorizer"><label>Authorizer</label>${conceptTip('avatar')}${lock}<span style="flex:1"></span></div></div>`;
+  const coordinatorField = fields.find((f) => f.type === 'coordinator');
+  const longRunning = fields.find((f) => f.name === 'longRunning');
+  const coordinatorRows = [
+    coordinatorField ? rowFor(coordinatorField) : coordinatorSelectable(schema)
+      ? `<div class="form-row pf-frozen" data-row="__coordinator"><div class="switch"><input type="checkbox" disabled aria-label="Permanent co-ordinator"><label>Permanent co-ordinator</label>${conceptTip('coordinator')}${lock}<span style="flex:1"></span></div></div>` : '',
+    longRunning ? rowFor(longRunning) : '',
   ].join('');
-  const triggers = Array.isArray(rec?.params?.triggers) && rec.params.triggers.length
-    ? `<div class="form-row pf-frozen" data-row="__triggers"><div class="label-row"><label>Triggers</label>${lock}<span class="label-row-fill"></span></div>
-        <div class="pf-ro">${esc(triggerSummary(rec.params.triggers))}</div></div>` : '';
   const footer = editable.size
     ? `<div class="params-save-bar" data-save-state="${editDraft?.dirtyNames?.length ? 'dirty' : 'saved'}">
         <span class="save-state" id="params-save-status" role="status" data-state="${editDraft?.dirtyNames?.length ? 'dirty' : ''}">${editDraft?.dirtyNames?.length ? 'Unsaved changes' : ''}</span>
@@ -20269,17 +21682,35 @@ function paramsSection(v) {
   // events retain the connected controls, preserving native editing state.
   const renderKey = JSON.stringify([v.taskId, v.workflow, terminal, fields.map(({ participant: _p, ...f }) => f), [...editable], inheritedAll,
     fields.filter((f) => !editable.has(f.name)).map((f) => paramCurrentValue(f, v, rec)),
-    TERMINAL_STAGES.includes(v.stage) || !!v.pointOfNoReturnPassed,
+    TERMINAL_STAGES.includes(v.stage) || !!v.pointOfNoReturnPassed, S.paramEffective?.taskId === v.taskId ? S.paramEffective : null,
+    starts, !!avatar, (S.attemptGroup?.attempts?.length || 0) > 1, rec?.params?.wikiContext ?? null,
     authorizationLiveKey(v.taskId), paymentsLiveKey(v), v.computerChange || null, followUpsKey(v, rec)]);
   // A workflow without an agent field still shows the task's own authority.
   const authorityOnly = mainAgent ? '' : `<section class="tp-section"><div class="form-row" data-row="__authorization">
     ${agentAuthorityHtml('tp-main', null, { ...mainAuthorityParams(v), open: !!S.mainAuthorityOpen?.[v.taskId] })}</div></section>`;
+  const followUps = followUpPanel(v, rec);
   return `<div id="tp-params" class="parameter-fields" data-render-key="${esc(renderKey)}">
     ${authorityOnly}
     ${agentFields.map((f) => `<section class="tp-section tp-${esc(f.type)}">${rowFor(f)}</section>`).join('')}
-    ${where || triggers ? `<section class="tp-section tp-where">${where}${triggers}</section>` : ''}
-    ${followUpPanel(v, rec)}
+    ${where.length ? `<section class="tp-section tp-where">${where.join('')}</section>` : ''}
+    <section class="tp-section tp-triggers">${triggers}${followUps}</section>
+    <section class="tp-section tp-avatar">${avatarRow}</section>
+    ${coordinatorRows ? `<section class="tp-section tp-coordinator">${coordinatorRows}</section>` : ''}
     ${footer}</div>`;
+}
+
+// Under a fixed prompt, as the task form has them under its box: the files
+// it came with and the wiki pages its agent reads (absent: the default ones).
+function promptExtrasHtml(rec) {
+  const files = [...(rec?.params?.files || []).map((file) => file.name), ...(rec?.params?.images || []).map(() => 'image')];
+  const context = Array.isArray(rec?.params?.wikiContext) ? rec.params.wikiContext.map(String) : null;
+  const tokens = (context ?? ['[[proj:tag:default]]', '[[org:tag:default]]'])
+    .map((token) => (/^@(proj|org):\S+$/i.test(token) ? `[[${token.slice(1)}]]` : token))
+    .filter((token) => wikiRefMatches(token).length);
+  return `${files.length ? `<div class="img-chips attachment-chips pf-files">${files.map((name) => `<span class="pc-chip">${esc(name)}</span>`).join('')}</div>` : ''}
+    <div class="prompt-context-row pf-context" data-row="__context"><span class="pc-prefix">Context</span>${policyTip('Wiki pages the agent reads before it starts.')}<span class="pc-chips">${tokens.length
+      ? tokens.map((token) => { const ref = wikiRefMatches(token)[0]; return `<span class="pc-chip wiki-ref-${esc(ref.kind)}" title="${esc(wikiRefChipLabel(ref))}">${esc(token)}</span>`; }).join('')
+      : '<span class="pf-summary">None</span>'}</span>${context ? '' : `<button type="button" class="pf-src" data-source="default" data-href="${esc(paramSourcePlace('default', rec).href)}" title="Built-in default: the wiki pages labelled default">default</button>`}</div>`;
 }
 
 // When a started task hears about something later (wiki features/follow-up-triggers).
@@ -20337,6 +21768,7 @@ function isParamDraftField(draft, name) {
 function paramCurrentValue(f, v, rec) {
   const own = (rec && rec.params) || {};
   if (f.calledAgent) return own[f.name] ?? v.agents?.[f.role] ?? f.participant?.spec;
+  if (f.name === 'longRunning') return !!v.longRunning;
   if (f.bind === 'prompt') return own.prompt ?? (v.conversationWindow?.roles?.do?.from ? [] : v.messages || []).find((m) => m.role === 'user')?.text ?? '';
   if (f.name === 'target') return v.targetBranch ?? own.target ?? '';
   if (f.name === 'base') return v.base ?? own.base ?? '';
@@ -20527,6 +21959,7 @@ function wireParams(v) {
         S.view = { ...S.view, ...fresh };
       }
       toast('Parameter changes saved');
+      loadParamEffective(v.taskId);
       draft.saving = false;
       draft.sync(); // use the current form, even when a refresh replaced the submitting DOM
       setTimeout(refreshTask, 250);
@@ -20638,10 +22071,10 @@ function taskActions(v) {
   const simple = acts.filter((a) => !a.args || a.args.length === 0);
   // Sub-tasks' files arriving before the agent's next turn: a message sent now waits for them.
   const refreshing = v.state?.refreshingResources && v.status === 'active'
-    ? `<button class="btn primary action-pending" disabled aria-busy="true" title="Sub-tasks’ files arrive before the agent’s next turn. Messages sent now are read then.">Bringing in sub-tasks’ data…</button>`
+    ? `<button class="btn primary action-pending" disabled aria-busy="true" title="Sub-tasks’ files arrive before the agent’s next turn. Messages sent now are read then.">${esc(stagingProgress()?.text || 'Bringing in sub-tasks’ data…')}</button>`
     // Before Review: data other tasks published meanwhile is merged in.
     : v.state?.integratingResources && v.status === 'active'
-      ? `<button class="btn primary action-pending" disabled aria-busy="true" title="Data other tasks published since this one started is merged in, so Review shows what would be published.">Bringing in newer data…</button>`
+      ? `<button class="btn primary action-pending" disabled aria-busy="true" title="Data other tasks published since this one started is merged in, so Review shows what would be published.">${esc(stagingProgress()?.text || 'Bringing in newer data…')}</button>`
     // A sub-task starts from this task's data, saved first: gigabytes take minutes.
     : v.state?.preparingSubTask && v.status === 'active'
       ? `<button class="btn primary action-pending" disabled aria-busy="true" title="A sub-task starts from this task’s data, so it is saved first.">${esc(stagingProgress()?.text || 'Saving data for a sub-task…')}</button>` : '';
@@ -20649,14 +22082,15 @@ function taskActions(v) {
   let slot = 0; // digits 1–9 press the Nth ENABLED button (see the command registry)
   for (const a of simple) {
     const cls = a.name === 'confirm' || a.name === 'openPr' ? 'primary' : a.danger ? 'danger' : '';
-    const label = taskActionLabel(v, a);
+    const checking = a.name === 'retry' && offersAccountRecheck(v) && !!accountRechecks.get(v.taskId)?.checking;
+    const label = checking ? 'Checking…' : taskActionLabel(v, a);
     const kbd = a.enabled && slot < 9 ? `<span class="kbd">${++slot}</span>` : '';
     // `data-label` carries the bare label because the keyboard digit renders
     // INSIDE the button: reading `textContent` yields "Confirm1", which fails
     // actionToast's standard-verb match and produced "Confirm1 — done" instead
     // of "Confirmed" on the most-used control in the app.
     const tip = taskActionTip(v, a);
-    html += `<button class="btn ${cls}" data-act="${esc(a.name)}" data-label="${esc(label)}"${tip ? ` title="${esc(tip)}"` : ''} ${a.enabled ? '' : 'disabled'}>${esc(label)}${kbd}</button>`;
+    html += `<button class="btn ${cls}" data-act="${esc(a.name)}" data-label="${esc(label)}"${tip ? ` title="${esc(tip)}"` : ''} ${a.enabled && !checking ? '' : 'disabled'}${checking ? ' aria-busy="true"' : ''}>${esc(label)}${kbd}</button>`;
   }
   // Target-branch editing lives in the Parameters tab (paramsSection), which
   // renders it editable/frozen per the workflow's window — no separate input here.
@@ -20751,23 +22185,29 @@ function reflectAcceptedTaskAction(taskId, action) {
   renderRail();
 }
 
+async function growTaskDisk(v, btn) {
+  if (btn.disabled) return;
+  btn.disabled = true;
+  try {
+    const grown = await api(`/api/tasks/${v.taskId}/bigger-disk`, { method: 'POST', body: JSON.stringify({}) });
+    toast(`Disk → ${grown.diskGb} GB`);
+    setTimeout(refreshTask, 250);
+  } catch (e) {
+    toast(e.message, true);
+    btn.disabled = false;
+  }
+}
 function wireActions(v) {
-  $('#bigger-disk')?.addEventListener('click', async (event) => {
-    const btn = event.currentTarget;
-    if (btn.disabled) return;
-    btn.disabled = true;
-    try {
-      const grown = await api(`/api/tasks/${v.taskId}/bigger-disk`, { method: 'POST', body: JSON.stringify({}) });
-      toast(`Disk → ${grown.diskGb} GB`);
-      setTimeout(refreshTask, 250);
-    } catch (e) {
-      toast(e.message, true);
-      btn.disabled = false;
-    }
-  });
+  $('#bigger-disk')?.addEventListener('click', (event) => growTaskDisk(v, event.currentTarget));
   $('#tp-foot').querySelectorAll('[data-act]').forEach((btn) =>
     btn.addEventListener('click', () => runTaskAction(v, btn.dataset.act, btn)),
   );
+  // The same two under a failed setup (setupFixesHtml).
+  $('#main')?.querySelectorAll('[data-setup-act]').forEach((btn) => {
+    if (btn.dataset.wired) return;
+    btn.dataset.wired = '1';
+    btn.addEventListener('click', () => btn.dataset.setupAct === 'bigger-disk' ? growTaskDisk(v, btn) : runTaskAction(S.view?.taskId === v.taskId ? S.view : v, 'retry', btn));
+  });
 }
 
 // A task's declared action, as its footer button runs it — and every other
@@ -20775,6 +22215,8 @@ function wireActions(v) {
 // checks, dialogs, signal and feedback.
 async function runTaskAction(v, act, btn) {
   if (btn.disabled || !confirmTaskAction(act, v)) return;
+  // Check again on a login wait: the same check as the one beside the wait.
+  if (act === 'retry' && offersAccountRecheck(v)) return checkAccountsAgain(v, btn);
   const feedback = beginActionFeedback(btn);
   let succeeded = false;
   const cancelling = act === 'cancel';
@@ -20803,6 +22245,9 @@ async function runTaskAction(v, act, btn) {
 function wireFollowupSizing(ta, key) {
   // A field kept across repaints (retainedComposer) is sized and wired once;
   // each repaint only watches its width again (patchTaskPage disposed the watch).
+  // The box is as tall as its text, or as its grip made it (S.followupHeights,
+  // for this page session), with no limit and no scroll of its own: the thread
+  // around it scrolls, keeping the caret on screen.
   if (!ta.sizing) {
     let appliedHeight = ta.style.height;
     const remember = () => {
@@ -20813,19 +22258,27 @@ function wireFollowupSizing(ta, key) {
     };
     const grow = () => {
       remember();
-      const scrollTop = ta.scrollTop;
-      // Measure at the natural height (two rows; one on a phone) so deleting text shrinks the box.
+      // Measure at the natural height (two rows; one on a phone) so deleting text
+      // shrinks the box; the thread keeps its place while the box is measured.
+      const thread = ta.closest('#ck-thread');
+      const scrollTop = thread?.scrollTop;
       ta.style.height = 'auto';
-      const style = getComputedStyle(ta);
-      const padding = parseFloat(style.paddingTop) + parseFloat(style.paddingBottom);
-      const automaticLimit = 12 * parseFloat(style.lineHeight) + padding;
-      ta.style.height = `${Math.max(S.followupHeights[key] || 0, Math.min(ta.scrollHeight, automaticLimit))}px`;
+      const border = ta.offsetHeight - ta.clientHeight;
+      ta.style.height = `${Math.max(S.followupHeights[key] || 0, ta.scrollHeight + border)}px`;
       appliedHeight = ta.style.height;
-      ta.scrollTop = scrollTop;
+      ta.scrollTop = 0;
+      if (thread && thread.scrollTop !== scrollTop) thread.scrollTop = scrollTop;
     };
     ta.sizing = { remember, grow };
     grow();
-    ta.addEventListener('input', grow);
+    ta.addEventListener('input', () => { grow(); if (document.activeElement === ta) revealCaret(ta); });
+    // Whatever focuses the box (f, Reply on the Status card, an Unsend, a share)
+    // brings it into view with its caret; a tap or click put the caret where it is seen.
+    ta.addEventListener('pointerdown', () => { ta.pointedAt = Date.now(); });
+    ta.addEventListener('focus', () => {
+      if (ta.quietFocus || Date.now() - (ta.pointedAt || 0) < 1000) return;
+      requestAnimationFrame(() => { if (document.activeElement === ta) revealCaret(ta); });
+    });
   }
   const { remember, grow } = ta.sizing;
   // Wrapping changes on window resize and when entering/leaving full screen.
@@ -20840,16 +22293,62 @@ function wireFollowupSizing(ta, key) {
   ta.disposeSizing = () => { remember(); observer.disconnect(); };
 }
 
+// Scroll the conversation so the message box's caret is on screen, by as little
+// as it takes; at the end of the draft, down to the end of the thread (Send, the
+// actions), so a person writing there follows what arrives as one at the end does.
+function revealCaret(ta) {
+  const thread = ta.closest('#ck-thread');
+  if (!thread) return;
+  const view = thread.getBoundingClientRect();
+  // iOS Safari keeps the page under its keyboard; the console fits the rest (fitToVisualViewport).
+  const bottom = Math.min(view.bottom, window.visualViewport?.height ?? Infinity, window.innerHeight);
+  const line = parseFloat(getComputedStyle(ta).lineHeight) || 24;
+  const top = ta.getBoundingClientRect().top + caretOffset(ta) - ta.scrollTop;
+  const margin = Math.min(48, (bottom - view.top) / 4);
+  if (top + line + margin > bottom) {
+    const atEnd = ta.selectionEnd === ta.value.length;
+    const end = thread.scrollHeight - thread.clientHeight - thread.scrollTop;
+    // Down to the end only if the caret's line still shows; else just to the line.
+    const need = top + line + margin - bottom;
+    thread.scrollTop += atEnd && top - end >= view.top ? end : need;
+  } else if (top - margin < view.top) thread.scrollTop -= view.top - (top - margin);
+}
+// How far below the box's top the caret's line starts. The end of the draft is
+// its last line; anywhere else is measured on a copy of the box's text.
+function caretOffset(ta) {
+  const style = getComputedStyle(ta);
+  const line = parseFloat(style.lineHeight) || 24;
+  if (ta.selectionEnd === ta.value.length) return Math.max(0, ta.scrollHeight - parseFloat(style.paddingBottom) - line);
+  const mirror = caretOffset.mirror || (caretOffset.mirror = document.createElement('div'));
+  for (const prop of ['boxSizing', 'paddingTop', 'paddingRight', 'paddingBottom', 'paddingLeft', 'borderTopWidth', 'borderRightWidth',
+    'borderBottomWidth', 'borderLeftWidth', 'fontFamily', 'fontSize', 'fontWeight', 'fontStyle', 'lineHeight', 'letterSpacing', 'wordSpacing', 'tabSize', 'textTransform', 'textIndent'])
+    mirror.style[prop] = style[prop];
+  Object.assign(mirror.style, { position: 'absolute', visibility: 'hidden', top: '0', left: '-9999px', width: `${ta.offsetWidth}px`,
+    whiteSpace: 'pre-wrap', overflowWrap: 'break-word', borderStyle: 'solid', borderColor: 'transparent' });
+  mirror.textContent = ta.value.slice(0, ta.selectionEnd);
+  const mark = document.createElement('span');
+  mark.textContent = '\u200b';
+  mirror.append(mark);
+  document.body.append(mirror);
+  const offset = mark.offsetTop;
+  mirror.remove();
+  return offset;
+}
+
 // Wire the per-conversation follow-up boxes (SPEC §5.6): each box carries the
 // agent role it addresses, so a follow-up is delivered to the right agent.
 // ── One conversation, several agents (software-dev ≥1.27) ────────────────────
 // A task's agents (the main one, its Responder and Reviewers, and agents called
 // in with @) speak in one thread. Mirrors src/domain/participants.ts.
 function sharedConversation(v) { return Array.isArray(v?.participants); }
+// The main agent is "Agent 0" once the task has an Agent 1 (any agent-N),
+// else "Agent" — everywhere, earlier messages too (mainAgentLabel in
+// participants.ts). Display only: it stays `agent:do`.
+function hasCalledAgents(v) { return !!v?.participants?.some((p) => /^agent-\d+$/.test(p.key)); }
 function participantLabelOf(key, v = S.view) {
+  if (!key || key === 'do') return hasCalledAgents(v) ? 'Agent 0' : 'Agent';
   const listed = v?.participants?.find((p) => p.key === key);
   if (listed) return listed.label;
-  if (!key || key === 'do') return 'Agent';
   if (key === 'responder') return 'Responder';
   if (key === 'confirm') return 'Reviewer';
   const review = /^confirm-(\d+)$/.exec(key);
@@ -20862,6 +22361,9 @@ function messageSpeaker(m, v) {
   if (m.role === 'system') return 'System';
   if (messageOrigin(m) === 'platform') return siteName();
   if (!m.author || (S.user?.id && m.author === `user:${S.user.id}`)) return 'You';
+  // An agent's words outside its own replies (a stop) by its name now, not the one recorded.
+  const agent = /^agent:(do|responder|confirm(?:-\d+)?|agent-\d+)$/.exec(m.author);
+  if (agent) return participantLabelOf(agent[1], v);
   if (m.authorLabel) return m.authorLabel;
   if (m.author.startsWith('user:')) return principalLabel({ kind: 'user', userId: m.author.slice(5) });
   return m.author;
@@ -20869,7 +22371,8 @@ function messageSpeaker(m, v) {
 function recipientLabel(selector, v) {
   if (selector.startsWith('agent:')) return participantLabelOf(selector.slice(6), v);
   if (selector.startsWith('user:')) return principalLabel({ kind: 'user', userId: selector.slice(5) });
-  if (selector.startsWith('avatar:')) return principalLabel({ kind: 'avatar', avatarId: selector.slice(7) });
+  const agentRoute = /^(?:avatar|authorizer|authorized-agent):/i.exec(selector);
+  if (agentRoute) return principalLabel({ kind: 'avatar', avatarId: selector.slice(agentRoute[0].length) });
   if (selector.startsWith('@team:')) return S.teams.find((t) => t.slug === selector.slice(6))?.name || selector;
   return selector;
 }
@@ -20882,21 +22385,89 @@ function recipientsHtml(m, v) {
 // The task's agents beside the conversation. Clicking one starts a message to it.
 // In a conversation several agents share: the ones not idle (working, waiting
 // or called), each with its Stop. A lone agent's state is the header's.
+// Concurrent agents (wiki planned/concurrent-agents § 6): ● working, ◌ waiting
+// for memory or a free slot, ↧ work ready to land, ! a conflict handed back.
 function activeAgentsHtml(v) {
   if (!(v.participants?.length > 1)) return '';
   const tone = { running: 'working', waiting: 'waiting', queued: 'queued' };
   const hint = { running: 'Working now', waiting: v.waitingFor ? waitingText(v.waitingFor) : 'Waiting', queued: 'Called — runs when the current turn ends' };
-  return v.participants.filter((p) => tone[p.state]).map((p) => `<span class="conversation-presence ck-agent ${tone[p.state]}" title="${esc(hint[p.state])}">
-      <span class="presence-dot"></span>${esc(p.label)}${stopAgentButton(p, 'ck-stop')}</span>`).join('');
+  const held = { 'waiting-memory': ['Waiting for memory', 'Starts once this computer has enough free memory for another agent'],
+    'waiting-slot': ['Waiting for a free slot', 'Starts once another agent of your organization finishes its turn'] };
+  // An agent waiting on its own pause (a job, a time, an answer) says what for.
+  const own = (p) => p.state === 'waiting' && p.waitingFor ? waitingText({ ...p.waitingFor, participant: undefined }) : '';
+  return v.participants.map((p) => {
+    const wait = held[p.turn?.state];
+    const state = p.turn?.state === 'running' ? 'working' : wait ? 'queued' : tone[p.state] || (p.landing ? 'landing' : '');
+    if (!state) return '';
+    const said = wait?.[0] || own(p);
+    const title = wait?.[1] || own(p) || hint[p.turn?.state === 'running' ? 'running' : p.state] || landingTip(p.landing);
+    const fix = p.turn?.state === 'waiting-memory' ? fixesHtml([{ ...biggerComputerFix(v.taskId), title: 'Give this task a computer with more memory' }], true) : '';
+    const mark = p.landing && state !== 'landing' ? landingMark(p.landing) : '';
+    return `<span class="conversation-presence ck-agent ${state}" title="${esc(title)}">
+      ${state === 'landing' ? landingMark(p.landing) : '<span class="presence-dot"></span>'}${esc(participantLabelOf(p.key, v))}${said ? `<span class="presence-wait">${esc(said)}</span>` : ''}${
+      state === 'landing' && p.landing.state === 'ready' && p.landing.after ? `<span class="presence-wait">lands after ${esc(participantLabelOf(p.landing.after, v))}</span>` : ''}${fix}${mark}${state === 'landing' ? '' : stopAgentButton(p, 'ck-stop', v)}</span>`;
+  }).join('');
+}
+// An agent's work not yet in the task's checkout: ↧ ready to land, ! its conflict handed back to it.
+function landingTip(landing) {
+  if (landing?.state === 'conflict') return 'Conflict handed back to it';
+  const files = `${landing?.files ?? 0} file${landing?.files === 1 ? '' : 's'}`;
+  // `after` is the agent whose turn it waits for (its key; older views said its name).
+  return landing?.after ? `${files} · lands when ${participantLabelOf(landing.after)}'s turn ends` : `${files} · ready to land`;
+}
+function landingMark(landing) {
+  const conflict = landing.state === 'conflict';
+  return `<span class="landing-mark${conflict ? ' conflict' : ''}" title="${esc(landingTip(landing))}" aria-label="${esc(landingTip(landing))}">${conflict ? '!' : '↧'}</span>`;
+}
+// Concurrent agents: each agent's own turn is in the view.
+function concurrentAgents(v) { return !!v?.participants?.some((p) => p.turn); }
+// Whose turn is live now: every agent working, main agent first.
+function workingAgents(v) {
+  return (v?.participants || []).filter((p) => p.state === 'running' || p.turn?.state === 'running');
 }
 // The agent the composer's Stop button stops: the one working now, else the
 // innermost one waiting in its turn (for a credential, capacity, a retry or people).
 function stoppableAgent(v) {
   const listed = v?.participants || [];
-  return listed.find((p) => p.state === 'running') || [...listed].reverse().find((p) => p.state === 'waiting');
+  // One waiting in the task's turn first; one waiting on its own pause after.
+  return listed.find((p) => p.state === 'running') || [...listed].reverse().find((p) => p.state === 'waiting' && !p.waitingFor)
+    || [...listed].reverse().find((p) => p.state === 'waiting');
 }
-function stopAgentButton(p, cls) {
-  return `<button type="button" class="${cls}" data-stop-agent="${esc(p.key)}" title="Stop ${esc(p.label)}" aria-label="Stop ${esc(p.label)}">${ICON.stop}</button>`;
+// The agent a box's text addresses: its first @-agent, else whom it replies to.
+function addressedAgent(v, text, mentions) {
+  const to = composeRecipients(text, locateMentions(text, mentions), defaultRecipientFor(v)).find((selector) => selector.startsWith('agent:'));
+  return to ? to.slice(6) : 'do';
+}
+// What the composer's Stop stops: while several agents work at once, the one
+// the box addresses (else none: each has its own Stop); else stoppableAgent.
+function composerStopTarget(v, text, key) {
+  if (!concurrentAgents(v)) return stoppableAgent(v);
+  const said = chippedText(v, key, text);
+  const p = v.participants.find((x) => x.key === addressedAgent(v, said.text, said.mentions));
+  return p && (p.state !== 'idle' || p.turn) ? p : undefined;
+}
+// The composer's Stop. While several agents work at once it follows whom the
+// text addresses, so it is always drawn, hidden while that agent is idle.
+function composerStopHtml(v, text, key) {
+  const p = composerStopTarget(v, text, key);
+  if (!p) return concurrentAgents(v) ? '<button type="button" class="btn followup-stop" data-stop-agent="" hidden></button>' : '';
+  return stopAgentButton(p, 'btn followup-stop', v);
+}
+function syncComposerStop(ta, key) {
+  const v = S.view;
+  const btn = ta.closest('.followup-box')?.querySelector('.followup-stop');
+  if (!btn || !concurrentAgents(v) || `${v.taskId}/do` !== key) return;
+  const p = composerStopTarget(v, ta.value, key);
+  btn.hidden = !p;
+  if (!p) return;
+  btn.dataset.stopAgent = p.key;
+  btn.title = `Stop ${participantLabelOf(p.key, v)}`;
+  btn.setAttribute('aria-label', btn.title);
+  if (!btn.innerHTML) btn.innerHTML = ICON.stop;
+}
+function stopAgentButton(p, cls, v = S.view) {
+  const label = participantLabelOf(p.key, v);
+  return `<button type="button" class="${cls}" data-stop-agent="${esc(p.key)}" title="Stop ${esc(label)}" aria-label="Stop ${esc(label)}">${ICON.stop}</button>`;
 }
 // Like Ctrl+C: the agent's turn ends now (or, if queued, it does not run); the task goes on.
 function wireStopAgents(v) {
@@ -21026,9 +22597,107 @@ function wireNewAgentForms(box, v, key) {
         if (ta) ta.value = ta.value.split(mention.token).join('');
       }
       S.followupMentions[key] = mentions.filter((m) => m.selector !== `agent:${agentKey}`);
+      if (S.recipientChips?.[key]?.selector === `agent:${agentKey}`) delete S.recipientChips[key];
       if (ta) setMessageDraft(key, ta.value);
       renderTaskPage();
     });
+  });
+}
+
+// ── The recipient chip ────────────────────────────────────────────────────
+// In a conversation of several agents the box starts with whom it messages,
+// [@Agent 1 ▾]: the default recipient (defaultRecipientFor) as a mention, the
+// same token the @ menu inserts, and sent exactly as if typed in front of the
+// text. Clicking it (or Enter/↓ on it) opens that same menu, of the task's
+// agents and a new one; picking replaces it. Backspace removes it like any
+// mention, and the placeholder then names who gets the text by default.
+// Sending resets it to the new default. With one agent there is none.
+// A mention picked at the very start of the text takes its place.
+// S.recipientChips[key]: undefined — the default; null — removed; { selector, token?, newAgent? } — picked.
+function recipientChip(v, key) {
+  if (!sharedConversation(v) || conversationAgents(v).length < 2) return null;
+  let picked = S.recipientChips?.[key];
+  if (picked === null) return null;
+  // A new agent picked for it, since removed from the box: the default again.
+  if (picked?.newAgent && !followupNewAgents(key)[picked.selector.slice(6)]) picked = undefined;
+  const selector = picked?.selector || defaultRecipientFor(v);
+  // An agent by the name it has now; a person or group as the @ menu wrote it.
+  const token = !selector.startsWith('agent:') && picked?.token || `@${recipientLabel(selector, v)}`;
+  return { selector, token, ...(picked?.newAgent ? { newAgent: true } : {}) };
+}
+// A box's text as it is sent — after the chip's mention — and its mentions.
+function chippedText(v, key, text) {
+  const chip = recipientChip(v, key);
+  if (!chip) return { text, mentions: followupMentions(key) };
+  return { text: `${chip.token} ${text}`.trimEnd(), mentions: [{ token: chip.token, selector: chip.selector }, ...followupMentions(key)] };
+}
+function setRecipientChip(key, value) {
+  (S.recipientChips ||= {})[key] = value;
+  renderTaskPage();
+}
+// The chip sits on the field's first line, inside the kept field's shell
+// (retainedComposer), so a repaint neither replaces it nor moves its focus;
+// the text (and its painted copy) starts after it.
+function syncRecipientChip(ta, v, key) {
+  const shell = ta.parentNode?.classList?.contains('wiki-ref-editor') ? ta.parentNode : null;
+  if (!shell) return;
+  const backdrop = shell.querySelector(':scope > .wiki-ref-backdrop');
+  let el = shell.querySelector(':scope > .recipient-chip');
+  const chip = v ? recipientChip(v, key) : null;
+  const indent = (value) => {
+    if (ta.style.textIndent === value) return;
+    ta.style.textIndent = value;
+    if (backdrop) backdrop.style.textIndent = value;
+    ta.sizing?.grow();
+  };
+  if (!chip) {
+    if (el) { if (document.activeElement === el) ta.focus(); el.remove(); }
+    indent('');
+    return;
+  }
+  if (!el) {
+    el = document.createElement('button');
+    el.type = 'button';
+    el.className = 'recipient-chip';
+    el.setAttribute('aria-haspopup', 'listbox');
+    el.setAttribute('aria-expanded', 'false');
+    shell.insertBefore(el, ta);
+    wireRecipientChip(el, ta, key);
+  }
+  const label = chip.token.slice(1);
+  if (el.dataset.selector !== chip.selector || el.dataset.label !== label) {
+    el.dataset.selector = chip.selector;
+    el.dataset.label = label;
+    el.innerHTML = `${esc(chip.token)}<span class="rc-caret" aria-hidden="true">▾</span>`;
+    el.setAttribute('aria-label', `To ${label}. Change`);
+  }
+  el.disabled = ta.disabled;
+  const style = getComputedStyle(ta);
+  const line = parseFloat(style.lineHeight) || 24;
+  el.style.left = `${parseFloat(style.paddingLeft) + parseFloat(style.borderLeftWidth)}px`;
+  el.style.top = `${Math.round(parseFloat(style.paddingTop) + parseFloat(style.borderTopWidth) + (line - el.offsetHeight) / 2)}px`;
+  indent(`${el.offsetWidth + 6}px`);
+}
+function wireRecipientChip(el, ta, key) {
+  const menu = () => ta.recipientMenu;
+  const remove = () => { menu()?.close(); ta.focus(); setRecipientChip(key, null); };
+  el.addEventListener('click', () => (menu()?.isOpen() ? menu().close() : menu()?.open(el)));
+  el.addEventListener('keydown', (ev) => {
+    if (menu()?.isOpen()) { if (menu().keydown(ev)) { ev.preventDefault(); ev.stopPropagation(); } return; }
+    if (ev.key === 'Enter' || ev.key === ' ' || ev.key === 'ArrowDown') { ev.preventDefault(); menu()?.open(el); }
+    else if (ev.key === 'Backspace' || ev.key === 'Delete') { ev.preventDefault(); remove(); }
+  });
+  el.addEventListener('blur', () => setTimeout(() => { if (document.activeElement !== el && menu()?.isOpen()) menu().close(); }, 150));
+  if (ta.recipientChipWired) return;
+  ta.recipientChipWired = true;
+  const current = () => ta.parentNode?.querySelector(':scope > .recipient-chip');
+  ta.addEventListener('scroll', () => { const chip = current(); if (chip) chip.style.transform = ta.scrollTop ? `translateY(${-ta.scrollTop}px)` : ''; });
+  // Backspace at the very start of the text deletes it, as it would a typed mention.
+  ta.addEventListener('keydown', (ev) => {
+    if (ev.key !== 'Backspace' || ev.defaultPrevented || ta.selectionStart !== 0 || ta.selectionEnd !== 0 || !current()) return;
+    ev.preventDefault();
+    ta.recipientMenu?.close();
+    setRecipientChip(key, null);
   });
 }
 
@@ -21042,9 +22711,12 @@ function wireAgentMention(ta, box, wiredView, key) {
   ta.dataset.amWired = '1';
   // The field outlives repaints (retainedComposer): read the task as it is now.
   const live = () => (S.view?.taskId === wiredView.taskId ? S.view : wiredView);
-  let menu = null, items = [], active = 0, token = null, peopleMode = false;
+  // fromChip: the recipient chip this menu was opened from (it picks whom, inserting nothing).
+  let menu = null, items = [], active = 0, token = null, peopleMode = false, fromChip = null;
   const close = () => {
     menu?.remove(); menu = null; items = []; token = null; peopleMode = false;
+    fromChip?.setAttribute('aria-expanded', 'false');
+    fromChip = null;
     if (openAgentMention?.owner === ta) openAgentMention = null;
   };
   const tokenAt = () => {
@@ -21057,7 +22729,7 @@ function wireAgentMention(ta, box, wiredView, key) {
     const v = live();
     const pending = Object.keys(followupNewAgents(key));
     const listed = [...(v.participants || []), ...pending.map((k) => ({ key: k, label: participantLabelOf(k, v), state: 'new' }))];
-    return listed.map((p, index) => ({ kind: 'agent', index, selector: `agent:${p.key}`, label: p.label, state: p.state }));
+    return listed.map((p, index) => ({ kind: 'agent', index, selector: `agent:${p.key}`, label: participantLabelOf(p.key, v), state: p.state }));
   };
   const build = () => {
     const q = (token?.query || '').toLowerCase();
@@ -21074,6 +22746,17 @@ function wireAgentMention(ta, box, wiredView, key) {
     return [...agents, { kind: 'new', label: 'New agent…' }, ...frequent, { kind: 'people', label: 'People' }];
   };
   const insert = (text, selector, extra = {}) => {
+    // Picked at the very start of the text, a mention takes the recipient
+    // chip's place (the box's leading mention), as it always addressed only
+    // them: "@Agent 1 hi" in an empty box still goes to Agent 1 alone.
+    if (token.start === 0 && recipientChip(live(), key)) {
+      ta.value = ta.value.slice(token.end).replace(/^ /, '');
+      close();
+      ta.setSelectionRange(0, 0);
+      ta.focus();
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      return setRecipientChip(key, { selector, ...(selector.startsWith('agent:') ? {} : { token: text }), ...(extra.newAgent ? { newAgent: true } : {}) });
+    }
     const value = `${text} `;
     ta.value = ta.value.slice(0, token.start) + value + ta.value.slice(token.end);
     const caret = token.start + value.length;
@@ -21084,15 +22767,26 @@ function wireAgentMention(ta, box, wiredView, key) {
     // As typing would: the painted text, the draft and the box's height follow.
     ta.dispatchEvent(new Event('input', { bubbles: true }));
   };
+  // A new agent for this message, harnessed like the main agent until configured.
+  const addAgent = () => {
+    const v = live();
+    const agentKey = nextAgentKeyFor([...(v.participants || []).map((p) => p.key), ...Object.keys(followupNewAgents(key))]);
+    const main = v.participants?.find((p) => p.key === 'do')?.spec || v.agents?.do || {};
+    followupNewAgents(key)[agentKey] = { provider: main.provider || 'claude', ...(main.model ? { model: main.model } : {}) };
+    return agentKey;
+  };
   const choose = (item) => {
     if (!item || !token || !ta.isConnected) return close();
+    if (fromChip) {
+      const picked = item.kind === 'new' ? { selector: `agent:${addAgent()}`, newAgent: true } : { selector: item.selector };
+      close();
+      ta.focus();
+      return setRecipientChip(key, picked);
+    }
     if (item.kind === 'people') { peopleMode = true; active = 0; items = build(); return render(); }
     if (item.kind === 'new') {
-      const v = live();
-      const agentKey = nextAgentKeyFor([...(v.participants || []).map((p) => p.key), ...Object.keys(followupNewAgents(key))]);
-      const main = v.participants?.find((p) => p.key === 'do')?.spec || v.agents?.do || {};
-      followupNewAgents(key)[agentKey] = { provider: main.provider || 'claude', ...(main.model ? { model: main.model } : {}) };
-      insert(`@${participantLabelOf(agentKey, v)}`, `agent:${agentKey}`, { newAgent: true });
+      const agentKey = addAgent();
+      insert(`@${participantLabelOf(agentKey, live())}`, `agent:${agentKey}`, { newAgent: true });
       return renderTaskPage();
     }
     insert(item.token || `@${item.label}`, item.selector);
@@ -21106,7 +22800,7 @@ function wireAgentMention(ta, box, wiredView, key) {
       if (item.kind === 'agent' || item.kind === 'new') sawAgent = true;
       const key = item.kind === 'agent' ? `[${item.index}]` : item.kind === 'new' ? '[+]' : '';
       const hint = item.kind === 'agent' ? (item.state === 'running' ? 'working' : item.state === 'queued' ? 'queued' : item.state === 'new' ? 'new' : '')
-        : item.kind === 'people' ? '›' : item.kind === 'avatar' ? 'Avatār' : '';
+        : item.kind === 'people' ? '›' : item.kind === 'avatar' ? 'Authorizer' : '';
       const named = item.kind === 'group' || item.kind === 'team';
       return `${sep}<div class="wm-opt am-opt ${i === active ? 'active' : ''}" data-i="${i}" role="option">
         <span class="am-key">${key}</span><span class="wm-main"><span class="wm-ref">${esc(named ? item.token : item.label)}</span>${
@@ -21116,10 +22810,13 @@ function wireAgentMention(ta, box, wiredView, key) {
       el.addEventListener('mousedown', (ev) => { ev.preventDefault(); choose(items[+el.dataset.i]); });
       el.addEventListener('mouseenter', () => { active = +el.dataset.i; menu.querySelectorAll('.am-opt').forEach((o, j) => o.classList.toggle('active', j === active)); });
     });
-    placeCaretMenu(menu, ta, token.start);
+    if (fromChip) {
+      const r = fromChip.getBoundingClientRect();
+      placeCaretMenu(menu, ta, 0, { lineTop: r.top, top: r.bottom + 2, left: r.left });
+    } else placeCaretMenu(menu, ta, token.start);
     menu.scrollTop = scrolled;
     revealActiveOption(menu);
-    openAgentMention = { key, owner: ta, peopleMode, active };
+    if (!fromChip) openAgentMention = { key, owner: ta, peopleMode, active };
   };
   const update = () => {
     token = tokenAt();
@@ -21136,16 +22833,39 @@ function wireAgentMention(ta, box, wiredView, key) {
     active = Math.min(active, Math.max(0, items.length - 1));
     render();
   };
+  // The menu's keys, wherever focus is (the field, or the recipient chip): true when one was used.
+  const navigate = (ev) => {
+    if (!menu) return false;
+    if (ev.key === 'Escape') close();
+    else if (!items.length) return false;
+    else if (ev.key === 'ArrowDown') { active = (active + 1) % items.length; render(); }
+    else if (ev.key === 'ArrowUp') { active = (active - 1 + items.length) % items.length; render(); }
+    else if (ev.key === 'Enter' || ev.key === 'Tab') choose(items[active]);
+    else return false;
+    return true;
+  };
   ta.addEventListener('input', update);
   ta.addEventListener('keydown', (ev) => {
-    if (!menu) return;
-    if (ev.key === 'Escape') { ev.preventDefault(); ev.stopImmediatePropagation(); close(); }
-    else if (!items.length) return;
-    else if (ev.key === 'ArrowDown') { ev.preventDefault(); ev.stopImmediatePropagation(); active = (active + 1) % items.length; render(); }
-    else if (ev.key === 'ArrowUp') { ev.preventDefault(); ev.stopImmediatePropagation(); active = (active - 1 + items.length) % items.length; render(); }
-    else if (ev.key === 'Enter' || ev.key === 'Tab') { ev.preventDefault(); ev.stopImmediatePropagation(); choose(items[active]); }
+    if (navigate(ev)) { ev.preventDefault(); ev.stopImmediatePropagation(); }
   });
-  ta.addEventListener('blur', () => setTimeout(close, 150));
+  ta.addEventListener('blur', () => setTimeout(() => { if (!fromChip) close(); }, 150));
+  // The recipient chip opens this same menu: the task's agents and a new one.
+  ta.recipientMenu = {
+    open(el) {
+      const v = live();
+      if (!menu || !fromChip) close();
+      fromChip = el;
+      token = { start: 0, end: 0, query: '' };
+      items = [...agentItems(), { kind: 'new', label: 'New agent…' }];
+      const current = recipientChip(v, key)?.selector;
+      active = Math.max(0, items.findIndex((item) => item.selector === current));
+      el.setAttribute('aria-expanded', 'true');
+      render();
+    },
+    isOpen: () => !!menu && !!fromChip,
+    close,
+    keydown: navigate,
+  };
   // Focus is given back before the caret is (restoreFollowupFocus), so look once
   // both are in place.
   ta.addEventListener('focus', () => queueMicrotask(() => {
@@ -21232,7 +22952,7 @@ function wireFollowups(v) {
     const draft = messageDraft(key);
     const { images, files } = draft;
     // The field outlives repaints (retainedComposer): what is wired on it is wired once.
-    if (!ta.followupWired) ta.addEventListener('input', () => setMessageDraft(key, ta.value));
+    if (!ta.followupWired) ta.addEventListener('input', () => { setMessageDraft(key, ta.value); syncComposerStop(ta, key); });
     ta.followupWired = true;
     const projectId = taskRecord(v.taskId)?.projectId || S.projectId;
     // An upload outlives this render: paint whichever box is on the page when it lands.
@@ -21248,6 +22968,7 @@ function wireFollowups(v) {
       wireAgentMention(ta, box, v, key);
       wireNewAgentForms(box, v, key);
     }
+    syncRecipientChip(ta, shared ? v : null, key);
     wireFollowupSizing(ta, key);
     const send = async () => {
       // What is sent is what the box shows: the mic stops here, not into an emptied box.
@@ -21262,15 +22983,20 @@ function wireFollowups(v) {
       const waiting = uploading ? beginActionFeedback(btn) : null;
       let sent = false;
       try {
-        const message = await composedMessage(text, images, files);
+        // The recipient chip is the message's first mention, sent as if typed —
+        // but after Confirm the message starts a new task (Continue), whose
+        // prompt names no agent of this one: there it only picks who carries on.
+        const said = shared ? chippedText(v, key, text) : { text, mentions: [] };
+        const sealed = (v.actions || []).find((a) => a.name === 'followUp')?.label === 'Continue';
+        const message = await composedMessage(sealed ? text : said.text, images, files);
         if (!text && !images.length && !files.length) return;
         // A shared conversation addresses whoever was mentioned, in order;
         // new agents travel with the message that calls them.
-        const picked = shared ? locateMentions(text, followupMentions(key)) : [];
-        const mentions = shared ? [...picked, ...typedMentions(text).filter((t) => !picked.some((m) => m.index === t.index))] : [];
+        const picked = shared ? locateMentions(said.text, said.mentions) : [];
+        const mentions = shared ? [...picked, ...typedMentions(said.text).filter((t) => !picked.some((m) => m.index === t.index))] : [];
         const newAgents = shared ? Object.fromEntries(Object.entries(followupNewAgents(key))
           .filter(([agentKey]) => mentions.some((m) => m.selector === `agent:${agentKey}`))) : {};
-        const to = shared ? composeRecipients(text, mentions, defaultRecipientFor(v)) : undefined;
+        const to = shared ? composeRecipients(said.text, mentions, defaultRecipientFor(v)) : undefined;
         const result = await postReply(v, role, { ...message, ...(shared ? { to } : {}),
           ...(Object.keys(newAgents).length ? { agents: newAgents } : {}) });
         sent = true;
@@ -21278,6 +23004,8 @@ function wireFollowups(v) {
           countMentions(to);
           delete S.followupMentions[key];
           delete S.followupNewAgents[key];
+          // Sent: the chip names the new default again.
+          delete S.recipientChips?.[key];
         }
         if (result?.continuedIn) {
           clearMessageDraft(key);
@@ -21348,19 +23076,34 @@ async function unsendPending(v, btn) {
   }
 }
 
-function updateLiveBubble(role) {
+// The open conversation's bubble shows whichever turn streams into it now;
+// while several turns stream at once, each its own (liveBubblesHtml).
+function updateLiveBubble() {
   const b = document.getElementById('live-bubble');
   const thread = document.getElementById('ck-thread');
-  if (thread?.dataset?.role && thread.dataset.role !== role) return; // another agent's conversation is open
-  if (!b) { if (thread) scheduleTaskPageRender(); return; } // this conversation gains its bubble
-  const text = liveOutputFor(S.view, role);
-  if (!text) { b.classList.add('hidden'); return; }
+  const lives = liveOutputsFor(S.view, thread?.dataset?.role || 'do');
+  const several = [...(thread?.querySelectorAll('.live-bubble[data-live-turn]') || [])];
+  if (lives.length > 1 || several.length) {
+    // A turn started or ended: draw the bubbles again; else only their text changes.
+    if (several.map((el) => el.dataset.liveTurn).join('\n') !== lives.map((live) => live.turnId).join('\n')) { scheduleTaskPageRender(); return; }
+    const before = captureConversationScroll(thread);
+    several.forEach((el, i) => { el.querySelector('.live-text').textContent = lives[i].text; });
+    restoreConversationScroll(thread, before);
+    paintConversationEnd(thread, true);
+    return;
+  }
+  const live = lives[0];
+  if (!b) { if (thread && live) scheduleTaskPageRender(); return; } // this conversation gains its bubble
+  if (!live) { b.classList.add('hidden'); return; }
   // Follow the stream only when the reader is already parked at the bottom; if
-  // they've scrolled up to read history, hold their view fixed as text streams in.
-  const atBottom = !thread || thread.scrollHeight - thread.scrollTop - thread.clientHeight <= 2;
+  // they've scrolled up to read history, or write in the message box under it,
+  // hold their view fixed as text streams in (and ↓ says something arrived).
+  const before = thread && captureConversationScroll(thread);
   b.classList.remove('hidden');
-  b.innerHTML = `<div class="role">agent · live</div>${esc(text)}`;
-  if (atBottom) b.scrollIntoView({ block: 'nearest' });
+  b.innerHTML = `<div class="role">${esc(liveBubbleRole(S.view, live))}</div>${esc(live.text)}`;
+  if (!thread) return;
+  restoreConversationScroll(thread, before);
+  paintConversationEnd(thread, true);
 }
 
 
@@ -21556,9 +23299,13 @@ const WORK_STATUS = {
   running: ['Running', 'Using a login now'],
   next: ['Next', 'Starts when a login has room'],
   held: ['Held', 'Its quota is kept for higher-priority work expected before then'],
+  heldReset: ['Held', 'Starts when a login it may use resets. Until then, quota on the others is kept for higher-priority work'],
   quota: ['Quota used up', 'Every login it may use has run out until it resets'],
 };
-function workStatusText(status, until) {
+/** WORK_STATUS key: a held row whose `until` is a login's reset explains itself as such. */
+function workStatusKey(status, untilReset) { return status === 'held' && untilReset ? 'heldReset' : status; }
+function workStatusText(status, until, untilReset) {
+  if (status === 'held' && untilReset && Number.isFinite(until)) return `Login resets ~${waitDeadline(until)}`;
   if (status === 'held' && Number.isFinite(until)) return `Held until ${waitDeadline(until)}`;
   if (status === 'quota' && Number.isFinite(until)) return `Quota resets ${waitDeadline(until)}`;
   return WORK_STATUS[status]?.[0] || status;
@@ -21582,6 +23329,7 @@ function agentWorkGroups(view) {
     const best = g.waiting.slice().sort((a, b) => rank[a.status] - rank[b.status])[0];
     g.status = best ? best.status : 'running';
     g.until = best?.until;
+    g.untilReset = best?.untilReset;
   }
   return [...groups.values()];
 }
@@ -21621,18 +23369,18 @@ function agentWorkPanel() {
     const subRows = subs.length ? `<div class="work-subs" data-root="${esc(g.root)}">${subs.map((t) => {
       const w = t.waiting[0];
       const status = w ? w.status : 'running';
-      return `<div class="work-sub" data-task="${esc(t.taskId)}" ${w ? 'draggable="true"' : ''} title="${esc(WORK_STATUS[status]?.[1] || '')}">
+      return `<div class="work-sub" data-task="${esc(t.taskId)}" ${w ? 'draggable="true"' : ''} title="${esc(WORK_STATUS[workStatusKey(status, w?.untilReset)]?.[1] || '')}">
         ${w ? '<span class="drag-handle" title="Drag to reorder within this task">⠿</span>' : '<span class="drag-handle placeholder"></span>'}
         <span class="work-sub-title">${t.num != null ? `<span class="task-num">#${t.num}</span> ` : ''}${esc(t.title)}</span>
-        <span class="chip">${esc(w ? workStatusText(w.status, w.until) : 'Running')}</span>
+        <span class="chip">${esc(w ? workStatusText(w.status, w.until, w.untilReset) : 'Running')}</span>
         ${t.pins?.length ? `<button type="button" class="work-pin" data-unpin="${esc(t.taskId)}" title="${esc(workPinTitle(t.pins, numOf))}" aria-label="Return to automatic order">📌</button>` : ''}
       </div>`;
     }).join('')}</div>` : '';
-    return `${divider}<div class="queue-item work-tree ${waiting ? '' : 'current'}" data-id="${esc(g.root)}" data-root="${esc(g.root)}" tabindex="0" role="group" aria-label="${esc(queueRowLabel({ num: g.num, title: g.title }, workStatusText(g.status, g.until), waiting ? position : null))}" ${waiting ? 'draggable="true"' : ''}>
+    return `${divider}<div class="queue-item work-tree ${waiting ? '' : 'current'}" data-id="${esc(g.root)}" data-root="${esc(g.root)}" tabindex="0" role="group" aria-label="${esc(queueRowLabel({ num: g.num, title: g.title }, workStatusText(g.status, g.until, g.untilReset), waiting ? position : null))}" ${waiting ? 'draggable="true"' : ''}>
       ${waiting ? '<span class="drag-handle" title="Drag to reorder">⠿</span>' : '<span class="drag-handle placeholder"></span>'}
       <span class="pos">${waiting ? position : '▶'}</span>
       <div style="flex:1;min-width:0"><div class="task-title">${g.num != null ? `<span class="task-num">#${g.num}</span> ` : ''}${esc(g.title)} ${prio}</div>
-        <div class="task-sub" title="${esc(WORK_STATUS[g.status]?.[1] || '')}">${esc(workStatusText(g.status, g.until))}${g.running && waiting ? ` · ${g.running} running` : g.running > 1 ? ` · ${g.running}` : ''}</div>
+        <div class="task-sub" title="${esc(WORK_STATUS[workStatusKey(g.status, g.untilReset)]?.[1] || '')}">${esc(workStatusText(g.status, g.until, g.untilReset))}${g.running && waiting ? ` · ${g.running} running` : g.running > 1 ? ` · ${g.running}` : ''}</div>
         ${subRows}</div>
       ${runNow}${pinned ? `<button type="button" class="work-pin" data-unpin="${esc(g.root)}" title="${esc(workPinTitle(rootTask.pins, numOf))}" aria-label="Return to automatic order">📌</button>` : ''}
     </div>`;
@@ -22945,11 +24693,13 @@ async function renderInsights({ refresh = false } = {}) {
   const organizationId = S.organizationId || 'org_personal';
   const days = insightDays();
   clearTimeout(S.insightsTimer);
-  let data, quota;
+  let data, quota, attention, operations;
   try {
-    [data, quota] = await Promise.all([
+    [data, quota, attention, operations] = await Promise.all([
       api(`/api/organizations/${encodeURIComponent(organizationId)}/insights?days=${days}&utcOffset=${-new Date().getTimezoneOffset()}`),
       loadInsightQuota(organizationId),
+      loadAttention(organizationId, days),
+      loadOperations(organizationId, days),
     ]);
   } catch (e) {
     if (renderIsCurrent()) box.innerHTML = `<div class="empty">${inlineErrorHtml(e)}</div>`;
@@ -22959,10 +24709,11 @@ async function renderInsights({ refresh = false } = {}) {
   // A live refresh repaints only when something changed, so hovering the chart
   // or reading a list is never disturbed by an identical redraw.
   const signature = JSON.stringify([data.totals, data.pipeline, data.daily, data.working, data.waiting, data.recent, quota,
-    data.compute, data.storage, data.logins]);
+    data.compute, data.storage, data.logins, attention, operations]);
   if (!refresh || signature !== box.dataset.signature) {
     box.dataset.signature = signature;
     S.insightsData = data;
+    S.insightsAttention = attention;
     insMini.clear();
     const lens = INSIGHT_LENSES.some((l) => l.key === S.insightsLens) ? S.insightsLens : 'shipped';
     if (insightsIsEmpty(data)) {
@@ -22974,6 +24725,8 @@ async function renderInsights({ refresh = false } = {}) {
       $('#insights-new-project')?.addEventListener('click', () => newProject());
     } else box.innerHTML = `
       ${insightFlowHtml(data)}
+      ${attention ? attentionHtml(attention) : ''}
+      ${operations ? operationsHtml(operations) : ''}
       ${insightKpisHtml(data)}
       <div class="ins-grid">
         <div class="ins-col">
@@ -23003,6 +24756,20 @@ async function renderInsights({ refresh = false } = {}) {
       </div>`;
     if (!refresh) box.classList.add('ins-enter');
     drawInsightMinis(box);
+    const attentionBox = box.querySelector('.att');
+    if (attentionBox) {
+      drawAttention(attentionBox, attention);
+      wireAttention(box, organizationId, days);
+      // One observer for the page's lifetime: the section is redrawn when its width changes.
+      S.attentionObserver?.disconnect();
+      S.attentionObserver = new ResizeObserver(() => {
+        const section = box.querySelector('.att');
+        if (!box.isConnected) return S.attentionObserver?.disconnect();
+        const width = String(Math.floor(section?.clientWidth || 0));
+        if (section && width !== section.dataset.width) { section.dataset.width = width; drawAttention(section, S.insightsAttention); }
+      });
+      S.attentionObserver.observe(box);
+    }
     wireInsightCompute(box);
     const chart = box.querySelector('.ins-chart');
     if (chart) {
@@ -23055,6 +24822,303 @@ function wireInsights() {
     localStorage.setItem('karmax.insightsDays', button.dataset.insDays);
     $('#insights').querySelectorAll('[data-ins-days]').forEach((b) => { const on = b === button; b.classList.toggle('on', on); b.setAttribute('aria-checked', String(on)); });
     renderInsights();
+  }));
+}
+
+// ── Operations (wiki features/metrics) ───────────────────────────────────────
+// How the work ran: what landed and failed, restarts, setup and CI failures,
+// spend per landed task — each against the period before, with its days as
+// bars — and the incidents that told the CEO. Data: GET
+// /api/organizations/:id/metrics (UTC days); attention is the section above.
+async function loadOperations(organizationId, days) {
+  try { return await api(`/api/organizations/${encodeURIComponent(organizationId)}/metrics?days=${days}&incidents=open`); } catch { return null; }
+}
+
+function operationsHtml(m) {
+  const t = m.tasks, r = m.reliability, ci = m.ci, days = m.period.days;
+  const quiet = !t.landed.now && !t.failed.now && !t.started.now && !r.turnAttempts.now && !m.incidents.length && !ci.redNow.length;
+  if (quiet) return '';
+  const series = (values) => values?.some((v) => v) ? insMiniSlot({ n: values.length, height: 24,
+    series: [{ values, color: 'var(--viz-1)', bars: true }] }, 'ops-spark') : '';
+  const pct = (v) => v == null ? '—' : `${Math.round(v * 1000) / 10}%`;
+  const hours = (h) => h == null ? '—' : insDuration(h * 3_600_000);
+  const tile = (label, tip, value, delta, sub, bars) => `<div class="ins-kpi ops-kpi" title="${esc(tip)}">
+    <div class="ins-kpi-l">${esc(label)}</div><div class="ins-kpi-n">${value}${delta}</div>
+    <div class="ins-kpi-s">${sub ? esc(sub) : '&nbsp;'}</div>${bars || ''}</div>`;
+  const d = (c, better) => insDelta(c.now, c.prev, days, better);
+  const topCause = r.setupByCause.find((cause) => cause.now);
+  const CAUSE_SHORT = { credit: 'out of credit', capacity: 'no computer free', disk: 'disk full', clone: 'clone failed', branch: 'branch missing',
+    restore: 'restore failed', install: 'install failed', credentials: 'sign-in or secret', provider: 'provider failed', timeout: 'timed out', other: 'other' };
+  const failures = ci.failures;
+  const tiles = [
+    tile('Landed', 'Tasks that reached Done, with a pull request or as a report; each task once (Ask and co-ordinator chats are not counted)', insNum(t.landed.now ?? 0), d(t.landed, 'up'),
+      `of ${insNum(t.started.now ?? 0)} started`, series(m.daily.series.landed)),
+    tile('Failed', `Tasks that ended failed: still failed, or cancelled after failing. A task retried and landed counts as landed; cancellations and open tasks are left out of the share${
+      r.stops?.now ? ` (stopped on an error ${r.stops.now}× in all)` : ''}`, insNum(t.failed.now ?? 0), d(t.failed, 'down'),
+      t.landedShare.now != null ? `${pct(t.landedShare.now)} landed` : '', series(m.daily.series.failed)),
+    tile('Time to land', 'Median time from a task starting to landing; p90 below', hours(t.hoursToLand.median.now), d(t.hoursToLand.median, 'down'),
+      t.hoursToLand.p90.now != null ? `p90 ${hours(t.hoursToLand.p90.now)}` : ''),
+    tile('Restarts', 'Agent turns killed, lost or crashed and resumed, as a share of turn attempts. Turns restarted by a tavya update count here but never raise an alert',
+      pct(r.restartRate.now), d(r.restartRate, 'down'),
+      `${insNum(r.restarts.now ?? 0)} of ${insNum(r.turnAttempts.now ?? 0)} turns${r.deployRestarts?.now ? `, ${insNum(r.deployRestarts.now)} at deploys` : ''}`,
+      series(m.daily.series.restarts)),
+    tile('Setup failures', 'Tasks that could not get their computer ready', insNum(r.setupFailures.now ?? 0), d(r.setupFailures, 'down'),
+      topCause ? `mostly ${CAUSE_SHORT[topCause.cause] || topCause.cause}` : '', series(m.daily.series.setupFailures)),
+    tile('CI failures', 'Failed pull-request checks that were the change’s own; shared ones fail on the target branch too, infrastructure ones on GitHub’s side',
+      insNum(failures.own.now ?? 0), d(failures.own, 'down'), `+${insNum(failures.shared.now ?? 0)} shared, ${insNum(failures.infrastructure.now ?? 0)} infra`,
+      series(m.daily.series.ciOwn)),
+    ...(m.cost ? [tile('Per landed task', 'Model tokens at list price plus computers, divided by tasks landed', m.cost.perLandedUsd.now == null ? '—' : `$${m.cost.perLandedUsd.now.toFixed(2)}`,
+      d(m.cost.perLandedUsd, 'down'), `$${insNum(Math.round(m.cost.usd.now ?? 0))} in all`, series(m.daily.series.costUsd))] : []),
+  ].join('');
+  // A link in a summary is shown as one, not as its address.
+  const said = (text) => {
+    const url = /\((https:\/\/[^\s)]+)\)/.exec(text)?.[1];
+    return `${esc(text.replace(/\s*\(https:\/\/[^\s)]+\)/, ''))}${url ? ` · <a href="${esc(url)}" target="_blank" rel="noopener">run</a>` : ''}`;
+  };
+  const alert = (label, text, tip) => `<li class="ops-alert"><span class="ops-alert-k" aria-hidden="true">!</span><b>${esc(label)}</b><span class="ops-alert-t" title="${esc(tip)}">${text}</span></li>`;
+  const alerts = [
+    ...m.incidents.map((incident) => alert(`${incident.label}${incident.rule === 'projectSetup' ? ` · ${incident.scope}` : ''}`, said(incident.summary),
+      `${incident.summary} — open since ${incident.openedAt}`)),
+    ...ci.redNow.filter((red) => !m.incidents.some((incident) => incident.rule === 'masterRed' && incident.scope === red.workflow))
+      .map((red) => alert(red.workflow, `CI red on the default branch for ${esc(hours(red.hours))}${
+        red.url ? ` · <a href="${esc(red.url)}" target="_blank" rel="noopener">run</a>` : ''}`, 'Not long enough to tell the CEO yet')),
+  ].join('');
+  const tip = `How the organization’s work ran, by UTC day, against the ${days} days before. When a threshold fires, its CEO is told${
+    m.coverage?.from ? `; counted since ${m.coverage.from.slice(0, 10)}` : ''}.`;
+  return `<section class="card ops" aria-label="Operations">
+    <div class="att-h"><h2 class="att-title">Operations ${policyTip(tip)}</h2></div>
+    ${alerts ? `<ul class="ops-alerts" aria-label="Open incidents">${alerts}</ul>` : ''}
+    <div class="ins-kpis ops-kpis">${tiles}</div>
+  </section>`;
+}
+
+// ── Your attention (wiki features/attention) ─────────────────────────────────
+// Every time a person had to act for work to go on: the headline (touches per
+// shipped task, and how long work waited on people), its weekly trend, every
+// touch of the period as one tick on a strip, the kinds, and the avoidable
+// causes ranked with example tasks. Data: GET /api/organizations/:id/attention,
+// filtered by project and person here.
+const ATT_VERDICTS = [
+  { key: 'avoidable', label: 'Avoidable', color: 'var(--viz-2)', tip: 'tavya or its agents could have spared you this' },
+  { key: 'necessary', label: 'Necessary', color: 'var(--viz-1)', tip: 'A decision only a person can make' },
+  { key: 'unsure', label: 'Not judged', color: 'var(--viz-other)', tip: 'No rule fits, and the model has not judged it yet' },
+];
+const attVerdict = (key) => ATT_VERDICTS.find((v) => v.key === key) || ATT_VERDICTS[2];
+const attPct = (part, whole) => whole ? Math.round((part / whole) * 100) : 0;
+const attSure = (confidence) => confidence >= 0.8 ? '' : confidence >= 0.6 ? 'likely' : 'a guess';
+
+function attentionQuery(organizationId, days) {
+  const query = new URLSearchParams({ days: String(days), utcOffset: String(-new Date().getTimezoneOffset()) });
+  if (S.attentionProject) query.set('project', S.attentionProject);
+  if (S.attentionPerson) query.set('person', S.attentionPerson);
+  return `/api/organizations/${encodeURIComponent(organizationId)}/attention?${query}`;
+}
+
+// A server without the attention record (or a reader it refuses) just shows no section.
+async function loadAttention(organizationId, days) {
+  try { return await api(attentionQuery(organizationId, days)); } catch { return null; }
+}
+
+function attentionTipText(att) {
+  const since = att.coverage?.from ? new Date(att.coverage.from).toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) : null;
+  return ['Each time someone had to act for work to go on: an answer, an approval, a review, a retry, a sign-in, a step outside tavya, or a follow-up correcting an agent.',
+    'Waited: from when it was asked to when it was answered.',
+    since ? `Counted since ${since}.` : '',
+    att.coverage?.notBackfilled?.length ? `Not in the earlier record: ${att.coverage.notBackfilled.join('; ').toLowerCase()}.` : ''].filter(Boolean).join(' ');
+}
+
+function attentionHtml(att) {
+  const t = att.totals, p = att.previous;
+  const option = (value, label, on) => `<option value="${esc(value)}"${on ? ' selected' : ''}>${esc(label)}</option>`;
+  const filters = `<div class="att-filters">
+    <select class="att-select" data-att-filter="project" aria-label="Project">${option('', 'All projects', !S.attentionProject)}${
+      att.projects.map((project) => option(project.id, project.name, project.id === S.attentionProject)).join('')}</select>
+    <select class="att-select" data-att-filter="person" aria-label="Person">${option('', 'Everyone', !S.attentionPerson)}${
+      att.people.map((person) => option(person.id, person.name, person.id === S.attentionPerson)).join('')}</select>
+  </div>`;
+  const head = `<div class="att-h"><h2 class="att-title">Your attention ${policyTip(attentionTipText(att))}</h2>${filters}</div>`;
+  if (!t.touches) return `<section class="card att att-calm" aria-label="Your attention">${head}
+    <div class="att-none"><b>No one had to step in</b><span>in the last ${att.days} days${S.attentionProject || S.attentionPerson ? ' (filtered)' : ''}</span></div></section>`;
+  const perTask = t.perTask != null ? (t.perTask >= 10 ? Math.round(t.perTask) : t.perTask.toFixed(1)) : String(t.touches);
+  const unit = t.perTask != null ? 'touches per shipped task' : `touch${t.touches === 1 ? '' : 'es'}, nothing shipped`;
+  const avoidablePct = attPct(t.avoidable, t.touches);
+  const legend = ATT_VERDICTS.filter((v) => t[v.key]).map((v) =>
+    `<span class="att-key" title="${esc(v.tip)}"><i style="background:${v.color}"></i>${esc(v.label)} <b>${t[v.key]}</b></span>`).join('');
+  const maxKind = Math.max(1, ...att.kinds.map((kind) => kind.touches));
+  const kinds = att.kinds.map((kind) => `<div class="att-kind">
+      <button type="button" class="info-dot att-label" title="${esc(kind.tip)}">${esc(kind.label)}</button>
+      <span class="att-bar" style="--w:${(kind.touches / maxKind) * 100}%" title="${esc(`${kind.avoidable} avoidable · ${kind.necessary} necessary${kind.unsure ? ` · ${kind.unsure} not judged` : ''} · waited ${insDuration(kind.waitedMs)}`)}">${
+        ATT_VERDICTS.map((v) => kind[v.key] ? `<i style="flex:${kind[v.key]};background:${v.color}"></i>` : '').join('')}</span>
+      <b class="att-count">${kind.touches}</b></div>`).join('');
+  const avoidable = att.causes.filter((cause) => cause.verdict === 'avoidable');
+  const necessary = att.causes.filter((cause) => cause.verdict === 'necessary');
+  const example = (ref) => {
+    const href = ref.title != null ? insightTaskHref(ref) : null;
+    const label = ref.num != null ? `#${ref.num}` : 'task';
+    return href ? `<a class="att-ex" data-spa href="${esc(href)}" title="${esc(ref.title)}">${esc(label)}</a>`
+      : `<span class="att-ex muted" title="In a project you can't open">${esc(label)}</span>`;
+  };
+  const maxCause = Math.max(1, ...avoidable.map((cause) => cause.touches));
+  const causes = avoidable.length ? `<ol class="att-causes">${avoidable.slice(0, 6).map((cause) => `<li class="att-cause">
+      <span class="att-cause-main"><button type="button" class="info-dot att-label" title="${esc(cause.tip)}">${esc(cause.label)}</button>${
+        attSure(cause.confidence) ? `<span class="att-sure" title="${esc(`How sure: ${Math.round(cause.confidence * 100)}%`)}">${esc(attSure(cause.confidence))}</span>` : ''}</span>
+      <span class="att-cause-track"><span class="att-cause-bar" style="--w:${(cause.touches / maxCause) * 100}%"></span></span>
+      <span class="att-cause-n" title="${esc(`${cause.touches} touch${cause.touches === 1 ? '' : 'es'}, waited ${insDuration(cause.waitedMs)} in all`)}"><b>${cause.touches}</b><span>${esc(insDuration(cause.waitedMs))}</span></span>
+      <span class="att-exs">${cause.examples.map(example).join('')}</span></li>`).join('')}</ol>`
+    : '<div class="ins-empty">Nothing avoidable ✓</div>';
+  const necessaryLine = necessary.length ? `<div class="att-necessary"><i style="background:${attVerdict('necessary').color}"></i>${
+    necessary.map((cause) => `<button type="button" class="info-dot att-label" title="${esc(cause.tip)}">${esc(cause.label)} <b>${cause.touches}</b></button>`).join('')}</div>` : '';
+  const judged = att.judgedBy, all = judged.rule + judged.model + judged.none;
+  const foot = `<div class="att-foot"><span>Judged by rules ${attPct(judged.rule, all)}%${judged.model ? ` · by a model ${attPct(judged.model, all)}%` : ''}${judged.none ? ` · not yet ${attPct(judged.none, all)}%` : ''}</span>${
+    policyTip('Rules read what tavya recorded: a crash, a question asked twice, a request approved before, a reviewer that did not decide. A small model, on your Explain settings and key, judges the rest; its word never counts as sure.')}</div>`;
+  return `<section class="card att" aria-label="Your attention">${head}
+    <div class="att-hero">
+      <div class="att-lead">
+        <div class="att-n"><span class="att-big">${esc(perTask)}</span>${t.perTask != null ? insDelta(t.perTask, p.perTask, att.days, 'down') : ''}</div>
+        <div class="att-unit">${esc(unit)}</div>
+        <div class="att-facts"><span title="Every time someone stepped in"><b>${t.touches}</b> touch${t.touches === 1 ? '' : 'es'}</span><span title="From when people were asked to when they answered; median ${esc(insDuration(t.medianWaitMs))}"><b>${esc(insDuration(t.waitedMs))}</b> waited on people</span><span title="Could have been spared"><b>${avoidablePct}%</b> avoidable</span></div>
+      </div>
+      <div class="att-weeks" role="img" aria-label="${esc(`Touches per shipped task, the last ${att.weeks.length} weeks`)}"></div>
+    </div>
+    <div class="att-strip" role="img" aria-label="${esc(`Each of the ${t.touches} touches of the last ${att.days} days, taller when work waited longer`)}"></div>
+    <div class="att-legend">${legend}</div>
+    <div class="att-grid">
+      <div><div class="att-sub-h">By kind</div>${kinds}</div>
+      <div><div class="att-sub-h">Biggest avoidable causes</div>${causes}${necessaryLine}</div>
+    </div>
+    ${foot}
+  </section>`;
+}
+
+// The two charts, laid out in real pixels at the box's width (text never stretches).
+function drawAttention(section, att) {
+  if (!att?.totals?.touches) return;
+  drawAttentionWeeks(section.querySelector('.att-weeks'), att);
+  drawAttentionStrip(section.querySelector('.att-strip'), att);
+}
+
+function attTip(box, html, x) {
+  let tip = box.querySelector('.ins-tip');
+  if (!tip) { tip = document.createElement('div'); tip.className = 'ins-tip'; box.append(tip); }
+  if (!html) { tip.hidden = true; return; }
+  tip.innerHTML = html;
+  tip.hidden = false;
+  const width = box.clientWidth;
+  tip.style.left = `${x + 14 + tip.offsetWidth > width ? Math.max(0, x - 14 - tip.offsetWidth) : x + 14}px`;
+}
+
+function drawAttentionWeeks(box, att) {
+  if (!box) return;
+  const width = Math.max(160, Math.floor(box.clientWidth)), height = 74, padB = 14, top = 6;
+  // Weeks before the record began say nothing: show from the first counted one (at least four).
+  const first = att.weeks.findIndex((week) => week.covered);
+  const weeks = att.weeks.slice(Math.max(0, Math.min(first < 0 ? 0 : first, att.weeks.length - 4)));
+  const values = weeks.map((week) => week.covered && week.completed ? week.touches / week.completed : 0);
+  const max = Math.max(1, ...values);
+  const band = width / weeks.length, bar = Math.min(18, band - 4);
+  const y = (v) => height - padB - (v / max) * (height - padB - top);
+  const bars = weeks.map((week, i) => {
+    const x = i * band + (band - bar) / 2;
+    if (!week.covered) return `<line class="att-uncovered" x1="${x}" x2="${x + bar}" y1="${height - padB - 0.5}" y2="${height - padB - 0.5}"/>`;
+    if (!week.completed) return week.touches ? `<rect class="att-noship" x="${x + 0.5}" y="${top + 0.5}" width="${bar - 1}" height="${height - padB - top - 1}" rx="3"/>` : '';
+    let base = height - padB;
+    return ATT_VERDICTS.map((v) => {
+      const h = (week[v.key] / week.completed / max) * (height - padB - top);
+      if (h <= 0) return '';
+      const gap = base < height - padB ? 2 : 0;
+      const rect = `<rect x="${x}" y="${(base - h).toFixed(1)}" width="${bar}" height="${Math.max(0, h - gap).toFixed(1)}" fill="${v.color}"${base - h <= y(values[i]) + 0.5 ? ' rx="2"' : ''}/>`;
+      base -= h;
+      return rect;
+    }).join('');
+  }).join('');
+  const last = weeks.length - 1;
+  const label = (i, text, anchor) => `<text class="tick" x="${i * band + band / 2}" y="${height - 2}" text-anchor="${anchor}">${esc(text)}</text>`;
+  const firstCovered = weeks.findIndex((week) => week.covered);
+  const fmt = (ms) => new Date(ms).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+  box.innerHTML = `<svg class="ins-svg att-svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" aria-hidden="true">
+    <line class="grid base" x1="0" x2="${width}" y1="${height - padB + 0.5}" y2="${height - padB + 0.5}"/>${bars}
+    ${firstCovered >= 0 && firstCovered < last ? label(firstCovered, fmt(weeks[firstCovered].from), 'start') : ''}${label(last, 'This week', 'end')}</svg>`;
+  const svg = box.querySelector('svg');
+  const show = (event) => {
+    const i = Math.floor((event.clientX - svg.getBoundingClientRect().left) / band);
+    const week = weeks[i];
+    if (!week) return attTip(box, '');
+    const rows = !week.covered ? ['<div class="ins-tip-note">Before the record starts</div>']
+      : [`<div><span>Per shipped task</span><b>${week.completed ? esc((week.touches / week.completed).toFixed(1)) : '—'}</b></div>`,
+        ...ATT_VERDICTS.filter((v) => week[v.key]).map((v) => `<div><i style="background:${v.color}"></i><span>${esc(v.label)}</span><b>${week[v.key]}</b></div>`),
+        `<div class="ins-tip-total"><i></i><span>Shipped</span><b>${week.completed}</b></div>`,
+        `<div class="ins-tip-extra"><i></i><span>Waited</span><b>${esc(insDuration(week.waitedMs))}</b></div>`];
+    attTip(box, `<div class="ins-tip-h">${esc(`${fmt(week.from)} – ${fmt(week.to - 1)}`)}</div>${rows.join('')}`, i * band + band / 2);
+  };
+  svg.addEventListener('pointermove', show);
+  svg.addEventListener('pointerdown', show);
+  svg.addEventListener('pointerleave', () => attTip(box, ''));
+}
+
+// The signature: every touch of the period, one tick each, in time order —
+// taller the longer work waited on the person, colored by whether it could
+// have been spared. Gaps are calm stretches; clusters are bad days.
+function drawAttentionStrip(box, att) {
+  if (!box) return;
+  const width = Math.max(160, Math.floor(box.clientWidth)), height = 56, padB = 14;
+  const from = att.from, to = Math.max(att.to, from + 1);
+  const touches = att.touches;
+  const maxWait = Math.max(60_000, ...touches.map((touch) => touch.at - touch.raisedAt));
+  const x = (ts) => Math.round(((ts - from) / (to - from)) * (width - 3)) + 1;
+  const h = (touch) => 6 + (height - padB - 8) * (Math.log1p(Math.max(0, touch.at - touch.raisedAt) / 60_000) / Math.log1p(maxWait / 60_000));
+  const order = { unsure: 0, necessary: 1, avoidable: 2 };
+  const ticks = [...touches].sort((a, b) => order[a.verdict] - order[b.verdict]).map((touch) =>
+    `<rect x="${x(touch.at) - 1}" y="${(height - padB - h(touch)).toFixed(1)}" width="2" height="${h(touch).toFixed(1)}" rx="1" fill="${attVerdict(touch.verdict).color}"/>`).join('');
+  const day = (ms) => new Date(ms).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+  box.innerHTML = `<svg class="ins-svg att-svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" aria-hidden="true">
+    <line class="grid base" x1="0" x2="${width}" y1="${height - padB + 0.5}" y2="${height - padB + 0.5}"/>${ticks}
+    <rect class="ins-hover att-hover" x="0" y="0" width="6" height="${height - padB}" visibility="hidden"/>
+    <text class="tick" x="0" y="${height - 2}">${esc(day(from))}</text><text class="tick" x="${width}" y="${height - 2}" text-anchor="end">Today</text></svg>`;
+  const svg = box.querySelector('svg'), hover = svg.querySelector('.att-hover');
+  const nearest = (event) => {
+    const px = event.clientX - svg.getBoundingClientRect().left;
+    let best = null, distance = 7;
+    for (const touch of touches) { const d = Math.abs(x(touch.at) - px); if (d < distance) { distance = d; best = touch; } }
+    return best;
+  };
+  const show = (event) => {
+    const touch = nearest(event);
+    if (!touch) { hover.setAttribute('visibility', 'hidden'); return attTip(box, ''); }
+    hover.setAttribute('x', String(x(touch.at) - 3));
+    hover.setAttribute('visibility', 'visible');
+    const kind = att.kinds.find((k) => k.kind === touch.kind)?.label || touch.kind;
+    const cause = att.causes.find((c) => c.cause === touch.cause)?.label || touch.cause;
+    const who = touch.userId ? att.people.find((person) => person.id === touch.userId)?.name : null;
+    const task = touch.title != null ? `${touch.num != null ? `#${touch.num} ` : ''}${touch.title}` : 'A task in a project you can’t open';
+    attTip(box, `<div class="ins-tip-h">${esc(task)}</div>
+      <div><i style="background:${attVerdict(touch.verdict).color}"></i><span>${esc(cause)}</span></div>
+      <div class="ins-tip-extra"><i></i><span>${esc(kind)}${touch.acts > 1 ? ` ×${touch.acts}` : ''}</span><b>${esc(insDuration(touch.at - touch.raisedAt))}</b></div>
+      ${touch.detail ? `<div class="ins-tip-note">${esc(touch.detail)}</div>` : ''}
+      <div class="ins-tip-note">${esc([who, new Date(touch.at).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })].filter(Boolean).join(' · '))}</div>`, x(touch.at));
+  };
+  svg.addEventListener('pointermove', show);
+  svg.addEventListener('pointerdown', show);
+  svg.addEventListener('pointerleave', () => { hover.setAttribute('visibility', 'hidden'); attTip(box, ''); });
+  svg.addEventListener('click', (event) => {
+    const touch = nearest(event);
+    const href = touch && touch.title != null ? insightTaskHref(touch) : null;
+    if (href && event.pointerType !== 'touch') { if (typeof spaNavigate === 'function') spaNavigate(href); else location.href = href; }
+  });
+}
+
+function wireAttention(box, organizationId, days) {
+  box.querySelectorAll('[data-att-filter]').forEach((select) => select.addEventListener('change', async () => {
+    if (select.dataset.attFilter === 'project') S.attentionProject = select.value || null;
+    else S.attentionPerson = select.value || null;
+    const att = await loadAttention(organizationId, days);
+    const section = box.querySelector('.att');
+    if (!att || !section || !section.isConnected) return;
+    S.insightsAttention = att;
+    section.outerHTML = attentionHtml(att);
+    const fresh = box.querySelector('.att');
+    drawAttention(fresh, att);
+    wireAttention(box, organizationId, days);
+    fresh.querySelector(`[data-att-filter="${select.dataset.attFilter}"]`)?.focus();
   }));
 }
 
@@ -23149,18 +25213,44 @@ const commonSettingsFields = (scope) => settingsFields('software-dev', scope).fi
   && !['confirm', 'responder'].includes(field.name) && field.type !== 'computer');
 // The Computer has its own section of the card, like the Agent.
 const computerSettingsFields = (scope) => settingsFields('software-dev', scope).filter((field) => field.type === 'computer');
-// The stored `__common__` row is shared by several forms (task defaults here; the
-// agent routes and Git profile elsewhere) and a settings PUT replaces the whole
-// row — so every save read-merge-writes: fetch the raw row, drop exactly the keys
-// this form owns, and lay the collected values on top.
-async function saveCommonSettings(scope, projectId, organizationId, ownNames, collected) {
-  const url = scope === 'project' ? `/api/settings/project/${encodeURIComponent(projectId)}/__common__`
-    : organizationId ? `/api/organizations/${encodeURIComponent(organizationId)}/settings/__common__`
-    : '/api/settings/global/__common__';
-  const values = await api(url).catch(() => ({}));
-  for (const name of ownNames) delete values[name];
-  Object.assign(values, collected);
-  await api(url, { method: 'PUT', body: JSON.stringify({ values }) });
+// A settings form remembers what it showed once its values loaded
+// (`rememberLoaded`); a save sends only the fields that differ from that
+// (`changedSettings`; null = inherit again) with PATCH, which keeps every other
+// stored field. So a field nobody touched, or a form that never loaded, can
+// never change or remove a stored value (2026-12-07: an organization's base and
+// target branch were removed by a Task defaults save of a form showing nothing).
+function rememberLoaded(form, fields) {
+  if (!form) return;
+  form._loaded = collectForm(form, fields);
+  form.dataset.load = 'loaded';
+  syncSettingsSave(form);
+}
+// A form's values could not load: say so with Retry, and nothing to save.
+function settingsLoadFailed(form, error, retry) {
+  form._loaded = undefined;
+  paneError(form, error, () => { form.dataset.load = 'loading'; form.textContent = 'Loading…'; syncSettingsSave(form); retry(); });
+  form.dataset.load = 'failed';
+  syncSettingsSave(form);
+}
+// A card's Save stays off until every form in it has loaded (`data-load`).
+function syncSettingsSave(form) {
+  const region = form?.closest?.('[data-unsaved]');
+  const button = region?.querySelector('[data-save-task-defaults], [data-save]');
+  if (button) button.disabled = [...region.querySelectorAll('[data-load]')].some((el) => el.dataset.load !== 'loaded');
+}
+function changedSettings(form, fields) {
+  if (!form?._loaded) return {};
+  const now = collectForm(form, fields);
+  return Object.fromEntries(fields.filter((f) => !sameJson(now[f.name], form._loaded[f.name])).map((f) => [f.name, now[f.name] ?? null]));
+}
+async function patchSettings(url, values) {
+  if (Object.keys(values).length) await api(url, { method: 'PATCH', body: JSON.stringify({ values }) });
+}
+// The settings row Task defaults save, and the URL of another workflow's row.
+function settingsUrl(scope, projectId, organizationId, workflow = '__common__') {
+  return scope === 'project' ? `/api/settings/project/${encodeURIComponent(projectId)}/${workflow}`
+    : organizationId ? `/api/organizations/${encodeURIComponent(organizationId)}/settings/${workflow}`
+    : `/api/settings/global/${workflow}`;
 }
 // Agent defaults live in the profile editor, so manifests correctly declare
 // these controls as task-scoped. Task defaults still need the same task-agent picker:
@@ -23175,14 +25265,14 @@ function settingsForms(scope, projectId) {
   // saved together.
   const common = `<div class="card task-defaults parameter-fields" id="task-defaults-${scope}" data-unsaved>
       <section class="td-section td-agent"><div id="profiles-list-${scope}">Loading…</div></section>
-      <section class="td-section td-routes"><div id="review-route-${scope}">Loading…</div></section>
+      <section class="td-section td-routes"><div id="review-route-${scope}"><div class="wf-form parameter-fields" data-load="loading">Loading…</div></div></section>
       <section class="td-section td-computer" data-wf="__common__" data-schema-wf="software-dev" data-part="computer">
-        <div class="wf-form parameter-fields">Loading…</div>
+        <div class="wf-form parameter-fields" data-load="loading">Loading…</div>
       </section>
       <section class="td-section td-where" data-wf="__common__" data-schema-wf="software-dev">
-        <div class="wf-form parameter-fields">${renderFields(commonSettingsFields(scope))}</div>
+        <div class="wf-form parameter-fields" data-load="loading">Loading…</div>
       </section>
-      <div class="td-actions"><button class="btn primary sm" data-save-task-defaults data-unsaved-save>Save task defaults</button><span class="resource-error" role="status"></span></div>
+      <div class="td-actions"><button class="btn primary sm" data-save-task-defaults data-unsaved-save disabled>Save task defaults</button><span class="resource-error" role="status"></span></div>
     </div>`;
   const unique = wfs
     .map((s) => {
@@ -23192,8 +25282,8 @@ function settingsForms(scope, projectId) {
       if (!html.trim()) return '';
       return `<details class="card" data-wf="${esc(s.name)}" data-unsaved ${s.name === 'software-dev' ? 'open' : ''}>
         <summary style="cursor:pointer;font-weight:600">${esc(workflowLabel(s.name))}</summary>
-        <div class="wf-form parameter-fields" style="margin-top:10px">${html}</div>
-        <button class="btn primary sm" data-save="${esc(s.name)}" data-unsaved-save>Save</button>
+        <div class="wf-form parameter-fields" style="margin-top:10px" data-load="loading">Loading…</div>
+        <button class="btn primary sm" data-save="${esc(s.name)}" data-unsaved-save disabled>Save</button>
       </details>`;
     })
     .join('');
@@ -23225,17 +25315,14 @@ function wireTaskDefaultsSave(scope, projectId, organizationId) {
     error.textContent = '';
     try {
       for (const save of Object.values(card._savers || {})) await save();
-      const routes = card.querySelector(`#review-route-${scope} .wf-form`);
-      const where = card.querySelector('[data-wf="__common__"]:not([data-part]) .wf-form');
-      const computer = card.querySelector('[data-part="computer"] .wf-form');
-      const owned = [...(routes ? agentRouteSettingsFields(scope) : []), ...(where ? commonSettingsFields(scope) : [])];
-      const values = { ...(routes ? collectForm(routes, agentRouteSettingsFields(scope)) : {}),
-        ...(where ? collectForm(where, commonSettingsFields(scope)) : {}) };
-      // Always sent: the Computer is stored as the execution policy, and null
-      // (nothing changed from what it inherits) resets this scope to inherit.
-      if (computer?.querySelector('.computer-field'))
-        for (const field of computerSettingsFields(scope)) values[field.name] = collectForm(computer, [field])[field.name] ?? null;
-      await saveCommonSettings(scope, projectId, organizationId, owned.map((field) => field.name), values);
+      // Only what the person changed: the Responder and Review route, the
+      // branches and policies, and the Computer (stored as the execution
+      // policy; null resets this scope to inherit).
+      const parts = [[card.querySelector(`#review-route-${scope} .wf-form`), agentRouteSettingsFields(scope)],
+        [card.querySelector('[data-wf="__common__"]:not([data-part]) .wf-form'), commonSettingsFields(scope)],
+        [card.querySelector('[data-part="computer"] .wf-form'), computerSettingsFields(scope)]];
+      await patchSettings(settingsUrl(scope, projectId, organizationId), Object.assign({}, ...parts.map(([form, fields]) => changedSettings(form, fields))));
+      for (const [form, fields] of parts) if (form?._loaded) rememberLoaded(form, fields);
       if (scope === 'project') await loadProjects();
       flashSaved(button);
     } catch (e) { error.textContent = plainError(e); toast(e.message, true); }
@@ -23303,23 +25390,21 @@ async function hydrateResourceDefaults(scope, projectId, organizationId) {
     if (card) (card._savers ||= {}).resources = async () => {
       if (authorizationDirty) {
         const value = readAuthorizationEditor(editor);
-        await api(`${base}/authorization`, { method: 'PUT', body: JSON.stringify({ values: value.scope === 'projects'
-          ? { level: value.level, scope: 'projects', ...(value.projectIds?.length ? { projectIds: value.projectIds } : {}) }
-          : { level: value.level, scope: value.scope } }) });
+        await patchSettings(`${base}/authorization`, { level: value.level, scope: value.scope,
+          projectIds: value.scope === 'projects' && value.projectIds?.length ? value.projectIds : null });
       }
-      if (vaultDirty) await api(`${base}/vault`, { method: 'PUT', body: JSON.stringify({ values: { credentialGrants: [...ids].map(id => `use-credential:item:${id}`), credentialPolicies: policies } }) });
+      if (vaultDirty) await patchSettings(`${base}/vault`, { credentialGrants: [...ids].map(id => `use-credential:item:${id}`), credentialPolicies: policies });
       if (paymentDirty.size) {
         const payment = readTaskPayments(payments); if (!payment) throw new Error('Payment defaults are still loading');
-        await api(`${base}/payments`, { method: 'PUT', body: JSON.stringify({ values: { ...await api(`${base}/payments`), ...Object.fromEntries([...paymentDirty].map(key => [key, payment[key]])) } }) });
+        await patchSettings(`${base}/payments`, Object.fromEntries([...paymentDirty].map(key => [key, payment[key] ?? null])));
       }
       authorizationDirty = false; vaultDirty = false; paymentDirty.clear();
     };
     box.querySelector('.resource-reset').onclick = async () => {
       try {
-        await api(`${base}/authorization`, { method: 'PUT', body: JSON.stringify({ values: {} }) });
-        await api(`${base}/vault`, { method: 'PUT', body: JSON.stringify({ values: {} }) });
-        const { cardIds, budget, currency, allowance, threshold, ...rest } = await api(`${base}/payments`);
-        await api(`${base}/payments`, { method: 'PUT', body: JSON.stringify({ values: rest }) });
+        await patchSettings(`${base}/authorization`, { level: null, scope: null, projectIds: null });
+        await patchSettings(`${base}/vault`, { credentialGrants: null, credentialPolicies: null });
+        await patchSettings(`${base}/payments`, { cardIds: null, budget: null, currency: null, allowance: null, threshold: null });
         await hydrateResourceDefaults(scope, projectId, organizationId);
       } catch (error) { toast(error.message, true); }
     };
@@ -23386,9 +25471,8 @@ function hostCapacityRows(fields, own = {}) {
   }).join('');
 }
 function hostCapacityCard() {
-  const fields = settingsFields('agent-queue', 'global');
   return `<div class="card" id="host-capacity-card"><div class="setting-rows">
-    <div class="setting-rows host-capacity-fields" data-unsaved>${hostCapacityRows(fields)}</div>
+    <div class="setting-rows host-capacity-fields" data-unsaved>Loading…</div>
     <div class="setting-row">
       <label class="setting-label" for="timing-enabled">Response timing ${policyTip('Record response measurements and show the Timing tab. Existing measurements are kept when off.')}</label>
       <span class="setting-value"></span>
@@ -23401,15 +25485,20 @@ async function wireHostCapacityCard() {
   const card = $('#host-capacity-card');
   if (!card) return;
   const fields = settingsFields('agent-queue', 'global');
-  let own = {};
-  try { own = await api('/api/settings/global/agent-queue'); } catch {}
   const box = card.querySelector('.host-capacity-fields');
+  let own;
+  try { own = await api('/api/settings/global/agent-queue'); }
+  catch (error) { return paneError(box, error, () => { box.textContent = 'Loading…'; wireHostCapacityCard(); }); }
   box.innerHTML = hostCapacityRows(fields, own);
+  rememberLoaded(box, fields);
   card.querySelector('#host-capacity-save')?.addEventListener('click', async (event) => {
     const button = event.currentTarget; // null once the save has been awaited
-    const values = collectForm(box, fields);
+    // Only what changed; back to the default is saved as the default (the row needs a capacity).
+    const changes = changedSettings(box, fields);
+    for (const field of fields) if (changes[field.name] === null) changes[field.name] = field.default;
     try {
-      await api('/api/settings/global/agent-queue', { method: 'PUT', body: JSON.stringify({ values }) });
+      await patchSettings('/api/settings/global/agent-queue', changes);
+      rememberLoaded(box, fields);
       flashSaved(button);
     } catch (error) { toast(error.message, true); }
   });
@@ -23417,44 +25506,48 @@ async function wireHostCapacityCard() {
 
 async function hydrateSettingsForms(scope, projectId, organizationId) {
   // load saved (own) values + inherited defaults per workflow and fill the inputs
-  for (const sec of $('#main').querySelectorAll('[data-wf]')) {
-    const wf = sec.dataset.wf;
-    const schemaWf = sec.dataset.schemaWf || wf;
-    let own = {};
-    let inherited = {};
-    try {
-      const orgQuery = organizationId && wf !== 'agent-queue' ? `?organizationId=${encodeURIComponent(organizationId)}` : '';
-      const d = await api(`/api/defaults/${projectId || 'global'}/${schemaWf}${orgQuery}`);
-      own = d[scope].own;
-      inherited = d[scope].inherited;
-    } catch {}
-    const fields = wf === '__common__' ? (sec.dataset.part === 'computer' ? computerSettingsFields(scope) : commonSettingsFields(scope))
-      : settingsFields(wf, scope).filter((field) => !COMMON_DEFAULT_NAMES.has(field.name));
-    sec.querySelector('.wf-form').innerHTML = renderFields(fields, own, inherited);
-    if (wf !== '__common__' && !sec.querySelector('.wf-form').innerHTML.trim()) { sec.hidden = true; continue; }
-    sec.dataset.mcpScope = mcpScope(projectId || null, organizationId);
-    wireAgentFields(sec);
-    wireFieldResets(sec, fields);
+  for (const sec of $('#main').querySelectorAll('[data-wf]')) await hydrateSettingsSection(sec, scope, projectId, organizationId);
+}
+async function hydrateSettingsSection(sec, scope, projectId, organizationId) {
+  const wf = sec.dataset.wf;
+  const schemaWf = sec.dataset.schemaWf || wf;
+  const form = sec.querySelector('.wf-form');
+  let own, inherited;
+  try {
+    const orgQuery = organizationId && wf !== 'agent-queue' ? `?organizationId=${encodeURIComponent(organizationId)}` : '';
+    const d = await api(`/api/defaults/${projectId || 'global'}/${schemaWf}${orgQuery}`);
+    own = d[scope].own;
+    inherited = d[scope].inherited;
+  } catch (error) {
+    return settingsLoadFailed(form, error, () => hydrateSettingsSection(sec, scope, projectId, organizationId));
   }
+  const fields = wf === '__common__' ? (sec.dataset.part === 'computer' ? computerSettingsFields(scope) : commonSettingsFields(scope))
+    : settingsFields(wf, scope).filter((field) => !COMMON_DEFAULT_NAMES.has(field.name));
+  form.innerHTML = renderFields(fields, own, inherited);
+  if (wf !== '__common__' && !form.innerHTML.trim()) { sec.hidden = true; return; }
+  sec.dataset.mcpScope = mcpScope(projectId || null, organizationId);
+  wireAgentFields(sec);
+  wireFieldResets(sec, fields);
+  rememberLoaded(form, fields);
 }
 
 // ── Avatars (wiki features/avatars) ─────────────────────
 // What making or enabling an Avatar risks, in the same words everywhere.
 // Callable by lists people: an agent's task is judged as the person it acts
-// for (wiki features/avatars § Who calls an Avatār).
+// for (wiki features/avatars § Who calls an Authorizer).
 const AVATAR_CALLERS_TIP = 'People; their agents’ tasks count as them.';
 // "Everyone" (`@everyone`): every task, a person behind it or not — on for an autonomous project's.
 const AVATAR_EVERYONE = '@everyone';
 const AVATAR_EVERYONE_TIP = 'Any task, also tavya’s own that act for no one — they read untrusted input like CI logs.';
-const AVATAR_DISCLAIMER = 'Forks of an Avatār act with its authorization — its level, projects, vault credentials and its creator’s GitHub account — without anyone approving it again. Anyone it is callable by can fork it, as a task’s agent, Responder or Reviewer, and a prompt injection in anything a fork reads can steer it. Give an Avatār only what you would trust all of them with.';
+const AVATAR_DISCLAIMER = 'Forks of an Authorizer act with its authorization — its level, projects, vault credentials and its creator’s GitHub account — without anyone approving it again. Anyone it is callable by can fork it, as a task’s agent, Responder or Reviewer, and a prompt injection in anything a fork reads can steer it. Give an Authorizer only what you would trust all of them with.';
 
-// The same risk for the Task store's Avatār, which is forked only to decide requests.
+// The same risk for the Task store's Authorizer, which is forked only to decide requests.
 const JUDGE_DISCLAIMER = 'Its forks decide agents’ requests with its authorization — its level, projects, vault credentials and its creator’s GitHub account — without anyone approving it again. Every task it is callable by can ask it, and a prompt injection in anything a fork reads can steer it. Give it only what you would trust all of them with.';
 
-// The roles a fork of an Avatār may play (`params.avatar.roles`; none listed: all).
+// The roles a fork of an Authorizer may play (`params.avatar.roles`; none listed: all).
 const AVATAR_ROLE_CHOICES = [['do', 'Agent'], ['responder', 'Responder'], ['confirm', 'Reviewer'], ['agent', 'Called in']];
 
-// The project's Avatār (src/domain/judge.ts): what it does — approving requests
+// The project's Authorizer (src/domain/judge.ts): what it does — approving requests
 // only; the project's Responder and Reviewer are plain agents (Task defaults).
 const JUDGE_DUTY_CHOICES = [
   ['approves', 'Approves requests', 'Requests for permissions, vault credentials and app accounts that it can grant go to it instead of to people.'],
@@ -23482,7 +25575,7 @@ function readJudgeSection(root) {
 
 // The task form's Avatar row, at its bottom like Repeatable: the setting
 // (`params.avatar`), who may call it, the roles its forks may play and whether
-// they may be Avatars; for the project's Avatār (`judge`), what it can and
+// they may be Avatars; for the project's Authorizer (`judge`), what it can and
 // does instead — approving requests is the only thing it is forked for.
 function avatarSectionHtml(value, judge) {
   const setting = value && typeof value === 'object' ? value : null;
@@ -23490,7 +25583,7 @@ function avatarSectionHtml(value, judge) {
   const callers = (setting?.callableBy?.length && !everyone ? setting.callableBy : ['@project']).join(', ');
   return `<div class="form-row" data-row="__avatar">
     <div class="tf-avatar-line">
-      <label class="tf-avatar-toggle"><input type="checkbox" class="toggle" id="tf-avatar" ${setting ? 'checked' : ''}> Avatār</label>${conceptTip('avatar')}
+      <label class="tf-avatar-toggle"><input type="checkbox" class="toggle" id="tf-avatar" ${setting ? 'checked' : ''}> Authorizer</label>${conceptTip('avatar')}
       <span class="risk-chip">! At your own risk</span>${policyTip(judge ? JUDGE_DISCLAIMER : AVATAR_DISCLAIMER)}
     </div>
     <div class="tf-avatar-options" ${setting ? '' : 'hidden'}>
@@ -23499,8 +25592,8 @@ function avatarSectionHtml(value, judge) {
         <span class="tf-avatar-people" ${everyone ? 'hidden' : ''}>${audienceComboHtml('tf-avatar-callers', callers, 'Callable by')}</span></span>
       ${judge ? judgeSectionHtml(judge) : `<span class="tb-label">Forked as</span><span class="tf-avatar-roles">${AVATAR_ROLE_CHOICES.map(([role, label]) =>
         `<label><input type="checkbox" value="${role}" ${!setting?.roles?.length || setting.roles.includes(role) ? 'checked' : ''}> ${label}</label>`).join('')}</span>
-      <label class="tf-avatar-forks"><input type="checkbox" id="tf-avatar-forks" ${setting?.forksMayBeAvatars ? 'checked' : ''}> Forks can be Avatārs
-        ${policyTip('A fork acting with this task’s authorization may itself be marked Avatār, handing that authorization on to whoever may call it.')}</label>`}
+      <label class="tf-avatar-forks"><input type="checkbox" id="tf-avatar-forks" ${setting?.forksMayBeAvatars ? 'checked' : ''}> Forks can be Authorizers
+        ${policyTip('A fork acting with this task’s authorization may itself be made an Authorizer, passing that authorization on to whoever may call it.')}</label>`}
     </div>
   </div>`;
 }
@@ -23511,8 +25604,15 @@ function readAvatarSection(root) {
   const roles = [...(root.querySelectorAll?.('.tf-avatar-roles input:checked') || [])].map((input) => input.value);
   return { callableBy: callableBy.length ? callableBy : ['@project'],
     ...(root.querySelector('#tf-avatar-forks')?.checked ? { forksMayBeAvatars: true } : {}),
-    // Every role ticked is no restriction; the project's Avatār has none to tick (it only approves).
+    // Every role ticked is no restriction; the project's Authorizer has none to tick (it only approves).
     ...(root.querySelector('.tf-avatar-roles') && roles.length < AVATAR_ROLE_CHOICES.length ? { roles } : {}) };
+}
+// Whether a project's tasks work in repositories: without one, software-dev
+// ignores "Allow several branches" (it has no branch to split), so the task
+// form and Parameters leave it out. Unknown (project not loaded): shown.
+function worksInRepositories(projectId, inherited) {
+  const project = projectById(projectId);
+  return !project || repositoryList(inherited?.repos).length > 0 || repositoryList(project.config?.repos).length > 0;
 }
 // ── Permanent co-ordinator (wiki features/coordinator) ─────────────────────
 // The task form's last row: a task that runs the project like its CEO, and
@@ -23605,6 +25705,11 @@ function wireRolePrompt(root, projectId, draft) {
     shadow();
     const known = await load();
     reset.hidden = !(known && coordinator() && prompt.value.trim() !== known.prompt.trim());
+    // The role's own text names the task by its role (formAutoTitle).
+    if (known && prompt._rolePrompt !== known.prompt) {
+      prompt._rolePrompt = known.prompt;
+      prompt.dispatchEvent(new Event('title-source', { bubbles: true }));
+    }
   };
   const write = (text) => {
     prompt.value = text;
@@ -23662,7 +25767,7 @@ function coordinatorIntervalText(setting) {
 const coordinatorChip = (t) => `<span class="chip coordinator-chip" title="Permanent co-ordinator: checks in ${esc(coordinatorIntervalText(t.params.coordinator))}">Co-ordinator</span>`;
 
 // Making a task an Avatar says what it risks, until "Don't show this again";
-// The Task store's Avatār (`judge`) says its own risk, and its button is Install.
+// The Task store's Authorizer (`judge`) says its own risk, and its button is Install.
 const AVATAR_NOTICE_KEY = 'tavya.avatarNoticeDismissed';
 function confirmAvatar({ judge = false } = {}) {
   try { if (localStorage.getItem(AVATAR_NOTICE_KEY) === '1') return Promise.resolve(true); } catch { /* private mode */ }
@@ -23670,11 +25775,11 @@ function confirmAvatar({ judge = false } = {}) {
     const overlay = document.createElement('div');
     overlay.className = 'modal-overlay avatar-notice-overlay';
     overlay.innerHTML = `<div class="modal-card avatar-notice" role="dialog" aria-modal="true" aria-labelledby="avatar-notice-title">
-      <h2 id="avatar-notice-title">Avatārs automatically grant their authorizations to their future forks.</h2>
+      <h2 id="avatar-notice-title">Authorizers automatically grant their authorizations to their future forks.</h2>
       <p>${esc(judge ? JUDGE_DISCLAIMER : AVATAR_DISCLAIMER)}</p>
       <label class="avatar-notice-dismiss"><input type="checkbox"> Don’t show this again</label>
       <div class="avatar-notice-actions"><button type="button" class="btn avatar-notice-cancel">Cancel</button>
-        <button type="button" class="btn primary avatar-notice-ok">${judge ? 'Install' : 'Make it an Avatār'}</button></div>
+        <button type="button" class="btn primary avatar-notice-ok">${judge ? 'Install' : 'Make it an Authorizer'}</button></div>
     </div>`;
     document.body.appendChild(overlay);
     const finish = (ok) => {
@@ -24919,11 +27024,11 @@ function bookmarkedMessageHref(item) {
 async function galleryMessageItem(item) {
   const one = await api(`/api/tasks/${encodeURIComponent(item.taskId)}/bookmarks/${encodeURIComponent(item.messageId)}${item.role === 'do' ? '' : `?role=${encodeURIComponent(item.role)}`}`);
   const when = conversationTime(item.written);
-  const task = `<a class="btn sm" data-spa data-viewer-leave href="${esc(taskAddress(projectBase(item.projectId), { id: item.taskId, num: item.num, attempt: item.attempt }))}" title="${esc(item.title)}">#${esc(item.num ?? '')}</a>`;
+  const task = viewerLinkHtml(taskAddress(projectBase(item.projectId), { id: item.taskId, num: item.num, attempt: item.attempt }), ICON.chat, `#${item.num ?? ''}`, item.title, item.title);
   const text = one.text ?? item.excerpt;
   // The TeX button only where there is math, as in the conversation.
   return { name: `${item.authorLabel}${when ? ` · ${when}` : ''}`, view: 'markdown', text, tex: hasMath(text),
-    links: `${task}<a class="btn sm" data-spa data-viewer-leave href="${esc(bookmarkedMessageHref(item))}">Open in conversation</a>` };
+    links: `${task}${viewerLinkHtml(bookmarkedMessageHref(item), ICON.bookmark, 'Open in conversation')}` };
 }
 
 // What the viewer opens for a gallery file: its task's Review action (a signed
@@ -24982,7 +27087,7 @@ async function openArtifactGallery(items, at) {
     const item = items[i];
     if (item.kind === 'message') return galleryMessageItem(item);
     const resolved = await resolveGalleryArtifact(item);
-    return { ...(await artifactItem(resolved, () => resolveGalleryArtifact(item, { fresh: true }), galleryMarkdownImages(item))), links: artifactGalleryLinks(item) };
+    return { ...(await artifactItem(resolved, () => resolveGalleryArtifact(item, { fresh: true }), galleryMarkdownImages(item))), path: item.path, links: artifactGalleryLinks(item) };
   };
   const first = await load(at);
   if (items.length < 2 && !first.view) return downloadArtifact(first);
@@ -24991,10 +27096,16 @@ async function openArtifactGallery(items, at) {
 
 // Where a gallery file comes from: its task, and its place in Files when it has one.
 function artifactGalleryLinks(item) {
-  const task = `<a class="btn sm" data-spa data-viewer-leave href="${esc(taskAddress(projectBase(item.projectId), { id: item.taskId, num: item.num }))}" title="${esc(item.title)}">#${esc(item.num ?? '')}</a>`;
+  const task = viewerLinkHtml(taskAddress(projectBase(item.projectId), { id: item.taskId, num: item.num }), ICON.chat, `#${item.num ?? ''}`, item.title, item.title);
   const where = item.source === 'repository' ? filesRoute(item.projectId, item.path, '')
     : item.state === 'active' && item.num != null ? filesRoute(item.projectId, item.path, `task:${item.num}`) : '';
-  return `${task}${where ? `<a class="btn sm" data-spa data-viewer-leave href="${esc(where)}" title="${esc(item.path)}">Show in Files</a>` : ''}`;
+  return `${task}${where ? viewerLinkHtml(where, ICON.files, 'Show in Files', item.path) : ''}`;
+}
+// A place in the console the file viewer links to: a quiet button in its
+// header, a row of its ⋯ on a phone. `hint` is its tooltip; `detail` follows
+// the label in the ⋯ menu (a task's title after its number).
+function viewerLinkHtml(href, icon, label, hint = '', detail = '') {
+  return `<a class="artifact-tool" data-spa data-viewer-leave href="${esc(href)}"${hint ? ` title="${esc(hint)}"` : ''}>${icon}<span class="artifact-tool-label">${esc(label)}</span>${detail ? `<span class="artifact-tool-detail">${esc(detail)}</span>` : ''}</a>`;
 }
 
 // ── Files: available offline (wiki features/offline-files) ──
@@ -26252,8 +28363,9 @@ function openCaretMenu(className) {
   document.body.appendChild(menu);
   return menu;
 }
-function placeCaretMenu(menu, ta, pos) {
-  const edge = 8, xy = textareaCaretXY(ta, pos);
+// `xy`: where to open instead of the caret (a control's own corner).
+function placeCaretMenu(menu, ta, pos, xy = textareaCaretXY(ta, pos)) {
+  const edge = 8;
   const below = window.innerHeight - xy.top - edge, above = xy.lineTop - edge;
   menu.style.maxHeight = '';
   const natural = menu.offsetHeight;
@@ -27057,8 +29169,8 @@ async function hydrateAvatarAvailability(scope, id) {
     const enabled = scope === 'organization' ? policy.enabled : policy.effective;
     // A project following the organization says so; one set for itself offers the way back.
     const inherited = scope === 'project' && policy.project === 'inherit';
-    box.innerHTML = `<div class="setting-row"><span class="setting-label">Avatārs ${policyTip(`Tasks whose forks act with their authorization. ${AVATAR_DISCLAIMER} ${scope === 'organization' ? 'Projects can override this.' : ''} Off, Avatārs stay tasks, but forks get no authorization from them.`)}</span>
-      <span class="setting-value"><input type="checkbox" class="toggle avatar-availability-toggle" aria-label="Avatārs"${enabled ? ' checked' : ''}>${inherited ? '<span class="setting-muted">Organization’s</span>' : ''}</span>
+    box.innerHTML = `<div class="setting-row"><span class="setting-label">Authorizers ${policyTip(`Tasks whose forks act with their authorization. ${AVATAR_DISCLAIMER} ${scope === 'organization' ? 'Projects can override this.' : ''} Off, Authorizers stay tasks, but forks get no authorization from them.`)}</span>
+      <span class="setting-value"><input type="checkbox" class="toggle avatar-availability-toggle" aria-label="Authorizers"${enabled ? ' checked' : ''}>${inherited ? '<span class="setting-muted">Organization’s</span>' : ''}</span>
       <span class="setting-actions">${scope === 'project' && !inherited ? '<button type="button" class="btn sm ghost avatar-availability-inherit">Use organization’s</button>' : ''}</span></div>`;
     const save = async (button, body) => {
       button.disabled = true;
@@ -27066,7 +29178,7 @@ async function hydrateAvatarAvailability(scope, id) {
         await api(url, { method: 'PUT', body: JSON.stringify(body) });
         await loadAvatars().catch(() => {});
         renderMain();
-        toast('Avatār availability saved');
+        toast('Authorizer availability saved');
       } catch (error) {
         button.disabled = false;
         if (button.type === 'checkbox') button.checked = enabled;
@@ -27328,6 +29440,24 @@ async function hydrateProjectServices(proj) {
   } catch (error) { if (renderIsCurrent()) paneError(box, error, () => hydrateProjectServices(proj)); }
 }
 
+// The Environment card's recipe as its fields show it.
+function environmentRecipe(box) {
+  const lines = (el) => el.value.split('\n').map((value) => value.trim()).filter(Boolean);
+  return {
+    image: box.querySelector('#environment-image').value.trim(),
+    setup: lines(box.querySelector('#environment-setup')),
+    install: Object.fromEntries([...box.querySelectorAll('[data-environment-install]')].map((field) => [field.dataset.environmentInstall, lines(field)])),
+    boot: lines(box.querySelector('#environment-boot')),
+    includeDocker: box.querySelector('#environment-docker').checked,
+  };
+}
+// What a save sends: the fields that changed since `loaded` (an emptied one clears it).
+function environmentChanges(loaded, now) {
+  const changes = Object.fromEntries(['image', 'setup', 'boot', 'includeDocker'].filter((key) => !sameJson(now[key], loaded[key])).map((key) => [key, now[key]]));
+  const install = Object.fromEntries([...new Set([...Object.keys(loaded.install), ...Object.keys(now.install)])]
+    .filter((name) => !sameJson(now.install[name] ?? [], loaded.install[name] ?? [])).map((name) => [name, now.install[name] ?? []]));
+  return Object.keys(install).length ? { ...changes, install } : changes;
+}
 async function hydrateProjectEnvironment(proj) {
   const box = $('#project-environment-box'); if (!box || S.projectId !== proj.id) return;
   const renderIsCurrent = beginAsyncElementRender(box);
@@ -27400,16 +29530,12 @@ async function hydrateProjectEnvironment(proj) {
         checkUnsaved(box);
       } catch (error) { toast(error.message, true); }
     });
+    // Saved: only what differs from the recipe as it loaded (install per repository).
+    const loadedRecipe = environmentRecipe(box);
     box.querySelector('#environment-save')?.addEventListener('click', async () => {
       try {
-        await api(`/api/projects/${proj.id}/environment`, { method: 'PUT', body: JSON.stringify({
-          image: box.querySelector('#environment-image').value.trim() || undefined,
-          setup: box.querySelector('#environment-setup').value.split('\n').map((value) => value.trim()).filter(Boolean),
-          install: Object.fromEntries([...box.querySelectorAll('[data-environment-install]')].map((field) =>
-            [field.dataset.environmentInstall, field.value.split('\n').map((value) => value.trim()).filter(Boolean)])),
-          boot: box.querySelector('#environment-boot').value.split('\n').map((value) => value.trim()).filter(Boolean),
-          includeDocker: box.querySelector('#environment-docker').checked,
-        }) }); toast('Environment recipe saved'); await hydrateProjectEnvironment(proj);
+        await api(`/api/projects/${proj.id}/environment`, { method: 'PATCH', body: JSON.stringify(environmentChanges(loadedRecipe, environmentRecipe(box))) });
+        toast('Environment recipe saved'); await hydrateProjectEnvironment(proj);
       } catch (error) { toast(error.message, true); }
     });
     box.querySelector('#environment-build')?.addEventListener('click', async () => {
@@ -28139,13 +30265,11 @@ function wireSettingsView(proj) {
   $('#main').querySelectorAll('[data-save]').forEach((b) =>
     b.addEventListener('click', async () => {
       const wf = b.dataset.save;
-      const sec = b.closest('[data-wf]');
-      const fields = wf === '__common__' ? commonSettingsFields('project')
-        : settingsFields(wf, 'project').filter((field) => !COMMON_DEFAULT_NAMES.has(field.name));
-      const values = collectForm(sec.querySelector('.wf-form'), fields);
+      const form = b.closest('[data-wf]').querySelector('.wf-form');
+      const fields = settingsFields(wf, 'project').filter((field) => !COMMON_DEFAULT_NAMES.has(field.name));
       try {
-        if (wf === '__common__') await saveCommonSettings('project', proj.id, undefined, fields.map((f) => f.name), values);
-        else await api(`/api/settings/project/${proj.id}/${wf}`, { method: 'PUT', body: JSON.stringify({ values }) });
+        await patchSettings(settingsUrl('project', proj.id, undefined, wf), changedSettings(form, fields));
+        rememberLoaded(form, fields);
         await loadProjects(); flashSaved(b);
       } catch (e) { toast(e.message, true); }
     }),
@@ -28379,7 +30503,7 @@ async function wireAppearanceCard() {
       const value = group.dataset.value || '';
       apply(value);
       try {
-        await api('/api/settings/global/appearance', { method: 'PUT', body: JSON.stringify({ values: { [key]: value } }) });
+        await patchSettings('/api/settings/global/appearance', { [key]: value });
         if (S.meta) S.meta[key] = value;
         toast(`${choices.find((choice) => choice.id === value)?.label || choices[0].label} ${noun}`);
       } catch (e) {
@@ -28418,7 +30542,7 @@ async function wireAppearanceCard() {
       current = icon;
       mark(icon);
       try {
-        await api('/api/settings/global/appearance', { method: 'PUT', body: JSON.stringify({ values: { icon } }) });
+        await patchSettings('/api/settings/global/appearance', { icon });
         refreshBrandAssets();
       } catch (e) {
         current = previous;
@@ -29180,7 +31304,9 @@ async function wirePaidLaunchCard() {
           individualProductId: box.querySelector('.paid-stripe-individual-product').value,
           teamProductId: box.querySelector('.paid-stripe-team-product').value,
         },
-        completedTasks: [...box.querySelectorAll('.paid-launch-task:checked')].map((input) => input.value),
+        // Ticks shown here, and those of steps this billing provider hides (kept).
+        completedTasks: [...box.querySelectorAll('.paid-launch-task:checked')].map((input) => input.value)
+          .concat((state.completedTasks || []).filter((id) => !(state.tasks || []).some((task) => task.id === id))),
       }) });
       toast('Paid launch saved');
       S.launch = await api('/api/launch');
@@ -29670,7 +31796,7 @@ function decidedByHtml(request) {
   return `<span class="task-sub">by ${who}</span>`;
 }
 
-// An Avatār called in to decide a request (the GET routes' `avatarDecision`,
+// An Authorizer called in to decide a request (the GET routes' `avatarDecision`,
 // src/platform/avatar-decisions.ts): one compact chip wherever the request shows —
 // deciding, what it decided and how far, or that it stopped and the request is
 // the people's again. It links the task it decides in; its reason is an ⓘ
@@ -29680,12 +31806,12 @@ function avatarDecisionHtml(decision, options) {
   const compact = !!options?.compact;
   const where = decision.num != null ? `#${decision.num}` : 'its task';
   let [label, tip] = ({
-    deciding: ['Avatār deciding…', `${where} is deciding. You can still answer.`],
-    approved: [compact ? 'Avatār approved' : 'Approved by the Avatār', `Decided in ${where}.`],
-    denied: [compact ? 'Avatār denied' : 'Denied by the Avatār', `Decided in ${where}.`],
+    deciding: ['Authorizer deciding…', `${where} is deciding. You can still answer.`],
+    approved: [compact ? 'Authorizer approved' : 'Approved by the Authorizer', `Decided in ${where}.`],
+    denied: [compact ? 'Authorizer denied' : 'Denied by the Authorizer', `Decided in ${where}.`],
     stopped: decision.stopped === 'failed'
-      ? ['Avatār couldn’t decide', `It couldn’t be called in${decision.error ? ` (${decision.error})` : ''}. It’s yours to decide.`]
-      : ['Avatār didn’t decide', `${where} ended without deciding. It’s yours to decide.`],
+      ? ['Authorizer couldn’t decide', `It couldn’t be called in${decision.error ? ` (${decision.error})` : ''}. It’s yours to decide.`]
+      : ['Authorizer didn’t decide', `${where} ended without deciding. It’s yours to decide.`],
   })[decision.state] || [];
   if (!label) return '';
   // Compact (a list's narrow row): the reason joins the tooltip instead of an ⓘ.
@@ -29697,7 +31823,7 @@ function avatarDecisionHtml(decision, options) {
     : `<span class="avatar-decision-link" title="${esc(tip)}">${text}</span>`;
   return ` <span class="avatar-decision" data-state="${esc(decision.state)}">${body}${decision.reason ? policyTip(decision.reason) : ''}</span>`;
 }
-// Who decided a settled request: the Avatār's chip when it was the Avatār, else "by <who>".
+// Who decided a settled request: the Authorizer's chip when it was the Authorizer, else "by <who>".
 function decisionHtml(request) {
   const decision = request.avatarDecision;
   // (Its row already says how far — "Allowed for this task" — so no scope twice.)
@@ -29708,6 +31834,16 @@ function decisionHtml(request) {
 // lives outside the row so a re-render of the approvals list keeps the choice.
 const credentialRequestBindings = new Map();
 
+// Whether an item reaches an agent in its environment, written as a turn starts
+// (an .env bag, an API key under its variable, an SSH key's file): vault-items.ts deliveredAtTurnStart.
+function turnDelivered(item) {
+  const fields = item?.fields || [];
+  if (item?.type === 'env') return fields.includes('env');
+  if (item?.type === 'api-key') return !!item.envVar && fields.includes('secret');
+  if (item?.type === 'ssh-key') return !!item.envVar && fields.includes('privateKey');
+  return false;
+}
+
 // A credential request's answers, each named by what it allows: [action, label,
 // what it does (its tooltip), class]. Least to most, then Deny; the usual one
 // (for the task that asked) is the primary button.
@@ -29716,7 +31852,9 @@ function credentialChoices(request, item) {
   const once = ({
     passkey: 'loads this passkey into the agent’s browser for one sign-in, up to 3 minutes.',
     session: 'signs the agent’s browser in to this site once; it stays signed in until the site ends the session.',
-  })[item?.type] || 'for this one use only.';
+  })[item?.type] || (request.mode !== 'reveal' && turnDelivered(item)
+    // Written into the agent's environment only as a turn starts (#1316).
+    ? 'for one turn of the agent: the next one it starts.' : 'for this one use only.');
   // A person's own item: "always" is for the asking person's tasks, never everyone's.
   const person = request.owner ? (request.requester?.name || 'this person') : '';
   return [
@@ -30120,7 +32258,7 @@ function connectionRows(connections, inTask = false) {
         ${attemptError ? `<p class="task-sub connection-attempt-error">Last sign-in: ${esc(attemptError)}</p>` : ''}
         ${open ? subTaskAskLine(c) : ''}
         <p class="task-sub">${c.reconnects && open ? 'The account keeps working meanwhile.' : c.ownerProjectId ? 'This project’s account: only its tasks use it.' : c.taskId ? 'This account may be used by the requesting task.' : 'Private until you share it with a project.'}</p>
-        ${own && !inTask && !c.reconnects ? `<details data-unsaved><summary>Project access</summary><p class="task-sub">Selected projects may run app actions using this account, within the permissions you granted at sign-in.</p>
+        ${own && !inTask && !c.reconnects ? `<details data-unsaved data-shared-elsewhere="${esc(JSON.stringify(c.projectIds.filter((id) => !projects.some((p) => p.id === id))))}"><summary>Project access</summary><p class="task-sub">Selected projects may run app actions using this account, within the permissions you granted at sign-in.</p>
           ${projects.map(p => `<label class="connection-project"><input type="checkbox" value="${esc(p.id)}" ${c.projectIds.includes(p.id) ? 'checked' : ''}> ${esc(p.name)}</label>`).join('')}
           <button type="button" class="btn sm" data-connection-action="access" data-unsaved-save>Save access</button></details>` : ''}
         <span data-connection-result role="status"></span>
@@ -30172,9 +32310,9 @@ function elicitationRows(cards, { history = false } = {}) {
       <div class="approval-request-main">${title}${form ? KarmaxMarkdown.renderForm(form, { key: `elicit-${card.id}`, live: may, values: S.elicitDrafts[card.id] || {}, note: may ? no : '' }) : ''}
       ${may ? '' : `<div class="approval-request-actions">${no}</div>`}</div></div>`;
   };
-  // Who answered: a person, the Avatār, or the account's policy (wiki features/mcp-elicitation § Answer policy).
+  // Who answered: a person, the Authorizer, or the account's policy (wiki features/mcp-elicitation § Answer policy).
   const done = (card) => card.decidedAs === 'auto' ? ['Approved automatically', 'done']
-    : card.decidedAs === 'avatar' ? [{ accepted: 'Approved by the Avatār', declined: 'Declined by the Avatār', cancelled: 'Cancelled by the Avatār' }[card.status] || card.status, card.status === 'accepted' ? 'done' : card.status === 'declined' ? 'failed' : '']
+    : card.decidedAs === 'avatar' ? [{ accepted: 'Approved by the Authorizer', declined: 'Declined by the Authorizer', cancelled: 'Cancelled by the Authorizer' }[card.status] || card.status, card.status === 'accepted' ? 'done' : card.status === 'declined' ? 'failed' : '']
     : ({ accepted: ['Accepted', 'done'], declined: ['Declined', 'failed'], cancelled: ['Cancelled', ''], expired: ['Expired', ''] }[card.status] || [card.status, '']);
   const historyHtml = settled.length ? `<div class="approval-history"><div class="section-h">Apps' questions</div>${settled.map((card) =>
     `<div class="approval-history-row">${card.decidedAs === 'avatar' && card.avatarDecision ? avatarDecisionHtml(card.avatarDecision) : `<span class="chip ${done(card)[1]}">${esc(done(card)[0])}</span>`}<span>${esc(card.source?.label || '')}: ${esc(String(card.message || '').replace(/[*_`#>]+/g, '').replace(/\s+/g, ' ').trim())}</span></div>`).join('')}</div>` : '';
@@ -30201,18 +32339,18 @@ function browserAskRow(card) {
 }
 
 // Who answers an app account's questions: its answer policy (wiki features/mcp-elicitation § Answer policy).
-const ELICITATION_POLICY_CHOICES = [['ask', 'Ask me'], ['avatar', 'Avatār decides'], ['auto', 'Approve automatically']];
+const ELICITATION_POLICY_CHOICES = [['ask', 'Ask me'], ['avatar', 'Authorizer decides'], ['auto', 'Approve automatically']];
 function elicitationPolicyTip(app) {
-  return `When ${app} asks to confirm something an agent does: Ask me — you answer on the task. Avatār decides — the project's Avatār answers for you, when it approves requests. Approve automatically — ${siteName()} says yes at once. Sign-ins, passwords, card numbers and personal details always come to you.`;
+  return `When ${app} asks to confirm something an agent does: Ask me — you answer on the task. Authorizer decides — the project's Authorizer answers for you, when it approves requests. Approve automatically — ${siteName()} says yes at once. Sign-ins, passwords, card numbers and personal details always come to you.`;
 }
 const ELICITATION_PERSON_ONLY = { url: 'it opens a page only you can use', secret: 'it asks for a secret', personal: 'it asks for personal details' };
-// On an open card: that the Avatār is deciding it, or that it came to the person although the account answers without them.
+// On an open card: that the Authorizer is deciding it, or that it came to the person although the account answers without them.
 function elicitationRouteChip(card) {
-  // Called in: the Avatār's own chip, linked to the task it decides in (src/platform/avatar-decisions.ts).
+  // Called in: the Authorizer's own chip, linked to the task it decides in (src/platform/avatar-decisions.ts).
   if (card.avatarDecision && (card.status === 'open' || ['approved', 'denied'].includes(card.avatarDecision.state))) return avatarDecisionHtml(card.avatarDecision);
   if (card.status !== 'open') return '';
   const app = card.source?.label || 'This app';
-  if (card.avatar) return ` <span class="chip" title="${esc(card.source?.kind === 'browser' ? 'You let your Avatār approve actions on this site. You can still answer.' : `${app}'s account lets the project's Avatār decide. You can still answer.`)}">Avatār deciding</span>`;
+  if (card.avatar) return ` <span class="chip" title="${esc(card.source?.kind === 'browser' ? 'You let your Authorizer approve actions on this site. You can still answer.' : `${app}'s account lets the project's Authorizer decide. You can still answer.`)}">Authorizer deciding</span>`;
   if (card.personOnly && card.policy && card.policy !== 'ask') return ` <span class="chip" title="${esc(`Never answered without you: ${ELICITATION_PERSON_ONLY[card.personOnly] || 'only you can answer it'}.`)}">Needs you</span>`;
   return '';
 }
@@ -30273,6 +32411,13 @@ function ignoreRequestButton(attribute) {
 }
 
 /** Distinct names for a person's accounts of one app: its name, then when each was connected. */
+// The projects an account is shared with, as its Project access list now says:
+// those ticked, and those the list cannot show (a project you can no longer
+// see), which a save keeps instead of unsharing.
+function connectionShares(root) {
+  const ticked = [...root.querySelectorAll('.connection-project input:checked')].map((input) => input.value);
+  return [...new Set([...ticked, ...JSON.parse(root.querySelector('[data-shared-elsewhere]')?.dataset.sharedElsewhere || '[]')])];
+}
 function connectionAccountNames(accounts) {
   const when = (a, time) => new Date(a.createdAt).toLocaleString(undefined, { month: 'short', day: 'numeric', ...(time ? { hour: 'numeric', minute: '2-digit' } : {}) });
   const named = accounts.map(a => accounts.some(b => b !== a && b.label === a.label) ? `${a.label} · ${when(a, false)}` : a.label);
@@ -30338,7 +32483,7 @@ function wireConnectionActions(root, organizationId, refresh, query) {
           button.hidden = true;
         } else { popup?.close(); await refresh(); }
       } else {
-        const body = action === 'access' ? { projectIds: [...row.querySelectorAll('input:checked')].map(input => input.value) } : {};
+        const body = action === 'access' ? { projectIds: connectionShares(row) } : {};
         await api(`/api/connections/${encodeURIComponent(id)}/${action}${oq}`, { method: action === 'access' ? 'PUT' : 'POST', body: JSON.stringify(body) });
         if (action === 'dismiss') toast('Request ignored');
         await refresh();
@@ -30492,7 +32637,7 @@ async function hydratePersonalBrowser(card) {
       <span class="setting-label mono" title="${esc(site)}">${esc(site)}</span>
       <span class="setting-value"><select class="personal-select" data-site="${esc(site)}" data-site-access aria-label="${esc(`Agents on ${site}`)}">
         <option value="allowed"${rule.access === 'allowed' ? ' selected' : ''}>Allowed</option><option value="blocked"${rule.access === 'blocked' ? ' selected' : ''}>Blocked</option></select>
-        ${toggle(site, 'approvals', rule.approvals === 'avatar', 'A', 'My Avatār approves sending, buying, deleting and account changes here')}
+        ${toggle(site, 'approvals', rule.approvals === 'avatar', 'A', 'Your Authorizer approves sending, buying, deleting and account changes here (else you do)')}
         ${toggle(site, 'downloads', !!rule.downloads, '↓', 'Allow downloads from this site')}
         ${toggle(site, 'uploads', !!rule.uploads, '↑', 'Let agents upload files here without asking')}</span>
       <span class="setting-actions"><button type="button" class="icon-btn" data-site-forget="${esc(site)}" aria-label="${esc(`Forget ${site}`)}" title="Forget: agents ask again">×</button></span>
@@ -30642,7 +32787,7 @@ async function openConnectorEditor(query, changed, app, existing, ownerProjectId
     event.currentTarget.disabled = true;
     try {
       const inputs = [...dialog.querySelectorAll('.connection-project input')];
-      if (inputs.length) connection = await api(`/api/connections/${encodeURIComponent(connection.id)}/access${scope.query}`, { method: 'PUT', body: JSON.stringify({ projectIds: inputs.filter(input => input.checked).map(input => input.value) }) });
+      if (inputs.length) connection = await api(`/api/connections/${encodeURIComponent(connection.id)}/access${scope.query}`, { method: 'PUT', body: JSON.stringify({ projectIds: connectionShares(dialog) }) });
       if (scope.projectId && !connection.projectIds.includes(scope.projectId)) throw new Error('Share this account with this project before selecting it.');
       await changed({ ...connection, id: `composio:${connection.id}`, enabled: true, connected: true, connector: connection });
       dialog.close();
@@ -31775,20 +33920,26 @@ async function hydrateReviewRoute(scope, projectId, organizationId) {
   const renderIsCurrent = beginAsyncElementRender(box);
   const fields = agentRouteSettingsFields(scope);
   if (!fields.length) { box.innerHTML = ''; return; }
-  let own = {};
-  let inherited = {};
+  let own, inherited;
   try {
     const orgQuery = organizationId ? `?organizationId=${encodeURIComponent(organizationId)}` : '';
     const d = await api(`/api/defaults/${projectId || 'global'}/software-dev${orgQuery}`);
     own = d[scope].own;
     inherited = d[scope].inherited;
-  } catch {}
+  } catch (error) {
+    if (renderIsCurrent()) {
+      box.innerHTML = '<div class="wf-form parameter-fields"></div>';
+      settingsLoadFailed(box.firstChild, error, () => hydrateReviewRoute(scope, projectId, organizationId));
+    }
+    return;
+  }
   if (!renderIsCurrent()) return;
   // Saved by the card's "Save task defaults" (wireTaskDefaultsSave).
   box.innerHTML = `<div class="wf-form parameter-fields">${renderFields(fields, own, inherited)}</div>`;
   box.dataset.mcpScope = mcpScope(projectId || null, organizationId);
   wireAgentFields(box, { projectId, organizationId, inheritedAuthority: () => taskDefaultsAuthority(scope) });
   wireFieldResets(box, fields);
+  rememberLoaded(box.querySelector('.wf-form'), fields);
 }
 
 // The organization's logins and API keys, one row each (#cred-editor-global in
@@ -31868,18 +34019,11 @@ function wireGlobalSettings(organizationId) {
   $('#main').querySelectorAll('[data-save]').forEach((b) =>
     b.addEventListener('click', async () => {
       const wf = b.dataset.save;
-      const sec = b.closest('[data-wf]');
-      const fields = wf === '__common__' ? commonSettingsFields('global')
-        : settingsFields(wf, 'global').filter((field) => !COMMON_DEFAULT_NAMES.has(field.name));
-      const values = collectForm(sec.querySelector('.wf-form'), fields);
+      const form = b.closest('[data-wf]').querySelector('.wf-form');
+      const fields = settingsFields(wf, 'global').filter((field) => !COMMON_DEFAULT_NAMES.has(field.name));
       try {
-        if (wf === '__common__') {
-          await saveCommonSettings('global', undefined, organizationId, fields.map((f) => f.name), values);
-        } else {
-          const endpoint = organizationId && wf !== 'agent-queue'
-            ? `/api/organizations/${organizationId}/settings/${wf}` : `/api/settings/global/${wf}`;
-          await api(endpoint, { method: 'PUT', body: JSON.stringify({ values }) });
-        }
+        await patchSettings(settingsUrl('global', undefined, organizationId, wf), changedSettings(form, fields));
+        rememberLoaded(form, fields);
         flashSaved(b);
       } catch (e) { toast(e.message, true); }
     }),
@@ -31962,6 +34106,7 @@ function inboxRowLabel(item) {
     if (item.subject.hibernateAt) return `Out of credits — ${computers} hibernate ${new Date(item.subject.hibernateAt).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}`;
     return item.subject.trial ? 'Free trial over — choose a plan' : `Out of credits — renew ${new Date(item.subject.renewsAt).toLocaleDateString()}`;
   }
+  if (item.subject?.kind === 'billing') return `Payment failed — pay by ${new Date(item.subject.graceEndsAt).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}`;
   if (item.subject?.kind === 'storage') return item.subject.stage === 'deleted'
     ? 'Stored data deleted to fit the limit'
     : `Over the storage limit — free space by ${new Date(item.subject.deleteAt).toLocaleDateString()}`;
@@ -31977,6 +34122,7 @@ function inboxTitle(item, fallback = item.kind) {
   if (item.subject?.kind === 'credential') return `${item.subject.provider}:${item.subject.account}`;
   if (item.subject?.kind === 'storage') return `Storage · ${formatBytes(item.subject.retainedBytes)} of ${formatBytes(item.subject.quotaBytes)}`;
   if (item.subject?.kind === 'compute') return `${siteName()} credits · $${(item.subject.usedMicros / 1e6).toFixed(2)} of $${(item.subject.creditMicros / 1e6).toFixed(2)}`;
+  if (item.subject?.kind === 'billing') return `Plan & billing · ${item.subject.stops} stop${/ and |s$/.test(item.subject.stops) ? '' : 's'} unless paid`;
   if (item.subject?.kind === 'service-limit') return item.subject.level === 'failed' ? `${item.subject.serviceName} · ${item.subject.error}`
     : `${item.subject.serviceName} · ${item.subject.label} ${limitAmount(item.subject.used, item.subject.unit)} of ${limitAmount(item.subject.limit, item.subject.unit, true)}`;
   return item.task?.title || item.resource?.name || fallback;
@@ -32070,6 +34216,7 @@ function nativeRecognitionClass() {
   const plugin = nativePlugin('SpeechRecognition');
   if (!plugin) return null;
   return class NativeSpeechRecognition {
+    static native = true;
     constructor() { this.lang = 'en-US'; this.interimResults = true; this.continuous = false; this.onresult = this.onerror = this.onend = null; this.listeners = []; }
     start() {
       this.run().catch((error) => {
@@ -32108,16 +34255,22 @@ function nativeRecognitionClass() {
 }
 
 // ── dictation on the server (wiki features/push-and-voice § Server-side dictation)
-// Where neither the app nor the browser recognizes speech (the desktop app's
-// Electron, Firefox), the microphone is recorded here and each phrase, cut at a
-// pause, is sent to POST /api/speech/transcriptions, which answers its words on
-// the organization's credit. Same SpeechRecognition interface, so dictation
-// (toggleDictation) is the same code: each phrase's words arrive as a final
-// result, in the order spoken, while "…" by the mic says one is on its way.
+// On Android (Chrome, any browser or WebView, the phone app), and where neither
+// the app nor the browser recognizes speech (the desktop app's Electron,
+// Firefox), the microphone is recorded here and each phrase, cut at a pause, is
+// sent to POST /api/speech/transcriptions, which answers its words on the
+// organization's credit (dictationEngineOrder says which, and why). Same
+// SpeechRecognition interface, so dictation (toggleDictation) is the same code:
+// each phrase's words arrive as a final result, in the order spoken, while "…"
+// by the mic says one is on its way.
 const SERVER_SPEECH = {
   frameMs: 50,
-  /** Silence that ends a phrase: a breath between words is shorter. */
-  pauseMs: 700,
+  /** Silence that ends a phrase: a breath between words is shorter. 500 ms, as
+   * voice agents end a turn (OpenAI's realtime VAD; AssemblyAI's streaming 400 ms
+   * when sure): words show ~0.2 s sooner than at 700 ms (measured on a throttled
+   * phone, tests/server-dictation.browser.test.ts § latency), at the cost of a
+   * longer mid-sentence pause sometimes ending a phrase (its own capital and stop). */
+  pauseMs: 500,
   /** Less voice than this is a click or a cough, not sent. */
   minVoiceMs: 250,
   /** A phrase never runs past this (the server takes ≤ 30 s). */
@@ -32136,6 +34289,9 @@ const SERVER_SPEECH = {
   maxRetryMs: 15_000,
   /** Offline, a phrase waits for the browser's "online", checking again this often. */
   offlineCheckMs: 5_000,
+  /** Where there is another recognizer to hand over to: this many 5xx answers in a row
+   * for one phrase (1 + 2 + 4 s of waiting) mean transcription is down, not busy. */
+  downAfter: 4,
 };
 function serverRecognitionClass() {
   if (typeof window === 'undefined' || !S.meta?.serverDictation || !S.organizationId) return null;
@@ -32153,11 +34309,20 @@ class ServerSpeechRecognition {
     /** Called with false while phrases cannot be sent (offline, a dropped request), true once one is. */
     this.onconnection = null;
     this.onspeechstart = null;
+    /** Set where dictation has another recognizer to go on with (Chrome on
+     * Android): a refusal (402, 409) or transcription down (SERVER_SPEECH.downAfter)
+     * then ends this one with the error `unusable` ({reason: credit | setup | down,
+     * lost: phrases said but not transcribed}) instead of a message, and `ready`
+     * (serverDictationReadiness: null, or why it would be refused) is awaited
+     * before any phrase is sent, so a refusal usually comes before anything is said. */
+    this.fallback = false;
+    this.ready = null;
     this.results = []; this.queue = []; this.segment = null; this.listening = false; this.ended = false; this.failed = false;
     this.wakers = new Set();
   }
   start() {
     this.listening = true;
+    this.ready?.then((reason) => { if (reason) this.unusable(reason); });
     this.run().catch((error) => this.fail(error?.error || (/NotAllowed|Security/.test(error?.name) ? 'not-allowed'
       : /NotFound|NotReadable|Overconstrained|Abort/.test(error?.name) ? 'audio-capture' : 'service'), error?.message));
   }
@@ -32228,6 +34393,8 @@ class ServerSpeechRecognition {
     this.queue.push(entry);
     this.onpending?.(this.queue.length);
     const language = encodeURIComponent(String(this.lang || '').split('-')[0] || 'en');
+    if (this.ready) await this.ready;
+    let serverErrors = 0;
     for (let attempt = 0; !this.failed; attempt++) {
       if (navigator.onLine === false) {
         this.connection(false);
@@ -32250,6 +34417,8 @@ class ServerSpeechRecognition {
       }
       this.connection(true);
       if (response.ok) { entry.text = String(body.text || '').trim(); break; }
+      if (this.fallback && (response.status === 402 || response.status === 409)) { this.unusable(response.status === 402 ? 'credit' : 'setup'); break; }
+      if (this.fallback && response.status >= 500 && ++serverErrors >= SERVER_SPEECH.downAfter) { this.unusable('down'); break; }
       if (response.status === 429 || response.status >= 500) { await this.wait(response.status === 429 ? retryAfterMs(response) ?? backoff : backoff); continue; }
       this.fail('service', { 402: 'Out of credits to dictate.', 409: 'Dictation isn’t set up here.' }[response.status] || 'Dictation failed: try again.');
     }
@@ -32275,11 +34444,18 @@ class ServerSpeechRecognition {
       this.wakers.add(done);
     });
   }
+  /** Transcription cannot be used (`reason`): dictation goes on with another recognizer.
+   * What was said but not yet transcribed is counted, so the person can be told. */
+  unusable(reason) {
+    if (this.failed) return;
+    const lost = this.queue.filter((entry) => !entry.done).length + ((this.segment?.voicedMs ?? 0) >= SERVER_SPEECH.minVoiceMs ? 1 : 0);
+    this.fail('unusable', '', { reason, lost });
+  }
   /** A refusal ends dictation, with one message. */
-  fail(error, message) {
+  fail(error, message, detail) {
     if (this.failed) return;
     this.failed = true;
-    this.onerror?.({ error, message });
+    this.onerror?.({ error, message, ...detail });
     this.stop();
     for (const wake of this.wakers) wake(); // phrases still waiting to be sent go too (a Set may lose entries as it is iterated)
   }
@@ -32314,12 +34490,56 @@ class ServerSpeechRecognition {
 // sending. One field listens at a time; a second tap, the browser's end of
 // speech, typing or Esc stops it. Absent where the browser has no recognition.
 // Any prompt field gets one with micButtonHtml(key) in its `.prompt-attach-row`.
-function speechRecognitionClass() {
-  if (typeof window === 'undefined') return null;
-  // In the phone app the platform's recognizer (the Android WebView has none of
-  // its own); where there is none (the desktop app, Firefox), the server's.
-  if (nativeApp()) return nativeRecognitionClass() || serverRecognitionClass();
-  return window.SpeechRecognition || window.webkitSpeechRecognition || serverRecognitionClass();
+//
+// Which recognizer (wiki features/push-and-voice § Which recognizer), in order
+// of preference; the next one takes over for the session when the first cannot
+// be used. On Android, tavya's own (the server's): Android's recognizer, behind
+// Chrome's Web Speech and the phone app's plugin alike, ends at every pause and
+// plays its start tone at each restart, which no page or app may silence — a
+// tone every few seconds while someone stops to think (owner, 2026-12-10). It
+// costs the organization's credit (~$0.30 an hour of speech) and shows words a
+// phrase at a time. Elsewhere the platform's (the app's plugin, the browser's
+// Web Speech: free, words as they are said), and the server's only where there
+// is none (the desktop app's Electron, Firefox). `serverDown`: transcription
+// failed this page's last session, so it goes last for a while.
+function dictationEngineOrder({ android, native, browser, server, serverDown }) {
+  return (android && !serverDown ? [server, native, browser] : [native, browser, server]).filter(Boolean);
+}
+// Android, by the User-Agent Client Hints first: Chrome's "desktop site" sends
+// a Linux user agent but still says Android there. The user agent otherwise
+// (Firefox, Samsung Internet without hints, a WebView).
+function androidDevice(nav = typeof navigator === 'undefined' ? null : navigator) {
+  const platform = nav?.userAgentData?.platform;
+  if (typeof platform === 'string' && platform) return platform === 'Android';
+  return /\bAndroid\b/i.test(nav?.userAgent || '');
+}
+// After transcription was down (provider failing past retries), the next taps
+// go straight to the other recognizer for this long instead of losing words again.
+const SERVER_DICTATION_DOWN_MS = 10 * 60_000;
+let serverDictationDownUntil = 0;
+function dictationEngines() {
+  if (typeof window === 'undefined') return [];
+  // The phone app's WebView has no Web Speech of its own: its plugin is the platform's.
+  return dictationEngineOrder({ android: androidDevice(), native: nativeRecognitionClass(), server: serverRecognitionClass(),
+    browser: nativeApp() ? null : window.SpeechRecognition || window.webkitSpeechRecognition || null,
+    serverDown: Date.now() < serverDictationDownUntil });
+}
+function speechRecognitionClass() { return dictationEngines()[0] || null; }
+// Would a phrase be transcribed now (GET /api/speech/transcriptions)? null when
+// it would, or when that cannot be told quickly (offline: phrases wait, as
+// always); else why not: 'credit' or 'setup'. Asked as the mic starts, while it records.
+async function serverDictationReadiness() {
+  try {
+    const response = await fetch(`/api/speech/transcriptions?organizationId=${encodeURIComponent(S.organizationId)}`, { signal: AbortSignal.timeout(3_000),
+      headers: { ...(S.token ? { authorization: `Bearer ${S.token}` } : {}), ...(S.clientId ? { 'x-tavya-client': S.clientId } : {}) } });
+    const body = response.ok ? await response.json() : null;
+    return body?.ready === false && (body.reason === 'credit' || body.reason === 'setup') ? body.reason : null;
+  } catch { return null; }
+}
+// The one notice when tavya's transcription hands over to the platform's recognizer.
+function dictationHandoverText(reason, lost, native) {
+  const other = `your ${native ? 'phone' : 'browser'}’s dictation`;
+  return `${reason === 'credit' ? `Out of credits: using ${other}.` : `Using ${other} for now.`}${lost ? ' Say your last words again.' : ''}`;
 }
 function micButtonHtml(key) {
   if (typeof speechRecognitionClass() !== 'function') return '';
@@ -32377,7 +34597,7 @@ function beforeStopPhrase(text) {
 // Chrome on Android repeats earlier words in each result of a continuous
 // session, so there each sentence is a recognizer of its own.
 function continuousDictation(Recognition) {
-  return !!nativePlugin('SpeechRecognition') || Recognition === ServerSpeechRecognition || !/Android/i.test(navigator.userAgent || '');
+  return !!Recognition?.native || Recognition === ServerSpeechRecognition || !androidDevice();
 }
 function joinHeard(...parts) {
   return parts.reduce((text, part) => (!part ? text : !text || /\s$/.test(text) || /^\s/.test(part) ? text + part : `${text} ${part}`), '').trim();
@@ -32385,9 +34605,10 @@ function joinHeard(...parts) {
 function toggleDictation(key) {
   if (S.dictation?.key === key) return stopDictation();
   stopDictation();
-  const Recognition = speechRecognitionClass();
+  // The recognizer, and the one that takes over when it cannot be used (dictationEngineOrder).
+  const engines = dictationEngines();
   const { field } = micField(key);
-  if (!Recognition || !field || field.disabled) return;
+  if (!engines.length || !field || field.disabled) return;
   window.speechSynthesis?.cancel(); // never transcribe our own voice
   // Words go where the caret was, replacing any selection, spaced from their neighbours.
   const value = field.value, start = field.selectionStart ?? value.length, end = field.selectionEnd ?? value.length;
@@ -32395,8 +34616,8 @@ function toggleDictation(key) {
   // `said`: what earlier recognizers heard; `written`: the field as dictation last left it.
   // `retries`: recognizers in a row that ended at once with nothing heard;
   // `offlineSince`: when the connection was lost (0 while it works); `waiting`: for "online".
-  const state = { key, recognition: null, placeholder: field.placeholder, heard: '', said: '', written: value, silence: null, stopping: null,
-    retries: 0, restart: null, offlineSince: 0, notice: null, waiting: false, resume: null };
+  const state = { key, recognition: null, Recognition: engines[0], placeholder: field.placeholder, heard: '', said: '', written: value, silence: null, stopping: null,
+    retries: 0, restart: null, offlineSince: 0, notice: null, waiting: false, resume: null, readiness: null };
   S.dictation = state;
   // The field changed under dictation (sent, cleared, a form closed): it is no longer ours to write.
   const ours = () => { const target = micField(key).field; return target && !target.disabled && target.value === state.written ? target : null; };
@@ -32436,16 +34657,23 @@ function toggleDictation(key) {
   const listen = () => {
     if (S.dictation !== state) return;
     state.waiting = false;
+    const Recognition = state.Recognition;
     const recognition = new Recognition();
+    const next = engines[engines.indexOf(Recognition) + 1];
     const startedAt = Date.now();
     let session = '', fatal = false, lostConnection = false;
     recognition.lang = document.documentElement.lang || navigator.language || 'en-US';
     recognition.interimResults = true;
     recognition.continuous = continuousDictation(Recognition);
     // The server's recognizer: "…" by the mic while a phrase is on its way…
-    recognition.onpending = (count) => micField(key).button?.classList.toggle('transcribing', count > 0);
+    recognition.onpending = (count) => { if (state.recognition === recognition) micField(key).button?.classList.toggle('transcribing', count > 0); };
     // …and whether phrases can be sent; while they cannot, it records on and sends them later.
-    recognition.onconnection = (ok) => (ok ? connected() : disconnected());
+    recognition.onconnection = (ok) => { if (state.recognition === recognition) (ok ? connected : disconnected)(); };
+    // Where another recognizer can take over, the server's says when it cannot be used, before anything is sent if it can.
+    if (Recognition === ServerSpeechRecognition && next) {
+      recognition.fallback = true;
+      recognition.ready = state.readiness ||= serverDictationReadiness();
+    }
     // Someone speaking is not a mic left on, even before their words come back.
     recognition.onspeechstart = quiet;
     recognition.onresult = (event) => {
@@ -32468,9 +34696,25 @@ function toggleDictation(key) {
       // dictating: the next recognizer follows. Anything else ends it.
       if (event.error === 'no-speech' || event.error === 'aborted') return;
       if (event.error === 'network') { lostConnection = true; disconnected(); return; }
+      // tavya's transcription cannot be used (out of credits, not set up, down):
+      // dictation goes on at once with the platform's recognizer, said once.
+      // In the app, a WebView refused the microphone (an app built before it declared
+      // MODIFY_AUDIO_SETTINGS) while the app's own recognizer has its permission:
+      // that one goes on, unannounced, as nothing was recorded yet.
+      const appMicRefused = event.error === 'not-allowed' && Recognition === ServerSpeechRecognition && next?.native;
+      if ((event.error === 'unusable' || appMicRefused) && next && state.recognition === recognition && S.dictation === state) {
+        if (event.reason === 'down') serverDictationDownUntil = Date.now() + SERVER_DICTATION_DOWN_MS;
+        state.said = joinHeard(state.said, session);
+        state.Recognition = next;
+        connected();
+        micField(key).button?.classList.remove('transcribing');
+        if (!appMicRefused) toast(dictationHandoverText(event.reason, event.lost, !!next.native), false, event.reason === 'credit' ? setupFix('Out of credits') : undefined);
+        return listen();
+      }
       fatal = true;
-      const blocked = nativePlugin('SpeechRecognition') ? `Allow the microphone and speech recognition for ${siteName()} in your phone’s settings to dictate.`
-        : desktopShell() ? `Allow the microphone for ${siteName()} in your computer’s settings to dictate.` : 'Allow the microphone for this site to dictate.';
+      const blocked = Recognition.native ? `Allow the microphone and speech recognition for ${siteName()} in your phone’s settings to dictate.`
+        : desktopShell() ? `Allow the microphone for ${siteName()} in your computer’s settings to dictate.`
+        : nativeApp() ? `Allow the microphone for ${siteName()} in your phone’s settings to dictate.` : 'Allow the microphone for this site to dictate.';
       const message = { 'not-allowed': blocked, 'service-not-allowed': blocked,
         'audio-capture': 'No microphone found.', service: event.message }[event.error];
       if (message) toast(message, true);
@@ -32487,7 +34731,7 @@ function toggleDictation(key) {
       // Offline: the next recognizer waits for the connection (each start would beep, on a phone).
       if (lostConnection && navigator.onLine === false) { state.waiting = true; clearTimeout(state.silence); return; }
       // Android's own recognizer is busy for a moment after it ends; a browser's starts again at once.
-      const wait = Math.max(nativePlugin('SpeechRecognition') ? 250 : 0, DICTATION_RETRY_MS[Math.min(state.retries, DICTATION_RETRY_MS.length - 1)]);
+      const wait = Math.max(Recognition.native ? 250 : 0, DICTATION_RETRY_MS[Math.min(state.retries, DICTATION_RETRY_MS.length - 1)]);
       if (!wait) return listen();
       state.restart = setTimeout(() => { if (S.dictation === state && state.recognition === recognition) listen(); }, wait);
     };
@@ -33194,7 +35438,7 @@ function markInboxItemRead(item) {
 function inboxItemRoute(item) {
   if (item?.subject?.kind === 'credential') return `${globalRoute('organization', organizationById(item.organizationId))}#settings-agents`;
   if (item?.subject?.kind === 'storage') return `${globalRoute('organization', organizationById(item.organizationId))}#settings-storage`;
-  if (item?.subject?.kind === 'compute') return `${globalRoute('organization', organizationById(item.organizationId))}#settings-plan`;
+  if (item?.subject?.kind === 'compute' || item?.subject?.kind === 'billing') return `${globalRoute('organization', organizationById(item.organizationId))}#settings-plan`;
   if (item?.subject?.kind === 'service-limit') return `${installationRoute()}#installation-limits`;
   const project = item?.task && projectById(item.task.projectId);
   if (!project) return null;
@@ -33363,14 +35607,14 @@ function profileWalkthroughRow(userId) {
 const PERSONAL_VISIBILITY = [['organization', 'Visible to my organizations', 'Other members’ tasks see its name, sites and that it is yours (never the secret), and may ask you for it.'],
   ['private', 'Only my tasks', 'Nobody else’s task sees it at all.']];
 const PERSONAL_OWN_TASKS = [['allow', 'My tasks: allow', 'Your own tasks use it without asking.'], ['ask', 'My tasks: ask', 'Your own tasks ask first, too.']];
-const PERSONAL_DECIDES = [['me', 'I decide', 'Requests come to you.'], ['avatar', 'My Avatār decides', 'Requests go to the Avatār you chose below for that organization (you can still answer). Without one, they come to you.']];
+const PERSONAL_DECIDES = [['me', 'I decide', 'Requests come to you.'], ['avatar', 'My Authorizer decides', 'Requests go to the Authorizer you chose below for that organization (you can still answer). Without one, they come to you.']];
 // The card's other sections: [id, heading, tip, hydrate(card)], each shown
 // once its kind defines its hydrate function (a function declaration, so it
 // may live beside its kind's other console code): it fills `.personal-<id>`.
 function personalSections() {
   // (`typeof` of a name nothing declares is 'undefined', never an error.)
   return [
-    ['cards', 'Cards', 'Payment cards of your own. Your tasks spend within each task’s budget as you choose; anyone else’s task asks you (or your Avatār) for every payment, within the card’s limit.',
+    ['cards', 'Cards', 'Payment cards of your own. Your tasks spend within each task’s budget as you choose; anyone else’s task asks you (or your Authorizer) for every payment, within the card’s limit.',
       typeof hydratePersonalCards === 'function' ? hydratePersonalCards : undefined],
     ['apps', 'Apps', 'Your own app accounts (MCP or Composio), in each organization where you connected them.',
       typeof hydratePersonalApps === 'function' ? hydratePersonalApps : undefined],
@@ -33420,7 +35664,7 @@ function personalCard() {
     ${personalSections().map(([id, heading, tip]) => `<div class="personal-section" data-personal="${esc(id)}">
       <div class="section-sub">${esc(heading)} ${policyTip(tip)}</div><div class="setting-rows ruled personal-${esc(id)}">Loading…</div></div>`).join('')}
     <div class="personal-section" data-personal="avatars">
-      <div class="section-sub">My Avatār ${policyTip('Where an item says “My Avatār decides”, this Avatār answers requests for it in that organization. Only your own Avatārs that can review can be chosen.')}</div>
+      <div class="section-sub">My Authorizer ${policyTip('An agent that approves requests for you, where you switch it on: items set to “My Authorizer decides” in that organization. Only your own Authorizers that can review can be chosen.')}</div>
       <div class="setting-rows personal-avatars">Loading…</div>
     </div>
   </div>`;
@@ -33484,9 +35728,9 @@ async function hydratePersonalAvatars() {
   catch (error) { box.innerHTML = `<div class="setting-muted">${esc(plainError(error.message))}</div>`; return; }
   box.innerHTML = organizations.length ? organizations.map((org) => `<div class="setting-row">
     <span class="setting-label">${esc(org.name)}</span>
-    <span class="setting-value">${org.candidates.length ? `<select class="personal-select" data-avatar-org="${esc(org.organizationId)}" aria-label="${esc(`Avatār deciding for you in ${org.name}`)}">
+    <span class="setting-value">${org.candidates.length ? `<select class="personal-select" data-avatar-org="${esc(org.organizationId)}" aria-label="${esc(`Authorizer deciding for you in ${org.name}`)}">
       <option value="">None: ask me</option>${org.candidates.map((candidate) => `<option value="${esc(candidate.id)}"${candidate.id === org.avatarId ? ' selected' : ''}>${esc(candidate.name)}${candidate.num != null ? ` #${candidate.num}` : ''}</option>`).join('')}
-    </select>` : `<span class="setting-muted" title="Save a task as an Avatār that can be forked as a Reviewer, then choose it here.">No Avatār of yours yet</span>`}</span>
+    </select>` : `<span class="setting-muted" title="Save a task as an Authorizer that can be forked as a Reviewer, then choose it here.">No Authorizer of yours yet</span>`}</span>
   </div>`).join('') : '<div class="queue-empty">No organizations yet.</div>';
   box.querySelectorAll('select[data-avatar-org]').forEach((select) => select.addEventListener('change', async () => {
     select.disabled = true;
@@ -33761,7 +36005,8 @@ function wireNotificationsCard() {
         const field = `${behaviour}Urgencies`;
         const levels = Object.fromEntries(URGENCY_LEVELS.map((key) => [key, behaviour === 'email' ? prefs.emailUrgencies?.[key] ?? prefs.email : !!prefs.pushUrgencies?.[key]]));
         levels[level] = box.checked;
-        const saved = await api(`/api/inbox/preferences?organizationId=${encodeURIComponent(organizationId)}`, { method: 'PUT', body: JSON.stringify({ ...prefs, [field]: levels }) });
+        // Only the field this switch changes: the server keeps the rest.
+        const saved = await api(`/api/inbox/preferences?organizationId=${encodeURIComponent(organizationId)}`, { method: 'PUT', body: JSON.stringify({ [field]: levels }) });
         if (S.organizationId === organizationId) S.deliveryPreferences = saved;
       } catch (error) { box.checked = !box.checked; toast(error.message, true); }
       finally { boxes.forEach((input) => input.disabled = false); }
@@ -34584,7 +36829,7 @@ function serviceLimitEditorMarkup(view, service) {
   return `<div class="limits-editor" data-limits-editor="${esc(service.id)}" data-unsaved>
     ${field('Plan', `<input data-plan maxlength="60" value="${esc(service.planSource === 'entered' ? service.plan : '')}" placeholder="${esc(service.planSource !== 'entered' && service.plan ? service.plan : 'Plan name')}">`)}
     ${limits}${cloudflare}${organization}
-    ${field('Link', `<input type="url" data-link value="" placeholder="${esc(service.link?.url || 'https://…')}">`, 'The provider page that ↗ opens, such as its plans or billing.')}
+    ${field('Link', `<input type="url" data-link value="${esc(service.linkSource === 'entered' ? service.link.url : '')}" placeholder="${esc(service.linkSource === 'entered' ? 'https://…' : service.link?.url || 'https://…')}">`, 'The provider page that ↗ opens, such as its plans or billing.')}
     <div class="limits-editor-actions"><button type="button" class="btn sm primary" data-limits-save data-unsaved-save>Save</button>
       <button type="button" class="btn sm" data-limits-reset title="Use the published plan, limits and link">Reset</button>
       <button type="button" class="btn sm" data-limits-cancel>Cancel</button></div>
@@ -34704,6 +36949,9 @@ function managedComputeMarkup(view, extra = '') {
 // tavya's included model (wiki features/included-model): one OpenRouter
 // account, a key per organization, charged to the compute credit.
 function includedModelRow(settings) {
+  if (settings?.loadError) return `<div class="computer-providers included-model"><div class="computer-provider"><b>Included model</b>
+    <span class="setting-muted" title="${esc(settings.loadError.message || '')}">Couldn’t load</span><span class="label-row-fill"></span>
+    <button class="btn sm included-model-retry" type="button">Retry</button></div></div>`;
   const money = (micros) => `$${(Number(micros || 0) / 1e6).toFixed(2)}`;
   const state = !settings ? null : settings.enabled && settings.keyConfigured ? ['On', 'done'] : ['Off', ''];
   return `<div class="computer-providers included-model"><div class="computer-provider"><b>Included model</b>
@@ -34985,7 +37233,8 @@ async function wireManagedComputeCard() {
   catch (error) { if (card.isConnected) paneError(card, error, () => wireManagedComputeCard()); return; }
   // The included model shares the compute credit: its row sits beside the computers.
   const [included, gateways, generationProviders] = await Promise.all([
-    api('/api/settings/included-model').then((value) => value.settings, () => undefined),
+    // Not loaded is not "not connected": its dialog would save defaults over it.
+    api('/api/settings/included-model').then((value) => value.settings, (error) => ({ loadError: error })),
     api('/api/settings/model-gateways').then((value) => value.gateways || [], () => undefined),
     api('/api/settings/generation-providers').then((value) => value.providers || [], () => undefined)]);
   if (!card.isConnected) return;
@@ -35002,6 +37251,7 @@ async function wireManagedComputeCard() {
     });
   });
   card.querySelector('.included-model-edit')?.addEventListener('click', () => openIncludedModelDialog(included, wireManagedComputeCard));
+  card.querySelector('.included-model-retry')?.addEventListener('click', () => wireManagedComputeCard());
   card.querySelector('.model-gateway-add')?.addEventListener('click', () => openModelGatewayDialog(null, wireManagedComputeCard));
   card.querySelectorAll('.model-gateway[data-gateway]').forEach((row) => {
     const gateway = gateways.find((candidate) => candidate.id === row.dataset.gateway);
@@ -35044,6 +37294,46 @@ function planMoney(cents) {
   return `$${Number.isInteger(value) ? value : value.toFixed(2)}`;
 }
 function planDollars(micros) { return `$${(Number(micros || 0) / 1e6).toFixed(2)}`; }
+function planCents(cents) { return `$${(Number(cents || 0) / 100).toFixed(2)}`; }
+// Every price is before tax (DB-4): the tax depends on where the payer is, and
+// is shown, exactly, before any charge is confirmed.
+const PLAN_TAX = '<span class="plan-tax" title="Tax depends on where you are. You see it before you pay.">+ tax</span>';
+function paymentProcessorNote() {
+  return S.launch?.checkoutDisclosures?.processorDisclosure || 'Payments are handled by Paddle; your bank may show "Paddle".';
+}
+// A charge's confirm (DB-3): what it costs now with tax, then a month, from
+// Paddle's own preview; the price before tax when it can't say.
+function chargeConfirmText(what, preview, fallback) {
+  const day = (ms) => new Date(ms).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+  const lines = [what];
+  if (preview?.now) lines.push(`Now: ${planCents(preview.now.totalCents)} (${planCents(preview.now.subtotalCents)} + ${planCents(preview.now.taxCents)} tax).`);
+  else if (preview?.creditCents) lines.push(`Now: ${planCents(preview.creditCents)} credited for the rest of this period.`);
+  else if (!preview && fallback) lines.push(fallback);
+  if (preview?.next) lines.push(`Then ${planCents(preview.next.totalCents)} a month with tax, next on ${day(preview.next.at)}.`);
+  lines.push(paymentProcessorNote());
+  return lines.join('\n');
+}
+// What stops when a past-due subscription's grace ends (past-due.ts pastDueStops).
+function pastDueStops(state) {
+  const plural = (count, word) => `${count} ${word}${count === 1 ? '' : 's'}`;
+  const parts = [];
+  if (state.billedPlan && state.billedPlan !== 'free') parts.push(`${state.catalog?.find((plan) => plan.id === state.billedPlan)?.name || 'The'} plan`);
+  if (state.teamSeats?.paid) parts.push(plural(state.teamSeats.paid, state.billedPlan === 'team' ? 'extra seat' : 'seat'));
+  if (state.storagePacks) parts.push(plural(state.storagePacks, 'storage pack'));
+  if (state.monthlyComputePacks) parts.push(plural(state.monthlyComputePacks, 'monthly $10 pack'));
+  if (!parts.length) return 'What this subscription pays for stops';
+  const list = parts.length === 1 ? parts[0] : `${parts.slice(0, -1).join(', ')} and ${parts.at(-1)}`;
+  return `${list[0].toUpperCase()}${list.slice(1)} stop${parts.length === 1 && !parts[0].endsWith('s') ? 's' : ''}`;
+}
+// DB-2: the next bill, its lines and tax (GET …/subscription/next-bill).
+function planNextBillRow(bill) {
+  if (!bill) return '';
+  const day = new Date(bill.at).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
+  const info = [['Lines', planLines(bill.lines.map((line) => [planCents(line.subtotalCents),
+      `${line.quantity > 1 ? `${line.quantity} × ` : ''}${line.name}${line.prorated ? ' · prorated' : ''}`]))],
+    ['Tax', esc(planCents(bill.taxCents))], ['Total', esc(planCents(bill.totalCents))]];
+  return planRow('next-bill', 'Next bill', info, `<span class="setting-value"><b>${esc(planCents(bill.totalCents))}</b><span class="setting-muted">on ${esc(day)} · ${esc(planCents(bill.taxCents))} tax incl.</span></span>`);
+}
 function planMeter(used, limit) {
   if (!limit) return '';
   const pct = Math.min(100, (Number(used) || 0) / limit * 100);
@@ -35109,6 +37399,7 @@ function openPlanCheckoutDialog(title, price, order, post) {
   overlay.innerHTML = `<div class="modal-card plan-checkout-dialog" role="dialog" aria-modal="true" aria-label="${esc(title)}">
     <div class="modal-head"><b>${esc(title)}</b><button class="icon-btn plan-checkout-close" type="button" aria-label="Close">×</button></div>
     <p class="plan-checkout-price">${esc(price)}</p>
+    <p class="setting-muted">${esc(paymentProcessorNote())}</p>
     <div class="plan-terms">${policyAcceptanceMarkup('checkout', 'checkout-policy-acceptance')} ${checkoutTermsTip()}</div>
     <div class="modal-actions"><button class="btn plan-checkout-cancel" type="button">Cancel</button><button class="btn primary plan-checkout-go" type="button">Checkout</button></div>
   </div>`;
@@ -35127,6 +37418,79 @@ function openPlanCheckoutDialog(title, price, order, post) {
   });
   document.body.appendChild(overlay); document.addEventListener('keydown', keydown);
   overlay.querySelector('#checkout-policy-acceptance').focus();
+}
+// Buy credit packs: how many, the total today with tax (Paddle's preview), then
+// one charge to the saved card — or a checkout where there is none, or when the
+// bank turns the saved card down.
+function openCreditDialog(state, post, reload) {
+  const pack = state.computePack;
+  const name = planPackName('compute', pack);
+  let packs = 1, checkout = state.credit?.method === 'checkout', seq = 0;
+  const overlay = document.createElement('div'); overlay.className = 'modal-overlay';
+  overlay.innerHTML = `<div class="modal-card plan-checkout-dialog credit-dialog" role="dialog" aria-modal="true" aria-label="Buy ${esc(name)} packs">
+    <div class="modal-head"><b>Buy ${esc(name)} packs</b><button class="icon-btn credit-close" type="button" aria-label="Close">×</button></div>
+    <p class="credit-count"><span class="pack-stepper"><button class="icon-btn credit-less" aria-label="One fewer">−</button><b class="credit-packs">1</b><button class="icon-btn credit-more" aria-label="One more">+</button></span>
+      <span class="setting-muted credit-what"></span></p>
+    <p class="plan-checkout-price credit-total" aria-live="polite"></p>
+    <p class="setting-muted"><span title="${esc(`Used after the month’s credits, oldest first. Each pack lasts until used or ${pack.expiryMonths ?? 12} months.`)}">Charged once · lasts until used or ${esc(pack.expiryMonths ?? 12)} months ⓘ</span><br>${esc(paymentProcessorNote())}</p>
+    <p class="plan-note danger credit-error" hidden></p>
+    <div class="plan-terms credit-terms" hidden>${policyAcceptanceMarkup('checkout', 'credit-policy-acceptance')} ${checkoutTermsTip()}</div>
+    <div class="modal-actions"><button class="btn credit-cancel" type="button">Cancel</button><button class="btn credit-checkout" type="button" hidden>Pay at checkout instead</button><button class="btn primary credit-go" type="button">Buy</button></div>
+  </div>`;
+  const $o = (selector) => overlay.querySelector(selector);
+  const close = () => { document.removeEventListener('keydown', keydown); overlay.remove(); reload(); };
+  const keydown = (event) => { if (event.key === 'Escape') close(); };
+  const render = async () => {
+    const mine = ++seq;
+    $o('.credit-packs').textContent = String(packs);
+    $o('.credit-less').disabled = packs <= 1;
+    $o('.credit-more').disabled = packs >= (state.credit?.maxPacks ?? 100);
+    $o('.credit-what').textContent = `× ${planMoney(pack.priceCents)} = ${planDollars(packs * pack.creditMicros)} of ${siteName()} credits`;
+    $o('.credit-terms').hidden = !checkout;
+    const go = $o('.credit-go');
+    const subtotal = planCents(packs * pack.priceCents);
+    if (checkout) {
+      $o('.credit-total').textContent = `${subtotal} + tax, shown at checkout`;
+      go.textContent = 'Checkout'; go.disabled = false;
+      return;
+    }
+    $o('.credit-total').textContent = `${subtotal} + tax…`;
+    go.disabled = true;
+    try {
+      const result = await post('credit-preview', { packs });
+      if (mine !== seq) return;
+      const now = result.preview?.now;
+      $o('.credit-total').textContent = now ? `Total today ${planCents(now.totalCents)} (${planCents(now.subtotalCents)} + ${planCents(now.taxCents)} tax)` : `${subtotal} + tax`;
+      go.textContent = now ? `Buy for ${planCents(now.totalCents)}` : 'Buy';
+      go.disabled = false;
+    } catch { if (mine === seq) { $o('.credit-total').textContent = `${subtotal} + tax`; go.textContent = 'Buy'; go.disabled = false; } }
+  };
+  overlay.addEventListener('click', (event) => { if (event.target === overlay) close(); });
+  $o('.credit-close').addEventListener('click', close);
+  $o('.credit-cancel').addEventListener('click', close);
+  $o('.credit-less').addEventListener('click', () => { packs = Math.max(1, packs - 1); void render(); });
+  $o('.credit-more').addEventListener('click', () => { packs += 1; void render(); });
+  $o('.credit-checkout').addEventListener('click', (event) => { checkout = true; event.currentTarget.hidden = true; $o('.credit-error').hidden = true; void render(); });
+  $o('.credit-go').addEventListener('click', async (event) => {
+    const button = event.currentTarget; button.disabled = true;
+    $o('.credit-error').hidden = true;
+    try {
+      if (checkout && !$o('#credit-policy-acceptance')?.checked) throw new Error('Accept the current policies to continue.');
+      const acceptance = checkout ? { accepted: true, versions: S.launch?.acceptance?.checkout || {} } : undefined;
+      const purchase = await post('credit', { packs, ...(checkout ? { checkout: true, acceptedPolicies: acceptance.accepted, policyVersions: acceptance.versions } : {}) });
+      if (purchase.checkoutUrl) { location.assign(purchase.checkoutUrl); return; }
+      toast(purchase.state === 'paid' ? `${planDollars(purchase.creditMicros)} of credits added` : 'Payment sent. The credits are added once Paddle confirms it.');
+      close();
+    } catch (error) {
+      // A card the bank turned down off-session may still pay with the payer there.
+      $o('.credit-error').textContent = error.message; $o('.credit-error').hidden = false;
+      $o('.credit-checkout').hidden = checkout;
+      button.disabled = false;
+    }
+  });
+  document.body.appendChild(overlay); document.addEventListener('keydown', keydown);
+  void render();
+  $o('.credit-go').focus();
 }
 function planBillingMarkup(e, state) {
   if (!e) return '<span class="task-sub">Plan information is temporarily unavailable.</span>';
@@ -35156,7 +37520,7 @@ function planBillingMarkup(e, state) {
   // What rides beside a gift: its seats, its packs, or both.
   const addOns = (state?.teamSeats?.paid && billed === 'free' ? (state?.storagePacks || state?.computePacks ? 'Seats & packs' : 'Seats') : 'Packs');
   const price = packsOnly ? `${addOns} ${planMoney(state.billedMonthlyPriceCents)}/month`
-    : (state?.gift && !subscribed) || e.plan === 'free' ? '' : `${planMoney(e.currentMonthlyPriceCents)}/month`;
+    : (state?.gift && !subscribed) || e.plan === 'free' ? '' : `${planMoney(state?.billedMonthlyPriceCents ?? e.currentMonthlyPriceCents)}/month`;
   const renews = (paying || packsOnly) && state.currentPeriodEnd
     ? ending ? ` · end ${day(state.currentPeriodEnd)}` : !state.cancelAtPeriodEnd ? ` · renews ${day(state.currentPeriodEnd)}` : '' : '';
   // More people need Team: a paid Individual changes plan, a gifted one buys Team.
@@ -35165,7 +37529,7 @@ function planBillingMarkup(e, state) {
     : giftCheckout && state.gift.plan === 'individual' ? `<button class="btn sm billing-buy" data-plan="team" ${disabled}>Upgrade to Team</button>`
     : paying && billed === 'team' ? `<button class="btn sm billing-change" data-plan="individual" ${disabled || (e.activeUsers > 1 ? 'disabled title="Remove other members first"' : '')}>Switch to Individual</button>` : '';
   const head = `<div class="plan-head"><span class="plan-name">${esc(e.planName)}</span>${statusChip ? `<span class="chip${state?.status === 'past_due' || state?.status === 'unpaid' ? ' failed' : statusChip === 'Gifted' ? ' gifted' : ''}">${esc(statusChip)}</span>` : ''}
-    <span class="setting-muted plan-price">${esc(price + renews)}</span><span class="label-row-fill"></span>
+    <span class="setting-muted plan-price">${price ? `${esc(price)} ${PLAN_TAX}${esc(renews)}` : esc(renews)}</span><span class="label-row-fill"></span>
     ${change}${subscribed || packsOnly ? `<button class="btn sm billing-portal" ${owner ? '' : disabled} title="Payment method and invoices">Billing</button>` : ''}
     ${paying && !state.cancelAtPeriodEnd ? `<button class="btn sm ghost billing-cancel" ${owner ? '' : disabled}>Cancel plan</button>` : ''}
     ${paying && state.cancelAtPeriodEnd ? `<button class="btn sm billing-resume" ${disabled} title="Withdraw the cancellation: the plan renews as before">Keep plan</button>` : ''}</div>`;
@@ -35180,7 +37544,7 @@ function planBillingMarkup(e, state) {
   const seatInfo = !seats?.total ? '' : [
     ['Seats', planLines([seats.gifted ? [String(seats.gifted), 'gifted'] : [String(seats.included || 1), `included with ${e.planName}`],
       seats.paid ? [String(seats.paid), 'bought'] : null])],
-    ['Each more', esc(`${seatPrice}/month: 5 more agents at once, 10 GB of storage and $3 of ${siteName()} credits a month.`)],
+    ['Each more', esc(`${seatPrice}/month + tax, charged for the rest of this month when added: 5 more agents at once, 10 GB of storage and $3 of ${siteName()} credits a month.`)],
     seats.gifted ? null : ['Joining', 'Someone who joins without a free seat is billed one.']];
   const unused = seats?.total && seats.total > members ? `<span class="setting-muted">${seats.total - members} free</span>` : '';
   const seatsPending = state?.seatDeficit && seats?.autoBill
@@ -35189,7 +37553,7 @@ function planBillingMarkup(e, state) {
   // Seats change on a paid Team, beside a gifted Team's subscription, or (the first) at checkout.
   const seatCheckout = Boolean(seats?.gifted) && giftCheckout;
   const canSeats = owner && seats?.total != null && (seatCheckout || ((paying && billed === 'team') || (packsOnly && state.gift?.plan === 'team')) && !busy);
-  const seatStepper = canSeats ? planStepper('seats', seats.total, `Each seat is ${seatPrice}/month`, seatCheckout, 'seat', Math.max(members, seats.included)) : '';
+  const seatStepper = canSeats ? planStepper('seats', seats.total, `Each seat is ${seatPrice}/month + tax`, seatCheckout, 'seat', Math.max(members, seats.included)) : '';
   const peopleRow = planRow('people', 'People', seatInfo, `<span class="setting-value"><b>${esc(people)}</b>${unused}${seatsFull}${e.overMemberLimit ? '<span class="warn">over the limit: agents are paused</span>' : ''}${seatsPending}</span>
     ${seatsPending || seatStepper ? `<span class="setting-actions">${seatsPending ? `<button class="btn sm billing-sync" ${disabled}>Bill seats</button>` : seatStepper}</span>` : ''}`,
   '', ' data-limit="people"');
@@ -35207,55 +37571,59 @@ function planBillingMarkup(e, state) {
       e.storagePacks ? [formatBytes(e.storagePacks * packBytes), packsOf(e.storagePacks, storageUnit)] : null,
       e.giftedStoragePacks ? [formatBytes(e.giftedStoragePacks * packBytes), `${packsOf(e.giftedStoragePacks, storageUnit)} · gifted`] : null])],
     ['Counts', 'Project data, saved task workspaces and review files.'],
-    canStorage ? ['More', esc(`${planMoney(storagePack.monthlyPriceCents)}/month for each ${storageUnit}.`)] : null];
+    canStorage ? ['More', esc(`${planMoney(storagePack.monthlyPriceCents)}/month + tax for each ${storageUnit}, charged for the rest of this month when added.`)] : null];
   const storageRow = planRow('storage', 'Storage credits', storageInfo,
     `<span class="setting-value">${planMeter(e.storageUsedBytes, e.storageQuotaBytes)}<span><b>${esc(formatBytes(e.storageUsedBytes ?? 0))}</b> <span class="setting-muted">of ${esc(formatBytes(e.storageQuotaBytes))}</span></span></span>
-    ${canStorage ? `<span class="setting-actions">${planStepper('storage', ending ? 0 : Number(state.storagePacks || 0), `Each ${storageUnit} is ${planMoney(storagePack.monthlyPriceCents)}/month`, giftCheckout, storageUnit)}</span>` : ''}`,
+    ${canStorage ? `<span class="setting-actions">${planStepper('storage', ending ? 0 : Number(state.storagePacks || 0), `Each ${storageUnit} is ${planMoney(storagePack.monthlyPriceCents)}/month + tax`, giftCheckout, storageUnit)}</span>` : ''}`,
     'plan-limit', ' data-limit="storage"');
   // Compute: only where the installation runs computers itself.
   let computeRow = '', topUpRow = '';
   if (e.compute) {
-    // Top-up credit lasts until used; holds are what computers running now have reserved.
+    // Packs (credit bought once) last until used or 12 months; holds are what computers running now have reserved.
     const topUp = Number(e.compute.topUpMicros || 0), held = Number(e.compute.heldMicros || 0);
     // A new organization's free trial: drawn first, usable until it ends.
     const trial = e.compute.trial, trialLive = Number(trial?.leftMicros || 0) > 0;
     const credit = Number(e.computeCreditMicros || 0) + topUp + Number(trial?.monthMicros || 0);
-    const pack = state?.computePack || { creditMicros: e.computePackCreditMicros, monthlyPriceCents: 1000 };
+    const pack = state?.computePack || { creditMicros: e.computePackCreditMicros, priceCents: 1000, expiryMonths: 12 };
+    const packName = planPackName('compute', pack);
     const providers = (e.compute.providers || []).map((id) => COMPUTER_PROVIDERS[id]?.name || id).join(', ');
-    const computeUnit = `${planPackName('compute', pack)} pack`;
     const packMicros = Number(pack.creditMicros ?? e.computePackCreditMicros ?? 0);
+    const monthlyPacks = Number(state?.monthlyComputePacks ?? e.computePacks ?? 0);
+    const prepaid = state?.prepaid;
     // Credits pay for tavya's computers, agents on its included models (and
     // model gateways), and what agents buy through tavya (generations, apps).
     const use = planCreditUse(e.compute.byProvider);
-    const canCompute = canPacks && state?.computePack?.available;
+    const buyable = owner && state?.computePack?.available && state?.credit?.method;
     const computeInfo = [
+      ['What', esc(conceptText('credits'))],
       ['Pays for', `<ul class="plan-list"><li>${esc(`Computers ${siteName()} runs for you${providers ? ` (${providers})` : ''}`)}</li>`
         + `<li>${esc(`Agents on ${siteName()}’s included models`)}</li><li>${esc(`What agents buy through ${siteName()}: images, video, speech, apps`)}</li></ul>`],
       credit ? ['This month', planLines([trial ? [planDollars(trial.creditMicros), `free trial · ${trialLive ? 'until' : 'ended'} ${day(trial.endsAt)}`] : null,
         e.includedComputeCreditMicros || !trial ? [planDollars(e.includedComputeCreditMicros), `with ${e.planName}`] : null,
-        e.computePacks ? [planDollars(e.computePacks * packMicros), packsOf(e.computePacks, computeUnit)] : null,
-        e.giftedComputePacks ? [planDollars(e.giftedComputePacks * packMicros), `${packsOf(e.giftedComputePacks, computeUnit)} · gifted`] : null,
-        topUp ? [planDollars(topUp), 'topped up · kept until used'] : null])] : null,
+        monthlyPacks ? [planDollars(monthlyPacks * packMicros), `${packsOf(monthlyPacks, 'monthly $10 pack')}${state?.monthlyComputePacksUntil ? ` · until ${day(state.monthlyComputePacksUntil)}` : ''}`] : null,
+        e.giftedComputePacks ? [planDollars(e.giftedComputePacks * packMicros), 'gifted a month'] : null,
+        topUp && !prepaid?.balanceMicros ? [planDollars(topUp), `${packName} packs`] : null])] : null,
+      prepaid?.balanceMicros ? ['Packs', planLines([[planDollars(prepaid.balanceMicros), 'left'],
+        prepaid.nextExpiry ? [planDollars(prepaid.nextExpiry.micros), `expires ${day(prepaid.nextExpiry.at)}`] : null])] : null,
       use.computers || use.models || use.apps || held ? ['Used', planLines([use.computers ? [planDollars(use.computers), 'computers'] : null,
         use.models ? [planDollars(use.models), 'agents and models'] : null, use.apps ? [planDollars(use.apps), 'apps and media'] : null,
         held ? [planDollars(held), 'held for work running now'] : null])] : null,
       ['Price', esc('Twice what providers charge: a 2 CPU · 2 GB E2B computer is about $0.27 an hour. Your own accounts and logins cost nothing here.')],
-      credit && !(trialLive && !e.computeCreditMicros && !topUp) ? ['Renews', esc(day(e.compute.to))] : null,
-      canCompute ? ['More', esc(`${planMoney(pack.monthlyPriceCents)}/month for each ${computeUnit}${state?.autoTopUp?.offered ? ', or turn on auto top-up' : ''}.`)] : null];
+      credit && !(trialLive && !e.computeCreditMicros && !topUp) ? ['Renews', esc(`${day(e.compute.to)}; packs don’t renew`)] : null,
+      state?.computePack?.available ? ['Buy', esc(conceptText('credit-pack'))] : null];
     computeRow = planRow('compute', `${siteName()} credits`, computeInfo,
       `<span class="setting-value">${credit ? `${planMeter(Number(e.compute.usedMicros || 0) + held, credit)}<span><b>${esc(planDollars(e.compute.usedMicros))}</b> <span class="setting-muted">of ${esc(planDollars(credit))} ${trialLive && !e.computeCreditMicros && !topUp ? `· free until ${esc(day(trial.endsAt))}` : 'this month'}</span></span>`
         : '<span class="setting-muted">With a paid plan</span>'}</span>
-      ${canCompute ? `<span class="setting-actions">${planStepper('compute', ending ? 0 : Number(state.computePacks || 0), `Each ${computeUnit} adds ${planPackName('compute', pack)} of ${siteName()} credits a month for ${planMoney(pack.monthlyPriceCents)}/month`, giftCheckout, computeUnit)}</span>` : ''}`,
+      ${buyable ? `<span class="setting-actions"><button class="btn sm billing-credit" ${busy ? disabled : ''} title="${esc(`${packName} of credits for ${planMoney(pack.priceCents)} + tax`)}">Buy ${esc(packName)} packs</button></span>` : ''}`,
       'plan-limit', ' data-limit="compute"');
     // Auto top-up: once offered (its billing terms approved), or while on.
     const auto = state?.autoTopUp;
     if (auto && (auto.offered || auto.enabled)) {
       const editable = owner && auto.offered;
-      const amount = planMoney(auto.amountCents);
       const cap = Math.round(Number(auto.capCents || 0) / 100);
       const paused = auto.enabled && auto.pausedUntil > Date.now()
         ? `<span class="warn" title="${esc(auto.lastError || '')}">Card declined · retries ${esc(day(auto.pausedUntil))}</span>` : '';
-      topUpRow = planRow('auto-top-up', 'Auto top-up', `When ${siteName()} credits run low, buy ${amount} more at once on the saved card, up to this much a month. Top-ups last until used.`,
+      topUpRow = planRow('auto-top-up', 'Auto top-up', `${conceptText('auto-top-up')} The limit is before tax.`,
         `<span class="setting-value"><input class="toggle billing-auto-topup" type="checkbox" aria-label="Auto top-up" ${auto.enabled ? 'checked' : ''} ${editable ? '' : disabled || 'disabled'}>
           <span class="setting-muted">up to $</span><input id="billing-auto-cap" class="plan-gift-count" type="number" min="${Math.ceil(auto.amountCents / 100)}" max="10000" step="${Math.ceil(auto.amountCents / 100)}" value="${esc(cap)}" aria-label="Monthly limit in dollars" ${editable ? '' : 'disabled'}><span class="setting-muted">/month${auto.spentCents ? ` · ${esc(planMoney(auto.spentCents))} this month` : ''}</span>${paused}</span>`, '', ' data-limit="auto-top-up"');
     }
@@ -35264,13 +37632,20 @@ function planBillingMarkup(e, state) {
   const notes = [];
   const returned = new URLSearchParams(location.search).get('billing');
   if (returned === 'success' && !subscribed && !packsOnly) notes.push(['ok', 'Payment received. It applies as soon as the payment provider confirms it.']);
-  if (['past_due', 'unpaid', 'paused', 'incomplete'].includes(state?.status)) {
-    const grace = state.access === 'grace' && state.graceEndsAt ? ` The plan continues until ${day(state.graceEndsAt)}.` : '';
-    notes.push(['danger', `${state.lastError || 'Update the payment method in Billing.'}${grace}`]);
-  }
+  if (returned === 'credit') notes.push(['ok', 'Payment received. The credits are added as soon as Paddle confirms it.']);
+  if (returned === 'paid' && state?.status === 'past_due') notes.push(['ok', 'Payment received. It shows here once Paddle confirms it.']);
+  // DB-6: the date it stops and Pay now, whatever a gift covers.
+  if (state?.status === 'past_due') {
+    notes.push(['danger-action', `Payment failed. ${esc(state.graceEndsAt && state.graceEndsAt > Date.now() ? `${pastDueStops(state)} on ${day(state.graceEndsAt)} unless paid.` : `${pastDueStops(state)} until it is paid.`)} <button class="btn sm primary billing-pay" ${owner ? '' : 'disabled title="Only an organization owner can pay"'}>Pay now</button>`]);
+  } else if (['unpaid', 'paused', 'incomplete'].includes(state?.status)) notes.push(['danger', state.lastError || 'Update the payment method in Billing.']);
+  // A credit-pack purchase under way: being paid, or a checkout still to pay.
+  const underWay = state?.credit?.underWay;
+  if (underWay?.checkoutUrl) notes.push(['', `A checkout for ${esc(underWay.packs)} ${esc(planPackName('compute', state.computePack))} pack${underWay.packs === 1 ? '' : 's'} is open. <a class="btn sm" href="${esc(underWay.checkoutUrl)}">Pay</a> <button class="btn sm ghost billing-credit-cancel" data-id="${esc(underWay.id)}" ${owner ? '' : 'disabled'}>Cancel</button>`]);
+  else if (underWay) notes.push(['warn', `Confirming the payment for ${esc(underWay.packs)} pack${underWay.packs === 1 ? '' : 's'}…`]);
   if (busy) notes.push(['warn', `A billing change is waiting for confirmation. <button class="btn sm billing-reconcile" ${owner ? '' : 'disabled'}>Check</button>`]);
   if (state?.pendingCheckout && !subscribed && !packsOnly) notes.push(['', `A checkout is still open. <button class="btn sm billing-cancel-checkout" ${owner ? '' : 'disabled'}>Cancel it</button>`]);
-  const noteHtml = notes.map(([tone, html]) => `<p class="plan-note ${tone}">${tone === 'warn' || tone === '' ? html : esc(html)}</p>`).join('');
+  const noteHtml = notes.map(([tone, html]) => tone === 'danger-action' ? `<p class="plan-note danger">${html}</p>`
+    : `<p class="plan-note ${tone}">${tone === 'warn' || tone === '' ? html : esc(html)}</p>`).join('');
   // Choosing a plan (Free, nothing gifted).
   let choices = '';
   if (state?.managed && !subscribed && !state.gift) {
@@ -35284,7 +37659,7 @@ function planBillingMarkup(e, state) {
         per(`${plan.maxActiveAgentRuns} agents at once`, plan.additionalActiveUserAgentRuns),
         per(`${formatBytes(plan.storageBytes)} storage`, plan.additionalActiveUserStorageBytes && formatBytes(plan.additionalActiveUserStorageBytes)),
         ...(e.compute ? [per(`${dollars(plan.computeCreditMicros)} ${siteName()} credits a month`, plan.additionalActiveUserComputeCreditMicros && dollars(plan.additionalActiveUserComputeCreditMicros))] : [])];
-      return `<div class="plan-choice" data-plan="${esc(plan.id)}"><div class="plan-choice-head"><b>${esc(plan.name)}</b><span>${esc(planMoney(plan.monthlyBasePriceCents))}<small>/month${team ? ` + ${planMoney(plan.monthlyAdditionalActiveUserPriceCents)}/person` : ''}</small></span></div>
+      return `<div class="plan-choice" data-plan="${esc(plan.id)}"><div class="plan-choice-head"><b>${esc(plan.name)}</b><span>${esc(planMoney(plan.monthlyBasePriceCents))}<small>/month${team ? ` + ${planMoney(plan.monthlyAdditionalActiveUserPriceCents)}/person` : ''} ${PLAN_TAX}</small></span></div>
         <ul>${items.map((item) => `<li>${esc(item)}</li>`).join('')}</ul>
         ${packsOnly ? `<button class="btn sm primary billing-change" data-plan="${esc(plan.id)}" ${disabled}>Choose ${esc(plan.name)}</button>`
           : `<button class="btn sm primary billing-checkout" data-plan="${esc(plan.id)}" ${ready && owner ? '' : `disabled title="${esc(!owner ? 'Only an organization owner can choose a plan' : 'Checkout isn’t open yet')}"`}>Choose ${esc(plan.name)}</button>`}</div>`;
@@ -35303,15 +37678,16 @@ function planBillingMarkup(e, state) {
     ${planRow('gift-storage', `${esc(planPackName('storage', storagePack))} packs`, `${formatBytes(storagePack.bytes)} of storage credits each, on any plan, until set to 0. Nothing is billed.`, `<span class="setting-value">
       <input id="billing-gift-packs" type="number" min="0" max="1000" step="1" value="${esc(state.giftedStoragePacks || 0)}" class="plan-gift-count" aria-label="Gifted storage packs"></span>
       <span class="setting-actions"><button class="btn sm billing-gift-packs" data-kind="storage">Save</button></span>`)}
-    ${planRow('gift-compute', `${esc(planPackName('compute', state.computePack ?? { creditMicros: e.computePackCreditMicros }))} credit packs`, `${planDollars(state.computePack?.creditMicros ?? e.computePackCreditMicros)} of ${siteName()} credits a month each, on any plan, until set to 0. Nothing is billed.`, `<span class="setting-value">
+    ${planRow('gift-compute', 'Monthly credits', `${planDollars(state.computePack?.creditMicros ?? e.computePackCreditMicros)} of ${siteName()} credits a month each, on any plan, until set to 0. Nothing is billed.`, `<span class="setting-value">
       <input id="billing-gift-compute" type="number" min="0" max="1000" step="1" value="${esc(state.giftedComputePacks || 0)}" class="plan-gift-count" aria-label="Gifted compute packs"></span>
       <span class="setting-actions"><button class="btn sm billing-gift-packs" data-kind="compute">Save</button></span>`)}
     ${computePrice ? planRow('markup', 'Markup', `Over what providers charge, for everything this organization's ${siteName()} credits pay for. Applies from now on. Empty: the default, ${computePrice.defaultMarkupPercent}%.`, `<span class="setting-value">
       <input id="billing-compute-markup" type="number" min="0" max="1000" step="1" value="${computePrice.markupPercent ?? ''}" placeholder="${esc(computePrice.defaultMarkupPercent)}" class="plan-gift-count" aria-label="Compute markup"><span class="setting-muted">%</span></span>
       <span class="setting-actions"><button class="btn sm billing-compute-markup">Save</button></span>`) : ''}
   </div></details>` : '';
-  return `${head}${noteHtml}<div class="setting-rows ruled plan-limits">${peopleRow}${agentsRow}${storageRow}${computeRow}${topUpRow}</div>${choices}${gifts}
-    ${subscribed || packsOnly ? `<p class="plan-foot setting-muted">Separate from the cards agents pay with. <a href="/legal/billing" data-public>Billing terms</a></p>` : ''}`;
+  const nextBill = (paying || packsOnly) && !ending ? `<div data-next-bill>${planNextBillRow(S.planNextBill?.[state.organizationId ?? ''])}</div>` : '';
+  return `${head}${noteHtml}<div class="setting-rows ruled plan-limits">${nextBill}${peopleRow}${agentsRow}${storageRow}${computeRow}${topUpRow}</div>${choices}${gifts}
+    ${subscribed || packsOnly || state?.computePack?.available ? `<p class="plan-foot setting-muted">${esc(paymentProcessorNote())} Separate from the cards agents pay with. <a href="/legal/billing" data-public>Billing terms</a></p>` : ''}`;
 }
 
 // Into Organization settings' card, or (profileBillingRow) an organization's
@@ -35324,6 +37700,7 @@ async function hydratePlanAndBilling(organizationId, box = $('#org-plan')) {
     storeApp() ? null : api(`${base}/subscription/status`).catch(() => null)]);
   if (!box.isConnected || (box.id === 'org-plan' && S.organizationId !== organizationId)) return;
   const giftsOpen = box.querySelector('.plan-operator')?.open;
+  if (state) state.organizationId = organizationId;
   box.innerHTML = planBillingMarkup(entitlements, state?.managed ? state : null);
   if (giftsOpen && box.querySelector('.plan-operator')) box.querySelector('.plan-operator').open = true;
   wirePlanInfo(box);
@@ -35341,11 +37718,16 @@ async function hydratePlanAndBilling(organizationId, box = $('#org-plan')) {
     location.assign(result.url);
   });
   act('.billing-portal', async () => { location.assign((await post('portal')).url); });
+  // What a change costs now, with tax (DB-3): Paddle's preview, read before the confirm.
+  const preview = async (change) => (await post('preview', change).catch(() => ({ preview: null }))).preview;
   act('.billing-change', async (button) => {
-    const name = state?.catalog?.find((plan) => plan.id === button.dataset.plan)?.name || button.dataset.plan;
-    if (!confirm(`Change to ${name}? The difference is prorated on your next bill.`)) return;
+    const plan = state?.catalog?.find((entry) => entry.id === button.dataset.plan);
+    const name = plan?.name || button.dataset.plan;
+    if (!confirm(chargeConfirmText(`Change to ${name}?`, await preview({ plan: button.dataset.plan }),
+      plan ? `${planMoney(plan.monthlyBasePriceCents)}/month + tax, the difference charged now for the rest of this month.` : ''))) return;
     await post('change', { plan: button.dataset.plan }); toast('Plan change sent. It applies once payment is confirmed.');
   });
+  act('.billing-pay', async () => { location.assign((await post('pay')).url); });
   act('.billing-cancel', async () => {
     if (!confirm('Cancel the plan at the end of this billing period?')) return;
     await post('cancel'); toast('Cancellation sent.');
@@ -35354,7 +37736,8 @@ async function hydratePlanAndBilling(organizationId, box = $('#org-plan')) {
   act('.billing-seats', async (button) => {
     const seats = Number(button.dataset.packs);
     const price = planMoney(state.teamSeats?.priceCents ?? 500);
-    if (!confirm('add' in button.dataset ? `Add a seat for ${price}/month?` : `Remove an unused seat (${price}/month)?`)) return;
+    if (!confirm(chargeConfirmText('add' in button.dataset ? 'Add a seat?' : 'Remove an unused seat?', await preview({ seats }),
+      `${price}/month + tax${'add' in button.dataset ? ', charged now for the rest of this month' : ''}.`))) return;
     await post('seats', { seats }); toast('Sent. It applies once payment is confirmed.');
   });
   act('.billing-cancel-checkout', async () => {
@@ -35377,25 +37760,44 @@ async function hydratePlanAndBilling(organizationId, box = $('#org-plan')) {
     const kind = button.dataset.kind;
     const next = Number(button.dataset.packs);
     const { pack, name } = packOffer(kind);
-    if (!confirm('add' in button.dataset ? `Add a ${name} for ${planMoney(pack.monthlyPriceCents)}/month?` : `Remove a ${name} (${planMoney(pack.monthlyPriceCents)}/month)?`)) return;
+    if (!confirm(chargeConfirmText('add' in button.dataset ? `Add a ${name}?` : `Remove a ${name}?`, kind === 'storage' ? await preview({ storagePacks: next }) : null,
+      `${planMoney(pack.monthlyPriceCents)}/month + tax${'add' in button.dataset ? ', charged now for the rest of this month' : ''}.`))) return;
     await post(`${kind}-packs`, { packs: next }); toast('Sent. It applies once payment is confirmed.');
   });
+  // Credit packs: bought once, charged at once (DB-3: the total with tax first).
+  box.querySelectorAll('.billing-credit').forEach((button) => button.addEventListener('click', () => openCreditDialog(state, post, reload)));
+  act('.billing-credit-cancel', async (button) => {
+    if (!confirm('Cancel the open checkout? Its payment link stops working.')) return;
+    await post('credit-cancel', { id: button.dataset.id }); toast('Checkout canceled.');
+  });
+  // The e-mail's "Buy a pack" link opens the purchase at once (…/settings?buy=credit).
+  const url = new URL(location.href);
+  if (url.searchParams.get('buy') === 'credit' && box.querySelector('.billing-credit')) {
+    url.searchParams.delete('buy'); history.replaceState(history.state, '', url.toString());
+    openCreditDialog(state, post, reload);
+  }
+  // DB-2: the next bill, read from Paddle (cached there) after the card shows.
+  const nextBillSlot = box.querySelector('[data-next-bill]');
+  if (nextBillSlot) api(`${base}/subscription/next-bill`).then((result) => {
+    S.planNextBill = { ...S.planNextBill, [organizationId]: result.nextBill };
+    if (nextBillSlot.isConnected) { nextBillSlot.innerHTML = planNextBillRow(result.nextBill); wirePlanInfo(nextBillSlot); }
+  }).catch(() => undefined);
   box.querySelectorAll('.billing-buy').forEach((button) => button.addEventListener('click', () => {
     if (button.dataset.plan) {
       const team = state.catalog.find((plan) => plan.id === button.dataset.plan);
       openPlanCheckoutDialog(`Upgrade to ${team.name}`,
-        `${planMoney(team.monthlyBasePriceCents)}/month + ${planMoney(team.monthlyAdditionalActiveUserPriceCents)} per extra person`, { plan: team.id }, post);
+        `${planMoney(team.monthlyBasePriceCents)}/month + ${planMoney(team.monthlyAdditionalActiveUserPriceCents)} per extra person, + tax`, { plan: team.id }, post);
       return;
     }
     const kind = button.dataset.kind;
     if (kind === 'seats') {
       const extra = Number(button.dataset.packs) - Number(state.teamSeats?.included || 0);
       openPlanCheckoutDialog(extra === 1 ? 'Add a seat' : `Add ${extra} seats`,
-        `${extra === 1 ? 'One more person' : `${extra} more people`} on Team for ${planMoney((state.teamSeats?.priceCents ?? 500) * extra)}/month`, { seats: extra }, post);
+        `${extra === 1 ? 'One more person' : `${extra} more people`} on Team for ${planMoney((state.teamSeats?.priceCents ?? 500) * extra)}/month + tax`, { seats: extra }, post);
       return;
     }
     const { pack, name, what } = packOffer(kind);
-    openPlanCheckoutDialog(`Add a ${name}`, `${what[0].toUpperCase()}${what.slice(1)} for ${planMoney(pack.monthlyPriceCents)}/month`,
+    openPlanCheckoutDialog(`Add a ${name}`, `${what[0].toUpperCase()}${what.slice(1)} for ${planMoney(pack.monthlyPriceCents)}/month + tax`,
       { [`${kind}Packs`]: 1 }, post);
   }));
   const autoTopUp = async (body) => {
@@ -35404,7 +37806,7 @@ async function hydratePlanAndBilling(organizationId, box = $('#org-plan')) {
   };
   box.querySelector('.billing-auto-topup')?.addEventListener('change', async (event) => {
     const auto = state.autoTopUp;
-    if (event.target.checked && !confirm(`Charge ${planMoney(auto.amountCents)} to the saved card each time ${siteName()} credits run low, up to ${planMoney(auto.capCents)} a month?`)) {
+    if (event.target.checked && !confirm(`Buy a ${planMoney(auto.amountCents)} pack (+ tax) on the saved card each time ${siteName()} credits run low, up to ${planMoney(auto.capCents)} a month before tax?\n${paymentProcessorNote()}`)) {
       event.target.checked = false; return;
     }
     await autoTopUp({ enabled: event.target.checked });
@@ -35621,7 +38023,7 @@ function wireInstallationSettings() {
   $('#timing-enabled')?.addEventListener('change', async event => {
     const control = event.currentTarget; control.disabled = true;
     try {
-      await api('/api/settings/global/timing', { method: 'PUT', body: JSON.stringify({ values: { enabled: control.checked } }) });
+      await patchSettings('/api/settings/global/timing', { enabled: control.checked });
       applyTimingSetting(control.checked);
     } catch (error) { control.checked = S.meta?.timingEnabled === true; toast(error.message, true); }
     finally { control.disabled = false; }
@@ -35890,13 +38292,15 @@ function openComputerDialog(provider, connection, organizationId, onSaved, { man
   overlay.querySelector('.computer-key, .computer-key-part').focus();
 }
 
+// Advanced shows to every member, unlike a project's: Early access is theirs to
+// see (organization:read); the cards only an editor can use stay hidden for others.
 function organizationView() {
   const org = S.organizations.find((o) => o.id === S.organizationId);
   const authorizationProjects = S.projects.filter((project) => project.organizationId === S.organizationId);
   return `<div class="organization-settings"><div class="settings-header">${scopeTitle('Organization settings', org?.name || '')}</div>
     ${S.inviteNotice ? `<div class="card"><b>${esc(S.inviteNotice)}</b></div>` : ''}
     <div class="settings-layout">
-    <nav class="settings-nav" aria-label="Settings sections"><a href="#settings-plan">Plan &amp; billing</a><a href="#settings-code">Resources</a><a href="#settings-agents">Agents</a><a href="#settings-defaults">Task defaults</a><a href="#settings-payments">Passwords &amp; payments</a><a href="#settings-people">People &amp; authorization</a><a href="#settings-installation">Workflows</a><a href="#settings-advanced" data-settings-advanced hidden>Advanced</a></nav>
+    <nav class="settings-nav" aria-label="Settings sections"><a href="#settings-plan">Plan &amp; billing</a><a href="#settings-code">Resources</a><a href="#settings-agents">Agents</a><a href="#settings-defaults">Task defaults</a><a href="#settings-payments">Passwords &amp; payments</a><a href="#settings-people">People &amp; authorization</a><a href="#settings-installation">Workflows</a><a href="#settings-advanced">Advanced</a></nav>
     <div class="settings-content">
 
     <div class="settings-section-title" id="settings-plan"><div>Plan &amp; billing</div></div>
@@ -35912,7 +38316,6 @@ function organizationView() {
         <option value="public" ${org?.nameVisibility === 'public' ? 'selected' : ''}>Everyone signed in</option>
       </select></span></div>
       <div id="organization-conversation-sharing"><div class="setting-row setting-muted">Loading…</div></div>
-      <div id="organization-early-access"><div class="setting-row setting-muted">Loading…</div></div>
       <div id="organization-relays"><div class="setting-row setting-muted">Loading…</div></div></div></div>
     <div class="card" id="organization-roles"><div class="setting-muted">Loading roles…</div></div>
     <div class="settings-section-title" id="settings-code"><div>Resources</div></div>
@@ -35922,7 +38325,7 @@ function organizationView() {
 
     ${globalSettingsView(true)}
 
-    <div class="settings-section-title" id="settings-advanced" data-settings-advanced hidden><div>Advanced</div></div>
+    <div class="settings-section-title" id="settings-advanced"><div>Advanced</div></div>
     <div class="card" data-settings-access="organization" hidden><div class="setting-rows">
       <div class="setting-row" data-unsaved><span class="setting-label">Name ${policyTip('Also its web address. Links to the old one keep working.')}</span>
         <span class="setting-value"><input id="organization-name" class="setting-input" value="${esc(org?.name || '')}" aria-label="Organization name"></span>
@@ -35935,7 +38338,8 @@ function organizationView() {
         <span class="setting-actions"><button class="btn sm danger" id="delete-organization">Delete…</button></span></div>` : ''}
     </div></div>
     <details class="card settings-disclosure" data-settings-access="organization" hidden><summary><b>Single sign-on &amp; directory sync ${policyTip('For companies with an identity provider: OIDC signs employees in through your company; SCIM adds, removes and groups them. Use the values your identity administrator gives you.')}</b></summary><div id="org-identity" data-unsaved>Loading…</div></details>
-    <div class="card" id="settings-experimental"><div class="section-h">Experimental</div><div id="organization-avatar-settings">Loading…</div><div id="organization-browser-settings"></div></div>
+    <div class="card" id="settings-early-access"><div class="setting-rows" id="organization-early-access"><div class="setting-row setting-muted">Loading…</div></div></div>
+    <div class="card" id="settings-experimental" data-settings-access="organization" hidden><div class="section-h">Experimental</div><div id="organization-avatar-settings">Loading…</div><div id="organization-browser-settings"></div></div>
     <div id="org-misc-slot"></div>
     </div></div></div>`;
 }
@@ -36168,7 +38572,8 @@ async function hydrateOrganizationView(panes = ORGANIZATION_PANES) {
       const [gitConnections, githubApp, githubIdentity, cliGit] = await Promise.all([
         read('git-connections').catch(error => { githubLoadError = error; return []; }),
         read('github/app').catch(error => { githubLoadError = error; return { configured: false }; }),
-        read('github/identity').catch(() => ({ profile: null })),
+        // Not loaded is not "no custom identity": its dialog would save blanks over it.
+        read('github/identity').catch((error) => ({ loadError: error })),
         read('cli-git-credentials').catch(() => null),
       ]);
       if (!live('github')) return;
@@ -36211,7 +38616,8 @@ async function hydrateOrganizationView(panes = ORGANIZATION_PANES) {
         history.replaceState(history.state, '', returned);
         connectOrganizationGithub(organizationId, () => refresh('github')).catch(error => toast(error.message, true));
       }
-      setEventHandler($('#org-github-custom'), 'click', () => openGitIdentityDialog({
+      setEventHandler($('#org-github-custom'), 'click', () => githubIdentity.loadError
+        ? (toast('Couldn’t load the automation identity. Try again.', true), refresh('github')) : openGitIdentityDialog({
         title: 'Custom automation identity', profile: githubIdentity.profile,
         endpoint: `/api/organizations/${S.organizationId}/github/identity`, onSaved: () => refresh('github'),
       }));
@@ -36365,8 +38771,8 @@ const commandLines = (text) => text.split('\n').map((line) => line.trim()).filte
 
 /** What the "Fully autonomous" switches mean (wiki features/autonomy). */
 // The glossary's autonomous project, then what each switch sets up.
-const AUTONOMOUS_TIP = 'Its Avatār holds Project maintainer in this project. Spending starts at a $50 budget.';
-const AUTONOMOUS_ORGANIZATION_TIP = 'Here the CEO starts and steers every project, and the Avatār holds Super-administrator. Spending starts at a $50 budget.';
+const AUTONOMOUS_TIP = 'Its Authorizer holds Project maintainer in this project. Spending starts at a $50 budget.';
+const AUTONOMOUS_ORGANIZATION_TIP = 'Here the CEO starts and steers every project, and the Authorizer holds Super-administrator. Spending starts at a $50 budget.';
 
 // New project: the name, the project's GitHub repository, and folded Secrets
 // and Environment — what Project settings holds that a project needs to start.
@@ -36613,7 +39019,7 @@ function newProject(options) {
     const saves = [
       secrets && ['secrets', api(`${base}/secrets`, { method: 'POST', body: JSON.stringify({ env: secrets }) })],
       (environment.setup.length || environment.boot.length || Object.keys(install).length)
-        && ['environment', api(`${base}/environment`, { method: 'PUT', body: JSON.stringify(environment) })],
+        && ['environment', api(`${base}/environment`, { method: 'PATCH', body: JSON.stringify(environment) })],
     ].filter(Boolean);
     const failed = (await Promise.allSettled(saves.map(([, save]) => save)))
       .map((result, index) => result.status === 'rejected' ? `${saves[index][0]}: ${result.reason?.message}` : null).filter(Boolean);
@@ -36806,8 +39212,8 @@ function allCommands() {
   add({ id: 'task.attempt.prev', title: 'Previous attempt', keybinding: '{', group: 'Task', help: false, available: attemptsAvailable, run: () => cycleAttempt(-1) });
   add({ id: 'task.attempt.next', title: 'Next attempt', keybinding: '}', group: 'Task', help: false, available: attemptsAvailable, run: () => cycleAttempt(1) });
   add({ id: 'task.attempt.new', title: 'New attempt', keybinding: 'a n', group: 'Task', help: false, available: !!(S.selected && S.view && $('#add-attempt:not(:disabled)')), run: () => $('#add-attempt:not(:disabled)')?.click() });
-  add({ id: 'task.tab.prev', title: 'Chat / Parameters', keybinding: '[', group: 'Task', help: false, available: !!(S.selected && S.view), run: () => cycleTaskTab(-1) });
-  add({ id: 'task.tab.next', title: 'Chat / Parameters', keybinding: ']', group: 'Task', help: false, available: !!(S.selected && S.view), run: () => cycleTaskTab(1) });
+  add({ id: 'task.tab.prev', title: 'Chat / Status / Parameters', keybinding: '[', group: 'Task', help: false, available: !!(S.selected && S.view), run: () => cycleTaskTab(-1) });
+  add({ id: 'task.tab.next', title: 'Chat / Status / Parameters', keybinding: ']', group: 'Task', help: false, available: !!(S.selected && S.view), run: () => cycleTaskTab(1) });
   add({ id: 'task.rail', title: 'Show / hide details', keybinding: 'i', group: 'Task', help: false, available: !!(S.selected && S.view && $('#tp-rail-toggle')), run: toggleTaskRail });
   // ⌘F finds in the conversation; pressed again in its box, the browser's own find.
   add({ id: 'task.find', title: 'Find in conversation', keybinding: 'meta+f', group: 'Task', help: false,
@@ -37363,7 +39769,7 @@ function openHelp() {
       + row('. 1–9', 'Find, Share, Fork, Work locally, Save as template, Full screen')
       + row(fmtKeys('meta+f'), 'Find in conversation')
       + row('b / B', 'Next / previous bookmark')
-      + row('[ / ]', 'Chat / Parameters')
+      + row('[ / ]', 'Chat / Status / Parameters')
       + row('{ / }', 'Previous / next attempt')
       + row('a n', 'New attempt')
       + row('i', 'Show / hide details')
@@ -37551,10 +39957,15 @@ async function renderSitePage(path = '/docs') {
   const response = await feedbackFetch(`/${page.file}`).catch(() => null);
   if (location.pathname.replace(/\/$/, '') !== page.path) return; // navigated on meanwhile
   const source = (response?.ok ? await response.text() : `# ${page.title}\n\nThis page could not be loaded. Reload to try again.`)
-    .replaceAll('{{comparison}}', () => globalThis.KarmaxSite.comparisonTable())
+    .replaceAll('{{comparison}}', () => (page.path === '/compare' ? 'TAVYA_COMPARE_TABLE_PLACEHOLDER' : globalThis.KarmaxSite.comparisonTable()))
     .replaceAll('{{glossary}}', () => globalThis.KarmaxSite.glossaryList());
   const template = document.createElement('template');
   template.innerHTML = renderMarkdown(source.replaceAll('{{origin}}', location.origin));
+  for (const p of template.content.querySelectorAll('p')) {
+    if (p.textContent.trim() === 'TAVYA_COMPARE_TABLE_PLACEHOLDER') {
+      p.outerHTML = `<div class="lp-compare-scroll docs-compare" tabindex="0" role="region" aria-label="Comparison table">${renderCompareTable({ full: true, cornerTag: 'th', brand: esc(globalThis.KarmaxSite.compare.products[0].name) })}</div>`;
+    }
+  }
   // Every section is linkable (the console points at them), links between
   // public pages stay in this tab, wide tables scroll on their own, and a
   // command copies with one click.
@@ -37565,6 +39976,7 @@ async function renderSitePage(path = '/docs') {
     if (PUBLIC_PATH.test(anchor.getAttribute('href'))) anchor.dataset.public = '';
   }
   for (const table of template.content.querySelectorAll('table')) {
+    if (table.closest('.docs-compare')) continue;
     const scroller = table.closest('.md-table-scroll');
     if (scroller) { scroller.classList.add('docs-table'); continue; }
     const wrap = document.createElement('div');
@@ -37688,21 +40100,21 @@ function renderPricing() {
         : plan.id === 'free' && S.launch?.trial ? `${credit(S.launch.trial.creditMicros)} of ${siteName()} credits free for ${S.launch.trial.days} days`
         : 'Your own cloud computer account'] : [])];
     const priceLine = plan.id === 'free' ? money(0, plan.currency)
-      : `${money(plan.monthlyBasePriceCents, plan.currency)}<small> / month${isTeam ? ` + ${money(plan.monthlyAdditionalActiveUserPriceCents, plan.currency)} per extra person` : ''}</small>`;
+      : `${money(plan.monthlyBasePriceCents, plan.currency)}<small> / month</small>${isTeam ? `<span class="price-extra">+ ${money(plan.monthlyAdditionalActiveUserPriceCents, plan.currency)} per extra person</span>` : ''}`;
     return `<article class="price-card" data-plan="${esc(plan.id)}"><div class="price-name">${esc(plan.name)}</div>
       <div class="price-value">${priceLine}</div><ul>${items.map((item) => `<li>${esc(item)}</li>`).join('')}</ul>
       ${plan.id === 'free' || checkoutReady ? '<a class="btn primary" href="/signup">Create account</a>' : '<span class="price-unavailable">Paid checkout is not yet enabled.</span>'}</article>`;
   }).join('');
-  // Packs are named by what they give: a "100 GB pack" (of storage credits), a "$10 pack" (of tavya credits a month).
+  // Packs are named by what they give: a "100 GB pack" (of storage, monthly), a "$10 pack" (of tavya credits, bought once).
   const addOns = packs ? `<div class="pricing-addons"><b>Need more?</b>
-      <span><b>${esc(formatBytes(packs.storage.bytes))} pack</b> ${esc(formatBytes(packs.storage.bytes))} more storage · ${esc(money(packs.storage.monthlyPriceCents))}/month</span>
-      ${compute ? `<span><b>${esc(credit(packs.compute.creditMicros))} pack</b> ${esc(credit(packs.compute.creditMicros))} more ${esc(siteName())} credits a month · ${esc(money(packs.compute.monthlyPriceCents))}/month</span>` : ''}
-      <small>On Individual and Team, as many as you like.</small></div>` : '';
-  const computeTerms = compute && packs ? `<p>${esc(siteName())} credits pay for the cloud computers agents work on, agents on ${esc(siteName())}’s included models, and what agents buy through ${esc(siteName())} (images, video, speech, apps), at ${packs.computePriceMultiplier}× the provider’s list price (a 2 CPU · 2 GB E2B computer is about $0.27 an hour). Work pauses when the month’s credits are used up, unless you turn on auto top-up (${esc(money(packs.computeTopUpCents ?? 1000))} at a time, up to a monthly limit you set). Computers on your own E2B, Daytona, Fly.io, Hetzner, AWS or Google Cloud account cost nothing extra and aren’t counted.</p>` : '';
+      <span><b>${esc(formatBytes(packs.storage.bytes))} pack</b> ${esc(formatBytes(packs.storage.bytes))} more storage · ${esc(money(packs.storage.monthlyPriceCents))}/month + tax</span>
+      ${compute ? `<span><b>${esc(credit(packs.compute.creditMicros))} pack</b> ${esc(credit(packs.compute.creditMicros))} of ${esc(siteName())} credits · ${esc(money(packs.compute.priceCents ?? packs.compute.monthlyPriceCents))} + tax, once · lasts until used or ${esc(packs.compute.expiryMonths ?? 12)} months</span>` : ''}
+      <small>On Individual and Team, as many as you like. Prices are before tax; you see the tax before you pay.</small></div>` : '';
+  const computeTerms = compute && packs ? `<p>${esc(siteName())} credits pay for the cloud computers agents work on, agents on ${esc(siteName())}’s included models, and what agents buy through ${esc(siteName())} (images, video, speech, apps), at ${packs.computePriceMultiplier}× the provider’s list price (a 2 CPU · 2 GB E2B computer is about $0.27 an hour). The month’s credits are used first, then packs, oldest first. Work pauses when both are used up, unless you turn on auto top-up (it buys a ${esc(money(packs.computeTopUpCents ?? 1000))} pack when credits run low, up to a monthly limit you set). Computers on your own E2B, Daytona, Fly.io, Hetzner, AWS or Google Cloud account cost nothing extra and aren’t counted.</p>` : '';
   renderPublicShell('/pricing', `<main class="pricing-page"><div class="legal-kicker">Hosted plans</div><h1>Free, Individual, and Team</h1>
       <p class="legal-summary">Every plan has unlimited projects. “Agents at once” is how many can work at the same time; more wait in line.</p>
       <div class="pricing-grid">${cards}</div>${addOns}
-      <div class="pricing-terms">${computeTerms}<p>Individual and Team renew monthly until canceled. Team is ${esc(money(team?.monthlyBasePriceCents, team?.currency))} per month including the first person, plus ${esc(money(team?.monthlyAdditionalActiveUserPriceCents, team?.currency))} per additional person per month. Cancel online from Organization settings; cancellation normally stops the next renewal and access continues through the paid period. Refunds are subject to applicable law and the payment provider’s buyer terms. Request refunds through billing support or the payment provider.</p>
+      <div class="pricing-terms">${computeTerms}<p>Individual and Team renew monthly until canceled. Team is ${esc(money(team?.monthlyBasePriceCents, team?.currency))} per month including the first person, plus ${esc(money(team?.monthlyAdditionalActiveUserPriceCents, team?.currency))} per additional person per month. Cancel online from Organization settings; cancellation normally stops the next renewal and access continues through the paid period. Refunds are subject to applicable law and the payment provider’s buyer terms. Request refunds through billing support or the payment provider. Payments are handled by Paddle; your bank may show “Paddle”.</p>
       ${!checkoutReady ? '<p class="legal-unresolved"><b>Paid checkout disabled:</b> the operator must complete the founder-reviewed entity, jurisdiction, and contact launch configuration before accepting charges.</p>' : ''}
       <p class="price-policy">${policyLinks(['terms', 'privacy', 'billing'])}</p></div></main>`);
 }
@@ -37716,8 +40128,8 @@ function openPublicAuth(path, render) {
 // The landing wears the console's look (light or dark, default or classic), like
 // Docs and Pricing: the launch film, then how a task goes, then what surrounds it, each pictured by a screenshot of the console in the
 // visitor's look (web/media/landing/<name>-light|dark.webp, design/landing-v3).
-// The film is one timeline in two cuts (design/launch-video/final): landscape, and portrait for a phone held upright.
-const LANDING_FILM = { length: '1:02', upright: '(max-width: 640px)',
+// The film is one timeline in two cuts (design/launch-video/workspace): landscape, and portrait for a phone held upright.
+const LANDING_FILM = { length: '1:29', upright: '(max-width: 640px)',
   landscape: { src: '/media/tavya-launch.mp4', poster: '/media/tavya-launch-poster.jpg', width: 1920, height: 1080 },
   portrait: { src: '/media/tavya-launch-portrait.mp4', poster: '/media/tavya-launch-portrait-poster.jpg', width: 1080, height: 1350 } };
 const landingFilmCut = () => LANDING_FILM[matchMedia(LANDING_FILM.upright).matches ? 'portrait' : 'landscape'];
@@ -37725,8 +40137,34 @@ const landingFilmCut = () => LANDING_FILM[matchMedia(LANDING_FILM.upright).match
 // compares, what people say, the questions) are web/site.js's, which the gateway reads too.
 
 // Each screenshot's size in CSS pixels (the files are 2×), so it shows at the console's own scale.
-const LANDING_SHOT_SIZES = { write: [756, 583], work: [652, 470], review: [652, 419], 'fan-out': [305, 520], vault: [960, 420],
-  autonomous: [520, 432], models: [726, 380], errand: [652, 406] };
+const LANDING_SHOT_SIZES = { write: [756, 583], work: [652, 470], review: [636, 363], 'fan-out': [319, 367], vault: [960, 420],
+  autonomous: [520, 432], models: [650, 357], files: [742, 304] };
+
+// Shared grouped comparison table for the landing page and /compare.
+function renderCompareTable({ full = false, cornerTag = 'td', brand = siteNameMarkup() } = {}) {
+  const { compare, compareCell } = globalThis.KarmaxSite;
+  const colSpan = compare.products.length + 1;
+  const compared = (value) => {
+    const parsed = compareCell(value);
+    if (parsed.tone === 'yes') {
+      return parsed.text
+        ? `<td class="yes note"><span class="cmp-badge"><i aria-hidden="true">✓</i> ${esc(parsed.text)}</span></td>`
+        : '<td class="yes"><span aria-label="Yes">✓</span></td>';
+    }
+    if (parsed.tone === 'no') {
+      return parsed.text
+        ? `<td class="no note"><span class="cmp-badge"><i aria-hidden="true">✕</i> ${esc(parsed.text)}</span></td>`
+        : '<td class="no"><span aria-label="No">✕</span></td>';
+    }
+    return `<td class="limit"><span class="cmp-badge">${esc(parsed.text)}</span></td>`;
+  };
+  const sections = full ? [...compare.groups, ['Where others differ', compare.more]] : compare.groups;
+  const corner = cornerTag === 'th' ? '<th></th>' : '<td></td>';
+  return `<table>
+    <thead><tr>${corner}${compare.products.map((product) => `<th scope="col"${product.path ? '' : ' class="us"'}>${product.path ? `<a href="${esc(product.path)}" data-public>${esc(product.name)}</a>` : brand}</th>`).join('')}</tr></thead>
+    <tbody>${sections.map(([group, rows]) => `<tr class="lp-compare-group"><th scope="colgroup" colspan="${colSpan}">${esc(group)}</th></tr>${rows.map(([label, values]) => `<tr><th scope="row">${esc(label)}</th>${compare.products.map((product) => compared(values[product.id])).join('')}</tr>`).join('')}`).join('')}</tbody>
+  </table>`;
+}
 
 function renderLanding() {
   const site = siteNameMarkup();
@@ -37743,25 +40181,22 @@ function renderLanding() {
     return ['light', 'dark'].map((look) => `<img class="lp-${look}" src="/media/landing/${name}-${look}.webp" alt="${look === 'light' ? esc(alt) : ''}"${look === 'dark' ? ' aria-hidden="true"' : ''} width="${width}" height="${height}" style="--w:${width}" loading="lazy" decoding="async">`).join('');
   };
   const automations = () => `<ul class="lp-automations">${landing.automations.map(([title, when]) => `<li><b>${esc(title)}</b><i>Repeatable</i><span>${esc(when)}</span></li>`).join('')}</ul>`;
-  // How it compares: a tick, a dash, a few words where it is neither, or a list of what it has, one to a line.
-  const compared = (value) => (value === 'yes' ? '<td class="yes"><span aria-label="Yes">✓</span></td>'
-    : !value || value === 'no' ? '<td class="no"><span aria-label="No">—</span></td>' : `<td class="part${Array.isArray(value) ? ' list' : ''}">${[value].flat().map(esc).join('<br>')}</td>`);
-  const comparison = compare.rows.length ? `<section class="lp-compare" aria-labelledby="lp-compare-title">
+  const comparison = compare.groups.length ? `<section class="lp-compare" aria-labelledby="lp-compare-title">
         <h2 id="lp-compare-title">${esc(compare.title)}</h2>
-        <div class="lp-compare-scroll" tabindex="0" role="region" aria-labelledby="lp-compare-title"><table>
-          <thead><tr><td></td>${compare.products.map((product) => `<th scope="col"${product.path ? '' : ' class="us"'}>${product.path ? `<a href="${esc(product.path)}" data-public>${esc(product.name)}</a>` : site}</th>`).join('')}</tr></thead>
-          <tbody>${compare.rows.map(([label, values]) => `<tr><th scope="row">${esc(label)}</th>${compare.products.map((product) => compared(values[product.id])).join('')}</tr>`).join('')}</tbody>
-        </table></div>
+        <div class="lp-compare-scroll" tabindex="0" role="region" aria-labelledby="lp-compare-title">${renderCompareTable({ full: false, cornerTag: 'td' })}</div>
         <p class="lp-compare-foot">${esc(compare.asOf)} · <a href="/compare" data-public>The comparison in full</a></p>
       </section>` : '';
   // The questions, with this installation's numbers; an answer's links to public pages stay in this tab.
   const trial = S.launch?.trial && (S.launch.managedCompute || []).length ? { trialCredit: formatCatalogPrice(Number(S.launch.trial.creditMicros) / 10_000), trialDays: String(S.launch.trial.days) } : {};
   const answer = (markdown) => renderMarkdown(markdown).replace(/<a href="(\/[^"]*)"[^>]*>/g, (_, href) => `<a href="${href}"${PUBLIC_PATH.test(href) ? ' data-public' : ''}>`);
   const answers = globalThis.KarmaxSite.answers(trial);
+  const heroMeta = ['Open source (AGPL)', 'Claude Code, Codex & OpenCode',
+    ...(trial.trialCredit ? [`${trial.trialCredit} free credits for ${trial.trialDays} days, no card needed`] : [])].join(' · ');
   const play = '<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M6.5 4.6v10.8a.6.6 0 0 0 .9.5l8.6-5.4a.6.6 0 0 0 0-1L7.4 4.1a.6.6 0 0 0-.9.5z"/></svg>';
+  const menuIcon = '<svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M3.5 6h13M3.5 10h13M3.5 14h13"/></svg>';
   installPublicLinks();
   document.body.classList.add('landing-active');
-  document.title = `${siteName()} — do anything with agents`;
+  document.title = `${siteName()} — the best agent workspace for all your work`;
   $('#app').innerHTML = `<div class="landing-page">
     <a class="landing-skip" href="#landing-main">Skip to content</a>
     <header class="landing-nav" aria-label="Primary navigation"><div class="landing-nav-inner">
@@ -37773,16 +40208,27 @@ function renderLanding() {
         <a href="${source}" class="landing-text-link">GitHub</a>
         <a class="landing-sign-in" id="landing-sign-in" href="/login">Sign in</a>
         <a class="landing-start" id="landing-start" href="/signup">Get started</a>
+        <details class="landing-menu">
+          <summary aria-label="Menu">${menuIcon}</summary>
+          <div class="landing-menu-panel">
+            <a href="/docs" data-public>Docs</a>
+            <a href="/pricing" data-public>Pricing</a>
+            <a href="/download" data-public>Download</a>
+            <a href="/compare" data-public>Compare</a>
+            <a href="${source}">GitHub ↗</a>
+          </div>
+        </details>
       </nav>
     </div></header>
 
     <main id="landing-main">
       <section class="lp-hero" aria-labelledby="landing-title">
-        <h1 id="landing-title">Do <em>anything</em> with agents.</h1>
-        <p class="lp-lede">Write it down. An agent does it.</p>
+        <h1 id="landing-title">The <em>best</em> agent workspace for all your work.</h1>
+        <p class="lp-lede">Any model on its own computer — across your code, files, accounts and budget.</p>
         <div class="lp-actions">
           <a class="landing-start lp-large" id="landing-hero-start" href="/signup">Get started</a>
         </div>
+        <p class="lp-meta">${esc(heroMeta)}</p>
         <figure class="lp-film">
           <video id="lp-film" src="${film.src}" poster="${film.poster}" width="${film.width}" height="${film.height}" muted loop playsinline disableremoteplayback preload="metadata"
             aria-label="${site}’s launch film, ${LANDING_FILM.length}"></video>
@@ -37816,9 +40262,9 @@ function renderLanding() {
 
       ${comparison}
 
-      <section class="lp-quotes" aria-label="What people say">${landing.quotes.map(([quote, who]) => `
+      ${landing.quotes.length ? `<section class="lp-quotes" aria-label="What people say">${landing.quotes.map(([quote, who]) => `
         <figure class="lp-quote"><blockquote>${esc(quote).replace(/\*([^*]+)\*/g, '<em>$1</em>')}</blockquote><figcaption>${esc(who)}</figcaption></figure>`).join('')}
-      </section>
+      </section>` : ''}
 
       ${answers.length ? `<section class="lp-answers" aria-labelledby="lp-answers-title">
         <h2 id="lp-answers-title">${esc(landing.answers[0])}</h2>
@@ -38636,7 +41082,7 @@ async function wireTaskPayments(box, projectId, initial, taskId, organizationId)
       box.dispatchEvent(new Event('change', { bubbles: true }));
     }
     box._setCards = next => { cards = next.filter(c => c.status !== 'canceled' && c.status !== 'inactive'); paint(); };
-    // A host filling the whole policy in (forking an Avatār starts from its cards and budget).
+    // A host filling the whole policy in (forking an Authorizer starts from its cards and budget).
     box._setPolicy = (next) => {
       selected = new Set(next.cardIds ?? cards.map(c => c.id));
       if (next.currency && [...currency.options].some((option) => option.value === next.currency)) currency.value = next.currency;

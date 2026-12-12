@@ -107,6 +107,9 @@ describe('credential Retry end to end', () => {
     expect(turns).toBe(1);
     const stored = async () => (await h.store.getTask(task.id))?.lastView as any;
     await expect.poll(async () => (await stored())?.waitingFor?.kind, { timeout: 5000 }).toBe('account');
+    // so-arena#2: only a person can sign in again, so the task is in its person's For me.
+    const asks = async () => (await h.store.attentionAsks('a', 'org_personal')).get(task.id)?.kinds;
+    await expect.poll(asks, { timeout: 5000 }).toEqual(['escalated']);
     const apiView: any = await fetch(`${base}/api/tasks/${task.id}`, { headers }).then(r => r.json());
     expect(apiView.actions.map((action: any) => action.name)).toContain('retry');
 
@@ -130,6 +133,8 @@ describe('credential Retry end to end', () => {
     expect((await retry()).status).toBe(200);
     await expect.poll(async () => (await view()).stage, { timeout: 30_000 }).toBe('review');
     expect(turns).toBe(3);
+    // The login is back: what it asks now is its Review, not a login.
+    await expect.poll(asks, { timeout: 5000 }).toEqual(['review-requested']);
     expect(await status(accountId)).toBe('available');
     const world = (await h.store.currentWorld(task.id))!;
     expect(fs.readFileSync(path.join(world.workdir ?? world.root, 'recovered.txt'), 'utf8')).toContain('RECOVERED');

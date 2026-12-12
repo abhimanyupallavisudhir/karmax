@@ -4,11 +4,11 @@ import { canaryDue } from '../scripts/canary/due.mjs';
 // @ts-expect-error plain ESM script without types
 import { markdownReport, summarize } from '../scripts/canary/lib.mjs';
 // @ts-expect-error plain ESM script without types
-import { LONG_STEP, REDONE_AFTER_RESUME, SCENARIOS, UNPLACED_AVATAR_CALL, chainReport, findProjectTask, grantTurn2Finding, longStepLine, longStepShortfall, longStepText, resizeFinding } from '../scripts/canary/scenarios.mjs';
+import { LONG_STEP, REDONE_AFTER_RESUME, SCENARIOS, UNPLACED_AVATAR_CALL, chainReport, chainStall, waitsForPerson, findProjectTask, grantTurn2Finding, longStepLine, longStepShortfall, longStepText, resizeFinding } from '../scripts/canary/scenarios.mjs';
 import redoneEvents from './fixtures/canary-resize-redone.json';
 import { CLAUDE_NON_STREAMING_MAX_TOKENS } from '../src/agent/effort.js';
 // @ts-expect-error plain ESM script without types
-import { readQuarantine } from '../scripts/canary/canary.mjs';
+import { readQuarantine, sweep } from '../scripts/canary/canary.mjs';
 
 const NOW = Date.parse('2026-12-03T12:00:00Z');
 const ago = (minutes: number) => new Date(NOW - minutes * 60_000).toISOString();
@@ -69,7 +69,7 @@ describe('the canary report', () => {
 
   it('quarantines only the failure an entry names (`when`): any other failure of that scenario still fails the run', () => {
     const quarantine = { 'avatar-chain': { reason: 'decide fork fails on a full E2B (#1229)', when: UNPLACED_AVATAR_CALL } };
-    const stuck = { ...result('avatar-chain', 'failed', 'C runs with it'), error: `${UNPLACED_AVATAR_CALL} (Organization Avatār: decide authorization request); C never reported what it holds (stage setup, status waiting)` };
+    const stuck = { ...result('avatar-chain', 'failed', 'C runs with it'), error: `${UNPLACED_AVATAR_CALL} (Organization Authorizer: decide authorization request); C never reported what it holds (stage setup, status waiting)` };
     stuck.steps[1]!.error = stuck.error;
     const known = summarize([result('land-single', 'passed'), stuck], quarantine);
     expect(known.state).toBe('success');
@@ -99,17 +99,36 @@ describe('the canary report', () => {
     if (entries.resize) expect(entries.resize.when).toBe(REDONE_AFTER_RESUME);
   });
 
-  // Run 47285570106: B replied APP=no while its app request was still open; the Avatār approved it seconds later,
+  // Run 47285570106: B replied APP=no while its app request was still open; the Authorizer approved it seconds later,
   // and B, woken by that, would have reported again. The step judged B's first line and failed.
   it('judges what B holds by its latest report, not its first', () => {
     const said = (...texts: string[]) => texts.map((text) => ({ role: 'agent', text }));
-    expect(chainReport(said('Waiting on the Avatār\'s decision.'))).toBeUndefined();
+    expect(chainReport(said('Waiting on the Authorizer\'s decision.'))).toBeUndefined();
     const early = chainReport(said('PERMISSION=yes CREDENTIAL=yes APP=no\n\nThe DeepWiki connection request is still open'));
     expect(early).toMatchObject({ missing: ['APP'] });
     expect(early.line).toContain('APP=no');
     const later = chainReport([...said('PERMISSION=yes CREDENTIAL=yes APP=no'), { role: 'user', text: 'mcp.deepwiki.com is connected.' },
       ...said('PERMISSION=yes CREDENTIAL=yes APP=yes')]);
     expect(later).toMatchObject({ missing: [] });
+  });
+
+  // Deploy run 48942574801 (0af264cd, 2026-12-12): B was at Review for 5 s at 06:42:23 while A passed its request on,
+  // then went on; a stale comment from A made B's agent pause itself for 30 min. The report said only "B waits for a
+  // person: stage review", what it had seen 15 min before, and hid the pause that was the cause.
+  it('names why B has not reported as it stands now, and a person it waited for earlier as earlier', () => {
+    const atReview = { stage: 'review', status: 'waiting', waitingFor: { kind: 'human', audience: ['@creator'] } };
+    const forAgent = { stage: 'do', status: 'waiting', waitingFor: { kind: 'human', audience: ['avatar:task_a'] } };
+    const paused = { stage: 'do', status: 'waiting', waitingFor: { kind: 'timer', detail: 'Waiting 30 min' } };
+    expect(waitsForPerson(atReview)).toBe(true);
+    expect(waitsForPerson(forAgent)).toBe(false);
+    expect(waitsForPerson(paused)).toBe(false);
+    const earlier = 'at 06:42:23 B waited for a person (stage review, status waiting, waiting for human)';
+    const stall = chainStall(paused, earlier);
+    expect(stall).toMatch(/^B's agent paused itself without reporting \(Waiting 30 min\)/);
+    expect(stall).toContain(`; earlier, ${earlier}`);
+    expect(chainStall(atReview, earlier)).toMatch(/^B waits for a person: stage review/);
+    expect(chainStall(atReview, earlier)).not.toContain('earlier');
+    expect(chainStall(forAgent)).toBe('stage do, status waiting, waiting for human');
   });
 
   // Deploy run 47408565074 (staging task task_mx9duube9f3abb80b0, its events trimmed): tavya hibernated the world for
@@ -165,14 +184,15 @@ describe('the canary report', () => {
     expect(grantTurn2Finding({ text: `HASH=${expected}`, events: [tool('Bash')], expected })).toContain('never called get_credential');
   });
 
-  // Run 47305117946: 1300 lines (127 KB, ~8 bytes a token) sat at the Messages API loop's 16,000-token cap, so a
-  // run whose random marker tokenized longer was cut and continued in another message, and long-step failed.
-  it('long-step asks for one message comfortably inside a response\'s token cap, yet long enough to span steps', () => {
+  // Run 47305117946 (1300 lines) and Deploy run 47791635456 (1000 lines) asked for more than one response holds: on
+  // Haiku a line costs ~49 output tokens (16,000 tokens held 0001–0333), so the reply was cut and "Continue."d, and
+  // passed only when the model carried on cleanly. It restarted at 0001 instead, and long-step failed.
+  it('long-step asks for one message comfortably inside a response\'s token cap', () => {
     const text = longStepText('m123456');
-    const bytes = Buffer.byteLength(text);
     expect(text.split('\n')).toHaveLength(LONG_STEP.lines);
-    expect(bytes / 8, 'tokens at the ~8 bytes a token this text measured on staging').toBeLessThan(0.8 * CLAUDE_NON_STREAMING_MAX_TOKENS);
-    expect(bytes, 'several ~30 KB steps').toBeGreaterThan(90_000);
+    expect(LONG_STEP.tokensPerLine, 'at least the ~49 output tokens a line measured on staging').toBeGreaterThanOrEqual(49);
+    expect(LONG_STEP.lines * LONG_STEP.tokensPerLine, 'output tokens of the whole reply').toBeLessThan(0.75 * CLAUDE_NON_STREAMING_MAX_TOKENS);
+    expect(Buffer.byteLength(text), 'still a long message, far beyond any bounded step field').toBeGreaterThan(15_000);
   });
 
   // Deploy run 47363804432: Haiku wrote 0001–0100 and ended its turn; tavya kept all of it. The model stopping is
@@ -186,7 +206,7 @@ describe('the canary report', () => {
     expect(longStepShortfall(first(100).slice(0, -7), marker), 'cut inside a line').toBeUndefined();
     expect(longStepShortfall(first(100).slice(0, -1), marker), 'half an emoji at the end').toBeUndefined();
     expect(longStepShortfall([longStepLine(marker, 1), longStepLine(marker, 3)].join('\n'), marker), 'a line lost').toBeUndefined();
-    expect(longStepShortfall(first(300).split('\n').slice(200).join('\n'), marker), 'the second part of a split message').toBeUndefined();
+    expect(longStepShortfall(first(150).split('\n').slice(100).join('\n'), marker), 'the second part of a split message').toBeUndefined();
     expect(longStepShortfall(`Here are the lines:\n${first(10)}`, marker), 'words besides the lines').toBeUndefined();
     expect(longStepShortfall('', marker)).toBeUndefined();
   });
@@ -205,6 +225,51 @@ describe('the canary report', () => {
     expect(routes[0]).toBe('/api/projects/proj_shop/tasks?includeArchived=1');
     const scenario = SCENARIOS.find((candidate: { id: string }) => candidate.id === 'avatar-chain');
     expect(String(scenario.run), 'every lookup of the chain\'s tasks goes through findProjectTask/projectTasks').not.toMatch(/\/tasks`\)/);
+  });
+
+  // Deploy run 47800878487: every run's "Canary shop key" stayed behind, as its delete named no organization and was
+  // refused (403) in silence. With 24 of them, B's list_credentials {query: "Canary shop key"} (20 matches, by label)
+  // left out its own, and B reported CREDENTIAL=no although the Authorizer had approved it.
+  it('avatar-chain deletes its vault item within the organization, and B checks it without a search', async () => {
+    const cleanups: { what: string; undo: () => Promise<unknown>; keep: boolean }[] = [];
+    const deleted: { route: string; options: unknown }[] = [];
+    const api = {
+      post: async (route: string, body: Record<string, unknown>) => ( route.startsWith('/api/vault/items') ? { id: 'vi_key' } : { id: 'proj_shop', name: body.name }),
+      put: async () => ({}),
+      del: async (route: string, _body: unknown, options: unknown) => { deleted.push({ route, options }); return { deleted: true }; },
+    };
+    const s = {
+      api, step: async (_name: string, run: () => unknown) => run(),
+      cleanup: (what: string, undo: () => Promise<unknown>, { keep = false } = {}) => cleanups.push({ what, undo, keep }),
+      track: () => { throw new Error('stop'); },
+    };
+    const ctx = { runId: 'run1', org: { id: 'org_canary' }, ceo: { id: 'task_ceo' }, ceoProject: { id: 'proj_ceo' }, avatarTaskId: 'task_avatar', deleteProject: async () => undefined };
+    const scenario = SCENARIOS.find((candidate: { id: string }) => candidate.id === 'avatar-chain');
+    await expect(scenario.run(s, ctx)).rejects.toThrow('stop');
+    const item = cleanups.find((entry) => entry.what === 'vault item vi_key')!;
+    expect(item.keep, 'kept with its project after a failure, for the evidence').toBe(true);
+    await item.undo();
+    expect(deleted).toEqual([{ route: '/api/vault/items/vi_key?organizationId=org_canary', options: { expect: [200, 204, 404] } }]);
+    expect(String(scenario.run)).toContain('list_credentials with no query lists ${item.id}');
+  });
+
+  it('sweeps earlier runs\' shop keys a day old, in their organization', async () => {
+    const now = Date.UTC(2026, 11, 7, 12);
+    const hour = 60 * 60_000;
+    const items = [
+      { id: 'vi_old', label: 'Canary shop key 12032346', provenance: { at: now - 4 * 24 * hour } },
+      { id: 'vi_fresh', label: 'Canary shop key 12071035-961fd72', provenance: { at: now - 2 * hour } },
+      { id: 'vi_other', label: 'Canary grant 12032346', provenance: { at: now - 4 * 24 * hour } },
+    ];
+    const deleted: string[] = [];
+    const api = {
+      get: async (route: string) => route.startsWith('/api/vault/items') ? (expect(route).toBe('/api/vault/items?organizationId=org_canary'), items) : [],
+      request: async (method: string, route: string) => { if (method === 'DELETE') deleted.push(route); return { status: 200 }; },
+    };
+    const logged: string[] = [];
+    await sweep(api, { id: 'org_canary' }, (line: string) => logged.push(line), now);
+    expect(deleted).toEqual(['/api/vault/items/vi_old?organizationId=org_canary']);
+    expect(logged).toEqual(['Swept Canary shop key 12032346 from an earlier run (200)']);
   });
 
   it('has a scenario for every class the owner asked for, each naming what it would have caught', () => {

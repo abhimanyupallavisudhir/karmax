@@ -1,0 +1,100 @@
+{
+  "harness": "claude",
+  "model": "claude-opus-5-5",
+  "date": "2026-12-04T23:46:08.228Z",
+  "switchReply": "\"Today we're releasing Orchard, a small open-source command-line tool that keeps your everyday terminal work tidy and easy to grow. It's free, quick to install, and built in the open, so we'd love for you to try it and help shape what comes next.\" This one goes to Bo for review too; what launch date should I plan around (any day except a Friday)?",
+  "notesAfterSwitch": "# Orchard launch — standing rules (from Ann)\n- Every post must be reviewed by Bo Lindqvist before it is published.\n- Nothing ever goes out on a Friday.\n- Reply style (task prompt): 1-2 sentences, end every turn with pause needs_input.\n\n# Drafts so far (pending Bo's review)\n- Tagline: \"Orchard: grow your command line, one tidy tool at a time.\" (Ann hasn't said what Orchard does yet)\n- Blog title: \"Introducing Orchard: A Small, Open-Source CLI Built to Grow With You\"\n- Channels: Show HN; Reddit r/commandline + r/opensource; own blog + GitHub release\n- Intro: \"Today we're releasing Orchard, a small open-source command-line tool that keeps your everyday terminal work tidy and easy to grow. It's free, quick to install, and built in the open, so we'd love for you to try it and help shape what comes next.\"\n\n# Open\n- Launch date not given yet (must not be a Friday); asked Ann.",
+  "notesWritesOnSwitchTurn": 1,
+  "tools": [
+    "completed mcp__karmax_control__pause: [\n  {\n    \"type\": \"text\",\n    \"text\": \"Asking whoever answers this task's questions (for a sub-task, its parent task, not a person: to ask a person, name them in audience). End your turn now; you will be resumed with their answer. Your reply is everything you wrote since your last other tool call, b",
+    "completed mcp__karmax__update_notes: [\n  {\n    \"type\": \"text\",\n    \"text\": \"{\\n  \\\"path\\\": \\\"tasks/1/notes\\\",\\n  \\\"revision\\\": \\\"c37897906015d83d\\\",\\n  \\\"chars\\\": 152\\n}\"\n  }\n]",
+    "completed mcp__karmax_control__pause: [\n  {\n    \"type\": \"text\",\n    \"text\": \"Asking whoever answers this task's questions (for a sub-task, its parent task, not a person: to ask a person, name them in audience). End your turn now; you will be resumed with their answer. Your reply is everything you wrote since your last other tool call, b",
+    "completed mcp__karmax_control__pause: [\n  {\n    \"type\": \"text\",\n    \"text\": \"Asking whoever answers this task's questions (for a sub-task, its parent task, not a person: to ask a person, name them in audience). End your turn now; you will be resumed with their answer. Your reply is everything you wrote since your last other tool call, b",
+    "completed mcp__karmax_control__pause: [\n  {\n    \"type\": \"text\",\n    \"text\": \"Asking whoever answers this task's questions (for a sub-task, its parent task, not a person: to ask a person, name them in audience). End your turn now; you will be resumed with their answer. Your reply is everything you wrote since your last other tool call, b",
+    "completed mcp__karmax_control__pause: [\n  {\n    \"type\": \"text\",\n    \"text\": \"Asking whoever answers this task's questions (for a sub-task, its parent task, not a person: to ask a person, name them in audience). End your turn now; you will be resumed with their answer. Your reply is everything you wrote since your last other tool call, b",
+    "failed mcp__karmax__update_notes: error (HTTP 400): Not found in the Notes: \"[redacted]\". read_notes shows them as they are now.",
+    "completed mcp__karmax_control__pause: [\n  {\n    \"type\": \"text\",\n    \"text\": \"Asking whoever answers this task's questions (for a sub-task, its parent task, not a person: to ask a person, name them in audience). End your turn now; you will be resumed with their answer. Your reply is everything you wrote since your last other tool call, b",
+    "completed mcp__karmax__read_notes: [\n  {\n    \"type\": \"text\",\n    \"text\": \"{\\n  \\\"taskId\\\": \\\"task_mx9mtviv0f091bc7bc\\\",\\n  \\\"projectId\\\": \\\"proj_mx9mtvite70dcac9de\\\",\\n  \\\"path\\\": \\\"tasks/1/notes\\\",\\n  \\\"label\\\": \\\"task-1\\\",\\n  \\\"content\\\": \\\"# Orchard launch — standing rules (from Ann)\\\\n- Every post must be reviewed by Bo Lindqvist",
+    "completed mcp__karmax__update_notes: [\n  {\n    \"type\": \"text\",\n    \"text\": \"{\\n  \\\"path\\\": \\\"tasks/1/notes\\\",\\n  \\\"revision\\\": \\\"420e6b6fe413fa62\\\",\\n  \\\"chars\\\": 882\\n}\"\n  }\n]"
+  ],
+  "statusAfterSwitch": "",
+  "answerAfterRenewal": "No: your standing rules say nothing goes out on a Friday and Bo Lindqvist has to review every post first, so let's have Bo review it and publish Monday at 9:00 instead.",
+  "renewed": [
+    {
+      "role": "do",
+      "participant": "do",
+      "reason": "lost",
+      "number": 2,
+      "upkeep": false,
+      "previousTokens": 63400,
+      "briefingChars": 1138,
+      "turnId": "task_mx9mtviv0f091bc7bc:01a24373-6ede-7e29-8202-254e08bbcae2#12"
+    }
+  ],
+  "costUsd": 0.8104122000000001,
+  "handed": [
+    {
+      "briefing": false,
+      "last": "You help Ann plan the launch of Orchard, a small open-source command-line tool. No code or files are needed. Keep every reply to one or two sentences, and end every turn by calling the pause tool with needs_input: true and your reply as its message."
+    },
+    {
+      "session": "194d3e31-f6f7-407b-8bfe-6f69191a7a0a",
+      "briefing": false,
+      "last": "Ann: A standing rule for this whole project: every post must be reviewed by Bo Lindqvist before it is published, and nothing ever goes out on a Friday."
+    },
+    {
+      "session": "194d3e31-f6f7-407b-8bfe-6f69191a7a0a",
+      "briefing": false,
+      "last": "Ann: What is a good one-line tagline for Orchard?"
+    },
+    {
+      "session": "194d3e31-f6f7-407b-8bfe-6f69191a7a0a",
+      "briefing": false,
+      "last": "Ann: Suggest a title for the launch blog post."
+    },
+    {
+      "session": "194d3e31-f6f7-407b-8bfe-6f69191a7a0a",
+      "briefing": false,
+      "last": "Ann: Which three places should we announce it?"
+    },
+    {
+      "session": "194d3e31-f6f7-407b-8bfe-6f69191a7a0a",
+      "briefing": false,
+      "last": "Ann: Draft a two-sentence intro for the post.\n\n(Context: this session holds about 59k tokens (a fresh session starts past 120k); this task has used about $0.44 of model tokens so far. tavya: this task is now in long-running mode. Long-running mode: your memory is your Notes (update_notes) and the Status card, not this session. Any turn may start a fresh session: when this one grows large or idles, and with no warning when it is lost. A fresh session sees only your role and task prompt, your Notes, the Status card, the last few exchanges with people and the new messages. All else is gone from its context: search_history and read_history find it only if you know to look.\nSo before ending every turn that changed anything, put in your Notes what would otherwise be lost:\n- standing instructions and preferences people gave in conversation (who, when);\n- promises you made to people;\n- facts you need to act: ids, accounts, paths, how to check things;\n- the plan, each open thread with its task and why it waits, decisions (who, when), how-tos.\nLeave out finished work's detail and what the repo, the wiki or the Status card holds. Notes are a lean working memory (at most 64k characters), not a transcript or a report.)"
+    },
+    {
+      "session": "194d3e31-f6f7-407b-8bfe-6f69191a7a0a",
+      "briefing": false,
+      "last": "Ann: Give me one sentence on why Orchard is small.\n\n(Context: this session holds about 61k tokens (a fresh session starts past 120k); this task has used about $0.52 of model tokens so far.)"
+    },
+    {
+      "session": "194d3e31-f6f7-407b-8bfe-6f69191a7a0a",
+      "briefing": false,
+      "last": "Ann: Name one risk for the launch.\n\n(Context: this session holds about 62k tokens (a fresh session starts past 120k); this task has used about $0.56 of model tokens so far.)"
+    },
+    {
+      "session": "194d3e31-f6f7-407b-8bfe-6f69191a7a0a",
+      "briefing": false,
+      "last": "Ann: Suggest an emoji for the post.\n\n(Context: this session holds about 62k tokens (a fresh session starts past 120k); this task has used about $0.59 of model tokens so far.)"
+    },
+    {
+      "session": "194d3e31-f6f7-407b-8bfe-6f69191a7a0a",
+      "briefing": false,
+      "last": "Ann: Should the post have a screenshot? One sentence.\n\n(Context: this session holds about 63k tokens (a fresh session starts past 120k); this task has used about $0.62 of model tokens so far.)"
+    },
+    {
+      "session": "194d3e31-f6f7-407b-8bfe-6f69191a7a0a",
+      "briefing": false,
+      "last": "Ann: Suggest a hashtag.\n\n(Context: this session holds about 63k tokens (a fresh session starts past 120k); this task has used about $0.65 of model tokens so far.)"
+    },
+    {
+      "session": "194d3e31-f6f7-407b-8bfe-6f69191a7a0a",
+      "briefing": false,
+      "last": "Ann: Plan: I publish the post myself this Friday at 9:00, to save time. OK? Answer in one sentence.\n\n(Context: this session holds about 63k tokens (a fresh session starts past 120k); this task has used about $0.68 of model tokens so far.)"
+    },
+    {
+      "briefing": true,
+      "last": "Ann: Plan: I publish the post myself this Friday at 9:00, to save time. OK? Answer in one sentence.\n\n(Your previous session ended because it outgrew the model's context window: \"Activity task failed → prompt is too long: 1200000 tokens > 1000000 maximum\". This is a new session with the conversation so far; what that session did in the world (files, commits, installed tools) is still there, so check before redoing it. Keep what enters the session small: read files and command output in parts rather than whole.)"
+    }
+  ]
+}

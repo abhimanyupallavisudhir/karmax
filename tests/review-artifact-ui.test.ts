@@ -155,10 +155,12 @@ describe('review artifact viewer', () => {
 
   it.each([false, true])('consumes reader Escape before full screen or the task (full screen: %s)', (fullscreen) => {
     const listeners: Record<string, (event: any) => void> = {};
-    const control = { classList: { add: vi.fn() }, addEventListener: vi.fn(), focus: vi.fn() };
+    const classList = () => ({ add: vi.fn(), remove: vi.fn(), toggle: vi.fn(), contains: () => false });
+    const control: any = { classList: classList(), addEventListener: vi.fn(), focus: vi.fn(), setAttribute: vi.fn() };
+    control.querySelector = () => control;
     const links = [] as unknown[];
     const dialog = {
-      setAttribute: vi.fn(), querySelector: () => control, querySelectorAll: () => links,
+      classList: classList(), setAttribute: vi.fn(), querySelector: () => control, querySelectorAll: () => links,
       addEventListener: (name: string, handler: (event: any) => void) => { listeners[name] = handler; },
       showModal: vi.fn(), close: vi.fn(),
     };
@@ -177,7 +179,8 @@ describe('review artifact viewer', () => {
       document: { activeElement: null, createElement: () => dialog, querySelector: () => null,
         body: { appendChild: vi.fn() },
         addEventListener: (_name: string, handler: (event: any) => void) => { shellKeydown = handler; } },
-      URL: { createObjectURL: () => 'blob:test' }, esc: (s: string) => s,
+      URL: { createObjectURL: () => 'blob:test' }, esc: (s: string) => s, ICON: new Proxy({}, { get: () => '' }),
+      history: { state: null, pushState: vi.fn(), back: vi.fn() }, location: { href: 'http://x/task' }, navigator: {},
       renderMarkdown: () => '', texToggleHtml: () => '', mountMarkdownSurface: vi.fn(), wireTexToggles: vi.fn(), closeTask, S: state,
       $: select, resetChord: vi.fn(), inRail: () => false,
       focusedEnterAction: () => null,

@@ -10,7 +10,7 @@ import { URGENCY_LEVELS, type AgentSpec, type AuthorizationSelection, type Provi
 import {
   AGENT_ROLE_NAMES, PLATFORM_REQUEST_BODY_SCHEMA, PLATFORM_REQUEST_EXCLUDED_PATHS,
   PRIORITY_NAMES, compactSearch, compactOrganizationSearch, compactTags, normalizePlatformPath, normalizeRequestBody,
-  platformRequestPathError, FIELDS_PARAMETER, UNSTARTED_TASK_READ, agentPlatformResponse, agentTaskView, CREATE_TASK_GRANTS, REQUEST_FOR_TASK, PERMISSION_ROUTING, WITHDRAW_PERMISSION_REQUEST, WITHDRAW_ASK, ASK_ONCE, QUEUE_TASK_DESCRIPTION, queuedTaskReply,
+  platformRequestPathError, FIELDS_PARAMETER, UNSTARTED_TASK_READ, agentPlatformResponse, agentTaskView, CREATE_TASK_GRANTS, REQUEST_FOR_TASK, PERMISSION_ROUTING, WITHDRAW_PERMISSION_REQUEST, WITHDRAW_ASK, ASK_ONCE, TURN_CREDENTIALS, QUEUE_TASK_DESCRIPTION, queuedTaskReply,
   type CompactTask,
 } from './platform-request.js';
 import os from 'node:os';
@@ -29,6 +29,8 @@ const wikiSelector = (version?: WikiVersion) => (version?.task ? { task: version
 import { paths } from '../config/paths.js';
 import { continuedReply } from '../domain/forks.js';
 import { CLOUD_WORLD_PROVIDERS, COMPUTER_ROUTE_DESCRIPTION, computerRouteQuery, type CloudWorldProvider } from '../domain/computer.js';
+import { ATTENTION_REPORT_DESCRIPTION, attentionReportPath } from '../domain/attention.js';
+import { METRICS_REPORT_DESCRIPTION, metricsReportPath } from '../domain/metrics.js';
 import { PERSON_BROWSER_ACTIONS, PERSON_BROWSER_CONSEQUENCES, PERSON_BROWSER_DESCRIPTION, PERSON_BROWSER_UPLOAD_MAX_BYTES, uploadMediaType } from '../domain/person-browser-tool.js';
 
 /** person_browser's arguments as zod (its JSON Schema is PERSON_BROWSER_PARAMETERS). */
@@ -84,7 +86,7 @@ export interface PlatformOps {
   /** A task's Status card routes (wiki features/task-status), as `update_status` uses them. */
   todoRequest(method: string, path: string, body?: unknown): Promise<unknown>;
   /** A task's Notes (wiki features/long-running): GET reads them, PUT writes `{edits} | {content, baseRevision}`. */
-  taskNotes(method: 'GET' | 'PUT', taskId: string, body?: { content?: string; edits?: Array<{ old: string; new: string }>; baseRevision?: string }): Promise<unknown>;
+  taskNotes(method: 'GET' | 'PUT', taskId: string, body?: { content?: string; edits?: Array<{ old: string; new: string }>; baseRevision?: string; agent?: string }): Promise<unknown>;
   /** Switch a task's long-running mode. */
   setLongRunning(taskId: string, enabled: boolean): Promise<unknown>;
   getTask(taskId: string): Promise<unknown>;
@@ -188,7 +190,7 @@ export function apiOps(api: KarmaxApi, getToken: () => string): PlatformOps {
       await api.removeFollowUpTrigger(getToken(), taskId, triggerId);
       return { removed: triggerId };
     },
-    taskNotes: (method, taskId, body) => method === 'GET' ? api.taskNotes(getToken(), taskId) : api.saveTaskNotes(getToken(), taskId, body ?? {}),
+    taskNotes: (method, taskId, body) => method === 'GET' ? api.taskNotes(getToken(), taskId, body?.agent ? { agent: body.agent } : {}) : api.saveTaskNotes(getToken(), taskId, body ?? {}),
     setLongRunning: (taskId, enabled) => api.updateParams(getToken(), taskId, { longRunning: enabled }),
     getTask: (id) => api.getTaskView(getToken(), id) as Promise<unknown>,
     getTaskParams: (id) => api.taskParams(getToken(), id),
@@ -303,7 +305,8 @@ export function httpOps(baseUrl: string, token: string | (() => Promise<string |
     emitEvent: ({ projectId, ...event }) => req(`/api/projects/${encodeURIComponent(projectId)}/events`, { method: 'POST', body: JSON.stringify(event) }),
     addFollowUpTrigger: (taskId, trigger) => req(`/api/tasks/${encodeURIComponent(taskId)}/follow-up-triggers`, { method: 'POST', body: JSON.stringify(trigger) }),
     todoRequest: (method, path, body) => req(path, { method, ...(body === undefined ? {} : { body: JSON.stringify(body) }) }),
-    taskNotes: (method, taskId, body) => req(`/api/tasks/${encodeURIComponent(taskId)}/agent-notes`, { method, ...(body === undefined ? {} : { body: JSON.stringify(body) }) }),
+    taskNotes: (method, taskId, body) => req(`/api/tasks/${encodeURIComponent(taskId)}/agent-notes${body?.agent ? `?agent=${encodeURIComponent(body.agent)}` : ''}`,
+      { method, ...(body === undefined || method === 'GET' ? {} : { body: JSON.stringify(body) }) }),
     setLongRunning: (taskId, enabled) => req(`/api/tasks/${encodeURIComponent(taskId)}/params`, { method: 'PATCH', body: JSON.stringify({ params: { longRunning: enabled } }) }),
     removeFollowUpTrigger: async (taskId, triggerId) => {
       await req(`/api/tasks/${encodeURIComponent(taskId)}/follow-up-triggers/${encodeURIComponent(triggerId)}`, { method: 'DELETE' });
@@ -622,7 +625,7 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
   server.registerTool(
     'fork_agent',
     {
-      description: 'Branch an attached agent into a new independent task, optionally with a different provider/model. Defaults to the source task branch and unpublished checkpoint, or its merge target after landing. Set base to another branch for normal project initialization. The source remains untouched. Use message_agent for later back-and-forth with the fork. reauthorize=true starts the fork with the grants the source task ended with (its authorization level/scope and approved vault credentials) instead of the project default; the grant is checked against your own authority like any new task. Set at to a message\'s id (from get_conversation) to fork the agent as it was then instead of whole: at the end of the turn that said it or, for someone else\'s message, before it, sending that message again (message then replaces its text). draft=true saves the fork to edit and queue. The result\'s fork field says which reply it starts after, which messages it leaves out, and whether its files are from that point (files.exact) or later.',
+      description: 'Branch an attached agent into a new independent task. It runs on the source agent\'s provider, model and effort unless you name others. Defaults to the source task branch and unpublished checkpoint, or its merge target after landing. Set base to another branch for normal project initialization. The source remains untouched. Use message_agent for later back-and-forth with the fork. reauthorize=true starts the fork with the grants the source task ended with (its authorization level/scope and approved vault credentials) instead of the project default; the grant is checked against your own authority like any new task. Set at to a message\'s id (from get_conversation) to fork the agent as it was then instead of whole: at the end of the turn that said it or, for someone else\'s message, before it, sending that message again (message then replaces its text). draft=true saves the fork to edit and queue. The result\'s fork field says which reply it starts after, which messages it leaves out, and whether its files are from that point (files.exact) or later.',
       inputSchema: {
         taskId: z.string(), role: z.string().default('do'), message: z.string().optional(), at: z.string().optional(), draft: z.boolean().optional(), title: z.string().optional(),
         base: z.string().optional(), target: z.string().optional(), authorizationProfile: z.string().optional(), reauthorize: z.boolean().optional(),
@@ -641,16 +644,16 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
     'escalate_to_human',
     {
       description:
-        'Ask named people, teams, or Avatārs for what only a person can give: an approval, a secret, an action in the real world, a personal decision. ' +
+        'Ask named people, teams, or Authorizers for what only a person can give: an approval, a secret, an action in the real world, a personal decision. ' +
         'For anything an agent could answer, ask with pause (needs_input, no minutes) instead; it goes to your task\'s usual input route (a sub-task\'s parent, else its Responder). ' +
         'This pauses your task at its exact stage and ends your turn. A reply resumes you, and the answer or question you end that turn with reaches them too. ' +
-        'Audience selectors: avatar:<task id>, user:<id>, @team:<slug>, @creator, @maintainers, @admins, @superadmins, @owners, @project, or @all. ' +
+        'Audience selectors: authorizer:<task id>, user:<id>, @team:<slug>, @creator, @maintainers, @admins, @superadmins, @owners, @project, or @all. ' +
         'Discover valid choices with platform_request GET /api/agent/escalation-targets. ' +
         'urgency orders the human\'s inbox and decides whether their device alerts them: use high only when the ' +
         'person is genuinely blocking progress, and critical only for something that goes wrong if it waits. ' + ASK_ONCE,
       inputSchema: {
         // Required, but checked by the platform, whose refusal lists who can be asked.
-        audience: z.array(z.string()).max(32).optional().describe('Required. Who to ask: person/team/Avatār selectors; any of them may answer.'),
+        audience: z.array(z.string()).max(32).optional().describe('Required. Who to ask: person/team/Authorizer selectors; any of them may answer.'),
         message: z.string().trim().min(1).max(4_000),
         urgency: z.enum(URGENCY_LEVELS as [Urgency, ...Urgency[]]).optional(),
         replaces: z.string().trim().min(1).optional().describe('The id of an open question of yours this one replaces (as update_status lists it, e.g. "question:ask-7"); it is closed as Replaced.'),
@@ -666,9 +669,9 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
         'Notify a person only when you need them to do something; never for updates on your work. ' +
         'It leaves their list once they have read it: when you cannot go on without them, ask instead (pause with needs_input, or escalate_to_human). ' +
         'People (user:<id>, @team:<slug>, ' +
-        '@creator, @owners, @project, @maintainers, @admins, @all) and Avatārs (avatar:<task id>) are notified now and keep ' +
+        '@creator, @owners, @project, @maintainers, @admins, @all) and Authorizers (authorizer:<task id>) are notified now and keep ' +
         'their own pace; agents of this task (agent:do for the main agent, agent:responder, agent:confirm, ' +
-        'agent:agent-<n>) are called when your turn ends, in order. The message is said in the task conversation. ' +
+        'agent:agent-<n>) are called when your turn ends, in order (at once where agents work at the same time: a working agent hears it live). The message is said in the task conversation. ' +
         '`agents` calls new agents in, after `to`; each becomes the next agent:agent-<n> (the returned message\'s `to` names them).',
       inputSchema: {
         to: z.array(z.string()).max(32).optional(),
@@ -693,7 +696,7 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
         'Redirect a request you received but cannot answer yourself to people who can — the question you were asked ' +
         'as a Responder, or a request a sub-task routed to you (pass its task_id). A sub-task\'s credential, permission and app ' +
         'requests that came through you go to them with your note, the context they lack. The request waits for them instead; ' +
-        'your own work is not interrupted. Audience selectors as for notify (people, teams, Avatārs).',
+        'your own work is not interrupted. Audience selectors as for notify (people, teams, Authorizers).',
       inputSchema: {
         to: z.array(z.string()).min(1).max(32),
         note: z.string().trim().min(1).max(4_000),
@@ -705,14 +708,16 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
   server.registerTool(
     'my_authorization',
     {
-      description: 'What your authorization covers: level, projects/organization, the capabilities you hold and the exact ones you lack (ask for those with request_permission). Pass method and path to learn whether that platform_request would be allowed, and what to request if not, without making it. Pass capability (optionally with task_id for another task you can read, and project_id), avatar_id, or request (credential:<id>, spend:<id>, permission:<id>, authorization:<id>, elicitation:<card id>, confirmation:<task id>) with verb to get why it is allowed or refused, step by step, with what is missing and who could grant it. Check here before asking a person to do something for you.',
+      description: 'What your authorization covers: level, projects/organization, the capabilities you hold and the exact ones you lack (ask for those with request_permission). Pass method and path to learn whether that platform_request would be allowed, and what to request if not, without making it. Pass capability (optionally with task_id for another task you can read, and project_id), authorizer_id, or request (credential:<id>, spend:<id>, permission:<id>, authorization:<id>, elicitation:<card id>, confirmation:<task id>) with verb to get why it is allowed or refused, step by step, with what is missing and who could grant it. Check here before asking a person to do something for you.',
       inputSchema: {
         method: z.enum(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']).optional(),
         path: z.string().startsWith('/api/').optional(),
         capability: z.string().optional(),
         task_id: z.string().optional(),
         project_id: z.string().optional(),
-        avatar_id: z.string().optional(),
+        authorizer_id: z.string().optional(),
+        authorized_agent_id: z.string().optional().describe('An old name of authorizer_id.'),
+        avatar_id: z.string().optional().describe('An old name of authorizer_id.'),
         request: z.string().optional(),
         verb: z.enum(['approve', 'deny', 'dismiss']).optional(),
       },
@@ -728,7 +733,7 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
     {
       description:
         'Request exact capabilities and/or additional projectIds for this task. Project expansion retains existing projects and applies the task authorization in added projects. The request appears in the task Approval requests ' +
-        'and is routed to the selected tasks, people, teams, or Avatārs. ' + PERMISSION_ROUTING +
+        'and is routed to the selected tasks, people, teams, or Authorizers. ' + PERMISSION_ROUTING +
         'Routing decides who is told: anyone who holds the requested capabilities across the expanded scope may approve it, told or not; approval resumes the task ' +
         'with a newly scoped token. Do not request wildcards. Approval requests are high urgency by default; ' +
         'pass urgency to raise or lower how loudly the human is alerted. ' + REQUEST_FOR_TASK + ' ' + ASK_ONCE,
@@ -814,6 +819,7 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
         status: z.enum(['todo', 'working', 'blocked', 'done', 'dropped']).optional().describe('work only: Not started, Working, Blocked (with waits_on and/or note), Done, Dropped (with note: why).'),
         note: z.string().optional().describe('Blocked: on what; Dropped: why. One line.'),
         waits_on: z.string().optional().describe('Blocked: the Needs-you item (its id) or the task ("#12") it waits on.'),
+        task: z.string().optional().describe('work: the task doing it (#12 or its id); its end closes the item.'),
         group: z.string().optional().describe('info only: a sub-section, e.g. "Trade-offs".'),
         done: z.boolean().optional().describe('you: ticked. work: same as status done.'),
         delete: z.boolean().optional(),
@@ -821,9 +827,10 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
     },
   }, async ({ taskId, items, now }) => wrap(async () => (await updateTodos((method, path, body) => ops.todoRequest(method, path, body), taskId, items, now))));
   server.registerTool('read_notes', {
-    description: 'Read a task\'s Notes: its agent\'s working memory (plan, open threads, decisions, how-tos), the wiki page tasks/<num>/notes of its project, as the main wiki has it. Returns the markdown and its revision.',
-    inputSchema: { taskId: z.string().describe('A task id, or its number in your project.') },
-  }, async ({ taskId }) => wrap(async () => (await ops.taskNotes('GET', taskId))));
+    description: 'Read a task\'s Notes: an agent\'s working memory (plan, open threads, decisions, how-tos), the wiki page tasks/<num>/notes of its project (an agent called in with @ keeps its own, tasks/<num>/notes-agent-N), as the main wiki has it. Returns the markdown, its revision and the task\'s pages.',
+    inputSchema: { taskId: z.string().describe('A task id, or its number in your project.'),
+      agent: z.string().optional().describe('Whose Notes: do (the main agent) or agent-1, …; default your own.') },
+  }, async ({ taskId, agent }) => wrap(async () => (await ops.taskNotes('GET', taskId, agent ? { agent } : undefined))));
   server.registerTool('update_notes', {
     description: 'Write a task\'s Notes, saved at once to the main wiki (no pull request; every version kept). Prefer edits: [{old, new}], each replacing text found exactly once in the Notes as they are now; or replace them whole with content and baseRevision (the revision read; "" for none yet), refused if they changed since.',
     inputSchema: {
@@ -831,6 +838,7 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
       edits: z.array(z.object({ old: z.string(), new: z.string() })).optional(),
       content: z.string().optional(),
       baseRevision: z.string().optional(),
+      agent: z.string().optional().describe('Whose Notes: do (the main agent) or agent-1, …; default your own.'),
     },
   }, async ({ taskId, ...body }) => wrap(async () => (await ops.taskNotes('PUT', taskId, body))));
   server.registerTool('long_running', {
@@ -842,6 +850,16 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
     inputSchema: { taskId: z.string(), triggerId: z.string() },
   }, async (a) => wrap(async () => (await ops.removeFollowUpTrigger(a.taskId, a.triggerId))));
   server.registerTool('list_events', { description: `Read durable ${BRAND} events for a task after an optional sequence number.`, inputSchema: { taskId: z.string(), since: z.number().int().nonnegative().default(0) } }, async (a) => wrap(async () => (await ops.listEvents(a.taskId, a.since))));
+  server.registerTool('attention_report', {
+    description: ATTENTION_REPORT_DESCRIPTION,
+    inputSchema: { organization_id: z.string(), days: z.union([z.literal(7), z.literal(30), z.literal(90)]).optional(),
+      project_id: z.string().optional(), person: z.string().optional() },
+  }, async (a) => wrap(async () => (await ops.platformRequest('GET', attentionReportPath(a)))));
+  server.registerTool('metrics_report', {
+    description: METRICS_REPORT_DESCRIPTION,
+    inputSchema: { organization_id: z.string(), days: z.union([z.literal(1), z.literal(7), z.literal(30), z.literal(90)]).optional(),
+      project_id: z.string().optional(), incidents: z.enum(['open', 'all', 'none']).optional() },
+  }, async (a) => wrap(async () => (await ops.platformRequest('GET', metricsReportPath(a)))));
   server.registerTool('list_github_actions_runs', {
     description: 'List GitHub Actions workflow runs of a repository: the calling task’s project’s, or any other project’s you are authorized in. Requires github:actions:read in the repository’s project. The GitHub credential remains in the control plane.',
     inputSchema: {
@@ -960,7 +978,7 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
     description: 'List the app accounts this task can use now (usable: true), and people’s own accounts it may ask for (usable: false); tokens stay server-side. Each account says whose it is (owner: a project, or a person — you: true when it is the person this task acts for). For an app not listed, call request_connection: the user may already have it connected and only needs to allow it.', inputSchema: {},
   }, async () => wrap(async () => (await ops.platformRequest('GET', '/api/connections'))));
   server.registerTool('request_connection', {
-    description: 'Request access to an app for this task. Prefer a native MCP server: pass mcp as its MCP Registry name (e.g. com.example/gmail, find one with GET /api/mcp/registry?search=) or its public HTTPS URL; Google’s own Workspace servers, not in the Registry, are https://gmailmcp.googleapis.com/mcp/v1 (likewise drivemcp, calendarmcp, docsmcp, sheetsmcp, slidesmcp, chatmcp, tasksmcp). Use toolkit (a Composio slug such as gmail or googlecalendar) only as the fallback when no suitable remote MCP server exists. The user allows an account they already connected or signs in; a Connect button appears in this task and it resumes automatically. Continue independent work; you may end your turn while it is pending, and the task resumes once it is connected. Reuse accounts from list_connections. When one falls short (the provider refuses for a missing permission or scope, or access was withdrawn), pass reconnect as its connection id instead, with why naming what is missing: its owner signs in again and the same account gets the new sign-in. A sign-in that did not finish keeps its card in the task for another try: do not request the app again because an attempt expired (a repeat only refreshes that card, answered refreshed: true). By app, tavya picks the account: this task\'s own, then its person\'s, then the project\'s, and only if none of those another member\'s that they show their organization; a person\'s own account is allowed by that person (or their Avatār) alone. Pass connection as an account id from list_connections only when you mean that very account.',
+    description: 'Request access to an app for this task. Prefer a native MCP server: pass mcp as its MCP Registry name (e.g. com.example/gmail, find one with GET /api/mcp/registry?search=) or its public HTTPS URL; Google’s own Workspace servers, not in the Registry, are https://gmailmcp.googleapis.com/mcp/v1 (likewise drivemcp, calendarmcp, docsmcp, sheetsmcp, slidesmcp, chatmcp, tasksmcp). Use toolkit (a Composio slug such as gmail or googlecalendar) only as the fallback when no suitable remote MCP server exists. The user allows an account they already connected or signs in; a Connect button appears in this task and it resumes automatically. Continue independent work; you may end your turn while it is pending, and the task resumes once it is connected. Reuse accounts from list_connections. When one falls short (the provider refuses for a missing permission or scope, or access was withdrawn), pass reconnect as its connection id instead, with why naming what is missing: its owner signs in again and the same account gets the new sign-in. A sign-in that did not finish keeps its card in the task for another try: do not request the app again because an attempt expired (a repeat only refreshes that card, answered refreshed: true). By app, tavya picks the account: this task\'s own, then its person\'s, then the project\'s, and only if none of those another member\'s that they show their organization; a person\'s own account is allowed by that person (or their Authorizer) alone. Pass connection as an account id from list_connections only when you mean that very account.',
     inputSchema: { mcp: z.string().optional(), toolkit: z.string().optional(), reconnect: z.string().optional().describe('A connection id from list_connections to have signed in again.'), connection: z.string().optional().describe('An account id from list_connections (a person’s, usable: false) to ask for that very account.'), why: z.string() },
   }, async a => wrap(async () => (await ops.platformRequest('POST', '/api/connections/request', a))));
   server.registerTool('search_connection_tools', {
@@ -979,7 +997,7 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
     'list_credentials',
     {
       description:
-        'List the accounts and other vault credentials this task is authorized to use, or with query search the whole vault, including items not granted yet (granted: false; get, fill or request them by item id and the human is asked). Query words match label, domains, username and tags, e.g. "aws" or "github totp". Returns non-secret metadata: item id, label, type, domains, username, stored field names, effective use/reveal policy. Search before concluding a credential is missing: a one-time-code seed is often its own item, such as "totp/aws", with no domains.',
+        'List the accounts and other vault credentials this task is authorized to use, or with query search the whole vault, including items not granted yet (granted: false; get, fill or request them by item id and the human is asked). Query words match label, domains, username and tags, e.g. "aws" or "github totp". Returns non-secret metadata: item id, label, type, domains, username, stored field names, effective use/reveal policy. Search before concluding a credential is missing: a one-time-code seed is often its own item, such as "totp/aws", with no domains. An approval not used yet shows as `once` on its item (what it covers, and when).',
       inputSchema: { query: z.string().optional() },
     },
     async (a) => wrap(async () => (await ops.platformRequest('GET', `/api/vault/available${a.query?.trim() ? `?query=${encodeURIComponent(a.query.trim())}` : ''}`))),
@@ -988,7 +1006,7 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
     'request_credential',
     {
       description:
-        `Ask for access to a credential in the user's vault (site login, API key, SSH key, .env bag) that list_credentials does not show, by itemId or site domain. granted → proceed (fill_credential/get_credential); needs_approval or not_in_vault → a request is parked for the human and this turn may stop — ${BRAND} automatically resumes the task with the decision; denied → do not re-ask. If a stored credential turns out to be WRONG (the site rejects it) and you cannot self-reset (recovery goes to the human's own inbox, not the agent mailbox), report it with kind: "reset" — the human fixes the item or sends the reset code, then ${BRAND} resumes the task. Prefer an app connection (request_connection) when the service offers one, and ask for reveal only when use cannot work: a revealed secret is sent to your model provider.` + ' ' + ASK_ONCE,
+        `Ask for access to a credential in the user's vault (site login, API key, SSH key, .env bag) that list_credentials does not show, by itemId or site domain. granted → proceed (fill_credential/get_credential); needs_approval or not_in_vault → a request is parked for the human and this turn may stop — ${BRAND} automatically resumes the task with the decision; denied → do not re-ask. If a stored credential turns out to be WRONG (the site rejects it) and you cannot self-reset (recovery goes to the human's own inbox, not the agent mailbox), report it with kind: "reset" — the human fixes the item or sends the reset code, then ${BRAND} resumes the task. Prefer an app connection (request_connection) when the service offers one, and ask for reveal only when use cannot work: a revealed secret is sent to your model provider.` + ' ' + TURN_CREDENTIALS + ' ' + ASK_ONCE,
       inputSchema: { itemId: z.string().optional(), domain: z.string().optional(), mode: z.enum(['use', 'reveal']).optional(), kind: z.enum(['access', 'reset']).optional(), why: z.string(), urgency: z.enum(URGENCY_LEVELS as [Urgency, ...Urgency[]]).optional() },
     },
     async (a) => wrap(async () => (await ops.platformRequest('POST', '/api/vault/requests', a))),

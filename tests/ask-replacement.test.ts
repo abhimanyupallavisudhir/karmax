@@ -1,3 +1,10 @@
+import { execFile } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { promisify } from 'node:util';
+import pg from 'pg';
 import { afterEach, describe, expect, it } from 'vitest';
 import { Store } from '../src/store/db.js';
 import { KarmaxBus } from '../src/contrib/bus.js';
@@ -10,6 +17,7 @@ import { assemblePrompt } from '../src/agent/prompt.js';
 import { TOOL_SCHEMAS } from '../src/agent/tools.js';
 import { unansweredAskNote } from '../src/workflows/agent-wait.js';
 import ASKED_1190 from './fixtures/ask-1190.json' with { type: 'json' };
+import { storeBackends } from './helpers/store-backends.js';
 
 /**
  * One open copy of a question (task #1203, wiki features/task-todos § One
@@ -23,8 +31,8 @@ afterEach(async () => { for (const step of cleanup.reverse()) await step(); clea
 
 const DO_ACTIONS = [{ name: 'followUp', kind: 'signal', label: 'Send follow-up', enabled: true }];
 
-async function fixture() {
-  const store = await Store.create(':memory:');
+async function fixture(open: () => Promise<Store> = () => Store.create(':memory:')) {
+  const store = await open();
   cleanup.push(() => store.close());
   await store.claimPersonalOrganization('owner');
   store.connectUserNames(() => [{ id: 'owner', name: 'Ann' }]);
@@ -238,10 +246,146 @@ describe('agents withdraw or replace what they asked', () => {
 });
 
 describe('superseded questions', () => {
-  it('a question a person replied to and the agent then answered leaves with every copy it replaced', () => {
+  it('a question a person replied to and the agent then answered leaves the card; the copies it replaced stay Replaced', () => {
     const after = [...SEQUENCE_1190, reply('u16', ASK_15!.ts + 10, 'Hold off on iOS; do the desktop first.'), work('a17', ASK_15!.ts + 20, 'OK, desktop first.')];
-    expect(conversationAsks({ status: 'active', messages: after as any })).toEqual([]);
+    // The conversation still draws ask-15 as a form; the copies before it fold as Replaced instead of being drawn live again.
+    expect(conversationAsks({ status: 'active', messages: after as any }).map((a) => [a.id, a.done, a.replaced?.by]))
+      .toEqual([['form:ask-9:0', false, 'form:ask-15:0'], ['form:ask-12:0', false, 'form:ask-15:0']]);
   });
+});
+
+/**
+ * rw-data #3 (2026-11-28 → 12-04), abridged: the agent re-asked the same
+ * forms while the person spoke in between, so each newest copy was
+ * superseded, and every earlier copy was dropped with it — the card listed
+ * none of them, so the conversation drew all eleven "Tagging and wiki" copies
+ * (and three "Rubric and wiki") as live forms.
+ */
+const formOf = (spec: object) => '```form\n' + JSON.stringify(spec) + '\n```';
+const RUBRIC = (label: string) => formOf({ title: 'Rubric and wiki', fields: [
+  { name: 'marks', type: 'paragraph', label }, { name: 'model', type: 'choice', label: 'Retag the site with the new rubric?', options: ['Yes', 'No'] }] });
+const TAGGING = formOf({ title: 'Tagging and wiki', fields: [
+  { name: 'marks', type: 'paragraph', label: 'Which marks are wrong?' }, { name: 'flags', type: 'choice', label: 'Retag failures?', options: ['Yes', 'No'] },
+  { name: 'topics', type: 'choice', label: 'Refile the topics?', options: ['Yes', 'No'] }] });
+const VIDEOS = formOf({ title: 'Videos', fields: [{ name: 'videos', type: 'choice', label: 'Archive the videos too?', options: ['Yes', 'No'] },
+  { name: 'other', type: 'paragraph', label: 'Other bugs you saw on the site' }] });
+const R2 = formOf({ title: 'Read-only R2 token', fields: [{ name: 'item', type: 'text', label: 'Vault item name' }] });
+const asked = (id: string, ts: number, form: string, prose = 'A question for you.') => ({ id, role: 'agent', text: `${prose}\n\n${form}`, ts, asks: true });
+const RW_DATA_3 = [PROMPT,
+  asked('ask-357', 10, RUBRIC('Rubric test: are the marks fair, or false alarms?')),
+  reply('u358', 11, 'I will look at the marks tonight.'), work('a359', 12, 'Thanks — retagging meanwhile.'),
+  asked('ask-360', 20, RUBRIC('Rubric test: which marks are wrong?')),
+  asked('ask-363', 30, RUBRIC('Rubric test: which marks are wrong?')),
+  asked('ask-366', 40, TAGGING),
+  reply('u367', 41, 'By jev I meant the Jevons model.'), work('a368', 42, 'Got it.'),
+  asked('ask-369', 50, TAGGING), asked('ask-374', 60, TAGGING),
+  reply('u375', 61, 'Not yet, busy.'), work('a376', 62, 'OK.'),
+  asked('ask-418', 70, VIDEOS), asked('ask-421', 71, VIDEOS),
+  reply('u422', 72, '- Archive the videos too?: No'), work('a423', 73, 'No videos then.'),
+  asked('ask-430', 80, VIDEOS, 'Asking once more about videos.'),
+  asked('ask-454', 90, R2)];
+const RW_DATA_3_VIEW = { status: 'waiting', messages: RW_DATA_3,
+  waitingFor: { kind: 'job', detail: 'Waiting for job-5eb8cb14', jobs: ['job-5eb8cb14'], until: 9_999_999_999_999 } };
+
+describe('one copy of a question in the conversation too (rw-data #3)', () => {
+  const byId = (asks: ReturnType<typeof conversationAsks>) => Object.fromEntries(asks.map((a) => [a.id, a]));
+
+  it('re-asked after the person spoke, every earlier unanswered copy is Replaced by the latest; the latest stays the only live copy', () => {
+    const asks = byId(conversationAsks(RW_DATA_3_VIEW as any));
+    // Rubric and wiki: the first copy was superseded, then asked again: Replaced, as are the next; the last, superseded, is the one live copy.
+    expect(asks['form:ask-357:0']?.replaced?.by).toBe('form:ask-363:0');
+    expect(asks['form:ask-360:0']?.replaced?.by).toBe('form:ask-363:0');
+    expect(asks['form:ask-363:0']).toBeUndefined();
+    // Tagging and wiki: another title and fields, so another question — never merged with the Rubric.
+    expect(asks['form:ask-366:0']?.replaced?.by).toBe('form:ask-374:0');
+    expect(asks['form:ask-369:0']?.replaced?.by).toBe('form:ask-374:0');
+    expect(asks['form:ask-374:0']).toBeUndefined();
+    // Videos: the copy the person answered stays answered, never Replaced by the later re-ask.
+    expect(asks['form:ask-418:0']?.replaced?.by).toBe('form:ask-421:0');
+    expect(asks['form:ask-421:0']).toMatchObject({ done: true, doneBy: 'user:owner' });
+    expect(asks['form:ask-421:0']?.replaced).toBeUndefined();
+    expect(asks['form:ask-430:0']).toMatchObject({ done: false });
+    expect(asks['form:ask-430:0']?.replaced).toBeUndefined();
+    // The question asked last is open.
+    expect(asks['form:ask-454:0']).toMatchObject({ done: false });
+    expect(Object.values(asks).filter((a) => !a.done && !a.replaced).map((a) => a.id)).toEqual(['form:ask-430:0', 'form:ask-454:0']);
+  });
+
+  it('the last copy of a question is never closed, and copies that differ never close each other', () => {
+    const asks = conversationAsks(RW_DATA_3_VIEW as any);
+    const forms = new Map(RW_DATA_3.flatMap((m) => /```form\n([^`]+)```/.exec(m.text)?.[1] ? [[`form:${m.id}:0`, formIdentity(parseForm(/```form\n([^`]+)```/.exec(m.text)![1]!).form!)]] : []));
+    for (const ask of asks.filter((a) => a.replaced)) {
+      // Replaced only by a later copy of the same question…
+      expect(forms.get(ask.replaced!.by!), ask.id).toBe(forms.get(ask.id));
+      // …which is itself current: listed open or answered, or the superseded copy the conversation still draws.
+      expect(asks.find((a) => a.id === ask.replaced!.by)?.replaced, ask.id).toBeUndefined();
+    }
+  });
+
+  it('a superseded copy a person answers later is answered, never Replaced; one its asker withdraws folds as Withdrawn', () => {
+    const late = [PROMPT, asked('ask-1', 10, TAGGING), reply('u2', 11, 'Busy.'), work('a3', 12, 'OK.'),
+      reply('u4', 13, '- Which marks are wrong?: none\n- Retag failures?: Yes\n- Refile the topics?: No'), work('a5', 14, 'Thanks.'),
+      asked('ask-6', 20, TAGGING)];
+    expect(conversationAsks({ status: 'active', messages: late as any }).map((a) => [a.id, a.done, a.replaced?.by])).toEqual([['form:ask-6:0', false, undefined]]);
+    const withdrawn = [PROMPT, asked('ask-1', 10, TAGGING), reply('u2', 11, 'Busy.'), work('a3', 12, 'OK.')];
+    expect(conversationAsks({ status: 'active', messages: withdrawn as any },
+      { closed: { 'form:ask-1:0': { how: 'withdrawn', by: 'agent', at: 13, reason: 'Done without it' } } }).map((a) => [a.id, a.withdrawn?.reason]))
+      .toEqual([['form:ask-1:0', 'Done without it']]);
+    // Applying the rule again changes nothing: it is read, not stored.
+    expect(conversationAsks(RW_DATA_3_VIEW as any)).toEqual(conversationAsks(RW_DATA_3_VIEW as any));
+  });
+
+  describe.each(storeBackends)('the card a person reads ($name)', ({ open }) => {
+    it('lists the earlier copies as Replaced, so the conversation folds them', async () => {
+      const f = await fixture(open);
+      await f.save(RW_DATA_3_VIEW);
+      const items = (await f.api.listTodos(await f.tokenFor('user:owner'), f.task.id)).items.filter((i) => i.kind);
+      expect(items.filter((i) => i.replaced).map((i) => [i.id, i.replaced!.by]).sort()).toEqual([
+        ['form:ask-357:0', 'form:ask-363:0'], ['form:ask-360:0', 'form:ask-363:0'], ['form:ask-366:0', 'form:ask-374:0'],
+        ['form:ask-369:0', 'form:ask-374:0'], ['form:ask-418:0', 'form:ask-421:0']]);
+      expect(items.filter((i) => !i.done && !i.replaced).map((i) => i.id)).toEqual(['form:ask-430:0', 'form:ask-454:0']);
+      // A Replaced copy cannot be answered from the card: no Not now, not the wait.
+      for (const item of items.filter((i) => i.replaced)) expect([item.dismissRoute, item.wait]).toEqual([undefined, undefined]);
+    });
+  });
+});
+
+/** The dry run over every organization (src/scripts/duplicate-asks.ts), as an operator runs it. */
+describe('duplicate-asks: the retroactive rule, counted per organization', () => {
+  const run = async (env: Record<string, string>) => JSON.parse((await promisify(execFile)(process.execPath,
+    ['--import', 'tsx', 'src/scripts/duplicate-asks.ts'], { env: { ...process.env, ...env }, encoding: 'utf8' })).stdout);
+  const expectCounted = (out: any) => {
+    expect(out).toMatchObject({ tasksWithCopies: 1, copiesReplaced: 5, problems: [] });
+    expect(out.organizations).toEqual([expect.objectContaining({ organization: 'personal', tasks: 1, copiesReplaced: 5,
+      list: [expect.objectContaining({ task: 'Asks #1', replaced: 5, openNow: 2, problems: [] })] })]);
+  };
+
+  it('on SQLite (read-only)', async () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'duplicate-asks-'));
+    cleanup.push(() => fs.rmSync(home, { recursive: true, force: true }));
+    fs.mkdirSync(path.join(home, 'state'), { recursive: true });
+    const f = await fixture(() => Store.create(path.join(home, 'state', 'karmax.db')));
+    await f.save(RW_DATA_3_VIEW);
+    await f.store.close();
+    expectCounted(await run({ KARMAX_HOME: home }));
+  }, 60_000);
+
+  const postgresUrl = process.env.KARMAX_TEST_POSTGRES_URL;
+  (postgresUrl ? it : it.skip)('on PostgreSQL', async () => {
+    const schema = `karmax_test_${crypto.randomBytes(6).toString('hex')}`;
+    const admin = new pg.Client({ connectionString: postgresUrl });
+    await admin.connect();
+    cleanup.push(async () => { await admin.query(`DROP SCHEMA ${schema} CASCADE`); await admin.end(); });
+    await admin.query(`CREATE SCHEMA ${schema}`);
+    const url = new URL(postgresUrl!);
+    url.searchParams.set('options', `-c search_path=${schema}`);
+    const f = await fixture(() => Store.create(url.toString()));
+    await f.save(RW_DATA_3_VIEW);
+    await f.store.close();
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'duplicate-asks-'));
+    cleanup.push(() => fs.rmSync(home, { recursive: true, force: true }));
+    expectCounted(await run({ KARMAX_HOME: home, KARMAX_DATABASE_URL: url.toString() }));
+  }, 60_000);
 });
 
 describe('what agents are told', () => {

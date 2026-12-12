@@ -75,7 +75,7 @@ export async function deleteProjectCredentials(store: Store, broker: CredentialB
   if (taskIds.size) {
     await vault.dropTaskRequests([...taskIds]);
     for (const taskId of taskIds)
-      for (const key of [`vault:grant:${taskId}`, `vault:pass:${taskId}`, `vault:task-policy:${taskId}`]) await store.kvDelete(key);
+      for (const key of [`vault:grant:${taskId}`, `vault:pass:${taskId}`, `vault:delivered:${taskId}`, `vault:task-policy:${taskId}`]) await store.kvDelete(key);
   }
   await options.connections?.deleteProject(organizationId, projectId, [...taskIds]);
 }

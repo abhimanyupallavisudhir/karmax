@@ -1,4 +1,5 @@
 import { parseHostedUrl } from '../domain/hosted-repository.js';
+import { setupPhase } from './setup-log.js';
 import { concurrentMap } from '../util/concurrent-map.js';
 import { missingBaseAdjustment, missingTargetAdjustment } from './branch-fallback.js';
 import { remoteName, worldCheckoutNames } from '../domain/world-location.js';
@@ -121,6 +122,7 @@ export async function provisionGitRepos(target: ProvisionTarget, spec: WorldSpec
   const scratchName = spec.scratch ? allNames[0]! : undefined;
   const names = (spec.scratch ? allNames.slice(1) : allNames)
     .map((name, index) => spec.checkouts?.[index]?.name ?? name);
+  await setupPhase('checkout', sources.length === 1 ? 'Checking out the repository' : 'Checking out repositories', names.join(', '));
   if (multi) await runOrThrow(target, `mkdir -p ${quote(root)}`);
   const workdir = spec.scratch ? path.posix.join(root, scratchName!) : undefined;
   if (workdir) {

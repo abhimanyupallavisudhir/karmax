@@ -1,7 +1,7 @@
 // Screenshots of a task's Status card (wiki features/task-status): the rail's
-// card, the overlay on an expanded item, a seen fold, the overlay's Review
-// foot, and a phone (the bar at the foot of the conversation, the full-screen
-// sheet). The console is loaded from web/ with a scripted /api, as in
+// card, the Status tab on an expanded item, a seen fold, the tab's Review
+// foot, a phone (the bar at the foot of the conversation, then the Status tab)
+// and the desktop app's narrowest window (380 px). The console is loaded from web/ with a scripted /api, as in
 // web/task-status*.browser.test.cjs.
 //
 //   node design/status-card/shoot.cjs [out-dir]
@@ -28,7 +28,7 @@ const sample = { now: { text: 'Writing the wiki page', at: now - 2 * MIN, state:
   item({ id: 'now-line', section: 'info', group: 'Design', title: 'The Now line', unseen: true, body: 'The agent\'s line while the task is as it was when written; else the task\'s state.' }),
   item({ id: 'cost', section: 'info', group: 'Trade-offs', title: 'One extra query per task list', seenAt: now - 2 * DAY, body: 'Unseen counts are one grouped query.' }),
   item({ id: 'card', title: 'Status card in the sidebar', status: 'done', done: true, unseen: true }),
-  item({ id: 'overlay', title: 'Full card as an overlay', status: 'working', body: 'Edit, reorder, add, tick, mark seen.' }),
+  item({ id: 'tab', title: 'The whole card as a Status tab', status: 'working', body: 'Edit, reorder, add, tick, mark seen, reply.' }),
   item({ id: 'for-me', title: 'Needs-you steps in For me', status: 'blocked', note: 'Waits on your answer above', waitsOn: 'form:a9:0' }),
   item({ id: 'wiki', title: 'Wiki page features/task-status', status: 'todo' }),
   item({ id: 'emoji', title: 'Emoji status icons', status: 'dropped', note: 'Glyphs read better at 13px', seenAt: now - DAY }),
@@ -65,7 +65,7 @@ async function boot(page, extra = {}) {
     const file = path.join(web, p === '/' ? 'index.html' : p);
     if (!fs.existsSync(file) || fs.statSync(file).isDirectory()) return route.abort();
     let body = fs.readFileSync(file, 'utf8');
-    if (p === '/app.js') body = body.replace(/^boot\(\)\.catch\(.*$/m, 'window.shot = { S, openTask, openTodoOverlay }; installLinkRouter(); bindKeys();');
+    if (p === '/app.js') body = body.replace(/^boot\(\)\.catch\(.*$/m, 'window.shot = { S, openTask, openStatusTab }; installLinkRouter(); bindKeys();');
     return route.fulfill({ body, contentType: file.endsWith('.js') ? 'text/javascript' : file.endsWith('.css') ? 'text/css' : 'text/html' });
   });
   await page.goto('http://status.test/');
@@ -96,10 +96,11 @@ async function boot(page, extra = {}) {
     await page.waitForTimeout(200);
     await card.screenshot({ path: path.join(out, `${prefix}3-seen-folds.png`) });
     const first = todos.items.find((entry) => entry.body && !entry.kind && entry.section === 'answers') || todos.items.find((entry) => entry.body) || todos.items[0];
-    await page.evaluate((id) => window.shot.openTodoOverlay(window.shot.S.view, id), first.id);
-    await page.locator('#status-overlay .todo-ov-item[aria-expanded="true"]').waitFor();
+    await page.evaluate((id) => window.shot.openStatusTab(window.shot.S.view, id), first.id);
+    await page.locator('#status-tab .todo-ov-item[aria-expanded="true"]').waitFor();
+    await page.locator('#tp-body').evaluate((el) => { el.scrollTop = 0; });
     await page.waitForTimeout(300);
-    await page.screenshot({ path: path.join(out, `${prefix}4-overlay-expanded.png`) });
+    await page.screenshot({ path: path.join(out, `${prefix}4-status-tab.png`) });
     await page.close();
 
     if (!process.env.TODOS_JSON) {
@@ -110,28 +111,36 @@ async function boot(page, extra = {}) {
       todos.reviewsForYou = ['t1'];
       await boot(review, { stage: 'review', status: 'waiting', agentTurn: undefined, waitingFor: { kind: 'human', audience: ['@creator'] },
         actions: [{ name: 'confirm', kind: 'signal', label: 'Confirm PR', enabled: true }],
-        reviewInfo: { caption: 'Check the card, the overlay and the phone sheet in the screenshots.', actions: [{ kind: 'open', label: 'Screenshots', target: 'design/status-card/1-sidebar-card.png' }, { kind: 'run', label: 'Card tests', command: 'node web/task-status.browser.test.cjs' }] },
+        reviewInfo: { caption: 'Check the card, the Status tab and the phone in the screenshots.', actions: [{ kind: 'open', label: 'Screenshots', target: 'design/status-card/1-sidebar-card.png' }, { kind: 'run', label: 'Card tests', command: 'node web/task-status.browser.test.cjs' }] },
         checkouts: [{ name: 'karmax', branch: 'tavya/t1', base: 'master', target: 'master', pr: { repo: 'karmax', slug: 'o/karmax', number: 1102, url: 'https://github.com/o/karmax/pull/1102', state: 'open' } }],
         widgets: [{ title: 'Changed files', widgets: [{ type: 'list', data: ['web/app.js', 'web/styles.css', 'src/platform/task-todos.ts', 'src/domain/todos.ts'], total: 31 }] }] });
       await review.locator('#todo-confirm').waitFor();
       await review.locator('#todo-expand').click();
       await review.locator('#status-foot .resource-exclude').waitFor();
       await review.waitForTimeout(300);
-      await review.screenshot({ path: path.join(out, `${prefix}5-overlay-review-foot.png`) });
+      await review.locator('#status-foot').scrollIntoViewIfNeeded();
+      await review.screenshot({ path: path.join(out, `${prefix}5-status-tab-review-foot.png`) });
       await review.close();
     }
 
-    const phone = await browser.newPage({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 3, isMobile: true, hasTouch: true });
-    todos = fresh();
-    await boot(phone);
-    await phone.locator('#status-peek').waitFor();
-    await phone.waitForTimeout(300);
-    await phone.screenshot({ path: path.join(out, `${prefix}6-phone-bar.png`) });
-    await phone.locator('#status-peek').click();
-    await phone.locator('#status-overlay').waitFor();
-    await phone.waitForTimeout(300);
-    await phone.screenshot({ path: path.join(out, `${prefix}7-phone-sheet.png`) });
-    await phone.close();
+    // A phone (360 px), then the desktop app's narrowest window (380 px, a mouse): the bar opens the tab.
+    for (const [size, mobile] of [[{ width: 360, height: 780 }, true], [{ width: 380, height: 760 }, false]]) {
+      const phone = await browser.newPage({ viewport: size, deviceScaleFactor: mobile ? 3 : 2, isMobile: mobile, hasTouch: mobile });
+      todos = fresh();
+      await boot(phone);
+      await phone.locator('#status-peek').waitFor();
+      await phone.waitForTimeout(300);
+      if (mobile) await phone.screenshot({ path: path.join(out, `${prefix}6-phone-bar.png`) });
+      await phone.locator('#status-peek').click();
+      await phone.locator('#status-tab').waitFor();
+      const first = todos.items.find((entry) => entry.body && !entry.kind && entry.section === 'answers') || todos.items[0];
+      await phone.evaluate((id) => window.shot.openStatusTab(window.shot.S.view, id), first.id);
+      await phone.locator('#status-tab .todo-ov-item[aria-expanded="true"]').waitFor();
+      await phone.locator('#tp-body').evaluate((el) => { el.scrollTop = 0; });
+      await phone.waitForTimeout(300);
+      await phone.screenshot({ path: path.join(out, `${prefix}${mobile ? '7-phone-status-tab' : '8-desktop-app-380'}.png`) });
+      await phone.close();
+    }
   } finally { await browser.close(); }
   console.log(`screenshots in ${out}`);
 })().catch((error) => { console.error(error); process.exit(1); });

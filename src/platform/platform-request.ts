@@ -28,7 +28,7 @@ export const CREATE_TASK_GRANTS = 'Grant it what it needs: `authorization` {leve
   + 'A `draft` is only held: ask with request_permission and its task id when it should run.';
 
 /** Whom request_permission asks (KarmaxApi.permissionGrantors), shared by both tool surfaces. */
-export const PERMISSION_ROUTING = 'Audience selectors: task:<id>, avatar:<task id>, user:<id>, @team:<slug>, @creator, @maintainers, @admins, @superadmins, @owners, @project, or @all. '
+export const PERMISSION_ROUTING = 'Audience selectors: task:<id>, authorizer:<task id>, user:<id>, @team:<slug>, @creator, @maintainers, @admins, @superadmins, @owners, @project, or @all. '
   + 'Omit audience to ask the nearest who can grant it: a task you act for that holds it (your parent, or the task whose agent created yours; its agent decides), '
   + 'else the lowest of @maintainers, @admins and @superadmins that can. platform_request(GET, "/api/agent/escalation-targets?capabilities=<a,b>") lists '
   + 'everyone who can, nearest first; the result names them too (canGrant). A sub-task already holds everything its parent does. ';
@@ -48,6 +48,11 @@ export const WITHDRAW_ASK = 'Take back something this task asked of people and n
 /** What every ask says about asking twice (pause, escalate_to_human, the request tools). */
 export const ASK_ONCE = 'Ask once: an unanswered question or request stays open, visible to the people asked, until they answer it — '
   + 'never send it again. If it changed, replace it (replaces: its id); if you no longer need it, withdraw it (withdraw_ask).';
+
+/** How a credential given in a turn's environment reaches it (request_credential and list_credentials, both tool surfaces; #1316). */
+export const TURN_CREDENTIALS = 'A credential given in your environment (an .env bag, an API key under its envVar, an SSH key as the file its envVar names) '
+  + 'is written only when a turn starts: granted says `available` — this_turn (it is set now) or next_turn (end this turn with pause(1); your next turn has it) — and `next`. '
+  + 'Allowed once, it covers one turn: the first of yours to start after the approval; a later turn asks again.';
 
 /** queue_task (both tool surfaces): start a draft. */
 export const QUEUE_TASK_DESCRIPTION = 'Start a draft task (one saved with create_task or create_sub_task `draft: true`). '

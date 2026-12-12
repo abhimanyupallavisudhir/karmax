@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { Pool, types, type PoolClient, type QueryResult, type QueryResultRow } from 'pg';
+import { Pool, types, type PoolClient, type PoolConfig, type QueryResult, type QueryResultRow } from 'pg';
 import { splitStatements, translate } from './postgres-sql.mjs';
 
 export class DatabaseCapacityError extends Error {
@@ -39,6 +39,61 @@ export class DatabaseUnavailableError extends Error {
  */
 export function keepLostConnectionsCaught(pool: Pool): void {
   pool.on('connect', client => { client.on('error', () => { /* its statements fail with it */ }); });
+}
+
+/** A new connection's failure that says the server could not be reached at
+ * all: its name not resolving, nothing listening, no route, or the server
+ * refusing new sessions while it starts up or shuts down (57P03, which only a
+ * connection being opened is ever sent). A statement that met one was never
+ * sent, so it can always be tried again, a write as safely as a read. */
+const NEVER_CONNECTED = new Set(['ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED', 'EHOSTUNREACH', 'ENETUNREACH', '57P03']);
+function neverConnected(error: unknown): boolean {
+  const code = (error as { code?: unknown } | null)?.code;
+  return typeof code === 'string' && NEVER_CONNECTED.has(code);
+}
+
+/** How long opening a connection waits for a database out of reach before
+ * its statement fails. PostgreSQL restarting under the app (a Compose
+ * recreate, a crash) is gone for ~15 s: every loop and request that met it
+ * failed alike, and an agent turn that did failed whole (tavya-error
+ * 7d24bf3cfe971d6f, 2026-12-09; wiki incidents/lessons). */
+export const DATABASE_REACH_WAIT_MS = 30_000;
+
+/**
+ * A pool whose new connections wait out a database that cannot be reached for
+ * a while (`neverConnected`), retrying with backoff up to `reachWaitMs`, and
+ * then fail as before. Every use opens its connections through `connect`
+ * (pg-pool's own `query` does, and Kysely's dialect), so a restart is ridden
+ * out by every caller instead of failing each one. A connection that breaks
+ * mid-statement is not retried: whether that statement ran is unknown.
+ */
+export class PatientPool extends Pool {
+  private readonly reachWaitMs: number;
+
+  constructor(config: PoolConfig & { reachWaitMs?: number }) {
+    const { reachWaitMs, ...pool } = config;
+    super(pool);
+    this.reachWaitMs = reachWaitMs ?? DATABASE_REACH_WAIT_MS;
+  }
+
+  override connect(): Promise<PoolClient>;
+  override connect(callback: (err: Error | undefined, client: PoolClient | undefined, done: (release?: any) => void) => void): void;
+  override connect(callback?: (err: Error | undefined, client: PoolClient | undefined, done: (release?: any) => void) => void): Promise<PoolClient> | void {
+    const connected = this.reach();
+    if (!callback) return connected;
+    connected.then(client => callback(undefined, client, client.release.bind(client)), error => callback(error, undefined, () => {}));
+  }
+
+  private async reach(): Promise<PoolClient> {
+    const deadline = Date.now() + this.reachWaitMs;
+    for (let delay = 100; ; delay = Math.min(delay * 2, 2000)) {
+      try { return await super.connect(); }
+      catch (error) {
+        if (this.ended || this.ending || !neverConnected(error) || Date.now() + delay > deadline) throw error;
+        await new Promise(resolve => setTimeout(resolve, delay));
+      }
+    }
+  }
 }
 
 /** Socket errors on the way to the server, SQLSTATE class 08 (connection
@@ -86,13 +141,14 @@ export class AsyncPostgres {
   private readonly maxPending: number;
   readonly maxConnections: number;
 
-  constructor(url: string, options: { max?: number; maxPending?: number; statementTimeoutMs?: number } = {}) {
+  constructor(url: string, options: { max?: number; maxPending?: number; statementTimeoutMs?: number; reachWaitMs?: number } = {}) {
     this.maxPending = options.maxPending ?? 256;
     this.maxConnections = options.max ?? storePoolSize();
     if (!Number.isSafeInteger(this.maxPending) || this.maxPending < 1
       || !Number.isSafeInteger(this.maxConnections) || this.maxConnections < 1)
       throw new Error('database pool and admission limits must be positive integers');
-    this.pool = new Pool({ connectionString: url, max: this.maxConnections, application_name: 'karmax',
+    this.pool = new PatientPool({ connectionString: url, max: this.maxConnections, application_name: 'karmax',
+      ...(options.reachWaitMs !== undefined ? { reachWaitMs: options.reachWaitMs } : {}),
       connectionTimeoutMillis: 5000, idleTimeoutMillis: 30_000,
       statement_timeout: options.statementTimeoutMs ?? 15_000,
       types: { getTypeParser: (oid, format) => oid === 20 || oid === 1700 ? Number : types.getTypeParser(oid, format) } });

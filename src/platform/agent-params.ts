@@ -1,6 +1,7 @@
 import type { AgentSpec, Avatar, Project, ProjectConfig, SubTaskParams } from '../domain/types.js';
 import type { Store } from '../store/db.js';
-import { LOCAL_WORLD_KINDS, runsOnHost, applyComputer, machineShape, normalizeComputer, type ComputerSpec, type MachineShape } from '../domain/computer.js';
+import { LOCAL_WORLD_KINDS, runsOnHost, applyComputer, machineShape, normalizeComputer, type ComputerSpec, type MachineShape,
+  MAX_PRICE_BY_PARAM, maxPriceSetter, type MaxPriceSetter } from '../domain/computer.js';
 import type { DataDiskNeed } from '../domain/computer-limits.js';
 import { manifest } from '../contrib/manifests.js';
 import { isAgentProvider } from '../agent/provider-registry.js';
@@ -10,6 +11,35 @@ import { ValidationError } from './errors.js';
 import { normalizeAgentAuthority } from './agent-authority.js';
 
 const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
+
+/** A task-form agent field written without its colon: `agent_do` for `agent:do`. */
+const COLON_FREE_AGENT = /^agent_([a-z][a-z0-9-]*)$/;
+
+/**
+ * Task-form params with every `agent_<role>` key read as `agent:<role>`.
+ * Gemini cannot write an object key that holds a colon in a tool call: asked
+ * for `{"agent:do": …}` it sends `{"agent": null}` (free-form params) or ends
+ * the response with MALFORMED_FUNCTION_CALL (a declared `agent:do`), which
+ * OpenCode answers by asking again (task #1337: 15 hours without the sub-task
+ * it meant to create; measured 2026-12-09, wiki features/no-progress-guard).
+ * So every way params come in (create_task, create_sub_task, an edit) takes
+ * either spelling; stored params keep the colon. Both spellings of one field
+ * with different values are refused, not guessed between.
+ */
+export function colonAgentKeys<T>(params: T): T {
+  if (!params || typeof params !== 'object' || Array.isArray(params)) return params;
+  const entries = Object.entries(params as Record<string, unknown>);
+  if (!entries.some(([key]) => COLON_FREE_AGENT.test(key))) return params;
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of entries) {
+    const role = COLON_FREE_AGENT.exec(key)?.[1];
+    const name = role ? `agent:${role}` : key;
+    if (Object.hasOwn(out, name) && JSON.stringify(out[name]) !== JSON.stringify(value))
+      throw new ValidationError(`params give "${name}" twice ("agent_${name.slice(6)}" and "${name}") with different values`);
+    out[name] = value;
+  }
+  return out as T;
+}
 const set = (value: unknown) => value !== undefined && value !== null && value !== '';
 
 /**
@@ -77,7 +107,7 @@ export function inheritedComputer(parentParams: Record<string, unknown> | undefi
  * as it runs its parent's Computer. A parent whose agent came from a profile
  * passes that profile on instead (`profiles`). Only what a sub-task could set
  * itself carries over: never the parent's resumeFrom (a child starts its own
- * conversation) or Avatār. Undefined when the parent set no agent:do. */
+ * conversation) or Authorizer. Undefined when the parent set no agent:do. */
 export function inheritedAgent(parentParams: Record<string, unknown> | undefined): Partial<AgentSpec> | undefined {
   const spec = parentParams?.['agent:do'];
   if (!spec || typeof spec !== 'object' || Array.isArray(spec)) return undefined;
@@ -94,6 +124,14 @@ export function childComputer(parentParams: Record<string, unknown> | undefined,
   return Object.keys(merged).length ? merged : undefined;
 }
 
+/** Who a sub-task's max price is by (`_maxPriceBy`): its parent's setter
+ * while it is the parent's price, else `who`, who chose another. */
+export function childPriceBy(parentParams: Record<string, unknown> | undefined, computer: ComputerSpec | undefined,
+  who: MaxPriceSetter): MaxPriceSetter | undefined {
+  return maxPriceSetter({ price: inheritedComputer(parentParams)?.maxPriceMicrosPerHour,
+    setter: parentParams?.[MAX_PRICE_BY_PARAM] as MaxPriceSetter | undefined }, computer?.maxPriceMicrosPerHour, who);
+}
+
 /**
  * create_sub_task's optional `params` (PL-11): the child's own task-form values,
  * meaning what they mean to create_task, merged over what the child inherits.
@@ -106,7 +144,7 @@ export function childComputer(parentParams: Record<string, unknown> | undefined,
  */
 export async function subTaskParams(store: Store, args: { projectId: string; parentTaskId: string; params: unknown;
   computers?: ComputerChecks }): Promise<SubTaskParams | undefined> {
-  const { params } = args;
+  const params = colonAgentKeys(args.params);
   if (params === undefined || params === null) return undefined;
   if (typeof params !== 'object' || Array.isArray(params)) throw new ValidationError('params must map task-form fields to values');
   // Children always run software-dev (see prepareChildTask).
@@ -118,7 +156,8 @@ export async function subTaskParams(store: Store, args: { projectId: string; par
   const out: SubTaskParams = {};
   for (const [name, value] of Object.entries(params)) {
     const field = fields.find((candidate) => candidate.name === name);
-    if (!field) throw new ValidationError(`unknown field "${name}": a sub-task's params take ${ownFields.join(', ')}`);
+    if (!field) throw new ValidationError(`unknown field "${name}": a sub-task's params take `
+      + ownFields.map((own) => own.replace(/^agent:/, 'agent_')).join(', '));
     if (field.type === 'computer') {
       const computer = await subTaskComputer(store, project, args.parentTaskId, value, args.computers);
       if (computer) out.computer = computer;

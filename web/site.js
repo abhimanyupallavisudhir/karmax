@@ -21,20 +21,20 @@
     page('/docs/agent-payments', 'docs/agent-payments.md', 'Give an agent a card with a budget', 'Guides', '2026-11-14', 'Agent payments'),
     page('/docs/ignored-files', 'docs/ignored-files.md', 'Files Git ignores', 'Guides', '2026-11-14'),
     page('/docs/self-hosting', 'docs/self-hosting.md', 'Host tavya yourself', 'Guides', '2026-11-14', 'Self-hosting'),
-    page('/compare', 'compare/index.md', 'tavya compared', 'Compare', '2026-11-14'),
-    page('/compare/claude-code', 'compare/claude-code.md', 'tavya vs Claude Code on the web', 'Compare', '2026-11-14', 'Claude Code on the web'),
-    page('/compare/codex', 'compare/codex.md', 'tavya vs Codex cloud', 'Compare', '2026-11-14', 'Codex cloud'),
-    page('/compare/devin', 'compare/devin.md', 'tavya vs Devin', 'Compare', '2026-11-14', 'Devin'),
-    page('/compare/cursor', 'compare/cursor.md', 'tavya vs Cursor cloud agents', 'Compare', '2026-11-14', 'Cursor'),
-    page('/compare/paperclip', 'compare/paperclip.md', 'tavya vs Paperclip', 'Compare', '2026-11-14', 'Paperclip'),
-    page('/compare/warp', 'compare/warp.md', 'tavya vs Warp Factories', 'Compare', '2026-11-14', 'Warp Factories'),
-    page('/compare/manus', 'compare/manus.md', 'tavya vs Manus', 'Compare', '2026-11-14', 'Manus'),
-    page('/compare/openclaw', 'compare/openclaw.md', 'tavya vs OpenClaw', 'Compare', '2026-11-14', 'OpenClaw'),
+    page('/compare', 'compare/index.md', 'tavya compared', 'Compare', '2026-12-07'),
+    page('/compare/claude-code', 'compare/claude-code.md', 'tavya vs Claude Code on the web', 'Compare', '2026-12-07', 'Claude Code on the web'),
+    page('/compare/codex', 'compare/codex.md', 'tavya vs Codex cloud', 'Compare', '2026-12-07', 'Codex cloud'),
+    page('/compare/devin', 'compare/devin.md', 'tavya vs Devin', 'Compare', '2026-12-07', 'Devin'),
+    page('/compare/cursor', 'compare/cursor.md', 'tavya vs Cursor cloud agents', 'Compare', '2026-12-07', 'Cursor'),
+    page('/compare/paperclip', 'compare/paperclip.md', 'tavya vs Paperclip', 'Compare', '2026-12-07', 'Paperclip'),
+    page('/compare/warp', 'compare/warp.md', 'tavya vs Warp Factories', 'Compare', '2026-12-07', 'Warp Factories'),
+    page('/compare/manus', 'compare/manus.md', 'tavya vs Manus', 'Compare', '2026-12-07', 'Manus'),
+    page('/compare/openclaw', 'compare/openclaw.md', 'tavya vs OpenClaw', 'Compare', '2026-12-07', 'OpenClaw'),
     page('/compare/vibe-kanban', 'compare/vibe-kanban.md', 'tavya as a Vibe Kanban alternative', 'Compare', '2026-11-14', 'Vibe Kanban'),
     page('/compare/terragon', 'compare/terragon.md', 'tavya as a Terragon alternative', 'Compare', '2026-11-14', 'Terragon'),
     page('/download', 'download.md', 'Download tavya', 'Site', '2026-11-28', 'Download'),
-    page('/about', 'about.md', 'About tavya', 'Site', '2026-11-14', 'About'),
-    page('/changelog', 'changelog.md', 'Changelog', 'Site', '2026-11-14'),
+    page('/about', 'about.md', 'About tavya', 'Site', '2026-12-07', 'About'),
+    page('/changelog', 'changelog.md', 'Changelog', 'Site', '2026-12-07'),
   ];
 
   // The landing. A part is [screenshot, title, line, the picture's description].
@@ -62,26 +62,22 @@
       ['fan-out', 'Big jobs fan out', 'A task splits into sub-tasks, each with its own agent.', 'A task’s sub-tasks, each done by its own agent'],
       ['vault', 'Accounts, keys and a card', 'Agents sign up, sign in and pay, only with what you allow.', 'The vault: logins and keys agents may use'],
       ['models', 'Any model, your subscription', 'Claude Code, Codex or OpenCode, on your plan or an API key.', 'The model picker'],
-      ['errand', 'Not just code', 'Papers. Websites. Images and video. Chores.', 'An agent asking to use a saved login before booking a flight'],
+      ['files', 'Like Google Drive, with agents', 'Keep repos, datasets, papers, photos and chores in one workspace — and let agents run straight on it.', 'A project’s Files: two repositories beside folders of datasets, docs and photos'],
     ]],
-    // What people say (the launch film's end card says the same): [quote (*…* emphasised), who].
-    quotes: [
-      ['Every man a CEO, and no one has a moat.', 'N.H.'],
-      ['tavya is such an addictive toy… it has replaced my evening PS-5 sessions for me.', 'D.A.'],
-      ['I can really just do *anything* now.', 'R.S.'],
-    ],
+    // Quotes (named customers only; initial-only quotes removed).
+    quotes: [],
     // Questions a visitor asks before signing up: [question, answer in Markdown]. An
     // answer naming {{trialCredit}} or {{trialDays}} shows only where there is a free trial.
     answers: ['Questions', [
       ['How is this different from Claude Code on the web or Codex cloud?',
         ['Those run one vendor’s agent on that vendor’s computers. Here:', '',
-          '- **Any model.** Claude Code, Codex and open models share one list, and one can review another’s work.',
-          '- **More than code.** Papers, websites, video and errands: a task needs no repository.',
-          '- **Your whole project.** `.env` files, credentials and large data come along, not only what is in Git.',
-          '- **Real accounts.** Agents sign in, receive mail and pay, within limits you set.',
-          '- **Workflows you set.** You choose who answers and who reviews, a person or an agent, and tasks wait for other tasks.',
-          '- **The autonomous company.** A project can run itself: agents create, review and approve the work within a budget.',
-          '- **Yours to run.** It is open source, and the computers can be your own cloud account.', '',
+          '- **Any model.** Claude Code, Codex and open models share one list, collaborate in one thread, and review each other’s work — plus built-in image, video and speech generation on one credit.',
+          '- **More than code.** Papers, websites, media, files and errands: a project works like Drive with agents that run straight on it.',
+          '- **Your whole project.** `.env` and key files are written back in place, large datasets and databases are versioned, and shared project wikis give agents durable memory.',
+          '- **Real accounts.** Blind-use password vault, live 1Password/Bitwarden/pass, your own browser & residential IP relay, a dedicated mailbox to sign up for services, and payment cards with task budgets.',
+          '- **Workflows you set.** Shared team workspaces with one permission engine for people and agents, dependencies, hooks, schedules, and cross-model review.',
+          '- **The autonomous company.** Agents create, message, review, confirm and merge each other’s tasks, and Authorizers approve requests within a budget.',
+          '- **Yours to run.** Open source (AGPL-3.0), durable on Temporal, and able to run on your own cloud accounts.', '',
           '[Compare](/compare).'].join('\n')],
       ['What does it cost to try?',
         'Nothing. A new account gets {{trialCredit}} of compute for {{trialDays}} days and a built-in model, so your first tasks need no card and no agent login. [Pricing](/pricing).'],
@@ -102,11 +98,37 @@
     ]],
   };
 
-  // How tavya compares, on the landing and on /compare: a product does a thing
-  // ('yes'), does not ('no'), does in part (a few words saying how), or has some
-  // of a list (the ones it has, one to a line).
-  const compare = { title: 'How it compares', asOf: 'November 2026',
-    // Checked against each vendor's own documentation in November 2026 (sources: web/compare/*.md).
+  // How tavya compares, on the landing and on /compare: grouped rows where
+  // almost every cell is 'yes' (green ✓), 'no' (red ✕), a crisp shortfall string
+  // (red-tinted, e.g. 'Claude only', 'no versions', 'waitlist; local'), or
+  // ['yes', 'text'] for a positive qualifier in green.
+  const compareGroups = [
+    ['Models & teams', [
+      ['Shared team workspaces & roles', { tavya: 'yes', claude: 'private projects', codex: 'personal tasks', devin: 'yes', cursor: 'yes', paperclip: 'yes' }],
+      ['Choose any model & harness', { tavya: 'yes', claude: 'Claude only', codex: 'OpenAI only', devin: 'fixed harness', cursor: 'fixed harness', paperclip: 'yes' }],
+      ['Built-in image, video & speech generation', { tavya: 'yes', claude: 'no', codex: 'images only', devin: 'no', cursor: 'no', paperclip: 'no' }],
+    ]],
+    ['Beyond Git', [
+      ['.env & key files put back in place', { tavya: 'yes', claude: 'env vars only', codex: 'env vars only', devin: 'env vars only', cursor: 'env vars only', paperclip: 'local only' }],
+      ['Versioned large files, datasets & databases', { tavya: 'yes', claude: 'no versions', codex: 'no', devin: 'no', cursor: 'no', paperclip: 'no' }],
+      ['Shared project & org wikis for agent memory', { tavya: 'yes', claude: 'private notes', codex: 'no', devin: 'personal only', cursor: 'no', paperclip: 'alpha plugin' }],
+    ]],
+    ['Real-world agency', [
+      ['Blind-use vault + 1Password / Bitwarden / pass', { tavya: 'yes', claude: 'no', codex: 'browser only', devin: 'no blind-use', cursor: 'no', paperclip: 'BYO service' }],
+      ['Agent mailbox (create & verify accounts)', { tavya: 'yes', claude: 'no', codex: 'no', devin: 'no', cursor: 'no', paperclip: 'BYO service' }],
+      ['Payment cards with task budgets & approval', { tavya: 'yes', claude: 'no', codex: 'asks each time', devin: 'no', cursor: 'no', paperclip: 'no' }],
+      ['Your own browser & residential IP relay', { tavya: 'yes', claude: 'extension only', codex: 'no', devin: 'no', cursor: 'no', paperclip: 'no' }],
+    ]],
+    ['Autonomy & infrastructure', [
+      ['Cross-model review & inter-agent collaboration', { tavya: 'yes', claude: 'Claude only', codex: 'OpenAI only', devin: 'Devin only', cursor: 'Bugbot only', paperclip: 'yes' }],
+      ['Full autonomy (deps, hooks, Authorizers, auto-merge)', { tavya: 'yes', claude: 'you merge', codex: 'you review', devin: 'no auto-merge', cursor: 'no task deps', paperclip: 'no PR landing' }],
+      ['Hosted, durable cloud runs (Temporal)', { tavya: 'yes', claude: 'yes', codex: 'yes', devin: 'yes', cursor: 'yes', paperclip: 'waitlist; local' }],
+      ['Bring your own cloud account', { tavya: 'yes', claude: 'Team+ only', codex: 'no', devin: 'yes', cursor: 'yes', paperclip: 'yes' }],
+      ['Open source', { tavya: 'yes', claude: 'no', codex: 'CLI only', devin: 'no', cursor: 'no', paperclip: 'yes' }],
+    ]],
+  ];
+  const compare = { title: 'How it compares', asOf: 'December 2026',
+    // Checked against each vendor's own documentation in December 2026 (sources: web/compare/*.md).
     // 'no' also stands for "its documentation does not describe it".
     products: [
       { id: 'tavya', name: 'tavya' },
@@ -116,39 +138,39 @@
       { id: 'cursor', name: 'Cursor', path: '/compare/cursor' },
       { id: 'paperclip', name: 'Paperclip', path: '/compare/paperclip' },
     ],
-    // The landing's rows.
-    rows: [
-      ['Choose any model', { tavya: 'yes', claude: 'Claude only', codex: 'OpenAI only', devin: 'Fixed harness', cursor: 'Fixed harness', paperclip: 'yes' }],
-      ['A cloud computer for every task', { tavya: 'yes', claude: 'yes', codex: 'yes', devin: 'yes', cursor: 'yes', paperclip: 'optional' }],
-      // The kinds of work each one's documentation presents as a use, beyond changing code.
-      ['Work that is not code', { tavya: ['Documents', 'Images, video', 'Purchases'], claude: ['Documents'], codex: ['Documents', 'Purchases'],
-        devin: ['Data and reports'], cursor: ['Chores in Slack, Linear'], paperclip: ['Documents', 'Images, video'] }],
-      // What Git leaves out: the secrets a project reads from files, and its data.
-      ['.env and key files, put back in place', { tavya: 'yes', claude: 'as variables', codex: 'as variables', devin: 'as variables, attachments', cursor: 'as variables', paperclip: 'local runs only' }],
-      ['Datasets and databases, in versions', { tavya: 'yes', claude: 'uploads, no versions', codex: 'no', devin: 'no', cursor: 'no', paperclip: 'no' }],
-      ['App integrations', { tavya: ['Apps', 'Logins', 'Passwords', 'Secrets', 'Mailbox', 'Wallet'], claude: ['Apps', 'Secrets'], codex: ['Apps', 'Logins', 'Passwords', 'Secrets'],
-        devin: ['Apps', 'Logins', 'Passwords', 'Secrets'], cursor: ['Apps', 'Secrets'], paperclip: ['Apps', 'Logins', 'Secrets', 'Mailbox'] }],
-      ['Review by any person or agent', { tavya: 'yes', claude: 'Claude', codex: 'Codex', devin: 'Devin', cursor: 'Bugbot', paperclip: 'yes' }],
-      ['Tasks that wait for other tasks', { tavya: 'yes', claude: 'can be scripted manually', codex: 'no', devin: 'can be scripted manually', cursor: 'no', paperclip: 'yes' }],
-      ['Tasks that run on hooks and events', { tavya: 'yes', claude: 'yes', codex: 'yes', devin: 'yes', cursor: 'yes', paperclip: 'yes' }],
-      ['Agents run the whole project', { tavya: 'yes', claude: 'a coordinator; you merge', codex: 'a coordinator; you review', devin: 'a coordinator; agent approval', cursor: 'a coordinator; agent approval', paperclip: 'yes' }],
-      ['Supports your own cloud accounts', { tavya: 'yes', claude: 'Team, Enterprise', codex: 'no', devin: 'yes', cursor: 'yes', paperclip: 'yes' }],
-      ['Open source', { tavya: 'yes', claude: 'no', codex: 'CLI only', devin: 'no', cursor: 'no', paperclip: 'yes' }],
-    ],
-    // What the comparison in full adds, including where the others are ahead.
+    groups: compareGroups,
+    // Flat view of the landing rows for callers that iterate over rows directly.
+    rows: compareGroups.flatMap(([, rows]) => rows),
+    // What /compare adds, including where others are ahead.
     more: [
-      ['Sub-tasks and schedules', { tavya: 'yes', claude: 'yes', codex: 'yes', devin: 'yes', cursor: 'yes', paperclip: 'yes' }],
-      ['Git hosts', { tavya: 'GitHub, or hosted by tavya', claude: 'GitHub', codex: 'GitHub, GitLab', devin: 'GitHub, GitLab, Bitbucket, Azure DevOps', cursor: 'GitHub, GitLab, Bitbucket, Azure DevOps', paperclip: 'not tied to one' }],
-      ['Included in a plan you may already have', { tavya: 'no', claude: 'Claude plans', codex: 'ChatGPT plans', devin: 'no', cursor: 'Cursor plans', paperclip: 'free to self-host' }],
-      ['A phone app', { tavya: 'in the browser', claude: 'yes', codex: 'yes', devin: 'yes', cursor: 'yes', paperclip: 'in the browser' }],
+      ['Git hosts', { tavya: 'GitHub, tavya', claude: 'GitHub only', codex: ['yes', 'GitHub, GitLab'], devin: ['yes', 'GitHub, GitLab, Bitbucket, Azure'], cursor: ['yes', 'GitHub, GitLab, Bitbucket, Azure'], paperclip: ['yes', 'any'] }],
+      ['Included in a plan you may already have', { tavya: 'no', claude: ['yes', 'Claude plans'], codex: ['yes', 'ChatGPT plans'], devin: 'no', cursor: ['yes', 'Cursor plans'], paperclip: ['yes', 'free self-host'] }],
+      ['Desktop & phone apps', { tavya: 'desktop; phone web', claude: 'yes', codex: 'yes', devin: 'yes', cursor: 'yes', paperclip: 'web only' }],
     ] };
+
+  // Normalize a comparison cell to { tone: 'yes' | 'no' | 'limit', text?: string }.
+  const compareCell = (value) => {
+    if (value === 'yes') return { tone: 'yes' };
+    if (!value || value === 'no') return { tone: 'no' };
+    if (Array.isArray(value)) return { tone: value[0] === 'yes' ? 'yes' : value[0] === 'no' ? 'no' : 'limit', text: value[1] };
+    return { tone: 'limit', text: String(value) };
+  };
 
   // The comparison as a Markdown table: what `{{comparison}}` in a page stands for.
   const comparisonTable = () => {
-    const cell = (value) => (value === 'yes' ? '✓' : !value || value === 'no' ? '—' : [value].flat().join('<br>'));
+    const cell = (value) => {
+      const parsed = compareCell(value);
+      if (parsed.tone === 'yes') return parsed.text ? `✓ ${parsed.text}` : '✓';
+      if (parsed.tone === 'no') return parsed.text ? `✕ ${parsed.text}` : '✕';
+      return parsed.text || '✕';
+    };
+    const sections = [...compare.groups, ['Where others differ', compare.more]];
     return [`| | ${compare.products.map((product) => (product.path ? `[${product.name}](${product.path})` : `**${product.name}**`)).join(' | ')} |`,
       `|---|${compare.products.map(() => ':-:').join('|')}|`,
-      ...[...compare.rows, ...compare.more].map(([label, values]) => `| ${label} | ${compare.products.map((product) => cell(values[product.id])).join(' | ')} |`)].join('\n');
+      ...sections.flatMap(([group, rows]) => [
+        `| **${group}** | ${compare.products.map(() => '').join(' | ')} |`,
+        ...rows.map(([label, values]) => `| ${label} | ${compare.products.map((product) => cell(values[product.id])).join(' | ')} |`),
+      ])].join('\n');
   };
   // The landing's questions with an installation's numbers ({ trialCredit, trialDays });
   // an answer that needs a number the installation lacks is left out.
@@ -172,7 +194,7 @@
       ['draft', 'Draft', 'A task saved but not started. Edit it, then Run it when ready.', 'is:draft, queue (API)'],
       ['attempt', 'Attempt', 'Another try at the same task, side by side on its own computer. At Review you keep one, or several.', '?attempt=N'],
       ['fork', 'Fork', 'A new task whose agent starts out remembering another agent’s conversation: all of it, or up to one message (Fork from here).', 'fork_agent, resumeFrom, tavya fork'],
-      ['long-running', 'Long-running', 'A task whose agent keeps Notes (a wiki page) and starts fresh from them as its work goes on for days, instead of one ever-growing conversation.', 'params.longRunning, long_running, Notes'],
+      ['long-running', 'Long-running', 'A task whose agent works for days from Notes it keeps (a wiki page), starting fresh from them. What isn’t in its Notes, it must look up again.', 'params.longRunning, long_running, Notes'],
       ['template', 'Template', 'A saved task form to start similar tasks from (n). Tasks made from it don’t change when it does.', 'templateId, tavya task new --template'],
       ['computer', 'Computer', 'The cloud computer a task works on, with the project’s repositories, wiki, data and secrets. Saved and stopped while idle.', 'world (API), computer provider'],
       ['wiki', 'Wiki', 'Skills and memories that agents read before working and update as they learn. Each project and organization has one.', '[[ in a prompt'],
@@ -192,17 +214,17 @@
       ['review', 'Review', 'Checks a task’s work before it lands: people or agents (Reviewers), one step after another. Confirm lands it; a message sends it back.', 'Review route, confirm (API, CLI)'],
       ['request', 'Request', 'An agent asks to use something it wasn’t given: a password, an app, a permission or money. Whoever owns it decides.', 'approval'],
       ['escalation', 'Escalation', 'A task asks named people for something only a person can give: an approval, a secret, a real-world action.', 'escalate_to_human'],
-      ['avatar', 'Avatār', 'A task others can call in. Agents forked from it act with its authorization and spend from its budget, without asking anyone again.', 'avatar, is:avatar, Callable by'],
+      ['avatar', 'Authorizer', 'An agent that approves requests for you, where you switch it on. Its forks act with its authorization and spend from its budget, without asking again.', 'is:authorizer, authorizer:<task id>, Callable by, avatar (API)'],
       ['authorization', 'Authorization', 'What a task’s agents may do: a permission level in some projects, plus passwords, apps and cards granted to it.', '_authorization, grants'],
       ['level', 'Permission level', 'A named set of permissions, such as Developer or Maintainer, given to people and to tasks alike.', 'role'],
       ['capability', 'Capability', 'One permission inside a level, such as task:create. Requests name them when a level isn’t enough.', 'capability id'],
       ['team', 'Team', 'A named group of people that can be given access, asked or set to review as one, e.g. @team:leaders.'],
-      ['autonomous', 'Autonomous project', 'Nobody is asked: a co-ordinator (CEO) plans the work, agents answer and review, and an Avatār decides requests within a budget.'],
+      ['autonomous', 'Autonomous project', 'Nobody is asked: a co-ordinator (CEO) plans the work, agents answer and review, and an Authorizer decides requests within a budget.'],
       ['early-access', 'Early access', 'New features reach organizations that turned this on first, then everyone. They may still change.', 'feature flags'],
     ]],
     ['What agents can use', [
       ['vault', 'Vault', 'Encrypted passwords, keys and notes. Agents use them without seeing them, unless you allow it.', 'vault item, credential, Passwords'],
-      ['personal', 'Personal', 'Your own passwords, cards and app accounts. They go with you, and only you or your Avatār decide who uses them.', 'personal item, Only my tasks'],
+      ['personal', 'Personal', 'Your own passwords, cards and app accounts. They go with you, and only you or your Authorizer decide who uses them.', 'personal item, Only my tasks'],
       ['password-manager', 'Password manager', '1Password or Bitwarden, read live when a task uses a secret. tavya keeps that value, encrypted, only until the task ends.'],
       ['app', 'Connected app', 'An account in another app, such as Gmail or GitHub, that agents use through its tools.', 'connection, app account, MCP, Composio'],
       ['secret', 'Project secret', 'A value every task of a project gets as an environment variable, a .env line or a file.', 'tavya secrets'],
@@ -215,6 +237,11 @@
       ['files', 'Files', 'The project’s repositories, wiki and data as one folder tree, as a task’s computer has them.'],
       ['artifact', 'Artifact', 'A file a task attached for review, such as a report, an image or a video. Files lists them under Artifacts.', 'review info, review files'],
       ['bookmark', 'Bookmark', 'A pin on a message, shared with everyone on the task and listed under Artifacts.'],
+    ]],
+    ['Plan and billing', [
+      ['credits', 'tavya credits', 'What pays for tavya’s computers, its included models and what agents buy. Your plan gives some each month; packs add more.', 'compute credit, managed compute'],
+      ['credit-pack', '$10 pack', 'Credits bought once: $10 of them for $10 + tax. Used after the month’s credits, oldest first; each lasts until used or 12 months.', 'credit pack, compute pack, prepaid credit, POST …/subscription/credit'],
+      ['auto-top-up', 'Auto top-up', 'Buys a $10 pack on the saved card when credits run low, up to a monthly limit you set.', 'compute top-up'],
     ]],
     ['Where to look', [
       ['for-me', 'For me', 'Tasks in this organization waiting on you: questions, reviews, approvals, assignments, mentions, and your drafts.', 'for:me'],
@@ -233,5 +260,5 @@
   const source = 'https://github.com/abhimanyupallavisudhir/karmax';
   // Where else this product lives (schema.org sameAs).
   const sameAs = [source, 'https://www.npmjs.com/package/@tavya/cli', 'https://registry.modelcontextprotocol.io/v0/servers?search=io.tavya/tavya'];
-  root.KarmaxSite = { pages, landing, compare, comparisonTable, answers, glossary, glossaryList, source, sameAs };
+  root.KarmaxSite = { pages, landing, compare, compareCell, comparisonTable, answers, glossary, glossaryList, source, sameAs };
 })(typeof globalThis === 'object' ? globalThis : this);

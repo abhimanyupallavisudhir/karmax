@@ -142,7 +142,8 @@ describe('prompt assembly derives from the declared role (not a hardcoded map)',
     expect(out).toContain('- pause(minutes?, jobs?, needs_input?):');
     // It is also how an agent asks: a turn that ends otherwise goes to Review (#1119).
     expect(out).toContain('It is also how you ask: to get an answer, call pause with needs_input and no minutes');
-    expect(out).toContain('a turn that ends otherwise goes to Review');
+    // The main agent's: an agent called in ends its turn with its reply (participant waits, #1335).
+    expect(out).toContain("a main agent's turn that ends otherwise goes to Review");
     expect(GLOBAL_INSTRUCTIONS).toContain('To get an answer, ask explicitly');
     expect(`${out}\n${GLOBAL_INSTRUCTIONS}`).not.toMatch(/end your turn with (the|a) question/i);
     expect(out).toContain('- stop_job(jobs):');
@@ -358,7 +359,7 @@ describe('prompt preamble (SPEC §5.4)', () => {
   it('tells agents to hand post-landing work to a task that depends on theirs', () => {
     expect(GLOBAL_INSTRUCTIONS).toContain('If something must still be done after your changes land');
     expect(GLOBAL_INSTRUCTIONS).toContain('create a task that depends on yours');
-    expect(GLOBAL_INSTRUCTIONS).toContain('params["agent:do"].resumeFrom {taskId: <your task id>, role: "do"}');
+    expect(GLOBAL_INSTRUCTIONS).toContain('params.agent_do.resumeFrom {taskId: <your task id>, role: "do"}');
     // The trigger shape the instructions spell out is one tasks actually arm on.
     expect(GLOBAL_INSTRUCTIONS).toContain('params.triggers [{kind: "dependency", tasks: [<your task id>]}]');
     expect(normalizeTriggers({ triggers: [{ kind: 'dependency', tasks: ['task_a'] }] })).toEqual([{ kind: 'dependency', tasks: ['task_a'] }]);

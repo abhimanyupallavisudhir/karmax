@@ -20,13 +20,44 @@ import { BRAND } from '../domain/brand.js';
  * directories of MCP servers (Claude's among them) require the hints of every
  * tool, and clients ask the person before a call accordingly. */
 export const REMOTE_MCP_TOOL_NAMES = ['create_task', 'list_tasks', 'get_task', 'search_tasks', 'find_task', 'list_tags', 'tag_task', 'set_task_priority',
-  'signal_task', 'stop_agent', 'message_agent', 'get_conversation', 'list_agents', 'fork_agent', 'list_events', 'update_status', 'read_notes', 'update_notes', 'long_running', 'reorder_queue',
+  'signal_task', 'stop_agent', 'message_agent', 'get_conversation', 'list_agents', 'fork_agent', 'list_events', 'attention_report', 'metrics_report', 'update_status', 'read_notes', 'update_notes', 'long_running', 'reorder_queue',
   'read_wiki', 'search_wiki', 'describe_platform', 'platform_request', 'list_connections', 'generate', 'verify_resource_revision',
   'list_world_providers', 'computer_route', 'connect_world_provider', 'test_world_provider', 'disconnect_world_provider', 'get_execution_policy', 'set_execution_policy'] as const;
 
 export const REMOTE_MCP_TOOLS: ReadonlySet<string> = new Set(REMOTE_MCP_TOOL_NAMES);
 
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
+
+let cachedServerCard: Promise<Record<string, unknown>> | undefined;
+
+/** SEP-1649 static server card (`/.well-known/mcp/server-card.json`): lets MCP
+ * directories and scanners discover tavya's remote tools and OAuth requirement
+ * without failing on `/mcp`'s 401 challenge. Built once from the live server's
+ * own `tools/list`, so it can never drift from `/mcp`. */
+export function remoteMcpServerCard(): Promise<Record<string, unknown>> {
+  return cachedServerCard ??= (async () => {
+    const handler = createMcpHandler(() => createPlatformMcpServer({} as never, { tools: REMOTE_MCP_TOOLS, structured: true, name: BRAND }));
+    try {
+      const res = await handler.fetch(new Request('http://mcp.local/mcp', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+      }));
+      const raw = await res.text();
+      const jsonLine = raw.trim().startsWith('{') ? raw : raw.split('\n').find((line) => line.startsWith('data: '))?.slice(6) ?? '{}';
+      const parsed = JSON.parse(jsonLine) as { result?: { tools?: unknown[] } };
+      return {
+        serverInfo: { name: BRAND, version: '1.0.0' },
+        authentication: { required: true, schemes: ['oauth2'] },
+        tools: parsed.result?.tools ?? [],
+        resources: [],
+        prompts: [],
+      };
+    } finally {
+      await handler.close();
+    }
+  })();
+}
 
 export async function serveRemoteMcp(req: http.IncomingMessage, res: http.ServerResponse, options: {
   /** The verified bearer the client sent. */

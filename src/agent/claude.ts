@@ -210,7 +210,10 @@ export class ClaudeAdapter implements AgentAdapter {
             tools: requestTools,
             // The prefix (tools, system, the conversation so far) is read from cache by
             // every later round: an Ask makes 5–10 (ask-eval 2026-11-19: 0% cached without it).
-            cache_control: { type: 'ephemeral' },
+            // In long-running mode for an hour, the TTL its idle rule counts
+            // on (PROMPT_CACHE_TTL_MS): a turn within the hour of the last
+            // rereads the kept session from cache, as on a Claude login.
+            cache_control: input.longRunning ? { type: 'ephemeral', ttl: '1h' } : { type: 'ephemeral' },
             // Reasoning effort (SPEC §10.5) — sent only on models that accept it.
             ...(claudeMessagesEffort(model, input.profile.effort) ? { output_config: { effort: claudeMessagesEffort(model, input.profile.effort) } } : {}),
             // Text reaches the task as it is generated (LT-5); the reader rebuilds
@@ -864,6 +867,7 @@ export class ClaudeAdapter implements AgentAdapter {
               cwd: worldWorkingDirectory(runtimeWorld.handle),
               env: remoteEnv,
               signal: o.signal,
+              ...(input.launchWrapper ? { wrapper: input.launchWrapper } : {}),
             });
             const spawned = remoteProcess;
             spawned.once('exit', () => expectStreamEnd(() => spawned.lost
@@ -1318,7 +1322,10 @@ export class ClaudeAdapter implements AgentAdapter {
  *  model had to guess the shape and its actions were silently discarded. */
 function jsonPropToZod(zod: any, prop: any): any {
   let base: any;
-  if (Array.isArray(prop?.enum) && prop.enum.length) base = zod.enum(prop.enum as [string, ...string[]]);
+  // zod.enum takes strings only: a numeric enum (metrics_report's `days`) became one with no values, refusing every call.
+  if (Array.isArray(prop?.enum) && prop.enum.length && prop.enum.every((value: unknown) => typeof value === 'string')) base = zod.enum(prop.enum as [string, ...string[]]);
+  else if (Array.isArray(prop?.enum) && prop.enum.length) base = prop.enum.length === 1 ? zod.literal(prop.enum[0])
+    : zod.union(prop.enum.map((value: unknown) => zod.literal(value as string | number | boolean)));
   else
     switch (prop?.type) {
       case 'number':

@@ -1,3 +1,5 @@
+import { GENERATION_ANSWER_MAX_BYTES } from '../domain/generation-limits.js';
+
 /** Gateway access for the per-turn platform tools. */
 export async function turnPlatformRequest(options: {
   token: string; method: string; path: string; body?: unknown; signal?: AbortSignal;
@@ -33,6 +35,8 @@ export async function turnPlatformRequest(options: {
 
 /** The most the agent reads of one gateway answer: an app's resource (up to 8 MB, as base64 in JSON) may be larger than anything else. */
 export function platformResponseLimit(path: string): number {
+  // Images and speech come back inside a generation's answer, as base64 (wiki features/generate).
+  if (/^\/api\/organizations\/[^/]+\/generations(?:\/[^/]+)?(?:\?|$)/.test(path)) return GENERATION_ANSWER_MAX_BYTES;
   // A screenshot of a person's browser comes back whole (wiki features/browser-extension).
   return /^\/api\/connections\/[^/]+\/resources\/read$/.test(path) || path === '/api/person-browser' ? 12 * 1024 * 1024 : 2 * 1024 * 1024;
 }
@@ -46,4 +50,39 @@ export function platformResponseLimit(path: string): number {
 export function platformRequestTimeout(method: string, path: string): number {
   // A person's browser may ask them first, and waits for them as an app's question does.
   return method === 'POST' && (/^\/api\/connections\/[^/]+\/execute$/.test(path) || path === '/api/person-browser') ? 360_000 : 30_000;
+}
+
+/** How long a download from the gateway may take: a clip the gateway itself fetches from its provider (up to 5 minutes). */
+const PLATFORM_DOWNLOAD_TIMEOUT_MS = 10 * 60_000;
+
+/** A file the gateway serves as bytes, never as JSON, so no answer limit
+ * applies: the caller streams it where it goes (a generated video into the world). */
+export interface PlatformDownload { mediaType: string; bytes?: number; body: AsyncIterable<Uint8Array> }
+
+/** GET a gateway file as a stream, under the turn's token. */
+export async function turnPlatformDownload(options: { token: string; path: string; signal?: AbortSignal }): Promise<PlatformDownload> {
+  if (!options.path.startsWith('/api/')) throw new Error('platform path must start with /api/');
+  const base = process.env.KARMAX_GATEWAY_URL ?? 'http://127.0.0.1:4505';
+  const response = await fetch(`${base}${options.path}`, {
+    signal: AbortSignal.any([AbortSignal.timeout(PLATFORM_DOWNLOAD_TIMEOUT_MS), ...(options.signal ? [options.signal] : [])]),
+    headers: { authorization: `Bearer ${options.token}` },
+  });
+  if (!response.ok || !response.body) {
+    const text = await response.text().catch(() => '');
+    let error: string | undefined;
+    try { error = (JSON.parse(text) as { error?: string }).error; } catch { /* not JSON */ }
+    throw new Error(error ?? (text.trim().slice(0, 500) || `HTTP ${response.status}`));
+  }
+  const length = Number(response.headers.get('content-length'));
+  return { mediaType: response.headers.get('content-type')?.split(';')[0]?.trim() || 'application/octet-stream',
+    ...(Number.isFinite(length) && length > 0 ? { bytes: length } : {}),
+    body: response.body as unknown as AsyncIterable<Uint8Array> };
+}
+
+/** The gateway as a turn's tools reach it, under the turn's token. */
+export function turnPlatformAccess(options: { token: string; signal?: AbortSignal }) {
+  return {
+    platformRequest: (method: string, path: string, body?: unknown) => turnPlatformRequest({ ...options, method, path, body }),
+    platformDownload: (path: string) => turnPlatformDownload({ ...options, path }),
+  };
 }

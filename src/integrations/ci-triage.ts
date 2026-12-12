@@ -176,6 +176,31 @@ export interface TargetEvidence {
   signatures: ReadonlySet<string>;
 }
 
+/**
+ * Runs that test a branch's code: pushes, pull requests and merge queues. A
+ * `workflow_dispatch` run is someone releasing or deploying by hand (a store
+ * upload, a deploy) and `schedule`/`workflow_run` follow other things: their
+ * failures say nothing about whether a change breaks CI, so they are never
+ * evidence that a failure is shared, and never hold a landing (the same rule
+ * as the metrics' default branch red: src/domain/metrics.ts branchCiRun).
+ */
+export const CI_EVIDENCE_EVENTS: ReadonlySet<string> = new Set(['push', 'pull_request', 'pull_request_target', 'merge_group']);
+
+/** Other branches' recent failed CI runs worth reading for the same failure as `run`: the newest per branch, at most five, since `since`. */
+export function elsewhereCandidates<T extends { id: number; headSha: string; branch?: string | null; event: string; conclusion?: string | null; updatedAt: string }>(
+  runs: readonly T[], run: Pick<T, 'id' | 'headSha' | 'branch'>, since: number): T[] {
+  const picked: T[] = [];
+  for (const other of runs) {
+    if (picked.length >= 5) break;
+    if (other.id === run.id || other.headSha === run.headSha || !other.branch || other.branch === run.branch) continue;
+    if (!CI_EVIDENCE_EVENTS.has(other.event)) continue;
+    if (String(other.conclusion ?? '').toLowerCase() !== 'failure' || (Date.parse(other.updatedAt) || 0) < since) continue;
+    if (picked.some((seen) => seen.branch === other.branch)) continue;
+    picked.push(other);
+  }
+  return picked;
+}
+
 /** The same failure seen on another branch's recent run. */
 export interface ElsewhereFailure { branch: string; at: number; url: string }
 

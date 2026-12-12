@@ -25,7 +25,9 @@ const context = vm.createContext({
   unreadRow: () => '', attentionChip: () => '', rowAskHtml: () => '',
   runSubRow: (r: any) => `<run ${r.id} ${r.lastView?.status}>`,
 });
-vm.runInContext([extractFunction('seriesRuns'), extractFunction('seriesRow')].join('\n'), context);
+const constant = (name: string) => app.match(new RegExp(`const ${name} = [^\\n]*`))![0];
+vm.runInContext([constant('ARCHIVE_ICON'), constant('UNARCHIVE_ICON'), extractFunction('archiveTitle'), extractFunction('archiveButtonHtml'),
+  extractFunction('seriesRuns'), extractFunction('seriesRow'), 'Object.assign(globalThis, { ARCHIVE_ICON, UNARCHIVE_ICON });'].join('\n'), context);
 const seriesRow = context.seriesRow as (t: Record<string, any>) => string;
 const series = { id: 's', num: 830, title: 'Watch', params: { repeatable: true, triggers: [{ kind: 'schedule' }] } };
 const state = (over: Record<string, any>) => { for (const k of Object.keys(S)) delete S[k]; Object.assign(S, over); };
@@ -51,5 +53,17 @@ describe('series row', () => {
     const html = seriesRow(series);
     expect(html).toContain('3 runs');
     expect(html.match(/<run [^>]+>/g)).toEqual(['<run r3 active>', '<run r2 active>', '<run r1 done>']);
+  });
+
+  // Task #1324: Archive sits beside Delete; archived, the row offers Unarchive and no Run again.
+  it('has Archive beside Delete, and archived, Unarchive instead of Run again', () => {
+    state({ _runsBySeries: {}, searchResult: { runCounts: { s: 1 } } });
+    const live = seriesRow({ ...series, params: { ...series.params, triggerState: 'armed' } });
+    expect(live).toMatch(/data-runagain="s"[\s\S]*data-archive="s"[^>]*title="Archive — hide from the list; its trigger stops"[\s\S]*data-delseries="s"/);
+    const archived = seriesRow({ ...series, params: { repeatable: true, archived: true } });
+    expect(archived).toContain('data-unarchive="s"');
+    expect(archived).toContain('archived</span>');
+    expect(archived).not.toContain('data-runagain=');
+    expect(archived).toContain('data-delseries="s"');
   });
 });

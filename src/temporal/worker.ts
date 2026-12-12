@@ -1,4 +1,4 @@
-import { Worker, NativeConnection, Runtime, DefaultLogger, WorkflowBundle } from '@temporalio/worker';
+import { Worker, NativeConnection, Runtime, DefaultLogger, WorkflowBundle, type WorkerOptions } from '@temporalio/worker';
 import { Context } from '@temporalio/activity';
 import { ApplicationFailure, IllegalStateError } from '@temporalio/common';
 import os from 'node:os';
@@ -64,6 +64,9 @@ export interface WorkerOpts {
   shutdownGraceTime?: string;
   /** Overrides `workflowCacheSize()`; the heap governor rolls the worker with less. */
   maxCachedWorkflows?: number;
+  /** Tests only: leave a patch inactive (false) as a run begun before it
+   *  shipped would have it; replay is unaffected (it reads the history). */
+  patchActivationCallback?: WorkerOptions['patchActivationCallback'];
 }
 
 let runtimeInstalled = false;
@@ -146,6 +149,7 @@ export async function makeWorker(conn: TemporalConn, deps: ActivityDeps = {}, op
     ...source,
     activities: buildActivities(deps),
     maxCachedWorkflows: cacheLimit,
+    ...(opts.patchActivationCallback ? { patchActivationCallback: opts.patchActivationCallback } : {}),
     maxConcurrentWorkflowTaskExecutions: workflowTaskConcurrency(),
     maxConcurrentActivityTaskExecutions: activityTaskConcurrency(),
     // Agent activities heartbeat once a second so Temporal can deliver a pending

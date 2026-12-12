@@ -49,7 +49,7 @@ import { BrowserDeliveryAdapter, DeliveryDispatcher, WebhookDeliveryAdapter } fr
 import { PushDeliveryAdapter, vaultVapidKeys } from './collaboration/push-delivery.js';
 import { DesktopPushSockets } from './collaboration/desktop-push.js';
 import { NativePush } from './collaboration/native-push.js';
-import { hydrateEnvFile, hydrateSecretFiles, validateDeployment } from './config/deployment.js';
+import { hydrateEnvFile, loadSecretFiles, validateDeployment } from './config/deployment.js';
 import { WorldHandoffService } from './world/handoff.js';
 import { sweepOrphanedServiceContainers } from './world/services.js';
 import { spawnReplacementProcess, worldLandedInCheckout } from './util/live-restart.js';
@@ -96,7 +96,7 @@ async function main() {
   // Both before anything reads process.env, and in this order: the env file may
   // itself name a NAME_FILE secret.
   const envFile = hydrateEnvFile(process.env, (filename) => fs.readFileSync(filename, 'utf8'));
-  hydrateSecretFiles(process.env, (filename) => fs.readFileSync(filename, 'utf8'));
+  await loadSecretFiles(process.env, (filename) => fs.readFileSync(filename, 'utf8'));
   const deployment = validateDeployment();
   const workerMode = process.env.KARMAX_WORKER_MODE ?? 'combined';
   if (!['combined', 'process'].includes(workerMode)) throw new Error('invalid KARMAX_WORKER_MODE');
@@ -275,12 +275,17 @@ async function main() {
     const kimiCode = await (await import('./platform/plan-switch-migration.js')).keepKimiCodeRunning({ store, broker, configHomes });
     if (kimiCode.turnedOn) console.log(`  • Kimi Code kept on: ${kimiCode.credentials.length} existing Kimi Code credential(s) (audit: feature-flag.stage)`);
   } catch (error) { console.error(`  • Kimi Code switch migration failed (retried at the next boot): ${(error as Error).message}`); }
-  // The store Avatār approves requests only (wiki features/avatars § The judge): routes that forked it for
+  // The store Authorizer approves requests only (wiki features/avatars § The judge): routes that forked it for
   // its Responder/Reviewer duties become plain agents, before any task is made against them (once).
   try {
     const judges = await (await import('./platform/judge-migration.js')).retireJudgeRoutes(store);
-    if (judges) console.log(`  • Avatār approves only: ${judges.settings.length} Task default(s), ${judges.tasks.length} task route(s), ${judges.judges.length} Avatār(s) updated${judges.failures.length ? `; ${judges.failures.length} failed (retried at the next boot)` : ''}`);
-  } catch (error) { console.error(`  • Avatār route migration failed (retried at the next boot): ${(error as Error).message}`); }
+    if (judges) console.log(`  • Authorizer approves only: ${judges.settings.length} Task default(s), ${judges.tasks.length} task route(s), ${judges.judges.length} Authorizer(s) updated${judges.failures.length ? `; ${judges.failures.length} failed (retried at the next boot)` : ''}`);
+  } catch (error) { console.error(`  • Authorizer route migration failed (retried at the next boot): ${(error as Error).message}`); }
+  // "Avatār", then "authorized agent", became "Authorizer" (#1316, #1364): the titles tavya gave autonomy's judges
+  // and open decide tasks, untouched, take the new word (once).
+  try {
+    await (await import('./platform/authorizer-migration.js')).renameAuthorizerTitles(store);
+  } catch (error) { console.error(`  • Authorizer titles migration failed (retried at the next boot): ${(error as Error).message}`); }
   const bus = new KarmaxBus();
   // Every event this process records reaches its subscribers once committed —
   // including a manual Done's lifecycle change, which no writer emitted (#367).
@@ -583,6 +588,67 @@ async function main() {
   }, 3600_000);
   stepCountTimer.unref();
   startupJobs.push(async () => { void stepCountTimer.run(); });
+  // People's attention (wiki features/attention): events become touches as they
+  // are written, a few seconds behind, and the first run backfills 30 days.
+  // The cheap model then judges what no rule could, with the organization's key.
+  const { AttentionLedger, ATTENTION_EVENT_TYPES } = await import('./platform/attention.js');
+  const attention = new AttentionLedger(store);
+  const attentionStop = new AbortController();
+  const attentionTimer = new AsyncInterval(async () => {
+    const projected = await attention.project({ signal: attentionStop.signal });
+    if (projected.touches && !projected.caughtUp) console.log(`  • Attention: recorded ${projected.touches} touch(es), catching up (event ${projected.seq})`);
+    if (projected.caughtUp) await attention.judge((organizationId, touch, prompt, input) => gateway.judgeAttention(organizationId, touch, prompt, input));
+  }, 30_000, (error) => console.warn('  • Attention record failed (the next pass retries):', error instanceof Error ? error.message : String(error)));
+  attentionTimer.unref();
+  const attentionTypes = new Set<string>(ATTENTION_EVENT_TYPES);
+  let attentionNudge: NodeJS.Timeout | undefined;
+  bus.onAny((event) => {
+    if (!attentionTypes.has(event.type) || attentionNudge) return;
+    attentionNudge = setTimeout(() => { attentionNudge = undefined; void attentionTimer.run(); }, 3_000);
+    attentionNudge.unref();
+  });
+  startupJobs.push(async () => { void attentionTimer.run(); });
+  // Operational metrics (wiki features/metrics): rollups written as events,
+  // deliveries and usage arrive (the first run backfills 30 days), and the
+  // thresholds that tell the organization's CEO when something goes wrong.
+  const { MetricsLedger, MetricsWatch, METRIC_EVENT_TYPES } = await import('./platform/metrics.js');
+  const { projectCeo } = await import('./platform/ceo.js');
+  const metrics = new MetricsLedger(store);
+  const metricsWatch = new MetricsWatch(store, {
+    tellCeo: async (organizationId, text) => {
+      const project = await store.organizationCoordinatorProject(organizationId);
+      const ceo = project ? await projectCeo(store, project.id) : undefined;
+      if (!ceo) return false;
+      await api.sayToTask(ceo.id, text, 'Metrics');
+      return true;
+    },
+    emit: async (organizationId, projectId, event) => {
+      const target = projectId ?? (await store.organizationCoordinatorProject(organizationId))?.id;
+      if (!target) return;
+      await api.ingestProjectEvent({ organizationId, projectId: target, source: 'tavya:metrics', origin: 'external', hops: 0 }, event);
+    },
+  });
+  const metricsStop = new AbortController();
+  let metricsWatchedAt = 0;
+  const metricsTimer = new AsyncInterval(async () => {
+    const projected = await metrics.project({ signal: metricsStop.signal });
+    if (projected.facts && !projected.caughtUp) console.log(`  • Metrics: recorded ${projected.facts} fact(s), catching up (event ${projected.seq})`);
+    // Thresholds only on caught-up numbers, every ten minutes.
+    if (projected.caughtUp && Date.now() - metricsWatchedAt >= 10 * 60_000) {
+      metricsWatchedAt = Date.now();
+      const watched = await metricsWatch.run();
+      if (watched.opened || watched.closed) console.log(`  • Metrics thresholds: ${watched.opened} fired, ${watched.closed} recovered`);
+    }
+  }, 30_000, (error) => console.warn('  • Metrics record failed (the next pass retries):', error instanceof Error ? error.message : String(error)));
+  metricsTimer.unref();
+  const metricTypes = new Set<string>(METRIC_EVENT_TYPES);
+  let metricsNudge: NodeJS.Timeout | undefined;
+  bus.onAny((event) => {
+    if (!metricTypes.has(event.type) || metricsNudge) return;
+    metricsNudge = setTimeout(() => { metricsNudge = undefined; void metricsTimer.run(); }, 5_000);
+    metricsNudge.unref();
+  });
+  startupJobs.push(async () => { void metricsTimer.run(); });
   // Delegations that lapsed only by the old 30-day clock are re-made from their
   // tasks' recorded grants; the tasks that stopped on them in the last week
   // are retried (#1078/#1080, wiki incidents/lessons), older ones wait for
@@ -635,6 +701,25 @@ async function main() {
     await pruneGatewayTokens(store); }, 10 * 60_000);
   computeNoticeTimer.unref();
   startupJobs.push(() => computeNoticeTimer.run());
+  // Payment failed (DB-5): tell the owners of a past-due subscription once,
+  // with Pay now and the date it stops; withdraw it once paid.
+  const { notifyPastDue } = await import('./billing/past-due.js');
+  const { retireMonthlyComputePacks } = await import('./billing/retired-packs.js');
+  const { creditsUrl } = await import('./world/managed-compute.js');
+  const planUrl = async (organizationId: string) => process.env.KARMAX_PUBLIC_URL ? creditsUrl(store, organizationId, process.env.KARMAX_PUBLIC_URL) : undefined;
+  const billingNoticeTimer = new AsyncInterval(async () => {
+    await notifyPastDue({ store, billing: subscriptionBilling, email: emailService, planUrl,
+      userEmail: async (userId) => (await identity.userById(userId))?.email ?? undefined,
+      siteName: async () => siteNameOf((await store.getSettings('global', 'appearance'))) });
+    // Monthly compute packs became one-time credit (wiki features/managed-compute
+    // § Retired monthly packs): notice, then removal before each holder's renewal.
+    await retireMonthlyComputePacks({ store, billing: subscriptionBilling, tell: computeTopUps.tellOwners,
+      buyUrl: async (organizationId) => (await planUrl(organizationId))?.replace('#settings-plan', '?buy=credit#settings-plan'),
+      siteName: async () => siteNameOf((await store.getSettings('global', 'appearance'))),
+      alert: (message) => { console.error(message); reportError({ kind: 'sweep', error: new Error(message), where: 'retired compute packs' }); } });
+  }, 10 * 60_000);
+  billingNoticeTimer.unref();
+  startupJobs.push(() => billingNoticeTimer.run());
   // Auto top-up: settle top-ups under way and buy one where credit runs low.
   const computeTopUpTimer = new AsyncInterval(async () => { await computeTopUps.run(); }, 60_000);
   computeTopUpTimer.unref();
@@ -648,6 +733,9 @@ async function main() {
   };
   // A parked world moved because it could not wake: its task tries again at once.
   worldLifecycle.retry = retryWaitingForMachine;
+  // A task stopped Out of disk whose disk the sweep grew, or which it is moving
+  // to a bigger computer, hears so, and goes on (src/world/disk-settle.ts).
+  worldLifecycle.resumeOutOfDisk = (taskId, text) => api.resumeOutOfDisk(taskId, text);
   // The compute queue: tell the first task waiting for a machine that now
   // fits to try again at once (src/world/compute-waker.ts).
   const { wakeComputeQueue, WAKE_EVERY_MS } = await import('./world/compute-waker.js');
@@ -684,6 +772,11 @@ async function main() {
     // Role prompts nobody edited take the current role text (wiki features/coordinator § Role prompt).
     await refreshCoordinatorPrompts(store, {
       keepMessage: (taskId, message, userId) => api.keepMessageFromPerson(taskId, message, userId) });
+  });
+  // …and the `autonomy` wiki pages tavya wrote, untouched (#1364; once, after the gateway listens: a wiki may publish to GitHub).
+  startupJobs.push(async () => {
+    const { renameAuthorizerWikiPages } = await import('./platform/authorizer-migration.js');
+    await renameAuthorizerWikiPages({ store, api, tokens });
   });
   // Every organization's wiki is a Git repository, published where tavya hosts repositories.
   startupJobs.push(async () => {
@@ -769,8 +862,8 @@ async function main() {
 
     const recon = await reconcileTasks(store, client).catch(() => ({ checked: 0, settled: 0 }));
     if (recon.settled) console.log(`  • Reconciled ${recon.settled} task(s) lost/finished while offline`);
-    // An Avatār's decide calls that ended while offline (KarmaxApi.settleAvatarCalls).
-    await api.settleAvatarCalls().catch((error) => console.warn('  • Could not follow up Avatār calls:', error));
+    // An Authorizer's decide calls that ended while offline (KarmaxApi.settleAvatarCalls).
+    await api.settleAvatarCalls().catch((error) => console.warn('  • Could not follow up Authorizer calls:', error));
   });
 
   // …and keep reconciling while we run. A workflow can die *without* karmax
@@ -785,11 +878,11 @@ async function main() {
         if (r.settled) console.log(`  • Reconciled ${r.settled} task(s) whose workflow ended without publishing`);
       })
       .catch(() => undefined)
-      // Then the Avatār calls whose tasks ended undecided: a request must not
+      // Then the Authorizer calls whose tasks ended undecided: a request must not
       // stay pending with nobody asked (#1208). After reconciling, which
       // settles a decide task that failed without publishing.
       .then(() => api.settleAvatarCalls())
-      .then(() => undefined, (error) => console.warn('  • Could not follow up Avatār calls:', error));
+      .then(() => undefined, (error) => console.warn('  • Could not follow up Authorizer calls:', error));
   }, RECONCILE_INTERVAL_MS);
   reconcileSweep.unref();
 
@@ -985,8 +1078,10 @@ async function main() {
     // service cannot consume the worker's shutdown grace period. The existing
     // process-exit backstop bounds shutdown; do not close Store under these jobs.
     stepCountStop.abort();
+    attentionStop.abort();
+    metricsStop.abort();
     const maintenanceDrain = Promise.allSettled([
-      startupMaintenance, stepCountTimer.stop(),
+      startupMaintenance, stepCountTimer.stop(), attentionTimer.stop(), metricsTimer.stop(),
       retentionTimer.stop(), serviceLimitsTimer.stop(), computeQueueTimer.stop(), inboxCleanup.stop(), credentialAttentionTimer.stop(), subscriptionEntitlementTimer.stop(),
       subscriptionSeatTimer.stop(),
       reconcileSweep.stop(), deploymentSweep.stop(), sharedCiRepairTimer.stop(),

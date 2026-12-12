@@ -37,7 +37,7 @@ async function main() {
   const record = { params: {} };
   let elements, complete, requests = [];
   const context = vm.createContext({
-    wireFollowUpTriggers: () => {},
+    wireFollowUpTriggers: () => {}, coordinatorSelectable: () => false, conceptText: () => '', loadParamEffective() {},
     S: state, CSS: { escape: (x) => x }, sameJson, Object, structuredClone, AbortController, SAVE_STATE_TEXT, TERMINAL_STAGES: ['done', 'cancelled', 'failed'],
     document: { getElementById: (id) => elements[id] || null },
     wireAgentFields() {}, taskRecord: () => record,

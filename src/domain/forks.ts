@@ -1,4 +1,4 @@
-import type { Message } from './types.js';
+import type { AgentSpec, Message } from './types.js';
 import { MAIN_AGENT } from './participants.js';
 /**
  * A task-agent fork is stored on the NEW task as `resumeFrom.taskId`. Agent
@@ -28,6 +28,21 @@ export function taskForkSourceIds(params: unknown): string[] {
 export function forkSourceRole(resumeFrom: { role?: string }, role: string): string {
   return resumeFrom.role ?? (role === 'agent' ? 'do' : role);
 }
+
+/** The harness, model and effort a fork of an agent starts on: the agent that
+ * last ran its session (`ran`, from the turn or session record), else the
+ * source's configured agent (`configured`). Only that agent can take the
+ * session as it is, so a fork that names no harness of its own runs on it,
+ * never on the project's default. A record from before sessions kept their
+ * model borrows it from the configured agent of the same harness. */
+export function forkedAgent(ran: Partial<AgentSpec> | undefined, configured: Partial<AgentSpec> | undefined): AgentChoice | undefined {
+  const pick = (spec: Partial<AgentSpec> & Pick<AgentSpec, 'provider'>): AgentChoice => ({ provider: spec.provider,
+    ...(spec.model ? { model: spec.model } : {}), ...(spec.effort ? { effort: spec.effort } : {}) });
+  if (!ran?.provider) return configured?.provider ? pick({ ...configured, provider: configured.provider }) : undefined;
+  if (ran.model || !configured || configured.provider !== ran.provider) return pick({ ...ran, provider: ran.provider });
+  return pick({ provider: ran.provider, model: configured.model, effort: ran.effort ?? configured.effort });
+}
+export type AgentChoice = Pick<AgentSpec, 'provider'> & Partial<Pick<AgentSpec, 'model' | 'effort'>>;
 
 /** Where a fork at a message ("Fork from here") leaves its source. */
 export interface ForkCut {
@@ -91,6 +106,37 @@ export function continuesInNewTask(
   if (view.stage === 'done') return view.status === 'done' && !view.state?.manuallyDoneFrom;
   return view.stage === 'merge' && (view.status === 'active' || view.status === 'waiting')
     && view.waitingFor?.kind !== 'human' && view.waitingFor?.kind !== 'parent';
+}
+
+/** What a task that has ended was asked to do: say something to its agents,
+ * Retry, change its settings, or anything else (a decision, Stop…). */
+export type EndedTaskAsk = 'message' | 'retry' | 'change' | 'other';
+
+/** The ask a task workflow signal makes. */
+export function endedTaskAsk(signal: string): EndedTaskAsk {
+  return signal === 'followUp' ? 'message' : signal === 'retry' ? 'retry' : 'other';
+}
+
+/**
+ * What a task that has ended answers when it is asked to act: plain words and
+ * what to do instead, never the engine's "workflow execution already
+ * completed" (nonvf#3, 2026-12-07). `continues`: a message to one of its agents
+ * carries the work on in a new task (`continuesInNewTask`); otherwise Fork
+ * from here, on any message, does. Undefined while the task has not ended.
+ */
+export function endedTaskAnswer(view: { stage?: string; status?: string } | undefined, ask: EndedTaskAsk,
+  continues = false): string | undefined {
+  const status = view?.status === 'done' || view?.stage === 'done' ? 'done'
+    : view?.status === 'cancelled' || view?.stage === 'cancelled' ? 'cancelled'
+      : view?.status === 'failed' ? 'failed' : undefined;
+  if (!status) return undefined;
+  const ended = { done: 'This task is finished', cancelled: 'This task was cancelled', failed: 'This task failed' }[status];
+  if (ask === 'message') return continues
+    ? `${ended}: message one of its agents to carry on in a new task.`
+    : `${ended}: to carry on, use Fork from here on one of its messages.`;
+  if (ask === 'retry') return `${ended}: there is nothing to retry.`;
+  if (ask === 'change') return `${ended}: its settings can no longer change.`;
+  return `${ended}: it can no longer act on this.`;
 }
 
 /** What `message_agent` tells the agent that sent a message. */

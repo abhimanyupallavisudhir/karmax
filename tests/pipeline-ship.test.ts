@@ -28,7 +28,8 @@ describe('software-dev: every branch of a task lands as its own pull request', (
 
   const view = (handle: { query: (name: string) => Promise<unknown> }) => handle.query('view') as Promise<any>;
   /** A task of a real project, so its pull requests are made and routed from records as in the product. */
-  const start = async (repo: string, prompt: string, setup?: (project: Awaited<ReturnType<Harness['store']['createProject']>>) => Promise<unknown>) => {
+  const start = async (repo: string, prompt: string, setup?: (project: Awaited<ReturnType<Harness['store']['createProject']>>) => Promise<unknown>,
+    extra: Record<string, unknown> = {}) => {
     const config = { repos: [repo], defaultBase: 'main', defaultTarget: 'main', openGithubPr: false, multiPr: true };
     const project = await h.store.createProject(`Ship ${path.basename(repo)}`, config);
     await setup?.(project);
@@ -37,7 +38,7 @@ describe('software-dev: every branch of a task lands as its own pull request', (
     const handle = await h.client.workflow.start('softwareDev@1.30.0', {
       taskQueue: TASK_QUEUE,
       workflowId: task.id,
-      args: [{ taskId: task.id, projectId: project.id, title: task.title, prompt, base: 'main', target: 'main', project: config }],
+      args: [{ taskId: task.id, projectId: project.id, title: task.title, prompt, base: 'main', target: 'main', project: config, ...extra }],
     });
     return { taskId: task.id, handle, input: { taskId: task.id, projectId: project.id, title: task.title, prompt, base: 'main', target: 'main', project: config } };
   };
@@ -118,6 +119,28 @@ describe('software-dev: every branch of a task lands as its own pull request', (
       expect((await view(handle)).checkouts.map((c: any) => c.name)).toContain('docs');
     } finally { fs.writeFileSync(gate, ''); }
   }, 150_000);
+
+  // Deploy run 48490688215 (canary land-several, 2026-12-10): a branch's agent
+  // Reviewer chose "revise", its reply (an agent's message to the task's agent)
+  // never reached the task's agent, and the pull request waited 15 minutes for
+  // an update nobody had asked for.
+  it("an agent Reviewer's revise on a branch's pull request reaches the task's agent", async () => {
+    const repo = await h.makeRepo('ship-agent-revise');
+    const { handle } = await start(repo, ['@branch docs', docsCommit, '@ship docs', '@incomplete'].join('\n'), undefined,
+      { confirm: { layers: [{ kind: 'agent', provider: 'mock', prompt: '@confirm revise :: Add a FAQ page too.', maxRevisions: 1 }] } });
+    await expect.poll(async () => (await view(handle)).subTasks?.length ?? 0, { timeout: 30_000 }).toBe(1);
+    const child = h.client.workflow.getHandle((await view(handle)).subTasks[0] as string);
+    // The Reviewer's reply is its message to the task's agent; the pull request
+    // has no agent, so its task's agent is the one asked.
+    await expect.poll(async () => (await view(child)).messages.find((m: any) => m.author === 'confirm'), { timeout: 60_000 })
+      .toMatchObject({ role: 'agent', to: ['agent:do'] });
+    const reply = (await view(child)).messages.find((m: any) => m.author === 'confirm').text as string;
+    await expect.poll(async () => (await view(handle)).messages.find((m: any) => m.role === 'user'
+      && m.text.startsWith('Changes are needed in the pull request for "docs"'))?.text ?? '', { timeout: 30_000 })
+      .toContain(reply);
+    await handle.signal('cancel');
+    await handle.result();
+  }, 120_000);
 
   it('a change Review asks for is made by the same agent in its own checkout, and the pull request lands with it', async () => {
     const repo = await h.makeRepo('ship-revise');
@@ -472,6 +495,33 @@ describe('software-dev: every branch of a task lands as its own pull request', (
     expect((await git(repo, ['log', '--oneline', 'main'])).stdout).toContain(`merge tavya/${taskId} into main`);
   }, 150_000);
 
+  // pramana#230 (2026-12-10): paused on a long build, the agent was woken by a
+  // message, fixed an outage, opened that fix's own pull request (open_pr with
+  // a branch: "keep working") and ended its turn. The shipped branch counted
+  // as its decision to end the pause, so the turn became its finished report:
+  // once the fix landed, the half-done rest went to Review with Confirm PR.
+  it('opening one branch\'s pull request while answering a message keeps the pause it interrupted', async () => {
+    const repo = await h.makeRepo('ship-keeps-pause');
+    const { taskId, handle } = await start(repo, '@pause 600');
+    await expect.poll(async () => (await view(handle)).waitingFor?.kind, { timeout: 30_000 }).toBe('timer');
+    const until = (await view(handle)).waitingFor.until;
+    await handle.signal('followUp', { id: 'outage', role: 'user', ts: 0,
+      text: ['The site is down!', '@branch docs', docsCommit, '@ship docs', '@incomplete'].join('\n') });
+    const { child: docs } = await pullRequest(handle, 1);
+    // The pause goes on, to its own deadline: the task is not finishing.
+    await expect.poll(async () => (await view(handle)).waitingFor?.kind, { timeout: 30_000 }).toBe('timer');
+    const waiting = await view(handle);
+    expect(waiting.stage).toBe('do');
+    expect(Math.abs(waiting.waitingFor.until - until)).toBeLessThan(2_000);
+    // The pull request lands on its own, and nothing went to Review meanwhile.
+    // (Its landing wakes the agent with the news; the mock answers news with open_pr.)
+    expect((await h.store.eventsOfType(taskId, 'view.updated')).map((e: any) => e.payload.stage)).not.toContain('review');
+    await docs.signal('confirm');
+    expect((await docs.result()).stage).toBe('done');
+    await handle.signal('cancel').catch(() => undefined);
+    await handle.result();
+  }, 150_000);
+
   it('a task across several repositories lands them together through one Review (task #644)', async () => {
     const front = await h.makeRepo('ship-together-front');
     const back = await h.makeRepo('ship-together-back');
@@ -541,10 +591,22 @@ describe('software-dev: every branch of a task lands as its own pull request', (
 
       // The parent finishes: its wiki goes to main through the parent's own
       // Review, carrying both pages — not as a pull request of its own.
-      seen('sub-task landed; parent opens its pull request');
+      const before = await view(handle);
+      seen(`sub-task landed; parent (${before.stage}/${before.waitingFor?.kind ?? '-'}) opens its pull request`);
       await handle.signal('followUp', { id: 'done', role: 'user', text: '@openpr', ts: 0 });
-      await expect.poll(async () => { const v = await view(handle); const at = `${v.stage}/${v.waitingFor?.kind}`; seen(`parent ${at}`); return at; },
-        { timeout: 60_000, interval: 1000 }).toBe('review/human');
+      // The parent may already wait in Review (its last turn's report): that
+      // gate is not the one @openpr leads to, and a Confirm sent to it before
+      // the workflow reads @openpr is dropped by design (a Review gate counts
+      // only a Confirm that came after it opened), leaving the new gate waiting
+      // for ever. So Confirm only once the agent has answered @openpr.
+      await expect.poll(async () => {
+        const v = await view(handle);
+        const asked = (v.messages ?? []).findIndex((m: any) => m.id === 'done');
+        const answered = asked >= 0 && v.messages.slice(asked + 1).some((m: any) => m.role === 'agent');
+        const at = `${answered ? 'answered' : 'unanswered'}: ${v.stage}/${v.waitingFor?.kind}`;
+        seen(`parent ${at}`);
+        return at;
+      }, { timeout: 60_000, interval: 1000 }).toBe('answered: review/human');
       await handle.signal('confirm');
       seen('parent confirmed');
       expect((await handle.result()).stage).toBe('done');

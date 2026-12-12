@@ -102,6 +102,20 @@ export const IRREVERSIBLE_CAPABILITIES: Capability[] = [
 const GRANTABLE: Capability[] = [...CAPABILITIES, 'use-credential:*',
   'create-sub-task', 'create-review-info', 'signal-completion', 'save-skill'];
 
+/**
+ * Everything but vault read (`*` without `credential:reveal`), as patterns:
+ * every family of a grantable capability (`credential:*` never covers
+ * `credential:reveal`, see capMatches) and each one that has none. What the
+ * installation's God holds in an organization it is not a member of (OB-1,
+ * wiki planned/operator-blind-secrets); unlike `withoutCapabilities`, it keeps
+ * whole families, so levels granted from it are not attenuated.
+ */
+export function withoutVaultRead(caps: Capability[]): Capability[] {
+  return [...new Set(caps.flatMap((cap) => cap === '*'
+    ? GRANTABLE.map((known) => known.includes(':') ? `${known.split(':')[0]}:*` : known)
+    : capMatches(cap, 'credential:reveal') ? [] : [cap]))];
+}
+
 /** `grant` without `held` (exact capabilities or families). Wildcards in the
  * grant expand to the concrete capabilities they cover, so `*` or `task:*`
  * cannot carry a held-back one through. */
@@ -359,7 +373,7 @@ export const TOOL_CAPABILITY: Record<string, KnownCapability> = {
   publish_task_branch: 'task:git:publish', import_task_branch: 'task:git:import', refresh_upstream: 'task:git:import',
   propose_project_resource: 'task:review:write', adopt_project_resource: 'task:review:execute',
   discard_project_resource: 'task:review:execute',
-  list_events: 'task:event:read', add_follow_up_trigger: 'task:edit', remove_follow_up_trigger: 'task:edit', update_todo: 'task:conversation:message', update_status: 'task:conversation:message', diagnostics: 'diagnostic:read', list_processes: 'process:read', kill_process: 'process:kill',
+  list_events: 'task:event:read', attention_report: 'organization:read', metrics_report: 'organization:read', add_follow_up_trigger: 'task:edit', remove_follow_up_trigger: 'task:edit', update_todo: 'task:conversation:message', update_status: 'task:conversation:message', diagnostics: 'diagnostic:read', list_processes: 'process:read', kill_process: 'process:kill',
   list_github_actions_workflows: 'github:actions:read',
   list_github_actions_runs: 'github:actions:read', inspect_github_actions_run: 'github:actions:read',
   manage_github_actions_run: 'github:actions:write', dispatch_github_actions_workflow: 'github:actions:write',

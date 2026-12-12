@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { parseSealed } from '../config/sealed-secrets.js';
 
 /**
  * Key management for the vault's envelope encryption (SS-1, wiki
@@ -107,6 +108,9 @@ export function kekFromEnvironment(vaultDir: string, options: { readOnly?: boole
   const env = options.env ?? process.env;
   const keyPath = path.join(vaultDir, 'vault.key');
   const supplied = env.KARMAX_VAULT_KEY;
+  // Its hash would be a key, just not this vault's: refuse rather than guess.
+  if (supplied && parseSealed(supplied))
+    throw new Error('KARMAX_VAULT_KEY is sealed by KMS and was not unsealed: load it with loadSecretFiles (src/config/deployment.ts), which needs KARMAX_KMS_CREDENTIALS');
   if (supplied) {
     if (supplied.length < 32)
       console.warn('[vault] KARMAX_VAULT_KEY is shorter than 32 characters. It is raw key material, '

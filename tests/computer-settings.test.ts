@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { ProviderCapacityFull } from '../src/agent/limits.js';
 import { findFreePortFrom } from '../src/util/ports.js';
 import { Gateway } from '../src/gateway/server.js';
 import { Store } from '../src/store/db.js';
@@ -82,14 +83,14 @@ describe('Computer defaults', () => {
 
     // Organization: a bigger machine with more disk, on E2B. The row keeps the
     // other Task defaults and never a copy of the Computer.
-    expect((await json('PUT', `/api/organizations/${organizationId}/settings/__common__`, { values: {
+    expect((await json('PATCH', `/api/organizations/${organizationId}/settings/__common__`, { values: {
       target: 'main', computer: { provider: 'e2b', cpu: 4, memoryMb: 8192, diskGb: 40 } } })).status).toBe(200);
     expect(await store.getOrganizationExecutionPolicy(organizationId)).toMatchObject({ worldProvider: 'e2b',
       resources: { cpu: 4, memoryMb: 8192, diskGb: 40 } });
     expect(await store.getSettings(`organization:${organizationId}`, '__common__')).toEqual({ target: 'main' });
 
     // Project: only more disk and a shorter hibernation; the rest is inherited.
-    expect((await json('PUT', `/api/settings/project/${project.id}/__common__`, { values: {
+    expect((await json('PATCH', `/api/settings/project/${project.id}/__common__`, { values: {
       computer: { diskGb: 50, hibernateAfterDays: 1 } } })).status).toBe(200);
     shown = await defaults();
     expect(shown.project.own.computer).toEqual({ diskGb: 50, hibernateAfterDays: 1 });
@@ -97,23 +98,23 @@ describe('Computer defaults', () => {
       hibernateAfterDays: 1, network: { unrestricted: true } });
 
     // The organization drops its disk: the project's own disk still applies.
-    await json('PUT', `/api/organizations/${organizationId}/settings/__common__`, { values: { computer: { provider: 'e2b', cpu: 4, memoryMb: 8192 } } });
+    await json('PATCH', `/api/organizations/${organizationId}/settings/__common__`, { values: { computer: { provider: 'e2b', cpu: 4, memoryMb: 8192 } } });
     expect((await store.getOrganizationExecutionPolicy(organizationId)).resources).not.toHaveProperty('diskGb');
     expect((await store.effectiveProjectConfig((await store.getProject(project.id))!)).resources).toMatchObject({ cpu: 4, diskGb: 50 });
 
     // A form that does not own the Computer leaves it alone; null resets the project.
-    await json('PUT', `/api/settings/project/${project.id}/__common__`, { values: { target: 'main' } });
+    await json('PATCH', `/api/settings/project/${project.id}/__common__`, { values: { target: 'main' } });
     expect((await store.getProject(project.id))!.config.resources).toEqual({ diskGb: 50 });
-    await json('PUT', `/api/settings/project/${project.id}/__common__`, { values: { computer: null } });
+    await json('PATCH', `/api/settings/project/${project.id}/__common__`, { values: { computer: null } });
     expect((await store.getProject(project.id))!.config).not.toHaveProperty('resources');
     expect((await store.getProject(project.id))!.config).not.toHaveProperty('hibernateAfterMs');
   });
 
   it('refuses a computer that is out of range or not connected', async () => {
     const project = await store.createProject('Refusals');
-    const refused = await json('PUT', `/api/settings/project/${project.id}/__common__`, { values: { computer: { provider: 'daytona' } } });
+    const refused = await json('PATCH', `/api/settings/project/${project.id}/__common__`, { values: { computer: { provider: 'daytona' } } });
     expect(refused).toMatchObject({ status: 400, body: { error: expect.stringMatching(/daytona is not connected/) } });
-    expect((await json('PUT', `/api/settings/project/${project.id}/__common__`, { values: { computer: { cpu: 0 } } })).status).toBe(400);
+    expect((await json('PATCH', `/api/settings/project/${project.id}/__common__`, { values: { computer: { cpu: 0 } } })).status).toBe(400);
     // Nothing was half-saved.
     expect(await store.getSettings(project.id, '__common__')).toBeUndefined();
   });
@@ -130,9 +131,9 @@ describe('Computer defaults', () => {
       expect(await create({ memoryMb: 16_384 })).toMatchObject({ status: 400, body: { error: 'Memory can be at most 8 GB on this E2B account' } });
       expect((await create({ diskGb: 29, cpu: 8 })).status).toBe(200);
       // Task defaults: the project's and the organization's Computer.
-      expect(await json('PUT', `/api/settings/project/${project.id}/__common__`, { values: { computer: { diskGb: 40 } } }))
+      expect(await json('PATCH', `/api/settings/project/${project.id}/__common__`, { values: { computer: { diskGb: 40 } } }))
         .toMatchObject({ status: 400, body: { error: 'Disk can be at most 29 GB on this E2B account' } });
-      expect(await json('PUT', `/api/organizations/${project.organizationId}/settings/__common__`, { values: {
+      expect(await json('PATCH', `/api/organizations/${project.organizationId}/settings/__common__`, { values: {
         computer: { provider: 'e2b', cpu: 16 } } })).toMatchObject({ status: 400, body: { error: 'CPU can be at most 8 on this E2B account' } });
       // The execution policy API judges the same sizes.
       expect((await json('PUT', `/api/projects/${project.id}/execution-policy`, { override: { resources: { diskGb: 64 } } })).status).toBe(400);
@@ -309,6 +310,81 @@ describe('Computer defaults', () => {
     expect(resized.at(-1)).toMatchObject({ diskGb: 300 });
     expect(signals.map((signal) => (signal as [string, { text: string }])[1].text))
       .toEqual([expect.stringMatching(/^\[tavya bigger disk\] The disk was full\. It now has 300 GB, grown in place/)]);
+  });
+
+  // pramana#231: Bigger disk on a parked VM world told the agent "It now has
+  // 1024 GB, grown in place" and woke it before anything had grown, so it
+  // filled again, twice; the 1024 GB (the account's ceiling) was refused anyway.
+  it('grows a parked VM world\'s disk before saying so, to what it needs, and says why when the account refuses', async () => {
+    const resized: unknown[] = [];
+    let refuse = false;
+    worlds.register({ kind: 'hetzner', parkable: true, async create() { throw new Error('unused'); }, async open() { throw new Error('unused'); },
+      async resize(_handle: unknown, to: { diskGb?: number }) {
+        if (refuse) throw new ProviderCapacityFull('Hetzner refused growing a disk to 400 GB: the volume limit is full');
+        resized.push(to); return { disk: 'grown', restart: false, machine: { cpu: 2, memoryMb: 2048, diskGb: to.diskGb! } };
+      } } as any);
+    const project = await store.createProject('Parked VM', { worldProvider: 'hetzner', resources: { cpu: 2, memoryMb: 2048, diskGb: 100 } });
+    const task = await store.createTask({ projectId: project.id, title: 'Full', workflow: 'software-dev',
+      workflowVersion: '1.27.0', params: { prompt: 'x' } });
+    ceilings.hetzner = { cpu: 16, memoryMb: 65_536, diskGb: 500 };
+    const handle = { version: 2, kind: 'hetzner', provider: 'hetzner', id: task.id, generation: 1, root: '/home/user/karmax', workspaceRoot: '/home/user/karmax',
+      branch: `tavya/${task.id}`, base: 'main', meta: { projectId: project.id, computer: { cpu: 2, memoryMb: 2048, diskGb: 100 } } } as any;
+    await store.registerWorld(handle, project.id);
+    await store.setWorldState(handle, 'parked');
+    await store.saveView(task.id, { taskId: task.id, workflow: 'software-dev', stage: 'do', status: 'blocked', outOfDisk: true,
+      waitingFor: { kind: 'human', reason: 'error' }, actions: [], editableParams: [] } as any);
+    await store.kvSet(`world-usage:${task.id}`, JSON.stringify({ at: 5, disk: { usedMb: 100 * 1024, totalMb: 100 * 1024 } }));
+    const editor = (await tokens.mintPrincipal('user:editor', ['task:edit', 'task:read'], project.id)).token;
+    signals.length = 0;
+    // Twice the 100 GB that filled, not the account's 500 GB ceiling; grown before the message.
+    expect(await api.biggerDisk(editor, task.id)).toMatchObject({ diskGb: 200, maxDiskGb: 500 });
+    expect(resized).toEqual([{ cpu: 2, memoryMb: 2048, diskGb: 200 }]);
+    expect((await store.currentWorld(task.id))!.meta).toMatchObject({ computer: { diskGb: 200 }, machine: { diskGb: 200 } });
+    expect(signals.map((signal) => (signal as [string, { text: string }])[1].text))
+      .toEqual([expect.stringMatching(/^\[tavya bigger disk\] The disk was full\. It now has 200 GB, grown in place/)]);
+
+    // An account with no room says so to the person, and nothing changes or wakes.
+    refuse = true;
+    signals.length = 0;
+    await expect(api.biggerDisk(editor, task.id, 400)).rejects.toThrow('Hetzner refused growing a disk to 400 GB: the volume limit is full');
+    expect((await store.getTask(task.id))!.params.computer).toEqual({ diskGb: 200 });
+    expect(signals).toHaveLength(0);
+  });
+
+  // pramana#231: Parameters → Disk → Save on a parked VM world left the growth
+  // to the sweep, so a Retry pressed right after woke the full disk. The disk
+  // grows at Save now; and a task stopped Out of disk hears when tavya fixed
+  // its disk, which resumes it — no other task is woken for it.
+  it('grows a parked VM world\'s disk at Save, and resumes only a task stopped Out of disk when tavya fixes its disk', async () => {
+    const resized: unknown[] = [];
+    worlds.register({ kind: 'hetzner', parkable: true, async create() { throw new Error('unused'); }, async open() { throw new Error('unused'); },
+      async resize(_handle: unknown, to: { diskGb?: number }) {
+        resized.push(to); return { disk: 'grown', restart: false, machine: { cpu: 2, memoryMb: 2048, diskGb: to.diskGb! } };
+      } } as any);
+    ceilings.hetzner = { cpu: 16, memoryMb: 65_536, diskGb: 1024 };
+    const project = await store.createProject('Parked VM save', { worldProvider: 'hetzner', resources: { cpu: 2, memoryMb: 2048 } });
+    const task = await store.createTask({ projectId: project.id, title: 'Full', workflow: 'software-dev',
+      workflowVersion: '1.27.0', params: { prompt: 'x', computer: { diskGb: 1024 } } as any });
+    const handle = { version: 2, kind: 'hetzner', provider: 'hetzner', id: task.id, generation: 1, root: '/home/user/karmax', workspaceRoot: '/home/user/karmax',
+      branch: `tavya/${task.id}`, base: 'main', meta: { projectId: project.id, computer: { cpu: 2, memoryMb: 2048, diskGb: 217 } } } as any;
+    await store.registerWorld(handle, project.id);
+    await store.setWorldState(handle, 'parked');
+    await store.saveView(task.id, { taskId: task.id, workflow: 'software-dev', stage: 'do', status: 'blocked', outOfDisk: true,
+      error: "Out of disk: this task's computer filled its 213 GB disk, so its agent stopped.",
+      waitingFor: { kind: 'human', reason: 'error' }, actions: [], editableParams: [] } as any);
+    const editor = (await tokens.mintPrincipal('user:editor', ['task:edit', 'task:read'], project.id)).token;
+    await api.updateParams(editor, task.id, { computer: { diskGb: 250 } });
+    expect(resized).toEqual([{ cpu: 2, memoryMb: 2048, diskGb: 250 }]);
+    expect((await store.currentWorld(task.id))!.meta).toMatchObject({ computer: { diskGb: 250 }, machine: { diskGb: 250 } });
+
+    signals.length = 0;
+    expect(await api.resumeOutOfDisk(task.id, '[tavya bigger disk] The disk is now 250 GB, grown in place')).toBe(true);
+    expect(signals.map((signal) => (signal as [string, { text: string }])[1].text)).toEqual(['[tavya bigger disk] The disk is now 250 GB, grown in place']);
+    signals.length = 0;
+    await store.saveView(task.id, { taskId: task.id, workflow: 'software-dev', stage: 'review', status: 'waiting',
+      waitingFor: { kind: 'confirm' }, actions: [], editableParams: [] } as any);
+    expect(await api.resumeOutOfDisk(task.id, 'x')).toBe(false);
+    expect(signals).toHaveLength(0);
   });
 
   // compute-disk items 3 and 5: the task shows its disk, and a full one is a

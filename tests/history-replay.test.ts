@@ -30,6 +30,22 @@ import { historyFromJson } from './helpers/stub-task-worker.js';
 // the task and GitHub errors backed off (#1230): an agent-created task held on
 // a person after three GitHub errors, retried by Confirm, held on a draft pull
 // request, sent back to Do by a follow-up and held again.
+// Recorded on tavya.io (task #1322, redacted: free text and sealed world
+// references replaced, ids and SHAs kept): thesis #12's whole softwareDev@1.30.0
+// run, begun 2026-11-30 09:56 UTC before #1119 deployed (no
+// software-dev-explicit-asks-v1 marker), through Confirm, a fair-landing
+// conflict repair whose turn ended without open_pr and parked in Do for 48
+// minutes, a person's Open PR, landing and done. Today's code reaches both of
+// #1320's decision points in it and, finding no marker, decides as it did then.
+it('replays every decision of thesis #12, a run begun before explicit asks', async () => {
+  const workflowBundle = await bundleWorkflowCode({
+    workflowsPath: fileURLToPath(new URL('../src/workflows/index.ts', import.meta.url)),
+  });
+  const json = JSON.parse(zlib.gunzipSync(fs.readFileSync(
+    new URL('./fixtures/history-thesis-12-landing-repair.json.gz', import.meta.url))).toString('utf8'));
+  await Worker.runReplayHistory({ workflowBundle }, historyFromJson(json), 'task_mx33epoj15fc85228a');
+}, 120_000);
+
 it('replays task histories recorded before history bounding', async () => {
   const workflowBundle = await bundleWorkflowCode({
     workflowsPath: fileURLToPath(new URL('../src/workflows/index.ts', import.meta.url)),

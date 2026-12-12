@@ -17,8 +17,11 @@ import { PROVIDER_OUTAGE } from '../domain/escalation.js';
  *   'agent-limit'  usage/session/billing limit — non-retryable; typed metadata in
  *                  details tells account leasing whether to rotate/park/escalate
  *   'agent-policy' provider safety rejection — non-retryable, task-local human escalation
- *   'agent-stalled' (recorded before task #1250) the model provider sent
- *                  nothing through a request and its retry; now a provider
+ *   'agent-stalled' the model kept answering without doing anything
+ *                  (agent/no-progress.ts, task #1337) — non-retryable: the task
+ *                  stops for a person, without a Resolve turn, and Retry
+ *                  continues the session. Before task #1250 also a request
+ *                  the provider left silent through its retry, now a provider
  *                  outage ('agent-infra' above), waited out like the others
  *   'agent-error'  everything else — non-retryable; the Resolve path
  *   'world-infra'  cloud world create/connect transport failure — retryable;
@@ -101,9 +104,28 @@ export const PROVIDER_WAIT_MS = [60_000, 300_000, 900_000, 1_800_000] as const;
 export const PROVIDER_RECOVERED_MS = 600_000;
 /** The wait's `summary`: the console shows "Provider unavailable, trying at 14:05". */
 export const PROVIDER_UNAVAILABLE = 'Provider unavailable';
+
+/**
+ * A task whose full disk got a bigger computer it must move to (the activity's
+ * outgrewDisk) waits this long for its world to park and the lifecycle sweep
+ * (every minute) to move it, as an agent's own pause(3) does, then runs the
+ * stage again on it; DISK_MOVE_WAITS times before a person is asked.
+ */
+export const DISK_MOVE_WAIT_MS = 3 * 60_000;
+export const DISK_MOVE_WAITS = 3;
+export const MOVING_TO_BIGGER_COMPUTER = 'Moving to a bigger computer';
 /** ±20% around each wait. */
 export function jitteredWait(ms: number, random: () => number): number {
   return Math.round(ms * (0.8 + 0.4 * random()));
+}
+
+/** A turn stopped because its model kept answering without doing anything
+ * (runAgentTurn's `agent-stalled`, agent/no-progress.ts): what a person reads,
+ * else undefined. */
+export function stoppedWithoutProgress(err: unknown): string | undefined {
+  if (!(err instanceof ActivityFailure)) return undefined;
+  const cause = err.cause;
+  return cause instanceof ApplicationFailure && cause.type === 'agent-stalled' ? cause.message : undefined;
 }
 
 /** What a failed turn says about its model provider being unavailable

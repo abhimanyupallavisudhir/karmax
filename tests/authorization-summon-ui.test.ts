@@ -117,7 +117,7 @@ describe('the authorization summon dialog', () => {
     });
     await ui.run(`openTaskForm('software-dev')`);
     await ui.page.locator('#tf-page').waitFor();
-    await ui.page.locator('#tf-page textarea').first().fill('Rename the settings page');
+    await ui.page.locator('#tf-page textarea:not(.title-input)').first().fill('Rename the settings page');
     await ui.page.locator('#tf-queue').click();
     await dialog(ui).getByRole('button', { name: 'Alert @maintainers', exact: true }).click();
     await expect.poll(() => writes(ui).map((call) => `${call.method} ${call.path.split('?')[0]}`)).toEqual([
@@ -145,7 +145,7 @@ describe('the authorization summon dialog', () => {
     });
     await ui.run(`openTaskForm('software-dev')`);
     await ui.page.locator('#tf-page').waitFor();
-    await ui.page.locator('#tf-page textarea').first().fill('Refund the duplicate charge');
+    await ui.page.locator('#tf-page textarea:not(.title-input)').first().fill('Refund the duplicate charge');
     await ui.page.locator('#tf-queue').click();
     await expect.poll(() => dialog(ui).getByRole('heading').innerText()).toBe("You can't grant Stripe dashboard");
     await dialog(ui).getByText('1 missing').click();

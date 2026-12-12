@@ -6,6 +6,7 @@ import { Store } from '../src/store/db.js';
 import { WorldRegistry } from '../src/world/registry.js';
 import type { WorldDiagnosis } from '../src/world/types.js';
 import { withClaudeStartupDeadline } from '../src/agent/sdk-stream.js';
+import { DatabaseUnavailableError } from '../src/store/async-sql.js';
 import { AgentToolsUnavailable, NetworkEdgeBlock, providerFailure, ProviderOutage, ProviderStreamError, SandboxProviderFailure } from '../src/agent/limits.js';
 
 /**
@@ -75,6 +76,15 @@ describe('sandbox-caused turn failures', () => {
       expect(error.message).toBe(`${failure.message} — ${exhausted.summary}; a command in the sandbox likely used more memory than it has.`);
       expect(asked!.since).toBeGreaterThanOrEqual(started - 1_000);
     }
+  });
+
+  // 2026-12-09: a turn whose activity record met PostgreSQL restarting failed
+  // as "provider unavailable" (its 503) and waited out a model outage there was not.
+  it('retries a turn that met tavya\'s database out of reach, never as the model provider\'s outage', async () => {
+    const failure = new DatabaseUnavailableError(Object.assign(new Error('getaddrinfo ENOTFOUND postgresql'), { code: 'ENOTFOUND' }));
+    const { error } = await failTurn(failure, undefined);
+    expect(error).toMatchObject({ type: 'agent-infra', nonRetryable: false, message: failure.message });
+    expect(error.details ?? []).not.toContainEqual(expect.objectContaining({ outage: 'provider' }));
   });
 
   it('keeps a real agent error an agent error when the sandbox is healthy', async () => {

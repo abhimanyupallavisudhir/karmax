@@ -162,7 +162,7 @@ const { listConsole } = require('../tests/helpers/task-list-console.cjs');
       const { page, context, errors } = await open('/org/website?q=-is%3Aarchived');
       const saved = [];
       await page.route('**/api/settings/global/appearance', (route) => {
-        if (route.request().method() === 'PUT') { saved.push(route.request().postDataJSON()); return route.fulfill({ json: { ok: true } }); }
+        if (route.request().method() === 'PATCH') { saved.push(route.request().postDataJSON()); return route.fulfill({ json: { ok: true } }); }
         return route.fulfill({ json: { icon: 'diamond' } });
       });
       await page.route('**/api/settings/installation', (route) => route.fulfill({ json: { canManage: true, siteName: 'Fixture' } }));

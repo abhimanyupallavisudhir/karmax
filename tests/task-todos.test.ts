@@ -1,4 +1,6 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
+import pg from 'pg';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -72,8 +74,8 @@ const REVIEW_ACTIONS = [{ name: 'confirm', kind: 'signal', label: 'Confirm PR', 
 let cleanup: Array<() => Promise<void> | void> = [];
 afterEach(async () => { for (const step of cleanup.reverse()) await step(); cleanup = []; vi.restoreAllMocks(); });
 
-async function fixture(stage = 'do', actions: unknown[] = DO_ACTIONS) {
-  const store = await Store.create(':memory:');
+async function fixture(stage = 'do', actions: unknown[] = DO_ACTIONS, open: () => Promise<Store> = () => Store.create(':memory:')) {
+  const store = await open();
   cleanup.push(() => store.close());
   await store.claimPersonalOrganization('owner');
   store.connectUserNames(() => [{ id: 'owner', name: 'Ann' }, { id: 'dev', name: 'Dev' }, { id: 'viewer', name: 'Vic' }]);
@@ -290,6 +292,46 @@ describe('what the agent is told', () => {
     expect(delivered[0]).toEqual(['ship', 'and the docs\n\n(Status card changes since your last turn:\n- Ann ticked off "Run the tests" (Agent\'s work, id tests, Done))']);
     await turn([...history, { id: 'three', text: 'thanks' }], 2);
     expect(delivered[1]!.at(-1)).toBe('thanks');
+  });
+});
+
+// pramana #137 (2026-12-04): a turn that asked nothing with 16 of these open
+// went to Review as the task's final proposal (software-dev
+// UNFINISHED_WORK_NOT_REPORT reads them through this activity).
+describe('the agent\'s unfinished work, for the end of a turn', () => {
+  const postgresUrl = process.env.KARMAX_TEST_POSTGRES_URL;
+  const onPostgres = async () => {
+    const schema = `karmax_test_${crypto.randomBytes(6).toString('hex')}`;
+    const admin = new pg.Client({ connectionString: postgresUrl });
+    await admin.connect();
+    cleanup.push(async () => { await admin.query(`DROP SCHEMA ${schema} CASCADE`); await admin.end(); });
+    await admin.query(`CREATE SCHEMA ${schema}`);
+    const url = new URL(postgresUrl!);
+    url.searchParams.set('options', `-c search_path=${schema}`);
+    return Store.create(url.toString());
+  };
+  it.each([
+    ['SQLite', true, undefined],
+    ['PostgreSQL', !!postgresUrl, onPostgres],
+  ] as const)('on %s: lists its work not done or dropped (Blocked too), never Needs-you steps, Answers or Info', async (_name, runs, open) => {
+    if (!runs) return;
+    const f = await fixture('do', DO_ACTIONS, open);
+    const core = makeCoreActivities({ store: f.store, worlds: new WorldRegistry(), contentDir: os.tmpdir(),
+      profiles: new ProfileResolver(f.store, 'mock'), adapters: new Map() as any });
+    expect(await core.unfinishedWork(f.task.id)).toEqual([]);
+    await f.api.addTodo(f.agentToken, f.task.id, { id: 'todo', title: 'Rebuild each source' });
+    await f.api.addTodo(f.agentToken, f.task.id, { id: 'working', title: 'Finish the coin work', status: 'working' });
+    await f.api.addTodo(f.agentToken, f.task.id, { id: 'blocked', title: 'Send letters 34-38', status: 'blocked', note: 'the owner sends them' });
+    await f.api.addTodo(f.agentToken, f.task.id, { id: 'done', title: 'Merge F6b', status: 'done' });
+    await f.api.addTodo(f.agentToken, f.task.id, { id: 'dropped', title: 'Old plan', status: 'dropped', note: 'superseded' });
+    await f.api.addTodo(f.agentToken, f.task.id, { id: 'step', title: 'Add the DNS record', section: 'you', body: 'At one.com' });
+    await f.api.addTodo(f.agentToken, f.task.id, { id: 'answer', title: 'Why?', section: 'answers', body: 'Because.' });
+    await f.api.addTodo(f.agentToken, f.task.id, { id: 'gone', title: 'Deleted', status: 'working' });
+    await f.api.deleteTodo(f.agentToken, f.task.id, 'gone');
+    expect(await core.unfinishedWork(f.task.id)).toEqual(['Rebuild each source', 'Finish the coin work', 'Send letters 34-38']);
+    // A person ticking it off finishes it too.
+    await f.api.updateTodo(await f.tokenFor('user:owner'), f.task.id, 'working', { done: true });
+    expect(await core.unfinishedWork(f.task.id)).toEqual(['Rebuild each source', 'Send letters 34-38']);
   });
 });
 

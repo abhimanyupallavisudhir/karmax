@@ -151,7 +151,8 @@ const REPLY = `Here is the comparison:\n\n${TABLE}\n\nOpen it with:\n\n${CODE}\n
         while (pane && !(pane.scrollHeight > pane.clientHeight && /auto|scroll/.test(getComputedStyle(pane).overflowY))) pane = pane.parentElement;
         return { table: box.scrollLeft, pageX: document.scrollingElement.scrollLeft, paneY: (pane || document.scrollingElement).scrollTop };
       });
-      await page.evaluate(() => document.querySelector('#ck-thread .msg.agent .md-scroll').scrollIntoView({ block: 'center' }));
+      // The table at the top, the conversation scrolled to it (room above for the downward swipe).
+      await page.evaluate(() => document.querySelector('#ck-thread .msg.agent .md-scroll').scrollIntoView({ block: 'start' }));
       await page.waitForTimeout(200);
       const before = await scrolled();
       assert.ok(before.paneY > 60, `the conversation is not scrolled down to the table (${JSON.stringify(before)})`);

@@ -253,3 +253,53 @@ it('a draft sub-task shows the Computer it will run on, and keeps it when starte
     expect(draft.params.computer).toEqual({ provider: 'memory', cpu: 2, memoryMb: 8192 });
   } finally { await store.close(); }
 });
+
+// #1337 (2026-12-09): Gemini cannot write an object key that holds a colon in a
+// tool call. Asked for params {"agent:do": …} it sent {"agent": null}, or ended
+// the response with MALFORMED_FUNCTION_CALL, which OpenCode answers by asking
+// again: 15 hours without the sub-task it meant to create. Every way params
+// come in takes `agent_do` for `agent:do`; stored params keep the colon.
+it('#1337: create_sub_task takes agent_do for agent:do, and the child runs that agent', async () => {
+  const f = await fixture();
+  try {
+    const { children } = await f.spawn([{ title: 'Video', prompt: 'on codex',
+      params: { agent_do: { provider: 'codex', model: 'gpt-5.5' }, computer: { cpu: 2 } } }]);
+    expect(f.toolResults[0]).toMatch(/^sub-task queued/);
+    const [child] = children;
+    expect(f.ran.find((r) => r.taskId === child!.taskId)).toMatchObject({ provider: 'codex', model: 'gpt-5.5' });
+    expect((await f.store.getTask(child!.taskId))!.params['agent:do']).toEqual({ provider: 'codex', model: 'gpt-5.5' });
+    expect((await f.store.getTask(child!.taskId))!.params).not.toHaveProperty('agent_do');
+  } finally { await f.close(); }
+});
+
+it('#1337: both spellings of one field with different values are refused, not guessed between', async () => {
+  const { colonAgentKeys } = await import('../src/platform/agent-params.js');
+  expect(colonAgentKeys({ agent_do: { model: 'a' }, agent_responder: { model: 'b' }, prompt: 'p', agent_x: 1 }))
+    .toEqual({ 'agent:do': { model: 'a' }, 'agent:responder': { model: 'b' }, prompt: 'p', 'agent:x': 1 });
+  expect(colonAgentKeys({ 'agent:do': { model: 'a' }, agent_do: { model: 'a' } })).toEqual({ 'agent:do': { model: 'a' } });
+  expect(() => colonAgentKeys({ 'agent:do': { model: 'a' }, agent_do: { model: 'b' } })).toThrow(/"agent:do" twice/);
+  // Nothing else is touched: other keys, arrays, and params with no such key (the same object).
+  const plain = { prompt: 'p', computer: { cpu: 2 } };
+  expect(colonAgentKeys(plain)).toBe(plain);
+  expect(colonAgentKeys(undefined)).toBeUndefined();
+});
+
+it('#1337: a params edit takes agent_do for agent:do', async () => {
+  const store = await Store.create(':memory:');
+  try {
+    const project = await store.createProject('Colon-free params');
+    const tokens = new TokenAuthority(store);
+    // A running task's edit goes to its workflow: what that workflow is given is the test.
+    const sent: Record<string, unknown>[] = [];
+    const client = { workflow: { getHandle: () => ({ query: async () => [], signal: async () => undefined,
+      executeUpdate: async (_name: string, { args }: { args: Record<string, unknown>[] }) => { sent.push(args[0]!); return { applied: Object.keys(args[0]!) }; } }) } };
+    const api = new KarmaxApi({ store, tokens, worlds: new WorldRegistry(), client, taskQueue: 'test' } as any);
+    const task = await store.createTask({ projectId: project.id, title: 'Video', workflow: 'software-dev', workflowVersion: '1.27.0',
+      params: { prompt: 'p' } as any });
+    const editor = (await tokens.mintPrincipal('user:editor', ['task:edit', 'task:read'], project.id)).token;
+    await api.updateParams(editor, task.id, { agent_do: { provider: 'codex', model: 'gpt-5.5' } });
+    expect(sent).toHaveLength(1);
+    expect(sent[0]!['agent:do']).toMatchObject({ provider: 'codex', model: 'gpt-5.5' });
+    expect(sent[0]).not.toHaveProperty('agent_do');
+  } finally { await store.close(); }
+});

@@ -84,17 +84,17 @@ shard and `deploy artifacts` pass. To reproduce a failing shard, run the same
 slice locally:
 
 ```bash
-npx vitest run --shard=2/11
+npx vitest run --shard=2/17
 ```
 
 A few files take minutes while most take under a second, so shards are
 balanced by each file's measured duration (`tests/durations.json`, via
-`tests/helpers/duration-sequencer.ts`) rather than by file count. A file
-without a measurement counts as the longest one, since it might be, which also
-spreads such files one to a shard; up to one per shard is fine, so a new test
-file needs no measurement in its own pull request
-(`tests/duration-sequencer.test.ts` fails past that). Measure them all at once
-when it does, or a file you made much slower, locally:
+`tests/helpers/duration-sequencer.ts`) rather than by file count. Files
+without a measurement are placed after the measured ones are balanced, one to
+a shard (since each might be long), so they move no measured file; up to one
+per shard is fine, so a new test file needs no measurement in its own pull
+request (`tests/duration-sequencer.test.ts` fails past that). Measure them all
+at once when it does, or a file you made much slower, locally:
 
 ```bash
 npx vitest run --reporter=default tests/new.test.ts | npm run test:durations
@@ -106,8 +106,20 @@ and after larger test changes refresh all of them from a green CI run:
 gh run view <run-id> --log | npm run test:durations
 ```
 
+Durations drift: CI took a third longer than recorded by 2026-12-06 (CI #3874
+timed out shard 5 with every test passing), so refresh them whenever a shard
+runs well past its planned share, not only when files are added. A file
+measured where a leg of it skips can be recorded far below its CI time:
+`authz-properties.test.ts` was recorded at 58 s and took 260–370 s in CI
+(its PostgreSQL leg runs only with `KARMAX_TEST_POSTGRES_URL`). With the
+unmeasured `participant-waits-e2e.test.ts` (170 s) beside it, shard 8 timed
+out on master twice (CI #4133, 2026-12-11). Refresh from every shard's log of
+one CI run so all files are measured together; without `gh`, an agent can read
+the logs through `GET /api/agent/github/actions/runs/<run>?view=log&jobId=<job>`
+(paged with `offsetLines`).
+
 No shard can finish faster than the slowest single file
-(`pipeline.test.ts`, about 4.7 minutes in CI). Each shard must also fit in half
+(`github-pr-pipeline.test.ts`, about 7.4 minutes in CI). Each shard must also fit in half
 the `test` job's timeout, so a runner twice as slow still finishes
 (`tests/duration-sequencer.test.ts` checks this against the committed
 durations). When it does not, add a number to the `shard` list; that helps
@@ -157,11 +169,11 @@ environment's branch rule is the control.
 
 | Suite | Secret | Runs |
 | --- | --- | --- |
-| `models` | `LIVE_ANTHROPIC_API_KEY`, `LIVE_OPENAI_API_KEY` (either) | `live-providers`, `effort-live` (its Claude Code and Codex cases, about $0.03) |
+| `models` | `LIVE_ANTHROPIC_API_KEY`, `LIVE_OPENAI_API_KEY` (either) | `live-providers`, `effort-live` (its Claude Code and Codex cases, about $0.03), `long-running-api-key-live` (long-running mode on an API key: five turns resumed vs briefed, real Messages API and Temporal; about $3 on Opus, `KARMAX_LIVE_LR_MODEL` picks another; reads three of `docs/` when the wiki is not beside the checkout; wiki features/long-running) |
 | `agent` | `LIVE_OPENAI_API_KEY` | `live-agent` |
 | `claude` | `LIVE_CLAUDE_CODE_OAUTH_TOKEN` (+ repository variables `LIVE_<PROVIDER>_SHARE`, one public share link each for CLAUDE, CHATGPT, GEMINI, DEEPSEEK, GROK, PERPLEXITY, POE, MISTRAL, KIMI, QWEN, for the share imports) | `claude-permission`, `conversation-shares-live` (reads each link the way the task form does; Cloudflare and Gemini's RPC decide what a server may read) |
-| `gateways` | `LIVE_OPENROUTER_API_KEY` | `model-gateways-live` (Claude Code via OpenRouter, and Claude Code and Codex through tavya's model-gateway proxy; wiki features/model-gateways; about $0.01 a run, capped by `KARMAX_LIVE_GATEWAY_BUDGET_USD`), `effort-live` (its OpenCode cases on Gemini 4 Neon, about $1.10 and 9 minutes a run, outside that cap) |
-| `e2b` | `LIVE_E2B_API_KEY` | `cloud-live`, `e2b-workflow-live` (a task that pauses at Review, resumes and tears down), `e2b-computer-live` (a sized template really has its CPU, memory and disk) |
+| `gateways` | `LIVE_OPENROUTER_API_KEY` | `model-gateways-live` (Claude Code via OpenRouter, and Claude Code and Codex through tavya's model-gateway proxy; wiki features/model-gateways; about $0.01 a run, capped by `KARMAX_LIVE_GATEWAY_BUDGET_USD`), `effort-live` (its OpenCode cases on Gemini 4 Neon, about $1.10 and 9 minutes a run, outside that cap), `long-running-live` (long-running mode on Claude Code: a rule told only in conversation survives a mid-session switch and a lost session; wiki features/long-running; about $0.20 of Sonnet, `KARMAX_LIVE_LR_HARNESS=codex` for Codex) |
+| `e2b` | `LIVE_E2B_API_KEY` | `cloud-live`, `e2b-workflow-live` (a task that pauses at Review, resumes and tears down), `e2b-computer-live` (a sized template really has its CPU, memory and disk), `generate-e2b-live` (generate saves a 6 MiB and a 40 MiB clip byte-exact into a sandbox and sends a 5 MB PNG reference from it; no model is called) |
 | `daytona` | `LIVE_DAYTONA_API_KEY` (+ `LIVE_OPENCODE_ANTHROPIC_API_KEY` for OpenCode) | `daytona-live`, `daytona-environment-live`, `daytona-workflow-live`, `remote-acp-live`, `remote-acp-workflow-live` (OpenCode in a sandbox; skip without their model key) |
 | `vm` | `LIVE_FLY_API_TOKEN`, `LIVE_HETZNER_API_TOKEN` (either; + `LIVE_VM_OPENAI_API_KEY` for the agent turn) | `vm-world-live` (per provider: a 100 GB world, a real OpenCode turn, park and wake, growth to 150 GB; deletes everything. A Fly organization needs a payment method: its free trial stops machines at 5 minutes) |
 | `move` | `LIVE_E2B_API_KEY` and `LIVE_HETZNER_API_TOKEN` (both: the e2b and vm suites' own keys) | `computer-move-live` (an E2B world checkpointed and restored on a 100 GB Hetzner volume through `restoreWhereTaskRuns`, and the fallback to E2B when Hetzner refuses; ~4 min, deletes everything) |

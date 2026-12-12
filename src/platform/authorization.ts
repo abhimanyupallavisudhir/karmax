@@ -1,6 +1,6 @@
 import * as __asyncCollections from '../util/async-collections.js';
 import type { Store } from '../store/db.js';
-import { Capability, CAPABILITIES, DEVELOPER_WORKSPACE_CAPABILITIES, allows, attenuate } from './capabilities.js';
+import { Capability, CAPABILITIES, DEVELOPER_WORKSPACE_CAPABILITIES, allows, attenuate, withoutVaultRead } from './capabilities.js';
 import { SHIPPED_BUILTIN_PROFILES } from './builtin-profile-history.js';
 import { ConflictError, NotFoundError, ValidationError } from './errors.js';
 import type { AuthorizationSelection, ProjectMembership } from '../domain/types.js';
@@ -161,7 +161,7 @@ export const DEFAULT_AUTHORIZATION_PROFILES: AuthorizationProfile[] = [
   },
   {
     id: 'god', name: 'God', builtin: true,
-    description: 'Unrestricted global operation across every organization and the installation.',
+    description: 'Unrestricted global operation across every organization and the installation, except reading the vault of an organization it is not a member of.',
     capabilities: ['*'],
   },
 ];
@@ -278,6 +278,13 @@ export function* capabilityPolicy(principalId: string, projectId?: string, organ
     let caps = grant.capabilities ? attenuate(p.capabilities, grant.capabilities) : p.capabilities;
     if (grant.scopeKey.startsWith('project:')) caps = attenuate(caps, PROJECT_GRANT_CEILING);
     else if (grant.scopeKey.startsWith('organization:')) caps = attenuate(caps, ORGANIZATION_GRANT_CEILING);
+    // Installation authority is not authority over a tenant's secrets (OB-1,
+    // wiki planned/operator-blind-secrets): inside an organization, a person's
+    // global grant (God) reads its vault only if they are a member of it — a
+    // fact its members see. Everything else God may do there, it still may.
+    else if (resolvedOrganizationId && principalId.startsWith('user:') && allows(caps, 'credential:reveal')
+      && !(yield* capabilityRead<boolean>('orgMember', resolvedOrganizationId, principalId.slice(5))))
+      caps = withoutVaultRead(caps);
     for (const cap of caps) out.add(cap);
   }
   // Team and @all project access are durable principals, not UI aliases.
@@ -652,7 +659,10 @@ export class AuthorizationService {
     } else if (normalized.scope === 'organization') {
       principal = (await this.capabilities(principalId, undefined, organizationId));
     } else {
-      principal = (await this.capabilities(principalId));
+      // A global (God) task still works in its project's organization, and
+      // holds there only what its starter does (OB-1: no vault read outside
+      // the starter's own organizations).
+      principal = (await this.capabilities(principalId, undefined, organizationId));
     }
     const capabilities = attenuate(ceiling, principal);
     return {

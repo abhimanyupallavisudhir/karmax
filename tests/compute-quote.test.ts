@@ -12,11 +12,12 @@ import { Vault } from '../src/autonomy/vault.js';
 import { CredentialBroker } from '../src/autonomy/broker.js';
 import { MANAGED_COMPUTE, WorldProviderConnectionService } from '../src/world/connections.js';
 import { waiters } from '../src/world/compute-queue.js';
-import { chargeOf, ComputeAboveCeiling, ComputeRouter, rankComputeOptions, type ComputeOption } from '../src/world/compute-router.js';
+import { chargeOf, ComputeAboveCeiling, ComputeCeilingTooLow, ComputeRouter, previewOf, rankComputeOptions, type ComputeOption } from '../src/world/compute-router.js';
 import { listRate } from '../src/world/managed-compute.js';
 import { ProviderCapacityFull } from '../src/agent/limits.js';
 import { ANY_PROVIDER, hourlyPrice, parseHourlyPrice } from '../src/domain/computer.js';
-import { providerFeatures, providerRegion } from '../src/domain/computer-limits.js';
+import { ComputerUnfit, providerFeatures, providerRegion } from '../src/domain/computer-limits.js';
+import { isComputerChoiceEscalation } from '../src/domain/escalation.js';
 import { WorldRegistry } from '../src/world/registry.js';
 import { RunnerPoolService } from '../src/world/runners.js';
 import { WorldCheckpointService } from '../src/world/checkpoint.js';
@@ -141,11 +142,97 @@ describe('the ceiling', () => {
     expect(failure.message).toBe(`Every computer this task can use at up to ${hourlyPrice(charge('hetzner'))} is full `
       + `(Hetzner (tavya's): Hetzner: the CPU limit is full). Waiting for one to free up, or run on AWS (tavya's) at ${hourlyPrice(charge('aws'))}.`);
     expect(parseHourlyPrice(failure.message.slice(failure.message.indexOf('run on')))).toBe(charge('aws'));
-    // None at or below it at all: it waits too, with the same way out.
+    // None at or below it at all: no wait ever ends that (prices do not fall), so it stops for a person, with the way out.
     const none = rankComputeOptions({}, [option('aws', 'managed')], undefined, { ...pricing, ceiling: 0 });
     const nothing = await f.router.run(f.organization.id, none, async () => 'never', async () => {}).catch((error) => error);
-    expect(nothing).toBeInstanceOf(ComputeAboveCeiling);
-    expect(nothing.message).toBe(`No computer this task can use costs up to $0.00/h. Waiting for one, or run on AWS (tavya's) at ${hourlyPrice(charge('aws'))}.`);
+    expect(nothing).toBeInstanceOf(ComputeCeilingTooLow);
+    expect(nothing).toBeInstanceOf(ComputerUnfit);
+    expect(nothing).not.toBeInstanceOf(ProviderCapacityFull);
+    expect(nothing.message).toBe(`This task's max price, $0.00/h, is below every computer that can take it: the cheapest is AWS (tavya's) `
+      + `at ${hourlyPrice(charge('aws'))} for 2 CPU · 2 GB · 20 GB disk. Run on AWS (tavya's) at ${hourlyPrice(charge('aws'))} to start now.`);
+    expect(isComputerChoiceEscalation(nothing.message)).toBe(true);
+  });
+
+  /** pramana #230 (2026-12-07): 8 CPU · 8 GB · 70 GB asked, 206.8 GB of project data, so a 217 GB disk; its ceiling
+   * ($0.332/h) was Hetzner's price at 70 GB. Hetzner fits at $0.352/h but has no room; Google Cloud, AWS and Fly fit
+   * and have room, dearer; E2B, Daytona and Agent37 can't take it at all. */
+  const pramana = { cpu: 8, memoryMb: 8192, diskGb: 70, fullInternet: true, holdsData: { bytes: 206_841_074_498, diskGb: 217 } };
+  const at70 = () => charge('hetzner', { cpu: 8, memoryMb: 8192, diskGb: 70 });
+  const at217 = (provider: string) => chargeOf(pramana, { provider, funding: 'managed' }, pricing).chargeMicrosPerHour;
+  const pramanaOptions = (hetzner: Partial<ComputeOption> = { busy: '16 of its 20 CPUs in use' }) => [
+    option('hetzner', 'managed', hetzner), option('gcp', 'managed'), option('aws', 'managed'), option('fly', 'managed'),
+    option('e2b', 'managed', { limits: { cpu: 8, memoryMb: 8192, diskGb: 29 } }), option('daytona', 'managed', { limits: { cpu: 4, memoryMb: 8192, diskGb: 50 } })];
+
+  it('stops a task whose max price is below every computer that fits, naming the cheapest, why, and both ways out (pramana #230)', async () => {
+    const f = await fixture();
+    const route = rankComputeOptions(pramana, pramanaOptions(), undefined, { ...pricing, ceiling: at70() });
+    expect(route.candidates).toEqual([]);
+    // Busy and above the ceiling: both said, not only the price.
+    expect(route.rejected.find((option) => option.provider === 'hetzner')).toMatchObject({ busy: true, aboveCeiling: true,
+      reason: `${hourlyPrice(at217('hetzner'))}, above ${hourlyPrice(at70())}; 16 of its 20 CPUs in use` });
+    const recorded: any[] = [];
+    const failure = await f.router.run(f.organization.id, { ...route, taskId: 'task_230' }, async () => 'never',
+      async (decision) => { recorded.push(decision); }).catch((error) => error);
+    expect(failure).toBeInstanceOf(ComputeCeilingTooLow);
+    expect(failure.message).toBe(`This task's max price, ${hourlyPrice(at70())}, is below every computer that can take it: the cheapest is `
+      + `Hetzner (tavya's) at ${hourlyPrice(at217('hetzner'))} for 8 CPU · 8 GB · 217 GB disk (the disk holds this project's data, 193 GB); `
+      + `16 of its 20 CPUs in use. Run on Google Cloud (tavya's) at ${hourlyPrice(at217('gcp'))} to start now, `
+      + `or allow ${hourlyPrice(at217('hetzner'))} to wait for Hetzner (tavya's).`);
+    // Never "full": nothing within its price exists to wait for.
+    expect(failure.message).not.toMatch(/full/);
+    expect(recorded[0].reason).toBe(failure.message);
+    // Its Parameters line: no quote to start with, and what it takes.
+    const preview = previewOf(route);
+    expect(preview).toMatchObject({ reason: failure.message, minimumMicrosPerHour: at217('hetzner'), ceilingMicrosPerHour: at70() });
+    expect(preview.quote).toBeUndefined();
+    expect(preview.waits).toBeUndefined();
+    // The cheapest that fits has room: one way out.
+    const roomy = rankComputeOptions(pramana, pramanaOptions({}), undefined, { ...pricing, ceiling: at70() });
+    expect((await f.router.run(f.organization.id, roomy, async () => 'never', async () => {}).catch((error) => error)).message)
+      .toMatch(new RegExp(`\\. Run on Hetzner \\(tavya's\\) at \\${hourlyPrice(at217('hetzner'))} to start now\\.$`));
+    // None that fits has room: allowing the cheapest's price is the way, and then it waits for it.
+    const crowded = rankComputeOptions(pramana, pramanaOptions().map((option) => ['gcp', 'aws', 'fly'].includes(option.provider)
+      ? { ...option, busy: 'all 4 in use' } : option), undefined, { ...pricing, ceiling: at70() });
+    const stopped = await f.router.run(f.organization.id, crowded, async () => 'never', async () => {}).catch((error) => error);
+    expect(stopped).toBeInstanceOf(ComputeCeilingTooLow);
+    expect(stopped.message).toMatch(new RegExp(`\\. Allow \\${hourlyPrice(at217('hetzner'))} to wait for Hetzner \\(tavya's\\)\\.$`));
+  });
+
+  it('still waits when a computer within its max price fits but is full, listing only those as full', async () => {
+    const f = await fixture();
+    // Hetzner at 217 GB is within the ceiling but has no room; Google Cloud is dearer and busy too; AWS is dearer with room.
+    const route = rankComputeOptions(pramana, pramanaOptions().map((option) => option.provider === 'gcp' ? { ...option, busy: 'all 4 in use' } : option),
+      undefined, { ...pricing, ceiling: at217('hetzner') });
+    const failure = await f.router.run(f.organization.id, route, async () => 'never', async () => {}).catch((error) => error);
+    expect(failure).toBeInstanceOf(ComputeAboveCeiling);
+    expect(failure.message).toBe(`Every computer this task can use at up to ${hourlyPrice(at217('hetzner'))} is full (Hetzner (tavya's): `
+      + `16 of its 20 CPUs in use). Waiting for one to free up, or run on AWS (tavya's) at ${hourlyPrice(at217('aws'))}.`);
+  });
+
+  it('never queues a task for an account that can\'t take it, nor for one above its max price', async () => {
+    const f = await fixture();
+    // Google Cloud: 8 CPUs, all held by another task. Hetzner: 4 CPUs at most, so an 8-CPU task never fits there.
+    await f.connections.save({ organizationId: MANAGED_COMPUTE, provider: 'gcp', apiKey: JSON.stringify(fakeServiceAccount()),
+      config: { limits: { cpu: 8, memoryMb: 32_768, diskGb: 1024 } } });
+    await f.store.setWorldProviderConnectionLimits(MANAGED_COMPUTE, 'gcp', { cpu: 8, pool: { cpu: 8 }, checkedAt: Date.now() });
+    await f.connections.save({ organizationId: MANAGED_COMPUTE, provider: 'hetzner', apiKey: 'h', config: { limits: { cpu: 4, memoryMb: 8192, diskGb: 200, pool: { cpu: 4 } } } });
+    const project = await f.store.createProject('Busy', { worldProvider: 'any' }, f.organization.id);
+    const other = await f.store.createTask({ projectId: project.id, title: 'Holder', workflow: 'just-do', workflowVersion: '1.0.0', params: { prompt: 'x' } as any });
+    await new RunnerPoolService(f.store, f.connections).acquire({ project, taskId: other.id, worldId: other.id, provider: 'gcp', resources: { cpu: 8, memoryMb: 4096 } });
+    const hetznerFull = await f.store.createTask({ projectId: project.id, title: 'Hetzner holder', workflow: 'just-do', workflowVersion: '1.0.0', params: { prompt: 'x' } as any });
+    await new RunnerPoolService(f.store, f.connections).acquire({ project, taskId: hetznerFull.id, worldId: hetznerFull.id, provider: 'hetzner', resources: { cpu: 4, memoryMb: 4096 } });
+    const big = { worldProvider: 'any', resources: { cpu: 8, memoryMb: 8192 } } as const;
+    // Below Google Cloud's price: it stops, and waits in no queue.
+    const capped = await f.router.route(f.organization.id, { ...big, maxPriceMicrosPerHour: 1000 }, undefined, { taskId: 'capped' });
+    expect(capped.rejected.find((option) => option.provider === 'gcp')).toMatchObject({ busy: true, aboveCeiling: true });
+    // Looked at, not waited for: no other task ever finds it ahead in Google Cloud's line.
+    expect(await waiters(f.store)).toEqual([]);
+    await expect(f.router.run(f.organization.id, capped, async () => 'never', async () => {})).rejects.toBeInstanceOf(ComputeCeilingTooLow);
+    expect(await waiters(f.store)).toEqual([]);
+    // Without a ceiling it waits for Google Cloud, and only Google Cloud: Hetzner can never give it 8 CPUs.
+    const free = await f.router.route(f.organization.id, big, undefined, { taskId: 'free' });
+    await expect(f.router.run(f.organization.id, free, async () => 'never', async () => {})).rejects.toBeInstanceOf(ProviderCapacityFull);
+    expect((await waiters(f.store)).map((waiter) => [waiter.taskId, Object.keys(waiter.accounts)])).toEqual([['free', [`${MANAGED_COMPUTE}:gcp`]]]);
   });
 
   async function activities() {
@@ -181,13 +268,27 @@ describe('the ceiling', () => {
     expect((await a.core.createWorld({ taskId: free, base: 'main', kind: ANY_PROVIDER })).kind).toBe('aws');
   });
 
+  it('stops a new world whose max price is below every computer that fits, for a person, instead of waiting a day', async () => {
+    const a = await activities();
+    const taskId = await a.task('Too cheap', { maxPriceMicrosPerHour: charge('hetzner') - 1000 });
+    const failure = await a.core.createWorld({ taskId, base: 'main', kind: ANY_PROVIDER }).catch((error) => error);
+    expect(failure).toMatchObject({ type: 'computer-unfit', nonRetryable: true });
+    expect(failure.message).toMatch(/^This task's max price, \$[\d.]+\/h, is below every computer that can take it: the cheapest is Hetzner \(tavya's\)/);
+    expect(failure.message).toMatch(new RegExp(`Run on Hetzner \\(tavya's\\) at \\${hourlyPrice(charge('hetzner'))} to start now\\.$`));
+    expect(a.hetzner.made).toEqual([]);
+    expect((await a.store.eventsOfType(taskId, 'world.routed')).at(-1)?.payload.reason).toBe(failure.message);
+    expect(await waiters(a.store)).toEqual([]);
+  });
+
   it('keeps a named provider to the ceiling too', async () => {
     const a = await activities();
     const taskId = await a.task('Pinned', { provider: 'aws', maxPriceMicrosPerHour: charge('aws') - 1000 });
     const failure = await a.core.createWorld({ taskId, base: 'main', kind: 'aws' }).catch((error) => error);
-    expect(failure).toMatchObject({ type: 'world-capacity',
-      message: `AWS (tavya's) costs ${hourlyPrice(charge('aws'))}, above this task's ${hourlyPrice(charge('aws') - 1000)}. `
+    // Its account's price never falls: a person's decision, at once.
+    expect(failure).toMatchObject({ type: 'computer-unfit', nonRetryable: true,
+      message: `This task's max price, ${hourlyPrice(charge('aws') - 1000)}, is below AWS (tavya's), the computer it names, at ${hourlyPrice(charge('aws'))}. `
         + `Run on AWS (tavya's) at ${hourlyPrice(charge('aws'))} to start it, or change its Computer.` });
+    expect(isComputerChoiceEscalation(failure.message)).toBe(true);
     expect(a.aws.made).toEqual([]);
     await a.store.patchTaskParams(taskId, { computer: { provider: 'aws', maxPriceMicrosPerHour: charge('aws') } });
     expect((await a.core.createWorld({ taskId, base: 'main', kind: 'aws' })).kind).toBe('aws');
@@ -232,7 +333,7 @@ describe('the ceiling', () => {
     (moving.service as any).restore = async (_id: string, kind: string) => { moving.restored.push(kind); return { ...moving.handle, kind, provider: kind }; };
     expect((await moving.service.restoreWhereTaskRuns('checkpoint-1', moving.handle)).kind).toBe('e2b');
     expect(moving.restored).toEqual(['e2b']);
-    expect((await moving.store.eventsOfType(moving.task.id, 'world.move_failed')).at(-1)?.payload.error).toMatch(/above this task's \$0\.00\/h/);
+    expect((await moving.store.eventsOfType(moving.task.id, 'world.move_failed')).at(-1)?.payload.error).toMatch(/This task's max price, \$0\.00\/h, is below Hetzner/);
   });
 });
 
@@ -296,7 +397,7 @@ describe('the API', () => {
     expect((await json('GET', `/api/projects/${p.id}/computer-route?cpu=999`)).status).toBe(400);
   });
 
-  it('starts a task with the quote its person saw as its ceiling, and refuses one that now costs more', async () => {
+  it('starts a task with the quote its person saw, never as its max price, and refuses one that now costs more', async () => {
     const p = await project();
     const quote = (await json('GET', `/api/projects/${p.id}/computer-route?cpu=8`)).body.quote;
     // The person saw less than it costs now: refused, with the new quote, and nothing made.
@@ -306,39 +407,66 @@ describe('the API', () => {
     expect(dearer.status).toBe(409);
     expect(dearer.body.route).toMatchObject({ provider: 'aws', quote });
     expect((await store.listTasks(p.id)).length).toBe(before);
-    // As shown: it starts, and the quote is its ceiling.
+    // As shown: it starts, and the quote stays an estimate: no max price (owner, 2026-12-07).
     const started = await json('POST', `/api/projects/${p.id}/tasks`, { workflow: 'just-do', params: { prompt: 'x', computer: { cpu: 8 } }, computerQuote: quote });
     expect(started.status).toBe(200);
-    expect((await store.getTask(started.body.id))?.params.computer).toEqual({ cpu: 8, maxPriceMicrosPerHour: quote.priceMicrosPerHour });
-    // A draft keeps no ceiling until it is run with one.
+    expect((await store.getTask(started.body.id))?.params.computer).toEqual({ cpu: 8 });
+    expect((await store.getTask(started.body.id))?.params._maxPriceBy).toBeUndefined();
+    // Nor when a draft is run with one.
     const draft = await json('POST', `/api/projects/${p.id}/tasks`, { workflow: 'just-do', params: { prompt: 'x' }, draft: true, computerQuote: quote });
     expect((await store.getTask(draft.body.id))?.params.computer).toBeUndefined();
     const cheap = (await json('GET', `/api/projects/${p.id}/computer-route`)).body.quote;
     expect((await json('POST', `/api/tasks/${draft.body.id}/queue`, { computerQuote: cheap })).status).toBe(200);
-    expect((await store.getTask(draft.body.id))?.params.computer).toEqual({ maxPriceMicrosPerHour: cheap.priceMicrosPerHour });
+    expect((await store.getTask(draft.body.id))?.params.computer).toBeUndefined();
+    // One typed in is the task's, recorded with who set it.
+    const typed = await json('POST', `/api/projects/${p.id}/tasks`, { workflow: 'just-do',
+      params: { prompt: 'x', computer: { cpu: 8, maxPriceMicrosPerHour: 500_000 } }, computerQuote: quote });
+    expect(typed.status).toBe(200);
+    const record = await store.getTask(typed.body.id);
+    expect(record?.params.computer).toEqual({ cpu: 8, maxPriceMicrosPerHour: 500_000 });
+    expect(record?.params._maxPriceBy).toMatchObject({ by: expect.stringMatching(/^user:/), at: expect.any(Number) });
     // Without a quote: no ceiling, as before.
     const plain = await json('POST', `/api/projects/${p.id}/tasks`, { workflow: 'just-do', params: { prompt: 'x' } });
     expect((await store.getTask(plain.body.id))?.params.computer).toBeUndefined();
+  });
+
+  it('records who set a draft\'s max price, keeping them while it is unchanged', async () => {
+    const p = await project();
+    const draft = await json('POST', `/api/projects/${p.id}/tasks`, { workflow: 'just-do', draft: true,
+      params: { prompt: 'x', computer: { maxPriceMicrosPerHour: 200_000 } } });
+    const setBy = (await store.getTask(draft.body.id))?.params._maxPriceBy;
+    expect(setBy).toMatchObject({ by: expect.stringMatching(/^user:/) });
+    const editor = (await tokens.mintPrincipal('user:editor', ['task:edit', 'task:read'], p.id)).token;
+    await api.updateArmedParams(editor, draft.body.id, { prompt: 'y', computer: { maxPriceMicrosPerHour: 200_000 } }, { replace: true });
+    expect((await store.getTask(draft.body.id))?.params._maxPriceBy).toEqual(setBy);
+    await api.updateArmedParams(editor, draft.body.id, { prompt: 'y', computer: { maxPriceMicrosPerHour: 250_000 } }, { replace: true });
+    expect((await store.getTask(draft.body.id))?.params._maxPriceBy).toMatchObject({ by: 'user:editor' });
+    await api.updateArmedParams(editor, draft.body.id, { prompt: 'y' }, { replace: true });
+    expect((await store.getTask(draft.body.id))?.params._maxPriceBy).toBeUndefined();
+    // Nobody writes it through the API.
+    const forged = await json('POST', `/api/projects/${p.id}/tasks`, { workflow: 'just-do', draft: true,
+      params: { prompt: 'x', _maxPriceBy: { by: 'user:someone-else', at: 1 } } });
+    expect((await store.getTask(forged.body.id))?.params._maxPriceBy).toBeUndefined();
   });
 
   it('refuses to run a draft whose computer now costs more than its person saw', async () => {
     const f = await fixture();
     await f.connections.save({ organizationId: MANAGED_COMPUTE, provider: 'hetzner', apiKey: 'h' });
     // A hosted organization's quote is in credit; the gateway above is self-hosted, so ask the module directly.
-    const { quotedComputer } = await import('../src/platform/computer-route.js');
+    const { assertQuote } = await import('../src/platform/computer-route.js');
     const p = await f.store.createProject('Hosted', { worldProvider: 'any' }, f.organization.id);
     const config = await f.store.effectiveProjectConfig(p);
-    await expect(quotedComputer({ store: f.store, providerConnections: f.connections }, p, config, undefined,
+    await expect(assertQuote({ store: f.store, providerConnections: f.connections }, p, config,
       { provider: 'hetzner', priceMicrosPerHour: charge('hetzner') - 1000 })).rejects.toMatchObject({ status: 409,
       route: { provider: 'hetzner', priceMicrosPerHour: charge('hetzner') } });
-    expect(await quotedComputer({ store: f.store, providerConnections: f.connections }, p, config, { cpu: 2 },
-      { provider: 'hetzner', priceMicrosPerHour: charge('hetzner') })).toEqual({ cpu: 2, maxPriceMicrosPerHour: charge('hetzner') });
-    // A cheaper computer than shown starts silently, held to what was shown.
-    expect(await quotedComputer({ store: f.store, providerConnections: f.connections }, p, config, undefined,
-      { provider: 'aws', priceMicrosPerHour: charge('aws') })).toEqual({ maxPriceMicrosPerHour: charge('aws') });
+    await expect(assertQuote({ store: f.store, providerConnections: f.connections }, p, config,
+      { provider: 'hetzner', priceMicrosPerHour: charge('hetzner') })).resolves.toBeUndefined();
+    // A cheaper computer than shown starts silently.
+    await expect(assertQuote({ store: f.store, providerConnections: f.connections }, p, config,
+      { provider: 'aws', priceMicrosPerHour: charge('aws') })).resolves.toBeUndefined();
   });
 
-  it('raises a waiting task\'s ceiling and tries again at once; a resize re-quotes it', async () => {
+  it('raises a waiting task\'s ceiling and tries again at once; a resize keeps it as set', async () => {
     const p = await project();
     const created = await json('POST', `/api/projects/${p.id}/tasks`, { workflow: 'just-do', params: { prompt: 'x', computer: { maxPriceMicrosPerHour: 0 } } });
     expect(created.status).toBe(200);
@@ -349,17 +477,56 @@ describe('the API', () => {
     expect((await store.getTask(created.body.id))?.params.computer).toEqual({ maxPriceMicrosPerHour: 97_000 });
     expect(signals.some((args) => args[0] === 'retry')).toBe(true);
     expect((await json('POST', `/api/tasks/${created.body.id}/computer-price`, { maxPriceMicrosPerHour: -1 })).status).toBe(400);
-    // A resize without a price: re-quoted at what the new size costs now.
+    // Stopped because its price was below every computer that fits: raising it tries again at once too.
+    await store.saveView(created.body.id, { taskId: created.body.id, status: 'blocked', stage: 'escalated', updatedAt: 2, actions: [{ name: 'retry', kind: 'signal', label: 'Retry', enabled: true }],
+      error: "Activity task failed → This task's max price, $0.097/h, is below every computer that can take it: the cheapest is AWS (tavya's) at $0.19/h. Run on AWS (tavya's) at $0.19/h to start now." } as any);
+    signals.length = 0;
+    await json('POST', `/api/tasks/${created.body.id}/computer-price`, { maxPriceMicrosPerHour: 190_000 });
+    expect(signals.some((args) => args[0] === 'retry')).toBe(true);
+    // Stopped on "No machine for a day" in an earlier release's words (pramana #230: the price was
+    // saved, nothing retried, and the console said "trying now"): tried again at once, and it says so.
+    const noMachine = "No machine for a day: Every computer this task can use at up to $0.332/h is full (Hetzner (tavya's): $0.352/h, above $0.332/h). "
+      + "Waiting for one to free up, or run on Google Cloud (tavya's) at $0.536/h.";
+    await store.saveView(created.body.id, { taskId: created.body.id, status: 'blocked', stage: 'setup', updatedAt: 3,
+      waitingFor: { kind: 'human', detail: noMachine }, actions: [{ name: 'cancel', kind: 'signal', label: 'Cancel', enabled: true },
+        { name: 'retry', kind: 'signal', label: 'Retry', enabled: true }], error: noMachine } as any);
+    signals.length = 0;
+    const retried = await json('POST', `/api/tasks/${created.body.id}/computer-price`, { maxPriceMicrosPerHour: 536_000 });
+    expect(retried.body).toMatchObject({ maxPriceMicrosPerHour: 536_000, retried: true, retryAvailable: true });
+    expect(signals.filter((args) => args[0] === 'retry')).toHaveLength(1);
+    expect((await store.getTask(created.body.id))?.params.computer).toEqual({ maxPriceMicrosPerHour: 536_000 });
+    // The same stop without a Retry to press: saved, and it says nothing was tried.
+    await store.saveView(created.body.id, { taskId: created.body.id, status: 'blocked', stage: 'setup', updatedAt: 4,
+      actions: [{ name: 'retry', kind: 'signal', label: 'Retry', enabled: false }], error: noMachine } as any);
+    signals.length = 0;
+    expect((await json('POST', `/api/tasks/${created.body.id}/computer-price`, { maxPriceMicrosPerHour: 536_000 })).body)
+      .toMatchObject({ retried: false, retryAvailable: false });
+    expect(signals.some((args) => args[0] === 'retry')).toBe(false);
+    // Any other stop is not retried by a price: saved, and Retry is the person's to press.
+    await store.saveView(created.body.id, { taskId: created.body.id, status: 'blocked', stage: 'escalated', updatedAt: 5, actions: [{ name: 'retry', kind: 'signal', label: 'Retry', enabled: true }],
+      error: 'Something else.' } as any);
+    signals.length = 0;
+    expect((await json('POST', `/api/tasks/${created.body.id}/computer-price`, { maxPriceMicrosPerHour: 97_000 })).body)
+      .toMatchObject({ retried: false, retryAvailable: true });
+    expect(signals.some((args) => args[0] === 'retry')).toBe(false);
+    // A resize without a price keeps the one someone set: never re-priced (#1297 stops it if no computer fits it).
     const editor = (await tokens.mintPrincipal('user:editor', ['task:edit', 'task:read'], p.id)).token;
+    const setBy = (await store.getTask(created.body.id))?.params._maxPriceBy;
+    expect(setBy).toMatchObject({ by: expect.stringMatching(/^user:/) });
     expect((await api.updateParams(editor, created.body.id, { computer: { cpu: 8 } })).applied).toContain('computer');
-    expect((await store.getTask(created.body.id))?.params.computer).toEqual({ cpu: 8, maxPriceMicrosPerHour: charge('aws', { cpu: 8, memoryMb: 2048, diskGb: 20 }) });
+    expect((await store.getTask(created.body.id))?.params.computer).toEqual({ cpu: 8, maxPriceMicrosPerHour: 97_000 });
+    expect((await store.getTask(created.body.id))?.params._maxPriceBy).toEqual(setBy);
+    // Another price is its editor's.
+    await api.updateParams(editor, created.body.id, { computer: { cpu: 8, maxPriceMicrosPerHour: 120_000 } });
+    expect((await store.getTask(created.body.id))?.params._maxPriceBy).toMatchObject({ by: 'user:editor' });
     // Only the sleep changes: the ceiling stays.
     await json('POST', `/api/tasks/${created.body.id}/computer-price`, { maxPriceMicrosPerHour: 50_000 });
     await api.updateParams(editor, created.body.id, { computer: { cpu: 8, hibernateAfterDays: 2 } });
     expect((await store.getTask(created.body.id))?.params.computer).toEqual({ cpu: 8, hibernateAfterDays: 2, maxPriceMicrosPerHour: 50_000 });
-    // null: no ceiling.
+    // null: no ceiling, and no one set it.
     await json('POST', `/api/tasks/${created.body.id}/computer-price`, { maxPriceMicrosPerHour: null });
     expect((await store.getTask(created.body.id))?.params.computer).toEqual({ cpu: 8, hibernateAfterDays: 2 });
+    expect((await store.getTask(created.body.id))?.params._maxPriceBy).toBeNull();
   });
 });
 

@@ -380,6 +380,12 @@ export function unreachableTavya(provider: string, what: string): string {
  * not a defect of tavya's (domain/escalation.ts). */
 export const DISK_CANNOT_HOLD_DATA = "can't hold this project's data";
 
+/** How a task whose price ceiling (Computer.maxPriceMicrosPerHour) is below
+ * every computer that can take it is told so (compute-router.ts): a person's
+ * choice, never tavya's error (domain/escalation.ts), and what the console's
+ * "Run on …"/"Allow …" fixes read. */
+export const MAX_PRICE_TOO_LOW = "This task's max price";
+
 /** What a world's setup restores: the project's data (`bytes`) and the disk
  * that holds it with room to work (`diskGb`; world/data-disk.ts). */
 export interface DataDiskNeed { bytes: number; diskGb: number }

@@ -108,11 +108,12 @@ const { fakeConsole, launch, taskView } = require('../tests/helpers/fake-console
     assert.deepEqual(errors, []);
     await context.close();
 
-    // A computer keeps its app shell, the digit badges and the long placeholder.
+    // A computer keeps its app shell, the digit badges and the long placeholder; the box's tooltip says how to cite the wiki too.
     {
       const { context, page, errors } = await open({ width: 1280, height: 800 }, 'light');
       assert.ok(await page.locator('#tp-foot .kbd').first().isVisible(), 'digit badges on a computer');
-      assert.match(await page.locator('.followup-input').getAttribute('placeholder'), /\[\[ for wiki/);
+      assert.equal(await page.locator('.followup-input').getAttribute('placeholder'), 'Message the agent · [[ for wiki');
+      assert.equal(await page.locator('.followup-input').getAttribute('title'), '[[ to add a wiki page');
       assert.equal(await page.locator('.prompt-field .followup-send').count(), 1, 'Send is inside the message box on a computer too');
       if (shots) await page.screenshot({ path: path.join(shots, 'computer-task.png') });
       assert.deepEqual(errors, []);

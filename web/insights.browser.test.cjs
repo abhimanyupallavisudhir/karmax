@@ -372,7 +372,7 @@ const EMPTY = { ...fixture(), totals: { ...fixture().totals, shipped: 0, created
     // The period is remembered and refetched in the viewer's time zone.
     assert.match((await requests()).find(r => r.url.includes('/insights?')).url, /\/api\/organizations\/org_acme\/insights\?days=30&utcOffset=0$/);
     await page.locator('[data-ins-days="7"]').click();
-    await page.waitForFunction(() => requests.filter(r => r.url.includes('days=7')).length === 1);
+    await page.waitForFunction(() => requests.filter(r => r.url.includes('/insights?') && r.url.includes('days=7')).length === 1);
     assert.equal(await page.evaluate(() => localStorage.getItem('karmax.insightsDays')), '7');
     assert.equal(await page.locator('[data-ins-days="7"]').getAttribute('aria-checked'), 'true');
 

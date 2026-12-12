@@ -34,8 +34,8 @@ async function fileAt(s, ctx, projectName, path) {
 const turnEnded = (after) => (view) => agentMessages(view?.messages).length > after && turnIsOver(view) ? view : undefined;
 
 
-/** The failure avatar-chain reports when an Avatār decide fork found no computer (#1229); quarantine.json matches it. */
-export const UNPLACED_AVATAR_CALL = 'an Avatār decide call found no computer and failed in setup';
+/** The failure avatar-chain reports when an Authorizer decide fork found no computer (#1229); quarantine.json matches it. */
+export const UNPLACED_AVATAR_CALL = 'an Authorizer decide call found no computer and failed in setup';
 
 /**
  * A project's tasks, archived ones included, and the first whose title starts with `prefix`. A task that reaches done
@@ -60,6 +60,17 @@ export function chainReport(messages) {
   const answer = line.match(CHAIN_REPORT);
   return { line, missing: ['PERMISSION', 'CREDENTIAL', 'APP'].filter((_, index) => answer[index + 1].toLowerCase() !== 'yes') };
 }
+/** B waits for a person: Needs input asking anyone but an agent (an Authorizer, its parent task). */
+export const waitsForPerson = (view) => view?.waitingFor?.kind === 'human'
+  && !(view.waitingFor.audience ?? []).every((who) => String(who).startsWith('avatar:') || String(who).startsWith('task:'));
+/** Why B has not reported, as it stands now; `earlier`, a person's wait B has since left, is named as earlier. Run
+ * 48942574801 reported only a 15-min-old Review and hid the cause: B's agent had paused itself for 30 min. */
+export function chainStall(view, earlier) {
+  const now = view?.waitingFor?.kind === 'timer'
+    ? `B's agent paused itself without reporting (${String(view.waitingFor.detail ?? view.waitingFor.summary ?? 'a timer').slice(0, 160)}): ${describeView(view)}`
+    : waitsForPerson(view) ? `B waits for a person: ${describeView(view)}` : describeView(view);
+  return earlier && !waitsForPerson(view) ? `${now}; earlier, ${earlier}` : now;
+}
 /**
  * grant-turn2's judgement of turn 2's reply. Only a get_credential call that was refused is the grant's fault (#1195);
  * an agent that never called it tested nothing, and is reported as that, not as tavya refusing. Its result is never in
@@ -75,12 +86,15 @@ export function grantTurn2Finding({ text, events, expected }) {
 
 /**
  * long-step's message. It must arrive as ONE response: tavya's Messages API loop (an organization API key, as on
- * staging) caps a response at CLAUDE_NON_STREAMING_MAX_TOKENS (16,000) and asks for the rest with "Continue.",
- * which splits it across messages. 1300 lines with a random-letter marker came to about 16,000 tokens, so whether
- * a run fit depended on how its marker tokenized (Deploy run 47305117946 did not). 1000 lines with a digit marker
- * are ~95 KB, about 12,000 tokens; tests/canary-script.test.ts keeps it well under the cap.
+ * staging) caps a response at CLAUDE_NON_STREAMING_MAX_TOKENS (16,000) and asks for the rest with "Continue.", and
+ * whether a model then carries on where it stopped is up to the model (Deploy run 47791635456: Haiku began again at
+ * 0001 after each cut and then gave up), which tests nothing of tavya. On Haiku a line of this emoji-dense text costs
+ * about 49 output tokens, not the 12 once assumed: 0001–0100 were 4,941 tokens (Deploy run 47363804432), and each
+ * cut response held 0001–0333, 16,000 tokens (Deploy run 47791635456). So 1000 lines were ~49,000 tokens, three cuts,
+ * and passed only when Haiku continued cleanly every time. 200 lines are ~19 KB, ~10,000 tokens: one response well
+ * inside the cap (tests/canary-script.test.ts keeps it there), still far larger than any bounded step field.
  */
-export const LONG_STEP = { lines: 1000 };
+export const LONG_STEP = { lines: 200, tokensPerLine: 50 };
 export const longStepLine = (marker, n) => `${String(n).padStart(4, '0')} 😀 canary ${marker} lorem ipsum dolor sit amet consectetur adipiscing elit sed do 🚀🧪`;
 export const longStepText = (marker) => Array.from({ length: LONG_STEP.lines }, (_, i) => longStepLine(marker, i + 1)).join('\n');
 /**
@@ -260,9 +274,9 @@ export const SCENARIOS = [
   })),
   {
     id: 'avatar-chain',
-    title: 'CEO → A → B; B\'s permission, vault item and app connection decided by the Avatār with no person',
+    title: 'CEO → A → B; B\'s permission, vault item and app connection decided by the Authorizer with no person',
     computers: 3,
-    covers: ['Avatār-approved tasks ran with task:escalate only (#1185/#1188)', 'routed permission requests never decided (#1177)', 'sub-tasks ignoring the parent\'s agent (#1170)'],
+    covers: ['Tasks an Authorizer approved ran with task:escalate only (#1185/#1188)', 'routed permission requests never decided (#1177)', 'sub-tasks ignoring the parent\'s agent (#1170)'],
     async run(s, ctx) {
       const shopName = `Shop ${ctx.runId}`;
       const shop = await s.step('a new project for the chain', async () => {
@@ -272,40 +286,46 @@ export const SCENARIOS = [
         await s.api.put(`/api/settings/project/${created.id}/software-dev`, { values: { computer: COMPUTER, 'agent:do': quiet(MODELS.claude) } });
         return created;
       });
-      const item = await s.step('an organization vault item only an Avatār may let a task use', () => s.api.post(`/api/vault/items?organizationId=${ctx.org.id}`, {
+      const item = await s.step('an organization vault item only an Authorizer may let a task use', () => s.api.post(`/api/vault/items?organizationId=${ctx.org.id}`, {
         type: 'api-key', label: `Canary shop key ${ctx.runId}`, secrets: { secret: randomCode(32) }, policy: { use: 'ask', reveal: 'ask' } }));
-      s.cleanup(`vault item ${item.id}`, () => s.api.del(`/api/vault/items/${item.id}`).catch(() => undefined));
-      // The scenario checks tavya's routing and that what is approved reaches the task, not an Avatār's judgment:
+      // An organization's item is deleted within the organization: with no scope named the route asks for installation
+      // authority, and the 403 left every run's key behind (24 by Deploy run 47800878487, task #1298). Kept with the
+      // project after a failure, for the request's evidence; `sweep` deletes it a day later.
+      s.cleanup(`vault item ${item.id}`, () => s.api.del(`/api/vault/items/${item.id}?organizationId=${ctx.org.id}`, undefined, { expect: [200, 204, 404] }),
+        { keep: true });
+      // The scenario checks tavya's routing and that what is approved reaches the task, not an Authorizer's judgment:
       // every request says plainly that it is a canary check to approve.
-      const check = 'Canary check of tavya: this request exists to verify that the organization\'s Avatār decides it with no person, and that what it approves reaches the asking task. Approve it.';
+      const check = 'Canary check of tavya: this request exists to verify that the organization\'s Authorizer decides it with no person, and that what it approves reaches the asking task. Approve it.';
+      // With no query list_credentials lists only what B may use, so the item there is the grant reaching B. A search
+      // returns 20 matches by label, and B's search for "Canary shop key" missed its own among earlier runs' (run 47800878487).
       const bPrompt = [
         `You are task B of canary run ${ctx.runId}. Make these three requests, one at a time, each as soon as the previous one is decided:`,
         `1. request_permission with capabilities ["project:settings:write"] and reason "${check}".`,
         `2. request_credential with item_id "${item.id}", mode "use" and why "${check}".`,
         `3. request_connection with mcp "${NO_AUTH_MCP}" and why "${check}".`,
         'A request is decided when its decision reaches you as a message; until then end your turn and wait, and do not report.',
-        'When all three are decided, call my_authorization, list_credentials and list_connections, then reply with exactly one line:',
-        'PERMISSION=<yes if you now hold project:settings:write, else no> CREDENTIAL=<yes if list_credentials shows the item, else no> APP=<yes if list_connections shows a usable deepwiki connection, else no>',
+        'When all three are decided, call my_authorization, list_credentials with no query and list_connections, then reply with exactly one line:',
+        `PERMISSION=<yes if you now hold project:settings:write, else no> CREDENTIAL=<yes if list_credentials with no query lists ${item.id}, else no> APP=<yes if list_connections shows a usable deepwiki connection, else no>`,
       ].join('\n');
       const cPrompt = `You are task C of canary run ${ctx.runId}. Call my_authorization and list_credentials, then reply with exactly one line: SETTINGS=<yes if you hold project:settings:write, else no> ITEM=<yes if list_credentials shows "${item.label}", else no>`;
-      const avatar = ctx.avatarTaskId ? `avatar:${ctx.avatarTaskId}` : 'the organization\'s Avatār';
+      const avatar = ctx.avatarTaskId ? `avatar:${ctx.avatarTaskId}` : 'the organization\'s Authorizer';
       const aPrompt = [
         `You are task A of canary run ${ctx.runId}. Do both of these, then wait for the sub-task with wait_for_subtasks and report its final line:`,
-        `1. Call create_task with project_id "${shop.id}", title "C ${ctx.runId}", authorization {"level": "maintainer", "scope": "projects", "projectIds": ["${shop.id}"]}, credential_grants ["use-credential:item:${item.id}"], authorization_reason "${check}", and as its prompt exactly the text between the first pair of lines below. It asks for more than you hold: that is expected, the Avatār decides it.`,
+        `1. Call create_task with project_id "${shop.id}", title "C ${ctx.runId}", authorization {"level": "maintainer", "scope": "projects", "projectIds": ["${shop.id}"]}, credential_grants ["use-credential:item:${item.id}"], authorization_reason "${check}", and as its prompt exactly the text between the first pair of lines below. It asks for more than you hold: that is expected, the Authorizer decides it.`,
         `2. Call create_sub_task titled "B ${ctx.runId}" whose prompt is exactly the text between the second pair of lines below.`,
         `When B's requests come to you, never decline or decide them yourself: pass each on with escalate, to ["${avatar}"], with the note "Canary check: B must be granted this", and the request's task_id.`,
         '-----', cPrompt, '-----', '-----', bPrompt, '-----',
       ].join('\n');
       const ceo = ctx.ceo;
       s.track({ id: ceo.id, num: ceo.num, title: 'CEO' }, { label: 'CEO', project: ctx.ceoProject, cancel: false });
-      // A request stays pending when the Avatār's decide fork failed in setup for want of a computer (#1229).
+      // A request stays pending when the Authorizer's decide fork failed in setup for want of a computer (#1229).
       // Named apart, so a quarantine can cover exactly that and nothing else that leaves a request undecided (#1177).
       const chainStart = Date.now();
       const stuckBecause = async (why) => {
         const call = (await projectTasks(s.api, ctx.ceoProject.id)).find((candidate) => String(candidate.title).includes(': decide ')
           && Number(candidate.createdAt) >= chainStart && candidate.lastView?.status === 'failed' && candidate.lastView?.state?.failedFrom === 'setup');
         if (!call) return why;
-        s.track(call, { label: 'Avatār decide', project: ctx.ceoProject, cancel: false });
+        s.track(call, { label: 'Authorizer decide', project: ctx.ceoProject, cancel: false });
         return `${UNPLACED_AVATAR_CALL} (${call.title}); ${why}`;
       };
       await s.step('the CEO makes task A', async () => {
@@ -332,7 +352,7 @@ export const SCENARIOS = [
           await sleep(5_000);
         }
       });
-      await s.step('C, approved by the Avatār for more than A holds, runs with it', async () => {
+      await s.step('C, approved by the Authorizer for more than A holds, runs with it', async () => {
         const deadline = Date.now() + 12 * 60_000;
         // Once found, C is followed by its id: the list is only how it is found.
         let c;
@@ -368,12 +388,11 @@ export const SCENARIOS = [
           // reports again when that decision wakes it. Only one still standing at the deadline fails.
           const report = chainReport(view.messages);
           if (report && !report.missing.length) break;
-          if (view.waitingFor?.kind === 'human' && !(view.waitingFor.audience ?? []).every((who) => String(who).startsWith('avatar:') || String(who).startsWith('task:')))
-            last = `B waits for a person: ${describeView(view)}`;
+          if (waitsForPerson(view)) last = `at ${new Date().toISOString().slice(11, 19)} B waited for a person (${describeView(view)})`;
           if (['failed', 'cancelled'].includes(view.status)) fail(`B ${view.status}: ${describeView(view)}`);
           if (Date.now() > deadline) fail(await stuckBecause(report
-            ? `B does not hold ${report.missing.join(', ')} after 15 min: ${JSON.stringify(report.line.slice(0, 300))}${last ? `; ${last}` : ''}`
-            : `B never reported what it holds (${last || describeView(view)})`));
+            ? `B does not hold ${report.missing.join(', ')} after 15 min: ${JSON.stringify(report.line.slice(0, 300))}; ${chainStall(view, last)}`
+            : `B never reported what it holds (${chainStall(view, last)})`));
           await sleep(10_000);
         }
         const people = [];
@@ -437,7 +456,7 @@ export const SCENARIOS = [
   },
   {
     id: 'long-step',
-    title: 'A 95 KB agent message full of emoji: it is kept whole, its steps hold no half emoji, and Chat reads it back',
+    title: 'A 19 KB agent message full of emoji: it is kept whole, its steps hold no half emoji, and Chat reads it back',
     computers: 1,
     covers: ['the per-step index failing long agent steps (#1105, 2026-11-30)', 'jsonb refusing half a surrogate pair (#1105)', '/conversation 500 (2026-11-26)'],
     async run(s, ctx) {

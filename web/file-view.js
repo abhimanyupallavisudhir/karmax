@@ -133,6 +133,20 @@
     }));
   }
 
+  // The PDF viewer (web/pdf-view.js, which loads pdf.js itself), only once a PDF opens.
+  function loadPdfView() {
+    if (globalThis.TavyaPdf) return Promise.resolve(globalThis.TavyaPdf);
+    return (loadPdfView.pending ||= new Promise((done, fail) => {
+      const script = document.createElement('script');
+      script.src = '/pdf-view.js';
+      script.onload = () => (globalThis.TavyaPdf ? done(globalThis.TavyaPdf) : fail(new Error('PDF viewer missing')));
+      script.onerror = () => { loadPdfView.pending = null; script.remove(); fail(new Error('Could not load the PDF viewer')); };
+      document.head.appendChild(script);
+    }));
+  }
+  // A body's PDF, closed when the body shows something else.
+  const shownPdfs = new WeakMap();
+
   // highlight.js's HTML split into lines, each closing and reopening the spans
   // that cross it, so every line is a well-formed element of its own.
   function splitHighlightedLines(html) {
@@ -201,6 +215,8 @@
    * markdownTools (extra head HTML for Markdown) and wireTools(body), copy(text),
    * errorText(message), textTools (head HTML for a text file) and onText(body, text, node). */
   async function renderFile(body, node, ctx) {
+    shownPdfs.get(body)?.destroy();
+    shownPdfs.delete(body);
     const name = parts(node.path).pop() || 'file';
     const raw = ctx.raw(node.path), download = ctx.raw(node.path, true);
     const head = (meta = '', tools = '') => `<div class="files-file-head"><span class="files-file-name">${esc(name)}</span><span class="files-file-meta">${meta}</span><span class="files-spacer"></span>${tools}
@@ -242,13 +258,15 @@
       return;
     }
     if (pdf) {
-      const blob = await response.blob();
+      // Drawn by pdf.js in our own viewer: its controls join this head.
+      const [data, viewer] = await Promise.all([response.arrayBuffer(), loadPdfView().catch(() => null)]);
       if (!ctx.shows()) return;
-      const frame = document.createElement('iframe');
-      frame.className = 'files-pdf';
-      frame.title = name;
-      frame.src = URL.createObjectURL(new Blob([blob], { type: 'application/pdf' }));
-      body.querySelector('.files-status').replaceWith(frame);
+      if (!viewer) {
+        body.querySelector('.files-status').outerHTML = status(`This browser can’t show PDFs here. <a href="${esc(raw)}" target="_blank" rel="noopener">Open it in a new tab</a>`);
+        return;
+      }
+      body.innerHTML = `<div class="files-file">${head(esc(size), '<span class="pdf-controls"></span>')}<div class="files-pdf"></div></div>`;
+      shownPdfs.set(body, viewer.mount(body.querySelector('.files-pdf'), { data, name, controls: body.querySelector('.pdf-controls') }));
       return;
     }
     if (/octet-stream/.test(response.headers.get('content-type') || '')) {
@@ -360,5 +378,5 @@
     return status === 403 || status === 404 ? 'This no longer exists, or you can’t see it.' : 'This didn’t load. Refresh the page and try again.';
   }
 
-  globalThis.KarmaxFileView = { ICONS, statusText, parts, join, parent, resolve, formatBytes, render, sourceHtml, listingHtml, wireListing, language, splitHighlightedLines, parseDelimited, resolveImages };
+  globalThis.KarmaxFileView = { loadPdfView, ICONS, statusText, parts, join, parent, resolve, formatBytes, render, sourceHtml, listingHtml, wireListing, language, splitHighlightedLines, parseDelimited, resolveImages };
 })();

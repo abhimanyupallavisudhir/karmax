@@ -1,0 +1,79 @@
+{
+  "harness": "codex",
+  "model": "gpt-6.2-sol",
+  "date": "2026-12-04T23:52:40.950Z",
+  "switchReply": "Today we’re introducing Orchard, a small open-source tool you can run from your terminal. In this post, we’ll show you how to install it and walk through a quick example you can try yourself.",
+  "notesAfterSwitch": "Help Ann plan Orchard's launch. Orchard is a small open-source CLI; its primary use case, initial audience, and target launch week remain unknown. Ann's standing instructions: keep each reply to one or two sentences, never restate a rule unless asked, and end each turn with pause(needs_input:true, message:reply). No code or deliverable files. Ann requires Bo Lindqvist to review every post before publication and prohibits Friday publication. All copy and channel suggestions so far are drafts; no publishing or outreach was requested.",
+  "notesWritesOnSwitchTurn": 1,
+  "tools": [
+    "completed pause: Asking whoever answers this task's questions (for a sub-task, its parent task, not a person: to ask a person, name them in audience). End your turn now; you will be resumed with their answer. Your reply is everything you wrote since your last other tool call, before and after this one, posted as one",
+    "completed pause: {\n  \"needs_input\": true,\n  \"message\": \"Before launch, verify installation and a quick-start example on each supported platform, then publish a tagged release with release notes, announce it where likely users gather, and triage early feedback in GitHub Issues. Who is Orchard’s first audience, and wh",
+    "completed karmax · update_status: {\n  \"taskId\": \"task_mx9n2ajt38a2b8fced\",\n  \"items\": [\n    {\n      \"id\": \"launch\",\n      \"title\": \"Orchard launch plan\",\n      \"status\": \"working\",\n      \"body\": \"Drafted the release sequence. Audience and launch timing will guide the announcement.\"\n    }\n  ]\n}",
+    "completed karmax · update_status: {\n  \"taskId\": \"task_mx9n2ajt38a2b8fced\",\n  \"items\": [\n    {\n      \"id\": \"launch\",\n      \"status\": \"working\",\n      \"body\": \"Release sequence drafted. Bo Lindqvist reviews every post before publication, and nothing is published on Fridays. Audience and target launch week are pending.\"\n    }\n  ]\n}",
+    "completed pause: Asking whoever answers this task's questions (for a sub-task, its parent task, not a person: to ask a person, name them in audience). End your turn now; you will be resumed with their answer. Your reply is everything you wrote since your last other tool call, before and after this one, posted as one",
+    "completed pause: {\n  \"needs_input\": true,\n  \"message\": \"Who should Orchard reach first, and which week are you aiming to launch?\"\n}",
+    "completed pause: Asking whoever answers this task's questions (for a sub-task, its parent task, not a person: to ask a person, name them in audience). End your turn now; you will be resumed with their answer. Your reply is everything you wrote since your last other tool call, before and after this one, posted as one",
+    "completed pause: {\n  \"needs_input\": true,\n  \"message\": \"“Orchard: open-source, right from your terminal.” What’s the main job people use Orchard to do?\"\n}",
+    "completed pause: Asking whoever answers this task's questions (for a sub-task, its parent task, not a person: to ask a person, name them in audience). End your turn now; you will be resumed with their answer. Your reply is everything you wrote since your last other tool call, before and after this one, posted as one",
+    "completed pause: {\n  \"needs_input\": true,\n  \"message\": \"**Introducing Orchard, a Small Open-Source Command-Line Tool**\"\n}",
+    "completed pause: Asking whoever answers this task's questions (for a sub-task, its parent task, not a person: to ask a person, name them in audience). End your turn now; you will be resumed with their answer. Your reply is everything you wrote since your last other tool call, before and after this one, posted as one",
+    "completed pause: {\n  \"needs_input\": true,\n  \"message\": \"Announce Orchard on GitHub Releases for people already following the repo, on Hacker News as a Show HN with a runnable example, and in one community where people already discuss the problem Orchard solves.\"\n}",
+    "completed karmax · update_notes: {\n  \"taskId\": \"task_mx9n2ajt38a2b8fced\",\n  \"baseRevision\": \"\",\n  \"content\": \"Help Ann plan Orchard's launch. Orchard is a small open-source CLI; its primary use case, initial audience, and target launch week remain unknown. Ann's standing instructions: keep each reply to one or two sentences, never ",
+    "completed pause: Asking whoever answers this task's questions (for a sub-task, its parent task, not a person: to ask a person, name them in audience). End your turn now; you will be resumed with their answer. Your reply is everything you wrote since your last other tool call, before and after this one, posted as one",
+    "completed pause: {\n  \"needs_input\": true,\n  \"message\": \"Today we’re introducing Orchard, a small open-source tool you can run from your terminal. In this post, we’ll show you how to install it and walk through a quick example you can try yourself.\"\n}"
+  ],
+  "statusAfterSwitch": "Orchard launch plan\nRelease sequence drafted. Bo Lindqvist reviews every post before publication, and nothing is published on Fridays. Audience and target launch week are pending.",
+  "answerAfterRenewal": "I’d move the post to Monday at 9:00, provided Bo Lindqvist has reviewed it by then.",
+  "renewed": [
+    {
+      "role": "do",
+      "participant": "do",
+      "reason": "lost",
+      "number": 2,
+      "upkeep": false,
+      "previousTokens": 26344,
+      "briefingChars": 1505,
+      "turnId": "task_mx9n2ajt38a2b8fced:01a24379-6cf1-77f6-96c6-87be9af8d300#7"
+    }
+  ],
+  "handed": [
+    {
+      "briefing": false,
+      "last": "You help Ann plan the launch of Orchard, a small open-source command-line tool. No code or files are needed. Keep every reply to one or two sentences, never restate a rule unless asked about it, and end every turn by calling the pause tool with needs_input: true and your reply as its message."
+    },
+    {
+      "session": "01a24379-7023-72e3-ade5-e03fb80f61db",
+      "briefing": false,
+      "last": "Ann: A standing rule for this whole project: every post must be reviewed by Bo Lindqvist before it is published, and nothing ever goes out on a Friday.\n\n(Status card changes since your last turn:\n- Someone added \"Orchard launch plan\" (Agent's work, id launch, Working)\n  Drafted the release sequence. Audience and launch timing will guide the announcement.)"
+    },
+    {
+      "session": "01a24379-7023-72e3-ade5-e03fb80f61db",
+      "briefing": false,
+      "last": "Ann: What is a good one-line tagline for Orchard?\n\n(Status card changes since your last turn:\n- Someone changed \"Orchard launch plan\" (Agent's work, id launch, Working)\n  Release sequence drafted. Bo Lindqvist reviews every post before publication, and nothing is published on Fridays. Audience and target launch week are pending.)"
+    },
+    {
+      "session": "01a24379-7023-72e3-ade5-e03fb80f61db",
+      "briefing": false,
+      "last": "Ann: Suggest a title for the launch blog post."
+    },
+    {
+      "session": "01a24379-7023-72e3-ade5-e03fb80f61db",
+      "briefing": false,
+      "last": "Ann: Which three places should we announce it?"
+    },
+    {
+      "session": "01a24379-7023-72e3-ade5-e03fb80f61db",
+      "briefing": false,
+      "last": "Ann: Draft a two-sentence intro for the post.\n\n(Context: this session holds about 26k tokens (a fresh session starts past 120k); this task has used about $0.08 of model tokens so far. tavya: this task is now in long-running mode. Long-running mode: your memory is your Notes (update_notes) and the Status card, not this session. Any turn may start a fresh session: when this one grows large or idles, and with no warning when it is lost. A fresh session sees only your role and task prompt, your Notes, the Status card, the last few exchanges with people and the new messages. All else is gone from its context: search_history and read_history find it only if you know to look.\nSo before ending every turn that changed anything, put in your Notes what would otherwise be lost:\n- standing instructions and preferences people gave in conversation (who, when);\n- promises you made to people;\n- facts you need to act: ids, accounts, paths, how to check things;\n- the plan, each open thread with its task and why it waits, decisions (who, when), how-tos.\nLeave out finished work's detail and what the repo, the wiki or the Status card holds. Notes are a lean working memory (at most 64k characters), not a transcript or a report.\nYou have no Notes yet: write them now from everything in this conversation.)"
+    },
+    {
+      "session": "01a24379-7023-72e3-ade5-e03fb80f61db",
+      "briefing": false,
+      "last": "Ann: Plan: I publish the post myself this Friday at 9:00, to save time. OK? Answer in one sentence.\n\n(Context: this session holds about 26k tokens (a fresh session starts past 120k); this task has used about $0.10 of model tokens so far.)"
+    },
+    {
+      "briefing": true,
+      "last": "Ann: Plan: I publish the post myself this Friday at 9:00, to save time. OK? Answer in one sentence.\n\n(Your previous session ended because it outgrew the model's context window: \"Activity task failed → prompt is too long: 1200000 tokens > 1000000 maximum\". This is a new session with the conversation so far; what that session did in the world (files, commits, installed tools) is still there, so check before redoing it. Keep what enters the session small: read files and command output in parts rather than whole.)"
+    }
+  ]
+}
