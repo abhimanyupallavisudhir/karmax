@@ -282,14 +282,14 @@ scene(...T1, (L, dur) => {
 // 2 · So you move agents to cloud computers, in parallel — like Claude Code on the web, Codex, Devin, Cursor, Paperclip.
 const VMS = [
   ['Claude Code', 'claude.svg', W('L03', 'claude|clod')], ['Codex', 'openai.svg', W('L03', 'codex|codec')], ['Devin', 'devin.svg', W('L03', 'dev')],
-  ['Cursor', 'cursor.svg', W('L03', 'cursor')], ['Paperclip', 'paperclip.png', W('L03', 'paperclip')],
+  ['Cursor', 'cursor.svg', W('L03', 'cursor')], ['Paperclip', 'paperclip.webp', W('L03', 'paperclip')],
 ];
 scene(cut('L03'), cut('L04'), (L, dur, t0) => {
   const k = kicker(L, 'Step 2');
   const h = headline(L, [{ at: 0.05, text: 'Run them in the cloud, *in parallel.*' }]);
   const row = el('div', 'clouds', L); row.style.top = `${pos(390, 470)}px`;
   const boxes = VMS.map(([name, logo], i) => {
-    const vm = el('div', 'vm', row, `<div class="bar"><i></i><i></i><i></i><span>cloud ${i + 1}</span><em class="dot"></em></div><div class="vterm"></div><div class="who"><div class="tile${logo.endsWith('.png') ? ' full' : ''}"><img src="${A}esc/logos/${logo}"></div><div class="name">${name}</div></div>`);
+    const vm = el('div', 'vm', row, `<div class="bar"><i></i><i></i><i></i><span>cloud ${i + 1}</span><em class="dot"></em></div><div class="vterm"></div><div class="who"><div class="tile${logo.endsWith('.webp') ? ' full' : ''}"><img src="${A}esc/logos/${logo}"></div><div class="name">${name}</div></div>`);
     const term = vm.querySelector('.vterm');
     const bars = Array.from({ length: 9 }, (_, j) => { const b = el('b', '', term); b.style.background = ['#8e95ff', '#62d6a0', '#f0bf55', '#c9a7ff'][(i + j) % 4]; return b; });
     return { vm, bars, tile: vm.querySelector('.tile'), name: vm.querySelector('.name'), dot: vm.querySelector('.dot') };
