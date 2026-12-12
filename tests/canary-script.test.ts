@@ -4,7 +4,7 @@ import { canaryDue } from '../scripts/canary/due.mjs';
 // @ts-expect-error plain ESM script without types
 import { markdownReport, summarize } from '../scripts/canary/lib.mjs';
 // @ts-expect-error plain ESM script without types
-import { LONG_STEP, REDONE_AFTER_RESUME, SCENARIOS, UNPLACED_AVATAR_CALL, chainReport, findProjectTask, grantTurn2Finding, longStepLine, longStepShortfall, longStepText, resizeFinding } from '../scripts/canary/scenarios.mjs';
+import { LONG_STEP, REDONE_AFTER_RESUME, SCENARIOS, UNPLACED_AVATAR_CALL, chainReport, chainStall, waitsForPerson, findProjectTask, grantTurn2Finding, longStepLine, longStepShortfall, longStepText, resizeFinding } from '../scripts/canary/scenarios.mjs';
 import redoneEvents from './fixtures/canary-resize-redone.json';
 import { CLAUDE_NON_STREAMING_MAX_TOKENS } from '../src/agent/effort.js';
 // @ts-expect-error plain ESM script without types
@@ -110,6 +110,25 @@ describe('the canary report', () => {
     const later = chainReport([...said('PERMISSION=yes CREDENTIAL=yes APP=no'), { role: 'user', text: 'mcp.deepwiki.com is connected.' },
       ...said('PERMISSION=yes CREDENTIAL=yes APP=yes')]);
     expect(later).toMatchObject({ missing: [] });
+  });
+
+  // Deploy run 48942574801 (0af264cd, 2026-12-12): B was at Review for 5 s at 06:42:23 while A passed its request on,
+  // then went on; a stale comment from A made B's agent pause itself for 30 min. The report said only "B waits for a
+  // person: stage review", what it had seen 15 min before, and hid the pause that was the cause.
+  it('names why B has not reported as it stands now, and a person it waited for earlier as earlier', () => {
+    const atReview = { stage: 'review', status: 'waiting', waitingFor: { kind: 'human', audience: ['@creator'] } };
+    const forAgent = { stage: 'do', status: 'waiting', waitingFor: { kind: 'human', audience: ['avatar:task_a'] } };
+    const paused = { stage: 'do', status: 'waiting', waitingFor: { kind: 'timer', detail: 'Waiting 30 min' } };
+    expect(waitsForPerson(atReview)).toBe(true);
+    expect(waitsForPerson(forAgent)).toBe(false);
+    expect(waitsForPerson(paused)).toBe(false);
+    const earlier = 'at 06:42:23 B waited for a person (stage review, status waiting, waiting for human)';
+    const stall = chainStall(paused, earlier);
+    expect(stall).toMatch(/^B's agent paused itself without reporting \(Waiting 30 min\)/);
+    expect(stall).toContain(`; earlier, ${earlier}`);
+    expect(chainStall(atReview, earlier)).toMatch(/^B waits for a person: stage review/);
+    expect(chainStall(atReview, earlier)).not.toContain('earlier');
+    expect(chainStall(forAgent)).toBe('stage do, status waiting, waiting for human');
   });
 
   // Deploy run 47408565074 (staging task task_mx9duube9f3abb80b0, its events trimmed): tavya hibernated the world for

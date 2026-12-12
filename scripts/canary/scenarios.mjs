@@ -60,6 +60,17 @@ export function chainReport(messages) {
   const answer = line.match(CHAIN_REPORT);
   return { line, missing: ['PERMISSION', 'CREDENTIAL', 'APP'].filter((_, index) => answer[index + 1].toLowerCase() !== 'yes') };
 }
+/** B waits for a person: Needs input asking anyone but an agent (an Authorizer, its parent task). */
+export const waitsForPerson = (view) => view?.waitingFor?.kind === 'human'
+  && !(view.waitingFor.audience ?? []).every((who) => String(who).startsWith('avatar:') || String(who).startsWith('task:'));
+/** Why B has not reported, as it stands now; `earlier`, a person's wait B has since left, is named as earlier. Run
+ * 48942574801 reported only a 15-min-old Review and hid the cause: B's agent had paused itself for 30 min. */
+export function chainStall(view, earlier) {
+  const now = view?.waitingFor?.kind === 'timer'
+    ? `B's agent paused itself without reporting (${String(view.waitingFor.detail ?? view.waitingFor.summary ?? 'a timer').slice(0, 160)}): ${describeView(view)}`
+    : waitsForPerson(view) ? `B waits for a person: ${describeView(view)}` : describeView(view);
+  return earlier && !waitsForPerson(view) ? `${now}; earlier, ${earlier}` : now;
+}
 /**
  * grant-turn2's judgement of turn 2's reply. Only a get_credential call that was refused is the grant's fault (#1195);
  * an agent that never called it tested nothing, and is reported as that, not as tavya refusing. Its result is never in
@@ -377,12 +388,11 @@ export const SCENARIOS = [
           // reports again when that decision wakes it. Only one still standing at the deadline fails.
           const report = chainReport(view.messages);
           if (report && !report.missing.length) break;
-          if (view.waitingFor?.kind === 'human' && !(view.waitingFor.audience ?? []).every((who) => String(who).startsWith('avatar:') || String(who).startsWith('task:')))
-            last = `B waits for a person: ${describeView(view)}`;
+          if (waitsForPerson(view)) last = `at ${new Date().toISOString().slice(11, 19)} B waited for a person (${describeView(view)})`;
           if (['failed', 'cancelled'].includes(view.status)) fail(`B ${view.status}: ${describeView(view)}`);
           if (Date.now() > deadline) fail(await stuckBecause(report
-            ? `B does not hold ${report.missing.join(', ')} after 15 min: ${JSON.stringify(report.line.slice(0, 300))}${last ? `; ${last}` : ''}`
-            : `B never reported what it holds (${last || describeView(view)})`));
+            ? `B does not hold ${report.missing.join(', ')} after 15 min: ${JSON.stringify(report.line.slice(0, 300))}; ${chainStall(view, last)}`
+            : `B never reported what it holds (${chainStall(view, last)})`));
           await sleep(10_000);
         }
         const people = [];
