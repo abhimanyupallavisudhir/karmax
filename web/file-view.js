@@ -89,7 +89,7 @@
     const key = SORTS[sort?.key] ? sort.key : 'name';
     const dir = sort?.dir === -1 ? -1 : 1;
     const byName = (a, b) => { const x = label(a), y = label(b); return (collator ? collator.compare(x, y) : 0) || (x < y ? -1 : x > y ? 1 : 0); };
-    const value = (entry) => (key === 'modified' ? entry.modified : key === 'size' && !isFolder(entry) ? entry.size : undefined);
+    const value = (entry) => (key === 'modified' ? entry.modified : key === 'size' && (!isFolder(entry) || entry.sized) ? entry.size : undefined);
     return [...entries].sort((a, b) => {
       const folders = Number(isFolder(b)) - Number(isFolder(a));
       if (folders) return folders;
@@ -135,7 +135,8 @@
       ? `<img class="files-thumb" src="${esc(ctx.raw(where))}" alt="" loading="lazy" decoding="async">` : '';
     const badge = (entry) => entry.mount === 'data' ? '<span class="files-badge" title="Data resource mounted here">data</span>'
       : '';
-    const size = (entry) => entry.size !== undefined && (!isFolder(entry) || entry.mount) ? esc(formatBytes(entry.size)) : '';
+    // A folder's size only when known without summing: a data mount's version, or `sized` (a project's stored data at the organization's Files).
+    const size = (entry) => entry.size !== undefined && (!isFolder(entry) || entry.mount || entry.sized) ? esc(formatBytes(entry.size)) : '';
     const modified = (entry) => entry.modified ? `<time datetime="${esc(new Date(entry.modified).toISOString())}" title="${esc(fullTime(entry.modified))}">${esc(formatModified(entry.modified))}</time>` : '';
     const rowAttrs = (entry, extra = '') => `class="files-row kind-${esc(entry.kind)}${entry.mount ? ` mount-${esc(entry.mount)}` : ''}${extra}" data-name="${esc(entry.name)}"${label(entry) !== entry.name ? ` data-label="${esc(label(entry))}"` : ''} data-kind="${esc(entry.kind)}"${entry.mount ? ` data-mount="${esc(entry.mount)}"` : ''}`;
     const sort = ctx.sort?.key && SORTS[ctx.sort.key] ? ctx.sort : { key: 'name', dir: 1 };

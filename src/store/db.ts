@@ -153,6 +153,9 @@ import { AGENT_STEP_TABLES, AGENT_STEP_TABLE_NAMES, countSteps, countTurns, even
   sqliteStepTriggers, stepOf, turnOf } from './agent-steps.js';
 import { ATTENTION_TABLES, ATTENTION_TABLE_NAMES } from './attention.js';
 import { METRIC_TABLES, METRIC_TABLE_NAMES, METRIC_TASK_TABLE_NAMES } from './metrics.js';
+import { REPOSITORY_USAGE_MARKER, REPOSITORY_USAGE_TABLES, REPOSITORY_USAGE_TABLE_NAMES, attachmentRepositoryBytes,
+  computeRepositoryUsage, countRepositoryFile, dropRepositoryUsage, locationRepositoryBytes, managedRepositoryBytesByAttachment,
+  managedRepositoryBytesByProject } from './repository-usage.js';
 import type { SiteAnalyticsCount, SiteAnalyticsRow, SiteVisitorMark } from '../domain/site-analytics.js';
 
 /** How many dismissals a person's preferences keep (the newest). */
@@ -1604,6 +1607,8 @@ export class Store {
     await this.db.exec(ATTENTION_TABLES);
     // Operational metrics (src/store/metrics.ts): rollups derived from events and usage.
     await this.db.exec(METRIC_TABLES);
+    // Stored bytes per resource repository (src/store/repository-usage.ts): a running total of resource_repository_files.
+    await this.migrateRepositoryUsage();
     await this.migrateBoundedStepKeys();
     if (!(await this.kvGet('migration:auto-computer-size'))) {
       await this.autoSizeStoredDefaults();
@@ -3620,6 +3625,7 @@ export class Store {
       (await this.db.prepare('DELETE FROM world_provider_connections WHERE organizationId=?').run(organizationId));
       (await this.db.prepare('DELETE FROM resource_snapshot_chunks WHERE organizationId=?').run(organizationId));
       (await this.db.prepare('DELETE FROM resource_repository_files WHERE organizationId=?').run(organizationId));
+      (await this.db.prepare('DELETE FROM resource_repository_usage WHERE organizationId=?').run(organizationId));
       (await this.db.prepare('DELETE FROM hosted_repositories WHERE organizationId=?').run(organizationId));
       (await this.db.prepare('DELETE FROM storage_upload_reservations WHERE organizationId=?').run(organizationId));
       (await this.db.prepare('DELETE FROM storage_locations WHERE organizationId=?').run(organizationId));
@@ -9167,37 +9173,51 @@ export class Store {
   async storageLocationUsage(locationId: string): Promise<StorageLocationUsage> {
     const location = (await this.getStorageLocation(locationId));
     if (!location) throw new Error('storage location not found');
+    const retainedBytes = await this.retainedBytesIn(location.organizationId, locationId, location.kind === 'managed');
+    const quotaBytes = (await this.storageLocationQuotaBytes(location));
+    return { locationId, retainedBytes, quotaBytes,
+      ...(quotaBytes == null ? {} : { availableBytes: Math.max(0, quotaBytes - retainedBytes) }) };
+  }
+
+  /** What the organization's managed storage holds against its limit, also
+   * before its location row exists (it is made on first use; a read never
+   * makes it): then what it holds was recorded without a location. */
+  async managedStorageUsage(organizationId: string): Promise<{ retainedBytes: number; quotaBytes?: number }> {
+    const managed = (await this.listStorageLocations(organizationId)).find((location) => location.kind === 'managed');
+    if (managed) return this.storageLocationUsage(managed.id);
+    const quotaBytes = this.hosted ? (await this.organizationEntitlements(organizationId)).storageQuotaBytes ?? undefined : undefined;
+    return { retainedBytes: await this.retainedBytesIn(organizationId, null, true), ...(quotaBytes == null ? {} : { quotaBytes }) };
+  }
+
+  /** Bytes stored in one location of an organization (`null`: managed storage without a location row). */
+  private async retainedBytesIn(organizationId: string, locationId: string | null, managed: boolean): Promise<number> {
     let retainedBytes = Number(((await this.db.prepare(`SELECT COALESCE(SUM(bytes), 0) AS bytes
-      FROM resource_snapshot_chunks WHERE organizationId=? AND storageLocationId=?`)
-      .get(location.organizationId, locationId)) as any)?.bytes ?? 0);
-    // Resource repositories: every file but the locks restic keeps while it works.
-    retainedBytes += Number(((await this.db.prepare(`SELECT COALESCE(SUM(bytes), 0) AS bytes
-      FROM resource_repository_files WHERE organizationId=? AND kind<>'locks'
-      AND (storageLocationId=? OR (storageLocationId IS NULL AND ?=1))`)
-      .get(location.organizationId, locationId, location.kind === 'managed' ? 1 : 0)) as { bytes?: number } | undefined)?.bytes ?? 0);
-    if (location.kind === 'managed') {
+      FROM resource_snapshot_chunks WHERE organizationId=? AND ${locationId == null ? 'storageLocationId IS NULL' : 'storageLocationId=?'}`)
+      .get(...[organizationId, ...(locationId == null ? [] : [locationId])])) as any)?.bytes ?? 0);
+    // Resource repositories: every file but the locks restic keeps while it
+    // works, from their running totals (a few rows, not one per file).
+    retainedBytes += await locationRepositoryBytes(this.db, organizationId, locationId ?? '', managed);
+    if (managed) {
       retainedBytes += Number(((await this.db.prepare('SELECT COALESCE(SUM(bytes), 0) bytes FROM promoted_artifacts WHERE organizationId=?')
-        .get(location.organizationId)) as any)?.bytes ?? 0);
+        .get(organizationId)) as any)?.bytes ?? 0);
       // Repositories tavya hosts (world/hosted-git.ts): their stored packs.
       retainedBytes += Number(((await this.db.prepare('SELECT COALESCE(SUM(bytes), 0) bytes FROM hosted_repositories WHERE organizationId=?')
-        .get(location.organizationId)) as { bytes?: number } | undefined)?.bytes ?? 0);
+        .get(organizationId)) as { bytes?: number } | undefined)?.bytes ?? 0);
       // A checkpoint queued for deletion no longer counts: its object goes with
       // the next lifecycle sweep.
       retainedBytes += Number(((await this.db.prepare(`SELECT COALESCE(SUM(CAST(json_extract(manifest, '$.filesystemDelta.bytes') AS INTEGER)), 0) bytes
         FROM world_checkpoints WHERE projectId IN (SELECT id FROM projects WHERE organizationId=?)
         AND json_extract(manifest, '$.filesystemDelta.storageLocationId') IS NULL
         AND id NOT IN (SELECT substr(k, 15) FROM kv WHERE k LIKE 'checkpoint-gc:%')`)
-        .get(location.organizationId)) as any)?.bytes ?? 0);
+        .get(organizationId)) as any)?.bytes ?? 0);
     }
     // A chunked checkpoint's chunks are counted above; its manifest is counted
     // here, unless it is queued for deletion.
-    retainedBytes += Number(((await this.db.prepare(`SELECT COALESCE(SUM(CAST(json_extract(manifest, '$.filesystemDelta.bytes') AS INTEGER)), 0) bytes
+    if (locationId != null) retainedBytes += Number(((await this.db.prepare(`SELECT COALESCE(SUM(CAST(json_extract(manifest, '$.filesystemDelta.bytes') AS INTEGER)), 0) bytes
       FROM world_checkpoints WHERE json_extract(manifest, '$.filesystemDelta.storageLocationId')=?
       AND id NOT IN (SELECT substr(k, 15) FROM kv WHERE k LIKE 'checkpoint-gc:%')`)
       .get(locationId)) as { bytes?: number } | undefined)?.bytes ?? 0);
-    const quotaBytes = (await this.storageLocationQuotaBytes(location));
-    return { locationId, retainedBytes, quotaBytes,
-      ...(quotaBytes == null ? {} : { availableBytes: Math.max(0, quotaBytes - retainedBytes) }) };
+    return retainedBytes;
   }
 
   async backfillManagedStorageLocation(organizationId: string, locationId: string): Promise<void> {
@@ -9303,12 +9323,43 @@ export class Store {
       .all(attachmentId)) as Array<{ repository: string; kind: string; name: string }>;
   }
 
+  /** Record a repository file and, in the same transaction, add it to its resource's stored total (a retried upload of the same file adds nothing). */
   async recordRepositoryFile(file: { repository: string; attachmentId: string; organizationId: string; storageLocationId?: string;
     kind: string; name: string; bytes: number; content?: string }): Promise<void> {
-    (await this.db.prepare(`INSERT OR IGNORE INTO resource_repository_files
-      (repository, attachmentId, organizationId, storageLocationId, kind, name, bytes, content, createdAt) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-      .run(file.repository, file.attachmentId, file.organizationId, file.storageLocationId ?? null, file.kind, file.name, file.bytes,
-        file.content ?? null, Date.now()));
+    await this.db.transaction(async () => {
+      const inserted = (await this.db.prepare(`INSERT OR IGNORE INTO resource_repository_files
+        (repository, attachmentId, organizationId, storageLocationId, kind, name, bytes, content, createdAt) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        .run(file.repository, file.attachmentId, file.organizationId, file.storageLocationId ?? null, file.kind, file.name, file.bytes,
+          file.content ?? null, Date.now())) as { changes?: number };
+      if (Number(inserted?.changes ?? 0) > 0) await countRepositoryFile(this.db, file, 1);
+    });
+  }
+
+  /** Up (boot): every resource's stored total, computed once from its file rows. */
+  async migrateRepositoryUsage(force = false): Promise<void> {
+    await this.db.exec(REPOSITORY_USAGE_TABLES);
+    await this.db.transaction(async () => {
+      await this.db.lock('store-migration');
+      if (!force && await this.kvGet(REPOSITORY_USAGE_MARKER)) return;
+      await computeRepositoryUsage(this.db);
+      await this.kvSet(REPOSITORY_USAGE_MARKER, String(Date.now()));
+    });
+  }
+
+  /** Down: drop the totals and their marker; the next up (boot) computes them again. */
+  async revertRepositoryUsage(): Promise<void> {
+    await this.db.transaction(async () => {
+      await this.db.lock('store-migration');
+      await dropRepositoryUsage(this.db);
+      await this.kvDelete(REPOSITORY_USAGE_MARKER);
+    });
+  }
+
+  /** Each project's stored data in the organization's managed storage, from the running totals. */
+  async managedRepositoryBytesByProject(organizationId: string): Promise<Map<string, number>> {
+    const managed = ((await this.db.prepare(`SELECT id FROM storage_locations WHERE organizationId=? AND kind='managed'`)
+      .get(organizationId)) as { id?: string } | undefined)?.id ?? null;
+    return managedRepositoryBytesByProject(this.db, organizationId, managed);
   }
 
   /** Every restic repository that was created (has its config). */
@@ -9376,15 +9427,20 @@ export class Store {
    * refreshes a live lock every 5 minutes and counts one 30 minutes old as
    * stale, yet still refuses to work beside it until `restic unlock`. */
   async expireRepositoryLocks(repository: string, before: number): Promise<number> {
+    // Locks never count toward the totals.
     const result = (await this.db.prepare("DELETE FROM resource_repository_files WHERE repository=? AND kind='locks' AND createdAt < ?")
       .run(repository, before)) as { changes?: number };
     return Number(result?.changes ?? 0);
   }
 
   async deleteRepositoryFile(repository: string, kind: string, name: string): Promise<boolean> {
-    const result = (await this.db.prepare('DELETE FROM resource_repository_files WHERE repository=? AND kind=? AND name=?')
-      .run(repository, kind, name)) as { changes?: number };
-    return Number(result?.changes ?? 0) > 0;
+    return this.db.transaction(async () => {
+      const removed = (await this.db.prepare(`DELETE FROM resource_repository_files WHERE repository=? AND kind=? AND name=?
+        RETURNING attachmentId, organizationId, storageLocationId, kind, bytes`).get(repository, kind, name)) as
+        { attachmentId: string; organizationId: string; storageLocationId: string | null; kind: string; bytes: number } | undefined;
+      if (removed) await countRepositoryFile(this.db, removed, -1);
+      return Boolean(removed);
+    });
   }
 
   async releaseResourceChunks(organizationId: string, chunkIds: string[]): Promise<string[]> {
@@ -9814,18 +9870,13 @@ export class Store {
       .map((row) => ({ ...row, bytes: Number(row.bytes), createdAt: Number(row.createdAt), expiresAt: row.expiresAt == null ? undefined : Number(row.expiresAt) }));
     const managed = ((await this.db.prepare(`SELECT id FROM storage_locations WHERE organizationId=? AND kind='managed'`)
       .get(organizationId)) as { id?: string } | undefined)?.id ?? null;
-    const repositoryBytes = new Map(((await this.db.prepare(`SELECT attachmentId, COALESCE(SUM(bytes), 0) AS bytes
-      FROM resource_repository_files WHERE organizationId=? AND kind<>'locks'
-        AND (storageLocationId=? OR storageLocationId IS NULL) GROUP BY attachmentId`)
-      .all(organizationId, managed)) as Array<{ attachmentId: string; bytes: number }>)
-      .map((row) => [String(row.attachmentId), Number(row.bytes)] as const));
+    const repositoryBytes = await managedRepositoryBytesByAttachment(this.db, organizationId, managed);
     return { attachments, repositoryBytes, revisions, checkpoints: checkpoints.filter((checkpoint) => !queued.has(checkpoint.id)), artifacts };
   }
 
   /** What one resource's repository stores, every version deduplicated. */
   async resourceStoredBytes(attachmentId: string): Promise<number> {
-    return Number(((await this.db.prepare(`SELECT COALESCE(SUM(bytes), 0) AS bytes FROM resource_repository_files
-      WHERE attachmentId=? AND kind<>'locks'`).get(attachmentId)) as { bytes?: number } | undefined)?.bytes ?? 0);
+    return attachmentRepositoryBytes(this.db, attachmentId);
   }
 
   /** When an organization's managed storage first exceeded its quota, and which
@@ -13094,6 +13145,7 @@ export class Store {
     (await this.migrateSavedViews(true));
     (await this.migrateSharedSettings(true));
     (await this.migrateSettingsOwnedConfig(true));
+    (await this.migrateRepositoryUsage(true));
   
     });
   }
@@ -13108,7 +13160,7 @@ export async function openStore(sqliteFile: string, databaseUrl?: string,
     const migration = (await importSqliteDatabase(sqliteFile, store.db, 'store', {
       sentinelTable: 'tasks',
       // Counted from the events as they are copied.
-      skipTables: [...AGENT_STEP_TABLE_NAMES, ...TASK_HISTORY_TABLE_NAMES, ...ATTENTION_TABLE_NAMES, ...METRIC_TABLE_NAMES],
+      skipTables: [...AGENT_STEP_TABLE_NAMES, ...TASK_HISTORY_TABLE_NAMES, ...ATTENTION_TABLE_NAMES, ...METRIC_TABLE_NAMES, ...REPOSITORY_USAGE_TABLE_NAMES],
       transformRows: (table, rows) => table === 'organizations'
         ? disambiguateLegacyOrganizationNames(rows as LegacyOrganizationNameRow[])
         : rows,
