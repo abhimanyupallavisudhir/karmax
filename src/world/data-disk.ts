@@ -40,6 +40,24 @@ export function onDemandResource(attachment: ResourceAttachment): boolean {
 }
 
 /**
+ * A project's top-level data made by Files (wiki features/project-files): the
+ * folder resource at the root of its worlds, marked `source.topLevel` when
+ * Files makes it. Its project's worlds always give each checkout a folder of
+ * its own (`layout: 'nested'`), one repository too, so no repository is ever
+ * checked out where that data lives. A root resource made otherwise (in
+ * Settings) keeps whatever layout its worlds had.
+ */
+export function filesTopLevelData(attachment: Pick<ResourceAttachment, 'enabled' | 'source' | 'target'>): boolean {
+  return attachment.enabled !== false && attachment.source.topLevel === true && attachment.target.kind === 'path'
+    && attachment.target.repository === undefined && !attachment.target.path.replace(/^\.\/?/, '').replace(/\/+$/, '');
+}
+
+/** Whether a new world of `projectId` gives every checkout its own folder because of {@link filesTopLevelData}. */
+export async function nestsCheckouts(store: Pick<Store, 'listResourceAttachments'>, projectId: string): Promise<boolean> {
+  return (await store.listResourceAttachments(projectId)).some(filesTopLevelData);
+}
+
+/**
  * What a new world of `projectId` restores at setup, as `materialize` chooses
  * it: every data resource but on-demand ones, at the version `revisions` names
  * (a sub-task's parent's, a fork's, a checkpoint's), else its current one.

@@ -11,7 +11,7 @@ import { materializeGitCredential } from './git-credential.js';
 import { exampleEnvironmentFile, likelySecret, sqliteDatabase } from '../domain/ignored-files.js';
 import { dotenvFile } from '../domain/dotenv.js';
 import { mergeCopies } from './resource-file-merge.js';
-import { FileAccessError, FileNotFoundError, splitPath, type DataPlace, type FileView, type ProjectFiles, type WritePlaces } from './project-files.js';
+import { FileAccessError, FileNotFoundError, holdsOtherPlace, outsidePlaces, placeOf, splitPath, topLevelOpen, type DataPlace, type FileView, type ProjectFiles, type WritePlaces } from './project-files.js';
 
 /**
  * Changing the project's Files (wiki features/project-files): what the file
@@ -86,6 +86,8 @@ export interface FileKeeping {
   create(projectId: string, place: KeptPlace, shape: 'directory' | 'file', source: string): Promise<string>;
   /** `source` kept as a secret at `place` (a .env: each variable). Returns the names stored. */
   secret(projectId: string, place: KeptPlace, source: string): Promise<string[]>;
+  /** The project's top-level data ("Files", empty, on demand): made once, or the one already there. */
+  topLevel?(projectId: string): Promise<DataPlace>;
 }
 
 /** Restoring more than this to change one file takes too long here. */
@@ -132,6 +134,8 @@ export interface UploadPlan {
   why?: string;
   /** Already in data: nothing else is possible. */
   fixed?: true;
+  /** In data, but it looks like credentials: asked about, left out until chosen. */
+  secret?: true;
 }
 
 /** Files at least this large are better kept as data: GitHub refuses 100 MB and warns from 50. */
@@ -140,7 +144,11 @@ export const LARGE_FILE_BYTES = 50 * 1024 * 1024;
 /** The recommendation for one file, from its name, size and whether Git ignores it. Pure. */
 export function planUpload(path: string, size: number, facts: { inData: boolean; ignored: boolean }): UploadPlan {
   const name = path.split('/').pop() ?? path;
-  if (facts.inData) return { path, keep: 'data', why: 'Inside data', fixed: true };
+  // Inside data (a project's top level too) a file that looks like credentials is still never uploaded unasked:
+  // the dialog shows it, left out until its person chooses to upload it.
+  if (facts.inData) return likelySecret(name) && !exampleEnvironmentFile(name)
+    ? { path, keep: 'data', why: dotenvFile(name) ? 'Holds environment variables' : 'Looks like credentials', fixed: true, secret: true }
+    : { path, keep: 'data', why: 'Inside data', fixed: true };
   if (likelySecret(name) && !exampleEnvironmentFile(name)) return { path, keep: 'secret', why: dotenvFile(name) ? 'Holds environment variables' : 'Looks like credentials' };
   if (facts.ignored) return { path, keep: 'data', why: 'Git ignores it' };
   if (size >= LARGE_FILE_BYTES) return { path, keep: 'data', why: 'Over 50 MB' };
@@ -275,9 +283,11 @@ export class ProjectFileChanges {
     if (places.kind === 'world') return items.map((item) => ({ path: item.path, keep: 'git' }));
     const valid = items.filter((item) => { try { return splitPath(item.path).length > 0; } catch { return false; } });
     const ignored = await this.deps.files.gitIgnored(projectId, view, valid.map((item) => item.path)).catch(() => new Set<string>());
+    const open = Boolean(this.deps.keeping?.topLevel) && topLevelOpen(places);
     return valid.map((item) => {
       const segments = splitPath(item.path);
-      const inData = places.mounts.some((mount) => startsWith(segments, mount.segments));
+      // At the top level of a project that can hold files there, a file becomes its top-level data.
+      const inData = Boolean(placeOf(segments, places.mounts, places.checkouts).mount) || (open && outsidePlaces(segments, places));
       return planUpload(segments.join('/'), Number(item.size) || 0, { inData, ignored: ignored.has(item.path) });
     });
   }
@@ -363,16 +373,28 @@ export class ProjectFileChanges {
 
   private async applyToBranches(projectId: string, view: FileView, places: Extract<WritePlaces, { kind: 'branch' }>, changes: LocalChange[],
     author: FileChangeAuthor, scratch: string, options: ApplyOptions): Promise<FileChangeResult> {
+    // The first file or folder at the top level of a project with no data there makes it (wiki features/project-files),
+    // for whoever may add data in Settings; anyone else gets the answer they always got.
+    const paths = changes.flatMap((change) => 'path' in change ? [change.path] : [change.from, change.to]);
+    if (this.deps.keeping?.topLevel && topLevelOpen(places) && paths.some((value) => { try { return outsidePlaces(splitPath(value), places); } catch { return false; } })
+      && (!options.mayKeep || await options.mayKeep())) {
+      const top = await this.deps.keeping.topLevel(projectId);
+      places = { ...places, mounts: [...places.mounts.filter((mount) => mount.id !== top.id), top] };
+    }
     const byRepository = new Map<GitPlace, IndexOp[]>();
     const byData = new Map<DataPlace, DataOp[]>();
     const created = new Map<string, { place: GitPlace; inside: string; files: Array<{ rel: string; source: string }>; shape: 'directory' | 'file' }>();
     const secrets: Array<{ place: GitPlace; inside: string; source: string }> = [];
     const where = (value: string): { kind: 'git'; place: GitPlace; inside: string } | { kind: 'data'; mount: DataPlace; inside: string } => {
       const segments = splitPath(value);
-      const mount = places.mounts.filter((candidate) => startsWith(segments, candidate.segments)).sort((a, b) => b.segments.length - a.segments.length)[0];
-      if (mount) return { kind: 'data', mount, inside: segments.slice(mount.segments.length).join('/') };
-      const place = places.checkouts.filter((candidate) => startsWith(segments, candidate.segments) && segments.length > candidate.segments.length)
-        .sort((a, b) => b.segments.length - a.segments.length)[0];
+      // The deepest place holding it: data at the project root holds all but what lies in a repository or deeper data.
+      const { mount, checkout } = placeOf(segments, places.mounts, places.checkouts);
+      if (mount) {
+        if (holdsOtherPlace(segments, [...places.mounts, ...places.checkouts], mount))
+          throw new FileAccessError(`${segments.join('/') || 'This folder'} holds a repository or other data: change those in Settings.`);
+        return { kind: 'data', mount, inside: segments.slice(mount.segments.length).join('/') };
+      }
+      const place = checkout && segments.length > checkout.segments.length ? checkout : undefined;
       if (!place) throw new FileAccessError(segments.length && places.checkouts.some((candidate) => candidate.segments.join('/') === segments.join('/'))
         ? 'A repository’s own folder can’t be changed here.' : 'Only files inside a repository can be changed here.');
       const inside = segments.slice(place.segments.length);
@@ -724,16 +746,11 @@ function sameSource(places: WritePlaces, from: string, to: string): boolean {
   const owner = (value: string) => {
     let segments: string[];
     try { segments = splitPath(value); } catch { return undefined; }
-    const mount = places.mounts.filter((candidate) => startsWith(segments, candidate.segments)).sort((a, b) => b.segments.length - a.segments.length)[0];
-    if (mount) return mount;
-    return places.checkouts.filter((candidate) => startsWith(segments, candidate.segments)).sort((a, b) => b.segments.length - a.segments.length)[0];
+    const { mount, checkout } = placeOf(segments, places.mounts, places.checkouts);
+    return mount ?? checkout;
   };
   const source = owner(from);
   return Boolean(source && source === owner(to));
-}
-
-function startsWith(segments: string[], prefix: string[]): boolean {
-  return prefix.length <= segments.length && prefix.every((segment, index) => segments[index] === segment);
 }
 
 function joinPath(...values: string[]): string {
