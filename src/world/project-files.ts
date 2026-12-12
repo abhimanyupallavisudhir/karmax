@@ -124,7 +124,10 @@ export interface FileSearchResult {
   view?: FileViewInfo;
 }
 
-export interface OpenedFile { node: FileNode; size: number; stream: Readable; done: Promise<void>; stop: () => void }
+export interface OpenedFile { node: FileNode; size: number; stream: Readable; done: Promise<void>; stop: () => void;
+  /** Bytes `start`..`end` (inclusive) alone, without reading what is before
+   * them: data files read natively (a seek in a video, a PDF's range loading). */
+  range?: (start: number, end: number) => Promise<{ stream: Readable; done: Promise<void>; stop: () => void }> }
 
 /** Where a path stands in its repository's branch tasks start from (`repositoryPresence`). */
 export type RepositoryPresence = { state: 'present'; size?: number } | { state: 'deleted' | 'untracked' };
@@ -1144,8 +1147,8 @@ export class ProjectFiles {
     if (!version) throw new FileNotFoundError(`Nothing at ${display}`);
     const snapshot = version.snapshotOf(mount.shape === 'file' ? [] : inside)!;
     const file = mount.shape === 'file' ? (await this.onlyFile(version.repository, snapshot))!.name : inside.join('/');
-    const opened = await this.deps.resources!.restic.open(version.repository, snapshot, file);
-    return consume({ node, size: node.size ?? 0, ...opened });
+    const { stream, done, stop, range } = await this.deps.resources!.restic.open(version.repository, snapshot, file);
+    return consume({ node, size: node.size ?? 0, stream, done, stop, ...(range ? { range } : {}) });
   }
 }
 
