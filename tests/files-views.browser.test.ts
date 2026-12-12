@@ -13,7 +13,7 @@ import { projectFilesFixture } from './helpers/project-files-fixture.js';
 // viewer stepping through them, and a phone. Screens land in
 // design/files/views-*.png when SHOTS=1.
 
-declare const document: any, localStorage: any, getComputedStyle: any;
+declare const document: any, localStorage: any, getComputedStyle: any, window: any;
 
 const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
@@ -155,7 +155,7 @@ it('switches between List, Grid and Photos per folder, moves through tiles with 
     await page.keyboard.press('ArrowUp');
     await page.keyboard.press('ArrowLeft');
     expect(await page.evaluate(() => document.activeElement.closest('.files-row')?.dataset.name)).toBe(order[0]);
-    await page.keyboard.press(' ');
+    await page.keyboard.press('Shift+Space');
     const mod = process.platform === 'darwin' ? 'Meta' : 'Control';
     await page.locator(`.files-tile[data-name="${order[2]}"] .files-link`).click({ modifiers: [mod] });
     expect(await page.locator('.files-tile.selected').count()).toBe(2);
@@ -254,3 +254,403 @@ it('keeps Name and Modified on a phone', async () => {
   });
   expect(errors).toEqual([]);
 });
+
+// The keyboard (wiki features/project-files § Keyboard): the same keys in List,
+// Grid and Photos, on a project's Files and the organization's, all in the
+// command registry. Screens: design/files/keys-*.png when SHOTS=1.
+it('moves, jumps, selects, previews, filters and opens with the keyboard in List, Grid and Photos', async () => {
+  const f = await viewsFixture();
+  commitAt(f.site.work, f.site.bare, Date.now() + 2000, {
+    ...Object.fromEntries(Array.from({ length: 60 }, (_, i) => [`docs/long/f-${String(i + 1).padStart(2, '0')}.txt`, `${i}\n`])),
+    // A name for each of the letters that were shortcuts, and two with a capital inside.
+    ...Object.fromEntries(['ted', 'fred', 'uma', 'eve', 'nina', 'gus', 'my Thesis', 'my notes'].map((name) => [`docs/names/${name}.txt`, `${name}\n`])),
+  });
+  const { page, errors, step, context } = await openConsole(browser, { viewport: { width: 1280, height: 820 } });
+  cleanups.push(() => context.close());
+  const focused = () => page.evaluate(() => document.activeElement?.closest?.('#files-body .files-row')?.dataset.name ?? null);
+  const focusIs = (name: string) => page.waitForFunction((n) => document.activeElement?.closest?.('#files-body .files-row')?.dataset.name === n, name);
+  const selected = () => page.locator('#files-body .files-row.selected').evaluateAll((rows: any[]) => rows.map((row) => row.dataset.name));
+  const shown = () => page.locator('#files-body .files-row:not([hidden])').evaluateAll((rows: any[]) => rows.map((row) => row.dataset.name));
+  const site = async () => {
+    await page.goto(`${f.server.url}/personal/site-builder/files/site`);
+    await page.locator('.files-row[data-name="README.md"]').waitFor();
+  };
+
+  await step('List: ↓ from nothing focuses the first row; End, Home; PageDown and PageUp move by a screen', async () => {
+    await site();
+    await page.evaluate(() => document.activeElement?.blur());
+    await page.keyboard.press('ArrowDown');
+    expect(await focused()).toBe('data');
+    await page.keyboard.press('End');
+    expect(await focused()).toBe('README.md');
+    await page.keyboard.press('Home');
+    expect(await focused()).toBe('data');
+    // The focus shows.
+    expect(await page.evaluate(() => getComputedStyle(document.activeElement).outlineStyle)).not.toBe('none');
+    await page.goto(`${f.server.url}/personal/site-builder/files/site/docs/long`);
+    await page.locator('.files-row[data-name="f-60.txt"]').waitFor();
+    await page.keyboard.press('Home');
+    expect(await focused()).toBe('f-01.txt');
+    await page.keyboard.press('PageDown');
+    const after = Number((await focused())!.slice(2, 4));
+    expect(after).toBeGreaterThan(8);
+    expect(after).toBeLessThan(60);
+    await page.keyboard.press('PageUp');
+    expect(await focused()).toBe('f-01.txt');
+  });
+
+  await step('typing a name jumps to it; a pause starts afresh; the same letter again goes on to the next', async () => {
+    await site();
+    await page.keyboard.press('ArrowDown');
+    await page.keyboard.type('re');
+    expect(await focused()).toBe('README.md');
+    await page.waitForTimeout(1200);
+    await page.keyboard.type('s');
+    expect(await focused()).toBe('src');
+    await page.waitForTimeout(1200);
+    await page.keyboard.type('l');
+    expect(await focused()).toBe('link-to-app');
+    await page.keyboard.type('l');
+    expect(await focused()).toBe('logo.bin');
+    await page.waitForTimeout(1200);
+  });
+
+  // Nothing opened over the page: no dialog, menu, form, palette or typed path.
+  const quiet = async () => {
+    expect(await page.locator('dialog[open], .files-menu, #files-path-input').count()).toBe(0);
+    expect(await page.evaluate(() => document.querySelector('#modal-root')!.childElementCount + document.querySelector('#overlay-root')!.childElementCount)).toBe(0);
+  };
+  await step('(a) in the list, plain t f u e n g type a name and never fire a command, whether or not a name starts so', async () => {
+    const starts: Record<string, string> = { t: 'ted.txt', f: 'fred.txt', u: 'uma.txt', e: 'eve.txt', n: 'nina.txt', g: 'gus.txt' };
+    for (const folder of ['site', 'site/docs/names']) {
+      await page.goto(`${f.server.url}/personal/site-builder/files/${folder}`);
+      await page.locator('#files-body .files-row').first().waitFor();
+      const url = page.url();
+      await page.keyboard.press('ArrowDown');
+      const first = await focused();
+      for (const key of Object.keys(starts)) {
+        await page.waitForTimeout(1100);
+        await page.keyboard.press(key);
+        await page.keyboard.press('l'); // g then l was "type a path"
+        await page.waitForTimeout(150);
+        await quiet();
+        expect(page.url()).toBe(url);
+        // Where no name starts so, nothing moves.
+        expect(await focused()).toBe(folder === 'site' ? first : starts[key]);
+      }
+    }
+  });
+
+  await step('(b) Shift+T starting a run is New file; in the middle of a name it types on', async () => {
+    await page.waitForTimeout(1100);
+    await page.keyboard.press('Shift+T');
+    const prompt = page.locator('dialog.text-prompt');
+    await prompt.waitFor();
+    expect(await prompt.getAttribute('aria-label')).toBe('New file');
+    await page.waitForTimeout(1100);
+    await page.keyboard.press('Escape');
+    await prompt.waitFor({ state: 'detached' });
+    await page.waitForTimeout(1100);
+    await page.keyboard.type('my T');
+    expect(await focused()).toBe('my Thesis.txt');
+    await quiet();
+  });
+
+  await step('the ? panel lists the Files keys and says how the list takes letters', async () => {
+    await site();
+    await page.locator('.files-row[data-name="logo.bin"] .files-link').focus();
+    await page.keyboard.press('?');
+    const help = page.locator('.help-panel');
+    await help.waitFor();
+    const section = help.locator('.help-section', { has: page.locator('.section-h', { hasText: /^Files$/ }) });
+    const files = await section.innerText();
+    for (const said of ['In the file list, letters jump to names. Esc or Tab leaves it.', 'From the list, Shift commands open after a short pause.', 'Shift+letter starts a command; mid-name it keeps typing',
+      'Jump to a name', 'Preview', 'Filter this folder', 'Select as you go', 'Next / previous file', 'Back / forward', 'Artifacts'])
+      expect(files).toContain(said);
+    if (shots) {
+      // The whole panel at once: a tall window.
+      await page.setViewportSize({ width: 1280, height: 1500 });
+      await help.screenshot({ path: path.join(shots, 'views-keys-help.png') });
+      await page.setViewportSize({ width: 1280, height: 820 });
+    }
+    await page.keyboard.press('Escape');
+    await help.waitFor({ state: 'detached' });
+  });
+
+  await step('→ opens a folder and ← comes back to it; Enter opens; Backspace goes up; Alt+← and Alt+→ go back and forward', async () => {
+    await page.locator('.files-row[data-name="logo.bin"] .files-link').focus();
+    await page.keyboard.type('sr');
+    await page.keyboard.press('ArrowRight');
+    await page.waitForURL(/\/files\/site\/src$/);
+    await page.locator('.files-row[data-name="app.ts"]').waitFor();
+    await page.keyboard.press('ArrowLeft');
+    await page.waitForURL(/\/files\/site$/);
+    await focusIs('src');
+    await page.waitForTimeout(1200);
+    await page.keyboard.type('do');
+    await page.keyboard.press('Enter');
+    await page.waitForURL(/\/files\/site\/docs$/);
+    await page.locator('.files-row[data-name="guide.md"]').waitFor();
+    await page.keyboard.press('Backspace');
+    await page.waitForURL(/\/files\/site$/);
+    await focusIs('docs');
+    await page.keyboard.press('Alt+ArrowLeft');
+    await page.waitForURL(/\/files\/site\/docs$/);
+    await page.locator('.files-row[data-name="guide.md"]').waitFor();
+    await page.keyboard.press('Alt+ArrowRight');
+    await page.waitForURL(/\/files\/site$/);
+    await focusIs('docs');
+  });
+
+  await step('Shift+arrows select from an anchor; Shift+Space toggles a row; ⌘A all; Esc clears and keeps the focus', async () => {
+    const mod = process.platform === 'darwin' ? 'Meta' : 'Control';
+    await page.keyboard.press('Home');
+    await page.keyboard.press('Shift+ArrowDown');
+    await page.keyboard.press('Shift+ArrowDown');
+    expect(await selected()).toEqual(['data', 'docs', 'photos']);
+    await page.keyboard.press('Shift+ArrowUp');
+    expect(await selected()).toEqual(['data', 'docs']);
+    expect(await focused()).toBe('docs');
+    await page.keyboard.press('Escape');
+    expect(await selected()).toEqual([]);
+    expect(await focused()).toBe('docs');
+    await page.keyboard.press('Shift+End');
+    expect(await selected()).toEqual(['docs', 'photos', 'src', 'link-to-app', 'logo.bin', 'README.md']);
+    expect(await focused()).toBe('README.md');
+    await page.keyboard.press('Escape');
+    await page.keyboard.press('Shift+Space');
+    expect(await selected()).toEqual(['README.md']);
+    await page.keyboard.press('ArrowUp');
+    await page.keyboard.press('Shift+Space');
+    expect(await selected()).toEqual(['logo.bin', 'README.md']);
+    await page.keyboard.press('Shift+Space');
+    expect(await selected()).toEqual(['README.md']);
+    await page.keyboard.press(`${mod}+a`);
+    expect((await selected()).length).toBe(7);
+    await shoot(page, 'keys-selection');
+    await page.keyboard.press('Escape');
+    expect(await selected()).toEqual([]);
+    // With nothing to clear, Esc leaves the list (never up a folder); ↓ comes back in.
+    await page.keyboard.press('Escape');
+    expect(await focused()).toBe(null);
+    expect(new URL(page.url()).pathname).toMatch(/\/files\/site$/);
+    await page.keyboard.press('ArrowDown');
+    expect(await focused()).not.toBe(null);
+  });
+
+  await step('Space previews the focused file; ← → step through the folder’s files; Esc (or Space) returns with the last one focused', async () => {
+    await page.keyboard.type('rea');
+    expect(await focused()).toBe('README.md');
+    // Inside a run Space types on ("my file"): no preview, nothing moves.
+    await page.keyboard.press('Space');
+    await page.waitForTimeout(200);
+    expect(await page.locator('dialog .artifact-reader-name').count()).toBe(0);
+    expect(await focused()).toBe('README.md');
+    await page.waitForTimeout(1100);
+    await page.keyboard.press('Space');
+    const viewer = page.locator('dialog .artifact-reader-name');
+    await viewer.waitFor();
+    expect(await viewer.innerText()).toBe('README.md');
+    await page.locator('dialog .artifact-reader-content h1', { hasText: 'Site, changed last' }).first().waitFor();
+    await page.keyboard.press('ArrowLeft');
+    await page.waitForFunction(() => document.querySelector('dialog .artifact-reader-name')?.textContent === 'logo.bin');
+    await page.keyboard.press('Escape');
+    await viewer.waitFor({ state: 'detached' });
+    await focusIs('logo.bin');
+    await page.waitForTimeout(1200);
+    await page.keyboard.press('Space');
+    await viewer.waitFor();
+    await page.keyboard.press('Space');
+    await viewer.waitFor({ state: 'detached' });
+    await focusIs('logo.bin');
+  });
+
+  await step('/ filters the folder by name; ↓ goes into what is left; Esc shows everything again', async () => {
+    await page.keyboard.press('/');
+    const input = page.locator('#files-filter-input');
+    await input.waitFor();
+    expect(await page.evaluate(() => document.activeElement?.id)).toBe('files-filter-input');
+    await input.type('o');
+    expect(await shown()).toEqual(['docs', 'photos', 'link-to-app', 'logo.bin']);
+    await input.type('g');
+    expect(await shown()).toEqual(['logo.bin']);
+    await shoot(page, 'keys-filter');
+    await page.keyboard.press('ArrowDown');
+    expect(await focused()).toBe('logo.bin');
+    await page.keyboard.press('Escape');
+    expect((await shown()).length).toBe(7);
+    expect(await page.locator('#files-filter-input').count()).toBe(0);
+    expect(await focused()).toBe('logo.bin');
+    // Still on this page: / filtered rather than searching tasks.
+    expect(new URL(page.url()).pathname).toMatch(/\/files\/site$/);
+  });
+
+  await step('Grid: the arrows go by the rendered columns; Home, End and typing a name', async () => {
+    await page.goto(`${f.server.url}/personal/site-builder/files/site/photos`);
+    await page.locator('.files-row[data-name="notes.txt"]').waitFor();
+    await page.locator('#files-layout [data-layout="grid"]').click();
+    const tiles = page.locator('#files-body .files-tile');
+    await tiles.first().waitFor();
+    const order = await names(page);
+    const columns = await tiles.evaluateAll((all: any[]) => all.filter((tile) => tile.offsetTop === all[0].offsetTop).length);
+    await page.keyboard.press('ArrowDown');
+    expect(await focused()).toBe(order[0]);
+    await page.keyboard.press('ArrowDown');
+    expect(await focused()).toBe(order[columns]);
+    await page.keyboard.press('ArrowRight');
+    expect(await focused()).toBe(order[columns + 1]);
+    await page.keyboard.press('End');
+    expect(await focused()).toBe(order.at(-1));
+    await page.keyboard.press('Home');
+    expect(await focused()).toBe(order[0]);
+    await page.keyboard.type('no');
+    expect(await focused()).toBe('notes.txt');
+    await shoot(page, 'keys-grid');
+  });
+
+  await step('Photos: the arrows move between photos; Enter opens the viewer; Esc returns to the photo shown last', async () => {
+    await page.locator('#files-layout [data-layout="photos"]').click();
+    await page.locator('.files-photos .files-tile').first().waitFor();
+    await page.keyboard.press('Home');
+    expect(await focused()).toBe('new-1.svg');
+    await page.keyboard.press('ArrowRight');
+    expect(await focused()).toBe('new-2.svg');
+    await page.keyboard.press('Enter');
+    const viewer = page.locator('dialog .artifact-reader-name');
+    await viewer.waitFor();
+    expect(await viewer.innerText()).toBe('new-2.svg');
+    await page.keyboard.press('ArrowRight');
+    await page.waitForFunction(() => document.querySelector('dialog .artifact-reader-name')?.textContent === 'new-3.svg');
+    await page.keyboard.press('Escape');
+    await viewer.waitFor({ state: 'detached' });
+    await focusIs('new-3.svg');
+  });
+
+  await step('a file: j/k and →/← go to the next and previous file of its folder; Esc goes back with it focused', async () => {
+    await page.goto(`${f.server.url}/personal/site-builder/files/site/photos/mid-1.svg`);
+    await page.locator('#files-body .files-image img').waitFor();
+    await page.keyboard.press('j');
+    await page.waitForURL(/\/photos\/mid-2\.svg$/);
+    await page.locator('#files-body .files-image img[src*="mid-2.svg"]').waitFor();
+    await page.keyboard.press('k');
+    await page.waitForURL(/\/photos\/mid-1\.svg$/);
+    await page.locator('#files-body .files-image img[src*="mid-1.svg"]').waitFor();
+    await page.keyboard.press('ArrowRight');
+    await page.waitForURL(/\/photos\/mid-2\.svg$/);
+    await page.locator('#files-body .files-image img[src*="mid-2.svg"]').waitFor();
+    await page.keyboard.press('Escape');
+    await page.waitForURL(/\/files\/site\/photos$/);
+    await focusIs('mid-2.svg');
+  });
+
+  await step('(c) Tab and Esc leave the list; then n and g a work', async () => {
+    expect(await focused()).toBe('mid-2.svg');
+    await page.keyboard.press('Tab');
+    expect(await focused()).toBe(null);
+    // One row is the list's tab stop: Tab went past the rest.
+    expect(await page.locator('#files-body .files-link[tabindex="0"]').count()).toBe(1);
+    await page.locator('.files-row[data-name="mid-2.svg"] .files-link').focus();
+    await page.keyboard.press('Escape');
+    expect(await focused()).toBe(null);
+    await page.keyboard.press('n');
+    await page.waitForFunction(() => document.querySelector('#modal-root')!.childElementCount + document.querySelector('#overlay-root')!.childElementCount > 0);
+    await page.keyboard.press('Escape');
+    await page.waitForFunction(() => document.querySelector('#modal-root')!.childElementCount + document.querySelector('#overlay-root')!.childElementCount === 0);
+    await page.evaluate(() => document.activeElement?.blur());
+    await page.keyboard.press('g');
+    await page.keyboard.press('a');
+    await page.waitForURL(/\/site-builder\/files$/);
+    await page.locator('.toast', { hasText: 'No artifacts here yet' }).waitFor();
+  });
+
+  await step('the organization’s Files: the same keys over its projects', async () => {
+    await page.locator('#rail-files').click();
+    await page.locator('.files-row[data-name="site-builder"]').waitFor();
+    await page.evaluate(() => document.activeElement?.blur());
+    await page.keyboard.press('ArrowDown');
+    await page.keyboard.type('si');
+    expect(await focused()).toBe('site-builder');
+    await page.keyboard.press('ArrowRight');
+    await page.locator('.files-row[data-name="site-wiki"]').waitFor();
+    await page.keyboard.press('ArrowLeft');
+    await page.locator('#files-body .files-row[data-name="site-builder"]').waitFor();
+    await focusIs('site-builder');
+    await shoot(page, 'keys-org');
+  });
+  expect(errors).toEqual([]);
+}, 120_000);
+
+// A large folder answers every key at once (#1342's review): a camera folder
+// of 20k photos is ordinary. What the keys' own script costs is held under
+// 100 ms; the frame after it is the browser drawing a folder whose every row is
+// in the page, measured beside a bare focus change for comparison.
+it('keeps ↓, a typed letter and a / filter keystroke cheap in a 20k-row folder', async () => {
+  const f = await viewsFixture();
+  const { page, errors, step, context } = await openConsole(browser, { viewport: { width: 1280, height: 820 } });
+  cleanups.push(() => context.close());
+  const ROWS = 20_000;
+  await page.route(/\/api\/projects\/[^/]+\/files\?path=site(&|$)/, async (route) => {
+    const response = await route.fetch();
+    const node = await response.json();
+    node.entries = Array.from({ length: ROWS }, (_, i) => ({ name: `img_${String(i).padStart(5, '0')}.jpg`, kind: 'file', size: 2_000_000 + i, modified: Date.now() - i * 60_000 }));
+    delete node.modifiedPending;
+    await route.fulfill({ response, json: node });
+  });
+  // One key: the script its keydown and input run (capture to bubble), and the time to the frame after.
+  const timed = async (key: string) => {
+    await page.evaluate(() => {
+      const w = window as any;
+      w.keyCost = null;
+      let script = 0, began = 0, started = 0;
+      const open = () => { began = performance.now(); started ||= began; };
+      const close = () => { script += performance.now() - began; };
+      for (const type of ['keydown', 'input']) {
+        document.addEventListener(type, open, { capture: true });
+        window.addEventListener(type, close);
+      }
+      document.addEventListener('keyup', () => window.requestAnimationFrame(() => setTimeout(() => {
+        w.keyCost = { script, frame: performance.now() - started };
+        for (const type of ['keydown', 'input']) { document.removeEventListener(type, open, { capture: true }); window.removeEventListener(type, close); }
+      })), { capture: true, once: true });
+    });
+    await page.keyboard.press(key);
+    await page.waitForFunction(() => (window as any).keyCost !== null, null, { timeout: 30_000 });
+    return page.evaluate(() => (window as any).keyCost as { script: number; frame: number });
+  };
+  const focused = () => page.evaluate(() => document.activeElement?.closest?.('#files-body .files-row')?.dataset.name ?? null);
+  const cost: Record<string, { script: number; frame: number }> = {};
+
+  await step(`${ROWS} rows`, async () => {
+    await page.goto(`${f.server.url}/personal/site-builder/files/site`);
+    await page.locator(`.files-row[data-name="img_${ROWS - 1}.jpg"]`).waitFor({ state: 'attached', timeout: 60_000 });
+    await page.keyboard.press('ArrowDown');
+    await page.waitForTimeout(1100);
+  });
+  await step('↓ moves', async () => {
+    cost.down = await timed('ArrowDown');
+    expect(await focused()).toBe('img_00001.jpg');
+  });
+  await step('a typed letter jumps', async () => {
+    await page.keyboard.press('End');
+    await page.waitForTimeout(1100);
+    cost.typeAhead = await timed('i');
+    expect(await focused()).toBe('img_00000.jpg');
+  });
+  await step('a / filter keystroke narrows the rows', async () => {
+    await page.waitForTimeout(1100);
+    await page.keyboard.press('/');
+    await page.locator('#files-filter-input').waitFor();
+    cost.filter = await timed('7');
+    expect(await page.locator('#files-filter-count').innerText()).toMatch(/ of 20000$/);
+  });
+  const floor = await page.evaluate(() => new Promise<number>((done) => {
+    const links = document.querySelectorAll('#files-body .files-row:not([hidden]) .files-link') as any;
+    const started = performance.now();
+    links[3].focus();
+    window.requestAnimationFrame(() => setTimeout(() => done(performance.now() - started)));
+  }));
+  // On stdout itself: a passing test's console output is not shown.
+  process.stdout.write(`\nFiles keys at ${ROWS} rows (ms): ${JSON.stringify(Object.fromEntries(Object.entries(cost).map(([k, v]) => [k, { script: Math.round(v.script), frame: Math.round(v.frame) }])))} · a bare focus change: ${Math.round(floor)}\n`);
+  for (const [key, { script }] of Object.entries(cost)) expect(script, `${key}: its script`).toBeLessThan(100);
+  expect(errors).toEqual([]);
+}, 180_000);

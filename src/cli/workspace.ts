@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { CliError, EXIT } from './util.js';
+import { elsewhere, type OtherPlaces } from '../domain/other-places.js';
 
 /** What the server describes (GET /api/{projects,tasks}/:id/workspace). */
 export interface Manifest {
@@ -154,8 +155,8 @@ export class Workspace {
   }
 }
 
-/** Every file under `target` (or `target` itself), by `/`-path relative to it. */
-export function fingerprint(target: string): Fingerprint {
+/** Every file under `target` (or `target` itself), by `/`-path relative to it; never those of `others` (other places in its folder). */
+export function fingerprint(target: string, others?: OtherPlaces): Fingerprint {
   const result: Fingerprint = {};
   let stat: fs.Stats;
   try { stat = fs.statSync(target); } catch { return result; }
@@ -165,6 +166,7 @@ export function fingerprint(target: string): Fingerprint {
       if (!prefix && (entry.name === '.git' || entry.name === '.karmax-injection')) continue;
       const full = path.join(dir, entry.name);
       const relative = prefix ? `${prefix}/${entry.name}` : entry.name;
+      if (elsewhere(others, relative)) continue;
       if (entry.isDirectory()) walk(full, relative);
       else if (entry.isFile() || entry.isSymbolicLink()) {
         const info = fs.statSync(full, { throwIfNoEntry: false });

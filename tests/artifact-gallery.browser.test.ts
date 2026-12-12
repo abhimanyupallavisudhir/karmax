@@ -27,7 +27,7 @@ it('shows what Reviews attached under the project’s files, and opens each in t
 
   await step('the project tabs say Settings; its page says Project settings', async () => {
     await page.goto(`${f.server.url}/projects/site-builder/files`);
-    await page.locator('.files-row', { hasText: 'site-wiki' }).waitFor();
+    await page.locator('.files-row[data-name="site-wiki"]').waitFor();
     expect(await page.locator('.tabs .tab').allInnerTexts()).toEqual(['Tasks', 'Queues', 'Files', 'Wiki', 'Settings']);
     await page.locator('.tab', { hasText: 'Settings' }).click();
     await page.locator('.settings-header', { hasText: 'Project settings' }).waitFor();
@@ -151,7 +151,7 @@ it('gives the organization one Files page: a folder per project, and every proje
     await page.locator('.files-row', { hasText: 'site-builder' }).waitFor();
     expect(await rows()).toEqual(['site-builder']);
     expect(await page.locator('.tabs').count()).toBe(0);
-    expect(await page.locator('h1').innerText()).toBe('Organization files');
+    expect(await page.locator('h1').innerText()).toBe('Files');
     await page.locator('#files-artifacts .gallery-tile').first().waitFor();
     expect(await page.locator('#files-artifacts .gallery-tile').count()).toBe(5);
     // Across projects each tile names its project too.
@@ -164,8 +164,8 @@ it('gives the organization one Files page: a folder per project, and every proje
   await step('a project’s folder holds its repositories, wiki and data, under the organization', async () => {
     await page.locator('.files-link', { hasText: 'site-builder' }).click();
     await page.waitForURL(`${f.server.url}${root}/site-builder`);
-    await page.locator('.files-row', { hasText: 'site-wiki' }).waitFor();
-    expect(await rows()).toEqual(['site', 'site-wiki']);
+    await page.locator('.files-row[data-name="site-wiki"]').waitFor();
+    expect(await rows()).toEqual(['site', 'Wiki']);
     expect(await page.locator('.files-crumb').allInnerTexts()).toEqual([root.split('/')[1], 'site-builder']);
     await page.locator('.files-link', { hasText: /^site$/ }).click();
     await page.waitForURL(`${f.server.url}${root}/site-builder/site`);

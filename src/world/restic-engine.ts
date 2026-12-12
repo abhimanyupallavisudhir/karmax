@@ -194,6 +194,8 @@ export interface ResticPlace {
   /** Save only these entries of the directory (an on-demand resource's part),
    * so the snapshot's root holds just them. */
   entries?: string[];
+  /** Paths inside it (relative to `path`) that are not saved: other places within the resource's folder. */
+  exclude?: string[];
 }
 
 export interface ResticRunOptions {
@@ -321,7 +323,8 @@ export class ResticResources {
     const superseded: string[] = [];
     let parent = options.parent;
     // Files its `.tavyamerge` says to skip are never saved (resource-policy.ts).
-    const exclude = place.entries ? [] : skipExcludes(await readPolicies(place.world, place), place.path);
+    const exclude = [...(place.entries ? [] : skipExcludes(await readPolicies(place.world, place), place.path)),
+      ...(place.exclude ?? []).map((relative) => exactPattern(path.posix.join(place.path, relative)))];
     for (let round = 0; round < SETTLE_ROUNDS; round++) {
       let summary: ResticCapture & { changed: boolean };
       try { summary = await this.backupOnce(place, attachment, { ...options, parent, exclude, key: `${options.key}:${round}` }); }
@@ -1572,6 +1575,11 @@ function chunks<T>(items: T[], size: number): T[][] {
   const out: T[][] = [];
   for (let i = 0; i < items.length; i += size) out.push(items.slice(i, i + size));
   return out;
+}
+
+/** A restic `--exclude` matching exactly the absolute path `file` (glob characters escaped). */
+function exactPattern(file: string): string {
+  return file.replace(/[\\*?[]/g, (c) => `\\${c}`);
 }
 
 function patternList(files: string[]): string {

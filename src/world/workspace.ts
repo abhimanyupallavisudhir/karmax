@@ -2,6 +2,7 @@ import path from 'node:path';
 import type { Store } from '../store/db.js';
 import type { ResourceAttachment, WorldLocation } from '../domain/types.js';
 import { credentialResource, snapshotResource } from '../domain/resource-drivers.js';
+import { filesTopLevelData } from './data-disk.js';
 import { ProjectEnvironment } from '../store/project-environment.js';
 import type { ProjectResourceService } from './resources.js';
 import type { WorldHandoffService } from './handoff.js';
@@ -101,7 +102,8 @@ export class WorkspaceService {
       const revisionId = await this.revisionFor(attachment, task?.id);
       const revision = revisionId ? await this.store.getResourceRevision(revisionId) : undefined;
       resources.push({ id: attachment.id, name: attachment.name, driver: attachment.driver,
-        path: place(attachment.target), shape: attachment.source.shape === 'file' ? 'file' : 'directory',
+        // Files' top-level data is the workspace's root, whatever the working folder (wiki features/project-files).
+        path: filesTopLevelData(attachment) ? '.' : place(attachment.target), shape: attachment.source.shape === 'file' ? 'file' : 'directory',
         access: attachment.access === 'write' ? 'write' : 'read',
         ...(revision ? { revisionId: revision.id, bytes: revision.bytes, files: revision.files, modifiedAt: revision.createdAt } : {}),
         transferable: !revision || revision.engine === RESTIC_ENGINE });
