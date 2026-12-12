@@ -389,6 +389,22 @@ describe('trees', () => {
     expect(JSON.parse(json).nodes.map((node: { name: string }) => node.name)).toEqual(['Z', 'a', 'b', '�', '\u{1F600}']);
     expect(json.endsWith(']}\n')).toBe(true);
   });
+
+  it('parses a large folder at JSON.parse speed when its numbers fit (digits in content ids are not numbers)', () => {
+    // Every content id here has a run of 16+ digits, as ~1 in 6 real ones do.
+    const nodes = Array.from({ length: 40_000 }, (_, i) => ({ name: `f-${i}`, type: 'file', mode: 420, inode: 2_614_397 + i, size: 64,
+      content: [`${String(i).padStart(20, '1')}${'ab'.repeat(22)}`] }));
+    const raw = Buffer.from(`{"nodes":${JSON.stringify(nodes)}}\n`);
+    const time = (run: () => unknown) => { const started = performance.now(); for (let i = 0; i < 3; i++) run(); return performance.now() - started; };
+    time(() => JSON.parse(raw.toString('utf8')));
+    const plain = time(() => JSON.parse(raw.toString('utf8')));
+    const parsed = time(() => parseTree(raw));
+    expect(parseTree(raw)).toEqual(nodes);
+    // The exact (64-bit) parse is ~6× JSON.parse: it is only for trees that need it.
+    expect(parsed).toBeLessThan(plain * 2.5 + 30);
+    // A wide number still found anywhere a number can be: after a key, in an array, after spaces.
+    expect(treeJson(parseTree(Buffer.from('{"nodes":[{"name":"a","type":"file","x":[1, 18446744073709551615]}]}')))).toContain('18446744073709551615');
+  });
 });
 
 describe('restic’s lock protocol', () => {

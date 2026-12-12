@@ -109,11 +109,12 @@ type Service = ReturnType<typeof service>;
 const newest = async () => storedRef((await store.getResourceRevision((await store.getResourceAttachment(attachmentId!))!.currentRevisionId!))!).snapshot!;
 const tenKb = (tag: string) => () => [crypto.randomBytes(10 * 1024).fill(tag.charCodeAt(0), 0, 1)];
 let unique = 0;
-let moved = false;
+// Where the 100k-file folder is now: a run's moveFolder renames it, and the next run moves it back.
+let flatAt = (await setup.restic.treeAt(repository, await newest(), corpus.folders.flat)) ? corpus.folders.flat : 'flat-moved';
 
 const measures: Record<string, { runs?: number; measure: (resources: Service) => Promise<string> }> = {
   upload10kFlat: { measure: async (resources) => {
-    const at = `${moved ? 'flat-moved' : corpus.folders.flat}/upload-${Date.now()}-${unique++}.bin`;
+    const at = `${flatAt}/upload-${Date.now()}-${unique++}.bin`;
     const { revisionId } = await resources.changeFiles(attachmentId!, [{ op: 'write', path: at, source: tenKb('f') }], { actor: 'bench', via: 'files' });
     return `version ${revisionId.slice(-6)}`;
   } },
@@ -130,9 +131,11 @@ const measures: Record<string, { runs?: number; measure: (resources: Service) =>
     return `300 uploads, ${(await store.listResourceRevisions(attachmentId!)).length - before} versions`;
   } },
   moveFolder: { runs: 1, measure: async (resources) => {
-    await resources.changeFiles(attachmentId!, [{ op: 'move', from: corpus.folders.flat, to: 'flat-moved' }], { actor: 'bench', via: 'files' });
-    moved = true;
-    return 'flat (100k files) → flat-moved';
+    const to = flatAt === corpus.folders.flat ? 'flat-moved' : corpus.folders.flat;
+    await resources.changeFiles(attachmentId!, [{ op: 'move', from: flatAt, to }], { actor: 'bench', via: 'files' });
+    const from = flatAt;
+    flatAt = to;
+    return `${from} (100k files) → ${to}`;
   } },
   upload2g: { runs: 1, measure: async (resources) => {
     const source = path.join(dir, 'upload-2g.bin');
@@ -157,7 +160,7 @@ const measures: Record<string, { runs?: number; measure: (resources: Service) =>
     return 'sha256 ok';
   } },
   list100kAfter: { measure: async (resources) => {
-    const entries = (await resources.restic.treeAt(resources.restic.repository(attachment, undefined), await newest(), moved ? 'flat-moved' : corpus.folders.flat))!;
+    const entries = (await resources.restic.treeAt(resources.restic.repository(attachment, undefined), await newest(), flatAt))!;
     return `${entries.length} entries`;
   } },
 };

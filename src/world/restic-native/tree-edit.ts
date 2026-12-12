@@ -54,10 +54,15 @@ const EMPTY_TREE = '{"nodes":[]}\n';
 /** JSON text kept as it is when stringified (Node 21+; not yet in TypeScript's lib). */
 const rawJSON = (JSON as unknown as { rawJSON(text: string): unknown }).rawJSON;
 
+/** A JSON number of 16+ digits: after a key, in an array, or after spaces there (a string may match too: then the parse is only slower). */
+const WIDE_NUMBER = /[:,[]\s*-?\d{16,}/;
+
 /** Parse a tree blob keeping every number exact (restic's inodes and device ids are 64-bit). */
 export function parseTree(plain: Buffer): Node[] {
   const text = plain.toString('utf8');
-  const exact = /\d{16,}/.test(text)
+  // Only a number of 16+ digits can pass 2^53; a digit run inside a string (a
+  // content id's hex) is no number, and the exact parse costs ~6× JSON.parse.
+  const exact = WIDE_NUMBER.test(text)
     ? JSON.parse(text, (_key, value, context?: { source?: string }) =>
       typeof value === 'number' && !Number.isSafeInteger(value) && context?.source ? rawJSON(context.source) : value)
     : JSON.parse(text);
