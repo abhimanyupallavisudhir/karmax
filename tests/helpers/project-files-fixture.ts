@@ -48,7 +48,9 @@ function remote(cleanups: Array<() => Promise<void> | void>, remotes: string, ow
   return { work, bare };
 }
 
-export async function projectFilesFixture(cleanups: Array<() => Promise<void> | void>, extra: { files?: Record<string, string | Buffer> } = {}) {
+export async function projectFilesFixture(cleanups: Array<() => Promise<void> | void>, extra: { files?: Record<string, string | Buffer>;
+  /** The database (default: SQLite in memory), e.g. a PostgreSQL URL. */
+  store?: string } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-project-files-'));
   cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
   // `git@github.com:acme/x.git` is the bare repository under `remotes/`.
@@ -72,7 +74,7 @@ export async function projectFilesFixture(cleanups: Array<() => Promise<void> | 
   }, { 'link-to-app': 'src/app.ts' });
   remote(cleanups, remotes, owner, 'site-wiki', 'main', { 'SPEC.md': '# Spec\n' });
 
-  const store = await Store.create(':memory:');
+  const store = await Store.create(extra.store ?? ':memory:');
   cleanups.push(() => store.close());
   const project = await store.createProject('Site Builder');
   const repository = await store.upsertRepository({ organizationId: project.organizationId!, provider: 'github',

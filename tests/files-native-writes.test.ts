@@ -1,4 +1,5 @@
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { Pool } from 'pg';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -18,8 +19,8 @@ import type { FileActivityInput, ResourceRevision } from '../src/domain/types.js
 const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 
-async function fixture() {
-  const f = await projectFilesFixture(cleanups);
+async function fixture(options: { store?: string } = {}) {
+  const f = await projectFilesFixture(cleanups, options);
   const maintainer = await f.tokenFor(capsOf('maintainer') as string[]);
   const post = (route: string, body: string | Buffer, type = 'application/json') =>
     fetch(`${f.server.url}/api/projects/${f.project.id}/files/${route}`,
@@ -216,3 +217,35 @@ it('refuses new data past the organization’s storage quota, saying so', async 
     .toMatchObject({ status: 403, body: { error: 'Not enough storage: the organization’s storage quota is used up.' } });
   expect((await f.store.getResourceAttachment(located.id))!.currentRevisionId ?? undefined).toBeUndefined();
 }, 120_000);
+
+// The write path's SQL (the repository's files and locks, the quota, the
+// pending writes, the revision's compare-and-swap, the save lease) on
+// PostgreSQL 16, as on tavya.io.
+const postgres = process.env.KARMAX_TEST_POSTGRES_URL;
+(postgres ? describe : describe.skip)('on PostgreSQL', () => {
+  it('writes bursts and races natively', async () => {
+    const admin = new Pool({ connectionString: postgres });
+    try { await admin.query('DROP SCHEMA public CASCADE; CREATE SCHEMA public'); } finally { await admin.end(); }
+    const f = await fixture({ store: postgres! });
+    const before = (await f.store.listResourceRevisions(f.data.id)).length;
+    const uploads = await Promise.all(Array.from({ length: 20 }, (_, i) => f.upload(`photo ${i}\n`)));
+    const results = await Promise.all(uploads.map((upload, i) => f.change([{ op: 'write', path: `site/data/raw/photos/${i}.jpg`, upload }])));
+    expect(results.every((result) => result.status === 200)).toBe(true);
+    expect((await f.store.listResourceRevisions(f.data.id)).length - before).toBeLessThanOrEqual(5);
+    expect(await f.list('site/data/raw/photos')).toHaveLength(20);
+    // A publication lands meanwhile: written again on it.
+    const restic = f.resources.restic;
+    const write = restic.writeFiles.bind(restic);
+    let raced = false;
+    vi.spyOn(restic, 'writeFiles').mockImplementation(async (...args: Parameters<typeof write>) => {
+      const written = await write(...args);
+      if (!raced) { raced = true; await f.resources.importFiles(f.data.id, [{ path: 'published.txt', data: Buffer.from('p\n') }]); }
+      return written;
+    });
+    expect(await f.change([{ op: 'write', path: 'site/data/raw/mine.txt', text: 'mine\n' }])).toMatchObject({ status: 200 });
+    expect(await f.read('site/data/raw/published.txt')).toBe('p\n');
+    expect(await f.read('site/data/raw/mine.txt')).toBe('mine\n');
+    // Nothing left locked or pending.
+    expect(await f.store.listRepositoryFiles(`${f.data.id}@default`, 'locks')).toEqual([]);
+  }, 180_000);
+});
