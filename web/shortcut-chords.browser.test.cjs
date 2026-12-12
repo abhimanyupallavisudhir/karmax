@@ -149,7 +149,7 @@ const { fakeConsole, launch, taskView } = require('../tests/helpers/fake-console
       assert.ok(text.includes(line), `help lists “${line}”`);
     // Files' keys come from the same registry (wiki features/project-files § Keyboard).
     const files = await help.locator('.help-section', { has: page.locator('.section-h', { hasText: /^Files$/ }) }).innerText();
-    for (const line of ['Jump to a name', 'Space', 'Preview', '⇧Space', 'Select', '/', 'Filter this folder', 'g a', 'Artifacts', 'Alt+← Alt+→', 'Back / forward',
+    for (const line of ['In the file list, letters jump to names. Esc or Tab leaves it.', 'Shift+letter starts a command; mid-name it keeps typing', 'Jump to a name', 'Space', 'Preview', '⇧Space', 'Select', '/', 'Filter this folder', 'g a', 'Artifacts', 'Alt+← Alt+→', 'Back / forward',
       'j / k', 'Next / previous file', 'Home End', 'PgUp PgDn', 'Select as you go', 'Del', 'F2', 'Ctrl+a', 'T', 'New file'])
       assert.ok(files.includes(line), `the Files keys list “${line}”`);
     if (shots) await help.screenshot({ path: `${shots}/help.png` });

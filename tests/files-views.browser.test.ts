@@ -260,7 +260,11 @@ it('keeps Name and Modified on a phone', async () => {
 // command registry. Screens: design/files/keys-*.png when SHOTS=1.
 it('moves, jumps, selects, previews, filters and opens with the keyboard in List, Grid and Photos', async () => {
   const f = await viewsFixture();
-  commitAt(f.site.work, f.site.bare, Date.now() + 2000, Object.fromEntries(Array.from({ length: 60 }, (_, i) => [`docs/long/f-${String(i + 1).padStart(2, '0')}.txt`, `${i}\n`])));
+  commitAt(f.site.work, f.site.bare, Date.now() + 2000, {
+    ...Object.fromEntries(Array.from({ length: 60 }, (_, i) => [`docs/long/f-${String(i + 1).padStart(2, '0')}.txt`, `${i}\n`])),
+    // A name for each of the letters that were shortcuts, and two with a capital inside.
+    ...Object.fromEntries(['ted', 'fred', 'uma', 'eve', 'nina', 'gus', 'my Thesis', 'my notes'].map((name) => [`docs/names/${name}.txt`, `${name}\n`])),
+  });
   const { page, errors, step, context } = await openConsole(browser, { viewport: { width: 1280, height: 820 } });
   cleanups.push(() => context.close());
   const focused = () => page.evaluate(() => document.activeElement?.closest?.('#files-body .files-row')?.dataset.name ?? null);
@@ -311,20 +315,57 @@ it('moves, jumps, selects, previews, filters and opens with the keyboard in List
     await page.waitForTimeout(1200);
   });
 
-  await step('a key that starts no name keeps its shortcut (g l, ?), and the ? panel lists the Files keys', async () => {
-    expect(await focused()).toBe('logo.bin');
-    await page.keyboard.press('g');
-    await page.keyboard.press('l');
-    await page.locator('#files-path-input').waitFor();
+  // Nothing opened over the page: no dialog, menu, form, palette or typed path.
+  const quiet = async () => {
+    expect(await page.locator('dialog[open], .files-menu, #files-path-input').count()).toBe(0);
+    expect(await page.evaluate(() => document.querySelector('#modal-root')!.childElementCount + document.querySelector('#overlay-root')!.childElementCount)).toBe(0);
+  };
+  await step('(a) in the list, plain t f u e n g type a name and never fire a command, whether or not a name starts so', async () => {
+    const starts: Record<string, string> = { t: 'ted.txt', f: 'fred.txt', u: 'uma.txt', e: 'eve.txt', n: 'nina.txt', g: 'gus.txt' };
+    for (const folder of ['site', 'site/docs/names']) {
+      await page.goto(`${f.server.url}/personal/site-builder/files/${folder}`);
+      await page.locator('#files-body .files-row').first().waitFor();
+      const url = page.url();
+      await page.keyboard.press('ArrowDown');
+      const first = await focused();
+      for (const key of Object.keys(starts)) {
+        await page.waitForTimeout(1100);
+        await page.keyboard.press(key);
+        await page.keyboard.press('l'); // g then l was "type a path"
+        await page.waitForTimeout(150);
+        await quiet();
+        expect(page.url()).toBe(url);
+        // Where no name starts so, nothing moves.
+        expect(await focused()).toBe(folder === 'site' ? first : starts[key]);
+      }
+    }
+  });
+
+  await step('(b) Shift+T starting a run is New file; in the middle of a name it types on', async () => {
+    await page.waitForTimeout(1100);
+    await page.keyboard.press('Shift+T');
+    const prompt = page.locator('dialog.text-prompt');
+    await prompt.waitFor();
+    expect(await prompt.getAttribute('aria-label')).toBe('New file');
+    await page.waitForTimeout(1100);
     await page.keyboard.press('Escape');
-    await page.locator('#files-path-input').waitFor({ state: 'detached' });
+    await prompt.waitFor({ state: 'detached' });
+    await page.waitForTimeout(1100);
+    await page.keyboard.type('my T');
+    expect(await focused()).toBe('my Thesis.txt');
+    await quiet();
+  });
+
+  await step('the ? panel lists the Files keys and says how the list takes letters', async () => {
+    await site();
     await page.locator('.files-row[data-name="logo.bin"] .files-link').focus();
     await page.keyboard.press('?');
     const help = page.locator('.help-panel');
     await help.waitFor();
     const section = help.locator('.help-section', { has: page.locator('.section-h', { hasText: /^Files$/ }) });
     const files = await section.innerText();
-    for (const said of ['Jump to a name', 'Preview', 'Filter this folder', 'Select as you go', 'Next / previous file', 'Back / forward', 'Artifacts'])
+    for (const said of ['In the file list, letters jump to names. Esc or Tab leaves it.', 'From the list, Shift commands open after a short pause.', 'Shift+letter starts a command; mid-name it keeps typing',
+      'Jump to a name', 'Preview', 'Filter this folder', 'Select as you go', 'Next / previous file', 'Back / forward', 'Artifacts'])
       expect(files).toContain(said);
     if (shots) {
       // The whole panel at once: a tall window.
@@ -389,15 +430,23 @@ it('moves, jumps, selects, previews, filters and opens with the keyboard in List
     await shoot(page, 'keys-selection');
     await page.keyboard.press('Escape');
     expect(await selected()).toEqual([]);
-    // A second Esc does what it did before (nothing here): the focus stays.
+    // With nothing to clear, Esc leaves the list (never up a folder); ↓ comes back in.
     await page.keyboard.press('Escape');
-    expect(await focused()).toBe('logo.bin');
+    expect(await focused()).toBe(null);
+    expect(new URL(page.url()).pathname).toMatch(/\/files\/site$/);
+    await page.keyboard.press('ArrowDown');
+    expect(await focused()).not.toBe(null);
   });
 
   await step('Space previews the focused file; ← → step through the folder’s files; Esc (or Space) returns with the last one focused', async () => {
     await page.keyboard.type('rea');
     expect(await focused()).toBe('README.md');
-    // Straight after a name: Space starts no longer name here, so it previews.
+    // Inside a run Space types on ("my file"): no preview, nothing moves.
+    await page.keyboard.press('Space');
+    await page.waitForTimeout(200);
+    expect(await page.locator('dialog .artifact-reader-name').count()).toBe(0);
+    expect(await focused()).toBe('README.md');
+    await page.waitForTimeout(1100);
     await page.keyboard.press('Space');
     const viewer = page.locator('dialog .artifact-reader-name');
     await viewer.waitFor();
@@ -494,7 +543,20 @@ it('moves, jumps, selects, previews, filters and opens with the keyboard in List
     await focusIs('mid-2.svg');
   });
 
-  await step('g a goes to the Files root’s Artifacts, and says when there are none yet', async () => {
+  await step('(c) Tab and Esc leave the list; then n and g a work', async () => {
+    expect(await focused()).toBe('mid-2.svg');
+    await page.keyboard.press('Tab');
+    expect(await focused()).toBe(null);
+    // One row is the list's tab stop: Tab went past the rest.
+    expect(await page.locator('#files-body .files-link[tabindex="0"]').count()).toBe(1);
+    await page.locator('.files-row[data-name="mid-2.svg"] .files-link').focus();
+    await page.keyboard.press('Escape');
+    expect(await focused()).toBe(null);
+    await page.keyboard.press('n');
+    await page.waitForFunction(() => document.querySelector('#modal-root')!.childElementCount + document.querySelector('#overlay-root')!.childElementCount > 0);
+    await page.keyboard.press('Escape');
+    await page.waitForFunction(() => document.querySelector('#modal-root')!.childElementCount + document.querySelector('#overlay-root')!.childElementCount === 0);
+    await page.evaluate(() => document.activeElement?.blur());
     await page.keyboard.press('g');
     await page.keyboard.press('a');
     await page.waitForURL(/\/site-builder\/files$/);
