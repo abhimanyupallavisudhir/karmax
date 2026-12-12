@@ -16,7 +16,7 @@ import { RESTIC_VERSION, hostResticBinary, resticFailure, runHostRestic, streamH
 import { ensureWorldExcluded } from './secret-exclude.js';
 import { scheduleResticCacheTrim } from './restic-cache.js';
 import { ResourceKeptChangingError } from './resource-conflict.js';
-import { NativeRepository, RepositoryPool, StoreBackend, factsOf, nativeReads, treeCache as nativeTrees, type TreeNode } from './restic-native/index.js';
+import { NativeRepository, RepositoryPool, StoreBackend, diffTrees, factsOf, nativeReads, treeCache as nativeTrees, type TreeChange, type TreeNode } from './restic-native/index.js';
 import type { Readable } from 'node:stream';
 import type { SnapshotVerification } from './resources.js';
 import type { World, WorldHandle } from './types.js';
@@ -648,6 +648,22 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
       if (typeof tree !== 'string') throw new Error('reading the resource failed: a snapshot without a tree');
       return tree;
     });
+  }
+
+  /** What changed between two stored versions in this repository (the file
+   * activity log, wiki planned/files-drive D2): only subtrees whose ids differ
+   * are read, so the cost follows what changed, not the resource's size. An
+   * on-demand version's parts together form its root. */
+  async diffVersions(repository: Repository, from: StoredRef | undefined, to: StoredRef): Promise<TreeChange[]> {
+    const roots = async (ref: StoredRef | undefined) => ref === undefined ? undefined : ref.snapshot ? this.snapshotTree(repository, ref.snapshot)
+      : Promise.all(Object.keys(ref.parts ?? {}).sort().map((name) => this.snapshotTree(repository, ref.parts![name]!.snapshot)));
+    const [before, after] = await Promise.all([roots(from), roots(to)]);
+    if (nativeReads()) return this.reading(async () => diffTrees(await this.native(repository), before, after));
+    // Through restic's listing: each entry as the tree node it came from.
+    return diffTrees({ tree: async (id) => (await this.tree(repository, id)).map((entry): TreeNode => ({ name: entry.name, type: entry.type,
+      ...(entry.tree ? { subtree: entry.tree } : {}), ...(entry.size !== undefined ? { size: entry.size } : {}),
+      ...(entry.linkTarget !== undefined ? { linktarget: entry.linkTarget } : {}), ...(entry.identity ? { identity: entry.identity } : {}) } as TreeNode)) },
+    before, after);
   }
 
   /** What one tree holds: each file with its content identity, each folder

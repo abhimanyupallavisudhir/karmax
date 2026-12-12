@@ -855,6 +855,10 @@ export interface ResourceRevision {
   createdByTaskId?: string;
   createdAt: number;
 }
+/** One file change of a new data version (wiki planned/files-drive D2): paths relative to the resource's root. */
+export interface FileActivityChange { path: string; op: 'add' | 'change' | 'delete' | 'move'; fromPath?: string; kind?: 'file' | 'folder' | 'link'; contentId?: string; size?: number }
+/** Who made a version, how, and what it changed: written with the revision, in its transaction. */
+export interface FileActivityInput { changes: FileActivityChange[]; actor?: string; via?: 'files' | 'task' | 'offline' | 'import' | 'sync' }
 
 /** Organization-owned object-storage placement. Credentials are deliberately
  * absent from the returned configuration and live only behind credentialHandle. */

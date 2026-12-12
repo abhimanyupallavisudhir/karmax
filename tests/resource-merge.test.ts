@@ -129,6 +129,36 @@ describe('combining publications of one resource', () => {
     expect(fs.existsSync(path.join(translations.world.handle.root, 'resources/raw_data/old'))).toBe(false);
   }, 180_000);
 
+  it('records what each publication changed in the file activity log, with its version, from the tree diff (wiki planned/files-drive D2)', async () => {
+    const f = await fixture({ 'index.txt': 'v1', 'old/x.txt': 'x', 'old/y.txt': 'y', 'notes/a.md': 'same bytes' });
+    const ocr = await f.task('W2 OCR');
+    const translations = await f.task('W7 translations');
+    await f.write(ocr.world, 'ocr/page-1.txt', 'ocr 1');
+    await f.write(ocr.world, 'index.txt', 'v2');
+    f.remove(ocr.world, 'old');
+    // A rename: the same bytes under a new name.
+    f.remove(ocr.world, 'notes/a.md');
+    await f.write(ocr.world, 'notes/b.md', 'same bytes');
+    await f.write(translations.world, 'translations/page-1.txt', 'translated 1');
+    await f.publish(ocr.task.id, 'w2');
+    const afterOcr = await f.current();
+    await f.publish(translations.task.id, 'w7');
+    const combined = await f.current();
+    const rows = await f.store.db.prepare('SELECT * FROM file_activity WHERE place = ? ORDER BY at, path').all(f.data.id) as any[];
+    const by = (version: string) => rows.filter((row) => row.version === version).map((row) => [row.op, row.path, row.fromPath ?? '', row.kind]);
+    expect(by(afterOcr.id)).toEqual([
+      ['change', 'index.txt', '', 'file'], ['move', 'notes/b.md', 'notes/a.md', 'file'], ['add', 'ocr', '', 'folder'],
+      ['add', 'ocr/page-1.txt', '', 'file'], ['delete', 'old', '', 'folder'],
+    ]);
+    // The second publication merged the first in: its rows are its own changes, over the version it replaced.
+    expect(by(combined.id)).toEqual([['add', 'translations', '', 'folder'], ['add', 'translations/page-1.txt', '', 'file']]);
+    expect(rows.filter((row) => row.version === combined.id).every((row) => row.previousVersion === afterOcr.id && row.actor === `task:${translations.task.id}` && row.via === 'task')).toBe(true);
+    const page = rows.find((row) => row.path === 'ocr/page-1.txt');
+    expect(Number(page.size)).toBe(5);
+    expect(page.contentId).toMatch(/^[0-9a-f]{40}$/);
+    expect(page.at).toBe(afterOcr.createdAt);
+  }, 180_000);
+
   it('refuses a file both changed differently, naming it and touching nothing', async () => {
     const f = await fixture({ 'index.txt': 'v1', 'keep.txt': 'k' });
     const one = await f.task('One');

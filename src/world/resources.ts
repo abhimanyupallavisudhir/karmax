@@ -44,6 +44,8 @@ import { RESTIC_ENGINE, ROOT_PART, ResticResources, isParted, isPartsCapture, pa
   type ChangeSet, type Repository, type ResticCapture, type ResticPlace, type ResticProgress } from './restic-engine.js';
 import { pullRequestOf } from '../domain/pull-requests.js';
 import { ResourceConflictError } from './resource-conflict.js';
+import { changesFromDiff, validActor, type FileActivityVia } from '../domain/file-activity.js';
+import type { FileActivityChange, FileActivityInput } from '../domain/types.js';
 import { checkpointStale } from './checkpoint-staleness.js';
 import { changedSince, compareManifestsScript, manifestPath, onlyPutBack, parseStamp, stampCopy, stampKey, type CopyChanges } from './resource-stamp.js';
 import { clearUndo, insideCopy, readUndo, writeUndo, type MergeUndo } from './resource-merge-undo.js';
@@ -1095,11 +1097,12 @@ export class ProjectResourceService {
     } finally { await fs.promises.rm(scratch, { recursive: true, force: true }); }
   }
 
-  async importDirectory(attachmentId: string, source: string): Promise<ResourceRevision> {
+  /** `activity`: who saves it and how, for the file activity log (Files: `files`/`offline`; an import: `import`). */
+  async importDirectory(attachmentId: string, source: string, activity?: { actor: string; via: FileActivityVia }): Promise<ResourceRevision> {
     const root = path.resolve(source);
     const stat = await fs.promises.stat(root);
-    if (stat.isDirectory()) return this.importPath(attachmentId, root, '.');
-    if (stat.isFile()) return this.importPath(attachmentId, path.dirname(root), path.basename(root));
+    if (stat.isDirectory()) return this.importPath(attachmentId, root, '.', undefined, activity);
+    if (stat.isFile()) return this.importPath(attachmentId, path.dirname(root), path.basename(root), undefined, activity);
     throw new Error('resource import source must be a regular file or directory');
   }
 
@@ -1126,7 +1129,8 @@ export class ProjectResourceService {
   }
 
   /** Save `entry` of a directory on this host as the resource's new current version. */
-  private async importPath(attachmentId: string, directory: string, entry: string, createdByTaskId?: string): Promise<ResourceRevision> {
+  private async importPath(attachmentId: string, directory: string, entry: string, createdByTaskId?: string,
+    activity?: { actor: string; via: FileActivityVia }): Promise<ResourceRevision> {
     const attachment = (await this.requiredAttachment(attachmentId));
     if (!isSnapshotDriver(attachment.driver)) throw new Error('only snapshot-backed resources accept files');
     const restic = this.restic;
@@ -1136,15 +1140,52 @@ export class ProjectResourceService {
     const whole = await restic.backupDirectory(directory, repository, { quota: true, entry, ...(parent ? { parent } : {}) });
     const capture = (await this.storedCapture(attachment, repository, whole, current)).capture;
     const fields = restic.revisionFields(capture, repository);
-    const revision = (await this.store.saveResourceRevision({ attachmentId, parentRevisionId: attachment.currentRevisionId,
-      ...fields, metadata: { imported: true }, createdByTaskId }));
-    (await this.store.promoteResourceRevision(attachmentId, revision.id, attachment.currentRevisionId));
+    // What it changed, told from the two versions' trees, goes into the log with it (one transaction).
+    const actor = activity?.actor ?? (createdByTaskId ? `task:${createdByTaskId}` : undefined);
+    const changes = actor ? await this.versionChanges(attachment, current, fields) : undefined;
+    const revision = (await this.store.saveAndPromoteResourceRevision({ attachmentId, parentRevisionId: attachment.currentRevisionId,
+      ...fields, metadata: { imported: true }, createdByTaskId }, attachment.currentRevisionId,
+      changes && actor ? { changes, actor, via: activity?.via ?? 'import' } : undefined));
     (await this.store.recordUsage({ organizationId: attachment.organizationId, projectId: attachment.projectId,
       taskId: createdByTaskId, provider: RESTIC_ENGINE, kind: 'resource.storage', quantity: capture.added,
       unit: 'byte', costMicros: 0, fundingSource: (await this.store.getStorageLocation(fields.storageLocationId ?? ''))?.kind === 's3' ? 'byok' : 'managed',
       startedAt: revision.createdAt, endedAt: revision.createdAt,
       metadata: { attachmentId, revisionId: revision.id, files: capture.files } }));
     return revision;
+  }
+
+  /**
+   * The file changes `to` makes over `from` (the file activity log, wiki
+   * planned/files-drive D2): from the two versions' trees, reading only the
+   * subtrees whose ids differ. A file-shaped resource is its one file (path
+   * ''). Undefined when they cannot be told (another engine, another
+   * repository, a read failing): the version is still saved, without rows —
+   * a write never fails over its log (stated trade-off).
+   */
+  async versionChanges(attachment: ResourceAttachment, from: Pick<ResourceRevision, 'sealedRef' | 'engine'> | undefined,
+    to: Pick<ResourceRevision, 'sealedRef' | 'engine'>): Promise<FileActivityChange[] | undefined> {
+    try {
+      if (to.engine !== RESTIC_ENGINE || (from && from.engine !== RESTIC_ENGINE)) return undefined;
+      const repository = this.restic.of(attachment, to);
+      if (from && this.restic.of(attachment, from).name !== repository.name) return undefined;
+      const diff = await this.restic.diffVersions(repository, from ? storedRef(from) : undefined, storedRef(to));
+      if (fileShaped(attachment)) {
+        const file = diff.find((change) => change.after?.type === 'file');
+        return file ? [{ path: '', op: from ? 'change' : 'add', kind: 'file', ...(file.after?.identity ? { contentId: file.after.identity } : {}),
+          ...(file.after?.size !== undefined ? { size: file.after.size } : {}) }] : [];
+      }
+      return changesFromDiff(diff);
+    } catch (error) {
+      console.warn(`[file activity] ${attachment.name}: could not tell what changed: ${message(error)}`);
+      return undefined;
+    }
+  }
+
+  /** A task's publication as the log records it: by the task, `via: task`. */
+  private async taskActivity(taskId: string, attachment: ResourceAttachment, from: ResourceRevision | undefined,
+    to: Pick<ResourceRevision, 'sealedRef' | 'engine'>): Promise<FileActivityInput | undefined> {
+    const changes = await this.versionChanges(attachment, from, to);
+    return changes ? { changes, actor: `task:${taskId}`, via: 'task' } : undefined;
   }
 
   /** One-time exit ramp for the deprecated host-only copyGlobs setting. The
@@ -1529,7 +1570,8 @@ export class ProjectResourceService {
     // Discarded or staged by someone else meanwhile, this throws; the snapshot
     // no revision names goes with the next sweep (collectRepositoryGarbage).
     const revision = (await this.store.saveAndPromoteResourceRevision({ attachmentId: attachment.id, parentRevisionId: baseline?.id,
-      ...captured.fields, metadata: { candidate: true, sourcePath }, createdByTaskId: taskId }, baseline?.id));
+      ...captured.fields, metadata: { candidate: true, sourcePath }, createdByTaskId: taskId }, baseline?.id,
+      await this.taskActivity(taskId, attachment, baseline, captured.fields)));
     (await this.store.recordUsage({ organizationId: project.organizationId!, projectId: project.id, taskId,
       worldId: handle.id, provider: RESTIC_ENGINE, kind: 'resource.storage', quantity: captured.capture.added, unit: 'byte',
       costMicros: 0, fundingSource: (await this.store.getStorageLocation(captured.fields.storageLocationId ?? ''))?.kind === 's3' ? 'byok' : 'managed',
@@ -1954,9 +1996,11 @@ export class ProjectResourceService {
       const revision = await this.store.saveResourceRevision({ attachmentId: attachment.id, parentRevisionId: item.baseRevisionId,
         engine, ...(storageLocationId ? { storageLocationId } : {}), sealedRef, rootDigest, bytes, ...(files !== undefined ? { files } : {}),
         metadata: { summary: item.summary, pullRequestSnapshot: item.revisionId }, createdByTaskId: taskId });
+      const base = item.baseRevisionId ? await this.store.getResourceRevision(item.baseRevisionId) : undefined;
+      const activity = await this.taskActivity(taskId, attachment, base, revision);
       try {
         await this.serializePublish(attachment.id, taskId, async () => {
-          await this.store.promoteResourceRevision(attachment.id, revision.id, item.baseRevisionId);
+          await this.store.promoteResourceRevision(attachment.id, revision.id, item.baseRevisionId, activity);
           await this.store.appendAudit({ principalId: `task:${taskId}`, action: 'resource:promote', scopeKey: `project:${attachment.projectId}`,
             detail: { attachmentId: attachment.id, from: item.baseRevisionId, to: revision.id, summary: item.summary, pullRequest: key } });
         });
@@ -2678,9 +2722,10 @@ export class ProjectResourceService {
     if (!parent) added = bytes;
     let revision: ResourceRevision;
     try {
+      const fields = this.restic.revisionFields({ snapshot, files: files.length, bytes, added }, repository);
+      const changes = validActor(principal) ? await this.versionChanges(attachment, baseline, fields) : undefined;
       revision = await this.store.saveAndPromoteResourceRevision({ attachmentId, parentRevisionId: baseline?.id,
-        ...this.restic.revisionFields({ snapshot, files: files.length, bytes, added }, repository),
-        metadata: { workspace: true, savedBy: principal } }, baseline?.id);
+        ...fields, metadata: { workspace: true, savedBy: principal } }, baseline?.id, changes ? { changes, actor: principal, via: 'sync' } : undefined);
     } catch (error) {
       if (/baseline changed/.test(message(error))) throw new WorkspaceConflict((await this.requiredAttachment(attachmentId)));
       throw error;
@@ -2704,8 +2749,10 @@ export class ProjectResourceService {
     }
     let revision: ResourceRevision;
     try {
+      const fields = this.restic.revisionFields(stored.capture, repository);
+      const changes = validActor(principal) ? await this.versionChanges(attachment, baseline, fields) : undefined;
       revision = await this.store.saveAndPromoteResourceRevision({ attachmentId: attachment.id, parentRevisionId: baseline?.id,
-        ...this.restic.revisionFields(stored.capture, repository), metadata: { workspace: true, savedBy: principal } }, baseline?.id);
+        ...fields, metadata: { workspace: true, savedBy: principal } }, baseline?.id, changes ? { changes, actor: principal, via: 'sync' } : undefined);
     } catch (error) {
       if (/baseline changed/.test(message(error))) throw new WorkspaceConflict((await this.requiredAttachment(attachment.id)));
       throw error;
@@ -2844,9 +2891,11 @@ export class ProjectResourceService {
       }
       const revision = (await this.store.saveResourceRevision({ attachmentId, parentRevisionId: base,
         ...this.restic.revisionFields(saved, repository), metadata: { summary }, createdByTaskId: taskId }));
+      // What this publication changes in the current version (base → it): the log's rows, written with the promotion.
+      const activity = await this.taskActivity(taskId, attachment, base ? await this.store.getResourceRevision(base) : undefined, revision);
       try {
         const published = await this.serializePublish(attachmentId, taskId, async () => {
-          const promoted = (await this.store.promoteResourceRevision(attachmentId, revision.id, base));
+          const promoted = (await this.store.promoteResourceRevision(attachmentId, revision.id, base, activity));
           (await this.store.appendAudit({ principalId: `task:${taskId}`, action: 'resource:promote',
             scopeKey: `project:${attachment.projectId}`, detail: { attachmentId, from: base, to: revision.id, summary,
               ...(kept.size ? { keptOwn: kept.size, keptOwnPaths: [...kept].slice(0, 100) } : {}),

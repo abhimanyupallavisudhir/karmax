@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { artifactGalleryFixture } from './helpers/artifact-gallery-fixture.js';
 import { capsOf } from './helpers/project-files-fixture.js';
 import { storeBackends } from './helpers/store-backends.js';
-import { projectArtifactGallery } from '../src/platform/artifact-gallery.js';
+import { projectArtifactGallery, shownFileBookmarks, type GalleryEntry } from '../src/platform/artifact-gallery.js';
 import { reviewTargetKey } from '../src/store/review-artifacts.js';
 
 // The artifact gallery (wiki features/project-files): every file a Review
@@ -87,5 +87,25 @@ describe.each(storeBackends)('artifact gallery queries ($name)', ({ open }) => {
 
     const gallery = await projectArtifactGallery({ store }, project.id, { repository: true });
     expect(gallery).toEqual([expect.objectContaining({ path: 'shot.png', source: 'review', index: 0, at: 42, bytes: 3, state: 'done' })]);
+  });
+});
+
+describe('which bookmarked files a gallery reads live', () => {
+  const file = (at: number) => ({ kind: 'file' as const, projectId: 'p', path: `f${at}`, name: `f${at}`, label: `f${at}`, folder: false, source: 'repository' as const,
+    mediaType: 'text/plain', createdBy: 'user:a', at });
+  const message = (at: number) => ({ kind: 'message' as const, at }) as unknown as GalleryEntry;
+  const artifact = (at: number) => ({ at, path: `a${at}` }) as unknown as GalleryEntry;
+
+  it('only those its first page shows, under All and under Bookmarked, however many there are', () => {
+    // Newest first: 3 task files, then 30 bookmarks alternating message / file, then 300 old file bookmarks.
+    const entries: GalleryEntry[] = [artifact(1000), artifact(999), artifact(998)];
+    for (let i = 0; i < 30; i++) entries.push(i % 2 ? message(900 - i) : file(900 - i));
+    for (let i = 0; i < 300; i++) entries.push(file(500 - i));
+    const shown = shownFileBookmarks(entries, 24);
+    // All's first 24: 3 task files and 21 bookmarks (11 files); Bookmarked's first 24: 12 of those files. Union: 12.
+    expect(shown.map((entry) => entry.at)).toEqual(Array.from({ length: 12 }, (_, i) => 900 - 2 * i));
+    expect(shownFileBookmarks([], 24)).toEqual([]);
+    // Only bookmarks: exactly the first page.
+    expect(shownFileBookmarks(Array.from({ length: 100 }, (_, i) => file(100 - i)), 24).length).toBe(24);
   });
 });

@@ -69,6 +69,7 @@ export const CORE_COMMANDS: CommandDecl[] = [
   // The Files keyboard (wiki features/project-files § Keyboard); the moves (arrows, Home/End, PgUp/PgDn, with Shift) are the console's grammar.
   { id: 'files.filter', title: 'Filter this folder', keybinding: '/' },
   { id: 'files.artifacts', title: 'Artifacts', keybinding: 'g a' },
+  { id: 'files.bookmark', title: 'Bookmark', keybinding: 'B' },
   { id: 'files.open', title: 'Open', keybinding: 'Enter' },
   { id: 'files.up', title: 'Up a folder', keybinding: 'Backspace' },
   { id: 'files.back', title: 'Back', keybinding: 'alt+ArrowLeft' },

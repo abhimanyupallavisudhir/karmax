@@ -166,3 +166,12 @@ the totals say it fits is unchanged, 1.85 ms (0.35 ms) beside 1.93 ms for the ba
 an upload that fits though its 40 totals were inflated far over the quota 1.10 s (1.34 s: a recount, then each drifted
 total recounted under its lock); a true refusal 571 ms (1.02 s: one recount, nothing drifted); a refusal within 5 s of
 a recount 10.9 ms (0.8 ms); 20 refusals at once 684 ms (1.0 s) with one recount. Wiki `features/managed-storage` § Usage totals.
+
+## Recent at 1M activity rows (files-recent-*)
+
+`benchmarks/files-recent.ts` (task #1409, Files' Recent and file activity log): 1,000,000 `file_activity` rows over 50
+projects by 400 people and tasks (one 5,000-file upload among them) and the opened files of 200 people, on PostgreSQL 16 and SQLite
+(`files-recent-1m-2026-12-12.json`, medians of 7 runs with every query's plan). Recent's Files-root 5 rows 6.2 ms on
+PostgreSQL (1.9 ms SQLite), a 20-row page 21–23 ms (5.5–30 ms), flat against 20k rows; opening a file 1.4 ms (0.19 ms);
+a file's history 0.34 ms (0.10 ms); a 1,000-row version written 51 ms (52 ms). Wiki `features/project-files` § Recent,
+bookmarks and the activity log.

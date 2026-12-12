@@ -2,7 +2,9 @@ import { contentIdentityOf } from './identity.js';
 import type { TreeNode } from './repository.js';
 
 /** What a path is on one side of a diff. */
-export interface NodeFacts { type: 'file' | 'dir' | 'symlink' | 'other'; size?: number; identity?: string; linkTarget?: string; modifiedAt?: number }
+export interface NodeFacts { type: 'file' | 'dir' | 'symlink' | 'other'; size?: number; identity?: string; linkTarget?: string; modifiedAt?: number;
+  /** A folder's tree id: the same id elsewhere is the same folder, moved (the activity log's folder moves). */
+  tree?: string }
 
 /** One path that differs: added, changed (content, link target or kind of
  * node) or deleted. A folder added or deleted is listed with everything under it. */
@@ -77,8 +79,11 @@ export async function diffTrees(repository: { tree(id: string): Promise<TreeNode
 export function factsOf(node: TreeNode): NodeFacts {
   const type = node.type === 'dir' || node.type === 'file' || node.type === 'symlink' ? node.type : 'other';
   return { type,
-    ...(type === 'file' ? { size: Number(node.size ?? 0), identity: contentIdentityOf(node) } : {}),
+    // A node read through restic's own listing carries its identity already (no content list).
+    ...(type === 'file' ? { size: Number(node.size ?? 0), identity: typeof node.identity === 'string'
+      ? node.identity : contentIdentityOf(node) } : {}),
     ...(type === 'symlink' && typeof node.linktarget === 'string' ? { linkTarget: node.linktarget } : {}),
+    ...(type === 'dir' && typeof node.subtree === 'string' ? { tree: node.subtree } : {}),
     ...(node.mtime ? { modifiedAt: Date.parse(node.mtime) } : {}) };
 }
 
