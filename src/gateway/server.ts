@@ -114,7 +114,9 @@ import { validGitBranch } from '../util/git-ref.js';
 import { HOSTED_GIT_ROUTE, hostedRepositoryUrl, isHostedRepository, isValidHostedName, landsByPushOnTavya } from '../domain/hosted-repository.js';
 import { materializeGitCredential } from '../world/git-credential.js';
 type Repository = import('../domain/types.js').Repository;
-import { projectArtifactGallery, projectBookmarkGallery, type GalleryEntry } from '../platform/artifact-gallery.js';
+import { projectArtifactGallery, projectBookmarkGallery, projectFileBookmarkGallery, type GalleryEntry } from '../platform/artifact-gallery.js';
+import { FilesActivity, type FilesCaller } from '../platform/files-activity.js';
+import { activityActor } from '../domain/file-activity.js';
 import { checkOfflinePins, OFFLINE_CHECK_MAX } from '../world/offline-files.js';
 import { filesTopLevelData } from '../world/data-disk.js';
 import { FileAccessError, FileNotFoundError, ManifestTooLargeError, ProjectFiles, projectRepositoryCredential, splitPath, topLevelOpen, type FileNode, type FileView, type OpenedFile } from '../world/project-files.js';
@@ -560,6 +562,11 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   // A task's history: the same, for the task, each attempt and each fork source (wiki features/history-search).
   if (/^\/api\/(?:tasks\/[^/]+|agent)\/history(?:\/search)?$/.test(p) && read) return 'none';
   if (/^\/api\/projects\/[^/]+\/artifacts$/.test(p)) return 'task:read';
+  // Files' activity log, opened files, Recent and file bookmarks (wiki planned/files-drive D2, D7, D8): reading Files is
+  // the route's right; data needs project:settings:read and changing a bookmark the right to change files there, decided in the service.
+  if (/^\/api\/projects\/[^/]+\/files\/(?:activity|opens|recent)$/.test(p)) return 'repository:read';
+  if (/^\/api\/projects\/[^/]+\/bookmarks$/.test(p)) return 'repository:read';
+  if (/^\/api\/organizations\/[^/]+\/files\/recent$/.test(p) && read) return 'organization:read';
   // Public links to a snapshot of a path: anyone who reads Files sees them; making or revoking one is its own capability.
   if (/^\/api\/projects\/[^/]+\/file-shares$/.test(p)) return read ? 'repository:read' : 'project:files:share';
   if (/^\/api\/organizations\/[^/]+\/cli-git-credentials$/.test(p)) return read ? 'organization:read' : 'organization:edit';
@@ -5127,7 +5134,7 @@ export class Gateway {
       if (organizationArtifacts && method === 'GET') {
         const projects = await store.listOrganizationProjects(organizationArtifacts[1]!);
         res.setHeader('cache-control', 'private, no-cache');
-        return this.json(res, 200, { artifacts: await this.artifactGallery(token, projects.map((project) => project.id)) });
+        return this.json(res, 200, { artifacts: await this.artifactGallery(token, projects.map((project) => project.id), this.filesCaller({ apiToken: token }, callerIdentity)) });
       }
       const usage = p.match(/^\/api\/organizations\/([^/]+)\/usage$/);
       if (usage && method === 'GET') {
@@ -6566,7 +6573,7 @@ export class Gateway {
         const projectId = projectArtifacts[1]!;
         if (!(await store.getProject(projectId))) return this.json(res, 404, { error: 'project not found' });
         res.setHeader('cache-control', 'private, no-cache');
-        return this.json(res, 200, { artifacts: await this.artifactGallery(session.apiToken, [projectId]) });
+        return this.json(res, 200, { artifacts: await this.artifactGallery(session.apiToken, [projectId], this.filesCaller(session, callerIdentity)) });
       }
       // Changing Files (wiki features/project-files): bytes are staged first
       // (one upload per file, streamed), then one batch of changes names them.
@@ -6635,11 +6642,14 @@ export class Gateway {
           const applyOptions = {
             data, mayCommit: async (branch: string) => (await this.authz.check(session.apiToken, `merge-into:${branch}`, { projectId })).ok,
             mayKeep: async () => (await this.authz.check(session.apiToken, 'project:settings:write', { projectId })).ok };
-          const changer = this.fileChanges(() => actorPrincipal(callerIdentity.actor));
+          const via = origin ? 'offline' as const : 'files' as const;
+          const changer = this.fileChanges(() => actorPrincipal(callerIdentity.actor), via);
           const author = await this.commitAuthor(session);
           const result = origin
             ? await changer.applyOffline(projectId, view, changes[0] as Extract<FileChange, { op: 'write' }>, origin, author, applyOptions)
             : await changer.apply(projectId, view, changes, author, applyOptions);
+          // Each commit pushed, into the file activity log from its own diff (data versions wrote theirs with them).
+          await this.recordFilesCommits(projectId, result.commits, activityActor(actorPrincipal(callerIdentity.actor)), via);
           await this.deps.authorization?.audit(actorPrincipal(callerIdentity.actor), 'files.change', `project:${projectId}`,
             { view, changes: changes.map((change) => ({ op: change.op, ...('path' in change ? { path: change.path } : { from: change.from, to: change.to }) })), commits: result.commits,
               ...('merge' in result ? { merge: result.merge } : {}) });
@@ -6700,8 +6710,12 @@ export class Gateway {
             const node = await this.projectFiles().stat(projectId, relative, { data, view });
             // A task's view names the attempt and branch it shows, as the picker does.
             const named = view.kind === 'task' && node.view?.kind === 'task' ? await this.taskViewName(view.taskId) : undefined;
+            // Bookmarks (D8): whether this file or folder is one, which of a folder's entries are, and whether the caller may change that.
+            const marks = view.kind === 'default' ? await this.filesActivity().bookmarkState(this.filesCaller(session, callerIdentity), projectId, relative,
+              node.kind === 'directory' ? (node.entries ?? []).map((entry) => entry.name) : undefined).catch(() => undefined) : undefined;
             return this.json(res, 200, { ...node, ...(named ? { view: { ...node.view, ...named } } : {}),
-              writable: await this.filesWritable(session, projectId, view, node) });
+              writable: await this.filesWritable(session, projectId, view, node),
+              ...(marks ? { bookmarked: marks.bookmarked, mayBookmark: marks.mayBookmark, ...(marks.inside?.length ? { bookmarkedEntries: marks.inside } : {}) } : {}) });
           }
           if (projectFiles[2] === '/manifest') {
             res.setHeader('cache-control', 'private, no-cache');
@@ -6714,6 +6728,68 @@ export class Gateway {
           const message = error instanceof Error ? error.message : String(error);
           return this.json(res, error instanceof FileNotFoundError ? 404 : error instanceof FileAccessError ? 403
             : error instanceof ManifestTooLargeError ? 413 : /project not found/.test(message) ? 404 : 502, { error: message });
+        }
+      }
+      // Files' activity, opened files, Recent and bookmarks (wiki planned/files-drive D2, D7, D8; features/project-files).
+      const filesLog = p.match(/^\/api\/(projects|organizations)\/([^/]+)\/files\/(activity|opens|recent)$/);
+      const fileMarks = p.match(/^\/api\/projects\/([^/]+)\/bookmarks$/);
+      if (filesLog || fileMarks) {
+        const service = this.filesActivity();
+        const caller = this.filesCaller(session, callerIdentity);
+        try {
+          if (fileMarks) {
+            const projectId = fileMarks[1]!;
+            if (!(await store.getProject(projectId))) return this.json(res, 404, { error: 'project not found' });
+            if (method === 'GET') {
+              res.setHeader('cache-control', 'private, no-cache');
+              return this.json(res, 200, { bookmarks: await service.bookmarks(caller, projectId, { check: url.searchParams.get('check') !== '0' }) });
+            }
+            const body = method === 'POST' || method === 'DELETE' ? await this.body(req).catch(() => ({})) : {};
+            const where = typeof body.path === 'string' ? body.path : url.searchParams.get('path');
+            if (body.kind !== undefined && body.kind !== 'file') return this.json(res, 400, { error: 'kind must be file: messages are bookmarked at /api/tasks/:id/bookmarks' });
+            if (typeof where !== 'string' || !where.trim()) return this.json(res, 400, { error: 'path must name a file or folder in Files' });
+            if (method === 'POST') {
+              const result = await service.bookmark(caller, projectId, where);
+              if (result.created) await this.filesChanged([projectId], req.headers[CONSOLE_CLIENT_HEADER]);
+              return this.json(res, result.created ? 201 : 200, result);
+            }
+            if (method === 'DELETE') {
+              const removed = await service.unbookmark(caller, projectId, where);
+              if (removed) await this.filesChanged([projectId], req.headers[CONSOLE_CLIENT_HEADER]);
+              return this.json(res, 200, { removed });
+            }
+            return this.json(res, 405, { error: 'GET|POST|DELETE /api/projects/:id/bookmarks {kind: file, path}' });
+          }
+          const [, scope, scopeId, what] = filesLog!;
+          const limit = Number(url.searchParams.get('limit') || 0) || undefined;
+          if (what === 'recent' && method === 'GET') {
+            const projectIds = scope === 'projects' ? [scopeId!]
+              : (await store.listProjects()).filter((project) => project.organizationId === scopeId).map((project) => project.id);
+            if (scope === 'projects' && !(await store.getProject(scopeId!))) return this.json(res, 404, { error: 'project not found' });
+            res.setHeader('cache-control', 'private, no-cache');
+            return this.json(res, 200, await service.recent(caller, projectIds, { ...(limit ? { limit } : {}),
+              ...(url.searchParams.get('after') ? { after: url.searchParams.get('after')! } : {}) }));
+          }
+          if (scope !== 'projects') return this.json(res, 404, { error: 'not found' });
+          const projectId = scopeId!;
+          if (!(await store.getProject(projectId))) return this.json(res, 404, { error: 'project not found' });
+          if (what === 'activity' && method === 'GET') {
+            res.setHeader('cache-control', 'private, no-cache');
+            const before = Number(url.searchParams.get('before') || 0) || undefined;
+            return this.json(res, 200, await service.history(caller, projectId, { ...(url.searchParams.get('path') ? { path: url.searchParams.get('path')! } : {}),
+              ...(before ? { before } : {}), ...(limit ? { limit } : {}) }));
+          }
+          if (what === 'opens' && method === 'POST') {
+            const body = await this.body(req);
+            if (typeof body.path !== 'string' || !body.path.trim()) return this.json(res, 400, { error: 'path must name a file in Files' });
+            await service.opened(caller, projectId, body.path);
+            return this.json(res, 200, { ok: true });
+          }
+          return this.json(res, 405, { error: 'GET /api/projects/:id/files/activity?path=, POST /api/projects/:id/files/opens {path}, GET /api/{projects,organizations}/:id/files/recent' });
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          return this.json(res, error instanceof FileNotFoundError ? 404 : error instanceof FileAccessError ? 403
+            : (error as { status?: number })?.status === 409 ? 409 : /project not found/.test(message) ? 404 : 502, { error: message });
         }
       }
       const projectWorkspace = p.match(/^\/api\/projects\/([^/]+)\/workspace$/);
@@ -13418,6 +13494,7 @@ export class Gateway {
   }
 
   private projectFilesService?: ProjectFiles;
+  private filesActivityService?: FilesActivity;
   private projectFiles(): ProjectFiles {
     return this.projectFilesService ??= this.deps.projectFiles ?? new ProjectFiles({ store: this.deps.store, workspaces: this.workspaces(),
       resources: this.deps.resources, gitCredential: projectRepositoryCredential(this.deps.store, { hosted: this.deps.hosted, githubApp: this.deps.githubApp }),
@@ -13429,14 +13506,16 @@ export class Gateway {
   }
 
   /** The artifact galleries of `projectIds` the caller may read the tasks of, as one, newest first. */
-  private async artifactGallery(token: string, projectIds: string[]): Promise<GalleryEntry[]> {
+  private async artifactGallery(token: string, projectIds: string[], caller: FilesCaller): Promise<GalleryEntry[]> {
     const galleries = await Promise.all(projectIds.map(async (projectId): Promise<GalleryEntry[]> => {
-      if (!(await this.authz.check(token, 'task:read', { projectId })).ok) return [];
+      // Files and folders people bookmarked (wiki planned/files-drive D8): whoever reads them, live at their path.
+      const bookmarked = projectFileBookmarkGallery(await this.filesActivity().bookmarks(caller, projectId).catch(() => []));
+      if (!(await this.authz.check(token, 'task:read', { projectId })).ok) return bookmarked;
       const repository = (await this.authz.check(token, 'repository:read', { projectId })).ok;
       // Files tasks attached for review, and messages people bookmarked (wiki features/bookmarks).
       const [files, messages] = await Promise.all([projectArtifactGallery({ store: this.deps.store, files: this.projectFiles() }, projectId, { repository }),
         projectBookmarkGallery(this.deps.store, projectId)]);
-      return [...files, ...messages];
+      return [...files, ...messages, ...bookmarked];
     }));
     return galleries.flat().sort((a, b) => b.at - a.at);
   }
@@ -13474,7 +13553,7 @@ export class Gateway {
   }
 
   /** The project's data and secrets as the Files page changes them (FileKeeping). */
-  private fileKeeping(principal: () => string): FileKeeping | undefined {
+  private fileKeeping(principal: () => string, via: 'files' | 'offline' = 'files'): FileKeeping | undefined {
     const resources = this.deps.resources, store = this.deps.store;
     if (!resources || !this.deps.broker) return undefined;
     return {
@@ -13484,7 +13563,9 @@ export class Gateway {
         const attachment = await store.getResourceAttachment(id);
         if (!attachment) throw new FileNotFoundError('That data is gone.');
         if ((attachment.currentRevisionId ?? undefined) !== base) throw new FileConflictError(`${attachment.name} changed meanwhile: try again.`);
-        const revision = await resources.importDirectory(id, source);
+        // The file activity log's rows come with the version (wiki planned/files-drive D2).
+        const actor = activityActor(principal());
+        const revision = await resources.importDirectory(id, source, actor ? { actor, via } : undefined);
         await store.appendAudit({ principalId: principal(), action: 'resource:revision', scopeKey: `project:${attachment.projectId}`,
           detail: { resourceId: id, revisionId: revision.id, via: 'files' } });
       },
@@ -13500,7 +13581,8 @@ export class Gateway {
           target: { kind: 'path', path: place.path, repository: place.repository }, access: 'write', isolation: 'fork',
           source: shape === 'file' ? { shape: 'file' } : {}, credentialHandles: [],
           storageLocationId: await resources.storageLocationFor(project.organizationId), publish: 'review' });
-        try { await resources.importDirectory(id, source); }
+        const actor = activityActor(principal());
+        try { await resources.importDirectory(id, source, actor ? { actor, via } : undefined); }
         catch (error) { await store.deleteResourceAttachment(id); throw error; }
         await store.appendAudit({ principalId: principal(), action: 'resource:create', scopeKey: `project:${projectId}`,
           detail: { resourceId: id, driver: 'volume@1', via: 'files' } });
@@ -13554,8 +13636,36 @@ export class Gateway {
     };
   }
 
-  private fileChanges(principal = () => 'system'): ProjectFileChanges {
-    return new ProjectFileChanges({ files: this.projectFiles(), keeping: this.fileKeeping(principal),
+  /** Files' activity log, Recent and bookmarks (wiki planned/files-drive D2, D7, D8). */
+  private filesActivity(): FilesActivity {
+    return this.filesActivityService ??= new FilesActivity({ store: this.deps.store, files: this.projectFiles(),
+      git: projectRepositoryCredential(this.deps.store, { hosted: this.deps.hosted, githubApp: this.deps.githubApp }) });
+  }
+
+  /** What a request's caller may read and change in a project's Files, asked of the permission engine once per project. */
+  private filesCaller(session: { apiToken: string }, identity: { actor: Parameters<typeof actorPrincipal>[0] }): FilesCaller {
+    const access = new Map<string, Promise<{ read: boolean; data: boolean }>>();
+    return {
+      principal: actorPrincipal(identity.actor),
+      access: (projectId) => access.get(projectId) ?? access.set(projectId, (async () => {
+        const [read, data] = await Promise.all([this.authz.check(session.apiToken, 'repository:read', { projectId }),
+          this.authz.check(session.apiToken, 'project:settings:read', { projectId })]);
+        return { read: read.ok, data: read.ok && data.ok };
+      })()).get(projectId)!,
+      mayWrite: async (projectId, place) => (await this.authz.check(session.apiToken,
+        place.kind === 'data' ? 'project:settings:write' : `merge-into:${place.branch}`, { projectId })).ok,
+    };
+  }
+
+  /** Commits the Files page pushed, into the activity log from each one's own diff. */
+  private async recordFilesCommits(projectId: string, commits: ReadonlyArray<{ repository: string; branch: string; commit: string }>,
+    actor: string | undefined, via: 'files' | 'offline'): Promise<void> {
+    if (!actor || !commits.length) return;
+    await this.filesActivity().recordCommits(projectId, commits, actor, via);
+  }
+
+  private fileChanges(principal = () => 'system', via: 'files' | 'offline' = 'files'): ProjectFileChanges {
+    return new ProjectFileChanges({ files: this.projectFiles(), keeping: this.fileKeeping(principal, via),
       gitCredential: projectRepositoryCredential(this.deps.store, { hosted: this.deps.hosted, githubApp: this.deps.githubApp }),
       // Writing wakes a parked world (a person is at work in it); the idle sweep parks it again.
       openWorld: async (taskId, handle) => {

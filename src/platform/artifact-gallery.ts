@@ -5,6 +5,7 @@ import { reviewTargetKey } from '../store/review-artifacts.js';
 import { worldFilesPath, type ProjectFiles } from '../world/project-files.js';
 import { bookmarkExcerpt } from '../domain/bookmarks.js';
 import type { WorldHandle } from '../world/types.js';
+import type { FileBookmarkView } from './files-activity.js';
 
 /**
  * The artifact gallery (wiki features/project-files): every file a task's
@@ -72,7 +73,38 @@ export interface GalleryMessage {
   at: number;
 }
 
-export type GalleryEntry = GalleryArtifact | GalleryMessage;
+/**
+ * A bookmarked file or folder (wiki planned/files-drive D8): shared with the
+ * project like a bookmarked message, and live — it is what its path holds now,
+ * or `gone` once nothing is there. Its viewer reads it as Files does.
+ */
+export interface GalleryFile {
+  kind: 'file';
+  projectId: string;
+  path: string;
+  name: string;
+  label: string;
+  folder: boolean;
+  gone?: true;
+  /** Read as Files reads it (files/raw), like a repository's file. */
+  source: 'repository';
+  mediaType: string;
+  bytes?: number;
+  createdBy: string;
+  createdByLabel?: string;
+  /** When it was bookmarked: the gallery's order. */
+  at: number;
+}
+
+export type GalleryEntry = GalleryArtifact | GalleryMessage | GalleryFile;
+
+/** A project's bookmarked files and folders as gallery entries (FilesActivity.bookmarks says what the reader may see). */
+export function projectFileBookmarkGallery(bookmarks: ReadonlyArray<FileBookmarkView>): GalleryFile[] {
+  return bookmarks.map((bookmark) => ({ kind: 'file' as const, projectId: bookmark.projectId, path: bookmark.path, name: bookmark.name, label: bookmark.name,
+    folder: bookmark.folder, ...(bookmark.gone ? { gone: true as const } : {}), source: 'repository' as const,
+    mediaType: bookmark.folder ? 'inode/directory' : mediaTypeOf(bookmark.name), ...(bookmark.size !== undefined ? { bytes: bookmark.size } : {}),
+    createdBy: bookmark.createdBy, ...(bookmark.createdByLabel ? { createdByLabel: bookmark.createdByLabel } : {}), at: bookmark.createdAt }));
+}
 
 export interface GalleryDeps {
   store: Store;

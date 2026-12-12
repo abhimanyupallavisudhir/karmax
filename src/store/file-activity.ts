@@ -1,0 +1,382 @@
+import type { SqlDatabase } from './sql.js';
+import {
+  fileActivityId, pathHash, type FileActivityKind, type FileActivityOp, type FileActivityRow, type FileActivityVia,
+} from '../domain/file-activity.js';
+
+/**
+ * The file activity log, opened files and file bookmarks (wiki
+ * planned/files-drive D2, D7, D8; features/project-files § Activity, Recent,
+ * Bookmarks). Three tables:
+ *
+ * - `file_activity`: one row per file change, written in the transaction that
+ *   records the change (a data revision, a Files commit, a landing).
+ * - `file_opens`: one row per (person, file) a person opened in Files, kept to
+ *   each person's newest {@link OPENS_PER_PERSON} at write time.
+ * - `file_bookmarks`: files and folders someone bookmarked, shared with the
+ *   project (as messages' bookmarks are).
+ *
+ * Paths are never in an index: each index holds `pathHash` (PostgreSQL's
+ * B-tree refuses a key over 2,704 bytes; wiki incidents/lessons). Nothing
+ * here scans: every read walks one index in order and stops at its limit.
+ */
+
+export const FILE_ACTIVITY_TABLES = `
+  CREATE TABLE IF NOT EXISTS file_activity (
+    id TEXT PRIMARY KEY, projectId TEXT NOT NULL, place TEXT NOT NULL, path TEXT NOT NULL, pathHash TEXT NOT NULL,
+    op TEXT NOT NULL, fromPath TEXT, kind TEXT NOT NULL, version TEXT NOT NULL, previousVersion TEXT,
+    contentId TEXT, size INTEGER, at INTEGER NOT NULL, actor TEXT NOT NULL, via TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_file_activity_file ON file_activity(projectId, place, pathHash, at);
+  CREATE INDEX IF NOT EXISTS idx_file_activity_actor ON file_activity(actor, at);
+  CREATE INDEX IF NOT EXISTS idx_file_activity_op ON file_activity(projectId, op, at);
+  CREATE INDEX IF NOT EXISTS idx_file_activity_project ON file_activity(projectId, at);
+  CREATE TABLE IF NOT EXISTS file_opens (
+    personId TEXT NOT NULL, projectId TEXT NOT NULL, place TEXT NOT NULL, pathHash TEXT NOT NULL, path TEXT NOT NULL, at INTEGER NOT NULL,
+    PRIMARY KEY (personId, projectId, place, pathHash)
+  );
+  CREATE INDEX IF NOT EXISTS idx_file_opens_person ON file_opens(personId, at);
+  CREATE TABLE IF NOT EXISTS file_bookmarks (
+    projectId TEXT NOT NULL, place TEXT NOT NULL, pathHash TEXT NOT NULL, path TEXT NOT NULL, kind TEXT NOT NULL,
+    createdBy TEXT NOT NULL, createdAt INTEGER NOT NULL,
+    PRIMARY KEY (projectId, place, pathHash)
+  );
+`;
+
+/** The migration's way back: everything {@link FILE_ACTIVITY_TABLES} made, dropped. */
+export const FILE_ACTIVITY_DOWN = `
+  DROP INDEX IF EXISTS idx_file_activity_file;
+  DROP INDEX IF EXISTS idx_file_activity_actor;
+  DROP INDEX IF EXISTS idx_file_activity_op;
+  DROP INDEX IF EXISTS idx_file_activity_project;
+  DROP INDEX IF EXISTS idx_file_opens_person;
+  DROP TABLE IF EXISTS file_activity;
+  DROP TABLE IF EXISTS file_opens;
+  DROP TABLE IF EXISTS file_bookmarks;
+`;
+
+export const FILE_ACTIVITY_TABLE_NAMES = ['file_activity', 'file_opens', 'file_bookmarks'] as const;
+
+/** Each person's opened files kept for Recent. */
+export const OPENS_PER_PERSON = 500;
+/** Bookmarked files and folders one project keeps (a list to come back to, not a second tree). */
+export const FILE_BOOKMARKS_PER_PROJECT_MAX = 1_000;
+
+type Row = Record<string, unknown>;
+const text = (value: unknown) => (value === null || value === undefined ? undefined : String(value));
+const num = (value: unknown) => (value === null || value === undefined ? undefined : Number(value));
+
+export function activityFromRow(row: Row): FileActivityRow {
+  return {
+    id: String(row.id), projectId: String(row.projectId), place: String(row.place), path: String(row.path),
+    op: String(row.op) as FileActivityOp, ...(text(row.fromPath) !== undefined ? { fromPath: text(row.fromPath)! } : {}),
+    kind: String(row.kind) as FileActivityKind, version: String(row.version),
+    ...(text(row.previousVersion) !== undefined ? { previousVersion: text(row.previousVersion)! } : {}),
+    ...(text(row.contentId) !== undefined ? { contentId: text(row.contentId)! } : {}),
+    ...(num(row.size) !== undefined ? { size: num(row.size)! } : {}),
+    at: Number(row.at), actor: String(row.actor), via: String(row.via) as FileActivityVia,
+  };
+}
+
+/** What one new version (or commit) changed, for {@link insertFileActivity}. */
+export interface ActivityBatch {
+  projectId: string;
+  place: string;
+  version: string;
+  previousVersion?: string;
+  at: number;
+  actor: string;
+  via: FileActivityVia;
+  changes: ReadonlyArray<{ path: string; op: FileActivityOp; fromPath?: string; kind?: FileActivityKind; contentId?: string; size?: number }>;
+}
+
+const INSERT_COLUMNS = '(id, projectId, place, path, pathHash, op, fromPath, kind, version, previousVersion, contentId, size, at, actor, via)';
+const CHUNK = 500;
+
+/** Record a batch's rows; a row recorded already (same place, version and path) is left as it is. Returns how many were new. */
+export async function insertFileActivity(db: SqlDatabase, batch: ActivityBatch): Promise<number> {
+  let written = 0;
+  for (let at = 0; at < batch.changes.length; at += CHUNK) {
+    const slice = batch.changes.slice(at, at + CHUNK);
+    const params: unknown[] = [];
+    for (const change of slice) {
+      params.push(fileActivityId(batch.projectId, batch.place, batch.version, change.path), batch.projectId, batch.place, change.path,
+        pathHash(change.path), change.op, change.fromPath ?? null, change.kind ?? 'file', batch.version, batch.previousVersion ?? null,
+        change.op === 'delete' ? null : change.contentId ?? null, change.op === 'delete' ? null : change.size ?? null,
+        batch.at, batch.actor, batch.via);
+    }
+    const values = slice.map(() => '(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').join(', ');
+    const result = await db.prepare(`INSERT INTO file_activity ${INSERT_COLUMNS} VALUES ${values} ON CONFLICT (id) DO NOTHING`).run(...params);
+    written += Number(result.changes ?? 0);
+  }
+  return written;
+}
+
+/** Newest first, from `before` (exclusive; a row's `at`) down. Each walks one index. */
+export interface Page { before?: number; limit: number }
+const pageOf = (page: Page) => ({ before: page.before ?? Number.MAX_SAFE_INTEGER, limit: Math.max(1, Math.min(500, Math.floor(page.limit))) });
+
+/** A file's (or folder's own) history: its rows, newest first. */
+export async function fileHistory(db: SqlDatabase, projectId: string, place: string, path: string, page: Page): Promise<FileActivityRow[]> {
+  const { before, limit } = pageOf(page);
+  const rows = await db.prepare(`SELECT * FROM file_activity WHERE projectId = ? AND place = ? AND pathHash = ? AND at < ?
+    ORDER BY at DESC, id DESC LIMIT ?`).all(projectId, place, pathHash(path), before, limit) as Row[];
+  // The hash names the path; the path itself is checked too (no collision ever answers for another file).
+  return rows.map(activityFromRow).filter((row) => row.path === path);
+}
+
+/**
+ * A project's rows, newest first; within `place` and under `folder` when
+ * given (the folder's own rows, everything inside it, and what moved out of
+ * it). Walks (projectId, at): a folder's rows are found among the project's,
+ * at most `scan` of them per call — `next` says where to go on from when the
+ * scan ended before the page filled.
+ */
+export async function projectActivity(db: SqlDatabase, projectId: string, page: Page & { place?: string; folder?: string; scan?: number })
+  : Promise<{ rows: FileActivityRow[]; next?: number }> {
+  const { before, limit } = pageOf(page);
+  if (page.place === undefined) {
+    const rows = (await db.prepare('SELECT * FROM file_activity WHERE projectId = ? AND at < ? ORDER BY at DESC LIMIT ?')
+      .all(projectId, before, limit) as Row[]).map(activityFromRow);
+    if (rows.length < limit) return { rows: byTime(rows) };
+    // A page ends between moments, never inside one: a version's rows share its moment.
+    const last = rows.at(-1)!.at;
+    const tied = (await db.prepare('SELECT * FROM file_activity WHERE projectId = ? AND at = ?').all(projectId, last) as Row[]).map(activityFromRow);
+    const all = new Map([...rows, ...tied].map((row) => [row.id, row]));
+    return { rows: byTime([...all.values()]), next: last };
+  }
+  const folder = page.folder ?? '';
+  const inside = (value: string | undefined) => value !== undefined && (folder === '' || value === folder || value.startsWith(`${folder}/`));
+  const matches = (row: FileActivityRow) => row.place === page.place && (inside(row.path) || inside(row.fromPath));
+  const scan = Math.max(limit, page.scan ?? 20_000);
+  const out: FileActivityRow[] = [];
+  let cursor = before, seen = 0;
+  while (seen < scan) {
+    const chunk = Math.min(1_000, scan - seen);
+    const rows = (await db.prepare('SELECT * FROM file_activity WHERE projectId = ? AND at < ? ORDER BY at DESC LIMIT ?')
+      .all(projectId, cursor, chunk) as Row[]).map(activityFromRow);
+    seen += rows.length;
+    out.push(...rows.filter(matches));
+    if (rows.length < chunk) return cutAtMoment(byTime(out), limit);
+    // Rows of one moment are never split between two reads.
+    const last = rows.at(-1)!.at;
+    const known = new Set(rows.map((row) => row.id));
+    out.push(...(await db.prepare('SELECT * FROM file_activity WHERE projectId = ? AND at = ?').all(projectId, last) as Row[])
+      .map(activityFromRow).filter((row) => !known.has(row.id) && matches(row)));
+    cursor = last;
+    if (out.length >= limit) return cutAtMoment(byTime(out), limit, cursor);
+  }
+  return { rows: byTime(out), next: cursor };
+}
+
+/** The first `limit` rows and the rest of the last one's moment; `next` where to go on (`more`: there is more past these rows). */
+function cutAtMoment(rows: FileActivityRow[], limit: number, more?: number): { rows: FileActivityRow[]; next?: number } {
+  if (rows.length <= limit) return { rows, ...(more !== undefined ? { next: more } : {}) };
+  const edge = rows[limit - 1]!.at;
+  let end = limit;
+  while (end < rows.length && rows[end]!.at === edge) end++;
+  return { rows: rows.slice(0, end), next: edge };
+}
+
+/** Newest first; one moment's rows (a version's) by path. */
+function byTime(rows: FileActivityRow[]): FileActivityRow[] {
+  return rows.sort((a, b) => b.at - a.at || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+}
+
+/** Deletions in a project, newest first (Trash, C1). */
+export async function projectDeletions(db: SqlDatabase, projectId: string, page: Page): Promise<FileActivityRow[]> {
+  const { before, limit } = pageOf(page);
+  return (await db.prepare(`SELECT * FROM file_activity WHERE projectId = ? AND op = 'delete' AND at < ? ORDER BY at DESC, id DESC LIMIT ?`)
+    .all(projectId, before, limit) as Row[]).map(activityFromRow);
+}
+
+/** The newest row of a file (its last change): who and when, or that it went. */
+export async function lastChange(db: SqlDatabase, projectId: string, place: string, path: string): Promise<FileActivityRow | undefined> {
+  return (await fileHistory(db, projectId, place, path, { limit: 1 }))[0];
+}
+
+// ── opened files ─────────────────────────────────────────────────────────────
+
+/** `personId` opened a file: its row says so now; then only their newest {@link OPENS_PER_PERSON} stay. */
+export async function recordOpen(db: SqlDatabase, open: { personId: string; projectId: string; place: string; path: string; at: number }): Promise<void> {
+  await db.transaction(async () => {
+    await db.prepare(`INSERT INTO file_opens (personId, projectId, place, pathHash, path, at) VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT (personId, projectId, place, pathHash) DO UPDATE SET at = excluded.at, path = excluded.path`)
+      .run(open.personId, open.projectId, open.place, pathHash(open.path), open.path, open.at);
+    const edge = await db.prepare('SELECT at FROM file_opens WHERE personId = ? ORDER BY at DESC LIMIT 1 OFFSET ?')
+      .get(open.personId, OPENS_PER_PERSON - 1) as { at: number } | undefined;
+    if (edge) await db.prepare('DELETE FROM file_opens WHERE personId = ? AND at < ?').run(open.personId, Number(edge.at));
+  });
+}
+
+export interface OpenRow { personId: string; projectId: string; place: string; path: string; at: number }
+
+// ── Recent ───────────────────────────────────────────────────────────────────
+
+/** One file of someone's Recent: the newest time they opened or changed it. */
+export interface RecentRow {
+  projectId: string;
+  place: string;
+  path: string;
+  at: number;
+  /** What they last did to it. */
+  did: 'opened' | 'changed';
+  /** Its last change by anyone (when it has one in the log). */
+  last?: Pick<FileActivityRow, 'actor' | 'at' | 'op' | 'version' | 'size' | 'contentId' | 'kind' | 'via'>;
+}
+
+/** Where a Recent page ends: the last row's time and file (several files share one time: a batch's). */
+export interface RecentCursor { at: number; key: string }
+export const recentKey = (row: { projectId: string; place: string; path: string }) => `${row.projectId}\n${row.place}\n${row.path}`;
+/** Recent's order: newest first, then by file (any fixed order will do; ties are a batch's files). */
+const recentOrder = (a: { at: number; key: string }, b: { at: number; key: string }) => b.at - a.at || (a.key < b.key ? 1 : a.key > b.key ? -1 : 0);
+
+/**
+ * Someone's Recent: the files they opened or changed, newest first, each
+ * once, within `projects` (those they may read). From `file_opens` by
+ * (personId, at) and `file_activity` by (actor, at), merged; a file is shown
+ * at its newest touch only (an older touch has a newer one, so it was shown
+ * already or is not shown), and not at all once its last change deleted it.
+ * `readable` drops places the reader may not see (data without
+ * project:settings:read; a repository or resource no longer there).
+ * At most about `scan` rows are read per call; `next` continues from there.
+ */
+export async function recentFiles(db: SqlDatabase, actor: string, options: {
+  projects: readonly string[]; after?: RecentCursor; limit: number; scan?: number;
+  readable?: (projectId: string, place: string) => boolean | Promise<boolean>;
+}): Promise<{ rows: RecentRow[]; next?: RecentCursor }> {
+  const limit = Math.max(1, Math.min(100, Math.floor(options.limit)));
+  if (!options.projects.length) return { rows: [] };
+  const projects = [...new Set(options.projects)].slice(0, 1_000);
+  const inProjects = `projectId IN (${projects.map(() => '?').join(', ')})`;
+  const scan = Math.max(limit * 4, options.scan ?? 2_000);
+  const chunk = Math.min(200, Math.max(limit * 2, 20));
+  type Candidate = { projectId: string; place: string; path: string; at: number; key: string; change?: FileActivityRow };
+  const after = options.after;
+  const beyond = (row: { at: number; key: string }) => !after || row.at < after.at || (row.at === after.at && row.key < after.key);
+  // One source read newest first, a chunk at a time; every row of the chunk's
+  // last millisecond comes with it, so a cursor never splits a batch.
+  const source = (read: (op: '<' | '<=' | '=', at: number, limit?: number) => Promise<Candidate[]>) => {
+    let edge = after?.at ?? Number.MAX_SAFE_INTEGER, op: '<' | '<=' = after ? '<=' : '<', done = false;
+    const buffer: Candidate[] = [];
+    return {
+      async head(): Promise<Candidate | undefined> {
+        while (!buffer.length && !done) {
+          const rows = await read(op, edge, chunk);
+          if (rows.length < chunk) done = true;
+          if (rows.length) {
+            const last = rows.at(-1)!.at;
+            const tied = rows.length === chunk ? await read('=', last) : [];
+            const all = new Map<string, Candidate>();
+            for (const row of [...rows, ...tied]) all.set(row.change ? row.change.id : row.key, row);
+            buffer.push(...[...all.values()].filter(beyond).sort(recentOrder));
+            read_ += all.size;
+            edge = last; op = '<';
+          }
+        }
+        return buffer[0];
+      },
+      shift: () => buffer.shift(),
+    };
+  };
+  let read_ = 0;
+  const opens = source(async (op, at, max) => (await db.prepare(`SELECT projectId, place, path, at FROM file_opens WHERE personId = ? AND at ${op} ? AND ${inProjects}
+    ORDER BY at DESC${max ? ' LIMIT ?' : ''}`).all(actor, at, ...projects, ...(max ? [max] : [])) as Row[])
+    .map((row) => { const c = { projectId: String(row.projectId), place: String(row.place), path: String(row.path), at: Number(row.at) }; return { ...c, key: recentKey(c) }; }));
+  const changes = source(async (op, at, max) => (await db.prepare(`SELECT * FROM file_activity WHERE actor = ? AND at ${op} ? AND ${inProjects}
+    ORDER BY at DESC${max ? ' LIMIT ?' : ''}`).all(actor, at, ...projects, ...(max ? [max] : [])) as Row[])
+    .map(activityFromRow).map((change) => ({ projectId: change.projectId, place: change.place, path: change.path, at: change.at, key: recentKey(change), change })));
+  const out: RecentRow[] = [];
+  const shown = new Set<string>();
+  let last: RecentCursor | undefined;
+  while (out.length < limit) {
+    if (read_ >= scan) return { rows: out, ...(last ? { next: last } : {}) };
+    const open = await opens.head(), change = await changes.head();
+    if (!open && !change) return { rows: out };
+    // The first in Recent's order; an open before a change of the same file at the same time.
+    const takeOpen = !!open && (!change || recentOrder(open, change) <= 0);
+    const candidate = (takeOpen ? opens.shift() : changes.shift())!;
+    last = { at: candidate.at, key: candidate.key };
+    if (candidate.change && (candidate.change.op === 'delete' || candidate.change.kind === 'folder')) continue;
+    if (shown.has(candidate.key)) continue;
+    // A newer touch of the same file by the same person: it is (or was) shown there.
+    if (await newerTouch(db, actor, candidate)) continue;
+    shown.add(candidate.key);
+    if (options.readable && !(await options.readable(candidate.projectId, candidate.place))) continue;
+    const latest = await lastChange(db, candidate.projectId, candidate.place, candidate.path);
+    if (latest?.op === 'delete') continue;
+    out.push({ projectId: candidate.projectId, place: candidate.place, path: candidate.path, at: candidate.at, did: candidate.change ? 'changed' : 'opened',
+      ...(latest ? { last: { actor: latest.actor, at: latest.at, op: latest.op, version: latest.version, kind: latest.kind, via: latest.via,
+        ...(latest.size !== undefined ? { size: latest.size } : {}), ...(latest.contentId ? { contentId: latest.contentId } : {}) } } : {}) });
+  }
+  return { rows: out, ...(last ? { next: last } : {}) };
+}
+
+async function newerTouch(db: SqlDatabase, actor: string, row: { projectId: string; place: string; path: string; at: number }): Promise<boolean> {
+  const hash = pathHash(row.path);
+  const opened = await db.prepare('SELECT at FROM file_opens WHERE personId = ? AND projectId = ? AND place = ? AND pathHash = ?')
+    .get(actor, row.projectId, row.place, hash) as { at: number } | undefined;
+  if (opened && Number(opened.at) > row.at) return true;
+  return Boolean(await db.prepare('SELECT 1 AS found FROM file_activity WHERE projectId = ? AND place = ? AND pathHash = ? AND at > ? AND actor = ? LIMIT 1')
+    .get(row.projectId, row.place, hash, row.at, actor));
+}
+
+// ── bookmarks ────────────────────────────────────────────────────────────────
+
+export interface FileBookmarkRow { projectId: string; place: string; path: string; kind: 'file' | 'folder'; createdBy: string; createdAt: number }
+
+function bookmarkFromRow(row: Row): FileBookmarkRow {
+  return { projectId: String(row.projectId), place: String(row.place), path: String(row.path), kind: row.kind === 'folder' ? 'folder' : 'file',
+    createdBy: String(row.createdBy), createdAt: Number(row.createdAt) };
+}
+
+/** A project's bookmarked files and folders, newest first. */
+export async function fileBookmarks(db: SqlDatabase, projectId: string, limit = FILE_BOOKMARKS_PER_PROJECT_MAX): Promise<FileBookmarkRow[]> {
+  return (await db.prepare('SELECT * FROM file_bookmarks WHERE projectId = ? ORDER BY createdAt DESC LIMIT ?').all(projectId, limit) as Row[]).map(bookmarkFromRow);
+}
+
+export async function fileBookmark(db: SqlDatabase, projectId: string, place: string, path: string): Promise<FileBookmarkRow | undefined> {
+  const row = await db.prepare('SELECT * FROM file_bookmarks WHERE projectId = ? AND place = ? AND pathHash = ?').get(projectId, place, pathHash(path)) as Row | undefined;
+  return row && String(row.path) === path ? bookmarkFromRow(row) : undefined;
+}
+
+export class FileBookmarkLimitError extends Error {
+  /** As the platform's ConflictError: the gateway answers 409. */
+  code = 'conflict';
+  status = 409;
+  constructor(readonly max: number) { super(`A project keeps at most ${max} bookmarked files: remove one first.`); this.name = 'FileBookmarkLimitError'; }
+}
+
+/** Bookmark it unless it is already (then that one stands); at most `max` per project. */
+export async function addFileBookmark(db: SqlDatabase, row: FileBookmarkRow, max = FILE_BOOKMARKS_PER_PROJECT_MAX): Promise<{ row: FileBookmarkRow; created: boolean }> {
+  return db.transaction(async () => {
+    await db.lock(`file-bookmarks:${row.projectId}`);
+    const existing = await fileBookmark(db, row.projectId, row.place, row.path);
+    if (existing) return { row: existing, created: false };
+    const count = Number((await db.prepare('SELECT COUNT(*) AS n FROM file_bookmarks WHERE projectId = ?').get(row.projectId) as { n: number }).n);
+    if (count >= max) throw new FileBookmarkLimitError(max);
+    await db.prepare('INSERT INTO file_bookmarks (projectId, place, pathHash, path, kind, createdBy, createdAt) VALUES (?, ?, ?, ?, ?, ?, ?)')
+      .run(row.projectId, row.place, pathHash(row.path), row.path, row.kind, row.createdBy, row.createdAt);
+    return { row, created: true };
+  });
+}
+
+export async function removeFileBookmark(db: SqlDatabase, projectId: string, place: string, path: string): Promise<FileBookmarkRow | undefined> {
+  return db.transaction(async () => {
+    await db.lock(`file-bookmarks:${projectId}`);
+    const existing = await fileBookmark(db, projectId, place, path);
+    if (!existing) return undefined;
+    await db.prepare('DELETE FROM file_bookmarks WHERE projectId = ? AND place = ? AND pathHash = ?').run(projectId, place, pathHash(path));
+    return existing;
+  });
+}
+
+/** Everything of a project (its deletion). */
+export async function deleteProjectFileRows(db: SqlDatabase, projectIds: readonly string[]): Promise<void> {
+  for (const projectId of projectIds)
+    for (const table of FILE_ACTIVITY_TABLE_NAMES) await db.prepare(`DELETE FROM ${table} WHERE projectId = ?`).run(projectId);
+}
+
+/** Everything about one place (a data resource deleted): its history, opens and bookmarks. */
+export async function deletePlaceFileRows(db: SqlDatabase, projectId: string, place: string): Promise<void> {
+  for (const table of FILE_ACTIVITY_TABLE_NAMES) await db.prepare(`DELETE FROM ${table} WHERE projectId = ? AND place = ?`).run(projectId, place);
+}
