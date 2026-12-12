@@ -66,4 +66,31 @@ it('gives the total to organization readers and each project only to those who m
   // Another organization: nothing to read there.
   const elsewhere = await f.store.createOrganization({ name: 'Elsewhere', ownerUserId: 'someone' });
   expect(await get(guest, '', elsewhere.id)).toEqual({ status: 404, body: { error: 'organization not found' } });
+
+  // An outsider cannot tell an organization that exists from one that does not, in either form.
+  const outsider = (await f.tokens.mintPrincipal('user:outsider', ['project:read', 'organization:read'] as any, undefined, undefined, elsewhere.id)).token;
+  for (const query of ['', `?project=${f.project.id}`, '?project=prj_nope']) {
+    const existing = await get(outsider, query, organizationId);
+    const unknown = await get(outsider, query, 'org_does_not_exist');
+    expect(existing.status).toBe(404);
+    expect(unknown).toEqual(existing);
+  }
+  expect((await get(outsider, '', organizationId)).body).toEqual({ error: 'organization not found' });
+  expect((await get(outsider, `?project=${f.project.id}`, organizationId)).body).toEqual({ error: 'project not found' });
+});
+
+it('counts data of a deleted resource whose files remain as data, under no project', async () => {
+  const f = await projectFilesFixture(cleanups);
+  const organizationId = f.project.organizationId!;
+  const stored = await f.store.resourceStoredBytes(f.data.id);
+  const gone = await f.store.createResourceAttachment({ organizationId, projectId: f.project.id, name: 'gone', driver: 'volume@1',
+    target: { kind: 'path', path: 'gone' }, access: 'write', isolation: 'fork', source: {}, credentialHandles: [], publish: 'review' });
+  await f.store.recordRepositoryFile({ repository: `res-${gone.id}`, attachmentId: gone.id, organizationId, kind: 'data', name: 'p', bytes: 7_000 });
+  await f.store.deleteResourceAttachment(gone.id); // its repository's files are removed later, by upkeep
+  const member = (await f.tokens.mintPrincipal('user:alice', capsOf('viewer') as any, undefined, undefined, organizationId)).token;
+  const response = await fetch(`${f.server.url}/api/organizations/${organizationId}/storage-usage`, { headers: { authorization: `Bearer ${member}` } });
+  const body = await response.json() as any;
+  expect(body.organization.dataBytes).toBe(stored + 7_000);
+  expect(body.organization.otherBytes).toBe(body.organization.usedBytes - stored - 7_000);
+  expect(body.projects).toEqual([{ projectId: f.project.id, bytes: stored }]);
 });

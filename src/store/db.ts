@@ -9355,6 +9355,13 @@ export class Store {
     });
   }
 
+  /** Every resource repository's stored bytes in the organization's managed storage, from the running totals. */
+  async managedRepositoryBytes(organizationId: string): Promise<number> {
+    const managed = ((await this.db.prepare(`SELECT id FROM storage_locations WHERE organizationId=? AND kind='managed'`)
+      .get(organizationId)) as { id?: string } | undefined)?.id ?? '';
+    return locationRepositoryBytes(this.db, organizationId, managed, true);
+  }
+
   /** Each project's stored data in the organization's managed storage, from the running totals. */
   async managedRepositoryBytesByProject(organizationId: string): Promise<Map<string, number>> {
     const managed = ((await this.db.prepare(`SELECT id FROM storage_locations WHERE organizationId=? AND kind='managed'`)

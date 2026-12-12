@@ -22,7 +22,7 @@ export interface OrganizationStorageUsage {
   usedBytes: number;
   /** null: no limit (a private installation without a cap). */
   quotaBytes: number | null;
-  /** Of `usedBytes`, the projects' data. */
+  /** Of `usedBytes`, data resources' repositories (with those of deleted resources whose files remain). */
   dataBytes: number;
   /** Of `usedBytes`, saved task workspaces, review files and hosted repositories. */
   otherBytes: number;
@@ -59,26 +59,29 @@ export function storageState(usedBytes: number, quotaBytes: number | null): Stor
 export async function storageUsageView(store: Store, organizationId: string, access: {
   seeTotal: boolean; readable: (projectId: string) => Promise<boolean>; projectId?: string;
 }): Promise<StorageUsageView> {
-  if (!(await store.getOrganization(organizationId))) throw new StorageUsageNotFound('organization not found');
-  const inOrganization = await store.listOrganizationProjects(organizationId);
+  // An organization that does not exist answers exactly as one the caller may
+  // not read: what a refusal says depends only on what the caller may see.
+  const exists = Boolean(await store.getOrganization(organizationId));
+  const inOrganization = exists ? await store.listOrganizationProjects(organizationId) : [];
   const wanted = access.projectId ? inOrganization.filter((project) => project.id === access.projectId) : inOrganization;
   const readable: string[] = [];
   for (const project of wanted) if (await access.readable(project.id)) readable.push(project.id);
   if (access.projectId && !readable.length) throw new StorageUsageNotFound('project not found');
-  if (!access.seeTotal && !readable.length) throw new StorageUsageNotFound('organization not found');
+  if (!exists || (!access.seeTotal && !readable.length)) throw new StorageUsageNotFound('organization not found');
   const byProject = await store.managedRepositoryBytesByProject(organizationId);
   return {
     organizationId,
-    ...(access.seeTotal ? { organization: await organizationUsage(store, organizationId, byProject) } : {}),
+    ...(access.seeTotal ? { organization: await organizationUsage(store, organizationId) } : {}),
     projects: readable.map((projectId) => ({ projectId, bytes: byProject.get(projectId) ?? 0 })),
   };
 }
 
-async function organizationUsage(store: Store, organizationId: string, byProject: Map<string, number>): Promise<OrganizationStorageUsage> {
+async function organizationUsage(store: Store, organizationId: string): Promise<OrganizationStorageUsage> {
   const usage = await store.managedStorageUsage(organizationId);
   const usedBytes = usage.retainedBytes;
   const quotaBytes = usage.quotaBytes ?? null;
-  const dataBytes = Math.min(usedBytes, [...byProject.values()].reduce((a, b) => a + b, 0));
+  // Every resource repository in managed storage, also of resources deleted while their files remain (not in any project's figure).
+  const dataBytes = Math.min(usedBytes, await store.managedRepositoryBytes(organizationId));
   const over = await store.storageOverQuota(organizationId);
   return {
     usedBytes, quotaBytes, dataBytes, otherBytes: Math.max(0, usedBytes - dataBytes),
