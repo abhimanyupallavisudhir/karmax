@@ -47,7 +47,7 @@ async function run({ exitFirst }) {
   global.wirePullRequestApprovals = () => {};
   global.api = async () => ({ kind: 'run', procId: 'execution-1', server: true,
     openUrls: ['https://p-1.preview.tavya.test/preview/preview-1/?token=t'] });
-  eval(`${extractFn('wireReviewActions')}; global.wireReviewActions = wireReviewActions;`);
+  eval(`${extractFn('reviewActionSource')}; ${extractFn('wireReviewActions')}; global.wireReviewActions = wireReviewActions;`);
   global.wireReviewActions({ taskId: 'task-1', reviewInfo: { actions: [{ kind: 'run' }] } });
   await click();
   if (exitFirst) {

@@ -807,7 +807,7 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
     },
   }, async ({ taskId, trigger }) => wrap(async () => (await ops.addFollowUpTrigger(taskId, trigger))));
   server.registerTool('update_status', {
-    description: "Keep a task's Status card current: the one card beside its conversation that tells the people it works for everything they need to know now, since what matters gets lost in single messages. Sections: you (Needs you: a step a person takes outside tavya; never a question), answers (title = their question, body = your current answer), info (plans, designs, trade-offs; group names a sub-section), work (Agent's work: one user-facing item per thing asked for, with a status). Each item is applied in order: a new id adds it, a known id updates it in place (so saying it again never duplicates it: replace an answer, never append), delete: true removes one you added. now sets the one line at the top: what you are doing, waiting on or blocked on. Returns the card, with what the task waits on from people (your forms and questions, its requests, its Review) as read-only Needs-you items that tick themselves when answered; pass nothing to just read it.",
+    description: "Keep a task's Status card current: the one card beside its conversation that tells the people it works for everything they need to know now, since what matters gets lost in single messages. Sections: you (Needs you: a step a person takes outside tavya; never a question), answers (title = their question, body = your current answer), info (plans, designs, trade-offs; group names a sub-section), work (Agent's work: one user-facing item per thing asked for, with a status). Each item is applied in order: a new id adds it, a known id updates it in place (so saying it again never duplicates it: replace an answer, never append), delete: true removes one you added (and its attachments). attachments backs an item with evidence people open in one click, under its body: the same run/open actions as create_review_info, with the same limits; a file of your world is saved as it is at that moment (so attach it again after changing it), a web page is a link, a command runs in your world. Said again they replace the item's attachments; [] removes them. now sets the one line at the top: what you are doing, waiting on or blocked on. Returns the card, with what the task waits on from people (your forms and questions, its requests, its Review) as read-only Needs-you items that tick themselves when answered; pass nothing to just read it.",
     inputSchema: {
       taskId: z.string().describe('Usually your own task.'),
       now: z.string().optional().describe('The line at the top of the card (≤120 characters); "" clears it. It stands until the task\'s state changes.'),
@@ -822,6 +822,14 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
         task: z.string().optional().describe('work: the task doing it (#12 or its id); its end closes the item.'),
         group: z.string().optional().describe('info only: a sub-section, e.g. "Trade-offs".'),
         done: z.boolean().optional().describe('you: ticked. work: same as status done.'),
+        attachments: z.array(z.object({
+          kind: z.enum(['open', 'run']),
+          label: z.string().describe('Short name people see.'),
+          target: z.string().optional().describe('open: a file of your world (world-relative path; saved now, at most 100 MiB) or an absolute URL. Not source code.'),
+          command: z.string().optional().describe('run: the shell command executed in your world.'),
+          server: z.boolean().optional().describe('run: a long-lived server (stream logs + Stop).'),
+          openUrls: z.array(z.string()).optional().describe('run: URLs to open once it is up.'),
+        })).optional().describe('Evidence for it (a screenshot, report, chart, video; a page; a command): replaces its attachments; [] removes them.'),
         delete: z.boolean().optional(),
       })).optional(),
     },
