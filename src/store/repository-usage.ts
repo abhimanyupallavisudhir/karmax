@@ -14,7 +14,10 @@ import type { SqlDatabase } from './sql.js';
 //
 // Derived: never exported or imported; computed once from the file rows by the
 // migration (`migration:resource-repository-usage:v1`), checked against them
-// by the daily reconciliation, and dropped by the down migration.
+// by the daily reconciliation, and dropped by the down migration. Until that
+// check runs a total may be stale: it may show a wrong figure, but a quota never
+// refuses on it — one about to refuse recounts that organization's totals first
+// (Store.storageLocationUsageForQuota).
 
 export const REPOSITORY_USAGE_TABLES = `
   CREATE TABLE IF NOT EXISTS resource_repository_usage (
@@ -41,16 +44,17 @@ export async function countRepositoryFile(db: SqlDatabase, file: { attachmentId:
     .run(file.attachmentId, locationKey(file.storageLocationId), file.organizationId, sign * Number(file.bytes), sign);
 }
 
-/** The totals as the file rows give them, by a scan: the migration's starting
- * point and the daily check's reference. */
-const SUMMED = `SELECT attachmentId, COALESCE(storageLocationId, '') AS storageLocationId, MIN(organizationId) AS organizationId,
-  COALESCE(SUM(bytes), 0) AS bytes, COUNT(*) AS files
-  FROM resource_repository_files WHERE kind <> 'locks' GROUP BY attachmentId, COALESCE(storageLocationId, '')`;
+/** The totals as the file rows give them, by a scan (of one organization's
+ * rows, or all): the migration's starting point and the checks' reference. */
+const summed = (organizationId?: string) => `SELECT attachmentId, COALESCE(storageLocationId, '') AS storageLocationId,
+  MIN(organizationId) AS organizationId, COALESCE(SUM(bytes), 0) AS bytes, COUNT(*) AS files
+  FROM resource_repository_files WHERE kind <> 'locks'${organizationId === undefined ? '' : ' AND organizationId=?'}
+  GROUP BY attachmentId, COALESCE(storageLocationId, '')`;
 
 /** Up: compute every total once from the file rows (replacing any). */
 export async function computeRepositoryUsage(db: SqlDatabase): Promise<void> {
   await db.prepare('DELETE FROM resource_repository_usage').run();
-  await db.prepare(`INSERT INTO resource_repository_usage (attachmentId, storageLocationId, organizationId, bytes, files) ${SUMMED}`).run();
+  await db.prepare(`INSERT INTO resource_repository_usage (attachmentId, storageLocationId, organizationId, bytes, files) ${summed()}`).run();
 }
 
 /** Down: the table goes (a release without it ignores it anyway); the next up computes it again. */
@@ -65,13 +69,16 @@ type UsageRow = { attachmentId: string; storageLocationId: string; organizationI
 const key = (row: Pick<UsageRow, 'attachmentId' | 'storageLocationId'>) => `${row.attachmentId}\u0000${row.storageLocationId}`;
 
 /** Where a total disagrees with the rows it counts (a write by a release that
- * did not keep it — a rollback — or a bug). With `repair`, each is recomputed
- * under its row's lock, so a file recorded meanwhile is counted exactly once:
- * a writer holding the row is waited for and then seen; one that has not
- * reached it yet adds its bytes after the repair. */
-export async function checkRepositoryUsage(db: SqlDatabase, options: { repair?: boolean } = {}): Promise<RepositoryUsageDrift[]> {
-  const actual = new Map(((await db.prepare(SUMMED).all()) as UsageRow[]).map((row) => [key(row), row]));
-  const recorded = new Map(((await db.prepare('SELECT * FROM resource_repository_usage').all()) as UsageRow[]).map((row) => [key(row), row]));
+ * did not keep it — a rollback — or a bug): every organization's (the daily
+ * check), or one's (a quota about to refuse on its totals: Store.recountRepositoryUsage).
+ * With `repair`, each is recomputed under its row's lock, so a file recorded
+ * meanwhile is counted exactly once: a writer holding the row is waited for
+ * and then seen; one that has not reached it yet adds its bytes after the repair. */
+export async function checkRepositoryUsage(db: SqlDatabase, options: { repair?: boolean; organizationId?: string } = {}): Promise<RepositoryUsageDrift[]> {
+  const scope = options.organizationId === undefined ? [] : [options.organizationId];
+  const actual = new Map(((await db.prepare(summed(options.organizationId)).all(...scope)) as UsageRow[]).map((row) => [key(row), row]));
+  const recorded = new Map(((await db.prepare(`SELECT * FROM resource_repository_usage${scope.length ? ' WHERE organizationId=?' : ''}`)
+    .all(...scope)) as UsageRow[]).map((row) => [key(row), row]));
   const drift: RepositoryUsageDrift[] = [];
   for (const id of new Set([...actual.keys(), ...recorded.keys()])) {
     const a = actual.get(id), r = recorded.get(id);
