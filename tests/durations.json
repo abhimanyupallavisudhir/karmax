@@ -618,7 +618,7 @@
   "tests/parking-grace.test.ts": 2.7,
   "tests/participant-roles.test.ts": 0,
   "tests/participant-waits-e2e.test.ts": 28.7,
-  "tests/participant-waits.test.ts": 129.6,
+  "tests/participant-waits.test.ts": 141.6,
   "tests/participants.test.ts": 0,
   "tests/pass-format.test.ts": 0.1,
   "tests/passkey.test.ts": 1.3,
