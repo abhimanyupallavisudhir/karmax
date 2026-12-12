@@ -39,6 +39,7 @@ const rows = (page: Page) => page.locator('#files-body .files-row .files-name').
 const upload = async (page: Page, files: Array<{ name: string; mimeType: string; buffer: Buffer }>) => {
   const chooser = page.waitForEvent('filechooser');
   await page.keyboard.press('Shift+U');
+  await page.locator('.files-menu button', { hasText: /^Files/ }).click();
   await (await chooser).setFiles(files);
 };
 

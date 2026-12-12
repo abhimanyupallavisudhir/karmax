@@ -63,8 +63,8 @@ export const CORE_COMMANDS: CommandDecl[] = [
   { id: 'files.address', title: 'Type a path', keybinding: 'g l' },
   { id: 'files.newFile', title: 'New file', keybinding: 'T' },
   { id: 'files.newFolder', title: 'New folder', keybinding: 'F' },
-  { id: 'files.upload', title: 'Upload files', keybinding: 'U' },
-  { id: 'files.edit', title: 'Edit file', keybinding: 'e' },
+  { id: 'files.upload', title: 'Upload', keybinding: 'U' },
+  { id: 'files.edit', title: 'Edit file', keybinding: 'E' },
   { id: 'files.terminal', title: 'Terminal', keybinding: 'ctrl+`' },
   // The Files keyboard (wiki features/project-files § Keyboard); the moves (arrows, Home/End, PgUp/PgDn, with Shift) are the console's grammar.
   { id: 'files.filter', title: 'Filter this folder', keybinding: '/' },
@@ -78,6 +78,7 @@ export const CORE_COMMANDS: CommandDecl[] = [
   { id: 'files.selectAll', title: 'Select all', keybinding: 'meta+a' },
   { id: 'files.deselect', title: 'Clear the selection', keybinding: 'Escape' },
   { id: 'files.clearFilter', title: 'Clear the filter', keybinding: 'Escape' },
+  { id: 'files.leaveList', title: 'Leave the file list', keybinding: 'Escape' },
   { id: 'files.close', title: 'Back to the folder', keybinding: 'Escape' },
   { id: 'files.copy', title: 'Copy', keybinding: 'meta+c' },
   { id: 'files.cut', title: 'Cut', keybinding: 'meta+x' },

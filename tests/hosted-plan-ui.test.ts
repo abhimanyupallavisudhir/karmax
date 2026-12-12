@@ -332,7 +332,8 @@ describe('Plan & billing', () => {
   });
 
   it('shows a failed payment\'s date and Pay now beside a gift too (DB-6), the next bill (DB-2), packs left with their expiry, and names Paddle', () => {
-    const graceEndsAt = Date.UTC(2026, 11, 10, 13, 35);
+    // A grace still running (the notice names its date only then): relative to now, never a fixed day that passes.
+    const graceEndsAt = Date.now() + 3 * 86_400_000;
     const html = markup(entitlements({ plan: 'team', planName: 'Team', maxMembers: null, currentMemberCount: 2,
       compute: { usedMicros: 0, topUpMicros: 18_000_000, creditMicros: 13_000_000, from: Date.UTC(2026, 11, 1), to: Date.UTC(2027, 0, 1), providers: ['e2b'] } }),
     status({ plan: 'team', billedPlan: 'free', status: 'past_due', access: 'active', gift: { plan: 'team', seats: 2 }, graceEndsAt,

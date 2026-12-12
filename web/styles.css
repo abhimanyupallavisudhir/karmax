@@ -2790,6 +2790,7 @@ button.profile-plan-head:hover .profile-plan-org { color:var(--accent); }
 .help-grid { overflow: auto; padding: 14px 18px 16px; columns: 2 300px; column-gap: 32px; }
 .help-section { break-inside: avoid; padding-bottom: 12px; }
 .help-section .section-h { margin: 0 0 4px; }
+.help-note { margin: 0 0 6px; font-size: var(--fs-12); color: var(--ink-3); }
 .help-row { display: grid; grid-template-columns: 84px 1fr; gap: 12px; padding: 3px 0; font-size: var(--fs-13); align-items: baseline; }
 .help-row .key { justify-self: start; max-width: 100%; font-family: var(--font-mono); font-size: var(--fs-11); color: var(--ink-2); background: var(--surface-2); border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 5px; padding: 0 6px; min-width: 22px; text-align: center; white-space: normal; }
 /* Chord hints: after a prefix key (g, v, .) each control the next key reaches

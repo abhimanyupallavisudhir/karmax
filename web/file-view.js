@@ -81,12 +81,14 @@
   const collator = typeof Intl !== 'undefined' ? new Intl.Collator('en', { numeric: true, sensitivity: 'base' }) : null;
   const isFolder = (entry) => entry.kind === 'directory' || entry.kind === 'submodule';
   const fileType = (name) => (/\.([a-z0-9]{1,8})$/i.exec(name)?.[1] || '').toUpperCase();
+  // What a person sees an entry called: the project wiki is "Wiki", never its storage folder's name (CEO 2026-12-11).
+  const label = (entry) => (entry.mount === 'wiki' ? 'Wiki' : entry.name);
   const isPhoto = (entry) => entry.kind === 'file' && (IMAGE.test(entry.name) || VIDEO.test(entry.name));
 
   function sortEntries(entries, sort) {
     const key = SORTS[sort?.key] ? sort.key : 'name';
     const dir = sort?.dir === -1 ? -1 : 1;
-    const byName = (a, b) => (collator ? collator.compare(a.name, b.name) : 0) || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+    const byName = (a, b) => { const x = label(a), y = label(b); return (collator ? collator.compare(x, y) : 0) || (x < y ? -1 : x > y ? 1 : 0); };
     const value = (entry) => (key === 'modified' ? entry.modified : key === 'size' && !isFolder(entry) ? entry.size : undefined);
     return [...entries].sort((a, b) => {
       const folders = Number(isFolder(b)) - Number(isFolder(a));
@@ -132,10 +134,10 @@
     const thumb = (entry, where) => thumbable(entry)
       ? `<img class="files-thumb" src="${esc(ctx.raw(where))}" alt="" loading="lazy" decoding="async">` : '';
     const badge = (entry) => entry.mount === 'data' ? '<span class="files-badge" title="Data resource mounted here">data</span>'
-      : entry.mount === 'wiki' ? '<span class="files-badge" title="The project wiki">wiki</span>' : '';
+      : '';
     const size = (entry) => entry.size !== undefined && (!isFolder(entry) || entry.mount) ? esc(formatBytes(entry.size)) : '';
     const modified = (entry) => entry.modified ? `<time datetime="${esc(new Date(entry.modified).toISOString())}" title="${esc(fullTime(entry.modified))}">${esc(formatModified(entry.modified))}</time>` : '';
-    const rowAttrs = (entry, extra = '') => `class="files-row kind-${esc(entry.kind)}${entry.mount ? ` mount-${esc(entry.mount)}` : ''}${extra}" data-name="${esc(entry.name)}" data-kind="${esc(entry.kind)}"${entry.mount ? ` data-mount="${esc(entry.mount)}"` : ''}`;
+    const rowAttrs = (entry, extra = '') => `class="files-row kind-${esc(entry.kind)}${entry.mount ? ` mount-${esc(entry.mount)}` : ''}${extra}" data-name="${esc(entry.name)}"${label(entry) !== entry.name ? ` data-label="${esc(label(entry))}"` : ''} data-kind="${esc(entry.kind)}"${entry.mount ? ` data-mount="${esc(entry.mount)}"` : ''}`;
     const sort = ctx.sort?.key && SORTS[ctx.sort.key] ? ctx.sort : { key: 'name', dir: 1 };
     // The column headers sort (when the caller can re-draw); in a grid, the same three as a compact strip.
     const header = (cls) => `<div class="${cls}" role="group" aria-label="Sort by">${Object.entries(SORTS).map(([key, label]) => {
@@ -151,7 +153,7 @@
       return `${header('files-head')}<ul class="files-list" role="list">${sortEntries(entries, sort).map((entry) => {
         const where = join(node.path, entry.name);
         return `<li ${rowAttrs(entry)}>
-      <a class="files-link" href="${esc(ctx.href(where))}"${ctx.link || ''}><span class="files-icon">${icon(entry)}${thumb(entry, where)}</span><span class="files-name">${esc(entry.name)}</span>${badge(entry)}</a>
+      <a class="files-link" href="${esc(ctx.href(where))}"${ctx.link || ''}${ctx.keys === false ? ' tabindex="-1"' : ''}><span class="files-icon">${icon(entry)}${thumb(entry, where)}</span><span class="files-name">${esc(label(entry))}</span>${badge(entry)}</a>
       <span class="files-modified">${modified(entry)}</span><span class="files-size">${size(entry)}</span></li>`;
       }).join('')}</ul>`;
     }
@@ -161,9 +163,9 @@
       const video = entry.kind === 'file' && VIDEO.test(entry.name);
       const type = entry.kind === 'file' ? fileType(entry.name) : '';
       const media = isFolder(entry) || entry.mount || !type ? `<span class="files-tile-icon">${icon(entry)}</span>` : `<span class="files-tile-type">${esc(type)}</span>`;
-      const hint = [entry.name, entry.modified ? fullTime(entry.modified) : '', entry.size !== undefined && !isFolder(entry) ? formatBytes(entry.size) : ''].filter(Boolean).join('\n');
+      const hint = [label(entry), entry.modified ? fullTime(entry.modified) : '', entry.size !== undefined && !isFolder(entry) ? formatBytes(entry.size) : ''].filter(Boolean).join('\n');
       return `<li ${rowAttrs(entry, ' files-tile')}>
-      <a class="files-link" href="${esc(ctx.href(where))}"${ctx.link || ''} title="${esc(hint)}"${photos ? ` aria-label="${esc(entry.name)}"` : ''}><span class="files-tile-media${thumbable(entry) ? ' thumbable' : ''}">${media}${thumb(entry, where)}${video ? '<span class="files-tile-play" aria-hidden="true">▶</span>' : ''}</span>${photos ? '' : `<span class="files-name">${esc(entry.name)}</span>`}</a></li>`;
+      <a class="files-link" href="${esc(ctx.href(where))}"${ctx.link || ''}${ctx.keys === false ? ' tabindex="-1"' : ''} title="${esc(hint)}"${photos ? ` aria-label="${esc(label(entry))}"` : ''}><span class="files-tile-media${thumbable(entry) ? ' thumbable' : ''}">${media}${thumb(entry, where)}${video ? '<span class="files-tile-play" aria-hidden="true">▶</span>' : ''}</span>${photos ? '' : `<span class="files-name">${esc(label(entry))}</span>`}</a></li>`;
     };
     if (layout === 'grid') return `${ctx.onSort ? header('files-head files-grid-head') : ''}<ul class="files-list files-grid" role="list">${sortEntries(entries, sort).map((entry) => tile(entry, false)).join('')}</ul>`;
     // Photos: only images and videos, newest first, a group per day.
@@ -528,5 +530,5 @@
   }
 
   globalThis.KarmaxFileView = { loadPdfView, ICONS, statusText, parts, join, parent, resolve, formatBytes, formatModified, dayLabel, sortEntries, photoEntries, firstDir,
-    isPhoto, render, sourceHtml, listingHtml, wireListing, moveTarget, language, splitHighlightedLines, parseDelimited, resolveImages };
+    isPhoto, label, render, sourceHtml, listingHtml, wireListing, moveTarget, language, splitHighlightedLines, parseDelimited, resolveImages };
 })();
