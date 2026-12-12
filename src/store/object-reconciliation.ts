@@ -23,6 +23,7 @@
  * Nothing a record names is ever deleted: every deletion re-checks
  * `Store.objectKeyReferenced` first, and the purge checks it again.
  */
+import { checkRepositoryUsage } from './repository-usage.js';
 import type { Store } from './db.js';
 import type { ListedObject, ObjectStore } from './objects.js';
 
@@ -360,6 +361,8 @@ export interface StorageReconciliation {
     reasons: Record<string, Tally> }>;
   /** A few orphan keys, for the operator to look at. */
   sample: Array<{ key: string; bytes: number }>;
+  /** Resource totals (src/store/repository-usage.ts) that disagreed with their file rows, repaired unless a dry run. */
+  usageDrift?: { count: number; bytes: number };
 }
 
 export class ObjectReconciler {
@@ -429,6 +432,11 @@ export class ObjectReconciler {
       }
       if (deleted.count) this.deps.log?.(`[storage] queued ${deleted.count} orphaned objects (${formatBytes(deleted.bytes)}) for deletion`);
     }
+    // The running totals the quota reads, against the rows they sum: drift
+    // means a writer that did not keep them (a rolled-back release) or a bug.
+    const drift = await checkRepositoryUsage(store.db, { repair: !options.dryRun });
+    const driftBytes = drift.reduce((total, item) => total + Math.abs(item.actual - item.recorded), 0);
+    if (drift.length) this.deps.log?.(`[storage] ${options.dryRun ? 'found' : 'repaired'} ${drift.length} resource usage total${drift.length === 1 ? '' : 's'} off by ${formatBytes(driftBytes)} in all`);
     const result: StorageReconciliation = {
       at: now, mode: options.dryRun ? 'report' : mode, durationMs: Date.now() - started,
       listed: report.total, live: report.referenced, pendingDelete: report.pendingDelete, pendingWrite: report.pendingWrite,
@@ -437,6 +445,7 @@ export class ObjectReconciler {
       families: report.families.map((family) => ({ family: family.family, live: family.referenced, pendingDelete: family.pendingDelete,
         pendingWrite: family.pendingWrite, unreferenced: family.unreferenced, untracked: family.untracked, reasons: family.reasons })),
       sample: report.orphans.slice(0, 20).map(({ key, bytes }) => ({ key, bytes })),
+      usageDrift: { count: drift.length, bytes: driftBytes },
     };
     (await store.kvSet(RECONCILIATION_REPORT_KEY, JSON.stringify(result)));
     return result;

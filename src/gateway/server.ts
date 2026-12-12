@@ -399,6 +399,10 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   // Each project's artifacts are then filtered by task:read (and repository:read for their latest version).
   if (/^\/api\/organizations\/[^/]+\/artifacts$/.test(p)) return 'organization:read';
   if (/^\/api\/organizations\/[^/]+\/entitlements$/.test(p)) return 'organization:read';
+  // The storage meter (wiki features/project-files § Storage meter): the total
+  // for organization:read (as Plan & billing), each project's data for
+  // project:read on it; both decided in the handler, as metrics' projects are.
+  if (/^\/api\/organizations\/[^/]+\/storage-usage$/.test(p) && read) return 'none';
   if (/^\/api\/organizations\/[^/]+\/subscription\/(?:status|next-bill)$/.test(p)) return 'organization:read';
   if (/^\/api\/organizations\/[^/]+\/subscription\/(?:gift|gift-storage|gift-compute|compute-markup)$/.test(p)) return 'subscription:gift';
   if (/^\/api\/organizations\/[^/]+\/subscription\/(?:checkout|portal|change|cancel|resume|seats|sync-seats|storage-packs|compute-packs|auto-top-up|reconcile|credit|credit-preview|credit-cancel|preview|pay)$/.test(p))
@@ -4108,6 +4112,22 @@ export class Gateway {
       }
       const organizationMatch = p.match(/^\/api\/organizations\/([^/]+)$/);
       if (organizationMatch && method === 'GET') return this.json(res, 200, (await store.getOrganization(organizationMatch[1]!)) ?? null);
+      const storageUsageMatch = p.match(/^\/api\/organizations\/([^/]+)\/storage-usage$/);
+      if (storageUsageMatch && method === 'GET') {
+        const organizationId = storageUsageMatch[1]!;
+        const { storageUsageView, StorageUsageNotFound } = await import('../platform/storage-usage.js');
+        res.setHeader('cache-control', 'private, no-cache');
+        try {
+          return this.json(res, 200, await storageUsageView(store, organizationId, {
+            seeTotal: await this.authz.can(token, 'organization:read', { organizationId }),
+            readable: async (projectId) => await this.authz.can(token, 'project:read', { projectId, organizationId }),
+            ...(url.searchParams.get('project') ? { projectId: url.searchParams.get('project')! } : {}),
+          }));
+        } catch (error) {
+          if (error instanceof StorageUsageNotFound) return this.json(res, 404, { error: error.message });
+          throw error;
+        }
+      }
       const organizationEntitlementsMatch = p.match(/^\/api\/organizations\/([^/]+)\/entitlements$/);
       if (organizationEntitlementsMatch && method === 'GET') {
         const organizationId = organizationEntitlementsMatch[1]!;
