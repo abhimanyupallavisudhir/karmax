@@ -343,6 +343,18 @@ sends through both binaries.
   set on the pinned binary, so a key a later Codex drops fails there first. If
   Codex ever removes `-c`, these move to a per-turn `config.toml` (or
   `--profile`).
+- **Every resume became a new thread. Fixed.** 0.177 writes
+  `"outputSchema": null` into each dynamic tool it stores in a rollout's
+  `session_meta.dynamic_tools` (the new optional `DynamicToolFunctionSpec`
+  field). `prepareCodexHistory` compared the stored tools with the offered
+  ones by deep equality. So every resumed thread read as "tools changed" and
+  was forked into a snapshot under a new id, turn after turn. Nothing failed
+  outright; three real-binary suites caught it (`codex-usage-e2e`,
+  `codex-lineage`, `codex-lineage-e2e`: the resumed session id differed). Tools
+  are now compared as Codex reads them, a null field being the same as an
+  absent one (`storedTools`). A real change to the tools still forks a
+  snapshot (`tests/codex-history.test.ts`). Threads written by 0.174.0 carry
+  no such field and resume as before.
 - **Protocol: additions only.** `CodexErrorInfo` is unchanged, so the limit
   and safety codes are as in 0.174.0. Added: `Turn.clientTurnId`, a `unit` on
   spend-limit snapshots, an optional `threadId` on `account/rateLimits/read`
