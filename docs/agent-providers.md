@@ -391,6 +391,12 @@ sends through both binaries.
   `codex exec --json`. The sub-agent fixture, re-recorded on 0.177.3, has
   identical events. The rest is TUI, Cloud, Guardian, plugins, Bedrock/Vertex
   and telemetry.
+- Verified:
+  - Typecheck (every chunk) and lint.
+  - The agent suites, plus `harness-compatibility`, the real-binary Codex suites (lineage, imported ids, foreign provider, native MCP, models, usage), the fork suites and `gateway`: 615 passed, 6 skipped.
+  - The new override test, and `web/model-picker.test.cjs`.
+  - The watcher's `--dry-run`, which now says "Codex 0.177.3: current".
+  - `live-providers`, `live-agent` and `claude-permission` gave the same results as master on 0.174.0: 9 passed, 2 skipped, and the native-fork test failing the way it does whenever `ANTHROPIC_API_KEY` is set. The Codex tests among them were the Responses API turn, a whole `live-agent` task, the app-server turns on GPT-5.5 and on the offline default (now GPT-6.3 Astra; master's was GPT-6.2 Sol), and `turn/steer`.
 - A trap for whoever tests by hand: `codex exec "<prompt>"` with stdin left
   open (a backgrounded shell) waits on stdin and never starts its turn. Give
   it `</dev/null`. tavya passes `-` and closes stdin itself.
