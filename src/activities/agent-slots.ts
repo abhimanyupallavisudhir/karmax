@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { paths } from '../config/paths.js';
+import { ownerAlive, thisProcessOwner, type ProcessOwner } from '../util/process-liveness.js';
 
 /**
  * Worker-side live-resource checks for concurrent agent turns (SPEC §12 "RAM is
@@ -57,10 +58,8 @@ const memWaitMaxMs = () => envNonNegativeInt('KARMAX_AGENT_MEM_WAIT_MS', 5 * 60 
 const HEARTBEAT_MS = 10_000;
 const PARTIAL_FILE_GRACE_MS = 5_000;
 
-interface LeaseRecord {
+interface LeaseRecord extends ProcessOwner {
   token: string;
-  owner: number;
-  ownerStart?: string;
   createdAt: number;
 }
 
@@ -133,35 +132,6 @@ const waitersDir = () => path.join(leaseRoot(), 'waiting');
 function ensureLeaseDirs(): void {
   fs.mkdirSync(slotsDir(), { recursive: true });
   fs.mkdirSync(waitersDir(), { recursive: true });
-}
-
-function alive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (e: unknown) {
-    return (e as NodeJS.ErrnoException)?.code === 'EPERM';
-  }
-}
-
-/** Linux field 22 is the process start tick. It disambiguates pid reuse. */
-function processStart(pid: number): string | undefined {
-  try {
-    const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
-    const afterComm = stat.slice(stat.lastIndexOf(')') + 2).trim().split(/\s+/);
-    return afterComm[19]; // array begins at field 3; index 19 is field 22
-  } catch {
-    return undefined;
-  }
-}
-
-const SELF_START = processStart(process.pid);
-
-function ownerAlive(rec: LeaseRecord): boolean {
-  if (!rec.owner || !alive(rec.owner)) return false;
-  if (!rec.ownerStart) return true;
-  const now = processStart(rec.owner);
-  return now === undefined || now === rec.ownerStart;
 }
 
 function readRecord(file: string): LeaseRecord | undefined {
@@ -317,7 +287,7 @@ function tryAcquire(rec: LeaseRecord): string | undefined {
 export async function acquireAgentSlot(onWait?: () => void, signal?: AbortSignal): Promise<() => void> {
   if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : new Error('agent slot wait cancelled');
   ensureLeaseDirs();
-  const rec: LeaseRecord = { token: crypto.randomUUID(), owner: process.pid, ownerStart: SELF_START, createdAt: Date.now() };
+  const rec: LeaseRecord = { token: crypto.randomUUID(), ...thisProcessOwner(), createdAt: Date.now() };
   const waiterFile = path.join(waitersDir(), `${rec.createdAt}-${process.pid}-${rec.token}.json`);
   let slotFile = tryAcquire(rec);
   if (!slotFile) writeExclusive(waiterFile, rec);
