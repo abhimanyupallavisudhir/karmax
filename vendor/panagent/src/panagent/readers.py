@@ -380,6 +380,12 @@ def read_codex(text: str, *, source_uri: str | None = None, **_: Any) -> dict[st
                 )
             if payload.get("encrypted_content"):
                 warning(conv, "codex_encrypted_reasoning_unavailable", "Encrypted Codex reasoning is opaque and was not imported.")
+        elif payload_type == "configuration_update":
+            # Codex 0.177: the reasoning setting the harness applied from here on. A setting, not
+            # conversation, like turn_context's effort; whichever harness continues picks its own.
+            reasoning = payload.get("reasoning") if isinstance(payload.get("reasoning"), dict) else {}
+            if reasoning.get("effort") is not None:
+                conv["environment"]["effort"] = reasoning["effort"]
         # additional_tools: the tool catalog the harness declared (GPT-6.1 rollouts), not conversation;
         # whichever harness continues it declares its own tools.
         elif payload_type not in {None, "ghost_snapshot", "compaction", "additional_tools"}:

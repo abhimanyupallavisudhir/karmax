@@ -385,7 +385,14 @@ sends through both binaries.
   GPT-6.3 Astra on 0.177.3. All three convert in panagent and in its vendored
   copy with the same two known warnings (`codex_world_state_not_represented`,
   `codex_turn_context_target_specific`). panagent's pinned and current native
-  Codex tests pass on 0.177.3.
+  Codex tests pass on 0.177.3. **Corrected after landing:** an app-server turn
+  writes one more, `configuration_update` (`{reasoning: {effort}}`, metadata
+  `harness_authored_configuration: true`): the effort tavya sets for the turn,
+  recorded in history. `codex exec` turns do not write it, so the comparison
+  above missed it. The live check's production GPT-6.3 Astra turn (#1404)
+  wrote one, and it warned `codex_item_not_represented` in panagent. panagent
+  now reads its effort into `environment.effort`, as it does `turn_context`'s,
+  with no warning (panagent and `vendor/panagent`).
 - Unchanged for tavya: `codex cloud` and `codex apply` were removed (tavya
   uses neither), and 0.176.0 added sub-agent and phase events to
   `codex exec --json`. The sub-agent fixture, re-recorded on 0.177.3, has
