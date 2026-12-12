@@ -225,7 +225,8 @@ export class ManagedStorageService {
    * send each notice once, and at the deadline delete until it fits. */
   async enforceQuota(organizationId: string, now = Date.now()): Promise<number> {
     const { store } = this.deps;
-    const usage = (await this.managedUsage(organizationId));
+    // Exact before it starts the clock, sends a notice or deletes anything.
+    const usage = (await this.managedUsage(organizationId, true));
     let state = (await store.storageOverQuota(organizationId));
     if (!usage || usage.quotaBytes == null || usage.retainedBytes <= usage.quotaBytes) {
       if (!state) return 0;
@@ -385,8 +386,12 @@ export class ManagedStorageService {
     return (await this.deps.store.listStorageLocations(organizationId)).find((location) => location.kind === 'managed')?.id;
   }
 
-  private async managedUsage(organizationId: string) {
+  /** `exactWhenOver`: recount stale totals before reporting it over (Store.storageLocationUsageForQuota). */
+  private async managedUsage(organizationId: string, exactWhenOver = false) {
     const id = (await this.managedLocationId(organizationId));
-    return id ? (await this.deps.store.storageLocationUsage(id)) : undefined;
+    if (!id) return undefined;
+    return exactWhenOver
+      ? this.deps.store.storageLocationUsageForQuota(id, (usage) => usage.quotaBytes != null && usage.retainedBytes > usage.quotaBytes)
+      : this.deps.store.storageLocationUsage(id);
   }
 }

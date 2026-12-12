@@ -338,11 +338,7 @@ export class ResourceRepositoryServer {
       return void res.writeHead(200).end();
     }
     const objects = await place.objects();
-    if (grant.quota && kind !== 'locks' && storageLocationId) {
-      const usage = await this.deps.store.storageLocationUsage(storageLocationId);
-      if (usage.quotaBytes != null && usage.retainedBytes + declared > usage.quotaBytes)
-        throw new HttpError(507, `storage quota exceeded (${usage.retainedBytes} of ${usage.quotaBytes} bytes used)`);
-    }
+    if (grant.quota && kind !== 'locks' && storageLocationId) await this.checkQuota(storageLocationId, declared);
     await this.acquire();
     try {
       const body = await readBody(req, declared);
@@ -385,11 +381,7 @@ export class ResourceRepositoryServer {
     const key = repositoryObjectKey(repository, kind, name);
     const objects = await place.objects();
     if (step === 'intent') {
-      if (grant.quota && storageLocationId) {
-        const usage = await this.deps.store.storageLocationUsage(storageLocationId);
-        if (usage.quotaBytes != null && usage.retainedBytes + declared > usage.quotaBytes)
-          throw new HttpError(507, `storage quota exceeded (${usage.retainedBytes} of ${usage.quotaBytes} bytes used)`);
-      }
+      if (grant.quota && storageLocationId) await this.checkQuota(storageLocationId, declared);
       const url = await objects.presign!('PUT', key, UPLOAD_URL_SECONDS, { sha256: name });
       return void res.writeHead(202, { 'x-tavya-upload-url': url, 'cache-control': 'no-store' }).end();
     }
@@ -402,6 +394,15 @@ export class ResourceRepositoryServer {
     await this.record({ repository, attachmentId: attachment.id, organizationId: attachment.organizationId,
       storageLocationId, kind, name, bytes: declared }, key);
     res.writeHead(200).end();
+  }
+
+  /** 507 when `bytes` more do not fit the location's quota: decided on the
+   * exact totals, never on stale ones (Store.storageLocationUsageForQuota). */
+  private async checkQuota(storageLocationId: string, bytes: number): Promise<void> {
+    const usage = await this.deps.store.storageLocationUsageForQuota(storageLocationId,
+      (usage) => usage.quotaBytes != null && usage.retainedBytes + bytes > usage.quotaBytes);
+    if (usage.quotaBytes != null && usage.retainedBytes + bytes > usage.quotaBytes)
+      throw new HttpError(507, `storage quota exceeded (${usage.retainedBytes} of ${usage.quotaBytes} bytes used)`);
   }
 
   /** Record a stored file and, in the same transaction, settle the pending

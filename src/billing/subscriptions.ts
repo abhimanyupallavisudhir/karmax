@@ -941,7 +941,7 @@ export class SubscriptionBillingService {
     const gifted = (await this.store.storagePackGift(organizationId))?.packs ?? 0;
     const quota = hostedStorageQuotaBytes(organization.plan, users, packs, gifted);
     if (quota >= hostedStorageQuotaBytes(organization.plan, users, organization.storagePacks ?? 0, gifted)) return;
-    const { retainedBytes } = await this.store.storageLocationUsage(location.id);
+    const { retainedBytes } = await this.store.storageLocationUsageForQuota(location.id, (usage) => usage.retainedBytes > quota);
     if (retainedBytes > quota) throw new Error(`Free ${gigabytes(retainedBytes - quota, Math.ceil)} of stored data first: `
       + `${gigabytes(retainedBytes)} is stored and the quota would be ${gigabytes(quota)}.`);
   }
