@@ -100,6 +100,7 @@ import {
   WorldHandleRef,
   ResourceAttachment,
   ResourceRevision,
+  FileActivityInput,
   ResourceLease,
   ResourceCandidate,
   StorageLocation,
@@ -152,6 +153,8 @@ import { TASK_HISTORY_TABLE_NAMES, forgetHistorySteps, taskHistoryTables } from 
 import { AGENT_STEP_TABLES, AGENT_STEP_TABLE_NAMES, countSteps, countTurns, eventTurns, mergeCountedSteps, postgresStepTriggers,
   sqliteStepTriggers, stepOf, turnOf } from './agent-steps.js';
 import { ATTENTION_TABLES, ATTENTION_TABLE_NAMES } from './attention.js';
+import { FILE_ACTIVITY_TABLES, FILE_ACTIVITY_TABLE_NAMES, deletePlaceFileRows, insertFileActivity } from './file-activity.js';
+import { foldChanges, normalActivityPath, validActor } from '../domain/file-activity.js';
 import { METRIC_TABLES, METRIC_TABLE_NAMES, METRIC_TASK_TABLE_NAMES } from './metrics.js';
 import { REPOSITORY_USAGE_MARKER, REPOSITORY_USAGE_TABLES, REPOSITORY_USAGE_TABLE_NAMES, attachmentRepositoryBytes,
   computeRepositoryUsage, countRepositoryFile, dropRepositoryUsage, locationRepositoryBytes, managedRepositoryBytesByAttachment,
@@ -1605,6 +1608,8 @@ export class Store {
     await this.migrateAgentSteps();
     // People's attention (src/store/attention.ts): derived, rebuilt from events.
     await this.db.exec(ATTENTION_TABLES);
+    // The file activity log, opened files and file bookmarks (wiki planned/files-drive D2; down: FILE_ACTIVITY_DOWN).
+    await this.db.exec(FILE_ACTIVITY_TABLES);
     // Operational metrics (src/store/metrics.ts): rollups derived from events and usage.
     await this.db.exec(METRIC_TABLES);
     // Stored bytes per resource repository (src/store/repository-usage.ts): a running total of resource_repository_files.
@@ -2586,6 +2591,7 @@ export class Store {
       (await deleteRows(this.db, 'task_todos', 'taskId', taskIds));
       (await deleteRows(this.db, 'task_status_seen', 'taskId', taskIds));
       (await deleteRows(this.db, 'task_bookmarks', 'taskId', taskIds));
+      for (const table of FILE_ACTIVITY_TABLE_NAMES) (await this.db.prepare(`DELETE FROM ${table} WHERE projectId=?`).run(id));
       (await deleteRows(this.db, 'collaboration_requests', 'requesterTaskId', taskIds));
       (await deleteRows(this.db, 'collaboration_requests', 'targetTaskId', taskIds));
       (await deleteRows(this.db, 'events', 'taskId', taskIds));
@@ -3249,6 +3255,9 @@ export class Store {
       task_todos: (await rowsFor(this.db, 'task_todos', 'taskId', taskIds)),
       task_status_seen: (await rowsFor(this.db, 'task_status_seen', 'taskId', taskIds)),
       task_bookmarks: (await rowsFor(this.db, 'task_bookmarks', 'taskId', taskIds)),
+      // Files' own history and bookmarks (wiki planned/files-drive D2, D8); opened files are a person's, not the organization's.
+      file_activity: (await rowsFor(this.db, 'file_activity', 'projectId', projectIds)),
+      file_bookmarks: (await rowsFor(this.db, 'file_bookmarks', 'projectId', projectIds)),
       saved_views: [...(await rowsFor(this.db, 'saved_views', 'projectId', projectIds)),
         ...(await selectRows(this.db, 'saved_views', "organizationId=? AND projectId=''", [organizationId]))],
       task_templates: (await selectRows(this.db, 'task_templates', 'organizationId=?', [organizationId])),
@@ -3568,6 +3577,7 @@ export class Store {
       (await deleteRows(this.db, 'task_todos', 'taskId', taskIds));
       (await deleteRows(this.db, 'task_status_seen', 'taskId', taskIds));
       (await deleteRows(this.db, 'task_bookmarks', 'taskId', taskIds));
+      for (const table of FILE_ACTIVITY_TABLE_NAMES) (await deleteRows(this.db, table, 'projectId', projectIds));
       (await deleteRows(this.db, 'collaboration_requests', 'requesterTaskId', taskIds));
       (await deleteRows(this.db, 'collaboration_requests', 'targetTaskId', taskIds));
       (await deleteRows(this.db, 'events', 'taskId', taskIds));
@@ -8881,6 +8891,7 @@ export class Store {
     try {
       (await this.db.prepare('DELETE FROM resource_leases WHERE attachmentId=?').run(id));
       (await this.db.prepare('DELETE FROM resource_revisions WHERE attachmentId=?').run(id));
+      (await deletePlaceFileRows(this.db, value.projectId, id));
       (await this.db.prepare('DELETE FROM resource_attachments WHERE id=?').run(id));
       (await this.db.exec('COMMIT'));
       return value;
@@ -9046,16 +9057,35 @@ export class Store {
 
   /** Record a revision and make it current in one step: when the baseline moved
    * (or the attachment is gone), nothing is recorded. */
-  async saveAndPromoteResourceRevision(input: Omit<ResourceRevision, 'id' | 'createdAt'>,
-    expectedRevisionId: string | undefined): Promise<ResourceRevision> {
+  async saveAndPromoteResourceRevision(input: Omit<ResourceRevision, 'id' | 'createdAt'>, expectedRevisionId: string | undefined, activity?: FileActivityInput): Promise<ResourceRevision> {
     return this.db.transaction(async () => {
       const revision = (await this.saveResourceRevision(input));
       (await this.promoteResourceRevision(input.attachmentId, revision.id, expectedRevisionId));
+      if (activity) (await this.recordFileActivity(revision, expectedRevisionId, activity));
       return revision;
     });
   }
 
-  async promoteResourceRevision(attachmentId: string, revisionId: string, expectedRevisionId?: string): Promise<ResourceAttachment> {
+  /** The file changes a new version made, in its transaction (the file activity log, wiki planned/files-drive D2). */
+  private async recordFileActivity(revision: ResourceRevision, previousRevisionId: string | undefined, activity: FileActivityInput): Promise<void> {
+    const attachment = (await this.getResourceAttachment(revision.attachmentId));
+    if (!attachment) return;
+    const actor = validActor(activity.actor) ? activity.actor : revision.createdByTaskId ? `task:${revision.createdByTaskId}` : undefined;
+    if (!actor) throw new Error('file activity needs who made the change (user:<id> or task:<id>)');
+    const changes = foldChanges(activity.changes.flatMap((change) => {
+      const path = normalActivityPath(change.path);
+      const fromPath = change.fromPath === undefined ? undefined : normalActivityPath(change.fromPath);
+      return path === undefined || (change.fromPath !== undefined && fromPath === undefined) ? []
+        : [{ ...change, path, ...(fromPath !== undefined ? { fromPath } : {}) }];
+    }));
+    if (!changes.length) return;
+    (await insertFileActivity(this.db, { projectId: attachment.projectId, place: attachment.id, version: revision.id,
+      ...(previousRevisionId ? { previousVersion: previousRevisionId } : {}), at: revision.createdAt, actor,
+      via: activity.via ?? (actor.startsWith('task:') ? 'task' : 'files'), changes }));
+  }
+
+  /** Make a revision current if the current one is still `expectedRevisionId`; `activity`: what it changed, recorded with it (D2). */
+  async promoteResourceRevision(attachmentId: string, revisionId: string, expectedRevisionId?: string, activity?: FileActivityInput): Promise<ResourceAttachment> {
     return this.db.transaction(async () => {
 
     // Deleting an unreferenced revision holds the attachment too.
@@ -9069,6 +9099,7 @@ export class Store {
       : (await this.db.prepare('UPDATE resource_attachments SET currentRevisionId=?, updatedAt=? WHERE id=? AND currentRevisionId=?')
         .run(revisionId, now, attachmentId, expectedRevisionId));
     if (!Number(result.changes)) throw new Error('resource baseline changed before publish; review the newer revision and retry');
+    if (activity) (await this.recordFileActivity(revision, expectedRevisionId, activity));
     return (await this.getResourceAttachment(attachmentId))!;
   
     });

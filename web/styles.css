@@ -5653,6 +5653,39 @@ pre.files-term-screen:focus { box-shadow: inset 0 0 0 2px var(--accent-weak); }
 .files-artifacts-title { display: flex; align-items: center; gap: 6px; margin: 0; color: var(--ink); font-size: var(--fs-14); font-weight: 650; }
 .files-gallery { margin: 0; }
 .files-artifacts-more { align-self: flex-start; }
+/* Recent (wiki planned/files-drive D7): the files you opened or changed, above Artifacts. */
+.files-recent { display: flex; flex-direction: column; gap: 10px; margin-top: 18px; min-width: 0; }
+.files-section-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.files-recent-all { color: var(--accent); }
+.files-recent-list { min-width: 0; border: 1px solid var(--line); border-radius: var(--r); background: var(--surface); overflow: hidden; }
+.files-recent-row { display: grid; grid-template-columns: 18px minmax(0, 1fr) auto 72px; align-items: center; gap: 12px; padding: 8px 16px;
+  color: var(--ink); text-decoration: none; font-size: var(--fs-13); }
+.files-recent-row + .files-recent-row { border-top: 1px solid color-mix(in srgb, var(--line) 60%, transparent); }
+.files-recent-row:hover, .files-recent-row:focus-visible { background: var(--surface-2); outline: none; }
+.files-recent-icon { display: inline-flex; color: var(--ink-3); line-height: 0; }
+.files-recent-name { display: flex; align-items: baseline; gap: 8px; min-width: 0; overflow: hidden; white-space: nowrap; }
+.files-recent-file { overflow: hidden; text-overflow: ellipsis; }
+.files-recent-where { flex: none; max-width: 50%; overflow: hidden; text-overflow: ellipsis; color: var(--ink-3); font-size: var(--fs-12); }
+.files-recent-when, .files-recent-size { color: var(--ink-3); font-size: var(--fs-12); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.files-recent-size { text-align: right; }
+.files-recent-list > .files-status { padding: 10px 16px; }
+.files-recent-more { margin: 8px 16px; }
+@media (max-width: 720px) { .files-recent-row { grid-template-columns: 18px minmax(0, 1fr) auto; } .files-recent-size { display: none; } .files-recent-where { display: none; } }
+/* All · Bookmarked · From tasks over the artifacts. */
+.files-artifacts-chips { display: flex; gap: 6px; flex-wrap: wrap; }
+.files-show-chip { height: 26px; padding: 0 10px; border: 1px solid var(--line); border-radius: 999px; background: var(--surface); color: var(--ink-2); font-size: var(--fs-12); cursor: pointer; }
+.files-show-chip[aria-pressed="true"] { border-color: transparent; background: var(--accent-weak); color: var(--accent); font-weight: 600; }
+/* A bookmarked file or folder among the artifacts; dimmed once nothing is at its path. */
+.gallery-file-mark { display: inline-flex; margin-right: 4px; vertical-align: -2px; color: var(--accent); }
+.gallery-file-mark svg { width: 12px; height: 12px; fill: currentColor; }
+.gallery-file-folder svg { width: 28px; height: 28px; }
+.gallery-gone .review-tile-media, .gallery-gone .review-tile-label { opacity: .55; }
+.gallery-gone-label { color: var(--ink-3); }
+/* A bookmarked row in Files, and the bar's toggle. */
+.bookmark-mark { display: inline-flex; flex: none; color: var(--accent); line-height: 0; }
+.bookmark-mark svg { width: 12px; height: 12px; fill: currentColor; }
+.files-bookmark[aria-pressed="true"] { color: var(--accent); }
+.files-bookmark[aria-pressed="true"] svg { fill: currentColor; }
 .gallery-tile-meta { display: flex; align-items: center; gap: 6px; min-height: 1em; margin-top: -3px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
   color: var(--ink-3); font-size: var(--fs-11); font-variant-numeric: tabular-nums; }
 .gallery-tile-meta:empty { display: none; }

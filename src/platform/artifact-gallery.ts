@@ -5,6 +5,7 @@ import { reviewTargetKey } from '../store/review-artifacts.js';
 import { worldFilesPath, type ProjectFiles } from '../world/project-files.js';
 import { bookmarkExcerpt } from '../domain/bookmarks.js';
 import type { WorldHandle } from '../world/types.js';
+import type { FileBookmarkView } from './files-activity.js';
 
 /**
  * The artifact gallery (wiki features/project-files): every file a task's
@@ -72,7 +73,61 @@ export interface GalleryMessage {
   at: number;
 }
 
-export type GalleryEntry = GalleryArtifact | GalleryMessage;
+/**
+ * A bookmarked file or folder (wiki planned/files-drive D8): shared with the
+ * project like a bookmarked message, and live — it is what its path holds now,
+ * or `gone` once nothing is there. Its viewer reads it as Files does.
+ */
+export interface GalleryFile {
+  kind: 'file';
+  projectId: string;
+  path: string;
+  name: string;
+  label: string;
+  folder: boolean;
+  gone?: true;
+  /** Read as Files reads it (files/raw), like a repository's file. */
+  source: 'repository';
+  mediaType: string;
+  bytes?: number;
+  createdBy: string;
+  createdByLabel?: string;
+  /** When it was bookmarked: the gallery's order. */
+  at: number;
+}
+
+export type GalleryEntry = GalleryArtifact | GalleryMessage | GalleryFile;
+
+/** How many tiles the gallery shows before "Show all" (web/app.js ARTIFACT_GALLERY_FIRST). */
+export const GALLERY_FIRST_PAGE = 24;
+
+/**
+ * The bookmarked files and folders a gallery's first page shows, under All
+ * and under Bookmarked: the only ones worth reading live (gone, size), so a
+ * gallery's cost follows its page, not how many bookmarks there are.
+ * `entries` are newest first and only what the reader may see.
+ */
+export function shownFileBookmarks(entries: readonly GalleryEntry[], first = GALLERY_FIRST_PAGE): GalleryFile[] {
+  const kindOf = (entry: GalleryEntry) => ('kind' in entry ? entry.kind : 'artifact');
+  const shown = new Set<GalleryFile>();
+  for (const entry of entries.slice(0, first)) if (kindOf(entry) === 'file') shown.add(entry as GalleryFile);
+  let bookmarked = 0;
+  for (const entry of entries) {
+    if (bookmarked >= first) break;
+    if (kindOf(entry) === 'artifact') continue;
+    bookmarked++;
+    if (kindOf(entry) === 'file') shown.add(entry as GalleryFile);
+  }
+  return [...shown];
+}
+
+/** A project's bookmarked files and folders as gallery entries (FilesActivity.bookmarks says what the reader may see). */
+export function projectFileBookmarkGallery(bookmarks: ReadonlyArray<FileBookmarkView>): GalleryFile[] {
+  return bookmarks.map((bookmark) => ({ kind: 'file' as const, projectId: bookmark.projectId, path: bookmark.path, name: bookmark.name, label: bookmark.name,
+    folder: bookmark.folder, ...(bookmark.gone ? { gone: true as const } : {}), source: 'repository' as const,
+    mediaType: bookmark.folder ? 'inode/directory' : mediaTypeOf(bookmark.name), ...(bookmark.size !== undefined ? { bytes: bookmark.size } : {}),
+    createdBy: bookmark.createdBy, ...(bookmark.createdByLabel ? { createdByLabel: bookmark.createdByLabel } : {}), at: bookmark.createdAt }));
+}
 
 export interface GalleryDeps {
   store: Store;
