@@ -120,6 +120,7 @@ import { filesTopLevelData } from '../world/data-disk.js';
 import { FileAccessError, FileNotFoundError, ManifestTooLargeError, ProjectFiles, projectRepositoryCredential, splitPath, topLevelOpen, type FileNode, type FileView, type OpenedFile } from '../world/project-files.js';
 import { attemptKey, filesViewOpens, linkedTaskView, listTaskBranchViews, projectTaskByKey, taskBranchView, taskViewLabel } from '../platform/task-branch-views.js';
 import { CHANGE_LIMITS, FileConflictError, ProjectFileChanges, type FileChange, type FileKeeping, type OfflineEditOrigin } from '../world/project-file-changes.js';
+import type { FileEdit } from '../world/restic-native/index.js';
 import { createFileShare, currentFileShare, projectFileShares, publicFileShare, publicFilesHtml, revokeFileShare, type FileShare } from './file-sharing.js';
 import { cliVersionOf, olderVersion } from '../domain/cli-version.js';
 import { ResourceTooLargeError, WorkspaceConflict, WorldNotRunningError, changesToPublish, reviewedResource } from '../world/resources.js';
@@ -13479,6 +13480,15 @@ export class Gateway {
     if (!resources || !this.deps.broker) return undefined;
     return {
       version: async (id) => (await store.getResourceAttachment(id))?.currentRevisionId ?? undefined,
+      change: async (id, ops, via) => {
+        const attachment = await store.getResourceAttachment(id);
+        if (!attachment) throw new FileNotFoundError('That data is gone.');
+        const { revisionId } = await resources.changeFiles(id, ops.map((op): FileEdit => op.op === 'write'
+          ? { op: 'write', path: op.path, source: () => fs.createReadStream(op.source), ...(op.expect !== undefined ? { expect: op.expect } : {}) } : op),
+        { actor: principal(), via });
+        await store.appendAudit({ principalId: principal(), action: 'resource:revision', scopeKey: `project:${attachment.projectId}`,
+          detail: { resourceId: id, revisionId, via: 'files' } });
+      },
       restore: (id, target, maxBytes) => resources.restoreCurrentOnHost(id, target, maxBytes),
       save: async (id, source, base) => {
         const attachment = await store.getResourceAttachment(id);

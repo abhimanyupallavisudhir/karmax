@@ -13,7 +13,7 @@ import type { Client } from '@temporalio/client';
 import type { CredentialBroker } from '../autonomy/broker.js';
 import { organizationScope } from '../autonomy/vault-keys.js';
 import type { IgnoredResourceInventory, Project, ResourceAttachment, ResourceAccess, ResourceCandidate,
-  PullRequestData, ResourceChangeSummary, ResourceLease, ResourcePublishPolicy, ResourceRevision, ResourceTarget, WorldLocation } from '../domain/types.js';
+  PullRequestData, ResourceChangeSummary, ResourceLease, ResourcePublishPolicy, ResourceRevision, ResourceTarget, WorldLocation, FileActivityChange, FileActivityInput } from '../domain/types.js';
 import type { ObjectStore } from '../store/objects.js';
 import type { StorageLocationService } from '../store/storage-locations.js';
 import type { Store } from '../store/db.js';
@@ -40,7 +40,9 @@ import { screenEnvironment, type SkippedEnv } from '../util/work-env.js';
 import { CHUNK_BYTES, chunkObjectKey, openCompressed, openDeterministic, openRandom,
   organizationKey, organizationKeyHandle, sha256 } from './chunk-store.js';
 import { REPOSITORY_ROUTE, RepositoryTokens, ResourceRepositoryServer, parseRepositoryName } from './resource-repository.js';
-import { RESTIC_ENGINE, ROOT_PART, ResticResources, isParted, isPartsCapture, partsTotals, resticRef, storedRef, type Parts, type PartsCapture,
+import type { FileEdit } from './restic-native/index.js';
+import { NativeWriteUnavailable } from './native-write.js';
+import { RESTIC_ENGINE, ROOT_PART, ResticResources, isParted, isPartsCapture, partsTotals, resticRef, storedRef, validPartName, type Parts, type PartsCapture,
   type ChangeSet, type Repository, type ResticCapture, type ResticPlace, type ResticProgress } from './restic-engine.js';
 import { pullRequestOf } from '../domain/pull-requests.js';
 import { ResourceConflictError } from './resource-conflict.js';
@@ -454,6 +456,18 @@ export class WorkspaceConflict extends Error {
 export { WorldNotRunningError };
 
 /** A data version too large to restore on the host to change a file of it. */
+interface PendingFileWrite {
+  batch: FileEdit[];
+  activity: { actor?: string; via?: FileActivityInput['via'] };
+  resolve(value: { revisionId: string; changes: FileActivityChange[] }): void;
+  reject(error: unknown): void;
+}
+
+/** Which part of an on-demand version a top-level entry is in (as ResticResources.split cuts them). */
+function partOfNode(node: { name: string; type: string }): string {
+  return node.type === 'dir' && validPartName(node.name) && node.name !== ROOT_PART ? node.name : ROOT_PART;
+}
+
 export class ResourceTooLargeError extends Error {
   constructor(name: string) { super(`${name} is too large to change here: change it in a task.`); }
 }
@@ -1101,6 +1115,107 @@ export class ProjectResourceService {
     if (stat.isDirectory()) return this.importPath(attachmentId, root, '.');
     if (stat.isFile()) return this.importPath(attachmentId, path.dirname(root), path.basename(root));
     throw new Error('resource import source must be a regular file or directory');
+  }
+
+  /**
+   * Change a data resource's files natively (wiki planned/files-drive D1):
+   * `batch` (applied whole, or refused with EditRefused) becomes part of its
+   * next version, written by tavya's restic writer without restoring
+   * anything: only the bytes it adds and the trees on its way are stored.
+   * Batches arriving while a version is being written go into the next one
+   * (of the same actor and route), so a burst of uploads makes a handful of
+   * versions; each caller still hears of its own batch. The version is
+   * recorded with its file changes (`activity`) and made current only if the
+   * current version is still the one it was written on; otherwise it is
+   * written again on the new one. A version in another storage location than
+   * new ones are saved in cannot be changed this way (NativeWriteUnavailable).
+   */
+  changeFiles(attachmentId: string, batch: FileEdit[], activity?: { actor?: string; via?: FileActivityInput['via'] })
+    : Promise<{ revisionId: string; changes: FileActivityChange[] }> {
+    return new Promise((resolve, reject) => {
+      let queue = this.fileWrites.get(attachmentId);
+      if (!queue) this.fileWrites.set(attachmentId, queue = { pending: [], running: false });
+      queue.pending.push({ batch, activity: activity ?? {}, resolve, reject });
+      if (!queue.running) void this.drainFileWrites(attachmentId, queue);
+    });
+  }
+
+  private readonly fileWrites = new Map<string, { pending: PendingFileWrite[]; running: boolean }>();
+
+  private async drainFileWrites(attachmentId: string, queue: { pending: PendingFileWrite[]; running: boolean }): Promise<void> {
+    queue.running = true;
+    try {
+      while (queue.pending.length) {
+        // One version records one actor and route: the others' batches go into the next.
+        const first = queue.pending[0]!;
+        const key = (write: PendingFileWrite) => `${write.activity.actor ?? ''}\n${write.activity.via ?? ''}`;
+        const round = queue.pending.filter((write) => key(write) === key(first));
+        queue.pending = queue.pending.filter((write) => key(write) !== key(first));
+        try { await this.writeFileRound(attachmentId, round); }
+        catch (error) { for (const write of round) write.reject(error); }
+      }
+    } finally {
+      queue.running = false;
+      if (!queue.pending.length) this.fileWrites.delete(attachmentId);
+      else void this.drainFileWrites(attachmentId, queue);
+    }
+  }
+
+  private async writeFileRound(attachmentId: string, round: PendingFileWrite[]): Promise<void> {
+    for (let attempt = 0; ; attempt++) {
+      const attachment = await this.requiredAttachment(attachmentId);
+      if (!isSnapshotDriver(attachment.driver)) throw new Error('only snapshot-backed resources hold files');
+      const current = attachment.currentRevisionId ? await this.store.getResourceRevision(attachment.currentRevisionId) : undefined;
+      if (current && current.engine !== RESTIC_ENGINE)
+        throw new Error(`${attachment.name} is still being converted to the current storage format; try again in an hour.`);
+      const restic = this.restic;
+      const repository = await restic.current(attachment);
+      if (current && restic.of(attachment, current).name !== repository.name) throw new NativeWriteUnavailable(attachment.name);
+      const ref = current ? storedRef(current) : undefined;
+      const parted = Boolean(ref?.parts) || onDemand(attachment);
+      // A one-file resource's write (path '') replaces its one file, under the name it has.
+      let only: string | undefined;
+      if (round.some((write) => write.batch.some((edit) => edit.op === 'write' && edit.path === ''))) {
+        const entries = ref?.snapshot ? await restic.treeAt(repository, ref.snapshot, '') : undefined;
+        only = entries?.length === 1 ? entries[0]!.name : path.posix.basename(attachment.target.kind === 'path' ? attachment.target.path : '') || attachment.name;
+      }
+      const batches = round.map((write) => only === undefined ? write.batch
+        : write.batch.map((edit) => edit.op === 'write' && edit.path === '' ? { ...edit, path: only! } : edit));
+      const written = await restic.writeFiles(repository, ref && { ...ref, ...(current!.files != null ? { files: current!.files } : {}), bytes: current!.bytes },
+        batches, { quota: true, ...(parted ? { partOf: partOfNode } : {}) });
+      // A one-file resource's change is of the resource itself: path ''.
+      const changesOf = (changes: FileActivityChange[]) => only === undefined ? changes : changes.map((change) => change.path === only ? { ...change, path: '' } : change);
+      const settle = (revisionId?: string) => written.results.forEach((result, at) => {
+        const write = round[at]!;
+        if (!result.ok) write.reject(result.error);
+        else if (revisionId) write.resolve({ revisionId, changes: changesOf(result.changes) });
+      });
+      if (!written.snapshot && !written.parts) { settle(); return; }
+      const capture = written.parts
+        ? { parts: written.parts, files: written.files, bytes: written.bytes, added: written.added, fresh: written.fresh }
+        : { snapshot: written.snapshot!, files: written.files, bytes: written.bytes, added: written.added };
+      const fields = restic.revisionFields(capture, repository);
+      const changes = written.results.flatMap((result) => result.ok ? changesOf(result.changes) : []);
+      const activity = round[0]!.activity;
+      let revision: ResourceRevision;
+      try {
+        revision = await this.store.saveAndPromoteResourceRevision({ attachmentId, parentRevisionId: current?.id, ...fields,
+          metadata: { files: true } }, current?.id, { changes, ...activity });
+      } catch (error) {
+        await restic.discard(repository, written.fresh);
+        // Changed meanwhile (a task's publication, another server's write): written again on the new current version.
+        const now = await this.store.getResourceAttachment(attachmentId);
+        if (now && (now.currentRevisionId ?? undefined) !== current?.id && attempt < 5) continue;
+        throw error;
+      }
+      await this.store.recordUsage({ organizationId: attachment.organizationId, projectId: attachment.projectId,
+        provider: RESTIC_ENGINE, kind: 'resource.storage', quantity: written.added, unit: 'byte', costMicros: 0,
+        fundingSource: (await this.store.getStorageLocation(fields.storageLocationId ?? ''))?.kind === 's3' ? 'byok' : 'managed',
+        startedAt: revision.createdAt, endedAt: revision.createdAt,
+        metadata: { attachmentId, revisionId: revision.id, files: capture.files } });
+      settle(revision.id);
+      return;
+    }
   }
 
   /** The resource's current version, written into `target` on this host (a

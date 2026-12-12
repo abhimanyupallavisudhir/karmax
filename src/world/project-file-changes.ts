@@ -11,6 +11,8 @@ import { materializeGitCredential } from './git-credential.js';
 import { exampleEnvironmentFile, likelySecret, sqliteDatabase } from '../domain/ignored-files.js';
 import { dotenvFile } from '../domain/dotenv.js';
 import { mergeCopies } from './resource-file-merge.js';
+import { EditRefused, RepositoryLocked, RepositoryQuotaExceeded, nativeReads } from './restic-native/index.js';
+import { NativeWriteUnavailable } from './native-write.js';
 import { FileAccessError, FileNotFoundError, holdsOtherPlace, outsidePlaces, placeOf, splitPath, topLevelOpen, type DataPlace, type FileView, type ProjectFiles, type WritePlaces } from './project-files.js';
 
 /**
@@ -26,8 +28,13 @@ import { FileAccessError, FileNotFoundError, holdsOtherPlace, outsidePlaces, pla
  *   tip once; an edit of a file someone changed since it was opened is refused
  *   (`expect`), never silently overwritten.
  *
- * - data mounted there: each resource the batch touches gets ONE new version
- *   (its current one restored on this host, changed, saved with restic; up to
+ * - data mounted there: each resource the batch touches gets ONE new version,
+ *   written natively (wiki planned/files-drive D1): only the bytes the batch
+ *   adds and the folders on the way to its changes are stored, whatever the
+ *   resource's size; batches arriving meanwhile join the same version
+ *   (FileKeeping.change). With KARMAX_RESTIC_NATIVE=0 (the escape hatch), or
+ *   for a version kept in another storage location, the current version is
+ *   restored on this host instead, changed and saved with restic (up to
  *   DATA_EDIT_MAX, beyond which a task changes it).
  *
  * An upload may instead be kept as data (a new resource where it lands) or as
@@ -58,6 +65,8 @@ export interface ApplyOptions {
   mayCommit?: (branch: string) => Promise<boolean>;
   /** May the caller change the project's data and secrets (project:settings:write)? */
   mayKeep?: () => Promise<boolean>;
+  /** How the change came (the file activity log's `via`): an offline edit, or Files (default). */
+  via?: 'files' | 'offline';
 }
 
 export interface FileChangeAuthor { name: string; email: string }
@@ -78,6 +87,10 @@ export interface KeptPlace { repository: string; path: string }
 export interface FileKeeping {
   /** The resource's current version, if it has one. */
   version(attachmentId: string): Promise<string | undefined>;
+  /** Change a resource's files natively: one batch, applied whole (or refused
+   * with restic-native's EditRefused), in its next version. NativeWriteUnavailable
+   * when this version cannot be changed so (then `restore` and `save` do it). */
+  change?(attachmentId: string, ops: DataOp[], via: 'files' | 'offline'): Promise<void>;
   /** The resource's current version into `target` (refusing one over `maxBytes`). */
   restore(attachmentId: string, target: string, maxBytes: number): Promise<{ revisionId?: string }>;
   /** `source` (a folder, or a file-shaped resource's one file) as its new current version, if it is still `baseRevisionId`. */
@@ -112,9 +125,10 @@ export const CHANGE_LIMITS = { changes: 20_000, files: 20_000, bytes: 2 * 1024 *
 
 interface GitPlace { name: string; segments: string[]; role: 'development' | 'project-wiki'; sshUrl: string; branch: string }
 
-/** One change inside a data resource's folder (paths relative to it). */
-type DataOp =
-  | { op: 'write'; path: string; source: string }
+/** One change inside a data resource's folder (paths relative to it).
+ * `expect`: the content identity a write replaces (an editor's save), or null for a new file. */
+export type DataOp =
+  | { op: 'write'; path: string; source: string; expect?: string | null }
   | { op: 'delete' | 'mkdir'; path: string }
   | { op: 'copy' | 'move'; from: string; to: string };
 
@@ -242,7 +256,7 @@ export class ProjectFileChanges {
     if (view.kind === 'task') throw new FileAccessError('Offline edits are of the default or a branch view.');
     if (typeof change.expect !== 'string' || change.keep) throw new FileAccessError('An offline edit names the version it started from.');
     const where = splitPath(change.path).join('/');
-    const write = (at: string, source: string, expect: string | null) => this.apply(projectId, view, [{ op: 'write', path: at, source, expect }], author, options);
+    const write = (at: string, source: string, expect: string | null) => this.apply(projectId, view, [{ op: 'write', path: at, source, expect }], author, { ...options, via: 'offline' });
     try { return { ...await write(where, change.source, change.expect), merge: { result: 'saved', path: where } }; }
     catch (error) { if (!(error instanceof FileConflictError)) throw error; }
     const keep = async (why: NonNullable<OfflineEditResult['why']>) => {
@@ -438,7 +452,7 @@ export class ProjectFileChanges {
         if (change.op === 'write') {
           // An editor's save checks the version it opened, as in Git.
           if (change.expect !== undefined) await this.checkDataVersion(projectId, view, change.path, change.expect, options);
-          addData(at.mount, { op: 'write', path: at.inside, source: change.source });
+          addData(at.mount, { op: 'write', path: at.inside, source: change.source, ...(change.expect !== undefined ? { expect: change.expect } : {}) });
         } else addData(at.mount, { op: change.op, path: at.inside } as DataOp);
         continue;
       }
@@ -470,7 +484,7 @@ export class ProjectFileChanges {
       (result.data ??= []).push({ name, created: true });
     }
     for (const [mount, ops] of byData) {
-      await this.changeData(mount, ops, path.join(scratch, `data-${index++}`));
+      await this.changeData(mount, ops, path.join(scratch, `data-${index++}`), options.via ?? 'files');
       (result.data ??= []).push({ name: mount.name });
     }
     for (const [place, ops] of byRepository) {
@@ -488,9 +502,24 @@ export class ProjectFileChanges {
     if (expect && current?.version !== expect) throw new FileConflictError(`${where.split('/').pop()} changed since you opened it.`);
   }
 
-  /** One new version of a data resource: its current one, changed, saved. */
-  private async changeData(mount: DataPlace, ops: DataOp[], scratch: string): Promise<void> {
+  /** One new version of a data resource: natively, its changes alone;
+   * otherwise its current one restored, changed, saved. */
+  private async changeData(mount: DataPlace, ops: DataOp[], scratch: string, via: 'files' | 'offline'): Promise<void> {
     const keeping = this.deps.keeping!;
+    if (keeping.change && nativeReads()) {
+      // A one-file resource is replaced whole: its one file, whatever it is named.
+      const native = mount.shape === 'file' ? [{ ...(ops.at(-1) as Extract<DataOp, { op: 'write' }>), path: '' }] : ops;
+      try { return await keeping.change(mount.id, native, via); }
+      catch (error) {
+        if (error instanceof EditRefused) {
+          const message = `${mount.name}: ${error.message}`;
+          throw error.kind === 'conflict' ? new FileConflictError(message) : error.kind === 'missing' ? new FileNotFoundError(message) : new FileAccessError(message);
+        }
+        if (error instanceof RepositoryQuotaExceeded) throw new FileAccessError('Not enough storage: the organization’s storage quota is used up.');
+        if (error instanceof RepositoryLocked) throw new FileConflictError(`${mount.name} is busy (being cleaned up): try again in a few minutes.`);
+        if (!(error instanceof NativeWriteUnavailable)) throw error;
+      }
+    }
     const root = path.join(scratch, 'data');
     fs.mkdirSync(root, { recursive: true });
     if (mount.shape === 'file') {

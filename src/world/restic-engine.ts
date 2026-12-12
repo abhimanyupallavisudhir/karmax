@@ -11,12 +11,13 @@ import type { ObjectStore } from '../store/objects.js';
 import { SYSTEM_JOB_ROOT, WORLD_TICKS_MS, followJob, jobStatuses, startJob, stopJobs } from './jobs.js';
 import { fastKeyFile, isFastKey, openKeyFile, type ResticKeyFile } from './restic-keys.js';
 import { REPOSITORY_ROUTE, RepositoryTokens, parseRepositoryName, repositoryName, repositoryObjectKey, repositoryPassword,
-  type RepositoryAccess } from './resource-repository.js';
+  storeRepositoryFile, type RepositoryAccess } from './resource-repository.js';
 import { RESTIC_VERSION, hostResticBinary, resticFailure, runHostRestic, streamHostRestic, worldResticBinary, type ResticRun } from './restic.js';
 import { ensureWorldExcluded } from './secret-exclude.js';
 import { scheduleResticCacheTrim } from './restic-cache.js';
 import { ResourceKeptChangingError } from './resource-conflict.js';
-import { NativeRepository, RepositoryPool, StoreBackend, factsOf, nativeReads, treeCache as nativeTrees, type TreeNode } from './restic-native/index.js';
+import { NativeRepository, RepositoryPool, StoreBackend, factsOf, nativeReads, treeCache as nativeTrees, writeVersion,
+  type FileEdit, type TreeNode, type WrittenVersion } from './restic-native/index.js';
 import type { Readable } from 'node:stream';
 import type { SnapshotVerification } from './resources.js';
 import type { World, WorldHandle } from './types.js';
@@ -269,6 +270,8 @@ const SAVE_POLL_MS = 1_000;
  * a lock its holder died with, which the server expires (resource-repository.ts
  * `STALE_LOCK_MS`). Without it, any overlap failed the save with exit 11. */
 const SAVE_LOCK_WAIT = '1h';
+/** A Files write waits this long for a prune (restic's exclusive lock) to end. */
+const NATIVE_LOCK_WAIT_MS = 10 * 60_000;
 /** Upkeep gives way instead: it runs again within the hour. */
 const UPKEEP_LOCK_WAIT = '1m';
 /** A restic job that ended without recording how: the sandbox restarted, or
@@ -716,12 +719,40 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
   }
 
   /** The repository, read in-process (restic-native/): opened once with its
-   * fast key, then kept with its index (RepositoryPool). */
+   * fast key, then kept with its index (RepositoryPool). The native writer
+   * adds files to it as the repository server adds a world's: checked against
+   * the quota, recorded in `resource_repository_files`, its object's write
+   * pending until then (storeRepositoryFile). */
   native(repository: Repository): Promise<NativeRepository> {
-    return this.opened.get(repository.name, async () => NativeRepository.open(
-      new StoreBackend({ store: this.deps.store, repository: repository.name,
-        objects: () => this.deps.objects(repository.attachment, repository.storageLocationId) }),
-      await repositoryPassword(this.deps.broker, repository.attachment), { keyHint: await this.fastKey(repository) }));
+    const { attachment, storageLocationId, name } = repository;
+    const objects = () => this.deps.objects(attachment, storageLocationId);
+    const place = { repository: name, attachmentId: attachment.id, organizationId: attachment.organizationId, ...(storageLocationId ? { storageLocationId } : {}) };
+    return this.opened.get(name, async () => NativeRepository.open(
+      new StoreBackend({ store: this.deps.store, repository: name, objects,
+        write: async (kind, file, data, options) => storeRepositoryFile(this.deps.store, await objects(), { ...place, kind, name: file }, data, options),
+        unlock: async (file) => { await this.deps.store.deleteRepositoryFile(name, 'locks', file); } }),
+      await repositoryPassword(this.deps.broker, attachment), { keyHint: await this.fastKey(repository) }));
+  }
+
+  /**
+   * A new version of a resource, written natively (wiki planned/files-drive
+   * D1): `batches` of changes applied to `base` (a version saved in this
+   * repository), holding the repository's save lease as every save does, and
+   * restic's lock beside it. Only what the changes add is stored; only the
+   * trees on their way are new. Kept in parts when `partOf` says which part a
+   * top-level entry is (an on-demand resource). Each batch is applied whole or
+   * refused (its result says why); nothing names the snapshots it wrote until
+   * a revision does (`fresh`: discard them if none will).
+   */
+  async writeFiles(repository: Repository, base: (StoredRef & { files?: number; bytes?: number }) | undefined, batches: FileEdit[][],
+    options: { partOf?: (node: { name: string; type: string }) => string; quota: boolean }): Promise<WrittenVersion> {
+    await this.ensureRepository(repository);
+    return this.saving(repository, `native:${crypto.randomUUID()}`, {}, async () => {
+      const native = await this.native(repository);
+      return writeVersion(native, base && { ...(base.snapshot ? { snapshot: base.snapshot } : {}), ...(base.parts ? { parts: base.parts } : {}),
+        ...(base.files !== undefined ? { files: base.files } : {}), ...(base.bytes !== undefined ? { bytes: base.bytes } : {}) },
+      batches, { quota: options.quota, ...(options.partOf ? { partOf: options.partOf } : {}), lock: { waitMs: NATIVE_LOCK_WAIT_MS } });
+    });
   }
 
   /** A native read whose failure says only that reading failed, and why in

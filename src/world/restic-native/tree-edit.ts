@@ -22,7 +22,8 @@ import type { RepositoryWriter } from './writer.js';
  * replaces (an editor's save), or null when nothing may be there yet. */
 export type TreeEdit =
   | { op: 'write'; path: string; content: string[]; size: number; expect?: string | null }
-  | { op: 'mkdir' | 'delete'; path: string }
+  | { op: 'mkdir'; path: string }
+  | { op: 'delete'; path: string }
   | { op: 'copy' | 'move'; from: string; to: string };
 
 /** What a change did to one file or folder (the file activity log's row, D2). */
@@ -50,12 +51,15 @@ const DIR_MODE = 2147484141; // os.ModeDir | 0755, as restic stores it
 const FILE_MODE = 420; // 0644
 const EMPTY_TREE = '{"nodes":[]}\n';
 
+/** JSON text kept as it is when stringified (Node 21+; not yet in TypeScript's lib). */
+const rawJSON = (JSON as unknown as { rawJSON(text: string): unknown }).rawJSON;
+
 /** Parse a tree blob keeping every number exact (restic's inodes and device ids are 64-bit). */
 export function parseTree(plain: Buffer): Node[] {
   const text = plain.toString('utf8');
   const exact = /\d{16,}/.test(text)
     ? JSON.parse(text, (_key, value, context?: { source?: string }) =>
-      typeof value === 'number' && !Number.isSafeInteger(value) && context?.source ? JSON.rawJSON(context.source) : value)
+      typeof value === 'number' && !Number.isSafeInteger(value) && context?.source ? rawJSON(context.source) : value)
     : JSON.parse(text);
   if (!exact || (exact.nodes !== null && !Array.isArray(exact.nodes))) throw new RepositoryIntegrityError('a tree is malformed');
   return (exact.nodes ?? []) as Node[];

@@ -1,0 +1,218 @@
+import { afterEach, expect, it, vi } from 'vitest';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { capsOf, projectFilesFixture } from './helpers/project-files-fixture.js';
+import { hostResticBinary } from '../src/world/restic.js';
+import { forgetReads, storedRef } from '../src/world/restic-engine.js';
+import type { FileActivityInput, ResourceRevision } from '../src/domain/types.js';
+
+// Files' data edits written natively (wiki planned/files-drive D1, B1): one
+// new version per batch (or per burst of batches), made from the change
+// alone (no restore, no restic process, no size limit), recorded with the
+// file changes it made in the revision's own transaction; the same answers
+// as the whole-restore path the escape hatch (KARMAX_RESTIC_NATIVE=0) keeps.
+// Real gateway, real repository server, real restic-made versions.
+
+const cleanups: Array<() => Promise<void> | void> = [];
+afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
+
+async function fixture() {
+  const f = await projectFilesFixture(cleanups);
+  const maintainer = await f.tokenFor(capsOf('maintainer') as string[]);
+  const post = (route: string, body: string | Buffer, type = 'application/json') =>
+    fetch(`${f.server.url}/api/projects/${f.project.id}/files/${route}`,
+      { method: 'POST', headers: { authorization: `Bearer ${maintainer}`, 'content-type': type }, body: body as string });
+  const change = async (changes: unknown[]) => {
+    const response = await post('changes', JSON.stringify({ changes }));
+    return { status: response.status, body: await response.json() as any };
+  };
+  const upload = async (bytes: Buffer | string) => (await (await post('uploads', bytes, 'application/octet-stream')).json() as any).upload as string;
+  const read = async (file: string) => (await f.get(file, maintainer, true)).text();
+  const list = async (folder: string) => ((await (await f.get(folder, maintainer)).json()).entries ?? []).map((entry: any) => entry.name);
+  const current = async () => (await f.store.getResourceRevision((await f.store.getResourceAttachment(f.data.id))!.currentRevisionId!))!;
+  /** The revisions' activity, as B2's log will receive it (the store's hook, in the revision's transaction). */
+  const activity: Array<{ revision: ResourceRevision; previous: string | undefined; activity: FileActivityInput }> = [];
+  const hook = vi.spyOn(f.store as any, 'recordFileActivity').mockImplementation(async (...args: unknown[]) => {
+    activity.push({ revision: args[0] as ResourceRevision, previous: args[1] as string | undefined, activity: args[2] as FileActivityInput });
+  });
+  cleanups.push(() => hook.mockRestore());
+  return { ...f, maintainer, change, upload, read, list, current, activity };
+}
+
+/** restic processes this process starts from now on, by command. */
+function countResticRuns(): () => string[] {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-restic-count-'));
+  const log = path.join(dir, 'runs');
+  const wrapper = path.join(dir, 'restic');
+  fs.writeFileSync(wrapper, `#!/bin/sh\necho "$*" >> '${log}'\nexec '${hostResticBinary()}' "$@"\n`, { mode: 0o755 });
+  const previous = process.env.KARMAX_RESTIC;
+  process.env.KARMAX_RESTIC = wrapper;
+  cleanups.push(() => { if (previous === undefined) delete process.env.KARMAX_RESTIC; else process.env.KARMAX_RESTIC = previous; fs.rmSync(dir, { recursive: true, force: true }); });
+  const commands = () => (fs.existsSync(log) ? fs.readFileSync(log, 'utf8').split('\n').filter(Boolean) : [])
+    .map((line) => line.split(' ').find((word) => !word.startsWith('-')) ?? '');
+  const before = commands().length;
+  return () => commands().slice(before);
+}
+
+function escapeHatch(value: '0' | '1') {
+  const previous = process.env.KARMAX_RESTIC_NATIVE;
+  process.env.KARMAX_RESTIC_NATIVE = value;
+  forgetReads();
+  cleanups.push(() => { if (previous === undefined) delete process.env.KARMAX_RESTIC_NATIVE; else process.env.KARMAX_RESTIC_NATIVE = previous; forgetReads(); });
+}
+
+const BATCH = (upload: string) => [
+  { op: 'write', path: 'site/data/raw/pages/a.txt', text: 'alpha, replaced\n' },
+  { op: 'write', path: 'site/data/raw/photos/2026/new.jpg', upload },
+  { op: 'mkdir', path: 'site/data/raw/empty' },
+  { op: 'delete', path: 'site/data/raw/big.bin' },
+  { op: 'move', from: 'site/data/raw/pages/b.csv', to: 'site/data/raw/tables/b.csv' },
+  { op: 'copy', from: 'site/data/raw/tables', to: 'site/data/raw/tables copy' },
+];
+
+it.each(['1', '0'] as const)('changes data the same way with KARMAX_RESTIC_NATIVE=%s; natively without restic or a restore', async (setting) => {
+  escapeHatch(setting);
+  const f = await fixture();
+  const photo = crypto.randomBytes(900_000);
+  const uploaded = await f.upload(photo);
+  const runs = countResticRuns();
+  const result = await f.change(BATCH(uploaded));
+  expect(result).toMatchObject({ status: 200, body: { commits: [], data: [{ name: 'raw_data' }] } });
+  const commands = runs();
+  // Natively: no restic at all (no restore, no backup). The escape hatch restores the version and saves it whole.
+  if (setting === '1') expect(commands).toEqual([]);
+  else expect(commands).toEqual(expect.arrayContaining(['restore', 'backup']));
+  expect(await f.list('site/data/raw')).toEqual(['empty', 'pages', 'photos', 'tables', 'tables copy']);
+  expect(await f.read('site/data/raw/pages/a.txt')).toBe('alpha, replaced\n');
+  expect(await f.read('site/data/raw/tables copy/b.csv')).toBe('x,y\n1,2\n');
+  const raw = await f.get('site/data/raw/photos/2026/new.jpg', f.maintainer, true);
+  expect(crypto.createHash('sha256').update(Buffer.from(await raw.arrayBuffer())).digest('hex')).toBe(crypto.createHash('sha256').update(photo).digest('hex'));
+  const revision = await f.current();
+  expect(revision).toMatchObject({ files: 4, bytes: 'alpha, replaced\n'.length + 900_000 + 2 * 'x,y\n1,2\n'.length });
+  if (setting === '1') {
+    // The revision row carries the file changes, written in its transaction, by whom and how.
+    expect(f.activity).toHaveLength(1);
+    expect(f.activity[0]!.revision.id).toBe(revision.id);
+    expect(f.activity[0]!.previous).toBe(revision.parentRevisionId);
+    expect(f.activity[0]!.activity).toMatchObject({ actor: 'user:alice', via: 'files' });
+    expect(f.activity[0]!.activity.changes.map(({ path: where, op, fromPath, kind }) => ({ path: where, op, fromPath, kind }))).toEqual([
+      { path: 'pages/a.txt', op: 'change', fromPath: undefined, kind: 'file' },
+      { path: 'photos', op: 'add', fromPath: undefined, kind: 'folder' },
+      { path: 'photos/2026', op: 'add', fromPath: undefined, kind: 'folder' },
+      { path: 'photos/2026/new.jpg', op: 'add', fromPath: undefined, kind: 'file' },
+      { path: 'empty', op: 'add', fromPath: undefined, kind: 'folder' },
+      { path: 'big.bin', op: 'delete', fromPath: undefined, kind: 'file' },
+      { path: 'tables', op: 'add', fromPath: undefined, kind: 'folder' },
+      { path: 'tables/b.csv', op: 'move', fromPath: 'pages/b.csv', kind: 'file' },
+      { path: 'tables copy', op: 'add', fromPath: undefined, kind: 'folder' },
+      { path: 'tables copy/b.csv', op: 'add', fromPath: undefined, kind: 'file' },
+    ]);
+    // Its content id is the version Files gives the file.
+    const listed = await (await f.get('site/data/raw/photos/2026/new.jpg', f.maintainer)).json();
+    expect(f.activity[0]!.activity.changes[3]).toMatchObject({ contentId: listed.version, size: 900_000 });
+  }
+}, 120_000);
+
+it('changes a resource past 2 GiB natively; the escape hatch still refuses it', async () => {
+  const f = await fixture();
+  // The version says it holds 3 GiB: restoring it to change a file is what the old path refuses.
+  const current = await f.current();
+  vi.spyOn(f.store, 'getResourceRevision').mockImplementation(async function (this: unknown, id: string) {
+    const real = await (Object.getPrototypeOf(f.store).getResourceRevision as (id: string) => Promise<ResourceRevision | undefined>).call(f.store, id);
+    return real && real.id === current.id ? { ...real, bytes: 3 * 1024 ** 3 } : real;
+  });
+  escapeHatch('0');
+  expect(await f.change([{ op: 'write', path: 'site/data/raw/pages/x.txt', text: 'x\n' }])).toMatchObject({ status: 403, body: { error: expect.stringMatching(/too large to change here/) } });
+  escapeHatch('1');
+  expect(await f.change([{ op: 'write', path: 'site/data/raw/pages/x.txt', text: 'x\n' }])).toMatchObject({ status: 200 });
+  expect(await f.read('site/data/raw/pages/x.txt')).toBe('x\n');
+}, 120_000);
+
+it('writes a burst of uploads as a handful of versions, each caller hearing of its own batch', async () => {
+  const f = await fixture();
+  const before = (await f.store.listResourceRevisions(f.data.id)).length;
+  const uploads = await Promise.all(Array.from({ length: 40 }, (_, i) => f.upload(`photo ${i}\n`)));
+  // 40 batches at once, one of them refused (it replaces a file that is not there any more).
+  const results = await Promise.all(uploads.map((upload, i) => f.change(i === 17
+    ? [{ op: 'write', path: 'site/data/raw/photos/17.jpg', upload }, { op: 'delete', path: 'site/data/raw/nothing-here' }]
+    : [{ op: 'write', path: `site/data/raw/photos/${i}.jpg`, upload }])));
+  expect(results.map((result) => result.status)).toEqual(results.map((_, i) => i === 17 ? 404 : 200));
+  expect(results[17]!.body.error).toBe('raw_data: Nothing at nothing-here');
+  const versions = (await f.store.listResourceRevisions(f.data.id)).length - before;
+  expect(versions).toBeGreaterThanOrEqual(1);
+  expect(versions).toBeLessThanOrEqual(5);
+  const listed = await f.list('site/data/raw/photos');
+  expect(listed).toHaveLength(39);
+  expect(listed).not.toContain('17.jpg');
+  expect(await f.read('site/data/raw/photos/39.jpg')).toBe('photo 39\n');
+  // Every version's activity lists exactly what it added, once.
+  const added = f.activity.flatMap((entry) => entry.activity.changes).filter((change) => change.kind === 'file').map((change) => change.path);
+  expect(added.sort()).toEqual(listed.map((name: string) => `photos/${name}`).sort());
+}, 120_000);
+
+it('writes again on the new current version when it changed meanwhile', async () => {
+  const f = await fixture();
+  const restic = f.resources.restic;
+  const write = restic.writeFiles.bind(restic);
+  let raced = false;
+  vi.spyOn(restic, 'writeFiles').mockImplementation(async (...args: Parameters<typeof write>) => {
+    const written = await write(...args);
+    if (!raced) {
+      raced = true;
+      // A task's publication lands between the write and its revision.
+      await f.resources.importFiles(f.data.id, [{ path: 'published/by-task.txt', data: Buffer.from('from a task\n') }]);
+    }
+    return written;
+  });
+  expect(await f.change([{ op: 'write', path: 'site/data/raw/mine.txt', text: 'mine\n' }])).toMatchObject({ status: 200 });
+  expect(restic.writeFiles).toHaveBeenCalledTimes(2);
+  // Both: the publication's version is the parent of this one.
+  expect(await f.read('site/data/raw/published/by-task.txt')).toBe('from a task\n');
+  expect(await f.read('site/data/raw/mine.txt')).toBe('mine\n');
+  const current = await f.current();
+  expect((await f.store.getResourceRevision(current.parentRevisionId!))!.metadata).toMatchObject({ imported: true });
+}, 120_000);
+
+it('changes an on-demand resource part by part: other parts keep their snapshots', async () => {
+  const f = await fixture();
+  await f.store.updateResourceAttachment(f.data.id, { onDemand: true });
+  // The first change splits a version kept whole into parts; the next touches only its own.
+  expect(await f.change([{ op: 'write', path: 'site/data/raw/pages/c.txt', text: 'c\n' }])).toMatchObject({ status: 200 });
+  const first = storedRef(await f.current()).parts!;
+  expect(Object.keys(first).sort()).toEqual(['.', 'pages']);
+  expect(await f.change([{ op: 'write', path: 'site/data/raw/photos/a.jpg', text: 'a\n' }])).toMatchObject({ status: 200 });
+  const second = storedRef(await f.current()).parts!;
+  expect(second['.']).toEqual(first['.']);
+  expect(second.pages).toEqual(first.pages);
+  expect(second.photos).toMatchObject({ files: 1, bytes: 2 });
+  expect(await f.list('site/data/raw')).toEqual(['pages', 'photos', 'big.bin']);
+  expect(await f.read('site/data/raw/photos/a.jpg')).toBe('a\n');
+}, 120_000);
+
+it('replaces a one-file resource’s file natively', async () => {
+  const f = await fixture();
+  const file = await f.store.createResourceAttachment({ organizationId: f.project.organizationId!, projectId: f.project.id,
+    name: 'weights.bin', driver: 'volume@1', target: { kind: 'path', path: 'models/weights.bin' }, access: 'write', isolation: 'fork',
+    source: { shape: 'file' }, credentialHandles: [], publish: 'review' });
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-file-resource-'));
+  cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(dir, 'weights.bin'), Buffer.alloc(1000, 7));
+  await f.resources.importDirectory(file.id, path.join(dir, 'weights.bin'));
+  expect(await f.change([{ op: 'write', path: 'site/models/weights.bin', text: 'new weights' }])).toMatchObject({ status: 200 });
+  expect(await f.read('site/models/weights.bin')).toBe('new weights');
+  expect(f.activity.at(-1)!.activity.changes).toEqual([{ path: '', op: 'change', kind: 'file', contentId: expect.any(String), size: 11 }]);
+}, 120_000);
+
+it('refuses new data past the organization’s storage quota, saying so', async () => {
+  const f = await fixture();
+  vi.spyOn(f.store, 'storageLocationUsage').mockResolvedValue({ locationId: 'loc', retainedBytes: 1000, quotaBytes: 1000, availableBytes: 0 });
+  const located = await f.store.createResourceAttachment({ organizationId: f.project.organizationId!, projectId: f.project.id,
+    name: 'located', driver: 'volume@1', target: { kind: 'path', path: 'located' }, access: 'write', isolation: 'fork',
+    source: {}, credentialHandles: [], publish: 'review', storageLocationId: 'loc' });
+  const big = await f.upload(crypto.randomBytes(200_000));
+  expect(await f.change([{ op: 'write', path: 'site/located/big.bin', upload: big }]))
+    .toMatchObject({ status: 403, body: { error: 'Not enough storage: the organization’s storage quota is used up.' } });
+  expect((await f.store.getResourceAttachment(located.id))!.currentRevisionId ?? undefined).toBeUndefined();
+}, 120_000);
