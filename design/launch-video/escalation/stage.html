@@ -145,7 +145,11 @@
   .brand .wordmark { font-size: 130px; }
   .end-tag { font-size: 52px; font-weight: 600; color: var(--text); letter-spacing: -.02em; }
   .end-tag em { font-style: italic; padding-right: .06em; }
-  .end-sub { font-size: 28px; }
+  .watermark { position: absolute; top: 34px; right: 52px; display: flex; align-items: center; gap: 9px;
+    font-size: 26px; line-height: 1; font-weight: 660; letter-spacing: -.035em; color: #e6e3f2; }
+  .watermark img { width: 36px; height: 36px; border-radius: 8px; }
+  .portrait .watermark { top: 38px; right: 44px; font-size: 30px; }
+  .portrait .watermark img { width: 42px; height: 42px; border-radius: 10px; }
   .portrait .kicker { position: static; font-size: 22px; }
   .portrait #hook .band { top: 330px; height: auto; }
   .portrait #hook .lead-line { font-size: 54px; }
@@ -155,7 +159,7 @@
   .portrait .stamp { bottom: 60px; }
   .portrait .brand .wordmark { font-size: 150px; }
   .portrait .end-tag { font-size: 60px; left: 60px; right: 60px; line-height: 1.2; }
-  .portrait .end-sub { font-size: 34px; }
+  .portrait .brand .cta { font-size: 36px; white-space: nowrap; }
 
   /* ── the escalation cut ── */
   .kicker { top: 28px; }

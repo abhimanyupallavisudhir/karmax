@@ -4,7 +4,7 @@ Six versions live here:
 
 | Version | Where | How it is made |
 | --- | --- | --- |
-| **Escalation B** (1:31, dark, narrated, Dec 2026; on the landing) | `escalation/` | `ESCALATION-BRIEF.md`'s "Congratulations, you just built tavya": nine steps from "give an AI a computer" to the end card, a voiceover (ElevenLabs) that times every cut, three animated cartoons, a silent four-proof gallery, real console screens from the workspace cut's clone plus the desktop app's relay switch; landscape and portrait at 60 fps (`escalation/README.md`). |
+| **Escalation B** (1:32, dark, narrated, Dec 2026; on the landing) | `escalation/` | `ESCALATION-BRIEF.md`'s "Congratulations, you just built tavya.io": nine steps from "give an AI a computer" to the end card, a voiceover (ElevenLabs) that times every cut, three animated cartoons, a silent four-proof gallery, real console screens from the workspace cut's clone plus the desktop app's relay switch; landscape and portrait at 60 fps (`escalation/README.md`). |
 | Workspace (1:04, dark, Dec 2026) | `workspace/` | `BRIEF.md`'s competitor-first film: a hook, five "only on tavya" cuts, "Built with tavya", the close; screens captured from its own clone, landscape and portrait at 60 fps (`workspace/README.md`). |
 | Final (1:02, dark) | `final/` | The first cut's look and score, every screen captured fresh from this folder's clone; landscape (1920×1080) and, with `--portrait`, a phone cut (1080×1350) of the same timeline (`final/README.md`). |
 | First cut (0:59, dark) | `first-cut/` | Stills of a clone composited frame by frame (`first-cut/README.md`). |
@@ -24,6 +24,9 @@ and pulling data, merges, the wiki) is the product doing what it does.
 
 What must never be shown (friends' private projects and organizations) is
 listed in the private wiki page `ops/launch-video`, not here.
+
+The corner mark stays fixed across Steps 1–8 and fades as the centered wordmark appears.
+It stays off on the proof grid, which has its own gold domain headline.
 
 ## Make it
 
