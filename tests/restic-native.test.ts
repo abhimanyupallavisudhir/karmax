@@ -57,6 +57,11 @@ function makeRepository(options: { version: 1 | 2; compression?: 'auto' | 'max' 
 
 /** Every kind of node: folders (deep and empty), text that compresses, random
  * bytes over many packs, an empty file, a symlink, a FIFO, odd names. */
+// restic closes a pack once it holds --pack-size (4 MiB, its smallest), so a pack holds under 4 MiB + one blob
+// (8 MiB at most) of a file: 64 MiB spans at least 6 packs whatever the chunker cuts. (24 MiB spanned only 4 when
+// the chunker cut large blobs, 1 run in 20.)
+const BIG = 64 * 1024 * 1024;
+
 function populate(source: string) {
   const write = (file: string, data: Buffer | string) => {
     fs.mkdirSync(path.dirname(path.join(source, file)), { recursive: true });
@@ -64,7 +69,7 @@ function populate(source: string) {
   };
   write('docs/deep/a/b/c/notes.txt', 'a line of notes that repeats\n'.repeat(8_000));
   write('text.log', Array.from({ length: 60_000 }, (_, i) => `${i} GET /api/files?path=${i % 97} 200\n`).join(''));
-  write('big.bin', seeded('big', 24 * 1024 * 1024));
+  write('big.bin', seeded('big', BIG));
   write('empty.txt', '');
   write('weird name #1 ü.txt', 'spaces, a hash and an umlaut\n');
   fs.mkdirSync(path.join(source, 'emptydir'));
@@ -158,7 +163,7 @@ describe.each([
     const content = (await repository.node(root, ['big.bin']))!.content!;
     const packs = new Set(await Promise.all(content.map(async (id) => (await repository.entry(id)).pack)));
     expect(packs.size).toBeGreaterThanOrEqual(5);
-    const size = 24 * 1024 * 1024;
+    const size = BIG;
     // The blobs that hold the last MiB, from the end.
     const covering: Array<{ length: number }> = [];
     for (let at = content.length - 1, held = 0; at >= 0 && held < 1024 * 1024; at--) {
