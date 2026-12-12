@@ -7,6 +7,7 @@ import type { ResourceAttachment } from '../domain/types.js';
 import type { Store } from '../store/db.js';
 import { verifiesChecksums, type ObjectStore } from '../store/objects.js';
 import { organizationKey } from './chunk-store.js';
+import { RepositoryQuotaExceeded } from './restic-native/backend.js';
 import { RESTIC_VERSION, worldResticBinary } from './restic.js';
 
 /**
@@ -330,28 +331,19 @@ export class ResourceRepositoryServer {
     const declared = Number(req.headers['content-length']);
     if (!Number.isSafeInteger(declared) || declared < 0) throw new HttpError(411, 'a content length is required');
     if (declared > MAX_UPLOAD_BYTES) throw new HttpError(413, 'file too large');
-    const existing = await this.deps.store.repositoryFile(repository, kind, name);
-    if (existing) {
-      // A retried upload: a named file can only ever hold the same bytes.
-      req.resume();
-      if (kind === 'config' || existing.bytes !== declared) throw new HttpError(403, 'this repository is append-only');
-      return void res.writeHead(200).end();
-    }
+    const file = { repository, attachmentId: attachment.id, organizationId: attachment.organizationId, storageLocationId, kind, name };
+    let admitted: 'stored' | 'new';
+    try { admitted = await admitRepositoryFile(this.deps.store, file, declared, { quota: grant.quota }); }
+    catch (error) { req.resume(); throw httpError(error); }
+    // A retried upload: a named file can only ever hold the same bytes.
+    if (admitted === 'stored') { req.resume(); return void res.writeHead(200).end(); }
     const objects = await place.objects();
-    if (grant.quota && kind !== 'locks' && storageLocationId) {
-      const usage = await this.deps.store.storageLocationUsage(storageLocationId);
-      if (usage.quotaBytes != null && usage.retainedBytes + declared > usage.quotaBytes)
-        throw new HttpError(507, `storage quota exceeded (${usage.retainedBytes} of ${usage.quotaBytes} bytes used)`);
-    }
     await this.acquire();
     try {
       const body = await readBody(req, declared);
       if (kind !== 'config' && crypto.createHash('sha256').update(body).digest('hex') !== name)
         throw new HttpError(400, 'file content does not match its name');
-      const key = repositoryObjectKey(repository, kind, name);
-      if (kind !== 'locks') await objects.put(key, body);
-      await this.record({ repository, attachmentId: attachment.id, organizationId: attachment.organizationId,
-        storageLocationId, kind, name, bytes: body.length, ...(kind === 'locks' ? { content: body.toString('base64') } : {}) }, key);
+      await storeAdmittedFile(this.deps.store, objects, file, body);
     } finally { this.release(); }
     res.writeHead(200).end();
   }
@@ -385,11 +377,7 @@ export class ResourceRepositoryServer {
     const key = repositoryObjectKey(repository, kind, name);
     const objects = await place.objects();
     if (step === 'intent') {
-      if (grant.quota && storageLocationId) {
-        const usage = await this.deps.store.storageLocationUsage(storageLocationId);
-        if (usage.quotaBytes != null && usage.retainedBytes + declared > usage.quotaBytes)
-          throw new HttpError(507, `storage quota exceeded (${usage.retainedBytes} of ${usage.quotaBytes} bytes used)`);
-      }
+      if (grant.quota) await checkQuota(this.deps.store, storageLocationId, declared).catch((error) => { throw httpError(error); });
       const url = await objects.presign!('PUT', key, UPLOAD_URL_SECONDS, { sha256: name });
       return void res.writeHead(202, { 'x-tavya-upload-url': url, 'cache-control': 'no-store' }).end();
     }
@@ -404,14 +392,8 @@ export class ResourceRepositoryServer {
     res.writeHead(200).end();
   }
 
-  /** Record a stored file and, in the same transaction, settle the pending
-   * write its upload began with (`intent`'s presigned URL, or the relay's
-   * put): from then on the file row accounts for the object. */
   private async record(file: Parameters<Store['recordRepositoryFile']>[0], key: string): Promise<void> {
-    await this.deps.store.transaction(async () => {
-      await this.deps.store.recordRepositoryFile(file);
-      await this.deps.store.deletePendingObjectWrite(key);
-    });
+    await recordStoredFile(this.deps.store, file, key);
   }
 
   private async acquire(): Promise<void> {
@@ -422,6 +404,69 @@ export class ResourceRepositoryServer {
     const next = this.waiting.shift();
     if (next) next(); else this.slots++;
   }
+}
+
+/** One file of a repository, where it is recorded. */
+export interface RepositoryFilePlace { repository: string; attachmentId: string; organizationId: string; storageLocationId?: string; kind: string; name: string }
+
+/** A file someone wants to add would replace one of other bytes (only the same file may be sent again). */
+export class RepositoryAppendOnly extends Error {
+  constructor() { super('this repository is append-only'); this.name = 'RepositoryAppendOnly'; }
+}
+
+/**
+ * May `declared` bytes be added as this file? 'stored' when the repository
+ * already holds it (a retried upload: same name, same size), 'new' when it may
+ * be stored; refused when it would replace other bytes (RepositoryAppendOnly)
+ * or, with `quota`, exceed the organization's storage quota
+ * (RepositoryQuotaExceeded; locks never count). The repository server and the
+ * native writer (restic-native/writer.ts) both add files this way.
+ */
+export async function admitRepositoryFile(store: Pick<Store, 'repositoryFile' | 'storageLocationUsage'>, file: RepositoryFilePlace,
+  declared: number, options: { quota: boolean }): Promise<'stored' | 'new'> {
+  const existing = await store.repositoryFile(file.repository, file.kind, file.name);
+  if (existing) {
+    if (file.kind === 'config' || existing.bytes !== declared) throw new RepositoryAppendOnly();
+    return 'stored';
+  }
+  if (options.quota && file.kind !== 'locks') await checkQuota(store, file.storageLocationId, declared);
+  return 'new';
+}
+
+async function checkQuota(store: Pick<Store, 'storageLocationUsage'>, storageLocationId: string | undefined, declared: number): Promise<void> {
+  if (!storageLocationId) return;
+  const usage = await store.storageLocationUsage(storageLocationId);
+  if (usage.quotaBytes != null && usage.retainedBytes + declared > usage.quotaBytes) throw new RepositoryQuotaExceeded(usage.retainedBytes, usage.quotaBytes);
+}
+
+/** Store an admitted file: its object (a lock's bytes stay in its row), then
+ * its row, settling the pending write the store's put recorded
+ * (DeferredDeleteObjectStore) in the same transaction. */
+export async function storeAdmittedFile(store: Store, objects: ObjectStore, file: RepositoryFilePlace, body: Buffer): Promise<void> {
+  const key = repositoryObjectKey(file.repository, file.kind, file.name);
+  if (file.kind !== 'locks') await objects.put(key, body);
+  await recordStoredFile(store, { ...file, bytes: body.length, ...(file.kind === 'locks' ? { content: body.toString('base64') } : {}) }, key);
+}
+
+/** Record a stored file and, in the same transaction, settle the pending
+ * write its upload began with (`intent`'s presigned URL, or the relay's
+ * put): from then on the file row accounts for the object. */
+async function recordStoredFile(store: Store, file: Parameters<Store['recordRepositoryFile']>[0], key: string): Promise<void> {
+  await store.transaction(async () => {
+    await store.recordRepositoryFile(file);
+    await store.deletePendingObjectWrite(key);
+  });
+}
+
+/** A file added as the repository server adds one: admitted, then stored. */
+export async function storeRepositoryFile(store: Store, objects: ObjectStore, file: RepositoryFilePlace, body: Buffer, options: { quota: boolean }): Promise<void> {
+  if (await admitRepositoryFile(store, file, body.length, options) === 'new') await storeAdmittedFile(store, objects, file, body);
+}
+
+function httpError(error: unknown): unknown {
+  if (error instanceof RepositoryQuotaExceeded) return new HttpError(507, error.message);
+  if (error instanceof RepositoryAppendOnly) return new HttpError(403, error.message);
+  return error;
 }
 
 async function readBody(req: http.IncomingMessage, declared: number): Promise<Buffer> {

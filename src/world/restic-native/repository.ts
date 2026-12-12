@@ -76,13 +76,18 @@ class TreeCache {
 }
 export const treeCache = new TreeCache(() => Number(process.env.KARMAX_RESTIC_NATIVE_TREE_MB || 128) * 1024 * 1024);
 
+/** Each open repository's master key, for the writer (writer.ts) alone. */
+const keys = new WeakMap<NativeRepository, CipherKey>();
+/** @internal The master key of an open repository: what the writer encrypts with. */
+export function repositoryKey(repository: NativeRepository): CipherKey { return keys.get(repository)!; }
+
 export class NativeRepository {
   readonly stats: ReaderStats = { indexFiles: 0, trees: 0, blobs: 0, requests: 0, bytes: 0 };
   private refreshing?: Promise<void>;
   private loading = new Map<string, Promise<TreeNode[]>>();
 
   private constructor(readonly backend: RepositoryBackend, private readonly key: CipherKey, readonly config: RepositoryConfig,
-    private index: BlobIndex, readonly keyName: string) {}
+    private index: BlobIndex, readonly keyName: string) { keys.set(this, key); }
 
   /** Open a repository with its password ({@link unlock}) and read its index. */
   static async open(backend: RepositoryBackend, password: string, options: { keyHint?: string } = {}): Promise<NativeRepository> {
@@ -122,6 +127,13 @@ export class NativeRepository {
     })().finally(() => { this.refreshing = undefined; });
     return this.refreshing;
   }
+
+  /** Whether the index (as last read) lists a blob. */
+  has(id: string): boolean { return this.index.has(id); }
+
+  /** An index file the writer just saved: its blobs are readable at once, and
+   * it is not read again. */
+  learn(name: string, file: IndexFile): void { this.index.addIndexFile(name, file); }
 
   /** Where a blob is; the index is read again once if it is not known (it
    * may have been saved since). */

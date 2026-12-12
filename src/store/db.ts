@@ -100,6 +100,7 @@ import {
   WorldHandleRef,
   ResourceAttachment,
   ResourceRevision,
+  FileActivityInput,
   ResourceLease,
   ResourceCandidate,
   StorageLocation,
@@ -9046,14 +9047,17 @@ export class Store {
 
   /** Record a revision and make it current in one step: when the baseline moved
    * (or the attachment is gone), nothing is recorded. */
-  async saveAndPromoteResourceRevision(input: Omit<ResourceRevision, 'id' | 'createdAt'>,
-    expectedRevisionId: string | undefined): Promise<ResourceRevision> {
+  async saveAndPromoteResourceRevision(input: Omit<ResourceRevision, 'id' | 'createdAt'>, expectedRevisionId: string | undefined, activity?: FileActivityInput): Promise<ResourceRevision> {
     return this.db.transaction(async () => {
       const revision = (await this.saveResourceRevision(input));
       (await this.promoteResourceRevision(input.attachmentId, revision.id, expectedRevisionId));
+      if (activity) (await this.recordFileActivity(revision, expectedRevisionId, activity));
       return revision;
     });
   }
+
+  /** The file changes a new version made, in its transaction (the file activity log, wiki planned/files-drive D2). */
+  private async recordFileActivity(_revision: ResourceRevision, _previousRevisionId: string | undefined, _activity: FileActivityInput): Promise<void> {}
 
   async promoteResourceRevision(attachmentId: string, revisionId: string, expectedRevisionId?: string): Promise<ResourceAttachment> {
     return this.db.transaction(async () => {
