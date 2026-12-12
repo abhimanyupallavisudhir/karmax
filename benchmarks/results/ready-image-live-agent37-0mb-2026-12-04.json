@@ -1,0 +1,102 @@
+{
+  "at": "2026-12-04T16:46:18.399Z",
+  "provider": "agent37",
+  "data": "0 MB in 0 files",
+  "starts": 1,
+  "image": {
+    "shape": {
+      "cpu": 2,
+      "memoryMb": 4096,
+      "diskGb": 20
+    },
+    "bytes": 2493333994,
+    "timings": {
+      "create": 162.6,
+      "setup": 0,
+      "install": 43.7,
+      "data": 0,
+      "capture": 86.3
+    },
+    "totalS": 294.5
+  },
+  "fresh": {
+    "runs": [
+      {
+        "worldS": 287.2,
+        "machine + repositories": 286.6,
+        "data": 0
+      }
+    ],
+    "worldMedianS": 287.2,
+    "installS": 62.5,
+    "readyToWorkMedianS": 349.7
+  },
+  "retries": [],
+  "fallbacks": [],
+  "restoredEvents": [
+    {
+      "title": "Fresh 1",
+      "restored": []
+    },
+    {
+      "title": "From image 1",
+      "restored": []
+    },
+    {
+      "title": "From image, 4 CPU · 16 GB",
+      "restored": []
+    }
+  ],
+  "slowCommands": [],
+  "fromImage": {
+    "runs": [
+      {
+        "worldS": 15.2,
+        "machine + repositories": 14,
+        "data": 0
+      }
+    ],
+    "worldMedianS": 15.2,
+    "installS": 0,
+    "readyToWorkMedianS": 15.2,
+    "event": {
+      "used": true,
+      "imageId": "rimg_1a735bb6de152174",
+      "provider": "agent37",
+      "ageMs": 15491,
+      "fetchedCommits": {
+        "karmax": 3,
+        "wiki": 0
+      },
+      "dependencies": {
+        "karmax": "same",
+        "wiki": "same"
+      },
+      "data": 0
+    }
+  },
+  "fromImageOtherShape": {
+    "worldS": 15.1,
+    "shape": {
+      "cpu": 4,
+      "memoryMb": 16384,
+      "diskGb": 20
+    },
+    "event": {
+      "used": true,
+      "imageId": "rimg_1a735bb6de152174",
+      "provider": "agent37",
+      "ageMs": 31559,
+      "fetchedCommits": {
+        "karmax": 3,
+        "wiki": 0
+      },
+      "dependencies": {
+        "karmax": "same",
+        "wiki": "same"
+      },
+      "data": 0
+    }
+  },
+  "firstReads": []
+}

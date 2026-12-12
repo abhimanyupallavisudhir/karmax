@@ -320,7 +320,7 @@ describe('prompt preamble (SPEC §5.4)', () => {
   // open_pr, then wrote it again, and both halves were posted as one reply.
   it('says the reply is written once, before open_pr or pause, with nothing after', () => {
     const out = assemblePrompt({ profile: profile(), role: 'do', task: { ...task, workflow: 'software-dev' } as any, world });
-    expect(out).toContain('Your reply is posted in the conversation: everything you write after your last other tool call, before and after open_pr, pause, update_todo or create_review_info, joined as one message;');
+    expect(out).toContain('Your reply is posted in the conversation: everything you write after your last other tool call, before and after open_pr, pause, update_status or create_review_info, joined as one message;');
     expect(out).toContain('So write your reply once, as the last thing before open_pr or pause, and nothing after it');
   });
 

@@ -96,10 +96,14 @@ describe('what a fresh session is handed', () => {
     // Resuming, a briefing is never sent.
     expect(messagesToDeliver({ ...input, session: 's1' } as any).map((m) => m.id)).toEqual(['u3']);
   });
-  it('lists the open to-dos in full and counts the done ones', () => {
-    const row = (over: Partial<TodoRow>): TodoRow => ({ id: 'x', title: 'x', owner: 'agent', done: false, createdBy: 'agent', createdAt: 1, updatedAt: 1, ...over });
-    expect(statusText([row({ id: 'a', title: 'Ship it', body: 'via CI' }), row({ id: 'b', done: true }), row({ id: 'c', deletedAt: 5 })]))
-      .toBe('- [agent] Ship it (id a)\n  via CI\n1 done (update_todo with no items lists them).');
+  it('lists the open Status items in full, with their section and work status, and counts the finished ones', () => {
+    const row = (over: Partial<TodoRow>): TodoRow => ({ id: 'x', title: 'x', section: 'work', owner: 'agent', done: false, createdBy: 'agent', createdAt: 1, updatedAt: 1, changedAt: 1, ...over });
+    expect(statusText([row({ id: 'a', title: 'Ship it', body: 'via CI', status: 'working' }), row({ id: 'b', done: true, status: 'done' }),
+      row({ id: 'c', deletedAt: 5 }), row({ id: 'd', title: 'Sign the release', status: 'blocked', note: 'waits on the Apple ID' }),
+      row({ id: 'e', status: 'dropped', note: 'not needed' }), row({ id: 'f', section: 'you', owner: 'you', title: 'Approve the DNS change' }),
+      row({ id: 'g', section: 'answers', title: 'Which region?', body: 'eu-west' })]))
+      .toBe('- [needs you] Approve the DNS change (id f)\n- [answers] Which region? (id g)\n  eu-west\n- [work: working] Ship it (id a)\n  via CI\n'
+        + '- [work: blocked] Sign the release — waits on the Apple ID (id d)\n2 done (update_status with no items lists them).');
   });
   it('asks the old session to write its Notes first, and says what the meter is', () => {
     expect(upkeepText('size', true)).toMatch(/no Notes yet: write them now with update_notes .* \(a wiki page\), move its content here/);

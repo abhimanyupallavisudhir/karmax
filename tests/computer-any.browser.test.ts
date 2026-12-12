@@ -38,7 +38,8 @@ it('offers Any first, with what it reaches, its largest sizes and a region', asy
   // Sizes reach the largest any account allows, and say which.
   expect(await block.locator('.cf-cpu').getAttribute('max')).toBe('16');
   expect(await block.locator('.cf-disk').getAttribute('max')).toBe('2048');
-  expect(await block.locator('.cf-disk').evaluate((input) => input.closest('label')!.title)).toBe('Up to 2048 GB (AWS)');
+  expect(await block.locator('.cf-disk').evaluate((input) => input.closest('label')!.title))
+    .toBe('Blank: Auto, sized from what this project’s recent tasks used, and a size up if it runs out. Up to 2048 GB (AWS)');
   // Desktop is there because E2B has one; the region only for Any.
   await block.locator('summary').click();
   expect(await block.locator('.cf-flavor').isVisible()).toBe(true);

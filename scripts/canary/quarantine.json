@@ -6,6 +6,12 @@
       "task": "https://tavya.io/personal/tavya/tasks/1229",
       "since": "2026-12-04",
       "when": "an Avatār decide call found no computer and failed in setup"
+    },
+    "resize": {
+      "reason": "on an API key the resumed agent sees none of its earlier tool calls, redoes them and pauses again instead of answering (#1252)",
+      "task": "https://tavya.io/personal/tavya/tasks/1252",
+      "since": "2026-12-04",
+      "when": "the agent paused again after resuming on its bigger computer instead of answering"
     }
   }
 }

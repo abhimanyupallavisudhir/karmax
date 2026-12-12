@@ -72,7 +72,7 @@ const item = (id, over = {}) => ({ id, kind: 'question', owner: 'you', title: 'F
       assert.deepEqual(await thread.locator('details.ask-form-closed > summary').allInnerTexts(), ['Replaced', 'Replaced']);
       assert.equal(await thread.locator('details.ask-form-closed form.ask-form.live').count(), 0, 'a replaced copy is not answerable');
       // The card: one open question, the copies folded with the done ones as Replaced.
-      const card = page.locator('#task-todos');
+      const card = page.locator('#task-status');
       assert.equal(await card.locator('.todo-item:not(.done)').count(), 1);
       if (shots) { await thread.locator('details.ask-form-closed').first().scrollIntoViewIfNeeded(); await page.screenshot({ path: `${shots}/ask-replaced-conversation.png` }); }
       // Answering the live copy sends the answer, once.

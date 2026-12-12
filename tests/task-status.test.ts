@@ -1,0 +1,324 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import pg from 'pg';
+import { afterEach, describe, expect, it } from 'vitest';
+import { Store } from '../src/store/db.js';
+import { KarmaxBus } from '../src/contrib/bus.js';
+import { AuthorizationService, projectScope } from '../src/platform/authorization.js';
+import { KarmaxApi } from '../src/platform/api.js';
+import { TokenAuthority } from '../src/platform/tokens.js';
+import { TaskTodos } from '../src/platform/task-todos.js';
+import { apiOps } from '../src/platform/mcp.js';
+import { updateTodos } from '../src/platform/todo-tool.js';
+import { STATUS_GUIDE, assemblePrompt } from '../src/agent/prompt.js';
+import { STATUS_ARCHIVE_AFTER_MS, seenState, sourceMessage, statusSection, type TodoItem } from '../src/domain/todos.js';
+import { storeBackends } from './helpers/store-backends.js';
+
+/**
+ * A task's Status card (wiki features/task-status): the to-do list grown into
+ * the one durable summary of what people need to know — Needs you, Answers,
+ * Info, Agent's work — with seen marks per person, updates in place, and the
+ * Now line. Store-level behaviour runs on SQLite and, with
+ * KARMAX_TEST_POSTGRES_URL, PostgreSQL.
+ */
+
+const DO_ACTIONS = [{ name: 'followUp', kind: 'signal', label: 'Send follow-up', enabled: true }];
+let cleanup: Array<() => Promise<void> | void> = [];
+afterEach(async () => { for (const step of cleanup.reverse()) await step(); cleanup = []; });
+
+async function fixture(open: () => Promise<Store>) {
+  const store = await open();
+  cleanup.push(() => store.close());
+  await store.claimPersonalOrganization('owner');
+  store.connectUserNames(() => [{ id: 'owner', name: 'Ann' }, { id: 'dev', name: 'Dev' }, { id: 'viewer', name: 'Vic' }]);
+  const project = await store.createProject('Status');
+  const authorization = await AuthorizationService.create(store);
+  await authorization.grant('system:test', { principalId: 'user:owner', scopeKey: projectScope(project.id), profileId: 'maintainer' });
+  await authorization.grant('system:test', { principalId: 'user:dev', scopeKey: projectScope(project.id), profileId: 'developer' });
+  await authorization.grant('system:test', { principalId: 'user:viewer', scopeKey: projectScope(project.id), profileId: 'viewer' });
+  const tokens = new TokenAuthority(store);
+  const tokenFor = async (principal: string) => (await tokens.mintPrincipal(
+    principal, await authorization.capabilities(principal, project.id, 'org_personal'), project.id, undefined, 'org_personal')).token;
+  const client = { workflow: { getHandle: () => ({ signal: async () => {}, query: async () => undefined }), start: async () => ({}) } } as any;
+  const api = new KarmaxApi({ store, client, taskQueue: 'test', tokens, authorization, bus: new KarmaxBus() });
+  const task = await store.createTask({ projectId: project.id, title: 'Ship', workflow: 'software-dev', workflowVersion: '1.30.0',
+    createdBy: { kind: 'user', userId: 'owner' }, params: { prompt: 'ship', 'agent:do': { provider: 'mock' } } as any });
+  const view = (over: Record<string, unknown> = {}) => ({ taskId: task.id, title: 'Ship', workflow: 'software-dev', stage: 'do', status: 'active',
+    messages: [{ id: 'm0', role: 'user', text: 'ship', ts: 1 }], actions: DO_ACTIONS, state: {}, updatedAt: 1, ...over }) as any;
+  await store.saveView(task.id, view());
+  const agentToken = (await tokens.mint({ taskId: task.id, profileId: 'do', role: 'do', principal: `task-agent:${task.id}`, projectId: project.id,
+    ceiling: ['task:read', 'task:conversation:message'] as any, grantorCaps: ['task:read', 'task:conversation:message'] as any })).token;
+  const owner = await tokenFor('user:owner');
+  const dev = await tokenFor('user:dev');
+  const viewer = await tokenFor('user:viewer');
+  const item = async (token: string, id: string) => (await api.listTodos(token, task.id)).items.find((candidate) => candidate.id === id);
+  return { store, api, task, project, tokenFor, agentToken, owner, dev, viewer, item, view };
+}
+
+describe('Status rules', () => {
+  const at = (over: Partial<TodoItem>): TodoItem => ({ id: 'x', title: 'x', section: 'answers', owner: 'agent', done: false, createdBy: 'agent',
+    createdAt: 1, updatedAt: 10, changedAt: 10, ...over });
+
+  it('names sections by their names, and owner from before as Needs you / Agent\'s work', () => {
+    expect(['you', 'needs-you', 'answers', 'answer', 'info', 'work', 'agent'].map(statusSection)).toEqual(['you', 'you', 'answers', 'answers', 'info', 'work', 'work']);
+    expect(() => statusSection('later')).toThrow(/section must be/);
+  });
+
+  it('is seen per mark since its last change; a change after that is "Updated"; two weeks seen, it is archived', () => {
+    const now = 2_000_000_000;
+    expect(seenState(at({}), undefined, now)).toEqual({ unseen: true, updated: false, archived: false });
+    expect(seenState(at({}), { at: 20 }, now)).toEqual({ unseen: false, updated: false, seenAt: 20, archived: true });
+    expect(seenState(at({}), { at: now - 1000 }, now)).toMatchObject({ unseen: false, archived: false });
+    expect(seenState(at({ changedAt: 30 }), { at: 20 }, now)).toEqual({ unseen: true, updated: true, archived: false });
+    // Work is seen only once finished; Needs you never.
+    expect(seenState(at({ section: 'work', status: 'working' }), undefined, now)).toMatchObject({ unseen: false });
+    expect(seenState(at({ section: 'work', status: 'done' }), undefined, now)).toMatchObject({ unseen: true });
+    expect(seenState(at({ section: 'you' }), undefined, now)).toEqual({ unseen: false, updated: false, archived: false });
+    // Put away: archived for that reader at once; back as Updated when it changes.
+    expect(seenState(at({ section: 'work', status: 'working' }), { at: now, putAway: true }, now)).toMatchObject({ putAway: true, archived: true });
+    expect(seenState(at({ changedAt: now + 1 }), { at: now, putAway: true }, now + 2)).toMatchObject({ unseen: true, updated: true, archived: false });
+    // Items finished before seen marks existed count as seen by everyone.
+    expect(seenState(at({ section: 'work', status: 'done', seenAllAt: 10 }), undefined, now)).toMatchObject({ unseen: false, seenAt: 10 });
+    expect(STATUS_ARCHIVE_AFTER_MS).toBe(14 * 24 * 3600 * 1000);
+  });
+
+  it('comes from the agent\'s first message at or after it was written', () => {
+    const messages = [{ id: 'u1', role: 'user', ts: 5 }, { id: 'a1', role: 'agent', ts: 8 }, { id: 'a2', role: 'agent', ts: 20 }];
+    expect(sourceMessage(10, messages)).toEqual({ messageId: 'a2', at: 20 });
+    expect(sourceMessage(30, messages)).toBeUndefined();
+    expect(sourceMessage(undefined, messages)).toBeUndefined();
+  });
+
+  it('tells the agent what the card is for, to update in place, keep work user-facing, ask with forms, and still reply in full', () => {
+    for (const line of ['everything the people you work for need to know right now', 'what matters keeps getting buried', 'update items in place', 'never a second item',
+      'never your implementation steps', 'Never use it to ask for input', 'still write a complete reply every turn', 'never "see Status"',
+      'blocked (waits_on', 'dropped (note: why)'])
+      expect(STATUS_GUIDE.toLowerCase()).toContain(line.toLowerCase());
+    const task = { taskId: 't', projectId: 'p', title: 'T', prompt: 'p', project: {} } as any;
+    const world = { kind: 'worktree', path: '/w', root: '/w', branch: 'b', base: 'main', handle: { id: 'w' } } as any;
+    const prompt = assemblePrompt({ profile: { id: 'p', name: 'p', provider: 'claude', role: 'do', capabilities: [] } as any, role: 'do', task, world });
+    expect(prompt).toContain(STATUS_GUIDE.trim());
+    expect(prompt).not.toContain('To-do: this task has a to-do list');
+  });
+});
+
+describe.each(storeBackends)('the Status card ($name)', ({ open }) => {
+  it('keeps four sections; work has a status, blocked says on what, dropped why; answers are the agent\'s', async () => {
+    const f = await fixture(open);
+    await f.api.addTodo(f.agentToken, f.task.id, { id: 'dark', title: 'Dark mode', section: 'work', status: 'working', body: 'Uses `prefers-color-scheme`.' });
+    await f.api.addTodo(f.agentToken, f.task.id, { id: 'why-old', title: 'Why does the CEO card look old?', section: 'answers', body: 'Same component; different data.' });
+    await f.api.addTodo(f.agentToken, f.task.id, { id: 'tradeoffs', title: 'Seen is per person', section: 'info', group: 'Trade-offs', body: '| a | b |\n|---|---|\n| 1 | 2 |' });
+    await f.api.addTodo(f.agentToken, f.task.id, { id: 'redirect', title: 'Add the redirect URI', section: 'you', body: 'In Google Cloud → Credentials.' });
+    const list = await f.api.listTodos(f.owner, f.task.id);
+    expect(list.items.map((entry) => [entry.id, entry.section, entry.status ?? null, entry.owner])).toEqual([
+      ['redirect', 'you', null, 'you'], ['why-old', 'answers', null, 'agent'], ['tradeoffs', 'info', null, 'agent'], ['dark', 'work', 'working', 'agent']]);
+    expect(list.items.find((entry) => entry.id === 'tradeoffs')).toMatchObject({ group: 'Trade-offs' });
+    await expect(f.api.updateTodo(f.agentToken, f.task.id, 'dark', { status: 'blocked' })).rejects.toThrow(/blocked: say on what/);
+    expect(await f.api.updateTodo(f.agentToken, f.task.id, 'dark', { status: 'blocked', waits_on: 'redirect' })).toMatchObject({ status: 'blocked', waitsOn: 'redirect', done: false });
+    await expect(f.api.updateTodo(f.agentToken, f.task.id, 'dark', { status: 'dropped' })).rejects.toThrow(/give the reason in note/);
+    expect(await f.api.updateTodo(f.agentToken, f.task.id, 'dark', { status: 'dropped', note: 'The theme already has it' })).toMatchObject({ status: 'dropped', note: 'The theme already has it' });
+    expect(await f.api.updateTodo(f.agentToken, f.task.id, 'dark', { status: 'done' })).toMatchObject({ status: 'done', done: true, doneBy: 'agent' });
+    expect((await f.item(f.owner, 'dark'))?.note).toBeUndefined();
+    // done: true on work is Done; a bare done:false brings it back to Working.
+    expect(await f.api.updateTodo(f.dev, f.task.id, 'dark', { done: false })).toMatchObject({ status: 'working', done: false });
+    await expect(f.api.updateTodo(f.agentToken, f.task.id, 'why-old', { status: 'done' })).rejects.toThrow(/Answers items have no status/);
+    await expect(f.api.addTodo(f.owner, f.task.id, { title: 'Why?', section: 'answers' })).rejects.toThrow(/Answers are the agent/);
+    // A person adds work for the agent, a note, or a step of their own; the agent hears.
+    const asked = (await f.api.addTodo(f.owner, f.task.id, { title: 'Also a high-contrast theme', section: 'work' })).item;
+    expect(asked).toMatchObject({ section: 'work', status: 'todo', createdBy: 'user:owner' });
+    expect(await f.api.takeTodoNotice(f.task.id)).toContain(`Ann added "Also a high-contrast theme" (Agent's work, id ${asked.id}, Not started)`);
+    // A status is anyone's; the words are their maker's.
+    await expect(f.api.updateTodo(f.dev, f.task.id, 'why-old', { body: 'No.' })).rejects.toThrow(/only whoever added/);
+    // Audited like every change, with section and status.
+    const audit = await f.store.auditRecentByActionPrefix('todo.', 100);
+    expect(audit.some((entry) => entry.action === 'todo.updated' && entry.detail?.status === 'dropped' && entry.detail?.note === 'The theme already has it')).toBe(true);
+  });
+
+  it('is seen per person; a change makes it new again ("Updated"); a reorder does not; mark all; Archive after two weeks', async () => {
+    const f = await fixture(open);
+    await f.api.addTodo(f.agentToken, f.task.id, { id: 'q1', title: 'Which database?', section: 'answers', body: 'Postgres.' });
+    await f.api.addTodo(f.agentToken, f.task.id, { id: 'plan', title: 'The plan', section: 'info', body: 'Step 1.' });
+    await f.api.addTodo(f.agentToken, f.task.id, { id: 'build', title: 'Build it', section: 'work', status: 'working' });
+    expect((await f.api.listTodos(f.owner, f.task.id)).unseen).toBe(2);
+    await expect(f.api.markTodosSeen(f.owner, f.task.id, ['build'])).rejects.toThrow(/not finished yet/);
+    await f.api.markTodosSeen(f.owner, f.task.id, ['q1']);
+    expect(await f.item(f.owner, 'q1')).toMatchObject({ seenAt: expect.any(Number) });
+    expect((await f.item(f.owner, 'q1'))?.unseen).toBeUndefined();
+    // Someone else has not seen it.
+    expect(await f.item(f.dev, 'q1')).toMatchObject({ unseen: true });
+    // A reorder is no change; a new answer, replaced in place, is.
+    await f.api.orderTodos(f.owner, f.task.id, ['plan', 'q1']);
+    expect((await f.item(f.owner, 'q1'))?.unseen).toBeUndefined();
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    await f.api.addTodo(f.agentToken, f.task.id, { id: 'q1', title: 'Which database?', body: 'SQLite locally, Postgres hosted.' });
+    expect(await f.item(f.owner, 'q1')).toMatchObject({ unseen: true, updated: true, body: 'SQLite locally, Postgres hosted.' });
+    // Finished work can be seen; Mark all as seen is all of a section's ids.
+    await f.api.updateTodo(f.agentToken, f.task.id, 'build', { status: 'done' });
+    const unseen = (await f.api.listTodos(f.owner, f.task.id)).items.filter((entry) => entry.unseen).map((entry) => entry.id).sort();
+    expect(unseen).toEqual(['build', 'plan', 'q1']);
+    await f.api.markTodosSeen(f.owner, f.task.id, unseen);
+    expect((await f.api.listTodos(f.owner, f.task.id)).unseen).toBe(0);
+    await f.api.markTodosSeen(f.owner, f.task.id, ['plan'], false);
+    expect(await f.item(f.owner, 'plan')).toMatchObject({ unseen: true });
+    // A viewer may mark what they have seen (it is their own read state), not change the card.
+    await f.api.markTodosSeen(f.viewer, f.task.id, ['plan']);
+    await expect(f.api.updateTodo(f.viewer, f.task.id, 'build', { status: 'working' })).rejects.toThrow();
+    // Only people mark seen.
+    await expect(f.api.markTodosSeen(f.agentToken, f.task.id, ['plan'])).rejects.toThrow(/only a person/);
+    // Two weeks after it was seen, it is archived (for that reader).
+    const later = new TaskTodos(f.store as any, () => Date.now() + 15 * 24 * 3600 * 1000);
+    const card = await later.list(f.task.id, { actor: 'user:owner', principal: 'user:owner', userId: 'owner' });
+    expect(card.items.find((entry) => entry.id === 'q1')).toMatchObject({ archived: true });
+    expect(card.items.find((entry) => entry.id === 'plan')).toMatchObject({ unseen: true });
+    expect((await later.list(f.task.id, { actor: 'user:dev', principal: 'user:dev', userId: 'dev' })).items.find((entry) => entry.id === 'q1')?.archived).toBeUndefined();
+  });
+
+  it('dismisses a Needs-you step for everyone (the agent told), anything else for the reader alone', async () => {
+    const f = await fixture(open);
+    await f.api.addTodo(f.agentToken, f.task.id, { id: 'dpa', title: 'Sign the DPA', section: 'you', body: 'In DocuSign.' });
+    await f.api.addTodo(f.agentToken, f.task.id, { id: 'note', title: 'The plan', section: 'info' });
+    await f.api.dismissTodo(f.owner, f.task.id, 'dpa');
+    expect(await f.item(f.dev, 'dpa')).toMatchObject({ status: 'dropped', done: false });
+    expect(await f.api.takeTodoNotice(f.task.id)).toContain('Ann dismissed "Sign the DPA" (Needs you, id dpa)');
+    await f.api.dismissTodo(f.dev, f.task.id, 'note');
+    expect(await f.item(f.dev, 'note')).toMatchObject({ putAway: true, archived: true });
+    expect(await f.item(f.owner, 'note')).toMatchObject({ unseen: true });
+    expect(await f.api.takeTodoNotice(f.task.id)).toBeUndefined();
+    // A viewer puts away for themselves, but cannot put a step aside for everyone.
+    await f.api.addTodo(f.agentToken, f.task.id, { id: 'dns', title: 'Add the DNS record', section: 'you', body: 'TXT record.' });
+    await expect(f.api.dismissTodo(f.viewer, f.task.id, 'dns')).rejects.toThrow();
+    await f.api.dismissTodo(f.viewer, f.task.id, 'note');
+    // Put away, then changed: back, as Updated.
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    await f.api.addTodo(f.agentToken, f.task.id, { id: 'note', title: 'The plan', body: 'Changed.' });
+    expect(await f.item(f.dev, 'note')).toMatchObject({ unseen: true, updated: true });
+    expect((await f.item(f.dev, 'note'))?.archived).toBeUndefined();
+  });
+
+  it('links each item to the agent message it came from, and keeps the agent\'s Now line while the task\'s state stands', async () => {
+    const f = await fixture(open);
+    const started = Date.now();
+    await f.api.addTodo(f.agentToken, f.task.id, { id: 'a', title: 'Answer', section: 'answers', body: 'Yes.' });
+    await f.store.saveView(f.task.id, f.view({ messages: [{ id: 'm0', role: 'user', text: 'ship', ts: 1 }, { id: 'a7', role: 'agent', text: 'Done.', ts: started + 60_000 }] }));
+    expect((await f.api.getTaskView(f.owner, f.task.id))?.todos?.items.find((entry) => entry.id === 'a')?.from).toEqual({ messageId: 'a7', at: started + 60_000 });
+    // A person's item came from no agent message.
+    const mine = (await f.api.addTodo(f.owner, f.task.id, { title: 'A note', section: 'info' })).item;
+    expect((await f.api.getTaskView(f.owner, f.task.id))?.todos?.items.find((entry) => entry.id === mine.id)?.from).toBeUndefined();
+    expect(await f.api.setStatusNow(f.agentToken, f.task.id, 'Writing the migration')).toMatchObject({ now: { text: 'Writing the migration', state: 'do/active/' } });
+    expect((await f.api.listTodos(f.owner, f.task.id)).now).toMatchObject({ text: 'Writing the migration', state: 'do/active/' });
+    await expect(f.api.setStatusNow(f.agentToken, f.task.id, 'x'.repeat(121))).rejects.toThrow(/at most 120/);
+    expect(await f.api.setStatusNow(f.agentToken, f.task.id, '')).toEqual({ now: null });
+    expect((await f.api.listTodos(f.owner, f.task.id)).now).toBeUndefined();
+  });
+
+  it('update_status sets sections, statuses and the Now line, and returns the card compactly; update_todo still works', async () => {
+    const f = await fixture(open);
+    const ops = apiOps(f.api, () => f.agentToken);
+    const request = (method: string, at: string, body?: unknown) => ops.todoRequest(method, at, body);
+    const card = await updateTodos(request, f.task.id, [
+      { id: 'login', title: 'Sign in with Google', status: 'working' },
+      { id: 'q', section: 'answers', title: 'Does it work on phones?', body: 'Yes, full-screen.' },
+      { id: 'login', status: 'blocked', waits_on: '#12', note: 'Needs the OAuth client' },
+    ], 'Waiting on the OAuth client');
+    expect(card).toEqual({ now: 'Waiting on the OAuth client', items: [
+      { id: 'q', section: 'answers', title: 'Does it work on phones?', body: 'Yes, full-screen.' },
+      { id: 'login', section: 'work', title: 'Sign in with Google', status: 'blocked', note: 'Needs the OAuth client', waits_on: '#12' }] });
+    // The old `owner` is still read: "you" is Needs you.
+    const old = await updateTodos(request, f.task.id, [{ id: 'dns', title: 'Add the DNS record', owner: 'you', body: 'TXT.' }]);
+    expect(old.items.find((entry) => entry.id === 'dns')).toMatchObject({ section: 'you', done: false });
+  });
+
+  it('lists each task\'s new items and Needs-you steps for its person in lists and For me', async () => {
+    const f = await fixture(open);
+    await f.api.addTodo(f.agentToken, f.task.id, { id: 'redirect', title: 'Add the redirect URI', section: 'you', body: 'In Google Cloud.' });
+    await f.api.addTodo(f.agentToken, f.task.id, { id: 'plan', title: 'The plan', section: 'info' });
+    await f.api.addTodo(f.agentToken, f.task.id, { id: 'w', title: 'Build it', status: 'done' });
+    const forMe = await f.api.searchTasks(f.owner, f.project.id, 'for:me');
+    expect(forMe.tasks.map((task) => task.id)).toContain(f.task.id);
+    expect(forMe.reasons?.[f.task.id]).toContain('needs-you');
+    expect(forMe.statusSteps?.[f.task.id]).toEqual([{ id: 'redirect', title: 'Add the redirect URI' }]);
+    expect(forMe.statusUnseen?.[f.task.id]).toBe(2);
+    // Not the developer's: the steps wait on the task's person.
+    const theirs = await f.api.searchTasks(f.dev, f.project.id, 'for:me');
+    expect(theirs.tasks.map((task) => task.id)).not.toContain(f.task.id);
+    expect((await f.api.searchTasks(f.dev, f.project.id, '')).statusUnseen?.[f.task.id]).toBe(2);
+    await f.api.markTodosSeen(f.owner, f.task.id, ['plan', 'w']);
+    await f.api.updateTodo(f.owner, f.task.id, 'redirect', { done: true });
+    const after = await f.api.searchTasks(f.owner, f.project.id, '');
+    expect(after.statusUnseen?.[f.task.id]).toBeUndefined();
+    expect(after.statusSteps?.[f.task.id]).toBeUndefined();
+  });
+});
+
+/** The to-do list as tasks wrote it before the Status card: its rows, its migration. */
+const OLD_TABLE = `CREATE TABLE task_todos (
+  taskId TEXT NOT NULL, id TEXT NOT NULL, text TEXT NOT NULL, body TEXT, position REAL, owner TEXT NOT NULL,
+  done INTEGER NOT NULL DEFAULT 0, doneBy TEXT, doneAt INTEGER,
+  createdBy TEXT NOT NULL, createdAt INTEGER NOT NULL, updatedAt INTEGER NOT NULL,
+  deletedAt INTEGER, notice TEXT, noticeBy TEXT, PRIMARY KEY (taskId, id))`;
+const OLD_ROWS: Array<[string, string, string, number, number | null]> = [
+  // id, text, owner, done, doneAt
+  ['step', 'Add the DNS record', 'you', 0, null],
+  ['shipped', 'Ship the login', 'agent', 1, 1_000],
+  ['open', 'Write the docs', 'agent', 0, null],
+  ['ticked', 'Sign the DPA', 'you', 1, 2_000],
+];
+async function expectMigrated(store: Store) {
+  const rows = new Map((await store.todoRows('t1')).map((row) => [row.id, row]));
+  expect(rows.get('step')).toMatchObject({ section: 'you', owner: 'you', done: false, changedAt: 500 });
+  expect(rows.get('step')?.status).toBeUndefined();
+  expect(rows.get('shipped')).toMatchObject({ section: 'work', status: 'done', done: true, seenAllAt: 1_000 });
+  expect(rows.get('open')).toMatchObject({ section: 'work', status: 'working', done: false });
+  expect(rows.get('open')?.seenAllAt).toBeUndefined();
+  expect(rows.get('ticked')).toMatchObject({ section: 'you', done: true, seenAllAt: 2_000 });
+  // A finished item from before is seen by everyone: no flood of "new" on long cards.
+  expect(seenState(rows.get('shipped')!, undefined, 5_000)).toMatchObject({ unseen: false });
+}
+
+describe('migration from the to-do list', () => {
+  it('maps every row on SQLite: "you" → Needs you, the agent\'s → its work (done → Done, seen by all; open → Working)', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'status-migration-'));
+    cleanup.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const file = path.join(dir, 'karmax.db');
+    const db = new DatabaseSync(file);
+    db.exec(OLD_TABLE);
+    for (const [id, text, owner, done, doneAt] of OLD_ROWS)
+      db.prepare('INSERT INTO task_todos (taskId, id, text, owner, done, doneAt, createdBy, createdAt, updatedAt) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
+        .run('t1', id, text, owner, done, doneAt, 'agent', 100, 500);
+    db.close();
+    const store = await Store.create(file);
+    cleanup.push(() => store.close());
+    await expectMigrated(store);
+    // Opening it again changes nothing more.
+    await store.close();
+    const again = await Store.create(file);
+    cleanup.push(() => again.close());
+    await expectMigrated(again);
+  });
+
+  const postgresUrl = process.env.KARMAX_TEST_POSTGRES_URL;
+  (postgresUrl ? it : it.skip)('maps every row on PostgreSQL the same way', async () => {
+    const schema = `karmax_test_${crypto.randomBytes(6).toString('hex')}`;
+    const admin = new pg.Client({ connectionString: postgresUrl });
+    await admin.connect();
+    cleanup.push(async () => { await admin.query(`DROP SCHEMA ${schema} CASCADE`); await admin.end(); });
+    await admin.query(`CREATE SCHEMA ${schema}`);
+    // tavya's PostgreSQL schema keeps camelCase names quoted.
+    const quoted = (sql: string) => sql.replace(/\b([a-z]+[A-Z]\w*)\b/g, '"$1"');
+    await admin.query(quoted(OLD_TABLE).replace('CREATE TABLE task_todos', `CREATE TABLE ${schema}.task_todos`));
+    for (const [id, text, owner, done, doneAt] of OLD_ROWS)
+      await admin.query(quoted(`INSERT INTO ${schema}.task_todos (taskId, id, text, owner, done, doneAt, createdBy, createdAt, updatedAt) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`),
+        ['t1', id, text, owner, done, doneAt, 'agent', 100, 500]);
+    const url = new URL(postgresUrl!);
+    url.searchParams.set('options', `-c search_path=${schema}`);
+    const store = await Store.create(url.toString());
+    cleanup.push(() => store.close());
+    await expectMigrated(store);
+    // No index of the seen table holds long text: its key is three short ids.
+    const { rows } = await admin.query(`SELECT indexdef FROM pg_indexes WHERE schemaname = $1 AND tablename IN ('task_todos', 'task_status_seen')`, [schema]);
+    expect(rows.map((row) => row.indexdef).join('\n')).not.toMatch(/\b(text|body|note|title)\b[,)]/i);
+  });
+});

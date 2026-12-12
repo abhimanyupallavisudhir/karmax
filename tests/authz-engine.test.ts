@@ -1,6 +1,11 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { Store } from '../src/store/db.js';
+import { allowed } from '../src/platform/authz/decision.js';
+import { flushShadowCounts, intendedDisagreement, recordShadow, shadowCounts, storedShadowCounts } from '../src/platform/authz/shadow.js';
+import { stubGateway } from './helpers/stub-gateway.js';
 import { AuthorizationService, projectScope } from '../src/platform/authorization.js';
 import { KarmaxApi } from '../src/platform/api.js';
 import { TokenAuthority, connectLiveAuthority } from '../src/platform/tokens.js';
@@ -151,5 +156,103 @@ describe.each(storeBackends)('the permission engine ($name)', ({ name, open }) =
     expect(capability.p95).toBeLessThan(50);
     expect(bound.p95).toBeLessThan(100);
     expect(decide.p95).toBeLessThan(250);
+  });
+
+  // Staging redeploys several times a day, so what the shadow comparators saw must outlive a restart (#1244):
+  // #1215 reads a week of them to decide which comparators to delete.
+  it('keeps shadow counts per site and UTC day in the store, merged across processes', async () => {
+    const f = await fixture();
+    const site = `test.durable.${name}`;
+    intendedDisagreement(site, 'a test site whose disagreement is deliberate');
+    const today = new Date().toISOString().slice(0, 10);
+    for (let i = 0; i < 3; i++) await f.engine.shadow(site, allowed(), async () => true);
+    await f.engine.shadow(site, allowed(), async () => false);
+    expect(await f.store.kvGet(`authz-shadow:${today}:${site}`)).toBeUndefined(); // the hot path only counts in memory
+    await flushShadowCounts();
+    expect(JSON.parse((await f.store.kvGet(`authz-shadow:${today}:${site}`))!)).toEqual({ agreed: 3, disagreed: 1 });
+    expect(shadowCounts()[site]).toMatchObject({ agreed: 3, disagreed: 1, intended: 'a test site whose disagreement is deliberate' });
+
+    // Another process (the worker) flushes the same key between this one's read and its write: neither overwrites the other.
+    await f.engine.shadow(site, allowed(), async () => true);
+    const compareAndSet = f.store.kvCompareAndSet.bind(f.store);
+    let raced = false;
+    f.store.kvCompareAndSet = async (key, expected, next) => {
+      if (!raced && key === `authz-shadow:${today}:${site}`) {
+        raced = true;
+        await compareAndSet(key, expected, JSON.stringify({ agreed: 13, disagreed: 1 }));
+      }
+      return compareAndSet(key, expected, next);
+    };
+    await flushShadowCounts();
+    f.store.kvCompareAndSet = compareAndSet;
+    expect(raced).toBe(true);
+    expect(JSON.parse((await f.store.kvGet(`authz-shadow:${today}:${site}`))!)).toEqual({ agreed: 14, disagreed: 1 });
+
+    // Each outcome counts on its own UTC day; `since` leaves out earlier days.
+    await recordShadow({ site, engine: true, legacy: true, detail: {}, at: Date.UTC(2026, 10, 30, 23, 59) }, undefined, f.store);
+    await recordShadow({ site, engine: false, legacy: true, detail: {}, at: Date.UTC(2026, 11, 1, 0, 1) }, undefined, f.store);
+    await flushShadowCounts();
+    const stored = await storedShadowCounts(f.store);
+    expect(stored.byDay['2026-11-30']![site]).toEqual({ agreed: 1, disagreed: 0 });
+    expect(stored.byDay['2026-12-01']![site]).toEqual({ agreed: 0, disagreed: 1 });
+    expect(stored.total[site]).toMatchObject({ agreed: 15, disagreed: 2, days: 3, intended: 'a test site whose disagreement is deliberate' });
+    const since = await storedShadowCounts(f.store, '2026-12-01');
+    expect(Object.keys(since.byDay)).not.toContain('2026-11-30');
+    expect(since.total[site]).toMatchObject({ agreed: 14, disagreed: 2, days: 2 });
+  });
+
+  it('writes nothing when shadow mode is off (production)', async () => {
+    const f = await fixture();
+    const site = `test.durable-off.${name}`;
+    const before = process.env.KARMAX_AUTHZ_SHADOW;
+    process.env.KARMAX_AUTHZ_SHADOW = '0';
+    try { await f.engine.shadow(site, allowed(), async () => true); }
+    finally { process.env.KARMAX_AUTHZ_SHADOW = before; }
+    await flushShadowCounts();
+    expect(await f.store.kvEntries('authz-shadow:')).toEqual([]);
+    expect(shadowCounts()[site]).toBeUndefined();
+  });
+});
+
+describe('shadow counts survive a restart (#1244)', () => {
+  it('flushes what is still counted in memory when the store closes', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-authz-shadow-'));
+    try {
+      const file = path.join(dir, 'karmax.db');
+      const store = await Store.create(file);
+      const at = Date.UTC(2026, 11, 3, 12);
+      await recordShadow({ site: 'test.restart', engine: true, legacy: true, detail: {}, at }, undefined, store);
+      await store.close();
+      const reopened = await Store.create(file);
+      expect(await reopened.kvGet('authz-shadow:2026-12-03:test.restart')).toBe(JSON.stringify({ agreed: 1, disagreed: 0 }));
+      await reopened.close();
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('GET /api/authorization/engine returns the stored counts by day and in total, keeping counts since boot', async () => {
+    const h = await stubGateway();
+    try {
+      await h.store.kvSet('authz-shadow:2026-12-01:spend.view', JSON.stringify({ agreed: 4, disagreed: 0 }));
+      await h.store.kvSet('authz-shadow:2026-12-02:spend.view', JSON.stringify({ agreed: 2, disagreed: 1 }));
+      await recordShadow({ site: 'connection.view', engine: true, legacy: true, detail: {}, at: Date.UTC(2026, 11, 2, 8) }, undefined, h.store);
+      const { token } = await h.tokens.mintPrincipal('user:ops', ['diagnostic:read']);
+      const read = async (query = '') => {
+        const res = await fetch(`${h.base}/api/authorization/engine${query}`, { headers: { authorization: `Bearer ${token}` } });
+        return { status: res.status, body: await res.json() as any };
+      };
+      const all = await read();
+      expect(all.status).toBe(200);
+      expect(all.body.shadow).toBeTypeOf('object');
+      // Counted in memory a moment ago, but read as stored: the read flushes this process's counts first.
+      expect(all.body.shadowByDay).toEqual({
+        '2026-12-01': { 'spend.view': { agreed: 4, disagreed: 0 } },
+        '2026-12-02': { 'spend.view': { agreed: 2, disagreed: 1 }, 'connection.view': { agreed: 1, disagreed: 0 } },
+      });
+      expect(all.body.shadowTotal['spend.view']).toEqual({ agreed: 6, disagreed: 1, days: 2 });
+      const since = await read('?since=2026-12-02');
+      expect(Object.keys(since.body.shadowByDay)).toEqual(['2026-12-02']);
+      expect(since.body.shadowTotal['spend.view']).toEqual({ agreed: 2, disagreed: 1, days: 1 });
+      expect((await read('?since=yesterday')).status).toBe(400);
+    } finally { await h.close(); }
   });
 });

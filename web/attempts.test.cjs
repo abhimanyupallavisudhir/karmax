@@ -55,6 +55,7 @@ global.rowAskHtml = () => '';
 global.projectLabel = () => '';
 global.taskHasUnreadAsk = () => false;
 global.unreadRow = () => '';
+eval(extractFn('statusUnseenChip'));
 global.rowAsk = () => undefined;
 global.rowOwnAsk = () => undefined;
 global.markTaskAsksRead = () => {};

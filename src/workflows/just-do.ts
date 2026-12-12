@@ -17,7 +17,8 @@ import { ActivityCancellationType, ApplicationFailure } from '@temporalio/common
 import type { coreActivities } from '../activities/core.js';
 import type { WorldHandle } from '../world/types.js';
 import type { coordinatorActivities } from '../activities/coordinator.js';
-import { isCapacityFailure, isInfraFailure, CAPACITY_WAIT_LIMIT_MS, CAPACITY_WAIT_MS, INFRA_BACKOFF_MS } from './failures.js';
+import { isCapacityFailure, isInfraFailure, providerOutage, providerOutageGiveUp, jitteredWait, CAPACITY_WAIT_LIMIT_MS, CAPACITY_WAIT_MS, INFRA_BACKOFF_MS,
+  PROVIDER_RECOVERED_MS, PROVIDER_UNAVAILABLE, PROVIDER_WAIT_MS } from './failures.js';
 import { innermostMessage } from '../domain/failure-text.js';
 import { NO_MACHINE_FOR_A_DAY } from '../domain/escalation.js';
 import { confirmLayersOf } from '../domain/confirm.js';
@@ -66,6 +67,8 @@ const coord = proxyActivities<coordinatorActivities>({ startToCloseTimeout: '30s
  * once a day of it is spent, instead of failing the task at once: an Avatār's
  * decide call failed so and left its request pending for good (#1208). */
 const JUST_DO_WAITS_FOR_CAPACITY = 'just-do-waits-for-capacity-v1';
+/** A turn whose model provider was unavailable waits and continues (failures.ts PROVIDER_WAIT_MS). */
+const PROVIDER_OUTAGE_WAITS = 'provider-outage-waits-v1';
 // Bounded-retry coordinator proxy. Temporal's default is `maximumAttempts: 0` =
 // UNLIMITED, so a deterministically failing requestAgentSlot / leaseAccount would
 // retry every ~100 s forever and freeze the task with no path to a human. Retry
@@ -388,6 +391,8 @@ async function justDoImpl(
   if (leaser) await leaser.init();
 
   let infraRetries = 0;
+  let providerRetries = 0;
+  let providerSince: number | undefined;
   // A repository attached to the project while this task runs without one
   // joins its world before the agent's next turn: what it commits there is
   // saved on the task's branch, and the files it made before are checkpointed.
@@ -410,6 +415,7 @@ async function justDoImpl(
     // in `msgs` at a higher index; advancing `seen` to `msgs.length` afterwards would
     // mark it consumed and it would silently never reach the agent (SPEC §5.6).
     const deliveredNow = msgs.length;
+    const tried = Date.now();
     try {
       // On resume the session already holds the first `seen` messages, so send only
       // the delta after them (a follow-up), not the whole conversation again.
@@ -441,6 +447,32 @@ async function justDoImpl(
         if (cancelled) break;
         continue;
       }
+      // The model provider was unavailable: wait 1, 5, 15, 30 minutes, each
+      // time continuing the session, then ask the creator (failures.ts
+      // PROVIDER_WAIT_MS). A Retry, a message or a cancel ends a wait at once.
+      const outage = providerOutage(err);
+      if (outage && !cancelled && patched(PROVIDER_OUTAGE_WAITS)) {
+        if (providerRetries && Date.now() - tried >= PROVIDER_RECOVERED_MS) { providerRetries = 0; providerSince = undefined; }
+        providerSince ??= tried;
+        const spent = providerRetries >= PROVIDER_WAIT_MS.length;
+        const wait = spent ? 0 : jitteredWait(PROVIDER_WAIT_MS[providerRetries++]!, Math.random);
+        const heard = msgs.length;
+        status = 'waiting';
+        waitingFor = spent
+          ? { kind: 'human', audience: ['@creator'], detail: providerOutageGiveUp(outage.reason, Date.now() - providerSince) }
+          : { kind: 'retry', summary: PROVIDER_UNAVAILABLE, until: Date.now() + wait,
+            detail: `${outage.reason || innermostMessage(err)} (retry ${providerRetries} of ${PROVIDER_WAIT_MS.length})` };
+        retryRequested = false;
+        await publish();
+        if (spent) await condition(() => cancelled || retryRequested || msgs.length > heard);
+        else await condition(() => cancelled || retryRequested || msgs.length > heard, wait);
+        // A person answered: should the provider still be down, a new schedule begins.
+        if (spent) { providerRetries = 0; providerSince = undefined; }
+        retryRequested = false;
+        status = 'active';
+        waitingFor = undefined;
+        continue;
+      }
       // Infrastructure outage that outlived the activity retries: park with
       // backoff and re-run the turn (which resumes its session) rather than
       // failing the task. Anything else propagates as before.
@@ -449,6 +481,8 @@ async function justDoImpl(
       continue;
     }
     infraRetries = 0;
+    providerRetries = 0;
+    providerSince = undefined;
     roomFound();
     session = turn.session ?? session;
     // Advance past exactly what the turn delivered — the schedule snapshot plus any

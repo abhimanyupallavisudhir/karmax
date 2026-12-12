@@ -151,6 +151,27 @@ export function bootFilesScript(keys: { hostPrivateKey: string; authorizedKey: s
     `mkdir -p ${quote(path.replace(/\/[^/]+$/, ''))} && printf %s ${quote(Buffer.from(content).toString('base64'))} | base64 -d > ${quote(path)} && chmod ${permissions} ${quote(path)}`).join('\n');
 }
 
+/**
+ * A new machine's own identity, for its first boot: a machine made from an
+ * image (a ready image, wiki features/ready-images) has every file of the
+ * machine the image was taken from, so nothing that identified that one may
+ * stay. karmax's own host key and authorized keys are rewritten by the boot
+ * files at every boot (`bootFilesScript`); this replaces what else names a
+ * machine: OpenSSH's own host keys (unused by karmax's sshd, regenerated for
+ * any other), and a machine id (Docker images ship an empty one, kept empty).
+ * Root, idempotent; `root` is a prefix for tests.
+ */
+export function machineIdentityScript(root = ''): string {
+  const etc = `${root}/etc`;
+  return `# A new machine's identity (src/world/vm/provision.ts machineIdentityScript)
+rm -f ${quote(etc)}/ssh/ssh_host_*_key ${quote(etc)}/ssh/ssh_host_*_key.pub
+if [ -d ${quote(`${etc}/ssh`)} ] && command -v ssh-keygen > /dev/null 2>&1; then ssh-keygen -A${root ? ` -f ${quote(root)}` : ''} > /dev/null; fi
+if [ -s ${quote(`${etc}/machine-id`)} ]; then
+  rm -f ${quote(`${etc}/machine-id`)} ${quote(`${root}/var/lib/dbus/machine-id`)}
+  tr -d '-' < /proc/sys/kernel/random/uuid > ${quote(`${etc}/machine-id`)}
+fi`;
+}
+
 /** The render smoke test of `environments/browser`, read when a script is made:
  * an install without it (an old image) fails provisioning, not boot. */
 let smoke: string | undefined;
@@ -254,9 +275,11 @@ PLAYWRIGHT_BROWSERS_PATH=/opt/karmax/browsers node /opt/karmax/smoke.mjs
 # (1.1 GB of a full disk, f53f650e6ca76f9f); this also clears earlier ones.
 npm cache clean --force > /dev/null 2>&1 || true
 apt-get clean
+# Not PLAYWRIGHT_BROWSERS_PATH: tavya's browser tools name /opt/karmax/browsers
+# themselves, and a project's own Playwright must install its browsers (root's
+# folder is not its user's) to its home's cache, as on E2B.
 cat > /etc/profile.d/karmax.sh << 'EOF'
 export PATH=/opt/karmax/bin:$PATH
-export PLAYWRIGHT_BROWSERS_PATH=/opt/karmax/browsers
 export KARMAX_BROWSER_BIN=/opt/karmax/bin
 EOF
 touch ${quote(stamp)}

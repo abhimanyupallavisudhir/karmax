@@ -21,7 +21,11 @@ import {
   modelWindowServes,
   isNetworkEdgeBlock,
   ProviderOutage,
+  modelProviderUnavailable,
+  ModelRequestStalled,
+  NetworkEdgeBlock,
 } from '../src/agent/limits.js';
+import { jitteredWait, providerOutageGiveUp, PROVIDER_WAIT_MS } from '../src/workflows/failures.js';
 import type { UsageSnapshot } from '../src/agent/usage.js';
 
 describe('classifyLimitError', () => {
@@ -370,6 +374,74 @@ describe('isTransportError', () => {
 });
 
 // #1079: an agent harness stopped by a signal from outside its turn (tests/agent-stop-signal.test.ts).
+// Task #1250: a turn whose model provider was temporarily unavailable is waited
+// out and continued; nothing else is. Structure first, wording as a fallback,
+// for every harness's way of relaying it.
+describe('modelProviderUnavailable', () => {
+  const opencode502 = 'opencode ACP turn failed: Internal error: {"code":502,"message":"Network connection lost.","metadata":{"error_type":"provider_unavailable"}}';
+  it.each([
+    // OpenCode/OpenRouter (nonvf#6): the envelope inside the text, also behind a sandbox wrapper.
+    ['OpenRouter 502 provider_unavailable', new Error(opencode502), '502 Network connection lost.'],
+    ['the same from a sandbox', new SandboxProviderFailure(new ProviderStreamError(opencode502)), '502 Network connection lost.'],
+    ['OpenRouter error_type only', new Error('Internal error: {"message":"No endpoints","metadata":{"error_type":"provider_unavailable"}}'), 'provider_unavailable'],
+    // Claude Code: Anthropic's 529 envelope, and its own words for a dropped connection.
+    ['Anthropic 529 overloaded', new Error('Claude provider transport interruption: API Error: 529 {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}'), 'overloaded_error Overloaded'],
+    ['Anthropic 500 api_error', new Error('API Error: 500 {"type":"error","error":{"type":"api_error","message":"Internal server error"}}'), 'api_error Internal server error'],
+    ['Claude Code connection error', new Error('Claude provider transport interruption: API Error: Connection error.'), 'API Error: Connection error'],
+    ['Claude Code timeout', new Error('Claude provider transport interruption: API Error: Request timed out.'), 'API Error: Request timed out'],
+    // Codex: its reconnect banner and the Responses API's server error.
+    ['Codex reconnects spent', new Error('codex app-server turn failed: Reconnecting... 5/5 (stream disconnected before completion: error sending request)'), 'Reconnecting... 5/5'],
+    ['Codex serverOverloaded', new Error('codex app-server turn failed (failed): {"message":"Our servers are busy","codexErrorInfo":"serverOverloaded"}'), 'serverOverloaded'],
+    ['OpenAI server_error', new Error('OpenAI Responses API stream error: {"error":{"type":"server_error","message":"The server had an error"}}'), 'server_error The server had an error'],
+    // Google through OpenCode: gRPC status words.
+    ['Google 503 UNAVAILABLE', new Error('Internal error: {"error":{"code":503,"message":"The model is overloaded.","status":"UNAVAILABLE"}}'), '503 UNAVAILABLE The model is overloaded.'],
+    // A structured status on the error object itself, and a gateway timeout in words.
+    ['a typed 503', Object.assign(new Error('upstream failed'), { status: 503 }), '503 upstream failed'],
+    ['HTTP 504 in words', new Error('unexpected status 504 Gateway Timeout'), 'unexpected status 504'],
+    // The provider's stream broke (Freehand and OpenCode relay it as a ProviderStreamError).
+    ['a dropped provider stream', new ProviderStreamError('opencode ACP turn failed: socket hang up'), 'its connection dropped'],
+    // A request left silent through its retry (task #1243's stall guard).
+    ['a stalled request', new ModelRequestStalled('OpenRouter', 300_000), 'no answer for 5 minutes'],
+  ])('%s', (_name, error, reason) => {
+    expect(modelProviderUnavailable(error)).toBe(reason);
+  });
+
+  it.each([
+    ['a rate limit (429)', new Error('API Error: 429 {"type":"error","error":{"type":"rate_limit_error","message":"Rate limited"}}')],
+    ['a usage limit', new Error("You've hit your session limit · resets 3:45pm")],
+    ['a key out of credit', new Error('opencode ACP turn failed: Internal error: Key limit exceeded (total limit). Manage it using https://openrouter.ai/keys')],
+    ['billing (402)', new Error('Claude provider unknown: API Error: 402 This request requires more credits, or fewer max_tokens.')],
+    ['a sign-in', new Error('Failed to authenticate: OAuth token revoked. Please log in again')],
+    ['an invalid request', new Error('opencode ACP turn failed: Internal error: [Google] Request contains an invalid argument.')],
+    ['a request too large', new Error('opencode ACP turn failed: Internal error: {"code":413,"message":"Downloaded image content cannot exceed 30MB","metadata":{"error_type":"payload_too_large"}}')],
+    ['a context overflow', new Error('prompt is too long: 1200000 tokens > 1000000 maximum')],
+    ['a policy rejection', new Error('This request was flagged for possible cybersecurity risk')],
+    ['a network edge block', new NetworkEdgeBlock('claude', 'Failed to authenticate. API Error: 403 Attention Required! | Cloudflare')],
+    // The sandbox's own transport: infrastructure with its own, shorter waits.
+    ['a lost sandbox', new Error('Sandbox is probably not running anymore')],
+    // Production, 2026-11: E2B's own edge failing a file write is the computer's.
+    ['the computer\'s provider answering 503', new Error('E2B file write failed: HTTP 503: upstream connect error or disconnect/reset before headers. reset reason: remote connection failure')],
+    ['a dropped socket outside the provider', new Error('read ECONNRESET')],
+    ['OpenCode\'s relay closing', new ProviderStreamError('opencode ACP turn failed: ACP connection closed')],
+    ['an ordinary error', new Error('TypeError: cannot read properties of undefined')],
+  ])('not %s', (_name, error) => {
+    expect(modelProviderUnavailable(error)).toBeUndefined();
+  });
+
+  it('waits 1, 5, 15 and 30 minutes, each within ±20%', () => {
+    expect(PROVIDER_WAIT_MS).toEqual([60_000, 300_000, 900_000, 1_800_000]);
+    expect(jitteredWait(60_000, () => 0)).toBe(48_000);
+    expect(jitteredWait(60_000, () => 0.5)).toBe(60_000);
+    expect(jitteredWait(60_000, () => 0.999999)).toBeLessThanOrEqual(72_000);
+  });
+
+  it('gives up in one plain line that names Retry', () => {
+    expect(providerOutageGiveUp('502 Network connection lost.', 3_050_000)).toBe(
+      'Model provider unavailable (502 Network connection lost): still failing after 4 retries over 51 minutes. '
+      + 'Retry continues where the agent left off, or choose another model.');
+  });
+});
+
 describe('agentStopSignal', () => {
   it('reads the stop from what the SDK and the other adapters report', () => {
     expect(agentStopSignal('Claude Code process exited with code 143')).toBe('SIGTERM');

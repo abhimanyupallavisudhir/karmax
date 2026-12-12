@@ -1,7 +1,7 @@
 import { AdapterTurn, AgentAdapter, PlatformToolContext, TurnInput } from './types.js';
 import { briefed } from './history.js';
 import { parseTransition } from '../resolve/transitions.js';
-import { ProviderCapacityFull, providerErrorFromMessage } from './limits.js';
+import { ProviderCapacityFull, ProviderStreamError, providerErrorFromMessage } from './limits.js';
 import { worldRepoTarget, worldRepos, worldWorkingRelativePath } from '../world/types.js';
 import { computerlessToolHandlers, platformToolHandlers as allToolHandlers } from './tools.js';
 import type { World } from '../world/types.js';
@@ -99,6 +99,10 @@ import type { SDKUserMessage, SpawnedProcess } from '@anthropic-ai/claude-agent-
 // @failonce ledger: activity retries land in the same world, so keying by world+message
 // makes the second attempt succeed. Module-level: survives across turn invocations.
 const failedOnce = new Set<string>();
+/** `@providerdown N`: how many more of a world's turns its model provider refuses. */
+const providerDown = new Map<string, number>();
+/** What OpenRouter answered nonvf#6 with (task #1250). */
+export const MOCK_PROVIDER_DOWN = 'mock ACP turn failed: Internal error: {"code":502,"message":"Network connection lost.","metadata":{"error_type":"provider_unavailable"}}';
 // @failworld ledger: worlds whose every turn fails with the recorded message.
 const failingWorlds = new Map<string, string>();
 // @capacityfull ledger: worlds whose next turns meet a full provider limit, and why.
@@ -477,6 +481,14 @@ export class MockAdapter implements AgentAdapter {
           failedOnce.add(key);
           throw await stoppedFromOutside();
         }
+        // @providerdown N — the model provider is unavailable here and for this
+        // world's next N - 1 turns (an OpenRouter 502 in its stream), then back.
+        case 'providerdown': {
+          const key = input.world.handle.id;
+          if (providerDown.has(key)) break;
+          providerDown.set(key, (Number(rest.trim()) || 1) - 1);
+          throw new ProviderStreamError(MOCK_PROVIDER_DOWN);
+        }
         case 'failworld':
           failingWorlds.set(input.world.handle.id, rest || 'mock persistent failure');
           throw providerErrorFromMessage('mock', failingWorlds.get(input.world.handle.id)!);
@@ -610,10 +622,16 @@ export class MockAdapter implements AgentAdapter {
       capacityFull.set(input.world.handle.id, { left: Number(full[1]), message: full[2] || 'mock provider limit is full' });
     const limit = capacityFull.get(input.world.handle.id);
     if (limit && limit.left > 0) { limit.left--; throw new ProviderCapacityFull(limit.message); }
+    // Still down from an earlier turn's `@providerdown`: refused before any work.
+    const down = providerDown.get(input.world.handle.id) ?? 0;
+    if (down > 0) { providerDown.set(input.world.handle.id, down - 1); throw new ProviderStreamError(MOCK_PROVIDER_DOWN); }
     if (input.role !== 'do') {
       const instructions = input.systemPrompt.match(/Instructions for you:\n([\s\S]*?)(?:\n\n|$)/)?.[1];
       if (instructions && recent.length) await processText(instructions);
     }
+    // A turn tavya continues after its provider's outage reads that, and carries
+    // on with the work it was given (the directives after the one that failed).
+    if (initialText.startsWith('(This turn was interrupted mid-run because the model provider was unavailable')) outputs.push('continued after the provider outage');
     await processText(scriptedDirectives(initialText, input.role, input.systemPrompt) + initialText);
     // A competent agent answers a dirty-proposal/landing rejection by committing
     // (machinery never sweeps uncommitted work). In current software-dev this is

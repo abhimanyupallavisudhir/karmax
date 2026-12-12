@@ -5,7 +5,7 @@ import { expect, it } from 'vitest';
 
 /**
  * Task #1205: a request an Avatār decides shows it at work, in the task's
- * conversation and its to-do card — "✦ Avatār deciding…" linked to the task it
+ * conversation and its Status card (Needs you) — "✦ Avatār deciding…" linked to the task it
  * decides in, then "✦ Approved by the Avatār · for this task" with its reason
  * behind an ⓘ. The console's own markup and CSS, with the gateway's answers
  * stubbed. SHOTS=<dir> writes avatar-deciding.png and avatar-approved.png.
@@ -44,7 +44,7 @@ it('shows the Avatār deciding, then what it decided, how far and why', async ()
           organizations: [{ id: 'org', slug: 'acme', name: 'Acme' }],
           projects: [{ id: 'proj_app', name: 'App', slug: 'app', organizationId: 'org' }, { id: 'proj_ceo', name: 'CEO', slug: 'ceo', organizationId: 'org' }],
           approvalItems: [{ id: 'item', label: 'general/apple_id', type: 'login' }], taskEvents: [], sessions: {}, meta: {},
-          selected: 'task_1190', projectId: 'proj_app', todoDoneOpen: settled ? 'task_1190' : null });
+          selected: 'task_1190', projectId: 'proj_app', statusFolds: settled ? { task_1190: new Set(['seen:you']) } : {} });
         const request = { id: 'vreq', taskId: 'task_1190', itemId: 'item', mode: 'use', why: 'Sign in to App Store Connect to upload the build',
           ask: 'Let Jane’s task #1190 use Abhimanyu’s general/apple_id login?', owner: { name: 'Abhimanyu' }, requester: { name: 'Jane' },
           status: settled ? 'granted' : 'pending', avatarDecision: decision,
@@ -52,14 +52,14 @@ it('shows the Avatār deciding, then what it decided, how far and why', async ()
           ...(settled ? {} : { mayApprove: true, mayDeny: true }),
           ...(settled ? { resolution: { action: 'task', by: 'avatar:task_judge' }, decidedBy: { by: 'avatar:task_judge', label: 'Avatār Approve agent requests on your behalf (risky)', taskId: 'task_16', num: 16 } } : {}) };
         S.approvalRequests = [request];
-        const item = { id: 'credential:vreq', kind: 'credential', requestId: 'vreq', owner: 'you', title: request.ask, done: settled,
+        const item = { id: 'credential:vreq', kind: 'credential', requestId: 'vreq', owner: 'you', section: 'you', title: request.ask, done: settled,
           createdAt: 1, avatarDecision: decision, ...(settled ? { doneByLabel: 'Avatār', doneAt: Date.now() } : { mayDecide: true }) };
-        const agent = { id: 'a1', owner: 'agent', title: 'Upload build 2.4 to TestFlight', done: false, createdAt: 2 };
+        const agent = { id: 'a1', owner: 'agent', section: 'work', status: 'working', title: 'Upload build 2.4 to TestFlight', done: false, createdAt: 2 };
         S.view = { taskId: 'task_1190', stage: 'do', status: settled ? 'active' : 'waiting', actions: [], transcripts: [], todos: { items: [item, agent] } };
         document.getElementById('app').innerHTML = settled
           ? '<div class="msg agent"><div class="role">Approval requests</div><div class="approval-list">' + credentialRequestRows(S.approvalRequests, S.approvalItems, { showEmpty: false, inTask: true }) + '</div></div>'
           : conversationApprovalRequests();
-        document.getElementById('rail').innerHTML = todoSection(S.view);
+        document.getElementById('rail').innerHTML = statusSection(S.view);
       })()`);
     }, { decision, settled });
 
@@ -72,7 +72,7 @@ it('shows the Avatār deciding, then what it decided, how far and why', async ()
     expect(await chip.getAttribute('title')).toBe('#16 is deciding. You can still answer.');
     // The person may still answer it themself.
     expect(await card.locator('[data-vreq-act="task"]').isVisible()).toBe(true);
-    const todo = page.locator('#task-todos .todo-item[data-todo-id="credential:vreq"] .avatar-decision.compact[data-state="deciding"]');
+    const todo = page.locator('#task-status .todo-item[data-todo-id="credential:vreq"] .avatar-decision.compact[data-state="deciding"]');
     expect(await todo.textContent()).toBe('✦Avatār deciding…');
     // Compact: one line beside the title, never a paragraph.
     expect((await todo.boundingBox())!.height).toBeLessThan(20);
@@ -93,7 +93,7 @@ it('shows the Avatār deciding, then what it decided, how far and why', async ()
     await page.evaluate(() => (globalThis as any).eval('toast = (text) => window.noteToast(text); installInfoDotTips();'));
     await why.click();
     await expect.poll(() => shown).toEqual([approved.reason]);
-    const done = page.locator('#task-todos .todo-done-list .avatar-decision.compact[data-state="approved"]');
+    const done = page.locator('#task-status .todo-done-list .avatar-decision.compact[data-state="approved"]');
     expect(await done.textContent()).toBe('✦Avatār approved');
     expect(await done.getAttribute('title')).toBe(`“${approved.reason}” Decided in #16.`);
     if (process.env.SHOTS) await page.screenshot({ path: path.join(process.env.SHOTS, 'avatar-approved.png') });

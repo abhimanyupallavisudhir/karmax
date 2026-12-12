@@ -212,11 +212,14 @@ describe('sandbox-caused turn failures', () => {
 
   // tavya-error bf89b814e9f9c739: an OpenCode turn in a cloud world ended on
   // OpenRouter's 502 envelope and stopped for a person on its first attempt.
-  it('retries a provider 5xx relayed as a JSON envelope from a sandbox', async () => {
+  // A provider outage (task #1250): infrastructure the workflow waits out and
+  // continues, not retried at once (the harness already retried the request).
+  it('waits out a provider 5xx relayed as a JSON envelope from a sandbox', async () => {
     const message = 'opencode ACP turn failed: Internal error: {"code":502,"message":"Network connection lost.","metadata":{"error_type":"provider_unavailable"}}';
     const failure = new SandboxProviderFailure(new ProviderStreamError(message));
     const { error } = await failTurn(failure, undefined);
-    expect(error).toMatchObject({ type: 'agent-infra', nonRetryable: false, message });
+    expect(error).toMatchObject({ type: 'agent-infra', nonRetryable: true, message,
+      details: [{ outage: 'provider', reason: '502 Network connection lost.' }] });
   });
 });
 

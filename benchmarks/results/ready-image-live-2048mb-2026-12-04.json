@@ -1,0 +1,165 @@
+{
+  "at": "2026-12-04T03:07:55.309Z",
+  "data": "2048 MB in 64 files",
+  "starts": 3,
+  "image": {
+    "shape": {
+      "cpu": 2,
+      "memoryMb": 4096
+    },
+    "bytes": 4598415618,
+    "timings": {
+      "create": 12.5,
+      "setup": 0,
+      "install": 77.4,
+      "data": 14.5,
+      "capture": 2.1
+    },
+    "totalS": 106.9
+  },
+  "fresh": {
+    "runs": [
+      {
+        "worldS": 53.9,
+        "machine + repositories": 18.1,
+        "data": 35.7
+      },
+      {
+        "worldS": 27.7,
+        "machine + repositories": 13,
+        "data": 14.6
+      },
+      {
+        "worldS": 31,
+        "machine + repositories": 13.9,
+        "data": 16.9
+      }
+    ],
+    "worldMedianS": 31,
+    "installS": 77.1,
+    "readyToWorkMedianS": 108
+  },
+  "retries": [],
+  "fallbacks": [],
+  "restoredEvents": [
+    {
+      "title": "Fresh 1",
+      "restored": [
+        {
+          "attachmentId": "resource_mx8eb80hcd18bac805",
+          "revisionId": "revision_mx8ebnng599a378fd0",
+          "durationMs": 32360
+        }
+      ]
+    },
+    {
+      "title": "Fresh 2",
+      "restored": [
+        {
+          "attachmentId": "resource_mx8eb80hcd18bac805",
+          "revisionId": "revision_mx8ebnng599a378fd0",
+          "durationMs": 13070
+        }
+      ]
+    },
+    {
+      "title": "Fresh 3",
+      "restored": [
+        {
+          "attachmentId": "resource_mx8eb80hcd18bac805",
+          "revisionId": "revision_mx8ebnng599a378fd0",
+          "durationMs": 14210
+        }
+      ]
+    },
+    {
+      "title": "From image 1",
+      "restored": [
+        {
+          "attachmentId": "resource_mx8eb80hcd18bac805",
+          "revisionId": "revision_mx8ebnng599a378fd0",
+          "durationMs": 0
+        }
+      ]
+    },
+    {
+      "title": "From image 2",
+      "restored": [
+        {
+          "attachmentId": "resource_mx8eb80hcd18bac805",
+          "revisionId": "revision_mx8ebnng599a378fd0",
+          "durationMs": 0
+        }
+      ]
+    },
+    {
+      "title": "From image 3",
+      "restored": [
+        {
+          "attachmentId": "resource_mx8eb80hcd18bac805",
+          "revisionId": "revision_mx8ebnng599a378fd0",
+          "durationMs": 0
+        }
+      ]
+    },
+    {
+      "title": "From image 4",
+      "restored": [
+        {
+          "attachmentId": "resource_mx8eb80hcd18bac805",
+          "revisionId": "revision_mx8ejy5sb4e03af088",
+          "durationMs": 56910
+        }
+      ]
+    }
+  ],
+  "slowCommands": [
+    {
+      "label": "Fresh 1",
+      "command": "bash -c set -e; mkdir -p .karmax-injection/bin; t=.karmax-injection/bin/.restic-$$ if command -v curl >/dev/null; then r=; curl --help all 2",
+      "s": 1.3
+    }
+  ],
+  "fromImage": {
+    "runs": [
+      {
+        "worldS": 22.9,
+        "machine + repositories": 22.6,
+        "data": 0.1
+      },
+      {
+        "worldS": 43.5,
+        "machine + repositories": 43.1,
+        "data": 0.1
+      },
+      {
+        "worldS": 12.8,
+        "machine + repositories": 12.6,
+        "data": 0.1
+      }
+    ],
+    "worldMedianS": 22.9,
+    "installS": 0,
+    "readyToWorkMedianS": 22.9,
+    "event": {
+      "used": true,
+      "imageId": "rimg_001c4486ae7f91f5",
+      "provider": "e2b",
+      "ageMs": 25943,
+      "fetchedCommits": {
+        "karmax": 3,
+        "wiki": 0
+      },
+      "dependencies": {
+        "karmax": "same",
+        "wiki": "same"
+      },
+      "data": 1
+    }
+  },
+  "fromImageAfterDataChanged": {
+    "worldS": 73.2,
+    "machine + repositories": 15.8,
+    "data": 57.2
+  }
+}

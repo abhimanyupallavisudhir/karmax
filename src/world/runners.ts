@@ -17,6 +17,7 @@ import { expireConversationExports } from '../store/conversation-exports.js';
 import { DeferredDeleteObjectStore } from '../store/deferred-delete.js';
 import { taskEnded } from './task-ended.js';
 import { taskProvider } from './task-provider.js';
+import { sizedTaskConfig } from './auto-size.js';
 import { assertComputeCredit, assertManagedRoom } from './managed-compute.js';
 import { MANAGED_COMPUTE, worldAccountLimits } from './connections.js';
 import { WAKE_RELOCATE_AFTER_MS, wakeFullKey } from './compute-queue.js';
@@ -120,7 +121,8 @@ export class RunnerPoolService {
     heartbeat?: () => void; signal?: AbortSignal; pollMs?: number }): Promise<{ leaseId: string; runnerPoolId: string }> {
     if (input.signal?.aborted)
       throw input.signal.reason ?? new Error('runner lease cancelled');
-    const taskConfig = (await this.store.effectiveTaskConfig(input.project, input.taskId));
+    // Auto's sizes as its world has them (auto-size.ts), so holds and leases count the real machine.
+    const taskConfig = (await sizedTaskConfig(this.store, input.project, input.taskId)).config;
     const config = input.resources ? { ...taskConfig, resources: input.resources } : taskConfig;
     const pool = (await this.ensureDefaultPool(input.project, input.provider));
     if (pool.mode === 'managed') {
@@ -306,6 +308,10 @@ export class WorldLifecycleManager {
    * spared by the orphan reaper while their task lives. Set where they are made. */
   loginSandboxes?: import('../agent/login-sandbox.js').LoginSandboxes;
 
+  /** Each project's ready image (wiki features/ready-images): its builds start
+   * and end here, and the orphan reaper spares a builder's machine. */
+  readyImages?: import('./ready-images.js').ReadyImages;
+
   /** Ask a task waiting for a machine to try again now (its workflow's Retry);
    * false when it is not waiting for one. Set where the workflow client is. */
   retry?: (taskId: string) => Promise<boolean>;
@@ -486,6 +492,7 @@ export class WorldLifecycleManager {
       if (probedAt < now - Math.max(2 * reconcileAfter, 60_000)) { this.probedAt.delete(key); this.strayRunning.delete(key); }
     if (this.loginSandboxes) await this.step('login sandboxes', async () => { await this.loginSandboxes!.housekeep(); });
     await this.step('orphan sandboxes', () => this.reapOrphanSandboxes());
+    if (this.readyImages) await this.step('ready images', () => this.readyImages!.housekeep());
     await this.step('provider upkeep', () => this.housekeepProviders());
     let hibernated = 0;
     const parked = await this.store.listWorldInstances('parked');
@@ -526,7 +533,9 @@ export class WorldLifecycleManager {
       try {
       const projectId = String(candidate.handle.meta?.projectId ?? '');
       const project = (await this.store.getProject(projectId));
-      const config = project ? (await this.store.effectiveTaskConfig(project, candidate.handle.id)) : undefined;
+      // Auto's sizes are the ones this world was given, raised when it ran out
+      // of memory (auto-size.ts): then the resize below moves it up a size.
+      const config = project ? (await sizedTaskConfig(this.store, project, candidate.handle.id, { world: candidate.handle })).config : undefined;
       // A task that ended keeps nothing for long (wiki features/computers): its
       // disk and machine count against the provider's limits, and a Retry
       // restores the checkpoint.
@@ -965,6 +974,8 @@ export class WorldLifecycleManager {
             if (task && !duplicate) return;
             // A task without a computer's login sandbox, or one pooled for the next, is no world of its own (login-sandbox.ts).
             if (await this.loginSandboxes?.protects(taskId, sandbox.matches)) return;
+            // A ready image's builder while its build runs (ready-images.ts); a lost build's is reaped.
+            if (await this.readyImages?.protects(taskId)) return;
             try {
               await sandbox.destroy();
               (await this.store.appendAudit({ principalId: 'system:lifecycle', action: 'world.orphanReaped',

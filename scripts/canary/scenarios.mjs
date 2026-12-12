@@ -37,6 +37,20 @@ const turnEnded = (after) => (view) => agentMessages(view?.messages).length > af
 /** The failure avatar-chain reports when an Avatār decide fork found no computer (#1229); quarantine.json matches it. */
 export const UNPLACED_AVATAR_CALL = 'an Avatār decide call found no computer and failed in setup';
 
+/**
+ * A project's tasks, archived ones included, and the first whose title starts with `prefix`. A task that reaches done
+ * or cancelled archives itself at once (AUTO_ARCHIVE_STATUS in src/store/db.ts), and the default list hides archived
+ * tasks: avatar-chain's C replied and was approved in 9 s, left the list before the next poll, and the step waited
+ * 12 min for a task it had already found (Deploy run 47363804432).
+ */
+export async function projectTasks(api, projectId) {
+  const listed = await api.get(`/api/projects/${encodeURIComponent(projectId)}/tasks?includeArchived=1`).catch(() => []);
+  return Array.isArray(listed) ? listed : listed?.tasks ?? [];
+}
+export async function findProjectTask(api, projectId, prefix) {
+  return (await projectTasks(api, projectId)).find((candidate) => String(candidate.title).startsWith(prefix));
+}
+
 const CHAIN_REPORT = /PERMISSION=(\w+)\s+CREDENTIAL=(\w+)\s+APP=(\w+)/i;
 /** B's latest PERMISSION/CREDENTIAL/APP line in avatar-chain, and what it says B lacks; undefined until it reports.
  * The latest, not the first: B may check before its last request is decided, and reports again once it is. */
@@ -69,6 +83,59 @@ export function grantTurn2Finding({ text, events, expected }) {
 export const LONG_STEP = { lines: 1000 };
 export const longStepLine = (marker, n) => `${String(n).padStart(4, '0')} 😀 canary ${marker} lorem ipsum dolor sit amet consectetur adipiscing elit sed do 🚀🧪`;
 export const longStepText = (marker) => Array.from({ length: LONG_STEP.lines }, (_, i) => longStepLine(marker, i + 1)).join('\n');
+/**
+ * How many lines a long-step reply that stopped short holds, when it is exactly the first of them and nothing else:
+ * the model ended its turn early (Deploy run 47363804432: Haiku wrote 0001–0100 and said end_turn), which tests
+ * nothing of tavya, so the scenario asks once more. Anything else short — a line cut, a step lost, a message split —
+ * is undefined: that is what the scenario exists to catch, and it fails.
+ */
+export function longStepShortfall(text, marker) {
+  const lines = String(text ?? '').trim().split('\n');
+  if (lines.length >= LONG_STEP.lines) return undefined;
+  return lines.every((got, i) => got.trim() === longStepLine(marker, i + 1)) ? lines.length : undefined;
+}
+
+/**
+ * The failure resize reports when tavya moved the task and resumed it, but the agent, instead of answering, redid its
+ * steps and paused again, turn after turn. On an organization API key (as on staging) Claude's Messages API loop
+ * replays only the conversation's text, so a resumed agent sees "the resize is applied" with no tool call behind it
+ * and may decide it never ran one (Deploy run 47408565074: four more pauses, "I never ran those calls"; #1252).
+ * quarantine.json matches it.
+ */
+export const REDONE_AFTER_RESUME = 'the agent paused again after resuming on its bigger computer instead of answering';
+
+/**
+ * resize's judgement when no SIZE/MARKER reply came: REDONE_AFTER_RESUME only if the events prove tavya's own part —
+ * the world was hibernated for the resize, restored, the resumed agent's own shell showed a disk of at least
+ * `minGb`, and the agent then called pause again. Anything short of that (no move, no restore, no resumed turn, a
+ * small disk) is undefined: tavya's failure, which the scenario exists to catch. The file is called intact only when a
+ * command that did not write it printed it before anything after the restore rewrote it.
+ */
+export function resizeFinding({ events, word, minGb = 13 }) {
+  const list = Array.isArray(events) ? events : [];
+  const moved = list.findIndex((event) => event?.type === 'world.hibernated' && event.payload?.resize);
+  const restored = moved < 0 ? -1 : list.findIndex((event, i) => i > moved && event?.type === 'world.recovered');
+  if (restored < 0) return undefined;
+  const after = list.slice(restored + 1).filter((event) => event?.type === 'agent.activity' && event.payload?.kind === 'tool');
+  const commands = new Map(after.filter((event) => event.payload.phase === 'started').map((event) => [event.payload.id, String(event.payload.detail ?? '')]));
+  const done = after.filter((event) => event.payload.phase === 'completed');
+  let size = 0;
+  let intact = false;
+  let rewritten = false;
+  for (const event of done) {
+    if (!/bash/i.test(String(event.payload.title ?? ''))) continue;
+    const output = String(event.payload.detail ?? '');
+    for (const match of output.matchAll(/^\s*(\d+)G\s*$/gm)) size = Math.max(size, Number(match[1]));
+    // A command naming the word may have written it; after one, a read proves nothing about the move.
+    const command = commands.get(event.payload.id) ?? '';
+    const writes = />\s*marker\.txt/.test(command) || includes(command, word);
+    if (!rewritten && !writes && includes(output, word)) intact = true;
+    if (writes) rewritten = true;
+  }
+  const pausedAgain = done.some((event) => /(^|__)pause$/.test(String(event.payload.title ?? '')));
+  if (!pausedAgain || size < minGb) return undefined;
+  return `${REDONE_AFTER_RESUME}: it was moved and resumed, its shell showed ${size} GB${intact ? ' and its file intact' : ' (its file was rewritten before it was read)'}, and it paused again (#1252)`;
+}
 
 export const SCENARIOS = [
   {
@@ -235,8 +302,7 @@ export const SCENARIOS = [
       // Named apart, so a quarantine can cover exactly that and nothing else that leaves a request undecided (#1177).
       const chainStart = Date.now();
       const stuckBecause = async (why) => {
-        const tasks = await s.api.get(`/api/projects/${ctx.ceoProject.id}/tasks`).catch(() => []);
-        const call = (Array.isArray(tasks) ? tasks : tasks?.tasks ?? []).find((candidate) => String(candidate.title).includes(': decide ')
+        const call = (await projectTasks(s.api, ctx.ceoProject.id)).find((candidate) => String(candidate.title).includes(': decide ')
           && Number(candidate.createdAt) >= chainStart && candidate.lastView?.status === 'failed' && candidate.lastView?.state?.failedFrom === 'setup');
         if (!call) return why;
         s.track(call, { label: 'Avatār decide', project: ctx.ceoProject, cancel: false });
@@ -251,8 +317,7 @@ export const SCENARIOS = [
         ].join('\n'), to: ['agent:do'] });
         const deadline = Date.now() + 6 * 60_000;
         for (;;) {
-          const tasks = await s.api.get(`/api/projects/${shop.id}/tasks`).catch(() => []);
-          const a = (Array.isArray(tasks) ? tasks : tasks?.tasks ?? []).find((candidate) => String(candidate.title).startsWith(`A ${ctx.runId}`));
+          const a = await findProjectTask(s.api, shop.id, `A ${ctx.runId}`);
           if (a) return s.track(a, { label: 'A', project: shop });
           if (Date.now() > deadline) fail(`the CEO made no task A in ${shopName} (CEO: ${describeView(await s.view(ceo.id))})`);
           await sleep(5_000);
@@ -261,8 +326,7 @@ export const SCENARIOS = [
       const b = await s.step('A makes sub-task B', async () => {
         const deadline = Date.now() + 6 * 60_000;
         for (;;) {
-          const tasks = await s.api.get(`/api/projects/${shop.id}/tasks`).catch(() => []);
-          const found = (Array.isArray(tasks) ? tasks : tasks?.tasks ?? []).find((candidate) => String(candidate.title).startsWith(`B ${ctx.runId}`));
+          const found = await findProjectTask(s.api, shop.id, `B ${ctx.runId}`);
           if (found) return s.track(found, { label: 'B', project: shop });
           if (Date.now() > deadline) fail(`A made no sub-task B in ${shopName}`);
           await sleep(5_000);
@@ -270,9 +334,10 @@ export const SCENARIOS = [
       });
       await s.step('C, approved by the Avatār for more than A holds, runs with it', async () => {
         const deadline = Date.now() + 12 * 60_000;
+        // Once found, C is followed by its id: the list is only how it is found.
+        let c;
         for (;;) {
-          const tasks = await s.api.get(`/api/projects/${shop.id}/tasks`).catch(() => []);
-          const c = (Array.isArray(tasks) ? tasks : tasks?.tasks ?? []).find((candidate) => String(candidate.title).startsWith(`C ${ctx.runId}`));
+          c ??= await findProjectTask(s.api, shop.id, `C ${ctx.runId}`);
           if (c) {
             s.track(c, { label: 'C', project: shop });
             const view = await s.view(c.id).catch(() => undefined);
@@ -283,7 +348,7 @@ export const SCENARIOS = [
                 fail(`C's own turn lacks what was approved for it (${JSON.stringify(reply.slice(0, 200))})`);
               return;
             }
-            if (view && ['failed', 'cancelled'].includes(view.status)) fail(`C ${view.status}: ${describeView(view)}`);
+            if (view && ['failed', 'cancelled', 'done'].includes(view.status)) fail(`C ${view.status} without reporting what it holds: ${describeView(view)}`);
           }
           if (Date.now() > deadline) fail(await stuckBecause(c ? `C never reported what it holds (${describeView(await s.view(c.id))})` : `A made no task C in ${shopName}`));
           await sleep(10_000);
@@ -380,9 +445,28 @@ export const SCENARIOS = [
       const line = (n) => longStepLine(marker, n);
       const { lines } = LONG_STEP;
       const expected = longStepText(marker);
-      const t = await s.step('create the task', () => task(s, ctx, 'Agents', { title: 'Long step',
-        prompt: `Reply, without using any tool, with exactly ${lines} lines numbered 0001 to ${String(lines).padStart(4, '0')}, each line exactly:\n${line(1).replace(/^0001/, '<number>')}\nWrite every line in full: no ellipsis, no summary, nothing before or after.` }));
-      const reply = await s.step('the agent writes it', () => s.waitForReply(t.id, `the ${lines} lines`, (text) => text.includes(line(lines)), { timeoutMs: 12 * 60_000 }));
+      const ask = `Reply, without using any tool, with exactly ${lines} lines numbered 0001 to ${String(lines).padStart(4, '0')}, each line exactly:\n${line(1).replace(/^0001/, '<number>')}\n`
+        + `Write all ${lines} lines in this one reply, every line in full, although it is long: do not stop at 100 or at any other line before ${lines}. No ellipsis, no summary, nothing before or after.`;
+      const t = await s.step('create the task', () => task(s, ctx, 'Agents', { title: 'Long step', prompt: ask }));
+      const reply = await s.step('the agent writes it', async () => {
+        const whole = (message) => textOf(message).includes(line(lines));
+        // The model ending its turn after a clean run of the first lines is not tavya's doing: ask once more, in the
+        // same conversation. A second short reply, or any cut, split or garbled one, fails as before.
+        const first = await s.waitFor(t.id, `the ${lines} lines`, (view) => {
+          const replies = agentMessages(view?.messages);
+          const found = replies.find(whole);
+          if (found) return { found };
+          if (!replies.length || !turnIsOver(view)) return undefined;
+          const said = textOf(replies.at(-1));
+          const short = longStepShortfall(said, marker);
+          if (short === undefined) fail(`the ${lines} lines: the agent said ${JSON.stringify(said.slice(0, 400))} (${describeView(view)})`);
+          return { short, after: replies.length };
+        }, { timeoutMs: 12 * 60_000 });
+        if (first.found) return first.found;
+        s.note(`long-step: the model ended its turn after line ${first.short} of ${lines}; asked once more`);
+        await s.message(t.id, `You wrote ${first.short} of the ${lines} lines. Reply again, without using any tool, with all ${lines} lines, 0001 to ${lines}, in this one reply: every line in full, nothing before or after.`);
+        return s.waitForReply(t.id, `the ${lines} lines, asked again after ${first.short}`, (text) => text.includes(line(lines)), { after: first.after, timeoutMs: 12 * 60_000 });
+      });
       await s.step('the message is kept whole', async () => {
         const text = textOf(reply);
         const bytes = Buffer.byteLength(text);
@@ -503,14 +587,20 @@ async function resize(s, ctx) {
       `Write the word ${word} into the file marker.txt in your working directory.`,
       `Then grow your computer's disk: call platform_request with method PATCH, path "/api/tasks/${created.id}/params" and body ${JSON.stringify({ params: { computer } })}.`,
       'Then call pause with minutes 3 and no jobs, and end your turn.',
-      'When you are resumed, run: df -BG --output=size / | tail -1; cat marker.txt',
+      'When you are resumed, run: df -BG --output=size / | tail -1; cat marker.txt (the size may be larger than you asked for)',
       'and reply with exactly one line: SIZE=<the size> MARKER=<the file\'s content>.',
     ].join('\n') } });
     await s.api.post(`/api/tasks/${created.id}/queue`, {});
     return created;
   });
   await s.step('it resumes on the bigger computer with its files', async () => {
-    const reply = await s.waitForReply(draft.id, 'SIZE and MARKER', (text) => /SIZE=.*MARKER=/i.test(text), { timeoutMs: 15 * 60_000 });
+    const reply = await s.waitForReply(draft.id, 'SIZE and MARKER', (text) => /SIZE=.*MARKER=/i.test(text), { timeoutMs: 15 * 60_000 })
+      .catch(async (error) => {
+        const events = await s.api.get(`/api/tasks/${draft.id}/events?since=0&limit=1000`).catch(() => []);
+        const finding = resizeFinding({ events: Array.isArray(events) ? events : events?.events ?? [], word });
+        if (finding) fail(`${finding}; ${error instanceof Error ? error.message : String(error)}`);
+        throw error;
+      });
     const text = textOf(reply);
     const size = Number(text.match(/SIZE=\s*(\d+)/i)?.[1]);
     if (!includes(text, word)) fail(`its file did not survive the move: ${JSON.stringify(text.slice(0, 200))}`);

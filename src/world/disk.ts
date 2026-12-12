@@ -25,6 +25,9 @@ export interface DiskCheck {
   memory?: { totalKb: number; availKb: number };
   ballast: 'present' | 'created' | 'released' | 'missing';
   ballastKb: number;
+  /** What the memory guard saw at most in this world (memory-peak), and how
+   * many commands it killed: Auto sizes the project's next tasks from them. */
+  peak?: { memoryKb: number; load: number; guardKills: number };
 }
 
 /** What the task's usage meter shows (MB, as measured at `at`). */
@@ -53,8 +56,11 @@ export function parseDiskCheck(output: string): DiskCheck | undefined {
   if (!(number('disk_total_kb') > 0)) return undefined;
   const memory = number('mem_total_kb') > 0 ? { totalKb: number('mem_total_kb'), availKb: number('mem_avail_kb') } : undefined;
   const ballast = ['present', 'created', 'released', 'missing'].includes(fields.ballast ?? '') ? fields.ballast as DiskCheck['ballast'] : 'missing';
+  const peak = Number.isFinite(number('mem_peak_kb'))
+    ? { memoryKb: number('mem_peak_kb'), load: (number('load_peak_centi') || 0) / 100, guardKills: number('guard_kills') || 0 } : undefined;
   return { disk: { totalKb: number('disk_total_kb'), usedKb: number('disk_used_kb'), availKb: number('disk_avail_kb') },
-    availBeforeKb: number('disk_avail_before_kb'), ...(memory ? { memory } : {}), ballast, ballastKb: number('ballast_kb') };
+    availBeforeKb: number('disk_avail_before_kb'), ...(memory ? { memory } : {}), ballast, ballastKb: number('ballast_kb'),
+    ...(peak ? { peak } : {}) };
 }
 
 export function worldUsage(check: DiskCheck, at = Date.now()): WorldUsage {

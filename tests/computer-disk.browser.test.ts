@@ -20,17 +20,39 @@ it('caps the Computer block at the account\'s own limits, and says so on hover',
   expect(await attr('.cf-disk', 'max')).toBe('29');
   expect(await attr('.cf-cpu', 'max')).toBe('8');
   expect(await attr('.cf-memory', 'max')).toBe('8');
-  // Disk is always the machine's total; an empty field means the provider's default.
-  expect(await attr('.cf-disk', 'placeholder')).toBe('22');
-  expect(await block.locator('.cf-disk').evaluate((input) => input.closest('label')!.title)).toBe('This E2B account allows up to 29 GB');
+  // Disk is always the machine's total; an empty size is Auto's (wiki features/auto-computers).
+  expect(await attr('.cf-disk', 'placeholder')).toBe('Auto');
+  expect(await attr('.cf-memory', 'placeholder')).toBe('Auto');
+  expect(await block.locator('.cf-disk').evaluate((input) => input.closest('label')!.title)).toBe('Blank: Auto, sized from what this project’s recent tasks used, and a size up if it runs out. This E2B account allows up to 29 GB');
   await block.locator('.cf-disk').fill('40');
   expect(await block.locator('.cf-disk').evaluate((input) => input.matches(':invalid'))).toBe(true);
   // Another provider, other limits: a documented default says it is one.
   await block.locator('.cf-provider').selectOption('daytona');
   expect(await attr('.cf-disk', 'max')).toBe('10');
-  expect(await attr('.cf-disk', 'placeholder')).toBe('8');
+  expect(await attr('.cf-disk', 'placeholder')).toBe('Auto');
   expect(await block.locator('.cf-disk').evaluate((input) => input.closest('label')!.title))
-    .toBe('Daytona allows up to 10 GB unless its support raised the limit');
+    .toBe('Blank: Auto, sized from what this project’s recent tasks used, and a size up if it runs out. Daytona allows up to 10 GB unless its support raised the limit');
+  // This machine has no size to choose: its default shows.
+  await ui.run(`document.getElementById('main').innerHTML = computerBlockHtml('computer', {}, { provider: 'worktree' })`);
+  expect(await block.locator('.cf-memory').getAttribute('placeholder')).toBe('2');
+  expect(ui.errors).toEqual([]);
+  await ui.close();
+});
+
+// Auto (wiki features/auto-computers): the size and why, on the task page and the quote.
+it('says a computer was sized by Auto, and why on hover', async () => {
+  const ui = await consolePage();
+  await ui.run(`document.getElementById('main').innerHTML = runsOnChip({ runsOn: { provider: 'e2b', machine: { cpu: 2, memoryMb: 8192 },
+    auto: '8 GB, from the last 20 tasks' } })`);
+  const chip = ui.page.locator('#main .runs-on');
+  expect(await chip.textContent()).toBe('E2B · 2 CPU · 8 GB · Auto');
+  expect(await chip.getAttribute('title')).toBe('Auto: 8 GB, from the last 20 tasks. Runs on your E2B account.');
+  await ui.run(`document.getElementById('main').innerHTML = runsOnChip({ runsOn: { provider: 'e2b', machine: { cpu: 4, memoryMb: 8192 } } })`);
+  expect(await chip.textContent()).toBe('E2B · 4 CPU · 8 GB');
+  const quote = await ui.run(`computerQuoteView({ provider: 'e2b', quote: { provider: 'e2b', priceMicrosPerHour: 0 }, funding: 'own', reason: 'cheapest',
+    machine: { cpu: 2, memoryMb: 4096 }, auto: { dimensions: ['cpu', 'memoryMb', 'diskGb'], reason: '4 GB, no history yet', basis: 0 } })`);
+  expect(quote).toMatchObject({ text: 'E2B · 2 CPU · 4 GB · Auto · your account' });
+  expect((quote as { tip: string }).tip).toMatch(/^Auto: 4 GB, no history yet\. Chosen: cheapest\./);
   expect(ui.errors).toEqual([]);
   await ui.close();
 });

@@ -218,7 +218,7 @@ jobs:
     needs: plan
     if: github.ref == 'refs/heads/master' && needs.plan.outputs.e2b == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 50
     environment: live
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -238,6 +238,14 @@ jobs:
         env:
           KARMAX_RUN_LIVE: '1'
           KARMAX_LIVE_DATA_GB: '1'
+          E2B_API_KEY: ${{ secrets.LIVE_E2B_API_KEY }}
+      # Ready images: this repository with its install commands and 512 MB of data built
+      # into an E2B snapshot, new worlds timed from it and fresh; deletes what it made.
+      - run: npx vitest run tests/ready-image-live.test.ts
+        if: ${{ !cancelled() }}
+        env:
+          KARMAX_RUN_LIVE: '1'
+          KARMAX_LIVE_READY_IMAGE_DATA_MB: '512'
           E2B_API_KEY: ${{ secrets.LIVE_E2B_API_KEY }}
 
   daytona:

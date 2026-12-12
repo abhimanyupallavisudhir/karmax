@@ -4,6 +4,8 @@ import { ProfileResolver } from '../src/agent/profiles.js';
 import { RemoteAgentCliUnavailable } from '../src/agent/remote-process.js';
 import { Store } from '../src/store/db.js';
 import { WorldRegistry } from '../src/world/registry.js';
+import { projectUsage } from '../src/store/world-usage.js';
+import { autoBumpKey, fillAutoSize, sizedTaskConfig } from '../src/world/auto-size.js';
 
 const GB = 2 ** 20;
 /** What the in-world disk guard prints (src/agent/disk-guard.sh). */
@@ -12,15 +14,17 @@ const usage = (usedGb: number, totalGb: number, ballast = 'present', beforeGb?: 
   + `disk_avail_before_kb=${(beforeGb ?? totalGb - usedGb) * GB} mem_total_kb=2097152 mem_avail_kb=1048576 ballast=${ballast} ballast_kb=524288\n`;
 
 /** A cloud world whose disk reads `disk()`; turns fail or succeed as `run` says. */
-async function harness(disk: () => string, run: (input: any) => unknown) {
+async function harness(disk: () => string, run: (input: any) => unknown,
+  options: { meta?: Record<string, unknown>; diagnose?: () => unknown } = {}) {
   const store = await Store.create(':memory:');
   // org_personal's E2B account allows 29 GB of disk.
   await store.upsertWorldProviderConnection({ organizationId: 'org_personal', provider: 'e2b', credentialHandle: 'h', config: {} });
   await store.setWorldProviderConnectionLimits('org_personal', 'e2b', { diskGb: 29, checkedAt: 1 });
+  const project = await store.createProject('Disk', { worldProvider: 'e2b' });
   const commands: string[] = [];
   const world = {
     handle: { version: 2, kind: 'e2b', id: 'disk-task', root: '/home/user/karmax', branch: 'tavya/disk-task', base: 'main',
-      meta: { computer: { cpu: 2, memoryMb: 2048 } } },
+      meta: { computer: { cpu: 2, memoryMb: 2048 }, projectId: project.id, ...options.meta } },
     async exec(cmd: string, args: string[]) {
       if (cmd === 'sh' && args[1] === '') return { code: 0, stdout: '', stderr: '' };
       if (cmd === 'sh' && args[2] === 'disk-guard') {
@@ -30,7 +34,7 @@ async function harness(disk: () => string, run: (input: any) => unknown) {
       return { code: 0, stdout: '', stderr: '' };
     },
     async writeFile() {}, async readFile() { return ''; }, async listFiles() { return []; }, async destroy() {},
-    async diagnose() { return undefined; },
+    async diagnose() { return options.diagnose?.(); },
   };
   const worlds = new WorldRegistry();
   worlds.register({ kind: 'e2b', capabilities: { remote: true }, async create() { throw new Error('unused'); },
@@ -42,7 +46,7 @@ async function harness(disk: () => string, run: (input: any) => unknown) {
     messages: [{ id: 'm0', role: 'user', text, ts: 0 }],
     task: { taskId: 'disk-task', projectId: 'project', title: 'Rebuild', prompt: text, project: {}, workflow: 'software-dev' },
   } as any);
-  return { store, turn, commands, close: async () => { await new Promise((resolve) => setTimeout(resolve, 100)); await store.close(); } };
+  return { store, turn, commands, project, close: async () => { await new Promise((resolve) => setTimeout(resolve, 100)); await store.close(); } };
 }
 
 describe('out of disk', () => {
@@ -103,6 +107,29 @@ describe('out of disk', () => {
       expect(told).toMatch(/^carry on\n\n\[tavya disk\] Disk 21 of 22 GB used \(95%\)\. Your last turn stopped because the disk was full\./);
       expect(told).toContain('platform_request(POST, "/api/tasks/disk-task/bigger-disk", {"diskGb": 29})');
       expect(told).toContain('8.4 GB /home/user/karmax/data/pramana.db.tmp');
+    } finally { await close(); }
+  });
+
+  // Auto (wiki features/auto-computers): every check keeps the world's peaks;
+  // a sandbox that ran out of memory marks the row and moves an Auto-sized task up.
+  it('records the world\'s peaks, and moves an Auto-sized task up a size when its sandbox ran out of memory', async () => {
+    const peaks = (line: string) => line.replace('\n', ' mem_peak_kb=1900000 load_peak_centi=310 guard_kills=0\n');
+    const autoSize = { dimensions: ['cpu', 'memoryMb', 'diskGb'], reason: '2 GB, from the last 8 tasks', basis: 8 };
+    const { turn, store, project, close } = await harness(() => peaks(usage(10, 22)),
+      async () => { throw new Error('Claude Code process exited with code -1'); },
+      { meta: { autoSize }, diagnose: () => ({ summary: 'sandbox used 2000 of 2048 MB memory', memoryExhausted: true }) });
+    try {
+      expect(await turn().then(() => undefined, (caught) => caught)).toMatchObject({ type: 'agent-infra' });
+      const rows = await projectUsage(store.db, project.id, { since: 0, limit: 5 });
+      expect(rows).toEqual([expect.objectContaining({ machine: { cpu: 2, memoryMb: 2048 }, peakMemoryMb: Math.round(1900000 / 1024),
+        peakDiskMb: 10 * 1024, peakLoad: 3.1, outOfMemory: true })]);
+      expect(JSON.parse((await store.kvGet(autoBumpKey('disk-task')))!)).toMatchObject({ memoryMb: 4096,
+        reason: '4 GB, after running out of memory at 2 GB' });
+      // Its next machine is the bigger one; the project's next task starts there too.
+      const sized = await sizedTaskConfig(store, project, 'disk-task', { world: { meta: { computer: { cpu: 2, memoryMb: 2048 }, autoSize } } });
+      expect(sized.config.resources).toMatchObject({ memoryMb: 4096 });
+      expect((await fillAutoSize(store, { project, taskId: 'next-task', config: { worldProvider: 'e2b', resources: {} } })).config.resources)
+        .toMatchObject({ memoryMb: 4096 });
     } finally { await close(); }
   });
 

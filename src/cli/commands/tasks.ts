@@ -150,6 +150,8 @@ function computerQuery(computer: Record<string, unknown> | undefined): string {
 export async function task(api: Api, args: string[], out: Output, flags: Record<string, any>, workspace?: Workspace): Promise<number> {
   const [action, ...rest] = args;
   switch (action) {
+    // The task's Status card (`tavya todo` is the same).
+    case 'status': return todo(api, rest, out, flags, workspace);
     case 'new': case 'create': {
       const title = rest.join(' ').trim();
       if (!title) throw new CliError('usage: tavya task new <title> [--template <number|name>] [--prompt <text> | --prompt-file <file> | stdin] [--computer any|none|<provider>] [--cpu N] [--memory GB] [--disk GB] [--region eu|us] [--network full|basic] [--max-price <$/h>] [--dry-run]', EXIT.usage);
@@ -286,56 +288,69 @@ export async function task(api: Api, args: string[], out: Output, flags: Record<
       return 0;
     }
     default:
-      throw new CliError('usage: tavya task new|list|show|open|logs|say|confirm|cancel|retry|retire|files|cat|grep|history', EXIT.usage);
+      throw new CliError('usage: tavya task new|list|show|open|logs|say|confirm|cancel|retry|retire|files|cat|grep|status|history', EXIT.usage);
   }
 }
 
 interface TodoItem {
-  id: string; title: string; body?: string; owner: 'you' | 'agent'; done: boolean; doneByLabel?: string;
-  /** What the task waits on from people, listed read-only (wiki features/task-todos § Derived "You" items). */
+  id: string; title: string; body?: string; section?: 'you' | 'answers' | 'info' | 'work'; owner: 'you' | 'agent'; done: boolean; doneByLabel?: string;
+  status?: string; note?: string; waitsOn?: string; group?: string; unseen?: boolean; updated?: boolean; archived?: boolean;
+  /** What the task waits on from people, listed read-only (wiki features/task-status § Needs you). */
   kind?: string; path?: string; waitingOn?: string; dismissed?: { byLabel?: string };
   dismissRoute?: { method: string; path: string; body?: Record<string, unknown> };
 }
 
-/** `tavya todo`: a task's to-do list (wiki features/task-todos) — what its
- * agent still does and what it waits on from you; as in the console. */
+const SECTION_NAMES: Record<string, string> = { you: 'Needs you', answers: 'Answers', info: 'Info', work: "Agent's work" };
+const STATUS_NAMES: Record<string, string> = { todo: 'Not started', working: 'Working', blocked: 'Blocked', done: 'Done', dropped: 'Dropped' };
+
+/** `tavya task status` (`tavya todo` is its name from before; `tavya status` is the workspace's): a task's Status card
+ * (wiki features/task-status) — what it needs from you, its answers, what to
+ * know, and the agent's work; as in the console. */
 export async function todo(api: Api, args: string[], out: Output, flags: Record<string, any>, workspace?: Workspace): Promise<number> {
-  const actions = new Set(['list', 'ls', 'show', 'add', 'edit', 'done', 'undo', 'rm', 'order', 'dismiss']);
+  const actions = new Set(['list', 'ls', 'show', 'add', 'edit', 'done', 'undo', 'rm', 'order', 'dismiss', 'seen', 'unseen', 'set', 'now']);
   const [action, ...rest] = actions.has(args[0] ?? '') ? args : ['list', ...args];
   // A task named first (#12, org/project#12), else the workspace's own.
-  const [ref, ...words] = /^#?\d+$|[/#]/.test(rest[0] ?? '') && (action === 'list' || action === 'ls' || rest.length > 1) ? rest : [undefined, ...rest];
+  const [ref, ...words] = /^#?\d+$|[/#]/.test(rest[0] ?? '') && (action === 'list' || action === 'ls' || action === 'now' || rest.length > 1 || (flags.all && (action ?? '').endsWith('seen'))) ? rest : [undefined, ...rest];
   const target = await resolveTask(api, ref, workspace);
-  const base = `/api/tasks/${encodeURIComponent(target.taskId)}/todos`;
-  const list = async () => (await api.get<{ items: TodoItem[] }>(base)).items;
+  const base = `/api/tasks/${encodeURIComponent(target.taskId)}/status`;
+  const read = () => api.get<{ items: TodoItem[]; now?: { text: string } }>(base);
+  const list = async () => (await read()).items;
   const body = async (): Promise<string | undefined> => flags['body-file']
     ? (await import('node:fs/promises')).readFile(String(flags['body-file']), 'utf8') : flags.body;
-  const state = (item: TodoItem) => item.done ? '[x]' : item.dismissed ? '[-]' : '[ ]';
+  const sectionOf = (item: TodoItem) => item.section ?? (item.owner === 'you' ? 'you' : 'work');
+  const state = (item: TodoItem) => sectionOf(item) === 'work' ? STATUS_NAMES[item.status ?? 'todo'] ?? item.status
+    : sectionOf(item) === 'you' ? (item.done ? '[x]' : item.dismissed || item.status === 'dropped' ? '[-]' : '[ ]')
+    : item.unseen ? (item.updated ? 'Updated' : 'New') : '';
   const asked = (item: TodoItem) => [item.kind, item.waitingOn && `waiting on ${item.waitingOn}`].filter(Boolean).join(', ');
   const needId = (verb: string) => {
-    if (!words[0]) throw new CliError(`usage: tavya todo ${verb} [<task>] <id>`, EXIT.usage);
+    if (!words[0]) throw new CliError(`usage: tavya task status ${verb} [<task>] <id>`, EXIT.usage);
     return words[0];
   };
   switch (action) {
     case 'list': case 'ls': {
-      const items = await list();
-      const line = (item: TodoItem) => [state(item), item.owner, item.id,
-        item.kind ? `${item.title} (${asked(item)})${item.path ? ` ${api.server}${item.path}` : ''}` : `${item.title}${item.body ? ' …' : ''}`];
-      out.result(items, table(items.map(line)) || 'No to-dos.');
+      const card = await read();
+      const shown = card.items.filter((item) => flags.all || !item.archived);
+      const line = (item: TodoItem) => [SECTION_NAMES[sectionOf(item)]!, state(item) ?? '', item.id,
+        item.kind ? `${item.title} (${asked(item)})${item.path ? ` ${api.server}${item.path}` : ''}`
+          : `${item.title}${item.note ? ` — ${item.note}` : ''}${item.body ? ' …' : ''}`];
+      const text = [card.now?.text ? `Now: ${card.now.text}` : '', table(shown.map(line)) || 'Nothing on the Status card.'].filter(Boolean).join('\n');
+      out.result(card.items, text);
       return 0;
     }
     case 'show': {
       const id = needId('show');
       const item = (await list()).find((candidate) => candidate.id === id);
-      if (!item) throw new CliError(`no to-do item ${id}`, EXIT.usage);
-      const head = `${state(item)} ${item.title}${item.kind ? `  (${asked(item)})` : ''}`;
+      if (!item) throw new CliError(`no Status item ${id}`, EXIT.usage);
+      const head = `${SECTION_NAMES[sectionOf(item)]} · ${state(item) ? `${state(item)} ` : ''}${item.title}${item.kind ? `  (${asked(item)})` : ''}${item.note ? `\n${item.note}` : ''}`;
       out.result(item, [head, item.body, item.kind && item.path ? `Answer it: ${api.server}${item.path}` : ''].filter(Boolean).join('\n\n'));
       return 0;
     }
     case 'add': {
       const title = words.join(' ').trim();
-      if (!title) throw new CliError('usage: tavya todo add [<task>] <title> [--you] [--body <markdown>]', EXIT.usage);
+      if (!title) throw new CliError('usage: tavya task status add [<task>] <title> [--you|--info|--section <s>] [--body <markdown>]', EXIT.usage);
       const text = await body();
-      const item = await api.post<TodoItem>(base, { title, owner: flags.you ? 'you' : 'agent', ...(text !== undefined ? { body: text } : {}) });
+      const section = flags.section ?? (flags.you ? 'you' : flags.info ? 'info' : 'work');
+      const item = await api.post<TodoItem>(base, { title, section, ...(text !== undefined ? { body: text } : {}) });
       out.result(item, `Added ${item.id}.`);
       return 0;
     }
@@ -343,9 +358,18 @@ export async function todo(api: Api, args: string[], out: Output, flags: Record<
       const id = needId('edit');
       const text = await body();
       const change = { ...(flags.title !== undefined ? { title: flags.title } : {}), ...(text !== undefined ? { body: text } : {}) };
-      if (!Object.keys(change).length) throw new CliError('usage: tavya todo edit [<task>] <id> [--title <title>] [--body <markdown>]', EXIT.usage);
+      if (!Object.keys(change).length) throw new CliError('usage: tavya task status edit [<task>] <id> [--title <title>] [--body <markdown>]', EXIT.usage);
       const item = await api.request<TodoItem>('PATCH', `${base}/${encodeURIComponent(id)}`, change);
       out.result(item, `Changed ${id}.`);
+      return 0;
+    }
+    case 'set': {
+      // tavya status set <id> working|blocked|done|dropped|todo [--note <line>] [--waits-on <id|#N>]
+      const [id, status] = words;
+      if (!id || !status) throw new CliError('usage: tavya task status set [<task>] <id> todo|working|blocked|done|dropped [--note <line>] [--waits-on <id|#N>]', EXIT.usage);
+      const item = await api.request<TodoItem>('PATCH', `${base}/${encodeURIComponent(id)}`, { status,
+        ...(flags.note !== undefined ? { note: flags.note } : {}), ...(flags['waits-on'] !== undefined ? { waits_on: flags['waits-on'] } : {}) });
+      out.result(item, `${id}: ${STATUS_NAMES[item.status ?? ''] ?? status}.`);
       return 0;
     }
     case 'done': case 'undo': case 'rm': {
@@ -353,26 +377,48 @@ export async function todo(api: Api, args: string[], out: Output, flags: Record<
       const at = `${base}/${encodeURIComponent(id)}`;
       if (action === 'rm') { await api.request('DELETE', at); out.result({ deleted: id }, `Deleted ${id}.`); return 0; }
       const item = await api.request<TodoItem>('PATCH', at, { done: action === 'done' });
-      out.result(item, `${action === 'done' ? 'Ticked off' : 'Unticked'} ${id}.`);
+      out.result(item, `${action === 'done' ? 'Done' : 'Not done'}: ${id}.`);
+      return 0;
+    }
+    case 'seen': case 'unseen': {
+      // Every item named, or with --all every item new to you.
+      const ids = flags.all ? (await list()).filter((item) => item.unseen).map((item) => item.id) : words;
+      if (!ids.length) {
+        if (flags.all) { out.result({ seen: [] }, 'Nothing new.'); return 0; }
+        throw new CliError(`usage: tavya task status ${action} [<task>] <id>… | --all`, EXIT.usage);
+      }
+      await api.post(`${base}/seen`, { ids, seen: action === 'seen' });
+      out.result({ [action]: ids }, `Marked ${ids.length} ${action === 'seen' ? 'seen' : 'new'}.`);
+      return 0;
+    }
+    case 'now': {
+      const text = words.join(' ');
+      const result = await api.request<{ now: { text: string } | null }>('PUT', `${base}/now`, { text });
+      out.result(result, result.now ? `Now: ${result.now.text}` : 'Now line cleared.');
       return 0;
     }
     case 'order': {
-      if (!words.length) throw new CliError('usage: tavya todo order [<task>] <id>…', EXIT.usage);
+      if (!words.length) throw new CliError('usage: tavya task status order [<task>] <id>…', EXIT.usage);
       const result = await api.request<{ items: TodoItem[] }>('PUT', base, { order: words });
       out.result(result, `Reordered ${words.length} item${words.length === 1 ? '' : 's'}.`);
       return 0;
     }
     case 'dismiss': {
-      // Through the ask's own route: a request's Ignore, a question's Not now.
+      // An ask through its own route (a request's Ignore, a question's Not now); a card item through the card's.
       const id = needId('dismiss');
       const item = (await list()).find((candidate) => candidate.id === id);
-      if (!item?.kind) throw new CliError(`${id} is not a question or request of this task`, EXIT.usage);
+      if (!item) throw new CliError(`no Status item ${id}`, EXIT.usage);
+      if (!item.kind) {
+        await api.post(`${base}/${encodeURIComponent(id)}/dismiss`, {});
+        out.result({ dismissed: id }, sectionOf(item) === 'you' ? `Dismissed ${id}.` : `Put away ${id} (for you).`);
+        return 0;
+      }
       if (!item.dismissRoute) throw new CliError(item.waitingOn ? `This waits on ${item.waitingOn}.` : `${id} cannot be put aside.`, EXIT.usage);
       await api.request(item.dismissRoute.method, item.dismissRoute.path, item.dismissRoute.body ?? {});
       out.result({ dismissed: id }, `${item.kind === 'question' || item.kind === 'attention' ? 'Put aside' : 'Ignored'} ${id}.`);
       return 0;
     }
-    default: throw new CliError('usage: tavya todo [list|show|add|edit|done|undo|rm|order|dismiss]', EXIT.usage);
+    default: throw new CliError('usage: tavya task status [list|show|add|edit|set|done|undo|rm|seen|unseen|now|order|dismiss]', EXIT.usage);
   }
 }
 

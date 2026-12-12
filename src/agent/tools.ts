@@ -270,7 +270,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
           description: 'With needs_input: who to ask — user:<id>, @team:<slug>, @creator, @maintainers, @admins, @superadmins, @owners, @project, or @all (see escalate_to_human). Default: whoever answers this task\'s questions (for a sub-task, its parent).',
         },
         urgency: URGENCY_PARAMETER,
-        replaces: { type: 'string', description: 'With needs_input: the id of an open question of yours this one replaces (as update_todo lists it, e.g. "form:ask-12:0"); it is closed as Replaced.' },
+        replaces: { type: 'string', description: 'With needs_input: the id of an open question of yours this one replaces (as update_status lists it, e.g. "form:ask-12:0"); it is closed as Replaced.' },
       },
     },
   },
@@ -787,18 +787,23 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
     parameters: { type: 'object', properties: { task_id: { type: 'string' }, trigger_id: { type: 'string' } }, required: ['task_id', 'trigger_id'] },
   },
   {
-    name: 'update_todo',
-    description: 'Keep a task\'s to-do list current: the list beside its conversation that people tick. Each item is applied in order: a new id adds it, a known id updates it (so saying it again never duplicates it), delete: true removes one you added. Returns the whole list, with what the task waits on from people (your forms and questions, its requests, its Review) as read-only items that tick themselves when answered; pass no items to just read it.',
+    name: 'update_status',
+    description: "Keep a task's Status card current: the one card beside its conversation that tells the people it works for everything they need to know now, since what matters gets lost in single messages. Sections: you (Needs you: a step a person takes outside tavya; never a question), answers (title = their question, body = your current answer), info (plans, designs, trade-offs; group names a sub-section), work (Agent's work: one user-facing item per thing asked for, with a status). Each item is applied in order: a new id adds it, a known id updates it in place (so saying it again never duplicates it: replace an answer, never append), delete: true removes one you added. now sets the one line at the top: what you are doing, waiting on or blocked on. Returns the card, with what the task waits on from people (your forms and questions, its requests, its Review) as read-only Needs-you items that tick themselves when answered; pass nothing to just read it.",
     parameters: {
       type: 'object',
       properties: {
         task_id: { type: 'string', description: 'Usually your own task.' },
+        now: { type: 'string', description: 'The line at the top of the card (≤120 characters); "" clears it. It stands until the task\'s state changes.' },
         items: { type: 'array', items: { type: 'object', properties: {
           id: { type: 'string', description: 'Your stable name for it, e.g. "fix-login" (letters, digits, . _ -).' },
-          title: { type: 'string', description: 'A few words, imperative: "Add the DNS record". Needed to add an item.' },
-          body: { type: 'string', description: 'Optional markdown: the how, links, steps. A "you" item needs one saying exactly how to do it.' },
-          owner: { type: 'string', enum: ['agent', 'you'], description: '"agent": yours to do; "you": a step a person must take outside tavya (never a question: ask those with a form or pause with needs_input).' },
-          done: { type: 'boolean' },
+          section: { type: 'string', enum: ['work', 'answers', 'info', 'you'], description: 'Where it goes (default work). "you": only a step a person must take outside tavya, with a body saying exactly how.' },
+          title: { type: 'string', description: 'A succinct heading, all people see folded (≤120 characters): "Dark mode for the console"; an answer: the question, short. Needed to add an item.' },
+          body: { type: 'string', description: 'Markdown: details, links, tables, images, math. For work, the how goes here, not into more items.' },
+          status: { type: 'string', enum: ['todo', 'working', 'blocked', 'done', 'dropped'], description: 'work only: Not started, Working, Blocked (with waits_on and/or note), Done, Dropped (with note: why).' },
+          note: { type: 'string', description: 'Blocked: on what; Dropped: why. One line.' },
+          waits_on: { type: 'string', description: 'Blocked: the Needs-you item (its id, e.g. "connection:…") or the task ("#12") it waits on.' },
+          group: { type: 'string', description: 'info only: a sub-section, e.g. "Trade-offs".' },
+          done: { type: 'boolean', description: 'you: ticked. work: same as status done.' },
           delete: { type: 'boolean' },
         }, required: ['id'] } },
       },
@@ -822,7 +827,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   },
   {
     name: 'long_running',
-    description: 'Switch your task to (or from) long-running mode: you then work from your Notes and the to-do list, and when your session grows large or sits idle past its cache your next turn starts a fresh session given your Notes, the to-do list, the last few exchanges word for word and the new messages, instead of one ever-growing session. Use it when the work spans days or many turns, or your context was compacted. Pass notes (your plan, open threads, decisions, how-tos, written from everything you know now) when switching on, unless you already keep them.',
+    description: 'Switch your task to (or from) long-running mode: you then work from your Notes and the Status card, and when your session grows large or sits idle past its cache your next turn starts a fresh session given your Notes, the Status card, the last few exchanges word for word and the new messages, instead of one ever-growing session. Use it when the work spans days or many turns, or your context was compacted. Pass notes (your plan, open threads, decisions, how-tos, written from everything you know now) when switching on, unless you already keep them.',
     parameters: { type: 'object', properties: {
       enabled: { type: 'boolean' },
       notes: { type: 'string', description: 'Your Notes in full (markdown); replaces any there.' },
@@ -1066,7 +1071,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
     parameters: {
       type: 'object',
       properties: {
-        replaces: { type: 'string', description: 'The id of an open question of yours this one replaces (as update_todo lists it, e.g. "question:ask-7"); it is closed as Replaced.' },
+        replaces: { type: 'string', description: 'The id of an open question of yours this one replaces (as update_status lists it, e.g. "question:ask-7"); it is closed as Replaced.' },
         audience: {
           type: 'array',
           items: { type: 'string' },
@@ -1185,7 +1190,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
     parameters: {
       type: 'object',
       properties: {
-        id: { type: 'string', description: 'The question\'s or request\'s id, as update_todo lists it under "You".' },
+        id: { type: 'string', description: 'The question\'s or request\'s id, as update_status lists it under "Needs you".' },
         reason: { type: 'string', maxLength: 1_000, description: 'Why it is no longer needed (shown to the people asked).' },
       },
       required: ['id'],
@@ -1965,8 +1970,12 @@ export function platformToolHandlers(
       await platformRequest('DELETE', `/api/tasks/${encodeURIComponent(String(args?.task_id ?? ''))}/follow-up-triggers/${encodeURIComponent(String(args?.trigger_id ?? ''))}`);
       return JSON.stringify({ removed: String(args?.trigger_id ?? '') });
     },
+    async update_status(args) {
+      return JSON.stringify(await updateTodos(platformRequest, String(args?.task_id ?? ''), args?.items, args?.now));
+    },
+    // Its name from before (a session that learnt it then).
     async update_todo(args) {
-      return JSON.stringify(await updateTodos(platformRequest, String(args?.task_id ?? ''), args?.items));
+      return JSON.stringify(await updateTodos(platformRequest, String(args?.task_id ?? ''), args?.items, args?.now));
     },
     async read_notes(args) {
       const task = encodeURIComponent(String(args?.task ?? ctx.taskId ?? ''));
@@ -2288,9 +2297,9 @@ export function platformToolHandlers(
       }
       await ctx.openPr();
       // Never a refusal: the proposal is requested; open agent items are named
-      // so the agent ticks, deletes or explains them (wiki features/task-todos).
+      // so the agent finishes, drops or explains them (wiki features/task-status).
       const open = ctx.taskId && ctx.platformRequest
-        ? await (platformRequest('GET', `/api/tasks/${encodeURIComponent(ctx.taskId)}/todos`) as Promise<{ items?: TodoItem[] }>)
+        ? await (platformRequest('GET', `/api/tasks/${encodeURIComponent(ctx.taskId)}/status`) as Promise<{ items?: TodoItem[] }>)
           .then((list) => openAgentTodosNote(list.items ?? []), () => undefined)
         : undefined;
       return `pull request requested; ${open ? `${open} Then finish this turn.` : 'finish this turn now.'} ${REPLY_ONCE}`;

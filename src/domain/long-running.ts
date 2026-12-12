@@ -3,7 +3,7 @@ import { BRAND } from './brand.js';
 
 /**
  * Long-running mode (wiki features/long-running): a task's agent works from a
- * durable memory — its Notes and the task's to-do list (Status) — instead of
+ * durable memory — its Notes and the task's Status card — instead of
  * one endless session. At a turn boundary, once its session has grown large or
  * sat idle past the prompt cache, the next turn starts a fresh session given a
  * compact briefing; otherwise the same session is resumed (cheap with caching).
@@ -158,7 +158,7 @@ function speaker(message: Message): string {
 }
 
 export interface BriefingInput {
-  /** The task's to-do list as the agent reads it (update_todo's answer, compact). */
+  /** The task's Status card as the agent reads it (update_status's answer, compact). */
   status?: string;
   /** The whole conversation as this agent reads it, and how much of it the old session held. */
   messages: Message[];
@@ -201,7 +201,7 @@ export function briefingText(input: BriefingInput): string {
     `(${BRAND}: this is fresh session ${input.number} of this long-running task — ${REASONS[input.reason]}. `
       + 'Your earlier sessions are not in your context; your Notes (in your instructions) and what follows are your memory of them. '
       + 'search_history and read_history find anything older: every message, your steps and tool output.)',
-    `## Status (the task's to-do list)\n${input.status?.trim() || '(empty)'}`,
+    `## The task's Status card\n${input.status?.trim() || '(empty)'}`,
     recent.length ? `## The last exchanges, word for word\n${quoted}` : '',
     '## New since your last turn\nThe messages below this one: answer what is asked there.',
   ].filter(Boolean).join('\n\n');
@@ -210,11 +210,11 @@ export function briefingText(input: BriefingInput): string {
 /** The one short step an old session gets before it is replaced. */
 export function upkeepText(reason: RenewalReason, notesEmpty: boolean): string {
   return `(${BRAND}: this session is about to be replaced — ${REASONS[reason]}. Your next turn starts a fresh session that gets only `
-    + 'your role and task prompt, your Notes, the to-do list, the last few exchanges with people word for word, and the new messages. '
+    + 'your role and task prompt, your Notes, the Status card, the last few exchanges with people word for word, and the new messages. '
     + (notesEmpty
       ? 'You have no Notes yet: write them now with update_notes from everything you know — the plan, every open thread with its task and what it waits on, decisions people made, and how-tos you learned. If you keep such a plan elsewhere (a wiki page), move its content here. '
       : 'Bring your Notes up to date now with update_notes: the plan, every open thread with its task and what it waits on, decisions people made, how-tos you learned; drop what is finished. ')
-    + 'Bring the to-do list up to date with update_todo. Do nothing else in this step (no other tools, no messages to anyone), and reply only "Saved.")';
+    + 'Bring the Status card up to date with update_status. Do nothing else in this step (no other tools, no messages to anyone), and reply only "Saved.")';
 }
 
 /** The context meter on a long-running turn: how big its session is and what
@@ -229,7 +229,7 @@ export function meterText(contextTokens: number | undefined, costUsd: number | u
 /** The standing instruction of a long-running task's agent (system prompt). */
 export const LONG_RUNNING_GUIDE = `
 
-Long-running mode: this task's agent works from a durable memory rather than one endless session. Its memory is your Notes (update_notes; read_notes) and the to-do list. When your session grows large or sits idle past its cache, your next turn starts a fresh session that gets only your role and task prompt, your Notes, the to-do list, the last few exchanges with people word for word, and the new messages; search_history and read_history reach everything older. So keep Notes current as you go, and before ending any turn that changed something: the plan, every open thread with its task and what it waits on, decisions people made (with who and when), how-tos you learned. Notes are yours (people can read and edit them): write what you need, not a report — the to-do list and your replies are what people read.`;
+Long-running mode: this task's agent works from a durable memory rather than one endless session. Its memory is your Notes (update_notes; read_notes) and the Status card. When your session grows large or sits idle past its cache, your next turn starts a fresh session that gets only your role and task prompt, your Notes, the Status card, the last few exchanges with people word for word, and the new messages; search_history and read_history reach everything older. So keep Notes current as you go, and before ending any turn that changed something: the plan, every open thread with its task and what it waits on, decisions people made (with who and when), how-tos you learned. Notes are yours (people can read and edit them): write what you need, not a report — the Status card and your replies are what people read.`;
 
 /** The instruction every other Do agent gets: when to switch. */
 export const LONG_RUNNING_HINT = `

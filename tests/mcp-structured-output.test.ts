@@ -86,7 +86,7 @@ describe('typed results at /mcp', () => {
     expect((await call('find_task', { projectId: f.site.id, number: numbered.num })).structured).toEqual({ id: taskId, projectId: f.site.id, num: numbered.num });
     expect((await call('tag_task', { taskId, add: ['typed'] })).structured).toEqual({ tags: ['typed'] });
     expect((await call('list_tags', { projectId: f.site.id })).structured.tags.map((t: any) => t.path)).toContain('typed');
-    expect((await call('update_todo', { taskId, items: [{ id: 'a', title: 'A' }] })).structured.items[0]).toMatchObject({ id: 'a', title: 'A', done: false });
+    expect((await call('update_status', { taskId, items: [{ id: 'a', title: 'A' }] })).structured.items[0]).toMatchObject({ id: 'a', section: 'work', title: 'A', status: 'todo' });
     expect((await call('list_events', { taskId })).structured).toEqual({ events: expect.any(Array) });
     expect((await call('read_wiki', { scope: 'project', id: f.site.id })).structured).toMatchObject({ scope: 'project', id: f.site.id });
     expect((await call('search_wiki', { scope: 'project', id: f.site.id, query: 'x' })).structured).toMatchObject({ hits: [] });

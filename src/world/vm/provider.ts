@@ -8,7 +8,7 @@ import type { MachineShape } from '../../domain/computer.js';
 import { diskGrowsAtStart, providerFeatures } from '../../domain/computer-limits.js';
 import type { ProviderSandboxRef, ProviderUsagePage, ProviderUsageEvent, World, WorldDiagnosis, WorldHandle,
   WorldLifecycleState, WorldOpenOptions, WorldProvider, WorldSpec } from '../types.js';
-import { WorldNotRunningError } from '../types.js';
+import { ReadyImageUnusable, WorldNotRunningError } from '../types.js';
 import { serviceHomeLabel } from '../services.js';
 import { provisionGitCredentials, provisionGitRepos, runOrThrow, provisionTimeoutMs, type ProvisionTarget } from '../provision-git.js';
 import { taskBranch } from '../../domain/brand.js';
@@ -56,10 +56,19 @@ export interface VmDriver {
    * Throws (a message for people) when the account cannot provide it. */
   shape(resources: MachineShape | undefined, connection: ResolvedWorldProviderConnection): VmShape | Promise<VmShape>;
   /** Create the volume and the machine, booted with `keys`. Labels name the
-   * world (`karmaxHome`, `karmaxTaskId`, `karmaxGeneration`, …). */
+   * world (`karmaxHome`, `karmaxTaskId`, `karmaxGeneration`, …). `image`: a
+   * ready image `captureImage` made, whose disks the machine starts with. */
   allocate(connection: ResolvedWorldProviderConnection, request: {
-    labels: Record<string, string>; shape: VmShape; keys: VmBootKeys; signal?: AbortSignal;
+    labels: Record<string, string>; shape: VmShape; keys: VmBootKeys; image?: string; signal?: AbortSignal;
   }): Promise<VmAllocation>;
+  /** Ready images (wiki features/ready-images), for a cloud that can save a
+   * running machine's disks as an image: save it as `name`; its ref is what
+   * `allocate` takes as `image`. */
+  captureImage?(connection: ResolvedWorldProviderConnection, ref: Record<string, string>, name: string, signal?: AbortSignal): Promise<{ ref: string }>;
+  /** Delete an image `captureImage` made; a missing one is not an error. */
+  deleteImage?(connection: ResolvedWorldProviderConnection, image: string): Promise<void>;
+  /** The account's images whose names start with `prefix`. */
+  listImages?(connection: ResolvedWorldProviderConnection, prefix: string): Promise<Array<{ ref: string; name: string }>>;
   /** Where sshd answers for this machine now (an address can change on wake). */
   endpoint(connection: ResolvedWorldProviderConnection, ref: Record<string, string>): Promise<Pick<SshEndpoint, 'host' | 'port' | 'tls'>>;
   /** A byte stream to sshd, for a machine with no address of its own to dial
@@ -146,6 +155,10 @@ export class VmWorldProvider implements WorldProvider {
   /** The world whose heal this async context runs: its own commands never heal. */
   private healScope = new AsyncLocalStorage<string>();
   private coordination: VmCoordination = {};
+  /** Ready images, on a cloud whose driver can make them (WorldProvider; absent otherwise, so none is ever chosen). */
+  readonly captureImage?: (world: World, name: string) => Promise<{ ref: string }>;
+  readonly deleteImage?: (ref: string, organizationId?: string) => Promise<void>;
+  readonly listImages?: (prefix: string, organizationId?: string) => Promise<Array<{ ref: string; name: string }>>;
 
   constructor(readonly driver: VmDriver, private resolveConnection: Resolver, private referenceKeys?: WorldReferenceKeys,
     private options: {
@@ -162,6 +175,17 @@ export class VmWorldProvider implements WorldProvider {
       ledger?: VmUsageLedger;
     } = {}) {
     this.kind = driver.kind;
+    if (driver.captureImage && driver.deleteImage && driver.listImages) {
+      // What is on its disks is the image: written out first.
+      this.captureImage = async (world, name) => {
+        const sync = await world.exec('sync', [], { timeoutMs: 10 * 60_000 });
+        if (sync.code !== 0) throw new Error(`could not flush the machine's disks before saving it: ${sync.stderr.slice(-300)}`);
+        const sealed = this.reference(world.handle);
+        return driver.captureImage!(await this.connection(connectionScope(sealed)), sealed, name);
+      };
+      this.deleteImage = async (ref, organizationId) => driver.deleteImage!(await this.connection(organizationId), ref);
+      this.listImages = async (prefix, organizationId) => driver.listImages!(await this.connection(organizationId), prefix);
+    }
   }
 
   /** How a heal fits with the rest of the platform (execution-services.ts). */
@@ -176,6 +200,11 @@ export class VmWorldProvider implements WorldProvider {
       throw new Error(`${this.driver.name} computers have unrestricted outbound network. Choose E2B or Daytona for an allowlist.`);
     if (!features.desktop && spec.environment?.flavor === 'desktop')
       throw new Error(`${this.driver.name} computers are headless. Choose E2B or Daytona for a desktop.`);
+    // A ready image (wiki features/ready-images): the machine starts with its
+    // disks, so provisioning finds itself done and the checkouts are fetched
+    // into, not cloned (provisionGitRepos). Anything it lacks is ReadyImageUnusable.
+    const image = spec.readyImage ? spec.environment?.snapshot : undefined;
+    if (spec.readyImage && (!image || !this.captureImage)) throw new ReadyImageUnusable(`${this.driver.name} has no ready image to start this world from`);
     const connection = await this.connection(spec.organizationId, { new: true });
     const shape = await this.driver.shape(spec.resources, connection);
     const labels = { karmaxHome: serviceHomeLabel(), karmaxTaskId: spec.taskId, karmaxGeneration: String(spec.generation ?? 1),
@@ -192,13 +221,15 @@ export class VmWorldProvider implements WorldProvider {
     const host = generateSshKeyPair('karmax-host');
     const client = generateSshKeyPair(`karmax-${spec.taskId}`);
     const keys: VmBootKeys = { hostPrivateKey: host.privateKey, authorizedKey: client.publicKey };
-    const allocation = await timed(`${this.kind}.allocate`, () => this.driver.allocate(connection, { labels, shape, keys, signal: spec.signal }));
+    const allocation = await timed(`${this.kind}.allocate`, () => this.driver.allocate(connection, { labels, shape, keys, signal: spec.signal,
+      ...(image ? { image } : {}) }));
     const sealed = { ...allocation.ref, generation: labels.karmaxGeneration, sshKey: client.privateKey, clientKey: client.publicKey, hostKey: host.publicKey,
       hostPrivateKey: host.privateKey, ...(spec.organizationId ? { organizationId: spec.organizationId } : {}), ...fundingRef(connection) };
     try {
       const transport = this.transportFor(spec.taskId, connection, sealed);
       await timed(`${this.kind}.reachable`, () => waitReachable(transport, this.options.reachableMs ?? REACHABLE_MS, spec.signal));
-      await this.ensureProvisioned(transport, spec.signal);
+      // On a ready image, provisioning ran when it was built, unless tavya's own changed since.
+      const provisioned = await this.ensureProvisioned(transport, spec.signal);
       // The platform runs the project's setup and boot hooks on this boot, right after.
       await this.markHooksRan(transport);
       const target = provisionTarget(transport, spec.signal);
@@ -206,7 +237,7 @@ export class VmWorldProvider implements WorldProvider {
       const root = path.posix.join(home, 'karmax');
       await runOrThrow(target, `mkdir -p ${quote(root)}`);
       await provisionGitCredentials(target, spec, home);
-      const provisioned = await provisionGitRepos(target, spec, {
+      const checkouts = await provisionGitRepos(target, spec, {
         root, home,
         sshUrlError: `${this.driver.name} worlds require repositories as SSH Git URLs, not local paths or HTTPS URLs`,
         copyGlobsWarning: `copyGlobs are host-local and were not copied into the ${this.driver.name} world`,
@@ -214,15 +245,17 @@ export class VmWorldProvider implements WorldProvider {
       await runOrThrow(target, `rm -f ${quote(home)}/.ssh/karmax-auth*`);
       spec.signal?.throwIfAborted();
       const handle: WorldHandle = {
-        version: 2, kind: this.kind, provider: this.kind, id: spec.taskId, root: provisioned.root ?? root, workspaceRoot: provisioned.root ?? root,
-        branch: spec.branch ?? taskBranch(spec.taskId), base: provisioned.repos[0]?.base ?? spec.base,
-        target: provisioned.repos[0]?.target ?? spec.target, repo: provisioned.repos[0]?.repo, repos: provisioned.repos,
-        ...(provisioned.workdir ? { workdir: provisioned.workdir } : {}),
+        version: 2, kind: this.kind, provider: this.kind, id: spec.taskId, root: checkouts.root ?? root, workspaceRoot: checkouts.root ?? root,
+        branch: spec.branch ?? taskBranch(spec.taskId), base: checkouts.repos[0]?.base ?? spec.base,
+        target: checkouts.repos[0]?.target ?? spec.target, repo: checkouts.repos[0]?.repo, repos: checkouts.repos,
+        ...(checkouts.workdir ? { workdir: checkouts.workdir } : {}),
         sealedProviderRef: this.seal(sealed),
         meta: { releaseOnCompletion: true, environmentFlavor: 'headless', machine: shape, ...fundingRef(connection),
-          ...(provisioned.ephemeralPaths.length ? { ephemeralPaths: provisioned.ephemeralPaths } : {}) },
-        ...([...(allocation.warnings ?? []), ...provisioned.warnings].length
-          ? { warnings: [...(allocation.warnings ?? []), ...provisioned.warnings] } : {}),
+          ...(checkouts.ephemeralPaths.length ? { ephemeralPaths: checkouts.ephemeralPaths } : {}),
+          // Its image predates tavya's provisioning: a new one is due (ReadyImages.used).
+          ...(image && provisioned ? { reprovisioned: true } : {}) },
+        ...([...(allocation.warnings ?? []), ...checkouts.warnings].length
+          ? { warnings: [...(allocation.warnings ?? []), ...checkouts.warnings] } : {}),
       };
       this.states.set(spec.taskId, 'ready');
       this.handles.set(spec.taskId, handle);
@@ -522,15 +555,16 @@ export class VmWorldProvider implements WorldProvider {
     });
   }
 
-  /** Provision a machine that has not run this exact provisioning yet: a
+  /** Provision a machine that has not run this exact provisioning yet (true when it ran): a
    * stock image does it once, an image or snapshot built with it never. The
    * script runs detached and is polled: minutes of package installs must not
    * hang on one SSH channel (on Fly a dropped connection killed it). */
-  private async ensureProvisioned(transport: SshTransport, signal?: AbortSignal): Promise<void> {
+  private async ensureProvisioned(transport: SshTransport, signal?: AbortSignal): Promise<boolean> {
     const provision = this.options.provision ?? { stamp: vmProvisionStamp(), script: vmProvisionScript(), sudo: true };
-    if ((await transport.exec(`test -f ${quote(provision.stamp)}`, { timeoutMs: 30_000 })).code === 0) return;
+    if ((await transport.exec(`test -f ${quote(provision.stamp)}`, { timeoutMs: 30_000 })).code === 0) return false;
     await timed(`${this.kind}.provision`, () => runDetached(transport, provision.script, provision.sudo, PROVISION_MS, signal)
       .catch((error) => { throw new Error(`provisioning the ${this.driver.name} machine failed: ${error instanceof Error ? error.message : String(error)}`); }));
+    return true;
   }
 
   /** /tmp on the world's volume (`volumeTmpScript`) on a machine whose boot

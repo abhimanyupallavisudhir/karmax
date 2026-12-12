@@ -1,6 +1,6 @@
 /**
  * What a task waits on from people, read from the asks themselves (wiki
- * features/task-todos § Derived "You" items): the forms and questions its
+ * features/task-status § Derived "You" items): the forms and questions its
  * agents put in the conversation, and its open requests. Pure: the platform
  * reads the requests (src/platform/task-asks.ts) and the list merges both
  * with its own items, read-only. Nothing here is stored a second time: an

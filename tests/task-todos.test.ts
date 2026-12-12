@@ -23,11 +23,11 @@ import {
 } from '../src/domain/todos.js';
 
 /**
- * A task's to-do list (wiki features/task-todos): rows of the database that
- * the agent keeps with update_todo and people tick beside the conversation.
+ * A task's to-do list (wiki features/task-status): rows of the database that
+ * the agent keeps with update_status and people tick beside the conversation.
  */
 
-const item = (over: Partial<TodoItem>): TodoItem => ({ id: 'x', title: 'x', owner: 'agent', done: false, createdBy: 'agent', createdAt: 1, updatedAt: 1, ...over });
+const item = (over: Partial<TodoItem>): TodoItem => ({ id: 'x', title: 'x', section: over.owner === 'you' ? 'you' : 'work', owner: 'agent', done: false, createdBy: 'agent', createdAt: 1, updatedAt: 1, changedAt: 1, ...over });
 
 describe('to-do rules', () => {
   it('reads "You" first, then "Agent"; open before done; oldest first', () => {
@@ -58,10 +58,10 @@ describe('to-do rules', () => {
   it('says what changed, and what open_pr leaves open, in a line each', () => {
     expect(todoNoticeText([{ id: 'a', title: 'Ship it', owner: 'agent', done: true, notice: 'ticked', byLabel: 'Ann' },
       { id: 'b', title: 'Use the new logo', owner: 'agent', done: true, notice: 'added', byLabel: 'Ann' }]))
-      .toBe('To-do list changes since your last turn:\n- Ann ticked off "Ship it" (agent, id a)\n- Ann added "Use the new logo" (agent, id b, already done)');
+      .toBe('Status card changes since your last turn:\n- Ann ticked off "Ship it" (Agent\'s work, id a)\n- Ann added "Use the new logo" (Agent\'s work, id b, already done)');
     expect(todoNoticeText([{ id: 'a', title: 'x', owner: 'agent', done: false }])).toBeUndefined();
     expect(openAgentTodosNote([item({ id: 'docs', title: 'Update the docs' }), item({ id: 'y', owner: 'you' }), item({ id: 'd', done: true })]))
-      .toMatch(/^Your to-do list still has 1 open agent item: "Update the docs" \(docs\)\. Tick those/);
+      .toMatch(/^Your Status card still has 1 item of your work not done: "Update the docs" \(docs, Not started\)\. Set each to done/);
     expect(openAgentTodosNote([item({ owner: 'you' })])).toBeUndefined();
   });
 });
@@ -132,7 +132,7 @@ describe('a task\'s to-do list through the API', () => {
     await expect(f.api.updateTodo(owner, f.task.id, 'tests', { title: 'Skip the tests' })).rejects.toThrow(/only whoever added/);
     await expect(f.api.deleteTodo(f.agentToken, f.task.id, mine.id)).rejects.toThrow(/only whoever added/);
     await expect(f.api.updateTodo(owner, f.task.id, 'tests', { id: 'other' } as any)).rejects.toThrow(/cannot change id/);
-    await expect(f.api.updateTodo(owner, f.task.id, 'nope', { done: true })).rejects.toThrow(/no to-do item nope/);
+    await expect(f.api.updateTodo(owner, f.task.id, 'nope', { done: true })).rejects.toThrow(/no Status item nope/);
     expect(await f.api.updateTodo(owner, f.task.id, mine.id, { title: 'Update the README' })).toMatchObject({ title: 'Update the README' });
     await f.api.deleteTodo(owner, f.task.id, mine.id);
     expect((await f.api.listTodos(owner, f.task.id)).items.map((entry) => entry.id)).toEqual(['tests']);
@@ -157,9 +157,9 @@ describe('a task\'s to-do list through the API', () => {
     const added = (await f.api.addTodo(owner, f.task.id, { title: 'Use the new logo' })).item;
     const gone = (await f.api.addTodo(owner, f.task.id, { title: 'Typo' })).item;
     await f.api.deleteTodo(owner, f.task.id, gone.id);
-    expect(await f.api.takeTodoNotice(f.task.id)).toBe('To-do list changes since your last turn:\n'
-      + '- Ann unticked "Run the tests" (agent, id tests)\n'
-      + `- Ann added "Use the new logo" (agent, id ${added.id})`);
+    expect(await f.api.takeTodoNotice(f.task.id)).toBe('Status card changes since your last turn:\n'
+      + '- Ann unticked "Run the tests" (Agent\'s work, id tests, Working)\n'
+      + `- Ann added "Use the new logo" (Agent's work, id ${added.id}, Not started)`);
     expect(await f.api.takeTodoNotice(f.task.id)).toBeUndefined();
     // Ticking alone never woke it.
     expect(f.followUps()).toEqual([]);
@@ -177,9 +177,9 @@ describe('a task\'s to-do list through the API', () => {
     await f.api.updateTodo(owner, f.task.id, 'dns', { done: true });
     expect(f.followUps()).toHaveLength(1);
     expect(f.followUps()[0]).toMatchObject({ author: 'user:owner', authorLabel: 'Ann' });
-    expect(f.followUps()[0]!.text).toBe('Ticked off "Add the DNS record": nothing else on the to-do list waits on me.\n\n'
-      + 'To-do list changes since your last turn:\n- Ann ticked off "Sign the DPA" (you, id connect)\n'
-      + `- Ann added "Use the staging domain" (agent, id ${extra.id})`);
+    expect(f.followUps()[0]!.text).toBe('Ticked off "Add the DNS record": nothing else on the Status card waits on me.\n\n'
+      + 'Status card changes since your last turn:\n- Ann ticked off "Sign the DPA" (Needs you, id connect)\n'
+      + `- Ann added "Use the staging domain" (Agent's work, id ${extra.id}, Not started)`);
     // What it was told is not said again on its next turn.
     expect(await f.api.takeTodoNotice(f.task.id)).toBeUndefined();
     // Unticking and ticking again tells it again; an agent's own tick never wakes it.
@@ -222,8 +222,8 @@ describe('a task\'s to-do list through the API', () => {
       { id: 'tests', title: 'Run the tests' }, { id: 'dns', title: 'Add the DNS record', owner: 'you', body: 'At your registrar: `TXT _verify abc`.' },
       { id: 'tests', done: true }, { id: 'tmp', title: 'Scratch' }, { id: 'tmp', delete: true },
     ]);
-    expect(listed).toEqual({ items: [{ id: 'dns', title: 'Add the DNS record', body: 'At your registrar: `TXT _verify abc`.', owner: 'you', done: false },
-      { id: 'tests', title: 'Run the tests', owner: 'agent', done: true, doneBy: 'Agent' }] });
+    expect(listed).toEqual({ items: [{ id: 'dns', section: 'you', title: 'Add the DNS record', body: 'At your registrar: `TXT _verify abc`.', done: false },
+      { id: 'tests', section: 'work', title: 'Run the tests', status: 'done' }] });
     await f.api.addTodo(await f.tokenFor('user:owner'), f.task.id, { title: 'Use the new logo' });
     expect((await updateTodos(request, f.task.id, [])).items.find((entry) => entry.title === 'Use the new logo')).toMatchObject({ title: 'Use the new logo', addedBy: 'Ann' });
     await expect(updateTodos(request, f.task.id, [{ title: 'no id' }])).rejects.toThrow(/needs an id/);
@@ -240,16 +240,19 @@ describe('a task\'s to-do list through the API', () => {
       platformRequest: (method: string, at: string, body?: unknown) => ops.todoRequest(method, at, body) } as any);
     const reply = await handlers.open_pr!({});
     expect(opened).toBe(1);
-    expect(reply).toMatch(/^pull request requested; Your to-do list still has 1 open agent item: "Update the docs" \(docs\)\..* Then finish this turn\. Your reply is .*$/);
+    expect(reply).toMatch(/^pull request requested; Your Status card still has 1 item of your work not done: "Update the docs" \(docs, Not started\)\..* Then finish this turn\. Your reply is .*$/);
     await f.api.updateTodo(f.agentToken, f.task.id, 'docs', { done: true });
     expect(await handlers.open_pr!({})).toBe(`pull request requested; finish this turn now. ${REPLY_ONCE}`);
   });
 
-  it('every surface offers update_todo, with the routes documented and bound', () => {
-    expect(TOOL_SCHEMAS.some((tool) => tool.name === 'update_todo')).toBe(true);
-    expect(REMOTE_MCP_TOOLS.has('update_todo')).toBe(true);
+  it('every surface offers update_status (update_todo still answers), with the routes documented and bound', () => {
+    expect(TOOL_SCHEMAS.some((tool) => tool.name === 'update_status')).toBe(true);
+    expect(REMOTE_MCP_TOOLS.has('update_status')).toBe(true);
+    expect(TOOL_CAPABILITY.update_status).toBe('task:conversation:message');
     expect(TOOL_CAPABILITY.update_todo).toBe('task:conversation:message');
-    expect(JSON.stringify(PLATFORM_API_CATALOG)).toContain('GET|POST /api/tasks/:taskId/todos, PATCH|DELETE /api/tasks/:taskId/todos/:itemId');
+    expect(typeof platformToolHandlers({} as any, { taskId: 't' } as any).update_todo).toBe('function');
+    expect(JSON.stringify(PLATFORM_API_CATALOG)).toContain('GET|POST /api/tasks/:taskId/status, PATCH|DELETE /api/tasks/:taskId/status/:itemId');
+    expect(JSON.stringify(PLATFORM_API_CATALOG)).toContain('/todos is the same');
   });
 });
 
@@ -259,8 +262,8 @@ describe('what the agent is told', () => {
   it('the main agent keeps the list; a Reviewer is not asked to', () => {
     const task = { taskId: 't', projectId: 'p', title: 'T', prompt: 'p', project: {} } as any;
     expect(assemblePrompt({ profile, role: 'do', task, world })).toContain(TODO_GUIDE.trim());
-    expect(assemblePrompt({ profile, role: 'confirm', task, world })).not.toContain('To-do: this task has a to-do list');
-    expect(assemblePrompt({ profile, role: 'confirm', task, world })).toContain('- update_todo(task_id, items?)');
+    expect(assemblePrompt({ profile, role: 'confirm', task, world })).not.toContain('Status: this task has a Status card');
+    expect(assemblePrompt({ profile, role: 'confirm', task, world })).toContain('- update_status(task_id, items?, now?)');
   });
 
   it('people\'s changes ride on the newest message of its next turn, once', async () => {
@@ -284,7 +287,7 @@ describe('what the agent is told', () => {
     await f.api.updateTodo(await f.tokenFor('user:owner'), f.task.id, 'tests', { done: true });
     const history = [{ id: 'one', text: 'ship' }, { id: 'two', text: 'and the docs' }];
     await turn(history, 1);
-    expect(delivered[0]).toEqual(['ship', 'and the docs\n\n(To-do list changes since your last turn:\n- Ann ticked off "Run the tests" (agent, id tests))']);
+    expect(delivered[0]).toEqual(['ship', 'and the docs\n\n(Status card changes since your last turn:\n- Ann ticked off "Run the tests" (Agent\'s work, id tests, Done))']);
     await turn([...history, { id: 'three', text: 'thanks' }], 2);
     expect(delivered[1]!.at(-1)).toBe('thanks');
   });

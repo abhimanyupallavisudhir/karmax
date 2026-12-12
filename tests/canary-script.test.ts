@@ -4,7 +4,8 @@ import { canaryDue } from '../scripts/canary/due.mjs';
 // @ts-expect-error plain ESM script without types
 import { markdownReport, summarize } from '../scripts/canary/lib.mjs';
 // @ts-expect-error plain ESM script without types
-import { LONG_STEP, SCENARIOS, UNPLACED_AVATAR_CALL, chainReport, grantTurn2Finding, longStepText } from '../scripts/canary/scenarios.mjs';
+import { LONG_STEP, REDONE_AFTER_RESUME, SCENARIOS, UNPLACED_AVATAR_CALL, chainReport, findProjectTask, grantTurn2Finding, longStepLine, longStepShortfall, longStepText, resizeFinding } from '../scripts/canary/scenarios.mjs';
+import redoneEvents from './fixtures/canary-resize-redone.json';
 import { CLAUDE_NON_STREAMING_MAX_TOKENS } from '../src/agent/effort.js';
 // @ts-expect-error plain ESM script without types
 import { readQuarantine } from '../scripts/canary/canary.mjs';
@@ -95,6 +96,7 @@ describe('the canary report', () => {
       expect(entry.reason && entry.since).toBeTruthy();
     }
     if (entries['avatar-chain']) expect(entries['avatar-chain'].when).toBe(UNPLACED_AVATAR_CALL);
+    if (entries.resize) expect(entries.resize.when).toBe(REDONE_AFTER_RESUME);
   });
 
   // Run 47285570106: B replied APP=no while its app request was still open; the Avatār approved it seconds later,
@@ -108,6 +110,41 @@ describe('the canary report', () => {
     const later = chainReport([...said('PERMISSION=yes CREDENTIAL=yes APP=no'), { role: 'user', text: 'mcp.deepwiki.com is connected.' },
       ...said('PERMISSION=yes CREDENTIAL=yes APP=yes')]);
     expect(later).toMatchObject({ missing: [] });
+  });
+
+  // Deploy run 47408565074 (staging task task_mx9duube9f3abb80b0, its events trimmed): tavya hibernated the world for
+  // 10→14 GB and restored it, and the resumed agent's shell showed 22 GB; the agent, its earlier tool calls missing from
+  // its Messages API history (#1252), said "I never ran those calls", redid them and paused four more times.
+  it('resize names an agent that pauses again after a real move, and blames tavya for anything less', () => {
+    const word = 'lfejbtabifny';
+    const finding = resizeFinding({ events: redoneEvents, word });
+    expect(finding).toContain(REDONE_AFTER_RESUME);
+    expect(finding).toContain('22 GB');
+    // Turn 2 rewrote marker.txt before any read, so nothing proves it survived the move.
+    expect(finding).toContain('rewritten before it was read');
+    const quarantine = { resize: { reason: '#1252', when: REDONE_AFTER_RESUME } };
+    const failed = { ...result('resize', 'failed', 'it resumes on the bigger computer with its files'), error: finding };
+    failed.steps[1]!.error = finding;
+    expect(summarize([failed], quarantine).state).toBe('success');
+
+    type Event = { type: string; payload: Record<string, unknown> };
+    const events = redoneEvents as Event[];
+    // A read of the file before anything rewrote it proves it survived.
+    const read = events.map((event) => event.payload.id === 'toolu_01Q6DYBZJ3AfPYvhioyEB3YJ' && event.payload.phase === 'started'
+      ? { ...event, payload: { ...event.payload, detail: JSON.stringify({ command: 'df -BG --output=size / | tail -1; cat marker.txt' }) } } : event);
+    expect(resizeFinding({ events: read, word })).toContain('and its file intact');
+    // tavya's failures stay failures: never moved, never restored, a disk that did not grow, no resumed turn.
+    expect(resizeFinding({ events: events.filter((event) => event.type !== 'world.hibernated'), word })).toBeUndefined();
+    expect(resizeFinding({ events: events.filter((event) => event.type !== 'world.recovered'), word })).toBeUndefined();
+    const small = events.map((event) => ({ ...event, payload: { ...event.payload,
+      ...(typeof event.payload.detail === 'string' ? { detail: event.payload.detail.replace(/22G/g, '10G') } : {}) } }));
+    expect(resizeFinding({ events: small, word })).toBeUndefined();
+    const restored = events.findIndex((event) => event.type === 'world.recovered');
+    expect(resizeFinding({ events: events.slice(0, restored + 1), word })).toBeUndefined();
+    // Any other way resize fails still blocks Promote.
+    const timedOut = { ...result('resize', 'failed', 'it resumes on the bigger computer with its files'), error: 'SIZE and MARKER: not within 15 min (stage do, status waiting, waiting for timer)' };
+    timedOut.steps[1]!.error = timedOut.error;
+    expect(summarize([timedOut], quarantine).state).toBe('failure');
   });
 
   // Run 47291551492: the agent answered NOTGRANTED= without calling get_credential ("that would reveal the plaintext
@@ -136,6 +173,38 @@ describe('the canary report', () => {
     expect(text.split('\n')).toHaveLength(LONG_STEP.lines);
     expect(bytes / 8, 'tokens at the ~8 bytes a token this text measured on staging').toBeLessThan(0.8 * CLAUDE_NON_STREAMING_MAX_TOKENS);
     expect(bytes, 'several ~30 KB steps').toBeGreaterThan(90_000);
+  });
+
+  // Deploy run 47363804432: Haiku wrote 0001–0100 and ended its turn; tavya kept all of it. The model stopping is
+  // asked once more; a reply tavya cut, split or garbled still fails.
+  it('long-step tells a model that stopped after a clean run of lines from a message tavya cut', () => {
+    const marker = 'm919103';
+    const first = (n: number) => longStepText(marker).split('\n').slice(0, n).join('\n');
+    expect(longStepShortfall(first(100), marker)).toBe(100);
+    expect(longStepShortfall(`${first(100)}\n`, marker)).toBe(100);
+    expect(longStepShortfall(longStepText(marker), marker), 'the whole reply is no shortfall').toBeUndefined();
+    expect(longStepShortfall(first(100).slice(0, -7), marker), 'cut inside a line').toBeUndefined();
+    expect(longStepShortfall(first(100).slice(0, -1), marker), 'half an emoji at the end').toBeUndefined();
+    expect(longStepShortfall([longStepLine(marker, 1), longStepLine(marker, 3)].join('\n'), marker), 'a line lost').toBeUndefined();
+    expect(longStepShortfall(first(300).split('\n').slice(200).join('\n'), marker), 'the second part of a split message').toBeUndefined();
+    expect(longStepShortfall(`Here are the lines:\n${first(10)}`, marker), 'words besides the lines').toBeUndefined();
+    expect(longStepShortfall('', marker)).toBeUndefined();
+  });
+
+  // Deploy run 47363804432: C replied and was approved within 9 s; done, it archived itself, and the default
+  // list (which hides archived tasks) no longer had it, so the step said "A made no task C" after 12 min.
+  it('avatar-chain finds its tasks after they finished and archived themselves', async () => {
+    const tasks = [{ id: 'task_a', title: 'A run1', params: {} }, { id: 'task_c', title: 'C run1', params: { archived: true } }];
+    const routes: string[] = [];
+    const api = { get: async (route: string) => {
+      routes.push(route);
+      return new URL(route, 'https://staging.tavya.io').searchParams.get('includeArchived') === '1' ? tasks : tasks.filter((t) => !t.params.archived);
+    } };
+    expect(await findProjectTask(api, 'proj_shop', 'C run1')).toMatchObject({ id: 'task_c' });
+    expect(await findProjectTask(api, 'proj_shop', 'B run1')).toBeUndefined();
+    expect(routes[0]).toBe('/api/projects/proj_shop/tasks?includeArchived=1');
+    const scenario = SCENARIOS.find((candidate: { id: string }) => candidate.id === 'avatar-chain');
+    expect(String(scenario.run), 'every lookup of the chain\'s tasks goes through findProjectTask/projectTasks').not.toMatch(/\/tasks`\)/);
   });
 
   it('has a scenario for every class the owner asked for, each naming what it would have caught', () => {

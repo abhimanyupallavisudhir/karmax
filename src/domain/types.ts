@@ -2051,7 +2051,7 @@ export interface TaskView {
    * even for a task not currently in the loaded list. Not produced by the workflow.
    */
   notes?: string;
-  /** Its to-do list as the reader sees it (wiki features/task-todos), mirrored
+  /** Its to-do list as the reader sees it (wiki features/task-status), mirrored
    *  from the database; absent while it has never had an item and no Review waits on them. */
   todos?: TodoList;
   /** Its bookmarked messages (wiki features/bookmarks), in conversation order, without
@@ -2196,7 +2196,9 @@ export interface TaskView {
   /** Where the task's computer is (its current cloud world): the provider,
    * whether it is the installation's managed account, the machine's size, and
    * why provider "Any" chose it (wiki features/compute-routing); added by the API. */
-  runsOn?: { provider: string; managed?: boolean; machine?: { cpu?: number; memoryMb?: number; diskGb?: number }; routed?: string };
+  runsOn?: { provider: string; managed?: boolean; machine?: { cpu?: number; memoryMb?: number; diskGb?: number }; routed?: string;
+    /** Why Auto chose its size, when nobody did: "8 GB, from the last 20 tasks" (wiki features/auto-computers). */
+    auto?: string };
   updatedAt: number;
 }
 

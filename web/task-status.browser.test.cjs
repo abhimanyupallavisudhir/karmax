@@ -1,8 +1,12 @@
-// Real browser: a task's to-do card (wiki features/task-todos). Ticking and
-// adding items; once nothing is open and a Review waits on the reader, the
-// card's "All done — Confirm PR" runs the Review's own Confirm: the task's
-// signal for one proposal, each pull request's Approve for several branches;
-// someone else's Review shows "All done" with no button.
+// Real browser: a task's Status card (wiki features/task-status). The Now
+// line; Needs you, Answers, Info and Agent's work, headings only; work by its
+// status; what is new to the reader, marked seen one by one or a section at a
+// time, folded under "N seen", the Archive; ticking a step; the message an
+// item came from, and its "In Status" link back. Once nothing is open and a
+// Review waits on the reader, the card's "All done — Confirm PR" runs the
+// Review's own Confirm: the task's signal for one proposal, each pull
+// request's Approve for several branches; someone else's Review shows "All
+// done" with no button.
 // SCREENSHOT_DIR=<dir> also writes screenshots.
 const { chromium } = require('playwright');
 const fs = require('node:fs');
@@ -10,7 +14,8 @@ const path = require('node:path');
 const assert = require('node:assert/strict');
 const root = __dirname;
 
-const item = (over) => ({ owner: 'agent', done: false, createdBy: 'agent', createdByLabel: 'Agent', createdAt: 1, updatedAt: 1, ...over });
+const item = (over) => ({ section: 'work', owner: over.section === 'you' ? 'you' : 'agent', done: false, createdBy: 'agent', createdByLabel: 'Agent', createdAt: 1, updatedAt: 1, changedAt: 1, ...over });
+const DAY = 24 * 3600 * 1000;
 
 (async () => {
   const browser = await chromium.launch({ args: ['--no-sandbox'] });
@@ -24,20 +29,25 @@ const item = (over) => ({ owner: 'agent', done: false, createdBy: 'agent', creat
     const base = {
       taskId: 't1', num: 1085, title: record.title, workflow: 'software-dev', state: {}, branch: 'tavya/t1', targetBranch: 'master',
       editableParams: [], agents: {}, worldAvailable: true,
-      messages: [{ id: 'm0', role: 'user', text: 'Add the to-do card, and document it', ts: 1 },
-        { id: 'm1', role: 'agent', text: 'On it. I need you to connect the staging DNS first.', ts: 2 }],
+      messages: [{ id: 'm0', role: 'user', text: 'Turn the to-do card into a Status card. Why does the CEO card look old?', ts: Date.now() - 3600000 },
+        { id: 'm1', role: 'agent', text: 'On it. The CEO card is the same component: its items just never showed what changed.', ts: Date.now() - 1800000 }],
     };
-    const doStage = { stage: 'do', status: 'waiting', waitingFor: { kind: 'human', reason: 'input' },
+    const doStage = { stage: 'do', status: 'active', agentTurn: { turnId: 'turn1', role: 'do', state: 'running' },
       actions: [{ name: 'followUp', kind: 'signal', label: 'Send follow-up', enabled: true, args: [{ name: 'text' }] }, { name: 'cancel', kind: 'signal', label: 'Cancel', enabled: true, danger: true }] };
     const reviewStage = { stage: 'review', status: 'waiting', waitingFor: { kind: 'human', audience: ['@creator'] },
       actions: [{ name: 'confirm', kind: 'signal', label: 'Confirm PR', enabled: true }, { name: 'cancel', kind: 'signal', label: 'Cancel', enabled: true, danger: true }],
       checkouts: [{ name: 'karmax', branch: 'tavya/t1', base: 'master', target: 'master', pr: { repo: 'karmax', slug: 'o/karmax', number: 991, url: 'https://github.com/o/karmax/pull/991', state: 'open' } }] };
     let todos = { items: [
-      item({ id: 'dns', title: 'Add the staging DNS record', owner: 'you' }),
-      item({ id: 'card', title: 'Build the to-do card' }),
-      item({ id: 'docs', title: 'Document it in the wiki' }),
-      item({ id: 'plan', title: 'Read the replay wiki page', done: true, doneBy: 'agent', doneByLabel: 'Agent', doneAt: Date.now() - 600000 }),
-    ], reviewsForYou: [] };
+      item({ id: 'dns', title: 'Add the staging DNS record', section: 'you', body: 'At your registrar: `TXT _verify abc`.' }),
+      item({ id: 'why-old', title: 'Why does the CEO card look old?', section: 'answers', body: 'Same component; its items never changed look.', unseen: true, updated: true, from: { messageId: 'm1', at: Date.now() - 1800000 } }),
+      item({ id: 'design', title: 'Status card design', section: 'info', body: 'Now line, four sections.', seenAt: Date.now() - DAY }),
+      item({ id: 'tradeoffs', title: 'Seen is per person', section: 'info', group: 'Trade-offs', unseen: true }),
+      item({ id: 'card', title: 'Status card', status: 'working' }),
+      item({ id: 'deploy', title: 'Deploy to staging', status: 'blocked', note: 'Waits on the DNS record', waitsOn: 'dns' }),
+      item({ id: 'docs', title: 'Document it in the wiki', status: 'todo' }),
+      item({ id: 'replay', title: 'Run the replay tests', status: 'done', done: true, doneBy: 'agent', doneByLabel: 'Agent', doneAt: Date.now() - 600000, unseen: true }),
+      item({ id: 'old', title: 'Read the old to-do code', status: 'done', done: true, seenAt: Date.now() - 20 * DAY, archived: true }),
+    ], reviewsForYou: [], unseen: 3, now: { text: 'Writing the overlay', at: Date.now(), state: 'do/active/' } };
     let stage = doStage;
     let extra = {};
     const view = () => ({ ...base, ...stage, ...extra, todos });
@@ -48,13 +58,15 @@ const item = (over) => ({ owner: 'agent', done: false, createdBy: 'agent', creat
       if (p.startsWith('/api/')) {
         let data = [];
         if (p === '/api/tasks/t1') data = view();
-        else if (p.startsWith('/api/tasks/') && p.includes('/todos')) {
+        else if (p.startsWith('/api/tasks/') && p.includes('/status')) {
           const body = route.request().postData() ? JSON.parse(route.request().postData()) : undefined;
           requests.push({ method, path: p, body });
-          const id = decodeURIComponent(p.split('/todos/')[1] || '');
-          if (method === 'PATCH') Object.assign(todos.items.find((entry) => entry.id === id), body,
+          const id = decodeURIComponent(p.split('/status/')[1] || '');
+          if (id === 'seen') {
+            for (const seen of body.ids) Object.assign(todos.items.find((entry) => entry.id === seen), body.seen === false ? { unseen: true, seenAt: undefined } : { unseen: false, updated: false, seenAt: Date.now() });
+          } else if (method === 'PATCH') Object.assign(todos.items.find((entry) => entry.id === id), body,
             body.done ? { doneBy: 'user:ann', doneByLabel: 'Ann', doneAt: Date.now() } : {});
-          if (method === 'POST') todos.items.push(item({ id: `td_${todos.items.length}`, ...body, createdBy: 'user:ann', createdByLabel: 'Ann', mine: true }));
+          else if (method === 'POST' && !id) todos.items.push(item({ id: `td_${todos.items.length}`, ...body, createdBy: 'user:ann', createdByLabel: 'Ann', mine: true }));
           if (method === 'DELETE') todos.items = todos.items.filter((entry) => entry.id !== id);
           data = {};
         } else if (p.endsWith('/signal')) {
@@ -93,58 +105,83 @@ const item = (over) => ({ owner: 'agent', done: false, createdBy: 'agent', creat
       fs.mkdirSync(process.env.SCREENSHOT_DIR, { recursive: true });
       await target.screenshot({ path: path.join(process.env.SCREENSHOT_DIR, name) });
     };
-    const card = page.locator('#task-todos');
+    const card = page.locator('#task-status');
     await card.waitFor();
 
-    // The card heads the rail: "You" first, then "Agent"; done items folded.
-    assert.match(await page.locator('#tp-rail .rail-inner > :first-child .rail-h').innerText(), /^To-do/);
-    assert.deepEqual(await card.locator('.todo-gh').allInnerTexts(), ['You', 'Agent']);
-    assert.deepEqual(await card.locator('.todo-group .todo-text').allInnerTexts(),
-      ['Add the staging DNS record', 'Build the to-do card', 'Document it in the wiki']);
-    assert.equal(await card.locator('#todo-done-toggle').innerText(), '1 done');
-    assert.equal(await card.locator('.todo-done-list').count(), 0, 'done items are folded');
-    assert.equal(await card.locator('#todo-alldone').count(), 0, 'nothing is done yet');
-    await shot('todo-1-open-items.png', card);
-    await card.locator('#todo-done-toggle').click();
-    await card.locator('.todo-done-list .todo-text', { hasText: 'Read the replay wiki page' }).waitFor();
-    assert.match(await card.locator('.todo-done-list .todo-item').getAttribute('title'), /^Added by Agent · Done by Agent, /);
-    await card.locator('#todo-done-toggle').click();
+    // The card heads the rail: its Now line, then its sections, headings only.
+    assert.match(await page.locator('#tp-rail .rail-inner > :first-child .rail-h').innerText(), /^Status/);
+    assert.equal(await card.locator('.status-now').innerText(), 'Writing the overlay', 'the agent\'s own line, while the task is as it was');
+    assert.equal(await card.locator('.status-now').getAttribute('data-tone'), 'working');
+    assert.equal(await card.locator('.status-new').innerText(), '3');
+    assert.deepEqual(await card.locator('.status-sh > span:first-child').allInnerTexts(), ['Needs you', 'Answers', 'Info', "Agent's work"]);
+    assert.deepEqual(await card.locator('.status-sec[data-section="work"] > .todo-list .todo-text').allInnerTexts(),
+      ['Status card', 'Deploy to staging', 'Document it in the wiki', 'Run the replay tests']);
+    assert.deepEqual(await card.locator('.status-sec[data-section="work"] > .todo-list .status-glyph').evaluateAll((els) => els.map((el) => el.title)),
+      ['Working', 'Blocked', 'Not started', 'Done']);
+    assert.equal(await card.locator('[data-todo-id="deploy"] .status-note').innerText(), 'Waits on the DNS record');
+    assert.equal(await card.locator('[data-todo-id="why-old"] .status-tag.updated').innerText(), 'Updated');
+    assert.equal(await card.locator('.todo-item .todo-md').count(), 0, 'no bodies in the sidebar');
+    // Only what is new to the reader and finished can be seen: not open work, not steps.
+    assert.deepEqual(await card.locator('[data-status-seen]').evaluateAll((els) => els.map((el) => el.dataset.statusSeen)), ['why-old', 'tradeoffs', 'replay']);
+    // Seen ones are folded, the Archive below.
+    assert.equal(await card.locator('[data-status-fold="seen:info"]').innerText(), '1 seen');
+    assert.equal(await card.locator('[data-status-fold="archive"]').innerText(), 'Archive 1');
+    await shot('status-1-card.png', card);
+    await card.locator('[data-status-fold="seen:info"]').click();
+    await card.locator('.todo-done-list .todo-text', { hasText: 'Status card design' }).waitFor();
+    assert.match(await card.locator('.todo-done-list .todo-item').first().getAttribute('title'), /^Added by Agent · Seen /);
+    assert.equal(await card.locator('.todo-done-list .todo-item.done').count(), 1, 'seen items are crossed out');
+    await shot('status-2-seen-fold.png', card);
+    await card.locator('[data-status-fold="seen:info"]').click();
 
-    // Ticking: shown at once, sent as a PATCH.
+    // The message an item came from links to it.
+    const back = page.locator('.msg-status-link[data-status-item="why-old"]');
+    await back.waitFor();
+    assert.equal(await back.innerText(), 'In Status');
+
+    // Mark as seen: one, then a whole section.
+    await card.locator('[data-status-seen="replay"]').click();
+    await page.waitForFunction(() => !document.querySelector('[data-status-seen="replay"]'));
+    assert.deepEqual(requests.at(-1), { method: 'POST', path: '/api/tasks/t1/status/seen', body: { ids: ['replay'], seen: true } });
+    await card.locator('[data-status-seen-all="info"]').click();
+    await page.waitForFunction(() => !document.querySelector('[data-status-seen-all="info"]'));
+    assert.deepEqual(requests.at(-1), { method: 'POST', path: '/api/tasks/t1/status/seen', body: { ids: ['tradeoffs'], seen: true } });
+    assert.equal(await card.locator('[data-status-fold="seen:info"]').innerText(), '2 seen');
+
+    // Ticking a step: shown at once, sent as a PATCH.
     await card.locator('[data-todo-tick="dns"]').click();
-    await page.waitForFunction(() => !document.querySelector('#task-todos .todo-group[data-owner="you"]'));
-    assert.deepEqual(requests.at(-1), { method: 'PATCH', path: '/api/tasks/t1/todos/dns', body: { done: true } });
-    assert.equal(await card.locator('#todo-done-toggle').innerText(), '2 done');
+    await page.waitForFunction(() => document.querySelector('#task-status [data-status-fold="seen:you"]')?.textContent === '1 done');
+    assert.deepEqual(requests.at(-1), { method: 'PATCH', path: '/api/tasks/t1/status/dns', body: { done: true } });
 
-    // Adding: + opens one row; Enter saves and keeps it open for the next; the owner chip switches who does it.
+    // + opens the whole card with a new item's fields, for the agent's work by default.
     await card.locator('#todo-plus').click();
-    const input = card.locator('#todo-new');
-    await input.waitFor();
-    assert.equal(await page.evaluate(() => document.activeElement?.id), 'todo-new');
-    await input.fill('Check the staging site');
-    await card.locator('#todo-owner').click();
-    await page.waitForFunction(() => document.getElementById('todo-owner')?.textContent === 'You');
-    assert.equal(await page.evaluate(() => document.activeElement?.id), 'todo-new', 'the caret is back in the field');
-    assert.equal(await card.locator('#todo-new').inputValue(), 'Check the staging site', 'switching owner keeps the text');
-    await card.locator('#todo-new').press('Enter');
-    await page.waitForFunction(() => /Check the staging site/.test(document.querySelector('#task-todos .todo-group[data-owner="you"]')?.textContent || ''));
-    assert.deepEqual(requests.at(-1), { method: 'POST', path: '/api/tasks/t1/todos', body: { title: 'Check the staging site', owner: 'you' } });
-    assert.equal(await card.locator('#todo-new').inputValue(), '');
-    await card.locator('#todo-new').press('Escape');
-    await card.locator('#todo-new').waitFor({ state: 'detached' });
-    // One's own item can be deleted (in the overlay); the agent's cannot.
-    await card.locator('[data-todo-open]', { hasText: 'Check the staging site' }).click();
-    const overlay = page.locator('#todo-overlay');
-    await overlay.waitFor();
+    const overlay = page.locator('#status-overlay');
+    await overlay.locator('[data-todo-editor="add"] [data-todo-field="title"]').waitFor();
+    assert.equal(await overlay.locator('[data-todo-add-section]').innerText(), "Agent's work");
+    await overlay.locator('[data-todo-add-section]').click();
+    await page.waitForFunction(() => document.querySelector('[data-todo-add-section]')?.textContent === 'Info');
+    await overlay.locator('[data-todo-editor="add"] [data-todo-field="title"]').fill('Check the staging site');
+    await overlay.locator('[data-todo-editor="add"] [data-todo-field="title"]').press('Enter');
+    await page.waitForFunction(() => /Check the staging site/.test(document.querySelector('#task-status .status-sec[data-section="info"]')?.textContent || ''));
+    assert.deepEqual(requests.at(-1), { method: 'POST', path: '/api/tasks/t1/status', body: { title: 'Check the staging site', section: 'info' } });
+    // One's own item can be deleted; the agent's cannot.
+    await overlay.locator('[data-todo-toggle]', { hasText: 'Check the staging site' }).click();
     assert.equal(await overlay.locator('[data-todo-delete]').count(), 1);
     await overlay.locator('[data-todo-delete]').click();
-    await page.waitForFunction(() => !/Check the staging site/.test(document.querySelector('#task-todos')?.textContent || ''));
+    await page.waitForFunction(() => !/Check the staging site/.test(document.querySelector('#task-status')?.textContent || ''));
     assert.equal(requests.at(-1).method, 'DELETE');
     await page.keyboard.press('Escape');
     await overlay.waitFor({ state: 'detached' });
 
+    // The Now line says the task's state once it is no longer what the agent wrote it in.
+    stage = { ...doStage, status: 'waiting', agentTurn: undefined, waitingFor: { kind: 'job', summary: 'Waiting for tests until 15:20' } };
+    await refresh();
+    await page.waitForFunction(() => document.querySelector('#task-status .status-now')?.textContent.trim() === 'Waiting for tests until 15:20');
+    stage = doStage;
+    await refresh();
+
     // The agent finishes; the task waits on this person's Review: one PR.
-    for (const entry of todos.items) Object.assign(entry, { done: true, doneByLabel: entry.doneByLabel || 'Agent' });
+    for (const entry of todos.items) Object.assign(entry, entry.section === 'work' ? { status: 'done', done: true, doneByLabel: entry.doneByLabel || 'Agent' } : entry.section === 'you' ? { done: true } : {});
     stage = reviewStage;
     todos = { ...todos, reviewsForYou: ['t1'] };
     await refresh();
@@ -152,8 +189,7 @@ const item = (over) => ({ owner: 'agent', done: false, createdBy: 'agent', creat
     await confirm.waitFor();
     assert.equal(await confirm.innerText(), 'Confirm PR');
     assert.match(await card.locator('#todo-alldone').innerText(), /All done/);
-    assert.equal(await card.locator('.todo-group').count(), 0);
-    await shot('todo-2-all-done-one-pr.png', card);
+    await shot('status-3-all-done-one-pr.png', card);
     await confirm.click();
     await page.waitForFunction(() => document.querySelector('.toast')?.textContent?.includes('Confirmed'));
     assert.deepEqual(requests.filter((r) => r.path.endsWith('/signal')), [{ method: 'POST', path: '/api/tasks/t1/signal', body: { signal: 'confirm' } }],
@@ -166,7 +202,7 @@ const item = (over) => ({ owner: 'agent', done: false, createdBy: 'agent', creat
     await page.waitForFunction(() => !document.querySelector('#todo-confirm'));
     assert.equal((await card.locator('#todo-alldone').innerText()).trim(), 'All done');
     assert.equal(await card.locator('.todo-alldone-text').getAttribute('title'), 'Reviewer is deciding');
-    await shot('todo-4-all-done-someone-else.png', card);
+    await shot('status-5-all-done-someone-else.png', card);
 
     // Several branches: the task's own proposal and two pull requests of their own.
     const branchPr = (id, checkout, number, lastView) => ({ id, title: `${checkout}: To-do card`, workflow: 'software-dev', lastView,
@@ -188,7 +224,7 @@ const item = (over) => ({ owner: 'agent', done: false, createdBy: 'agent', creat
     await card.locator('#todo-prs').waitFor();
     assert.deepEqual(await card.locator('.todo-pr-name').allInnerTexts(), ['karmax', 'panagent', 'wiki']);
     assert.equal(await card.locator('[data-todo-confirm-one]').count(), 3);
-    await shot('todo-3-all-done-several-prs.png', card);
+    await shot('status-4-all-done-several-prs.png', card);
     // One pull request on its own: its own Approve.
     await card.locator('[data-todo-confirm-one="pr-wiki"]').click();
     await page.waitForFunction(() => !document.querySelector('[data-todo-target="pr-wiki"]'));
@@ -209,6 +245,6 @@ const item = (over) => ({ owner: 'agent', done: false, createdBy: 'agent', creat
     assert.equal(await card.locator('[data-todo-target="pr-wiki"] .chip').innerText(), 'Blocked');
 
     assert.deepEqual(errors, []);
-    console.log('task to-do card browser test: ok');
+    console.log('task Status card browser test: ok');
   } finally { await browser.close(); }
 })().catch((error) => { console.error(error); process.exit(1); });

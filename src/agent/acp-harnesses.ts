@@ -131,7 +131,7 @@ export const ANTIGRAVITY_TOOL_BYTES = 36_000;
 
 /** After the turn-local controls, the platform tools a harness with a small
  * budget gets first; `platform_request` reaches every other operation. */
-const ESSENTIAL_PLATFORM_TOOLS = ['platform_request', 'notify', 'escalate_to_human', 'escalate', 'update_todo', 'update_notes',
+const ESSENTIAL_PLATFORM_TOOLS = ['platform_request', 'notify', 'escalate_to_human', 'escalate', 'update_status', 'update_notes',
   'message_agent', 'find_task', 'get_task', 'list_tasks', 'read_wiki', 'search_wiki', 'my_authorization',
   'request_permission', 'list_connections', 'search_connection_tools', 'execute_connection_tool', 'request_connection'];
 

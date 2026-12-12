@@ -18,7 +18,7 @@ import { TODO_TITLE_SPLIT, splitTodoText } from '../src/domain/todos.js';
 import { WorldRegistry } from '../src/world/registry.js';
 
 /**
- * To-do v2 (wiki features/task-todos): items with a title and a markdown
+ * To-do v2 (wiki features/task-status): items with a title and a markdown
  * body, and — derived from the asks themselves, never copied — every form,
  * question and request the task waits on from people, as "You" items, each
  * shown as decidable only to whoever may decide it.
@@ -113,18 +113,19 @@ describe('forms and questions become "You" items by themselves', () => {
 
 describe('what agents are told', () => {
   it('asks with a form, never with a "you" item; a "you" item is a step outside tavya, with a body', () => {
-    expect(TODO_GUIDE).toContain('Never add a "you" item to ask for input');
+    expect(TODO_GUIDE).toContain('Never use it to ask for input');
     expect(TODO_GUIDE).toContain('a form in your message, or pause with needs_input');
-    expect(TODO_GUIDE).toContain('is listed under "You" by itself and ticks itself when answered');
-    expect(TODO_GUIDE).toContain('Add a "you" item only for a step a person must take outside');
+    expect(TODO_GUIDE).toContain('appear under Needs you by themselves and tick themselves when answered');
+    expect(TODO_GUIDE).toContain('only a step a person must take outside');
     expect(TODO_GUIDE).toContain('with a body saying exactly how');
     expect(TODO_GUIDE).not.toMatch(/add a "you" item as well as asking/);
     const task = { taskId: 't', projectId: 'p', title: 'T', prompt: 'p', project: {} } as any;
     const world = { kind: 'worktree', path: '/w', root: '/w', branch: 'b', base: 'main', handle: { id: 'w' } } as any;
     expect(assemblePrompt({ profile: { id: 'p', name: 'p', provider: 'claude', role: 'do', capabilities: [] } as any, role: 'do', task, world }))
-      .toContain('Never add a "you" item to ask for input');
-    const owner = JSON.stringify(TOOL_SCHEMAS.find((tool) => tool.name === 'update_todo'));
-    expect(owner).toContain('never a question: ask those with a form or pause with needs_input');
+      .toContain('Never use it to ask for input');
+    const tool = JSON.stringify(TOOL_SCHEMAS.find((candidate) => candidate.name === 'update_status'));
+    expect(tool).toContain('only a step a person must take outside tavya, with a body saying exactly how');
+    expect(tool).toContain('never a question');
   });
 
   it('refuses an agent\'s "you" item without a body saying how; a person\'s is theirs to word', async () => {
@@ -145,7 +146,7 @@ describe('titles, bodies and order', () => {
     const body = '- one\n- two\n\n```sh\nnpm test\n```\n<script>alert(1)</script>';
     const { item } = await f.api.addTodo(owner, f.task.id, { title: 'Also run the tests', body });
     expect(item).toMatchObject({ title: 'Also run the tests', body });
-    expect(await f.api.takeTodoNotice(f.task.id)).toBe(`To-do list changes since your last turn:\n- Ann added "Also run the tests" (agent, id ${item.id})\n  - one\n  - two\n  \n  \`\`\`sh\n  npm test\n  \`\`\`\n  <script>alert(1)</script>`);
+    expect(await f.api.takeTodoNotice(f.task.id)).toBe(`Status card changes since your last turn:\n- Ann added "Also run the tests" (Agent's work, id ${item.id}, Not started)\n  - one\n  - two\n  \n  \`\`\`sh\n  npm test\n  \`\`\`\n  <script>alert(1)</script>`);
     expect(await f.api.updateTodo(owner, f.task.id, item.id, { body: '' })).not.toHaveProperty('body');
     await expect(f.api.updateTodo(owner, f.task.id, item.id, { title: 'x'.repeat(121) })).rejects.toThrow(/at most 120/);
   });
@@ -159,7 +160,7 @@ describe('titles, bodies and order', () => {
     // A new item goes last; a fresh read keeps the order.
     await f.api.addTodo(f.agentToken, f.task.id, { id: 'd', title: 'D' });
     expect((await f.api.listTodos(owner, f.task.id)).items.map((item) => item.id)).toEqual(['c', 'a', 'b', 'd']);
-    await expect(f.api.orderTodos(owner, f.task.id, ['nope'])).rejects.toThrow(/no to-do item nope/);
+    await expect(f.api.orderTodos(owner, f.task.id, ['nope'])).rejects.toThrow(/no Status item nope/);
     await expect(f.api.orderTodos(owner, f.task.id, ['form:a1:0'])).rejects.toThrow(/keeps its place/);
     const audit = (await f.store.db.prepare("SELECT detail FROM audit_log WHERE action='todo.reordered'").all()) as any[];
     expect(JSON.parse(audit[0].detail)).toMatchObject({ taskId: f.task.id, order: ['c', 'a'], by: 'user:owner' });

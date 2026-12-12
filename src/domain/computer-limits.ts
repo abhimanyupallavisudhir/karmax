@@ -109,7 +109,18 @@ interface ProviderFacts {
   /** Its disk grows only when the machine next starts (Agent37 reboots a
    * machine it resizes), never under a working agent. */
   diskGrowsAtStart?: boolean;
+  /** What size of machine a ready image (wiki features/ready-images) can start:
+   * by default only one exactly like the machine it was taken from. */
+  imageFit?: ReadyImageFit;
 }
+
+/**
+ * How a ready image's size must match a new world's machine. `exact`: the
+ * same CPU, memory and disk (E2B keeps a snapshot at its sandbox's size).
+ * `disk-floor`: any CPU and memory, a disk at least the image's (Agent37 starts
+ * an instance from a snapshot at any shape, its disk only larger).
+ */
+export type ReadyImageFit = 'exact' | 'disk-floor';
 
 /** Options beyond size that a provider may or may not offer. */
 export interface ComputerFeatures {
@@ -146,7 +157,7 @@ const PROVIDERS: Record<string, ProviderFacts> = {
   agent37: { label: 'Agent37', defaults: { cpu: 2, memoryMb: 4096, diskGb: 20 }, limits: { cpu: 8, memoryMb: 65_536, diskGb: 100 }, features: VM_FEATURES,
     price: { cpuHour: 2 / 730, gbHour: 1.75 / 730, diskGbMonth: 0.09 }, sizes: AGENT37_SIZES, wakeSeconds: 10,
     region: (config) => { const region = config.region ?? 'eu'; return region === 'eu' || region === 'us' ? region : undefined; },
-    parked: { machine: false, disk: true }, diskGrowsAtStart: true },
+    parked: { machine: false, disk: true }, diskGrowsAtStart: true, imageFit: 'disk-floor' },
   // Measured 2026-10-10: the default template has 22 GB of disk. Until the
   // account is asked, offer only what every account has. E2B's cloud runs in
   // the US; its disk costs nothing extra.
@@ -276,6 +287,11 @@ export function accountDiskGb(provider: string, diskGb: number | undefined): num
 /** Whether a world's disk grows only at its machine's next start, not while it runs. */
 export function diskGrowsAtStart(provider: string): boolean {
   return PROVIDERS[provider]?.diskGrowsAtStart === true;
+}
+
+/** How a provider's ready image must match a new world's machine (ReadyImageFit). */
+export function readyImageFit(provider: string): ReadyImageFit {
+  return PROVIDERS[provider]?.imageFit ?? 'exact';
 }
 
 /** Typical wake time, in seconds. */

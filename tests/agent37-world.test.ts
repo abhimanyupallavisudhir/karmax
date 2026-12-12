@@ -11,6 +11,12 @@ import type { ResolvedWorldProviderConnection } from '../src/world/connections.j
 import type { ProviderUsageEvent, WorldHandle } from '../src/world/types.js';
 import { serviceHomeLabel } from '../src/world/services.js';
 import { FakeAgent37 } from './helpers/fake-agent37.js';
+import { execFileSync } from 'node:child_process';
+import { ensureIdentity, gitOrThrow } from '../src/world/git.js';
+import { VM_BOOT_SCRIPT, VM_ETC, bootFilesScript, machineIdentityScript } from '../src/world/vm/provision.js';
+import { generateSshKeyPair } from '../src/world/vm/ssh.js';
+import { ReadyImageUnusable } from '../src/world/types.js';
+import { readyImageName } from '../src/domain/ready-image.js';
 import { sshdAvailable } from './helpers/local-sshd.js';
 
 const connection = (token: string, region?: string): ResolvedWorldProviderConnection => ({ organizationId: 'org_a', provider: 'agent37', apiKey: token,
@@ -61,12 +67,49 @@ describe('Agent37 sizes, prices and keys', () => {
     expect(diskGrowsAtStart('fly')).toBe(false);
   });
 
+  it('names ready images as Agent37 template names must be (lowercase, hyphens, ≤ 63, a letter first)', () => {
+    for (const home of ['91ed573c737e', 'live-ABC_123', 'x'])
+      expect(readyImageName(home, 'rimg_0123456789abcdef')).toMatch(/^[a-z][a-z0-9-]{1,62}$/);
+  });
+
   it('derives one tunnel key per workspace from its API key, with nothing stored', () => {
     const a = agent37AccessKey('sk_live_a');
     expect(agent37AccessKey('sk_live_a').publicKey).toBe(a.publicKey);
     expect(agent37AccessKey(' sk_live_a\n').publicKey).toBe(a.publicKey);
     expect(agent37AccessKey('sk_live_b').publicKey).not.toBe(a.publicKey);
     expect(a.publicKey).toMatch(/^ssh-ed25519 AAAA\S+ tavya$/);
+  });
+
+  it('re-keys a machine made from an image at its first boot: nothing of the builder’s identity survives', () => {
+    // The real boot files and identity script, run on a copy of a builder's root (paths moved under a temp dir).
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'a37-rekey-'));
+    try {
+      const builder = { host: generateSshKeyPair('karmax-host'), client: generateSshKeyPair('karmax-builder') };
+      const world = { host: generateSshKeyPair('karmax-host'), client: generateSshKeyPair('karmax-task') };
+      const at = (file: string) => path.join(root, file);
+      fs.mkdirSync(at(VM_ETC), { recursive: true });
+      fs.mkdirSync(at('/etc/ssh'), { recursive: true });
+      fs.writeFileSync(at(`${VM_ETC}/ssh_host_ed25519_key`), builder.host.privateKey);
+      fs.writeFileSync(at(`${VM_ETC}/authorized_keys`), `${builder.client.publicKey}\n`);
+      fs.writeFileSync(at('/etc/ssh/ssh_host_ed25519_key'), 'the builder’s OpenSSH host key');
+      fs.writeFileSync(at('/etc/machine-id'), 'b'.repeat(32));
+      const moved = (script: string) => script.replaceAll(VM_ETC, at(VM_ETC)).replaceAll(path.posix.dirname(VM_BOOT_SCRIPT), at(path.posix.dirname(VM_BOOT_SCRIPT)));
+      execFileSync('sh', ['-ec', `${moved(bootFilesScript({ hostPrivateKey: world.host.privateKey, authorizedKey: world.client.publicKey }))}\n${machineIdentityScript(root)}`]);
+      expect(fs.readFileSync(at(`${VM_ETC}/ssh_host_ed25519_key`), 'utf8')).toBe(world.host.privateKey);
+      expect(fs.readFileSync(at(`${VM_ETC}/authorized_keys`), 'utf8')).toBe(`${world.client.publicKey}\n`);
+      expect(fs.readFileSync(at('/etc/ssh/ssh_host_ed25519_key'), 'utf8')).not.toContain('builder');
+      expect(fs.readFileSync(at('/etc/ssh/ssh_host_ed25519_key'), 'utf8')).toContain('OPENSSH PRIVATE KEY');
+      expect(fs.readFileSync(at('/etc/machine-id'), 'utf8')).toMatch(/^[0-9a-f]{32}\n$/);
+      expect(fs.readFileSync(at('/etc/machine-id'), 'utf8')).not.toContain('b'.repeat(32));
+      // Docker images ship an empty machine id: it stays empty (nothing to replace), and the script is idempotent.
+      fs.writeFileSync(at('/etc/machine-id'), '');
+      execFileSync('sh', ['-ec', machineIdentityScript(root)]);
+      expect(fs.readFileSync(at('/etc/machine-id'), 'utf8')).toBe('');
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+    // Only a new machine's first boot runs it; every boot writes karmax's keys.
+    const keys = { hostPrivateKey: 'HOST', authorizedKey: 'ssh-ed25519 AAAA world' };
+    expect(agent37BootScript(keys, 2222, { first: true })).toContain(machineIdentityScript());
+    expect(agent37BootScript(keys)).not.toContain('machine-id');
   });
 
   it('boots karmax’s own sshd, gives the VM user Docker and checks sshd answers', () => {
@@ -303,6 +346,123 @@ describe.skipIf(!sshdAvailable)('Agent37 worlds (fake Sandbox API, real tunnel a
       expect.objectContaining({ id: `${b}:${day(2)}:rest`, taskId: 'task_none', organizationId: 'org_b', activeMs: 180_000, costMicros: micros(3) }),
       expect.objectContaining({ id: `${b}:${day(2)}:disk:rest`, kind: 'disk', costMicros: 1_000 }),
     ]);
+  });
+
+  describe('ready images (wiki features/ready-images)', () => {
+    const SOURCE = 'git@example:remote.git';
+    /** A Git origin the "machine" reaches as `git@example:` (Git's insteadOf, in every session). */
+    async function origin() {
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), 'a37-origin-'));
+      const source = path.join(root, 'source');
+      fs.mkdirSync(source);
+      await gitOrThrow(source, ['init', '-q', '-b', 'main']);
+      await ensureIdentity(source);
+      fs.writeFileSync(path.join(source, '.gitignore'), 'node_modules/\n');
+      fs.writeFileSync(path.join(source, 'package-lock.json'), '{}\n');
+      await gitOrThrow(source, ['add', '-A']);
+      await gitOrThrow(source, ['commit', '-qm', 'base']);
+      const remote = path.join(root, 'remote.git');
+      await gitOrThrow(root, ['clone', '-q', '--bare', source, remote]);
+      agent37.sessionEnv = { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: `url.file://${root}/.insteadOf`, GIT_CONFIG_VALUE_0: 'git@example:' };
+      const commit = async (file: string, content: string) => {
+        fs.writeFileSync(path.join(source, file), content);
+        await gitOrThrow(source, ['add', '-A']);
+        await gitOrThrow(source, ['commit', '-qm', file]);
+        await gitOrThrow(source, ['push', '-q', remote, 'main']);
+      };
+      return { root, commit };
+    }
+    /** A provider whose provisioning stamp is on the machine's root, as on Agent37 (it is saved with the image). */
+    function imageProvider() {
+      const log = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'a37-provisions-')), 'log');
+      const stamp = path.join(agent37.machine, 'provisioned');
+      const imaging = new VmWorldProvider(new Agent37Driver(agent37.options()), async () => connection(agent37.token), undefined, {
+        user: os.userInfo().username, home: agent37.home, reconnectDelaysMs: [10, 10], connectTimeoutMs: 5_000,
+        provision: { stamp, script: `echo once >> ${log}; touch ${stamp}`, sudo: false },
+      });
+      return { imaging, provisions: () => fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n').length : 0 };
+    }
+
+    it('saves a world as a revision-pinned template, and starts a world of another shape from it: files kept, fetched not cloned, provisioning skipped', async () => {
+      const git = await origin();
+      const { imaging, provisions } = imageProvider();
+      const builder = await imaging.create({ taskId: 'ready-image-rimg_1', base: 'main', repo: SOURCE, generation: 1, organizationId: 'org_a',
+        resources: { cpu: 2, memoryMb: 4096, diskGb: 20 } });
+      const checkout = builder.handle.repos![0]!.root;
+      await builder.exec('sh', ['-c', 'mkdir -p node_modules/left-pad && echo installed > node_modules/left-pad/index.js'], { cwd: checkout });
+      await builder.exec('sh', ['-c', `git checkout -q --detach && git branch -qD ${builder.handle.repos![0]!.branch}`], { cwd: checkout });
+      expect(provisions()).toBe(1);
+      agent37.savingReads = 2;
+      const captured = await imaging.captureImage!(builder, 'tavya-ready-test-rimg1');
+      expect(captured).toEqual({ ref: 'tavya-ready-test-rimg1@1' });
+      // Saved from the running machine, its disks flushed first; ready before the builder may go.
+      expect(agent37.requests.filter((request) => request.path.includes('/snapshot')).map((request) => request.body))
+        .toEqual([{ name: 'tavya-ready-test-rimg1', description: expect.any(String) }]);
+      expect(agent37.templates.get('tavya-ready-test-rimg1')?.status).toBe('ready');
+      await builder.destroy();
+      await git.commit('README.md', 'a commit after the image\n');
+
+      const before = agent37.boots();
+      const world = await imaging.create({ taskId: 'task_from_image', base: 'main', repo: SOURCE, generation: 1, organizationId: 'org_a',
+        resources: { cpu: 4, memoryMb: 16_384, diskGb: 30 }, environment: { snapshot: captured.ref },
+        readyImage: { repos: [{ source: SOURCE, root: checkout }] } });
+      const created = agent37.requests.filter((request) => request.method === 'POST' && request.path === '/instances').at(-1)!.body;
+      expect(created).toMatchObject({ template: 'tavya-ready-test-rimg1@1', type: 'vm', region: 'eu', resources: { cpu: 4, memory: 16, disk: 30 } });
+      expect(agent37.boots()).toBe(before + 1);
+      expect(provisions()).toBe(1); // the stamp came with the image
+      expect(world.handle.meta?.reprovisioned).toBeUndefined();
+      const repo = world.handle.repos![0]!;
+      expect(repo).toMatchObject({ root: checkout, branch: 'tavya/task_from_image', fetchedCommits: 1 });
+      expect((await world.exec('cat', ['node_modules/left-pad/index.js'], { cwd: checkout })).stdout).toBe('installed\n');
+      expect((await world.exec('cat', ['README.md'], { cwd: checkout })).stdout).toBe('a commit after the image\n');
+      // Its own keys only: the boot rewrote what the image held of the builder's.
+      const sealed = (handle: WorldHandle) => JSON.parse(Buffer.from(handle.sealedProviderRef!.slice(5), 'base64url').toString('utf8'));
+      expect(fs.readFileSync(path.join(agent37.machine, 'authorized_keys'), 'utf8')).toBe(`${sealed(world.handle).clientKey}\n`);
+      expect(sealed(world.handle).clientKey).not.toBe(sealed(builder.handle).clientKey);
+      expect(sealed(world.handle).hostKey).not.toBe(sealed(builder.handle).hostKey);
+      fs.rmSync(git.root, { recursive: true, force: true });
+    });
+
+    it('lists and deletes the templates it named; a template saved as failed is no image', async () => {
+      const { imaging } = imageProvider();
+      const world = await imaging.create({ taskId: 'ready-image-rimg_2', base: 'main', generation: 1, organizationId: 'org_a' });
+      await imaging.captureImage!(world, 'tavya-ready-test-rimg2');
+      expect(await imaging.listImages!('tavya-ready-test-', 'org_a')).toEqual([{ ref: 'tavya-ready-test-rimg2', name: 'tavya-ready-test-rimg2' }]);
+      expect(await imaging.listImages!('tavya-ready-other-', 'org_a')).toEqual([]);
+      await imaging.deleteImage!('tavya-ready-test-rimg2@1', 'org_a');
+      expect(agent37.templates.size).toBe(0);
+      await imaging.deleteImage!('tavya-ready-test-rimg2@1', 'org_a'); // already gone
+      agent37.failSnapshot = true;
+      await expect(imaging.captureImage!(world, 'tavya-ready-test-rimg3')).rejects.toThrow(/could not save the snapshot/);
+    });
+
+    it('fails a world from a template that is gone, or with a smaller disk, leaving nothing behind, so it is made afresh', async () => {
+      const { imaging } = imageProvider();
+      const spec = { taskId: 'task_gone', base: 'main', generation: 1, organizationId: 'org_a', readyImage: { repos: [] } };
+      await expect(imaging.create({ ...spec, environment: { snapshot: 'tavya-ready-test-gone@1' } })).rejects.toThrow(/Unknown template "tavya-ready-test-gone"/);
+      const builder = await imaging.create({ taskId: 'ready-image-rimg_4', base: 'main', generation: 1, organizationId: 'org_a', resources: { diskGb: 40 } });
+      const { ref } = await imaging.captureImage!(builder, 'tavya-ready-test-rimg4');
+      await expect(imaging.create({ ...spec, resources: { diskGb: 30 }, environment: { snapshot: ref } })).rejects.toThrow(/disk must be at least 40 GB/);
+      expect([...agent37.instances.values()].filter((instance) => instance.status !== 'deleted').map((instance) => instance.name))
+        .toEqual([builder.handle && expect.any(String)]);
+      // No image named: nothing to start from.
+      await expect(imaging.create({ ...spec })).rejects.toBeInstanceOf(ReadyImageUnusable);
+      // A cloud whose driver keeps no images offers none.
+      expect(new VmWorldProvider({ ...new Agent37Driver(agent37.options()), captureImage: undefined } as any, async () => connection(agent37.token)).captureImage)
+        .toBeUndefined();
+    });
+
+    it('provisions a machine whose image predates tavya’s provisioning, and says so (a new image is due)', async () => {
+      const { imaging, provisions } = imageProvider();
+      const builder = await imaging.create({ taskId: 'ready-image-rimg_5', base: 'main', generation: 1, organizationId: 'org_a' });
+      fs.rmSync(path.join(agent37.machine, 'provisioned')); // as if provisioning changed since
+      const { ref } = await imaging.captureImage!(builder, 'tavya-ready-test-rimg5');
+      await builder.destroy();
+      const world = await imaging.create({ taskId: 'task_stale', base: 'main', generation: 1, organizationId: 'org_a',
+        environment: { snapshot: ref }, readyImage: { repos: [] } });
+      expect(provisions()).toBe(2);
+      expect(world.handle.meta?.reprovisioned).toBe(true);
+    });
   });
 
   it('checks a connection without making anything, and says when the wallet is empty', async () => {

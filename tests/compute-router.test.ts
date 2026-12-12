@@ -22,6 +22,8 @@ import { flyComputeDollarsPerSecond, flyGuest, flyVolumeDollarsPerSecond } from 
 import { LocalObjectStore } from '../src/store/objects.js';
 import { StorageLocationService } from '../src/store/storage-locations.js';
 import { taskProvider } from '../src/world/task-provider.js';
+import { recordWorldUsage } from '../src/store/world-usage.js';
+import { storeBackends } from './helpers/store-backends.js';
 import { WorldRegistry } from '../src/world/registry.js';
 import { RunnerPoolService } from '../src/world/runners.js';
 import { makeCoreActivities } from '../src/activities/core.js';
@@ -86,6 +88,16 @@ describe('the rule', () => {
     const route = rankComputeOptions({ reachesTavya: "this project's data" }, [basic, option('e2b', 'managed')]);
     expect(route.candidates.map((candidate) => candidate.provider)).toEqual(['e2b']);
     expect(route.rejected).toEqual([{ provider: 'daytona', funding: 'own', reason: "basic internet can't reach tavya" }]);
+  });
+
+  it('never passes an account over for a size Auto chose: it gives its most, and the candidate says so', () => {
+    const e2b = option('e2b', 'own', { limits: { cpu: 8, memoryMb: 8192, diskGb: 22 } });
+    const route = rankComputeOptions({ cpu: 2, memoryMb: 4096, diskGb: 50, auto: ['cpu', 'memoryMb', 'diskGb'] }, [e2b]);
+    expect(route.rejected).toEqual([]);
+    expect(route.candidates).toEqual([expect.objectContaining({ provider: 'e2b', size: { diskGb: 22 } })]);
+    // A disk someone set is judged as asked.
+    expect(rankComputeOptions({ diskGb: 50, auto: ['cpu', 'memoryMb'] }, [e2b]).rejected)
+      .toEqual([{ provider: 'e2b', funding: 'own', reason: 'at most 22 GB disk' }]);
   });
 
   it('keeps only accounts that can give the machine, and says why the others cannot', () => {
@@ -678,3 +690,82 @@ function fakeServiceAccount() {
   return { type: 'service_account', project_id: 'p', client_email: 'sa@p.iam.gserviceaccount.com',
     private_key: privateKey.export({ type: 'pkcs8', format: 'pem' }) };
 }
+
+// Rehearse upgrade run 47380394492 (#1202, #1210): the rehearsal's
+// organization has one E2B account, whose stand-in sandboxes see the runner's
+// whole disk, so its first task recorded tens of GB of disk; Auto gave the
+// second more than E2B's 22 GB, and "Any" stopped it in Setup for a person:
+// "No computer this organization can use fits this task: E2B: at most 22 GB
+// disk". A size Auto chose — one nobody set — must never make a task unfit.
+describe.each(storeBackends)('Auto sizes within the account a task runs on ($name)', ({ open }) => {
+  async function activities(options: { hetzner?: boolean; load?: number } = {}) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-auto-route-'));
+    const store = await open({ hosted: true });
+    cleanups.push(async () => { await store.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+    const connections = new WorldProviderConnectionService(store, new CredentialBroker(new Vault(path.join(dir, 'vault'))), probes);
+    const organization = await store.createOrganization({ name: 'Rehearsal', ownerUserId: 'owner' });
+    await store.setOrganizationPlan(organization.id, 'team');
+    // Its own E2B account, as PUT /api/organizations/:id/world-providers/e2b makes it.
+    await connections.save({ organizationId: organization.id, provider: 'e2b', apiKey: 'e2b_own' });
+    if (options.hetzner)
+      await connections.save({ organizationId: MANAGED_COMPUTE, provider: 'hetzner', apiKey: 'h', config: { limits: { cpu: 4, memoryMb: 8192, diskGb: 200 } } });
+    const project = await store.createProject('Seed', { worldProvider: 'any' }, organization.id);
+    // Six measured tasks, each with 40 GB on its disk: 50 GB with headroom.
+    for (let i = 0; i < 6; i++)
+      await recordWorldUsage(store.db, { taskId: `task_seed_${i}`, generation: 1, projectId: project.id, provider: 'e2b',
+        machine: { cpu: 2, memoryMb: 4096 }, memoryMb: 1000, diskMb: 40 * 1024, ...(options.load ? { load: options.load } : {}),
+        at: Date.now() - (i + 1) * 60_000 });
+    const e2b = { made: [] as string[], specs: [] as any[], full: undefined as string | undefined };
+    const hetzner = { made: [] as string[], specs: [] as any[], full: undefined as string | undefined };
+    const worlds = new WorldRegistry();
+    worlds.register(fakeProvider('e2b', e2b));
+    worlds.register(fakeProvider('hetzner', hetzner));
+    const core = makeCoreActivities({ store, worlds, adapters: new Map(), profiles: new ProfileResolver(store, 'mock'),
+      contentDir: path.join(dir, 'content'), providerConnections: connections, runners: new RunnerPoolService(store, connections) } as any);
+    const task = async (computer: Record<string, unknown>) => (await store.createTask({ projectId: project.id, title: 'T',
+      workflow: 'software-dev', workflowVersion: '1.0.0', params: { prompt: 'T', computer } as any })).id;
+    const events = async (taskId: string, type: string) => (await store.eventsSince(taskId, 0)).filter((event) => event.type === type);
+    return { store, connections, organization, project, core, e2b, hetzner, task, events };
+  }
+
+  it('gives a disk history asks more of than the only account allows that account\'s most, on Any and on E2B named', async () => {
+    const a = await activities();
+    for (const provider of [ANY_PROVIDER, 'e2b']) {
+      const taskId = await a.task({ provider });
+      const handle = await a.core.createWorld({ taskId, base: 'main', kind: provider });
+      expect(handle.kind).toBe('e2b');
+      expect(a.e2b.specs.at(-1).resources).toMatchObject({ diskGb: 22 });
+      const reason = '2 GB, from the last 6 tasks; 22 GB disk, the most this account allows';
+      expect(handle.meta?.autoSize).toEqual({ dimensions: ['cpu', 'memoryMb', 'diskGb'], reason, basis: 6 });
+      expect(handle.meta?.computer).toMatchObject({ diskGb: 22 });
+      expect((await a.events(taskId, 'world.auto-sized'))[0]?.payload).toMatchObject({ reason, machine: { diskGb: 22 } });
+    }
+    expect(a.e2b.made).toHaveLength(2);
+  });
+
+  it('still refuses a disk a person set, with the message it always had', async () => {
+    const a = await activities();
+    const taskId = await a.task({ provider: ANY_PROVIDER, diskGb: 30 });
+    const failure = await a.core.createWorld({ taskId, base: 'main', kind: ANY_PROVIDER }).catch((error) => error);
+    expect(failure.message).toBe('No computer this organization can use fits this task: E2B: at most 22 GB disk. '
+      + 'Change its Computer, or connect another under Settings → Computers.');
+    expect(a.e2b.made).toEqual([]);
+  });
+
+  it('fits each size Auto chose to the account that takes it, when no one account allows them all', async () => {
+    // "Any"'s ceiling is each size's most on some account: 8 CPU (E2B) and
+    // 200 GB disk (Hetzner), which no single account gives.
+    const a = await activities({ hetzner: true, load: 7 });
+    const first = await a.task({ provider: ANY_PROVIDER });
+    expect((await a.core.createWorld({ taskId: first, base: 'main', kind: ANY_PROVIDER })).kind).toBe('e2b');
+    expect(a.e2b.specs[0].resources).toMatchObject({ cpu: 8, diskGb: 22 });
+    expect((await a.events(first, 'world.routed'))[0]?.payload.rejected).toEqual([]);
+    // E2B is full: Hetzner takes it at its own most CPUs, with the disk history asks for.
+    a.e2b.full = 'E2B: the concurrent sandbox limit is reached';
+    const second = await a.task({ provider: ANY_PROVIDER });
+    const handle = await a.core.createWorld({ taskId: second, base: 'main', kind: ANY_PROVIDER });
+    expect(handle.kind).toBe('hetzner');
+    expect(a.hetzner.specs[0].resources).toMatchObject({ cpu: 4, diskGb: 50 });
+    expect(handle.meta?.computer).toMatchObject({ cpu: 4, diskGb: 50 });
+  });
+});

@@ -122,7 +122,7 @@ import {
 } from '../domain/entitlements.js';
 import { newId } from '../util/id.js';
 import type { TaskTemplateContent } from '../domain/task-templates.js';
-import { TODO_TITLE_SPLIT, splitTodoText, type TodoChange, type TodoRow } from '../domain/todos.js';
+import { TODO_TITLE_SPLIT, splitTodoText, type SeenMark, type TodoChange, type TodoRow } from '../domain/todos.js';
 import { BookmarkLimitError, type BookmarkRow } from '../domain/bookmarks.js';
 import { askDismissalsKey, readAskDismissals, waitSignature } from '../domain/task-asks.js';
 import { normalizeFollowUpTriggers, taskUnstarted, type FollowUpTrigger } from '../domain/triggers.js';
@@ -143,6 +143,8 @@ import { coordinatorSetting } from '../domain/coordinator.js';
 import { agentHistoryArchive, type AgentHistoryArchive, type AgentHistoryRow } from './agent-histories.js';
 import { noteExternalEffect } from './transaction-effects.js';
 import { STEP_ID_MAX_BYTES, type AgentStep, type StepTurn } from '../domain/agent-steps.js';
+import { WORLD_USAGE_TABLE, WORLD_USAGE_TABLES } from './world-usage.js';
+import { READY_IMAGE_TABLES, READY_IMAGE_TABLE_NAMES } from './ready-images.js';
 import { TASK_HISTORY_TABLE_NAMES, forgetHistorySteps, taskHistoryTables } from './task-history.js';
 import { AGENT_STEP_TABLES, AGENT_STEP_TABLE_NAMES, countSteps, countTurns, eventTurns, mergeCountedSteps, postgresStepTriggers,
   sqliteStepTriggers, stepOf, turnOf } from './agent-steps.js';
@@ -444,6 +446,7 @@ export class Store {
    hosted!: boolean;
   private userNames?: () => Array<{ id: string; name: string; email?: string }> | Promise<Array<{ id: string; name: string; email?: string }>>;
   private organizationEntitlementListeners = new Set<(organizationId: string) => unknown>();
+  private closeListeners = new Set<() => Promise<unknown> | unknown>();
   private recordedEventListeners = new Set<(event: KarmaxEvent & { seq: number }) => unknown>();
   private accessListeners = new Set<(scopeKey: string) => unknown>();
 
@@ -599,6 +602,10 @@ export class Store {
    * counted when it is read or by `countPendingSteps`, whichever is first. */
   private async migrateAgentSteps(): Promise<void> {
     await this.db.exec(AGENT_STEP_TABLES);
+    // What each world used at most: Auto sizes new tasks from it (store/world-usage.ts).
+    await this.db.exec(WORLD_USAGE_TABLES);
+    // Each project's ready images and the plan of the next (store/ready-images.ts).
+    await this.db.exec(READY_IMAGE_TABLES);
     if (this.db.dialect === 'postgres') {
       const { functions, triggers } = postgresStepTriggers();
       for (const sql of functions) await this.db.exec(sql);
@@ -1289,16 +1296,28 @@ export class Store {
         id TEXT PRIMARY KEY, projectId TEXT NOT NULL, name TEXT NOT NULL,
         parentId TEXT, color TEXT, kind TEXT, description TEXT, createdAt INTEGER NOT NULL
       );
-      -- A task's to-do list (wiki features/task-todos): rows keyed by an id the
+      -- A task's to-do list (wiki features/task-status): rows keyed by an id the
       -- agent or the console picks. A deleted row stays (deletedAt) until the
       -- agent was told of it (notice, by noticeBy); the agent's own changes need no notice.
       -- \`text\` holds the item's title; \`body\` its markdown; \`position\` its place in its group.
+      -- It is the task's Status card now (wiki features/task-status): \`section\` (you | answers |
+      -- info | work; \`owner\` kept for older readers), the work's \`status\`, an Info
+      -- sub-section (\`grp\`), a blocked/dropped \`note\` and \`waitsOn\`; \`changedAt\` (what a
+      -- reader sees changed: seen before, it is unseen again), \`sourceAt\` (when the agent wrote
+      -- it: its message), \`seenAllAt\` (seen by everyone then: items finished before seen marks).
       CREATE TABLE IF NOT EXISTS task_todos (
         taskId TEXT NOT NULL, id TEXT NOT NULL, text TEXT NOT NULL, body TEXT, position REAL, owner TEXT NOT NULL,
         done INTEGER NOT NULL DEFAULT 0, doneBy TEXT, doneAt INTEGER,
         createdBy TEXT NOT NULL, createdAt INTEGER NOT NULL, updatedAt INTEGER NOT NULL,
         deletedAt INTEGER, notice TEXT, noticeBy TEXT,
+        section TEXT, status TEXT, grp TEXT, note TEXT, waitsOn TEXT, changedAt INTEGER, sourceAt INTEGER, seenAllAt INTEGER,
         PRIMARY KEY (taskId, id)
+      );
+      -- Who has seen which item of a task's Status card (per person, wiki features/task-status § Seen):
+      -- \`at\` when, \`putAway\` 1 when they dismissed it for themselves. Short ids only in the key.
+      CREATE TABLE IF NOT EXISTS task_status_seen (
+        taskId TEXT NOT NULL, userId TEXT NOT NULL, itemId TEXT NOT NULL, at INTEGER NOT NULL, putAway INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (taskId, userId, itemId)
       );
       -- Bookmarked messages of a task's conversation (wiki features/bookmarks),
       -- shared with whoever reads the task; \`text\` is the message as it was pinned.
@@ -1481,6 +1500,10 @@ export class Store {
     }
     await this.migrateAgentSteps();
     await this.migrateBoundedStepKeys();
+    if (!(await this.kvGet('migration:auto-computer-size'))) {
+      await this.autoSizeStoredDefaults();
+      await this.kvSet('migration:auto-computer-size', '1');
+    }
     // A task's searchable history (wiki features/history-search): derived, indexed on demand.
     for (const sql of taskHistoryTables(this.db.dialect)) await (this.db.dialect === 'postgres' ? this.db.exec(sql) : this.db.prepare(sql).run());
     if (!(await this.kvGet('migration:delegations-without-expiry'))) {
@@ -1549,7 +1572,7 @@ export class Store {
       await this.db.exec("ALTER TABLE push_subscriptions ADD COLUMN kind TEXT NOT NULL DEFAULT 'web'");
       await this.db.exec('ALTER TABLE push_subscriptions ADD COLUMN platform TEXT');
     }
-    // To-do items got a title and a markdown body (wiki features/task-todos):
+    // To-do items got a title and a markdown body (wiki features/task-status):
     // an item from before keeps its text as its title, a long one is split.
     const todoCols = await this.db.prepare('PRAGMA table_info(task_todos)').all() as { name: string }[];
     if (!todoCols.some(column => column.name === 'body')) {
@@ -1560,6 +1583,20 @@ export class Store {
       }
     }
     if (!todoCols.some(column => column.name === 'position')) await this.db.exec('ALTER TABLE task_todos ADD COLUMN position REAL');
+    // The to-do list became the Status card (wiki features/task-status § Migration):
+    // "you" items are Needs you; the agent's are its work, done ones Done (and seen
+    // by everyone as of when they were done, so a long list does not come back as
+    // new), open ones Working.
+    if (!todoCols.some(column => column.name === 'section')) {
+      for (const column of ['section TEXT', 'status TEXT', 'grp TEXT', 'note TEXT', 'waitsOn TEXT', 'changedAt INTEGER', 'sourceAt INTEGER', 'seenAllAt INTEGER'])
+        await this.db.exec(`ALTER TABLE task_todos ADD COLUMN ${column}`);
+    }
+    await this.db.exec(`UPDATE task_todos SET
+        section = CASE WHEN owner = 'you' THEN 'you' ELSE 'work' END,
+        status = CASE WHEN owner = 'you' THEN NULL WHEN done = 1 THEN 'done' ELSE 'working' END,
+        changedAt = updatedAt,
+        seenAllAt = CASE WHEN done = 1 THEN COALESCE(doneAt, updatedAt) ELSE NULL END
+      WHERE section IS NULL`);
     const repositoryCols = await this.db.prepare('PRAGMA table_info(repositories)').all() as { name: string }[];
     if (!repositoryCols.some(column => column.name === 'upstream')) await this.db.exec('ALTER TABLE repositories ADD COLUMN upstream TEXT');
     // The person a chat-started run acts as (src/integrations/chat-links.ts).
@@ -2116,13 +2153,30 @@ export class Store {
       worldProvider: process.env.KARMAX_DEPLOYMENT === 'hosted'
         ? process.env.KARMAX_CLOUD_WORLD_PROVIDER?.trim() || ANY_PROVIDER
         : 'worktree',
-      resources: { cpu: 2, memoryMb: 2048, gpu: 0 },
+      // No CPU or memory: Auto sizes each task from what its project's recent
+      // tasks used (wiki features/auto-computers). A size someone sets wins.
+      resources: { gpu: 0 },
       // General-purpose coding agents need package registries, documentation,
       // web search, and arbitrary APIs. Restriction is an explicit hardening mode.
       network: { unrestricted: true },
       environment: { flavor: 'headless' },
       hibernateAfterMs: 7 * 24 * 60 * 60 * 1000,
     };
+  }
+
+  /** Organization policies saved before Auto (wiki features/auto-computers)
+   * hold 2 CPU / 2 GB because saving any Computer default copied the old
+   * default into them, not because anyone chose it (on tavya.io, all five
+   * held exactly that, 2026-12-04). They become Auto. Stated trade-off: an
+   * organization that really chose 2 CPU / 2 GB gets Auto and must choose again. */
+  private async autoSizeStoredDefaults(): Promise<void> {
+    for (const { key, value } of await this.kvEntries('organization-execution:')) {
+      let saved: OrganizationExecutionPolicy;
+      try { saved = JSON.parse(value) as OrganizationExecutionPolicy; } catch { continue; }
+      if (saved.resources?.cpu !== 2 || saved.resources?.memoryMb !== 2048) continue;
+      const { cpu: _cpu, memoryMb: _memoryMb, ...rest } = saved.resources;
+      await this.kvSet(key, JSON.stringify({ ...saved, resources: rest }));
+    }
   }
 
   async getOrganizationExecutionPolicy(organizationId: string): Promise<OrganizationExecutionPolicy> {
@@ -2387,11 +2441,13 @@ export class Store {
       (await deleteRows(this.db, 'confirmation_votes', 'taskId', taskIds));
       (await deleteRows(this.db, 'task_tags', 'taskId', taskIds));
       (await deleteRows(this.db, 'task_todos', 'taskId', taskIds));
+      (await deleteRows(this.db, 'task_status_seen', 'taskId', taskIds));
       (await deleteRows(this.db, 'task_bookmarks', 'taskId', taskIds));
       (await deleteRows(this.db, 'collaboration_requests', 'requesterTaskId', taskIds));
       (await deleteRows(this.db, 'collaboration_requests', 'targetTaskId', taskIds));
       (await deleteRows(this.db, 'events', 'taskId', taskIds));
       for (const table of AGENT_STEP_TABLE_NAMES) (await deleteRows(this.db, table, 'taskId', taskIds));
+      (await deleteRows(this.db, WORLD_USAGE_TABLE, 'taskId', taskIds));
       for (const table of TASK_HISTORY_TABLE_NAMES) (await deleteRows(this.db, table, 'taskId', taskIds));
       (await deleteRows(this.db, 'world_instances', 'worldId', taskIds));
       (await deleteRows(this.db, 'task_intents', 'id', intentIds));
@@ -2399,6 +2455,8 @@ export class Store {
       (await deleteRows(this.db, 'inbox', 'id', authorizationInboxIds));
       (await this.db.prepare('DELETE FROM project_event_claims WHERE eventId IN (SELECT id FROM project_events WHERE projectId=?)').run(id));
       (await this.db.prepare('DELETE FROM project_events WHERE projectId=?').run(id));
+      // Its ready images' snapshots are deleted at the provider by the sweep, which finds them by name (world/ready-images.ts).
+      for (const table of READY_IMAGE_TABLE_NAMES) (await this.db.prepare(`DELETE FROM ${table} WHERE projectId=?`).run(id));
       (await this.db.prepare('DELETE FROM keyed_runs WHERE projectId=?').run(id));
       (await this.db.prepare('DELETE FROM task_follows WHERE projectId=?').run(id));
       // Incoming webhooks (src/integrations/incoming-webhooks.ts). CASE keeps
@@ -3044,6 +3102,7 @@ export class Store {
       tags: (await rowsFor(this.db, 'tags', 'projectId', projectIds)),
       task_tags: (await rowsFor(this.db, 'task_tags', 'taskId', taskIds)),
       task_todos: (await rowsFor(this.db, 'task_todos', 'taskId', taskIds)),
+      task_status_seen: (await rowsFor(this.db, 'task_status_seen', 'taskId', taskIds)),
       task_bookmarks: (await rowsFor(this.db, 'task_bookmarks', 'taskId', taskIds)),
       saved_views: [...(await rowsFor(this.db, 'saved_views', 'projectId', projectIds)),
         ...(await selectRows(this.db, 'saved_views', "organizationId=? AND projectId=''", [organizationId]))],
@@ -3362,15 +3421,18 @@ export class Store {
       (await deleteRows(this.db, 'confirmation_votes', 'taskId', taskIds));
       (await deleteRows(this.db, 'task_tags', 'taskId', taskIds));
       (await deleteRows(this.db, 'task_todos', 'taskId', taskIds));
+      (await deleteRows(this.db, 'task_status_seen', 'taskId', taskIds));
       (await deleteRows(this.db, 'task_bookmarks', 'taskId', taskIds));
       (await deleteRows(this.db, 'collaboration_requests', 'requesterTaskId', taskIds));
       (await deleteRows(this.db, 'collaboration_requests', 'targetTaskId', taskIds));
       (await deleteRows(this.db, 'events', 'taskId', taskIds));
       for (const table of AGENT_STEP_TABLE_NAMES) (await deleteRows(this.db, table, 'taskId', taskIds));
+      (await deleteRows(this.db, WORLD_USAGE_TABLE, 'taskId', taskIds));
       for (const table of TASK_HISTORY_TABLE_NAMES) (await deleteRows(this.db, table, 'taskId', taskIds));
       (await deleteRows(this.db, 'world_instances', 'worldId', taskIds));
       (await deleteRows(this.db, 'task_intents', 'id', intentIds));
       (await deleteRows(this.db, 'settings', 'scopeKey', projectSettingKeys));
+      for (const table of READY_IMAGE_TABLE_NAMES) (await deleteRows(this.db, table, 'projectId', projectIds));
       (await deleteRows(this.db, 'cards', 'scopeId', [organizationId, ...projectIds]));
       (await this.db.prepare('DELETE FROM project_event_claims WHERE eventId IN (SELECT id FROM project_events WHERE organizationId=?)').run(organizationId));
       (await this.db.prepare('DELETE FROM project_events WHERE organizationId=?').run(organizationId));
@@ -5736,9 +5798,11 @@ export class Store {
       (await this.db.prepare('DELETE FROM inbox WHERE taskId = ?').run(taskId));
       (await this.db.prepare('DELETE FROM events WHERE taskId = ?').run(taskId));
       for (const table of AGENT_STEP_TABLE_NAMES) (await this.db.prepare(`DELETE FROM ${table} WHERE taskId = ?`).run(taskId));
+      (await this.db.prepare(`DELETE FROM ${WORLD_USAGE_TABLE} WHERE taskId = ?`).run(taskId));
       for (const table of TASK_HISTORY_TABLE_NAMES) (await this.db.prepare(`DELETE FROM ${table} WHERE taskId = ?`).run(taskId));
       (await this.db.prepare('DELETE FROM task_tags WHERE taskId = ?').run(taskId));
       (await this.db.prepare('DELETE FROM task_todos WHERE taskId = ?').run(taskId));
+      (await this.db.prepare('DELETE FROM task_status_seen WHERE taskId = ?').run(taskId));
       (await this.db.prepare('DELETE FROM task_bookmarks WHERE taskId = ?').run(taskId));
       (await this.db.prepare('DELETE FROM task_subscribers WHERE taskId = ?').run(taskId));
       (await this.db.prepare('DELETE FROM task_follows WHERE taskId = ?').run(taskId));
@@ -6447,7 +6511,7 @@ export class Store {
       return;
     }
 
-    // A question a person put aside ("Not now", wiki features/task-todos): off
+    // A question a person put aside ("Not now", wiki features/task-status): off
     // For me, and kept off while the task waits on that same ask; asked again
     // (another question or deadline), it is an ask again.
     // …and one its asker withdrew or replaced (KarmaxApi.withdrawAsk): asks nobody now.
@@ -6961,7 +7025,7 @@ export class Store {
     });
   }
 
-  // ─── To-do lists (wiki features/task-todos) ───────────────────────────────────
+  // ─── To-do lists (wiki features/task-status) ───────────────────────────────────
 
   /** A task's to-do rows, oldest first; deleted ones only when asked for. */
   async todoRows(taskId: string, opts: { deleted?: boolean } = {}): Promise<TodoRow[]> {
@@ -6991,14 +7055,18 @@ export class Store {
         (await this.db.prepare('DELETE FROM task_todos WHERE taskId=? AND id=?').run(taskId, id));
         return undefined;
       }
-      (await this.db.prepare(`INSERT INTO task_todos (taskId, id, text, body, position, owner, done, doneBy, doneAt, createdBy, createdAt, updatedAt, deletedAt, notice, noticeBy)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      (await this.db.prepare(`INSERT INTO task_todos (taskId, id, text, body, position, owner, done, doneBy, doneAt, createdBy, createdAt, updatedAt, deletedAt, notice, noticeBy,
+          section, status, grp, note, waitsOn, changedAt, sourceAt, seenAllAt)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT (taskId, id) DO UPDATE SET text=excluded.text, body=excluded.body, position=excluded.position, owner=excluded.owner,
           done=excluded.done, doneBy=excluded.doneBy,
           doneAt=excluded.doneAt, createdBy=excluded.createdBy, createdAt=excluded.createdAt, updatedAt=excluded.updatedAt,
-          deletedAt=excluded.deletedAt, notice=excluded.notice, noticeBy=excluded.noticeBy`)
-        .run(taskId, id, next.title, next.body ?? null, next.position ?? null, next.owner, next.done ? 1 : 0, next.doneBy ?? null, next.doneAt ?? null, next.createdBy,
-          next.createdAt, next.updatedAt, next.deletedAt ?? null, next.notice ?? null, next.noticeBy ?? null));
+          deletedAt=excluded.deletedAt, notice=excluded.notice, noticeBy=excluded.noticeBy,
+          section=excluded.section, status=excluded.status, grp=excluded.grp, note=excluded.note, waitsOn=excluded.waitsOn,
+          changedAt=excluded.changedAt, sourceAt=excluded.sourceAt, seenAllAt=excluded.seenAllAt`)
+        .run(taskId, id, next.title, next.body ?? null, next.position ?? null, next.section === 'you' ? 'you' : 'agent', next.done ? 1 : 0, next.doneBy ?? null, next.doneAt ?? null, next.createdBy,
+          next.createdAt, next.updatedAt, next.deletedAt ?? null, next.notice ?? null, next.noticeBy ?? null,
+          next.section, next.status ?? null, next.group ?? null, next.note ?? null, next.waitsOn ?? null, next.changedAt, next.sourceAt ?? null, next.seenAllAt ?? null));
       return next;
     });
   }
@@ -7029,6 +7097,52 @@ export class Store {
       (await this.db.prepare('DELETE FROM task_todos WHERE taskId=? AND deletedAt IS NOT NULL').run(taskId));
       return rows;
     });
+  }
+
+  /** One reader's seen marks on a task's Status card (wiki features/task-status § Seen). */
+  async statusSeenMarks(taskId: string, userId: string): Promise<Map<string, SeenMark>> {
+    const rows = (await this.db.prepare('SELECT itemId, at, putAway FROM task_status_seen WHERE taskId=? AND userId=?').all(taskId, userId)) as Array<{ itemId: string; at: number; putAway: number }>;
+    return new Map(rows.map((row) => [String(row.itemId), { at: Number(row.at), ...(Number(row.putAway) ? { putAway: true } : {}) }]));
+  }
+
+  /** Mark items seen (or put away) by one reader, or — `at` undefined — unseen again. */
+  async setStatusSeen(taskId: string, userId: string, itemIds: readonly string[], mark: SeenMark | undefined): Promise<void> {
+    await this.db.transaction(async () => {
+      for (const itemId of itemIds) {
+        if (!mark) { (await this.db.prepare('DELETE FROM task_status_seen WHERE taskId=? AND userId=? AND itemId=?').run(taskId, userId, itemId)); continue; }
+        (await this.db.prepare(`INSERT INTO task_status_seen (taskId, userId, itemId, at, putAway) VALUES (?, ?, ?, ?, ?)
+          ON CONFLICT (taskId, userId, itemId) DO UPDATE SET at=excluded.at, putAway=excluded.putAway`).run(taskId, userId, itemId, mark.at, mark.putAway ? 1 : 0));
+      }
+    });
+  }
+
+  /**
+   * How many items of each task's Status card are new to `userId` (Answers,
+   * Info and finished work they have not seen since it last changed), for
+   * the tasks of these projects that have any. One read for a whole list.
+   */
+  async statusUnseenCounts(userId: string, projectIds: readonly string[]): Promise<Map<string, number>> {
+    if (!projectIds.length) return new Map();
+    const rows = (await this.db.prepare(`SELECT td.taskId AS taskId, COUNT(*) AS n FROM task_todos td
+        JOIN tasks t ON t.id = td.taskId
+        LEFT JOIN task_status_seen s ON s.taskId = td.taskId AND s.userId = ? AND s.itemId = td.id
+      WHERE t.projectId IN (${projectIds.map(() => '?').join(', ')}) AND td.deletedAt IS NULL
+        AND (td.section IN ('answers', 'info') OR (td.section = 'work' AND td.status IN ('done', 'dropped')))
+        AND (s.at IS NULL OR s.at < COALESCE(td.changedAt, td.updatedAt))
+        AND (td.seenAllAt IS NULL OR td.seenAllAt < COALESCE(td.changedAt, td.updatedAt))
+      GROUP BY td.taskId`).all(userId, ...projectIds)) as Array<{ taskId: string; n: number | string }>;
+    return new Map(rows.map((row) => [String(row.taskId), Number(row.n)]));
+  }
+
+  /** Open Needs-you steps (list items, not asks) of the tasks of these projects: For me lists them. */
+  async openStatusSteps(projectIds: readonly string[]): Promise<Array<{ taskId: string; id: string; title: string; updatedAt: number }>> {
+    if (!projectIds.length) return [];
+    const rows = (await this.db.prepare(`SELECT td.taskId AS taskId, td.id AS id, td.text AS title, td.updatedAt AS updatedAt FROM task_todos td
+        JOIN tasks t ON t.id = td.taskId
+      WHERE t.projectId IN (${projectIds.map(() => '?').join(', ')}) AND td.deletedAt IS NULL AND td.section = 'you' AND td.done = 0
+        AND (td.status IS NULL OR td.status <> 'dropped')
+      ORDER BY td.taskId, td.position, td.createdAt`).all(...projectIds)) as Array<{ taskId: string; id: string; title: string; updatedAt: number }>;
+    return rows.map((row) => ({ taskId: String(row.taskId), id: String(row.id), title: String(row.title), updatedAt: Number(row.updatedAt) }));
   }
 
   /** What a task's agents have spent on model tokens, at list prices (the
@@ -12564,7 +12678,18 @@ export class Store {
         commercialTerms: row.commercialTermsJson ? JSON.parse(String(row.commercialTermsJson)) : undefined }));
   }
 
+  /** Run `listener` once, just before this store closes (a process's shutdown): write-behind buffers flush here. */
+  onClose(listener: () => Promise<unknown> | unknown): () => void {
+    this.closeListeners.add(listener);
+    return () => this.closeListeners.delete(listener);
+  }
+
   async close() {
+    const listeners = [...this.closeListeners];
+    this.closeListeners.clear();
+    for (const listener of listeners) {
+      try { await listener(); } catch (error) { console.warn('[store] a close listener failed:', error instanceof Error ? error.message : error); }
+    }
     this.organizationEntitlementListeners.clear();
     (await this.db.close());
   }
@@ -13007,9 +13132,15 @@ function rowToBookmark(row: BookmarkDbRow): BookmarkRow {
 
 /** A task_todos row as SQLite or PostgreSQL returns it. */
 type TodoDbRow = Record<keyof TodoRow, string | number | null>;
-function rowToTodo(row: TodoDbRow & { text?: unknown }): TodoRow {
+function rowToTodo(row: TodoDbRow & { text?: unknown; grp?: unknown }): TodoRow {
+  const section = (['you', 'answers', 'info', 'work'] as const).find((name) => name === row.section) ?? (row.owner === 'you' ? 'you' : 'work');
+  const status = (['todo', 'working', 'blocked', 'done', 'dropped'] as const).find((name) => name === row.status);
   return { id: String(row.id), title: String(row.text), ...(row.body ? { body: String(row.body) } : {}),
-    ...(row.position != null ? { position: Number(row.position) } : {}), owner: row.owner === 'you' ? 'you' : 'agent', done: !!Number(row.done),
+    ...(row.position != null ? { position: Number(row.position) } : {}), section, owner: section === 'you' ? 'you' : 'agent', done: !!Number(row.done),
+    ...(status ? { status } : section === 'work' ? { status: Number(row.done) ? 'done' : 'working' } : {}),
+    ...(row.grp ? { group: String(row.grp) } : {}), ...(row.note ? { note: String(row.note) } : {}), ...(row.waitsOn ? { waitsOn: String(row.waitsOn) } : {}),
+    changedAt: Number(row.changedAt ?? row.updatedAt), ...(row.sourceAt != null ? { sourceAt: Number(row.sourceAt) } : {}),
+    ...(row.seenAllAt != null ? { seenAllAt: Number(row.seenAllAt) } : {}),
     ...(row.doneBy ? { doneBy: String(row.doneBy) } : {}), ...(row.doneAt != null ? { doneAt: Number(row.doneAt) } : {}),
     createdBy: String(row.createdBy), createdAt: Number(row.createdAt), updatedAt: Number(row.updatedAt),
     ...(row.deletedAt != null ? { deletedAt: Number(row.deletedAt) } : {}),

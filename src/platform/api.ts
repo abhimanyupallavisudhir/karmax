@@ -135,6 +135,8 @@ import { enrollWorldRepositories } from '../world/repository-enrollment.js';
 import { ensureTaskBranchAncestry } from '../world/task-branch.js';
 import type { WorldAccessService } from '../world/access.js';
 import type { RunnerPoolService } from '../world/runners.js';
+import { sizedTaskConfig } from '../world/auto-size.js';
+import { autoReason } from '../domain/auto-size.js';
 import { machineWaits, withMachineWait, type MachineWait } from '../world/machine-wait.js';
 import { VaultItems, type CredentialAccessRequest, type VaultItem, type VaultItemPolicy, type VaultTaskPolicyOverrides } from '../autonomy/vault-items.js';
 import { accountSharing, CONNECTION_PREFIX, connectionRequestsVia, passOnConnectionRequest, withdrawConnectionRequest } from '../integrations/connection-requests.js';
@@ -165,10 +167,10 @@ import { BRAND } from '../domain/brand.js';
 import { withPullRequestStates } from '../integrations/github-pr.js';
 import { canMergeAll, mergeCapableUsers } from '../integrations/github-merge-rights.js';
 import { throughYouText, viaParent, type Via } from './sub-task-asks.js';
-import { TaskTodos, type TodoCaller, type TodoInput } from './task-todos.js';
+import { TaskTodos, statusState, type TodoCaller, type TodoInput } from './task-todos.js';
 import { TaskBookmarks, type BookmarkCaller } from './task-bookmarks.js';
 import type { BookmarkView } from '../domain/bookmarks.js';
-import { OWN_AGENT, type TodoItemView, type TodoList } from '../domain/todos.js';
+import { OWN_AGENT, type StatusNow, type TodoItemView, type TodoList } from '../domain/todos.js';
 import { offeredOwners, personalRequestTitle, taskRequests, type RawRequest } from './task-asks.js';
 import { askClosuresKey, askDismissalsKey, askOpen, readAskClosures, readAskDismissals, waitSignature, type AskClosure, type RequestRecord, type AskClosures, type AskDismissals, type AskDismissalState } from '../domain/task-asks.js';
 import type { TodoAskContext } from './task-todos.js';
@@ -542,6 +544,8 @@ export interface KarmaxApiDeps {
   runners?: RunnerPoolService;
   /** The world lifecycle sweep, which frees a task's computer on request. */
   worldLifecycle?: Pick<import('../world/runners.js').WorldLifecycleManager, 'release'>;
+  /** Each project's ready image (wiki features/ready-images). */
+  readyImages?: Pick<import('../world/ready-images.js').ReadyImages, 'status' | 'requestRebuild'>;
   resources?: ProjectResourceService;
   /** Where checked conversation sources are kept (conversation imports). */
   objects?: import('../store/objects.js').ObjectStore;
@@ -4813,7 +4817,7 @@ export class KarmaxApi {
     return normalizeFollowUpTriggers(task.params);
   }
 
-  // ─── To-do list (wiki features/task-todos) ─────────────────────────────────
+  // ─── To-do list (wiki features/task-status) ─────────────────────────────────
   // Who may message a task may change its list (task:conversation:message);
   // who may read the task reads it. No workflow is involved: the list is rows
   // of the database, so it works whatever the task's stage or workflow.
@@ -4856,7 +4860,7 @@ export class KarmaxApi {
   }
 
   /**
-   * What `reader`'s list shows of the task's asks (wiki features/task-todos §
+   * What `reader`'s list shows of the task's asks (wiki features/task-status §
    * Derived "You" items): every request of task #1093's catalogue with their
    * part in it — whether they may decide it, else whom it waits on, and its
    * Ignore when theirs — the questions put aside, and who decides its wait
@@ -5115,6 +5119,16 @@ export class KarmaxApi {
    * request's Ignore is its own route (the item's `dismissRoute`).
    */
   async dismissTodo(token: string, taskId: string, itemId: string): Promise<TodoList> {
+    // A card item of its own: a Needs-you step is put aside for everyone (the
+    // agent told on its next turn), anything else put away for this reader
+    // alone — that needs only to read the task (wiki features/task-status § Dismiss).
+    if (!itemId.includes(':')) {
+      const { task, caller } = await this.todoTask(token, taskId, false);
+      const row = (await this.deps.store.todoRows(taskId)).find((candidate) => candidate.id === itemId);
+      if (row?.section === 'you') await this.require(token, 'update_todo', { projectId: task.projectId, taskId });
+      await this.todos.dismissItem(taskId, task.projectId, caller, itemId);
+      return this.listTodos(token, taskId);
+    }
     const { task, caller } = await this.todoTask(token, taskId, true);
     const list = await this.listTodos(token, taskId);
     const item = list.items.find((candidate) => candidate.id === itemId);
@@ -5153,6 +5167,20 @@ export class KarmaxApi {
     }
     await this.todos.addAskNotice(taskId, note);
     return this.listTodos(token, taskId);
+  }
+
+  /** `POST /api/tasks/:id/status/seen` {ids, seen?}: mark items seen (or new again) for the caller — seen is per person. */
+  async markTodosSeen(token: string, taskId: string, ids: unknown, seen = true): Promise<TodoList> {
+    const { caller } = await this.todoTask(token, taskId, false);
+    await this.todos.markSeen(taskId, caller, ids, seen);
+    return this.listTodos(token, taskId);
+  }
+
+  /** `PUT /api/tasks/:id/status/now` {text}: the card's "Now" line, standing while the task stays as it is now; '' clears it. */
+  async setStatusNow(token: string, taskId: string, text: unknown): Promise<{ now: StatusNow | null }> {
+    const { task, caller } = await this.todoTask(token, taskId, true);
+    const view = (await this.deps.store.taskSnapshotAsync(taskId)) ?? task.lastView;
+    return { now: (await this.todos.setNow(taskId, task.projectId, caller, text, statusState(view))) ?? null };
   }
 
   /**
@@ -5883,7 +5911,8 @@ export class KarmaxApi {
         if (world && held && isRemoteWorldKind(world.kind)) {
           const machine = worldMachine(world.meta);
           view = { ...view, runsOn: { provider: world.kind, ...(world.meta?.funding === 'managed' ? { managed: true } : {}),
-            ...(machine ? { machine } : {}), ...(typeof world.meta?.routed === 'string' ? { routed: world.meta.routed } : {}) } };
+            ...(machine ? { machine } : {}), ...(typeof world.meta?.routed === 'string' ? { routed: world.meta.routed } : {}),
+            ...(autoReason(world.meta) ? { auto: autoReason(world.meta) } : {}) } };
           if (view.status !== 'active')
             view = { ...view, heldComputer: { provider: world.kind, state: held.state as 'ready' | 'parked' | 'degraded' } };
         }
@@ -5913,7 +5942,7 @@ export class KarmaxApi {
       if (parent && parent.projectId !== task?.projectId)
         parent = await this.require(token, 'get_task', { projectId: parent.projectId, taskId: parent.id }).then(() => parent, () => undefined);
       const creator = await this.taskCreatorView(token, task);
-      // Its to-do list, as this reader sees it (wiki features/task-todos): on
+      // Its to-do list, as this reader sees it (wiki features/task-status): on
       // the view, so every re-read the page makes (events, change notices) keeps it current.
       // (A viewer the token check did not name reads it without "mine" or its Reviews.)
       const todos = await (async () => task && this.todos.list(taskId, viewer ? this.todoCaller(viewer, taskId) : undefined, { ...view, subTaskSummaries },
@@ -9689,6 +9718,7 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
       projects: new Map(projects.map((project) => [project.id, { name: project.name, slug: slugify(project.name) }])),
     };
     const forValues = forClauseValues(q);
+    let stepsForCaller: Record<string, Array<{ id: string; title: string }>> | undefined;
     // Every list reads the caller's own asks: `is:folded` keeps the nested rows
     // that need them, and any row offers the answers they can give (`mine`).
     if (forValues.length || ctx.userId) {
@@ -9709,6 +9739,16 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
         for (const organizationId of organizations)
           for (const [taskId, ask] of await this.deps.store.attentionAsks(userId, organizationId)) asks.set(taskId, ask);
         ctx.attention.set(userId, asks);
+      }
+      // A Needs-you step on a task's Status card waits on the task's person: it
+      // puts the task in their For me, each step listed there (wiki features/task-status § For me).
+      for (const [taskId, own] of await this.statusStepsByPerson(projects)) {
+        const asks = ctx.attention.get(own.userId);
+        if (!asks) continue;
+        const ask = asks.get(taskId) ?? asks.set(taskId, { kinds: [], at: 0 }).get(taskId)!;
+        if (!ask.kinds.includes('needs-you')) ask.kinds.push('needs-you');
+        ask.at = Math.max(ask.at, own.at);
+        if (own.userId === ctx.userId) (stepsForCaller ??= {})[taskId] = own.steps;
       }
     }
     ctx.ceos = new Set((await Promise.all(projects.filter((project) => ceos === 'project' || project.coordinator)
@@ -9735,9 +9775,30 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
       for (const id of unread) if (isSeries((await this.deps.store.taskMetadataAsync(id))?.params)) ctx.seriesIds.add(id);
     }
     const result = evaluateQuery(tasks, q, { ...ctx, tags });
+    if (stepsForCaller) result.statusSteps = stepsForCaller;
+    if (ctx.userId) {
+      const unseen = await this.deps.store.statusUnseenCounts(ctx.userId, projects.map((project) => project.id)).catch(() => new Map<string, number>());
+      if (unseen.size) result.statusUnseen = Object.fromEntries(unseen);
+    }
     const series = result.tasks.filter((task) => isSeries(task.params)).map((task) => task.id);
     if (series.length) result.runCounts = Object.fromEntries(await this.deps.store.runCounts(series));
     return { result, tags, ceos: ctx.ceos };
+  }
+
+  /** Each task's open Needs-you steps (Status card list items, not asks), with the person they wait on: the task's person. */
+  private async statusStepsByPerson(projects: Project[]): Promise<Map<string, { userId: string; at: number; steps: Array<{ id: string; title: string }> }>> {
+    const out = new Map<string, { userId: string; at: number; steps: Array<{ id: string; title: string }> }>();
+    const rows = await this.deps.store.openStatusSteps(projects.map((project) => project.id)).catch(() => []);
+    const people = new Map<string, string | undefined>();
+    for (const row of rows) {
+      if (!people.has(row.taskId)) people.set(row.taskId, await this.deps.store.taskPersonUserId(row.taskId).catch(() => undefined));
+      const userId = people.get(row.taskId);
+      if (!userId) continue;
+      const entry = out.get(row.taskId) ?? out.set(row.taskId, { userId, at: 0, steps: [] }).get(row.taskId)!;
+      entry.at = Math.max(entry.at, row.updatedAt);
+      entry.steps.push({ id: row.id, title: row.title });
+    }
+    return out;
   }
 
   /** The searchable-field registry the UI reads to build its filter/sort/group menus. */
@@ -11653,6 +11714,23 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
    * restores the checkpoint; Git-ignored files and processes do not come
    * back). A task that finished normally is just deleted. Not while it works.
    */
+  /** The project's ready image on each provider its tasks used (Project Settings → Environment). */
+  async readyImageStatus(token: string, projectId: string): Promise<{ images: import('../world/ready-images.js').ReadyImageStatus[] }> {
+    if (!(await this.deps.store.getProject(projectId))) throw new NotFoundError(`no project ${projectId}`);
+    (await this.require(token, 'project:settings:read', { projectId }));
+    return { images: this.deps.readyImages ? await this.deps.readyImages.status(projectId) : [] };
+  }
+
+  /** Build the project's ready image again at the next sweep (within a minute), on `provider` or every provider it has one for. */
+  async rebuildReadyImage(token: string, projectId: string, provider?: string): Promise<{ providers: string[] }> {
+    if (!(await this.deps.store.getProject(projectId))) throw new NotFoundError(`no project ${projectId}`);
+    (await this.require(token, 'project:settings:write', { projectId }));
+    if (!this.deps.readyImages) throw new ValidationError('this installation keeps no ready images');
+    const providers = await this.deps.readyImages.requestRebuild(projectId, provider);
+    if (!providers.length) throw new ValidationError('No ready image to rebuild: a task must start first, on your own E2B account with Early access on.');
+    return { providers };
+  }
+
   async releaseComputer(token: string, taskId: string): Promise<{ state: 'hibernated' | 'released' }> {
     const task = (await this.deps.store.getTask(taskId));
     if (!task) throw new NotFoundError(`no task ${taskId}`);
@@ -11722,7 +11800,8 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     const task = world && (await this.deps.store.getTask(taskId));
     const project = task && (await this.deps.store.getProject(task.projectId));
     if (!world || !project) return undefined;
-    const config = await this.deps.store.effectiveTaskConfig(project, taskId);
+    // Auto's sizes are the world's own, raised when it ran out of memory (auto-size.ts).
+    const config = (await sizedTaskConfig(this.deps.store, project, taskId, { world })).config;
     const to = machineShape(config);
     const from = (world.meta?.computer as MachineShape | undefined) ?? to;
     const target = await taskProvider(this.deps.store, taskId);

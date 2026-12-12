@@ -4,6 +4,7 @@ import type { Store } from '../store/db.js';
 import { ComputeRouter, type RoutePreview, type RouterConnections } from '../world/compute-router.js';
 import { setupDataNeed } from '../world/data-disk.js';
 import { reachesTavya } from '../world/tavya-reach.js';
+import { fillAutoSize, fitAutoFill } from '../world/auto-size.js';
 
 /**
  * The computer quote (wiki features/compute-routing § Quote): where a task
@@ -65,8 +66,15 @@ export async function computerRoute(deps: ComputerRouteDeps, project: Project, c
   const more = { ...(tavyaNeed ? { reachesTavya: tavyaNeed } : {}), ...(dataNeed ? { holdsData: dataNeed } : {}) };
   const router = new ComputeRouter(deps.store, deps.providerConnections);
   const prefer = task?.worldKind && isCloudProvider(task.worldKind) && !isAnyProvider(task.worldKind) ? task.worldKind : undefined;
-  return router.preview(organizationId, config, { more, ...(prefer ? { prefer } : {}),
-    ...(task ? { taskId: task.taskId, worldId: task.taskId } : {}) });
+  // Sizes nobody set: Auto's, as a new world (or this task's world) gets them.
+  const sized = await fillAutoSize(deps.store, { project, taskId: task?.taskId ?? '', config,
+    world: task ? await deps.store.currentWorld(task.taskId) : undefined, limits: () => router.limits(organizationId, provider) });
+  const preview = await router.preview(organizationId, sized.config, { more: { ...more, ...(sized.auto ? { auto: sized.auto.dimensions } : {}) },
+    ...(prefer ? { prefer } : {}), ...(task ? { taskId: task.taskId, worldId: task.taskId } : {}) });
+  if (!sized.auto) return preview;
+  // Auto's sizes as the account it would run on gives them (its most, where it allows less).
+  const where = isCloudProvider(preview.provider) && !isAnyProvider(preview.provider) ? await router.limits(organizationId, preview.provider) : undefined;
+  return { ...preview, auto: fitAutoFill(sized, where).auto! };
 }
 
 /** A task's own Computer as it starts with `quote`: refused (409) if its

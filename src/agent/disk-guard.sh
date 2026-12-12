@@ -53,6 +53,21 @@ read_memory() {
   return 0
 }
 
+# What the memory guard (memory-guard.sh) saw at most, and how many commands
+# it killed, in this world: Auto sizes the project's next tasks from it.
+read_peaks() {
+  guard=$ROOT/.karmax-injection/agent
+  mem_peak_kb=0 load_peak=0 kills=0
+  [ -r "$guard/memory-peak" ] && read -r mem_peak_kb load_peak < "$guard/memory-peak" 2>/dev/null
+  case $mem_peak_kb in ''|*[!0-9]*) mem_peak_kb=0 ;; esac
+  case $load_peak in ''|*[!0-9]*) load_peak=0 ;; esac
+  [ -r "$guard/memory-guard.log" ] && kills=$(grep -c 'memory guard: killed' "$guard/memory-guard.log" 2>/dev/null)
+  case $kills in ''|*[!0-9]*) kills=0 ;; esac
+  used=$((mem_total_kb - mem_avail_kb))
+  [ "$used" -gt "$mem_peak_kb" ] && mem_peak_kb=$used
+  return 0
+}
+
 check() {
   read_disk
   before_kb=$avail_kb
@@ -72,7 +87,8 @@ check() {
   else state=missing
   fi
   read_memory
-  echo "KARMAX_USAGE disk_total_kb=$total_kb disk_used_kb=$used_kb disk_avail_kb=$avail_kb disk_avail_before_kb=$before_kb mem_total_kb=$mem_total_kb mem_avail_kb=$mem_avail_kb ballast=$state ballast_kb=$BALLAST_KB"
+  read_peaks
+  echo "KARMAX_USAGE disk_total_kb=$total_kb disk_used_kb=$used_kb disk_avail_kb=$avail_kb disk_avail_before_kb=$before_kb mem_total_kb=$mem_total_kb mem_avail_kb=$mem_avail_kb ballast=$state ballast_kb=$BALLAST_KB mem_peak_kb=$mem_peak_kb load_peak_centi=$load_peak guard_kills=$kills"
 }
 
 largest() {

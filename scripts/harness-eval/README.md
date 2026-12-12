@@ -92,7 +92,10 @@ scripts/harness-eval/summarize.py --export results/<date>.jsonl
   --dangerously-skip-permissions --strict-mcp-config`. Codex 0.171.0: `codex
   exec --json --dangerously-bypass-approvals-and-sandbox`, signed in with the
   API key. OpenCode 1.18.35: `opencode run --auto --format json --variant
-  <effort>`. Freehand 0.1.1: installed by tavya's own `freehandInstall`
+  <effort>`, its config directory marked as holding `@opencode-ai/plugin`
+  (`src/agent/opencode-dependencies.ts`), with tavya's plugins (attachment
+  check, stall guard), provider waits (`openCodeTimeouts`) and environment
+  (since #1243; the 2026-12-04 round ran it without them). Freehand 0.1.1: installed by tavya's own `freehandInstall`
   (hash-pinned requirements, tavya's patch and entry), run with
   `--karmax-prompt/--karmax-workdir` and production's config (trusted project,
   `notify: off`, no unbounded retries, the key kept from commands,
@@ -223,8 +226,13 @@ calls in N consecutive responses". Runs are graded on their outcome.
   reruns), 5 of them with Opus. Each time a model request never returned:
   no event, retry or timeout until the run's limit, then a person has to
   step in. No other harness stalled at the same moments, on the same machine
-  and the same APIs. Whether tavya's OpenCode turns hang this way in
-  production was not measured: worth checking.
+  and the same APIs. **The cause was this runner, not OpenCode's requests
+  as tavya makes them** (#1243, below): it ran OpenCode without the mark
+  tavya puts on its config directory, so every run npm-installed
+  `@opencode-ai/plugin` (62 MB) on OpenCode's main thread, for minutes at
+  100% CPU and up to 2.5 GB, during which a model request's answer sat
+  unread and OpenCode's own timeouts and retries fired late or not at all.
+  tavya's production turns carry the mark; none stalled in 30 days.
 - **Freehand's other finding:** one GPT `tools-pr` turn ended on Freehand's
   "no assistant text or tool calls in 3 consecutive responses" (exit 1, work
   done). The adapter treats this as a normal end since `c0085ecf`.
@@ -259,5 +267,36 @@ these tasks it matched Claude Code and Codex on correctness and tool use, at
 about half the cost. But n is small, no real code change was measured, and
 this round needed fixes in tavya's Freehand adapter and prompt. Rerun this with the `k-*` code
 tasks and 3 reps before making it a default for any case (the cheap tool and
-write-up turns are the candidates). Separately, OpenCode's stalls deserve a
-look in tavya's own OpenCode adapter.
+write-up turns are the candidates). OpenCode's stalls are #1243's, below.
+
+## OpenCode's stalls (#1243, 2026-12-04)
+
+The ten OpenCode cells that stalled in the first round (`diag-reply` and the
+four `tools-*` tasks, Opus 5.5 and GPT-6.2 Astra, 2 reps, `--parallel 3`, on
+a 4 CPU / 8 GB machine), run twice the same afternoon:
+`results/2026-12-04-opencode-before.jsonl` with OpenCode as the first round
+ran it, `results/2026-12-04-opencode-after.jsonl` as tavya runs it (above).
+`longest_silence_s` is the longest time a run's harness printed nothing.
+
+| | Before | After |
+|---|---|---|
+| Runs stalled to the limit | 0/20 | 0/20 |
+| Runs silent for over a minute | 19/20 | 1/20 (a sub-agent at work) |
+| Longest silence per run, median (range) | 159 s (8–207) | 7 s (5–103) |
+| Minutes per run, Opus 5.5 | 3.7 (2.8–5.9) | 0.9 (0.4–2.9) |
+| Minutes per run, GPT-6.2 Astra | 3.4 (0.5–4.2) | 0.7 (0.3–1.4) |
+| Passed, Opus · GPT | 7/10 · 9/10 | 8/10 · 8/10 |
+| $ per run, Opus · GPT | 0.424 · 0.400 | 0.381 · 0.388 |
+
+- Before, every run but one had a single model request answered 150–210 s
+  late, its log stopping on `llm runtime selected` meanwhile: the first
+  round's signature. None stalled to the limit this time; the first round,
+  with Claude Code, Codex and Freehand sharing the machine, had more
+  contention for the same install.
+- After, OpenCode takes as long per run as Claude Code (0.9 min) and Codex
+  (1.0 min) did in the first round. Pass rates moved by noise: Opus still never
+  ticks its to-do item in `tools-pr`, and GPT's `tools-ask` forms still miss
+  decisions.
+- A provider that really goes silent is #1243's other half: tavya's stall
+  guard ends the turn after the request and its one retry
+  (`tests/opencode-stall.test.ts`). It fired in none of these 20 runs.

@@ -684,6 +684,12 @@ export interface EvalResult {
   /** Series id → how many runs it has spawned, archived ones included, for every
    *  live series listed: a list hides finished (archived) runs, so it cannot count them. */
   runCounts?: Record<string, number>;
+  /** For the signed-in person: task id → how many items of its Status card are
+   *  new to them (wiki features/task-status § Unseen), for tasks with any. */
+  statusUnseen?: Record<string, number>;
+  /** For the signed-in person: task id → the open Needs-you steps of its Status
+   *  card that wait on them (For me lists each one, ticked in place). */
+  statusSteps?: Record<string, Array<{ id: string; title: string }>>;
   total: number;
 }
 
@@ -715,6 +721,8 @@ export function pageOfResult(result: EvalResult, page: { limit?: number; offset?
     ...(result.mine ? { mine: only(result.mine) } : {}),
     ...(result.updated ? { updated: only(result.updated) } : {}),
     ...(result.runCounts ? { runCounts: only(result.runCounts) } : {}),
+    ...(result.statusUnseen ? { statusUnseen: only(result.statusUnseen) } : {}),
+    ...(result.statusSteps ? { statusSteps: only(result.statusSteps) } : {}),
   };
 }
 

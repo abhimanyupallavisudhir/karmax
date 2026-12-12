@@ -1,7 +1,7 @@
 import { prepareRelaySession, relayBrowser, relayPromptNote } from '../agent/relay-session.js';
 import { SignInHandovers } from '../platform/sign-in-handover.js';
 import { reviewedBy } from '../domain/sub-task-responses.js';
-import { applyComputer, isAnyProvider, isCloudProvider, isComputerless, machineShape, normalizeComputer, withoutCheckoutsIfComputerless, worldMachine } from '../domain/computer.js';
+import { applyComputer, isAnyProvider, isCloudProvider, isComputerless, machineShape, normalizeComputer, withoutCheckoutsIfComputerless, worldMachine, type MachineShape } from '../domain/computer.js';
 import { computerlessApiKey, computerlessModelNeed, runsLoginCli } from '../agent/computerless.js';
 import { LoginSandboxes, type LoginSandbox } from '../agent/login-sandbox.js';
 import { taskEnded } from '../world/task-ended.js';
@@ -27,6 +27,7 @@ import { mapBatches } from '../util/async-batch.js';
 import { ResourceConflictError, type ResourceRefresh, type ResourceSaveProgress, type StagingProgress } from '../world/resources.js';
 import { ResourceKeptChangingError } from '../world/resource-conflict.js';
 import { timingEnabled, installationTiming, withTiming, timed } from '../timing/index.js';
+import { selectWorkdir } from '../world/workdir.js';
 import { McpConnections, type McpConnection } from '../mcp/connections/store.js';
 import { McpElicitations } from '../platform/mcp-elicitations.js';
 import { PROJECT_OWNER_CAPABILITY } from '../platform/owner-authority.js';
@@ -40,11 +41,14 @@ import { Context as activityContext } from '@temporalio/activity';
 import { ApplicationFailure } from '@temporalio/common';
 import { COMPUTE_HOLD, computeCredit, creditsUrl, holdManagedCompute, outOfCompute, type ComputeHoldRequest } from '../world/managed-compute.js';
 import { MANAGED_COMPUTE, type ComputerFitSpec } from '../world/connections.js';
+import { autoBumpNotice, bumpAutoSize, fillAutoSize, fitAutoFill, sizedTaskConfig } from '../world/auto-size.js';
+import type { AutoSizeMeta } from '../domain/auto-size.js';
+import { recordWorldUsage } from '../store/world-usage.js';
 import { capacityCause, ComputeRouter, type RouterConnections } from '../world/compute-router.js';
 import { accountKey, dequeue, enqueue, wakeFullKey } from '../world/compute-queue.js';
 import { MachineQueued, leaseWaitDeadline } from '../world/machine-wait.js';
 import { SetupClock } from '../world/setup-clock.js';
-import { AgentChannelLost, AgentToolsUnavailable, toolsUnavailableActivity, toolsUnavailableNotice, ProviderCapacityFull, ProviderOutage, ProviderPolicyFailure, SandboxProviderFailure, confirmSandboxFailure, isProviderPolicyRejection, classifyProviderTurnError, isTransportError, isResourceKill, agentStopSignal, isUnsendableSession, freshSessionNotice, type LimitClassification } from '../agent/limits.js';
+import { AgentChannelLost, AgentToolsUnavailable, modelProviderUnavailable, toolsUnavailableActivity, toolsUnavailableNotice, ProviderCapacityFull, ProviderOutage, ProviderPolicyFailure, SandboxProviderFailure, confirmSandboxFailure, isProviderPolicyRejection, classifyProviderTurnError, isTransportError, isResourceKill, agentStopSignal, isUnsendableSession, freshSessionNotice, type LimitClassification } from '../agent/limits.js';
 import { cacheUsageReading, cappedModelLogins, probeClaudeUsage, probeCodexUsage, type UsageResult } from '../agent/usage.js';
 import { clearBranchUnpublished, markBranchUnpublished, markCheckpointStale } from '../world/checkpoint-staleness.js';
 import { usageAdmissionId as admissionIdFor } from '../domain/turn-admission.js';
@@ -167,7 +171,7 @@ import { publicShare, publicConversationHtml } from '../gateway/conversation-sha
 import { hostHoldsSession, remoteAgentHomeRelative, isRemoteAgentWorld, materializeRemoteSession, prewarmRemoteAgentHome, readRemoteImport, RemoteAgentCliUnavailable } from '../agent/remote-process.js';
 import { checkWorldDisk, diskNotice, diskRatio, diskWasFull, DISK_REARM_RATIO, DISK_WARN_RATIO, isDiskFullMessage, largestWorldPaths,
   outOfDiskMessage, worldUsage, type DiskCheck } from '../world/disk.js';
-import { ComputerUnfit, DISK_CANNOT_HOLD_DATA, computerLimits, diskHolding, providerLabel } from '../domain/computer-limits.js';
+import { ComputerUnfit, DISK_CANNOT_HOLD_DATA, computerLimits, diskHolding, providerLabel, type ComputerLimits } from '../domain/computer-limits.js';
 import { taskProvider } from '../world/task-provider.js';
 import { materializeFileAttachments } from '../agent/files.js';
 import os from 'node:os';
@@ -216,7 +220,7 @@ import {
 import { lifecycleReplacementKey, lifecycleReplacementMatches } from '../platform/lifecycle-replacement.js';
 import { BRAND } from '../domain/brand.js';
 import { ERROR_EVENT_TYPE, errorFingerprint, reportError, taskFailure } from '../platform/error-reports.js';
-import { isCapacityEscalation, isComputerChoiceEscalation, isDelegationWithdrawal } from '../domain/escalation.js';
+import { isCapacityEscalation, isComputerChoiceEscalation, isDelegationWithdrawal, isProviderOutageEscalation } from '../domain/escalation.js';
 import { screenEnvironment, skippedEnvNotice, type SkippedEnv } from '../util/work-env.js';
 import { SESSION_RENEWED_TITLES, longRunningOn } from '../domain/long-running.js';
 import { NOTES_MARKER, addCost, addUsage, briefingFor, notesNoticeKey, notesPinFor, pinNotes, pinnedNotes, planLongRunningTurn, readMeter, recordMeter } from './long-running.js';
@@ -362,8 +366,46 @@ function classifyTurnError(err: unknown, provider?: Provider, sandbox?: { diagno
   // resumes the interrupted session. isResourceKill is the shared predicate
   // (src/agent/limits.ts) the software-dev auto-resolve task reuses.
   if (isResourceKill(msg)) return ApplicationFailure.create({ message: signalKillMessage(msg), type: 'agent-infra', nonRetryable: false, cause });
+  // The model provider was unavailable (a 5xx, overloaded, a dropped provider
+  // stream, a request left silent through its retry: task #1243): the harness
+  // has already retried the request, so the activity does not retry it at
+  // once; the workflow waits it out and continues the session
+  // (failures.ts PROVIDER_WAIT_MS), and asks a person only after that.
+  const outage = modelProviderUnavailable(err);
+  if (outage !== undefined) return providerOutageFailure(msg, outage, cause);
   if (isTransportError(err)) return ApplicationFailure.create({ message: msg, type: 'agent-infra', nonRetryable: false, cause });
   return ApplicationFailure.create({ message: msg, type: 'agent-error', nonRetryable: true, cause });
+}
+
+/** A turn stopped mid-run whose session the workflow's next turn of the same
+ * agent continues (out of compute credit, or its model provider unavailable).
+ * kv `turn-stopped:<task>:<agent>`; `compute-stopped:` before task #1250. */
+interface StoppedTurn {
+  role: string;
+  session: string;
+  /** The session the stopped turn started from: a turn from another one is not its continuation. */
+  baseSession: string | null;
+  journalKey?: string;
+  /** How many of the conversation's messages the stopped turn had read. */
+  seen: number;
+  at: number;
+  reason?: 'compute' | 'provider';
+  detail?: string;
+}
+const stoppedTurnKey = (taskId: string, speaker: string) => `turn-stopped:${taskId}:${speaker}`;
+
+/** A turn its model provider failed temporarily: infrastructure, waited out by
+ * the workflow rather than retried at once (`providerOutage` in failures.ts). */
+function providerOutageFailure(message: string, reason: string, cause?: Error): ApplicationFailure {
+  return ApplicationFailure.create({ message, type: 'agent-infra', nonRetryable: true, cause,
+    details: [{ outage: 'provider', reason }] });
+}
+
+/** A classified turn failure's provider outage (providerOutageFailure): its reason, else undefined. */
+function providerOutageReason(failure: unknown): string | undefined {
+  if (!(failure instanceof ApplicationFailure) || failure.type !== 'agent-infra') return undefined;
+  const detail = failure.details?.[0] as { outage?: string; reason?: string } | undefined;
+  return detail?.outage === 'provider' ? detail.reason ?? '' : undefined;
 }
 
 /** The machine a world runs on, as holds price it: what the provider made
@@ -461,6 +503,8 @@ export interface CoreActivityDeps {
   /** Where the subscription-login turns of tasks without a computer run their
    * CLI (src/agent/login-sandbox.ts); by default on `providerConnections`. */
   loginSandboxes?: LoginSandboxes;
+  /** Each project's ready image, which a new world may start from (wiki features/ready-images). */
+  readyImages?: import('../world/ready-images.js').ReadyImages;
   /** The organization's provider accounts, which judge a sub-task's Computer. */
   providerConnections?: import('../platform/agent-params.js').ComputerChecks & Partial<RouterConnections>
     & { funding?(organizationId: string | undefined, provider: string): Promise<'managed' | 'own' | undefined> };
@@ -786,14 +830,16 @@ async function commitInto(world: World, root: string, head: string, source: stri
  * (people's to free or raise), its permission to act for a person was
  * withdrawn (a person's doing), its computer cannot reach tavya for the project's data
  * (another computer is theirs to choose), or the task is itself fixing a reported error
- * (it would report itself in a loop).
+ * (it would report itself in a loop), or its model provider stayed unavailable
+ * through every wait (the provider's outage, not tavya's bug).
  */
 function reportEscalation(task: { id: string; projectId: string; params: Record<string, unknown>; lastView?: TaskView }, view: TaskView): void {
   const before = task.lastView;
   if (before?.status === 'blocked' && before.error === view.error) return;
   const audience = (view.waitingFor as { audience?: string[] } | undefined)?.audience;
   if (audience?.length === 1 && audience[0] === '@admins') return;
-  if (isCapacityEscalation(view.error) || isDelegationWithdrawal(view.error) || isComputerChoiceEscalation(view.error)) return;
+  if (isCapacityEscalation(view.error) || isDelegationWithdrawal(view.error) || isComputerChoiceEscalation(view.error)
+    || isProviderOutageEscalation(view.error)) return;
   if ((task.params?.trigger as { type?: string } | undefined)?.type === ERROR_EVENT_TYPE) return;
   // The task says what failed; the activity that failed says where (its stack),
   // which is what tells one bug from another.
@@ -957,6 +1003,18 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
     return computerLimits(kind, connection?.measuredLimits, connection?.config.limits);
   }
 
+  /** What Auto may give a computer on `kind`: the caps its account is judged
+   * by (WorldProviderConnectionService.limits, which assertFits and "Any"'s
+   * router use), or for "Any" each size's most on some reachable account
+   * (auto-size.ts). Called as a method: a detached `list` lost its `this`,
+   * threw, and left every "Any" task unbounded (#1202's rehearsal). */
+  async function autoSizeLimits(organizationId: string, kind: string): Promise<ComputerLimits | undefined> {
+    const connections = deps.providerConnections;
+    if (connections?.limits) return connections.limits(organizationId, kind);
+    return isAnyProvider(kind) ? undefined : accountLimits(organizationId, kind);
+  }
+  const organizationId0 = (project: { organizationId?: string }) => project.organizationId ?? 'org_personal';
+
   /** The largest disk the account is known to allow; a documented default is
    * not known, and an agent told it has "the largest" would stop asking. */
   async function knownMaxDiskGb(organizationId: string, kind: string): Promise<number | undefined> {
@@ -969,7 +1027,41 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
   async function measureWorldDisk(world: World, taskId: string, timeoutMs?: number): Promise<DiskCheck | undefined> {
     const check = await checkWorldDisk(world, timeoutMs).catch(() => undefined);
     if (check) (await store.kvSet(`world-usage:${taskId}`, JSON.stringify(worldUsage(check))).catch(() => undefined));
+    if (check) await noteWorldUsage(world.handle, taskId, { check }).catch(() => undefined);
     return check;
+  }
+
+  /** Remember what a cloud world used at most (store/world-usage.ts): Auto
+   * sizes the project's next tasks from it (wiki features/auto-computers). */
+  async function noteWorldUsage(handle: WorldHandle, taskId: string, reading: { check?: DiskCheck; outOfMemory?: boolean; outOfDisk?: boolean }) {
+    if (!isRemote(handle.kind)) return;
+    const projectId = typeof handle.meta?.projectId === 'string' ? handle.meta.projectId : await store.taskProjectIdAsync(taskId);
+    if (!projectId) return;
+    const check = reading.check;
+    const kb = (value: number | undefined) => value == null ? undefined : value / 1024;
+    const usedMemoryKb = check?.memory ? check.memory.totalKb - check.memory.availKb : undefined;
+    await recordWorldUsage(store.db, { taskId, generation: handle.generation ?? 1, projectId, provider: handle.kind,
+      machine: (handle.meta?.computer as MachineShape | undefined) ?? {}, auto: Boolean(handle.meta?.autoSize),
+      memoryMb: kb(Math.max(check?.peak?.memoryKb ?? 0, usedMemoryKb ?? 0) || undefined), diskMb: kb(check?.disk.usedKb),
+      ...(check?.peak ? { load: check.peak.load, memoryKills: check.peak.guardKills } : {}),
+      ...(reading.outOfMemory ? { outOfMemory: true } : {}), ...(reading.outOfDisk ? { outOfDisk: true } : {}) });
+  }
+
+  /** A cloud world whose Auto-sized memory ran out asks for the next size up
+   * (auto-size.ts bumpAutoSize); a running Do agent is told to pause so it
+   * moves, through the conversation, so people see it too. */
+  async function outgrewMemory(handle: WorldHandle, taskId: string, tell: boolean, kills?: number): Promise<void> {
+    const project = await store.getProject(String(handle.meta?.projectId ?? (await store.taskProjectIdAsync(taskId)) ?? ''));
+    if (!project) return;
+    const provider = (await store.effectiveTaskConfig(project, taskId)).worldProvider ?? handle.kind;
+    const limits = await autoSizeLimits(organizationId0(project), isAnyProvider(provider) ? provider : handle.kind);
+    const change = await bumpAutoSize(store, taskId, handle, limits, kills != null ? { kills } : {});
+    if (!change) return;
+    (await record(taskId, 'world.auto-sized', { bump: true, from: change.from, to: change.to, reason: change.reason }));
+    if (!tell || !deps.client) return;
+    const message: Message = { id: `auto-size-${Date.now()}`, role: 'user', ts: Date.now(), text: autoBumpNotice(change, BRAND) };
+    await deps.client.workflow.getHandle(taskId).signal('followUp', message, 'do');
+    (await record(taskId, 'conversation.message', { role: 'do', message }));
   }
 
   /** Before an agent starts in a cloud world: make sure it can start (the
@@ -1010,6 +1102,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       void (async () => {
         const check = await measureWorldDisk(world, taskId);
         if (!check || stopped) return;
+        if ((check.peak?.guardKills ?? 0) > 0) await outgrewMemory(world.handle, taskId, true, check.peak!.guardKills).catch(() => undefined);
         const ratio = diskRatio(check.disk);
         if (ratio < DISK_REARM_RATIO) { (await store.kvDelete(`disk-alert:${taskId}`)); return; }
         if (ratio < DISK_WARN_RATIO || (await store.kvGet(`disk-alert:${taskId}`))) return;
@@ -2659,7 +2752,12 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       // The wiki is checked out beside source work only (see above).
       const wikiCheckedOut = developmentSources.length > 0 && !!wikiRoot && (!remote || !!wikiRepository);
       const requestedSources = [...developmentSources, ...(wikiCheckedOut ? [wikiRoot!] : [])];
-      const executionConfig = project ? (await store.effectiveTaskConfig(project, args.taskId)) : undefined;
+      // Sizes nobody set are Auto's (wiki features/auto-computers): what the
+      // project's recent tasks used, within what this task may run on; on a
+      // Retry, the size its last world had (raised if it ran out of memory).
+      const autoSized = project && remote ? await sizedTaskConfig(store, project, args.taskId, {
+        limits: () => autoSizeLimits(organizationId0(project), kind) }) : undefined;
+      const executionConfig = autoSized?.config ?? (project ? (await store.effectiveTaskConfig(project, args.taskId)) : undefined);
       // The resource versions setup restores: a sub-task starts from its
       // parent's copy of each writable resource, saved when it was created
       // (prepareChildTask), as it starts from its branch; a fork from its source's.
@@ -2675,11 +2773,15 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         gaveWay = await servedHere({ holdsData: dataNeed });
         if (gaveWay) routed = true;
       }
-      /** The task's Computer on `kind`, its disk large enough for the data. */
-      const sizedFor = (kind: WorldKind): typeof executionConfig => {
-        const diskGb = diskHolding(kind, executionConfig?.resources?.diskGb, dataNeed?.diskGb);
-        return !executionConfig || diskGb === executionConfig.resources?.diskGb ? executionConfig
-          : { ...executionConfig, resources: { ...executionConfig.resources, diskGb } };
+      /** The task's Computer on `kind`'s account: each size Auto chose at
+       * most what that account allows (fitAutoFill), never a reason to refuse it. */
+      const fittedFor = async (kind: WorldKind): Promise<{ config: typeof executionConfig; auto?: AutoSizeMeta }> =>
+        autoSized?.auto ? fitAutoFill(autoSized, await autoSizeLimits(organizationId, kind)) : { config: executionConfig };
+      /** `config` (the task's Computer on `kind`), its disk large enough for the data. */
+      const sizedFor = (kind: WorldKind, config: typeof executionConfig = executionConfig): typeof executionConfig => {
+        const diskGb = diskHolding(kind, config?.resources?.diskGb, dataNeed?.diskGb);
+        return !config || diskGb === config.resources?.diskGb ? config
+          : { ...config, resources: { ...config.resources, diskGb } };
       };
       const githubIsAuthority = remotePolicyOf(executionConfig) === 'pr';
       // Remote providers always need a network transport. Local PR worlds also
@@ -2816,7 +2918,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       }
       const provisionOn = async (kind: WorldKind, routedReason?: string): Promise<WorldHandle> => {
         startCancellationHeartbeat(kind);
-        const sized = sizedFor(kind);
+        const fitted = await fittedFor(kind);
+        const sized = sizedFor(kind, fitted.config);
         const environmentSelection = projectId
           ? (await selectProjectEnvironment(store, projectId, kind, executionConfig?.environment, forkCheckpoint?.environment, sized?.resources))
           : { built: false, environment: executionConfig?.environment };
@@ -2833,10 +2936,23 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             throw capacityFailure(error) ?? error;
           }
         }
+        // The project's ready image (wiki features/ready-images): what this
+        // world will look like is the plan of the next one; whether it may
+        // start from the current one, or why not, is recorded either way.
+        const readyPlan = { sources: worldSources, bases: Object.fromEntries(worldSources.map((source) =>
+          [source, repositoryBranches[source]?.base ?? args.base])), ...(args.multiPr ? { nested: true } : {}),
+          ...(wikiCheckedOut && remote ? { wiki: worldSources[worldSources.length - 1] } : {}) };
+        if (remote && projectId && deps.readyImages && !forkSource && !childStack)
+          await deps.readyImages.recordPlan({ projectId, organizationId, provider: kind, plan: readyPlan }).catch(() => undefined);
+        const readyChoice = remote && projectId && project && deps.readyImages ? await deps.readyImages.choose({ projectId,
+          organizationId, provider: kind, shape: machineShape(sized), flavor: executionConfig?.environment?.flavor,
+          environment: environmentSelection.spec ?? undefined, plan: readyPlan, fork: Boolean(forkSource) })
+          .catch(() => undefined) : undefined;
         // Keep provisioning and durable registration in the same transition as
         // allocation. The orphan reaper must not mistake an in-flight replacement
-        // for a duplicate of the previously registered sandbox.
-        const provision = async () => {
+        // for a duplicate of the previously registered sandbox. With a ready
+        // image, a failure keeps the lease: the world is made again without it.
+        const provision = async (image?: import('../store/ready-images.js').ReadyImage) => {
           let world: World;
           const generation = (((await store.currentWorld(args.taskId))?.generation ?? 0) + 1);
           try {
@@ -2863,11 +2979,12 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
               ...(Object.keys(repositoryAuthorities).length ? { repositoryAuthorities } : {}),
               ...(Object.keys(repositoryOrigins).length ? { repositoryOrigins } : {}),
               network: executionConfig?.network,
-              environment: environmentSelection.environment,
+              environment: image?.ref ? { ...environmentSelection.environment, snapshot: image.ref } : environmentSelection.environment,
+              ...(image ? { readyImage: { repos: image.detail.repos.map((repo) => ({ source: repo.source, root: repo.root })) } } : {}),
               resources: sized?.resources,
             });
           } catch (error) {
-            if (acquired) (await deps.runners?.release(acquired.leaseId, kind));
+            if (acquired && !image) (await deps.runners?.release(acquired.leaseId, kind));
             stopCancellationHeartbeat();
             if (remote && isTransportError(error)) {
               const full = capacityFailure(error);
@@ -2883,19 +3000,9 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             throw error;
           }
           try {
-            if (wikiRoot && requestedSources.includes(wikiRoot) && world.handle.repos?.length) {
-              const wikiSource = remote ? worldSources[worldSources.length - 1] : wikiRoot;
-              const wiki = wikiSource && world.handle.repos.find((repo) => sameRepository(worldRepoSource(repo), wikiSource)
-                || sameRepository(repo.repo, wikiSource));
-              if (wiki) wiki.role = 'project-wiki';
-            }
-            // A platform-owned companion must not unexpectedly move agents out of
-            // the project's only development repository. Keep `root` as the world
-            // boundary so the wiki remains accessible, and select that development
-            // checkout as the default cwd. Genuine multi-development-repo projects
-            // retain the encompassing root as their working directory.
-            const developmentRepos = worldRepos(world.handle).filter((repo) => repo.role !== 'project-wiki');
-            if (developmentRepos.length === 1) world.handle.workdir = developmentRepos[0]!.root;
+            // The wiki's role and the agent's working folder (world/workdir.ts; a ready image's builder does the same).
+            const developmentRepos = selectWorkdir(world.handle,
+              wikiRoot && requestedSources.includes(wikiRoot) ? (remote ? worldSources[worldSources.length - 1] : wikiRoot) : undefined);
             // Provisioning may have replaced a missing base with an actual named
             // branch. Persist that fact, so views, retries and new attempts do not
             // reintroduce the missing name. Never let a companion wiki set task policy.
@@ -2933,17 +3040,25 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
               'The source task worked on before this fork started, so its files are from after the message it forks from.'];
             if (forkSource?.files?.kind === 'commits')
               world.handle.warnings = [...(world.handle.warnings ?? []), ...await resetForkCommits(world, forkSource.files.commits)];
+            if (image) await deps.readyImages!.tidy(world, image);
             if (projectId && deps.resources) {
               activitySignal?.throwIfAborted();
               world.handle = await timed('world.resources', () => deps.resources!.materialize(projectId, args.taskId, world, generation, setupRevisions,
-                { signal: activitySignal, clock }));
+                { signal: activitySignal, clock, ...(image ? { overImage: image.detail.resources } : {}) }));
             }
             if (projectId) {
               activitySignal?.throwIfAborted();
+              // A ready image ran setup already.
               const runtime = await activateProjectRuntime({ world, store, projectId, taskId: args.taskId,
-                selection: environmentSelection, resources: deps.resources, services: forkCheckpoint?.services, runSetupIfUnbuilt: true });
+                selection: image ? { ...environmentSelection, built: true } : environmentSelection, resources: deps.resources,
+                services: forkCheckpoint?.services, runSetupIfUnbuilt: true });
               world.handle = runtime.handle;
               for (const warning of runtime.warnings) (await record(args.taskId, 'world.warning', { warning }));
+            }
+            if (image) {
+              const used = await deps.readyImages!.used(world, image);
+              world.handle = used.handle;
+              (await record(args.taskId, 'world.ready-image', used.event));
             }
             if (profile) world.handle.meta = { ...world.handle.meta,
               gitProfile: profile.name, gitProfileScope: gitBinding.scope };
@@ -2953,7 +3068,11 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             // when the task's Computer later asks for another (src/world/runners.ts).
             // The Computer as asked, not as sized for the data: the sweep must
             // not take a disk raised for the data for a change of size.
-            if (remote && executionConfig) world.handle.meta = { ...world.handle.meta, computer: machineShape(executionConfig) };
+            if (remote && fitted.config) world.handle.meta = { ...world.handle.meta, computer: machineShape(fitted.config) };
+            if (remote && fitted.auto) {
+              world.handle.meta = { ...world.handle.meta, autoSize: fitted.auto };
+              (await record(args.taskId, 'world.auto-sized', { ...fitted.auto, machine: machineShape(fitted.config) }));
+            }
             // Where "Any" put it and why: the task page and the World prompt say so.
             if (routedReason) world.handle.meta = { ...world.handle.meta, routed: routedReason };
             // The ballast a full disk gives up so the agent can still start, and the first reading.
@@ -2980,15 +3099,34 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             await deps.resources?.release(world.handle, world).catch(() => undefined);
             await destroyWorldServices(args.taskId, world).catch(() => undefined);
             await world.destroy().catch(() => undefined);
-            if (acquired) (await deps.runners?.release(acquired.leaseId, kind));
+            if (acquired && !image) (await deps.runners?.release(acquired.leaseId, kind));
             stopCancellationHeartbeat();
             throw error;
           }
           stopCancellationHeartbeat();
           return world.handle;
         };
+        /** From the ready image if it may; anything that goes wrong there makes the world as always. */
+        const provisionReady = async (): Promise<WorldHandle> => {
+          const image = readyChoice?.image;
+          if (!image) {
+            if (readyChoice?.reason) (await record(args.taskId, 'world.ready-image', { used: false, reason: readyChoice.reason }));
+            return provision();
+          }
+          try { return await provision(image); }
+          catch (error) {
+            if (activitySignal?.aborted || capacityFailure(error)) {
+              if (acquired) (await deps.runners?.release(acquired.leaseId, kind));
+              throw error;
+            }
+            const reason = await deps.readyImages!.failed(image, error);
+            (await record(args.taskId, 'world.ready-image', { used: false, imageId: image.id, reason }));
+            startCancellationHeartbeat(kind);
+            return provision();
+          }
+        };
         try {
-          return await (worlds.withOperation ? worlds.withOperation(args.taskId, provision) : provision());
+          return await (worlds.withOperation ? worlds.withOperation(args.taskId, provisionReady) : provisionReady());
         } finally { stopCancellationHeartbeat(); }
       };
       if (!routed) {
@@ -2997,7 +3135,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         // (wiki features/compute-routing § Quote).
         const above = remote && executionConfig?.maxPriceMicrosPerHour != null && deps.providerConnections?.list && deps.providerConnections.managedConnections
           ? await new ComputeRouter(store, deps.providerConnections as RouterConnections).aboveCeiling(organizationId, kind, sizedFor(kind),
-            tavyaNeed ? { reachesTavya: tavyaNeed } : {}) : undefined;
+            { ...(tavyaNeed ? { reachesTavya: tavyaNeed } : {}), ...(autoSized?.auto ? { auto: autoSized.auto.dimensions } : {}) }) : undefined;
         if (above) { stopCancellationHeartbeat(); throw capacityFailure(above)!; }
         // A named provider: its own refusal queues the task for that account,
         // as admission's does (account-room.ts); a machine takes it off.
@@ -3008,7 +3146,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         } catch (error) {
           if (capacityCause(error)?.name === 'ProviderCapacityFull' && remote) {
             const funding = await deps.providerConnections?.funding?.(organizationId, kind).catch(() => undefined);
-            const shape = machineShape(sizedFor(kind));
+            const shape = machineShape(sizedFor(kind, (await fittedFor(kind)).config));
             await enqueue(store, { taskId: args.taskId, organizationId, account: accountKey(funding === 'managed' ? MANAGED_COMPUTE : organizationId, kind),
               ...(shape.cpu !== undefined ? { cpu: shape.cpu } : {}), ...(shape.diskGb !== undefined ? { diskGb: shape.diskGb } : {}) }).catch(() => undefined);
           }
@@ -3021,7 +3159,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         ? new ComputeRouter(store, deps.providerConnections as RouterConnections) : undefined;
       if (!router || !project) throw new Error('provider "Any" needs a project and connected computers');
       const route = await router.route(organizationId, executionConfig, undefined, { taskId: args.taskId, worldId: args.taskId },
-        { ...(tavyaNeed ? { reachesTavya: tavyaNeed } : {}), ...(dataNeed ? { holdsData: dataNeed } : {}) });
+        { ...(tavyaNeed ? { reachesTavya: tavyaNeed } : {}), ...(dataNeed ? { holdsData: dataNeed } : {}),
+          ...(autoSized?.auto ? { auto: autoSized.auto.dimensions } : {}) });
       const instead = gaveWay ? `${providerLabel(kind)}, the default, ${gaveWay.includes(DISK_CANNOT_HOLD_DATA)
         ? DISK_CANNOT_HOLD_DATA : `can't reach ${BRAND}`}` : undefined;
       try {
@@ -3412,16 +3551,19 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       } catch {
         /* not running inside a Temporal activity (e.g. a direct unit test) */
       }
-      // A turn stopped when its compute hold ran out (watchComputeHold) is
-      // started again by the workflow's Out of compute wait, from the session it
-      // had started from. Continue the stopped session instead, with what it
-      // recorded; follow-ups it never read stay undelivered for the next turn.
-      let computeResumed: { seen: number } | undefined;
+      // A turn stopped mid-run — its compute hold ran out (watchComputeHold), or
+      // its model provider was unavailable (modelProviderUnavailable) — is started
+      // again by the workflow once its wait ends: continue the stopped session
+      // with what it recorded, instead of handing it the turn's input again. What
+      // reached the conversation meanwhile (a person's message ending the wait)
+      // follows the notice, so it is read now, not after the continued work.
+      let stoppedResumed: { seen: number } | undefined;
       if (!resumedActivityAttempt) {
-        const stoppedKey = `compute-stopped:${args.taskId}:${speaker}`;
-        let stopped: { role?: string; session?: string; baseSession?: string | null; journalKey?: string; seen?: number; at?: number } | undefined;
-        try { stopped = JSON.parse((await store.kvGet(stoppedKey)) ?? 'null') ?? undefined; } catch { stopped = undefined; }
-        if (stopped) (await store.kvDelete(stoppedKey));
+        let stopped: StoppedTurn | undefined;
+        for (const key of [stoppedTurnKey(args.taskId, speaker), `compute-stopped:${args.taskId}:${speaker}`]) {
+          try { stopped = JSON.parse((await store.kvGet(key)) ?? 'null') ?? undefined; } catch { stopped = undefined; }
+          if (stopped) { (await store.kvDelete(key)); break; }
+        }
         if (stopped?.session && stopped.role === args.role && (stopped.baseSession ?? null) === (args.session ?? null)
           && Date.now() - Number(stopped.at) < 7 * 24 * 60 * 60_000) {
           try { restoredJournal = stopped.journalKey ? JSON.parse((await store.kvGet(stopped.journalKey)) ?? 'null') ?? undefined : undefined; }
@@ -3430,10 +3572,15 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           hbSession = stopped.session;
           liveChannel = false;
           deliveredMessages = 0;
-          computeResumed = { seen: Math.max(Number(stopped.seen) || 0, restoredJournal?.delivered ?? 0) };
-          messages = [{ id: `compute-resumed-${Date.now()}`, role: 'user', ts: Date.now(),
-            text: `(This turn was stopped because the organization ran out of ${BRAND} credits, and the computer was parked; there are credits again. ${INTERRUPTED_COMMANDS} ${INTERRUPTED_REPLY})` }];
-          (await record(args.taskId, 'turn.resumed', { role: args.role, reason: 'compute' }));
+          const read = Math.min(Math.max(Number(stopped.seen) || 0, restoredJournal?.delivered ?? 0), messages.length);
+          stoppedResumed = { seen: messages.length };
+          const provider = stopped.reason === 'provider';
+          messages = [{ id: `${provider ? 'provider' : 'compute'}-resumed-${Date.now()}`, role: 'user', ts: Date.now(),
+            text: provider
+              ? `(This turn was interrupted mid-run because the model provider was unavailable${stopped.detail ? ` (${stopped.detail.replace(/[.\s]+$/, '')})` : ''}; ${BRAND} waited and is continuing it. ${INTERRUPTED_COMMANDS} ${INTERRUPTED_REPLY})`
+              : `(This turn was stopped because the organization ran out of ${BRAND} credits, and the computer was parked; there are credits again. ${INTERRUPTED_COMMANDS} ${INTERRUPTED_REPLY})` },
+          ...messages.slice(read)];
+          (await record(args.taskId, 'turn.resumed', { role: args.role, reason: provider ? 'provider' : 'compute' }));
         }
       }
 
@@ -4030,7 +4177,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       // its session began: editing them never invalidates a running session's
       // prompt cache. The marker is filled in just before the provider call.
       const notesPin = longRunning ? await notesPinFor(store, deps.contentDir ?? paths().content, args.taskId, args.task.projectId).catch(() => undefined) : undefined;
-      const longRunningPlan = longRunning && !resumedActivityAttempt && !computeResumed && !fork && !forkNotice
+      const longRunningPlan = longRunning && !resumedActivityAttempt && !stoppedResumed && !fork && !forkNotice
         ? await planLongRunningTurn(store, { taskId: conversationTaskId, speaker, params: turnParams,
           messages, ...(session ? { session } : {}), ...(deliveredMessages !== undefined ? { deliveredMessages } : {}), now: turnStartedAt,
           notesEmpty: !(await notesPin?.read().catch(() => undefined))?.body })
@@ -4127,10 +4274,13 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         const stored = (await store.currentWorld(args.taskId)) as WorldHandle | undefined;
         if (stored?.meta?.computer && (stored.generation ?? 1) === (args.worldHandle.generation ?? 1))
           promptWorld = { ...args.worldHandle, meta: { ...args.worldHandle.meta, computer: stored.meta.computer,
-            ...(stored.meta.routed ? { routed: stored.meta.routed } : {}) } };
+            ...(stored.meta.routed ? { routed: stored.meta.routed } : {}),
+            ...(stored.meta.autoSize ? { autoSize: stored.meta.autoSize } : {}) } };
         // Only a cloud world has a machine to name; the task was read once above (RT-14).
         const project = promptWorld.meta?.computer ? (await store.getProject(args.task.projectId)) : undefined;
-        const effective = project ? applyComputer(await store.effectiveProjectConfig(project), normalizeComputer(preparationTask?.params.computer)) : undefined;
+        // Auto's sizes are the world's own, raised when it ran out of memory (auto-size.ts).
+        const effective = project ? (await fillAutoSize(store, { project, taskId: args.taskId, world: stored,
+          config: applyComputer(await store.effectiveProjectConfig(project), normalizeComputer(preparationTask?.params.computer)) })).config : undefined;
         if (effective) requestedComputer = machineShape(effective);
         anyProvider = isAnyProvider(effective?.worldProvider);
         if (project?.organizationId) {
@@ -4313,7 +4463,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       }
       // What people changed on the task's to-do list since the agent was last
       // told: a quiet note on the newest message it has not read, never a wake
-      // of its own (wiki features/task-todos). Read once: a retried attempt
+      // of its own (wiki features/task-status). Read once: a retried attempt
       // resumes a session that already has it.
       if (args.role === 'do' && !resumedActivityAttempt && messages.length > (deliveredMessages ?? 0)) {
         const notice = await new TaskTodos(store).takeNotice(args.taskId).catch(() => undefined);
@@ -4876,7 +5026,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         const withNotes = (prompt: string, text: string | undefined) => notesPin ? prompt.replace(NOTES_MARKER, text ?? notesPin.section(undefined)) : prompt;
         let pinnedText = notesPin ? await pinnedNotes(store, conversationTaskId, speaker, session) : undefined;
         if (longRunningPlan?.reason) {
-          // One short step for the old session to bring its Notes and the to-do list up to date.
+          // One short step for the old session to bring its Notes and the Status card up to date.
           if (longRunningPlan.upkeep && session) {
             const upkeep = await runRuntimeTurn({ version: KARMAX_RUNTIME_PROTOCOL, input: { ...turnInput,
               systemPrompt: withNotes(turnInput.systemPrompt, pinnedText ?? notesPin?.section(await notesPin.read())),
@@ -4900,7 +5050,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           // The conversation's marker where the new session began (one thread for people).
           (await record(args.taskId, 'agent.activity', { id: 'session-renewed', kind: 'status', phase: 'completed',
             title: SESSION_RENEWED_TITLES[longRunningPlan.reason],
-            detail: `Fresh session ${longRunningPlan.number}: it starts from the agent's Notes, the to-do list, the last exchanges word for word and the new messages${
+            detail: `Fresh session ${longRunningPlan.number}: it starts from the agent's Notes, the Status card, the last exchanges word for word and the new messages${
               previousMeter?.contextTokens ? ` (the last session held about ${Math.round(previousMeter.contextTokens / 1000)}k tokens)` : ''}.`,
             role: args.role, ...(sharedConversation ? { participant: speaker } : {}), attempt: activityAttempt, workflowRunId,
             ...((args.agentTurnId ?? legacyAgentTurnId) ? { turnId: args.agentTurnId ?? legacyAgentTurnId } : {}) }));
@@ -4951,7 +5101,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         if (resumedActivityAttempt && (args.role !== 'confirm' || sharedConversation)) {
           result.delivered = Math.max(restoredJournal?.delivered ?? 0, args.messages.length);
         }
-        if (computeResumed && (args.role !== 'confirm' || sharedConversation)) result.delivered = computeResumed.seen;
+        if (stoppedResumed && (args.role !== 'confirm' || sharedConversation)) result.delivered = stoppedResumed.seen;
         if (args.role === 'confirm' && result.confirmDecision?.action === 'confirm' && result.confirmDecision.otherAttempts) {
           (await store.kvSet(`attempt-choice:${args.taskId}`, result.confirmDecision.otherAttempts));
         }
@@ -4974,11 +5124,19 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         // Its compute hold ran out (watchComputeHold): keep the stopped session,
         // so the turn the Out of compute wait starts once there is credit
         // continues it rather than starting this one over.
-        if (computeStop.signal.aborted && !signal?.aborted) {
-          (await store.kvSet(`compute-stopped:${args.taskId}:${speaker}`, JSON.stringify({ role: args.role,
-            session: hbSession ?? session, baseSession: args.session ?? null,
+        // The same when its model provider was unavailable: the workflow's wait
+        // ends in a turn that continues this session (stoppedTurnKey).
+        const rememberStopped = async (reason: StoppedTurn['reason'], detail?: string) => {
+          const session_ = hbSession ?? session;
+          if (!session_) return;
+          const record: StoppedTurn = { role: args.role, session: session_, baseSession: args.session ?? null,
             journalKey: turnSessionKey ? `${turnSessionKey}:journal` : undefined,
-            seen: Math.max(computeResumed?.seen ?? args.messages.length, restoredJournal?.delivered ?? 0), at: Date.now() })));
+            seen: Math.max(stoppedResumed?.seen ?? args.messages.length, restoredJournal?.delivered ?? 0), at: Date.now(),
+            reason, ...(detail ? { detail } : {}) };
+          (await store.kvSet(stoppedTurnKey(args.taskId, speaker), JSON.stringify(record)));
+        };
+        if (computeStop.signal.aborted && !signal?.aborted) {
+          await rememberStopped('compute');
           throw capacityFailure(computeStop.signal.reason) ?? computeStop.signal.reason;
         }
         // Providers often surface their own generic AbortError after the activity
@@ -5037,16 +5195,30 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           const check = remoteWorld ? await measureWorldDisk(world, args.taskId, 20_000) : undefined;
           if (isDiskFullMessage(turnError instanceof Error ? turnError.message : String(turnError)) || diskWasFull(check)) {
             (await store.kvSet(`disk-full:${args.taskId}`, String(Date.now())).catch(() => undefined));
+            if (remoteWorld) await noteWorldUsage(world.handle, args.taskId, { outOfDisk: true }).catch(() => undefined);
             const maxDiskGb = remoteWorld ? await knownMaxDiskGb(organizationId, args.worldHandle.kind) : undefined;
             throw ApplicationFailure.create({ type: 'world-disk-full', nonRetryable: true, cause: turnError instanceof Error ? turnError : undefined,
               message: outOfDiskMessage({ disk: check?.disk, maxDiskGb, taskId: args.taskId,
                 detail: turnError instanceof Error ? turnError.message : String(turnError) }) });
           }
         }
-        if (!diagnosing) throw failure;
+        if (!diagnosing) {
+          const outage = providerOutageReason(failure);
+          if (outage !== undefined) await rememberStopped('provider', outage);
+          throw failure;
+        }
         const diagnosis = await diagnosing;
         if (diagnosis && turnSessionKey) (await store.kvSet(`${turnSessionKey}:interruption`, JSON.stringify(diagnosis)));
-        throw classifyTurnError(turnError, profile.provider, { diagnosis });
+        // Out of memory: the project learns it, and an Auto-sized task asks for
+        // the next size up, which it moves to at its next park (auto-size.ts).
+        if (diagnosis?.memoryExhausted && remoteWorld) {
+          await noteWorldUsage(world.handle, args.taskId, { outOfMemory: true }).catch(() => undefined);
+          await outgrewMemory(world.handle, args.taskId, false).catch(() => undefined);
+        }
+        const diagnosed = classifyTurnError(turnError, profile.provider, { diagnosis });
+        const outage = providerOutageReason(diagnosed);
+        if (outage !== undefined) await rememberStopped('provider', outage);
+        throw diagnosed;
       } finally {
         stopDiskWatch?.();
         stopComputeWatch?.();

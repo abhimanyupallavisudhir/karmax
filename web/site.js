@@ -219,7 +219,7 @@
     ['Where to look', [
       ['for-me', 'For me', 'Tasks in this organization waiting on you: questions, reviews, approvals, assignments, mentions, and your drafts.', 'for:me'],
       ['inbox', 'Inbox', 'What needs you in every organization, plus notices. The bell counts what you haven’t read.', 'bell, notifications, /api/inbox'],
-      ['todo', 'To-do list', 'A task’s checklist: what its agent still has to do, and under You, what it waits on from you.'],
+      ['todo', 'Status card', 'A task’s summary of what you need to know now: what needs you, answers to your questions, notes, and the agent’s work.', 'to-do list, update_status, tavya task status'],
       ['parameters', 'Parameters', 'A task’s settings: its agents, computer, authorization, triggers and budget. Some stay editable while it runs.'],
       ['priority', 'Priority', 'Which task gets model quota first when logins are busy; quota is kept back for higher priorities.', 'priority:>=2'],
       ['urgency', 'Urgency', 'How loudly a notification alerts you. Agents set it when they need you.'],

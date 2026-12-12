@@ -203,7 +203,7 @@ export class AuthorizationEngine {
     let old: boolean;
     try { old = await legacy(); } catch { old = false; }
     const outcome: ShadowOutcome = { site, engine: decision.allow, legacy: old, detail, at: Date.now() };
-    await recordShadow(outcome, this.deps.authorization);
+    await recordShadow(outcome, this.deps.authorization, this.deps.store);
     return decision;
   }
 }
