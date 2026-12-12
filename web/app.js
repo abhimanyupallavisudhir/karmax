@@ -24995,6 +24995,61 @@ function filesUpRoute(pid, filePath) {
   if (FV.parts(filePath).length) return filesRoute(pid, FV.parent(filePath));
   return S.tab === 'orgfiles' && pid ? orgFilesRoute() : null;
 }
+// ── Storage meter (wiki features/project-files § Storage meter) ─────────────
+// The organization's stored bytes against its limit: a small bar at the end of
+// the Files bar, linking to Plan & billing (where 100 GB packs are added), the
+// rest in its tooltip. GET …/storage-usage reads write-time totals, so it is
+// cheap; the last answer shows at once and a fresh one replaces it. The slot
+// stays empty until an answer comes and when none does (no spinner that could
+// stay). Without the organization's total (organization:read, as on Plan &
+// billing) there is no bar: only the projects' sizes the caller may read.
+const STORAGE_USAGE = new Map(); // organizationId → the last answer
+function storageUsageCached(organizationId) { return STORAGE_USAGE.get(organizationId) || null; }
+function storageMeterSlotHtml(organizationId) {
+  const usage = storageUsageCached(organizationId);
+  return `<span class="files-usage-slot" id="files-usage" data-org="${esc(organizationId || '')}">${usage?.organization ? storageMeterHtml(usage.organization, organizationId) : ''}</span>`;
+}
+// What the bar's tooltip says: the figure, what happens near and at the limit
+// (the existing over-quota rules), what counts, and where the click goes.
+function storageMeterTip(total) {
+  const used = formatBytes(total.usedBytes);
+  if (total.quotaBytes == null) return `${used} stored: project data (every version, stored once), saved task workspaces and review files.`;
+  const limit = formatBytes(total.quotaBytes);
+  const lines = [`Storage: ${used} of ${limit}`];
+  if (total.state === 'full') {
+    lines.push(total.overQuota
+      ? `Full: adding data is paused. Free some space or add a 100 GB pack by ${new Date(total.overQuota.deleteAt).toLocaleDateString()}. After that, stored data is deleted, older versions first, until it fits.`
+      : 'Full: adding data is paused. Free some space, or add a 100 GB pack.');
+  } else if (total.state === 'near') lines.push(`Nearly full: at ${limit}, adding data pauses.`);
+  lines.push(`Counts project data (every version, stored once) ${formatBytes(total.dataBytes)}, and saved task workspaces and review files ${formatBytes(total.otherBytes)}.`);
+  lines.push('Click for Plan & billing, where 100 GB packs are added.');
+  return lines.join('\n');
+}
+function storageMeterHtml(total, organizationId) {
+  const tip = storageMeterTip(total);
+  const text = total.quotaBytes == null ? `<b>${esc(formatBytes(total.usedBytes))}</b>`
+    : `<b>${esc(formatBytes(total.usedBytes))}</b> <span class="files-usage-of">of ${esc(formatBytes(total.quotaBytes))}</span>`;
+  const body = `${planMeter(total.usedBytes, total.quotaBytes)}<span class="files-usage-text">${text}</span>`;
+  const state = ` ${esc(total.state || 'ok')}`;
+  // On a private installation without a limit there are no packs to add: the figure alone.
+  if (total.quotaBytes == null) return `<span class="files-usage${state}" title="${esc(tip)}">${body}</span>`;
+  const org = organizationById(organizationId) || currentOrg();
+  return `<a class="files-usage${state}" data-spa href="${esc(`${globalRoute('organization', org)}#settings-plan`)}" title="${esc(tip)}" aria-label="${esc(tip)}">${body}</a>`;
+}
+async function loadStorageMeter(organizationId, projectId) {
+  if (!organizationId) return null;
+  let usage;
+  try { usage = await api(`/api/organizations/${encodeURIComponent(organizationId)}/storage-usage${projectId ? `?project=${encodeURIComponent(projectId)}` : ''}`); }
+  catch { return null; }
+  // A project's answer narrows the projects, not the total: keep every size the last full answer had.
+  const before = storageUsageCached(organizationId);
+  const merged = projectId && before ? { ...usage, projects: [...(before.projects || []).filter((p) => p.projectId !== projectId), ...usage.projects] } : usage;
+  STORAGE_USAGE.set(organizationId, merged);
+  const slot = $('#files-usage');
+  if (slot && slot.dataset.org === organizationId) slot.innerHTML = usage.organization ? storageMeterHtml(usage.organization, organizationId) : '';
+  return merged;
+}
+
 // Going up is the address bar's crumbs (or Backspace): no separate Up button.
 function filesBarHtml({ pid, view, crumbs, tools = '' }) {
   return `<div class="files-bar">
@@ -25015,7 +25070,7 @@ function filesView(proj) {
   return `<div class="files-page" id="files-page" data-scope="${scope}" data-project="${esc(proj.id)}" data-path="${esc(filePath)}" data-view="${esc(view)}">
     ${scope === 'org' ? ORG_FILES_TITLE : ''}${filesBarHtml({ pid: proj.id, view, crumbs: filesCrumbsHtml(proj, parts), tools: `<span class="files-actions" id="files-actions"></span><span class="files-source" id="files-source"></span>
       <button type="button" class="btn sm icon files-share" id="files-share" data-tool="Share" title="Share a public link" aria-label="Share"${sharing?.canShare && !view ? '' : ' hidden'}>${FV.ICONS.share}</button>
-      ${filesFilterButtonHtml()}${filesLayoutHtml(filesLayoutFor(proj.id, filePath))}` })}
+      ${filesFilterButtonHtml()}${filesLayoutHtml(filesLayoutFor(proj.id, filePath))}${storageMeterSlotHtml(proj.organizationId)}` })}
     <div class="files-body" id="files-body"><div class="files-status" role="status" aria-busy="true">Loading…</div></div>
     ${filesTermPanelHtml()}
     ${!parts.length && !view ? artifactGalleryShellHtml() : ''}
@@ -25047,7 +25102,7 @@ const ORG_FILES_TITLE = '<h1 class="page-title files-title">Files</h1>';
 function orgFilesView() {
   const org = currentOrg();
   return `<div class="files-page" id="files-page" data-scope="org" data-project="" data-path="" data-view="">
-    ${ORG_FILES_TITLE}${filesBarHtml({ pid: null, view: '', crumbs: `<nav class="files-crumbs" aria-label="Path"><a class="files-crumb files-crumb-root" data-spa href="${esc(orgFilesRoute())}" aria-current="page">${esc(orgSlug(org))}</a></nav>`, tools: filesFilterButtonHtml(false) })}
+    ${ORG_FILES_TITLE}${filesBarHtml({ pid: null, view: '', crumbs: `<nav class="files-crumbs" aria-label="Path"><a class="files-crumb files-crumb-root" data-spa href="${esc(orgFilesRoute())}" aria-current="page">${esc(orgSlug(org))}</a></nav>`, tools: `${filesFilterButtonHtml(false)}${storageMeterSlotHtml(org?.id)}` })}
     <div class="files-body" id="files-body"></div>
     ${artifactGalleryShellHtml()}
   </div>`;
@@ -25063,9 +25118,15 @@ function wireOrgFilesView() {
   bar?.addEventListener('click', (event) => { if (!event.target.closest('a, input')) editFilesAddress(); });
   $('#files-filter-open')?.addEventListener('click', () => openFilesFilter());
   installFilesKeys();
-  // A folder per project. Modified and Size stay empty: nothing records a
-  // project's last change or size cheaply, and this page never scans for them.
-  const node = { path: '', kind: 'directory', entries: orgFilesProjects().map((p) => ({ name: projectSlug(p), kind: 'directory' })) };
+  // A folder per project. Size is its stored data, from the storage meter's
+  // write-time totals (once they answer); Modified stays empty: nothing
+  // records a project's last change cheaply, and this page never scans.
+  const projects = orgFilesProjects();
+  const sized = (usage) => {
+    const bytes = new Map((usage?.projects || []).map((entry) => [entry.projectId, entry.bytes]));
+    return projects.map((p) => ({ name: projectSlug(p), kind: 'directory', ...(bytes.get(p.id) > 0 ? { size: bytes.get(p.id), sized: true } : {}) }));
+  };
+  const node = { path: '', kind: 'directory', entries: sized(storageUsageCached(S.organizationId)) };
   const draw = (from, focusSort) => {
     const body = $('#files-body');
     FV.render(body, node, {
@@ -25079,6 +25140,11 @@ function wireOrgFilesView() {
   };
   draw(S.filesFrom);
   loadArtifactGallery({ organizationId: S.organizationId });
+  loadStorageMeter(S.organizationId).then((usage) => {
+    if (!usage || S.tab !== 'orgfiles' || S.filesProjectId || !$('#files-body')) return;
+    node.entries = sized(usage);
+    draw(filesFocusedRow()?.dataset.name ?? null);
+  });
 }
 
 // The address bar becomes a text field: Enter goes there, Esc (or leaving it) puts the breadcrumbs back.
@@ -25183,6 +25249,7 @@ async function wireFilesView(proj) {
   const tab = S.tab;
   const shows = () => filesPageShows(pid, filePath) && S.tab === tab;
   if ($('#files-artifacts')) loadArtifactGallery({ projectId: pid });
+  loadStorageMeter(proj.organizationId, pid);
   // Whether you may share here: asked once per project, then the button shows.
   const sharing = filesState().sharing;
   if (!sharing.has(pid)) {

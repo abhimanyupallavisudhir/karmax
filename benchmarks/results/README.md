@@ -150,3 +150,12 @@ folder of 5,001 entries with 20,000 commits and a data folder of 50,000 entries,
 (`files-listing-after-2026-12-09.json`). Git: first listing 34 → 339 ms (it waits ≤0.3 s for the dating walk, the rest
 arrives in the background: all dates after 5.3 s), warm 28 → 35 ms; data unchanged (1.9–2.0 s cold, 22–24 ms warm).
 Wiki `features/project-files` § Columns, sort and views.
+
+## Storage usage totals (repository-usage-*)
+
+`benchmarks/repository-usage.ts` (task #1405, the Files storage meter): 2,000,000 `resource_repository_files` rows
+(one organization holding 1.6M in 40 resources, 400k across 200 others) on PostgreSQL 16 and SQLite
+(`repository-usage-2026-12-12.json`). The quota read every upload makes: a scan of the organization's rows 135.8 →
+2.6 ms on PostgreSQL (263.3 → 0.45 ms SQLite) from the running totals; the meter's request 5.0 ms; the one-time
+migration up 1.9 s (1.2 s); a recorded file 0.53 → 1.06 ms (0.13 → 0.23 ms); the daily drift check 0.7 s (1.2 s).
+Wiki `features/managed-storage` § Usage totals.
