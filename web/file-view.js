@@ -81,12 +81,14 @@
   const collator = typeof Intl !== 'undefined' ? new Intl.Collator('en', { numeric: true, sensitivity: 'base' }) : null;
   const isFolder = (entry) => entry.kind === 'directory' || entry.kind === 'submodule';
   const fileType = (name) => (/\.([a-z0-9]{1,8})$/i.exec(name)?.[1] || '').toUpperCase();
+  // What a person sees an entry called: the project wiki is "Wiki", never its storage folder's name (CEO 2026-12-11).
+  const label = (entry) => (entry.mount === 'wiki' ? 'Wiki' : entry.name);
   const isPhoto = (entry) => entry.kind === 'file' && (IMAGE.test(entry.name) || VIDEO.test(entry.name));
 
   function sortEntries(entries, sort) {
     const key = SORTS[sort?.key] ? sort.key : 'name';
     const dir = sort?.dir === -1 ? -1 : 1;
-    const byName = (a, b) => (collator ? collator.compare(a.name, b.name) : 0) || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+    const byName = (a, b) => { const x = label(a), y = label(b); return (collator ? collator.compare(x, y) : 0) || (x < y ? -1 : x > y ? 1 : 0); };
     const value = (entry) => (key === 'modified' ? entry.modified : key === 'size' && !isFolder(entry) ? entry.size : undefined);
     return [...entries].sort((a, b) => {
       const folders = Number(isFolder(b)) - Number(isFolder(a));
@@ -132,10 +134,10 @@
     const thumb = (entry, where) => thumbable(entry)
       ? `<img class="files-thumb" src="${esc(ctx.raw(where))}" alt="" loading="lazy" decoding="async">` : '';
     const badge = (entry) => entry.mount === 'data' ? '<span class="files-badge" title="Data resource mounted here">data</span>'
-      : entry.mount === 'wiki' ? '<span class="files-badge" title="The project wiki">wiki</span>' : '';
+      : '';
     const size = (entry) => entry.size !== undefined && (!isFolder(entry) || entry.mount) ? esc(formatBytes(entry.size)) : '';
     const modified = (entry) => entry.modified ? `<time datetime="${esc(new Date(entry.modified).toISOString())}" title="${esc(fullTime(entry.modified))}">${esc(formatModified(entry.modified))}</time>` : '';
-    const rowAttrs = (entry, extra = '') => `class="files-row kind-${esc(entry.kind)}${entry.mount ? ` mount-${esc(entry.mount)}` : ''}${extra}" data-name="${esc(entry.name)}" data-kind="${esc(entry.kind)}"${entry.mount ? ` data-mount="${esc(entry.mount)}"` : ''}`;
+    const rowAttrs = (entry, extra = '') => `class="files-row kind-${esc(entry.kind)}${entry.mount ? ` mount-${esc(entry.mount)}` : ''}${extra}" data-name="${esc(entry.name)}"${label(entry) !== entry.name ? ` data-label="${esc(label(entry))}"` : ''} data-kind="${esc(entry.kind)}"${entry.mount ? ` data-mount="${esc(entry.mount)}"` : ''}`;
     const sort = ctx.sort?.key && SORTS[ctx.sort.key] ? ctx.sort : { key: 'name', dir: 1 };
     // The column headers sort (when the caller can re-draw); in a grid, the same three as a compact strip.
     const header = (cls) => `<div class="${cls}" role="group" aria-label="Sort by">${Object.entries(SORTS).map(([key, label]) => {
@@ -151,7 +153,7 @@
       return `${header('files-head')}<ul class="files-list" role="list">${sortEntries(entries, sort).map((entry) => {
         const where = join(node.path, entry.name);
         return `<li ${rowAttrs(entry)}>
-      <a class="files-link" href="${esc(ctx.href(where))}"${ctx.link || ''}><span class="files-icon">${icon(entry)}${thumb(entry, where)}</span><span class="files-name">${esc(entry.name)}</span>${badge(entry)}</a>
+      <a class="files-link" href="${esc(ctx.href(where))}"${ctx.link || ''}${ctx.keys === false ? ' tabindex="-1"' : ''}><span class="files-icon">${icon(entry)}${thumb(entry, where)}</span><span class="files-name">${esc(label(entry))}</span>${badge(entry)}</a>
       <span class="files-modified">${modified(entry)}</span><span class="files-size">${size(entry)}</span></li>`;
       }).join('')}</ul>`;
     }
@@ -161,9 +163,9 @@
       const video = entry.kind === 'file' && VIDEO.test(entry.name);
       const type = entry.kind === 'file' ? fileType(entry.name) : '';
       const media = isFolder(entry) || entry.mount || !type ? `<span class="files-tile-icon">${icon(entry)}</span>` : `<span class="files-tile-type">${esc(type)}</span>`;
-      const hint = [entry.name, entry.modified ? fullTime(entry.modified) : '', entry.size !== undefined && !isFolder(entry) ? formatBytes(entry.size) : ''].filter(Boolean).join('\n');
+      const hint = [label(entry), entry.modified ? fullTime(entry.modified) : '', entry.size !== undefined && !isFolder(entry) ? formatBytes(entry.size) : ''].filter(Boolean).join('\n');
       return `<li ${rowAttrs(entry, ' files-tile')}>
-      <a class="files-link" href="${esc(ctx.href(where))}"${ctx.link || ''} title="${esc(hint)}"${photos ? ` aria-label="${esc(entry.name)}"` : ''}><span class="files-tile-media${thumbable(entry) ? ' thumbable' : ''}">${media}${thumb(entry, where)}${video ? '<span class="files-tile-play" aria-hidden="true">▶</span>' : ''}</span>${photos ? '' : `<span class="files-name">${esc(entry.name)}</span>`}</a></li>`;
+      <a class="files-link" href="${esc(ctx.href(where))}"${ctx.link || ''}${ctx.keys === false ? ' tabindex="-1"' : ''} title="${esc(hint)}"${photos ? ` aria-label="${esc(label(entry))}"` : ''}><span class="files-tile-media${thumbable(entry) ? ' thumbable' : ''}">${media}${thumb(entry, where)}${video ? '<span class="files-tile-play" aria-hidden="true">▶</span>' : ''}</span>${photos ? '' : `<span class="files-name">${esc(label(entry))}</span>`}</a></li>`;
     };
     if (layout === 'grid') return `${ctx.onSort ? header('files-head files-grid-head') : ''}<ul class="files-list files-grid" role="list">${sortEntries(entries, sort).map((entry) => tile(entry, false)).join('')}</ul>`;
     // Photos: only images and videos, newest first, a group per day.
@@ -183,9 +185,46 @@
     return sortEntries((entries || []).filter(isPhoto), { key: 'modified', dir: -1 });
   }
 
+  /** Where a move from link `at` lands: `next`/`prev` (in order), `up`/`down`
+   *  (a list: the next row; tiles: the nearest tile in the row above or below, as
+   *  laid out), `home`/`end`, `pageUp`/`pageDown` (about a screen). From no link
+   *  (`at` < 0): the first, or the last for `prev`/`up`/`end`/`pageUp`. */
+  function moveTarget(links, at, dir, grid = false, page = 600) {
+    if (!links.length) return null;
+    const last = links.length - 1;
+    if (at < 0 || dir === 'home' || dir === 'end') return links[dir === 'end' || (at < 0 && ['prev', 'up', 'pageUp'].includes(dir)) ? last : 0];
+    if (dir === 'next' || dir === 'prev' || (!grid && (dir === 'down' || dir === 'up'))) return links[Math.max(0, Math.min(last, at + (dir === 'next' || dir === 'down' ? 1 : -1)))];
+    const box = (link) => link.getBoundingClientRect();
+    const here = box(links[at]), center = here.left + here.width / 2;
+    const down = dir === 'down' || dir === 'pageDown';
+    if (dir === 'up' || dir === 'down') {
+      // The nearest tile in the next row that way (a short last row: its last tile).
+      let best = null, bestRow = Infinity, bestX = Infinity;
+      for (const link of links) {
+        const other = box(link);
+        const row = down ? other.top - here.top : here.top - other.top;
+        if (row < here.height / 2) continue;
+        const x = Math.abs(other.left + other.width / 2 - center);
+        if (row < bestRow - 1 || (Math.abs(row - bestRow) <= 1 && x < bestX)) { best = link; bestRow = row; bestX = x; }
+      }
+      return best || links[down ? last : 0];
+    }
+    // A page: the farthest row within a screen that way, in this column.
+    let best = null, bestRow = 0, bestX = Infinity;
+    for (const link of links) {
+      const other = box(link);
+      const row = down ? other.top - here.top : here.top - other.top;
+      if (row < here.height / 2 || row > page - here.height) continue;
+      const x = Math.abs(other.left + other.width / 2 - center);
+      if (row > bestRow + 1 || (Math.abs(row - bestRow) <= 1 && x < bestX)) { best = link; bestRow = row; bestX = x; }
+    }
+    return best || links[down ? Math.min(last, at + 1) : Math.max(0, at - 1)];
+  }
+
   // ↑/↓ move through the rows (in a grid, all four arrows move between tiles);
   // `from` (a name) gets the focus, as when coming back up. `ctx.onSort(key)`
   // answers a header's click; `ctx.onPhoto(name)` opens a photo (a plain click).
+  // `ctx.keys === false`: the caller owns the keys (the console's command registry).
   function wireListing(body, from, ctx = {}) {
     const links = [...body.querySelectorAll('.files-link')];
     body.querySelectorAll('.files-thumb').forEach((img) => {
@@ -198,30 +237,15 @@
     listeners.get(body)?.abort();
     const wired = new AbortController();
     listeners.set(body, wired);
-    body.addEventListener('keydown', (event) => {
+    if (ctx.keys !== false) body.addEventListener('keydown', (event) => {
       if (event.target.closest?.('input, textarea, select, [contenteditable]')) return;
       const at = links.indexOf(document.activeElement);
       if (!['ArrowDown', 'ArrowUp', 'ArrowLeft', 'ArrowRight'].includes(event.key) || event.altKey || event.metaKey || event.ctrlKey) return;
       if (at < 0 && document.activeElement !== body && !body.contains(document.activeElement)) return;
       if (!grid && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')) return;
       event.preventDefault();
-      if (at < 0) return links[0]?.focus();
-      if (!grid || event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
-        const step = event.key === 'ArrowDown' || event.key === 'ArrowRight' ? 1 : -1;
-        return links[Math.max(0, Math.min(links.length - 1, at + step))]?.focus();
-      }
-      // Up or down a row of tiles: the nearest tile in the next row that way.
-      const box = (link) => link.getBoundingClientRect();
-      const here = box(links[at]), center = here.left + here.width / 2, down = event.key === 'ArrowDown';
-      let best = null, bestRow = Infinity, bestX = Infinity;
-      for (const link of links) {
-        const other = box(link);
-        const row = down ? other.top - here.top : here.top - other.top;
-        if (row < here.height / 2) continue;
-        const x = Math.abs(other.left + other.width / 2 - center);
-        if (row < bestRow - 1 || (Math.abs(row - bestRow) <= 1 && x < bestX)) { best = link; bestRow = row; bestX = x; }
-      }
-      (best || links[down ? links.length - 1 : 0])?.focus();
+      const dir = { ArrowDown: 'down', ArrowUp: 'up', ArrowLeft: 'prev', ArrowRight: 'next' }[event.key];
+      moveTarget(links, at, dir, grid)?.focus();
     }, { signal: wired.signal });
     if (ctx.onPhoto) body.querySelectorAll('.files-photos .files-link').forEach((link) => link.addEventListener('click', (event) => {
       if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0 || event.defaultPrevented) return;
@@ -229,7 +253,7 @@
       ctx.onPhoto(link.closest('.files-row').dataset.name);
     }));
     const back = from ? links.find((link) => link.closest('.files-row')?.dataset.name === from) : null;
-    if (back) back.focus();
+    if (back) back.focus({ focusVisible: true });
   }
 
   // ── files ─────────────────────────────────────────────────────────────────
@@ -506,5 +530,5 @@
   }
 
   globalThis.KarmaxFileView = { loadPdfView, ICONS, statusText, parts, join, parent, resolve, formatBytes, formatModified, dayLabel, sortEntries, photoEntries, firstDir,
-    isPhoto, render, sourceHtml, listingHtml, wireListing, language, splitHighlightedLines, parseDelimited, resolveImages };
+    isPhoto, label, render, sourceHtml, listingHtml, wireListing, moveTarget, language, splitHighlightedLines, parseDelimited, resolveImages };
 })();

@@ -34,7 +34,7 @@ async function setup() {
   const open = async (where: string) => {
     if (!base) {
       await page.goto(`${f.server.url}/projects/site-builder/files`);
-      await page.locator('.files-row', { hasText: 'site-wiki' }).waitFor();
+      await page.locator('.files-row[data-name="site-wiki"]').waitFor();
       base = new URL(page.url()).pathname;
     }
     await page.goto(`${f.server.url}${base}${where ? `/${where.split('/').map(encodeURIComponent).join('/')}` : ''}`);
@@ -116,6 +116,7 @@ it('a large upload shows its bytes going up, and survives moving to another fold
     await cdp.send('Network.emulateNetworkConditions', { offline: false, latency: 20, downloadThroughput: -1, uploadThroughput: 1024 * 1024 });
     const chooser = page.waitForEvent('filechooser');
     await page.keyboard.press('Shift+U');
+    await page.locator('.files-menu button', { hasText: /^Files/ }).click();
     await (await chooser).setFiles(big);
     const tray = page.locator('.files-tray');
     await tray.waitFor();
@@ -185,6 +186,7 @@ it('Cancel stops an upload: nothing lands, and what was already sent is dropped'
     page.on('request', (request) => { if (/\/files\/changes/.test(request.url())) changes.push(request.url()); });
     const chooser = page.waitForEvent('filechooser');
     await page.keyboard.press('Shift+U');
+    await page.locator('.files-menu button', { hasText: /^Files/ }).click();
     await (await chooser).setFiles([path.join(s.local, 'small.txt'), path.join(s.local, 'large.txt')]);
     await page.waitForFunction(() => parseFloat(document.querySelector('.files-tray-bar > span')?.style.width || '0') > 1);
     const dropped = page.waitForRequest((request) => request.method() === 'DELETE' && /\/files\/uploads\/[^/]+$/.test(request.url()));

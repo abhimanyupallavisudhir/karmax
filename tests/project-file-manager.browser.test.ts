@@ -39,7 +39,7 @@ async function setup() {
   const open = async (where: string, query = '') => {
     if (!base) {
       await page.goto(`${f.server.url}/projects/site-builder/files`);
-      await page.locator('.files-row', { hasText: 'site-wiki' }).waitFor();
+      await page.locator('.files-row[data-name="site-wiki"]').waitFor();
       base = new URL(page.url()).pathname;
     }
     await page.goto(`${f.server.url}${base}${where ? `/${where.split('/').map(encodeURIComponent).join('/')}` : ''}${query}`);
@@ -71,7 +71,7 @@ it('manages a branch’s files: new, edit, upload, copy, cut, paste, rename, del
 
   await step('a repository folder offers the tools; the project root does not', async () => {
     await s.open('');
-    await page.locator('.files-row', { hasText: 'site-wiki' }).waitFor();
+    await page.locator('.files-row[data-name="site-wiki"]').waitFor();
     expect(await page.locator('#files-new-file').count()).toBe(0);
     await s.open('site');
     await page.locator('.files-row', { hasText: 'README.md' }).waitFor();
@@ -99,7 +99,7 @@ it('manages a branch’s files: new, edit, upload, copy, cut, paste, rename, del
   await step('e edits an existing file; Esc leaves without saving', async () => {
     await s.open('site/src/app.ts');
     await page.locator('.files-lc', { hasText: 'answer' }).waitFor();
-    await page.keyboard.press('e');
+    await page.keyboard.press('Shift+E');
     const area = page.locator('#files-edit-area');
     await area.waitFor();
     expect(await area.inputValue()).toBe('export const answer = 42;\n');
@@ -107,7 +107,7 @@ it('manages a branch’s files: new, edit, upload, copy, cut, paste, rename, del
     await page.locator('#files-edit-save').click();
     await page.locator('.files-lc', { hasText: '43' }).waitFor();
     expect(s.show('src/app.ts')).toBe('export const answer = 43;\n');
-    await page.keyboard.press('e');
+    await page.keyboard.press('Shift+E');
     await area.waitFor();
     await area.press('Escape');
     await area.waitFor({ state: 'detached' });
@@ -125,6 +125,7 @@ it('manages a branch’s files: new, edit, upload, copy, cut, paste, rename, del
     await page.locator('.files-row', { hasText: '.gitkeep' }).waitFor();
     const files = page.waitForEvent('filechooser');
     await page.keyboard.press('Shift+U');
+    await page.locator('.files-menu button', { hasText: /^Files/ }).click();
     await (await files).setFiles([{ name: 'one.txt', mimeType: 'text/plain', buffer: Buffer.from('one\n') },
       { name: 'two.txt', mimeType: 'text/plain', buffer: Buffer.from('two\n') }]);
     await page.locator('.files-row', { hasText: 'two.txt' }).waitFor();
@@ -202,6 +203,7 @@ it('manages a branch’s files: new, edit, upload, copy, cut, paste, rename, del
     await page.locator('.files-row', { hasText: 'README.md' }).waitFor();
     const files = page.waitForEvent('filechooser');
     await page.keyboard.press('Shift+U');
+    await page.locator('.files-menu button', { hasText: /^Files/ }).click();
     await (await files).setFiles([{ name: '.env', mimeType: 'text/plain', buffer: Buffer.from('API_KEY=s3cret\n') },
       { name: 'notes-2.txt', mimeType: 'text/plain', buffer: Buffer.from('plain\n') },
       { name: 'cache.sqlite', mimeType: 'application/octet-stream', buffer: Buffer.alloc(2048, 1) }]);
@@ -225,7 +227,7 @@ it('manages a branch’s files: new, edit, upload, copy, cut, paste, rename, del
   await step('a data file is edited and saved as a new version', async () => {
     await s.open('site/data/raw/pages/a.txt');
     await page.locator('.files-lc', { hasText: 'alpha' }).waitFor();
-    await page.keyboard.press('e');
+    await page.keyboard.press('Shift+E');
     const area = page.locator('#files-edit-area');
     await area.waitFor();
     await area.fill('alpha, edited in Files\n');
@@ -318,6 +320,164 @@ it('changes a task’s world and opens its terminal in the folder shown', async 
     await files.click();
     await page.waitForURL(new RegExp(`/files\\?task=${task.num}$`));
     await page.locator('.files-row', { hasText: 'drafts' }).waitFor();
+  });
+  expect(s.errors).toEqual([]);
+  expect(s.toastErrors).toEqual([]);
+}, 120_000);
+
+// Focus is never lost (wiki features/project-files § Keyboard): what a change
+// made or left next has it once the folder is drawn again.
+it('keeps the focus after a new folder, a paste, an upload, a rename and a delete; Shift+letters stay commands', async () => {
+  const s = await setup();
+  const { page, step } = s;
+  const focusIs = (name: string) => page.waitForFunction((n) => document.activeElement?.closest?.('#files-body .files-row')?.dataset.name === n, name);
+
+  await step('Shift+F with a row focused makes a folder (no jump to a name), and the new folder has the focus', async () => {
+    await s.open('site');
+    await page.locator('.files-row', { hasText: 'README.md' }).waitFor();
+    await page.keyboard.press('ArrowDown');
+    await focusIs('data');
+    await page.keyboard.press('Shift+F');
+    await answer(page, 'drafts');
+    await page.locator('.files-row[data-name="drafts"]').waitFor();
+    await focusIs('drafts');
+  });
+
+  await step('a paste focuses what was pasted', async () => {
+    await s.open('site/src');
+    await page.locator('.files-row[data-name="app.ts"]').waitFor();
+    await page.keyboard.press('ArrowDown');
+    await page.keyboard.type('ap');
+    await focusIs('app.ts');
+    await page.keyboard.press(`${mod}+c`);
+    await s.open('site/drafts');
+    await page.locator('.files-row[data-name=".gitkeep"]').waitFor();
+    await page.keyboard.press(`${mod}+v`);
+    await page.locator('.files-row[data-name="app.ts"]').waitFor();
+    await focusIs('app.ts');
+  });
+
+  await step('an upload focuses what was uploaded', async () => {
+    const files = page.waitForEvent('filechooser');
+    await page.keyboard.press('Shift+U');
+    await page.locator('.files-menu button', { hasText: /^Files/ }).click();
+    await (await files).setFiles([{ name: 'zeta.txt', mimeType: 'text/plain', buffer: Buffer.from('z\n') }]);
+    await page.locator('.files-row[data-name="zeta.txt"]').waitFor();
+    await focusIs('zeta.txt');
+  });
+
+  await step('a rename keeps the renamed row focused', async () => {
+    await page.keyboard.press('F2');
+    await answer(page, 'alpha.txt');
+    await page.locator('.files-row[data-name="alpha.txt"]').waitFor();
+    await focusIs('alpha.txt');
+    await s.shoot('keys-focus');
+  });
+
+  await step('a delete moves the focus to the next row, else the previous', async () => {
+    // .gitkeep, alpha.txt, app.ts
+    await page.keyboard.press('Delete');
+    await page.locator('.files-row[data-name="alpha.txt"]').waitFor({ state: 'detached' });
+    await focusIs('app.ts');
+    await page.keyboard.press('Delete');
+    await page.locator('.files-row[data-name="app.ts"]').waitFor({ state: 'detached' });
+    await focusIs('.gitkeep');
+  });
+
+  await step('in the editor ← and → move the caret, never to another file', async () => {
+    await s.open('site/README.md');
+    await page.locator('.files-rendered h1', { hasText: 'Site' }).waitFor();
+    await page.keyboard.press('Shift+E');
+    const area = page.locator('#files-edit-area');
+    await area.waitFor();
+    await page.keyboard.press('ArrowRight');
+    await page.keyboard.press('j');
+    expect(new URL(page.url()).pathname).toMatch(/\/README\.md$/);
+    await area.press('Escape');
+    await area.waitFor({ state: 'detached' });
+  });
+  expect(s.errors).toEqual([]);
+  expect(s.toastErrors).toEqual([]);
+}, 120_000);
+
+// A capital that starts a name costs nothing (CEO 2026-12-11): a Shift+letter
+// command in the list waits out the run's pause, and typing on makes it a name.
+it('Thesis⏎, Notes⏎ and Uploads⏎ open what they name and start nothing; Shift+F after a pause is New folder', async () => {
+  const s = await setup();
+  const { page, step } = s;
+  for (const [file, body] of Object.entries({ 'shelf/thesis.pdf': '%PDF-1.4\n', 'shelf/notes.md': '# Notes\n', 'shelf/uploads/.keep': '' })) {
+    fs.mkdirSync(path.dirname(path.join(s.site.work, file)), { recursive: true });
+    fs.writeFileSync(path.join(s.site.work, file), body);
+  }
+  sh(s.site.work, 'add', '-A');
+  sh(s.site.work, 'commit', '-qm', 'shelf');
+  sh(s.site.work, 'push', '-q', s.bare, 'main');
+  const files = s.tree();
+  let pickers = 0;
+  page.on('filechooser', () => { pickers++; });
+  const shelf = async () => {
+    await s.open('site/shelf');
+    await page.locator('.files-row[data-name="thesis.pdf"]').waitFor();
+    await page.keyboard.press('ArrowDown');
+  };
+  const nothingOpen = async () => {
+    expect(await page.locator('dialog[open], .files-menu').count()).toBe(0);
+    expect(await page.evaluate(() => document.querySelector('#modal-root')!.childElementCount + document.querySelector('#overlay-root')!.childElementCount)).toBe(0);
+  };
+
+  await step('Thesis⏎ opens thesis.pdf (Shift+T was New file)', async () => {
+    await shelf();
+    await page.keyboard.type('Thesis');
+    await page.keyboard.press('Enter');
+    await page.waitForURL(/\/shelf\/thesis\.pdf$/);
+    await page.waitForTimeout(1200);
+    await nothingOpen();
+  });
+
+  await step('Notes⏎ opens notes.md (Shift+N was New task)', async () => {
+    await shelf();
+    await page.keyboard.type('Notes');
+    await page.keyboard.press('Enter');
+    await page.waitForURL(/\/shelf\/notes\.md$/);
+    await page.waitForTimeout(1200);
+    await nothingOpen();
+  });
+
+  await step('Uploads⏎ opens the uploads folder (Shift+U was Upload): no picker', async () => {
+    await shelf();
+    await page.keyboard.type('Uploads');
+    await page.keyboard.press('Enter');
+    await page.waitForURL(/\/shelf\/uploads$/);
+    await page.waitForTimeout(1200);
+    await nothingOpen();
+  });
+
+  await step('Shift+F, then a pause, is New folder; what is typed then goes into its name', async () => {
+    await shelf();
+    await page.keyboard.press('Shift+F');
+    const prompt = page.locator('dialog.text-prompt');
+    await prompt.waitFor();
+    expect(await prompt.getAttribute('aria-label')).toBe('New folder');
+    await page.keyboard.type('x');
+    expect(await prompt.locator('.text-prompt-value').inputValue()).toBe('x');
+    await page.keyboard.press('Escape');
+    await prompt.waitFor({ state: 'detached' });
+  });
+
+  expect(pickers).toBe(0);
+  expect(s.tree()).toEqual(files);
+
+  await step('a lone Shift+T opens New file once its pause is over, and Enter then acts in the prompt', async () => {
+    await shelf();
+    await page.keyboard.press('Shift+T');
+    await page.waitForTimeout(1300);
+    const prompt = page.locator('dialog.text-prompt');
+    await prompt.waitFor();
+    expect(await prompt.getAttribute('aria-label')).toBe('New file');
+    await page.keyboard.press('Enter');
+    await prompt.waitFor({ state: 'detached' });
+    await page.waitForURL(/\/shelf\/untitled\.txt$/);
+    expect(s.tree()).toContain('shelf/untitled.txt');
   });
   expect(s.errors).toEqual([]);
   expect(s.toastErrors).toEqual([]);
