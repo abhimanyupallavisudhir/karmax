@@ -25,8 +25,7 @@ import { TokenAuthority, type HumanDelegationArgs, type RevokedBy, type ScopedTo
 import { TOOL_CAPABILITY, Capability, IRREVERSIBLE_CAPABILITIES, ORGANIZATION_WIKI_WRITE_DENIED, allows, attenuate, heldBackCapabilities, withoutCapabilities } from './capabilities.js';
 import { engineFor, type Decision } from './authz/index.js';
 import { elicitationDecidersText } from './authz/rules/requests.js';
-import { intendedDisagreement } from './authz/shadow.js';
-import { ORGANIZATION_OWNER_CAPABILITY, PROJECT_OWNER_CAPABILITY, ownerAuthority } from './owner-authority.js';
+import { ownerAuthority } from './owner-authority.js';
 import { AppGrants, sessionCapabilities } from '../auth/app-grants.js';
 import { WORKFLOW_TYPE, SIG, pinnedType, TASK_WORKFLOW_TASK_TIMEOUT } from '../workflows/names.js';
 import { isDelegationStop } from '../domain/escalation.js';
@@ -182,12 +181,6 @@ export { CapabilityError, NotFoundError, ValidationError } from './errors.js';
 
 /** Signals a person or agent may send to a task; a workflow may offer more as
  *  declared actions (`TaskView.actions`, kind 'signal'). */
-// D7 (wiki features/permission-engine § Disagreements), at decideTaskRequest's `connection.view` comparator:
-// an agent may not connect an account its task asked for (the rule's `connection.person` step); the old view
-// let it because it holds task:edit. Only that refusal is intended; any other disagreement there still fails.
-intendedDisagreement('connection.view', 'D7: an agent cannot connect an account (connection.person); the old view allowed it with task:edit',
-  (outcome) => !outcome.engine && outcome.legacy && Array.isArray(outcome.detail.rules) && outcome.detail.rules.includes('connection.person'));
-
 const PUBLIC_TASK_SIGNALS = new Set<string>([SIG.followUp, SIG.confirm, SIG.openPr, SIG.cancel, SIG.retry]);
 /** Workflows whose tasks have an agent to keep messages for (wiki features/queued-messages). */
 const QUEUEING_WORKFLOWS = new Set<string>(['software-dev', 'goal', 'just-do']);
@@ -4972,18 +4965,6 @@ export class KarmaxApi {
             ownerProjectId: raw.kind === 'project-account' ? c.ownerProjectId : undefined, offers: c.offers, label: c.label },
           ...(owners?.length ? { offeredOwners: owners } : {}) } as never);
         const decide = await judge('approve');
-        // An agent's refusal here is D7, registered as intended at the top of this file.
-        await this.authz.shadow('connection.view', asker, decide, async () => {
-          // A request for people's own accounts: their owners decide (wiki features/personal-items).
-          const owners = raw.kind === 'connection' && c.offers?.length ? await offeredOwners(this.deps.store, c) : undefined;
-          if (owners?.length) {
-            return !!userId && owners.includes(userId);
-          }
-          const may = raw.kind === 'account' ? !!userId && c.ownerId === userId
-            : raw.kind === 'project-account' ? await check(PROJECT_OWNER_CAPABILITY, { projectId: c.ownerProjectId })
-            : await check('task:edit', { projectId: task.projectId });
-          return may;
-        }, { requestId: c.id, kind: raw.kind });
         const ignore = decide.allow ? decide : await judge('dismiss');
         const waitingOn = decide.allow ? undefined : decide.whoCanGrantText ?? (decide.whoCanGrant?.length ? await this.authz.names(decide.whoCanGrant) : undefined);
         return { mayDecide: decide.allow, ...(waitingOn ? { waitingOn } : {}),
@@ -4993,8 +4974,6 @@ export class KarmaxApi {
         const asker = await this.authz.principalOf(reader, token);
         const decision = await this.authz.authorize(asker, { kind: 'decide-request',
           type: 'repository-access', verb: 'approve', organizationId, request: raw.request } as never);
-        await this.authz.shadow('repository-access.view', asker, decision, async () => !!userId && raw.request.approvers.some((approver) => approver.userId === userId),
-          { requestId: raw.request.id });
         return { mayDecide: decision.allow, ...(!decision.allow && decision.whoCanGrantText ? { waitingOn: decision.whoCanGrantText } : {}),
           ...(decision.allow ? { dismissRoute: resolve('/api/repository-access-requests', raw.request.id) } : {}) };
       }
@@ -5024,13 +5003,6 @@ export class KarmaxApi {
         const asker = await this.authz.principalOf(reader, token);
         const decide = await this.authz.authorize(asker, { kind: 'decide-request', type: 'spend', verb: 'approve', organizationId,
           request: { ...raw.request, projectId: task.projectId }, ...(card ? { card } : {}) } as never);
-        await this.authz.shadow('spend.view', asker, decide, async () => {
-          if (card?.scope === 'user' && card.scopeId) {
-            const decider = await personalDecider(this.deps.store, reader, card.scopeId, organizationId);
-            return decider === 'owner' || (decider === 'avatar' && normalizeSharing(card.sharing).decides === 'avatar');
-          }
-          return check('payment:write', { projectId: task.projectId });
-        }, { requestId: raw.request.id });
         const waitingOn = decide.allow ? undefined : decide.whoCanGrantText ?? (decide.whoCanGrant?.length ? await this.authz.names(decide.whoCanGrant) : undefined);
         // A spend has no Ignore of its own: it is put aside on the list, as a question is.
         return { mayDecide: decide.allow, ...(waitingOn ? { waitingOn } : {}), ...(decide.allow ? { dismissRoute: notNowRoute(`spend:${raw.request.id}`) } : {}) };
@@ -5059,52 +5031,17 @@ export class KarmaxApi {
    * (a project's own item: its maintainers); the asking task's parent may
    * decline. Else whom it waits on.
    */
-  async credentialDecisionView(token: string, caller: ScopedToken, request: CredentialAccessRequest, organizationId: string,
-    scope: { projectId?: string; organizationId?: string } = { organizationId }): Promise<{ mayApprove?: boolean; mayDeny?: boolean; mayDismiss?: boolean; waitingOn?: string }> {
+  async credentialDecisionView(token: string, caller: ScopedToken, request: CredentialAccessRequest, organizationId: string):
+    Promise<{ mayApprove?: boolean; mayDeny?: boolean; mayDismiss?: boolean; waitingOn?: string }> {
     if (request.status !== 'pending') return {};
     // The rule the resolve route decides by (src/platform/authz/rules/requests.ts).
     const reader = await this.authz.principalOf(caller, token);
     const judge = (verb: 'approve' | 'deny' | 'dismiss') => this.authz.authorize(reader,
       { kind: 'decide-request', type: 'credential', request, organizationId, verb } as never);
     const [approve, deny, dismiss] = [await judge('approve'), await judge('deny'), await judge('dismiss')];
-    await this.authz.shadow('vault.request.view', reader, approve, async () => !!(await this.legacyCredentialDecisionView(token, caller, request, organizationId, scope)).mayApprove,
-      { requestId: request.id, verb: 'approve' });
-    await this.authz.shadow('vault.request.view.deny', reader, deny, async () => !!(await this.legacyCredentialDecisionView(token, caller, request, organizationId, scope)).mayDeny,
-      { requestId: request.id, verb: 'deny' });
     const waitingOn = approve.allow ? undefined : approve.whoCanGrantText
       ?? (approve.whoCanGrant?.length ? await this.authz.names(approve.whoCanGrant) : undefined);
     return { mayApprove: approve.allow, mayDeny: deny.allow, mayDismiss: dismiss.allow, ...(waitingOn ? { waitingOn } : {}) };
-  }
-
-  /** The view before the permission engine, kept for its shadow comparison (features/permission-engine § Migration). */
-  private async legacyCredentialDecisionView(token: string, caller: ScopedToken, request: CredentialAccessRequest, organizationId: string,
-    scope: { projectId?: string; organizationId?: string } = { organizationId }): Promise<{ mayApprove?: boolean; mayDeny?: boolean; waitingOn?: string }> {
-    if (request.status !== 'pending') return {};
-    const store = this.deps.store;
-    // A person's item: its owner (or the Avatār they chose) decides; the
-    // asking task's parent may decline, and those it asks may Ignore.
-    const personal = request.itemId ? await new VaultItems(store, undefined, undefined, organizationId).decisionItem(request.itemId).catch(() => undefined) : undefined;
-    const personalOwner = personal?.ownerUserId ?? request.ownerUserId;
-    if (personalOwner) {
-      const decides = !!(await personalDecider(store, caller, personalOwner, organizationId));
-      const declines = caller.kind === 'agent' && (await store.getTask(request.taskId))?.parentTaskId === caller.taskId;
-      const waitingOn = decides ? undefined : (await store.userDisplayName(personalOwner)) ?? 'its owner';
-      return { mayApprove: decides, mayDeny: decides || declines, ...(waitingOn ? { waitingOn } : {}) };
-    }
-    const askerProject = await store.taskProjectIdAsync(request.taskId);
-    const check = async (capability: Capability, at: { projectId?: string; organizationId?: string }) =>
-      (await this.authz.check(token, capability, at)).ok;
-    const writes = await check('credential:write', scope) || await check(PROJECT_OWNER_CAPABILITY, { projectId: askerProject, organizationId });
-    const parentDeclines = caller.kind === 'agent' && (await store.getTask(request.taskId))?.parentTaskId === caller.taskId;
-    const item = request.itemId ? await new VaultItems(store, undefined, undefined, organizationId).get(request.itemId).catch(() => undefined) : undefined;
-    const reveals = await check(ORGANIZATION_OWNER_CAPABILITY.reveal, { organizationId })
-      || (!!item?.ownerProjectId && await check(PROJECT_OWNER_CAPABILITY, { projectId: item.ownerProjectId, organizationId }));
-    const mayApprove = writes && (!item || reveals);
-    const waitingOn = mayApprove ? undefined : await this.holdersText(organizationId, [
-      { capabilities: [ORGANIZATION_OWNER_CAPABILITY.reveal, ORGANIZATION_OWNER_CAPABILITY.manage] },
-      // A project's own item is its maintainers' too; an organization's, its vault's.
-      ...((item ? item.ownerProjectId : askerProject) ? [{ capabilities: [PROJECT_OWNER_CAPABILITY], projectId: (item ? item.ownerProjectId : askerProject)! }] : [])]);
-    return { mayApprove, mayDeny: writes || parentDeclines, ...(waitingOn ? { waitingOn } : {}) };
   }
 
   /** Questions their asker withdrew or replaced, by item id. */

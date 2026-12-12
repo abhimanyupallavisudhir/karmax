@@ -131,7 +131,7 @@ import { AuthorizationGrantError, ORGANIZATION_GRANT_CEILING, type Authorization
 import { ORGANIZATION_OWNER_CAPABILITY, PROJECT_OWNER_CAPABILITY, type OwnerPower } from '../platform/owner-authority.js';
 import { ownerOnlyText, personalAvatar, personalDecider, setPersonalAvatar } from '../platform/personal-owner.js';
 import { offeredOwners, personalRequestTitle } from '../platform/task-asks.js';
-import { DEFAULT_SHARING, normalizeSharing, sharingShows, widensSharing, type OwnerView } from '../domain/personal-items.js';
+import { DEFAULT_SHARING, normalizeSharing, widensSharing, type OwnerView } from '../domain/personal-items.js';
 import { TOOL_CAPABILITY, CAPABILITY_GROUPS, OWN_TASK_CAPABILITIES, ORGANIZATION_WIKI_WRITE_DENIED, allows, type Capability, type KnownCapability } from '../platform/capabilities.js';
 import { engineFor, type Decision, type Principal } from '../platform/authz/index.js';
 import { PLATFORM_API_CATALOG } from '../platform/catalog.js';
@@ -9296,12 +9296,6 @@ export class Gateway {
               const judged = await this.authz.authorize(decider, { kind: 'decide-request', type: 'connection', organizationId: org,
                 verb: answer0 === 'deny' ? 'deny' : 'approve', request: { id: c.id, taskId: c.taskId, offers: c.offers, label: c.label },
                 account: { id: account.id, ownerId: account.ownerId, label: account.label, sharing: accountSharing(account) } } as never);
-              await this.authz.shadow('connection.allow', decider, judged, async () => {
-                const decides = authRecord ? await personalDecider(store, authRecord, account.ownerId!, org) : undefined;
-                const asker = c.taskId ? await store.taskPersonUserId(c.taskId) : undefined;
-                return decides === 'owner' || (decides === 'avatar' && !!c.offers?.includes(account.id) && accountSharing(account).decides === 'avatar'
-                  && sharingShows(accountSharing(account), account.ownerId!, asker ?? undefined));
-              }, { requestId: c.id, accountId: account.id });
               if (!judged.allow) return this.json(res, 403, { error: await this.authz.refusal(decider, judged) });
               const answer = b.action ?? 'task';
               if (!['task', 'always', 'deny'].includes(answer)) return this.json(res, 400, { error: 'action must be task, always or deny' });
@@ -9897,7 +9891,7 @@ export class Gateway {
           // Whether this reader may decide each pending one, as the resolve route
           // below would answer, so the console shows no button it then refuses (task #1093).
           // One rule, which a task's to-do list reads too (KarmaxApi.credentialDecisionView).
-          const decision = (request: CredentialAccessRequest) => api.credentialDecisionView(token, authRecord, request, organizationId, requestedScope);
+          const decision = (request: CredentialAccessRequest) => api.credentialDecisionView(token, authRecord, request, organizationId);
           const readerUser = authRecord?.humanSubject?.userId ?? (callerTaskId ? await store.taskPersonUserId(callerTaskId) : undefined);
           return this.json(res, 200, (await __asyncCollections.map(shown, async (request) =>
             ({ ...(await this.credentialRequestView(request, organizationId, readerUser)), ...(await decision(request)) }))));
@@ -9946,47 +9940,6 @@ export class Gateway {
             return this.json(res, 400, { error: 'bind this request to a vault item first (add the item, then resolve with its itemId)' });
           const decision = await this.authz.authorize(asker, { kind: 'decide-request', type: 'credential', request: asking, organizationId, verb,
             ...(chosenItemId ? { itemId: chosenItemId } : {}) } as never);
-          await this.authz.shadow('vault.request.resolve', asker, decision, async () => {
-            const legacyItem = asking?.itemId ? (await vault.decisionItem(asking.itemId)) : undefined;
-            const legacyOwner = legacyItem?.ownerUserId ?? asking?.ownerUserId;
-            const legacyDecides = legacyOwner && authRecord ? (await personalDecider(store, authRecord, legacyOwner, organizationId)) : undefined;
-            if (legacyOwner && !legacyDecides) {
-              const parentDeclines = action === 'deny' && !!callerTaskId && !!asking
-                && (await store.getTask(asking.taskId))?.parentTaskId === callerTaskId;
-              const told = action === 'dismiss' && !!authRecord?.humanSubject && callerTaskId !== asking?.taskId
-                && (asking?.audience ?? []).includes(`user:${authRecord.humanSubject.userId}`);
-              if (!parentDeclines && !told)
-                return false;
-            }
-            if (!legacyOwner) {
-              const unreadable = (await this.refusal(token, 'credential:read', requestedScope));
-              if (unreadable) return false;
-            }
-            const unwritable = legacyOwner ? undefined : (await this.refusal(token, 'credential:write', requestedScope));
-            if (unwritable) {
-              const parentDeclines = action === 'deny' && !!callerTaskId && !!asking
-                && (await store.getTask(asking.taskId))?.parentTaskId === callerTaskId;
-              // A project's maintainers decide what its tasks ask for: they may
-              // refuse anything, and approve what the project owns (below).
-              const askerProject = asking ? await store.taskProjectIdAsync(asking.taskId) : undefined;
-              const maintainsAsker = !!asking && (await this.authz.check(token, PROJECT_OWNER_CAPABILITY,
-                { projectId: askerProject, organizationId })).ok;
-              // The vault's request is authority-based: anyone who holds it may decide,
-              // and the refusal names them (task #1093).
-              if (!parentDeclines && !maintainsAsker) {
-                return false;
-              }
-            }
-            // (In the old route Ignore returned before this: only approving needs the item's reveal authority.)
-            if (action !== 'deny' && action !== 'dismiss' && !legacyOwner) {
-              const itemId = asking?.itemId ?? chosenItemId;
-              const item = itemId ? (await vault.get(itemId)) : undefined;
-              if (item?.ownerUserId || !item) return false;
-              if (!(await ownerPower(item.ownerProjectId, 'reveal'))) return false;
-            }
-            if (action === 'dismiss' && callerTaskId === asking.taskId) return false;
-            return true;
-          }, { requestId: asking.id, verb, principal: asker.id });
           if (!decision.allow) return this.json(res, 403, { error: await this.authz.refusal(asker, decision) });
           if (action === 'dismiss') {
             // Silencing an ask is for whoever it would notify, never the agent asking.
@@ -12641,20 +12594,6 @@ export class Gateway {
     const decider = await this.authz.principalOf(caller, token);
     const judged = await this.authz.authorize(decider, { kind: 'decide-request', type: 'spend', verb: decision,
       organizationId: request.organizationId, request, ...(card ? { card } : {}) } as never);
-    await this.authz.shadow('spend.decide', decider, judged, async () => {
-      if (owner) {
-        const legacyDecider = await personalDecider(store, caller, owner, request.organizationId);
-        const decides = legacyDecider === 'owner' || (legacyDecider === 'avatar' && normalizeSharing(card!.sharing).decides === 'avatar');
-        const declines = decision === 'deny' && !!caller.taskId && caller.taskId !== '*'
-          && (await store.getTask(request.taskId))?.parentTaskId === caller.taskId;
-        if (!decides && !declines) return false;
-      } else {
-        const permission = (await this.authz.check(token, 'payment:write',
-          { organizationId: request.organizationId, projectId: request.projectId, taskId: request.taskId }));
-        if (!permission.ok) return false;
-      }
-      return true;
-    }, { requestId: request.id, verb: decision });
     if (!judged.allow) return { status: 403, body: { error: await this.authz.refusal(decider, judged) } };
     if (owner) principal = decidingPrincipal(caller);
     const waiting = ['pending_approval', 'needs_funding'].includes(request.status);

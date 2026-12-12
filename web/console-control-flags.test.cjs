@@ -99,5 +99,13 @@ assert.strictEqual(mcpOwnerQuery({ id: 'mcp_1', organizationId: 'org_1', project
   assert.match(picker, /mayAdd = results\[2\]\.status === 'fulfilled' && results\[2\]\.value === true/);
   assert.match(picker, /if \(!mayAdd\) registry\.length = 0/, 'no Install rows without it');
   assert.match(picker, /mcpOwnerQuery\(c, query\)/, 'Disconnect goes to the server\'s own settings');
+  // The older settings flags too (vault items, password managers, a project's connections and its answer
+  // policy): every read is `=== true` / `!== true`, never `=== false` / `!== false` (the server always sends them).
+  const older = { vaultManage: src.slice(src.indexOf('let vaultItems = [];'), src.indexOf('let vaultItems = [];') + 20000),
+    managerRowsHtml: extractFn('managerRowsHtml'), elicitationPolicyControl: extractFn('elicitationPolicyControl'),
+    connections: src.slice(src.indexOf('return connections.map(c => {'), src.indexOf('return connections.map(c => {') + 600) };
+  for (const [where, code] of Object.entries(older))
+    for (const flag of ['canManage', 'canReveal'])
+      assert.doesNotMatch(code, new RegExp(`\\b${flag} (?:!==?|===?) (?:false|undefined)`), `${where} reads ${flag} fail-open`);
   console.log('console-control-flags: ok');
 })().catch((error) => { console.error(error); process.exit(1); });
