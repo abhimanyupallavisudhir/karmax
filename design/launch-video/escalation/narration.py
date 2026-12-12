@@ -33,9 +33,9 @@ LINES = [
     ('L15', "Some are a little too eager to please...", 0.35),
     ('L16', "And some are a bit... well, Reddit.", 0.45),
     ('L17', "So you let different models check each other's work.", 0.16),
-    ('L18', "Now trigger tasks from dependencies, schedules, or webhooks — like package updates, or breaking news — and your project runs itself.", 0.10),
+    ('L18', "Now trigger tasks from dependencies, schedules, or webhooks — like package updates, or breaking news — and your project runs autonomously.", 0.10),
     ('L19', "Add a shared wiki for agent memory, built-in image, video, and voice generation with no extra keys, and your human teammates.", 0.48),
-    ('L20', "Congratulations — you just built tavya, the best agent workspace for all your work.", 0.0),
+    ('L20', "Congratulations — you just built tavya.io, the best agent workspace for all your work.", 0.0),
 ]
 
 def decode(path):
@@ -62,8 +62,14 @@ parts, lines, t = [np.zeros(int(LEAD * SR), np.float32)], [], LEAD
 for id_, text, gap in LINES:
     take = decode(os.path.join(HERE, 'voice', f'{id_}.mp3'))
     if id_ == 'L20':
-        # One performance, with तव्य in the prompt. Close the two comma rests inside digital silence.
-        take = np.concatenate([take[:int(1.01*SR)], take[int(1.24*SR):int(2.49*SR)], take[int(2.74*SR):]])
+        # One take: "Congratulations, you just built तव्य, dot eye oh — the best..."
+        # Trim only quiet intervals, leaving 50 ms before "you" and 52 ms before "dot".
+        take = np.concatenate([
+            take[:int(1.045 * SR)],
+            take[int(1.305 * SR):int(2.570 * SR)],
+            take[int(2.790 * SR):int(3.590 * SR)],
+            take[int(3.920 * SR):],
+        ])
     y = stretch(speech(take), 1 if id_ == 'L20' else TEMPO)
     lines.append({'id': id_, 'text': text, 'start': round(t, 3), 'end': round(t + len(y) / SR, 3)})
     parts += [y, np.zeros(int(gap * SR), np.float32)]; t += len(y) / SR + gap

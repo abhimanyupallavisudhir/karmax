@@ -62,7 +62,12 @@ const frameAt = (page, t) => page.evaluate((t) => window.seek(t), t).then(() => 
   }));
   await browser.close();
   const list = `${out}.parts.txt`;
-  fs.writeFileSync(list, parts.filter(Boolean).map((p) => `file '${path.resolve(p)}'`).join('\n'));
+  // MP4 rounds each part's duration to milliseconds. Give concat the actual
+  // frame counts so the joins stay on the 60 fps clock across all workers.
+  fs.writeFileSync(list, parts.map((p, i) => {
+    const frames = Math.min(per, total - i * per);
+    return `file '${path.resolve(p)}'\nduration ${(frames / fps).toFixed(6)}`;
+  }).join('\n'));
   await new Promise((r) => spawn('ffmpeg', ['-loglevel', 'error', '-y', '-f', 'concat', '-safe', '0', '-i', list, '-c', 'copy', `${out}.video.mp4`], { stdio: 'inherit' }).on('close', r));
   for (const p of parts.filter(Boolean)) fs.rmSync(p); fs.rmSync(list);
   console.log('wrote', `${out}.video.mp4`);

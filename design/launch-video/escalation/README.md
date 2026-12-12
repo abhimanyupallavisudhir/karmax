@@ -1,6 +1,6 @@
-# Launch film — the narrated escalation cut (Version B, December 2026, 1:31, dark; landscape and portrait)
+# Launch film — the narrated escalation cut (Version B, December 2026, 1:32, dark; landscape and portrait)
 
-`../ESCALATION-BRIEF.md`'s film: "Congratulations, you just built tavya". It starts from the simplest
+`../ESCALATION-BRIEF.md`'s film: "Congratulations, you just built tavya.io". It starts from the simplest
 premise (give an AI a computer and a browser) and climbs eight steps, each one a wall that existing
 tools stop at, until the only thing left to say is the name. The voice tells the story and times the
 picture. Each step also has a short headline, so the film works muted (the landing autoplays it
@@ -17,10 +17,13 @@ from the same clone. 60 fps, 1920×1080 and 1080×1350.
 | 5 | "…half the internet blocks cloud servers… a residential relay…" | A 403 for datacenter IPs; on "build", the desktop app's **Route agents' browsing through this computer**, switched on at "residential"; on "routing", Profile → My computer online; from "own", the page opens ("You're in") and holds. |
 | 6 | "…stuck creating and reviewing tasks… Wait — agents can do that too…" | tavya's own task list; `message_agent`, the follow-up that waits on another task, "Approved by the Authorizer". |
 | 7 | "Every model has quirks. Some are a little too eager to please… and some are a bit… well, Reddit." | Cartoons in the same room: Gemini ("Absolutely! Brilliant point!!") and Claude ("Well, actually…"), each sheepish in the beat after; then the model picker and the cross-model review. |
-| 8 | "…trigger tasks from dependencies, schedules, or webhooks… a shared wiki for agent memory, built-in… media… your human teammates." | Automations (after a task, a nightly schedule, webhooks), each ringed as it is named; the wiki (~2.4 s, from the line's start to "image"); generate's gallery; People & authorization, the stamp "AGPL-3.0 · Open source · Self-host or cloud". |
-| 9A | "Congratulations — you just built tavya, the best agent workspace for all your work." | The mark and tagline, with a gold italic accent on "best". |
+| 8 | "…trigger tasks from dependencies, schedules, or webhooks… and your project runs autonomously. Add a shared wiki for agent memory, built-in… media… your human teammates." | Automations (after a task, a nightly schedule, webhooks), each ringed as it is named; the wiki (~2.4 s, from the line's start to "image"); generate's gallery; People & authorization, the stamp "AGPL-3.0 · Open source · Self-host or cloud". |
+| 9A | "Congratulations — you just built tavya.io, the best agent workspace for all your work." | The mark and tagline, with a gold italic accent on "best". |
 | 9B | Music alone | All four proofs together for five seconds, then a 320 ms dissolve. The player is a staged Review strip around an actual frame of this render (5 s, prepared by prep.sh). |
-| 9C | Music alone | The same lockup with tavya.io and the trial offer, fully visible for 2.78 s. |
+| 9C | Music alone | The same lockup with a single gold “Open source · Free $5 trial” pill, fully visible for 2.78 s. |
+
+The corner mark stays fixed across Steps 1–8 and fades as the centered wordmark appears.
+It stays off on the proof grid, which has its own gold domain headline.
 
 ## Make it
 
@@ -32,21 +35,22 @@ bash capture.sh /tmp/demo/ws-assets                    # every console screen (~
 PAPER=/tmp/demo/src/so-arena.pdf bash ../workspace/extras.sh /tmp/demo/ws-assets
 ./make.sh out.mp4 --workers 6                          # landscape (~45 min on 8 CPU); --stills 6,30 for frames
 ./make.sh portrait.mp4 --portrait --workers 6          # portrait (1080×1350)
-GAIN_DB=0.15 VKBPS=690 X264=aq-mode=3 bash ../workspace/web.sh out.mp4 ../../../web/media/tavya-launch                 # the landing's encode + poster
-GAIN_DB=0.15 VKBPS=690 X264=aq-mode=3 bash ../workspace/web.sh portrait.mp4 ../../../web/media/tavya-launch-portrait
+GAIN_DB=0.12 VKBPS=680 X264=aq-mode=3 bash ../workspace/web.sh out.mp4 ../../../web/media/tavya-launch                 # the landing's encode + poster
+GAIN_DB=0.12 VKBPS=680 X264=aq-mode=3 bash ../workspace/web.sh portrait.mp4 ../../../web/media/tavya-launch-portrait
 ../workspace/contact.sh out.mp4 sheet.png 2.5          # a frame every 2.5 s
 ../workspace/ocr-sweep.py out.mp4 0.25 4 --render out.render.json   # nothing banned on screen; the Pramāṇa credit only on its slide
 ```
 
 `make.sh` runs `prep.sh` (narration, cartoon frames, logos), `render.cjs` (frames; it also writes the
 cuts, the sound cues, the swells and the OCR allow-window), `mix.py` (the sound) and muxes the result.
+The master uses lossless ALAC to avoid encoding the voice twice before web delivery.
 It also writes `out.audio.json`: loudness, true peak, how far the score sits under the voice, and the beats.
 
 ## The voice and score
 
 Twenty ElevenLabs v4 Chris takes. See [audio-report.md](audio-report.md) for the auditions,
-reference listening and delivery checks. The text of L20 uses तव्य in synthesis and tavya
-in the transcript. Its comma rests are shortened in narration.py before assembly. Keep
+reference listening and delivery checks. L20 uses “तव्य, dot eye oh” in synthesis and “tavya.io”
+in the transcript. Three rests are shortened in narration.py before assembly. Keep
 the take and edit points together. The other lines run at 1.16× with pitch and formants
 preserved. Whisper small.en times the cuts, including the 'scene' homophone for 'seeing'.
 The score puts 176 beats before the final card. Its plucks and drums share a clock, with

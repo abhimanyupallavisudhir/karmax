@@ -1,5 +1,5 @@
 // The narrated escalation cut (ESCALATION-BRIEF.md, one folder up): "Congratulations, you just built
-// tavya", nine steps from "give an AI a computer" to the end card. The narration drives it: every
+// tavya.io", nine steps from "give an AI a computer" to the end card. The narration drives it: every
 // cut and overlay is placed at a word of narration.json (narration.py: each word's time in the
 // final voice track), so a re-timed narration re-times the film. seek(t) poses every element for
 // time t (seconds). One timeline, two layouts: stage.html (1920×1080) or ?layout=portrait
@@ -403,7 +403,7 @@ scene(cut('L09'), cut('L11'), (L, dur, t0) => {
     const shake = lt > tBuzz && lt < tBuzz + 0.35 ? Math.sin((lt - tBuzz) * 70) * 10 * (1 - (lt - tBuzz) / 0.35) : 0;
     bad.style.transform = `translateX(${shake}px)`;
     showAt(w, lt, [[0, 'relay-off'], [tFlip + 0.08, 'relay-on'], [tMine, 'relay-mine']], 0.12);
-    w.url(lt < tRelay || lt >= tOk ? '<b>tickets.example.com</b>/checkout' : '<b>tavya</b> · Profile');
+    w.url(lt < tRelay || lt >= tOk ? '<b>tickets.example.com</b>/checkout' : '<b>tavya.io</b> · Profile');
     // Portrait: the whole row (its label and the switch) in a 1032 px window, so a little less zoom.
     const rx = pos(toggle[0] - 300, row.x + row.w / 2), zr = pos(1.6, 1.42), mx = mine.x + mine.w / 2 - pos(60, 0), my = mine.y + mine.h / 2;
     const [z, fx, fy] = kf(lt, [[0, [1, 720, 450]], [tRelay - 0.06, [1, 720, 450]], [tRelay, [zr - 0.25, rx, toggle[1]]], [tFlip, [zr, rx, toggle[1]]], [tMine - 0.05, [zr + 0.02, rx, toggle[1]]],
@@ -533,17 +533,16 @@ function brand(start, end, final) {
     L.classList.add('brand');
     const glow = el('div', 'glow', L);
     const mark = el('img', 'mark', L); setSrc(mark, A + 'brand/icon-512.png');
-    const name = el('div', 'wordmark', L, 'tavya');
+    const name = el('div', 'wordmark', L, 'tavya.io');
     const tag = el('div', 'tagline end-tag', L, 'The <em class="gold">best</em> agent workspace for all your work.');
     const best = tag.querySelector('em');
-    const offset = final ? 0 : pos(104, 100);
+    const offset = final ? pos(32, 36) : pos(104, 100);
     mark.style.top = `${pos(180, 235) + offset}px`;
     glow.style.top = `${pos(264, 319) + offset}px`;
     name.style.top = `${pos(358, 426) + offset}px`;
     tag.style.top = `${pos(542, 650) + offset}px`;
     if (final) {
-      el('div', 'cta', L, 'tavya.io').style.top = `${pos(672, 910)}px`;
-      el('div', 'tagline end-sub', L, 'Open source · Free $5 trial').style.top = `${pos(788, 1030)}px`;
+      el('div', 'cta', L, 'Open source · Free $5 trial').style.top = `${pos(684, 892)}px`;
     }
     const accent = W('L20', 'best') - start;
     sfx(start + (final ? 0.14 : 0.08), final ? 'chime-end' : 'chime-soft');
@@ -559,12 +558,12 @@ function brand(start, end, final) {
 }
 brand(cut('L20'), gallery, false);
 scene(gallery, close, (L) => {
-  el('div', 'proof-title', L, 'Built with <span class="gold">tavya</span>');
+  el('div', 'proof-title', L, 'Built with <span class="gold">tavya.io</span>');
   const grid = el('div', 'proof-grid', L);
   const proofs = [
-    ['tavya itself', 'by Abhimanyu', 'tavya-list.png'],
+    ['tavya.io itself', 'by Abhimanyu', 'tavya-list.png'],
     ['Pramāṇa', 'by my X.com mutual Niṣāda · indike.org/pramana', 'pramana.png'],
-    ['This video', 'scripted, voiced & rendered by tavya agents', 'esc/film.png'],
+    ['This video', 'scripted, voiced & rendered by tavya.io agents', 'esc/film.png'],
     ['Drive & Photos', 'personal albums sorted by an agent', 'drive-task.png'],
   ];
   for (const [title, credit, src] of proofs) {
@@ -588,7 +587,12 @@ scene(gallery, close, (L) => {
 brand(close, NARR.duration, true);
 
 const DURATION = scenes[scenes.length - 1].end;
+// One persistent mark above the dissolving layers. The hero takes over for the finale.
+const bug = el('div', 'watermark', stage);
+setSrc(el('img', '', bug), A + 'brand/icon-512.png');
+el('span', '', bug, 'tavya.io');
 async function seek(t) {
+  bug.style.opacity = 0.82 * (1 - ramp(t, cut('L20') - 0.18, cut('L20') + 0.08));
   for (const [i, s] of scenes.entries()) {
     const next = scenes[i + 1], hold = next && Math.abs(next.start - s.end) < 0.01 ? next.fadeIn : 0;
     const on = t >= s.start - 0.001 && t < s.end + hold;
