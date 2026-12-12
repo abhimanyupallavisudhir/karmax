@@ -5,7 +5,7 @@ the score ducked under the voice, with UI accents where the picture asks for the
     python3 mix.py OUT.wav RENDER.json NARRATION.wav NARRATION.json [STATS.json]
 
 RENDER.json is render.cjs's (scenes, sfx [[t, kind]], swells [[from, to]], duration).
-- Score: 112 BPM in D major (Dmaj9 – Bm9 – Gmaj9 – A6sus, the first cut's harmony, ../first-cut/music.py),
+- Score: ~121 BPM in D major (Dmaj9 – Bm9 – Gmaj9 – A6sus, the first cut's harmony, ../first-cut/music.py),
   a soft pad and sub, a plucked 8th-note arpeggio, a light kick, a closed hat and a rim on 2 and 4:
   minimal and rhythmic, under a voice.
 - Ducking: while a line is spoken (narration.json's times, with 80 ms before and 150 ms after) the score
@@ -28,7 +28,10 @@ R = json.load(open(render_json)); NJ = json.load(open(narr_json))
 duration = R['duration']
 N = int(SR * duration)
 rng = np.random.default_rng(7)
-BPM = 112; BEAT = 60 / BPM; BAR = 4 * BEAT
+# Put the resolution exactly on the final card. The gallery gets ten beats.
+end_card = R['scenes'][-1][0]
+BEAT = end_card / 176
+BAR = 4 * BEAT
 midi = lambda m: 440 * 2 ** ((m - 69) / 12)
 lp = lambda x, f, o=2: sosfilt(butter(o, f, 'low', fs=SR, output='sos'), x)
 hp = lambda x, f, o=2: sosfilt(butter(o, f, 'high', fs=SR, output='sos'), x)
@@ -59,9 +62,8 @@ def saw(f, n, detune):
         for h in range(1, int(5000 // ff) + 1): x += np.sin(2 * np.pi * ff * h * t + h * 0.37) / h
     return x / 3
 music = buf()
-end_card = R['scenes'][-1][0]
 t = 0.0; ci = 0
-while t < duration:
+while t < end_card - 0.001:
     n = int(2 * BAR * SR) + int(0.8 * SR); chord = CHORDS[ci % 4]
     for k, m in enumerate(chord):
         for side, det in ((-0.6, 0.0035), (0.6, 0.0045)):
@@ -72,8 +74,8 @@ def pluck(f, n=int(0.5 * SR), bright=0.5):
     tt = np.arange(n) / SR
     return sum(np.sin(2 * np.pi * f * h * tt) / h ** (1.6 - bright) for h in (1, 2, 3, 4)) * np.exp(-tt * 8) * env(n, 0.004, 0.06)
 ARP = [0, 2, 3, 5, 4, 2, 3, 1]
-k = 0; t = R['scenes'][1][0] if len(R['scenes']) > 1 else 4.0
-while t < end_card:
+k = 0; t = 0.0
+while t < end_card - 0.001:
     chord = CHORDS[int(t // (2 * BAR)) % 4]
     add(music, pluck(midi(chord[ARP[k % 8] % len(chord)] + 12), bright=min(1.0, 0.3 + t / duration)), t, 0.06, 0.35 if k % 2 else -0.35)
     t += BEAT / 2; k += 1
@@ -86,12 +88,17 @@ def rim():
     return (bp(rng.standard_normal(n), 1500, 4500) * 0.6 + np.sin(2 * np.pi * 820 * tt)) * np.exp(-tt * 55)
 beat0 = R['scenes'][1][0] if len(R['scenes']) > 1 else 8.0
 b = 0; t = 0.0
-while t < end_card:
+while t < end_card - 0.001:
     if t >= beat0 - 0.01:
         if b % 2 == 0: add(music, kick(), t, 0.38)
         else: add(music, rim(), t, 0.05, 0.1)
         add(music, hat(), t + BEAT / 2, 0.045, 0.25)
+        # A syncopated pickup on the way into the next bar.
+        if b % 4 == 3 and t > 24: add(music, kick(), t + BEAT * 0.75, 0.18)
     t += BEAT; b += 1
+# A little answering melody in the space vacated by the voice.
+for beat, note in [(0,74), (1.5,76), (2,78), (3,81), (4.5,78), (6,76), (7.5,73), (8,69), (9,73)]:
+    add(music, pluck(midi(note), bright=0.6), end_card + (beat-10)*BEAT, 0.14)
 for c, _ in R['scenes'][1:-1]:  # a breath of air into each new step
     n = int(0.5 * SR)
     add(music, lp(hp(rng.standard_normal(n), 1200), 6000) * np.linspace(0, 1, n) ** 2.4, c - 0.5, 0.02)
@@ -127,7 +134,7 @@ voice, sr = soundfile.read(narr_wav, dtype='float64')
 assert sr == SR, sr
 voice = np.pad(voice, (0, max(0, N - len(voice))))[:N]
 meter = pyloudnorm.Meter(SR)
-REST_LUFS, DUCK_DB = -24.0, -10.0   # the score where nobody speaks; how far it drops under a line
+REST_LUFS, DUCK_DB = -24.0, -8.5   # the score where nobody speaks; how far it drops under a line
 SWELL_DB = 3.0                      # …and how far above its rest it rises in the swells
 music *= 10 ** ((REST_LUFS - meter.integrated_loudness(music)) / 20)
 target = np.zeros(N)                # gain in dB, before smoothing
@@ -156,7 +163,7 @@ mix = ducked + accents + voice[:, None]
 # Master: -14 LUFS integrated, then a 4×-oversampled lookahead limiter for ≤ -1 dBTP.
 mix *= 10 ** ((-14.0 - meter.integrated_loudness(mix)) / 20)
 def true_peak(x): return 20 * np.log10(np.max(np.abs(resample_poly(x, 4, 1, axis=0))) + 1e-12)
-ceiling = 10 ** (-1.2 / 20)
+ceiling = 10 ** (-3.0 / 20)
 up4 = np.abs(resample_poly(mix, 4, 1, axis=0)).max(axis=1)
 peak = up4.reshape(-1, 4).max(axis=1)[:N]
 need = np.minimum(1.0, ceiling / np.maximum(peak, 1e-9))
@@ -171,7 +178,7 @@ for _ in range(2):  # the limiter took a little loudness: give it back, re-limit
     lufs = meter.integrated_loudness(mix)
     if abs(lufs + 14) < 0.15: break
     mix *= 10 ** ((-14.0 - lufs) / 20)
-    mix = np.clip(mix, -ceiling, ceiling) if true_peak(mix) > -1.0 else mix
+    mix = np.clip(mix, -ceiling, ceiling) if true_peak(mix) > -3.0 else mix
 soundfile.write(out, mix.astype(np.float32), SR, subtype='PCM_24')
 
 # What the reviewer asked for: loudness, true peak, the ducking, the beats.

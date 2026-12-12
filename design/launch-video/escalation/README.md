@@ -1,4 +1,4 @@
-# Launch film — the narrated escalation cut (December 2026, 1:29, dark; landscape and portrait)
+# Launch film — the narrated escalation cut (Version B, December 2026, 1:31, dark; landscape and portrait)
 
 `../ESCALATION-BRIEF.md`'s film: "Congratulations, you just built tavya". It starts from the simplest
 premise (give an AI a computer and a browser) and climbs eight steps, each one a wall that existing
@@ -12,14 +12,15 @@ from the same clone. 60 fps, 1920×1080 and 1080×1350.
 | --- | --- | --- |
 | 1 | "Give an AI a computer and a browser… babysitting Claude Code all day." | Cartoon: a tired developer holding a laptop lid open; he nods off and jerks awake. "Give an AI *a computer.*" → "Don't *babysit it* all day." |
 | 2 | "…cloud computers, in parallel — like Claude Code on the web, Codex, Devin, Cursor, or Paperclip." | Five cloud computers are up as the step lands; each logo lights just before its name. |
-| 3 | "…stop at code. You've got .env secrets, huge datasets, papers… like Google Drive…" | Files: the .env's secrets in place, the versioned data mounts, then the Drive's photos and the agent that sorted them. |
-| 4 | "…logins, and money… a vault agents use without seeing, their own inbox, and a card…" | The vault's Blind use / Agent sees columns; "Use flights/united without seeing it?" → Allow for this task; the mailbox and the card within budget. |
+| 3 | "…stop at code. You've got .env secrets, huge datasets and databases, and videos… like Google Drive…" | Files: the .env's secrets in place, the versioned data mounts, then the Drive's photos and the agent that sorted them. |
+| 4 | "…logins, and money… a password vault agents use without seeing, their own inbox, and a card…" | The vault's Blind use / Agent sees columns; "Use flights/united without seeing it?" → Allow for this task; the mailbox and the card within budget. |
 | 5 | "…half the internet blocks cloud servers… a residential relay…" | A 403 for datacenter IPs; on "build", the desktop app's **Route agents' browsing through this computer**, switched on at "residential"; on "routing", Profile → My computer online; from "own", the page opens ("You're in") and holds. |
 | 6 | "…stuck creating and reviewing tasks… Wait — agents can do that too…" | tavya's own task list; `message_agent`, the follow-up that waits on another task, "Approved by the Authorizer". |
 | 7 | "Every model has quirks. Some are a little too eager to please… and some are a bit… well, Reddit." | Cartoons in the same room: Gemini ("Absolutely! Brilliant point!!") and Claude ("Well, actually…"), each sheepish in the beat after; then the model picker and the cross-model review. |
-| 8 | "…trigger tasks from dependencies, schedules, or webhooks… a shared wiki, built-in… media… your human teammates." | Automations (after a task, a nightly schedule, webhooks), each ringed as it is named; the wiki (~1.8 s, from the line's start to "image"); generate's gallery; People & authorization, the stamp "AGPL-3.0 · Open source · Self-host or cloud". |
-| 9 | "Congratulations." (then 2.8 s of score) | Built with tavya, credited on screen only: tavya itself (by Abhimanyu & tavya's own agents), **Pramāṇa — by my X.com mutual Niṣāda** (indike.org/pramana; ~1.8 s, the others ~1.05 s), Research paper (so-arena) (by Abhimanyu · experiments, figures & LaTeX), Drive & Photos (personal albums sorted by an agent). |
-| — | "You just built tavya — the best agent workspace for all your work." | The mark and wordmark land on the name; "The *best* agent workspace for all your work.", tavya.io, "Open source · Free $5 trial". |
+| 8 | "…trigger tasks from dependencies, schedules, or webhooks… a shared wiki for agent memory, built-in… media… your human teammates." | Automations (after a task, a nightly schedule, webhooks), each ringed as it is named; the wiki (~2.4 s, from the line's start to "image"); generate's gallery; People & authorization, the stamp "AGPL-3.0 · Open source · Self-host or cloud". |
+| 9A | "Congratulations — you just built tavya, the best agent workspace for all your work." | The mark and tagline, with a gold italic accent on "best". |
+| 9B | Music alone | All four proofs together for five seconds, then a 320 ms dissolve. The player is a staged Review strip around an actual frame of this render (5 s, prepared by prep.sh). |
+| 9C | Music alone | The same lockup with tavya.io and the trial offer, fully visible for 2.78 s. |
 
 ## Make it
 
@@ -31,8 +32,8 @@ bash capture.sh /tmp/demo/ws-assets                    # every console screen (~
 PAPER=/tmp/demo/src/so-arena.pdf bash ../workspace/extras.sh /tmp/demo/ws-assets
 ./make.sh out.mp4 --workers 6                          # landscape (~45 min on 8 CPU); --stills 6,30 for frames
 ./make.sh portrait.mp4 --portrait --workers 6          # portrait (1080×1350)
-VKBPS=720 ../workspace/web.sh out.mp4 ../../../web/media/tavya-launch                 # the landing's encode + poster
-VKBPS=720 ../workspace/web.sh portrait.mp4 ../../../web/media/tavya-launch-portrait
+GAIN_DB=0.15 VKBPS=690 X264=aq-mode=3 bash ../workspace/web.sh out.mp4 ../../../web/media/tavya-launch                 # the landing's encode + poster
+GAIN_DB=0.15 VKBPS=690 X264=aq-mode=3 bash ../workspace/web.sh portrait.mp4 ../../../web/media/tavya-launch-portrait
 ../workspace/contact.sh out.mp4 sheet.png 2.5          # a frame every 2.5 s
 ../workspace/ocr-sweep.py out.mp4 0.25 4 --render out.render.json   # nothing banned on screen; the Pramāṇa credit only on its slide
 ```
@@ -41,26 +42,15 @@ VKBPS=720 ../workspace/web.sh portrait.mp4 ../../../web/media/tavya-launch-portr
 cuts, the sound cues, the swells and the OCR allow-window), `mix.py` (the sound) and muxes the result.
 It also writes `out.audio.json`: loudness, true peak, how far the score sits under the voice, and the beats.
 
-## The voice
+## The voice and score
 
-`narration.py` assembles `voice/L01–L21.mp3`, one take per sentence, all made with `generate`:
-`elevenlabs/eleven-v4`, voice `chris`. Chris won an A/B test against `brian` (who read ".env" as
-"dotty envy") and `daniel` (slower). Google's Gemini 3.8 Flash TTS was the planned backup, but it can't
-be used through `generate`: the tool asks for MP3, and that provider only returns WAV/PCM. Each take
-is trimmed to its speech and sped up 1.15× with rubberband (pitch and formants kept; the last two
-lines stay at their own pace, so "Tuhhv yuh" stays crisp). The takes are then laid end to end with
-designed gaps: 0.20 s within a step, 0.26 s between steps, 0.35 s and 0.45 s around the jokes, and
-2.8 s after "Congratulations." for the proofs; 2.2 s of end card after the last word. Whisper times every
-word, and the timeline cuts on those words.
-
-- **"tavya" = TUV-yuh.** Spelled "Tuvya", "Tuv-yuh", "Tuhvya" or "Tuvvya", Eleven v4 says /tuːv/
-  ("TOOV"), and v4 ignores SSML phoneme tags. "Tuhhv yuh" gives /tʌvjə/ in three takes out of three.
-  This was checked with a phoneme recogniser (`facebook/wav2vec2-lv-60-espeak-cv-ft`, IPA output), on
-  the take and again in the final mix. Whisper alone can't hear the difference ("Tuvia" either way).
-- **Length.** The brief's script is 248 words, about 93 s of speech at its own 155–165 wpm, so its
-  70–82 s target can't be met without cutting beats. Four lines were tightened (the vault, the agents,
-  "check each other's work", the wiki line). With the tempo and the pauses, the film runs 1:29
-  (89.2 s): 78.8 s of it is speech, so ~1:22–1:25 would need cutting lines or a faster read.
+Twenty ElevenLabs v4 Chris takes. See [audio-report.md](audio-report.md) for the auditions,
+reference listening and delivery checks. The text of L20 uses तव्य in synthesis and tavya
+in the transcript. Its comma rests are shortened in narration.py before assembly. Keep
+the take and edit points together. The other lines run at 1.16× with pitch and formants
+preserved. Whisper small.en times the cuts, including the 'scene' homophone for 'seeing'.
+The score puts 176 beats before the final card. Its plucks and drums share a clock, with
+a second plucked line answering the voice over the gallery.
 
 ## The cartoons
 
@@ -109,20 +99,16 @@ on the Pramāṇa slide. `render.cjs` records that slide's time window, and `--r
 credit there and nowhere else. The AGPL stamp names no repository URL, because the URL carries the
 owner's surname.
 
-## Web encodes and checks (final, 2026-12-11)
+## Verification
 
-`../workspace/web.sh` with `PRESET=veryslow X264=aq-mode=3 VKBPS=695` (two-pass, AAC 96k, +faststart):
+Compare the web copies with the renders using FFmpeg's ssim filter. Run the sweep on
+each web copy with its own render JSON. The private wiki checkout is required.
 
-| Cut | File | Size | SSIM vs master |
-|---|---|---|---|
-| Landscape 1920×1080, 60 fps, 1:29 | `web/media/tavya-launch.mp4` | 9.11 MB | 0.9922 |
-| Portrait 1080×1350, 60 fps, 1:29 | `web/media/tavya-launch-portrait.mp4` | 9.09 MB | 0.9909 |
+To recheck the shipped films from this directory without rendering again, use the
+saved gallery window. For new edits use each new render JSON instead.
 
-The stage has no film grain: at a 9.5 MB cap, a 5% grain cost about 0.005 SSIM and didn't survive the
-web encode anyway. Sound: −14.0 LUFS integrated, −1.05 dBTP, with the score 21.3 dB under the voice
-while it speaks (`out.audio.json`).
-
-OCR sweep (every 0.25 s, both cuts, 0 hits):
-
-    python3 ../workspace/ocr-sweep.py web/media/tavya-launch.mp4 0.25 4 --render out/landscape.render.json
-    python3 ../workspace/ocr-sweep.py web/media/tavya-launch-portrait.mp4 0.25 4 --render out/portrait.render.json
+```bash
+for film in ../../../web/media/tavya-launch{,-portrait}.mp4; do
+  python3 ../workspace/ocr-sweep.py "$film" 0.25 6 --render gallery-window.json || exit 1
+done
+```
