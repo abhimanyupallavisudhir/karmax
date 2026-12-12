@@ -1,0 +1,134 @@
+{
+  "rows": 1000000,
+  "projects": 50,
+  "actors": 400,
+  "openers": 200,
+  "runs": 7,
+  "date": "2026-12-12T11:35:25.603Z",
+  "machine": {
+    "cpus": 8,
+    "model": "Intel(R) Xeon(R) Processor @ 2.60GHz",
+    "memoryGb": 8
+  },
+  "SQLite": {
+    "filled": {
+      "rows": 1000000,
+      "seconds": 80.7
+    },
+    "timings": {
+      "Recent, first page (20), active person, 50 projects": {
+        "median": 5.5,
+        "first": 7.76
+      },
+      "Recent, second page": {
+        "median": 28.25,
+        "first": 29.39
+      },
+      "Recent, page 3 (inside the 5,000-file upload)": {
+        "median": 30.16,
+        "first": 28.61
+      },
+      "Recent, 5 rows (the Files root)": {
+        "median": 1.89,
+        "first": 2.25
+      },
+      "Recent, person with 100 changes": {
+        "median": 4.84,
+        "first": 4.98
+      },
+      "Recent, one project": {
+        "median": 7.35,
+        "first": 8.22
+      },
+      "Open a file (upsert + keep newest 500)": {
+        "median": 0.19,
+        "first": 0.55
+      },
+      "A file's history": {
+        "median": 0.1,
+        "first": 0.17
+      },
+      "The project's activity (50 rows)": {
+        "median": 0.46,
+        "first": 0.82
+      },
+      "A folder's activity (50 rows)": {
+        "median": 64.11,
+        "first": 64.11
+      },
+      "Write one version of 1,000 rows": {
+        "median": 52.43,
+        "first": 53.46
+      }
+    },
+    "plans": {
+      "Recent: changes by the person (actor, at)": "SEARCH file_activity USING INDEX idx_file_activity_actor (actor=? AND at<?)",
+      "Recent: opens by the person (personId, at)": "SEARCH file_opens USING INDEX idx_file_opens_person (personId=? AND at<?)",
+      "Recent: a newer touch of the file": "SEARCH file_activity USING INDEX idx_file_activity_file (projectId=? AND place=? AND pathHash=? AND at>?)",
+      "Recent and history: a file's last change": "SEARCH file_activity USING INDEX idx_file_activity_file (projectId=? AND place=? AND pathHash=? AND at<?)",
+      "The project's activity (projectId, at)": "SEARCH file_activity USING INDEX idx_file_activity_project (projectId=? AND at<?)",
+      "Trash: deletions (projectId, op, at)": "SEARCH file_activity USING INDEX idx_file_activity_op (projectId=? AND op=? AND at<?)"
+    }
+  },
+  "PostgreSQL": {
+    "version": "16.16 (Debian 16.16-1.pgdg12+1)",
+    "filled": {
+      "rows": 1000000,
+      "seconds": 111
+    },
+    "timings": {
+      "Recent, first page (20), active person, 50 projects": {
+        "median": 20.98,
+        "first": 19.53
+      },
+      "Recent, second page": {
+        "median": 23.03,
+        "first": 23.03
+      },
+      "Recent, page 3 (inside the 5,000-file upload)": {
+        "median": 23.28,
+        "first": 23.06
+      },
+      "Recent, 5 rows (the Files root)": {
+        "median": 6.22,
+        "first": 6.64
+      },
+      "Recent, person with 100 changes": {
+        "median": 19.15,
+        "first": 19.74
+      },
+      "Recent, one project": {
+        "median": 20.03,
+        "first": 23.47
+      },
+      "Open a file (upsert + keep newest 500)": {
+        "median": 1.42,
+        "first": 2.06
+      },
+      "A file's history": {
+        "median": 0.34,
+        "first": 0.49
+      },
+      "The project's activity (50 rows)": {
+        "median": 0.86,
+        "first": 0.95
+      },
+      "A folder's activity (50 rows)": {
+        "median": 50.8,
+        "first": 51.17
+      },
+      "Write one version of 1,000 rows": {
+        "median": 51.16,
+        "first": 80.78
+      }
+    },
+    "plans": {
+      "Recent: changes by the person (actor, at)": "Limit (actual time=0.022..0.041 rows=40 loops=1)\n  Buffers: shared hit=12\n  ->  Index Scan Backward using idx_file_activity_actor on file_activity (actual time=0.021..0.037 rows=40 loops=1)\n        Index Cond: ((actor = 'user:u0'::text) AND (at < '9007199254740991'::bigint))\n        Filter: (\"projectId\" = ANY ('{proj_00,proj_01,proj_02,proj_03,proj_04,proj_05,proj_06,proj_07,proj_08,proj_09,proj_10,proj_11,proj_12,proj_13,proj_14,proj_15,proj_16,proj_17,proj_18,proj_19,proj_20,proj_21,proj_22,proj_23,proj_24,proj_25,proj_26,proj_27,proj_28,proj_29,proj_30,proj_31,proj_32,proj_33,proj_34,proj_35,proj_36,proj_37,proj_38,proj_39,proj_40,proj_41,proj_42,proj_43,proj_44,proj_45,proj_46,proj_47,proj_48,proj_49}'::text[]))\n        Buffers: shared hit=12",
+      "Recent: opens by the person (personId, at)": "Limit (actual time=0.020..0.051 rows=40 loops=1)\n  Buffers: shared hit=32\n  ->  Index Scan Backward using idx_file_opens_person on file_opens (actual time=0.019..0.048 rows=40 loops=1)\n        Index Cond: ((\"personId\" = 'user:u0'::text) AND (at < '9007199254740991'::bigint))\n        Filter: (\"projectId\" = ANY ('{proj_00,proj_01,proj_02,proj_03,proj_04,proj_05,proj_06,proj_07,proj_08,proj_09,proj_10,proj_11,proj_12,proj_13,proj_14,proj_15,proj_16,proj_17,proj_18,proj_19,proj_20,proj_21,proj_22,proj_23,proj_24,proj_25,proj_26,proj_27,proj_28,proj_29,proj_30,proj_31,proj_32,proj_33,proj_34,proj_35,proj_36,proj_37,proj_38,proj_39,proj_40,proj_41,proj_42,proj_43,proj_44,proj_45,proj_46,proj_47,proj_48,proj_49}'::text[]))\n        Buffers: shared hit=32",
+      "Recent: a newer touch of the file": "Limit (actual time=0.014..0.014 rows=1 loops=1)\n  Buffers: shared hit=5\n  ->  Index Scan using idx_file_activity_file on file_activity (actual time=0.013..0.014 rows=1 loops=1)\n        Index Cond: ((\"projectId\" = 'proj_03'::text) AND (place = 'resource_photos'::text) AND (\"pathHash\" = 'c7cc0431deb7316594577b22d47dcdb8'::text) AND (at > '0'::bigint))\n        Filter: (actor = 'user:u0'::text)\n        Buffers: shared hit=5",
+      "Recent and history: a file's last change": "Limit (actual time=0.010..0.010 rows=1 loops=1)\n  Buffers: shared hit=5\n  ->  Index Scan Backward using idx_file_activity_file on file_activity (actual time=0.009..0.009 rows=1 loops=1)\n        Index Cond: ((\"projectId\" = 'proj_03'::text) AND (place = 'resource_photos'::text) AND (\"pathHash\" = 'c7cc0431deb7316594577b22d47dcdb8'::text) AND (at < '9007199254740991'::bigint))\n        Buffers: shared hit=5",
+      "The project's activity (projectId, at)": "Limit (actual time=0.020..0.037 rows=50 loops=1)\n  Buffers: shared hit=14\n  ->  Index Scan Backward using idx_file_activity_project on file_activity (actual time=0.019..0.033 rows=50 loops=1)\n        Index Cond: ((\"projectId\" = 'proj_05'::text) AND (at < '9007199254740991'::bigint))\n        Buffers: shared hit=14",
+      "Trash: deletions (projectId, op, at)": "Limit (actual time=0.029..0.067 rows=50 loops=1)\n  Buffers: shared hit=42 read=1\n  ->  Index Scan Backward using idx_file_activity_op on file_activity (actual time=0.028..0.063 rows=50 loops=1)\n        Index Cond: ((\"projectId\" = 'proj_05'::text) AND (op = 'delete'::text) AND (at < '9007199254740991'::bigint))\n        Buffers: shared hit=42 read=1"
+    }
+  }
+}
