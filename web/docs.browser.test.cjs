@@ -205,7 +205,7 @@ const site = globalThis.KarmaxSite;
     await phone.page.goto('http://console.test/');
     await phone.page.locator('#lp-film').waitFor();
     assert.equal(await phone.page.locator('#lp-film').getAttribute('src'), '/media/tavya-launch-portrait.mp4');
-    assert.equal(await phone.page.locator('#lp-sound small').textContent(), '1:31');
+    assert.equal(await phone.page.locator('#lp-sound small').textContent(), '1:32');
     await phone.context.close();
     console.log('Docs: ok');
   } finally { await browser.close(); }
