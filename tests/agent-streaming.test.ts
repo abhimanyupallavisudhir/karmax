@@ -322,7 +322,9 @@ describe('metered API rails stream their responses (LT-5)', () => {
     expect(emitted).toContain('Checking the tree.');
     expect(emitted.at(-1)).toBe('All done, nothing to change.');
     expect(activities.filter((a) => a.kind === 'message').map((a) => a.title)).toEqual(['Checking the tree.', 'All done, nothing to change.']);
-    expect(viaStream).toEqual(viaJson);
+    // Each run is a session of its own (#1252); everything else is the same.
+    expect(viaStream.session).not.toBe(viaJson.session);
+    expect({ ...viaStream, session: undefined }).toEqual({ ...viaJson, session: undefined });
     // The reassembled assistant turn (text + tool_use input) is what the next request replays.
     expect(provider.seen[1].messages).toEqual(requestsJson[1].messages);
   });

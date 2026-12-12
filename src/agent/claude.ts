@@ -15,6 +15,7 @@ import { AskToolset, isComputerlessWorld, loginNeedsComputer, platformOnlyHarnes
 import { CLAUDE_DEFAULT_MODEL, claudeMaxTokens, claudeMessagesEffort } from './effort.js';
 import { anthropicPromptContent, anthropicUserContent } from './images.js';
 import { messagesToDeliver } from './history.js';
+import { messagesConversation, refusedThinking, requestPrefix } from './messages-session.js';
 import { createFollowUpInjector, toSdkUserMessage, followUpContent, withClaudeStartupDeadline, endBoundedStream } from './sdk-stream.js';
 import { agentMcpToConfig } from '../contrib/manifests.js';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
@@ -69,6 +70,10 @@ function envMs(name: string, fallback: number): number {
   const parsed = value ? Number(value) : NaN;
   return Number.isFinite(parsed) && parsed >= 0 && parsed <= 2_147_483_647 ? parsed : fallback;
 }
+
+/** The API refused a thinking block of a resumed session (#1220's 400): the
+ * loop drops them all and asks once more (messages-session.ts). */
+class ThinkingRefused extends Error {}
 
 export class ClaudeAdapter implements AgentAdapter {
   readonly provider = 'claude' as const;
@@ -136,27 +141,29 @@ export class ClaudeAdapter implements AgentAdapter {
     const staticTools = [...MESSAGES_API_TOOLS, ...mcp.tools.map((t) => ({ name: t.name, description: t.description, input_schema: t.parameters }))];
     const tools = () => toolset ? toolset.schemas().map((t) => ({ name: t.name, description: t.description, input_schema: t.parameters })) : staticTools;
 
-    const messages: any[] = [];
-    const userMsgs = input.messages.filter((m) => m.role !== 'system');
-    if (userMsgs.length) {
-      for (const m of userMsgs) {
-        messages.push({
-          role: m.role === 'agent' ? 'assistant' : 'user',
-          content: m.role === 'agent' ? m.text : anthropicUserContent(m),
-        });
-      }
-    } else {
-      messages.push({ role: 'user', content: 'Begin the task described in the instructions.' });
-    }
+    // The conversation the agent had (wiki features/messages-api-sessions):
+    // its tool calls and results, its thinking, kept between turns as Claude
+    // Code keeps its own (#1252). A turn appends to it as it goes.
+    const conversation = messagesConversation(input);
+    const session = conversation.session;
+    if (conversation.renewed) await ctx.emitActivity({ id: 'messages-session-renewed', kind: 'status', phase: 'completed',
+      title: 'Started a fresh session from the conversation', detail: conversation.renewed });
+    ctx.onSession?.(session.id);
+    const messages = session.messages;
 
     const maxIters = input.maxTurns ?? input.profile.maxTurns ?? RUNAWAY_BACKSTOP;
     let finalText = '';
     let terminalStatus: string | undefined;
     let terminalReason: string | undefined;
-    // How many `input.messages` this turn has consumed. This path rebuilds the full
-    // history each call (stateless), so it starts having delivered them all; follow-ups
-    // that land mid-turn are folded in at the idle boundary below (SPEC §5.6).
+    // How many `input.messages` this turn has consumed: the conversation above
+    // holds all of them (resumed, or replayed), so it starts having delivered them
+    // all; follow-ups that land mid-turn are folded in at the idle boundary below (SPEC §5.6).
     let deliveredIndex = input.messages.length;
+    const system = input.systemPrompt + (mcp.unavailable.length ? `\n\n${toolsUnavailableNotice(mcp.unavailable)}` : '');
+    // The API refusing a thinking block anyway (its conversation changed in a
+    // way the prefix check below cannot see): drop them all and ask again, once.
+    let thinkingRecovered = false;
+    let context: number | undefined;
     // Fold any follow-ups queued at/after `deliveredIndex` into the running exchange
     // as fresh user turns — same-activity injection so the agent keeps working instead
     // of ending the turn and re-running from scratch. Returns how many were added.
@@ -166,7 +173,7 @@ export class ClaudeAdapter implements AgentAdapter {
       try {
         for (const m of await ctx.pullFollowUps(deliveredIndex)) {
           if (m.role !== 'system' && m.role !== 'agent') {
-            messages.push({ role: 'user', content: anthropicUserContent(m) });
+            session.append({ role: 'user', content: anthropicUserContent(m) });
             added++;
           }
           deliveredIndex++;
@@ -179,7 +186,11 @@ export class ClaudeAdapter implements AgentAdapter {
     for (let i = 0; i < maxIters; i++) {
       if (ctx.signal?.aborted) break; // cancelled mid-turn (SPEC §5.6)
       ctx.heartbeat?.(); // let Temporal deliver a pending cancellation
-      const data = await timed('provider.roundtrip', () => readStreamOnceMore('Anthropic API', async () => {
+      const requestTools = tools();
+      // Thinking blocks are bound to the system prompt and tools they were
+      // written under: the earlier ones go when either changed (messages-session.ts).
+      session.bindTo(requestPrefix(system, requestTools));
+      const round = () => timed('provider.roundtrip', () => readStreamOnceMore('Anthropic API', async () => {
         const res = await fetch(`${baseUrl}/v1/messages`, {
           method: 'POST',
           headers: {
@@ -194,9 +205,9 @@ export class ClaudeAdapter implements AgentAdapter {
             // the loop below then has to recover from at the cost of an extra billed
             // round trip. Derived per model (see effort.ts) instead of hard-coded.
             max_tokens: claudeMaxTokens(model),
-            system: input.systemPrompt + (mcp.unavailable.length ? `\n\n${toolsUnavailableNotice(mcp.unavailable)}` : ''),
+            system,
             messages,
-            tools: tools(),
+            tools: requestTools,
             // The prefix (tools, system, the conversation so far) is read from cache by
             // every later round: an Ask makes 5–10 (ask-eval 2026-11-19: 0% cached without it).
             cache_control: { type: 'ephemeral' },
@@ -209,17 +220,35 @@ export class ClaudeAdapter implements AgentAdapter {
           signal: ctx.signal,
         });
         if (!res.ok) {
-          const message = `Anthropic API ${res.status}: ${(await res.text()).slice(0, 500)}`;
+          const body = await res.text();
+          if (res.status === 400 && !thinkingRecovered && refusedThinking(body) && session.hasThinking()) throw new ThinkingRefused();
+          const message = `Anthropic API ${res.status}: ${body.slice(0, 500)}`;
           throw providerErrorFromMessage('claude', message, 'structured', apiThrottle(res));
         }
         const data = await readAnthropicMessage(res, (text) => ctx.emit(text, 'assistant'));
         (await (await currentTiming())?.markOnce('first.output'));
         return data;
       }));
+      let data = await round().catch((error: unknown) => { if (error instanceof ThinkingRefused) return undefined; throw error; });
+      if (!data) {
+        thinkingRecovered = true;
+        session.stripThinking();
+        await ctx.emitActivity({ id: 'messages-thinking-dropped', kind: 'status', phase: 'completed',
+          title: "Dropped the session's earlier thinking, which the API no longer accepted" });
+        data = await round();
+      }
       // Usage accounting is required even when timing collection is absent.
       const roundUsage = reportedUsage.add(data.usage, 'claude');
       (await (await currentTiming())?.mark('provider.usage', roundUsage));
-      messages.push({ role: 'assistant', content: data.content });
+      // The session's size: this request's input, cache included (long-running
+      // mode's meter), and with its reply what the next request rereads.
+      const usage = data.usage ?? {};
+      const requestInput = (Number(usage.input_tokens) || 0) + (Number(usage.cache_read_input_tokens) || 0)
+        + (Number(usage.cache_creation_input_tokens) || 0);
+      if (requestInput) context = requestInput;
+      // A reply with no content at all is no message (the API refuses an empty one).
+      if (data.content?.length) session.append({ role: 'assistant', content: data.content },
+        requestInput ? requestInput + (Number(usage.output_tokens) || 0) : undefined);
       const toolUses = (data.content ?? []).filter((b: any) => b.type === 'tool_use');
       const text = (data.content ?? []).filter((b: any) => b.type === 'text').map((b: any) => b.text).join('\n');
       if (text) {
@@ -235,7 +264,7 @@ export class ClaudeAdapter implements AgentAdapter {
         // — the metered-path twin of the "agent just stopped" bug. Ask it to continue
         // instead; the enclosing maxIters loop bounds this so it can't spin forever.
         if (data.stop_reason === 'max_tokens') {
-          messages.push({ role: 'user', content: 'Continue.' });
+          session.append({ role: 'user', content: 'Continue.' });
           continue;
         }
         if (data.stop_reason !== 'end_turn') {
@@ -269,7 +298,7 @@ export class ClaudeAdapter implements AgentAdapter {
         toolResults.push({ type: 'tool_result', tool_use_id: use.id, ...(failed ? { is_error: true } : {}), content: typeof result === 'string' ? result : JSON.stringify(result) });
         if (!failed && use.name === 'signal_completion') completed = true;
       }
-      messages.push({ role: 'user', content: toolResults });
+      session.append({ role: 'user', content: toolResults });
       if (completed) {
         terminalStatus = 'tool_use';
         terminalReason = 'signal_completion';
@@ -282,15 +311,16 @@ export class ClaudeAdapter implements AgentAdapter {
       throw new Error(`Anthropic Messages turn exceeded its ${maxIters}-iteration backstop without a successful terminal response`);
     }
 
-    // The Messages API is stateless — there is no provider conversation id to
-    // resume by, so we don't fabricate one (SPEC §10.5). Use the Agent SDK path
-    // (ambient Claude Code login) for resumable sessions.
+    // The next turn resumes this conversation by its id (SPEC §7.2); its end
+    // is where a fork at this turn's reply cuts it.
+    session.endTurn();
     return {
       termination: { kind: 'success', status: terminalStatus, ...(terminalReason ? { reason: terminalReason } : {}) },
-      session: input.session,
+      session: session.id,
       output: finalText,
       delivered: deliveredIndex,
       usage: reportedUsage.total(),
+      ...(context ? { context: { tokens: context } } : {}),
     };
     } finally {
       ctx.reportUsage?.(reportedUsage.total());

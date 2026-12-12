@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import path from 'node:path';
 import { afterAll, expect, vi } from 'vitest';
 
 // Every test file runs in one process with one module graph (vitest.config.ts:
@@ -9,11 +10,34 @@ import { afterAll, expect, vi } from 'vitest';
 // vi.mock only reaches modules evaluated after it: a file that mocks a module an
 // earlier file already loaded silently tests the real one, and the file after
 // it inherits modules bound to its mock. Such a file starts on a fresh graph and
-// leaves a fresh one behind.
-const testPath = expect.getState().testPath;
-if (testPath && /\bvi\.(?:mock|doMock)\(/.test(fs.readFileSync(testPath, 'utf8'))) {
+// leaves a fresh one behind, with its mocks unregistered. That is done again
+// when the next file starts, because a file whose tests are all skipped (a live
+// test without its environment) runs no afterAll hook: its mock stayed
+// registered and replaced the module in the next file that loaded it
+// (ready-image-live's projectWikiRemoteReady → true broke hosted-git's cloud
+// wiki whenever the shards put one after the other, #1252).
+const LEFT_MOCKED = Symbol.for('karmax.test.mocked');
+const unmock = (specifiers: readonly string[]) => {
+  for (const specifier of specifiers) vi.doUnmock(specifier);
   vi.resetModules();
-  afterAll(() => { vi.resetModules(); });
+};
+const leftMocked = (globalThis as Record<symbol, unknown>)[LEFT_MOCKED] as string[] | undefined;
+if (leftMocked?.length) unmock(leftMocked);
+const testPath = expect.getState().testPath;
+const testSource = testPath ? fs.readFileSync(testPath, 'utf8') : '';
+const mocked = testPath && /\bvi\.(?:mock|doMock)\(/.test(testSource)
+  ? [...testSource.matchAll(/\bvi\.(?:mock|doMock)\(\s*(['"`])([^'"`]+)\1/g)].map((match) => {
+    const specifier = match[2]!;
+    if (!specifier.startsWith('.')) return specifier;
+    // Registered under the file it resolves to: a TypeScript source behind a `.js` specifier.
+    const file = path.resolve(path.dirname(testPath), specifier);
+    const source = file.replace(/\.js$/, '.ts');
+    return source !== file && fs.existsSync(source) ? source : file;
+  }) : undefined;
+(globalThis as Record<symbol, unknown>)[LEFT_MOCKED] = mocked;
+if (mocked) {
+  vi.resetModules();
+  afterAll(() => { unmock(mocked); (globalThis as Record<symbol, unknown>)[LEFT_MOCKED] = undefined; });
 }
 
 // Environment variables and globals (assigned directly or stubbed) return to

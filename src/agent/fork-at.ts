@@ -8,6 +8,7 @@ import type { Store } from '../store/db.js';
 import type { TurnCommit } from '../world/fork.js';
 import { worldRepos, worldRepoSource, type World } from '../world/types.js';
 import { cutClaudeTranscript } from './claude-history.js';
+import { cutMessagesSession, isMessagesSession, lastMessagesPoint } from './messages-session.js';
 import { prepareCodexHistory, selectCodexHistoryCopy, validCodexSessionId } from './codex-history.js';
 import { atomicPrivateWrite, localCodexCopies, localCodexFiles, publishLocalCodexHistory } from './codex-history-files.js';
 import { claudeCwdSlug, findProviderSession } from './fork.js';
@@ -23,7 +24,7 @@ export interface TurnEnd {
   provider: Provider;
   model?: string;
   effort?: AgentSpec['effort'];
-  /** None on a stateless rail (an API key's Messages or Responses loop). */
+  /** The Responses loop's last response id; the Messages loop's session (messages-session.ts). */
   session?: string;
   home?: string;
   /** The last record the harness wrote (`lastSessionPoint`). */
@@ -66,6 +67,8 @@ const TAIL_BYTES = 8 * 1024 * 1024;
  * best effort, and a copy without it is from before this turn. */
 export function currentSessionPoint(provider: Provider, session: string, home: string | undefined, said: string): string | undefined {
   const pointIn = (content: Buffer) => content.includes(said) ? lastSessionPoint(provider, content) : undefined;
+  // The Messages loop writes its session on this host as the turn ends: its last turn end.
+  if (provider === 'claude' && isMessagesSession(session)) return lastMessagesPoint(session);
   try {
     if (provider === 'opencode') {
       const stored = readHostAcpSession(provider, session);
@@ -114,7 +117,10 @@ export async function materializeForkAt(opts: { provider: Provider; last: Messag
   /** The agent's current session, which keeps its records when it was rewritten under a new id. */
   session?: string; srcHome?: string; forkHome: string; worldPath: string; remote: boolean;
   /** The task and agent forking: a retry makes the same copy. */
-  seed: string }): Promise<{ session: string } | { reason: string }> {
+  seed: string;
+  /** The fork's Claude runs on an API key (the Messages loop), which continues
+   * only its own sessions; Claude Code only its own. */
+  messagesApi?: boolean }): Promise<{ session: string } | { reason: string }> {
   const points = [
     ...(opts.end?.point ? [{ through: opts.end.point, exact: true }] : []),
     ...(opts.last.sourceActivity?.id ? [{ through: opts.last.sourceActivity.id, exact: false }] : []),
@@ -135,7 +141,11 @@ export async function materializeForkAt(opts: { provider: Provider; last: Messag
 }
 
 async function cutInto(opts: { provider: Provider; session: string; srcHome?: string; forkHome: string; worldPath: string;
-  remote: boolean; seed: string; through: string; exact: boolean }): Promise<string | undefined> {
+  remote: boolean; seed: string; through: string; exact: boolean; messagesApi?: boolean }): Promise<string | undefined> {
+  if (opts.provider === 'claude' && isMessagesSession(opts.session) !== !!opts.messagesApi) throw new SessionCutError(opts.messagesApi
+    ? 'it was a Claude Code session, and this agent runs on an API key' : 'it was on an API key, and this agent runs on a Claude login');
+  // Its turn ends are its points: only an exact one is found.
+  if (opts.provider === 'claude' && isMessagesSession(opts.session)) return cutMessagesSession(opts.session, opts.through, opts.seed);
   if (opts.provider === 'claude') {
     const file = findProviderSession({ provider: 'claude', session: opts.session, srcHome: opts.srcHome, forkHome: opts.forkHome });
     if (!file) return undefined;

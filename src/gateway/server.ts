@@ -84,6 +84,7 @@ import { projectSettingsFor, globalSettingsFor, settingsToProjectConfig, resolve
 import { defaultProvider } from '../agent/adapters.js';
 import { exportLocalOpenCodeSession } from '../agent/fork-at.js';
 import { hostAcpSessionFile, readHostAcpSession } from '../agent/remote-acp.js';
+import { isMessagesSession } from '../agent/messages-session.js';
 import { validAcpSessionId } from '../agent/remote-process.js';
 import { findProviderSession } from '../agent/fork.js';
 import { localCodexFiles } from '../agent/codex-history-files.js';
@@ -691,7 +692,9 @@ async function storedConversationSession(store: Store, taskId: string, intentId:
     metadataProvider = downloadableProvider(meta.provider);
   } catch { /* legacy metadata can be incomplete or malformed */ }
   const hinted = downloadableProvider(providerHint);
-  if (!id) return { provider: hinted ?? metadataProvider, home };
+  // The Messages API loop's own session (an API key) is no Claude Code
+  // session: its download is the conversation's export, as before it was kept.
+  if (!id || isMessagesSession(id)) return { provider: hinted ?? metadataProvider, home };
   // A record moved to the object store is fetched back to be read, but only
   // looked up to say whether it can be (wiki features/agent-history-archive).
   if (metadataOnly) {
@@ -3540,7 +3543,7 @@ export class Gateway {
         return this.json(res, explained.status, explained.body);
       }
       if (p === '/api/authorization/engine' && method === 'GET') {
-        const { shadowCounts, flushShadowCounts, storedShadowCounts } = await import('../platform/authz/shadow.js');
+        const { shadowCounts, flushShadowCounts, storedShadowCounts, intendedDisagreements } = await import('../platform/authz/shadow.js');
         const since = url.searchParams.get('since') ?? undefined;
         if (since !== undefined && !/^\d{4}-\d{2}-\d{2}$/.test(since)) return this.json(res, 400, { error: 'since must be a UTC day, YYYY-MM-DD' });
         const { stats } = this.authz;
@@ -3549,7 +3552,7 @@ export class Gateway {
         const stored = await storedShadowCounts(store, since);
         return this.json(res, 200, { calls: stats.calls, meanMs: stats.calls ? stats.totalMs / stats.calls : 0, maxMs: stats.maxMs,
           byAction: Object.fromEntries(Object.entries(stats.byAction).map(([kind, entry]) => [kind, { calls: entry.calls, meanMs: entry.totalMs / entry.calls }])),
-          shadow: shadowCounts(), shadowByDay: stored.byDay, shadowTotal: stored.total });
+          shadow: shadowCounts(), shadowByDay: stored.byDay, shadowTotal: stored.total, intendedDisagreements: intendedDisagreements() });
       }
       if (p === '/api/authorization/me' && method === 'GET') {
         const target = url.searchParams.get('path');
@@ -6865,7 +6868,7 @@ export class Gateway {
           return this.json(res, 200, await Promise.all((await service.records(task.id)).map(async (record) => {
             if (record.status !== 'open' || !reader) return service.view(record, reader);
             const decision = await judge(record, 'approve');
-            await this.authz.shadow('elicitation.view', decision, legacy(record), { taskId: task.id, elicitationId: record.id });
+            await this.authz.shadow('elicitation.view', asker, decision, legacy(record), { taskId: task.id, elicitationId: record.id });
             return service.view(record, reader, { mayDecide: decision.allow,
               ...(!decision.allow && decision.whoCanGrantText ? { waitingOn: decision.whoCanGrantText } : {}) });
           })));
@@ -6882,7 +6885,7 @@ export class Gateway {
             if (!agentReader && record.status !== 'open')
               return this.json(res, 409, { error: record.status === 'expired' ? 'This request expired' : 'This request was already answered' });
             const decision = await judge(record, verb);
-            await this.authz.shadow('elicitation.decide', decision, legacy(record, elicitationMatch[3] ? 'dismiss' : b.action),
+            await this.authz.shadow('elicitation.decide', asker, decision, legacy(record, elicitationMatch[3] ? 'dismiss' : b.action),
               { taskId: task.id, elicitationId, verb });
             if (!decision.allow) return this.json(res, 403, { error: await this.authz.refusal(asker, decision) });
             if (agentReader) {
@@ -9293,7 +9296,7 @@ export class Gateway {
               const judged = await this.authz.authorize(decider, { kind: 'decide-request', type: 'connection', organizationId: org,
                 verb: answer0 === 'deny' ? 'deny' : 'approve', request: { id: c.id, taskId: c.taskId, offers: c.offers, label: c.label },
                 account: { id: account.id, ownerId: account.ownerId, label: account.label, sharing: accountSharing(account) } } as never);
-              await this.authz.shadow('connection.allow', judged, async () => {
+              await this.authz.shadow('connection.allow', decider, judged, async () => {
                 const decides = authRecord ? await personalDecider(store, authRecord, account.ownerId!, org) : undefined;
                 const asker = c.taskId ? await store.taskPersonUserId(c.taskId) : undefined;
                 return decides === 'owner' || (decides === 'avatar' && !!c.offers?.includes(account.id) && accountSharing(account).decides === 'avatar'
@@ -9943,7 +9946,7 @@ export class Gateway {
             return this.json(res, 400, { error: 'bind this request to a vault item first (add the item, then resolve with its itemId)' });
           const decision = await this.authz.authorize(asker, { kind: 'decide-request', type: 'credential', request: asking, organizationId, verb,
             ...(chosenItemId ? { itemId: chosenItemId } : {}) } as never);
-          await this.authz.shadow('vault.request.resolve', decision, async () => {
+          await this.authz.shadow('vault.request.resolve', asker, decision, async () => {
             const legacyItem = asking?.itemId ? (await vault.decisionItem(asking.itemId)) : undefined;
             const legacyOwner = legacyItem?.ownerUserId ?? asking?.ownerUserId;
             const legacyDecides = legacyOwner && authRecord ? (await personalDecider(store, authRecord, legacyOwner, organizationId)) : undefined;
@@ -12638,7 +12641,7 @@ export class Gateway {
     const decider = await this.authz.principalOf(caller, token);
     const judged = await this.authz.authorize(decider, { kind: 'decide-request', type: 'spend', verb: decision,
       organizationId: request.organizationId, request, ...(card ? { card } : {}) } as never);
-    await this.authz.shadow('spend.decide', judged, async () => {
+    await this.authz.shadow('spend.decide', decider, judged, async () => {
       if (owner) {
         const legacyDecider = await personalDecider(store, caller, owner, request.organizationId);
         const decides = legacyDecider === 'owner' || (legacyDecider === 'avatar' && normalizeSharing(card!.sharing).decides === 'avatar');

@@ -429,18 +429,21 @@ describe('task forms, drafts, settings, agent resume (end-to-end)', () => {
       const fork = await post(`/api/tasks/${source.id}/fork-agent`, {
         role: 'do', at: first.id, message: 'List every word I asked you to remember, separated by spaces.', base: 'never-pushed' });
       expect(fork.fork).toMatchObject({ after: first.id });
-      // The agent of that turn, though an API key keeps no session to cut.
+      // The agent of that turn, whose session on the API key is cut at it (#1252).
       expect((await h.store.getTask(fork.id))?.params['agent:do']).toMatchObject({ ...agent, resumeFrom: { taskId: source.id, role: 'do', at: first.id } });
       await poll(fork.id, 'review', undefined, 30_000);
       const view = await get(`/api/tasks/${fork.id}`);
       expect(view.messages.map((m: any) => m.id)).toEqual(['m0', 'branch-warning-1', 'a2']);
       expect(view.messages.at(-1).text).toBe('ALPHA');
-      // What the fork's model received: the source up to that reply, then its
-      // own message with tavya's warning as context, never as the agent's words.
+      // What the fork's model received: the source's session up to that reply,
+      // then one user turn of its own message and tavya's warning as context,
+      // never as the agent's words.
       const asked = requests.at(-1);
-      expect(asked.messages.map((m: any) => m.role)).toEqual(['user', 'assistant', 'user', 'user']);
+      expect(asked.messages.map((m: any) => m.role)).toEqual(['user', 'assistant', 'user']);
       expect(JSON.stringify(asked.messages)).not.toContain('BRAVO');
+      expect(JSON.stringify(asked.messages.at(-1))).toContain('List every word');
       expect(JSON.stringify(asked.messages.at(-1))).toContain('Base branch changed to');
+      expect((await h.store.eventsOfType(fork.id, 'session.forked')).map((e: any) => e.payload)).toContainEqual(expect.objectContaining({ native: true }));
       await post(`/api/tasks/${fork.id}/signal`, { signal: 'confirm' });
       await post(`/api/tasks/${source.id}/signal`, { signal: 'confirm' });
       await Promise.all([poll(fork.id, 'done'), poll(source.id, 'done')]);

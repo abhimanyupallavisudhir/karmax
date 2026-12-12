@@ -4,8 +4,9 @@
  * the code the engine replaces, both decide, and a test whose run made them
  * disagree fails here, naming the site. A disagreement is resolved
  * deliberately (wiki features/permission-engine § Migration): an old bug the
- * engine fixes is registered with `intendedDisagreement` and listed there; an
- * engine bug is fixed.
+ * engine fixes is listed there and registered beside its comparator with
+ * `intendedDisagreement` and a predicate matching exactly it (any other
+ * disagreement at that site still fails here); an engine bug is fixed.
  */
 import { afterEach } from 'vitest';
 import { takeDisagreements } from '../../src/platform/authz/shadow.js';
