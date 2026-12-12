@@ -5810,6 +5810,8 @@ button.files-col:focus-visible { outline: 2px solid var(--accent); outline-offse
 .files-code .hljs-strong { font-weight: 700; }
 @media (max-width: 720px) {
   .files-source > .files-chip { display: none; }
+  .files-usage-of { display: none; }
+  .files-usage { padding: 0 4px; }
   .files-row { padding-right: 10px; }
   /* A phone: the address gets its own line, the tools the next; Name and Modified stay. */
   .files-bar { flex-wrap: wrap; row-gap: 8px; }
@@ -5897,6 +5899,17 @@ button.files-col:focus-visible { outline: 2px solid var(--accent); outline-offse
 .wiki-page > #wiki-branch-notice:empty { display: none; }
 /* Files names the branch on its source chip; beside it, the way back to the default. */
 .files-source { display: inline-flex; align-items: center; gap: 6px; flex: none; }
+/* The organization's storage meter, last in the Files bar (wiki features/project-files § Storage meter):
+   a short bar and "X of Y"; the bar turns amber from 80 %, red at the limit (Plan & billing's planMeter). */
+.files-usage-slot { display: inline-flex; flex: none; }
+.files-usage-slot:empty { display: none; }
+.files-usage { display: inline-flex; align-items: center; gap: 7px; height: 28px; padding: 0 8px; border-radius: 999px;
+  color: var(--ink-3); font-size: var(--fs-12); white-space: nowrap; font-variant-numeric: tabular-nums; text-decoration: none; }
+a.files-usage:hover, a.files-usage:focus-visible { background: var(--surface-2); color: var(--ink-2); }
+.files-usage > .plan-meter { flex: none; width: 44px; min-width: 0; height: 5px; }
+.files-usage b { font-weight: 600; color: var(--ink-2); }
+.files-usage.near b { color: var(--working); }
+.files-usage.full b { color: var(--danger); }
 .files-to-default { flex: none; height: 28px; border-radius: 999px; }
 /* Images in rendered Markdown (wiki pages, READMEs, agents' messages) fit their column. */
 .md img { max-width: 100%; height: auto; border-radius: 6px; }
