@@ -10,7 +10,7 @@ RENDER.json is render.cjs's (scenes, sfx [[t, kind]], swells [[from, to]], durat
   minimal and rhythmic, under a voice.
 - Ducking: while a line is spoken (narration.json's times, with 80 ms before and 150 ms after) the score
   sits DUCK_DB below where it rests, so its loudness is ~20 dB under the voice's; it comes back up only
-  in the swells (the beat after "…well, Reddit.", the proofs after "Congratulations.", the end card), never in the
+  in the swells (the beat after "…well, Reddit.", the voiceless "Built with tavya" grid, the end card), never in the
   short gaps between sentences (no pumping). Gain moves are 120 ms (down) and 300 ms (up) ramps.
 - Accents: click, pop, tick, whoosh, a muted buzz (the 403), chimes (the Authorizer, the relay, the end).
 - Master: integrated loudness -14 LUFS, true peak ≤ -1 dBTP (a 4× oversampled lookahead limiter).
@@ -138,8 +138,8 @@ for l in NJ['lines']:
 target[:] = DUCK_DB
 first = NJ['lines'][0]['start']
 target[: int((first - 0.08) * SR)] = 0
-for a, b in R['swells']:
-    target[int(a * SR + 0.15 * SR): int(b * SR - 0.08 * SR)] = SWELL_DB
+for a, b, *db in R['swells']:  # [from, to] or [from, to, dB above rest]
+    target[int(a * SR + 0.15 * SR): int(b * SR - 0.08 * SR)] = db[0] if db else SWELL_DB
 target[speaking] = DUCK_DB
 # Ramps: 120 ms down, 300 ms up (one-pole followers on the dB curve, at 1 kHz).
 step = SR // 1000
@@ -179,7 +179,7 @@ def short_term(x, a, b): seg = x[int(a * SR): int(b * SR)]; return meter.integra
 lines = NJ['lines']
 speech_lufs = np.mean([v for l in lines if (v := short_term(voice, l['start'], l['end'])) is not None])
 bed_under = np.mean([v for l in lines if (v := short_term(ducked.mean(axis=1), l['start'], l['end'])) is not None])
-swell_bed = [short_term(ducked.mean(axis=1), a, b) for a, b in R['swells']]
+swell_bed = [short_term(ducked.mean(axis=1), a, b) for a, b, *_ in R['swells']]
 stats = {
     'integrated_lufs': round(meter.integrated_loudness(mix), 2), 'true_peak_dbtp': round(true_peak(mix), 2),
     'voice_lufs_while_speaking': round(float(speech_lufs), 1), 'score_lufs_under_speech': round(float(bed_under), 1),

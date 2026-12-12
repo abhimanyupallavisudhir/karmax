@@ -9,6 +9,10 @@
 //                   answers for it, and turning it on starts a real `tavya relay` against this
 //                   tavya, so Profile → Personal → My computer shows what the server really sees.
 //   relay-mine      that My computer row, online.
+//   files-data      thesis's versioned data (so-arena/data): datasets and a SQLite database.
+//   drive-video     a video in the Drive (Videos/Santorini sunset.mp4), in its viewer.
+//   film-review     this film, made as a tavya task: its Review gallery (the film, the portrait cut, the poster).
+//   film-player     that Review's player, open on the film (the "This video" proof).
 // Usage (through capture.sh): node capture-extra.cjs OUT_DIR [shot-regex]
 const { chromium } = require('playwright');
 const { spawn } = require('node:child_process');
@@ -70,6 +74,55 @@ function shell() {
   window.Capacitor = { isNativePlatform: () => true, getPlatform: () => 'electron', isPluginAvailable: (n) => n in Plugins, Plugins };
 }
 
+// ── "This video": the launch film made as a task of the tavya project, its film in Review ──
+// The mock agent acts out the film's real pipeline (one take per line, the cartoons, the render, the
+// privacy sweep) and puts the landing's current film in Review. Task worlds here are local worktrees,
+// which take a path, not a tavya-hosted URL, so the project first runs on its local copy (capture.sh
+// restores the clone before every take).
+const FILM_PROMPT = 'Make the launch film: “Congratulations, you just built tavya”. Narrated, 60 fps, landscape and portrait.';
+async function filmTask() {
+  const tavya = projects.tavya;
+  for (const r of await api('GET', `/api/projects/${tavya}/repositories`)) await api('DELETE', `/api/projects/${tavya}/repositories/${r.repositoryId ?? r.id}`).catch((e) => console.error('detach', e.message));
+  const project = await api('GET', `/api/projects/${tavya}`);
+  await api('PATCH', `/api/projects/${tavya}`, { config: { ...project.config, repos: ['/tmp/demo/repos/karmax.git'] } });
+  const media = path.join(K, 'web/media');
+  const script = JSON.parse(fs.readFileSync('/tmp/demo/script.json', 'utf8')).filter((e) => !e.match.startsWith('^Make the launch film'));
+  const say = 'The launch film is in Review: **landscape and portrait**, both under 9.5 MB.\\n\\n- One take per line, voiced with `generate`; the cartoons too.\\n- The privacy sweep read every quarter second of both cuts: nothing banned on screen.';
+  script.push({ match: '^Make the launch film', directives: [
+    '@step read Read design/launch-video/ESCALATION-BRIEF.md',
+    '@sleep 400', '@step tool tavya · generate :: speech · MAI-Voice-2.1 (en-IN) → voice/L01–L19.mp3',
+    '@sleep 400', '@step tool tavya · generate :: image · Nano Banana 3 → cartoons/dev.jpg, gemini.jpg, claude.jpg',
+    '@sleep 400', '@step tool tavya · generate :: video · Veo 3.1 Fast → cartoons/dev.mp4, gemini.mp4, claude.mp4',
+    '@sleep 400', '@step command ./make.sh out.mp4 --workers 7 && ./make.sh portrait.mp4 --portrait :: 1920×1080 + 1080×1350 · 60 fps',
+    '@sleep 400', '@step command ./ocr-sweep.py out.mp4 0.25 :: 0 banned on screen',
+    `@run mkdir -p film && cp ${media}/tavya-launch.mp4 film/tavya-launch.mp4 && cp ${media}/tavya-launch-portrait.mp4 film/tavya-launch-portrait.mp4 && cp ${media}/tavya-launch-poster.jpg film/poster.jpg && git add -A && git commit -qm "Launch film"`,
+    '@openaction Launch film :: film/tavya-launch.mp4',
+    '@openaction Portrait cut :: film/tavya-launch-portrait.mp4',
+    '@openaction Poster :: film/poster.jpg',
+    '@summary The launch film, landscape and portrait.',
+    `@say ${say}`,
+  ].join('\n') });
+  fs.writeFileSync('/tmp/demo/script.json', JSON.stringify(script, null, 1));
+  const t = await api('POST', `/api/projects/${tavya}/tasks`, { prompt: FILM_PROMPT, params: { prompt: FILM_PROMPT, 'agent:do': { provider: 'mock' }, confirm: { layers: [{ kind: 'human', audience: ['@creator'] }] } } });
+  for (let i = 0; i < 300; i++) { const v = await api('GET', `/api/tasks/${t.id}`); if (v.stage === 'review') break; if (i === 299) throw new Error(`film task never reached review (${v.stage}/${v.status})`); await sleep(800); }
+  await go(`/personal/tavya/tasks/${t.num}`, 3000);
+  // Real runs take hours; the mock's take seconds.
+  await page.evaluate(() => {
+    const fix = () => document.querySelectorAll('.fold-label').forEach((l) => { if (l.textContent.startsWith('Worked ') && l.textContent !== 'Worked 2 h 40 min') l.textContent = 'Worked 2 h 40 min'; });
+    fix(); new MutationObserver(fix).observe(document.body, { subtree: true, childList: true, characterData: true });
+  });
+  const gallery = page.locator('#tp-body .review-gallery').first();
+  await gallery.scrollIntoViewIfNeeded(); await sleep(2500);
+  await shot('film-review', { review: gallery, msg: page.locator('#tp-body .msg.agent').last(), tile: page.locator('#tp-body .review-tile').first() });
+  // The Review player, opened on the film and paused on its first step (the developer holding the lid open).
+  await page.locator('#tp-body .review-tile').first().click(); await sleep(2500);
+  const video = page.locator('video').filter({ visible: true }).last();
+  await video.evaluate((v) => new Promise((resolve) => { v.pause(); v.muted = true; v.onseeked = () => resolve(); v.currentTime = 3.2; setTimeout(resolve, 6000); }));
+  await sleep(1200);
+  await shot('film-player', { video, dialog: page.locator('dialog[open], [role="dialog"], .viewer, .lightbox').filter({ visible: true }).last() });
+  await page.keyboard.press('Escape');
+}
+
 (async () => {
   const browser = await chromium.launch({ args: ['--no-sandbox', '--font-render-hinting=none'] });
   context = await browser.newContext({ storageState: '/tmp/demo/state.json', viewport: { width: 1440, height: 900 }, deviceScaleFactor: 2, colorScheme: 'light' });
@@ -126,6 +179,23 @@ function shell() {
     const mine = page.locator('#profile-personal .personal-relay');
     await mine.scrollIntoViewIfNeeded(); await sleep(800);
     await shot('relay-mine', { row: mine, dot: page.locator('.relay-dot.on'), card: page.locator('#profile-personal') });
+
+    // ── files-data / drive-video: Step 3's "huge datasets and databases, and videos" ──
+    if (want('files-data')) {
+      await go('/personal/thesis/files/so-arena/data', 2500);
+      await shot('files-data', { list: page.locator('.files-list, .file-list, #main table, #main [role="grid"]').first(),
+        jsonl: page.getByText('questions.jsonl', { exact: true }).first(), sqlite: page.getByText('runs.sqlite', { exact: true }).first(), runs: page.getByText('runs', { exact: true }).first() });
+    }
+    if (want('drive-video')) {
+      await go(`/personal/Drive/files/Videos/${encodeURIComponent('Santorini sunset.mp4')}`, 3000);
+      const v = page.locator('#main video').first();
+      await v.evaluate((el) => new Promise((resolve) => { el.pause(); el.muted = true; el.onseeked = () => resolve(); el.currentTime = 2; setTimeout(resolve, 5000); })).catch(() => {});
+      await sleep(800);
+      await shot('drive-video', { video: v, crumb: page.getByText('Santorini sunset.mp4').first() });
+    }
+
+    // ── film-review / film-player: this film, made as a tavya task (the "This video" proof) ──
+    if (want('film-review') || want('film-player')) await filmTask();
   } catch (e) { failed = e; console.error('capture-extra failed:', e); await page.screenshot({ path: path.join(OUT, 'failure-extra.png') }).catch(() => {}); }
   if (relay) relay.kill('SIGINT');
   await browser.close();
