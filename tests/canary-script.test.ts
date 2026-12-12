@@ -136,7 +136,7 @@ describe('the canary report', () => {
   // only A's first lines, and A, with no prompt for B, asked a person for it.
   it('quotes each prompt of the chain once, between markers that name it, so passing it on has one reading', () => {
     const item = { id: 'vi_item', label: 'Canary shop key r1' };
-    const { ceoMessage, aPrompt, bPrompt, cPrompt } = chainPrompts({ runId: 'r1', shopId: 'proj_shop', item, avatar: 'avatar:task_auth', mcp: 'https://mcp.example/mcp' });
+    const { ceoMessage, aPrompt, bPrompt, cPrompt }: { ceoMessage: string; aPrompt: string; bPrompt: string; cPrompt: string } = chainPrompts({ runId: 'r1', shopId: 'proj_shop', item, avatar: 'avatar:task_auth', mcp: 'https://mcp.example/mcp' });
     expect(quotedText(ceoMessage, 'A PROMPT')).toBe(aPrompt);
     expect(quotedText(aPrompt, 'B PROMPT')).toBe(bPrompt);
     expect(quotedText(aPrompt, 'C PROMPT')).toBe(cPrompt);
@@ -272,7 +272,7 @@ describe('the canary report', () => {
     expect(item.keep, 'kept with its project after a failure, for the evidence').toBe(true);
     await item.undo();
     expect(deleted).toEqual([{ route: '/api/vault/items/vi_key?organizationId=org_canary', options: { expect: [200, 204, 404] } }]);
-    const { bPrompt } = chainPrompts({ runId: 'run1', shopId: 'proj_shop', item: { id: 'vi_key', label: 'k' }, avatar: 'avatar:task_avatar', mcp: 'https://mcp.example/mcp' });
+    const { bPrompt }: { bPrompt: string } = chainPrompts({ runId: 'run1', shopId: 'proj_shop', item: { id: 'vi_key', label: 'k' }, avatar: 'avatar:task_avatar', mcp: 'https://mcp.example/mcp' });
     expect(bPrompt).toContain('list_credentials with no query lists vi_key');
   });
 
