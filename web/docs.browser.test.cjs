@@ -25,6 +25,7 @@ const site = globalThis.KarmaxSite;
         { id: 'free', name: 'Free', monthlyBasePriceCents: 0, currency: 'usd', maxMembers: 1, maxActiveAgentRuns: 1, storageBytes: 1e9 }] };
       const context = await browser.newContext({ serviceWorkers: 'block', viewport });
       const { requests } = await fakeConsole(context, { project: { id: 'p', organizationId: 'o', name: 'Website', config: {} }, async api(p) {
+        if (p === '/api/session') return { authRequired: true, authenticated: false };
         if (p === '/api/launch') return launchInfo;
         if (p === '/api/legal/terms') return { ...policies[0], effectiveDate: 'Today', ...draft,
           sections: [{ heading: 'Agreement', paragraphs: ['You agree.'] }] };
@@ -201,6 +202,10 @@ const site = globalThis.KarmaxSite;
     assert.ok(overflow <= 0, `no horizontal page overflow on a phone (${overflow}px)`);
     if (shots) await phone.page.screenshot({ path: path.join(shots, 'docs-phone.png'), fullPage: false });
     assert.deepEqual(phone.errors, []);
+    await phone.page.goto('http://console.test/');
+    await phone.page.locator('#lp-film').waitFor();
+    assert.equal(await phone.page.locator('#lp-film').getAttribute('src'), '/media/tavya-launch-portrait.mp4');
+    assert.equal(await phone.page.locator('#lp-sound small').textContent(), '1:31');
     await phone.context.close();
     console.log('Docs: ok');
   } finally { await browser.close(); }

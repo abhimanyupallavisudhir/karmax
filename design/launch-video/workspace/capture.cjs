@@ -208,6 +208,10 @@ const task = (project, prompt, params = {}) => api('POST', `/api/projects/${proj
     await api('POST', `/api/projects/${thesis}/repositories`, { repositoryId: fs.readFileSync('/tmp/demo/so-arena-repo.txt', 'utf8').trim() });
     await go('/personal/thesis/files/so-arena', 2200);
     await shot('files', { list: page.locator('.files-list, .file-list, #main table, #main [role="grid"]').first(), data: page.getByText('data', { exact: true }).first() });
+    await go('/personal/thesis/files/so-arena/data', 1500);
+    await shot('datasets', { db: page.getByText('runs.sqlite', { exact: true }).first() });
+    await go('/personal/Drive/files/Videos', 1500);
+    await shot('videos', { clip: page.getByText('Santorini sunset.mp4', { exact: true }).first() });
     await go('/personal/thesis/settings', 2200);
     // The repository, the .env's secrets (each a line of so-arena/.env in every task) and Data, in one screen.
     await shot('secrets', { repo: page.getByText('so-arena', { exact: true }).first(), secrets: page.getByText('OPENROUTER_API_KEY').first(), env: page.getByText('so-arena/.env').first() });
@@ -261,9 +265,16 @@ const task = (project, prompt, params = {}) => api('POST', `/api/projects/${proj
     // The demo's owner is this installation's first user, so the console shows its global role, "God";
     // a customer's owner never sees that role, so its selector stays off camera.
     await page.evaluate(() => {
+      for (const input of document.querySelectorAll('#main input[placeholder*="@"]')) input.placeholder = 'Email';
       for (const s of document.querySelectorAll('#main select')) if (s.selectedOptions[0]?.textContent.trim() === 'God') s.style.visibility = 'hidden';
       const walk = document.createTreeWalker(document.querySelector('#main'), NodeFilter.SHOW_TEXT);
       for (let n = walk.nextNode(); n; n = walk.nextNode()) {
+        // Only first names in the demo, even for the synthetic invitations.
+        const address = n.nodeValue.trim().match(/^([a-z]+)@(?:acme\.dev|tavya\.io)$/);
+        if (address) {
+          const name = address[1];
+          n.nodeValue = name === 'abhimanyu' ? '' : name[0].toUpperCase() + name.slice(1);
+        }
         if (n.nodeValue.trim() !== 'God' || n.parentElement.closest('select')) continue;
         let box = n.parentElement;
         while (box.parentElement && box.parentElement.textContent.trim() === 'God') box = box.parentElement;
@@ -291,7 +302,9 @@ const task = (project, prompt, params = {}) => api('POST', `/api/projects/${proj
         const num = Number((/^#(\d+)/.exec(t.textContent.trim()) || [])[1]);
         if (!nums.includes(num)) t.closest('.task-row').style.display = 'none';
       }
-    }, shipped.tavya);
+    }, shipped.tavya.filter((n) => [
+      1402, 1400, 1392, 1386, 1384, 1383, 1358, 1351, 1348, 1343, 1340, 1338, 1324, 1301, 1244, 1232,
+    ].includes(n)));
     await sleep(300);
     await shot('tavya-list', { first: page.locator('.task-row:visible .task-title').first() });
     await go('/personal/Drive/files/Photos', 2000);

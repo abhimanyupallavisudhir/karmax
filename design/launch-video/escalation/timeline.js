@@ -315,32 +315,31 @@ scene(cut('L03'), cut('L04'), (L, dur, t0) => {
   };
 });
 
-// 3 · But most workspaces stop at code: your .env, datasets, papers, videos — so, Drive, with agents on it.
+// 3 · But most workspaces stop at code: your .env, datasets, databases, videos — so, Drive, with agents on it.
 scene(cut('L04'), cut('L07'), (L, dur, t0) => {
   const k = kicker(L, 'Step 3');
   const h = headline(L, [{ at: 0.05, text: 'Beyond *code.*' }, { at: S('L06') - t0 - 0.05, text: 'Like Google Drive, *with agents on it.*' }]);
-  const w = browserWindow(L, { screens: ['files', 'secrets', 'drive', 'drive-album', 'drive-task'] });
-  const tEnv = W('L05', '.env') - t0 - LEAD, tData = W('L05', 'huge') - t0 - LEAD, tPapers = W('L05', 'papers') - t0 - LEAD;
+  const w = browserWindow(L, { screens: ['files', 'secrets', 'datasets', 'videos', 'drive-album', 'drive-task'] });
+  const tEnv = W('L05', '.env') - t0 - LEAD, tData = W('L05', 'huge') - t0 - LEAD, tVideo = W('L05', 'videos') - t0 - LEAD;
   const tDrive = W('L06', 'google') - t0 - LEAD, tRun = W('L06', 'except') - t0 - LEAD;
   const sec = bx('secrets', 'env') || { x: 620, y: 600, w: 120, h: 20 };
-  const data = bx('files', 'data');
-  const rowAt = (dy, wpx) => data && { x: data.x - 34, y: data.y - 8 + dy, w: wpx, h: data.h + 16 };
+  const db = bx('datasets', 'db'), clip = bx('videos', 'clip');
   const sorted = bx('drive-task', 'msg') || { x: 400, y: 400, w: 600, h: 60 };
-  const glow = ring(w), glow2 = ring(w);
+  const glow = ring(w);
   return (lt) => {
     k(lt); h(lt); enter(w, lt, dur);
-    showAt(w, lt, [[0, 'files'], [tEnv, 'secrets'], [tData, 'files'], [tDrive, 'drive-album'], [tRun, 'drive-task']]);
-    w.url(host(pick(lt, [[0, '/personal/thesis/files/so-arena'], [tEnv, '/personal/thesis/settings'], [tData, '/personal/thesis/files/so-arena'],
+    showAt(w, lt, [[0, 'files'], [tEnv, 'secrets'], [tData, 'datasets'], [tVideo, 'videos'], [tDrive, 'drive-album'], [tRun, 'drive-task']]);
+    w.url(host(pick(lt, [[0, '/personal/thesis/files/so-arena'], [tEnv, '/personal/thesis/settings'], [tData, '/personal/thesis/files/so-arena/data'], [tVideo, '/personal/Drive/files/Videos'],
       [tDrive, '/personal/Drive/files/Photos/2026-02 New York'], [tRun, '/personal/Drive/tasks/1']])));
     const [z, fx, fy] = kf(lt, [[0, [1, 720, 450]], [tEnv - 0.05, [1.2, 720, 400]], [tEnv, [1.35, sec.x + 200, sec.y - 40]], [tData - 0.05, [1.45, sec.x + 200, sec.y - 30]],
-      [tData, [1.45, pos(720, 610), 300]], [tDrive - 0.05, [1.5, pos(720, 610), 320]], [tDrive, pos([1.9, 640, 250], [1.6, 600, 250])], [tRun - 0.05, pos([1.96, 650, 255], [1.66, 610, 255])],
+      [tData, [1.75, pos(625, 506), 295]], [tVideo - 0.05, [1.86, pos(620, 506), 295]], [tVideo, [1.8, pos(625, 506), 280]], [tDrive - 0.05, [1.88, pos(625, 506), 280]], [tDrive, pos([1.9, 640, 250], [1.6, 600, 250])], [tRun - 0.05, pos([1.96, 650, 255], [1.66, 610, 255])],
       [tRun, [1.25, sorted.x + sorted.w / 2, sorted.y + 20]], [dur, [1.4, sorted.x + sorted.w / 2, sorted.y + 30]]]);
     w.camera(z, fx, fy); w.pointer(0, 0, 0);
-    if (lt >= tEnv && lt < tData) glow(lt, tEnv + 0.3, { x: sec.x - 90, y: sec.y - 90, w: 850, h: 180 }, tData - 0.25, 6);
-    else if (lt >= tData && lt < tDrive) { glow(lt, tData + 0.25, rowAt(0, 150), tDrive - 0.25, 4); }
+    if (lt >= tEnv && lt < tData) glow(lt, tEnv + 0.3, { x: sec.x - 112, y: sec.y - 110, w: pos(850, 580), h: 212 }, tData - 0.25, 6);
+    else if (lt >= tData && lt < tVideo) glow(lt, tData + 0.22, db, tVideo - 0.22);
+    else if (lt >= tVideo && lt < tDrive) glow(lt, tVideo + 0.12, clip, tDrive - 0.22);
     else if (lt >= tRun) glow(lt, tRun + 0.35, { x: sorted.x - 6, y: sorted.y - 6, w: Math.min(sorted.w, 640), h: Math.min(sorted.h, 120) }, dur, 6);
     else glow(-1, 0, null);
-    glow2(lt, tPapers, lt >= tPapers && lt < tDrive ? rowAt(108, 160) : null, tDrive - 0.25, 4);
   };
 });
 
@@ -355,7 +354,7 @@ scene(cut('L07'), cut('L09'), (L, dur, t0) => {
   const allow = mid('flight-ask', 'allow', [600, 560]);
   const booked = bx('flight-booked', 'msg') || { x: 384, y: 500, w: 608, h: 200 };
   const mail = bx('flight-booked', 'mail');
-  const tClick = W('L08', 'seeing') - t0;
+  const tClick = W('L08', 'seeing|scene') - t0;
   sfx(t0 + tClick, 'click'); sfx(t0 + tClick + 0.05, 'pop');
   const glow = ring(w);
   return (lt) => {
@@ -498,7 +497,7 @@ scene(tCheck, cut('L18'), (L, dur, t0) => {
 scene(cut('L18'), cut('L20'), (L, dur, t0) => {
   const k = kicker(L, 'Step 8');
   const tWiki = S('L19') - t0 - LEAD, tMedia = W('L19', 'image') - t0 + 0.08, tTeam = W('L19', 'and', 2) - t0 - LEAD;
-  const h = headline(L, [{ at: 0.05, text: 'Tasks that *start themselves.*' }, { at: tWiki, text: 'A shared wiki. *Built-in media.*' }, { at: tTeam, text: 'And *your team.*' }]);
+  const h = headline(L, [{ at: 0.05, text: 'Tasks that *start themselves.*' }, { at: tWiki, text: 'Agent memory. *Built-in media.*' }, { at: tTeam, text: 'And *your team.*' }]);
   const w = browserWindow(L, { screens: ['triggers', 'wiki', 'gen-review', 'people'] });
   const tDep = W('L18', 'dependencies') - t0 - 0.05, tSch = W('L18', 'schedules') - t0 - 0.05, tHook = W('L18', 'webhooks') - t0 - 0.05, tSelf = W('L18', 'runs') - t0 - 0.3;
   const tPkg = W('L18', 'package') - t0 - 0.05, tNews = W('L18', 'breaking') - t0 - 0.05;
@@ -527,70 +526,66 @@ scene(cut('L18'), cut('L20'), (L, dur, t0) => {
   };
 });
 
-// 9 · "Congratulations. You just built…": what has been built with tavya, credited on screen.
-const T9 = [cut('L20'), W('L21', 'tuvia') - 0.06];
-/** Each proof card's start and length (s from the step's start), by its weight. */
-const proofTimes = (dur) => {
-  const ws = PROOFS.map((p) => p.weight), unit = dur / ws.reduce((a, b) => a + b);
-  return { starts: ws.map((_, i) => ws.slice(0, i).reduce((a, b) => a + b, 0) * unit), lens: ws.map((w) => w * unit) };
-};
-// On screen only (never said). Pramāṇa's card carries a credit to read: it stays longest.
-const PROOFS = [
-  { title: 'tavya itself', sub: 'by Abhimanyu & tavya’s own agents', weight: 1, img: 'tavya-list.png', crop: { x: 300, y: 255, w: 1080, h: 600 }, url: '<b>tavya.io</b>/personal/tavya' },
-  { title: 'Pramāṇa', sub: 'by my X.com mutual Niṣāda · indike.org/pramana', weight: 1.7, img: 'pramana.png', url: '<b>indike.org</b>/pramana' },
-  { title: 'Research paper (so-arena)', sub: 'by Abhimanyu · experiments, figures & LaTeX', weight: 1, img: 'paper-5.png', page: true },
-  { title: 'Drive & Photos', sub: 'personal albums sorted by an agent', weight: 1, img: 'drive-album.png', url: '<b>tavya.io</b>/personal/Drive' },
-];
-scene(...T9, (L, dur, t0) => {
-  const k = kicker(L, 'Built with tavya');
-  const { starts, lens } = proofTimes(dur);
-  const cards = PROOFS.map((p, i) => {
-    const [x, y, wpx] = pos([360, 190, 1200], [60, 330, 960]);
-    const c = el('div', 'proof', L, p.page ? `<img src="${A}${p.img}">` : `<div class="ex browser" style="position:static;opacity:1;box-shadow:none;border-radius:0"><div class="chrome"><i></i><i></i><i></i><div class="url">${p.url}</div></div></div>`
-      + (p.crop ? `<div class="crop" style="height:${Math.round(p.crop.h * wpx / p.crop.w)}px"><img src="${A}${p.img}" style="width:${1440 * wpx / p.crop.w}px;left:${-p.crop.x * wpx / p.crop.w}px;top:${-p.crop.y * wpx / p.crop.w}px"></div>` : p.page ? '' : `<img src="${A}${p.img}">`));
-    c.style.left = `${p.page ? x + wpx / 2 - pos(300, 330) : x}px`; c.style.top = `${y}px`; c.style.width = `${p.page ? pos(600, 660) : wpx}px`;
-    if (p.page) { c.style.height = `${pos(690, 780)}px`; c.querySelector('img').style.cssText = 'width:100%;height:100%;object-fit:cover;object-position:top'; }
-    else { c.style.maxHeight = `${pos(690, 760)}px`; }
-    const cr = el('div', 'credit', L, `${p.title}<small>${p.sub}</small>`); cr.style.top = `${pos(905, 1170)}px`;
-    sfx(t0 + starts[i] + 0.02, 'whoosh');
-    return { c, cr, at: starts[i], len: lens[i] };
-  });
+// 9A–C · A single spoken reveal, a silent gallery, then the same lockup with a call to action.
+const gallery = E('L20'), close = gallery + 5, dissolve = 0.32;
+function brand(start, end, final) {
+  scene(start, end, (L) => {
+    L.classList.add('brand');
+    const glow = el('div', 'glow', L);
+    const mark = el('img', 'mark', L); setSrc(mark, A + 'brand/icon-512.png');
+    const name = el('div', 'wordmark', L, 'tavya');
+    const tag = el('div', 'tagline end-tag', L, 'The <em class="gold">best</em> agent workspace for all your work.');
+    const best = tag.querySelector('em');
+    const offset = final ? 0 : pos(104, 100);
+    mark.style.top = `${pos(180, 235) + offset}px`;
+    glow.style.top = `${pos(264, 319) + offset}px`;
+    name.style.top = `${pos(358, 426) + offset}px`;
+    tag.style.top = `${pos(542, 650) + offset}px`;
+    if (final) {
+      el('div', 'cta', L, 'tavya.io').style.top = `${pos(672, 910)}px`;
+      el('div', 'tagline end-sub', L, 'Open source · Free $5 trial').style.top = `${pos(788, 1030)}px`;
+    }
+    const accent = W('L20', 'best') - start;
+    sfx(start + (final ? 0.14 : 0.08), final ? 'chime-end' : 'chime-soft');
+    return (lt) => {
+      const q = final ? 1 : ramp(lt, 0, 0.56, ease.outQuint);
+      mark.style.transform = `scale(${0.73 + 0.27 * q}) rotate(${(q - 1) * 12}deg)`;
+      glow.style.opacity = 0.85 * q;
+      name.style.transform = `translateY(${(1 - q) * 28}px)`;
+      tag.style.opacity = final ? 1 : ramp(lt, 0.22, 0.6);
+      best.style.transform = `scale(${1 + 0.1 * Math.max(0, 1 - Math.abs(lt - accent - 0.14) / 0.32)})`;
+    };
+  }, { fadeIn: final ? dissolve : XF });
+}
+brand(cut('L20'), gallery, false);
+scene(gallery, close, (L) => {
+  el('div', 'proof-title', L, 'Built with <span class="gold">tavya</span>');
+  const grid = el('div', 'proof-grid', L);
+  const proofs = [
+    ['tavya itself', 'by Abhimanyu', 'tavya-list.png'],
+    ['Pramāṇa', 'by my X.com mutual Niṣāda · indike.org/pramana', 'pramana.png'],
+    ['This video', 'scripted, voiced & rendered by tavya agents', 'esc/film.png'],
+    ['Drive & Photos', 'personal albums sorted by an agent', 'drive-task.png'],
+  ];
+  for (const [title, credit, src] of proofs) {
+    const tile = el('div', 'proof', grid);
+    const art = el('div', 'art', tile);
+    setSrc(el('img', '', art), A + src);
+    if (title === 'Drive & Photos') {
+      const strip = el('div', 'album', art);
+      for (const id of [4012, 4304, 4401]) setSrc(el('img', '', strip), A + `esc/IMG_${id}.jpg`);
+    }
+    if (title === 'This video') {
+      el('div', 'player', art, '<span>▶</span> tavya-launch.mp4 <b>Review</b>');
+    }
+    el('div', 'credit', tile, `${title}<small>${credit}</small>`);
+  }
+  sfx(gallery, 'whoosh');
   return (lt) => {
-    k(lt);
-    cards.forEach(({ c, cr, at, len }, i) => {
-      const q = ramp(lt, at, at + 0.22, ease.outQuint), last = i === cards.length - 1;
-      const out = last ? 0 : ramp(lt, at + len, at + len + 0.15, ease.in);
-      c.style.opacity = q * (1 - out); c.style.transform = `translateY(${(1 - q) * 90 - out * 40}px) rotate(${(1 - q) * (i % 2 ? 4 : -4)}deg) scale(${0.92 + 0.08 * q - out * 0.05})`;
-      cr.style.opacity = q * (1 - out); cr.style.transform = `translateY(${(1 - q) * 18}px)`;
-    });
+    grid.style.transform = `translateY(${22 * (1 - ramp(lt, 0, 0.45, ease.outQuint))}px)`;
   };
 });
-
-// 10 · …tavya: the best agent workspace for all your work.
-scene(T9[1], (NARR.duration || T9[1] + 7), (L, dur, t0) => {
-  L.id = 'end';
-  const glow = el('div', 'glow', L);
-  const mark = el('img', 'mark', L); setSrc(mark, A + 'brand/icon-512.png');
-  const name = el('div', 'wordmark', L, 'tavya');
-  const tag = el('div', 'tagline end-tag', L, 'The <em class="gold">best</em> agent workspace for all your work.');
-  const best = tag.querySelector('em');
-  const cta = el('div', 'cta', L, 'tavya.io');
-  const sub = el('div', 'tagline end-sub', L, 'Open source · Free $5 trial');
-  const [mt, nt, tt, ct, st] = PORTRAIT ? [280, 480, 690, 910, 1030] : [150, 330, 500, 610, 730];
-  mark.style.top = `${mt}px`; name.style.top = `${nt}px`; tag.style.top = `${tt}px`; cta.style.top = `${ct}px`; sub.style.top = `${st}px`; glow.style.top = `${mt + 90}px`;
-  const tTag = W('L21', 'the') - t0 - 0.05, tBest = W('L21', 'best') - t0, tCta = E('L21') - t0 - 0.4;
-  sfx(t0, 'chime-end');
-  return (lt) => {
-    const q = ramp(lt, 0.0, 0.7, ease.outQuint);
-    mark.style.opacity = q; mark.style.transform = `scale(${0.7 + 0.3 * q}) rotate(${(1 - q) * -10}deg)`;
-    glow.style.opacity = ramp(lt, 0.05, 1.0) * 0.9;
-    const n = ramp(lt, 0.05, 0.6, ease.outQuint); name.style.opacity = n; name.style.transform = `translateY(${(1 - n) * 24}px)`;
-    const g = ramp(lt, tTag, tTag + 0.5, ease.out); tag.style.opacity = g; tag.style.transform = `translateY(${(1 - g) * 14}px)`;
-    const b = Math.max(0, 1 - Math.abs(lt - tBest - 0.15) / 0.3); best.style.transform = `scale(${1 + 0.12 * b})`;
-    const c = ramp(lt, tCta, tCta + 0.5, ease.outQuint); cta.style.opacity = c; cta.style.transform = `translateX(-50%) scale(${0.9 + 0.1 * c})`;
-    sub.style.opacity = ramp(lt, tCta + 0.4, tCta + 0.9);
-  };
-}, { fadeIn: 0.2, fadeOut: 0.8 });
+brand(close, NARR.duration, true);
 
 const DURATION = scenes[scenes.length - 1].end;
 async function seek(t) {
@@ -614,9 +609,7 @@ window.DURATION = DURATION;
 window.FPS = FPS;
 window.SCENES = scenes.map((s) => [s.start, s.end]);
 window.SFX = SFX.sort((a, b) => a[0] - b[0]);
-// The score swells where nobody speaks: the beat after "…well, Reddit.", the proofs after "Congratulations.", the end card.
-window.SWELLS = [[E('L16'), S('L17')], [E('L20'), S('L21')], [E('L21'), DURATION]];
-// The Pramāṇa slide names a friend on purpose (the owner's credit): ocr-sweep.py allows her name there only.
-const PRAMANA = (() => { const { starts, lens } = proofTimes(T9[1] - T9[0]), i = PROOFS.findIndex((p) => p.title === 'Pramāṇa'); return [T9[0] + starts[i], T9[0] + starts[i] + lens[i]]; })();
-window.ALLOW = [{ from: PRAMANA[0] - 0.05, to: PRAMANA[1] + 0.2, what: 'the Pramāṇa slide and its credit' }];
+window.SWELLS = [[E('L16'), S('L17')], [gallery, DURATION]];
+// The outgoing layer remains visible only during the dissolve.
+window.ALLOW = [{ from: gallery, to: close + dissolve, what: 'Pramāṇa grid credit' }];
 window.POSTER = DURATION - 2.6;

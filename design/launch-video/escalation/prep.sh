@@ -14,4 +14,10 @@ for c in dev gemini claude; do
 done
 cp "$E"/cartoons/*.jpg "$A/esc/"
 rm -rf "$A/esc/logos" && cp -r "$E/logos" "$A/esc/logos"
+cp /tmp/demo/photos-original/IMG_{4012,4304,4401}.jpg "$A/esc/"
+# The gallery player shows this cut’s own opening scene.
+preview=$(mktemp -d)
+ASSETS="$A" node "$E/render.cjs" "$preview/frames" --stills 5
+cp "$preview/frames/t5.00.png" "$A/esc/film.png"
+rm -rf "$preview"
 ls "$A/esc" && for c in dev gemini claude; do echo "$c $(ls "$A/esc/$c" | wc -l) frames"; done
