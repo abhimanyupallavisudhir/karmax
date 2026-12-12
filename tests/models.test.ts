@@ -123,8 +123,8 @@ describe('provider model discovery', () => {
 });
 
 it('offers current Codex models during discovery failures without replacing account metadata', () => {
-  expect(codexModelCatalog([]).map(m => m.id)).toEqual(expect.arrayContaining(['gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6-astra', 'gpt-6-sol', 'gpt-6-luna', 'gpt-5.6-terra']));
-  expect(codexModelCatalog([]).find(m => m.isDefault)?.id).toBe('gpt-6.2-sol');
+  expect(codexModelCatalog([]).map(m => m.id)).toEqual(expect.arrayContaining(['gpt-6.3-astra', 'gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6-astra', 'gpt-6-sol', 'gpt-6-luna', 'gpt-5.6-terra']));
+  expect(codexModelCatalog([]).find(m => m.isDefault)?.id).toBe('gpt-6.3-astra');
   const discovered = [{ id: 'account-model', isDefault: true, effort: ['high'] }];
   expect(codexModelCatalog(discovered)).toEqual(discovered);
 });
@@ -153,15 +153,16 @@ it("resolves a Codex turn's model against its login's catalog, within the organi
   expect(() => resolveCodexModel('gpt-5.5', login, ['gpt-5.5'])).toThrow(/gpt-5.5 is not offered for this Codex login, and none of the models it offers \(gpt-6.2-sol, gpt-6.1-sol, gpt-6-luna\) is allowed by the organization/);
 });
 
-it('discovers GPT-6.2 Sol and Astra, GPT-6.1 Sol and Terra, Sol and Luna through the shipped Codex app-server without credentials', async () => {
+it('discovers GPT-6.3 Astra, GPT-6.2 Sol and Astra, GPT-6.1 Sol and Terra, Sol and Luna through the shipped Codex app-server without credentials', async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-codex-catalog-'));
   try {
     const models = await codexModels(home);
     // Codex before 0.161 lacks GPT-6.1 Sol, and OpenAI then refuses it for a
     // ChatGPT login ("not supported when using Codex with a ChatGPT account").
-    // GPT-6.1 Terra arrived in Codex 0.165; GPT-6.2 Sol (the default) and Astra in 0.171.
-    expect(models.find(m => m.isDefault)?.id).toBe('gpt-6.2-sol');
-    for (const id of ['gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6-sol', 'gpt-6-luna']) {
+    // GPT-6.1 Terra arrived in Codex 0.165; GPT-6.2 Sol and Astra in 0.171;
+    // GPT-6.3 Astra (the default) in 0.177.3.
+    expect(models.find(m => m.isDefault)?.id).toBe('gpt-6.3-astra');
+    for (const id of ['gpt-6.3-astra', 'gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6-sol', 'gpt-6-luna']) {
       expect(models.find(m => m.id === id)?.effort).toEqual(expect.arrayContaining(['low', 'medium', 'high', 'xhigh', 'max']));
     }
     // The offline picker (server fallback and the console's presets) offers

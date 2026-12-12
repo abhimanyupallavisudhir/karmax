@@ -11,7 +11,8 @@ import { withTimeout } from '../util/timeout.js';
  * fallback. A turn on a login asks that login (`resolveCodexModel`), and a
  * Codex profile with no model runs on the login's own default. */
 export const CODEX_FALLBACK_MODELS: readonly AvailableModel[] = [
-  { id: 'gpt-6.2-sol', isDefault: true },
+  { id: 'gpt-6.3-astra', isDefault: true },
+  { id: 'gpt-6.2-sol' },
   { id: 'gpt-6.2-astra' },
   { id: 'gpt-6.1-sol' },
   { id: 'gpt-6.1-terra' },
@@ -41,7 +42,7 @@ const newer = (a: number[], b: number[]) => {
 
 /** The current model closest to one the login no longer lists: the newest of
  * the same family and tier (gpt-5.6-luna → gpt-6-luna, gpt-6.3-sol → gpt-6.2-sol),
- * else the login's default (gpt-5.5, which had no tier → gpt-6.2-sol). */
+ * else the login's default (gpt-5.5, which had no tier → gpt-6.3-astra). */
 function nearestModel(requested: string, usable: readonly AvailableModel[]): AvailableModel | undefined {
   const asked = modelParts(requested);
   const fallback = usable.find((model) => model.isDefault) ?? usable[0];

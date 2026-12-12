@@ -143,3 +143,15 @@ it('AD-13 bounds what the validation cache holds by bytes, not only by entries',
   expect(parse.mock.calls.length).toBeLessThanOrEqual(2);
   parse.mockRestore();
 });
+
+it('resumes a thread whose stored tools are the offered ones with Codex\'s own empty fields (0.177: outputSchema null)', async () => {
+  const offered = [{ type: 'function', name: 'create_review_info', description: 'd', inputSchema: { type: 'object' } }];
+  const stored = [{ ...offered[0], outputSchema: null }];
+  const file = `rollout-2026-12-12T00-00-00-${root}.jsonl`;
+  const content = jsonl([{ ...meta(root), payload: { ...meta(root).payload, dynamic_tools: stored } }, message(1, 'hello')]);
+  expect(await prepareCodexHistory(root, async () => ({ file, content }), { dynamicTools: offered })).toBeUndefined();
+  // A real change still forks a snapshot carrying the offered tools.
+  const changed = [{ ...offered[0], description: 'new' }];
+  const snapshot = (await prepareCodexHistory(root, async () => ({ file, content }), { dynamicTools: changed }))!;
+  expect(snapshot.session).not.toBe(root);
+});

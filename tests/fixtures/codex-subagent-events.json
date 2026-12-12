@@ -1,5 +1,5 @@
 {
-  "codexVersion": "0.174.0",
+  "codexVersion": "0.177.3",
   "recordedWith": "scripts/record-codex-subagent-events.mjs",
   "mainThread": "thread-main",
   "modelRequests": [

@@ -56,7 +56,7 @@
     "@modelcontextprotocol/sdk": "^1.32.1",
     "@modelcontextprotocol/server": "^2.4.0",
     "@moonshot-ai/kimi-code": "2.8.1",
-    "@openai/codex": "0.174.0",
+    "@openai/codex": "0.177.3",
     "@temporalio/activity": "^1.24.0",
     "@temporalio/client": "^1.24.0",
     "@temporalio/common": "^1.24.0",
