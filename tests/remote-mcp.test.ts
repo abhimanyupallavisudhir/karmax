@@ -135,18 +135,26 @@ describe('MCP Registry domain proof', () => {
   });
 
   it('serves Glama claim proof, OpenAI domain challenge, and a static MCP server card', async () => {
-    // Glama claim JSON: 404 unless configured.
+    const { glamaClaim } = await import('../src/gateway/oauth-routes.js');
+    expect(glamaClaim('https://tavya.io', {})).toBe('glama_claim_rBb8GlHTWzmA2cXq4Y4_g6eLhUGbDAoI');
+    expect(glamaClaim('https://other.example', {})).toBeUndefined();
+    expect(glamaClaim(undefined, {})).toBeUndefined();
+    expect(glamaClaim('https://other.example', { KARMAX_GLAMA_CLAIM: 'glama_claim_own' })).toBe('glama_claim_own');
+    // Glama claim JSON: 404 on non-tavya.io unless configured.
     expect((await fetch(`${f.g.url}/.well-known/glama.json`)).status).toBe(404);
+    expect((await fetch(`${f.g.url}/mcp/.well-known/glama.json`)).status).toBe(404);
     const prevGlama = process.env.KARMAX_GLAMA_CLAIM;
     process.env.KARMAX_GLAMA_CLAIM = 'glama_claim_test_token';
     try {
-      const res = await fetch(`${f.g.url}/.well-known/glama.json`);
-      expect(res.status).toBe(200);
-      expect(res.headers.get('content-type')).toContain('application/json');
-      expect(await res.json()).toEqual({
-        $schema: 'https://glama.ai/mcp/schemas/connector.json',
-        claim: 'glama_claim_test_token',
-      });
+      for (const path of ['/.well-known/glama.json', '/mcp/.well-known/glama.json']) {
+        const res = await fetch(`${f.g.url}${path}`);
+        expect(res.status, path).toBe(200);
+        expect(res.headers.get('content-type')).toContain('application/json');
+        expect(await res.json()).toEqual({
+          $schema: 'https://glama.ai/mcp/schemas/connector.json',
+          claim: 'glama_claim_test_token',
+        });
+      }
     } finally {
       if (prevGlama === undefined) delete process.env.KARMAX_GLAMA_CLAIM; else process.env.KARMAX_GLAMA_CLAIM = prevGlama;
     }
