@@ -142,6 +142,16 @@ files), restic binary (`KARMAX_RESTIC_NATIVE=0`) against the native reader, cold
 warm; offline manifest of a 20k-file folder 127.5 → 3.2 s cold. Wiki `features/resource-storage` § Measured (native
 reader), `planned/files-drive`.
 
+## Files → Drive native restic writer (files-drive-b1)
+
+`files-drive-b1.json`: `scripts/bench-files-drive-writer.ts` (task #1408, B1: per-file data writes) on the corpus of
+`scripts/files-drive-corpus.ts` with every file's size × 0.01 but the 5 GiB file (1.6M files, 7.3 GB stored, full-size
+trees and a 124 MB index), cold (first write after start, index loaded) and warm.
+[Results](files-drive-b1.json): a 10 KB upload 0.22 s warm (1.1 s into the 100k-file folder); 300 parallel uploads
+become 2 versions; a 2 GiB upload at 107 MiB/s; 1 MiB at the end of the 5 GiB file 0.02 s and the 100k-file listing
+1 ms warm after the writes; `restic check --read-data` passes. The old path refuses every one (past 2 GiB). Wiki
+`planned/files-drive` § B1.
+
 ## Files listing (files-listing-*)
 
 `benchmarks/files-listing.ts` (task #1344, Files' Modified column): how long `GET …/files` takes to list a Git

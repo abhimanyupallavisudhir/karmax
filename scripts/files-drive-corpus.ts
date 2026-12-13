@@ -4,7 +4,13 @@
 // Measuring; A1 reads, B1 writes). Every byte is derived from --seed, so the
 // same corpus can be made again anywhere:
 //
-//   npx tsx scripts/files-drive-corpus.ts --dir /data/corpus --password-file pw [--scale 1] [--seed tavya]
+//   npx tsx scripts/files-drive-corpus.ts --dir /data/corpus --password-file pw [--scale 1] [--seed tavya] [--bytes 1]
+//
+// --scale shrinks everything (file counts and sizes); --bytes shrinks only the
+// sizes of the files (not media/video-5g.bin), keeping every count and folder
+// as at scale 1: what per-file writes and listings cost depends on the counts
+// (the index's blobs, the trees on a path), so a disk too small for 200 GB still
+// measures them at pramana's shape (files-drive B1).
 //
 // Layout (at scale 1):
 //   flat/                 100,000 files of 2 KB in one folder
@@ -29,23 +35,26 @@ import { hostResticBinary } from '../src/world/restic.js';
 
 export interface CorpusFile { path: string; size: number }
 export interface Corpus { repository: string; snapshots: { a: string; b: string }; files: number; bytes: number;
-  folders: { flat: string; offline: string; big: string; deep: string }; changed: string[]; seed: string; scale: number }
+  folders: { flat: string; offline: string; big: string; deep: string }; changed: string[]; seed: string; scale: number;
+  /** Sizes (not counts) scaled by this, but the 5 GiB file's (absent: 1). */
+  bytesScale?: number }
 
 const KB = 1024, MB = 1024 * KB, GB = 1024 * MB;
 
 /** The corpus's files in batches (each saved on its own), by the layout above. */
-export function* batches(scale: number, seed: string): Generator<{ name: string; files: CorpusFile[] }> {
+export function* batches(scale: number, seed: string, bytesScale = 1): Generator<{ name: string; files: CorpusFile[] }> {
   const count = (n: number) => Math.max(1, Math.round(n * scale));
+  const sized = (size: number) => Math.max(64, Math.round(size * bytesScale));
   const random = rng(`${seed}:sizes`);
   const flat: CorpusFile[] = [];
-  for (let i = 0; i < count(100_000); i++) flat.push({ path: `flat/file-${String(i).padStart(6, '0')}.dat`, size: 2 * KB });
+  for (let i = 0; i < count(100_000); i++) flat.push({ path: `flat/file-${String(i).padStart(6, '0')}.dat`, size: sized(2 * KB) });
   yield { name: 'flat', files: flat };
   const offline: CorpusFile[] = [];
   for (let f = 0; f < count(200); f++) for (let i = 0; i < 100; i++)
-    offline.push({ path: `offline/folder-${String(f).padStart(3, '0')}/page-${String(i).padStart(3, '0')}.json`, size: 40 * KB + Math.floor(random() * 20 * KB) });
+    offline.push({ path: `offline/folder-${String(f).padStart(3, '0')}/page-${String(i).padStart(3, '0')}.json`, size: sized(40 * KB + Math.floor(random() * 20 * KB)) });
   yield { name: 'offline', files: offline };
-  yield { name: 'media', files: [{ path: 'media/video-5g.bin', size: Math.round(5 * GB * scale) }, { path: 'media/video-3g.bin', size: Math.round(3 * GB * scale) },
-    { path: 'media/video-2g.bin', size: Math.round(2 * GB * scale) }] };
+  yield { name: 'media', files: [{ path: 'media/video-5g.bin', size: Math.round(5 * GB * scale) }, { path: 'media/video-3g.bin', size: sized(Math.round(3 * GB * scale)) },
+    { path: 'media/video-2g.bin', size: sized(Math.round(2 * GB * scale)) }] };
   const deep = Array.from({ length: 24 }, (_, i) => `l${String(i + 1).padStart(2, '0')}`).join('/');
   yield { name: 'deep', files: [{ path: `deep/${deep}/bottom.txt`, size: 100 }] };
   for (let s = 0; s < count(40); s++) {
@@ -53,7 +62,7 @@ export function* batches(scale: number, seed: string): Generator<{ name: string;
     for (let b = 0; b < count(50); b++) for (let v = 0; v < 20; v++) for (let p = 0; p < 37; p++) {
       const large = random() < 0.1;
       files.push({ path: `sources/s${String(s).padStart(2, '0')}/b${String(b).padStart(2, '0')}/v${String(v).padStart(2, '0')}/page-${String(p).padStart(2, '0')}.bin`,
-        size: large ? 512 * KB + Math.floor(random() * MB) : KB + Math.floor(random() * 48 * KB) });
+        size: sized(large ? 512 * KB + Math.floor(random() * MB) : KB + Math.floor(random() * 48 * KB)) });
     }
     yield { name: `sources/s${String(s).padStart(2, '0')}`, files };
   }
@@ -119,8 +128,8 @@ function sparsify(target: string): void {
   if (fs.statSync(target, { bigint: true }).mtimeNs % 1_000_000_000n) throw new Error(`${target}: not a whole-second mtime`);
 }
 
-export function buildCorpus(options: { dir: string; password: string; scale?: number; seed?: string; log?: (line: string) => void }): Corpus {
-  const scale = options.scale ?? 1, seed = options.seed ?? 'tavya', log = options.log ?? (() => {});
+export function buildCorpus(options: { dir: string; password: string; scale?: number; seed?: string; bytesScale?: number; log?: (line: string) => void }): Corpus {
+  const scale = options.scale ?? 1, seed = options.seed ?? 'tavya', log = options.log ?? (() => {}), bytesScale = options.bytesScale ?? 1;
   const repository = path.join(options.dir, 'repo');
   const source = path.join(options.dir, 'source');
   const env = { PATH: process.env.PATH ?? '', HOME: options.dir, RESTIC_REPOSITORY: repository, RESTIC_PASSWORD: options.password,
@@ -135,7 +144,7 @@ export function buildCorpus(options: { dir: string; password: string; scale?: nu
   fs.mkdirSync(source, { recursive: true });
   restic(['init', '-q']);
   let parent: string | undefined, files = 0, bytes = 0;
-  for (const batch of batches(scale, seed)) {
+  for (const batch of batches(scale, seed, bytesScale)) {
     const started = Date.now();
     for (const file of batch.files) writeContent(path.join(source, file.path), seed, file.path, file.size);
     parent = save(parent);
@@ -150,7 +159,7 @@ export function buildCorpus(options: { dir: string; password: string; scale?: nu
   const b = save(a);
   for (const file of changed) sparsify(path.join(source, file));
   log(`b: ${changed.length} files changed`);
-  return { repository, snapshots: { a, b }, files, bytes, changed, seed, scale,
+  return { repository, snapshots: { a, b }, files, bytes, changed, seed, scale, ...(bytesScale !== 1 ? { bytesScale } : {}),
     folders: { flat: 'flat', offline: 'offline', big: 'media/video-5g.bin', deep: 'deep' } };
 }
 
@@ -161,10 +170,10 @@ function rng(seed: string): () => number {
 
 if (import.meta.url === `file://${process.argv[1]}`) {
   const { values } = parseArgs({ options: { dir: { type: 'string' }, 'password-file': { type: 'string' }, scale: { type: 'string', default: '1' },
-    seed: { type: 'string', default: 'tavya' } } });
+    seed: { type: 'string', default: 'tavya' }, bytes: { type: 'string', default: '1' } } });
   if (!values.dir || !values['password-file']) throw new Error('usage: files-drive-corpus.ts --dir DIR --password-file FILE [--scale 1] [--seed tavya]');
   const corpus = buildCorpus({ dir: path.resolve(values.dir), password: fs.readFileSync(values['password-file'], 'utf8').trim(),
-    scale: Number(values.scale), seed: values.seed!, log: (line) => console.error(line) });
+    scale: Number(values.scale), seed: values.seed!, bytesScale: Number(values.bytes), log: (line) => console.error(line) });
   const { changed: _changed, ...summary } = corpus;
   fs.writeFileSync(path.join(path.resolve(values.dir), 'corpus.json'), JSON.stringify(corpus));
   console.log(JSON.stringify(summary, null, 2));
