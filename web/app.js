@@ -811,6 +811,13 @@ function wikiRoute(pid, view = '', entry = '') {
 // On the organization's Files page the same place is /<org>/files/<project>/<path>.
 function filesRoute(pid, filePath = '', view = pid === filesProjectId() ? S.filesView || '' : '') {
   const parts = String(filePath).split('/').filter(Boolean);
+  // Inside something shared with you, a place is named from the share down.
+  const shared = S.tab === 'orgfiles' && S.filesShareId ? sharedFilesEntry(S.filesShareId) : null;
+  if (shared && shared.projectId === pid) {
+    const root = FV.parts(shared.path);
+    if (root.every((part, i) => parts[i] === part))
+      return `${orgFilesRoute()}/${SHARED_FILES_SEGMENT}/${encodeURIComponent(shared.id)}${parts.slice(root.length).map((part) => `/${encodeURIComponent(part)}`).join('')}`;
+  }
   const base = S.tab === 'orgfiles' ? `${orgFilesRoute()}/${encodeURIComponent(projectSlug(projectById(pid)))}` : projectRoute(pid, 'files');
   return `${base}${parts.length ? `/${parts.map(encodeURIComponent).join('/')}` : ''}${filesViewQuery(view, '?')}`;
 }
@@ -1044,6 +1051,20 @@ async function applyRoute() {
     if (r.tab === 'orgfiles') {
       // A project's folder: its files, as on its own Files tab.
       const [slug, ...rest] = String(r.filesPath || '').split('/').filter(Boolean);
+      // Something shared with you (/<org>/files/~shared/<share>/<inside>): its own files, from the share down.
+      S.filesShareId = slug === SHARED_FILES_SEGMENT && rest[0] ? rest[0] : null;
+      if (S.filesShareId) {
+        const entry = sharedFilesEntry(S.filesShareId);
+        S.filesShareInside = rest.slice(1).join('/');
+        S.filesFrom = S.tab === 'orgfiles' && entry && entry.projectId === S.filesProjectId ? S.filesPath : null;
+        S.filesProjectId = entry?.projectId || null;
+        S.filesPath = entry ? FV.join(entry.path, S.filesShareInside) : '';
+        S.filesView = '';
+        S.tab = r.tab;
+        renderRail();
+        renderMain();
+        return;
+      }
       const project = slug ? projectBySlug(slug, S.organizationId) : null;
       if (slug && !project) { toast('Project not found', true); return go(orgFilesRoute(), { replace: true }); }
       const pid = project?.id || null;
@@ -8187,7 +8208,7 @@ function renderMain() {
   else if (S.tab === 'installation') content = installationView();
   else if (S.tab === 'wiki') content = wikiView(proj);
   else if (S.tab === 'files') content = filesView(proj);
-  else if (S.tab === 'orgfiles') content = S.filesProjectId ? filesView(projectById(S.filesProjectId)) : orgFilesView();
+  else if (S.tab === 'orgfiles') content = S.filesShareId ? sharedFilesPageHtml() : S.filesProjectId ? filesView(projectById(S.filesProjectId)) : orgFilesView();
   else if (S.tab === 'orgwiki') content = wikiView(null);
   else if (S.tab === 'profile') content = profileView();
   else if (S.tab === 'settings') content = settingsView(proj);
@@ -8205,7 +8226,7 @@ function renderMain() {
   if (S.tab === 'queue') wireQueueView();
   if (S.tab === 'wiki') wireWikiView(proj);
   if (S.tab === 'files') wireFilesView(proj);
-  if (S.tab === 'orgfiles') { if (S.filesProjectId) wireFilesView(projectById(S.filesProjectId)); else wireOrgFilesView(); }
+  if (S.tab === 'orgfiles') { if (S.filesShareId) wireSharedFilesPage(); else if (S.filesProjectId) wireFilesView(projectById(S.filesProjectId)); else wireOrgFilesView(); }
   if (S.tab === 'orgwiki') wireWikiView(null);
   if (S.tab === 'settings') wireSettingsView(proj);
   if (S.tab === 'global') wireGlobalSettings();
@@ -24992,6 +25013,8 @@ function filesPageShows(pid, filePath, view = S.filesView) {
 }
 // One folder up: within the project, else (on the organization's page) its list of projects.
 function filesUpRoute(pid, filePath) {
+  const shared = S.tab === 'orgfiles' && S.filesShareId ? sharedFilesEntry(S.filesShareId) : null;
+  if (shared && shared.projectId === pid && FV.parts(filePath).length <= FV.parts(shared.path).length) return orgFilesRoute();
   if (FV.parts(filePath).length) return filesRoute(pid, FV.parent(filePath));
   return S.tab === 'orgfiles' && pid ? orgFilesRoute() : null;
 }
@@ -25068,16 +25091,28 @@ function filesView(proj) {
   const view = S.filesView || '';
   const scope = S.tab === 'orgfiles' ? 'org' : 'project';
   return `<div class="files-page" id="files-page" data-scope="${scope}" data-project="${esc(proj.id)}" data-path="${esc(filePath)}" data-view="${esc(view)}">
-    ${scope === 'org' ? ORG_FILES_TITLE : ''}${filesBarHtml({ pid: proj.id, view, crumbs: filesCrumbsHtml(proj, parts), tools: `<span class="files-actions" id="files-actions"></span><span class="files-source" id="files-source"></span>
-      <button type="button" class="btn sm icon files-share" id="files-share" data-tool="Share" title="Share a public link" aria-label="Share"${sharing?.canShare && !view ? '' : ' hidden'}>${FV.ICONS.share}</button>
-      ${filesFilterButtonHtml()}${filesLayoutHtml(filesLayoutFor(proj.id, filePath))}${storageMeterSlotHtml(proj.organizationId)}` })}
+    ${scope === 'org' ? ORG_FILES_TITLE : ''}${filesBarHtml({ pid: proj.sharedEntry ? null : proj.id, view, crumbs: filesCrumbsHtml(proj, parts), tools: `<span class="files-actions" id="files-actions"></span><span class="files-source" id="files-source"></span>
+      <button type="button" class="btn sm icon files-share" id="files-share" data-tool="Share" title="Share with people or by link" aria-label="Share"${sharing?.canShare && !view && !proj.sharedEntry ? '' : ' hidden'}>${FV.ICONS.share}</button>
+      ${filesFilterButtonHtml()}${filesLayoutHtml(filesLayoutFor(proj.id, filePath))}${proj.sharedEntry ? '' : storageMeterSlotHtml(proj.organizationId)}` })}
     <div class="files-body" id="files-body"><div class="files-status" role="status" aria-busy="true">Loading…</div></div>
     ${filesTermPanelHtml()}
-    ${!parts.length && !view ? filesRecentShellHtml() + artifactGalleryShellHtml() : ''}
+    ${!parts.length && !view && !proj.sharedEntry ? filesRecentShellHtml() + artifactGalleryShellHtml() : ''}
   </div>`;
 }
 
 function filesCrumbsHtml(proj, parts) {
+  // Something shared with you: the organization's page, Shared with me, then the shared file or folder down.
+  if (proj.sharedEntry) {
+    const entry = proj.sharedEntry, root = FV.parts(entry.path);
+    const crumbs = [`<a class="files-crumb files-crumb-root" data-spa href="${esc(orgFilesRoute())}">${esc(orgSlug(currentOrg()))}</a>`,
+      `<span class="files-sep" aria-hidden="true">/</span><a class="files-crumb" data-spa href="${esc(`${orgFilesRoute()}#files-shared`)}">Shared with me</a>`];
+    if (!root.length) crumbs.push(`<span class="files-sep" aria-hidden="true">/</span><a class="files-crumb" data-spa href="${esc(filesRoute(proj.id, ''))}"${parts.length ? '' : ' aria-current="page"'}>${esc(entry.projectName)}</a>`);
+    parts.slice(root.length ? root.length - 1 : 0).forEach((part, i, shown) => {
+      const where = parts.slice(0, (root.length ? root.length : 1) + i).join('/');
+      crumbs.push(`<span class="files-sep" aria-hidden="true">/</span><a class="files-crumb" data-spa data-path="${esc(where)}" href="${esc(filesRoute(proj.id, where))}"${i === shown.length - 1 ? ' aria-current="page"' : ''}>${esc(part)}</a>`);
+    });
+    return `<nav class="files-crumbs" aria-label="Path">${crumbs.join('')}</nav>`;
+  }
   // On the organization's page the path starts at the organization, then the project's folder.
   const crumbs = S.tab === 'orgfiles'
     ? [`<a class="files-crumb files-crumb-root" data-spa href="${esc(orgFilesRoute())}">${esc(orgSlug(currentOrg()))}</a>`,
@@ -25104,7 +25139,7 @@ function orgFilesView() {
   return `<div class="files-page" id="files-page" data-scope="org" data-project="" data-path="" data-view="">
     ${ORG_FILES_TITLE}${filesBarHtml({ pid: null, view: '', crumbs: `<nav class="files-crumbs" aria-label="Path"><a class="files-crumb files-crumb-root" data-spa href="${esc(orgFilesRoute())}" aria-current="page">${esc(orgSlug(org))}</a></nav>`, tools: `${filesFilterButtonHtml(false)}${storageMeterSlotHtml(org?.id)}` })}
     <div class="files-body" id="files-body"></div>
-    ${filesRecentShellHtml()}${artifactGalleryShellHtml()}
+    ${filesRecentShellHtml()}${filesSharedShellHtml()}${artifactGalleryShellHtml()}
   </div>`;
 }
 
@@ -25143,8 +25178,9 @@ function wireOrgFilesView() {
   draw(S.filesFrom);
   loadArtifactGallery({ organizationId: S.organizationId });
   loadFilesRecent({ organizationId: S.organizationId });
+  loadFilesShared();
   loadStorageMeter(S.organizationId).then((usage) => {
-    if (!usage || S.tab !== 'orgfiles' || S.filesProjectId || !$('#files-body')) return;
+    if (!usage || S.tab !== 'orgfiles' || S.filesProjectId || S.filesShareId || !$('#files-body')) return;
     node.entries = sized(usage);
     draw(filesFocusedRow()?.dataset.name ?? null);
   });
@@ -25252,10 +25288,10 @@ async function wireFilesView(proj) {
   const shows = () => filesPageShows(pid, filePath) && S.tab === tab;
   if ($('#files-artifacts')) loadArtifactGallery({ projectId: pid });
   if ($('#files-recent')) loadFilesRecent({ projectId: pid });
-  loadStorageMeter(proj.organizationId, pid);
+  if (!proj.sharedEntry) loadStorageMeter(proj.organizationId, pid);
   // Whether you may share here: asked once per project, then the button shows.
   const sharing = filesState().sharing;
-  if (!sharing.has(pid)) {
+  if (!proj.sharedEntry && !sharing.has(pid)) {
     sharing.set(pid, null);
     api(`/api/projects/${encodeURIComponent(pid)}/file-shares?path=`).then((state) => {
       sharing.set(pid, { canShare: !!state.canShare });
@@ -25292,7 +25328,8 @@ async function wireFilesView(proj) {
   if (node.view && !filesState().views.get(pid)?.data) filesViews(pid).then(() => { if (shows() && S.filesNode === node) paintSource(); }, () => {});
   // A `from` link's view is the one the server resolved it to (or the default): label the picker by it.
   S.filesViewInfo = { ...S.filesViewInfo, [`${pid}\n${S.filesView}`]: node.view };
-  $('#files-view').innerHTML = filesViewLabelHtml(pid, S.filesView);
+  const viewLabel = $('#files-view');
+  if (viewLabel) viewLabel.innerHTML = filesViewLabelHtml(pid, S.filesView);
   // Arriving from a subfolder: its row gets the focus, so ↑/↓ carry on from there.
   const from = S.filesFrom && FV.parent(S.filesFrom) === node.path ? FV.parts(S.filesFrom).pop() : null;
   wireFilesLayout(pid, node);
@@ -27054,6 +27091,106 @@ async function loadFilesRecent(scope) {
   catch (error) { failed(error); }
 }
 
+// ── Files: Shared with me (wiki features/project-files § Sharing, planned/files-drive D7, D11) ──
+// A section of the organization's Files page: files and folders shared with
+// you by name, from any organization, newest first. One opens on its own:
+// /<org>/files/~shared/<share>/<inside>, its crumbs starting at the share
+// (nothing above it is yours to see); reads go through the project's own
+// Files API, which answers for what is shared and nothing else.
+const SHARED_FILES_SEGMENT = '~shared';
+function sharedFilesEntry(id) { return filesState().shared?.get(id) || null; }
+function rememberSharedFiles(entries) {
+  const known = filesState().shared ||= new Map();
+  for (const entry of entries) known.set(entry.id, entry);
+}
+function sharedFilesRoute(entry) { return `${orgFilesRoute()}/${SHARED_FILES_SEGMENT}/${encodeURIComponent(entry.id)}`; }
+function sharedFilesProject(entry) { return { id: entry.projectId, name: entry.projectName, organizationId: entry.organizationId, sharedEntry: entry }; }
+function sharedAccessText(entry) {
+  return `${entry.access === 'write' ? 'Can edit' : 'Can view'}${entry.expiresAt ? ` · until ${new Date(entry.expiresAt).toLocaleDateString(undefined, { day: 'numeric', month: 'short' })}` : ''}`;
+}
+
+function filesSharedShellHtml() {
+  return `<section class="files-recent files-shared" id="files-shared" aria-labelledby="files-shared-title">
+    <div class="files-section-head"><h2 class="files-artifacts-title" id="files-shared-title">Shared with me ${policyTip('Files and folders people shared with you by name, from any organization. Only you see this list.')}</h2>
+      <button type="button" class="btn sm ghost files-recent-all" id="files-shared-all" hidden>Show all</button></div>
+    <div class="files-recent-list" id="files-shared-list" role="list"><div class="files-status muted" role="status" aria-busy="true">Loading…</div></div>
+  </section>`;
+}
+
+function filesSharedRowHtml(entry) {
+  const where = [entry.organizationId !== S.organizationId ? entry.organizationName : '', entry.projectName].filter(Boolean).join(' / ');
+  const hint = [`Shared by ${entry.sharedByLabel || 'someone'} ${new Date(entry.sharedAt).toLocaleString()}`, sharedAccessText(entry)].join('\n');
+  return `<a class="files-recent-row" role="listitem" data-spa href="${esc(sharedFilesRoute(entry))}" title="${esc(hint)}" data-share="${esc(entry.id)}">
+    <span class="files-recent-icon" aria-hidden="true">${entry.kind === 'folder' ? FV.ICONS.directory : FV.ICONS.file}</span>
+    <span class="files-recent-name"><span class="files-recent-file">${esc(entry.name)}</span>${where ? `<span class="files-recent-where">${esc(where)}</span>` : ''}</span>
+    <span class="files-recent-when">${esc(entry.sharedByLabel || 'someone')} · ${esc(sharedAccessText(entry))}</span>
+    <span class="files-recent-size"></span></a>`;
+}
+
+// As Recent: the first rows, Show all for the rest; a slow or failed read ends in words and Try again.
+async function loadFilesShared() {
+  const section = $('#files-shared');
+  if (!section) return;
+  const list = section.querySelector('#files-shared-list');
+  const all = section.querySelector('#files-shared-all');
+  const read = (limit, after) => fetchApi(`/api/files/shared-with-me?limit=${limit}${after ? `&after=${encodeURIComponent(after)}` : ''}`, { timeoutMs: RECENT_TIMEOUT_MS });
+  let rows = [], next = null;
+  const draw = () => {
+    if (!section.isConnected) return;
+    section.dataset.loaded = '1';
+    rememberSharedFiles(rows);
+    list.removeAttribute('aria-busy');
+    list.innerHTML = rows.length ? rows.map(filesSharedRowHtml).join('') : '<div class="files-status muted files-recent-empty">Nothing yet</div>';
+    if (section.dataset.all === '1' && next) list.insertAdjacentHTML('beforeend', '<button type="button" class="btn sm files-recent-more">Show more</button>');
+    list.querySelector('.files-recent-more')?.addEventListener('click', (event) => more(event.currentTarget));
+    all.hidden = section.dataset.all === '1' || !next;
+    if (location.hash === '#files-shared') section.scrollIntoView({ block: 'start' });
+  };
+  const failed = (error) => {
+    if (!section.isConnected) return;
+    section.dataset.loaded = '1';
+    list.innerHTML = `<div class="files-status error" role="alert"><span>${esc(error?.name === 'TimeoutError' ? 'Shared with me is taking too long.' : plainError(error?.message || 'Couldn’t load what is shared with you.'))}</span>
+      <button type="button" class="btn sm" id="files-shared-retry">Try again</button></div>`;
+    list.querySelector('#files-shared-retry')?.addEventListener('click', () => {
+      list.innerHTML = '<div class="files-status muted" role="status" aria-busy="true">Loading…</div>';
+      loadFilesShared();
+    });
+  };
+  const more = async (button) => {
+    if (button) { button.disabled = true; button.textContent = 'Loading…'; }
+    try { const page = await read(RECENT_PAGE, next); rows = [...rows, ...(page.shared || [])]; next = page.next || null; draw(); }
+    catch (error) { if (button?.isConnected) { button.disabled = false; button.textContent = 'Show more'; } toast(plainError(error.message), true); }
+  };
+  all.onclick = () => { section.dataset.all = '1'; all.hidden = true; more(null); };
+  try { const page = await read(RECENT_FIRST); rows = page.shared || []; next = page.next || null; draw(); }
+  catch (error) { failed(error); }
+}
+
+// One share open: its entry first (known from the list, else asked for), then its files as any project's.
+function sharedFilesPageHtml() {
+  const entry = sharedFilesEntry(S.filesShareId);
+  if (entry) return filesView(sharedFilesProject(entry));
+  return `<div class="files-page" id="files-page" data-scope="org" data-project="" data-path="" data-view="">${ORG_FILES_TITLE}
+    <div class="files-body" id="files-body"><div class="files-status" role="status" aria-busy="true">Loading…</div></div></div>`;
+}
+async function wireSharedFilesPage() {
+  const id = S.filesShareId;
+  const entry = sharedFilesEntry(id);
+  if (entry) return wireFilesView(sharedFilesProject(entry));
+  try {
+    const found = await fetchApi(`/api/files/shared-with-me/${encodeURIComponent(id)}`, { timeoutMs: RECENT_TIMEOUT_MS });
+    rememberSharedFiles([found]);
+    if (S.tab !== 'orgfiles' || S.filesShareId !== id) return;
+    S.filesProjectId = found.projectId;
+    S.filesPath = FV.join(found.path, S.filesShareInside || '');
+    renderMain();
+  } catch (error) {
+    if (S.tab !== 'orgfiles' || S.filesShareId !== id || !$('#files-body')) return;
+    $('#files-body').innerHTML = `<div class="files-status error" role="alert"><span>${esc(plainError(error?.message || 'This is no longer shared with you.'))}</span>
+      <a class="btn sm" data-spa href="${esc(orgFilesRoute())}">Files</a></div>`;
+  }
+}
+
 // A file opened in Files (the default view): into your Recent, once a minute at most per file.
 function noteFileOpened(pid, node) {
   if (node.kind !== 'file' || filesShownView() || !node.path) return;
@@ -27828,18 +27965,70 @@ async function openFilesViewPicker(pid) {
   }
 }
 
-// A public link to a snapshot of this file or folder (the same organization and
-// project setting as shared conversations), and the project's other links.
+// Share (wiki features/project-files § Sharing, planned/files-drive D11): with
+// people by name or email (Can view / Can edit, an optional expiry: a grant the
+// permission engine checks on every read), and public links — Latest, Snapshot,
+// Upload only (a drop box for a data folder) — each with an optional expiry.
+// Links follow the organization's Public links setting; people outside the
+// organization follow its "Share outside" setting.
+const SHARE_LINK_KINDS = [
+  ['latest', 'Latest', 'Anyone with the link sees what is here now, without signing in.'],
+  ['snapshot', 'Snapshot', 'Anyone with the link sees this as it is now, without signing in. Later changes don’t reach it.'],
+  ['upload', 'Upload only', 'Anyone with the link can add files here without signing in, and sees nothing that is already here.'],
+];
+// One dropdown per person and per link, as Drive's: what it is now first, then
+// its expiry (in a day, a week, a month, a date picked, never) and the way out.
+const shareDate = (at) => new Date(at).toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
+function shareExpiryChoicesHtml(expiresAt) {
+  return `<optgroup label="Expiry"><option value="expire:1">Expires in 1 day</option><option value="expire:7">Expires in 7 days</option>
+    <option value="expire:30">Expires in 30 days</option><option value="expire:date">Expires on a date…</option>${expiresAt ? '<option value="expire:never">Never expires</option>' : ''}</optgroup>`;
+}
+// The chosen expiry in ms (null: none), or undefined when a date is still to be picked.
+function shareExpiryOf(value, row) {
+  if (value === 'expire:never') return null;
+  if (value === 'expire:date') {
+    const picked = row.querySelector('input[type="date"]')?.value;
+    return picked ? new Date(`${picked}T23:59:59`).getTime() : undefined;
+  }
+  return Date.now() + Number(value.slice(7)) * 86_400_000;
+}
+// "Expires on a date…": a date field in the row, applied when a date is chosen.
+function pickShareDate(row, apply) {
+  let date = row.querySelector('input[type="date"]');
+  if (!date) {
+    date = document.createElement('input');
+    date.type = 'date';
+    date.className = 'files-share-date';
+    date.min = new Date(Date.now() + 86_400_000).toISOString().slice(0, 10);
+    date.setAttribute('aria-label', 'Expires on');
+    row.querySelector('select').before(date);
+    date.addEventListener('change', () => { if (date.value) apply(new Date(`${date.value}T23:59:59`).getTime()); });
+  }
+  date.focus();
+  date.showPicker?.();
+}
+function shareInitial(text) { return esc((String(text || '?').trim()[0] || '?').toUpperCase()); }
+
 async function openFilesShare(pid, filePath) {
-  const endpoint = `/api/projects/${encodeURIComponent(pid)}/file-shares?path=${encodeURIComponent(filePath)}`;
-  const name = FV.parts(filePath).pop() || projectSlug(projectById(pid)) || 'project';
+  const project = projectById(pid);
+  const base = `/api/projects/${encodeURIComponent(pid)}/file-shares`;
+  const endpoint = `${base}?path=${encodeURIComponent(filePath)}`;
+  const name = FV.parts(filePath).pop() || projectSlug(project) || 'project';
   let state, all;
-  try { [state, all] = await Promise.all([api(endpoint), api(`/api/projects/${encodeURIComponent(pid)}/file-shares`)]); }
+  try { [state, all] = await Promise.all([api(endpoint), api(base).catch(() => null)]); }
   catch (error) { return toast(plainError(error.message), true); }
+  // Who can be found by name: the organization's people (nobody needs it to type an address).
+  const people = api(`/api/organizations/${encodeURIComponent(project?.organizationId || S.organizationId)}/members`).catch(() => []);
   const previousFocus = document.activeElement;
   const dialog = document.createElement('dialog');
   dialog.className = 'modal-card files-share-dialog';
   dialog.setAttribute('aria-labelledby', 'files-share-title');
+  const reload = async () => { [state, all] = await Promise.all([api(endpoint), api(base).catch(() => all)]); draw(); };
+  const act = async (button, run) => {
+    if (button) button.disabled = true;
+    try { await run(); await reload(); return true; }
+    catch (error) { if (button?.isConnected) button.disabled = false; toast(plainError(error.message), true); return false; }
+  };
   const draw = () => {
     const settings = state.settings;
     const settingsUrl = settings?.scope === 'organization'
@@ -27847,36 +28036,105 @@ async function openFilesShare(pid, filePath) {
       : `${projectRoute(settings?.id, 'settings')}#project-conversation-sharing`;
     const blocked = !state.enabled ? `<p class="files-share-note" role="status">Public links are off for this ${esc(settings?.scope || 'project')}. ${settings?.canManage
       ? `<a data-spa data-sharing-settings href="${esc(settingsUrl)}">Turn them on</a>` : `Ask ${settings?.scope === 'organization' ? 'an organization' : 'a project'} administrator to turn them on.`}</p>` : '';
-    const link = state.url ? new URL(state.url, location.origin).href : '';
-    const others = (all?.shares || []).filter((share) => share.path !== filePath);
+    const peopleRows = (state.people || []).map((person) => {
+      const label = person.name || person.email || person.grantee;
+      const sub = [person.name && person.email ? person.email : '', person.pending ? 'invited' : '', person.outside ? 'outside the organization' : '',
+        person.expired ? 'expired' : person.expiresAt ? `until ${shareDate(person.expiresAt)}` : ''].filter(Boolean).join(' · ');
+      return `<li class="files-share-person${person.expired ? ' expired' : ''}" data-grant="${esc(person.id)}" data-access="${esc(person.access)}">
+        <span class="files-share-avatar" aria-hidden="true">${shareInitial(label)}</span>
+        <span class="files-share-who"><span class="files-share-name">${esc(label)}</span>${sub ? `<span class="files-share-sub">${esc(sub)}</span>` : ''}</span>
+        <select data-person aria-label="What ${esc(label)} can do, and until when"><optgroup label="Access"><option value="read"${person.access === 'read' ? ' selected' : ''}>Can view</option>
+          <option value="write"${person.access === 'write' ? ' selected' : ''}>Can edit</option></optgroup>${shareExpiryChoicesHtml(person.expiresAt && !person.expired)}
+          <option value="remove">Remove</option></select></li>`;
+    }).join('');
+    const links = state.links || [];
+    const linkRows = links.map((link) => {
+      const [, label, tip] = SHARE_LINK_KINDS.find(([kind]) => kind === link.kind) || [link.kind, link.kind, ''];
+      const url = new URL(link.url, location.origin).href;
+      return `<li class="files-share-linkrow${link.expired ? ' expired' : ''}" data-kind="${esc(link.kind)}">
+        <span class="files-share-kind" title="${esc(tip)}">${esc(label)}</span>
+        <input class="files-share-url" data-link readonly value="${esc(url)}" aria-label="${esc(label)} link">
+        <button type="button" class="btn sm" data-copy>Copy</button>
+        <select data-link-menu aria-label="When the ${esc(label)} link ends"><option value="" selected>${esc(link.expired ? 'Expired' : link.expiresAt ? `Until ${shareDate(link.expiresAt)}` : 'No expiry')}</option>
+          ${shareExpiryChoicesHtml(link.expiresAt && !link.expired)}<option value="stop">Stop this link</option></select></li>`;
+    }).join('');
+    // What else of the project is shared: links of other paths, and people given other paths.
+    const kindLabel = (kind) => SHARE_LINK_KINDS.find(([value]) => value === kind)?.[1] || kind;
+    const others = [...(all?.links || []).filter((link) => link.path !== filePath)
+      .map((link) => ({ path: link.path, label: `${kindLabel(link.kind)} link`, stop: `${base}?path=${encodeURIComponent(link.path)}&kind=${link.kind}` })),
+    ...(all?.people || []).filter((person) => person && person.path !== filePath)
+      .map((person) => ({ path: person.path, label: `${person.name || person.email || person.grantee} · ${person.access === 'write' ? 'Can edit' : 'Can view'}`,
+        stop: `${base}/people/${encodeURIComponent(person.id)}` }))];
+    const missing = SHARE_LINK_KINDS.filter(([kind]) => !links.some((link) => link.kind === kind) && (kind !== 'upload' || state.uploadable));
     dialog.innerHTML = `<header class="files-share-head"><h2 id="files-share-title">Share <code>${esc(name)}</code></h2>
-        ${policyTip('Anyone with the link can read this as it is now, without signing in. Later changes don’t reach it; share again for a newer copy.')}
+        ${policyTip(`People you add open this — and everything in it — with their own sign-in, and nothing else of the project. Someone without an account gets an email to sign in.${state.outside === false ? ' Sharing outside the organization is turned off in its settings.' : ''}`)}
         <span class="files-spacer"></span><button class="icon-btn" data-close aria-label="Close" title="Close (Esc)">${ICON.close}</button></header>
-      ${blocked}
-      ${state.url ? `<div class="files-share-link"><input data-link readonly value="${esc(link)}" aria-label="Public link">
-          <button class="btn sm primary" data-copy>Copy</button></div>
-        <div class="files-share-meta"><span>Snapshot of ${esc(new Date(state.createdAt).toLocaleString())}</span><span class="files-spacer"></span>
-          <a class="btn sm" href="${esc(state.url)}" target="_blank" rel="noopener noreferrer">Open</a><button class="btn sm danger" data-revoke>Stop sharing</button></div>`
-        : `<button class="btn primary" data-create data-submit ${state.enabled ? '' : 'disabled'}>Create public link</button>`}
-      ${others.length ? `<details class="files-share-others"><summary>Other links in this project (${others.length})</summary><ul>${others.map((share) =>
-        `<li><a data-spa href="${esc(filesRoute(pid, share.path))}" data-goto>${esc(share.path || projectSlug(projectById(pid)))}</a><span class="files-spacer"></span>
-          <a href="${esc(share.url)}" target="_blank" rel="noopener noreferrer" title="Open the public page">↗</a>
-          <button class="icon-btn" data-revoke-other="${esc(share.path)}" aria-label="Stop sharing ${esc(share.path)}" title="Stop sharing">${ICON.close}</button></li>`).join('')}</ul></details>` : ''}`;
-    dialog.querySelector('[data-close]').onclick = () => dialog.close();
+      <form class="files-share-add" data-add>
+        <input data-people list="files-share-people-options" autocomplete="off" placeholder="Add people by name or email" aria-label="People to share with">
+        <datalist id="files-share-people-options"></datalist>
+        <select data-access aria-label="What they can do"><option value="read">Can view</option><option value="write">Can edit</option></select>
+        <button class="btn sm primary" data-share-people>Share</button>
+      </form>
+      ${peopleRows ? `<ul class="files-share-people">${peopleRows}</ul>` : ''}
+      <section class="files-share-links" aria-label="Links">
+        ${blocked}
+        ${linkRows ? `<ul class="files-share-linklist">${linkRows}</ul>` : ''}
+        ${missing.length ? `<div class="files-share-newlink"><span class="files-share-label">${links.length ? 'Other links' : 'Link'}</span>
+          ${missing.map(([kind, label, tip]) => `<button type="button" class="btn sm" data-new-link="${kind}" title="${esc(tip)}"${state.enabled ? '' : ' disabled'}>${esc(label)}</button>`).join('')}</div>` : ''}
+      </section>
+      ${others.length ? `<details class="files-share-others"><summary>Shared elsewhere in this project (${others.length})</summary><ul>${others.map((other) =>
+        `<li><a data-spa href="${esc(filesRoute(pid, other.path))}" data-goto>${esc(other.path || projectSlug(project))}</a><span class="files-share-sub">${esc(other.label)}</span>
+          <span class="files-spacer"></span><button type="button" class="icon-btn" data-stop-other="${esc(other.stop)}" aria-label="Stop sharing ${esc(other.path)} (${esc(other.label)})" title="Stop sharing">${ICON.close}</button></li>`).join('')}</ul></details>` : ''}
+      <footer class="files-share-foot"><button type="button" class="btn sm" data-close-done>Done</button></footer>`;
+    people.then((members) => {
+      const list = dialog.querySelector('#files-share-people-options');
+      if (list) list.innerHTML = (members || []).filter((member) => member.user?.email).map((member) =>
+        `<option value="${esc(member.user.email)}">${esc(member.user.name || member.user.email)}</option>`).join('');
+    });
+    dialog.querySelectorAll('[data-close], [data-close-done]').forEach((button) => { button.onclick = () => dialog.close(); });
     dialog.querySelectorAll('[data-sharing-settings], [data-goto]').forEach((anchor) => anchor.addEventListener('click', () => dialog.close()));
-    dialog.querySelector('[data-copy]')?.addEventListener('click', () => copyToClipboard(link).then(() => toast('Link copied'), () => dialog.querySelector('[data-link]').select()));
-    const mutate = async (button, method, target = filePath) => {
-      button.disabled = true;
-      try {
-        await api(`/api/projects/${encodeURIComponent(pid)}/file-shares?path=${encodeURIComponent(target)}`, { method });
-        [state, all] = await Promise.all([api(endpoint), api(`/api/projects/${encodeURIComponent(pid)}/file-shares`)]);
-        draw();
-        if (method === 'POST') dialog.querySelector('[data-copy]')?.focus();
-      } catch (error) { button.disabled = false; toast(plainError(error.message), true); }
-    };
-    dialog.querySelector('[data-create]')?.addEventListener('click', (event) => mutate(event.currentTarget, 'POST'));
-    dialog.querySelector('[data-revoke]')?.addEventListener('click', (event) => mutate(event.currentTarget, 'DELETE'));
-    dialog.querySelectorAll('[data-revoke-other]').forEach((button) => button.addEventListener('click', () => mutate(button, 'DELETE', button.dataset.revokeOther)));
+    dialog.querySelectorAll('[data-stop-other]').forEach((button) => button.addEventListener('click', () => act(button, () => api(button.dataset.stopOther, { method: 'DELETE' }))));
+    // Add people: names or addresses, separated by commas.
+    dialog.querySelector('[data-add]').addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const input = dialog.querySelector('[data-people]');
+      const entries = input.value.split(/[,;\n]/).map((entry) => entry.trim()).filter(Boolean);
+      if (!entries.length) return input.focus();
+      const done = await act(dialog.querySelector('[data-share-people]'), () => api(`${base}/people`, { method: 'POST', body: JSON.stringify({ path: filePath,
+        people: entries, access: dialog.querySelector('[data-access]').value }) })
+        .then((result) => { if (result.invited?.length) toast(`Invite sent to ${result.invited.join(', ')}`); }));
+      if (done) dialog.querySelector('[data-people]')?.focus();
+    });
+    dialog.querySelectorAll('[data-grant]').forEach((row) => {
+      const id = row.dataset.grant, select = row.querySelector('[data-person]');
+      const change = (body) => act(select, () => api(`${base}/people/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(body) }));
+      select.addEventListener('change', () => {
+        const value = select.value;
+        if (value === 'remove') return act(select, () => api(`${base}/people/${encodeURIComponent(id)}`, { method: 'DELETE' }));
+        if (value === 'read' || value === 'write') return change({ access: value });
+        select.value = row.dataset.access;
+        if (value === 'expire:date') return pickShareDate(row, (expiresAt) => change({ expiresAt }));
+        change({ expiresAt: shareExpiryOf(value, row) });
+      });
+    });
+    dialog.querySelectorAll('[data-kind]').forEach((row) => {
+      const kind = row.dataset.kind, select = row.querySelector('[data-link-menu]');
+      row.querySelector('[data-copy]').addEventListener('click', () => copyToClipboard(row.querySelector('[data-link]').value)
+        .then(() => toast('Link copied'), () => row.querySelector('[data-link]').select()));
+      const change = (expiresAt) => act(select, () => api(`${endpoint}&kind=${kind}`, { method: 'PATCH', body: JSON.stringify({ expiresAt }) }));
+      select.addEventListener('change', () => {
+        const value = select.value;
+        select.value = '';
+        if (value === 'stop') return act(select, () => api(`${endpoint}&kind=${kind}`, { method: 'DELETE' }));
+        if (value === 'expire:date') return pickShareDate(row, change);
+        if (value) change(shareExpiryOf(value, row));
+      });
+    });
+    dialog.querySelectorAll('[data-new-link]').forEach((button) => button.addEventListener('click', async () => {
+      const kind = button.dataset.newLink;
+      if (await act(button, () => api(endpoint, { method: 'POST', body: JSON.stringify({ kind }) })))
+        dialog.querySelector(`[data-kind="${kind}"] [data-copy]`)?.focus();
+    }));
   };
   draw();
   dialog.addEventListener('click', (event) => { if (event.target === dialog) dialog.close(); });
@@ -27884,7 +28142,7 @@ async function openFilesShare(pid, filePath) {
   dialog.addEventListener('close', () => { dialog.remove(); if (previousFocus?.isConnected) previousFocus.focus(); }, { once: true });
   document.body.appendChild(dialog);
   dialog.showModal();
-  (dialog.querySelector('[data-copy], [data-create]:not([disabled])') || dialog.querySelector('[data-close]')).focus();
+  dialog.querySelector('[data-people]').focus();
 }
 
 function wikiScopeInfo(proj) {
@@ -29161,9 +29419,21 @@ async function hydrateConversationSharing(scope, id) {
       ? `<input type="checkbox" class="toggle" aria-label="Public conversation links" ${policy.enabled ? 'checked' : ''} ${policy.canManage ? '' : 'disabled'}>`
       : `<select aria-label="Public conversation links" ${policy.canManage ? '' : 'disabled'}>${[['inherit', `Organization’s (${policy.organization ? 'on' : 'off'})`], ['disabled', 'Off']].map(([value, label]) =>
         `<option value="${value}" ${policy.value === value ? 'selected' : ''}>${esc(label)}</option>`).join('')}</select>`;
+    // The organization also decides whether its files may be shared with people outside it (by name; members always can be).
+    const outside = scope === 'organization' ? `<div class="setting-row"><span class="setting-label">Share files outside the organization ${policyTip('Lets people share files and folders by name with people who aren’t members (they sign in to open them). Turning this off stops existing outside shares until it is back on; sharing with members is always allowed.')}</span>
+      <span class="setting-value"><input type="checkbox" class="toggle" data-outside aria-label="Share files outside the organization" ${policy.outside !== false ? 'checked' : ''} ${policy.canManage ? '' : 'disabled'}></span></div>` : '';
     box.innerHTML = `<div class="setting-row"><span class="setting-label">Public links ${tip}</span>
-      <span class="setting-value">${control}</span></div>`;
-    const input = box.querySelector('input, select');
+      <span class="setting-value">${control}</span></div>${outside}`;
+    const outsideInput = box.querySelector('[data-outside]');
+    if (outsideInput) outsideInput.onchange = async () => {
+      outsideInput.disabled = true;
+      try {
+        await api(url, { method: 'PUT', body: JSON.stringify({ outside: outsideInput.checked }) });
+        toast(outsideInput.checked ? 'Files can be shared outside the organization' : 'Files are shared only within the organization');
+      } catch (error) { outsideInput.checked = !outsideInput.checked; toast(error.message, true); }
+      finally { outsideInput.disabled = false; }
+    };
+    const input = box.querySelector('input:not([data-outside]), select');
     mirrorSegmented(box.querySelector('select'));
     const read = () => scope === 'organization' ? input.checked : input.value;
     let saved = read();

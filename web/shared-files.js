@@ -18,11 +18,15 @@
   const here = () => location.pathname.slice(base.length).split('/').filter(Boolean).map((part) => {
     try { return decodeURIComponent(part); } catch { return part; }
   }).join('/');
+  // An upload-only link: a drop box. It shows the folder's name and what you send, never what is there.
+  if (root.dataset.kind === 'upload') return dropBox();
   let math = true;
   try { math = localStorage.getItem('karmax-mathjax') !== '0'; } catch {}
   const created = new Date(root.dataset.created);
+  const latest = root.dataset.kind === 'latest';
   root.innerHTML = `<header class="shared-heading"><div class="shared-eyebrow">Shared files</div>
-      <div class="shared-toolbar"><p title="A fixed snapshot: later changes aren’t included.">Snapshot · <time datetime="${esc(root.dataset.created)}">${esc(created.toISOString().slice(0, 10))}</time></p></div></header>
+      <div class="shared-toolbar">${latest ? '<p title="Always what is there now.">Latest</p>'
+        : `<p title="A fixed snapshot: later changes aren’t included.">Snapshot · <time datetime="${esc(root.dataset.created)}">${esc(created.toISOString().slice(0, 10))}</time></p>`}</div></header>
     <div class="files-page shared-files-view">
       <div class="files-bar"><div class="files-address"><nav class="files-crumbs" aria-label="Path"></nav></div><span class="files-source"></span></div>
       <div class="files-body"><div class="files-status" role="status" aria-busy="true">Loading…</div></div></div>`;
@@ -84,4 +88,68 @@
   });
   addEventListener('popstate', draw);
   draw();
+
+  // Upload, progress, done: one request per file (XHR, for its upload progress), a few at a time.
+  function dropBox() {
+    root.innerHTML = `<section class="shared-drop">
+        <div class="shared-eyebrow">Upload files</div>
+        <h1 class="shared-drop-title">${esc(rootName)}</h1>
+        <label class="shared-drop-zone" tabindex="0" title="You can add files here; you can’t see what is already in this folder.">
+          <input type="file" multiple hidden>
+          <span class="shared-drop-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 16V4"/><path d="m7 9 5-5 5 5"/><path d="M5 20h14"/></svg></span>
+          <span>Drop files here or <u>choose files</u></span>
+        </label>
+        <ul class="shared-drop-list" aria-live="polite"></ul>
+      </section>`;
+    const zone = root.querySelector('.shared-drop-zone');
+    const input = zone.querySelector('input');
+    const list = root.querySelector('.shared-drop-list');
+    const queue = [];
+    let running = 0;
+    const pump = () => {
+      while (running < 3 && queue.length) {
+        const { file, row } = queue.shift();
+        running++;
+        send(file, row).finally(() => { running--; pump(); });
+      }
+    };
+    const send = (file, row) => new Promise((resolve) => {
+      const bar = row.querySelector('progress');
+      const state = row.querySelector('.shared-drop-state');
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', `/api/shared-files/${share}/uploads?name=${encodeURIComponent(file.name)}`);
+      xhr.setRequestHeader('content-type', 'application/octet-stream');
+      xhr.upload.onprogress = (event) => { if (event.lengthComputable) bar.value = event.loaded / event.total; };
+      const finish = (ok, text) => {
+        bar.hidden = true;
+        row.classList.add(ok ? 'done' : 'failed');
+        state.textContent = text;
+        resolve();
+      };
+      xhr.onload = () => {
+        let answer = {};
+        try { answer = JSON.parse(xhr.responseText); } catch {}
+        if (xhr.status >= 200 && xhr.status < 300) finish(true, answer.name && answer.name !== file.name ? `Uploaded as ${answer.name}` : 'Uploaded');
+        else finish(false, answer.error || 'Couldn’t upload this file.');
+      };
+      xhr.onerror = () => finish(false, 'Couldn’t reach the server.');
+      xhr.send(file);
+    });
+    const add = (files) => {
+      for (const file of files) {
+        const row = document.createElement('li');
+        row.className = 'shared-drop-file';
+        row.innerHTML = `<span class="shared-drop-name">${esc(file.name)}</span><span class="shared-drop-size">${esc(FV.formatBytes(file.size))}</span>
+          <progress max="1" value="0" aria-label="Uploading ${esc(file.name)}"></progress><span class="shared-drop-state" role="status"></span>`;
+        list.append(row);
+        queue.push({ file, row });
+      }
+      pump();
+    };
+    input.addEventListener('change', () => { add([...input.files]); input.value = ''; });
+    zone.addEventListener('keydown', (event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); input.click(); } });
+    zone.addEventListener('dragover', (event) => { event.preventDefault(); zone.classList.add('over'); });
+    zone.addEventListener('dragleave', () => zone.classList.remove('over'));
+    zone.addEventListener('drop', (event) => { event.preventDefault(); zone.classList.remove('over'); add([...(event.dataTransfer?.files || [])]); });
+  }
 })();

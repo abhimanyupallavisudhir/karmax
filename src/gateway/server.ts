@@ -581,7 +581,7 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   // Sharing with people: making, changing and ending a share is the same capability as links (wiki features/project-files § Sharing).
   if (/^\/api\/projects\/[^/]+\/file-shares\/people(?:\/[^/]+)?$/.test(p)) return 'project:files:share';
   // What is shared with the caller by name, from every organization: a person's own, decided in the handler.
-  if (p === '/api/files/shared-with-me' && read) return 'none';
+  if (/^\/api\/files\/shared-with-me(?:\/[^/]+)?$/.test(p) && read) return 'none';
   if (/^\/api\/organizations\/[^/]+\/cli-git-credentials$/.test(p)) return read ? 'organization:read' : 'organization:edit';
   if (/^\/api\/projects\/[^/]+\/secrets\/values$/.test(p)) return 'project:secret:use';
   if (/^\/api\/projects\/[^/]+\/resources\/[^/]+\/read-grant$/.test(p)) return 'project:settings:read';
@@ -6659,8 +6659,7 @@ export class Gateway {
             // `shares`: the snapshot links, as before link kinds.
             shares: links.filter((link) => link.kind === 'snapshot').map((link) => ({ path: link.path, kind: link.nodeKind, url: fileLinkView(link).url, createdAt: link.createdAt })),
             links: links.map((link) => fileLinkView(link)),
-            people: await Promise.all((await projectFileGrants(store.db, projectId)).map((grant) => this.fileSharesService(req).people(projectId, grant.path)
-              .then((views) => views.find((view) => view.id === grant.id)!))),
+            people: await Promise.all((await projectFileGrants(store.db, projectId)).map((grant) => this.fileSharesService(req).viewOf(grant))),
           });
         }
         let filePath: string;
@@ -6735,11 +6734,16 @@ export class Gateway {
           url: snapshot ? fileLinkView(snapshot).url : null, createdAt: snapshot?.createdAt ?? null, kind: snapshot?.nodeKind ?? null });
       }
       // What is shared with me by name, from every organization (wiki planned/files-drive D7, D11): a section of the Files page.
-      if (p === '/api/files/shared-with-me' && method === 'GET') {
+      const sharedOne = p.match(/^\/api\/files\/shared-with-me\/([^/]+)$/);
+      if ((p === '/api/files/shared-with-me' || sharedOne) && method === 'GET') {
         const userId = callerIdentity.actor.kind === 'interactive-human' ? callerIdentity.actor.userId
           : (await this.deps.tokens.verify(session.apiToken))?.humanSubject?.userId;
         if (!userId) return this.json(res, 403, { error: 'Only people have a Shared with me.' });
         res.setHeader('cache-control', 'private, no-cache');
+        if (sharedOne) {
+          const item = await this.fileSharesService(req).sharedItem(userId, decodeURIComponent(sharedOne[1]!));
+          return item ? this.json(res, 200, item) : this.json(res, 404, { error: 'This is no longer shared with you.' });
+        }
         const limit = Number(url.searchParams.get('limit') || 0) || undefined;
         return this.json(res, 200, await this.fileSharesService(req).sharedWithMe(userId, { ...(limit ? { limit } : {}),
           ...(url.searchParams.get('after') ? { after: url.searchParams.get('after')! } : {}) }));
@@ -6845,7 +6849,8 @@ export class Gateway {
           await this.deps.authorization?.audit(actorPrincipal(callerIdentity.actor), 'files.change', `project:${projectId}`,
             { view, changes: changes.map((change) => ({ op: change.op, ...('path' in change ? { path: change.path } : { from: change.from, to: change.to }) })), commits: result.commits,
               ...('merge' in result ? { merge: result.merge } : {}) });
-          return this.json(res, 200, result);
+          // Through shares, what data resources changed is not named (a resource is the project's, above what was shared).
+          return this.json(res, 200, shared ? { commits: result.commits, ...('merge' in result ? { merge: result.merge } : {}) } : result);
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error);
           return this.json(res, error instanceof FileNotFoundError ? 404 : error instanceof FileConflictError ? 409
@@ -14634,6 +14639,7 @@ export class Gateway {
       return undefined;
     const caps = await this.deps.authorization?.capabilitiesAsync(principal, projectId, resolvedOrganizationId) ?? [];
     const apiToken = await this.principalToken(identity.session.id, identity.user.id, caps, projectId, resolvedOrganizationId);
+    await this.claimSharedFiles(identity.session.id, identity.user.id, identity.user.email);
     return { user: identity.user.name, userId: identity.user.id, email: identity.user.email, apiToken,
       identitySessionId: identity.session.id };
   }
@@ -14675,6 +14681,24 @@ export class Gateway {
 
   /** Mint (or reuse) the short-lived principal token for a browser session or
    * app grant in one scope; a change in capabilities mints a fresh one. */
+  /** Sign-ins whose email's shared files were already claimed (this process). */
+  private readonly claimedShares = new Set<string>();
+
+  /**
+   * What was shared with this person's email address before they had an
+   * account becomes theirs, once per sign-in (wiki features/project-files §
+   * Sharing): the same email check an organization invitation makes.
+   */
+  private async claimSharedFiles(sessionId: string, userId: string, email: string | undefined): Promise<void> {
+    if (!email || this.claimedShares.has(sessionId)) return;
+    if (this.claimedShares.size > 10_000) this.claimedShares.clear();
+    this.claimedShares.add(sessionId);
+    await new FileShares({ store: this.deps.store }).claim(userId, email).catch((error) => {
+      this.claimedShares.delete(sessionId);
+      console.warn('[file share] claiming shares by email failed:', error instanceof Error ? error.message : error);
+    });
+  }
+
   private async principalToken(sessionId: string, userId: string, caps: Capability[], projectId?: string, organizationId?: string): Promise<string> {
     const fingerprint = JSON.stringify(caps.slice().sort());
     const cacheKey = `${sessionId}:${organizationId ?? 'global'}:${projectId ?? '*'}`;

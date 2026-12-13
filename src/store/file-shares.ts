@@ -151,6 +151,12 @@ export async function putFileGrant(db: SqlDatabase, input: Omit<FileGrant, 'id' 
   });
 }
 
+/** A grant by its id alone (Shared with me opens one). */
+export async function fileGrantById(db: SqlDatabase, id: string): Promise<FileGrant | undefined> {
+  const row = await db.prepare('SELECT * FROM file_grants WHERE id = ?').get(id) as Row | undefined;
+  return row ? grantFromRow(row) : undefined;
+}
+
 export async function fileGrant(db: SqlDatabase, projectId: string, id: string): Promise<FileGrant | undefined> {
   const row = await db.prepare('SELECT * FROM file_grants WHERE id = ? AND projectId = ?').get(id, projectId) as Row | undefined;
   return row ? grantFromRow(row) : undefined;

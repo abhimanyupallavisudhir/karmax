@@ -5840,16 +5840,35 @@ button.files-col:focus-visible { outline: 2px solid var(--accent); outline-offse
 }
 
 /* Share a public link (Files ▸ Share). */
-.files-share-dialog { width: min(520px, calc(100vw - 32px)); display: flex; flex-direction: column; gap: 14px; }
+.files-share-dialog { width: min(560px, calc(100vw - 32px)); display: flex; flex-direction: column; gap: 14px; }
 .files-share-dialog::backdrop { background: rgb(0 0 0 / .35); }
 .files-share-head { display: flex; align-items: center; gap: 8px; }
 .files-share-head h2 { margin: 0; font-size: var(--fs-15); font-weight: 650; min-width: 0; overflow-wrap: anywhere; }
 .files-share-head h2 code { font-family: var(--font-mono); font-size: .9em; }
 .files-share-note { margin: 0; color: var(--ink-2); font-size: var(--fs-13); }
-.files-share-link { display: flex; gap: 8px; }
-.files-share-link input { flex: 1; min-width: 0; font-family: var(--font-mono); font-size: var(--fs-12); }
-.files-share-meta { display: flex; align-items: center; gap: 8px; color: var(--ink-3); font-size: var(--fs-12); }
-.files-share-dialog > .btn.primary { align-self: flex-start; }
+.files-share-add { display: flex; align-items: center; gap: 6px; }
+.files-share-add [data-people] { flex: 1; min-width: 0; padding: 6px 9px; border: 1px solid var(--line-strong); border-radius: 8px; background: var(--surface); }
+.files-share-dialog select { flex: none; padding: 4px 6px; border: 1px solid var(--line-strong); border-radius: 7px; background: var(--surface); color: var(--ink); font-size: var(--fs-12); }
+.files-share-date { flex: none; font-size: var(--fs-12); padding: 3px 6px; border: 1px solid var(--line-strong); border-radius: 7px; background: var(--surface); }
+.files-share-people, .files-share-linklist { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+.files-share-person, .files-share-linkrow { display: flex; align-items: center; gap: 8px; min-height: 34px; }
+.files-share-person.expired, .files-share-linkrow.expired { opacity: .55; }
+.files-share-avatar { flex: none; width: 26px; height: 26px; border-radius: 50%; display: grid; place-items: center; background: var(--accent-weak);
+  color: var(--accent); font-size: var(--fs-12); font-weight: 650; }
+.files-share-who { flex: 1; min-width: 0; display: flex; flex-direction: column; line-height: 1.25; }
+.files-share-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--fs-13); }
+.files-share-sub { color: var(--ink-3); font-size: var(--fs-12); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.files-share-links { display: flex; flex-direction: column; gap: 8px; border: 1px solid var(--line); border-radius: 10px; padding: 10px; }
+.files-share-kind { flex: none; min-width: 5.5em; font-size: var(--fs-12); font-weight: 600; cursor: help; }
+.files-share-url { flex: 1; min-width: 0; padding: 4px 7px; border: 1px solid var(--line); border-radius: 7px; background: var(--surface-2); color: var(--ink-2);
+  font-family: var(--font-mono); font-size: var(--fs-12); }
+.files-share-newlink { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.files-share-label { font-size: var(--fs-12); color: var(--ink-2); margin-right: 2px; }
+.files-share-foot { display: flex; justify-content: flex-end; }
+@media (max-width: 560px) {
+  .files-share-linkrow { flex-wrap: wrap; }
+  .files-share-url { flex-basis: 100%; order: 3; }
+}
 .sign-out-dialog { width: min(460px, calc(100vw - 32px)); display: flex; flex-direction: column; gap: 12px; }
 .sign-out-dialog::backdrop { background: rgb(0 0 0 / .35); }
 .sign-out-dialog p { margin: 0; }

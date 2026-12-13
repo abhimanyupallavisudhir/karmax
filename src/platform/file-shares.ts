@@ -1,6 +1,6 @@
 import type { Store } from '../store/db.js';
 import {
-  claimEmailGrants, countFileGrantsAt, deleteFileGrant, fileGrant, fileGrantsAt, FILE_GRANTS_PER_PATH_MAX, putFileGrant, sharedWith, updateFileGrant,
+  claimEmailGrants, countFileGrantsAt, deleteFileGrant, fileGrant, fileGrantById, fileGrantsAt, FILE_GRANTS_PER_PATH_MAX, putFileGrant, sharedWith, updateFileGrant,
   type FileGrant, type FileGrantAccess,
 } from '../store/file-shares.js';
 import { outsideSharingAllowed } from './authz/rules/file-shares.js';
@@ -82,10 +82,11 @@ export class FileShares {
   /** Who `path` is shared with, oldest first. */
   async people(projectId: string, path: string): Promise<PersonShareView[]> {
     const grants = await fileGrantsAt(this.deps.store.db, projectId, path);
-    return Promise.all(grants.map((grant) => this.view(grant)));
+    return Promise.all(grants.map((grant) => this.viewOf(grant)));
   }
 
-  private async view(grant: FileGrant): Promise<PersonShareView> {
+  /** A share as the dialog and the API show it. */
+  async viewOf(grant: FileGrant): Promise<PersonShareView> {
     const { store } = this.deps;
     const person = grant.grantee.startsWith('user:') ? await store.findPerson({ id: grant.grantee.slice(5) }) : undefined;
     const member = person ? Boolean(await store.organizationMembership(grant.organizationId, person.id)) : false;
@@ -148,7 +149,7 @@ export class FileShares {
         grantee: person.grantee, access, data: input.data, ...(expiresAt !== undefined ? { expiresAt } : {}), createdBy: input.createdBy, at });
       if (created && person.email && this.deps.invite && await this.deps.invite({ to: person.email, path: input.path, kind: input.kind, sharedBy,
         organizationName: organization?.name ?? 'an organization' }).catch(() => false)) invited.push(person.email);
-      out.push(await this.view(grant));
+      out.push(await this.viewOf(grant));
     }
     return { people: out, invited };
   }
@@ -163,7 +164,7 @@ export class FileShares {
     const expiresAt = patch.expiresAt === undefined ? undefined : patch.expiresAt === null ? null : this.expiry(patch.expiresAt)!;
     const grant = await updateFileGrant(this.deps.store.db, projectId, id, { ...(patch.access ? { access: patch.access as FileGrantAccess } : {}),
       ...(expiresAt !== undefined ? { expiresAt } : {}) }, this.now());
-    return grant ? this.view(grant) : undefined;
+    return grant ? this.viewOf(grant) : undefined;
   }
 
   async revoke(projectId: string, id: string): Promise<FileGrant | undefined> {
@@ -191,20 +192,33 @@ export class FileShares {
     const shared: SharedWithMeView[] = [];
     const usable = new Map<string, Promise<boolean>>();
     for (const grant of page.grants) {
-      const project = await store.getProject(grant.projectId);
-      if (!project) continue;
-      const organizationId = project.organizationId ?? grant.organizationId;
-      let allowed = usable.get(organizationId);
-      if (!allowed) usable.set(organizationId, allowed = (async () => Boolean(await store.organizationMembership(organizationId, userId))
-        || outsideSharingAllowed(store, organizationId))());
-      if (!(await allowed)) continue;
-      const organization = await store.getOrganization(organizationId);
-      const by = grant.createdBy.startsWith('user:') ? await store.userDisplayName(grant.createdBy.slice(5)) : undefined;
-      shared.push({ id: grant.id, projectId: project.id, projectName: project.name, organizationId, ...(organization ? { organizationName: organization.name } : {}),
-        path: grant.path, name: grant.path.split('/').filter(Boolean).pop() || project.name, kind: grant.kind, access: grant.access,
-        ...(grant.expiresAt !== undefined ? { expiresAt: grant.expiresAt } : {}), sharedBy: grant.createdBy, ...(by ? { sharedByLabel: by } : {}), sharedAt: grant.createdAt });
+      const view = await this.sharedView(userId, grant, usable);
+      if (view) shared.push(view);
     }
     return { shared, ...(page.next ? { next: encodeCursor(page.next) } : {}) };
+  }
+
+  /** One entry of the person's Shared with me (the console opens it by id), or nothing. */
+  async sharedItem(userId: string, id: string): Promise<SharedWithMeView | undefined> {
+    const grant = await fileGrantById(this.deps.store.db, id);
+    if (!grant || grant.grantee !== `user:${userId}` || (grant.expiresAt !== undefined && grant.expiresAt <= this.now())) return undefined;
+    return this.sharedView(userId, grant, new Map());
+  }
+
+  private async sharedView(userId: string, grant: FileGrant, usable: Map<string, Promise<boolean>>): Promise<SharedWithMeView | undefined> {
+    const { store } = this.deps;
+    const project = await store.getProject(grant.projectId);
+    if (!project) return undefined;
+    const organizationId = project.organizationId ?? grant.organizationId;
+    let allowed = usable.get(organizationId);
+    if (!allowed) usable.set(organizationId, allowed = (async () => Boolean(await store.organizationMembership(organizationId, userId))
+      || outsideSharingAllowed(store, organizationId))());
+    if (!(await allowed)) return undefined;
+    const organization = await store.getOrganization(organizationId);
+    const by = grant.createdBy.startsWith('user:') ? await store.userDisplayName(grant.createdBy.slice(5)) : undefined;
+    return { id: grant.id, projectId: project.id, projectName: project.name, organizationId, ...(organization ? { organizationName: organization.name } : {}),
+      path: grant.path, name: grant.path.split('/').filter(Boolean).pop() || project.name, kind: grant.kind, access: grant.access,
+      ...(grant.expiresAt !== undefined ? { expiresAt: grant.expiresAt } : {}), sharedBy: grant.createdBy, ...(by ? { sharedByLabel: by } : {}), sharedAt: grant.createdAt };
   }
 }
 

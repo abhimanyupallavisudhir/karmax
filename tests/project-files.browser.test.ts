@@ -214,8 +214,8 @@ it('shows image thumbnails, and shares a folder as a public snapshot anyone can 
     await page.locator('.files-row', { hasText: 'README.md' }).waitFor();
     await page.locator('#files-share:not([hidden])').click();
     const dialog = page.locator('.files-share-dialog');
-    await dialog.locator('[data-create]').click();
-    link = await dialog.locator('[data-link]').inputValue();
+    await dialog.locator('[data-new-link="snapshot"]').click();
+    link = await dialog.locator('[data-kind="snapshot"] [data-link]').inputValue();
     expect(link).toMatch(new RegExp(`^${f.server.url}/share/files/[A-Za-z0-9_-]{43}$`));
     await page.waitForFunction(() => !document.querySelector('.action-pending, .action-succeeded'));
     await shoot(page, 'share-dialog');
@@ -246,8 +246,8 @@ it('shows image thumbnails, and shares a folder as a public snapshot anyone can 
 
   await step('Stop sharing ends the link', async () => {
     await page.locator('#files-share').click();
-    await page.locator('.files-share-dialog [data-revoke]').click();
-    await page.locator('.files-share-dialog [data-create]').waitFor();
+    await page.locator('.files-share-dialog [data-kind="snapshot"] [data-link-menu]').selectOption('stop');
+    await page.locator('.files-share-dialog [data-new-link="snapshot"]').waitFor();
     expect((await fetch(link)).status).toBe(404);
   });
   expect(errors).toEqual([]);
