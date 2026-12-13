@@ -72,10 +72,20 @@ const claimKey = (requestId: string) => `permission:deciding:${requestId}`;
 const CLAIM_TTL_MS = 5 * 60_000;
 const concretePrefixes = ['merge-into:', 'use-credential:', 'use-card:'];
 
+/** One GitHub repository's read or push grant: `repository:read:<owner>/<name>`. */
+const REPOSITORY_GRANT = /^repository:(read|write):([a-z0-9](?:[a-z0-9-]{0,38}))\/([a-z0-9._-]{1,100})$/;
+
 export function exactCapability(raw: string): Capability {
-  const capability = String(raw).trim();
+  let capability = String(raw).trim();
   if (!capability || capability.includes('*'))
     throw new Error('permission requests must name exact capabilities (wildcards are not allowed)');
+  // GitHub's names are case-insensitive: one spelling, so a grant matches every way of writing it.
+  if (/^repository:(read|write):/i.test(capability)) {
+    capability = capability.toLowerCase();
+    if (!REPOSITORY_GRANT.test(capability) || /^\.\.?$/.test(capability.split('/')[1] ?? ''))
+      throw new Error(`${raw} names no GitHub repository: use repository:read:<owner>/<name> or repository:write:<owner>/<name>`);
+    return capability;
+  }
   if (!CAPABILITIES.includes(capability as any)
     && !concretePrefixes.some((prefix) => capability.startsWith(prefix) && capability.length > prefix.length))
     throw new Error(`unknown capability ${capability}`);

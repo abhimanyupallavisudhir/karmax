@@ -1535,6 +1535,34 @@ export class GitHubAppService {
     return value;
   }
 
+  /** The token tavya's Git gateway sends GitHub for one repository
+   * (src/gateway/github-git-gateway.ts): `contents` read or write, and for a
+   * write `workflows` too, so a push may change `.github/workflows` as any
+   * push may. It stays on this server; worlds never see it. An installation
+   * that has not granted `workflows` gets a token without it. */
+  async gatewayToken(repository: Repository, access: 'read' | 'write'): Promise<{ token: string; expiresAt: number }> {
+    if (!repository.gitConnectionId) throw new Error('repository has no GitHub App connection');
+    const connection = (await this.store.getGitConnection(repository.gitConnectionId));
+    if (!connection || connection.organizationId !== repository.organizationId) throw new Error('repository GitHub App connection is missing');
+    if (connection.suspendedAt) throw new Error('GitHub App installation is suspended');
+    if (!/^\d+$/.test(repository.providerId ?? '')) throw new Error('invalid GitHub repository scope');
+    const cacheKey = `${connection.id}:${repository.providerId}:gateway-${access}`;
+    const cached = this.tokenCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now() + 5 * 60_000) return cached;
+    const mint = (permissions: Record<string, string>) => this.appRequest<{ token: string; expires_at: string }>(
+      `/app/installations/${encodeURIComponent(connection.installationId)}/access_tokens`,
+      { method: 'POST', body: JSON.stringify({ repository_ids: [Number(repository.providerId)], permissions }) });
+    const basic = { contents: access, metadata: 'read' };
+    const created = access === 'write'
+      ? await mint({ ...basic, workflows: 'write' }).catch((error) => /GitHub API 422/.test(String(error)) ? mint(basic) : Promise.reject(error))
+      : await mint(basic);
+    const parsed = Date.parse(created.expires_at ?? '');
+    const value = { token: created.token, expiresAt: Number.isFinite(parsed) ? parsed : Date.now() + 3600_000 };
+    labelGithubToken(created.token, `${repository.owner}/${repository.name}`);
+    this.tokenCache.set(cacheKey, value);
+    return value;
+  }
+
   /** Repository-bound Actions client. Tokens remain inside this service and a
    * 401 forces the cached installation token to be minted again once. */
   async actions(repository: Repository): Promise<GithubActionsApi> {

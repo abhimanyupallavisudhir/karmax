@@ -79,7 +79,7 @@ export const OWN_TASK_CAPABILITIES = new Set<Capability>([
  * spellings keep grants that predate namespaced capabilities delegable. */
 export const CHILD_TASK_CEILING: Capability[] = [
   ...CAPABILITIES.filter((cap) => !cap.startsWith('merge-into:')),
-  'use-credential:*',
+  'use-credential:*', 'repository:read:*', 'repository:write:*',
   'create-sub-task', 'create-review-info', 'signal-completion', 'save-skill',
 ];
 
@@ -99,7 +99,7 @@ export const IRREVERSIBLE_CAPABILITIES: Capability[] = [
 
 /** Every grantable capability and family, legacy spellings included: what a
  * grant attenuated by a ceiling built from it can keep. */
-const GRANTABLE: Capability[] = [...CAPABILITIES, 'use-credential:*',
+const GRANTABLE: Capability[] = [...CAPABILITIES, 'use-credential:*', 'repository:read:*', 'repository:write:*',
   'create-sub-task', 'create-review-info', 'signal-completion', 'save-skill'];
 
 /**
@@ -287,6 +287,8 @@ export function capabilityPhrase(raw: Capability): string {
   const label = CAPABILITY_LABELS.get(capability);
   if (label) return label[0]!.toLowerCase() + label.slice(1);
   if (capability.startsWith('merge-into:') && capability.length > 'merge-into:'.length) return `merge into ${capability.slice('merge-into:'.length)}`;
+  if (/^repository:read:[^:]+\/[^:]+$/.test(capability)) return `read the GitHub repository ${capability.slice('repository:read:'.length)}`;
+  if (/^repository:write:[^:]+\/[^:]+$/.test(capability)) return `push to the GitHub repository ${capability.slice('repository:write:'.length)}`;
   if (capability.startsWith('use-credential:item:')) return 'use a credential from the vault';
   if (capability.startsWith('use-credential:') && capability.length > 'use-credential:'.length) return `use the ${capability.slice('use-credential:'.length)} credential`;
   if (capability.startsWith('use-card:') && capability !== 'use-card:*') return 'use a payment card';

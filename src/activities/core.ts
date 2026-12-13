@@ -1,4 +1,5 @@
 import { prepareRelaySession, relayBrowser, relayPromptNote } from '../agent/relay-session.js';
+import { installGithubGateway } from '../world/github-gateway-config.js';
 import { DatabaseCapacityError, DatabaseQueueTimeoutError, DatabaseUnavailableError } from '../store/async-sql.js';
 import { SignInHandovers } from '../platform/sign-in-handover.js';
 import { reviewedBy } from '../domain/sub-task-responses.js';
@@ -1330,6 +1331,16 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
    *  the world's user-owned git profile (stamped on the handle at creation) →
    *  GIT_SSH_COMMAND / GH_TOKEN, per subprocess. Only legacy worlds without a
    *  human owner retain host fallback. */
+  /** A cloud world's Git reaches GitHub through tavya's gateway, for the accounts of the organization's repositories. */
+  async function configureGithubGateway(world: World, organizationId: string): Promise<void> {
+    const base = process.env.KARMAX_PUBLIC_URL ?? process.env.KARMAX_GATEWAY_URL;
+    if (!base) return;
+    const owners = new Set<string>();
+    for (const connection of await store.listGitConnections(organizationId)) if (connection.accountLogin) owners.add(connection.accountLogin);
+    for (const repository of await store.listRepositories(organizationId)) if (repository.provider === 'github' && repository.gitConnectionId) owners.add(repository.owner);
+    if (owners.size) await installGithubGateway(world, base, [...owners]);
+  }
+
   async function gitEnvFor(handle: WorldHandle, taskId?: string): Promise<Record<string, string>> {
     const binding = (await gitBindingFromHandle(handle, taskId));
     const fallback = binding.scope === 'org_personal' ? {} : isolatedGitEnvironment();
@@ -5246,6 +5257,9 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           ...((args.agentTurnId ?? legacyAgentTurnId) ? { turnId: args.agentTurnId ?? legacyAgentTurnId } : {}),
         }));
         (await taskSecrets.refresh());
+        // Plain `git` reaches the organization's GitHub repositories through tavya (wiki features/github-gateway).
+        if (remoteWorld && !computerless && deps.githubApp) await configureGithubGateway(world, organizationId)
+          .catch((error) => console.warn(`[github-gateway] ${args.taskId}: Git not configured:`, error instanceof Error ? error.message : error));
         if (remoteWorld && args.role === 'do' && deps.client) stopDiskWatch = watchTurnDisk(world, args.taskId, organizationId);
         if (computeHold && Number.isFinite(computeHoldEndsAt)) stopComputeWatch = watchComputeHold(computeHold, computeHoldEndsAt, { taskId: args.taskId,
           tell: args.role === 'do' && !!deps.client, stop: (reason) => computeStop.abort(reason) });
@@ -6718,6 +6732,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       if (started) return { jobId: (JSON.parse(started) as { jobId: string }).jobId };
       const world = await openWorld(args.worldHandle, args.taskId);
       const organizationId = (await store.getProject(args.task.projectId))?.organizationId ?? 'org_personal';
+      if (isRemote(args.worldHandle.kind) && deps.githubApp) await configureGithubGateway(world, organizationId)
+        .catch((error) => console.warn(`[github-gateway] ${args.taskId}: Git not configured:`, error instanceof Error ? error.message : error));
       const { participant, preparationTask, orgVaultItems, grant, ceiling, effective, mintScope } = await turnAuthority({
         taskId: args.taskId, task: args.task, role: 'do', organizationId });
       const minted = deps.tokens ? (await deps.tokens.mint({ ...mintScope, taskId: args.taskId, profileId: 'command', role: 'do',
