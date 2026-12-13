@@ -251,7 +251,7 @@ describe('resumable uploads (tus 1.0)', () => {
     expect((await f.patch(first, 0, crypto.randomBytes(12_000))).status).toBe(204);
     usage.retainedBytes = 21_000;
     expect(await f.change([{ op: 'write', path: 'site/located/a.bin', upload: f.idOf(first) }]))
-      .toMatchObject({ status: 403, body: { error: 'Not enough storage: the organization’s storage quota is used up.' } });
+      .toMatchObject({ status: 507, body: { error: 'Not enough storage: the organization’s storage quota is used up.' } });
     // Still there to write once there is room.
     expect((await f.head(first)).status).toBe(200);
   }, 120_000);
@@ -277,28 +277,48 @@ describe('resumable uploads (tus 1.0)', () => {
     expect((await f.create(10, { path: 'site/data/raw/3' })).status).toBe(429);
   }, 60_000);
 
-  it('holds off prune while open; once given up or expired, its bytes are reclaimed', async () => {
+  it('anchors its parts: a prune between parts keeps them (restic check passes); given up or expired, its bytes are reclaimed', async () => {
     const f = await fixture();
     const before = await f.files('data');
-    const kept = await f.created(4 * 1024 * 1024, { path: 'site/data/raw/kept.bin' });
-    const file = crypto.randomBytes(4 * 1024 * 1024);
+    const repository = f.resources.restic.repository((await f.store.getResourceAttachment(f.data.id))!, undefined);
+    const check = async () => ((await (f.resources.restic as any).onHost(repository, 'admin', false, ['check', '--read-data'], { key: 'host' })) as { code: number; stderr: string });
+    const anchorOf = async (location: string) => (await f.store.db.prepare('SELECT anchor FROM resumable_uploads WHERE id = ?').get(f.idOf(location)) as any)?.anchor as string;
+    const file = crypto.randomBytes(6 * 1024 * 1024 + 5);
+    const kept = await f.created(file.length, { path: 'site/data/raw/kept.bin' });
     expect((await f.patch(kept, 0, file.subarray(0, 3 * 1024 * 1024))).status).toBe(204);
-    // A prune due meanwhile waits: the blobs no version names yet stay.
-    const repository = `${f.data.id}@default`;
-    await f.store.kvSet(`restic-prune:${repository}`, String(Date.now()));
-    expect(await f.resources.pruneRepositories()).toBe(0);
-    expect((await f.patch(kept, 3 * 1024 * 1024, file.subarray(3 * 1024 * 1024))).status).toBe(204);
+    const first = await anchorOf(kept);
+    expect((await f.files('snapshots'))).toContain(first);
+    expect((await f.patch(kept, 3 * 1024 * 1024, file.subarray(3 * 1024 * 1024, 4_500_000))).status).toBe(204);
+    const second = await anchorOf(kept);
+    expect(second).not.toBe(first);
+    // Upkeep forgets the anchor the second part replaced, never the current one, and a prune runs at once: no waiting for uploads.
+    expect(await f.resources.restic.forget(repository, [second])).toBe(0);
+    await f.resources.maintainRepositories();
+    await f.store.kvSet(`restic-prune:${repository.name}`, String(Date.now()));
+    expect(await f.resources.pruneRepositories()).toBe(1);
+    const snapshots = await f.files('snapshots');
+    expect(snapshots).not.toContain(first);
+    expect(snapshots).toContain(second);
+    // restic itself finds the repository whole, with the anchor in it.
+    const checked = await check();
+    expect(checked.code, checked.stderr).toBe(0);
+    // The upload goes on from where it was, and lands byte for byte.
+    expect(await f.offset(kept)).toBe(4_500_000);
+    expect((await f.patch(kept, 4_500_000, file.subarray(4_500_000))).status).toBe(204);
     expect((await f.change([{ op: 'write', path: 'site/data/raw/kept.bin', upload: f.idOf(kept) }])).status).toBe(200);
     expect((await f.read('site/data/raw/kept.bin')).equals(file)).toBe(true);
-    // Given up on: its bytes go at the next prune.
+    // Written, its anchor goes at the next upkeep (the version names the blobs now).
+    await f.resources.maintainRepositories();
+    expect(await f.files('snapshots')).not.toContain(second);
+    expect((await f.read('site/data/raw/kept.bin')).equals(file)).toBe(true);
+    // Given up on: its anchor is forgotten and its bytes go at the next upkeep.
     const dropped = await f.created(4 * 1024 * 1024, { path: 'site/data/raw/dropped.bin' });
     expect((await f.patch(dropped, 0, crypto.randomBytes(3 * 1024 * 1024))).status).toBe(204);
     const withDropped = await f.files('data');
     expect((await f.terminate(dropped)).status).toBe(204);
     expect((await f.head(dropped)).status).toBe(404);
-    expect(await f.resources.pruneRepositories()).toBe(1);
-    const afterPrune = await f.files('data');
-    expect(afterPrune.length).toBeLessThan(withDropped.length);
+    await f.resources.maintainRepositories();
+    expect((await f.files('data')).length).toBeLessThan(withDropped.length);
     // Left alone past its expiry: upkeep reclaims it the same way.
     const left = await f.created(4 * 1024 * 1024, { path: 'site/data/raw/left.bin' });
     expect((await f.patch(left, 0, crypto.randomBytes(3 * 1024 * 1024))).status).toBe(204);
@@ -310,7 +330,18 @@ describe('resumable uploads (tus 1.0)', () => {
     expect((await f.files('data')).length).toBeLessThan(withLeft.length);
     expect((await f.files('data')).length).toBeGreaterThanOrEqual(before.length);
     expect(await f.read('site/data/raw/kept.bin')).toEqual(file);
-  }, 180_000);
+    expect((await check()).code).toBe(0);
+  }, 240_000);
+
+  it('refuses the parts of someone who may no longer change the data, as it refuses a stranger', async () => {
+    const f = await fixture();
+    const location = await f.created(100, { path: 'site/data/raw/mine.bin' });
+    expect((await f.patch(location, 0, Buffer.alloc(40))).status).toBe(204);
+    // The same person, now without project settings access (removed from the project, say).
+    const demoted = await f.tokenFor(capsOf('viewer') as string[]);
+    expect((await f.patch(location, 40, Buffer.alloc(60), demoted)).status).toBe(404);
+    expect(await f.offset(location)).toBe(40);
+  }, 60_000);
 });
 
 // The upload tables' SQL (the lease, the parts, expiry, the quota's
@@ -324,6 +355,9 @@ const postgres = process.env.KARMAX_TEST_POSTGRES_URL;
     const file = crypto.randomBytes(5 * 1024 * 1024 + 3);
     const location = await f.created(file.length, { path: 'site/data/raw/pg.bin' });
     expect((await f.patch(location, 0, file.subarray(0, 1_000_000))).status).toBe(204);
+    // A real prune between parts: the anchor keeps what the first part stored.
+    await f.store.kvSet(`restic-prune:${f.data.id}@default`, String(Date.now()));
+    expect(await f.resources.pruneRepositories()).toBe(1);
     await patchThenDrop(`${f.server.url}${location}`, f.maintainer, 1_000_000, file.subarray(1_000_000), 2 * 1024 * 1024);
     let kept = 0;
     await eventually(async () => (kept = await f.offset(location)) > 1_000_000 && (await f.patch(location, kept, Buffer.alloc(0))).status === 204);

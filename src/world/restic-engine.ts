@@ -8,6 +8,7 @@ import type { CredentialBroker } from '../autonomy/broker.js';
 import type { ResourceAttachment, ResourceChangeSummary, ResourceRevision } from '../domain/types.js';
 import type { Store } from '../store/db.js';
 import type { ObjectStore } from '../store/objects.js';
+import { uploadAnchors } from '../store/file-uploads.js';
 import { SYSTEM_JOB_ROOT, WORLD_TICKS_MS, followJob, jobStatuses, startJob, stopJobs } from './jobs.js';
 import { fastKeyFile, isFastKey, openKeyFile, type ResticKeyFile } from './restic-keys.js';
 import { REPOSITORY_ROUTE, RepositoryTokens, parseRepositoryName, repositoryName, repositoryObjectKey, repositoryPassword,
@@ -16,7 +17,7 @@ import { RESTIC_VERSION, hostResticBinary, resticFailure, runHostRestic, streamH
 import { ensureWorldExcluded } from './secret-exclude.js';
 import { scheduleResticCacheTrim } from './restic-cache.js';
 import { ResourceKeptChangingError } from './resource-conflict.js';
-import { NativeRepository, RepositoryPool, RepositoryWriter, StoreBackend, diffTrees, factsOf, lockRepository, nativeReads, treeCache as nativeTrees, writeVersion,
+import { NativeRepository, RepositoryPool, RepositoryWriter, StoreBackend, diffTrees, factsOf, lockRepository, nativeReads, treeCache as nativeTrees, treeJson, writeVersion,
   type FileEdit, type TreeChange, type TreeNode, type WrittenVersion } from './restic-native/index.js';
 import type { Readable } from 'node:stream';
 import type { SnapshotVerification } from './resources.js';
@@ -779,25 +780,43 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
    * under restic's shared lock but not the save lease (a part may take
    * minutes; versions and world saves go on meanwhile). When `final` says
    * the bytes so far are not the whole file, those after the last cut are
-   * stored as one blob, the next part's `tail`. Nothing names these blobs
-   * until a version does: upkeep's prune waits while the upload is open
-   * (ProjectResourceService.pruneRepositories).
+   * stored as one blob, the next part's `tail`.
+   *
+   * Still under the lock, an **anchor**: a snapshot (tagged `tavya-upload`,
+   * `upload:<id>`) naming every blob the upload stored so far, so a prune
+   * keeps them whenever it runs; no version names it, and upkeep leaves it
+   * alone while its upload is open (forget). Its tree holds one folder per
+   * part (`part-000000`, written once, holding that part's blobs as one
+   * file: the anchor grows by a node per part, not by every blob again) and
+   * the uncut bytes as `tail`. `parts` are the earlier parts' folders.
    */
-  async storeUploadPart(repository: Repository, tail: string | undefined, source: AsyncIterable<Uint8Array>, final: (size: number) => boolean,
-    options: { quota: boolean }): Promise<{ content: string[]; size: number; tail?: string; tailSize: number; added: number }> {
+  async storeUploadPart(repository: Repository, upload: { id: string; tail?: string; parts: string[] }, source: AsyncIterable<Uint8Array>,
+    final: (size: number) => boolean, options: { quota: boolean }): Promise<{ content: string[]; size: number; tail?: string; tailSize: number;
+      tree?: string; anchor: string; added: number }> {
     await this.ensureRepository(repository);
     const native = await this.native(repository);
     const lock = await lockRepository(native, { waitMs: NATIVE_LOCK_WAIT_MS }, () => native.refreshIndex({ fresh: true }));
     try {
       const writer = new RepositoryWriter(native, { quota: options.quota, held: () => lock.check() });
-      const carried = tail ? await native.blob(tail, 'data') : undefined;
+      const carried = upload.tail ? await native.blob(upload.tail, 'data') : undefined;
       const stream = (async function* () { if (carried?.length) yield carried; yield* source; })();
       const saved = await writer.saveFile(stream, { final });
       const rest = saved.tail?.length ? await writer.saveBlob('data', saved.tail) : undefined;
+      const at = new Date().toISOString().replace(/\.(\d{3})Z$/, '.$1000000Z');
+      const file = (name: string, content: string[], size: number) => ({ name, type: 'file', mode: 420, mtime: at, atime: at, ctime: at,
+        uid: 0, gid: 0, ...(size ? { size } : {}), links: 1, content });
+      // This part's blobs, as a folder of their own; the anchor lists the folders.
+      const tree = saved.content.length
+        ? await writer.saveTree(treeJson([file('part', saved.content, saved.size - (saved.tail?.length ?? 0))])) : undefined;
+      const folders = [...upload.parts, ...(tree ? [tree] : [])].map((subtree, index) => ({ name: `part-${String(index).padStart(6, '0')}`,
+        type: 'dir', mode: 2147484141, mtime: at, atime: at, ctime: at, uid: 0, gid: 0, content: null, subtree }));
+      const root = await writer.saveTree(treeJson([...folders, ...(rest ? [file('tail', [rest], saved.tail!.length)] : [])]));
       await writer.flush();
+      const anchor = await writer.saveUnpacked('snapshots', { time: at, tree: root, paths: ['/'], hostname: 'tavya', username: 'tavya',
+        tags: ['tavya-upload', `upload:${upload.id}`], program_version: 'tavya (restic format, written natively)' });
       lock.check();
       return { content: saved.content, size: saved.size, ...(rest ? { tail: rest } : {}), tailSize: saved.tail?.length ?? 0,
-        added: writer.stats.dataAddedPacked };
+        ...(tree ? { tree } : {}), anchor, added: writer.stats.dataAddedPacked };
     } finally { await lock.release(); }
   }
 
@@ -1105,7 +1124,9 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
    * that merely made a snapshot it no longer needs {@link discard}s it. */
   async forget(attachment: Repository, snapshots: string[]): Promise<number> {
     const present = new Set((await this.deps.store.listRepositoryFiles(attachment.name, 'snapshots')).map((file) => file.name));
-    const gone = [...new Set(snapshots)].filter((snapshot) => present.has(snapshot));
+    // An upload's anchor keeps its blobs from a prune while it is open: never forgotten then (storeUploadPart).
+    const anchors = await uploadAnchors(this.deps.store.db, attachment.name);
+    const gone = [...new Set(snapshots)].filter((snapshot) => present.has(snapshot) && !anchors.has(snapshot));
     if (!gone.length) return 0;
     const run = await this.onHost(attachment, 'admin', false, ['forget', '--json', '--retry-lock', UPKEEP_LOCK_WAIT, ...gone], { key: 'host' });
     if (run.code !== 0) throw resticFailure(run, 'forgetting resource versions');

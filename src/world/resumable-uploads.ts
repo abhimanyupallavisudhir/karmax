@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import type { Store } from '../store/db.js';
 import {
-  claimFileUpload, countOpenFileUploads, fileUploadContent, getFileUpload, insertFileUpload, listFileUploads, outstandingUploadBytes,
+  claimFileUpload, countOpenFileUploads, fileUploadContent, fileUploadPartTrees, getFileUpload, insertFileUpload, listFileUploads, outstandingUploadBytes,
   recordFileUploadPart, releaseFileUploadClaim, renewFileUploadClaim, type FileUploadRow,
 } from '../store/file-uploads.js';
 import { RepositoryLocked, RepositoryLockLost, RepositoryQuotaExceeded } from './restic-native/index.js';
@@ -21,10 +21,11 @@ import { RepositoryLocked, RepositoryLockLost, RepositoryQuotaExceeded } from '.
  * after the last cut, so a part may stop anywhere (a dropped connection, a
  * restart) and the next resumes exactly where restic's chunker would be.
  *
- * Nothing names those blobs until a version does, so upkeep's prune of that
- * repository waits while the upload is open; one given up (DELETE) or left
- * UPLOAD_TTL_MS without a part is removed and the next prune reclaims its
- * bytes (ProjectResourceService.discardUpload).
+ * Each part ends with an anchor: a snapshot naming every blob stored so far,
+ * so a prune that runs between parts keeps them (no version names them yet);
+ * the anchor it replaces goes at upkeep's next forget. One given up (DELETE)
+ * or left UPLOAD_TTL_MS without a part is removed, its anchor forgotten and
+ * its bytes reclaimed by the next prune (ProjectResourceService.discardUpload).
  */
 
 /** An upload with no part for this long is given up. */
@@ -45,8 +46,10 @@ export class UploadError extends Error {
 export interface UploadStorage {
   /** Where an upload into this data stores its parts (its repository) and whose quota counts them. */
   uploadPlace(attachmentId: string): Promise<{ repository: string; storageLocationId?: string }>;
-  storeUploadPart(attachmentId: string, tail: string | undefined, source: AsyncIterable<Uint8Array>, final: (size: number) => boolean)
-    : Promise<{ content: string[]; size: number; tail?: string; tailSize: number }>;
+  storeUploadPart(attachmentId: string, upload: { id: string; tail?: string; parts: string[] }, source: AsyncIterable<Uint8Array>,
+    final: (size: number) => boolean): Promise<{ content: string[]; size: number; tail?: string; tailSize: number; tree?: string; anchor: string }>;
+  /** Anchors no longer needed, for upkeep to forget. */
+  discardAnchors(repository: string, anchors: string[]): Promise<void>;
   /** Remove an upload and reclaim what it stored (false: a part is being received). */
   discardUpload(upload: FileUploadRow): Promise<boolean>;
 }
@@ -149,13 +152,18 @@ export class ResumableUploads {
     let renewing = Promise.resolve();
     const renew = setInterval(() => { renewing = renewing.then(() => renewFileUploadClaim(store.db, id, by, this.now() + LEASE_MS)).then(() => undefined, () => undefined); }, RENEW_MS);
     try {
-      const part = await storage.storeUploadPart(upload.attachmentId, upload.tailBlob, source, (size) => upload.cut + size === upload.size);
+      const part = await storage.storeUploadPart(upload.attachmentId,
+        { id, ...(upload.tailBlob ? { tail: upload.tailBlob } : {}), parts: await fileUploadPartTrees(store.db, id) },
+        source, (size) => upload.cut + size === upload.size);
       const received = upload.cut + part.size;
       const at = this.now();
       clearInterval(renew);
       await renewing;
       const recorded = await recordFileUploadPart(store.db, { id, by, received, cut: received - part.tailSize, ...(part.tail ? { tailBlob: part.tail } : {}),
-        content: part.content, now: at, expiresAt: at + UPLOAD_TTL_MS });
+        content: part.content, ...(part.tree ? { tree: part.tree } : {}), anchor: part.anchor, now: at, expiresAt: at + UPLOAD_TTL_MS });
+      // The anchor this one replaces (or this one, when nothing was recorded) is upkeep's to forget.
+      const stale = recorded ? recorded.replaced : part.anchor;
+      if (stale) await storage.discardAnchors(upload.repository, [stale]).catch(() => undefined);
       if (!recorded) throw new UploadError('This upload was cancelled meanwhile.', 404);
       return (await getFileUpload(store.db, id))!;
     } catch (error) {
@@ -188,7 +196,7 @@ export class ResumableUploads {
       // Its bytes are stored already (and counted): over the quota now, it waits for room.
       const usage = await this.deps.store.storageLocationUsageForQuota(place.storageLocationId,
         (usage) => usage.quotaBytes != null && usage.retainedBytes > usage.quotaBytes);
-      if (usage.quotaBytes != null && usage.retainedBytes > usage.quotaBytes) throw new UploadError(NO_ROOM, 403);
+      if (usage.quotaBytes != null && usage.retainedBytes > usage.quotaBytes) throw new UploadError(NO_ROOM, 507);
     }
     return { upload, content: await fileUploadContent(this.deps.store.db, id) };
   }

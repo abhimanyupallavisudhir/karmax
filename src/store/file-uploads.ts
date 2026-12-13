@@ -7,11 +7,13 @@ import type { SqlDatabase } from './sql.js';
  * - `resumable_uploads`: one row per upload in progress: where it goes (the data
  *   resource, its repository, the path), what it declared (`size`), what
  *   arrived (`received`), up to where that is cut into stored blobs (`cut`;
- *   the bytes after it are one blob, `tailBlob`), when it expires, and the
- *   lease of the part being received (`busyBy`, `busyUntil`).
+ *   the bytes after it are one blob, `tailBlob`), the snapshot that keeps
+ *   those blobs from a prune (`anchor`), when it expires, and the lease of
+ *   the part being received (`busyBy`, `busyUntil`).
  * - `resumable_upload_parts`: per part received, the blob ids it cut (64 hex
- *   characters each, concatenated), so a 10 GB upload's ~10,000 ids are
- *   written once each, never rewritten.
+ *   characters each, concatenated) and the tree holding them in the anchor
+ *   (`tree`), so a 10 GB upload's ~10,000 ids are written once each, never
+ *   rewritten.
  *
  * Nothing here scans: reads go by id, by (principal, project), by
  * (repository, expiresAt), by (organizationId) or by expiresAt.
@@ -21,7 +23,7 @@ export const FILE_UPLOAD_TABLES = `
   CREATE TABLE IF NOT EXISTS resumable_uploads (
     id TEXT PRIMARY KEY, organizationId TEXT NOT NULL, projectId TEXT NOT NULL, principal TEXT NOT NULL,
     attachmentId TEXT NOT NULL, repository TEXT NOT NULL, path TEXT NOT NULL, view TEXT NOT NULL, metadata TEXT NOT NULL,
-    size INTEGER NOT NULL, received INTEGER NOT NULL, cut INTEGER NOT NULL, parts INTEGER NOT NULL, tailBlob TEXT,
+    size INTEGER NOT NULL, received INTEGER NOT NULL, cut INTEGER NOT NULL, parts INTEGER NOT NULL, tailBlob TEXT, anchor TEXT,
     madeAttachment INTEGER NOT NULL, createdAt INTEGER NOT NULL, updatedAt INTEGER NOT NULL, expiresAt INTEGER NOT NULL,
     busyBy TEXT, busyUntil INTEGER
   );
@@ -31,7 +33,7 @@ export const FILE_UPLOAD_TABLES = `
   CREATE INDEX IF NOT EXISTS idx_resumable_uploads_expires ON resumable_uploads(expiresAt);
   CREATE INDEX IF NOT EXISTS idx_resumable_uploads_attachment ON resumable_uploads(attachmentId);
   CREATE TABLE IF NOT EXISTS resumable_upload_parts (
-    uploadId TEXT NOT NULL, seq INTEGER NOT NULL, content TEXT NOT NULL,
+    uploadId TEXT NOT NULL, seq INTEGER NOT NULL, content TEXT NOT NULL, tree TEXT,
     PRIMARY KEY (uploadId, seq)
   );
 `;
@@ -64,6 +66,8 @@ export interface FileUploadRow {
   cut: number;
   parts: number;
   tailBlob?: string;
+  /** The snapshot naming every blob it stored so far (ResticResources.storeUploadPart): a prune keeps them. */
+  anchor?: string;
   /** This upload made its data resource (a large file kept as data in a repository's folder). */
   madeAttachment: boolean;
   createdAt: number;
@@ -82,13 +86,13 @@ function uploadFromRow(row: Row): FileUploadRow {
     id: String(row.id), organizationId: String(row.organizationId), projectId: String(row.projectId), principal: String(row.principal),
     attachmentId: String(row.attachmentId), repository: String(row.repository), path: String(row.path), view: String(row.view), metadata,
     size: Number(row.size), received: Number(row.received), cut: Number(row.cut), parts: Number(row.parts),
-    ...(row.tailBlob ? { tailBlob: String(row.tailBlob) } : {}), madeAttachment: Number(row.madeAttachment) === 1,
+    ...(row.tailBlob ? { tailBlob: String(row.tailBlob) } : {}), ...(row.anchor ? { anchor: String(row.anchor) } : {}), madeAttachment: Number(row.madeAttachment) === 1,
     createdAt: Number(row.createdAt), updatedAt: Number(row.updatedAt), expiresAt: Number(row.expiresAt),
     ...(row.busyBy ? { busyBy: String(row.busyBy) } : {}), ...(row.busyUntil != null ? { busyUntil: Number(row.busyUntil) } : {}),
   };
 }
 
-export async function insertFileUpload(db: SqlDatabase, upload: Omit<FileUploadRow, 'received' | 'cut' | 'parts' | 'tailBlob' | 'busyBy' | 'busyUntil'>): Promise<void> {
+export async function insertFileUpload(db: SqlDatabase, upload: Omit<FileUploadRow, 'received' | 'cut' | 'parts' | 'tailBlob' | 'anchor' | 'busyBy' | 'busyUntil'>): Promise<void> {
   await db.prepare(`INSERT INTO resumable_uploads (id, organizationId, projectId, principal, attachmentId, repository, path, view, metadata,
     size, received, cut, parts, tailBlob, madeAttachment, createdAt, updatedAt, expiresAt, busyBy, busyUntil)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, NULL, ?, ?, ?, ?, NULL, NULL)`).run(
@@ -118,11 +122,6 @@ export async function outstandingUploadBytes(db: SqlDatabase, organizationId: st
   const row = await db.prepare('SELECT SUM(size - received) AS n FROM resumable_uploads WHERE organizationId = ? AND expiresAt > ?')
     .get(organizationId, now) as Row | undefined;
   return Number(row?.n ?? 0);
-}
-
-/** Whether a repository holds parts of an upload still open (a prune would take them). */
-export async function repositoryHasOpenUploads(db: SqlDatabase, repository: string, now: number): Promise<boolean> {
-  return Boolean(await db.prepare('SELECT 1 AS open FROM resumable_uploads WHERE repository = ? AND expiresAt > ? LIMIT 1').get(repository, now));
 }
 
 /** Whether other uploads go into a data resource. */
@@ -155,19 +154,34 @@ export async function releaseFileUploadClaim(db: SqlDatabase, id: string, by: st
   await db.prepare('UPDATE resumable_uploads SET busyBy = NULL, busyUntil = NULL WHERE id = ? AND busyBy = ?').run(id, by);
 }
 
-/** Record a part (its cut blobs, the new tail) and let go of the lease, in one
- * transaction; false when the lease was lost meanwhile (nothing recorded). */
+/** Record a part (its cut blobs and their tree, the new tail and anchor) and
+ * let go of the lease, in one transaction. Returns the anchor it replaces
+ * (for upkeep to forget), or false when the lease was lost meanwhile (nothing recorded). */
 export async function recordFileUploadPart(db: SqlDatabase, part: { id: string; by: string; received: number; cut: number; tailBlob?: string;
-  content: readonly string[]; now: number; expiresAt: number }): Promise<boolean> {
+  content: readonly string[]; tree?: string; anchor: string; now: number; expiresAt: number }): Promise<{ replaced?: string } | false> {
   return db.transaction(async () => {
-    const upload = await db.prepare('SELECT parts FROM resumable_uploads WHERE id = ? AND busyBy = ?').get(part.id, part.by) as Row | undefined;
+    const upload = await db.prepare('SELECT parts, anchor FROM resumable_uploads WHERE id = ? AND busyBy = ?').get(part.id, part.by) as Row | undefined;
     if (!upload) return false;
     const seq = Number(upload.parts);
-    if (part.content.length) await db.prepare('INSERT INTO resumable_upload_parts (uploadId, seq, content) VALUES (?, ?, ?)').run(part.id, seq, part.content.join(''));
-    await db.prepare(`UPDATE resumable_uploads SET received = ?, cut = ?, tailBlob = ?, parts = ?, updatedAt = ?, expiresAt = ?, busyBy = NULL, busyUntil = NULL
-      WHERE id = ? AND busyBy = ?`).run(part.received, part.cut, part.tailBlob ?? null, part.content.length ? seq + 1 : seq, part.now, part.expiresAt, part.id, part.by);
-    return true;
+    const counted = part.content.length > 0;
+    if (counted) await db.prepare('INSERT INTO resumable_upload_parts (uploadId, seq, content, tree) VALUES (?, ?, ?, ?)')
+      .run(part.id, seq, part.content.join(''), part.tree ?? null);
+    await db.prepare(`UPDATE resumable_uploads SET received = ?, cut = ?, tailBlob = ?, anchor = ?, parts = ?, updatedAt = ?, expiresAt = ?, busyBy = NULL, busyUntil = NULL
+      WHERE id = ? AND busyBy = ?`).run(part.received, part.cut, part.tailBlob ?? null, part.anchor, counted ? seq + 1 : seq, part.now, part.expiresAt, part.id, part.by);
+    return upload.anchor ? { replaced: String(upload.anchor) } : {};
   });
+}
+
+/** The trees of the upload's parts, in order (each part's blobs, as the anchor holds them). */
+export async function fileUploadPartTrees(db: SqlDatabase, id: string): Promise<string[]> {
+  return (await db.prepare('SELECT tree FROM resumable_upload_parts WHERE uploadId = ? ORDER BY seq').all(id) as Row[])
+    .map((row) => String(row.tree ?? '')).filter(Boolean);
+}
+
+/** The anchors of a repository's uploads: snapshots no version names that upkeep must not forget. */
+export async function uploadAnchors(db: SqlDatabase, repository: string): Promise<Set<string>> {
+  return new Set((await db.prepare('SELECT anchor FROM resumable_uploads WHERE repository = ? AND anchor IS NOT NULL').all(repository) as Row[])
+    .map((row) => String(row.anchor)));
 }
 
 /** Every blob id the upload's parts cut, in order. */

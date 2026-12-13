@@ -24,7 +24,9 @@ import path from 'node:path';
 import { parseArgs } from 'node:util';
 
 const { values } = parseArgs({ options: { dir: { type: 'string' }, only: { type: 'string' }, out: { type: 'string' }, label: { type: 'string' },
-  verify: { type: 'string', default: '1' } } });
+  verify: { type: 'string', default: '1' },
+  // Another checkout to run the server from (to compare two versions of the server with the same client).
+  src: { type: 'string' } } });
 if (!values.dir) throw new Error('usage: bench-files-resumable-upload.ts --dir DIR [--only …] [--label name]');
 const dir = path.resolve(values.dir);
 const tmp = path.join(dir, 'server-tmp');
@@ -37,8 +39,9 @@ const wanted = (name: string) => !only || only.has(name);
 // ── the server, and what it holds ──────────────────────────────────────────
 interface Server { child: ChildProcess; url: string; projectId: string; token: string; files: string; objects: string }
 async function startServer(): Promise<Server> {
-  const child = spawn(process.execPath, ['--import', 'tsx', path.join(import.meta.dirname, 'bench-files-resumable-server.ts'), '--dir', dir],
-    { env: { ...process.env, TMPDIR: tmp, KARMAX_HOME: path.join(dir, 'karmax-home') }, stdio: ['ignore', 'pipe', 'inherit'] });
+  const root = values.src ? path.resolve(values.src) : path.join(import.meta.dirname, '..');
+  const child = spawn(process.execPath, ['--import', 'tsx', path.join(root, 'scripts', 'bench-files-resumable-server.ts'), '--dir', dir],
+    { cwd: root, env: { ...process.env, TMPDIR: tmp, KARMAX_HOME: path.join(dir, 'karmax-home') }, stdio: ['ignore', 'pipe', 'inherit'] });
   const line = await new Promise<string>((resolve, reject) => {
     let out = '';
     child.stdout!.on('data', (data) => { out += data; const at = out.indexOf('\n'); if (at >= 0) resolve(out.slice(0, at)); });
@@ -226,6 +229,24 @@ try {
       partS: run.value.partMs.map((ms) => round(ms / 1000, 2)), serverRssBaseMB: round(run.baseRss / 1e6), serverRssPeakMB: round(run.peakRss / 1e6),
       tempPeakBytes: run.peakTmp, storedBytes: stored, readBackSha256Matches: verified };
     log(`${name}: ${JSON.stringify(results[name])}`);
+  }
+  if (wanted('parts1m')) {
+    // What one part costs beyond its bytes (the lock, the index, the anchor): 64 parts of 1 MiB, one after another.
+    const size = 64 * MiB, seed = `parts-${Date.now()}`, where = `${server.files}/big/parts.bin`;
+    const location = await create(server, size, where);
+    const partMs: number[] = [];
+    const snapshotsBefore = bytesUnder(path.join(server.objects));
+    for (let at = 0; at < size; at += MiB) {
+      const started = performance.now();
+      const sent = await patch(server, location, seed, at, MiB);
+      if (sent.status !== 204) throw new Error(`part: ${sent.status} ${sent.text}`);
+      partMs.push(performance.now() - started);
+    }
+    const grown = bytesUnder(path.join(server.objects)) - snapshotsBefore;
+    await write(server, [{ op: 'write', path: where, upload: decodeURIComponent(location.split('/').pop()!) }]);
+    results.parts1m = { parts: partMs.length, partMs: stats(partMs.slice(2)), storedBytes: grown,
+      note: '1 MiB parts of a 64 MiB upload, sequential; stored = what the repository grew by while they arrived (data, trees, anchors, index)' };
+    log(`parts1m: ${JSON.stringify(results.parts1m)}`);
   }
   if (wanted('resume50')) {
     const size = 2 * GiB, seed = `resume-${Date.now()}`, where = `${server.files}/big/resume.bin`;

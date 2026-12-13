@@ -1,0 +1,23 @@
+{
+  "machine": {
+    "cpus": 8,
+    "cpu": "Intel(R) Xeon(R) Processor @ 2.60GHz",
+    "memoryGB": 8.3,
+    "node": "v22.16.0"
+  },
+  "at": "2026-12-13T20:31:11.422Z",
+  "dir": "/tmp/bench-anchor-b",
+  "results": {
+    "parts1m": {
+      "parts": 64,
+      "partMs": {
+        "median": 255.23418999999922,
+        "p90": 302.51069500000085,
+        "min": 223.15369700000156,
+        "max": 329.988754
+      },
+      "storedBytes": 140926741,
+      "note": "1 MiB parts of a 64 MiB upload, sequential; stored = what the repository grew by while they arrived (data, trees, anchors, index)"
+    }
+  }
+}

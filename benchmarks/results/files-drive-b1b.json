@@ -5,43 +5,43 @@
     "memoryGB": 8.3,
     "node": "v22.16.0"
   },
-  "at": "2026-12-13T10:36:23.256Z",
-  "dir": "/tmp/bench-b1b-b",
+  "at": "2026-12-13T20:33:13.427Z",
+  "dir": "/tmp/bench-anchor-a",
   "results": {
     "small10k": {
       "oneRequestMs": {
-        "median": 221.955496999999,
-        "p90": 229.35684800000126,
-        "min": 217.0998639999998,
-        "max": 233.67244299999948
+        "median": 218.20370800000092,
+        "p90": 221.6625980000008,
+        "min": 215.5328669999999,
+        "max": 223.05862799999886
       },
       "resumableMs": {
-        "median": 426.00597599999855,
-        "p90": 438.7218560000001,
-        "min": 421.7365910000008,
-        "max": 457.79311100000086
+        "median": 429.1088439999985,
+        "p90": 442.9755329999971,
+        "min": 425.01770000000033,
+        "max": 448.03436000000056
       },
       "runs": 20,
       "note": "warm (2 runs dropped); one request = POST uploads + POST changes; resumable = POST (create) + PATCH + POST changes"
     },
     "upload2g": {
       "bytes": 2147483648,
-      "createMs": 6,
-      "sendS": 22.82,
-      "writeMs": 218.9,
-      "totalS": 23.04,
-      "throughputMiBs": 88.9,
+      "createMs": 3.1,
+      "sendS": 21.78,
+      "writeMs": 219,
+      "totalS": 22,
+      "throughputMiBs": 93.1,
       "parts": 4,
       "partS": [
-        0.7,
-        2.69,
-        10.97,
-        8.46
+        0.66,
+        2.67,
+        10.56,
+        7.89
       ],
-      "serverRssBaseMB": 307.4,
-      "serverRssPeakMB": 609.9,
+      "serverRssBaseMB": 305.7,
+      "serverRssPeakMB": 650.3,
       "tempPeakBytes": 0,
-      "storedBytes": 2152266785,
+      "storedBytes": 2148202735,
       "readBackSha256Matches": true
     },
     "resume50": {
@@ -49,11 +49,11 @@
       "cutAtBytes": 1073741824,
       "keptBytes": 1073741824,
       "lostBytes": 0,
-      "offsetSettledMs": 65.6,
-      "firstHalfS": 10.71,
-      "resumeS": 11.51,
-      "totalS": 22.52,
-      "serverRssPeakMB": 593.3,
+      "offsetSettledMs": 60.2,
+      "firstHalfS": 10.64,
+      "resumeS": 10.82,
+      "totalS": 21.75,
+      "serverRssPeakMB": 694.5,
       "tempPeakBytes": 0,
       "readBackSha256Matches": true
     },
@@ -94,6 +94,17 @@
       "tempPeakBytes": 0,
       "storedBytes": 10747748839,
       "readBackSha256Matches": true
+    },
+    "parts1m": {
+      "parts": 64,
+      "partMs": {
+        "median": 245.11208199999965,
+        "p90": 287.134739000001,
+        "min": 220.59311300000263,
+        "max": 300.0678719999996
+      },
+      "storedBytes": 130629919,
+      "note": "1 MiB parts of a 64 MiB upload, sequential; stored = what the repository grew by while they arrived (data, trees, anchors, index)"
     }
   }
 }

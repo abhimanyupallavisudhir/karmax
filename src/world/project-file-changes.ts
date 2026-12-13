@@ -60,6 +60,11 @@ export type FileChange =
 
 export class FileConflictError extends Error {}
 
+/** The organization's storage quota is used up (HTTP 507, as every refusal for room: uploads, the repository server). */
+export class StorageQuotaError extends FileAccessError {
+  constructor() { super('Not enough storage: the organization’s storage quota is used up.'); this.name = 'StorageQuotaError'; }
+}
+
 /** A complete resumable upload: blobs of the repository of the data it was made for (wiki features/project-files § Resumable uploads). */
 export interface StoredUpload { attachmentId: string; content: string[]; size: number }
 
@@ -589,7 +594,7 @@ export class ProjectFileChanges {
           const message = `${mount.name}: ${error.message}`;
           throw error.kind === 'conflict' ? new FileConflictError(message) : error.kind === 'missing' ? new FileNotFoundError(message) : new FileAccessError(message);
         }
-        if (error instanceof RepositoryQuotaExceeded) throw new FileAccessError('Not enough storage: the organization’s storage quota is used up.');
+        if (error instanceof RepositoryQuotaExceeded) throw new StorageQuotaError();
         if (error instanceof RepositoryLocked) throw new FileConflictError(`${mount.name} is busy (being cleaned up): try again in a few minutes.`);
         if (error instanceof RepositoryLockLost) throw new FileConflictError(`${mount.name}: nothing was saved (its storage stopped answering): try again.`);
         if (!(error instanceof NativeWriteUnavailable)) throw error;

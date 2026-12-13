@@ -162,7 +162,7 @@ uploads into data, each part chunked into the repository as it arrives), over HT
 2 GiB 23.0 s (88.9 MiB/s) and 10 GiB 109.8 s (93.3 MiB/s) end to end, server memory +0.3 GB whatever the size, no
 temporary disk; a connection cut at 50 % kept every byte that arrived and resumed; the alternative (parts staged as
 objects, chunked at completion) took 14.1 s more after the last byte of 2 GiB and stored each byte twice.
-[At pramana size](files-drive-b1b-pramana.json): 10 KB 217 / 422 ms, 2 GiB 24.0 s (85.5 MiB/s). Wiki
+[At pramana size](files-drive-b1b-pramana.json): 10 KB 217 / 422 ms, 2 GiB 24.0 s (85.5 MiB/s). With anchor snapshots per part (lead's review): 10 KB 218 / 429 ms, 2 GiB 22.0 s (93.1 MiB/s), a 1 MiB part 245 ms against 255 ms on the commit before anchors ([before](files-drive-b1b-before-anchors.json)); the 10 GiB, staged and pramana runs predate anchors. Wiki
 `features/project-files` § Resumable uploads.
 
 ## Files listing (files-listing-*)

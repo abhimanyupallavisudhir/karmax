@@ -121,9 +121,9 @@ import { checkOfflinePins, OFFLINE_CHECK_MAX } from '../world/offline-files.js';
 import { filesTopLevelData } from '../world/data-disk.js';
 import { FileAccessError, FileNotFoundError, ManifestTooLargeError, ProjectFiles, projectRepositoryCredential, splitPath, topLevelOpen, type FileNode, type FileView, type OpenedFile } from '../world/project-files.js';
 import { attemptKey, filesViewOpens, linkedTaskView, listTaskBranchViews, projectTaskByKey, taskBranchView, taskViewLabel } from '../platform/task-branch-views.js';
-import { CHANGE_LIMITS, FileConflictError, ProjectFileChanges, type FileChange, type FileKeeping, type OfflineEditOrigin } from '../world/project-file-changes.js';
+import { CHANGE_LIMITS, FileConflictError, ProjectFileChanges, StorageQuotaError, type FileChange, type FileKeeping, type OfflineEditOrigin } from '../world/project-file-changes.js';
 import { ResumableUploads, UploadError } from '../world/resumable-uploads.js';
-import { deleteFileUpload } from '../store/file-uploads.js';
+import type { FileUploadRow } from '../store/file-uploads.js';
 import type { FileEdit } from '../world/restic-native/index.js';
 import { createFileShare, currentFileShare, projectFileShares, publicFileShare, publicFilesHtml, revokeFileShare, type FileShare } from './file-sharing.js';
 import { cliVersionOf, olderVersion } from '../domain/cli-version.js';
@@ -6655,7 +6655,9 @@ export class Gateway {
           res.writeHead(204);
           return void res.end();
         }
-        return this.resumableUploadRequest(req, res, method, projectId, id, principal);
+        // A part is a data write: whoever may no longer change the project's data is answered as a stranger is.
+        const writes = method === 'PATCH' ? (await this.authz.check(session.apiToken, 'project:settings:write', { projectId })).ok : true;
+        return this.resumableUploadRequest(req, res, method, projectId, id, writes ? principal : '');
       }
       // Where uploads are best kept: Git, data or a secret (the upload dialog's recommendation).
       const filePlan = p.match(/^\/api\/projects\/([^/]+)\/files\/plan$/);
@@ -6684,7 +6686,7 @@ export class Gateway {
         const body = await this.body(req, 16 * 1024 * 1024);
         const changes: FileChange[] = [];
         const used: string[] = [];
-        const resumable: string[] = [];
+        const resumable: FileUploadRow[] = [];
         const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-file-text-'));
         try {
           const list = Array.isArray(body.changes) ? body.changes : [];
@@ -6714,7 +6716,7 @@ export class Gateway {
             ? await changer.applyOffline(projectId, view, changes[0] as Extract<FileChange, { op: 'write' }>, origin, author, applyOptions)
             : await changer.apply(projectId, view, changes, author, applyOptions);
           // Resumable uploads written are used up (their blobs are the version's now).
-          for (const id of resumable) await deleteFileUpload(store.db, id, Date.now() + 60_000).catch(() => false);
+          for (const upload of resumable) await this.deps.resources?.usedUpload(upload).catch(() => undefined);
           // Each commit pushed, into the file activity log from its own diff (data versions wrote theirs with them).
           await this.recordFilesCommits(projectId, result.commits, activityActor(actorPrincipal(callerIdentity.actor)), via);
           await this.deps.authorization?.audit(actorPrincipal(callerIdentity.actor), 'files.change', `project:${projectId}`,
@@ -6723,7 +6725,7 @@ export class Gateway {
           return this.json(res, 200, result);
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error);
-          return this.json(res, error instanceof FileNotFoundError ? 404 : error instanceof FileConflictError ? 409
+          return this.json(res, error instanceof FileNotFoundError ? 404 : error instanceof FileConflictError ? 409 : error instanceof StorageQuotaError ? 507
             : error instanceof FileAccessError || error instanceof ResourceTooLargeError ? 403 : 502, { error: message });
         } finally {
           fs.rmSync(scratch, { recursive: true, force: true });
@@ -13928,7 +13930,7 @@ export class Gateway {
   /** One change of a batch as the request gave it: `write` takes an `upload`
    * id (or `text`), a paste from another view names it (`fromTask`/`fromBranch`/`fromDefault`). */
   private async fileChange(raw: any, projectId: string, session: Session, scratch: string, index: number, used: string[], principal: string,
-    resumable: string[] = []): Promise<FileChange | { error: string; status: number }> {
+    resumable: FileUploadRow[] = []): Promise<FileChange | { error: string; status: number }> {
     const op = raw?.op;
     const named = (value: unknown) => typeof value === 'string' && value.trim() ? value : undefined;
     if (op === 'write') {
@@ -13947,7 +13949,7 @@ export class Gateway {
       if (typeof raw.upload === 'string' && !this.fileUploads.has(raw.upload) && this.deps.resources) {
         try {
           const done = await this.resumableUploads().complete(raw.upload, principal, projectId);
-          resumable.push(raw.upload);
+          resumable.push(done.upload);
           return { op, path: where, source: '', stored: { attachmentId: done.upload.attachmentId, content: done.content, size: done.upload.size }, ...keeping };
         } catch (error) {
           if (error instanceof UploadError) return { error: error.message, status: error.status };

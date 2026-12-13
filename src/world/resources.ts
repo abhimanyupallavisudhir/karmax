@@ -42,7 +42,7 @@ import { CHUNK_BYTES, chunkObjectKey, openCompressed, openDeterministic, openRan
 import { REPOSITORY_ROUTE, RepositoryTokens, ResourceRepositoryServer, parseRepositoryName } from './resource-repository.js';
 import type { FileEdit } from './restic-native/index.js';
 import { UploadError } from './resumable-uploads.js';
-import { attachmentHasUploads, deleteFileUpload, expiredFileUploads, repositoryHasOpenUploads, type FileUploadRow } from '../store/file-uploads.js';
+import { attachmentHasUploads, deleteFileUpload, expiredFileUploads, type FileUploadRow } from '../store/file-uploads.js';
 import { NativeWriteUnavailable } from './native-write.js';
 import { RESTIC_ENGINE, ROOT_PART, ResticResources, isParted, isPartsCapture, partsTotals, resticRef, storedRef, validPartName, type Parts, type PartsCapture,
   type ChangeSet, type Repository, type ResticCapture, type ResticPlace, type ResticProgress } from './restic-engine.js';
@@ -1435,11 +1435,23 @@ export class ProjectResourceService {
     return { repository: repository.name, ...(repository.storageLocationId ? { storageLocationId: repository.storageLocationId } : {}) };
   }
 
-  /** One part of a resumable upload, stored as blobs of the data's repository (ResticResources.storeUploadPart). */
-  async storeUploadPart(attachmentId: string, tail: string | undefined, source: AsyncIterable<Uint8Array>, final: (size: number) => boolean)
-    : Promise<{ content: string[]; size: number; tail?: string; tailSize: number }> {
+  /** One part of a resumable upload, stored as blobs of the data's repository and anchored (ResticResources.storeUploadPart). */
+  async storeUploadPart(attachmentId: string, upload: { id: string; tail?: string; parts: string[] }, source: AsyncIterable<Uint8Array>,
+    final: (size: number) => boolean): Promise<{ content: string[]; size: number; tail?: string; tailSize: number; tree?: string; anchor: string }> {
     const attachment = await this.uploadAttachment(attachmentId);
-    return this.restic.storeUploadPart(await this.restic.current(attachment), tail, source, final, { quota: true });
+    return this.restic.storeUploadPart(await this.restic.current(attachment), upload, source, final, { quota: true });
+  }
+
+  /** Anchors an upload no longer needs (replaced by a newer one, or the upload is over): upkeep forgets them, and the next prune frees what only they held. */
+  async discardAnchors(repositoryName: string, anchors: string[]): Promise<void> {
+    const repository = await this.repositoryNamed(repositoryName);
+    if (repository && anchors.length) await this.restic.discard(repository, anchors);
+  }
+
+  /** A resumable upload a change wrote: its row goes, and its anchor (the version names its blobs now). */
+  async usedUpload(upload: FileUploadRow): Promise<void> {
+    if (!(await deleteFileUpload(this.store.db, upload.id, Date.now() + 60_000))) return;
+    if (upload.anchor) await this.discardAnchors(upload.repository, [upload.anchor]);
   }
 
   /** The data an upload goes into; removed in Settings meanwhile, the upload is over (410). */
@@ -1449,11 +1461,13 @@ export class ProjectResourceService {
     return attachment;
   }
 
-  /** Remove an upload (given up, or expired) unless a part is arriving: the
-   * next prune of its repository reclaims what it stored, and data it made
+  /** Remove an upload (given up, or expired) unless a part is arriving: its
+   * anchor is forgotten and the next prune of its repository reclaims what it stored, and data it made
    * that never got a version goes with it. False when a part is arriving. */
   async discardUpload(upload: FileUploadRow, now = Date.now()): Promise<boolean> {
     if (!(await deleteFileUpload(this.store.db, upload.id, now))) return false;
+    // Its anchor goes at upkeep's next forget, and what only it held at the prune after.
+    if (upload.anchor) await this.discardAnchors(upload.repository, [upload.anchor]);
     await this.store.kvSet(`restic-prune:${upload.repository}`, String(now));
     // Data made for uploads (a large file kept as data in a repository's folder) that none of them wrote into yet.
     const attachment = await this.store.getResourceAttachment(upload.attachmentId);
@@ -1506,10 +1520,9 @@ export class ProjectResourceService {
     for (const { key } of await this.store.kvEntries('restic-prune:')) {
       const repository = await this.repositoryNamed(key.slice('restic-prune:'.length));
       if (!repository) { await this.store.kvDelete(key); continue; }
-      // A save holding the repository makes this wait for the next run; so
-      // does an upload in progress, whose blobs no version names yet.
+      // A save holding the repository makes this wait for the next run. An
+      // upload in progress does not: its anchor snapshot keeps its blobs.
       if (await this.restic.saveInProgress(repository)) continue;
-      if (await repositoryHasOpenUploads(this.store.db, repository.name, Date.now())) continue;
       try { await this.restic.prune(repository); pruned++; }
       catch (error) { console.warn(`resource repository ${repository.name}: prune deferred: ${message(error)}`); }
     }
