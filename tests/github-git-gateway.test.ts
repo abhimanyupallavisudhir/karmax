@@ -12,6 +12,7 @@ import { GITHUB_GATEWAY_CONFIG, githubGatewayGitConfig, installGithubGateway } f
 import { fakeGithub } from './helpers/fake-github-git.js';
 
 const cleanups: Array<() => Promise<void> | void> = [];
+const pktHex = (length: number) => length.toString(16).padStart(4, '0');
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 
 const identity = { GIT_AUTHOR_NAME: 'Nadia', GIT_AUTHOR_EMAIL: 'nadia@example.com', GIT_COMMITTER_NAME: 'Nadia', GIT_COMMITTER_EMAIL: 'nadia@example.com' };
@@ -222,6 +223,106 @@ describe('Git in a world, through tavya\'s gateway', () => {
     expect(Date.now() - started).toBeLessThan(15_000);
     expect(status).toBe(504);
     expect(gateway.load().active).toBe(0);
+  }, 30_000);
+
+  it('reads a push\'s pkt-line lengths exactly as Git does, and its refs as bytes', async () => {
+    const { base } = await fixture();
+    const post = (body: Buffer) => new Promise<{ status: number; body: Buffer }>((resolve, reject) => {
+      const request = http.request(`${base}${GITHUB_GIT_ROUTE}acme/app.git/git-receive-pack`, { method: 'POST',
+        headers: { authorization: 'Bearer task-token', 'content-type': 'application/x-git-receive-pack-request' } }, (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk: Buffer) => chunks.push(chunk));
+        res.on('end', () => resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks) }));
+      });
+      request.on('error', reject);
+      request.end(body);
+    });
+    // Number.parseInt takes each of these (0, 0x4a, -0, 0 = a flush); Git takes none.
+    for (const length of ['0x00', ' 04a', '-000', '00zz']) {
+      const answer = await post(Buffer.from(`${length}${'a'.repeat(40)} ${'b'.repeat(40)} refs/heads/main\0report-status\n0000`, 'latin1'));
+      expect([length, answer.status, answer.body.toString()]).toEqual([length, 400, 'not a Git push: a bad pkt-line length\n']);
+    }
+    const command = (ref: Buffer, pad: number) => Buffer.concat([Buffer.from(`${'a'.repeat(40)} ${'b'.repeat(40)} `), ref,
+      Buffer.from(`\0report-status agent=${'g'.repeat(pad)}\n`)]);
+    // Upper-case hex digits are Git's too: the command is read (and refused, as main).
+    const main = command(Buffer.from('refs/heads/main'), 0);
+    const padded = command(Buffer.from('refs/heads/main'), 0xa0 - 4 - main.length);
+    const upper = await post(Buffer.concat([Buffer.from('00A0'), padded, Buffer.from('0000')]));
+    expect(upper.status).toBe(200);
+    expect(upper.body.toString('latin1')).toContain('ng refs/heads/main main is acme/app\'s default branch');
+    // A ref's bytes reach the check, and come back in its answer, unchanged.
+    const accented = Buffer.from('refs/heads/dévelop', 'utf8');
+    const line = command(accented, 1);
+    const answer = await post(Buffer.concat([Buffer.from(pktHex(line.length + 4)), line, Buffer.from('0000')]));
+    expect(answer.body.includes(Buffer.concat([Buffer.from('ng '), accented, Buffer.from(' pushing ')]))).toBe(true);
+  }, 30_000);
+
+  it('protects the branch GitHub advertises as HEAD when tavya has not recorded a default branch, and pushes no other branch when it advertises none', async () => {
+    const seen: Array<string | undefined> = [];
+    const { env, work, remotes } = await fixture({ decide: async (_token, owner, name) => ({ allow: { slug: `${owner}/${name}`,
+      upstreamToken: async () => 'ghs_app', needsDefaultBranch: true,
+      refusal: (update, context) => {
+        seen.push(context?.defaultBranch);
+        if (!context?.defaultBranch) return 'tavya could not learn the default branch';
+        return update.ref === `refs/heads/${context.defaultBranch}` ? 'the default branch changes only through tavya\'s landing' : undefined;
+      } } }) });
+    const clone = path.join(work('clone'), 'app');
+    await must(path.dirname(clone), ['clone', '-q', 'https://github.com/acme/app.git', clone], env);
+    fs.writeFileSync(path.join(clone, 'change.txt'), 'x\n');
+    await must(clone, ['add', '.'], env);
+    await must(clone, ['commit', '-qm', 'x'], env);
+    const main = await run(clone, ['push', 'origin', 'HEAD:main'], env);
+    expect(main.code).not.toBe(0);
+    expect(main.stderr).toContain('the default branch changes only through tavya\'s landing');
+    await must(clone, ['push', '-q', 'origin', 'HEAD:refs/heads/feature'], env);
+    expect(seen).toEqual(['main', 'main']);
+    // GitHub's HEAD names a branch that does not exist: it advertises none, and the push is refused.
+    await must(path.join(remotes, 'acme/app.git'), ['symbolic-ref', 'HEAD', 'refs/heads/nothing'], process.env);
+    const unknown = await run(clone, ['push', 'origin', 'HEAD:refs/heads/feature-2'], env);
+    expect(unknown.code).not.toBe(0);
+    expect(unknown.stderr).toContain('tavya could not learn the default branch');
+    expect(seen.at(-1)).toBeUndefined();
+  }, 60_000);
+
+  it('gives each task at most its share of the transfers, so one task cannot make the others wait', async () => {
+    const held: http.ServerResponse[] = [];
+    const upstream = await listen(http.createServer((req, res) => { req.resume(); req.on('end', () => held.push(res)); }));
+    const gateway = new GithubGitGateway({ upstream, maxTransfers: 3, maxTransfersPerTask: 1, maxQueuedPerTask: 1,
+      resources: () => ({ freeMemory: 8e9, freeDisk: 1e12 }),
+      decide: async (token, owner, name) => ({ allow: { slug: `${owner}/${name}`, holder: token, upstreamToken: async () => 'x' } }) });
+    const base = await listen(http.createServer((req, res) => void gateway.handle(req, res, (req.url ?? '').slice(GITHUB_GIT_ROUTE.length))));
+    const fetchAs = (token: string) => new Promise<{ status: number; text: string }>((resolve) => {
+      const request = http.request(`${base}${GITHUB_GIT_ROUTE}acme/app.git/git-upload-pack`, { method: 'POST',
+        headers: { authorization: `Bearer ${token}`, 'content-type': 'application/x-git-upload-pack-request' } }, (res) => {
+        let text = '';
+        res.on('data', (chunk: Buffer) => { text += chunk.toString(); });
+        res.on('end', () => resolve({ status: res.statusCode ?? 0, text }));
+      });
+      request.on('error', (error) => resolve({ status: -1, text: error.message }));
+      request.end('0000');
+    });
+    const until = async (condition: () => boolean) => {
+      for (let waited = 0; !condition(); waited += 10) {
+        if (waited > 10_000) throw new Error(`still ${JSON.stringify(gateway.load())}`);
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+    };
+    const a = [fetchAs('task-a'), fetchAs('task-a')];
+    await until(() => gateway.load().active === 1 && gateway.load().waiting === 1);
+    // A slot is free, but not for task-a: its own cap is reached, and so is its queue.
+    const third = await fetchAs('task-a');
+    expect(third.status).toBe(503);
+    expect(third.text).toContain('this task already has 1 Git transfers running and 1 waiting');
+    // Another task's fetch goes at once.
+    const b = fetchAs('task-b');
+    await until(() => gateway.load().active === 2);
+    expect(gateway.load()).toMatchObject({ active: 2, waiting: 1, maxPerTask: 1 });
+    const answer = setInterval(() => {
+      for (const res of held.splice(0)) { res.writeHead(200, { 'content-type': 'application/x-git-upload-pack-result' }); res.end('0000'); }
+    }, 10);
+    try { expect((await Promise.all([...a, b])).map((each) => each.status)).toEqual([200, 200, 200]); }
+    finally { clearInterval(answer); }
+    expect(gateway.load()).toMatchObject({ active: 0, waiting: 0 });
   }, 30_000);
 
   it('reads each ref\'s result from a push\'s answer, inside side-band or not', () => {

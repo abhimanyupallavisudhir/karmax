@@ -4,7 +4,7 @@ import { storeBackends } from './helpers/store-backends.js';
 import { GithubGitAccess, recordRepositoryCreator } from '../src/platform/github-git-access.js';
 import { PermissionRequests, exactCapability } from '../src/platform/permission-requests.js';
 import { capabilityPhrase, withoutCapabilities } from '../src/platform/capabilities.js';
-import type { GatewayDecision, GatewayGrant } from '../src/gateway/github-git-gateway.js';
+import { refBytes, type GatewayDecision, type GatewayGrant } from '../src/gateway/github-git-gateway.js';
 
 const ZERO = '0'.repeat(40), A = 'a'.repeat(40), B = 'b'.repeat(40);
 const update = (ref: string) => ({ ref, old: A, new: B });
@@ -22,9 +22,9 @@ describe.each(storeBackends)('who reaches which GitHub repository through tavya 
     const other = await store.createProject('Elsewhere', {}, organization.id);
     const connection = await store.upsertGitConnection({ organizationId: organization.id, provider: 'github',
       installationId: '9', accountLogin: 'acme', accountType: 'Organization' });
-    const repo = (name: string, id: string, isPrivate = true) => store.upsertRepository({ organizationId: organization.id, provider: 'github',
-      providerId: id, owner: 'acme', name, sshUrl: `git@github.com:acme/${name}.git`, defaultBranch: 'main', private: isPrivate,
-      gitConnectionId: connection.id });
+    const repo = (name: string, id: string, isPrivate = true, defaultBranch = 'main') => store.upsertRepository({
+      organizationId: organization.id, provider: 'github', providerId: id, owner: 'acme', name, sshUrl: `git@github.com:acme/${name}.git`,
+      defaultBranch, private: isPrivate, gitConnectionId: connection.id });
     const app = await repo('app', '11');
     const outside = await repo('outside', '12');
     const open_ = await repo('open-source', '13', false);
@@ -39,7 +39,7 @@ describe.each(storeBackends)('who reaches which GitHub repository through tavya 
       caller: async (bearer) => { const record = await tokens.verify(bearer); return record ? { record, apiToken: bearer } : undefined; },
       check: async (bearer, capability, scope) => (await tokens.check(bearer, capability, scope)).ok,
       githubToken: async (repository, level) => { minted.push(`${repository.name}:${level}`); return `ghs_${repository.name}_${level}`; } });
-    return { store, tokens, organization, project, task, app, outside, open: open_, token, access, minted };
+    return { store, tokens, organization, project, task, app, outside, open: open_, token, access, minted, repo };
   }
 
   it('reads its project\'s repository, and pushes there only its own branches: never main or the target, which land through Review', async () => {
@@ -93,6 +93,39 @@ describe.each(storeBackends)('who reaches which GitHub repository through tavya 
     const theirs = (await tokens.mint({ taskId: another.id, profileId: 'do', principal: 'user:owner', projectId: project.id,
       ceiling: ['project:read'], grantorCaps: ['project:read'] })).token;
     expect(await access.decide(theirs, 'acme', 'outside', 'git-receive-pack')).toMatchObject({ refuse: { status: 403 } });
+  });
+
+  it('fails closed when tavya has not recorded a repository\'s default branch: GitHub\'s advertised HEAD is protected, and with none only the task\'s own branches pass', async () => {
+    const { access, token, repo, store, task, project, organization } = await firm();
+    // The catalog records an unknown default branch as ''.
+    await repo('unknown', '14', true, '');
+    await new PermissionRequests(store, organization.id).grant({ taskId: task.id, projectId: project.id, role: 'do',
+      capabilities: [exactCapability('repository:write:acme/unknown')], by: 'user:owner' });
+    const push = allowed(await access.decide(await token(), 'acme', 'unknown', 'git-receive-pack'));
+    expect(push.needsDefaultBranch).toBe(true);
+    // GitHub named none (or could not be read): no branch but the task's own.
+    expect(push.refusal!(update('refs/heads/trunk'), {})).toContain('could not learn acme/unknown\'s default branch');
+    expect(push.refusal!(update('refs/heads/feature'))).toContain('could not learn');
+    expect(push.refusal!(update(`refs/heads/tavya/${task.id}`), {})).toBeUndefined();
+    expect(push.refusal!(update('refs/tags/v1'), {})).toBeUndefined();
+    // GitHub advertised HEAD → trunk: trunk lands only through Review, the rest is granted.
+    expect(push.refusal!(update('refs/heads/trunk'), { defaultBranch: 'trunk' })).toContain('changes only through tavya\'s landing');
+    expect(push.refusal!(update('refs/heads/feature'), { defaultBranch: 'trunk' })).toBeUndefined();
+    // A recorded default branch needs no advertisement.
+    expect(allowed(await access.decide(await token(), 'acme', 'app', 'git-receive-pack')).needsDefaultBranch).toBe(false);
+  });
+
+  it('compares a pushed ref byte for byte with the branches it protects, whatever their characters', async () => {
+    const { access, token, repo, store, task, project, organization } = await firm();
+    await repo('accents', '15', true, 'développement');
+    await new PermissionRequests(store, organization.id).grant({ taskId: task.id, projectId: project.id, role: 'do',
+      capabilities: [exactCapability('repository:write:acme/accents')], by: 'user:owner' });
+    const push = allowed(await access.decide(await token(), 'acme', 'accents', 'git-receive-pack'));
+    // The gateway hands refs over as their bytes (latin1), as Git sent them.
+    expect(push.refusal!(update(refBytes('refs/heads/développement')))).toBe('développement of acme/accents changes only through tavya\'s landing: finish with open_pr');
+    expect(push.refusal!(update(refBytes('refs/heads/développement-2')))).toBeUndefined();
+    // Another normalization of the same letters is another ref to Git, and to tavya.
+    expect(push.refusal!(update(refBytes('refs/heads/de\u0301veloppement')))).toBeUndefined();
   });
 
   it('reads a repository outside the catalog anonymously, pushes to none, and takes no unknown token', async () => {

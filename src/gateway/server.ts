@@ -138,6 +138,7 @@ import { DEFAULT_SHARING, normalizeSharing, sharingShows, widensSharing, type Ow
 import { TOOL_CAPABILITY, CAPABILITY_GROUPS, OWN_TASK_CAPABILITIES, ORGANIZATION_WIKI_WRITE_DENIED, allows, type Capability, type KnownCapability } from '../platform/capabilities.js';
 import { engineFor, type Decision, type Principal } from '../platform/authz/index.js';
 import { GITHUB_GIT_ROUTE, GithubGitGateway } from './github-git-gateway.js';
+import { serverWithRequestDeadline } from './request-deadline.js';
 import { GithubGitAccess, recordRepositoryCreator } from '../platform/github-git-access.js';
 import { GithubRest, GithubToolError } from '../platform/github-rest.js';
 import { PLATFORM_API_CATALOG } from '../platform/catalog.js';
@@ -1980,17 +1981,16 @@ export class Gateway {
     const port = await findFreePortFrom(preferredPort);
     const bindHost = process.env.KARMAX_HOST?.trim() || '127.0.0.1';
     this.operationalMetrics = new GatewayMetrics(this.deps.memory);
-    const server = http.createServer((req, res) => {
+    // Every request's body must arrive within Node's 5 minutes, but the Git
+    // gateway's: a push of several GB takes longer, and it times out a stalled
+    // transfer itself. Headers still have to arrive within headersTimeout.
+    const server = serverWithRequestDeadline((req, res) => {
       const finish = this.operationalMetrics!.begin(req.url ?? '/');
       res.once('finish', () => finish(res.statusCode));
       res.once('close', () => finish(res.writableFinished ? res.statusCode : 499));
       void this.handle(req, res).catch((e) => this.fail(res, e, req));
-    });
+    }, { exempt: (url) => url.startsWith(GITHUB_GIT_ROUTE) });
     this.server = server;
-    // A push or clone of several GB takes longer than Node's default 5 minutes
-    // for a whole request; the Git gateway times out a stalled transfer itself.
-    // Headers still have to arrive within headersTimeout.
-    server.requestTimeout = 0;
 
     // Two WebSocket endpoints, routed by path on upgrade:
     //  /ws          — the live event stream (SPEC §3.3 transport).

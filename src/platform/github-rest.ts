@@ -27,6 +27,7 @@
  * commits where it moves one.
  */
 import type { Repository } from '../domain/types.js';
+import { refBytes } from '../gateway/github-git-gateway.js';
 import type { Store } from '../store/db.js';
 import { askFor, notReachable, recordRepositoryCreator, repositoryCapability, type Caller, type GithubGitAccess, type Reach } from './github-git-access.js';
 
@@ -110,6 +111,13 @@ export class GithubRest {
     return { status: answer.status, body: trimmed(answer.body) };
   }
 
+  /** The default branch GitHub reports, for a repository tavya has none recorded for; undefined when it cannot say. */
+  private async githubDefaultBranch(repository: Repository): Promise<string | undefined> {
+    const answer = await this.deps.app!.repositoryCall(repository, 'GET', `/repos/${repository.owner}/${repository.name}`).catch(() => undefined);
+    const branch = (answer?.body as { default_branch?: unknown } | undefined)?.default_branch;
+    return answer?.status === 200 && typeof branch === 'string' && branch ? branch : undefined;
+  }
+
   /** Throws the refusal; returns the refs a write moves, for the audit. */
   private async decide(caller: Caller, reach: Reach, repository: Repository, kind: Kind, method: string, path: string, body: unknown):
     Promise<Array<{ ref: string; old?: string; new?: string }>> {
@@ -118,8 +126,11 @@ export class GithubRest {
       if (!await this.deps.access.allows(caller, capability)) throw new GithubToolError(403, ask(capability, what));
     };
     const readable = () => { if (!reach.read) throw new GithubToolError(403, askFor('Reading', slug, 'read')); };
-    const ref = (name: string, what = 'pushing') => {
-      const reason = reach.refusal(name);
+    // Names here are UTF-8 (JSON); the policy compares bytes, as Git applies them.
+    const ref = async (name: string, what = 'pushing') => {
+      const known = reach.needsDefaultBranch ? await this.githubDefaultBranch(repository) : undefined;
+      const context = known ? { defaultBranch: refBytes(known) } : {};
+      const reason = reach.refusal(refBytes(name), context);
       if (reason) throw new GithubToolError(403, `${what} ${name.replace(/^refs\/heads\//, '')}: ${reason}`);
     };
     const fields = body && typeof body === 'object' ? body as Record<string, unknown> : {};
@@ -137,18 +148,21 @@ export class GithubRest {
         const pull = await this.deps.app!.repositoryCall(repository, 'GET', `/repos/${slug}/pulls/${number}`);
         const base = (pull.body as { base?: { ref?: string; sha?: string } } | undefined)?.base;
         if (pull.status !== 200 || !base?.ref) throw new GithubToolError(pull.status === 200 ? 502 : pull.status, `GitHub has no pull request ${slug}#${number}`);
-        ref(`refs/heads/${base.ref}`, 'merging into');
+        await ref(`refs/heads/${base.ref}`, 'merging into');
         return [{ ref: `refs/heads/${base.ref}`, ...(base.sha ? { old: base.sha } : {}) }];
       }
       case 'refs': {
         const name = method === 'POST' ? String(fields.ref ?? '') : `refs/${decodeURIComponent(path.split('/git/refs/')[1] ?? '')}`;
         if (!/^refs\/\S+$/.test(name)) throw new GithubToolError(400, 'name the ref as refs/heads/<branch> or refs/tags/<tag>');
-        ref(name);
+        await ref(name);
         return [{ ref: name, ...(typeof fields.sha === 'string' ? { new: fields.sha } : {}) }];
       }
       case 'contents': {
-        const branch = typeof fields.branch === 'string' && fields.branch ? fields.branch : repository.defaultBranch;
-        ref(`refs/heads/${branch}`, 'committing to');
+        // No branch named: GitHub commits to its default branch, which must then be known.
+        const branch = typeof fields.branch === 'string' && fields.branch ? fields.branch
+          : repository.defaultBranch || await this.githubDefaultBranch(repository);
+        if (!branch) throw new GithubToolError(403, `tavya could not learn ${slug}'s default branch from GitHub: name the branch to commit to`);
+        await ref(`refs/heads/${branch}`, 'committing to');
         return [{ ref: `refs/heads/${branch}` }];
       }
       case 'settings': {

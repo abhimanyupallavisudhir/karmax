@@ -14,9 +14,14 @@
  * only its ref-update commands (the pkt-lines before the pack, usually a few
  * hundred bytes) are read before it is forwarded.
  *
- * The host is protected by a cap on concurrent transfers (the rest queue), a
- * refusal while memory or disk is low, and a timeout that fires only when no
- * byte has moved for a while, never after a fixed total time.
+ * The host is protected by a cap on concurrent transfers (the rest queue),
+ * a smaller cap per task (one task cannot take every turn), a refusal while
+ * memory or disk is low, and a timeout that fires only when no byte has moved
+ * for a while, never after a fixed total time.
+ *
+ * Refs are byte strings: a push's commands are decoded as latin1, so the name
+ * a refusal checks is byte for byte the name GitHub applies (`displayRef`
+ * shows one as UTF-8).
  */
 import fs from 'node:fs';
 import http from 'node:http';
@@ -28,6 +33,7 @@ import type { Readable } from 'node:stream';
 export const GITHUB_GIT_ROUTE = '/git/github/';
 
 export type GitService = 'git-upload-pack' | 'git-receive-pack';
+/** `ref` is the name's bytes as latin1 (see `displayRef`). */
 export interface RefUpdate { ref: string; old: string; new: string }
 export interface RefResult extends RefUpdate { result: 'ok' | 'refused' | 'failed' | 'unknown'; reason?: string }
 
@@ -47,10 +53,16 @@ export interface TransferOutcome {
 export interface GatewayGrant {
   /** `owner/name`, as GitHub serves it. */
   slug: string;
+  /** Whose transfers these are (a task), for the per-task cap. */
+  holder?: string;
   /** The credential GitHub gets; none reads a public repository anonymously. */
   upstreamToken?: () => Promise<string>;
-  /** Why the push may not update this ref; undefined when it may. */
-  refusal?(update: RefUpdate): string | undefined;
+  /** tavya does not know the repository's default branch: before a push the
+   * gateway reads it from GitHub's advertisement and hands it to `refusal`. */
+  needsDefaultBranch?: boolean;
+  /** Why the push may not update this ref; undefined when it may.
+   * `defaultBranch` (bytes, as `ref`) is what GitHub advertised, when asked for. */
+  refusal?(update: RefUpdate, context?: { defaultBranch?: string }): string | undefined;
   /** Called once a transfer (not an advertisement) has ended. */
   done?(outcome: TransferOutcome): void | Promise<void>;
 }
@@ -63,6 +75,10 @@ export interface GithubGitGatewayOptions {
   upstream?: string;
   /** Transfers at once on this server; the rest wait their turn. */
   maxTransfers?: number;
+  /** Transfers at once of one task (`GatewayGrant.holder`), so one task cannot take every turn. */
+  maxTransfersPerTask?: number;
+  /** Transfers of one task that may wait for a turn. */
+  maxQueuedPerTask?: number;
   /** Transfers that may wait for a turn; beyond them a request is refused. */
   maxQueued?: number;
   /** How long a transfer may wait for its turn. */
@@ -83,6 +99,8 @@ const envNumber = (name: string, fallback: number) => {
   return Number.isFinite(value) && value > 0 ? value : fallback;
 };
 
+/** Git's largest pkt-line (LARGE_PACKET_MAX). */
+const MAX_PKT_LINE = 65520;
 /** The ref-update commands of a push are short; anything longer is not one. */
 const MAX_COMMAND_BYTES = 4 * 1024 * 1024;
 /** A refused push's body is read and dropped up to this, so Git sees the
@@ -96,9 +114,17 @@ export class GatewayError extends Error {
   constructor(readonly status: number, message: string) { super(message); }
 }
 
+/** A ref's bytes (as `RefUpdate.ref` holds them) shown as UTF-8. */
+export const displayRef = (ref: string) => Buffer.from(ref, 'latin1').toString('utf8');
+/** A name as `RefUpdate.ref` holds it: its UTF-8 bytes as latin1. */
+export const refBytes = (name: string) => Buffer.from(name, 'utf8').toString('latin1');
+
+interface Waiter { holder: string; grant: () => void; timer: NodeJS.Timeout }
+
 export class GithubGitGateway {
   private active = 0;
-  private waiting: Array<{ grant: () => void; timer: NodeJS.Timeout }> = [];
+  private activeBy = new Map<string, number>();
+  private waiting: Waiter[] = [];
   private readonly upstream: URL;
   private readonly agent: http.Agent;
 
@@ -109,13 +135,15 @@ export class GithubGitGateway {
   }
 
   private get maxTransfers() { return this.options.maxTransfers ?? envNumber('KARMAX_GIT_GATEWAY_TRANSFERS', 4); }
+  private get maxPerTask() { return this.options.maxTransfersPerTask ?? envNumber('KARMAX_GIT_GATEWAY_TASK_TRANSFERS', 2); }
+  private get maxQueuedPerTask() { return this.options.maxQueuedPerTask ?? envNumber('KARMAX_GIT_GATEWAY_TASK_QUEUE', 8); }
   private get maxQueued() { return this.options.maxQueued ?? envNumber('KARMAX_GIT_GATEWAY_QUEUE', 32); }
   private get queueWaitMs() { return this.options.queueWaitMs ?? envNumber('KARMAX_GIT_GATEWAY_QUEUE_WAIT_MS', 15 * 60_000); }
   private get stallMs() { return this.options.stallMs ?? envNumber('KARMAX_GIT_GATEWAY_STALL_MS', 15 * 60_000); }
 
   /** Transfers moving now and waiting for a turn (Installation → Service limits). */
-  load(): { active: number; waiting: number; max: number } {
-    return { active: this.active, waiting: this.waiting.length, max: this.maxTransfers };
+  load(): { active: number; waiting: number; max: number; maxPerTask: number } {
+    return { active: this.active, waiting: this.waiting.length, max: this.maxTransfers, maxPerTask: this.maxPerTask };
   }
 
   /** `<owner>/<name>[.git]/(info/refs|git-upload-pack|git-receive-pack)`. */
@@ -166,7 +194,7 @@ export class GithubGitGateway {
     const counted = { bytesIn: 0, bytesOut: 0 };
     let refs: RefResult[] | undefined;
     let error: string | undefined;
-    const release = await this.turn();
+    const release = await this.turn(grant.holder ?? 'anonymous');
     try {
       this.roomOrRefuse();
       if (service === 'git-upload-pack') await this.fetch(req, res, grant, counted);
@@ -204,7 +232,8 @@ export class GithubGitGateway {
     const body: Readable = encoding === 'gzip' ? req.pipe(zlib.createGunzip()) : req;
     const { commands, head } = await readCommands(body);
     counted.bytesIn += head.length;
-    const refusals = commands.map((command) => ({ command, reason: grant.refusal?.(command.update) }));
+    const context = grant.needsDefaultBranch && commands.length ? { defaultBranch: await this.advertisedDefaultBranch(grant, req) } : {};
+    const refusals = commands.map((command) => ({ command, reason: grant.refusal?.(command.update, context) }));
     if (refusals.some((each) => each.reason)) {
       const first = refusals.find((each) => each.reason)!.reason!;
       const results: RefResult[] = refusals.map(({ command, reason }) => ({ ...command.update, result: 'refused',
@@ -239,10 +268,11 @@ export class GithubGitGateway {
 
   /** The request to GitHub for one repository's endpoint, authorized as `grant` says. */
   private async request(grant: GatewayGrant, method: 'GET' | 'POST', endpoint: string, from: http.IncomingMessage, service: GitService,
-    options: { uncompressed?: boolean } = {}): Promise<{ request: http.ClientRequest }> {
+    options: { uncompressed?: boolean; own?: boolean } = {}): Promise<{ request: http.ClientRequest }> {
     const target = new URL(`${this.upstream.pathname.replace(/\/$/, '')}/${grant.slug}.git/${endpoint}`, this.upstream);
     const headers: Record<string, string> = { 'user-agent': String(from.headers['user-agent'] ?? 'git/2 (tavya)') };
-    for (const name of ['accept', 'content-type', 'git-protocol', 'accept-encoding'])
+    // The gateway's own request (`own`) takes none of the client's: it reads protocol v0.
+    if (!options.own) for (const name of ['accept', 'content-type', 'git-protocol', 'accept-encoding'])
       if (from.headers[name]) headers[name] = String(from.headers[name]);
     if (method === 'POST') {
       headers['content-type'] = `application/x-${service}-request`;
@@ -258,6 +288,29 @@ export class GithubGitGateway {
     return { request };
   }
 
+  /** The branch GitHub's HEAD names (`symref=HEAD:refs/heads/<branch>` in
+   * upload-pack's v0 advertisement), as bytes; undefined when it names none
+   * (an empty repository) or GitHub cannot be read: the caller then refuses. */
+  private async advertisedDefaultBranch(grant: GatewayGrant, from: http.IncomingMessage): Promise<string | undefined> {
+    try {
+      const upstream = await this.request(grant, 'GET', 'info/refs?service=git-upload-pack', from, 'git-upload-pack', { own: true });
+      const answer = await response(upstream.request, () => upstream.request.end());
+      if (answer.statusCode !== 200) { answer.resume(); return undefined; }
+      let text = '';
+      for await (const chunk of answer as AsyncIterable<Buffer>) {
+        text += chunk.toString('latin1');
+        // The first ref line carries the capabilities; it ends with a newline.
+        const first = /\0([^\n]*)\n/.exec(text);
+        if (first || text.length > MAX_PKT_LINE * 2) {
+          answer.destroy();
+          const symref = first ? /(?:^| )symref=HEAD:refs\/heads\/([^\x00-\x20\x7f]+)/.exec(first[1]!) : null;
+          return symref?.[1];
+        }
+      }
+      return undefined;
+    } catch { return undefined; }
+  }
+
   /** Destroys every stream when no byte has moved for `stallMs`. */
   private stallGuard(streams: Array<{ destroy(error?: Error): unknown }>) {
     let last = Date.now();
@@ -271,22 +324,29 @@ export class GithubGitGateway {
     return { moved: () => { last = Date.now(); }, stop: () => clearInterval(timer) };
   }
 
-  /** A turn among the server's transfers; resolves with its release. */
-  private turn(): Promise<() => void> {
+  /** A turn among the server's transfers, at most `maxPerTask` of them the
+   * holder's; resolves with its release. Waiters are served in order, skipping
+   * those whose holder is at its cap. */
+  private turn(holder: string): Promise<() => void> {
     let released = false;
     const release = () => {
       if (released) return;
       released = true;
       this.active--;
-      const next = this.waiting.shift();
-      if (next) { clearTimeout(next.timer); next.grant(); }
+      const left = (this.activeBy.get(holder) ?? 1) - 1;
+      if (left > 0) this.activeBy.set(holder, left); else this.activeBy.delete(holder);
+      this.serveWaiting();
     };
-    if (this.active < this.maxTransfers) { this.active++; return Promise.resolve(release); }
+    const take = () => { this.active++; this.activeBy.set(holder, (this.activeBy.get(holder) ?? 0) + 1); };
+    if (this.active < this.maxTransfers && (this.activeBy.get(holder) ?? 0) < this.maxPerTask) { take(); return Promise.resolve(release); }
     if (this.waiting.length >= this.maxQueued)
       return Promise.reject(new GatewayError(503, `tavya's Git gateway is busy (${this.active} transfers, ${this.waiting.length} waiting); try again in a few minutes`));
+    if (this.waiting.filter((each) => each.holder === holder).length >= this.maxQueuedPerTask)
+      return Promise.reject(new GatewayError(503, `this task already has ${this.maxPerTask} Git transfers running and ${this.maxQueuedPerTask} waiting; try again when they finish`));
     return new Promise((resolve, reject) => {
-      const entry = {
-        grant: () => { this.active++; resolve(release); },
+      const entry: Waiter = {
+        holder,
+        grant: () => { take(); resolve(release); },
         timer: setTimeout(() => {
           this.waiting = this.waiting.filter((each) => each !== entry);
           reject(new GatewayError(503, `tavya's Git gateway stayed busy for ${Math.round(this.queueWaitMs / 60_000)} min; try again later`));
@@ -295,6 +355,16 @@ export class GithubGitGateway {
       entry.timer.unref();
       this.waiting.push(entry);
     });
+  }
+
+  private serveWaiting(): void {
+    while (this.active < this.maxTransfers) {
+      const index = this.waiting.findIndex((each) => (this.activeBy.get(each.holder) ?? 0) < this.maxPerTask);
+      if (index < 0) return;
+      const [next] = this.waiting.splice(index, 1);
+      clearTimeout(next!.timer);
+      next!.grant();
+    }
   }
 
   private roomOrRefuse(): void {
@@ -371,16 +441,17 @@ async function readCommands(body: Readable): Promise<{ commands: Command[]; head
   const commands: Command[] = [];
   const parse = (): boolean => {
     while (buffered.length - offset >= 4) {
-      const length = Number.parseInt(buffered.subarray(offset, offset + 4).toString('latin1'), 16);
-      if (!Number.isFinite(length) || (length > 0 && length < 4)) throw new GatewayError(400, 'not a Git push');
+      const length = pktLength(buffered, offset);
       if (length === 0) { offset += 4; return true; }
       if (buffered.length - offset < length) return false;
-      const line = buffered.subarray(offset + 4, offset + length).toString('utf8').replace(/\n$/, '');
+      // Bytes, not UTF-8: the ref checked is the ref GitHub applies.
+      const line = buffered.subarray(offset + 4, offset + length).toString('latin1').replace(/\n$/, '');
       offset += length;
       if (line.startsWith('shallow ')) continue;
       if (line.startsWith('push-cert')) throw new GatewayError(400, 'signed pushes are not taken through tavya');
       const [text, caps] = line.split('\0');
-      const match = /^([0-9a-f]{40}|[0-9a-f]{64}) ([0-9a-f]{40}|[0-9a-f]{64}) (refs\/\S+)$/.exec(text ?? '');
+      // Git refuses control characters and spaces in ref names (check-ref-format).
+      const match = /^([0-9a-f]{40}|[0-9a-f]{64}) ([0-9a-f]{40}|[0-9a-f]{64}) (refs\/[^\x00-\x20\x7f]+)$/.exec(text ?? '');
       if (!match) throw new GatewayError(400, 'not a Git push');
       commands.push({ update: { old: match[1]!, new: match[2]!, ref: match[3]! }, capabilities: caps ? caps.trim().split(/\s+/) : [] });
     }
@@ -408,6 +479,16 @@ async function readCommands(body: Readable): Promise<{ commands: Command[]; head
   });
 }
 
+/** A pkt-line's length, parsed as Git does: exactly four hex digits; 0 is a
+ * flush, 1–3 are not lines a push sends, nor is anything over LARGE_PACKET_MAX. */
+export function pktLength(buffer: Buffer, offset = 0): number {
+  const text = buffer.toString('latin1', offset, offset + 4);
+  if (!/^[0-9a-fA-F]{4}$/.test(text)) throw new GatewayError(400, 'not a Git push: a bad pkt-line length');
+  const length = Number.parseInt(text, 16);
+  if ((length > 0 && length < 4) || length > MAX_PKT_LINE) throw new GatewayError(400, 'not a Git push: a bad pkt-line length');
+  return length;
+}
+
 const pkt = (payload: Buffer | string): Buffer => {
   const data = Buffer.isBuffer(payload) ? payload : Buffer.from(payload, 'utf8');
   return Buffer.concat([Buffer.from((data.length + 4).toString(16).padStart(4, '0'), 'latin1'), data]);
@@ -433,7 +514,8 @@ async function refusePush(body: Readable, res: http.ServerResponse, capabilities
     body.resume();
   });
   const report = Buffer.concat([pkt('unpack ok\n'),
-    ...results.map((result) => pkt(`ng ${result.ref} ${(result.reason ?? 'refused').replace(/\s+/g, ' ').slice(0, 900)}\n`)), Buffer.from('0000')]);
+    ...results.map((result) => pkt(Buffer.concat([Buffer.from(`ng ${result.ref} `, 'latin1'),
+      Buffer.from(`${(result.reason ?? 'refused').replace(/\s+/g, ' ').slice(0, 900)}\n`, 'utf8')]))), Buffer.from('0000')]);
   const sideband = capabilities.includes('side-band-64k') || capabilities.includes('side-band');
   const reports = capabilities.includes('report-status') || capabilities.includes('report-status-v2');
   const lines = `tavya: ${message}`.match(/.{1,900}/g) ?? [];

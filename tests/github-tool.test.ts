@@ -41,6 +41,7 @@ async function firm(caps: string[] = ['project:read', 'task:git:publish', 'repos
       calls.push({ method, path: requestPath, ...(body !== undefined ? { body } : {}) });
       if (/\/pulls\/\d+$/.test(requestPath)) return { status: 200, body: { number: 5, base: { ref: requestPath.includes('/own/') ? 'main' : 'main', sha: 'a'.repeat(40) } } };
       if (requestPath.endsWith('/pulls/7')) return { status: 200, body: { base: { ref: 'feature' } } };
+      if (requestPath === '/repos/acme/trunked') return { status: 200, body: { default_branch: 'trunk' } };
       return { status: method === 'POST' ? 201 : 200, body: { ok: true, items: method === 'GET' ? [1, 2] : undefined } };
     },
     createRepository: async (connectionId, userId, input) => {
@@ -118,6 +119,24 @@ describe('the github tool', () => {
     expect(calls.filter((call) => call.method !== 'GET').map((call) => `${call.method} ${call.path}`))
       .toEqual(['PUT /repos/acme/own/pulls/5/merge', 'PATCH /repos/acme/own', 'PUT /repos/acme/own/topics']);
     void token;
+  });
+
+  it('learns a default branch tavya has not recorded from GitHub, and changes no branch but the task\'s own when GitHub cannot say', async () => {
+    const { refused, store, tokens, task, project, organization, connection } = await firm();
+    for (const [name, id] of [['trunked', '21'], ['unrecorded', '22']] as const)
+      await store.upsertRepository({ organizationId: organization.id, provider: 'github', providerId: id, owner: 'acme', name,
+        sshUrl: `git@github.com:acme/${name}.git`, defaultBranch: '', private: true, gitConnectionId: connection.id });
+    const caps = ['project:read', 'github:pulls:write', 'repository:write:acme/trunked', 'repository:write:acme/unrecorded'];
+    const writer = (await tokens.mint({ taskId: task.id, profileId: 'do', role: 'do', principal: 'user:owner', projectId: project.id, ceiling: caps, grantorCaps: caps })).token;
+    const branch = (repo: string, ref: string) => refused({ method: 'POST', path: `/repos/acme/${repo}/git/refs`, body: { ref, sha: 'b'.repeat(40) } }, writer);
+    expect(await branch('trunked', 'refs/heads/trunk')).toContain('trunk of acme/trunked changes only through tavya\'s landing');
+    expect(await branch('trunked', 'refs/heads/feature')).toBe('allowed');
+    expect(await refused({ method: 'PUT', path: '/repos/acme/trunked/contents/README.md', body: { message: 'x', content: '' } }, writer))
+      .toContain('changes only through tavya\'s landing');
+    expect(await branch('unrecorded', 'refs/heads/feature')).toContain('could not learn acme/unrecorded\'s default branch');
+    expect(await branch('unrecorded', `refs/heads/tavya/${task.id}`)).toBe('allowed');
+    expect(await refused({ method: 'PUT', path: '/repos/acme/unrecorded/contents/README.md', body: { message: 'x', content: '' } }, writer))
+      .toContain('could not learn acme/unrecorded\'s default branch');
   });
 
   it('creates a private repository through tavya, as the task\'s own; a public one needs github:admin', async () => {
