@@ -5594,6 +5594,21 @@ input.toggle:disabled { opacity:.45; cursor:not-allowed; }
 .files-tray-detail:empty { display: none; }
 .files-tray-list { margin: 6px 0 0; padding: 0; list-style: none; max-height: 120px; overflow-y: auto; font-family: var(--font-mono); font-size: var(--fs-11); }
 .files-tray-list li { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.files-tray-list li:has(.info-dot) { display: flex; align-items: center; gap: 4px; }
+.files-tray-list li > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+/* A big file's own row (a resumable upload): name, % or state, pause; a thin bar under it. */
+.files-tray-files { margin: 6px 0 0; padding: 0; list-style: none; max-height: 132px; overflow-y: auto; font-size: var(--fs-12); }
+.files-tray-file { display: grid; grid-template-columns: minmax(0, 1fr) auto 22px; align-items: center; column-gap: 6px; padding: 2px 0; }
+.files-tray-file-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.files-tray-file-state { color: var(--ink-3); font-variant-numeric: tabular-nums; }
+.files-tray-file.waiting .files-tray-file-state { color: var(--working); }
+.files-tray-file-pause { display: inline-grid; place-items: center; width: 22px; height: 22px; padding: 0; border: 0; border-radius: 5px;
+  background: transparent; color: var(--ink-3); cursor: pointer; }
+.files-tray-file-pause:hover, .files-tray-file-pause:focus-visible { background: var(--surface-2); color: var(--ink); }
+.files-tray-file-bar { grid-column: 1 / -1; height: 2px; margin-top: 3px; overflow: hidden; border-radius: 1px; background: color-mix(in srgb, var(--accent) 16%, transparent); }
+.files-tray-file-bar > span { display: block; height: 100%; width: 0; background: var(--accent); transition: width .25s ease; }
+.files-tray-file.waiting .files-tray-file-bar > span { background: var(--ink-3); }
+.files-tray-action { flex: none; margin: -4px 0; }
 @media (prefers-reduced-motion: reduce) { .files-tray-bar.indeterminate > span { animation-duration: 3s; } }
 .files-upload-dialog { width: min(640px, calc(100vw - 32px)); }
 .files-upload-form h2 { margin: 0 0 12px; font-size: var(--fs-16, 16px); overflow-wrap: anywhere; }
