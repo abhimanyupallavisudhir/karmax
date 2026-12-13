@@ -74,7 +74,7 @@ describe.skipIf(!sshdAvailable)('Fly.io worlds (fake Machines API, real sshd)', 
     stamp = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'vm-stamp-')), 'provisioned');
     provider = new VmWorldProvider(new FlyDriver(fly.fetch, 10, { image: async () => 'ghcr.io/owner/karmax-vm:v1' }), async () => connection(fly.token), undefined, {
       socket: fly.socket, user: os.userInfo().username, home: fly.home,
-      provision: { stamp, script: `echo provisioned > ${stamp}`, sudo: false },
+      provision: { stamp, script: `echo provisioned > ${stamp}`, sudo: false }, bootMarker: null,
     });
   });
   afterEach(async () => { await fly.close(); });
@@ -173,7 +173,7 @@ describe.skipIf(!sshdAvailable)('Fly.io worlds (fake Machines API, real sshd)', 
 
   it('deletes everything it made when provisioning fails', async () => {
     const failing = new VmWorldProvider(new FlyDriver(fly.fetch, 10), async () => connection(fly.token), undefined, {
-      socket: fly.socket, user: os.userInfo().username, home: fly.home, provision: { stamp, script: 'echo broken >&2; exit 3', sudo: false } });
+      socket: fly.socket, user: os.userInfo().username, home: fly.home, provision: { stamp, script: 'echo broken >&2; exit 3', sudo: false }, bootMarker: null });
     await expect(failing.create({ taskId: 'task_fail', base: 'main', generation: 1 })).rejects.toThrow(/provisioning the Fly.io machine failed: the script exited with status 3:\nbroken/);
     expect(fly.apps.size).toBe(0);
   });
@@ -235,7 +235,7 @@ describe.skipIf(!sshdAvailable)('Fly.io worlds whose machine stops or hangs unde
   const vm = (extra: ConstructorParameters<typeof VmWorldProvider>[3] = {}) =>
     new VmWorldProvider(new FlyDriver(fly.fetch, 10, { image: async () => 'ghcr.io/owner/karmax-vm:v1' }), async () => connection(fly.token), undefined, {
       socket: fly.socket, user: os.userInfo().username, home: fly.home,
-      provision: { stamp, script: `echo provisioned > ${stamp}`, sudo: false },
+      provision: { stamp, script: `echo provisioned > ${stamp}`, sudo: false }, bootMarker: null,
       connectTimeoutMs: 1_000, reconnectDelaysMs: [50, 50, 50], ...extra,
     });
   const machine = () => [...fly.machines.values()][0]!;

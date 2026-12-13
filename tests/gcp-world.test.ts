@@ -64,7 +64,7 @@ describe.skipIf(!sshdAvailable)('Google Cloud worlds (fake Compute Engine, real 
     ledger = new Map();
     provider = new VmWorldProvider(driver, async () => connection(gcp.key), undefined, {
       socket: gcp.socket, user: os.userInfo().username, home: gcp.home,
-      provision: { stamp, script: `echo provisioned > ${stamp}`, sudo: false },
+      provision: { stamp, script: `echo provisioned > ${stamp}`, sudo: false }, bootMarker: null,
       ledger: {
         kvEntries: async (prefix) => [...ledger].filter(([key]) => key.startsWith(prefix)).map(([key, value]) => ({ key, value })),
         kvSet: (key, value) => { ledger.set(key, value); },

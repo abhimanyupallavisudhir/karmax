@@ -131,7 +131,7 @@ describe.skipIf(!sshdAvailable)('Agent37 worlds (fake Sandbox API, real tunnel a
     stamp = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'vm-stamp-')), 'provisioned');
     provider = new VmWorldProvider(new Agent37Driver(agent37.options()), async () => connection(agent37.token), undefined, {
       user: os.userInfo().username, home: agent37.home, reconnectDelaysMs: [10, 10], connectTimeoutMs: 5_000,
-      provision: { stamp, script: `echo provisioned > ${stamp}`, sudo: false },
+      provision: { stamp, script: `echo provisioned > ${stamp}`, sudo: false }, bootMarker: null,
     });
   });
   afterEach(async () => { await agent37.close(); });
@@ -218,7 +218,7 @@ describe.skipIf(!sshdAvailable)('Agent37 worlds (fake Sandbox API, real tunnel a
     const handle = world.handle as WorldHandle;
     const fresh = new VmWorldProvider(new Agent37Driver(agent37.options()), async () => connection(agent37.token), undefined, {
       user: os.userInfo().username, home: agent37.home, reconnectDelaysMs: [10, 10], connectTimeoutMs: 5_000,
-      provision: { stamp, script: 'true', sudo: false },
+      provision: { stamp, script: 'true', sudo: false }, bootMarker: null,
     });
     agent37.killMachineSshd();
     const reopened = await fresh.open(handle);
@@ -260,7 +260,7 @@ describe.skipIf(!sshdAvailable)('Agent37 worlds (fake Sandbox API, real tunnel a
   it('deletes the instance when booting it fails', async () => {
     const driver = new Agent37Driver({ ...agent37.options(), bootScript: () => 'echo no sshd here >&2; exit 3' });
     const failing = new VmWorldProvider(driver, async () => connection(agent37.token), undefined, {
-      user: os.userInfo().username, home: agent37.home, provision: { stamp, script: 'true', sudo: false } });
+      user: os.userInfo().username, home: agent37.home, provision: { stamp, script: 'true', sudo: false }, bootMarker: null });
     await expect(failing.create({ taskId: 'task_boot', base: 'main', generation: 1, organizationId: 'org_a' }))
       .rejects.toThrow(/booting the Agent37 machine failed \(status 1\): no sshd here/);
     expect([...agent37.instances.values()].map((instance) => instance.status)).toEqual(['deleted']);
@@ -270,7 +270,7 @@ describe.skipIf(!sshdAvailable)('Agent37 worlds (fake Sandbox API, real tunnel a
     const world = await provider.create({ taskId: 'task_key', base: 'main', generation: 1, organizationId: 'org_a' });
     const stranger = new VmWorldProvider(new Agent37Driver(agent37.options()), async () => connection('sk_live_other'), undefined, {
       user: os.userInfo().username, home: agent37.home, reconnectDelaysMs: [10], connectTimeoutMs: 2_000, reachableMs: 1_000,
-      provision: { stamp, script: 'true', sudo: false } });
+      provision: { stamp, script: 'true', sudo: false }, bootMarker: null });
     await expect(stranger.open(world.handle as WorldHandle)).rejects.toThrow();
   });
 
@@ -279,7 +279,7 @@ describe.skipIf(!sshdAvailable)('Agent37 worlds (fake Sandbox API, real tunnel a
     const ledger = { kvEntries: async (prefix: string) => [...kept].filter(([key]) => key.startsWith(prefix)).map(([key, value]) => ({ key, value })),
       kvSet: (key: string, value: string) => { kept.set(key, value); }, kvDelete: (key: string) => { kept.delete(key); } };
     const booked = new VmWorldProvider(new Agent37Driver(agent37.options()), async () => connection(agent37.token), undefined, {
-      user: os.userInfo().username, home: agent37.home, provision: { stamp, script: 'true', sudo: false }, ledger });
+      user: os.userInfo().username, home: agent37.home, provision: { stamp, script: 'true', sudo: false }, bootMarker: null, ledger });
     const world = await booked.create({ taskId: 'task_bill', base: 'main', generation: 1, organizationId: 'org_a' });
     const id = [...agent37.instances.keys()][0]!;
     const day = (daysAgo: number) => new Date(Date.now() - daysAgo * 86_400_000).toISOString().slice(0, 10);
@@ -305,7 +305,7 @@ describe.skipIf(!sshdAvailable)('Agent37 worlds (fake Sandbox API, real tunnel a
     const ledger = { kvEntries: async (prefix: string) => [...kept].filter(([key]) => key.startsWith(prefix)).map(([key, value]) => ({ key, value })),
       kvSet: (key: string, value: string) => { kept.set(key, value); }, kvDelete: (key: string) => { kept.delete(key); } };
     const booked = new VmWorldProvider(new Agent37Driver(agent37.options()), async () => connection(agent37.token), undefined, {
-      user: os.userInfo().username, home: agent37.home, provision: { stamp, script: 'true', sudo: false }, ledger });
+      user: os.userInfo().username, home: agent37.home, provision: { stamp, script: 'true', sudo: false }, bootMarker: null, ledger });
     const day = (daysAgo: number) => new Date(Date.now() - daysAgo * 86_400_000).toISOString().slice(0, 10);
     const rate = agent37ComputeDollarsPerHour({ cpu: 2, memoryMb: 4096 });
     const micros = (minutes: number) => Math.round(minutes / 60 * rate * 1e6);
@@ -378,7 +378,7 @@ describe.skipIf(!sshdAvailable)('Agent37 worlds (fake Sandbox API, real tunnel a
       const stamp = path.join(agent37.machine, 'provisioned');
       const imaging = new VmWorldProvider(new Agent37Driver(agent37.options()), async () => connection(agent37.token), undefined, {
         user: os.userInfo().username, home: agent37.home, reconnectDelaysMs: [10, 10], connectTimeoutMs: 5_000,
-        provision: { stamp, script: `echo once >> ${log}; touch ${stamp}`, sudo: false },
+        provision: { stamp, script: `echo once >> ${log}; touch ${stamp}`, sudo: false }, bootMarker: null,
       });
       return { imaging, provisions: () => fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n').length : 0 };
     }
