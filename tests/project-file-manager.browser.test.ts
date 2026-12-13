@@ -400,9 +400,9 @@ it('keeps the focus after a new folder, a paste, an upload, a rename and a delet
   expect(s.toastErrors).toEqual([]);
 }, 120_000);
 
-// A capital that starts a name costs nothing (CEO 2026-12-11): a Shift+letter
-// command in the list waits out the run's pause, and typing on makes it a name.
-it('Thesis⏎, Notes⏎ and Uploads⏎ open what they name and start nothing; Shift+F after a pause is New folder', async () => {
+// Owner 2026-12-12: with no name shown a Shift+letter is its command at once;
+// once a name shows, Shift+letters type (matching ignores case).
+it('thesis⏎, nOTES⏎ and uPLOADS⏎ open what they name and start nothing; Shift+F with no name is New folder at once', async () => {
   const s = await setup();
   const { page, step } = s;
   for (const [file, body] of Object.entries({ 'shelf/thesis.pdf': '%PDF-1.4\n', 'shelf/notes.md': '# Notes\n', 'shelf/uploads/.keep': '' })) {
@@ -425,34 +425,34 @@ it('Thesis⏎, Notes⏎ and Uploads⏎ open what they name and start nothing; Sh
     expect(await page.evaluate(() => document.querySelector('#modal-root')!.childElementCount + document.querySelector('#overlay-root')!.childElementCount)).toBe(0);
   };
 
-  await step('Thesis⏎ opens thesis.pdf (Shift+T was New file)', async () => {
+  await step('thesis⏎ opens thesis.pdf', async () => {
     await shelf();
-    await page.keyboard.type('Thesis');
+    await page.keyboard.type('thesis');
     await page.keyboard.press('Enter');
     await page.waitForURL(/\/shelf\/thesis\.pdf$/);
-    await page.waitForTimeout(1200);
+    await page.waitForTimeout(300);
     await nothingOpen();
   });
 
-  await step('Notes⏎ opens notes.md (Shift+N was New task)', async () => {
+  await step('nOTES⏎ opens notes.md: after the first letter Shift+letters type (⇧T was New file, ⇧N New task)', async () => {
     await shelf();
-    await page.keyboard.type('Notes');
+    await page.keyboard.type('nOTES');
     await page.keyboard.press('Enter');
     await page.waitForURL(/\/shelf\/notes\.md$/);
-    await page.waitForTimeout(1200);
+    await page.waitForTimeout(300);
     await nothingOpen();
   });
 
-  await step('Uploads⏎ opens the uploads folder (Shift+U was Upload): no picker', async () => {
+  await step('uPLOADS⏎ opens the uploads folder (⇧U was Upload): no picker', async () => {
     await shelf();
-    await page.keyboard.type('Uploads');
+    await page.keyboard.type('uPLOADS');
     await page.keyboard.press('Enter');
     await page.waitForURL(/\/shelf\/uploads$/);
-    await page.waitForTimeout(1200);
+    await page.waitForTimeout(300);
     await nothingOpen();
   });
 
-  await step('Shift+F, then a pause, is New folder; what is typed then goes into its name', async () => {
+  await step('Shift+F with no name shown is New folder at once; what is typed then goes into its name', async () => {
     await shelf();
     await page.keyboard.press('Shift+F');
     const prompt = page.locator('dialog.text-prompt');
@@ -467,12 +467,11 @@ it('Thesis⏎, Notes⏎ and Uploads⏎ open what they name and start nothing; Sh
   expect(pickers).toBe(0);
   expect(s.tree()).toEqual(files);
 
-  await step('a lone Shift+T opens New file once its pause is over, and Enter then acts in the prompt', async () => {
+  await step('a lone Shift+T opens New file at once, and Enter then acts in the prompt', async () => {
     await shelf();
     await page.keyboard.press('Shift+T');
-    await page.waitForTimeout(1300);
     const prompt = page.locator('dialog.text-prompt');
-    await prompt.waitFor();
+    await prompt.waitFor({ timeout: 500 });
     expect(await prompt.getAttribute('aria-label')).toBe('New file');
     await page.keyboard.press('Enter');
     await prompt.waitFor({ state: 'detached' });
