@@ -137,6 +137,9 @@ import { offeredOwners, personalRequestTitle } from '../platform/task-asks.js';
 import { DEFAULT_SHARING, normalizeSharing, sharingShows, widensSharing, type OwnerView } from '../domain/personal-items.js';
 import { TOOL_CAPABILITY, CAPABILITY_GROUPS, OWN_TASK_CAPABILITIES, ORGANIZATION_WIKI_WRITE_DENIED, allows, type Capability, type KnownCapability } from '../platform/capabilities.js';
 import { engineFor, type Decision, type Principal } from '../platform/authz/index.js';
+import { GITHUB_GIT_ROUTE, GithubGitGateway } from './github-git-gateway.js';
+import { routedUrl, serverWithRequestDeadline } from './request-deadline.js';
+import { GithubGitAccess, recordRepositoryCreator } from '../platform/github-git-access.js';
 import { PLATFORM_API_CATALOG } from '../platform/catalog.js';
 import { EXPLANATIONS_ENABLED, RESOLVE_AGENT_ENABLED } from '../config/features.js';
 import { hostLocal } from '../config/deployment.js';
@@ -1105,6 +1108,29 @@ export class Gateway {
   /** The permission engine (src/platform/authz): every access decision here goes through it. */
   private get authz() { return this.deps.api?.engine ?? engineFor(this.deps); }
 
+  /** Git in task worlds reaches GitHub through here (wiki features/github-gateway). */
+  private githubGitGateway = new GithubGitGateway({
+    decide: (token, owner, name, service) => this.githubGitAccess.decide(token, owner, name, service),
+  });
+  private githubGitAccessMade?: GithubGitAccess;
+  private get githubGitAccess(): GithubGitAccess { return this.githubGitAccessMade ??= new GithubGitAccess({
+    store: this.deps.store,
+    caller: async (token) => {
+      const record = await this.deps.tokens.verify(token);
+      if (record) return { record, apiToken: token };
+      // A person's own token (the CLI, an app grant): as they are now.
+      const session = await this.auth({ headers: { authorization: `Bearer ${token}` } } as http.IncomingMessage).catch(() => undefined);
+      const person = session?.apiToken ? await this.deps.tokens.verify(session.apiToken) : undefined;
+      return person ? { record: person, apiToken: session!.apiToken } : undefined;
+    },
+    check: async (apiToken, capability, scope) => (await this.authz.check(apiToken, capability, scope)).ok,
+    githubToken: async (repository, access) => {
+      if (!this.deps.githubApp) throw new Error('this installation has no GitHub App');
+      return (await this.deps.githubApp.gatewayToken(repository, access)).token;
+    },
+    emit: (event) => this.deps.bus.emit(event),
+  }); }
+
   constructor(private deps: GatewayDeps) {
   }
 
@@ -1948,12 +1974,15 @@ export class Gateway {
     const port = await findFreePortFrom(preferredPort);
     const bindHost = process.env.KARMAX_HOST?.trim() || '127.0.0.1';
     this.operationalMetrics = new GatewayMetrics(this.deps.memory);
-    const server = http.createServer((req, res) => {
+    // Every request's body must arrive within Node's 5 minutes, but the Git
+    // gateway's: a push of several GB takes longer, and it times out a stalled
+    // transfer itself. Headers still have to arrive within headersTimeout.
+    const server = serverWithRequestDeadline((req, res) => {
       const finish = this.operationalMetrics!.begin(req.url ?? '/');
       res.once('finish', () => finish(res.statusCode));
       res.once('close', () => finish(res.writableFinished ? res.statusCode : 499));
       void this.handle(req, res).catch((e) => this.fail(res, e, req));
-    });
+    }, { exempt: (path) => path.startsWith(GITHUB_GIT_ROUTE) });
     this.server = server;
 
     // Two WebSocket endpoints, routed by path on upgrade:
@@ -2349,18 +2378,18 @@ export class Gateway {
   }
 
   private async handle(req: http.IncomingMessage, res: http.ServerResponse) {
-    // A URL parser reads `//x/api/login` (or with backslashes) as host `x` and
-    // path `/api/login`; the edge's matchers read another path, so it passed
-    // their limits. The edge refuses these too (deploy/Caddyfile).
-    if (/^[/\\]{2}/.test(req.url ?? '/')) return void res.writeHead(400).end('bad request');
+    // Routed on the same URL the request deadline's exemption reads.
+    const url = routedUrl(req.url);
+    if (!url) return void res.writeHead(400).end('bad request');
     const receivedAt = req.method === 'POST' && (await this.cachedTimingEnabled()) ? { monoMs: performance.now(), wallMs: Date.now() } : undefined;
-    const url = new URL(req.url ?? '/', 'http://localhost');
     const p = url.pathname;
     // Resource repositories: restic in task worlds (and the worker), with
     // grants of their own, never a session; each grant is metered on its own
     // (GrantLimits), not by the address it came from.
     if (p.startsWith(REPOSITORY_ROUTE) && this.deps.resources?.repositoryServer)
       return this.deps.resources.repositoryServer.handle(req, res, p.slice(REPOSITORY_ROUTE.length) + url.search);
+    // GitHub through tavya: Git in task worlds, with the task's token as the password.
+    if (p.startsWith(GITHUB_GIT_ROUTE)) return this.githubGitGateway.handle(req, res, p.slice(GITHUB_GIT_ROUTE.length) + url.search);
     // Repositories tavya hosts: Git clients with a token as the password, never a session.
     if (p.startsWith(HOSTED_GIT_ROUTE) && this.deps.hostedGit) {
       await this.deps.hostedGit.handle(req, res, p.slice(HOSTED_GIT_ROUTE.length) + url.search,
@@ -4847,10 +4876,14 @@ export class Gateway {
           // Honor an explicit account scope for either actor; otherwise use
           // the represented user's active account, including after onboarding.
           const githubAccountId = subject.externalIdentities?.githubAccountId;
-          return this.json(res, 200, await this.deps.githubApp.createRepository(connection.id, subject.userId,
+          const created = await this.deps.githubApp.createRepository(connection.id, subject.userId,
             { name: String(b.name ?? ''), description: b.description ? String(b.description) : undefined,
               private: b.private !== false, autoInit: b.autoInit !== false,
-              ...(b.defaultBranch ? { defaultBranch: String(b.defaultBranch) } : {}) }, { accountId: githubAccountId }));
+              ...(b.defaultBranch ? { defaultBranch: String(b.defaultBranch) } : {}) }, { accountId: githubAccountId });
+          // A task's agent made it: the task's own, to push to as it likes (wiki features/github-gateway).
+          if (authRecord?.kind === 'agent' && authRecord.taskId && authRecord.taskId !== '*')
+            await recordRepositoryCreator(store, created, authRecord.taskId, `task:${authRecord.taskId}`);
+          return this.json(res, 200, created);
         } catch (error) {
           const status = typeof (error as { status?: unknown })?.status === 'number' ? (error as { status: number }).status : 400;
           return this.json(res, status, { error: error instanceof Error ? error.message : String(error) });
