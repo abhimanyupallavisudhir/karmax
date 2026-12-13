@@ -242,7 +242,7 @@ const recentOrder = (a: { at: number; key: string }, b: { at: number; key: strin
  */
 export async function recentFiles(db: SqlDatabase, actor: string, options: {
   projects: readonly string[]; after?: RecentCursor; limit: number; scan?: number;
-  readable?: (projectId: string, place: string) => boolean | Promise<boolean>;
+  readable?: (projectId: string, place: string, path: string) => boolean | Promise<boolean>;
 }): Promise<{ rows: RecentRow[]; next?: RecentCursor }> {
   const limit = Math.max(1, Math.min(100, Math.floor(options.limit)));
   if (!options.projects.length) return { rows: [] };
@@ -301,7 +301,7 @@ export async function recentFiles(db: SqlDatabase, actor: string, options: {
     // A newer touch of the same file by the same person: it is (or was) shown there.
     if (await newerTouch(db, actor, candidate)) continue;
     shown.add(candidate.key);
-    if (options.readable && !(await options.readable(candidate.projectId, candidate.place))) continue;
+    if (options.readable && !(await options.readable(candidate.projectId, candidate.place, candidate.path))) continue;
     const latest = await lastChange(db, candidate.projectId, candidate.place, candidate.path);
     if (latest?.op === 'delete') continue;
     out.push({ projectId: candidate.projectId, place: candidate.place, path: candidate.path, at: candidate.at, did: candidate.change ? 'changed' : 'opened',

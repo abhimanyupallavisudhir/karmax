@@ -58,7 +58,8 @@ export function fileActivityId(projectId: string, place: string, version: string
 
 /** `user:<id>` or `task:<id>`: who a row names. Anything else is refused. */
 export function validActor(value: unknown): value is string {
-  return typeof value === 'string' && /^(?:user|task):[A-Za-z0-9_.@:-]{1,200}$/.test(value);
+  // `link:<hash>`: a file dropped through an upload-only link (src/gateway/file-sharing.ts), by nobody known.
+  return typeof value === 'string' && /^(?:user|task|link):[A-Za-z0-9_.@:-]{1,200}$/.test(value);
 }
 
 /** A relative path a row may hold: no leading slash, no `.`/`..`, no empty segment, no NUL. */

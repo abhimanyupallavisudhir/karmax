@@ -50,7 +50,9 @@ function remote(cleanups: Array<() => Promise<void> | void>, remotes: string, ow
 
 export async function projectFilesFixture(cleanups: Array<() => Promise<void> | void>, extra: { files?: Record<string, string | Buffer>;
   /** The database (default: SQLite in memory), e.g. a PostgreSQL URL. */
-  store?: string } = {}) {
+  store?: string;
+  /** More of the gateway's dependencies (an email service, say). */
+  gateway?: Record<string, unknown> } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-project-files-'));
   cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
   // `git@github.com:acme/x.git` is the bare repository under `remotes/`.
@@ -93,7 +95,7 @@ export async function projectFilesFixture(cleanups: Array<() => Promise<void> | 
   const api = new KarmaxApi({ store, tokens, client, worlds, taskQueue: 'test', resources });
   const gateway = await Gateway.create({ api, store, tokens, client, worlds, taskQueue: 'test', resources, broker, objects,
     bus: new KarmaxBus(), contributions: new ContributionRegistry(), overlays: new Overlays(), staticDir: 'web',
-    agentInfo: { provider: 'mock', reason: 'project files test' } });
+    agentInfo: { provider: 'mock', reason: 'project files test' }, ...extra.gateway });
   const server = await gateway.listen(await findFreePortFrom(49_800));
   cleanups.push(() => server.close());
   // Data mounted inside the repository, at site/data/raw (no data/ in Git).

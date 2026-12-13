@@ -154,6 +154,7 @@ import { AGENT_STEP_TABLES, AGENT_STEP_TABLE_NAMES, countSteps, countTurns, even
   sqliteStepTriggers, stepOf, turnOf } from './agent-steps.js';
 import { ATTENTION_TABLES, ATTENTION_TABLE_NAMES } from './attention.js';
 import { FILE_ACTIVITY_TABLES, FILE_ACTIVITY_TABLE_NAMES, deletePlaceFileRows, insertFileActivity } from './file-activity.js';
+import { FILE_SHARE_TABLE_NAMES, migrateFileShares } from './file-shares.js';
 import { foldChanges, normalActivityPath, validActor } from '../domain/file-activity.js';
 import { METRIC_TABLES, METRIC_TABLE_NAMES, METRIC_TASK_TABLE_NAMES } from './metrics.js';
 import { REPOSITORY_USAGE_MARKER, REPOSITORY_USAGE_TABLES, REPOSITORY_USAGE_TABLE_NAMES, attachmentRepositoryBytes,
@@ -1620,6 +1621,8 @@ export class Store {
     await this.db.exec(ATTENTION_TABLES);
     // The file activity log, opened files and file bookmarks (wiki planned/files-drive D2; down: FILE_ACTIVITY_DOWN).
     await this.db.exec(FILE_ACTIVITY_TABLES);
+    // Files shared with people and by link (wiki planned/files-drive D11; down: revertFileShares).
+    await migrateFileShares(this.db, this);
     // Operational metrics (src/store/metrics.ts): rollups derived from events and usage.
     await this.db.exec(METRIC_TABLES);
     // Stored bytes per resource repository (src/store/repository-usage.ts): a running total of resource_repository_files.
@@ -2602,6 +2605,7 @@ export class Store {
       (await deleteRows(this.db, 'task_status_seen', 'taskId', taskIds));
       (await deleteRows(this.db, 'task_bookmarks', 'taskId', taskIds));
       for (const table of FILE_ACTIVITY_TABLE_NAMES) (await this.db.prepare(`DELETE FROM ${table} WHERE projectId=?`).run(id));
+      for (const table of FILE_SHARE_TABLE_NAMES) (await this.db.prepare(`DELETE FROM ${table} WHERE projectId=?`).run(id));
       (await deleteRows(this.db, 'collaboration_requests', 'requesterTaskId', taskIds));
       (await deleteRows(this.db, 'collaboration_requests', 'targetTaskId', taskIds));
       (await deleteRows(this.db, 'events', 'taskId', taskIds));
@@ -2671,6 +2675,13 @@ export class Store {
    */
   connectUserNames(lookup: () => Array<{ id: string; name: string; email?: string }> | Promise<Array<{ id: string; name: string; email?: string }>>): void {
     this.userNames = lookup;
+  }
+
+  /** A person by id or by email address (case-insensitive): who a file is shared with. */
+  async findPerson(by: { id?: string; email?: string }): Promise<{ id: string; name: string; email?: string } | undefined> {
+    const email = by.email?.trim().toLowerCase();
+    return ((await this.userNames?.()) ?? []).find((user) => (by.id !== undefined && user.id === by.id)
+      || (email !== undefined && String(user.email ?? '').toLowerCase() === email));
   }
 
   /** A person's current display name, for labelling what they said. */
@@ -3268,6 +3279,8 @@ export class Store {
       // Files' own history and bookmarks (wiki planned/files-drive D2, D8); opened files are a person's, not the organization's.
       file_activity: (await rowsFor(this.db, 'file_activity', 'projectId', projectIds)),
       file_bookmarks: (await rowsFor(this.db, 'file_bookmarks', 'projectId', projectIds)),
+      // Who files are shared with (links are secrets, left out like other credentials).
+      file_grants: (await rowsFor(this.db, 'file_grants', 'projectId', projectIds)),
       saved_views: [...(await rowsFor(this.db, 'saved_views', 'projectId', projectIds)),
         ...(await selectRows(this.db, 'saved_views', "organizationId=? AND projectId=''", [organizationId]))],
       task_templates: (await selectRows(this.db, 'task_templates', 'organizationId=?', [organizationId])),
@@ -3588,6 +3601,7 @@ export class Store {
       (await deleteRows(this.db, 'task_status_seen', 'taskId', taskIds));
       (await deleteRows(this.db, 'task_bookmarks', 'taskId', taskIds));
       for (const table of FILE_ACTIVITY_TABLE_NAMES) (await deleteRows(this.db, table, 'projectId', projectIds));
+      for (const table of FILE_SHARE_TABLE_NAMES) (await deleteRows(this.db, table, 'projectId', projectIds));
       (await deleteRows(this.db, 'collaboration_requests', 'requesterTaskId', taskIds));
       (await deleteRows(this.db, 'collaboration_requests', 'targetTaskId', taskIds));
       (await deleteRows(this.db, 'events', 'taskId', taskIds));
@@ -8007,8 +8021,6 @@ export class Store {
       (await exact.run(`credpolicy:project:${projectId}`));
       (await exact.run(`avatars:project:${projectId}`));
       (await exact.run(`conversation-sharing:project:${projectId}`));
-      for (const share of await this.kvEntries(`file-share-index:${projectId}:`)) await exact.run(`file-share:${share.value}`);
-      await this.kvDeletePrefix(`file-share-index:${projectId}:`);
       await this.kvDeletePrefix(`wfpin:${projectId}:`);
     }
     for (const taskId of taskIds) {

@@ -1,87 +1,61 @@
-import crypto from 'node:crypto';
 import type { Store } from '../store/db.js';
+import { createFileLink, fileLinkAt, fileLinkById, type FileLink, type FileLinkKind } from '../store/file-shares.js';
 import type { FilePins, FileKind } from '../world/project-files.js';
 import { sharingPolicy } from './conversation-sharing.js';
 import { DEFAULT_SITE_NAME } from '../domain/brand.js';
 
 /**
  * Public links to a file or folder of a project's Files (wiki
- * features/project-files): a fixed snapshot, like a shared conversation. The
- * link pins each repository's commit and each data resource's version under
- * the path when it is made, so later changes never reach it. One link per
- * path; revoking and sharing again makes a new snapshot. It answers only while
- * the organization and project allow public links (the same setting as
- * shared conversations), and is gone with the project.
+ * features/project-files § Sharing; planned/files-drive D11), kept in
+ * `file_links` (src/store/file-shares.ts), one per path and kind:
+ *
+ * - **Latest**: what is at the path now, every time it is opened.
+ * - **Snapshot**: what was there when it was made — each repository's commit
+ *   and each data resource's version pinned — so later changes never reach it.
+ * - **Upload only**: a drop box for a data folder: files can be added, nothing
+ *   of what is there is shown.
+ *
+ * Each may expire (decided when opened: nothing has to run). Every kind
+ * answers only while the organization and project allow public links (the
+ * same setting as shared conversations), and is gone with the project.
  */
-export interface FileShare {
-  id: string; projectId: string; path: string; kind: FileKind; pins: FilePins;
-  createdAt: number; createdBy?: string;
+export type { FileLink, FileLinkKind } from '../store/file-shares.js';
+
+/** A link as the share dialog and the API show it. */
+export function fileLinkView(link: FileLink, now = Date.now()) {
+  return { kind: link.kind, path: link.path, url: `/share/files/${link.id}`, createdAt: link.createdAt,
+    ...(link.expiresAt !== undefined ? { expiresAt: link.expiresAt } : {}), ...(link.expiresAt !== undefined && link.expiresAt <= now ? { expired: true as const } : {}) };
 }
 
-const indexKey = (projectId: string, filePath: string) => `file-share-index:${projectId}:${filePath}`;
-
-export async function currentFileShare(store: Store, projectId: string, filePath: string): Promise<FileShare | undefined> {
-  const id = await store.kvGet(indexKey(projectId, filePath));
-  const raw = id && await store.kvGet(`file-share:${id}`);
-  return raw ? JSON.parse(raw) : undefined;
-}
-
-/** Every live link of a project, newest first. */
-export async function projectFileShares(store: Store, projectId: string): Promise<FileShare[]> {
-  const shares: FileShare[] = [];
-  for (const entry of await store.kvEntries(`file-share-index:${projectId}:`)) {
-    const raw = await store.kvGet(`file-share:${entry.value}`);
-    if (raw) shares.push(JSON.parse(raw));
-  }
-  return shares.sort((a, b) => b.createdAt - a.createdAt);
-}
-
-export async function revokeFileShare(store: Store, projectId: string, filePath: string): Promise<void> {
-  await store.transaction(async () => {
-    await store.lock(`kv:${indexKey(projectId, filePath)}`);
-    const old = await currentFileShare(store, projectId, filePath);
-    if (old) await store.kvDelete(`file-share:${old.id}`);
-    await store.kvDelete(indexKey(projectId, filePath));
-  });
-}
-
-/** The path's link, made now from `snapshot` unless one exists. */
-export async function createFileShare(store: Store, projectId: string, filePath: string, createdBy: string | undefined,
-  snapshot: () => Promise<{ pins: FilePins; kind: FileKind }>): Promise<FileShare> {
-  if (!(await sharingPolicy(store, projectId)).effective) throw new Error('Public links are turned off for this project');
-  const existing = await currentFileShare(store, projectId, filePath);
-  if (existing) return existing;
+/** The path's link of `kind`, made now unless one exists (a snapshot pins what is there first). */
+export async function createFileLinkFor(store: Store, input: { projectId: string; path: string; kind: FileLinkKind; createdBy?: string; expiresAt?: number;
+  data: boolean; read: () => Promise<{ pins?: FilePins; kind: FileKind }> }): Promise<{ link: FileLink; created: boolean }> {
+  if (!(await sharingPolicy(store, input.projectId)).effective) throw new Error('Public links are turned off for this project');
+  const existing = await fileLinkAt(store.db, input.projectId, input.path, input.kind);
+  if (existing) return { link: existing, created: false };
   // Read the versions outside the transaction: it may fetch from GitHub.
-  const { pins, kind } = await snapshot();
-  return store.transaction(async () => {
-    await store.lock(`kv:${indexKey(projectId, filePath)}`);
-    const raced = await currentFileShare(store, projectId, filePath);
-    if (raced) return raced;
-    const share: FileShare = { id: crypto.randomBytes(32).toString('base64url'), projectId, path: filePath, kind, pins,
-      createdAt: Date.now(), ...(createdBy ? { createdBy } : {}) };
-    await store.kvSet(`file-share:${share.id}`, JSON.stringify(share));
-    await store.kvSet(indexKey(projectId, filePath), share.id);
-    return share;
-  });
+  const { pins, kind } = await input.read();
+  return createFileLink(store.db, { projectId: input.projectId, path: input.path, kind: input.kind, nodeKind: kind, ...(pins ? { pins } : {}),
+    data: input.data, ...(input.expiresAt !== undefined ? { expiresAt: input.expiresAt } : {}), ...(input.createdBy ? { createdBy: input.createdBy } : {}),
+    createdAt: Date.now() });
 }
 
-/** A link anyone may read, or nothing (unknown, revoked, sharing turned off, project gone). */
-export async function publicFileShare(store: Store, id: string): Promise<FileShare | undefined> {
-  if (!/^[A-Za-z0-9_-]{43}$/.test(id)) return;
-  const raw = await store.kvGet(`file-share:${id}`);
-  if (!raw) return;
-  const share: FileShare = JSON.parse(raw);
-  if (!(await store.getProject(share.projectId))) return;
-  try { if (!(await sharingPolicy(store, share.projectId)).effective) return; } catch { return; }
-  return share;
+/** A link anyone may use now, or nothing (unknown, revoked, expired, sharing turned off, project gone). */
+export async function publicFileLink(store: Store, id: string, now = Date.now()): Promise<FileLink | undefined> {
+  const link = await fileLinkById(store.db, id);
+  if (!link || (link.expiresAt !== undefined && link.expiresAt <= now)) return;
+  if (!(await store.getProject(link.projectId))) return;
+  try { if (!(await sharingPolicy(store, link.projectId)).effective) return; } catch { return; }
+  return link;
 }
 
 const escape = (value: string) => value.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!);
 
 /** The public page's shell; web/shared-files.js draws the snapshot into it. */
-export function publicFilesHtml(share: FileShare | undefined, options: { siteName?: string; signedIn?: boolean; skin?: string } = {}): string {
+export function publicFilesHtml(share: FileLink | undefined, options: { siteName?: string; signedIn?: boolean; skin?: string } = {}): string {
   const name = escape(options.siteName ?? DEFAULT_SITE_NAME);
-  const title = share ? escape(share.path.split('/').filter(Boolean).pop() || 'Files') : 'Link unavailable';
+  const name0 = share ? share.path.split('/').filter(Boolean).pop() || 'Files' : '';
+  const title = share ? escape(share.kind === 'upload' ? `Upload to ${name0}` : name0) : 'Link unavailable';
   return `<!doctype html>
 <html lang="en"${options.skin === 'classic' ? ' data-skin="classic"' : ''}><head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
@@ -98,10 +72,10 @@ export function publicFilesHtml(share: FileShare | undefined, options: { siteNam
       : `<a class="shared-home" href="/">Home</a><a class="btn sm" href="/login">Sign in</a><a class="btn sm primary" href="/signup">Join ${name}</a>`}</nav>
   </header>
   <main class="shared-main shared-files-main">${share ? `
-    <div id="shared-files" data-share="${escape(share.id)}" data-root="${escape(share.path.split('/').filter(Boolean).pop() || 'Files')}"
+    <div id="shared-files" data-share="${escape(share.id)}" data-kind="${escape(share.kind)}" data-root="${escape(name0)}"
       data-created="${new Date(share.createdAt).toISOString()}"></div>` : `
     <section class="shared-unavailable"><div class="shared-eyebrow">Shared files</div>
-      <h1>Link unavailable</h1><p>This link may have been revoked or sharing turned off.</p>
+      <h1>Link unavailable</h1><p>This link may have expired, been revoked, or sharing turned off.</p>
       <a class="btn" href="/">Go to homepage</a>
     </section>`}
   </main>

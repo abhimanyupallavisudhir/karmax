@@ -792,42 +792,9 @@ export class TokenAuthority {
     if (!allows(record.caps, capability) && !(OWN_TASK_CAPABILITIES.has(capability)
       && allows(record.caps, 'task:manage-own') && scope?.taskId && await this.ownsTask(record, scope.taskId)))
       return { ok: false, record, missing: capability, reason: `missing capability ${capability} ${(await this.describeScope(record, scope))}` };
-    // Resolve the tenant from durable ownership, including callers that pass
-    // only a project/task ID. A transfer must immediately fence old org tokens.
-    // A task decides its own project: a scope that pairs it with another one
-    // would otherwise be checked against the project the caller named.
-    const taskProjectId = scope?.taskId ? (await this.store?.taskProjectIdAsync(scope.taskId)) : undefined;
-    if (taskProjectId && scope?.projectId && taskProjectId !== scope.projectId)
-      return { ok: false, record, reason: 'task belongs to another project' };
-    const projectId = scope?.projectId ?? taskProjectId;
-    const projectOrganization = projectId ? await this.store?.projectOrganizationAsync(projectId) : undefined;
-    if (projectOrganization && record.organizationId && projectOrganization !== record.organizationId)
-      return { ok: false, record, reason: 'project belongs to another organization' };
-    if (projectId && !capability.endsWith(':read') && !capability.startsWith('project:transfer-')) {
-      const lock = await this.store?.kvGet(`project-transfer-lock:${projectId}`);
-      if (lock && JSON.parse(lock).expiresAt > Date.now()
-        && !(JSON.parse(lock).kind === 'delete' && capability === 'project:delete'))
-        return { ok: false, record, reason: 'project move in progress; retry when it finishes' };
-    }
-    if (scope?.taskId && await this.store?.kvGet(`project-transfer-history:${scope.taskId}`)
-      && ['task:signal', 'task:create', 'task:edit', 'task:conversation:message', 'task:review:execute', 'task:git:publish',
-        'resolve-decision', 'confirm-decision', 'review:approve'].includes(capability))
-      return { ok: false, record, reason: 'This task is history from before the project moved. Start a new task to continue work.' };
-
-    // Historical records predate the audience field and are platform-only by
-    // construction. Treat them as this audience during their bounded TTL.
-    if ((record.audience ?? 'karmax-platform') !== (scope?.audience ?? 'karmax-platform'))
-      return { ok: false, record, reason: 'token audience mismatch' };
-    if (scope?.executionId && record.executionId && scope.executionId !== record.executionId)
-      return { ok: false, record, reason: 'token execution lease mismatch' };
-    if (scope?.worldGeneration != null && record.worldGeneration != null && scope.worldGeneration !== record.worldGeneration)
-      return { ok: false, record, reason: 'token world generation mismatch' };
-    if (record.projectId && projectId && record.projectId !== projectId)
-      return { ok: false, record, reason: `token is scoped to project ${record.projectId}` };
-    if (record.projectIds?.length && projectId && !record.projectIds.includes(projectId))
-      return { ok: false, record, reason: `token is scoped to selected projects ${record.projectIds.join(', ')}` };
-    if (record.organizationId && scope?.organizationId && record.organizationId !== scope.organizationId)
-      return { ok: false, record, reason: `token is scoped to organization ${record.organizationId}` };
+    const fence = await this.fence(record, capability, scope);
+    if (fence.reason) return { ok: false, record, reason: fence.reason };
+    const projectId = fence.projectId;
     // A turn acting for a person holds what came from them only while they still do.
     const boundWhere = record.personBound && this.personCapabilities && !allows(record.personBound.beyond, capability)
       ? projectId ?? record.projectId ?? (record.taskId !== '*' ? await this.store?.taskProjectIdAsync(record.taskId) : undefined) : undefined;
@@ -847,6 +814,62 @@ export class TokenAuthority {
     // Origin task identity restricts only the explicit task:manage-own fallback.
     // Ordinary named capabilities continue to authorize peer work in scope.
     return { ok: true, record };
+  }
+
+  /**
+   * The fences a token's scope puts around `capability` in `scope`, whatever
+   * capabilities it holds: the project's organization, a project move, the
+   * audience, the execution lease, the world generation, and the projects or
+   * organization the token is scoped to. A reason when one refuses. The
+   * permission engine asks it for decisions that are not a capability (a
+   * file share: src/platform/authz/rules/file-shares.ts).
+   */
+  async scopeRefusal(record: ScopedToken, capability: Capability, scope?: { projectId?: string; taskId?: string; organizationId?: string;
+    audience?: ScopedToken['audience']; executionId?: string; worldGeneration?: number }): Promise<{ reason: string } | undefined> {
+    const { reason } = await this.fence(record, capability, scope);
+    return reason ? { reason } : undefined;
+  }
+
+  /** `scopeRefusal`, with the project the scope resolved to (a task's own). */
+  private async fence(record: ScopedToken, capability: Capability, scope?: { projectId?: string; taskId?: string; organizationId?: string;
+    audience?: ScopedToken['audience']; executionId?: string; worldGeneration?: number }): Promise<{ reason?: string; projectId?: string }> {
+    // Resolve the tenant from durable ownership, including callers that pass
+    // only a project/task ID. A transfer must immediately fence old org tokens.
+    // A task decides its own project: a scope that pairs it with another one
+    // would otherwise be checked against the project the caller named.
+    const taskProjectId = scope?.taskId ? (await this.store?.taskProjectIdAsync(scope.taskId)) : undefined;
+    if (taskProjectId && scope?.projectId && taskProjectId !== scope.projectId)
+      return { reason: 'task belongs to another project' };
+    const projectId = scope?.projectId ?? taskProjectId;
+    const projectOrganization = projectId ? await this.store?.projectOrganizationAsync(projectId) : undefined;
+    if (projectOrganization && record.organizationId && projectOrganization !== record.organizationId)
+      return { reason: 'project belongs to another organization' };
+    if (projectId && !capability.endsWith(':read') && !capability.startsWith('project:transfer-')) {
+      const lock = await this.store?.kvGet(`project-transfer-lock:${projectId}`);
+      if (lock && JSON.parse(lock).expiresAt > Date.now()
+        && !(JSON.parse(lock).kind === 'delete' && capability === 'project:delete'))
+        return { reason: 'project move in progress; retry when it finishes' };
+    }
+    if (scope?.taskId && await this.store?.kvGet(`project-transfer-history:${scope.taskId}`)
+      && ['task:signal', 'task:create', 'task:edit', 'task:conversation:message', 'task:review:execute', 'task:git:publish',
+        'resolve-decision', 'confirm-decision', 'review:approve'].includes(capability))
+      return { reason: 'This task is history from before the project moved. Start a new task to continue work.' };
+
+    // Historical records predate the audience field and are platform-only by
+    // construction. Treat them as this audience during their bounded TTL.
+    if ((record.audience ?? 'karmax-platform') !== (scope?.audience ?? 'karmax-platform'))
+      return { reason: 'token audience mismatch' };
+    if (scope?.executionId && record.executionId && scope.executionId !== record.executionId)
+      return { reason: 'token execution lease mismatch' };
+    if (scope?.worldGeneration != null && record.worldGeneration != null && scope.worldGeneration !== record.worldGeneration)
+      return { reason: 'token world generation mismatch' };
+    if (record.projectId && projectId && record.projectId !== projectId)
+      return { reason: `token is scoped to project ${record.projectId}` };
+    if (record.projectIds?.length && projectId && !record.projectIds.includes(projectId))
+      return { reason: `token is scoped to selected projects ${record.projectIds.join(', ')}` };
+    if (record.organizationId && scope?.organizationId && record.organizationId !== scope.organizationId)
+      return { reason: `token is scoped to organization ${record.organizationId}` };
+    return { projectId };
   }
 
   /** Whether `userId` created `taskId` or one of its ancestors (their own work, which `task:manage-own` covers). */

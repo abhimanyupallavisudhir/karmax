@@ -34,7 +34,7 @@ async function indexedColumns(store: Store, backend: string, table: string): Pro
 async function tables(store: Store, backend: string): Promise<string[]> {
   return (await store.db.prepare(backend === 'PostgreSQL'
     ? 'SELECT table_name AS name FROM information_schema.tables WHERE table_schema = current_schema()'
-    : "SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name: string }>).map((row) => row.name).filter((name) => name.startsWith('file_'));
+    : "SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name: string }>).map((row) => row.name).filter((name) => ['file_activity', 'file_bookmarks', 'file_opens'].includes(name));
 }
 
 async function withData(store: Store) {

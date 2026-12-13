@@ -1,0 +1,395 @@
+import crypto from 'node:crypto';
+import pg from 'pg';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { capsOf, projectFilesFixture } from './helpers/project-files-fixture.js';
+
+/**
+ * Sharing files with people and by link through the API (wiki
+ * planned/files-drive D11; features/project-files § Sharing): a share is a
+ * grant of the permission engine, so the person reads (and, with Can edit,
+ * changes) that file or folder through the routes members use, and nothing
+ * else of the project — listings, files, Recent, bookmarks and the activity
+ * log are each checked for leaks. Real bare "GitHub" remotes, real restic
+ * data, a real gateway; SQLite, or PostgreSQL 16 with KARMAX_TEST_POSTGRES_URL.
+ */
+
+const cleanups: Array<() => Promise<void> | void> = [];
+afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
+
+const PEOPLE = [
+  { id: 'alice', name: 'Alice', email: 'alice@example.com' },
+  { id: 'bob', name: 'Bob', email: 'bob@example.com' },
+  { id: 'olga', name: 'Olga Outside', email: 'olga@elsewhere.test' },
+  { id: 'dana', name: 'Dana', email: 'dana@example.com' },
+];
+
+const postgresUrl = process.env.KARMAX_TEST_POSTGRES_URL;
+const backends = [{ name: 'SQLite', postgres: false }, ...(postgresUrl ? [{ name: 'PostgreSQL', postgres: true }] : [])];
+let backend = backends[0]!;
+
+/** A schema of its own on the test PostgreSQL server, dropped after the test. */
+async function postgresStore(): Promise<string> {
+  const schema = `karmax_test_${crypto.randomBytes(6).toString('hex')}`;
+  const admin = async (sql: string) => { const client = new pg.Client({ connectionString: postgresUrl }); await client.connect(); try { await client.query(sql); } finally { await client.end(); } };
+  await admin(`CREATE SCHEMA ${schema}`);
+  cleanups.push(() => admin(`DROP SCHEMA IF EXISTS ${schema} CASCADE`));
+  const url = new URL(postgresUrl!);
+  url.searchParams.set('options', `-c search_path=${schema}`);
+  return url.toString();
+}
+
+async function fixture() {
+  const sent: Array<{ to: string; subject: string; text: string }> = [];
+  const email = { configured: async () => true, send: async (message: { to: string; subject: string; text: string }) => { sent.push(message); } };
+  const f = await projectFilesFixture(cleanups, { gateway: { email }, ...(backend.postgres ? { store: await postgresStore() } : {}) });
+  const organizationId = f.project.organizationId!;
+  f.store.connectUserNames(() => PEOPLE);
+  await f.store.setOrganizationMembership(organizationId, 'alice', 'owner');
+  await f.store.setOrganizationMembership(organizationId, 'bob', 'member');
+  const maintainer = await f.tokenFor(capsOf('maintainer') as string[]);
+  const admin = (await f.tokens.mintPrincipal('user:alice', capsOf('administrator') as string[], undefined, undefined, organizationId)).token;
+  // People with no grant in the project: their sessions hold nothing there (as auth() mints them).
+  const personToken = async (id: string) => (await f.tokens.mintPrincipal(`user:${id}`, [], f.project.id, undefined, organizationId)).token;
+  const bob = await personToken('bob');
+  const olga = await personToken('olga');
+  const dana = await personToken('dana');
+  const call = async (method: string, route: string, token: string | undefined, body?: unknown, headers: Record<string, string> = {}) => {
+    const response = await fetch(`${f.server.url}${route}`, { method, headers: { ...(token ? { authorization: `Bearer ${token}` } : {}),
+      'content-type': 'application/json', ...headers }, ...(body !== undefined ? { body: typeof body === 'string' ? body : JSON.stringify(body) } : {}) });
+    const text = await response.text();
+    let json: any; try { json = JSON.parse(text); } catch { json = text; }
+    return { status: response.status, body: json, text };
+  };
+  const projectRoute = (rest: string) => `/api/projects/${f.project.id}${rest}`;
+  const files = (token: string, filesPath: string, query = '') => call('GET', projectRoute(`/files?path=${encodeURIComponent(filesPath)}${query}`), token);
+  const raw = (token: string, filesPath: string) => call('GET', projectRoute(`/files/raw?path=${encodeURIComponent(filesPath)}`), token);
+  const change = (token: string, changes: unknown[]) => call('POST', projectRoute('/files/changes'), token, { changes });
+  const share = (path: string, people: string[], access: 'read' | 'write' = 'read', extra: Record<string, unknown> = {}, token = maintainer) =>
+    call('POST', projectRoute('/file-shares/people'), token, { path, people, access, ...extra });
+  const dialog = (path: string, token = maintainer) => call('GET', projectRoute(`/file-shares?path=${encodeURIComponent(path)}`), token);
+  const link = (path: string, kind: string, extra: Record<string, unknown> = {}, token = maintainer) =>
+    call('POST', projectRoute(`/file-shares?path=${encodeURIComponent(path)}`), token, { kind, ...extra });
+  const shared = (id: string, query = '') => call('GET', `/api/shared-files/${id}${query}`, undefined);
+  return { ...f, organizationId, sent, maintainer, admin, bob, olga, dana, personToken, call, projectRoute, files, raw, change, share, dialog, link, shared };
+}
+
+const linkId = (url: string) => url.split('/').pop()!;
+
+describe.each(backends)('sharing files ($name)', (chosen) => {
+  backend = chosen;
+describe('with people', () => {
+  beforeEach(() => { backend = chosen; });
+  it('opens one folder to a person through the routes members use, and nothing else of the project', async () => {
+    const f = await fixture();
+    // Before: nothing.
+    expect((await f.files(f.bob, 'site/docs')).status).toBe(403);
+    const made = await f.share('site/docs', ['user:bob']);
+    expect(made.status).toBe(200);
+    expect(made.body.people).toEqual([expect.objectContaining({ grantee: 'user:bob', name: 'Bob', email: 'bob@example.com', access: 'read', path: 'site/docs' })]);
+    // The folder and what is in it.
+    const folder = await f.files(f.bob, 'site/docs');
+    expect(folder.status).toBe(200);
+    expect(folder.body.entries.map((entry: any) => entry.name)).toEqual(['guide.md']);
+    expect(folder.body.writable).toBe(false);
+    expect(folder.text).not.toContain(f.owner); // no repository URL or owner
+    const guide = await f.raw(f.bob, 'site/docs/guide.md');
+    expect(guide.status).toBe(200);
+    expect(guide.text).toBe('## Guide\n');
+    // Everything else answers exactly as a path that does not exist.
+    const missing = await f.files(f.bob, 'site/nope');
+    expect(missing.status).toBe(404);
+    for (const outside of ['', 'site', 'site/src', 'site/data/raw', 'site-wiki', 'site/docs-other', 'site/docs/../src']) {
+      const answer = await f.files(f.bob, outside);
+      expect([outside, answer.status, answer.body]).toEqual([outside, 404, missing.body]);
+    }
+    for (const outside of ['site/src/app.ts', 'site/README.md', 'site/link-to-app', 'site/data/raw/pages/a.txt'])
+      expect([outside, (await f.raw(f.bob, outside)).status]).toEqual([outside, 404]);
+    // Only the default view; no branch list, task views, artifacts or the project's other shares.
+    expect((await f.files(f.bob, 'site/docs', '&branch=main')).status).toBe(404);
+    expect((await f.call('GET', f.projectRoute('/files/views'), f.bob)).status).toBe(403);
+    expect((await f.call('GET', f.projectRoute('/artifacts'), f.bob)).status).toBe(403);
+    expect((await f.call('GET', f.projectRoute('/file-shares'), f.bob)).status).toBe(403);
+    expect((await f.call('GET', f.projectRoute(''), f.bob)).status).toBe(403);
+    // The apps' offline manifest: the folder's files only.
+    const manifest = await f.call('GET', f.projectRoute('/files/manifest?path=site/docs'), f.bob);
+    expect(manifest.status).toBe(200);
+    expect(manifest.body.files.map((file: any) => file.path)).toEqual(['guide.md']);
+    expect((await f.call('GET', f.projectRoute('/files/manifest?path=site'), f.bob)).status).toBe(404);
+    // Can view: no changes, no staged uploads.
+    expect((await f.change(f.bob, [{ op: 'write', path: 'site/docs/new.md', text: 'x', expect: null }])).status).toBe(403);
+    expect((await f.call('POST', f.projectRoute('/files/uploads'), f.bob, 'bytes', { 'content-type': 'application/octet-stream' })).status).toBe(403);
+    // Ended: nothing again, at once.
+    const grantId = made.body.people[0].id;
+    expect((await f.call('DELETE', f.projectRoute(`/file-shares/people/${grantId}`), f.maintainer)).status).toBe(200);
+    expect((await f.files(f.bob, 'site/docs')).status).toBe(403);
+  }, 120_000);
+
+  it('shows a share\'s subtree only in Recent, bookmarks and the activity log', async () => {
+    const f = await fixture();
+    // Alice works inside and outside the folder, bookmarks both, and opens a file outside.
+    expect((await f.change(f.maintainer, [
+      { op: 'write', path: 'site/docs/a.md', text: 'a\n', expect: null },
+      { op: 'write', path: 'site/src/secret-plans.ts', text: 'x\n', expect: null },
+    ])).status).toBe(200);
+    for (const path of ['site/docs/guide.md', 'site/src'])
+      expect((await f.call('POST', f.projectRoute('/bookmarks'), f.maintainer, { kind: 'file', path })).status).toBe(201);
+    expect((await f.share('site/docs', ['bob@example.com'], 'write')).status).toBe(200);
+    // Bob edits inside, then Alice moves a file from outside into it.
+    expect((await f.change(f.bob, [{ op: 'write', path: 'site/docs/c.md', text: 'c\n', expect: null }])).status).toBe(200);
+    expect((await f.change(f.bob, [{ op: 'move', from: 'site/docs/a.md', to: 'site/docs/z/a.md' }])).status).toBe(200);
+    expect((await f.change(f.maintainer, [{ op: 'move', from: 'site/src/secret-plans.ts', to: 'site/docs/plans.ts' }])).status).toBe(200);
+    expect((await f.call('POST', f.projectRoute('/files/opens'), f.bob, { path: 'site/docs/guide.md' })).status).toBe(200);
+    expect((await f.call('POST', f.projectRoute('/files/opens'), f.bob, { path: 'site/src/app.ts' })).status).toBe(404);
+    // The project's log: only what happened inside, and never where a file came from outside it.
+    const log = await f.call('GET', f.projectRoute('/files/activity'), f.bob);
+    expect(log.status).toBe(200);
+    const paths = log.body.activity.map((row: any) => [row.filesPath, row.fromFilesPath ?? null, row.path, row.place]);
+    expect(paths.length).toBeGreaterThan(0);
+    for (const [filesPath, fromFilesPath] of paths) {
+      expect(filesPath.startsWith('site/docs/')).toBe(true);
+      if (fromFilesPath) expect(fromFilesPath.startsWith('site/docs/')).toBe(true);
+    }
+    expect(log.text).not.toContain('secret-plans');
+    expect(log.text).not.toContain('site/src');
+    // A folder's log outside the share, or above it: as nothing.
+    expect((await f.call('GET', f.projectRoute('/files/activity?path=site/src'), f.bob)).status).toBe(404);
+    expect((await f.call('GET', f.projectRoute('/files/activity?path=site'), f.bob)).status).toBe(404);
+    expect((await f.call('GET', f.projectRoute('/files/activity?path=site/docs'), f.bob)).body.activity.length).toBeGreaterThan(0);
+    // Bookmarks: the one inside.
+    const marks = await f.call('GET', f.projectRoute('/bookmarks'), f.bob);
+    expect(marks.body.bookmarks.map((mark: any) => mark.path)).toEqual(['site/docs/guide.md']);
+    expect((await f.files(f.bob, 'site/docs')).body.bookmarkedEntries).toEqual(['guide.md']);
+    // Recent, in the project and across the organization: inside only.
+    const recent = await f.call('GET', f.projectRoute('/files/recent'), f.bob);
+    expect(recent.status).toBe(200);
+    expect(recent.body.recent.map((row: any) => row.path).sort()).toEqual(['site/docs/c.md', 'site/docs/guide.md', 'site/docs/z/a.md']);
+    // Across the organization (Bob is a member: he reads the organization, not this project).
+    const member = (await f.tokens.mintPrincipal('user:bob', ['organization:read'], undefined, undefined, f.organizationId)).token;
+    const org = await f.call('GET', `/api/organizations/${f.organizationId}/files/recent`, member);
+    expect(org.status).toBe(200);
+    expect(org.body.recent.length).toBeGreaterThan(0);
+    expect(org.body.recent.every((row: any) => row.path.startsWith('site/docs/'))).toBe(true);
+  }, 180_000);
+
+  it('lets Can edit change what is inside, never the shared folder itself or anything outside; data inside needs no settings right', async () => {
+    const f = await fixture();
+    expect((await f.share('site/data/raw', ['user:bob'], 'write')).status).toBe(200);
+    expect((await f.change(f.bob, [{ op: 'write', path: 'site/data/raw/pages/n.txt', text: 'new\n', expect: null }])).status).toBe(200);
+    expect((await f.raw(f.maintainer, 'site/data/raw/pages/n.txt')).text).toBe('new\n');
+    const upload = await f.call('POST', f.projectRoute('/files/uploads'), f.bob, 'uploaded', { 'content-type': 'application/octet-stream' });
+    expect(upload.status).toBe(200);
+    expect((await f.change(f.bob, [{ op: 'write', path: 'site/data/raw/up.txt', upload: upload.body.upload, expect: null }])).status).toBe(200);
+    // The shared folder itself stays (403: it is shared, not his); anything outside is as nothing (404).
+    for (const [refused, status] of [
+      [[{ op: 'delete', path: 'site/data/raw' }], 403],
+      [[{ op: 'move', from: 'site/data/raw', to: 'site/data/raw/x' }], 403],
+      [[{ op: 'move', from: 'site/data/raw/pages/a.txt', to: 'site/a.txt' }], 404],
+      [[{ op: 'copy', from: 'site/README.md', to: 'site/data/raw/readme.md' }], 404],
+      [[{ op: 'write', path: 'site/src/x.ts', text: 'x', expect: null }], 404],
+      [[{ op: 'copy', from: 'site/data/raw/pages/a.txt', to: 'site/data/raw/a.txt', fromBranch: 'main' }], 404],
+    ] as const) expect([refused, (await f.change(f.bob, refused as unknown as unknown[])).status]).toEqual([refused, status]);
+    expect((await f.change(f.bob, [{ op: 'delete', path: 'site/data/raw' }])).body.error).not.toMatch(/data|settings/);
+    expect((await f.raw(f.maintainer, 'site/src/x.ts')).status).toBe(404);
+    // A shared file: its content may change, the file itself stays.
+    expect((await f.share('site/README.md', ['user:bob'], 'write')).status).toBe(200);
+    const readme = await f.files(f.bob, 'site/README.md');
+    expect(readme.body.writable).toBe(true);
+    expect((await f.change(f.bob, [{ op: 'write', path: 'site/README.md', text: '# Edited\n', expect: readme.body.version }])).status).toBe(200);
+    expect((await f.change(f.bob, [{ op: 'delete', path: 'site/README.md' }])).status).toBe(403);
+    expect((await f.raw(f.bob, 'site/README.md')).text).toBe('# Edited\n');
+  }, 180_000);
+
+  it('stops at its expiry without anything running, and changes when its owner changes it', async () => {
+    const f = await fixture();
+    const made = await f.share('site/docs', ['user:bob'], 'read', { expiresAt: Date.now() + 1_500 });
+    expect(made.status).toBe(200);
+    expect((await f.files(f.bob, 'site/docs')).status).toBe(200);
+    await new Promise((resolve) => setTimeout(resolve, 1_600));
+    expect((await f.files(f.bob, 'site/docs')).status).toBe(403);
+    // A date already past is refused; no expiry at all is fine.
+    expect((await f.share('site/docs', ['user:bob'], 'read', { expiresAt: Date.now() - 1 })).status).toBe(400);
+    const grantId = made.body.people[0].id;
+    expect((await f.call('PATCH', f.projectRoute(`/file-shares/people/${grantId}`), f.maintainer, { expiresAt: null, access: 'write' })).status).toBe(200);
+    expect((await f.files(f.bob, 'site/docs')).body.writable).toBe(true);
+    // The dialog lists who it is shared with.
+    expect((await f.dialog('site/docs')).body.people).toEqual([expect.objectContaining({ id: grantId, access: 'write', name: 'Bob' })]);
+  }, 120_000);
+
+  it('follows who may share: inside the organization always, outside while the organization allows it, by email with an invite', async () => {
+    const f = await fixture();
+    // Sharing is a maintainer's (project:files:share); Bob cannot reshare what he was given.
+    expect((await f.share('site/docs', ['user:bob'])).status).toBe(200);
+    expect((await f.share('site/docs', ['user:olga'], 'read', {}, f.bob)).status).toBe(403);
+    // Outside the organization: allowed by default.
+    expect((await f.share('site/docs', ['olga@elsewhere.test'])).status).toBe(200);
+    expect((await f.files(f.olga, 'site/docs')).status).toBe(200);
+    // An administrator turns it off: no new outside shares, and the existing ones stop while it is off.
+    const policy = await f.call('PUT', `/api/organizations/${f.organizationId}/conversation-sharing`, f.admin, { outside: false });
+    expect(policy.status).toBe(200);
+    expect(policy.body.outside).toBe(false);
+    expect((await f.call('GET', `/api/organizations/${f.organizationId}/conversation-sharing`, f.maintainer)).body.outside).toBe(false);
+    const refused = await f.share('site/src', ['user:olga']);
+    expect(refused.status).toBe(403);
+    expect(refused.body.error).toMatch(/outside/i);
+    expect((await f.files(f.olga, 'site/docs')).status).toBe(403);
+    expect((await f.share('site/src', ['user:bob'])).status).toBe(200);
+    expect((await f.dialog('site/docs')).body.outside).toBe(false);
+    await f.call('PUT', `/api/organizations/${f.organizationId}/conversation-sharing`, f.admin, { outside: true });
+    expect((await f.files(f.olga, 'site/docs')).status).toBe(200);
+    // Someone without an account: an invite to sign in, the only email sent (people with accounts find it in Shared with me).
+    expect(f.sent.length).toBe(0);
+    const invited = await f.share('site/docs', ['newcomer@example.org'], 'write');
+    expect(invited.status).toBe(200);
+    expect(invited.body.people).toEqual([expect.objectContaining({ grantee: 'email:newcomer@example.org', pending: true, access: 'write' })]);
+    expect(f.sent).toEqual([expect.objectContaining({ to: 'newcomer@example.org', subject: expect.stringContaining('docs') })]);
+    expect(f.sent[0]!.text).toContain('Alice');
+    // An address that has an account is that person: no email.
+    const byEmail = await f.share('site/src', ['DANA@example.com']);
+    expect(byEmail.body.people).toEqual([expect.objectContaining({ grantee: 'user:dana', name: 'Dana' })]);
+    expect(f.sent.length).toBe(1);
+    // Not an address or a person: refused before anything is shared.
+    expect((await f.share('site/docs', ['not an address'])).status).toBe(400);
+    expect((await f.share('site/docs', ['user:nobody'])).status).toBe(400);
+  }, 120_000);
+
+  it('gives what was shared with an email address to whoever signs in with it', async () => {
+    const f = await fixture();
+    f.store.connectUserNames(() => PEOPLE.filter((person) => person.id !== 'dana'));
+    expect((await f.share('site/docs', ['dana@example.com'])).body.people[0].pending).toBe(true);
+    // Dana creates her account with that address.
+    f.store.connectUserNames(() => PEOPLE);
+    const mine = await f.call('GET', '/api/files/shared-with-me', f.dana);
+    expect(mine.status).toBe(200);
+    expect(mine.body.shared).toEqual([expect.objectContaining({ path: 'site/docs', name: 'docs', access: 'read' })]);
+    expect((await f.files(f.dana, 'site/docs')).status).toBe(200);
+    expect((await f.dialog('site/docs')).body.people).toEqual([expect.objectContaining({ grantee: 'user:dana', name: 'Dana' })]);
+  }, 120_000);
+
+  it('lists Shared with me from write-time rows, newest first, from every organization, without what expired', async () => {
+    const f = await fixture();
+    const other = await f.store.createOrganization({ name: 'Elsewhere Inc', ownerUserId: 'olga' });
+    const elsewhere = await f.store.createProject('Reports', {}, other.id);
+    expect((await f.share('site/docs', ['user:bob'])).status).toBe(200);
+    expect((await f.share('site/README.md', ['user:bob'], 'write', { expiresAt: Date.now() + 60_000 })).status).toBe(200);
+    expect((await f.share('site/src', ['user:bob'], 'read', { expiresAt: Date.now() + 1_000 })).status).toBe(200);
+    // Shared by Olga in her own organization's project (written as the API would).
+    const { putFileGrant } = await import('../src/store/file-shares.js');
+    await putFileGrant(f.store.db, { projectId: elsewhere.id, organizationId: other.id, path: 'q3', kind: 'folder', grantee: 'user:bob', access: 'read',
+      data: true, createdBy: 'user:olga', at: Date.now() + 5 });
+    await new Promise((resolve) => setTimeout(resolve, 1_100));
+    const mine = await f.call('GET', '/api/files/shared-with-me', f.bob);
+    expect(mine.status).toBe(200);
+    expect(mine.body.shared.map((row: any) => [row.name, row.projectName, row.organizationName, row.access, row.sharedByLabel])).toEqual([
+      ['q3', 'Reports', 'Elsewhere Inc', 'read', 'Olga Outside'],
+      ['README.md', 'Site Builder', expect.any(String), 'write', 'Alice'],
+      ['docs', 'Site Builder', expect.any(String), 'read', 'Alice'],
+    ]);
+    expect(mine.body.shared[1]).toEqual(expect.objectContaining({ kind: 'file', path: 'site/README.md', projectId: f.project.id, expiresAt: expect.any(Number) }));
+    // A page at a time.
+    const first = await f.call('GET', '/api/files/shared-with-me?limit=2', f.bob);
+    expect(first.body.shared.length).toBe(2);
+    const second = await f.call('GET', `/api/files/shared-with-me?limit=2&after=${encodeURIComponent(first.body.next)}`, f.bob);
+    expect(second.body.shared.map((row: any) => row.name)).toEqual(['docs']);
+    // Only people have a Shared with me.
+    expect((await f.call('GET', '/api/files/shared-with-me', undefined)).status).toBe(401);
+  }, 120_000);
+
+  it('works the same for the person\'s own API token, which no project fences', async () => {
+    const f = await fixture();
+    expect((await f.share('site/docs', ['user:bob'])).status).toBe(200);
+    const unscoped = (await f.tokens.mintPrincipal('user:bob', [], undefined)).token;
+    expect((await f.files(unscoped, 'site/docs')).status).toBe(200);
+    expect((await f.files(unscoped, 'site/src')).status).toBe(404);
+    // A token fenced to another project does not reach it.
+    const fenced = (await f.tokens.mintPrincipal('user:bob', [], 'project_elsewhere')).token;
+    expect((await f.files(fenced, 'site/docs')).status).toBe(403);
+  }, 120_000);
+});
+
+describe('by link: latest, snapshot and upload only, with expiry', () => {
+  beforeEach(() => { backend = chosen; });
+  it('serves the latest version under a Latest link, the pinned one under a Snapshot, and ends each at its expiry', async () => {
+    const f = await fixture();
+    await f.call('PUT', `/api/organizations/${f.organizationId}/conversation-sharing`, f.admin, { enabled: true });
+    const latest = await f.link('site/docs', 'latest');
+    expect(latest.status).toBe(200);
+    const snapshot = await f.link('site/docs', 'snapshot', { expiresAt: Date.now() + 2_000 });
+    expect(snapshot.status).toBe(200);
+    const dialog = await f.dialog('site/docs');
+    expect(dialog.body.links.map((entry: any) => entry.kind)).toEqual(['latest', 'snapshot']);
+    const [latestId, snapshotId] = dialog.body.links.map((entry: any) => linkId(entry.url));
+    expect((await f.change(f.maintainer, [{ op: 'write', path: 'site/docs/later.md', text: 'later\n', expect: null }])).status).toBe(200);
+    expect((await f.shared(latestId)).body.entries.map((entry: any) => entry.name)).toEqual(['guide.md', 'later.md']);
+    expect((await f.shared(latestId, '/raw?path=later.md')).text).toBe('later\n');
+    expect((await f.shared(snapshotId)).body.entries.map((entry: any) => entry.name)).toEqual(['guide.md']);
+    // Nothing outside the shared folder, by either link.
+    for (const id of [latestId, snapshotId]) {
+      expect((await f.shared(id, '?path=..')).status).toBe(404);
+      expect((await f.shared(id, '/raw?path=../src/app.ts')).status).toBe(404);
+    }
+    // Its expiry: gone, page and API, with nothing running.
+    await new Promise((resolve) => setTimeout(resolve, 2_100));
+    expect((await f.shared(snapshotId)).status).toBe(404);
+    expect((await fetch(`${f.server.url}/share/files/${snapshotId}`)).status).toBe(404);
+    expect((await f.shared(latestId)).status).toBe(200);
+    // Changing a link's expiry, and ending it.
+    expect((await f.call('PATCH', f.projectRoute('/file-shares?path=site/docs&kind=latest'), f.maintainer, { expiresAt: Date.now() + 60_000 })).body.expiresAt)
+      .toBeGreaterThan(Date.now());
+    expect((await f.call('DELETE', f.projectRoute('/file-shares?path=site/docs&kind=latest'), f.maintainer)).status).toBe(200);
+    expect((await f.shared(latestId)).status).toBe(404);
+  }, 120_000);
+
+  it('answers every link only while the organization allows public links', async () => {
+    const f = await fixture();
+    expect((await f.link('site/docs', 'latest')).status).toBe(403);
+    await f.call('PUT', `/api/organizations/${f.organizationId}/conversation-sharing`, f.admin, { enabled: true });
+    const made = await f.link('site/docs', 'latest');
+    expect(made.status).toBe(200);
+    const id = linkId(made.body.links.find((entry: any) => entry.kind === 'latest').url);
+    expect((await f.shared(id)).status).toBe(200);
+    await f.call('PUT', `/api/organizations/${f.organizationId}/conversation-sharing`, f.admin, { enabled: false });
+    expect((await f.shared(id)).status).toBe(404);
+    // People's shares do not depend on it.
+    expect((await f.share('site/docs', ['user:bob'])).status).toBe(200);
+  }, 120_000);
+
+  it('takes files into a data folder through an Upload only link, which shows nothing of what is there', async () => {
+    const f = await fixture();
+    await f.call('PUT', `/api/organizations/${f.organizationId}/conversation-sharing`, f.admin, { enabled: true });
+    // Only into data: a drop box never commits to a repository.
+    expect((await f.link('site/docs', 'upload')).status).toBe(400);
+    const made = await f.link('site/data/raw/pages', 'upload');
+    expect(made.status).toBe(200);
+    const id = linkId(made.body.links.find((entry: any) => entry.kind === 'upload').url);
+    // What the drop page learns: that it is a drop box, and its folder's name. No entries, no files.
+    const info = await f.shared(id);
+    expect(info.status).toBe(200);
+    expect(info.body).toEqual({ shared: { kind: 'upload', name: 'pages', createdAt: expect.any(Number) } });
+    expect((await f.shared(id, '?path=a.txt')).status).toBe(404);
+    expect((await f.shared(id, '/raw?path=a.txt')).status).toBe(404);
+    const drop = (name: string, bytes: string) => f.call('POST', `/api/shared-files/${id}/uploads?name=${encodeURIComponent(name)}`, undefined, bytes,
+      { 'content-type': 'application/octet-stream' });
+    const one = await drop('hello.txt', 'hello\n');
+    expect(one).toEqual(expect.objectContaining({ status: 200, body: { name: 'hello.txt', size: 6 } }));
+    // A name already there is never overwritten (the uploader cannot see it): the new file gets another name.
+    expect((await drop('hello.txt', 'again\n')).body.name).toBe('hello (1).txt');
+    expect((await drop('a.txt', 'not alpha\n')).body.name).toBe('a (1).txt');
+    // A name with a path keeps its last part only.
+    expect((await drop('../../evil.sh', 'x')).body.name).toBe('evil.sh');
+    expect((await f.raw(f.maintainer, 'site/data/raw/pages/hello.txt')).text).toBe('hello\n');
+    expect((await f.raw(f.maintainer, 'site/data/raw/pages/hello (1).txt')).text).toBe('again\n');
+    expect((await f.raw(f.maintainer, 'site/data/raw/pages/a.txt')).text).toBe('alpha\n');
+    expect((await f.raw(f.maintainer, 'site/data/raw/pages/evil.sh')).status).toBe(200);
+    // The activity log says it came through a link.
+    const log = await f.call('GET', f.projectRoute('/files/activity?path=site/data/raw/pages/hello.txt'), f.maintainer);
+    expect(log.body.activity[0]).toEqual(expect.objectContaining({ op: 'add' }));
+    // Reads through it are refused, uploads through other links too.
+    const latest = await f.link('site/docs', 'latest');
+    const latestId = linkId(latest.body.links.find((entry: any) => entry.kind === 'latest').url);
+    expect((await f.call('POST', `/api/shared-files/${latestId}/uploads?name=x.txt`, undefined, 'x', { 'content-type': 'application/octet-stream' })).status).toBe(404);
+    // Ended: nothing more lands.
+    await f.call('DELETE', f.projectRoute('/file-shares?path=site/data/raw/pages&kind=upload'), f.maintainer);
+    expect((await drop('late.txt', 'late')).status).toBe(404);
+  }, 180_000);
+});
+});

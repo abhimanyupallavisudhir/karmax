@@ -7,6 +7,7 @@ import { activityActor, type FileActivityRow, type FileActivityVia } from '../do
 import { FileAccessError, FileNotFoundError, placeOf, splitPath, type DataPlace, type ProjectFiles, type WritePlaces } from '../world/project-files.js';
 import { recordGitLandings, type GitActivityDeps } from '../world/git-file-activity.js';
 import { forEachConcurrent } from '../util/async-batch.js';
+import { OUTSIDE_SHARE, shareReads, shareReadsData, type ShareRoot } from '../domain/file-shares.js';
 
 /**
  * The Files page's activity, Recent and bookmarks behind the API (wiki
@@ -20,18 +21,24 @@ import { forEachConcurrent } from '../util/async-batch.js';
 
 /** What the caller may do in one project's Files. */
 export interface FilesAccess {
-  /** repository:read: the project's Files at all. */
+  /** repository:read: the project's Files at all (or, with `roots`, the files shared with them). */
   read: boolean;
   /** project:settings:read: its data's contents too. */
   data: boolean;
+  /**
+   * Someone without repository:read who holds shares (the permission engine's
+   * `file-share` rule): only these files and folders, and nothing else of the
+   * project — every answer here leaves the rest out, as if it did not exist.
+   */
+  roots?: ShareRoot[];
 }
 
 export interface FilesCaller {
   /** Who they are (an API principal: `user:<id>`, a task's agent…). */
   principal: string;
   access(projectId: string): Promise<FilesAccess>;
-  /** May they change files at this place (merge-into its branch; data: project:settings:write)? */
-  mayWrite(projectId: string, place: PlaceInfo): Promise<boolean>;
+  /** May they change files at this place (merge-into its branch; data: project:settings:write; a share: Can edit on that path)? */
+  mayWrite(projectId: string, place: PlaceInfo, filesPath: string): Promise<boolean>;
 }
 
 /** A repository or data resource of a project, as Files lays it out. */
@@ -129,17 +136,30 @@ export class FilesActivity {
     return [...info.segments, ...(inside ? inside.split('/') : [])].join('/');
   }
 
-  /** May the caller read this place's files? Repositories: repository:read; data: project:settings:read too. */
-  private async readable(caller: FilesCaller, projectId: string, info: PlaceInfo | undefined): Promise<boolean> {
+  /**
+   * May the caller read this place's files (at `inside`, when given)?
+   * Repositories: repository:read; data: project:settings:read too. Someone
+   * holding only shares: what is shared with them (data only if its sharer
+   * could read data); without `inside`, whether any of the place is.
+   */
+  private async readable(caller: FilesCaller, projectId: string, info: PlaceInfo | undefined, inside?: string): Promise<boolean> {
     if (!info) return false;
     const access = await caller.access(projectId);
-    return access.read && (info.kind === 'repository' || access.data);
+    if (!access.read) return false;
+    if (!access.roots) return info.kind === 'repository' || access.data;
+    if (inside === undefined) return access.roots.some((root) => startsWithSegments(root.segments, info.segments) || startsWithSegments(info.segments, root.segments));
+    const segments = splitPath(this.filesPath(info, inside));
+    return info.kind === 'repository' ? shareReads(access.roots, segments) : shareReadsData(access.roots, segments);
   }
 
   /** Where `filesPath` lives, for a caller who may read it; else "nothing at" (never "you may not"). */
   private async readablePlace(caller: FilesCaller, projectId: string, filesPath: string): Promise<{ info: PlaceInfo; inside: string }> {
-    const located = await this.locate(projectId, filesPath);
-    if (!located || !(await this.readable(caller, projectId, located.info))) throw new FileNotFoundError(`Nothing at ${splitPath(filesPath).join('/')}`);
+    const access = await caller.access(projectId);
+    let located: Awaited<ReturnType<FilesActivity['locate']>>;
+    try { located = await this.locate(projectId, filesPath); }
+    catch (error) { throw access.roots ? new FileNotFoundError(OUTSIDE_SHARE) : error; }
+    if (!located || !(await this.readable(caller, projectId, located.info, located.inside)))
+      throw new FileNotFoundError(access.roots ? OUTSIDE_SHARE : `Nothing at ${splitPath(filesPath).join('/')}`);
     return located;
   }
 
@@ -188,12 +208,35 @@ export class FilesActivity {
     const out: ActivityView[] = [];
     for (const row of rows) {
       const info = await this.placeInfo(projectId, row.place);
-      if (!(await this.readable(caller, projectId, info))) continue;
-      const { id: _id, ...rest } = row;
-      out.push({ ...rest, filesPath: this.filesPath(info!, row.path), ...(row.fromPath !== undefined ? { fromFilesPath: this.filesPath(info!, row.fromPath) } : {}),
-        ...await labels.of(row.actor) });
+      const view = await this.shownRow(caller, projectId, info, row);
+      if (!view) continue;
+      out.push({ ...view, ...await labels.of(row.actor) });
     }
     return { activity: out, ...(next !== undefined ? { next } : {}) };
+  }
+
+  /**
+   * A row of the log as this caller may see it, or nothing. Someone holding
+   * only shares sees what happened inside them: a move across a share's edge
+   * shows as the file arriving (an add) or leaving (a delete), never where it
+   * came from or went; a data place's id is not given.
+   */
+  private async shownRow(caller: FilesCaller, projectId: string, info: PlaceInfo | undefined, row: FileActivityRow): Promise<Omit<ActivityView, 'actorLabel'> | undefined> {
+    if (!info) return undefined;
+    const { id: _id, ...rest } = row;
+    const access = await caller.access(projectId);
+    if (!access.roots) {
+      if (!(await this.readable(caller, projectId, info))) return undefined;
+      return { ...rest, filesPath: this.filesPath(info, row.path), ...(row.fromPath !== undefined ? { fromFilesPath: this.filesPath(info, row.fromPath) } : {}) };
+    }
+    const to = await this.readable(caller, projectId, info, row.path);
+    const from = row.fromPath !== undefined && await this.readable(caller, projectId, info, row.fromPath);
+    const place = info.kind === 'data' ? '' : row.place;
+    const { fromPath: _from, ...plain } = rest;
+    if (to && from) return { ...rest, place, filesPath: this.filesPath(info, row.path), fromFilesPath: this.filesPath(info, row.fromPath!) };
+    if (to) return { ...plain, place, ...(row.op === 'move' ? { op: 'add' as const } : {}), filesPath: this.filesPath(info, row.path) };
+    if (from) return { ...plain, place, op: 'delete', path: row.fromPath!, filesPath: this.filesPath(info, row.fromPath!) };
+    return undefined;
   }
 
   // ── opened files and Recent ────────────────────────────────────────────────
@@ -215,7 +258,8 @@ export class FilesActivity {
     await forEachConcurrent([...projectIds], async (projectId) => { if ((await caller.access(projectId)).read) readable.add(projectId); }, 8);
     const cursor = decodeCursor(options.after);
     const page = await recentFiles(this.deps.store.db, actor, { projects: projectIds.filter((projectId) => readable.has(projectId)), limit: options.limit ?? 20, ...(cursor ? { after: cursor } : {}),
-      readable: async (projectId, place) => this.readable(caller, projectId, await this.placeInfo(projectId, place)) });
+      readable: async (projectId, place, path) => this.readable(caller, projectId, await this.placeInfo(projectId, place),
+        (await caller.access(projectId)).roots ? path : undefined) });
     const labels = new Labels(this.deps.store);
     const recent: RecentView[] = [];
     for (const row of page.rows) {
@@ -241,7 +285,7 @@ export class FilesActivity {
     const views: Array<FileBookmarkView & { checked?: boolean }> = [];
     for (const row of rows) {
       const info = await this.placeInfo(projectId, row.place);
-      if (!(await this.readable(caller, projectId, info))) continue;
+      if (!(await this.readable(caller, projectId, info, access.roots ? row.path : undefined))) continue;
       const path = this.filesPath(info!, row.path);
       views.push({ kind: 'file', projectId, path, name: path.slice(path.lastIndexOf('/') + 1), folder: row.kind === 'folder', createdBy: row.createdBy,
         ...await labels.of(row.createdBy).then((label) => label.actorLabel ? { createdByLabel: label.actorLabel } : {}),
@@ -266,7 +310,8 @@ export class FilesActivity {
     await forEachConcurrent(marks.map((mark, i) => ({ mark, i })), async ({ mark, i }) => {
       try {
         const access = await caller.access(mark.projectId);
-        const node = await this.deps.files.stat(mark.projectId, mark.path, { data: access.data, view: { kind: 'default' } });
+        const data = access.roots ? shareReadsData(access.roots, splitPath(mark.path)) : access.data;
+        const node = await this.deps.files.stat(mark.projectId, mark.path, { data, view: { kind: 'default' } });
         if ((node.kind === 'directory') !== mark.folder) found[i] = { gone: true };
         else if (node.size !== undefined && node.kind === 'file') found[i] = { size: node.size };
       } catch (error) { if (error instanceof FileNotFoundError) found[i] = { gone: true }; }
@@ -278,6 +323,7 @@ export class FilesActivity {
   async bookmarkState(caller: FilesCaller, projectId: string, filesPath: string, names?: readonly string[])
     : Promise<{ bookmarked: boolean; mayBookmark: boolean; inside?: string[] }> {
     const located = await this.locate(projectId, filesPath).catch(() => undefined);
+    const roots = (await caller.access(projectId)).roots;
     const rows = names?.length ? await fileBookmarks(this.deps.store.db, projectId) : [];
     const inside: string[] = [];
     if (names?.length) {
@@ -290,12 +336,12 @@ export class FilesActivity {
         const path = this.filesPath(info, row.path);
         const parent = path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '';
         const name = path.slice(path.lastIndexOf('/') + 1);
-        if (parent === base && wanted.has(name)) inside.push(name);
+        if (parent === base && wanted.has(name) && (!roots || shareReads(roots, splitPath(path)))) inside.push(name);
       }
     }
     if (!located) return { bookmarked: false, mayBookmark: false, ...(names ? { inside } : {}) };
     const bookmarked = Boolean(await fileBookmark(this.deps.store.db, projectId, located.info.place, located.inside));
-    return { bookmarked, mayBookmark: await caller.mayWrite(projectId, located.info), ...(names ? { inside } : {}) };
+    return { bookmarked, mayBookmark: await caller.mayWrite(projectId, located.info, this.filesPath(located.info, located.inside)), ...(names ? { inside } : {}) };
   }
 
   /**
@@ -306,10 +352,10 @@ export class FilesActivity {
     const actor = activityActor(caller.principal);
     if (!actor) throw new FileAccessError('Only people and tasks bookmark.');
     const { info, inside } = await this.readablePlace(caller, projectId, filesPath);
-    if (!(await caller.mayWrite(projectId, info))) throw new FileAccessError(info.kind === 'data'
+    if (!(await caller.mayWrite(projectId, info, this.filesPath(info, inside)))) throw new FileAccessError(info.kind === 'data'
       ? 'Bookmarking data needs permission to change it (project:settings:write).' : `Bookmarking here needs permission to land work on ${info.branch} (merge-into:${info.branch}).`);
     const access = await caller.access(projectId);
-    const node = await this.deps.files.stat(projectId, this.filesPath(info, inside), { data: access.data, view: { kind: 'default' } });
+    const node = await this.deps.files.stat(projectId, this.filesPath(info, inside), { data: access.roots ? true : access.data, view: { kind: 'default' } });
     const row: FileBookmarkRow = { projectId, place: info.place, path: inside, kind: node.kind === 'directory' ? 'folder' : 'file', createdBy: actor, createdAt: this.now() };
     const result = await addFileBookmark(this.deps.store.db, row);
     if (result.created) await this.audit(caller, projectId, 'bookmark.added', result.row, this.filesPath(info, inside));
@@ -323,7 +369,7 @@ export class FilesActivity {
   /** Remove one, whoever added it (it is shared). Gone paths can be removed too. */
   async unbookmark(caller: FilesCaller, projectId: string, filesPath: string): Promise<boolean> {
     const { info, inside } = await this.readablePlace(caller, projectId, filesPath);
-    if (!(await caller.mayWrite(projectId, info))) throw new FileAccessError(info.kind === 'data'
+    if (!(await caller.mayWrite(projectId, info, this.filesPath(info, inside)))) throw new FileAccessError(info.kind === 'data'
       ? 'Removing a bookmark of data needs permission to change it (project:settings:write).' : `Removing a bookmark here needs permission to land work on ${info.branch} (merge-into:${info.branch}).`);
     const removed = await removeFileBookmark(this.deps.store.db, projectId, info.place, inside);
     if (removed) await this.audit(caller, projectId, 'bookmark.removed', removed, filesPath);
@@ -335,6 +381,8 @@ export class FilesActivity {
       detail: { kind: 'file', place: row.place, path: row.path, filesPath, folder: row.kind === 'folder', by: row.createdBy } });
   }
 }
+
+const startsWithSegments = (path: readonly string[], prefix: readonly string[]) => prefix.length <= path.length && prefix.every((part, i) => path[i] === part);
 
 function dataInfo(mount: DataPlace): PlaceInfo {
   return { kind: 'data', place: mount.id, segments: mount.segments, name: mount.name, shape: mount.shape };
@@ -349,6 +397,7 @@ class Labels {
     if (!label) {
       label = (async () => {
         if (actor.startsWith('user:')) { const name = await this.store.userDisplayName(actor.slice(5)).catch(() => undefined); return name ? { actorLabel: name } : {}; }
+        if (actor.startsWith('link:')) return { actorLabel: 'Upload link' };
         if (actor.startsWith('task:')) {
           const task = await this.store.getTask(actor.slice(5)).catch(() => undefined);
           return task ? { actorLabel: task.num != null ? `#${task.num}` : 'A task' } : {};
