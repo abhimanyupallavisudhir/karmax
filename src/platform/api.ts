@@ -82,7 +82,7 @@ import { MANAGED_COMPUTE } from '../world/connections.js';
 import { taskProvider } from '../world/task-provider.js';
 import { ANY_PROVIDER, applyComputer, assertInFlightComputerEdit, computerOf, computerResizable, describeMachine, isAnyProvider, isComputerless, machineShape, normalizeComputer, sameMachine,
   type ComputerSpec, type MachineShape, worldMachine, LOCAL_WORLD_KINDS, NO_COMPUTER, runsOnHost,
-  MAX_PRICE_BY_PARAM, maxPriceSetter, type MaxPriceSetter } from '../domain/computer.js';
+  MAX_PRICE_BY_PARAM, maxPriceSetter, withoutMaxPrice, type MaxPriceSetter } from '../domain/computer.js';
 import { resolveParamsLayers, assembleTaskInput, projectSettingsFor, globalSettingsFor, effectiveRepos, ValueMap } from './params.js';
 import { splitSharedSettings } from '../domain/shared-settings.js';
 import { coordinatorRetryMinutes, coordinatorSetting, normalizeCoordinatorSetting, coordinatorRolePrompt, rolePromptMarkerFor,
@@ -6802,6 +6802,15 @@ export class KarmaxApi {
     if (group.committedAttemptId) throw new Error('no more attempts can be added after an attempt enters Merge');
     const { archived: _archived, draft: _draft, triggers: _triggers, triggerState: _triggerState,
       repeatable: _repeatable, runOf: _runOf, ...workflowParams } = source.params;
+    // A max price goes with it only when someone is recorded as setting it
+    // (with who): one nobody is (from before `_maxPriceBy`) may be a quote
+    // the console saved or a resize re-priced, and stranded pramana #231's
+    // third attempt behind its first one's $0.357/h (2026-12-13).
+    if (!workflowParams[MAX_PRICE_BY_PARAM] && workflowParams.computer) {
+      const computer = withoutMaxPrice(workflowParams.computer);
+      if (computer) workflowParams.computer = computer;
+      else delete workflowParams.computer;
+    }
     const start = this.resolveStart(source.workflow, source.workflowVersion,
       (await this.deps.store.getProject(source.projectId))?.organizationId);
     const confirmerField = start?.manifest.params.find((f) => f.type === 'confirmer');

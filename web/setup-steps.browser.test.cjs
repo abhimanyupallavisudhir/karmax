@@ -29,6 +29,11 @@ function run(taskId, turnId, start, phases, end) {
   return events;
 }
 
+// pramana #231 (2026-12-13): "Any" found nothing within its max price with room.
+const ROUTED = "Every computer this task can use at up to $0.357/h is full (Hetzner (tavya's): 872 of its 1024 GB of disk taken). "
+  + "Waiting for one to free up, or run on Google Cloud (tavya's) at $0.547/h.";
+const WAIT_LINE = "Waiting for a machine: Every computer this task can use at up to $0.357/h is full (Hetzner (tavya's): 872 of its 1024 GB of disk taken).";
+
 const PIP = Array.from({ length: 20 }, (_, i) => i === 19
   ? 'ERROR: Could not install packages due to an OSError: [Errno 28] No space left on device' : `  Downloading part-${i}.whl (120 MB)`).join('\n');
 
@@ -41,6 +46,7 @@ const PIP = Array.from({ length: 20 }, (_, i) => i === 19
     const ready = task('ok', 1, 'Fine-tune the classifier', { stage: 'do', status: 'active' });
     const broken = task('bad', 2, 'Train on the full corpus', { stage: 'setup', status: 'waiting' });
     const live = task('live', 3, 'Rerun the evaluation', { stage: 'setup', status: 'active' });
+    const waiting = task('wait', 4, 'Xia-Shang-Zhou chronology', { stage: 'setup', status: 'waiting' });
     const ask = (id, ts) => ({ id: `${id}-m0`, role: 'user', text: 'Train the model on the full corpus.', ts });
 
     const events = {
@@ -69,6 +75,12 @@ const PIP = Array.from({ length: 20 }, (_, i) => i === 19
           ['pip install -r requirements.txt', 30, 'failed', `no space left on device\n\n${PIP}`, 'command'],
         ], { phase: 'failed', detail: 'pip install -r requirements.txt — no space left on device' }),
       ],
+      // Picking a computer, then waiting for room: said with its reason, marked waiting.
+      wait: [
+        ...run('wait', 'setup-w', 1, [['Picking a computer', 1, 'started']]),
+        { ...step('wait', 'setup-w', at(3), '1-p', 'status', 'updated', 'Picking a computer', WAIT_LINE), payload: {
+          ...step('wait', 'setup-w', at(3), '1-p', 'status', 'updated', 'Picking a computer', WAIT_LINE).payload, waiting: true } },
+      ],
       live: run('live', 'setup-l', 1, [
         ['Picking a computer', 1, 'completed', 'E2B · 8 CPU · 8 GB · 29 GB disk'],
         ['Starting the computer', 12, 'completed'],
@@ -83,6 +95,8 @@ const PIP = Array.from({ length: 20 }, (_, i) => i === 19
         outOfDisk: true, usage: { provider: 'hetzner', disk: { usedMb: 217 * 1024, totalMb: 217 * 1024 }, maxDiskGb: 1024 },
         actions: [{ name: 'retry', enabled: true }, { name: 'cancel', enabled: true, danger: true }] }),
       live: taskView(live, { messages: [ask('live', at(0))], status: 'active', stage: 'setup', actions: [] }),
+      wait: taskView(waiting, { messages: [ask('wait', at(0))], status: 'waiting', stage: 'setup',
+        waitingFor: { kind: 'retry', summary: 'Waiting for a machine', detail: ROUTED, until: Date.now() + 30_000 }, actions: [] }),
     };
     const posted = [];
 
@@ -90,7 +104,7 @@ const PIP = Array.from({ length: 20 }, (_, i) => i === 19
       const context = await browser.newContext({ serviceWorkers: 'block', colorScheme: scheme,
         viewport: phone ? { width: 390, height: 780 } : { width: 1280, height: 820 }, ...(phone ? { isMobile: true, hasTouch: true } : {}) });
       context.setDefaultTimeout(8000);
-      await fakeConsole(context, { project, tasks: [ready, broken, live], api(p, request) {
+      await fakeConsole(context, { project, tasks: [ready, broken, live, waiting], api(p, request) {
         const id = /^\/api\/tasks\/([^/]+)/.exec(p)?.[1];
         if (request.method() === 'POST') { posted.push(`${p} ${request.postData()}`); return { ok: true }; }
         if (id && p === `/api/tasks/${id}`) return views[id];
@@ -131,6 +145,23 @@ const PIP = Array.from({ length: 20 }, (_, i) => i === 19
         /Restoring project data · 120 GB of 207 GB/, `${label}: the live line says the phase, not "Starting agent"`);
 
       if (shots) await page.screenshot({ path: path.join(shots, `setup-running-${scheme}${phone ? '-phone' : ''}.png`) });
+      assert.equal(await running.locator('.presence-dot').first().evaluate((dot) => getComputedStyle(dot).animationName), 'pulse',
+        `${label}: work under way pulses`);
+
+      // Waiting for room: the phase says why, as a wait for a runner does, and nothing pulses as if it worked.
+      await open(4);
+      const held = page.locator('#ck-thread details.setup-fold');
+      await held.waitFor();
+      assert.equal(await held.evaluate((d) => d.open), true, `${label}: a setup waiting for room stays open`);
+      assert.match(await held.locator(':scope > summary').innerText(), /Setting up computer\s*Picking a computer · Waiting for a machine: Every computer this task can use at up to \$0\.357\/h is full/,
+        `${label}: it says it waits, and why`);
+      const dots = held.locator('.presence-dot');
+      assert.ok(await dots.count() >= 2, `${label}: the group and its phase each have a mark`);
+      assert.deepEqual(await dots.evaluateAll((all) => all.map((dot) => getComputedStyle(dot).animationName)), Array(await dots.count()).fill('none'),
+        `${label}: no spinner while it waits`);
+      assert.equal(await page.locator('.conversation-presence.waiting').count() >= 1, true, `${label}: the live line is a wait, not work`);
+      assert.equal(await page.getByRole('button', { name: /Run on Google Cloud/ }).count() >= 1, true, `${label}: and offers the computer it could run on now`);
+      if (shots) await page.screenshot({ path: path.join(shots, `setup-waiting-${scheme}${phone ? '-phone' : ''}.png`) });
 
       // Failed: the latest attempt opens by itself, says what and why, with the output and the fixes.
       await open(2);
