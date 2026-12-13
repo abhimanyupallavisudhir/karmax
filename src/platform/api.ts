@@ -102,7 +102,7 @@ import { commitProjectWiki, wikiPageAt, ensureProjectWikiRepository, fetchProjec
 import { applyAgentSpec, defaultModel, defaultEffort, ProfileResolver, organizationProfileId, profileVisibleTo, projectProfileId } from '../agent/profiles.js';
 import { effectiveParams, inputParamValues, isSet, sameValue, type EffectiveTaskParams, type ParamSource } from './effective-params.js';
 import { AUTHORIZER_DEFAULT, AUTHORIZER_FIELD, normalizeAuthorizer, type AuthorizerRoute, type AutoApproval } from '../domain/task-authorizer.js';
-import { adoptJudgeAsAuthorizer } from './task-authorizer-migration.js';
+import { adoptJudgeAsAuthorizer, forgetJudgeAsAuthorizer } from './task-authorizer-migration.js';
 import { authorizerNominees, autoApprovalOf, autoApprovesNow, markAutoApprovalRevoked, recordAutoApproval, taskAuthorizerField, type Nominees } from './task-authorizer.js';
 import { defaultAgentProfile } from './readiness.js';
 import { assertQuote, computerRoute, readQuote, type ComputeQuote } from './computer-route.js';
@@ -4943,7 +4943,9 @@ export class KarmaxApi {
       throw new ValidationError(coordinatorSetting(task.params) ? 'a started task cannot be deleted; retire it instead (its stage menu\'s Retire)'
         : 'a started task cannot be deleted; cancel it instead');
     this.armer?.disarm(taskId);
-    // Deleting the project's Authorizer puts its routes back as they were.
+    // Deleting the project's Authorizer puts its routes back as they were, and new tasks no longer name it.
+    if ((await projectJudge(this.deps.store, task.projectId))?.task.id === taskId)
+      await forgetJudgeAsAuthorizer(this.deps.store, task).catch(() => undefined);
     (await removeJudge(this.deps.store, task.projectId, taskId));
     (await this.deps.store.deleteTask(taskId));
   }

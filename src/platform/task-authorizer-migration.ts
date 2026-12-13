@@ -69,3 +69,16 @@ export async function migrateJudgesToAuthorizerField(store: Store): Promise<Task
   if (!report.failures.length) await store.kvSet(TASK_AUTHORIZER_MIGRATION_KEY, JSON.stringify(report));
   return report;
 }
+
+/** A judge deleted: take it out of its scope's Task defaults, where it named
+ *  itself (adoptJudgeAsAuthorizer). With nothing left there, the row inherits again. */
+export async function forgetJudgeAsAuthorizer(store: Pick<Store, 'getProject' | 'getSettings' | 'setSettings'>,
+  judge: Pick<TaskRecord, 'id' | 'projectId' | 'params'>): Promise<void> {
+  const scopeKey = await judgeDefaultsScope(store, judge);
+  const row = (await store.getSettings(scopeKey, COMMON_SETTINGS_WORKFLOW)) ?? {};
+  const current = row[AUTHORIZER_FIELD];
+  if (!Array.isArray(current) || !current.includes(`avatar:${judge.id}`)) return;
+  const next = current.filter((selector) => selector !== `avatar:${judge.id}`);
+  const { [AUTHORIZER_FIELD]: _gone, ...rest } = row;
+  await store.setSettings(scopeKey, COMMON_SETTINGS_WORKFLOW, next.length ? { ...rest, [AUTHORIZER_FIELD]: next } : rest);
+}

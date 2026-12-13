@@ -32298,7 +32298,9 @@ function authorizerRouteHtml(request) {
   }
   return '';
 }
-const requestedFromWords = (request) => request.authorizerRoute?.asked?.length && !request.authorizerRoute.fallback && !request.authorizerRoute.auto ? 'Asked its Authorizer:' : 'Requested from';
+function requestedFromWords(request) {
+  return request.authorizerRoute?.asked?.length && !request.authorizerRoute.fallback && !request.authorizerRoute.auto ? 'Asked its Authorizer:' : 'Requested from';
+}
 globalThis.document?.addEventListener('click', async (event) => {
   const button = event.target?.closest?.('.approval-history-row [data-aa-revoke], .approval-request [data-aa-revoke], .credential-request [data-aa-revoke]');
   if (!button) return;

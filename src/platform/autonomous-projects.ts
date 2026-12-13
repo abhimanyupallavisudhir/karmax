@@ -131,6 +131,8 @@ export async function setUpAutonomy(
     // Nothing half made is left behind: the Authorizer it installed goes, its
     // routes back as they were, and so do the drafts, so a retry starts clean.
     if (installedJudge) {
+      const judgeTask = await store.getTask(installedJudge);
+      if (judgeTask) await (await import('./task-authorizer-migration.js')).forgetJudgeAsAuthorizer(store, judgeTask).catch(() => undefined);
       await removeJudge(store, projectId, installedJudge).catch(() => undefined);
       created.push(installedJudge);
     }
