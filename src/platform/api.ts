@@ -5,7 +5,9 @@ import * as __asyncCollections from '../util/async-collections.js';
 import { CEO_KEY, RETIRE_NEEDS_PERSON, RETIRE_NOT_CANCEL, RETIRE_TARGET, retireLabel } from '../domain/coordinator.js';
 import { cleanedReviewFiles } from '../domain/changed-files.js';
 import { withSpendResolutions } from './spend-review.js';
-import { withReviewArtifacts } from '../store/review-artifacts.js';
+import { isWebTarget, releaseReviewArtifacts, snapshotReviewArtifact, withReviewArtifacts } from '../store/review-artifacts.js';
+import { ReviewInfoRejected, validateReviewActions } from '../agent/review-info.js';
+import { worldHandleForView } from '../world/resolve.js';
 import { projectAutonomy, setUpAutonomy } from './autonomous-projects.js';
 import { normalizeSharing, personalAskText, possessive, sharingAllows, sharingAlwaysFor, sharingShows } from '../domain/personal-items.js';
 import { ownerOnlyText, personalAvatar, personalDecider, personalSpendAsk } from './personal-owner.js';
@@ -164,10 +166,10 @@ import type { AccountLeaseAnswer, AccountQueueView } from '../coordinators/accou
 import type { SchedulingQueueTask, SchedulingQueueView } from '../scheduling/view.js';
 import { assertAgentSpec, childComputer, childPriceBy, inheritedComputer, subTaskParams, colonAgentKeys } from './agent-params.js';
 import { CALLED_AGENT_FIELD, agentSpecsByParticipant, authorityKey, normalizeAgentAuthority, type StoredAgentAuthorization } from './agent-authority.js';
-import { continuesInNewTask, endedTaskAnswer, endedTaskAsk, forkConversation, forkCut, forkedAgent, forkSourceRole, type AgentChoice, type EndedTaskAsk, type ForkCut } from '../domain/forks.js';
+import { continuesInNewTask, endedTaskAnswer, endedTaskAsk, forkConversation, forkCut, forkedAgent, forkSourceRole, inheritForkAgent, type AgentChoice, type EndedTaskAsk, type ForkCut } from '../domain/forks.js';
 import { EndedRunError } from './ended-run.js';
 import { forkFilesFor, sourceConversation } from '../world/fork-files.js';
-import { turnAgent } from '../agent/fork-at.js';
+import { forkSourceRan, turnAgent } from '../agent/fork-at.js';
 import { AGENT_SELECTOR, MAIN_AGENT, agentSelector, conversationFor, isParticipantKey, nextAgentKey, participantLabel, participantLabels, selectorAgent, taskAgentKeys } from '../domain/participants.js';
 import type { CredentialBroker } from '../autonomy/broker.js';
 import type { ProjectResourceService } from '../world/resources.js';
@@ -180,7 +182,7 @@ import { throughYouText, viaParent, type Via } from './sub-task-asks.js';
 import { TaskTodos, statusState, type TodoCaller, type TodoInput } from './task-todos.js';
 import { TaskBookmarks, type BookmarkCaller } from './task-bookmarks.js';
 import type { BookmarkView } from '../domain/bookmarks.js';
-import { OWN_AGENT, statusTask, type StatusNow, type TodoItemView, type TodoList } from '../domain/todos.js';
+import { OWN_AGENT, statusTask, type StatusAttachment, type StatusNow, type TodoItemView, type TodoList, type TodoRow } from '../domain/todos.js';
 import { offeredOwners, personalRequestTitle, taskRequests, type RawRequest } from './task-asks.js';
 import { askClosuresKey, askDismissalsKey, askOpen, readAskClosures, readAsksOpenFrom, readAskDismissals, waitSignature, type AskClosure, type RequestRecord, type AskClosures, type AskDismissals, type AskDismissalState } from '../domain/task-asks.js';
 import type { TodoAskContext } from './task-todos.js';
@@ -1643,14 +1645,12 @@ export class KarmaxApi {
       const at = (resumeFrom as Record<string, unknown>).at;
       if (at !== undefined && (typeof at !== 'string' || !(await this.sourceCut(resumeFrom as { taskId: string; role?: string; at: string })).cut.last))
         throw new ValidationError('nothing was said before that message; start a new task instead');
-      // A fork that names no harness or model runs on its source's agent, never
-      // on the project's default (#1339): the API, the CLI and `fork_agent`
-      // store exactly what the task form shows.
+      // A fork that names no model runs on its source's agent, never on the
+      // project's default (#1339, #1423 for one naming only its harness): the
+      // API, the CLI and `fork_agent` store exactly what the task form shows.
       const spec = value as Partial<AgentSpec>;
-      if (!spec.provider && !spec.model) {
-        const agent = await this.forkSourceAgent(resumeFrom as NonNullable<AgentSpec['resumeFrom']>);
-        if (agent) Object.assign(spec, agent, spec.effort ? { effort: spec.effort } : {});
-      }
+      if (!spec.model) Object.assign(spec, inheritForkAgent(spec,
+        await this.forkSourceAgent(resumeFrom as NonNullable<AgentSpec['resumeFrom']>)));
     }
   }
 
@@ -3047,7 +3047,10 @@ export class KarmaxApi {
       const role = field.role as AgentRole;
       const selected = input.agents?.[role];
       const base = (await resolver.resolve(role, input.profiles, undefined, input.projectId));
-      const profile = applyAgentSpec(base, selected);
+      // As the turn resolves it (core.ts turnProfile): a fork naming no model runs on its source's.
+      const own = selected?.resumeFrom?.taskId && !selected.model
+        ? inheritForkAgent(selected, await forkSourceRan(this.deps.store, selected.resumeFrom, role)) : selected;
+      const profile = applyAgentSpec(base, own);
       out[role] = {
         provider: profile.provider,
         ...(profile.model ? { model: profile.model } : {}),
@@ -5505,7 +5508,9 @@ export class KarmaxApi {
   /** `POST /api/tasks/:id/todos`: add an item, or update the one with that `id`. */
   async addTodo(token: string, taskId: string, input: TodoInput): Promise<{ item: TodoItemView; created: boolean }> {
     const { task, caller } = await this.todoTask(token, taskId, true);
-    const result = await this.todos.add(taskId, task.projectId, caller, await this.todoInputTask(token, task, input));
+    const linked = await this.todoInputTask(token, task, input);
+    const result = await this.withTodoAttachments(task, caller, typeof input.id === 'string' ? input.id : undefined, linked,
+      (attached) => this.todos.add(taskId, task.projectId, caller, attached));
     if (result.lastYouTicked) await this.todoWake(token, task, result.item);
     const item = await this.settleLinkedTodo(input, result.item) ? await this.todos.item(taskId, result.item.id, caller) : result.item;
     return { item, created: !!result.created };
@@ -5514,15 +5519,89 @@ export class KarmaxApi {
   /** `PATCH /api/tasks/:id/todos/:itemId`: tick, untick, or edit one's own. */
   async updateTodo(token: string, taskId: string, itemId: string, patch: TodoInput & Record<string, unknown>): Promise<TodoItemView> {
     const { task, caller } = await this.todoTask(token, taskId, true);
-    const result = await this.todos.update(taskId, task.projectId, caller, itemId, await this.todoInputTask(token, task, patch));
+    const linked = await this.todoInputTask(token, task, patch);
+    const result = await this.withTodoAttachments(task, caller, itemId, linked,
+      (attached) => this.todos.update(taskId, task.projectId, caller, itemId, attached as TodoInput & Record<string, unknown>));
     if (result.lastYouTicked) await this.todoWake(token, task, result.item);
     return await this.settleLinkedTodo(patch, result.item) ? await this.todos.item(taskId, itemId, caller) : result.item;
   }
 
-  /** `DELETE /api/tasks/:id/todos/:itemId`: only whoever added it. */
+  /** `DELETE /api/tasks/:id/todos/:itemId`: only whoever added it. Its saved attachments go with it. */
   async deleteTodo(token: string, taskId: string, itemId: string): Promise<void> {
     const { task, caller } = await this.todoTask(token, taskId, true);
+    const before = await this.deps.store.todoRow(taskId, itemId);
     await this.todos.remove(taskId, task.projectId, caller, itemId);
+    await releaseReviewArtifacts(this.deps.store, this.deps.objects, taskId, savedAttachmentIds(before));
+  }
+
+  /**
+   * A change to an item with its attachments made ready (wiki
+   * features/task-status § Attachments): checked as `create_review_info`
+   * checks its actions, by the same code and limits, and each file of the
+   * task's world saved now — the same snapshot a Review attachment gets, so
+   * the item shows what it showed when attached, whatever the world does
+   * later. Only the task's own agents attach. Copies nothing names any more
+   * (replaced, removed, or saved for a change that was then refused) are
+   * deleted afterwards.
+   */
+  private async withTodoAttachments<T extends { item: TodoItemView }>(task: TaskRecord, caller: TodoCaller, itemId: string | undefined,
+    input: TodoInput, change: (input: TodoInput) => Promise<T>): Promise<T> {
+    if (input.attachments === undefined) return change(input);
+    if (caller.actor !== OWN_AGENT) throw new CapabilityError('only the task\'s own agents attach to its Status items');
+    const before = itemId ? await this.deps.store.todoRow(task.id, itemId) : undefined;
+    const attachments = await this.savedTodoAttachments(task, input.attachments);
+    const saved = savedAttachmentIds({ attachments: attachments ?? undefined });
+    let result: T;
+    try { result = await change({ ...input, attachments }); } catch (error) {
+      await releaseReviewArtifacts(this.deps.store, this.deps.objects, task.id, saved).catch(() => undefined);
+      throw error;
+    }
+    const kept = new Set(savedAttachmentIds(result.item));
+    await releaseReviewArtifacts(this.deps.store, this.deps.objects, task.id,
+      [...savedAttachmentIds(before), ...saved].filter((id) => !kept.has(id)));
+    return result;
+  }
+
+  /** Attachments checked, and each file of the task's world saved; null removes them. */
+  private async savedTodoAttachments(task: TaskRecord, raw: unknown): Promise<StatusAttachment[] | null> {
+    if (raw === null || (Array.isArray(raw) && !raw.length)) return null;
+    let actions: StatusAttachment[];
+    try { actions = validateReviewActions(raw, 'attachments') as StatusAttachment[]; }
+    catch (error) { throw new ValidationError(error instanceof ReviewInfoRejected ? error.message : String(error)); }
+    const files = [...new Set(actions.filter((action) => action.kind === 'open' && !isWebTarget(action.target!)).map((action) => action.target!))];
+    // Without an object store (a bare self-host) a file opens from the world, as a Review's does.
+    if (!files.length || !this.deps.objects) return actions;
+    const handle = (await this.deps.store.currentWorld(task.id)) as WorldHandle | undefined
+      ?? worldHandleForView(task.lastView, task.id, await this.deps.store.effectiveProjectConfig(task.projectId));
+    if (!handle) throw new ValidationError(`attachments: this task has no workspace to read ${files[0]} from; attach a web page (https://…) instead`);
+    const saved = new Map<string, string>();
+    const access = await this.openCollaborationWorld(task.id, handle);
+    try {
+      for (const target of files) {
+        try { saved.set(target, await snapshotReviewArtifact(this.deps.store, this.deps.objects, access.world, task.id, target)); }
+        catch (error) {
+          await releaseReviewArtifacts(this.deps.store, this.deps.objects, task.id, saved.values()).catch(() => undefined);
+          throw new ValidationError(`attachments: could not save ${target}: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+    } finally { await access.release(); }
+    return actions.map((action) => (action.kind === 'open' && saved.has(action.target!) ? { ...action, artifact: saved.get(action.target!)! } : action));
+  }
+
+  /**
+   * One attachment of a Status item, for whoever may read the task (`POST
+   * /api/tasks/:id/status/:itemId/attachment`): the gateway opens it (a
+   * file's saved copy) or, for whoever may run review actions, runs it. By
+   * `target` for a file (what the page shows), else by `index`.
+   */
+  async statusAttachment(token: string, taskId: string, itemId: string, pick: { index?: unknown; target?: unknown }): Promise<{ task: TaskRecord; attachment: StatusAttachment }> {
+    const { task, caller } = await this.todoTask(token, taskId, false);
+    const attachments = (await this.todos.item(taskId, itemId, caller)).attachments ?? [];
+    const attachment = typeof pick.target === 'string'
+      ? attachments.find((candidate) => candidate.kind === 'open' && candidate.target === pick.target)
+      : attachments[Number(pick.index)];
+    if (!attachment) throw new NotFoundError('This attachment is no longer on the item');
+    return { task, attachment };
   }
 
   /** What people changed on the list since the agent was last told (its turn's quiet note). Platform-internal. */
@@ -13910,4 +13989,9 @@ async function uncommittedFiles(world: import('../world/types.js').World): Promi
 function approvedProjectsOf(task: Pick<TaskRecord, 'params'>): string[] {
   const approved = (task.params?._authorization as { approvedProjectIds?: unknown } | undefined)?.approvedProjectIds;
   return Array.isArray(approved) ? approved.filter((id): id is string => typeof id === 'string') : [];
+}
+
+/** The saved copies an item's attachments name (wiki features/task-status § Attachments). */
+function savedAttachmentIds(item: Pick<TodoRow, 'attachments'> | undefined): string[] {
+  return (item?.attachments ?? []).flatMap((attachment) => (attachment.kind === 'open' && attachment.artifact ? [attachment.artifact] : []));
 }

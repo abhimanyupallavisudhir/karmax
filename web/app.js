@@ -1605,17 +1605,134 @@ const modelRefKey = (spec) => `${spec.provider}:${spec.model || ''}:${spec.effor
 // Harnesses by their product names (the stored key stays lowercase).
 const HARNESS_LABELS = { claude: 'Claude', codex: 'Codex', opencode: 'OpenCode', kimi: 'Kimi Code', antigravity: 'Antigravity', freehand: 'Freehand' };
 const harnessLabel = (provider) => HARNESS_LABELS[provider] || provider;
+// A model by its name; none named: the harness's own default (its sign-in's).
 function modelLabel(provider, model) {
-  if (!model) return 'Default model';
+  if (!model) return `${harnessLabel(provider)}’s default`;
   const option = modelOptions(provider).find((candidate) => modelIdOf(candidate) === model);
   return (option && typeof option !== 'string' && option.displayName) || model;
 }
-function modelFaceHtml(spec) {
-  if (!spec?.provider) return '';
-  return `<span class="mf-harness" data-harness="${esc(spec.provider)}">${esc(harnessLabel(spec.provider))}</span>`
-    + `<span class="mf-name">${esc(modelLabel(spec.provider, spec.model))}</span>`
-    + (spec.effort ? `<span class="mf-effort${effortTip(spec) ? ' mf-effort-off' : ''}">${esc(spec.effort)}</span>` : '');
+
+// ── What an agent runs ───────────────────────────────────────────────────────
+// The model an agent spec runs on, resolved as its turn resolves it (core.ts
+// turnProfile → applyAgentSpec): the one it names; for a fork naming none, its
+// source's (inheritForkAgent, src/domain/forks.ts); else its role's Task default
+// when on the same harness (`roleDefault`), else the harness's own default
+// (/api/meta defaultModels); else its sign-in's, which is known only once it
+// runs. `via` says which: own | fork | default | login. A fork's source is read
+// once per task (its session records), and every model field redrawn when it comes.
+function agentRuns(spec, { roleDefault, role } = {}) {
+  const effort = spec?.effort || '';
+  const from = !spec?.model && spec?.resumeFrom?.taskId ? spec.resumeFrom : null;
+  if (from) {
+    const source = forkSourceAgent(from, role);
+    const harness = spec.provider || source?.provider || roleDefault?.provider || '';
+    // Not read yet, or not readable here: what it runs is its source's, unnamed.
+    if (harness && (source === undefined || (source === null && S.forkSources[from.taskId]?.unreadable)))
+      return { provider: harness, model: '', effort, via: 'fork', from };
+    if (source?.provider && source.model && (!spec.provider || spec.provider === source.provider))
+      return { provider: source.provider, model: source.model, effort: effort || source.effort || '', via: 'fork', from };
+  }
+  const provider = spec?.provider || roleDefault?.provider || '';
+  if (!provider) return null;
+  if (spec?.model) return { provider, model: spec.model, effort, via: 'own' };
+  if (roleDefault?.provider === provider)
+    return roleDefault.model ? { provider, model: roleDefault.model, effort, via: 'default' }
+      : { provider, model: '', effort, via: 'login' };
+  const builtIn = S.meta?.defaultModels?.[provider];
+  return builtIn ? { provider, model: builtIn, effort, via: 'default' } : { provider, model: '', effort, via: 'login' };
 }
+// The agent a fork of `from` reads ran on: undefined while it is being read,
+// null when unknown (never ran, or not readable here). As the runtime picks the
+// session (forkSourceRole): the one named, else the same role's (an agent
+// called in with @ → the main agent's).
+function forkSourceAgent(from, role) {
+  S.forkSources ||= {};
+  const entry = S.forkSources[from.taskId];
+  if (!entry) {
+    S.forkSources[from.taskId] = { loading: true };
+    api(`/api/tasks/${encodeURIComponent(from.taskId)}/sessions?metadata=1`)
+      .then((sessions) => { S.forkSources[from.taskId] = { sessions: sessions || {} }; },
+        () => { S.forkSources[from.taskId] = { sessions: {}, unreadable: true }; })
+      .then(redrawModelFaces);
+    return undefined;
+  }
+  if (entry.loading) return undefined;
+  const agent = entry.sessions[from.role || (!role || role === 'agent' || /^agent-\d+$/.test(role) ? 'do' : role)];
+  return agent?.provider ? agent : null;
+}
+// Where a fork comes from, in a few words: its source task's title, or its number.
+function forkSourceName(from) {
+  const task = taskRecord(from.taskId);
+  if (!task) return 'its source';
+  return task.title && task.title.length <= 24 ? task.title : task.num != null ? `#${task.num}` : `${task.title.slice(0, 23)}…`;
+}
+// One line for an agent: "Claude · Opus 5.5", "Claude · Opus 5.5 · from CEO", "Codex’s default".
+function agentRunsText(spec, context) {
+  const runs = agentRuns(spec, context);
+  if (!runs) return 'Default';
+  const from = runs.via === 'fork' ? ` · from ${forkSourceName(runs.from)}` : '';
+  if (!runs.model) return runs.via === 'fork' ? `${harnessLabel(runs.provider)}${from}` : modelLabel(runs.provider, '');
+  return `${harnessLabel(runs.provider)} · ${modelLabel(runs.provider, runs.model)}${from}`;
+}
+// Why a shown model was not named: the face's tooltip.
+function agentRunsTip(runs) {
+  if (runs.via === 'default') return 'Default';
+  if (runs.via === 'login') return `${harnessLabel(runs.provider)}’s default: whichever model its sign-in picks`;
+  if (runs.via === 'fork') return 'The model of the agent it forks';
+  return '';
+}
+// The model field's context: its agent's role, what it inherits, its fork.
+function modelFieldContext(field) {
+  const box = field?.closest?.('.agent-field');
+  if (!box) return {};
+  const parse = (value) => { try { return JSON.parse(value || 'null'); } catch { return null; } };
+  const inherited = parse(box.getAttribute('data-inherit'));
+  const routeDefault = parse(box.closest('[data-agent-default]')?.getAttribute('data-agent-default'));
+  const forking = box.querySelector('.af-resume-enabled')?.checked !== false;
+  const resumeFrom = forking ? parse(box.querySelector('.af-resume-chosen')?.dataset.resume) : null;
+  return { role: box.dataset.agent, roleDefault: inherited?.provider ? inherited : routeDefault?.provider ? routeDefault : null,
+    ...(resumeFrom?.taskId ? { resumeFrom } : {}) };
+}
+// What the field's value runs (`agentRuns`), in its context.
+function modelFieldRuns(spec, context = {}) {
+  if (!spec?.provider) return null;
+  const own = spec.model || !context.resumeFrom ? spec : { ...spec, resumeFrom: context.resumeFrom };
+  return agentRuns(own, context) || { ...spec, via: 'own' };
+}
+// The model field's face: harness, the model it runs (dimmed when not named,
+// with where it comes from), effort. The face lets the pointer through to the
+// input, so the input's title says why (modelFieldTip).
+function modelFaceHtml(spec, context = {}) {
+  const runs = modelFieldRuns(spec, context);
+  if (!runs) return '';
+  const name = runs.model || runs.via !== 'fork' ? modelLabel(runs.provider, runs.model) : '';
+  const from = runs.via === 'fork' ? `<span class="mf-from">${name ? '· ' : ''}from ${esc(forkSourceName(runs.from))}</span>` : '';
+  const effort = spec.effort || runs.effort || '';
+  const shown = { ...runs, effort };
+  return `<span class="mf-harness" data-harness="${esc(runs.provider)}">${esc(harnessLabel(runs.provider))}</span>`
+    + (name ? `<span class="mf-name${runs.via === 'own' ? '' : ' mf-inferred'}">${esc(name)}</span>` : '') + from
+    + (effort ? `<span class="mf-effort${effortTip(shown) ? ' mf-effort-off' : ''}">${esc(effort)}</span>` : '');
+}
+function modelFieldTip(spec, context = {}) {
+  const runs = modelFieldRuns(spec, context);
+  return effortTip(runs?.via === 'own' ? spec : { ...runs, effort: spec?.effort || runs?.effort }) || (runs ? agentRunsTip(runs) : '');
+}
+// Draw a mounted model field's face and tip from its value and context.
+function drawModelFace(field) {
+  const input = modelFieldInput(field);
+  const face = field?.querySelector('.mf-face');
+  if (!input || !face) return;
+  const spec = parseModelRef(input.value);
+  const context = modelFieldContext(field);
+  face.innerHTML = spec?.provider && input.value.trim() ? modelFaceHtml(spec, context) : '';
+  const tip = spec?.provider ? modelFieldTip(spec, context) : '';
+  if (tip) input.title = tip; else input.removeAttribute('title');
+}
+// Redraw every model field (a fork's source was read).
+function redrawModelFaces() {
+  document.querySelectorAll('.model-field').forEach(drawModelFace);
+}
+
 // What the catalog says of a model's effort: its levels, [] when it has no
 // effort setting, undefined when it does not say (a model typed by hand).
 function catalogEffort(provider, model) {
@@ -1770,10 +1887,12 @@ function filterModelRows(rows, query) {
 }
 
 const CHART_ICON = '<svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path d="M2 2v12h12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/><circle cx="6" cy="10" r="1.3" fill="currentColor"/><circle cx="9" cy="6.5" r="1.3" fill="currentColor"/><circle cx="12.5" cy="4.5" r="1.3" fill="currentColor"/><circle cx="11" cy="10.5" r="1.3" fill="currentColor"/></svg>';
-function modelFieldHtml(cls, spec, { placeholder = 'harness:model:effort' } = {}) {
+// `context` (modelFieldContext): what a value naming no model runs on.
+function modelFieldHtml(cls, spec, { placeholder = 'harness:model:effort', context = {} } = {}) {
+  const tip = spec?.provider ? modelFieldTip(spec, context) : '';
   return `<div class="combo model-field">
-    <input class="${esc(cls)}" value="${esc(formatModelRef(spec))}" aria-label="Model" placeholder="${esc(placeholder)}" autocomplete="off" spellcheck="false"${effortTip(spec) ? ` title="${esc(effortTip(spec))}"` : ''} />
-    <div class="mf-face" aria-hidden="true">${spec?.provider ? modelFaceHtml(spec) : ''}</div>
+    <input class="${esc(cls)}" value="${esc(formatModelRef(spec))}" aria-label="Model" placeholder="${esc(placeholder)}" autocomplete="off" spellcheck="false"${tip ? ` title="${esc(tip)}"` : ''} />
+    <div class="mf-face" aria-hidden="true">${spec?.provider ? modelFaceHtml(spec, context) : ''}</div>
     ${S.meta?.modelBenchmarks ? `<button type="button" class="mf-chart" title="Compare models by intelligence, cost and time" aria-label="Compare models">${CHART_ICON}</button>` : ''}
     <button type="button" class="combo-caret" tabindex="-1" aria-label="Show models">▾</button>
     <div class="combo-menu mf-menu" role="listbox" hidden></div>
@@ -1788,10 +1907,7 @@ function setModelField(root, spec) {
   const input = modelFieldInput(root);
   if (!input) return;
   input.value = formatModelRef(spec);
-  // The face lets the pointer through to the input, so the input says why.
-  if (effortTip(spec)) input.title = effortTip(spec); else input.removeAttribute('title');
-  const face = root.querySelector('.mf-face');
-  if (face) face.innerHTML = spec?.provider ? modelFaceHtml(spec) : '';
+  drawModelFace(root.matches?.('.model-field') ? root : root.querySelector('.model-field'));
 }
 function wireModelField(field, { fallbackProvider } = {}) {
   const input = field?.querySelector('input');
@@ -2770,7 +2886,9 @@ function agentBlockHtml(prefix, spec, opts) {
   const body = `
     ${opts.instructions ? `<textarea class="ab-instructions" rows="2" aria-label="Instructions" placeholder="Instructions for this agent (optional)">${esc(agentInstructions(spec?.prompt))}</textarea>` : ''}
     <div class="agent-controls">
-      ${modelFieldHtml('af-ref', { provider, model, effort })}
+      ${modelFieldHtml('af-ref', { provider, model, effort }, { context: { role,
+        roleDefault: inh.provider ? inh : opts.roleDefault?.provider ? opts.roleDefault : null,
+        ...(spec?.resumeFrom?.taskId ? { resumeFrom: spec.resumeFrom } : {}) } })}
       ${opts.extraControls || ''}
     </div>
     ${mcpPickerHtml(spec?.mcpConnections, inh.mcpConnections)}
@@ -3315,8 +3433,9 @@ function wireAudienceCombos(root) {
 }
 // An agent other than the main one: its block carries Instructions and its own
 // Authorization row (inheriting the main agent's until changed).
-const routeAgentBlock = (f, spec, inherited) =>
-  renderAgentField(f, spec, inherited, { instructions: true, authority: { label: 'Agent' } });
+// `roleDefault`: its role's Task default agent, what a spec naming no model runs on.
+const routeAgentBlock = (f, spec, inherited, roleDefault) =>
+  renderAgentField(f, spec, inherited, { instructions: true, authority: { label: 'Agent' }, roleDefault });
 // Human | Agent for a route row. It drives the hidden .cf-kind select beside it,
 // which the forms read and listen to (a click sets it and fires its change).
 function routeKindSegmented(kind, label, tip) {
@@ -3355,7 +3474,7 @@ function cfLayerHtml(f, layer, agentDefault) {
         <button type="button" class="btn sm cf-del" title="Remove this step" aria-label="Remove this step">✕</button>
       </span>
     </div>
-    <div class="cf-agent" ${isAgent ? '' : 'hidden'}>${routeAgentBlock(f, isAgent ? layer : agentDefault, isAgent ? {} : agentDefault)}
+    <div class="cf-agent" ${isAgent ? '' : 'hidden'}>${routeAgentBlock(f, isAgent ? layer : agentDefault, isAgent ? {} : agentDefault, agentDefault)}
       <label class="cf-max-revisions" title="How many times in a row this Reviewer may send the work back before the Review goes to people. Empty: no limit.">Revise limit
         <input type="number" min="0" step="1" class="cf-max-revisions-input" placeholder="∞" value="${isAgent && Number.isInteger(layer.maxRevisions) ? layer.maxRevisions : ''}"></label></div>
   </div>`;
@@ -3438,7 +3557,7 @@ function renderResponderField(f, own, inherited, alt) {
       <select class="cf-kind rf-kind" aria-label="Who responds" hidden><option value="human" ${isAgent ? '' : 'selected'}>Human responds</option><option value="agent" ${isAgent ? 'selected' : ''}>Agent responds</option></select>${routeKindSegmented(route.kind, 'Who responds', 'A person answers the agent’s questions, or an agent does')}
       <div class="cf-human rf-human" ${isAgent ? 'hidden' : ''}>${audienceComboHtml('cf-audience rf-audience', audience, 'Who responds')}</div>
     </div>
-    <div class="cf-agent rf-agent" ${isAgent ? '' : 'hidden'}>${routeAgentBlock(f, isAgent ? route : agentDefault, isAgent ? {} : agentDefault)}</div>
+    <div class="cf-agent rf-agent" ${isAgent ? '' : 'hidden'}>${routeAgentBlock(f, isAgent ? route : agentDefault, isAgent ? {} : agentDefault, agentDefault)}</div>
   </div>`;
 }
 function readResponder(box) {
@@ -15671,9 +15790,22 @@ function keptReviewArtifact(taskId, artifact) {
   const kept = artifact && reviewArtifactUrls.get(`${taskId}\n${artifact}`);
   return kept && Date.now() - kept.at < REVIEW_URL_MS ? kept.resolved : null;
 }
-async function resolveReviewArtifact(v, index, fresh = false) {
-  const target = v.reviewInfo?.actions?.[index]?.target;
-  const resolved = await api(`/api/tasks/${v.taskId}/review-action`, { method: 'POST', body: JSON.stringify({ index, target }) });
+// Where a list of open/run actions comes from, and the route that resolves
+// one: the Review's (`POST /review-action`), or a Status item's attachments
+// (`POST /status/:item/attachment`, wiki features/task-status § Attachments).
+function reviewActionSource(v) {
+  return { actions: () => v.reviewInfo?.actions || [],
+    call: (body) => api(`/api/tasks/${v.taskId}/review-action`, { method: 'POST', body: JSON.stringify(body) }) };
+}
+function statusAttachmentSource(v, itemId) {
+  // The item as the page has it now: attaching again may have changed its list.
+  const item = () => ((S.view?.taskId === v.taskId ? S.view : v).todos?.items || []).find((candidate) => candidate.id === itemId);
+  return { actions: () => item()?.attachments || [],
+    call: (body) => api(`/api/tasks/${v.taskId}/status/${encodeURIComponent(itemId)}/attachment`, { method: 'POST', body: JSON.stringify(body) }) };
+}
+async function resolveReviewArtifact(v, index, fresh = false, src = reviewActionSource(v)) {
+  const target = src.actions()[index]?.target;
+  const resolved = await src.call({ index, target });
   const kept = !fresh && keptReviewArtifact(v.taskId, resolved?.artifact);
   if (kept) return kept;
   if (resolved?.artifact) reviewArtifactUrls.set(`${v.taskId}\n${resolved.artifact}`, { at: Date.now(), resolved });
@@ -15681,27 +15813,28 @@ async function resolveReviewArtifact(v, index, fresh = false) {
 }
 // A row redrawn while its thumbnail is being asked for shares that answer.
 const reviewThumbnailsAsked = new Map();
-async function resolveReviewThumbnail(v, index) {
-  const { target, artifact } = v.reviewInfo?.actions?.[index] || {};
+async function resolveReviewThumbnail(v, index, src = reviewActionSource(v)) {
+  const { target, artifact } = src.actions()[index] || {};
   const kept = keptReviewArtifact(v.taskId, artifact);
   if (kept) return kept;
   const key = `${v.taskId}\n${target}\n${artifact || ''}`;
   if (!reviewThumbnailsAsked.has(key))
-    reviewThumbnailsAsked.set(key, resolveReviewArtifact(v, index).finally(() => reviewThumbnailsAsked.delete(key)));
+    reviewThumbnailsAsked.set(key, resolveReviewArtifact(v, index, false, src).finally(() => reviewThumbnailsAsked.delete(key)));
   return reviewThumbnailsAsked.get(key);
 }
 
 // Fill each image/video tile with the file itself. A tile that cannot load
 // (no access, a file gone) keeps its plain look. The conversation keeps an
 // unchanged row across renders, so a tile remembers the copy it shows and
-// loads again once its file was attached again.
-function loadReviewThumbnails(v) {
-  document.querySelectorAll('#review-actions .review-tile-media[data-thumb]').forEach((slot) => {
-    const index = Number(slot.closest('.review-tile')?.dataset.idx);
-    const shows = v.reviewInfo?.actions?.[index]?.artifact || 'unsaved';
+// loads again once its file was attached again. `root`: where the tiles are;
+// `src`: whose actions they are (the Review's, else a Status item's).
+function loadReviewThumbnails(v, root = document.getElementById('review-actions'), src = reviewActionSource(v)) {
+  root?.querySelectorAll('[data-thumb]').forEach((slot) => {
+    const index = Number(slot.closest('[data-idx]')?.dataset.idx);
+    const shows = src.actions()[index]?.artifact || 'unsaved';
     if (slot.dataset.thumbed === shows) return;
     slot.dataset.thumbed = shows;
-    resolveReviewThumbnail(v, index).then((r) => {
+    resolveReviewThumbnail(v, index, src).then((r) => {
       if (!slot.isConnected || slot.dataset.thumbed !== shows || !r?.url) return;
       slot.querySelector('img, video')?.remove();
       const media = document.createElement(slot.dataset.thumb === 'video' ? 'video' : 'img');
@@ -15723,18 +15856,19 @@ function reviewMarkdownImages(v, target) {
   };
 }
 
-// The viewer over the Review's files, from the one at `index`: ← and → (or the
-// arrow keys) step through every open action in order.
-async function openReviewGallery(v, index) {
-  const order = (v.reviewInfo?.actions || []).map((action, i) => (isReviewTile(action) ? i : -1)).filter((i) => i >= 0);
-  const refresh = (i) => () => resolveReviewArtifact(v, i, true);
-  const images = (i) => reviewMarkdownImages(v, v.reviewInfo?.actions?.[i]?.target);
+// The viewer over the Review's files (or a Status item's: `src`), from the
+// one at `index`: ← and → (or the arrow keys) step through every file in order.
+async function openReviewGallery(v, index, src = reviewActionSource(v)) {
+  const actions = src.actions();
+  const order = actions.map((action, i) => (isReviewTile(action) ? i : -1)).filter((i) => i >= 0);
+  const refresh = (i) => () => resolveReviewArtifact(v, i, true, src);
+  const images = (i) => reviewMarkdownImages(v, src.actions()[i]?.target);
   // Only one file: what it can't show, the browser downloads.
   // Its links to the wiki and Files open on the task's branch, as its messages' do.
   const writer = taskLinkWriter(v);
-  const path = (i) => v.reviewInfo?.actions?.[i]?.target;
-  if (order.length < 2) return openArtifact(await resolveReviewArtifact(v, index), refresh(index), images(index), writer, path(index));
-  const load = async (i) => ({ ...(await artifactItem(await resolveReviewArtifact(v, i), refresh(i), images(i))), writer, path: path(i) });
+  const path = (i) => src.actions()[i]?.target;
+  if (order.length < 2) return openArtifact(await resolveReviewArtifact(v, index, false, src), refresh(index), images(index), writer, path(index));
+  const load = async (i) => ({ ...(await artifactItem(await resolveReviewArtifact(v, i, false, src), refresh(i), images(i))), writer, path: path(i) });
   return showArtifactViewer({ ...(await load(index)), gallery: { order, at: order.indexOf(index), load } });
 }
 
@@ -15761,7 +15895,7 @@ async function approvePullRequest(id) {
   }
 }
 
-function wireReviewActions(v, wrap = document.getElementById('review-actions'), out = document.getElementById('review-action-out')) {
+function wireReviewActions(v, wrap = document.getElementById('review-actions'), out = document.getElementById('review-action-out'), src = reviewActionSource(v)) {
   if (!wrap) return;
   wrap.querySelectorAll('.review-action').forEach((btn) => {
     // The conversation keeps an unchanged review row across renders: wire its
@@ -15773,11 +15907,11 @@ function wireReviewActions(v, wrap = document.getElementById('review-actions'), 
       const kind = btn.getAttribute('data-kind');
       btn.disabled = true;
       try {
-        if (kind === 'open') { await openReviewGallery(v, idx); return; }
+        if (kind === 'open') { await openReviewGallery(v, idx, src); return; }
         if (kind === 'payment') {
           // Decided by whoever decides its card — a person's card by its owner,
           // who need not be able to run this task's review actions.
-          const action = v.reviewInfo?.actions?.[idx] || {};
+          const action = src.actions()[idx] || {};
           const r = await api(`/api/payments/requests/${encodeURIComponent(action.requestId || '')}/${action.operation === 'deny' ? 'deny' : 'approve'}`,
             { method: 'POST', body: JSON.stringify(action.operation === 'always' ? { always: true } : {}) });
           toast(r.alreadyResolved ? `Already ${r.status === 'denied' ? 'denied' : 'approved'}`
@@ -15786,7 +15920,7 @@ function wireReviewActions(v, wrap = document.getElementById('review-actions'), 
           await refreshTask();
           return;
         }
-        const r = await api(`/api/tasks/${v.taskId}/review-action`, { method: 'POST', body: JSON.stringify({ index: idx }) });
+        const r = await src.call({ index: idx });
         // kind === 'run': stream output; open follow-up URLs; offer Stop.
         if (out) { out.classList.remove('hidden'); out.textContent = `$ (running "${btn.textContent.trim()}")\n`; }
         if (reviewActionWs) { try { reviewActionWs.close(); } catch {} }
@@ -15800,11 +15934,11 @@ function wireReviewActions(v, wrap = document.getElementById('review-actions'), 
             if (msg.type === 'exit') exited = true;
             if (!out) return;
             if (msg.type === 'data') { out.textContent += stripAnsi(msg.data); out.scrollTop = out.scrollHeight; }
-            else if (msg.type === 'exit') { out.textContent += `\n[exited: code ${msg.code}]\n`; setStopBtn(false); }
+            else if (msg.type === 'exit') { out.textContent += `\n[exited: code ${msg.code}]\n`; setStopBtn(false, null, null, wrap); }
           } catch {}
         };
-        ws.onclose = () => setStopBtn(false);
-        setStopBtn(true, r.procId, v.taskId);
+        ws.onclose = () => setStopBtn(false, null, null, wrap);
+        setStopBtn(true, r.procId, v.taskId, wrap);
         // A server keeps running — open its pages once it's had a moment to boot,
         // unless it already failed; its output then says why.
         const openable = (Array.isArray(r.openUrls) ? r.openUrls : []).filter((u) => /^https?:/i.test(String(u)));
@@ -15998,15 +16132,15 @@ async function waitResourceChoices(taskId) {
   }
 }
 
-function setStopBtn(running, procId, taskId) {
-  const wrap = document.getElementById('review-actions');
+// A running action's Stop, beside the actions it ran from (`wrap`: the Review's, a Status item's).
+function setStopBtn(running, procId, taskId, wrap = document.getElementById('review-actions')) {
   if (!wrap) return;
-  let stop = document.getElementById('review-action-stop');
+  let stop = wrap.querySelector('.review-action-stop');
   if (!running) { if (stop) stop.remove(); return; }
   if (!stop) {
     stop = document.createElement('button');
-    stop.id = 'review-action-stop';
-    stop.className = 'btn sm danger';
+    if (wrap.id === 'review-actions') stop.id = 'review-action-stop';
+    stop.className = 'btn sm danger review-action-stop';
     stop.textContent = '■ Stop';
     wrap.appendChild(stop);
   }
@@ -20301,6 +20435,54 @@ function statusTagsHtml(item, where) {
   return tags.join('');
 }
 
+// ── Attachments on a Status item (wiki features/task-status § Attachments) ──
+// The evidence an agent attached to an item: files of its world (saved when
+// attached, so they show what they showed then) as thumbnails or chips, web
+// pages as links, commands to run. Under the item's body in the Status tab;
+// on a row (the card's, a folded one in the tab) a paperclip with their count
+// opens its files in the viewer. Files open and commands run exactly as the
+// Review's do (wireReviewActions over statusAttachmentSource).
+function statusAttachmentsHtml(v, item) {
+  const list = item.attachments || [];
+  if (!list.length) return '';
+  const chip = (attrs, icon, label, tip) => `<${attrs} title="${esc(tip)}"><span class="status-att-icon" aria-hidden="true">${icon}</span><span class="status-att-label">${esc(label)}</span>`;
+  const chips = list.map((a, i) => {
+    const label = a.label || 'Open';
+    if (a.kind === 'open' && /^https?:\/\//i.test(a.target || ''))
+      return `${chip(`a class="status-att-chip" href="${esc(safeHref(taskLinkHref(a.target, taskLinkWriter(v))))}" target="_blank" rel="noopener"`, '↗', label, a.target)}</a>`;
+    if (a.kind === 'run')
+      return `${chip(`button type="button" class="status-att-chip review-action" data-idx="${i}" data-kind="run"`, a.server ? '▶' : '⚡', label, a.command || label)}</button>`;
+    const kind = reviewTileKind(a.target);
+    if (kind === 'image' || kind === 'video')
+      return `<button type="button" class="status-att-thumb review-action" data-idx="${i}" data-kind="open" title="${esc(label)}" aria-label="${esc(label)}"><span class="status-att-media" data-thumb="${kind}">${kind === 'video' ? '<span class="review-tile-play" aria-hidden="true">▶</span>' : ''}</span></button>`;
+    return `${chip(`button type="button" class="status-att-chip review-action" data-idx="${i}" data-kind="open"`, `<span class="status-att-ext">${esc(kind.slice(0, 4).toUpperCase())}</span>`, label, a.target || label)}</button>`;
+  }).join('');
+  return `<div class="status-att" data-status-att="${esc(item.id)}" role="group" aria-label="Attachments">${chips}</div><pre class="raw hidden status-att-out"></pre>`;
+}
+// The paperclip on an item's row: how many it has; a click opens its files.
+function statusAttachClip(item) {
+  const n = item.attachments?.length || 0;
+  if (!n) return '';
+  const tip = n === 1 ? (item.attachments[0].label || '1 attachment') : `${n} attachments`;
+  return `<button type="button" class="status-att-clip" data-status-att-open="${esc(item.id)}" title="${esc(tip)}" aria-label="${esc(`Attachments: ${item.title}`)}">${ICON.attach}${n > 1 ? `<span>${n}</span>` : ''}</button>`;
+}
+// Open an item's attachments from its paperclip: its files in the viewer (← → through them);
+// with no file to show (only pages or commands), the item itself in the Status tab.
+async function openStatusAttachments(v, itemId) {
+  const src = statusAttachmentSource(v, itemId);
+  const first = src.actions().findIndex(isReviewTile);
+  if (first < 0) { openStatusTab(v, itemId); return; }
+  try { await openReviewGallery(v, first, src); } catch (e) { toast(e.message, true); }
+}
+// Wire the attachments drawn under `root`'s items: their buttons once, their thumbnails as they load.
+function wireStatusAttachments(v, root) {
+  root?.querySelectorAll('.status-att[data-status-att]').forEach((wrap) => {
+    const src = statusAttachmentSource(v, wrap.dataset.statusAtt);
+    wireReviewActions(v, wrap, wrap.nextElementSibling?.classList.contains('status-att-out') ? wrap.nextElementSibling : null, src);
+    loadReviewThumbnails(v, wrap, src);
+  });
+}
+
 function todoItemHtml(item, reply = 'hidden', v = null) {
   const by = todoByline(item);
   const muted = todoIsDerived(item) && item.mayDecide === false;
@@ -20308,7 +20490,7 @@ function todoItemHtml(item, reply = 'hidden', v = null) {
   return `<li class="todo-item${struck ? ' done' : ''}${muted ? ' muted' : ''}${item.unseen ? ' unseen' : ''}" data-todo-id="${esc(item.id)}" data-section="${itemSection(item)}"${by ? ` title="${esc(by)}"` : ''}>
     ${todoMarkHtml(item, 'card')}
     <button type="button" class="todo-text" data-todo-open="${esc(item.id)}">${esc(item.title)}</button>
-    ${statusTagsHtml(item, 'card')}${statusReplyButton(item, reply, 'card')}${v ? statusReplyHtml(v, item, 'card') : ''}
+    ${statusAttachClip(item)}${statusTagsHtml(item, 'card')}${statusReplyButton(item, reply, 'card')}${v ? statusReplyHtml(v, item, 'card') : ''}
   </li>`;
 }
 
@@ -20346,7 +20528,7 @@ function statusSection(v) {
   const archive = archived.length ? `<button type="button" class="todo-done-toggle status-archive" data-status-fold="archive" aria-expanded="${archiveOpen}" title="Seen over two weeks ago, or put away">Archive ${archived.length}</button>
     ${archiveOpen ? `<ul class="todo-list todo-done-list">${archived.map(row).join('')}</ul>` : ''}` : '';
   const key = JSON.stringify([items.map((item) => [item.id, item.title, item.done, item.status, item.note, item.dismissed?.at, item.replaced?.at, item.withdrawn?.at,
-    item.mayDecide, item.waitingOn, item.avatarDecision, item.unseen, item.updated, item.seenAt, item.archived]), targets, now, [...(S.statusFolds?.[v.taskId] || [])], S.todoPrsOpen === v.taskId, statusReplyKey(v)]);
+    item.mayDecide, item.waitingOn, item.avatarDecision, item.unseen, item.updated, item.seenAt, item.archived, item.attachments]), targets, now, [...(S.statusFolds?.[v.taskId] || [])], S.todoPrsOpen === v.taskId, statusReplyKey(v)]);
   return `<section class="rail-sec todo-card status-card" id="task-status" data-live-key="${esc(key)}">
     <div class="rail-h"><span class="status-h">Status${conceptTip('todo')}${unseen ? `<span class="status-new" title="New since you last looked" aria-label="${unseen} new">${unseen}</span>` : ''}</span><span class="todo-h-tools"><button type="button" class="todo-plus" id="todo-expand" title="Open the Status tab" aria-label="Open the Status tab">${ICON.expand}</button><button type="button" class="todo-plus" id="todo-plus" title="Add to Status" aria-label="Add to the Status card">+</button></span></div>
     ${statusNowHtml(v, 'card')}
@@ -20860,6 +21042,8 @@ function wireTodos() {
       // Reply, its box's Send and ✕, and Show (statusReplyClick).
     } else if (target.dataset.todoOpen) {
       openStatusTab(view(), target.dataset.todoOpen);
+    } else if (target.dataset.statusAttOpen) {
+      await openStatusAttachments(view(), target.dataset.statusAttOpen);
     } else if (target.id === 'todo-expand') {
       openStatusTab(view());
     } else if (target.id === 'todo-confirm') {
@@ -21002,12 +21186,12 @@ function statusTabItemHtml(v, item, state) {
     const meta = [by && `<span class="todo-meta">${esc(by)}</span>`, statusFromHtml(item)].filter(Boolean).join('');
     detail = `<div class="todo-detail">
       ${note}${item.status === 'blocked' ? statusWaitsOnHtml(v, item) : ''}${statusByTaskHtml(item)}
-      ${item.body ? todoMarkdownHtml(item.body) : ''}
+      ${item.body ? todoMarkdownHtml(item.body) : ''}${statusAttachmentsHtml(v, item)}
       ${form ? `<div class="todo-form" data-form-author="${esc(item.formAuthor || '')}">${form}</div>` : ''}
       <div class="todo-detail-foot">${picker}${act}${replyAndSeenHtml}${waiting}${avatarDecisionHtml(item.avatarDecision)}${meta}<span class="q-spacer"></span>${own}</div>
     </div>`;
   }
-  const key = JSON.stringify([item.id, item.title, item.body, item.done, item.status, item.note, item.waitsOn, item.task, item.taskLink?.path, item.dismissed?.at, item.replaced?.at, item.withdrawn?.at,
+  const key = JSON.stringify([item.id, item.title, item.body, item.attachments, item.done, item.status, item.note, item.waitsOn, item.task, item.taskLink?.path, item.dismissed?.at, item.replaced?.at, item.withdrawn?.at,
     item.mayDecide, item.waitingOn, item.form, item.mine, item.doneByLabel, item.avatarDecision, item.unseen, item.updated, item.seenAt, item.putAway, item.from?.messageId,
     expanded, editing && `editing:${!!state.edit.preview}`, item.position, state.statusDraft?.id === item.id && JSON.stringify(state.statusDraft), reply,
     S.statusReply?.itemId === item.id && S.statusReply.where === 'tab', S.statusReplySent?.itemId === item.id && S.statusReplySent.at]);
@@ -21017,7 +21201,7 @@ function statusTabItemHtml(v, item, state) {
       ${draggable ? '<span class="todo-grip" title="Drag to reorder (Alt+↑/↓)" aria-hidden="true">⋮⋮</span>' : '<span class="todo-grip-gap"></span>'}
       ${todoMarkHtml(item, 'tab')}
       <button type="button" class="todo-ov-title" data-todo-toggle="${esc(item.id)}" tabindex="-1"${muted && item.waitingOn ? ` title="${esc(`Waiting on ${item.waitingOn}`)}"` : ''}>${esc(item.title)}</button>
-      ${statusTagsHtml(item, 'tab')}${dismiss}
+      ${expanded ? '' : statusAttachClip(item)}${statusTagsHtml(item, 'tab')}${dismiss}
       <span class="todo-chevron" aria-hidden="true">${expanded ? '▾' : '▸'}</span>
     </div>
     ${detail}${statusReplyHtml(v, item, 'tab')}
@@ -21134,6 +21318,7 @@ function paintStatusTab() {
   rowEls.forEach((row) => { row.tabIndex = row === current ? 0 : -1; });
   if (active && active.isConnected && host.contains(active) && document.activeElement !== active) active.focus({ preventScroll: true });
   wireMessageForms(list, v);
+  wireStatusAttachments(v, list);
   typesetMath(list);
   if (state.scrollTo) {
     const row = state.scrollTo === 'add' ? list.querySelector('.todo-ov-add') : list.querySelector(`.todo-ov-item[data-todo-id="${CSS.escape(state.scrollTo)}"]`);
@@ -21227,8 +21412,10 @@ function wireStatusTab(host) {
       if (row && !event.target.closest('.todo-detail, .status-reply-box, .status-reply-sent, input, textarea, select, form')) toggle(row.dataset.todoId);
       return;
     }
-    // The foot's own controls (Confirm, review actions, resources) are wired where they are drawn.
+    // The foot's own controls (Confirm, review actions, resources) are wired where they are drawn, as are an item's attachments.
     if (button.closest('#status-foot') && !button.closest('.todo-alldone, .todo-prs')) return;
+    if (button.closest('.status-att')) return;
+    if (button.dataset.statusAttOpen) { await openStatusAttachments(v(), button.dataset.statusAttOpen); return; }
     const st = state();
     if (await statusReplyClick(v(), button, 'tab')) return;
     if (button.id === 'todo-ov-add') { st.add = st.add || { section: 'work', title: '', body: '' }; st.focusField = 'add'; st.scrollTo = 'add'; repaint(); }
@@ -21575,7 +21762,10 @@ function paramsSection(v) {
     const own = drafted ? editDraft.values[f.name] ?? '' : paramCurrentValue(f, v, rec);
     // What the run has: its recorded value, the controls' starting point.
     const ran = paramEffective(v, f.name);
-    const inherited = drafted ? undefined : ran && 'value' in ran ? ran.value : inheritedAll[f.name];
+    const base = drafted ? undefined : ran && 'value' in ran ? ran.value : inheritedAll[f.name];
+    // A route's agent naming no model runs on its role's Task default (agentDefault).
+    const routeDefault = (f.type === 'confirmer' || f.type === 'responder') && inheritedAll[f.name]?.agentDefault;
+    const inherited = routeDefault && base && typeof base === 'object' && !base.agentDefault ? { ...base, agentDefault: routeDefault } : base;
     // Every agent is the same block as in the task form — interactive when
     // editable, its controls disabled when frozen. The main agent's row also
     // holds the task's own (separately editable) authorization.
@@ -21778,7 +21968,10 @@ function paramCurrentValue(f, v, rec) {
 // keep their tokens (@creator), as everywhere else they are written.
 function displayParam(f, val) {
   if (val === undefined || val === null || val === '') return 'Default';
-  const agent = (spec) => spec?.provider ? `${harnessLabel(spec.provider)} · ${modelLabel(spec.provider, spec.model)}` : 'Default';
+  // What each agent runs (agentRuns), against its role's Task default.
+  const shown = S.paramDefaults?.[f.name];
+  const roleDefault = f.type === 'agent' ? shown : shown?.agentDefault;
+  const agent = (spec) => spec?.provider || spec?.resumeFrom || roleDefault?.provider ? agentRunsText(spec, { role: f.role || f.name, roleDefault }) : 'Default';
   if (f.type === 'agent') return agent(val);
   if (f.type === 'computer') return computerSummary(val);
   if (f.type === 'confirmer') {
@@ -40105,7 +40298,7 @@ function openPublicAuth(path, render) {
 // Docs and Pricing: the launch film, then how a task goes, then what surrounds it, each pictured by a screenshot of the console in the
 // visitor's look (web/media/landing/<name>-light|dark.webp, design/landing-v3).
 // The film is one timeline in two cuts (design/launch-video/workspace): landscape, and portrait for a phone held upright.
-const LANDING_FILM = { length: '1:29', upright: '(max-width: 640px)',
+const LANDING_FILM = { length: '1:32', upright: '(max-width: 640px)',
   landscape: { src: '/media/tavya-launch.mp4', poster: '/media/tavya-launch-poster.jpg', width: 1920, height: 1080 },
   portrait: { src: '/media/tavya-launch-portrait.mp4', poster: '/media/tavya-launch-portrait-poster.jpg', width: 1080, height: 1350 } };
 const landingFilmCut = () => LANDING_FILM[matchMedia(LANDING_FILM.upright).matches ? 'portrait' : 'landscape'];

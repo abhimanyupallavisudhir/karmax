@@ -64,7 +64,7 @@ import { WebSocket as WebSocketClient, WebSocketServer } from 'ws';
 import { RelayHub } from './relay-hub.js';
 import type { Client } from '@temporalio/client';
 import { KarmaxApi, CapabilityError, NotFoundError, ValidationError } from '../platform/api.js';
-import type { ChildTaskSummary, FileRef, ImageRef, KarmaxEvent, Organization, PushSubscriptionRecord, TaskRecord, TaskView, WorldProviderConnection } from '../domain/types.js';
+import type { ChildTaskSummary, FileRef, ImageRef, KarmaxEvent, Organization, PromotedArtifact, PushSubscriptionRecord, TaskRecord, TaskView, WorldProviderConnection } from '../domain/types.js';
 import { BRAND_FILES, brandIconOf, isBrandIcon, isSkin, isTaskList, siteNameError, siteNameOf, skinOf, taskListOf, BRAND } from '../domain/brand.js';
 import { Store } from '../store/db.js';
 import { publicErrorMessage } from '../domain/public-error.js';
@@ -143,7 +143,7 @@ import { hostLocal } from '../config/deployment.js';
 import { releaseRevision } from '../config/revision.js';
 import { FEATURE_FLAGS, flagTermsTip } from '../config/feature-flags.js';
 import { enabledFeatures, featureEnabled, hasEarlyAccess, isRolloutStage, rolloutStages, setEarlyAccess, setRolloutStage } from '../platform/early-access.js';
-import { apiKeyEnv, canonicalModelProvider, credentialAliases, HARNESS_FLAGS, isAgentProvider, isLoginProvider, MODEL_PROVIDERS, OPENCODE_SUBSCRIPTIONS,
+import { AGENT_PROVIDERS, apiKeyEnv, canonicalModelProvider, credentialAliases, HARNESS_FLAGS, isAgentProvider, isLoginProvider, MODEL_PROVIDERS, OPENCODE_SUBSCRIPTIONS,
   openCodeSubscription, planAllowed, planFlag, profilePlanFlag } from '../agent/provider-registry.js';
 import { WorldRegistry } from '../world/registry.js';
 import { worldHandleForView } from '../world/resolve.js';
@@ -596,6 +596,8 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   // A task's Status card (wiki features/task-status; /todos is its name from before): whoever may
   // message it may change it; whoever reads it marks what they have seen (their own read state).
   if (/^\/api\/tasks\/[^/]+\/(?:status|todos)\/seen$/.test(p)) return 'task:read';
+  // A Status item's attachment: whoever reads the task opens it; running one is checked as a review action's run.
+  if (/^\/api\/tasks\/[^/]+\/(?:status|todos)\/[^/]+\/attachment$/.test(p)) return 'task:read';
   if (/^\/api\/tasks\/[^/]+\/(?:status|todos)(?:\/[^/]+(?:\/dismiss)?)?$/.test(p)) return read ? 'task:read' : 'task:conversation:message';
   // A task's bookmarks (wiki features/bookmarks): shared pins, changed by whoever may message it.
   if (/^\/api\/tasks\/[^/]+\/bookmarks(?:\/[^/]+)?$/.test(p)) return read ? 'task:read' : 'task:conversation:message';
@@ -1493,6 +1495,33 @@ export class Gateway {
     // session, a closed account ends it.
     keepAuthorized(ws, lifetime, async () => person ? this.sessionLive(auth) : !!(await this.deps.tokens.verify(auth.apiToken)),
       { relevant, code: 4401, reason: 'credential no longer valid' });
+  }
+
+  /**
+   * What opening a Review action or a Status item's attachment answers: a web
+   * page as itself; a file as a signed URL (a viewer can play, show or
+   * download it with no header, and nothing is fetched here), of its saved
+   * copy when it has one, and the type it will be served as, which decides
+   * how the viewer presents it.
+   */
+  private async openActionAnswer(taskId: string, target: string, saved: PromotedArtifact | undefined) {
+    if (/^https?:\/\//i.test(target)) return { kind: 'open' as const, url: target, external: true };
+    const name = saved?.name ?? (path.posix.basename(target.replace(/\\/g, '/')) || 'artifact');
+    const mediaType = untrustedContentHeaders(saved?.mediaType
+      ?? ARTIFACT_MIME[path.extname(name).toLowerCase()] ?? 'application/octet-stream', name)['content-type']!;
+    // A saved file comes from the artifact edge when there is one: the
+    // nearest Cloudflare location reads it from the bucket, instead of
+    // every byte crossing this server (wiki features/review-artifacts).
+    const edge = saved && artifactEdge();
+    const headers = saved && untrustedContentHeaders(saved.mediaType, saved.name);
+    const signed = edge && saved && headers
+      ? `${edge.url}/${await signArtifactEdgeToken({ key: saved.objectKey, bytes: saved.bytes, sha256: saved.sha256,
+        type: headers['content-type']!, disposition: headers['content-disposition']!.startsWith('attachment') ? 'attachment' : 'inline',
+        csp: headers['content-security-policy']!, name: saved.name, expiresAt: Date.now() + ArtifactUrls.TTL_MS }, edge.key)}/${encodeURIComponent(name)}`
+      : `/api/artifact-content/${await this.artifactUrls.mint({ taskId, path: target,
+        ...(saved ? { artifact: saved.id } : {}) })}/${encodeURIComponent(name)}`;
+    return { kind: 'open' as const, url: signed, external: false, name, mediaType,
+      ...(saved ? { bytes: saved.bytes, artifact: saved.id } : {}) };
   }
 
   /** Whether a review-action process id was started for `taskId`. Ids are
@@ -3022,6 +3051,9 @@ export class Gateway {
         // Where an agent's form may save: the console draws forms by this, the
         // server's own list, so a tab open across a deploy reads the new one (wiki features/message-forms).
         messageForms: messageFormPolicy(),
+        // The model each harness runs when nothing names one (defaultModel);
+        // absent: its login's own default, unknown until it runs.
+        defaultModels: Object.fromEntries(AGENT_PROVIDERS.map((harness) => [harness, defaultModel(harness)]).filter(([, model]) => model)),
       });
     }
     // The serving commit (public: the repository is) lets a deploy, the
@@ -6980,6 +7012,30 @@ export class Gateway {
         const b = await this.body(req);
         return this.json(res, 200, await api.withdrawAsk(token, decodeURIComponent(withdrawMatch[1]!), { reason: b.reason, replaced: b.replaced }));
       }
+      // An attachment of a Status item (wiki features/task-status § Attachments): open a
+      // file (its copy saved when attached) or a page, for whoever reads the task; run a
+      // command, for whoever may run its review actions. The client names it by its
+      // target (a file) or index, never by a command, so only what the agent attached runs.
+      const attachmentMatch = p.match(/^\/api\/tasks\/([^/]+)\/(?:status|todos)\/([^/]+)\/attachment$/);
+      if (attachmentMatch) {
+        if (method !== 'POST') return this.json(res, 405, { error: 'POST /api/tasks/:id/status/:itemId/attachment {index | target}' });
+        const taskId = attachmentMatch[1]!;
+        const b = await this.body(req);
+        const { task, attachment } = await api.statusAttachment(token, taskId, decodeURIComponent(attachmentMatch[2]!), { index: b.index, target: b.target });
+        if (attachment.kind === 'open') {
+          const target = String(attachment.target ?? '');
+          const saved = attachment.artifact ? await store.getPromotedArtifact(attachment.artifact) : undefined;
+          if (attachment.artifact && (!saved || saved.taskId !== taskId)) return this.json(res, 404, { error: 'This file is no longer kept' });
+          return this.json(res, 200, await this.openActionAnswer(taskId, target, saved));
+        }
+        const runs = await this.authz.check(token, 'task:review:execute', { projectId: task.projectId, taskId });
+        if (!runs.ok) throw new CapabilityError(runs.reason ?? 'denied: task:review:execute');
+        const handle = worldHandleForView(task.lastView, taskId, await store.effectiveProjectConfig(task.projectId));
+        if (!handle) return this.json(res, 400, { error: 'no world for this task yet' });
+        const rec = await this.reviewActions.start({ taskId, world: handle, label: attachment.label, command: String(attachment.command ?? ''),
+          server: attachment.server, openUrls: attachment.openUrls });
+        return this.json(res, 200, { kind: 'run', procId: rec.procId, server: rec.server, openUrls: rec.openUrls });
+      }
       // A task's Status card (wiki features/task-status); /todos is the same, its name from before.
       const todosMatch = p.match(/^\/api\/tasks\/([^/]+)\/(?:status|todos)(?:\/([^/]+))?(\/dismiss)?$/);
       if (todosMatch) {
@@ -8255,28 +8311,9 @@ export class Gateway {
         const handle = worldHandleForView(view, taskId, task ? (await store.effectiveProjectConfig(task.projectId)) : undefined);
         if (action.kind === 'open') {
           const target = String(action.target ?? '');
-          if (/^https?:\/\//i.test(target)) return this.json(res, 200, { kind: 'open', url: target, external: true });
           if (!target) return this.json(res, 400, { error: 'open action has no target' });
-          // A signed URL, so the viewer can play, show or download it with
-          // no header (and nothing is fetched here); the type it will be served
-          // as decides how the viewer presents it.
-          const saved = await savedReviewArtifact(store, taskId, target);
-          const name = saved?.name ?? (path.posix.basename(target.replace(/\\/g, '/')) || 'artifact');
-          const mediaType = untrustedContentHeaders(saved?.mediaType
-            ?? ARTIFACT_MIME[path.extname(name).toLowerCase()] ?? 'application/octet-stream', name)['content-type']!;
-          // A saved file comes from the artifact edge when there is one: the
-          // nearest Cloudflare location reads it from the bucket, instead of
-          // every byte crossing this server (wiki features/review-artifacts).
-          const edge = saved && artifactEdge();
-          const headers = saved && untrustedContentHeaders(saved.mediaType, saved.name);
-          const signed = edge && saved && headers
-            ? `${edge.url}/${await signArtifactEdgeToken({ key: saved.objectKey, bytes: saved.bytes, sha256: saved.sha256,
-              type: headers['content-type']!, disposition: headers['content-disposition']!.startsWith('attachment') ? 'attachment' : 'inline',
-              csp: headers['content-security-policy']!, name: saved.name, expiresAt: Date.now() + ArtifactUrls.TTL_MS }, edge.key)}/${encodeURIComponent(name)}`
-            : `/api/artifact-content/${await this.artifactUrls.mint({ taskId, path: target,
-              ...(saved ? { artifact: saved.id } : {}) })}/${encodeURIComponent(name)}`;
-          return this.json(res, 200, { kind: 'open', url: signed, external: false, name, mediaType,
-            ...(saved ? { bytes: saved.bytes, artifact: saved.id } : {}) });
+          return this.json(res, 200, await this.openActionAnswer(taskId, target,
+            /^https?:\/\//i.test(target) ? undefined : await savedReviewArtifact(store, taskId, target)));
         }
         // kind: 'run'
         if (!action.command) return this.json(res, 400, { error: 'run action has no command' });
@@ -11960,7 +11997,10 @@ export class Gateway {
       // one the organization can't run gives way to the included model.
       const prof = (await this.defaultAgent(f.role, projectId, organizationId));
       const provider = spec.provider ?? prof?.provider ?? defaultProvider().provider;
-      const model = spec.model ?? prof?.model ?? defaultModel(provider);
+      // As a turn resolves it (applyAgentSpec): the Task default's model only on
+      // its own harness; another harness's own default (none: its login's).
+      const modelFor = (harness: string, own?: string) => own ?? (prof && prof.provider === harness ? prof.model : defaultModel(harness as Provider));
+      const model = modelFor(provider, spec.model);
       const effort = spec.effort ?? prof?.effort ?? defaultEffort(provider);
       const mcpConnections = spec.mcpConnections ?? prof?.mcpConnections;
       const agent = { ...(mcpConnections !== undefined ? { mcpConnections } : {}), provider, ...(model ? { model } : {}), ...(effort ? { effort } : {}), ...(spec.resumeFrom ? { resumeFrom: spec.resumeFrom } : {}) };
@@ -11974,7 +12014,7 @@ export class Gateway {
             layers: confirmLayersOf(Object.keys(spec).length ? spec : (f.default as any)).map((l) => {
               if (l.kind !== 'agent') return { kind: l.kind };
               const lprov = l.provider ?? prof?.provider ?? defaultProvider().provider;
-              const lmodel = l.model ?? prof?.model ?? defaultModel(lprov);
+              const lmodel = modelFor(lprov, l.model);
               const leffort = l.effort ?? prof?.effort ?? defaultEffort(lprov);
               return { ...l, ...(l.mcpConnections === undefined && prof?.mcpConnections !== undefined ? { mcpConnections: prof.mcpConnections } : {}), provider: lprov, ...(lmodel ? { model: lmodel } : {}), ...(leffort ? { effort: leffort } : {}) };
             }),
@@ -11986,7 +12026,7 @@ export class Gateway {
                 ...spec,
                 kind: 'agent',
                 provider: spec.provider ?? prof?.provider ?? defaultProvider().provider,
-                model: spec.model ?? prof?.model ?? defaultModel(spec.provider ?? prof?.provider ?? defaultProvider().provider),
+                model: modelFor(spec.provider ?? prof?.provider ?? defaultProvider().provider, spec.model),
                 effort: spec.effort ?? prof?.effort ?? defaultEffort(spec.provider ?? prof?.provider ?? defaultProvider().provider),
                 agentDefault: agent,
               }

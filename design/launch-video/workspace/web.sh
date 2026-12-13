@@ -9,7 +9,7 @@ film=$1; out=$2; log=$(mktemp -d)/x264
 v=(-c:v libx264 -preset "${PRESET:-slower}" -b:v "${VKBPS:-830}k" -profile:v high -pix_fmt yuv420p -passlogfile "$log")
 [ -n "${X264:-}" ] && v+=(-x264-params "$X264")
 ffmpeg -loglevel error -y -i "$film" "${v[@]}" -pass 1 -an -f mp4 /dev/null
-ffmpeg -loglevel error -y -i "$film" "${v[@]}" -pass 2 -c:a aac -b:a 96k -movflags +faststart "$out.mp4"
+ffmpeg -loglevel error -y -i "$film" "${v[@]}" -pass 2 -af "volume=${GAIN_DB:-0}dB" -c:a aac -b:a 96k -movflags +faststart "$out.mp4"
 rm -rf "$(dirname "$log")"
 at=$(python3 -c "import sys;print(float(sys.argv[1]) - 2.6)" "$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$film")")
 ffmpeg -loglevel error -y -ss "$at" -i "$film" -frames:v 1 -q:v 3 "$out-poster.jpg"
