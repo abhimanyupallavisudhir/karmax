@@ -46,6 +46,9 @@ export const FILE_TRASH_TABLE_NAMES = ['file_trash_exits', 'file_trash_emptied']
 /** Trash lists what was deleted in the last 30 days (whose previous version still exists). */
 export const TRASH_DAYS = 30;
 export const TRASH_MS = TRASH_DAYS * 24 * 60 * 60 * 1000;
+/** A Trash page holds at most this many items: past ~500, PostgreSQL leaves the index walk for a scan and sort of the
+ * project's every deletion (0.55 s at 100,000 among 1M rows; benchmarks/files-versions-trash.ts). Pages go on by cursor. */
+export const TRASH_PAGE_MAX = 100;
 
 type Row = Record<string, unknown>;
 
@@ -64,7 +67,7 @@ const placeholders = (values: readonly unknown[]) => values.map(() => '?').join(
  */
 export async function trashRows(db: SqlDatabase, projectId: string, options: { places: TrashPlaces; since: number; after?: TrashCursor; limit: number })
   : Promise<{ rows: FileActivityRow[]; next?: TrashCursor }> {
-  const limit = Math.max(1, Math.min(500, Math.floor(options.limit)));
+  const limit = Math.max(1, Math.min(TRASH_PAGE_MAX, Math.floor(options.limit)));
   const data = [...new Set(options.places.data)], git = [...new Set(options.places.git)];
   if (!data.length && !git.length) return { rows: [] };
   // Below every place's Empty there is nothing to see: the walk starts above the lowest.

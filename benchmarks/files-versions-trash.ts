@@ -156,15 +156,23 @@ async function partA(backend: string, store: Store) {
   const reads: number[] = [], forevers: number[] = [];
   for (let round = 0; round < 10; round++) {
     let at = performance.now();
-    const page = await trashRows(store.db, project.id, { places, since, limit: 500 });
-    const next = page.next ? await trashRows(store.db, project.id, { places, since, limit: 500, after: page.next }) : { rows: [] };
+    // The 1,000 newest still in Trash, as a client reads them: pages of 100 (TRASH_PAGE_MAX), by cursor.
+    const rows: Array<{ id: string }> = [];
+    let cursor: { at: number; id: string } | undefined;
+    while (rows.length < 1_000) {
+      const page = await trashRows(store.db, project.id, { places, since, limit: 100, ...(cursor ? { after: cursor } : {}) });
+      rows.push(...page.rows);
+      if (!page.next) break;
+      cursor = page.next;
+    }
     reads.push(performance.now() - at);
     at = performance.now();
-    const done = await service.deleteForever(caller, project.id, [...page.rows, ...next.rows].map((row) => row.id));
+    const done = await service.deleteForever(caller, project.id, rows.slice(0, 1_000).map((row) => row.id));
     forevers.push(performance.now() - at);
     if (done.deleted.length !== 1_000) throw new Error(`deleted ${done.deleted.length}`);
   }
-  results.deleteForever1000 = { ms: ms(median(forevers)), readThem: ms(median(reads)), note: 'the service call alone; readThem: reading those 1,000 from Trash first (two pages of 500)' };
+  results.deleteForever1000 = { ms: ms(median(forevers)), readThem: ms(median(reads)), note: 'the service call alone (who may, the candidates, the records, the audit row); readThem: reading those 1,000 from Trash first, 10 pages of 100' };
+  results.trashPlanPage100 = await plan(store, backend, trashSql, [project.id, since, 'site', attachment.id, 101]);
   void leaveTrash;
   results.trashFirstPageAfter10000Forever = (await time(() => trashRows(store.db, project.id, { places, since, limit: 50 }))).ms;
   results.trashPlanAfter10000Forever = await plan(store, backend, trashSql, [project.id, since, 'site', attachment.id, 51]);
