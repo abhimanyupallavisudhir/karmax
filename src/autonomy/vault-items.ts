@@ -15,6 +15,7 @@ import { DEFAULT_SHARING, inResolutionOrder, normalizeSharing, resolutionTier, s
 import { personalAvatar } from '../platform/personal-owner.js';
 import { deleteItemConnectorWrites } from './connector-writes.js';
 import { Capability, allows } from '../platform/capabilities.js';
+import { approvalHolds } from '../platform/approvals.js';
 import { ConflictError, NotFoundError, ValidationError } from '../platform/errors.js';
 import { newId } from '../util/id.js';
 import type { Urgency } from '../domain/types.js';
@@ -246,21 +247,6 @@ export interface VaultItemStore {
   hasOrganizationMembershipAsync?(organizationId: string, userId: string): Promise<boolean>;
   listOrganizationMemberships?(organizationId: string): Promise<Array<{ userId: string }>>;
   getAvatar?(id: string): Promise<{ id: string; ownerUserId?: string; organizationId: string } | undefined>;
-}
-
-/** Whether a person may still approve requests for `item` from a task of
- * `projectId`: what resolving one takes (the gateway's ownerRefusal). */
-export type VaultApproverCheck = (userId: string,
-  scope: { organizationId: string; projectId?: string; ownerProjectId?: string }) => Promise<boolean>;
-
-let approverCheck: VaultApproverCheck | undefined;
-
-/** Production connects the live check (runtime/execution-services.ts): an
- * approval "for this task" holds while the person who gave it could give it
- * again, as a task's delegation holds while its person acts (#1081). Without
- * one (tests, standalone vaults) only a closed account ends it. */
-export function connectVaultApprovers(check: VaultApproverCheck | undefined): void {
-  approverCheck = check;
 }
 
 let copiesBroker: CredentialBroker | undefined;
@@ -658,6 +644,12 @@ export class VaultItems {
     return (await this.personalItems(owner)).find((item) => item.id === itemId);
   }
 
+  /** Whose own item `itemId` is, if a person's: whether or not they are still a member here (an approval of it
+   * must not be judged as the organization's once they left). */
+  async personalOwner(itemId: string): Promise<string | undefined> {
+    return (await this.store.kvGet(kvPersonalOwner(itemId))) ?? undefined;
+  }
+
   /** An item a request of this organization names: the organization's, a
    * project's, or a member's own. */
   async decisionItem(itemId: string): Promise<VaultItem | undefined> {
@@ -1044,9 +1036,22 @@ export class VaultItems {
     }
   }
 
+  /** The credentials approved for this task, as they hold now: each while whoever approved it could still approve
+   * it (approvals.ts). Concurrent reads share one; a finished one is never kept (an approval ends at the next check). */
   async extensionCaps(taskId: string): Promise<Capability[]> {
-    return (await this.extensions(taskId)).map((e) => e.cap);
+    const pending = this.liveExtensions.get(taskId);
+    if (pending) return pending;
+    const reading = (async () => {
+      const projectId = (await this.store.taskAttribution?.(taskId))?.projectId;
+      const kept: Capability[] = [];
+      for (const extension of await this.extensions(taskId))
+        if (await this.approvalStands(extension.cap, extension.grantedBy, taskId, projectId)) kept.push(extension.cap);
+      return kept;
+    })().finally(() => { if (this.liveExtensions.get(taskId) === reading) this.liveExtensions.delete(taskId); });
+    this.liveExtensions.set(taskId, reading);
+    return reading;
   }
+  private liveExtensions = new Map<string, Promise<Capability[]>>();
 
   private async extend(taskId: string, cap: Capability, grantedBy: string) {
     return this.store.transaction(async () => {
@@ -1054,6 +1059,7 @@ export class VaultItems {
     const cur = (await this.extensions(taskId));
     if (!cur.some((e) => e.cap === cap)) {
       (await this.store.kvSet(kvGrant(taskId), JSON.stringify([...cur, { cap, grantedBy, at: Date.now() }])));
+      this.liveExtensions.delete(taskId);
     }
 
     });
@@ -1351,18 +1357,25 @@ export class VaultItems {
     return approvals[0] ? { lapsed: approvals[0] } : {};
   }
 
-  /** Whether the person who decided `request` may still approve `item`. An
-   * Authorizer or a task's agent is checked for its own authority as it decides. */
+  /** Whether the person who decided `request` may still approve `item` (`approvalStands`). */
   private async approverHolds(request: CredentialAccessRequest, item: VaultItem): Promise<boolean> {
-    const by = request.resolution?.by ?? '';
-    if (item.ownerUserId) return this.ownerDecided(by, item.ownerUserId);
-    if (!by.startsWith('user:')) return true;
-    const userId = by.slice('user:'.length);
-    if (await this.store.kvGet(`account-closed:${userId}`)) return false;
-    if (!approverCheck) return true;
     const projectId = (await this.store.taskAttribution?.(request.taskId))?.projectId ?? request.projectId;
-    return approverCheck(userId, { organizationId: this.organizationId, ...(projectId ? { projectId } : {}),
-      ...(item.ownerProjectId ? { ownerProjectId: item.ownerProjectId } : {}) }).catch(() => false);
+    return this.approvalStands(`use-credential:item:${item.id}`, request.resolution?.by ?? '', request.taskId, projectId, item);
+  }
+
+  /**
+   * Whether a credential approved for a task by `by` still stands: one rule for the vault's "for this task"
+   * coverage, `extensionCaps` and (through `approverHoldsNow`) a running turn's token. A person's own item: while
+   * its owner, or the Authorizer they chose, could still decide it (`ownerDecided`). Any other: while its approver
+   * could still decide it (approvals.ts, connected in production; a closed account never).
+   */
+  private async approvalStands(capability: Capability, by: string, taskId: string, projectId: string | undefined, known?: VaultItem): Promise<boolean> {
+    const itemId = capability.startsWith('use-credential:item:') ? capability.slice('use-credential:item:'.length) : undefined;
+    const owner = known?.ownerUserId ?? (itemId ? await this.personalOwner(itemId) : undefined);
+    if (owner) return this.ownerDecided(by, owner);
+    if (by.startsWith('user:') && await this.store.kvGet(`account-closed:${by.slice('user:'.length)}`)) return false;
+    return approvalHolds(this.store, { capability, by, kind: 'credential' },
+      { taskId, organizationId: this.organizationId, ...(projectId ? { projectId } : {}) });
   }
 
   /** Whether `by` may still answer for `owner`'s item here: the owner while a

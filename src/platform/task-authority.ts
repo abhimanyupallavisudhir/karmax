@@ -3,13 +3,15 @@ import type { Store } from '../store/db.js';
 import { VaultItems } from '../autonomy/vault-items.js';
 import { allows, attenuate, CHILD_TASK_CEILING, withoutCapabilities, type Capability } from './capabilities.js';
 import { PermissionRequests } from './permission-requests.js';
-import { authorizingAvatar, avatarAllows, avatarAuthorizationCapabilities, avatarForRole, avatarRoleFor } from './avatars.js';
+import { authorizingAvatar, avatarAllows, avatarAuthorizationCapabilities, avatarForRole, avatarOfTask, avatarRoleFor } from './avatars.js';
 import type { AuthorizationService } from './authorization.js';
 import type { TokenAuthority } from './tokens.js';
 import { DELEGATED_PROFILE, delegatedFromParent, delegatingAncestors } from './delegation.js';
 import type { VaultTaskPolicyOverrides } from '../autonomy/vault-items.js';
 import { MAIN_AGENT } from '../domain/participants.js';
-import { PROJECT_OWNER_CAPABILITY } from './owner-authority.js';
+import { operatorOutside, ownerAuthority, PROJECT_OWNER_CAPABILITY } from './owner-authority.js';
+import type { Approval, ApprovalPlace } from './approvals.js';
+import { principalTaskId } from './decision-maker.js';
 import { participantAuthorization } from './agent-authority.js';
 
 /** What a task may do and where (SPEC §8.2): its capabilities and the scope
@@ -87,6 +89,74 @@ export async function credentialGrantsNow(grants: Capability[], held: Capability
     if (item?.ownerProjectId === projectId && (allows(held, PROJECT_OWNER_CAPABILITY) || item.provenance.taskId)) kept.push(grant);
   }
   return kept;
+}
+
+/**
+ * Whether whoever approved `approval` for a task could still give it now (approvals.ts; wiki
+ * features/permission-engine § Approvals): what deciding its request takes, judged now. A permission: holding it where
+ * the task acts (what approving took, `decisionHolds`). A vault credential: a person's own item while its owner, or the
+ * Authorizer they chose, could still decide it (the vault's owner rule, `VaultItems.ownerDecided`, whatever either
+ * holds); any other item while its approver could decide it in the project that owns it, else the organization
+ * (credential:reveal, or a maintainer of the item's own project: rules/requests.ts). The approver is a person (their
+ * authority now; a closed account holds nothing), an Authorizer (its authority now: disabled, nothing) or a task's
+ * agent (a sub-task's parent that approved: that task's authority now).
+ */
+export async function approverHoldsNow(store: Store, authorization: AuthorizationService, approval: Approval & { by: string },
+  place: ApprovalPlace): Promise<boolean> {
+  const projectId = place.projectId ?? await store.taskProjectIdAsync(place.taskId);
+  if (!projectId) return false;
+  const by = approval.by;
+  let where = projectId;
+  let ownerProjectId: string | undefined;
+  let organizationId = place.organizationId;
+  if (approval.kind === 'credential') {
+    organizationId ??= (await store.getProject(projectId))?.organizationId ?? 'org_personal';
+    const vault = new VaultItems(store, undefined, undefined, organizationId);
+    const itemId = approval.capability.startsWith('use-credential:item:') ? approval.capability.slice('use-credential:item:'.length) : undefined;
+    // A person's own item is theirs to decide whether or not the organization still finds it (they may have left).
+    const owner = itemId ? await vault.personalOwner(itemId) : undefined;
+    if (owner) return vault.ownerDecided(by, owner);
+    const item = itemId ? await vault.decisionItem(itemId).catch(() => undefined) : undefined;
+    ownerProjectId = item?.ownerProjectId;
+    where = ownerProjectId ?? projectId;
+    // The installation's operator outside this organization decides none of its credentials (OB-1, rules/requests.ts).
+    if (await operatorOutside(store, by.startsWith('user:') ? by : undefined, organizationId)) return false;
+  }
+  const seen = new Set([...place.seen ?? [], place.taskId]);
+  let held: Capability[];
+  if (by.startsWith('user:')) {
+    if (await store.kvGet(`account-closed:${by.slice('user:'.length)}`)) return false;
+    held = await authorization.capabilities(by, where, organizationId);
+  } else if (by.startsWith('avatar:')) {
+    const id = by.slice('avatar:'.length);
+    const task = seen.has(id) ? undefined : await store.getTask(id);
+    const avatar = task ? await avatarOfTask(store, task) : undefined;
+    held = avatar ? await avatarAuthorizationCapabilities(store, authorization, avatar, where) : [];
+  } else {
+    const taskId = principalTaskId(by);
+    const task = taskId && !seen.has(taskId) ? await store.getTask(taskId) : undefined;
+    held = task ? (await taskAuthorityNow(store, authorization, task, { seen })).capabilities : [];
+  }
+  if (approval.kind === 'permission') return allows(held, approval.capability);
+  return ownerAuthority(held, 'reveal', ownerProjectId, where);
+}
+
+/**
+ * What only an approval gives a turn (`effective`, beyond its own `principalGrant`), with who approved each: its
+ * token checks each of them against its approver at every use (TokenAuthority.check, `approvedBy`), so an approval
+ * ends mid-turn when its approver's authority does. tavya's own approvals, and ones recorded without an approver,
+ * stand. `credentials: false` for a turn that does not use the task's vault approvals (an Authorizer's fork).
+ * Shared by the turn (`turnAuthority`) and its tests.
+ */
+export async function turnApprovals(store: Store, organizationId: string, taskId: string, role: string,
+  effective: Capability[], principalGrant: Capability[], options: { credentials?: boolean } = {}): Promise<Array<Approval & { by: string }>> {
+  const approvals: Approval[] = [
+    ...await new PermissionRequests(store, organizationId).approvals(taskId, role),
+    ...options.credentials === false ? [] : (await new VaultItems(store, undefined, undefined, organizationId).extensions(taskId))
+      .map((extension) => ({ capability: extension.cap, by: extension.grantedBy, kind: 'credential' as const })),
+  ];
+  return approvals.filter((approval): approval is Approval & { by: string } => !!approval.by && !approval.by.startsWith('system:')
+    && allows(effective, approval.capability) && !allows(principalGrant, approval.capability));
 }
 
 /**
@@ -255,7 +325,8 @@ export async function taskAuthorityNow(store: Store, authorization: Authorizatio
   const backed = !runsAs && authorizer?.startsWith('avatar:');
   let capabilities = [...new Set([
     ...base.capabilities,
-    ...await new PermissionRequests(store, organizationId).extensionCaps(task.id, 'do'),
+    ...await new PermissionRequests(store, organizationId).extensionCaps(task.id, 'do',
+      { projectId: task.projectId, seen: new Set([...options.seen ?? [], task.id]) }),
     // An Avatar's turn uses its own vault authority, never the task's approvals.
     ...(runsAs ? [] : await new VaultItems(store, undefined, undefined, organizationId).extensionCaps(task.id)),
   ])];

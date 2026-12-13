@@ -4929,6 +4929,12 @@ function resetResponderField(box, attr = 'data-inherit') {
 }
 
 // ── api ──────────────────────────────────────────────────────────────────────
+// Whether the server would let the reader make `method path`, decided as for the request itself
+// (GET /api/authorization/me): a control shown by it works. Fail-closed: false on any doubt.
+async function mayRequest(method, path) {
+  try { return (await api(`/api/authorization/me?method=${encodeURIComponent(method)}&path=${encodeURIComponent(path)}`))?.check?.allowed === true; }
+  catch { return false; }
+}
 function api(path, opts = {}) {
   const pending = api.pending ||= new Map();
   const defaults = api.defaults ||= new Map();
@@ -11140,6 +11146,15 @@ function templatesCardHtml(scope, projectId) {
     <div class="setting-rows tpl-rows">Loading…</div>
   </div>`;
 }
+// A template's Edit and Delete where the server says the reader may change it (fail-closed); a project's
+// settings link to its organization's templates instead, which are edited there.
+function templateActionsHtml(template, scope, orgLink) {
+  if (!template.projectId && scope === 'project')
+    return `<a class="setting-muted tpl-where" href="${esc(orgLink)}" data-spa title="An organization template: edit it in organization settings">Organization ↗</a>`;
+  return template.canManage === true
+    ? `<span class="setting-actions"><button type="button" class="btn sm" data-edit-template>Edit</button><button type="button" class="icon-btn" data-delete-template aria-label="Delete ${esc(template.name)}" title="Delete">✕</button></span>`
+    : '';
+}
 async function hydrateTemplatesCard(card) {
   if (!card?.isConnected) return;
   const scope = card.dataset.templatesCard;
@@ -11159,11 +11174,9 @@ async function hydrateTemplatesCard(card) {
   rows.innerHTML = `<div class="setting-row tpl-row">${number(0)}<span class="tpl-name">Default</span></div>
     ${list.map((template, i) => `<div class="setting-row tpl-row" data-template-id="${esc(template.id)}">${number(i + 1)}
       <span class="tpl-name">${esc(template.name)}</span>
-      ${template.projectId || scope !== 'project'
-        ? `<span class="setting-actions"><button type="button" class="btn sm" data-edit-template>Edit</button><button type="button" class="icon-btn" data-delete-template aria-label="Delete ${esc(template.name)}" title="Delete">✕</button></span>`
-        : `<a class="setting-muted tpl-where" href="${esc(orgLink)}" data-spa title="An organization template: edit it in organization settings">Organization ↗</a>`}
+      ${templateActionsHtml(template, scope, orgLink)}
     </div>`).join('')}
-    <div class="setting-row tpl-foot"><button type="button" class="btn sm" data-new-template>＋ New template</button>
+    <div class="setting-row tpl-foot"><button type="button" class="btn sm" data-new-template hidden>＋ New template</button>
       ${scope === 'project' ? `<a class="setting-muted" href="${esc(orgLink)}" data-spa>Organization templates ↗</a>` : ''}</div>`;
   // The form a template is edited in needs a project for its defaults; an
   // organization's template uses one of the organization's.
@@ -11174,6 +11187,9 @@ async function hydrateTemplatesCard(card) {
   const add = rows.querySelector('[data-new-template]');
   if (!formProject) { add.disabled = true; add.title = 'Add a project first'; }
   add.addEventListener('click', () => edit(null));
+  // Shown only where saving one would work.
+  mayRequest('POST', scope === 'project' ? `/api/projects/${encodeURIComponent(projectId)}/templates`
+    : `/api/organizations/${encodeURIComponent(organizationId)}/templates`).then((may) => { if (current()) add.hidden = !may; });
   rows.querySelectorAll('[data-template-id]').forEach((row) => {
     const template = list.find((candidate) => candidate.id === row.dataset.templateId);
     row.querySelector('[data-edit-template]')?.addEventListener('click', () => { if (formProject) edit(template); });
@@ -19913,7 +19929,8 @@ async function renderCredentialEditor(el, scope, opts = {}) {
   }
   const loginByKey = {};
   for (const l of accounts.logins || []) loginByKey[l.key || `login:${l.provider}:${l.account}`] = l;
-  const canManage = scope === 'global'; // rename/delete a login only at the global scope
+  // Rename/delete a login or key in the organization's list, where the server says its route lets the reader (fail-closed).
+  const canManage = (c) => scope === 'global' && c?.canManage === true;
   const statusByKey = Object.fromEntries((status?.accounts || []).map((a) => [a.id, a]));
   const usage = usageReply?.usage || {};
   const pollable = new Set(usageReply?.pollable || []);
@@ -19922,8 +19939,8 @@ async function renderCredentialEditor(el, scope, opts = {}) {
     .map((key) => {
       const c = byKey[key];
       const mode = enabled.has(key) ? 'on' : 'off';
-      const loginActions = canManage && c.kind === 'login';
-      const keyActions = canManage && c.kind === 'key' && c.key.startsWith('key:handle:') && c.account;
+      const loginActions = canManage(c) && c.kind === 'login';
+      const keyActions = canManage(c) && c.kind === 'key' && c.key.startsWith('key:handle:') && c.account;
       // Compact inline chip: the kind is obvious from the label (a login is
       // provider:account; ambient is its home path; a key gets a 🔑), so no chip.
       const ambientHomes = { claude: '~/.claude', codex: '~/.codex', opencode: '~/.local/share/opencode', kimi: '~/.kimi-code', grok: '~/.grok' };
@@ -19962,7 +19979,7 @@ async function renderCredentialEditor(el, scope, opts = {}) {
           ${c.signedOut ? `<span class="acct-state bad"><button type="button" class="btn sm cred-signin" title="${esc(signInAlert)}">Sign in</button></span>` : state}
           ${accountMeterHtml(usage[key])}
           <button type="button" class="icon-btn acct-expand" aria-expanded="${open}" aria-label="Details of ${esc(label)}" title="Details">›</button>
-          ${accountDetailHtml({ credential: c, account: statusByKey[key], snap: usage[key], pollable: pollable.has(key), manage: canManage })}
+          ${accountDetailHtml({ credential: c, account: statusByKey[key], snap: usage[key], pollable: pollable.has(key), manage: canManage(c) })}
         </div>`;
       }
       // The same switch as the organization's list.
@@ -31229,6 +31246,14 @@ const PAYMENT_STATUS_LABELS = { pending_approval: 'Awaiting approval', needs_fun
   consumed: 'Spent', granted: 'Approved', denied: 'Denied', canceled: 'Canceled', cancelled: 'Canceled', inactive: 'Inactive',
   active: 'Active', succeeded: 'Paid', failed: 'Failed', pending: 'Pending', expired: 'Expired', refunded: 'Refunded' };
 const PAYMENT_PROVIDER_LABELS = { stripe: 'Stripe Issuing', 'vault-card': 'Saved card', mock: 'Test funds' };
+// A card's Raise limit and Revoke, shown only where the server says its route lets the reader (fail-closed).
+// Raising a limit only mirrors one set with the bank, so only a saved card has it.
+function cardActionsHtml(card) {
+  if (card.status === 'canceled') return '';
+  return (card.mayRaiseLimit === true && card.provider === 'vault-card'
+    ? `<button class="btn sm" data-fund="${esc(card.id)}" data-currency="${esc(card.currency || 'usd')}" title="Match the limit you set with your bank">Raise limit</button>` : '')
+    + (card.mayRevoke === true ? `<button class="btn sm danger" data-revoke="${esc(card.id)}">Revoke</button>` : '');
+}
 function paymentStatusLabel(status) {
   const raw = String(status || '');
   if (PAYMENT_STATUS_LABELS[raw]) return PAYMENT_STATUS_LABELS[raw];
@@ -31897,8 +31922,7 @@ async function wirePaymentsCard(scope, projectId, organizationId) {
     list.innerHTML = cards.length
       ? cards.map((c) => `<div class="queue-item"><div style="flex:1"><b>${esc(c.label)}</b> ${c.last4 ? `<span class="mono">•••• ${esc(c.last4)}</span>` : ''}${c.status && c.status !== 'active' ? ` <span class="chip">${esc(paymentStatusLabel(c.status))}</span>` : ''}
           <div class="task-sub">${esc(money(c.remaining ?? c.available, c.currency))} of ${esc(money(c.cap, c.currency))} left${c.merchantLock?.length ? ` · ${c.merchantLock.map(esc).join(', ')} only` : ''}</div></div>
-        ${c.canManage && c.provider === 'vault-card' && c.status !== 'canceled' ? `<button class="btn sm" data-fund="${c.id}" data-currency="${esc(c.currency || 'usd')}" title="Match the limit you set with your bank">Raise limit</button>` : ''}
-        ${c.canManage && c.status !== 'canceled' ? `<button class="btn sm danger" data-revoke="${c.id}">Revoke</button>` : ''}</div>`).join('')
+        ${cardActionsHtml(c)}</div>`).join('')
       : '<div class="setting-muted">No cards</div>';
     list.querySelectorAll('[data-fund]').forEach((b) => b.addEventListener('click', async () => {
       const currency = b.dataset.currency || 'usd';
@@ -32589,7 +32613,7 @@ function connectionRows(connections, inTask = false) {
   return connections.map(c => {
     const own = c.ownerId === userId;
     // A project's account is its maintainers' to manage (the server says who).
-    const mine = c.ownerProjectId ? c.canManage !== false : own;
+    const mine = c.ownerProjectId ? c.canManage === true : own;
     // An open request: the server says whether the reader may connect it (the permission engine).
     const canConnect = typeof c.mayConnect === 'boolean' ? c.mayConnect : c.ownerProjectId ? mine : !c.ownerId || own;
     // The person's own connected accounts, newest first; Allow uses the one picked.
@@ -32786,7 +32810,7 @@ function connectionAccountNames(accounts) {
 // Beside an app account in Connected apps: who answers its app's confirmations. Its owner (a project's: its maintainers) chooses; others see it.
 function elicitationPolicyControl(connector, ownId) {
   if (!connector?.elicitationPolicy) return '';
-  const may = connector.ownerProjectId ? connector.canManage !== false : connector.ownerId === ownId;
+  const may = connector.ownerProjectId ? connector.canManage === true : connector.ownerId === ownId;
   const label = ELICITATION_POLICY_CHOICES.find(([value]) => value === connector.elicitationPolicy)?.[1] || connector.elicitationPolicy;
   const tip = policyTip(elicitationPolicyTip(connector.label));
   if (!may) return `<span class="chip" title="${esc(elicitationPolicyTip(connector.label))}">${esc(label)}</span>`;
@@ -33173,7 +33197,7 @@ function managerRowsHtml(links) {
   const rows = links.map((link) => `<div class="setting-row manager-row" data-pm="${esc(link.id)}">
     <span class="setting-label"><span class="personal-name">${esc(link.label)}</span></span>
     <span class="setting-value">${link.label !== MANAGER_NAMES[link.kind] ? `<span class="setting-muted">${esc(MANAGER_NAMES[link.kind] || link.kind)}</span>` : ''}</span>
-    <span class="setting-actions">${link.canManage === false ? '' : `<button type="button" class="btn sm" data-pm-add>Add from ${esc(MANAGER_NAMES[link.kind] || link.kind)}…</button>
+    <span class="setting-actions">${link.canManage !== true ? '' : `<button type="button" class="btn sm" data-pm-add>Add from ${esc(MANAGER_NAMES[link.kind] || link.kind)}…</button>
       <button type="button" class="btn sm icon-btn danger" data-pm-unlink aria-label="Unlink ${esc(link.label)}" title="Unlink">×</button>`}</span>
   </div>`).join('');
   return `${rows}<div class="setting-row manager-link-row"><span class="setting-label">${links.length ? '' : '<span class="setting-muted">None linked</span>'}</span><span class="setting-value"></span>
@@ -33443,7 +33467,7 @@ async function wireVaultCards(organizationId, { projectId } = {}) {
         row.querySelector('.vault-manage-pick').checked = on;
       });
       overlay.querySelector('.vm-headlabel').textContent = selected.size ? `${selected.size} selected`
-        : shown.length === vaultItems.filter((item) => item.canManage !== false).length ? 'Select all' : `Select ${shown.length} shown`;
+        : shown.length === vaultItems.filter((item) => item.canManage === true).length ? 'Select all' : `Select ${shown.length} shown`;
       overlay.querySelector('.vm-bulk').hidden = !selected.size;
       overlay.querySelector('.vm-cols').hidden = !!selected.size;
       overlay.querySelector('.vm-total').textContent = vaultItems.length ? String(vaultItems.length) : '';
@@ -33477,20 +33501,20 @@ async function wireVaultCards(organizationId, { projectId } = {}) {
     const paint = () => {
       list.innerHTML = vaultItems.length
         ? sortVaultItems(vaultItems).map((i) => `<div class="vm-row vault-manager-item" data-vi="${esc(i.id)}" data-type="${esc(i.type)}">
-          <input type="checkbox" class="vault-manage-pick" aria-label="Select ${esc(i.label)}" ${selected.has(i.id) ? 'checked' : ''} ${i.canManage === false ? 'disabled' : ''} />
+          <input type="checkbox" class="vault-manage-pick" aria-label="Select ${esc(i.label)}" ${selected.has(i.id) ? 'checked' : ''} ${i.canManage !== true ? 'disabled' : ''} />
           <span class="vm-icon" title="${esc(i.type)}" aria-hidden="true">${VAULT_TYPE_ICON[i.type] || VAULT_TYPE_ICON.login}</span>
           <span class="vm-main">
             <span class="vm-label">${esc(i.label)}${ownerBadge(i)}${sourceBadge(i.provenance?.source)}</span>
-            <span class="vm-meta">${esc(VAULT_TYPE_LABELS[i.type]?.replace(/s$/, '') || i.type)}${meta(i).map((part) => ` · <span class="mono">${esc(part)}</span>`).join('')}${i.type === 'session' ? `<label class="vm-exclusive" title="${esc(SESSION_EXCLUSIVE_TIP)}"><input type="checkbox" class="vi-exclusive" ${i.exclusive ? 'checked' : ''} ${i.canManage === false ? 'disabled' : ''}>One task at a time</label>` : ''}</span>
+            <span class="vm-meta">${esc(VAULT_TYPE_LABELS[i.type]?.replace(/s$/, '') || i.type)}${meta(i).map((part) => ` · <span class="mono">${esc(part)}</span>`).join('')}${i.type === 'session' ? `<label class="vm-exclusive" title="${esc(SESSION_EXCLUSIVE_TIP)}"><input type="checkbox" class="vi-exclusive" ${i.exclusive ? 'checked' : ''} ${i.canManage !== true ? 'disabled' : ''}>One task at a time</label>` : ''}</span>
           </span>
           <span class="vm-cols">
-            <select class="vi-pol-use" aria-label="Blind use" title="${esc(POL_USE_TIP)}" ${i.canManage === false ? 'disabled' : ''}>${['auto', 'ask'].map((v) => `<option ${i.policy?.use === v ? 'selected' : ''}>${v}</option>`).join('')}</select>
-            <select class="vi-pol-reveal" aria-label="Agent sees" title="${esc(POL_REVEAL_TIP)}" ${i.canManage === false ? 'disabled' : ''}>${['auto', 'ask', 'never'].map((v) => `<option ${i.policy?.reveal === v ? 'selected' : ''}>${v}</option>`).join('')}</select>
+            <select class="vi-pol-use" aria-label="Blind use" title="${esc(POL_USE_TIP)}" ${i.canManage !== true ? 'disabled' : ''}>${['auto', 'ask'].map((v) => `<option ${i.policy?.use === v ? 'selected' : ''}>${v}</option>`).join('')}</select>
+            <select class="vi-pol-reveal" aria-label="Agent sees" title="${esc(POL_REVEAL_TIP)}" ${i.canManage !== true ? 'disabled' : ''}>${['auto', 'ask', 'never'].map((v) => `<option ${i.policy?.reveal === v ? 'selected' : ''}>${v}</option>`).join('')}</select>
           </span>
           <span class="vm-actions">
-            <button type="button" class="icon-btn vm-act" data-vi-reveal="${esc(i.id)}" aria-label="View" title="${i.canReveal === false ? (i.ownerProjectId ? 'Viewing it needs this project’s maintainers' : 'Viewing it needs the organization’s Super-administrators') : 'View a stored field (audited)'}" ${(i.fields || []).length && i.canReveal !== false ? '' : 'disabled'}>${VAULT_ACTION_ICON.view}</button>
-            ${i.type === 'session' || i.canManage === false ? '' : `<button type="button" class="icon-btn vm-act" data-vi-rotate="${esc(i.id)}" aria-label="Update secret" title="Replace the stored secret (metadata unchanged)">${VAULT_ACTION_ICON.rotate}</button>`}
-            ${i.canManage === false ? '' : `<button type="button" class="icon-btn vm-act danger" data-vi-del="${esc(i.id)}" aria-label="Delete" title="Delete">${VAULT_ACTION_ICON.delete}</button>`}
+            <button type="button" class="icon-btn vm-act" data-vi-reveal="${esc(i.id)}" aria-label="View" title="${i.canReveal !== true ? (i.ownerProjectId ? 'Viewing it needs this project’s maintainers' : 'Viewing it needs the organization’s Super-administrators') : 'View a stored field (audited)'}" ${(i.fields || []).length && i.canReveal === true ? '' : 'disabled'}>${VAULT_ACTION_ICON.view}</button>
+            ${i.type === 'session' || i.canManage !== true ? '' : `<button type="button" class="icon-btn vm-act" data-vi-rotate="${esc(i.id)}" aria-label="Update secret" title="Replace the stored secret (metadata unchanged)">${VAULT_ACTION_ICON.rotate}</button>`}
+            ${i.canManage !== true ? '' : `<button type="button" class="icon-btn vm-act danger" data-vi-del="${esc(i.id)}" aria-label="Delete" title="Delete">${VAULT_ACTION_ICON.delete}</button>`}
           </span>
           <div class="vault-reveal-panel" hidden>
             <select class="vi-reveal-field" aria-label="Stored field">${(i.fields || []).map((field) => `<option value="${esc(field)}">${esc(field)}</option>`).join('')}</select>
@@ -41315,7 +41339,7 @@ function mcpPickerHtml(value, inherited) {
   return `<div class="mcp-picker" data-value='${esc(JSON.stringify(value ?? null))}' data-inherited='${esc(JSON.stringify(inherited ?? ['browser:chrome-devtools']))}'>
     <label class="mcp-label-heading" for="${id}">Tools</label>
     <div class="mcp-combo"><div class="mcp-input-wrap"><div class="mcp-chips"></div><input id="${id}" class="mcp-filter" role="combobox" aria-label="Tools" aria-autocomplete="list" aria-expanded="false" aria-controls="${id}-options" autocomplete="off" placeholder="Add tools…" maxlength="160"><button type="button" class="mcp-caret" aria-label="Show tools">▾</button></div>
-    <div class="mcp-menu" hidden><div class="mcp-options" id="${id}-options" role="listbox" aria-label="Available MCPs" aria-multiselectable="true"></div><button type="button" class="mcp-custom">+ Add custom MCP…</button></div></div>
+    <div class="mcp-menu" hidden><div class="mcp-options" id="${id}-options" role="listbox" aria-label="Available MCPs" aria-multiselectable="true"></div><button type="button" class="mcp-custom" hidden>+ Add custom MCP…</button></div></div>
     <div class="mcp-picker-status" role="status"></div>
   </div>`;
 }
@@ -41323,21 +41347,31 @@ function readMcpPicker(root) {
   const picker = root.querySelector('.mcp-picker');
   return picker ? JSON.parse(picker.dataset.value || 'null') ?? undefined : undefined;
 }
+// A native MCP server is edited, signed in and removed where it is managed: its own project's
+// settings, or the organization's for one it shares.
+function mcpOwnerQuery(server, query) {
+  return server && !server.projectId && query.includes('projectId=') ? mcpScope(null, server.organizationId) : query;
+}
+// Whether the server says the reader may change this native MCP server (fail-closed).
+function mcpManageable(server) { return server?.canManage === true; }
 async function wireMcpPicker(picker, query = mcpScope()) {
   if (!picker) return;
   picker.dataset.scope = query;
   const renderIsCurrent = beginAsyncElementRender(picker);
   const selected = new Set(JSON.parse(picker.dataset.value || 'null') ?? JSON.parse(picker.dataset.inherited || '["browser:chrome-devtools"]'));
   const input = picker.querySelector('.mcp-filter'), menu = picker.querySelector('.mcp-menu'), options = picker.querySelector('.mcp-options');
-  let connections = [], servers = [], apps = [], connectorStatus = '', nextCursor, searchTimer, generation = 0, active = -1, loaded = false, registryStatus = '';
+  let connections = [], servers = [], apps = [], connectorStatus = '', nextCursor, searchTimer, generation = 0, active = -1, loaded = false, registryStatus = '', mayAdd = false;
   const builtins = picker.dataset.manager ? [] : [{ id: 'browser:chrome-devtools', label: 'chrome-devtools', enabled: true }, { id: 'browser:playwright', label: 'playwright', enabled: true }];
   const all = () => [...builtins, ...connections];
   const scope = connectionScope(query);
   const manager = picker.dataset.manager === 'true';
   if (manager) { input.placeholder = 'Search MCPs and connectors…'; input.setAttribute('aria-label', 'Search MCPs and connectors'); }
   async function reload() {
-    const results = await Promise.allSettled([api(`/api/mcp${query}`), api(`/api/connections${scope.query}`)]);
+    const results = await Promise.allSettled([api(`/api/mcp${query}`), api(`/api/connections${scope.query}`), mayRequest('POST', `/api/mcp${query}`)]);
     if (!renderIsCurrent()) return;
+    // Adding or installing a server, only where saving one would work.
+    mayAdd = results[2].status === 'fulfilled' && results[2].value === true;
+    picker.querySelector('.mcp-custom').hidden = !mayAdd;
     const native = results[0].status === 'fulfilled' ? results[0].value : [];
     const connectors = results[1].status === 'fulfilled' ? results[1].value : [];
     connections = [...native, ...connectors.map(c => ({ id: `composio:${c.id}`, label: c.label, enabled: c.status !== 'denied', connected: c.status === 'active', connector: c }))];
@@ -41392,19 +41426,21 @@ async function wireMcpPicker(picker, query = mcpScope()) {
       const list = picker.parentElement.querySelector('.connected-app-list');
       const ownId = typeof S.user === 'string' ? S.user : S.user?.id;
       list.innerHTML = connections.map(c => `<div class="approval-request" data-connection="${esc(c.connector?.id || c.id)}"><span>${esc(c.label)} <span class="chip">${c.connector ? 'Composio' : 'MCP'} · ${c.connected ? 'connected' : 'needs connection'}</span></span><div class="approval-request-actions">${elicitationPolicyControl(c.connector, ownId)}<button type="button" class="btn sm" data-manage="${esc(c.id)}">Manage</button>
-        ${!c.connector || c.connector.ownerId === ownId || c.connector.canManage ? `${c.connector || c.auth === 'oauth' ? `<button type="button" class="btn sm" data-reconnect="${esc(c.id)}">Reconnect</button>` : ''}<button type="button" class="btn sm" ${c.connector ? 'data-connection-action="disconnect"' : `data-native-disconnect="${esc(c.id)}"`}>Disconnect</button>` : ''}<span data-connection-result role="status"></span></div></div>`).join('');
+        ${(c.connector ? c.connector.ownerId === ownId || c.connector.canManage : mcpManageable(c)) ? `${c.connector || c.auth === 'oauth' ? `<button type="button" class="btn sm" data-reconnect="${esc(c.id)}">Reconnect</button>` : ''}<button type="button" class="btn sm" ${c.connector ? 'data-connection-action="disconnect"' : `data-native-disconnect="${esc(c.id)}"`}>Disconnect</button>` : ''}<span data-connection-result role="status"></span></div></div>`).join('');
       list.querySelectorAll('[data-manage]').forEach(button => button.onclick = () => { const c = connections.find(c => c.id === button.dataset.manage); c.connector ? connector(undefined, c.connector) : install(undefined, c); });
       list.querySelectorAll('[data-reconnect]').forEach(button => button.onclick = () => { const c = connections.find(c => c.id === button.dataset.reconnect); c.connector ? connector(undefined, c.connector) : openMcpEditor(query, reload, undefined, c, true); });
       list.querySelectorAll('[data-native-disconnect]').forEach(button => button.onclick = async () => {
         if (!confirm('Disconnect this MCP? Tasks using it will need another connection.')) return;
-        try { await api(`/api/mcp/${button.dataset.nativeDisconnect}${query}`, { method: 'DELETE' }); await reload(); }
+        const c = connections.find(c => c.id === button.dataset.nativeDisconnect);
+        try { await api(`/api/mcp/${button.dataset.nativeDisconnect}${mcpOwnerQuery(c, query)}`, { method: 'DELETE' }); await reload(); }
         catch (error) { toast(error.message, true); }
       });
       wireConnectionActions(list, scope.organizationId, reload, scope.query);
       wireElicitationPolicyControls(list, scope.query);
     }
     const registry = servers.filter(s => !connections.some(c => c.registry?.name === s.name));
-    options.innerHTML = saved.map(c => `<div class="mcp-option-row"><button type="button" role="option" id="${options.id}-${index++}" aria-selected="${selected.has(c.id)}" aria-disabled="${!c.enabled && !selected.has(c.id)}" data-mcp-id="${esc(c.id)}"><span>${esc(c.label)}${c.connector ? '<small>Composio</small>' : c.id.startsWith('mcp_') ? '<small>MCP</small>' : ''}${!c.enabled ? '<small>Unavailable</small>' : c.connected === false ? '<small>Needs sign-in</small>' : ''}</span><span>${selected.has(c.id) ? '✓' : ''}</span></button>${!c.id.startsWith('browser:') ? `<button type="button" class="mcp-edit" data-edit="${esc(c.id)}" aria-label="Manage ${esc(c.label)}">Manage</button>` : ''}</div>`).join('')
+    if (!mayAdd) registry.length = 0;
+    options.innerHTML = saved.map(c => `<div class="mcp-option-row"><button type="button" role="option" id="${options.id}-${index++}" aria-selected="${selected.has(c.id)}" aria-disabled="${!c.enabled && !selected.has(c.id)}" data-mcp-id="${esc(c.id)}"><span>${esc(c.label)}${c.connector ? '<small>Composio</small>' : c.id.startsWith('mcp_') ? '<small>MCP</small>' : ''}${!c.enabled ? '<small>Unavailable</small>' : c.connected === false ? '<small>Needs sign-in</small>' : ''}</span><span>${selected.has(c.id) ? '✓' : ''}</span></button>${c.connector || mcpManageable(c) ? `<button type="button" class="mcp-edit" data-edit="${esc(c.id)}" aria-label="Manage ${esc(c.label)}">Manage</button>` : ''}</div>`).join('')
       + (registry.length ? '<div class="mcp-group-label">Official MCP Registry</div>' : '')
       + registry.map((s, i) => `<div class="mcp-option-row"><button type="button" role="option" id="${options.id}-${index++}" aria-selected="false" data-registry="${i}"><span>${esc(s.title)}<small>${esc(s.name)}</small></span><span class="mcp-install">Install</span></button></div>`).join('')
       + apps.map((app, i) => `<div class="mcp-option-row"><button type="button" role="option" id="${options.id}-${index++}" aria-selected="false" data-connector-app="${i}"><span>${esc(app.name)}<small>Composio</small></span><span>Connect</span></button></div>`).join('')
@@ -41416,8 +41452,8 @@ async function wireMcpPicker(picker, query = mcpScope()) {
       if (button.getAttribute('aria-disabled') === 'true') return;
       const id = button.dataset.mcpId; const c = connections.find(c => c.id === id);
       if (c?.connector && !selected.has(id)) return connector(undefined, c.connector);
-      if (manager) return install(undefined, c);
-      if (c?.connected === false && !selected.has(id)) return install(undefined, c);
+      if (manager) return mcpManageable(c) ? install(undefined, c) : undefined;
+      if (c?.connected === false && !selected.has(id) && mcpManageable(c)) return install(undefined, c);
       selected.has(id) ? selected.delete(id) : selected.add(id); change();
     }; });
     options.querySelectorAll('[data-connector-app]').forEach(button => { button.onclick = () => connector(apps[Number(button.dataset.connectorApp)]); });
@@ -41436,7 +41472,7 @@ async function wireMcpPicker(picker, query = mcpScope()) {
   }
   async function install(entry, existing) {
     expand(false);
-    const editQuery = existing && !existing.projectId && query.includes('projectId=') ? mcpScope(null, existing.organizationId) : query;
+    const editQuery = mcpOwnerQuery(existing, query);
     await openMcpEditor(editQuery, async (saved, removedId) => {
       if (saved) { connections = [...connections.filter(c => c.id !== saved.id), saved]; if (!manager) selected.add(saved.id); }
       if (removedId) selected.delete(removedId);
