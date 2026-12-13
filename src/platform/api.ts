@@ -1,4 +1,6 @@
 import { reviewedBy } from '../domain/sub-task-responses.js';
+import { GithubRest } from './github-rest.js';
+import { GithubGitAccess } from './github-git-access.js';
 import { featureEnabled } from './early-access.js';
 import { CONCURRENT_AGENTS_FLAG } from '../config/feature-flags.js';
 import * as __asyncCollections from '../util/async-collections.js';
@@ -10663,6 +10665,29 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
       projectId, repositoryId: repository.id, slug, runId: input.runId, action: input.action,
     }));
     return result;
+  }
+
+  private githubRestMade?: GithubRest;
+  /** The github tool (wiki features/github-tool), and the Git gateway's policy it shares. */
+  get githubRest(): GithubRest {
+    return this.githubRestMade ??= new GithubRest({ store: this.deps.store, access: this.githubGitAccess,
+      ...(this.deps.githubApp ? { app: this.deps.githubApp } : {}), emit: (event) => this.deps.bus?.emit(event) });
+  }
+  private githubGitAccessMade?: GithubGitAccess;
+  get githubGitAccess(): GithubGitAccess {
+    return this.githubGitAccessMade ??= new GithubGitAccess({ store: this.deps.store,
+      caller: async (token) => { const record = await this.deps.tokens.verify(token); return record ? { record, apiToken: token } : undefined; },
+      check: async (token, capability, scope) => (await this.authz.check(token, capability, scope)).ok,
+      githubToken: async (repository, access) => {
+        if (!this.deps.githubApp) throw new Error('this installation has no GitHub App');
+        return (await this.deps.githubApp.gatewayToken(repository, access)).token;
+      },
+      emit: (event) => this.deps.bus?.emit(event) });
+  }
+
+  /** One GitHub REST call through the github tool's allowlist and tavya's authorization. */
+  async githubRequest(token: string, input: { method: string; path: string; body?: unknown }): Promise<{ status: number; body: unknown }> {
+    return this.githubRest.call(token, input);
   }
 
   async dispatchGithubActionsWorkflow(token: string, input: {

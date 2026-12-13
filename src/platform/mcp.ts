@@ -5,7 +5,7 @@ import { TOOL_NOTES, TOOL_OUTPUTS, structuredResult, toolAnnotations } from './m
 import { updateTodos } from './todo-tool.js';
 import { z } from 'zod';
 import { KarmaxApi, CapabilityError } from './api.js';
-import { ACTIONS_REPOSITORY, PLATFORM_API_CATALOG } from './catalog.js';
+import { ACTIONS_REPOSITORY, GITHUB_TOOL, GITHUB_TOOL_PATH, PLATFORM_API_CATALOG } from './catalog.js';
 import { URGENCY_LEVELS, type AgentSpec, type AuthorizationSelection, type Provider, type Urgency } from '../domain/types.js';
 import {
   AGENT_ROLE_NAMES, PLATFORM_REQUEST_BODY_SCHEMA, PLATFORM_REQUEST_EXCLUDED_PATHS,
@@ -128,6 +128,7 @@ export interface PlatformOps {
   manageGithubActionsRun(a: { repository?: string; runId: number; action: 'rerun-failed' | 'rerun' | 'cancel' }): Promise<unknown>;
   dispatchGithubActionsWorkflow(a: { repository?: string; workflow: string | number; ref: string;
     inputs?: Record<string, string | number | boolean> }): Promise<unknown>;
+  githubRequest(a: { method: string; path: string; body?: unknown }): Promise<unknown>;
   publishTaskBranch(): Promise<unknown>;
   importTaskBranch(sourceTaskId: string, attempt?: number): Promise<unknown>;
   listTaskFiles(task: string, a: { path?: string; attempt?: number }): Promise<unknown>;
@@ -231,6 +232,7 @@ export function apiOps(api: KarmaxApi, getToken: () => string): PlatformOps {
     inspectGithubActionsRun: (a) => api.inspectGithubActionsRun(getToken(), a),
     manageGithubActionsRun: (a) => api.manageGithubActionsRun(getToken(), a),
     dispatchGithubActionsWorkflow: (a) => api.dispatchGithubActionsWorkflow(getToken(), a),
+    githubRequest: (a) => api.githubRequest(getToken(), a),
     publishTaskBranch: () => api.publishTaskBranch(getToken()),
     importTaskBranch: (sourceTaskId, attempt) => api.importTaskBranch(getToken(), sourceTaskId, attempt !== undefined ? { attempt } : {}),
     listTaskFiles: (task, a) => api.listTaskFiles(getToken(), task, a),
@@ -379,6 +381,7 @@ export function httpOps(baseUrl: string, token: string | (() => Promise<string |
     dispatchGithubActionsWorkflow: (a) => req('/api/agent/github/actions/dispatch', {
       method: 'POST', body: JSON.stringify(a),
     }),
+    githubRequest: (a) => req('/api/agent/github/request', { method: 'POST', body: JSON.stringify(a) }),
     publishTaskBranch: () => req('/api/agent/git/publish', { method: 'POST', body: '{}' }),
     importTaskBranch: (sourceTaskId, attempt) => req('/api/agent/git/import', { method: 'POST', body: JSON.stringify({ sourceTaskId, attempt }) }),
     listTaskFiles: (task, a) => req(taskFilesRoute(task, taskFilesQuery(a, ['path', 'attempt']))),
@@ -902,6 +905,11 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
     inputSchema: { repository: z.string().optional().describe(ACTIONS_REPOSITORY), workflow: z.union([z.string(), z.number().int().positive()]),
       ref: z.string(), inputs: z.record(z.string(), z.union([z.string(), z.number(), z.boolean()])).optional() },
   }, async (a) => wrap(async () => (await ops.dispatchGithubActionsWorkflow(a))));
+  server.registerTool('github', {
+    description: GITHUB_TOOL,
+    inputSchema: { method: z.enum(['GET', 'POST', 'PATCH', 'PUT', 'DELETE']), path: z.string().describe(GITHUB_TOOL_PATH),
+      body: z.record(z.string(), z.unknown()).optional().describe('The JSON body, as GitHub documents it.') },
+  }, async (a) => wrap(async () => (await ops.githubRequest(a))));
   server.registerTool('publish_task_branch', {
     description: `Publish this task’s clean, committed branch through ${BRAND}’s trusted Git broker so another agent can import it.`, inputSchema: {},
   }, async () => wrap(async () => (await ops.publishTaskBranch())));

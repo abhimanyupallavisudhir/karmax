@@ -28,7 +28,7 @@ import { BRAND, taskBranch } from '../domain/brand.js';
 import type { Store } from '../store/db.js';
 import type { ScopedToken } from './tokens.js';
 import { PermissionRequests } from './permission-requests.js';
-import { displayRef, refBytes, type GatewayDecision, type GitService, type RefUpdate, type TransferOutcome } from '../gateway/github-git-gateway.js';
+import { displayRef, refBytes, type GatewayDecision, type GitService, type TransferOutcome } from '../gateway/github-git-gateway.js';
 
 const createdKey = (repositoryId: string) => `repository:created-by:${repositoryId}`;
 
@@ -58,7 +58,31 @@ export interface GithubGitAccessDeps {
   emit?(event: { taskId: string; type: string; ts: number; payload: Record<string, unknown>; seq: number }): void;
 }
 
-interface Caller { record: ScopedToken; apiToken: string; organizationId: string; taskId?: string; projectId?: string }
+export interface Caller { record: ScopedToken; apiToken: string; organizationId: string; taskId?: string; projectId?: string }
+
+/** What a caller may do with one repository (see the file's header). */
+export interface Reach {
+  slug: string;
+  /** The caller's task created it: every ref, every setting short of github:admin's. */
+  created: boolean;
+  read: boolean;
+  /** `repository:write:<owner>/<name>` (or created). */
+  write: boolean;
+  /** Its own `tavya/<task>` branches, as publish_task_branch pushes them. */
+  ownBranches: boolean;
+  /** Branches only landing changes: the default branch and projects' targets, as bytes (`refBytes`). */
+  landed: Set<string>;
+  /** tavya has not recorded the default branch: a caller learns it from GitHub and passes it to `refusal`. */
+  needsDefaultBranch: boolean;
+  /** Why the caller may not update `ref` (its bytes, `refBytes`), or undefined.
+   * `defaultBranch` (bytes) is GitHub's, when `needsDefaultBranch`; without it no other branch passes. */
+  refusal(ref: string, context?: { defaultBranch?: string }): string | undefined;
+}
+
+export const askFor = (what: string, slug: string, access: 'read' | 'write') =>
+  `${what} ${slug} needs ${repositoryCapability(access, slug)}: ask with request_permission(capabilities: ["${repositoryCapability(access, slug)}"]).`;
+export const notReachable = (slug: string) => `${slug} is not reachable through tavya: it is not one of this organization's GitHub repositories. `
+  + 'Create it with tavya (the github tool: POST /orgs/<owner>/repos or /user/repos), or ask an administrator to add it to tavya\'s GitHub App.';
 
 /** Whose transfers count together against the gateway's per-task cap. */
 const holderOf = (caller: Caller) => caller.taskId ? `task:${caller.taskId}` : caller.record.principal;
@@ -69,50 +93,64 @@ export class GithubGitAccess {
   async decide(token: string, owner: string, name: string, service: GitService): Promise<GatewayDecision> {
     const caller = await this.callerOf(token);
     if (!caller) return { refuse: { status: 401, message: 'tavya did not accept this token: Git takes the task\'s own KARMAX_TOKEN as the password' } };
-    const wanted = `${owner}/${name}`.toLowerCase();
-    const repository = (await this.deps.store.githubRepositoriesNamed(wanted, caller.organizationId))
-      .find((candidate) => `${candidate.owner}/${candidate.name}`.toLowerCase() === wanted);
+    const repository = await this.repository(caller, owner, name);
     if (!repository) {
       if (service === 'git-upload-pack') return { allow: { slug: `${owner}/${name}`, holder: holderOf(caller), done: (outcome) => this.recorded(caller, `${owner}/${name}`, undefined, outcome) } };
-      return { refuse: { status: 404, message: `${owner}/${name} is not reachable through tavya: it is not one of this organization's GitHub repositories. `
-        + 'Create it with tavya (POST /api/organizations/<id>/repositories/create), or ask an administrator to add it to tavya\'s GitHub App.' } };
+      return { refuse: { status: 404, message: notReachable(`${owner}/${name}`) } };
     }
     if (!this.deps.githubToken) return { refuse: { status: 503, message: 'this installation has no GitHub App' } };
     const slug = `${repository.owner}/${repository.name}`;
-    const created = caller.taskId !== undefined && await repositoryCreatorTask(this.deps.store, repository.id) === caller.taskId;
-    const grants = (access: 'read' | 'write') => this.holds(caller, repositoryCapability(access, slug));
+    const reach = await this.reach(caller, repository);
     const upstream = (access: 'read' | 'write') => () => this.deps.githubToken!(repository, access);
+    const done = (outcome: TransferOutcome) => this.recorded(caller, slug, repository, outcome);
     if (service === 'git-upload-pack') {
-      if (created || await this.readsThroughProject(caller, repository) || await grants('read') || await grants('write'))
-        return { allow: { slug, holder: holderOf(caller), upstreamToken: upstream('read'), done: (outcome) => this.recorded(caller, slug, repository, outcome) } };
-      if (!repository.private) return { allow: { slug, holder: holderOf(caller), done: (outcome) => this.recorded(caller, slug, repository, outcome) } };
-      return { refuse: { status: 403, message: `Reading ${slug} needs ${repositoryCapability('read', slug)}: `
-        + `ask with request_permission(capabilities: ["${repositoryCapability('read', slug)}"]).` } };
+      if (reach.read) return { allow: { slug, holder: holderOf(caller), upstreamToken: upstream('read'), done } };
+      if (!repository.private) return { allow: { slug, holder: holderOf(caller), done } };
+      return { refuse: { status: 403, message: askFor('Reading', slug, 'read') } };
     }
-    const write = created || await grants('write');
+    if (!reach.write && !reach.ownBranches) return { refuse: { status: 403, message: askFor('Pushing to', slug, 'write') } };
+    return { allow: { slug, holder: holderOf(caller), upstreamToken: upstream('write'), needsDefaultBranch: reach.needsDefaultBranch,
+      refusal: (update, context) => reach.refusal(update.ref, context), done } };
+  }
+
+  /** The caller behind a token, with its organization and task. */
+  async callerFor(token: string): Promise<Caller | undefined> { return this.callerOf(token); }
+
+  /** One of the caller's organization's GitHub repositories, by owner and name. */
+  async repository(caller: Caller, owner: string, name: string): Promise<Repository | undefined> {
+    const wanted = `${owner}/${name}`.toLowerCase();
+    return (await this.deps.store.githubRepositoriesNamed(wanted, caller.organizationId))
+      .find((candidate) => `${candidate.owner}/${candidate.name}`.toLowerCase() === wanted);
+  }
+
+  /** What the caller may do with a repository of the catalog, and why not a ref. */
+  async reach(caller: Caller, repository: Repository): Promise<Reach> {
+    const slug = `${repository.owner}/${repository.name}`;
+    const created = caller.taskId !== undefined && await repositoryCreatorTask(this.deps.store, repository.id) === caller.taskId;
+    const write = created || await this.holds(caller, repositoryCapability('write', slug));
+    const read = created || write || await this.readsThroughProject(caller, repository) || await this.holds(caller, repositoryCapability('read', slug));
     const ownBranches = !created && caller.taskId !== undefined && await this.publishesInProject(caller, repository);
-    if (!write && !ownBranches)
-      return { refuse: { status: 403, message: `Pushing to ${slug} needs ${repositoryCapability('write', slug)}: `
-        + `ask with request_permission(capabilities: ["${repositoryCapability('write', slug)}"]).` } };
-    // Compared as bytes, as the gateway reads a push's refs.
-    const landed = [repository.defaultBranch, ...(await this.targets(repository))].filter((name): name is string => !!name).map(refBytes);
+    // Compared as bytes, as the gateway reads a push's refs (see `refBytes`).
+    const landed = new Set([repository.defaultBranch, ...(await this.targets(repository))].filter(Boolean).map(refBytes));
     const own = caller.taskId ? refBytes(taskBranch(caller.taskId)) : undefined;
     const needsDefaultBranch = !created && !repository.defaultBranch;
-    const refusal = (update: RefUpdate, context: { defaultBranch?: string } = {}): string | undefined => {
+    const refusal = (ref: string, context: { defaultBranch?: string } = {}): string | undefined => {
       if (created) return undefined;
-      const branch = update.ref.startsWith('refs/heads/') ? update.ref.slice('refs/heads/'.length) : undefined;
-      if (branch && own && (branch === own || branch.startsWith(`${own}/`))) return undefined;
+      const branch = ref.startsWith('refs/heads/') ? ref.slice('refs/heads/'.length) : undefined;
+      if (branch && own && (branch === own || branch.startsWith(`${own}/`)) && (ownBranches || write)) return undefined;
       if (branch?.startsWith(`${BRAND}/`)) return `${displayRef(branch)} is another task's branch`;
       if (branch && needsDefaultBranch && !context.defaultBranch)
-        return `tavya could not learn ${slug}'s default branch from GitHub, so it pushes no branch there but your task's own; try again later`;
-      if (branch && (landed.includes(branch) || branch === context.defaultBranch))
+        return `tavya could not learn ${slug}'s default branch from GitHub, so it changes no branch there but your task's own; try again later`;
+      if (branch && (landed.has(branch) || branch === context.defaultBranch))
         return `${displayRef(branch)} of ${slug} changes only through tavya's landing: finish with open_pr`;
       if (write) return undefined;
-      return `pushing ${displayRef(update.ref)} needs ${repositoryCapability('write', slug)}: ask with request_permission(capabilities: ["${repositoryCapability('write', slug)}"])`;
+      return `pushing ${displayRef(ref)} needs ${repositoryCapability('write', slug)}: ask with request_permission(capabilities: ["${repositoryCapability('write', slug)}"])`;
     };
-    return { allow: { slug, holder: holderOf(caller), upstreamToken: upstream('write'), needsDefaultBranch, refusal,
-      done: (outcome) => this.recorded(caller, slug, repository, outcome) } };
+    return { slug, created, read, write, ownBranches, landed, needsDefaultBranch, refusal };
   }
+
+  /** Whether the caller holds a capability in its organization (approved for its task since the turn began counts). */
+  async allows(caller: Caller, capability: string): Promise<boolean> { return this.holds(caller, capability); }
 
   private async callerOf(token: string): Promise<Caller | undefined> {
     const found = await this.deps.caller(token).catch(() => undefined);

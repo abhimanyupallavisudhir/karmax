@@ -894,6 +894,39 @@ p.task-sub > .mono, p.task-sub > code { word-break: break-word; }
 .settings-pane { display:none; }
 .settings-pane.active { display:block; animation:pane-in .16s ease; }
 @keyframes pane-in { from { opacity:0; transform:translateY(4px); } to { opacity:1; transform:none; } }
+/* Settings search: the rail's first row. While it holds a query its results take the links' place. */
+.settings-search { margin:0 0 6px; }
+.settings-search .rail-search-box { margin:0; }
+.settings-search input { appearance:none; flex:1; width:100%; min-width:0; margin:0; padding:6px 0; border:0; border-radius:0; outline:none; background:transparent; color:var(--ink); font:var(--fs-12)/18px var(--font-ui); }
+.settings-search input::placeholder { color:var(--ink-2); opacity:1; }
+.settings-search input::-webkit-search-cancel-button { cursor:pointer; }
+.settings-nav.searching > a { display:none; }
+.settings-search-results { display:flex; flex-direction:column; gap:1px; margin-top:6px; max-height:calc(100vh - var(--nav-top) - 90px); overflow-y:auto; }
+.settings-search-results[hidden] { display:none; }
+.settings-search .settings-search-result { display:flex; flex-direction:column; gap:1px; padding:6px 10px; border-radius:8px; color:var(--ink-2); font-size:var(--fs-13); text-decoration:none; }
+.settings-search .settings-search-result:hover { background:var(--surface-2); }
+.settings-search-result .ssr-label { color:var(--ink); }
+/* A page without a rail (Profile): the field sits in its header, results drop down. */
+.settings-search.floating { position:relative; flex:0 1 240px; margin:0 0 0 auto; }
+.settings-search.floating .settings-search-results { position:absolute; z-index:30; top:calc(100% + 4px); right:0; width:min(360px, 92vw); margin:0; padding:4px; max-height:60vh; background:var(--surface); border:1px solid var(--line); border-radius:10px; box-shadow:0 8px 24px rgba(0,0,0,.12); }
+.settings-search-result .ssr-path { color:var(--ink-3); font-size:var(--fs-12); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.settings-search .settings-search-result[aria-selected="true"] { background:var(--surface-2); }
+.settings-search-empty { padding:8px 10px; color:var(--ink-3); font-size:var(--fs-12); }
+/* A setting reached from search flashes once where it is. */
+.settings-hit { animation:settings-hit 1.8s ease-out; border-radius:8px; }
+@keyframes settings-hit { 0%, 35% { background-color:var(--accent-weak); box-shadow:0 0 0 4px var(--accent-weak); } }
+@media (max-width: 850px) {
+  /* A phone's rail is one scrolling row: search is its first, pinned item — a
+     magnifier until used, then the row's full width with results under it. */
+  .settings-search { position:sticky; left:0; z-index:1; flex:none; align-self:center; width:38px; margin:0; background:var(--paper); transition:width .15s; }
+  .settings-search:focus-within, .settings-search.has-query { width:100%; }
+  .settings-nav.searching { flex-wrap:wrap; overflow:visible; }
+  .profile-identity:has(.settings-search.floating) { flex-wrap:wrap; }
+  .settings-search.floating { position:relative; left:auto; flex:1 1 100%; width:auto; background:none; }
+  .settings-search-results { max-height:60vh; overflow-y:auto; }
+  .settings-search .settings-search-result { white-space:normal; }
+}
+@media (prefers-reduced-motion: reduce) { .settings-search { transition:none; } }
 .settings-section-title { margin:0 0 16px; padding-bottom:12px; border-bottom:1px solid var(--line); color:var(--ink); font-size:var(--h2); font-weight:650; letter-spacing:-.015em; }
 .settings-section-title small { display:block; margin-top:3px; color:var(--ink-3); font-size:var(--fs-12h); font-weight:400; letter-spacing:0; line-height:1.45; }
 .project-config-section { display:flex; gap:12px; align-items:flex-start; scroll-margin-top:20px; margin:30px 0 10px; }

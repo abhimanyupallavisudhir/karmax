@@ -13,7 +13,7 @@ import { readWorldFilePrefix } from '../world/file-prefix.js';
 import { writeWorldStream } from '../world/stream-to-world.js';
 import { GENERATION_REFERENCE_MAX_BYTES, GENERATION_REQUEST_MAX_BYTES } from '../domain/generation-limits.js';
 import { startJob, jobStatuses, describeJobs, listJobs, stopJobs, MAX_JOB_NAME } from '../world/jobs.js';
-import { ACTIONS_REPOSITORY, PLATFORM_API_CATALOG } from '../platform/catalog.js';
+import { ACTIONS_REPOSITORY, GITHUB_TOOL, GITHUB_TOOL_PATH, GITHUB_TOOL_UPLOAD, PLATFORM_API_CATALOG } from '../platform/catalog.js';
 import { updateTodos } from '../platform/todo-tool.js';
 import { openAgentTodosNote, type TodoItem } from '../domain/todos.js';
 import {
@@ -1323,6 +1323,19 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
     }, required: ['workflow', 'ref'] },
   },
   {
+    name: 'github',
+    description: GITHUB_TOOL,
+    parameters: { type: 'object', properties: {
+      method: { type: 'string', enum: ['GET', 'POST', 'PATCH', 'PUT', 'DELETE'] },
+      path: { type: 'string', description: GITHUB_TOOL_PATH },
+      body: { type: 'object', description: 'The JSON body, as GitHub documents it.' },
+      upload: { type: 'object', description: GITHUB_TOOL_UPLOAD, properties: {
+        path: { type: 'string', description: 'The file in your world.' },
+        content_type: { type: 'string', description: 'Default application/octet-stream.' },
+      }, required: ['path'] },
+    }, required: ['method', 'path'] },
+  },
+  {
     name: 'describe_platform',
     description: 'Describe the complete administrative API exposed by platform_request.',
     parameters: { type: 'object', properties: {} },
@@ -2343,6 +2356,27 @@ export function platformToolHandlers(
         repository: args?.repository ? String(args.repository) : undefined,
         workflow: args?.workflow, ref: String(args?.ref ?? ''), inputs: args?.inputs,
       }));
+    },
+    async github(args) {
+      const method = String(args?.method ?? 'GET').toUpperCase();
+      const requestPath = String(args?.path ?? '');
+      if (args?.upload) {
+        // POST /repos/:owner/:name/releases/:id/assets?name=…, streamed from the world.
+        const asset = /^\/repos\/([^/]+)\/([^/]+)\/releases\/(\d+)\/assets(?:\?(.*))?$/.exec(requestPath);
+        if (method !== 'POST' || !asset) throw new Error('upload goes with POST /repos/:owner/:name/releases/:release_id/assets?name=<file name>');
+        const file = String(args.upload.path ?? '');
+        if (!world.readFileStream || !world.fileSize) throw new Error('this world cannot stream a file; upload with curl -T from a shell');
+        const size = await world.fileSize(file);
+        const query = new URLSearchParams(asset[4] ?? '');
+        const name = query.get('name') || file.split('/').pop()!;
+        const label = query.get('label');
+        if (!ctx.platformUpload) throw new Error(`${BRAND} gateway is unavailable to this agent`);
+        return JSON.stringify(await ctx.platformUpload(`/api/agent/github/release-asset?${new URLSearchParams({ repository: `${asset[1]}/${asset[2]}`,
+          release: asset[3]!, name, ...(label ? { label } : {}) })}`, world.readFileStream(file), size,
+          args.upload.content_type ? String(args.upload.content_type) : undefined));
+      }
+      return JSON.stringify(await platformRequest('POST', '/api/agent/github/request', { method, path: requestPath,
+        ...(args?.body !== undefined ? { body: normalizeRequestBody(args.body) } : {}) }));
     },
     async describe_platform() {
       return JSON.stringify(PLATFORM_API_CATALOG);
