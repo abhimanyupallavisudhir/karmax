@@ -5538,12 +5538,13 @@ function plainTaskError(text) {
   // the buttons beside it. ("Out of compute" is how it was said before.)
   const spent = /Out of (?:credits|compute): this month's (\$[\d.,]+) of (?:compute|\S+ credits) is used up( or held)?/i.exec(body);
   const trial = /Out of (?:credits|compute): your (\$[\d.,]+) free trial (is used up or held|ended|is used up)/i.exec(body);
-  const paidPlan = /Out of (?:credits|compute): \S+'s (computers|included models) come with a paid plan/i.exec(body);
+  // Models' wording: "AI models through tavya" (once "tavya's included models").
+  const paidPlan = /Out of (?:credits|compute): (?:\S+'s (computers|included models)|AI (models) through \S+) come with a paid plan/i.exec(body);
   const priced = /Out of credits: (.+?) would cost up to (\$[\d.,]+) of \S+ credits; (\$[\d.,]+) is left/i.exec(body);
   // Its price ceiling is below every computer that fits (or the one it names): the fixes say what it takes.
   const tooLow = /This task's max price, (\$[\d.]+\/h), is below (?:every computer that can take it|(.+?), the computer it names)/.exec(body);
   const summary = tooLow ? `Its max price (${tooLow[1]}) is below ${tooLow[2] ? `what ${tooLow[2].replace(/ \([^)]*\)$/, '')} costs` : 'every computer that can take it'}.`
-    : paidPlan ? `${siteName()}’s ${paidPlan[1]} come with a paid plan.`
+    : paidPlan ? (paidPlan[1] === 'computers' ? `${siteName()}’s computers come with a paid plan.` : `AI models through ${siteName()} come with a paid plan.`)
     : trial ? `Your ${trial[1]} free trial ${trial[2] === 'ended' ? 'has ended' : trial[2] === 'is used up or held' ? 'is used up or held by work running now' : 'is used up'}.`
     : spent ? `This month’s ${spent[1]} of ${siteName()} credits is used up${spent[2] ? ' or held by work running now' : ''}.`
     : priced ? `${priced[1][0].toUpperCase()}${priced[1].slice(1)} would cost up to ${priced[2]}; ${priced[3]} of ${siteName()} credits is left.`
@@ -11805,12 +11806,14 @@ function readinessGaps(readiness, projectId) {
   // A model on the compute credit (any OpenRouter model, or Claude/Codex
   // through a model gateway, with no login or key of the organization's own)
   // that costs much more than the included one.
+  // Named by its name (readiness.includedModel); none offered: no comparison.
   const plan0 = `${settings}#settings-plan`;
-  for (const agent of (readiness.agents || []).filter((a) => a.ready && a.cost >= 1.5)) {
+  const base = readiness.includedModel;
+  for (const agent of (readiness.agents || []).filter((a) => base && a.ready && a.cost >= 1.5)) {
     const times = agent.cost >= 10 ? Math.round(agent.cost) : Math.round(agent.cost * 10) / 10;
-    gaps.push({ label: `costs ${times}× the included model`, href: plan0, warn: true, lead: 'On your credit:',
+    gaps.push({ label: `costs ${times}× ${base}`, href: plan0, warn: true, lead: 'On your credit:',
       // Claude Code or Codex through a gateway may name no model: then the harness.
-      tip: `${agent.model ? agent.model.replace(/^openrouter\//, '') : ACCOUNT_PROVIDER_LABELS[agent.provider] || agent.provider} runs on your compute credit${agent.gateway ? ` through ${agent.gateway}` : ''} at about ${times} times what a task on the included model costs. With your own login or API key, its provider bills you instead.` });
+      tip: `${agent.model ? knownModelName(agent.provider, agent.model) : ACCOUNT_PROVIDER_LABELS[agent.provider] || agent.provider} runs on your compute credit${agent.gateway ? ` through ${agent.gateway}` : ''} at about ${times} times what a task on ${base} costs. With your own login or API key, its provider bills you instead.` });
   }
   for (const need of needs.values()) {
     const name = ACCOUNT_PROVIDER_LABELS[need.provider] || need.provider;
@@ -37071,7 +37074,7 @@ function installationView() {
       <div class="card" id="early-access-card"><span class="task-sub">Loading…</span></div>
       <div class="settings-section-title" id="installation-limits"><div>Service limits ${policyTip(`Shared accounts and this server against their plans`)}</div></div>
       <div class="card service-limits" id="service-limits-card"><span class="task-sub">Loading…</span></div>
-      <div class="settings-section-title" id="installation-compute"><div>Managed compute ${policyTip(`${siteName()}’s own provider accounts. Organizations without their own account run on them, and on the included model, charged to their plan’s monthly compute at twice the provider’s price.`)}</div></div>
+      <div class="settings-section-title" id="installation-compute"><div>Managed compute ${policyTip(`${siteName()}’s own provider accounts. Organizations without their own account run on them and on the models below, charged to their plan’s monthly compute at twice the provider’s price.`)}</div></div>
       <div class="card" id="managed-compute-card"><span class="task-sub">Loading…</span></div>
       <div class="settings-section-title" id="installation-capacity"><div>Host capacity ${policyTip(`Admission limits shared by all agent work`)}</div></div>${hostCapacityCard()}
       <div class="settings-section-title" id="installation-github"><div>GitHub</div></div>${installationGithubCard()}
@@ -37125,7 +37128,7 @@ function includedModelRow(settings) {
   const state = !settings ? null : settings.enabled && settings.keyConfigured ? ['On', 'done'] : ['Off', ''];
   return `<div class="computer-providers included-model"><div class="computer-provider"><b>Included model</b>
     ${policyTip(`A model ${siteName()} pays for, so new organizations run tasks without a login of their own. Charged to their compute credit at twice OpenRouter’s price.`)}
-    ${state ? `<span class="chip ${state[1]}">${state[0]}</span><span class="setting-muted">${esc(settings.model)}${settings.effort ? ` · ${esc(settings.effort)}` : ''}</span>
+    ${state ? `<span class="chip ${state[1]}">${state[0]}</span><span class="setting-muted included-model-name" title="${esc(settings.model)}">${esc(settings.name || settings.model)}${settings.effort ? ` · ${esc(settings.effort)}` : ''}</span>
       <span class="setting-muted managed-month" title="${esc(`This month, for ${settings.organizations} organization${settings.organizations === 1 ? '' : 's'}: OpenRouter’s price, then what organizations were charged.`)}">${money(settings.costMicros)} → ${money(settings.chargedMicros)}</span>` : ''}
     <span class="label-row-fill"></span>
     ${settings ? '<button class="icon-btn included-model-edit" type="button" title="Edit included model" aria-label="Edit included model">✎</button>'
@@ -37759,14 +37762,14 @@ function planBillingMarkup(e, state) {
     const packMicros = Number(pack.creditMicros ?? e.computePackCreditMicros ?? 0);
     const monthlyPacks = Number(state?.monthlyComputePacks ?? e.computePacks ?? 0);
     const prepaid = state?.prepaid;
-    // Credits pay for tavya's computers, agents on its included models (and
-    // model gateways), and what agents buy through tavya (generations, apps).
+    // Credits pay for tavya's computers, the AI models agents use through it
+    // (OpenRouter and model gateways), and what agents buy through tavya.
     const use = planCreditUse(e.compute.byProvider);
     const buyable = owner && state?.computePack?.available && state?.credit?.method;
     const computeInfo = [
       ['What', esc(conceptText('credits'))],
       ['Pays for', `<ul class="plan-list"><li>${esc(`Computers ${siteName()} runs for you${providers ? ` (${providers})` : ''}`)}</li>`
-        + `<li>${esc(`Agents on ${siteName()}’s included models`)}</li><li>${esc(`What agents buy through ${siteName()}: images, video, speech, apps`)}</li></ul>`],
+        + `<li>${esc(`AI models agents use through ${siteName()}`)}</li><li>${esc(`What agents buy through ${siteName()}: images, video, speech, apps`)}</li></ul>`],
       credit ? ['This month', planLines([trial ? [planDollars(trial.creditMicros), `free trial · ${trialLive ? 'until' : 'ended'} ${day(trial.endsAt)}`] : null,
         e.includedComputeCreditMicros || !trial ? [planDollars(e.includedComputeCreditMicros), `with ${e.planName}`] : null,
         monthlyPacks ? [planDollars(monthlyPacks * packMicros), `${packsOf(monthlyPacks, 'monthly $10 pack')}${state?.monthlyComputePacksUntil ? ` · until ${day(state.monthlyComputePacksUntil)}` : ''}`] : null,
@@ -40129,7 +40132,9 @@ async function renderSitePage(path = '/docs') {
     .replaceAll('{{comparison}}', () => (page.path === '/compare' ? 'TAVYA_COMPARE_TABLE_PLACEHOLDER' : globalThis.KarmaxSite.comparisonTable()))
     .replaceAll('{{glossary}}', () => globalThis.KarmaxSite.glossaryList());
   const template = document.createElement('template');
-  template.innerHTML = renderMarkdown(source.replaceAll('{{origin}}', location.origin));
+  // The server fills these (public-pages.ts fillPage); a raw copy reads plainly.
+  template.innerHTML = renderMarkdown(source.replaceAll('{{origin}}', location.origin)
+    .replaceAll('{{includedModel}}', `an AI model ${siteName()} runs for you`));
   for (const p of template.content.querySelectorAll('p')) {
     if (p.textContent.trim() === 'TAVYA_COMPARE_TABLE_PLACEHOLDER') {
       p.outerHTML = `<div class="lp-compare-scroll docs-compare" tabindex="0" role="region" aria-label="Comparison table">${renderCompareTable({ full: true, cornerTag: 'th', brand: esc(globalThis.KarmaxSite.compare.products[0].name) })}</div>`;
@@ -40279,7 +40284,7 @@ function renderPricing() {
       <span><b>${esc(formatBytes(packs.storage.bytes))} pack</b> ${esc(formatBytes(packs.storage.bytes))} more storage · ${esc(money(packs.storage.monthlyPriceCents))}/month + tax</span>
       ${compute ? `<span><b>${esc(credit(packs.compute.creditMicros))} pack</b> ${esc(credit(packs.compute.creditMicros))} of ${esc(siteName())} credits · ${esc(money(packs.compute.priceCents ?? packs.compute.monthlyPriceCents))} + tax, once · lasts until used or ${esc(packs.compute.expiryMonths ?? 12)} months</span>` : ''}
       <small>On Individual and Team, as many as you like. Prices are before tax; you see the tax before you pay.</small></div>` : '';
-  const computeTerms = compute && packs ? `<p>${esc(siteName())} credits pay for the cloud computers agents work on, agents on ${esc(siteName())}’s included models, and what agents buy through ${esc(siteName())} (images, video, speech, apps), at ${packs.computePriceMultiplier}× the provider’s list price (a 2 CPU · 2 GB E2B computer is about $0.27 an hour). The month’s credits are used first, then packs, oldest first. Work pauses when both are used up, unless you turn on auto top-up (it buys a ${esc(money(packs.computeTopUpCents ?? 1000))} pack when credits run low, up to a monthly limit you set). Computers on your own E2B, Daytona, Fly.io, Hetzner, AWS or Google Cloud account cost nothing extra and aren’t counted.</p>` : '';
+  const computeTerms = compute && packs ? `<p>${esc(siteName())} credits pay for the cloud computers agents work on, the AI models they use through ${esc(siteName())}, and what they buy through it (images, video, speech, apps), at ${packs.computePriceMultiplier}× the provider’s list price (a 2 CPU · 2 GB E2B computer is about $0.27 an hour). The month’s credits are used first, then packs, oldest first. Work pauses when both are used up, unless you turn on auto top-up (it buys a ${esc(money(packs.computeTopUpCents ?? 1000))} pack when credits run low, up to a monthly limit you set). Computers on your own E2B, Daytona, Fly.io, Hetzner, AWS or Google Cloud account cost nothing extra and aren’t counted.</p>` : '';
   renderPublicShell('/pricing', `<main class="pricing-page"><div class="legal-kicker">Hosted plans</div><h1>Free, Individual, and Team</h1>
       <p class="legal-summary">Every plan has unlimited projects. “Agents at once” is how many can work at the same time; more wait in line.</p>
       <div class="pricing-grid">${cards}</div>${addOns}

@@ -275,9 +275,9 @@ describe('Plan & billing', () => {
     expect(limits).not.toMatch(/<i title=/);
     expect(html).toMatch(/<button type="button" class="plan-info-toggle" aria-expanded="false" aria-controls="plan-info-compute">tavya credits<span class="plan-info-icon" aria-hidden="true">ⓘ<\/span><\/button>/);
     expect(html).toMatch(/<div class="plan-info" id="plan-info-compute" data-info="compute" hidden>/);
-    // Credits pay for computers, agents on included models and what agents buy through tavya.
+    // Credits pay for computers, the AI models agents use through tavya and what agents buy through tavya.
     const credits = info(html, 'compute');
-    expect(credits).toMatch(/Pays for Computers tavya runs for you \(E2B\) Agents on tavya’s included models What agents buy through tavya: images, video, speech, apps/);
+    expect(credits).toMatch(/Pays for Computers tavya runs for you \(E2B\) AI models agents use through tavya What agents buy through tavya: images, video, speech, apps/);
     expect(credits).toMatch(/\$5\.00 with Individual \$10\.00 1 × monthly \$10 pack \$10\.00 gifted a month/);
     expect(credits).toMatch(/Used \$3\.00 computers \$2\.50 agents and models \$0\.50 apps and media \$0\.50 held for work running now/);
     expect(credits).toMatch(/Renews Dec 1/);

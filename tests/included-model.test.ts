@@ -10,9 +10,10 @@ import type { AddressInfo } from 'node:net';
 import { Store } from '../src/store/db.js';
 import { Vault } from '../src/autonomy/vault.js';
 import { CredentialBroker } from '../src/autonomy/broker.js';
-import { INCLUDED_MODEL_DEFAULT, INCLUDED_MODEL_OPTIONS, includedModel, includedModelKey, includedModelRelativeCost, resetIncludedModelPrices, includedModelOutOfCredit, includedModelView, isIncludedModel,
+import { INCLUDED_MODEL_DEFAULT, INCLUDED_MODEL_OPTIONS, includedModel, includedModelName, offeredIncludedModelName, includedModelKey, includedModelRelativeCost, resetIncludedModelPrices, includedModelOutOfCredit, includedModelView, isIncludedModel,
   openRouterCreditRefusal, removeIncludedModelKey, saveIncludedModel, syncIncludedModelUsage } from '../src/agent/included-model.js';
 import { openRouterTurnAuth } from '../src/agent/model-gateways.js';
+import { resetModelsDevCatalog } from '../src/agent/models.js';
 import { ComputeCreditExhausted, computeCredit, computeMonth, startComputeTrial } from '../src/world/managed-compute.js';
 import { organizationProfileId } from '../src/agent/profiles.js';
 import { defaultAgentProfile, projectReadiness } from '../src/platform/readiness.js';
@@ -31,6 +32,10 @@ beforeAll(async () => {
       const body = raw ? JSON.parse(raw) : undefined;
       calls.push({ method: req.method!, path: req.url!, body, auth: req.headers.authorization });
       const send = (status: number, value: unknown) => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(value)); };
+      // models.dev, the catalog the model picker names models from.
+      if (req.method === 'GET' && req.url === '/models.dev/api.json') return send(200, { openrouter: { models: {
+        'deepseek/deepseek-v4.1-flash-1017': { id: 'deepseek/deepseek-v4.1-flash-1017', name: 'DeepSeek V4.1 Flash 1017', tool_call: true, reasoning: true },
+        'openai/gpt-6.1-sol': { id: 'openai/gpt-6.1-sol', name: 'GPT-6.1 Sol', tool_call: true, reasoning: true } } } });
       // OpenRouter's public model list (no key), as far as prices go.
       if (req.method === 'GET' && req.url === '/models') return send(200, { data: [
         { id: 'deepseek/deepseek-v4.1-flash-1017', pricing: { prompt: '0.00000015', completion: '0.0000006', input_cache_read: '0.000000003' } },
@@ -54,11 +59,13 @@ beforeAll(async () => {
   });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
   process.env.KARMAX_OPENROUTER_API_URL = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  process.env.KARMAX_MODELS_DEV_URL = `${process.env.KARMAX_OPENROUTER_API_URL}/models.dev/api.json`;
+  resetModelsDevCatalog();
   // Prices are cached per process, and the suite runs its files in one
   // (isolate: false): read this stub's, never those an earlier file left.
   resetIncludedModelPrices();
 });
-afterAll(async () => { delete process.env.KARMAX_OPENROUTER_API_URL; resetIncludedModelPrices(); await new Promise((resolve) => server.close(resolve)); });
+afterAll(async () => { delete process.env.KARMAX_OPENROUTER_API_URL; delete process.env.KARMAX_MODELS_DEV_URL; resetModelsDevCatalog(); resetIncludedModelPrices(); await new Promise((resolve) => server.close(resolve)); });
 
 const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); keys.clear(); calls.length = 0; });
@@ -228,6 +235,30 @@ describe('the organization\'s OpenRouter key', () => {
   });
 });
 
+describe('its name', () => {
+  it('is the model catalog\'s name, as the model picker shows it; the operator\'s view and the offered name say the same', async () => {
+    expect(await includedModelName({ model: 'deepseek/deepseek-v4.1-flash-1017' })).toBe('DeepSeek V4.1 Flash 1017');
+    expect(await includedModelName({ model: 'openai/gpt-6.1-sol' })).toBe('GPT-6.1 Sol');
+    const f = await fixture();
+    expect(await offeredIncludedModelName(f.store, f.broker)).toBe('DeepSeek V4.1 Flash 1017');
+    expect((await includedModelView(f.store, f.broker, computeMonth(T)))?.name).toBe('DeepSeek V4.1 Flash 1017');
+    // The operator picks another model: every text names it from then on.
+    await saveIncludedModel(f.store, f.broker, { model: 'openai/gpt-6.1-sol' });
+    expect(await offeredIncludedModelName(f.store, f.broker)).toBe('GPT-6.1 Sol');
+  });
+
+  it('is the id without its vendor where the catalog does not list the model or cannot be read', async () => {
+    expect(await includedModelName({ model: 'acme/brand-new-model' })).toBe('brand-new-model');
+    const down = (async () => { throw new Error('offline'); }) as unknown as typeof fetch;
+    expect(await includedModelName({ model: 'deepseek/deepseek-v4.1-flash-1017' }, { fetch: down })).toBe('deepseek-v4.1-flash-1017');
+    // A catalog that does not answer in time is not waited for.
+    const slow = (() => new Promise(() => {})) as unknown as typeof fetch;
+    const started = Date.now();
+    expect(await includedModelName({ model: 'deepseek/deepseek-v4.1-flash-1017' }, { fetch: slow, timeoutMs: 50 })).toBe('deepseek-v4.1-flash-1017');
+    expect(Date.now() - started).toBeLessThan(2_000);
+  });
+});
+
 describe('readiness', () => {
   it('counts the included model as able to run an agent with no login of the organization\'s own', async () => {
     const f = await fixture();
@@ -236,6 +267,36 @@ describe('readiness', () => {
       [{ provider: 'opencode', model: 'openrouter/deepseek/deepseek-v4.1-flash-1017', effort: 'max' }, { provider: 'claude', model: 'claude-opus-5-5' }]);
     expect(readiness.agents.map((agent) => agent.ready)).toEqual([true, false]);
     expect(readiness.agents[0]).toMatchObject({ cost: 1 });
+    // What `cost` is relative to, by the name the model picker gives it.
+    expect(readiness.includedModel).toBe('DeepSeek V4.1 Flash 1017');
+  });
+
+  it('names no included model where none is offered (switched off, not configured, self-hosted)', async () => {
+    const agents = [{ provider: 'opencode' as const, model: 'openrouter/openai/gpt-6.1-sol' }];
+    for (const options of [{ configure: false }, { hosted: false }]) {
+      const f = await fixture(options);
+      const project = await f.store.createProject('Cloud', { worldProvider: 'e2b' }, f.organization.id);
+      const readiness = await projectReadiness({ store: f.store, hosted: options.hosted ?? true, broker: f.broker }, { organizationId: f.organization.id, projectId: project.id }, agents);
+      expect(readiness.includedModel).toBeUndefined();
+      expect(readiness.agents[0]!.cost).toBeUndefined();
+      expect(await offeredIncludedModelName(f.store, f.broker)).toBeUndefined();
+    }
+    const off = await fixture();
+    await saveIncludedModel(off.store, off.broker, { enabled: false });
+    expect(await offeredIncludedModelName(off.store, off.broker)).toBeUndefined();
+    // A task without a computer then says only what it does take.
+    const project = await off.store.createProject('Ask', { worldProvider: 'e2b' }, off.organization.id);
+    const ask = await projectReadiness({ store: off.store, hosted: true, broker: off.broker }, { organizationId: off.organization.id, projectId: project.id },
+      [{ provider: 'opencode', model: 'google/gemini-3-pro' }], { computerless: true });
+    expect(ask.agents[0]!.need?.computerless).toMatch(/takes an API key\. Pick a model you have a key for/);
+  });
+
+  it('tells a task without a computer it can run on the included model, by name', async () => {
+    const f = await fixture();
+    const project = await f.store.createProject('Ask', { worldProvider: 'e2b' }, f.organization.id);
+    const ask = await projectReadiness({ store: f.store, hosted: true, broker: f.broker }, { organizationId: f.organization.id, projectId: project.id },
+      [{ provider: 'opencode', model: 'google/gemini-3-pro' }], { computerless: true });
+    expect(ask.agents[0]!.need?.computerless).toMatch(/takes an API key or DeepSeek V4\.1 Flash 1017\./);
   });
 
   it('says how many times the included model\'s cost a task on another OpenRouter model costs: measured where it was, else from prices', async () => {
