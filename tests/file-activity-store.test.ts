@@ -58,7 +58,7 @@ describe.each(storeBackends)('file activity store ($name)', ({ name, open }) => 
     const columns = Object.values(activity);
     expect(columns).toContainEqual(['projectId', 'place', 'pathHash', 'at']);
     expect(columns).toContainEqual(['actor', 'at']);
-    expect(columns).toContainEqual(['projectId', 'op', 'at']);
+    expect(columns).toContainEqual(['projectId', 'op', 'at', 'id']);
     for (const indexed of [...columns, ...Object.values(await indexedColumns(store, name, 'file_opens')), ...Object.values(await indexedColumns(store, name, 'file_bookmarks'))])
       expect(indexed).not.toContain('path');
     // Down: everything it made is gone; up again: as before, and usable.

@@ -53,7 +53,9 @@ describe.each(storeBackends)('file trash store ($name)', ({ name, open }) => {
       { actor: 'user:owner', changes: [{ path: 'a.jpg', op: 'delete', kind: 'file', size: 10 }, { path: 'trip', op: 'delete', kind: 'folder', size: 20 }] });
     const places = { data: [attachment.id], git: [] };
     const listed = await trashRows(store.db, project.id, { places, since: 0, limit: 10 });
-    expect(listed.rows.map((row) => [row.path, row.kind, row.size, row.previousVersion])).toEqual([['trip', 'folder', 20, v1.id], ['a.jpg', 'file', 10, v1.id]]);
+    // One version's deletions share its moment (their order within it is by id: stable, not meaningful).
+    expect(listed.rows.map((row) => [row.path, row.kind, row.size, row.previousVersion]).sort()).toEqual([['a.jpg', 'file', 10, v1.id], ['trip', 'folder', 20, v1.id]]);
+    expect(listed.rows.every((row) => row.at === v2.createdAt)).toBe(true);
     // A deletion keeps its size but names no content.
     expect(listed.rows[0]!.contentId).toBeUndefined();
     // Another place's, or a reader who may see none: nothing.
@@ -63,7 +65,7 @@ describe.each(storeBackends)('file trash store ($name)', ({ name, open }) => {
     expect((await trashRows(store.db, project.id, { places, since: v2.createdAt + 1, limit: 10 })).rows).toEqual([]);
 
     // Restored: out of Trash in the transaction of the version that restores it; a failed swap restores nothing.
-    const [trip, a] = listed.rows;
+    const trip = listed.rows.find((row) => row.path === 'trip'), a = listed.rows.find((row) => row.path === 'a.jpg');
     await expect(store.saveAndPromoteResourceRevision(revision(v1.id), v1.id,
       { actor: 'user:owner', changes: [{ path: 'trip', op: 'add', kind: 'folder' }], restores: [trip!.id] })).rejects.toThrow(/baseline changed/);
     expect((await trashRows(store.db, project.id, { places, since: 0, limit: 10 })).rows.length).toBe(2);

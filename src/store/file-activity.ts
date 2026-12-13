@@ -28,7 +28,10 @@ export const FILE_ACTIVITY_TABLES = `
   );
   CREATE INDEX IF NOT EXISTS idx_file_activity_file ON file_activity(projectId, place, pathHash, at);
   CREATE INDEX IF NOT EXISTS idx_file_activity_actor ON file_activity(actor, at);
-  CREATE INDEX IF NOT EXISTS idx_file_activity_op ON file_activity(projectId, op, at);
+  -- Trash (C1) pages newest first by (at, id): one moment can hold thousands of deletions. Replaces (projectId, op, at),
+  -- which never shipped: it left PostgreSQL to bitmap-scan and sort a project's every deletion (benchmarks/files-versions-trash.ts).
+  DROP INDEX IF EXISTS idx_file_activity_op;
+  CREATE INDEX IF NOT EXISTS idx_file_activity_deletes ON file_activity(projectId, op, at, id);
   CREATE INDEX IF NOT EXISTS idx_file_activity_project ON file_activity(projectId, at);
   CREATE TABLE IF NOT EXISTS file_opens (
     personId TEXT NOT NULL, projectId TEXT NOT NULL, place TEXT NOT NULL, pathHash TEXT NOT NULL, path TEXT NOT NULL, at INTEGER NOT NULL,
@@ -47,6 +50,7 @@ export const FILE_ACTIVITY_DOWN = `
   DROP INDEX IF EXISTS idx_file_activity_file;
   DROP INDEX IF EXISTS idx_file_activity_actor;
   DROP INDEX IF EXISTS idx_file_activity_op;
+  DROP INDEX IF EXISTS idx_file_activity_deletes;
   DROP INDEX IF EXISTS idx_file_activity_project;
   DROP INDEX IF EXISTS idx_file_opens_person;
   DROP TABLE IF EXISTS file_activity;

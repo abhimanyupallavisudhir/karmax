@@ -210,7 +210,7 @@ describe.each(databases)('Versions and Trash through Files ($name)', ({ url }) =
     expect((await f.trash(f.developer)).body.items).toEqual([]);
     // Recorded in the log as Files' own commits are.
     const activity = (await f.call('GET', '/files/activity?path=site/src', f.developer)).body.activity;
-    expect(activity[0]).toEqual(expect.objectContaining({ op: 'add', filesPath: 'site/src', via: 'files' }));
+    expect(activity.find((row: any) => row.filesPath === 'site/src')).toEqual(expect.objectContaining({ op: 'add', kind: 'folder', via: 'files' }));
 
     // A Git deletion older than 30 days is not in Trash.
     await insertFileActivity(f.store.db, { projectId: f.project.id, place: 'site', version: 'c'.repeat(40), previousVersion: 'd'.repeat(40),

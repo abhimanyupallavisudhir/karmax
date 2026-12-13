@@ -17,7 +17,7 @@ import type { FileActivityRow } from '../domain/file-activity.js';
  *   `upTo` are out of Trash. O(places), whatever Trash holds; `previousUpTo`
  *   is what an undo puts back.
  *
- * Every read walks `idx_file_activity_op (projectId, op, at)` newest first and
+ * Every read walks `idx_file_activity_deletes (projectId, op, at, id)` newest first and
  * stops at its page; whether a version still exists is a primary-key look-up
  * in `resource_revisions` (data) — never a repository opened.
  */
@@ -71,7 +71,8 @@ export async function trashRows(db: SqlDatabase, projectId: string, options: { p
   const after = options.after;
   const params: unknown[] = [projectId, floor];
   let cursor = '';
-  if (after) { cursor = 'AND (fa.at < ? OR (fa.at = ? AND fa.id < ?))'; params.push(after.at, after.at, after.id); }
+  // A row value, so both databases walk the index from the cursor (an OR of the two would scan from the top).
+  if (after) { cursor = 'AND (fa.at, fa.id) < (?, ?)'; params.push(after.at, after.id); }
   const kept: string[] = [];
   if (git.length) { kept.push(`fa.place IN (${placeholders(git)})`); params.push(...git); }
   if (data.length) {
@@ -104,10 +105,11 @@ export async function trashCandidates(db: SqlDatabase, projectId: string, ids: r
   : Promise<Array<{ row: FileActivityRow; out?: 'restored' | 'deleted' | 'emptied' }>> {
   const unique = [...new Set(ids)].slice(0, 1_000);
   if (!unique.length) return [];
-  const rows = await db.prepare(`SELECT fa.*, x.how AS exitHow, e.upTo AS emptiedUpTo FROM file_activity fa
+  // By primary key; the project and op are checked on what it finds (a planner may otherwise walk the project's deletions).
+  const rows = (await db.prepare(`SELECT fa.*, x.how AS exitHow, e.upTo AS emptiedUpTo FROM file_activity fa
     LEFT JOIN file_trash_exits x ON x.activityId = fa.id
     LEFT JOIN file_trash_emptied e ON e.projectId = fa.projectId AND e.place = fa.place
-    WHERE fa.projectId = ? AND fa.op = 'delete' AND fa.id IN (${placeholders(unique)})`).all(projectId, ...unique) as Row[];
+    WHERE fa.id IN (${placeholders(unique)})`).all(...unique) as Row[]).filter((raw) => String(raw.projectId) === projectId && raw.op === 'delete');
   return rows.map((raw) => {
     const row = activityFromRow(raw);
     const how = raw.exitHow === 'restored' || raw.exitHow === 'deleted' ? raw.exitHow : undefined;
