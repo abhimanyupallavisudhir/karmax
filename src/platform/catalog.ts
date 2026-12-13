@@ -9,6 +9,19 @@ import { EXPLANATIONS_ENABLED } from '../config/features.js';
  * *and* untested. When a route is added to `src/gateway/server.ts`, add it here.
  */
 /** The `repository` argument of every GitHub Actions tool (KarmaxApi.githubActionsTask). */
+/** The github tool (src/platform/github-rest.ts, wiki features/github-tool). */
+export const GITHUB_TOOL = 'GitHub\'s REST API for the organization\'s repositories, through tavya\'s GitHub App and your authorization: '
+  + 'no connection, deploy key or token. Read anything (GET /repos/:owner/:name/…); issues, comments and labels (github:issues:write); '
+  + 'pull requests, reviews, merge (github:pulls:write; merging into a default or target branch only on a repository this task created); '
+  + 'releases (github:releases:write; assets with upload); git refs and contents (as a push of that branch); description, homepage, topics '
+  + '(github:settings:write); create a repository (POST /orgs/:org/repos or /user/repos, private by default: this task\'s own, any branch). '
+  + 'Public visibility, renames, collaborators, transfer and delete always need github:admin. A refusal names the capability: ask with '
+  + 'request_permission. Git itself (clone, fetch, push) works in your world directly. Actions have their own tools.';
+export const GITHUB_TOOL_PATH = 'GitHub\'s path and query, e.g. /repos/acme/app/issues?state=open or /orgs/acme/repos.';
+export const GITHUB_TOOL_UPLOAD = 'A release asset: a file of your world streamed to GitHub (up to 2 GiB), with method POST and path '
+  + '/repos/:owner/:name/releases/:release_id/assets?name=<file name>. From a shell: curl -T <file> -H "Authorization: Bearer $KARMAX_TOKEN" '
+  + '"$KARMAX_GATEWAY_URL/api/agent/github/release-asset?repository=<owner>/<name>&release=<id>&name=<file name>".';
+
 export const ACTIONS_REPOSITORY = 'Repository id, name, or owner/name: of this task’s project, or of any other project you are authorized in. Omit it only when this task’s project has exactly one.';
 
 export const PLATFORM_API_CATALOG = {
