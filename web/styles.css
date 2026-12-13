@@ -1431,6 +1431,34 @@ a.git-repo-name:hover { color:var(--accent); }
 .todo-item.unseen .todo-text, .todo-ov-item.unseen .todo-ov-title { font-weight: 550; }
 .status-tag.updated { flex: none; padding: 0 5px; border-radius: 999px; background: var(--accent-weak); color: var(--accent); font-size: var(--fs-10); font-weight: 600; line-height: 1.6; }
 .status-note { flex: 0 1 auto; min-width: 0; max-width: 45%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink-3); font-size: var(--fs-11); line-height: 1.8; }
+/* An item's attachments (wiki features/task-status § Attachments): thumbnails and
+   small chips under its body; a paperclip with their count on its row. */
+.status-att { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.status-att-thumb { flex: none; padding: 0; border: 0; background: none; cursor: pointer; border-radius: 8px; }
+.status-att-media { position: relative; display: grid; place-items: center; width: 72px; height: 48px; overflow: hidden;
+  border: 1px solid var(--line); border-radius: 8px; background: var(--surface-2); transition: border-color .15s, box-shadow .15s; }
+.status-att-media > img, .status-att-media > video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+.status-att-media .review-tile-play { width: 22px; height: 22px; padding-left: 2px; font-size: 10px; }
+.status-att-thumb:hover .status-att-media, .status-att-thumb:focus-visible .status-att-media { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-weak); }
+.status-att-thumb:focus-visible { outline: none; }
+.status-att-chip { display: inline-flex; align-items: center; gap: 5px; max-width: 220px; height: 26px; padding: 0 9px 0 7px; border: 1px solid var(--line);
+  border-radius: 999px; background: var(--surface-2); color: var(--ink-2); font: inherit; font-size: var(--fs-12h); text-decoration: none; cursor: pointer; }
+.status-att-chip:hover, .status-att-chip:focus-visible { border-color: var(--accent); color: var(--ink); outline: none; }
+.status-att-icon { flex: none; color: var(--ink-3); line-height: 1; }
+.status-att-ext { font: 700 9px/1 var(--font-mono); letter-spacing: .04em; }
+.status-att-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.status-att-thumb:disabled, .status-att-chip:disabled { opacity: .6; cursor: progress; }
+.status-att .review-action-stop { height: 26px; }
+.status-att-out { margin: 0; max-height: 200px; }
+.status-att-clip { flex: none; display: inline-flex; align-items: center; gap: 1px; height: 18px; padding: 0 3px; border: 0; border-radius: var(--r-sm);
+  background: none; color: var(--ink-3); font: inherit; font-size: var(--fs-12); line-height: 1; cursor: pointer; }
+.status-att-clip svg { width: 13px; height: 13px; }
+.status-att-clip:hover, .status-att-clip:focus-visible { color: var(--accent); background: var(--accent-weak); outline: none; }
+.todo-item .status-att-clip { margin-top: 1px; }
+@media (max-width: 640px) {
+  .status-att-media { width: 84px; height: 56px; }
+  .status-att-chip { height: 32px; max-width: 100%; }
+}
 .status-seen-btn { flex: none; width: 18px; height: 18px; padding: 0; border: 0; border-radius: var(--r-sm); background: none; color: var(--ink-3); font-size: 12px; line-height: 1; opacity: 0; cursor: pointer; }
 .todo-item:hover .status-seen-btn, .todo-ov-item:hover .status-seen-btn, .status-seen-btn:focus-visible { opacity: 1; }
 .status-seen-btn:hover { color: var(--merged); background: var(--merged-weak); }
@@ -5307,6 +5335,9 @@ html[data-theme="light"] :is(.artifact-reader, .files-file) { color-scheme: ligh
 .mf-harness { display: inline-flex; align-items: center; gap: 5px; flex: none; color: var(--ink-2); font-size: var(--fs-11h); }
 .mf-harness::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--harness, var(--viz-other)); }
 .mf-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; font-weight: 550; color: var(--ink); }
+/* A model the agent runs without naming it (a default, its fork's source's): quieter. */
+.mf-name.mf-inferred { font-weight: 450; color: var(--ink-2); }
+.mf-from { flex: none; color: var(--ink-3); font-size: var(--fs-12h); }
 .mf-effort {
   flex: none; padding: 1px 7px; border-radius: 999px; background: var(--accent-weak);
   color: var(--ink-2); font-size: var(--fs-11); font-weight: 550;

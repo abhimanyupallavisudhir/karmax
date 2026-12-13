@@ -9,8 +9,8 @@ import { LoginSandboxes, type LoginSandbox } from '../agent/login-sandbox.js';
 import { taskEnded } from '../world/task-ended.js';
 import { CheckpointRefusedError } from '../world/checkpoint-chunks.js';
 import { MAIN_AGENT, conversationAgentKeys, conversationFor, participantLabel, participantLabels, withPlatformNotices, workDigest } from '../domain/participants.js';
-import { forkCut, forkSourceRole } from '../domain/forks.js';
-import { currentSessionPoint, materializeForkAt, readTurnEnd, saveTurnEnd, turnCommits } from '../agent/fork-at.js';
+import { forkCut, forkSourceRole, inheritForkAgent } from '../domain/forks.js';
+import { currentSessionPoint, forkSourceRan, materializeForkAt, readTurnEnd, saveTurnEnd, turnCommits } from '../agent/fork-at.js';
 import { isMessagesSession, messagesSessionExists } from '../agent/messages-session.js';
 import { refusedFormsNotice, withRefusedForms } from '../domain/message-forms.js';
 import { gitDerivedReviewSummary, isGitDerivedReviewSummary, placedByTavya, withoutPlatformPaths, workspaceReviewSummary, type ChangedFilesReview } from '../domain/changed-files.js';
@@ -971,7 +971,11 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
     // An agent that forks an Avatar its task's creator may call acts for it
     // (src/platform/avatars.ts); its instructions are the forked conversation.
     const avatar = (await avatarForRole(store, task, role));
-    return { avatar, profile: applyAgentSpec(base, task.agents?.[role]) };
+    // A fork that names no model runs on its source's (stored ones made before
+    // #1423 named only the harness, and ran on the role's Task default).
+    const spec = task.agents?.[role];
+    const own = spec?.resumeFrom?.taskId && !spec.model ? inheritForkAgent(spec, await forkSourceRan(store, spec.resumeFrom, role)) : spec;
+    return { avatar, profile: applyAgentSpec(base, own) };
   };
 
   const organizationGitProfilesFor = async (projectId?: string) => new GitProfiles(
