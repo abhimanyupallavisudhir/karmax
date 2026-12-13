@@ -204,6 +204,6 @@ bookmarks and the activity log.
 `benchmarks/files-versions-trash.ts` (task #1436, Files' Versions and Trash): among 1,000,000 other `file_activity` rows,
 a file with 1,000 versions (300 expired) and a project with 100,000 deletions, on PostgreSQL 16 and SQLite, then a
 deleted folder of 10,000 files restored through the real API ([files-versions-trash-2026-12-13.json](files-versions-trash-2026-12-13.json),
-medians of 7 with every plan). PostgreSQL: Versions' first page 2.2 ms (every page of the file 32 ms); Trash's first page
-2.8 ms, 100 pages deep 1.6 ms, after 10,000 deleted forever 24 ms; Empty trash 1.9 ms; restoring the 10,000-file folder
-0.23 s (data) and 1.17 s (Git). Wiki `features/project-files` § Versions and Trash, `planned/files-drive` § C1 measured.
+medians of 7 with every plan; the tree merged with B1b). PostgreSQL: Versions' first page 3.6 ms (every page of the file
+40 ms); Trash's first page 1.9 ms, 100 pages deep 1.4 ms, after 10,000 deleted forever 22 ms; Delete forever of 1,000 items 24 ms;
+Empty trash 1.6 ms; restoring the 10,000-file folder 0.24 s (data) and 1.5 s (Git). Wiki `features/project-files` § Versions and Trash, `planned/files-drive` § C1 measured.
