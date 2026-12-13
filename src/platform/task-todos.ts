@@ -8,6 +8,7 @@ import {
 } from '../domain/todos.js';
 import { askOpen, conversationAsks, requestAsks, withDismissals, type AskClosures, type AskDismissals, type RequestRecord, type TodoAsk } from '../domain/task-asks.js';
 import type { ChildTaskSummary, TaskView } from '../domain/types.js';
+import { MAIN_AGENT } from '../domain/participants.js';
 
 /**
  * A task's to-do list (wiki features/task-status), behind the API's checks:
@@ -71,6 +72,8 @@ export interface TodoAskContext {
   openFrom?: number;
   /** The tasks whose messages answer its questions: those it reports to (its parent, the task that created it). */
   answeringTasks?: string[];
+  /** While the agent Responder answers the main agent's question: how the main agent's other open questions read (waiting on it). */
+  responderAnswers?: { mayDecide: false; waitingOn: string };
   /** The current wait's question: whether this reader is whom it asks. */
   question?: { mayDecide: boolean; waitingOn?: string };
   /** The Review: named reviewers decide it (a confirmation policy), and whom it waits on when not on the reader. */
@@ -279,9 +282,11 @@ export class TaskTodos {
       ? conversationAsks({ messages: view.messages ?? [], waitingFor: view.waitingFor, status: view.status ?? 'active' },
         { requestsOpen: requests.some((ask) => !ask.done), ...(asked.closures ? { closed: asked.closures } : {}),
           ...(asked.openFrom !== undefined ? { openFrom: asked.openFrom } : {}), ...(asked.answeringTasks ? { answeringTasks: asked.answeringTasks } : {}) }) : [])
-      .map((ask): TodoAsk => {
+      .map(({ asker, ...ask }): TodoAsk => {
         if (!askOpen(ask)) return ask;
-        const decision = ask.wait ? asked.question : undefined;
+        // The wait's own question: whom it waits on. The main agent's other
+        // questions, while its agent Responder answers it: the Responder's (#1391).
+        const decision = ask.wait ? asked.question : asked.responderAnswers && asker === MAIN_AGENT ? asked.responderAnswers : undefined;
         return { ...ask, ...(decision ? { mayDecide: decision.mayDecide, ...(decision.waitingOn ? { waitingOn: decision.waitingOn } : {}) } : {}),
           ...(asked.notNowRoute && decision?.mayDecide !== false ? { dismiss: 'not-now' as const, dismissRoute: asked.notNowRoute(ask.id) } : {}) };
       });

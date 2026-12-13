@@ -68,7 +68,9 @@ export interface AgentWaitHooks {
    * sub-task's parent agent — resolved from the agent's request and the
    * task's input route. */
   ask?: { kind: 'human'; audience: HumanAudience; detail: string; urgency?: Urgency; items?: string[] }
-    | { kind: 'parent'; detail: string; items?: string[] };
+    | { kind: 'parent'; detail: string; items?: string[];
+      /** Asked of the agent that created a top-level task (not a sub-task's parent): that task. */
+      reviewerTask?: string };
   /** Length of one minute (ms); only tests shorten it. */
   minuteMs?: number;
   /** The wait's deadline when it was set earlier (an agent's pause carried

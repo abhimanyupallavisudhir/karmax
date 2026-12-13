@@ -1963,7 +1963,9 @@ export interface ParticipantWait {
   until?: number;
   /** Its question, when it asked: whom, and the ask items it opened. */
   ask?: { kind: 'human'; audience: HumanAudience; detail: string; urgency?: Urgency; items?: string[] }
-    | { kind: 'parent' | 'responder'; detail: string; items?: string[] };
+    | { kind: 'parent' | 'responder'; detail: string; items?: string[];
+      /** A top-level task's question put to the agent that created it: that task (#1391). */
+      reviewerTask?: string };
   /** `wait_for_subtasks`: the sub-tasks it waits for (any finishing resumes it). */
   subTasks?: string[];
 }
@@ -2289,7 +2291,10 @@ export interface TaskView {
     /** `github`: the task repairing the failure this wait is about. */
     repairTask?: { id: string; num?: number; url: string };
     /** `confirm`: the task whose agent reviews this one live (ConfirmLayer.live);
-     * only it may answer, with respond_to_sub_task. */
+     * only it may answer, with respond_to_sub_task. `parent` on a top-level
+     * task: the task whose agent created it and was asked (a landing hold, or a
+     * question: software-dev-ask-creator-agent-v1); it answers with message_agent
+     * or respond_to_sub_task, or escalates to people. */
     reviewerTask?: string;
     /** Durable jobs this wait watches (a `job` wait, or an ask that also waits
      * on jobs): their world must keep running, or parking it freezes them. */
