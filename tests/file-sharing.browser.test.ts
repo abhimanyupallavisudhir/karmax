@@ -91,7 +91,7 @@ it('shares a folder with people and by link, shows it in the person’s Shared w
     await dialog.locator('[data-kind="latest"] [data-link]').waitFor();
     // Until a month from now.
     await dialog.locator('[data-kind="latest"] [data-link-menu]').selectOption('expire:30');
-    await page.waitForFunction(() => /^Until /.test(document.querySelector('.files-share-dialog [data-kind="latest"] [data-link-menu]')?.selectedOptions[0]?.textContent || ''));
+    await page.waitForFunction(() => (document.querySelector('.files-share-dialog [data-kind="latest"] [data-link-menu]')?.selectedOptions[0]?.textContent || '').startsWith('Until '));
     expect(await dialog.locator('[data-kind="latest"] [data-link]').inputValue()).toMatch(/\/share\/files\/[A-Za-z0-9_-]{43}$/);
     expect(await dialog.locator('[data-new-link]').evaluateAll((buttons: any[]) => buttons.map((button) => button.dataset.newLink))).toEqual(['snapshot', 'upload']);
     await page.waitForFunction(() => !document.querySelector('.action-pending, .action-succeeded'));
@@ -162,7 +162,7 @@ it('shares a folder with people and by link, shows it in the person’s Shared w
     expect(drop.errors).toEqual([]);
   });
 
-  await step(grace.page, grace.errors, 'the organization’s settings hold Share files outside the organization beside Public links', async () => {
+  await step(grace.page, grace.errors, 'the organization’s settings hold Outside sharing beside Public links', async () => {
     const { page } = grace;
     await page.goto(`${f.server.url}/${f.organization.slug}/settings#organization-conversation-sharing`);
     const toggle = page.locator('#organization-conversation-sharing [data-outside]');

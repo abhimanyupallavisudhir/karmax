@@ -124,7 +124,7 @@ import { attemptKey, filesViewOpens, linkedTaskView, listTaskBranchViews, projec
 import { CHANGE_LIMITS, FileConflictError, ProjectFileChanges, type FileChange, type FileKeeping, type OfflineEditOrigin } from '../world/project-file-changes.js';
 import type { FileEdit } from '../world/restic-native/index.js';
 import { createFileLinkFor, fileLinkView, publicFileLink, publicFilesHtml } from './file-sharing.js';
-import { deleteFileLink, fileLinkAt, fileLinksAt, projectFileGrants, projectFileLinks, updateFileLink, FILE_LINK_KINDS, type FileLinkKind } from '../store/file-shares.js';
+import { deleteFileLink, fileLinksAt, projectFileGrants, projectFileLinks, updateFileLink, FILE_LINK_KINDS, type FileLinkKind } from '../store/file-shares.js';
 import { FileShares } from '../platform/file-shares.js';
 import { fileShareRoots, outsideSharingAllowed, setOutsideSharing } from '../platform/authz/rules/file-shares.js';
 import { OUTSIDE_SHARE, coveringRoots, shareReads, shareReadsData, shareWrites, shareWritesInside, type ShareRoot } from '../domain/file-shares.js';
@@ -6867,15 +6867,30 @@ export class Gateway {
         const pins = Array.isArray(body.pins) ? body.pins : undefined;
         if (!pins || pins.length > OFFLINE_CHECK_MAX) return this.json(res, 400, { error: `pins must list up to ${OFFLINE_CHECK_MAX} pins` });
         const access = new Map<string, Promise<{ read: boolean; data: boolean } | undefined>>();
+        // What is kept of something shared with the caller: checked within its shares (wiki features/project-files § Sharing).
+        const sharedRoots = new Map<string, ShareRoot[]>();
         const accessTo = (projectId: string) => access.get(projectId) ?? access.set(projectId, (async () => {
-          if (!(await store.getProject(projectId))) return undefined;
+          const project = await store.getProject(projectId);
+          if (!project) return undefined;
           const [read, data] = await Promise.all([this.authz.check(session.apiToken, 'repository:read', { projectId }),
             this.authz.check(session.apiToken, 'project:settings:read', { projectId })]);
-          return { read: read.ok, data: data.ok };
+          if (read.ok) return { read: true, data: data.ok };
+          // Shares are judged with the caller's session as it stands in that project (its token is minted per project).
+          const scoped = await this.auth(req, projectId, project.organizationId);
+          const roots = scoped ? (await this.filesAccess(scoped.apiToken, projectId)).roots : undefined;
+          if (roots) { sharedRoots.set(projectId, roots); return { read: true, data: true }; }
+          return { read: false, data: false };
         })()).get(projectId)!;
         const checkedAt = Date.now();
-        const results = await checkOfflinePins(pins, { access: accessTo, revision: (pin, data) => this.projectFiles().revision(pin.projectId, pin.path,
-          { data, view: pin.branch ? { kind: 'branch', name: pin.branch } : { kind: 'default' } }) });
+        const results = await checkOfflinePins(pins, { access: accessTo, revision: async (pin, data) => {
+          const roots = sharedRoots.get(pin.projectId);
+          if (roots) {
+            const segments = (() => { try { return splitPath(pin.path); } catch { return undefined; } })();
+            if (pin.branch || !segments || !shareReads(roots, segments)) throw new FileNotFoundError(OUTSIDE_SHARE);
+            data = shareReadsData(roots, segments);
+          }
+          return this.projectFiles().revision(pin.projectId, pin.path, { data, view: pin.branch ? { kind: 'branch', name: pin.branch } : { kind: 'default' } });
+        } });
         res.setHeader('cache-control', 'private, no-store');
         return this.json(res, 200, { checkedAt, results });
       }
@@ -13919,6 +13934,12 @@ export class Gateway {
     return coveringRoots(roots, segments).some((root) => root.access === 'write' && place.segments.every((part, i) => root.segments[i] === part));
   }
 
+  /** Whether a folder shown at `segments` takes new files through a Can edit share made at or inside its place. */
+  private shareChangesInside(roots: readonly ShareRoot[], segments: string[], place: { segments: string[] } | undefined): boolean {
+    return !!place && shareWritesInside(roots, segments) && coveringRoots(roots, segments)
+      .some((root) => root.access === 'write' && root.kind === 'folder' && place.segments.every((part, i) => root.segments[i] === part));
+  }
+
   /**
    * A batch of changes made through shares: every path inside them (else
    * "nothing here", as for a path that does not exist), every change allowed by
@@ -13973,7 +13994,7 @@ export class Gateway {
         const place = (await this.filesActivity().locate(projectId, relative).catch(() => undefined))?.info;
         const placeWrites = node.source.kind !== 'data' || node.source.access === 'write';
         const writable = placeWrites && (node.kind === 'directory'
-          ? shareWritesInside(roots, segments) && (!place || this.shareChangesPlace(roots, [...segments, '\u0000'], place, false))
+          ? this.shareChangesInside(roots, segments, place)
           : this.shareChangesPlace(roots, segments, place, true));
         const marks = await this.filesActivity().bookmarkState(caller, projectId, relative,
           node.kind === 'directory' ? (node.entries ?? []).map((entry) => entry.name) : undefined).catch(() => undefined);

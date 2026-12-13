@@ -33,7 +33,7 @@ export const FILE_SHARE_TABLES = `
   );
   CREATE UNIQUE INDEX IF NOT EXISTS idx_file_grants_path ON file_grants(projectId, pathHash, grantee);
   CREATE INDEX IF NOT EXISTS idx_file_grants_grantee ON file_grants(grantee, projectId);
-  CREATE INDEX IF NOT EXISTS idx_file_grants_shared ON file_grants(grantee, createdAt);
+  CREATE INDEX IF NOT EXISTS idx_file_grants_shared ON file_grants(grantee, createdAt, id);
   CREATE TABLE IF NOT EXISTS file_links (
     id TEXT PRIMARY KEY, projectId TEXT NOT NULL, path TEXT NOT NULL, pathHash TEXT NOT NULL, kind TEXT NOT NULL,
     nodeKind TEXT NOT NULL, pins TEXT, data INTEGER NOT NULL, expiresAt INTEGER, createdBy TEXT, createdAt INTEGER NOT NULL
@@ -198,14 +198,17 @@ export async function countFileGrantsAt(db: SqlDatabase, projectId: string, path
  * Shared with me: what is shared with `grantee`, newest first, from any
  * organization. Walks `idx_file_grants_shared` (grantee, createdAt) and stops
  * at the page: a write-time row per share, never a scan. Expired ones are left out.
+ * The redundant `createdAt <= ?` lets PostgreSQL estimate the cursor from its
+ * histogram (a row-value comparison gets a default guess, and with it the planner
+ * chose a bitmap scan and a sort over the whole remainder instead of the index).
  */
 export async function sharedWith(db: SqlDatabase, grantee: string, now: number, options: { before?: { at: number; id: string }; limit?: number } = {})
   : Promise<{ grants: FileGrant[]; next?: { at: number; id: string } }> {
   const limit = Math.max(1, Math.min(200, Math.floor(options.limit ?? 50)));
   const before = options.before;
   const rows = await db.prepare(`SELECT * FROM file_grants WHERE grantee = ? AND (expiresAt IS NULL OR expiresAt > ?)
-      ${before ? 'AND (createdAt < ? OR (createdAt = ? AND id < ?))' : ''} ORDER BY createdAt DESC, id DESC LIMIT ?`)
-    .all(...[grantee, now, ...(before ? [before.at, before.at, before.id] : []), limit + 1]) as Row[];
+      ${before ? 'AND createdAt <= ? AND (createdAt, id) < (?, ?)' : ''} ORDER BY createdAt DESC, id DESC LIMIT ?`)
+    .all(grantee, now, ...(before ? [before.at, before.at, before.id] : []), limit + 1) as Row[];
   const grants = rows.slice(0, limit).map(grantFromRow);
   return { grants, ...(rows.length > limit ? { next: { at: grants.at(-1)!.createdAt, id: grants.at(-1)!.id } } : {}) };
 }

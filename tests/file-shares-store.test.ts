@@ -43,7 +43,7 @@ describe.each(storeBackends)('file sharing store ($name)', ({ name, open }) => {
     expect(await tables(store, name)).toEqual(['file_grants', 'file_links']);
     const grantIndexes = await indexedColumns(store, name, 'file_grants');
     expect(grantIndexes).toContainEqual(['grantee', 'projectId']);
-    expect(grantIndexes).toContainEqual(['grantee', 'createdAt']);
+    expect(grantIndexes).toContainEqual(['grantee', 'createdAt', 'id']);
     expect(grantIndexes).toContainEqual(['projectId', 'pathHash', 'grantee']);
     for (const columns of [...grantIndexes, ...await indexedColumns(store, name, 'file_links')]) expect(columns).not.toContain('path');
     // Links of each kind, one with an expiry passed, and a grant.

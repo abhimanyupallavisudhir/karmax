@@ -29420,7 +29420,7 @@ async function hydrateConversationSharing(scope, id) {
       : `<select aria-label="Public conversation links" ${policy.canManage ? '' : 'disabled'}>${[['inherit', `Organization’s (${policy.organization ? 'on' : 'off'})`], ['disabled', 'Off']].map(([value, label]) =>
         `<option value="${value}" ${policy.value === value ? 'selected' : ''}>${esc(label)}</option>`).join('')}</select>`;
     // The organization also decides whether its files may be shared with people outside it (by name; members always can be).
-    const outside = scope === 'organization' ? `<div class="setting-row"><span class="setting-label">Share files outside the organization ${policyTip('Lets people share files and folders by name with people who aren’t members (they sign in to open them). Turning this off stops existing outside shares until it is back on; sharing with members is always allowed.')}</span>
+    const outside = scope === 'organization' ? `<div class="setting-row"><span class="setting-label">Outside sharing ${policyTip('Lets people share files and folders by name with people who aren’t members (they sign in to open them). Turning this off stops existing outside shares until it is back on; sharing with members is always allowed.')}</span>
       <span class="setting-value"><input type="checkbox" class="toggle" data-outside aria-label="Share files outside the organization" ${policy.outside !== false ? 'checked' : ''} ${policy.canManage ? '' : 'disabled'}></span></div>` : '';
     box.innerHTML = `<div class="setting-row"><span class="setting-label">Public links ${tip}</span>
       <span class="setting-value">${control}</span></div>${outside}`;

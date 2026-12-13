@@ -185,3 +185,12 @@ projects by 400 people and tasks (one 5,000-file upload among them) and the open
 PostgreSQL (1.9 ms SQLite), a 20-row page 21–23 ms (5.5–30 ms), flat against 20k rows; opening a file 1.4 ms (0.19 ms);
 a file's history 0.34 ms (0.10 ms); a 1,000-row version written 51 ms (52 ms). Wiki `features/project-files` § Recent,
 bookmarks and the activity log.
+
+## File shares at 1M grants (file-shares-*)
+
+`benchmarks/file-shares.ts` (task #1437, Files C3: sharing with people): 1,000,000 `file_grants` over 2,000 projects,
+200 organizations and 100,000 people, one person holding 5,000 shares, on PostgreSQL 16.16 and SQLite
+(`file-shares-1m-2026-12-13.json`, medians of 201 runs with every query's plan). A member's Files request is unchanged,
+0.92 ms on PostgreSQL (0.20 ms SQLite: no share lookup); someone holding only shares 2.4 ms (0.61 ms), of which the
+grants read 0.28 ms (0.10 ms); a stranger refused 1.4 ms (0.37 ms); a Shared with me page 0.56–0.61 ms (0.22 ms), every
+read an index scan. Wiki `features/project-files` § Sharing.

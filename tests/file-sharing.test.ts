@@ -115,6 +115,14 @@ describe('with people', () => {
     expect(manifest.status).toBe(200);
     expect(manifest.body.files.map((file: any) => file.path)).toEqual(['guide.md']);
     expect((await f.call('GET', f.projectRoute('/files/manifest?path=site'), f.bob)).status).toBe(404);
+    // The apps' check of what they keep: a pin inside the share is checked, one outside is as nothing.
+    const checked = await f.call('POST', '/api/offline-files/check', f.bob, { pins: [
+      { projectId: f.project.id, path: 'site/docs', revision: manifest.body.revision },
+      { projectId: f.project.id, path: 'site/src', revision: 'x' },
+      { projectId: f.project.id, path: 'site/docs', revision: 'x', branch: 'main' },
+    ] });
+    expect(checked.status).toBe(200);
+    expect(checked.body.results.map((result: any) => result.status)).toEqual(['current', 'missing', 'missing']);
     // Can view: no changes, no staged uploads.
     expect((await f.change(f.bob, [{ op: 'write', path: 'site/docs/new.md', text: 'x', expect: null }])).status).toBe(403);
     expect((await f.call('POST', f.projectRoute('/files/uploads'), f.bob, 'bytes', { 'content-type': 'application/octet-stream' })).status).toBe(403);
@@ -290,6 +298,10 @@ describe('with people', () => {
     expect(first.body.shared.length).toBe(2);
     const second = await f.call('GET', `/api/files/shared-with-me?limit=2&after=${encodeURIComponent(first.body.next)}`, f.bob);
     expect(second.body.shared.map((row: any) => row.name)).toEqual(['docs']);
+    // One entry by its id (the console opens it so); someone else's is not there.
+    const one = await f.call('GET', `/api/files/shared-with-me/${mine.body.shared[2].id}`, f.bob);
+    expect(one.body).toEqual(expect.objectContaining({ name: 'docs', path: 'site/docs', projectId: f.project.id }));
+    expect((await f.call('GET', `/api/files/shared-with-me/${mine.body.shared[2].id}`, f.olga)).status).toBe(404);
     // Only people have a Shared with me.
     expect((await f.call('GET', '/api/files/shared-with-me', undefined)).status).toBe(401);
   }, 120_000);
