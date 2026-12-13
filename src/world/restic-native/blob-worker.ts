@@ -12,11 +12,11 @@ import { encrypt, sha256, type CipherKey } from './crypto.js';
  */
 
 export type BlobWorkerRequest =
-  | { op: 'chunk'; id: number; session: number; polynomial: string; data?: ArrayBuffer; end?: boolean }
+  | { op: 'chunk'; id: number; session: number; polynomial: string; data?: ArrayBuffer; end?: boolean; rest?: boolean }
   | { op: 'seal'; id: number; key: CipherKey; compress: boolean; data: ArrayBuffer }
   | { op: 'drop'; session: number };
 export type BlobWorkerReply =
-  | { id: number; chunks: Array<{ id: string; data: ArrayBuffer }> }
+  | { id: number; chunks: Array<{ id: string; data: ArrayBuffer }>; rest?: ArrayBuffer }
   | { id: number; stored: ArrayBuffer }
   | { id: number; error: string };
 
@@ -36,9 +36,12 @@ port.on('message', (request: BlobWorkerRequest) => {
       let chunker = sessions.get(request.session);
       if (!chunker) sessions.set(request.session, chunker = new Chunker(request.polynomial));
       const chunks = request.data ? chunker.push(new Uint8Array(request.data)) : [];
-      if (request.end) { chunks.push(...chunker.end()); sessions.delete(request.session); }
+      // `rest`: the bytes after the last cut, uncut (a part of a resumable upload ends there).
+      const rest = request.rest ? own(chunker.rest()) : undefined;
+      if (request.end) { if (!rest) chunks.push(...chunker.end()); sessions.delete(request.session); }
       const out = chunks.map((chunk) => ({ id: sha256(chunk), data: own(chunk) }));
-      port.postMessage({ id: request.id, chunks: out } satisfies BlobWorkerReply, out.map((chunk) => chunk.data));
+      port.postMessage({ id: request.id, chunks: out, ...(rest ? { rest } : {}) } satisfies BlobWorkerReply,
+        [...out.map((chunk) => chunk.data), ...(rest ? [rest] : [])]);
     } else {
       const plaintext = new Uint8Array(request.data);
       const stored = own(encrypt(request.key, request.compress ? zlib.zstdCompressSync(plaintext) : plaintext));

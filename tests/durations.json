@@ -337,6 +337,8 @@
   "tests/files-drive-mockups.browser.test.ts": 0.1,
   "tests/files-native-writes.test.ts": 46.4,
   "tests/files-recent.browser.test.ts": 21.1,
+  "tests/files-resumable-upload.browser.test.ts": 60.0,
+  "tests/files-resumable-uploads.test.ts": 75.0,
   "tests/files-views.browser.test.ts": 84.2,
   "tests/fill-origin.browser.test.ts": 3.9,
   "tests/fly-world.test.ts": 83,

@@ -280,7 +280,7 @@ it('refuses new data past the organization’s storage quota, saying so', async 
     source: {}, credentialHandles: [], publish: 'review', storageLocationId: 'loc' });
   const big = await f.upload(crypto.randomBytes(200_000));
   expect(await f.change([{ op: 'write', path: 'site/located/big.bin', upload: big }]))
-    .toMatchObject({ status: 403, body: { error: 'Not enough storage: the organization’s storage quota is used up.' } });
+    .toMatchObject({ status: 507, body: { error: 'Not enough storage: the organization’s storage quota is used up.' } });
   expect((await f.store.getResourceAttachment(located.id))!.currentRevisionId ?? undefined).toBeUndefined();
 }, 120_000);
 

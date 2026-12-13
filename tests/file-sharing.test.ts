@@ -1,8 +1,9 @@
 import crypto from 'node:crypto';
 import pg from 'pg';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { capsOf, projectFilesFixture } from './helpers/project-files-fixture.js';
 import { FILE_SHARE_REACH } from '../src/platform/authz/rules/file-shares.js';
+import { ProjectFileChanges, StorageQuotaError } from '../src/world/project-file-changes.js';
 
 /**
  * Sharing files with people and by link through the API (wiki
@@ -444,6 +445,20 @@ describe('what a share may not do (review 1)', () => {
     expect((await f.share('site/docs', ['eve@elsewhere.test'])).body.people[0].grantee).toBe('user:eve');
     expect((await f.share('site/src', ['user:eve'])).status).toBe(200);
   }, 120_000);
+
+  it('answers an Upload only link 507 when the organization\'s storage is full, as every write path does', async () => {
+    const f = await fixture();
+    await f.call('PUT', `/api/organizations/${f.organizationId}/conversation-sharing`, f.admin, { enabled: true });
+    const made = await f.link('site/data/raw/pages', 'upload');
+    expect(made.status).toBe(200);
+    const id = linkId(made.body.links.find((entry: any) => entry.kind === 'upload').url);
+    // The data writer refuses for room as it does past the quota (tests/files-native-writes.test.ts drives the real refusal).
+    vi.spyOn(ProjectFileChanges.prototype, 'apply').mockRejectedValue(new StorageQuotaError());
+    const refused = await f.call('POST', `/api/shared-files/${id}/uploads?name=big.bin`, undefined, crypto.randomBytes(200_000),
+      { 'content-type': 'application/octet-stream' });
+    expect(refused).toEqual(expect.objectContaining({ status: 507, body: { error: 'Not enough storage: the organization’s storage quota is used up.' } }));
+    vi.restoreAllMocks();
+  }, 180_000);
 
   it('shows a link\'s URL only to who may share it, an upload link\'s only to who may change data', async () => {
     const f = await fixture();

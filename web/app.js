@@ -25302,7 +25302,10 @@ async function wireFilesView(proj) {
   const shows = () => filesPageShows(pid, filePath) && S.tab === tab;
   if ($('#files-artifacts')) loadArtifactGallery({ projectId: pid });
   if ($('#files-recent')) loadFilesRecent({ projectId: pid });
-  if (!proj.sharedEntry) loadStorageMeter(proj.organizationId, pid);
+  if (!proj.sharedEntry) {
+    loadStorageMeter(proj.organizationId, pid);
+    offerInterruptedUploads(pid);
+  }
   // Whether you may share here: asked once per project, then the button shows.
   const sharing = filesState().sharing;
   if (!proj.sharedEntry && !sharing.has(pid)) {
@@ -25710,6 +25713,8 @@ async function newFilesItem(pid, folder) {
 // it appears the instant something starts, outlives re-renders and moving
 // around the console, fills as bytes leave, and ends with what landed (or what
 // didn't, by name). While one works, leaving the page asks first.
+const FILES_TRAY_PAUSE = '<svg viewBox="0 0 24 24" width="12" height="12" fill="currentColor" aria-hidden="true"><path d="M7 5h3v14H7zM14 5h3v14h-3z"/></svg>';
+const FILES_TRAY_RESUME = '<svg viewBox="0 0 24 24" width="12" height="12" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>';
 const FILES_TRAY_CLOSE = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>';
 const filesTrays = new Set();
 function filesTray(title, { cancel } = {}) {
@@ -25753,13 +25758,56 @@ function filesTray(title, { cancel } = {}) {
       $t('.files-tray-title').textContent = text;
       $t('.files-tray-bar')?.remove();
       $t('.files-tray-detail').textContent = why;
+      // An item may carry why it was left out, on hover or tap.
+      $t('.files-tray-files')?.remove();
       if (items.length) $t('.files-tray-detail').insertAdjacentHTML('afterend',
-        `<ul class="files-tray-list">${items.map((name) => `<li title="${esc(name)}">${esc(name)}</li>`).join('')}</ul>`);
+        `<ul class="files-tray-list">${items.map((item) => typeof item === 'string' ? `<li title="${esc(item)}">${esc(item)}</li>`
+          : `<li><span title="${esc(item.name)}">${esc(item.name)}</span>${item.tip ? policyTip(item.tip) : ''}</li>`).join('')}</ul>`);
       const close = $t('.files-tray-close');
       close.setAttribute('aria-label', 'Dismiss'); close.title = 'Dismiss';
       if (!failed) setTimeout(() => box.remove(), 3500);
     },
     remove() { ended = true; filesTrays.delete(tray); box.remove(); },
+    // Nothing moving: no bar.
+    still() { $t('.files-tray-bar')?.remove(); box.classList.remove('working'); return tray; },
+    // A button beside the title (e.g. Resume…).
+    action(label, handler, tip = '') {
+      const button = document.createElement('button');
+      button.type = 'button'; button.className = 'btn sm files-tray-action'; button.textContent = label;
+      if (tip) button.title = tip;
+      button.addEventListener('click', handler);
+      $t('.files-tray-close').before(button);
+      return tray;
+    },
+    // A big file's own row (a resumable upload): its progress, its state, and pause/resume.
+    file(name) {
+      let list = $t('.files-tray-files');
+      if (!list) { $t('.files-tray-detail').insertAdjacentHTML('afterend', '<ul class="files-tray-files"></ul>'); list = $t('.files-tray-files'); }
+      const li = document.createElement('li');
+      li.className = 'files-tray-file';
+      li.innerHTML = `<span class="files-tray-file-name"></span><span class="files-tray-file-state"></span>
+        <button type="button" class="files-tray-file-pause" aria-label="Pause" title="Pause">${FILES_TRAY_PAUSE}</button>
+        <span class="files-tray-file-bar" role="progressbar" aria-label="Progress"><span></span></span>`;
+      li.querySelector('.files-tray-file-name').textContent = name;
+      li.querySelector('.files-tray-file-name').title = name;
+      list.appendChild(li);
+      let fraction = 0, state = '';
+      const show = () => {
+        li.querySelector('.files-tray-file-state').textContent = state === 'paused' ? 'Paused' : state === 'offline' ? 'Offline'
+          : state === 'retrying' ? 'Reconnecting…' : `${Math.floor(fraction * 100)}%`;
+        li.classList.toggle('waiting', !!state);
+      };
+      const row = {
+        progress(value) { fraction = Math.max(0, Math.min(1, value)); li.querySelector('.files-tray-file-bar').setAttribute('aria-valuenow', String(Math.round(fraction * 100)));
+          li.querySelector('.files-tray-file-bar > span').style.width = `${(fraction * 100).toFixed(1)}%`; show(); return row; },
+        state(value) { state = value || ''; show(); return row; },
+        paused(on) { const button = li.querySelector('.files-tray-file-pause'); button.innerHTML = on ? FILES_TRAY_RESUME : FILES_TRAY_PAUSE;
+          button.title = on ? 'Resume' : 'Pause'; button.setAttribute('aria-label', button.title); return row; },
+        onToggle(handler) { li.querySelector('.files-tray-file-pause').addEventListener('click', handler); return row; },
+        done() { li.remove(); if (list && !list.children.length) list.remove(); },
+      };
+      return row.progress(0);
+    },
   };
   $t('.files-tray-close').addEventListener('click', () => {
     if (ended) return box.remove();
@@ -25816,8 +25864,234 @@ function stageFileUpload(pid, file, onProgress, signal) {
     xhr.send(file);
   });
 }
+// One request takes a file up to this (CHANGE_LIMITS.file): bigger ones go into data, in parts.
+const GIT_UPLOAD_MAX = 512 * 1024 * 1024;
+const LARGE_FILES_TIP = 'Large files belong in data: upload it again and choose Data (a repository takes files of up to 512 MB).';
+function dropFileUpload(pid, upload) {
+  fetch(`/api/projects/${encodeURIComponent(pid)}/files/uploads/${encodeURIComponent(decodeURIComponent(upload))}`,
+    { method: 'DELETE', headers: { 'tus-resumable': '1.0.0', ...(S.token ? { authorization: `Bearer ${S.token}` } : {}) } }).catch(() => {});
+}
 // Whether the browser can still read a chosen file (Chrome refuses one changed since).
 const fileReadable = (file) => file.slice(0, 1).arrayBuffer().then(() => true, () => false);
+
+// ── resumable uploads: a big file into data, in parts (tus 1.0) ──
+// The server cuts each part into the data's own blobs as it arrives, so a
+// dropped connection, a pause or a reload loses at most the part in flight:
+// HEAD says how much it has, and the next part starts there. A page that
+// went away remembers what it started (localStorage), so choosing the same
+// file for the same place again resumes it (wiki features/project-files §
+// Resumable uploads). Small files keep the one request: faster below this.
+const RESUMABLE_MIN = 16 * 1024 * 1024;
+// Each part lasts about `seconds` at the rate the last one went, within these bounds.
+const RESUMABLE_PART = { min: 8 * 1024 * 1024, max: 1024 * 1024 * 1024, seconds: 20 };
+const RESUMABLE_STORE = 'tavya.resumableUploads.v1';
+function resumableWanted(item, view) {
+  if (String(view || '').startsWith('task:') || item.file.size < RESUMABLE_MIN) return false;
+  return item.keep === 'data' || (!!item.plan?.fixed && item.plan.keep === 'data');
+}
+function uploadMetadataHeader(fields) {
+  return Object.entries(fields).filter(([, value]) => value !== undefined && value !== '')
+    .map(([key, value]) => `${key} ${btoa(unescape(encodeURIComponent(String(value))))}`).join(',');
+}
+function nextPartSize(bytes, ms) {
+  const rate = bytes / Math.max(ms, 50) * 1000;
+  const size = Math.round(rate * RESUMABLE_PART.seconds / (1024 * 1024)) * 1024 * 1024;
+  return Math.max(RESUMABLE_PART.min, Math.min(RESUMABLE_PART.max, size));
+}
+// A dropped connection, a restart, a busy upload or a rate limit: try again. Anything else is the server's answer.
+function resumableRetryable(status) {
+  return status === 0 || status === 408 || status === 423 || status === 429 || (status >= 500 && status !== 501 && status !== 507);
+}
+function resumableRecords() {
+  try { const list = JSON.parse(localStorage.getItem(RESUMABLE_STORE) || '[]'); return Array.isArray(list) ? list : []; } catch { return []; }
+}
+function saveResumableRecords(list) {
+  try { if (list.length) localStorage.setItem(RESUMABLE_STORE, JSON.stringify(list.slice(-200))); else localStorage.removeItem(RESUMABLE_STORE); } catch {}
+}
+function rememberResumable(record) { saveResumableRecords([...resumableRecords().filter((other) => other.key !== record.key), record]); }
+function forgetResumable(key) { saveResumableRecords(resumableRecords().filter((other) => other.key !== key)); }
+// The same file (name, size, modified) for the same place.
+function resumableKey(pid, view, where, file) { return [pid, view || '', where, file.size, file.lastModified, file.name].join('\n'); }
+function waitToRetry(ms, signal) {
+  return new Promise((resolve, reject) => {
+    const done = () => { clearTimeout(timer); window.removeEventListener('online', done); signal?.removeEventListener('abort', stop); resolve(); };
+    const stop = () => { clearTimeout(timer); window.removeEventListener('online', done); reject(Object.assign(new Error('cancelled'), { cancelled: true })); };
+    const timer = setTimeout(done, ms);
+    window.addEventListener('online', done);
+    signal?.addEventListener('abort', stop, { once: true });
+  });
+}
+// One tus request, as XHR (upload progress): resolves with any answer, status 0 when none came.
+function tusRequest(method, url, { headers = {}, body, onProgress, signal } = {}) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(Object.assign(new Error('cancelled'), { cancelled: true }));
+    const xhr = new XMLHttpRequest();
+    signal?.addEventListener('abort', () => xhr.abort(), { once: true });
+    xhr.open(method, url);
+    if (S.token) xhr.setRequestHeader('authorization', `Bearer ${S.token}`);
+    if (S.clientId) xhr.setRequestHeader('x-tavya-client', S.clientId);
+    xhr.setRequestHeader('tus-resumable', '1.0.0');
+    for (const [name, value] of Object.entries(headers)) xhr.setRequestHeader(name, value);
+    if (onProgress) xhr.upload.onprogress = (event) => onProgress(event.loaded);
+    xhr.onload = () => {
+      let json = {};
+      try { json = JSON.parse(xhr.responseText || '{}'); } catch {}
+      resolve({ status: xhr.status, header: (name) => xhr.getResponseHeader(name), json });
+    };
+    xhr.onerror = () => resolve({ status: 0, header: () => null, json: {} });
+    xhr.ontimeout = xhr.onerror;
+    xhr.onabort = () => reject(Object.assign(new Error('cancelled'), { cancelled: true }));
+    xhr.send(body ?? null);
+  });
+}
+// Uploads a page left unfinished (a reload, a closed tab), offered once per page
+// and project: choosing the same files again resumes them from what the server
+// has; closing the offer gives them up. Those the server no longer has are forgotten.
+const resumableSending = new Set();
+const resumableOffered = new Set();
+async function offerInterruptedUploads(pid) {
+  if (resumableOffered.has(pid)) return;
+  resumableOffered.add(pid);
+  let records = resumableRecords().filter((record) => record.pid === pid && !resumableSending.has(record.key));
+  if (!records.length) return;
+  let open;
+  try { open = new Set(((await api(`/api/projects/${encodeURIComponent(pid)}/files/uploads`)).uploads || []).map((upload) => upload.upload)); }
+  catch { resumableOffered.delete(pid); return; }
+  const idOf = (record) => decodeURIComponent(String(record.location).split('/').pop());
+  for (const record of records) if (!open.has(idOf(record))) forgetResumable(record.key);
+  records = records.filter((record) => open.has(idOf(record)) && !resumableSending.has(record.key));
+  if (!records.length) return;
+  const what = records.length === 1 ? records[0].name : `${records.length} uploads`;
+  const tray = filesTray(`${what} didn’t finish`, { cancel: () => {
+    for (const record of records) { forgetResumable(record.key); dropFileUpload(pid, idOf(record)); }
+  } });
+  tray.progress(null, records.length === 1 ? 'Choose it again to resume' : records.map((record) => record.name).join(', '));
+  tray.still();
+  tray.action('Resume…', () => {
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.multiple = true;
+    input.addEventListener('change', () => {
+      const chosen = [...input.files];
+      const pairs = records.map((record) => ({ record, file: chosen.find((file) => file.name === record.name && file.size === record.size
+        && file.lastModified === record.lastModified) })).filter((pair) => pair.file);
+      if (!pairs.length) return toast('Those aren’t the files that were uploading.', true);
+      tray.remove();
+      resumeUploads(pid, pairs);
+    });
+    input.click();
+  }, 'Choose the same files again: they go on from where they stopped');
+}
+async function resumeUploads(pid, pairs) {
+  const controller = new AbortController();
+  const tray = filesTray(`Uploading ${pairs.length === 1 ? pairs[0].record.name : `${pairs.length} files`}`, { cancel: () => controller.abort() });
+  const total = pairs.reduce((sum, pair) => sum + pair.file.size, 0);
+  const sent = new Map();
+  const paint = () => tray.progress(total ? [...sent.values()].reduce((a, b) => a + b, 0) / total : null,
+    `${FV.formatBytes([...sent.values()].reduce((a, b) => a + b, 0))} of ${FV.formatBytes(total)}`);
+  const done = [], failed = [];
+  await Promise.all(pairs.map(async ({ record, file }) => {
+    const row = tray.file(record.name);
+    const control = {};
+    row.onToggle(() => { control.paused = !control.paused; if (control.paused) control.stopPart?.(); else control.resume?.(); row.paused(control.paused); });
+    resumableSending.add(record.key);
+    try {
+      const upload = await sendResumable(pid, record.view, { file, keep: record.keep, dataFolder: record.dataFolder, plan: { keep: 'data', fixed: record.fixed } },
+        record.path, { signal: controller.signal, control, onProgress: (at) => { sent.set(record, at); row.progress(at / file.size); paint(); }, onState: (state) => row.state(state) });
+      done.push({ record, upload });
+    } catch (error) { if (!error.cancelled) failed.push({ record, why: plainError(error.message) }); }
+    finally { row.done(); resumableSending.delete(record.key); }
+  }));
+  if (controller.signal.aborted) { for (const { record } of pairs) { forgetResumable(record.key); dropFileUpload(pid, record.location.split('/').pop()); } return; }
+  const views = [...new Set(done.map(({ record }) => record.view))];
+  try {
+    for (const view of views) {
+      const mine = done.filter(({ record }) => record.view === view);
+      tray.title(`Saving ${mine.length === 1 ? mine[0].record.name : `${mine.length} files`}…`).progress(null);
+      await applyFileChanges(pid, mine.map(({ record, upload }) => ({ op: 'write', path: record.path, upload })), null, { view, refresh: false, quiet: true });
+      for (const { record } of mine) forgetResumable(record.key);
+    }
+  } catch (error) { failed.push(...done.map(({ record }) => ({ record, why: plainError(error.message) }))); done.length = 0; }
+  if (done.length) refreshFilesPage();
+  if (failed.length) tray.end(done.length ? `Uploaded ${done.length} · ${failed.length} left out` : 'Couldn’t upload', { failed: true,
+    items: failed.map(({ record }) => record.path), why: failed[0].why });
+  else tray.end(`Uploaded ${done.length === 1 ? done[0].record.name : `${done.length} files`}`);
+}
+// Send `item` to `where` (its path in Files) as a resumable upload; the upload's
+// id once the server has every byte. `control.paused` holds it between parts
+// (setting it aborts the part in flight; `control.resume()` goes on);
+// `onState` hears '', 'paused', 'retrying' or 'offline'.
+async function sendResumable(pid, view, item, where, { request = tusRequest, signal, onProgress = () => {}, onState = () => {}, control = {}, retryMs = 1000 } = {}) {
+  const file = item.file, size = file.size;
+  const key = resumableKey(pid, view, where, file);
+  const cancelled = () => Object.assign(new Error('cancelled'), { cancelled: true });
+  const refused = (answer) => Object.assign(new Error(answer.json?.error || `HTTP ${answer.status}`), { status: answer.status });
+  let location = resumableRecords().find((record) => record.key === key)?.location || null;
+  let part = RESUMABLE_PART.min, delay = retryMs;
+  for (;;) {
+    if (signal?.aborted) throw cancelled();
+    if (control.paused) {
+      onState('paused');
+      await new Promise((resolve, reject) => { control.resume = resolve; signal?.addEventListener('abort', () => reject(cancelled()), { once: true }); });
+      control.resume = null;
+      onState('');
+      continue;
+    }
+    const partAbort = new AbortController();
+    const stop = () => partAbort.abort();
+    signal?.addEventListener('abort', stop, { once: true });
+    control.stopPart = stop;
+    try {
+      let offset;
+      if (!location) {
+        const fields = { path: where, filename: file.name, lastModified: file.lastModified,
+          ...(item.keep === 'data' && !item.plan?.fixed ? { keep: 'data', dataFolder: item.dataFolder } : {}) };
+        const made = await request('POST', `/api/projects/${encodeURIComponent(pid)}/files/uploads${filesViewQuery(view, '?')}`,
+          { headers: { 'upload-length': String(size), 'upload-metadata': uploadMetadataHeader(fields) }, signal: partAbort.signal });
+        if (made.status !== 201) throw refused(made);
+        location = made.header('location');
+        rememberResumable({ key, location, pid, view: view || '', path: where, name: file.name, size, lastModified: file.lastModified,
+          keep: item.keep, dataFolder: item.dataFolder, fixed: !!item.plan?.fixed, at: Date.now() });
+        offset = 0;
+      } else {
+        const head = await request('HEAD', location, { signal: partAbort.signal });
+        // Gone (expired, or given up elsewhere): start it again.
+        if (head.status === 404 || head.status === 410) { forgetResumable(key); location = null; continue; }
+        if (head.status !== 200) throw refused(head);
+        offset = Number(head.header('upload-offset')) || 0;
+      }
+      // The server answered: whatever was wrong with the connection is over.
+      onState('');
+      onProgress(offset);
+      while (offset < size && !control.paused) {
+        const end = Math.min(size, offset + part), started = performance.now();
+        const sent = await request('PATCH', location, { headers: { 'content-type': 'application/offset+octet-stream', 'upload-offset': String(offset) },
+          body: file.slice(offset, end), signal: partAbort.signal, onProgress: (loaded) => onProgress(offset + loaded) });
+        if (sent.status === 409 && sent.header('upload-offset') != null) { offset = Number(sent.header('upload-offset')); onProgress(offset); continue; }
+        if (sent.status !== 204) throw refused(sent);
+        part = nextPartSize(end - offset, performance.now() - started);
+        offset = Number(sent.header('upload-offset'));
+        onProgress(offset);
+        delay = retryMs;
+        onState('');
+      }
+      // Remembered until a change writes it (the caller forgets it then): a failed write resumes as a finished upload.
+      if (offset >= size) return decodeURIComponent(location.split('/').pop());
+    } catch (error) {
+      if (signal?.aborted) throw cancelled();
+      if (error.cancelled) continue; // paused in the middle of a part: what arrived is kept
+      if (!resumableRetryable(error.status)) throw error;
+      // The file changed or went away on this device: no retry brings it back.
+      if (error.status === 0 && !(await fileReadable(file))) throw Object.assign(new Error('unreadable'), { status: 0, unreadable: true });
+      onState(navigator.onLine === false ? 'offline' : 'retrying');
+      await waitToRetry(delay, signal);
+      delay = Math.min(delay * 2, 30_000);
+    } finally {
+      signal?.removeEventListener('abort', stop);
+      control.stopPart = null;
+    }
+  }
+}
 
 // An upload of any size goes in rounds: each round's files are staged, then
 // saved as one batch (one commit, one data version), so what waits on the
@@ -25876,8 +26150,9 @@ async function uploadFilesInto(pid, dir, itemsOrPromise) {
   let first = null;
   // Where it goes is fixed now: moving to another view meanwhile must not move the upload.
   const view = filesShownView();
+  let items = [];
   try {
-    let items = await itemsOrPromise;
+    items = await itemsOrPromise;
     if (tray.cancelled) return;
     if (!items?.length) return tray.remove();
     const top = [...new Set(items.map((item) => FV.parts(item.rel)[0]))];
@@ -25921,6 +26196,37 @@ async function uploadFilesInto(pid, dir, itemsOrPromise) {
     const unreadable = [], refused = [];
     const sendOne = async (item) => {
       going.add(item); paint();
+      // A big file into data: in parts, resumable (its own row: progress, pause).
+      if (resumableWanted(item, view)) {
+        const row = tray.file(FV.parts(item.rel).pop());
+        const control = {};
+        row.onToggle(() => {
+          control.paused = !control.paused;
+          if (control.paused) control.stopPart?.(); else control.resume?.();
+          row.paused(control.paused);
+        });
+        const key = resumableKey(pid, view, FV.join(dir, item.rel), item.file);
+        resumableSending.add(key);
+        try {
+          const upload = await sendResumable(pid, view, item, FV.join(dir, item.rel), { signal: controller.signal, control,
+            onProgress: (at) => { sent.set(item, at); row.progress(at / item.file.size); paint(); }, onState: (state) => row.state(state) });
+          staged.set(item, { upload, resumable: true });
+          sent.set(item, item.file.size);
+        } catch (error) {
+          if (error.cancelled) throw error;
+          sent.set(item, 0);
+          if (error.unreadable) unreadable.push(item);
+          else refused.push({ item, why: plainError(error.message) });
+        } finally { row.done(); resumableSending.delete(key); }
+        going.delete(item); paint();
+        return;
+      }
+      // A repository keeps its one-request limit: large files belong in data.
+      if (item.file.size > GIT_UPLOAD_MAX) {
+        refused.push({ item, why: 'Too large for Git', tip: LARGE_FILES_TIP });
+        going.delete(item); paint();
+        return;
+      }
       let limited = 0;
       for (let attempt = 0; ; attempt++) {
         try {
@@ -25974,9 +26280,10 @@ async function uploadFilesInto(pid, dir, itemsOrPromise) {
       const result = await applyFileChanges(pid, changes, null, { view, refresh: false, quiet: true });
       kept ||= fileChangesSummary(result);
       for (const item of ready) if (item.keep === 'data' && item.dataFolder) made.add(item.dataFolder);
+      for (const item of ready) if (resumableWanted(item, view)) forgetResumable(resumableKey(pid, view, FV.join(dir, item.rel), item.file));
       landed += ready.length;
     }
-    const missed = [...names(unreadable), ...refused.map(({ item }) => FV.join(dir, item.rel))];
+    const missed = [...names(unreadable), ...refused.map(({ item, tip }) => tip ? { name: FV.join(dir, item.rel), tip } : FV.join(dir, item.rel))];
     const missedWhy = unreadable.length
       ? `${unreadable.length === 1 ? 'It' : 'They'} changed or moved after you chose ${unreadable.length === 1 ? 'it' : 'them'}. Choose ${unreadable.length === 1 ? 'it' : 'them'} again to upload.`
       : refused[0]?.why || '';
@@ -25992,9 +26299,14 @@ async function uploadFilesInto(pid, dir, itemsOrPromise) {
   } finally {
     // What came in has the focus.
     if (landed) { filesFocusAfter(first, dir); refreshFilesPage(); }
-    for (const { upload } of staged.values())
-      fetch(`/api/projects/${encodeURIComponent(pid)}/files/uploads/${encodeURIComponent(upload)}`,
-        { method: 'DELETE', headers: S.token ? { authorization: `Bearer ${S.token}` } : {} }).catch(() => {});
+    // A resumable upload is kept unless the person cancelled: the same file resumes it, sent or not.
+    for (const { upload, resumable } of staged.values())
+      if (!resumable || controller.signal.aborted) dropFileUpload(pid, upload);
+    if (controller.signal.aborted) for (const record of resumableRecords().filter((record) => record.pid === pid && record.view === (view || '')
+      && (items || []).some((item) => resumableKey(pid, view, FV.join(dir, item.rel), item.file) === record.key))) {
+      forgetResumable(record.key);
+      dropFileUpload(pid, record.location.split('/').pop());
+    }
   }
 }
 // Where each upload goes, as tavya recommends: Git, data, or a secret. A

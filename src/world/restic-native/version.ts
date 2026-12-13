@@ -14,9 +14,13 @@ import { RepositoryWriter, type WriterStats } from './writer.js';
  * beside it is as safe as two backups are.
  */
 
-/** A change of a batch: a write's bytes come from `source` (a stream of any size). */
+/** A change of a batch: a write's bytes come from `source` (a stream of any
+ * size), or are `stored` already: blobs of this repository a resumable
+ * upload's parts made (wiki features/project-files § Resumable uploads),
+ * checked to be there, under the lock, before the file names them. */
 export type FileEdit =
   | { op: 'write'; path: string; source: () => AsyncIterable<Uint8Array> | Iterable<Uint8Array>; expect?: string | null }
+  | { op: 'write'; path: string; stored: { content: string[]; size: number }; expect?: string | null }
   | Exclude<TreeEdit, { op: 'write' }>;
 
 /** A part of a version kept in parts: its snapshot, files and bytes. */
@@ -82,7 +86,7 @@ export async function writeVersion(repository: NativeRepository, base: VersionBa
         const edits: TreeEdit[] = [];
         for (const edit of batch) {
           if (edit.op !== 'write') { edits.push(edit); continue; }
-          const { content, size } = await writer.saveFile(edit.source());
+          const { content, size } = 'stored' in edit ? await storedContent(repository, edit.stored) : await writer.saveFile(edit.source());
           edits.push({ op: 'write', path: edit.path, content, size, ...(edit.expect !== undefined ? { expect: edit.expect } : {}) });
         }
         results.push({ ok: true, changes: await editor.apply(edits) });
@@ -167,4 +171,14 @@ export async function writeVersion(repository: NativeRepository, base: VersionBa
     const files = Object.values(parts).reduce((sum, part) => sum + part.files, 0), bytes = Object.values(parts).reduce((sum, part) => sum + part.bytes, 0);
     return { parts, files, bytes, added: writer.stats.dataAddedPacked, fresh, results, stats: writer.stats };
   } finally { await lock.release(); }
+}
+
+/** Blobs an upload stored, if every one is still there (the index was read
+ * under this lock) and they hold the size it declared; else the write is
+ * refused: a prune took them after the upload expired. */
+async function storedContent(repository: NativeRepository, stored: { content: string[]; size: number }): Promise<{ content: string[]; size: number }> {
+  const gone = () => new EditRefused('the upload expired before it was saved: upload the file again', 'missing');
+  if (stored.content.some((id) => !repository.has(id, 'data'))) throw gone();
+  if (await repository.contentSize(stored.content) !== stored.size) throw gone();
+  return { content: [...stored.content], size: stored.size };
 }
