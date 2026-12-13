@@ -164,10 +164,10 @@ import type { AccountLeaseAnswer, AccountQueueView } from '../coordinators/accou
 import type { SchedulingQueueTask, SchedulingQueueView } from '../scheduling/view.js';
 import { assertAgentSpec, childComputer, childPriceBy, inheritedComputer, subTaskParams, colonAgentKeys } from './agent-params.js';
 import { CALLED_AGENT_FIELD, agentSpecsByParticipant, authorityKey, normalizeAgentAuthority, type StoredAgentAuthorization } from './agent-authority.js';
-import { continuesInNewTask, endedTaskAnswer, endedTaskAsk, forkConversation, forkCut, forkedAgent, forkSourceRole, type AgentChoice, type EndedTaskAsk, type ForkCut } from '../domain/forks.js';
+import { continuesInNewTask, endedTaskAnswer, endedTaskAsk, forkConversation, forkCut, forkedAgent, forkSourceRole, inheritForkAgent, type AgentChoice, type EndedTaskAsk, type ForkCut } from '../domain/forks.js';
 import { EndedRunError } from './ended-run.js';
 import { forkFilesFor, sourceConversation } from '../world/fork-files.js';
-import { turnAgent } from '../agent/fork-at.js';
+import { forkSourceRan, turnAgent } from '../agent/fork-at.js';
 import { AGENT_SELECTOR, MAIN_AGENT, agentSelector, conversationFor, isParticipantKey, nextAgentKey, participantLabel, participantLabels, selectorAgent, taskAgentKeys } from '../domain/participants.js';
 import type { CredentialBroker } from '../autonomy/broker.js';
 import type { ProjectResourceService } from '../world/resources.js';
@@ -1643,14 +1643,12 @@ export class KarmaxApi {
       const at = (resumeFrom as Record<string, unknown>).at;
       if (at !== undefined && (typeof at !== 'string' || !(await this.sourceCut(resumeFrom as { taskId: string; role?: string; at: string })).cut.last))
         throw new ValidationError('nothing was said before that message; start a new task instead');
-      // A fork that names no harness or model runs on its source's agent, never
-      // on the project's default (#1339): the API, the CLI and `fork_agent`
-      // store exactly what the task form shows.
+      // A fork that names no model runs on its source's agent, never on the
+      // project's default (#1339, #1423 for one naming only its harness): the
+      // API, the CLI and `fork_agent` store exactly what the task form shows.
       const spec = value as Partial<AgentSpec>;
-      if (!spec.provider && !spec.model) {
-        const agent = await this.forkSourceAgent(resumeFrom as NonNullable<AgentSpec['resumeFrom']>);
-        if (agent) Object.assign(spec, agent, spec.effort ? { effort: spec.effort } : {});
-      }
+      if (!spec.model) Object.assign(spec, inheritForkAgent(spec,
+        await this.forkSourceAgent(resumeFrom as NonNullable<AgentSpec['resumeFrom']>)));
     }
   }
 
@@ -3047,7 +3045,10 @@ export class KarmaxApi {
       const role = field.role as AgentRole;
       const selected = input.agents?.[role];
       const base = (await resolver.resolve(role, input.profiles, undefined, input.projectId));
-      const profile = applyAgentSpec(base, selected);
+      // As the turn resolves it (core.ts turnProfile): a fork naming no model runs on its source's.
+      const own = selected?.resumeFrom?.taskId && !selected.model
+        ? inheritForkAgent(selected, await forkSourceRan(this.deps.store, selected.resumeFrom, role)) : selected;
+      const profile = applyAgentSpec(base, own);
       out[role] = {
         provider: profile.provider,
         ...(profile.model ? { model: profile.model } : {}),

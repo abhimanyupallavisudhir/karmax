@@ -5303,6 +5303,9 @@ html[data-theme="light"] :is(.artifact-reader, .files-file) { color-scheme: ligh
 .mf-harness { display: inline-flex; align-items: center; gap: 5px; flex: none; color: var(--ink-2); font-size: var(--fs-11h); }
 .mf-harness::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--harness, var(--viz-other)); }
 .mf-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; font-weight: 550; color: var(--ink); }
+/* A model the agent runs without naming it (a default, its fork's source's): quieter. */
+.mf-name.mf-inferred { font-weight: 450; color: var(--ink-2); }
+.mf-from { flex: none; color: var(--ink-3); font-size: var(--fs-12h); }
 .mf-effort {
   flex: none; padding: 1px 7px; border-radius: 999px; background: var(--accent-weak);
   color: var(--ink-2); font-size: var(--fs-11); font-weight: 550;

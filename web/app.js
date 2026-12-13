@@ -1605,17 +1605,134 @@ const modelRefKey = (spec) => `${spec.provider}:${spec.model || ''}:${spec.effor
 // Harnesses by their product names (the stored key stays lowercase).
 const HARNESS_LABELS = { claude: 'Claude', codex: 'Codex', opencode: 'OpenCode', kimi: 'Kimi Code', antigravity: 'Antigravity', freehand: 'Freehand' };
 const harnessLabel = (provider) => HARNESS_LABELS[provider] || provider;
+// A model by its name; none named: the harness's own default (its sign-in's).
 function modelLabel(provider, model) {
-  if (!model) return 'Default model';
+  if (!model) return `${harnessLabel(provider)}’s default`;
   const option = modelOptions(provider).find((candidate) => modelIdOf(candidate) === model);
   return (option && typeof option !== 'string' && option.displayName) || model;
 }
-function modelFaceHtml(spec) {
-  if (!spec?.provider) return '';
-  return `<span class="mf-harness" data-harness="${esc(spec.provider)}">${esc(harnessLabel(spec.provider))}</span>`
-    + `<span class="mf-name">${esc(modelLabel(spec.provider, spec.model))}</span>`
-    + (spec.effort ? `<span class="mf-effort${effortTip(spec) ? ' mf-effort-off' : ''}">${esc(spec.effort)}</span>` : '');
+
+// ── What an agent runs ───────────────────────────────────────────────────────
+// The model an agent spec runs on, resolved as its turn resolves it (core.ts
+// turnProfile → applyAgentSpec): the one it names; for a fork naming none, its
+// source's (inheritForkAgent, src/domain/forks.ts); else its role's Task default
+// when on the same harness (`roleDefault`), else the harness's own default
+// (/api/meta defaultModels); else its sign-in's, which is known only once it
+// runs. `via` says which: own | fork | default | login. A fork's source is read
+// once per task (its session records), and every model field redrawn when it comes.
+function agentRuns(spec, { roleDefault, role } = {}) {
+  const effort = spec?.effort || '';
+  const from = !spec?.model && spec?.resumeFrom?.taskId ? spec.resumeFrom : null;
+  if (from) {
+    const source = forkSourceAgent(from, role);
+    const harness = spec.provider || source?.provider || roleDefault?.provider || '';
+    // Not read yet, or not readable here: what it runs is its source's, unnamed.
+    if (harness && (source === undefined || (source === null && S.forkSources[from.taskId]?.unreadable)))
+      return { provider: harness, model: '', effort, via: 'fork', from };
+    if (source?.provider && source.model && (!spec.provider || spec.provider === source.provider))
+      return { provider: source.provider, model: source.model, effort: effort || source.effort || '', via: 'fork', from };
+  }
+  const provider = spec?.provider || roleDefault?.provider || '';
+  if (!provider) return null;
+  if (spec?.model) return { provider, model: spec.model, effort, via: 'own' };
+  if (roleDefault?.provider === provider)
+    return roleDefault.model ? { provider, model: roleDefault.model, effort, via: 'default' }
+      : { provider, model: '', effort, via: 'login' };
+  const builtIn = S.meta?.defaultModels?.[provider];
+  return builtIn ? { provider, model: builtIn, effort, via: 'default' } : { provider, model: '', effort, via: 'login' };
 }
+// The agent a fork of `from` reads ran on: undefined while it is being read,
+// null when unknown (never ran, or not readable here). As the runtime picks the
+// session (forkSourceRole): the one named, else the same role's (an agent
+// called in with @ → the main agent's).
+function forkSourceAgent(from, role) {
+  S.forkSources ||= {};
+  const entry = S.forkSources[from.taskId];
+  if (!entry) {
+    S.forkSources[from.taskId] = { loading: true };
+    api(`/api/tasks/${encodeURIComponent(from.taskId)}/sessions?metadata=1`)
+      .then((sessions) => { S.forkSources[from.taskId] = { sessions: sessions || {} }; },
+        () => { S.forkSources[from.taskId] = { sessions: {}, unreadable: true }; })
+      .then(redrawModelFaces);
+    return undefined;
+  }
+  if (entry.loading) return undefined;
+  const agent = entry.sessions[from.role || (!role || role === 'agent' || /^agent-\d+$/.test(role) ? 'do' : role)];
+  return agent?.provider ? agent : null;
+}
+// Where a fork comes from, in a few words: its source task's title, or its number.
+function forkSourceName(from) {
+  const task = taskRecord(from.taskId);
+  if (!task) return 'its source';
+  return task.title && task.title.length <= 24 ? task.title : task.num != null ? `#${task.num}` : `${task.title.slice(0, 23)}…`;
+}
+// One line for an agent: "Claude · Opus 5.5", "Claude · Opus 5.5 · from CEO", "Codex’s default".
+function agentRunsText(spec, context) {
+  const runs = agentRuns(spec, context);
+  if (!runs) return 'Default';
+  const from = runs.via === 'fork' ? ` · from ${forkSourceName(runs.from)}` : '';
+  if (!runs.model) return runs.via === 'fork' ? `${harnessLabel(runs.provider)}${from}` : modelLabel(runs.provider, '');
+  return `${harnessLabel(runs.provider)} · ${modelLabel(runs.provider, runs.model)}${from}`;
+}
+// Why a shown model was not named: the face's tooltip.
+function agentRunsTip(runs) {
+  if (runs.via === 'default') return 'Default';
+  if (runs.via === 'login') return `${harnessLabel(runs.provider)}’s default: whichever model its sign-in picks`;
+  if (runs.via === 'fork') return 'The model of the agent it forks';
+  return '';
+}
+// The model field's context: its agent's role, what it inherits, its fork.
+function modelFieldContext(field) {
+  const box = field?.closest?.('.agent-field');
+  if (!box) return {};
+  const parse = (value) => { try { return JSON.parse(value || 'null'); } catch { return null; } };
+  const inherited = parse(box.getAttribute('data-inherit'));
+  const routeDefault = parse(box.closest('[data-agent-default]')?.getAttribute('data-agent-default'));
+  const forking = box.querySelector('.af-resume-enabled')?.checked !== false;
+  const resumeFrom = forking ? parse(box.querySelector('.af-resume-chosen')?.dataset.resume) : null;
+  return { role: box.dataset.agent, roleDefault: inherited?.provider ? inherited : routeDefault?.provider ? routeDefault : null,
+    ...(resumeFrom?.taskId ? { resumeFrom } : {}) };
+}
+// What the field's value runs (`agentRuns`), in its context.
+function modelFieldRuns(spec, context = {}) {
+  if (!spec?.provider) return null;
+  const own = spec.model || !context.resumeFrom ? spec : { ...spec, resumeFrom: context.resumeFrom };
+  return agentRuns(own, context) || { ...spec, via: 'own' };
+}
+// The model field's face: harness, the model it runs (dimmed when not named,
+// with where it comes from), effort. The face lets the pointer through to the
+// input, so the input's title says why (modelFieldTip).
+function modelFaceHtml(spec, context = {}) {
+  const runs = modelFieldRuns(spec, context);
+  if (!runs) return '';
+  const name = runs.model || runs.via !== 'fork' ? modelLabel(runs.provider, runs.model) : '';
+  const from = runs.via === 'fork' ? `<span class="mf-from">${name ? '· ' : ''}from ${esc(forkSourceName(runs.from))}</span>` : '';
+  const effort = spec.effort || runs.effort || '';
+  const shown = { ...runs, effort };
+  return `<span class="mf-harness" data-harness="${esc(runs.provider)}">${esc(harnessLabel(runs.provider))}</span>`
+    + (name ? `<span class="mf-name${runs.via === 'own' ? '' : ' mf-inferred'}">${esc(name)}</span>` : '') + from
+    + (effort ? `<span class="mf-effort${effortTip(shown) ? ' mf-effort-off' : ''}">${esc(effort)}</span>` : '');
+}
+function modelFieldTip(spec, context = {}) {
+  const runs = modelFieldRuns(spec, context);
+  return effortTip(runs?.via === 'own' ? spec : { ...runs, effort: spec?.effort || runs?.effort }) || (runs ? agentRunsTip(runs) : '');
+}
+// Draw a mounted model field's face and tip from its value and context.
+function drawModelFace(field) {
+  const input = modelFieldInput(field);
+  const face = field?.querySelector('.mf-face');
+  if (!input || !face) return;
+  const spec = parseModelRef(input.value);
+  const context = modelFieldContext(field);
+  face.innerHTML = spec?.provider && input.value.trim() ? modelFaceHtml(spec, context) : '';
+  const tip = spec?.provider ? modelFieldTip(spec, context) : '';
+  if (tip) input.title = tip; else input.removeAttribute('title');
+}
+// Redraw every model field (a fork's source was read).
+function redrawModelFaces() {
+  document.querySelectorAll('.model-field').forEach(drawModelFace);
+}
+
 // What the catalog says of a model's effort: its levels, [] when it has no
 // effort setting, undefined when it does not say (a model typed by hand).
 function catalogEffort(provider, model) {
@@ -1770,10 +1887,12 @@ function filterModelRows(rows, query) {
 }
 
 const CHART_ICON = '<svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path d="M2 2v12h12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/><circle cx="6" cy="10" r="1.3" fill="currentColor"/><circle cx="9" cy="6.5" r="1.3" fill="currentColor"/><circle cx="12.5" cy="4.5" r="1.3" fill="currentColor"/><circle cx="11" cy="10.5" r="1.3" fill="currentColor"/></svg>';
-function modelFieldHtml(cls, spec, { placeholder = 'harness:model:effort' } = {}) {
+// `context` (modelFieldContext): what a value naming no model runs on.
+function modelFieldHtml(cls, spec, { placeholder = 'harness:model:effort', context = {} } = {}) {
+  const tip = spec?.provider ? modelFieldTip(spec, context) : '';
   return `<div class="combo model-field">
-    <input class="${esc(cls)}" value="${esc(formatModelRef(spec))}" aria-label="Model" placeholder="${esc(placeholder)}" autocomplete="off" spellcheck="false"${effortTip(spec) ? ` title="${esc(effortTip(spec))}"` : ''} />
-    <div class="mf-face" aria-hidden="true">${spec?.provider ? modelFaceHtml(spec) : ''}</div>
+    <input class="${esc(cls)}" value="${esc(formatModelRef(spec))}" aria-label="Model" placeholder="${esc(placeholder)}" autocomplete="off" spellcheck="false"${tip ? ` title="${esc(tip)}"` : ''} />
+    <div class="mf-face" aria-hidden="true">${spec?.provider ? modelFaceHtml(spec, context) : ''}</div>
     ${S.meta?.modelBenchmarks ? `<button type="button" class="mf-chart" title="Compare models by intelligence, cost and time" aria-label="Compare models">${CHART_ICON}</button>` : ''}
     <button type="button" class="combo-caret" tabindex="-1" aria-label="Show models">▾</button>
     <div class="combo-menu mf-menu" role="listbox" hidden></div>
@@ -1788,10 +1907,7 @@ function setModelField(root, spec) {
   const input = modelFieldInput(root);
   if (!input) return;
   input.value = formatModelRef(spec);
-  // The face lets the pointer through to the input, so the input says why.
-  if (effortTip(spec)) input.title = effortTip(spec); else input.removeAttribute('title');
-  const face = root.querySelector('.mf-face');
-  if (face) face.innerHTML = spec?.provider ? modelFaceHtml(spec) : '';
+  drawModelFace(root.matches?.('.model-field') ? root : root.querySelector('.model-field'));
 }
 function wireModelField(field, { fallbackProvider } = {}) {
   const input = field?.querySelector('input');
@@ -2770,7 +2886,9 @@ function agentBlockHtml(prefix, spec, opts) {
   const body = `
     ${opts.instructions ? `<textarea class="ab-instructions" rows="2" aria-label="Instructions" placeholder="Instructions for this agent (optional)">${esc(agentInstructions(spec?.prompt))}</textarea>` : ''}
     <div class="agent-controls">
-      ${modelFieldHtml('af-ref', { provider, model, effort })}
+      ${modelFieldHtml('af-ref', { provider, model, effort }, { context: { role,
+        roleDefault: inh.provider ? inh : opts.roleDefault?.provider ? opts.roleDefault : null,
+        ...(spec?.resumeFrom?.taskId ? { resumeFrom: spec.resumeFrom } : {}) } })}
       ${opts.extraControls || ''}
     </div>
     ${mcpPickerHtml(spec?.mcpConnections, inh.mcpConnections)}
@@ -3315,8 +3433,9 @@ function wireAudienceCombos(root) {
 }
 // An agent other than the main one: its block carries Instructions and its own
 // Authorization row (inheriting the main agent's until changed).
-const routeAgentBlock = (f, spec, inherited) =>
-  renderAgentField(f, spec, inherited, { instructions: true, authority: { label: 'Agent' } });
+// `roleDefault`: its role's Task default agent, what a spec naming no model runs on.
+const routeAgentBlock = (f, spec, inherited, roleDefault) =>
+  renderAgentField(f, spec, inherited, { instructions: true, authority: { label: 'Agent' }, roleDefault });
 // Human | Agent for a route row. It drives the hidden .cf-kind select beside it,
 // which the forms read and listen to (a click sets it and fires its change).
 function routeKindSegmented(kind, label, tip) {
@@ -3355,7 +3474,7 @@ function cfLayerHtml(f, layer, agentDefault) {
         <button type="button" class="btn sm cf-del" title="Remove this step" aria-label="Remove this step">✕</button>
       </span>
     </div>
-    <div class="cf-agent" ${isAgent ? '' : 'hidden'}>${routeAgentBlock(f, isAgent ? layer : agentDefault, isAgent ? {} : agentDefault)}
+    <div class="cf-agent" ${isAgent ? '' : 'hidden'}>${routeAgentBlock(f, isAgent ? layer : agentDefault, isAgent ? {} : agentDefault, agentDefault)}
       <label class="cf-max-revisions" title="How many times in a row this Reviewer may send the work back before the Review goes to people. Empty: no limit.">Revise limit
         <input type="number" min="0" step="1" class="cf-max-revisions-input" placeholder="∞" value="${isAgent && Number.isInteger(layer.maxRevisions) ? layer.maxRevisions : ''}"></label></div>
   </div>`;
@@ -3438,7 +3557,7 @@ function renderResponderField(f, own, inherited, alt) {
       <select class="cf-kind rf-kind" aria-label="Who responds" hidden><option value="human" ${isAgent ? '' : 'selected'}>Human responds</option><option value="agent" ${isAgent ? 'selected' : ''}>Agent responds</option></select>${routeKindSegmented(route.kind, 'Who responds', 'A person answers the agent’s questions, or an agent does')}
       <div class="cf-human rf-human" ${isAgent ? 'hidden' : ''}>${audienceComboHtml('cf-audience rf-audience', audience, 'Who responds')}</div>
     </div>
-    <div class="cf-agent rf-agent" ${isAgent ? '' : 'hidden'}>${routeAgentBlock(f, isAgent ? route : agentDefault, isAgent ? {} : agentDefault)}</div>
+    <div class="cf-agent rf-agent" ${isAgent ? '' : 'hidden'}>${routeAgentBlock(f, isAgent ? route : agentDefault, isAgent ? {} : agentDefault, agentDefault)}</div>
   </div>`;
 }
 function readResponder(box) {
@@ -21575,7 +21694,10 @@ function paramsSection(v) {
     const own = drafted ? editDraft.values[f.name] ?? '' : paramCurrentValue(f, v, rec);
     // What the run has: its recorded value, the controls' starting point.
     const ran = paramEffective(v, f.name);
-    const inherited = drafted ? undefined : ran && 'value' in ran ? ran.value : inheritedAll[f.name];
+    const base = drafted ? undefined : ran && 'value' in ran ? ran.value : inheritedAll[f.name];
+    // A route's agent naming no model runs on its role's Task default (agentDefault).
+    const routeDefault = (f.type === 'confirmer' || f.type === 'responder') && inheritedAll[f.name]?.agentDefault;
+    const inherited = routeDefault && base && typeof base === 'object' && !base.agentDefault ? { ...base, agentDefault: routeDefault } : base;
     // Every agent is the same block as in the task form — interactive when
     // editable, its controls disabled when frozen. The main agent's row also
     // holds the task's own (separately editable) authorization.
@@ -21778,7 +21900,10 @@ function paramCurrentValue(f, v, rec) {
 // keep their tokens (@creator), as everywhere else they are written.
 function displayParam(f, val) {
   if (val === undefined || val === null || val === '') return 'Default';
-  const agent = (spec) => spec?.provider ? `${harnessLabel(spec.provider)} · ${modelLabel(spec.provider, spec.model)}` : 'Default';
+  // What each agent runs (agentRuns), against its role's Task default.
+  const shown = S.paramDefaults?.[f.name];
+  const roleDefault = f.type === 'agent' ? shown : shown?.agentDefault;
+  const agent = (spec) => spec?.provider || spec?.resumeFrom || roleDefault?.provider ? agentRunsText(spec, { role: f.role || f.name, roleDefault }) : 'Default';
   if (f.type === 'agent') return agent(val);
   if (f.type === 'computer') return computerSummary(val);
   if (f.type === 'confirmer') {

@@ -44,6 +44,18 @@ export function forkedAgent(ran: Partial<AgentSpec> | undefined, configured: Par
 }
 export type AgentChoice = Pick<AgentSpec, 'provider'> & Partial<Pick<AgentSpec, 'model' | 'effort'>>;
 
+/** A fork that names no model runs on its source's (`source`, `forkedAgent`):
+ * its harness too when it names none, and its effort when it names none. A
+ * model belongs to its harness, so a fork that names another harness keeps
+ * only what it names, and resolves the rest as any agent does (its role's
+ * Task default, else the harness's). Undefined `source`: the spec as it is.
+ * Mirrors `agentRuns` in web/app.js. */
+export function inheritForkAgent<T extends Partial<AgentSpec>>(spec: T, source: AgentChoice | undefined): T {
+  if (spec.model || !source?.provider || (spec.provider && spec.provider !== source.provider)) return spec;
+  return { ...spec, provider: source.provider, ...(source.model ? { model: source.model } : {}),
+    ...(!spec.effort && source.effort ? { effort: source.effort } : {}) };
+}
+
 /** Where a fork at a message ("Fork from here") leaves its source. */
 export interface ForkCut {
   /** What the forked agent remembers, in order. */
