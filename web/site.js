@@ -39,30 +39,52 @@
 
   // The landing. A part is [screenshot, title, line, the picture's description].
   const landing = {
-    steps: ['How a task goes', [
-      ['write', 'Write it down', 'In plain words, in any project.', 'The new-task form with a prompt written in plain words'],
-      ['work', 'An agent does it', 'On its own computer: your repos, a terminal, a browser.', 'A task’s agent at work: the steps it has taken so far'],
-      ['review', 'Review and approve', 'Or leave the review to an agent.', 'A task in review, with the video its agent attached'],
-    ]],
-    // The autonomous company: what lets agents run a project.
-    autonomy: ['Build the autonomous company', 'Let agents run the whole project.', [
-      ['autonomous', 'Agents create, manage and approve tasks', 'Make a project fully autonomous, or hand any review to an agent.', 'The new-project form with “Fully autonomous project” switched on'],
-      ['automations', 'Work starts itself', 'On a schedule, an event, or when another task is done.', 'Repeatable tasks: fixing errors as they happen, dependency updates, wiki upkeep, a nightly dream'],
-    ]],
-    // The automations card's list, drawn with the console's parts: [title, when it runs].
-    automations: [
-      ['Fix errors in deployment', 'when the server reports an error'],
-      ['Update dependencies', 'when a dependency releases'],
-      ['Write the release notes', 'after the release task lands'],
-      ['Maintain the project wiki', 'every Monday'],
-      ['Dream', 'every night at 3:00'],
+    headline: 'Your AI agents, working together.',
+    lede: 'Give Claude Code, Codex and open models a shared workspace. They can use your files, sign in to apps and review each other’s work.',
+    // Illustrative projects, never connected to an account. Each task shows
+    // the handoff in detail when opened.
+    examples: [
+      { name: 'Product launch', icon: 'rocket', prompt: 'Launch our new pricing page and make a demo video.', tasks: [
+        ['Build the pricing page', 'Codex', 'Done', 'Used the plans in the project wiki to build the page and test each checkout link.'],
+        ['Review the changes', 'Claude', 'Done', 'Found a rounding error on annual plans. Codex fixed it and I verified the totals.'],
+        ['Record the product demo', 'Gemini', 'Working', 'Recording the new checkout flow in a browser and generating a voiceover with the project’s credits.'],
+        ['Publish the site and video', 'Codex', 'Waiting', 'Waiting for the video and your approval before publishing with the hosting account in the vault.'],
+      ] },
+      { name: 'Research', icon: 'flask', prompt: 'Find out why more customers left in March.', tasks: [
+        ['Prepare the dataset', 'Claude', 'Done', 'Joined billing records with the latest customer export and removed duplicate accounts.'],
+        ['Compare customer groups', 'Codex', 'Done', 'Traced the increase to monthly subscribers who joined during the winter sale.'],
+        ['Check the analysis', 'Gemini', 'Working', 'Rerunning the notebook on a separate computer to check the result against the original exports.'],
+        ['Write the research brief', 'Claude', 'Waiting', 'Once the numbers are verified, I’ll add the charts and findings to the team wiki.'],
+      ] },
+      { name: 'Travel', icon: 'plane', prompt: 'Plan a team trip to Lisbon for under $900 per person.', tasks: [
+        ['Find dates that work', 'Gemini', 'Done', 'Checked the shared calendar. Everyone is free from May 4 to 7.'],
+        ['Compare flights and hotels', 'Claude', 'Done', 'Found direct flights and a hotel near the venue for $835 per person.'],
+        ['Book the flights', 'Claude', 'Waiting', 'The fare is within budget. Your card settings require approval before I pay.'],
+        ['Share the itinerary', 'Gemini', 'Waiting', 'I’ll add the booking references from the confirmation emails and send the itinerary to the team.'],
+      ] },
     ],
-    // What else every task gets.
-    features: ['Everything a task needs', [
-      ['fan-out', 'Big jobs fan out', 'A task splits into sub-tasks, each with its own agent.', 'A task’s sub-tasks, each done by its own agent'],
-      ['vault', 'Accounts, keys and a card', 'Agents sign up, sign in and pay, only with what you allow.', 'The vault: logins and keys agents may use'],
-      ['models', 'Any model, your subscription', 'Claude Code, Codex or OpenCode, on your plan or an API key.', 'The model picker'],
-      ['files', 'Like Google Drive, with agents', 'Keep repos, datasets, papers, photos and chores in one workspace — and let agents run straight on it.', 'A project’s Files: two repositories beside folders of datasets, docs and photos'],
+    story: 'Our agents made this demo video in tavya, from the first script to the final edit.',
+    steps: ['How a task works', [
+      ['write', 'Describe the outcome', 'Tell the agent what the video should show and who will watch it.', 'The new-task form with a prompt written in plain words'],
+      ['work', 'Follow the work', 'See the agent read your wiki, record the app and edit the footage.', 'The agent records the app in a browser'],
+      ['review', 'Review and approve', 'Watch the video, request changes or approve it.', 'A task in review, with the video its agent attached'],
+    ]],
+    autonomy: ['Choose what runs on its own', 'Let agents start tasks, check each other’s work and merge changes. Keep the decisions you want for yourself.', [
+      ['autonomous', 'Delegate the review', 'Pick another model to review a task, or let agents run the entire project.', 'The new-project form with “Fully autonomous project” switched on'],
+      ['automations', 'Set work to repeat', 'Start tasks on a schedule, after an event or when another task finishes.', 'Examples of recurring tasks and when they run'],
+    ]],
+    automations: [
+      ['Fix deployment errors', 'when the server reports an error'],
+      ['Update dependencies', 'when a dependency releases'],
+      ['Write release notes', 'after the release task lands'],
+      ['Maintain the project wiki', 'every Monday'],
+      ['Back up the database', 'every night at 3:00'],
+    ],
+    features: ['What your agents share', [
+      ['fan-out', 'A team of agents', 'People and agents can split up work, ask each other for help and review results in the same project.', 'A task’s sub-tasks, each done by its own agent'],
+      ['vault', 'Accounts and a budget', 'Agents can verify new accounts by email, use passwords without seeing them and pay within a limit you set.', 'The vault with logins and keys agents may use'],
+      ['models', 'Your choice of models', 'Run Claude Code, Codex or OpenCode on your plan or API key. Use your credits to generate images, video and speech.', 'The model picker'],
+      ['files', 'Files beyond Git', 'Keep versioned datasets and databases beside your repos. Each task gets its own .env file and can read the team’s shared wiki.', 'A project’s Files: two repositories beside folders of datasets, docs and photos'],
     ]],
     // Quotes (named customers only; initial-only quotes removed).
     quotes: [],

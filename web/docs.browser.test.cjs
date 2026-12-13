@@ -203,6 +203,7 @@ const site = globalThis.KarmaxSite;
     if (shots) await phone.page.screenshot({ path: path.join(shots, 'docs-phone.png'), fullPage: false });
     assert.deepEqual(phone.errors, []);
     await phone.page.goto('http://console.test/');
+    await phone.page.locator('#lp-sound').click();
     await phone.page.locator('#lp-film').waitFor();
     assert.equal(await phone.page.locator('#lp-film').getAttribute('src'), '/media/tavya-launch-portrait.mp4');
     assert.equal(await phone.page.locator('#lp-sound small').textContent(), '1:33');

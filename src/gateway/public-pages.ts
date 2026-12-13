@@ -54,7 +54,7 @@ export type PublicRoute =
   | { kind: 'console' };
 
 /** The tagline the landing and its title share. */
-export const LANDING_TAGLINE = 'the best agent workspace for all your work';
+export const LANDING_TAGLINE = 'your AI agents, working together';
 
 const DEFAULT_DOC = 'getting-started';
 
@@ -113,6 +113,10 @@ export interface Site {
   /** tavya's ideas in plain words: the console's ⓘ tips, /docs/glossary and `tavya glossary` say these. */
   glossary: Array<{ id: string; term: string; tip: string; group: string; also?: string }>;
   landing: {
+    headline: string;
+    story: string;
+    lede: string;
+    examples: Array<{ name: string; prompt: string; tasks: Array<[string, string, string, string]> }>;
     steps: [string, LandingPart[]];
     autonomy: [string, string, LandingPart[]];
     automations: Array<[string, string]>;
@@ -243,10 +247,14 @@ function landingBody(ctx: PublicPageContext, description: string): string {
 <tbody>${compare.groups.map(([group, rows]) => `<tr><th colspan="${colSpan}">${esc(group)}</th></tr>${rows.map(([label, values]) => `<tr><th>${esc(label)}</th>${compare.products.map((product) => `<td>${cell(values[product.id])}</td>`).join('')}</tr>`).join('')}`).join('')}</tbody></table>
 <p>As of ${esc(compare.asOf)}. <a href="/compare">The comparison in full</a></p>` : '';
   const answers = landingAnswers(ctx);
-  return `<h1>The best agent workspace for all your work.</h1>
+  return `<h1>${esc(landing.headline)}</h1>
 <p>${esc(description)}</p>
 <p><a href="/media/tavya-launch.mp4">Watch the launch film (1:33)</a></p>
+<h2>Example projects</h2>
+${landing.examples.map(({ name, prompt, tasks }) => `<h3>${esc(name)}</h3><p>${esc(prompt)}</p>
+<ul>${tasks.map(([title, agent]) => `<li>${esc(title)} · ${esc(agent)}</li>`).join('')}</ul>`).join('\n')}
 <h2>${esc(stepsTitle)}</h2>
+<p>${esc(landing.story)}</p>
 ${parts(steps)}
 <h2>${esc(autonomyTitle)}</h2>
 <p>${esc(autonomyLine)}</p>
@@ -271,7 +279,7 @@ function landingAnswers(ctx: PublicPageContext): Array<[string, string]> {
 function page(ctx: PublicPageContext, pathname: string): PublicPage | 'not-found' | undefined {
   const site = ctx.siteName;
   if (pathname === '/') {
-    const description = `The best agent workspace for all your work. ${site} gives each task its own agent and computer, with your files, accounts and budget.`;
+    const description = publicSite(ctx.staticDir).landing.lede;
     const offers = ctx.launch.pricingCatalog.map((plan) => ({ '@type': 'Offer', name: plan.name,
       price: (plan.monthlyBasePriceCents / 100).toFixed(2), priceCurrency: plan.currency.toUpperCase(), url: `${ctx.origin}/pricing` }));
     // Who makes it and where else it lives: what tells this tavya from the other things of that name.

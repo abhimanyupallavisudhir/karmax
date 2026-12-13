@@ -40300,7 +40300,7 @@ function openPublicAuth(path, render) {
 
 // ── public landing ───────────────────────────────────────────────────────────
 // The landing wears the console's look (light or dark, default or classic), like
-// Docs and Pricing: the launch film, then how a task goes, then what surrounds it, each pictured by a screenshot of the console in the
+// Docs and Pricing. The examples are followed by screenshots of the console in the
 // visitor's look (web/media/landing/<name>-light|dark.webp, design/landing-v3).
 // The film is one timeline in two cuts (design/launch-video/workspace): landscape, and portrait for a phone held upright.
 const LANDING_FILM = { length: '1:33', upright: '(max-width: 640px)',
@@ -40340,19 +40340,58 @@ function renderCompareTable({ full = false, cornerTag = 'td', brand = siteNameMa
   </table>`;
 }
 
+// The paths fan out from the project, following the woven strands of the mark.
+function landingThreads() {
+  const strand = (path, color, count) => `<g stroke="${color}">${Array.from({ length: count }, (_, i) =>
+    `<path d="${path(i / (count - 1))}"/>`).join('')}</g>`;
+  return `<svg class="lp-threads" viewBox="0 0 1440 660" preserveAspectRatio="none" aria-hidden="true" fill="none">
+    ${strand(t => `M-10 ${116 + 230*t} C210 ${165 - 35*t} 203 ${540 + 180*t} 700 526 S1210 ${98 + 348*t} 1450 ${256 - 180*t}`, '#8683ef', 42)}
+    ${strand(t => `M-10 ${286 + 250*t} C180 ${560 - 470*t} 301 ${236 + 335*t} 709 519 S1210 ${375 - 322*t} 1450 ${438 - 154*t}`, '#aea1ff', 40)}
+    ${strand(t => `M-10 ${445 - 125*t} C181 ${324 + 235*t} 355 ${562 - 134*t} 698 523 S1240 ${175 + 227*t} 1450 ${285 + 73*t}`, '#f5ae55', 18)}
+  </svg>`;
+}
+
+function landingExamples(examples) {
+  const icons = {
+    rocket: 'M6 14c3-7 8-11 15-11 0 7-4 12-11 15z M8 10H4l-2 4h4m8 2v4l-4 2v-4 M6 18l-3 3 M16 8a1 1 0 1 1-2 0 1 1 0 1 1 2 0',
+    flask: 'M9 3h6m-5 0v7l-6 9q-1 2 2 2h12q3 0 2-2l-6-9V3 M8 14h8',
+    plane: 'M2 10 22 2l-8 20-3-9z M11 13 22 2',
+  };
+  const agentIcon = (agent) => agent === 'Gemini'
+    ? '<span class="lp-star" aria-hidden="true"></span>'
+    : `<img src="/media/landing/${agent === 'Claude' ? 'claude' : 'openai'}.svg" width="18" height="18" alt="">`;
+  return `<section class="lp-demo" aria-label="Example projects">
+    <div class="lp-projects">${examples.map(({ name, icon }, i) => `
+      <button type="button" aria-pressed="${!i}" aria-controls="lp-project-${i}">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="${icons[icon]}"/></svg>${esc(name)}
+      </button>`).join('')}
+      <span>Example projects</span>
+    </div>
+    ${examples.map(({ prompt, tasks }, i) => `
+      <div class="lp-project" id="lp-project-${i}"${i ? ' hidden' : ''}>
+        <p class="lp-prompt">${esc(prompt)}</p>
+        ${tasks.map(([title, agent, status, detail]) => `
+          <details>
+            <summary><span class="lp-state" data-status="${status}">${status}</span>
+              <b>${esc(title)}</b><span class="lp-agent">${agentIcon(agent)}${esc(agent)}</span>
+            </summary>
+            <p>${esc(detail)}</p>
+          </details>`).join('')}
+      </div>`).join('')}
+  </section>`;
+}
+
 function renderLanding() {
   const site = siteNameMarkup();
   const { landing, compare, source } = globalThis.KarmaxSite;
-  const film = landingFilmCut();
   const [stepsTitle, steps] = landing.steps;
   const [autonomyTitle, autonomyLine, autonomy] = landing.autonomy;
   const [featuresTitle, features] = landing.features;
-  // A heading whose last words are the point: "Build the *autonomous company*".
-  const pointed = (title, words) => esc(title).replace(new RegExp(`${words}$`), `<em>${words}</em>`);
   // A screenshot in the visitor's look: the light and dark one, CSS shows one.
   const shot = (name, alt) => {
     const [width, height] = LANDING_SHOT_SIZES[name];
-    return ['light', 'dark'].map((look) => `<img class="lp-${look}" src="/media/landing/${name}-${look}.webp" alt="${look === 'light' ? esc(alt) : ''}"${look === 'dark' ? ' aria-hidden="true"' : ''} width="${width}" height="${height}" style="--w:${width}" loading="lazy" decoding="async">`).join('');
+    const images = ['light', 'dark'].map((look) => `<img class="lp-${look}" src="/media/landing/${name}-${look}.webp" alt="${look === 'light' ? esc(alt) : ''}"${look === 'dark' ? ' aria-hidden="true"' : ''} width="${width}" height="${height}" style="--w:${width}" loading="lazy" decoding="async">`).join('');
+    return `<button class="lp-enlarge" type="button" aria-label="Enlarge screenshot — ${esc(alt)}" aria-haspopup="dialog">${images}</button>`;
   };
   const automations = () => `<ul class="lp-automations">${landing.automations.map(([title, when]) => `<li><b>${esc(title)}</b><i>Repeatable</i><span>${esc(when)}</span></li>`).join('')}</ul>`;
   const comparison = compare.groups.length ? `<section class="lp-compare" aria-labelledby="lp-compare-title">
@@ -40364,13 +40403,12 @@ function renderLanding() {
   const trial = S.launch?.trial && (S.launch.managedCompute || []).length ? { trialCredit: formatCatalogPrice(Number(S.launch.trial.creditMicros) / 10_000), trialDays: String(S.launch.trial.days) } : {};
   const answer = (markdown) => renderMarkdown(markdown).replace(/<a href="(\/[^"]*)"[^>]*>/g, (_, href) => `<a href="${href}"${PUBLIC_PATH.test(href) ? ' data-public' : ''}>`);
   const answers = globalThis.KarmaxSite.answers(trial);
-  const heroMeta = ['Open source (AGPL)', 'Claude Code, Codex & OpenCode',
-    ...(trial.trialCredit ? [`${trial.trialCredit} free credits for ${trial.trialDays} days, no card needed`] : [])].join(' · ');
+  const heroMeta = trial.trialCredit ? ` · ${trial.trialCredit} free credits for ${trial.trialDays} days · No card needed` : '';
   const play = '<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M6.5 4.6v10.8a.6.6 0 0 0 .9.5l8.6-5.4a.6.6 0 0 0 0-1L7.4 4.1a.6.6 0 0 0-.9.5z"/></svg>';
   const menuIcon = '<svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M3.5 6h13M3.5 10h13M3.5 14h13"/></svg>';
   installPublicLinks();
   document.body.classList.add('landing-active');
-  document.title = `${siteName()} — the best agent workspace for all your work`;
+  document.title = `${siteName()} — your AI agents, working together`;
   $('#app').innerHTML = `<div class="landing-page">
     <a class="landing-skip" href="#landing-main">Skip to content</a>
     <header class="landing-nav" aria-label="Primary navigation"><div class="landing-nav-inner">
@@ -40379,7 +40417,8 @@ function renderLanding() {
         <a href="/docs" class="landing-text-link">Docs</a>
         <a href="/pricing" class="landing-text-link">Pricing</a>
         <a href="/download" class="landing-text-link">Download</a>
-        <a href="${source}" class="landing-text-link">GitHub</a>
+        <a href="/compare" class="landing-text-link" data-public>Compare</a>
+        <a href="${source}" class="landing-text-link">${githubMark()}GitHub</a>
         <a class="landing-sign-in" id="landing-sign-in" href="/login">Sign in</a>
         <a class="landing-start" id="landing-start" href="/signup">Get started</a>
         <details class="landing-menu">
@@ -40397,28 +40436,36 @@ function renderLanding() {
 
     <main id="landing-main">
       <section class="lp-hero" aria-labelledby="landing-title">
-        <h1 id="landing-title">The <em>best</em> agent workspace for all your work.</h1>
-        <p class="lp-lede">Any model on its own computer — across your code, files, accounts and budget.</p>
+        ${landingThreads()}
+        <h1 id="landing-title">${esc(landing.headline).replace('together.', '<em>together.</em>')}</h1>
+        <p class="lp-lede">${esc(landing.lede)}</p>
         <div class="lp-actions">
-          <a class="landing-start lp-large" id="landing-hero-start" href="/signup">Get started</a>
+          <a class="landing-start lp-large" id="landing-hero-start" href="/signup">Get started<svg aria-hidden="true" width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10h14m-6-6 6 6-6 6"/></svg></a>
+          <button type="button" class="lp-ghost lp-large lp-play" id="lp-sound" aria-haspopup="dialog">${play}Watch demo <small>${LANDING_FILM.length}</small></button>
         </div>
-        <p class="lp-meta">${esc(heroMeta)}</p>
-        <figure class="lp-film">
-          <video id="lp-film" src="${film.src}" poster="${film.poster}" width="${film.width}" height="${film.height}" muted loop playsinline disableremoteplayback preload="metadata"
-            aria-label="${site}’s launch film, ${LANDING_FILM.length}"></video>
-          <button class="lp-sound" id="lp-sound" type="button">${play}Watch with sound <small>${LANDING_FILM.length}</small></button>
-        </figure>
+        <p class="lp-meta"><a href="${source}">Open source</a>${esc(heroMeta)}</p>
+        ${landingExamples(landing.examples)}
+        <dialog class="lp-dialog lp-film" aria-label="${site} demo">
+          <button type="button" aria-label="Close video">×</button>
+          <video id="lp-film" controls playsinline disableremoteplayback preload="none" aria-label="${site}’s launch film, ${LANDING_FILM.length}"></video>
+        </dialog>
       </section>
 
       <section class="lp-steps" aria-labelledby="lp-steps-title">
         <h2 id="lp-steps-title">${esc(stepsTitle)}</h2>
+        <p class="lp-story">${esc(landing.story)}</p>
         <ol>${steps.map(([name, title, line, alt]) => `
           <li class="lp-step"><h3>${esc(title)}</h3><p>${esc(line)}</p><figure class="lp-shot">${shot(name, alt)}</figure></li>`).join('')}
         </ol>
+        <button type="button" class="lp-play lp-ghost" aria-haspopup="dialog">${play}Watch the finished video</button>
+        <dialog class="lp-dialog lp-zoom" aria-label="Screenshot">
+          <button type="button" aria-label="Close screenshot">×</button>
+          <div><img alt=""></div>
+        </dialog>
       </section>
 
       <section class="lp-auto" aria-labelledby="lp-auto-title">
-        <h2 id="lp-auto-title">${pointed(autonomyTitle, 'autonomous company')}</h2>
+        <h2 id="lp-auto-title">${esc(autonomyTitle)}</h2>
         <p class="lp-auto-lede">${esc(autonomyLine)}</p>
         <div class="lp-auto-grid">${autonomy.map(([name, title, line, alt]) => `
           <article class="lp-auto-card"><h3>${esc(title)}</h3><p>${esc(line)}</p><figure class="lp-shot"${name === 'automations' ? ` aria-label="${esc(alt)}"` : ''}>${name === 'automations' ? automations() : shot(name, alt)}</figure></article>`).join('')}
@@ -40464,41 +40511,60 @@ function renderLanding() {
   const signUp = () => openPublicAuth('/signup', renderSignup);
   $('#landing-sign-in')?.addEventListener('click', plainClick(signIn));
   ['landing-start', 'landing-hero-start', 'landing-final-start'].forEach((id) => $(`#${id}`)?.addEventListener('click', plainClick(signUp)));
+  const projects = document.querySelectorAll('.lp-projects button');
+  projects.forEach((button) => button.addEventListener('click', () => {
+    for (const project of projects) {
+      project.setAttribute('aria-pressed', String(project === button));
+      document.getElementById(project.getAttribute('aria-controls')).hidden = project !== button;
+    }
+  }));
+  for (const dialog of document.querySelectorAll('.lp-dialog')) {
+    dialog.querySelector('button').addEventListener('click', () => dialog.close());
+    dialog.addEventListener('click', (event) => {
+      if (event.target === dialog) dialog.close();
+    });
+  }
+  const zoom = $('.lp-zoom');
+  for (const button of document.querySelectorAll('.lp-enlarge')) {
+    button.addEventListener('click', () => {
+      const shot = [...button.querySelectorAll('img')].find((image) => image.offsetWidth);
+      const image = zoom.querySelector('img');
+      image.src = shot.src;
+      image.alt = button.querySelector('.lp-light').alt;
+      image.width = Number(shot.getAttribute('width'));
+      zoom.showModal();
+      image.parentElement.scrollTo(0, 0);
+    });
+  }
   wireLandingFilm();
   window.onpopstate = () => boot();
 }
 
-// The film plays silently, looping, while it is on screen (never with reduced
-// motion); "Watch with sound" starts it from the top with sound and controls.
-// Turning the phone changes the cut, at the moment the film had reached.
+// Only load a film when requested. Both cuts follow the same timeline.
 function wireLandingFilm() {
+  const dialog = $('.lp-film');
   const film = $('#lp-film');
-  const sound = $('#lp-sound');
-  if (!film || !sound) return;
-  let watching = false;
   const upright = matchMedia(LANDING_FILM.upright);
-  upright.addEventListener('change', function turned() {
-    if (!film.isConnected) return upright.removeEventListener('change', turned);
+  function turned() {
+    if (!dialog.open) return;
     const { currentTime, paused } = film;
     Object.assign(film, landingFilmCut());
     film.addEventListener('loadedmetadata', () => {
       film.currentTime = currentTime;
-      if (!paused) film.play().catch(() => {});
+      if (!paused && dialog.open) film.play().catch(() => {});
     }, { once: true });
-  });
-  if (!matchMedia('(prefers-reduced-motion: reduce)').matches && 'IntersectionObserver' in window) {
-    new IntersectionObserver(([entry]) => {
-      if (watching) return;
-      if (entry.isIntersecting) film.play().catch(() => {});
-      else film.pause();
-    }, { threshold: 0.35 }).observe(film);
   }
-  sound.addEventListener('click', () => {
-    watching = true;
-    Object.assign(film, { muted: false, loop: false, controls: true, currentTime: 0 });
+  const watch = () => {
+    dialog.showModal();
+    if (!film.hasAttribute('src')) Object.assign(film, landingFilmCut());
+    else if (film.getAttribute('src') !== landingFilmCut().src) turned();
+    upright.addEventListener('change', turned);
     film.play().catch(() => {});
-    sound.hidden = true;
-    film.focus({ preventScroll: true });
+  };
+  for (const play of document.querySelectorAll('.lp-play')) play.addEventListener('click', watch);
+  dialog.addEventListener('close', () => {
+    film.pause();
+    upright.removeEventListener('change', turned);
   });
 }
 

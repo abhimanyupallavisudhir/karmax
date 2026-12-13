@@ -3,8 +3,8 @@
 `../ESCALATION-BRIEF.md`'s film: "Congratulations, you just built tavya.io". It starts from the simplest
 premise (give an AI a computer and a browser) and climbs eight steps, each one a wall that existing
 tools stop at, until the only thing left to say is the name. The voice tells the story and times the
-picture. Each step also has a short headline, so the film works muted (the landing autoplays it
-muted). Look and parts are the workspace cut's (`../workspace`: dark stage, Inter, headlines whose
+picture. Each step also has a short headline, so the film also works
+muted. Look and parts are the workspace cut's (`../workspace`: dark stage, Inter, headlines whose
 words arrive one by one with a gold phrase, a browser window with a camera); console screens come
 from the same clone. 60 fps, 1920×1080 and 1080×1350.
 

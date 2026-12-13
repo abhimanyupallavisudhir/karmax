@@ -18,12 +18,16 @@ const browser = await chromium.launch();
 try {
   const page = await browser.newPage({ viewport: { width: 1200, height: 630 }, colorScheme: 'dark' });
   await page.goto(`http://localhost:${port}/`);
-  await page.addStyleTag({ content: '.landing-nav-actions { display: none !important; }' });
-  await page.evaluate(() => {
-    const host = document.querySelector('.product-browserbar span');
-    if (host) host.textContent = 'tavya.io / tavya';
-  });
-  await page.waitForTimeout(6000); // every task in the hero lands
+  await page.waitForSelector('#landing-title');
+  await page.addStyleTag({ content: `
+    .landing-nav-actions, .lp-demo, .lp-hero .lp-actions, .lp-meta { display: none !important; }
+    .landing-nav { position: absolute; top: 92px; width: 100%; background: transparent; border: none; backdrop-filter: none; }
+    .landing-nav-inner { justify-content: center; }
+    .landing-brand span::after { content: '.io'; }
+    .lp-hero { height: 630px; padding-top: 190px; }
+    .lp-threads { top: 60px; }
+  ` });
+  await page.evaluate(() => document.fonts.ready);
   await page.screenshot({ path: path.join(root, 'web/social-card.png') });
 } finally {
   await browser.close();

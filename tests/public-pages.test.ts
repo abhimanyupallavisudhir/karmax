@@ -71,19 +71,23 @@ describe('public pages for search engines and link previews (hosted)', () => {
     const app = data['@graph'].find((node: { '@type': string }) => node['@type'] === 'SoftwareApplication');
     expect(app.offers.map((offer: { name: string; price: string }) => `${offer.name} ${offer.price}`)).toEqual(['Free 0.00', 'Individual 9.00', 'Team 19.00']);
     // Readers that run no script get the content and a link to every public page.
-    expect(page.body).toMatch(/<div id="app"><div class="prerendered">[\s\S]*<h1>The best agent workspace for all your work\.<\/h1>/);
+    expect(page.body).toMatch(/<div id="app"><div class="prerendered">[\s\S]*<h1>Your AI agents, working together\.<\/h1>/);
     expect(page.body).toContain('<a href="/media/tavya-launch.mp4">Watch the launch film (1:33)</a>');
-    expect(page.body).toContain('<h2>How a task goes</h2>');
-    expect(page.body).toContain('<li><b>Review and approve</b>: Or leave the review to an agent.</li>');
-    expect(page.body).toContain('<h2>Build the autonomous company</h2>');
-    expect(page.body).toContain('<li>Dream, every night at 3:00</li>');
+    expect(page.body).toContain('<h2>How a task works</h2>');
+    expect(page.body).toContain('<li><b>Review and approve</b>: Watch the video, request changes or approve it.</li>');
+    expect(page.body).toContain('<h2>Choose what runs on its own</h2>');
+    expect(page.body).toContain('<li>Back up the database, every night at 3:00</li>');
     expect(page.body).not.toContain('no one has a moat');
     // Who makes it and where else it lives tell this tavya from the others of that name.
     const organization = data['@graph'].find((node: { '@type': string }) => node['@type'] === 'Organization');
     expect(organization.sameAs).toEqual(expect.arrayContaining(['https://github.com/abhimanyupallavisudhir/karmax', 'https://www.npmjs.com/package/@tavya/cli']));
-    expect(organization.description).toContain('gives each task its own agent and computer');
+    expect(organization.description).toContain('Claude Code, Codex');
+    expect(page.body).toContain('Example projects');
     // Inter downloads with the page, so the landing never paints a fallback face first.
     expect(page.body).toContain('<link rel="preload" href="/fonts/inter/InterVariable.woff2" as="font" type="font/woff2" crossorigin />');
+    for (const icon of ['claude', 'openai']) {
+      expect((await get(`/media/landing/${icon}.svg`)).headers['content-type']).toContain('image/svg+xml');
+    }
     for (const cut of ['/media/tavya-launch.mp4', '/media/tavya-launch-portrait.mp4']) {
       const film = await get(cut);
       expect([film.status, film.headers['content-type'], film.headers['accept-ranges']]).toEqual([200, 'video/mp4', 'bytes']);

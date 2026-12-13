@@ -23,7 +23,7 @@ describe('public landing page', () => {
   it('names the installation in its title, header, film and footer', async () => {
     const ui = await landing();
     const { page } = ui;
-    expect(await page.title()).toBe('tavya — the best agent workspace for all your work');
+    expect(await page.title()).toBe('tavya — your AI agents, working together');
     expect(await page.locator('.landing-nav .landing-brand span').textContent()).toBe('tavya');
     expect(await page.locator('#lp-film').getAttribute('aria-label')).toBe('tavya’s launch film, 1:33');
     expect((await page.locator('.lp-end .landing-start').innerText()).replace(/\s+/g, ' ')).toBe('Get started with tavya');
@@ -92,28 +92,46 @@ describe('public landing page', () => {
     await ui.close();
   });
 
-  it('opens on its line, then the launch film, playing silently on the first screen', async () => {
+  it('lets visitors explore project examples and inspect the handoff between agents', async () => {
+    for (const width of [1280, 360]) {
+      const ui = await landing({ viewport: { width, height: 840 } });
+      const demo = ui.page.getByRole('region', { name: 'Example projects' });
+      expect(await demo.locator('summary:visible').count()).toBe(4);
+      await demo.locator('summary:visible').first().click();
+      expect(await demo.locator('details[open] p').innerText()).toContain('wiki');
+      await demo.getByRole('button', { name: 'Travel' }).click();
+      expect(await demo.getByRole('button', { pressed: true }).innerText()).toBe('Travel');
+      expect(await demo.locator('summary:visible').allInnerTexts()).toEqual(expect.arrayContaining([expect.stringMatching(/flight/)]));
+      await demo.getByRole('button', { name: 'Research' }).press('Enter');
+      expect(await demo.innerText()).toContain('dataset');
+      expect(ui.calls).toEqual([]);
+      expect(ui.errors).toEqual([]);
+      await ui.close();
+    }
+  });
+
+  it('opens the launch film with sound on demand and pauses it on dismissal', async () => {
     const ui = await landing({ viewport: { width: 1440, height: 900 } });
     const { page } = ui;
-    expect(await page.locator('#landing-title').innerText()).toBe('The best agent workspace for all your work.');
-    expect(await page.locator('#landing-title em').innerText()).toBe('best');
-    expect(await page.locator('.lp-lede').innerText()).toBe('Any model on its own computer — across your code, files, accounts and budget.');
+    expect(await page.locator('#landing-title').innerText()).toBe('Your AI agents, working together.');
+    expect(await page.locator('#landing-title em').innerText()).toBe('together.');
+    expect(await page.locator('.lp-lede').innerText()).toMatch(/Claude Code, Codex.*review/);
     expect(await page.locator('.lp-hero .landing-start').innerText()).toBe('Get started');
+    expect(await page.getByRole('dialog').count()).toBe(0);
+    expect(await page.locator('#lp-film').getAttribute('src')).toBeNull();
+    await page.locator('#lp-sound').click();
+    expect(await page.getByRole('dialog').isVisible()).toBe(true);
     const film = page.locator('#lp-film');
     expect(await film.getAttribute('src')).toBe('/media/tavya-launch.mp4');
     expect(await film.getAttribute('poster')).toBe('/media/tavya-launch-poster.jpg');
-    expect(await film.evaluate((video: any) => ({ muted: video.muted, loop: video.loop, inline: video.playsInline, controls: video.controls })))
-      .toEqual({ muted: true, loop: true, inline: true, controls: false });
-    // It is the hero's picture: right under the line and its button, starting on the first screen.
-    const order = await page.evaluate(() => [...document.querySelectorAll('#landing-title, .lp-hero .landing-start, #lp-film, .lp-steps')].map((el) => el.id || el.className.split(' ')[0]));
-    expect(order).toEqual(['landing-title', 'landing-hero-start', 'lp-film', 'lp-steps']);
-    expect((await film.boundingBox())!.y).toBeLessThan(900 * 0.75);
-    expect(await page.locator('.lp-list, dialog').count()).toBe(0);
-    // Watch with sound: from the top, with sound and the player's controls.
+    expect(await film.evaluate((video: any) => [video.muted, video.controls, video.playsInline])).toEqual([false, true, true]);
+    await page.keyboard.press('Escape');
+    await expect.poll(() => film.evaluate((video: any) => video.paused)).toBe(true);
+    expect(await film.isVisible()).toBe(false);
+    expect(await page.evaluate(() => document.activeElement.id)).toBe('lp-sound');
     await page.locator('#lp-sound').click();
-    expect(await film.evaluate((video: any) => ({ muted: video.muted, loop: video.loop, controls: video.controls, early: video.currentTime < 1 })))
-      .toEqual({ muted: false, loop: false, controls: true, early: true });
-    expect(await page.locator('#lp-sound').isVisible()).toBe(false);
+    await page.getByRole('button', { name: 'Close video' }).click();
+    expect(await film.isVisible()).toBe(false);
     expect(ui.errors).toEqual([]);
     await ui.close();
   });
@@ -122,6 +140,7 @@ describe('public landing page', () => {
     const ui = await landing({ viewport: { width: 390, height: 844 } });
     const { page } = ui;
     const film = page.locator('#lp-film');
+    await page.locator('#lp-sound').click();
     const cut = () => film.evaluate((video: any) => [video.getAttribute('src'), video.getAttribute('poster'), video.width, video.height]);
     const shape = async () => { const box = (await film.boundingBox())!; return box.width / box.height; };
     expect(await cut()).toEqual(['/media/tavya-launch-portrait.mp4', '/media/tavya-launch-portrait-poster.jpg', 1080, 1350]);
@@ -129,7 +148,6 @@ describe('public landing page', () => {
     expect(await shape()).toBeCloseTo(1080 / 1350, 2);
     expect((await film.boundingBox())!.width).toBeGreaterThan(390 - 40);
     // Watching with sound, then turning the phone: the other cut of the same timeline, still with sound and controls.
-    await page.locator('#lp-sound').click();
     await film.evaluate((video: any) => Object.defineProperty(video, 'currentTime', { get: () => 23, set: (to) => { video.dataset.sought = String(to); } }));
     await page.setViewportSize({ width: 844, height: 390 });
     await expect.poll(cut).toEqual(['/media/tavya-launch.mp4', '/media/tavya-launch-poster.jpg', 1920, 1080]);
@@ -137,6 +155,8 @@ describe('public landing page', () => {
     await film.dispatchEvent('loadedmetadata');
     expect(await film.getAttribute('data-sought')).toBe('23');
     expect(await shape()).toBeCloseTo(16 / 9, 2);
+    const close = (await page.getByRole('button', { name: 'Close video' }).boundingBox())!;
+    expect(close.y + close.height).toBeLessThanOrEqual((await film.boundingBox())!.y);
     expect(await film.evaluate((video: any) => ({ muted: video.muted, loop: video.loop, controls: video.controls }))).toEqual({ muted: false, loop: false, controls: true });
     await page.setViewportSize({ width: 390, height: 844 });
     await expect.poll(cut).toEqual(['/media/tavya-launch-portrait.mp4', '/media/tavya-launch-portrait-poster.jpg', 1080, 1350]);
@@ -147,18 +167,17 @@ describe('public landing page', () => {
   it('tells how a task goes, then what surrounds it, each pictured in the visitor\'s look', async () => {
     const ui = await landing();
     const { page } = ui;
-    expect(await page.locator('main h2').allInnerTexts()).toEqual(['How a task goes', 'Build the autonomous company', 'Everything a task needs', 'How it compares', 'Questions', 'Just do things.']);
-    expect(await page.locator('#lp-auto-title em').textContent()).toBe('autonomous company');
-    expect(await page.locator('.lp-step h3').allInnerTexts()).toEqual(['Write it down', 'An agent does it', 'Review and approve']);
-    // The autonomous company has the page's one band, between how a task goes and the rest.
-    expect(await page.locator('.lp-auto-card h3').allInnerTexts()).toEqual(['Agents create, manage and approve tasks', 'Work starts itself']);
+    expect(await page.locator('main h2').allInnerTexts()).toEqual(['How a task works', 'Choose what runs on its own', 'What your agents share', 'How it compares', 'Questions', 'Just do things.']);
+    expect(await page.locator('.lp-step h3').allInnerTexts()).toEqual(['Describe the outcome', 'Follow the work', 'Review and approve']);
+    // The autonomous company has a band, between how a task goes and the rest.
+    expect(await page.locator('.lp-auto-card h3').allInnerTexts()).toEqual(['Delegate the review', 'Set work to repeat']);
     // Each automation says when it runs: an event, another task, a schedule.
     expect(await page.locator('.lp-automations span').allInnerTexts()).toEqual(['when the server reports an error', 'when a dependency releases',
       'after the release task lands', 'every Monday', 'every night at 3:00']);
-    expect(await page.locator('.lp-feature h3').allInnerTexts()).toEqual(['Big jobs fan out', 'Accounts, keys and a card',
-      'Any model, your subscription', 'Like Google Drive, with agents']);
+    expect(await page.locator('.lp-feature h3').allInnerTexts()).toEqual(['A team of agents', 'Accounts and a budget',
+      'Your choice of models', 'Files beyond Git']);
     // The Drive card shows a project's Files (repositories beside data folders), not some other screen.
-    const drive = page.locator('.lp-feature', { hasText: 'Like Google Drive, with agents' }).locator('.lp-shot img.lp-light');
+    const drive = page.locator('.lp-feature', { hasText: 'Files beyond Git' }).locator('.lp-shot img.lp-light');
     expect(await drive.getAttribute('src')).toBe('/media/landing/files-light.webp');
     expect(await drive.getAttribute('alt')).toMatch(/^A project’s Files: .*repositories.*datasets, docs and photos/);
     // Each screenshot comes in the light and the dark look; the page shows the one it wears, fitted cleanly inside its frame.
@@ -185,6 +204,19 @@ describe('public landing page', () => {
     expect(await page.locator('.lp-shot img.lp-dark').evaluateAll((images) => images.every((img: any) => img.getAttribute('aria-hidden') === 'true'))).toBe(true);
     for (const retired of ['vscode was a fancy text editor.', 'Leave the permanent underclass today.'])
       expect(await page.locator('.landing-page').innerText()).not.toContain(retired);
+    await ui.close();
+  });
+
+  it('enlarges the actual product shots and plays the finished demo from the walkthrough', async () => {
+    const ui = await landing({ viewport: { width: 390, height: 844 } });
+    const { page } = ui;
+    await page.emulateMedia({ colorScheme: 'dark' });
+    await page.getByRole('button', { name: /Enlarge.*model picker/ }).click();
+    const zoom = page.getByRole('dialog');
+    expect(await zoom.locator('img').evaluate((image: any) => new URL(image.src).pathname)).toBe('/media/landing/models-dark.webp');
+    await page.keyboard.press('Escape');
+    await page.getByRole('button', { name: 'Watch the finished video' }).click();
+    expect(await page.locator('#lp-film').isVisible()).toBe(true);
     await ui.close();
   });
 
