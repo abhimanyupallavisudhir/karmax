@@ -28951,11 +28951,11 @@ function renderWikiEditor(info, proj, pane, page) {
 function settingsView(proj) {
   if (!proj) return `<div class="empty">Select a project.</div>`;
   return `<div class="organization-settings"><div class="settings-header">${scopeTitle('Project settings', proj.name)}</div><div class="settings-layout">
-    <nav class="settings-nav" aria-label="Project settings sections"><a href="#project">Project</a><a href="#project-agents">Agents</a><a href="#project-defaults">Task defaults</a><a href="#project-payments">Passwords &amp; payments</a><a href="#project-people">People &amp; authorization</a><a href="#project-workflows">Workflows</a><a href="#project-advanced" data-settings-advanced hidden>Advanced</a></nav><div class="settings-content">
+    <nav class="settings-nav" aria-label="Project settings sections">${settingsSearchHtml()}<a href="#project">Project</a><a href="#project-agents">Agents</a><a href="#project-defaults">Task defaults</a><a href="#project-payments">Passwords &amp; payments</a><a href="#project-people">People &amp; authorization</a><a href="#project-workflows">Workflows</a><a href="#project-advanced" data-settings-advanced hidden>Advanced</a></nav><div class="settings-content">
     <div class="settings-section-title" id="project"><div>Project</div></div>
     <div class="project-config-section" id="project-git"><div><h2>Git &amp; GitHub ${policyTip('Everyone in this project gets access to its repositories on GitHub automatically.')}</h2></div></div>
     <div class="card"><div id="project-repositories">Loading…</div></div>
-    <div class="project-config-section" id="project-secrets"><div><h2>Secrets ${conceptTip('secret', 'Passwords and keys agents use without seeing them belong in the vault instead.')}</h2></div></div>
+    <div class="project-config-section" id="project-secrets" data-search="env environment variables api keys tokens"><div><h2>Secrets ${conceptTip('secret', 'Passwords and keys agents use without seeing them belong in the vault instead.')}</h2></div></div>
     <div class="card"><div id="project-secrets-box">Loading…</div></div>
     <div class="project-config-section" id="project-data"><div><h2>Data ${conceptTip('data', `Choose Data when ${siteName()} should capture and version the files; Storage only decides where the encrypted revisions live. A live S3 bucket, database or API that tasks call directly belongs under Services, with its access key under Secrets.`)}</h2></div></div>
     <div class="card"><div id="project-data-box">Loading…</div></div>
@@ -28970,7 +28970,7 @@ function settingsView(proj) {
     <div class="card"><div id="project-events-box">Loading…</div></div>
     <div class="settings-section-title" id="project-agents"><div>Agents</div></div>
     <div class="card"><div class="section-h section-h-action"><span>Account order ${policyTip('Tasks in this project use the first available account. Drag to reorder; switch one off to skip it here.')}</span><a class="btn sm ghost organization-settings-link" data-spa href="${globalRoute('organization', organizationById(proj.organizationId))}#settings-agents">Manage accounts</a></div><div id="cred-editor-project">Loading…</div></div>
-    <div class="settings-section-title" id="project-defaults"><div>Task defaults</div></div>
+    <div class="settings-section-title" id="project-defaults" data-search="model effort"><div>Task defaults</div></div>
     ${settingsForms('project', proj.id)}
     <div class="settings-section-title" id="project-payments"><div>Passwords &amp; payments</div></div>
     <div class="card" id="project-connections"><div class="section-h">Connected apps ${policyTip('Apps this project’s tasks can use. Accounts you connect here belong to the project: its maintainers manage them, and only its tasks use them.')}</div>
@@ -30764,7 +30764,7 @@ function agentAccountsCard() {
 
 function globalSettingsView(embedded = false) {
   return `
-    ${embedded ? `<div class="settings-section-title" id="settings-defaults"><div>Task defaults</div></div>` : '<div class="page-title">Organization settings</div><p style="color:var(--ink-2);margin-top:-8px">How new tasks behave unless a project or task deliberately changes something.</p>'}
+    ${embedded ? `<div class="settings-section-title" id="settings-defaults" data-search="model effort"><div>Task defaults</div></div>` : '<div class="page-title">Organization settings</div><p style="color:var(--ink-2);margin-top:-8px">How new tasks behave unless a project or task deliberately changes something.</p>'}
     ${settingsForms('global')}
     <div class="settings-section-title" id="settings-payments"><div>Passwords &amp; payments</div></div>
     <div class="card" id="settings-connections"><div class="section-h">Connected apps ${conceptTip('app', 'Choose which ones new tasks get in Task defaults.')}</div>
@@ -35964,6 +35964,7 @@ function profileView() {
     <div class="profile-identity">
       <div class="profile-avatar">${u?.image ? `<img src="${esc(u.image)}" alt="">` : esc(initial)}</div>
       <div class="profile-meta"><h1 class="page-title">${esc(name)}</h1></div>
+      ${settingsSearchHtml({ floating: true })}
     </div>
     ${u ? `<div class="card profile-card">
       <div class="section-h">Account</div>
@@ -36469,6 +36470,8 @@ function wireProfileView() {
   });
   if (S.profileUserId && S.profileUserId !== S.user?.id) return;
   wireNotificationsCard();
+  const profileSearch = $('#settings-search');
+  if (profileSearch) wireSettingsSearch(profileSearch.closest('.profile-page'));
   wireThisApp().catch(() => {});
   wireAppRelay().catch(() => {});
   wirePhoneApp().catch(() => {});
@@ -36694,7 +36697,7 @@ function wireSettingsNavigation() {
   const layout = document.querySelector('.settings-layout');
   if (!layout) return;
   const content = layout.querySelector('.settings-content');
-  const links = [...layout.querySelectorAll('.settings-nav a[href^="#"]')];
+  const links = [...layout.querySelectorAll('.settings-nav a[href^="#"]:not(.settings-search-result)')];
   if (!links.length || !content) return;
   if (!content.querySelector('.settings-pane')) {
     // Group each section title + the cards under it, then wrap the groups into
@@ -36722,7 +36725,7 @@ function wireSettingsNavigation() {
     }
   }
   const panes = [...content.querySelectorAll('.settings-pane')];
-  const activate = (id) => {
+  const activate = (id, { scroll = true } = {}) => {
     const visibleLinks = links.filter((link) => !link.hidden);
     const nested = id ? [...content.querySelectorAll('[id]')].find((node) => node.id === id) : undefined;
     const nestedPane = nested?.closest('.settings-pane')?.dataset.pane;
@@ -36732,7 +36735,7 @@ function wireSettingsNavigation() {
     panes.forEach((pane) => pane.classList.toggle('active', pane.dataset.pane === target));
     links.forEach((link) => link.classList.toggle('active', link.getAttribute('href') === `#${target}`));
     // A link to a card inside a pane (#settings-computers) lands on that card.
-    if (nested && nestedPane === target && nestedPane !== id) requestAnimationFrame(() => nested.scrollIntoView?.({ block: 'start' }));
+    if (scroll && nested && nestedPane === target && nestedPane !== id) requestAnimationFrame(() => nested.scrollIntoView?.({ block: 'start' }));
   };
   links.forEach((link) => {
     // onclick assignment (not addEventListener) keeps re-wiring idempotent —
@@ -36747,6 +36750,240 @@ function wireSettingsNavigation() {
     };
   });
   activate(location.hash.slice(1));
+  wireSettingsSearch(layout, activate);
+}
+
+// ── Settings search ───────────────────────────────────────────────────────────
+// One field at the top of every settings rail (in the header of a page without
+// one, Profile) finds a pane, a card or a single setting in any pane, not only
+// the open one. The index is read from the page
+// as rendered — the same markup that draws the settings — so a new setting is
+// searchable the moment it renders, and nothing the person may not see is in
+// it: cards their authorization hides carry `hidden`, and panes they cannot
+// open are not rendered or have a hidden rail link. A definition may add
+// `data-search="…"` words people would use for it ("env" for Secrets).
+const SETTINGS_SEARCH_HEADINGS = '.settings-section-title, .project-config-section h2, .section-h, .section-sub, summary, legend';
+const SETTINGS_SEARCH_LABELS = '.setting-label, .label-row > label, label.form-row > span:first-child, .switch > label';
+function settingsSearchHtml({ floating = false } = {}) {
+  const query = settingsSearchState.path === location.pathname ? settingsSearchState.query : '';
+  return `<div class="settings-search${floating ? ' floating' : ''}${query ? ' has-query' : ''}" role="search">
+    <label class="rail-search-box"><svg class="rail-search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4.5 4.5"/></svg>
+    <input id="settings-search" type="search" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="settings-search-results" data-shortcut="nav.search"
+      aria-label="Search settings" placeholder="Search settings" title="${esc(commandHint('Search settings', 'nav.search'))}" value="${esc(query)}" autocomplete="off" spellcheck="false"></label>
+    <div class="settings-search-results" id="settings-search-results" role="listbox" aria-label="Settings found" hidden></div>
+  </div>`;
+}
+let settingsSearchState = { path: '', query: '' };
+const settingsSearchField = () => { const field = $('#settings-search'); return field?.getClientRects().length ? field : null; };
+
+const searchWords = (text) => String(text || '').normalize('NFKD').replace(/[̀-ͯ]/g, '').toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+// A label's own words: not its ⓘ, buttons, chips, counts or controls.
+function settingsLabelText(el) {
+  const copy = el.cloneNode(true);
+  copy.querySelectorAll('.info-dot, button, .chip, input, select, textarea, [aria-hidden="true"], .aa-summary, .field-reset, .setting-muted').forEach((node) => node.remove());
+  const text = copy.textContent.replace(/\s+/g, ' ').replace(/[\s\d*]+$/, '').trim();
+  return text && text.length <= 80 && !text.startsWith('Loading') ? text : '';
+}
+
+/** Every visible pane, card and setting of a settings page (its
+ * .settings-layout, or a page without a rail), in page order:
+ * { label, path: [pane, card], words, target, anchor, pane }. Pure DOM read. */
+function settingsSearchIndex(layout) {
+  const content = layout?.querySelector('.settings-content') || layout;
+  if (!content) return [];
+  const entries = [];
+  const byContainer = new Map();
+  const add = (entry) => { entries.push(entry); byContainer.set(entry.target, entry); return entry; };
+  const tips = (el) => [...el.querySelectorAll(':scope > .info-dot, :scope > * > .info-dot')].map((dot) => dot.title);
+  const panes = new Map();
+  for (const link of layout.querySelectorAll('.settings-nav a[href^="#"]:not(.settings-search-result)')) {
+    const id = link.getAttribute('href').slice(1);
+    const pane = content.querySelector(`.settings-pane[data-pane="${CSS.escape(id)}"]`);
+    if (!pane || link.hidden) continue;
+    const title = pane.querySelector(`:scope > [id="${CSS.escape(id)}"]`);
+    const entry = add({ label: link.textContent.trim(), path: [], pane: id, anchor: id, target: pane, kind: 'pane',
+      terms: [title?.dataset.search || '', pane.dataset.search || ''], tips: title ? tips(title) : [] });
+    if (title) byContainer.set(title, entry);
+    panes.set(pane, entry);
+  }
+  // A page without a rail is one pane with no name of its own.
+  if (!panes.size && !layout.querySelector('.settings-nav')) panes.set(content, { label: '', pane: '', target: content, kind: 'pane', terms: [], tips: [] });
+  const visible = (el) => !el.closest('[hidden], [aria-hidden="true"], .settings-search');
+  const containerOf = (el) => el.matches('.settings-section-title, .section-sub') ? el
+    : el.matches('.project-config-section h2') ? el.closest('.project-config-section')
+    : el.matches('.section-h') ? el.closest('.card') || el.parentElement
+    : el.matches('summary, legend') ? el.parentElement
+    : el.matches('.setting-label') ? el.closest('.setting-row') || el.parentElement
+    : el.matches('label.form-row > span') ? el.parentElement
+    : el.closest('.form-row') || el.parentElement;
+  // The card a setting belongs to: an ancestor that is one, or the heading drawn
+  // just before its card (a project's "Secrets" over the card that holds them).
+  const contextOf = (node, pane) => {
+    for (let at = node.parentElement; at && at !== pane; at = at.parentElement) {
+      if (byContainer.has(at) && byContainer.get(at).kind !== 'pane') return byContainer.get(at);
+      const before = at.previousElementSibling;
+      if (before?.matches('.project-config-section, .settings-section-title') && byContainer.has(before) && byContainer.get(before).kind !== 'pane') return byContainer.get(before);
+    }
+    return null;
+  };
+  for (const [pane, paneEntry] of panes) {
+    for (const el of pane.querySelectorAll(`${SETTINGS_SEARCH_HEADINGS}, ${SETTINGS_SEARCH_LABELS}`)) {
+      if (el.matches('.settings-section-title') && byContainer.has(el)) continue; // the pane's own title
+      if (!visible(el)) continue;
+      const label = settingsLabelText(el);
+      const target = containerOf(el);
+      if (!label || !target || byContainer.has(target)) continue;
+      add({ label, pane: paneEntry.pane, target, kind: el.matches(SETTINGS_SEARCH_HEADINGS) ? 'card' : 'setting',
+        terms: [el.dataset.search || '', target.dataset.search || ''], tips: tips(el), path: [] });
+    }
+    // A control's accessible name and an ⓘ outside a label belong to the
+    // setting around them ("Model" is in Task defaults' Agent).
+    const owner = (node) => { for (let at = node.parentElement; at; at = at.parentElement) if (byContainer.has(at)) return byContainer.get(at); return paneEntry; };
+    for (const control of pane.querySelectorAll('input[aria-label], select[aria-label], textarea[aria-label], [data-search]')) {
+      if (!visible(control) || byContainer.has(control)) continue;
+      const entry = owner(control);
+      entry.terms.push(control.getAttribute('aria-label') || '', control.dataset.search || '');
+    }
+  }
+  const paneLabels = new Map([...panes.values()].map((entry) => [entry.pane, entry.label]));
+  for (const entry of entries) {
+    if (entry.kind === 'pane') continue;
+    const pane = entry.pane ? content.querySelector(`.settings-pane[data-pane="${CSS.escape(entry.pane)}"]`) : content;
+    const context = contextOf(entry.target, pane);
+    entry.path = [paneLabels.get(entry.pane), context?.label].filter((part, i, all) => part && part !== entry.label && all.indexOf(part) === i);
+    // A link names the setting itself, else its card, else its pane.
+    const anchored = [entry.target, entry.target.querySelector(':scope > [id]'), context?.target].find((node) => node?.id && pane.contains(node));
+    entry.anchor = anchored?.id || entry.pane || '';
+  }
+  for (const entry of entries) {
+    entry.words = { label: searchWords(entry.label), terms: searchWords(entry.terms.join(' ')), path: searchWords(entry.path.join(' ')), tips: searchWords(entry.tips.join(' ')) };
+  }
+  return entries;
+}
+
+/** Ranked matches for a query: every word must start a word of the setting's
+ * name, its search words, its pane or card, or its ⓘ — its name counting most,
+ * and at least one word must be its own (not only its pane's or card's). */
+function searchSettingsIndex(entries, query, limit = 12) {
+  const tokens = searchWords(query);
+  if (!tokens.length) return [];
+  const phrase = tokens.join(' ');
+  const seen = new Set();
+  const scored = [];
+  entries.forEach((entry, order) => {
+    const { label, terms, path, tips } = entry.words;
+    let score = 0, own = false;
+    for (const token of tokens) {
+      const best = label.some((word) => word === token || word === `${token}s` || `${word}s` === token) ? 12 : label.some((word) => word.startsWith(token)) ? 9
+        : terms.some((word) => word.startsWith(token)) ? 6
+        : token.length > 2 && label.some((word) => word.includes(token)) ? 4
+        : path.some((word) => word.startsWith(token)) ? 3
+        : token.length > 2 && tips.some((word) => word.startsWith(token)) ? 2 : 0;
+      if (!best) return;
+      own ||= best !== 3; // its pane or card alone does not make a setting a match
+      score += best;
+    }
+    if (!own) return;
+    if (label.join(' ').startsWith(phrase)) score += 3;
+    if (entry.kind !== 'setting') score += 1; // a pane or card over one row in it
+    const key = `${entry.label}\u0000${entry.path.join('\u0000')}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    scored.push({ entry, score, order });
+  });
+  return scored.sort((a, b) => b.score - a.score || a.order - b.order).slice(0, limit).map(({ entry }) => entry);
+}
+
+// The field's results replace the rail's links while there is a query (a
+// dropdown under it on a phone). Picking one opens its pane, scrolls to it and
+// flashes it; the URL names it, like any settings deep link.
+function wireSettingsSearch(layout, activate = () => {}) {
+  const input = layout.querySelector('#settings-search');
+  const list = layout.querySelector('#settings-search-results');
+  if (!input || !list) return;
+  const box = input.closest('.settings-search');
+  const nav = layout.querySelector('.settings-nav');
+  // Without a rail the list is a dropdown that closes when the field is left.
+  if (!nav) input.onblur = () => setTimeout(() => { if (!box.contains(document.activeElement)) { list.hidden = true; input.setAttribute('aria-expanded', 'false'); } });
+  input.onfocus = () => { if (input.value.trim()) show(); };
+  let results = [];
+  let selected = 0;
+  const narrow = () => matchMedia('(max-width: 850px)').matches;
+  const mark = () => {
+    [...list.children].forEach((row, i) => row.setAttribute('aria-selected', String(i === selected)));
+    const row = list.children[selected];
+    if (row?.id) input.setAttribute('aria-activedescendant', row.id); else input.removeAttribute('aria-activedescendant');
+    row?.scrollIntoView?.({ block: 'nearest' });
+  };
+  const show = () => {
+    const query = input.value;
+    settingsSearchState = { path: location.pathname, query };
+    const searching = !!query.trim();
+    box.classList.toggle('has-query', !!query);
+    nav?.classList.toggle('searching', searching);
+    input.setAttribute('aria-expanded', String(searching));
+    list.hidden = !searching;
+    if (!searching) { list.innerHTML = ''; results = []; return; }
+    results = searchSettingsIndex(settingsSearchIndex(layout), query);
+    selected = 0;
+    list.innerHTML = results.length ? results.map((entry, i) => `<a class="settings-search-result" role="option" id="settings-search-result-${i}" href="${entry.anchor ? `#${esc(entry.anchor)}` : location.pathname}" data-i="${i}">
+        <span class="ssr-label">${esc(entry.label)}</span>${entry.path.length ? `<span class="ssr-path">${esc(entry.path.join(' › '))}</span>` : ''}</a>`).join('')
+      : '<div class="settings-search-empty" role="option" aria-disabled="true">No matches</div>';
+    mark();
+  };
+  const pick = (entry) => {
+    if (!entry?.target?.isConnected) return;
+    history.replaceState(history.state, '', `${location.pathname}${location.search}${entry.anchor ? `#${entry.anchor}` : ''}`);
+    if (entry.pane) activate(entry.pane, { scroll: false });
+    for (let at = entry.target.parentElement; at; at = at.parentElement) if (at.tagName === 'DETAILS') at.open = true;
+    // Without a rail the results cover the page, as they do on a phone: done, they close.
+    if (narrow() || !nav) { input.value = ''; show(); input.blur(); }
+    // A phone's rail scrolls sideways: show the pane it opened.
+    const current = nav?.querySelector('a.active');
+    if (current && nav.scrollWidth > nav.clientWidth) {
+      box.style.transition = 'none'; // measure the field at its resting width, not mid-shrink
+      nav.scrollLeft = current.offsetLeft - box.offsetWidth - 8;
+      box.style.transition = '';
+    }
+    const target = entry.target;
+    requestAnimationFrame(() => {
+      target.scrollIntoView?.({ block: entry.kind === 'pane' ? 'start' : 'center' });
+      if (entry.kind === 'pane') return;
+      target.classList.remove('settings-hit');
+      void target.offsetWidth; // restart the flash on a second pick
+      target.classList.add('settings-hit');
+      target.addEventListener('animationend', () => target.classList.remove('settings-hit'), { once: true });
+    });
+  };
+  input.oninput = show;
+  input.onkeydown = (event) => {
+    if (event.isComposing) return;
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      if (!results.length) return;
+      event.preventDefault();
+      selected = (selected + (event.key === 'ArrowDown' ? 1 : -1) + results.length) % results.length;
+      mark();
+    } else if (event.key === 'Enter') {
+      if (!results.length) return;
+      event.preventDefault();
+      pick(results[selected]);
+    } else if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      if (input.value) { input.value = ''; show(); } else input.blur();
+    }
+  };
+  list.onclick = (event) => {
+    const row = event.target.closest('.settings-search-result');
+    if (!row || isNewTabClick(event)) return;
+    event.preventDefault();
+    selected = Number(row.dataset.i);
+    mark();
+    pick(results[selected]);
+  };
+  // Pointer-down must not blur the field first on a phone, which would drop the list.
+  list.onmousedown = (event) => { if (event.target.closest('.settings-search-result')) event.preventDefault(); };
+  show();
 }
 
 // { / } walk the settings rail's panes, mirroring the Check-in page's pane
@@ -36755,7 +36992,7 @@ function wireSettingsNavigation() {
 function cycleSettingsPane(delta) {
   const layout = document.querySelector('.settings-layout');
   if (!layout) return;
-  const links = [...layout.querySelectorAll('.settings-nav a[href^="#"]:not([hidden])')];
+  const links = [...layout.querySelectorAll('.settings-nav a[href^="#"]:not([hidden]):not(.settings-search-result)')];
   if (!links.length) return;
   const i = links.findIndex((l) => l.classList.contains('active'));
   const at = i < 0 ? (delta > 0 ? -1 : 0) : i;
@@ -37057,7 +37294,7 @@ function installationView() {
     : `<p class="setting-muted">Change phone access from a browser on the machine running ${siteNameMarkup()}.</p>`;
   return `<div class="organization-settings installation-settings"><div class="settings-header"><h1 class="page-title">Installation ${policyTip(`Settings for every organization and the machine running ${siteName()}. Only operators see them.`)}</h1></div>
   <div class="settings-layout">
-    <nav class="settings-nav" aria-label="Installation settings sections">
+    <nav class="settings-nav" aria-label="Installation settings sections">${settingsSearchHtml()}
       <a href="#installation-appearance">Appearance</a><a href="#installation-health">Health</a><a href="#installation-traffic">Site traffic</a><a href="#installation-errors">Error reports</a><a href="#installation-early-access">Early access</a><a href="#installation-limits">Service limits</a><a href="#installation-compute">Managed compute</a><a href="#installation-capacity">Host capacity</a>
       <a href="#installation-github">GitHub</a><a href="#installation-composio">Composio</a><a href="#installation-sign-in-apps">Sign-in apps</a><a href="#installation-paid-launch">Paid launch</a><a href="#installation-stripe">Agent cards</a><a href="#installation-email">Email</a><a href="#installation-phone-apps">Phone apps</a>
       <a href="#installation-access">Phone access</a>${S.meta.hosted ? '<a href="#installation-users">Users</a>' : ''}
@@ -38496,14 +38733,14 @@ function organizationView() {
   return `<div class="organization-settings"><div class="settings-header">${scopeTitle('Organization settings', org?.name || '')}</div>
     ${S.inviteNotice ? `<div class="card"><b>${esc(S.inviteNotice)}</b></div>` : ''}
     <div class="settings-layout">
-    <nav class="settings-nav" aria-label="Settings sections"><a href="#settings-plan">Plan &amp; billing</a><a href="#settings-code">Resources</a><a href="#settings-agents">Agents</a><a href="#settings-defaults">Task defaults</a><a href="#settings-payments">Passwords &amp; payments</a><a href="#settings-people">People &amp; authorization</a><a href="#settings-installation">Workflows</a><a href="#settings-advanced">Advanced</a></nav>
+    <nav class="settings-nav" aria-label="Settings sections">${settingsSearchHtml()}<a href="#settings-plan">Plan &amp; billing</a><a href="#settings-code">Resources</a><a href="#settings-agents">Agents</a><a href="#settings-defaults">Task defaults</a><a href="#settings-payments">Passwords &amp; payments</a><a href="#settings-people">People &amp; authorization</a><a href="#settings-installation">Workflows</a><a href="#settings-advanced">Advanced</a></nav>
     <div class="settings-content">
 
-    <div class="settings-section-title" id="settings-plan"><div>Plan &amp; billing</div></div>
+    <div class="settings-section-title" id="settings-plan" data-search="subscription upgrade invoice"><div>Plan &amp; billing</div></div>
     <div class="card plan-card" id="settings-billing"><div id="org-plan">Loading…</div></div>
 
     <div class="settings-section-title" id="settings-people"><div>People &amp; authorization</div></div>
-    <div class="card"><div class="section-h">People</div><div id="org-members">Loading…</div>
+    <div class="card"><div class="section-h" data-search="members users invite">People</div><div id="org-members">Loading…</div>
       <div class="authz-invite-row"><input id="invite-email" type="email" placeholder="teammate@company.com" aria-label="Email to invite">${authorizationEditorHtml('invite-authorization', { level: 'developer', scope: 'organization' }, authorizationProjects)}<button class="btn sm primary" id="invite-member">Invite</button></div><div id="invite-result" class="task-sub"></div></div>
     <div class="card"><div class="section-h">Teams ${conceptTip('team')}</div><div id="org-teams">Loading…</div><datalist id="org-people-options"></datalist><div class="inline-form team-create"><input id="team-name" placeholder="New team name" aria-label="New team name"><button class="btn sm" id="create-team">Create team</button></div></div>
     <div class="card"><div class="setting-rows"><div class="setting-row"><span class="setting-label">Name visibility ${policyTip('Whether this organization’s name appears in organization search. Joining still needs an invitation, and the operator can always find every organization.')}</span>
@@ -38516,8 +38753,8 @@ function organizationView() {
     <div class="card" id="organization-roles"><div class="setting-muted">Loading roles…</div></div>
     <div class="settings-section-title" id="settings-code"><div>Resources</div></div>
     <div class="card"><div class="section-h">Git &amp; GitHub ${conceptTip('repository')}</div><div id="org-github">Loading…</div></div>
-    <div class="card"><div class="section-h" id="settings-computers">Computers ${conceptTip('computer', 'Each task’s size, experience and network are set in the task form and Task defaults.')}</div><div id="org-computers">Loading…</div></div>
-    <div class="card"><div class="section-h" id="settings-storage">Data storage ${policyTip(`Where project data, saved task workspaces and review files are kept, and what uses the space. For live or fast-changing data, add the bucket to a project as a service instead of copying it into ${siteName()}.`)}</div><div id="org-storage">Loading…</div></div>
+    <div class="card"><div class="section-h" id="settings-computers" data-search="sandbox machine vm">Computers ${conceptTip('computer', 'Each task’s size, experience and network are set in the task form and Task defaults.')}</div><div id="org-computers">Loading…</div></div>
+    <div class="card"><div class="section-h" id="settings-storage" data-search="s3 r2 bucket">Data storage ${policyTip(`Where project data, saved task workspaces and review files are kept, and what uses the space. For live or fast-changing data, add the bucket to a project as a service instead of copying it into ${siteName()}.`)}</div><div id="org-storage">Loading…</div></div>
 
     ${globalSettingsView(true)}
 
@@ -38533,7 +38770,7 @@ function organizationView() {
         <span class="setting-value setting-muted">Permanent</span>
         <span class="setting-actions"><button class="btn sm danger" id="delete-organization">Delete…</button></span></div>` : ''}
     </div></div>
-    <details class="card settings-disclosure" data-settings-access="organization" hidden><summary><b>Single sign-on &amp; directory sync ${policyTip('For companies with an identity provider: OIDC signs employees in through your company; SCIM adds, removes and groups them. Use the values your identity administrator gives you.')}</b></summary><div id="org-identity" data-unsaved>Loading…</div></details>
+    <details class="card settings-disclosure" data-settings-access="organization" hidden><summary data-search="sso saml"><b>Single sign-on &amp; directory sync ${policyTip('For companies with an identity provider: OIDC signs employees in through your company; SCIM adds, removes and groups them. Use the values your identity administrator gives you.')}</b></summary><div id="org-identity" data-unsaved>Loading…</div></details>
     <div class="card" id="settings-early-access"><div class="setting-rows" id="organization-early-access"><div class="setting-row setting-muted">Loading…</div></div></div>
     <div class="card" id="settings-experimental" data-settings-access="organization" hidden><div class="section-h">Experimental</div><div id="organization-avatar-settings">Loading…</div><div id="organization-browser-settings"></div></div>
     <div id="org-misc-slot"></div>
@@ -39337,7 +39574,13 @@ const HOST_COMMANDS = [
   { id: 'nav.newTask', title: 'New task from template', key: 'n', group: 'General', run: () => openTemplatePicker() },
   { id: 'nav.newTaskDefault', title: 'New task', key: 'N', group: 'General', run: () => openNewTaskForm() },
   { id: 'nav.ask', title: 'Ask tavya', key: 'A', group: 'General', run: () => askTavya() },
-  { id: 'nav.search', title: 'Search tasks', key: '/', group: 'General', run: () => { if (!isTaskListTab()) switchTab('tasks'); setTimeout(() => $('#task-search')?.focus(), 0); } },
+  // On a settings page / searches its settings; elsewhere, the tasks.
+  { id: 'nav.search', title: 'Search tasks', key: '/', group: 'General', run: () => {
+    const settings = settingsSearchField();
+    if (settings) { settings.focus(); settings.select(); return; }
+    if (!isTaskListTab()) switchTab('tasks');
+    setTimeout(() => $('#task-search')?.focus(), 0);
+  } },
   { id: 'nav.home', title: 'Go home', key: 'g H', ...navCommand(() => homeRoute(currentOrg(), DEFAULT_LIST_QUERY)) },
   { id: 'nav.tasks', title: 'Go to tasks', key: 'g t', ...navCommand(() => tabRoute('tasks')) },
   { id: 'nav.queue', title: 'Go to queues', key: 'g q', ...navCommand(() => tabRoute('queue')) },
