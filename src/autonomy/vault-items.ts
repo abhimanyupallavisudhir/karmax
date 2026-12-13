@@ -202,6 +202,8 @@ export interface CredentialAccessRequest {
   via?: Via;
   /** A person's item: its owner, who alone (or their Authorizer) decides it. */
   ownerUserId?: string;
+  /** How the task's Authorizer field routed it (wiki features/task-authorizer). */
+  authorizerRoute?: import('../domain/task-authorizer.js').AuthorizerRoute;
   /** The task's agent that asked (`do`, `responder`, `agent-3`…), when one did:
    *  a "once" that covers a turn covers that agent's next turn. Absent: any. */
   participant?: string;
@@ -1063,6 +1065,20 @@ export class VaultItems {
     });
   }
 
+  /** Take back an item a task was allowed to use "for this task" (an automatic
+   *  approval revoked: wiki features/task-authorizer). Its next use asks again. */
+  async revokeExtension(taskId: string, cap: Capability, by: string): Promise<boolean> {
+    return this.store.transaction(async () => {
+      await this.store.lock?.(`kv:${kvGrant(taskId)}`);
+      const cur = (await this.extensions(taskId));
+      const next = cur.filter((e) => e.cap !== cap);
+      if (next.length === cur.length) return false;
+      (await this.store.kvSet(kvGrant(taskId), JSON.stringify(next)));
+      (await this.store.appendAudit({ principalId: by, action: 'vault.grant-revoked', detail: { taskId, cap } }));
+      return true;
+    });
+  }
+
   private async passes(taskId: string): Promise<Pass[]> {
     const raw = (await this.store.kvGet(kvPasses(taskId)));
     if (!raw) return [];
@@ -1637,7 +1653,13 @@ export class VaultItems {
    * `raised`: this call raised the request (an identical pending one is joined). */
   /** `turn`: the asking turn's stable id (its token's `executionId`), so an item
    * given at turn start is said to be in this turn's environment or the next's. */
-  async request(args: { taskId: string; projectId?: string; caps: Capability[]; itemId?: string; domain?: string; field?: VaultFieldName; mode?: AccessMode; kind?: 'access' | 'reset'; why?: string; urgency?: Urgency; via?: Via; turn?: string }): Promise<{ status: AccessStatus | 'not_in_vault'; reason?: string; requestId?: string; itemId?: string; available?: TurnPassState | 'turn_start'; next?: string; raised?: CredentialAccessRequest }> {
+  async request(args: { taskId: string; projectId?: string; caps: Capability[]; itemId?: string; domain?: string; field?: VaultFieldName; mode?: AccessMode; kind?: 'access' | 'reset'; why?: string; urgency?: Urgency; via?: Via; turn?: string;
+    /** Whom the task's Authorizer field asks for an organization's or project's item
+     *  (wiki features/task-authorizer): its audience, how it was routed, and `quiet`
+     *  when a person's "Approve all I hold" approves it at once (nobody is told). */
+    route?: (item: VaultItem) => Promise<{ audience?: string[]; authorizerRoute?: import('../domain/task-authorizer.js').AuthorizerRoute; quiet?: boolean } | undefined> }): Promise<{ status: AccessStatus | 'not_in_vault'; reason?: string; requestId?: string; itemId?: string; available?: TurnPassState | 'turn_start'; next?: string; raised?: CredentialAccessRequest;
+    /** Raised without telling anyone, for a person's "Approve all I hold" to decide now (else `announceRequest`). */
+    quiet?: boolean }> {
     const mode: AccessMode = args.mode === 'reveal' ? 'reveal' : 'use';
     const kind = args.kind === 'reset' ? 'reset' : 'access';
     const item = args.itemId
@@ -1669,12 +1691,16 @@ export class VaultItems {
       }
     }
     const asksAgain = kind === 'reset' ? undefined : (await this.whyAskedAgain(args.taskId, item, mode));
+    // A person's item is theirs alone; a reset report is for people to fix: neither is the Authorizer's.
+    const routed = !item.ownerUserId && kind === 'access' && args.route ? await args.route(item).catch(() => undefined) : undefined;
     const parked = (await this.park({ ...args, mode, kind, itemId: item.id, ...(asksAgain ? { asksAgain } : {}),
-      ...(item.ownerUserId ? { ownerUserId: item.ownerUserId } : {}) }));
+      ...(item.ownerUserId ? { ownerUserId: item.ownerUserId } : {}),
+      ...(routed?.audience?.length ? { audience: routed.audience } : {}),
+      ...(routed?.authorizerRoute ? { authorizerRoute: routed.authorizerRoute } : {}), ...(routed?.quiet ? { quiet: true } : {}) }));
     (await this.store.appendAudit({ principalId: `task:${args.taskId}`, action: 'vault.requested', detail: { itemId: item.id, mode, kind, status: 'needs_approval' } }));
     return { status: 'needs_approval', reason: kind === 'reset' ? `reported invalid: "${item.label}" — the human will update it (or send a reset code)`
       : parked.asksAgain ? `asked again: ${parked.asksAgain}` : undefined, requestId: parked.id, itemId: item.id,
-      ...(this.raised.has(parked) ? { raised: parked } : {}) };
+      ...(this.raised.has(parked) ? { raised: parked, ...(routed?.quiet ? { quiet: true } : {}) } : {}) };
   }
 
   /** Park a request, or join the identical one still pending. A new one is
@@ -1682,7 +1708,8 @@ export class VaultItems {
    * (request_credential, a blocked reveal, fill or session restore): the
    * conversation, the inbox and notifications all learn of it from that event,
    * and a route that forgot to emit it left the ask invisible until a reload. */
-  private async park(args: { taskId: string; projectId?: string; itemId?: string; domain?: string; name?: string; field?: VaultFieldName; mode: AccessMode; kind?: 'access' | 'reset'; why?: string; urgency?: Urgency; via?: Via; asksAgain?: string; ownerUserId?: string }): Promise<CredentialAccessRequest> {
+  private async park(args: { taskId: string; projectId?: string; itemId?: string; domain?: string; name?: string; field?: VaultFieldName; mode: AccessMode; kind?: 'access' | 'reset'; why?: string; urgency?: Urgency; via?: Via; asksAgain?: string; ownerUserId?: string;
+    audience?: string[]; authorizerRoute?: import('../domain/task-authorizer.js').AuthorizerRoute; quiet?: boolean }): Promise<CredentialAccessRequest> {
     return this.store.transaction(async () => {
     await this.lockVault();
     const all = (await this.requests());
@@ -1713,15 +1740,37 @@ export class VaultItems {
       ...(args.asksAgain ? { asksAgain: args.asksAgain } : {}),
       ...(this.participant ? { participant: this.participant } : {}),
       // A person's item is theirs alone to decide: it asks them (wiki features/personal-items).
-      ...(args.ownerUserId ? { ownerUserId: args.ownerUserId, audience: [`user:${args.ownerUserId}`] } : {}),
+      ...(args.ownerUserId ? { ownerUserId: args.ownerUserId, audience: [`user:${args.ownerUserId}`] }
+        : args.audience?.length ? { audience: args.audience } : {}),
+      ...(args.authorizerRoute ? { authorizerRoute: args.authorizerRoute } : {}),
       status: 'pending',
       createdAt: Date.now(),
     };
     (await this.saveRequests([...all, req]));
-    (await this.announce(req, req.createdAt, args.urgency));
+    // Approved at once under a person's "Approve all I hold": nobody is asked, so nobody is told.
+    if (!args.quiet) (await this.announce(req, req.createdAt, args.urgency));
     this.raised.add(req);
     return req;
 
+    });
+  }
+
+  /** Announce a request raised quietly (an automatic approval that could not be
+   *  made): the conversation, the inbox and notifications learn of it now. */
+  async announceRequest(requestId: string): Promise<void> {
+    const req = (await this.requests()).find((r) => r.id === requestId);
+    if (req?.status === 'pending') (await this.announce(req, Date.now()));
+  }
+
+  /** Record that a request was approved at once under a person's "Approve all I hold". */
+  async markAuto(requestId: string, auto: NonNullable<import('../domain/task-authorizer.js').AuthorizerRoute['auto']>): Promise<void> {
+    return this.store.transaction(async () => {
+      await this.lockVault();
+      const all = (await this.requests());
+      const req = all.find((r) => r.id === requestId);
+      if (!req) return;
+      req.authorizerRoute = { ...(req.authorizerRoute ?? { field: [], asked: [`user:${auto.userId}`] }), auto };
+      (await this.saveRequests(all));
     });
   }
 

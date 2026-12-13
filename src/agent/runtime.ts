@@ -116,6 +116,7 @@ export interface RunTurnDeps {
   pullSecretEnv?: () => Promise<Record<string, string>>;
   platformRequest?: (method: string, path: string, body?: unknown) => Promise<unknown>;
   platformDownload?: (path: string) => Promise<import('./platform-request.js').PlatformDownload>;
+  platformUpload?: (path: string, body: AsyncIterable<Uint8Array>, size: number, contentType?: string) => Promise<unknown>;
   /** Ask the task's workflow to ship one branch as its own pull request (SPEC
    *  §11.1). It answers once the sub-task owning it exists, or with why not. */
   shipBranch?: (request: ShipBranchRequest) => Promise<ShipBranchOutcome>;
@@ -507,6 +508,10 @@ export async function runTurn(input: TurnInput, deps: RunTurnDeps): Promise<Turn
     async platformDownload(path) {
       if (!deps.platformDownload) throw new Error(`${BRAND} gateway is unavailable to this turn`);
       return deps.platformDownload(path);
+    },
+    async platformUpload(path, body, size, contentType) {
+      if (!deps.platformUpload) throw new Error(`${BRAND} gateway is unavailable to this turn`);
+      return deps.platformUpload(path, body, size, contentType);
     },
     fillPaymentCard: deps.fillPaymentCard,
     emit(text, source) { output.emit(text, source); },

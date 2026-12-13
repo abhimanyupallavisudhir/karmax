@@ -2957,9 +2957,9 @@ describe('PR stage (remote policy "pr")', () => {
       workflowVersion: '1.26.0', params: { prompt: 'work' }, createdBy: { kind: 'user', userId: 'jane' } }));
     const handle = await core.createWorld({ taskId: task.id, projectId: project.id, repo,
       base: 'main', target: 'main', kind: 'worktree' });
-    await fs.promises.writeFile(path.join(handle.root, 'change.txt'), 'x');
-    await git(handle.root, ['add', '-A']);
-    await git(handle.root, ['commit', '-q', '-m', 'change']);
+    await fs.promises.writeFile(path.join(handle.workdir ?? handle.root, 'change.txt'), 'x');
+    await git(handle.workdir ?? handle.root, ['add', '-A']);
+    await git(handle.workdir ?? handle.root, ['commit', '-q', '-m', 'change']);
 
     await expect(core.openPr(handle, 'main', {})).rejects.toThrow(
       /^Your GitHub connection needs to be renewed\. Reconnect GitHub on your profile, then press Retry\. .*bad_refresh_token.*2026-08-17T06:30:00\.000Z.*not a branch-history conflict/i,
@@ -3034,6 +3034,84 @@ describe('PR stage (remote policy "pr")', () => {
     // The unchanged companion branch is not published merely because it shares
     // the task world; it has no proposal and therefore no PR.
     expect((await git(path.join(tmp, 'unchanged-wiki-origin.git'), ['rev-parse', '--verify', wikiCheckout.branch])).code).not.toBe(0);
+    await core.destroyWorld(handle);
+  });
+
+  /** legibench3#27: a task attached a companion repository it had created to
+   * its project for a moment, then detached it. Its world kept the checkout
+   * (with no commits of the task's own), and landing asked GitHub for an
+   * identity on it before noticing there was nothing to propose. */
+  async function companionWorld(name: string, catalogued = true) {
+    const gh = fakeGithub();
+    const app = await repoWithGithubOrigin(`${name}-app`);
+    const companion = await repoWithGithubOrigin(`${name}-companion`, 'acme/companion');
+    const core = await coreFor(gh, {
+      status() { return { configured: true, oauthConfigured: true, userAuthorized: true }; },
+      activeUserAccountId() { return '77'; },
+      async userAccessToken() { return 'connected-user-token'; },
+      async brokerCredentials() { return { httpsToken: 'installation-token', env: { GH_TOKEN: 'installation-token' } }; },
+      async repositoryCloneToken() { return 'clone-token'; },
+    });
+    // An organization of its own never borrows the host's GitHub login, so a
+    // repository the project does not have has no identity at all.
+    const organization = (await core.store.createOrganization({ name: `Acme ${name}` }));
+    (await core.store.setOrganizationMembership(organization.id, 'jane', 'owner'));
+    const project = (await core.store.createProject(`Companion ${name}`, { repos: [app] }, organization.id));
+    const connection = (await core.store.upsertGitConnection({ organizationId: project.organizationId!, provider: 'github',
+      installationId: '42', accountLogin: 'acme', accountType: 'Organization' }));
+    const widgets = (await core.store.upsertRepository({ organizationId: project.organizationId!, provider: 'github',
+      providerId: '77', owner: 'acme', name: 'widgets', sshUrl: REMOTE, defaultBranch: 'main', private: true,
+      gitConnectionId: connection.id }));
+    const companionRepository = (await core.store.upsertRepository({ organizationId: project.organizationId!, provider: 'github',
+      providerId: '78', owner: 'acme', name: 'companion', sshUrl: 'git@github.com:acme/companion.git', defaultBranch: 'main',
+      private: true, gitConnectionId: connection.id }));
+    (await core.store.attachProjectRepository({ projectId: project.id, repositoryId: companionRepository.id }));
+    (await core.store.attachProjectRepository({ projectId: project.id, repositoryId: widgets.id }));
+    const task = (await core.store.createTask({ projectId: project.id, title: 'Companion', workflow: 'software-dev',
+      workflowVersion: '1.26.0', params: { prompt: 'work' }, createdBy: { kind: 'user', userId: 'jane' } }));
+    const handle = await core.createWorld({ taskId: task.id, projectId: project.id, repos: [app, companion],
+      base: 'main', target: 'main', kind: 'worktree' });
+    // The companion was enrolled from its network source while attached …
+    handle.repos![1]!.source = companionRepository.sshUrl;
+    const durable = (await core.store.updateWorldCheckouts((await core.store.currentWorld(task.id))!, handle.repos!)) as typeof handle;
+    // … and detached again before the task landed (or, uncatalogued, it is a
+    // repository tavya has no identity for at all).
+    (await core.store.detachProjectRepository(project.id, companionRepository.id));
+    if (!catalogued) (await core.store.db.prepare('DELETE FROM repositories WHERE id=?').run(companionRepository.id));
+    const appCheckout = durable.repos![0]!;
+    await fs.promises.writeFile(path.join(appCheckout.root, 'paper.txt'), 'authors');
+    await git(appCheckout.root, ['add', '-A']);
+    await git(appCheckout.root, ['commit', '-q', '-m', 'paper change']);
+    return { gh, core, task, handle: durable, appCheckout, companionCheckout: durable.repos![1]! };
+  }
+
+  it('opens the changed checkout\'s PR without an identity for a checkout with nothing to propose (legibench3#27)', async () => {
+    const { gh, core, task, handle, companionCheckout } = await companionWorld('identity', false);
+    const opened = await core.openPr(handle, 'main', { title: 'Paper' });
+    expect(opened).toHaveLength(1);
+    expect(opened[0]).toMatchObject({ slug: SLUG });
+    expect(gh.prs.map((pr) => pr.repo)).toEqual([SLUG]);
+    expect((await git(path.join(tmp, 'identity-companion-origin.git'), ['rev-parse', '--verify', companionCheckout.branch])).code).not.toBe(0);
+    expect((await core.store.eventsOfType(task.id, 'pr.skipped')).map((event: any) => event.payload.repo))
+      .toContain(companionCheckout.name);
+    await core.destroyWorld(handle);
+  });
+
+  it('stops counting a checkout whose repository was removed from the project\'s sources', async () => {
+    const { core, task, handle, companionCheckout } = await companionWorld('retired');
+    await fs.promises.writeFile(path.join(companionCheckout.root, 'stray.txt'), 'x');
+    await git(companionCheckout.root, ['add', '-A']);
+    await git(companionCheckout.root, ['commit', '-q', '-m', 'unpublished companion work']);
+
+    await expect(core.openPr(handle, 'main', { title: 'Paper' })).resolves.toHaveLength(1);
+    const current = (await core.store.currentWorld(task.id))!;
+    expect(current.repos!.filter((repo) => repo.role !== 'project-wiki').map((repo) => repo.name)).toEqual([handle.repos![0]!.name]);
+    // Its files stay in the world; it is only no longer a task repository.
+    expect(fs.existsSync(path.join(companionCheckout.root, 'stray.txt'))).toBe(true);
+    const retired = (await core.store.eventsOfType(task.id, 'world.repository-retired'));
+    expect(retired).toHaveLength(1);
+    expect(retired[0]!.payload).toMatchObject({ repo: companionCheckout.name, source: 'git@github.com:acme/companion.git', commits: 1 });
+    expect((await core.store.eventsOfType(task.id, 'pr.opened'))).toHaveLength(1);
     await core.destroyWorld(handle);
   });
 
@@ -3224,6 +3302,9 @@ describe('PR stage (remote policy "pr")', () => {
     const repo = await repoWithGithubOrigin('nocred');
     const handle = await core.createWorld({ taskId: 'task_pr3', projectId: project.id, repo,
       base: 'main', target: 'main', kind: 'worktree' });
+    await fs.promises.writeFile(path.join(handle.workdir ?? handle.root, 'change.txt'), 'x');
+    await git(handle.workdir ?? handle.root, ['add', '-A']);
+    await git(handle.workdir ?? handle.root, ['commit', '-q', '-m', 'change']);
     await expect(core.openPr(handle, 'main', {})).rejects.toThrow(/GitHub identity\/authorization is missing for acme\/widgets.*not a branch-history conflict/i);
     await core.destroyWorld(handle);
   });

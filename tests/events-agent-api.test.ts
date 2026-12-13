@@ -216,8 +216,10 @@ describe('events through an agent\'s task token', () => {
       expect(installed.params).toMatchObject({ template: 'avatar', draft: true, judge: { approves: true } });
       expect(json(await admin.request('POST', `/api/projects/${projectId}/task-store/avatar`)).id).toBe(installed.id);
       expect(json(await admin.request('GET', `/api/projects/${projectId}/task-store`)).tasks.find((t: any) => t.id === 'avatar').installed).toEqual([installed.id]);
+      // Installing names it the Authorizer in its scope's Task defaults (features/task-authorizer); deleting it takes it out again.
+      expect((await store.getSettings(projectId, '__common__'))?.authorizer).toEqual([`avatar:${installed.id}`]);
       expect(json(await admin.request('DELETE', `/api/tasks/${installed.id}`))).toEqual({ ok: true });
-      expect(await store.getSettings(projectId, '__common__')).toBeUndefined(); // it never touched the Task defaults
+      expect((await store.getSettings(projectId, '__common__'))?.authorizer).toBeUndefined();
     } finally { admin.restore(); }
   });
 

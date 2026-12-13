@@ -28,6 +28,8 @@ export interface PublicPageContext {
   launch: LaunchInfo;
   /** The providers the installation runs computers on for its customers (none: it offers no managed compute). */
   managedCompute: string[];
+  /** The included model's name, where this installation offers one (includedModelName). */
+  includedModel?: string;
   policy: (slug: string) => Policy | undefined;
 }
 
@@ -173,13 +175,23 @@ export function docPages(staticDir: string): DocFile[] {
     .map((doc) => ({ ...doc, slug: doc.path === '/docs' ? DEFAULT_DOC : doc.path.slice('/docs/'.length) }));
 }
 
+/** What a page's `{{…}}` stand for on this installation: `{{origin}}` its
+ * address, `{{includedModel}}` the included model by its name (where none is
+ * offered, a plain phrase that reads in its place). Filled as a page is served,
+ * so a page names whatever model the operator set today. */
+export interface PageValues { origin: string; includedModel?: string | undefined; siteName?: string }
+export function fillPage(source: string, values: PageValues): string {
+  return source.replaceAll('{{origin}}', values.origin)
+    .replaceAll('{{includedModel}}', values.includedModel || `an AI model ${values.siteName || 'tavya'} runs for you`);
+}
+
 /** A page's Markdown source as a reader gets it (agents read it): the page it is the
  * source of, and its text with the comparison table and this installation's address filled in.
  * It answers at the page's address with `.md` appended (`/docs.md`, `/compare/devin.md`, the
  * llms.txt convention) and at its file's (`/docs/getting-started.md`). */
-export function markdownSource(staticDir: string, pathname: string, origin: string): { page: string; body: string } | undefined {
+export function markdownSource(staticDir: string, pathname: string, values: PageValues): { page: string; body: string } | undefined {
   const doc = markdownPages(staticDir).find((entry) => `${entry.path}.md` === pathname || `/${entry.file}` === pathname);
-  return doc && { page: doc.path, body: doc.source.replaceAll('{{origin}}', origin) };
+  return doc && { page: doc.path, body: fillPage(doc.source, values) };
 }
 
 const money = (cents: number) => `$${(cents / 100).toFixed(cents % 100 ? 2 : 0)}`;
@@ -233,7 +245,7 @@ function landingBody(ctx: PublicPageContext, description: string): string {
   const answers = landingAnswers(ctx);
   return `<h1>The best agent workspace for all your work.</h1>
 <p>${esc(description)}</p>
-<p><a href="/media/tavya-launch.mp4">Watch the launch film (1:29)</a></p>
+<p><a href="/media/tavya-launch.mp4">Watch the launch film (1:33)</a></p>
 <h2>${esc(stepsTitle)}</h2>
 ${parts(steps)}
 <h2>${esc(autonomyTitle)}</h2>
@@ -282,7 +294,7 @@ function page(ctx: PublicPageContext, pathname: string): PublicPage | 'not-found
     const description = clip(`${site} pricing: ${plans.map((plan) => `${plan.name} ${plan.monthlyBasePriceCents ? `${money(plan.monthlyBasePriceCents)}/month` : `(${money(0)})`}`).join(', ')}. Every plan has unlimited projects; plans differ in people, agents at once, storage and compute.`);
     return { path: '/pricing', title: `Pricing · ${site}`, name: 'Pricing', description,
       body: `<h1>Pricing</h1><ul>${plans.map((plan) => `<li>${esc(planLine(plan, ctx.launch, ctx.managedCompute.length > 0, ctx.siteName))}</li>`).join('')}</ul>${ctx.managedCompute.length
-        ? `<p>${site} credits pay for the cloud computers agents work on, agents on ${site}’s included models and what agents buy through ${site} (images, video, speech, apps), charged at ${ctx.launch.packs.computePriceMultiplier}× the provider’s list price. Computers on your own E2B, Daytona, Fly.io, Hetzner, AWS or Google Cloud account cost nothing extra. Agents can run on your own Claude or ChatGPT plan or API key, billed by their providers.</p>` : ''}` };
+        ? `<p>${site} credits pay for the cloud computers agents work on, the AI models they use through ${site} and what they buy through it (images, video, speech, apps), charged at ${ctx.launch.packs.computePriceMultiplier}× the provider’s list price. Computers on your own E2B, Daytona, Fly.io, Hetzner, AWS or Google Cloud account cost nothing extra. Agents can run on your own Claude or ChatGPT plan or API key, billed by their providers.</p>` : ''}` };
   }
   if (pathname === '/legal') {
     return { path: '/legal', title: `Policies · ${site}`, name: 'Policies', description: `${site}'s terms, privacy, billing, security and acceptable-use policies, with their current versions.`,
@@ -303,7 +315,7 @@ function page(ctx: PublicPageContext, pathname: string): PublicPage | 'not-found
   // A page of Markdown: a docs page, a comparison, About, the changelog.
   const doc = markdownPages(ctx.staticDir).find((candidate) => candidate.path === pathname);
   if (doc) return { path: doc.path, title: `${doc.title} · ${site}`, name: doc.title, description: clip(doc.lede),
-    body: renderMarkdown(ctx.staticDir, doc.source.replaceAll('{{origin}}', ctx.origin)) };
+    body: renderMarkdown(ctx.staticDir, fillPage(doc.source, { origin: ctx.origin, includedModel: ctx.includedModel, siteName: site })) };
   if (/^\/(docs|compare)\/[^/]+$/.test(pathname)) return 'not-found';
   return undefined;
 }
@@ -375,9 +387,9 @@ export function llmsPageList(staticDir: string, origin: string): string {
 }
 
 /** Every Markdown page in one file, for a reader that wants the whole site at once (llms-full.txt). */
-export function llmsFullText(staticDir: string, siteName: string, origin: string): string {
+export function llmsFullText(staticDir: string, siteName: string, origin: string, includedModel?: string): string {
   return `# ${siteName}\n\n${markdownPages(staticDir).map((doc) =>
-    `${doc.source.replaceAll('{{origin}}', origin).trim()}\n\nSource: ${origin}${doc.path}`).join('\n\n---\n\n')}\n`;
+    `${fillPage(doc.source, { origin, includedModel, siteName }).trim()}\n\nSource: ${origin}${doc.path}`).join('\n\n---\n\n')}\n`;
 }
 
 /** Hosted installations invite indexing of their public pages; a self-hosted

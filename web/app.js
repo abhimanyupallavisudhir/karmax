@@ -1605,17 +1605,134 @@ const modelRefKey = (spec) => `${spec.provider}:${spec.model || ''}:${spec.effor
 // Harnesses by their product names (the stored key stays lowercase).
 const HARNESS_LABELS = { claude: 'Claude', codex: 'Codex', opencode: 'OpenCode', kimi: 'Kimi Code', antigravity: 'Antigravity', freehand: 'Freehand' };
 const harnessLabel = (provider) => HARNESS_LABELS[provider] || provider;
+// A model by its name; none named: the harness's own default (its sign-in's).
 function modelLabel(provider, model) {
-  if (!model) return 'Default model';
+  if (!model) return `${harnessLabel(provider)}’s default`;
   const option = modelOptions(provider).find((candidate) => modelIdOf(candidate) === model);
   return (option && typeof option !== 'string' && option.displayName) || model;
 }
-function modelFaceHtml(spec) {
-  if (!spec?.provider) return '';
-  return `<span class="mf-harness" data-harness="${esc(spec.provider)}">${esc(harnessLabel(spec.provider))}</span>`
-    + `<span class="mf-name">${esc(modelLabel(spec.provider, spec.model))}</span>`
-    + (spec.effort ? `<span class="mf-effort${effortTip(spec) ? ' mf-effort-off' : ''}">${esc(spec.effort)}</span>` : '');
+
+// ── What an agent runs ───────────────────────────────────────────────────────
+// The model an agent spec runs on, resolved as its turn resolves it (core.ts
+// turnProfile → applyAgentSpec): the one it names; for a fork naming none, its
+// source's (inheritForkAgent, src/domain/forks.ts); else its role's Task default
+// when on the same harness (`roleDefault`), else the harness's own default
+// (/api/meta defaultModels); else its sign-in's, which is known only once it
+// runs. `via` says which: own | fork | default | login. A fork's source is read
+// once per task (its session records), and every model field redrawn when it comes.
+function agentRuns(spec, { roleDefault, role } = {}) {
+  const effort = spec?.effort || '';
+  const from = !spec?.model && spec?.resumeFrom?.taskId ? spec.resumeFrom : null;
+  if (from) {
+    const source = forkSourceAgent(from, role);
+    const harness = spec.provider || source?.provider || roleDefault?.provider || '';
+    // Not read yet, or not readable here: what it runs is its source's, unnamed.
+    if (harness && (source === undefined || (source === null && S.forkSources[from.taskId]?.unreadable)))
+      return { provider: harness, model: '', effort, via: 'fork', from };
+    if (source?.provider && source.model && (!spec.provider || spec.provider === source.provider))
+      return { provider: source.provider, model: source.model, effort: effort || source.effort || '', via: 'fork', from };
+  }
+  const provider = spec?.provider || roleDefault?.provider || '';
+  if (!provider) return null;
+  if (spec?.model) return { provider, model: spec.model, effort, via: 'own' };
+  if (roleDefault?.provider === provider)
+    return roleDefault.model ? { provider, model: roleDefault.model, effort, via: 'default' }
+      : { provider, model: '', effort, via: 'login' };
+  const builtIn = S.meta?.defaultModels?.[provider];
+  return builtIn ? { provider, model: builtIn, effort, via: 'default' } : { provider, model: '', effort, via: 'login' };
 }
+// The agent a fork of `from` reads ran on: undefined while it is being read,
+// null when unknown (never ran, or not readable here). As the runtime picks the
+// session (forkSourceRole): the one named, else the same role's (an agent
+// called in with @ → the main agent's).
+function forkSourceAgent(from, role) {
+  S.forkSources ||= {};
+  const entry = S.forkSources[from.taskId];
+  if (!entry) {
+    S.forkSources[from.taskId] = { loading: true };
+    api(`/api/tasks/${encodeURIComponent(from.taskId)}/sessions?metadata=1`)
+      .then((sessions) => { S.forkSources[from.taskId] = { sessions: sessions || {} }; },
+        () => { S.forkSources[from.taskId] = { sessions: {}, unreadable: true }; })
+      .then(redrawModelFaces);
+    return undefined;
+  }
+  if (entry.loading) return undefined;
+  const agent = entry.sessions[from.role || (!role || role === 'agent' || /^agent-\d+$/.test(role) ? 'do' : role)];
+  return agent?.provider ? agent : null;
+}
+// Where a fork comes from, in a few words: its source task's title, or its number.
+function forkSourceName(from) {
+  const task = taskRecord(from.taskId);
+  if (!task) return 'its source';
+  return task.title && task.title.length <= 24 ? task.title : task.num != null ? `#${task.num}` : `${task.title.slice(0, 23)}…`;
+}
+// One line for an agent: "Claude · Opus 5.5", "Claude · Opus 5.5 · from CEO", "Codex’s default".
+function agentRunsText(spec, context) {
+  const runs = agentRuns(spec, context);
+  if (!runs) return 'Default';
+  const from = runs.via === 'fork' ? ` · from ${forkSourceName(runs.from)}` : '';
+  if (!runs.model) return runs.via === 'fork' ? `${harnessLabel(runs.provider)}${from}` : modelLabel(runs.provider, '');
+  return `${harnessLabel(runs.provider)} · ${modelLabel(runs.provider, runs.model)}${from}`;
+}
+// Why a shown model was not named: the face's tooltip.
+function agentRunsTip(runs) {
+  if (runs.via === 'default') return 'Default';
+  if (runs.via === 'login') return `${harnessLabel(runs.provider)}’s default: whichever model its sign-in picks`;
+  if (runs.via === 'fork') return 'The model of the agent it forks';
+  return '';
+}
+// The model field's context: its agent's role, what it inherits, its fork.
+function modelFieldContext(field) {
+  const box = field?.closest?.('.agent-field');
+  if (!box) return {};
+  const parse = (value) => { try { return JSON.parse(value || 'null'); } catch { return null; } };
+  const inherited = parse(box.getAttribute('data-inherit'));
+  const routeDefault = parse(box.closest('[data-agent-default]')?.getAttribute('data-agent-default'));
+  const forking = box.querySelector('.af-resume-enabled')?.checked !== false;
+  const resumeFrom = forking ? parse(box.querySelector('.af-resume-chosen')?.dataset.resume) : null;
+  return { role: box.dataset.agent, roleDefault: inherited?.provider ? inherited : routeDefault?.provider ? routeDefault : null,
+    ...(resumeFrom?.taskId ? { resumeFrom } : {}) };
+}
+// What the field's value runs (`agentRuns`), in its context.
+function modelFieldRuns(spec, context = {}) {
+  if (!spec?.provider) return null;
+  const own = spec.model || !context.resumeFrom ? spec : { ...spec, resumeFrom: context.resumeFrom };
+  return agentRuns(own, context) || { ...spec, via: 'own' };
+}
+// The model field's face: harness, the model it runs (dimmed when not named,
+// with where it comes from), effort. The face lets the pointer through to the
+// input, so the input's title says why (modelFieldTip).
+function modelFaceHtml(spec, context = {}) {
+  const runs = modelFieldRuns(spec, context);
+  if (!runs) return '';
+  const name = runs.model || runs.via !== 'fork' ? modelLabel(runs.provider, runs.model) : '';
+  const from = runs.via === 'fork' ? `<span class="mf-from">${name ? '· ' : ''}from ${esc(forkSourceName(runs.from))}</span>` : '';
+  const effort = spec.effort || runs.effort || '';
+  const shown = { ...runs, effort };
+  return `<span class="mf-harness" data-harness="${esc(runs.provider)}">${esc(harnessLabel(runs.provider))}</span>`
+    + (name ? `<span class="mf-name${runs.via === 'own' ? '' : ' mf-inferred'}">${esc(name)}</span>` : '') + from
+    + (effort ? `<span class="mf-effort${effortTip(shown) ? ' mf-effort-off' : ''}">${esc(effort)}</span>` : '');
+}
+function modelFieldTip(spec, context = {}) {
+  const runs = modelFieldRuns(spec, context);
+  return effortTip(runs?.via === 'own' ? spec : { ...runs, effort: spec?.effort || runs?.effort }) || (runs ? agentRunsTip(runs) : '');
+}
+// Draw a mounted model field's face and tip from its value and context.
+function drawModelFace(field) {
+  const input = modelFieldInput(field);
+  const face = field?.querySelector('.mf-face');
+  if (!input || !face) return;
+  const spec = parseModelRef(input.value);
+  const context = modelFieldContext(field);
+  face.innerHTML = spec?.provider && input.value.trim() ? modelFaceHtml(spec, context) : '';
+  const tip = spec?.provider ? modelFieldTip(spec, context) : '';
+  if (tip) input.title = tip; else input.removeAttribute('title');
+}
+// Redraw every model field (a fork's source was read).
+function redrawModelFaces() {
+  document.querySelectorAll('.model-field').forEach(drawModelFace);
+}
+
 // What the catalog says of a model's effort: its levels, [] when it has no
 // effort setting, undefined when it does not say (a model typed by hand).
 function catalogEffort(provider, model) {
@@ -1770,10 +1887,12 @@ function filterModelRows(rows, query) {
 }
 
 const CHART_ICON = '<svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path d="M2 2v12h12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/><circle cx="6" cy="10" r="1.3" fill="currentColor"/><circle cx="9" cy="6.5" r="1.3" fill="currentColor"/><circle cx="12.5" cy="4.5" r="1.3" fill="currentColor"/><circle cx="11" cy="10.5" r="1.3" fill="currentColor"/></svg>';
-function modelFieldHtml(cls, spec, { placeholder = 'harness:model:effort' } = {}) {
+// `context` (modelFieldContext): what a value naming no model runs on.
+function modelFieldHtml(cls, spec, { placeholder = 'harness:model:effort', context = {} } = {}) {
+  const tip = spec?.provider ? modelFieldTip(spec, context) : '';
   return `<div class="combo model-field">
-    <input class="${esc(cls)}" value="${esc(formatModelRef(spec))}" aria-label="Model" placeholder="${esc(placeholder)}" autocomplete="off" spellcheck="false"${effortTip(spec) ? ` title="${esc(effortTip(spec))}"` : ''} />
-    <div class="mf-face" aria-hidden="true">${spec?.provider ? modelFaceHtml(spec) : ''}</div>
+    <input class="${esc(cls)}" value="${esc(formatModelRef(spec))}" aria-label="Model" placeholder="${esc(placeholder)}" autocomplete="off" spellcheck="false"${tip ? ` title="${esc(tip)}"` : ''} />
+    <div class="mf-face" aria-hidden="true">${spec?.provider ? modelFaceHtml(spec, context) : ''}</div>
     ${S.meta?.modelBenchmarks ? `<button type="button" class="mf-chart" title="Compare models by intelligence, cost and time" aria-label="Compare models">${CHART_ICON}</button>` : ''}
     <button type="button" class="combo-caret" tabindex="-1" aria-label="Show models">▾</button>
     <div class="combo-menu mf-menu" role="listbox" hidden></div>
@@ -1788,10 +1907,7 @@ function setModelField(root, spec) {
   const input = modelFieldInput(root);
   if (!input) return;
   input.value = formatModelRef(spec);
-  // The face lets the pointer through to the input, so the input says why.
-  if (effortTip(spec)) input.title = effortTip(spec); else input.removeAttribute('title');
-  const face = root.querySelector('.mf-face');
-  if (face) face.innerHTML = spec?.provider ? modelFaceHtml(spec) : '';
+  drawModelFace(root.matches?.('.model-field') ? root : root.querySelector('.model-field'));
 }
 function wireModelField(field, { fallbackProvider } = {}) {
   const input = field?.querySelector('input');
@@ -2560,6 +2676,7 @@ function renderField(f, own, inherited, withChips, alt, agentOpts) {
   if (f.type === 'computer') return `<div class="form-row" data-row="${esc(f.name)}">${label}${computerBlockHtml(f.name, own, inherited, agentOpts)}</div>`;
   if (f.type === 'confirmer') return `<div class="form-row" data-row="${esc(f.name)}">${label}${renderConfirmerField(f, own, inherited, alt)}</div>`;
   if (f.type === 'responder') return `<div class="form-row" data-row="${esc(f.name)}">${label}${renderResponderField(f, own, inherited, alt)}</div>`;
+  if (f.type === 'authorizer') return `<div class="form-row" data-row="${esc(f.name)}">${label}${authorizerFieldHtml(f, own, inherited)}</div>`;
   if (f.type === 'text') {
     // The prompt field also carries durable uploads and wiki context.
     const placeholder = withChips ? 'Describe the task (drop files here, type [[ to add wiki context)' : (f.placeholder || '');
@@ -2770,7 +2887,9 @@ function agentBlockHtml(prefix, spec, opts) {
   const body = `
     ${opts.instructions ? `<textarea class="ab-instructions" rows="2" aria-label="Instructions" placeholder="Instructions for this agent (optional)">${esc(agentInstructions(spec?.prompt))}</textarea>` : ''}
     <div class="agent-controls">
-      ${modelFieldHtml('af-ref', { provider, model, effort })}
+      ${modelFieldHtml('af-ref', { provider, model, effort }, { context: { role,
+        roleDefault: inh.provider ? inh : opts.roleDefault?.provider ? opts.roleDefault : null,
+        ...(spec?.resumeFrom?.taskId ? { resumeFrom: spec.resumeFrom } : {}) } })}
       ${opts.extraControls || ''}
     </div>
     ${mcpPickerHtml(spec?.mcpConnections, inh.mcpConnections)}
@@ -3315,8 +3434,9 @@ function wireAudienceCombos(root) {
 }
 // An agent other than the main one: its block carries Instructions and its own
 // Authorization row (inheriting the main agent's until changed).
-const routeAgentBlock = (f, spec, inherited) =>
-  renderAgentField(f, spec, inherited, { instructions: true, authority: { label: 'Agent' } });
+// `roleDefault`: its role's Task default agent, what a spec naming no model runs on.
+const routeAgentBlock = (f, spec, inherited, roleDefault) =>
+  renderAgentField(f, spec, inherited, { instructions: true, authority: { label: 'Agent' }, roleDefault });
 // Human | Agent for a route row. It drives the hidden .cf-kind select beside it,
 // which the forms read and listen to (a click sets it and fires its change).
 function routeKindSegmented(kind, label, tip) {
@@ -3355,7 +3475,7 @@ function cfLayerHtml(f, layer, agentDefault) {
         <button type="button" class="btn sm cf-del" title="Remove this step" aria-label="Remove this step">✕</button>
       </span>
     </div>
-    <div class="cf-agent" ${isAgent ? '' : 'hidden'}>${routeAgentBlock(f, isAgent ? layer : agentDefault, isAgent ? {} : agentDefault)}
+    <div class="cf-agent" ${isAgent ? '' : 'hidden'}>${routeAgentBlock(f, isAgent ? layer : agentDefault, isAgent ? {} : agentDefault, agentDefault)}
       <label class="cf-max-revisions" title="How many times in a row this Reviewer may send the work back before the Review goes to people. Empty: no limit.">Revise limit
         <input type="number" min="0" step="1" class="cf-max-revisions-input" placeholder="∞" value="${isAgent && Number.isInteger(layer.maxRevisions) ? layer.maxRevisions : ''}"></label></div>
   </div>`;
@@ -3438,7 +3558,7 @@ function renderResponderField(f, own, inherited, alt) {
       <select class="cf-kind rf-kind" aria-label="Who responds" hidden><option value="human" ${isAgent ? '' : 'selected'}>Human responds</option><option value="agent" ${isAgent ? 'selected' : ''}>Agent responds</option></select>${routeKindSegmented(route.kind, 'Who responds', 'A person answers the agent’s questions, or an agent does')}
       <div class="cf-human rf-human" ${isAgent ? 'hidden' : ''}>${audienceComboHtml('cf-audience rf-audience', audience, 'Who responds')}</div>
     </div>
-    <div class="cf-agent rf-agent" ${isAgent ? '' : 'hidden'}>${routeAgentBlock(f, isAgent ? route : agentDefault, isAgent ? {} : agentDefault)}</div>
+    <div class="cf-agent rf-agent" ${isAgent ? '' : 'hidden'}>${routeAgentBlock(f, isAgent ? route : agentDefault, isAgent ? {} : agentDefault, agentDefault)}</div>
   </div>`;
 }
 function readResponder(box) {
@@ -3448,6 +3568,118 @@ function readResponder(box) {
   }
   return { kind: 'agent', ...readAgentBlock(box.querySelector('.agent-field')) };
 }
+
+// ── Authorizer field (wiki features/task-authorizer) ──────────────────────────
+// Who decides a task's requests for more: chips (Creator, people, teams, a
+// task's agent, an Authorizer) and a small + picker. Stored as selectors
+// (`@creator`, `user:<id>`, `@team:<slug>`, `task:<id>`, `authorizer:<id>`).
+const AUTHORIZER_LEVELS = { '@creator': 'Creator', '@maintainers': 'Maintainers', '@admins': 'Administrators', '@superadmins': 'Super-administrators', '@owners': 'Owners' };
+const AUTHORIZER_AUTO_TIP = 'You approve automatically what you hold, for your own tasks (Profile → Personal).';
+function authorizerLabel(selector) {
+  if (AUTHORIZER_LEVELS[selector]) return AUTHORIZER_LEVELS[selector];
+  const [kind, ...rest] = String(selector).split(':');
+  const id = rest.join(':');
+  if (kind === 'user') return principalLabel({ kind: 'user', userId: id });
+  if (kind === '@team') return S.teams.find((t) => t.slug === id)?.name || id;
+  if (kind === 'task') { const t = taskRecord(id); return `${t?.num != null ? `#${t.num}` : 'Task'}’s agent`; }
+  if (kind === 'avatar' || kind === 'authorizer') return `✦ ${S.avatars?.find((a) => a.id === id)?.name || 'Authorizer'}`;
+  return selector;
+}
+function authorizerValueOf(value) {
+  return (Array.isArray(value) ? value : typeof value === 'string' ? value.split(',') : []).map((s) => String(s).trim()).filter(Boolean)
+    .map((s) => (s.startsWith('avatar:') ? `authorizer:${s.slice(7)}` : s));
+}
+function authorizerOptions() {
+  return [
+    ...Object.entries(AUTHORIZER_LEVELS).map(([value, label]) => ({ value, label })),
+    ...S.organizationMembers.map((m) => ({ value: `user:${m.userId}`, label: principalLabel({ kind: 'user', userId: m.userId }) })),
+    ...S.teams.map((t) => ({ value: `@team:${t.slug}`, label: `Team · ${t.name}` })),
+    ...(S.avatars || []).filter((a) => a.callable).map((a) => ({ value: `authorizer:${a.id}`, label: `✦ ${a.name}` })),
+  ];
+}
+// Whether you approve automatically in the current organization (loaded once per page).
+function myAutoApprove() {
+  const org = S.organizationId || currentOrg()?.id;
+  if (S.autoApprove === undefined) {
+    S.autoApprove = null;
+    api('/api/user/auto-approve').then((r) => { S.autoApprove = Object.fromEntries((r?.organizations || []).map((o) => [o.organizationId, o])); }, () => {});
+  }
+  const mine = S.autoApprove?.[org];
+  return !!mine?.enabled && !!mine?.allowed;
+}
+function authorizerChipsHtml(value, { frozen = false } = {}) {
+  const me = S.user?.id;
+  return authorizerValueOf(value).map((selector) => {
+    const auto = me && (selector === `user:${me}` || selector === '@creator') && myAutoApprove();
+    return `<span class="az-chip" data-az="${esc(selector)}" title="${esc(selector)}">${esc(authorizerLabel(selector))}${auto ? `<span class="az-auto" title="${esc(AUTHORIZER_AUTO_TIP)}">⚡</span>` : ''}${frozen ? '' : `<button type="button" class="az-x" aria-label="Remove ${esc(authorizerLabel(selector))}">×</button>`}</span>`;
+  }).join('');
+}
+function authorizerFieldHtml(f, own, inherited, { frozen = false, live = '' } = {}) {
+  const value = authorizerValueOf(eff(own, inherited) ?? f.default ?? ['@creator']);
+  return `<div class="authorizer-field" data-field="${esc(f.name)}" data-ftype="authorizer" ${inhAttr(inherited ?? f.default)} data-value='${esc(JSON.stringify(value))}'${live ? ` data-live-task="${esc(live)}"` : ''}>
+    <span class="az-chips">${authorizerChipsHtml(value, { frozen })}</span>${frozen ? '' : `<span class="combo az-add"><input class="az-input" aria-label="Add an Authorizer" placeholder="+" autocomplete="off" spellcheck="false"><button type="button" class="combo-caret" tabindex="-1" aria-label="Show people, teams and agents">▾</button><div class="combo-menu" hidden></div></span>`}
+  </div>`;
+}
+function readAuthorizer(box) {
+  try { return JSON.parse(box.dataset.value || '[]'); } catch { return []; }
+}
+function setAuthorizer(box, value) {
+  box.dataset.value = JSON.stringify(value);
+  box.querySelector('.az-chips').innerHTML = authorizerChipsHtml(value);
+  box.dispatchEvent(new Event('change', { bubbles: true }));
+  // On a started task's Parameters it is saved at once: the platform reads it at each request.
+  if (box.dataset.liveTask) saveLiveAuthorizer(box, value);
+}
+async function saveLiveAuthorizer(box, value) {
+  try {
+    const taskId = box.dataset.liveTask;
+    await api(`/api/tasks/${encodeURIComponent(taskId)}/authorizer`, { method: 'PUT', body: JSON.stringify({ authorizer: value.length ? value : null }) });
+    const rec = taskRecord(taskId);
+    if (rec) rec.params = { ...rec.params, authorizer: value };
+    toast('Authorizer saved');
+    // Now the task's own: its source mark goes.
+    S.paramEffectiveLoading = null;
+    loadParamEffective(taskId);
+  } catch (error) {
+    toast(error?.message || 'Could not change the Authorizer', true);
+    loadParamEffective?.(box.dataset.liveTask);
+  }
+}
+const AUTHORIZER_SELECTOR = /^(@creator|@maintainers|@admins|@superadmins|@owners|user:\S+|@team:\S+|task:\S+|authorizer:\S+)$/;
+function addAuthorizer(box, raw) {
+  const selector = String(raw || '').trim().replace(/^avatar:/, 'authorizer:');
+  if (!selector) return;
+  if (!AUTHORIZER_SELECTOR.test(selector)) { toast('Name a person, team, @creator, task:<id> or authorizer:<id>', true); return; }
+  const value = readAuthorizer(box);
+  if (!value.includes(selector)) setAuthorizer(box, [...value, selector]);
+}
+function resetAuthorizerField(box, attr = 'data-inherit') {
+  const value = authorizerValueOf(JSON.parse(box.getAttribute(attr) || 'null') ?? ['@creator']);
+  setAuthorizer(box, value.length ? value : ['@creator']);
+}
+globalThis.document?.addEventListener('click', (event) => {
+  const x = event.target?.closest?.('.authorizer-field .az-x');
+  if (!x) return;
+  const box = x.closest('.authorizer-field');
+  const chip = x.closest('.az-chip');
+  const next = readAuthorizer(box).filter((selector) => selector !== chip.dataset.az);
+  // At least one: none would be "everyone who can", which is the fallback anyway.
+  if (!next.length) { toast('Keep at least one Authorizer: if none can grant something, everyone who can is asked anyway.', true); return; }
+  setAuthorizer(box, next);
+});
+globalThis.document?.addEventListener('focusin', (event) => {
+  const input = event.target?.closest?.('.authorizer-field .az-input');
+  if (!input || input.dataset.wired) return;
+  input.dataset.wired = '1';
+  const box = input.closest('.authorizer-field');
+  const combo = input.closest('.az-add');
+  wireCombo(combo, () => authorizerOptions().filter((o) => !readAuthorizer(box).includes(o.value)));
+  input.addEventListener('change', (e) => { e.stopPropagation(); if (input.value.trim()) { addAuthorizer(box, input.value); input.value = ''; } });
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && input.value.trim()) { e.preventDefault(); addAuthorizer(box, input.value); input.value = ''; }
+  });
+  input.dispatchEvent(new Event('focus'));
+});
 
 // Read a form's values back out; only return fields CHANGED from inherited.
 function collectForm(root, fields) {
@@ -3487,6 +3719,13 @@ function collectForm(root, fields) {
       const inh = JSON.parse(box.getAttribute('data-inherit') || 'null');
       const route = readResponder(box);
       if (f.required || !sameJson(normResponder(route), normResponder(responderOf(inh)))) out[f.name] = route;
+      continue;
+    }
+    if (f.type === 'authorizer') {
+      const box = root.querySelector(`.authorizer-field[data-field="${CSS.escape(f.name)}"]`);
+      if (!box) continue;
+      const value = readAuthorizer(box);
+      if (f.required || !sameJson(value, authorizerValueOf(JSON.parse(box.getAttribute('data-inherit') || 'null') ?? f.default))) out[f.name] = value;
       continue;
     }
     if (f.type === 'repoBranches') {
@@ -4566,6 +4805,7 @@ function wireFieldResets(root, fields) {
     else if (f.type === 'confirmer') box = root.querySelector(`.confirmer-field[data-confirmer="${CSS.escape(f.role || f.name)}"]`);
     else if (f.type === 'responder') box = root.querySelector(`.responder-field[data-responder="${CSS.escape(f.role || f.name)}"]`);
     else if (f.type === 'repoBranches') box = root.querySelector(`.repo-branches-field[data-repo-branches="${CSS.escape(f.name)}"]`);
+    else if (f.type === 'authorizer') box = root.querySelector(`.authorizer-field[data-field="${CSS.escape(f.name)}"]`);
     else el = root.querySelector(`[data-field="${CSS.escape(f.name)}"]`);
     const target = box || el;
     if (!target) continue;
@@ -4581,6 +4821,7 @@ function wireFieldResets(root, fields) {
         else if (f.type === 'confirmer') resetConfirmerField(box, attr);
         else if (f.type === 'responder') resetResponderField(box, attr);
         else if (f.type === 'repoBranches') resetRepoBranches(box, attr);
+        else if (f.type === 'authorizer') resetAuthorizerField(box, attr);
         else resetPlainField(el, f, attr);
         sync();
       });
@@ -4618,6 +4859,10 @@ function fieldDiffers(root, f, attr = 'data-inherit') {
   if (f.type === 'repoBranches') {
     const box = root.querySelector(`.repo-branches-field[data-repo-branches="${CSS.escape(f.name)}"]`);
     return !!box && !sameJson(readRepoBranches(box), normRepoBranches(box, JSON.parse(box.getAttribute(attr) || 'null')));
+  }
+  if (f.type === 'authorizer') {
+    const box = root.querySelector(`.authorizer-field[data-field="${CSS.escape(f.name)}"]`);
+    return !!box && !sameJson(readAuthorizer(box), authorizerValueOf(JSON.parse(box.getAttribute(attr) || 'null') ?? f.default));
   }
   const el = root.querySelector(`[data-field="${CSS.escape(f.name)}"]`);
   if (!el) return false;
@@ -5425,12 +5670,13 @@ function plainTaskError(text) {
   // the buttons beside it. ("Out of compute" is how it was said before.)
   const spent = /Out of (?:credits|compute): this month's (\$[\d.,]+) of (?:compute|\S+ credits) is used up( or held)?/i.exec(body);
   const trial = /Out of (?:credits|compute): your (\$[\d.,]+) free trial (is used up or held|ended|is used up)/i.exec(body);
-  const paidPlan = /Out of (?:credits|compute): \S+'s (computers|included models) come with a paid plan/i.exec(body);
+  // Models' wording: "AI models through tavya" (once "tavya's included models").
+  const paidPlan = /Out of (?:credits|compute): (?:\S+'s (computers|included models)|AI (models) through \S+) come with a paid plan/i.exec(body);
   const priced = /Out of credits: (.+?) would cost up to (\$[\d.,]+) of \S+ credits; (\$[\d.,]+) is left/i.exec(body);
   // Its price ceiling is below every computer that fits (or the one it names): the fixes say what it takes.
   const tooLow = /This task's max price, (\$[\d.]+\/h), is below (?:every computer that can take it|(.+?), the computer it names)/.exec(body);
   const summary = tooLow ? `Its max price (${tooLow[1]}) is below ${tooLow[2] ? `what ${tooLow[2].replace(/ \([^)]*\)$/, '')} costs` : 'every computer that can take it'}.`
-    : paidPlan ? `${siteName()}’s ${paidPlan[1]} come with a paid plan.`
+    : paidPlan ? (paidPlan[1] === 'computers' ? `${siteName()}’s computers come with a paid plan.` : `AI models through ${siteName()} come with a paid plan.`)
     : trial ? `Your ${trial[1]} free trial ${trial[2] === 'ended' ? 'has ended' : trial[2] === 'is used up or held' ? 'is used up or held by work running now' : 'is used up'}.`
     : spent ? `This month’s ${spent[1]} of ${siteName()} credits is used up${spent[2] ? ' or held by work running now' : ''}.`
     : priced ? `${priced[1][0].toUpperCase()}${priced[1].slice(1)} would cost up to ${priced[2]}; ${priced[3]} of ${siteName()} credits is left.`
@@ -8496,7 +8742,7 @@ function paramMenuFields() {
   for (const s of S.schema || []) {
     for (const p of s.params || []) {
       if (PARAM_NAME_SKIP.has(p.name) || (p.scopes && !p.scopes.includes('task'))) continue;
-      if (p.type === 'confirmer' || p.type === 'responder') continue;
+      if (p.type === 'confirmer' || p.type === 'responder' || p.type === 'authorizer') continue;
       if (p.type === 'agent') {
         for (const { sub, label } of AGENT_SUBFIELDS) {
           const key = `agent_${p.name}.${sub}`;
@@ -11702,12 +11948,14 @@ function readinessGaps(readiness, projectId) {
   // A model on the compute credit (any OpenRouter model, or Claude/Codex
   // through a model gateway, with no login or key of the organization's own)
   // that costs much more than the included one.
+  // Named by its name (readiness.includedModel); none offered: no comparison.
   const plan0 = `${settings}#settings-plan`;
-  for (const agent of (readiness.agents || []).filter((a) => a.ready && a.cost >= 1.5)) {
+  const base = readiness.includedModel;
+  for (const agent of (readiness.agents || []).filter((a) => base && a.ready && a.cost >= 1.5)) {
     const times = agent.cost >= 10 ? Math.round(agent.cost) : Math.round(agent.cost * 10) / 10;
-    gaps.push({ label: `costs ${times}× the included model`, href: plan0, warn: true, lead: 'On your credit:',
+    gaps.push({ label: `costs ${times}× ${base}`, href: plan0, warn: true, lead: 'On your credit:',
       // Claude Code or Codex through a gateway may name no model: then the harness.
-      tip: `${agent.model ? agent.model.replace(/^openrouter\//, '') : ACCOUNT_PROVIDER_LABELS[agent.provider] || agent.provider} runs on your compute credit${agent.gateway ? ` through ${agent.gateway}` : ''} at about ${times} times what a task on the included model costs. With your own login or API key, its provider bills you instead.` });
+      tip: `${agent.model ? knownModelName(agent.provider, agent.model) : ACCOUNT_PROVIDER_LABELS[agent.provider] || agent.provider} runs on your compute credit${agent.gateway ? ` through ${agent.gateway}` : ''} at about ${times} times what a task on ${base} costs. With your own login or API key, its provider bills you instead.` });
   }
   for (const need of needs.values()) {
     const name = ACCOUNT_PROVIDER_LABELS[need.provider] || need.provider;
@@ -11904,7 +12152,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
   // The main column reads like the task it describes: the prompt, the agent
   // that does it, who answers its questions, who reviews it, the computer it
   // runs on, then its branches and when it starts.
-  const agentRank = (f) => (f.type === 'agent' ? 0 : f.type === 'responder' ? 1 : f.type === 'confirmer' ? 2 : f.type === 'computer' ? 2.5 : 3);
+  const agentRank = (f) => (f.type === 'agent' ? 0 : f.type === 'responder' ? 1 : f.type === 'authorizer' ? 1.5 : f.type === 'confirmer' ? 2 : f.type === 'computer' ? 2.5 : 3);
   const agentFields = restFields.filter((f) => agentRank(f) < 3).sort((a, b) => agentRank(a) - agentRank(b));
   // "Allow several branches" does nothing for a task without repositories.
   const otherFields = restFields.filter((f) => agentRank(f) === 3 && (f.name !== 'multiPr' || worksInRepositories(projectId, inherited)));
@@ -15687,9 +15935,22 @@ function keptReviewArtifact(taskId, artifact) {
   const kept = artifact && reviewArtifactUrls.get(`${taskId}\n${artifact}`);
   return kept && Date.now() - kept.at < REVIEW_URL_MS ? kept.resolved : null;
 }
-async function resolveReviewArtifact(v, index, fresh = false) {
-  const target = v.reviewInfo?.actions?.[index]?.target;
-  const resolved = await api(`/api/tasks/${v.taskId}/review-action`, { method: 'POST', body: JSON.stringify({ index, target }) });
+// Where a list of open/run actions comes from, and the route that resolves
+// one: the Review's (`POST /review-action`), or a Status item's attachments
+// (`POST /status/:item/attachment`, wiki features/task-status § Attachments).
+function reviewActionSource(v) {
+  return { actions: () => v.reviewInfo?.actions || [],
+    call: (body) => api(`/api/tasks/${v.taskId}/review-action`, { method: 'POST', body: JSON.stringify(body) }) };
+}
+function statusAttachmentSource(v, itemId) {
+  // The item as the page has it now: attaching again may have changed its list.
+  const item = () => ((S.view?.taskId === v.taskId ? S.view : v).todos?.items || []).find((candidate) => candidate.id === itemId);
+  return { actions: () => item()?.attachments || [],
+    call: (body) => api(`/api/tasks/${v.taskId}/status/${encodeURIComponent(itemId)}/attachment`, { method: 'POST', body: JSON.stringify(body) }) };
+}
+async function resolveReviewArtifact(v, index, fresh = false, src = reviewActionSource(v)) {
+  const target = src.actions()[index]?.target;
+  const resolved = await src.call({ index, target });
   const kept = !fresh && keptReviewArtifact(v.taskId, resolved?.artifact);
   if (kept) return kept;
   if (resolved?.artifact) reviewArtifactUrls.set(`${v.taskId}\n${resolved.artifact}`, { at: Date.now(), resolved });
@@ -15697,27 +15958,28 @@ async function resolveReviewArtifact(v, index, fresh = false) {
 }
 // A row redrawn while its thumbnail is being asked for shares that answer.
 const reviewThumbnailsAsked = new Map();
-async function resolveReviewThumbnail(v, index) {
-  const { target, artifact } = v.reviewInfo?.actions?.[index] || {};
+async function resolveReviewThumbnail(v, index, src = reviewActionSource(v)) {
+  const { target, artifact } = src.actions()[index] || {};
   const kept = keptReviewArtifact(v.taskId, artifact);
   if (kept) return kept;
   const key = `${v.taskId}\n${target}\n${artifact || ''}`;
   if (!reviewThumbnailsAsked.has(key))
-    reviewThumbnailsAsked.set(key, resolveReviewArtifact(v, index).finally(() => reviewThumbnailsAsked.delete(key)));
+    reviewThumbnailsAsked.set(key, resolveReviewArtifact(v, index, false, src).finally(() => reviewThumbnailsAsked.delete(key)));
   return reviewThumbnailsAsked.get(key);
 }
 
 // Fill each image/video tile with the file itself. A tile that cannot load
 // (no access, a file gone) keeps its plain look. The conversation keeps an
 // unchanged row across renders, so a tile remembers the copy it shows and
-// loads again once its file was attached again.
-function loadReviewThumbnails(v) {
-  document.querySelectorAll('#review-actions .review-tile-media[data-thumb]').forEach((slot) => {
-    const index = Number(slot.closest('.review-tile')?.dataset.idx);
-    const shows = v.reviewInfo?.actions?.[index]?.artifact || 'unsaved';
+// loads again once its file was attached again. `root`: where the tiles are;
+// `src`: whose actions they are (the Review's, else a Status item's).
+function loadReviewThumbnails(v, root = document.getElementById('review-actions'), src = reviewActionSource(v)) {
+  root?.querySelectorAll('[data-thumb]').forEach((slot) => {
+    const index = Number(slot.closest('[data-idx]')?.dataset.idx);
+    const shows = src.actions()[index]?.artifact || 'unsaved';
     if (slot.dataset.thumbed === shows) return;
     slot.dataset.thumbed = shows;
-    resolveReviewThumbnail(v, index).then((r) => {
+    resolveReviewThumbnail(v, index, src).then((r) => {
       if (!slot.isConnected || slot.dataset.thumbed !== shows || !r?.url) return;
       slot.querySelector('img, video')?.remove();
       const media = document.createElement(slot.dataset.thumb === 'video' ? 'video' : 'img');
@@ -15739,18 +16001,19 @@ function reviewMarkdownImages(v, target) {
   };
 }
 
-// The viewer over the Review's files, from the one at `index`: ← and → (or the
-// arrow keys) step through every open action in order.
-async function openReviewGallery(v, index) {
-  const order = (v.reviewInfo?.actions || []).map((action, i) => (isReviewTile(action) ? i : -1)).filter((i) => i >= 0);
-  const refresh = (i) => () => resolveReviewArtifact(v, i, true);
-  const images = (i) => reviewMarkdownImages(v, v.reviewInfo?.actions?.[i]?.target);
+// The viewer over the Review's files (or a Status item's: `src`), from the
+// one at `index`: ← and → (or the arrow keys) step through every file in order.
+async function openReviewGallery(v, index, src = reviewActionSource(v)) {
+  const actions = src.actions();
+  const order = actions.map((action, i) => (isReviewTile(action) ? i : -1)).filter((i) => i >= 0);
+  const refresh = (i) => () => resolveReviewArtifact(v, i, true, src);
+  const images = (i) => reviewMarkdownImages(v, src.actions()[i]?.target);
   // Only one file: what it can't show, the browser downloads.
   // Its links to the wiki and Files open on the task's branch, as its messages' do.
   const writer = taskLinkWriter(v);
-  const path = (i) => v.reviewInfo?.actions?.[i]?.target;
-  if (order.length < 2) return openArtifact(await resolveReviewArtifact(v, index), refresh(index), images(index), writer, path(index));
-  const load = async (i) => ({ ...(await artifactItem(await resolveReviewArtifact(v, i), refresh(i), images(i))), writer, path: path(i) });
+  const path = (i) => src.actions()[i]?.target;
+  if (order.length < 2) return openArtifact(await resolveReviewArtifact(v, index, false, src), refresh(index), images(index), writer, path(index));
+  const load = async (i) => ({ ...(await artifactItem(await resolveReviewArtifact(v, i, false, src), refresh(i), images(i))), writer, path: path(i) });
   return showArtifactViewer({ ...(await load(index)), gallery: { order, at: order.indexOf(index), load } });
 }
 
@@ -15777,7 +16040,7 @@ async function approvePullRequest(id) {
   }
 }
 
-function wireReviewActions(v, wrap = document.getElementById('review-actions'), out = document.getElementById('review-action-out')) {
+function wireReviewActions(v, wrap = document.getElementById('review-actions'), out = document.getElementById('review-action-out'), src = reviewActionSource(v)) {
   if (!wrap) return;
   wrap.querySelectorAll('.review-action').forEach((btn) => {
     // The conversation keeps an unchanged review row across renders: wire its
@@ -15789,11 +16052,11 @@ function wireReviewActions(v, wrap = document.getElementById('review-actions'), 
       const kind = btn.getAttribute('data-kind');
       btn.disabled = true;
       try {
-        if (kind === 'open') { await openReviewGallery(v, idx); return; }
+        if (kind === 'open') { await openReviewGallery(v, idx, src); return; }
         if (kind === 'payment') {
           // Decided by whoever decides its card — a person's card by its owner,
           // who need not be able to run this task's review actions.
-          const action = v.reviewInfo?.actions?.[idx] || {};
+          const action = src.actions()[idx] || {};
           const r = await api(`/api/payments/requests/${encodeURIComponent(action.requestId || '')}/${action.operation === 'deny' ? 'deny' : 'approve'}`,
             { method: 'POST', body: JSON.stringify(action.operation === 'always' ? { always: true } : {}) });
           toast(r.alreadyResolved ? `Already ${r.status === 'denied' ? 'denied' : 'approved'}`
@@ -15802,7 +16065,7 @@ function wireReviewActions(v, wrap = document.getElementById('review-actions'), 
           await refreshTask();
           return;
         }
-        const r = await api(`/api/tasks/${v.taskId}/review-action`, { method: 'POST', body: JSON.stringify({ index: idx }) });
+        const r = await src.call({ index: idx });
         // kind === 'run': stream output; open follow-up URLs; offer Stop.
         if (out) { out.classList.remove('hidden'); out.textContent = `$ (running "${btn.textContent.trim()}")\n`; }
         if (reviewActionWs) { try { reviewActionWs.close(); } catch {} }
@@ -15816,11 +16079,11 @@ function wireReviewActions(v, wrap = document.getElementById('review-actions'), 
             if (msg.type === 'exit') exited = true;
             if (!out) return;
             if (msg.type === 'data') { out.textContent += stripAnsi(msg.data); out.scrollTop = out.scrollHeight; }
-            else if (msg.type === 'exit') { out.textContent += `\n[exited: code ${msg.code}]\n`; setStopBtn(false); }
+            else if (msg.type === 'exit') { out.textContent += `\n[exited: code ${msg.code}]\n`; setStopBtn(false, null, null, wrap); }
           } catch {}
         };
-        ws.onclose = () => setStopBtn(false);
-        setStopBtn(true, r.procId, v.taskId);
+        ws.onclose = () => setStopBtn(false, null, null, wrap);
+        setStopBtn(true, r.procId, v.taskId, wrap);
         // A server keeps running — open its pages once it's had a moment to boot,
         // unless it already failed; its output then says why.
         const openable = (Array.isArray(r.openUrls) ? r.openUrls : []).filter((u) => /^https?:/i.test(String(u)));
@@ -16014,15 +16277,15 @@ async function waitResourceChoices(taskId) {
   }
 }
 
-function setStopBtn(running, procId, taskId) {
-  const wrap = document.getElementById('review-actions');
+// A running action's Stop, beside the actions it ran from (`wrap`: the Review's, a Status item's).
+function setStopBtn(running, procId, taskId, wrap = document.getElementById('review-actions')) {
   if (!wrap) return;
-  let stop = document.getElementById('review-action-stop');
+  let stop = wrap.querySelector('.review-action-stop');
   if (!running) { if (stop) stop.remove(); return; }
   if (!stop) {
     stop = document.createElement('button');
-    stop.id = 'review-action-stop';
-    stop.className = 'btn sm danger';
+    if (wrap.id === 'review-actions') stop.id = 'review-action-stop';
+    stop.className = 'btn sm danger review-action-stop';
     stop.textContent = '■ Stop';
     wrap.appendChild(stop);
   }
@@ -16863,6 +17126,8 @@ function setupGroupHtml(run, v) {
   // A failed run is named by what ended it; a finished one by the first thing that failed on the way.
   const named = (state === 'failed' ? failed.at(-1) : failed[0])?.activity;
   const current = run.phases.findLast((entry) => !setupEnded(entry.activity.phase))?.activity;
+  // Waiting for room (a full provider, a queue), not working: no pulse.
+  const waits = state === 'live' && !!current?.waiting;
   const span = run.endTs > Number(run.ts) && state !== 'live' ? foldDuration(run.ts, run.endTs) : '';
   const labels = {
     live: restore ? 'Restoring computer' : 'Setting up computer',
@@ -16879,7 +17144,7 @@ function setupGroupHtml(run, v) {
     live: 'What tavya is doing to get the agent a computer',
     interrupted: 'This attempt stopped without saying how; a later one took over',
   };
-  const icon = { live: '<span class="presence-dot"></span>', done: '✓', warn: '!', failed: '!', stopped: '–', interrupted: '–' }[state];
+  const icon = { live: `<span class="presence-dot${waits ? ' waiting' : ''}"></span>`, done: '✓', warn: '!', failed: '!', stopped: '–', interrupted: '–' }[state];
   const key = `setup:${run.group}`;
   const owns = setupOwnsError(run, v);
   const opened = S.conversationFolds?.[`${v.taskId}/${run.conversationRole}`]?.[key];
@@ -16893,7 +17158,7 @@ function setupGroupHtml(run, v) {
     const took = ended && Number(entry.endTs) > Number(entry.ts) ? foldDuration(entry.ts, entry.endTs) : '';
     const output = a.phase === 'failed' ? setupOutput(a) : '';
     const detail = setupCause(a);
-    return `<div class="setup-phase ${esc(a.phase)}"><span class="setup-mark" aria-hidden="true">${mark || '<span class="presence-dot"></span>'}</span><div class="setup-phase-body"><div class="setup-phase-head"><span class="setup-what">${setupWhatHtml(a)}</span>${detail ? `<span class="setup-detail" title="${esc(detail)}">${esc(detail)}</span>` : ''}${took ? `<span class="setup-took">${esc(took)}</span>` : ''}</div>${output ? `<details class="activity-detail setup-output"><summary>Output</summary><pre>${esc(output)}</pre></details>` : ''}</div></div>`;
+    return `<div class="setup-phase ${esc(a.phase)}"><span class="setup-mark" aria-hidden="true">${mark || `<span class="presence-dot${a.waiting ? ' waiting' : ''}"></span>`}</span><div class="setup-phase-body"><div class="setup-phase-head"><span class="setup-what">${setupWhatHtml(a)}</span>${detail ? `<span class="setup-detail" title="${esc(detail)}">${esc(detail)}</span>` : ''}${took ? `<span class="setup-took">${esc(took)}</span>` : ''}</div>${output ? `<details class="activity-detail setup-output"><summary>Output</summary><pre>${esc(output)}</pre></details>` : ''}</div></div>`;
   }).join('');
   return `<details class="conv-fold setup-fold ${state}" data-fold="${esc(key)}" data-drawn-open="${open ? '1' : '0'}"${open ? ' open' : ''}>${head}<div class="fold-body">${rows}${owns ? setupFixesHtml(v) : ''}</div></details>`;
 }
@@ -18636,7 +18901,7 @@ function wireExplainMessages(v) {
 function conversationPresence(v, t) {
   // Its computer being made or restored: the phase under way, not "Starting agent".
   const setup = t.role === 'do' || t.shared ? liveSetup(v) : null;
-  if (setup) return { label: liveSetupText(setup), tone: 'working' };
+  if (setup) return { label: liveSetupText(setup), tone: setup.phase?.waiting ? 'waiting' : 'working' };
   if (t.shared) {
     const working = workingAgents(v), running = working[0];
     // Several at once: "Agent, Agent 1 working".
@@ -20318,6 +20583,54 @@ function statusTagsHtml(item, where) {
   return tags.join('');
 }
 
+// ── Attachments on a Status item (wiki features/task-status § Attachments) ──
+// The evidence an agent attached to an item: files of its world (saved when
+// attached, so they show what they showed then) as thumbnails or chips, web
+// pages as links, commands to run. Under the item's body in the Status tab;
+// on a row (the card's, a folded one in the tab) a paperclip with their count
+// opens its files in the viewer. Files open and commands run exactly as the
+// Review's do (wireReviewActions over statusAttachmentSource).
+function statusAttachmentsHtml(v, item) {
+  const list = item.attachments || [];
+  if (!list.length) return '';
+  const chip = (attrs, icon, label, tip) => `<${attrs} title="${esc(tip)}"><span class="status-att-icon" aria-hidden="true">${icon}</span><span class="status-att-label">${esc(label)}</span>`;
+  const chips = list.map((a, i) => {
+    const label = a.label || 'Open';
+    if (a.kind === 'open' && /^https?:\/\//i.test(a.target || ''))
+      return `${chip(`a class="status-att-chip" href="${esc(safeHref(taskLinkHref(a.target, taskLinkWriter(v))))}" target="_blank" rel="noopener"`, '↗', label, a.target)}</a>`;
+    if (a.kind === 'run')
+      return `${chip(`button type="button" class="status-att-chip review-action" data-idx="${i}" data-kind="run"`, a.server ? '▶' : '⚡', label, a.command || label)}</button>`;
+    const kind = reviewTileKind(a.target);
+    if (kind === 'image' || kind === 'video')
+      return `<button type="button" class="status-att-thumb review-action" data-idx="${i}" data-kind="open" title="${esc(label)}" aria-label="${esc(label)}"><span class="status-att-media" data-thumb="${kind}">${kind === 'video' ? '<span class="review-tile-play" aria-hidden="true">▶</span>' : ''}</span></button>`;
+    return `${chip(`button type="button" class="status-att-chip review-action" data-idx="${i}" data-kind="open"`, `<span class="status-att-ext">${esc(kind.slice(0, 4).toUpperCase())}</span>`, label, a.target || label)}</button>`;
+  }).join('');
+  return `<div class="status-att" data-status-att="${esc(item.id)}" role="group" aria-label="Attachments">${chips}</div><pre class="raw hidden status-att-out"></pre>`;
+}
+// The paperclip on an item's row: how many it has; a click opens its files.
+function statusAttachClip(item) {
+  const n = item.attachments?.length || 0;
+  if (!n) return '';
+  const tip = n === 1 ? (item.attachments[0].label || '1 attachment') : `${n} attachments`;
+  return `<button type="button" class="status-att-clip" data-status-att-open="${esc(item.id)}" title="${esc(tip)}" aria-label="${esc(`Attachments: ${item.title}`)}">${ICON.attach}${n > 1 ? `<span>${n}</span>` : ''}</button>`;
+}
+// Open an item's attachments from its paperclip: its files in the viewer (← → through them);
+// with no file to show (only pages or commands), the item itself in the Status tab.
+async function openStatusAttachments(v, itemId) {
+  const src = statusAttachmentSource(v, itemId);
+  const first = src.actions().findIndex(isReviewTile);
+  if (first < 0) { openStatusTab(v, itemId); return; }
+  try { await openReviewGallery(v, first, src); } catch (e) { toast(e.message, true); }
+}
+// Wire the attachments drawn under `root`'s items: their buttons once, their thumbnails as they load.
+function wireStatusAttachments(v, root) {
+  root?.querySelectorAll('.status-att[data-status-att]').forEach((wrap) => {
+    const src = statusAttachmentSource(v, wrap.dataset.statusAtt);
+    wireReviewActions(v, wrap, wrap.nextElementSibling?.classList.contains('status-att-out') ? wrap.nextElementSibling : null, src);
+    loadReviewThumbnails(v, wrap, src);
+  });
+}
+
 function todoItemHtml(item, reply = 'hidden', v = null) {
   const by = todoByline(item);
   const muted = todoIsDerived(item) && item.mayDecide === false;
@@ -20325,7 +20638,7 @@ function todoItemHtml(item, reply = 'hidden', v = null) {
   return `<li class="todo-item${struck ? ' done' : ''}${muted ? ' muted' : ''}${item.unseen ? ' unseen' : ''}" data-todo-id="${esc(item.id)}" data-section="${itemSection(item)}"${by ? ` title="${esc(by)}"` : ''}>
     ${todoMarkHtml(item, 'card')}
     <button type="button" class="todo-text" data-todo-open="${esc(item.id)}">${esc(item.title)}</button>
-    ${statusTagsHtml(item, 'card')}${statusReplyButton(item, reply, 'card')}${v ? statusReplyHtml(v, item, 'card') : ''}
+    ${statusAttachClip(item)}${statusTagsHtml(item, 'card')}${statusReplyButton(item, reply, 'card')}${v ? statusReplyHtml(v, item, 'card') : ''}
   </li>`;
 }
 
@@ -20363,7 +20676,7 @@ function statusSection(v) {
   const archive = archived.length ? `<button type="button" class="todo-done-toggle status-archive" data-status-fold="archive" aria-expanded="${archiveOpen}" title="Seen over two weeks ago, or put away">Archive ${archived.length}</button>
     ${archiveOpen ? `<ul class="todo-list todo-done-list">${archived.map(row).join('')}</ul>` : ''}` : '';
   const key = JSON.stringify([items.map((item) => [item.id, item.title, item.done, item.status, item.note, item.dismissed?.at, item.replaced?.at, item.withdrawn?.at,
-    item.mayDecide, item.waitingOn, item.avatarDecision, item.unseen, item.updated, item.seenAt, item.archived]), targets, now, [...(S.statusFolds?.[v.taskId] || [])], S.todoPrsOpen === v.taskId, statusReplyKey(v)]);
+    item.mayDecide, item.waitingOn, item.avatarDecision, item.unseen, item.updated, item.seenAt, item.archived, item.attachments]), targets, now, [...(S.statusFolds?.[v.taskId] || [])], S.todoPrsOpen === v.taskId, statusReplyKey(v)]);
   return `<section class="rail-sec todo-card status-card" id="task-status" data-live-key="${esc(key)}">
     <div class="rail-h"><span class="status-h">Status${conceptTip('todo')}${unseen ? `<span class="status-new" title="New since you last looked" aria-label="${unseen} new">${unseen}</span>` : ''}</span><span class="todo-h-tools"><button type="button" class="todo-plus" id="todo-expand" title="Open the Status tab" aria-label="Open the Status tab">${ICON.expand}</button><button type="button" class="todo-plus" id="todo-plus" title="Add to Status" aria-label="Add to the Status card">+</button></span></div>
     ${statusNowHtml(v, 'card')}
@@ -20877,6 +21190,8 @@ function wireTodos() {
       // Reply, its box's Send and ✕, and Show (statusReplyClick).
     } else if (target.dataset.todoOpen) {
       openStatusTab(view(), target.dataset.todoOpen);
+    } else if (target.dataset.statusAttOpen) {
+      await openStatusAttachments(view(), target.dataset.statusAttOpen);
     } else if (target.id === 'todo-expand') {
       openStatusTab(view());
     } else if (target.id === 'todo-confirm') {
@@ -21019,12 +21334,12 @@ function statusTabItemHtml(v, item, state) {
     const meta = [by && `<span class="todo-meta">${esc(by)}</span>`, statusFromHtml(item)].filter(Boolean).join('');
     detail = `<div class="todo-detail">
       ${note}${item.status === 'blocked' ? statusWaitsOnHtml(v, item) : ''}${statusByTaskHtml(item)}
-      ${item.body ? todoMarkdownHtml(item.body) : ''}
+      ${item.body ? todoMarkdownHtml(item.body) : ''}${statusAttachmentsHtml(v, item)}
       ${form ? `<div class="todo-form" data-form-author="${esc(item.formAuthor || '')}">${form}</div>` : ''}
       <div class="todo-detail-foot">${picker}${act}${replyAndSeenHtml}${waiting}${avatarDecisionHtml(item.avatarDecision)}${meta}<span class="q-spacer"></span>${own}</div>
     </div>`;
   }
-  const key = JSON.stringify([item.id, item.title, item.body, item.done, item.status, item.note, item.waitsOn, item.task, item.taskLink?.path, item.dismissed?.at, item.replaced?.at, item.withdrawn?.at,
+  const key = JSON.stringify([item.id, item.title, item.body, item.attachments, item.done, item.status, item.note, item.waitsOn, item.task, item.taskLink?.path, item.dismissed?.at, item.replaced?.at, item.withdrawn?.at,
     item.mayDecide, item.waitingOn, item.form, item.mine, item.doneByLabel, item.avatarDecision, item.unseen, item.updated, item.seenAt, item.putAway, item.from?.messageId,
     expanded, editing && `editing:${!!state.edit.preview}`, item.position, state.statusDraft?.id === item.id && JSON.stringify(state.statusDraft), reply,
     S.statusReply?.itemId === item.id && S.statusReply.where === 'tab', S.statusReplySent?.itemId === item.id && S.statusReplySent.at]);
@@ -21034,7 +21349,7 @@ function statusTabItemHtml(v, item, state) {
       ${draggable ? '<span class="todo-grip" title="Drag to reorder (Alt+↑/↓)" aria-hidden="true">⋮⋮</span>' : '<span class="todo-grip-gap"></span>'}
       ${todoMarkHtml(item, 'tab')}
       <button type="button" class="todo-ov-title" data-todo-toggle="${esc(item.id)}" tabindex="-1"${muted && item.waitingOn ? ` title="${esc(`Waiting on ${item.waitingOn}`)}"` : ''}>${esc(item.title)}</button>
-      ${statusTagsHtml(item, 'tab')}${dismiss}
+      ${expanded ? '' : statusAttachClip(item)}${statusTagsHtml(item, 'tab')}${dismiss}
       <span class="todo-chevron" aria-hidden="true">${expanded ? '▾' : '▸'}</span>
     </div>
     ${detail}${statusReplyHtml(v, item, 'tab')}
@@ -21151,6 +21466,7 @@ function paintStatusTab() {
   rowEls.forEach((row) => { row.tabIndex = row === current ? 0 : -1; });
   if (active && active.isConnected && host.contains(active) && document.activeElement !== active) active.focus({ preventScroll: true });
   wireMessageForms(list, v);
+  wireStatusAttachments(v, list);
   typesetMath(list);
   if (state.scrollTo) {
     const row = state.scrollTo === 'add' ? list.querySelector('.todo-ov-add') : list.querySelector(`.todo-ov-item[data-todo-id="${CSS.escape(state.scrollTo)}"]`);
@@ -21244,8 +21560,10 @@ function wireStatusTab(host) {
       if (row && !event.target.closest('.todo-detail, .status-reply-box, .status-reply-sent, input, textarea, select, form')) toggle(row.dataset.todoId);
       return;
     }
-    // The foot's own controls (Confirm, review actions, resources) are wired where they are drawn.
+    // The foot's own controls (Confirm, review actions, resources) are wired where they are drawn, as are an item's attachments.
     if (button.closest('#status-foot') && !button.closest('.todo-alldone, .todo-prs')) return;
+    if (button.closest('.status-att')) return;
+    if (button.dataset.statusAttOpen) { await openStatusAttachments(v(), button.dataset.statusAttOpen); return; }
     const st = state();
     if (await statusReplyClick(v(), button, 'tab')) return;
     if (button.id === 'todo-ov-add') { st.add = st.add || { section: 'work', title: '', body: '' }; st.focusField = 'add'; st.scrollTo = 'add'; repaint(); }
@@ -21592,7 +21910,10 @@ function paramsSection(v) {
     const own = drafted ? editDraft.values[f.name] ?? '' : paramCurrentValue(f, v, rec);
     // What the run has: its recorded value, the controls' starting point.
     const ran = paramEffective(v, f.name);
-    const inherited = drafted ? undefined : ran && 'value' in ran ? ran.value : inheritedAll[f.name];
+    const base = drafted ? undefined : ran && 'value' in ran ? ran.value : inheritedAll[f.name];
+    // A route's agent naming no model runs on its role's Task default (agentDefault).
+    const routeDefault = (f.type === 'confirmer' || f.type === 'responder') && inheritedAll[f.name]?.agentDefault;
+    const inherited = routeDefault && base && typeof base === 'object' && !base.agentDefault ? { ...base, agentDefault: routeDefault } : base;
     // Every agent is the same block as in the task form — interactive when
     // editable, its controls disabled when frozen. The main agent's row also
     // holds the task's own (separately editable) authorization.
@@ -21615,6 +21936,15 @@ function paramsSection(v) {
       return `<div class="${isEditable ? 'pf-edit-row' : 'pf-frozen'}" data-row="${esc(f.name)}"><div class="form-row">${label}${block}</div></div>`;
     }
     if (f.type === 'coordinator') return coordinatorParamRow(f, own, isEditable, frozenLabel);
+    // Who decides its requests: changed any time while it runs, saved at once (PUT …/authorizer).
+    if (f.type === 'authorizer') {
+      const ownValue = rec?.params?.[f.name];
+      const value = ownValue ?? (ran && 'value' in ran ? ran.value : undefined);
+      const legacy = ran && !('value' in ran) && !ownValue && ran.source === 'start';
+      const block = authorizerFieldHtml(f, value ?? (legacy ? [] : undefined), legacy ? [] : inheritedAll[f.name], { frozen: terminal, live: terminal ? '' : v.taskId })
+        .replace('<span class="az-chips">', legacy ? '<span class="az-chips"><span class="pf-summary" title="Started before tasks had an Authorizer: everyone who can is asked">Everyone who can</span>' : '<span class="az-chips">');
+      return `<div class="form-row ${terminal ? 'pf-frozen' : 'pf-edit-row'}" data-row="${esc(f.name)}">${head(f, !terminal)}${block}</div>`;
+    }
     if (isEditable) return `<div class="pf-edit-row" data-row="${esc(f.name)}">${f.type === 'boolean'
       ? renderField(f, own, inherited).replace('<span style="flex:1"></span>', `${paramSourceHtml(f, v, rec, true)}<span style="flex:1"></span>`)
       : marked(renderField(f, own, inherited), f)}</div>`;
@@ -21628,7 +21958,7 @@ function paramsSection(v) {
   };
   // The task form's order: the prompt, its agents, then where it runs.
   const rank = (f) => (f.bind === 'prompt' ? -1 : f.type === 'agent' && !f.calledAgent ? 0 : f.type === 'responder' ? 1
-    : f.type === 'confirmer' ? 2 : f.calledAgent ? 3 : f.type === 'computer' ? 3.5 : 4);
+    : f.type === 'authorizer' ? 1.5 : f.type === 'confirmer' ? 2 : f.calledAgent ? 3 : f.type === 'computer' ? 3.5 : 4);
   const agentFields = fields.filter((f) => rank(f) < 4 && f.type !== 'coordinator').sort((a, b) => rank(a) - rank(b));
   // A run started without repositories ignores "Allow several branches" (worksInRepositories).
   const startedRepos = paramEffective(v, 'repos');
@@ -21662,7 +21992,7 @@ function paramsSection(v) {
   const triggers = `<div class="form-row pf-frozen" data-row="__triggers"><div class="label-row"><label>Triggers</label>${conceptTip('trigger')}${lock}<span class="label-row-fill"></span></div>
     <div class="pf-ro">${esc(starts.length ? triggerSummary(starts) : 'None')}</div></div>`;
   const avatar = rec?.params?.avatar;
-  const avatarRow = `<div class="form-row pf-frozen" data-row="__avatar"><div class="switch"><input type="checkbox" disabled ${avatar ? 'checked' : ''} aria-label="Authorizer"><label>Authorizer</label>${conceptTip('avatar')}${lock}<span style="flex:1"></span></div></div>`;
+  const avatarRow = `<div class="form-row pf-frozen" data-row="__avatar"><div class="switch"><input type="checkbox" disabled ${avatar ? 'checked' : ''} aria-label="Is an Authorizer"><label>Is an Authorizer</label>${conceptTip('avatar')}${lock}<span style="flex:1"></span></div></div>`;
   const coordinatorField = fields.find((f) => f.type === 'coordinator');
   const longRunning = fields.find((f) => f.name === 'longRunning');
   const coordinatorRows = [
@@ -21795,7 +22125,10 @@ function paramCurrentValue(f, v, rec) {
 // keep their tokens (@creator), as everywhere else they are written.
 function displayParam(f, val) {
   if (val === undefined || val === null || val === '') return 'Default';
-  const agent = (spec) => spec?.provider ? `${harnessLabel(spec.provider)} · ${modelLabel(spec.provider, spec.model)}` : 'Default';
+  // What each agent runs (agentRuns), against its role's Task default.
+  const shown = S.paramDefaults?.[f.name];
+  const roleDefault = f.type === 'agent' ? shown : shown?.agentDefault;
+  const agent = (spec) => spec?.provider || spec?.resumeFrom || roleDefault?.provider ? agentRunsText(spec, { role: f.role || f.name, roleDefault }) : 'Default';
   if (f.type === 'agent') return agent(val);
   if (f.type === 'computer') return computerSummary(val);
   if (f.type === 'confirmer') {
@@ -21807,6 +22140,7 @@ function displayParam(f, val) {
     const route = responderOf(val);
     return route.kind === 'agent' ? `Agent (${agent(route)})` : (route.audience || ['@creator']).join(', ');
   }
+  if (f.type === 'authorizer') return authorizerValueOf(val).map(authorizerLabel).join(', ') || 'Everyone who can';
   if (Array.isArray(val)) return val.join(', ') || 'None';
   if (typeof val === 'boolean') return val ? 'On' : 'Off';
   if (f.optionLabels?.[val]) return f.optionLabels[val];
@@ -25583,7 +25917,7 @@ function avatarSectionHtml(value, judge) {
   const callers = (setting?.callableBy?.length && !everyone ? setting.callableBy : ['@project']).join(', ');
   return `<div class="form-row" data-row="__avatar">
     <div class="tf-avatar-line">
-      <label class="tf-avatar-toggle"><input type="checkbox" class="toggle" id="tf-avatar" ${setting ? 'checked' : ''}> Authorizer</label>${conceptTip('avatar')}
+      <label class="tf-avatar-toggle"><input type="checkbox" class="toggle" id="tf-avatar" ${setting ? 'checked' : ''}> Make it an Authorizer</label>${conceptTip('avatar')}
       <span class="risk-chip">! At your own risk</span>${policyTip(judge ? JUDGE_DISCLAIMER : AVATAR_DISCLAIMER)}
     </div>
     <div class="tf-avatar-options" ${setting ? '' : 'hidden'}>
@@ -28772,11 +29106,11 @@ function renderWikiEditor(info, proj, pane, page) {
 function settingsView(proj) {
   if (!proj) return `<div class="empty">Select a project.</div>`;
   return `<div class="organization-settings"><div class="settings-header">${scopeTitle('Project settings', proj.name)}</div><div class="settings-layout">
-    <nav class="settings-nav" aria-label="Project settings sections"><a href="#project">Project</a><a href="#project-agents">Agents</a><a href="#project-defaults">Task defaults</a><a href="#project-payments">Passwords &amp; payments</a><a href="#project-people">People &amp; authorization</a><a href="#project-workflows">Workflows</a><a href="#project-advanced" data-settings-advanced hidden>Advanced</a></nav><div class="settings-content">
+    <nav class="settings-nav" aria-label="Project settings sections">${settingsSearchHtml()}<a href="#project">Project</a><a href="#project-agents">Agents</a><a href="#project-defaults">Task defaults</a><a href="#project-payments">Passwords &amp; payments</a><a href="#project-people">People &amp; authorization</a><a href="#project-workflows">Workflows</a><a href="#project-advanced" data-settings-advanced hidden>Advanced</a></nav><div class="settings-content">
     <div class="settings-section-title" id="project"><div>Project</div></div>
     <div class="project-config-section" id="project-git"><div><h2>Git &amp; GitHub ${policyTip('Everyone in this project gets access to its repositories on GitHub automatically.')}</h2></div></div>
     <div class="card"><div id="project-repositories">Loading…</div></div>
-    <div class="project-config-section" id="project-secrets"><div><h2>Secrets ${conceptTip('secret', 'Passwords and keys agents use without seeing them belong in the vault instead.')}</h2></div></div>
+    <div class="project-config-section" id="project-secrets" data-search="env environment variables api keys tokens"><div><h2>Secrets ${conceptTip('secret', 'Passwords and keys agents use without seeing them belong in the vault instead.')}</h2></div></div>
     <div class="card"><div id="project-secrets-box">Loading…</div></div>
     <div class="project-config-section" id="project-data"><div><h2>Data ${conceptTip('data', `Choose Data when ${siteName()} should capture and version the files; Storage only decides where the encrypted revisions live. A live S3 bucket, database or API that tasks call directly belongs under Services, with its access key under Secrets.`)}</h2></div></div>
     <div class="card"><div id="project-data-box">Loading…</div></div>
@@ -28791,7 +29125,7 @@ function settingsView(proj) {
     <div class="card"><div id="project-events-box">Loading…</div></div>
     <div class="settings-section-title" id="project-agents"><div>Agents</div></div>
     <div class="card"><div class="section-h section-h-action"><span>Account order ${policyTip('Tasks in this project use the first available account. Drag to reorder; switch one off to skip it here.')}</span><a class="btn sm ghost organization-settings-link" data-spa href="${globalRoute('organization', organizationById(proj.organizationId))}#settings-agents">Manage accounts</a></div><div id="cred-editor-project">Loading…</div></div>
-    <div class="settings-section-title" id="project-defaults"><div>Task defaults</div></div>
+    <div class="settings-section-title" id="project-defaults" data-search="model effort"><div>Task defaults</div></div>
     ${settingsForms('project', proj.id)}
     <div class="settings-section-title" id="project-payments"><div>Passwords &amp; payments</div></div>
     <div class="card" id="project-connections"><div class="section-h">Connected apps ${policyTip('Apps this project’s tasks can use. Accounts you connect here belong to the project: its maintainers manage them, and only its tasks use them.')}</div>
@@ -29126,6 +29460,26 @@ async function hydrateOrganizationRelays(organizationId) {
       finally { input.disabled = false; }
     };
   } catch (error) { paneError(box, error, () => hydrateOrganizationRelays(organizationId)); }
+}
+
+// Whether members may "Approve all I hold" here (wiki features/task-authorizer). Off stops it at once.
+async function hydrateOrganizationAutoApprove(organizationId) {
+  const box = $('#organization-auto-approve');
+  if (!box) return;
+  const url = `/api/organizations/${encodeURIComponent(organizationId)}/auto-approve`;
+  try {
+    const settings = await api(url);
+    if (!box.isConnected) return;
+    box.innerHTML = `<div class="setting-row"><label class="setting-label" for="organization-auto-approve-toggle">Automatic approvals</label>
+      <span class="setting-value"><input type="checkbox" class="toggle" id="organization-auto-approve-toggle" aria-label="Allow “Approve all I hold”" ${settings.allowed ? 'checked' : ''} ${settings.canManage ? '' : 'disabled'}><span class="dangerous-mark">Dangerous</span>${policyTip('Members may turn on “Approve all I hold”: requests from their own tasks are approved automatically, within what they hold. Off stops it at once.')}</span></div>`;
+    const input = box.querySelector('input');
+    input.onchange = async () => {
+      input.disabled = true;
+      try { const saved = await api(url, { method: 'PUT', body: JSON.stringify({ allowed: input.checked }) }); S.autoApprove = undefined; toast(saved.allowed ? 'Automatic approvals allowed' : 'Automatic approvals off'); }
+      catch (error) { input.checked = !input.checked; toast(error.message, true); }
+      finally { input.disabled = false; }
+    };
+  } catch (error) { paneError(box, error, () => hydrateOrganizationAutoApprove(organizationId)); }
 }
 
 // Where Ask goes (wiki features/computerless-tasks § Ask): a quick task per
@@ -30585,7 +30939,7 @@ function agentAccountsCard() {
 
 function globalSettingsView(embedded = false) {
   return `
-    ${embedded ? `<div class="settings-section-title" id="settings-defaults"><div>Task defaults</div></div>` : '<div class="page-title">Organization settings</div><p style="color:var(--ink-2);margin-top:-8px">How new tasks behave unless a project or task deliberately changes something.</p>'}
+    ${embedded ? `<div class="settings-section-title" id="settings-defaults" data-search="model effort"><div>Task defaults</div></div>` : '<div class="page-title">Organization settings</div><p style="color:var(--ink-2);margin-top:-8px">How new tasks behave unless a project or task deliberately changes something.</p>'}
     ${settingsForms('global')}
     <div class="settings-section-title" id="settings-payments"><div>Passwords &amp; payments</div></div>
     <div class="card" id="settings-connections"><div class="section-h">Connected apps ${conceptTip('app', 'Choose which ones new tasks get in Task defaults.')}</div>
@@ -31892,6 +32246,7 @@ function credentialRequestRows(requests, items, { historyLimit = 5, showEmpty = 
           ${requestReasonLine(request, request.why, inTask)}
           ${request.asksAgain ? `<div class="approval-request-help">Asked again: ${esc(request.asksAgain)}</div>` : ''}
           ${subTaskAskLine(request)}
+          ${request.authorizerRoute?.fallback ? `<div class="approval-request-help">${authorizerRouteHtml(request)}</div>` : ''}
           ${request.kind === 'reset' ? `<div class="approval-request-help">Update it in the vault or send the task a reset code, then allow it; ${siteNameMarkup()} resumes the agent.</div>`
             : request.mode === 'reveal' ? `<div class="approval-request-warn">The agent will see it in plain text: it goes to the model provider and may end up in training data.</div>`
             : item?.type === 'passkey' ? '' : `<div class="approval-request-warn caution">The agent never sees it, but a misbehaving agent could still misuse it, e.g. on a malicious site.</div>`}
@@ -31913,7 +32268,7 @@ function credentialRequestRows(requests, items, { historyLimit = 5, showEmpty = 
       `<div class="approval-history-row"><span class="chip ${request.status === 'denied' ? 'failed' : 'done'}">${esc(request.status)}</span>
         <span>${request.itemId ? esc(itemLabel(request.itemId)) : esc(request.domain || request.name || '?')}</span>
         <span class="task-sub">${esc(({ once: 'Allowed once', task: 'Allowed for this task', always: 'Always allowed', deny: 'Denied', dismiss: 'Ignored' })[request.resolution?.action] || request.resolution?.action || '')}</span>
-        ${decisionHtml(request)}</div>`).join('')}</div>`
+        ${decisionHtml(request)}${authorizerRouteHtml(request)}</div>`).join('')}</div>`
     : '';
   return pendingHtml + history;
 }
@@ -31959,6 +32314,34 @@ function waitingOnHtml(request) {
   return request.waitingOn ? `<span class="task-sub" title="Only they can decide this">Waiting on ${esc(request.waitingOn)}</span>` : '';
 }
 
+// How the task's Authorizer field routed a request (wiki features/task-authorizer): one
+// short line — fallback to everyone who can, or approved automatically (with Revoke).
+function authorizerRouteHtml(request) {
+  const route = request.authorizerRoute;
+  if (!route) return '';
+  const name = (principal) => principal.startsWith('user:') ? principalLabel({ kind: 'user', userId: principal.slice(5) }) : authorizerLabel(principal);
+  if (route.auto) {
+    const revoked = request.status === 'revoked' || !!route.auto.revoked;
+    return `<span class="az-route" title="${esc(`Approved at once under ${name(`user:${route.auto.userId}`)}’s “Approve all I hold”`)}">⚡ ${revoked ? 'Revoked' : `Approved automatically for ${esc(name(`user:${route.auto.userId}`))}`}</span>${revoked ? '' : ` <button type="button" class="btn sm" data-aa-revoke="${esc(request.id)}" data-aa-task="${esc(request.taskId || request.target?.taskId || '')}">Revoke</button>`}`;
+  }
+  if (route.fallback) {
+    const unable = (route.unable || []).map(name).join(', ');
+    return `<span class="az-route" title="${esc(unable ? `${unable} can’t grant this` : 'Its Authorizer can’t grant this')}">Its Authorizer can’t grant this · asked everyone who can</span>`;
+  }
+  return '';
+}
+function requestedFromWords(request) {
+  return request.authorizerRoute?.asked?.length && !request.authorizerRoute.fallback && !request.authorizerRoute.auto ? 'Asked its Authorizer:' : 'Requested from';
+}
+globalThis.document?.addEventListener('click', async (event) => {
+  const button = event.target?.closest?.('.approval-history-row [data-aa-revoke], .approval-request [data-aa-revoke], .credential-request [data-aa-revoke]');
+  if (!button) return;
+  button.disabled = true;
+  // `?taskId=` scopes the call to the task's project, as for any task route.
+  try { await api(`/api/auto-approvals/${encodeURIComponent(button.dataset.aaRevoke)}/revoke?taskId=${encodeURIComponent(button.dataset.aaTask)}`, { method: 'POST', body: '{}' }); toast('Revoked'); }
+  catch (error) { toast(plainError(error.message), true); button.disabled = false; }
+});
+
 function permissionRequestRows(requests, { historyLimit = 20, inTask = false } = {}) {
   const pending = requests.filter((request) => request.status === 'pending');
   const recent = requests.filter((request) => request.status !== 'pending').slice(-historyLimit).reverse();
@@ -31969,10 +32352,10 @@ function permissionRequestRows(requests, { historyLimit = 20, inTask = false } =
       </div>
       ${requestReasonLine(request, request.reason, inTask)}
       ${subTaskAskLine(request)}
-      <div class="approval-request-help">Requested from ${request.audience.map((selector) => {
+      <div class="approval-request-help">${requestedFromWords(request)} ${request.audience.map((selector) => {
         const grantor = selector.startsWith('task:') ? (request.grantorTasks || []).find((task) => task.id === selector.slice(5)) : undefined;
         return grantor ? credentialRequestTaskLink({ taskId: grantor.id, task: grantor }) : esc(selector);
-      }).join(', ')}.</div>
+      }).join(', ')}. ${authorizerRouteHtml(request)}</div>
     </div>
     <div class="approval-request-actions">
       ${mayApproveRequest(request) ? '<button class="btn sm primary" data-preq-act="approve" title="Only this task’s agent gets it">Allow</button>' : waitingOnHtml(request)}
@@ -31984,7 +32367,7 @@ function permissionRequestRows(requests, { historyLimit = 20, inTask = false } =
     ? `<div class="approval-history"><div class="section-h">Recent permission decisions</div>${recent.map((request) =>
       `<div class="approval-history-row"><span class="chip ${request.status === 'denied' ? 'failed' : request.status === 'withdrawn' ? '' : 'done'}"${request.withdrawn ? ` title="${esc(`Withdrawn: ${request.withdrawn.reason}`)}"` : ''}>${esc(request.status)}</span>
         <span class="mono">${[...request.capabilities, ...(request.projectIds || []).map((id) => `+ ${projectById(id)?.name || id}`)].map(esc).join(', ')}</span>
-        ${decisionHtml(request)}</div>`).join('')}</div>`
+        ${decisionHtml(request)}${authorizerRouteHtml(request)}</div>`).join('')}</div>`
     : '';
   return pendingHtml + history;
 }
@@ -32039,10 +32422,10 @@ function authorizationRequestRows(requests, { historyLimit = 20 } = {}) {
         ${request.dismissed ? ignoredChip() : ''}${avatarDecisionHtml(request.avatarDecision)}
       </div>
       <div class="task-sub">${esc(request.reason)}</div>
-      <div class="approval-request-help">Requested from ${request.audience.map((selector) => {
+      <div class="approval-request-help">${requestedFromWords(request)} ${request.audience.map((selector) => {
         const grantor = selector.startsWith('task:') ? (request.grantorTasks || []).find((task) => task.id === selector.slice(5)) : undefined;
         return grantor ? credentialRequestTaskLink({ taskId: grantor.id, task: grantor }) : esc(selector);
-      }).join(', ')}. Only this ${esc(request.target.kind)} gets it, not whoever asked.</div>
+      }).join(', ')}. Only this ${esc(request.target.kind)} gets it, not whoever asked. ${authorizerRouteHtml(request)}</div>
     </div>
     <div class="approval-request-actions">
       ${canResolve ? `<button class="btn sm primary" data-areq-act="approve" title="${authorizationApproveTip(request)}">${authorizationApproveLabel(request)}</button>` : waitingOnHtml(request)}
@@ -32054,7 +32437,7 @@ function authorizationRequestRows(requests, { historyLimit = 20 } = {}) {
   const history = recent.length ? `<div class="approval-history"><div class="section-h">Recent authorization decisions</div>${recent.map((request) =>
     `<div class="approval-history-row"><span class="chip ${request.status === 'denied' ? 'failed' : request.status === 'withdrawn' ? '' : 'done'}"${request.withdrawn ? ` title="${esc(request.withdrawn.reason)}"` : ''}>${esc(request.status)}</span>
       <span>${esc(authorizationSummary(request.authorization, S.projects))}</span>
-      ${decisionHtml(request)}</div>`).join('')}</div>` : '';
+      ${decisionHtml(request)}${authorizerRouteHtml(request)}</div>`).join('')}</div>` : '';
   return pendingHtml + history;
 }
 
@@ -35667,6 +36050,10 @@ function personalCard() {
       <div class="section-sub">My Authorizer ${policyTip('An agent that approves requests for you, where you switch it on: items set to “My Authorizer decides” in that organization. Only your own Authorizers that can review can be chosen.')}</div>
       <div class="setting-rows personal-avatars">Loading…</div>
     </div>
+    <div class="personal-section" data-personal="auto-approve">
+      <div class="section-sub">As a task’s Authorizer ${conceptTip('task-authorizer')}</div>
+      <div class="setting-rows personal-auto-approve">Loading…</div>
+    </div>
   </div>`;
 }
 
@@ -35742,6 +36129,48 @@ async function hydratePersonalAvatars() {
   }));
 }
 
+// "Approve all I hold" (wiki features/task-authorizer): per organization, only you
+// set it, from your own session; it asks once before it turns on. Off in an
+// organization that disallows it. What it approved is listed, each with Revoke.
+const AUTO_APPROVE_TIP = 'When you’re the Authorizer of a task acting for you, whatever it asks that you could grant is approved at once, without asking you. Anything that can message such a task could get everything you hold. Never spending, your personal items or app sign-ins.';
+async function hydrateAutoApprove() {
+  const box = $('#profile-personal .personal-auto-approve');
+  if (!box) return;
+  let organizations;
+  try { ({ organizations = [] } = await api('/api/user/auto-approve') ?? {}); }
+  catch (error) { box.innerHTML = `<div class="setting-muted">${esc(plainError(error.message))}</div>`; return; }
+  const lists = await Promise.all(organizations.map((org) => api(`/api/user/auto-approvals?organizationId=${encodeURIComponent(org.organizationId)}`).catch(() => [])));
+  box.innerHTML = organizations.length ? organizations.map((org, index) => {
+    const approvals = Array.isArray(lists[index]) ? lists[index] : [];
+    const off = !org.allowed;
+    return `<div class="setting-row">
+      <span class="setting-label">${esc(org.name)}</span>
+      <span class="setting-value"><label class="switch-inline" title="${esc(off ? 'Turned off for this organization by its admins' : '')}"><input type="checkbox" class="toggle" data-auto-org="${esc(org.organizationId)}" ${org.enabled && !off ? 'checked' : ''} ${off ? 'disabled' : ''} aria-label="${esc(`Approve all I hold in ${org.name}`)}"> Approve all I hold</label><span class="dangerous-mark">Dangerous</span>${policyTip(off ? 'Turned off for this organization by its admins.' : AUTO_APPROVE_TIP)}</span>
+    </div>${approvals.length ? `<details class="auto-approvals"><summary>Approved automatically (${approvals.length})</summary>${approvals.map((a) => `<div class="aa-row${a.revoked ? ' revoked' : ''}">
+        <a class="aa-task" href="${esc(a.task ? taskUrl(a.task.id, a.task) : '#')}">${esc(a.task?.num != null ? `#${a.task.num}` : 'Task')}</a>
+        <span class="aa-what" title="${esc(a.what)}">${esc(a.what)}</span><span class="setting-muted">${esc(new Date(a.at).toLocaleDateString())}</span>
+        ${a.revoked ? '<span class="setting-muted">Revoked</span>' : `<button type="button" class="btn sm" data-aa-revoke="${esc(a.requestId)}" data-aa-task="${esc(a.taskId)}">Revoke</button>`}
+      </div>`).join('')}</details>` : ''}`;
+  }).join('') : '<div class="queue-empty">No organizations yet.</div>';
+  box.querySelectorAll('input[data-auto-org]').forEach((input) => input.addEventListener('change', async () => {
+    const enabled = input.checked;
+    if (enabled && !confirm('Approve automatically everything your own tasks ask for that you could grant? Anything that can message those tasks could then get it.')) { input.checked = false; return; }
+    input.disabled = true;
+    try {
+      await api('/api/user/auto-approve', { method: 'PUT', body: JSON.stringify({ organizationId: input.dataset.autoOrg, enabled }) });
+      S.autoApprove = undefined;
+      toast(enabled ? 'On: your tasks’ requests within what you hold are approved automatically' : 'Off');
+    } catch (error) { toast(plainError(error.message), true); }
+    await hydrateAutoApprove();
+  }));
+  box.querySelectorAll('[data-aa-revoke]').forEach((button) => button.addEventListener('click', async () => {
+    button.disabled = true;
+    try { await api(`/api/auto-approvals/${encodeURIComponent(button.dataset.aaRevoke)}/revoke?taskId=${encodeURIComponent(button.dataset.aaTask)}`, { method: 'POST', body: '{}' }); toast('Revoked'); }
+    catch (error) { toast(plainError(error.message), true); }
+    await hydrateAutoApprove();
+  }));
+}
+
 function wirePersonalCard() {
   const card = $('#profile-personal');
   if (!card) return;
@@ -35765,6 +36194,7 @@ function wirePersonalCard() {
   });
   void hydratePersonalItems();
   void hydratePersonalAvatars();
+  void hydrateAutoApprove();
   for (const [, , , hydrate] of personalSections()) void hydrate(card);
 }
 
@@ -35792,6 +36222,7 @@ function profileView() {
     <div class="profile-identity">
       <div class="profile-avatar">${u?.image ? `<img src="${esc(u.image)}" alt="">` : esc(initial)}</div>
       <div class="profile-meta"><h1 class="page-title">${esc(name)}</h1></div>
+      ${settingsSearchHtml({ floating: true })}
     </div>
     ${u ? `<div class="card profile-card">
       <div class="section-h">Account</div>
@@ -36297,6 +36728,8 @@ function wireProfileView() {
   });
   if (S.profileUserId && S.profileUserId !== S.user?.id) return;
   wireNotificationsCard();
+  const profileSearch = $('#settings-search');
+  if (profileSearch) wireSettingsSearch(profileSearch.closest('.profile-page'));
   wireThisApp().catch(() => {});
   wireAppRelay().catch(() => {});
   wirePhoneApp().catch(() => {});
@@ -36522,7 +36955,7 @@ function wireSettingsNavigation() {
   const layout = document.querySelector('.settings-layout');
   if (!layout) return;
   const content = layout.querySelector('.settings-content');
-  const links = [...layout.querySelectorAll('.settings-nav a[href^="#"]')];
+  const links = [...layout.querySelectorAll('.settings-nav a[href^="#"]:not(.settings-search-result)')];
   if (!links.length || !content) return;
   if (!content.querySelector('.settings-pane')) {
     // Group each section title + the cards under it, then wrap the groups into
@@ -36550,7 +36983,7 @@ function wireSettingsNavigation() {
     }
   }
   const panes = [...content.querySelectorAll('.settings-pane')];
-  const activate = (id) => {
+  const activate = (id, { scroll = true } = {}) => {
     const visibleLinks = links.filter((link) => !link.hidden);
     const nested = id ? [...content.querySelectorAll('[id]')].find((node) => node.id === id) : undefined;
     const nestedPane = nested?.closest('.settings-pane')?.dataset.pane;
@@ -36560,7 +36993,7 @@ function wireSettingsNavigation() {
     panes.forEach((pane) => pane.classList.toggle('active', pane.dataset.pane === target));
     links.forEach((link) => link.classList.toggle('active', link.getAttribute('href') === `#${target}`));
     // A link to a card inside a pane (#settings-computers) lands on that card.
-    if (nested && nestedPane === target && nestedPane !== id) requestAnimationFrame(() => nested.scrollIntoView?.({ block: 'start' }));
+    if (scroll && nested && nestedPane === target && nestedPane !== id) requestAnimationFrame(() => nested.scrollIntoView?.({ block: 'start' }));
   };
   links.forEach((link) => {
     // onclick assignment (not addEventListener) keeps re-wiring idempotent —
@@ -36575,6 +37008,240 @@ function wireSettingsNavigation() {
     };
   });
   activate(location.hash.slice(1));
+  wireSettingsSearch(layout, activate);
+}
+
+// ── Settings search ───────────────────────────────────────────────────────────
+// One field at the top of every settings rail (in the header of a page without
+// one, Profile) finds a pane, a card or a single setting in any pane, not only
+// the open one. The index is read from the page
+// as rendered — the same markup that draws the settings — so a new setting is
+// searchable the moment it renders, and nothing the person may not see is in
+// it: cards their authorization hides carry `hidden`, and panes they cannot
+// open are not rendered or have a hidden rail link. A definition may add
+// `data-search="…"` words people would use for it ("env" for Secrets).
+const SETTINGS_SEARCH_HEADINGS = '.settings-section-title, .project-config-section h2, .section-h, .section-sub, summary, legend';
+const SETTINGS_SEARCH_LABELS = '.setting-label, .label-row > label, label.form-row > span:first-child, .switch > label';
+function settingsSearchHtml({ floating = false } = {}) {
+  const query = settingsSearchState.path === location.pathname ? settingsSearchState.query : '';
+  return `<div class="settings-search${floating ? ' floating' : ''}${query ? ' has-query' : ''}" role="search">
+    <label class="rail-search-box"><svg class="rail-search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4.5 4.5"/></svg>
+    <input id="settings-search" type="search" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="settings-search-results" data-shortcut="nav.search"
+      aria-label="Search settings" placeholder="Search settings" title="${esc(commandHint('Search settings', 'nav.search'))}" value="${esc(query)}" autocomplete="off" spellcheck="false"></label>
+    <div class="settings-search-results" id="settings-search-results" role="listbox" aria-label="Settings found" hidden></div>
+  </div>`;
+}
+let settingsSearchState = { path: '', query: '' };
+const settingsSearchField = () => { const field = $('#settings-search'); return field?.getClientRects().length ? field : null; };
+
+const searchWords = (text) => String(text || '').normalize('NFKD').replace(/[̀-ͯ]/g, '').toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+// A label's own words: not its ⓘ, buttons, chips, counts or controls.
+function settingsLabelText(el) {
+  const copy = el.cloneNode(true);
+  copy.querySelectorAll('.info-dot, button, .chip, input, select, textarea, [aria-hidden="true"], .aa-summary, .field-reset, .setting-muted').forEach((node) => node.remove());
+  const text = copy.textContent.replace(/\s+/g, ' ').replace(/[\s\d*]+$/, '').trim();
+  return text && text.length <= 80 && !text.startsWith('Loading') ? text : '';
+}
+
+/** Every visible pane, card and setting of a settings page (its
+ * .settings-layout, or a page without a rail), in page order:
+ * { label, path: [pane, card], words, target, anchor, pane }. Pure DOM read. */
+function settingsSearchIndex(layout) {
+  const content = layout?.querySelector('.settings-content') || layout;
+  if (!content) return [];
+  const entries = [];
+  const byContainer = new Map();
+  const add = (entry) => { entries.push(entry); byContainer.set(entry.target, entry); return entry; };
+  const tips = (el) => [...el.querySelectorAll(':scope > .info-dot, :scope > * > .info-dot')].map((dot) => dot.title);
+  const panes = new Map();
+  for (const link of layout.querySelectorAll('.settings-nav a[href^="#"]:not(.settings-search-result)')) {
+    const id = link.getAttribute('href').slice(1);
+    const pane = content.querySelector(`.settings-pane[data-pane="${CSS.escape(id)}"]`);
+    if (!pane || link.hidden) continue;
+    const title = pane.querySelector(`:scope > [id="${CSS.escape(id)}"]`);
+    const entry = add({ label: link.textContent.trim(), path: [], pane: id, anchor: id, target: pane, kind: 'pane',
+      terms: [title?.dataset.search || '', pane.dataset.search || ''], tips: title ? tips(title) : [] });
+    if (title) byContainer.set(title, entry);
+    panes.set(pane, entry);
+  }
+  // A page without a rail is one pane with no name of its own.
+  if (!panes.size && !layout.querySelector('.settings-nav')) panes.set(content, { label: '', pane: '', target: content, kind: 'pane', terms: [], tips: [] });
+  const visible = (el) => !el.closest('[hidden], [aria-hidden="true"], .settings-search');
+  const containerOf = (el) => el.matches('.settings-section-title, .section-sub') ? el
+    : el.matches('.project-config-section h2') ? el.closest('.project-config-section')
+    : el.matches('.section-h') ? el.closest('.card') || el.parentElement
+    : el.matches('summary, legend') ? el.parentElement
+    : el.matches('.setting-label') ? el.closest('.setting-row') || el.parentElement
+    : el.matches('label.form-row > span') ? el.parentElement
+    : el.closest('.form-row') || el.parentElement;
+  // The card a setting belongs to: an ancestor that is one, or the heading drawn
+  // just before its card (a project's "Secrets" over the card that holds them).
+  const contextOf = (node, pane) => {
+    for (let at = node.parentElement; at && at !== pane; at = at.parentElement) {
+      if (byContainer.has(at) && byContainer.get(at).kind !== 'pane') return byContainer.get(at);
+      const before = at.previousElementSibling;
+      if (before?.matches('.project-config-section, .settings-section-title') && byContainer.has(before) && byContainer.get(before).kind !== 'pane') return byContainer.get(before);
+    }
+    return null;
+  };
+  for (const [pane, paneEntry] of panes) {
+    for (const el of pane.querySelectorAll(`${SETTINGS_SEARCH_HEADINGS}, ${SETTINGS_SEARCH_LABELS}`)) {
+      if (el.matches('.settings-section-title') && byContainer.has(el)) continue; // the pane's own title
+      if (!visible(el)) continue;
+      const label = settingsLabelText(el);
+      const target = containerOf(el);
+      if (!label || !target || byContainer.has(target)) continue;
+      add({ label, pane: paneEntry.pane, target, kind: el.matches(SETTINGS_SEARCH_HEADINGS) ? 'card' : 'setting',
+        terms: [el.dataset.search || '', target.dataset.search || ''], tips: tips(el), path: [] });
+    }
+    // A control's accessible name and an ⓘ outside a label belong to the
+    // setting around them ("Model" is in Task defaults' Agent).
+    const owner = (node) => { for (let at = node.parentElement; at; at = at.parentElement) if (byContainer.has(at)) return byContainer.get(at); return paneEntry; };
+    for (const control of pane.querySelectorAll('input[aria-label], select[aria-label], textarea[aria-label], [data-search]')) {
+      if (!visible(control) || byContainer.has(control)) continue;
+      const entry = owner(control);
+      entry.terms.push(control.getAttribute('aria-label') || '', control.dataset.search || '');
+    }
+  }
+  const paneLabels = new Map([...panes.values()].map((entry) => [entry.pane, entry.label]));
+  for (const entry of entries) {
+    if (entry.kind === 'pane') continue;
+    const pane = entry.pane ? content.querySelector(`.settings-pane[data-pane="${CSS.escape(entry.pane)}"]`) : content;
+    const context = contextOf(entry.target, pane);
+    entry.path = [paneLabels.get(entry.pane), context?.label].filter((part, i, all) => part && part !== entry.label && all.indexOf(part) === i);
+    // A link names the setting itself, else its card, else its pane.
+    const anchored = [entry.target, entry.target.querySelector(':scope > [id]'), context?.target].find((node) => node?.id && pane.contains(node));
+    entry.anchor = anchored?.id || entry.pane || '';
+  }
+  for (const entry of entries) {
+    entry.words = { label: searchWords(entry.label), terms: searchWords(entry.terms.join(' ')), path: searchWords(entry.path.join(' ')), tips: searchWords(entry.tips.join(' ')) };
+  }
+  return entries;
+}
+
+/** Ranked matches for a query: every word must start a word of the setting's
+ * name, its search words, its pane or card, or its ⓘ — its name counting most,
+ * and at least one word must be its own (not only its pane's or card's). */
+function searchSettingsIndex(entries, query, limit = 12) {
+  const tokens = searchWords(query);
+  if (!tokens.length) return [];
+  const phrase = tokens.join(' ');
+  const seen = new Set();
+  const scored = [];
+  entries.forEach((entry, order) => {
+    const { label, terms, path, tips } = entry.words;
+    let score = 0, own = false;
+    for (const token of tokens) {
+      const best = label.some((word) => word === token || word === `${token}s` || `${word}s` === token) ? 12 : label.some((word) => word.startsWith(token)) ? 9
+        : terms.some((word) => word.startsWith(token)) ? 6
+        : token.length > 2 && label.some((word) => word.includes(token)) ? 4
+        : path.some((word) => word.startsWith(token)) ? 3
+        : token.length > 2 && tips.some((word) => word.startsWith(token)) ? 2 : 0;
+      if (!best) return;
+      own ||= best !== 3; // its pane or card alone does not make a setting a match
+      score += best;
+    }
+    if (!own) return;
+    if (label.join(' ').startsWith(phrase)) score += 3;
+    if (entry.kind !== 'setting') score += 1; // a pane or card over one row in it
+    const key = `${entry.label}\u0000${entry.path.join('\u0000')}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    scored.push({ entry, score, order });
+  });
+  return scored.sort((a, b) => b.score - a.score || a.order - b.order).slice(0, limit).map(({ entry }) => entry);
+}
+
+// The field's results replace the rail's links while there is a query (a
+// dropdown under it on a phone). Picking one opens its pane, scrolls to it and
+// flashes it; the URL names it, like any settings deep link.
+function wireSettingsSearch(layout, activate = () => {}) {
+  const input = layout.querySelector('#settings-search');
+  const list = layout.querySelector('#settings-search-results');
+  if (!input || !list) return;
+  const box = input.closest('.settings-search');
+  const nav = layout.querySelector('.settings-nav');
+  // Without a rail the list is a dropdown that closes when the field is left.
+  if (!nav) input.onblur = () => setTimeout(() => { if (!box.contains(document.activeElement)) { list.hidden = true; input.setAttribute('aria-expanded', 'false'); } });
+  input.onfocus = () => { if (input.value.trim()) show(); };
+  let results = [];
+  let selected = 0;
+  const narrow = () => matchMedia('(max-width: 850px)').matches;
+  const mark = () => {
+    [...list.children].forEach((row, i) => row.setAttribute('aria-selected', String(i === selected)));
+    const row = list.children[selected];
+    if (row?.id) input.setAttribute('aria-activedescendant', row.id); else input.removeAttribute('aria-activedescendant');
+    row?.scrollIntoView?.({ block: 'nearest' });
+  };
+  const show = () => {
+    const query = input.value;
+    settingsSearchState = { path: location.pathname, query };
+    const searching = !!query.trim();
+    box.classList.toggle('has-query', !!query);
+    nav?.classList.toggle('searching', searching);
+    input.setAttribute('aria-expanded', String(searching));
+    list.hidden = !searching;
+    if (!searching) { list.innerHTML = ''; results = []; return; }
+    results = searchSettingsIndex(settingsSearchIndex(layout), query);
+    selected = 0;
+    list.innerHTML = results.length ? results.map((entry, i) => `<a class="settings-search-result" role="option" id="settings-search-result-${i}" href="${entry.anchor ? `#${esc(entry.anchor)}` : location.pathname}" data-i="${i}">
+        <span class="ssr-label">${esc(entry.label)}</span>${entry.path.length ? `<span class="ssr-path">${esc(entry.path.join(' › '))}</span>` : ''}</a>`).join('')
+      : '<div class="settings-search-empty" role="option" aria-disabled="true">No matches</div>';
+    mark();
+  };
+  const pick = (entry) => {
+    if (!entry?.target?.isConnected) return;
+    history.replaceState(history.state, '', `${location.pathname}${location.search}${entry.anchor ? `#${entry.anchor}` : ''}`);
+    if (entry.pane) activate(entry.pane, { scroll: false });
+    for (let at = entry.target.parentElement; at; at = at.parentElement) if (at.tagName === 'DETAILS') at.open = true;
+    // Without a rail the results cover the page, as they do on a phone: done, they close.
+    if (narrow() || !nav) { input.value = ''; show(); input.blur(); }
+    // A phone's rail scrolls sideways: show the pane it opened.
+    const current = nav?.querySelector('a.active');
+    if (current && nav.scrollWidth > nav.clientWidth) {
+      box.style.transition = 'none'; // measure the field at its resting width, not mid-shrink
+      nav.scrollLeft = current.offsetLeft - box.offsetWidth - 8;
+      box.style.transition = '';
+    }
+    const target = entry.target;
+    requestAnimationFrame(() => {
+      target.scrollIntoView?.({ block: entry.kind === 'pane' ? 'start' : 'center' });
+      if (entry.kind === 'pane') return;
+      target.classList.remove('settings-hit');
+      void target.offsetWidth; // restart the flash on a second pick
+      target.classList.add('settings-hit');
+      target.addEventListener('animationend', () => target.classList.remove('settings-hit'), { once: true });
+    });
+  };
+  input.oninput = show;
+  input.onkeydown = (event) => {
+    if (event.isComposing) return;
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      if (!results.length) return;
+      event.preventDefault();
+      selected = (selected + (event.key === 'ArrowDown' ? 1 : -1) + results.length) % results.length;
+      mark();
+    } else if (event.key === 'Enter') {
+      if (!results.length) return;
+      event.preventDefault();
+      pick(results[selected]);
+    } else if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      if (input.value) { input.value = ''; show(); } else input.blur();
+    }
+  };
+  list.onclick = (event) => {
+    const row = event.target.closest('.settings-search-result');
+    if (!row || isNewTabClick(event)) return;
+    event.preventDefault();
+    selected = Number(row.dataset.i);
+    mark();
+    pick(results[selected]);
+  };
+  // Pointer-down must not blur the field first on a phone, which would drop the list.
+  list.onmousedown = (event) => { if (event.target.closest('.settings-search-result')) event.preventDefault(); };
+  show();
 }
 
 // { / } walk the settings rail's panes, mirroring the Check-in page's pane
@@ -36583,7 +37250,7 @@ function wireSettingsNavigation() {
 function cycleSettingsPane(delta) {
   const layout = document.querySelector('.settings-layout');
   if (!layout) return;
-  const links = [...layout.querySelectorAll('.settings-nav a[href^="#"]:not([hidden])')];
+  const links = [...layout.querySelectorAll('.settings-nav a[href^="#"]:not([hidden]):not(.settings-search-result)')];
   if (!links.length) return;
   const i = links.findIndex((l) => l.classList.contains('active'));
   const at = i < 0 ? (delta > 0 ? -1 : 0) : i;
@@ -36885,7 +37552,7 @@ function installationView() {
     : `<p class="setting-muted">Change phone access from a browser on the machine running ${siteNameMarkup()}.</p>`;
   return `<div class="organization-settings installation-settings"><div class="settings-header"><h1 class="page-title">Installation ${policyTip(`Settings for every organization and the machine running ${siteName()}. Only operators see them.`)}</h1></div>
   <div class="settings-layout">
-    <nav class="settings-nav" aria-label="Installation settings sections">
+    <nav class="settings-nav" aria-label="Installation settings sections">${settingsSearchHtml()}
       <a href="#installation-appearance">Appearance</a><a href="#installation-health">Health</a><a href="#installation-traffic">Site traffic</a><a href="#installation-errors">Error reports</a><a href="#installation-early-access">Early access</a><a href="#installation-limits">Service limits</a><a href="#installation-compute">Managed compute</a><a href="#installation-capacity">Host capacity</a>
       <a href="#installation-github">GitHub</a><a href="#installation-composio">Composio</a><a href="#installation-sign-in-apps">Sign-in apps</a><a href="#installation-paid-launch">Paid launch</a><a href="#installation-stripe">Agent cards</a><a href="#installation-email">Email</a><a href="#installation-phone-apps">Phone apps</a>
       <a href="#installation-access">Phone access</a>${S.meta.hosted ? '<a href="#installation-users">Users</a>' : ''}
@@ -36902,7 +37569,7 @@ function installationView() {
       <div class="card" id="early-access-card"><span class="task-sub">Loading…</span></div>
       <div class="settings-section-title" id="installation-limits"><div>Service limits ${policyTip(`Shared accounts and this server against their plans`)}</div></div>
       <div class="card service-limits" id="service-limits-card"><span class="task-sub">Loading…</span></div>
-      <div class="settings-section-title" id="installation-compute"><div>Managed compute ${policyTip(`${siteName()}’s own provider accounts. Organizations without their own account run on them, and on the included model, charged to their plan’s monthly compute at twice the provider’s price.`)}</div></div>
+      <div class="settings-section-title" id="installation-compute"><div>Managed compute ${policyTip(`${siteName()}’s own provider accounts. Organizations without their own account run on them and on the models below, charged to their plan’s monthly compute at twice the provider’s price.`)}</div></div>
       <div class="card" id="managed-compute-card"><span class="task-sub">Loading…</span></div>
       <div class="settings-section-title" id="installation-capacity"><div>Host capacity ${policyTip(`Admission limits shared by all agent work`)}</div></div>${hostCapacityCard()}
       <div class="settings-section-title" id="installation-github"><div>GitHub</div></div>${installationGithubCard()}
@@ -36956,7 +37623,7 @@ function includedModelRow(settings) {
   const state = !settings ? null : settings.enabled && settings.keyConfigured ? ['On', 'done'] : ['Off', ''];
   return `<div class="computer-providers included-model"><div class="computer-provider"><b>Included model</b>
     ${policyTip(`A model ${siteName()} pays for, so new organizations run tasks without a login of their own. Charged to their compute credit at twice OpenRouter’s price.`)}
-    ${state ? `<span class="chip ${state[1]}">${state[0]}</span><span class="setting-muted">${esc(settings.model)}${settings.effort ? ` · ${esc(settings.effort)}` : ''}</span>
+    ${state ? `<span class="chip ${state[1]}">${state[0]}</span><span class="setting-muted included-model-name" title="${esc(settings.model)}">${esc(settings.name || settings.model)}${settings.effort ? ` · ${esc(settings.effort)}` : ''}</span>
       <span class="setting-muted managed-month" title="${esc(`This month, for ${settings.organizations} organization${settings.organizations === 1 ? '' : 's'}: OpenRouter’s price, then what organizations were charged.`)}">${money(settings.costMicros)} → ${money(settings.chargedMicros)}</span>` : ''}
     <span class="label-row-fill"></span>
     ${settings ? '<button class="icon-btn included-model-edit" type="button" title="Edit included model" aria-label="Edit included model">✎</button>'
@@ -37590,21 +38257,26 @@ function planBillingMarkup(e, state) {
     const packMicros = Number(pack.creditMicros ?? e.computePackCreditMicros ?? 0);
     const monthlyPacks = Number(state?.monthlyComputePacks ?? e.computePacks ?? 0);
     const prepaid = state?.prepaid;
-    // Credits pay for tavya's computers, agents on its included models (and
-    // model gateways), and what agents buy through tavya (generations, apps).
+    const dayYear = (ms) => new Date(ms).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
+    const packGrants = [...(prepaid?.grants || []), ...(prepaid?.upcoming || [])];
+    // Credits pay for tavya's computers, the AI models agents use through it
+    // (OpenRouter and model gateways), and what agents buy through tavya.
     const use = planCreditUse(e.compute.byProvider);
     const buyable = owner && state?.computePack?.available && state?.credit?.method;
     const computeInfo = [
       ['What', esc(conceptText('credits'))],
       ['Pays for', `<ul class="plan-list"><li>${esc(`Computers ${siteName()} runs for you${providers ? ` (${providers})` : ''}`)}</li>`
-        + `<li>${esc(`Agents on ${siteName()}’s included models`)}</li><li>${esc(`What agents buy through ${siteName()}: images, video, speech, apps`)}</li></ul>`],
+        + `<li>${esc(`AI models agents use through ${siteName()}`)}</li><li>${esc(`What agents buy through ${siteName()}: images, video, speech, apps`)}</li></ul>`],
       credit ? ['This month', planLines([trial ? [planDollars(trial.creditMicros), `free trial · ${trialLive ? 'until' : 'ended'} ${day(trial.endsAt)}`] : null,
         e.includedComputeCreditMicros || !trial ? [planDollars(e.includedComputeCreditMicros), `with ${e.planName}`] : null,
         monthlyPacks ? [planDollars(monthlyPacks * packMicros), `${packsOf(monthlyPacks, 'monthly $10 pack')}${state?.monthlyComputePacksUntil ? ` · until ${day(state.monthlyComputePacksUntil)}` : ''}`] : null,
-        e.giftedComputePacks ? [planDollars(e.giftedComputePacks * packMicros), 'gifted a month'] : null,
+        // A monthly gift from before gifts were one-time, for its last month.
+        e.giftedComputePacks ? [planDollars(e.giftedComputePacks * packMicros), `gifted${state?.monthlyComputeGift?.endsAt ? ` · until ${day(state.monthlyComputeGift.endsAt - 1)}` : ' this month'}`] : null,
         topUp && !prepaid?.balanceMicros ? [planDollars(topUp), `${packName} packs`] : null])] : null,
-      prepaid?.balanceMicros ? ['Packs', planLines([[planDollars(prepaid.balanceMicros), 'left'],
-        prepaid.nextExpiry ? [planDollars(prepaid.nextExpiry.micros), `expires ${day(prepaid.nextExpiry.at)}`] : null])] : null,
+      // Packs bought or gifted: what each has left and when it expires; gifts to come.
+      packGrants.length ? ['Packs', planLines([(prepaid?.grants || []).length > 1 && prepaid?.balanceMicros ? [planDollars(prepaid.balanceMicros), 'left'] : null,
+        ...packGrants.map((grant) => [planDollars(grant.leftMicros),
+          `${grant.settledAt > Date.now() ? `from ${dayYear(grant.settledAt)} · ` : ''}${grant.kind === 'gift' ? 'gifted · ' : ''}${grant.expiresAt ? `expires ${dayYear(grant.expiresAt)}` : 'no expiry'}`])])] : null,
       use.computers || use.models || use.apps || held ? ['Used', planLines([use.computers ? [planDollars(use.computers), 'computers'] : null,
         use.models ? [planDollars(use.models), 'agents and models'] : null, use.apps ? [planDollars(use.apps), 'apps and media'] : null,
         held ? [planDollars(held), 'held for work running now'] : null])] : null,
@@ -37670,6 +38342,12 @@ function planBillingMarkup(e, state) {
   }
   // The operator's complimentary plan and packs, and this organization's compute price.
   const computePrice = state?.computePrice;
+  // Gifts of $10 packs still holding credit (or still to begin), each removable.
+  const giftDay = (ms) => new Date(ms).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
+  const giftRows = state?.canGift ? [...(state.prepaid?.grants || []), ...(state.prepaid?.upcoming || [])].filter((grant) => grant.kind === 'gift').map((grant) =>
+    `<div class="setting-row plan-gift-grant" data-gift="${esc(grant.id)}"><span class="setting-label setting-muted" title="${esc([grant.note, grant.grantedBy ? `by ${grant.grantedBy}` : ''].filter(Boolean).join(' · '))}">${esc(`${grant.packs} × $10 · ${grant.settledAt > Date.now() ? 'from ' : ''}${giftDay(grant.settledAt)}`)}</span>
+      <span class="setting-value">${esc(`${planDollars(grant.leftMicros)} left${grant.expiresAt ? ` · expires ${giftDay(grant.expiresAt)}` : ''}`)}</span>
+      <span class="setting-actions"><button class="btn sm ghost billing-gift-compute-remove" data-id="${esc(grant.id)}">Remove</button></span></div>`).join('') : '';
   const gifts = state?.canGift ? `<details class="plan-operator"><summary>Operator</summary><div class="setting-rows">
     ${planRow('gift-plan', 'Plan', 'Free access until removed. Paid billing, if any, continues separately. A gifted Team covers this many people; its owner buys more seats beside the gift.', `<span class="setting-value">
       <select id="billing-gift-plan" aria-label="Gift plan">${Object.values(catalog).filter((plan) => plan.id !== 'free').map((plan) => `<option value="${esc(plan.id)}" ${state.gift?.plan === plan.id ? 'selected' : ''}>${esc(plan.name)}</option>`).join('')}</select>
@@ -37678,9 +38356,11 @@ function planBillingMarkup(e, state) {
     ${planRow('gift-storage', `${esc(planPackName('storage', storagePack))} packs`, `${formatBytes(storagePack.bytes)} of storage credits each, on any plan, until set to 0. Nothing is billed.`, `<span class="setting-value">
       <input id="billing-gift-packs" type="number" min="0" max="1000" step="1" value="${esc(state.giftedStoragePacks || 0)}" class="plan-gift-count" aria-label="Gifted storage packs"></span>
       <span class="setting-actions"><button class="btn sm billing-gift-packs" data-kind="storage">Save</button></span>`)}
-    ${planRow('gift-compute', 'Monthly credits', `${planDollars(state.computePack?.creditMicros ?? e.computePackCreditMicros)} of ${siteName()} credits a month each, on any plan, until set to 0. Nothing is billed.`, `<span class="setting-value">
-      <input id="billing-gift-compute" type="number" min="0" max="1000" step="1" value="${esc(state.giftedComputePacks || 0)}" class="plan-gift-count" aria-label="Gifted compute packs"></span>
-      <span class="setting-actions"><button class="btn sm billing-gift-packs" data-kind="compute">Save</button></span>`)}
+    ${planRow('gift-compute', '$10 packs', `Given once, not monthly: ${planDollars(state.computePack?.creditMicros ?? e.computePackCreditMicros)} of ${siteName()} credits each, used like bought packs and expiring after 12 months. Nothing is billed. Remove takes back only what a gift has left.`, `<span class="setting-value">
+      <input id="billing-gift-compute" type="number" min="1" max="1000" step="1" value="1" class="plan-gift-count" aria-label="$10 packs to gift once">
+      <input id="billing-gift-compute-note" type="text" maxlength="500" placeholder="Note" class="plan-gift-note" aria-label="Gift note"></span>
+      <span class="setting-actions"><button class="btn sm billing-gift-compute">Gift once</button></span>`)}
+    ${giftRows}
     ${computePrice ? planRow('markup', 'Markup', `Over what providers charge, for everything this organization's ${siteName()} credits pay for. Applies from now on. Empty: the default, ${computePrice.defaultMarkupPercent}%.`, `<span class="setting-value">
       <input id="billing-compute-markup" type="number" min="0" max="1000" step="1" value="${computePrice.markupPercent ?? ''}" placeholder="${esc(computePrice.defaultMarkupPercent)}" class="plan-gift-count" aria-label="Compute markup"><span class="setting-muted">%</span></span>
       <span class="setting-actions"><button class="btn sm billing-compute-markup">Save</button></span>`) : ''}
@@ -37829,11 +38509,22 @@ async function hydratePlanAndBilling(organizationId, box = $('#org-plan')) {
     if (!confirm('Remove the gifted plan?')) return;
     await post('gift', { plan: null }); toast('Gift removed');
   });
-  act('.billing-gift-packs', async (button) => {
-    const kind = button.dataset.kind;
-    const packs = Number(box.querySelector(kind === 'compute' ? '#billing-gift-compute' : '#billing-gift-packs').value);
+  act('.billing-gift-packs', async () => {
+    const packs = Number(box.querySelector('#billing-gift-packs').value);
     if (!Number.isInteger(packs) || packs < 0 || packs > 1000) throw new Error('Enter a whole number from 0 to 1000');
-    await post(kind === 'compute' ? 'gift-compute' : 'gift-storage', { packs }); toast(packs ? 'Packs gifted' : 'Gifted packs removed');
+    await post('gift-storage', { packs }); toast(packs ? 'Packs gifted' : 'Gifted packs removed');
+  });
+  // $10 packs are gifted once: each Gift once is a new gift.
+  act('.billing-gift-compute', async () => {
+    const packs = Number(box.querySelector('#billing-gift-compute').value);
+    const note = box.querySelector('#billing-gift-compute-note')?.value.trim() || undefined;
+    if (!Number.isInteger(packs) || packs < 1 || packs > 1000) throw new Error('Enter a whole number from 1 to 1000');
+    if (!confirm(`Gift ${packs} × $10 pack${packs === 1 ? '' : 's'} (${planDollars(packs * 10_000_000)} of credits) once? They expire after 12 months.`)) return;
+    await post('gift-compute', { packs, ...(note ? { note } : {}) }); toast(`${packs} × $10 gifted once`);
+  });
+  act('.billing-gift-compute-remove', async (button) => {
+    if (!confirm('Take this gift back? Only what it has left is removed; what it already paid for stays paid.')) return;
+    await post('gift-compute-remove', { id: button.dataset.id }); toast('Gift removed');
   });
   act('.billing-compute-markup', async () => {
     const value = box.querySelector('#billing-compute-markup').value.trim();
@@ -38300,14 +38991,14 @@ function organizationView() {
   return `<div class="organization-settings"><div class="settings-header">${scopeTitle('Organization settings', org?.name || '')}</div>
     ${S.inviteNotice ? `<div class="card"><b>${esc(S.inviteNotice)}</b></div>` : ''}
     <div class="settings-layout">
-    <nav class="settings-nav" aria-label="Settings sections"><a href="#settings-plan">Plan &amp; billing</a><a href="#settings-code">Resources</a><a href="#settings-agents">Agents</a><a href="#settings-defaults">Task defaults</a><a href="#settings-payments">Passwords &amp; payments</a><a href="#settings-people">People &amp; authorization</a><a href="#settings-installation">Workflows</a><a href="#settings-advanced">Advanced</a></nav>
+    <nav class="settings-nav" aria-label="Settings sections">${settingsSearchHtml()}<a href="#settings-plan">Plan &amp; billing</a><a href="#settings-code">Resources</a><a href="#settings-agents">Agents</a><a href="#settings-defaults">Task defaults</a><a href="#settings-payments">Passwords &amp; payments</a><a href="#settings-people">People &amp; authorization</a><a href="#settings-installation">Workflows</a><a href="#settings-advanced">Advanced</a></nav>
     <div class="settings-content">
 
-    <div class="settings-section-title" id="settings-plan"><div>Plan &amp; billing</div></div>
+    <div class="settings-section-title" id="settings-plan" data-search="subscription upgrade invoice"><div>Plan &amp; billing</div></div>
     <div class="card plan-card" id="settings-billing"><div id="org-plan">Loading…</div></div>
 
     <div class="settings-section-title" id="settings-people"><div>People &amp; authorization</div></div>
-    <div class="card"><div class="section-h">People</div><div id="org-members">Loading…</div>
+    <div class="card"><div class="section-h" data-search="members users invite">People</div><div id="org-members">Loading…</div>
       <div class="authz-invite-row"><input id="invite-email" type="email" placeholder="teammate@company.com" aria-label="Email to invite">${authorizationEditorHtml('invite-authorization', { level: 'developer', scope: 'organization' }, authorizationProjects)}<button class="btn sm primary" id="invite-member">Invite</button></div><div id="invite-result" class="task-sub"></div></div>
     <div class="card"><div class="section-h">Teams ${conceptTip('team')}</div><div id="org-teams">Loading…</div><datalist id="org-people-options"></datalist><div class="inline-form team-create"><input id="team-name" placeholder="New team name" aria-label="New team name"><button class="btn sm" id="create-team">Create team</button></div></div>
     <div class="card"><div class="setting-rows"><div class="setting-row"><span class="setting-label">Name visibility ${policyTip('Whether this organization’s name appears in organization search. Joining still needs an invitation, and the operator can always find every organization.')}</span>
@@ -38316,12 +39007,13 @@ function organizationView() {
         <option value="public" ${org?.nameVisibility === 'public' ? 'selected' : ''}>Everyone signed in</option>
       </select></span></div>
       <div id="organization-conversation-sharing"><div class="setting-row setting-muted">Loading…</div></div>
-      <div id="organization-relays"><div class="setting-row setting-muted">Loading…</div></div></div></div>
+      <div id="organization-relays"><div class="setting-row setting-muted">Loading…</div></div>
+      <div id="organization-auto-approve"><div class="setting-row setting-muted">Loading…</div></div></div></div>
     <div class="card" id="organization-roles"><div class="setting-muted">Loading roles…</div></div>
     <div class="settings-section-title" id="settings-code"><div>Resources</div></div>
     <div class="card"><div class="section-h">Git &amp; GitHub ${conceptTip('repository')}</div><div id="org-github">Loading…</div></div>
-    <div class="card"><div class="section-h" id="settings-computers">Computers ${conceptTip('computer', 'Each task’s size, experience and network are set in the task form and Task defaults.')}</div><div id="org-computers">Loading…</div></div>
-    <div class="card"><div class="section-h" id="settings-storage">Data storage ${policyTip(`Where project data, saved task workspaces and review files are kept, and what uses the space. For live or fast-changing data, add the bucket to a project as a service instead of copying it into ${siteName()}.`)}</div><div id="org-storage">Loading…</div></div>
+    <div class="card"><div class="section-h" id="settings-computers" data-search="sandbox machine vm">Computers ${conceptTip('computer', 'Each task’s size, experience and network are set in the task form and Task defaults.')}</div><div id="org-computers">Loading…</div></div>
+    <div class="card"><div class="section-h" id="settings-storage" data-search="s3 r2 bucket">Data storage ${policyTip(`Where project data, saved task workspaces and review files are kept, and what uses the space. For live or fast-changing data, add the bucket to a project as a service instead of copying it into ${siteName()}.`)}</div><div id="org-storage">Loading…</div></div>
 
     ${globalSettingsView(true)}
 
@@ -38337,7 +39029,7 @@ function organizationView() {
         <span class="setting-value setting-muted">Permanent</span>
         <span class="setting-actions"><button class="btn sm danger" id="delete-organization">Delete…</button></span></div>` : ''}
     </div></div>
-    <details class="card settings-disclosure" data-settings-access="organization" hidden><summary><b>Single sign-on &amp; directory sync ${policyTip('For companies with an identity provider: OIDC signs employees in through your company; SCIM adds, removes and groups them. Use the values your identity administrator gives you.')}</b></summary><div id="org-identity" data-unsaved>Loading…</div></details>
+    <details class="card settings-disclosure" data-settings-access="organization" hidden><summary data-search="sso saml"><b>Single sign-on &amp; directory sync ${policyTip('For companies with an identity provider: OIDC signs employees in through your company; SCIM adds, removes and groups them. Use the values your identity administrator gives you.')}</b></summary><div id="org-identity" data-unsaved>Loading…</div></details>
     <div class="card" id="settings-early-access"><div class="setting-rows" id="organization-early-access"><div class="setting-row setting-muted">Loading…</div></div></div>
     <div class="card" id="settings-experimental" data-settings-access="organization" hidden><div class="section-h">Experimental</div><div id="organization-avatar-settings">Loading…</div><div id="organization-browser-settings"></div></div>
     <div id="org-misc-slot"></div>
@@ -38444,6 +39136,7 @@ async function hydrateOrganizationView(panes = ORGANIZATION_PANES) {
     hydrateConversationSharing('organization', organizationId);
     hydrateEarlyAccess(organizationId);
     hydrateOrganizationRelays(organizationId);
+    hydrateOrganizationAutoApprove(organizationId);
     hydrateAskTarget(organizationId);
     hydrateAvatarAvailability('organization', organizationId);
     void hydrateBrowserAvailability(organizationId);
@@ -39141,7 +39834,13 @@ const HOST_COMMANDS = [
   { id: 'nav.newTask', title: 'New task from template', key: 'n', group: 'General', run: () => openTemplatePicker() },
   { id: 'nav.newTaskDefault', title: 'New task', key: 'N', group: 'General', run: () => openNewTaskForm() },
   { id: 'nav.ask', title: 'Ask tavya', key: 'A', group: 'General', run: () => askTavya() },
-  { id: 'nav.search', title: 'Search tasks', key: '/', group: 'General', run: () => { if (!isTaskListTab()) switchTab('tasks'); setTimeout(() => $('#task-search')?.focus(), 0); } },
+  // On a settings page / searches its settings; elsewhere, the tasks.
+  { id: 'nav.search', title: 'Search tasks', key: '/', group: 'General', run: () => {
+    const settings = settingsSearchField();
+    if (settings) { settings.focus(); settings.select(); return; }
+    if (!isTaskListTab()) switchTab('tasks');
+    setTimeout(() => $('#task-search')?.focus(), 0);
+  } },
   { id: 'nav.home', title: 'Go home', key: 'g H', ...navCommand(() => homeRoute(currentOrg(), DEFAULT_LIST_QUERY)) },
   { id: 'nav.tasks', title: 'Go to tasks', key: 'g t', ...navCommand(() => tabRoute('tasks')) },
   { id: 'nav.queue', title: 'Go to queues', key: 'g q', ...navCommand(() => tabRoute('queue')) },
@@ -39960,7 +40659,9 @@ async function renderSitePage(path = '/docs') {
     .replaceAll('{{comparison}}', () => (page.path === '/compare' ? 'TAVYA_COMPARE_TABLE_PLACEHOLDER' : globalThis.KarmaxSite.comparisonTable()))
     .replaceAll('{{glossary}}', () => globalThis.KarmaxSite.glossaryList());
   const template = document.createElement('template');
-  template.innerHTML = renderMarkdown(source.replaceAll('{{origin}}', location.origin));
+  // The server fills these (public-pages.ts fillPage); a raw copy reads plainly.
+  template.innerHTML = renderMarkdown(source.replaceAll('{{origin}}', location.origin)
+    .replaceAll('{{includedModel}}', `an AI model ${siteName()} runs for you`));
   for (const p of template.content.querySelectorAll('p')) {
     if (p.textContent.trim() === 'TAVYA_COMPARE_TABLE_PLACEHOLDER') {
       p.outerHTML = `<div class="lp-compare-scroll docs-compare" tabindex="0" role="region" aria-label="Comparison table">${renderCompareTable({ full: true, cornerTag: 'th', brand: esc(globalThis.KarmaxSite.compare.products[0].name) })}</div>`;
@@ -40110,7 +40811,7 @@ function renderPricing() {
       <span><b>${esc(formatBytes(packs.storage.bytes))} pack</b> ${esc(formatBytes(packs.storage.bytes))} more storage · ${esc(money(packs.storage.monthlyPriceCents))}/month + tax</span>
       ${compute ? `<span><b>${esc(credit(packs.compute.creditMicros))} pack</b> ${esc(credit(packs.compute.creditMicros))} of ${esc(siteName())} credits · ${esc(money(packs.compute.priceCents ?? packs.compute.monthlyPriceCents))} + tax, once · lasts until used or ${esc(packs.compute.expiryMonths ?? 12)} months</span>` : ''}
       <small>On Individual and Team, as many as you like. Prices are before tax; you see the tax before you pay.</small></div>` : '';
-  const computeTerms = compute && packs ? `<p>${esc(siteName())} credits pay for the cloud computers agents work on, agents on ${esc(siteName())}’s included models, and what agents buy through ${esc(siteName())} (images, video, speech, apps), at ${packs.computePriceMultiplier}× the provider’s list price (a 2 CPU · 2 GB E2B computer is about $0.27 an hour). The month’s credits are used first, then packs, oldest first. Work pauses when both are used up, unless you turn on auto top-up (it buys a ${esc(money(packs.computeTopUpCents ?? 1000))} pack when credits run low, up to a monthly limit you set). Computers on your own E2B, Daytona, Fly.io, Hetzner, AWS or Google Cloud account cost nothing extra and aren’t counted.</p>` : '';
+  const computeTerms = compute && packs ? `<p>${esc(siteName())} credits pay for the cloud computers agents work on, the AI models they use through ${esc(siteName())}, and what they buy through it (images, video, speech, apps), at ${packs.computePriceMultiplier}× the provider’s list price (a 2 CPU · 2 GB E2B computer is about $0.27 an hour). The month’s credits are used first, then packs, oldest first. Work pauses when both are used up, unless you turn on auto top-up (it buys a ${esc(money(packs.computeTopUpCents ?? 1000))} pack when credits run low, up to a monthly limit you set). Computers on your own E2B, Daytona, Fly.io, Hetzner, AWS or Google Cloud account cost nothing extra and aren’t counted.</p>` : '';
   renderPublicShell('/pricing', `<main class="pricing-page"><div class="legal-kicker">Hosted plans</div><h1>Free, Individual, and Team</h1>
       <p class="legal-summary">Every plan has unlimited projects. “Agents at once” is how many can work at the same time; more wait in line.</p>
       <div class="pricing-grid">${cards}</div>${addOns}
@@ -40129,7 +40830,7 @@ function openPublicAuth(path, render) {
 // Docs and Pricing: the launch film, then how a task goes, then what surrounds it, each pictured by a screenshot of the console in the
 // visitor's look (web/media/landing/<name>-light|dark.webp, design/landing-v3).
 // The film is one timeline in two cuts (design/launch-video/workspace): landscape, and portrait for a phone held upright.
-const LANDING_FILM = { length: '1:29', upright: '(max-width: 640px)',
+const LANDING_FILM = { length: '1:33', upright: '(max-width: 640px)',
   landscape: { src: '/media/tavya-launch.mp4', poster: '/media/tavya-launch-poster.jpg', width: 1920, height: 1080 },
   portrait: { src: '/media/tavya-launch-portrait.mp4', poster: '/media/tavya-launch-portrait-poster.jpg', width: 1080, height: 1350 } };
 const landingFilmCut = () => LANDING_FILM[matchMedia(LANDING_FILM.upright).matches ? 'portrait' : 'landscape'];

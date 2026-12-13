@@ -89,6 +89,17 @@ briefed afresh every turn, with every request's usage (cache writes by TTL) and 
 
 - [long-running-api-key-live-2026-12-05.json](long-running-api-key-live-2026-12-05.json) — `claude-opus-5-5`, effort medium: $0.021 vs $0.39 a turn after the first (task #1258).
 
+## A Responder forked from another task's agent (tests/forked-responder-live.test.ts)
+
+`forked-responder-live-<date>[-baseline].json`: a co-ordinator ("CEO") that keeps a decision in its Notes and on its
+Status card creates a task whose Responder is a fork of it; the task's main agent asks, and each run records what
+the Responder said, the tools it called (and their refusals), human waits and asks, and whether the main agent got
+the decision. Task #1422 (#1391: a forked Responder took its tool refusals as proof it was someone else, retracted
+its answer and asked a person). Wiki `features/collaboration-model` § Questions to the agent above.
+
+- [forked-responder-live-2026-12-13.json](forked-responder-live-2026-12-13.json) — `claude-opus-5-5`, with the turn-start notice: 3/3 answered "Both" by reply, none asked a person or retracted, none touched the CEO's Notes or card.
+- [forked-responder-live-2026-12-13-baseline.json](forked-responder-live-2026-12-13-baseline.json) — the same on the code before #1422: 3/3 answered, but each edited the CEO's Notes and was refused by its Status card.
+
 ## Generated reports
 
 - [latency-fixture-results.md](latency-fixture-results.md) — offline fixture run (`latency-fixture-2026-09-17.json.gz`).

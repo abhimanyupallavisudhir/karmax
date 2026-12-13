@@ -350,7 +350,7 @@ export class WorldCheckpointService {
       return restored;
     } catch (error) {
       const room = capacityCause(error);
-      await finishSetupLog(this.store, handle.id, setup, { error, waits: Boolean(room) && room!.name !== 'ComputeCreditExhausted',
+      await finishSetupLog(this.store, handle.id, setup, { error, waits: Boolean(room) && room!.name !== 'ComputeCreditExhausted', room: room?.message,
         stopped: stoppedBy(error) });
       throw error;
     } finally {

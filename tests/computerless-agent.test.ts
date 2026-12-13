@@ -125,6 +125,15 @@ describe('which models run without a computer', () => {
     expect(chatCompletionsEndpoint('google/gemini-3-pro')).toBeUndefined();
   });
 
+  it('names the included model as the alternative to an API key where one is offered, and only the key where none is', () => {
+    const gemini = { provider: 'opencode' as const, model: 'google/gemini-3-pro' };
+    expect(computerlessModelGap(gemini, { apiKey: true, included: 'DeepSeek V4.1 Flash' }))
+      .toMatch(/which takes an API key or DeepSeek V4\.1 Flash\. Pick one of those as its Model in Parameters/);
+    const none = computerlessModelGap(gemini, { apiKey: true })!;
+    expect(none).toMatch(/which takes an API key\. Pick a model you have a key for in Parameters, or give the task a computer\.$/);
+    expect(none).not.toMatch(/included|undefined/);
+  });
+
   it('spend a key resolved for the organization; the worker\'s own environment keys only on a self-hosted install\'s own organization', () => {
     const saved = { ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY, OPENAI_API_KEY: process.env.OPENAI_API_KEY, OPENROUTER_API_KEY: process.env.OPENROUTER_API_KEY };
     Object.assign(process.env, { ANTHROPIC_API_KEY: 'sk-ant-operator', OPENAI_API_KEY: 'sk-operator', OPENROUTER_API_KEY: 'sk-or-operator' });

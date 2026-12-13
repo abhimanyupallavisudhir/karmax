@@ -7,6 +7,7 @@ import type { DecisionMaker } from './decision-maker.js';
 import { ConflictError } from './errors.js';
 import type { Via } from './sub-task-asks.js';
 import { approvalHolds, type Approval, type ApprovalPlace } from './approvals.js';
+import type { AuthorizerRoute } from '../domain/task-authorizer.js';
 
 export interface PermissionRequest {
   id: string;
@@ -32,9 +33,14 @@ export interface PermissionRequest {
   taskRecipients?: string[];
   /** A sub-task's request: the parent it came through, and its agent's note. */
   via?: Via;
+  /** How the task's Authorizer field routed it (wiki features/task-authorizer);
+   *  absent on a task without one and on requests from before it. */
+  authorizerRoute?: AuthorizerRoute;
   reason: string;
   requestedBy: string;
-  status: 'pending' | 'granted' | 'denied' | 'withdrawn';
+  /** `revoked`: granted, then taken back (revokeGrant). */
+  status: 'pending' | 'granted' | 'denied' | 'withdrawn' | 'revoked';
+  revoked?: { by: string; at: number };
   dismissed?: { by: string; at: number };
   /** No decision is wanted any more: the requesting task's agent took it back
    * or the task settled while it was pending (PL-10). `by` is absent on
@@ -77,10 +83,20 @@ const CLAIM_TTL_MS = 5 * 60_000;
 const ANY_ROLE = '*';
 const concretePrefixes = ['merge-into:', 'use-credential:', 'use-card:'];
 
+/** One GitHub repository's read or push grant: `repository:read:<owner>/<name>`. */
+const REPOSITORY_GRANT = /^repository:(read|write):([a-z0-9](?:[a-z0-9-]{0,38}))\/([a-z0-9._-]{1,100})$/;
+
 export function exactCapability(raw: string): Capability {
-  const capability = String(raw).trim();
+  let capability = String(raw).trim();
   if (!capability || capability.includes('*'))
     throw new Error('permission requests must name exact capabilities (wildcards are not allowed)');
+  // GitHub's names are case-insensitive: one spelling, so a grant matches every way of writing it.
+  if (/^repository:(read|write):/i.test(capability)) {
+    capability = capability.toLowerCase();
+    if (!REPOSITORY_GRANT.test(capability) || /^\.\.?$/.test(capability.split('/')[1] ?? ''))
+      throw new Error(`${raw} names no GitHub repository: use repository:read:<owner>/<name> or repository:write:<owner>/<name>`);
+    return capability;
+  }
   if (!CAPABILITIES.includes(capability as any)
     && !concretePrefixes.some((prefix) => capability.startsWith(prefix) && capability.length > prefix.length))
     throw new Error(`unknown capability ${capability}`);
@@ -273,6 +289,7 @@ export class PermissionRequests {
     avatarRecipients?: string[];
     taskRecipients?: string[];
     via?: Via;
+    authorizerRoute?: AuthorizerRoute;
     reason: string;
     requestedBy: string;
   }): Promise<PermissionRequest> {
@@ -315,6 +332,7 @@ export class PermissionRequests {
       ...(avatarRecipients.length ? { avatarRecipients } : {}),
       ...(taskRecipients.length ? { taskRecipients } : {}),
       ...(input.via ? { via: input.via } : {}),
+      ...(input.authorizerRoute ? { authorizerRoute: input.authorizerRoute } : {}),
       reason,
       requestedBy: input.requestedBy,
       status: 'pending',
@@ -351,6 +369,54 @@ export class PermissionRequests {
     }));
     return request;
 
+    });
+  }
+
+  /** Record that a request was approved at once under a person's "Approve all
+   *  I hold" (wiki features/task-authorizer): its card says so. */
+  async markAuto(id: string, auto: { userId: string; at: number }): Promise<PermissionRequest | undefined> {
+    return this.store.transaction(async () => {
+      const request = (await this.lockedRequest(id));
+      if (!request) return undefined;
+      request.authorizerRoute = { ...(request.authorizerRoute ?? { field: [], asked: [`user:${auto.userId}`] }), auto };
+      (await this.save(request));
+      return request;
+    });
+  }
+
+  /** Take back what an approved request granted (the person whose automatic
+   *  approval it was, or anyone who may edit the task): its capabilities leave
+   *  the task's extensions unless another granted request of the task still
+   *  grants them. Project access it added is the caller's to narrow. */
+  async revokeGrant(id: string, by: string): Promise<PermissionRequest> {
+    return this.store.transaction(async () => {
+      const request = (await this.lockedRequest(id));
+      if (!request) throw new Error(`no permission request ${id}`);
+      if (request.status !== 'granted') throw new ConflictError(`request ${id} is ${request.status}, not granted`);
+      const othersGranted = (await this.requests({ taskId: request.taskId, status: 'granted' }))
+        .filter((other) => other.id !== id && other.role === request.role);
+      const others = othersGranted.flatMap((other) => other.capabilities);
+      const remove = request.capabilities.filter((capability) => !others.includes(capability));
+      const { [ANY_ROLE]: _legacy, ...grants } = await this.storedGrants(request.taskId);
+      grants[request.role] = (grants[request.role] ?? []).filter((capability) => !remove.includes(capability));
+      (await this.store.kvSet(extensionsKey(request.taskId), JSON.stringify(grants)));
+      // Who approved what stays: what this request alone granted leaves with it; what another still grants is now
+      // held by that one's approver (the latest), so it lasts while they could give it (approvals.ts).
+      const approvers = await this.storedApprovers(request.taskId);
+      const mine = { ...approvers[request.role] };
+      for (const capability of request.capabilities) {
+        const still = othersGranted.filter((other) => other.capabilities.includes(capability) && other.resolution?.by).at(-1);
+        if (still) mine[capability] = still.resolution!.by;
+        else delete mine[capability];
+      }
+      approvers[request.role] = mine;
+      (await this.store.kvSet(approversKey(request.taskId), JSON.stringify(approvers)));
+      request.status = 'revoked';
+      request.revoked = { by, at: Date.now() };
+      (await this.save(request));
+      (await this.store.appendAudit({ principalId: by, action: 'permission.revoked', scopeKey: `project:${request.projectId}`,
+        detail: { requestId: id, taskId: request.taskId, role: request.role, capabilities: remove, projectIds: request.projectIds } }));
+      return request;
     });
   }
 

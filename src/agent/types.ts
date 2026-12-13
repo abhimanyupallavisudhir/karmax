@@ -89,6 +89,8 @@ export interface PlatformToolContext {
   platformRequest?(method: string, path: string, body?: unknown): Promise<unknown>;
   /** GET a file the gateway serves as bytes (a generated video), as a stream: no JSON answer limit applies. */
   platformDownload?(path: string): Promise<import('./platform-request.js').PlatformDownload>;
+  /** POST a stream of bytes to the gateway (a release asset): no JSON body limit applies. */
+  platformUpload?(path: string, body: AsyncIterable<Uint8Array>, size: number, contentType?: string): Promise<unknown>;
   /** Stream live output to the task's event log. For `assistant`, `text` is the
    *  whole text so far of the block being generated (never a bare delta), so an
    *  adapter may call this per token; the runtime coalesces publication. */

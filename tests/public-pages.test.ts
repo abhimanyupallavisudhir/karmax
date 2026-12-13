@@ -4,7 +4,8 @@ import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Gateway } from '../src/gateway/server.js';
-import { docPages, LANDING_TAGLINE, markdownPages, publicSite } from '../src/gateway/public-pages.js';
+import { docPages, fillPage, LANDING_TAGLINE, markdownPages, publicSite } from '../src/gateway/public-pages.js';
+import { resetModelsDevCatalog } from '../src/agent/models.js';
 import { Store } from '../src/store/db.js';
 import { TokenAuthority } from '../src/platform/tokens.js';
 import { KarmaxBus } from '../src/contrib/bus.js';
@@ -71,7 +72,7 @@ describe('public pages for search engines and link previews (hosted)', () => {
     expect(app.offers.map((offer: { name: string; price: string }) => `${offer.name} ${offer.price}`)).toEqual(['Free 0.00', 'Individual 9.00', 'Team 19.00']);
     // Readers that run no script get the content and a link to every public page.
     expect(page.body).toMatch(/<div id="app"><div class="prerendered">[\s\S]*<h1>The best agent workspace for all your work\.<\/h1>/);
-    expect(page.body).toContain('<a href="/media/tavya-launch.mp4">Watch the launch film (1:29)</a>');
+    expect(page.body).toContain('<a href="/media/tavya-launch.mp4">Watch the launch film (1:33)</a>');
     expect(page.body).toContain('<h2>How a task goes</h2>');
     expect(page.body).toContain('<li><b>Review and approve</b>: Or leave the review to an agent.</li>');
     expect(page.body).toContain('<h2>Build the autonomous company</h2>');
@@ -293,5 +294,46 @@ describe('public pages on a self-hosted installation', () => {
     expect(landing.headers['x-robots-tag']).toBe('noindex');
     // Link previews still work for a link someone shares.
     expect(canonical(landing.body)).toBe(`${base}/`);
+  });
+});
+
+describe('pages that name the included model', () => {
+  it('fill {{includedModel}} with its name as a page is served, and a plain phrase where none is offered', () => {
+    expect(fillPage('Tasks start on {{includedModel}} at {{origin}}.', { origin: 'https://tavya.io', includedModel: 'DeepSeek V4.1 Flash' }))
+      .toBe('Tasks start on DeepSeek V4.1 Flash at https://tavya.io.');
+    const none = fillPage('Tasks start on {{includedModel}}.', { origin: '', siteName: 'Acme AI' });
+    expect(none).toBe('Tasks start on an AI model Acme AI runs for you.');
+    expect(none).not.toMatch(/undefined|included model/);
+  });
+
+  it('serve the docs naming the model the operator set, in every form a reader gets them', async () => {
+    const catalog = http.createServer((_req, res) => { res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ openrouter: { models: { 'deepseek/deepseek-v4.1-flash-1017': { id: 'deepseek/deepseek-v4.1-flash-1017', name: 'DeepSeek V4.1 Flash 1017', tool_call: true } } } })); });
+    await new Promise<void>((resolve) => catalog.listen(0, '127.0.0.1', () => resolve()));
+    process.env.KARMAX_MODELS_DEV_URL = `http://127.0.0.1:${(catalog.address() as any).port}/api.json`;
+    resetModelsDevCatalog();
+    const store = await Store.create(':memory:', { hosted: true });
+    await store.kvSet('included-model:config', JSON.stringify({ model: 'deepseek/deepseek-v4.1-flash-1017', effort: 'max', enabled: true }));
+    const gateway = await Gateway.create({
+      store, bus: new KarmaxBus(), tokens: new TokenAuthority(), contributions: new ContributionRegistry(),
+      overlays: new Overlays(), client: {} as any, api: {} as any, taskQueue: 'test', staticDir: web,
+      agentInfo: { provider: 'mock', reason: 'public pages test' }, worlds: new WorldRegistry(), githubApp: {} as any,
+      identity: { session: async () => null, connectOrganizationNames: () => {} } as any, hosted: true,
+    } as any);
+    const { url, close } = await gateway.listen(await findFreePortFrom(48_800));
+    try {
+      for (const pathname of ['/docs.md', '/docs/getting-started.md', '/docs', '/llms-full.txt']) {
+        const { body } = await raw(url, pathname);
+        expect(body, pathname).toContain('tasks start on DeepSeek V4.1 Flash 1017, paid from your compute');
+        expect(body, pathname).not.toMatch(/\{\{includedModel\}\}|included model/);
+      }
+      // Not offered (switched off): the docs say so plainly, never a stale name.
+      await store.kvSet('included-model:config', JSON.stringify({ model: 'deepseek/deepseek-v4.1-flash-1017', enabled: false }));
+      expect((await raw(url, '/docs.md')).body).toContain('tasks start on an AI model tavya runs for you, paid from your compute');
+    } finally {
+      await close(); await store.close();
+      delete process.env.KARMAX_MODELS_DEV_URL; resetModelsDevCatalog();
+      await new Promise((resolve) => catalog.close(resolve));
+    }
   });
 });

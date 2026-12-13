@@ -64,7 +64,10 @@ import { WebSocket as WebSocketClient, WebSocketServer } from 'ws';
 import { RelayHub } from './relay-hub.js';
 import type { Client } from '@temporalio/client';
 import { KarmaxApi, CapabilityError, NotFoundError, ValidationError } from '../platform/api.js';
-import type { ChildTaskSummary, FileRef, ImageRef, KarmaxEvent, Organization, PushSubscriptionRecord, TaskRecord, TaskTemplate, TaskView, WorldProviderConnection } from '../domain/types.js';
+import { ConflictError } from '../platform/errors.js';
+import { listAutoApprovals, organizationAllowsAutoApprove, personAutoApproves, setOrganizationAutoApprove, setPersonAutoApprove } from '../platform/task-authorizer.js';
+import { documentedAuthorizer } from '../domain/task-authorizer.js';
+import type { ChildTaskSummary, FileRef, ImageRef, KarmaxEvent, Organization, PromotedArtifact, PushSubscriptionRecord, TaskRecord, TaskTemplate, TaskView, WorldProviderConnection } from '../domain/types.js';
 import { BRAND_FILES, brandIconOf, isBrandIcon, isSkin, isTaskList, siteNameError, siteNameOf, skinOf, taskListOf, BRAND } from '../domain/brand.js';
 import { Store } from '../store/db.js';
 import { publicErrorMessage } from '../domain/public-error.js';
@@ -125,7 +128,7 @@ import { createFileShare, currentFileShare, projectFileShares, publicFileShare, 
 import { cliVersionOf, olderVersion } from '../domain/cli-version.js';
 import { ResourceTooLargeError, WorkspaceConflict, WorldNotRunningError, changesToPublish, reviewedResource } from '../world/resources.js';
 import { acpModels, ANTIGRAVITY_MODELS, KIMI_CODE_MODELS, claudeModelCatalog, claudeModels, codexModelCatalog, codexModels, KIMI_HARNESS_MODELS, opencodeModels,
-  openCodeKeyModels, openCodeLoginModels, mergeModels,
+  openCodeKeyModel, openCodeKeyModels, openCodeLoginModels, mergeModels,
   modelDiscoveryFailureReason, freehandModelCatalog, type ModelCatalog } from '../agent/models.js';
 import { ARTIFICIAL_ANALYSIS_KEY_ENV, ArtificialAnalysis, toBenchmarks, type ModelBenchmarks } from '../agent/model-benchmarks.js';
 import type { IdentityService } from '../auth/identity.js';
@@ -137,13 +140,17 @@ import { offeredOwners, personalRequestTitle } from '../platform/task-asks.js';
 import { DEFAULT_SHARING, normalizeSharing, widensSharing, type OwnerView } from '../domain/personal-items.js';
 import { TOOL_CAPABILITY, CAPABILITY_GROUPS, OWN_TASK_CAPABILITIES, ORGANIZATION_WIKI_WRITE_DENIED, allows, type Capability, type KnownCapability } from '../platform/capabilities.js';
 import { engineFor, type Decision, type Principal } from '../platform/authz/index.js';
+import { GITHUB_GIT_ROUTE, GithubGitGateway } from './github-git-gateway.js';
+import { routedUrl, serverWithRequestDeadline } from './request-deadline.js';
+import { GithubGitAccess, recordRepositoryCreator } from '../platform/github-git-access.js';
+import { GithubRest, GithubToolError } from '../platform/github-rest.js';
 import { PLATFORM_API_CATALOG } from '../platform/catalog.js';
 import { EXPLANATIONS_ENABLED, RESOLVE_AGENT_ENABLED } from '../config/features.js';
 import { hostLocal } from '../config/deployment.js';
 import { releaseRevision } from '../config/revision.js';
 import { FEATURE_FLAGS, flagTermsTip } from '../config/feature-flags.js';
 import { enabledFeatures, featureEnabled, hasEarlyAccess, isRolloutStage, rolloutStages, setEarlyAccess, setRolloutStage } from '../platform/early-access.js';
-import { apiKeyEnv, canonicalModelProvider, credentialAliases, HARNESS_FLAGS, isAgentProvider, isLoginProvider, MODEL_PROVIDERS, OPENCODE_SUBSCRIPTIONS,
+import { AGENT_PROVIDERS, apiKeyEnv, canonicalModelProvider, credentialAliases, HARNESS_FLAGS, isAgentProvider, isLoginProvider, MODEL_PROVIDERS, OPENCODE_SUBSCRIPTIONS,
   openCodeSubscription, planAllowed, planFlag, profilePlanFlag } from '../agent/provider-registry.js';
 import { WorldRegistry } from '../world/registry.js';
 import { worldHandleForView } from '../world/resolve.js';
@@ -183,7 +190,7 @@ import { ComputeQuoteChanged } from '../platform/computer-route.js';
 import { errorReporter, reportError, reportFromPerson } from '../platform/error-reports.js';
 import { readStylesheetReport, reportStylesheet } from '../platform/console-reports.js';
 import { errorReportSettings, saveErrorReportSettings } from '../platform/error-fixer.js';
-import { includedModel, includedModelView, removeIncludedModelKey, saveIncludedModel } from '../agent/included-model.js';
+import { includedAgentModel, includedModel, includedModelName, includedModelView, offeredIncludedModelName, removeIncludedModelKey, saveIncludedModel } from '../agent/included-model.js';
 import { deleteModelGateway, GATEWAY_PROXY_PATH, modelGatewaysView, saveModelGateway } from '../agent/model-gateways.js';
 import { proxyModelGateway } from './model-gateway-proxy.js';
 import type { Effort } from '../agent/effort.js';
@@ -355,6 +362,12 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   if (p === '/api/user/relay' || /^\/api\/relay\/requests\/[^/]+\/(?:allow|deny)$/.test(p)) return 'none';
   if (/^\/api\/tasks\/[^/]+\/relay\/requests$/.test(p)) return read ? 'task:read' : 'none';
   if (/^\/api\/organizations\/[^/]+\/relay-settings$/.test(p)) return read ? 'organization:read' : 'organization:edit';
+  // A task's Authorizer and "Approve all I hold" (wiki features/task-authorizer): a person's
+  // own opt-in and list are theirs (the handler takes the human subject); Revoke and the
+  // task's field are checked by the API (the person approved for, or who may edit the task).
+  if (p === '/api/user/auto-approve' || p === '/api/user/auto-approvals' || /^\/api\/auto-approvals\/[^/]+\/revoke$/.test(p)) return 'none';
+  if (/^\/api\/organizations\/[^/]+\/auto-approve$/.test(p)) return read ? 'organization:read' : 'organization:edit';
+  if (/^\/api\/tasks\/[^/]+\/authorizer$/.test(p)) return 'task:read';
   // A spend is decided by who decides its card: payment:write for an
   // organization's or project's, only its owner for a person's (the handler checks).
   if (/^\/api\/payments\/requests\/[^/]+\/(?:approve|deny|route)$/.test(p)
@@ -400,7 +413,7 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   if (/^\/api\/organizations\/[^/]+\/artifacts$/.test(p)) return 'organization:read';
   if (/^\/api\/organizations\/[^/]+\/entitlements$/.test(p)) return 'organization:read';
   if (/^\/api\/organizations\/[^/]+\/subscription\/(?:status|next-bill)$/.test(p)) return 'organization:read';
-  if (/^\/api\/organizations\/[^/]+\/subscription\/(?:gift|gift-storage|gift-compute|compute-markup)$/.test(p)) return 'subscription:gift';
+  if (/^\/api\/organizations\/[^/]+\/subscription\/(?:gift|gift-storage|gift-compute|gift-compute-remove|compute-markup)$/.test(p)) return 'subscription:gift';
   if (/^\/api\/organizations\/[^/]+\/subscription\/(?:checkout|portal|change|cancel|resume|seats|sync-seats|storage-packs|compute-packs|auto-top-up|reconcile|credit|credit-preview|credit-cancel|preview|pay)$/.test(p))
     return 'payment:write';
   if (/^\/api\/organizations\/[^/]+\/payments\/stripe\/platform$/.test(p)) return read ? 'settings:read' : 'settings:write';
@@ -596,6 +609,8 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   // A task's Status card (wiki features/task-status; /todos is its name from before): whoever may
   // message it may change it; whoever reads it marks what they have seen (their own read state).
   if (/^\/api\/tasks\/[^/]+\/(?:status|todos)\/seen$/.test(p)) return 'task:read';
+  // A Status item's attachment: whoever reads the task opens it; running one is checked as a review action's run.
+  if (/^\/api\/tasks\/[^/]+\/(?:status|todos)\/[^/]+\/attachment$/.test(p)) return 'task:read';
   if (/^\/api\/tasks\/[^/]+\/(?:status|todos)(?:\/[^/]+(?:\/dismiss)?)?$/.test(p)) return read ? 'task:read' : 'task:conversation:message';
   // A task's bookmarks (wiki features/bookmarks): shared pins, changed by whoever may message it.
   if (/^\/api\/tasks\/[^/]+\/bookmarks(?:\/[^/]+)?$/.test(p)) return read ? 'task:read' : 'task:conversation:message';
@@ -621,6 +636,8 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   if (p === '/api/agent/git/publish') return 'task:git:publish';
   if (p === '/api/agent/git/import' || p === '/api/agent/git/refresh-upstream') return 'task:git:import';
   if (p.startsWith('/api/agent/github/actions')) return read ? 'github:actions:read' : 'github:actions:write';
+  // The github tool decides each call itself, by repository and route (src/platform/github-rest.ts).
+  if (p === '/api/agent/github/request' || p === '/api/agent/github/release-asset') return 'project:read';
   if (p === '/api/agent/resource-candidates') return 'task:review:write';
   if (p === '/api/agent/escalate' || p === '/api/agent/escalation-targets'
     || p === '/api/agent/permission-requests' || /^\/api\/agent\/permission-requests\/[^/]+\/withdraw$/.test(p)) return 'task:escalate';
@@ -1103,6 +1120,33 @@ export class Gateway {
   /** The permission engine (src/platform/authz): every access decision here goes through it. */
   private get authz() { return this.deps.api?.engine ?? engineFor(this.deps); }
 
+  /** Git in task worlds reaches GitHub through here (wiki features/github-gateway). */
+  private githubGitGateway = new GithubGitGateway({
+    decide: (token, owner, name, service) => this.githubGitAccess.decide(token, owner, name, service),
+  });
+  private githubGitAccessMade?: GithubGitAccess;
+  private get githubGitAccess(): GithubGitAccess { return this.githubGitAccessMade ??= new GithubGitAccess({
+    store: this.deps.store,
+    caller: async (token) => {
+      const record = await this.deps.tokens.verify(token);
+      if (record) return { record, apiToken: token };
+      // A person's own token (the CLI, an app grant): as they are now.
+      const session = await this.auth({ headers: { authorization: `Bearer ${token}` } } as http.IncomingMessage).catch(() => undefined);
+      const person = session?.apiToken ? await this.deps.tokens.verify(session.apiToken) : undefined;
+      return person ? { record: person, apiToken: session!.apiToken } : undefined;
+    },
+    check: async (apiToken, capability, scope) => (await this.authz.check(apiToken, capability, scope)).ok,
+    githubToken: async (repository, access) => {
+      if (!this.deps.githubApp) throw new Error('this installation has no GitHub App');
+      return (await this.deps.githubApp.gatewayToken(repository, access)).token;
+    },
+    emit: (event) => this.deps.bus.emit(event),
+  }); }
+  private githubRestMade?: GithubRest;
+  /** The github tool (wiki features/github-tool): the API's, as the MCP server's in-process path uses it. */
+  private get githubRest(): GithubRest { return this.deps.api?.githubRest ?? (this.githubRestMade ??= new GithubRest({ store: this.deps.store,
+    access: this.githubGitAccess, ...(this.deps.githubApp ? { app: this.deps.githubApp } : {}), emit: (event) => this.deps.bus.emit(event) })); }
+
   constructor(private deps: GatewayDeps) {
   }
 
@@ -1493,6 +1537,33 @@ export class Gateway {
     // session, a closed account ends it.
     keepAuthorized(ws, lifetime, async () => person ? this.sessionLive(auth) : !!(await this.deps.tokens.verify(auth.apiToken)),
       { relevant, code: 4401, reason: 'credential no longer valid' });
+  }
+
+  /**
+   * What opening a Review action or a Status item's attachment answers: a web
+   * page as itself; a file as a signed URL (a viewer can play, show or
+   * download it with no header, and nothing is fetched here), of its saved
+   * copy when it has one, and the type it will be served as, which decides
+   * how the viewer presents it.
+   */
+  private async openActionAnswer(taskId: string, target: string, saved: PromotedArtifact | undefined) {
+    if (/^https?:\/\//i.test(target)) return { kind: 'open' as const, url: target, external: true };
+    const name = saved?.name ?? (path.posix.basename(target.replace(/\\/g, '/')) || 'artifact');
+    const mediaType = untrustedContentHeaders(saved?.mediaType
+      ?? ARTIFACT_MIME[path.extname(name).toLowerCase()] ?? 'application/octet-stream', name)['content-type']!;
+    // A saved file comes from the artifact edge when there is one: the
+    // nearest Cloudflare location reads it from the bucket, instead of
+    // every byte crossing this server (wiki features/review-artifacts).
+    const edge = saved && artifactEdge();
+    const headers = saved && untrustedContentHeaders(saved.mediaType, saved.name);
+    const signed = edge && saved && headers
+      ? `${edge.url}/${await signArtifactEdgeToken({ key: saved.objectKey, bytes: saved.bytes, sha256: saved.sha256,
+        type: headers['content-type']!, disposition: headers['content-disposition']!.startsWith('attachment') ? 'attachment' : 'inline',
+        csp: headers['content-security-policy']!, name: saved.name, expiresAt: Date.now() + ArtifactUrls.TTL_MS }, edge.key)}/${encodeURIComponent(name)}`
+      : `/api/artifact-content/${await this.artifactUrls.mint({ taskId, path: target,
+        ...(saved ? { artifact: saved.id } : {}) })}/${encodeURIComponent(name)}`;
+    return { kind: 'open' as const, url: signed, external: false, name, mediaType,
+      ...(saved ? { bytes: saved.bytes, artifact: saved.id } : {}) };
   }
 
   /** Whether a review-action process id was started for `taskId`. Ids are
@@ -1919,12 +1990,15 @@ export class Gateway {
     const port = await findFreePortFrom(preferredPort);
     const bindHost = process.env.KARMAX_HOST?.trim() || '127.0.0.1';
     this.operationalMetrics = new GatewayMetrics(this.deps.memory);
-    const server = http.createServer((req, res) => {
+    // Every request's body must arrive within Node's 5 minutes, but the Git
+    // gateway's: a push of several GB takes longer, and it times out a stalled
+    // transfer itself. Headers still have to arrive within headersTimeout.
+    const server = serverWithRequestDeadline((req, res) => {
       const finish = this.operationalMetrics!.begin(req.url ?? '/');
       res.once('finish', () => finish(res.statusCode));
       res.once('close', () => finish(res.writableFinished ? res.statusCode : 499));
       void this.handle(req, res).catch((e) => this.fail(res, e, req));
-    });
+    }, { exempt: (path) => path.startsWith(GITHUB_GIT_ROUTE) });
     this.server = server;
 
     // Two WebSocket endpoints, routed by path on upgrade:
@@ -2320,18 +2394,18 @@ export class Gateway {
   }
 
   private async handle(req: http.IncomingMessage, res: http.ServerResponse) {
-    // A URL parser reads `//x/api/login` (or with backslashes) as host `x` and
-    // path `/api/login`; the edge's matchers read another path, so it passed
-    // their limits. The edge refuses these too (deploy/Caddyfile).
-    if (/^[/\\]{2}/.test(req.url ?? '/')) return void res.writeHead(400).end('bad request');
+    // Routed on the same URL the request deadline's exemption reads.
+    const url = routedUrl(req.url);
+    if (!url) return void res.writeHead(400).end('bad request');
     const receivedAt = req.method === 'POST' && (await this.cachedTimingEnabled()) ? { monoMs: performance.now(), wallMs: Date.now() } : undefined;
-    const url = new URL(req.url ?? '/', 'http://localhost');
     const p = url.pathname;
     // Resource repositories: restic in task worlds (and the worker), with
     // grants of their own, never a session; each grant is metered on its own
     // (GrantLimits), not by the address it came from.
     if (p.startsWith(REPOSITORY_ROUTE) && this.deps.resources?.repositoryServer)
       return this.deps.resources.repositoryServer.handle(req, res, p.slice(REPOSITORY_ROUTE.length) + url.search);
+    // GitHub through tavya: Git in task worlds, with the task's token as the password.
+    if (p.startsWith(GITHUB_GIT_ROUTE)) return this.githubGitGateway.handle(req, res, p.slice(GITHUB_GIT_ROUTE.length) + url.search);
     // Repositories tavya hosts: Git clients with a token as the password, never a session.
     if (p.startsWith(HOSTED_GIT_ROUTE) && this.deps.hostedGit) {
       await this.deps.hostedGit.handle(req, res, p.slice(HOSTED_GIT_ROUTE.length) + url.search,
@@ -3022,6 +3096,9 @@ export class Gateway {
         // Where an agent's form may save: the console draws forms by this, the
         // server's own list, so a tab open across a deploy reads the new one (wiki features/message-forms).
         messageForms: messageFormPolicy(),
+        // The model each harness runs when nothing names one (defaultModel);
+        // absent: its login's own default, unknown until it runs.
+        defaultModels: Object.fromEntries(AGENT_PROVIDERS.map((harness) => [harness, defaultModel(harness)]).filter(([, model]) => model)),
       });
     }
     // The serving commit (public: the repository is) lets a deploy, the
@@ -4144,7 +4221,7 @@ export class Gateway {
           queuedAgentRuns,
         });
       }
-      const subscription = p.match(/^\/api\/organizations\/([^/]+)\/subscription\/(status|next-bill|checkout|portal|change|cancel|resume|seats|sync-seats|storage-packs|compute-packs|auto-top-up|reconcile|credit|credit-preview|credit-cancel|preview|pay|gift|gift-storage|gift-compute|compute-markup)$/);
+      const subscription = p.match(/^\/api\/organizations\/([^/]+)\/subscription\/(status|next-bill|checkout|portal|change|cancel|resume|seats|sync-seats|storage-packs|compute-packs|auto-top-up|reconcile|credit|credit-preview|credit-cancel|preview|pay|gift|gift-storage|gift-compute|gift-compute-remove|compute-markup)$/);
       if (subscription) {
         const organizationId = subscription[1]!;
         const action = subscription[2]!;
@@ -4164,10 +4241,20 @@ export class Gateway {
           const entitlementsNow = await store.organizationEntitlements(organizationId);
           const prepaid = entitlementsNow.computeCreditMicros == null ? null
             : await prepaidCredit(store, organizationId, entitlementsNow.computeCreditMicros);
+          // Gifts that begin later (a monthly gift's one-time grant, at its reset).
+          const now = Date.now();
+          const upcoming = prepaid ? (await store.computeTopUps(organizationId))
+            .filter((row) => row.kind === 'gift' && row.state === 'paid' && (row.settledAt ?? 0) > now && row.revokedAt === undefined)
+            .map((row) => ({ id: row.id, kind: row.kind, packs: row.packs, creditMicros: row.creditMicros, settledAt: row.settledAt!,
+              ...(row.expiresAt ? { expiresAt: row.expiresAt } : {}), leftMicros: row.creditMicros, ...(row.note ? { note: row.note } : {}),
+              ...(canGift && row.requestedBy ? { grantedBy: row.requestedBy } : {}) })) : [];
           return this.json(res, 200, { ...(await billing.current(organizationId)), autoTopUp, credit,
             prepaid: prepaid ? { balanceMicros: prepaid.balanceMicros, ...(prepaid.nextExpiry ? { nextExpiry: prepaid.nextExpiry } : {}),
-              grants: prepaid.grants.filter((grant) => grant.leftMicros > 0).map(({ id, kind, packs, creditMicros, settledAt, expiresAt, leftMicros }) =>
-                ({ id, kind, packs, creditMicros, settledAt, ...(expiresAt ? { expiresAt } : {}), leftMicros })) } : null,
+              // Gifted packs show like bought ones (amount, expiry, gifted); the note and giver to the operator.
+              grants: prepaid.grants.filter((grant) => grant.leftMicros > 0).map(({ id, kind, packs, creditMicros, settledAt, expiresAt, leftMicros, note, grantedBy }) =>
+                ({ id, kind, packs, creditMicros, settledAt, ...(expiresAt ? { expiresAt } : {}), leftMicros,
+                  ...(kind === 'gift' && note ? { note } : {}), ...(kind === 'gift' && canGift && grantedBy ? { grantedBy } : {}) })),
+              upcoming } : null,
             canManage, canGift });
         }
         if (action === 'next-bill') {
@@ -4189,15 +4276,20 @@ export class Gateway {
             return this.json(res, 400, { error: error instanceof Error ? error.message : String(error) });
           }
         }
-        if (action === 'gift-storage' || action === 'gift-compute') {
+        if (action === 'gift-storage' || action === 'gift-compute' || action === 'gift-compute-remove') {
           try {
             const body = await this.body(req);
             const key = typeof req.headers['idempotency-key'] === 'string' ? req.headers['idempotency-key'] : '';
             const actor = actorPrincipal(callerIdentity.actor);
             const result = action === 'gift-storage' ? await billing.giftStoragePacks(organizationId, body.packs, actor, key)
-              : await billing.giftComputePacks(organizationId, body.packs, actor, key);
+              : action === 'gift-compute' ? await billing.giftComputePacks(organizationId, body.packs, actor, key, body.note)
+                : await billing.removeComputeGift(organizationId, body.id, actor, key);
+            const granted = (result as { granted?: { id: string } }).granted;
             await this.deps.authorization?.audit(actor, `subscription.${action}`, `organization:${organizationId}`,
-              { packs: body.packs, requestKey: key, ...identityAuditDetail(callerIdentity) });
+              { ...(action === 'gift-compute-remove' ? { id: body.id } : { packs: body.packs }),
+                ...(action === 'gift-compute' && body.note ? { note: body.note } : {}),
+                ...(granted ? { giftId: granted.id } : {}),
+                requestKey: key, ...identityAuditDetail(callerIdentity) });
             return this.json(res, 200, result);
           } catch (error) {
             return this.json(res, 400, { error: error instanceof Error ? error.message : String(error) });
@@ -4800,10 +4892,14 @@ export class Gateway {
           // Honor an explicit account scope for either actor; otherwise use
           // the represented user's active account, including after onboarding.
           const githubAccountId = subject.externalIdentities?.githubAccountId;
-          return this.json(res, 200, await this.deps.githubApp.createRepository(connection.id, subject.userId,
+          const created = await this.deps.githubApp.createRepository(connection.id, subject.userId,
             { name: String(b.name ?? ''), description: b.description ? String(b.description) : undefined,
               private: b.private !== false, autoInit: b.autoInit !== false,
-              ...(b.defaultBranch ? { defaultBranch: String(b.defaultBranch) } : {}) }, { accountId: githubAccountId }));
+              ...(b.defaultBranch ? { defaultBranch: String(b.defaultBranch) } : {}) }, { accountId: githubAccountId });
+          // A task's agent made it: the task's own, to push to as it likes (wiki features/github-gateway).
+          if (authRecord?.kind === 'agent' && authRecord.taskId && authRecord.taskId !== '*')
+            await recordRepositoryCreator(store, created, authRecord.taskId, `task:${authRecord.taskId}`);
+          return this.json(res, 200, created);
         } catch (error) {
           const status = typeof (error as { status?: unknown })?.status === 'number' ? (error as { status: number }).status : 400;
           return this.json(res, status, { error: error instanceof Error ? error.message : String(error) });
@@ -6980,6 +7076,30 @@ export class Gateway {
         const b = await this.body(req);
         return this.json(res, 200, await api.withdrawAsk(token, decodeURIComponent(withdrawMatch[1]!), { reason: b.reason, replaced: b.replaced }));
       }
+      // An attachment of a Status item (wiki features/task-status § Attachments): open a
+      // file (its copy saved when attached) or a page, for whoever reads the task; run a
+      // command, for whoever may run its review actions. The client names it by its
+      // target (a file) or index, never by a command, so only what the agent attached runs.
+      const attachmentMatch = p.match(/^\/api\/tasks\/([^/]+)\/(?:status|todos)\/([^/]+)\/attachment$/);
+      if (attachmentMatch) {
+        if (method !== 'POST') return this.json(res, 405, { error: 'POST /api/tasks/:id/status/:itemId/attachment {index | target}' });
+        const taskId = attachmentMatch[1]!;
+        const b = await this.body(req);
+        const { task, attachment } = await api.statusAttachment(token, taskId, decodeURIComponent(attachmentMatch[2]!), { index: b.index, target: b.target });
+        if (attachment.kind === 'open') {
+          const target = String(attachment.target ?? '');
+          const saved = attachment.artifact ? await store.getPromotedArtifact(attachment.artifact) : undefined;
+          if (attachment.artifact && (!saved || saved.taskId !== taskId)) return this.json(res, 404, { error: 'This file is no longer kept' });
+          return this.json(res, 200, await this.openActionAnswer(taskId, target, saved));
+        }
+        const runs = await this.authz.check(token, 'task:review:execute', { projectId: task.projectId, taskId });
+        if (!runs.ok) throw new CapabilityError(runs.reason ?? 'denied: task:review:execute');
+        const handle = worldHandleForView(task.lastView, taskId, await store.effectiveProjectConfig(task.projectId));
+        if (!handle) return this.json(res, 400, { error: 'no world for this task yet' });
+        const rec = await this.reviewActions.start({ taskId, world: handle, label: attachment.label, command: String(attachment.command ?? ''),
+          server: attachment.server, openUrls: attachment.openUrls });
+        return this.json(res, 200, { kind: 'run', procId: rec.procId, server: rec.server, openUrls: rec.openUrls });
+      }
       // A task's Status card (wiki features/task-status); /todos is the same, its name from before.
       const todosMatch = p.match(/^\/api\/tasks\/([^/]+)\/(?:status|todos)(?:\/([^/]+))?(\/dismiss)?$/);
       if (todosMatch) {
@@ -7689,6 +7809,19 @@ export class Gateway {
       if (runAgainMatch && method === 'POST') {
         return this.json(res, 200, await api.runAgain(token, runAgainMatch[1]!));
       }
+      // Who decides the task's requests (wiki features/task-authorizer).
+      const authorizerMatch = p.match(/^\/api\/tasks\/([^/]+)\/authorizer$/);
+      if (authorizerMatch && method === 'PUT') {
+        const b = await this.body(req);
+        if (!Object.hasOwn(b, 'authorizer')) return this.json(res, 400, { error: 'authorizer required: a list of selectors, or null' });
+        return this.json(res, 200, await api.setTaskAuthorizer(token, authorizerMatch[1]!, b.authorizer));
+      }
+      if (authorizerMatch && method === 'GET') {
+        const task = await store.getTask(authorizerMatch[1]!);
+        if (!task) return this.json(res, 404, { error: 'task not found' });
+        const effective = await api.taskAuthorizer(task);
+        return this.json(res, 200, { authorizer: effective ? documentedAuthorizer(effective) : null });
+      }
       const delegationMatch = p.match(/^\/api\/tasks\/([^/]+)\/delegation$/);
       if (delegationMatch && method === 'DELETE') {
         return this.json(res, 200, await api.revokeTaskDelegation(token, delegationMatch[1]!));
@@ -7842,6 +7975,25 @@ export class Gateway {
         try { return this.json(res, 200,
           (await this.deps.handoffs.fileCheckout(taskId, view, String(body.path ?? ''), line))); }
         catch (error) { return this.json(res, 409, { error: error instanceof Error ? error.message : String(error) }); }
+      }
+      // The github tool: GitHub's REST API through tavya's authorization (wiki features/github-tool).
+      if (p === '/api/agent/github/request' && method === 'POST') {
+        const b = await this.body(req);
+        try { return this.json(res, 200, await this.githubRest.call(token, { method: String(b.method ?? 'GET'), path: String(b.path ?? ''), body: b.body })); }
+        catch (error) { return this.json(res, error instanceof GithubToolError ? error.status : errorStatus(error, 502),
+          { error: error instanceof Error ? error.message : String(error) }); }
+      }
+      // A release asset, streamed: `curl -T file` with the task's token (never the 2 MiB JSON limit).
+      if (p === '/api/agent/github/release-asset' && (method === 'POST' || method === 'PUT')) {
+        try {
+          return this.json(res, 200, await this.githubRest.uploadReleaseAsset(token, { repository: url.searchParams.get('repository') ?? '',
+            release: Number(url.searchParams.get('release')), name: url.searchParams.get('name') ?? '',
+            ...(url.searchParams.get('label') ? { label: url.searchParams.get('label')! } : {}),
+            size: Number(req.headers['content-length'] ?? NaN), contentType: String(req.headers['content-type'] ?? ''), body: req }));
+        } catch (error) {
+          req.resume();
+          return this.json(res, error instanceof GithubToolError ? error.status : errorStatus(error, 502), { error: error instanceof Error ? error.message : String(error) });
+        }
       }
       if (p === '/api/agent/git/publish' && method === 'POST') {
         try { return this.json(res, 200, await api.publishTaskBranch(token)); }
@@ -8281,28 +8433,9 @@ export class Gateway {
         const handle = worldHandleForView(view, taskId, task ? (await store.effectiveProjectConfig(task.projectId)) : undefined);
         if (action.kind === 'open') {
           const target = String(action.target ?? '');
-          if (/^https?:\/\//i.test(target)) return this.json(res, 200, { kind: 'open', url: target, external: true });
           if (!target) return this.json(res, 400, { error: 'open action has no target' });
-          // A signed URL, so the viewer can play, show or download it with
-          // no header (and nothing is fetched here); the type it will be served
-          // as decides how the viewer presents it.
-          const saved = await savedReviewArtifact(store, taskId, target);
-          const name = saved?.name ?? (path.posix.basename(target.replace(/\\/g, '/')) || 'artifact');
-          const mediaType = untrustedContentHeaders(saved?.mediaType
-            ?? ARTIFACT_MIME[path.extname(name).toLowerCase()] ?? 'application/octet-stream', name)['content-type']!;
-          // A saved file comes from the artifact edge when there is one: the
-          // nearest Cloudflare location reads it from the bucket, instead of
-          // every byte crossing this server (wiki features/review-artifacts).
-          const edge = saved && artifactEdge();
-          const headers = saved && untrustedContentHeaders(saved.mediaType, saved.name);
-          const signed = edge && saved && headers
-            ? `${edge.url}/${await signArtifactEdgeToken({ key: saved.objectKey, bytes: saved.bytes, sha256: saved.sha256,
-              type: headers['content-type']!, disposition: headers['content-disposition']!.startsWith('attachment') ? 'attachment' : 'inline',
-              csp: headers['content-security-policy']!, name: saved.name, expiresAt: Date.now() + ArtifactUrls.TTL_MS }, edge.key)}/${encodeURIComponent(name)}`
-            : `/api/artifact-content/${await this.artifactUrls.mint({ taskId, path: target,
-              ...(saved ? { artifact: saved.id } : {}) })}/${encodeURIComponent(name)}`;
-          return this.json(res, 200, { kind: 'open', url: signed, external: false, name, mediaType,
-            ...(saved ? { bytes: saved.bytes, artifact: saved.id } : {}) });
+          return this.json(res, 200, await this.openActionAnswer(taskId, target,
+            /^https?:\/\//i.test(target) ? undefined : await savedReviewArtifact(store, taskId, target)));
         }
         // kind: 'run'
         if (!action.command) return this.json(res, 400, { error: 'run action has no command' });
@@ -10198,24 +10331,9 @@ export class Gateway {
             }
           }
           try {
-            const resolved = (await vault.resolve(vres[1]!, { action: action as any, by: personalOwner && authRecord ? decidingPrincipal(authRecord) : principal, itemId: b.itemId ? String(b.itemId) : undefined }));
-            await recordAvatarDecision(store, authRecord, { taskId: resolved.taskId, requestId: resolved.id }, action, b.reason).catch(() => false);
-            const item = resolved.itemId ? (await vault.decisionItem(resolved.itemId)) : undefined;
-            const label = item?.label ?? resolved.domain ?? 'credential';
-            const decidedBy = await this.avatarDecisionLine(resolved.taskId, resolved.id, resolved.resolution?.by);
-            const message = `[${(await this.siteName)} credential decision]\n\n` + (action === 'deny'
-              ? `Access to "${label}" was denied.${decidedBy} Do not request it again; continue without it or explain why the task cannot proceed.`
-              : `Access to "${label}" was approved (${action}).${decidedBy} ${credentialUseText(item, resolved.mode, action as "once" | "task" | "always")}`);
-            const resume = await api.resumeAfterCredentialDecision(resolved.taskId, message);
-            const task = (await store.getTask(resolved.taskId));
-            if (task && (await store.getProject(task.projectId))?.organizationId === organizationId) {
-              (await this.emitTaskEvent({
-                taskId: resolved.taskId,
-                type: 'credential.approval-resolved',
-                ts: Date.now(),
-                payload: { requestId: resolved.id, itemId: resolved.itemId, action, resumed: resume.resumed },
-              }));
-            }
+            const { resolved, resume } = await this.applyCredentialDecision(vault, vres[1]!, action as 'once' | 'task' | 'always' | 'deny',
+              personalOwner && authRecord ? decidingPrincipal(authRecord) : principal, organizationId,
+              { authRecord, reason: b.reason, ...(b.itemId ? { itemId: String(b.itemId) } : {}) });
             return this.json(res, 200, { ...(await this.credentialRequestView(resolved, organizationId)), resume });
           } catch (e) {
             return this.json(res, 400, { error: e instanceof Error ? e.message : String(e) });
@@ -11039,6 +11157,9 @@ export class Gateway {
       // ── a person's own vault items and the Authorizer deciding for them (wiki features/personal-items) ──
       const userVault = p.match(/^\/api\/user\/vault\/items(?:\/([^/]+)(\/reveal)?)?$/);
       if (userVault || p === '/api/user/personal-avatars') return this.personalVaultRoute(req, res, method, url, callerIdentity, userVault);
+      if (p === '/api/user/auto-approve' || p === '/api/user/auto-approvals' || /^\/api\/auto-approvals\/[^/]+\/revoke$/.test(p)
+        || /^\/api\/organizations\/[^/]+\/auto-approve$/.test(p))
+        return this.autoApproveRoute(req, res, method, p, url, callerIdentity, token);
       const userConnection = p.match(/^\/api\/user\/connections(?:\/([^/]+))?$/);
       if (userConnection) return this.personalConnectionsRoute(req, res, method, callerIdentity, userConnection[1]);
       const userManager = p.match(/^\/api\/user\/password-managers(?:\/([^/]+)(\/items)?)?$/);
@@ -11829,10 +11950,9 @@ export class Gateway {
     ]);
     // tavya's included model, first: it runs on the compute credit, with no
     // login or key of the organization's own (wiki features/included-model).
-    const listed = included ? (await openCodeKeyModels(['openrouter']).catch(() => []))
-      .find((model) => model.id === `openrouter/${included.model}`) : undefined;
-    const includedEntry = included ? [{ id: `openrouter/${included.model}`,
-      displayName: `${listed?.displayName ?? included.model} · included`,
+    const listed = included ? await openCodeKeyModel(includedAgentModel(included)).catch(() => undefined) : undefined;
+    const includedEntry = included ? [{ id: includedAgentModel(included),
+      displayName: `${await includedModelName(included)} · included`,
       ...(listed?.effort ? { effort: listed.effort } : {}),
       description: 'Included: charged to your compute credit, no login needed' }] : [];
     const opencode = mergeModels([includedEntry, opencodeLogins, opencodeKeys]);
@@ -11951,7 +12071,10 @@ export class Gateway {
       // one the organization can't run gives way to the included model.
       const prof = (await this.defaultAgent(f.role, projectId, organizationId));
       const provider = spec.provider ?? prof?.provider ?? defaultProvider().provider;
-      const model = spec.model ?? prof?.model ?? defaultModel(provider);
+      // As a turn resolves it (applyAgentSpec): the Task default's model only on
+      // its own harness; another harness's own default (none: its login's).
+      const modelFor = (harness: string, own?: string) => own ?? (prof && prof.provider === harness ? prof.model : defaultModel(harness as Provider));
+      const model = modelFor(provider, spec.model);
       const effort = spec.effort ?? prof?.effort ?? defaultEffort(provider);
       const mcpConnections = spec.mcpConnections ?? prof?.mcpConnections;
       const agent = { ...(mcpConnections !== undefined ? { mcpConnections } : {}), provider, ...(model ? { model } : {}), ...(effort ? { effort } : {}), ...(spec.resumeFrom ? { resumeFrom: spec.resumeFrom } : {}) };
@@ -11965,7 +12088,7 @@ export class Gateway {
             layers: confirmLayersOf(Object.keys(spec).length ? spec : (f.default as any)).map((l) => {
               if (l.kind !== 'agent') return { kind: l.kind };
               const lprov = l.provider ?? prof?.provider ?? defaultProvider().provider;
-              const lmodel = l.model ?? prof?.model ?? defaultModel(lprov);
+              const lmodel = modelFor(lprov, l.model);
               const leffort = l.effort ?? prof?.effort ?? defaultEffort(lprov);
               return { ...l, ...(l.mcpConnections === undefined && prof?.mcpConnections !== undefined ? { mcpConnections: prof.mcpConnections } : {}), provider: lprov, ...(lmodel ? { model: lmodel } : {}), ...(leffort ? { effort: leffort } : {}) };
             }),
@@ -11977,7 +12100,7 @@ export class Gateway {
                 ...spec,
                 kind: 'agent',
                 provider: spec.provider ?? prof?.provider ?? defaultProvider().provider,
-                model: spec.model ?? prof?.model ?? defaultModel(spec.provider ?? prof?.provider ?? defaultProvider().provider),
+                model: modelFor(spec.provider ?? prof?.provider ?? defaultProvider().provider, spec.model),
                 effort: spec.effort ?? prof?.effort ?? defaultEffort(spec.provider ?? prof?.provider ?? defaultProvider().provider),
                 agentDefault: agent,
               }
@@ -12043,6 +12166,12 @@ export class Gateway {
       ? ((await this.deps.providerConnections?.managedConnections().catch(() => [])) ?? []).map((value) => value.provider) : [];
   }
 
+  /** The included model's name for a page that names it; a page waits at
+   * most a second on the model catalog (it is read once, then kept). */
+  private includedModelName(): Promise<string | undefined> {
+    return offeredIncludedModelName(this.deps.store, this.deps.broker, { timeoutMs: 1_000 }).catch(() => undefined);
+  }
+
   /** Everything the public pages are rendered from, for this request; the
    * policy document only for the policy page `pathname` names. */
   private async publicPageContext(req?: http.IncomingMessage, pathname = ''): Promise<PublicPageContext> {
@@ -12050,7 +12179,9 @@ export class Gateway {
     const launch = (await this.deps.paidLaunchSettings?.publicLaunchInfo(siteName)) ?? publicLaunchInfo(process.env, undefined, siteName);
     const slug = policySlugOf(pathname);
     const document = slug ? ((await this.deps.paidLaunchSettings?.policyDocument(slug, siteName)) ?? policyDocument(slug, process.env, undefined, siteName)) : undefined;
+    const includedModel = await this.includedModelName();
     return { staticDir: this.deps.staticDir, siteName, launch, managedCompute: await this.managedComputeProviders(),
+      ...(includedModel ? { includedModel } : {}),
       policy: (wanted) => (wanted === document?.slug ? document : undefined),
       origin: req ? this.publicUrl(req) : process.env.KARMAX_PUBLIC_URL?.replace(/\/$/, '') ?? '' };
   }
@@ -12130,7 +12261,7 @@ export class Gateway {
     }
     if (p === '/llms-full.txt') {
       const origin = req ? this.publicUrl(req) : '';
-      const body = llmsFullText(this.deps.staticDir, (await this.siteName), origin);
+      const body = llmsFullText(this.deps.staticDir, (await this.siteName), origin, await this.includedModelName());
       this.countCrawl(req, p);
       res.writeHead(200, { 'content-type': MIME['.txt']!, 'cache-control': 'no-cache', 'content-length': String(Buffer.byteLength(body)) });
       return void res.end(req?.method === 'HEAD' ? undefined : body);
@@ -12143,7 +12274,8 @@ export class Gateway {
     // A page's Markdown source (agents read it) points search engines at the page.
     const origin = req ? this.publicUrl(req) : '';
     // Only a listed page's: any other .md falls through to the file or the console.
-    const source = p.endsWith('.md') ? markdownSource(this.deps.staticDir, p, origin) : undefined;
+    const source = p.endsWith('.md') ? markdownSource(this.deps.staticDir, p,
+      { origin, includedModel: await this.includedModelName(), siteName: await this.siteName }) : undefined;
     if (source) {
       this.countCrawl(req, p);
       res.writeHead(200, { 'content-type': MIME['.md']!, 'cache-control': 'no-cache', 'content-length': String(Buffer.byteLength(source.body)),
@@ -12912,6 +13044,79 @@ export class Gateway {
   }
 
   /**
+   * "Approve all I hold" (wiki features/task-authorizer):
+   * - `GET /api/user/auto-approve`: per organization of yours, whether you
+   *   turned it on and whether the organization allows it;
+   * - `PUT /api/user/auto-approve {organizationId, enabled}`: only you, from
+   *   your own session or the CLI — never an agent acting for you, never an
+   *   administrator; refused while the organization disallows it;
+   * - `GET /api/user/auto-approvals?organizationId=`: what it approved for you,
+   *   newest first, each with Revoke;
+   * - `POST /api/auto-approvals/:requestId/revoke`: you, or whoever may edit the task;
+   * - `GET|PUT /api/organizations/:id/auto-approve {allowed}`: the organization's
+   *   switch (organization:edit, checked by the gateway); off stops every
+   *   automatic approval there at once.
+   */
+  private async autoApproveRoute(req: http.IncomingMessage, res: http.ServerResponse, method: string, p: string, url: URL,
+    identity: CallerIdentity, token: string) {
+    const store = this.deps.store;
+    const orgSetting = p.match(/^\/api\/organizations\/([^/]+)\/auto-approve$/);
+    if (orgSetting) {
+      const organizationId = orgSetting[1]!;
+      if (!(await store.getOrganization(organizationId))) return this.json(res, 404, { error: 'organization not found' });
+      if (method === 'PUT') {
+        const body = await this.body(req);
+        if (typeof body.allowed !== 'boolean') return this.json(res, 400, { error: 'allowed must be true or false' });
+        await setOrganizationAutoApprove(store, organizationId, body.allowed, actorPrincipal(identity.actor));
+      } else if (method !== 'GET') return this.json(res, 405, { error: 'GET or PUT' });
+      return this.json(res, 200, { allowed: await organizationAllowsAutoApprove(store, organizationId),
+        canManage: (await this.authz.check(token, 'organization:edit', { organizationId })).ok });
+    }
+    const revoke = p.match(/^\/api\/auto-approvals\/([^/]+)\/revoke$/);
+    if (revoke) {
+      if (method !== 'POST') return this.json(res, 405, { error: 'POST' });
+      try { return this.json(res, 200, await this.deps.api.revokeAutoApproval(token, revoke[1]!)); }
+      catch (error) {
+        return this.json(res, error instanceof NotFoundError ? 404 : error instanceof CapabilityError ? 403 : error instanceof ConflictError ? 409 : 400,
+          { error: error instanceof Error ? error.message : String(error) });
+      }
+    }
+    let userId: string;
+    try { userId = requireHumanSubject(identity).userId; }
+    catch { return this.json(res, 403, { error: 'a person is required' }); }
+    if (p === '/api/user/auto-approvals') {
+      if (method !== 'GET') return this.json(res, 405, { error: 'GET' });
+      const organizationId = url.searchParams.get('organizationId') ?? '';
+      if (!(await store.hasOrganizationMembershipAsync(organizationId, userId))) return this.json(res, 404, { error: 'not a member of that organization' });
+      const records = await listAutoApprovals(store, userId, organizationId);
+      return this.json(res, 200, await Promise.all(records.map(async (record) => {
+        const task = await store.getTask(record.taskId);
+        return { ...record, task: task ? { id: task.id, ...(task.num != null ? { num: task.num } : {}), title: task.title, projectId: task.projectId } : undefined };
+      })));
+    }
+    if (method === 'GET') {
+      const organizations = [];
+      for (const organizationId of (await store.personReachAsync(userId)).memberOf)
+        organizations.push({ organizationId, name: (await store.getOrganization(organizationId))?.name ?? organizationId,
+          enabled: await personAutoApproves(store, userId, organizationId), allowed: await organizationAllowsAutoApprove(store, organizationId) });
+      return this.json(res, 200, { organizations });
+    }
+    if (method !== 'PUT') return this.json(res, 405, { error: 'GET or PUT /api/user/auto-approve' });
+    // Only the person, signed in themselves: never an agent acting for them, never someone for them.
+    if (identity.actor.kind !== 'interactive-human')
+      return this.json(res, 403, { error: 'Only you can turn this on or off, from your own session or the CLI; an agent acting for you cannot.' });
+    const body = await this.body(req);
+    if (typeof body.organizationId !== 'string' || typeof body.enabled !== 'boolean')
+      return this.json(res, 400, { error: 'organizationId and enabled (true or false) required' });
+    if (!(await store.hasOrganizationMembershipAsync(body.organizationId, userId))) return this.json(res, 404, { error: 'not a member of that organization' });
+    if (body.enabled && !(await organizationAllowsAutoApprove(store, body.organizationId)))
+      return this.json(res, 409, { error: 'This organization turned off automatic approvals.' });
+    await setPersonAutoApprove(store, userId, body.organizationId, body.enabled);
+    return this.json(res, 200, { organizationId: body.organizationId, enabled: body.enabled,
+      allowed: await organizationAllowsAutoApprove(store, body.organizationId) });
+  }
+
+  /**
    * `POST /api/payments/requests/:id/route`: a spend on a person's card that
    * asks them goes to them — their inbox — and, when the card lets their
    * Authorizer decide, to the Authorizer they chose (called for them). Called by the
@@ -12921,7 +13126,17 @@ export class Gateway {
     const store = this.deps.store;
     if (caller.taskId !== request.taskId) return { status: 403, body: { error: 'only the asking task routes its spend request' } };
     const card = request.cardId ? (await store.getCard(request.cardId)) as import('../autonomy/payments.js').Card | undefined : undefined;
-    if (card?.scope !== 'user' || !card.scopeId || request.status !== 'pending_approval') return { status: 200, body: { routed: false } };
+    if (!card || request.status !== 'pending_approval') return { status: 200, body: { routed: false } };
+    // An organization's or project's card: to the task's Authorizers who may approve it
+    // (wiki features/task-authorizer), once; none can, it waits on the task's card as before.
+    if (card.scope !== 'user') {
+      const key = `spend-routed:${request.id}`;
+      if (await store.kvGet(key)) return { status: 200, body: { routed: true, again: true } };
+      await store.kvSet(key, String(Date.now()));
+      const routed = await this.deps.api!.routeSpendByAuthorizer(request, card);
+      return { status: 200, body: { routed: !!routed?.audience.length, ...routed } };
+    }
+    if (!card.scopeId) return { status: 200, body: { routed: false } };
     if (!this.deps.paymentRegistry && !this.deps.payments) return { status: 503, body: { error: 'payments are unavailable' } };
     const { BudgetService } = await import('../autonomy/payments.js');
     // Its owner gone (or the card no longer shared): nobody can approve it.
@@ -13318,10 +13533,82 @@ export class Gateway {
     return { kind: 'organization' };
   }
 
+  /** Decide a credential request (its resolve route, or a person's "Approve all I
+   *  hold"): resolve it, record an Authorizer's decision, tell the agent and resume it, announce it. */
+  private async applyCredentialDecision(vault: VaultItems, requestId: string, action: 'once' | 'task' | 'always' | 'deny', by: string,
+    organizationId: string, opts: { authRecord?: ScopedToken; reason?: unknown; itemId?: string; automatic?: string } = {}) {
+    const store = this.deps.store;
+    const resolved = (await vault.resolve(requestId, { action, by, ...(opts.itemId ? { itemId: opts.itemId } : {}) }));
+    await recordAvatarDecision(store, opts.authRecord, { taskId: resolved.taskId, requestId: resolved.id }, action, opts.reason).catch(() => false);
+    const item = resolved.itemId ? (await vault.decisionItem(resolved.itemId)) : undefined;
+    const label = item?.label ?? resolved.domain ?? 'credential';
+    const decidedBy = opts.automatic ? ` Approved automatically for ${opts.automatic}.` : await this.avatarDecisionLine(resolved.taskId, resolved.id, resolved.resolution?.by);
+    const message = `[${(await this.siteName)} credential decision]\n\n` + (action === 'deny'
+      ? `Access to "${label}" was denied.${decidedBy} Do not request it again; continue without it or explain why the task cannot proceed.`
+      : `Access to "${label}" was approved (${action}).${decidedBy} ${credentialUseText(item, resolved.mode, action)}`);
+    const resume = await this.deps.api.resumeAfterCredentialDecision(resolved.taskId, message);
+    const task = (await store.getTask(resolved.taskId));
+    if (task && (await store.getProject(task.projectId))?.organizationId === organizationId) {
+      (await this.emitTaskEvent({
+        taskId: resolved.taskId,
+        type: 'credential.approval-resolved',
+        ts: Date.now(),
+        payload: { requestId: resolved.id, itemId: resolved.itemId, action, resumed: resume.resumed, ...(opts.automatic ? { automatic: true } : {}) },
+      }));
+    }
+    return { resolved, resume };
+  }
+
+  /**
+   * A person's "Approve all I hold" (wiki features/task-authorizer): a request
+   * the task's Authorizer field routed to them quietly is approved for this
+   * task, as them — the engine's rule for their click decides whether it may
+   * be, now. When it may not, the request is announced and waits for them
+   * like any other.
+   */
+  private async approveCredentialAutomatically(vault: VaultItems, raised: CredentialAccessRequest, organizationId: string): Promise<void> {
+    const store = this.deps.store;
+    const api = this.deps.api;
+    const userId = raised.authorizerRoute?.asked[0]?.startsWith('user:') ? raised.authorizerRoute.asked[0].slice(5) : undefined;
+    const task = await store.getTask(raised.taskId);
+    let approved = false;
+    if (userId && task && (await api.autoApprovalStillApplies(task, userId, organizationId))) {
+      const token = await api.autoApproverToken(userId, task, organizationId);
+      const record = token ? await this.deps.tokens.verify(token) : undefined;
+      try {
+        if (token && record) {
+          const asker = await this.authz.principalOf(record, token);
+          const decision = await this.authz.authorize(asker, { kind: 'decide-request', type: 'credential', request: raised, organizationId, verb: 'approve' } as never);
+          if (decision.allow) {
+            const name = (await store.userDisplayName(userId)) ?? 'its Authorizer';
+            await this.applyCredentialDecision(vault, raised.id, 'task', `user:${userId}`, organizationId, { automatic: name });
+            const at = Date.now();
+            await vault.markAuto(raised.id, { userId, at });
+            const item = raised.itemId ? await vault.decisionItem(raised.itemId) : undefined;
+            await api.noteAutoApproval({ kind: 'credential', requestId: raised.id, taskId: task.id, projectId: task.projectId, organizationId,
+              userId, at, what: `${raised.mode === 'reveal' ? 'see' : 'use'} ${item?.label ?? raised.domain ?? 'a credential'}` });
+            approved = true;
+          }
+        }
+      } catch { approved = false; } finally { if (token) await this.deps.tokens.revoke(token).catch(() => undefined); }
+    }
+    if (!approved) await vault.announceRequest(raised.id);
+  }
+
   /** Every credential request an agent raises: a sub-task's comes through its
    * parent, whose agent is told (src/platform/sub-task-asks.ts). */
   private async requestCredential(token: string, vault: VaultItems, args: Parameters<VaultItems['request']>[0] & { taskId: string }) {
-    const { raised, ...decision } = (await vault.request({ ...args, via: await this.deps.api.viaParent(args.taskId) }));
+    const { raised, quiet, ...decision } = (await vault.request({ ...args, via: await this.deps.api.viaParent(args.taskId),
+      // Whom the task's Authorizer field asks (wiki features/task-authorizer).
+      route: (item) => this.deps.api.credentialAuthorizerRoute(args.taskId, item) }));
+    // Parked without telling anyone: a person's "Approve all I hold" decides it now.
+    if (raised && quiet) {
+      const organizationId = (await this.deps.store.taskAttribution?.(raised.taskId))?.organizationId ?? 'org_personal';
+      await this.approveCredentialAutomatically(vault, raised, organizationId);
+      const after = (await vault.requests({ taskId: raised.taskId })).find((request) => request.id === raised.id);
+      if (after?.status === 'granted') return { ...decision, status: 'granted' as const,
+        next: 'Approved automatically for this task. Your next turn holds it: retry then.' };
+    }
     if (raised?.via) {
       const item = raised.itemId ? await vault.get(raised.itemId) : undefined;
       await this.deps.api.tellParentOf(args.taskId, { credential: raised, label: item?.label ?? raised.domain ?? raised.name ?? 'credential' });

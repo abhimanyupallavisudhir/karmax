@@ -7,7 +7,7 @@ const VAULT = [
   { type: 'login', label: 'github.com', domains: ['github.com'], username: 'abhimanyu', policy: { use: 'auto', reveal: 'never' }, secrets: { password: 'demo-not-a-password' } },
   { type: 'api-key', label: 'hetzner.com', domains: ['hetzner.com'], envVar: 'HCLOUD_TOKEN', policy: { use: 'auto', reveal: 'ask' }, secrets: { secret: 'demo-not-a-key' } },
   { type: 'api-key', label: 'cloudflare.com', domains: ['cloudflare.com'], envVar: 'CLOUDFLARE_API_TOKEN', policy: { use: 'auto', reveal: 'ask' }, secrets: { secret: 'demo-not-a-key' } },
-  { type: 'ssh-key', label: 'deploy@acme.dev', policy: { use: 'auto', reveal: 'never' }, secrets: { privateKey: 'demo-not-a-key' } },
+  { type: 'ssh-key', label: 'deploy/acme', policy: { use: 'auto', reveal: 'never' }, secrets: { privateKey: 'demo-not-a-key' } },
 ];
 (async () => {
   const b = await chromium.launch({ args: ['--no-sandbox'] });

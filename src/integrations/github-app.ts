@@ -1535,6 +1535,86 @@ export class GitHubAppService {
     return value;
   }
 
+  /** The token tavya's Git gateway sends GitHub for one repository
+   * (src/gateway/github-git-gateway.ts): `contents` read or write, and for a
+   * write `workflows` too, so a push may change `.github/workflows` as any
+   * push may. It stays on this server; worlds never see it. An installation
+   * that has not granted `workflows` gets a token without it. */
+  async gatewayToken(repository: Repository, access: 'read' | 'write'): Promise<{ token: string; expiresAt: number }> {
+    if (!repository.gitConnectionId) throw new Error('repository has no GitHub App connection');
+    const connection = (await this.store.getGitConnection(repository.gitConnectionId));
+    if (!connection || connection.organizationId !== repository.organizationId) throw new Error('repository GitHub App connection is missing');
+    if (connection.suspendedAt) throw new Error('GitHub App installation is suspended');
+    if (!/^\d+$/.test(repository.providerId ?? '')) throw new Error('invalid GitHub repository scope');
+    const cacheKey = `${connection.id}:${repository.providerId}:gateway-${access}`;
+    const cached = this.tokenCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now() + 5 * 60_000) return cached;
+    const mint = (permissions: Record<string, string>) => this.appRequest<{ token: string; expires_at: string }>(
+      `/app/installations/${encodeURIComponent(connection.installationId)}/access_tokens`,
+      { method: 'POST', body: JSON.stringify({ repository_ids: [Number(repository.providerId)], permissions }) });
+    const basic = { contents: access, metadata: 'read' };
+    const created = access === 'write'
+      ? await mint({ ...basic, workflows: 'write' }).catch((error) => /GitHub API 422/.test(String(error)) ? mint(basic) : Promise.reject(error))
+      : await mint(basic);
+    const parsed = Date.parse(created.expires_at ?? '');
+    const value = { token: created.token, expiresAt: Number.isFinite(parsed) ? parsed : Date.now() + 3600_000 };
+    labelGithubToken(created.token, `${repository.owner}/${repository.name}`);
+    this.tokenCache.set(cacheKey, value);
+    return value;
+  }
+
+  /** One REST call for the `github` tool (src/platform/github-rest.ts), as the
+   * installation with a token for this repository only. GitHub's status and
+   * body come back as they are: the caller decided the call was allowed. */
+  async repositoryCall(repository: Repository, method: string, pathname: string, body?: unknown): Promise<{ status: number; body: unknown }> {
+    const connection = await this.repositoryConnection(repository);
+    const token = await this.installationToken(connection, [repository.providerId ?? '']);
+    const response = await this.fetcher(`${this.apiBase}${pathname}`, { method, signal: AbortSignal.timeout(60_000), headers: {
+      accept: 'application/vnd.github+json', authorization: `Bearer ${token}`, 'x-github-api-version': '2022-11-28',
+      ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
+      ...(body === undefined || method === 'GET' ? {} : { body: JSON.stringify(body) }) });
+    const text = await response.text();
+    let parsed: unknown = text;
+    try { parsed = text ? JSON.parse(text) : null; } catch {}
+    return { status: response.status, body: parsed };
+  }
+
+  /** Stream a release asset to uploads.github.com: nothing is held in memory. */
+  async uploadReleaseAsset(repository: Repository, releaseId: number, name: string, label: string | undefined,
+    body: NodeJS.ReadableStream, size: number, contentType: string): Promise<{ status: number; body: unknown }> {
+    const connection = await this.repositoryConnection(repository);
+    const token = await this.installationToken(connection, [repository.providerId ?? '']);
+    const base = (process.env.KARMAX_GITHUB_UPLOADS_URL ?? 'https://uploads.github.com').replace(/\/$/, '');
+    const url = new URL(`${base}/repos/${encodeURIComponent(repository.owner)}/${encodeURIComponent(repository.name)}/releases/${releaseId}/assets`);
+    url.searchParams.set('name', name);
+    if (label) url.searchParams.set('label', label);
+    const transport = url.protocol === 'https:' ? await import('node:https') : await import('node:http');
+    return new Promise((resolve, reject) => {
+      const request = transport.request(url, { method: 'POST', headers: { accept: 'application/vnd.github+json', authorization: `Bearer ${token}`,
+        'x-github-api-version': '2022-11-28', 'content-type': contentType, 'content-length': String(size) } }, (response) => {
+        const chunks: Buffer[] = [];
+        response.on('data', (chunk: Buffer) => { if (chunks.reduce((sum, each) => sum + each.length, 0) < 1 << 20) chunks.push(chunk); });
+        response.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8');
+          let parsed: unknown = text;
+          try { parsed = text ? JSON.parse(text) : null; } catch {}
+          resolve({ status: response.statusCode ?? 502, body: parsed });
+        });
+        response.on('error', reject);
+      });
+      request.on('error', reject);
+      (body as NodeJS.ReadableStream & { on(event: 'error', listener: (error: Error) => void): unknown }).on('error', (error: Error) => request.destroy(error));
+      body.pipe(request);
+    });
+  }
+
+  private async repositoryConnection(repository: Repository): Promise<GitConnection> {
+    if (!repository.gitConnectionId) throw new Error('repository has no GitHub App connection');
+    const connection = await this.store.getGitConnection(repository.gitConnectionId);
+    if (!connection || connection.organizationId !== repository.organizationId) throw new Error('repository GitHub App connection is missing');
+    return connection;
+  }
+
   /** Repository-bound Actions client. Tokens remain inside this service and a
    * 401 forces the cached installation token to be minted again once. */
   async actions(repository: Repository): Promise<GithubActionsApi> {

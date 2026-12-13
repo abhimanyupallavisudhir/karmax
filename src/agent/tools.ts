@@ -13,7 +13,7 @@ import { readWorldFilePrefix } from '../world/file-prefix.js';
 import { writeWorldStream } from '../world/stream-to-world.js';
 import { GENERATION_REFERENCE_MAX_BYTES, GENERATION_REQUEST_MAX_BYTES } from '../domain/generation-limits.js';
 import { startJob, jobStatuses, describeJobs, listJobs, stopJobs, MAX_JOB_NAME } from '../world/jobs.js';
-import { ACTIONS_REPOSITORY, PLATFORM_API_CATALOG } from '../platform/catalog.js';
+import { ACTIONS_REPOSITORY, GITHUB_TOOL, GITHUB_TOOL_PATH, GITHUB_TOOL_UPLOAD, PLATFORM_API_CATALOG } from '../platform/catalog.js';
 import { updateTodos } from '../platform/todo-tool.js';
 import { openAgentTodosNote, type TodoItem } from '../domain/todos.js';
 import {
@@ -270,7 +270,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
           items: { type: 'string' },
           minItems: 1,
           maxItems: 32,
-          description: 'With needs_input: who to ask — user:<id>, @team:<slug>, @creator, @maintainers, @admins, @superadmins, @owners, @project, or @all (see escalate_to_human). Default: whoever answers this task\'s questions (for a sub-task, its parent).',
+          description: 'With needs_input: who to ask — user:<id>, @team:<slug>, @creator, @maintainers, @admins, @superadmins, @owners, @project, or @all (see escalate_to_human). Default: whoever answers this task\'s questions (for a sub-task, its parent; for a task another task\'s agent created, that agent).',
         },
         urgency: URGENCY_PARAMETER,
         replaces: { type: 'string', description: 'With needs_input: the id of an open question of yours this one replaces (as update_status lists it, e.g. "form:ask-12:0"); it is closed as Replaced.' },
@@ -791,7 +791,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   },
   {
     name: 'update_status',
-    description: "Keep a task's Status card current: the one card beside its conversation that tells the people it works for everything they need to know now, since what matters gets lost in single messages. Sections: you (Needs you: a step a person takes outside tavya; never a question), answers (title = their question, body = your current answer), info (plans, designs, trade-offs; group names a sub-section), work (Agent's work: one user-facing item per thing asked for, with a status). Each item is applied in order: a new id adds it, a known id updates it in place (so saying it again never duplicates it: replace an answer, never append), delete: true removes one you added. now sets the one line at the top: what you are doing, waiting on or blocked on. Returns the card, with what the task waits on from people (your forms and questions, its requests, its Review) as read-only Needs-you items that tick themselves when answered; pass nothing to just read it.",
+    description: "Keep a task's Status card current: the one card beside its conversation that tells the people it works for everything they need to know now, since what matters gets lost in single messages. Sections: you (Needs you: a step a person takes outside tavya; never a question), answers (title = their question, body = your current answer), info (plans, designs, trade-offs; group names a sub-section), work (Agent's work: one user-facing item per thing asked for, with a status). Each item is applied in order: a new id adds it, a known id updates it in place (so saying it again never duplicates it: replace an answer, never append), delete: true removes one you added (and its attachments). attachments backs an item with evidence people open in one click, under its body: the same run/open actions as create_review_info, with the same limits; a file of your world is saved as it is at that moment (so attach it again after changing it), a web page is a link, a command runs in your world. Said again they replace the item's attachments; [] removes them. now sets the one line at the top: what you are doing, waiting on or blocked on. Returns the card, with what the task waits on from people (your forms and questions, its requests, its Review) as read-only Needs-you items that tick themselves when answered; pass nothing to just read it.",
     parameters: {
       type: 'object',
       properties: {
@@ -808,6 +808,18 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
           task: { type: 'string', description: 'work: the task doing it (#12 or its id); its end closes the item.' },
           group: { type: 'string', description: 'info only: a sub-section, e.g. "Trade-offs".' },
           done: { type: 'boolean', description: 'you: ticked. work: same as status done.' },
+          attachments: { type: 'array', description: 'Evidence for it (a screenshot, report, chart, video; a page; a command): replaces its attachments; [] removes them.', items: {
+            type: 'object',
+            properties: {
+              kind: { type: 'string', enum: ['open', 'run'] },
+              label: { type: 'string', description: 'Short name people see.' },
+              target: { type: 'string', description: 'open: a file of your world (world-relative path; saved now, at most 100 MiB) or an absolute URL. Not source code.' },
+              command: { type: 'string', description: 'run: the shell command executed in your world.' },
+              server: { type: 'boolean', description: 'run: a long-lived server (stream logs + Stop).' },
+              openUrls: { type: 'array', items: { type: 'string' }, description: 'run: URLs to open once it is up.' },
+            },
+            required: ['kind', 'label'],
+          } },
           delete: { type: 'boolean' },
         }, required: ['id'] } },
       },
@@ -1309,6 +1321,19 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
       workflow: { description: 'Numeric workflow id or file name such as deploy.yml.', anyOf: [{ type: 'string' }, { type: 'number' }] },
       ref: { type: 'string' }, inputs: { type: 'object', additionalProperties: { anyOf: [{ type: 'string' }, { type: 'number' }, { type: 'boolean' }] } },
     }, required: ['workflow', 'ref'] },
+  },
+  {
+    name: 'github',
+    description: GITHUB_TOOL,
+    parameters: { type: 'object', properties: {
+      method: { type: 'string', enum: ['GET', 'POST', 'PATCH', 'PUT', 'DELETE'] },
+      path: { type: 'string', description: GITHUB_TOOL_PATH },
+      body: { type: 'object', description: 'The JSON body, as GitHub documents it.' },
+      upload: { type: 'object', description: GITHUB_TOOL_UPLOAD, properties: {
+        path: { type: 'string', description: 'The file in your world.' },
+        content_type: { type: 'string', description: 'Default application/octet-stream.' },
+      }, required: ['path'] },
+    }, required: ['method', 'path'] },
   },
   {
     name: 'describe_platform',
@@ -2331,6 +2356,27 @@ export function platformToolHandlers(
         repository: args?.repository ? String(args.repository) : undefined,
         workflow: args?.workflow, ref: String(args?.ref ?? ''), inputs: args?.inputs,
       }));
+    },
+    async github(args) {
+      const method = String(args?.method ?? 'GET').toUpperCase();
+      const requestPath = String(args?.path ?? '');
+      if (args?.upload) {
+        // POST /repos/:owner/:name/releases/:id/assets?name=…, streamed from the world.
+        const asset = /^\/repos\/([^/]+)\/([^/]+)\/releases\/(\d+)\/assets(?:\?(.*))?$/.exec(requestPath);
+        if (method !== 'POST' || !asset) throw new Error('upload goes with POST /repos/:owner/:name/releases/:release_id/assets?name=<file name>');
+        const file = String(args.upload.path ?? '');
+        if (!world.readFileStream || !world.fileSize) throw new Error('this world cannot stream a file; upload with curl -T from a shell');
+        const size = await world.fileSize(file);
+        const query = new URLSearchParams(asset[4] ?? '');
+        const name = query.get('name') || file.split('/').pop()!;
+        const label = query.get('label');
+        if (!ctx.platformUpload) throw new Error(`${BRAND} gateway is unavailable to this agent`);
+        return JSON.stringify(await ctx.platformUpload(`/api/agent/github/release-asset?${new URLSearchParams({ repository: `${asset[1]}/${asset[2]}`,
+          release: asset[3]!, name, ...(label ? { label } : {}) })}`, world.readFileStream(file), size,
+          args.upload.content_type ? String(args.upload.content_type) : undefined));
+      }
+      return JSON.stringify(await platformRequest('POST', '/api/agent/github/request', { method, path: requestPath,
+        ...(args?.body !== undefined ? { body: normalizeRequestBody(args.body) } : {}) }));
     },
     async describe_platform() {
       return JSON.stringify(PLATFORM_API_CATALOG);

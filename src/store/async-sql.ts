@@ -2,9 +2,26 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { Pool, types, type PoolClient, type PoolConfig, type QueryResult, type QueryResultRow } from 'pg';
 import { splitStatements, translate } from './postgres-sql.mjs';
 
+/** Requests one process may have admitted to the database at once, waiting
+ * or running: a ceiling on memory, not the overload signal. Overload is a
+ * request that waited out its bound (`DATABASE_ADMISSION_WAIT_MS`, then
+ * `DatabaseQueueTimeoutError`). It was 256, and a count that low refused
+ * bursts a pool serves in milliseconds (tavya-error 2b61171469404794: the
+ * lifecycle sweep's steps refused in the instant something put over 256
+ * statements in flight, while none had waited even 5 s for a connection). */
+export const DATABASE_MAX_PENDING = 4096;
+
+/** How long a request may wait for a connection (or a transaction for its
+ * turn) before it is refused as an overload. */
+export const DATABASE_ADMISSION_WAIT_MS = 5_000;
+
 export class DatabaseCapacityError extends Error {
   readonly status = 503;
-  constructor() { super('database request capacity exceeded'); this.name = 'DatabaseCapacityError'; }
+  /** `detail`: what fills the capacity, so the caller that flooded it can be found. */
+  constructor(detail?: string) {
+    super(`database request capacity exceeded${detail ? `: ${detail}` : ''}`);
+    this.name = 'DatabaseCapacityError';
+  }
 }
 
 export class DatabaseQueueTimeoutError extends Error {
@@ -12,8 +29,6 @@ export class DatabaseQueueTimeoutError extends Error {
   constructor() { super('database request expired before execution'); this.name = 'DatabaseQueueTimeoutError'; }
 }
 
-/** A pool checkout that waited out `connectionTimeoutMillis` was never
- * executed: report it as the same retryable admission timeout as the queue. */
 /** The database was out of reach — restarting, shutting down, its name not
  * resolving, the connection cut — so every statement that ran then failed
  * alike, and none of the call sites is at fault: answered 503, and one bug to
@@ -108,6 +123,8 @@ function unreachable(error: Error): boolean {
 /** What a failed statement or connection says to its caller. */
 function databaseFailure(error: unknown): unknown {
   if (!(error instanceof Error)) return error;
+  // A pool checkout that waited out `connectionTimeoutMillis` was never
+  // executed: the same retryable admission timeout as the queue's.
   if (/timeout exceeded when trying to connect/i.test(error.message)) return new DatabaseQueueTimeoutError();
   return unreachable(error) ? new DatabaseUnavailableError(error) : error;
 }
@@ -138,18 +155,21 @@ export class AsyncPostgres {
   private readonly transactionScope = new AsyncLocalStorage<TransactionScope>();
   private closed = false;
   private pending = 0;
+  /** What is admitted, by request (its SQL, or a transaction), for the
+   * capacity error to name. */
+  private readonly admittedRequests = new Map<string, number>();
   private readonly maxPending: number;
   readonly maxConnections: number;
 
-  constructor(url: string, options: { max?: number; maxPending?: number; statementTimeoutMs?: number; reachWaitMs?: number } = {}) {
-    this.maxPending = options.maxPending ?? 256;
+  constructor(url: string, options: { max?: number; maxPending?: number; admissionWaitMs?: number; statementTimeoutMs?: number; reachWaitMs?: number } = {}) {
+    this.maxPending = options.maxPending ?? DATABASE_MAX_PENDING;
     this.maxConnections = options.max ?? storePoolSize();
     if (!Number.isSafeInteger(this.maxPending) || this.maxPending < 1
       || !Number.isSafeInteger(this.maxConnections) || this.maxConnections < 1)
       throw new Error('database pool and admission limits must be positive integers');
     this.pool = new PatientPool({ connectionString: url, max: this.maxConnections, application_name: 'karmax',
       ...(options.reachWaitMs !== undefined ? { reachWaitMs: options.reachWaitMs } : {}),
-      connectionTimeoutMillis: 5000, idleTimeoutMillis: 30_000,
+      connectionTimeoutMillis: options.admissionWaitMs ?? DATABASE_ADMISSION_WAIT_MS, idleTimeoutMillis: 30_000,
       statement_timeout: options.statementTimeoutMs ?? 15_000,
       types: { getTypeParser: (oid, format) => oid === 20 || oid === 1700 ? Number : types.getTypeParser(oid, format) } });
     this.pool.on('error', error => console.error('[postgres] idle connection failed:', error.message));
@@ -158,12 +178,24 @@ export class AsyncPostgres {
 
   get stats() { return { pending: this.pending, connections: this.pool.totalCount, waiting: this.pool.waitingCount }; }
 
-  private async admitted<T>(operation: () => Promise<T>): Promise<T> {
+  private async admitted<T>(request: string, operation: () => Promise<T>): Promise<T> {
     if (this.closed) throw new Error('database is closed');
-    if (this.pending >= this.maxPending) throw new DatabaseCapacityError();
+    if (this.pending >= this.maxPending) throw new DatabaseCapacityError(this.occupants());
     this.pending++;
+    this.admittedRequests.set(request, (this.admittedRequests.get(request) ?? 0) + 1);
     try { return await operation(); }
-    finally { this.pending--; }
+    finally {
+      this.pending--;
+      const left = this.admittedRequests.get(request)! - 1;
+      if (left) this.admittedRequests.set(request, left); else this.admittedRequests.delete(request);
+    }
+  }
+
+  /** "N requests pending, most 900× "SELECT …", …": the three most numerous. */
+  private occupants(): string {
+    const most = [...this.admittedRequests].sort((a, b) => b[1] - a[1]).slice(0, 3)
+      .map(([request, count]) => `${count}× "${request.replace(/\s+/g, ' ').trim().slice(0, 120)}"`);
+    return `${this.pending} requests pending${most.length ? `, most ${most.join(', ')}` : ''}`;
   }
 
   async query<T extends QueryResultRow = Record<string, unknown>>(sql: string, params: unknown[] = []): Promise<T[]> {
@@ -196,13 +228,13 @@ export class AsyncPostgres {
     // The outer transaction already holds one admission slot. Bound its own
     // queued statements separately so maxPending=1 still permits transactions.
     if (scope) {
-      if (scope.pending >= this.maxPending) throw new DatabaseCapacityError();
+      if (scope.pending >= this.maxPending) throw new DatabaseCapacityError(`${scope.pending} statements pending in one transaction`);
       scope.pending++;
       const running = { sql };
       scope.running.add(running);
       try { return await execute(); } finally { scope.pending--; scope.running.delete(running); }
     }
-    return this.admitted(execute);
+    return this.admitted(sql, execute);
   }
 
   async exec(sql: string): Promise<void> {
@@ -215,7 +247,7 @@ export class AsyncPostgres {
       if (!parent.active) throw new Error('transaction is already closed');
       return operation();
     }
-    return this.admitted(async () => {
+    return this.admitted('(transaction)', async () => {
       const client = await this.pool.connect().catch(error => { throw databaseFailure(error); });
       const scope: TransactionScope = { client, active: true, pending: 0, running: new Set() };
       let broken: Error | undefined;

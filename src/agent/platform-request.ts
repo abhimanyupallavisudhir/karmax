@@ -79,10 +79,34 @@ export async function turnPlatformDownload(options: { token: string; path: strin
     body: response.body as unknown as AsyncIterable<Uint8Array> };
 }
 
+/** How long a stream to the gateway may go: a release asset of up to 2 GiB. */
+const PLATFORM_UPLOAD_TIMEOUT_MS = 2 * 60 * 60_000;
+
+/** POST bytes to the gateway as a stream (a release asset from the world), under the turn's token: no JSON body limit applies. */
+export async function turnPlatformUpload(options: { token: string; path: string; body: AsyncIterable<Uint8Array>; size: number;
+  contentType?: string; signal?: AbortSignal }): Promise<unknown> {
+  if (!options.path.startsWith('/api/')) throw new Error('platform path must start with /api/');
+  const base = process.env.KARMAX_GATEWAY_URL ?? 'http://127.0.0.1:4505';
+  const body = ReadableStream.from(options.body as AsyncIterable<Uint8Array>);
+  const response = await fetch(`${base}${options.path}`, {
+    method: 'POST', duplex: 'half', body,
+    signal: AbortSignal.any([AbortSignal.timeout(PLATFORM_UPLOAD_TIMEOUT_MS), ...(options.signal ? [options.signal] : [])]),
+    headers: { authorization: `Bearer ${options.token}`, 'content-type': options.contentType ?? 'application/octet-stream',
+      'content-length': String(options.size) },
+  } as RequestInit);
+  const text = await response.text();
+  let value: unknown = text;
+  try { value = text ? JSON.parse(text) : null; } catch { /* not JSON */ }
+  if (!response.ok) throw new Error((value as { error?: string } | null)?.error ?? `HTTP ${response.status}`);
+  return value;
+}
+
 /** The gateway as a turn's tools reach it, under the turn's token. */
 export function turnPlatformAccess(options: { token: string; signal?: AbortSignal }) {
   return {
     platformRequest: (method: string, path: string, body?: unknown) => turnPlatformRequest({ ...options, method, path, body }),
     platformDownload: (path: string) => turnPlatformDownload({ ...options, path }),
+    platformUpload: (path: string, body: AsyncIterable<Uint8Array>, size: number, contentType?: string) =>
+      turnPlatformUpload({ ...options, path, body, size, ...(contentType ? { contentType } : {}) }),
   };
 }

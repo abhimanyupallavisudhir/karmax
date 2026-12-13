@@ -29,6 +29,7 @@ export const CAPABILITIES = [
   'organization:member:read', 'organization:member:write',
   'team:read', 'team:write', 'repository:read', 'repository:write',
   'github:actions:read', 'github:actions:write',
+  'github:issues:write', 'github:pulls:write', 'github:releases:write', 'github:settings:write', 'github:admin',
   'inbox:read', 'inbox:write',
   'queue:read', 'queue:write', 'workflow:read', 'workflow:install', 'workflow:edit',
   'profile:read', 'profile:write', 'skill:write',
@@ -59,7 +60,7 @@ export const DEVELOPER_WORKSPACE_CAPABILITIES: Capability[] = [
   'diagnostic:read', 'process:read',
   'queue:read', 'workflow:read', 'profile:read',
   'organization:read', 'organization:member:read', 'team:read', 'repository:read',
-  'github:actions:read',
+  'github:actions:read', 'github:issues:write', 'github:pulls:write', 'github:releases:write',
   'credential:read', 'connection:use', 'vault:store', 'skill:write', 'use-card:*', 'inbox:*',
 ];
 
@@ -79,7 +80,7 @@ export const OWN_TASK_CAPABILITIES = new Set<Capability>([
  * spellings keep grants that predate namespaced capabilities delegable. */
 export const CHILD_TASK_CEILING: Capability[] = [
   ...CAPABILITIES.filter((cap) => !cap.startsWith('merge-into:')),
-  'use-credential:*',
+  'use-credential:*', 'repository:read:*', 'repository:write:*',
   'create-sub-task', 'create-review-info', 'signal-completion', 'save-skill',
 ];
 
@@ -94,12 +95,12 @@ export const CHILD_TASK_CEILING: Capability[] = [
  */
 export const IRREVERSIBLE_CAPABILITIES: Capability[] = [
   'task:delete', 'project:delete', 'organization:delete', 'organization:member:write', 'team:write',
-  'authorization:write', 'user:write', 'credential:reveal', 'payment:write', 'use-card:*',
+  'authorization:write', 'user:write', 'credential:reveal', 'payment:write', 'use-card:*', 'github:admin',
 ];
 
 /** Every grantable capability and family, legacy spellings included: what a
  * grant attenuated by a ceiling built from it can keep. */
-const GRANTABLE: Capability[] = [...CAPABILITIES, 'use-credential:*',
+const GRANTABLE: Capability[] = [...CAPABILITIES, 'use-credential:*', 'repository:read:*', 'repository:write:*',
   'create-sub-task', 'create-review-info', 'signal-completion', 'save-skill'];
 
 /**
@@ -186,6 +187,11 @@ export const CAPABILITY_GROUPS: CapabilityGroup[] = [
       ['repository:write', 'Manage repositories', 'Connect GitHub installations and attach repositories to projects.'],
       ['github:actions:read', 'Inspect GitHub Actions', 'List workflow runs and read bounded failure diagnostics for repositories attached to projects this grant covers.'],
       ['github:actions:write', 'Operate GitHub Actions', 'Rerun or cancel workflow runs and dispatch workflows for repositories attached to projects this grant covers.'],
+      ['github:issues:write', 'Write GitHub issues', 'Open, comment on, label and close issues of GitHub repositories the task can read (the github tool).'],
+      ['github:pulls:write', 'Write GitHub pull requests', 'Open, update, comment on and review pull requests of GitHub repositories the task can read; merging follows the repository\'s branch rules.'],
+      ['github:releases:write', 'Publish GitHub releases', 'Create, edit and delete releases and upload their assets on GitHub repositories the task can read.'],
+      ['github:settings:write', 'Change GitHub repository settings', 'Change a GitHub repository\'s description, homepage, topics and features.'],
+      ['github:admin', 'Administer GitHub repositories', 'Make a repository public, rename, archive, transfer or delete it, and add or remove collaborators. Always asked for, even on a task\'s own repositories.'],
       ['inbox:read', 'View inbox', 'Read the signed-in user’s inbox.'],
       ['inbox:write', 'Manage inbox', 'Mark inbox items and set delivery preferences.'],
     ].map((entry) => definition(entry as [KnownCapability, string, string])),
@@ -287,6 +293,8 @@ export function capabilityPhrase(raw: Capability): string {
   const label = CAPABILITY_LABELS.get(capability);
   if (label) return label[0]!.toLowerCase() + label.slice(1);
   if (capability.startsWith('merge-into:') && capability.length > 'merge-into:'.length) return `merge into ${capability.slice('merge-into:'.length)}`;
+  if (/^repository:read:[^:]+\/[^:]+$/.test(capability)) return `read the GitHub repository ${capability.slice('repository:read:'.length)}`;
+  if (/^repository:write:[^:]+\/[^:]+$/.test(capability)) return `push to the GitHub repository ${capability.slice('repository:write:'.length)}`;
   if (capability.startsWith('use-credential:item:')) return 'use a credential from the vault';
   if (capability.startsWith('use-credential:') && capability.length > 'use-credential:'.length) return `use the ${capability.slice('use-credential:'.length)} credential`;
   if (capability.startsWith('use-card:') && capability !== 'use-card:*') return 'use a payment card';
@@ -377,6 +385,8 @@ export const TOOL_CAPABILITY: Record<string, KnownCapability> = {
   list_github_actions_workflows: 'github:actions:read',
   list_github_actions_runs: 'github:actions:read', inspect_github_actions_run: 'github:actions:read',
   manage_github_actions_run: 'github:actions:write', dispatch_github_actions_workflow: 'github:actions:write',
+  // Decided per repository and route by the tool itself (src/platform/github-rest.ts).
+  github: 'project:read',
   execute_review_action: 'task:review:execute', stop_review_action: 'task:review:execute',
   list_credentials: 'credential:read', manage_credentials: 'credential:write',
   get_credential: 'credential:read', fill_credential: 'credential:read',

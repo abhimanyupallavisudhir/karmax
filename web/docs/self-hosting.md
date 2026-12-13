@@ -59,7 +59,7 @@ The repository's [deploy guide](https://github.com/abhimanyupallavisudhir/karmax
 On tavya.io you run no server, and you get:
 
 - tavya's own computers, charged to your plan's compute, with a free trial.
-- An included model, so first tasks need no agent login.
+- Agents on {{includedModel}}, paid from your compute, so first tasks need no agent login.
 
 A self-hosted installation is not metered. You bring your own provider accounts and agent logins. See [Pricing](/pricing).
 

@@ -3,11 +3,12 @@ import { ValidationError, NotFoundError, CapabilityError } from './errors.js';
 import {
   OWN_AGENT, PERSON_SECTIONS, STATUS_GROUP_MAX, STATUS_NOTE_MAX, STATUS_NOW_MAX, STATUS_SECTION_LABELS, TODO_ITEMS_MAX, mergedNotice, openTodos, seenState, seeable,
   sectionOwner, sortTodos, sourceMessage, statusLine, statusSection, statusTask, statusWaitsOn, TASK_END_ACTOR, todoBody, todoClosed, todoNoticeText, todoTitle, validTodoId, workStatus,
-  type SeenMark, type StatusNow, type StatusSection, type TodoActor, type TodoChange, type TodoItem, type TodoItemView, type TodoList, type TodoRoute, type TodoRow,
+  type SeenMark, type StatusAttachment, type StatusNow, type StatusSection, type TodoActor, type TodoChange, type TodoItem, type TodoItemView, type TodoList, type TodoRoute, type TodoRow,
   type WorkStatus,
 } from '../domain/todos.js';
 import { askOpen, conversationAsks, requestAsks, withDismissals, type AskClosures, type AskDismissals, type RequestRecord, type TodoAsk } from '../domain/task-asks.js';
 import type { ChildTaskSummary, TaskView } from '../domain/types.js';
+import { MAIN_AGENT } from '../domain/participants.js';
 
 /**
  * A task's to-do list (wiki features/task-status), behind the API's checks:
@@ -44,6 +45,8 @@ export interface TodoInput {
   status?: unknown; group?: unknown; note?: unknown; waitsOn?: unknown; waits_on?: unknown;
   /** Agent's work: the task that does it, as a task id (the API resolves `#12`). */
   task?: unknown;
+  /** What the agent attaches (§ Attachments), checked and with files saved by the API; null or [] removes them. */
+  attachments?: unknown;
 }
 
 /** What the list reads besides its rows: the task as it is now. */
@@ -71,6 +74,8 @@ export interface TodoAskContext {
   openFrom?: number;
   /** The tasks whose messages answer its questions: those it reports to (its parent, the task that created it). */
   answeringTasks?: string[];
+  /** While the agent Responder answers the main agent's question: how the main agent's other open questions read (waiting on it). */
+  responderAnswers?: { mayDecide: false; waitingOn: string };
   /** The current wait's question: whether this reader is whom it asks. */
   question?: { mayDecide: boolean; waitingOn?: string };
   /** The Review: named reviewers decide it (a confirmation policy), and whom it waits on when not on the reader.
@@ -100,13 +105,25 @@ export interface TodoChangeResult {
   lastYouTicked?: boolean;
 }
 
-const PATCHABLE = new Set(['title', 'text', 'body', 'owner', 'section', 'done', 'status', 'group', 'note', 'waitsOn', 'waits_on', 'task']);
+const PATCHABLE = new Set(['title', 'text', 'body', 'owner', 'section', 'done', 'status', 'group', 'note', 'waitsOn', 'waits_on', 'task', 'attachments']);
 
 /** An item's fields as a change names them: undefined leaves one as it is, null clears it. */
 interface ItemChange {
   title?: string; body?: string | null; section?: StatusSection; status?: WorkStatus; done?: boolean;
   group?: string | null; note?: string | null; waitsOn?: string | null; task?: string | null;
+  attachments?: StatusAttachment[] | null;
 }
+
+/** Attachments as the API hands them over (checked, files saved), or null to remove them. */
+function readAttachments(raw: unknown): StatusAttachment[] | null {
+  if (raw === null || (Array.isArray(raw) && !raw.length)) return null;
+  if (!Array.isArray(raw) || !raw.every((entry) => entry && typeof entry === 'object' && ['open', 'run'].includes((entry as StatusAttachment).kind)))
+    throw new ValidationError('attachments must be a list of open and run actions');
+  return raw as StatusAttachment[];
+}
+
+/** Two lists of attachments say the same: same actions, same saved copies, same order. */
+const sameAttachments = (a: StatusAttachment[] | undefined, b: StatusAttachment[] | undefined) => JSON.stringify(a ?? []) === JSON.stringify(b ?? []);
 
 /** Where the console links the task that does an item: its number and page. */
 export type TodoTaskLinker = (taskId: string) => Promise<{ num?: number; path?: string } | undefined>;
@@ -128,14 +145,15 @@ export class TaskTodos {
   }
 
   private async view(item: TodoItem, caller?: TodoCaller, read?: { marks?: Map<string, SeenMark>; messages?: TodoTaskView['messages'] }): Promise<TodoItemView> {
-    const { id, title, body, section, owner, status, group, note, waitsOn, task, position, done, doneBy, doneAt, createdBy, createdAt, updatedAt, changedAt, sourceAt, seenAllAt } = item;
+    const { id, title, body, section, owner, status, group, note, waitsOn, task, attachments, position, done, doneBy, doneAt, createdBy, createdAt, updatedAt, changedAt, sourceAt, seenAllAt } = item;
     const createdByLabel = await this.label(createdBy);
     const doneByLabel = await this.label(doneBy);
     const seen = seenState(item, read?.marks?.get(id), this.now());
     const from = read?.messages ? sourceMessage(sourceAt, read.messages) : undefined;
     const taskLink = task && this.linkTask ? await this.linkTask(task).catch(() => undefined) : undefined;
     return { id, title, ...(body ? { body } : {}), section, owner, ...(status ? { status } : {}), ...(group ? { group } : {}), ...(note ? { note } : {}),
-      ...(waitsOn ? { waitsOn } : {}), ...(task ? { task } : {}), ...(taskLink ? { taskLink } : {}), ...(position != null ? { position } : {}), done,
+      ...(waitsOn ? { waitsOn } : {}), ...(task ? { task } : {}), ...(taskLink ? { taskLink } : {}), ...(attachments?.length ? { attachments } : {}),
+      ...(position != null ? { position } : {}), done,
       ...(doneBy ? { doneBy } : {}), ...(doneAt ? { doneAt } : {}), createdBy, createdAt, updatedAt, changedAt,
       ...(sourceAt != null ? { sourceAt } : {}), ...(seenAllAt != null ? { seenAllAt } : {}),
       ...(createdByLabel ? { createdByLabel } : {}), ...(doneByLabel ? { doneByLabel } : {}),
@@ -282,9 +300,11 @@ export class TaskTodos {
       ? conversationAsks({ messages: view.messages ?? [], waitingFor: view.waitingFor, status: view.status ?? 'active' },
         { requestsOpen: requests.some((ask) => !ask.done), ...(asked.closures ? { closed: asked.closures } : {}),
           ...(asked.openFrom !== undefined ? { openFrom: asked.openFrom } : {}), ...(asked.answeringTasks ? { answeringTasks: asked.answeringTasks } : {}) }) : [])
-      .map((ask): TodoAsk => {
+      .map(({ asker, ...ask }): TodoAsk => {
         if (!askOpen(ask)) return ask;
-        const decision = ask.wait ? asked.question : undefined;
+        // The wait's own question: whom it waits on. The main agent's other
+        // questions, while its agent Responder answers it: the Responder's (#1391).
+        const decision = ask.wait ? asked.question : asked.responderAnswers && asker === MAIN_AGENT ? asked.responderAnswers : undefined;
         return { ...ask, ...(decision ? { mayDecide: decision.mayDecide, ...(decision.waitingOn ? { waitingOn: decision.waitingOn } : {}) } : {}),
           ...(asked.notNowRoute && decision?.mayDecide !== false ? { dismiss: 'not-now' as const, dismissRoute: asked.notNowRoute(ask.id) } : {}) };
       });
@@ -337,7 +357,11 @@ export class TaskTodos {
       ...(input.note !== undefined ? { note: this.field(() => statusLine(input.note, 'note', STATUS_NOTE_MAX) ?? null) } : {}),
       ...((input.waitsOn ?? input.waits_on) !== undefined ? { waitsOn: this.field(() => statusWaitsOn(input.waitsOn ?? input.waits_on) ?? null) } : {}),
       ...(input.task !== undefined ? { task: this.field(() => statusTask(input.task) ?? null) } : {}),
+      ...(input.attachments !== undefined ? { attachments: readAttachments(input.attachments) } : {}),
     };
+    // Evidence on the card is the task's own agents' (§ Attachments): people write in the conversation.
+    if (change.attachments !== undefined && caller.actor !== OWN_AGENT)
+      throw new CapabilityError('only the task\'s own agents attach to its Status items');
     if (change.task?.startsWith('#')) throw new ValidationError(`task ${change.task}: name the task by its id (the API resolves a number)`);
     if (input.done !== undefined) {
       if (typeof input.done !== 'boolean') throw new ValidationError('done must be true or false');
@@ -356,6 +380,10 @@ export class TaskTodos {
       const value = change[key];
       if (value === undefined) continue;
       if (value) next[key] = value; else delete next[key];
+    }
+    // Said again, attachments replace the earlier ones whole, as a body does.
+    if (change.attachments !== undefined) {
+      if (change.attachments) next.attachments = change.attachments; else delete next.attachments;
     }
     if (next.section === 'work') {
       // A status says whether it is done; a bare done/undone moves it to Done / back to Working.
@@ -435,7 +463,7 @@ export class TaskTodos {
   async update(taskId: string, projectId: string, caller: TodoCaller, id: string, patch: TodoInput & Record<string, unknown>): Promise<TodoChangeResult> {
     if (isAskId(id)) throw this.askRefusal(id);
     const unknown = Object.keys(patch).filter((key) => !PATCHABLE.has(key));
-    if (unknown.length) throw new ValidationError(`cannot change ${unknown.join(', ')}: only title, body, section, status, done, group, note, waits_on and task`);
+    if (unknown.length) throw new ValidationError(`cannot change ${unknown.join(', ')}: only title, body, section, status, done, group, note, waits_on, task and attachments`);
     const change = this.readChange(patch, caller);
     let before: TodoRow[] = [];
     let previous: TodoRow | undefined;
@@ -537,7 +565,8 @@ export class TaskTodos {
   private assertMayEdit(current: TodoRow, caller: TodoCaller, change: ItemChange): void {
     const edits = (change.title !== undefined && change.title !== current.title) || (change.section !== undefined && change.section !== current.section)
       || (change.body !== undefined && (change.body ?? undefined) !== current.body)
-      || (change.group !== undefined && (change.group ?? undefined) !== current.group);
+      || (change.group !== undefined && (change.group ?? undefined) !== current.group)
+      || (change.attachments !== undefined && !sameAttachments(change.attachments ?? undefined, current.attachments));
     if (edits && current.createdBy !== caller.actor)
       throw new CapabilityError(`only whoever added "${current.title}" may edit it; change its status, or add an item of your own`);
   }
@@ -547,7 +576,8 @@ export class TaskTodos {
     const closedBefore = todoClosed(current), closedNow = todoClosed(next);
     if (closedNow && !closedBefore) { next.doneBy = caller.actor; next.doneAt = now; }
     else if (!closedNow && closedBefore) { delete next.doneBy; delete next.doneAt; }
-    const seen = (row: TodoRow) => JSON.stringify([row.title, row.body ?? '', row.section, row.status ?? '', row.group ?? '', row.note ?? '', row.waitsOn ?? '', row.task ?? '', row.done]);
+    const seen = (row: TodoRow) => JSON.stringify([row.title, row.body ?? '', row.section, row.status ?? '', row.group ?? '', row.note ?? '', row.waitsOn ?? '', row.task ?? '', row.done,
+      row.attachments ?? []]);
     let what: TodoChange | undefined;
     if (next.done !== current.done) what = next.done ? 'ticked' : 'unticked';
     else if (seen(next) !== seen(current)) what = 'edited';
@@ -568,7 +598,9 @@ export class TaskTodos {
   private async audit(caller: TodoCaller, projectId: string, action: string, taskId: string, item: TodoItem): Promise<void> {
     await this.store.appendAudit({ principalId: caller.principal, action, scopeKey: `project:${projectId}`,
       detail: { taskId, itemId: item.id, title: item.title, ...(item.body ? { body: item.body } : {}), section: item.section, owner: item.owner,
-        ...(item.status ? { status: item.status } : {}), ...(item.note ? { note: item.note } : {}), ...(item.task ? { task: item.task } : {}), done: item.done, by: caller.actor } });
+        ...(item.status ? { status: item.status } : {}), ...(item.note ? { note: item.note } : {}), ...(item.task ? { task: item.task } : {}),
+        ...(item.attachments?.length ? { attachments: item.attachments.map(({ kind, label, target, command, artifact }) => ({ kind, label, ...(target ? { target } : {}),
+          ...(command ? { command } : {}), ...(artifact ? { artifact } : {}) })) } : {}), done: item.done, by: caller.actor } });
   }
 }
 

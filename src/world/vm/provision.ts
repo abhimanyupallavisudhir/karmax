@@ -16,6 +16,12 @@ export const VM_HOME = '/home/user';
 /** karmax's sshd port. Not 22: Fly's own `hallpass` SSH listens there. */
 export const VM_SSH_PORT = 2222;
 export const VM_ETC = '/etc/karmax';
+/** The boot script's last word: the id of the boot it finished (`bootedProbe`). */
+export const VM_BOOT_MARKER = `${VM_ETC}/booted`;
+/** The boot script's last step. Its marker survives a reboot on the root disk,
+ * so it names the boot: a stale one is the previous boot's. */
+const BOOTED = 'cat /proc/sys/kernel/random/boot_id > "$K/booted.new" && mv -f "$K/booted.new" "$K/booted"';
+
 /** How the provisioning script names the step that failed (vmProvisionFailure reads it). */
 const PROVISION_FAILED = 'karmax provisioning failed';
 
@@ -89,13 +95,29 @@ X11Forwarding no
 PrintMotd no
 EOF
 grep -q '^Include /etc/ssh/sshd_config.d' /etc/ssh/sshd_config 2> /dev/null || sed -i '1i Include /etc/ssh/sshd_config.d/*.conf' /etc/ssh/sshd_config
-touch "$K/booted"
 ${options.foreground
     // The machine's main process: sshd, restarted should anything stop it,
     // and stopped at once when the machine is (Fly kills it 15 s after a stop).
-    ? "trap 'kill $sshd 2> /dev/null; exit 0' TERM INT\nwhile :; do /usr/sbin/sshd -D -e & sshd=$!; wait $sshd; sleep 1; done"
-    : '(systemctl restart ssh || systemctl restart sshd || /usr/sbin/sshd) > /dev/null 2>&1'}
+    ? `${BOOTED}\ntrap 'kill $sshd 2> /dev/null; exit 0' TERM INT\nwhile :; do /usr/sbin/sshd -D -e & sshd=$!; wait $sshd; sleep 1; done`
+    : `(systemctl restart ssh || systemctl restart sshd || /usr/sbin/sshd) > /dev/null 2>&1\n${BOOTED}`}
 `;
+}
+
+/**
+ * Exits 0 once the boot script has finished on this boot (`vmBootScript`).
+ * Answering SSH says nothing of that: a restarted machine's own sshd starts
+ * early in the boot with the configuration the last one left, so tavya was in
+ * before the boot script had moved /tmp onto the volume, and the script then
+ * deleted the directory a turn had just started in (tavya-error
+ * ad4736100ca368ad: "mkdir: cannot create directory '/tmp/karmax-sessions'").
+ * A boot script from before the marker named the boot only touches it: that
+ * one finished this boot if it touched it after the boot began.
+ */
+export function bootedProbe(marker = VM_BOOT_MARKER): string {
+  const file = quote(marker);
+  return `[ -f ${file} ] || exit 1
+if [ -s ${file} ]; then [ "$(cat ${file})" = "$(cat /proc/sys/kernel/random/boot_id)" ]; exit; fi
+[ "$(stat -c %Y ${file})" -ge "$(awk '/^btime /{print $2}' /proc/stat)" ]`;
 }
 
 /**

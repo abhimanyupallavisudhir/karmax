@@ -148,6 +148,14 @@ jobs:
         env:
           KARMAX_RUN_LIVE: '1'
           ANTHROPIC_API_KEY: ${{ secrets.LIVE_ANTHROPIC_API_KEY }}
+      # A Responder forked from a co-ordinator that keeps Notes and a Status
+      # item answers a question as the task's Responder, never as its source
+      # (#1391): three runs on Opus 5.5 with the real platform API (~$1.50).
+      - run: npx vitest run tests/forked-responder-live.test.ts
+        if: ${{ !cancelled() }}
+        env:
+          KARMAX_RUN_LIVE: '1'
+          ANTHROPIC_API_KEY: ${{ secrets.LIVE_ANTHROPIC_API_KEY }}
 
   agent:
     name: agent task on Temporal

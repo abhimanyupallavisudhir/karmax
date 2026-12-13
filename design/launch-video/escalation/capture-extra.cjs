@@ -100,6 +100,8 @@ function shell() {
     await own('Breaking news: check our dependencies', 'When a dependency we use is in the news (a CVE, a breaking release), check whether we are affected and open a fix if so.', [{ kind: 'event', type: 'webhook.news', recurring: true }]);
     // Every task, newest first: the automations, then the follow-up waiting on another task.
     await go(`/personal/acme-app?q=${encodeURIComponent('-is:archived -is:draft sort:created-desc')}`, 2500);
+    // Keep the default repair automation and its event name out of the public demo.
+    await page.locator('.task-row').filter({ hasText: /failed/i }).evaluateAll((rows) => rows.forEach((r) => { r.style.display = 'none'; }));
     const titled = (text) => page.locator('.task-row').filter({ hasText: text }).first();
     await shot('triggers', { list: page.locator('#main .task-list').first(), news: titled('Breaking news'), dream: titled('Nightly dream'),
       fix: titled('Fix errors in deployment'), deps: titled('Update dependencies'), after: page.locator('[data-armed]').first() });

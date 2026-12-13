@@ -8,19 +8,19 @@
   // `updated` is the sitemap's <lastmod>: change it when the page's content changes.
   const page = (path, file, title, group, updated, label = title) => ({ path, file, title, group, updated, label });
   const pages = [
-    page('/docs', 'docs/getting-started.md', 'Getting started', 'Docs', '2026-11-14'),
+    page('/docs', 'docs/getting-started.md', 'Getting started', 'Docs', '2026-12-13'),
     page('/docs/how-it-works', 'docs/how-it-works.md', 'How it works', 'Docs', '2026-11-14'),
-    page('/docs/computers', 'docs/computers.md', 'Cloud computers', 'Docs', '2026-11-17'),
+    page('/docs/computers', 'docs/computers.md', 'Cloud computers', 'Docs', '2026-12-13'),
     page('/docs/chat-bots', 'docs/chat-bots.md', 'Chat bots', 'Docs', '2026-10-27'),
     page('/docs/cli', 'docs/cli.md', 'tavya CLI', 'Docs', '2026-10-18'),
-    page('/docs/glossary', 'docs/glossary.md', 'Glossary', 'Docs', '2026-12-04'),
-    page('/docs/claude-code-in-the-cloud', 'docs/claude-code-in-the-cloud.md', 'Run Claude Code in the cloud', 'Guides', '2026-11-14', 'Claude Code in the cloud'),
+    page('/docs/glossary', 'docs/glossary.md', 'Glossary', 'Docs', '2026-12-13'),
+    page('/docs/claude-code-in-the-cloud', 'docs/claude-code-in-the-cloud.md', 'Run Claude Code in the cloud', 'Guides', '2026-12-13', 'Claude Code in the cloud'),
     page('/docs/parallel-agents', 'docs/parallel-agents.md', 'Run many agents in parallel', 'Guides', '2026-11-14', 'Parallel agents'),
     page('/docs/scheduled-tasks', 'docs/scheduled-tasks.md', 'Schedule tasks and react to events', 'Guides', '2026-11-14', 'Schedules and events'),
     page('/docs/agent-review', 'docs/agent-review.md', 'Let one agent review another', 'Guides', '2026-11-14', 'Agent review'),
     page('/docs/agent-payments', 'docs/agent-payments.md', 'Give an agent a card with a budget', 'Guides', '2026-11-14', 'Agent payments'),
     page('/docs/ignored-files', 'docs/ignored-files.md', 'Files Git ignores', 'Guides', '2026-11-14'),
-    page('/docs/self-hosting', 'docs/self-hosting.md', 'Host tavya yourself', 'Guides', '2026-11-14', 'Self-hosting'),
+    page('/docs/self-hosting', 'docs/self-hosting.md', 'Host tavya yourself', 'Guides', '2026-12-13', 'Self-hosting'),
     page('/compare', 'compare/index.md', 'tavya compared', 'Compare', '2026-12-07'),
     page('/compare/claude-code', 'compare/claude-code.md', 'tavya vs Claude Code on the web', 'Compare', '2026-12-07', 'Claude Code on the web'),
     page('/compare/codex', 'compare/codex.md', 'tavya vs Codex cloud', 'Compare', '2026-12-07', 'Codex cloud'),
@@ -211,6 +211,7 @@
     ]],
     ['Who decides', [
       ['responder', 'Responder', 'Answers when a task’s agent asks something. You by default, or an agent. A sub-task’s parent answers for it.'],
+      ['task-authorizer', 'A task’s Authorizer', 'Who approves a task’s requests for access, credentials or money: its creator, or people, teams or agents you name. If they can’t, everyone who can is asked.', 'params.authorizer, Approve all I hold'],
       ['review', 'Review', 'Checks a task’s work before it lands: people or agents (Reviewers), one step after another. Confirm lands it; a message sends it back.', 'Review route, confirm (API, CLI)'],
       ['request', 'Request', 'An agent asks to use something it wasn’t given: a password, an app, a permission or money. Whoever owns it decides.', 'approval'],
       ['escalation', 'Escalation', 'A task asks named people for something only a person can give: an approval, a secret, a real-world action.', 'escalate_to_human'],
@@ -239,7 +240,7 @@
       ['bookmark', 'Bookmark', 'A pin on a message, shared with everyone on the task and listed under Artifacts.'],
     ]],
     ['Plan and billing', [
-      ['credits', 'tavya credits', 'What pays for tavya’s computers, its included models and what agents buy. Your plan gives some each month; packs add more.', 'compute credit, managed compute'],
+      ['credits', 'tavya credits', 'What pays for tavya’s computers, the AI models agents use through it and what agents buy. Your plan gives some each month; packs add more.', 'compute credit, managed compute'],
       ['credit-pack', '$10 pack', 'Credits bought once: $10 of them for $10 + tax. Used after the month’s credits, oldest first; each lasts until used or 12 months.', 'credit pack, compute pack, prepaid credit, POST …/subscription/credit'],
       ['auto-top-up', 'Auto top-up', 'Buys a $10 pack on the saved card when credits run low, up to a monthly limit you set.', 'compute top-up'],
     ]],

@@ -894,6 +894,39 @@ p.task-sub > .mono, p.task-sub > code { word-break: break-word; }
 .settings-pane { display:none; }
 .settings-pane.active { display:block; animation:pane-in .16s ease; }
 @keyframes pane-in { from { opacity:0; transform:translateY(4px); } to { opacity:1; transform:none; } }
+/* Settings search: the rail's first row. While it holds a query its results take the links' place. */
+.settings-search { margin:0 0 6px; }
+.settings-search .rail-search-box { margin:0; }
+.settings-search input { appearance:none; flex:1; width:100%; min-width:0; margin:0; padding:6px 0; border:0; border-radius:0; outline:none; background:transparent; color:var(--ink); font:var(--fs-12)/18px var(--font-ui); }
+.settings-search input::placeholder { color:var(--ink-2); opacity:1; }
+.settings-search input::-webkit-search-cancel-button { cursor:pointer; }
+.settings-nav.searching > a { display:none; }
+.settings-search-results { display:flex; flex-direction:column; gap:1px; margin-top:6px; max-height:calc(100vh - var(--nav-top) - 90px); overflow-y:auto; }
+.settings-search-results[hidden] { display:none; }
+.settings-search .settings-search-result { display:flex; flex-direction:column; gap:1px; padding:6px 10px; border-radius:8px; color:var(--ink-2); font-size:var(--fs-13); text-decoration:none; }
+.settings-search .settings-search-result:hover { background:var(--surface-2); }
+.settings-search-result .ssr-label { color:var(--ink); }
+/* A page without a rail (Profile): the field sits in its header, results drop down. */
+.settings-search.floating { position:relative; flex:0 1 240px; margin:0 0 0 auto; }
+.settings-search.floating .settings-search-results { position:absolute; z-index:30; top:calc(100% + 4px); right:0; width:min(360px, 92vw); margin:0; padding:4px; max-height:60vh; background:var(--surface); border:1px solid var(--line); border-radius:10px; box-shadow:0 8px 24px rgba(0,0,0,.12); }
+.settings-search-result .ssr-path { color:var(--ink-3); font-size:var(--fs-12); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.settings-search .settings-search-result[aria-selected="true"] { background:var(--surface-2); }
+.settings-search-empty { padding:8px 10px; color:var(--ink-3); font-size:var(--fs-12); }
+/* A setting reached from search flashes once where it is. */
+.settings-hit { animation:settings-hit 1.8s ease-out; border-radius:8px; }
+@keyframes settings-hit { 0%, 35% { background-color:var(--accent-weak); box-shadow:0 0 0 4px var(--accent-weak); } }
+@media (max-width: 850px) {
+  /* A phone's rail is one scrolling row: search is its first, pinned item — a
+     magnifier until used, then the row's full width with results under it. */
+  .settings-search { position:sticky; left:0; z-index:1; flex:none; align-self:center; width:38px; margin:0; background:var(--paper); transition:width .15s; }
+  .settings-search:focus-within, .settings-search.has-query { width:100%; }
+  .settings-nav.searching { flex-wrap:wrap; overflow:visible; }
+  .profile-identity:has(.settings-search.floating) { flex-wrap:wrap; }
+  .settings-search.floating { position:relative; left:auto; flex:1 1 100%; width:auto; background:none; }
+  .settings-search-results { max-height:60vh; overflow-y:auto; }
+  .settings-search .settings-search-result { white-space:normal; }
+}
+@media (prefers-reduced-motion: reduce) { .settings-search { transition:none; } }
 .settings-section-title { margin:0 0 16px; padding-bottom:12px; border-bottom:1px solid var(--line); color:var(--ink); font-size:var(--h2); font-weight:650; letter-spacing:-.015em; }
 .settings-section-title small { display:block; margin-top:3px; color:var(--ink-3); font-size:var(--fs-12h); font-weight:400; letter-spacing:0; line-height:1.45; }
 .project-config-section { display:flex; gap:12px; align-items:flex-start; scroll-margin-top:20px; margin:30px 0 10px; }
@@ -1431,6 +1464,34 @@ a.git-repo-name:hover { color:var(--accent); }
 .todo-item.unseen .todo-text, .todo-ov-item.unseen .todo-ov-title { font-weight: 550; }
 .status-tag.updated { flex: none; padding: 0 5px; border-radius: 999px; background: var(--accent-weak); color: var(--accent); font-size: var(--fs-10); font-weight: 600; line-height: 1.6; }
 .status-note { flex: 0 1 auto; min-width: 0; max-width: 45%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink-3); font-size: var(--fs-11); line-height: 1.8; }
+/* An item's attachments (wiki features/task-status § Attachments): thumbnails and
+   small chips under its body; a paperclip with their count on its row. */
+.status-att { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.status-att-thumb { flex: none; padding: 0; border: 0; background: none; cursor: pointer; border-radius: 8px; }
+.status-att-media { position: relative; display: grid; place-items: center; width: 72px; height: 48px; overflow: hidden;
+  border: 1px solid var(--line); border-radius: 8px; background: var(--surface-2); transition: border-color .15s, box-shadow .15s; }
+.status-att-media > img, .status-att-media > video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+.status-att-media .review-tile-play { width: 22px; height: 22px; padding-left: 2px; font-size: 10px; }
+.status-att-thumb:hover .status-att-media, .status-att-thumb:focus-visible .status-att-media { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-weak); }
+.status-att-thumb:focus-visible { outline: none; }
+.status-att-chip { display: inline-flex; align-items: center; gap: 5px; max-width: 220px; height: 26px; padding: 0 9px 0 7px; border: 1px solid var(--line);
+  border-radius: 999px; background: var(--surface-2); color: var(--ink-2); font: inherit; font-size: var(--fs-12h); text-decoration: none; cursor: pointer; }
+.status-att-chip:hover, .status-att-chip:focus-visible { border-color: var(--accent); color: var(--ink); outline: none; }
+.status-att-icon { flex: none; color: var(--ink-3); line-height: 1; }
+.status-att-ext { font: 700 9px/1 var(--font-mono); letter-spacing: .04em; }
+.status-att-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.status-att-thumb:disabled, .status-att-chip:disabled { opacity: .6; cursor: progress; }
+.status-att .review-action-stop { height: 26px; }
+.status-att-out { margin: 0; max-height: 200px; }
+.status-att-clip { flex: none; display: inline-flex; align-items: center; gap: 1px; height: 18px; padding: 0 3px; border: 0; border-radius: var(--r-sm);
+  background: none; color: var(--ink-3); font: inherit; font-size: var(--fs-12); line-height: 1; cursor: pointer; }
+.status-att-clip svg { width: 13px; height: 13px; }
+.status-att-clip:hover, .status-att-clip:focus-visible { color: var(--accent); background: var(--accent-weak); outline: none; }
+.todo-item .status-att-clip { margin-top: 1px; }
+@media (max-width: 640px) {
+  .status-att-media { width: 84px; height: 56px; }
+  .status-att-chip { height: 32px; max-width: 100%; }
+}
 .status-seen-btn { flex: none; width: 18px; height: 18px; padding: 0; border: 0; border-radius: var(--r-sm); background: none; color: var(--ink-3); font-size: 12px; line-height: 1; opacity: 0; cursor: pointer; }
 .todo-item:hover .status-seen-btn, .todo-ov-item:hover .status-seen-btn, .status-seen-btn:focus-visible { opacity: 1; }
 .status-seen-btn:hover { color: var(--merged); background: var(--merged-weak); }
@@ -2121,6 +2182,7 @@ textarea.ask-input { resize: vertical; min-height: 4.5em; }
 .setup-fold.failed > .fold-head .fold-label { color: var(--danger); }
 .setup-fold .fold-preview code, .setup-phase code { font: var(--fs-12)/1.3 var(--font-mono); padding: 0 4px; border-radius: 4px; background: var(--surface-2); }
 .setup-fold .presence-dot { display: inline-block; background: var(--accent); animation: pulse 1.4s ease-in-out infinite; }
+.setup-fold .presence-dot.waiting { background: var(--working); animation: none; }
 .setup-fold > .fold-body { gap: 2px; }
 .setup-phase { display: flex; gap: 8px; width: min(92%, 760px); color: var(--ink-2); font-size: var(--fs-13); line-height: 1.5; }
 .setup-mark { width: 14px; flex: none; text-align: center; color: var(--merged); font-size: var(--fs-12); }
@@ -2207,7 +2269,7 @@ textarea.ask-input { resize: vertical; min-height: 4.5em; }
 .approval-request-warn.caution { color: var(--ink-2); }
 .approval-empty { padding: 24px 14px; border: 1px dashed var(--line); border-radius: var(--r); color: var(--ink-3); text-align: center; }
 .approval-history { margin-top: 14px; }
-.approval-history-row { display: flex; align-items: center; gap: 8px; padding: 6px 2px; border-bottom: 1px solid var(--line); }
+.approval-history-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 6px 2px; border-bottom: 1px solid var(--line); }
 .diff { font-family: var(--font-mono); font-size: var(--fs-12); background: var(--surface-2); border: 1px solid var(--line); border-radius: var(--r-sm); padding: 10px; overflow-x: auto; white-space: pre; }
 .diff .add { color: var(--merged); }
 .diff .del { color: var(--danger); }
@@ -2598,6 +2660,8 @@ a.ins-task-title:hover { color: var(--accent); }
 .plan-operator { margin-top:12px; font-size:var(--fs-13); }
 .plan-operator > summary { cursor:pointer; color:var(--ink-3); }
 .plan-gift-count { width:6em; }
+.plan-gift-note { width:12em; }
+.plan-gift-grant .setting-label { font-size:.92em; }
 .plan-foot { margin:10px 0 0; font-size:var(--fs-12); }
 .plan-limits .warn { color:var(--working); }
 /* A limit's label folds out, beneath its row, what lies behind its figure
@@ -4591,6 +4655,10 @@ a.avatar-decision-link:focus-visible { outline: 2px solid var(--accent); outline
 .artifact-audio .artifact-reader-content { display: grid; place-items: center; max-height: var(--reader-body); padding: 0; overflow: hidden; }
 .artifact-video .artifact-reader-content { background: #000; }
 .artifact-reader-content > img, .artifact-reader-content > video { display: block; max-width: 100%; max-height: var(--reader-body); }
+/* A video's box is the whole stage, its picture fitted inside: the native bar spans the card, and
+   shows wherever the pointer is on it. Boxed to its picture, a tall film in a wider card (a gallery's)
+   left the pointer on the black beside it, where a playing video hides its bar (#1419). */
+.artifact-reader-content > video { width: 100%; object-fit: contain; }
 .artifact-audio .artifact-reader-content { padding: 20px; }
 .artifact-reader-content > audio { width: 100%; }
 .artifact-pdf .artifact-reader-content, .artifact-page .artifact-reader-content { max-height: var(--reader-body); padding: 0; overflow: hidden; }
@@ -5303,6 +5371,9 @@ html[data-theme="light"] :is(.artifact-reader, .files-file) { color-scheme: ligh
 .mf-harness { display: inline-flex; align-items: center; gap: 5px; flex: none; color: var(--ink-2); font-size: var(--fs-11h); }
 .mf-harness::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--harness, var(--viz-other)); }
 .mf-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; font-weight: 550; color: var(--ink); }
+/* A model the agent runs without naming it (a default, its fork's source's): quieter. */
+.mf-name.mf-inferred { font-weight: 450; color: var(--ink-2); }
+.mf-from { flex: none; color: var(--ink-3); font-size: var(--fs-12h); }
 .mf-effort {
   flex: none; padding: 1px 7px; border-radius: 999px; background: var(--accent-weak);
   color: var(--ink-2); font-size: var(--fs-11); font-weight: 550;
@@ -5743,7 +5814,9 @@ pre.files-term-screen:focus { box-shadow: inset 0 0 0 2px var(--accent-weak); }
 .files-ln:hover { color: var(--ink); opacity: 1; }
 .files-lc { white-space: pre; padding-right: 24px; }
 .files-media { display: grid; place-items: center; padding: 20px; }
-.files-media video { max-width: 100%; max-height: 70vh; }
+.files-media video { max-width: 100%; max-height: min(70vh, max(200px, calc(100dvh - var(--files-above, 250px)))); }
+/* A video's bar shows without scrolling: what the page puts above it (header, path, file head) is left out. */
+@media (max-width: 640px) { .files-media video { --files-above: 300px; } }
 .files-media audio { width: min(520px, 100%); }
 .files-image { background-color: var(--surface-2); background-image: linear-gradient(45deg, var(--line) 25%, transparent 25%, transparent 75%, var(--line) 75%),
   linear-gradient(45deg, var(--line) 25%, transparent 25%, transparent 75%, var(--line) 75%); background-size: 16px 16px; background-position: 0 0, 8px 8px; }
@@ -6167,3 +6240,22 @@ a.att-ex:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; 
 .recipient-chip:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .recipient-chip:disabled { cursor: default; opacity: .55; }
 .recipient-chip .rc-caret { font-size: 10px; opacity: .7; }
+
+/* ── Authorizer field (wiki features/task-authorizer): chips and a small + picker ── */
+.authorizer-field { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; min-height: 40px; padding: 4px 6px; border: 1px solid var(--line); border-radius: var(--radius, 8px); background: var(--bg-input, var(--bg)); }
+.authorizer-field .az-chips { display: contents; }
+.az-chip { display: inline-flex; align-items: center; gap: 2px; max-width: 100%; padding: 1px 2px 1px 8px; border-radius: 999px; background: var(--accent-weak); color: var(--accent); font-size: var(--fs-12); line-height: 20px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.az-chip .az-auto { margin-left: 2px; color: var(--warn, #b26a00); cursor: help; }
+.az-x { width: 18px; height: 18px; padding: 0; border: 0; border-radius: 50%; background: transparent; color: inherit; font-size: var(--fs-14); line-height: 1; cursor: pointer; opacity: .7; }
+.az-x:hover, .az-x:focus-visible { opacity: 1; background: color-mix(in srgb, var(--accent) 16%, transparent); }
+.authorizer-field .az-add { flex: 1 1 60px; min-width: 60px; }
+.authorizer-field .az-input { width: 100%; min-width: 0; border: 0; background: transparent; padding: 2px 4px; font-size: var(--fs-13, 13px); outline: none; }
+.authorizer-field .az-add .combo-caret { border: 0; background: transparent; }
+.pf-frozen .authorizer-field { background: transparent; }
+/* "Approve all I hold": a toggle with a short red mark. */
+.dangerous-mark { color: var(--danger, #c62828); font-size: var(--fs-12); font-weight: 600; margin-left: 6px; }
+.auto-approvals { margin-top: 6px; }
+.auto-approvals .aa-row { display: flex; align-items: center; gap: 8px; padding: 4px 0; border-top: 1px solid var(--line); font-size: var(--fs-13, 13px); }
+.auto-approvals .aa-row .aa-what { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.auto-approvals .aa-row.revoked .aa-what { text-decoration: line-through; color: var(--ink-3); }
+.az-route { font-size: var(--fs-12); color: var(--ink-3); }
