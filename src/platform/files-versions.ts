@@ -1,5 +1,5 @@
 import type { Store } from '../store/db.js';
-import { fileHistory } from '../store/file-activity.js';
+import { fileHistoryAfter } from '../store/file-trash.js';
 import {
   TRASH_MS, emptyTrash, existingRevisions, leaveTrash, returnToTrash, trashCandidates, trashRows, undoEmptyTrash, type TrashCursor,
 } from '../store/file-trash.js';
@@ -106,7 +106,7 @@ const validToken = (token: any) => token && (token.k === 'd' || token.k === 'g')
   && typeof token.p === 'string' && typeof token.c === 'string';
 
 /** Where a data file's Versions go on: the path the chain is at, below which moment, and the version the newer row replaced. */
-interface DataCursor { p: string; b: number; h?: string; head?: true }
+interface DataCursor { p: string; b: number; i?: string; h?: string }
 
 const basename = (path: string) => path.slice(path.lastIndexOf('/') + 1);
 const parentOf = (path: string) => (path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '');
@@ -142,7 +142,7 @@ export class FilesVersions {
     : Promise<{ versions: VersionView[]; next?: string }> {
     const db = this.deps.store.db;
     const at = decode<DataCursor>(cursor, (value) => value && typeof value.p === 'string' && typeof value.b === 'number');
-    let path = at?.p ?? inside, before = at?.b ?? Number.MAX_SAFE_INTEGER;
+    let path = at?.p ?? inside, before = at?.b ?? Number.MAX_SAFE_INTEGER, beforeId = at?.i;
     // The version the newer row of the chain replaced: it holds the next row's content longest.
     let holder: string | undefined = at?.h;
     // The file's newest content, while it is there now: the current version holds it (at the path asked).
@@ -153,9 +153,9 @@ export class FilesVersions {
     const PAGE = 100;
     let done = false;
     chain: while (found.length < limit) {
-      const rows = await fileHistory(db, projectId, info.place, path, { before, limit: PAGE });
+      const rows = await fileHistoryAfter(db, projectId, info.place, path, { at: before, ...(beforeId !== undefined ? { id: beforeId } : {}) }, PAGE);
       for (const row of rows) {
-        before = row.at;
+        before = row.at; beforeId = row.id;
         if (head && (row.kind !== 'file' || row.op === 'delete')) currentPending = false;
         head = false;
         if (row.kind === 'file' && (row.op === 'add' || row.op === 'change')) {
@@ -165,7 +165,7 @@ export class FilesVersions {
         }
         holder = row.previousVersion;
         // A rename: older versions are under its old name.
-        if (row.op === 'move' && row.fromPath !== undefined) { path = row.fromPath; continue chain; }
+        if (row.op === 'move' && row.fromPath !== undefined) { path = row.fromPath; beforeId = undefined; continue chain; }
         if (found.length >= limit) break chain;
       }
       if (rows.length < PAGE) { done = true; break; }
@@ -184,7 +184,7 @@ export class FilesVersions {
         ...(entry.current ? { current: true as const } : {}), via: entry.row.via, version: entry.row.version,
         path: this.deps.activity.filesPath(info, entry.path) });
     }
-    return { versions, ...(!done ? { next: encode({ p: path, b: before, ...(holder ? { h: holder } : {}) } satisfies DataCursor) } : {}) };
+    return { versions, ...(!done ? { next: encode({ p: path, b: before, ...(beforeId !== undefined ? { i: beforeId } : {}), ...(holder ? { h: holder } : {}) } satisfies DataCursor) } : {}) };
   }
 
   private async gitVersions(caller: FilesCaller, projectId: string, info: Extract<PlaceInfo, { kind: 'repository' }>, filesPath: string,

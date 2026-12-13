@@ -1,5 +1,6 @@
 import type { SqlDatabase } from './sql.js';
 import { activityFromRow } from './file-activity.js';
+import { pathHash } from '../domain/file-activity.js';
 import type { FileActivityRow } from '../domain/file-activity.js';
 
 /**
@@ -192,4 +193,20 @@ export async function activityRow(db: SqlDatabase, projectId: string, id: string
 /** Everything about one place (a data resource deleted): its Trash records go with its history. */
 export async function deletePlaceTrashRows(db: SqlDatabase, projectId: string, place: string): Promise<void> {
   for (const table of FILE_TRASH_TABLE_NAMES) await db.prepare(`DELETE FROM ${table} WHERE projectId = ? AND place = ?`).run(projectId, place);
+}
+
+/**
+ * A file's rows below a cursor, newest first by (at, id) (Versions, C1): two
+ * versions of one moment are never split between pages. Walks
+ * `idx_file_activity_file` (projectId, place, pathHash, at); a moment's ties are
+ * ordered by id. `id` absent: every row of that moment is below it.
+ */
+export async function fileHistoryAfter(db: SqlDatabase, projectId: string, place: string, path: string, below: { at: number; id?: string }, limit: number)
+  : Promise<FileActivityRow[]> {
+  const tie = below.id === undefined ? 'at < ?' : 'at <= ? AND (at < ? OR id < ?)';
+  const params = below.id === undefined ? [below.at] : [below.at, below.at, below.id];
+  const rows = await db.prepare(`SELECT * FROM file_activity WHERE projectId = ? AND place = ? AND pathHash = ? AND ${tie}
+    ORDER BY at DESC, id DESC LIMIT ?`).all(projectId, place, pathHash(path), ...params, Math.max(1, Math.min(500, limit))) as Row[];
+  // The hash names the path; the path itself is checked too.
+  return rows.map(activityFromRow).filter((row) => row.path === path);
 }

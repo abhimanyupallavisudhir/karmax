@@ -3,7 +3,7 @@ import type { Store } from '../src/store/db.js';
 import { storeBackends } from './helpers/store-backends.js';
 import { fileHistory, insertFileActivity } from '../src/store/file-activity.js';
 import {
-  FILE_TRASH_DOWN, FILE_TRASH_TABLES, TRASH_MS, emptyTrash, existingRevisions, leaveTrash, returnToTrash, trashCandidates, trashRows, undoEmptyTrash,
+  FILE_TRASH_DOWN, FILE_TRASH_TABLES, TRASH_MS, emptyTrash, fileHistoryAfter, existingRevisions, leaveTrash, returnToTrash, trashCandidates, trashRows, undoEmptyTrash,
 } from '../src/store/file-trash.js';
 import { changesFromDiff } from '../src/domain/file-activity.js';
 
@@ -134,6 +134,24 @@ describe.each(storeBackends)('file trash store ($name)', ({ name, open }) => {
     expect((await trashRows(store.db, 'p1', { places, since: now - TRASH_MS, limit: 50 })).rows.length).toBe(33);
     // An undo of an Empty already undone does nothing.
     expect(await undoEmptyTrash(store.db, 'p1', emptied)).toBe(0);
+    await store.close();
+  });
+
+  it('pages a file\'s versions by (moment, id): versions of one millisecond are never lost between pages', async () => {
+    const store = await open();
+    for (let i = 0; i < 30; i++)
+      await insertFileActivity(store.db, { projectId: 'p1', place: 'data', version: `v${i}`, at: 1_000 + Math.floor(i / 10), actor: 'user:a', via: 'files',
+        changes: [{ path: 'report.xlsx', op: 'change', contentId: `c${i}`, size: i }] });
+    const seen: string[] = [];
+    let below: { at: number; id?: string } = { at: Number.MAX_SAFE_INTEGER };
+    for (let page = 0; page < 10; page++) {
+      const rows = await fileHistoryAfter(store.db, 'p1', 'data', 'report.xlsx', below, 7);
+      seen.push(...rows.map((row) => row.version));
+      if (rows.length < 7) break;
+      below = { at: rows.at(-1)!.at, id: rows.at(-1)!.id };
+    }
+    expect(seen.length).toBe(30);
+    expect(new Set(seen).size).toBe(30);
     await store.close();
   });
 
