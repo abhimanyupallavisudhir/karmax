@@ -5446,8 +5446,10 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
                 onSpend: async (req: any, outcome: any) => {
                   await record(args.taskId, 'spend.requested', { ...req, status: outcome.status, reason: outcome.reason,
                     ...(outcome.requestId ? { requestId: outcome.requestId } : {}), ...(outcome.ownerUserId ? { ownerUserId: outcome.ownerUserId } : {}) });
-                  // A person's card asks its owner (or their Authorizer): the gateway routes it (wiki features/personal-items § Cards).
-                  if (outcome.ownerUserId && outcome.status === 'needs_approval' && outcome.requestId && token)
+                  // A person's card asks its owner (or their Authorizer); an organization's or project's
+                  // card, the task's Authorizers who may approve it: the gateway routes it (wiki
+                  // features/personal-items § Cards, features/task-authorizer).
+                  if (outcome.status === 'needs_approval' && outcome.requestId && token)
                     await turnPlatformRequest({ token, method: 'POST', path: `/api/payments/requests/${encodeURIComponent(outcome.requestId)}/route`, signal })
                       .catch(async (error: unknown) => { await record(args.taskId, 'spend.route-failed', { requestId: outcome.requestId, error: error instanceof Error ? error.message : String(error) }); });
                 },

@@ -4,6 +4,7 @@ import { newId } from '../util/id.js';
 import type { Capability } from './capabilities.js';
 import { ConflictError } from './errors.js';
 import type { PermissionAsk } from '../domain/permission-ask.js';
+import type { AuthorizerRoute } from '../domain/task-authorizer.js';
 
 export type AuthorizationRequestTarget =
   { kind: 'task'; taskId: string; /** One of the task's agents other than the
@@ -28,6 +29,8 @@ export interface AuthorizationRequest {
    * (KarmaxApi.assertMayDecideAuthorization, task #1093). */
   recipients: string[];
   avatarRecipients?: string[];
+  /** How the task's Authorizer field routed it (wiki features/task-authorizer). */
+  authorizerRoute?: AuthorizerRoute;
   reason: string;
   /** The authority it was asked with: for a task's agent, whoever it acts for. */
   requestedBy: string;
@@ -101,6 +104,18 @@ export class AuthorizationRequests {
     }));
     return request;
 
+    });
+  }
+
+  /** Record that a request was approved at once under a person's "Approve all I hold". */
+  async markAuto(id: string, auto: { userId: string; at: number }): Promise<void> {
+    return this.store.transaction(async () => {
+      await this.locked();
+      const all = await this.requests();
+      const request = all.find((candidate) => candidate.id === id);
+      if (!request) return;
+      request.authorizerRoute = { ...(request.authorizerRoute ?? { field: [], asked: [`user:${auto.userId}`] }), auto };
+      await this.save(all);
     });
   }
 

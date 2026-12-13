@@ -101,6 +101,9 @@ import { ensureOrganizationWiki, organizationWikiPublishTarget } from '../wiki/o
 import { commitProjectWiki, wikiPageAt, ensureProjectWikiRepository, fetchProjectWikiBranch, mutateAndPublishProjectWiki, projectWikiBranches, projectWikiBranchView, removeProjectWikiRepository, serializeProjectWikiOperation, WikiBranchMissing, PROJECT_WIKI_BRANCH } from '../wiki/repository.js';
 import { applyAgentSpec, defaultModel, defaultEffort, ProfileResolver, organizationProfileId, profileVisibleTo, projectProfileId } from '../agent/profiles.js';
 import { effectiveParams, inputParamValues, isSet, sameValue, type EffectiveTaskParams, type ParamSource } from './effective-params.js';
+import { AUTHORIZER_DEFAULT, AUTHORIZER_FIELD, normalizeAuthorizer, type AuthorizerRoute, type AutoApproval } from '../domain/task-authorizer.js';
+import { adoptJudgeAsAuthorizer } from './task-authorizer-migration.js';
+import { authorizerNominees, autoApprovalOf, autoApprovesNow, markAutoApprovalRevoked, recordAutoApproval, taskAuthorizerField, type Nominees } from './task-authorizer.js';
 import { defaultAgentProfile } from './readiness.js';
 import { assertQuote, computerRoute, readQuote, type ComputeQuote } from './computer-route.js';
 import { capacityCause, type RoutePreview, type RouterConnections } from '../world/compute-router.js';
@@ -232,6 +235,8 @@ export interface PermissionGrantors {
   avatars: Array<{ id: string; name: string; selector: string }>;
   /** Whom a request naming no audience asks. */
   default?: string;
+  /** Of the tasks the task's Authorizer field names (not in its chain), those that hold it all. */
+  nominatedTasks?: string[];
 }
 
 /** The selectors a grantor list offers, in the order to ask them. */
@@ -2411,6 +2416,9 @@ export class KarmaxApi {
     // (src/platform/avatars.ts). Everything else is granted by the caller.
     const mainAvatar = (await this.assertAvatarSetting(caller, project, args.params ?? {}));
     if (args.params) assertCoordinatorSetting(args.params, workflow);
+    // Who decides its requests (wiki features/task-authorizer): checked as it is set.
+    if (args.params?.[AUTHORIZER_FIELD] !== undefined && args.params[AUTHORIZER_FIELD] !== null)
+      args = { ...args, params: { ...args.params, [AUTHORIZER_FIELD]: await this.assertAuthorizerSetting(token, caller, args.params[AUTHORIZER_FIELD], { projectId: project.id }) } };
     const judge = args.params ? (await this.assertJudgeSetting(project, args.params)) : undefined;
     if (judge && !args.draft) throw new ValidationError('The project’s Authorizer is saved without running: create it with draft: true');
     if (judge && (args.attempts ?? 1) > 1) throw new ValidationError('The project’s Authorizer has no alternate attempts');
@@ -2790,6 +2798,8 @@ export class KarmaxApi {
     // The project's Authorizer decides from now on, if whoever made it may set
     // the project's routes and gave it all it asks for (src/platform/judge.ts).
     if (judge) await recordJudge(this.deps.store, task.projectId, task, judgeAuthorized(task) && (await this.maySetRoutes(token, task.projectId)));
+    // Approving, it becomes the Authorizer of new tasks in its scope (wiki features/task-authorizer § Migration).
+    if (judge) await this.adoptActiveJudge(task.projectId, task.id);
     // A fork, however it was made (Fork from here, the task form), starts from its source's Notes.
     (await this.copyForkSourceNotes(token, task));
     if (args.draft) return task; // stored but not queued
@@ -3372,6 +3382,133 @@ export class KarmaxApi {
     const own = !!caller.humanSubject && caller.humanSubject.presence === 'interactive' && person === `user:${caller.humanSubject.userId}`;
     const scope = { projectId: task.projectId, taskId: task.id };
     return (await this.authz.check(token, own ? 'task:read' : 'task:edit', scope)).ok ? caller : undefined;
+  }
+
+  /**
+   * Check an Authorizer field someone sets on a task (wiki features/task-authorizer
+   * § Security), at creation, on an edit of a draft and through
+   * PUT /api/tasks/:id/authorizer. Naming grants nothing — whoever is asked
+   * still decides within what they hold — so anyone who may edit the task may
+   * set it, except:
+   * - a task's own agents (the asker choosing who judges it);
+   * - a task naming itself (`task:` or `authorizer:` its own id);
+   * - a `task:<id>` the setter may not edit (they could not direct its agent either);
+   * - an `authorizer:<id>` that cannot be called for the task's person;
+   * - a person outside the organization, or a team that does not exist there.
+   * Returns the normalized value.
+   */
+  async assertAuthorizerSetting(token: string, caller: ScopedToken, value: unknown,
+    task: { id?: string; projectId: string; createdBy?: TaskRecord['createdBy'] }): Promise<string[]> {
+    if (caller.kind === 'agent' && task.id && caller.taskId === task.id)
+      throw new CapabilityError('A task’s own agents can’t change its Authorizer: it is who decides what they ask for.');
+    let selectors: string[];
+    try { selectors = normalizeAuthorizer(value); } catch (error) { throw new ValidationError(error instanceof Error ? error.message : String(error)); }
+    const project = await this.deps.store.getProject(task.projectId);
+    const organizationId = project?.organizationId ?? 'org_personal';
+    const person = task.id ? await this.deps.store.taskPersonUserId(task.id) : await this.humanBehind(caller);
+    for (const selector of selectors) {
+      const id = selector.slice(selector.indexOf(':') + 1);
+      if ((selector.startsWith('task:') || selector.startsWith('avatar:')) && id === task.id)
+        throw new ValidationError('A task can’t be its own Authorizer.');
+      if (selector.startsWith('task:')) {
+        const named = await this.deps.store.getTask(id);
+        if (!named || (await this.deps.store.getProject(named.projectId))?.organizationId !== organizationId)
+          throw new ValidationError(`${selector}: no such task in this organization`);
+        const mayEdit = await this.require(token, 'edit_task', { projectId: named.projectId, taskId: named.id }).then(() => true, () => false);
+        if (!mayEdit) throw new CapabilityError(`You can’t name task #${named.num ?? named.id} as Authorizer: you may not edit it, so you can’t direct its agent.`);
+      } else if (selector.startsWith('avatar:')) {
+        const host = task.id ? await this.deps.store.getTask(task.id) : undefined;
+        await this.routedAvatar(host ?? ({ id: '', projectId: task.projectId } as TaskRecord), selector, person, 'decide');
+      } else if (selector.startsWith('user:')) {
+        if (!(await this.deps.store.hasOrganizationMembershipAsync(organizationId, id)))
+          throw new ValidationError(`${selector}: not a member of this organization`);
+      } else if (selector.startsWith('@team:')) {
+        if (!(await this.deps.store.listTeams(organizationId, task.projectId)).some((team) => team.slug === id))
+          throw new ValidationError(`${selector}: no such team here`);
+      }
+    }
+    return selectors;
+  }
+
+  /**
+   * PUT /api/tasks/:id/authorizer {authorizer: [...] | null}: set (or, with null,
+   * clear back to what the task started with) who decides a task's requests,
+   * at any time — the platform reads it at each request, the workflow never.
+   * Needs what editing the task needs; checked by assertAuthorizerSetting.
+   */
+  async setTaskAuthorizer(token: string, taskId: string, value: unknown): Promise<{ authorizer: string[] | null; effective?: string[] }> {
+    const task = await this.deps.store.getTask(taskId);
+    if (!task) throw new NotFoundError(`no task ${taskId}`);
+    const caller = await this.require(token, 'edit_task', { projectId: task.projectId, taskId });
+    if (caller.kind === 'agent' && caller.taskId === taskId)
+      throw new CapabilityError('A task’s own agents can’t change its Authorizer: it is who decides what they ask for.');
+    const authorizer = value === null ? null : await this.assertAuthorizerSetting(token, caller, value, task);
+    await this.deps.store.patchTaskParams(taskId, { [AUTHORIZER_FIELD]: authorizer });
+    await this.deps.store.appendAudit({ principalId: decidingPrincipal(caller), action: 'task.authorizer.set',
+      scopeKey: `project:${task.projectId}`, detail: { taskId, authorizer } });
+    const effective = await this.taskAuthorizer((await this.deps.store.getTask(taskId))!);
+    return { authorizer, ...(effective ? { effective } : {}) };
+  }
+
+  /**
+   * Revoke what a person's "Approve all I hold" approved (POST
+   * /api/auto-approvals/:requestId/revoke): that person, or anyone who may edit
+   * the task. A permission's capabilities leave the task (unless another of
+   * its grants still gives them) and the projects it added are taken off it; a
+   * vault item allowed for the task is no longer; a held task's authorization
+   * stops it acting for its person, as Revoke on its Authorization row does.
+   */
+  async revokeAutoApproval(token: string, requestId: string): Promise<AutoApproval> {
+    const record = await autoApprovalOf(this.deps.store, requestId);
+    if (!record) throw new NotFoundError(`no automatic approval ${requestId}`);
+    const task = await this.deps.store.getTask(record.taskId);
+    const caller = await this.require(token, 'get_task', { projectId: record.projectId, taskId: record.taskId });
+    const own = caller.humanSubject?.userId === record.userId && caller.kind === 'human';
+    if (!own) await this.require(token, 'edit_task', { projectId: record.projectId, taskId: record.taskId }).catch(() => {
+      throw new CapabilityError('Only the person it was approved for, or someone who may edit the task, can revoke it.');
+    });
+    if (record.revoked) return record;
+    const by = decidingPrincipal(caller);
+    if (record.kind === 'permission') {
+      const service = new PermissionRequests(this.deps.store, record.organizationId);
+      const request = await service.revokeGrant(requestId, by);
+      if (request.projectIds?.length && task) {
+        const stored = (task.params?._authorization ?? {}) as { projectIds?: string[]; approvedProjectIds?: string[]; addedProjectIds?: string[] };
+        const drop = (list?: string[]) => list?.filter((id) => !request.projectIds!.includes(id) || id === task.projectId);
+        await this.deps.store.patchTaskParams(task.id, { _authorization: { ...stored,
+          ...(stored.projectIds ? { projectIds: drop(stored.projectIds) } : {}),
+          ...(stored.approvedProjectIds ? { approvedProjectIds: drop(stored.approvedProjectIds) } : {}),
+          ...(stored.addedProjectIds ? { addedProjectIds: drop(stored.addedProjectIds) } : {}) } });
+      }
+    } else if (record.kind === 'credential') {
+      const request = (await new VaultItems(this.deps.store, this.deps.broker, undefined, record.organizationId).requests({ taskId: record.taskId }))
+        .find((candidate) => candidate.id === requestId);
+      if (request?.itemId) await new VaultItems(this.deps.store, this.deps.broker, undefined, record.organizationId)
+        .revokeExtension(record.taskId, `use-credential:item:${request.itemId}`, by);
+    } else if (task) {
+      const stored = task.params?._authorization as { delegationId?: string } | undefined;
+      if (stored?.delegationId) {
+        const at = Date.now();
+        const { disarmed } = await this.markDelegationWithdrawn(task, { principal: by, at }, { main: true, agents: [] });
+        const revoked = await this.deps.tokens.revokeTaskDelegation(task.id);
+        await this.recordDelegationWithdrawn(task, { principal: by, at }, revoked, disarmed);
+      }
+    }
+    const next = await markAutoApprovalRevoked(this.deps.store, record, by);
+    await this.deps.store.appendAudit({ principalId: by, action: 'request.auto-approval-revoked', scopeKey: `project:${record.projectId}`,
+      detail: { kind: record.kind, requestId, taskId: record.taskId } });
+    const event = { taskId: record.taskId, type: 'auto-approval.revoked', ts: Date.now(), payload: { requestId, kind: record.kind, by } };
+    const seq = await this.deps.store.appendEvent(event);
+    this.deps.bus?.emit({ ...event, seq });
+    return next;
+  }
+
+  /** A project's judge that is active and approves becomes the Authorizer of new tasks in its
+   *  scope, unless its Task defaults name one (task-authorizer-migration.ts). */
+  private async adoptActiveJudge(projectId: string, taskId: string): Promise<void> {
+    const judge = await projectJudge(this.deps.store, projectId);
+    if (judge?.task.id === taskId && judge.active && judge.duties.approves)
+      await adoptJudgeAsAuthorizer(this.deps.store, judge.task).catch(() => undefined);
   }
 
   /** GET /api/tasks/:id/delegation: whether the task acts for a person now,
@@ -4169,7 +4306,10 @@ export class KarmaxApi {
     // the project's routes (approving its request, say), decides from now on.
     if (updated.params?.judge && judgeAuthorized((await this.deps.store.getTask(taskId))!)
       && (await projectJudge(this.deps.store, task.projectId))?.task.id === taskId && (await this.maySetRoutes(token, task.projectId)))
+    {
       (await activateJudge(this.deps.store, task.projectId));
+      await this.adoptActiveJudge(task.projectId, taskId);
+    }
     return armedWhenWithdrawn ? (await this.rearmWithdrawn(updated)) : updated;
   }
 
@@ -6037,6 +6177,10 @@ export class KarmaxApi {
       (await validatePaymentPolicy(this.deps.store, task.projectId, (await this.deps.store.getProject(task.projectId))!.organizationId ?? 'org_personal', params.paymentPolicy));
     }
     this.assertBranchParams(params);
+    // Who decides its requests (wiki features/task-authorizer): checked when it changes.
+    if (params[AUTHORIZER_FIELD] !== undefined && params[AUTHORIZER_FIELD] !== null
+      && !isDeepStrictEqual(params[AUTHORIZER_FIELD], task.params?.[AUTHORIZER_FIELD]))
+      params = { ...params, [AUTHORIZER_FIELD]: await this.assertAuthorizerSetting(token, caller, params[AUTHORIZER_FIELD], task) };
     // Platform metadata is written by the platform only, exactly as at creation
     // (PL-2) — a legacy task with no stored `_authorization` would otherwise
     // adopt the caller's.
@@ -6194,6 +6338,7 @@ export class KarmaxApi {
     if (duties && !keepsLegacy && (!wasJudge || wasJudge.legacy)) {
       const saved = (await this.deps.store.getTask(taskId))!;
       (await recordJudge(this.deps.store, task.projectId, saved, !!wasJudge?.legacy || (mayRoute && judgeAuthorized(saved))));
+      await this.adoptActiveJudge(task.projectId, taskId);
     }
     return (await this.deps.store.getTask(taskId))!;
   }
@@ -7869,6 +8014,14 @@ Read the task (get_task, get_conversation; GET ${route.replace(/\/[^/]+$/, '')} 
    * POST /api/vault/requests/:id/resolve. People are still told, as for any
    * request; whoever answers first decides. */
   async routeCredentialRequest(token: string, request: CredentialAccessRequest, named?: string[]): Promise<void> {
+    // Routed by the task's Authorizer field to people only, or approved at once: no
+    // Authorizer is called. To Authorizers it names: those. None could: as before.
+    const byField = request.authorizerRoute;
+    if (!named && byField && !byField.fallback) {
+      const avatars = byField.auto ? [] : byField.asked.filter((selector) => selector.startsWith('avatar:')).map((selector) => selector.slice(7));
+      if (!avatars.length) return;
+      named = avatars;
+    }
     const task = (await this.deps.store.getTask(request.taskId));
     // A credential not in the vault yet, or one reported broken, is for the
     // agent to create or fix itself (the wiki's autonomy page says so).
@@ -7891,6 +8044,38 @@ ${request.why ? `${untrustedBlock('reason from the requesting agent', request.wh
 Read the task (get_task, get_conversation) before you decide. Resolve the request exactly once by calling platform_request with POST /api/vault/requests/${request.id}/resolve?${item.ownerProjectId ? `projectId=${item.ownerProjectId}` : `organizationId=${organizationId}`} and body {"action":"once"} (this use only; for a credential given in the agent's environment — an .env bag, an API key under its envVar, an SSH key file — the agent's next turn), {"action":"task"} (for the rest of this task) or {"action":"deny"}. Prefer the narrowest that does the job. Then briefly report the decision.`,
       { taskId: task.id, type: 'avatar.credential-dispatch-failed', payload: { requestId: request.id, avatarId: avatar.id } },
       { subject: { kind: 'credential', id: request.id } });
+  }
+
+  /**
+   * How the Authorizer field of task `taskId` routes a request for an
+   * organization's or project's vault item (wiki features/task-authorizer):
+   * the people it names who could approve it (read authority over the item,
+   * as the resolve route requires) and the Authorizers it names that may
+   * decide it are asked; none can, undefined (asked as before: its creator,
+   * the owners, the project's maintainers and its Authorizer). `quiet` when an
+   * able person's "Approve all I hold" will approve it at once
+   * (approveCredentialAutomatically). A task's agent never decides a vault request.
+   */
+  async credentialAuthorizerRoute(taskId: string, item: Pick<VaultItem, 'id' | 'ownerProjectId' | 'ownerUserId'>)
+    : Promise<{ audience?: string[]; authorizerRoute?: AuthorizerRoute; quiet?: boolean } | undefined> {
+    const task = await this.deps.store.getTask(taskId);
+    const authorization = this.deps.authorization;
+    if (!task || !authorization || item.ownerUserId) return undefined;
+    const field = await this.taskAuthorizer(task);
+    if (!field) return undefined;
+    const organizationId = (await this.deps.store.getProject(task.projectId))?.organizationId ?? 'org_personal';
+    const nominees = await authorizerNominees(this.deps.store, task, field);
+    const users = await __asyncCollections.filter([...nominees.users.keys()], async (userId) =>
+      ownerAuthority(await authorization.capabilities(`user:${userId}`, task.projectId, organizationId), 'reveal', item.ownerProjectId, task.projectId));
+    const avatars: string[] = [];
+    for (const id of nominees.avatars) {
+      const able = await this.decidingJudge(task, (held) => ownerAuthority(held, 'reveal', item.ownerProjectId, task.projectId), [id]).catch(() => undefined);
+      if (able) avatars.push(able.id);
+    }
+    const routed = await this.routeByAuthorizer(field, nominees, { users, tasks: [], avatars },
+      await this.deps.store.taskPersonUserId(task.id), organizationId);
+    if (routed.route.fallback) return { authorizerRoute: routed.route };
+    return { audience: routed.route.asked, authorizerRoute: routed.route, ...(routed.auto ? { quiet: true } : {}) };
   }
 
   /** A request for a person's item goes to the Authorizer its owner chose for
@@ -8031,6 +8216,41 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName} would 
     return { audience, avatarId: avatar.id };
   }
 
+  /**
+   * A spend waiting for approval on an organization's or project's card (wiki
+   * features/task-authorizer): the people the task's Authorizer field names who
+   * may approve it (`payment:write` where the card is) are asked — their inbox.
+   * Never automatically, and never an Authorizer (the budget is the owner's
+   * limit on agents' money). None can, or no field: undefined, and it waits on
+   * the task's card for anyone with `payment:write`, as before.
+   */
+  async routeSpendByAuthorizer(request: { id: string; taskId: string; amount: number; currency: string; merchant?: string | null },
+    card: { id: string; scope: string; scopeId?: string; label: string }): Promise<{ audience: string[]; authorizerRoute: AuthorizerRoute } | undefined> {
+    const store = this.deps.store;
+    const authorization = this.deps.authorization;
+    const task = await store.getTask(request.taskId);
+    if (!task || !authorization) return undefined;
+    const field = await this.taskAuthorizer(task);
+    if (!field) return undefined;
+    const organizationId = (await store.getProject(task.projectId))?.organizationId ?? 'org_personal';
+    const nominees = await authorizerNominees(store, task, field);
+    const cardProject = card.scope === 'project' ? card.scopeId : undefined;
+    const users = await __asyncCollections.filter([...nominees.users.keys()], async (userId) =>
+      allows(await authorization.capabilities(`user:${userId}`, cardProject ?? task.projectId, organizationId), 'payment:write'));
+    const route: AuthorizerRoute = users.length ? { field, asked: users.map((id) => `user:${id}`) }
+      : { field, asked: [], fallback: true };
+    await store.kvSet(`spend-authorizer-route:${request.id}`, JSON.stringify(route));
+    if (!users.length) return undefined;
+    const audience = route.asked;
+    const amount = `${(request.amount / 100).toFixed(2)} ${request.currency.toUpperCase()}`;
+    const ask = `${taskRef(task)} may pay ${amount}${request.merchant ? ` to ${request.merchant}` : ''} with “${card.label}”?`;
+    const event = { taskId: task.id, type: 'spend.approval-requested', ts: Date.now(),
+      payload: { requestId: request.id, cardId: card.id, audience, amount: request.amount, currency: request.currency, ask, authorizerRoute: route } };
+    const seq = await store.appendEvent(event);
+    this.deps.bus?.emit({ ...event, seq });
+    return { audience, authorizerRoute: route };
+  }
+
   /** A task's app connection request goes to the project's Authorizer, when it
    * approves requests and the Authorizer may manage the project's accounts (Project
    * maintainer: owner-authority.ts): it may connect it as the project's own
@@ -8104,7 +8324,9 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName} would 
     args: { capabilities?: string[]; projectIds?: string[]; taskId?: string; audience?: string[]; reason: string; urgency?: Urgency },
   ): Promise<{ status: 'granted' | 'needs_approval'; requestId?: string; capabilities: string[]; projectIds?: string[]; audience?: string[];
     /** Everyone who could grant it, nearest first. */
-    canGrant?: string[] }> {
+    canGrant?: string[];
+    /** Approved at once under a person's "Approve all I hold" (wiki features/task-authorizer). */
+    approvedAutomatically?: boolean }> {
     const caller = (await this.require(token, 'request_permission'));
     args = { ...args, audience: canonicalSelectors(args.audience) };
     if (args.taskId) return this.requestHeldAuthorization(token, args.taskId, args);
@@ -8143,8 +8365,18 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName} would 
     if (!missing.length && !projectIds.length) return { status: 'granted', capabilities };
 
     let audience = [...new Set((args.audience ?? []).map((selector) => String(selector).trim()).filter(Boolean))];
+    // The task's Authorizer field (wiki features/task-authorizer): those it names
+    // who can grant it are asked; none can, everyone who can (as before the field).
+    const field = await this.taskAuthorizer(task);
+    const nominees = field ? await authorizerNominees(this.deps.store, task, field) : undefined;
     const grantors = await this.permissionGrantors(task, project.organizationId,
-      projectIds.length ? capabilities : missing, projectIds, baseAuthorization);
+      projectIds.length ? capabilities : missing, projectIds, baseAuthorization, nominees?.tasks ?? []);
+    const person = (await this.deps.store.taskPersonUserId(task.id));
+    const routed = field && nominees ? await this.routeByAuthorizer(field, nominees, {
+      users: grantors.users.map((user) => user.id), tasks: grantors.nominatedTasks ?? [], avatars: grantors.avatars.map((avatar) => avatar.id),
+    }, person, project.organizationId) : undefined;
+    if (routed?.auto) audience = [`user:${routed.auto}`];
+    else if (routed?.route.asked.length) audience = [...new Set([...audience, ...routed.route.asked])];
     // What a task without a computer held back is its person's to give back:
     // its creator, when they hold it (wiki features/computerless-tasks).
     if (!audience.length && !projectIds.length && (await this.heldBackForCreator(task, project.organizationId, missing))) audience = ['@creator'];
@@ -8158,11 +8390,11 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName} would 
     const recipients = new Set<string>();
     const avatarRecipients = new Set<string>();
     const taskRecipients = new Set<string>();
-    const initiatingUserId = (await this.deps.store.taskPersonUserId(task.id));
+    const initiatingUserId = person;
     for (const selector of audience) {
       if (selector.startsWith('task:')) {
-        if (!grantors.tasks.some((grantor) => grantor.selector === selector))
-          throw new CapabilityError(`${selector} cannot grant this: only a task this one acts for, which holds it, can`);
+        if (!grantors.tasks.some((grantor) => grantor.selector === selector) && !(grantors.nominatedTasks ?? []).includes(selector.slice(5)))
+          throw new CapabilityError(`${selector} cannot grant this: only a task this one acts for, or its Authorizer, which holds it, can`);
         taskRecipients.add(selector.slice(5));
         continue;
       }
@@ -8188,35 +8420,43 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName} would 
       avatarRecipients: [...avatarRecipients],
       taskRecipients: [...taskRecipients, ...(via ? [via.taskId] : [])],
       ...(via ? { via } : {}),
+      ...(routed ? { authorizerRoute: routed.route } : {}),
       reason: args.reason,
       requestedBy: `task-agent:${task.id}:${caller.profileId}`,
     }));
     if (!prior.has(request.id)) {
-      const event = {
-        taskId: task.id,
-        type: 'permission.approval-requested',
-        ts: Date.now(),
-        payload: {
-          requestId: request.id,
-          // What it grants, for the inbox and notifications, whose row already names the task.
-          ask: (await this.permissionAskOf(request, 'its agent')).question,
-          role: request.role,
-          capabilities: request.capabilities,
-          projectIds: request.projectIds,
-          audience: request.audience,
-          recipients: request.recipients,
-          avatarRecipients: request.avatarRecipients,
-          taskRecipients: request.taskRecipients,
-          ...(request.via ? { via: request.via } : {}),
-          reason: request.reason,
-          requestedBy: request.requestedBy,
-          // An approval blocks the agent on a person, so it is high by default —
-          // the agent may raise it further for something genuinely time-critical.
-          urgency: normalizeUrgency(args.urgency, DEFAULT_URGENCY['approval-requested']),
-        },
+      // A person's "Approve all I hold" (wiki features/task-authorizer) approves it at
+      // once, as them, and tells nobody; if it cannot (they lost it meanwhile), it
+      // waits for them like any request.
+      const autoUser = routed?.auto && this.autoApprovesPermission(request.capabilities) ? routed.auto : undefined;
+      const announce = async () => {
+        const event = {
+          taskId: task.id,
+          type: 'permission.approval-requested',
+          ts: Date.now(),
+          payload: {
+            requestId: request.id,
+            // What it grants, for the inbox and notifications, whose row already names the task.
+            ask: (await this.permissionAskOf(request, 'its agent')).question,
+            role: request.role,
+            capabilities: request.capabilities,
+            projectIds: request.projectIds,
+            audience: request.audience,
+            recipients: request.recipients,
+            avatarRecipients: request.avatarRecipients,
+            taskRecipients: request.taskRecipients,
+            ...(request.via ? { via: request.via } : {}),
+            reason: request.reason,
+            requestedBy: request.requestedBy,
+            // An approval blocks the agent on a person, so it is high by default —
+            // the agent may raise it further for something genuinely time-critical.
+            urgency: normalizeUrgency(args.urgency, DEFAULT_URGENCY['approval-requested']),
+          },
+        };
+        const seq = (await this.deps.store.appendEvent(event));
+        this.deps.bus?.emit({ ...event, seq });
       };
-      const seq = (await this.deps.store.appendEvent(event));
-      this.deps.bus?.emit({ ...event, seq });
+      if (!autoUser) await announce();
       // A scoped token is immutable. End the requesting turn and park the exact
       // workflow stage so an approval can wake this role in a fresh turn whose
       // normally minted token includes the durable extension.
@@ -8228,6 +8468,11 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName} would 
           detail: `${(await this.permissionAskOf(request, taskAgent(task))).question} — ${request.reason}`,
         });
       }
+      const approved = autoUser ? await this.autoApprovePermission(request, task, autoUser, project.organizationId) : false;
+      if (approved) return { status: 'granted', requestId: request.id, capabilities: request.capabilities,
+        ...(request.projectIds?.length ? { projectIds: request.projectIds } : {}), audience: request.audience,
+        approvedAutomatically: true };
+      if (autoUser) await announce();
       for (const grantorId of taskRecipients) await this.askTaskToGrant(grantorId, task, request, project.organizationId);
       if (request.via) await this.tellParentOf(task.id, { permission: request, organizationId: project.organizationId });
       await this.askAvatarsToDecide(token, task, request, project.organizationId, [...avatarRecipients]);
@@ -8240,6 +8485,94 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName} would 
       audience: request.audience,
       canGrant: grantorSelectors(grantors),
     };
+  }
+
+  /**
+   * The task's Authorizer field as it applies now (wiki features/task-authorizer),
+   * or undefined for a task without one (started before it existed): it routes
+   * as it always did. A task not started yet reads Task defaults now.
+   */
+  async taskAuthorizer(task: TaskRecord): Promise<string[] | undefined> {
+    return taskAuthorizerField(this.deps.store, task, async () => {
+      const project = await this.deps.store.getProject(task.projectId);
+      const start = project ? this.resolveStart(task.workflow, (await this.workflowPinFor(task.projectId, task.workflow)), project.organizationId) : undefined;
+      if (!project || !start?.manifest.params.some((field) => field.name === AUTHORIZER_FIELD)) return [...AUTHORIZER_DEFAULT];
+      return (await this.resolveTaskParams(start.manifest, project, {}))[AUTHORIZER_FIELD];
+    });
+  }
+
+  /**
+   * How the Authorizer field routes one request: of those it names (`nominees`),
+   * the ones who can grant it (`able`, each kind as the request's own rule
+   * found them) are asked; none can, it goes to everyone who can (`fallback`).
+   * `auto`: the person whose "Approve all I hold" approves it at once — an able
+   * person the task acts for, who opted in where the organization allows it.
+   * Never a person the task does not act for: nobody else's opt-in can be
+   * borrowed by naming them.
+   */
+  private async routeByAuthorizer(field: string[], nominees: Nominees, able: { users: string[]; tasks: string[]; avatars: string[] },
+    person: string | undefined, organizationId: string): Promise<{ route: AuthorizerRoute; auto?: string }> {
+    const users = [...nominees.users.keys()];
+    const ableUsers = users.filter((id) => able.users.includes(id));
+    const ableTasks = nominees.tasks.filter((id) => able.tasks.includes(id));
+    const ableAvatars = nominees.avatars.filter((id) => able.avatars.includes(id));
+    const asked = [...ableUsers.map((id) => `user:${id}`), ...ableTasks.map((id) => `task:${id}`), ...ableAvatars.map((id) => `avatar:${id}`)];
+    if (person && ableUsers.includes(person) && (await autoApprovesNow(this.deps.store, person, organizationId)))
+      return { route: { field, asked: [`user:${person}`] }, auto: person };
+    if (asked.length) return { route: { field, asked } };
+    const unable = [...users.map((id) => `user:${id}`), ...nominees.tasks.map((id) => `task:${id}`), ...nominees.avatars.map((id) => `avatar:${id}`)];
+    return { route: { field, asked: [], fallback: true, ...(unable.length ? { unable } : {}) } };
+  }
+
+  /** What "Approve all I hold" may approve in a permission request: everything
+   *  but spending authority (cards, payments), which stays a person's click. */
+  private autoApprovesPermission(capabilities: Capability[]): boolean {
+    return capabilities.every((capability) => !capability.startsWith('use-card:') && !capability.startsWith('payment:'));
+  }
+
+  /** A short-lived token of a person, holding what they hold in the task's project now: how
+   *  their "Approve all I hold" decides, through the same checks as their click. */
+  async autoApproverToken(userId: string, task: TaskRecord, organizationId: string): Promise<string | undefined> {
+    if (!this.deps.authorization) return undefined;
+    const caps = await this.deps.authorization.capabilities(`user:${userId}`, task.projectId, organizationId);
+    return (await this.deps.tokens.mintPrincipal(`user:${userId}`, caps, task.projectId, 60_000, organizationId)).token;
+  }
+
+  /**
+   * Approve a permission request at once as `userId` under their "Approve all
+   * I hold": re-checked now (their opt-in, the organization's switch, the task
+   * acting for them), then decided exactly as their click would be — so it
+   * never grants beyond what they hold. Recorded as theirs, marked automatic
+   * on the request, audited, and listed for them with a Revoke. False when it
+   * did not (the request then waits for them as any request does).
+   */
+  private async autoApprovePermission(request: PermissionRequest, task: TaskRecord, userId: string, organizationId: string): Promise<boolean> {
+    if (!(await this.autoApprovalStillApplies(task, userId, organizationId))) return false;
+    const token = await this.autoApproverToken(userId, task, organizationId);
+    if (!token) return false;
+    try {
+      await this.applyPermissionDecision(token, { organizationId, requestId: request.id, action: 'approve' });
+    } catch {
+      return false;
+    } finally { await this.deps.tokens.revoke(token).catch(() => undefined); }
+    const at = Date.now();
+    await new PermissionRequests(this.deps.store, organizationId).markAuto(request.id, { userId, at });
+    await this.noteAutoApproval({ kind: 'permission', requestId: request.id, taskId: task.id, projectId: task.projectId, organizationId,
+      userId, at, what: (await this.permissionAskOf(request, 'its agent')).grant });
+    return true;
+  }
+
+  /** Whether `userId`'s "Approve all I hold" still applies to `task` now: they opted in, the
+   *  organization allows it, and the task acts for them. Read at every request. */
+  async autoApprovalStillApplies(task: TaskRecord, userId: string, organizationId: string): Promise<boolean> {
+    return (await autoApprovesNow(this.deps.store, userId, organizationId)) && (await this.deps.store.taskPersonUserId(task.id)) === userId;
+  }
+
+  /** Keep an automatic approval: the person's list, and the audit log. No notification. */
+  async noteAutoApproval(record: AutoApproval): Promise<void> {
+    await recordAutoApproval(this.deps.store, record);
+    await this.deps.store.appendAudit({ principalId: `user:${record.userId}`, action: 'request.auto-approved',
+      scopeKey: `project:${record.projectId}`, detail: { kind: record.kind, requestId: record.requestId, taskId: record.taskId } });
   }
 
   /** Whether `caller`, a turn acting as an Authorizer, is the main agent of a task
@@ -8582,7 +8915,7 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
    * the nearest such task, else the lowest level of people that can.
    */
   private async permissionGrantors(task: TaskRecord, organizationId: string, capabilities: Capability[],
-    projectIds: string[], baseAuthorization?: AuthorizationSelection): Promise<PermissionGrantors> {
+    projectIds: string[], baseAuthorization?: AuthorizationSelection, nominated: string[] = []): Promise<PermissionGrantors> {
     const taskCaps = delegatedFromParent(task) ? (await taskAuthorityNow(this.deps.store, this.deps.authorization, task)).capabilities
       : (task.params?._authorization as { capabilities?: string[] } | undefined)?.capabilities ?? [];
     const required = projectIds.length ? [...taskCaps, ...capabilities] : capabilities;
@@ -8590,20 +8923,32 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     const authorization = this.deps.authorization;
     const tasks: PermissionGrantors['tasks'] = [];
     const seen = new Set([task.id]);
+    // A working task of the organization that holds it all throughout the scope: its agent can grant it.
+    const taskHolds = async (candidate: TaskRecord) => {
+      if (['done', 'cancelled', 'failed'].includes(candidate.lastView?.status ?? '')) return false;
+      if ((await this.deps.store.getProject(candidate.projectId))?.organizationId !== organizationId) return false;
+      const held = await taskAuthorityNow(this.deps.store, authorization, candidate);
+      const reaches = held.scope === 'organization' || held.scope === 'global' ? true
+        : scope.every((id) => (held.scope === 'projects' ? held.projectIds ?? [] : [candidate.projectId]).includes(id));
+      return reaches && required.every((capability) => allows(held.capabilities, capability));
+    };
     for (let next = delegatorOf(task); next && !seen.has(next); ) {
       seen.add(next);
       const candidate = await this.deps.store.getTask(next);
       if (!candidate) break;
       next = delegatorOf(candidate);
-      if (['done', 'cancelled', 'failed'].includes(candidate.lastView?.status ?? '')) continue;
-      if ((await this.deps.store.getProject(candidate.projectId))?.organizationId !== organizationId) continue;
-      const held = await taskAuthorityNow(this.deps.store, authorization, candidate);
-      const reaches = held.scope === 'organization' || held.scope === 'global' ? true
-        : scope.every((id) => (held.scope === 'projects' ? held.projectIds ?? [] : [candidate.projectId]).includes(id));
-      if (reaches && required.every((capability) => allows(held.capabilities, capability)))
+      if (await taskHolds(candidate))
         tasks.push({ taskId: candidate.id, ...(candidate.num ? { num: candidate.num } : {}), title: candidate.title, selector: `task:${candidate.id}` });
     }
-    if (!authorization) return { tasks, users: [], teams: [], special: [], avatars: [], ...(tasks[0] ? { default: tasks[0].selector } : {}) };
+    // The task's Authorizer field may name a task outside its chain (wiki features/task-authorizer).
+    const nominatedTasks: string[] = [];
+    for (const id of nominated) {
+      if (id === task.id) continue;
+      if (tasks.some((grantor) => grantor.taskId === id)) { nominatedTasks.push(id); continue; }
+      const candidate = await this.deps.store.getTask(id);
+      if (candidate && (await taskHolds(candidate))) nominatedTasks.push(id);
+    }
+    if (!authorization) return { tasks, users: [], teams: [], special: [], avatars: [], nominatedTasks, ...(tasks[0] ? { default: tasks[0].selector } : {}) };
     const holdsAll = async (held: (projectId: string) => Promise<Capability[]>) => {
       for (const projectId of scope) {
         const caps = await held(projectId);
@@ -8635,7 +8980,7 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     // Nobody is summoned where the project's Authorizer approves requests: it decides what it can.
     const nearest = tasks[0]?.selector
       ?? (await judgeRoute(this.deps.store, task.projectId, avatars.map((avatar) => avatar.id))) ?? summon;
-    return { tasks, users, teams, special, avatars, ...(nearest ? { default: nearest } : {}) };
+    return { tasks, users, teams, special, avatars, nominatedTasks, ...(nearest ? { default: nearest } : {}) };
   }
 
   async authorizationEscalationTargets(
@@ -8813,8 +9158,18 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
       throw new ValidationError('you already have the requested authorization');
     const eligibleUsers = new Set(targets.users.map((user) => user.id));
     const eligibleAvatars = new Set(targets.avatars.map((avatar) => avatar.id));
-    const audience = [...new Set((input.audience ?? []).map(String).map((value) => value.trim()).filter(Boolean))];
-    // No audience: the project's Authorizer when it approves requests and can grant
+    let audience = [...new Set((input.audience ?? []).map(String).map((value) => value.trim()).filter(Boolean))];
+    // No audience: the held task's Authorizer field (wiki features/task-authorizer) —
+    // those it names who can grant it all; none can, everyone who can, as before.
+    // A task's agent never decides an authorization request: a `task:` it names cannot.
+    const field = audience.length ? undefined : await this.taskAuthorizer(targetTask);
+    const nominees = field ? await authorizerNominees(this.deps.store, targetTask, field) : undefined;
+    const routed = field && nominees ? await this.routeByAuthorizer(field, nominees,
+      { users: targets.users.map((user) => user.id), tasks: [], avatars: targets.avatars.map((avatar) => avatar.id) },
+      await this.deps.store.taskPersonUserId(targetTask.id), project.organizationId) : undefined;
+    if (routed?.auto) audience = [`user:${routed.auto}`];
+    else if (routed?.route.asked.length) audience = routed.route.asked;
+    // Still none: the project's Authorizer when it approves requests and can grant
     // it all, else summon the lowest level that can, as the console offers first.
     const autonomous = audience.length ? undefined
       : await judgeRoute(this.deps.store, input.projectId, targets.avatars.map((avatar) => avatar.id));
@@ -8856,6 +9211,7 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
       ...(credentialGrants ? { credentialGrants } : {}),
       capabilities: targets.requestedCapabilities, missingCapabilities: targets.missingCapabilities,
       audience, recipients: [...recipients], avatarRecipients: [...avatarRecipients],
+      ...(routed ? { authorizerRoute: routed.route } : {}),
       reason: String(input.reason ?? '').trim() || `Grant ${input.authorization.level} authorization`
         + `${credentialNames.length ? ` with ${credentialNames.join(', ')}` : ''} to this task.`,
       requestedBy: caller.principal,
@@ -8867,6 +9223,9 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
       (await this.deps.store.patchTaskParams(input.target.taskId, { _awaitingApproval: request.id }));
       (await this.deps.store.numberTask(input.target.taskId));
     }
+    // A person's "Approve all I hold" approves it at once, as them, and tells nobody.
+    if (routed?.auto && (await this.autoApproveAuthorization(request, targetTask, routed.auto, project.organizationId)))
+      return (await service.requests()).find((candidate) => candidate.id === request.id) ?? request;
     const event = { taskId: input.target.taskId, type: 'authorization.approval-requested', ts: Date.now(), payload: {
       requestId: request.id,
       // What it grants, for the inbox and notifications, whose row already names the task.
@@ -8885,6 +9244,26 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
         { subject: { kind: 'authorization', id: request.id } });
     }
     return request;
+  }
+
+  /** Approve a held task's authorization request at once as `userId` under their
+   *  "Approve all I hold", as their click would (autoApprovePermission). Its
+   *  vault credentials too only when they hold them all; else it waits for them. */
+  private async autoApproveAuthorization(request: AuthorizationRequest, task: TaskRecord, userId: string, organizationId: string): Promise<boolean> {
+    if (!(await this.autoApprovalStillApplies(task, userId, organizationId))) return false;
+    if ((request.credentialGrants ?? []).some((grant) => grant.startsWith('use-card:'))) return false;
+    const token = await this.autoApproverToken(userId, task, organizationId);
+    if (!token) return false;
+    try {
+      await this.resolveAuthorizationRequest(token, { organizationId, requestId: request.id, action: 'approve' });
+    } catch {
+      return false;
+    } finally { await this.deps.tokens.revoke(token).catch(() => undefined); }
+    const at = Date.now();
+    await new AuthorizationRequests(this.deps.store, organizationId).markAuto(request.id, { userId, at });
+    await this.noteAutoApproval({ kind: 'authorization', requestId: request.id, taskId: task.id, projectId: task.projectId, organizationId,
+      userId, at, what: (await this.authorizationAskOf(request, task, { it: true })).question });
+    return true;
   }
 
   /** An agent that created a task waiting for approval learns of a denial at

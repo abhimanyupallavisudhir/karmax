@@ -1796,7 +1796,7 @@ export interface ActionArg {
 
 // ─── Parameter schema (SPEC §10.4) — drives task forms + settings + defaults ──
 
-export type FieldType = 'text' | 'string' | 'number' | 'boolean' | 'select' | 'list' | 'repoPath' | 'branch' | 'repoBranches' | 'agent' | 'confirmer' | 'responder' | 'computer';
+export type FieldType = 'text' | 'string' | 'number' | 'boolean' | 'select' | 'list' | 'repoPath' | 'branch' | 'repoBranches' | 'agent' | 'confirmer' | 'responder' | 'computer' | 'authorizer';
 /** Per-repository base/target branches, keyed by the repository source as the
  * project lists it. A repository without an entry (or a blank name) uses the
  * task's common base/target. */
@@ -2428,6 +2428,9 @@ export interface TaskInput {
   confirm?: ConfirmConfig;
   /** Single human or agent route for ordinary Waiting-for-input pauses. */
   responder?: ResponderConfig;
+  /** Who decides the task's requests for more (wiki features/task-authorizer): selectors,
+   *  read by the platform only (src/platform/task-authorizer.ts), never by the workflow. */
+  authorizer?: string[];
   /** A snapshot of project config, captured at creation. */
   project: ProjectConfig;
   /** Capability grant from the spawning principal. */
