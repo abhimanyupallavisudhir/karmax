@@ -111,6 +111,7 @@ describe.skipIf(!sshdAvailable)('AWS worlds (fake EC2, real sshd)', () => {
     provider = new VmWorldProvider(driver, async () => connection(aws.key), undefined, {
       socket: aws.socket, user: os.userInfo().username, home: aws.home,
       provision: { stamp, script: `echo provisioned > ${stamp}`, sudo: false },
+      bootMarker: aws.bootMarker,
       ledger: {
         kvEntries: async (prefix) => [...ledger].filter(([key]) => key.startsWith(prefix)).map(([key, value]) => ({ key, value })),
         kvSet: (key, value) => { ledger.set(key, value); },
@@ -183,6 +184,38 @@ describe.skipIf(!sshdAvailable)('AWS worlds (fake EC2, real sshd)', () => {
     expect(await woken.readFile('cache/kept.txt')).toBe('kept');
     // The run before the wake stays countable.
     expect(instance!.tags.karmaxLastRun).toMatch(/^\d+-\d+$/);
+  });
+
+  // tavya-error ad4736100ca368ad (2026-12-13): a world woken 7 s after it was
+  // parked came back on a machine whose own sshd answered, with the last boot's
+  // configuration, before its boot script had run. The agent started in /tmp,
+  // the boot script then moved /tmp onto the volume, and the turn failed with
+  // "mkdir: cannot create directory '/tmp/karmax-sessions': No such file or directory".
+  it('wakes a world only once the machine’s boot script has finished, not when sshd first answers', async () => {
+    const world = await provider.create({ taskId: 'task_boot', base: 'main', generation: 1, organizationId: 'org_a' });
+    const handle = world.handle as WorldHandle;
+    await provider.park(handle);
+    const [instance] = [...aws.instances.values()];
+    await waitFor(() => instance!.state === 'stopped');
+    aws.bootScriptMs = 1_500;
+    const woken = await provider.open(handle);
+    // Back only once this boot's script has said it finished.
+    expect(fs.readFileSync(aws.bootMarker, 'utf8')).toBe(fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8'));
+    expect(instance).toMatchObject({ state: 'running', launches: 2 });
+    expect((await woken.exec('echo', ['ok'])).stdout).toBe('ok\n');
+  });
+
+  it('treats a machine whose boot script never finishes as broken, and replaces it', async () => {
+    const world = await provider.create({ taskId: 'task_stuck', base: 'main', generation: 1, organizationId: 'org_a' });
+    const handle = world.handle as WorldHandle;
+    await provider.park(handle);
+    await waitFor(() => [...aws.instances.values()][0]!.state === 'stopped');
+    aws.bootScriptMs = 60 * 60_000; // never, within the test
+    const impatient = new VmWorldProvider(driver, async () => connection(aws.key), undefined, {
+      socket: aws.socket, user: os.userInfo().username, home: aws.home, reachableMs: 1_500, bootMarker: aws.bootMarker,
+      provision: { stamp, script: `echo provisioned > ${stamp}`, sudo: false } });
+    await expect(impatient.open(handle)).rejects.toThrow(/answered SSH but did not finish booting within 1 minute/);
+    expect(aws.requests.filter((request) => request.action === 'TerminateInstances')).toHaveLength(1);
   });
 
   it('tells a restarted process that a parked world is parked, so nothing wakes it to park it again', async () => {
