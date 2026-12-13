@@ -11,9 +11,12 @@ import { spawn } from 'node:child_process';
  * command per file.
  *
  * A listing never waits long for it: `of` answers after at most `waitMs` with
- * the dates found so far and whether the walk is complete; the walk goes on in
- * the background (holding the mirror, at most `concurrency` at once) and its
- * result is kept. Measured: diffing a 5,000-entry folder at each of 20,000
+ * the dates found so far and whether the walk is complete; on a mirror that
+ * outlives the listing the walk goes on in the background (holding the mirror,
+ * at most `concurrency` at once) and its result is kept. A scratch mirror
+ * (none outlives the listing) gets the same `waitMs`: then its walk is stopped,
+ * the dates found so far are final for that listing (`complete`, so the page
+ * does not ask again), and nothing is kept, so a later listing walks again. Measured: diffing a 5,000-entry folder at each of 20,000
  * commits takes git ~5 s, which no listing should wait for (GitHub loads its
  * "last commit" column the same way, after the names).
  *
@@ -43,7 +46,7 @@ export const GIT_TIMES_DEFAULTS: Required<GitTimesOptions> = { maxCommits: 50_00
 /** Where a walk reads: a mirror, and (for one that outlives the listing) a hold on it while it does. */
 export interface WalkSource {
   mirror: string;
-  /** Keeps the mirror from eviction until released; none = the walk cannot outlive the listing, so it is waited for. */
+  /** Keeps the mirror from eviction until released; none = the walk cannot outlive the listing, so it is stopped at `waitMs`. */
   hold?: () => Promise<(() => void) | undefined>;
 }
 
@@ -54,7 +57,11 @@ export interface FolderTimes {
   complete: boolean;
 }
 
-interface Walk { times: Map<string, number>; settled: Promise<void>; finished: boolean; names: number }
+interface Walk {
+  times: Map<string, number>; settled: Promise<void>; finished: boolean; names: number;
+  /** Stops a walk on a scratch mirror and drops it from the cache (its dates are partial). */
+  cut?: () => void;
+}
 
 export class GitTimes {
   /** Walks started (cache misses), for tests and measurements. */
@@ -78,13 +85,13 @@ export class GitTimes {
     let walk = this.cache.get(key);
     if (walk) { this.cache.delete(key); this.cache.set(key, walk); }
     else walk = this.start(key, source, commit, dir, names);
-    // A walk that cannot outlive this listing (a scratch mirror) is waited for, within its own budget.
-    const hold = source.hold ? this.options.waitMs : this.options.budgetMs;
     if (!walk.finished) {
       let timer: NodeJS.Timeout | undefined;
-      await Promise.race([walk.settled, new Promise<void>((resolve) => { timer = setTimeout(resolve, hold); })]);
+      await Promise.race([walk.settled, new Promise<void>((resolve) => { timer = setTimeout(resolve, this.options.waitMs); })]);
       clearTimeout(timer);
     }
+    // A walk that cannot outlive this listing (a scratch mirror) ends with it: what it found is all there is.
+    if (!walk.finished && walk.cut) { walk.cut(); return { times: new Map(walk.times), complete: true }; }
     return { times: new Map(walk.times), complete: walk.finished };
   }
 
@@ -95,13 +102,15 @@ export class GitTimes {
     const cacheable = names.length <= this.options.maxNames;
     if (cacheable) this.keep(key, walk);
     const forget = () => { if (this.cache.get(key) === walk) { this.cache.delete(key); this.held -= walk.names; } };
+    const stop = new AbortController();
+    if (!source.hold) walk.cut = () => { forget(); stop.abort(); };
     walk.settled = (async () => {
       // The hold is taken now, while the listing still holds the mirror, so it cannot be evicted in between.
       const release = source.hold ? await source.hold() : undefined;
       if (source.hold && !release) { forget(); return; }
       try {
         await this.slot();
-        try { await walkHistory(source.mirror, commit, dir, wanted, walk.times, this.options); }
+        try { if (!stop.signal.aborted) await walkHistory(source.mirror, commit, dir, wanted, walk.times, this.options, stop.signal); }
         finally { this.release(); }
       } catch { forget(); }
       finally { release?.(); }
@@ -136,7 +145,7 @@ export const GIT_TIMES = new GitTimes();
 
 /** Fill `found` (entry → time) from one `git log` of `dir`'s history, newest first. */
 function walkHistory(mirror: string, commit: string, dir: string, wanted: Set<string>, found: Map<string, number>,
-  options: Required<GitTimesOptions>): Promise<void> {
+  options: Required<GitTimesOptions>, signal: AbortSignal): Promise<void> {
   if (!wanted.size) return Promise.resolve();
   const prefix = dir ? `${dir}/` : '';
   return new Promise((resolve, reject) => {
@@ -153,6 +162,7 @@ function walkHistory(mirror: string, commit: string, dir: string, wanted: Set<st
       resolve();
     };
     const timer = setTimeout(stop, options.budgetMs);
+    signal.addEventListener('abort', stop, { once: true });
     child.stdout.setEncoding('utf8');
     child.stdout.on('data', (chunk: string) => {
       if (stopped) return;
