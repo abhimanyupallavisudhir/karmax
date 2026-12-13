@@ -6206,3 +6206,22 @@ a.att-ex:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; 
 .recipient-chip:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .recipient-chip:disabled { cursor: default; opacity: .55; }
 .recipient-chip .rc-caret { font-size: 10px; opacity: .7; }
+
+/* ── Authorizer field (wiki features/task-authorizer): chips and a small + picker ── */
+.authorizer-field { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; min-height: 30px; padding: 3px 4px; border: 1px solid var(--line); border-radius: var(--radius, 8px); background: var(--bg-input, var(--bg)); }
+.authorizer-field .az-chips { display: contents; }
+.az-chip { display: inline-flex; align-items: center; gap: 2px; max-width: 100%; padding: 1px 2px 1px 8px; border-radius: 999px; background: var(--accent-weak); color: var(--accent); font-size: var(--fs-12); line-height: 20px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.az-chip .az-auto { margin-left: 2px; color: var(--warn, #b26a00); cursor: help; }
+.az-x { width: 18px; height: 18px; padding: 0; border: 0; border-radius: 50%; background: transparent; color: inherit; font-size: var(--fs-14); line-height: 1; cursor: pointer; opacity: .7; }
+.az-x:hover, .az-x:focus-visible { opacity: 1; background: color-mix(in srgb, var(--accent) 16%, transparent); }
+.authorizer-field .az-add { flex: 1 1 60px; min-width: 60px; }
+.authorizer-field .az-input { width: 100%; min-width: 0; border: 0; background: transparent; padding: 2px 4px; font-size: var(--fs-13, 13px); outline: none; }
+.authorizer-field .az-add .combo-caret { border: 0; background: transparent; }
+.pf-frozen .authorizer-field { background: transparent; }
+/* "Approve all I hold": a toggle with a short red mark. */
+.dangerous-mark { color: var(--danger, #c62828); font-size: var(--fs-12); font-weight: 600; margin-left: 6px; }
+.auto-approvals { margin-top: 6px; }
+.auto-approvals .aa-row { display: flex; align-items: center; gap: 8px; padding: 4px 0; border-top: 1px solid var(--line); font-size: var(--fs-13, 13px); }
+.auto-approvals .aa-row .aa-what { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.auto-approvals .aa-row.revoked .aa-what { text-decoration: line-through; color: var(--ink-3); }
+.az-route { font-size: var(--fs-12); color: var(--ink-3); }

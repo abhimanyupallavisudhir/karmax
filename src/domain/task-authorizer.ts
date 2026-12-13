@@ -87,7 +87,7 @@ export interface AuthorizerRoute {
   /** Its Authorizers who could not grant it (principals), for the card's tip. */
   unable?: string[];
   /** Approved at once under this person's "Approve all I hold". */
-  auto?: { userId: string; at: number };
+  auto?: { userId: string; at: number; /** Taken back since (POST /api/auto-approvals/:id/revoke). */ revoked?: { by: string; at: number } };
 }
 
 /** The kinds of request "Approve all I hold" may approve. Spend, a person's

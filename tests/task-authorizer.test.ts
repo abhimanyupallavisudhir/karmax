@@ -137,7 +137,7 @@ describe.each(storeBackends)('task Authorizer ($name)', ({ open }) => {
     const f = await fixture();
     const task = await f.started('dev', ['user:dev', 'user:maint', 'user:owner']);
     const asked = await f.api.requestPermission(await f.agent(task.id, 'dev'), { capabilities: ['review:approve'], reason: 'Approve' });
-    expect(asked.audience.sort()).toEqual(['user:maint', 'user:owner']);
+    expect(asked.audience!.sort()).toEqual(['user:maint', 'user:owner']);
   });
 
   it('"Approve all I hold" approves at once for a task acting for the person, quietly, recorded as theirs, and revocable', async () => {

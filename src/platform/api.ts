@@ -3494,6 +3494,10 @@ export class KarmaxApi {
         await this.recordDelegationWithdrawn(task, { principal: by, at }, revoked, disarmed);
       }
     }
+    // The request's card says so too.
+    const revokedMark = { userId: record.userId, at: record.at, revoked: { by, at: Date.now() } };
+    if (record.kind === 'authorization') await new AuthorizationRequests(this.deps.store, record.organizationId).markAuto(requestId, revokedMark);
+    if (record.kind === 'credential') await new VaultItems(this.deps.store, this.deps.broker, undefined, record.organizationId).markAuto(requestId, revokedMark);
     const next = await markAutoApprovalRevoked(this.deps.store, record, by);
     await this.deps.store.appendAudit({ principalId: by, action: 'request.auto-approval-revoked', scopeKey: `project:${record.projectId}`,
       detail: { kind: record.kind, requestId, taskId: record.taskId } });

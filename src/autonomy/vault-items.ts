@@ -1750,7 +1750,7 @@ export class VaultItems {
   }
 
   /** Record that a request was approved at once under a person's "Approve all I hold". */
-  async markAuto(requestId: string, auto: { userId: string; at: number }): Promise<void> {
+  async markAuto(requestId: string, auto: NonNullable<import('../domain/task-authorizer.js').AuthorizerRoute['auto']>): Promise<void> {
     return this.store.transaction(async () => {
       await this.lockVault();
       const all = (await this.requests());

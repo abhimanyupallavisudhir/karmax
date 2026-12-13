@@ -108,7 +108,7 @@ export class AuthorizationRequests {
   }
 
   /** Record that a request was approved at once under a person's "Approve all I hold". */
-  async markAuto(id: string, auto: { userId: string; at: number }): Promise<void> {
+  async markAuto(id: string, auto: NonNullable<AuthorizerRoute['auto']>): Promise<void> {
     return this.store.transaction(async () => {
       await this.locked();
       const all = await this.requests();

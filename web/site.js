@@ -211,6 +211,7 @@
     ]],
     ['Who decides', [
       ['responder', 'Responder', 'Answers when a task’s agent asks something. You by default, or an agent. A sub-task’s parent answers for it.'],
+      ['task-authorizer', 'A task’s Authorizer', 'Who approves a task’s requests for more access, credentials or money: its creator by default, or people, teams or agents you name. If they can’t grant something, everyone who can is asked.', 'params.authorizer, Approve all I hold'],
       ['review', 'Review', 'Checks a task’s work before it lands: people or agents (Reviewers), one step after another. Confirm lands it; a message sends it back.', 'Review route, confirm (API, CLI)'],
       ['request', 'Request', 'An agent asks to use something it wasn’t given: a password, an app, a permission or money. Whoever owns it decides.', 'approval'],
       ['escalation', 'Escalation', 'A task asks named people for something only a person can give: an approval, a secret, a real-world action.', 'escalate_to_human'],
