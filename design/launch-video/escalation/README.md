@@ -1,4 +1,4 @@
-# Launch film — the narrated escalation cut (Version B, December 2026, 1:32, dark; landscape and portrait)
+# Launch film — the narrated escalation cut (Version B, December 2026, 1:33, dark; landscape and portrait)
 
 `../ESCALATION-BRIEF.md`'s film: "Congratulations, you just built tavya.io". It starts from the simplest
 premise (give an AI a computer and a browser) and climbs eight steps, each one a wall that existing
@@ -13,7 +13,7 @@ from the same clone. 60 fps, 1920×1080 and 1080×1350.
 | 1 | "Give an AI a computer and a browser… babysitting Claude Code all day." | Cartoon: a tired developer holding a laptop lid open; he nods off and jerks awake. "Give an AI *a computer.*" → "Don't *babysit it* all day." |
 | 2 | "…cloud computers, in parallel — like Claude Code on the web, Codex, Devin, Cursor, or Paperclip." | Five cloud computers are up as the step lands; each logo lights just before its name. |
 | 3 | "…stop at code. You've got .env secrets, huge datasets and databases, and videos… like Google Drive…" | Files: the .env's secrets in place, the versioned data mounts, then the Drive's photos and the agent that sorted them. |
-| 4 | "…logins, and money… a password vault agents use without seeing, their own inbox, and a card…" | The vault's Blind use / Agent sees columns; "Use flights/united without seeing it?" → Allow for this task; the mailbox and the card within budget. |
+| 4 | "…logins, and money… a password vault agents use without seeing, their own inbox for receiving confirmation emails, and a card…" | The vault's Blind use / Agent sees columns; "Use flights/united without seeing it?" → Allow for this task; the check_agent_mail result highlighted on “receiving confirmation emails,” then the booking within budget. |
 | 5 | "…half the internet blocks cloud servers… a residential relay…" | A 403 for datacenter IPs; on "build", the desktop app's **Route agents' browsing through this computer**, switched on at "residential"; on "routing", Profile → My computer online; from "own", the page opens ("You're in") and holds. |
 | 6 | "…stuck creating and reviewing tasks… Wait — agents can do that too…" | tavya's own task list; `message_agent`, the follow-up that waits on another task, "Approved by the Authorizer". |
 | 7 | "Every model has quirks. Some are a little too eager to please… and some are a bit… well, Reddit." | Cartoons in the same room: Gemini ("Absolutely! Brilliant point!!") and Claude ("Well, actually…"), each sheepish in the beat after; then the model picker and the cross-model review. |
@@ -32,11 +32,11 @@ It stays off on the proof grid, which has its own gold domain headline.
 ./inputs.sh && bash ../workspace/build.sh
 (cd ../../.. && python3 design/launch-video/workspace/shipped.py origin/master)
 bash capture.sh /tmp/demo/ws-assets                    # every console screen (~8 min); args 2/3 re-shoot some
-PAPER=/tmp/demo/src/so-arena.pdf bash ../workspace/extras.sh /tmp/demo/ws-assets
+node pramana.cjs /tmp/demo/ws-assets                  # public homepage, chapter 1.1 and Lab
 ./make.sh out.mp4 --workers 6                          # landscape (~45 min on 8 CPU); --stills 6,30 for frames
 ./make.sh portrait.mp4 --portrait --workers 6          # portrait (1080×1350)
-GAIN_DB=0.12 VKBPS=680 X264=aq-mode=3 bash ../workspace/web.sh out.mp4 ../../../web/media/tavya-launch                 # the landing's encode + poster
-GAIN_DB=0.12 VKBPS=680 X264=aq-mode=3 bash ../workspace/web.sh portrait.mp4 ../../../web/media/tavya-launch-portrait
+GAIN_DB=0.13 VKBPS=670 X264=aq-mode=3 bash ../workspace/web.sh out.mp4 ../../../web/media/tavya-launch                 # the landing's encode + poster
+GAIN_DB=0.13 VKBPS=670 X264=aq-mode=3 bash ../workspace/web.sh portrait.mp4 ../../../web/media/tavya-launch-portrait
 ../workspace/contact.sh out.mp4 sheet.png 2.5          # a frame every 2.5 s
 ../workspace/ocr-sweep.py out.mp4 0.25 4 --render out.render.json   # nothing banned on screen; the Pramāṇa credit only on its slide
 ```
@@ -45,6 +45,15 @@ GAIN_DB=0.12 VKBPS=680 X264=aq-mode=3 bash ../workspace/web.sh portrait.mp4 ../.
 cuts, the sound cues, the swells and the OCR allow-window), `mix.py` (the sound) and muxes the result.
 The master uses lossless ALAC to avoid encoding the voice twice before web delivery.
 It also writes `out.audio.json`: loudness, true peak, how far the score sits under the voice, and the beats.
+
+### Pramāṇa tile
+
+The [homepage](https://indike.org/pramana/), [Arthaśāstra 1.1](https://indike.org/pramana/in.niti.artha.kautilya.1.1)
+and [Lab](https://indike.org/pramana/lab) each get a third of the five-second grid.
+The chapter shows transliterated Sanskrit and its date. For Lab, the capture script
+groups the default word and text counts by century from 2000 BCE to 1000 CE.
+It compacts the controls and hides unused options so both live charts and their axes
+fit. The grid and credit stay in place during the 160 ms dissolves.
 
 ## The voice and score
 

@@ -1,6 +1,6 @@
 #!/bin/bash
 # Renders the escalation cut: frames → H.264 (60 fps), the narration with the score ducked under it
-# and the UI accents (mix.py), muxed. Screens and cartoons: ASSETS (capture.sh, extras.sh, prep.sh).
+# and the UI accents (mix.py), muxed. Screens and cartoons: ASSETS (capture.sh, pramana.cjs, prep.sh).
 # Usage: make.sh OUT.mp4 [render.cjs options: --portrait, --workers n, --stills t1,t2]
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd); out=$(realpath -m "$1"); shift || true
