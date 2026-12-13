@@ -1,13 +1,21 @@
 # Version B · tavya.io listening notes
 
-**ElevenLabs eleven-v4 · Chris.** The domain starts at 79.72 s. I hear “TUV-yuh dot
+**ElevenLabs eleven-v4 · Chris.** The domain starts at 81.14 s. I hear “TUV-yuh dot
 eye-oh” as a single name, with the short vowel in “love” and a quick glide into the
 second syllable. The music stays low until the last “work.” The proof grid and end
 card have no narration.
 
+## Step 4
+
+Chris reads the full line in a single new take. I heard a clean break after
+“seeing” and a little lift on “confirmation emails.” In the mix the click lands on
+“seeing,” leaving the email phrase clear. The inbox opens at 31.08 s. The outline
+starts to appear at 32.08 s, 120 ms before “receiving,” and holds through “emails.”
+At 34.20 s the focus shifts to the card. The final “budget” clears the next cut.
+
 ## Domain comparison
 
-The attached domain-compare.mp3 presents four unedited takes in this order.
+The original pronunciation comparison used these four takes. The last one remains in this cut.
 
 | Prompt fragment | Listening notes |
 |---|---|
@@ -26,7 +34,7 @@ On both the chosen take and the mixed line, wav2vec2
 /tʌviɐ/ on the first three. Whisper small.en spelled the name “Tovya.io” on
 the mix and recognized the rest of the sentence. It also transcribed the updated
 Step 8 line, including “and your project runs autonomously.” The last word starts
-at 69.34 s. Its final syllables clear the next line about shared memory.
+at 70.82 s. Its final syllables clear the next line about shared memory.
 
 ## Original voice selection
 
@@ -67,8 +75,8 @@ the two character reactions get 350 and 450 ms, and the breath before the reveal
 I checked the edited narration and the complete mix by ear. The five logo pops stay
 behind the names, the relay click is short, and “well, Reddit” has space to land.
 The new melody enters after “work.” The stereo master measured −14.03 LUFS integrated
-and −2.77 dBTP with 4× oversampling. Mean line loudness before mastering was −16.1 LUFS
-for the voice and −35.8 LUFS for the folded-down score, a 19.7 dB difference.
+and −2.78 dBTP with 4× oversampling. Mean line loudness before mastering was −16.1 LUFS
+for the voice and −35.7 LUFS for the folded-down score, a 19.6 dB difference.
 
 | Picture | Start (s) |
 |---|---:|
@@ -76,41 +84,33 @@ for the voice and −35.8 LUFS for the folded-down score, a 19.7 dB difference.
 | Cloud computers | 7.274 |
 | Files | 14.537 |
 | Vault | 25.163 |
-| Relay | 34.069 |
-| Agents managing tasks | 41.243 |
-| Model quirks | 52.318 |
-| Cross-review | 60.285 |
-| Triggers | 62.856 |
-| Payoff | 77.798 |
-| Four proofs | 83.578 |
-| End card begins dissolving in | 88.578 |
-| End card fully visible | 88.898 |
-| End | 91.678 |
+| Relay | 35.552 |
+| Agents managing tasks | 42.726 |
+| Model quirks | 53.801 |
+| Cross-review | 61.768 |
+| Triggers | 64.339 |
+| Payoff | 79.281 |
+| Four proofs | 85.061 |
+| End card begins dissolving in | 90.061 |
+| End card fully visible | 90.381 |
+| End | 93.161 |
 
 ## Delivery checks
 
-The intermediate master uses lossless ALAC. On this mix two successive AAC encodes
-pushed “eye-oh” to −0.17 dBTP. Encoding once at 96 kb/s with 0.12 dB gain preserved
-the articulation and kept the peak below the delivery limit.
+The master keeps the stereo track lossless in ALAC. The web copies encode it
+once to 96 kb/s AAC with 0.13 dB gain. The public credit window runs from
+85.061 s through the dissolve ending at 90.381 s. The homepage gives way to
+the chapter at 86.728 s and the charts at 88.394 s.
 
-The corner mark stays 34 px from the top and 52 px from the right in landscape,
-38 px and 44 px in portrait. Across all 4,673 frames of its appearance in each
-layout, the closest visible header, browser, cartoon or speech bubble was 80 px
-away in landscape and 54 px away in portrait. It fades out with Step 8.
-The credit window runs from 83.578 s through the dissolve ending at 88.898 s.
+Both web cuts contain 5,590 frames at 60 fps. I listened to the complete decoded
+mix and verified that the AAC streams match byte for byte. The new inbox phrase
+is clear over the score, with a short pause before “and a card.”
 
-Both web films have 5,501 frames at 60 fps. I listened through the final AAC audio.
-The two streams are byte-identical and both measure **−14.00 LUFS integrated and
-−1.71 dBTP**. The domain is clear above the score, and the music carries the last
-eight seconds without another spoken line.
+| Web cut | Bytes | SSIM vs. master | Integrated LUFS | True peak (dBTP) | Banned hits / OCR samples |
+|---|---:|---:|---:|---:|---:|
+| 1920×1080 | 9,247,929 | 0.991810 | −14.00 | −1.73 | 0 / 373 |
+| 1080×1350 | 9,225,994 | 0.990416 | −14.00 | −1.73 | 0 / 373 |
 
-| Web copy | Bytes | SSIM vs master | OCR every 250 ms |
-|---|---:|---:|---:|
-| 1920 × 1080 | 9,237,156 | 0.991773 | 367 samples, 0 banned hits |
-| 1080 × 1350 | 9,197,498 | 0.990362 | 367 samples, 0 banned hits |
-
-The first comparison paired adjacent frames after small rounding errors accumulated
-at the master’s segment boundaries. I rejoined the original segments using their
-exact frame counts, without re-encoding. FFmpeg’s standard SSIM comparison then
-matched the frame-by-frame comparison to six decimal places in both layouts.
-The web copies already had exact 60 fps timestamps and stayed unchanged.
+OCR sampled both MP4s every 0.25 s. Only the public Pramāṇa credit was
+allowed in the grid window. I checked the three tile views at 85.90, 87.56
+and 89.23 s and the highlighted confirmation at 32.70 s in both encodes.

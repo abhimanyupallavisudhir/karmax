@@ -23,7 +23,7 @@ LINES = [
     ('L05', "You've got dot-env secrets, huge datasets and databases, and videos.", 0.10),
     ('L06', "So you make it like Google Drive — except agents run straight on it.", 0.16),
     ('L07', "But real work needs logins, and money.", 0.10),
-    ('L08', "So you add a password vault agents use without seeing, their own inbox, and a card with a hard budget.", 0.16),
+    ('L08', "So you add a password vault agents use without seeing, their own inbox for receiving confirmation emails, and a card with a hard budget.", 0.16),
     ('L09', "But half the internet blocks cloud servers.", 0.10),
     ('L10', "So you build a residential relay, routing agents right through your own computer's IP.", 0.16),
     ('L11', "Great. Except now you're stuck creating and reviewing tasks all day.", 0.10),

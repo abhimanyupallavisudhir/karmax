@@ -1,5 +1,5 @@
 #!/bin/bash
-# The escalation cut's own inputs beside the console screens in ASSETS (capture.sh, ../workspace/extras.sh):
+# The escalation cut's own inputs beside the console screens in ASSETS (capture.sh, pramana.cjs):
 # the narration (narration.py → esc/narration.{wav,json}), the cartoons as frame sequences (24 fps JPEG,
 # so seek(t) shows an exact frame), the cartoon stills, the logos, the brand mark.
 # Usage: prep.sh [ASSETS=/tmp/demo/ws-assets]
