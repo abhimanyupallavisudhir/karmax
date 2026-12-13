@@ -25073,7 +25073,7 @@ function filesView(proj) {
       ${filesFilterButtonHtml()}${filesLayoutHtml(filesLayoutFor(proj.id, filePath))}${storageMeterSlotHtml(proj.organizationId)}` })}
     <div class="files-body" id="files-body"><div class="files-status" role="status" aria-busy="true">Loading…</div></div>
     ${filesTermPanelHtml()}
-    ${!parts.length && !view ? artifactGalleryShellHtml() : ''}
+    ${!parts.length && !view ? filesRecentShellHtml() + artifactGalleryShellHtml() : ''}
   </div>`;
 }
 
@@ -25104,7 +25104,7 @@ function orgFilesView() {
   return `<div class="files-page" id="files-page" data-scope="org" data-project="" data-path="" data-view="">
     ${ORG_FILES_TITLE}${filesBarHtml({ pid: null, view: '', crumbs: `<nav class="files-crumbs" aria-label="Path"><a class="files-crumb files-crumb-root" data-spa href="${esc(orgFilesRoute())}" aria-current="page">${esc(orgSlug(org))}</a></nav>`, tools: `${filesFilterButtonHtml(false)}${storageMeterSlotHtml(org?.id)}` })}
     <div class="files-body" id="files-body"></div>
-    ${artifactGalleryShellHtml()}
+    ${filesRecentShellHtml()}${artifactGalleryShellHtml()}
   </div>`;
 }
 
@@ -25135,11 +25135,14 @@ function wireOrgFilesView() {
       onSort: (key) => { chooseFilesSort(key); draw(filesFocusedRow()?.dataset.name ?? null, key); },
     });
     if (filesKeyState.filter?.place === filesFocusPlace('')) openFilesFilter({ focus: false });
+    showFilesJump();
     filesRoveInto(body);
     if (focusSort) $(`#files-body [data-sort="${focusSort}"]`)?.focus();
   };
+  if (filesKeyState.jump?.place !== filesFocusPlace('')) filesKeyState.jump = null;
   draw(S.filesFrom);
   loadArtifactGallery({ organizationId: S.organizationId });
+  loadFilesRecent({ organizationId: S.organizationId });
   loadStorageMeter(S.organizationId).then((usage) => {
     if (!usage || S.tab !== 'orgfiles' || S.filesProjectId || !$('#files-body')) return;
     node.entries = sized(usage);
@@ -25228,9 +25231,8 @@ function installFilesKeys() {
   if (installFilesKeys.done) return;
   installFilesKeys.done = true;
   document.addEventListener('focusin', rememberFilesFocus);
-  document.addEventListener('keydown', filesPendingKey, { capture: true });
-  document.addEventListener('pointerdown', filesPendingKey, { capture: true });
-  document.addEventListener('focusin', filesPendingKey, { capture: true });
+  document.addEventListener('pointerdown', filesJumpLeave, { capture: true });
+  document.addEventListener('focusout', filesJumpLeave, { capture: true });
 }
 
 async function wireFilesView(proj) {
@@ -25249,6 +25251,7 @@ async function wireFilesView(proj) {
   const tab = S.tab;
   const shows = () => filesPageShows(pid, filePath) && S.tab === tab;
   if ($('#files-artifacts')) loadArtifactGallery({ projectId: pid });
+  if ($('#files-recent')) loadFilesRecent({ projectId: pid });
   loadStorageMeter(proj.organizationId, pid);
   // Whether you may share here: asked once per project, then the button shows.
   const sharing = filesState().sharing;
@@ -25278,6 +25281,8 @@ async function wireFilesView(proj) {
   }
   if (!shows()) return;
   S.filesNode = node;
+  // A name typed in a folder ends when you open something (or go elsewhere).
+  if (filesKeyState.jump?.place !== filesFocusPlace(node.path)) filesKeyState.jump = null;
   learnFilesWiki(pid, node);
   labelFilesCrumbs(pid);
   syncDocumentTitle();
@@ -25297,6 +25302,7 @@ async function wireFilesView(proj) {
     drawFilesListing(pid, node, from, shows);
     wireFileManager(pid, node);
     paintOfflineState();
+    paintFilesBookmarks();
     fillFilesDates(pid, node, shows);
     return;
   }
@@ -25311,7 +25317,8 @@ async function wireFilesView(proj) {
   });
   wireFileManager(pid, node);
   paintOfflineState();
-  if (node.kind === 'file') cacheOpenedFile(pid, node);
+  paintFilesBookmarks();
+  if (node.kind === 'file') { cacheOpenedFile(pid, node); noteFileOpened(pid, node); }
 }
 
 // ── Files: columns, sort and views (wiki features/project-files § Columns, sort and views) ──
@@ -25386,6 +25393,7 @@ function drawFilesListing(pid, node, from = null, shows = () => true) {
   });
   // A filter typed here stays through a re-draw.
   if (filesKeyState.filter?.place === filesFocusPlace(node.path)) openFilesFilter({ focus: false });
+  showFilesJump();
   filesRoveInto(body);
 }
 // The list's one tab stop after a draw: the focused row, else the first that shows.
@@ -25400,6 +25408,7 @@ function redrawFilesListing(pid, node, focusSort = null) {
   wireFilesRows(node);
   paintFilesSelection();
   paintOfflineState();
+  paintFilesBookmarks();
   if (focusSort) $(`#files-body [data-sort="${focusSort}"]`)?.focus();
 }
 // A long Git history's dates come after the names (node.modifiedPending): ask
@@ -26103,6 +26112,7 @@ function filesItemMenu(pid) {
     '-',
     { label: 'Rename', keys: commandKeys('files.rename'), disabled: !writable || mounted || targets.length !== 1, run: () => renameFilesTarget(pid) },
     { label: 'Delete', keys: commandKeys('files.delete'), disabled: !writable || mounted, run: () => deleteFilesTargets(pid) },
+    ...filesBookmarkItem(pid),
     ...offlineMenuItems(pid),
   ];
 }
@@ -26204,11 +26214,10 @@ function wireFilesRows() {
 // ── Files: the keyboard (wiki features/project-files § Keyboard) ──
 // Every key is a registry command (HOST_COMMANDS `files.*`, and the moves in
 // allCommands' grammar), so the ? panel, the chord hints and the tooltips name
-// it. Typing a name in a folder jumps to it (filesTypeAhead, before dispatch):
-// a key that starts no name keeps its shortcut, Shift+letters always do.
-const FILES_TYPEAHEAD_MS = 1000;
+// it. Typing a name in the list jumps to it (filesTypeAhead, before dispatch).
 const FILES_FOCUS_KEPT = 300;
-const filesKeyState = { typed: '', at: 0, focus: new Map(), next: null, filter: null, jump: null, pending: null, roving: null };
+// jump: the name typed in the list ({ place, name }); toArtifacts: g a is on its way there.
+const filesKeyState = { focus: new Map(), next: null, filter: null, jump: null, toArtifacts: null, erasing: false, roving: null };
 
 // Not while typing, in a dialog, a menu or the terminal.
 function filesKeyTarget(el) {
@@ -26310,71 +26319,73 @@ function typeAheadPick(names, query) {
 // What a row is called where a person sees it ("Wiki" for the wiki's folder).
 const filesRowLabel = (row) => row.dataset.label || row.dataset.name;
 // Typing in the file list (a row has the focus): true when the key was taken.
-// The rule depends only on what was just typed, never on the folder's names
-// (CEO 2026-12-11): every printable key but / and ? types a name, even one no
-// name starts with (nothing moves); Space and a Shift+letter that start a run
-// are commands, and inside a run they type on ("my Thesis"). A Shift+letter
-// command waits out the run's pause first: typing on in that second makes it
-// the first letter of a name ("Thesis⏎" opens thesis.pdf and starts nothing).
+// Owner 2026-12-12: a typed name has no timeout. It shows in a chip at the top
+// of the list ("Jump: rep") and stays until Esc, a click, the focus leaving the
+// list or another folder. The rule depends only on whether a name shows, never
+// on the folder's names: with none, lowercase letters, digits and punctuation
+// start one, while Shift+letters and Space are commands at once; with one,
+// every printable key but / and ? types on (Shift+T is a T), Backspace edits
+// it, ↑ ↓ ↵ act on the row and keep it. Shift+Space always selects.
 function filesTypeAhead(e) {
   if (isBareModifier(e.key)) return false;
-  if (e.metaKey || e.ctrlKey || e.altKey || e.key.length !== 1 || CHORD.pending.length || !filesFocusedRow() || !filesKeysHere()) {
-    filesKeyState.typed = '';
+  const name = filesJumpName();
+  if (e.key === 'Backspace' && !e.metaKey && !e.ctrlKey && !e.altKey && filesFocusedRow() && filesKeysHere()) {
+    if (name) { e.preventDefault(); filesKeyState.erasing = true; filesTypeName(name.slice(0, -1)); return true; }
+    // Held down past the name's last letter: never on up a folder.
+    if (e.repeat && filesKeyState.erasing) { e.preventDefault(); return true; }
+    filesKeyState.erasing = false;
     return false;
   }
-  // The pause is between key presses (the event's own time), not between their handling: a slow frame must not split a name.
-  const now = e.timeStamp || performance.now();
-  const going = !!filesKeyState.typed && now - filesKeyState.at < FILES_TYPEAHEAD_MS;
-  if (e.key === '/' || e.key === '?') { filesKeyState.typed = ''; return false; }
-  if (!going && e.key === ' ') return false;
-  const command = !going && /\p{Lu}/u.test(e.key) ? filesShiftCommand(e) : null;
+  filesKeyState.erasing = false;
+  if (e.metaKey || e.ctrlKey || e.altKey || e.key.length !== 1 || CHORD.pending.length || !filesFocusedRow() || !filesKeysHere()) return false;
+  if (e.key === '/' || e.key === '?') return false;
+  if (e.key === ' ' && (e.shiftKey || !name)) return false;
+  if (!name && /\p{Lu}/u.test(e.key)) return false;
   e.preventDefault();
-  if (command) {
-    filesKeyState.typed = '';
-    const row = filesFocusedRow().dataset.name;
-    filesKeyState.pending = { key: e.key, at: now, row, command, timer: setTimeout(() => filesRunPending(command), FILES_TYPEAHEAD_MS) };
-    return true;
-  }
-  filesTypeName(`${going ? filesKeyState.typed : ''}${e.key}`, now);
+  filesTypeName(name + e.key);
   return true;
 }
-function filesTypeName(query, now, fallback = null) {
-  filesKeyState.typed = query;
-  filesKeyState.at = now;
-  const rows = filesRows();
-  const at = typeAheadPick(rows.map(filesRowLabel), query);
-  const row = at >= 0 ? rows[at] : rows.find((r) => r.dataset.name === fallback);
-  if (row) filesFocusLink(row.querySelector('.files-link'));
+// The name shown in this folder ('' for none).
+function filesJumpName() {
+  const jump = filesKeyState.jump;
+  return jump && jump.place === filesFocusPlace() ? jump.name : '';
 }
-// The command a Shift+letter takes here (New file, New folder, Upload, New task, Ask…), if any.
-function filesShiftCommand(e) {
-  return allCommands().find((c) => c.available && !c.native && c.id !== 'nav.close' && c.keys?.length === 1 && stepMatches(c.keys[0], e)) || null;
+// Show `query` and go to the first row it starts (nothing moves when none does).
+function filesTypeName(query) {
+  filesKeyState.jump = query ? { place: filesFocusPlace(), name: query } : null;
+  let at = 0;
+  if (query) {
+    const rows = filesRows();
+    at = typeAheadPick(rows.map(filesRowLabel), query);
+    if (at >= 0) filesFocusLink(rows[at].querySelector('.files-link'));
+  }
+  // The chip changes after the move: changed before it, the move's scroll would lay out a huge folder again.
+  showFilesJump();
+  $('#files-jump')?.classList.toggle('miss', at < 0);
 }
-function filesRunPending(command) {
-  filesKeyState.pending = null;
-  const now = allCommands().find((c) => c.id === command.id);
-  if (now && !now.available) return;
-  echoKeys(fmtKeys(command.keybinding), command.title);
-  (now || command).run();
+function clearFilesJump() {
+  if (!filesKeyState.jump) return;
+  filesKeyState.jump = null;
+  showFilesJump();
 }
-// The key after a Shift+letter that waits (a capture listener: it comes first).
-// Typed on within the pause: a name. Esc, a click or another key: the command is dropped.
-function filesPendingKey(e) {
-  const p = filesKeyState.pending;
-  if (!p || (e.type === 'keydown' && isBareModifier(e.key))) return;
-  // Focus moving within the list keeps it; anywhere else drops it.
-  if (e.type === 'focusin' && e.target?.closest?.('#files-body')) return;
-  clearTimeout(p.timer);
-  filesKeyState.pending = null;
-  if (e.type !== 'keydown') return;
-  const now = e.timeStamp || performance.now();
-  const typing = e.key.length === 1 && e.key !== '/' && e.key !== '?' && !e.metaKey && !e.ctrlKey && !e.altKey;
-  // Its pause was over (the timer was late): the command stands, and this key does what it does.
-  if (now - p.at >= FILES_TYPEAHEAD_MS) return filesRunPending(p.command);
-  if (!(typing || e.key === 'Escape')) return;
-  e.preventDefault();
-  e.stopImmediatePropagation();
-  if (typing) filesTypeName(p.key + e.key, now, p.row);
+// The chip at the top of the list: kept through a re-draw of the same folder.
+function showFilesJump() {
+  const name = filesJumpName();
+  let chip = $('#files-jump');
+  if (!name) { chip?.parentElement?.remove(); return; }
+  if (!chip) {
+    const body = $('#files-body');
+    if (!body) return;
+    body.insertAdjacentHTML('beforebegin', `<div class="files-jump-pin"><div class="files-jump" id="files-jump" role="status" title="Esc clears"><span class="files-jump-k">Jump:</span> <span class="files-jump-q"></span></div></div>`);
+    chip = $('#files-jump');
+  }
+  chip.querySelector('.files-jump-q').textContent = name;
+}
+// A click anywhere, or the focus leaving the list (to the page, a field, a dialog or the window's edge), drops the name.
+function filesJumpLeave(e) {
+  if (!filesKeyState.jump) return;
+  if (e.type === 'focusout' && (!e.target?.closest?.('#files-body') || e.relatedTarget?.closest?.('#files-body'))) return;
+  clearFilesJump();
 }
 
 // Where the focus goes when a folder is drawn: what a change made or left next,
@@ -26536,14 +26547,14 @@ function filesFind(query) {
 // `g a`: the Files page's Artifacts (the project's, or the organization's).
 function goFilesArtifacts() {
   const page = $('#files-page');
-  filesKeyState.jump = 'artifacts';
+  filesKeyState.toArtifacts = true;
   if (page && !page.dataset.path && !page.dataset.view && $('#files-artifacts')) return jumpToFilesArtifacts();
   go(S.tab === 'orgfiles' ? orgFilesRoute() : filesRoute(filesProjectId(), '', ''));
 }
 function jumpToFilesArtifacts() {
   const section = $('#files-artifacts');
-  if (filesKeyState.jump !== 'artifacts' || !section?.dataset.loaded) return;
-  filesKeyState.jump = null;
+  if (!filesKeyState.toArtifacts || !section?.dataset.loaded) return;
+  filesKeyState.toArtifacts = null;
   if (section.hidden) return toast('No artifacts here yet');
   section.scrollIntoView({ block: 'start' });
   section.querySelector('.gallery-tile')?.focus({ focusVisible: true });
@@ -26736,11 +26747,12 @@ function toggleFilesTerminal() {
 // unfinished tasks attach now, and what done ones left (a file in a
 // repository as it is there now; gone once deleted there). Newest first;
 // opening one steps through them all in the Review viewer.
+// The server reads the bookmarked files of this first page live (artifact-gallery.ts GALLERY_FIRST_PAGE).
 const ARTIFACT_GALLERY_FIRST = 24;
 
 function artifactGalleryShellHtml() {
   return `<section class="files-artifacts" id="files-artifacts" aria-labelledby="files-artifacts-title" hidden>
-    <h2 class="files-artifacts-title" id="files-artifacts-title" data-shortcut="files.artifacts">Artifacts ${conceptTip('artifact', 'Bookmarked messages are here too.')}</h2>
+    <h2 class="files-artifacts-title" id="files-artifacts-title" data-shortcut="files.artifacts">Artifacts ${conceptTip('artifact', 'Bookmarked messages, files and folders are here too.')}</h2>
     <div class="review-gallery files-gallery" id="files-gallery" role="list"></div>
   </section>`;
 }
@@ -26770,6 +26782,18 @@ async function loadArtifactGallery(scope) {
   const grid = section.querySelector('#files-gallery');
   section.hidden = false;
   const across = !!scope.organizationId;
+  const all = items;
+  // All · Bookmarked · From tasks, when there are both.
+  const bookmarked = (item) => item.kind === 'message' || item.kind === 'file';
+  if (all.some(bookmarked) && !all.every(bookmarked) && !section.querySelector('.files-artifacts-chips')) {
+    grid.insertAdjacentHTML('beforebegin', `<div class="files-artifacts-chips" role="group" aria-label="Show">${[['all', 'All'], ['bookmarked', 'Bookmarked'], ['tasks', 'From tasks']]
+      .map(([id, label]) => `<button type="button" class="files-show-chip" data-show="${id}" aria-pressed="${id === 'all'}">${label}</button>`).join('')}</div>`);
+    section.querySelectorAll('.files-artifacts-chips [data-show]').forEach((chip) => chip.addEventListener('click', () => {
+      section.querySelectorAll('.files-artifacts-chips [data-show]').forEach((other) => other.setAttribute('aria-pressed', String(other === chip)));
+      items = chip.dataset.show === 'all' ? all : all.filter((item) => bookmarked(item) === (chip.dataset.show === 'bookmarked'));
+      grid.innerHTML = ''; shown = 0; more();
+    }));
+  }
   let shown = 0;
   const more = () => {
     const next = items.slice(shown, shown === 0 ? ARTIFACT_GALLERY_FIRST : items.length);
@@ -26781,8 +26805,12 @@ async function loadArtifactGallery(scope) {
     grid.querySelectorAll('.gallery-tile:not([data-wired])').forEach((tile) => {
       tile.dataset.wired = '1';
       tile.addEventListener('click', async () => {
+        const item = items[Number(tile.dataset.i)];
+        if (!viewableGalleryItem(item)) return openGalleryFileBookmark(item);
         tile.disabled = true;
-        try { await openArtifactGallery(items, Number(tile.dataset.i)); }
+        // The viewer steps through what it can show: bookmarked folders and gone files are not in its order.
+        const viewable = items.filter(viewableGalleryItem);
+        try { await openArtifactGallery(viewable, viewable.indexOf(item)); }
         catch (error) { toast(plainError(error.message), true); }
         finally { if (tile.isConnected) tile.disabled = false; }
       });
@@ -26795,6 +26823,7 @@ async function loadArtifactGallery(scope) {
 
 function artifactGalleryTile(item, i, across) {
   if (item.kind === 'message') return artifactMessageTile(item, i, across);
+  if (item.kind === 'file') return artifactFileTile(item, i, across);
   const kind = reviewTileKind(item.name);
   const media = kind === 'image' || kind === 'video' ? `<span class="review-tile-media" data-thumb="${kind}" aria-hidden="true">${kind === 'video' ? '<span class="review-tile-play">▶</span>' : ''}</span>`
     : `<span class="review-tile-media review-tile-file" aria-hidden="true">${esc(kind.slice(0, 4).toUpperCase())}</span>`;
@@ -26820,6 +26849,36 @@ function artifactMessageTile(item, i, across) {
     <span class="review-tile-label">${esc(said)}</span>
     <span class="gallery-tile-meta">${item.state === 'active' ? '<span class="gallery-tile-live" aria-label="Task still underway"></span>' : ''}${esc(where)}</span></button>`;
 }
+// A bookmarked file or folder (wiki planned/files-drive D8): what its path
+// holds now, a picture's thumbnail, and its folder; dimmed once nothing is there.
+function artifactFileTile(item, i, across) {
+  const project = projectById(item.projectId);
+  const kind = item.folder ? 'folder' : reviewTileKind(item.name);
+  const media = item.folder ? `<span class="review-tile-media review-tile-file gallery-file-folder" aria-hidden="true">${FV.ICONS.directory}</span>`
+    : !item.gone && (kind === 'image' || kind === 'video') ? `<span class="review-tile-media" data-thumb="${kind}" aria-hidden="true">${kind === 'video' ? '<span class="review-tile-play">▶</span>' : ''}</span>`
+      : `<span class="review-tile-media review-tile-file" aria-hidden="true">${esc(kind.slice(0, 4).toUpperCase())}</span>`;
+  const folder = FV.parent(item.path);
+  const where = [across ? projectSlug(project) : '', folder === filesWikiAt(item.projectId) ? 'Wiki' : folder.split('/').join(' / ')].filter(Boolean).join(' / ');
+  const hint = [item.path, item.gone ? 'Nothing at this path now' : '', item.createdByLabel ? `Bookmarked by ${item.createdByLabel}` : ''].filter(Boolean).join('\n');
+  return `<button type="button" class="review-tile gallery-tile gallery-file${item.gone ? ' gallery-gone' : ''}" role="listitem" data-i="${i}" title="${esc(hint)}">
+    ${media}<span class="review-tile-label"><span class="gallery-file-mark">${ICON.bookmark}</span>${esc(item.name)}${item.gone ? ' <span class="gallery-gone-label">· gone</span>' : ''}</span>
+    <span class="gallery-tile-meta">${esc(where)}</span></button>`;
+}
+// What a bookmarked file's tile does: open the viewer, go to the folder, or — gone — say so and offer to remove it.
+function viewableGalleryItem(item) { return !(item.kind === 'file' && (item.folder || item.gone)); }
+function openGalleryFileBookmark(item) {
+  if (item.folder && !item.gone) return go(filesRoute(item.projectId, item.path, ''));
+  toast(`Nothing at ${item.path} now`, false, { label: 'Remove bookmark', fn: async () => {
+    try {
+      await fetchApi(`/api/projects/${encodeURIComponent(item.projectId)}/bookmarks`, { method: 'DELETE', body: JSON.stringify({ kind: 'file', path: item.path }) });
+      filesState().artifacts.clear();
+      const section = $('#files-artifacts');
+      if (section) { section.querySelector('#files-gallery').innerHTML = ''; section.querySelector('.files-artifacts-chips')?.remove(); section.querySelector('.files-artifacts-more')?.remove();
+        loadArtifactGallery(S.tab === 'orgfiles' && !S.filesProjectId ? { organizationId: S.organizationId } : { projectId: item.projectId }); }
+    } catch (error) { toast(plainError(error.message), true); }
+  } });
+}
+
 // Where a bookmarked message is said: its task's readable address, at that message.
 function bookmarkedMessageHref(item) {
   return `${taskAddress(projectBase(item.projectId), { id: item.taskId, num: item.num, attempt: item.attempt })}${messageHash(item.role, item.messageId)}`;
@@ -26901,6 +26960,7 @@ async function openArtifactGallery(items, at) {
 
 // Where a gallery file comes from: its task, and its place in Files when it has one.
 function artifactGalleryLinks(item) {
+  if (item.kind === 'file') return viewerLinkHtml(filesRoute(item.projectId, item.path, ''), ICON.files, 'Show in Files', item.path);
   const task = viewerLinkHtml(taskAddress(projectBase(item.projectId), { id: item.taskId, num: item.num }), ICON.chat, `#${item.num ?? ''}`, item.title, item.title);
   const where = item.source === 'repository' ? filesRoute(item.projectId, item.path, '')
     : item.state === 'active' && item.num != null ? filesRoute(item.projectId, item.path, `task:${item.num}`) : '';
@@ -26911,6 +26971,170 @@ function artifactGalleryLinks(item) {
 // the label in the ⋯ menu (a task's title after its number).
 function viewerLinkHtml(href, icon, label, hint = '', detail = '') {
   return `<a class="artifact-tool" data-spa data-viewer-leave href="${esc(href)}"${hint ? ` title="${esc(hint)}"` : ''}>${icon}<span class="artifact-tool-label">${esc(label)}</span>${detail ? `<span class="artifact-tool-detail">${esc(detail)}</span>` : ''}</a>`;
+}
+
+// ── Files: Recent and bookmarks (wiki planned/files-drive D7, D8; features/project-files § Recent, Bookmarks) ──
+// Recent is a section of the Files root (the organization's: every project you
+// may read; a project's: its own), above Artifacts: the files you opened or
+// changed, newest first, each once. Five rows, then Show all reads on in pages.
+// The server reads only the activity log and your opens (never a scan).
+const RECENT_FIRST = 5;
+const RECENT_PAGE = 50;
+const RECENT_TIMEOUT_MS = 15_000;
+
+function filesRecentShellHtml() {
+  return `<section class="files-recent" id="files-recent" aria-labelledby="files-recent-title">
+    <div class="files-section-head"><h2 class="files-artifacts-title" id="files-recent-title">Recent ${policyTip('Files you opened or changed lately, newest first. Only you see your Recent.')}</h2>
+      <button type="button" class="btn sm ghost files-recent-all" id="files-recent-all" hidden>Show all</button></div>
+    <div class="files-recent-list" id="files-recent-list" role="list"><div class="files-status muted" role="status" aria-busy="true">Loading…</div></div>
+  </section>`;
+}
+
+// Whoever looks: Recent says "you" for what they did.
+function filesMe() { const id = typeof S.user === 'object' ? S.user?.id : S.user; return id ? `user:${id}` : ''; }
+
+function filesRecentRowHtml(row, across) {
+  const project = projectById(row.projectId);
+  const folder = FV.parent(row.path);
+  const shownFolder = folder === filesWikiAt(row.projectId) ? 'Wiki' : folder.split('/').join(' / ');
+  const where = [across && project ? projectSlug(project) : '', shownFolder].filter(Boolean).join(' / ');
+  // Its newest moment: your own touch, or a later change by someone else.
+  const theirs = row.modified && row.modified > row.at && row.by && row.by !== filesMe();
+  const when = FV.formatModified(theirs ? row.modified : row.at);
+  const who = theirs ? row.byLabel || 'someone' : 'you';
+  const hint = [`${row.did === 'opened' ? 'You opened it' : 'You changed it'} ${new Date(row.at).toLocaleString()}`,
+    row.modified && row.by && row.by !== filesMe() ? `Changed by ${row.byLabel || 'someone'} ${new Date(row.modified).toLocaleString()}` : ''].filter(Boolean).join('\n');
+  const view = projectById(row.projectId) ? (S.tab === 'orgfiles' ? `${orgFilesRoute()}/${encodeURIComponent(projectSlug(project))}${FV.parts(row.path).map((part) => `/${encodeURIComponent(part)}`).join('')}`
+    : projectRoute(row.projectId, 'files') + FV.parts(row.path).map((part) => `/${encodeURIComponent(part)}`).join('')) : '#';
+  return `<a class="files-recent-row" role="listitem" data-spa href="${esc(view)}" title="${esc(hint)}" data-path="${esc(row.path)}">
+    <span class="files-recent-icon" aria-hidden="true">${FV.ICONS.file}</span>
+    <span class="files-recent-name"><span class="files-recent-file">${esc(row.name)}</span>${where ? `<span class="files-recent-where">${esc(where)}</span>` : ''}</span>
+    <span class="files-recent-when">${esc(when)} · ${esc(who)}</span>
+    <span class="files-recent-size">${row.size != null ? esc(FV.formatBytes(row.size)) : ''}</span></a>`;
+}
+
+// Read the first rows; a read that fails or takes too long ends in words and Try again, never in "Loading…" for ever.
+async function loadFilesRecent(scope) {
+  const section = $('#files-recent');
+  if (!section) return;
+  const list = section.querySelector('#files-recent-list');
+  const all = section.querySelector('#files-recent-all');
+  const across = !!scope.organizationId;
+  const base = scope.organizationId ? `/api/organizations/${encodeURIComponent(scope.organizationId)}` : `/api/projects/${encodeURIComponent(scope.projectId)}`;
+  const read = (limit, after) => fetchApi(`${base}/files/recent?limit=${limit}${after ? `&after=${encodeURIComponent(after)}` : ''}`, { timeoutMs: RECENT_TIMEOUT_MS });
+  let rows = [], next = null;
+  const draw = () => {
+    if (!section.isConnected) return;
+    section.dataset.loaded = '1';
+    list.removeAttribute('aria-busy');
+    list.innerHTML = rows.length ? rows.map((row) => filesRecentRowHtml(row, across)).join('')
+      : '<div class="files-status muted files-recent-empty">Nothing yet</div>';
+    list.querySelector('.files-recent-more')?.remove();
+    if (section.dataset.all === '1' && next) list.insertAdjacentHTML('beforeend', '<button type="button" class="btn sm files-recent-more">Show more</button>');
+    list.querySelector('.files-recent-more')?.addEventListener('click', (event) => more(event.currentTarget));
+    all.hidden = section.dataset.all === '1' || !next;
+  };
+  const failed = (error) => {
+    if (!section.isConnected) return;
+    section.dataset.loaded = '1';
+    list.innerHTML = `<div class="files-status error" role="alert"><span>${esc(error?.name === 'TimeoutError' ? 'Recent is taking too long.' : plainError(error?.message || 'Couldn’t load Recent.'))}</span>
+      <button type="button" class="btn sm" id="files-recent-retry">Try again</button></div>`;
+    list.querySelector('#files-recent-retry')?.addEventListener('click', () => {
+      list.innerHTML = '<div class="files-status muted" role="status" aria-busy="true">Loading…</div>';
+      loadFilesRecent(scope);
+    });
+  };
+  const more = async (button) => {
+    if (button) { button.disabled = true; button.textContent = 'Loading…'; }
+    try { const page = await read(RECENT_PAGE, next); rows = [...rows, ...(page.recent || [])]; next = page.next || null; draw(); }
+    catch (error) { if (button?.isConnected) { button.disabled = false; button.textContent = 'Show more'; } toast(plainError(error.message), true); }
+  };
+  all.onclick = () => { section.dataset.all = '1'; all.hidden = true; more(null); };
+  try { const page = await read(RECENT_FIRST); rows = page.recent || []; next = page.next || null; draw(); }
+  catch (error) { failed(error); }
+}
+
+// A file opened in Files (the default view): into your Recent, once a minute at most per file.
+function noteFileOpened(pid, node) {
+  if (node.kind !== 'file' || filesShownView() || !node.path) return;
+  const opened = filesState().opened ||= new Map();
+  const key = `${pid}\n${node.path}`;
+  if (Date.now() - (opened.get(key) || 0) < 60_000) return;
+  opened.set(key, Date.now());
+  if (opened.size > 500) opened.delete(opened.keys().next().value);
+  fetchApi(`/api/projects/${encodeURIComponent(pid)}/files/opens`, { method: 'POST', body: JSON.stringify({ path: node.path }) }).catch(() => opened.delete(key));
+}
+
+// Bookmarks (D8): a file or folder bookmarked for everyone in the project, as
+// messages are. Marked in listings; toggled from a row's ⋯ or right-click, the
+// bar's bookmark button, or ⇧B; listed in Artifacts. Only the default view: a
+// bookmark names a place in the project, not a task's copy of it.
+function filesBookmarkFor(target) {
+  const node = S.filesNode;
+  if (!node || filesShownView() || !target) return null;
+  if (node.kind === 'directory' && target.path !== node.path) {
+    const name = FV.parts(target.path).pop();
+    // At the project's root every row is its own place (a repository, data): the server decides.
+    return { bookmarked: (node.bookmarkedEntries || []).includes(name), may: !!node.mayBookmark || !node.path };
+  }
+  return { bookmarked: !!node.bookmarked, may: !!node.mayBookmark };
+}
+// What ⇧B and the bar act on: the one row picked in a folder, else the file or folder open.
+function filesBookmarkTarget() {
+  const node = S.filesNode;
+  if (!node || filesShownView()) return null;
+  const targets = node.kind === 'directory' && document.activeElement?.closest?.('#files-body') ? filesTargets() : [];
+  if (targets.length > 1) return null;
+  const target = targets[0] || (node.path ? { path: node.path, kind: node.kind } : null);
+  const state = target && filesBookmarkFor(target);
+  return state?.may ? { ...target, ...state } : null;
+}
+function filesBookmarkItem(pid) {
+  const targets = filesTargets();
+  if (targets.length !== 1 || filesShownView()) return [];
+  const state = filesBookmarkFor(targets[0]);
+  if (!state || (!state.may && !state.bookmarked)) return [];
+  return ['-', { label: 'Bookmark', checked: state.bookmarked, keys: commandKeys('files.bookmark'), disabled: !state.may,
+    title: 'Everyone in the project sees it in Artifacts', run: () => toggleFilesBookmark(pid, targets[0], !state.bookmarked) }];
+}
+async function toggleFilesBookmark(pid, target, on) {
+  const node = S.filesNode;
+  try {
+    await fetchApi(`/api/projects/${encodeURIComponent(pid)}/bookmarks`, { method: on ? 'POST' : 'DELETE', body: JSON.stringify({ kind: 'file', path: target.path }) });
+  } catch (error) { return toast(plainError(error.message), true); }
+  filesState().artifacts.clear();
+  filesState().cache.clear();
+  if (S.filesNode !== node) return;
+  if (node.kind === 'directory' && target.path !== node.path) {
+    const name = FV.parts(target.path).pop();
+    const marked = new Set(node.bookmarkedEntries || []);
+    if (on) marked.add(name); else marked.delete(name);
+    node.bookmarkedEntries = [...marked];
+  } else node.bookmarked = on;
+  paintFilesBookmarks();
+}
+function filesBookmarkButtonHtml(node) {
+  if (filesShownView() || !node?.path || !(node.mayBookmark || node.bookmarked)) return '';
+  const label = node.bookmarked ? 'Remove bookmark' : 'Bookmark';
+  return `<button type="button" class="btn sm icon files-bookmark${node.bookmarked ? ' active' : ''}" id="files-bookmark" data-shortcut="files.bookmark" aria-pressed="${!!node.bookmarked}"
+    title="${esc(node.mayBookmark ? commandHint(`${label} (everyone in the project sees it)`, 'files.bookmark') : 'Bookmarked')}" aria-label="${esc(label)}"${node.mayBookmark ? '' : ' disabled'}>${ICON.bookmark}</button>`;
+}
+// The marks: bookmarked rows, and the bar's button for what is open.
+function paintFilesBookmarks() {
+  const node = S.filesNode;
+  if (!node || !isFilesTab()) return;
+  const marked = new Set(filesShownView() ? [] : node.bookmarkedEntries || []);
+  document.querySelectorAll('#files-body .files-row').forEach((row) => {
+    const has = marked.has(row.dataset.name);
+    const mark = row.querySelector('.bookmark-mark');
+    if (has && !mark) row.querySelector('.files-link')?.insertAdjacentHTML('beforeend', `<span class="bookmark-mark" title="Bookmarked" role="img" aria-label="Bookmarked">${ICON.bookmark}</span>`);
+    if (!has) mark?.remove();
+  });
+  const button = $('#files-bookmark');
+  const html = filesBookmarkButtonHtml(node);
+  if (button) { if (html) button.outerHTML = html; else button.remove(); }
+  else if (html) $('#files-actions')?.insertAdjacentHTML('beforeend', html);
+  $('#files-bookmark')?.addEventListener('click', () => toggleFilesBookmark(filesProjectId(), { path: node.path, kind: node.kind }, !node.bookmarked));
 }
 
 // ── Files: Keep on this device (wiki features/offline-files) ──
@@ -38898,13 +39122,16 @@ const HOST_COMMANDS = [
   { id: 'files.address', title: 'Type a path', key: 'g l', group: 'Files', available: () => isFilesTab() && !!$('#files-address'), run: () => editFilesAddress() },
   { id: 'files.newFile', title: 'New file', key: 'T', group: 'Files', available: () => isFilesTab() && !!$('#files-new-file'), run: () => $('#files-new-file')?.click() },
   { id: 'files.newFolder', title: 'New folder', key: 'F', group: 'Files', available: () => isFilesTab() && !!$('#files-new-folder'), run: () => $('#files-new-folder')?.click() },
-  // Upload opens its menu (Files · A folder), as its button does: in the page, so typing on can take it back.
+  // Upload opens its menu (Files · A folder), as its button does.
   { id: 'files.upload', title: 'Upload', key: 'U', group: 'Files', available: () => isFilesTab() && !!$('#files-upload'), run: () => openFilesUploadMenu(filesProjectId()) },
   { id: 'files.edit', title: 'Edit file', key: 'E', group: 'Files', available: () => (isFilesTab() || S.tab === 'offline') && !!$('#files-edit'), run: () => $('#files-edit')?.click() },
   { id: 'files.terminal', title: 'Terminal', key: 'ctrl+`', group: 'Files', available: () => isFilesTab() && !!$('#files-terminal'), run: () => $('#files-terminal')?.click() },
   // The Files keyboard (wiki features/project-files § Keyboard); the moves are in allCommands.
   { id: 'files.filter', title: 'Filter this folder', key: '/', group: 'Files', available: () => filesKeysHere() && !!filesListing(), run: () => openFilesFilter() },
   { id: 'files.artifacts', title: 'Artifacts', key: 'g a', group: 'Files', available: () => isFilesTab() && !!$('#files-page'), run: () => goFilesArtifacts() },
+  // Bookmark the row picked, else what is open (wiki planned/files-drive D8); ⇧B: a Shift command (with a typed name showing, a B).
+  { id: 'files.bookmark', title: 'Bookmark', key: 'B', group: 'Files', available: () => isFilesTab() && !!filesBookmarkTarget(),
+    run: () => { const target = filesBookmarkTarget(); if (target) toggleFilesBookmark(filesProjectId(), target, !target.bookmarked); } },
   { id: 'files.open', title: 'Open', key: 'Enter', group: 'Files', palette: false, available: () => filesKeysHere() && !!filesFocusedRow(), run: () => filesFocusedRow()?.querySelector('.files-link')?.click() },
   { id: 'files.up', title: 'Up a folder', key: 'Backspace', group: 'Files', available: () => filesKeysHere(true) && !!filesUpTarget(), run: () => filesGoUp() },
   { id: 'files.back', title: 'Back', key: 'alt+ArrowLeft', group: 'Files', available: () => filesKeysHere(), run: () => history.back() },
@@ -38914,9 +39141,11 @@ const HOST_COMMANDS = [
   { id: 'files.select', title: 'Select', key: 'shift+Space', group: 'Files', available: () => filesKeysHere() && S.filesNode?.kind === 'directory' && !!filesFocusedRow(),
     run: () => selectFilesRow(filesFocusedRow().dataset.name, { toggle: true }) },
   { id: 'files.selectAll', title: 'Select all', key: 'meta+a', group: 'Files', available: () => filesKeysHere() && S.filesNode?.kind === 'directory' && !!filesListing(), run: () => selectAllFiles() },
-  { id: 'files.deselect', title: 'Clear the selection', key: 'Escape', group: 'Files', available: () => filesKeysHere() && filesHasSelection(), run: () => clearFilesSelection() },
-  { id: 'files.clearFilter', title: 'Clear the filter', key: 'Escape', group: 'Files', available: () => filesKeysHere() && !filesHasSelection() && !!$('#files-filter'), run: () => closeFilesFilter() },
-  { id: 'files.leaveList', title: 'Leave the file list', key: 'Escape', group: 'Files', available: () => filesKeysHere() && !!filesFocusedRow() && !filesHasSelection() && !$('#files-filter'),
+  // Esc undoes one thing at a time: the typed name, the selection, the filter, then the list.
+  { id: 'files.clearName', title: 'Clear the typed name', key: 'Escape', group: 'Files', available: () => filesKeysHere() && !!filesJumpName(), run: () => clearFilesJump() },
+  { id: 'files.deselect', title: 'Clear the selection', key: 'Escape', group: 'Files', available: () => filesKeysHere() && !filesJumpName() && filesHasSelection(), run: () => clearFilesSelection() },
+  { id: 'files.clearFilter', title: 'Clear the filter', key: 'Escape', group: 'Files', available: () => filesKeysHere() && !filesJumpName() && !filesHasSelection() && !!$('#files-filter'), run: () => closeFilesFilter() },
+  { id: 'files.leaveList', title: 'Leave the file list', key: 'Escape', group: 'Files', available: () => filesKeysHere() && !!filesFocusedRow() && !filesJumpName() && !filesHasSelection() && !$('#files-filter'),
     run: () => document.activeElement?.blur() },
   { id: 'files.close', title: 'Back to the folder', key: 'Escape', group: 'Files', available: () => filesFileShown() && !!filesUpTarget(), run: () => filesGoUp() },
   // ⌘C ⌘X ⌘V ride the browser's own copy/cut/paste events (`native`): a keydown binding would swallow a paste of files.
@@ -39558,15 +39787,16 @@ function openHelp() {
       + row('u', 'Back to the list')],
     ['Projects', rows(group('Projects'))],
     // Files: the registry's keys (a rebinding shows), a move family or a pair to a row.
-    ['Files', `<p class="help-note">In the file list, letters jump to names. Esc or Tab leaves it.<br>From the list, Shift commands open after a short pause.</p>`
-      + row('a–z 0–9', 'Jump to a name', 'Shift+letter starts a command; mid-name it keeps typing') + row('↑ ↓ ← →', 'Move') + row('Home End', 'First, last') + row('PgUp PgDn', 'A screen up, down')
+    ['Files', `<p class="help-note">↓ goes into the file list. There, typing jumps to a name.</p>`
+      + row('a–z 0–9', 'Jump to a name', 'Stays until Esc; while shown, ⇧+letters and Space type') + row('↑ ↓ ← →', 'Move') + row('Home End', 'First, last') + row('PgUp PgDn', 'A screen up, down')
       + row('⇧ + move', 'Select as you go')
       + row(`${key('files.open')} / →`, 'Open') + row(`${key('files.up')} / ←`, 'Up a folder') + row(`${key('files.back')} ${key('files.forward')}`, 'Back / forward')
       + row(key('files.preview'), 'Preview') + row(key('files.select'), 'Select') + row(key('files.selectAll'), 'Select all')
-      + row('Esc', 'Clear the selection, then the filter, then leave the list · from a file, back to its folder')
+      + row('Esc', 'Clear the name, the selection, the filter, then leave the list · from a file, back to its folder')
       + row(key('files.filter'), 'Filter this folder') + row(key('files.address'), 'Type a path') + row(key('files.artifacts'), 'Artifacts')
       + row(`${key('files.copy')} ${key('files.cut')} ${key('files.paste')}`, 'Copy, cut, paste') + row(key('files.delete'), 'Delete') + row(key('files.rename'), 'Rename')
       + row(`${key('files.newFile')} ${key('files.newFolder')} ${key('files.upload')}`, 'New file, new folder, upload')
+      + row(key('files.bookmark'), 'Bookmark')
       + row(key('files.edit'), 'Edit a file') + row(fmtKeys('meta+s'), 'Save an edit') + row(key('files.terminal'), 'Terminal')
       + row(`${key('files.nextFile')} / ${key('files.prevFile')}`, 'Next / previous file')],
     ['Settings', row('{ / }', 'Previous / next section')],

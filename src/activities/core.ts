@@ -109,6 +109,8 @@ import { restoreLapsedDelegations } from '../platform/delegation-restore.js';
 import { followActiveGithubAccount, recordGithubAccountKept } from '../platform/coordinator-github-account.js';
 import { GitProfiles, userGitScope } from '../autonomy/git-profiles.js';
 import { recordedBase, worldRepos, worldRepoSource, worldRepoTarget } from '../world/types.js';
+import { recordGitLandings, type GitLanding } from '../world/git-file-activity.js';
+import { projectRepositoryCredential } from '../world/project-files.js';
 import { pullRequestHandle, pullRequestView, isPullRequestView, proposalCheckouts } from '../world/pr-view.js';
 import { git as hostGit, isolatedGitEnvironment } from '../world/git.js';
 import { brokerFinalizeMerge, brokerPublishBranch, brokerPushBranches, describeGitPushError, describePublishFailures,
@@ -891,6 +893,25 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
   // (tavya-error 4b4c72ad37e1d771: hosted API-key turns waited on the control
   // plane's memory, then escalated).
   const turnRunsOnHost = (kind: WorldKind) => !isRemote(kind);
+  /** What a task landed in its project's repositories, into the file activity log (wiki planned/files-drive D2):
+   * each commit's own diff, by the task. Never fails the landing: a log write
+   * that fails is reported and the landing stands (stated trade-off). */
+  const recordLandings = async (handle: WorldHandle, landings: GitLanding[], local: boolean): Promise<void> => {
+    if (!landings.length) return;
+    try {
+      const task = await store.getTask(handle.id);
+      if (!task) return;
+      const repositories = new Map<string, string>();
+      if (local) for (const repo of worldRepos(handle)) if (path.isAbsolute(repo.repo)) repositories.set(repo.name, repo.repo);
+      await recordGitLandings({ store, gitCredential: projectRepositoryCredential(store, { hosted: store.hosted, githubApp: deps.githubApp }) },
+        { projectId: task.projectId, actor: `task:${task.id}`, via: 'task', landings, localRepositories: repositories });
+    } catch (error) {
+      console.warn(`[file activity] task ${handle.id}: could not record what landed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  };
+  /** A pull request GitHub merged for the task: the merge commit (`sha`), or the fast-forward from `from`. */
+  const landedOnGithub = (handle: WorldHandle, ref: TaskPullRequest, branch: string | undefined, sha: string | undefined, from?: string) =>
+    branch && sha ? recordLandings(handle, [{ repository: ref.repo, branch, commit: sha, ...(from ? { from } : {}) }], false) : Promise.resolve();
   /** For a Reviewer choosing between attempts: the other attempts, and how to
    * compare them without leaving its own conversation. */
   const siblingAttemptsContext = async (taskId: string): Promise<string> => {
@@ -5749,6 +5770,14 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         ? await brokerFinalizeMerge(world, target, identity, (await brokerAuthFor(handle, handle.id)))
         : await finalizeMerge(world, target, identity);
       (await record(handle.id, 'merge.result', { merged: result.merged, sha: result.sha, conflict: result.conflict, dirty: result.dirty }));
+      if (result.merged) {
+        // Each repository that landed something: its target's tip now is the merge commit.
+        const repos = worldRepos(world.handle);
+        const landed = repos.filter((repo) => repos.length === 1 ? result.landedFiles.length > 0
+          : result.landedFiles.some((file) => file.startsWith(`${repo.name}/`)));
+        await recordLandings(handle, landed.map((repo) => ({ repository: repo.name, branch: worldRepoTarget(repo, target) })),
+          !(isRemote(handle.kind) || enrolledOnly));
+      }
       return result;
     },
 
@@ -8324,6 +8353,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             (await record(handle.id, 'github.pr.merged', {
               ...ref, sha: ref.headSha, actorUserId, strategy: 'front-held-exact-fast-forward',
             }));
+            await landedOnGithub(handle, ref, live.base, ref.headSha, readiness.baseSha);
             continue;
           }
           if (/fast.?forward|behind|reference update failed|not a valid head/i.test(advanced.message)) {
@@ -8492,6 +8522,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             settled.push(landed);
             lastSha = merged.sha ?? localSync.sha ?? lastSha;
             (await record(handle.id, 'github.pr.merged', { ...ref, sha: merged.sha, actorUserId, strategy: 'provider-policy' }));
+            await landedOnGithub(handle, ref, live.base, merged.sha);
             continue;
           }
           const refusal = merged.message ?? 'GitHub refused the merge';
@@ -8583,6 +8614,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             (await record(handle.id, 'github.pr.merged', {
               ...ref, sha: ref.headSha, actorUserId, strategy: 'exact-fast-forward',
             }));
+            await landedOnGithub(handle, ref, live.base, ref.headSha, readiness?.baseSha);
             continue;
           }
           if (/fast.?forward|behind|reference update failed|not a valid head/i.test(advanced.message)) {
@@ -8618,6 +8650,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           lastSha = merged.sha ?? localSync.sha ?? lastSha;
           settled.push(landed);
           (await record(handle.id, 'github.pr.merged', { ...ref, sha: merged.sha, actorUserId }));
+          await landedOnGithub(handle, ref, live.base, merged.sha);
           continue;
         }
         let queueResult;
@@ -8763,6 +8796,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             reconciled.push(landed);
             if (live.base) await syncGithubTargetToLocal(handle, ref, live.base, live.mergeCommitSha).catch(() => undefined);
             (await record(handle.id, 'github.pr.merged', { ...ref, sha: live.mergeCommitSha, actorUserId: actor, strategy: 'provider-raced-cleanup' }));
+            await landedOnGithub(handle, ref, live.base, live.mergeCommitSha);
             continue;
           }
         } catch { /* Continue with best-effort withdrawal under the known node id. */ }

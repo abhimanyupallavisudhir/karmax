@@ -9,6 +9,7 @@ import { hostResticBinary } from '../src/world/restic.js';
 import { forgetReads, storedRef } from '../src/world/restic-engine.js';
 import type { FileActivityInput, ResourceRevision } from '../src/domain/types.js';
 import { checkRepositoryUsage } from '../src/store/repository-usage.js';
+import { projectActivity } from '../src/store/file-activity.js';
 
 // Files' data edits written natively (wiki planned/files-drive D1, B1): one
 // new version per batch (or per burst of batches), made from the change
@@ -34,13 +35,17 @@ async function fixture(options: { store?: string } = {}) {
   const read = async (file: string) => (await f.get(file, maintainer, true)).text();
   const list = async (folder: string) => ((await (await f.get(folder, maintainer)).json()).entries ?? []).map((entry: any) => entry.name);
   const current = async () => (await f.store.getResourceRevision((await f.store.getResourceAttachment(f.data.id))!.currentRevisionId!))!;
-  /** The revisions' activity, as B2's log will receive it (the store's hook, in the revision's transaction). */
+  /** The revisions' activity as the store's hook receives it (in the revision's transaction); it still writes B2's rows. */
   const activity: Array<{ revision: ResourceRevision; previous: string | undefined; activity: FileActivityInput }> = [];
+  const record = (f.store as any).recordFileActivity.bind(f.store) as (...args: unknown[]) => Promise<void>;
   const hook = vi.spyOn(f.store as any, 'recordFileActivity').mockImplementation(async (...args: unknown[]) => {
     activity.push({ revision: args[0] as ResourceRevision, previous: args[1] as string | undefined, activity: args[2] as FileActivityInput });
+    return record(...args);
   });
   cleanups.push(() => hook.mockRestore());
-  return { ...f, maintainer, change, upload, read, list, current, activity };
+  /** The file activity log's rows for this data, oldest first. */
+  const rows = async () => (await projectActivity(f.store.db, f.project.id, { place: f.data.id, limit: 500 })).rows.reverse();
+  return { ...f, maintainer, change, upload, read, list, current, activity, rows };
 }
 
 /** restic processes this process starts from now on, by command. */
@@ -56,6 +61,15 @@ function countResticRuns(): () => string[] {
     .map((line) => line.split(' ').find((word) => !word.startsWith('-')) ?? '');
   const before = commands().length;
   return () => commands().slice(before);
+}
+
+/** Every insert into the file activity log fails from now until mockRestore. */
+function failActivityInserts(db: { prepare(sql: string): unknown }) {
+  const prepare = db.prepare.bind(db);
+  return vi.spyOn(db, 'prepare').mockImplementation((sql: string) => {
+    if (/INSERT INTO file_activity/.test(sql)) throw new Error('file_activity is unwritable');
+    return prepare(sql) as never;
+  });
 }
 
 function escapeHatch(value: '0' | '1') {
@@ -119,7 +133,52 @@ it.each(['1', '0'] as const)('changes data the same way with KARMAX_RESTIC_NATIV
     // Its content id is the version Files gives the file.
     const listed = await (await f.get('site/data/raw/photos/2026/new.jpg', f.maintainer)).json();
     expect(f.activity[0]!.activity.changes[3]).toMatchObject({ contentId: listed.version, size: 900_000 });
+    // B2's log holds exactly those rows, for this version, by whom and how.
+    const rows = await f.rows();
+    const shape = (list: Array<{ path: string; op: string; fromPath?: string; kind?: string }>) => list
+      .map(({ path: where, op, fromPath, kind }) => ({ path: where, op, ...(fromPath ? { fromPath } : {}), kind })).sort((a, b) => a.path.localeCompare(b.path));
+    expect(shape(rows)).toEqual(shape(f.activity[0]!.activity.changes));
+    for (const row of rows) expect(row).toMatchObject({ version: revision.id, previousVersion: revision.parentRevisionId, actor: 'user:alice', via: 'files', at: revision.createdAt });
+    expect(rows.find((row) => row.path === 'photos/2026/new.jpg')).toMatchObject({ contentId: listed.version, size: 900_000 });
+  } else {
+    // The escape hatch's version is logged too (told from its trees, B2).
+    expect((await f.rows()).filter((row) => row.version === revision.id).map((row) => row.path)).toContain('photos/2026/new.jpg');
   }
+}, 120_000);
+
+it('records the file activity in the revision’s transaction: when the log cannot be written, no version is either', async () => {
+  const f = await fixture();
+  const before = await f.current();
+  const revisions = (await f.store.listResourceRevisions(f.data.id)).length;
+  const rows = (await f.rows()).length;
+  // The log's insert fails after the revision row was written and made current: both roll back together.
+  const failing = failActivityInserts(f.store.db);
+  const refused = await f.change([{ op: 'write', path: 'site/data/raw/pages/lost.txt', text: 'lost\n' }]);
+  failing.mockRestore();
+  expect(refused.status).toBeGreaterThanOrEqual(400);
+  expect((await f.current()).id).toBe(before.id);
+  expect((await f.store.listResourceRevisions(f.data.id)).length).toBe(revisions);
+  expect((await f.rows()).length).toBe(rows);
+  expect(await f.list('site/data/raw/pages')).not.toContain('lost.txt');
+  // Written again, the version and its rows land together.
+  expect(await f.change([{ op: 'write', path: 'site/data/raw/pages/lost.txt', text: 'lost\n' }])).toMatchObject({ status: 200 });
+  const now = await f.current();
+  expect((await f.rows()).filter((row) => row.version === now.id)).toEqual([expect.objectContaining({ path: 'pages/lost.txt', op: 'add', actor: 'user:alice' })]);
+}, 120_000);
+
+it('logs an agent’s native write as its task’s, and writes a principal the log cannot name without rows', async () => {
+  const f = await fixture();
+  const token = async (principal: string) => (await f.tokens.mintPrincipal(principal, capsOf('maintainer') as string[], f.project.id)).token;
+  const as = async (principal: string, changes: unknown[]) => fetch(`${f.server.url}/api/projects/${f.project.id}/files/changes`,
+    { method: 'POST', headers: { authorization: `Bearer ${await token(principal)}`, 'content-type': 'application/json' }, body: JSON.stringify({ changes }) });
+  expect((await as('task-agent:task_abc:do', [{ op: 'write', path: 'site/data/raw/pages/agent.txt', text: 'agent\n' }])).status).toBe(200);
+  const agent = await f.current();
+  expect((await f.rows()).filter((row) => row.version === agent.id)).toEqual([expect.objectContaining({ path: 'pages/agent.txt', actor: 'task:task_abc', via: 'files' })]);
+  expect((await as('system:triggers', [{ op: 'write', path: 'site/data/raw/pages/system.txt', text: 'system\n' }])).status).toBe(200);
+  const system = await f.current();
+  expect(system.id).not.toBe(agent.id);
+  expect(await f.read('site/data/raw/pages/system.txt')).toBe('system\n');
+  expect((await f.rows()).filter((row) => row.version === system.id)).toEqual([]);
 }, 120_000);
 
 it('changes a resource past 2 GiB natively; the escape hatch still refuses it', async () => {
@@ -240,6 +299,19 @@ const postgres = process.env.KARMAX_TEST_POSTGRES_URL;
     expect(results.every((result) => result.status === 200)).toBe(true);
     expect((await f.store.listResourceRevisions(f.data.id)).length - before).toBeLessThanOrEqual(5);
     expect(await f.list('site/data/raw/photos')).toHaveLength(20);
+    // Each photo logged once, with the version that added it.
+    const versions = new Set((await f.store.listResourceRevisions(f.data.id)).map((revision) => revision.id));
+    const photos = (await f.rows()).filter((row) => row.kind === 'file' && row.path.startsWith('photos/'));
+    expect(photos.map((row) => row.path).sort()).toEqual(Array.from({ length: 20 }, (_, i) => `photos/${i}.jpg`).sort());
+    for (const row of photos) expect(versions.has(row.version)).toBe(true);
+    // The log and the version are one transaction here too.
+    const current = (await f.current()).id;
+    const failing = failActivityInserts(f.store.db);
+    const refused = await f.change([{ op: 'write', path: 'site/data/raw/lost.txt', text: 'lost\n' }]);
+    failing.mockRestore();
+    expect(refused.status).toBeGreaterThanOrEqual(400);
+    expect((await f.current()).id).toBe(current);
+    expect((await f.rows()).some((row) => row.path === 'lost.txt')).toBe(false);
     // A publication lands meanwhile: written again on it.
     const restic = f.resources.restic;
     const write = restic.writeFiles.bind(restic);

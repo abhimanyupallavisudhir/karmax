@@ -299,20 +299,57 @@ it('moves, jumps, selects, previews, filters and opens with the keyboard in List
     expect(await focused()).toBe('f-01.txt');
   });
 
-  await step('typing a name jumps to it; a pause starts afresh; the same letter again goes on to the next', async () => {
+  // Owner 2026-12-12: no timeout; the name shows at the top of the list until Esc.
+  const jump = () => page.evaluate(() => {
+    const chip = document.querySelector('#files-jump');
+    return chip ? { name: chip.querySelector('.files-jump-q')!.textContent, miss: chip.classList.contains('miss') } : null;
+  });
+  await step('typing a name jumps to it and shows it until Esc; Backspace edits it; ↑ ↓ keep it; the same letter again goes on to the next', async () => {
     await site();
     await page.keyboard.press('ArrowDown');
     await page.keyboard.type('re');
     expect(await focused()).toBe('README.md');
+    expect(await jump()).toEqual({ name: 're', miss: false });
+    expect(await page.locator('#files-jump').innerText()).toMatch(/^Jump:\s*re/);
+    await shoot(page, 'keys-jump');
+    // A pause changes nothing: the next letter types on. No name starts so: nothing moves.
     await page.waitForTimeout(1200);
     await page.keyboard.type('s');
+    expect(await focused()).toBe('README.md');
+    expect(await jump()).toEqual({ name: 'res', miss: true });
+    await page.keyboard.press('Backspace');
+    expect(await jump()).toEqual({ name: 're', miss: false });
+    expect(new URL(page.url()).pathname).toMatch(/\/files\/site$/);
+    // ↑ acts on the focus and keeps the name.
+    await page.keyboard.press('ArrowUp');
+    expect(await focused()).toBe('logo.bin');
+    expect(await jump()).toEqual({ name: 're', miss: false });
+    await page.keyboard.press('Escape');
+    expect(await jump()).toBe(null);
+    expect(await focused()).toBe('logo.bin');
+    await page.keyboard.type('s');
     expect(await focused()).toBe('src');
-    await page.waitForTimeout(1200);
+    await page.keyboard.press('Escape');
     await page.keyboard.type('l');
     expect(await focused()).toBe('link-to-app');
     await page.keyboard.type('l');
     expect(await focused()).toBe('logo.bin');
-    await page.waitForTimeout(1200);
+    // A held Backspace erases the name and stops there: never on up a folder.
+    await page.keyboard.press('Backspace');
+    await page.keyboard.press('Backspace');
+    expect(await jump()).toBe(null);
+    await page.evaluate(() => document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Backspace', code: 'Backspace', repeat: true, bubbles: true, cancelable: true })));
+    await page.waitForTimeout(200);
+    expect(new URL(page.url()).pathname).toMatch(/\/files\/site$/);
+    // A click, or the focus leaving the list, drops the name.
+    await page.keyboard.type('do');
+    expect(await jump()).toEqual({ name: 'do', miss: false });
+    await page.locator('#files-body .files-head').click({ position: { x: 4, y: 4 } });
+    expect(await jump()).toBe(null);
+    await page.locator('.files-row[data-name="docs"] .files-link').focus();
+    await page.keyboard.type('do');
+    await page.keyboard.press('Tab');
+    expect(await jump()).toBe(null);
   });
 
   // Nothing opened over the page: no dialog, menu, form, palette or typed path.
@@ -329,7 +366,6 @@ it('moves, jumps, selects, previews, filters and opens with the keyboard in List
       await page.keyboard.press('ArrowDown');
       const first = await focused();
       for (const key of Object.keys(starts)) {
-        await page.waitForTimeout(1100);
         await page.keyboard.press(key);
         await page.keyboard.press('l'); // g then l was "type a path"
         await page.waitForTimeout(150);
@@ -337,23 +373,25 @@ it('moves, jumps, selects, previews, filters and opens with the keyboard in List
         expect(page.url()).toBe(url);
         // Where no name starts so, nothing moves.
         expect(await focused()).toBe(folder === 'site' ? first : starts[key]);
+        expect(await jump()).toEqual({ name: `${key}l`, miss: true });
+        await page.keyboard.press('Escape');
       }
     }
   });
 
-  await step('(b) Shift+T starting a run is New file; in the middle of a name it types on', async () => {
-    await page.waitForTimeout(1100);
+  await step('(b) with no name shown Shift+T is New file at once; while one shows it types a T', async () => {
+    expect(await jump()).toBe(null);
     await page.keyboard.press('Shift+T');
     const prompt = page.locator('dialog.text-prompt');
-    await prompt.waitFor();
+    await prompt.waitFor({ timeout: 500 });
     expect(await prompt.getAttribute('aria-label')).toBe('New file');
-    await page.waitForTimeout(1100);
     await page.keyboard.press('Escape');
     await prompt.waitFor({ state: 'detached' });
-    await page.waitForTimeout(1100);
     await page.keyboard.type('my T');
     expect(await focused()).toBe('my Thesis.txt');
+    expect(await jump()).toEqual({ name: 'my T', miss: false });
     await quiet();
+    await page.keyboard.press('Escape');
   });
 
   await step('the ? panel lists the Files keys and says how the list takes letters', async () => {
@@ -364,7 +402,7 @@ it('moves, jumps, selects, previews, filters and opens with the keyboard in List
     await help.waitFor();
     const section = help.locator('.help-section', { has: page.locator('.section-h', { hasText: /^Files$/ }) });
     const files = await section.innerText();
-    for (const said of ['In the file list, letters jump to names. Esc or Tab leaves it.', 'From the list, Shift commands open after a short pause.', 'Shift+letter starts a command; mid-name it keeps typing',
+    for (const said of ['↓ goes into the file list. There, typing jumps to a name.', 'Clear the name, the selection, the filter, then leave the list',
       'Jump to a name', 'Preview', 'Filter this folder', 'Select as you go', 'Next / previous file', 'Back / forward', 'Artifacts'])
       expect(files).toContain(said);
     if (shots) {
@@ -380,13 +418,14 @@ it('moves, jumps, selects, previews, filters and opens with the keyboard in List
   await step('→ opens a folder and ← comes back to it; Enter opens; Backspace goes up; Alt+← and Alt+→ go back and forward', async () => {
     await page.locator('.files-row[data-name="logo.bin"] .files-link').focus();
     await page.keyboard.type('sr');
+    // Opening a folder ends the name.
     await page.keyboard.press('ArrowRight');
     await page.waitForURL(/\/files\/site\/src$/);
     await page.locator('.files-row[data-name="app.ts"]').waitFor();
     await page.keyboard.press('ArrowLeft');
     await page.waitForURL(/\/files\/site$/);
     await focusIs('src');
-    await page.waitForTimeout(1200);
+    expect(await jump()).toBe(null);
     await page.keyboard.type('do');
     await page.keyboard.press('Enter');
     await page.waitForURL(/\/files\/site\/docs$/);
@@ -441,12 +480,13 @@ it('moves, jumps, selects, previews, filters and opens with the keyboard in List
   await step('Space previews the focused file; ← → step through the folder’s files; Esc (or Space) returns with the last one focused', async () => {
     await page.keyboard.type('rea');
     expect(await focused()).toBe('README.md');
-    // Inside a run Space types on ("my file"): no preview, nothing moves.
+    // While a name shows Space types on ("my file"): no preview, nothing moves.
     await page.keyboard.press('Space');
     await page.waitForTimeout(200);
     expect(await page.locator('dialog .artifact-reader-name').count()).toBe(0);
     expect(await focused()).toBe('README.md');
-    await page.waitForTimeout(1100);
+    expect(await jump()).toEqual({ name: 'rea ', miss: true });
+    await page.keyboard.press('Escape');
     await page.keyboard.press('Space');
     const viewer = page.locator('dialog .artifact-reader-name');
     await viewer.waitFor();
@@ -457,7 +497,6 @@ it('moves, jumps, selects, previews, filters and opens with the keyboard in List
     await page.keyboard.press('Escape');
     await viewer.waitFor({ state: 'detached' });
     await focusIs('logo.bin');
-    await page.waitForTimeout(1200);
     await page.keyboard.press('Space');
     await viewer.waitFor();
     await page.keyboard.press('Space');
@@ -632,12 +671,10 @@ it('keeps ↓, a typed letter and a / filter keystroke cheap in a 20k-row folder
   });
   await step('a typed letter jumps', async () => {
     await page.keyboard.press('End');
-    await page.waitForTimeout(1100);
     cost.typeAhead = await timed('i');
     expect(await focused()).toBe('img_00000.jpg');
   });
   await step('a / filter keystroke narrows the rows', async () => {
-    await page.waitForTimeout(1100);
     await page.keyboard.press('/');
     await page.locator('#files-filter-input').waitFor();
     cost.filter = await timed('7');
