@@ -295,7 +295,8 @@ it('switches to a branch or a task with the picker, opens an agent’s cited fil
     await page.locator('#files-view').click();
     const menu = page.locator('#files-view-menu');
     await menu.locator('[role="option"]', { hasText: 'redesign' }).waitFor();
-    expect(await menu.locator('.files-view-group').allInnerTexts()).toEqual(['DEFAULT', 'TASKS', 'BRANCHES']);
+    // Trash sits in the picker too, beside Kept on this device (wiki planned/files-drive D4, D7).
+    expect(await menu.locator('.files-view-group').allInnerTexts()).toEqual(['DEFAULT', 'TASKS', 'BRANCHES', 'THIS PROJECT']);
     await shoot('view-picker');
     await page.keyboard.type('redes');
     await page.keyboard.press('Enter');
