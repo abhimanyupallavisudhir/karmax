@@ -108,6 +108,7 @@ export const TOOL_NOTES: Readonly<Record<string, ToolNote>> = {
   inspect_github_actions_run: reads('Inspect a GitHub Actions run', { openWorld: true }),
   manage_github_actions_run: removes('Re-run or cancel a GitHub Actions run', { openWorld: true }),
   dispatch_github_actions_workflow: changes('Run a GitHub Actions workflow', { openWorld: true }),
+  github: changes('Work on GitHub', { openWorld: true }),
   list_world_providers: reads('List cloud computer providers'),
   computer_route: reads('Preview where a task would run and its price'),
   connect_world_provider: changes('Connect a cloud computer provider', { idempotent: true, openWorld: true }),

@@ -140,6 +140,7 @@ import { engineFor, type Decision, type Principal } from '../platform/authz/inde
 import { GITHUB_GIT_ROUTE, GithubGitGateway } from './github-git-gateway.js';
 import { routedUrl, serverWithRequestDeadline } from './request-deadline.js';
 import { GithubGitAccess, recordRepositoryCreator } from '../platform/github-git-access.js';
+import { GithubRest, GithubToolError } from '../platform/github-rest.js';
 import { PLATFORM_API_CATALOG } from '../platform/catalog.js';
 import { EXPLANATIONS_ENABLED, RESOLVE_AGENT_ENABLED } from '../config/features.js';
 import { hostLocal } from '../config/deployment.js';
@@ -626,6 +627,8 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   if (p === '/api/agent/git/publish') return 'task:git:publish';
   if (p === '/api/agent/git/import' || p === '/api/agent/git/refresh-upstream') return 'task:git:import';
   if (p.startsWith('/api/agent/github/actions')) return read ? 'github:actions:read' : 'github:actions:write';
+  // The github tool decides each call itself, by repository and route (src/platform/github-rest.ts).
+  if (p === '/api/agent/github/request' || p === '/api/agent/github/release-asset') return 'project:read';
   if (p === '/api/agent/resource-candidates') return 'task:review:write';
   if (p === '/api/agent/escalate' || p === '/api/agent/escalation-targets'
     || p === '/api/agent/permission-requests' || /^\/api\/agent\/permission-requests\/[^/]+\/withdraw$/.test(p)) return 'task:escalate';
@@ -1130,6 +1133,10 @@ export class Gateway {
     },
     emit: (event) => this.deps.bus.emit(event),
   }); }
+  private githubRestMade?: GithubRest;
+  /** The github tool (wiki features/github-tool): the API's, as the MCP server's in-process path uses it. */
+  private get githubRest(): GithubRest { return this.deps.api?.githubRest ?? (this.githubRestMade ??= new GithubRest({ store: this.deps.store,
+    access: this.githubGitAccess, ...(this.deps.githubApp ? { app: this.deps.githubApp } : {}), emit: (event) => this.deps.bus.emit(event) })); }
 
   constructor(private deps: GatewayDeps) {
   }
@@ -7920,6 +7927,25 @@ export class Gateway {
         try { return this.json(res, 200,
           (await this.deps.handoffs.fileCheckout(taskId, view, String(body.path ?? ''), line))); }
         catch (error) { return this.json(res, 409, { error: error instanceof Error ? error.message : String(error) }); }
+      }
+      // The github tool: GitHub's REST API through tavya's authorization (wiki features/github-tool).
+      if (p === '/api/agent/github/request' && method === 'POST') {
+        const b = await this.body(req);
+        try { return this.json(res, 200, await this.githubRest.call(token, { method: String(b.method ?? 'GET'), path: String(b.path ?? ''), body: b.body })); }
+        catch (error) { return this.json(res, error instanceof GithubToolError ? error.status : errorStatus(error, 502),
+          { error: error instanceof Error ? error.message : String(error) }); }
+      }
+      // A release asset, streamed: `curl -T file` with the task's token (never the 2 MiB JSON limit).
+      if (p === '/api/agent/github/release-asset' && (method === 'POST' || method === 'PUT')) {
+        try {
+          return this.json(res, 200, await this.githubRest.uploadReleaseAsset(token, { repository: url.searchParams.get('repository') ?? '',
+            release: Number(url.searchParams.get('release')), name: url.searchParams.get('name') ?? '',
+            ...(url.searchParams.get('label') ? { label: url.searchParams.get('label')! } : {}),
+            size: Number(req.headers['content-length'] ?? NaN), contentType: String(req.headers['content-type'] ?? ''), body: req }));
+        } catch (error) {
+          req.resume();
+          return this.json(res, error instanceof GithubToolError ? error.status : errorStatus(error, 502), { error: error instanceof Error ? error.message : String(error) });
+        }
       }
       if (p === '/api/agent/git/publish' && method === 'POST') {
         try { return this.json(res, 200, await api.publishTaskBranch(token)); }
