@@ -4,12 +4,12 @@ import type { SqlDatabase } from './sql.js';
  * Resumable uploads into project data (wiki features/project-files §
  * Resumable uploads; planned/files-drive B1b). Two tables:
  *
- * - `file_uploads`: one row per upload in progress: where it goes (the data
+ * - `resumable_uploads`: one row per upload in progress: where it goes (the data
  *   resource, its repository, the path), what it declared (`size`), what
  *   arrived (`received`), up to where that is cut into stored blobs (`cut`;
  *   the bytes after it are one blob, `tailBlob`), when it expires, and the
  *   lease of the part being received (`busyBy`, `busyUntil`).
- * - `file_upload_parts`: per part received, the blob ids it cut (64 hex
+ * - `resumable_upload_parts`: per part received, the blob ids it cut (64 hex
  *   characters each, concatenated), so a 10 GB upload's ~10,000 ids are
  *   written once each, never rewritten.
  *
@@ -18,19 +18,19 @@ import type { SqlDatabase } from './sql.js';
  */
 
 export const FILE_UPLOAD_TABLES = `
-  CREATE TABLE IF NOT EXISTS file_uploads (
+  CREATE TABLE IF NOT EXISTS resumable_uploads (
     id TEXT PRIMARY KEY, organizationId TEXT NOT NULL, projectId TEXT NOT NULL, principal TEXT NOT NULL,
     attachmentId TEXT NOT NULL, repository TEXT NOT NULL, path TEXT NOT NULL, view TEXT NOT NULL, metadata TEXT NOT NULL,
     size INTEGER NOT NULL, received INTEGER NOT NULL, cut INTEGER NOT NULL, parts INTEGER NOT NULL, tailBlob TEXT,
     madeAttachment INTEGER NOT NULL, createdAt INTEGER NOT NULL, updatedAt INTEGER NOT NULL, expiresAt INTEGER NOT NULL,
     busyBy TEXT, busyUntil INTEGER
   );
-  CREATE INDEX IF NOT EXISTS idx_file_uploads_principal ON file_uploads(principal, projectId);
-  CREATE INDEX IF NOT EXISTS idx_file_uploads_repository ON file_uploads(repository, expiresAt);
-  CREATE INDEX IF NOT EXISTS idx_file_uploads_organization ON file_uploads(organizationId);
-  CREATE INDEX IF NOT EXISTS idx_file_uploads_expires ON file_uploads(expiresAt);
-  CREATE INDEX IF NOT EXISTS idx_file_uploads_attachment ON file_uploads(attachmentId);
-  CREATE TABLE IF NOT EXISTS file_upload_parts (
+  CREATE INDEX IF NOT EXISTS idx_resumable_uploads_principal ON resumable_uploads(principal, projectId);
+  CREATE INDEX IF NOT EXISTS idx_resumable_uploads_repository ON resumable_uploads(repository, expiresAt);
+  CREATE INDEX IF NOT EXISTS idx_resumable_uploads_organization ON resumable_uploads(organizationId);
+  CREATE INDEX IF NOT EXISTS idx_resumable_uploads_expires ON resumable_uploads(expiresAt);
+  CREATE INDEX IF NOT EXISTS idx_resumable_uploads_attachment ON resumable_uploads(attachmentId);
+  CREATE TABLE IF NOT EXISTS resumable_upload_parts (
     uploadId TEXT NOT NULL, seq INTEGER NOT NULL, content TEXT NOT NULL,
     PRIMARY KEY (uploadId, seq)
   );
@@ -38,13 +38,13 @@ export const FILE_UPLOAD_TABLES = `
 
 /** The migration's way back: everything {@link FILE_UPLOAD_TABLES} made, dropped (only uploads in progress are lost). */
 export const FILE_UPLOAD_DOWN = `
-  DROP INDEX IF EXISTS idx_file_uploads_principal;
-  DROP INDEX IF EXISTS idx_file_uploads_repository;
-  DROP INDEX IF EXISTS idx_file_uploads_organization;
-  DROP INDEX IF EXISTS idx_file_uploads_expires;
-  DROP INDEX IF EXISTS idx_file_uploads_attachment;
-  DROP TABLE IF EXISTS file_uploads;
-  DROP TABLE IF EXISTS file_upload_parts;
+  DROP INDEX IF EXISTS idx_resumable_uploads_principal;
+  DROP INDEX IF EXISTS idx_resumable_uploads_repository;
+  DROP INDEX IF EXISTS idx_resumable_uploads_organization;
+  DROP INDEX IF EXISTS idx_resumable_uploads_expires;
+  DROP INDEX IF EXISTS idx_resumable_uploads_attachment;
+  DROP TABLE IF EXISTS resumable_uploads;
+  DROP TABLE IF EXISTS resumable_upload_parts;
 `;
 
 export interface FileUploadRow {
@@ -89,7 +89,7 @@ function uploadFromRow(row: Row): FileUploadRow {
 }
 
 export async function insertFileUpload(db: SqlDatabase, upload: Omit<FileUploadRow, 'received' | 'cut' | 'parts' | 'tailBlob' | 'busyBy' | 'busyUntil'>): Promise<void> {
-  await db.prepare(`INSERT INTO file_uploads (id, organizationId, projectId, principal, attachmentId, repository, path, view, metadata,
+  await db.prepare(`INSERT INTO resumable_uploads (id, organizationId, projectId, principal, attachmentId, repository, path, view, metadata,
     size, received, cut, parts, tailBlob, madeAttachment, createdAt, updatedAt, expiresAt, busyBy, busyUntil)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, NULL, ?, ?, ?, ?, NULL, NULL)`).run(
     upload.id, upload.organizationId, upload.projectId, upload.principal, upload.attachmentId, upload.repository, upload.path, upload.view,
@@ -97,44 +97,44 @@ export async function insertFileUpload(db: SqlDatabase, upload: Omit<FileUploadR
 }
 
 export async function getFileUpload(db: SqlDatabase, id: string): Promise<FileUploadRow | undefined> {
-  const row = await db.prepare('SELECT * FROM file_uploads WHERE id = ?').get(id) as Row | undefined;
+  const row = await db.prepare('SELECT * FROM resumable_uploads WHERE id = ?').get(id) as Row | undefined;
   return row ? uploadFromRow(row) : undefined;
 }
 
 /** A person's uploads into a project, oldest first (at most `limit`). */
 export async function listFileUploads(db: SqlDatabase, principal: string, projectId: string, limit = 1_000): Promise<FileUploadRow[]> {
-  return (await db.prepare('SELECT * FROM file_uploads WHERE principal = ? AND projectId = ? ORDER BY createdAt LIMIT ?')
+  return (await db.prepare('SELECT * FROM resumable_uploads WHERE principal = ? AND projectId = ? ORDER BY createdAt LIMIT ?')
     .all(principal, projectId, limit) as Row[]).map(uploadFromRow);
 }
 
 /** How many uploads a person has open, anywhere. */
 export async function countOpenFileUploads(db: SqlDatabase, principal: string, now: number): Promise<number> {
-  const row = await db.prepare('SELECT COUNT(*) AS n FROM file_uploads WHERE principal = ? AND expiresAt > ?').get(principal, now) as Row | undefined;
+  const row = await db.prepare('SELECT COUNT(*) AS n FROM resumable_uploads WHERE principal = ? AND expiresAt > ?').get(principal, now) as Row | undefined;
   return Number(row?.n ?? 0);
 }
 
 /** Bytes an organization's open uploads declared and have not sent yet: spoken for in its quota. */
 export async function outstandingUploadBytes(db: SqlDatabase, organizationId: string, now: number): Promise<number> {
-  const row = await db.prepare('SELECT SUM(size - received) AS n FROM file_uploads WHERE organizationId = ? AND expiresAt > ?')
+  const row = await db.prepare('SELECT SUM(size - received) AS n FROM resumable_uploads WHERE organizationId = ? AND expiresAt > ?')
     .get(organizationId, now) as Row | undefined;
   return Number(row?.n ?? 0);
 }
 
 /** Whether a repository holds parts of an upload still open (a prune would take them). */
 export async function repositoryHasOpenUploads(db: SqlDatabase, repository: string, now: number): Promise<boolean> {
-  return Boolean(await db.prepare('SELECT 1 AS open FROM file_uploads WHERE repository = ? AND expiresAt > ? LIMIT 1').get(repository, now));
+  return Boolean(await db.prepare('SELECT 1 AS open FROM resumable_uploads WHERE repository = ? AND expiresAt > ? LIMIT 1').get(repository, now));
 }
 
 /** Whether other uploads go into a data resource. */
 export async function attachmentHasUploads(db: SqlDatabase, attachmentId: string, except: string): Promise<boolean> {
-  return Boolean(await db.prepare('SELECT 1 AS open FROM file_uploads WHERE attachmentId = ? AND id <> ? LIMIT 1').get(attachmentId, except));
+  return Boolean(await db.prepare('SELECT 1 AS open FROM resumable_uploads WHERE attachmentId = ? AND id <> ? LIMIT 1').get(attachmentId, except));
 }
 
 export type Claim = { ok: true; upload: FileUploadRow } | { ok: false; why: 'missing' | 'expired' | 'busy' } | { ok: false; why: 'offset'; offset: number };
 
 /** Take the lease to receive the part starting at `offset`: one part at a time, and only at the offset the server has. */
 export async function claimFileUpload(db: SqlDatabase, id: string, principal: string, offset: number, by: string, until: number, now: number, expiresAt: number): Promise<Claim> {
-  const result = await db.prepare(`UPDATE file_uploads SET busyBy = ?, busyUntil = ?, updatedAt = ?, expiresAt = ?
+  const result = await db.prepare(`UPDATE resumable_uploads SET busyBy = ?, busyUntil = ?, updatedAt = ?, expiresAt = ?
     WHERE id = ? AND principal = ? AND received = ? AND expiresAt > ? AND (busyUntil IS NULL OR busyUntil < ?)`)
     .run(by, until, now, expiresAt, id, principal, offset, now, now);
   const upload = await getFileUpload(db, id);
@@ -147,12 +147,12 @@ export async function claimFileUpload(db: SqlDatabase, id: string, principal: st
 
 /** Keep the lease while a part is still arriving. */
 export async function renewFileUploadClaim(db: SqlDatabase, id: string, by: string, until: number): Promise<boolean> {
-  return Number((await db.prepare('UPDATE file_uploads SET busyUntil = ? WHERE id = ? AND busyBy = ?').run(until, id, by)).changes ?? 0) === 1;
+  return Number((await db.prepare('UPDATE resumable_uploads SET busyUntil = ? WHERE id = ? AND busyBy = ?').run(until, id, by)).changes ?? 0) === 1;
 }
 
 /** Let go of the lease, nothing recorded (nothing arrived, or the part failed). */
 export async function releaseFileUploadClaim(db: SqlDatabase, id: string, by: string): Promise<void> {
-  await db.prepare('UPDATE file_uploads SET busyBy = NULL, busyUntil = NULL WHERE id = ? AND busyBy = ?').run(id, by);
+  await db.prepare('UPDATE resumable_uploads SET busyBy = NULL, busyUntil = NULL WHERE id = ? AND busyBy = ?').run(id, by);
 }
 
 /** Record a part (its cut blobs, the new tail) and let go of the lease, in one
@@ -160,11 +160,11 @@ export async function releaseFileUploadClaim(db: SqlDatabase, id: string, by: st
 export async function recordFileUploadPart(db: SqlDatabase, part: { id: string; by: string; received: number; cut: number; tailBlob?: string;
   content: readonly string[]; now: number; expiresAt: number }): Promise<boolean> {
   return db.transaction(async () => {
-    const upload = await db.prepare('SELECT parts FROM file_uploads WHERE id = ? AND busyBy = ?').get(part.id, part.by) as Row | undefined;
+    const upload = await db.prepare('SELECT parts FROM resumable_uploads WHERE id = ? AND busyBy = ?').get(part.id, part.by) as Row | undefined;
     if (!upload) return false;
     const seq = Number(upload.parts);
-    if (part.content.length) await db.prepare('INSERT INTO file_upload_parts (uploadId, seq, content) VALUES (?, ?, ?)').run(part.id, seq, part.content.join(''));
-    await db.prepare(`UPDATE file_uploads SET received = ?, cut = ?, tailBlob = ?, parts = ?, updatedAt = ?, expiresAt = ?, busyBy = NULL, busyUntil = NULL
+    if (part.content.length) await db.prepare('INSERT INTO resumable_upload_parts (uploadId, seq, content) VALUES (?, ?, ?)').run(part.id, seq, part.content.join(''));
+    await db.prepare(`UPDATE resumable_uploads SET received = ?, cut = ?, tailBlob = ?, parts = ?, updatedAt = ?, expiresAt = ?, busyBy = NULL, busyUntil = NULL
       WHERE id = ? AND busyBy = ?`).run(part.received, part.cut, part.tailBlob ?? null, part.content.length ? seq + 1 : seq, part.now, part.expiresAt, part.id, part.by);
     return true;
   });
@@ -172,7 +172,7 @@ export async function recordFileUploadPart(db: SqlDatabase, part: { id: string; 
 
 /** Every blob id the upload's parts cut, in order. */
 export async function fileUploadContent(db: SqlDatabase, id: string): Promise<string[]> {
-  const rows = await db.prepare('SELECT content FROM file_upload_parts WHERE uploadId = ? ORDER BY seq').all(id) as Row[];
+  const rows = await db.prepare('SELECT content FROM resumable_upload_parts WHERE uploadId = ? ORDER BY seq').all(id) as Row[];
   const out: string[] = [];
   for (const row of rows) { const text = String(row.content); for (let at = 0; at < text.length; at += 64) out.push(text.slice(at, at + 64)); }
   return out;
@@ -181,20 +181,20 @@ export async function fileUploadContent(db: SqlDatabase, id: string): Promise<st
 /** Remove an upload unless a part is being received (`now`: a lease still running then keeps it). True when removed. */
 export async function deleteFileUpload(db: SqlDatabase, id: string, now: number): Promise<boolean> {
   return db.transaction(async () => {
-    const removed = Number((await db.prepare('DELETE FROM file_uploads WHERE id = ? AND (busyUntil IS NULL OR busyUntil < ?)').run(id, now)).changes ?? 0) === 1;
-    if (removed) await db.prepare('DELETE FROM file_upload_parts WHERE uploadId = ?').run(id);
+    const removed = Number((await db.prepare('DELETE FROM resumable_uploads WHERE id = ? AND (busyUntil IS NULL OR busyUntil < ?)').run(id, now)).changes ?? 0) === 1;
+    if (removed) await db.prepare('DELETE FROM resumable_upload_parts WHERE uploadId = ?').run(id);
     return removed;
   });
 }
 
 /** Uploads past their expiry and not receiving (at most `limit`, oldest first). */
 export async function expiredFileUploads(db: SqlDatabase, now: number, limit = 500): Promise<FileUploadRow[]> {
-  return (await db.prepare('SELECT * FROM file_uploads WHERE expiresAt <= ? AND (busyUntil IS NULL OR busyUntil < ?) ORDER BY expiresAt LIMIT ?')
+  return (await db.prepare('SELECT * FROM resumable_uploads WHERE expiresAt <= ? AND (busyUntil IS NULL OR busyUntil < ?) ORDER BY expiresAt LIMIT ?')
     .all(now, now, limit) as Row[]).map(uploadFromRow);
 }
 
 /** A project's uploads go with it. */
 export async function deleteProjectFileUploads(db: SqlDatabase, projectId: string): Promise<void> {
-  await db.prepare('DELETE FROM file_upload_parts WHERE uploadId IN (SELECT id FROM file_uploads WHERE projectId = ?)').run(projectId);
-  await db.prepare('DELETE FROM file_uploads WHERE projectId = ?').run(projectId);
+  await db.prepare('DELETE FROM resumable_upload_parts WHERE uploadId IN (SELECT id FROM resumable_uploads WHERE projectId = ?)').run(projectId);
+  await db.prepare('DELETE FROM resumable_uploads WHERE projectId = ?').run(projectId);
 }

@@ -262,7 +262,7 @@ describe('resumable uploads (tus 1.0)', () => {
     await f.resources.deleteAttachment(f.data.id);
     expect((await f.patch(location, 0, Buffer.alloc(100))).status).toBe(410);
     // Upkeep removes it once it expires, with nothing left to reclaim.
-    await f.store.db.prepare('UPDATE file_uploads SET expiresAt = ? WHERE id = ?').run(Date.now() - 1, f.idOf(location));
+    await f.store.db.prepare('UPDATE resumable_uploads SET expiresAt = ? WHERE id = ?').run(Date.now() - 1, f.idOf(location));
     expect(await f.resources.expireUploads()).toBe(1);
     expect((await f.head(location)).status).toBe(404);
   }, 60_000);
@@ -303,7 +303,7 @@ describe('resumable uploads (tus 1.0)', () => {
     const left = await f.created(4 * 1024 * 1024, { path: 'site/data/raw/left.bin' });
     expect((await f.patch(left, 0, crypto.randomBytes(3 * 1024 * 1024))).status).toBe(204);
     const withLeft = await f.files('data');
-    await f.store.db.prepare('UPDATE file_uploads SET expiresAt = ? WHERE id = ?').run(Date.now() - 1, f.idOf(left));
+    await f.store.db.prepare('UPDATE resumable_uploads SET expiresAt = ? WHERE id = ?').run(Date.now() - 1, f.idOf(left));
     expect((await f.patch(left, 3 * 1024 * 1024, Buffer.alloc(10))).status).toBe(410);
     await f.resources.maintainRepositories();
     expect((await f.head(left)).status).toBe(404);
@@ -333,7 +333,7 @@ const postgres = process.env.KARMAX_TEST_POSTGRES_URL;
     expect((await f.read('site/data/raw/pg.bin')).equals(file)).toBe(true);
     const left = await f.created(100, { path: 'site/data/raw/left.bin' });
     expect((await (await fetch(`${f.base}/uploads`, { headers: { authorization: `Bearer ${f.maintainer}` } })).json() as any).uploads).toHaveLength(1);
-    await f.store.db.prepare('UPDATE file_uploads SET expiresAt = ? WHERE id = ?').run(Date.now() - 1, f.idOf(left));
+    await f.store.db.prepare('UPDATE resumable_uploads SET expiresAt = ? WHERE id = ?').run(Date.now() - 1, f.idOf(left));
     await f.resources.maintainRepositories();
     expect((await f.head(left)).status).toBe(404);
   }, 180_000);
