@@ -64,6 +64,9 @@ import { WebSocket as WebSocketClient, WebSocketServer } from 'ws';
 import { RelayHub } from './relay-hub.js';
 import type { Client } from '@temporalio/client';
 import { KarmaxApi, CapabilityError, NotFoundError, ValidationError } from '../platform/api.js';
+import { ConflictError } from '../platform/errors.js';
+import { listAutoApprovals, organizationAllowsAutoApprove, personAutoApproves, setOrganizationAutoApprove, setPersonAutoApprove } from '../platform/task-authorizer.js';
+import { documentedAuthorizer } from '../domain/task-authorizer.js';
 import type { ChildTaskSummary, FileRef, ImageRef, KarmaxEvent, Organization, PromotedArtifact, PushSubscriptionRecord, TaskRecord, TaskView, WorldProviderConnection } from '../domain/types.js';
 import { BRAND_FILES, brandIconOf, isBrandIcon, isSkin, isTaskList, siteNameError, siteNameOf, skinOf, taskListOf, BRAND } from '../domain/brand.js';
 import { Store } from '../store/db.js';
@@ -359,6 +362,12 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   if (p === '/api/user/relay' || /^\/api\/relay\/requests\/[^/]+\/(?:allow|deny)$/.test(p)) return 'none';
   if (/^\/api\/tasks\/[^/]+\/relay\/requests$/.test(p)) return read ? 'task:read' : 'none';
   if (/^\/api\/organizations\/[^/]+\/relay-settings$/.test(p)) return read ? 'organization:read' : 'organization:edit';
+  // A task's Authorizer and "Approve all I hold" (wiki features/task-authorizer): a person's
+  // own opt-in and list are theirs (the handler takes the human subject); Revoke and the
+  // task's field are checked by the API (the person approved for, or who may edit the task).
+  if (p === '/api/user/auto-approve' || p === '/api/user/auto-approvals' || /^\/api\/auto-approvals\/[^/]+\/revoke$/.test(p)) return 'none';
+  if (/^\/api\/organizations\/[^/]+\/auto-approve$/.test(p)) return read ? 'organization:read' : 'organization:edit';
+  if (/^\/api\/tasks\/[^/]+\/authorizer$/.test(p)) return 'task:read';
   // A spend is decided by who decides its card: payment:write for an
   // organization's or project's, only its owner for a person's (the handler checks).
   if (/^\/api\/payments\/requests\/[^/]+\/(?:approve|deny|route)$/.test(p)
@@ -7774,6 +7783,19 @@ export class Gateway {
       if (runAgainMatch && method === 'POST') {
         return this.json(res, 200, await api.runAgain(token, runAgainMatch[1]!));
       }
+      // Who decides the task's requests (wiki features/task-authorizer).
+      const authorizerMatch = p.match(/^\/api\/tasks\/([^/]+)\/authorizer$/);
+      if (authorizerMatch && method === 'PUT') {
+        const b = await this.body(req);
+        if (!Object.hasOwn(b, 'authorizer')) return this.json(res, 400, { error: 'authorizer required: a list of selectors, or null' });
+        return this.json(res, 200, await api.setTaskAuthorizer(token, authorizerMatch[1]!, b.authorizer));
+      }
+      if (authorizerMatch && method === 'GET') {
+        const task = await store.getTask(authorizerMatch[1]!);
+        if (!task) return this.json(res, 404, { error: 'task not found' });
+        const effective = await api.taskAuthorizer(task);
+        return this.json(res, 200, { authorizer: effective ? documentedAuthorizer(effective) : null });
+      }
       const delegationMatch = p.match(/^\/api\/tasks\/([^/]+)\/delegation$/);
       if (delegationMatch && method === 'DELETE') {
         return this.json(res, 200, await api.revokeTaskDelegation(token, delegationMatch[1]!));
@@ -10321,24 +10343,9 @@ export class Gateway {
             }
           }
           try {
-            const resolved = (await vault.resolve(vres[1]!, { action: action as any, by: personalOwner && authRecord ? decidingPrincipal(authRecord) : principal, itemId: b.itemId ? String(b.itemId) : undefined }));
-            await recordAvatarDecision(store, authRecord, { taskId: resolved.taskId, requestId: resolved.id }, action, b.reason).catch(() => false);
-            const item = resolved.itemId ? (await vault.decisionItem(resolved.itemId)) : undefined;
-            const label = item?.label ?? resolved.domain ?? 'credential';
-            const decidedBy = await this.avatarDecisionLine(resolved.taskId, resolved.id, resolved.resolution?.by);
-            const message = `[${(await this.siteName)} credential decision]\n\n` + (action === 'deny'
-              ? `Access to "${label}" was denied.${decidedBy} Do not request it again; continue without it or explain why the task cannot proceed.`
-              : `Access to "${label}" was approved (${action}).${decidedBy} ${credentialUseText(item, resolved.mode, action as "once" | "task" | "always")}`);
-            const resume = await api.resumeAfterCredentialDecision(resolved.taskId, message);
-            const task = (await store.getTask(resolved.taskId));
-            if (task && (await store.getProject(task.projectId))?.organizationId === organizationId) {
-              (await this.emitTaskEvent({
-                taskId: resolved.taskId,
-                type: 'credential.approval-resolved',
-                ts: Date.now(),
-                payload: { requestId: resolved.id, itemId: resolved.itemId, action, resumed: resume.resumed },
-              }));
-            }
+            const { resolved, resume } = await this.applyCredentialDecision(vault, vres[1]!, action as 'once' | 'task' | 'always' | 'deny',
+              personalOwner && authRecord ? decidingPrincipal(authRecord) : principal, organizationId,
+              { authRecord, reason: b.reason, ...(b.itemId ? { itemId: String(b.itemId) } : {}) });
             return this.json(res, 200, { ...(await this.credentialRequestView(resolved, organizationId)), resume });
           } catch (e) {
             return this.json(res, 400, { error: e instanceof Error ? e.message : String(e) });
@@ -11168,6 +11175,9 @@ export class Gateway {
       // ── a person's own vault items and the Authorizer deciding for them (wiki features/personal-items) ──
       const userVault = p.match(/^\/api\/user\/vault\/items(?:\/([^/]+)(\/reveal)?)?$/);
       if (userVault || p === '/api/user/personal-avatars') return this.personalVaultRoute(req, res, method, url, callerIdentity, userVault);
+      if (p === '/api/user/auto-approve' || p === '/api/user/auto-approvals' || /^\/api\/auto-approvals\/[^/]+\/revoke$/.test(p)
+        || /^\/api\/organizations\/[^/]+\/auto-approve$/.test(p))
+        return this.autoApproveRoute(req, res, method, p, url, callerIdentity, token);
       const userConnection = p.match(/^\/api\/user\/connections(?:\/([^/]+))?$/);
       if (userConnection) return this.personalConnectionsRoute(req, res, method, callerIdentity, userConnection[1]);
       const userManager = p.match(/^\/api\/user\/password-managers(?:\/([^/]+)(\/items)?)?$/);
@@ -13057,6 +13067,79 @@ export class Gateway {
   }
 
   /**
+   * "Approve all I hold" (wiki features/task-authorizer):
+   * - `GET /api/user/auto-approve`: per organization of yours, whether you
+   *   turned it on and whether the organization allows it;
+   * - `PUT /api/user/auto-approve {organizationId, enabled}`: only you, from
+   *   your own session or the CLI — never an agent acting for you, never an
+   *   administrator; refused while the organization disallows it;
+   * - `GET /api/user/auto-approvals?organizationId=`: what it approved for you,
+   *   newest first, each with Revoke;
+   * - `POST /api/auto-approvals/:requestId/revoke`: you, or whoever may edit the task;
+   * - `GET|PUT /api/organizations/:id/auto-approve {allowed}`: the organization's
+   *   switch (organization:edit, checked by the gateway); off stops every
+   *   automatic approval there at once.
+   */
+  private async autoApproveRoute(req: http.IncomingMessage, res: http.ServerResponse, method: string, p: string, url: URL,
+    identity: CallerIdentity, token: string) {
+    const store = this.deps.store;
+    const orgSetting = p.match(/^\/api\/organizations\/([^/]+)\/auto-approve$/);
+    if (orgSetting) {
+      const organizationId = orgSetting[1]!;
+      if (!(await store.getOrganization(organizationId))) return this.json(res, 404, { error: 'organization not found' });
+      if (method === 'PUT') {
+        const body = await this.body(req);
+        if (typeof body.allowed !== 'boolean') return this.json(res, 400, { error: 'allowed must be true or false' });
+        await setOrganizationAutoApprove(store, organizationId, body.allowed, actorPrincipal(identity.actor));
+      } else if (method !== 'GET') return this.json(res, 405, { error: 'GET or PUT' });
+      return this.json(res, 200, { allowed: await organizationAllowsAutoApprove(store, organizationId),
+        canManage: (await this.authz.check(token, 'organization:edit', { organizationId })).ok });
+    }
+    const revoke = p.match(/^\/api\/auto-approvals\/([^/]+)\/revoke$/);
+    if (revoke) {
+      if (method !== 'POST') return this.json(res, 405, { error: 'POST' });
+      try { return this.json(res, 200, await this.deps.api.revokeAutoApproval(token, revoke[1]!)); }
+      catch (error) {
+        return this.json(res, error instanceof NotFoundError ? 404 : error instanceof CapabilityError ? 403 : error instanceof ConflictError ? 409 : 400,
+          { error: error instanceof Error ? error.message : String(error) });
+      }
+    }
+    let userId: string;
+    try { userId = requireHumanSubject(identity).userId; }
+    catch { return this.json(res, 403, { error: 'a person is required' }); }
+    if (p === '/api/user/auto-approvals') {
+      if (method !== 'GET') return this.json(res, 405, { error: 'GET' });
+      const organizationId = url.searchParams.get('organizationId') ?? '';
+      if (!(await store.hasOrganizationMembershipAsync(organizationId, userId))) return this.json(res, 404, { error: 'not a member of that organization' });
+      const records = await listAutoApprovals(store, userId, organizationId);
+      return this.json(res, 200, await Promise.all(records.map(async (record) => {
+        const task = await store.getTask(record.taskId);
+        return { ...record, task: task ? { id: task.id, ...(task.num != null ? { num: task.num } : {}), title: task.title, projectId: task.projectId } : undefined };
+      })));
+    }
+    if (method === 'GET') {
+      const organizations = [];
+      for (const organizationId of (await store.personReachAsync(userId)).memberOf)
+        organizations.push({ organizationId, name: (await store.getOrganization(organizationId))?.name ?? organizationId,
+          enabled: await personAutoApproves(store, userId, organizationId), allowed: await organizationAllowsAutoApprove(store, organizationId) });
+      return this.json(res, 200, { organizations });
+    }
+    if (method !== 'PUT') return this.json(res, 405, { error: 'GET or PUT /api/user/auto-approve' });
+    // Only the person, signed in themselves: never an agent acting for them, never someone for them.
+    if (identity.actor.kind !== 'interactive-human')
+      return this.json(res, 403, { error: 'Only you can turn this on or off, from your own session or the CLI; an agent acting for you cannot.' });
+    const body = await this.body(req);
+    if (typeof body.organizationId !== 'string' || typeof body.enabled !== 'boolean')
+      return this.json(res, 400, { error: 'organizationId and enabled (true or false) required' });
+    if (!(await store.hasOrganizationMembershipAsync(body.organizationId, userId))) return this.json(res, 404, { error: 'not a member of that organization' });
+    if (body.enabled && !(await organizationAllowsAutoApprove(store, body.organizationId)))
+      return this.json(res, 409, { error: 'This organization turned off automatic approvals.' });
+    await setPersonAutoApprove(store, userId, body.organizationId, body.enabled);
+    return this.json(res, 200, { organizationId: body.organizationId, enabled: body.enabled,
+      allowed: await organizationAllowsAutoApprove(store, body.organizationId) });
+  }
+
+  /**
    * `POST /api/payments/requests/:id/route`: a spend on a person's card that
    * asks them goes to them — their inbox — and, when the card lets their
    * Authorizer decide, to the Authorizer they chose (called for them). Called by the
@@ -13066,7 +13149,17 @@ export class Gateway {
     const store = this.deps.store;
     if (caller.taskId !== request.taskId) return { status: 403, body: { error: 'only the asking task routes its spend request' } };
     const card = request.cardId ? (await store.getCard(request.cardId)) as import('../autonomy/payments.js').Card | undefined : undefined;
-    if (card?.scope !== 'user' || !card.scopeId || request.status !== 'pending_approval') return { status: 200, body: { routed: false } };
+    if (!card || request.status !== 'pending_approval') return { status: 200, body: { routed: false } };
+    // An organization's or project's card: to the task's Authorizers who may approve it
+    // (wiki features/task-authorizer), once; none can, it waits on the task's card as before.
+    if (card.scope !== 'user') {
+      const key = `spend-routed:${request.id}`;
+      if (await store.kvGet(key)) return { status: 200, body: { routed: true, again: true } };
+      await store.kvSet(key, String(Date.now()));
+      const routed = await this.deps.api!.routeSpendByAuthorizer(request, card);
+      return { status: 200, body: { routed: !!routed?.audience.length, ...routed } };
+    }
+    if (!card.scopeId) return { status: 200, body: { routed: false } };
     if (!this.deps.paymentRegistry && !this.deps.payments) return { status: 503, body: { error: 'payments are unavailable' } };
     const { BudgetService } = await import('../autonomy/payments.js');
     // Its owner gone (or the card no longer shared): nobody can approve it.
@@ -13463,10 +13556,82 @@ export class Gateway {
     return { kind: 'organization' };
   }
 
+  /** Decide a credential request (its resolve route, or a person's "Approve all I
+   *  hold"): resolve it, record an Authorizer's decision, tell the agent and resume it, announce it. */
+  private async applyCredentialDecision(vault: VaultItems, requestId: string, action: 'once' | 'task' | 'always' | 'deny', by: string,
+    organizationId: string, opts: { authRecord?: ScopedToken; reason?: unknown; itemId?: string; automatic?: string } = {}) {
+    const store = this.deps.store;
+    const resolved = (await vault.resolve(requestId, { action, by, ...(opts.itemId ? { itemId: opts.itemId } : {}) }));
+    await recordAvatarDecision(store, opts.authRecord, { taskId: resolved.taskId, requestId: resolved.id }, action, opts.reason).catch(() => false);
+    const item = resolved.itemId ? (await vault.decisionItem(resolved.itemId)) : undefined;
+    const label = item?.label ?? resolved.domain ?? 'credential';
+    const decidedBy = opts.automatic ? ` Approved automatically for ${opts.automatic}.` : await this.avatarDecisionLine(resolved.taskId, resolved.id, resolved.resolution?.by);
+    const message = `[${(await this.siteName)} credential decision]\n\n` + (action === 'deny'
+      ? `Access to "${label}" was denied.${decidedBy} Do not request it again; continue without it or explain why the task cannot proceed.`
+      : `Access to "${label}" was approved (${action}).${decidedBy} ${credentialUseText(item, resolved.mode, action)}`);
+    const resume = await this.deps.api.resumeAfterCredentialDecision(resolved.taskId, message);
+    const task = (await store.getTask(resolved.taskId));
+    if (task && (await store.getProject(task.projectId))?.organizationId === organizationId) {
+      (await this.emitTaskEvent({
+        taskId: resolved.taskId,
+        type: 'credential.approval-resolved',
+        ts: Date.now(),
+        payload: { requestId: resolved.id, itemId: resolved.itemId, action, resumed: resume.resumed, ...(opts.automatic ? { automatic: true } : {}) },
+      }));
+    }
+    return { resolved, resume };
+  }
+
+  /**
+   * A person's "Approve all I hold" (wiki features/task-authorizer): a request
+   * the task's Authorizer field routed to them quietly is approved for this
+   * task, as them — the engine's rule for their click decides whether it may
+   * be, now. When it may not, the request is announced and waits for them
+   * like any other.
+   */
+  private async approveCredentialAutomatically(vault: VaultItems, raised: CredentialAccessRequest, organizationId: string): Promise<void> {
+    const store = this.deps.store;
+    const api = this.deps.api;
+    const userId = raised.authorizerRoute?.asked[0]?.startsWith('user:') ? raised.authorizerRoute.asked[0].slice(5) : undefined;
+    const task = await store.getTask(raised.taskId);
+    let approved = false;
+    if (userId && task && (await api.autoApprovalStillApplies(task, userId, organizationId))) {
+      const token = await api.autoApproverToken(userId, task, organizationId);
+      const record = token ? await this.deps.tokens.verify(token) : undefined;
+      try {
+        if (token && record) {
+          const asker = await this.authz.principalOf(record, token);
+          const decision = await this.authz.authorize(asker, { kind: 'decide-request', type: 'credential', request: raised, organizationId, verb: 'approve' } as never);
+          if (decision.allow) {
+            const name = (await store.userDisplayName(userId)) ?? 'its Authorizer';
+            await this.applyCredentialDecision(vault, raised.id, 'task', `user:${userId}`, organizationId, { automatic: name });
+            const at = Date.now();
+            await vault.markAuto(raised.id, { userId, at });
+            const item = raised.itemId ? await vault.decisionItem(raised.itemId) : undefined;
+            await api.noteAutoApproval({ kind: 'credential', requestId: raised.id, taskId: task.id, projectId: task.projectId, organizationId,
+              userId, at, what: `${raised.mode === 'reveal' ? 'see' : 'use'} ${item?.label ?? raised.domain ?? 'a credential'}` });
+            approved = true;
+          }
+        }
+      } catch { approved = false; } finally { if (token) await this.deps.tokens.revoke(token).catch(() => undefined); }
+    }
+    if (!approved) await vault.announceRequest(raised.id);
+  }
+
   /** Every credential request an agent raises: a sub-task's comes through its
    * parent, whose agent is told (src/platform/sub-task-asks.ts). */
   private async requestCredential(token: string, vault: VaultItems, args: Parameters<VaultItems['request']>[0] & { taskId: string }) {
-    const { raised, ...decision } = (await vault.request({ ...args, via: await this.deps.api.viaParent(args.taskId) }));
+    const { raised, quiet, ...decision } = (await vault.request({ ...args, via: await this.deps.api.viaParent(args.taskId),
+      // Whom the task's Authorizer field asks (wiki features/task-authorizer).
+      route: (item) => this.deps.api.credentialAuthorizerRoute(args.taskId, item) }));
+    // Parked without telling anyone: a person's "Approve all I hold" decides it now.
+    if (raised && quiet) {
+      const organizationId = (await this.deps.store.taskAttribution?.(raised.taskId))?.organizationId ?? 'org_personal';
+      await this.approveCredentialAutomatically(vault, raised, organizationId);
+      const after = (await vault.requests({ taskId: raised.taskId })).find((request) => request.id === raised.id);
+      if (after?.status === 'granted') return { ...decision, status: 'granted' as const,
+        next: 'Approved automatically for this task. Your next turn holds it: retry then.' };
+    }
     if (raised?.via) {
       const item = raised.itemId ? await vault.get(raised.itemId) : undefined;
       await this.deps.api.tellParentOf(args.taskId, { credential: raised, label: item?.label ?? raised.domain ?? raised.name ?? 'credential' });

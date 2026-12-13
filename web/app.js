@@ -2676,6 +2676,7 @@ function renderField(f, own, inherited, withChips, alt, agentOpts) {
   if (f.type === 'computer') return `<div class="form-row" data-row="${esc(f.name)}">${label}${computerBlockHtml(f.name, own, inherited, agentOpts)}</div>`;
   if (f.type === 'confirmer') return `<div class="form-row" data-row="${esc(f.name)}">${label}${renderConfirmerField(f, own, inherited, alt)}</div>`;
   if (f.type === 'responder') return `<div class="form-row" data-row="${esc(f.name)}">${label}${renderResponderField(f, own, inherited, alt)}</div>`;
+  if (f.type === 'authorizer') return `<div class="form-row" data-row="${esc(f.name)}">${label}${authorizerFieldHtml(f, own, inherited)}</div>`;
   if (f.type === 'text') {
     // The prompt field also carries durable uploads and wiki context.
     const placeholder = withChips ? 'Describe the task (drop files here, type [[ to add wiki context)' : (f.placeholder || '');
@@ -3568,6 +3569,118 @@ function readResponder(box) {
   return { kind: 'agent', ...readAgentBlock(box.querySelector('.agent-field')) };
 }
 
+// ── Authorizer field (wiki features/task-authorizer) ──────────────────────────
+// Who decides a task's requests for more: chips (Creator, people, teams, a
+// task's agent, an Authorizer) and a small + picker. Stored as selectors
+// (`@creator`, `user:<id>`, `@team:<slug>`, `task:<id>`, `authorizer:<id>`).
+const AUTHORIZER_LEVELS = { '@creator': 'Creator', '@maintainers': 'Maintainers', '@admins': 'Administrators', '@superadmins': 'Super-administrators', '@owners': 'Owners' };
+const AUTHORIZER_AUTO_TIP = 'You approve automatically what you hold, for your own tasks (Profile → Personal).';
+function authorizerLabel(selector) {
+  if (AUTHORIZER_LEVELS[selector]) return AUTHORIZER_LEVELS[selector];
+  const [kind, ...rest] = String(selector).split(':');
+  const id = rest.join(':');
+  if (kind === 'user') return principalLabel({ kind: 'user', userId: id });
+  if (kind === '@team') return S.teams.find((t) => t.slug === id)?.name || id;
+  if (kind === 'task') { const t = taskRecord(id); return `${t?.num != null ? `#${t.num}` : 'Task'}’s agent`; }
+  if (kind === 'avatar' || kind === 'authorizer') return `✦ ${S.avatars?.find((a) => a.id === id)?.name || 'Authorizer'}`;
+  return selector;
+}
+function authorizerValueOf(value) {
+  return (Array.isArray(value) ? value : typeof value === 'string' ? value.split(',') : []).map((s) => String(s).trim()).filter(Boolean)
+    .map((s) => (s.startsWith('avatar:') ? `authorizer:${s.slice(7)}` : s));
+}
+function authorizerOptions() {
+  return [
+    ...Object.entries(AUTHORIZER_LEVELS).map(([value, label]) => ({ value, label })),
+    ...S.organizationMembers.map((m) => ({ value: `user:${m.userId}`, label: principalLabel({ kind: 'user', userId: m.userId }) })),
+    ...S.teams.map((t) => ({ value: `@team:${t.slug}`, label: `Team · ${t.name}` })),
+    ...(S.avatars || []).filter((a) => a.callable).map((a) => ({ value: `authorizer:${a.id}`, label: `✦ ${a.name}` })),
+  ];
+}
+// Whether you approve automatically in the current organization (loaded once per page).
+function myAutoApprove() {
+  const org = S.organizationId || currentOrg()?.id;
+  if (S.autoApprove === undefined) {
+    S.autoApprove = null;
+    api('/api/user/auto-approve').then((r) => { S.autoApprove = Object.fromEntries((r?.organizations || []).map((o) => [o.organizationId, o])); }, () => {});
+  }
+  const mine = S.autoApprove?.[org];
+  return !!mine?.enabled && !!mine?.allowed;
+}
+function authorizerChipsHtml(value, { frozen = false } = {}) {
+  const me = S.user?.id;
+  return authorizerValueOf(value).map((selector) => {
+    const auto = me && (selector === `user:${me}` || selector === '@creator') && myAutoApprove();
+    return `<span class="az-chip" data-az="${esc(selector)}" title="${esc(selector)}">${esc(authorizerLabel(selector))}${auto ? `<span class="az-auto" title="${esc(AUTHORIZER_AUTO_TIP)}">⚡</span>` : ''}${frozen ? '' : `<button type="button" class="az-x" aria-label="Remove ${esc(authorizerLabel(selector))}">×</button>`}</span>`;
+  }).join('');
+}
+function authorizerFieldHtml(f, own, inherited, { frozen = false, live = '' } = {}) {
+  const value = authorizerValueOf(eff(own, inherited) ?? f.default ?? ['@creator']);
+  return `<div class="authorizer-field" data-field="${esc(f.name)}" data-ftype="authorizer" ${inhAttr(inherited ?? f.default)} data-value='${esc(JSON.stringify(value))}'${live ? ` data-live-task="${esc(live)}"` : ''}>
+    <span class="az-chips">${authorizerChipsHtml(value, { frozen })}</span>${frozen ? '' : `<span class="combo az-add"><input class="az-input" aria-label="Add an Authorizer" placeholder="+" autocomplete="off" spellcheck="false"><button type="button" class="combo-caret" tabindex="-1" aria-label="Show people, teams and agents">▾</button><div class="combo-menu" hidden></div></span>`}
+  </div>`;
+}
+function readAuthorizer(box) {
+  try { return JSON.parse(box.dataset.value || '[]'); } catch { return []; }
+}
+function setAuthorizer(box, value) {
+  box.dataset.value = JSON.stringify(value);
+  box.querySelector('.az-chips').innerHTML = authorizerChipsHtml(value);
+  box.dispatchEvent(new Event('change', { bubbles: true }));
+  // On a started task's Parameters it is saved at once: the platform reads it at each request.
+  if (box.dataset.liveTask) saveLiveAuthorizer(box, value);
+}
+async function saveLiveAuthorizer(box, value) {
+  try {
+    const taskId = box.dataset.liveTask;
+    await api(`/api/tasks/${encodeURIComponent(taskId)}/authorizer`, { method: 'PUT', body: JSON.stringify({ authorizer: value.length ? value : null }) });
+    const rec = taskRecord(taskId);
+    if (rec) rec.params = { ...rec.params, authorizer: value };
+    toast('Authorizer saved');
+    // Now the task's own: its source mark goes.
+    S.paramEffectiveLoading = null;
+    loadParamEffective(taskId);
+  } catch (error) {
+    toast(error?.message || 'Could not change the Authorizer', true);
+    loadParamEffective?.(box.dataset.liveTask);
+  }
+}
+const AUTHORIZER_SELECTOR = /^(@creator|@maintainers|@admins|@superadmins|@owners|user:\S+|@team:\S+|task:\S+|authorizer:\S+)$/;
+function addAuthorizer(box, raw) {
+  const selector = String(raw || '').trim().replace(/^avatar:/, 'authorizer:');
+  if (!selector) return;
+  if (!AUTHORIZER_SELECTOR.test(selector)) { toast('Name a person, team, @creator, task:<id> or authorizer:<id>', true); return; }
+  const value = readAuthorizer(box);
+  if (!value.includes(selector)) setAuthorizer(box, [...value, selector]);
+}
+function resetAuthorizerField(box, attr = 'data-inherit') {
+  const value = authorizerValueOf(JSON.parse(box.getAttribute(attr) || 'null') ?? ['@creator']);
+  setAuthorizer(box, value.length ? value : ['@creator']);
+}
+globalThis.document?.addEventListener('click', (event) => {
+  const x = event.target?.closest?.('.authorizer-field .az-x');
+  if (!x) return;
+  const box = x.closest('.authorizer-field');
+  const chip = x.closest('.az-chip');
+  const next = readAuthorizer(box).filter((selector) => selector !== chip.dataset.az);
+  // At least one: none would be "everyone who can", which is the fallback anyway.
+  if (!next.length) { toast('Keep at least one Authorizer: if none can grant something, everyone who can is asked anyway.', true); return; }
+  setAuthorizer(box, next);
+});
+globalThis.document?.addEventListener('focusin', (event) => {
+  const input = event.target?.closest?.('.authorizer-field .az-input');
+  if (!input || input.dataset.wired) return;
+  input.dataset.wired = '1';
+  const box = input.closest('.authorizer-field');
+  const combo = input.closest('.az-add');
+  wireCombo(combo, () => authorizerOptions().filter((o) => !readAuthorizer(box).includes(o.value)));
+  input.addEventListener('change', (e) => { e.stopPropagation(); if (input.value.trim()) { addAuthorizer(box, input.value); input.value = ''; } });
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && input.value.trim()) { e.preventDefault(); addAuthorizer(box, input.value); input.value = ''; }
+  });
+  input.dispatchEvent(new Event('focus'));
+});
+
 // Read a form's values back out; only return fields CHANGED from inherited.
 function collectForm(root, fields) {
   const out = {};
@@ -3606,6 +3719,13 @@ function collectForm(root, fields) {
       const inh = JSON.parse(box.getAttribute('data-inherit') || 'null');
       const route = readResponder(box);
       if (f.required || !sameJson(normResponder(route), normResponder(responderOf(inh)))) out[f.name] = route;
+      continue;
+    }
+    if (f.type === 'authorizer') {
+      const box = root.querySelector(`.authorizer-field[data-field="${CSS.escape(f.name)}"]`);
+      if (!box) continue;
+      const value = readAuthorizer(box);
+      if (f.required || !sameJson(value, authorizerValueOf(JSON.parse(box.getAttribute('data-inherit') || 'null') ?? f.default))) out[f.name] = value;
       continue;
     }
     if (f.type === 'repoBranches') {
@@ -4685,6 +4805,7 @@ function wireFieldResets(root, fields) {
     else if (f.type === 'confirmer') box = root.querySelector(`.confirmer-field[data-confirmer="${CSS.escape(f.role || f.name)}"]`);
     else if (f.type === 'responder') box = root.querySelector(`.responder-field[data-responder="${CSS.escape(f.role || f.name)}"]`);
     else if (f.type === 'repoBranches') box = root.querySelector(`.repo-branches-field[data-repo-branches="${CSS.escape(f.name)}"]`);
+    else if (f.type === 'authorizer') box = root.querySelector(`.authorizer-field[data-field="${CSS.escape(f.name)}"]`);
     else el = root.querySelector(`[data-field="${CSS.escape(f.name)}"]`);
     const target = box || el;
     if (!target) continue;
@@ -4700,6 +4821,7 @@ function wireFieldResets(root, fields) {
         else if (f.type === 'confirmer') resetConfirmerField(box, attr);
         else if (f.type === 'responder') resetResponderField(box, attr);
         else if (f.type === 'repoBranches') resetRepoBranches(box, attr);
+        else if (f.type === 'authorizer') resetAuthorizerField(box, attr);
         else resetPlainField(el, f, attr);
         sync();
       });
@@ -4737,6 +4859,10 @@ function fieldDiffers(root, f, attr = 'data-inherit') {
   if (f.type === 'repoBranches') {
     const box = root.querySelector(`.repo-branches-field[data-repo-branches="${CSS.escape(f.name)}"]`);
     return !!box && !sameJson(readRepoBranches(box), normRepoBranches(box, JSON.parse(box.getAttribute(attr) || 'null')));
+  }
+  if (f.type === 'authorizer') {
+    const box = root.querySelector(`.authorizer-field[data-field="${CSS.escape(f.name)}"]`);
+    return !!box && !sameJson(readAuthorizer(box), authorizerValueOf(JSON.parse(box.getAttribute(attr) || 'null') ?? f.default));
   }
   const el = root.querySelector(`[data-field="${CSS.escape(f.name)}"]`);
   if (!el) return false;
@@ -8610,7 +8736,7 @@ function paramMenuFields() {
   for (const s of S.schema || []) {
     for (const p of s.params || []) {
       if (PARAM_NAME_SKIP.has(p.name) || (p.scopes && !p.scopes.includes('task'))) continue;
-      if (p.type === 'confirmer' || p.type === 'responder') continue;
+      if (p.type === 'confirmer' || p.type === 'responder' || p.type === 'authorizer') continue;
       if (p.type === 'agent') {
         for (const { sub, label } of AGENT_SUBFIELDS) {
           const key = `agent_${p.name}.${sub}`;
@@ -12010,7 +12136,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
   // The main column reads like the task it describes: the prompt, the agent
   // that does it, who answers its questions, who reviews it, the computer it
   // runs on, then its branches and when it starts.
-  const agentRank = (f) => (f.type === 'agent' ? 0 : f.type === 'responder' ? 1 : f.type === 'confirmer' ? 2 : f.type === 'computer' ? 2.5 : 3);
+  const agentRank = (f) => (f.type === 'agent' ? 0 : f.type === 'responder' ? 1 : f.type === 'authorizer' ? 1.5 : f.type === 'confirmer' ? 2 : f.type === 'computer' ? 2.5 : 3);
   const agentFields = restFields.filter((f) => agentRank(f) < 3).sort((a, b) => agentRank(a) - agentRank(b));
   // "Allow several branches" does nothing for a task without repositories.
   const otherFields = restFields.filter((f) => agentRank(f) === 3 && (f.name !== 'multiPr' || worksInRepositories(projectId, inherited)));
@@ -21791,6 +21917,15 @@ function paramsSection(v) {
       return `<div class="${isEditable ? 'pf-edit-row' : 'pf-frozen'}" data-row="${esc(f.name)}"><div class="form-row">${label}${block}</div></div>`;
     }
     if (f.type === 'coordinator') return coordinatorParamRow(f, own, isEditable, frozenLabel);
+    // Who decides its requests: changed any time while it runs, saved at once (PUT …/authorizer).
+    if (f.type === 'authorizer') {
+      const ownValue = rec?.params?.[f.name];
+      const value = ownValue ?? (ran && 'value' in ran ? ran.value : undefined);
+      const legacy = ran && !('value' in ran) && !ownValue && ran.source === 'start';
+      const block = authorizerFieldHtml(f, value ?? (legacy ? [] : undefined), legacy ? [] : inheritedAll[f.name], { frozen: terminal, live: terminal ? '' : v.taskId })
+        .replace('<span class="az-chips">', legacy ? '<span class="az-chips"><span class="pf-summary" title="Started before tasks had an Authorizer: everyone who can is asked">Everyone who can</span>' : '<span class="az-chips">');
+      return `<div class="form-row ${terminal ? 'pf-frozen' : 'pf-edit-row'}" data-row="${esc(f.name)}">${head(f, !terminal)}${block}</div>`;
+    }
     if (isEditable) return `<div class="pf-edit-row" data-row="${esc(f.name)}">${f.type === 'boolean'
       ? renderField(f, own, inherited).replace('<span style="flex:1"></span>', `${paramSourceHtml(f, v, rec, true)}<span style="flex:1"></span>`)
       : marked(renderField(f, own, inherited), f)}</div>`;
@@ -21804,7 +21939,7 @@ function paramsSection(v) {
   };
   // The task form's order: the prompt, its agents, then where it runs.
   const rank = (f) => (f.bind === 'prompt' ? -1 : f.type === 'agent' && !f.calledAgent ? 0 : f.type === 'responder' ? 1
-    : f.type === 'confirmer' ? 2 : f.calledAgent ? 3 : f.type === 'computer' ? 3.5 : 4);
+    : f.type === 'authorizer' ? 1.5 : f.type === 'confirmer' ? 2 : f.calledAgent ? 3 : f.type === 'computer' ? 3.5 : 4);
   const agentFields = fields.filter((f) => rank(f) < 4 && f.type !== 'coordinator').sort((a, b) => rank(a) - rank(b));
   // A run started without repositories ignores "Allow several branches" (worksInRepositories).
   const startedRepos = paramEffective(v, 'repos');
@@ -21838,7 +21973,7 @@ function paramsSection(v) {
   const triggers = `<div class="form-row pf-frozen" data-row="__triggers"><div class="label-row"><label>Triggers</label>${conceptTip('trigger')}${lock}<span class="label-row-fill"></span></div>
     <div class="pf-ro">${esc(starts.length ? triggerSummary(starts) : 'None')}</div></div>`;
   const avatar = rec?.params?.avatar;
-  const avatarRow = `<div class="form-row pf-frozen" data-row="__avatar"><div class="switch"><input type="checkbox" disabled ${avatar ? 'checked' : ''} aria-label="Authorizer"><label>Authorizer</label>${conceptTip('avatar')}${lock}<span style="flex:1"></span></div></div>`;
+  const avatarRow = `<div class="form-row pf-frozen" data-row="__avatar"><div class="switch"><input type="checkbox" disabled ${avatar ? 'checked' : ''} aria-label="Is an Authorizer"><label>Is an Authorizer</label>${conceptTip('avatar')}${lock}<span style="flex:1"></span></div></div>`;
   const coordinatorField = fields.find((f) => f.type === 'coordinator');
   const longRunning = fields.find((f) => f.name === 'longRunning');
   const coordinatorRows = [
@@ -21986,6 +22121,7 @@ function displayParam(f, val) {
     const route = responderOf(val);
     return route.kind === 'agent' ? `Agent (${agent(route)})` : (route.audience || ['@creator']).join(', ');
   }
+  if (f.type === 'authorizer') return authorizerValueOf(val).map(authorizerLabel).join(', ') || 'Everyone who can';
   if (Array.isArray(val)) return val.join(', ') || 'None';
   if (typeof val === 'boolean') return val ? 'On' : 'Off';
   if (f.optionLabels?.[val]) return f.optionLabels[val];
@@ -25762,7 +25898,7 @@ function avatarSectionHtml(value, judge) {
   const callers = (setting?.callableBy?.length && !everyone ? setting.callableBy : ['@project']).join(', ');
   return `<div class="form-row" data-row="__avatar">
     <div class="tf-avatar-line">
-      <label class="tf-avatar-toggle"><input type="checkbox" class="toggle" id="tf-avatar" ${setting ? 'checked' : ''}> Authorizer</label>${conceptTip('avatar')}
+      <label class="tf-avatar-toggle"><input type="checkbox" class="toggle" id="tf-avatar" ${setting ? 'checked' : ''}> Make it an Authorizer</label>${conceptTip('avatar')}
       <span class="risk-chip">! At your own risk</span>${policyTip(judge ? JUDGE_DISCLAIMER : AVATAR_DISCLAIMER)}
     </div>
     <div class="tf-avatar-options" ${setting ? '' : 'hidden'}>
@@ -29307,6 +29443,26 @@ async function hydrateOrganizationRelays(organizationId) {
   } catch (error) { paneError(box, error, () => hydrateOrganizationRelays(organizationId)); }
 }
 
+// Whether members may "Approve all I hold" here (wiki features/task-authorizer). Off stops it at once.
+async function hydrateOrganizationAutoApprove(organizationId) {
+  const box = $('#organization-auto-approve');
+  if (!box) return;
+  const url = `/api/organizations/${encodeURIComponent(organizationId)}/auto-approve`;
+  try {
+    const settings = await api(url);
+    if (!box.isConnected) return;
+    box.innerHTML = `<div class="setting-row"><label class="setting-label" for="organization-auto-approve-toggle">Automatic approvals</label>
+      <span class="setting-value"><input type="checkbox" class="toggle" id="organization-auto-approve-toggle" aria-label="Allow “Approve all I hold”" ${settings.allowed ? 'checked' : ''} ${settings.canManage ? '' : 'disabled'}><span class="dangerous-mark">Dangerous</span>${policyTip('Members may turn on “Approve all I hold”: requests from their own tasks are approved automatically, within what they hold. Off stops it at once.')}</span></div>`;
+    const input = box.querySelector('input');
+    input.onchange = async () => {
+      input.disabled = true;
+      try { const saved = await api(url, { method: 'PUT', body: JSON.stringify({ allowed: input.checked }) }); S.autoApprove = undefined; toast(saved.allowed ? 'Automatic approvals allowed' : 'Automatic approvals off'); }
+      catch (error) { input.checked = !input.checked; toast(error.message, true); }
+      finally { input.disabled = false; }
+    };
+  } catch (error) { paneError(box, error, () => hydrateOrganizationAutoApprove(organizationId)); }
+}
+
 // Where Ask goes (wiki features/computerless-tasks § Ask): a quick task per
 // question, or the organization's CEO.
 const ASK_CEO_TIP = 'Goes to the organization’s CEO: it can do any work and remembers every Ask.';
@@ -32064,6 +32220,7 @@ function credentialRequestRows(requests, items, { historyLimit = 5, showEmpty = 
           ${requestReasonLine(request, request.why, inTask)}
           ${request.asksAgain ? `<div class="approval-request-help">Asked again: ${esc(request.asksAgain)}</div>` : ''}
           ${subTaskAskLine(request)}
+          ${request.authorizerRoute?.fallback ? `<div class="approval-request-help">${authorizerRouteHtml(request)}</div>` : ''}
           ${request.kind === 'reset' ? `<div class="approval-request-help">Update it in the vault or send the task a reset code, then allow it; ${siteNameMarkup()} resumes the agent.</div>`
             : request.mode === 'reveal' ? `<div class="approval-request-warn">The agent will see it in plain text: it goes to the model provider and may end up in training data.</div>`
             : item?.type === 'passkey' ? '' : `<div class="approval-request-warn caution">The agent never sees it, but a misbehaving agent could still misuse it, e.g. on a malicious site.</div>`}
@@ -32085,7 +32242,7 @@ function credentialRequestRows(requests, items, { historyLimit = 5, showEmpty = 
       `<div class="approval-history-row"><span class="chip ${request.status === 'denied' ? 'failed' : 'done'}">${esc(request.status)}</span>
         <span>${request.itemId ? esc(itemLabel(request.itemId)) : esc(request.domain || request.name || '?')}</span>
         <span class="task-sub">${esc(({ once: 'Allowed once', task: 'Allowed for this task', always: 'Always allowed', deny: 'Denied', dismiss: 'Ignored' })[request.resolution?.action] || request.resolution?.action || '')}</span>
-        ${decisionHtml(request)}</div>`).join('')}</div>`
+        ${decisionHtml(request)}${authorizerRouteHtml(request)}</div>`).join('')}</div>`
     : '';
   return pendingHtml + history;
 }
@@ -32131,6 +32288,34 @@ function waitingOnHtml(request) {
   return request.waitingOn ? `<span class="task-sub" title="Only they can decide this">Waiting on ${esc(request.waitingOn)}</span>` : '';
 }
 
+// How the task's Authorizer field routed a request (wiki features/task-authorizer): one
+// short line — fallback to everyone who can, or approved automatically (with Revoke).
+function authorizerRouteHtml(request) {
+  const route = request.authorizerRoute;
+  if (!route) return '';
+  const name = (principal) => principal.startsWith('user:') ? principalLabel({ kind: 'user', userId: principal.slice(5) }) : authorizerLabel(principal);
+  if (route.auto) {
+    const revoked = request.status === 'revoked' || !!route.auto.revoked;
+    return `<span class="az-route" title="${esc(`Approved at once under ${name(`user:${route.auto.userId}`)}’s “Approve all I hold”`)}">⚡ ${revoked ? 'Revoked' : `Approved automatically for ${esc(name(`user:${route.auto.userId}`))}`}</span>${revoked ? '' : ` <button type="button" class="btn sm" data-aa-revoke="${esc(request.id)}" data-aa-task="${esc(request.taskId || request.target?.taskId || '')}">Revoke</button>`}`;
+  }
+  if (route.fallback) {
+    const unable = (route.unable || []).map(name).join(', ');
+    return `<span class="az-route" title="${esc(unable ? `${unable} can’t grant this` : 'Its Authorizer can’t grant this')}">Its Authorizer can’t grant this · asked everyone who can</span>`;
+  }
+  return '';
+}
+function requestedFromWords(request) {
+  return request.authorizerRoute?.asked?.length && !request.authorizerRoute.fallback && !request.authorizerRoute.auto ? 'Asked its Authorizer:' : 'Requested from';
+}
+globalThis.document?.addEventListener('click', async (event) => {
+  const button = event.target?.closest?.('.approval-history-row [data-aa-revoke], .approval-request [data-aa-revoke], .credential-request [data-aa-revoke]');
+  if (!button) return;
+  button.disabled = true;
+  // `?taskId=` scopes the call to the task's project, as for any task route.
+  try { await api(`/api/auto-approvals/${encodeURIComponent(button.dataset.aaRevoke)}/revoke?taskId=${encodeURIComponent(button.dataset.aaTask)}`, { method: 'POST', body: '{}' }); toast('Revoked'); }
+  catch (error) { toast(plainError(error.message), true); button.disabled = false; }
+});
+
 function permissionRequestRows(requests, { historyLimit = 20, inTask = false } = {}) {
   const pending = requests.filter((request) => request.status === 'pending');
   const recent = requests.filter((request) => request.status !== 'pending').slice(-historyLimit).reverse();
@@ -32141,10 +32326,10 @@ function permissionRequestRows(requests, { historyLimit = 20, inTask = false } =
       </div>
       ${requestReasonLine(request, request.reason, inTask)}
       ${subTaskAskLine(request)}
-      <div class="approval-request-help">Requested from ${request.audience.map((selector) => {
+      <div class="approval-request-help">${requestedFromWords(request)} ${request.audience.map((selector) => {
         const grantor = selector.startsWith('task:') ? (request.grantorTasks || []).find((task) => task.id === selector.slice(5)) : undefined;
         return grantor ? credentialRequestTaskLink({ taskId: grantor.id, task: grantor }) : esc(selector);
-      }).join(', ')}.</div>
+      }).join(', ')}. ${authorizerRouteHtml(request)}</div>
     </div>
     <div class="approval-request-actions">
       ${mayApproveRequest(request) ? '<button class="btn sm primary" data-preq-act="approve" title="Only this task’s agent gets it">Allow</button>' : waitingOnHtml(request)}
@@ -32156,7 +32341,7 @@ function permissionRequestRows(requests, { historyLimit = 20, inTask = false } =
     ? `<div class="approval-history"><div class="section-h">Recent permission decisions</div>${recent.map((request) =>
       `<div class="approval-history-row"><span class="chip ${request.status === 'denied' ? 'failed' : request.status === 'withdrawn' ? '' : 'done'}"${request.withdrawn ? ` title="${esc(`Withdrawn: ${request.withdrawn.reason}`)}"` : ''}>${esc(request.status)}</span>
         <span class="mono">${[...request.capabilities, ...(request.projectIds || []).map((id) => `+ ${projectById(id)?.name || id}`)].map(esc).join(', ')}</span>
-        ${decisionHtml(request)}</div>`).join('')}</div>`
+        ${decisionHtml(request)}${authorizerRouteHtml(request)}</div>`).join('')}</div>`
     : '';
   return pendingHtml + history;
 }
@@ -32211,10 +32396,10 @@ function authorizationRequestRows(requests, { historyLimit = 20 } = {}) {
         ${request.dismissed ? ignoredChip() : ''}${avatarDecisionHtml(request.avatarDecision)}
       </div>
       <div class="task-sub">${esc(request.reason)}</div>
-      <div class="approval-request-help">Requested from ${request.audience.map((selector) => {
+      <div class="approval-request-help">${requestedFromWords(request)} ${request.audience.map((selector) => {
         const grantor = selector.startsWith('task:') ? (request.grantorTasks || []).find((task) => task.id === selector.slice(5)) : undefined;
         return grantor ? credentialRequestTaskLink({ taskId: grantor.id, task: grantor }) : esc(selector);
-      }).join(', ')}. Only this ${esc(request.target.kind)} gets it, not whoever asked.</div>
+      }).join(', ')}. Only this ${esc(request.target.kind)} gets it, not whoever asked. ${authorizerRouteHtml(request)}</div>
     </div>
     <div class="approval-request-actions">
       ${canResolve ? `<button class="btn sm primary" data-areq-act="approve" title="${authorizationApproveTip(request)}">${authorizationApproveLabel(request)}</button>` : waitingOnHtml(request)}
@@ -32226,7 +32411,7 @@ function authorizationRequestRows(requests, { historyLimit = 20 } = {}) {
   const history = recent.length ? `<div class="approval-history"><div class="section-h">Recent authorization decisions</div>${recent.map((request) =>
     `<div class="approval-history-row"><span class="chip ${request.status === 'denied' ? 'failed' : request.status === 'withdrawn' ? '' : 'done'}"${request.withdrawn ? ` title="${esc(request.withdrawn.reason)}"` : ''}>${esc(request.status)}</span>
       <span>${esc(authorizationSummary(request.authorization, S.projects))}</span>
-      ${decisionHtml(request)}</div>`).join('')}</div>` : '';
+      ${decisionHtml(request)}${authorizerRouteHtml(request)}</div>`).join('')}</div>` : '';
   return pendingHtml + history;
 }
 
@@ -35839,6 +36024,10 @@ function personalCard() {
       <div class="section-sub">My Authorizer ${policyTip('An agent that approves requests for you, where you switch it on: items set to “My Authorizer decides” in that organization. Only your own Authorizers that can review can be chosen.')}</div>
       <div class="setting-rows personal-avatars">Loading…</div>
     </div>
+    <div class="personal-section" data-personal="auto-approve">
+      <div class="section-sub">As a task’s Authorizer ${conceptTip('task-authorizer')}</div>
+      <div class="setting-rows personal-auto-approve">Loading…</div>
+    </div>
   </div>`;
 }
 
@@ -35914,6 +36103,48 @@ async function hydratePersonalAvatars() {
   }));
 }
 
+// "Approve all I hold" (wiki features/task-authorizer): per organization, only you
+// set it, from your own session; it asks once before it turns on. Off in an
+// organization that disallows it. What it approved is listed, each with Revoke.
+const AUTO_APPROVE_TIP = 'When you’re the Authorizer of a task acting for you, whatever it asks that you could grant is approved at once, without asking you. Anything that can message such a task could get everything you hold. Never spending, your personal items or app sign-ins.';
+async function hydrateAutoApprove() {
+  const box = $('#profile-personal .personal-auto-approve');
+  if (!box) return;
+  let organizations;
+  try { ({ organizations = [] } = await api('/api/user/auto-approve') ?? {}); }
+  catch (error) { box.innerHTML = `<div class="setting-muted">${esc(plainError(error.message))}</div>`; return; }
+  const lists = await Promise.all(organizations.map((org) => api(`/api/user/auto-approvals?organizationId=${encodeURIComponent(org.organizationId)}`).catch(() => [])));
+  box.innerHTML = organizations.length ? organizations.map((org, index) => {
+    const approvals = Array.isArray(lists[index]) ? lists[index] : [];
+    const off = !org.allowed;
+    return `<div class="setting-row">
+      <span class="setting-label">${esc(org.name)}</span>
+      <span class="setting-value"><label class="switch-inline" title="${esc(off ? 'Turned off for this organization by its admins' : '')}"><input type="checkbox" class="toggle" data-auto-org="${esc(org.organizationId)}" ${org.enabled && !off ? 'checked' : ''} ${off ? 'disabled' : ''} aria-label="${esc(`Approve all I hold in ${org.name}`)}"> Approve all I hold</label><span class="dangerous-mark">Dangerous</span>${policyTip(off ? 'Turned off for this organization by its admins.' : AUTO_APPROVE_TIP)}</span>
+    </div>${approvals.length ? `<details class="auto-approvals"><summary>Approved automatically (${approvals.length})</summary>${approvals.map((a) => `<div class="aa-row${a.revoked ? ' revoked' : ''}">
+        <a class="aa-task" href="${esc(a.task ? taskUrl(a.task.id, a.task) : '#')}">${esc(a.task?.num != null ? `#${a.task.num}` : 'Task')}</a>
+        <span class="aa-what" title="${esc(a.what)}">${esc(a.what)}</span><span class="setting-muted">${esc(new Date(a.at).toLocaleDateString())}</span>
+        ${a.revoked ? '<span class="setting-muted">Revoked</span>' : `<button type="button" class="btn sm" data-aa-revoke="${esc(a.requestId)}" data-aa-task="${esc(a.taskId)}">Revoke</button>`}
+      </div>`).join('')}</details>` : ''}`;
+  }).join('') : '<div class="queue-empty">No organizations yet.</div>';
+  box.querySelectorAll('input[data-auto-org]').forEach((input) => input.addEventListener('change', async () => {
+    const enabled = input.checked;
+    if (enabled && !confirm('Approve automatically everything your own tasks ask for that you could grant? Anything that can message those tasks could then get it.')) { input.checked = false; return; }
+    input.disabled = true;
+    try {
+      await api('/api/user/auto-approve', { method: 'PUT', body: JSON.stringify({ organizationId: input.dataset.autoOrg, enabled }) });
+      S.autoApprove = undefined;
+      toast(enabled ? 'On: your tasks’ requests within what you hold are approved automatically' : 'Off');
+    } catch (error) { toast(plainError(error.message), true); }
+    await hydrateAutoApprove();
+  }));
+  box.querySelectorAll('[data-aa-revoke]').forEach((button) => button.addEventListener('click', async () => {
+    button.disabled = true;
+    try { await api(`/api/auto-approvals/${encodeURIComponent(button.dataset.aaRevoke)}/revoke?taskId=${encodeURIComponent(button.dataset.aaTask)}`, { method: 'POST', body: '{}' }); toast('Revoked'); }
+    catch (error) { toast(plainError(error.message), true); }
+    await hydrateAutoApprove();
+  }));
+}
+
 function wirePersonalCard() {
   const card = $('#profile-personal');
   if (!card) return;
@@ -35937,6 +36168,7 @@ function wirePersonalCard() {
   });
   void hydratePersonalItems();
   void hydratePersonalAvatars();
+  void hydrateAutoApprove();
   for (const [, , , hydrate] of personalSections()) void hydrate(card);
 }
 
@@ -38749,7 +38981,8 @@ function organizationView() {
         <option value="public" ${org?.nameVisibility === 'public' ? 'selected' : ''}>Everyone signed in</option>
       </select></span></div>
       <div id="organization-conversation-sharing"><div class="setting-row setting-muted">Loading…</div></div>
-      <div id="organization-relays"><div class="setting-row setting-muted">Loading…</div></div></div></div>
+      <div id="organization-relays"><div class="setting-row setting-muted">Loading…</div></div>
+      <div id="organization-auto-approve"><div class="setting-row setting-muted">Loading…</div></div></div></div>
     <div class="card" id="organization-roles"><div class="setting-muted">Loading roles…</div></div>
     <div class="settings-section-title" id="settings-code"><div>Resources</div></div>
     <div class="card"><div class="section-h">Git &amp; GitHub ${conceptTip('repository')}</div><div id="org-github">Loading…</div></div>
@@ -38877,6 +39110,7 @@ async function hydrateOrganizationView(panes = ORGANIZATION_PANES) {
     hydrateConversationSharing('organization', organizationId);
     hydrateEarlyAccess(organizationId);
     hydrateOrganizationRelays(organizationId);
+    hydrateOrganizationAutoApprove(organizationId);
     hydrateAskTarget(organizationId);
     hydrateAvatarAvailability('organization', organizationId);
     void hydrateBrowserAvailability(organizationId);

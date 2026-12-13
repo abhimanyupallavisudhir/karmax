@@ -281,6 +281,12 @@ async function main() {
     const judges = await (await import('./platform/judge-migration.js')).retireJudgeRoutes(store);
     if (judges) console.log(`  • Authorizer approves only: ${judges.settings.length} Task default(s), ${judges.tasks.length} task route(s), ${judges.judges.length} Authorizer(s) updated${judges.failures.length ? `; ${judges.failures.length} failed (retried at the next boot)` : ''}`);
   } catch (error) { console.error(`  • Authorizer route migration failed (retried at the next boot): ${(error as Error).message}`); }
+  // A task's Authorizer field (wiki features/task-authorizer): where an approving judge is installed, new tasks
+  // keep going to it, not to their creator: its scope's Task defaults name it (once).
+  try {
+    const moved = await (await import('./platform/task-authorizer-migration.js')).migrateJudgesToAuthorizerField(store);
+    if (moved) console.log(`  • Task Authorizer: ${moved.settings.length} Task default(s) name their Authorizer, ${moved.kept.length} kept${moved.failures.length ? `; ${moved.failures.length} failed (retried at the next boot)` : ''}`);
+  } catch (error) { console.error(`  • Task Authorizer migration failed (retried at the next boot): ${(error as Error).message}`); }
   // "Avatār", then "authorized agent", became "Authorizer" (#1316, #1364): the titles tavya gave autonomy's judges
   // and open decide tasks, untouched, take the new word (once).
   try {

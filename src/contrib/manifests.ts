@@ -56,6 +56,16 @@ const responderField = (): FieldSpec => ({
   // the workflow's point of no return; an edit also reroutes a pause already open.
   mutable: 'always',
 });
+// Who decides the task's requests for more (permissions, a held task's
+// authorization, vault credentials, spending): wiki features/task-authorizer.
+// Its creator by default; a request none of them can grant goes to everyone who
+// can. Edited on a started task by its own route (PUT /api/tasks/:id/authorizer),
+// never through the workflow: only the platform reads it.
+const authorizerField = (): FieldSpec => ({
+  name: 'authorizer', type: 'authorizer', label: 'Authorizer',
+  help: 'Who approves this task’s requests for more access, credentials or spending. If they can’t grant something, everyone who can is asked.',
+  scopes: ALL, bind: 'top', default: ['@creator'],
+});
 const baseField = (): FieldSpec => ({ name: 'base', type: 'branch', label: 'Base branch', help: 'The branch the work starts from.', default: 'main', placeholder: 'Repository default', scopes: ALL, bind: 'top' });
 // `untilUsed`: editable in-flight until the target becomes load-bearing (a PR
 // opened against it or the merge enqueue). software-dev re-reads `target` at
@@ -499,6 +509,7 @@ export const MANIFESTS: WorkflowManifest[] = [
       otherAttemptsField(),
       ...(RESOLVE_AGENT_ENABLED ? [agentField('resolve', 'Resolve agent', 'always')] : []),
       responderField(),
+      authorizerField(),
       confirmerField(),
     ],
   },
@@ -558,7 +569,7 @@ export const MANIFESTS: WorkflowManifest[] = [
     // goal delegates to softwareDev, so it shares the Do/Review machinery.
     roles: [DO_ROLE, ...(RESOLVE_AGENT_ENABLED ? [LEGACY_RESOLVE_ROLE] : []), RESPONDER_ROLE, CONFIRM_ROLE],
     stages: SOFTWARE_DEV_STAGES,
-    params: [promptField(), agentField('do', 'Agent'), commandField(), onCommandFailureField(), baseField(), targetField(), repoBranchesField(), computerField(), reposField(), copyGlobsField(), remoteField(), landingAuthorityField(), responderField(), confirmerField()],
+    params: [promptField(), agentField('do', 'Agent'), commandField(), onCommandFailureField(), baseField(), targetField(), repoBranchesField(), computerField(), reposField(), copyGlobsField(), remoteField(), landingAuthorityField(), responderField(), authorizerField(), confirmerField()],
   },
   {
     name: 'merge-only',

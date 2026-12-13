@@ -6,6 +6,7 @@ import { CAPABILITIES, type Capability } from './capabilities.js';
 import type { DecisionMaker } from './decision-maker.js';
 import { ConflictError } from './errors.js';
 import type { Via } from './sub-task-asks.js';
+import type { AuthorizerRoute } from '../domain/task-authorizer.js';
 
 export interface PermissionRequest {
   id: string;
@@ -31,9 +32,14 @@ export interface PermissionRequest {
   taskRecipients?: string[];
   /** A sub-task's request: the parent it came through, and its agent's note. */
   via?: Via;
+  /** How the task's Authorizer field routed it (wiki features/task-authorizer);
+   *  absent on a task without one and on requests from before it. */
+  authorizerRoute?: AuthorizerRoute;
   reason: string;
   requestedBy: string;
-  status: 'pending' | 'granted' | 'denied' | 'withdrawn';
+  /** `revoked`: granted, then taken back (revokeGrant). */
+  status: 'pending' | 'granted' | 'denied' | 'withdrawn' | 'revoked';
+  revoked?: { by: string; at: number };
   dismissed?: { by: string; at: number };
   /** No decision is wanted any more: the requesting task's agent took it back
    * or the task settled while it was pending (PL-10). `by` is absent on
@@ -241,6 +247,7 @@ export class PermissionRequests {
     avatarRecipients?: string[];
     taskRecipients?: string[];
     via?: Via;
+    authorizerRoute?: AuthorizerRoute;
     reason: string;
     requestedBy: string;
   }): Promise<PermissionRequest> {
@@ -283,6 +290,7 @@ export class PermissionRequests {
       ...(avatarRecipients.length ? { avatarRecipients } : {}),
       ...(taskRecipients.length ? { taskRecipients } : {}),
       ...(input.via ? { via: input.via } : {}),
+      ...(input.authorizerRoute ? { authorizerRoute: input.authorizerRoute } : {}),
       reason,
       requestedBy: input.requestedBy,
       status: 'pending',
@@ -319,6 +327,47 @@ export class PermissionRequests {
     }));
     return request;
 
+    });
+  }
+
+  /** Record that a request was approved at once under a person's "Approve all
+   *  I hold" (wiki features/task-authorizer): its card says so. */
+  async markAuto(id: string, auto: { userId: string; at: number }): Promise<PermissionRequest | undefined> {
+    return this.store.transaction(async () => {
+      const request = (await this.lockedRequest(id));
+      if (!request) return undefined;
+      request.authorizerRoute = { ...(request.authorizerRoute ?? { field: [], asked: [`user:${auto.userId}`] }), auto };
+      (await this.save(request));
+      return request;
+    });
+  }
+
+  /** Take back what an approved request granted (the person whose automatic
+   *  approval it was, or anyone who may edit the task): its capabilities leave
+   *  the task's extensions unless another granted request of the task still
+   *  grants them. Project access it added is the caller's to narrow. */
+  async revokeGrant(id: string, by: string): Promise<PermissionRequest> {
+    return this.store.transaction(async () => {
+      const request = (await this.lockedRequest(id));
+      if (!request) throw new Error(`no permission request ${id}`);
+      if (request.status !== 'granted') throw new ConflictError(`request ${id} is ${request.status}, not granted`);
+      const others = (await this.requests({ taskId: request.taskId, status: 'granted' }))
+        .filter((other) => other.id !== id && other.role === request.role).flatMap((other) => other.capabilities);
+      const remove = request.capabilities.filter((capability) => !others.includes(capability));
+      let grants: Record<string, Capability[]> = {};
+      try {
+        const raw = (await this.store.kvGet(extensionsKey(request.taskId)));
+        const parsed = raw ? JSON.parse(raw) : {};
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) grants = parsed;
+      } catch {}
+      grants[request.role] = (grants[request.role] ?? []).filter((capability) => !remove.includes(capability));
+      (await this.store.kvSet(extensionsKey(request.taskId), JSON.stringify(grants)));
+      request.status = 'revoked';
+      request.revoked = { by, at: Date.now() };
+      (await this.save(request));
+      (await this.store.appendAudit({ principalId: by, action: 'permission.revoked', scopeKey: `project:${request.projectId}`,
+        detail: { requestId: id, taskId: request.taskId, role: request.role, capabilities: remove, projectIds: request.projectIds } }));
+      return request;
     });
   }
 

@@ -91,8 +91,9 @@ describe('the Authorizer from the Task store', () => {
     expect(String(stored.params.prompt)).toMatch(/Judge every request on its merits/);
     expect(String(stored.params.prompt)).not.toMatch(/answer the questions|review their work/);
 
-    // Questions and reviews are not its: the Task defaults stay as they were, and a task's Responder and Reviewer act for no Authorizer.
-    expect(await common(f)).toEqual(defaults);
+    // Questions and reviews are not its: the Task defaults' routes stay as they were, and a task's Responder and Reviewer act for no Authorizer.
+    // It is the Authorizer of new tasks here (wiki features/task-authorizer).
+    expect(await common(f)).toEqual({ ...defaults, authorizer: [`avatar:${avatar.id}`] });
     const task = await f.api.createTask(await f.tokenFor('dev'), { projectId: f.project.id, prompt: 'Ship it', draft: true });
     for (const role of ['responder', 'confirm'])
       expect(await avatarForRole(f.store, { taskId: task.id, projectId: f.project.id, agents: { [role]: { kind: 'agent' } as any } }, role)).toBeUndefined();
@@ -166,7 +167,8 @@ describe('the Authorizer from the Task store', () => {
     const avatar = (await f.store.getTask(pending.id))!;
     expect(avatar.params.draft).toBe(true);
     expect((avatar.params._authorization as any)).toMatchObject({ principal: 'user:owner', level: 'maintainer' });
-    expect(await common(f)).toEqual({});
+    // Deciding, it is the Authorizer of new tasks here (wiki features/task-authorizer); the routes stay untouched.
+    expect(await common(f)).toEqual({ authorizer: [`avatar:${pending.id}`] });
     expect(await permissionAudience(f)).toEqual([`avatar:${pending.id}`]);
     // Now that it decides, whether it does is for whoever may change the project's settings.
     await expect(f.api.updateArmedParams(dev, pending.id, { judge: { approves: false } }, { keepArmed: false }))
@@ -286,7 +288,7 @@ describe('Approves requests', () => {
   it('a request routed to it is decided by its fork, with its authority; nobody may fork it to answer, review or as a directed agent', async () => {
     const f = await fixture();
     const avatar = await f.api.runStoreTask(f.owner, f.project.id, JUDGE_TEMPLATE_ID);
-    expect(await common(f)).toEqual({});
+    expect(await common(f)).toEqual({ authorizer: [`avatar:${avatar.id}`] });
     const asked = await askPermission(f);
     expect(asked.audience).toEqual([`avatar:${avatar.id}`]);
     // It is called in: a task forking it, there to decide this request.
@@ -359,7 +361,8 @@ describe('autonomy installs the same Authorizer', () => {
     expect((await entry(f)).installed).toEqual([autonomy.avatarTaskId]);
     expect((await f.api.runStoreTask(f.owner, f.project.id, JUDGE_TEMPLATE_ID)).id).toBe(autonomy.avatarTaskId);
     const routes = await common(f);
-    expect(routes).toEqual({ responder: { kind: 'agent' }, confirm: { layers: [{ kind: 'agent', maxRevisions: 3 }] } });
+    expect(routes).toEqual({ responder: { kind: 'agent' }, confirm: { layers: [{ kind: 'agent', maxRevisions: 3 }] },
+      authorizer: [`avatar:${autonomy.avatarTaskId}`] });
 
     // One made before the store: no record, no `judge` — still the judge.
     await f.store.kvDelete(JUDGE_KEY(f.project.id));
@@ -383,7 +386,8 @@ describe('autonomy installs the same Authorizer', () => {
     const stored = (await f.store.getTask(avatar.id))!;
     expect(stored.params.judge).toEqual({ approves: true });
     expect(String(stored.params.prompt)).toMatch(/judge of this autonomous project/);
-    expect(await common(f)).toEqual({ responder: { kind: 'agent' }, confirm: { layers: [{ kind: 'agent', maxRevisions: 3 }] } });
+    expect(await common(f)).toEqual({ responder: { kind: 'agent' }, confirm: { layers: [{ kind: 'agent', maxRevisions: 3 }] },
+      authorizer: [`avatar:${avatar.id}`] });
     expect(await permissionAudience(f)).toEqual([`avatar:${avatar.id}`]);
   });
 });
