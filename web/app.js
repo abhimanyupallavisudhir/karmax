@@ -36456,8 +36456,6 @@ async function wireThisApp() {
 }
 
 function wireProfileView() {
-  const page = $('.profile-page');
-  if (page?.querySelector('#settings-search')) wireSettingsSearch(page);
   const reset = $('#profile-reset-onboarding');
   reset?.addEventListener('click', async () => {
     reset.disabled = true;
@@ -36472,6 +36470,8 @@ function wireProfileView() {
   });
   if (S.profileUserId && S.profileUserId !== S.user?.id) return;
   wireNotificationsCard();
+  const profileSearch = $('#settings-search');
+  if (profileSearch) wireSettingsSearch(profileSearch.closest('.profile-page'));
   wireThisApp().catch(() => {});
   wireAppRelay().catch(() => {});
   wirePhoneApp().catch(() => {});
