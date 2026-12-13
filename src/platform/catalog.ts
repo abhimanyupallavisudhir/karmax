@@ -255,6 +255,8 @@ export const PLATFORM_API_CATALOG = {
     'GET /api/agent/github/actions/runs/:runId (repository?, view=failure|jobs|log|artifacts|annotations|pending-deployments, attempt?, jobId?, page?, perPage?, tailLines=100 [1..500], offsetLines=0 [0..1000000; page backward using nextOffsetLines], maxChars=16000 [256..32000]; log/annotations require jobId; github:actions:read; run headSha is not deployed SHA; inspect tailComplete/truncation flags)',
     'POST /api/agent/github/actions/runs/:runId (rerun-failed/rerun/cancel with github:actions:write)',
     'POST /api/agent/github/actions/dispatch (body {repository?, workflow, ref, inputs?}; github:actions:write)',
+    'POST /api/agent/github/request (the github tool: body {method, path, body?}: GitHub\'s REST path, decided by tavya\'s authorization; see the tool for capabilities)',
+    'POST|PUT /api/agent/github/release-asset?repository=<owner>/<name>&release=<id>&name=<file name>&label? (raw body streamed to GitHub, Content-Length required, up to 2 GiB; github:releases:write and write reach)',
     'POST /api/agent/resource-candidates (calling task inferred from its token)',
     'POST /api/agent/escalate (calling task inferred from its token, or taskId of a sub-task whose request you redirect; body {taskId?, audience?, message, urgency?: low|normal|high|critical}; on a task already waiting it redirects the request; no audience asks the task\'s Responder route)',
     'POST /api/agent/notify (calling task inferred from its token; body {to: [agent:<key> | person/team/Authorizer selector], message, urgency?}; people are notified now, the task\'s agents are called when your turn ends)',
