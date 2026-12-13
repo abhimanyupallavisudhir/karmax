@@ -256,6 +256,17 @@ describe('resumable uploads (tus 1.0)', () => {
     expect((await f.head(first)).status).toBe(200);
   }, 120_000);
 
+  it('ends when the data it goes into is removed', async () => {
+    const f = await fixture();
+    const location = await f.created(100, { path: 'site/data/raw/gone.bin' });
+    await f.resources.deleteAttachment(f.data.id);
+    expect((await f.patch(location, 0, Buffer.alloc(100))).status).toBe(410);
+    // Upkeep removes it once it expires, with nothing left to reclaim.
+    await f.store.db.prepare('UPDATE file_uploads SET expiresAt = ? WHERE id = ?').run(Date.now() - 1, f.idOf(location));
+    expect(await f.resources.expireUploads()).toBe(1);
+    expect((await f.head(location)).status).toBe(404);
+  }, 60_000);
+
   it('limits how many uploads one person has open', async () => {
     const f = await fixture();
     const limit = RESUMABLE_LIMITS.open;

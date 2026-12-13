@@ -41,6 +41,7 @@ import { CHUNK_BYTES, chunkObjectKey, openCompressed, openDeterministic, openRan
   organizationKey, organizationKeyHandle, sha256 } from './chunk-store.js';
 import { REPOSITORY_ROUTE, RepositoryTokens, ResourceRepositoryServer, parseRepositoryName } from './resource-repository.js';
 import type { FileEdit } from './restic-native/index.js';
+import { UploadError } from './resumable-uploads.js';
 import { attachmentHasUploads, deleteFileUpload, expiredFileUploads, repositoryHasOpenUploads, type FileUploadRow } from '../store/file-uploads.js';
 import { NativeWriteUnavailable } from './native-write.js';
 import { RESTIC_ENGINE, ROOT_PART, ResticResources, isParted, isPartsCapture, partsTotals, resticRef, storedRef, validPartName, type Parts, type PartsCapture,
@@ -1430,16 +1431,22 @@ export class ProjectResourceService {
    * versions go to, and the storage location whose quota counts them (wiki
    * features/project-files § Resumable uploads). */
   async uploadPlace(attachmentId: string): Promise<{ repository: string; storageLocationId?: string }> {
-    const repository = await this.restic.current(await this.requiredAttachment(attachmentId));
+    const repository = await this.restic.current(await this.uploadAttachment(attachmentId));
     return { repository: repository.name, ...(repository.storageLocationId ? { storageLocationId: repository.storageLocationId } : {}) };
   }
 
   /** One part of a resumable upload, stored as blobs of the data's repository (ResticResources.storeUploadPart). */
   async storeUploadPart(attachmentId: string, tail: string | undefined, source: AsyncIterable<Uint8Array>, final: (size: number) => boolean)
     : Promise<{ content: string[]; size: number; tail?: string; tailSize: number }> {
-    const attachment = await this.requiredAttachment(attachmentId);
-    if (!isSnapshotDriver(attachment.driver)) throw new Error('only snapshot-backed resources hold files');
+    const attachment = await this.uploadAttachment(attachmentId);
     return this.restic.storeUploadPart(await this.restic.current(attachment), tail, source, final, { quota: true });
+  }
+
+  /** The data an upload goes into; removed in Settings meanwhile, the upload is over (410). */
+  private async uploadAttachment(attachmentId: string): Promise<ResourceAttachment> {
+    const attachment = await this.store.getResourceAttachment(attachmentId);
+    if (!attachment || !isSnapshotDriver(attachment.driver)) throw new UploadError('The data this upload was going into is gone.', 410);
+    return attachment;
   }
 
   /** Remove an upload (given up, or expired) unless a part is arriving: the

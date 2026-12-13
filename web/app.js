@@ -26007,6 +26007,8 @@ async function sendResumable(pid, view, item, where, { request = tusRequest, sig
         if (head.status !== 200) throw refused(head);
         offset = Number(head.header('upload-offset')) || 0;
       }
+      // The server answered: whatever was wrong with the connection is over.
+      onState('');
       onProgress(offset);
       while (offset < size && !control.paused) {
         const end = Math.min(size, offset + part), started = performance.now();

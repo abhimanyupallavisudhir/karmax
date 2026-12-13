@@ -38,7 +38,9 @@ import { RESTIC_VERSION, hostResticBinary } from '../src/world/restic.js';
 import { buildCorpus, contentRange, type Corpus } from './files-drive-corpus.js';
 
 const { values } = parseArgs({ options: { dir: { type: 'string' }, scale: { type: 'string', default: '1' }, bytes: { type: 'string', default: '1' },
-  seed: { type: 'string', default: 'tavya' }, runs: { type: 'string', default: '3' }, out: { type: 'string' } } });
+  seed: { type: 'string', default: 'tavya' }, runs: { type: 'string', default: '3' }, out: { type: 'string' },
+  // Only build and adopt the corpus (for other benchmarks of the same installation, e.g. bench-files-resumable-upload.ts).
+  'build-only': { type: 'boolean', default: false } } });
 if (!values.dir) throw new Error('usage: bench-files-drive-writer.ts --dir DIR [--scale 1] [--bytes 1] [--seed tavya] [--runs 3]');
 const dir = path.resolve(values.dir);
 const home = path.join(dir, 'home');
@@ -100,6 +102,7 @@ async function adopt(kind: string, name: string, file: string) {
   await store.recordRepositoryFile({ repository: repository.name, attachmentId: attachment.id, organizationId: attachment.organizationId,
     kind, name, bytes });
 }
+if (values['build-only']) { log(`corpus ready: ${corpus.files} files`); await store.close(); process.exit(0); }
 const bigSize = Math.round(5 * 1024 * MiB * corpus.scale);
 const expectedTail = crypto.createHash('sha256').update(contentRange(corpus.seed, corpus.folders.big, bigSize - MiB, MiB)).digest('hex');
 const pageCacheDropped = () => spawnSync('sudo', ['-n', 'sh', '-c', 'sync; echo 3 > /proc/sys/vm/drop_caches'], { stdio: 'ignore' }).status === 0;

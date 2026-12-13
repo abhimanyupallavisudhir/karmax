@@ -1,0 +1,99 @@
+{
+  "machine": {
+    "cpus": 8,
+    "cpu": "Intel(R) Xeon(R) Processor @ 2.60GHz",
+    "memoryGB": 8.3,
+    "node": "v22.16.0"
+  },
+  "at": "2026-12-13T10:36:23.256Z",
+  "dir": "/tmp/bench-b1b-b",
+  "results": {
+    "small10k": {
+      "oneRequestMs": {
+        "median": 221.955496999999,
+        "p90": 229.35684800000126,
+        "min": 217.0998639999998,
+        "max": 233.67244299999948
+      },
+      "resumableMs": {
+        "median": 426.00597599999855,
+        "p90": 438.7218560000001,
+        "min": 421.7365910000008,
+        "max": 457.79311100000086
+      },
+      "runs": 20,
+      "note": "warm (2 runs dropped); one request = POST uploads + POST changes; resumable = POST (create) + PATCH + POST changes"
+    },
+    "upload2g": {
+      "bytes": 2147483648,
+      "createMs": 6,
+      "sendS": 22.82,
+      "writeMs": 218.9,
+      "totalS": 23.04,
+      "throughputMiBs": 88.9,
+      "parts": 4,
+      "partS": [
+        0.7,
+        2.69,
+        10.97,
+        8.46
+      ],
+      "serverRssBaseMB": 307.4,
+      "serverRssPeakMB": 609.9,
+      "tempPeakBytes": 0,
+      "storedBytes": 2152266785,
+      "readBackSha256Matches": true
+    },
+    "resume50": {
+      "bytes": 2147483648,
+      "cutAtBytes": 1073741824,
+      "keptBytes": 1073741824,
+      "lostBytes": 0,
+      "offsetSettledMs": 65.6,
+      "firstHalfS": 10.71,
+      "resumeS": 11.51,
+      "totalS": 22.52,
+      "serverRssPeakMB": 593.3,
+      "tempPeakBytes": 0,
+      "readBackSha256Matches": true
+    },
+    "staged2g": {
+      "bytes": 2147483648,
+      "stageS": 4.42,
+      "completeS": 14.05,
+      "totalS": 18.47,
+      "stagedBytes": 2147483648,
+      "storedAtCompletionBytes": 4295271230,
+      "rssPeakMB": 1177,
+      "note": "in-process; the completion is B1's writer reading the staged objects back; the staged objects would then be deleted"
+    },
+    "upload10g": {
+      "bytes": 10737418240,
+      "createMs": 68.5,
+      "sendS": 109.45,
+      "writeMs": 256.8,
+      "totalS": 109.78,
+      "throughputMiBs": 93.3,
+      "parts": 12,
+      "partS": [
+        0.73,
+        2.6,
+        10.62,
+        10.75,
+        10.83,
+        10.98,
+        10.99,
+        11.3,
+        10.59,
+        10.8,
+        10.64,
+        8.61
+      ],
+      "serverRssBaseMB": 400.3,
+      "serverRssPeakMB": 691.2,
+      "tempPeakBytes": 0,
+      "storedBytes": 10747748839,
+      "readBackSha256Matches": true
+    }
+  }
+}
