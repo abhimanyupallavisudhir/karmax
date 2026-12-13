@@ -1037,17 +1037,17 @@ export class VaultItems {
   }
 
   /** The credentials approved for this task, as they hold now: each while whoever approved it could still approve
-   * it (approvals.ts). Read once per vault (one gateway request, one turn's lookup). */
+   * it (approvals.ts). Concurrent reads share one; a finished one is never kept (an approval ends at the next check). */
   async extensionCaps(taskId: string): Promise<Capability[]> {
-    const cached = this.liveExtensions.get(taskId);
-    if (cached) return cached;
+    const pending = this.liveExtensions.get(taskId);
+    if (pending) return pending;
     const reading = (async () => {
       const projectId = (await this.store.taskAttribution?.(taskId))?.projectId;
       const kept: Capability[] = [];
       for (const extension of await this.extensions(taskId))
         if (await this.approvalStands(extension.cap, extension.grantedBy, taskId, projectId)) kept.push(extension.cap);
       return kept;
-    })();
+    })().finally(() => { if (this.liveExtensions.get(taskId) === reading) this.liveExtensions.delete(taskId); });
     this.liveExtensions.set(taskId, reading);
     return reading;
   }
