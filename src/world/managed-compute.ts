@@ -1,6 +1,6 @@
 import { ProviderCapacityFull } from '../agent/limits.js';
 import { BRAND } from '../domain/brand.js';
-import { COMPUTE_TERMS, COMPUTE_TRIAL, computeChargeMicros } from '../domain/entitlements.js';
+import { COMPUTE_TERMS, COMPUTE_TRIAL, computeChargeMicros, prepaidExpiry } from '../domain/entitlements.js';
 import { machineSize, providerDefaults, type AccountPool } from '../domain/computer-limits.js';
 import { flyComputeDollarsPerSecond, flyGuest, flyVolumeDollarsPerSecond } from './fly.js';
 import { agent37ComputeDollarsPerHour, agent37DiskDollarsPerHour } from './agent37.js';
@@ -142,7 +142,8 @@ const MONTH_SETTLE_MS = 6 * 60 * 60_000;
  * features/managed-compute § Prepaid credit). */
 export interface PrepaidGrant {
   id: string;
-  kind: 'auto' | 'manual';
+  /** auto / manual: bought; gift: given by the operator, at no charge. */
+  kind: 'auto' | 'manual' | 'gift';
   packs: number;
   creditMicros: number;
   amountCents: number;
@@ -152,8 +153,12 @@ export interface PrepaidGrant {
   /** What it holds now: its credit less what months drew from it, this
    * month's use beyond the month's own credit included. Nothing once expired. */
   leftMicros: number;
-  /** What it still held when it expired. */
+  /** What it still held when it expired, or (a removed gift) was taken back. */
   expiredMicros?: number;
+  /** A gift: who gave it, their note, and when it was taken back if it was. */
+  grantedBy?: string;
+  note?: string;
+  removedAt?: number;
 }
 
 export interface PrepaidCredit {
@@ -175,12 +180,7 @@ function spendOrder(a: { expiresAt?: number; settledAt: number; id: string }, b:
   return (a.expiresAt ?? Infinity) - (b.expiresAt ?? Infinity) || a.settledAt - b.settledAt || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
 }
 
-/** One calendar year after `at` (UTC): when credit paid for at `at` expires. */
-export function prepaidExpiry(at: number): number {
-  const date = new Date(at);
-  return Date.UTC(date.getUTCFullYear() + 1, date.getUTCMonth(), date.getUTCDate(), date.getUTCHours(), date.getUTCMinutes(),
-    date.getUTCSeconds(), date.getUTCMilliseconds());
-}
+export { prepaidExpiry };
 
 /** Charged use in [from, to). */
 async function usedBetween(store: Store, organizationId: string, from: number, to: number): Promise<number> {
@@ -199,8 +199,8 @@ async function trialDrawn(store: Store, organizationId: string, from: number, to
   return (await drawnBy(to)) - (await drawnBy(from));
 }
 
-type Ledger = Array<{ id: string; kind: 'auto' | 'manual'; packs: number; creditMicros: number; amountCents: number; settledAt: number;
-  expiresAt?: number; expiredMicros?: number; remaining: number }>;
+type Ledger = Array<{ id: string; kind: PrepaidGrant['kind']; packs: number; creditMicros: number; amountCents: number; settledAt: number;
+  expiresAt?: number; expiredMicros?: number; remaining: number; grantedBy?: string; note?: string; removedAt?: number }>;
 
 /** Draws a month's use beyond its own credit (`allowance`, after the trial)
  * from `ledger`, in spend order, up to `to`. The month is cut at every expiry
@@ -243,11 +243,20 @@ async function drawMonth(store: Store, organizationId: string, ledger: Ledger, f
 export async function prepaidCredit(store: Store, organizationId: string, allowanceMicros: number, now = Date.now(),
   close = false, detail = true): Promise<PrepaidCredit> {
   const ledger: Ledger = (await store.computeTopUps(organizationId))
-    .filter((topUp) => topUp.state === 'paid' && topUp.settledAt !== undefined && topUp.settledAt <= now)
+    // A gift removed before it began never counted.
+    .filter((topUp) => topUp.state === 'paid' && topUp.settledAt !== undefined && topUp.settledAt <= now
+      && !(topUp.revokedAt !== undefined && topUp.revokedAt <= topUp.settledAt))
     .map((topUp) => ({ id: topUp.id, kind: topUp.kind, packs: topUp.packs, creditMicros: topUp.creditMicros, amountCents: topUp.amountCents,
       settledAt: topUp.settledAt!, ...(topUp.expiresAt !== undefined ? { expiresAt: topUp.expiresAt } : {}),
-      ...(topUp.expiredMicros !== undefined ? { expiredMicros: topUp.expiredMicros } : {}), remaining: topUp.creditMicros }))
+      ...(topUp.expiredMicros !== undefined ? { expiredMicros: topUp.expiredMicros } : {}), remaining: topUp.creditMicros,
+      ...(topUp.kind === 'gift' ? { grantedBy: topUp.requestedBy, ...(topUp.note ? { note: topUp.note } : {}) } : {}),
+      ...(topUp.revokedAt !== undefined && topUp.revokedAt <= now ? { removedAt: topUp.revokedAt } : {}) }))
     .sort(spendOrder);
+  // A removed gift ends when it was removed, as if it expired then, but keeps
+  // its place in the spend order: what it covered before stays covered by it,
+  // and only what it had left is taken back.
+  for (const grant of ledger) if (grant.removedAt !== undefined && (grant.expiresAt === undefined || grant.removedAt < grant.expiresAt))
+    grant.expiresAt = grant.removedAt;
   if (!ledger.length) return { grants: [], balanceMicros: 0, monthMicros: 0 };
   const months = new Map((await store.computeCreditMonths(organizationId)).map((row) => [row.month, row]));
   const recorded = new Map<string, Array<{ topUpId: string; drawnMicros: number }>>();
@@ -324,6 +333,8 @@ export async function prepaidCredit(store: Store, organizationId: string, allowa
   }
   const grants = ledger.map((grant) => ({ id: grant.id, kind: grant.kind, packs: grant.packs, creditMicros: grant.creditMicros,
     amountCents: grant.amountCents, settledAt: grant.settledAt, ...(grant.expiresAt !== undefined ? { expiresAt: grant.expiresAt } : {}),
+    ...(grant.grantedBy ? { grantedBy: grant.grantedBy } : {}), ...(grant.note ? { note: grant.note } : {}),
+    ...(grant.removedAt !== undefined ? { removedAt: grant.removedAt } : {}),
     leftMicros: left.get(grant.id) ?? 0,
     ...(grant.expiredMicros !== undefined ? { expiredMicros: grant.expiredMicros }
       : !live(grant) ? { expiredMicros: grant.remaining } : {}) }));
@@ -344,29 +355,37 @@ export async function topUpBalance(store: Store, organizationId: string, allowan
 
 /** Unused prepaid credit is a liability (owner, 2026-12-05): every
  * organization's balance and when it expires, and what has expired
- * (breakage), from the recorded ledger (GET /api/settings/prepaid-credit). */
+ * (breakage), from the recorded ledger (GET /api/settings/prepaid-credit).
+ * Gifted packs were never paid for, so they are no liability: their unused
+ * credit is `giftedMicros` (what the operator still owes in compute), and
+ * what they lost at expiry or removal is not breakage. */
 export async function prepaidCreditReport(store: Store, now = Date.now()): Promise<{
   asOf: number;
-  totals: { liabilityMicros: number; neverExpiringMicros: number; expiringWithin90DaysMicros: number; expiredMicros: number; organizations: number };
-  organizations: Array<{ organizationId: string; name?: string; balanceMicros: number; nextExpiry?: { at: number; micros: number };
+  totals: { liabilityMicros: number; neverExpiringMicros: number; expiringWithin90DaysMicros: number; expiredMicros: number; organizations: number;
+    giftedMicros: number };
+  organizations: Array<{ organizationId: string; name?: string; balanceMicros: number; giftedMicros: number; nextExpiry?: { at: number; micros: number };
     grants: PrepaidGrant[] }>;
 }> {
   const organizations = [];
-  const totals = { liabilityMicros: 0, neverExpiringMicros: 0, expiringWithin90DaysMicros: 0, expiredMicros: 0, organizations: 0 };
+  const totals = { liabilityMicros: 0, neverExpiringMicros: 0, expiringWithin90DaysMicros: 0, expiredMicros: 0, organizations: 0, giftedMicros: 0 };
   for (const organizationId of await store.organizationsWithComputeTopUps()) {
     const allowance = (await store.organizationEntitlements(organizationId)).computeCreditMicros ?? 0;
     const ledger = await prepaidCredit(store, organizationId, allowance, now);
+    let paid = 0, gifted = 0;
     for (const grant of ledger.grants) {
+      if (grant.kind === 'gift') { gifted += grant.leftMicros; continue; }
+      paid += grant.leftMicros;
       totals.expiredMicros += grant.expiredMicros ?? 0;
       if (grant.expiresAt === undefined) totals.neverExpiringMicros += grant.leftMicros;
       else if (grant.expiresAt <= now + 90 * 24 * 60 * 60_000) totals.expiringWithin90DaysMicros += grant.leftMicros;
     }
-    totals.liabilityMicros += ledger.balanceMicros;
-    if (ledger.balanceMicros > 0) totals.organizations++;
-    organizations.push({ organizationId, name: (await store.getOrganization(organizationId))?.name, balanceMicros: ledger.balanceMicros,
+    totals.liabilityMicros += paid;
+    totals.giftedMicros += gifted;
+    if (paid > 0) totals.organizations++;
+    organizations.push({ organizationId, name: (await store.getOrganization(organizationId))?.name, balanceMicros: paid, giftedMicros: gifted,
       ...(ledger.nextExpiry ? { nextExpiry: ledger.nextExpiry } : {}), grants: ledger.grants });
   }
-  return { asOf: now, totals, organizations: organizations.sort((a, b) => b.balanceMicros - a.balanceMicros) };
+  return { asOf: now, totals, organizations: organizations.sort((a, b) => b.balanceMicros - a.balanceMicros || b.giftedMicros - a.giftedMicros) };
 }
 
 /** Hourly, for organizations with prepaid credit: record the running month's

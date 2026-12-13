@@ -38,6 +38,17 @@ export const STORAGE_PACK = Object.freeze({ bytes: 100 * GIB, monthlyPriceCents:
  * Prepaid credit). Every price tavya shows is before tax, as here. */
 export const COMPUTE_PACK = Object.freeze({ creditMicros: 10_000_000, priceCents: 1_000, expiryMonths: 12 });
 
+/** One calendar year (COMPUTE_PACK.expiryMonths) after `at` (UTC): when
+ * credit paid for, or gifted, at `at` expires. */
+export function prepaidExpiry(at: number): number {
+  const date = new Date(at);
+  return Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + COMPUTE_PACK.expiryMonths, date.getUTCDate(), date.getUTCHours(),
+    date.getUTCMinutes(), date.getUTCSeconds(), date.getUTCMilliseconds());
+}
+
+/** At most this many $10 packs in one operator gift (POST …/subscription/gift-compute). */
+export const MAX_GIFTED_COMPUTE_PACKS = 1000;
+
 /** The monthly compute pack sold until 2026-12: $10 of credit each month on
  * the subscription. No longer sold; subscriptions that still carry it are
  * billed for it until their next renewal, which removes it (retired-packs.ts). */

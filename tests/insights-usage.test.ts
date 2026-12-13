@@ -104,7 +104,8 @@ describe('insights: compute', () => {
     try {
       await f.store.setOrganizationPlan(f.organization.id, 'team');
       await f.store.setOrganizationComputePacks(f.organization.id, 1);
-      await f.store.setComputePackGift(f.organization.id, 2, 'user_operator');
+      // A monthly gift from before gifts were one-time, in its last month.
+      await f.store.db.prepare('INSERT INTO compute_pack_gifts (organizationId, packs, grantedBy, grantedAt) VALUES (?, ?, ?, ?)').run(f.organization.id, 2, 'user_operator', NOW);
       const work = await f.task(f.web.id, 'Work');
       // $1 at list on Nov 2, $0.50 on Nov 10; October's use is another month's credit.
       await f.machine({ projectId: f.web.id, taskId: work.id, provider: 'hetzner', funding: 'managed',

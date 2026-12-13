@@ -111,7 +111,7 @@ describe('project readiness: can a task here start?', () => {
     const never = (await readiness()).compute;
     expect(never).toMatchObject({ ready: false, managed: false, own: false, need: 'plan' });
     expect(never.outOfCredit).toMatch(/^Out of credits: .*paid plan/);
-    await store.setComputePackGift('org_personal', 1, 'operator');
+    await store.grantComputeGift({ organizationId: 'org_personal', packs: 1, grantedBy: 'operator' });
     expect((await readiness()).compute).toEqual({ ready: true, local: false, managed: true, own: false });
     // This month's $10 spent (at twice the provider's $5.50): more credit, not a plan, is what it needs.
     const now = Date.now(), monthStart = Date.UTC(new Date(now).getUTCFullYear(), new Date(now).getUTCMonth(), 1);
