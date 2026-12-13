@@ -13544,9 +13544,12 @@ export function isManagedComputePool(pool: { id: string; organizationId: string;
 
 /** How each monthly compute gift converts (migrateMonthlyComputeGifts):
  * packs granted once at its next reset, where it differs from the monthly
- * amount (0: none). Decided per organization; see wiki
- * features/managed-compute § Gifted packs. */
-export const MONTHLY_COMPUTE_GIFT_CONVERSIONS: Readonly<Record<string, number>> = Object.freeze({});
+ * amount (0: none). Decided per organization by the owner, 2026-12-13 (task
+ * #1393; wiki features/managed-compute § Gifted packs): nisada-personal's
+ * 1000 a month becomes 30 once; org_personal keeps its own 30, once. */
+export const MONTHLY_COMPUTE_GIFT_CONVERSIONS: Readonly<Record<string, number>> = Object.freeze({
+  org_mttzkp0z5c0d94e74f: 30,
+});
 
 export interface ComputeTopUp {
   id: string; organizationId: string;

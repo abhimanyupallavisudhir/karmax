@@ -7,6 +7,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { FakeSubscriptionProvider, SubscriptionBillingService } from '../src/billing/subscriptions.js';
 import { closeComputeMonths, computeCredit, prepaidCredit, prepaidCreditReport, prepaidExpiry } from '../src/world/managed-compute.js';
+import { MONTHLY_COMPUTE_GIFT_CONVERSIONS } from '../src/store/db.js';
 import { storeBackends } from './helpers/store-backends.js';
 
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -160,6 +161,19 @@ describe.each(storeBackends)('gifted packs ($name)', ({ open }) => {
     expect((await computeCredit(f.store, f.organization.id)).topUpMicros).toBe(0);
     await f.store.removeComputeGift(f.organization.id, future, 'user:operator');
     expect((await prepaidCredit(f.store, f.organization.id, 5_000_000, later + DAY)).grants.map((grant) => grant.id)).not.toContain(future);
+  });
+
+  it('converts production\'s two gifts as the owner decided: 30 packs once each', async () => {
+    const f = await fixture();
+    // Owner, 2026-12-13: nisada-personal's 1000 a month becomes 30 once; org_personal keeps its own 30, once.
+    expect(MONTHLY_COMPUTE_GIFT_CONVERSIONS).toEqual({ org_mttzkp0z5c0d94e74f: 30 });
+    expect(await f.store.getOrganization('org_personal')).toBeTruthy();
+    await f.store.db.prepare('INSERT INTO compute_pack_gifts (organizationId, packs, grantedBy, grantedAt) VALUES (?, ?, ?, ?)')
+      .run('org_personal', 30, 'user:operator', Date.UTC(2026, 11, 7));
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    expect(await f.store.migrateMonthlyComputeGifts(Date.UTC(2026, 11, 13))).toEqual({ organizations: 1, packs: 30 });
+    expect(await f.store.computeTopUps('org_personal')).toMatchObject([{ kind: 'gift', packs: 30, creditMicros: 300_000_000,
+      settledAt: Date.UTC(2027, 0, 1), expiresAt: Date.UTC(2028, 0, 1) }]);
   });
 
   it('converts each monthly gift once, at its next reset: this month\'s credit kept, that amount granted once, the renewal stopped', async () => {
