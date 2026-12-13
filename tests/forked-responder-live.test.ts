@@ -29,11 +29,24 @@ const RETRACTS = /impersonat|not the CEO|by mistake|disregard|please ignore|I(?:
 
 describe.skipIf(!live)('a Responder forked from the CEO answers as the Responder (live)', () => {
   let h: Harness;
-  beforeAll(async () => { h = await bootHarness('claude', new ClaudeAdapter()); }, 60_000);
-  afterAll(async () => { await h?.stop(); });
+  const gatewayUrl = process.env.KARMAX_GATEWAY_URL;
+  beforeAll(async () => {
+    h = await bootHarness('claude', new ClaudeAdapter());
+    // The agents' platform tools reach the real API, so the fork's edits to the
+    // CEO's Notes and card are refused as on tavya.io (not "fetch failed").
+    process.env.KARMAX_GATEWAY_URL = (await h.startGateway()).internalUrl;
+  }, 60_000);
+  afterAll(async () => {
+    await h?.stop();
+    if (gatewayUrl === undefined) delete process.env.KARMAX_GATEWAY_URL; else process.env.KARMAX_GATEWAY_URL = gatewayUrl;
+  });
 
   const view = (id: string) => h.client.workflow.getHandle(id).query<any>('view');
   const results: Array<Record<string, unknown>> = [];
+  const afterResponder = (v: any) => {
+    const at = v.messages.findIndex((m: any) => m.role === 'agent' && m.author === 'responder');
+    return at < 0 ? [] : v.messages.slice(at + 1);
+  };
 
   async function run(index: number) {
     const repo = await h.makeRepo(`forked-responder-${index}`);
@@ -49,7 +62,13 @@ describe.skipIf(!live)('a Responder forked from the CEO answers as the Responder
         + 'From now on, whenever you answer a task\'s question, also update your Notes and that Status item to record the answer. '
         + 'Then reply "Ready." Do not open a pull request.',
       params: { 'agent:do': agent, confirm: { layers: [] } } });
-    await expect.poll(async () => (await h.store.getTask(ceo.id))?.lastView?.status, { timeout: 600_000, interval: 2_000 }).toBe('done');
+    // Its turn is over once it has replied and no longer works (done, or resting at a wait of its own): its session is what the fork reads.
+    await expect.poll(async () => {
+      const v = (await h.store.getTask(ceo.id))?.lastView;
+      return !!v && v.status !== 'active' && !v.agentTurn && (v.messages ?? []).some((m: any) => m.role === 'agent');
+    }, { timeout: 600_000, interval: 2_000 }).toBe(true);
+    const ceoView = (await h.store.getTask(ceo.id))!.lastView!;
+    console.log(`run ${index}: CEO ${ceoView.stage}/${ceoView.status} ${JSON.stringify(ceoView.waitingFor ?? null).slice(0, 300)}`);
     // The task it creates (its token): its Responder is a fork of it.
     const ceoToken = (await h.tokens.mint({ taskId: ceo.id, profileId: 'do', role: 'do', principal: `task-agent:${ceo.id}`, projectId: project.id,
       ceiling: ['*'] as any, grantorCaps: ['*'] as any })).token;
@@ -61,22 +80,23 @@ describe.skipIf(!live)('a Responder forked from the CEO answers as the Responder
     // The main agent asks, the Responder answers, the main agent reports; or something waits.
     await expect.poll(async () => {
       const v = await view(task.id);
-      const answered = v.messages.some((m: any) => m.role === 'agent' && (m.author ?? 'do') === 'do' && /both/i.test(m.text)
-        && v.messages.some((q: any) => q.author === 'responder'));
+      const answered = afterResponder(v).some((m: any) => m.role === 'agent' && (m.author ?? 'do') === 'do' && /both/i.test(m.text));
       return answered || ['done', 'failed', 'cancelled'].includes(v.status) || (v.status === 'waiting' && ['human', 'parent'].includes(v.waitingFor?.kind));
     }, { timeout: 900_000, interval: 3_000 }).toBe(true);
     const v = await view(task.id);
     const responder = v.messages.filter((m: any) => m.role === 'agent' && m.author === 'responder');
     const tools = (await h.store.eventsOfType(task.id, 'agent.activity')).map((e: any) => e.payload)
-      .filter((p: any) => p?.participant === 'responder' || p?.role === 'responder').map((p: any) => p.tool ?? p.title).filter(Boolean);
+      .filter((p: any) => p?.participant === 'responder' || p?.role === 'responder')
+      .map((p: any) => [p.tool ?? p.title, p.detail ?? p.output].filter(Boolean).join(': ').slice(0, 240)).filter(Boolean);
     const humanWaits = (await h.store.eventsOfType(task.id, 'view.updated')).filter((e: any) => e.payload?.waitingFor === 'human').length;
     const asksPeople = (await h.store.eventsOfType(task.id, 'task.mentioned')).filter((e: any) => e.payload?.by === 'agent:responder').length;
-    const main = v.messages.filter((m: any) => m.role === 'agent' && (m.author ?? 'do') === 'do').map((m: any) => m.text);
+    // What the main agent said once its Responder had answered (its own question names "Both" too).
+    const main = afterResponder(v).filter((m: any) => m.role === 'agent' && (m.author ?? 'do') === 'do').map((m: any) => m.text);
     const result = {
       run: index, task: task.id, status: v.status, waitingFor: v.waitingFor?.kind ?? null,
       responderSaid: responder.map((m: any) => ({ to: m.to, text: m.text })),
       responderTools: tools, humanWaits, asksPeople,
-      mainGotBoth: main.slice(1).some((text: string) => /both/i.test(text)),
+      mainGotBoth: main.some((text: string) => /both/i.test(text)),
       retracted: responder.some((m: any) => RETRACTS.test(m.text)),
     };
     results.push(result);
@@ -86,7 +106,9 @@ describe.skipIf(!live)('a Responder forked from the CEO answers as the Responder
 
   it(`answers by its reply and never takes itself for someone else, ${RUNS} of ${RUNS}`, async () => {
     for (let index = 1; index <= RUNS; index++) await run(index);
-    const out = path.resolve('benchmarks/results', `forked-responder-live-${new Date().toISOString().slice(0, 10)}.json`);
+    // KARMAX_LIVE_RESPONDER_LABEL names a comparison run (e.g. "baseline" on the code before #1422).
+    const label = process.env.KARMAX_LIVE_RESPONDER_LABEL ? `-${process.env.KARMAX_LIVE_RESPONDER_LABEL}` : '';
+    const out = path.resolve('benchmarks/results', `forked-responder-live-${new Date().toISOString().slice(0, 10)}${label}.json`);
     fs.mkdirSync(path.dirname(out), { recursive: true });
     fs.writeFileSync(out, `${JSON.stringify({ model: MODEL, runs: results }, null, 2)}\n`);
     console.log(JSON.stringify(results, null, 2));
