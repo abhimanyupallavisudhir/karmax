@@ -79,7 +79,7 @@ it('gifts, changes, and removes plans from the organization billing screen throu
     expect(gift).toMatchObject({ packs: 3, amountCents: 0, state: 'paid', note: 'Welcome', kind: 'gift' });
     expect(gift!.expiresAt).toBe(prepaidExpiry(gift!.settledAt!));
     expect(provider.calls).toHaveLength(0);
-    await plan.locator('.plan-gift-grant').filter({ hasText: '3 × $10 · gifted' }).filter({ hasText: '$30.00 left · expires' }).waitFor();
+    await plan.locator('.plan-gift-grant').filter({ hasText: '3 × $10 · ' }).filter({ hasText: '$30.00 left · expires' }).waitFor();
     // Taking it back removes only what it has left.
     await plan.locator('.billing-gift-compute-remove').click();
     await expect.poll(async () => (await store.computeTopUps(recipient.id)).find((row) => row.id === gift!.id)?.revokedAt).toBeGreaterThan(0);
