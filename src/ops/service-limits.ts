@@ -88,7 +88,7 @@ export const SERVICE_CATALOG: ServiceSpec[] = [
     ] },
   { id: 'openrouter', name: 'OpenRouter', plan: 'Prepaid',
     link: { url: 'https://openrouter.ai/settings/credits', label: 'Add credits' },
-    tip: 'The included model, Claude Code and Codex on the credit, and generated text, images, video and speech are paid from this OpenRouter balance. When it runs out they stop for every organization. Turn on auto top-up at OpenRouter to refill it from a card.',
+    tip: 'Every model on the credit (OpenRouter models, Claude Code and Codex), and generated text, images, video and speech are paid from this OpenRouter balance. When it runs out they stop for every organization. Turn on auto top-up at OpenRouter to refill it from a card.',
     connect: 'Save the OpenRouter management key under Installation → Managed compute → Included model.',
     meters: [{ id: 'openrouter.credits', label: 'Credits spent', unit: 'usd', window: 'now', source: 'api',
       tip: 'Spent of all the credits bought on the account. A top-up raises the limit.' }] },

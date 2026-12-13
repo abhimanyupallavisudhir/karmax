@@ -23,6 +23,7 @@ import { EFFORTS, type Effort } from './effort.js';
 import type { Store } from '../store/db.js';
 import { ComputeCreditExhausted, computeCredit, modelRequestUnaffordable, outOfCompute } from '../world/managed-compute.js';
 import { type ModelPrice, openRouterApiBase, openRouterPrices, resetModelPrices } from './model-prices.js';
+import { openCodeKeyModel } from './models.js';
 
 export { openRouterApiBase };
 
@@ -72,6 +73,8 @@ export interface IncludedModelSettings {
 export interface IncludedModelView extends IncludedModelSettings {
   /** The OpenCode model the task form and Task defaults use. */
   agentModel: string;
+  /** Its name, as text that refers to it says it (includedModelName). */
+  name: string;
   keyConfigured: boolean;
   /** Organizations with a key of their own, and what they used this month at
    * the provider's price (`costMicros`) and at tavya's (`chargedMicros`). */
@@ -84,6 +87,26 @@ interface KeyRecord { hash: string; limitUsd?: number }
 
 /** `openrouter/<model>`: the model as an OpenCode agent names it. */
 export const includedAgentModel = (settings: Pick<IncludedModelSettings, 'model'>) => `openrouter/${settings.model}`;
+
+/** The included model as people read it, wherever text refers to it ("costs
+ * 25× DeepSeek V4.1 Flash"): the name the model picker gives it (the catalog's,
+ * models.dev, as #1423's labels), else its id without the vendor path. Never
+ * the words "the included model": where none is offered there is no name, and
+ * text that needs one is not shown (wiki features/included-model § Its name).
+ * Waits on the catalog at most `timeoutMs` (a page or a notice that names the
+ * model does not wait on models.dev; a later call finds it read). */
+export async function includedModelName(settings: Pick<IncludedModelSettings, 'model'>,
+  options: { fetch?: typeof fetch; timeoutMs?: number } = {}): Promise<string> {
+  const listed = await openCodeKeyModel(includedAgentModel(settings), { timeoutMs: 3_000, ...options }).catch(() => undefined);
+  return listed?.displayName || settings.model.slice(settings.model.lastIndexOf('/') + 1);
+}
+
+/** The included model's name where this installation offers one, else undefined. */
+export async function offeredIncludedModelName(store: Store, broker?: CredentialBroker,
+  options: { fetch?: typeof fetch; timeoutMs?: number } = {}): Promise<string | undefined> {
+  const settings = await includedModel(store, broker).catch(() => undefined);
+  return settings ? includedModelName(settings, options) : undefined;
+}
 
 async function readSettings(store: Store): Promise<IncludedModelSettings | undefined> {
   try {
@@ -193,7 +216,7 @@ export async function includedModelView(store: Store, broker: CredentialBroker, 
   if (!settings) return null;
   const rows = (await store.managedComputeCosts(month.from, month.to)).filter((row) => row.provider === 'openrouter');
   const costMicros = rows.reduce((total, row) => total + row.costMicros, 0);
-  return { ...settings, agentModel: includedAgentModel(settings), keyConfigured: await broker.hasHandle(MANAGEMENT_HANDLE),
+  return { ...settings, agentModel: includedAgentModel(settings), name: await includedModelName(settings), keyConfigured: await broker.hasHandle(MANAGEMENT_HANDLE),
     organizations: rows.length, costMicros, chargedMicros: rows.reduce((total, row) => total + row.chargedMicros, 0) };
 }
 

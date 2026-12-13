@@ -65,7 +65,7 @@ import { WorldBusy } from '../world/shared-coordination.js';
 import { World, WorldHandle, WorldKind, WorldSpec, type WorldRepo, worldWorkingDirectory, type WorldDiagnosis } from '../world/types.js';
 import { finalizeMerge, MergeResult } from '../world/merge.js';
 import { applyAgentSpec, defaultModel, ProfileResolver } from '../agent/profiles.js';
-import { INCLUDED_MODEL_MIN_MICROS, INCLUDED_MODEL_OPTIONS, includedModelKey, includedModelOutOfCredit, syncIncludedModelUsage } from '../agent/included-model.js';
+import { INCLUDED_MODEL_MIN_MICROS, INCLUDED_MODEL_OPTIONS, includedModelKey, includedModelOutOfCredit, offeredIncludedModelName, syncIncludedModelUsage } from '../agent/included-model.js';
 import { creditRail, issueGatewayToken, openRouterTurnAuth, proxyRoot, proxyTurnAuth, revokeGatewayToken, type CreditRail } from '../agent/model-gateways.js';
 import {
   apiKeyEnv,
@@ -4027,7 +4027,11 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         const login = !apiKey && runsLoginCli(profile, resolvedAuth) && (!!resolvedAuth?.configHome || ambientLogin);
         const compute = !login ? undefined : !store.hosted ? true as const
           : (await loginSandboxes.unavailable(organizationId)) ?? true as const;
-        const need = computerlessModelNeed(profile, { apiKey: !!apiKey, login, ...(compute ? { compute } : {}) });
+        const rail = { apiKey: !!apiKey, login, ...(compute ? { compute } : {}) };
+        let need = computerlessModelNeed(profile, rail);
+        // The refusal names the included model where it is an alternative.
+        const included = need ? await offeredIncludedModelName(store, deps.broker) : undefined;
+        if (included) need = computerlessModelNeed(profile, { ...rail, included }) ?? need;
         if (need) throw ApplicationFailure.create({ message: need.message, type: 'agent-error', nonRetryable: true });
         if (apiKey) resolvedAuth = { ...resolvedAuth, apiKey };
         else if (login) loginCli = store.hosted ? 'sandbox' : 'host';

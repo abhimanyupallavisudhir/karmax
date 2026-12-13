@@ -125,7 +125,7 @@ import { createFileShare, currentFileShare, projectFileShares, publicFileShare, 
 import { cliVersionOf, olderVersion } from '../domain/cli-version.js';
 import { ResourceTooLargeError, WorkspaceConflict, WorldNotRunningError, changesToPublish, reviewedResource } from '../world/resources.js';
 import { acpModels, ANTIGRAVITY_MODELS, KIMI_CODE_MODELS, claudeModelCatalog, claudeModels, codexModelCatalog, codexModels, KIMI_HARNESS_MODELS, opencodeModels,
-  openCodeKeyModels, openCodeLoginModels, mergeModels,
+  openCodeKeyModel, openCodeKeyModels, openCodeLoginModels, mergeModels,
   modelDiscoveryFailureReason, freehandModelCatalog, type ModelCatalog } from '../agent/models.js';
 import { ARTIFICIAL_ANALYSIS_KEY_ENV, ArtificialAnalysis, toBenchmarks, type ModelBenchmarks } from '../agent/model-benchmarks.js';
 import type { IdentityService } from '../auth/identity.js';
@@ -183,7 +183,7 @@ import { ComputeQuoteChanged } from '../platform/computer-route.js';
 import { errorReporter, reportError, reportFromPerson } from '../platform/error-reports.js';
 import { readStylesheetReport, reportStylesheet } from '../platform/console-reports.js';
 import { errorReportSettings, saveErrorReportSettings } from '../platform/error-fixer.js';
-import { includedModel, includedModelView, removeIncludedModelKey, saveIncludedModel } from '../agent/included-model.js';
+import { includedAgentModel, includedModel, includedModelName, includedModelView, offeredIncludedModelName, removeIncludedModelKey, saveIncludedModel } from '../agent/included-model.js';
 import { deleteModelGateway, GATEWAY_PROXY_PATH, modelGatewaysView, saveModelGateway } from '../agent/model-gateways.js';
 import { proxyModelGateway } from './model-gateway-proxy.js';
 import type { Effort } from '../agent/effort.js';
@@ -11875,10 +11875,9 @@ export class Gateway {
     ]);
     // tavya's included model, first: it runs on the compute credit, with no
     // login or key of the organization's own (wiki features/included-model).
-    const listed = included ? (await openCodeKeyModels(['openrouter']).catch(() => []))
-      .find((model) => model.id === `openrouter/${included.model}`) : undefined;
-    const includedEntry = included ? [{ id: `openrouter/${included.model}`,
-      displayName: `${listed?.displayName ?? included.model} · included`,
+    const listed = included ? await openCodeKeyModel(includedAgentModel(included)).catch(() => undefined) : undefined;
+    const includedEntry = included ? [{ id: includedAgentModel(included),
+      displayName: `${await includedModelName(included)} · included`,
       ...(listed?.effort ? { effort: listed.effort } : {}),
       description: 'Included: charged to your compute credit, no login needed' }] : [];
     const opencode = mergeModels([includedEntry, opencodeLogins, opencodeKeys]);
@@ -12092,6 +12091,12 @@ export class Gateway {
       ? ((await this.deps.providerConnections?.managedConnections().catch(() => [])) ?? []).map((value) => value.provider) : [];
   }
 
+  /** The included model's name for a page that names it; a page waits at
+   * most a second on the model catalog (it is read once, then kept). */
+  private includedModelName(): Promise<string | undefined> {
+    return offeredIncludedModelName(this.deps.store, this.deps.broker, { timeoutMs: 1_000 }).catch(() => undefined);
+  }
+
   /** Everything the public pages are rendered from, for this request; the
    * policy document only for the policy page `pathname` names. */
   private async publicPageContext(req?: http.IncomingMessage, pathname = ''): Promise<PublicPageContext> {
@@ -12099,7 +12104,9 @@ export class Gateway {
     const launch = (await this.deps.paidLaunchSettings?.publicLaunchInfo(siteName)) ?? publicLaunchInfo(process.env, undefined, siteName);
     const slug = policySlugOf(pathname);
     const document = slug ? ((await this.deps.paidLaunchSettings?.policyDocument(slug, siteName)) ?? policyDocument(slug, process.env, undefined, siteName)) : undefined;
+    const includedModel = await this.includedModelName();
     return { staticDir: this.deps.staticDir, siteName, launch, managedCompute: await this.managedComputeProviders(),
+      ...(includedModel ? { includedModel } : {}),
       policy: (wanted) => (wanted === document?.slug ? document : undefined),
       origin: req ? this.publicUrl(req) : process.env.KARMAX_PUBLIC_URL?.replace(/\/$/, '') ?? '' };
   }
@@ -12179,7 +12186,7 @@ export class Gateway {
     }
     if (p === '/llms-full.txt') {
       const origin = req ? this.publicUrl(req) : '';
-      const body = llmsFullText(this.deps.staticDir, (await this.siteName), origin);
+      const body = llmsFullText(this.deps.staticDir, (await this.siteName), origin, await this.includedModelName());
       this.countCrawl(req, p);
       res.writeHead(200, { 'content-type': MIME['.txt']!, 'cache-control': 'no-cache', 'content-length': String(Buffer.byteLength(body)) });
       return void res.end(req?.method === 'HEAD' ? undefined : body);
@@ -12192,7 +12199,8 @@ export class Gateway {
     // A page's Markdown source (agents read it) points search engines at the page.
     const origin = req ? this.publicUrl(req) : '';
     // Only a listed page's: any other .md falls through to the file or the console.
-    const source = p.endsWith('.md') ? markdownSource(this.deps.staticDir, p, origin) : undefined;
+    const source = p.endsWith('.md') ? markdownSource(this.deps.staticDir, p,
+      { origin, includedModel: await this.includedModelName(), siteName: await this.siteName }) : undefined;
     if (source) {
       this.countCrawl(req, p);
       res.writeHead(200, { 'content-type': MIME['.md']!, 'cache-control': 'no-cache', 'content-length': String(Buffer.byteLength(source.body)),

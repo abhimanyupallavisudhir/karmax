@@ -56,7 +56,7 @@ describe('the glossary', () => {
 
   it('is a docs page, which the agents’ API catalog points at', () => {
     expect(docPages(web).map((doc) => doc.slug)).toContain('glossary');
-    const page = markdownSource(web, '/docs/glossary.md', 'https://tavya.example')!;
+    const page = markdownSource(web, '/docs/glossary.md', { origin: 'https://tavya.example' })!;
     expect(page.page).toBe('/docs/glossary');
     expect(page.body).not.toContain('{{glossary}}');
     for (const entry of glossary) expect(page.body).toContain(`- **${entry.term}**: ${entry.tip}`);
@@ -64,7 +64,7 @@ describe('the glossary', () => {
   });
 
   it('reads back whole from the page, as `tavya glossary` reads it', () => {
-    const body = markdownSource(web, '/docs/glossary.md', 'https://tavya.example')!.body;
+    const body = markdownSource(web, '/docs/glossary.md', { origin: 'https://tavya.example' })!.body;
     const parsed = parseGlossary(body);
     expect(parsed.map((entry) => entry.tip)).toEqual(glossary.map((entry) => entry.tip));
     expect(parsed.map((entry) => entry.also ?? '')).toEqual(glossary.map((entry) => entry.also ?? ''));
@@ -84,7 +84,7 @@ describe('tavya glossary', () => {
 
   it('prints what a word means from the server it talks to, without signing in', async () => {
     const server = http.createServer((req, res) => {
-      const page = req.url === '/docs/glossary.md' && !req.headers.authorization ? markdownSource(web, req.url, 'http://x') : undefined;
+      const page = req.url === '/docs/glossary.md' && !req.headers.authorization ? markdownSource(web, req.url, { origin: 'http://x' }) : undefined;
       res.writeHead(page ? 200 : 404, { 'content-type': 'text/markdown' }).end(page?.body ?? '');
     });
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
