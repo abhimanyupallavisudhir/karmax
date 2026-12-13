@@ -191,6 +191,6 @@ bookmarks and the activity log.
 `benchmarks/file-shares.ts` (task #1437, Files C3: sharing with people): 1,000,000 `file_grants` over 2,000 projects,
 200 organizations and 100,000 people, one person holding 5,000 shares, on PostgreSQL 16.16 and SQLite
 (`file-shares-1m-2026-12-13.json`, medians of 201 runs with every query's plan). A member's Files request is unchanged,
-0.92 ms on PostgreSQL (0.20 ms SQLite: no share lookup); someone holding only shares 2.4 ms (0.61 ms), of which the
-grants read 0.28 ms (0.10 ms); a stranger refused 1.4 ms (0.37 ms); a Shared with me page 0.56–0.61 ms (0.22 ms), every
-read an index scan. Wiki `features/project-files` § Sharing.
+0.75 ms on PostgreSQL (0.19 ms SQLite: no share lookup); someone holding only shares 2.5 ms (0.65 ms), of which the
+grants read 0.28 ms (0.10 ms); a stranger refused 1.6 ms (0.34 ms); a Shared with me page 0.57–0.62 ms (0.22 ms), every
+read an index scan; a rename through Files in a project with ≈500 live grants 53 ms (77 ms). Wiki `features/project-files` § Sharing.

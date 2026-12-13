@@ -375,6 +375,9 @@ class OverByTotals extends Error {
   constructor() { super('the storage totals say this does not fit; recount before refusing'); }
 }
 
+/** A person as the store knows them from sign-in: `emailVerified` once they proved they read that address. */
+export interface PersonName { id: string; name: string; email?: string; emailVerified?: boolean }
+
 export class Store {
   /** Compound service mutations must include their reads in this boundary. */
   transaction<T>(operation: () => Promise<T>): Promise<T> {
@@ -466,7 +469,7 @@ export class Store {
   private get forKeyShare(): string { return this.db.dialect === 'postgres' ? ' FOR KEY SHARE' : ''; }
    db!: SqlDatabase;
    hosted!: boolean;
-  private userNames?: () => Array<{ id: string; name: string; email?: string }> | Promise<Array<{ id: string; name: string; email?: string }>>;
+  private userNames?: () => Array<PersonName> | Promise<Array<PersonName>>;
   private organizationEntitlementListeners = new Set<(organizationId: string) => unknown>();
   private closeListeners = new Set<() => Promise<unknown> | unknown>();
   private recordedEventListeners = new Set<(event: KarmaxEvent & { seq: number }) => unknown>();
@@ -2673,12 +2676,12 @@ export class Store {
    * gateway connects the two stores after both have run their own schema
    * migrations, giving every organization write the same cross-store guard.
    */
-  connectUserNames(lookup: () => Array<{ id: string; name: string; email?: string }> | Promise<Array<{ id: string; name: string; email?: string }>>): void {
+  connectUserNames(lookup: () => Array<PersonName> | Promise<Array<PersonName>>): void {
     this.userNames = lookup;
   }
 
   /** A person by id or by email address (case-insensitive): who a file is shared with. */
-  async findPerson(by: { id?: string; email?: string }): Promise<{ id: string; name: string; email?: string } | undefined> {
+  async findPerson(by: { id?: string; email?: string }): Promise<PersonName | undefined> {
     const email = by.email?.trim().toLowerCase();
     return ((await this.userNames?.()) ?? []).find((user) => (by.id !== undefined && user.id === by.id)
       || (email !== undefined && String(user.email ?? '').toLowerCase() === email));

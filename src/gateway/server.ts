@@ -38,7 +38,7 @@ import { probeConnection } from '../mcp/connections/probe.js';
 import { McpConnections, validateMcpSelection } from '../mcp/connections/store.js';
 import { registrySearch } from '../mcp/connections/registry.js';
 import { beginOAuth, finishOAuth, mcpClientMetadata, MCP_CLIENT_METADATA_PATH } from '../mcp/connections/oauth.js';
-import { AppGrants, isAppBearer, sessionCapabilities, type AppGrant } from '../auth/app-grants.js';
+import { AppGrants, grantCapabilities, isAppBearer, sessionCapabilities, type AppGrant, type AppGrantCeiling } from '../auth/app-grants.js';
 import { SignOutEverywhere } from '../platform/sign-out-everywhere.js';
 import { OAuthServer } from '../auth/oauth-server.js';
 import { OAuthRoutes, appGrantRouteCapability } from './oauth-routes.js';
@@ -124,9 +124,10 @@ import { attemptKey, filesViewOpens, linkedTaskView, listTaskBranchViews, projec
 import { CHANGE_LIMITS, FileConflictError, ProjectFileChanges, type FileChange, type FileKeeping, type OfflineEditOrigin } from '../world/project-file-changes.js';
 import type { FileEdit } from '../world/restic-native/index.js';
 import { createFileLinkFor, fileLinkView, publicFileLink, publicFilesHtml } from './file-sharing.js';
-import { deleteFileLink, fileLinksAt, projectFileGrants, projectFileLinks, updateFileLink, FILE_LINK_KINDS, type FileLinkKind } from '../store/file-shares.js';
+import { deleteFileLink, fileLinksAt, projectFileGrants, projectFileLinks, updateFileLink, FILE_LINK_KINDS, holdFileShares, releaseFileShares, type FileLink, type FileLinkKind, type PathChange } from '../store/file-shares.js';
+import { moveFileBookmarks } from '../store/file-activity.js';
 import { FileShares } from '../platform/file-shares.js';
-import { fileShareRoots, outsideSharingAllowed, setOutsideSharing } from '../platform/authz/rules/file-shares.js';
+import { FILE_SHARE_REACH, fileShareRoots, outsideSharingAllowed, setOutsideSharing, shareReach } from '../platform/authz/rules/file-shares.js';
 import { OUTSIDE_SHARE, coveringRoots, shareReads, shareReadsData, shareWrites, shareWritesInside, type ShareRoot } from '../domain/file-shares.js';
 import { cliVersionOf, olderVersion } from '../domain/cli-version.js';
 import { ResourceTooLargeError, WorkspaceConflict, WorldNotRunningError, changesToPublish, reviewedResource } from '../world/resources.js';
@@ -581,7 +582,7 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   // Sharing with people: making, changing and ending a share is the same capability as links (wiki features/project-files § Sharing).
   if (/^\/api\/projects\/[^/]+\/file-shares\/people(?:\/[^/]+)?$/.test(p)) return 'project:files:share';
   // What is shared with the caller by name, from every organization: a person's own, decided in the handler.
-  if (/^\/api\/files\/shared-with-me(?:\/[^/]+)?$/.test(p) && read) return 'none';
+  if (/^\/api\/files\/shared-with-me(?:\/[^/]+)?$/.test(p) && (read || p === '/api/files/shared-with-me/claim')) return 'none';
   if (/^\/api\/organizations\/[^/]+\/cli-git-credentials$/.test(p)) return read ? 'organization:read' : 'organization:edit';
   if (/^\/api\/projects\/[^/]+\/secrets\/values$/.test(p)) return 'project:secret:use';
   if (/^\/api\/projects\/[^/]+\/resources\/[^/]+\/read-grant$/.test(p)) return 'project:settings:read';
@@ -6653,12 +6654,24 @@ export class Gateway {
         if (!project) return this.json(res, 404, { error: 'project not found' });
         const scope = { projectId, organizationId: project.organizationId };
         const actor = actorPrincipal(callerIdentity.actor);
+        // A link's URL is its secret: only for who may share (an upload link's, only for who may make one: it writes data).
+        // Anyone who reads Files sees that a link exists, its kind and expiry.
+        let urlRights: Promise<{ share: boolean; upload: boolean }> | undefined;
+        const linkOut = async (link: FileLink): Promise<Omit<ReturnType<typeof fileLinkView>, 'url'> & { url?: string }> => {
+          const rights = await (urlRights ??= (async () => {
+            const share = (await this.authz.check(token, 'project:files:share', scope)).ok;
+            return { share, upload: share && (await this.authz.check(token, 'project:settings:write', scope)).ok };
+          })());
+          const { url: secret, ...rest } = fileLinkView(link);
+          return (link.kind === 'upload' ? rights.upload : rights.share) ? { ...rest, url: secret } : rest;
+        };
         if (method === 'GET' && !url.searchParams.has('path')) {
           const links = await projectFileLinks(store.db, projectId);
+          const shown = await Promise.all(links.map(linkOut));
           return this.json(res, 200, {
             // `shares`: the snapshot links, as before link kinds.
-            shares: links.filter((link) => link.kind === 'snapshot').map((link) => ({ path: link.path, kind: link.nodeKind, url: fileLinkView(link).url, createdAt: link.createdAt })),
-            links: links.map((link) => fileLinkView(link)),
+            shares: links.flatMap((link, i) => link.kind === 'snapshot' ? [{ path: link.path, kind: link.nodeKind, ...('url' in shown[i]! ? { url: shown[i]!.url } : {}), createdAt: link.createdAt }] : []),
+            links: shown,
             people: await Promise.all((await projectFileGrants(store.db, projectId)).map((grant) => this.fileSharesService(req).viewOf(grant))),
           });
         }
@@ -6682,7 +6695,7 @@ export class Gateway {
           const link = await updateFileLink(store.db, projectId, filePath, kind, { expiresAt });
           if (!link) return this.json(res, 404, { error: 'No such link' });
           await this.deps.authorization?.audit(actor, 'files.share.change', `project:${projectId}`, { path: filePath, kind, expiresAt });
-          return this.json(res, 200, fileLinkView(link));
+          return this.json(res, 200, await linkOut(link));
         }
         if (method === 'POST') {
           if (!policy.effective) return this.json(res, 403, { error: 'Public links are turned off in organization or project settings' });
@@ -6729,24 +6742,45 @@ export class Gateway {
           outside: await outsideSharingAllowed(store, project.organizationId!), settings,
           // Where an upload-only link can go: a data folder.
           uploadable: located?.info.kind === 'data' && located.info.shape === 'directory',
-          people: await this.fileSharesService(req).people(projectId, filePath), links: links.map((link) => fileLinkView(link)),
+          people: await this.fileSharesService(req).people(projectId, filePath), links: await Promise.all(links.map(linkOut)),
           // The snapshot link's, as before link kinds.
-          url: snapshot ? fileLinkView(snapshot).url : null, createdAt: snapshot?.createdAt ?? null, kind: snapshot?.nodeKind ?? null });
+          url: snapshot ? (await linkOut(snapshot)).url ?? null : null, createdAt: snapshot?.createdAt ?? null, kind: snapshot?.nodeKind ?? null });
       }
       // What is shared with me by name, from every organization (wiki planned/files-drive D7, D11): a section of the Files page.
       const sharedOne = p.match(/^\/api\/files\/shared-with-me\/([^/]+)$/);
-      if ((p === '/api/files/shared-with-me' || sharedOne) && method === 'GET') {
+      if ((p === '/api/files/shared-with-me' || sharedOne || p === '/api/files/shared-with-me/claim') && (method === 'GET' || p === '/api/files/shared-with-me/claim')) {
         const userId = callerIdentity.actor.kind === 'interactive-human' ? callerIdentity.actor.userId
           : (await this.deps.tokens.verify(session.apiToken))?.humanSubject?.userId;
         if (!userId) return this.json(res, 403, { error: 'Only people have a Shared with me.' });
         res.setHeader('cache-control', 'private, no-cache');
+        // A narrower session (an app grant with limits; an agent's or any other bearer that is not a person's own sign-in)
+        // lists only the shares it reaches (fileShareRoots), and claims none.
+        const narrow = !!session.appGrant?.ceiling || callerIdentity.actor.kind !== 'interactive-human';
+        const reaches = async (entry: { id: string; projectId: string; organizationId: string }) => {
+          if (!narrow) return true;
+          const scoped = await this.auth(req, entry.projectId, entry.organizationId).catch(() => undefined);
+          const principal = scoped && await this.authz.principal(scoped.apiToken);
+          return !!principal && (await fileShareRoots(this.authz, principal, entry.projectId)).some((root) => root.id === entry.id);
+        };
+        // An invite's link (POST {token}), opened signed in: what was shared with that address becomes the caller's.
+        if (p === '/api/files/shared-with-me/claim') {
+          if (method !== 'POST') return this.json(res, 405, { error: 'POST {token}' });
+          if (narrow) return this.json(res, 403, { error: 'Open the invite’s link in the console, signed in.' });
+          const item = await this.fileSharesService(req).claimByLink(userId, (await this.body(req)).token);
+          if (!item) return this.json(res, 404, { error: 'This invite was already used, or it is no longer shared.' });
+          await this.deps.authorization?.audit(`user:${userId}`, 'files.share.claim', `project:${item.projectId}`, { share: item.id });
+          return this.json(res, 200, { shared: item });
+        }
         if (sharedOne) {
           const item = await this.fileSharesService(req).sharedItem(userId, decodeURIComponent(sharedOne[1]!));
-          return item ? this.json(res, 200, item) : this.json(res, 404, { error: 'This is no longer shared with you.' });
+          return item && await reaches(item) ? this.json(res, 200, item) : this.json(res, 404, { error: 'This is no longer shared with you.' });
         }
         const limit = Number(url.searchParams.get('limit') || 0) || undefined;
-        return this.json(res, 200, await this.fileSharesService(req).sharedWithMe(userId, { ...(limit ? { limit } : {}),
-          ...(url.searchParams.get('after') ? { after: url.searchParams.get('after')! } : {}) }));
+        const page = await this.fileSharesService(req).sharedWithMe(userId, { ...(limit ? { limit } : {}),
+          ...(url.searchParams.get('after') ? { after: url.searchParams.get('after')! } : {}) });
+        const shown = [];
+        for (const entry of page.shared) if (await reaches(entry)) shown.push(entry);
+        return this.json(res, 200, { ...page, shared: shown });
       }
       // Files Review attached that nothing superseded (wiki features/project-files).
       const projectArtifacts = p.match(/^\/api\/projects\/([^/]+)\/artifacts$/);
@@ -6810,6 +6844,10 @@ export class Gateway {
         if ('error' in view) return this.json(res, view.status, { error: view.error });
         const body = await this.body(req, 16 * 1024 * 1024);
         if (shared) {
+          // A change is a write: a project move in progress holds it, as it holds members' (the read check above let it in).
+          const record = await this.deps.tokens.verify(session.apiToken);
+          const fence = record && await this.deps.tokens.scopeRefusal(record, 'project:settings:write', { projectId });
+          if (fence) return this.json(res, 409, { error: fence.reason });
           const refusal = await this.sharedChangesRefusal(projectId, shared, Array.isArray(body.changes) ? body.changes : []);
           if (refusal) return this.json(res, refusal.status, { error: refusal.error });
         }
@@ -6834,16 +6872,34 @@ export class Gateway {
           if (merging && (list.length !== 1 || changes[0]!.op !== 'write' || typeof (changes[0] as { expect?: unknown }).expect !== 'string' || !origin || view.kind === 'task'))
             return this.json(res, 400, { error: 'merge is one write of the default or a branch view, with expect: the version it started from, and merge: {device?, at?, tz?}' });
           const data = (await this.authz.check(session.apiToken, 'project:settings:read', { projectId })).ok;
-          // Through shares, every path was checked above (sharedChangesRefusal): Can edit writes there, to Git or data alike.
-          const applyOptions = shared ? { data: true, mayCommit: async () => true, mayKeep: async () => true } : {
+          // Through shares, every path was checked above (sharedChangesRefusal): Can edit writes there, to Git or data alike,
+          // as far as the caller's token reaches (an app grant's level) and while its write fence holds (a project move).
+          const sharedWrite = async (capability: Capability) => {
+            const record = await this.deps.tokens.verify(session.apiToken);
+            return !!record && allows(shareReach(record), capability) && !(await this.deps.tokens.scopeRefusal(record, capability, { projectId }));
+          };
+          const applyOptions = shared ? { data: true, mayCommit: (branch: string) => sharedWrite(`merge-into:${branch}`), mayKeep: () => sharedWrite('project:settings:write') } : {
             data, mayCommit: async (branch: string) => (await this.authz.check(session.apiToken, `merge-into:${branch}`, { projectId })).ok,
             mayKeep: async () => (await this.authz.check(session.apiToken, 'project:settings:write', { projectId })).ok };
           const via = origin ? 'offline' as const : 'files' as const;
           const changer = this.fileChanges(() => actorPrincipal(callerIdentity.actor), via);
           const author = await this.commitAuthor(session);
-          const result = origin
-            ? await changer.applyOffline(projectId, view, changes[0] as Extract<FileChange, { op: 'write' }>, origin, author, applyOptions)
-            : await changer.apply(projectId, view, changes, author, applyOptions);
+          // Shares, links and bookmarks follow a move or rename, and end at a delete (wiki features/project-files § Sharing):
+          // held (opening nothing) while the change runs, so a failure in between never leaves one at a path its file left.
+          const followed = origin ? [] : await this.sharedPathChanges(projectId, view, changes);
+          const hold = followed.length ? crypto.randomBytes(9).toString('base64url') : undefined;
+          if (hold) await holdFileShares(store.db, projectId, followed.map((change) => change.op === 'move' ? change.from : change.path), hold, Date.now());
+          let result: Awaited<ReturnType<typeof changer.apply>>;
+          try {
+            result = origin
+              ? await changer.applyOffline(projectId, view, changes[0] as Extract<FileChange, { op: 'write' }>, origin, author, applyOptions)
+              : await changer.apply(projectId, view, changes, author, applyOptions);
+          } catch (error) {
+            if (hold) await releaseFileShares(store.db, projectId, hold, 'failed', Date.now())
+              .catch((release) => console.error('[file share] releasing shares held for a change failed:', release instanceof Error ? release.message : release));
+            throw error;
+          }
+          if (hold) await this.followSharedPaths(projectId, hold, followed);
           // Each commit pushed, into the file activity log from its own diff (data versions wrote theirs with them).
           await this.recordFilesCommits(projectId, result.commits, activityActor(actorPrincipal(callerIdentity.actor)), via);
           await this.deps.authorization?.audit(actorPrincipal(callerIdentity.actor), 'files.change', `project:${projectId}`,
@@ -13912,10 +13968,48 @@ export class Gateway {
       access: accessTo,
       mayWrite: async (projectId, place, filesPath) => {
         const roots = (await accessTo(projectId)).roots;
-        if (roots) return coveringRoots(roots, splitPath(filesPath)).some((root) => root.access === 'write');
+        // Through shares, as a change there is decided (sharedChangesRefusal): inside a Can edit share made at or inside its place, never the shared item itself.
+        if (roots) return this.shareChangesPlace(roots, splitPath(filesPath), place, false);
         return (await this.authz.check(session.apiToken, place.kind === 'data' ? 'project:settings:write' : `merge-into:${place.branch}`, { projectId })).ok;
       },
     };
+  }
+
+  /**
+   * The moves and deletes of a batch that change what the default view holds
+   * (where shares and links are): all of them in the default view; in a
+   * branch view, those in data or in a repository whose default branch it is.
+   * A task's view, a paste from another view and changes made outside Files
+   * (an agent's commit, a world's save) are not followed.
+   */
+  private async sharedPathChanges(projectId: string, view: FileView, changes: readonly FileChange[]): Promise<PathChange[]> {
+    if (view.kind === 'task') return [];
+    const normal = (value: string) => splitPath(value).join('/');
+    const out: PathChange[] = [];
+    for (const change of changes) {
+      const candidate: PathChange | undefined = change.op === 'move' && !change.fromView ? { op: 'move', from: normal(change.from), to: normal(change.to) }
+        : change.op === 'delete' ? { op: 'delete', path: normal(change.path) } : undefined;
+      if (!candidate) continue;
+      if (view.kind === 'branch') {
+        const located = await this.filesActivity().locate(projectId, candidate.op === 'move' ? candidate.from : candidate.path).catch(() => undefined);
+        if (!located || (located.info.kind !== 'data' && located.info.branch !== view.name)) continue;
+      }
+      out.push(candidate);
+    }
+    return out;
+  }
+
+  /** A batch applied: what it held follows its moves and ends at its deletes, and bookmarks follow its moves, in one transaction. */
+  private async followSharedPaths(projectId: string, hold: string, changes: readonly PathChange[]): Promise<void> {
+    const places = await Promise.all(changes.map(async (change) => change.op !== 'move' ? undefined
+      : Promise.all([this.filesActivity().locate(projectId, change.from).catch(() => undefined), this.filesActivity().locate(projectId, change.to).catch(() => undefined)])));
+    await this.deps.store.db.transaction(async () => {
+      await releaseFileShares(this.deps.store.db, projectId, hold, changes, Date.now());
+      for (const located of places) {
+        const [from, to] = located ?? [];
+        if (from && to) await moveFileBookmarks(this.deps.store.db, projectId, { place: from.info.place, path: from.inside }, { place: to.info.place, path: to.inside });
+      }
+    });
   }
 
   /** The view someone holding only shares sees: the default one; any other is outside what was shared. */
@@ -14018,17 +14112,18 @@ export class Gateway {
 
   /** Sharing files with people, with the invite email for someone without an account. */
   private fileSharesService(req: http.IncomingMessage): FileShares {
-    return new FileShares({ store: this.deps.store, invite: async ({ to, path: sharedPath, kind, sharedBy, organizationName }) => {
+    return new FileShares({ store: this.deps.store, invite: async ({ to, path: sharedPath, kind, sharedBy, organizationName, claim }) => {
       if (!this.deps.email || !(await this.deps.email.configured())) return false;
       const siteName = await this.siteName;
       const name = sharedPath.split('/').filter(Boolean).pop() || 'files';
-      const link = `${this.publicUrl(req)}/signup?email=${encodeURIComponent(to)}`;
+      // The link holds the secret that claims it (as an organization invitation's does): opened signed in, it is theirs.
+      const link = `${this.publicUrl(req)}/invite?share=${encodeURIComponent(claim)}&email=${encodeURIComponent(to)}`;
       const what = `${kind === 'folder' ? 'the folder' : ''} “${name}”`.trim();
       const { emailHtml } = await import('../auth/identity.js');
       try {
         await this.deps.email.send({ to, subject: `${sharedBy} shared ${what} with you on ${siteName}`,
-          text: `${sharedBy} (${organizationName}) shared ${what} with you on ${siteName}.\n\nSign in or create an account with this address (${to}) to open it — it will be under Shared with me in Files:\n\n${link}\n\nIf you weren't expecting this, you can ignore it.`,
-          html: emailHtml(`${sharedBy} shared ${what} with you`, `${sharedBy} (${organizationName}) shared ${what} with you on ${siteName}. Sign in or create an account with ${to} to open it: it will be under Shared with me in Files.`,
+          text: `${sharedBy} (${organizationName}) shared ${what} with you on ${siteName}.\n\nOpen this link, then sign in or create an account, to open it — it will be under Shared with me in Files. The link is yours: don't forward it.\n\n${link}\n\nIf you weren't expecting this, you can ignore it.`,
+          html: emailHtml(`${sharedBy} shared ${what} with you`, `${sharedBy} (${organizationName}) shared ${what} with you on ${siteName}. Open the link, then sign in or create an account, to open it: it will be under Shared with me in Files. The link is yours: don't forward it.`,
             'Open in ' + siteName, link, `If you weren't expecting this, you can ignore it.`, siteName) });
         return true;
       } catch (error) { console.error('[file share] invite email failed:', error instanceof Error ? error.message : error); return false; }
@@ -14659,8 +14754,9 @@ export class Gateway {
     if (resolvedOrganizationId && !(await this.ssoAdmits(identity.user.id, identity.user.email, resolvedOrganizationId)))
       return undefined;
     const caps = await this.deps.authorization?.capabilitiesAsync(principal, projectId, resolvedOrganizationId) ?? [];
-    const apiToken = await this.principalToken(identity.session.id, identity.user.id, caps, projectId, resolvedOrganizationId);
-    await this.claimSharedFiles(identity.session.id, identity.user.id, identity.user.email);
+    // A person's own browser session reaches everything shared with them (features/permission-engine § File shares).
+    const apiToken = await this.principalToken(identity.session.id, identity.user.id, caps, projectId, resolvedOrganizationId, FILE_SHARE_REACH);
+    if (identity.user.emailVerified) await this.claimSharedFiles(identity.session.id, identity.user.id, identity.user.email);
     return { user: identity.user.name, userId: identity.user.id, email: identity.user.email, apiToken,
       identitySessionId: identity.session.id };
   }
@@ -14680,8 +14776,21 @@ export class Gateway {
     if (resolvedOrganizationId && !(await this.ssoAdmits(user.id, user.email, resolvedOrganizationId))) return undefined;
     const session: Session = { user: user.name, userId: user.id, email: user.email, apiToken: '', identitySessionId: grant.id, appGrant: grant };
     const caps = await this.personCaps(session, projectId, resolvedOrganizationId);
-    session.apiToken = await this.principalToken(grant.id, user.id, caps, projectId, resolvedOrganizationId);
+    session.apiToken = await this.principalToken(grant.id, user.id, caps, projectId, resolvedOrganizationId,
+      await this.grantShareReach(grant.ceiling, projectId, resolvedOrganizationId));
     return session;
+  }
+
+  /**
+   * How far an app grant reaches into files shared with its person (wiki
+   * features/permission-engine § File shares): what Files needs to view and
+   * edit (`FILE_SHARE_REACH`), limited as the grant limits the person's own
+   * capabilities — its level, explicit cap, projects and organization.
+   */
+  private async grantShareReach(ceiling: AppGrantCeiling | undefined, projectId?: string, organizationId?: string): Promise<Capability[]> {
+    if (!ceiling) return FILE_SHARE_REACH;
+    const level = ceiling.level ? (await this.deps.authorization?.profile(ceiling.level, projectId, organizationId))?.capabilities : undefined;
+    return grantCapabilities(ceiling, FILE_SHARE_REACH, { ...(projectId ? { projectId } : {}), ...(organizationId ? { organizationId } : {}) }, level);
   }
 
   /**
@@ -14708,20 +14817,22 @@ export class Gateway {
   /**
    * What was shared with this person's email address before they had an
    * account becomes theirs, once per sign-in (wiki features/project-files §
-   * Sharing): the same email check an organization invitation makes.
+   * Sharing) — called only for an address they verified; an unverified one
+   * claims through the invite's link instead (`claimByLink`).
    */
   private async claimSharedFiles(sessionId: string, userId: string, email: string | undefined): Promise<void> {
     if (!email || this.claimedShares.has(sessionId)) return;
     if (this.claimedShares.size > 10_000) this.claimedShares.clear();
     this.claimedShares.add(sessionId);
-    await new FileShares({ store: this.deps.store }).claim(userId, email).catch((error) => {
+    await new FileShares({ store: this.deps.store }).claim(userId, email, true).catch((error) => {
       this.claimedShares.delete(sessionId);
       console.warn('[file share] claiming shares by email failed:', error instanceof Error ? error.message : error);
     });
   }
 
-  private async principalToken(sessionId: string, userId: string, caps: Capability[], projectId?: string, organizationId?: string): Promise<string> {
-    const fingerprint = JSON.stringify(caps.slice().sort());
+  private async principalToken(sessionId: string, userId: string, caps: Capability[], projectId?: string, organizationId?: string,
+    shares?: Capability[]): Promise<string> {
+    const fingerprint = JSON.stringify([caps.slice().sort(), shares?.slice().sort() ?? null]);
     const cacheKey = `${sessionId}:${organizationId ?? 'global'}:${projectId ?? '*'}`;
     let cached = this.identityTokens.get(cacheKey);
     if (!cached || cached.fingerprint !== fingerprint || !(await this.deps.tokens.verify(cached.apiToken))) {
@@ -14738,7 +14849,7 @@ export class Gateway {
       }
       const ttl = 10 * 60_000;
       cached = { apiToken: (await this.deps.tokens.mintPrincipal(`user:${userId}`, caps, projectId, ttl,
-        organizationId, sessionId)).token, fingerprint, expiresAt: now + ttl, userId };
+        organizationId, sessionId, shares ? { shares } : {})).token, fingerprint, expiresAt: now + ttl, userId };
       this.identityTokens.set(cacheKey, cached);
     }
     return cached.apiToken;

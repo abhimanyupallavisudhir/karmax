@@ -370,6 +370,28 @@ export async function removeFileBookmark(db: SqlDatabase, projectId: string, pla
   });
 }
 
+/**
+ * A file or folder moved through Files: its bookmarks, and those of what is
+ * inside it, follow it (`from` and `to`: a place and the path inside it). One
+ * already at a destination stands. A project keeps a bounded few bookmarks,
+ * so they are read whole and filtered.
+ */
+export async function moveFileBookmarks(db: SqlDatabase, projectId: string, from: { place: string; path: string }, to: { place: string; path: string }): Promise<number> {
+  return db.transaction(async () => {
+    await db.lock(`file-bookmarks:${projectId}`);
+    let moved = 0;
+    for (const row of (await db.prepare('SELECT * FROM file_bookmarks WHERE projectId = ? AND place = ?').all(projectId, from.place) as Row[]).map(bookmarkFromRow)) {
+      if (!(from.path === '' || row.path === from.path || row.path.startsWith(`${from.path}/`))) continue;
+      const path = [to.path, row.path.slice(from.path.length).replace(/^\//, '')].filter(Boolean).join('/');
+      if (await fileBookmark(db, projectId, to.place, path)) continue;
+      await db.prepare('UPDATE file_bookmarks SET place = ?, path = ?, pathHash = ? WHERE projectId = ? AND place = ? AND pathHash = ?')
+        .run(to.place, path, pathHash(path), projectId, from.place, pathHash(row.path));
+      moved++;
+    }
+    return moved;
+  });
+}
+
 /** Everything of a project (its deletion). */
 export async function deleteProjectFileRows(db: SqlDatabase, projectIds: readonly string[]): Promise<void> {
   for (const projectId of projectIds)

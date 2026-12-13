@@ -20,6 +20,8 @@ import { coveringRoots, shareWrites, type ShareRoot } from '../../../domain/file
 import type { AuthorizationEngine, Rule } from '../engine.js';
 import { allowed, refused, step } from '../decision.js';
 import type { Principal } from '../principal.js';
+import type { ScopedToken } from '../../tokens.js';
+import { allows, type Capability } from '../../capabilities.js';
 
 export interface FileShareAction {
   kind: 'file-share';
@@ -46,10 +48,34 @@ function sharesPerson(principal: Principal): string | undefined {
   return principal.kind === 'person' || principal.kind === 'task-agent' ? principal.person : undefined;
 }
 
+/** What a person's own browser session may use of their shares: everything Files does (view; edit in Git and in data). */
+export const FILE_SHARE_REACH: Capability[] = ['repository:read', 'merge-into:*', 'project:settings:write'];
+
+/** How far shares reach through `token`: what it was given for them, else its own capabilities. */
+export function shareReach(token: ScopedToken): Capability[] {
+  return token.shares ?? token.caps;
+}
+
+/** Whether `reach` changes anything anywhere (a branch of a repository, or data). */
+const reachWrites = (reach: Capability[]) => reach.some((cap) => cap === '*' || cap.startsWith('merge-into:')) || allows(reach, 'project:settings:write');
+
+/** Whether a task's agent's token names `projectId` (its own, or a project it was given): only there do its person's shares reach. */
+async function agentReaches(store: Store, token: ScopedToken, projectId: string): Promise<boolean> {
+  if (token.projectId === projectId || token.projectIds?.includes(projectId)) return true;
+  return !!token.taskId && token.taskId !== '*' && (await store.taskProjectIdAsync(token.taskId).catch(() => undefined)) === projectId;
+}
+
 /**
  * What of `projectId`'s Files is shared with `principal` now: its shares,
- * split into Files path segments. Empty when its token is fenced away from
- * the project, it is no person's, or nothing is shared.
+ * split into Files path segments. A token reaches a share only as far as its
+ * own authority would (`shareReach`): it must view Files (`repository:read`)
+ * to open one, and change them (`merge-into:…` or `project:settings:write`)
+ * for a Can edit share to edit — so an app grant's level, projects and
+ * organization apply, and a viewer-level one never writes. A task's agent
+ * reaches its person's shares only in a project its token names. Can edit
+ * shares are read-only while the token's write fence refuses (a project
+ * move). Empty when its token is fenced away from the project, it is no
+ * person's, or nothing is shared.
  *
  * Cost (benchmarks/file-shares.ts): one indexed read of the person's grants
  * in the project, and — only when there are some — the project's organization,
@@ -61,11 +87,17 @@ export async function fileShareRoots(engine: AuthorizationEngine, principal: Pri
   if (!store || !person) return [];
   const grants = await granteeProjectGrants(store.db, `user:${person}`, projectId, now);
   if (!grants.length) return [];
-  if (await engine.tokens.scopeRefusal(principal.token, 'project:files:read', { projectId })) return [];
+  const reach = shareReach(principal.token);
+  if (!allows(reach, 'repository:read')) return [];
+  if (principal.kind === 'task-agent' && !(await agentReaches(store, principal.token, projectId))) return [];
+  if (await engine.tokens.scopeRefusal(principal.token, 'repository:read', { projectId })) return [];
   const organizationId = await store.projectOrganizationAsync(projectId);
   if (!organizationId) return [];
   if (!(await store.organizationMembership(organizationId, person)) && !(await outsideSharingAllowed(store, organizationId))) return [];
-  return grants.map((grant) => ({ id: grant.id, segments: grant.path.split('/').filter(Boolean), kind: grant.kind, access: grant.access, data: grant.data,
+  const writes = grants.some((grant) => grant.access === 'write') && reachWrites(reach)
+    && !(await engine.tokens.scopeRefusal(principal.token, 'project:settings:write', { projectId }));
+  return grants.map((grant) => ({ id: grant.id, segments: grant.path.split('/').filter(Boolean), kind: grant.kind,
+    access: grant.access === 'write' && writes ? 'write' : 'read', data: grant.data,
     ...(grant.expiresAt !== undefined ? { expiresAt: grant.expiresAt } : {}) }));
 }
 

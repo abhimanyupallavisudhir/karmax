@@ -4,6 +4,7 @@ import path from 'node:path';
 import { chromium, type Browser, type Page } from 'playwright';
 import { organizationScope } from '../src/platform/authorization.js';
 import { peopleFilesFixture, PASSWORD } from './helpers/people-files-fixture.js';
+import { FILE_SHARE_REACH } from '../src/platform/authz/rules/file-shares.js';
 
 // Sharing in the shipped console (wiki planned/files-drive D11; features/project-files
 // § Sharing), with real sign-ins: the Share dialog with people and link kinds; the
@@ -54,9 +55,12 @@ it('shares a folder with people and by link, shows it in the person’s Shared w
   await f.store.kvSet(`conversation-sharing:organization:${f.organization.id}`, 'enabled');
   // Mark is in the organization; Priya is not: she has her own, as everyone who signs up does.
   const mark = await f.identity.createUser({ name: 'Mark Li', email: 'mark@example.test', password: PASSWORD });
+  await (f.identity as any).db.prepare('UPDATE user SET emailVerified = 1 WHERE id = ?').run(mark.id);
   await f.store.setOrganizationMembership(f.organization.id, mark.id, 'member');
   await f.authorization.grant('system:test', { principalId: `user:${mark.id}`, scopeKey: organizationScope(f.organization.id), profileId: 'viewer' });
   const priya = await f.identity.createUser({ name: 'Priya Raman', email: 'priya@example.test', password: PASSWORD });
+  // She verified her address (as a Google or GitHub sign-in does): an address names an account only then.
+  await (f.identity as any).db.prepare('UPDATE user SET emailVerified = 1 WHERE id = ?').run(priya.id);
   const hers = await f.store.createOrganization({ name: 'Priya', ownerUserId: priya.id });
   await f.authorization.bootstrapOrganizationOwner('system:test', priya.id, hers.id);
   await f.store.createProject('Notes', {}, hers.id, { creator: priya.id });
@@ -162,6 +166,24 @@ it('shares a folder with people and by link, shows it in the person’s Shared w
     expect(drop.errors).toEqual([]);
   });
 
+  await step(grace.page, grace.errors, 'an invite’s link, opened signed in, opens what was shared from the share down', async () => {
+    const sent: Array<{ text: string }> = [];
+    (f.gateway as any).deps.email = { configured: async () => true, send: async (message: { text: string }) => { sent.push(message); } };
+    expect((await f.call('grace', 'POST', `/api/projects/${f.shared.id}/file-shares/people`, { path: 'Reports', people: ['nina.work@corp.test'], access: 'read' })).status).toBe(200);
+    const link = /https?:\/\/\S+\/invite\?share=[A-Za-z0-9_-]{43}\S*/.exec(sent[0]?.text ?? '')?.[0];
+    expect(link).toBeTruthy();
+    // Nina's account has another address of hers; the link is what proves the invite is hers.
+    const nina = await f.identity.createUser({ name: 'Nina Park', email: 'nina@home.test', password: PASSWORD });
+    const own = await f.store.createOrganization({ name: 'Nina', ownerUserId: nina.id });
+    await f.authorization.bootstrapOrganizationOwner('system:test', nina.id, own.id);
+    const invited = await open(f.server.url, nina.email);
+    await invited.page.goto(link!.replace(/^https?:\/\/[^/]+/, f.server.url));
+    await invited.page.waitForURL(/\/files\/~shared\/fg_[^/]+$/);
+    await invited.page.locator('.files-row', { hasText: 'q3.md' }).waitFor();
+    expect(await invited.page.locator('.files-crumb').allInnerTexts()).toEqual([own.slug, 'Shared with me', 'Reports']);
+    expect(invited.errors).toEqual([]);
+  });
+
   await step(grace.page, grace.errors, 'the organization’s settings hold Outside sharing beside Public links', async () => {
     const { page } = grace;
     await page.goto(`${f.server.url}/${f.organization.slug}/settings#organization-conversation-sharing`);
@@ -174,7 +196,7 @@ it('shares a folder with people and by link, shows it in the person’s Shared w
     await page.waitForFunction(() => !document.querySelector('#organization-conversation-sharing [data-outside]')?.disabled);
     expect(await f.store.kvGet(`file-sharing-outside:organization:${f.organization.id}`)).toBe('disabled');
     // Priya's share stops while it is off.
-    expect((await f.call({ bearer: (await f.tokens.mintPrincipal(`user:${priya.id}`, [], undefined)).token }, 'GET',
+    expect((await f.call({ bearer: (await f.tokens.mintPrincipal(`user:${priya.id}`, [], undefined, undefined, undefined, undefined, { shares: FILE_SHARE_REACH })).token }, 'GET',
       `/api/projects/${f.shared.id}/files?path=Reports`)).status).toBe(403);
   });
   expect(grace.errors).toEqual([]);

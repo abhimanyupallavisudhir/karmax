@@ -2,8 +2,9 @@ import { describe, expect, it } from 'vitest';
 import { Store } from '../src/store/db.js';
 import { storeBackends } from './helpers/store-backends.js';
 import {
-  claimEmailGrants, createFileLink, deleteFileGrant, deleteFileLink, fileGrantsAt, fileLinkAt, fileLinkById, fileLinksAt, granteeProjectGrants,
-  migrateFileShares, projectFileLinks, putFileGrant, revertFileShares, sharedWith, updateFileGrant, updateFileLink,
+  claimEmailGrants, claimFileGrantByLink, createFileLink, deleteFileGrant, deleteFileLink, fileGrantById, fileGrantsAt, fileLinkAt, fileLinkById, fileLinksAt,
+  granteeProjectGrants, holdFileShares, migrateFileShares, projectFileGrants, projectFileLinks, putFileGrant, releaseFileShares, restoreFileShares,
+  revertFileShares, sharedWith, updateFileGrant, updateFileLink,
 } from '../src/store/file-shares.js';
 
 /**
@@ -38,8 +39,11 @@ const grant = (over: Partial<Parameters<typeof putFileGrant>[1]> = {}) => ({ pro
   grantee: 'user:bob', access: 'read' as const, data: true, createdBy: 'user:alice', at: 1_000, ...over });
 
 describe.each(storeBackends)('file sharing store ($name)', ({ name, open }) => {
-  it('makes its tables on boot, indexes only hashed paths, and goes back down (snapshot links into the old records) and up again', async () => {
+  it('makes its tables on boot, indexes only hashed paths, and goes back down (snapshot links without an expiry into the old records, tables kept) and up again', async () => {
     const store = await open();
+    await store.claimPersonalOrganization('owner');
+    const drive = await store.createProject('Drive');
+    const P = drive.id;
     expect(await tables(store, name)).toEqual(['file_grants', 'file_links']);
     const grantIndexes = await indexedColumns(store, name, 'file_grants');
     expect(grantIndexes).toContainEqual(['grantee', 'projectId']);
@@ -48,27 +52,123 @@ describe.each(storeBackends)('file sharing store ($name)', ({ name, open }) => {
     for (const columns of [...grantIndexes, ...await indexedColumns(store, name, 'file_links')]) expect(columns).not.toContain('path');
     // Links of each kind, one with an expiry passed, and a grant.
     const pins = { repositories: { 'git@github.com:acme/site.git': 'c'.repeat(40) }, data: { res_1: 'rev_1' } };
-    const snapshot = (await createFileLink(store.db, { projectId: 'p1', path: 'site/docs', kind: 'snapshot', nodeKind: 'directory', pins, data: true, createdAt: 5, createdBy: 'user:alice' })).link;
-    await createFileLink(store.db, { projectId: 'p1', path: 'site/old', kind: 'snapshot', nodeKind: 'directory', pins, data: true, createdAt: 6, expiresAt: 10 });
-    await createFileLink(store.db, { projectId: 'p1', path: 'site/docs', kind: 'latest', nodeKind: 'directory', data: true, createdAt: 7 });
-    await putFileGrant(store.db, grant());
-    // Down: the previous release's records hold the snapshot link that has not expired (same id: its URL keeps working).
-    await revertFileShares(store.db, store, 100);
-    expect(await tables(store, name)).toEqual([]);
-    expect(await store.kvGet(`file-share-index:p1:site/docs`)).toBe(snapshot.id);
-    expect(JSON.parse((await store.kvGet(`file-share:${snapshot.id}`))!)).toEqual({ id: snapshot.id, projectId: 'p1', path: 'site/docs', kind: 'directory', pins,
+    const snapshot = (await createFileLink(store.db, { projectId: P, path: 'site/docs', kind: 'snapshot', nodeKind: 'directory', pins, data: true, createdAt: 5, createdBy: 'user:alice' })).link;
+    await createFileLink(store.db, { projectId: P, path: 'site/old', kind: 'snapshot', nodeKind: 'directory', pins, data: true, createdAt: 6, expiresAt: 10 });
+    // One meant to end tomorrow: the old records have no expiry, so it is not given back (it would never end).
+    const tomorrow = (await createFileLink(store.db, { projectId: P, path: 'site/soon', kind: 'snapshot', nodeKind: 'directory', pins, data: true, createdAt: 6, expiresAt: Date.now() + 86_400_000 })).link;
+    const latest = (await createFileLink(store.db, { projectId: P, path: 'site/docs', kind: 'latest', nodeKind: 'directory', data: true, createdAt: 7 })).link;
+    const bobs = (await putFileGrant(store.db, grant({ projectId: P, organizationId: drive.organizationId! }))).grant;
+    // Down: the previous release's records hold the snapshot link that never expires (same id: its URL keeps working); the tables stay.
+    await revertFileShares(store.db, store);
+    expect(await tables(store, name)).toEqual(['file_grants', 'file_links']);
+    expect(await store.kvGet(`file-share-index:${P}:site/docs`)).toBe(snapshot.id);
+    expect(JSON.parse((await store.kvGet(`file-share:${snapshot.id}`))!)).toEqual({ id: snapshot.id, projectId: P, path: 'site/docs', kind: 'directory', pins,
       createdAt: 5, createdBy: 'user:alice' });
-    expect(await store.kvGet('file-share-index:p1:site/old')).toBeUndefined();
-    // Up again: the old records move into the table with their ids, and leave nothing behind.
+    expect(await store.kvGet(`file-share-index:${P}:site/old`)).toBeUndefined();
+    expect(await store.kvGet(`file-share-index:${P}:site/soon`)).toBeUndefined();
+    // Up again: the old records move into the table with their ids, and leave nothing behind; people's shares and the other links are back.
     await migrateFileShares(store.db, store);
     expect(await tables(store, name)).toEqual(['file_grants', 'file_links']);
-    expect(await fileLinkById(store.db, snapshot.id)).toEqual({ id: snapshot.id, projectId: 'p1', path: 'site/docs', kind: 'snapshot', nodeKind: 'directory', pins,
+    expect((await fileGrantById(store.db, bobs.id))?.grantee).toBe('user:bob');
+    expect((await fileLinkById(store.db, latest.id))?.kind).toBe('latest');
+    expect((await fileLinkById(store.db, tomorrow.id))?.expiresAt).toBe(tomorrow.expiresAt);
+    expect(await fileLinkById(store.db, snapshot.id)).toEqual({ id: snapshot.id, projectId: P, path: 'site/docs', kind: 'snapshot', nodeKind: 'directory', pins,
       data: true, createdAt: 5, createdBy: 'user:alice' });
-    expect(await store.kvGet(`file-share-index:p1:site/docs`)).toBeUndefined();
+    expect(await store.kvGet(`file-share-index:${P}:site/docs`)).toBeUndefined();
     expect(await store.kvGet(`file-share:${snapshot.id}`)).toBeUndefined();
     // Running it again does nothing more.
     await migrateFileShares(store.db, store);
-    expect((await projectFileLinks(store.db, 'p1')).map((link) => link.id)).toEqual([snapshot.id]);
+    expect((await projectFileLinks(store.db, P)).map((link) => link.path).sort()).toEqual(['site/docs', 'site/docs', 'site/old', 'site/soon']);
+    await store.close();
+  });
+
+  it('settles on the way back up what the previous release did meanwhile', async () => {
+    const store = await open();
+    await store.claimPersonalOrganization('owner');
+    const project = await store.createProject('Drive');
+    const gone = await store.createProject('Gone');
+    const pins = { repositories: {}, data: {} };
+    const kept = (await createFileLink(store.db, { projectId: project.id, path: 'a', kind: 'snapshot', nodeKind: 'directory', pins, data: true, createdAt: 1 })).link;
+    const stopped = (await createFileLink(store.db, { projectId: project.id, path: 'b', kind: 'snapshot', nodeKind: 'directory', pins, data: true, createdAt: 2 })).link;
+    await putFileGrant(store.db, grant({ projectId: gone.id, organizationId: gone.organizationId! }));
+    await putFileGrant(store.db, grant({ projectId: project.id, organizationId: project.organizationId! }));
+    await revertFileShares(store.db, store);
+    // Meanwhile, on the previous release: one link stopped, one made, and a project deleted (its rows here untouched).
+    await store.kvDelete(`file-share:${stopped.id}`);
+    await store.kvDelete(`file-share-index:${project.id}:b`);
+    const made = { id: 'M'.repeat(43), projectId: project.id, path: 'c', kind: 'file', pins, createdAt: 3 };
+    await store.kvSet(`file-share:${made.id}`, JSON.stringify(made));
+    await store.kvSet(`file-share-index:${project.id}:c`, made.id);
+    await store.db.prepare('DELETE FROM projects WHERE id = ?').run(gone.id);
+    await migrateFileShares(store.db, store);
+    expect((await projectFileLinks(store.db, project.id)).map((link) => link.id).sort()).toEqual([kept.id, made.id].sort());
+    expect(await granteeProjectGrants(store.db, 'user:bob', gone.id, 0)).toEqual([]);
+    expect((await granteeProjectGrants(store.db, 'user:bob', project.id, 0)).length).toBe(1);
+    await store.close();
+  });
+
+  it('carries grants and Latest / Upload links along a move through Files, ends them at a delete (kept for a restore), and opens them again if the change failed', async () => {
+    const store = await open();
+    const docs = (await putFileGrant(store.db, grant())).grant;
+    const inside = (await putFileGrant(store.db, grant({ path: 'site/docs/guide.md', kind: 'file', grantee: 'user:carol' }))).grant;
+    const sibling = (await putFileGrant(store.db, grant({ path: 'site/docsx' }))).grant;
+    const latest = (await createFileLink(store.db, { projectId: 'p1', path: 'site/docs', kind: 'latest', nodeKind: 'directory', data: true, createdAt: 1 })).link;
+    const snapshot = (await createFileLink(store.db, { projectId: 'p1', path: 'site/docs', kind: 'snapshot', nodeKind: 'directory', data: true, createdAt: 1,
+      pins: { repositories: {}, data: {} } })).link;
+    // A stale grant where the folder is moving to (left by a change made outside Files).
+    const stale = (await putFileGrant(store.db, grant({ path: 'site/manual', grantee: 'user:bob' }))).grant;
+    // While the change runs, nothing held opens.
+    expect(await holdFileShares(store.db, 'p1', ['site/docs'], 'h1', 50)).toBe(3);
+    expect((await granteeProjectGrants(store.db, 'user:bob', 'p1', 0)).map((root) => root.path).sort()).toEqual(['site/docsx', 'site/manual']);
+    expect(await fileLinkById(store.db, latest.id)).toBeUndefined();
+    expect((await fileLinkById(store.db, snapshot.id))?.path).toBe('site/docs');
+    // It failed: everything opens again where it was.
+    await releaseFileShares(store.db, 'p1', 'h1', 'failed', 60);
+    expect((await fileGrantById(store.db, docs.id))?.path).toBe('site/docs');
+    expect((await fileLinkById(store.db, latest.id))?.path).toBe('site/docs');
+    // A rename: the grants inside and the Latest link follow; the snapshot does not; the stale grant there ends.
+    await holdFileShares(store.db, 'p1', ['site/docs'], 'h2', 70);
+    await releaseFileShares(store.db, 'p1', 'h2', [{ op: 'move', from: 'site/docs', to: 'site/manual' }], 80);
+    expect((await fileGrantById(store.db, docs.id))?.path).toBe('site/manual');
+    expect((await fileGrantById(store.db, inside.id))?.path).toBe('site/manual/guide.md');
+    expect((await fileGrantById(store.db, sibling.id))?.path).toBe('site/docsx');
+    expect(await fileGrantById(store.db, stale.id)).toBeUndefined();
+    expect((await fileLinkById(store.db, latest.id))?.path).toBe('site/manual');
+    expect((await fileLinkById(store.db, snapshot.id))?.path).toBe('site/docs');
+    expect((await fileGrantsAt(store.db, 'p1', 'site/docs')).length).toBe(0);
+    expect((await fileGrantsAt(store.db, 'p1', 'site/manual')).map((row) => row.id)).toEqual([docs.id]);
+    // A new folder made at the old path is shared with nobody.
+    expect((await granteeProjectGrants(store.db, 'user:bob', 'p1', 0)).map((root) => root.path).sort()).toEqual(['site/docsx', 'site/manual']);
+    // Two moves in one batch, in order.
+    await holdFileShares(store.db, 'p1', ['site/manual', 'site/manual/guide.md'], 'h3', 90);
+    await releaseFileShares(store.db, 'p1', 'h3', [{ op: 'move', from: 'site/manual', to: 'site/book' }, { op: 'move', from: 'site/book/guide.md', to: 'site/guide.md' }], 95);
+    expect((await fileGrantById(store.db, inside.id))?.path).toBe('site/guide.md');
+    // A delete: ended (not deleted), and back with a restore of that delete.
+    await holdFileShares(store.db, 'p1', ['site/book'], 'h4', 100);
+    await releaseFileShares(store.db, 'p1', 'h4', [{ op: 'delete', path: 'site/book' }], 110);
+    expect(await fileGrantById(store.db, docs.id)).toBeUndefined();
+    expect(await fileLinkById(store.db, latest.id)).toBeUndefined();
+    expect((await projectFileGrants(store.db, 'p1')).map((row) => row.id).sort()).toEqual([inside.id, sibling.id].sort());
+    const row = await store.db.prepare('SELECT endedAt, endedWhy FROM file_grants WHERE id = ?').get(docs.id) as { endedAt: number; endedWhy: string };
+    expect([Number(row.endedAt), row.endedWhy]).toEqual([110, 'deleted']);
+    expect(await restoreFileShares(store.db, 'p1', 'site/book', 110)).toBe(2);
+    expect((await fileGrantById(store.db, docs.id))?.path).toBe('site/book');
+    expect((await fileLinkById(store.db, latest.id))?.path).toBe('site/book');
+    await store.close();
+  });
+
+  it('gives what was shared with an address to whoever opens its invite\'s link, once', async () => {
+    const store = await open();
+    await putFileGrant(store.db, grant({ grantee: 'email:dana@example.com', claimHash: 'h'.repeat(64) }));
+    await putFileGrant(store.db, grant({ grantee: 'email:dana@example.com', path: 'site/other', claimHash: 'i'.repeat(64) }));
+    expect(await claimFileGrantByLink(store.db, 'x'.repeat(64), 'mallory', 5)).toBeUndefined();
+    const claimed = await claimFileGrantByLink(store.db, 'h'.repeat(64), 'dana2', 5);
+    expect(claimed?.email).toBe('dana@example.com');
+    expect((await fileGrantById(store.db, claimed!.id))?.grantee).toBe('user:dana2');
+    // Both of that address's shares are theirs; the link is used up.
+    expect((await granteeProjectGrants(store.db, 'user:dana2', 'p1', 0)).map((root) => root.path).sort()).toEqual(['site/docs', 'site/other']);
+    expect(await claimFileGrantByLink(store.db, 'h'.repeat(64), 'mallory', 6)).toBeUndefined();
+    expect(await claimFileGrantByLink(store.db, 'i'.repeat(64), 'mallory', 6)).toBeUndefined();
     await store.close();
   });
 

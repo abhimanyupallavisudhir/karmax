@@ -458,8 +458,8 @@ export class IdentityService {
   }
 
   async listUsers(): Promise<IdentityUser[]> {
-    return ((await this.db.prepare('SELECT id, email, name, role, createdAt FROM user ORDER BY createdAt').all()) as any[])
-      .map((u) => ({ ...u, createdAt: new Date(u.createdAt) }));
+    return ((await this.db.prepare('SELECT id, email, emailVerified, name, role, createdAt FROM user ORDER BY createdAt').all()) as any[])
+      .map((u) => ({ ...u, emailVerified: Boolean(u.emailVerified), createdAt: new Date(u.createdAt) }));
   }
 
   /** When each account was created (epoch ms), for the sign-up funnel (wiki features/site-analytics). */

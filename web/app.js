@@ -5873,7 +5873,8 @@ async function boot() {
   // re-runs and accepts it once authenticated) and tell the sign-in / sign-up
   // card that a pending invitation is waiting, so a brand-new invitee knows to
   // create an account — with the address the invite was sent to.
-  S.pendingInvite = location.pathname === '/invite' && !!new URLSearchParams(location.search).get('token');
+  S.pendingInvite = location.pathname === '/invite' && (new URLSearchParams(location.search).get('token') ? 'organization'
+    : new URLSearchParams(location.search).get('share') ? 'share' : false);
   if (session.authRequired && !session.authenticated && !session.token) {
     // The phone app signs in through the system browser (wiki features/phone-apps).
     // Signed out (or its app revoked): nothing of the last person stays on the device.
@@ -5899,6 +5900,13 @@ async function boot() {
   if (location.pathname === '/oauth/consent') return renderOAuthConsent();
   const route = parseRoute(location.pathname);
   if (route.name === 'invite') {
+    // A share's invite (wiki features/project-files § Sharing): its link, opened signed in, makes what was shared yours.
+    const shareToken = new URLSearchParams(location.search).get('share');
+    if (shareToken) {
+      try { S.claimedShare = (await api('/api/files/shared-with-me/claim', { method: 'POST', body: JSON.stringify({ token: shareToken }) })).shared; }
+      catch (error) { S.inviteNotice = error.message; }
+      history.replaceState({ kx: 1 }, '', '/organization');
+    }
     const invitationToken = new URLSearchParams(location.search).get('token');
     if (invitationToken) {
       try {
@@ -5947,6 +5955,12 @@ async function boot() {
   if (session.gitOnboarding && parseRoute(currentPath()).name === 'home')
     history.replaceState({ kx: 1 }, '', profileRoute());
   if (S.inviteWelcome && organizationById(S.inviteWelcome)) history.replaceState({ kx: 1 }, '', homeRoute(organizationById(S.inviteWelcome)));
+  // A share's invite just claimed: open it, from the share down, as Shared with me does.
+  if (S.claimedShare) {
+    rememberSharedFiles([S.claimedShare]);
+    history.replaceState({ kx: 1 }, '', sharedFilesRoute(S.claimedShare));
+    S.claimedShare = null;
+  }
   const projectScope = S.projectId
     ? `?projectId=${encodeURIComponent(S.projectId)}`
     : S.organizationId ? `?organizationId=${encodeURIComponent(S.organizationId)}` : '';
@@ -28050,11 +28064,12 @@ async function openFilesShare(pid, filePath) {
     const links = state.links || [];
     const linkRows = links.map((link) => {
       const [, label, tip] = SHARE_LINK_KINDS.find(([kind]) => kind === link.kind) || [link.kind, link.kind, ''];
-      const url = new URL(link.url, location.origin).href;
+      // Its address is its secret: only who may share it (an upload link: who may change data) is given it.
+      const url = link.url ? new URL(link.url, location.origin).href : '';
       return `<li class="files-share-linkrow${link.expired ? ' expired' : ''}" data-kind="${esc(link.kind)}">
         <span class="files-share-kind" title="${esc(tip)}">${esc(label)}</span>
-        <input class="files-share-url" data-link readonly value="${esc(url)}" aria-label="${esc(label)} link">
-        <button type="button" class="btn sm" data-copy>Copy</button>
+        ${url ? `<input class="files-share-url" data-link readonly value="${esc(url)}" aria-label="${esc(label)} link">
+        <button type="button" class="btn sm" data-copy>Copy</button>` : `<span class="files-share-url files-share-hidden" title="Only people who may make this link see its address.">Link exists</span>`}
         <select data-link-menu aria-label="When the ${esc(label)} link ends"><option value="" selected>${esc(link.expired ? 'Expired' : link.expiresAt ? `Until ${shareDate(link.expiresAt)}` : 'No expiry')}</option>
           ${shareExpiryChoicesHtml(link.expiresAt && !link.expired)}<option value="stop">Stop this link</option></select></li>`;
     }).join('');
@@ -40634,7 +40649,8 @@ function renderAuth(intent) {
     <a href="/" id="login-home" class="login-home">← About ${siteNameMarkup()}</a>
     <div class="brand auth-brand">${brandMark()} ${siteNameMarkup()}</div>
     ${S.justVerified ? '<p class="task-sub" style="color:var(--merged)">✓ Email confirmed. Sign in to continue.</p>' : ''}
-    ${S.pendingInvite ? '<p class="task-sub">Sign in or create an account with the address your invitation went to.</p>' : ''}
+    ${S.pendingInvite === 'share' ? '<p class="task-sub">Sign in or create an account to open what was shared with you.</p>'
+      : S.pendingInvite ? '<p class="task-sub">Sign in or create an account with the address your invitation went to.</p>' : ''}
     ${social ? `<div class="auth-social">${social}</div><div class="auth-err" id="social-err" role="alert">${S.signInError ? esc(S.signInError) : ''}</div><div class="auth-or"><span>or</span></div>` : ''}
     <div class="auth-forms">
       <form class="auth-form" id="auth-signin" novalidate aria-labelledby="auth-signin-title">

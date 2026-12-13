@@ -1,6 +1,7 @@
+import crypto from 'node:crypto';
 import type { Store } from '../store/db.js';
 import {
-  claimEmailGrants, countFileGrantsAt, deleteFileGrant, fileGrant, fileGrantById, fileGrantsAt, FILE_GRANTS_PER_PATH_MAX, putFileGrant, sharedWith, updateFileGrant,
+  claimEmailGrants, claimFileGrantByLink, countFileGrantsAt, deleteFileGrant, fileGrant, fileGrantById, fileGrantsAt, FILE_GRANTS_PER_PATH_MAX, putFileGrant, sharedWith, updateFileGrant,
   type FileGrant, type FileGrantAccess,
 } from '../store/file-shares.js';
 import { outsideSharingAllowed } from './authz/rules/file-shares.js';
@@ -74,8 +75,9 @@ const EMAIL = /^[^\s@<>()",;:]+@[^\s@<>()",;:]+\.[^\s@<>()",;:]+$/;
 
 export class FileShares {
   constructor(private readonly deps: { store: Store; now?: () => number;
-    /** Tell someone without an account that a file was shared with them; whether it was sent. */
-    invite?: (input: { to: string; path: string; kind: 'file' | 'folder'; sharedBy: string; organizationName: string }) => Promise<boolean> }) {}
+    /** Tell someone at an address no verified account has that a file was shared with them, with the secret
+     * that claims it (`claimByLink`); whether it was sent. */
+    invite?: (input: { to: string; path: string; kind: 'file' | 'folder'; sharedBy: string; organizationName: string; claim: string }) => Promise<boolean> }) {}
 
   private now(): number { return this.deps.now?.() ?? Date.now(); }
 
@@ -110,8 +112,12 @@ export class FileShares {
 
   /**
    * Share `path` with each of `people` (Can view `read` / Can edit `write`),
-   * or change how it is shared with them. Someone named by an address with no
-   * account gets an email invite to sign in; nobody else is emailed.
+   * or change how it is shared with them. `user:<id>` names someone of the
+   * organization (a member, or someone it already shares with); anyone else
+   * is named by address. An address is someone's only once they verified it:
+   * else the share waits for whoever opens its invite's link (an email with a
+   * secret, the only email sharing sends), so nobody gets it by signing up
+   * with someone else's address.
    */
   async share(input: ShareInput): Promise<{ people: PersonShareView[]; invited: string[] }> {
     const { store } = this.deps;
@@ -124,13 +130,15 @@ export class FileShares {
     for (const raw of input.people) {
       const entry = typeof raw === 'string' ? raw.trim() : '';
       if (entry.startsWith('user:')) {
-        const person = await store.findPerson({ id: entry.slice(5) });
-        if (!person) throw new ValidationError(`No such person: ${entry}`);
-        resolved.push({ grantee: `user:${person.id}`, outside: !(await store.organizationMembership(input.organizationId, person.id)) });
+        // Only people of the organization (or already shared with in it) by id: anyone else's id says nothing here.
+        const member = Boolean(await store.organizationMembership(input.organizationId, entry.slice(5)));
+        const person = member || await organizationGrantee(store, input.organizationId, entry) ? await store.findPerson({ id: entry.slice(5) }) : undefined;
+        if (!person) throw new ValidationError(`Not someone of this organization: share with ${entry} by their email address instead.`);
+        resolved.push({ grantee: `user:${person.id}`, outside: !member });
       } else if (EMAIL.test(entry)) {
         const person = await store.findPerson({ email: entry });
-        resolved.push(person ? { grantee: `user:${person.id}`, outside: !(await store.organizationMembership(input.organizationId, person.id)) }
-          : { grantee: `email:${entry.toLowerCase()}`, email: entry.toLowerCase(), outside: true });
+        resolved.push(person?.emailVerified ? { grantee: `user:${person.id}`, outside: !(await store.organizationMembership(input.organizationId, person.id)) }
+          : { grantee: `email:${entry.toLowerCase()}`, email: entry.toLowerCase(), outside: !person || !(await store.organizationMembership(input.organizationId, person.id)) });
       } else throw new ValidationError(`Not a person or an email address: ${entry || String(raw)}`);
     }
     if (resolved.some((person) => person.outside) && !(await outsideSharingAllowed(store, input.organizationId))) {
@@ -145,10 +153,12 @@ export class FileShares {
     const organization = await store.getOrganization(input.organizationId);
     const sharedBy = (input.createdBy.startsWith('user:') ? await store.userDisplayName(input.createdBy.slice(5)) : undefined) ?? 'Someone';
     for (const person of resolved) {
+      const claim = person.email ? crypto.randomBytes(32).toString('base64url') : undefined;
       const { grant, created } = await putFileGrant(store.db, { projectId: input.projectId, organizationId: input.organizationId, path: input.path, kind: input.kind,
-        grantee: person.grantee, access, data: input.data, ...(expiresAt !== undefined ? { expiresAt } : {}), createdBy: input.createdBy, at });
-      if (created && person.email && this.deps.invite && await this.deps.invite({ to: person.email, path: input.path, kind: input.kind, sharedBy,
-        organizationName: organization?.name ?? 'an organization' }).catch(() => false)) invited.push(person.email);
+        grantee: person.grantee, access, data: input.data, ...(expiresAt !== undefined ? { expiresAt } : {}), createdBy: input.createdBy, at,
+        ...(claim ? { claimHash: claimHash(claim) } : {}) });
+      if (created && person.email && claim && this.deps.invite && await this.deps.invite({ to: person.email, path: input.path, kind: input.kind, sharedBy,
+        organizationName: organization?.name ?? 'an organization', claim }).catch(() => false)) invited.push(person.email);
       out.push(await this.viewOf(grant));
     }
     return { people: out, invited };
@@ -171,10 +181,21 @@ export class FileShares {
     return deleteFileGrant(this.deps.store.db, projectId, id);
   }
 
-  /** Whatever was shared with `email` becomes `userId`'s (they signed in with it). */
-  async claim(userId: string, email: string | undefined): Promise<number> {
-    if (!email) return 0;
+  /** Whatever was shared with `email` becomes `userId`'s: only an address they verified (else the invite's link claims it). */
+  async claim(userId: string, email: string | undefined, verified: boolean | undefined): Promise<number> {
+    if (!email || !verified) return 0;
     return claimEmailGrants(this.deps.store.db, email, userId, this.now());
+  }
+
+  /**
+   * An invite's link, opened by someone signed in: they read that address's
+   * mail, so what was shared with it becomes theirs (whatever address their
+   * account has). One use. The entry of their Shared with me it opens.
+   */
+  async claimByLink(userId: string, secret: unknown): Promise<SharedWithMeView | undefined> {
+    if (typeof secret !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(secret)) return undefined;
+    const claimed = await claimFileGrantByLink(this.deps.store.db, claimHash(secret), userId, this.now());
+    return claimed ? this.sharedItem(userId, claimed.id) : undefined;
   }
 
   /**
@@ -186,7 +207,7 @@ export class FileShares {
   async sharedWithMe(userId: string, options: { after?: string; limit?: number } = {}): Promise<{ shared: SharedWithMeView[]; next?: string }> {
     const { store } = this.deps;
     const person = await store.findPerson({ id: userId });
-    if (person?.email) await this.claim(userId, person.email);
+    if (person?.email) await this.claim(userId, person.email, person.emailVerified);
     const page = await sharedWith(store.db, `user:${userId}`, this.now(), { ...(decodeCursor(options.after) ? { before: decodeCursor(options.after)! } : {}),
       ...(options.limit ? { limit: options.limit } : {}) });
     const shared: SharedWithMeView[] = [];
@@ -220,6 +241,13 @@ export class FileShares {
       path: grant.path, name: grant.path.split('/').filter(Boolean).pop() || project.name, kind: grant.kind, access: grant.access,
       ...(grant.expiresAt !== undefined ? { expiresAt: grant.expiresAt } : {}), sharedBy: grant.createdBy, ...(by ? { sharedByLabel: by } : {}), sharedAt: grant.createdAt };
   }
+}
+
+const claimHash = (secret: string) => crypto.createHash('sha256').update(secret).digest('hex');
+
+/** Whether the organization already shares something with `grantee` (so the sharer may name them by id). */
+async function organizationGrantee(store: Store, organizationId: string, grantee: string): Promise<boolean> {
+  return Boolean(await store.db.prepare('SELECT 1 AS found FROM file_grants WHERE grantee = ? AND organizationId = ? AND endedAt IS NULL LIMIT 1').get(grantee, organizationId));
 }
 
 function encodeCursor(cursor: { at: number; id: string }): string {

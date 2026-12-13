@@ -22,11 +22,11 @@ import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import pg from 'pg';
 import { Store } from '../src/store/db.js';
-import { granteeProjectGrants, putFileGrant, sharedWith } from '../src/store/file-shares.js';
+import { granteeProjectGrants, holdFileShares, putFileGrant, releaseFileShares, sharedWith } from '../src/store/file-shares.js';
 import { pathHash } from '../src/domain/file-activity.js';
 import { TokenAuthority } from '../src/platform/tokens.js';
 import { engineFor } from '../src/platform/authz/index.js';
-import { fileShareRoots } from '../src/platform/authz/rules/file-shares.js';
+import { FILE_SHARE_REACH, fileShareRoots } from '../src/platform/authz/rules/file-shares.js';
 
 const arg = (name: string) => { const at = process.argv.indexOf(name); return at > 0 ? process.argv[at + 1] : undefined; };
 const ROWS = Number(arg('--rows') ?? 1_000_000);
@@ -107,8 +107,8 @@ async function measure(name: string, store: Store) {
   const scope = { projectId: project.id, organizationId: organization.id };
   // Tokens as the gateway mints them for a session in this project.
   const member = (await tokens.mintPrincipal('user:member', ['repository:read', 'project:settings:read'], project.id, undefined, organization.id)).token;
-  const grantee = (await tokens.mintPrincipal(HEAVY, [], project.id, undefined, organization.id)).token;
-  const stranger = (await tokens.mintPrincipal('user:stranger', [], project.id, undefined, organization.id)).token;
+  const grantee = (await tokens.mintPrincipal(HEAVY, [], project.id, undefined, organization.id, undefined, { shares: FILE_SHARE_REACH })).token;
+  const stranger = (await tokens.mintPrincipal('user:stranger', [], project.id, undefined, organization.id, undefined, { shares: FILE_SHARE_REACH })).token;
   /** What the gateway's `filesAccess` asks for each Files request. */
   const filesAccess = async (token: string) => {
     const [read, data] = await Promise.all([engine.check(token, 'repository:read', scope), engine.check(token, 'project:settings:read', scope)]);
@@ -119,6 +119,16 @@ async function measure(name: string, store: Store) {
   };
   if (!(await filesAccess(grantee)).read || (await filesAccess(stranger)).read || !(await filesAccess(member)).read) throw new Error('the corpus does not decide as expected');
   const page1 = await sharedWith(store.db, HEAVY, Date.now(), { limit: 50 });
+  // A rename through Files in a project of ~500 grants (proj_0): its shares held while it runs, then carried to the new name (and back, next run).
+  let renamed = false;
+  const rename = async () => {
+    const [from, to] = renamed ? ['folder-7-renamed', 'folder-7'] : ['folder-7', 'folder-7-renamed'];
+    const hold = crypto.randomBytes(6).toString('hex');
+    await holdFileShares(store.db, 'proj_0', [from], hold, Date.now());
+    await releaseFileShares(store.db, 'proj_0', hold, [{ op: 'move', from, to }], Date.now());
+    renamed = !renamed;
+  };
+  const projectGrants = Number((await store.db.prepare('SELECT COUNT(*) AS n FROM file_grants WHERE projectId = ?').get('proj_0') as { n: number }).n);
   const timings = {
     'A member’s Files request (two capability checks; no share lookup)': await time(() => filesAccess(member)),
     'Someone holding only shares (50 here, 5,000 in all): checks + grants + fences + organization': await time(() => filesAccess(grantee)),
@@ -127,19 +137,22 @@ async function measure(name: string, store: Store) {
     'Someone with neither: refused after one empty read': await time(() => filesAccess(stranger)),
     'Shared with me, first page (50 of 5,000)': await time(() => sharedWith(store.db, HEAVY, Date.now(), { limit: 50 })),
     'Shared with me, next page': await time(() => sharedWith(store.db, HEAVY, Date.now(), { limit: 50, before: page1.next! })),
+    [`A rename through Files (hold + carry), project of ${projectGrants} grants`]: await time(rename),
     'Share a path with one person (upsert)': await time(() => putFileGrant(store.db, { projectId: project.id, organizationId: organization.id, path: `bench/${Math.random()}`,
       kind: 'folder', grantee: 'user:p1', access: 'read', data: true, createdBy: 'user:owner', at: Date.now() })),
   };
   const plans = {
     'Hot path: a person’s grants in a project (grantee, projectId)': await plan(store,
-      'SELECT id, path, kind, access, data, expiresAt FROM file_grants WHERE grantee = ? AND projectId = ? AND (expiresAt IS NULL OR expiresAt > ?)', [HEAVY, project.id, Date.now()]),
+      'SELECT id, path, kind, access, data, expiresAt FROM file_grants WHERE grantee = ? AND projectId = ? AND endedAt IS NULL AND (expiresAt IS NULL OR expiresAt > ?)', [HEAVY, project.id, Date.now()]),
     'Shared with me (grantee, createdAt)': await plan(store,
-      'SELECT * FROM file_grants WHERE grantee = ? AND (expiresAt IS NULL OR expiresAt > ?) ORDER BY createdAt DESC, id DESC LIMIT ?', [HEAVY, Date.now(), 51]),
+      'SELECT * FROM file_grants WHERE grantee = ? AND endedAt IS NULL AND (expiresAt IS NULL OR expiresAt > ?) ORDER BY createdAt DESC, id DESC LIMIT ?', [HEAVY, Date.now(), 51]),
     'Shared with me, next page (row-value cursor)': await plan(store,
-      'SELECT * FROM file_grants WHERE grantee = ? AND (expiresAt IS NULL OR expiresAt > ?) AND createdAt <= ? AND (createdAt, id) < (?, ?) ORDER BY createdAt DESC, id DESC LIMIT ?',
+      'SELECT * FROM file_grants WHERE grantee = ? AND endedAt IS NULL AND (expiresAt IS NULL OR expiresAt > ?) AND createdAt <= ? AND (createdAt, id) < (?, ?) ORDER BY createdAt DESC, id DESC LIMIT ?',
       [HEAVY, Date.now(), page1.next!.at, page1.next!.at, page1.next!.id, 51]),
+    'A move holds a project’s shares at a path: the project’s live grants (projectId prefix)': await plan(store,
+      'SELECT id, path FROM file_grants WHERE projectId = ? AND endedAt IS NULL', ['proj_0']),
     'Who a path is shared with (projectId, pathHash)': await plan(store,
-      'SELECT * FROM file_grants WHERE projectId = ? AND pathHash = ? ORDER BY createdAt LIMIT ?', [project.id, pathHash('site/clients/client-1'), 200]),
+      'SELECT * FROM file_grants WHERE projectId = ? AND pathHash = ? AND endedAt IS NULL ORDER BY createdAt LIMIT ?', [project.id, pathHash('site/clients/client-1'), 200]),
   };
   for (const [label, value] of Object.entries(timings)) console.log(`  ${label}: median ${value.median} ms, p95 ${value.p95} ms`);
   for (const [label, value] of Object.entries(plans)) console.log(`  plan — ${label}:\n    ${value.split('\n').join('\n    ')}`);

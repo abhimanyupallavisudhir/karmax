@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import pg from 'pg';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { capsOf, projectFilesFixture } from './helpers/project-files-fixture.js';
+import { FILE_SHARE_REACH } from '../src/platform/authz/rules/file-shares.js';
 
 /**
  * Sharing files with people and by link through the API (wiki
@@ -16,11 +17,15 @@ import { capsOf, projectFilesFixture } from './helpers/project-files-fixture.js'
 const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 
+// People who signed in and verified their address; Mallory signed up with someone else's and never verified it; Eve is of no organization here.
 const PEOPLE = [
-  { id: 'alice', name: 'Alice', email: 'alice@example.com' },
-  { id: 'bob', name: 'Bob', email: 'bob@example.com' },
-  { id: 'olga', name: 'Olga Outside', email: 'olga@elsewhere.test' },
-  { id: 'dana', name: 'Dana', email: 'dana@example.com' },
+  { id: 'alice', name: 'Alice', email: 'alice@example.com', emailVerified: true },
+  { id: 'bob', name: 'Bob', email: 'bob@example.com', emailVerified: true },
+  { id: 'olga', name: 'Olga Outside', email: 'olga@elsewhere.test', emailVerified: true },
+  { id: 'dana', name: 'Dana', email: 'dana@example.com', emailVerified: true },
+  { id: 'mallory', name: 'Mallory', email: 'ceo@corp.test', emailVerified: false },
+  { id: 'ceo', name: 'The CEO', email: 'ceo.personal@corp.test', emailVerified: true },
+  { id: 'eve', name: 'Eve', email: 'eve@elsewhere.test', emailVerified: true },
 ];
 
 const postgresUrl = process.env.KARMAX_TEST_POSTGRES_URL;
@@ -48,8 +53,8 @@ async function fixture() {
   await f.store.setOrganizationMembership(organizationId, 'bob', 'member');
   const maintainer = await f.tokenFor(capsOf('maintainer') as string[]);
   const admin = (await f.tokens.mintPrincipal('user:alice', capsOf('administrator') as string[], undefined, undefined, organizationId)).token;
-  // People with no grant in the project: their sessions hold nothing there (as auth() mints them).
-  const personToken = async (id: string) => (await f.tokens.mintPrincipal(`user:${id}`, [], f.project.id, undefined, organizationId)).token;
+  // People with no grant in the project: their browser sessions hold nothing there, and reach what is shared with them (as auth() mints them).
+  const personToken = async (id: string) => (await f.tokens.mintPrincipal(`user:${id}`, [], f.project.id, undefined, organizationId, undefined, { shares: FILE_SHARE_REACH })).token;
   const bob = await personToken('bob');
   const olga = await personToken('olga');
   const dana = await personToken('dana');
@@ -172,7 +177,7 @@ describe('with people', () => {
     expect(recent.status).toBe(200);
     expect(recent.body.recent.map((row: any) => row.path).sort()).toEqual(['site/docs/c.md', 'site/docs/guide.md', 'site/docs/z/a.md']);
     // Across the organization (Bob is a member: he reads the organization, not this project).
-    const member = (await f.tokens.mintPrincipal('user:bob', ['organization:read'], undefined, undefined, f.organizationId)).token;
+    const member = (await f.tokens.mintPrincipal('user:bob', ['organization:read'], undefined, undefined, f.organizationId, undefined, { shares: FILE_SHARE_REACH })).token;
     const org = await f.call('GET', `/api/organizations/${f.organizationId}/files/recent`, member);
     expect(org.status).toBe(200);
     expect(org.body.recent.length).toBeGreaterThan(0);
@@ -285,7 +290,9 @@ describe('with people', () => {
     await putFileGrant(f.store.db, { projectId: elsewhere.id, organizationId: other.id, path: 'q3', kind: 'folder', grantee: 'user:bob', access: 'read',
       data: true, createdBy: 'user:olga', at: Date.now() + 5 });
     await new Promise((resolve) => setTimeout(resolve, 1_100));
-    const mine = await f.call('GET', '/api/files/shared-with-me', f.bob);
+    // A token of Bob's that no project fences (a token lists only the shares it reaches).
+    const anywhere = (await f.tokens.mintPrincipal('user:bob', [], undefined, undefined, undefined, undefined, { shares: FILE_SHARE_REACH })).token;
+    const mine = await f.call('GET', '/api/files/shared-with-me', anywhere);
     expect(mine.status).toBe(200);
     expect(mine.body.shared.map((row: any) => [row.name, row.projectName, row.organizationName, row.access, row.sharedByLabel])).toEqual([
       ['q3', 'Reports', 'Elsewhere Inc', 'read', 'Olga Outside'],
@@ -294,27 +301,30 @@ describe('with people', () => {
     ]);
     expect(mine.body.shared[1]).toEqual(expect.objectContaining({ kind: 'file', path: 'site/README.md', projectId: f.project.id, expiresAt: expect.any(Number) }));
     // A page at a time.
-    const first = await f.call('GET', '/api/files/shared-with-me?limit=2', f.bob);
+    const first = await f.call('GET', '/api/files/shared-with-me?limit=2', anywhere);
     expect(first.body.shared.length).toBe(2);
-    const second = await f.call('GET', `/api/files/shared-with-me?limit=2&after=${encodeURIComponent(first.body.next)}`, f.bob);
+    const second = await f.call('GET', `/api/files/shared-with-me?limit=2&after=${encodeURIComponent(first.body.next)}`, anywhere);
     expect(second.body.shared.map((row: any) => row.name)).toEqual(['docs']);
     // One entry by its id (the console opens it so); someone else's is not there.
-    const one = await f.call('GET', `/api/files/shared-with-me/${mine.body.shared[2].id}`, f.bob);
+    const one = await f.call('GET', `/api/files/shared-with-me/${mine.body.shared[2].id}`, anywhere);
     expect(one.body).toEqual(expect.objectContaining({ name: 'docs', path: 'site/docs', projectId: f.project.id }));
     expect((await f.call('GET', `/api/files/shared-with-me/${mine.body.shared[2].id}`, f.olga)).status).toBe(404);
     // Only people have a Shared with me.
     expect((await f.call('GET', '/api/files/shared-with-me', undefined)).status).toBe(401);
   }, 120_000);
 
-  it('works the same for the person\'s own API token, which no project fences', async () => {
+  it('works the same for a token of the person that no project fences, and not for one fenced elsewhere or given no reach', async () => {
     const f = await fixture();
     expect((await f.share('site/docs', ['user:bob'])).status).toBe(200);
-    const unscoped = (await f.tokens.mintPrincipal('user:bob', [], undefined)).token;
+    const unscoped = (await f.tokens.mintPrincipal('user:bob', [], undefined, undefined, undefined, undefined, { shares: FILE_SHARE_REACH })).token;
     expect((await f.files(unscoped, 'site/docs')).status).toBe(200);
     expect((await f.files(unscoped, 'site/src')).status).toBe(404);
     // A token fenced to another project does not reach it.
-    const fenced = (await f.tokens.mintPrincipal('user:bob', [], 'project_elsewhere')).token;
+    const fenced = (await f.tokens.mintPrincipal('user:bob', [], 'project_elsewhere', undefined, undefined, undefined, { shares: FILE_SHARE_REACH })).token;
     expect((await f.files(fenced, 'site/docs')).status).toBe(403);
+    // Nor one that holds nothing and was given no reach (shares reach only as far as a token's own authority).
+    const bare = (await f.tokens.mintPrincipal('user:bob', [], undefined)).token;
+    expect((await f.files(bare, 'site/docs')).status).toBe(403);
   }, 120_000);
 });
 
@@ -403,5 +413,108 @@ describe('by link: latest, snapshot and upload only, with expiry', () => {
     await f.call('DELETE', f.projectRoute('/file-shares?path=site/data/raw/pages&kind=upload'), f.maintainer);
     expect((await drop('late.txt', 'late')).status).toBe(404);
   }, 180_000);
+
+describe('what a share may not do (review 1)', () => {
+  beforeEach(() => { backend = chosen; });
+  it('gives nothing to an account that only claims an address, and no bearer token claims its invite', async () => {
+    const f = await fixture();
+    // Mallory signed up as ceo@corp.test without proving it: the share waits for whoever reads that address's mail.
+    const made = await f.share('site/docs', ['ceo@corp.test'], 'write');
+    expect(made.body.people).toEqual([expect.objectContaining({ grantee: 'email:ceo@corp.test', pending: true })]);
+    expect(f.sent.length).toBe(1);
+    const mallory = await f.personToken('mallory');
+    expect((await f.call('GET', '/api/files/shared-with-me', mallory)).body.shared).toEqual([]);
+    expect((await f.files(mallory, 'site/docs')).status).toBe(403);
+    // The invite carries a secret, claimed only from a person's own sign-in (tests/file-sharing-sessions.test.ts): never with a bearer token.
+    const secret = /\/invite\?share=([A-Za-z0-9_-]{43})/.exec(f.sent[0]!.text)?.[1];
+    expect(secret).toBeTruthy();
+    expect((await f.call('POST', '/api/files/shared-with-me/claim', mallory, { token: secret })).status).toBe(403);
+    expect((await f.files(mallory, 'site/docs')).status).toBe(403);
+    // Shared again with that address: still nobody's account, a new invite.
+    expect((await f.share('site/src', ['ceo@corp.test'])).body.people[0].pending).toBe(true);
+  }, 120_000);
+
+  it('names by id only people of the organization or already shared with in it; anyone else answers as nobody', async () => {
+    const f = await fixture();
+    const eve = await f.share('site/docs', ['user:eve']);
+    const nobody = await f.share('site/docs', ['user:nobody']);
+    expect([eve.status, eve.body]).toEqual([nobody.status, { error: nobody.body.error.replace('user:nobody', 'user:eve') }]);
+    expect(eve.status).toBe(400);
+    // By address, Eve is found; then she is someone it shares with, by id too.
+    expect((await f.share('site/docs', ['eve@elsewhere.test'])).body.people[0].grantee).toBe('user:eve');
+    expect((await f.share('site/src', ['user:eve'])).status).toBe(200);
+  }, 120_000);
+
+  it('shows a link\'s URL only to who may share it, an upload link\'s only to who may change data', async () => {
+    const f = await fixture();
+    await f.call('PUT', `/api/organizations/${f.organizationId}/conversation-sharing`, f.admin, { enabled: true });
+    expect((await f.link('site/docs', 'latest')).status).toBe(200);
+    expect((await f.link('site/data/raw', 'upload')).status).toBe(200);
+    const sharer = await f.tokenFor((capsOf('maintainer') as string[]).filter((cap) => !cap.startsWith('project:settings')).concat('project:settings:read'));
+    for (const [who, token, latest, upload] of [['viewer', f.viewer, false, false], ['sharer', sharer, true, false], ['maintainer', f.maintainer, true, true]] as const) {
+      const all = await f.call('GET', f.projectRoute('/file-shares'), token);
+      expect(all.status).toBe(200);
+      const byKind = Object.fromEntries(all.body.links.map((link: any) => [link.kind, link]));
+      expect([who, 'url' in byKind.latest, 'url' in byKind.upload]).toEqual([who, latest, upload]);
+      expect(byKind.upload).toEqual(expect.objectContaining({ kind: 'upload', path: 'site/data/raw' }));
+      const one = await f.dialog('site/data/raw', token);
+      expect([who, one.body.links.some((link: any) => 'url' in link)]).toEqual([who, upload]);
+      if (!upload) expect(JSON.stringify([all.body, one.body])).not.toMatch(/\/share\/files\/[A-Za-z0-9_-]{43}"[^}]*"upload"|"kind":"upload"[^}]*\/share\/files\//);
+    }
+    expect((await f.dialog('site/docs', f.viewer)).body.links[0]).not.toHaveProperty('url');
+  }, 120_000);
+
+  it('lets Can edit bookmark inside a share, as it changes there, never the shared item itself', async () => {
+    const f = await fixture();
+    expect((await f.share('site/docs', ['user:bob'], 'write')).status).toBe(200);
+    expect((await f.call('POST', f.projectRoute('/bookmarks'), f.bob, { kind: 'file', path: 'site/docs/guide.md' })).status).toBe(201);
+    expect((await f.call('POST', f.projectRoute('/bookmarks'), f.bob, { kind: 'file', path: 'site/docs' })).status).toBe(403);
+    expect((await f.call('POST', f.projectRoute('/bookmarks'), f.maintainer, { kind: 'file', path: 'site/docs' })).status).toBe(201);
+    expect((await f.call('DELETE', f.projectRoute(`/bookmarks?path=${encodeURIComponent('site/docs')}`), f.bob)).status).toBe(403);
+    expect((await f.files(f.bob, 'site/docs')).body.mayBookmark).toBe(false);
+  }, 120_000);
+
+  it('holds writes through a share while the project moves, as members\' are held', async () => {
+    const f = await fixture();
+    expect((await f.share('site/docs', ['user:bob'], 'write')).status).toBe(200);
+    await f.store.kvSet(`project-transfer-lock:${f.project.id}`, JSON.stringify({ expiresAt: Date.now() + 60_000, kind: 'move' }));
+    const held = await f.change(f.bob, [{ op: 'write', path: 'site/docs/x.md', text: 'x', expect: null }]);
+    expect([held.status, held.body.error]).toEqual([409, expect.stringMatching(/move in progress/)]);
+    expect((await f.files(f.bob, 'site/docs')).status).toBe(200);
+    expect((await f.files(f.bob, 'site/docs')).body.writable).toBe(false);
+    await f.store.kvDelete(`project-transfer-lock:${f.project.id}`);
+    expect((await f.change(f.bob, [{ op: 'write', path: 'site/docs/x.md', text: 'x', expect: null }])).status).toBe(200);
+  }, 120_000);
+
+  it('carries shares, links and bookmarks along a rename through Files, ends them at a delete, and leaves a new folder at the old path unshared', async () => {
+    const f = await fixture();
+    await f.call('PUT', `/api/organizations/${f.organizationId}/conversation-sharing`, f.admin, { enabled: true });
+    expect((await f.share('site/docs', ['user:bob'])).status).toBe(200);
+    const latest = linkId((await f.link('site/docs', 'latest')).body.links.find((link: any) => link.kind === 'latest').url);
+    expect((await f.call('POST', f.projectRoute('/bookmarks'), f.maintainer, { kind: 'file', path: 'site/docs/guide.md' })).status).toBe(201);
+    // A move that fails (onto a file there) leaves everything where it was.
+    expect((await f.change(f.maintainer, [{ op: 'move', from: 'site/docs', to: 'site/README.md' }])).status).not.toBe(200);
+    expect((await f.files(f.bob, 'site/docs')).status).toBe(200);
+    // Renamed: the share, the Latest link and the bookmark follow it.
+    expect((await f.change(f.maintainer, [{ op: 'move', from: 'site/docs', to: 'site/manual' }])).status).toBe(200);
+    expect((await f.files(f.bob, 'site/manual')).body.entries.map((entry: any) => entry.name)).toEqual(['guide.md']);
+    expect((await f.dialog('site/manual')).body.people).toEqual([expect.objectContaining({ grantee: 'user:bob' })]);
+    expect((await f.dialog('site/docs')).body.people).toEqual([]);
+    const followed = await f.shared(latest);
+    expect([followed.status, followed.body.entries?.map((entry: any) => entry.name)]).toEqual([200, ['guide.md']]);
+    expect((await f.call('GET', f.projectRoute('/bookmarks'), f.maintainer)).body.bookmarks.map((mark: any) => mark.path)).toEqual(['site/manual/guide.md']);
+    // A new folder made at the old path is nobody's share.
+    expect((await f.change(f.maintainer, [{ op: 'write', path: 'site/docs/new.md', text: 'new\n', expect: null }])).status).toBe(200);
+    expect((await f.files(f.bob, 'site/docs')).status).toBe(404);
+    expect((await f.shared(latest)).body.entries.map((entry: any) => entry.name)).toEqual(['guide.md']);
+    // Deleted: it opens nothing; the rows are kept (ended) for a restore from Trash.
+    expect((await f.change(f.maintainer, [{ op: 'delete', path: 'site/manual' }])).status).toBe(200);
+    expect((await f.files(f.bob, 'site/manual')).status).toBe(403);
+    expect((await f.shared(latest)).status).toBe(404);
+    const ended = await f.store.db.prepare("SELECT COUNT(*) AS n FROM file_grants WHERE projectId = ? AND endedWhy = 'deleted'").get(f.project.id) as { n: number };
+    expect(Number(ended.n)).toBe(1);
+  }, 180_000);
+});
+
 });
 });

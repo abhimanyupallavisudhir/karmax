@@ -157,6 +157,11 @@ export interface ScopedToken {
   projectIds?: string[];
   organizationId?: string;
   caps: Capability[]; // effective (attenuated) capabilities
+  /** How far files shared with its person reach through it (features/permission-engine § File shares):
+   * the Files capabilities its session's own limits allow (`repository:read` to view, `merge-into:<branch>` /
+   * `project:settings:write` to edit) — all for a browser session, an app grant's level and projects for one.
+   * Absent: as far as `caps` reach. */
+  shares?: Capability[];
   issuedAt: number;
   expiresAt: number;
   parentTokenId?: string;
@@ -662,7 +667,8 @@ export class TokenAuthority {
   }
 
   /** Mint a token for a (non-task) principal such as a logged-in user. */
-  async mintPrincipal(principal: string, caps: Capability[], projectId?: string, ttlMs = 12 * 60 * 60 * 1000, organizationId?: string, identitySessionId?: string): Promise<{ token: string; record: ScopedToken }> {
+  async mintPrincipal(principal: string, caps: Capability[], projectId?: string, ttlMs = 12 * 60 * 60 * 1000, organizationId?: string, identitySessionId?: string,
+    options: { shares?: Capability[] } = {}): Promise<{ token: string; record: ScopedToken }> {
     const id = `tok_${crypto.randomBytes(12).toString('hex')}`;
     const userId = principal.startsWith('user:') && principal.length > 5 ? principal.slice(5) : undefined;
     const system = principal.startsWith('system:');
@@ -675,6 +681,7 @@ export class TokenAuthority {
       projectId,
       organizationId,
       caps,
+      ...(options.shares ? { shares: options.shares } : {}),
       issuedAt: Date.now(),
       expiresAt: Date.now() + ttlMs,
       audience: 'karmax-platform',
