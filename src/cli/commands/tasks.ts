@@ -311,6 +311,8 @@ interface TodoItem {
   /** What the task waits on from people, listed read-only (wiki features/task-status § Needs you). */
   kind?: string; path?: string; waitingOn?: string; dismissed?: { byLabel?: string };
   dismissRoute?: { method: string; path: string; body?: Record<string, unknown> };
+  /** What the agent attached as evidence (wiki features/task-status § Attachments). */
+  attachments?: Array<{ kind: 'open' | 'run'; label: string; target?: string; command?: string }>;
 }
 
 const SECTION_NAMES: Record<string, string> = { you: 'Needs you', answers: 'Answers', info: 'Info', work: "Agent's work" };
@@ -345,7 +347,7 @@ export async function todo(api: Api, args: string[], out: Output, flags: Record<
       const shown = card.items.filter((item) => flags.all || !item.archived);
       const line = (item: TodoItem) => [SECTION_NAMES[sectionOf(item)]!, state(item) ?? '', item.id,
         item.kind ? `${item.title} (${asked(item)})${item.path ? ` ${api.server}${item.path}` : ''}`
-          : `${item.title}${item.note ? ` — ${item.note}` : ''}${item.body ? ' …' : ''}`];
+          : `${item.title}${item.note ? ` — ${item.note}` : ''}${item.body ? ' …' : ''}${item.attachments?.length ? ` (${item.attachments.length} attached)` : ''}`];
       const text = [card.now?.text ? `Now: ${card.now.text}` : '', table(shown.map(line)) || 'Nothing on the Status card.'].filter(Boolean).join('\n');
       out.result(card.items, text);
       return 0;
@@ -355,7 +357,9 @@ export async function todo(api: Api, args: string[], out: Output, flags: Record<
       const item = (await list()).find((candidate) => candidate.id === id);
       if (!item) throw new CliError(`no Status item ${id}`, EXIT.usage);
       const head = `${SECTION_NAMES[sectionOf(item)]} · ${state(item) ? `${state(item)} ` : ''}${item.title}${item.kind ? `  (${asked(item)})` : ''}${item.note ? `\n${item.note}` : ''}`;
-      out.result(item, [head, item.body, item.kind && item.path ? `Answer it: ${api.server}${item.path}` : ''].filter(Boolean).join('\n\n'));
+      // Attachments open in the console (their saved copies); here, what each is.
+      const attached = (item.attachments ?? []).map((a) => `- ${a.label}: ${a.kind === 'run' ? `$ ${a.command ?? ''}` : a.target ?? ''}`).join('\n');
+      out.result(item, [head, item.body, attached && `Attached:\n${attached}`, item.kind && item.path ? `Answer it: ${api.server}${item.path}` : ''].filter(Boolean).join('\n\n'));
       return 0;
     }
     case 'add': {

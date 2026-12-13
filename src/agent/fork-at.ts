@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import type { AgentSpec, Message, Provider } from '../domain/types.js';
+import { forkSourceRole } from '../domain/forks.js';
 import type { Store } from '../store/db.js';
 import type { TurnCommit } from '../world/fork.js';
 import { worldRepos, worldRepoSource, type World } from '../world/types.js';
@@ -57,6 +58,17 @@ export async function turnAgent(store: Pick<Store, 'kvGet'>, taskId: string, par
     try { ran = meta ? JSON.parse(meta) : undefined; } catch { /* legacy metadata */ }
   }
   return ran?.provider ? { provider: ran.provider, ...(ran.model ? { model: ran.model } : {}), ...(ran.effort ? { effort: ran.effort } : {}) } : undefined;
+}
+
+/** The agent that last ran the session a fork of `resumeFrom` reads, as its
+ * session records it (`turnAgent`): what a fork naming no model runs on
+ * (`inheritForkAgent`). A Reviewer's session belongs to its task's first attempt. */
+export async function forkSourceRan(store: Pick<Store, 'kvGet' | 'getTask'>, resumeFrom: { taskId?: string; role?: string } | undefined,
+  role: string): Promise<Pick<AgentSpec, 'provider' | 'model' | 'effort'> | undefined> {
+  if (!resumeFrom?.taskId) return undefined;
+  const sourceRole = forkSourceRole(resumeFrom, role);
+  const sessionTask = sourceRole === 'confirm' ? (await store.getTask(resumeFrom.taskId))?.intentId ?? resumeFrom.taskId : resumeFrom.taskId;
+  return turnAgent(store, sessionTask, sourceRole, undefined);
 }
 
 /** How much of a history's end is read for its newest record. */
