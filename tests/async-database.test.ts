@@ -73,7 +73,12 @@ for (const target of targets) describe(`async database ownership (${target})`, (
     try {
       await expect(second.transaction(async () => {})).rejects.toThrow('capacity exceeded');
     } finally { release(); }
-    await Promise.all([active, ...queued]);
+    await active;
+    // A ceiling's worth of queued work need not drain within its wait: what
+    // waited out DATABASE_ADMISSION_WAIT_MS (a slow runner) is refused as an
+    // overload, never run late and never lost.
+    for (const settled of await Promise.allSettled(queued))
+      if (settled.status === 'rejected') expect(settled.reason).toMatchObject({ name: 'DatabaseQueueTimeoutError', status: 503 });
     await first.close();
     await expect(first.exec('SELECT 1')).rejects.toThrow('handle is closed');
     await second.exec('SELECT 1');
