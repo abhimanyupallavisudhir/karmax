@@ -287,6 +287,12 @@ async function main() {
     const moved = await (await import('./platform/task-authorizer-migration.js')).migrateJudgesToAuthorizerField(store);
     if (moved) console.log(`  • Task Authorizer: ${moved.settings.length} Task default(s) name their Authorizer, ${moved.kept.length} kept${moved.failures.length ? `; ${moved.failures.length} failed (retried at the next boot)` : ''}`);
   } catch (error) { console.error(`  • Task Authorizer migration failed (retried at the next boot): ${(error as Error).message}`); }
+  // The github tool added GitHub capabilities to the built-in levels: grants stored before (Authorizers, running
+  // tasks) get what their level gained, or they can no longer grant that level (once; wiki features/github-tool).
+  try {
+    const github = await (await import('./platform/github-capability-migration.js')).upgradeStoredGithubGrants(store);
+    if (github) console.log(`  • GitHub capabilities: ${github.upgraded.length} stored grant(s) upgraded${github.failures.length ? `; ${github.failures.length} failed (retried at the next boot)` : ''}`);
+  } catch (error) { console.error(`  • GitHub capabilities migration failed (retried at the next boot): ${(error as Error).message}`); }
   // "Avatār", then "authorized agent", became "Authorizer" (#1316, #1364): the titles tavya gave autonomy's judges
   // and open decide tasks, untouched, take the new word (once).
   try {
