@@ -354,6 +354,7 @@ scene(cut('L07'), cut('L09'), (L, dur, t0) => {
   const allow = mid('flight-ask', 'allow', [600, 560]);
   const booked = bx('flight-booked', 'msg') || { x: 384, y: 500, w: 608, h: 200 };
   const mail = bx('flight-booked', 'mail');
+  const tReceive = W('L08', 'receiving') - t0;
   const tClick = W('L08', 'seeing|scene') - t0;
   sfx(t0 + tClick, 'click'); sfx(t0 + tClick + 0.05, 'pop');
   const glow = ring(w);
@@ -367,7 +368,7 @@ scene(cut('L07'), cut('L09'), (L, dur, t0) => {
       [dur, [1.5, booked.x + booked.w / 2, booked.y + booked.h / 2]]]);
     w.camera(z, fx, fy);
     if (lt < tAsk) glow(lt, 0.7, { x: dialog.x + dialog.w - 352, y: dialog.y + 120, w: 215, h: dialog.h - 132 }, tAsk - 0.2, 6);
-    else if (lt >= tInbox && lt < tCard) glow(lt, tInbox + 0.25, mail ? { x: mail.x - 8, y: mail.y - 6, w: 560, h: mail.h + 52 } : null, tCard - 0.2, 6);
+    else if (lt >= tInbox && lt < tCard) glow(lt, tReceive - LEAD, mail ? { x: mail.x - 8, y: mail.y - 5, w: 495, h: mail.h + 72 } : null, tCard - 0.2, 6);
     else if (lt >= tCard) glow(lt, tCard + 0.2, { x: booked.x, y: booked.y, w: booked.w, h: Math.min(booked.h, 150) }, dur, 6);
     else glow(-1, 0, null);
     pointerAt(w, lt, [[tAsk, card.x + card.w - 60, card.y + card.h + 60], [tClick - 0.15, ...allow], [tInbox, allow[0] + 10, allow[1] + 6]], [tClick],
@@ -566,10 +567,18 @@ scene(gallery, close, (L) => {
     ['This video', 'scripted, voiced & rendered by tavya.io agents', 'esc/film.png'],
     ['Drive & Photos', 'personal albums sorted by an agent', 'drive-task.png'],
   ];
+  const views = [];
   for (const [title, credit, src] of proofs) {
     const tile = el('div', 'proof', grid);
     const art = el('div', 'art', tile);
     setSrc(el('img', '', art), A + src);
+    if (title === 'Pramāṇa') {
+      for (const view of ['chapter', 'lab']) {
+        const img = el('img', '', art);
+        setSrc(img, A + `pramana-${view}-${pos('wide', 'tall')}.png`);
+        views.push(img);
+      }
+    }
     if (title === 'Drive & Photos') {
       const strip = el('div', 'album', art);
       for (const id of [4012, 4304, 4401]) setSrc(el('img', '', strip), A + `esc/IMG_${id}.jpg`);
@@ -581,6 +590,11 @@ scene(gallery, close, (L) => {
   }
   sfx(gallery, 'whoosh');
   return (lt) => {
+    // Dissolve only the incoming image over the preceding one. Keep the caption still.
+    views.forEach((img, i) => {
+      const at = (i + 1) * (close - gallery) / 3;
+      img.style.opacity = ramp(lt, at - 0.08, at + 0.08);
+    });
     grid.style.transform = `translateY(${22 * (1 - ramp(lt, 0, 0.45, ease.outQuint))}px)`;
   };
 });
