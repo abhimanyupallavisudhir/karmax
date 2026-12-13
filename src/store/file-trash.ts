@@ -145,7 +145,7 @@ export async function emptyTrash(db: SqlDatabase, projectId: string, places: rea
   : Promise<Array<{ place: string; upTo: number }>> {
   return db.transaction(async () => {
     const out: Array<{ place: string; upTo: number }> = [];
-    for (const place of [...new Set(places)]) {
+    for (const place of new Set(places)) {
       await db.prepare(`INSERT INTO file_trash_emptied (projectId, place, upTo, previousUpTo, at, actor) VALUES (?, ?, ?, NULL, ?, ?)
         ON CONFLICT (projectId, place) DO UPDATE SET previousUpTo = file_trash_emptied.upTo, upTo = excluded.upTo, at = excluded.at, actor = excluded.actor
         WHERE file_trash_emptied.upTo < excluded.upTo`).run(projectId, place, upTo, at, actor);

@@ -311,7 +311,7 @@ export class FilesVersions {
     const writable = new Map<string, Promise<boolean>>();
     const ok: Array<{ row: FileActivityRow; info: PlaceInfo }> = [];
     const failed: TrashItemResult[] = [];
-    for (const id of [...new Set(ids)]) {
+    for (const id of new Set(ids)) {
       const candidate = candidates.get(id);
       const info = candidate && places.get(candidate.row.place);
       if (!candidate || !info || candidate.out || candidate.row.at < this.now() - TRASH_MS) { failed.push({ id, error: 'Not in Trash.' }); continue; }

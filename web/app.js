@@ -785,7 +785,7 @@ function attemptFromQuery(query) {
 
 function filesViewFromQuery(query) {
   return query.get('task') ? `task:${query.get('task')}` : query.get('branch') ? `branch:${query.get('branch')}` : query.has('device') || query.has('offline') ? 'offline'
-    : query.get('from') ? `from:${query.get('from')}` : '';
+    : query.has('trash') ? 'trash' : query.get('from') ? `from:${query.get('from')}` : '';
 }
 
 // Which branch the project wiki shows is part of the page, so it lives in the
@@ -822,6 +822,8 @@ function isFilesTab(tab = S.tab) { return tab === 'files' || tab === 'orgfiles';
 function filesViewQuery(view, lead = '&') {
   // What this device keeps: `?device` (`?offline`, its first name, still opens it).
   if (view === 'offline') return `${lead}device`;
+  // The project's Trash (the view picker; wiki features/project-files § Versions and Trash).
+  if (view === 'trash') return `${lead}trash`;
   const [kind, ...rest] = String(view || '').split(':');
   const value = rest.join(':');
   return (kind === 'task' || kind === 'branch' || kind === 'from') && value ? `${lead}${kind}=${encodeURIComponent(value)}` : '';
@@ -17670,7 +17672,7 @@ function taskLinkHref(href, writer) {
   const url = new URL(inApp, location.origin);
   const route = parseRoute(`${url.pathname}${url.search}`);
   if (route.name !== 'project' || (route.tab !== 'wiki' && route.tab !== 'files')) return href;
-  if (['task', 'branch', 'from', 'offline', 'device'].some((name) => url.searchParams.has(name))) return href;
+  if (['task', 'branch', 'from', 'offline', 'device', 'trash'].some((name) => url.searchParams.has(name))) return href;
   // A task's branch is in its own project; a number means a task only there.
   const project = projectBySlug(route.slug, organizationBySlug(route.org)?.id);
   if (writer.projectId ? project?.id !== writer.projectId : /^\d+$/.test(writer.key)) return href;
@@ -25062,6 +25064,7 @@ function filesBarHtml({ pid, view, crumbs, tools = '' }) {
 function filesView(proj) {
   if (!proj) return '<div class="empty">No project.</div>';
   if (S.filesView === 'offline') return offlineViewHtml({ pid: proj.id });
+  if (S.filesView === 'trash') return trashViewHtml(proj);
   const filePath = S.filesPath || '';
   const parts = FV.parts(filePath);
   const sharing = filesState().sharing.get(proj.id);
@@ -25238,6 +25241,7 @@ function installFilesKeys() {
 async function wireFilesView(proj) {
   if (!proj) return;
   if (S.filesView === 'offline') return wireOfflineView();
+  if (S.filesView === 'trash') return wireTrashView(proj);
   const pid = proj.id;
   const filePath = S.filesPath || '';
   const bar = $('#files-address');
@@ -25512,6 +25516,8 @@ function paintFilesSelection() {
     else if (!selected) said?.remove();
     row.classList.toggle('cut', !!(clip?.cut && clip.pid === filesProjectId() && clip.view === filesShownView() && clip.paths.includes(where)));
   });
+  // Trash's bar says what is picked.
+  if (node?.trash) paintTrashTools(filesProjectId());
 }
 function selectFilesRow(name, { toggle = false, range = false } = {}) {
   const node = S.filesNode, sel = filesSelection();
@@ -26101,6 +26107,7 @@ function commandKeys(id) {
 }
 // What can be done to the targets (a row's menu, the open file's ⋯).
 function filesItemMenu(pid) {
+  if (S.filesNode?.trash) return trashMenu(pid);
   const node = S.filesNode, targets = filesTargets();
   const mounted = targets.some((target) => target.mount);
   const writable = !!node?.writable;
@@ -26112,7 +26119,7 @@ function filesItemMenu(pid) {
     '-',
     { label: 'Rename', keys: commandKeys('files.rename'), disabled: !writable || mounted || targets.length !== 1, run: () => renameFilesTarget(pid) },
     { label: 'Delete', keys: commandKeys('files.delete'), disabled: !writable || mounted, run: () => deleteFilesTargets(pid) },
-    ...filesBookmarkItem(pid),
+    ...((bookmark, versions) => [...bookmark, ...(versions.length && !bookmark.length ? ['-'] : []), ...versions])(filesBookmarkItem(pid), filesVersionsItem(pid)),
     ...offlineMenuItems(pid),
   ];
 }
@@ -26426,6 +26433,7 @@ function filesUpTarget() {
   const page = $('#files-page');
   if (!page) return null;
   if (page.dataset.view === 'offline') return offlineState().pin ? 'offline' : null;
+  if (page.dataset.view === 'trash') return null;
   return filesUpRoute(page.dataset.project, page.dataset.path);
 }
 function filesGoUp() {
@@ -26603,6 +26611,8 @@ function filesMoveCommands() {
   out.push({ id: 'files.prevFile.arrow', title: 'Previous file', keybinding: 'ArrowLeft', group: 'Files', palette: false, help: false, available: step, run: () => filesStepFile(-1) });
   out.push({ id: 'files.delete.mac', title: 'Delete', keybinding: 'meta+Backspace', group: 'Files', palette: false, help: false,
     available: filesKeysHere() && !!S.filesNode?.writable, run: () => deleteFilesTargets(filesProjectId()) });
+  out.push({ id: 'files.deleteForever.mac', title: 'Delete forever', keybinding: 'meta+Backspace', group: 'Files', palette: false, help: false,
+    available: filesTrashHere() && trashTargets().some((item) => item.mayChange), run: () => deleteTrashForever(filesProjectId()) });
   for (const [id, key] of [['files.menu.key', 'ContextMenu'], ['files.menu.shift', 'shift+F10']])
     out.push({ id, title: 'Menu', keybinding: key, group: 'Files', palette: false, help: false, available: filesKeysHere() && !!S.filesNode, run: openFilesRowMenu });
   return out;
@@ -27702,6 +27712,278 @@ function filesShownView(view = S.filesView || '') {
   return shown?.kind === 'task' && shown.key ? `task:${shown.key}` : '';
 }
 
+// ── Files: Versions and Trash ──
+// (wiki planned/files-drive D3, D4; features/project-files § Versions and Trash.)
+// Versions: a file's earlier versions (data: what tavya still keeps; Git: its
+// commits), each downloadable and restorable as the newest. Trash: what was
+// deleted in this project in the last 30 days, restorable where it was.
+const TRASH_TIP = 'Restore puts an item back where it was. Deleted items stay here 30 days. Settings → Data storage → Delete older versions, or a year over the storage limit, empties it sooner.';
+const DELETE_FOREVER_TIP = 'Gone from Trash now; from storage within 30 days';
+const VERSIONS_TIP = { data: 'Earlier versions stay 30 days after they were replaced. Restore makes one the newest again; nothing is lost. Settings → Data storage → Delete older versions removes them sooner.',
+  repository: 'Every commit that changed this file. Restore commits that version as the newest.' };
+
+// Who did it, as a row says it: you, a person's name, a task's number.
+function filesWho(entry) { return entry.mine ? 'you' : entry.byLabel || (String(entry.by || '').startsWith('task:') ? 'a task' : ''); }
+function filesWhen(at) { return FV.formatModified(at); }
+
+// What Versions acts on: the one file picked in a folder, else the file open (the default view only).
+function filesVersionsTarget() {
+  const node = S.filesNode;
+  if (!node || node.trash || filesShownView()) return null;
+  if (node.kind === 'file') return node.path ? { path: node.path, source: node.source?.kind } : null;
+  const targets = filesTargets();
+  if (targets.length !== 1 || targets[0].kind !== 'file' || targets[0].mount) return null;
+  return { path: targets[0].path };
+}
+function filesVersionsItem(pid) {
+  const target = filesVersionsTarget();
+  return target ? [{ label: 'Versions…', keys: commandKeys('files.versions'), title: 'Earlier versions of this file', run: () => openFilesVersions(pid, target.path) }] : [];
+}
+
+async function openFilesVersions(pid, filePath) {
+  const base = `/api/projects/${encodeURIComponent(pid)}/files/versions`;
+  const name = FV.parts(filePath).pop() || filePath;
+  const previousFocus = document.activeElement;
+  const dialog = document.createElement('dialog');
+  dialog.className = 'modal-card files-versions-dialog';
+  dialog.setAttribute('aria-labelledby', 'files-versions-title');
+  let versions = [], next = null, error = '', loading = true, busy = false, kind = 'data';
+  const raw = (version, download) => `${base}/raw?path=${encodeURIComponent(filePath)}&id=${encodeURIComponent(version.id)}${download ? '&download=1' : ''}`;
+  const draw = (focusIndex) => {
+    dialog.innerHTML = `<header class="files-versions-head"><h2 id="files-versions-title">Versions · <span class="files-versions-name">${esc(name)}</span></h2>
+        ${policyTip(VERSIONS_TIP[kind] || VERSIONS_TIP.data)}<span class="files-spacer"></span></header>
+      <ul class="files-versions" role="list" aria-label="Versions">${versions.map((version, i) => `<li class="files-version${version.current ? ' current' : ''}" tabindex="${i === (focusIndex ?? 0) ? 0 : -1}" data-i="${i}">
+          <div class="files-version-text"><div><b><time datetime="${esc(new Date(version.at).toISOString())}" title="${esc(new Date(version.at).toLocaleString())}">${esc(filesWhen(version.at))}</time></b>${filesWho(version) ? ` · ${esc(filesWho(version))}` : ''}${version.path !== filePath ? ` · <span title="${esc(version.path)}">as ${esc(FV.parts(version.path).pop())}</span>` : ''}</div>
+            <div class="files-version-meta">${[version.size !== undefined ? FV.formatBytes(version.size) : '', version.note ? `“${version.note}”` : ''].filter(Boolean).map(esc).join(' · ')}</div></div>
+          ${version.current ? '<span class="files-version-current">Current</span>' : `<span class="files-version-actions">
+            <button type="button" class="btn sm" data-restore="${i}"${busy ? ' disabled' : ''}>Restore</button>
+            <a class="btn sm" data-download href="${esc(raw(version, true))}" download>Download</a></span>`}</li>`).join('')}</ul>
+      ${loading ? '<div class="files-status" role="status" aria-busy="true">Loading…</div>' : ''}
+      ${error ? `<div class="files-status err" role="alert">${esc(error)} <button type="button" class="btn sm" data-retry>Try again</button></div>` : ''}
+      ${!loading && !error && !versions.length ? `<div class="files-status muted">No earlier versions yet. ${policyTip('Versions start with changes made after this feature arrived. Older data versions can be restored whole in Settings → Data.')}</div>` : ''}
+      <footer class="files-versions-foot">${next && !loading ? '<button type="button" class="btn sm" data-more>Show more</button>' : ''}<span class="files-spacer"></span>
+        <button type="button" class="btn" data-close>Close</button></footer>`;
+    dialog.querySelector('[data-close]').onclick = () => dialog.close();
+    dialog.querySelector('[data-more]')?.addEventListener('click', () => load(true));
+    dialog.querySelector('[data-retry]')?.addEventListener('click', () => load(versions.length > 0));
+    dialog.querySelectorAll('[data-restore]').forEach((button) => button.addEventListener('click', () => restore(Number(button.dataset.restore))));
+    if (focusIndex !== undefined) dialog.querySelector(`.files-version[data-i="${focusIndex}"]`)?.focus();
+  };
+  // Loading always ends: an answer, an error, or 15 s.
+  const load = async (more = false) => {
+    loading = true; error = ''; draw();
+    try {
+      const answer = await api(`${base}?path=${encodeURIComponent(filePath)}${more && next ? `&cursor=${encodeURIComponent(next)}` : ''}`, { timeoutMs: 15_000 });
+      versions = more ? [...versions, ...answer.versions] : answer.versions;
+      next = answer.next || null;
+    } catch (failure) { error = plainError(failure?.name === 'TimeoutError' ? 'Versions took too long to load.' : failure.message); }
+    loading = false;
+    draw(more ? versions.length - 1 : 0);
+  };
+  const restore = async (i) => {
+    const version = versions[i], current = versions.find((one) => one.current);
+    if (!version || busy) return;
+    busy = true; draw(i);
+    try {
+      const done = await fetchApi(`${base}/restore`, { method: 'POST', body: JSON.stringify({ path: filePath, id: version.id }) });
+      // Undo: what was current goes back to being the newest.
+      toast(`Restored the version of ${filesWhen(version.at)}`, false, current ? { label: 'Undo', fn: async () => {
+        try { await fetchApi(`${base}/restore`, { method: 'POST', body: JSON.stringify({ path: done.path || filePath, id: current.id }) }); toast('Undone'); refreshFilesPage(); }
+        catch (failure) { toast(plainError(failure.message), true); }
+      } } : undefined);
+      // Done: the panel closes so the toast (and its Undo) can be reached; the page shows the file as it is now.
+      busy = false;
+      dialog.close();
+      filesState().cache.clear();
+      refreshFilesPage();
+    } catch (failure) { busy = false; draw(i); toast(plainError(failure.message), true); }
+  };
+  dialog.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); dialog.close(); return; }
+    const rows = [...dialog.querySelectorAll('.files-version')];
+    const at = rows.indexOf(document.activeElement?.closest?.('.files-version'));
+    const step = { ArrowDown: 1, ArrowUp: -1, Home: -Infinity, End: Infinity }[event.key];
+    if (step === undefined || !rows.length || event.target.closest('button, a') && (event.key === 'Home' || event.key === 'End')) return;
+    event.preventDefault();
+    const to = Math.max(0, Math.min(rows.length - 1, step === -Infinity ? 0 : step === Infinity ? rows.length - 1 : at + step));
+    rows.forEach((row, i) => { row.tabIndex = i === to ? 0 : -1; });
+    rows[to].focus();
+  });
+  dialog.addEventListener('click', (event) => { if (event.target === dialog) dialog.close(); });
+  dialog.addEventListener('close', () => { dialog.remove(); if (previousFocus?.isConnected) previousFocus.focus(); }, { once: true });
+  document.body.appendChild(dialog);
+  // Where it lives decides what its versions are (data: kept versions; a repository: commits).
+  kind = S.filesNode?.source?.kind === 'repository' ? 'repository' : 'data';
+  dialog.showModal();
+  await load();
+}
+
+// ── Trash (the view picker's Trash; `?trash`) ──
+function trashState() { return (S.filesTrash ||= { items: [], next: null, pid: null, loading: false, error: '' }); }
+function trashViewHtml(proj) {
+  const scope = S.tab === 'orgfiles' ? 'org' : 'project';
+  return `<div class="files-page trash-view" id="files-page" data-scope="${scope}" data-project="${esc(proj.id)}" data-path="" data-view="trash">
+    ${scope === 'org' ? ORG_FILES_TITLE : ''}${filesBarHtml({ pid: proj.id, view: 'trash',
+      crumbs: `<nav class="files-crumbs" aria-label="Path"><span class="files-crumb" aria-current="page">${ICON.trash} Trash · ${esc(proj.name)}</span></nav>${policyTip(TRASH_TIP)}`,
+      tools: `<span class="files-actions" id="files-actions"></span>${storageMeterSlotHtml(proj.organizationId)}` })}
+    <div class="files-body" id="files-body" data-managed="1"><div class="files-status" role="status" aria-busy="true">Loading…</div></div>
+  </div>`;
+}
+// A row's key in the selection: its name (what typing jumps to), then its id (names repeat in Trash).
+const trashKey = (item) => `${item.name}/${item.id}`;
+const trashIdOf = (key) => String(key).slice(String(key).lastIndexOf('/') + 1);
+function trashTargets() {
+  const sel = filesSelection(), items = trashState().items;
+  let keys = sel.dir === '\u0000trash' ? [...sel.names] : [];
+  if (!keys.length) { const row = filesFocusedRow(); if (row) keys = [row.dataset.name]; }
+  const ids = new Set(keys.map(trashIdOf));
+  return items.filter((item) => ids.has(item.id));
+}
+async function wireTrashView(proj) {
+  const pid = proj.id;
+  // The list's keys and selection work on a stand-in folder: nothing in it opens, writes or previews.
+  S.filesNode = { kind: 'directory', path: '\u0000trash', trash: true, writable: false, entries: [] };
+  $('#files-view')?.addEventListener('click', () => openFilesViewPicker(pid));
+  installFilesKeys();
+  const body = $('#files-body');
+  body.addEventListener('click', (event) => {
+    const row = event.target.closest('.files-row');
+    if (!row) return;
+    if (event.target.closest('.files-more')) {
+      if (!filesSelection().names.has(row.dataset.name)) selectFilesRow(row.dataset.name);
+      return openFilesMenu(event.target.closest('.files-more'), trashMenu(pid));
+    }
+    // A click picks (⌘/Ctrl adds, Shift extends); Enter on a row opens its menu.
+    if (event.detail === 0) { if (!filesSelection().names.has(row.dataset.name)) selectFilesRow(row.dataset.name); return openFilesMenu(row, trashMenu(pid)); }
+    selectFilesRow(row.dataset.name, { toggle: event.metaKey || event.ctrlKey, range: event.shiftKey });
+  });
+  body.addEventListener('contextmenu', (event) => {
+    const row = event.target.closest('.files-row');
+    if (!row) return;
+    event.preventDefault();
+    if (!filesSelection().names.has(row.dataset.name)) selectFilesRow(row.dataset.name);
+    openFilesMenu({ x: event.clientX, y: event.clientY }, trashMenu(pid));
+  });
+  await loadTrash(pid);
+}
+async function loadTrash(pid, more = false) {
+  const state = trashState();
+  if (state.pid !== pid) Object.assign(state, { items: [], next: null, pid, error: '' });
+  state.loading = true; state.error = '';
+  if (!more) paintTrash(pid);
+  try {
+    const answer = await api(`/api/projects/${encodeURIComponent(pid)}/files/trash${more && state.next ? `?cursor=${encodeURIComponent(state.next)}` : ''}`, { timeoutMs: 15_000 });
+    state.items = more ? [...state.items, ...answer.items] : answer.items;
+    state.next = answer.next || null;
+  } catch (failure) { state.error = plainError(failure?.name === 'TimeoutError' ? 'Trash took too long to load.' : failure.message); }
+  state.loading = false;
+  paintTrash(pid);
+}
+function paintTrash(pid) {
+  const body = $('#files-body'), state = trashState();
+  if (!body || $('#files-page')?.dataset.view !== 'trash') return;
+  const focused = filesFocusedRow()?.dataset.name;
+  const icon = (item) => item.kind === 'folder' ? FV.ICONS.directory : FV.ICONS.file;
+  const rows = state.items.map((item) => `<li class="files-row kind-${item.kind === 'folder' ? 'directory' : 'file'} trash-row" data-name="${esc(trashKey(item))}" data-kind="trash">
+      <button type="button" class="files-link" title="${esc(item.path)}"><span class="files-icon">${icon(item)}</span><span class="files-name">${esc(item.name)}</span>
+        <span class="files-where" title="Was in ${esc(item.folder || 'the top level')}">· ${esc(FV.parts(item.folder).pop() || projectById(pid)?.name || '')}</span></button>
+      <span class="files-modified"><time datetime="${esc(new Date(item.deletedAt).toISOString())}" title="${esc(new Date(item.deletedAt).toLocaleString())}">${esc(filesWhen(item.deletedAt))}</time>${filesWho(item) ? ` · ${esc(filesWho(item))}` : ''}</span>
+      <span class="files-size">${item.size !== undefined ? esc(FV.formatBytes(item.size)) : ''}</span>
+      <button type="button" class="files-more" title="More" aria-label="More for ${esc(item.name)}" aria-haspopup="menu" tabindex="-1">${FM_ICON.more}</button></li>`).join('');
+  body.innerHTML = state.items.length
+    ? `<div class="files-head"><span class="files-col files-col-name">Name</span><span class="files-col files-col-modified sorted">Deleted <span class="files-sort-arrow" aria-hidden="true">↓</span></span><span class="files-col files-col-size">Size</span></div>
+      <ul class="files-list" role="list" aria-label="Trash">${rows}</ul>
+      ${state.next ? `<div class="files-more-row"><button type="button" class="btn sm" data-trash-more${state.loading ? ' disabled' : ''}>${state.loading ? 'Loading…' : 'Show more'}</button></div>` : ''}`
+    : state.loading ? '<div class="files-status" role="status" aria-busy="true">Loading…</div>'
+      : state.error ? '' : '<div class="files-status muted">Trash is empty</div>';
+  if (state.error) body.insertAdjacentHTML('beforeend', `<div class="files-status err" role="alert">${esc(state.error)} <button type="button" class="btn sm" data-trash-retry>Try again</button></div>`);
+  body.querySelector('[data-trash-more]')?.addEventListener('click', () => loadTrash(pid, true));
+  body.querySelector('[data-trash-retry]')?.addEventListener('click', () => loadTrash(pid, state.items.length > 0));
+  paintFilesSelection();
+  if (focused) body.querySelector(`.files-row[data-name="${CSS.escape(focused)}"] .files-link`)?.focus({ focusVisible: true });
+  paintTrashTools(pid);
+}
+// The bar: Restore and Delete forever for what is picked; Empty trash when nothing is.
+function paintTrashTools(pid) {
+  const actions = $('#files-actions');
+  if (!actions || $('#files-page')?.dataset.view !== 'trash') return;
+  const sel = filesSelection(), state = trashState();
+  const picked = sel.dir === '\u0000trash' ? sel.names.size : 0;
+  const may = state.items.some((item) => item.mayChange);
+  actions.innerHTML = picked
+    ? `<span class="files-picked">${picked} selected</span><button type="button" class="btn sm" id="trash-restore" title="${esc(commandHint('Put back where it was', 'files.restore'))}">Restore</button>
+      <button type="button" class="btn sm danger" id="trash-delete" title="${esc(DELETE_FOREVER_TIP)}">Delete forever</button>`
+    : may && state.items.length ? `<button type="button" class="btn sm" id="trash-empty" title="${esc(DELETE_FOREVER_TIP)}">Empty trash</button>` : '';
+  $('#trash-restore')?.addEventListener('click', () => restoreTrash(pid));
+  $('#trash-delete')?.addEventListener('click', () => deleteTrashForever(pid));
+  $('#trash-empty')?.addEventListener('click', () => emptyTrash(pid));
+}
+function trashMenu(pid) {
+  const targets = trashTargets();
+  const may = targets.length > 0 && targets.every((item) => item.mayChange);
+  const git = targets.some((item) => item.git);
+  return [
+    { label: 'Restore', keys: commandKeys('files.restore'), disabled: !may, title: may ? 'Put back where it was' : 'You can’t change files here', run: () => restoreTrash(pid) },
+    { label: 'Delete forever', keys: commandKeys('files.deleteForever'), disabled: !may,
+      title: git ? 'Gone from Trash now; the repository’s history keeps it' : DELETE_FOREVER_TIP, run: () => deleteTrashForever(pid) },
+  ];
+}
+async function trashCall(pid, what, body) {
+  return fetchApi(`/api/projects/${encodeURIComponent(pid)}/files/trash/${what}`, { method: 'POST', body: JSON.stringify(body) });
+}
+// After a change: the focus goes on to the next row still there, else the one before.
+function trashFocusAfter(gone) {
+  const rows = filesRows().map((row) => row.dataset.name), out = new Set(gone);
+  const at = rows.map((key, i) => (out.has(trashIdOf(key)) ? i : -1)).filter((i) => i >= 0);
+  return rows.slice((at.at(-1) ?? -1) + 1).find((key) => !out.has(trashIdOf(key))) ?? rows.slice(0, at[0] ?? 0).reverse().find((key) => !out.has(trashIdOf(key)));
+}
+async function afterTrashChange(pid, gone) {
+  const focus = trashFocusAfter(gone);
+  clearFilesSelection();
+  await loadTrash(pid);
+  const row = focus && $(`#files-body .files-row[data-name="${CSS.escape(focus)}"] .files-link`);
+  (row || $('#files-body .files-row .files-link'))?.focus({ focusVisible: true });
+}
+async function restoreTrash(pid) {
+  const targets = trashTargets().filter((item) => item.mayChange);
+  if (!targets.length) return;
+  try {
+    const done = await trashCall(pid, 'restore', { ids: targets.map((item) => item.id) });
+    filesState().cache.clear();
+    const [first] = done.restored;
+    if (done.failed.length) toast(`${done.failed.length === targets.length ? 'Couldn’t restore' : `Restored ${done.restored.length}; couldn’t restore ${done.failed.length}`}: ${done.failed[0].error}`, true);
+    else toast(done.restored.length === 1 ? `Restored to ${first.path}` : `Restored ${done.restored.length} items`, false,
+      first ? { label: 'Show', href: filesRoute(pid, FV.parent(first.path), '') } : undefined);
+    await afterTrashChange(pid, done.restored.map((item) => item.id));
+  } catch (failure) { toast(plainError(failure.message), true); }
+}
+async function deleteTrashForever(pid) {
+  const targets = trashTargets().filter((item) => item.mayChange);
+  if (!targets.length) return;
+  const what = targets.length === 1 ? `“${targets[0].name}”` : `${targets.length} items`;
+  if (!confirm(`Delete ${what} forever? ${DELETE_FOREVER_TIP}.`)) return;
+  try {
+    const done = await trashCall(pid, 'delete', { ids: targets.map((item) => item.id) });
+    toast(done.deleted.length === 1 ? `Deleted “${targets.find((item) => item.id === done.deleted[0])?.name}” forever` : `Deleted ${done.deleted.length} items forever`, false,
+      done.deleted.length ? { label: 'Undo', fn: async () => {
+        try { await trashCall(pid, 'undelete', { ids: done.deleted }); await loadTrash(pid); } catch (failure) { toast(plainError(failure.message), true); }
+      } } : undefined);
+    await afterTrashChange(pid, done.deleted);
+  } catch (failure) { toast(plainError(failure.message), true); }
+}
+async function emptyTrash(pid) {
+  if (!confirm(`Empty trash? ${DELETE_FOREVER_TIP}.`)) return;
+  try {
+    const done = await trashCall(pid, 'empty', {});
+    toast('Trash emptied', false, done.undo ? { label: 'Undo', fn: async () => {
+      try { await trashCall(pid, 'empty/undo', { undo: done.undo }); await loadTrash(pid); } catch (failure) { toast(plainError(failure.message), true); }
+    } } : undefined);
+    clearFilesSelection();
+    await loadTrash(pid);
+  } catch (failure) { toast(plainError(failure.message), true); }
+}
+function filesTrashHere() { return filesKeysHere() && $('#files-page')?.dataset.view === 'trash'; }
+
 // ── Files: which tree (the view picker) ──
 // Default: the branches tasks start from. A branch: each repository on it
 // where it has one, else its default. A task: its world, live while it runs,
@@ -27724,6 +28006,7 @@ function filesViewLabelHtml(pid, view) {
   }
   if (kind === 'branch') return `${branchIcon}<span class="files-view-name">${esc(value)}</span>${caret}`;
   if (view === 'offline') return `${OFFLINE_ICON}<span class="files-view-name">Kept on this device</span>${caret}`;
+  if (view === 'trash') return `${ICON.trash}<span class="files-view-name">Trash</span>${caret}`;
   const views = filesState().views.get(pid)?.data;
   const defaults = [...new Set((views?.repositories || []).filter((r) => r.role !== 'project-wiki').map((r) => r.default))];
   return `${branchIcon}<span class="files-view-name">${esc(defaults.length === 1 ? defaults[0] : 'Default branches')}</span>${caret}`;
@@ -27771,7 +28054,7 @@ async function openFilesViewPicker(pid) {
   const outside = (event) => { if (!menu.contains(event.target) && event.target !== button && !button.contains(event.target)) close(); };
   document.addEventListener('pointerdown', outside, true);
   // The Offline view starts at what the device keeps; other views keep the place.
-  const pick = (value) => { close(); go(filesRoute(pid, value === 'offline' ? '' : S.filesPath, value)); };
+  const pick = (value) => { close(); go(filesRoute(pid, value === 'offline' || value === 'trash' || filesShownView() === 'trash' ? '' : S.filesPath, value)); };
   const paint = () => {
     const query = input.value.trim().toLowerCase();
     const shown = options.filter((option) => !query || option.search.includes(query));
@@ -27816,6 +28099,8 @@ async function openFilesViewPicker(pid) {
           note: repos.length > 1 && inRepos.length < repos.length ? inRepos.join(', ') : '' })),
     ];
     if (views.error) options.push({ group: 'Branches', value: S.filesView || '', search: '', html: `<span class="files-view-note">${esc(plainError(views.error))}</span>` });
+    // What was deleted in this project in the last 30 days, beside what this device keeps.
+    options.push({ group: 'This project', value: 'trash', search: 'trash deleted bin restore recycle', html: `${ICON.trash} Trash`, note: 'Deleted in the last 30 days' });
     // What this device keeps (the apps).
     if (offlineFiles()) options.push({ group: 'This device', value: 'offline', search: 'kept keep on this device offline recently opened cache', html: 'Kept on this device',
       note: [`${offlineFiles().pins().length} kept`, offlineFiles().cached().length && `${offlineFiles().cached().length} recent`].filter(Boolean).join(' · ') });
@@ -39132,6 +39417,12 @@ const HOST_COMMANDS = [
   // Bookmark the row picked, else what is open (wiki planned/files-drive D8); ⇧B: a Shift command (with a typed name showing, a B).
   { id: 'files.bookmark', title: 'Bookmark', key: 'B', group: 'Files', available: () => isFilesTab() && !!filesBookmarkTarget(),
     run: () => { const target = filesBookmarkTarget(); if (target) toggleFilesBookmark(filesProjectId(), target, !target.bookmarked); } },
+  // Versions and Trash (wiki features/project-files § Versions and Trash).
+  { id: 'files.versions', title: 'Versions', key: 'V', group: 'Files', available: () => isFilesTab() && !!filesVersionsTarget(),
+    run: () => { const target = filesVersionsTarget(); if (target) openFilesVersions(filesProjectId(), target.path); } },
+  { id: 'files.restore', title: 'Restore', key: 'R', group: 'Files', available: () => filesTrashHere() && trashTargets().some((item) => item.mayChange), run: () => restoreTrash(filesProjectId()) },
+  { id: 'files.deleteForever', title: 'Delete forever', key: 'Delete', group: 'Files', available: () => filesTrashHere() && trashTargets().some((item) => item.mayChange),
+    run: () => deleteTrashForever(filesProjectId()) },
   { id: 'files.open', title: 'Open', key: 'Enter', group: 'Files', palette: false, available: () => filesKeysHere() && !!filesFocusedRow(), run: () => filesFocusedRow()?.querySelector('.files-link')?.click() },
   { id: 'files.up', title: 'Up a folder', key: 'Backspace', group: 'Files', available: () => filesKeysHere(true) && !!filesUpTarget(), run: () => filesGoUp() },
   { id: 'files.back', title: 'Back', key: 'alt+ArrowLeft', group: 'Files', available: () => filesKeysHere(), run: () => history.back() },
@@ -39796,7 +40087,8 @@ function openHelp() {
       + row(key('files.filter'), 'Filter this folder') + row(key('files.address'), 'Type a path') + row(key('files.artifacts'), 'Artifacts')
       + row(`${key('files.copy')} ${key('files.cut')} ${key('files.paste')}`, 'Copy, cut, paste') + row(key('files.delete'), 'Delete') + row(key('files.rename'), 'Rename')
       + row(`${key('files.newFile')} ${key('files.newFolder')} ${key('files.upload')}`, 'New file, new folder, upload')
-      + row(key('files.bookmark'), 'Bookmark')
+      + row(key('files.bookmark'), 'Bookmark') + row(key('files.versions'), 'Versions of a file')
+      + row(`${key('files.restore')} · ${key('files.deleteForever')}`, 'In Trash: restore · delete forever')
       + row(key('files.edit'), 'Edit a file') + row(fmtKeys('meta+s'), 'Save an edit') + row(key('files.terminal'), 'Terminal')
       + row(`${key('files.nextFile')} / ${key('files.prevFile')}`, 'Next / previous file')],
     ['Settings', row('{ / }', 'Previous / next section')],
