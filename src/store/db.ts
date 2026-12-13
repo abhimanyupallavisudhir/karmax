@@ -154,6 +154,7 @@ import { AGENT_STEP_TABLES, AGENT_STEP_TABLE_NAMES, countSteps, countTurns, even
   sqliteStepTriggers, stepOf, turnOf } from './agent-steps.js';
 import { ATTENTION_TABLES, ATTENTION_TABLE_NAMES } from './attention.js';
 import { FILE_ACTIVITY_TABLES, FILE_ACTIVITY_TABLE_NAMES, deletePlaceFileRows, insertFileActivity } from './file-activity.js';
+import { FILE_UPLOAD_TABLES, deleteProjectFileUploads } from './file-uploads.js';
 import { foldChanges, normalActivityPath, validActor } from '../domain/file-activity.js';
 import { METRIC_TABLES, METRIC_TABLE_NAMES, METRIC_TASK_TABLE_NAMES } from './metrics.js';
 import { REPOSITORY_USAGE_MARKER, REPOSITORY_USAGE_TABLES, REPOSITORY_USAGE_TABLE_NAMES, attachmentRepositoryBytes,
@@ -1620,6 +1621,8 @@ export class Store {
     await this.db.exec(ATTENTION_TABLES);
     // The file activity log, opened files and file bookmarks (wiki planned/files-drive D2; down: FILE_ACTIVITY_DOWN).
     await this.db.exec(FILE_ACTIVITY_TABLES);
+    // Resumable uploads in progress (wiki features/project-files § Resumable uploads; down: FILE_UPLOAD_DOWN).
+    await this.db.exec(FILE_UPLOAD_TABLES);
     // Operational metrics (src/store/metrics.ts): rollups derived from events and usage.
     await this.db.exec(METRIC_TABLES);
     // Stored bytes per resource repository (src/store/repository-usage.ts): a running total of resource_repository_files.
@@ -2602,6 +2605,7 @@ export class Store {
       (await deleteRows(this.db, 'task_status_seen', 'taskId', taskIds));
       (await deleteRows(this.db, 'task_bookmarks', 'taskId', taskIds));
       for (const table of FILE_ACTIVITY_TABLE_NAMES) (await this.db.prepare(`DELETE FROM ${table} WHERE projectId=?`).run(id));
+      await deleteProjectFileUploads(this.db, id);
       (await deleteRows(this.db, 'collaboration_requests', 'requesterTaskId', taskIds));
       (await deleteRows(this.db, 'collaboration_requests', 'targetTaskId', taskIds));
       (await deleteRows(this.db, 'events', 'taskId', taskIds));
@@ -3588,6 +3592,7 @@ export class Store {
       (await deleteRows(this.db, 'task_status_seen', 'taskId', taskIds));
       (await deleteRows(this.db, 'task_bookmarks', 'taskId', taskIds));
       for (const table of FILE_ACTIVITY_TABLE_NAMES) (await deleteRows(this.db, table, 'projectId', projectIds));
+      for (const projectId of projectIds) await deleteProjectFileUploads(this.db, projectId);
       (await deleteRows(this.db, 'collaboration_requests', 'requesterTaskId', taskIds));
       (await deleteRows(this.db, 'collaboration_requests', 'targetTaskId', taskIds));
       (await deleteRows(this.db, 'events', 'taskId', taskIds));

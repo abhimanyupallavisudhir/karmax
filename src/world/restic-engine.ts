@@ -16,7 +16,7 @@ import { RESTIC_VERSION, hostResticBinary, resticFailure, runHostRestic, streamH
 import { ensureWorldExcluded } from './secret-exclude.js';
 import { scheduleResticCacheTrim } from './restic-cache.js';
 import { ResourceKeptChangingError } from './resource-conflict.js';
-import { NativeRepository, RepositoryPool, StoreBackend, diffTrees, factsOf, nativeReads, treeCache as nativeTrees, writeVersion,
+import { NativeRepository, RepositoryPool, RepositoryWriter, StoreBackend, diffTrees, factsOf, lockRepository, nativeReads, treeCache as nativeTrees, writeVersion,
   type FileEdit, type TreeChange, type TreeNode, type WrittenVersion } from './restic-native/index.js';
 import type { Readable } from 'node:stream';
 import type { SnapshotVerification } from './resources.js';
@@ -769,6 +769,36 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
         ...(base.files !== undefined ? { files: base.files } : {}), ...(base.bytes !== undefined ? { bytes: base.bytes } : {}) },
       batches, { quota: options.quota, ...(options.partOf ? { partOf: options.partOf } : {}), lock: { waitMs: NATIVE_LOCK_WAIT_MS } });
     });
+  }
+
+  /**
+   * One part of a resumable upload (wiki features/project-files § Resumable
+   * uploads), stored as it arrives: `source`'s bytes, after the bytes the
+   * last part left uncut (`tail`, a blob), are cut by restic's chunker with
+   * this repository's polynomial and their new blobs packed and indexed,
+   * under restic's shared lock but not the save lease (a part may take
+   * minutes; versions and world saves go on meanwhile). When `final` says
+   * the bytes so far are not the whole file, those after the last cut are
+   * stored as one blob, the next part's `tail`. Nothing names these blobs
+   * until a version does: upkeep's prune waits while the upload is open
+   * (ProjectResourceService.pruneRepositories).
+   */
+  async storeUploadPart(repository: Repository, tail: string | undefined, source: AsyncIterable<Uint8Array>, final: (size: number) => boolean,
+    options: { quota: boolean }): Promise<{ content: string[]; size: number; tail?: string; tailSize: number; added: number }> {
+    await this.ensureRepository(repository);
+    const native = await this.native(repository);
+    const lock = await lockRepository(native, { waitMs: NATIVE_LOCK_WAIT_MS }, () => native.refreshIndex({ fresh: true }));
+    try {
+      const writer = new RepositoryWriter(native, { quota: options.quota, held: () => lock.check() });
+      const carried = tail ? await native.blob(tail, 'data') : undefined;
+      const stream = (async function* () { if (carried?.length) yield carried; yield* source; })();
+      const saved = await writer.saveFile(stream, { final });
+      const rest = saved.tail?.length ? await writer.saveBlob('data', saved.tail) : undefined;
+      await writer.flush();
+      lock.check();
+      return { content: saved.content, size: saved.size, ...(rest ? { tail: rest } : {}), tailSize: saved.tail?.length ?? 0,
+        added: writer.stats.dataAddedPacked };
+    } finally { await lock.release(); }
   }
 
   /** A native read whose failure says only that reading failed, and why in

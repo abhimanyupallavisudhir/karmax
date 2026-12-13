@@ -122,6 +122,8 @@ import { filesTopLevelData } from '../world/data-disk.js';
 import { FileAccessError, FileNotFoundError, ManifestTooLargeError, ProjectFiles, projectRepositoryCredential, splitPath, topLevelOpen, type FileNode, type FileView, type OpenedFile } from '../world/project-files.js';
 import { attemptKey, filesViewOpens, linkedTaskView, listTaskBranchViews, projectTaskByKey, taskBranchView, taskViewLabel } from '../platform/task-branch-views.js';
 import { CHANGE_LIMITS, FileConflictError, ProjectFileChanges, type FileChange, type FileKeeping, type OfflineEditOrigin } from '../world/project-file-changes.js';
+import { ResumableUploads, UploadError } from '../world/resumable-uploads.js';
+import { deleteFileUpload } from '../store/file-uploads.js';
 import type { FileEdit } from '../world/restic-native/index.js';
 import { createFileShare, currentFileShare, projectFileShares, publicFileShare, publicFilesHtml, revokeFileShare, type FileShare } from './file-sharing.js';
 import { cliVersionOf, olderVersion } from '../domain/cli-version.js';
@@ -947,6 +949,34 @@ const EXPLANATIONS_OFF = 'Explanations are turned off';
 
 const USER_CAPS = ['*'];
 const PREVIEW_METHODS = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']);
+/** What Files' uploads speak besides one-request uploads (wiki features/project-files § Resumable uploads). */
+const TUS_OPTIONS = { 'tus-resumable': '1.0.0', 'tus-version': '1.0.0', 'tus-extension': 'creation,termination,expiration' } as const;
+/** A part that stops arriving for this long ends there: what came is kept, and the upload resumes from it. */
+const UPLOAD_STALL_MS = 60_000;
+/** A refused part's body is read and dropped up to this size; past it the connection is closed instead. */
+const UPLOAD_DRAIN_MAX = 64 * 1024 * 1024;
+
+/** tus `Upload-Metadata` ("key base64value,…"), decoded; undefined when malformed. */
+export function parseUploadMetadata(header: string | string[] | undefined): Record<string, string> | undefined {
+  const out: Record<string, string> = {};
+  if (header === undefined || header === '') return out;
+  if (typeof header !== 'string') return undefined;
+  const pairs = header.split(',');
+  if (pairs.length > 32) return undefined;
+  for (const pair of pairs) {
+    const [key, value, extra] = pair.trim().split(' ');
+    if (!key || extra !== undefined || !/^[A-Za-z0-9_.-]{1,64}$/.test(key) || (value !== undefined && !/^[A-Za-z0-9+/]*={0,2}$/.test(value))) return undefined;
+    const decoded = Buffer.from(value ?? '', 'base64').toString('utf8');
+    if (decoded.length > 4096) return undefined;
+    out[key] = decoded;
+  }
+  return out;
+}
+
+/** The same, encoded for a HEAD's answer. */
+function uploadMetadataHeader(metadata: Record<string, string>): string {
+  return Object.entries(metadata).map(([key, value]) => `${key} ${Buffer.from(value).toString('base64')}`).join(',');
+}
 const MAX_PREVIEW_REQUEST_BYTES = 16 * 1024 * 1024;
 const MAX_TERMINAL_TICKETS_PER_SESSION = 8;
 const PREVIEW_REQUEST_HEADERS = new Set([
@@ -6598,21 +6628,34 @@ export class Gateway {
       }
       // Changing Files (wiki features/project-files): bytes are staged first
       // (one upload per file, streamed), then one batch of changes names them.
+      // A request with `Tus-Resumable` speaks tus 1.0 instead (§ Resumable
+      // uploads): a big file into data, in parts, resumed after a drop.
       const fileUploads = p.match(/^\/api\/projects\/([^/]+)\/files\/uploads$/);
-      if (fileUploads && method === 'POST') {
+      if (fileUploads && (method === 'POST' || method === 'GET' || method === 'OPTIONS')) {
         const projectId = fileUploads[1]!;
+        if (method === 'OPTIONS') { res.writeHead(204, TUS_OPTIONS); return void res.end(); }
         if (!(await store.getProject(projectId))) return this.json(res, 404, { error: 'project not found' });
+        if (method === 'GET') {
+          const principal = (await this.deps.tokens.verify(session.apiToken))?.principal ?? '';
+          res.setHeader('cache-control', 'no-store');
+          return this.json(res, 200, { uploads: await this.resumableUploads().list(principal, projectId) });
+        }
+        if (req.headers['tus-resumable'] !== undefined) return this.createResumableUpload(req, res, url, projectId, session, callerIdentity);
         try { return this.json(res, 200, await this.stageFileUpload(req, projectId, session.apiToken)); }
         catch (error) { return this.json(res, (error as { status?: number }).status ?? 400, { error: error instanceof Error ? error.message : String(error) }); }
       }
-      // An upload given up on (cancelled, or the rest of its batch failed): its bytes go now, not in an hour.
       const fileUpload = p.match(/^\/api\/projects\/([^/]+)\/files\/uploads\/([^/]+)$/);
-      if (fileUpload && method === 'DELETE') {
-        const upload = this.fileUploads.get(decodeURIComponent(fileUpload[2]!));
+      if (fileUpload && (method === 'HEAD' || method === 'PATCH' || method === 'DELETE')) {
+        const projectId = fileUpload[1]!, id = decodeURIComponent(fileUpload[2]!);
         const principal = (await this.deps.tokens.verify(session.apiToken))?.principal ?? '';
-        if (upload && upload.projectId === fileUpload[1] && upload.principal === principal) this.dropFileUpload(decodeURIComponent(fileUpload[2]!));
-        res.writeHead(204);
-        return void res.end();
+        // An upload given up on (cancelled, or the rest of its batch failed): its bytes go now, not in an hour.
+        const staged = this.fileUploads.get(id);
+        if (method === 'DELETE' && staged) {
+          if (staged.projectId === projectId && staged.principal === principal) this.dropFileUpload(id);
+          res.writeHead(204);
+          return void res.end();
+        }
+        return this.resumableUploadRequest(req, res, method, projectId, id, principal);
       }
       // Where uploads are best kept: Git, data or a secret (the upload dialog's recommendation).
       const filePlan = p.match(/^\/api\/projects\/([^/]+)\/files\/plan$/);
@@ -6641,13 +6684,14 @@ export class Gateway {
         const body = await this.body(req, 16 * 1024 * 1024);
         const changes: FileChange[] = [];
         const used: string[] = [];
+        const resumable: string[] = [];
         const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-file-text-'));
         try {
           const list = Array.isArray(body.changes) ? body.changes : [];
           if (!list.length || list.length > CHANGE_LIMITS.changes) return this.json(res, 400, { error: `changes must list 1 to ${CHANGE_LIMITS.changes} changes` });
           const principal = (await this.deps.tokens.verify(session.apiToken))?.principal ?? '';
           for (const raw of list) {
-            const change = await this.fileChange(raw, projectId, session, scratch, changes.length, used, principal);
+            const change = await this.fileChange(raw, projectId, session, scratch, changes.length, used, principal, resumable);
             if ('error' in change) return this.json(res, change.status, { error: change.error });
             changes.push(change);
           }
@@ -6669,6 +6713,8 @@ export class Gateway {
           const result = origin
             ? await changer.applyOffline(projectId, view, changes[0] as Extract<FileChange, { op: 'write' }>, origin, author, applyOptions)
             : await changer.apply(projectId, view, changes, author, applyOptions);
+          // Resumable uploads written are used up (their blobs are the version's now).
+          for (const id of resumable) await deleteFileUpload(store.db, id, Date.now() + 60_000).catch(() => false);
           // Each commit pushed, into the file activity log from its own diff (data versions wrote theirs with them).
           await this.recordFilesCommits(projectId, result.commits, activityActor(actorPrincipal(callerIdentity.actor)), via);
           await this.deps.authorization?.audit(actorPrincipal(callerIdentity.actor), 'files.change', `project:${projectId}`,
@@ -13592,8 +13638,9 @@ export class Gateway {
         if (!attachment) throw new FileNotFoundError('That data is gone.');
         // The file activity log's rows come with the version, in its transaction (wiki planned/files-drive D2).
         const actor = activityActor(principal());
-        const { revisionId } = await resources.changeFiles(id, ops.map((op): FileEdit => op.op === 'write'
-          ? { op: 'write', path: op.path, source: () => fs.createReadStream(op.source), ...(op.expect !== undefined ? { expect: op.expect } : {}) } : op),
+        const { revisionId } = await resources.changeFiles(id, ops.map((op): FileEdit => op.op !== 'write' ? op
+          : op.stored ? { op: 'write', path: op.path, stored: op.stored, ...(op.expect !== undefined ? { expect: op.expect } : {}) }
+            : { op: 'write', path: op.path, source: () => fs.createReadStream(op.source), ...(op.expect !== undefined ? { expect: op.expect } : {}) }),
         { ...(actor ? { actor } : {}), via });
         await store.appendAudit({ principalId: principal(), action: 'resource:revision', scopeKey: `project:${attachment.projectId}`,
           detail: { resourceId: id, revisionId, via: 'files' } });
@@ -13627,6 +13674,24 @@ export class Gateway {
         await store.appendAudit({ principalId: principal(), action: 'resource:create', scopeKey: `project:${projectId}`,
           detail: { resourceId: id, driver: 'volume@1', via: 'files' } });
         return name;
+      },
+      // Data a resumable upload of a large file in a repository's folder goes into (wiki features/project-files §
+      // Resumable uploads): made with no version; given up before it got one, it goes (ProjectResourceService.discardUpload).
+      prepare: async (projectId, place, shape) => {
+        const project = await store.getProject(projectId);
+        if (!project?.organizationId) throw new FileNotFoundError('project not found');
+        const taken = new Set((await store.listResourceAttachments(projectId, true)).map((resource) => resource.name));
+        const base = path.posix.basename(place.path) || 'data';
+        let name = base;
+        for (let n = 2; taken.has(name); n++) name = `${base}-${n}`;
+        const id = newId('resource');
+        await store.createResourceAttachment({ id, organizationId: project.organizationId, projectId, name, driver: 'volume@1',
+          target: { kind: 'path', path: place.path, repository: place.repository }, access: 'write', isolation: 'fork',
+          source: { ...(shape === 'file' ? { shape: 'file' } : {}), madeForUpload: true }, credentialHandles: [],
+          storageLocationId: await resources.storageLocationFor(project.organizationId), publish: 'review' });
+        await store.appendAudit({ principalId: principal(), action: 'resource:create', scopeKey: `project:${projectId}`,
+          detail: { resourceId: id, driver: 'volume@1', via: 'files', upload: true } });
+        return { id, name };
       },
       // The project's top-level data (wiki features/project-files): one per project, even when two first uploads race,
       // on this host or another. A claim in kv makes one of them the maker; a claim older than a minute is a maker that died.
@@ -13718,6 +13783,100 @@ export class Gateway {
       } });
   }
 
+  /** Resumable uploads (wiki features/project-files § Resumable uploads): their state is the database's and the repository's, none of it this process's. */
+  private resumable?: ResumableUploads;
+  private resumableUploads(): ResumableUploads {
+    if (!this.deps.resources) throw new UploadError('Uploads into data aren’t available on this server.', 501);
+    return this.resumable ??= new ResumableUploads({ store: this.deps.store, storage: this.deps.resources });
+  }
+
+  /** `POST …/files/uploads` with `Tus-Resumable`: a new resumable upload
+   * (tus creation). `Upload-Length` is the file's size; `Upload-Metadata`
+   * says where it goes (`path`; `keep data` and `dataFolder` for a file kept
+   * as data in a repository's folder) and anything else to keep with it. */
+  private async createResumableUpload(req: http.IncomingMessage, res: http.ServerResponse, url: URL, projectId: string, session: Session,
+    callerIdentity: { actor: Parameters<typeof actorPrincipal>[0] }): Promise<void> {
+    const tus = { 'tus-resumable': '1.0.0', 'cache-control': 'no-store' };
+    const refuse = (status: number, error: string) => { res.writeHead(status, { ...tus, 'content-type': 'application/json' }); res.end(JSON.stringify({ error })); };
+    if (req.headers['tus-resumable'] !== '1.0.0') { res.writeHead(412, { ...tus, 'tus-version': '1.0.0' }); return void res.end(); }
+    req.resume();
+    const length = req.headers['upload-length'];
+    if (typeof length !== 'string' || !/^\d{1,16}$/.test(length) || !Number.isSafeInteger(Number(length)))
+      return refuse(400, 'Upload-Length must say the file’s size in bytes.');
+    const metadata = parseUploadMetadata(req.headers['upload-metadata']);
+    if (!metadata) return refuse(400, 'Upload-Metadata must be key base64value pairs, separated by commas.');
+    if (!metadata.path?.trim()) return refuse(400, 'Upload-Metadata must say where the file goes: path.');
+    const view = await this.filesView(session.apiToken, projectId, url);
+    if ('error' in view) return refuse(view.status, view.error);
+    const project = await this.deps.store.getProject(projectId);
+    if (!project?.organizationId) return refuse(404, 'project not found');
+    const principal = (await this.deps.tokens.verify(session.apiToken))?.principal ?? '';
+    try {
+      const place = await this.fileChanges(() => actorPrincipal(callerIdentity.actor)).uploadTarget(projectId, view, metadata.path,
+        { ...(metadata.keep === 'data' ? { keep: 'data' as const } : {}), ...(metadata.dataFolder ? { dataFolder: metadata.dataFolder } : {}) },
+        { data: true, mayKeep: async () => (await this.authz.check(session.apiToken, 'project:settings:write', { projectId })).ok });
+      let upload;
+      try {
+        upload = await this.resumableUploads().create({ organizationId: project.organizationId, projectId, principal, attachmentId: place.attachmentId,
+          madeAttachment: Boolean(place.made), path: splitPath(metadata.path).join('/'), view, size: Number(length), metadata });
+      } catch (error) {
+        if (place.made) await this.deps.resources?.deleteAttachment(place.attachmentId).catch(() => undefined);
+        throw error;
+      }
+      await this.deps.authorization?.audit(actorPrincipal(callerIdentity.actor), 'files.upload.create', `project:${projectId}`,
+        { upload: upload.id, path: upload.path, size: upload.size, data: place.name });
+      res.writeHead(201, { ...tus, location: `/api/projects/${encodeURIComponent(projectId)}/files/uploads/${upload.id}`, 'upload-offset': '0',
+        'upload-expires': new Date(upload.expiresAt).toUTCString(), 'content-type': 'application/json' });
+      res.end(JSON.stringify({ upload: upload.id, offset: 0, size: upload.size, expiresAt: upload.expiresAt, data: place.name }));
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      refuse(error instanceof UploadError ? error.status : error instanceof FileNotFoundError ? 404 : error instanceof FileAccessError ? 403
+        : error instanceof FileConflictError ? 409 : 502, message);
+    }
+  }
+
+  /** `HEAD` (its offset), `PATCH` (a part at that offset) or `DELETE` (given up) of one resumable upload: its uploader's alone. */
+  private async resumableUploadRequest(req: http.IncomingMessage, res: http.ServerResponse, method: string, projectId: string, id: string,
+    principal: string): Promise<void> {
+    const tus = { 'tus-resumable': '1.0.0', 'cache-control': 'no-store' };
+    const declared = req.headers['content-length'] !== undefined ? Number(req.headers['content-length']) : undefined;
+    // A refused part's bytes: read and dropped when few, else the connection goes with the answer.
+    const drop = () => {
+      if (method !== 'PATCH' || req.readableEnded) return;
+      if (declared !== undefined && declared <= UPLOAD_DRAIN_MAX) req.resume(); else { res.setHeader('connection', 'close'); req.resume(); }
+    };
+    const answer = (status: number, headers: Record<string, string>, error?: string) => {
+      drop();
+      res.writeHead(status, { ...tus, ...headers, ...(error && method !== 'HEAD' ? { 'content-type': 'application/json' } : {}) });
+      res.end(error && method !== 'HEAD' ? JSON.stringify({ error }) : undefined);
+    };
+    try {
+      const uploads = this.resumableUploads();
+      if (method === 'HEAD') {
+        const upload = await uploads.get(id, principal, projectId);
+        if (!upload) return answer(404, {});
+        return answer(200, { 'upload-offset': String(upload.received), 'upload-length': String(upload.size),
+          'upload-expires': new Date(upload.expiresAt).toUTCString(), 'upload-metadata': uploadMetadataHeader(upload.metadata) });
+      }
+      if (method === 'DELETE') {
+        await uploads.terminate(id, principal, projectId);
+        return answer(204, {});
+      }
+      if (req.headers['content-type'] !== 'application/offset+octet-stream') return answer(415, {}, 'A part is sent as application/offset+octet-stream.');
+      const offset = req.headers['upload-offset'];
+      if (typeof offset !== 'string' || !/^\d{1,16}$/.test(offset)) return answer(400, {}, 'Upload-Offset must say where this part starts.');
+      if (declared !== undefined && !Number.isSafeInteger(declared)) return answer(400, {}, 'Content-Length is not a size.');
+      // A part that stops arriving ends there: what came is kept.
+      req.setTimeout(UPLOAD_STALL_MS, () => req.destroy());
+      const upload = await uploads.receive(id, principal, projectId, Number(offset), req, declared);
+      return answer(204, { 'upload-offset': String(upload.received), 'upload-expires': new Date(upload.expiresAt).toUTCString() });
+    } catch (error) {
+      if (!(error instanceof UploadError)) throw error;
+      if (res.headersSent || req.destroyed) return void res.end();
+      return answer(error.status, error.offset !== undefined ? { 'upload-offset': String(error.offset) } : {}, error.message);
+    }
+  }
+
   /** Bytes staged for a batch of changes, by upload id: one person's, for an hour. */
   private readonly fileUploads = new Map<string, { file: string; projectId: string; principal: string; size: number; timer: NodeJS.Timeout }>();
 
@@ -13768,8 +13927,8 @@ export class Gateway {
 
   /** One change of a batch as the request gave it: `write` takes an `upload`
    * id (or `text`), a paste from another view names it (`fromTask`/`fromBranch`/`fromDefault`). */
-  private async fileChange(raw: any, projectId: string, session: Session, scratch: string, index: number, used: string[], principal: string)
-    : Promise<FileChange | { error: string; status: number }> {
+  private async fileChange(raw: any, projectId: string, session: Session, scratch: string, index: number, used: string[], principal: string,
+    resumable: string[] = []): Promise<FileChange | { error: string; status: number }> {
     const op = raw?.op;
     const named = (value: unknown) => typeof value === 'string' && value.trim() ? value : undefined;
     if (op === 'write') {
@@ -13783,6 +13942,17 @@ export class Gateway {
         const source = path.join(scratch, String(index));
         fs.writeFileSync(source, raw.text);
         return { op, path: where, source, ...keeping };
+      }
+      // A complete resumable upload: its bytes are blobs of the data it was made for, written there as they are.
+      if (typeof raw.upload === 'string' && !this.fileUploads.has(raw.upload) && this.deps.resources) {
+        try {
+          const done = await this.resumableUploads().complete(raw.upload, principal, projectId);
+          resumable.push(raw.upload);
+          return { op, path: where, source: '', stored: { attachmentId: done.upload.attachmentId, content: done.content, size: done.upload.size }, ...keeping };
+        } catch (error) {
+          if (error instanceof UploadError) return { error: error.message, status: error.status };
+          throw error;
+        }
       }
       const upload = typeof raw.upload === 'string' ? this.fileUploads.get(raw.upload) : undefined;
       if (!upload || upload.projectId !== projectId || upload.principal !== principal)

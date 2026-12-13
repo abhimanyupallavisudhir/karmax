@@ -60,8 +60,14 @@ export class RepositoryWriter {
   /** A file's content (any size, as a stream): its blob ids and size. Its
    * first MIN_CHUNK bytes wait here: a file that small is one chunk, saved
    * at once; a larger one is chunked in a worker (blob-workers.ts) and its new
-   * blobs sealed there, at most SEALING bytes at a time. */
-  async saveFile(source: AsyncIterable<Uint8Array> | Iterable<Uint8Array>): Promise<{ content: string[]; size: number }> {
+   * blobs sealed there, at most SEALING bytes at a time.
+   *
+   * `final` (a part of a resumable upload): asked at the end how many bytes
+   * came; when it says these are not the file's last, the bytes after the
+   * last cut are not stored but returned (`tail`), for the next part to
+   * start with (restic's chunker starts afresh at every cut, chunker.ts). */
+  async saveFile(source: AsyncIterable<Uint8Array> | Iterable<Uint8Array>, options: { final?: (size: number) => boolean } = {})
+    : Promise<{ content: string[]; size: number; tail?: Buffer }> {
     const content: string[] = [];
     let size = 0;
     const head: Buffer[] = [];
@@ -85,8 +91,16 @@ export class RepositoryWriter {
         while (chunking.length > 2) take(await chunking.shift()!);
         while (this.sealingBytes > SEALING && this.sealing.size) await Promise.race(this.sealing);
       }
+      const last = options.final ? options.final(size) : true;
       if (!session) {
+        if (!last) { this.check(); return { content, size, tail: Buffer.concat(head) }; }
         if (headBytes) content.push(await this.saveBlob('data', Buffer.concat(head)));
+      } else if (!last) {
+        while (chunking.length) take(await chunking.shift()!);
+        const tail = await session.rest();
+        session = undefined;
+        this.check();
+        return { content, size, tail };
       } else {
         chunking.push(session.end());
         while (chunking.length) take(await chunking.shift()!);

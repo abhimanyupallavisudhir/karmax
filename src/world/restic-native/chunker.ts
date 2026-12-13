@@ -146,6 +146,17 @@ export class Chunker {
     return [last];
   }
 
+  /** The bytes after the last cut, given back uncut (the chunker starts
+   * afresh). restic's chunker resets at every cut, so a stream resumed from
+   * a cut — these bytes, then what follows them — cuts exactly where it
+   * would have (a resumable upload's parts, wiki features/project-files). */
+  rest(): Buffer {
+    const rest = this.pieces.length === 1 ? this.pieces[0]! : Buffer.concat(this.pieces);
+    this.pieces = [];
+    this.reset();
+    return rest;
+  }
+
   private keep(data: Uint8Array, from: number, to: number): void {
     if (to <= from) return;
     // A copy: the caller may reuse its buffer.

@@ -41,6 +41,7 @@ import { CHUNK_BYTES, chunkObjectKey, openCompressed, openDeterministic, openRan
   organizationKey, organizationKeyHandle, sha256 } from './chunk-store.js';
 import { REPOSITORY_ROUTE, RepositoryTokens, ResourceRepositoryServer, parseRepositoryName } from './resource-repository.js';
 import type { FileEdit } from './restic-native/index.js';
+import { attachmentHasUploads, deleteFileUpload, expiredFileUploads, repositoryHasOpenUploads, type FileUploadRow } from '../store/file-uploads.js';
 import { NativeWriteUnavailable } from './native-write.js';
 import { RESTIC_ENGINE, ROOT_PART, ResticResources, isParted, isPartsCapture, partsTotals, resticRef, storedRef, validPartName, type Parts, type PartsCapture,
   type ChangeSet, type Repository, type ResticCapture, type ResticPlace, type ResticProgress } from './restic-engine.js';
@@ -1425,12 +1426,54 @@ export class ProjectResourceService {
     await this.restic.forgetUnreferenced(repository, snapshots).catch(() => this.restic.discard(repository, snapshots));
   }
 
+  /** Where an upload into this data stores its parts: the repository new
+   * versions go to, and the storage location whose quota counts them (wiki
+   * features/project-files § Resumable uploads). */
+  async uploadPlace(attachmentId: string): Promise<{ repository: string; storageLocationId?: string }> {
+    const repository = await this.restic.current(await this.requiredAttachment(attachmentId));
+    return { repository: repository.name, ...(repository.storageLocationId ? { storageLocationId: repository.storageLocationId } : {}) };
+  }
+
+  /** One part of a resumable upload, stored as blobs of the data's repository (ResticResources.storeUploadPart). */
+  async storeUploadPart(attachmentId: string, tail: string | undefined, source: AsyncIterable<Uint8Array>, final: (size: number) => boolean)
+    : Promise<{ content: string[]; size: number; tail?: string; tailSize: number }> {
+    const attachment = await this.requiredAttachment(attachmentId);
+    if (!isSnapshotDriver(attachment.driver)) throw new Error('only snapshot-backed resources hold files');
+    return this.restic.storeUploadPart(await this.restic.current(attachment), tail, source, final, { quota: true });
+  }
+
+  /** Remove an upload (given up, or expired) unless a part is arriving: the
+   * next prune of its repository reclaims what it stored, and data it made
+   * that never got a version goes with it. False when a part is arriving. */
+  async discardUpload(upload: FileUploadRow, now = Date.now()): Promise<boolean> {
+    if (!(await deleteFileUpload(this.store.db, upload.id, now))) return false;
+    await this.store.kvSet(`restic-prune:${upload.repository}`, String(now));
+    // Data made for uploads (a large file kept as data in a repository's folder) that none of them wrote into yet.
+    const attachment = await this.store.getResourceAttachment(upload.attachmentId);
+    if (attachment && (upload.madeAttachment || (attachment.source as { madeForUpload?: unknown }).madeForUpload === true)
+      && !attachment.currentRevisionId && !(await attachmentHasUploads(this.store.db, attachment.id, upload.id)))
+      await this.deleteAttachment(attachment.id);
+    return true;
+  }
+
+  /** Uploads left past their expiry, removed (their bytes go at the next prune). */
+  async expireUploads(now = Date.now()): Promise<number> {
+    let expired = 0;
+    for (const upload of await expiredFileUploads(this.store.db, now)) {
+      try { if (await this.discardUpload(upload, now)) expired++; }
+      catch (error) { console.warn(`upload ${upload.id}: not removed yet: ${message(error)}`); }
+    }
+    return expired;
+  }
+
   /** Hourly upkeep of the resource repositories: forget snapshots no version
    * names (after a day, so a save in progress is never touched), prune what
    * that freed, and move a batch of versions saved before restic into it
    * (10 GiB a run: the bytes pass through this host). */
   async maintainRepositories(now = Date.now(), options: { convertBytes?: number } = {})
     : Promise<{ forgotten: number; pruned: number; converted: number; keyed: number }> {
+    // Uploads given up by being left: what they stored goes with this run's prune.
+    await this.expireUploads(now);
     // What saves discarded first: known to be unneeded, it need not wait a day.
     let forgotten = await this.restic.forgetDiscarded((name) => this.repositoryNamed(name));
     const byRepository = new Map<string, string[]>();
@@ -1456,8 +1499,10 @@ export class ProjectResourceService {
     for (const { key } of await this.store.kvEntries('restic-prune:')) {
       const repository = await this.repositoryNamed(key.slice('restic-prune:'.length));
       if (!repository) { await this.store.kvDelete(key); continue; }
-      // A save holding the repository makes this wait for the next run.
+      // A save holding the repository makes this wait for the next run; so
+      // does an upload in progress, whose blobs no version names yet.
       if (await this.restic.saveInProgress(repository)) continue;
+      if (await repositoryHasOpenUploads(this.store.db, repository.name, Date.now())) continue;
       try { await this.restic.prune(repository); pruned++; }
       catch (error) { console.warn(`resource repository ${repository.name}: prune deferred: ${message(error)}`); }
     }
