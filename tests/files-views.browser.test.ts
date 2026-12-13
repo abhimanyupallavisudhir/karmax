@@ -13,7 +13,7 @@ import { projectFilesFixture } from './helpers/project-files-fixture.js';
 // viewer stepping through them, and a phone. Screens land in
 // design/files/views-*.png when SHOTS=1.
 
-declare const document: any, localStorage: any, getComputedStyle: any, window: any;
+declare const document: any, localStorage: any, getComputedStyle: any, window: any, KeyboardEvent: any;
 
 const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
