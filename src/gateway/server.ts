@@ -143,7 +143,7 @@ import { hostLocal } from '../config/deployment.js';
 import { releaseRevision } from '../config/revision.js';
 import { FEATURE_FLAGS, flagTermsTip } from '../config/feature-flags.js';
 import { enabledFeatures, featureEnabled, hasEarlyAccess, isRolloutStage, rolloutStages, setEarlyAccess, setRolloutStage } from '../platform/early-access.js';
-import { apiKeyEnv, canonicalModelProvider, credentialAliases, HARNESS_FLAGS, isAgentProvider, isLoginProvider, MODEL_PROVIDERS, OPENCODE_SUBSCRIPTIONS,
+import { AGENT_PROVIDERS, apiKeyEnv, canonicalModelProvider, credentialAliases, HARNESS_FLAGS, isAgentProvider, isLoginProvider, MODEL_PROVIDERS, OPENCODE_SUBSCRIPTIONS,
   openCodeSubscription, planAllowed, planFlag, profilePlanFlag } from '../agent/provider-registry.js';
 import { WorldRegistry } from '../world/registry.js';
 import { worldHandleForView } from '../world/resolve.js';
@@ -3051,6 +3051,9 @@ export class Gateway {
         // Where an agent's form may save: the console draws forms by this, the
         // server's own list, so a tab open across a deploy reads the new one (wiki features/message-forms).
         messageForms: messageFormPolicy(),
+        // The model each harness runs when nothing names one (defaultModel);
+        // absent: its login's own default, unknown until it runs.
+        defaultModels: Object.fromEntries(AGENT_PROVIDERS.map((harness) => [harness, defaultModel(harness)]).filter(([, model]) => model)),
       });
     }
     // The serving commit (public: the repository is) lets a deploy, the
@@ -11994,7 +11997,10 @@ export class Gateway {
       // one the organization can't run gives way to the included model.
       const prof = (await this.defaultAgent(f.role, projectId, organizationId));
       const provider = spec.provider ?? prof?.provider ?? defaultProvider().provider;
-      const model = spec.model ?? prof?.model ?? defaultModel(provider);
+      // As a turn resolves it (applyAgentSpec): the Task default's model only on
+      // its own harness; another harness's own default (none: its login's).
+      const modelFor = (harness: string, own?: string) => own ?? (prof && prof.provider === harness ? prof.model : defaultModel(harness as Provider));
+      const model = modelFor(provider, spec.model);
       const effort = spec.effort ?? prof?.effort ?? defaultEffort(provider);
       const mcpConnections = spec.mcpConnections ?? prof?.mcpConnections;
       const agent = { ...(mcpConnections !== undefined ? { mcpConnections } : {}), provider, ...(model ? { model } : {}), ...(effort ? { effort } : {}), ...(spec.resumeFrom ? { resumeFrom: spec.resumeFrom } : {}) };
@@ -12008,7 +12014,7 @@ export class Gateway {
             layers: confirmLayersOf(Object.keys(spec).length ? spec : (f.default as any)).map((l) => {
               if (l.kind !== 'agent') return { kind: l.kind };
               const lprov = l.provider ?? prof?.provider ?? defaultProvider().provider;
-              const lmodel = l.model ?? prof?.model ?? defaultModel(lprov);
+              const lmodel = modelFor(lprov, l.model);
               const leffort = l.effort ?? prof?.effort ?? defaultEffort(lprov);
               return { ...l, ...(l.mcpConnections === undefined && prof?.mcpConnections !== undefined ? { mcpConnections: prof.mcpConnections } : {}), provider: lprov, ...(lmodel ? { model: lmodel } : {}), ...(leffort ? { effort: leffort } : {}) };
             }),
@@ -12020,7 +12026,7 @@ export class Gateway {
                 ...spec,
                 kind: 'agent',
                 provider: spec.provider ?? prof?.provider ?? defaultProvider().provider,
-                model: spec.model ?? prof?.model ?? defaultModel(spec.provider ?? prof?.provider ?? defaultProvider().provider),
+                model: modelFor(spec.provider ?? prof?.provider ?? defaultProvider().provider, spec.model),
                 effort: spec.effort ?? prof?.effort ?? defaultEffort(spec.provider ?? prof?.provider ?? defaultProvider().provider),
                 agentDefault: agent,
               }
