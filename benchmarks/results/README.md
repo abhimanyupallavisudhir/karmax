@@ -152,6 +152,19 @@ become 2 versions; a 2 GiB upload at 107 MiB/s; 1 MiB at the end of the 5 GiB fi
 1 ms warm after the writes; `restic check --read-data` passes. The old path refuses every one (past 2 GiB). Wiki
 `planned/files-drive` § B1.
 
+## Files → Drive resumable uploads (files-drive-b1b*)
+
+`files-drive-b1b.json` (fresh repository) and `files-drive-b1b-pramana.json` (the corpus above with sizes × 0.001 but
+the 5 GiB file: 1.6M files, the full-size index): `scripts/bench-files-resumable-upload.ts` (task #1435, B1b: tus 1.0
+uploads into data, each part chunked into the repository as it arrives), over HTTP against a gateway in its own process
+(`scripts/bench-files-resumable-server.ts`), bytes generated as sent.
+[Results](files-drive-b1b.json): 10 KB 222 ms in one request, 426 ms resumable (so small files keep one request);
+2 GiB 23.0 s (88.9 MiB/s) and 10 GiB 109.8 s (93.3 MiB/s) end to end, server memory +0.3 GB whatever the size, no
+temporary disk; a connection cut at 50 % kept every byte that arrived and resumed; the alternative (parts staged as
+objects, chunked at completion) took 14.1 s more after the last byte of 2 GiB and stored each byte twice.
+[At pramana size](files-drive-b1b-pramana.json): 10 KB 217 / 422 ms, 2 GiB 24.0 s (85.5 MiB/s). Wiki
+`features/project-files` § Resumable uploads.
+
 ## Files listing (files-listing-*)
 
 `benchmarks/files-listing.ts` (task #1344, Files' Modified column): how long `GET …/files` takes to list a Git
