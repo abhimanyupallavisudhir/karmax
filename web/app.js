@@ -25135,9 +25135,11 @@ function wireOrgFilesView() {
       onSort: (key) => { chooseFilesSort(key); draw(filesFocusedRow()?.dataset.name ?? null, key); },
     });
     if (filesKeyState.filter?.place === filesFocusPlace('')) openFilesFilter({ focus: false });
+    showFilesJump();
     filesRoveInto(body);
     if (focusSort) $(`#files-body [data-sort="${focusSort}"]`)?.focus();
   };
+  if (filesKeyState.jump?.place !== filesFocusPlace('')) filesKeyState.jump = null;
   draw(S.filesFrom);
   loadArtifactGallery({ organizationId: S.organizationId });
   loadFilesRecent({ organizationId: S.organizationId });
@@ -25229,9 +25231,8 @@ function installFilesKeys() {
   if (installFilesKeys.done) return;
   installFilesKeys.done = true;
   document.addEventListener('focusin', rememberFilesFocus);
-  document.addEventListener('keydown', filesPendingKey, { capture: true });
-  document.addEventListener('pointerdown', filesPendingKey, { capture: true });
-  document.addEventListener('focusin', filesPendingKey, { capture: true });
+  document.addEventListener('pointerdown', filesJumpLeave, { capture: true });
+  document.addEventListener('focusout', filesJumpLeave, { capture: true });
 }
 
 async function wireFilesView(proj) {
@@ -25280,6 +25281,8 @@ async function wireFilesView(proj) {
   }
   if (!shows()) return;
   S.filesNode = node;
+  // A name typed in a folder ends when you open something (or go elsewhere).
+  if (filesKeyState.jump?.place !== filesFocusPlace(node.path)) filesKeyState.jump = null;
   learnFilesWiki(pid, node);
   labelFilesCrumbs(pid);
   syncDocumentTitle();
@@ -25390,6 +25393,7 @@ function drawFilesListing(pid, node, from = null, shows = () => true) {
   });
   // A filter typed here stays through a re-draw.
   if (filesKeyState.filter?.place === filesFocusPlace(node.path)) openFilesFilter({ focus: false });
+  showFilesJump();
   filesRoveInto(body);
 }
 // The list's one tab stop after a draw: the focused row, else the first that shows.
@@ -26210,11 +26214,10 @@ function wireFilesRows() {
 // ── Files: the keyboard (wiki features/project-files § Keyboard) ──
 // Every key is a registry command (HOST_COMMANDS `files.*`, and the moves in
 // allCommands' grammar), so the ? panel, the chord hints and the tooltips name
-// it. Typing a name in a folder jumps to it (filesTypeAhead, before dispatch):
-// a key that starts no name keeps its shortcut, Shift+letters always do.
-const FILES_TYPEAHEAD_MS = 1000;
+// it. Typing a name in the list jumps to it (filesTypeAhead, before dispatch).
 const FILES_FOCUS_KEPT = 300;
-const filesKeyState = { typed: '', at: 0, focus: new Map(), next: null, filter: null, jump: null, pending: null, roving: null };
+// jump: the name typed in the list ({ place, name }); toArtifacts: g a is on its way there.
+const filesKeyState = { focus: new Map(), next: null, filter: null, jump: null, toArtifacts: null, erasing: false, roving: null };
 
 // Not while typing, in a dialog, a menu or the terminal.
 function filesKeyTarget(el) {
@@ -26316,71 +26319,73 @@ function typeAheadPick(names, query) {
 // What a row is called where a person sees it ("Wiki" for the wiki's folder).
 const filesRowLabel = (row) => row.dataset.label || row.dataset.name;
 // Typing in the file list (a row has the focus): true when the key was taken.
-// The rule depends only on what was just typed, never on the folder's names
-// (CEO 2026-12-11): every printable key but / and ? types a name, even one no
-// name starts with (nothing moves); Space and a Shift+letter that start a run
-// are commands, and inside a run they type on ("my Thesis"). A Shift+letter
-// command waits out the run's pause first: typing on in that second makes it
-// the first letter of a name ("Thesis⏎" opens thesis.pdf and starts nothing).
+// Owner 2026-12-12: a typed name has no timeout. It shows in a chip at the top
+// of the list ("Jump: rep") and stays until Esc, a click, the focus leaving the
+// list or another folder. The rule depends only on whether a name shows, never
+// on the folder's names: with none, lowercase letters, digits and punctuation
+// start one, while Shift+letters and Space are commands at once; with one,
+// every printable key but / and ? types on (Shift+T is a T), Backspace edits
+// it, ↑ ↓ ↵ act on the row and keep it. Shift+Space always selects.
 function filesTypeAhead(e) {
   if (isBareModifier(e.key)) return false;
-  if (e.metaKey || e.ctrlKey || e.altKey || e.key.length !== 1 || CHORD.pending.length || !filesFocusedRow() || !filesKeysHere()) {
-    filesKeyState.typed = '';
+  const name = filesJumpName();
+  if (e.key === 'Backspace' && !e.metaKey && !e.ctrlKey && !e.altKey && filesFocusedRow() && filesKeysHere()) {
+    if (name) { e.preventDefault(); filesKeyState.erasing = true; filesTypeName(name.slice(0, -1)); return true; }
+    // Held down past the name's last letter: never on up a folder.
+    if (e.repeat && filesKeyState.erasing) { e.preventDefault(); return true; }
+    filesKeyState.erasing = false;
     return false;
   }
-  // The pause is between key presses (the event's own time), not between their handling: a slow frame must not split a name.
-  const now = e.timeStamp || performance.now();
-  const going = !!filesKeyState.typed && now - filesKeyState.at < FILES_TYPEAHEAD_MS;
-  if (e.key === '/' || e.key === '?') { filesKeyState.typed = ''; return false; }
-  if (!going && e.key === ' ') return false;
-  const command = !going && /\p{Lu}/u.test(e.key) ? filesShiftCommand(e) : null;
+  filesKeyState.erasing = false;
+  if (e.metaKey || e.ctrlKey || e.altKey || e.key.length !== 1 || CHORD.pending.length || !filesFocusedRow() || !filesKeysHere()) return false;
+  if (e.key === '/' || e.key === '?') return false;
+  if (e.key === ' ' && (e.shiftKey || !name)) return false;
+  if (!name && /\p{Lu}/u.test(e.key)) return false;
   e.preventDefault();
-  if (command) {
-    filesKeyState.typed = '';
-    const row = filesFocusedRow().dataset.name;
-    filesKeyState.pending = { key: e.key, at: now, row, command, timer: setTimeout(() => filesRunPending(command), FILES_TYPEAHEAD_MS) };
-    return true;
-  }
-  filesTypeName(`${going ? filesKeyState.typed : ''}${e.key}`, now);
+  filesTypeName(name + e.key);
   return true;
 }
-function filesTypeName(query, now, fallback = null) {
-  filesKeyState.typed = query;
-  filesKeyState.at = now;
-  const rows = filesRows();
-  const at = typeAheadPick(rows.map(filesRowLabel), query);
-  const row = at >= 0 ? rows[at] : rows.find((r) => r.dataset.name === fallback);
-  if (row) filesFocusLink(row.querySelector('.files-link'));
+// The name shown in this folder ('' for none).
+function filesJumpName() {
+  const jump = filesKeyState.jump;
+  return jump && jump.place === filesFocusPlace() ? jump.name : '';
 }
-// The command a Shift+letter takes here (New file, New folder, Upload, New task, Ask…), if any.
-function filesShiftCommand(e) {
-  return allCommands().find((c) => c.available && !c.native && c.id !== 'nav.close' && c.keys?.length === 1 && stepMatches(c.keys[0], e)) || null;
+// Show `query` and go to the first row it starts (nothing moves when none does).
+function filesTypeName(query) {
+  filesKeyState.jump = query ? { place: filesFocusPlace(), name: query } : null;
+  let at = 0;
+  if (query) {
+    const rows = filesRows();
+    at = typeAheadPick(rows.map(filesRowLabel), query);
+    if (at >= 0) filesFocusLink(rows[at].querySelector('.files-link'));
+  }
+  // The chip changes after the move: changed before it, the move's scroll would lay out a huge folder again.
+  showFilesJump();
+  $('#files-jump')?.classList.toggle('miss', at < 0);
 }
-function filesRunPending(command) {
-  filesKeyState.pending = null;
-  const now = allCommands().find((c) => c.id === command.id);
-  if (now && !now.available) return;
-  echoKeys(fmtKeys(command.keybinding), command.title);
-  (now || command).run();
+function clearFilesJump() {
+  if (!filesKeyState.jump) return;
+  filesKeyState.jump = null;
+  showFilesJump();
 }
-// The key after a Shift+letter that waits (a capture listener: it comes first).
-// Typed on within the pause: a name. Esc, a click or another key: the command is dropped.
-function filesPendingKey(e) {
-  const p = filesKeyState.pending;
-  if (!p || (e.type === 'keydown' && isBareModifier(e.key))) return;
-  // Focus moving within the list keeps it; anywhere else drops it.
-  if (e.type === 'focusin' && e.target?.closest?.('#files-body')) return;
-  clearTimeout(p.timer);
-  filesKeyState.pending = null;
-  if (e.type !== 'keydown') return;
-  const now = e.timeStamp || performance.now();
-  const typing = e.key.length === 1 && e.key !== '/' && e.key !== '?' && !e.metaKey && !e.ctrlKey && !e.altKey;
-  // Its pause was over (the timer was late): the command stands, and this key does what it does.
-  if (now - p.at >= FILES_TYPEAHEAD_MS) return filesRunPending(p.command);
-  if (!(typing || e.key === 'Escape')) return;
-  e.preventDefault();
-  e.stopImmediatePropagation();
-  if (typing) filesTypeName(p.key + e.key, now, p.row);
+// The chip at the top of the list: kept through a re-draw of the same folder.
+function showFilesJump() {
+  const name = filesJumpName();
+  let chip = $('#files-jump');
+  if (!name) { chip?.parentElement?.remove(); return; }
+  if (!chip) {
+    const body = $('#files-body');
+    if (!body) return;
+    body.insertAdjacentHTML('beforebegin', `<div class="files-jump-pin"><div class="files-jump" id="files-jump" role="status" title="Esc clears"><span class="files-jump-k">Jump:</span> <span class="files-jump-q"></span></div></div>`);
+    chip = $('#files-jump');
+  }
+  chip.querySelector('.files-jump-q').textContent = name;
+}
+// A click anywhere, or the focus leaving the list (to the page, a field, a dialog or the window's edge), drops the name.
+function filesJumpLeave(e) {
+  if (!filesKeyState.jump) return;
+  if (e.type === 'focusout' && (!e.target?.closest?.('#files-body') || e.relatedTarget?.closest?.('#files-body'))) return;
+  clearFilesJump();
 }
 
 // Where the focus goes when a folder is drawn: what a change made or left next,
@@ -26542,14 +26547,14 @@ function filesFind(query) {
 // `g a`: the Files page's Artifacts (the project's, or the organization's).
 function goFilesArtifacts() {
   const page = $('#files-page');
-  filesKeyState.jump = 'artifacts';
+  filesKeyState.toArtifacts = true;
   if (page && !page.dataset.path && !page.dataset.view && $('#files-artifacts')) return jumpToFilesArtifacts();
   go(S.tab === 'orgfiles' ? orgFilesRoute() : filesRoute(filesProjectId(), '', ''));
 }
 function jumpToFilesArtifacts() {
   const section = $('#files-artifacts');
-  if (filesKeyState.jump !== 'artifacts' || !section?.dataset.loaded) return;
-  filesKeyState.jump = null;
+  if (!filesKeyState.toArtifacts || !section?.dataset.loaded) return;
+  filesKeyState.toArtifacts = null;
   if (section.hidden) return toast('No artifacts here yet');
   section.scrollIntoView({ block: 'start' });
   section.querySelector('.gallery-tile')?.focus({ focusVisible: true });
@@ -39117,14 +39122,14 @@ const HOST_COMMANDS = [
   { id: 'files.address', title: 'Type a path', key: 'g l', group: 'Files', available: () => isFilesTab() && !!$('#files-address'), run: () => editFilesAddress() },
   { id: 'files.newFile', title: 'New file', key: 'T', group: 'Files', available: () => isFilesTab() && !!$('#files-new-file'), run: () => $('#files-new-file')?.click() },
   { id: 'files.newFolder', title: 'New folder', key: 'F', group: 'Files', available: () => isFilesTab() && !!$('#files-new-folder'), run: () => $('#files-new-folder')?.click() },
-  // Upload opens its menu (Files · A folder), as its button does: in the page, so typing on can take it back.
+  // Upload opens its menu (Files · A folder), as its button does.
   { id: 'files.upload', title: 'Upload', key: 'U', group: 'Files', available: () => isFilesTab() && !!$('#files-upload'), run: () => openFilesUploadMenu(filesProjectId()) },
   { id: 'files.edit', title: 'Edit file', key: 'E', group: 'Files', available: () => (isFilesTab() || S.tab === 'offline') && !!$('#files-edit'), run: () => $('#files-edit')?.click() },
   { id: 'files.terminal', title: 'Terminal', key: 'ctrl+`', group: 'Files', available: () => isFilesTab() && !!$('#files-terminal'), run: () => $('#files-terminal')?.click() },
   // The Files keyboard (wiki features/project-files § Keyboard); the moves are in allCommands.
   { id: 'files.filter', title: 'Filter this folder', key: '/', group: 'Files', available: () => filesKeysHere() && !!filesListing(), run: () => openFilesFilter() },
   { id: 'files.artifacts', title: 'Artifacts', key: 'g a', group: 'Files', available: () => isFilesTab() && !!$('#files-page'), run: () => goFilesArtifacts() },
-  // Bookmark the row picked, else what is open (wiki planned/files-drive D8); ⇧B: a Shift command, so from the list it waits out a typed name.
+  // Bookmark the row picked, else what is open (wiki planned/files-drive D8); ⇧B: a Shift command (with a typed name showing, a B).
   { id: 'files.bookmark', title: 'Bookmark', key: 'B', group: 'Files', available: () => isFilesTab() && !!filesBookmarkTarget(),
     run: () => { const target = filesBookmarkTarget(); if (target) toggleFilesBookmark(filesProjectId(), target, !target.bookmarked); } },
   { id: 'files.open', title: 'Open', key: 'Enter', group: 'Files', palette: false, available: () => filesKeysHere() && !!filesFocusedRow(), run: () => filesFocusedRow()?.querySelector('.files-link')?.click() },
@@ -39136,9 +39141,11 @@ const HOST_COMMANDS = [
   { id: 'files.select', title: 'Select', key: 'shift+Space', group: 'Files', available: () => filesKeysHere() && S.filesNode?.kind === 'directory' && !!filesFocusedRow(),
     run: () => selectFilesRow(filesFocusedRow().dataset.name, { toggle: true }) },
   { id: 'files.selectAll', title: 'Select all', key: 'meta+a', group: 'Files', available: () => filesKeysHere() && S.filesNode?.kind === 'directory' && !!filesListing(), run: () => selectAllFiles() },
-  { id: 'files.deselect', title: 'Clear the selection', key: 'Escape', group: 'Files', available: () => filesKeysHere() && filesHasSelection(), run: () => clearFilesSelection() },
-  { id: 'files.clearFilter', title: 'Clear the filter', key: 'Escape', group: 'Files', available: () => filesKeysHere() && !filesHasSelection() && !!$('#files-filter'), run: () => closeFilesFilter() },
-  { id: 'files.leaveList', title: 'Leave the file list', key: 'Escape', group: 'Files', available: () => filesKeysHere() && !!filesFocusedRow() && !filesHasSelection() && !$('#files-filter'),
+  // Esc undoes one thing at a time: the typed name, the selection, the filter, then the list.
+  { id: 'files.clearName', title: 'Clear the typed name', key: 'Escape', group: 'Files', available: () => filesKeysHere() && !!filesJumpName(), run: () => clearFilesJump() },
+  { id: 'files.deselect', title: 'Clear the selection', key: 'Escape', group: 'Files', available: () => filesKeysHere() && !filesJumpName() && filesHasSelection(), run: () => clearFilesSelection() },
+  { id: 'files.clearFilter', title: 'Clear the filter', key: 'Escape', group: 'Files', available: () => filesKeysHere() && !filesJumpName() && !filesHasSelection() && !!$('#files-filter'), run: () => closeFilesFilter() },
+  { id: 'files.leaveList', title: 'Leave the file list', key: 'Escape', group: 'Files', available: () => filesKeysHere() && !!filesFocusedRow() && !filesJumpName() && !filesHasSelection() && !$('#files-filter'),
     run: () => document.activeElement?.blur() },
   { id: 'files.close', title: 'Back to the folder', key: 'Escape', group: 'Files', available: () => filesFileShown() && !!filesUpTarget(), run: () => filesGoUp() },
   // ⌘C ⌘X ⌘V ride the browser's own copy/cut/paste events (`native`): a keydown binding would swallow a paste of files.
@@ -39780,12 +39787,12 @@ function openHelp() {
       + row('u', 'Back to the list')],
     ['Projects', rows(group('Projects'))],
     // Files: the registry's keys (a rebinding shows), a move family or a pair to a row.
-    ['Files', `<p class="help-note">In the file list, letters jump to names. Esc or Tab leaves it.<br>From the list, Shift commands open after a short pause.</p>`
-      + row('a–z 0–9', 'Jump to a name', 'Shift+letter starts a command; mid-name it keeps typing') + row('↑ ↓ ← →', 'Move') + row('Home End', 'First, last') + row('PgUp PgDn', 'A screen up, down')
+    ['Files', `<p class="help-note">↓ goes into the file list. There, typing jumps to a name.</p>`
+      + row('a–z 0–9', 'Jump to a name', 'Stays until Esc; while shown, ⇧+letters and Space type') + row('↑ ↓ ← →', 'Move') + row('Home End', 'First, last') + row('PgUp PgDn', 'A screen up, down')
       + row('⇧ + move', 'Select as you go')
       + row(`${key('files.open')} / →`, 'Open') + row(`${key('files.up')} / ←`, 'Up a folder') + row(`${key('files.back')} ${key('files.forward')}`, 'Back / forward')
       + row(key('files.preview'), 'Preview') + row(key('files.select'), 'Select') + row(key('files.selectAll'), 'Select all')
-      + row('Esc', 'Clear the selection, then the filter, then leave the list · from a file, back to its folder')
+      + row('Esc', 'Clear the name, the selection, the filter, then leave the list · from a file, back to its folder')
       + row(key('files.filter'), 'Filter this folder') + row(key('files.address'), 'Type a path') + row(key('files.artifacts'), 'Artifacts')
       + row(`${key('files.copy')} ${key('files.cut')} ${key('files.paste')}`, 'Copy, cut, paste') + row(key('files.delete'), 'Delete') + row(key('files.rename'), 'Rename')
       + row(`${key('files.newFile')} ${key('files.newFolder')} ${key('files.upload')}`, 'New file, new folder, upload')

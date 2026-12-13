@@ -86,7 +86,7 @@ it('shows Recent on the Files root, bookmarks files and folders from the menu, t
     await shoot('bookmark-file-head');
   });
 
-  await step('a row’s right-click menu bookmarks a folder; ⇧B on a row bookmarks it after the type-ahead pause', async () => {
+  await step('a row’s right-click menu bookmarks a folder; ⇧B on a row bookmarks it', async () => {
     await page.locator('.files-crumb', { hasText: /^site$/ }).click();
     const docs = page.locator('.files-row[data-name="docs"]');
     await docs.waitFor();
@@ -95,7 +95,7 @@ it('shows Recent on the Files root, bookmarks files and folders from the menu, t
     expect(await item.locator('kbd').innerText()).toMatch(/^(?:⇧\s*)?B$/);
     await item.click();
     await docs.locator('.bookmark-mark').waitFor();
-    // ⇧B from the list waits out a typed name, then acts on the selection, else the focused row.
+    // ⇧B from the list (no name typed) acts at once on the selection, else the focused row.
     await page.evaluate(() => document.querySelectorAll('.files-row.selected').length);
     await page.locator('.files-row[data-name="README.md"] .files-link').focus();
     await page.keyboard.press('Escape');
