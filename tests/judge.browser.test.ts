@@ -272,14 +272,21 @@ describe('the Authorizer in the Task store', () => {
     expect(await own.locator('#tf-save-avatar').count()).toBe(0);
     // (This gateway has no authorization service, so no level is stored: only its vault shows.)
     expect(await own.locator('.tf-judge-can').textContent()).toMatch(/with every vault credential$/);
+    // Saving writes the task, then leaves its form like Back. Wait for that before opening
+    // the form again: a reload made before it lands is overtaken by it, onto the project page.
+    const formUrl = page.url();
+    const save = async () => {
+      await page.keyboard.press('ControlOrMeta+Enter');
+      await expect.poll(() => page.url()).not.toBe(formUrl);
+    };
     await own.locator('.tf-judge-duties label', { hasText: 'Approves requests' }).locator('input').check();
-    await page.keyboard.press('ControlOrMeta+Enter');
+    await save();
     await expect.poll(async () => (await store.getTask(avatar.id))?.params.judge).toEqual({ approves: true });
     // Approving now, it names itself the Authorizer in Task defaults, and nothing else.
     expect(await store.getSettings(plant.id, '__common__')).toEqual({ authorizer: [`avatar:${avatar.id}`] });
     // Switched off again, Task defaults stop naming it.
     const approving = async (on: boolean) => {
-      await page.reload();
+      await page.goto(formUrl);
       const box = page.locator('#tf-page:not([aria-busy]) .tf-judge-duties label', { hasText: 'Approves requests' }).locator('input:not([aria-busy])');
       // The form may render once more after it loads, detaching the box mid-click: set it until it holds.
       await expect.poll(async () => {
@@ -287,7 +294,7 @@ describe('the Authorizer in the Task store', () => {
         return box.isChecked({ timeout: 2000 }).catch(() => !on);
       }, { timeout: 15_000 }).toBe(on);
       await page.locator('#tf-page:not([aria-busy]) #tf-queue').focus();
-      await page.keyboard.press('ControlOrMeta+Enter');
+      await save();
     };
     await approving(false);
     await expect.poll(async () => (await store.getTask(avatar.id))?.params.judge).toEqual({ approves: false });
