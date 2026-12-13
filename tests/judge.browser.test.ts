@@ -16,6 +16,7 @@ import { CredentialBroker } from '../src/autonomy/broker.js';
 import { Vault } from '../src/autonomy/vault.js';
 import { seedProfiles } from '../src/agent/profiles.js';
 import { removeJudge } from '../src/platform/judge.js';
+import { forgetJudgeAsAuthorizer } from '../src/platform/task-authorizer-migration.js';
 import type { Project } from '../src/domain/types.js';
 
 /**
@@ -105,7 +106,8 @@ describe('the Authorizer in the Task store', () => {
     const avatar = (await judgeOf(factory.id))!;
     expect(avatar.title).toBe(TITLE);
     expect(avatar.params).toMatchObject({ draft: true, judge: { approves: true }, avatar: { callableBy: ['@project'], roles: ['confirm'] } });
-    expect(await store.getSettings(factory.id, '__common__')).toBeUndefined();
+    // It names itself the Authorizer in Task defaults (features/task-authorizer) and writes nothing else there.
+    expect(await store.getSettings(factory.id, '__common__')).toEqual({ authorizer: [`avatar:${avatar.id}`] });
     if (shots) { await page.waitForTimeout(500); await row.screenshot({ path: path.join(shots, 'store-row-installed.png') }); }
     // Never recommended: an Authorizer is at your own risk.
     await page.goto(`${base}/personal/plant`);
@@ -178,7 +180,7 @@ describe('the Authorizer in the Task store', () => {
   it('its form asks where first: Whole organization moves it to the CEO project, A specific project shows the picker', async () => {
     // Plant's and the organization's were installed above; start over in Plant.
     for (const task of [await judgeOf(plant.id), await judgeOf((await store.organizationCoordinatorProject('org_personal'))!.id)])
-      if (task) { await removeJudge(store, task.projectId, task.id); await store.deleteTask(task.id); }
+      if (task) { await removeJudge(store, task.projectId, task.id); await forgetJudgeAsAuthorizer(store, task); await store.deleteTask(task.id); }
     const { page, errors } = await open('/personal/plant/store/avatar');
     const form = page.locator('#tf-page:not([aria-busy])');
     await form.waitFor();
@@ -258,7 +260,8 @@ describe('the Authorizer in the Task store', () => {
     expect(avatar.params).toMatchObject({ draft: true, judge: { approves: false } });
     expect(avatar.params.avatar).toEqual({ callableBy: ['@project'], roles: ['confirm'] });
     expect((avatar.params._authorization as any).capabilities).toContain('use-credential:*');
-    expect(await store.getSettings(plant.id, '__common__')).toBeUndefined();
+    // Not approving, it does not name itself the Authorizer: Task defaults stay empty.
+    expect((await store.getSettings(plant.id, '__common__')) ?? {}).toEqual({});
 
     // Installing again opens the one it has, whose form switches what it does.
     await page.goto(`${base}/personal/plant/store/avatar`);
@@ -272,7 +275,20 @@ describe('the Authorizer in the Task store', () => {
     await own.locator('.tf-judge-duties label', { hasText: 'Approves requests' }).locator('input').check();
     await page.keyboard.press('ControlOrMeta+Enter');
     await expect.poll(async () => (await store.getTask(avatar.id))?.params.judge).toEqual({ approves: true });
-    expect(await store.getSettings(plant.id, '__common__')).toBeUndefined();
+    // Approving now, it names itself the Authorizer in Task defaults, and nothing else.
+    expect(await store.getSettings(plant.id, '__common__')).toEqual({ authorizer: [`avatar:${avatar.id}`] });
+    // Switched off again, Task defaults stop naming it.
+    const approving = async (on: boolean) => {
+      await page.reload();
+      const box = page.locator('#tf-page:not([aria-busy]) .tf-judge-duties label', { hasText: 'Approves requests' }).locator('input');
+      await (on ? box.check() : box.uncheck());
+      await page.keyboard.press('ControlOrMeta+Enter');
+    };
+    await approving(false);
+    await expect.poll(async () => (await store.getTask(avatar.id))?.params.judge).toEqual({ approves: false });
+    await expect.poll(async () => (await store.getSettings(plant.id, '__common__')) ?? {}).toEqual({});
+    await approving(true);
+    await expect.poll(async () => (await store.getSettings(plant.id, '__common__'))?.authorizer).toEqual([`avatar:${avatar.id}`]);
     // Its vault stays every credential through the form.
     expect(((await store.getTask(avatar.id))!.params._authorization as any).capabilities).toContain('use-credential:*');
     expect(errors).toEqual([]);

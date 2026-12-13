@@ -3517,6 +3517,14 @@ export class KarmaxApi {
       await adoptJudgeAsAuthorizer(this.deps.store, judge.task).catch(() => undefined);
   }
 
+  /** After an edit of the project's Authorizer: named in Task defaults while it approves, not once it stops. */
+  private async syncJudgeAuthorizer(projectId: string, taskId: string): Promise<void> {
+    const judge = await projectJudge(this.deps.store, projectId);
+    if (judge?.task.id !== taskId) return;
+    if (judge.active && judge.duties.approves) await adoptJudgeAsAuthorizer(this.deps.store, judge.task).catch(() => undefined);
+    else if (!judge.duties.approves) await forgetJudgeAsAuthorizer(this.deps.store, judge.task).catch(() => undefined);
+  }
+
   /** GET /api/tasks/:id/delegation: whether the task acts for a person now,
    * and whether the caller may revoke that (the console shows Revoke only then). */
   async taskDelegationState(token: string, taskId: string): Promise<{ active: boolean; revocable: boolean }> {
@@ -6324,8 +6332,11 @@ export class KarmaxApi {
       if (naming.title !== task.title || naming.manual !== (task.titleManual !== false))
         (await this.deps.store.setTaskTitle(taskId, naming.title, naming.manual));
     };
-    // No longer the project's Authorizer: its routes go back as they were.
-    if (wasJudge && !duties) (await removeJudge(this.deps.store, task.projectId, taskId));
+    // No longer the project's Authorizer: its routes go back as they were, and Task defaults stop naming it.
+    if (wasJudge && !duties) {
+      (await removeJudge(this.deps.store, task.projectId, taskId));
+      await forgetJudgeAsAuthorizer(this.deps.store, task).catch(() => undefined);
+    }
     // A cron/recurring trigger forces the series flag on (mirrors createTask).
     if (forcesRepeatable(normalizeTriggers(base))) base.repeatable = true;
     // A repeatable series stays a series when saved: persist, then arm it if it
@@ -6346,8 +6357,9 @@ export class KarmaxApi {
     if (duties && !keepsLegacy && (!wasJudge || wasJudge.legacy)) {
       const saved = (await this.deps.store.getTask(taskId))!;
       (await recordJudge(this.deps.store, task.projectId, saved, !!wasJudge?.legacy || (mayRoute && judgeAuthorized(saved))));
-      await this.adoptActiveJudge(task.projectId, taskId);
     }
+    // Approving, it names itself the Authorizer in Task defaults; switched to not approving, it stops (features/task-authorizer).
+    if (duties) await this.syncJudgeAuthorizer(task.projectId, taskId);
     return (await this.deps.store.getTask(taskId))!;
   }
 
