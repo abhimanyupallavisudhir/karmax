@@ -3515,7 +3515,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         // Waiting for room (a full provider, every machine in use): the next
         // attempt carries the same group on. Cancelled (the task was stopped),
         // it stopped; anything else, running out of time too, failed.
-        await finishSetupLog(store, args.taskId, setup, { error, waits: waitsForRoom(error),
+        await finishSetupLog(store, args.taskId, setup, { error, waits: waitsForRoom(error), room: capacityCause(error)?.message,
           stopped: Boolean(ctx?.cancellationSignal?.aborted) && !clock.expired });
         const expired = clock.expired;
         if (expired) throw ApplicationFailure.create({ message: expired.message, type: 'world-infra', nonRetryable: false, cause: expired });

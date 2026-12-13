@@ -1,4 +1,4 @@
-import { setupPhase } from './setup-log.js';
+import { setupWait } from './setup-log.js';
 import { WorldBusy } from './shared-coordination.js';
 import { reportError } from '../platform/error-reports.js';
 import { branchUnpublished, checkpointStale } from './checkpoint-staleness.js';
@@ -169,7 +169,7 @@ export class RunnerPoolService {
       const ended = !wait;
       shown = wait;
       // A setup under way says so in its own steps too (setup-log.ts).
-      if (wait) await setupPhase('pick', 'Picking a computer', `Waiting for a machine: ${wait.detail}`);
+      if (wait) await setupWait('pick', 'Picking a computer', `Waiting for a machine: ${wait.detail}`);
       await this.store.appendEvent({ type: MACHINE_WAIT_EVENT, taskId: input.taskId, ts: Date.now(),
         payload: { projectId: input.project.id, waiting: !ended,
           ...(wait ? { provider: wait.provider, ahead: wait.ahead, detail: wait.detail, runnerPoolId: wait.runnerPoolId } : {}) } }).catch(() => undefined);

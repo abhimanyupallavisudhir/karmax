@@ -2182,6 +2182,7 @@ textarea.ask-input { resize: vertical; min-height: 4.5em; }
 .setup-fold.failed > .fold-head .fold-label { color: var(--danger); }
 .setup-fold .fold-preview code, .setup-phase code { font: var(--fs-12)/1.3 var(--font-mono); padding: 0 4px; border-radius: 4px; background: var(--surface-2); }
 .setup-fold .presence-dot { display: inline-block; background: var(--accent); animation: pulse 1.4s ease-in-out infinite; }
+.setup-fold .presence-dot.waiting { background: var(--working); animation: none; }
 .setup-fold > .fold-body { gap: 2px; }
 .setup-phase { display: flex; gap: 8px; width: min(92%, 760px); color: var(--ink-2); font-size: var(--fs-13); line-height: 1.5; }
 .setup-mark { width: 14px; flex: none; text-align: center; color: var(--merged); font-size: var(--fs-12); }

@@ -17110,6 +17110,8 @@ function setupGroupHtml(run, v) {
   // A failed run is named by what ended it; a finished one by the first thing that failed on the way.
   const named = (state === 'failed' ? failed.at(-1) : failed[0])?.activity;
   const current = run.phases.findLast((entry) => !setupEnded(entry.activity.phase))?.activity;
+  // Waiting for room (a full provider, a queue), not working: no pulse.
+  const waits = state === 'live' && !!current?.waiting;
   const span = run.endTs > Number(run.ts) && state !== 'live' ? foldDuration(run.ts, run.endTs) : '';
   const labels = {
     live: restore ? 'Restoring computer' : 'Setting up computer',
@@ -17126,7 +17128,7 @@ function setupGroupHtml(run, v) {
     live: 'What tavya is doing to get the agent a computer',
     interrupted: 'This attempt stopped without saying how; a later one took over',
   };
-  const icon = { live: '<span class="presence-dot"></span>', done: '✓', warn: '!', failed: '!', stopped: '–', interrupted: '–' }[state];
+  const icon = { live: `<span class="presence-dot${waits ? ' waiting' : ''}"></span>`, done: '✓', warn: '!', failed: '!', stopped: '–', interrupted: '–' }[state];
   const key = `setup:${run.group}`;
   const owns = setupOwnsError(run, v);
   const opened = S.conversationFolds?.[`${v.taskId}/${run.conversationRole}`]?.[key];
@@ -17140,7 +17142,7 @@ function setupGroupHtml(run, v) {
     const took = ended && Number(entry.endTs) > Number(entry.ts) ? foldDuration(entry.ts, entry.endTs) : '';
     const output = a.phase === 'failed' ? setupOutput(a) : '';
     const detail = setupCause(a);
-    return `<div class="setup-phase ${esc(a.phase)}"><span class="setup-mark" aria-hidden="true">${mark || '<span class="presence-dot"></span>'}</span><div class="setup-phase-body"><div class="setup-phase-head"><span class="setup-what">${setupWhatHtml(a)}</span>${detail ? `<span class="setup-detail" title="${esc(detail)}">${esc(detail)}</span>` : ''}${took ? `<span class="setup-took">${esc(took)}</span>` : ''}</div>${output ? `<details class="activity-detail setup-output"><summary>Output</summary><pre>${esc(output)}</pre></details>` : ''}</div></div>`;
+    return `<div class="setup-phase ${esc(a.phase)}"><span class="setup-mark" aria-hidden="true">${mark || `<span class="presence-dot${a.waiting ? ' waiting' : ''}"></span>`}</span><div class="setup-phase-body"><div class="setup-phase-head"><span class="setup-what">${setupWhatHtml(a)}</span>${detail ? `<span class="setup-detail" title="${esc(detail)}">${esc(detail)}</span>` : ''}${took ? `<span class="setup-took">${esc(took)}</span>` : ''}</div>${output ? `<details class="activity-detail setup-output"><summary>Output</summary><pre>${esc(output)}</pre></details>` : ''}</div></div>`;
   }).join('');
   return `<details class="conv-fold setup-fold ${state}" data-fold="${esc(key)}" data-drawn-open="${open ? '1' : '0'}"${open ? ' open' : ''}>${head}<div class="fold-body">${rows}${owns ? setupFixesHtml(v) : ''}</div></details>`;
 }
@@ -18883,7 +18885,7 @@ function wireExplainMessages(v) {
 function conversationPresence(v, t) {
   // Its computer being made or restored: the phase under way, not "Starting agent".
   const setup = t.role === 'do' || t.shared ? liveSetup(v) : null;
-  if (setup) return { label: liveSetupText(setup), tone: 'working' };
+  if (setup) return { label: liveSetupText(setup), tone: setup.phase?.waiting ? 'waiting' : 'working' };
   if (t.shared) {
     const working = workingAgents(v), running = working[0];
     // Several at once: "Agent, Agent 1 working".

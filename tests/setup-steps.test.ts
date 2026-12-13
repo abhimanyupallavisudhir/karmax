@@ -27,7 +27,8 @@ import { ProviderCapacityFull } from '../src/agent/limits.js';
 import { legacyRevision } from './helpers/legacy-resources.js';
 import { storeBackends } from './helpers/store-backends.js';
 import {
-  SETUP_OUTPUT_LINES, SETUP_ROLE, SetupLog, failureLine, finishSetupLog, openSetupLog, outputTail, setupCommand, setupPhase, withSetupLog,
+  SETUP_OUTPUT_LINES, SETUP_ROLE, SetupLog, failureLine, finishSetupLog, machineWaitLine, openSetupLog, outputTail, setupCommand, setupPhase,
+  setupWait, withSetupLog,
 } from '../src/world/setup-log.js';
 
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -146,6 +147,71 @@ describe('the setup log', () => {
       { error: new ProviderCapacityFull('full'), waits: true });
     const restore = await openSetupLog(store, 't1', 'restore', deps);
     expect(runs.map((run) => run.turnId)).not.toContain(restore.turnId);
+  });
+});
+
+describe('a setup that waits for room', () => {
+  // pramana #231 (2026-12-13): "Any" found nothing within its max price with
+  // room, and the conversation said "Picking a computer", spinning, for as
+  // long as it waited; why was only in a tooltip.
+  const ROUTED = "Every computer this task can use at up to $0.357/h is full (Hetzner (tavya's): 872 of its 1024 GB of disk taken). "
+    + "Waiting for one to free up, or run on Google Cloud (tavya's) at $0.547/h.";
+
+  async function log() {
+    const store = await Store.create(':memory:');
+    cleanups.push(() => store.close());
+    const written: any[] = [];
+    const deps = { record: async (payload: Record<string, unknown>) => { written.push(payload); } };
+    const open = () => openSetupLog(store, 't1', 'setup', deps);
+    const latest = (id: string) => written.filter((step) => step.id === id).at(-1);
+    return { store, written, open, latest };
+  }
+
+  it('says why in the words of a wait for a runner, the first sentence of the refusal', () => {
+    expect(machineWaitLine(ROUTED)).toBe("Waiting for a machine: Every computer this task can use at up to $0.357/h is full "
+      + "(Hetzner (tavya's): 872 of its 1024 GB of disk taken).");
+    expect(machineWaitLine('Every computer this task can use is full (E2B: all 20 in use).'))
+      .toBe('Waiting for a machine: Every computer this task can use is full (E2B: all 20 in use).');
+    expect(machineWaitLine('')).toBe('Waiting for a machine');
+  });
+
+  it('marks its phase waiting, not under way, until the next attempt picks again', async () => {
+    const t = await log();
+    const first = await t.open();
+    await first.begin();
+    await first.phase('pick', 'Picking a computer');
+    await finishSetupLog(t.store, 't1', first, { error: new ProviderCapacityFull(ROUTED), waits: true, room: ROUTED });
+    expect(t.latest('1-pick')).toMatchObject({ phase: 'updated', title: 'Picking a computer', waiting: true,
+      detail: machineWaitLine(ROUTED) });
+    // Waiting again for the same reason writes nothing more.
+    const again = await t.open();
+    await again.begin();
+    const count = t.written.length;
+    await finishSetupLog(t.store, 't1', again, { error: new ProviderCapacityFull(ROUTED), waits: true, room: ROUTED });
+    expect(t.written).toHaveLength(count);
+    // Picked: under way again, at once, and no longer waiting.
+    const picked = await t.open();
+    await picked.begin();
+    await picked.phase('pick', 'Picking a computer', 'Google Cloud · 8 CPU · 8 GB · 250 GB disk · $0.55/h');
+    expect(t.latest('1-pick')).toMatchObject({ phase: 'updated', waiting: false, detail: 'Google Cloud · 8 CPU · 8 GB · 250 GB disk · $0.55/h' });
+    await picked.phase('start', 'Starting the computer');
+    expect(t.latest('1-pick')).toMatchObject({ phase: 'completed' });
+  });
+
+  it('keeps the line of a wait for a runner, and picks again when the refusal came at a machine\'s start', async () => {
+    const t = await log();
+    const queued = await t.open();
+    await queued.begin();
+    await withSetupLog(queued, () => setupWait('pick', 'Picking a computer', 'Waiting for a machine: All 20 machines of Hetzner are in use. · 2 ahead'));
+    await finishSetupLog(t.store, 't1', queued, { error: new ProviderCapacityFull('All 20 machines of Hetzner are in use.'), waits: true });
+    expect(t.latest('1-pick')).toMatchObject({ waiting: true, detail: 'Waiting for a machine: All 20 machines of Hetzner are in use. · 2 ahead' });
+    // A provider refused the machine as it started: that phase failed (uncounted), and it waits to pick one again.
+    const started = await t.open();
+    await started.begin();
+    await started.phase('start', 'Starting the computer');
+    await started.failPhase({ cause: 'Hetzner: the CPU limit is full' }, { counted: false });
+    await finishSetupLog(t.store, 't1', started, { error: new ProviderCapacityFull('Hetzner: the CPU limit is full'), waits: true });
+    expect(t.latest('3-pick')).toMatchObject({ title: 'Picking a computer', waiting: true, detail: 'Waiting for a machine: Hetzner: the CPU limit is full' });
   });
 });
 

@@ -52,7 +52,9 @@ export interface SetupLogDeps {
 
 export interface SetupFailure { cause: string; output?: string }
 
-interface Phase { id: string; key: string; title: string; kind: 'status' | 'command'; detail?: string }
+interface Phase { id: string; key: string; title: string; kind: 'status' | 'command'; detail?: string;
+  /** It waits for room, not works: the console shows no spinner (`SetupLog.wait`). */
+  waiting?: boolean }
 
 const ANSI = /\u001b\[[0-9;?]*[ -/]*[@-~]|\u001b\][^\u0007]*(?:\u0007|\u001b\\)/g;
 
@@ -175,7 +177,8 @@ export class SetupLog {
     const open = this.current;
     if (!open) return;
     this.current = undefined;
-    await this.write({ id: open.id, kind: open.kind, phase, title: open.title, ...(detail ?? open.detail ? { detail: detail ?? open.detail } : {}) });
+    await this.write({ id: open.id, kind: open.kind, phase, title: open.title, ...(detail ?? open.detail ? { detail: detail ?? open.detail } : {}),
+      ...(open.waiting ? { waiting: false } : {}) });
   }
 
   /** The next phase starts; the one before it is done. A phase already under
@@ -196,10 +199,28 @@ export class SetupLog {
   async progress(detail: string, force = false): Promise<void> {
     const open = this.current;
     if (!open || this.finished) return;
+    // Under way again after a wait: said at once.
+    const waited = !!open.waiting;
+    open.waiting = false;
     open.detail = detail;
-    if (!force && this.now() - this.lastProgress < SETUP_PROGRESS_MS) return;
+    if (!force && !waited && this.now() - this.lastProgress < SETUP_PROGRESS_MS) return;
     this.lastProgress = this.now();
-    await this.write({ id: open.id, kind: open.kind, phase: 'updated', title: open.title, detail });
+    await this.write({ id: open.id, kind: open.kind, phase: 'updated', title: open.title, detail, ...(waited ? { waiting: false } : {}) });
+  }
+
+  /** The phase `key` (opened if another is under way) waits for room — a
+   * full provider, a queue for a machine — and says why (`detail`), marked
+   * `waiting` so it does not read as work under way (pramana #231,
+   * 2026-12-13: "Picking a computer" spun for as long as it waited). */
+  async wait(key: string, title: string, detail: string): Promise<void> {
+    if (this.finished || !this.begun) return;
+    if (this.current?.key !== key) await this.phase(key, title);
+    const open = this.current;
+    if (!open || open.waiting && open.detail === detail) return;
+    open.detail = detail;
+    open.waiting = true;
+    this.lastProgress = this.now();
+    await this.write({ id: open.id, kind: open.kind, phase: 'updated', title: open.title, detail, waiting: true });
   }
 
   /** The current phase failed, and setup goes on without it (a setup command
@@ -254,6 +275,10 @@ export class SetupLog {
 
   /** The phase under way, by its key. */
   get phaseKey(): string | undefined { return this.current?.key; }
+  /** The phase under way, by its title. */
+  get phaseTitle(): string | undefined { return this.current?.title; }
+  /** Whether the phase under way waits for room (`wait`). */
+  get phaseWaiting(): boolean { return !!this.current?.waiting; }
 
   /** Every write so far is recorded. */
   settled(): Promise<unknown> { return this.writes; }
@@ -279,6 +304,10 @@ export function currentSetupLog(): SetupLog | undefined { return ambient.getStor
 /** The setup under way moves to its next phase (nothing outside a setup). */
 export async function setupPhase(key: string, title: string, detail?: string): Promise<void> {
   await ambient.getStore()?.phase(key, title, detail);
+}
+/** The setup's phase `key` waits for room, saying why (SetupLog.wait). */
+export async function setupWait(key: string, title: string, detail: string): Promise<void> {
+  await ambient.getStore()?.wait(key, title, detail);
 }
 /** How far the setup's current phase has got. */
 export async function setupProgress(detail: string): Promise<void> {
@@ -321,12 +350,29 @@ export async function openSetupLog(store: SetupStore, taskId: string, run: Setup
   return new SetupLog(deps, run, suspended);
 }
 
-/** How a run ends: done; stopped to wait for room (`waits`), carried on by
- * the next; stopped by a person (`stopped`); or failed with `error`. */
+/** "Waiting for a machine: <why>", the way a wait for a runner lease says it
+ * (runners.ts): the first sentence of the refusal that made it wait — "Every
+ * computer this task can use at up to $0.357/h is full (Hetzner (tavya's):
+ * 872 of its 1024 GB of disk taken)." —, not what to do about it (the wait's
+ * notice offers that). */
+export function machineWaitLine(refusal: string): string {
+  const said = String(refusal ?? '').replace(/\s+/g, ' ').trim();
+  const first = said.split(/(?<=[.!?])\s+(?=[A-Z])/)[0] ?? '';
+  return short(first ? `Waiting for a machine: ${first}` : 'Waiting for a machine');
+}
+
+/** How a run ends: done; stopped to wait for room (`waits`, with the refusal
+ * `room` that made it wait), carried on by the next; stopped by a person
+ * (`stopped`); or failed with `error`. */
 export async function finishSetupLog(store: SetupStore, taskId: string, log: SetupLog,
-  outcome: { error?: unknown; waits?: boolean; stopped?: boolean } = {}): Promise<void> {
+  outcome: { error?: unknown; waits?: boolean; room?: string; stopped?: boolean } = {}): Promise<void> {
   try {
     if (outcome.error !== undefined && outcome.waits && !outcome.stopped) {
+      // Its phase says why it waits, unless it already does (a runner queue's
+      // place, runners.ts); none open (a machine refused at its start failed
+      // that phase), picking one again is what it waits to do.
+      if (!log.phaseWaiting) await log.wait(log.phaseKey ?? 'pick', log.phaseTitle ?? 'Picking a computer', machineWaitLine(outcome.room
+        ?? (outcome.error instanceof Error ? outcome.error.message : String(outcome.error))));
       const kept = await log.suspend();
       if (kept) { await store.kvSet(suspendedKey(taskId), JSON.stringify(kept)); return; }
     }
