@@ -42,7 +42,7 @@ import {
   participantLabel, participantRole, reviewerKey, selectorAgent,
 } from '../domain/participants.js';
 import { resetAtFromHint } from '../agent/limits.js';
-import { innermostMessage } from '../domain/failure-text.js';
+import { describeFailure, innermostMessage } from '../domain/failure-text.js';
 import { coordinatorSetting, coordinatorCheckIn, coordinatorRetryMinutes, wakeIntervalText } from '../domain/coordinator.js';
 import { isCapacityFailure, isInfraFailure, limitFailureClassification, providerOutage, providerOutageGiveUp, jitteredWait, CAPACITY_WAIT_MS, CAPACITY_WAIT_LIMIT_MS, INFRA_BACKOFF_MS, PROVIDER_WAIT_MS, PROVIDER_RECOVERED_MS, PROVIDER_UNAVAILABLE, WORLD_WAIT_MS, WORLD_WAIT_LIMIT_MS, DISK_MOVE_WAIT_MS, DISK_MOVE_WAITS, MOVING_TO_BIGGER_COMPUTER } from './failures.js';
 import {
@@ -384,6 +384,14 @@ const DEFAULT_SUBTASK_NAG_MS = 60_000;
 /** A Review asks the agent that created its task while that task works, and a
  * fork of it reviews once it no longer does (ConfirmLayer.live). */
 const LIVE_CREATOR_REVIEW = 'software-dev-live-creator-review-v1';
+/** A question that names no one, on a task an agent created, is that agent's
+ * to answer before any person's: a Responder's own question included, which
+ * went to the person behind it (#1391). */
+const ASK_CREATOR_AGENT = 'software-dev-ask-creator-agent-v1';
+/** An agent waiting for the answer to its question wakes on any message to it,
+ * whoever's pause holds the stage meanwhile: a Responder's or Reviewer's own
+ * pause no longer hides it (#1391: two answers sat unread for 46 h). */
+const ASKER_WAKES = 'software-dev-asker-wakes-v1';
 /** How often such a Review checks that its reviewer task still works, and
  * that its request reached it. */
 const LIVE_REVIEW_CHECK_MS = 5 * 60_000;
@@ -611,6 +619,12 @@ const AGENT_PAIR_CAP = 20;
 const LANDING_ROUNDS = 3;
 /** A called-in agent's session carried to another login, as the main agent's is. */
 const PARTICIPANT_CARRY_SESSION = 'software-dev-participant-carry-session-v1';
+/** An agent queued by something that arrives while another agent works (a
+ * person's message, a parent's answer, a pull request notice, the end of its
+ * own pause) is saved in the view at once, so the page shows it called
+ * ("runs when the current turn ends") instead of idle until that turn ends
+ * (pramana#231: the queue was right, the page said nothing). */
+const CALLED_AGENT_SHOWN = 'software-dev-called-agent-shown-v1';
 /** A Reviewer's or Responder's pauses inside one stage turn, at most. */
 const STAGE_PAUSE_RESUMES = 20;
 /** What the agent is told when its turn asked nothing while its work is open. */
@@ -1607,6 +1621,9 @@ async function softwareDevImpl(
     }
     return keys;
   };
+  /** What people call agent `key` now: the main agent is "Agent 0" once the
+   * task lists an Agent 1 (participants.ts mainAgentLabel). */
+  const agentLabel = (key: string): string => participantLabel(key, participantKeys());
   /** The harness selection an agent runs with (its authority is the activity's). */
   const participantSpec = (key: string): (Partial<AgentSpec> & { prompt?: string }) | undefined => {
     if (key === 'responder') return liveResponder?.kind === 'agent' ? liveResponder : undefined;
@@ -1884,7 +1901,7 @@ async function softwareDevImpl(
         : line.turn?.state === 'running' ? 'running' : line.turn || line.wait || line.busy ? 'waiting' : undefined;
       const lineWait = line?.wait ? { ...line.wait, participant: key } : undefined;
       return {
-        key, label: participantLabel(key), role: participantRole(key),
+        key, label: agentLabel(key), role: participantRole(key),
         ...(Object.keys(harness).length ? { spec: harness } : {}),
         state: lineState ?? state,
         messages: authored.get(key) ?? 0,
@@ -2467,12 +2484,14 @@ async function softwareDevImpl(
             reviewedHeads = undefined;
             return 'do';
           }
+          // Undecided because a message sent the work back meanwhile: straight to the agent, not via a person's step.
+          if (!decision && answerFirst() && multiAgent && patched(ASKER_WAKES)) return 'do';
         }
         if (patched('human-confirm-waiting-status-v1')) status = 'waiting';
         waitingFor = {
           kind: 'human',
           ...(undecided !== undefined ? { summary: REVIEWER_UNDECIDED, detail: undecided.trim() || `${REVIEWER_UNDECIDED}.` }
-            : revisionBound ? { detail: `${participantLabel(reviewer)} asked for changes ${automatedRevisions[reviewer]} times in a row. Confirm, or send guidance.` }
+            : revisionBound ? { detail: `${agentLabel(reviewer)} asked for changes ${automatedRevisions[reviewer]} times in a row. Confirm, or send guidance.` }
             : gateDetail ? { detail: gateDetail } : {}),
           audience: layer.kind === 'human' && layer.audience?.length ? layer.audience : ['@creator'],
         };
@@ -2614,7 +2633,7 @@ async function softwareDevImpl(
       const key = selectorAgent(selector);
       if (!key || key === from) return true;
       const pair = [from, key].sort().join('|');
-      if ((pairCounts[pair] ?? 0) >= AGENT_PAIR_CAP) { refused.push(participantLabel(key)); return false; }
+      if ((pairCounts[pair] ?? 0) >= AGENT_PAIR_CAP) { refused.push(agentLabel(key)); return false; }
       pairCounts[pair] = (pairCounts[pair] ?? 0) + 1;
       return true;
     });
@@ -2635,6 +2654,22 @@ async function softwareDevImpl(
       queueAgents([key], runningParticipant);
     }
   };
+  /** Save the view after something that arrived on its own queued an agent
+   * (CALLED_AGENT_SHOWN): the page reads the saved view, which otherwise
+   * keeps saying idle until the turn in progress ends. Turn ends publish
+   * already. A failed save is not this call's to report: the next one
+   * carries the same state. */
+  const showQueued = (before: readonly string[]): void => {
+    if (agentQueue.length === before.length && agentQueue.every((key, i) => key === before[i])) return;
+    if (!patched(CALLED_AGENT_SHOWN)) return;
+    void publish().catch(() => undefined);
+  };
+  /** callAgents for a signal: whoever it calls shows as queued now. */
+  const callAgentsShown = (m: Message): void => {
+    const before = agentQueue;
+    callAgents(m);
+    showQueued(before);
+  };
   setHandler(followUpSignal, (m, role) => {
     if (multiAgent && role !== 'merge' && role !== 'resolve') {
       // A follow-up addressed by role (the pre-1.27 API) calls that agent.
@@ -2653,7 +2688,7 @@ async function softwareDevImpl(
         const said: Message = { ...message, ts: message.ts || Date.now() };
         msgs.push(said);
         capAgentPairs(said);
-        callAgents(said);
+        callAgentsShown(said);
       });
       if (forMain && responsiveHumanHold && humanPauseActive)
         humanPauseWake = { kind: 'followUp', role: MAIN_AGENT };
@@ -2930,7 +2965,7 @@ async function softwareDevImpl(
         if (resp.text) whenLoaded(() => {
           const answer: Message = { id: `p-${msgs.length}`, role: 'user', text: resp.text!, ts: Date.now(), to: [agentSelector(asker)] };
           msgs.push(answer);
-          callAgents(answer);
+          callAgentsShown(answer);
         });
         return;
       }
@@ -2990,7 +3025,7 @@ async function softwareDevImpl(
     whenLoaded(() => {
       const notice: Message = { id: `pr-${msgs.length}`, role: 'user', text: said, ts: Date.now(), ...(by ? { to: [agentSelector(by)] } : {}) };
       msgs.push(notice);
-      if (by) callAgents(notice);
+      if (by) callAgentsShown(notice);
     });
   });
   // This task is a pull request (v1.30): its agent opened it again at `head`.
@@ -4512,15 +4547,18 @@ async function softwareDevImpl(
     if (multiAgent && reviewer) {
       // The Reviewer reads the conversation and says what it thinks; its verdict
       // is the structured decision. "Revise" is its message to the main agent.
+      const reviewFrom = msgs.length;
       let turn = await participantTurn(reviewer);
       // A Reviewer that pauses — for a long test run, a set time, or an
       // answer — is resumed for its verdict when that ends; Review waits for
       // it (PARTICIPANT_WAITS). Reviewers had skipped long reruns before.
       const reviewing = stage;
+      // A message to the main agent meanwhile sends the work back to it, as at any Review step (ASKER_WAKES).
+      const sentBack = () => mainUnreadSince(reviewFrom) && patched(ASKER_WAKES);
       for (let resumes = 0; turn?.wait && !turn.confirmDecision && !cancelled && resumes < STAGE_PAUSE_RESUMES
-        && patched(PARTICIPANT_WAITS); resumes++) {
+        && !sentBack() && patched(PARTICIPANT_WAITS); resumes++) {
         const note = await stagePause(reviewer, turn, () => confirmed || stage !== reviewing);
-        if (cancelled || confirmed || stage !== reviewing) return undefined;
+        if (cancelled || confirmed || stage !== reviewing || sentBack()) return undefined;
         if (stopping?.key === reviewer) {
           noteStopped(reviewer, stopping);
           stopping = undefined;
@@ -4631,13 +4669,24 @@ async function softwareDevImpl(
       // conversation and answers it there. A Responder that redirected the
       // request (escalate) leaves `pendingReroute` for the caller instead.
       pendingReroute = undefined;
+      const askedAt = msgs.length;
+      // The asking agent has its input already: a message to it while the
+      // Responder worked (the Responder's own message_agent, its creator's,
+      // a person's). It reads that now, rather than waiting on whatever the
+      // Responder paused for (ASKER_WAKES).
+      const answeredMeanwhile = () => mainUnreadSince(askedAt) && patched(ASKER_WAKES);
       let turn = await participantTurn('responder');
       // A Responder that pauses (a long check) is resumed for its answer when
       // that ends; the asking agent waits for it (PARTICIPANT_WAITS).
       for (let resumes = 0; turn?.wait && !pendingReroute && !cancelled && resumes < STAGE_PAUSE_RESUMES
-        && patched(PARTICIPANT_WAITS); resumes++) {
+        && !answeredMeanwhile() && patched(PARTICIPANT_WAITS); resumes++) {
         const note = await stagePause('responder', turn, () => false);
         if (cancelled) return undefined;
+        if (answeredMeanwhile()) {
+          // Its own question is moot now: the agent it answers for has moved on.
+          for (const m of msgs.slice(askedAt)) if (m.asks && m.role === 'agent' && messageAuthor(m) === 'responder') delete m.asks;
+          return undefined;
+        }
         if (stopping?.key === 'responder') {
           noteStopped('responder', stopping);
           stopping = undefined;
@@ -4790,7 +4839,7 @@ async function softwareDevImpl(
           ...(peers ? { peers } : {}),
           ...(concurrentAgents ? { concurrent: true } : {}),
           bindings: {
-            participant: participantLabel(key),
+            participant: agentLabel(key),
             agentInstructions: agentInstructions(prompt),
             reviewInfo: reviewInfo?.summary ?? '',
             changedFiles: (reviewInfo?.changedFiles ?? []).join('\n'),
@@ -4813,7 +4862,7 @@ async function softwareDevImpl(
       // Its caller hears why, rather than waiting on an agent that is not working.
       if (line) msgs.push({ id: `failed-${msgs.length}`, role: 'system', ts: Date.now(),
         to: calledBy[key] && selectorAgent(calledBy[key]!) ? [calledBy[key]!] : [],
-        text: `${participantLabel(key)}'s turn failed: ${clip(innermostMessage(e), 600)}` });
+        text: `${agentLabel(key)}'s turn failed: ${clip(innermostMessage(e), 600)}` });
       return undefined;
     } finally {
       if (line?.live) {
@@ -4868,7 +4917,7 @@ async function softwareDevImpl(
   function noteStopped(key: string, stop?: { by?: string; byLabel?: string }): void {
     lastStoppedBy = stop?.by;
     msgs.push({ id: `stop-${msgs.length}`, role: 'system', to: [], ts: Date.now(),
-      text: `${stop?.byLabel ? `${stop.byLabel} stopped` : 'Stopped'} ${participantLabel(key)}.` });
+      text: `${stop?.byLabel ? `${stop.byLabel} stopped` : 'Stopped'} ${agentLabel(key)}.` });
   }
 
   /** Address `reply` and act on it: agents it names are called, people it names
@@ -5012,8 +5061,8 @@ async function softwareDevImpl(
     if (!to.length) return;
     const root = (world as WorldHandle | undefined)?.root?.replace(/\/+$/, '') ?? '';
     const shown = (file: string) => root && file.startsWith(`${root}/`) ? file.slice(root.length + 1) : file;
-    const writer = known(overwrite.writer) ? participantLabel(overwrite.writer) : overwrite.writer;
-    const opener = known(overwrite.opener) ? participantLabel(overwrite.opener) : overwrite.opener;
+    const writer = known(overwrite.writer) ? agentLabel(overwrite.writer) : overwrite.writer;
+    const opener = known(overwrite.opener) ? agentLabel(overwrite.opener) : overwrite.opener;
     msgs.push({ id: `${QUIET_NOTICE}shared-${msgs.length}`, role: 'system', to: to.map(agentSelector), ts: Date.now(),
       text: `${opener} is writing \`${shown(overwrite.path)}\`, which ${writer} wrote: `
         + (overwrite.kept && overwrite.shelf ? `${writer}'s version is kept at \`${shown(overwrite.shelf)}\`.`
@@ -5059,7 +5108,7 @@ async function softwareDevImpl(
           // with the others, as before.
           serialAgents.add(key);
           msgs.push({ id: `serial-${msgs.length}`, role: 'system', to: [], ts: Date.now(),
-            text: `${participantLabel(key)} could not get its own copy of the code (${clip(innermostMessage(error), 300)}): it takes turns with the others.` });
+            text: `${agentLabel(key)} could not get its own copy of the code (${clip(innermostMessage(error), 300)}): it takes turns with the others.` });
           break;
         }
         linesVersion++;
@@ -5086,7 +5135,7 @@ async function softwareDevImpl(
         // Not started again on its own: the next message to it calls it.
         agentQueue = agentQueue.filter((queued) => queued !== key);
         msgs.push({ id: `line-failed-${msgs.length}`, role: 'system', to: [], ts: Date.now(),
-          text: `${participantLabel(key)} stopped: ${clip(innermostMessage(error), 300)}` });
+          text: `${agentLabel(key)} stopped: ${clip(innermostMessage(error), 300)}` });
       }
     } finally {
       if (line.stop && !cancelled) {
@@ -5165,7 +5214,7 @@ async function softwareDevImpl(
    * told live); a conflict goes back to it. True when handed back. */
   async function settleLine(line: AgentLine, turn: AgentTurnResult & { reply?: Message }): Promise<boolean> {
     const key = line.key;
-    const label = participantLabel(key);
+    const label = agentLabel(key);
     const branch = line.checkout?.repos[0]?.branch;
     let settled: AgentSettle;
     try {
@@ -5190,7 +5239,7 @@ async function softwareDevImpl(
    * where the merge is left in progress; after LANDING_ROUNDS rounds in a row
    * its caller decides and the work stays on its branch. True when handed back. */
   function handBack(key: string, files: string[], conflicts: string[], branch: string | undefined): boolean {
-    const label = participantLabel(key);
+    const label = agentLabel(key);
     const rounds = (landings[key]?.state === 'conflict' ? landings[key]!.rounds : 0) + 1;
     landings[key] = { state: 'conflict', files: files.length, conflicts, rounds, ...(branch ? { branch } : {}) };
     linesVersion++;
@@ -5223,7 +5272,7 @@ async function softwareDevImpl(
    * meanwhile; a conflict found now (the checkout moved) goes back too. */
   async function landReady(): Promise<void> {
     for (let key = landable(); key !== undefined; key = landable()) {
-      const label = participantLabel(key);
+      const label = agentLabel(key);
       const branch = landings[key]!.branch;
       landingNow = key;
       let landed: AgentLanded | undefined;
@@ -5272,7 +5321,7 @@ async function softwareDevImpl(
     await stopShareGuard();
     const unlanded = Object.entries(landings).filter(([, landing]) => landing.files > 0);
     if (unlanded.length && why === 'landed') msgs.push({ id: `unlanded-${msgs.length}`, role: 'system', to: [], ts: Date.now(),
-      text: unlanded.map(([key, landing]) => `${participantLabel(key)}'s work did not land: it stays on ${landing.branch ?? 'its branch'}.`).join('\n') });
+      text: unlanded.map(([key, landing]) => `${agentLabel(key)}'s work did not land: it stays on ${landing.branch ?? 'its branch'}.`).join('\n') });
   }
 
   type TurnPeer = { agent: string; label: string; roots: Array<{ name: string; root: string }> };
@@ -5283,10 +5332,10 @@ async function softwareDevImpl(
     if (!concurrentAgents || !world) return undefined;
     const peers: TurnPeer[] = [];
     if (lineAgent(key) ? mainLineTurns > 0 : false)
-      peers.push({ agent: MAIN_AGENT, label: participantLabel(MAIN_AGENT),
+      peers.push({ agent: MAIN_AGENT, label: agentLabel(MAIN_AGENT),
         roots: worldRepos(world as WorldHandle).map((repo) => ({ name: repo.name, root: repo.root })) });
     for (const line of lines.values()) if (line.key !== key && line.live && line.checkout)
-      peers.push({ agent: line.key, label: participantLabel(line.key), roots: line.checkout.repos.map((repo) => ({ name: repo.name, root: repo.root })) });
+      peers.push({ agent: line.key, label: agentLabel(line.key), roots: line.checkout.repos.map((repo) => ({ name: repo.name, root: repo.root })) });
     return peers.length ? peers : undefined;
   }
 
@@ -5297,7 +5346,7 @@ async function softwareDevImpl(
     const to = [...(mainLineTurns > 0 && key !== MAIN_AGENT ? [MAIN_AGENT] : []),
       ...[...lines.values()].filter((line) => line.key !== key && line.live).map((line) => line.key)];
     if (!to.length) return;
-    const label = participantLabel(key);
+    const label = agentLabel(key);
     msgs.push({ id: `${QUIET_NOTICE}peer-${msgs.length}`, role: 'system', to: to.map(agentSelector), ts: Date.now(),
       text: started ? `${label} started working in ${roots.map((root) => `\`${root}\``).join(', ')} (read-only to you: read its files, \`git -C <path> diff\` shows its uncommitted edits).`
         : `${label} stopped working${roots.length ? `; its tree stays at ${roots.map((root) => `\`${root}\``).join(', ')}` : ''}.` });
@@ -5306,7 +5355,7 @@ async function softwareDevImpl(
   /** What the task shows while it waits for concurrent agents at work. */
   function linesWaitView(): NonNullable<TaskView['waitingFor']> {
     const first = [...lines.keys()][0] ?? agentQueue.find(lineAgent) ?? Object.keys(landings)[0];
-    return { kind: 'subagent', summary: `Waiting for ${first ? participantLabel(first) : 'the agents'}`, ...(first ? { participant: first } : {}) };
+    return { kind: 'subagent', summary: `Waiting for ${first ? agentLabel(first) : 'the agents'}`, ...(first ? { participant: first } : {}) };
   }
 
   /** Continue-as-new only at a moment with no live line (§ 4): while lines
@@ -5331,7 +5380,7 @@ async function softwareDevImpl(
       if (!linesBusy()) break;
       const first = [...lines.keys()][0] ?? agentQueue.find(lineAgent) ?? Object.keys(landings)[0];
       status = 'waiting';
-      waitingFor = { kind: 'subagent', summary: `Review after ${first ? participantLabel(first) : 'the agents'}`,
+      waitingFor = { kind: 'subagent', summary: `Review after ${first ? agentLabel(first) : 'the agents'}`,
         ...(first ? { participant: first } : {}) };
       await publish();
       const version = linesVersion;
@@ -5359,7 +5408,8 @@ async function softwareDevImpl(
   function waitAsk(ask: ParticipantWait['ask']): AgentWaitHooks['ask'] {
     if (!ask || ask.kind === 'responder') return undefined;
     if (ask.kind === 'human') return ask;
-    return { kind: 'parent', detail: ask.detail, ...(ask.items ? { items: ask.items } : {}) };
+    return { kind: 'parent', detail: ask.detail, ...(ask.items ? { items: ask.items } : {}),
+      ...(ask.reviewerTask ? { reviewerTask: ask.reviewerTask } : {}) };
   }
 
   /** End agent `key`'s own wait without resuming it: what called it brings its own message. */
@@ -5430,9 +5480,85 @@ async function softwareDevImpl(
       endParticipantWait(key);
       msgs.push({ id: `wait-${msgs.length}`, role: 'user', to: [agentSelector(key)], ts: Date.now(),
         text: `(Resumed: tavya could not keep watching your pause: ${String(error).slice(0, 300)}. Call pause again to keep waiting.)` });
+      const before = agentQueue;
       queueAgents([key], runningParticipant);
+      showQueued(before);
     });
   }
+
+  /**
+   * A question that names no one, on a task an agent created: put to that
+   * agent (its task's main agent) as a sub-task's question goes to its parent,
+   * in a message it answers with message_agent — to the agent that asked — or
+   * passes to people with escalate. The wait names that task (`reviewerTask`),
+   * which is what lets it escalate. Undefined when a person created the task,
+   * its creator no longer works, or it could not be asked: people are asked
+   * (ASK_CREATOR_AGENT).
+   */
+  async function askCreatorAgent(asker: string, detail: string, items?: string[])
+    : Promise<{ kind: 'parent'; reviewerTask: string; detail: string; items?: string[] } | undefined> {
+    if (managedByParent || !multiAgent || !patched(ASK_CREATOR_AGENT)) return undefined;
+    const creator = await coreChild.creatorAgent(taskId);
+    if (!creator?.live) return undefined;
+    const asking = asker === MAIN_AGENT ? creator.task : `${creator.task}'s ${agentLabel(asker)}`;
+    const ask: Message = {
+      id: `u-ask-${taskId}-${workflowInfo().runId}-${++liveReviewAsks}`,
+      role: 'user', author: `task:${taskId}`, authorLabel: creator.task,
+      to: [agentSelector(creator.role)], ts: Date.now(),
+      text: `${asking} ("${input.title}", which you created) asks you:\n\n${detail}\n\n`
+        + `It waits for your answer: reply with message_agent (task_id: "${taskId}"${asker === MAIN_AGENT ? '' : `, role: "${asker}"`}). `
+        + `If only a person can answer, escalate it to them (escalate with task_id: "${taskId}").`,
+    };
+    try {
+      await getExternalWorkflowHandle(creator.taskId).signal(followUpSignal, ask, creator.role);
+    } catch {
+      return undefined;
+    }
+    watchCreatorAsk(creator.taskId, asker, detail);
+    return { kind: 'parent', reviewerTask: creator.taskId, detail, ...(items ? { items } : {}) };
+  }
+
+  /**
+   * While agent `asker` waits on the agent that created the task for an
+   * answer, check every LIVE_REVIEW_CHECK_MS that its task still works, as a
+   * live Review does: once it does not (finished, cancelled, failed), nothing
+   * would ever answer, so the question goes to the person behind it ("the
+   * creator"), and the wait is theirs from then on.
+   */
+  function watchCreatorAsk(creatorTask: string, asker: string, detail: string): void {
+    const own = (view: TaskView['waitingFor'] | undefined) => view?.kind === 'parent' && view.reviewerTask === creatorTask
+      && (view.participant ?? MAIN_AGENT) === asker;
+    const asked = () => !cancelled && (asker === MAIN_AGENT ? own(waitingFor)
+      : participantWaits[asker]?.ask?.kind === 'parent' && (participantWaits[asker]!.ask as { reviewerTask?: string }).reviewerTask === creatorTask);
+    const checkMs = input.liveReviewCheckMs ?? LIVE_REVIEW_CHECK_MS;
+    const withoutReviewer = ({ reviewerTask: _gone, ...rest }: NonNullable<TaskView['waitingFor']>) => rest;
+    void (async () => {
+      // The wait on it is set up just after it is asked (parked, or the asker's own entry).
+      if (!(await condition(asked, checkMs))) return;
+      while (asked()) {
+        if (await condition(() => !asked(), checkMs)) return;
+        if ((await coreChild.creatorAgent(taskId))?.live !== false || !asked()) continue;
+        const human = { kind: 'human' as const, audience: ['@creator'], detail };
+        if (asker !== MAIN_AGENT) {
+          const question = msgs.findLast((m) => m.role === 'agent' && messageAuthor(m) === asker && m.asks);
+          if (question) await deliverReply(question, human.audience, true);
+          const entry = participantWaits[asker]!;
+          entry.ask = { ...human, ...(entry.ask?.items ? { items: entry.ask.items } : {}) };
+          const view = participantWaitViews[asker];
+          if (view) participantWaitViews[asker] = { ...withoutReviewer(view), ...human };
+          participantWaitsVersion++;
+        }
+        if (own(waitingFor)) waitingFor = { ...withoutReviewer(waitingFor!), ...human };
+        msgs.push({ id: `ask-moved-${msgs.length}`, role: 'system', to: [], ts: Date.now(),
+          text: 'The task that created this one stopped working before it answered, so the question goes to people.' });
+        await publish();
+        return;
+      }
+    })();
+  }
+
+  /** Whether a question's route is just the default "the creator": the agent that created the task, if one did. */
+  const creatorOnly = (audience: readonly string[]): boolean => audience.length === 1 && audience[0] === '@creator';
 
   /**
    * Agent `key` (not the main one) asks a question: said in the conversation
@@ -5452,7 +5578,7 @@ async function softwareDevImpl(
       const state = participantSessions[key];
       const caughtUp = !!state && state.seen === msgs.length;
       question = { id: `ask-${msgs.length}`, role: 'agent', author: key, ts: Date.now(), to: [],
-        text: text || `${participantLabel(key)} paused for your input.` };
+        text: text || `${agentLabel(key)} paused for your input.` };
       msgs.push(question);
       if (caughtUp) state!.seen = msgs.length;
     }
@@ -5464,7 +5590,7 @@ async function softwareDevImpl(
       await deliverReply(question, needsInput.audience, true);
       return { kind: 'human', audience: [...needsInput.audience], detail, ...urgency, items };
     }
-    if (managedByParent && await notifyParent(raiseType ?? 'needs_info', `${participantLabel(key)} asks: ${detail}`)) {
+    if (managedByParent && await notifyParent(raiseType ?? 'needs_info', `${agentLabel(key)} asks: ${detail}`)) {
       parentAsker = key;
       return { kind: 'parent', detail, items };
     }
@@ -5475,6 +5601,10 @@ async function softwareDevImpl(
       return { kind: 'responder', detail, items };
     }
     const audience = liveResponder?.kind === 'human' && liveResponder.audience?.length ? [...liveResponder.audience] : ['@creator'];
+    // The Responder's own question, or anyone's routed to "the creator": the
+    // agent above the task, if an agent created it — not the person behind it.
+    const toCreator = creatorOnly(audience) ? await askCreatorAgent(key, detail, items) : undefined;
+    if (toCreator) return toCreator;
     await deliverReply(question, audience, true);
     return { kind: 'human', audience, detail, ...urgency, items };
   }
@@ -5560,7 +5690,11 @@ async function softwareDevImpl(
           participantWaitViews[key] = waitingFor;
           await publish();
         },
-        interrupted: () => cancelled || halted() || ended() || msgs.slice(mark).some((m) => addressedTo(m, key)),
+        // A message to the main agent ends it too: the asker has its answer (a
+        // Responder's pause), or a person sent the work back (a Reviewer's, in
+        // Review). Before, it sat unread until the pause ended (ASKER_WAKES, #1391).
+        interrupted: () => cancelled || halted() || ended() || msgs.slice(mark).some((m) => addressedTo(m, key))
+          || (key !== MAIN_AGENT && mainUnreadSince(mark) && patched(ASKER_WAKES)),
         serveable: () => agentsQueued() && !cancelled,
         serve: async () => { await runCalledAgents(); },
       });
@@ -6932,6 +7066,8 @@ Inspect the complete current diff and specifically compare its delta from the re
       const reroutable = routed && !askedParent && mutableInputResponder && asksExplicitly();
       let note: string | undefined;
       let responded = false;
+      // The agent Responder was asked this round and gave no answer (its turn failed, or it was stopped).
+      let responderGaveNothing = false;
       for (;;) {
         const routeEpoch = responderEpoch;
         const route = routed && !askedParent && routedInputResponder ? liveResponder : undefined;
@@ -6951,12 +7087,22 @@ Inspect the complete current diff and specifically compare its delta from the re
             responded = true;
             break;
           }
+          responderGaveNothing = true;
         }
         const rerouted = pendingReroute;
         pendingReroute = undefined;
         if (needsInput && patched(ASK_IN_CONVERSATION)) sayQuestion();
         // The question stays open after the wait: marked as one, its items named if nobody answers in time.
         const askItems = needsInput ? markAsked(msgs, needsInput.message ?? question) : [];
+        // A Responder that answered the question by a message, or anyone who
+        // answered while it worked: the asking agent reads it now (ASKER_WAKES).
+        if (needsInput && route?.kind === 'agent' && mainUnread() && patched(ASKER_WAKES)) { responded = true; break; }
+        // Asked of "the creator" by default: the agent that created the task, if one did (ASK_CREATOR_AGENT).
+        // Also when an agent Responder was asked and gave no answer (its turn failed), as people were before.
+        const creatorAsk = needsInput && !askedParent && !needsInput.audience?.length && !rerouted
+          && (route?.kind !== 'agent' || responderGaveNothing)
+          && creatorOnly(asked(route?.kind === 'human' && route.audience?.length ? route.audience : ['@creator']))
+          ? await askCreatorAgent(MAIN_AGENT, question, askItems) : undefined;
         // A paused agent can be stopped too: its pause ends without resuming it.
         if (multiAgent) turnOwners.push(MAIN_AGENT);
         const rerouting = () => reroutable && responderEpoch !== routeEpoch;
@@ -6966,6 +7112,7 @@ Inspect the complete current diff and specifically compare its delta from the re
           ...(!needsInput && patched(PAUSE_GOES_ON) ? { goesOn: (until: number) => { interruptedPause = { wait: pauseWait!, until }; } } : {}),
           ...(input.waitMinuteMs ? { minuteMs: input.waitMinuteMs } : {}),
           ...(askedParent ? { ask: { kind: 'parent' as const, detail: question, items: askItems } }
+            : creatorAsk ? { ask: creatorAsk }
             : needsInput ? { ask: {
               kind: 'human' as const,
               items: askItems,
@@ -7431,6 +7578,8 @@ Inspect the complete current diff and specifically compare its delta from the re
             await waitServing(() => prRequested || cancelled || mainUnread());
           } else {
             let answered = false;
+            // The question as put to the agent that created the task, once (ASK_CREATOR_AGENT).
+            let creatorWait: Awaited<ReturnType<typeof askCreatorAgent>>;
             // Retry, offered beside the plain "did not reply", resumes the agent.
             silentHold = silent;
             if (silentHold) retryRequested = false;
@@ -7451,6 +7600,8 @@ Inspect the complete current diff and specifically compare its delta from the re
                 // An edit may land while the responder's model turn is running.
                 // Its stale answer must not win over the newly selected route.
                 if (mutableInputResponder && responderEpoch !== routeEpoch) continue;
+                // Answered by a message instead (the Responder's, or anyone's meanwhile): the agent reads it now (ASKER_WAKES).
+                if (!answer && mainUnread() && patched(ASKER_WAKES)) break;
                 if (answer) {
                   if (!multiAgent) msgs.push({
                     id: `responder-${msgs.length}`,
@@ -7468,13 +7619,19 @@ Inspect the complete current diff and specifically compare its delta from the re
                 pendingReroute = undefined;
                 waitingFor = rerouted
                   ? { kind: 'human', audience: rerouted.audience, detail: rerouted.detail ?? question }
-                  : { kind: 'human', audience: ['@creator'], detail: question };
+                  // The agent that created the task, if one did (ASK_CREATOR_AGENT), else the person.
+                  : (creatorOnly(askOf(['@creator'])) ? (creatorWait ??= await askCreatorAgent(MAIN_AGENT, question)) : undefined)
+                    ?? { kind: 'human', audience: ['@creator'], detail: question };
               } else {
-                waitingFor = {
+                const audience = askOf(routedInputResponder && route?.kind === 'human' && route.audience?.length
+                  ? route.audience
+                  : ['@creator']);
+                // "The creator" by default: the agent that created the task, if one did, asked once (ASK_CREATOR_AGENT).
+                const creatorAsk = route?.kind !== 'agent' && creatorOnly(audience)
+                  ? (creatorWait ??= await askCreatorAgent(MAIN_AGENT, question)) : undefined;
+                waitingFor = creatorAsk ?? {
                   kind: 'human',
-                  audience: askOf(routedInputResponder && route?.kind === 'human' && route.audience?.length
-                    ? route.audience
-                    : ['@creator']),
+                  audience,
                   detail: boundedResponses && route?.kind === 'agent' && responderRounds >= 3
                     ? `Three automated responses have not resolved this pause. ${question}` : question,
                 };
@@ -8999,14 +9156,10 @@ function conflictGuide(err: any): string | undefined {
   return undefined;
 }
 
+// A timed-out activity is named ("Activity runAgentTurn timed out → …"),
+// tavya-error 33f6295a8ac41d4a; failed ones read as before.
 function describeError(err: any): string {
-  const parts: string[] = [];
-  let e: any = err;
-  for (let depth = 0; e && depth < 6; depth++) {
-    if (e.message && !parts.includes(e.message)) parts.push(e.message);
-    e = e.cause;
-  }
-  return parts.join(' → ') || String(err);
+  return describeFailure(err);
 }
 
 /** Every typed classification along a failure's cause chain. */

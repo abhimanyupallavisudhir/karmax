@@ -591,10 +591,22 @@ describe('software-dev: every branch of a task lands as its own pull request', (
 
       // The parent finishes: its wiki goes to main through the parent's own
       // Review, carrying both pages — not as a pull request of its own.
-      seen('sub-task landed; parent opens its pull request');
+      const before = await view(handle);
+      seen(`sub-task landed; parent (${before.stage}/${before.waitingFor?.kind ?? '-'}) opens its pull request`);
       await handle.signal('followUp', { id: 'done', role: 'user', text: '@openpr', ts: 0 });
-      await expect.poll(async () => { const v = await view(handle); const at = `${v.stage}/${v.waitingFor?.kind}`; seen(`parent ${at}`); return at; },
-        { timeout: 60_000, interval: 1000 }).toBe('review/human');
+      // The parent may already wait in Review (its last turn's report): that
+      // gate is not the one @openpr leads to, and a Confirm sent to it before
+      // the workflow reads @openpr is dropped by design (a Review gate counts
+      // only a Confirm that came after it opened), leaving the new gate waiting
+      // for ever. So Confirm only once the agent has answered @openpr.
+      await expect.poll(async () => {
+        const v = await view(handle);
+        const asked = (v.messages ?? []).findIndex((m: any) => m.id === 'done');
+        const answered = asked >= 0 && v.messages.slice(asked + 1).some((m: any) => m.role === 'agent');
+        const at = `${answered ? 'answered' : 'unanswered'}: ${v.stage}/${v.waitingFor?.kind}`;
+        seen(`parent ${at}`);
+        return at;
+      }, { timeout: 60_000, interval: 1000 }).toBe('answered: review/human');
       await handle.signal('confirm');
       seen('parent confirmed');
       expect((await handle.result()).stage).toBe('done');

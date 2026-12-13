@@ -4,7 +4,7 @@ import { canaryDue } from '../scripts/canary/due.mjs';
 // @ts-expect-error plain ESM script without types
 import { markdownReport, summarize } from '../scripts/canary/lib.mjs';
 // @ts-expect-error plain ESM script without types
-import { LONG_STEP, REDONE_AFTER_RESUME, SCENARIOS, UNPLACED_AVATAR_CALL, chainReport, findProjectTask, grantTurn2Finding, longStepLine, longStepShortfall, longStepText, resizeFinding } from '../scripts/canary/scenarios.mjs';
+import { LONG_STEP, REDONE_AFTER_RESUME, SCENARIOS, UNPLACED_AVATAR_CALL, chainPrompts, chainReport, chainStall, quotedText, waitsForPerson, findProjectTask, grantTurn2Finding, longStepLine, longStepShortfall, longStepText, resizeFinding } from '../scripts/canary/scenarios.mjs';
 import redoneEvents from './fixtures/canary-resize-redone.json';
 import { CLAUDE_NON_STREAMING_MAX_TOKENS } from '../src/agent/effort.js';
 // @ts-expect-error plain ESM script without types
@@ -110,6 +110,47 @@ describe('the canary report', () => {
     const later = chainReport([...said('PERMISSION=yes CREDENTIAL=yes APP=no'), { role: 'user', text: 'mcp.deepwiki.com is connected.' },
       ...said('PERMISSION=yes CREDENTIAL=yes APP=yes')]);
     expect(later).toMatchObject({ missing: [] });
+  });
+
+  // Deploy run 48942574801 (0af264cd, 2026-12-12): B was at Review for 5 s at 06:42:23 while A passed its request on,
+  // then went on; a stale comment from A made B's agent pause itself for 30 min. The report said only "B waits for a
+  // person: stage review", what it had seen 15 min before, and hid the pause that was the cause.
+  it('names why B has not reported as it stands now, and a person it waited for earlier as earlier', () => {
+    const atReview = { stage: 'review', status: 'waiting', waitingFor: { kind: 'human', audience: ['@creator'] } };
+    const forAgent = { stage: 'do', status: 'waiting', waitingFor: { kind: 'human', audience: ['avatar:task_a'] } };
+    const paused = { stage: 'do', status: 'waiting', waitingFor: { kind: 'timer', detail: 'Waiting 30 min' } };
+    expect(waitsForPerson(atReview)).toBe(true);
+    expect(waitsForPerson(forAgent)).toBe(false);
+    expect(waitsForPerson(paused)).toBe(false);
+    const earlier = 'at 06:42:23 B waited for a person (stage review, status waiting, waiting for human)';
+    const stall = chainStall(paused, earlier);
+    expect(stall).toMatch(/^B's agent paused itself without reporting \(Waiting 30 min\)/);
+    expect(stall).toContain(`; earlier, ${earlier}`);
+    expect(chainStall(atReview, earlier)).toMatch(/^B waits for a person: stage review/);
+    expect(chainStall(atReview, earlier)).not.toContain('earlier');
+    expect(chainStall(forAgent)).toBe('stage do, status waiting, waiting for human');
+  });
+
+  // Deploy run 49029336230 (99773365, 2026-12-12): A's prompt, quoted between `-----` lines, held C's and B's prompts
+  // between `-----` lines of their own. The CEO's agent took "the text between the lines below" literally, passed on
+  // only A's first lines, and A, with no prompt for B, asked a person for it.
+  it('quotes each prompt of the chain once, between markers that name it, so passing it on has one reading', () => {
+    const item = { id: 'vi_item', label: 'Canary shop key r1' };
+    const { ceoMessage, aPrompt, bPrompt, cPrompt }: { ceoMessage: string; aPrompt: string; bPrompt: string; cPrompt: string } = chainPrompts({ runId: 'r1', shopId: 'proj_shop', item, avatar: 'avatar:task_auth', mcp: 'https://mcp.example/mcp' });
+    expect(quotedText(ceoMessage, 'A PROMPT')).toBe(aPrompt);
+    expect(quotedText(aPrompt, 'B PROMPT')).toBe(bPrompt);
+    expect(quotedText(aPrompt, 'C PROMPT')).toBe(cPrompt);
+    expect(quotedText(quotedText(ceoMessage, 'A PROMPT'), 'B PROMPT')).toBe(bPrompt);
+    // Every line that delimits something occurs once in the whole message, and none is a bare rule.
+    const markers = ceoMessage.split('\n').filter((line) => /^=+ (BEGIN|END) /.test(line));
+    expect(markers).toHaveLength(6);
+    expect(new Set(markers).size).toBe(markers.length);
+    expect(ceoMessage.split('\n')).not.toContain('-----');
+    // Each instruction names the markers it means.
+    expect(ceoMessage).toContain('"===== BEGIN A PROMPT =====" and "===== END A PROMPT ====="');
+    expect(aPrompt).toContain('"===== BEGIN B PROMPT =====" and "===== END B PROMPT ====="');
+    expect(bPrompt).toContain('request_credential with item_id "vi_item"');
+    expect(cPrompt).toContain('"Canary shop key r1"');
   });
 
   // Deploy run 47408565074 (staging task task_mx9duube9f3abb80b0, its events trimmed): tavya hibernated the world for
@@ -231,7 +272,8 @@ describe('the canary report', () => {
     expect(item.keep, 'kept with its project after a failure, for the evidence').toBe(true);
     await item.undo();
     expect(deleted).toEqual([{ route: '/api/vault/items/vi_key?organizationId=org_canary', options: { expect: [200, 204, 404] } }]);
-    expect(String(scenario.run)).toContain('list_credentials with no query lists ${item.id}');
+    const { bPrompt }: { bPrompt: string } = chainPrompts({ runId: 'run1', shopId: 'proj_shop', item: { id: 'vi_key', label: 'k' }, avatar: 'avatar:task_avatar', mcp: 'https://mcp.example/mcp' });
+    expect(bPrompt).toContain('list_credentials with no query lists vi_key');
   });
 
   it('sweeps earlier runs\' shop keys a day old, in their organization', async () => {

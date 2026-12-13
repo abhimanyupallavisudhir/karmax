@@ -3,6 +3,7 @@
 // OpenRouter key or its key on tavya's account; quoted from the model's price
 // list, the quote held on the credit, and settled at what it cost.
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -18,6 +19,7 @@ import { GENERATION_DEFAULT_MODELS as MEDIA_DEFAULT_MODELS, GenerationRequestErr
   generate as generateMedia, generationJob as mediaJob, generationJobContent as mediaJobContent, generationModels as mediaModels,
   parseGenerationRequest as parseMediaRequest, resetGenerationCaches as resetMediaCaches } from '../src/agent/generation.js';
 import { QUOTE_CEILING_USD, quoteImage, quoteSpeech, quoteText, quoteVideo, resetQuoteCache } from '../src/agent/generation-price.js';
+import { turnPlatformAccess } from '../src/agent/platform-request.js';
 import { mediaPath, platformToolHandlers, SDK_CONTROL_TOOL_NAMES, TOOL_SCHEMAS } from '../src/agent/tools.js';
 import { routeCapability } from '../src/gateway/server.js';
 import { TOOL_CAPABILITY } from '../src/platform/capabilities.js';
@@ -36,6 +38,8 @@ const calls: Array<{ method: string; path: string; body?: any; auth?: string }> 
 const jobs = new Map<string, { status: string; polls: number; cost: number }>();
 /** Make the next media call answer with this status and error. */
 let refuse: { status: number; message: string } | undefined;
+/** What the media APIs answer with (a test may make them large). */
+let imageBytes = PNG, videoBytes = MP4;
 let server: http.Server;
 beforeAll(async () => {
   server = http.createServer((req, res) => {
@@ -82,7 +86,7 @@ beforeAll(async () => {
       if (refuse) { const r = refuse; refuse = undefined; return send(r.status, { error: { message: r.message, code: r.status } }); }
       if (req.method === 'POST' && url === '/images') {
         if (spender) spender.usage += 0.04 * (body.n ?? 1);
-        return send(200, { created: 0, data: Array.from({ length: body.n ?? 1 }, () => ({ b64_json: PNG.toString('base64'), media_type: 'image/png' })),
+        return send(200, { created: 0, data: Array.from({ length: body.n ?? 1 }, () => ({ b64_json: imageBytes.toString('base64'), media_type: 'image/png' })),
           usage: { cost: 0.04 * (body.n ?? 1) } });
       }
       if (req.method === 'POST' && url === '/chat/completions') {
@@ -103,7 +107,7 @@ beforeAll(async () => {
       if (video && req.method === 'GET') {
         const job = jobs.get(video[1]!);
         if (!job) return send(404, { error: { message: 'not found' } });
-        if (video[2]) { res.writeHead(200, { 'content-type': 'video/mp4' }); return res.end(MP4); }
+        if (video[2]) { res.writeHead(200, { 'content-type': 'video/mp4' }); return res.end(videoBytes); }
         // Rendered on its second poll.
         if (++job.polls >= 2 && job.status !== 'completed') { job.status = 'completed'; if (spender) spender.usage += job.cost; }
         return send(200, { id: video[1], status: job.status,
@@ -120,7 +124,7 @@ afterAll(async () => { delete process.env.KARMAX_OPENROUTER_API_URL; await new P
 const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
-  keys.clear(); jobs.clear(); calls.length = 0; refuse = undefined; resetMediaCaches(); resetQuoteCache();
+  keys.clear(); jobs.clear(); calls.length = 0; refuse = undefined; imageBytes = PNG; videoBytes = MP4; resetMediaCaches(); resetQuoteCache();
 });
 
 const T = Date.now();
@@ -243,8 +247,9 @@ describe('media generation', () => {
 });
 
 describe('the generate tool', () => {
-  const tool = (world: World, platformRequest: (method: string, path: string, body?: any) => Promise<unknown>) =>
-    platformToolHandlers(world as any, { platformRequest, emit: () => {} } as any).generate!;
+  const tool = (world: World, platformRequest: (method: string, path: string, body?: any) => Promise<unknown>,
+    platformDownload?: (path: string) => Promise<{ mediaType: string; bytes?: number; body: AsyncIterable<Uint8Array> }>) =>
+    platformToolHandlers(world as any, { platformRequest, platformDownload, emit: () => {} } as any).generate!;
 
   it('is a turn-local tool that needs connection:use, offered on tavya\'s /mcp too', () => {
     expect(SDK_CONTROL_TOOL_NAMES.has('generate')).toBe(true);
@@ -286,18 +291,30 @@ describe('the generate tool', () => {
     let polls = 0;
     const request = async (method: string, requestPath: string) => {
       if (method === 'POST') return { status: 'pending', jobId: 'gen-vid-9', model: 'v/x', funding: 'credit' };
-      expect(requestPath).toBe('/api/organizations/org_1/generations/gen-vid-9?content=1');
+      // Its status only: the clip itself never rides in JSON.
+      expect(requestPath).toBe('/api/organizations/org_1/generations/gen-vid-9');
       return ++polls < 3 ? { status: 'in_progress', jobId: 'gen-vid-9', model: 'v/x' }
-        : { status: 'completed', jobId: 'gen-vid-9', model: 'v/x', costUsd: 0.3, files: [{ mediaType: 'video/mp4', base64: MP4.toString('base64') }] };
+        : { status: 'completed', jobId: 'gen-vid-9', model: 'v/x', costUsd: 0.3, outputs: 1 };
     };
-    expect(JSON.parse(await tool(world, request)({ organization_id: 'org_1', kind: 'video', prompt: 'p', path: 'clip' })))
+    const downloads: string[] = [];
+    const download = async (requestPath: string) => {
+      downloads.push(requestPath);
+      return { mediaType: 'video/mp4', bytes: MP4.length, body: (async function* () { yield MP4.subarray(0, 5); yield MP4.subarray(5); })() };
+    };
+    expect(JSON.parse(await tool(world, request, download)({ organization_id: 'org_1', kind: 'video', prompt: 'p', path: 'clip' })))
       .toMatchObject({ status: 'completed', saved: ['clip.mp4'], costUsd: 0.3 });
     expect(await world.readFileBuffer('clip.mp4')).toEqual(MP4);
+    expect(downloads).toEqual(['/api/organizations/org_1/generations/gen-vid-9/content?index=0']);
     polls = 0;
-    expect(JSON.parse(await tool(world, request)({ organization_id: 'org_1', kind: 'video', prompt: 'p', path: 'clip2.mp4', wait_minutes: 0 })))
+    expect(JSON.parse(await tool(world, request, download)({ organization_id: 'org_1', kind: 'video', prompt: 'p', path: 'clip2.mp4', wait_minutes: 0 })))
       .toMatchObject({ status: 'pending', job_id: 'gen-vid-9', next: expect.stringMatching(/call generate again with this job_id/) });
-    expect(JSON.parse(await tool(world, request)({ organization_id: 'org_1', job_id: 'gen-vid-9', path: 'clip2.mp4' })))
+    expect(JSON.parse(await tool(world, request, download)({ organization_id: 'org_1', job_id: 'gen-vid-9', path: 'clip2.mp4' })))
       .toMatchObject({ status: 'completed', saved: ['clip2.mp4'] });
+    // A download cut short leaves nothing behind, and says how to collect it again.
+    const cut = async () => ({ mediaType: 'video/mp4', bytes: MP4.length + 10, body: (async function* () { yield MP4; })() });
+    await expect(tool(world, request, cut)({ organization_id: 'org_1', job_id: 'gen-vid-9', path: 'clip3.mp4' }))
+      .rejects.toThrow(/clip3\.mp4 was not saved \(received 19 of 29 bytes\): call generate again with job_id gen-vid-9/);
+    await expect(world.readFileBuffer('clip3.mp4')).rejects.toThrow();
   });
 });
 
@@ -320,40 +337,47 @@ describe('generate on tavya\'s /mcp', () => {
   });
 });
 
+/** A gateway in front of the OpenRouter stand-in, an organization with its
+ * own key, and tokens of a task in it: one able to generate, one not. */
+async function mediaGateway() {
+  const { Gateway } = await import('../src/gateway/server.js');
+  const { KarmaxApi } = await import('../src/platform/api.js');
+  const { TokenAuthority } = await import('../src/platform/tokens.js');
+  const { KarmaxBus } = await import('../src/contrib/bus.js');
+  const { ContributionRegistry } = await import('../src/contrib/registry.js');
+  const { Overlays } = await import('../src/store/overlays.js');
+  const { WorldRegistry } = await import('../src/world/registry.js');
+  const { findFreePortFrom } = await import('../src/util/ports.js');
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'media-gateway-'));
+  const store = await Store.create(':memory:');
+  const tokens = new TokenAuthority();
+  const broker = new CredentialBroker(new Vault(path.join(home, 'vault')));
+  const org = (await store.createOrganization({ name: 'Team', ownerUserId: 'alice' })).id;
+  const otherOrg = (await store.createOrganization({ name: 'Other', ownerUserId: 'eve' })).id;
+  const project = (await store.createProject('Project', {}, org)).id;
+  const task = await store.createTask({ projectId: project, title: 'Make a video', workflow: 'just-do', workflowVersion: '1.0.0',
+    params: { prompt: 'x' }, createdBy: { kind: 'user', userId: 'alice' } });
+  await broker.registerHandle(`openrouter:${org}:main`, 'sk-or-own', organizationScope(org));
+  const mint = async (caps: string[]) => (await tokens.mint({ taskId: task.id, profileId: 'developer', role: 'do', executionId: 'turn',
+    executionAttempt: 1, principal: 'user:alice', projectId: project, organizationId: org, ceiling: caps, grantorCaps: caps })).token;
+  const agent = await mint(['task:read', 'connection:use']);
+  const reader = await mint(['task:read']);
+  const client = { workflow: { getHandle: () => ({ signal: async () => {}, query: async () => ({}) }) } } as any;
+  const worlds = new WorldRegistry();
+  const api = new KarmaxApi({ store, tokens, client, worlds, taskQueue: 'test', contentDir: home });
+  const gateway = await Gateway.create({ store, tokens, api, client, worlds, broker,
+    bus: new KarmaxBus(), contributions: new ContributionRegistry(), overlays: new Overlays(),
+    taskQueue: 'test', staticDir: home, agentInfo: { provider: 'mock', reason: 'test' },
+    identity: { sessionActive: async () => false, connectOrganizationNames: () => {}, listUsers: () => [], session: async () => undefined } as any,
+    authorization: { capabilitiesAsync: async () => [], audit: () => {} } as any });
+  const running = await gateway.listen(await findFreePortFrom(49_400));
+  cleanups.push(async () => { await running.close(); await store.close(); fs.rmSync(home, { recursive: true, force: true }); });
+  return { running, store, org, otherOrg, project, task, agent, reader };
+}
+
 describe('the media routes', () => {
   it('generate for an agent of the organization with connection:use, stream a video, and refuse anyone else', async () => {
-    const { Gateway } = await import('../src/gateway/server.js');
-    const { KarmaxApi } = await import('../src/platform/api.js');
-    const { TokenAuthority } = await import('../src/platform/tokens.js');
-    const { KarmaxBus } = await import('../src/contrib/bus.js');
-    const { ContributionRegistry } = await import('../src/contrib/registry.js');
-    const { Overlays } = await import('../src/store/overlays.js');
-    const { WorldRegistry } = await import('../src/world/registry.js');
-    const { findFreePortFrom } = await import('../src/util/ports.js');
-    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'media-gateway-'));
-    const store = await Store.create(':memory:');
-    const tokens = new TokenAuthority();
-    const broker = new CredentialBroker(new Vault(path.join(home, 'vault')));
-    const org = (await store.createOrganization({ name: 'Team', ownerUserId: 'alice' })).id;
-    const otherOrg = (await store.createOrganization({ name: 'Other', ownerUserId: 'eve' })).id;
-    const project = (await store.createProject('Project', {}, org)).id;
-    const task = await store.createTask({ projectId: project, title: 'Make a video', workflow: 'just-do', workflowVersion: '1.0.0',
-      params: { prompt: 'x' }, createdBy: { kind: 'user', userId: 'alice' } });
-    await broker.registerHandle(`openrouter:${org}:main`, 'sk-or-own', organizationScope(org));
-    const mint = async (caps: string[]) => (await tokens.mint({ taskId: task.id, profileId: 'developer', role: 'do', executionId: 'turn',
-      executionAttempt: 1, principal: 'user:alice', projectId: project, organizationId: org, ceiling: caps, grantorCaps: caps })).token;
-    const agent = await mint(['task:read', 'connection:use']);
-    const reader = await mint(['task:read']);
-    const client = { workflow: { getHandle: () => ({ signal: async () => {}, query: async () => ({}) }) } } as any;
-    const worlds = new WorldRegistry();
-    const api = new KarmaxApi({ store, tokens, client, worlds, taskQueue: 'test', contentDir: home });
-    const gateway = await Gateway.create({ store, tokens, api, client, worlds, broker,
-      bus: new KarmaxBus(), contributions: new ContributionRegistry(), overlays: new Overlays(),
-      taskQueue: 'test', staticDir: home, agentInfo: { provider: 'mock', reason: 'test' },
-      identity: { sessionActive: async () => false, connectOrganizationNames: () => {}, listUsers: () => [], session: async () => undefined } as any,
-      authorization: { capabilitiesAsync: async () => [], audit: () => {} } as any });
-    const running = await gateway.listen(await findFreePortFrom(49_400));
-    cleanups.push(async () => { await running.close(); await store.close(); fs.rmSync(home, { recursive: true, force: true }); });
+    const { running, store, org, otherOrg, project, task, agent, reader } = await mediaGateway();
     const call = (p: string, token: string, body?: unknown) => fetch(running.url + p, { method: body ? 'POST' : 'GET',
       headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` }, ...(body ? { body: JSON.stringify(body) } : {}) });
 
@@ -376,6 +400,56 @@ describe('the media routes', () => {
     expect((await call(`/api/organizations/${org}/generations/gen-vid-404`, agent)).status).toBe(404);
     const models = await fetch(`${running.url}/api/generation-models?kind=speech`, { headers: { authorization: `Bearer ${reader}` } });
     expect(await models.json()).toMatchObject({ kind: 'speech', models: [{ id: 'elevenlabs/eleven-flash-v2.5' }] });
+  });
+});
+
+// #1396: a 1080p clip (3–8 MB) and a PNG reference over ~1.4 MB never got
+// through, because both rode inside JSON capped at 2 MiB each way.
+describe('generate with media larger than a JSON answer', () => {
+  /** The agent's tool exactly as a turn gets it: the gateway reached with the turn's token. */
+  const turnTool = (world: World, token: string) => platformToolHandlers(world as any,
+    { ...turnPlatformAccess({ token }), emit: () => {} } as any).generate!;
+  const large = (bytes: number, head: string) => Buffer.concat([Buffer.from(head), crypto.randomBytes(bytes - head.length)]);
+
+  it('saves a video over 2 MiB byte-exact into the world', async () => {
+    process.env.KARMAX_MEDIA_POLL_MS = '1';
+    const { running, org, agent } = await mediaGateway();
+    process.env.KARMAX_GATEWAY_URL = running.url;
+    cleanups.push(() => { delete process.env.KARMAX_MEDIA_POLL_MS; delete process.env.KARMAX_GATEWAY_URL; });
+    videoBytes = large(6 * 1024 * 1024 + 123, 'ftypmp4');
+    const world = await new MemoryWorldProvider().create({ taskId: 'media-large-video', base: 'main' });
+    const result = JSON.parse(await turnTool(world, agent)({ organization_id: org, kind: 'video', prompt: 'a 1080p clip', path: 'clips/one.mp4' }));
+    expect(result).toMatchObject({ status: 'completed', saved: ['clips/one.mp4'] });
+    const saved = await world.readFileBuffer('clips/one.mp4');
+    expect(saved.length).toBe(videoBytes.length);
+    expect(saved.equals(videoBytes)).toBe(true);
+    // Collected later by its job id, the same.
+    const job = [...jobs.keys()][0]!;
+    expect(JSON.parse(await turnTool(world, agent)({ organization_id: org, job_id: job, path: 'clips/again' })))
+      .toMatchObject({ status: 'completed', saved: ['clips/again.mp4'] });
+    expect((await world.readFileBuffer('clips/again.mp4')).equals(videoBytes)).toBe(true);
+  });
+
+  it('saves an image over 2 MiB, and accepts a 5 MB PNG reference', async () => {
+    const { running, org, agent } = await mediaGateway();
+    process.env.KARMAX_GATEWAY_URL = running.url;
+    cleanups.push(() => { delete process.env.KARMAX_GATEWAY_URL; });
+    imageBytes = large(3 * 1024 * 1024 + 7, '\x89PNG');
+    const reference = large(5_000_000, '\x89PNG');
+    const world = await new MemoryWorldProvider().create({ taskId: 'media-large-image', base: 'main' });
+    await world.writeFileBuffer!('in/board.png', reference);
+    const result = JSON.parse(await turnTool(world, agent)({ organization_id: org, kind: 'image', prompt: 'follow the board',
+      path: 'out/poster.png', references: [{ path: 'in/board.png' }] }));
+    expect(result).toMatchObject({ status: 'completed', saved: ['out/poster.png'] });
+    expect((await world.readFileBuffer('out/poster.png')).equals(imageBytes)).toBe(true);
+    const sent = calls.find((call) => call.method === 'POST' && call.path === '/images')!.body;
+    expect(sent.input_references).toEqual([{ type: 'image_url', image_url: { url: `data:image/png;base64,${reference.toString('base64')}` } }]);
+    // Above the request limit, the gateway says what to do instead.
+    const tooLarge = await fetch(`${running.url}/api/organizations/${org}/generations`, { method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${agent}` },
+      body: JSON.stringify({ kind: 'image', prompt: 'x', references: [{ url: `data:image/png;base64,${crypto.randomBytes(30_000_000).toString('base64')}` }] }) });
+    expect(tooLarge.status).toBe(413);
+    expect((await tooLarge.json() as { error: string }).error).toMatch(/larger than 32 MiB: send fewer or smaller reference images/);
   });
 });
 

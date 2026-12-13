@@ -134,7 +134,13 @@ it('calls a new agent into a task from the follow-up box with @+', async () => {
 
   // Stop, like Ctrl+C: the working agent's turn ends and the task goes on.
   // (Unaddressed text replies to Agent 1, which just answered you; the box says so.)
-  await step('the box replies to Agent 1', () => expect.poll(() => box.getAttribute('placeholder'), { timeout: 15_000 }).toBe('Reply to Agent 1 · @ to call an agent or person · [[ for wiki'));
+  // With two agents the box starts with whom it messages, as a mention chip.
+  const chip = page.locator('.followup-box[data-role="do"] .recipient-chip');
+  await step('the box replies to Agent 1', async () => {
+    await expect.poll(() => chip.textContent().catch(() => null), { timeout: 15_000 }).toBe('@Agent 1▾');
+    expect(await box.getAttribute('placeholder')).toBe('Reply · @ to call an agent or person · [[ for wiki');
+  });
+  await step('the main agent is Agent 0 beside Agent 1', () => page.locator('.msg.agent:not(.other-agent) .role').filter({ hasText: 'Agent 0' }).first().waitFor());
   await box.fill('Take your time.\n@sleep 120000');
   await page.locator('.followup-box[data-role="do"] .followup-send').click();
   // Unrouted, not left passing through: a poll still in the route when the
@@ -152,7 +158,11 @@ it('calls a new agent into a task from the follow-up box with @+', async () => {
   expect(after.participants.map((p: any) => p.state)).toEqual(['idle', 'idle']);
   if (shots) await page.screenshot({ path: path.join(shots, 'stopped.png'), fullPage: false });
 
-  // A group typed by hand addresses its people, as picking it does.
+  // A group typed by hand addresses its people, as picking it does (without the
+  // chip: Backspace at the start of the empty box removes it, like a mention).
+  await box.fill('');
+  await box.press('Backspace');
+  await step('Backspace removes the chip', () => chip.waitFor({ state: 'detached' }));
   await box.fill('@maintainers have a look');
   await page.locator('.followup-box[data-role="do"] .followup-send').click();
   await step('a typed identifier addresses that group', () => expect.poll(async () => {

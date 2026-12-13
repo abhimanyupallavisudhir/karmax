@@ -45,7 +45,7 @@ curl -X POST {{origin}}/api/hooks/<id> \
 
 **Settings → Events** also lists recent events and what each did.
 
-A task's title and prompt can quote the event: `{{issue.title}}` is replaced by that field, and `{{area ?? "none"}}` says what to write when the event has none. `{{$key}}` is the event's key and `{{$count}}` how often it has come.
+Each run's title and the prompt can quote the event: `{{issue.title}}` is replaced by that field, and `{{area ?? "none"}}` says what to write when the event has none. `{{$key}}` is the event's key and `{{$count}}` how often it has come. Write the run title in the field under **On event**, such as `#{{issue.number}} {{issue.title}}`; the task keeps its own title.
 
 ## Fix errors as they happen
 

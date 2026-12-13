@@ -68,7 +68,7 @@ global.S = { liveOutput: { do: { text: 'streaming text', turnId: 'turn-1', role:
 let bubble, thread;
 global.document.getElementById = (id) => (id === 'live-bubble' ? bubble : id === 'ck-thread' ? thread : null);
 eval(extractFn('updateLiveBubble'));
-for (const name of ['liveOutputFor', 'liveOutputsFor', 'liveTextOf', 'turnStartSeq', 'liveSpeaker', 'liveBubbleRole', 'sharedConversation', 'participantLabelOf']) eval(extractFn(name));
+for (const name of ['liveOutputFor', 'liveOutputsFor', 'liveTextOf', 'turnStartSeq', 'liveSpeaker', 'liveBubbleRole', 'sharedConversation', 'hasCalledAgents', 'participantLabelOf']) eval(extractFn(name));
 for (const name of ['captureConversationScroll', 'restoreConversationScroll', 'paintConversationEnd']) eval(extractFn(name));
 
 function makeBubble() {

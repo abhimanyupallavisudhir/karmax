@@ -128,13 +128,17 @@ export function codexDynamicTools(remote: boolean): Array<{ type: string; name: 
   }));
 }
 
-/** Codex's own tools a task without a computer turns off: shell, patching,
- * web search, images, browser and computer use, apps, plugins, sub-agents. */
+/** Codex's own tools a task without a computer turns off: shell, web search,
+ * images, browser and computer use, apps, plugins, sub-agents. No setting turns
+ * off `apply_patch` (the model catalog declares it; Codex had already dropped
+ * `include_apply_patch_tool`, and since 0.175.0 an unknown `-c` key is fatal to
+ * `codex exec`): the read-only sandbox keeps it from writing. Every key here must
+ * be one the pinned Codex knows (tests/codex-config-overrides.test.ts). */
 export const CODEX_PLATFORM_ONLY_FLAGS: readonly string[] = [
   ...['shell_tool', 'unified_exec', 'view_image', 'image_generation', 'in_app_browser', 'browser_use', 'browser_use_external',
     'computer_use', 'apps', 'plugins', 'multi_agent', 'memories', 'skill_mcp_dependency_install', 'tool_suggest']
     .flatMap((feature) => ['-c', `features.${feature}=false`]),
-  '-c', 'include_apply_patch_tool=false', '-c', 'web_search="disabled"',
+  '-c', 'web_search="disabled"',
 ];
 
 /**
@@ -169,6 +173,18 @@ export async function ensureLocalCodexSessionTools(configHome: string, session: 
  * the environment variable it reads its key from. */
 const GATEWAY_PROVIDER = 'tavya';
 const GATEWAY_KEY_ENV = 'TAVYA_MODEL_KEY';
+
+/** The `-c` overrides that point Codex at a model gateway's Responses API. */
+export function codexGatewayFlags(baseUrl: string): string[] {
+  return [
+    '-c', `model_provider=${JSON.stringify(GATEWAY_PROVIDER)}`,
+    '-c', `model_providers.${GATEWAY_PROVIDER}.name=${JSON.stringify(BRAND)}`,
+    '-c', `model_providers.${GATEWAY_PROVIDER}.base_url=${JSON.stringify(baseUrl)}`,
+    '-c', `model_providers.${GATEWAY_PROVIDER}.env_key=${JSON.stringify(GATEWAY_KEY_ENV)}`,
+    '-c', `model_providers.${GATEWAY_PROVIDER}.wire_api="responses"`,
+    '-c', `model_providers.${GATEWAY_PROVIDER}.supports_websockets=false`,
+  ];
+}
 
 export class CodexAdapter implements AgentAdapter {
   readonly provider = 'codex' as const;
@@ -563,14 +579,7 @@ export class CodexAdapter implements AgentAdapter {
     // Through a model gateway: a Responses provider Codex reads its key for from
     // the environment (never the command line, which other processes can read).
     if (gateway) env[GATEWAY_KEY_ENV] = gateway.apiKey;
-    const gatewayFlags = gateway ? [
-      '-c', `model_provider=${JSON.stringify(GATEWAY_PROVIDER)}`,
-      '-c', `model_providers.${GATEWAY_PROVIDER}.name=${JSON.stringify(BRAND)}`,
-      '-c', `model_providers.${GATEWAY_PROVIDER}.base_url=${JSON.stringify(gateway.baseUrl)}`,
-      '-c', `model_providers.${GATEWAY_PROVIDER}.env_key=${JSON.stringify(GATEWAY_KEY_ENV)}`,
-      '-c', `model_providers.${GATEWAY_PROVIDER}.wire_api="responses"`,
-      '-c', `model_providers.${GATEWAY_PROVIDER}.supports_websockets=false`,
-    ] : [];
+    const gatewayFlags = gateway ? codexGatewayFlags(gateway.baseUrl) : [];
     const custody = remote ? undefined : createCustodyEnv(env);
     if (custody) env = custody.env;
 
@@ -738,7 +747,7 @@ export class CodexAdapter implements AgentAdapter {
 
     const notificationTrace = await currentTiming();
     // A sub-agent's thread reports everything on this same connection — its items,
-    // and its own turn/started, turn/completed and error (Codex 0.174.0, recorded in
+    // and its own turn/started, turn/completed and error (Codex 0.177.3, recorded in
     // tests/fixtures/codex-subagent-events.json). Only the main thread's turn is the
     // turn this activity runs, steers and stops; a sub-agent finishing ends nothing.
     const bySubagent = (params: any) => !!threadId && !!params?.threadId && params.threadId !== threadId;

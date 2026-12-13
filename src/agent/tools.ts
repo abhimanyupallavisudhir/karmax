@@ -10,6 +10,8 @@ import { continuedReply } from '../domain/forks.js';
 import { applicableSubTaskActions, reviewedBy } from '../domain/sub-task-responses.js';
 import { assertMessageForms } from '../domain/message-forms.js';
 import { readWorldFilePrefix } from '../world/file-prefix.js';
+import { writeWorldStream } from '../world/stream-to-world.js';
+import { GENERATION_REFERENCE_MAX_BYTES, GENERATION_REQUEST_MAX_BYTES } from '../domain/generation-limits.js';
 import { startJob, jobStatuses, describeJobs, listJobs, stopJobs, MAX_JOB_NAME } from '../world/jobs.js';
 import { ACTIONS_REPOSITORY, PLATFORM_API_CATALOG } from '../platform/catalog.js';
 import { updateTodos } from '../platform/todo-tool.js';
@@ -49,8 +51,6 @@ export interface ToolSchema {
 }
 
 const MAX_OUTPUT = 12_000;
-/** generate: input images read from the world, at most this large. */
-const MEDIA_REFERENCE_MAX_BYTES = 20_000_000;
 /** generate: how often a waiting video is polled (tests shorten it). */
 const mediaPollMs = () => Number(process.env.KARMAX_MEDIA_POLL_MS) || 15_000;
 const MEDIA_EXTENSIONS: Record<string, string> = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif',
@@ -270,7 +270,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
           items: { type: 'string' },
           minItems: 1,
           maxItems: 32,
-          description: 'With needs_input: who to ask — user:<id>, @team:<slug>, @creator, @maintainers, @admins, @superadmins, @owners, @project, or @all (see escalate_to_human). Default: whoever answers this task\'s questions (for a sub-task, its parent).',
+          description: 'With needs_input: who to ask — user:<id>, @team:<slug>, @creator, @maintainers, @admins, @superadmins, @owners, @project, or @all (see escalate_to_human). Default: whoever answers this task\'s questions (for a sub-task, its parent; for a task another task\'s agent created, that agent).',
         },
         urgency: URGENCY_PARAMETER,
         replaces: { type: 'string', description: 'With needs_input: the id of an open question of yours this one replaces (as update_status lists it, e.g. "form:ask-12:0"); it is closed as Replaced.' },
@@ -791,7 +791,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   },
   {
     name: 'update_status',
-    description: "Keep a task's Status card current: the one card beside its conversation that tells the people it works for everything they need to know now, since what matters gets lost in single messages. Sections: you (Needs you: a step a person takes outside tavya; never a question), answers (title = their question, body = your current answer), info (plans, designs, trade-offs; group names a sub-section), work (Agent's work: one user-facing item per thing asked for, with a status). Each item is applied in order: a new id adds it, a known id updates it in place (so saying it again never duplicates it: replace an answer, never append), delete: true removes one you added. now sets the one line at the top: what you are doing, waiting on or blocked on. Returns the card, with what the task waits on from people (your forms and questions, its requests, its Review) as read-only Needs-you items that tick themselves when answered; pass nothing to just read it.",
+    description: "Keep a task's Status card current: the one card beside its conversation that tells the people it works for everything they need to know now, since what matters gets lost in single messages. Sections: you (Needs you: a step a person takes outside tavya; never a question), answers (title = their question, body = your current answer), info (plans, designs, trade-offs; group names a sub-section), work (Agent's work: one user-facing item per thing asked for, with a status). Each item is applied in order: a new id adds it, a known id updates it in place (so saying it again never duplicates it: replace an answer, never append), delete: true removes one you added (and its attachments). attachments backs an item with evidence people open in one click, under its body: the same run/open actions as create_review_info, with the same limits; a file of your world is saved as it is at that moment (so attach it again after changing it), a web page is a link, a command runs in your world. Said again they replace the item's attachments; [] removes them. now sets the one line at the top: what you are doing, waiting on or blocked on. Returns the card, with what the task waits on from people (your forms and questions, its requests, its Review) as read-only Needs-you items that tick themselves when answered; pass nothing to just read it.",
     parameters: {
       type: 'object',
       properties: {
@@ -808,6 +808,18 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
           task: { type: 'string', description: 'work: the task doing it (#12 or its id); its end closes the item.' },
           group: { type: 'string', description: 'info only: a sub-section, e.g. "Trade-offs".' },
           done: { type: 'boolean', description: 'you: ticked. work: same as status done.' },
+          attachments: { type: 'array', description: 'Evidence for it (a screenshot, report, chart, video; a page; a command): replaces its attachments; [] removes them.', items: {
+            type: 'object',
+            properties: {
+              kind: { type: 'string', enum: ['open', 'run'] },
+              label: { type: 'string', description: 'Short name people see.' },
+              target: { type: 'string', description: 'open: a file of your world (world-relative path; saved now, at most 100 MiB) or an absolute URL. Not source code.' },
+              command: { type: 'string', description: 'run: the shell command executed in your world.' },
+              server: { type: 'boolean', description: 'run: a long-lived server (stream logs + Stop).' },
+              openUrls: { type: 'array', items: { type: 'string' }, description: 'run: URLs to open once it is up.' },
+            },
+            required: ['kind', 'label'],
+          } },
           delete: { type: 'boolean' },
         }, required: ['id'] } },
       },
@@ -816,14 +828,18 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   },
   {
     name: 'read_notes',
-    description: 'Read a task\'s Notes: its agent\'s working memory (plan, open threads, decisions, how-tos), the wiki page tasks/<num>/notes of its project, always as the main wiki has it. Returns the markdown and its revision (what a whole rewrite names). Defaults to your own task.',
-    parameters: { type: 'object', properties: { task: { type: 'string', description: 'A task id or its number in your project; omit for your own.' } } },
+    description: 'Read a task\'s Notes: an agent\'s working memory (plan, open threads, decisions, how-tos), the wiki page tasks/<num>/notes of its project (an agent called in with @ keeps its own, tasks/<num>/notes-agent-N), always as the main wiki has it. Returns the markdown, its revision (what a whole rewrite names) and the task\'s pages. Defaults to your own task and your own Notes.',
+    parameters: { type: 'object', properties: {
+      task: { type: 'string', description: 'A task id or its number in your project; omit for your own.' },
+      agent: { type: 'string', description: 'Whose Notes: do (the main agent) or agent-1, …; omit for your own.' },
+    } },
   },
   {
     name: 'update_notes',
     description: 'Write your task\'s Notes, saved at once to the main wiki (no pull request; every version kept in its history; people read and can edit them too). Prefer edits: [{old, new}], each replacing text found exactly once in the Notes as they are now. To replace them whole, send content with base_revision (the revision you read; "" when there are none yet): refused if someone changed them since. Keep in them what a fresh session would otherwise lose (at most 64000 characters): instructions, preferences and promises from people (who, when), facts to act on, the plan, open threads and why they wait.',
     parameters: { type: 'object', properties: {
       task: { type: 'string', description: 'Omit for your own task.' },
+      agent: { type: 'string', description: 'Whose Notes: do (the main agent) or agent-1, …; omit for your own.' },
       edits: { type: 'array', items: { type: 'object', properties: { old: { type: 'string' }, new: { type: 'string' } }, required: ['old', 'new'] } },
       content: { type: 'string', description: 'The whole Notes (markdown, no frontmatter).' },
       base_revision: { type: 'string' },
@@ -1445,6 +1461,8 @@ export function platformToolHandlers(
   /** Read per command: project secrets can change mid-turn. */
   workEnv?: () => Record<string, string>,
 ): Record<string, (args: any) => Promise<string>> {
+  /** Whose Notes a read_notes/update_notes call names (absent: the caller's own). */
+  const notesAgentQuery = (agent: unknown) => typeof agent === 'string' && agent.trim() ? `?agent=${encodeURIComponent(agent.trim())}` : '';
   const platformRequest = (method: string, requestPath: string, body?: unknown) => {
     if (!ctx.platformRequest) throw new Error(`${BRAND} gateway is unavailable to this agent`);
     return ctx.platformRequest(method, requestPath, body);
@@ -1860,19 +1878,25 @@ export function platformToolHandlers(
       const otherProvider = !!args?.provider && args.provider !== 'openrouter';
       if (!target && (kind !== 'text' || otherProvider)) throw new Error('path is required: where to save it in this world');
       type Result = { status: string; jobId?: string; model?: string; quoteUsd?: number; costUsd?: number; funding?: string; error?: string; output?: unknown;
-        text?: string; files?: Array<{ mediaType: string; base64: string }> };
-      const job = (id: string) => `/api/organizations/${org}/generations/${encodeURIComponent(id)}?content=1`;
+        text?: string; outputs?: number; files?: Array<{ mediaType: string; base64: string }> };
+      // A job's files are never asked for as JSON: they stream from …/content into the world (#1396).
+      const job = (id: string) => `/api/organizations/${org}/generations/${encodeURIComponent(id)}`;
       let result: Result;
       if (args?.job_id) {
         result = await platformRequest('GET', job(String(args.job_id))) as Result;
       } else {
+        let encoded = 0;
         const references = await Promise.all(((Array.isArray(args?.references) ? args.references : []) as Array<{ path?: string; url?: string; role?: string }>).map(async (ref) => {
           const role = ref?.role ? { role: String(ref.role) } : {};
           if (!ref?.path) return { url: String(ref?.url ?? ''), ...role };
           const bytes = await world.readFileBuffer(String(ref.path));
-          if (bytes.length > MEDIA_REFERENCE_MAX_BYTES) throw new Error(`${ref.path} is larger than ${MEDIA_REFERENCE_MAX_BYTES / 1e6} MB`);
-          return { url: `data:${mediaTypeOf(String(ref.path))};base64,${bytes.toString('base64')}`, ...role };
+          if (bytes.length > GENERATION_REFERENCE_MAX_BYTES) throw new Error(`${ref.path} is larger than ${GENERATION_REFERENCE_MAX_BYTES / 1e6} MB`);
+          const url = `data:${mediaTypeOf(String(ref.path))};base64,${bytes.toString('base64')}`;
+          encoded += url.length;
+          return { url, ...role };
         }));
+        if (encoded > GENERATION_REQUEST_MAX_BYTES - 1024 * 1024)
+          throw new Error(`the reference images come to more than ${GENERATION_REQUEST_MAX_BYTES / 1024 / 1024 - 1} MiB as base64: send fewer or smaller ones (a JPEG, or scaled down), or https URLs to them`);
         result = await platformRequest('POST', `/api/organizations/${org}/generations`, {
           kind: args?.kind, provider: args?.provider, input: args?.input, prompt: args?.prompt, model: args?.model, maxCostUsd: args?.max_cost_usd, system: args?.system,
           maxTokens: args?.max_tokens, effort: args?.effort, aspectRatio: args?.aspect_ratio, resolution: args?.resolution,
@@ -1894,14 +1918,27 @@ export function platformToolHandlers(
         if (target) { await world.writeFile(target, result.text); ctx.emit(`generated ${target}`); }
         return JSON.stringify({ ...summary, ...(target ? { saved: [target] } : {}), text: result.text });
       }
-      if (result.status === 'completed' && result.files?.length) {
+      const jobOutputs = result.files ? 0 : result.jobId ? Math.max(0, Math.floor(Number(result.outputs ?? 1)) || 0) : 0;
+      if (result.status === 'completed' && (result.files?.length || jobOutputs)) {
         const saved: string[] = [];
-        for (const [index, file] of result.files.entries()) {
-          const where = mediaPath(target, file.mediaType, index, result.files.length);
-          const bytes = Buffer.from(file.base64, 'base64');
-          if (world.writeFileBuffer) await world.writeFileBuffer(where, bytes);
-          else throw new Error('this world cannot store binary files');
-          saved.push(where);
+        if (result.files?.length) {
+          // Images and speech come back in the answer itself.
+          for (const [index, file] of result.files.entries()) {
+            const where = mediaPath(target, file.mediaType, index, result.files.length);
+            if (world.writeFileBuffer) await world.writeFileBuffer(where, Buffer.from(file.base64, 'base64'));
+            else throw new Error('this world cannot store binary files');
+            saved.push(where);
+          }
+        } else {
+          // A job's files (a video, another provider's output) stream from the gateway straight into the world.
+          if (!ctx.platformDownload) throw new Error(`${BRAND} gateway is unavailable to this agent`);
+          for (let index = 0; index < jobOutputs; index++) {
+            const file = await ctx.platformDownload(`${job(result.jobId!)}/content?index=${index}`);
+            const where = mediaPath(target, file.mediaType, index, jobOutputs);
+            await writeWorldStream(world, where, file.body, { expectedBytes: file.bytes })
+              .catch((error: unknown) => { throw new Error(`${where} was not saved (${error instanceof Error ? error.message : String(error)}): call generate again with job_id ${result.jobId} and path to collect it`); });
+            saved.push(where);
+          }
         }
         ctx.emit(`generated ${saved.join(', ')}`);
         // Another provider's output says what each file is (clip ids, titles, durations…).
@@ -2009,12 +2046,14 @@ export function platformToolHandlers(
     },
     async read_notes(args) {
       const task = encodeURIComponent(String(args?.task ?? ctx.taskId ?? ''));
-      const notes = await platformRequest('GET', `/api/tasks/${task}/agent-notes`) as { path: string; content: string; revision: string; exists: boolean; longRunning: boolean };
-      return JSON.stringify({ path: notes.path, revision: notes.revision, longRunning: notes.longRunning, content: notes.exists ? notes.content : '(none yet)' });
+      const notes = await platformRequest('GET', `/api/tasks/${task}/agent-notes${notesAgentQuery(args?.agent)}`) as { path: string; content: string;
+        revision: string; exists: boolean; longRunning: boolean; pages?: Array<{ agent: string; label: string; path: string }> };
+      return JSON.stringify({ path: notes.path, revision: notes.revision, longRunning: notes.longRunning, content: notes.exists ? notes.content : '(none yet)',
+        ...((notes.pages?.length ?? 0) > 1 ? { pages: notes.pages!.map((page) => ({ agent: page.agent, label: page.label, path: page.path })) } : {}) });
     },
     async update_notes(args) {
       const task = encodeURIComponent(String(args?.task ?? ctx.taskId ?? ''));
-      return JSON.stringify(await platformRequest('PUT', `/api/tasks/${task}/agent-notes`, {
+      return JSON.stringify(await platformRequest('PUT', `/api/tasks/${task}/agent-notes${notesAgentQuery(args?.agent)}`, {
         ...(Array.isArray(args?.edits) ? { edits: args.edits } : {}),
         ...(typeof args?.content === 'string' ? { content: args.content } : {}),
         ...(typeof args?.base_revision === 'string' ? { baseRevision: args.base_revision } : {}),

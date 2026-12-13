@@ -5,7 +5,9 @@ import * as __asyncCollections from '../util/async-collections.js';
 import { CEO_KEY, RETIRE_NEEDS_PERSON, RETIRE_NOT_CANCEL, RETIRE_TARGET, retireLabel } from '../domain/coordinator.js';
 import { cleanedReviewFiles } from '../domain/changed-files.js';
 import { withSpendResolutions } from './spend-review.js';
-import { withReviewArtifacts } from '../store/review-artifacts.js';
+import { isWebTarget, releaseReviewArtifacts, snapshotReviewArtifact, withReviewArtifacts } from '../store/review-artifacts.js';
+import { ReviewInfoRejected, validateReviewActions } from '../agent/review-info.js';
+import { worldHandleForView } from '../world/resolve.js';
 import { projectAutonomy, setUpAutonomy } from './autonomous-projects.js';
 import { normalizeSharing, personalAskText, possessive, sharingAllows, sharingAlwaysFor, sharingShows } from '../domain/personal-items.js';
 import { ownerOnlyText, personalAvatar, personalDecider, personalSpendAsk } from './personal-owner.js';
@@ -56,12 +58,12 @@ import {
   AGENT_QUEUE_WORKFLOW,
 } from '../coordinators/names.js';
 import { templateContent, templateName, templateParams, templateAuthorization } from '../domain/task-templates.js';
-import { derivedTaskTitle, forkSourceId, givenTaskTitle, type ForkSource } from '../domain/task-title.js';
+import { derivedTaskTitle, forkSourceId, givenTaskTitle, taskNaming, type ForkSource } from '../domain/task-title.js';
 import { landsByPushOnTavya } from '../domain/hosted-repository.js';
 import { assertMessageForms } from '../domain/message-forms.js';
 import { TaskRecord, TaskView, AttentionAsk, Message, Project, TaskInput, ImageRef, FileRef, Tag, SavedView, TaskTemplate, TaskQuery, AgentRole, AgentSpec, AgentAuthority, FieldSpec, Provider, PrincipalRef, ConfirmationPolicy, OrganizationExecutionPolicy, Stage, StageTransition, TaskRecoveryCheckpoint, AuthorizationSelection, mergeQueueDomains, Urgency, DEFAULT_URGENCY, normalizeUrgency, remotePolicyOf, ResourceAccess, ResourceTarget, type Avatar, type InheritedConversation, type TaskCreatedVia, type TaskCreator, type ConfirmConfig, type Repository } from '../domain/types.js';
 import { hasActiveTriggers, cloneParamsWithoutTriggers, normalizeTriggers, validateTriggers, forcesRepeatable, awaitsSuccessOf, isSeries,
-  normalizeFollowUpTriggers, validateFollowUpTriggers, followUpTriggerSummary, followUpsAfterFiring, taskUnstarted, type FollowUpTrigger, type TaskTrigger, isTrigger } from '../domain/triggers.js';
+  normalizeFollowUpTriggers, validateFollowUpTriggers, followUpTriggerSummary, followUpsAfterFiring, taskUnstarted, eventRunTitle, type FollowUpTrigger, type TaskTrigger, isTrigger } from '../domain/triggers.js';
 import { STORE_TASKS, runsOnInstall, storeTaskIsAvatar, storeTaskNeeds, storeTaskRepeatable, takenFromStore, type StoreNeed, type StoreTask } from '../domain/task-store.js';
 import { EventRunRefused, applyTriggerContext, followUpMessage, normalizeEventInput, type KeyedRun, type ProjectEvent, type ProjectEventClaim,
   type ProjectEventInput, type ProjectEventOrigin, type TriggerContext } from '../domain/project-events.js';
@@ -92,7 +94,7 @@ import { paths } from '../config/paths.js';
 import { defaultProvider } from '../agent/adapters.js';
 import { MAX_FILE_BYTES, MAX_FILES_BYTES_PER_MESSAGE, MAX_FILES_PER_MESSAGE, sanitizeAttachmentName } from '../store/attachments.js';
 import { WikiScope, wikiRoot, listWiki, readWikiPage, writeWikiPage, deleteWikiPage, moveWikiPage, collectDefaultPages, isDefaultDelivered, searchWiki, suggestWiki, safeWikiPath, parseFrontmatter, renderWikiToc, resolveBuiltins, BUILTIN_WIKI_ENTRIES, BUILTIN_WIKI_PREFIX, WikiConflict } from '../wiki/wiki.js';
-import { NOTES_MAX_CHARS, longRunningOn, longRunningSwitchedText, notesPageContent, notesPath, pageBodyOf, taskLabel } from '../domain/long-running.js';
+import { NOTES_MAX_CHARS, longRunningOn, longRunningSwitchedText, notesAgent, notesPageAgent, notesPageContent, notesPath, pageBodyOf, taskLabel } from '../domain/long-running.js';
 import { longRunningToldKey, notesNoticeKey, notesWrittenKey } from '../activities/long-running.js';
 import { copyRemoteWiki, RemoteWikiSnapshots } from '../wiki/remote-snapshot.js';
 import { ensureOrganizationWiki, organizationWikiPublishTarget } from '../wiki/organization-wiki.js';
@@ -164,11 +166,11 @@ import type { AccountLeaseAnswer, AccountQueueView } from '../coordinators/accou
 import type { SchedulingQueueTask, SchedulingQueueView } from '../scheduling/view.js';
 import { assertAgentSpec, childComputer, childPriceBy, inheritedComputer, subTaskParams, colonAgentKeys } from './agent-params.js';
 import { CALLED_AGENT_FIELD, agentSpecsByParticipant, authorityKey, normalizeAgentAuthority, type StoredAgentAuthorization } from './agent-authority.js';
-import { continuesInNewTask, endedTaskAnswer, endedTaskAsk, forkConversation, forkCut, forkedAgent, forkSourceRole, type AgentChoice, type EndedTaskAsk, type ForkCut } from '../domain/forks.js';
+import { continuesInNewTask, endedTaskAnswer, endedTaskAsk, forkConversation, forkCut, forkedAgent, forkSourceRole, inheritForkAgent, type AgentChoice, type EndedTaskAsk, type ForkCut } from '../domain/forks.js';
 import { EndedRunError } from './ended-run.js';
 import { forkFilesFor, sourceConversation } from '../world/fork-files.js';
-import { turnAgent } from '../agent/fork-at.js';
-import { AGENT_SELECTOR, MAIN_AGENT, agentSelector, conversationFor, isParticipantKey, nextAgentKey, participantLabel, selectorAgent } from '../domain/participants.js';
+import { forkSourceRan, turnAgent } from '../agent/fork-at.js';
+import { AGENT_SELECTOR, MAIN_AGENT, agentSelector, conversationFor, isParticipantKey, nextAgentKey, participantLabel, participantLabels, selectorAgent, taskAgentKeys } from '../domain/participants.js';
 import type { CredentialBroker } from '../autonomy/broker.js';
 import type { ProjectResourceService } from '../world/resources.js';
 import { lifecycleReplacementKey } from './lifecycle-replacement.js';
@@ -180,7 +182,7 @@ import { throughYouText, viaParent, type Via } from './sub-task-asks.js';
 import { TaskTodos, statusState, type TodoCaller, type TodoInput } from './task-todos.js';
 import { TaskBookmarks, type BookmarkCaller } from './task-bookmarks.js';
 import type { BookmarkView } from '../domain/bookmarks.js';
-import { OWN_AGENT, statusTask, type StatusNow, type TodoItemView, type TodoList } from '../domain/todos.js';
+import { OWN_AGENT, statusTask, type StatusAttachment, type StatusNow, type TodoItemView, type TodoList, type TodoRow } from '../domain/todos.js';
 import { offeredOwners, personalRequestTitle, taskRequests, type RawRequest } from './task-asks.js';
 import { askClosuresKey, askDismissalsKey, askOpen, readAskClosures, readAsksOpenFrom, readAskDismissals, waitSignature, type AskClosure, type RequestRecord, type AskClosures, type AskDismissals, type AskDismissalState } from '../domain/task-asks.js';
 import type { TodoAskContext } from './task-todos.js';
@@ -1643,14 +1645,12 @@ export class KarmaxApi {
       const at = (resumeFrom as Record<string, unknown>).at;
       if (at !== undefined && (typeof at !== 'string' || !(await this.sourceCut(resumeFrom as { taskId: string; role?: string; at: string })).cut.last))
         throw new ValidationError('nothing was said before that message; start a new task instead');
-      // A fork that names no harness or model runs on its source's agent, never
-      // on the project's default (#1339): the API, the CLI and `fork_agent`
-      // store exactly what the task form shows.
+      // A fork that names no model runs on its source's agent, never on the
+      // project's default (#1339, #1423 for one naming only its harness): the
+      // API, the CLI and `fork_agent` store exactly what the task form shows.
       const spec = value as Partial<AgentSpec>;
-      if (!spec.provider && !spec.model) {
-        const agent = await this.forkSourceAgent(resumeFrom as NonNullable<AgentSpec['resumeFrom']>);
-        if (agent) Object.assign(spec, agent, spec.effort ? { effort: spec.effort } : {});
-      }
+      if (!spec.model) Object.assign(spec, inheritForkAgent(spec,
+        await this.forkSourceAgent(resumeFrom as NonNullable<AgentSpec['resumeFrom']>)));
     }
   }
 
@@ -2554,8 +2554,12 @@ export class KarmaxApi {
 
     // A title given is manual: nothing renames it. Without one the task is
     // named automatically, as the console's title field showed it.
-    const givenTitle = givenTaskTitle(args.title);
-    const title = givenTitle ?? derivedTaskTitle({ ...resolved, coordinator: taskOverrides.coordinator }, (await this.titleForkSource(taskOverrides)));
+    // One with `{{…}}` on a task an event starts is how it titles each run, and
+    // the task gets another name (taskNaming).
+    const naming = taskNaming(givenTaskTitle(args.title), { ...resolved, coordinator: taskOverrides.coordinator,
+      template: taskOverrides.template, triggers: taskOverrides.triggers }, undefined, (await this.titleForkSource(taskOverrides)));
+    const { title } = naming;
+    if (naming.triggers) taskOverrides.triggers = naming.triggers as unknown as ValueMap[string];
     const rolePrompt = coordinatorRoleMarker(taskOverrides, String(taskOverrides.prompt ?? resolved.prompt ?? ''));
     const createdBy = args.createdBy ?? (await this.taskCreator(caller, project.id));
     const principal = mainAvatar ? avatarPrincipal(mainAvatar.id) : caller.principal;
@@ -2591,7 +2595,7 @@ export class KarmaxApi {
       let task = (await this.deps.store.createTask({
         projectId: args.projectId,
         title,
-        titleManual: !!givenTitle,
+        titleManual: naming.manual,
         workflow,
         workflowVersion: manifest.version,
         params: {
@@ -3043,7 +3047,10 @@ export class KarmaxApi {
       const role = field.role as AgentRole;
       const selected = input.agents?.[role];
       const base = (await resolver.resolve(role, input.profiles, undefined, input.projectId));
-      const profile = applyAgentSpec(base, selected);
+      // As the turn resolves it (core.ts turnProfile): a fork naming no model runs on its source's.
+      const own = selected?.resumeFrom?.taskId && !selected.model
+        ? inheritForkAgent(selected, await forkSourceRan(this.deps.store, selected.resumeFrom, role)) : selected;
+      const profile = applyAgentSpec(base, own);
       out[role] = {
         provider: profile.provider,
         ...(profile.model ? { model: profile.model } : {}),
@@ -4609,7 +4616,9 @@ export class KarmaxApi {
    * stripped so it's a plain one-off execution with its own history. Used on
    * each trigger fire of a repeatable series, and by "Run again".
    */
-  async spawnRun(token: string, seriesId: string, trigger?: TriggerContext): Promise<TaskRecord> {
+  async spawnRun(token: string, seriesId: string, trigger?: TriggerContext,
+    /** The trigger that fired, whose `title` names the run. */
+    cause?: TaskTrigger): Promise<TaskRecord> {
     const series = (await this.deps.store.getTask(seriesId));
     // Scope the check to the series' own project (the run inherits it), so a
     // project-scoped token cannot spawn a run from another project's series.
@@ -4626,12 +4635,13 @@ export class KarmaxApi {
     // Each run listens for the series' follow-up triggers; the series never runs.
     const followUpTriggers = normalizeFollowUpTriggers(series.params);
     const inherited = { ...cloneParamsWithoutTriggers(series.params), ...(followUpTriggers.length ? { followUpTriggers } : {}), runOf: seriesId };
-    const shaped = trigger ? applyTriggerContext(series.title, inherited, trigger) : { title: series.title, params: inherited };
+    // Its event fills the run title of the trigger that fired; a run by hand is named as its series.
+    const shaped = trigger ? applyTriggerContext(series.title, inherited, trigger, eventRunTitle(series.params, cause)) : { title: series.title, params: inherited };
     let run = (await this.deps.store.createTask({
       projectId: series.projectId,
       listId: series.listId,
       title: shaped.title,
-      titleManual: series.titleManual !== false,
+      titleManual: series.titleManual !== false || shaped.title !== series.title,
       workflow: series.workflow,
       workflowVersion: series.workflowVersion,
       params: shaped.params,
@@ -4704,7 +4714,7 @@ export class KarmaxApi {
     const caller = (await this.require(token, 'create_task', { projectId: armed?.projectId, taskId }));
     if (!armed) throw new NotFoundError(`no task ${taskId}`);
 
-    if (mode === 'clone') return { startedTaskId: (await this.spawnRun(token, taskId, trigger)).id };
+    if (mode === 'clone') return { startedTaskId: (await this.spawnRun(token, taskId, trigger, cause)).id };
     if (mode === 'followUp') return this.fireFollowUp(taskId, trigger, cause, text);
     // A one-off task stays its creator's; one a linked chat sender started does
     // only what both may do (wiki planned/assistant §3).
@@ -4715,7 +4725,7 @@ export class KarmaxApi {
     const { task, shaped, fired } = (await this.deps.store.transaction(async () => {
       (await this.deps.store.lockTask(taskId));
       const task = (await this.deps.store.getTask(taskId)) ?? armed;
-      const shaped = trigger ? applyTriggerContext(task.title, task.params as Record<string, unknown>, trigger) : undefined;
+      const shaped = trigger ? applyTriggerContext(task.title, task.params as Record<string, unknown>, trigger, eventRunTitle(task.params, cause)) : undefined;
       const fired: Record<string, unknown> = { ...(shaped?.params ?? task.params as Record<string, unknown>), triggerState: 'fired' };
       delete fired.triggerPending;
       if (asker) Object.assign(fired, this.narrowedToAsker(fired, asker.capabilities));
@@ -5109,11 +5119,19 @@ export class KarmaxApi {
       const audience = await this.deps.store.humanAudience(task.id).catch(() => [] as string[]);
       const asks = !audience.length || (!!userId && audience.includes(userId)) || (reader.kind === 'agent' && reader.taskId !== task.id);
       question = asks ? { mayDecide: true } : { mayDecide: false, ...(await names(audience) ? { waitingOn: await names(audience) } : {}) };
-    } else if (reader && wait?.kind === 'parent' && task.parentTaskId) {
-      const parent = await this.deps.store.getTask(task.parentTaskId).catch(() => undefined);
-      question = reader.kind === 'agent' && reader.taskId === task.parentTaskId ? { mayDecide: true }
-        : { mayDecide: false, waitingOn: `Task ${parent?.num != null ? `#${parent.num}` : task.parentTaskId}'s agent` };
+    } else if (reader && wait?.kind === 'parent' && (wait.reviewerTask || task.parentTaskId)) {
+      // A sub-task's parent, or the agent that created a top-level task (#1391): that agent's to answer, nobody's step.
+      const above = (wait.reviewerTask ?? task.parentTaskId)!;
+      const parent = await this.deps.store.getTask(above).catch(() => undefined);
+      question = reader.kind === 'agent' && reader.taskId === above ? { mayDecide: true }
+        : { mayDecide: false, waitingOn: `Task ${parent?.num != null ? `#${parent.num}` : above}'s agent` };
+    } else if (reader && wait?.kind === 'responder') {
+      // Its agent Responder is answering it: not a person's step unless it escalates to them.
+      question = { mayDecide: false, waitingOn: 'the Responder' };
     }
+    // The agent Responder is answering the main agent's question (or asking its own about it): the main agent's open questions are its.
+    const responderAnswers = wait && ((wait.kind === 'responder' && !wait.participant) || wait.participant === 'responder')
+      ? { mayDecide: false as const, waitingOn: 'the Responder' } : undefined;
     let review: TodoAskContext['review'];
     if (view?.stage === 'review') {
       const reviewers = await this.deps.store.reviewAudienceOf(task.id).catch(() => [] as string[]);
@@ -5125,7 +5143,7 @@ export class KarmaxApi {
       .filter((id): id is string => !!id && id !== task.id);
     return { path: await this.todoTaskPath(task), requests, dismissals: await this.askDismissals(task.id),
       closures: readAskClosures(closureRecord), ...(readAsksOpenFrom(closureRecord) !== undefined ? { openFrom: readAsksOpenFrom(closureRecord) } : {}),
-      answeringTasks, question, review,
+      answeringTasks, question, review, ...(responderAnswers ? { responderAnswers } : {}),
       ...(reader && reader.taskId !== task.id ? { notNowRoute } : {}) };
   }
 
@@ -5360,8 +5378,10 @@ export class KarmaxApi {
     const forever = item.wait && view?.status === 'waiting' && !view.waitingFor?.until;
     if (forever && view?.actions?.some((action) => action.name === SIG.followUp)) {
       try {
+        // To the agent whose question it was (a Responder's own, say), whose pause it ends (#1391).
+        const asker = view?.waitingFor?.participant && this.sharedConversation(task) ? view.waitingFor.participant : undefined;
         await this.deliverSignal('message_agent', token, task.id, SIG.followUp,
-          `${note} Carry on without it, or ask again later if you still need it.`, undefined, undefined, undefined, undefined, undefined,
+          `${note} Carry on without it, or ask again later if you still need it.`, asker, undefined, undefined, undefined, undefined,
           await this.speaker(await this.require(token, 'message_agent', { projectId: task.projectId, taskId: task.id })));
         return this.listTodos(token, taskId);
       } catch { /* told on its next turn instead */ }
@@ -5498,7 +5518,9 @@ export class KarmaxApi {
   /** `POST /api/tasks/:id/todos`: add an item, or update the one with that `id`. */
   async addTodo(token: string, taskId: string, input: TodoInput): Promise<{ item: TodoItemView; created: boolean }> {
     const { task, caller } = await this.todoTask(token, taskId, true);
-    const result = await this.todos.add(taskId, task.projectId, caller, await this.todoInputTask(token, task, input));
+    const linked = await this.todoInputTask(token, task, input);
+    const result = await this.withTodoAttachments(task, caller, typeof input.id === 'string' ? input.id : undefined, linked,
+      (attached) => this.todos.add(taskId, task.projectId, caller, attached));
     if (result.lastYouTicked) await this.todoWake(token, task, result.item);
     const item = await this.settleLinkedTodo(input, result.item) ? await this.todos.item(taskId, result.item.id, caller) : result.item;
     return { item, created: !!result.created };
@@ -5507,15 +5529,89 @@ export class KarmaxApi {
   /** `PATCH /api/tasks/:id/todos/:itemId`: tick, untick, or edit one's own. */
   async updateTodo(token: string, taskId: string, itemId: string, patch: TodoInput & Record<string, unknown>): Promise<TodoItemView> {
     const { task, caller } = await this.todoTask(token, taskId, true);
-    const result = await this.todos.update(taskId, task.projectId, caller, itemId, await this.todoInputTask(token, task, patch));
+    const linked = await this.todoInputTask(token, task, patch);
+    const result = await this.withTodoAttachments(task, caller, itemId, linked,
+      (attached) => this.todos.update(taskId, task.projectId, caller, itemId, attached as TodoInput & Record<string, unknown>));
     if (result.lastYouTicked) await this.todoWake(token, task, result.item);
     return await this.settleLinkedTodo(patch, result.item) ? await this.todos.item(taskId, itemId, caller) : result.item;
   }
 
-  /** `DELETE /api/tasks/:id/todos/:itemId`: only whoever added it. */
+  /** `DELETE /api/tasks/:id/todos/:itemId`: only whoever added it. Its saved attachments go with it. */
   async deleteTodo(token: string, taskId: string, itemId: string): Promise<void> {
     const { task, caller } = await this.todoTask(token, taskId, true);
+    const before = await this.deps.store.todoRow(taskId, itemId);
     await this.todos.remove(taskId, task.projectId, caller, itemId);
+    await releaseReviewArtifacts(this.deps.store, this.deps.objects, taskId, savedAttachmentIds(before));
+  }
+
+  /**
+   * A change to an item with its attachments made ready (wiki
+   * features/task-status § Attachments): checked as `create_review_info`
+   * checks its actions, by the same code and limits, and each file of the
+   * task's world saved now — the same snapshot a Review attachment gets, so
+   * the item shows what it showed when attached, whatever the world does
+   * later. Only the task's own agents attach. Copies nothing names any more
+   * (replaced, removed, or saved for a change that was then refused) are
+   * deleted afterwards.
+   */
+  private async withTodoAttachments<T extends { item: TodoItemView }>(task: TaskRecord, caller: TodoCaller, itemId: string | undefined,
+    input: TodoInput, change: (input: TodoInput) => Promise<T>): Promise<T> {
+    if (input.attachments === undefined) return change(input);
+    if (caller.actor !== OWN_AGENT) throw new CapabilityError('only the task\'s own agents attach to its Status items');
+    const before = itemId ? await this.deps.store.todoRow(task.id, itemId) : undefined;
+    const attachments = await this.savedTodoAttachments(task, input.attachments);
+    const saved = savedAttachmentIds({ attachments: attachments ?? undefined });
+    let result: T;
+    try { result = await change({ ...input, attachments }); } catch (error) {
+      await releaseReviewArtifacts(this.deps.store, this.deps.objects, task.id, saved).catch(() => undefined);
+      throw error;
+    }
+    const kept = new Set(savedAttachmentIds(result.item));
+    await releaseReviewArtifacts(this.deps.store, this.deps.objects, task.id,
+      [...savedAttachmentIds(before), ...saved].filter((id) => !kept.has(id)));
+    return result;
+  }
+
+  /** Attachments checked, and each file of the task's world saved; null removes them. */
+  private async savedTodoAttachments(task: TaskRecord, raw: unknown): Promise<StatusAttachment[] | null> {
+    if (raw === null || (Array.isArray(raw) && !raw.length)) return null;
+    let actions: StatusAttachment[];
+    try { actions = validateReviewActions(raw, 'attachments') as StatusAttachment[]; }
+    catch (error) { throw new ValidationError(error instanceof ReviewInfoRejected ? error.message : String(error)); }
+    const files = [...new Set(actions.filter((action) => action.kind === 'open' && !isWebTarget(action.target!)).map((action) => action.target!))];
+    // Without an object store (a bare self-host) a file opens from the world, as a Review's does.
+    if (!files.length || !this.deps.objects) return actions;
+    const handle = (await this.deps.store.currentWorld(task.id)) as WorldHandle | undefined
+      ?? worldHandleForView(task.lastView, task.id, await this.deps.store.effectiveProjectConfig(task.projectId));
+    if (!handle) throw new ValidationError(`attachments: this task has no workspace to read ${files[0]} from; attach a web page (https://…) instead`);
+    const saved = new Map<string, string>();
+    const access = await this.openCollaborationWorld(task.id, handle);
+    try {
+      for (const target of files) {
+        try { saved.set(target, await snapshotReviewArtifact(this.deps.store, this.deps.objects, access.world, task.id, target)); }
+        catch (error) {
+          await releaseReviewArtifacts(this.deps.store, this.deps.objects, task.id, saved.values()).catch(() => undefined);
+          throw new ValidationError(`attachments: could not save ${target}: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+    } finally { await access.release(); }
+    return actions.map((action) => (action.kind === 'open' && saved.has(action.target!) ? { ...action, artifact: saved.get(action.target!)! } : action));
+  }
+
+  /**
+   * One attachment of a Status item, for whoever may read the task (`POST
+   * /api/tasks/:id/status/:itemId/attachment`): the gateway opens it (a
+   * file's saved copy) or, for whoever may run review actions, runs it. By
+   * `target` for a file (what the page shows), else by `index`.
+   */
+  async statusAttachment(token: string, taskId: string, itemId: string, pick: { index?: unknown; target?: unknown }): Promise<{ task: TaskRecord; attachment: StatusAttachment }> {
+    const { task, caller } = await this.todoTask(token, taskId, false);
+    const attachments = (await this.todos.item(taskId, itemId, caller)).attachments ?? [];
+    const attachment = typeof pick.target === 'string'
+      ? attachments.find((candidate) => candidate.kind === 'open' && candidate.target === pick.target)
+      : attachments[Number(pick.index)];
+    if (!attachment) throw new NotFoundError('This attachment is no longer on the item');
+    return { task, attachment };
   }
 
   /** What people changed on the list since the agent was last told (its turn's quiet note). Platform-internal. */
@@ -6065,13 +6161,16 @@ export class KarmaxApi {
     }
     // An automatic title follows the (edited) prompt (SPEC §10; wiki
     // features/task-titles) — through every edit, an emptied prompt too
-    // ("Task"). A manual one stays: someone named it, or a store automation's
-    // `#{{issue.number}} {{issue.title}}` names each of its runs. Written with
-    // the params, so an edit refused there renames nothing.
-    const retitled = task.titleManual === false ? derivedTaskTitle(base, (await this.titleForkSource(base))) : undefined;
+    // ("Task"). A manual one stays: someone named it. Written with the
+    // params, so an edit refused there renames nothing.
+    // A title with `{{…}}` becomes the run title of an event trigger the edit
+    // gives it, and the task is named otherwise (taskNaming).
+    const naming = taskNaming(task.titleManual === false ? undefined : task.title, base, task, (await this.titleForkSource(base)));
+    if (naming.triggers) base.triggers = naming.triggers;
     const write = async (params: Record<string, unknown>) => {
       (await this.writeUnstartedParams(taskId, params));
-      if (retitled !== undefined && retitled !== task.title) (await this.deps.store.setTaskTitle(taskId, retitled));
+      if (naming.title !== task.title || naming.manual !== (task.titleManual !== false))
+        (await this.deps.store.setTaskTitle(taskId, naming.title, naming.manual));
     };
     // No longer the project's Authorizer: its routes go back as they were.
     if (wasJudge && !duties) (await removeJudge(this.deps.store, task.projectId, taskId));
@@ -8284,7 +8383,7 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName} would 
     const ask = authorizationAsk({
       ...(request.target.queueAfterApproval ? { start: by ? { by } : {} } : {}),
       task: options.it ? 'it' : named,
-      agent: `${options.it ? 'its' : `${named}'s`} ${participant ? participantLabel(participant) : 'agent'}`,
+      agent: `${options.it ? 'its' : `${named}'s`} ${participant ? participantLabel(participant, taskAgentKeys(task)) : 'agent'}`,
       ...(level ? { level } : {}), scope, projects, credentials, missingCapabilities: request.missingCapabilities,
       ...(scope === 'organization' ? { organization: (await this.deps.store.getOrganization(request.organizationId))?.name } : {}),
     });
@@ -9595,11 +9694,43 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     return task;
   }
 
-  /** Where a task's Notes page is: by its number (shared by its attempts), else its id. */
-  private async notesPlace(task: TaskRecord): Promise<{ key: string; path: string; projectId: string }> {
+  /** Where an agent's Notes page of a task is: by the task's number (shared
+   *  by its attempts), else its id; the main agent's, or a called-in agent's. */
+  private async notesPlace(task: TaskRecord, agent: string = MAIN_AGENT): Promise<{ key: string; path: string; projectId: string; agent: string }> {
     const pointer = await this.deps.store.taskPointerAsync(task.id);
     const key = pointer?.num != null ? String(pointer.num) : task.id;
-    return { key, path: notesPath(key), projectId: task.projectId };
+    return { key, path: notesPath(key, agent), projectId: task.projectId, agent };
+  }
+
+  /** Whose Notes a request means: the agent it names (`do`, `agent-1`), else
+   *  the caller's own when it is an agent of this task called in with @, else
+   *  the main agent's. The Responder and Reviewers keep none, so theirs is the main page. */
+  private async notesAgentFor(token: string, task: TaskRecord, named?: string): Promise<string> {
+    if (named !== undefined && named.trim()) {
+      const agent = notesAgent(named.trim());
+      if (!agent) throw new ValidationError(`${named} keeps no Notes: name the main agent (do) or an agent called in (agent-1, …).`);
+      return agent;
+    }
+    const caller = await this.deps.tokens.verify(token);
+    const own = caller?.participant && caller.participant !== MAIN_AGENT ? notesAgent(caller.participant) : undefined;
+    if (!own || !caller?.taskId) return MAIN_AGENT;
+    const attempts = new Set((await this.deps.store.attemptsOf(task.id).catch(() => [task])).map((t) => t.id));
+    return attempts.has(caller.taskId) ? own : MAIN_AGENT;
+  }
+
+  /** The Notes pages a task has: the main agent's (always listed) and each
+   *  called-in agent's that exists, in agent order. */
+  private notesPages(projectId: string, key: string): Array<{ agent: string; label: string; path: string }> {
+    const root = wikiRoot(this.deps.contentDir ?? paths().content, 'project', projectId);
+    const folder = listWiki(root, path.posix.dirname(notesPath(key)));
+    const agents = new Set<string>([MAIN_AGENT]);
+    for (const entry of folder.children ?? []) {
+      const agent = entry.kind !== 'section' ? notesPageAgent(entry.path) : undefined;
+      if (agent) agents.add(agent);
+    }
+    const order = (agent: string) => agent === MAIN_AGENT ? 0 : Number(agent.slice(6));
+    return [...agents].sort((a, b) => order(a) - order(b))
+      .map((agent) => ({ agent, label: participantLabel(agent), path: notesPath(key, agent) }));
   }
 
   /**
@@ -9607,16 +9738,22 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
    * main wiki has it (never a task branch's copy). Read as any wiki page is:
    * `project:read`. `revision` is what a full rewrite names (`baseRevision`).
    */
-  async taskNotes(token: string, key: string): Promise<{ taskId: string; projectId: string; path: string; label: string;
-    content: string; revision: string; exists: boolean; longRunning: boolean; labels?: string[] }> {
+  async taskNotes(token: string, key: string, opts: { agent?: string } = {}): Promise<{ taskId: string; projectId: string; path: string; label: string;
+    agent: string; content: string; revision: string; exists: boolean; longRunning: boolean; labels?: string[];
+    pages: Array<{ agent: string; label: string; path: string }> }> {
     const task = await this.notesTask(token, key);
-    const place = await this.notesPlace(task);
+    const place = await this.notesPlace(task, await this.notesAgentFor(token, task, opts.agent));
     const read = await this.readWikiResolved(token, 'project', place.projectId, place.path, { mainline: true });
     const page = 'page' in read ? read.page as { content: string; revision?: string; labels?: string[]; kind?: string } : undefined;
     const exists = !!page && page.kind !== undefined;
-    return { taskId: task.id, projectId: place.projectId, path: place.path, label: taskLabel(place.key),
+    const listed = this.notesPages(place.projectId, place.key);
+    if (!listed.some((page) => page.agent === place.agent)) listed.push({ agent: place.agent, label: participantLabel(place.agent), path: place.path });
+    // Named as the conversation names them: "Agent 0" beside an Agent 1.
+    const agents = [...taskAgentKeys(task), ...listed.map((page) => page.agent)];
+    const pages = listed.map((page) => ({ ...page, label: participantLabel(page.agent, agents) }));
+    return { taskId: task.id, projectId: place.projectId, path: place.path, label: taskLabel(place.key), agent: place.agent,
       content: exists ? pageBodyOf(page!.content) : '', revision: exists ? page!.revision ?? '' : '', exists,
-      longRunning: longRunningOn(task.params as Record<string, unknown> | undefined), ...(page?.labels ? { labels: page.labels } : {}) };
+      longRunning: longRunningOn(task.params as Record<string, unknown> | undefined), ...(page?.labels ? { labels: page.labels } : {}), pages };
   }
 
   /**
@@ -9628,15 +9765,17 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
    * (409). Written by anyone who may edit the project wiki (`skill:write`).
    * Someone other than the task's own agent: its agent hears of it next turn.
    */
-  async saveTaskNotes(token: string, key: string, args: { content?: string; edits?: Array<{ old: string; new: string }>; baseRevision?: string }) {
+  async saveTaskNotes(token: string, key: string, args: { content?: string; edits?: Array<{ old: string; new: string }>; baseRevision?: string;
+    /** Whose page (`do`, `agent-1`); absent: the caller's own (an agent called in), else the main agent's. */
+    agent?: string }) {
     const task = await this.notesTask(token, key);
-    const place = await this.notesPlace(task);
+    const place = await this.notesPlace(task, await this.notesAgentFor(token, task, args.agent));
     if (args.content === undefined && !args.edits?.length) throw new ValidationError('Send content (the whole Notes) or edits ([{old, new}]).');
     if (args.content !== undefined && args.edits?.length) throw new ValidationError('Send content or edits, not both.');
     if (args.content !== undefined && args.baseRevision === undefined)
       throw Object.assign(new ValidationError('Replacing the whole Notes needs baseRevision: the revision you read (read_notes gives it; "" when there are none yet). Or send edits, which apply to the Notes as they are now.'), { status: 409 });
     for (let attempt = 0; ; attempt++) {
-      const current = await this.taskNotes(token, task.id);
+      const current = await this.taskNotes(token, task.id, { agent: place.agent });
       let body = args.content ?? current.content;
       for (const edit of args.edits ?? []) {
         const old = String(edit?.old ?? '');
@@ -9647,20 +9786,27 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
         body = body.slice(0, at) + String(edit.new ?? '') + body.slice(at + old.length);
       }
       if (body.length > NOTES_MAX_CHARS) throw new ValidationError(`Notes may be at most ${NOTES_MAX_CHARS} characters (these are ${body.length}): keep what a fresh session needs; finished threads can go (search_history finds them).`);
-      const content = notesPageContent({ task: place.key, title: task.title, body, labels: current.labels });
+      const content = notesPageContent({ task: place.key, title: task.title, body, labels: current.labels, agent: place.agent });
       try {
         const page = await this.saveWikiPageResolved(token, 'project', place.projectId,
           { path: place.path, content, kind: 'memory', baseRevision: args.content !== undefined ? args.baseRevision! : current.revision }, { mainline: true });
-        await this.deps.store.kvSet(notesWrittenKey(task.id), String(Date.now()));
+        await this.deps.store.kvSet(notesWrittenKey(task.id, place.agent), String(Date.now()));
+        // Anyone but the page's own agent — a person, another task, or another
+        // agent of this one — is someone its agent hears about on its next turn.
         const caller = await this.deps.tokens.verify(token);
         const attempts = new Set((await this.deps.store.attemptsOf(task.id).catch(() => [task])).map((t) => t.id));
-        if (!(caller?.taskId && attempts.has(caller.taskId))) {
-          const who = caller?.principal?.startsWith('user:') ? await this.deps.store.userDisplayName(caller.principal.slice(5)).catch(() => undefined) : undefined;
-          await this.deps.store.kvSet(notesNoticeKey(task.id), who || 'Someone');
+        const writer = caller?.participant ?? (caller?.role && caller.role !== 'do' ? caller.role : MAIN_AGENT);
+        const ownAgent = !!caller?.taskId && attempts.has(caller.taskId)
+          && (place.agent === MAIN_AGENT ? !notesAgent(writer) || notesAgent(writer) === MAIN_AGENT : writer === place.agent);
+        if (!ownAgent) {
+          const who = caller?.principal?.startsWith('user:') && !(caller?.taskId && attempts.has(caller.taskId))
+            ? await this.deps.store.userDisplayName(caller.principal.slice(5)).catch(() => undefined)
+            : caller?.taskId && attempts.has(caller.taskId) ? participantLabel(writer, taskAgentKeys(task)) : undefined;
+          await this.deps.store.kvSet(notesNoticeKey(task.id, place.agent), who || 'Someone');
         }
         // Open task pages re-read their Notes card (live updates).
         const event = { taskId: task.id, type: 'notes.updated', ts: Date.now(),
-          payload: { path: place.path, revision: (page as { revision?: string }).revision, chars: body.length } };
+          payload: { path: place.path, agent: place.agent, revision: (page as { revision?: string }).revision, chars: body.length } };
         const seq = await this.deps.store.appendEvent(event);
         this.deps.bus?.emit({ ...event, seq });
         return { path: place.path, revision: (page as { revision?: string }).revision ?? '', chars: body.length };
@@ -9684,7 +9830,7 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     if (!view) return { role, session, messages: [] };
     // A shared conversation is the same thread for every agent, read as that agent reads it.
     if (view.participants) return { role, session,
-      messages: conversationFor(view.messages, isParticipantKey(role) ? role : MAIN_AGENT).map((m) => ({ ...m })) };
+      messages: conversationFor(view.messages, isParticipantKey(role) ? role : MAIN_AGENT, participantLabels(view.participants.map((p) => p.key))).map((m) => ({ ...m })) };
     const transcript = role === 'do' ? undefined : view.transcripts?.find((t) => t.role === role);
     return { role, session, messages: (transcript?.messages ?? view.messages).map((m) => ({ ...m })) };
   }
@@ -9777,8 +9923,14 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     const given = givenTaskTitle(rawTitle);
     const attempts = ((await this.deps.store.attemptGroup(task.intentId ?? task.id))?.attempts ?? []).filter((attempt) => attempt.projectId === task.projectId);
     for (const attempt of attempts.length ? attempts : [task]) {
-      const title = given ?? derivedTaskTitle(attempt.params, (await this.titleForkSource(attempt.params)));
-      (await this.deps.store.setTaskTitle(attempt.id, title, !!given));
+      // One with `{{…}}` on a task an event starts titles its runs (taskNaming).
+      const naming = taskNaming(given, attempt.params, attempt, (await this.titleForkSource(attempt.params)), true);
+      if (naming.triggers) {
+        (await this.deps.store.updateTaskParams(attempt.id, { ...attempt.params, triggers: naming.triggers }));
+        // An armed one fires with what it now says.
+        if (attempt.params?.triggerState === 'armed') (await this.armer?.arm((await this.deps.store.getTask(attempt.id))!));
+      }
+      (await this.deps.store.setTaskTitle(attempt.id, naming.title, naming.manual));
     }
     // Open pages hear of it from the gateway's change notice; a running task's
     // view takes its title from here (getTaskView), never from its workflow.
@@ -9862,20 +10014,28 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     } };
   }
 
-  /** The Notes of the task the main agent of `fork` resumes from, as they
-   *  stood at its fork point (`copyNotesToFork`). */
+  /** The Notes of the agent the main agent of `fork` resumes from — the
+   *  source's main agent, or one called into it (`resumeFrom.role`) — as they
+   *  stood at its fork point (`copyNotesToFork`): its memory becomes the
+   *  fork's main agent's. */
   private async copyForkSourceNotes(token: string, fork: TaskRecord): Promise<void> {
     const params = fork.params as Record<string, unknown>;
     const from = ((params['agent:do'] ?? params['agent:unified']) as Partial<AgentSpec> | undefined)?.resumeFrom;
+    await this.copyAgentSourceNotes(token, fork, from, MAIN_AGENT);
+  }
+
+  /** Agent `to` of `task` resumes from `from` (a fork, or an agent called in
+   *  as one): its Notes start as the forked agent's, as they stood at the fork point. */
+  private async copyAgentSourceNotes(token: string, task: TaskRecord, from: AgentSpec['resumeFrom'] | undefined, to: string): Promise<void> {
     if (!from?.taskId) return;
     try {
       const source = await this.deps.store.getTask(from.taskId);
       if (!source) return;
       const role = from.role ?? MAIN_AGENT;
       const until = from.at ? await this.forkPointTime(from.taskId, role, (await this.sourceCut({ taskId: from.taskId, role, at: from.at })).cut) : undefined;
-      await this.copyNotesToFork(token, source, fork, until);
+      await this.copyNotesToFork(token, source, task, until, { from: notesAgent(role) ?? MAIN_AGENT, to });
     } catch (error) {
-      console.warn(`[karmax] ${fork.id}: could not copy the Notes of ${from.taskId}:`, error instanceof Error ? error.message : error);
+      console.warn(`[karmax] ${task.id}: could not copy the Notes of ${from.taskId}:`, error instanceof Error ? error.message : error);
     }
   }
 
@@ -9886,20 +10046,21 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
    *  was written since, else the version the wiki's Git history holds, else
    *  none. Its own page from then on. Best effort: a caller who may not write
    *  the wiki forks without them, and the fork's agent writes its own. */
-  private async copyNotesToFork(token: string, source: TaskRecord, fork: TaskRecord, until?: number): Promise<void> {
+  private async copyNotesToFork(token: string, source: TaskRecord, fork: TaskRecord, until?: number,
+    agents: { from: string; to: string } = { from: MAIN_AGENT, to: MAIN_AGENT }): Promise<void> {
     try {
-      const notes = await this.taskNotes(token, source.id);
+      const notes = await this.taskNotes(token, source.id, { agent: agents.from });
       if (!notes.exists) return;
       let body = notes.content;
-      const written = Number(await this.deps.store.kvGet(notesWrittenKey(source.id))) || 0;
+      const written = Number(await this.deps.store.kvGet(notesWrittenKey(source.id, agents.from))) || 0;
       if (until !== undefined && written > until) {
         const then = wikiPageAt(ensureProjectWikiRepository(this.deps.contentDir ?? paths().content, notes.projectId), notes.path, until);
         body = then === undefined ? '' : pageBodyOf(then);
       }
       if (!body.trim()) return;
-      await this.saveTaskNotes(token, fork.id, { content: body, baseRevision: '' });
+      await this.saveTaskNotes(token, fork.id, { content: body, baseRevision: '', agent: agents.to });
       // Not an edit its agent must hear about: they are where it starts.
-      await this.deps.store.kvDelete(notesNoticeKey(fork.id));
+      await this.deps.store.kvDelete(notesNoticeKey(fork.id, agents.to));
     } catch (error) {
       console.warn(`[karmax] ${fork.id}: could not copy the Notes of ${source.id}:`, error instanceof Error ? error.message : error);
     }
@@ -10831,6 +10992,8 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
       (await this.updateParams(token, taskId, patch));
       const current = (await this.deps.store.getTask(taskId));
       if (current) (await this.deps.store.updateTaskParams(taskId, { ...current.params, ...patch }));
+      // An agent called in as a fork starts from the forked agent's Notes, on its own page.
+      for (const [key, spec] of newAgents) if (spec.resumeFrom?.taskId) await this.copyAgentSourceNotes(token, current ?? task, spec.resumeFrom, key);
     }
     for (const selector of to ?? []) {
       const key = selectorAgent(selector);
@@ -10938,9 +11101,16 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     const caller = task ? (await this.require(token, 'message_agent', { projectId: task.projectId, taskId })) : undefined;
     const agent = task && caller && this.continues(caller, task) ? this.continuingAgent(task, [agentSelector(role ?? MAIN_AGENT)]) : undefined;
     if (agent) return { continuedIn: taskLink(await this.continueTask(token, taskId, { text, agent })) };
-    // Another task's agent or a person says it as themselves; the task's own
-    // agents address their colleagues unlabelled, as before.
-    const from = caller && !(caller.kind === 'agent' && caller.taskId === taskId) ? await this.speaker(caller) : undefined;
+    // Another task's agent or a person says it as themselves. One of the
+    // task's own agents other than the main one (its Responder, a Reviewer, an
+    // agent called in) says it as itself, to the agent it names: unsigned, a
+    // Responder's answer read as an anonymous person's, closed nothing it
+    // answered, and its asker was not told who spoke (#1391). The main agent
+    // addresses its colleagues unlabelled, as before.
+    const own = !!caller && caller.kind === 'agent' && caller.taskId === taskId;
+    const colleague = own && !!caller.participant && caller.participant !== MAIN_AGENT && !!task && this.sharedConversation(task)
+      ? { role: 'agent' as const, author: caller.participant, to: [agentSelector(role ?? MAIN_AGENT)] } : undefined;
+    const from = caller && !own ? await this.speaker(caller) : colleague;
     const message = await this.deliverSignal('message_agent', token, taskId, SIG.followUp, text, role,
       undefined, undefined, undefined, undefined, from);
     return message ? { message } : {};
@@ -11199,9 +11369,9 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     if (!this.sharedConversation(task)) throw new ValidationError('this task predates stopping one agent; cancel the task instead');
     const participant = task.lastView?.participants?.find((candidate) => candidate.key === key);
     if (!participant) throw new ValidationError(`${key} is not an agent on this task`);
-    if (participant.state === 'idle') throw new ValidationError(`${participantLabel(key)} is not working`);
+    if (participant.state === 'idle') throw new ValidationError(`${participantLabel(key, taskAgentKeys(task))} is not working`);
     const ownAgent = caller.kind === 'agent' && caller.taskId === taskId ? (caller.participant ?? MAIN_AGENT) : undefined;
-    const from = ownAgent ? { author: `agent:${ownAgent}`, authorLabel: participantLabel(ownAgent) } : await this.speaker(caller);
+    const from = ownAgent ? { author: `agent:${ownAgent}`, authorLabel: participantLabel(ownAgent, taskAgentKeys(task)) } : await this.speaker(caller);
     const by = from.author ?? caller.principal;
     const byLabel = from.authorLabel;
     await (await this.workflowHandle(taskId, task)).signal('stopAgent', { key, by, ...(byLabel ? { byLabel } : {}) });
@@ -12183,11 +12353,17 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
         // How the mode works reaches a session that began without it once
         // (wiki features/long-running): the Do agent that switched itself on
         // reads it in this answer; anyone else's switch is told on its next turn.
-        if (longRunning && caller.taskId === taskId && (caller.participant ?? caller.role ?? 'do') === 'do') {
-          const notes = await this.taskNotes(token, taskId).catch(() => undefined);
-          (result as { note?: string }).note = longRunningSwitchedText(!!notes && !notes.content.trim());
-          (await this.deps.store.kvSet(longRunningToldKey(taskId), String(Date.now())));
-        } else (await this.deps.store.kvDelete(longRunningToldKey(taskId)));
+        // Each agent that keeps Notes (the main one, those called in) is told
+        // once, of its own page.
+        const switcher = caller.taskId === taskId ? notesAgent(caller.participant ?? (caller.role && caller.role !== 'do' ? caller.role : MAIN_AGENT)) : undefined;
+        for (const agent of new Set([MAIN_AGENT, ...this.taskAgentKeys(task).filter((key) => notesAgent(key)), ...(switcher ? [switcher] : [])])) {
+          if (longRunning && agent === switcher) {
+            const notes = await this.taskNotes(token, taskId, { agent }).catch(() => undefined);
+            (result as { note?: string }).note = longRunningSwitchedText(!!notes && !notes.content.trim(),
+              agent === MAIN_AGENT || !notes ? undefined : { agent, path: notes.path });
+            (await this.deps.store.kvSet(longRunningToldKey(taskId, agent), String(Date.now())));
+          } else (await this.deps.store.kvDelete(longRunningToldKey(taskId, agent)));
+        }
       }
       // Read at each spend, so it applies from the next one.
       if (paymentPolicy !== undefined) {
@@ -13830,4 +14006,9 @@ async function uncommittedFiles(world: import('../world/types.js').World): Promi
 function approvedProjectsOf(task: Pick<TaskRecord, 'params'>): string[] {
   const approved = (task.params?._authorization as { approvedProjectIds?: unknown } | undefined)?.approvedProjectIds;
   return Array.isArray(approved) ? approved.filter((id): id is string => typeof id === 'string') : [];
+}
+
+/** The saved copies an item's attachments name (wiki features/task-status § Attachments). */
+function savedAttachmentIds(item: Pick<TodoRow, 'attachments'> | undefined): string[] {
+  return (item?.attachments ?? []).flatMap((attachment) => (attachment.kind === 'open' && attachment.artifact ? [attachment.artifact] : []));
 }

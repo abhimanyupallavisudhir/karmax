@@ -1,6 +1,8 @@
 import { agentBundlePath, bundleAgentBranches, restoreAgentBranches } from './agent-checkout.js';
 import { hostedCloneCredential, isHostedRepository } from './hosted-git.js';
-import { isAnyProvider, machineShape, normalizeComputer } from '../domain/computer.js';
+import { describeMachine, isAnyProvider, machineShape, normalizeComputer } from '../domain/computer.js';
+import { candidatePick, currentSetupLog, errorFailure, finishSetupLog, openSetupLog, setupPhase, stoppedBy, withSetupLog } from './setup-log.js';
+import { TaskSecrets, secretScope } from '../autonomy/task-secrets.js';
 import { diskHolding, providerLabel } from '../domain/computer-limits.js';
 import { BRAND } from '../domain/brand.js';
 import { taskProvider } from './task-provider.js';
@@ -23,7 +25,7 @@ import { activateProjectRuntime, selectProjectEnvironment, snapshotProjectRuntim
 import { destroyWorldServices } from './services.js';
 import { RunnerPoolService } from './runners.js';
 import { leaseWaitDeadline } from './machine-wait.js';
-import { computeNeeds, rankComputeOptions, type ComputeRouter } from './compute-router.js';
+import { capacityCause, computeNeeds, rankComputeOptions, type ComputeRouter } from './compute-router.js';
 import { sameRepository } from './repository-identity.js';
 import { clearCheckpointStale } from './checkpoint-staleness.js';
 import { ChunkedCheckpointStore, CheckpointRefusedError, formatBytes, type CaptureEntry } from './checkpoint-chunks.js';
@@ -53,7 +55,9 @@ export interface RestoreOptions { signal?: AbortSignal; heartbeat?: () => void;
   /** When to stop waiting for a runner lease (machine-wait.ts leaseWaitDeadline). */
   waitUntil?: number;
   /** Why "Any" chose this provider, recorded on the restored world. */
-  routed?: string }
+  routed?: string;
+  /** What it picked, as the restore's first phase says it (setup-log.ts candidatePick). */
+  pick?: string }
 
 /**
  * `restore` is only ever reached from inside an activity (the openWorld recovery
@@ -296,6 +300,15 @@ export class WorldCheckpointService {
     }
   }
 
+  /** A restore's setup log: its steps are the task's, scrubbed of every secret it received. */
+  private async openSetupLog(taskId: string) {
+    const secrets = new TaskSecrets({ store: this.store, broker: this.broker }, await secretScope(this.store, taskId).catch(() => [taskId]));
+    return openSetupLog(this.store, taskId, 'restore', {
+      record: (payload) => this.store.appendEvent({ taskId, type: 'agent.activity', ts: Date.now(), payload }),
+      scrubber: () => secrets.refresh(),
+    });
+  }
+
   /**
    * Restore a world that is gone (hibernated or lost) where its task now runs:
    * on the provider its own Computer names when that differs (a move, wiki
@@ -313,19 +326,33 @@ export class WorldCheckpointService {
     const told = (type: string, payload: Record<string, unknown> = {}) =>
       this.store.appendEvent({ taskId: handle.id, type, ts: Date.now(), payload }).then(() => undefined, () => undefined);
     await told(RESTORING_EVENT, { checkpointId, ...(data ? { dataBytes: data.bytes } : {}) });
+    // Its phases, as they happen, in the task's conversation (setup-log.ts).
+    const setup = await this.openSetupLog(handle.id);
+    await setup.begin();
+    await setup.phase('pick', 'Picking a computer');
     try {
-      try { return await this.restoreWhereTaskRunsAt(checkpointId, handle); }
-      catch (error) {
-        // A disk no computer gives (pramana#231: 1024 GB, set by Bigger disk
-        // before tavya sized it by need) comes down to what the task needs,
-        // once, and the restore tries again at that size (disk-settle.ts).
-        if (!diskSizeMayBeWhy(error)) throw error;
-        const refused = error instanceof Error ? error.message : String(error);
-        const settled = await settleDiskSetting(this.store, handle.id, refused).catch(() => undefined);
-        if (!settled) throw error;
-        await this.addNotice(handle.id, `${settledDiskLine(settled, refused)}.`);
-        return await this.restoreWhereTaskRunsAt(checkpointId, handle);
-      }
+      const restored = await withSetupLog(setup, async () => {
+        try { return await this.restoreWhereTaskRunsAt(checkpointId, handle); }
+        catch (error) {
+          // A disk no computer gives (pramana#231: 1024 GB, set by Bigger disk
+          // before tavya sized it by need) comes down to what the task needs,
+          // once, and the restore tries again at that size (disk-settle.ts).
+          if (!diskSizeMayBeWhy(error)) throw error;
+          const refused = error instanceof Error ? error.message : String(error);
+          const settled = await settleDiskSetting(this.store, handle.id, refused).catch(() => undefined);
+          if (!settled) throw error;
+          await this.addNotice(handle.id, `${settledDiskLine(settled, refused)}.`);
+          await setup.failPhase(errorFailure(error), { counted: false });
+          return await this.restoreWhereTaskRunsAt(checkpointId, handle);
+        }
+      });
+      await finishSetupLog(this.store, handle.id, setup);
+      return restored;
+    } catch (error) {
+      const room = capacityCause(error);
+      await finishSetupLog(this.store, handle.id, setup, { error, waits: Boolean(room) && room!.name !== 'ComputeCreditExhausted',
+        stopped: stoppedBy(error) });
+      throw error;
     } finally {
       await clearRestoring(this.store, handle.id).catch(() => undefined);
       await told(RESTORE_ENDED_EVENT);
@@ -354,6 +381,8 @@ export class WorldCheckpointService {
         + 'build output, caches) and running processes did not carry over: reinstall or restart what you need.');
       return restored;
     } catch (error) {
+      // It comes back where it was instead: the phase that failed says why.
+      await currentSetupLog()?.failPhase(errorFailure(error), { counted: false });
       const reason = (error instanceof Error ? error.message : String(error)).trim().slice(0, 300);
       const task = await this.store.taskMetadataAsync(handle.id);
       let own: Record<string, unknown> = {};
@@ -391,7 +420,13 @@ export class WorldCheckpointService {
     if (!isAnyProvider(config.worldProvider) && !gaveWay) return undefined;
     const route = await this.router!.route(organizationId, config, handle.kind, { taskId: handle.id, worldId: handle.id }, autoNeeds);
     const { value: restored } = await this.router!.run(organizationId, route,
-      (candidate, reason) => this.restore(checkpointId, candidate.provider as WorldKind, { ...ambientActivityHooks(), routed: reason }),
+      (candidate, reason) => this.restore(checkpointId, candidate.provider as WorldKind, { ...ambientActivityHooks(), routed: reason, pick: candidatePick(candidate) })
+        .catch(async (error) => {
+          // A machine refused for room: the next candidate is tried, in the same phase if it was still picking.
+          const log = currentSetupLog();
+          if (!capacityCause(error) || log?.phaseKey !== 'pick') await log?.failPhase(errorFailure(error), { counted: !capacityCause(error) });
+          throw error;
+        }),
       (decision) => this.store.appendEvent({ taskId: handle.id, type: 'world.routed', ts: Date.now(),
         payload: { ...decision, restore: true, from: handle.kind, checkpointId, ...(gaveWay ? { gaveWay: { provider: handle.kind, reason: gaveWay } } : {}) } })
         .then(() => undefined));
@@ -558,14 +593,20 @@ export class WorldCheckpointService {
       if (previousLease?.worldId === checkpoint.worldId && previousLease.taskId === checkpoint.worldId)
         await this.runners.release(previousLeaseId, previousHandle!.provider ?? previousHandle!.kind);
     }
+    const pick = options?.pick ?? `${providerLabel(selected)} · ${describeMachine(machineShape({ resources }))}`;
+    await setupPhase('pick', 'Picking a computer', pick);
     const acquired = remote
       ? await this.runners.acquire({ project, taskId: checkpoint.worldId, worldId: checkpoint.worldId,
         provider: selected, priority: Number((await this.store.getTask(checkpoint.worldId))?.params.priority ?? 0),
         resources,
         signal: hooks.signal, heartbeat: hooks.heartbeat, waitUntil: hooks.waitUntil ?? ambientActivityHooks().waitUntil })
       : undefined;
+    // Admitted: what it picked, not the wait it had.
+    await setupPhase('pick', 'Picking a computer', pick);
+    currentSetupLog()?.hide(...Object.values(cloneCredentials ?? {}));
     let world: World;
     try {
+      await setupPhase('start', 'Starting the computer');
       // Recovery is a new provider allocation, just like createWorld: tenant
       // identity selects the organization-owned credential, while generation
       // keeps the provider's idempotency lookup away from the vanished sandbox.
@@ -629,6 +670,7 @@ export class WorldCheckpointService {
         world.handle = await this.resources.materialize(checkpoint.projectId, checkpoint.worldId, world,
           generation, revisions);
       }
+      await setupPhase('files', 'Restoring its files');
       const writes: Array<[string, RestoredFile]> = [];
       for await (const file of delta) {
         // `repo: ''` is a file outside every checkout, relative to the world root.

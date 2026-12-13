@@ -16,7 +16,8 @@ export interface TaskHeader extends TaskNumber { id: string; title: string; proj
   /** Set when the row is a pull request of its task (SPEC §11.1): the header is its task's. */
   pullRequest?: { taskId: string; checkout: string } }
 import { CEO_PROJECT_NAME, LEGACY_CEO_PROJECT_NAME, RESERVED_PROJECT_SLUGS } from '../domain/coordinator.js';
-import { forkSourceId, isDerivedTaskTitle } from '../domain/task-title.js';
+import { forkSourceId, isDerivedTaskTitle, taskNaming } from '../domain/task-title.js';
+import { STORE_TASKS } from '../domain/task-store.js';
 import { parseTaskStart, startComputer, startParamsKey, type TaskStart } from '../domain/task-start.js';
 import { ANY_PROVIDER, applyComputer, normalizeComputer, LOCAL_WORLD_KINDS, runsOnHost, defaultLoginSandboxes, type ComputerSpec,
   QUOTED_MAX_PRICE_SINCE, pricesSeen, quotedMaxPrices, withoutMaxPrice } from '../domain/computer.js';
@@ -136,7 +137,7 @@ import { BookmarkLimitError, type BookmarkRow } from '../domain/bookmarks.js';
 import { askDismissalsKey, readAskDismissals, waitSignature } from '../domain/task-asks.js';
 import { normalizeFollowUpTriggers, taskUnstarted, type FollowUpTrigger } from '../domain/triggers.js';
 import { EVENT_RETENTION_MS as PROJECT_EVENT_RETENTION_MS, EVENT_DISTINCT_VALUES, EVENT_OCCURRENCE_BYTES, EVENT_RECENT_OCCURRENCES,
-  boundEventPayload, valuesAtPath, type EventFollow, type EventOccurrence, type KeyedRun, type ProjectEvent, type ProjectEventClaim, type ProjectEventRecord,
+  boundEventPayload, hasTemplate, valuesAtPath, type EventFollow, type EventOccurrence, type KeyedRun, type ProjectEvent, type ProjectEventClaim, type ProjectEventRecord,
   type ProjectEventClaimState } from '../domain/project-events.js';
 import { paymentMerchantMatches } from '../util/payment-merchant.js';
 import { previewHostname } from '../gateway/previews.js';
@@ -488,6 +489,7 @@ export class Store {
     (await this.migrateSavedViews());
     (await this.migrateSharedSettings());
     (await this.migrateSettingsOwnedConfig());
+    (await this.migrateRunTitles());
     (await this.migrateMonthlyComputeGifts());
     (await this.paymentTransaction(async () => {
       if ((await this.kvGet('migration:unique-card-names'))) return;
@@ -526,6 +528,34 @@ export class Store {
       const source = sourceId ? (await this.db.prepare('SELECT num, title FROM tasks WHERE id = ?').get(sourceId)) as { num?: number | null; title: string } | undefined : undefined;
       if (isDerivedTaskTitle(row.title, params, source)) (await this.db.prepare('UPDATE tasks SET titleManual = 0 WHERE id = ?').run(row.id));
     }
+  }
+
+  /** Once, when a title with `{{…}}` became the `title` of the event
+   *  triggers that fill it (taskNaming, task #1397): a series or armed task
+   *  saved with one moves it there and is named by its store item, else
+   *  automatically; a run made by hand from a store item's series, which had
+   *  no event to fill it, is named as the store item. */
+  private async migrateRunTitles(): Promise<void> {
+    return this.db.transaction(async () => {
+      (await this.db.lock('store-migration'));
+      if ((await this.kvGet('migration:run-titles'))) return;
+      const rows = (await this.db.prepare(`SELECT id, title, params FROM tasks WHERE title LIKE '%{{%'`).all()) as Array<{ id: string; title: string; params: string }>;
+      for (const row of rows) {
+        let params: Record<string, unknown>;
+        try { params = JSON.parse(row.params); } catch { continue; }
+        if (!params || typeof params !== 'object' || !hasTemplate(row.title)) continue;
+        if (taskUnstarted(params)) {
+          const naming = taskNaming(row.title, params);
+          if (!naming.triggers) continue;
+          (await this.db.prepare('UPDATE tasks SET params = ? WHERE id = ? AND params = ?').run(JSON.stringify({ ...params, triggers: naming.triggers }), row.id, row.params));
+          (await this.db.prepare('UPDATE tasks SET title = ?, titleManual = ? WHERE id = ? AND title = ?').run(naming.title, naming.manual ? 1 : 0, row.id, row.title));
+          continue;
+        }
+        const storeName = STORE_TASKS.find((entry) => entry.id === params.template)?.name;
+        if (storeName) (await this.db.prepare('UPDATE tasks SET title = ? WHERE id = ? AND title = ?').run(storeName, row.id, row.title));
+      }
+      (await this.kvSet('migration:run-titles', '1'));
+    });
   }
 
   private async migrateConversations(): Promise<void> {
@@ -1451,13 +1481,14 @@ export class Store {
       -- sub-section (\`grp\`), a blocked/dropped \`note\` and \`waitsOn\`; \`changedAt\` (what a
       -- reader sees changed: seen before, it is unseen again), \`sourceAt\` (when the agent wrote
       -- it: its message), \`seenAllAt\` (seen by everyone then: items finished before seen marks),
-      -- \`task\` (the task that does a work item: its end closes it, § Work that ends by itself).
+      -- \`task\` (the task that does a work item: its end closes it, § Work that ends by itself),
+      -- \`attachments\` (JSON: what the agent attached, files by their saved copy, § Attachments).
       CREATE TABLE IF NOT EXISTS task_todos (
         taskId TEXT NOT NULL, id TEXT NOT NULL, text TEXT NOT NULL, body TEXT, position REAL, owner TEXT NOT NULL,
         done INTEGER NOT NULL DEFAULT 0, doneBy TEXT, doneAt INTEGER,
         createdBy TEXT NOT NULL, createdAt INTEGER NOT NULL, updatedAt INTEGER NOT NULL,
         deletedAt INTEGER, notice TEXT, noticeBy TEXT,
-        section TEXT, status TEXT, grp TEXT, note TEXT, waitsOn TEXT, changedAt INTEGER, sourceAt INTEGER, seenAllAt INTEGER, task TEXT,
+        section TEXT, status TEXT, grp TEXT, note TEXT, waitsOn TEXT, changedAt INTEGER, sourceAt INTEGER, seenAllAt INTEGER, task TEXT, attachments TEXT,
         PRIMARY KEY (taskId, id)
       );
       -- Who has seen which item of a task's Status card (per person, wiki features/task-status § Seen):
@@ -1749,6 +1780,8 @@ export class Store {
     // The task that does a work item: its end closes the item (wiki features/task-status § Work that ends by itself).
     if (!todoCols.some(column => column.name === 'task')) await this.db.exec('ALTER TABLE task_todos ADD COLUMN task TEXT');
     await this.db.exec('CREATE INDEX IF NOT EXISTS idx_task_todos_task ON task_todos(task) WHERE task IS NOT NULL');
+    // What the agent attached to an item (wiki features/task-status § Attachments).
+    if (!todoCols.some(column => column.name === 'attachments')) await this.db.exec('ALTER TABLE task_todos ADD COLUMN attachments TEXT');
     await this.db.exec(`UPDATE task_todos SET
         section = CASE WHEN owner = 'you' THEN 'you' ELSE 'work' END,
         status = CASE WHEN owner = 'you' THEN NULL WHEN done = 1 THEN 'done' ELSE 'working' END,
@@ -7445,17 +7478,18 @@ export class Store {
   /** Write one row of a card whole (under its lock, in the caller's transaction). */
   private async writeTodoRow(taskId: string, next: TodoRow): Promise<void> {
     (await this.db.prepare(`INSERT INTO task_todos (taskId, id, text, body, position, owner, done, doneBy, doneAt, createdBy, createdAt, updatedAt, deletedAt, notice, noticeBy,
-        section, status, grp, note, waitsOn, changedAt, sourceAt, seenAllAt, task)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        section, status, grp, note, waitsOn, changedAt, sourceAt, seenAllAt, task, attachments)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT (taskId, id) DO UPDATE SET text=excluded.text, body=excluded.body, position=excluded.position, owner=excluded.owner,
         done=excluded.done, doneBy=excluded.doneBy,
         doneAt=excluded.doneAt, createdBy=excluded.createdBy, createdAt=excluded.createdAt, updatedAt=excluded.updatedAt,
         deletedAt=excluded.deletedAt, notice=excluded.notice, noticeBy=excluded.noticeBy,
         section=excluded.section, status=excluded.status, grp=excluded.grp, note=excluded.note, waitsOn=excluded.waitsOn,
-        changedAt=excluded.changedAt, sourceAt=excluded.sourceAt, seenAllAt=excluded.seenAllAt, task=excluded.task`)
+        changedAt=excluded.changedAt, sourceAt=excluded.sourceAt, seenAllAt=excluded.seenAllAt, task=excluded.task, attachments=excluded.attachments`)
       .run(taskId, next.id, next.title, next.body ?? null, next.position ?? null, next.section === 'you' ? 'you' : 'agent', next.done ? 1 : 0, next.doneBy ?? null, next.doneAt ?? null, next.createdBy,
         next.createdAt, next.updatedAt, next.deletedAt ?? null, next.notice ?? null, next.noticeBy ?? null,
-        next.section, next.status ?? null, next.group ?? null, next.note ?? null, next.waitsOn ?? null, next.changedAt, next.sourceAt ?? null, next.seenAllAt ?? null, next.task ?? null));
+        next.section, next.status ?? null, next.group ?? null, next.note ?? null, next.waitsOn ?? null, next.changedAt, next.sourceAt ?? null, next.seenAllAt ?? null, next.task ?? null,
+        next.attachments?.length ? JSON.stringify(next.attachments) : null));
   }
 
   /**
@@ -13750,7 +13784,12 @@ function rowToBookmark(row: BookmarkDbRow): BookmarkRow {
 }
 
 /** A task_todos row as SQLite or PostgreSQL returns it. */
-type TodoDbRow = Record<keyof TodoRow, string | number | null>;
+type TodoDbRow = Record<Exclude<keyof TodoRow, 'attachments'>, string | number | null> & { attachments?: string | null };
+/** An item's attachments as stored (JSON), when it has any. */
+function todoAttachments(raw: unknown): { attachments?: TodoRow['attachments'] } {
+  if (typeof raw !== 'string' || !raw) return {};
+  try { const list = JSON.parse(raw); return Array.isArray(list) && list.length ? { attachments: list } : {}; } catch { return {}; }
+}
 function rowToTodo(row: TodoDbRow & { text?: unknown; grp?: unknown }): TodoRow {
   const section = (['you', 'answers', 'info', 'work'] as const).find((name) => name === row.section) ?? (row.owner === 'you' ? 'you' : 'work');
   const status = (['todo', 'working', 'blocked', 'done', 'dropped'] as const).find((name) => name === row.status);
@@ -13758,7 +13797,7 @@ function rowToTodo(row: TodoDbRow & { text?: unknown; grp?: unknown }): TodoRow 
     ...(row.position != null ? { position: Number(row.position) } : {}), section, owner: section === 'you' ? 'you' : 'agent', done: !!Number(row.done),
     ...(status ? { status } : section === 'work' ? { status: Number(row.done) ? 'done' : 'working' } : {}),
     ...(row.grp ? { group: String(row.grp) } : {}), ...(row.note ? { note: String(row.note) } : {}), ...(row.waitsOn ? { waitsOn: String(row.waitsOn) } : {}),
-    ...(row.task ? { task: String(row.task) } : {}),
+    ...(row.task ? { task: String(row.task) } : {}), ...todoAttachments(row.attachments),
     changedAt: Number(row.changedAt ?? row.updatedAt), ...(row.sourceAt != null ? { sourceAt: Number(row.sourceAt) } : {}),
     ...(row.seenAllAt != null ? { seenAllAt: Number(row.seenAllAt) } : {}),
     ...(row.doneBy ? { doneBy: String(row.doneBy) } : {}), ...(row.doneAt != null ? { doneAt: Number(row.doneAt) } : {}),

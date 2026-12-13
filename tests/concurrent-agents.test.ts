@@ -160,7 +160,7 @@ describe('concurrent agents: the workflow (real Temporal, mock agents, stand-in 
     expect(v.messages.find((m: any) => m.id === 'ping-20').to).toEqual(['agent:do']);
     expect(v.messages.find((m: any) => m.id === 'ping-21').to).toEqual([]);
     const told = v.messages.find((m: any) => m.role === 'system' && m.to?.includes('agent:agent-1'));
-    expect(told.text).toContain('Not delivered to Agent: you exchanged 20 messages since a person spoke');
+    expect(told.text).toContain('Not delivered to Agent 0: you exchanged 20 messages since a person spoke');
     // A person speaking resets it.
     await say(handle, { id: 'ann', role: 'user', author: 'user:ann', ts: Date.now(), text: 'Go on.', to: ['agent:do'] });
     await say(handle, { id: 'ping-22', role: 'agent', author: 'agent-1', ts: Date.now(), text: 'ping 22', to: ['agent:do'] });
@@ -234,7 +234,7 @@ describe('concurrent agents: the workflow (real Temporal, mock agents, stand-in 
       .toEqual(['agent:agent-1', 'agent:do']);
     const v = await view(handle);
     expect(v.messages.find((m: any) => m.id.startsWith('prn-shared')).text)
-      .toBe("Agent is writing `/data/fit.json`, which Agent 1 wrote: Agent 1's version is kept at `/data/.shelf/fit.json`.");
+      .toBe("Agent 0 is writing `/data/fit.json`, which Agent 1 wrote: Agent 1's version is kept at `/data/.shelf/fit.json`.");
     expect(callsOf(taskId).filter((c) => c.name === 'guard').length).toBeGreaterThanOrEqual(1);
     await expect.poll(async () => (await view(handle)).stage, { timeout: 30_000 }).toBe('review');
     // Fewer than two live turns: the watch ended; it said there was nothing to guard after the overwrite, so nothing to stop.

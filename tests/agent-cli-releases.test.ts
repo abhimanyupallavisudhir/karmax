@@ -37,7 +37,7 @@ describe('agent CLI release watcher', () => {
   });
 
   it('knows the models tavya offers from its offline catalog', () => {
-    for (const id of ['claude-opus-5-5', 'claude-sonnet-5-5', 'gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-sol', 'gpt-6.1-terra']) expect(known.has(id)).toBe(true);
+    for (const id of ['claude-opus-5-5', 'claude-sonnet-5-5', 'gpt-6.3-astra', 'gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-sol', 'gpt-6.1-terra']) expect(known.has(id)).toBe(true);
     // Codex's offline list lives in its own file; a model moved there must still count as offered.
     expect(CODEX_FALLBACK_MODELS.map((model) => model.id).filter((id) => !known.has(id))).toEqual([]);
   });

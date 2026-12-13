@@ -422,7 +422,7 @@ function exhausted(credit: ComputeCredit, provider: string, url: string): Comput
   const billing = `Plan & billing (${url})`;
   if (!credit.creditMicros && !credit.topUpMicros) {
     const trial = credit.trial;
-    if (!trial) return new ComputeCreditExhausted(`Out of credits: ${BRAND}'s ${provider === 'openrouter' ? 'included models' : 'computers'} `
+    if (!trial) return new ComputeCreditExhausted(`Out of credits: ${provider === 'openrouter' ? `AI models through ${BRAND}` : `${BRAND}'s computers`} `
       + `come with a paid plan. Choose one in ${billing}, or ${own}.`);
     const state = trial.leftMicros > 0 ? `is used up or held by work running now (it ends on ${day(trial.endsAt)})`
       : trial.usedMicros < trial.creditMicros ? `ended on ${day(trial.endsAt)}` : 'is used up';

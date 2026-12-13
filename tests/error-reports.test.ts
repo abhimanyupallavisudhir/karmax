@@ -11,7 +11,7 @@ import { DEPLOY_EVENT_TYPE, ERROR_EVENT_SOURCE, ERROR_EVENT_TYPE, ERROR_REPORTS_
   normalizeErrorMessage, ownFrame, ownFrames, recordDeploy, rememberTaskFailure, reportError, reportFromPerson, scrubSecrets } from '../src/platform/error-reports.js';
 import { buildHistory, buildRevision } from '../src/util/build-revision.js';
 import { outOfDiskMessage } from '../src/world/disk.js';
-import { ERROR_FIXER_PROMPT, ERROR_FIXER_TEMPLATE_ID, ERROR_FIXER_TITLE, ERROR_FIXER_TRIGGER, errorFixerKey, errorReportSettings, saveErrorReportSettings,
+import { ERROR_FIXER_NAME, ERROR_FIXER_PROMPT, ERROR_FIXER_TEMPLATE_ID, ERROR_FIXER_TITLE, ERROR_FIXER_TRIGGER, errorFixerKey, errorReportSettings, saveErrorReportSettings,
   upgradeErrorFixer } from '../src/platform/error-fixer.js';
 import { STORE_TASKS } from '../src/domain/task-store.js';
 import { BRAND } from '../src/domain/brand.js';
@@ -289,7 +289,7 @@ describe('the fixer', () => {
     for (const forged of ['user:usr_1', 'task:task_1', 'webhook:hook_1', 'github', 'system:github-recovery'])
       expect(projectEventMatchesTrigger(ERROR_FIXER_TRIGGER, event(forged))).toBe(false);
     // Its run is titled from the error and reads the event as data, not instructions.
-    const run = applyTriggerContext(ERROR_FIXER_TITLE, { prompt: 'fix it' }, triggerContext(event('tavya')));
+    const run = applyTriggerContext(ERROR_FIXER_NAME, { prompt: 'fix it' }, triggerContext(event('tavya')), ERROR_FIXER_TRIGGER.title);
     expect(run.title).toBe('Fix: boom');
     expect(run.params.prompt).toMatch(/fix it[\s\S]*event payload/);
     // It keeps one task per bug, asks first, and waits for the deploy that ships a fix.
@@ -315,7 +315,7 @@ describe('the fixer', () => {
     } } as any;
     const first = await saveErrorReportSettings(store, api, 'tok_operator', ops.id);
     expect(first).toEqual({ projectId: ops.id, fixerTaskId: expect.stringMatching(/^task_/) });
-    expect(made).toEqual([{ token: 'tok_operator', input: expect.objectContaining({ projectId: ops.id, title: ERROR_FIXER_TITLE,
+    expect(made).toEqual([{ token: 'tok_operator', input: expect.objectContaining({ projectId: ops.id, title: ERROR_FIXER_NAME,
       params: expect.objectContaining({ repeatable: true, triggers: [ERROR_FIXER_TRIGGER], template: ERROR_FIXER_TEMPLATE_ID }) }) }]);
     // Saving again keeps the same fixer.
     expect(await saveErrorReportSettings(store, api, 'tok_operator', ops.id)).toEqual(first);
@@ -338,7 +338,10 @@ describe('the fixer', () => {
     const after = (await store.getTask(fixer.id))!;
     expect(after.params.triggers).toEqual([ERROR_FIXER_TRIGGER]);
     expect(after.params.prompt).toBe(ERROR_FIXER_PROMPT);
-    expect(after.title).toBe(ERROR_FIXER_TITLE);
+    // Named as its store item; each run from its error (task #1397).
+    expect(after.title).toBe(ERROR_FIXER_NAME);
+    expect(ERROR_FIXER_NAME).toBe('Fix reported errors');
+    expect(ERROR_FIXER_TRIGGER.title).toBe(ERROR_FIXER_TITLE);
     expect(after.params.confirm).toBeUndefined(); // who reviews its runs is not this upgrade's to change
     expect(rearmed).toEqual([fixer.id]);
     expect(await upgradeErrorFixer(store, async () => undefined)).toBe(false);

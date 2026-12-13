@@ -8,7 +8,7 @@ import { agentRoleDef, manifest } from '../contrib/manifests.js';
 import { untrustedBlock } from '../domain/untrusted.js';
 import { BRAND } from '../domain/brand.js';
 import { coordinatorBrief, coordinatorSetting } from '../domain/coordinator.js';
-import { LONG_RUNNING_GUIDE, LONG_RUNNING_HINT } from '../domain/long-running.js';
+import { LONG_RUNNING_HINT, longRunningGuide, type OwnNotes } from '../domain/long-running.js';
 
 /**
  * Prompt assembly (SPEC §5.4). Fills the role template (owned by the profile)
@@ -86,7 +86,7 @@ Status: this task has a Status card beside its conversation (update_status). It 
 - answers: each question a person asked you; title = the question, short; body = your current answer, rewritten when it changes.
 - info: what they should know: plans and designs of specific features, trade-offs, decisions, caveats; group names a sub-section.
 - you (Needs you): only a step a person must take outside ${BRAND} (e.g. "Add the redirect URI in Google Cloud"), with a body saying exactly how; you hear when they tick it. Never use it to ask for input: a form or question (a form in your message, or pause with needs_input), Allow, Connect, a credential, spending and a Review appear under Needs you by themselves and tick themselves when answered.
-Titles are succinct headings (all that shows folded); bodies are full markdown (links, tables, images, math). now: one line on what you are doing, waiting on or blocked on, when that says more than the task's state. The card does not replace your reply: still write a complete reply every turn (it is also the notification and email), never "see Status", and do not recap the card in messages. People's changes reach you as a note on your next turn. A message opening with "> Re: Status · <section> · <id> — <title>" is a person's reply to that item of your card.`;
+Titles are succinct headings (all that shows folded); bodies are full markdown (links, tables, images, math). Back an answer, a finding or finished work with its evidence: attach the screenshot, report, chart or video to the item (attachments: open actions as for create_review_info), saved as it is when you attach it, so people see it in one click. now: one line on what you are doing, waiting on or blocked on, when that says more than the task's state. The card does not replace your reply: still write a complete reply every turn (it is also the notification and email), never "see Status", and do not recap the card in messages. People's changes reach you as a note on your next turn. A message opening with "> Re: Status · <section> · <id> — <title>" is a person's reply to that item of your card.`;
 /** Its name from before the card was the Status card. */
 export const TODO_GUIDE = STATUS_GUIDE;
 
@@ -164,6 +164,8 @@ export interface AssembleArgs {
   projects?: Array<{ id: string; name: string }>;
   /** The task is in long-running mode (wiki features/long-running). */
   longRunning?: boolean;
+  /** Whose Notes the agent keeps (an agent called in names its own page). */
+  ownNotes?: OwnNotes;
   /** The console pages of this task, its project and organization (src/domain/console-links.ts),
    *  so the agent links what it mentions without looking anything up. */
   links?: PromptLinks;
@@ -198,7 +200,9 @@ Input routing for this task: its ordinary Waiting-for-input Responder is an agen
   if (coordinator) preamble += coordinatorBrief(coordinator, BRAND);
   if (args.role === 'do') preamble += STATUS_GUIDE;
   // Long-running mode (wiki features/long-running): how it works, or when to switch.
-  if (args.role === 'do') preamble += args.longRunning ? LONG_RUNNING_GUIDE : computerless ? '' : LONG_RUNNING_HINT;
+  if (args.role === 'do') preamble += args.longRunning ? longRunningGuide(args.ownNotes) : computerless ? '' : LONG_RUNNING_HINT;
+  // An agent called in with @ keeps its own Notes page in a long-running task.
+  else if (args.role === 'agent' && args.longRunning) preamble += longRunningGuide(args.ownNotes);
   if (works && args.task.parentTaskId) preamble += describeSiblings(args.task.parentTaskId, args.siblings ?? []);
   if (args.links) preamble += describeLinks(args.links);
   const target = args.task.target ?? args.world.target ?? args.world.base;
@@ -226,6 +230,7 @@ Git ancestry for recovered, forked, or retargeted work: "recorded base" is the i
     transcript: '',
     skills: '',
     participant: agentRoleDef(args.role)?.label ?? args.role,
+    mainAgent: 'Agent',
     agentInstructions: '',
     ...(args.bindings ?? {}),
   };

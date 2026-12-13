@@ -66,6 +66,26 @@ export function makeChildActivities(store: Store) {
       return { live, reviewer: name(reviewer, reviewerTaskId), task: name(task, taskId),
         ...(live && blocked ? { blocked: true } : {}), ...(delivered !== undefined ? { delivered } : {}) };
     },
+    /** The agent above a top-level task that is not a person: the task whose
+     * agent created it (`createdBy` task-agent), and whether that task still
+     * works, so a message reaches its agent (as `liveReviewer`). Undefined when
+     * a person created it, or its creating task is gone. Its questions go
+     * there before any person (wiki features/collaboration-model § Questions). */
+    async creatorAgent(taskId: string) {
+      const task = await store.getTask(taskId);
+      const creator = task?.createdBy;
+      if (creator?.kind !== 'task-agent' || creator.taskId === taskId) return undefined;
+      const source = await store.getTask(creator.taskId);
+      if (!source) return undefined;
+      const view = source.lastView;
+      // Stopped on a failed turn still counts: it reads the question once retried.
+      const live = !!view && view.stage === 'do' && !['done', 'cancelled', 'failed'].includes(view.status ?? '')
+        && !view.state?.lifecycleReplacement;
+      // Its main agent is asked: the one that works on and answers for that task
+      // (a token names its agent's role, not which called-in agent it was).
+      return { taskId: source.id, role: 'do', live,
+        creator: `Task #${source.num ?? source.id}`, task: `Task #${task?.num ?? taskId}` };
+    },
     /** Which of these children's durable views have settled, and at what stage. */
     async settledChildTasks(parentTaskId: string, childTaskIds: string[]) {
       return (await store.childTaskStates(parentTaskId, childTaskIds))

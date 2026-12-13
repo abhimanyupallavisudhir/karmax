@@ -1525,7 +1525,7 @@ const featureOn = (flag, organizationId = S.organizationId) => !flag || (organiz
 const offeredHarnesses = () => AGENT_PROVIDERS.filter((provider) => featureOn(PLAN_FLAGS.harness[provider]));
 const MODELS = {
   claude: ['default', 'opus[1m]', { id: 'claude-opus-5-5', displayName: 'Opus 5.5' }, { id: 'claude-fable-5-2', displayName: 'Fable 5.2' }, { id: 'claude-fable-5-1', displayName: 'Fable 5.1' }, { id: 'claude-sonnet-5-5', displayName: 'Sonnet 5.5' }, { id: 'claude-haiku-5-5', displayName: 'Haiku 5.5' }, 'sonnet', 'haiku'],
-  codex: ['gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6-astra', 'gpt-6-sol', 'gpt-6-luna', 'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna'],
+  codex: ['gpt-6.3-astra', 'gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6-astra', 'gpt-6-sol', 'gpt-6-luna', 'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna'],
   opencode: ['kimi/k3', 'kimi/kimi-for-coding', 'openai/gpt-5.5', 'anthropic/claude-sonnet-5', 'google/gemini-3-pro', 'xai/grok-code-fast-1'],
   kimi: [{ id: 'kimi-for-coding', displayName: 'Kimi for coding' }],
   antigravity: [{ id: 'gemini-4-hydrogen', displayName: 'Gemini 4 Hydrogen' }, { id: 'gemini-4-carbon', displayName: 'Gemini 4 Carbon' },
@@ -1605,17 +1605,134 @@ const modelRefKey = (spec) => `${spec.provider}:${spec.model || ''}:${spec.effor
 // Harnesses by their product names (the stored key stays lowercase).
 const HARNESS_LABELS = { claude: 'Claude', codex: 'Codex', opencode: 'OpenCode', kimi: 'Kimi Code', antigravity: 'Antigravity', freehand: 'Freehand' };
 const harnessLabel = (provider) => HARNESS_LABELS[provider] || provider;
+// A model by its name; none named: the harness's own default (its sign-in's).
 function modelLabel(provider, model) {
-  if (!model) return 'Default model';
+  if (!model) return `${harnessLabel(provider)}’s default`;
   const option = modelOptions(provider).find((candidate) => modelIdOf(candidate) === model);
   return (option && typeof option !== 'string' && option.displayName) || model;
 }
-function modelFaceHtml(spec) {
-  if (!spec?.provider) return '';
-  return `<span class="mf-harness" data-harness="${esc(spec.provider)}">${esc(harnessLabel(spec.provider))}</span>`
-    + `<span class="mf-name">${esc(modelLabel(spec.provider, spec.model))}</span>`
-    + (spec.effort ? `<span class="mf-effort${effortTip(spec) ? ' mf-effort-off' : ''}">${esc(spec.effort)}</span>` : '');
+
+// ── What an agent runs ───────────────────────────────────────────────────────
+// The model an agent spec runs on, resolved as its turn resolves it (core.ts
+// turnProfile → applyAgentSpec): the one it names; for a fork naming none, its
+// source's (inheritForkAgent, src/domain/forks.ts); else its role's Task default
+// when on the same harness (`roleDefault`), else the harness's own default
+// (/api/meta defaultModels); else its sign-in's, which is known only once it
+// runs. `via` says which: own | fork | default | login. A fork's source is read
+// once per task (its session records), and every model field redrawn when it comes.
+function agentRuns(spec, { roleDefault, role } = {}) {
+  const effort = spec?.effort || '';
+  const from = !spec?.model && spec?.resumeFrom?.taskId ? spec.resumeFrom : null;
+  if (from) {
+    const source = forkSourceAgent(from, role);
+    const harness = spec.provider || source?.provider || roleDefault?.provider || '';
+    // Not read yet, or not readable here: what it runs is its source's, unnamed.
+    if (harness && (source === undefined || (source === null && S.forkSources[from.taskId]?.unreadable)))
+      return { provider: harness, model: '', effort, via: 'fork', from };
+    if (source?.provider && source.model && (!spec.provider || spec.provider === source.provider))
+      return { provider: source.provider, model: source.model, effort: effort || source.effort || '', via: 'fork', from };
+  }
+  const provider = spec?.provider || roleDefault?.provider || '';
+  if (!provider) return null;
+  if (spec?.model) return { provider, model: spec.model, effort, via: 'own' };
+  if (roleDefault?.provider === provider)
+    return roleDefault.model ? { provider, model: roleDefault.model, effort, via: 'default' }
+      : { provider, model: '', effort, via: 'login' };
+  const builtIn = S.meta?.defaultModels?.[provider];
+  return builtIn ? { provider, model: builtIn, effort, via: 'default' } : { provider, model: '', effort, via: 'login' };
 }
+// The agent a fork of `from` reads ran on: undefined while it is being read,
+// null when unknown (never ran, or not readable here). As the runtime picks the
+// session (forkSourceRole): the one named, else the same role's (an agent
+// called in with @ → the main agent's).
+function forkSourceAgent(from, role) {
+  S.forkSources ||= {};
+  const entry = S.forkSources[from.taskId];
+  if (!entry) {
+    S.forkSources[from.taskId] = { loading: true };
+    api(`/api/tasks/${encodeURIComponent(from.taskId)}/sessions?metadata=1`)
+      .then((sessions) => { S.forkSources[from.taskId] = { sessions: sessions || {} }; },
+        () => { S.forkSources[from.taskId] = { sessions: {}, unreadable: true }; })
+      .then(redrawModelFaces);
+    return undefined;
+  }
+  if (entry.loading) return undefined;
+  const agent = entry.sessions[from.role || (!role || role === 'agent' || /^agent-\d+$/.test(role) ? 'do' : role)];
+  return agent?.provider ? agent : null;
+}
+// Where a fork comes from, in a few words: its source task's title, or its number.
+function forkSourceName(from) {
+  const task = taskRecord(from.taskId);
+  if (!task) return 'its source';
+  return task.title && task.title.length <= 24 ? task.title : task.num != null ? `#${task.num}` : `${task.title.slice(0, 23)}…`;
+}
+// One line for an agent: "Claude · Opus 5.5", "Claude · Opus 5.5 · from CEO", "Codex’s default".
+function agentRunsText(spec, context) {
+  const runs = agentRuns(spec, context);
+  if (!runs) return 'Default';
+  const from = runs.via === 'fork' ? ` · from ${forkSourceName(runs.from)}` : '';
+  if (!runs.model) return runs.via === 'fork' ? `${harnessLabel(runs.provider)}${from}` : modelLabel(runs.provider, '');
+  return `${harnessLabel(runs.provider)} · ${modelLabel(runs.provider, runs.model)}${from}`;
+}
+// Why a shown model was not named: the face's tooltip.
+function agentRunsTip(runs) {
+  if (runs.via === 'default') return 'Default';
+  if (runs.via === 'login') return `${harnessLabel(runs.provider)}’s default: whichever model its sign-in picks`;
+  if (runs.via === 'fork') return 'The model of the agent it forks';
+  return '';
+}
+// The model field's context: its agent's role, what it inherits, its fork.
+function modelFieldContext(field) {
+  const box = field?.closest?.('.agent-field');
+  if (!box) return {};
+  const parse = (value) => { try { return JSON.parse(value || 'null'); } catch { return null; } };
+  const inherited = parse(box.getAttribute('data-inherit'));
+  const routeDefault = parse(box.closest('[data-agent-default]')?.getAttribute('data-agent-default'));
+  const forking = box.querySelector('.af-resume-enabled')?.checked !== false;
+  const resumeFrom = forking ? parse(box.querySelector('.af-resume-chosen')?.dataset.resume) : null;
+  return { role: box.dataset.agent, roleDefault: inherited?.provider ? inherited : routeDefault?.provider ? routeDefault : null,
+    ...(resumeFrom?.taskId ? { resumeFrom } : {}) };
+}
+// What the field's value runs (`agentRuns`), in its context.
+function modelFieldRuns(spec, context = {}) {
+  if (!spec?.provider) return null;
+  const own = spec.model || !context.resumeFrom ? spec : { ...spec, resumeFrom: context.resumeFrom };
+  return agentRuns(own, context) || { ...spec, via: 'own' };
+}
+// The model field's face: harness, the model it runs (dimmed when not named,
+// with where it comes from), effort. The face lets the pointer through to the
+// input, so the input's title says why (modelFieldTip).
+function modelFaceHtml(spec, context = {}) {
+  const runs = modelFieldRuns(spec, context);
+  if (!runs) return '';
+  const name = runs.model || runs.via !== 'fork' ? modelLabel(runs.provider, runs.model) : '';
+  const from = runs.via === 'fork' ? `<span class="mf-from">${name ? '· ' : ''}from ${esc(forkSourceName(runs.from))}</span>` : '';
+  const effort = spec.effort || runs.effort || '';
+  const shown = { ...runs, effort };
+  return `<span class="mf-harness" data-harness="${esc(runs.provider)}">${esc(harnessLabel(runs.provider))}</span>`
+    + (name ? `<span class="mf-name${runs.via === 'own' ? '' : ' mf-inferred'}">${esc(name)}</span>` : '') + from
+    + (effort ? `<span class="mf-effort${effortTip(shown) ? ' mf-effort-off' : ''}">${esc(effort)}</span>` : '');
+}
+function modelFieldTip(spec, context = {}) {
+  const runs = modelFieldRuns(spec, context);
+  return effortTip(runs?.via === 'own' ? spec : { ...runs, effort: spec?.effort || runs?.effort }) || (runs ? agentRunsTip(runs) : '');
+}
+// Draw a mounted model field's face and tip from its value and context.
+function drawModelFace(field) {
+  const input = modelFieldInput(field);
+  const face = field?.querySelector('.mf-face');
+  if (!input || !face) return;
+  const spec = parseModelRef(input.value);
+  const context = modelFieldContext(field);
+  face.innerHTML = spec?.provider && input.value.trim() ? modelFaceHtml(spec, context) : '';
+  const tip = spec?.provider ? modelFieldTip(spec, context) : '';
+  if (tip) input.title = tip; else input.removeAttribute('title');
+}
+// Redraw every model field (a fork's source was read).
+function redrawModelFaces() {
+  document.querySelectorAll('.model-field').forEach(drawModelFace);
+}
+
 // What the catalog says of a model's effort: its levels, [] when it has no
 // effort setting, undefined when it does not say (a model typed by hand).
 function catalogEffort(provider, model) {
@@ -1770,10 +1887,12 @@ function filterModelRows(rows, query) {
 }
 
 const CHART_ICON = '<svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path d="M2 2v12h12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/><circle cx="6" cy="10" r="1.3" fill="currentColor"/><circle cx="9" cy="6.5" r="1.3" fill="currentColor"/><circle cx="12.5" cy="4.5" r="1.3" fill="currentColor"/><circle cx="11" cy="10.5" r="1.3" fill="currentColor"/></svg>';
-function modelFieldHtml(cls, spec, { placeholder = 'harness:model:effort' } = {}) {
+// `context` (modelFieldContext): what a value naming no model runs on.
+function modelFieldHtml(cls, spec, { placeholder = 'harness:model:effort', context = {} } = {}) {
+  const tip = spec?.provider ? modelFieldTip(spec, context) : '';
   return `<div class="combo model-field">
-    <input class="${esc(cls)}" value="${esc(formatModelRef(spec))}" aria-label="Model" placeholder="${esc(placeholder)}" autocomplete="off" spellcheck="false"${effortTip(spec) ? ` title="${esc(effortTip(spec))}"` : ''} />
-    <div class="mf-face" aria-hidden="true">${spec?.provider ? modelFaceHtml(spec) : ''}</div>
+    <input class="${esc(cls)}" value="${esc(formatModelRef(spec))}" aria-label="Model" placeholder="${esc(placeholder)}" autocomplete="off" spellcheck="false"${tip ? ` title="${esc(tip)}"` : ''} />
+    <div class="mf-face" aria-hidden="true">${spec?.provider ? modelFaceHtml(spec, context) : ''}</div>
     ${S.meta?.modelBenchmarks ? `<button type="button" class="mf-chart" title="Compare models by intelligence, cost and time" aria-label="Compare models">${CHART_ICON}</button>` : ''}
     <button type="button" class="combo-caret" tabindex="-1" aria-label="Show models">▾</button>
     <div class="combo-menu mf-menu" role="listbox" hidden></div>
@@ -1788,10 +1907,7 @@ function setModelField(root, spec) {
   const input = modelFieldInput(root);
   if (!input) return;
   input.value = formatModelRef(spec);
-  // The face lets the pointer through to the input, so the input says why.
-  if (effortTip(spec)) input.title = effortTip(spec); else input.removeAttribute('title');
-  const face = root.querySelector('.mf-face');
-  if (face) face.innerHTML = spec?.provider ? modelFaceHtml(spec) : '';
+  drawModelFace(root.matches?.('.model-field') ? root : root.querySelector('.model-field'));
 }
 function wireModelField(field, { fallbackProvider } = {}) {
   const input = field?.querySelector('input');
@@ -2770,7 +2886,9 @@ function agentBlockHtml(prefix, spec, opts) {
   const body = `
     ${opts.instructions ? `<textarea class="ab-instructions" rows="2" aria-label="Instructions" placeholder="Instructions for this agent (optional)">${esc(agentInstructions(spec?.prompt))}</textarea>` : ''}
     <div class="agent-controls">
-      ${modelFieldHtml('af-ref', { provider, model, effort })}
+      ${modelFieldHtml('af-ref', { provider, model, effort }, { context: { role,
+        roleDefault: inh.provider ? inh : opts.roleDefault?.provider ? opts.roleDefault : null,
+        ...(spec?.resumeFrom?.taskId ? { resumeFrom: spec.resumeFrom } : {}) } })}
       ${opts.extraControls || ''}
     </div>
     ${mcpPickerHtml(spec?.mcpConnections, inh.mcpConnections)}
@@ -3315,8 +3433,9 @@ function wireAudienceCombos(root) {
 }
 // An agent other than the main one: its block carries Instructions and its own
 // Authorization row (inheriting the main agent's until changed).
-const routeAgentBlock = (f, spec, inherited) =>
-  renderAgentField(f, spec, inherited, { instructions: true, authority: { label: 'Agent' } });
+// `roleDefault`: its role's Task default agent, what a spec naming no model runs on.
+const routeAgentBlock = (f, spec, inherited, roleDefault) =>
+  renderAgentField(f, spec, inherited, { instructions: true, authority: { label: 'Agent' }, roleDefault });
 // Human | Agent for a route row. It drives the hidden .cf-kind select beside it,
 // which the forms read and listen to (a click sets it and fires its change).
 function routeKindSegmented(kind, label, tip) {
@@ -3355,7 +3474,7 @@ function cfLayerHtml(f, layer, agentDefault) {
         <button type="button" class="btn sm cf-del" title="Remove this step" aria-label="Remove this step">✕</button>
       </span>
     </div>
-    <div class="cf-agent" ${isAgent ? '' : 'hidden'}>${routeAgentBlock(f, isAgent ? layer : agentDefault, isAgent ? {} : agentDefault)}
+    <div class="cf-agent" ${isAgent ? '' : 'hidden'}>${routeAgentBlock(f, isAgent ? layer : agentDefault, isAgent ? {} : agentDefault, agentDefault)}
       <label class="cf-max-revisions" title="How many times in a row this Reviewer may send the work back before the Review goes to people. Empty: no limit.">Revise limit
         <input type="number" min="0" step="1" class="cf-max-revisions-input" placeholder="∞" value="${isAgent && Number.isInteger(layer.maxRevisions) ? layer.maxRevisions : ''}"></label></div>
   </div>`;
@@ -3438,7 +3557,7 @@ function renderResponderField(f, own, inherited, alt) {
       <select class="cf-kind rf-kind" aria-label="Who responds" hidden><option value="human" ${isAgent ? '' : 'selected'}>Human responds</option><option value="agent" ${isAgent ? 'selected' : ''}>Agent responds</option></select>${routeKindSegmented(route.kind, 'Who responds', 'A person answers the agent’s questions, or an agent does')}
       <div class="cf-human rf-human" ${isAgent ? 'hidden' : ''}>${audienceComboHtml('cf-audience rf-audience', audience, 'Who responds')}</div>
     </div>
-    <div class="cf-agent rf-agent" ${isAgent ? '' : 'hidden'}>${routeAgentBlock(f, isAgent ? route : agentDefault, isAgent ? {} : agentDefault)}</div>
+    <div class="cf-agent rf-agent" ${isAgent ? '' : 'hidden'}>${routeAgentBlock(f, isAgent ? route : agentDefault, isAgent ? {} : agentDefault, agentDefault)}</div>
   </div>`;
 }
 function readResponder(box) {
@@ -5419,12 +5538,13 @@ function plainTaskError(text) {
   // the buttons beside it. ("Out of compute" is how it was said before.)
   const spent = /Out of (?:credits|compute): this month's (\$[\d.,]+) of (?:compute|\S+ credits) is used up( or held)?/i.exec(body);
   const trial = /Out of (?:credits|compute): your (\$[\d.,]+) free trial (is used up or held|ended|is used up)/i.exec(body);
-  const paidPlan = /Out of (?:credits|compute): \S+'s (computers|included models) come with a paid plan/i.exec(body);
+  // Models' wording: "AI models through tavya" (once "tavya's included models").
+  const paidPlan = /Out of (?:credits|compute): (?:\S+'s (computers|included models)|AI (models) through \S+) come with a paid plan/i.exec(body);
   const priced = /Out of credits: (.+?) would cost up to (\$[\d.,]+) of \S+ credits; (\$[\d.,]+) is left/i.exec(body);
   // Its price ceiling is below every computer that fits (or the one it names): the fixes say what it takes.
   const tooLow = /This task's max price, (\$[\d.]+\/h), is below (?:every computer that can take it|(.+?), the computer it names)/.exec(body);
   const summary = tooLow ? `Its max price (${tooLow[1]}) is below ${tooLow[2] ? `what ${tooLow[2].replace(/ \([^)]*\)$/, '')} costs` : 'every computer that can take it'}.`
-    : paidPlan ? `${siteName()}’s ${paidPlan[1]} come with a paid plan.`
+    : paidPlan ? (paidPlan[1] === 'computers' ? `${siteName()}’s computers come with a paid plan.` : `AI models through ${siteName()} come with a paid plan.`)
     : trial ? `Your ${trial[1]} free trial ${trial[2] === 'ended' ? 'has ended' : trial[2] === 'is used up or held' ? 'is used up or held by work running now' : 'is used up'}.`
     : spent ? `This month’s ${spent[1]} of ${siteName()} credits is used up${spent[2] ? ' or held by work running now' : ''}.`
     : priced ? `${priced[1][0].toUpperCase()}${priced[1].slice(1)} would cost up to ${priced[2]}; ${priced[3]} of ${siteName()} credits is left.`
@@ -5442,6 +5562,9 @@ function plainTaskError(text) {
     : /GitHub PR identity is not connected|reconnect GitHub on your profile|Connect GitHub on your profile/i.test(body) ? 'Connect GitHub on your profile, then press Retry.'
     : /^merge failed: conflict/i.test(body) ? 'These changes conflict with newer work on the same branch. Ask the agent to resolve the conflict.'
     : /^merge failed/i.test(body) ? 'The changes couldn’t be landed. Ask the agent to look into it, or Retry.'
+    // Temporal's timeouts: which activity stays in Details (tavya-error 33f6295a8ac41d4a).
+    : /\bactivity Heartbeat timeout\b/.test(body) ? 'A step of this task stopped responding. Retry usually fixes this.'
+    : /\bactivity StartToClose timeout\b/.test(body) ? 'A step of this task took longer than its time limit. Retry usually fixes this.'
     : /file lock admission (?:timed out|is full)/i.test(body) ? 'The task’s computer was busy with another operation (starting, saving or parking it). Retry usually fixes this.'
     : toolsDidNotStart(body) ? `The agent’s tools didn’t start (${toolsDidNotStart(body)}). Retry carries on without them if they still won’t.`
     : '';
@@ -7086,7 +7209,11 @@ function connectWs() {
       if (ev.type === 'status.updated') refreshTaskSoon('status');
       // Its Notes or its mode changed (wiki features/long-running).
       if ((ev.type === 'notes.updated' || ev.type === 'long-running.changed') && S.view?.taskId === ev.taskId) {
-        if (S.view.longRunning || ev.payload?.longRunning) loadAgentNotes(S.view, true);
+        // Another agent's page re-reads only to list a page the card does not know yet.
+        const shown = agentNotesOf(S.view);
+        const other = ev.type === 'notes.updated' && ev.payload?.agent && ev.payload.agent !== (shown?.agent || 'do')
+          && (shown?.pages || []).some((page) => page.agent === ev.payload.agent);
+        if ((S.view.longRunning || ev.payload?.longRunning) && !other) loadAgentNotes(S.view, true);
         if (ev.type === 'long-running.changed') refreshTask('params');
       }
       // A message of mine that waited carried the work on in a new task (after Confirm).
@@ -11074,6 +11201,8 @@ function eventTriggerHtml(trigger, { followUp = false } = {}) {
       </select>
       <input id="ev-key" placeholder="per {{issue.number}}" value="${esc(trigger?.concurrency?.key || '')}" ${mode ? '' : 'hidden'}
         title="One run per value, e.g. {{issue.number}}; empty means one at a time" autocomplete="off" spellcheck="false">
+      ${followUp ? '' : `<input id="ev-title" placeholder="Run title: #{{issue.number}} {{issue.title}}" value="${esc(trigger?.title || '')}" aria-label="Run title"
+        title="Each run's title, filled from its event; empty: the task's title" maxlength="300" autocomplete="off" spellcheck="false">`}
       <button type="button" class="btn sm" id="ev-add-gate" title="A model reads each event first and decides whether it starts a run" ${followUp || trigger?.gate ? 'hidden' : ''}>＋ Ask first…</button>
       ${trigger?.gate ? eventGateHtml(trigger.gate.prompt) : ''}
     </div>
@@ -11102,11 +11231,13 @@ function collectEventTrigger(existing) {
     where[path] = op === 'eq' ? eventValue(value) : op === 'in' ? { in: value.split(',').map(eventValue).filter((v) => v !== '') }
       : { [op]: value.trim() };
   });
-  const { where: _w, concurrency: before, type: _t, kind: _k, recurring: _r, gate: asked, ...kept } = existing || {};
+  const { where: _w, concurrency: before, type: _t, kind: _k, recurring: _r, gate: asked, title: shown, ...kept } = existing || {};
   const mode = $('#ev-mode')?.value || '';
   const key = ($('#ev-key')?.value || '').trim();
   const gate = ($('#ev-gate')?.value || '').trim();
-  return { kind: 'event', type, ...kept, ...(Object.keys(where).length ? { where } : {}),
+  const titleInput = $('#ev-title');
+  const title = titleInput ? titleText(titleInput.value) : shown;
+  return { kind: 'event', type, ...kept, ...(title ? { title } : {}), ...(Object.keys(where).length ? { where } : {}),
     ...(mode ? { concurrency: { ...(key ? { key } : {}), mode, ...(mode === 'continue' && before?.after ? { after: before.after } : {}) } } : {}),
     ...(gate ? { gate: { ...asked, prompt: gate } } : {}),
     ...($('#trig-repeatable')?.checked ? { recurring: true } : {}) };
@@ -11675,12 +11806,14 @@ function readinessGaps(readiness, projectId) {
   // A model on the compute credit (any OpenRouter model, or Claude/Codex
   // through a model gateway, with no login or key of the organization's own)
   // that costs much more than the included one.
+  // Named by its name (readiness.includedModel); none offered: no comparison.
   const plan0 = `${settings}#settings-plan`;
-  for (const agent of (readiness.agents || []).filter((a) => a.ready && a.cost >= 1.5)) {
+  const base = readiness.includedModel;
+  for (const agent of (readiness.agents || []).filter((a) => base && a.ready && a.cost >= 1.5)) {
     const times = agent.cost >= 10 ? Math.round(agent.cost) : Math.round(agent.cost * 10) / 10;
-    gaps.push({ label: `costs ${times}× the included model`, href: plan0, warn: true, lead: 'On your credit:',
+    gaps.push({ label: `costs ${times}× ${base}`, href: plan0, warn: true, lead: 'On your credit:',
       // Claude Code or Codex through a gateway may name no model: then the harness.
-      tip: `${agent.model ? agent.model.replace(/^openrouter\//, '') : ACCOUNT_PROVIDER_LABELS[agent.provider] || agent.provider} runs on your compute credit${agent.gateway ? ` through ${agent.gateway}` : ''} at about ${times} times what a task on the included model costs. With your own login or API key, its provider bills you instead.` });
+      tip: `${agent.model ? knownModelName(agent.provider, agent.model) : ACCOUNT_PROVIDER_LABELS[agent.provider] || agent.provider} runs on your compute credit${agent.gateway ? ` through ${agent.gateway}` : ''} at about ${times} times what a task on ${base} costs. With your own login or API key, its provider bills you instead.` });
   }
   for (const need of needs.values()) {
     const name = ACCOUNT_PROVIDER_LABELS[need.provider] || need.provider;
@@ -11897,8 +12030,8 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
     ? { duties: values.judge, can: store?.can || judgeCanText({ ...selectedAuthorization, capabilities: draft?.params?._authorization?.capabilities }) }
     : undefined)}</section>`;
   // Its title: someone's words, or empty for the automatic one (wiki features/task-titles).
-  // A store task's title is the store's (`#{{issue.number}} …` names each run); a
-  // form moved to another project keeps what was typed.
+  // A store task's title is the store's name (its event trigger titles each
+  // run: `#{{issue.number}} …`); a form moved to another project keeps what was typed.
   const initialTitle = draft ? (draft.titleManual === false ? '' : draft.title || '') : titleText(opts?.title ?? store?.task?.title ?? '');
   const initialAuto = draft?.titleManual === false ? draft.title : '';
   const agentSectionHtml = (f) => f === mainAgentField
@@ -12250,8 +12383,8 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
   // The id of the draft this form is editing. Starts as the passed-in draft; a
   // brand-new task gets one lazily the first time auto-save persists real content.
   let draftId = draft?.id || null;
-  // A title someone gave rides the first create (a store task's too: `#{{issue.number}} …`
-  // names each run of its series); none, and the server names it as the field showed.
+  // A title someone gave rides the first create (a store task's too: its name);
+  // none, and the server names it as the field showed.
   const orgSeed = (st) => ({ ...(st?.title ? { title: st.title } : {}), ...(orgRec.id || templateEdit ? {} : { ...(orgRec.params.priority ? { priority: orgRec.params.priority } : {}),
     ...(orgRec.tags.length ? { tags: orgRec.tags.map(tagPathStr) } : {}) }) });
   const hasPolicy = () => !!(taskCredPolicy.order?.length || taskCredPolicy.on?.length || taskCredPolicy.off?.length);
@@ -13378,7 +13511,7 @@ function liveBubblesHtml(v, lives) {
     return `<div class="msg agent ${live ? '' : 'hidden'}" id="live-bubble"><div class="role">${live ? esc(liveBubbleRole(v, live)) : ''}</div>${esc(live?.text || '')}</div>`;
   }
   return lives.map((live) => `<div class="msg agent live-bubble" data-live-turn="${esc(live.turnId)}"><div class="role">${esc(liveBubbleRole(v, live))}${
-    stopAgentButton({ key: live.speaker, label: participantLabelOf(live.speaker, v) }, 'ck-stop live-stop')}</div><span class="live-text">${esc(live.text)}</span></div>`).join('');
+    stopAgentButton({ key: live.speaker }, 'ck-stop live-stop', v)}</div><span class="live-text">${esc(live.text)}</span></div>`).join('');
 }
 
 // A task page reads the newest CONVERSATION_WINDOW messages of its conversation,
@@ -14909,6 +15042,7 @@ function shouldFocusTaskBody(root, active, overlayOpen) {
   if (!active || active === document.body) return true; // fresh open: nothing focused
   if (!root.contains(active)) return false; // focus lives outside the page (e.g. an overlay)
   if (active.closest?.('#status-tab')) return false; // a Status row or control keeps it (the tab is kept across repaints)
+  if (active.classList?.contains('recipient-chip')) return false; // so does the message box's recipient chip (kept with its field)
   if (active.matches?.('input, textarea, select') || active.isContentEditable || active.classList?.contains('term-screen')) return false;
   return true; // focus is the page body itself (or a non-field) — keep/take it
 }
@@ -15659,9 +15793,22 @@ function keptReviewArtifact(taskId, artifact) {
   const kept = artifact && reviewArtifactUrls.get(`${taskId}\n${artifact}`);
   return kept && Date.now() - kept.at < REVIEW_URL_MS ? kept.resolved : null;
 }
-async function resolveReviewArtifact(v, index, fresh = false) {
-  const target = v.reviewInfo?.actions?.[index]?.target;
-  const resolved = await api(`/api/tasks/${v.taskId}/review-action`, { method: 'POST', body: JSON.stringify({ index, target }) });
+// Where a list of open/run actions comes from, and the route that resolves
+// one: the Review's (`POST /review-action`), or a Status item's attachments
+// (`POST /status/:item/attachment`, wiki features/task-status § Attachments).
+function reviewActionSource(v) {
+  return { actions: () => v.reviewInfo?.actions || [],
+    call: (body) => api(`/api/tasks/${v.taskId}/review-action`, { method: 'POST', body: JSON.stringify(body) }) };
+}
+function statusAttachmentSource(v, itemId) {
+  // The item as the page has it now: attaching again may have changed its list.
+  const item = () => ((S.view?.taskId === v.taskId ? S.view : v).todos?.items || []).find((candidate) => candidate.id === itemId);
+  return { actions: () => item()?.attachments || [],
+    call: (body) => api(`/api/tasks/${v.taskId}/status/${encodeURIComponent(itemId)}/attachment`, { method: 'POST', body: JSON.stringify(body) }) };
+}
+async function resolveReviewArtifact(v, index, fresh = false, src = reviewActionSource(v)) {
+  const target = src.actions()[index]?.target;
+  const resolved = await src.call({ index, target });
   const kept = !fresh && keptReviewArtifact(v.taskId, resolved?.artifact);
   if (kept) return kept;
   if (resolved?.artifact) reviewArtifactUrls.set(`${v.taskId}\n${resolved.artifact}`, { at: Date.now(), resolved });
@@ -15669,27 +15816,28 @@ async function resolveReviewArtifact(v, index, fresh = false) {
 }
 // A row redrawn while its thumbnail is being asked for shares that answer.
 const reviewThumbnailsAsked = new Map();
-async function resolveReviewThumbnail(v, index) {
-  const { target, artifact } = v.reviewInfo?.actions?.[index] || {};
+async function resolveReviewThumbnail(v, index, src = reviewActionSource(v)) {
+  const { target, artifact } = src.actions()[index] || {};
   const kept = keptReviewArtifact(v.taskId, artifact);
   if (kept) return kept;
   const key = `${v.taskId}\n${target}\n${artifact || ''}`;
   if (!reviewThumbnailsAsked.has(key))
-    reviewThumbnailsAsked.set(key, resolveReviewArtifact(v, index).finally(() => reviewThumbnailsAsked.delete(key)));
+    reviewThumbnailsAsked.set(key, resolveReviewArtifact(v, index, false, src).finally(() => reviewThumbnailsAsked.delete(key)));
   return reviewThumbnailsAsked.get(key);
 }
 
 // Fill each image/video tile with the file itself. A tile that cannot load
 // (no access, a file gone) keeps its plain look. The conversation keeps an
 // unchanged row across renders, so a tile remembers the copy it shows and
-// loads again once its file was attached again.
-function loadReviewThumbnails(v) {
-  document.querySelectorAll('#review-actions .review-tile-media[data-thumb]').forEach((slot) => {
-    const index = Number(slot.closest('.review-tile')?.dataset.idx);
-    const shows = v.reviewInfo?.actions?.[index]?.artifact || 'unsaved';
+// loads again once its file was attached again. `root`: where the tiles are;
+// `src`: whose actions they are (the Review's, else a Status item's).
+function loadReviewThumbnails(v, root = document.getElementById('review-actions'), src = reviewActionSource(v)) {
+  root?.querySelectorAll('[data-thumb]').forEach((slot) => {
+    const index = Number(slot.closest('[data-idx]')?.dataset.idx);
+    const shows = src.actions()[index]?.artifact || 'unsaved';
     if (slot.dataset.thumbed === shows) return;
     slot.dataset.thumbed = shows;
-    resolveReviewThumbnail(v, index).then((r) => {
+    resolveReviewThumbnail(v, index, src).then((r) => {
       if (!slot.isConnected || slot.dataset.thumbed !== shows || !r?.url) return;
       slot.querySelector('img, video')?.remove();
       const media = document.createElement(slot.dataset.thumb === 'video' ? 'video' : 'img');
@@ -15711,18 +15859,19 @@ function reviewMarkdownImages(v, target) {
   };
 }
 
-// The viewer over the Review's files, from the one at `index`: ← and → (or the
-// arrow keys) step through every open action in order.
-async function openReviewGallery(v, index) {
-  const order = (v.reviewInfo?.actions || []).map((action, i) => (isReviewTile(action) ? i : -1)).filter((i) => i >= 0);
-  const refresh = (i) => () => resolveReviewArtifact(v, i, true);
-  const images = (i) => reviewMarkdownImages(v, v.reviewInfo?.actions?.[i]?.target);
+// The viewer over the Review's files (or a Status item's: `src`), from the
+// one at `index`: ← and → (or the arrow keys) step through every file in order.
+async function openReviewGallery(v, index, src = reviewActionSource(v)) {
+  const actions = src.actions();
+  const order = actions.map((action, i) => (isReviewTile(action) ? i : -1)).filter((i) => i >= 0);
+  const refresh = (i) => () => resolveReviewArtifact(v, i, true, src);
+  const images = (i) => reviewMarkdownImages(v, src.actions()[i]?.target);
   // Only one file: what it can't show, the browser downloads.
   // Its links to the wiki and Files open on the task's branch, as its messages' do.
   const writer = taskLinkWriter(v);
-  const path = (i) => v.reviewInfo?.actions?.[i]?.target;
-  if (order.length < 2) return openArtifact(await resolveReviewArtifact(v, index), refresh(index), images(index), writer, path(index));
-  const load = async (i) => ({ ...(await artifactItem(await resolveReviewArtifact(v, i), refresh(i), images(i))), writer, path: path(i) });
+  const path = (i) => src.actions()[i]?.target;
+  if (order.length < 2) return openArtifact(await resolveReviewArtifact(v, index, false, src), refresh(index), images(index), writer, path(index));
+  const load = async (i) => ({ ...(await artifactItem(await resolveReviewArtifact(v, i, false, src), refresh(i), images(i))), writer, path: path(i) });
   return showArtifactViewer({ ...(await load(index)), gallery: { order, at: order.indexOf(index), load } });
 }
 
@@ -15749,7 +15898,7 @@ async function approvePullRequest(id) {
   }
 }
 
-function wireReviewActions(v, wrap = document.getElementById('review-actions'), out = document.getElementById('review-action-out')) {
+function wireReviewActions(v, wrap = document.getElementById('review-actions'), out = document.getElementById('review-action-out'), src = reviewActionSource(v)) {
   if (!wrap) return;
   wrap.querySelectorAll('.review-action').forEach((btn) => {
     // The conversation keeps an unchanged review row across renders: wire its
@@ -15761,11 +15910,11 @@ function wireReviewActions(v, wrap = document.getElementById('review-actions'), 
       const kind = btn.getAttribute('data-kind');
       btn.disabled = true;
       try {
-        if (kind === 'open') { await openReviewGallery(v, idx); return; }
+        if (kind === 'open') { await openReviewGallery(v, idx, src); return; }
         if (kind === 'payment') {
           // Decided by whoever decides its card — a person's card by its owner,
           // who need not be able to run this task's review actions.
-          const action = v.reviewInfo?.actions?.[idx] || {};
+          const action = src.actions()[idx] || {};
           const r = await api(`/api/payments/requests/${encodeURIComponent(action.requestId || '')}/${action.operation === 'deny' ? 'deny' : 'approve'}`,
             { method: 'POST', body: JSON.stringify(action.operation === 'always' ? { always: true } : {}) });
           toast(r.alreadyResolved ? `Already ${r.status === 'denied' ? 'denied' : 'approved'}`
@@ -15774,7 +15923,7 @@ function wireReviewActions(v, wrap = document.getElementById('review-actions'), 
           await refreshTask();
           return;
         }
-        const r = await api(`/api/tasks/${v.taskId}/review-action`, { method: 'POST', body: JSON.stringify({ index: idx }) });
+        const r = await src.call({ index: idx });
         // kind === 'run': stream output; open follow-up URLs; offer Stop.
         if (out) { out.classList.remove('hidden'); out.textContent = `$ (running "${btn.textContent.trim()}")\n`; }
         if (reviewActionWs) { try { reviewActionWs.close(); } catch {} }
@@ -15788,11 +15937,11 @@ function wireReviewActions(v, wrap = document.getElementById('review-actions'), 
             if (msg.type === 'exit') exited = true;
             if (!out) return;
             if (msg.type === 'data') { out.textContent += stripAnsi(msg.data); out.scrollTop = out.scrollHeight; }
-            else if (msg.type === 'exit') { out.textContent += `\n[exited: code ${msg.code}]\n`; setStopBtn(false); }
+            else if (msg.type === 'exit') { out.textContent += `\n[exited: code ${msg.code}]\n`; setStopBtn(false, null, null, wrap); }
           } catch {}
         };
-        ws.onclose = () => setStopBtn(false);
-        setStopBtn(true, r.procId, v.taskId);
+        ws.onclose = () => setStopBtn(false, null, null, wrap);
+        setStopBtn(true, r.procId, v.taskId, wrap);
         // A server keeps running — open its pages once it's had a moment to boot,
         // unless it already failed; its output then says why.
         const openable = (Array.isArray(r.openUrls) ? r.openUrls : []).filter((u) => /^https?:/i.test(String(u)));
@@ -15986,15 +16135,15 @@ async function waitResourceChoices(taskId) {
   }
 }
 
-function setStopBtn(running, procId, taskId) {
-  const wrap = document.getElementById('review-actions');
+// A running action's Stop, beside the actions it ran from (`wrap`: the Review's, a Status item's).
+function setStopBtn(running, procId, taskId, wrap = document.getElementById('review-actions')) {
   if (!wrap) return;
-  let stop = document.getElementById('review-action-stop');
+  let stop = wrap.querySelector('.review-action-stop');
   if (!running) { if (stop) stop.remove(); return; }
   if (!stop) {
     stop = document.createElement('button');
-    stop.id = 'review-action-stop';
-    stop.className = 'btn sm danger';
+    if (wrap.id === 'review-actions') stop.id = 'review-action-stop';
+    stop.className = 'btn sm danger review-action-stop';
     stop.textContent = '■ Stop';
     wrap.appendChild(stop);
   }
@@ -16762,6 +16911,153 @@ function wireConversationSearch() {
   bar.querySelector('[data-find-close]').addEventListener('click', closeConversationSearch);
 }
 
+// ── Setup steps (wiki features/setup-steps) ─────────────────────────────────
+// Each time tavya makes a task's computer, or brings one back from its
+// checkpoint, it records what it does as steps of a turn of its own (role
+// `setup`, src/world/setup-log.ts): picking a computer, starting it, checking
+// out the repositories, restoring the project's data, each environment
+// command. Each run is one group where the agent's turn would begin: one
+// folded line once it is done, open while it runs and, the latest, when it
+// failed, with what failed, why, its last output and what fixes it.
+function setupStep(activity) { return activity?.role === 'setup'; }
+function setupEnded(phase) { return phase === 'completed' || phase === 'failed' || phase === 'stopped'; }
+
+// One entry per run, from the conversation's steps. `latest`: the newest run;
+// `laterWork`: an agent worked after it (so it no longer runs, whatever it says).
+function setupGroupEntries(activities, t) {
+  const runs = new Map();
+  for (const entry of activities) {
+    if (!setupStep(entry.activity)) continue;
+    if (!runs.has(entry.activityGroup)) runs.set(entry.activityGroup, []);
+    runs.get(entry.activityGroup).push(entry);
+  }
+  const groups = [...runs].map(([group, list]) => {
+    list.sort((a, b) => a.sortTs - b.sortTs || a.order - b.order);
+    const head = list.find((entry) => entry.activity.kind === 'setup');
+    const first = head || list[0];
+    return { type: 'setup', group, head: head?.activity, phases: list.filter((entry) => entry !== head),
+      ts: first.ts, endTs: Math.max(...list.map((entry) => Number(entry.endTs || entry.ts) || 0)),
+      sortTs: first.sortTs, order: first.order, sourceKey: `setup:${group}`, conversationRole: t.role };
+  });
+  const newest = groups.reduce((top, group) => !top || group.sortTs > top.sortTs ? group : top, null);
+  for (const group of groups) {
+    group.latest = group === newest;
+    group.laterWork = activities.some((entry) => !setupStep(entry.activity) && entry.sortTs > group.sortTs);
+  }
+  return groups;
+}
+
+// live (running now), done, warn (done, but a phase failed), failed, stopped,
+// or interrupted (it never said how it ended, and something else came after it).
+function setupRunState(run, v) {
+  const phase = run.head?.phase;
+  if (phase === 'completed') return run.phases.some((entry) => entry.activity.phase === 'failed') ? 'warn' : 'done';
+  if (phase === 'failed' || phase === 'stopped') return phase;
+  const ended = ['done', 'cancelled', 'failed'].includes(v?.status) || v?.agentTurn?.state === 'running';
+  return run.latest && !run.laterWork && !ended ? 'live' : 'interrupted';
+}
+
+function setupRestore(run) { return run.head?.title === 'Restoring computer'; }
+// A phase's cause is its detail's first line; what it printed, the rest.
+function setupCause(activity) { return String(activity.detail || '').split('\n')[0]; }
+function setupOutput(activity) { return String(activity.detail || '').split('\n').slice(1).join('\n').replace(/^\n+/, ''); }
+function setupWhatHtml(activity) {
+  return activity.kind === 'command' ? `<code>${esc(activity.title)}</code>` : esc(activity.title);
+}
+// "Restoring project data · 120 GB of 207 GB": the phase under way.
+function setupPhaseText(activity) {
+  const detail = setupCause(activity);
+  return `${activity.title}${detail ? ` · ${detail}` : ''}`;
+}
+
+// The latest failed run owns the task's error while nothing came after it:
+// the error is said there, with its fixes, not again below the thread.
+function setupOwnsError(entry, v) {
+  return entry.type === 'setup' && entry.latest && !entry.laterWork && (!!v?.error || !!v?.outOfDisk)
+    && setupRunState(entry, v) === 'failed';
+}
+
+function setupGroupHtml(run, v) {
+  const restore = setupRestore(run);
+  const state = setupRunState(run, v);
+  const failed = run.phases.filter((entry) => entry.activity.phase === 'failed');
+  // A failed run is named by what ended it; a finished one by the first thing that failed on the way.
+  const named = (state === 'failed' ? failed.at(-1) : failed[0])?.activity;
+  const current = run.phases.findLast((entry) => !setupEnded(entry.activity.phase))?.activity;
+  const span = run.endTs > Number(run.ts) && state !== 'live' ? foldDuration(run.ts, run.endTs) : '';
+  const labels = {
+    live: restore ? 'Restoring computer' : 'Setting up computer',
+    done: restore ? 'Computer restored' : 'Computer set up',
+    warn: restore ? 'Computer restored' : 'Computer set up',
+    failed: restore ? 'Failed while restoring:' : 'Failed while setting up:',
+    stopped: restore ? 'Restore stopped' : 'Setup stopped',
+    interrupted: restore ? 'Restore interrupted' : 'Setup interrupted',
+  };
+  const preview = state === 'live' ? (current ? esc(setupPhaseText(current)) : '')
+    : state === 'failed' ? (named ? `${setupWhatHtml(named)} — ${esc(setupCause(named))}` : esc(run.head?.detail || ''))
+    : state === 'warn' && named ? `${setupWhatHtml(named)} failed — ${esc(setupCause(named))}` : '';
+  const tips = {
+    live: 'What tavya is doing to get the agent a computer',
+    interrupted: 'This attempt stopped without saying how; a later one took over',
+  };
+  const icon = { live: '<span class="presence-dot"></span>', done: '✓', warn: '!', failed: '!', stopped: '–', interrupted: '–' }[state];
+  const key = `setup:${run.group}`;
+  const owns = setupOwnsError(run, v);
+  const opened = S.conversationFolds?.[`${v.taskId}/${run.conversationRole}`]?.[key];
+  const open = opened ?? (state === 'live' || owns);
+  const title = state === 'failed' || state === 'warn' ? `${labels[state]} ${named ? `${named.title} — ${setupCause(named)}` : run.head?.detail || ''}` : tips[state] || '';
+  const head = `<summary class="fold-head"${title ? ` title="${esc(title)}"` : ''}><span class="fold-icon" aria-hidden="true">${icon}</span><span class="fold-label">${esc(labels[state])}</span>${preview ? `<span class="fold-preview">${preview}</span>` : '<span class="fold-gap"></span>'}${span ? `<span class="fold-count">${esc(span)}</span>` : ''}</summary>`;
+  const rows = run.phases.map((entry) => {
+    const a = entry.activity;
+    const ended = setupEnded(a.phase);
+    const mark = a.phase === 'failed' ? '✗' : a.phase === 'completed' ? '✓' : a.phase === 'stopped' || !ended && state !== 'live' ? '–' : '';
+    const took = ended && Number(entry.endTs) > Number(entry.ts) ? foldDuration(entry.ts, entry.endTs) : '';
+    const output = a.phase === 'failed' ? setupOutput(a) : '';
+    const detail = setupCause(a);
+    return `<div class="setup-phase ${esc(a.phase)}"><span class="setup-mark" aria-hidden="true">${mark || '<span class="presence-dot"></span>'}</span><div class="setup-phase-body"><div class="setup-phase-head"><span class="setup-what">${setupWhatHtml(a)}</span>${detail ? `<span class="setup-detail" title="${esc(detail)}">${esc(detail)}</span>` : ''}${took ? `<span class="setup-took">${esc(took)}</span>` : ''}</div>${output ? `<details class="activity-detail setup-output"><summary>Output</summary><pre>${esc(output)}</pre></details>` : ''}</div></div>`;
+  }).join('');
+  return `<details class="conv-fold setup-fold ${state}" data-fold="${esc(key)}" data-drawn-open="${open ? '1' : '0'}"${open ? ' open' : ''}>${head}<div class="fold-body">${rows}${owns ? setupFixesHtml(v) : ''}</div></details>`;
+}
+
+// What the error says and the buttons that fix it, under the run that failed.
+function setupFixesHtml(v) {
+  const retry = (v.actions || []).find((action) => action.name === 'retry');
+  const { summary, detail } = v.error ? plainTaskError(v.error) : { summary: '', detail: '' };
+  const disk = v.outOfDisk ? biggerDiskButton(v).replace('id="bigger-disk"', 'data-setup-act="bigger-disk"').replace('class="btn primary"', 'class="btn sm primary"') : '';
+  return `<div class="setup-fix-row">${summary ? `<span class="setup-error">${esc(summary)}</span>` : ''}${v.error ? setupFixHtml(v.error, v.projectId, v.taskId) : ''}${disk}${retry
+    ? ` <button type="button" class="btn sm${disk ? '' : ' primary'}" data-setup-act="retry"${retry.enabled ? '' : ' disabled'} title="${esc(taskActionTip(v, retry) || 'Try again')}">Retry</button>` : ''}</div>${detail
+    ? `<details class="error-details"><summary>Details</summary><pre>${esc(detail)}</pre></details>` : ''}`;
+}
+
+// The run under way now, from the task's steps: the conversation's live line
+// says its phase rather than "Starting agent".
+function liveSetup(v, events = S.taskEvents) {
+  if (!v || ['done', 'cancelled', 'failed'].includes(v.status) || v.agentTurn?.state === 'running') return null;
+  // One pass, in whatever order the events arrived: each step as its newest event says.
+  const runs = new Map();
+  let lastWork = 0;
+  for (const event of events || []) {
+    const p = event.payload;
+    if (event.type !== 'agent.activity' || !p) continue;
+    if (!setupStep(p)) { lastWork = Math.max(lastWork, Number(event.ts) || 0); continue; }
+    if (!p.turnId || !p.id) continue;
+    const run = runs.get(p.turnId) || { started: Infinity, steps: new Map() };
+    run.started = Math.min(run.started, Number(event.ts) || 0);
+    const seq = Number(event.seq ?? 0), known = run.steps.get(p.id);
+    if (!known || seq >= known.seq) run.steps.set(p.id, { ...p, seq, order: known?.order ?? (Number(event.ts) || 0) });
+    runs.set(p.turnId, run);
+  }
+  const run = [...runs.values()].reduce((top, candidate) => !top || candidate.started > top.started ? candidate : top, null);
+  const head = run?.steps.get('setup');
+  if (!run || setupEnded(head?.phase) || lastWork > run.started) return null;
+  const phase = [...run.steps.values()].filter((step) => step.kind !== 'setup' && !setupEnded(step.phase))
+    .reduce((top, step) => !top || step.order >= top.order ? step : top, null);
+  return { restore: head?.title === 'Restoring computer', phase };
+}
+function liveSetupText(setup) {
+  return setup.phase ? setupPhaseText(setup.phase) : setup.restore ? 'Restoring computer' : 'Setting up computer';
+}
+
 // One folded stretch of work; `opened` holds the folds a reader opened or closed.
 function conversationFoldHtml(item, key, opened, row) {
   const open = opened[key] ?? (item.live || item.silent);
@@ -16893,7 +17189,7 @@ function conversationPane(v, t) {
   // ends a forum thread: they scroll with it, so reading back gives the thread
   // the whole height, and ↓ (wireConversationEnd) brings them back.
   return `${conversationSearchBar(v, t)}
-    <div class="ck-thread" id="ck-thread" data-task-id="${esc(v.taskId)}" data-role="${esc(t.role)}" tabindex="-1"><div class="thread">${msgs}${pending}${live}${conversationWaitNotice(v)}${conversationError(v)}${conversationApprovalRequests()}${conversationPullRequestAsks(v)}${conversationReviewInfo(v, resourceRequestIndex >= 0)}</div><div class="ck-end">${fu}<div class="tp-foot" id="tp-foot"><div class="tp-foot-inner">${taskActions(v)}</div></div></div><div class="ck-latest-dock"><button type="button" class="ck-latest" hidden title="Latest" aria-label="Latest">${ICON.arrowDown}</button></div></div>
+    <div class="ck-thread" id="ck-thread" data-task-id="${esc(v.taskId)}" data-role="${esc(t.role)}" tabindex="-1"><div class="thread">${msgs}${pending}${live}${conversationWaitNotice(v)}${entries.some((entry) => setupOwnsError(entry, v)) ? '' : conversationError(v)}${conversationApprovalRequests()}${conversationPullRequestAsks(v)}${conversationReviewInfo(v, resourceRequestIndex >= 0)}</div><div class="ck-end">${fu}<div class="tp-foot" id="tp-foot"><div class="tp-foot-inner">${taskActions(v)}</div></div></div><div class="ck-latest-dock"><button type="button" class="ck-latest" hidden title="Latest" aria-label="Latest">${ICON.arrowDown}</button></div></div>
     ${t.role === 'do' || t.shared ? statusPeekHtml(v) : ''}`;
 }
 
@@ -16955,7 +17251,9 @@ function composerRecipient(v, t) {
 // The box's placeholder: whom it messages and, on a computer, how to call others
 // in (it teaches: wiki features/settings-design). A phone's box keeps to one line.
 function followupPlaceholder(v, t) {
-  const to = composerRecipient(v, t);
+  // With the recipient chip the chip names whom; the words only say how.
+  const chip = t.shared ? recipientChip(v, `${v.taskId}/${t.role}`) : null;
+  const to = !chip ? composerRecipient(v, t) : chip.selector !== 'agent:do' && chip.selector === defaultRecipientFor(v) ? 'Reply' : 'Message';
   return narrowViewport() ? to : `${to}${t.shared ? ' · @ to call an agent or person' : ''} · [[ for wiki`;
 }
 // How to address someone else and cite the wiki: the box's tooltip (hover) and
@@ -17237,7 +17535,7 @@ function conversationBar(v, t) {
   const presence = conversationPresence(v, t);
   const transcripts = taskTranscripts(v);
   return `${transcripts.length > 1 ? `<select class="sel sm ck-switch" id="ck-transcript" aria-label="Conversation">${transcripts.map((x) => `<option value="${esc(x.role)}"${x.role === t.role ? ' selected' : ''}>${esc(x.label || x.role)}</option>`).join('')}</select>` : ''}
-    ${t.shared ? activeAgentsHtml(v)
+    ${t.shared && !liveSetup(v) ? activeAgentsHtml(v)
       : presence.tone === 'idle' || presence.tone === 'done' ? '' : `<span class="conversation-presence ${presence.tone}" title="${esc(presence.label)}"><span class="presence-dot"></span><span class="presence-label">${esc(presence.label)}</span></span>`}
     <span class="tp-bar-fill"></span>
     <div class="ck-tools">
@@ -17321,7 +17619,9 @@ function conversationEntries(t, events = S.taskEvents, steps = S.taskSteps) {
       return (Number(a.event.ts || 0) - Number(b.event.ts || 0)) || (a.index - b.index);
     })
     .map(({ event }) => event);
-  const inConversation = (agent) => (t.shared ? (agent?.participant ? true : agent?.role === 'do') : agent?.role === t.role);
+  // A setup's steps (setupGroupEntries) stand in the main agent's conversation, where its turn begins.
+  const inConversation = (agent) => (setupStep(agent) ? t.shared || t.role === 'do'
+    : t.shared ? (agent?.participant ? true : agent?.role === 'do') : agent?.role === t.role);
   const updates = orderedEvents.filter((event) => event.type === 'agent.activity' && inConversation(event.payload));
   const activities = new Map();
   const activityRefsBySource = new Map();
@@ -17499,8 +17799,10 @@ function conversationEntries(t, events = S.taskEvents, steps = S.taskSteps) {
   // says how many, after the last message before them.
   const gaps = (t.gaps || []).map((gap) => ({ type: 'gap', gap, ts: gap.afterTs, sortTs: gap.afterTs, order: Number.MAX_SAFE_INTEGER,
     sourceKey: `gap:${gap.from}`, conversationRole: t.role }));
-  let combined = [...messages, ...posted.values(), ...visibleActivities.filter((entry) => !inTranscript.has(entry.activityRef)),
-    ...unread, ...requests.values(), ...gaps];
+  const setups = setupGroupEntries(visibleActivities, t);
+  let combined = [...messages, ...posted.values(),
+    ...visibleActivities.filter((entry) => !inTranscript.has(entry.activityRef) && !setupStep(entry.activity)),
+    ...setups, ...unread, ...requests.values(), ...gaps];
   combined.sort((a, b) => (Number(a.sortTs || 0) - Number(b.sortTs || 0)) || (Number(a.order || 0) - Number(b.order || 0)));
   // A page that has not read the earlier messages (`from`), or those of a gap,
   // shows nothing from then: the rest comes with them.
@@ -17591,7 +17893,7 @@ function returnsWork(m) {
 function conversationOutline(entries, options) {
   const live = !!options?.live, asking = !!options?.asking;
   const kinds = entries.map((entry) => {
-    if (entry.type === 'input-request') return 'spine';
+    if (entry.type === 'input-request' || entry.type === 'setup') return 'spine';
     if (entry.type === 'explanation') return 'note';
     if (entry.type === 'earlier-steps') return 'work';
     if (entry.type === 'gap') return 'gap';
@@ -18366,12 +18668,13 @@ function renderConversationEntry(entry, v = S.view) {
     const mark = bookmarkMark(entry, v);
     return `<div class="msg ${m.role}${otherAgent}${platform}${mark.cls}"${asker}${mark.attrs}><div class="msg-meta"><span class="role">${esc(role)}</span>${shared ? recipientsHtml(m, v) : ''}${conversationTimeHtml(m.ts)}<span class="msg-meta-gap"></span>${m.role === 'agent' ? waitDismissHtml(v, (item) => item.messageId === m.id) + (entry.inherited ? '' : statusBackLink(v, m.id)) : ''}${mark.html}${messageForkButton(entry, v)}${messageCopyButton(m.text)}</div><div class="msg-text${md}">${body}</div>${renderMessageImages(m.images)}${renderMessageFiles(m.files)}${m.role === 'agent' ? explainMessageAffordance(entry, v) : ''}</div>`;
   }
+  if (entry.type === 'setup') return setupGroupHtml(entry, v);
   if (entry.type === 'explanation') {
     const e = entry.explanation;
     return `<div class="msg explanation"><div class="msg-meta"><span class="role">Explanation</span><span class="explanation-model">${esc(explanationModelLabel(e.model))}</span>${conversationTimeHtml(entry.ts)}<span class="msg-meta-gap"></span>${messageCopyButton(e.text)}</div><div class="msg-text${md}">${renderMessageBody(e.text, math)}</div></div>`;
   }
   const a = entry.activity;
-  const speaker = entry.speaker ? participantLabelOf(entry.speaker, v) : 'Agent';
+  const speaker = participantLabelOf(entry.speaker || 'do', v);
   if (a.kind === 'message') {
     const asker = sharedConversation(v) && entry.formLive ? ` data-form-author="agent:${esc(entry.speaker || 'do')}"` : '';
     const mark = bookmarkMark(entry, v);
@@ -18452,10 +18755,13 @@ function wireExplainMessages(v) {
 }
 
 function conversationPresence(v, t) {
+  // Its computer being made or restored: the phase under way, not "Starting agent".
+  const setup = t.role === 'do' || t.shared ? liveSetup(v) : null;
+  if (setup) return { label: liveSetupText(setup), tone: 'working' };
   if (t.shared) {
     const working = workingAgents(v), running = working[0];
     // Several at once: "Agent, Agent 1 working".
-    if (working.length > 1) return { label: `${working.map((p) => p.label).join(', ')} working`, tone: 'working' };
+    if (working.length > 1) return { label: `${working.map((p) => participantLabelOf(p.key, v)).join(', ')} working`, tone: 'working' };
     if (running) return { label: v.agentTurn?.state === 'running' || running.key !== 'do' ? `${running.label} working` : startingText(v), tone: 'working' };
     const waiting = stoppableAgent(v);
     // Its own pause (a called-in agent's job, time or question), else the task's wait it is in.
@@ -19214,6 +19520,8 @@ function waitDeadline(until) {
 // The generic header label alone would hide that diagnosis.
 function conversationWaitNotice(v) {
   const w = v.waitingFor;
+  // A computer being restored says so in its open setup group (setupGroupHtml).
+  if (w?.kind === 'agentSlot' && w.summary === 'Restoring its computer' && liveSetup(v)) return '';
   // A wait for a machine is one line; what is full and where is its tooltip.
   const machine = waitTitle(v);
   if (machine) return `<div class="msg system wait-notice" role="status" title="${esc(machine)}">${esc(waitingText(w))}${setupFixHtml(machine, v.projectId, v.taskId)}</div>`;
@@ -19837,16 +20145,21 @@ function notesSection(v) {
   </section>`;
 }
 
-// ── Notes: the agent's memory (wiki features/long-running) ──
-// A page of the project wiki (tasks/<num>/notes), shown at the top of the rail
-// for a long-running task or one that has them; people read and edit them here.
+// ── Notes: the agents' memory (wiki features/long-running) ──
+// A page of the project wiki (tasks/<num>/notes; an agent called in with @
+// keeps its own, tasks/<num>/notes-agent-N), shown at the top of the rail
+// for a long-running task; people read and edit them here. With more than
+// one page, a switch picks whose is shown.
 function agentNotesOf(v) { return S.agentNotes?.[v.taskId]; }
+/** Whose Notes the card shows: the agent picked, else the main agent's. */
+function agentNotesPage(v) { return S.agentNotesPage?.[v.taskId] || 'do'; }
+const agentNotesUrl = (v) => `/api/tasks/${encodeURIComponent(v.taskId)}/agent-notes?agent=${encodeURIComponent(agentNotesPage(v))}`;
 function loadAgentNotes(v, force) {
   S.agentNotes ||= {};
   S.agentNotesLoading ||= {};
   if ((!force && S.agentNotes[v.taskId]) || S.agentNotesLoading[v.taskId]) return;
   S.agentNotesLoading[v.taskId] = true;
-  api(`/api/tasks/${encodeURIComponent(v.taskId)}/agent-notes`)
+  api(agentNotesUrl(v))
     .then((notes) => { S.agentNotes[v.taskId] = notes; })
     .catch(() => { S.agentNotes[v.taskId] = { exists: false, failed: true }; })
     .finally(() => { delete S.agentNotesLoading[v.taskId]; if (S.view?.taskId === v.taskId) scheduleTaskPageRender(); });
@@ -19862,14 +20175,21 @@ function agentNotesSection(v, rec) {
     ? `<label class="switch notes-mode" title="${esc(v.longRunning ? 'Its agent works from these Notes, starting a fresh session when its session grows large or sits idle' : 'Let its agent work from these Notes and fresh sessions')}"><input type="checkbox" id="long-running-toggle" ${v.longRunning ? 'checked' : ''}><span>Long-running</span></label>`
     : v.longRunning ? '<span class="notes-mode" title="Its agent worked from these Notes and fresh sessions">Long-running</span>' : '';
   const tools = editing ? '' : `<span class="todo-h-tools">${notes.path ? `<a class="todo-plus" href="${esc(wikiRoute(pid, '', notes.path))}" data-spa title="Open in the wiki" aria-label="Open the Notes in the wiki">${ICON.wiki}</a>` : ''}<button type="button" class="todo-plus" id="agent-notes-edit" title="Edit" aria-label="Edit the Notes">✎</button></span>`;
+  // Several agents keep Notes: a compact switch picks whose (the same edit and revision check).
+  const pages = notes.pages || [];
+  const switcher = pages.length > 1 && !editing
+    ? `<span class="segmented sm notes-pages" role="radiogroup" aria-label="Whose Notes">${pages.map((page) =>
+      `<button type="button" role="radio" data-notes-page="${esc(page.agent)}" aria-pressed="${page.agent === (notes.agent || 'do')}" aria-checked="${page.agent === (notes.agent || 'do')}">${esc(page.label)}</button>`).join('')}</span>`
+    : '';
   const body = editing
     ? `<textarea id="agent-notes-text" class="notes-edit" rows="12" aria-label="Notes">${esc(editing.text)}</textarea>
       <div class="notes-edit-actions"><button type="button" class="btn" id="agent-notes-cancel">Cancel</button><button type="button" class="btn primary" id="agent-notes-save" data-submit title="Save (⌘/Ctrl+Enter)">Save</button></div>`
     : notes.exists && notes.content ? `<div class="notes-body msg-text md">${renderMessageBody(notes.content)}</div>`
       : `<div class="notes-empty">${notes.failed ? 'Couldn’t load the Notes' : 'None yet: its agent writes them as it works'}</div>`;
-  return `<section class="rail-sec notes-card" id="agent-notes" data-live-key="${esc(JSON.stringify([notes.revision, v.longRunning, !!editing]))}">
-    <div class="rail-h">Notes<span class="tip" title="The agent’s memory: its plan, open threads, decisions and how-tos. A page of the project wiki.">ⓘ</span>${tools}</div>
+  return `<section class="rail-sec notes-card" id="agent-notes" data-live-key="${esc(JSON.stringify([notes.revision, notes.agent, pages.length, v.longRunning, !!editing]))}">
+    <div class="rail-h">Notes<span class="tip" title="The agent’s memory: its plan, open threads, decisions and how-tos. A page of the project wiki; each agent called in keeps its own.">ⓘ</span>${tools}</div>
     ${mode ? `<div class="notes-mode-row">${mode}</div>` : ''}
+    ${switcher}
     ${body}
   </section>`;
 }
@@ -19884,9 +20204,14 @@ async function setLongRunning(v, on) {
 function wireAgentNotes(v) {
   document.getElementById('long-running-on')?.addEventListener('click', () => setLongRunning(v, true));
   document.getElementById('long-running-toggle')?.addEventListener('change', (e) => setLongRunning(v, e.target.checked));
+  document.querySelectorAll('#agent-notes [data-notes-page]').forEach((button) => button.addEventListener('click', () => {
+    S.agentNotesPage ||= {};
+    S.agentNotesPage[v.taskId] = button.dataset.notesPage;
+    loadAgentNotes(v, true);
+  }));
   document.getElementById('agent-notes-edit')?.addEventListener('click', () => {
     const notes = agentNotesOf(v);
-    S.agentNotesEditing = { taskId: v.taskId, text: notes?.content || '', revision: notes?.revision ?? '' };
+    S.agentNotesEditing = { taskId: v.taskId, text: notes?.content || '', revision: notes?.revision ?? '', agent: notes?.agent || 'do' };
     renderTaskPage();
     document.getElementById('agent-notes-text')?.focus();
   });
@@ -19897,14 +20222,14 @@ function wireAgentNotes(v) {
     const editing = S.agentNotesEditing;
     if (!editing) return;
     try {
-      await api(`/api/tasks/${encodeURIComponent(v.taskId)}/agent-notes`, { method: 'PUT', body: JSON.stringify({ content: editing.text, baseRevision: editing.revision }) });
+      await api(`/api/tasks/${encodeURIComponent(v.taskId)}/agent-notes?agent=${encodeURIComponent(editing.agent || 'do')}`, { method: 'PUT', body: JSON.stringify({ content: editing.text, baseRevision: editing.revision }) });
       S.agentNotesEditing = null;
       toast('Notes saved');
     } catch (e) {
       // Someone (often the agent) changed them meanwhile: the text stays; Save
       // again replaces their version, knowingly, or Cancel keeps it.
       if (!/changed since/.test(e.message)) { toast(e.message, true); return; }
-      const current = await api(`/api/tasks/${encodeURIComponent(v.taskId)}/agent-notes`).catch(() => undefined);
+      const current = await api(`/api/tasks/${encodeURIComponent(v.taskId)}/agent-notes?agent=${encodeURIComponent(editing.agent || 'do')}`).catch(() => undefined);
       if (current) { S.agentNotes[v.taskId] = current; S.agentNotesEditing = { ...editing, revision: current.revision }; }
       toast('The Notes changed while you edited. Save again to replace them with yours, or Cancel to keep theirs', true);
       return;
@@ -20055,7 +20380,7 @@ function statusNow(v) {
   else text = stageLabel(v);
   // Several agents at once (wiki planned/concurrent-agents): "Agent, Agent 1 working".
   const working = workingAgents(v);
-  if (working.length > 1 && !['done', 'cancelled', 'failed'].includes(v.status)) return { text: `${working.map((p) => p.label).join(', ')} working`, tone: 'working', own: false };
+  if (working.length > 1 && !['done', 'cancelled', 'failed'].includes(v.status)) return { text: `${working.map((p) => participantLabelOf(p.key, v)).join(', ')} working`, tone: 'working', own: false };
   return { text, tone, own: false };
 }
 
@@ -20113,6 +20438,54 @@ function statusTagsHtml(item, where) {
   return tags.join('');
 }
 
+// ── Attachments on a Status item (wiki features/task-status § Attachments) ──
+// The evidence an agent attached to an item: files of its world (saved when
+// attached, so they show what they showed then) as thumbnails or chips, web
+// pages as links, commands to run. Under the item's body in the Status tab;
+// on a row (the card's, a folded one in the tab) a paperclip with their count
+// opens its files in the viewer. Files open and commands run exactly as the
+// Review's do (wireReviewActions over statusAttachmentSource).
+function statusAttachmentsHtml(v, item) {
+  const list = item.attachments || [];
+  if (!list.length) return '';
+  const chip = (attrs, icon, label, tip) => `<${attrs} title="${esc(tip)}"><span class="status-att-icon" aria-hidden="true">${icon}</span><span class="status-att-label">${esc(label)}</span>`;
+  const chips = list.map((a, i) => {
+    const label = a.label || 'Open';
+    if (a.kind === 'open' && /^https?:\/\//i.test(a.target || ''))
+      return `${chip(`a class="status-att-chip" href="${esc(safeHref(taskLinkHref(a.target, taskLinkWriter(v))))}" target="_blank" rel="noopener"`, '↗', label, a.target)}</a>`;
+    if (a.kind === 'run')
+      return `${chip(`button type="button" class="status-att-chip review-action" data-idx="${i}" data-kind="run"`, a.server ? '▶' : '⚡', label, a.command || label)}</button>`;
+    const kind = reviewTileKind(a.target);
+    if (kind === 'image' || kind === 'video')
+      return `<button type="button" class="status-att-thumb review-action" data-idx="${i}" data-kind="open" title="${esc(label)}" aria-label="${esc(label)}"><span class="status-att-media" data-thumb="${kind}">${kind === 'video' ? '<span class="review-tile-play" aria-hidden="true">▶</span>' : ''}</span></button>`;
+    return `${chip(`button type="button" class="status-att-chip review-action" data-idx="${i}" data-kind="open"`, `<span class="status-att-ext">${esc(kind.slice(0, 4).toUpperCase())}</span>`, label, a.target || label)}</button>`;
+  }).join('');
+  return `<div class="status-att" data-status-att="${esc(item.id)}" role="group" aria-label="Attachments">${chips}</div><pre class="raw hidden status-att-out"></pre>`;
+}
+// The paperclip on an item's row: how many it has; a click opens its files.
+function statusAttachClip(item) {
+  const n = item.attachments?.length || 0;
+  if (!n) return '';
+  const tip = n === 1 ? (item.attachments[0].label || '1 attachment') : `${n} attachments`;
+  return `<button type="button" class="status-att-clip" data-status-att-open="${esc(item.id)}" title="${esc(tip)}" aria-label="${esc(`Attachments: ${item.title}`)}">${ICON.attach}${n > 1 ? `<span>${n}</span>` : ''}</button>`;
+}
+// Open an item's attachments from its paperclip: its files in the viewer (← → through them);
+// with no file to show (only pages or commands), the item itself in the Status tab.
+async function openStatusAttachments(v, itemId) {
+  const src = statusAttachmentSource(v, itemId);
+  const first = src.actions().findIndex(isReviewTile);
+  if (first < 0) { openStatusTab(v, itemId); return; }
+  try { await openReviewGallery(v, first, src); } catch (e) { toast(e.message, true); }
+}
+// Wire the attachments drawn under `root`'s items: their buttons once, their thumbnails as they load.
+function wireStatusAttachments(v, root) {
+  root?.querySelectorAll('.status-att[data-status-att]').forEach((wrap) => {
+    const src = statusAttachmentSource(v, wrap.dataset.statusAtt);
+    wireReviewActions(v, wrap, wrap.nextElementSibling?.classList.contains('status-att-out') ? wrap.nextElementSibling : null, src);
+    loadReviewThumbnails(v, wrap, src);
+  });
+}
+
 function todoItemHtml(item, reply = 'hidden', v = null) {
   const by = todoByline(item);
   const muted = todoIsDerived(item) && item.mayDecide === false;
@@ -20120,7 +20493,7 @@ function todoItemHtml(item, reply = 'hidden', v = null) {
   return `<li class="todo-item${struck ? ' done' : ''}${muted ? ' muted' : ''}${item.unseen ? ' unseen' : ''}" data-todo-id="${esc(item.id)}" data-section="${itemSection(item)}"${by ? ` title="${esc(by)}"` : ''}>
     ${todoMarkHtml(item, 'card')}
     <button type="button" class="todo-text" data-todo-open="${esc(item.id)}">${esc(item.title)}</button>
-    ${statusTagsHtml(item, 'card')}${statusReplyButton(item, reply, 'card')}${v ? statusReplyHtml(v, item, 'card') : ''}
+    ${statusAttachClip(item)}${statusTagsHtml(item, 'card')}${statusReplyButton(item, reply, 'card')}${v ? statusReplyHtml(v, item, 'card') : ''}
   </li>`;
 }
 
@@ -20158,7 +20531,7 @@ function statusSection(v) {
   const archive = archived.length ? `<button type="button" class="todo-done-toggle status-archive" data-status-fold="archive" aria-expanded="${archiveOpen}" title="Seen over two weeks ago, or put away">Archive ${archived.length}</button>
     ${archiveOpen ? `<ul class="todo-list todo-done-list">${archived.map(row).join('')}</ul>` : ''}` : '';
   const key = JSON.stringify([items.map((item) => [item.id, item.title, item.done, item.status, item.note, item.dismissed?.at, item.replaced?.at, item.withdrawn?.at,
-    item.mayDecide, item.waitingOn, item.avatarDecision, item.unseen, item.updated, item.seenAt, item.archived]), targets, now, [...(S.statusFolds?.[v.taskId] || [])], S.todoPrsOpen === v.taskId, statusReplyKey(v)]);
+    item.mayDecide, item.waitingOn, item.avatarDecision, item.unseen, item.updated, item.seenAt, item.archived, item.attachments]), targets, now, [...(S.statusFolds?.[v.taskId] || [])], S.todoPrsOpen === v.taskId, statusReplyKey(v)]);
   return `<section class="rail-sec todo-card status-card" id="task-status" data-live-key="${esc(key)}">
     <div class="rail-h"><span class="status-h">Status${conceptTip('todo')}${unseen ? `<span class="status-new" title="New since you last looked" aria-label="${unseen} new">${unseen}</span>` : ''}</span><span class="todo-h-tools"><button type="button" class="todo-plus" id="todo-expand" title="Open the Status tab" aria-label="Open the Status tab">${ICON.expand}</button><button type="button" class="todo-plus" id="todo-plus" title="Add to Status" aria-label="Add to the Status card">+</button></span></div>
     ${statusNowHtml(v, 'card')}
@@ -20672,6 +21045,8 @@ function wireTodos() {
       // Reply, its box's Send and ✕, and Show (statusReplyClick).
     } else if (target.dataset.todoOpen) {
       openStatusTab(view(), target.dataset.todoOpen);
+    } else if (target.dataset.statusAttOpen) {
+      await openStatusAttachments(view(), target.dataset.statusAttOpen);
     } else if (target.id === 'todo-expand') {
       openStatusTab(view());
     } else if (target.id === 'todo-confirm') {
@@ -20814,12 +21189,12 @@ function statusTabItemHtml(v, item, state) {
     const meta = [by && `<span class="todo-meta">${esc(by)}</span>`, statusFromHtml(item)].filter(Boolean).join('');
     detail = `<div class="todo-detail">
       ${note}${item.status === 'blocked' ? statusWaitsOnHtml(v, item) : ''}${statusByTaskHtml(item)}
-      ${item.body ? todoMarkdownHtml(item.body) : ''}
+      ${item.body ? todoMarkdownHtml(item.body) : ''}${statusAttachmentsHtml(v, item)}
       ${form ? `<div class="todo-form" data-form-author="${esc(item.formAuthor || '')}">${form}</div>` : ''}
       <div class="todo-detail-foot">${picker}${act}${replyAndSeenHtml}${waiting}${avatarDecisionHtml(item.avatarDecision)}${meta}<span class="q-spacer"></span>${own}</div>
     </div>`;
   }
-  const key = JSON.stringify([item.id, item.title, item.body, item.done, item.status, item.note, item.waitsOn, item.task, item.taskLink?.path, item.dismissed?.at, item.replaced?.at, item.withdrawn?.at,
+  const key = JSON.stringify([item.id, item.title, item.body, item.attachments, item.done, item.status, item.note, item.waitsOn, item.task, item.taskLink?.path, item.dismissed?.at, item.replaced?.at, item.withdrawn?.at,
     item.mayDecide, item.waitingOn, item.form, item.mine, item.doneByLabel, item.avatarDecision, item.unseen, item.updated, item.seenAt, item.putAway, item.from?.messageId,
     expanded, editing && `editing:${!!state.edit.preview}`, item.position, state.statusDraft?.id === item.id && JSON.stringify(state.statusDraft), reply,
     S.statusReply?.itemId === item.id && S.statusReply.where === 'tab', S.statusReplySent?.itemId === item.id && S.statusReplySent.at]);
@@ -20829,7 +21204,7 @@ function statusTabItemHtml(v, item, state) {
       ${draggable ? '<span class="todo-grip" title="Drag to reorder (Alt+↑/↓)" aria-hidden="true">⋮⋮</span>' : '<span class="todo-grip-gap"></span>'}
       ${todoMarkHtml(item, 'tab')}
       <button type="button" class="todo-ov-title" data-todo-toggle="${esc(item.id)}" tabindex="-1"${muted && item.waitingOn ? ` title="${esc(`Waiting on ${item.waitingOn}`)}"` : ''}>${esc(item.title)}</button>
-      ${statusTagsHtml(item, 'tab')}${dismiss}
+      ${expanded ? '' : statusAttachClip(item)}${statusTagsHtml(item, 'tab')}${dismiss}
       <span class="todo-chevron" aria-hidden="true">${expanded ? '▾' : '▸'}</span>
     </div>
     ${detail}${statusReplyHtml(v, item, 'tab')}
@@ -20946,6 +21321,7 @@ function paintStatusTab() {
   rowEls.forEach((row) => { row.tabIndex = row === current ? 0 : -1; });
   if (active && active.isConnected && host.contains(active) && document.activeElement !== active) active.focus({ preventScroll: true });
   wireMessageForms(list, v);
+  wireStatusAttachments(v, list);
   typesetMath(list);
   if (state.scrollTo) {
     const row = state.scrollTo === 'add' ? list.querySelector('.todo-ov-add') : list.querySelector(`.todo-ov-item[data-todo-id="${CSS.escape(state.scrollTo)}"]`);
@@ -21039,8 +21415,10 @@ function wireStatusTab(host) {
       if (row && !event.target.closest('.todo-detail, .status-reply-box, .status-reply-sent, input, textarea, select, form')) toggle(row.dataset.todoId);
       return;
     }
-    // The foot's own controls (Confirm, review actions, resources) are wired where they are drawn.
+    // The foot's own controls (Confirm, review actions, resources) are wired where they are drawn, as are an item's attachments.
     if (button.closest('#status-foot') && !button.closest('.todo-alldone, .todo-prs')) return;
+    if (button.closest('.status-att')) return;
+    if (button.dataset.statusAttOpen) { await openStatusAttachments(v(), button.dataset.statusAttOpen); return; }
     const st = state();
     if (await statusReplyClick(v(), button, 'tab')) return;
     if (button.id === 'todo-ov-add') { st.add = st.add || { section: 'work', title: '', body: '' }; st.focusField = 'add'; st.scrollTo = 'add'; repaint(); }
@@ -21251,7 +21629,9 @@ function paramFields(v) {
     ? participants.filter((p) => /^agent-\d+$/.test(p.key)).map((p) => p.key)
     : Object.keys(rec?.params || {}).map((name) => /^agent:(agent-\d+)$/.exec(name)?.[1]).filter(Boolean);
   return [
-    ...schemaFor(v.workflow).filter((f) => f.scopes.includes('task')),
+    // Beside its called-in agents the main agent's block reads "Agent 0", as the conversation names it.
+    ...schemaFor(v.workflow).filter((f) => f.scopes.includes('task'))
+      .map((f) => (f.name === 'agent:do' && keys.length ? { ...f, label: 'Agent 0' } : f)),
     ...keys.map((key) => ({ name: `agent:${key}`, type: 'agent', role: key, scopes: ['task'], calledAgent: true,
       label: agentParticipantLabel(key), participant: participants?.find((p) => p.key === key) })),
     ...(rec?.params?.coordinator ? [{ name: 'coordinator', type: 'coordinator', label: 'Permanent co-ordinator', scopes: ['task'] }] : []),
@@ -21385,7 +21765,10 @@ function paramsSection(v) {
     const own = drafted ? editDraft.values[f.name] ?? '' : paramCurrentValue(f, v, rec);
     // What the run has: its recorded value, the controls' starting point.
     const ran = paramEffective(v, f.name);
-    const inherited = drafted ? undefined : ran && 'value' in ran ? ran.value : inheritedAll[f.name];
+    const base = drafted ? undefined : ran && 'value' in ran ? ran.value : inheritedAll[f.name];
+    // A route's agent naming no model runs on its role's Task default (agentDefault).
+    const routeDefault = (f.type === 'confirmer' || f.type === 'responder') && inheritedAll[f.name]?.agentDefault;
+    const inherited = routeDefault && base && typeof base === 'object' && !base.agentDefault ? { ...base, agentDefault: routeDefault } : base;
     // Every agent is the same block as in the task form — interactive when
     // editable, its controls disabled when frozen. The main agent's row also
     // holds the task's own (separately editable) authorization.
@@ -21588,7 +21971,10 @@ function paramCurrentValue(f, v, rec) {
 // keep their tokens (@creator), as everywhere else they are written.
 function displayParam(f, val) {
   if (val === undefined || val === null || val === '') return 'Default';
-  const agent = (spec) => spec?.provider ? `${harnessLabel(spec.provider)} · ${modelLabel(spec.provider, spec.model)}` : 'Default';
+  // What each agent runs (agentRuns), against its role's Task default.
+  const shown = S.paramDefaults?.[f.name];
+  const roleDefault = f.type === 'agent' ? shown : shown?.agentDefault;
+  const agent = (spec) => spec?.provider || spec?.resumeFrom || roleDefault?.provider ? agentRunsText(spec, { role: f.role || f.name, roleDefault }) : 'Default';
   if (f.type === 'agent') return agent(val);
   if (f.type === 'computer') return computerSummary(val);
   if (f.type === 'confirmer') {
@@ -21978,23 +22364,29 @@ function reflectAcceptedTaskAction(taskId, action) {
   renderRail();
 }
 
+async function growTaskDisk(v, btn) {
+  if (btn.disabled) return;
+  btn.disabled = true;
+  try {
+    const grown = await api(`/api/tasks/${v.taskId}/bigger-disk`, { method: 'POST', body: JSON.stringify({}) });
+    toast(`Disk → ${grown.diskGb} GB`);
+    setTimeout(refreshTask, 250);
+  } catch (e) {
+    toast(e.message, true);
+    btn.disabled = false;
+  }
+}
 function wireActions(v) {
-  $('#bigger-disk')?.addEventListener('click', async (event) => {
-    const btn = event.currentTarget;
-    if (btn.disabled) return;
-    btn.disabled = true;
-    try {
-      const grown = await api(`/api/tasks/${v.taskId}/bigger-disk`, { method: 'POST', body: JSON.stringify({}) });
-      toast(`Disk → ${grown.diskGb} GB`);
-      setTimeout(refreshTask, 250);
-    } catch (e) {
-      toast(e.message, true);
-      btn.disabled = false;
-    }
-  });
+  $('#bigger-disk')?.addEventListener('click', (event) => growTaskDisk(v, event.currentTarget));
   $('#tp-foot').querySelectorAll('[data-act]').forEach((btn) =>
     btn.addEventListener('click', () => runTaskAction(v, btn.dataset.act, btn)),
   );
+  // The same two under a failed setup (setupFixesHtml).
+  $('#main')?.querySelectorAll('[data-setup-act]').forEach((btn) => {
+    if (btn.dataset.wired) return;
+    btn.dataset.wired = '1';
+    btn.addEventListener('click', () => btn.dataset.setupAct === 'bigger-disk' ? growTaskDisk(v, btn) : runTaskAction(S.view?.taskId === v.taskId ? S.view : v, 'retry', btn));
+  });
 }
 
 // A task's declared action, as its footer button runs it — and every other
@@ -22108,7 +22500,7 @@ function caretOffset(ta) {
   if (ta.selectionEnd === ta.value.length) return Math.max(0, ta.scrollHeight - parseFloat(style.paddingBottom) - line);
   const mirror = caretOffset.mirror || (caretOffset.mirror = document.createElement('div'));
   for (const prop of ['boxSizing', 'paddingTop', 'paddingRight', 'paddingBottom', 'paddingLeft', 'borderTopWidth', 'borderRightWidth',
-    'borderBottomWidth', 'borderLeftWidth', 'fontFamily', 'fontSize', 'fontWeight', 'fontStyle', 'lineHeight', 'letterSpacing', 'wordSpacing', 'tabSize', 'textTransform'])
+    'borderBottomWidth', 'borderLeftWidth', 'fontFamily', 'fontSize', 'fontWeight', 'fontStyle', 'lineHeight', 'letterSpacing', 'wordSpacing', 'tabSize', 'textTransform', 'textIndent'])
     mirror.style[prop] = style[prop];
   Object.assign(mirror.style, { position: 'absolute', visibility: 'hidden', top: '0', left: '-9999px', width: `${ta.offsetWidth}px`,
     whiteSpace: 'pre-wrap', overflowWrap: 'break-word', borderStyle: 'solid', borderColor: 'transparent' });
@@ -22128,10 +22520,14 @@ function caretOffset(ta) {
 // A task's agents (the main one, its Responder and Reviewers, and agents called
 // in with @) speak in one thread. Mirrors src/domain/participants.ts.
 function sharedConversation(v) { return Array.isArray(v?.participants); }
+// The main agent is "Agent 0" once the task has an Agent 1 (any agent-N),
+// else "Agent" — everywhere, earlier messages too (mainAgentLabel in
+// participants.ts). Display only: it stays `agent:do`.
+function hasCalledAgents(v) { return !!v?.participants?.some((p) => /^agent-\d+$/.test(p.key)); }
 function participantLabelOf(key, v = S.view) {
+  if (!key || key === 'do') return hasCalledAgents(v) ? 'Agent 0' : 'Agent';
   const listed = v?.participants?.find((p) => p.key === key);
   if (listed) return listed.label;
-  if (!key || key === 'do') return 'Agent';
   if (key === 'responder') return 'Responder';
   if (key === 'confirm') return 'Reviewer';
   const review = /^confirm-(\d+)$/.exec(key);
@@ -22144,6 +22540,9 @@ function messageSpeaker(m, v) {
   if (m.role === 'system') return 'System';
   if (messageOrigin(m) === 'platform') return siteName();
   if (!m.author || (S.user?.id && m.author === `user:${S.user.id}`)) return 'You';
+  // An agent's words outside its own replies (a stop) by its name now, not the one recorded.
+  const agent = /^agent:(do|responder|confirm(?:-\d+)?|agent-\d+)$/.exec(m.author);
+  if (agent) return participantLabelOf(agent[1], v);
   if (m.authorLabel) return m.authorLabel;
   if (m.author.startsWith('user:')) return principalLabel({ kind: 'user', userId: m.author.slice(5) });
   return m.author;
@@ -22184,15 +22583,16 @@ function activeAgentsHtml(v) {
     const fix = p.turn?.state === 'waiting-memory' ? fixesHtml([{ ...biggerComputerFix(v.taskId), title: 'Give this task a computer with more memory' }], true) : '';
     const mark = p.landing && state !== 'landing' ? landingMark(p.landing) : '';
     return `<span class="conversation-presence ck-agent ${state}" title="${esc(title)}">
-      ${state === 'landing' ? landingMark(p.landing) : '<span class="presence-dot"></span>'}${esc(p.label)}${said ? `<span class="presence-wait">${esc(said)}</span>` : ''}${
-      state === 'landing' && p.landing.state === 'ready' && p.landing.after ? `<span class="presence-wait">lands after ${esc(p.landing.after)}</span>` : ''}${fix}${mark}${state === 'landing' ? '' : stopAgentButton(p, 'ck-stop')}</span>`;
+      ${state === 'landing' ? landingMark(p.landing) : '<span class="presence-dot"></span>'}${esc(participantLabelOf(p.key, v))}${said ? `<span class="presence-wait">${esc(said)}</span>` : ''}${
+      state === 'landing' && p.landing.state === 'ready' && p.landing.after ? `<span class="presence-wait">lands after ${esc(participantLabelOf(p.landing.after, v))}</span>` : ''}${fix}${mark}${state === 'landing' ? '' : stopAgentButton(p, 'ck-stop', v)}</span>`;
   }).join('');
 }
 // An agent's work not yet in the task's checkout: ↧ ready to land, ! its conflict handed back to it.
 function landingTip(landing) {
   if (landing?.state === 'conflict') return 'Conflict handed back to it';
   const files = `${landing?.files ?? 0} file${landing?.files === 1 ? '' : 's'}`;
-  return landing?.after ? `${files} · lands when ${landing.after}'s turn ends` : `${files} · ready to land`;
+  // `after` is the agent whose turn it waits for (its key; older views said its name).
+  return landing?.after ? `${files} · lands when ${participantLabelOf(landing.after)}'s turn ends` : `${files} · ready to land`;
 }
 function landingMark(landing) {
   const conflict = landing.state === 'conflict';
@@ -22221,7 +22621,8 @@ function addressedAgent(v, text, mentions) {
 // the box addresses (else none: each has its own Stop); else stoppableAgent.
 function composerStopTarget(v, text, key) {
   if (!concurrentAgents(v)) return stoppableAgent(v);
-  const p = v.participants.find((x) => x.key === addressedAgent(v, text, followupMentions(key)));
+  const said = chippedText(v, key, text);
+  const p = v.participants.find((x) => x.key === addressedAgent(v, said.text, said.mentions));
   return p && (p.state !== 'idle' || p.turn) ? p : undefined;
 }
 // The composer's Stop. While several agents work at once it follows whom the
@@ -22229,7 +22630,7 @@ function composerStopTarget(v, text, key) {
 function composerStopHtml(v, text, key) {
   const p = composerStopTarget(v, text, key);
   if (!p) return concurrentAgents(v) ? '<button type="button" class="btn followup-stop" data-stop-agent="" hidden></button>' : '';
-  return stopAgentButton(p, 'btn followup-stop');
+  return stopAgentButton(p, 'btn followup-stop', v);
 }
 function syncComposerStop(ta, key) {
   const v = S.view;
@@ -22239,12 +22640,13 @@ function syncComposerStop(ta, key) {
   btn.hidden = !p;
   if (!p) return;
   btn.dataset.stopAgent = p.key;
-  btn.title = `Stop ${p.label}`;
+  btn.title = `Stop ${participantLabelOf(p.key, v)}`;
   btn.setAttribute('aria-label', btn.title);
   if (!btn.innerHTML) btn.innerHTML = ICON.stop;
 }
-function stopAgentButton(p, cls) {
-  return `<button type="button" class="${cls}" data-stop-agent="${esc(p.key)}" title="Stop ${esc(p.label)}" aria-label="Stop ${esc(p.label)}">${ICON.stop}</button>`;
+function stopAgentButton(p, cls, v = S.view) {
+  const label = participantLabelOf(p.key, v);
+  return `<button type="button" class="${cls}" data-stop-agent="${esc(p.key)}" title="Stop ${esc(label)}" aria-label="Stop ${esc(label)}">${ICON.stop}</button>`;
 }
 // Like Ctrl+C: the agent's turn ends now (or, if queued, it does not run); the task goes on.
 function wireStopAgents(v) {
@@ -22374,9 +22776,107 @@ function wireNewAgentForms(box, v, key) {
         if (ta) ta.value = ta.value.split(mention.token).join('');
       }
       S.followupMentions[key] = mentions.filter((m) => m.selector !== `agent:${agentKey}`);
+      if (S.recipientChips?.[key]?.selector === `agent:${agentKey}`) delete S.recipientChips[key];
       if (ta) setMessageDraft(key, ta.value);
       renderTaskPage();
     });
+  });
+}
+
+// ── The recipient chip ────────────────────────────────────────────────────
+// In a conversation of several agents the box starts with whom it messages,
+// [@Agent 1 ▾]: the default recipient (defaultRecipientFor) as a mention, the
+// same token the @ menu inserts, and sent exactly as if typed in front of the
+// text. Clicking it (or Enter/↓ on it) opens that same menu, of the task's
+// agents and a new one; picking replaces it. Backspace removes it like any
+// mention, and the placeholder then names who gets the text by default.
+// Sending resets it to the new default. With one agent there is none.
+// A mention picked at the very start of the text takes its place.
+// S.recipientChips[key]: undefined — the default; null — removed; { selector, token?, newAgent? } — picked.
+function recipientChip(v, key) {
+  if (!sharedConversation(v) || conversationAgents(v).length < 2) return null;
+  let picked = S.recipientChips?.[key];
+  if (picked === null) return null;
+  // A new agent picked for it, since removed from the box: the default again.
+  if (picked?.newAgent && !followupNewAgents(key)[picked.selector.slice(6)]) picked = undefined;
+  const selector = picked?.selector || defaultRecipientFor(v);
+  // An agent by the name it has now; a person or group as the @ menu wrote it.
+  const token = !selector.startsWith('agent:') && picked?.token || `@${recipientLabel(selector, v)}`;
+  return { selector, token, ...(picked?.newAgent ? { newAgent: true } : {}) };
+}
+// A box's text as it is sent — after the chip's mention — and its mentions.
+function chippedText(v, key, text) {
+  const chip = recipientChip(v, key);
+  if (!chip) return { text, mentions: followupMentions(key) };
+  return { text: `${chip.token} ${text}`.trimEnd(), mentions: [{ token: chip.token, selector: chip.selector }, ...followupMentions(key)] };
+}
+function setRecipientChip(key, value) {
+  (S.recipientChips ||= {})[key] = value;
+  renderTaskPage();
+}
+// The chip sits on the field's first line, inside the kept field's shell
+// (retainedComposer), so a repaint neither replaces it nor moves its focus;
+// the text (and its painted copy) starts after it.
+function syncRecipientChip(ta, v, key) {
+  const shell = ta.parentNode?.classList?.contains('wiki-ref-editor') ? ta.parentNode : null;
+  if (!shell) return;
+  const backdrop = shell.querySelector(':scope > .wiki-ref-backdrop');
+  let el = shell.querySelector(':scope > .recipient-chip');
+  const chip = v ? recipientChip(v, key) : null;
+  const indent = (value) => {
+    if (ta.style.textIndent === value) return;
+    ta.style.textIndent = value;
+    if (backdrop) backdrop.style.textIndent = value;
+    ta.sizing?.grow();
+  };
+  if (!chip) {
+    if (el) { if (document.activeElement === el) ta.focus(); el.remove(); }
+    indent('');
+    return;
+  }
+  if (!el) {
+    el = document.createElement('button');
+    el.type = 'button';
+    el.className = 'recipient-chip';
+    el.setAttribute('aria-haspopup', 'listbox');
+    el.setAttribute('aria-expanded', 'false');
+    shell.insertBefore(el, ta);
+    wireRecipientChip(el, ta, key);
+  }
+  const label = chip.token.slice(1);
+  if (el.dataset.selector !== chip.selector || el.dataset.label !== label) {
+    el.dataset.selector = chip.selector;
+    el.dataset.label = label;
+    el.innerHTML = `${esc(chip.token)}<span class="rc-caret" aria-hidden="true">▾</span>`;
+    el.setAttribute('aria-label', `To ${label}. Change`);
+  }
+  el.disabled = ta.disabled;
+  const style = getComputedStyle(ta);
+  const line = parseFloat(style.lineHeight) || 24;
+  el.style.left = `${parseFloat(style.paddingLeft) + parseFloat(style.borderLeftWidth)}px`;
+  el.style.top = `${Math.round(parseFloat(style.paddingTop) + parseFloat(style.borderTopWidth) + (line - el.offsetHeight) / 2)}px`;
+  indent(`${el.offsetWidth + 6}px`);
+}
+function wireRecipientChip(el, ta, key) {
+  const menu = () => ta.recipientMenu;
+  const remove = () => { menu()?.close(); ta.focus(); setRecipientChip(key, null); };
+  el.addEventListener('click', () => (menu()?.isOpen() ? menu().close() : menu()?.open(el)));
+  el.addEventListener('keydown', (ev) => {
+    if (menu()?.isOpen()) { if (menu().keydown(ev)) { ev.preventDefault(); ev.stopPropagation(); } return; }
+    if (ev.key === 'Enter' || ev.key === ' ' || ev.key === 'ArrowDown') { ev.preventDefault(); menu()?.open(el); }
+    else if (ev.key === 'Backspace' || ev.key === 'Delete') { ev.preventDefault(); remove(); }
+  });
+  el.addEventListener('blur', () => setTimeout(() => { if (document.activeElement !== el && menu()?.isOpen()) menu().close(); }, 150));
+  if (ta.recipientChipWired) return;
+  ta.recipientChipWired = true;
+  const current = () => ta.parentNode?.querySelector(':scope > .recipient-chip');
+  ta.addEventListener('scroll', () => { const chip = current(); if (chip) chip.style.transform = ta.scrollTop ? `translateY(${-ta.scrollTop}px)` : ''; });
+  // Backspace at the very start of the text deletes it, as it would a typed mention.
+  ta.addEventListener('keydown', (ev) => {
+    if (ev.key !== 'Backspace' || ev.defaultPrevented || ta.selectionStart !== 0 || ta.selectionEnd !== 0 || !current()) return;
+    ev.preventDefault();
+    ta.recipientMenu?.close();
+    setRecipientChip(key, null);
   });
 }
 
@@ -22390,9 +22890,12 @@ function wireAgentMention(ta, box, wiredView, key) {
   ta.dataset.amWired = '1';
   // The field outlives repaints (retainedComposer): read the task as it is now.
   const live = () => (S.view?.taskId === wiredView.taskId ? S.view : wiredView);
-  let menu = null, items = [], active = 0, token = null, peopleMode = false;
+  // fromChip: the recipient chip this menu was opened from (it picks whom, inserting nothing).
+  let menu = null, items = [], active = 0, token = null, peopleMode = false, fromChip = null;
   const close = () => {
     menu?.remove(); menu = null; items = []; token = null; peopleMode = false;
+    fromChip?.setAttribute('aria-expanded', 'false');
+    fromChip = null;
     if (openAgentMention?.owner === ta) openAgentMention = null;
   };
   const tokenAt = () => {
@@ -22405,7 +22908,7 @@ function wireAgentMention(ta, box, wiredView, key) {
     const v = live();
     const pending = Object.keys(followupNewAgents(key));
     const listed = [...(v.participants || []), ...pending.map((k) => ({ key: k, label: participantLabelOf(k, v), state: 'new' }))];
-    return listed.map((p, index) => ({ kind: 'agent', index, selector: `agent:${p.key}`, label: p.label, state: p.state }));
+    return listed.map((p, index) => ({ kind: 'agent', index, selector: `agent:${p.key}`, label: participantLabelOf(p.key, v), state: p.state }));
   };
   const build = () => {
     const q = (token?.query || '').toLowerCase();
@@ -22422,6 +22925,17 @@ function wireAgentMention(ta, box, wiredView, key) {
     return [...agents, { kind: 'new', label: 'New agent…' }, ...frequent, { kind: 'people', label: 'People' }];
   };
   const insert = (text, selector, extra = {}) => {
+    // Picked at the very start of the text, a mention takes the recipient
+    // chip's place (the box's leading mention), as it always addressed only
+    // them: "@Agent 1 hi" in an empty box still goes to Agent 1 alone.
+    if (token.start === 0 && recipientChip(live(), key)) {
+      ta.value = ta.value.slice(token.end).replace(/^ /, '');
+      close();
+      ta.setSelectionRange(0, 0);
+      ta.focus();
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      return setRecipientChip(key, { selector, ...(selector.startsWith('agent:') ? {} : { token: text }), ...(extra.newAgent ? { newAgent: true } : {}) });
+    }
     const value = `${text} `;
     ta.value = ta.value.slice(0, token.start) + value + ta.value.slice(token.end);
     const caret = token.start + value.length;
@@ -22432,15 +22946,26 @@ function wireAgentMention(ta, box, wiredView, key) {
     // As typing would: the painted text, the draft and the box's height follow.
     ta.dispatchEvent(new Event('input', { bubbles: true }));
   };
+  // A new agent for this message, harnessed like the main agent until configured.
+  const addAgent = () => {
+    const v = live();
+    const agentKey = nextAgentKeyFor([...(v.participants || []).map((p) => p.key), ...Object.keys(followupNewAgents(key))]);
+    const main = v.participants?.find((p) => p.key === 'do')?.spec || v.agents?.do || {};
+    followupNewAgents(key)[agentKey] = { provider: main.provider || 'claude', ...(main.model ? { model: main.model } : {}) };
+    return agentKey;
+  };
   const choose = (item) => {
     if (!item || !token || !ta.isConnected) return close();
+    if (fromChip) {
+      const picked = item.kind === 'new' ? { selector: `agent:${addAgent()}`, newAgent: true } : { selector: item.selector };
+      close();
+      ta.focus();
+      return setRecipientChip(key, picked);
+    }
     if (item.kind === 'people') { peopleMode = true; active = 0; items = build(); return render(); }
     if (item.kind === 'new') {
-      const v = live();
-      const agentKey = nextAgentKeyFor([...(v.participants || []).map((p) => p.key), ...Object.keys(followupNewAgents(key))]);
-      const main = v.participants?.find((p) => p.key === 'do')?.spec || v.agents?.do || {};
-      followupNewAgents(key)[agentKey] = { provider: main.provider || 'claude', ...(main.model ? { model: main.model } : {}) };
-      insert(`@${participantLabelOf(agentKey, v)}`, `agent:${agentKey}`, { newAgent: true });
+      const agentKey = addAgent();
+      insert(`@${participantLabelOf(agentKey, live())}`, `agent:${agentKey}`, { newAgent: true });
       return renderTaskPage();
     }
     insert(item.token || `@${item.label}`, item.selector);
@@ -22464,10 +22989,13 @@ function wireAgentMention(ta, box, wiredView, key) {
       el.addEventListener('mousedown', (ev) => { ev.preventDefault(); choose(items[+el.dataset.i]); });
       el.addEventListener('mouseenter', () => { active = +el.dataset.i; menu.querySelectorAll('.am-opt').forEach((o, j) => o.classList.toggle('active', j === active)); });
     });
-    placeCaretMenu(menu, ta, token.start);
+    if (fromChip) {
+      const r = fromChip.getBoundingClientRect();
+      placeCaretMenu(menu, ta, 0, { lineTop: r.top, top: r.bottom + 2, left: r.left });
+    } else placeCaretMenu(menu, ta, token.start);
     menu.scrollTop = scrolled;
     revealActiveOption(menu);
-    openAgentMention = { key, owner: ta, peopleMode, active };
+    if (!fromChip) openAgentMention = { key, owner: ta, peopleMode, active };
   };
   const update = () => {
     token = tokenAt();
@@ -22484,16 +23012,39 @@ function wireAgentMention(ta, box, wiredView, key) {
     active = Math.min(active, Math.max(0, items.length - 1));
     render();
   };
+  // The menu's keys, wherever focus is (the field, or the recipient chip): true when one was used.
+  const navigate = (ev) => {
+    if (!menu) return false;
+    if (ev.key === 'Escape') close();
+    else if (!items.length) return false;
+    else if (ev.key === 'ArrowDown') { active = (active + 1) % items.length; render(); }
+    else if (ev.key === 'ArrowUp') { active = (active - 1 + items.length) % items.length; render(); }
+    else if (ev.key === 'Enter' || ev.key === 'Tab') choose(items[active]);
+    else return false;
+    return true;
+  };
   ta.addEventListener('input', update);
   ta.addEventListener('keydown', (ev) => {
-    if (!menu) return;
-    if (ev.key === 'Escape') { ev.preventDefault(); ev.stopImmediatePropagation(); close(); }
-    else if (!items.length) return;
-    else if (ev.key === 'ArrowDown') { ev.preventDefault(); ev.stopImmediatePropagation(); active = (active + 1) % items.length; render(); }
-    else if (ev.key === 'ArrowUp') { ev.preventDefault(); ev.stopImmediatePropagation(); active = (active - 1 + items.length) % items.length; render(); }
-    else if (ev.key === 'Enter' || ev.key === 'Tab') { ev.preventDefault(); ev.stopImmediatePropagation(); choose(items[active]); }
+    if (navigate(ev)) { ev.preventDefault(); ev.stopImmediatePropagation(); }
   });
-  ta.addEventListener('blur', () => setTimeout(close, 150));
+  ta.addEventListener('blur', () => setTimeout(() => { if (!fromChip) close(); }, 150));
+  // The recipient chip opens this same menu: the task's agents and a new one.
+  ta.recipientMenu = {
+    open(el) {
+      const v = live();
+      if (!menu || !fromChip) close();
+      fromChip = el;
+      token = { start: 0, end: 0, query: '' };
+      items = [...agentItems(), { kind: 'new', label: 'New agent…' }];
+      const current = recipientChip(v, key)?.selector;
+      active = Math.max(0, items.findIndex((item) => item.selector === current));
+      el.setAttribute('aria-expanded', 'true');
+      render();
+    },
+    isOpen: () => !!menu && !!fromChip,
+    close,
+    keydown: navigate,
+  };
   // Focus is given back before the caret is (restoreFollowupFocus), so look once
   // both are in place.
   ta.addEventListener('focus', () => queueMicrotask(() => {
@@ -22596,6 +23147,7 @@ function wireFollowups(v) {
       wireAgentMention(ta, box, v, key);
       wireNewAgentForms(box, v, key);
     }
+    syncRecipientChip(ta, shared ? v : null, key);
     wireFollowupSizing(ta, key);
     const send = async () => {
       // What is sent is what the box shows: the mic stops here, not into an emptied box.
@@ -22610,15 +23162,20 @@ function wireFollowups(v) {
       const waiting = uploading ? beginActionFeedback(btn) : null;
       let sent = false;
       try {
-        const message = await composedMessage(text, images, files);
+        // The recipient chip is the message's first mention, sent as if typed —
+        // but after Confirm the message starts a new task (Continue), whose
+        // prompt names no agent of this one: there it only picks who carries on.
+        const said = shared ? chippedText(v, key, text) : { text, mentions: [] };
+        const sealed = (v.actions || []).find((a) => a.name === 'followUp')?.label === 'Continue';
+        const message = await composedMessage(sealed ? text : said.text, images, files);
         if (!text && !images.length && !files.length) return;
         // A shared conversation addresses whoever was mentioned, in order;
         // new agents travel with the message that calls them.
-        const picked = shared ? locateMentions(text, followupMentions(key)) : [];
-        const mentions = shared ? [...picked, ...typedMentions(text).filter((t) => !picked.some((m) => m.index === t.index))] : [];
+        const picked = shared ? locateMentions(said.text, said.mentions) : [];
+        const mentions = shared ? [...picked, ...typedMentions(said.text).filter((t) => !picked.some((m) => m.index === t.index))] : [];
         const newAgents = shared ? Object.fromEntries(Object.entries(followupNewAgents(key))
           .filter(([agentKey]) => mentions.some((m) => m.selector === `agent:${agentKey}`))) : {};
-        const to = shared ? composeRecipients(text, mentions, defaultRecipientFor(v)) : undefined;
+        const to = shared ? composeRecipients(said.text, mentions, defaultRecipientFor(v)) : undefined;
         const result = await postReply(v, role, { ...message, ...(shared ? { to } : {}),
           ...(Object.keys(newAgents).length ? { agents: newAgents } : {}) });
         sent = true;
@@ -22626,6 +23183,8 @@ function wireFollowups(v) {
           countMentions(to);
           delete S.followupMentions[key];
           delete S.followupNewAgents[key];
+          // Sent: the chip names the new default again.
+          delete S.recipientChips?.[key];
         }
         if (result?.continuedIn) {
           clearMessageDraft(key);
@@ -27983,8 +28542,9 @@ function openCaretMenu(className) {
   document.body.appendChild(menu);
   return menu;
 }
-function placeCaretMenu(menu, ta, pos) {
-  const edge = 8, xy = textareaCaretXY(ta, pos);
+// `xy`: where to open instead of the caret (a control's own corner).
+function placeCaretMenu(menu, ta, pos, xy = textareaCaretXY(ta, pos)) {
+  const edge = 8;
   const below = window.innerHeight - xy.top - edge, above = xy.lineTop - edge;
   menu.style.maxHeight = '';
   const natural = menu.offsetHeight;
@@ -36514,7 +37074,7 @@ function installationView() {
       <div class="card" id="early-access-card"><span class="task-sub">Loading…</span></div>
       <div class="settings-section-title" id="installation-limits"><div>Service limits ${policyTip(`Shared accounts and this server against their plans`)}</div></div>
       <div class="card service-limits" id="service-limits-card"><span class="task-sub">Loading…</span></div>
-      <div class="settings-section-title" id="installation-compute"><div>Managed compute ${policyTip(`${siteName()}’s own provider accounts. Organizations without their own account run on them, and on the included model, charged to their plan’s monthly compute at twice the provider’s price.`)}</div></div>
+      <div class="settings-section-title" id="installation-compute"><div>Managed compute ${policyTip(`${siteName()}’s own provider accounts. Organizations without their own account run on them and on the models below, charged to their plan’s monthly compute at twice the provider’s price.`)}</div></div>
       <div class="card" id="managed-compute-card"><span class="task-sub">Loading…</span></div>
       <div class="settings-section-title" id="installation-capacity"><div>Host capacity ${policyTip(`Admission limits shared by all agent work`)}</div></div>${hostCapacityCard()}
       <div class="settings-section-title" id="installation-github"><div>GitHub</div></div>${installationGithubCard()}
@@ -36568,7 +37128,7 @@ function includedModelRow(settings) {
   const state = !settings ? null : settings.enabled && settings.keyConfigured ? ['On', 'done'] : ['Off', ''];
   return `<div class="computer-providers included-model"><div class="computer-provider"><b>Included model</b>
     ${policyTip(`A model ${siteName()} pays for, so new organizations run tasks without a login of their own. Charged to their compute credit at twice OpenRouter’s price.`)}
-    ${state ? `<span class="chip ${state[1]}">${state[0]}</span><span class="setting-muted">${esc(settings.model)}${settings.effort ? ` · ${esc(settings.effort)}` : ''}</span>
+    ${state ? `<span class="chip ${state[1]}">${state[0]}</span><span class="setting-muted included-model-name" title="${esc(settings.model)}">${esc(settings.name || settings.model)}${settings.effort ? ` · ${esc(settings.effort)}` : ''}</span>
       <span class="setting-muted managed-month" title="${esc(`This month, for ${settings.organizations} organization${settings.organizations === 1 ? '' : 's'}: OpenRouter’s price, then what organizations were charged.`)}">${money(settings.costMicros)} → ${money(settings.chargedMicros)}</span>` : ''}
     <span class="label-row-fill"></span>
     ${settings ? '<button class="icon-btn included-model-edit" type="button" title="Edit included model" aria-label="Edit included model">✎</button>'
@@ -37204,14 +37764,14 @@ function planBillingMarkup(e, state) {
     const prepaid = state?.prepaid;
     const dayYear = (ms) => new Date(ms).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
     const packGrants = [...(prepaid?.grants || []), ...(prepaid?.upcoming || [])];
-    // Credits pay for tavya's computers, agents on its included models (and
-    // model gateways), and what agents buy through tavya (generations, apps).
+    // Credits pay for tavya's computers, the AI models agents use through it
+    // (OpenRouter and model gateways), and what agents buy through tavya.
     const use = planCreditUse(e.compute.byProvider);
     const buyable = owner && state?.computePack?.available && state?.credit?.method;
     const computeInfo = [
       ['What', esc(conceptText('credits'))],
       ['Pays for', `<ul class="plan-list"><li>${esc(`Computers ${siteName()} runs for you${providers ? ` (${providers})` : ''}`)}</li>`
-        + `<li>${esc(`Agents on ${siteName()}’s included models`)}</li><li>${esc(`What agents buy through ${siteName()}: images, video, speech, apps`)}</li></ul>`],
+        + `<li>${esc(`AI models agents use through ${siteName()}`)}</li><li>${esc(`What agents buy through ${siteName()}: images, video, speech, apps`)}</li></ul>`],
       credit ? ['This month', planLines([trial ? [planDollars(trial.creditMicros), `free trial · ${trialLive ? 'until' : 'ended'} ${day(trial.endsAt)}`] : null,
         e.includedComputeCreditMicros || !trial ? [planDollars(e.includedComputeCreditMicros), `with ${e.planName}`] : null,
         monthlyPacks ? [planDollars(monthlyPacks * packMicros), `${packsOf(monthlyPacks, 'monthly $10 pack')}${state?.monthlyComputePacksUntil ? ` · until ${day(state.monthlyComputePacksUntil)}` : ''}`] : null,
@@ -39596,7 +40156,9 @@ async function renderSitePage(path = '/docs') {
     .replaceAll('{{comparison}}', () => (page.path === '/compare' ? 'TAVYA_COMPARE_TABLE_PLACEHOLDER' : globalThis.KarmaxSite.comparisonTable()))
     .replaceAll('{{glossary}}', () => globalThis.KarmaxSite.glossaryList());
   const template = document.createElement('template');
-  template.innerHTML = renderMarkdown(source.replaceAll('{{origin}}', location.origin));
+  // The server fills these (public-pages.ts fillPage); a raw copy reads plainly.
+  template.innerHTML = renderMarkdown(source.replaceAll('{{origin}}', location.origin)
+    .replaceAll('{{includedModel}}', `an AI model ${siteName()} runs for you`));
   for (const p of template.content.querySelectorAll('p')) {
     if (p.textContent.trim() === 'TAVYA_COMPARE_TABLE_PLACEHOLDER') {
       p.outerHTML = `<div class="lp-compare-scroll docs-compare" tabindex="0" role="region" aria-label="Comparison table">${renderCompareTable({ full: true, cornerTag: 'th', brand: esc(globalThis.KarmaxSite.compare.products[0].name) })}</div>`;
@@ -39746,7 +40308,7 @@ function renderPricing() {
       <span><b>${esc(formatBytes(packs.storage.bytes))} pack</b> ${esc(formatBytes(packs.storage.bytes))} more storage · ${esc(money(packs.storage.monthlyPriceCents))}/month + tax</span>
       ${compute ? `<span><b>${esc(credit(packs.compute.creditMicros))} pack</b> ${esc(credit(packs.compute.creditMicros))} of ${esc(siteName())} credits · ${esc(money(packs.compute.priceCents ?? packs.compute.monthlyPriceCents))} + tax, once · lasts until used or ${esc(packs.compute.expiryMonths ?? 12)} months</span>` : ''}
       <small>On Individual and Team, as many as you like. Prices are before tax; you see the tax before you pay.</small></div>` : '';
-  const computeTerms = compute && packs ? `<p>${esc(siteName())} credits pay for the cloud computers agents work on, agents on ${esc(siteName())}’s included models, and what agents buy through ${esc(siteName())} (images, video, speech, apps), at ${packs.computePriceMultiplier}× the provider’s list price (a 2 CPU · 2 GB E2B computer is about $0.27 an hour). The month’s credits are used first, then packs, oldest first. Work pauses when both are used up, unless you turn on auto top-up (it buys a ${esc(money(packs.computeTopUpCents ?? 1000))} pack when credits run low, up to a monthly limit you set). Computers on your own E2B, Daytona, Fly.io, Hetzner, AWS or Google Cloud account cost nothing extra and aren’t counted.</p>` : '';
+  const computeTerms = compute && packs ? `<p>${esc(siteName())} credits pay for the cloud computers agents work on, the AI models they use through ${esc(siteName())}, and what they buy through it (images, video, speech, apps), at ${packs.computePriceMultiplier}× the provider’s list price (a 2 CPU · 2 GB E2B computer is about $0.27 an hour). The month’s credits are used first, then packs, oldest first. Work pauses when both are used up, unless you turn on auto top-up (it buys a ${esc(money(packs.computeTopUpCents ?? 1000))} pack when credits run low, up to a monthly limit you set). Computers on your own E2B, Daytona, Fly.io, Hetzner, AWS or Google Cloud account cost nothing extra and aren’t counted.</p>` : '';
   renderPublicShell('/pricing', `<main class="pricing-page"><div class="legal-kicker">Hosted plans</div><h1>Free, Individual, and Team</h1>
       <p class="legal-summary">Every plan has unlimited projects. “Agents at once” is how many can work at the same time; more wait in line.</p>
       <div class="pricing-grid">${cards}</div>${addOns}
@@ -39765,7 +40327,7 @@ function openPublicAuth(path, render) {
 // Docs and Pricing: the launch film, then how a task goes, then what surrounds it, each pictured by a screenshot of the console in the
 // visitor's look (web/media/landing/<name>-light|dark.webp, design/landing-v3).
 // The film is one timeline in two cuts (design/launch-video/workspace): landscape, and portrait for a phone held upright.
-const LANDING_FILM = { length: '1:04', upright: '(max-width: 640px)',
+const LANDING_FILM = { length: '1:33', upright: '(max-width: 640px)',
   landscape: { src: '/media/tavya-launch.mp4', poster: '/media/tavya-launch-poster.jpg', width: 1920, height: 1080 },
   portrait: { src: '/media/tavya-launch-portrait.mp4', poster: '/media/tavya-launch-portrait-poster.jpg', width: 1080, height: 1350 } };
 const landingFilmCut = () => LANDING_FILM[matchMedia(LANDING_FILM.upright).matches ? 'portrait' : 'landscape'];

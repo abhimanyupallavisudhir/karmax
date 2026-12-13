@@ -191,7 +191,7 @@ describe('gateway HTTP API (real server end-to-end)', () => {
         expect(read.mock.calls.some(([file]) => String(file).includes(sessionId))).toBe(false);
       } finally { read.mockRestore(); }
       const sessions: any = await (await fetch(`${base}/api/tasks/${task.id}/sessions`, { headers: auth() })).json();
-      expect(sessions.do).toMatchObject({ id: sessionId, provider: 'codex', downloadable: true, requiredCodexVersion: '0.174.0' });
+      expect(sessions.do).toMatchObject({ id: sessionId, provider: 'codex', downloadable: true, requiredCodexVersion: '0.177.3' });
       const response = await fetch(`${base}${sessions.do.downloadUrl}`, { headers: auth() });
       expect(response.status).toBe(200);
       expect(response.headers.get('content-type')).toContain('application/x-ndjson');
@@ -1875,7 +1875,7 @@ describe('gateway HTTP API (real server end-to-end)', () => {
       const tasks = all.filter((task: any) => !task.params?.coordinator);
       expect(tasks.map((task: any) => ({ title: task.title, template: task.params?.template, armed: task.params?.triggerState,
         confirm: task.params?.confirm })), `new project via ${path}`)
-        .toEqual([{ title: 'Repair GitHub workflow {{workflow}}', template: 'repair-github-workflow', armed: 'armed',
+        .toEqual([{ title: 'Repair failed deploys', template: 'repair-github-workflow', armed: 'armed',
           // As the store installs it: an agent reviews its fix, nobody waits on it.
           confirm: { layers: [{ kind: 'agent', maxRevisions: 3 }] } }]);
       const store: any = await fetch(`${base}/api/projects/${project.id}/task-store`, { headers: auth() }).then((r) => r.json());

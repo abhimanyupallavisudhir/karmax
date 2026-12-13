@@ -45,8 +45,9 @@ describe('what a person does about a task that cannot start', () => {
       ['Add a Claude account', '/org/settings?add=claude#account-add'], ['Connect a computer', '/org/settings#settings-computers']]);
     // Claude Code with no login of its own runs on the credit through OpenRouter: the agent names
     // no model, so the warning names the harness (it threw on `agent.model.replace`, CI #3550).
-    const credit0 = await ui.run<any[]>(`readinessGaps({ agents: [{ provider: 'claude', ready: true, cost: 12, gateway: 'OpenRouter' }], compute: { ready: true } })`);
-    expect(credit0.map((gap) => [gap.label, gap.tip])).toEqual([['costs 12× the included model',
+    const credit0 = await ui.run<any[]>(`readinessGaps({ agents: [{ provider: 'claude', ready: true, cost: 12, gateway: 'OpenRouter' }],
+      includedModel: 'DeepSeek V4.1 Flash', compute: { ready: true } })`);
+    expect(credit0.map((gap) => [gap.label, gap.tip])).toEqual([['costs 12× DeepSeek V4.1 Flash',
       expect.stringMatching(/^Claude runs on your compute credit through OpenRouter at about 12 times/)]]);
     // OpenCode runs on its model's vendor: an OpenRouter key, not an "OpenCode account"; one that is
     // only switched off says where to switch it on.
@@ -77,14 +78,18 @@ describe('what a person does about a task that cannot start', () => {
       .toMatch(/Storage is full:<\/span> <a/);
     const both = await ui.run<string>(`readinessNoticeHtml(readinessGaps({ agents: [], compute: { ready: false, need: 'plan' }, storage: { full: true, usedBytes: 1, quotaBytes: 1 } }))`);
     expect(both.replace(/<[^>]+>/g, '')).toBe('!Can’t start yet: Choose a plan·Connect your own computer·Storage is full: Add storage');
-    // A model on the compute credit that costs much more than the included one: a warning that says how much, not a blocker.
+    // A model on the compute credit that costs much more than the included one: a warning that says how much, not a blocker,
+    // naming both models as the model picker does (the included one by readiness.includedModel, its name).
+    await ui.run(`S.modelCatalog = { opencode: [{ id: 'openrouter/openai/gpt-6.1-sol', displayName: 'GPT-6.1 Sol' }] }`);
     const pricey = await ui.run<any[]>(`readinessGaps({ agents: [{ provider: 'opencode', model: 'openrouter/openai/gpt-6.1-sol', ready: true, cost: 7.9 },
-      { provider: 'opencode', model: 'openrouter/xiaomi/mimo-v2.6-flash', ready: true, cost: 0.4 }], compute: { ready: true } })`);
-    expect(pricey).toEqual([{ label: 'costs 7.9× the included model', href: '/org/settings#settings-plan', warn: true, lead: 'On your credit:',
-      tip: expect.stringMatching(/^openai\/gpt-6\.1-sol runs on your compute credit at about 7\.9 times what a task on the included model costs\./) }]);
+      { provider: 'opencode', model: 'openrouter/xiaomi/mimo-v2.6-flash', ready: true, cost: 0.4 }], includedModel: 'DeepSeek V4.1 Flash', compute: { ready: true } })`);
+    expect(pricey).toEqual([{ label: 'costs 7.9× DeepSeek V4.1 Flash', href: '/org/settings#settings-plan', warn: true, lead: 'On your credit:',
+      tip: expect.stringMatching(/^GPT-6\.1 Sol runs on your compute credit at about 7\.9 times what a task on DeepSeek V4\.1 Flash costs\./) }]);
     expect((await ui.run<string>(`readinessNoticeHtml(readinessGaps({ agents: [{ provider: 'opencode', model: 'openrouter/openai/gpt-6.1-sol', ready: true, cost: 12.4 }],
-      compute: { ready: true }, storage: { full: true, usedBytes: 1, quotaBytes: 1 } }))`)).replace(/<[^>]+>/g, ''))
-      .toBe('!On your credit: costs 12× the included model·Storage is full: Add storage');
+      includedModel: 'DeepSeek V4.1 Flash', compute: { ready: true }, storage: { full: true, usedBytes: 1, quotaBytes: 1 } }))`)).replace(/<[^>]+>/g, ''))
+      .toBe('!On your credit: costs 12× DeepSeek V4.1 Flash·Storage is full: Add storage');
+    // No included model named (none offered here): nothing to compare with, so no warning, and never "undefined".
+    expect(await ui.run(`readinessGaps({ agents: [{ provider: 'opencode', model: 'openrouter/openai/gpt-6.1-sol', ready: true, cost: 7.9 }], compute: { ready: true } })`)).toEqual([]);
     // Without a computer, a Claude Code login is ready (its CLI runs in a small cloud computer): no notice at all.
     expect(await ui.run(`readinessGaps({ agents: [{ provider: 'claude', ready: true, sandbox: true }], compute: { ready: true, none: true } })`)).toEqual([]);
     // With nowhere to run it, the fix is a computer, never "Pick another model"; the honest reason is one hover away.
@@ -175,6 +180,13 @@ describe('what a person does about a task that cannot start', () => {
     await ui.run(`document.getElementById('main').innerHTML = conversationWaitNotice({ taskId: 't', status: 'waiting',
       waitingFor: { kind: 'retry', summary: 'Out of credits', until: Date.now() + 60_000, detail: ${JSON.stringify(noPlan)} } })`);
     expect(await notice.innerText()).toMatch(/· tavya’s computers come with a paid plan\.\s*Choose a plan\s*Use your own account$/);
+    // The models on the credit, as said now and as said before ("tavya's included models"): never "the included model".
+    for (const said of ['AI models through tavya', 'tavya\'s included models']) {
+      const models = `Out of credits: ${said} come with a paid plan. Choose one in Plan & billing (https://tavya.test/org/settings#settings-plan), or connect your own agent login or API key in Settings → Agents.`;
+      await ui.run(`document.getElementById('main').innerHTML = conversationWaitNotice({ taskId: 't', status: 'waiting',
+        waitingFor: { kind: 'retry', summary: 'Out of credits', until: Date.now() + 60_000, detail: ${JSON.stringify(models)} } })`);
+      expect(await notice.innerText()).toMatch(/· AI models through tavya come with a paid plan\.\s*Choose a plan\s*Use your own login$/);
+    }
 
     // An error toast about full storage carries the way out.
     await ui.run(`toast('managed storage quota exceeded (1 bytes requested, 1 byte limit)', true)`);

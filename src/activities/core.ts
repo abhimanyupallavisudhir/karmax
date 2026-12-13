@@ -2,15 +2,15 @@ import { prepareRelaySession, relayBrowser, relayPromptNote } from '../agent/rel
 import { DatabaseCapacityError, DatabaseQueueTimeoutError, DatabaseUnavailableError } from '../store/async-sql.js';
 import { SignInHandovers } from '../platform/sign-in-handover.js';
 import { reviewedBy } from '../domain/sub-task-responses.js';
-import { ANY_PROVIDER, applyComputer, isAnyProvider, isCloudProvider, isComputerless, machineShape, normalizeComputer, withoutCheckoutsIfComputerless, worldMachine, type MachineShape,
+import { ANY_PROVIDER, applyComputer, describeMachine, isAnyProvider, isCloudProvider, isComputerless, machineShape, normalizeComputer, withoutCheckoutsIfComputerless, worldMachine, type MachineShape,
   MAX_PRICE_BY_PARAM } from '../domain/computer.js';
 import { computerlessApiKey, computerlessModelNeed, runsLoginCli } from '../agent/computerless.js';
 import { LoginSandboxes, type LoginSandbox } from '../agent/login-sandbox.js';
 import { taskEnded } from '../world/task-ended.js';
 import { CheckpointRefusedError } from '../world/checkpoint-chunks.js';
-import { conversationFor, participantLabel, withPlatformNotices, workDigest } from '../domain/participants.js';
-import { forkCut, forkSourceRole } from '../domain/forks.js';
-import { currentSessionPoint, materializeForkAt, readTurnEnd, saveTurnEnd, turnCommits } from '../agent/fork-at.js';
+import { MAIN_AGENT, conversationAgentKeys, conversationFor, participantLabel, participantLabels, withPlatformNotices, workDigest } from '../domain/participants.js';
+import { forkCut, forkSourceRole, forkedRoleNotice, inheritForkAgent } from '../domain/forks.js';
+import { currentSessionPoint, forkSourceRan, materializeForkAt, readTurnEnd, saveTurnEnd, turnCommits } from '../agent/fork-at.js';
 import { isMessagesSession, messagesSessionExists } from '../agent/messages-session.js';
 import { refusedFormsNotice, withRefusedForms } from '../domain/message-forms.js';
 import { gitDerivedReviewSummary, isGitDerivedReviewSummary, placedByTavya, withoutPlatformPaths, workspaceReviewSummary, type ChangedFilesReview } from '../domain/changed-files.js';
@@ -23,7 +23,7 @@ import { notifyChildSettlement } from '../platform/child-settlement.js';
 import { coordinatorTurnPrompt } from '../domain/coordinator.js';
 import { AdmissionBackpressureError } from '../domain/admission-error.js';
 import { snapshotReplayHistories } from './replay-histories.js';
-import { turnPlatformRequest } from '../agent/platform-request.js';
+import { turnPlatformAccess, turnPlatformRequest } from '../agent/platform-request.js';
 import { acquireConfirmLock } from './confirm-lock.js';
 import { scriptOutput, reviewFiles } from './result-bounds.js';
 import { mapBatches } from '../util/async-batch.js';
@@ -52,6 +52,7 @@ import { capacityCause, ComputeRouter, type RouterConnections } from '../world/c
 import { accountKey, dequeue, enqueue, wakeFullKey } from '../world/compute-queue.js';
 import { MachineQueued, leaseWaitDeadline } from '../world/machine-wait.js';
 import { SetupClock } from '../world/setup-clock.js';
+import { candidatePick, errorFailure, failureLine, finishSetupLog, openSetupLog, withSetupLog } from '../world/setup-log.js';
 import { AgentChannelLost, AgentToolsUnavailable, modelProviderUnavailable, toolsUnavailableActivity, toolsUnavailableNotice, ProviderCapacityFull, ProviderOutage, ProviderPolicyFailure, SandboxProviderFailure, confirmSandboxFailure, isProviderPolicyRejection, classifyProviderTurnError, isTransportError, isResourceKill, agentStopSignal, isUnsendableSession, freshSessionNotice, type LimitClassification } from '../agent/limits.js';
 import { cacheUsageReading, cappedModelLogins, probeClaudeUsage, probeCodexUsage, type UsageResult } from '../agent/usage.js';
 import { clearBranchUnpublished, markBranchUnpublished, markCheckpointStale } from '../world/checkpoint-staleness.js';
@@ -64,7 +65,7 @@ import { WorldBusy } from '../world/shared-coordination.js';
 import { World, WorldHandle, WorldKind, WorldSpec, type WorldRepo, worldWorkingDirectory, type WorldDiagnosis } from '../world/types.js';
 import { finalizeMerge, MergeResult } from '../world/merge.js';
 import { applyAgentSpec, defaultModel, ProfileResolver } from '../agent/profiles.js';
-import { INCLUDED_MODEL_MIN_MICROS, INCLUDED_MODEL_OPTIONS, includedModelKey, includedModelOutOfCredit, syncIncludedModelUsage } from '../agent/included-model.js';
+import { INCLUDED_MODEL_MIN_MICROS, INCLUDED_MODEL_OPTIONS, includedModelKey, includedModelOutOfCredit, offeredIncludedModelName, syncIncludedModelUsage } from '../agent/included-model.js';
 import { creditRail, issueGatewayToken, openRouterTurnAuth, proxyRoot, proxyTurnAuth, revokeGatewayToken, type CreditRail } from '../agent/model-gateways.js';
 import {
   apiKeyEnv,
@@ -237,7 +238,7 @@ import { BRAND } from '../domain/brand.js';
 import { ERROR_EVENT_TYPE, errorFingerprint, reportError, taskFailure } from '../platform/error-reports.js';
 import { isCapacityEscalation, isComputerChoiceEscalation, isDelegationWithdrawal, isOutOfDiskEscalation, isProviderOutageEscalation } from '../domain/escalation.js';
 import { onceEnvNotice, screenEnvironment, skippedEnvNotice, type SkippedEnv } from '../util/work-env.js';
-import { SESSION_RENEWED_TITLES, longRunningOn } from '../domain/long-running.js';
+import { SESSION_RENEWED_TITLES, keepsNotes, longRunningOn, notesAgent } from '../domain/long-running.js';
 import { NOTES_MARKER, addCost, addUsage, briefingFor, longRunningToldKey, notesNoticeKey, sessionModeNote, notesPinFor, pinNotes, pinnedNotes, planLongRunningTurn, readMeter, recordMeter } from './long-running.js';
 
 /** How often staging records its progress as a task event. */
@@ -294,6 +295,12 @@ function providerUnavailable(error: unknown): unknown {
  * frees it, so the workflow waits for room on its own schedule, for hours,
  * instead of the activity retrying at once and then a person being asked
  * after twenty minutes (failures.ts CAPACITY_WAIT_LIMIT_MS). */
+/** A refusal a task waits out (a full provider, every machine in use), not one a person must fix (credit spent). */
+function waitsForRoom(error: unknown): boolean {
+  const room = capacityCause(error);
+  return Boolean(room) && room!.name !== 'ComputeCreditExhausted';
+}
+
 function capacityFailure(error: unknown): ApplicationFailure | undefined {
   for (let cause = error, depth = 0; cause && depth < 8; cause = (cause as { cause?: unknown }).cause, depth++) {
     if (cause instanceof ProviderCapacityFull || (cause as { name?: string }).name === 'ProviderCapacityFull') {
@@ -964,7 +971,11 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
     // An agent that forks an Avatar its task's creator may call acts for it
     // (src/platform/avatars.ts); its instructions are the forked conversation.
     const avatar = (await avatarForRole(store, task, role));
-    return { avatar, profile: applyAgentSpec(base, task.agents?.[role]) };
+    // A fork that names no model runs on its source's (stored ones made before
+    // #1423 named only the harness, and ran on the role's Task default).
+    const spec = task.agents?.[role];
+    const own = spec?.resumeFrom?.taskId && !spec.model ? inheritForkAgent(spec, await forkSourceRan(store, spec.resumeFrom, role)) : spec;
+    return { avatar, profile: applyAgentSpec(base, own) };
   };
 
   const organizationGitProfilesFor = async (projectId?: string) => new GitProfiles(
@@ -1046,6 +1057,12 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       typeof profileName === 'string' ? profileName : undefined));
   };
 
+  /** What a setup's steps are scrubbed with: every secret the task has received, read again before each write. */
+  async function setupScrubber(taskId: string) {
+    const secrets = new TaskSecrets({ store, broker: deps.broker, cardDetails: paymentCardDetails(store, deps.paymentRegistry) },
+      (await secretScope(store, taskId)));
+    return () => secrets.refresh();
+  }
   async function record(taskId: string, type: string, payload: Record<string, unknown>) {
     const ev = { type, taskId, ts: Date.now(), payload };
     const seq = (await store.appendEvent(ev));
@@ -2746,6 +2763,12 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       // attempt). Its signal stands for the activity's everywhere below.
       const clock = new SetupClock({ parent: ctx?.cancellationSignal });
       activitySignal = clock.signal;
+      // Its phases, as they happen, in the task's conversation (wiki features/setup-steps).
+      // A run that stopped to wait for a machine goes on in the same group.
+      const setup = await openSetupLog(store, args.taskId, 'setup', {
+        record: (payload) => record(args.taskId, 'agent.activity', payload),
+        scrubber: await setupScrubber(args.taskId),
+      });
       // Temporal delivers activity cancellation at heartbeat boundaries. Keep
       // that boundary live while a provider allocates and provisions the
       // sandbox (again for each provider "Any" tries).
@@ -2765,7 +2788,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       trace.signal = clock.signal;
       // Out of time, setup fails at once as infrastructure, whether or not
       // the step it is in notices: as Temporal's own timeout once abandoned it.
-      return await clock.bound(withTiming(trace, () => trace.measure('world.prepare', async () => {
+      const made = await withSetupLog(setup, () => clock.bound(withTiming(trace, () => trace.measure('world.prepare', async () => {
       const projectId = args.projectId ?? (await store.getTask(args.taskId))?.projectId;
       const project = projectId ? (await store.getProject(projectId)) : undefined;
       // The workflow passes the provider its task had when it started. A new
@@ -2797,6 +2820,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       if (store.hosted && !remote)
         throw new Error(`hosted deployments cannot run task code in the control plane (${kind}); select a remote runner`);
       (await record(args.taskId, 'world.provisioning', { provider: kind }));
+      await setup.begin();
+      await setup.phase('pick', 'Picking a computer');
       const forkPlan = (await store.getTask(args.taskId))?.params._forkWorld as ForkWorldSource | undefined;
       const forkSource = forkPlan && forkPlan.base === args.base ? forkPlan : undefined;
       let forkCheckpoint: import('../domain/types.js').WorldCheckpoint | undefined;
@@ -2835,7 +2860,10 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
               if (view && ['done', 'cancelled', 'failed'].includes(view.status ?? '')) return false;
               return view?.status === 'active' || Boolean(view?.agentTurn);
             };
-            if ((await sourceBusy())) (await record(args.taskId, 'world.fork-waiting', { sourceTaskId: forkSource.taskId }));
+            if ((await sourceBusy())) {
+              (await record(args.taskId, 'world.fork-waiting', { sourceTaskId: forkSource.taskId }));
+              await setup.phase('fork-wait', 'Waiting for the forked task to pause');
+            }
             while ((await sourceBusy())) {
               let context: ReturnType<typeof activityContext.current> | undefined;
               try { context = activityContext.current(); } catch { /* direct activity test */ }
@@ -3119,10 +3147,25 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         // trusted provisioning and are removed before the agent starts.
         if (Object.keys(httpsTokens).length) gitCredentials = { ...gitCredentials, httpsTokens, ...(hostedGitBase ? { hostedGitBase } : {}) };
       }
-      const provisionOn = async (kind: WorldKind, routedReason?: string): Promise<WorldHandle> => {
+      // Whatever setup alone holds is never shown, even if a command prints it.
+      setup.hide(gitCredentials?.sshKey, ...(gitCredentials?.sshKey?.split('\n') ?? []),
+        ...Object.values(gitCredentials?.repositories ?? {}), ...Object.values(gitCredentials?.httpsTokens ?? {}));
+      /** `kind`'s machine, made and prepared; `pick`: what "Any" chose and why
+       * (setup's first phase says it). A failure fails the phase it was in. */
+      const provisionOn = async (kind: WorldKind, routedReason?: string, pick?: string): Promise<WorldHandle> => {
+        try { return await provisionOnce(kind, routedReason, pick); }
+        catch (error) {
+          // Waiting for a machine goes on in its phase; a machine refused for room fails its phase, uncounted.
+          const room = waitsForRoom(error);
+          if (!room || setup.phaseKey !== 'pick') await setup.failPhase(errorFailure(error), { counted: !room });
+          throw error;
+        }
+      };
+      const provisionOnce = async (kind: WorldKind, routedReason?: string, pick?: string): Promise<WorldHandle> => {
         startCancellationHeartbeat(kind);
         const fitted = await fittedFor(kind);
         const sized = sizedFor(kind, fitted.config);
+        await setup.phase('pick', 'Picking a computer', pick ?? `${providerLabel(kind)} · ${describeMachine(machineShape(sized))}`);
         const environmentSelection = projectId
           ? (await selectProjectEnvironment(store, projectId, kind, executionConfig?.environment, forkCheckpoint?.environment, sized?.resources))
           : { built: false, environment: executionConfig?.environment };
@@ -3138,6 +3181,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             // Managed compute that is spent or fully in use waits like a full provider limit.
             throw capacityFailure(error) ?? error;
           }
+          // Admitted: what it picked, not the wait it had.
+          await setup.phase('pick', 'Picking a computer', pick ?? `${providerLabel(kind)} · ${describeMachine(machineShape(sized))}`);
         }
         // The project's ready image (wiki features/ready-images): what this
         // world will look like is the plan of the next one; whether it may
@@ -3158,6 +3203,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         const provision = async (image?: import('../store/ready-images.js').ReadyImage) => {
           let world: World;
           const generation = (((await store.currentWorld(args.taskId))?.generation ?? 0) + 1);
+          await setup.phase('start', 'Starting the computer', image ? "from the project's ready image" : undefined);
           try {
             world = await worlds.create(kind, {
               taskId: args.taskId,
@@ -3234,6 +3280,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
 
             if (forkCheckpoint) {
               activitySignal?.throwIfAborted();
+              await setup.phase('fork', "Restoring the source task's files");
               await timed('world.fork-restore', () => deps.checkpoints!.applyFork(forkCheckpoint.id, world, projectId!, { signal: activitySignal }));
               if (forkCheckpoint.ignored?.entries.length || forkCheckpoint.ignored?.truncated)
                 world.handle.warnings = [...(world.handle.warnings ?? []),
@@ -3324,6 +3371,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             }
             const reason = await deps.readyImages!.failed(image, error);
             (await record(args.taskId, 'world.ready-image', { used: false, imageId: image.id, reason }));
+            // Made again without it: the phase it failed in says why.
+            await setup.failPhase({ cause: `the ready image could not be used: ${failureLine(reason)}` });
             startCancellationHeartbeat(kind);
             return provision();
           }
@@ -3369,15 +3418,22 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         ? DISK_CANNOT_HOLD_DATA : `can't reach ${BRAND}`}` : undefined;
       try {
         return (await router.run(organizationId, route,
-          (candidate, reason) => provisionOn(candidate.provider as WorldKind, instead ? `${instead}; ${reason}` : reason),
+          (candidate, reason) => provisionOn(candidate.provider as WorldKind, instead ? `${instead}; ${reason}` : reason, candidatePick(candidate)),
           async (decision) => { await record(args.taskId, 'world.routed', { ...decision,
             ...(gaveWay ? { gaveWay: { provider: kind, reason: gaveWay } } : {}) }); })).value;
       } catch (error) {
         stopCancellationHeartbeat();
         throw unfitFailure(error) ?? capacityFailure(error) ?? error;
       }
-      })));
+      }))));
+      await finishSetupLog(store, args.taskId, setup);
+      return made;
       } catch (error) {
+        // Waiting for room (a full provider, every machine in use): the next
+        // attempt carries the same group on. Cancelled (the task was stopped),
+        // it stopped; anything else, running out of time too, failed.
+        await finishSetupLog(store, args.taskId, setup, { error, waits: waitsForRoom(error),
+          stopped: Boolean(ctx?.cancellationSignal?.aborted) && !clock.expired });
         const expired = clock.expired;
         if (expired) throw ApplicationFailure.create({ message: expired.message, type: 'world-infra', nonRetryable: false, cause: expired });
         // A computer that can never hold the project's data (the router found
@@ -3681,7 +3737,9 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         }
       }
       const said = withPlatformNotices(args.messages);
-      const ownView = sharedConversation ? conversationFor(said, speaker, undefined, workOf) : said;
+      // Its peers by the names people see ("Agent 0" once an Agent 1 exists).
+      const speakerLabels = participantLabels([speaker, ...conversationAgentKeys(said)]);
+      const ownView = sharedConversation ? conversationFor(said, speaker, speakerLabels, workOf) : said;
       let messages = ownView;
       let deliveredMessages = args.deliveredMessages;
       let fork = false; // true → the adapter branches a NEW session id from `session`
@@ -3969,7 +4027,11 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         const login = !apiKey && runsLoginCli(profile, resolvedAuth) && (!!resolvedAuth?.configHome || ambientLogin);
         const compute = !login ? undefined : !store.hosted ? true as const
           : (await loginSandboxes.unavailable(organizationId)) ?? true as const;
-        const need = computerlessModelNeed(profile, { apiKey: !!apiKey, login, ...(compute ? { compute } : {}) });
+        const rail = { apiKey: !!apiKey, login, ...(compute ? { compute } : {}) };
+        let need = computerlessModelNeed(profile, rail);
+        // The refusal names the included model where it is an alternative.
+        const included = need ? await offeredIncludedModelName(store, deps.broker) : undefined;
+        if (included) need = computerlessModelNeed(profile, { ...rail, included }) ?? need;
         if (need) throw ApplicationFailure.create({ message: need.message, type: 'agent-error', nonRetryable: true });
         if (apiKey) resolvedAuth = { ...resolvedAuth, apiKey };
         else if (login) loginCli = store.hosted ? 'sandbox' : 'host';
@@ -4025,7 +4087,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
               nonRetryable: true,
             });
           }
-          forkNotice = `You are now task #${preparationTask?.num ?? args.taskId}, a fork of task #${source.num ?? source.id}'s ${participantLabel(srcRole)}: `
+          forkNotice = `You are now task #${preparationTask?.num ?? args.taskId}, a fork of task #${source.num ?? source.id}'s ${participantLabel(srcRole, source.lastView?.participants?.map((p) => p.key))}: `
             + 'the conversation before this message happened there. Work here, in this task\'s own world and branch'
             + `${args.worldHandle.branch ? ` ${args.worldHandle.branch}` : ''}, and do what is asked yourself rather than creating a new task for it.`;
           // The fork carries the source's conversation, so what the source
@@ -4450,14 +4512,19 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       // on. At this turn boundary — never mid-turn; a retried or resumed attempt
       // keeps the session it had — resume the session, or start a fresh one
       // from a briefing (after one upkeep step in the old one).
+      // Every agent that works on the task — the main one and those called in
+      // with @ — keeps its own Notes page and sessions under the same rules
+      // (wiki features/long-running § Agents called in); the Responder and Reviewers do not.
       const turnParams = preparationTask?.params as Record<string, unknown> | undefined;
-      const longRunning = args.role === 'do' && longRunningOn(turnParams);
+      const notesOwner = args.role === 'agent' ? notesAgent(speaker) : args.role === 'do' ? MAIN_AGENT : undefined;
+      const calledIn = !!notesOwner && notesOwner !== MAIN_AGENT;
+      const longRunning = keepsNotes(args.role) && !!notesOwner && longRunningOn(turnParams);
       const turnStartedAt = Date.now();
-      const previousMeter = args.role === 'do' ? await readMeter(store, conversationTaskId, speaker).catch(() => undefined) : undefined;
+      const previousMeter = keepsNotes(args.role) ? await readMeter(store, conversationTaskId, speaker).catch(() => undefined) : undefined;
       // Its Notes ride in the project's inlined wiki pages, as they stood when
       // its session began: editing them never invalidates a running session's
       // prompt cache. The marker is filled in just before the provider call.
-      const notesPin = longRunning ? await notesPinFor(store, deps.contentDir ?? paths().content, args.taskId, args.task.projectId).catch(() => undefined) : undefined;
+      const notesPin = longRunning ? await notesPinFor(store, deps.contentDir ?? paths().content, args.taskId, args.task.projectId, notesOwner).catch(() => undefined) : undefined;
       const notesNow = notesPin ? await notesPin.read().catch(() => undefined) : undefined;
       const notesEmpty = !!notesPin && !notesNow?.body;
       // A fork's first turn holds its source's whole conversation, whatever
@@ -4467,7 +4534,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       const longRunningPlan = longRunning && !resumedActivityAttempt && !stoppedResumed && !fork && !forkNotice
         ? await planLongRunningTurn(store, { taskId: conversationTaskId, speaker, params: turnParams,
           messages, ...(session ? { session } : {}), ...(deliveredMessages !== undefined ? { deliveredMessages } : {}), now: turnStartedAt,
-          notesEmpty, ...(notesNow ? { notesChars: notesNow.body.length } : {}) })
+          notesEmpty, ...(notesNow ? { notesChars: notesNow.body.length } : {}), ...(calledIn ? { agent: notesOwner } : {}) })
           .catch((error) => { console.warn(`[karmax] ${args.taskId}: long-running plan failed, resuming as before:`, error instanceof Error ? error.message : error); return undefined; })
         : undefined;
       let projectInstructions: string | undefined;
@@ -4524,10 +4591,11 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       const agentForkSource = agentFork?.taskId ? (await store.getTask(agentFork.taskId)) : undefined;
       const agentForkContext = !agentFork ? ''
         : agentFork.taskId
-          ? `\n\nYour earlier conversation is forked from task #${agentForkSource?.num ?? agentFork.taskId}'s ${participantLabel(forkSourceRole(agentFork, args.role))}, which worked in its own world. You now work in this task's world: check the files, branches and processes you remember before relying on them.`
+          ? `\n\nYour earlier conversation is forked from task #${agentForkSource?.num ?? agentFork.taskId}'s ${participantLabel(forkSourceRole(agentFork, args.role), agentForkSource?.lastView?.participants?.map((p) => p.key))}, which worked in its own world. You now work in this task's world: check the files, branches and processes you remember before relying on them.`
             // A fork reviewing in place of that agent keeps its habits (#1121):
             // say plainly whose Review it is and how it is decided.
             + (args.role === 'confirm' ? ` Here you are not that agent: you are the REVIEWER of task #${preparationTask?.num ?? args.taskId}. End by calling confirm_decision ("confirm", "revise" with what to change, or "reject"); a report without it decides nothing. Your decision is the answer; nobody else is asked unless you do not decide.` : '')
+            + (args.role === 'responder' ? ` Here you are not that agent: you are the RESPONDER of task #${preparationTask?.num ?? args.taskId}. Answer the question you are asked by your reply; it goes straight back to the agent that asked.` : '')
           : '\n\nYour earlier conversation was imported from outside this task; that work did not happen in this world. Check the files, branches and processes it mentions before relying on them.';
       const attemptGroup = (await store.attemptSummary(args.taskId));
       const attemptContext = attemptGroup && attemptGroup.attempts > 1
@@ -4625,6 +4693,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         ...reach,
         ...(links ? { links } : {}),
         ...(longRunning ? { longRunning } : {}),
+        ...(longRunning && notesPin ? { ownNotes: notesPin.own } : {}),
         profile,
         role: args.role,
         task: promptTask,
@@ -4641,7 +4710,9 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         ...(siblings.length ? { siblings } : {}),
         globalInstructions: (globalInstructions ?? '') + forkContext + agentForkContext + attemptContext + paymentContext,
         projectInstructions,
-        bindings,
+        // In a shared conversation it is told its own name and the main
+        // agent's, as people see them ("Agent 1", "Agent 0").
+        bindings: sharedConversation ? { participant: speakerLabels(speaker), mainAgent: speakerLabels(MAIN_AGENT), ...bindings } : bindings,
       });
       // Snapshot the journaled turn input (SPEC §5.4).
       (await record(args.taskId, 'turn.prompt', { role: args.role, profile: profile.id, provider: profile.provider }));
@@ -4660,7 +4731,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
                 try {
                   const handle = deps.client!.workflow.getHandle(args.taskId);
                   const out = (await handle.query('pendingMessages', speaker, fromIndex)) as Message[] | undefined;
-                  const pending = Array.isArray(out) && sharedConversation ? conversationFor(out, speaker) : out;
+                  const pending = Array.isArray(out) && sharedConversation ? conversationFor(out, speaker, participantLabels([speaker, ...conversationAgentKeys([...said, ...out])])) : out;
                   return Array.isArray(pending) ? await materializeFileAttachments(world, pending) : [];
                 } catch {
                   return []; // query not registered / workflow gone / transient — no injection
@@ -4704,7 +4775,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       }
       // Long-running mode (planned above, before the wiki context).
       // What the agent should hear about its context and its Notes, on the newest message it has not read.
-      if (args.role === 'do' && !resumedActivityAttempt && messages.length > (deliveredMessages ?? 0)) {
+      if (keepsNotes(args.role) && !resumedActivityAttempt && messages.length > (deliveredMessages ?? 0)) {
         const notes: string[] = [];
         if (longRunningPlan?.meter && !longRunningPlan.reason && !deps.adapters.get(profile.provider)?.ownContextMeter) notes.push(longRunningPlan.meter);
         // Notes past half their cap: what to drop (a harness's own meter never says).
@@ -4714,16 +4785,21 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         // instructions it started with — unless the agent switched it on in
         // this session and read it in long_running's answer. With empty Notes,
         // also to write them from what this session holds: nothing else keeps it.
+        // A turn handed the whole conversation in a new session (an agent
+        // called in whose session could not be resumed, with nothing yet to
+        // brief from) holds the work as a fork's does: empty Notes are written now.
+        const replays = !session && messages.some((message) => message.role === 'agent');
         if (longRunning && !longRunningPlan?.reason) {
-          const note = sessionModeNote({ session, notesEmpty, inheritsConversation, meter: previousMeter,
+          const note = sessionModeNote({ session, notesEmpty, inheritsConversation: inheritsConversation || replays, meter: previousMeter,
             pinned: !!session && (await pinnedNotes(store, conversationTaskId, speaker, session)) !== undefined,
-            toldAt: Number(await store.kvGet(longRunningToldKey(args.taskId)).catch(() => undefined)) || 0 });
+            toldAt: Number(await store.kvGet(longRunningToldKey(args.taskId, notesOwner)).catch(() => undefined)) || 0,
+            ...(notesPin ? { own: notesPin.own } : {}) });
           if (note) notes.push(note);
         }
-        const edited = longRunning && !longRunningPlan?.reason ? await store.kvGet(notesNoticeKey(args.taskId)).catch(() => undefined) : undefined;
-        if (edited) { notes.push(`${edited} edited your Notes since you last read them (read_notes shows them).`); await store.kvDelete(notesNoticeKey(args.taskId)); }
+        const edited = longRunning && !longRunningPlan?.reason ? await store.kvGet(notesNoticeKey(args.taskId, notesOwner)).catch(() => undefined) : undefined;
+        if (edited) { notes.push(`${edited} edited your Notes since you last read them (read_notes shows them).`); await store.kvDelete(notesNoticeKey(args.taskId, notesOwner)); }
         // A session compacted outside long-running mode: suggest it, once.
-        if (!longRunning && previousMeter?.compacted && previousMeter.session === session && !(await store.kvGet(`long-running-suggested:${args.taskId}`))) {
+        if (args.role === 'do' && !longRunning && previousMeter?.compacted && previousMeter.session === session && !(await store.kvGet(`long-running-suggested:${args.taskId}`))) {
           notes.push('Your session was compacted (its history replaced by a summary). If this work goes on for days or many turns, switch to long-running mode: long_running(enabled: true, notes: your plan, open threads, decisions, how-tos).');
           await store.kvSet(`long-running-suggested:${args.taskId}`, String(Date.now()));
         }
@@ -4746,6 +4822,19 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         const last = messages.length - 1;
         const notice = freshSessionNotice(args.freshSessionCause);
         messages = messages.map((message, index) => index === last ? { ...message, text: `${message.text}\n\n(${notice})` } : message);
+      }
+      // A Responder or Reviewer forked from another task's agent carries that
+      // agent's conversation and habits, so it is told plainly, at the start of
+      // every turn, whose agent it is now — in words a model reads first. One
+      // that took its own tool errors (another task's Notes and Status card
+      // are not its own) as proof it was someone else retracted a right answer
+      // and asked a person instead (#1391).
+      const roleNotice = forkedRoleNotice(args.role, preparationTask?.num ?? args.taskId, agentFork, agentForkSource, args.taskId);
+      if (roleNotice) forkNotice = undefined;
+      if (roleNotice && !resumedActivityAttempt && messages.length > (deliveredMessages ?? 0)) {
+        // On the message it acts on, ahead of it: read before it answers.
+        const last = messages.length - 1;
+        messages = messages.map((message, index) => index === last ? { ...message, text: `(${roleNotice})\n\n${message.text}` } : message);
       }
       if (forkNotice && !resumedActivityAttempt && messages.length > (deliveredMessages ?? 0)) {
         const last = messages.length - 1;
@@ -5342,8 +5431,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             : {}),
           ...(token
             ? {
-                platformRequest: (method: string, requestPath: string, body?: unknown) =>
-                  turnPlatformRequest({ token, method, path: requestPath, body, signal }),
+                ...turnPlatformAccess({ token, signal }),
                 createSubTaskDraft: async (t: SubTaskRequest) => (await turnPlatformRequest({ token, method: 'POST',
                   path: `/api/tasks/${encodeURIComponent(args.taskId)}/sub-tasks`, body: { title: t.title, prompt: t.prompt, params: t.params },
                   signal }) as { id: string }).id,
@@ -5381,6 +5469,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           // The Notes as the upkeep step left them: pinned, and their size in the briefing.
           const notesFresh = notesPin ? await notesPin.read() : undefined;
           turnInput.briefing = await briefingFor(store, { taskId: conversationTaskId, messages: turnInput.messages, plan: longRunningPlan,
+            ...(calledIn ? { agent: notesOwner } : {}),
             ...(previousMeter?.contextTokens !== undefined ? { previousTokens: previousMeter.contextTokens } : {}),
             ...(notesFresh ? { notesChars: notesFresh.body.length } : {}) });
           pinnedText = notesPin?.section(notesFresh);
@@ -5621,7 +5710,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       // What this Do session is now, for the next turn's long-running choice
       // (kept for every task, so one switched on later already knows), and
       // the task's running model spend for the context meter.
-      if (args.role === 'do') {
+      if (keepsNotes(args.role)) {
         (await recordMeter(store, { taskId: conversationTaskId, speaker, ...(result.session ? { session: result.session } : {}),
           ...(previousMeter ? { previous: previousMeter } : {}), ...(result.context ? { context: result.context } : {}),
           ...(schedulingAccount ? { login: schedulingAccount } : {}),

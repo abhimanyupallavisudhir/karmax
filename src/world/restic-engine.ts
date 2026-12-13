@@ -413,7 +413,9 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
    */
   async restoreMany(world: World, items: RestoreItem[], options: { key: string; hostConcurrency: number;
     checkContinue?: () => Promise<void>; started(index: number, at: number): Promise<void>;
-    finished(index: number, tookMs: number, error?: Error): Promise<void>; progress?: () => void }): Promise<void> {
+    finished(index: number, tookMs: number, error?: Error): Promise<void>;
+    /** `reached`: how many bytes of item `index` are restored, when a status line says. */
+    progress?: (reached?: { index: number; bytes: number }) => void }): Promise<void> {
     if (!items.length) return;
     if (!isRemoteWorldKind(world.handle.kind)) {
       await forEachConcurrent(items.map((item, index) => ({ item, index })), async ({ item, index }) => {
@@ -474,7 +476,7 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
         if (!status) continue;
         const i = Number(match![1]);
         const value = status.bytes + status.files;
-        if (value > (reached.get(i) ?? -1)) { reached.set(i, value); options.progress?.(); }
+        if (value > (reached.get(i) ?? -1)) { reached.set(i, value); options.progress?.({ index: i, bytes: status.bytes }); }
       }
     };
     let first: Error | undefined;

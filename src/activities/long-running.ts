@@ -4,9 +4,10 @@ import type { Message } from '../domain/types.js';
 import { sortTodos, todoClosed, type TodoRow } from '../domain/todos.js';
 import {
   WRITE_NOTES_NOW, briefingText, longRunningOn, longRunningSwitchedText, meterKey, meterText, notesPath, notesSizeText, pageBodyOf, rolloverReason, upkeepText,
-  type RenewalReason, type SessionMeter,
+  type OwnNotes, type RenewalReason, type SessionMeter,
 } from '../domain/long-running.js';
 import type { AdapterTurn, SessionContext } from '../agent/types.js';
+import { MAIN_AGENT } from '../domain/participants.js';
 
 /**
  * Long-running mode in the turn activity (wiki features/long-running). The
@@ -16,15 +17,18 @@ import type { AdapterTurn, SessionContext } from '../agent/types.js';
  */
 
 export { meterKey };
+/** A kv key of one Notes page: the main agent's as it always was, a called-in
+ *  agent's with its key after it (`notes-written:<task>:agent-1`). */
+const pageKey = (base: string, agent?: string) => agent && agent !== MAIN_AGENT ? `${base}:${agent}` : base;
 /** Running total of a task's model spend in USD, for the context meter. */
 export const costKey = (taskId: string) => `task-model-cost:${taskId}`;
-/** A person edited the task's Notes since the agent last read them. */
-export const notesNoticeKey = (taskId: string) => `notes-notice:${taskId}`;
-/** When the task's Notes were last written (any writer). */
-export const notesWrittenKey = (taskId: string) => `notes-written:${taskId}`;
-/** When the task's Do agent switched itself to the mode, reading how it
- *  works in long_running's answer: its session needs no note of it. */
-export const longRunningToldKey = (taskId: string) => `long-running-told:${taskId}`;
+/** Someone other than its agent edited a Notes page since that agent last read it. */
+export const notesNoticeKey = (taskId: string, agent?: string) => pageKey(`notes-notice:${taskId}`, agent);
+/** When a Notes page was last written (any writer). */
+export const notesWrittenKey = (taskId: string, agent?: string) => pageKey(`notes-written:${taskId}`, agent);
+/** When an agent switched its task to the mode, reading how it works in
+ *  long_running's answer: its session needs no note of it. */
+export const longRunningToldKey = (taskId: string, agent?: string) => pageKey(`long-running-told:${taskId}`, agent);
 /** The Notes text a session's system prompt carries: fixed for its lifetime. */
 const pinKey = (taskId: string, speaker: string) => `notes-pinned:${taskId}:${speaker}`;
 
@@ -33,19 +37,24 @@ export const NOTES_MARKER = '\u0000tavya-notes\u0000';
 
 export interface NotesPin {
   path: string;
+  /** Whose page it is (participants.ts key). */
+  own: OwnNotes;
   /** The Notes on the main wiki now. */
   read(): Promise<{ body: string; revision: string } | undefined>;
   /** How the system prompt shows them. */
   section(notes: { body: string; revision: string } | undefined): string;
 }
 
-/** A long-running task's Notes page, read from the canonical (main) wiki. */
-export async function notesPinFor(store: Pick<Store, 'taskPointerAsync'>, contentDir: string, taskId: string, projectId: string): Promise<NotesPin> {
+/** An agent's Notes page in a long-running task (the main agent's, or a
+ *  called-in agent's own), read from the canonical (main) wiki. */
+export async function notesPinFor(store: Pick<Store, 'taskPointerAsync'>, contentDir: string, taskId: string, projectId: string,
+  agent: string = MAIN_AGENT): Promise<NotesPin> {
   const pointer = await store.taskPointerAsync(taskId);
   const key = pointer?.num != null ? String(pointer.num) : taskId;
-  const path = notesPath(key);
+  const path = notesPath(key, agent);
   return {
     path,
+    own: { agent, path },
     async read() {
       const page = readWikiPage(wikiRoot(contentDir, 'project', projectId), path);
       return page ? { body: pageBodyOf(page.content), revision: page.revision ?? pageRevision(page.content) } : undefined;
@@ -123,6 +132,8 @@ export interface PlanArgs {
   notesEmpty: boolean;
   /** Their length now, in characters. */
   notesChars?: number;
+  /** The agent taking the turn, when one was called in (`agent-N`); absent: the main agent. */
+  agent?: string;
 }
 
 /**
@@ -146,13 +157,19 @@ export async function planLongRunningTurn(store: Store, args: PlanArgs): Promise
     ...(notesNote ? { notes: notesNote } : {}) };
   // No session and nothing the agent ever said: an ordinary first turn.
   if (!args.session && answered < 0) return undefined;
+  // An agent called in, with no session to give an upkeep step and nothing to
+  // brief from — never metered under the mode (its task ran before this
+  // release), or no Notes yet — is handed the whole conversation as before
+  // rather than lose it; that turn writes its Notes (sessionModeNote).
+  const called = !!args.agent && args.agent !== MAIN_AGENT;
+  if (called && !args.session && (!meter || args.notesEmpty)) return undefined;
   const boundary = args.session ? Math.min(args.deliveredMessages ?? 0, args.messages.length)
     : args.deliveredMessages ? Math.min(args.deliveredMessages, args.messages.length) : answered + 1;
-  const written = Number(await store.kvGet(notesWrittenKey(args.taskId)).catch(() => undefined)) || 0;
+  const written = Number(await store.kvGet(notesWrittenKey(args.taskId, args.agent)).catch(() => undefined)) || 0;
   // The old session gets one step to bring Notes and the Status card up to
   // date — unless it already wrote Notes during its last turn.
   const upkeep = args.session && reason && !(meter && !args.notesEmpty && written >= meter.turnStartedAt)
-    ? upkeepText(reason, args.notesEmpty) : undefined;
+    ? upkeepText(reason, args.notesEmpty, args.agent) : undefined;
   // No session although it had one (a meter): lost, e.g. to another login.
   return { reason: reason ?? (meter ? 'lost' : 'switched'), ...(upkeep ? { upkeep } : {}), boundary, number: (meter?.number ?? 0) + 1,
     ...(meterNote ? { meter: meterNote } : {}) };
@@ -169,21 +186,21 @@ export async function planLongRunningTurn(store: Store, args: PlanArgs): Promise
  * since no fresh session will see that conversation.
  */
 export function sessionModeNote(args: { session?: string; pinned: boolean; meter?: SessionMeter; toldAt: number;
-  inheritsConversation: boolean; notesEmpty: boolean }): string | undefined {
+  inheritsConversation: boolean; notesEmpty: boolean; own?: OwnNotes }): string | undefined {
   const toldThisSession = !!args.meter && args.meter.session === args.session && args.toldAt >= args.meter.turnStartedAt;
-  if (args.session && !args.pinned && !toldThisSession) return longRunningSwitchedText(args.notesEmpty);
+  if (args.session && !args.pinned && !toldThisSession) return longRunningSwitchedText(args.notesEmpty, args.own);
   return args.inheritsConversation && args.notesEmpty ? WRITE_NOTES_NOW : undefined;
 }
 
 /** The briefing, read after the upkeep step so it holds what that wrote (its
  *  Notes are in the system prompt's inlined wiki pages, pinned for the session). */
 export async function briefingFor(store: Store, args: { taskId: string; messages: Message[]; plan: LongRunningPlan; previousTokens?: number;
-  notesChars?: number }): Promise<string> {
+  notesChars?: number; agent?: string }): Promise<string> {
   const rows = await store.todoRows(args.taskId);
   // Nothing left for the agent to hear about the Notes: the fresh session has them.
-  await store.kvDelete(notesNoticeKey(args.taskId)).catch(() => undefined);
+  await store.kvDelete(notesNoticeKey(args.taskId, args.agent)).catch(() => undefined);
   return briefingText({ status: statusText(rows), messages: args.messages, boundary: args.plan.boundary,
-    number: args.plan.number, reason: args.plan.reason ?? 'switched',
+    number: args.plan.number, reason: args.plan.reason ?? 'switched', ...(args.agent ? { agent: args.agent } : {}),
     ...(args.previousTokens !== undefined ? { previousTokens: args.previousTokens } : {}),
     ...(args.notesChars !== undefined ? { notesChars: args.notesChars } : {}) });
 }
@@ -193,7 +210,8 @@ const lastAgentIndex = (messages: readonly Message[]) => {
   return -1;
 };
 
-/** After every Do turn: what its session is now, for the next turn's choice. */
+/** After every turn of an agent that keeps Notes (the main one and those
+ *  called in): what its session is now, for the next turn's choice. */
 export async function recordMeter(store: Store, args: { taskId: string; speaker: string; session?: string; previous?: SessionMeter;
   context?: SessionContext; turnStartedAt: number; now: number; renewed?: boolean; login?: string }): Promise<SessionMeter | undefined> {
   if (!args.session) return undefined;

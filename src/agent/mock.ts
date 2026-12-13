@@ -6,7 +6,7 @@ import { worldRepoTarget, worldRepos, worldWorkingRelativePath } from '../world/
 import { computerlessToolHandlers, platformToolHandlers as allToolHandlers } from './tools.js';
 import type { World } from '../world/types.js';
 import { isComputerless } from '../domain/computer.js';
-import { isSetupNotice } from '../domain/participants.js';
+import { isCalledAgent, isParticipantKey, isSetupNotice } from '../domain/participants.js';
 
 /** The mock's tools, as a real adapter offers them: in a world, every
  * platform tool; without a computer, tavya's own only. */
@@ -618,8 +618,18 @@ export class MockAdapter implements AgentAdapter {
     const persistent = failingWorlds.get(input.world.handle.id);
     if (persistent) throw providerErrorFromMessage('mock', persistent);
     // tavya's setup notice after the prompt is read with it, not instead of it.
+    // An agent called in acts on what was said to it: another agent's words
+    // not addressed to it, or a message for someone else, are context only —
+    // as for follow-ups mid-turn. Else whether it acted on its call or on the
+    // main agent's reply depended on which landed first (CI #4160).
+    const me = input.agent?.slice(input.agent.lastIndexOf(':') + 1);
+    const forOthers = (m: (typeof handed)[number]) => !!me && isCalledAgent(me)
+      && (m.to?.length ? !m.to.includes(`agent:${me}`) : isParticipantKey(m.author) && m.author !== me);
     const recent = handed.filter((m) => m.role === 'user' && !isSetupNotice(m));
-    const initialText = recent.length ? recent[recent.length - 1]!.text : input.systemPrompt;
+    // Of what is new since it last spoke (not its call again on a later turn).
+    const since = handed.findLastIndex((m) => m.role === 'agent');
+    const acted = handed.slice(since + 1).findLast((m) => m.role === 'user' && !isSetupNotice(m) && !forOthers(m)) ?? recent.at(-1);
+    const initialText = acted ? acted.text : input.systemPrompt;
     const full = initialText.match(/^@capacityfull\s+(\d+)\s*(.*)$/m);
     if (full && !capacityFull.has(input.world.handle.id))
       capacityFull.set(input.world.handle.id, { left: Number(full[1]), message: full[2] || 'mock provider limit is full' });

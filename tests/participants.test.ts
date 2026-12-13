@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   addressedTo, calledAgents, composeRecipients, conversationFor, enqueueAgents, isParticipantKey,
-  mentionedPeople, nextAgentKey, participantLabel, participantRole, reviewerKey, withPlatformNotices,
+  conversationAgentKeys, mainAgentLabel, mentionedPeople, nextAgentKey, participantLabel, participantLabels, participantRole, reviewerKey, withPlatformNotices,
 } from '../src/domain/participants.js';
 import type { Message } from '../src/domain/types.js';
 
@@ -11,11 +11,26 @@ describe('task participants', () => {
   it('names, roles and keys', () => {
     expect(['do', 'responder', 'confirm', 'confirm-2', 'agent-3'].every(isParticipantKey)).toBe(true);
     expect(['', 'merge', 'agent-0', 'confirm-1', 'agent-x', 'agent-1000'].some(isParticipantKey)).toBe(false);
-    expect(['do', 'responder', 'confirm', 'confirm-2', 'agent-3'].map(participantLabel))
+    expect(['do', 'responder', 'confirm', 'confirm-2', 'agent-3'].map((key) => participantLabel(key)))
       .toEqual(['Agent', 'Responder', 'Reviewer', 'Reviewer 2', 'Agent 3']);
     expect(['do', 'responder', 'confirm-2', 'agent-3'].map(participantRole))
       .toEqual(['do', 'responder', 'confirm', 'agent']);
     expect([0, 1, 2].map(reviewerKey)).toEqual(['confirm', 'confirm-2', 'confirm-3']);
+  });
+
+  it('names the main agent "Agent 0" once the task has an Agent 1, display only', () => {
+    expect(participantLabel('do', ['do'])).toBe('Agent');
+    // A Responder or Reviewer alone leaves it "Agent": only a numbered sibling needs the 0.
+    expect(participantLabel('do', ['do', 'responder', 'confirm'])).toBe('Agent');
+    expect(participantLabel('do', ['do', 'confirm', 'agent-2'])).toBe('Agent 0');
+    expect(mainAgentLabel(['do', 'agent-1'])).toBe('Agent 0');
+    expect(participantLabel('agent-2', ['do', 'agent-2'])).toBe('Agent 2');
+    const said = [msg({ role: 'user', text: 'go', to: ['agent:do', 'agent:agent-1'] }, 1), msg({ role: 'agent', text: 'on it' }, 2)];
+    expect(conversationAgentKeys(said)).toEqual(['do', 'agent-1']);
+    // Its peers read the main agent's words under the same name people see.
+    expect(conversationFor(said, 'agent-1')[1]!.text).toBe('Agent 0: on it');
+    expect(conversationFor([said[1]!], 'confirm')[0]!.text).toBe('Agent: on it');
+    expect(participantLabels(['do', 'agent-1'])('do')).toBe('Agent 0');
   });
 
   it('numbers a new agent after every listed one', () => {

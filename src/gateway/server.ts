@@ -21,6 +21,7 @@ import { AsyncInterval } from '../util/async-interval.js';
 import * as __asyncCollections from '../util/async-collections.js';
 import { GatewayMetrics, type MemorySource } from './metrics.js';
 import { MIME, ARTIFACT_MIME } from '../store/artifact-mime.js';
+import { savedMediaBytes } from '../store/mp4-faststart.js';
 import { assetExists, consoleBuild, MATHJAX_SCRIPT_SOURCE, SHARED_FILES_CONTENT_SECURITY_POLICY, serveStaticAsset, staticAssetRevision, unpublishedAsset, versionedAssets } from './static-assets.js';
 import { announceChangedPages, indexNowKeyFile } from './indexnow.js';
 import { DesktopReleases, serveDesktopDownload } from './desktop-downloads.js';
@@ -32,6 +33,7 @@ import { readWorldFilePrefix } from '../world/file-prefix.js';
 import { ArtifactUrls, artifactEdge } from './artifact-urls.js';
 import { signArtifactEdgeToken } from '../edge/artifact-edge-token.js';
 import { bufferSource, sendArtifact, type ArtifactSource } from './artifact-response.js';
+import { requestedRange } from '../edge/byte-range.js';
 import { TimingDelivery } from '../timing/delivery.js';
 import { timingEnabled, installationTiming, withTiming, toolFailed } from '../timing/index.js';
 import { probeConnection } from '../mcp/connections/probe.js';
@@ -62,7 +64,7 @@ import { WebSocket as WebSocketClient, WebSocketServer } from 'ws';
 import { RelayHub } from './relay-hub.js';
 import type { Client } from '@temporalio/client';
 import { KarmaxApi, CapabilityError, NotFoundError, ValidationError } from '../platform/api.js';
-import type { ChildTaskSummary, FileRef, ImageRef, KarmaxEvent, Organization, PushSubscriptionRecord, TaskRecord, TaskView, WorldProviderConnection } from '../domain/types.js';
+import type { ChildTaskSummary, FileRef, ImageRef, KarmaxEvent, Organization, PromotedArtifact, PushSubscriptionRecord, TaskRecord, TaskView, WorldProviderConnection } from '../domain/types.js';
 import { BRAND_FILES, brandIconOf, isBrandIcon, isSkin, isTaskList, siteNameError, siteNameOf, skinOf, taskListOf, BRAND } from '../domain/brand.js';
 import { Store } from '../store/db.js';
 import { publicErrorMessage } from '../domain/public-error.js';
@@ -123,7 +125,7 @@ import { createFileShare, currentFileShare, projectFileShares, publicFileShare, 
 import { cliVersionOf, olderVersion } from '../domain/cli-version.js';
 import { ResourceTooLargeError, WorkspaceConflict, WorldNotRunningError, changesToPublish, reviewedResource } from '../world/resources.js';
 import { acpModels, ANTIGRAVITY_MODELS, KIMI_CODE_MODELS, claudeModelCatalog, claudeModels, codexModelCatalog, codexModels, KIMI_HARNESS_MODELS, opencodeModels,
-  openCodeKeyModels, openCodeLoginModels, mergeModels,
+  openCodeKeyModel, openCodeKeyModels, openCodeLoginModels, mergeModels,
   modelDiscoveryFailureReason, freehandModelCatalog, type ModelCatalog } from '../agent/models.js';
 import { ARTIFICIAL_ANALYSIS_KEY_ENV, ArtificialAnalysis, toBenchmarks, type ModelBenchmarks } from '../agent/model-benchmarks.js';
 import type { IdentityService } from '../auth/identity.js';
@@ -141,7 +143,7 @@ import { hostLocal } from '../config/deployment.js';
 import { releaseRevision } from '../config/revision.js';
 import { FEATURE_FLAGS, flagTermsTip } from '../config/feature-flags.js';
 import { enabledFeatures, featureEnabled, hasEarlyAccess, isRolloutStage, rolloutStages, setEarlyAccess, setRolloutStage } from '../platform/early-access.js';
-import { apiKeyEnv, canonicalModelProvider, credentialAliases, HARNESS_FLAGS, isAgentProvider, isLoginProvider, MODEL_PROVIDERS, OPENCODE_SUBSCRIPTIONS,
+import { AGENT_PROVIDERS, apiKeyEnv, canonicalModelProvider, credentialAliases, HARNESS_FLAGS, isAgentProvider, isLoginProvider, MODEL_PROVIDERS, OPENCODE_SUBSCRIPTIONS,
   openCodeSubscription, planAllowed, planFlag, profilePlanFlag } from '../agent/provider-registry.js';
 import { WorldRegistry } from '../world/registry.js';
 import { worldHandleForView } from '../world/resolve.js';
@@ -181,7 +183,7 @@ import { ComputeQuoteChanged } from '../platform/computer-route.js';
 import { errorReporter, reportError, reportFromPerson } from '../platform/error-reports.js';
 import { readStylesheetReport, reportStylesheet } from '../platform/console-reports.js';
 import { errorReportSettings, saveErrorReportSettings } from '../platform/error-fixer.js';
-import { includedModel, includedModelView, removeIncludedModelKey, saveIncludedModel } from '../agent/included-model.js';
+import { includedAgentModel, includedModel, includedModelName, includedModelView, offeredIncludedModelName, removeIncludedModelKey, saveIncludedModel } from '../agent/included-model.js';
 import { deleteModelGateway, GATEWAY_PROXY_PATH, modelGatewaysView, saveModelGateway } from '../agent/model-gateways.js';
 import { proxyModelGateway } from './model-gateway-proxy.js';
 import type { Effort } from '../agent/effort.js';
@@ -594,6 +596,8 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   // A task's Status card (wiki features/task-status; /todos is its name from before): whoever may
   // message it may change it; whoever reads it marks what they have seen (their own read state).
   if (/^\/api\/tasks\/[^/]+\/(?:status|todos)\/seen$/.test(p)) return 'task:read';
+  // A Status item's attachment: whoever reads the task opens it; running one is checked as a review action's run.
+  if (/^\/api\/tasks\/[^/]+\/(?:status|todos)\/[^/]+\/attachment$/.test(p)) return 'task:read';
   if (/^\/api\/tasks\/[^/]+\/(?:status|todos)(?:\/[^/]+(?:\/dismiss)?)?$/.test(p)) return read ? 'task:read' : 'task:conversation:message';
   // A task's bookmarks (wiki features/bookmarks): shared pins, changed by whoever may message it.
   if (/^\/api\/tasks\/[^/]+\/bookmarks(?:\/[^/]+)?$/.test(p)) return read ? 'task:read' : 'task:conversation:message';
@@ -1491,6 +1495,33 @@ export class Gateway {
     // session, a closed account ends it.
     keepAuthorized(ws, lifetime, async () => person ? this.sessionLive(auth) : !!(await this.deps.tokens.verify(auth.apiToken)),
       { relevant, code: 4401, reason: 'credential no longer valid' });
+  }
+
+  /**
+   * What opening a Review action or a Status item's attachment answers: a web
+   * page as itself; a file as a signed URL (a viewer can play, show or
+   * download it with no header, and nothing is fetched here), of its saved
+   * copy when it has one, and the type it will be served as, which decides
+   * how the viewer presents it.
+   */
+  private async openActionAnswer(taskId: string, target: string, saved: PromotedArtifact | undefined) {
+    if (/^https?:\/\//i.test(target)) return { kind: 'open' as const, url: target, external: true };
+    const name = saved?.name ?? (path.posix.basename(target.replace(/\\/g, '/')) || 'artifact');
+    const mediaType = untrustedContentHeaders(saved?.mediaType
+      ?? ARTIFACT_MIME[path.extname(name).toLowerCase()] ?? 'application/octet-stream', name)['content-type']!;
+    // A saved file comes from the artifact edge when there is one: the
+    // nearest Cloudflare location reads it from the bucket, instead of
+    // every byte crossing this server (wiki features/review-artifacts).
+    const edge = saved && artifactEdge();
+    const headers = saved && untrustedContentHeaders(saved.mediaType, saved.name);
+    const signed = edge && saved && headers
+      ? `${edge.url}/${await signArtifactEdgeToken({ key: saved.objectKey, bytes: saved.bytes, sha256: saved.sha256,
+        type: headers['content-type']!, disposition: headers['content-disposition']!.startsWith('attachment') ? 'attachment' : 'inline',
+        csp: headers['content-security-policy']!, name: saved.name, expiresAt: Date.now() + ArtifactUrls.TTL_MS }, edge.key)}/${encodeURIComponent(name)}`
+      : `/api/artifact-content/${await this.artifactUrls.mint({ taskId, path: target,
+        ...(saved ? { artifact: saved.id } : {}) })}/${encodeURIComponent(name)}`;
+    return { kind: 'open' as const, url: signed, external: false, name, mediaType,
+      ...(saved ? { bytes: saved.bytes, artifact: saved.id } : {}) };
   }
 
   /** Whether a review-action process id was started for `taskId`. Ids are
@@ -3020,6 +3051,9 @@ export class Gateway {
         // Where an agent's form may save: the console draws forms by this, the
         // server's own list, so a tab open across a deploy reads the new one (wiki features/message-forms).
         messageForms: messageFormPolicy(),
+        // The model each harness runs when nothing names one (defaultModel);
+        // absent: its login's own default, unknown until it runs.
+        defaultModels: Object.fromEntries(AGENT_PROVIDERS.map((harness) => [harness, defaultModel(harness)]).filter(([, model]) => model)),
       });
     }
     // The serving commit (public: the repository is) lets a deploy, the
@@ -6993,6 +7027,30 @@ export class Gateway {
         const b = await this.body(req);
         return this.json(res, 200, await api.withdrawAsk(token, decodeURIComponent(withdrawMatch[1]!), { reason: b.reason, replaced: b.replaced }));
       }
+      // An attachment of a Status item (wiki features/task-status § Attachments): open a
+      // file (its copy saved when attached) or a page, for whoever reads the task; run a
+      // command, for whoever may run its review actions. The client names it by its
+      // target (a file) or index, never by a command, so only what the agent attached runs.
+      const attachmentMatch = p.match(/^\/api\/tasks\/([^/]+)\/(?:status|todos)\/([^/]+)\/attachment$/);
+      if (attachmentMatch) {
+        if (method !== 'POST') return this.json(res, 405, { error: 'POST /api/tasks/:id/status/:itemId/attachment {index | target}' });
+        const taskId = attachmentMatch[1]!;
+        const b = await this.body(req);
+        const { task, attachment } = await api.statusAttachment(token, taskId, decodeURIComponent(attachmentMatch[2]!), { index: b.index, target: b.target });
+        if (attachment.kind === 'open') {
+          const target = String(attachment.target ?? '');
+          const saved = attachment.artifact ? await store.getPromotedArtifact(attachment.artifact) : undefined;
+          if (attachment.artifact && (!saved || saved.taskId !== taskId)) return this.json(res, 404, { error: 'This file is no longer kept' });
+          return this.json(res, 200, await this.openActionAnswer(taskId, target, saved));
+        }
+        const runs = await this.authz.check(token, 'task:review:execute', { projectId: task.projectId, taskId });
+        if (!runs.ok) throw new CapabilityError(runs.reason ?? 'denied: task:review:execute');
+        const handle = worldHandleForView(task.lastView, taskId, await store.effectiveProjectConfig(task.projectId));
+        if (!handle) return this.json(res, 400, { error: 'no world for this task yet' });
+        const rec = await this.reviewActions.start({ taskId, world: handle, label: attachment.label, command: String(attachment.command ?? ''),
+          server: attachment.server, openUrls: attachment.openUrls });
+        return this.json(res, 200, { kind: 'run', procId: rec.procId, server: rec.server, openUrls: rec.openUrls });
+      }
       // A task's Status card (wiki features/task-status); /todos is the same, its name from before.
       const todosMatch = p.match(/^\/api\/tasks\/([^/]+)\/(?:status|todos)(?:\/([^/]+))?(\/dismiss)?$/);
       if (todosMatch) {
@@ -7900,15 +7958,18 @@ export class Gateway {
         try { return this.json(res, 200, await api.importTaskBranch(token, String(b.sourceTaskId ?? ''), Number.isInteger(attempt) ? { attempt } : {})); }
         catch (error) { return this.json(res, errorStatus(error, 409), { error: error instanceof Error ? error.message : String(error) }); }
       }
-      // A task's Notes (wiki features/long-running): its project wiki's tasks/<num>/notes, on the main wiki.
+      // A task's Notes (wiki features/long-running): its project wiki's tasks/<num>/notes (an agent called in: tasks/<num>/notes-agent-N), on the main wiki.
       const taskNotes = p.match(/^\/api\/tasks\/([^/]+)\/agent-notes$/);
       if (taskNotes && (method === 'GET' || method === 'PUT')) {
         const key = decodeURIComponent(taskNotes[1]!);
         try {
           res.setHeader('cache-control', 'private, no-store');
-          if (method === 'GET') return this.json(res, 200, await api.taskNotes(token, key));
+          // Whose page: ?agent=do|agent-N (absent: the caller's own, else the main agent's).
+          const agent = url.searchParams.get('agent') ?? undefined;
+          if (method === 'GET') return this.json(res, 200, await api.taskNotes(token, key, agent ? { agent } : {}));
           const b = await this.body(req);
           return this.json(res, 200, await api.saveTaskNotes(token, key, {
+            ...(agent ?? (typeof b.agent === 'string' ? b.agent : undefined) ? { agent: agent ?? b.agent } : {}),
             ...(typeof b.content === 'string' ? { content: b.content } : {}),
             ...(Array.isArray(b.edits) ? { edits: b.edits.map((edit: { old?: unknown; new?: unknown }) => ({ old: String(edit?.old ?? ''), new: String(edit?.new ?? '') })) } : {}),
             ...(typeof b.baseRevision === 'string' ? { baseRevision: b.baseRevision } : {}),
@@ -8265,28 +8326,9 @@ export class Gateway {
         const handle = worldHandleForView(view, taskId, task ? (await store.effectiveProjectConfig(task.projectId)) : undefined);
         if (action.kind === 'open') {
           const target = String(action.target ?? '');
-          if (/^https?:\/\//i.test(target)) return this.json(res, 200, { kind: 'open', url: target, external: true });
           if (!target) return this.json(res, 400, { error: 'open action has no target' });
-          // A signed URL, so the viewer can play, show or download it with
-          // no header (and nothing is fetched here); the type it will be served
-          // as decides how the viewer presents it.
-          const saved = await savedReviewArtifact(store, taskId, target);
-          const name = saved?.name ?? (path.posix.basename(target.replace(/\\/g, '/')) || 'artifact');
-          const mediaType = untrustedContentHeaders(saved?.mediaType
-            ?? ARTIFACT_MIME[path.extname(name).toLowerCase()] ?? 'application/octet-stream', name)['content-type']!;
-          // A saved file comes from the artifact edge when there is one: the
-          // nearest Cloudflare location reads it from the bucket, instead of
-          // every byte crossing this server (wiki features/review-artifacts).
-          const edge = saved && artifactEdge();
-          const headers = saved && untrustedContentHeaders(saved.mediaType, saved.name);
-          const signed = edge && saved && headers
-            ? `${edge.url}/${await signArtifactEdgeToken({ key: saved.objectKey, bytes: saved.bytes, sha256: saved.sha256,
-              type: headers['content-type']!, disposition: headers['content-disposition']!.startsWith('attachment') ? 'attachment' : 'inline',
-              csp: headers['content-security-policy']!, name: saved.name, expiresAt: Date.now() + ArtifactUrls.TTL_MS }, edge.key)}/${encodeURIComponent(name)}`
-            : `/api/artifact-content/${await this.artifactUrls.mint({ taskId, path: target,
-              ...(saved ? { artifact: saved.id } : {}) })}/${encodeURIComponent(name)}`;
-          return this.json(res, 200, { kind: 'open', url: signed, external: false, name, mediaType,
-            ...(saved ? { bytes: saved.bytes, artifact: saved.id } : {}) });
+          return this.json(res, 200, await this.openActionAnswer(taskId, target,
+            /^https?:\/\//i.test(target) ? undefined : await savedReviewArtifact(store, taskId, target)));
         }
         // kind: 'run'
         if (!action.command) return this.json(res, 400, { error: 'run action has no command' });
@@ -8335,13 +8377,15 @@ export class Gateway {
         try {
           access = this.deps.worldAccess ? await this.deps.worldAccess.open(taskId, handle) : undefined;
           const world = access?.world ?? await this.deps.worlds.open(handle);
-          const data = await world.readFileBuffer(worldWorkingRelativePath(handle, relPath));
-          if (data.length > MAX_REVIEW_ARTIFACT_BYTES) return this.json(res, 413, { error: 'artifact exceeds 100 MiB' });
+          const read = await world.readFileBuffer(worldWorkingRelativePath(handle, relPath));
+          if (read.length > MAX_REVIEW_ARTIFACT_BYTES) return this.json(res, 413, { error: 'artifact exceeds 100 MiB' });
           const id = newId('artifact');
           const name = String(b.name ?? path.basename(relPath)).slice(0, 240) || 'artifact';
           // The type is derived from the name, never taken from the request: a
           // caller-chosen `text/html` would be echoed back inline on this origin.
           const mediaType = ARTIFACT_MIME[path.extname(name).toLowerCase()] ?? 'application/octet-stream';
+          // An MP4/MOV is kept with its index first (src/store/mp4-faststart.ts).
+          const data = savedMediaBytes(read, mediaType);
           const objectKey = `artifacts/${project.organizationId}/${project.id}/${taskId}/${id}`;
           const managedStorage = (await store.listStorageLocations(project.organizationId)).find((location) => location.kind === 'managed');
           if (managedStorage) (await store.reserveStorageUpload(`artifact:${id}`, project.organizationId, managedStorage.id,
@@ -10564,6 +10608,7 @@ export class Gateway {
         const jobId = orgGeneration[2] ? decodeURIComponent(orgGeneration[2]) : undefined;
         const generation = await import('../agent/generation.js');
         const { ComputeCreditExhausted } = await import('../world/managed-compute.js');
+        const { GENERATION_REQUEST_MAX_BYTES } = await import('../domain/generation-limits.js');
         const deps = { store, broker: this.deps.broker, configHomes: this.deps.configHomes };
         const callerTaskId = authRecord.taskId && authRecord.taskId !== '*' ? authRecord.taskId : undefined;
         const callerTask = callerTaskId ? await store.getTask(callerTaskId) : undefined;
@@ -10571,7 +10616,9 @@ export class Gateway {
           ? { taskId: callerTask.id, projectId: callerTask.projectId } : undefined;
         try {
           if (!jobId && method === 'POST') {
-            const result = await generation.generate(deps, organizationId, generation.parseGenerationRequest(await this.body(req)), task);
+            // Reference images ride in the body as base64 (#1396), so it may be larger than other bodies.
+            const result = await generation.generate(deps, organizationId,
+              generation.parseGenerationRequest(await this.body(req, GENERATION_REQUEST_MAX_BYTES)), task);
             return this.json(res, result.jobId ? 202 : 200, result);
           }
           if (jobId && !orgGeneration[3] && method === 'GET')
@@ -10592,6 +10639,7 @@ export class Gateway {
           const message = error instanceof Error ? error.message : String(error);
           if (error instanceof ComputeCreditExhausted) return this.json(res, 402, { error: message });
           if (error instanceof generation.GenerationUnavailable) return this.json(res, 409, { error: message });
+          if (error instanceof AttachmentError) return this.json(res, 413, { error: `this request is larger than ${GENERATION_REQUEST_MAX_BYTES / 1024 / 1024} MiB: send fewer or smaller reference images, or https URLs to them` });
           if (error instanceof generation.GenerationRequestError) return this.json(res, error.status, { error: message });
           throw error;
         }
@@ -11842,10 +11890,9 @@ export class Gateway {
     ]);
     // tavya's included model, first: it runs on the compute credit, with no
     // login or key of the organization's own (wiki features/included-model).
-    const listed = included ? (await openCodeKeyModels(['openrouter']).catch(() => []))
-      .find((model) => model.id === `openrouter/${included.model}`) : undefined;
-    const includedEntry = included ? [{ id: `openrouter/${included.model}`,
-      displayName: `${listed?.displayName ?? included.model} · included`,
+    const listed = included ? await openCodeKeyModel(includedAgentModel(included)).catch(() => undefined) : undefined;
+    const includedEntry = included ? [{ id: includedAgentModel(included),
+      displayName: `${await includedModelName(included)} · included`,
       ...(listed?.effort ? { effort: listed.effort } : {}),
       description: 'Included: charged to your compute credit, no login needed' }] : [];
     const opencode = mergeModels([includedEntry, opencodeLogins, opencodeKeys]);
@@ -11964,7 +12011,10 @@ export class Gateway {
       // one the organization can't run gives way to the included model.
       const prof = (await this.defaultAgent(f.role, projectId, organizationId));
       const provider = spec.provider ?? prof?.provider ?? defaultProvider().provider;
-      const model = spec.model ?? prof?.model ?? defaultModel(provider);
+      // As a turn resolves it (applyAgentSpec): the Task default's model only on
+      // its own harness; another harness's own default (none: its login's).
+      const modelFor = (harness: string, own?: string) => own ?? (prof && prof.provider === harness ? prof.model : defaultModel(harness as Provider));
+      const model = modelFor(provider, spec.model);
       const effort = spec.effort ?? prof?.effort ?? defaultEffort(provider);
       const mcpConnections = spec.mcpConnections ?? prof?.mcpConnections;
       const agent = { ...(mcpConnections !== undefined ? { mcpConnections } : {}), provider, ...(model ? { model } : {}), ...(effort ? { effort } : {}), ...(spec.resumeFrom ? { resumeFrom: spec.resumeFrom } : {}) };
@@ -11978,7 +12028,7 @@ export class Gateway {
             layers: confirmLayersOf(Object.keys(spec).length ? spec : (f.default as any)).map((l) => {
               if (l.kind !== 'agent') return { kind: l.kind };
               const lprov = l.provider ?? prof?.provider ?? defaultProvider().provider;
-              const lmodel = l.model ?? prof?.model ?? defaultModel(lprov);
+              const lmodel = modelFor(lprov, l.model);
               const leffort = l.effort ?? prof?.effort ?? defaultEffort(lprov);
               return { ...l, ...(l.mcpConnections === undefined && prof?.mcpConnections !== undefined ? { mcpConnections: prof.mcpConnections } : {}), provider: lprov, ...(lmodel ? { model: lmodel } : {}), ...(leffort ? { effort: leffort } : {}) };
             }),
@@ -11990,7 +12040,7 @@ export class Gateway {
                 ...spec,
                 kind: 'agent',
                 provider: spec.provider ?? prof?.provider ?? defaultProvider().provider,
-                model: spec.model ?? prof?.model ?? defaultModel(spec.provider ?? prof?.provider ?? defaultProvider().provider),
+                model: modelFor(spec.provider ?? prof?.provider ?? defaultProvider().provider, spec.model),
                 effort: spec.effort ?? prof?.effort ?? defaultEffort(spec.provider ?? prof?.provider ?? defaultProvider().provider),
                 agentDefault: agent,
               }
@@ -12056,6 +12106,12 @@ export class Gateway {
       ? ((await this.deps.providerConnections?.managedConnections().catch(() => [])) ?? []).map((value) => value.provider) : [];
   }
 
+  /** The included model's name for a page that names it; a page waits at
+   * most a second on the model catalog (it is read once, then kept). */
+  private includedModelName(): Promise<string | undefined> {
+    return offeredIncludedModelName(this.deps.store, this.deps.broker, { timeoutMs: 1_000 }).catch(() => undefined);
+  }
+
   /** Everything the public pages are rendered from, for this request; the
    * policy document only for the policy page `pathname` names. */
   private async publicPageContext(req?: http.IncomingMessage, pathname = ''): Promise<PublicPageContext> {
@@ -12063,7 +12119,9 @@ export class Gateway {
     const launch = (await this.deps.paidLaunchSettings?.publicLaunchInfo(siteName)) ?? publicLaunchInfo(process.env, undefined, siteName);
     const slug = policySlugOf(pathname);
     const document = slug ? ((await this.deps.paidLaunchSettings?.policyDocument(slug, siteName)) ?? policyDocument(slug, process.env, undefined, siteName)) : undefined;
+    const includedModel = await this.includedModelName();
     return { staticDir: this.deps.staticDir, siteName, launch, managedCompute: await this.managedComputeProviders(),
+      ...(includedModel ? { includedModel } : {}),
       policy: (wanted) => (wanted === document?.slug ? document : undefined),
       origin: req ? this.publicUrl(req) : process.env.KARMAX_PUBLIC_URL?.replace(/\/$/, '') ?? '' };
   }
@@ -12143,7 +12201,7 @@ export class Gateway {
     }
     if (p === '/llms-full.txt') {
       const origin = req ? this.publicUrl(req) : '';
-      const body = llmsFullText(this.deps.staticDir, (await this.siteName), origin);
+      const body = llmsFullText(this.deps.staticDir, (await this.siteName), origin, await this.includedModelName());
       this.countCrawl(req, p);
       res.writeHead(200, { 'content-type': MIME['.txt']!, 'cache-control': 'no-cache', 'content-length': String(Buffer.byteLength(body)) });
       return void res.end(req?.method === 'HEAD' ? undefined : body);
@@ -12156,7 +12214,8 @@ export class Gateway {
     // A page's Markdown source (agents read it) points search engines at the page.
     const origin = req ? this.publicUrl(req) : '';
     // Only a listed page's: any other .md falls through to the file or the console.
-    const source = p.endsWith('.md') ? markdownSource(this.deps.staticDir, p, origin) : undefined;
+    const source = p.endsWith('.md') ? markdownSource(this.deps.staticDir, p,
+      { origin, includedModel: await this.includedModelName(), siteName: await this.siteName }) : undefined;
     if (source) {
       this.countCrawl(req, p);
       res.writeHead(200, { 'content-type': MIME['.md']!, 'cache-control': 'no-cache', 'content-length': String(Buffer.byteLength(source.body)),
@@ -13848,18 +13907,17 @@ export class Gateway {
     // Media the browser shows as itself; everything else is shown as text
     // (the page decides how to render it) unless it is binary.
     const media = extension === '.svg' ? 'image/svg+xml' : /^(?:image|video|audio)\/|^application\/pdf/.test(ARTIFACT_MIME[extension] ?? '') ? ARTIFACT_MIME[extension]! : undefined;
-    const range = /^bytes=(\d*)-(\d*)$/.exec(String(req.headers.range ?? ''));
-    let start = 0, end = file.size - 1;
-    if (range && file.size > 0 && (range[1] || range[2])) {
-      start = range[1] ? Number(range[1]) : Math.max(0, file.size - Number(range[2]));
-      end = range[1] && range[2] ? Math.min(Number(range[2]), file.size - 1) : file.size - 1;
-      if (start > end || start >= file.size) {
-        file.stop(); file.done.catch(() => {});
-        res.writeHead(416, { 'content-range': `bytes */${file.size}` }).end();
-        return;
-      }
+    // One range as the artifact routes read it: any satisfiable range is a 206,
+    // `bytes=0-` too (Safari and Chrome's media stack treat a 200 to a range as a
+    // server that cannot seek); none, several or junk is the whole file.
+    const range = file.size ? requestedRange(req.headers.range, file.size) : undefined;
+    if (range === null) {
+      file.stop(); file.done.catch(() => {});
+      res.writeHead(416, { 'content-range': `bytes */${file.size}`, 'accept-ranges': 'bytes' }).end();
+      return;
     }
-    const partial = start !== 0 || end !== file.size - 1;
+    const start = range?.start ?? 0, end = range?.end ?? file.size - 1;
+    const partial = range !== undefined;
     let headWritten = false;
     const writeHead = (head: Buffer) => {
       headWritten = true;

@@ -78,7 +78,7 @@ jobs:
       # Report every shard's failures, not just the first one's.
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
     services:
       postgres:
         image: postgres:16
@@ -496,4 +496,8 @@ jobs:
           COMPOSE_ENV_FILES: deploy/.turnkey.env
         run: |
           docker compose ps -a
+          # Caddy binds the runner's own ports (network_mode: host); name
+          # whatever else holds them when it cannot (2026-12-12: ":443:
+          # address already in use" on master and on PR #1240 alike).
+          sudo ss -ltnup '( sport = :80 or sport = :443 )' || true
           docker compose logs --no-color --tail=150

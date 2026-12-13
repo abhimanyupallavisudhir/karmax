@@ -42,6 +42,8 @@ function extractConst(name) {
     extractFn('accountWaitReason'),
     extractFn('waitDeadline'),
     extractFn('conversationPresence'),
+    ...['setupStep', 'setupEnded', 'setupCause', 'setupPhaseText', 'liveSetup', 'liveSetupText'].map(extractFn),
+    'var S = { taskEvents: [] };',
     extractFn('workingAgents'),
     extractFn('startingText'),
     // Stubbed: the real one walks the transcript list, which isn't what's under

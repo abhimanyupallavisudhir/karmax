@@ -1431,6 +1431,34 @@ a.git-repo-name:hover { color:var(--accent); }
 .todo-item.unseen .todo-text, .todo-ov-item.unseen .todo-ov-title { font-weight: 550; }
 .status-tag.updated { flex: none; padding: 0 5px; border-radius: 999px; background: var(--accent-weak); color: var(--accent); font-size: var(--fs-10); font-weight: 600; line-height: 1.6; }
 .status-note { flex: 0 1 auto; min-width: 0; max-width: 45%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink-3); font-size: var(--fs-11); line-height: 1.8; }
+/* An item's attachments (wiki features/task-status § Attachments): thumbnails and
+   small chips under its body; a paperclip with their count on its row. */
+.status-att { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.status-att-thumb { flex: none; padding: 0; border: 0; background: none; cursor: pointer; border-radius: 8px; }
+.status-att-media { position: relative; display: grid; place-items: center; width: 72px; height: 48px; overflow: hidden;
+  border: 1px solid var(--line); border-radius: 8px; background: var(--surface-2); transition: border-color .15s, box-shadow .15s; }
+.status-att-media > img, .status-att-media > video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+.status-att-media .review-tile-play { width: 22px; height: 22px; padding-left: 2px; font-size: 10px; }
+.status-att-thumb:hover .status-att-media, .status-att-thumb:focus-visible .status-att-media { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-weak); }
+.status-att-thumb:focus-visible { outline: none; }
+.status-att-chip { display: inline-flex; align-items: center; gap: 5px; max-width: 220px; height: 26px; padding: 0 9px 0 7px; border: 1px solid var(--line);
+  border-radius: 999px; background: var(--surface-2); color: var(--ink-2); font: inherit; font-size: var(--fs-12h); text-decoration: none; cursor: pointer; }
+.status-att-chip:hover, .status-att-chip:focus-visible { border-color: var(--accent); color: var(--ink); outline: none; }
+.status-att-icon { flex: none; color: var(--ink-3); line-height: 1; }
+.status-att-ext { font: 700 9px/1 var(--font-mono); letter-spacing: .04em; }
+.status-att-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.status-att-thumb:disabled, .status-att-chip:disabled { opacity: .6; cursor: progress; }
+.status-att .review-action-stop { height: 26px; }
+.status-att-out { margin: 0; max-height: 200px; }
+.status-att-clip { flex: none; display: inline-flex; align-items: center; gap: 1px; height: 18px; padding: 0 3px; border: 0; border-radius: var(--r-sm);
+  background: none; color: var(--ink-3); font: inherit; font-size: var(--fs-12); line-height: 1; cursor: pointer; }
+.status-att-clip svg { width: 13px; height: 13px; }
+.status-att-clip:hover, .status-att-clip:focus-visible { color: var(--accent); background: var(--accent-weak); outline: none; }
+.todo-item .status-att-clip { margin-top: 1px; }
+@media (max-width: 640px) {
+  .status-att-media { width: 84px; height: 56px; }
+  .status-att-chip { height: 32px; max-width: 100%; }
+}
 .status-seen-btn { flex: none; width: 18px; height: 18px; padding: 0; border: 0; border-radius: var(--r-sm); background: none; color: var(--ink-3); font-size: 12px; line-height: 1; opacity: 0; cursor: pointer; }
 .todo-item:hover .status-seen-btn, .todo-ov-item:hover .status-seen-btn, .status-seen-btn:focus-visible { opacity: 1; }
 .status-seen-btn:hover { color: var(--merged); background: var(--merged-weak); }
@@ -2113,6 +2141,36 @@ textarea.ask-input { resize: vertical; min-height: 4.5em; }
 .fold-body { display: flex; flex-direction: column; gap: 10px; margin: 6px 0 4px 19px; padding-left: 12px; border-left: 2px solid var(--line); }
 /* The work between answers reads a step down from them. */
 .ck-thread .fold-body { font-size: var(--fs-14); line-height: 1.55; }
+/* A task's setup (web/app.js setupGroupHtml): one line per run, its phases
+   inside; quiet when it went well, said plainly when it failed. */
+.setup-fold .fold-icon { color: var(--merged); }
+.setup-fold.failed .fold-icon, .setup-fold.warn .fold-icon { color: var(--danger); font-weight: 700; }
+.setup-fold.stopped .fold-icon, .setup-fold.interrupted .fold-icon { color: var(--ink-3); }
+.setup-fold.failed > .fold-head .fold-label { color: var(--danger); }
+.setup-fold .fold-preview code, .setup-phase code { font: var(--fs-12)/1.3 var(--font-mono); padding: 0 4px; border-radius: 4px; background: var(--surface-2); }
+.setup-fold .presence-dot { display: inline-block; background: var(--accent); animation: pulse 1.4s ease-in-out infinite; }
+.setup-fold > .fold-body { gap: 2px; }
+.setup-phase { display: flex; gap: 8px; width: min(92%, 760px); color: var(--ink-2); font-size: var(--fs-13); line-height: 1.5; }
+.setup-mark { width: 14px; flex: none; text-align: center; color: var(--merged); font-size: var(--fs-12); }
+.setup-phase.failed .setup-mark { color: var(--danger); font-weight: 700; }
+.setup-phase.stopped .setup-mark, .setup-phase.started .setup-mark, .setup-phase.updated .setup-mark { color: var(--ink-3); }
+.setup-phase-body { flex: 1; min-width: 0; }
+.setup-phase-head { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+.setup-what { flex: none; max-width: 60%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.setup-detail { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink-3); font-size: var(--fs-12); }
+.setup-phase.failed .setup-detail { color: var(--danger); }
+.setup-took { flex: none; margin-left: auto; color: var(--ink-3); font: var(--fs-11)/1.5 var(--font-ui); font-variant-numeric: tabular-nums; }
+.setup-fix-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 8px 0 2px 22px; font-size: var(--fs-13); }
+.setup-error { color: var(--ink-2); }
+.setup-fold .error-details { margin-left: 22px; }
+@media (max-width: 640px) {
+  /* A phone keeps a phase's detail, and a failure's cause, on a line of their own rather than cut to nothing. */
+  .setup-phase-head { flex-wrap: wrap; row-gap: 0; }
+  .setup-what { flex: 0 1 auto; max-width: calc(100% - 56px); }
+  .setup-detail { flex-basis: 100%; order: 3; white-space: normal; }
+  .setup-fold.failed > .fold-head, .setup-fold.warn > .fold-head { flex-wrap: wrap; row-gap: 2px; }
+  .setup-fold.failed > .fold-head .fold-preview, .setup-fold.warn > .fold-head .fold-preview { flex-basis: 100%; order: 3; padding-left: 28px; white-space: normal; }
+}
 /* Where a forked conversation branched off its source task: a rule naming it. */
 /* What a long conversation has not read yet: one quiet control at its top. */
 .conv-earlier { align-self: center; margin: 2px 0 6px; }
@@ -3690,13 +3748,14 @@ html[data-theme="dark"] .github-signin-btn:active,
 .triggers-block .tb-repeat input:not(.toggle) { width: auto; margin: 0; padding: 0; }
 /* On event: the type, then its conditions and what a repeat does. */
 .ev-trigger { display:flex; flex-direction:column; gap:6px; min-width:0; }
-.ev-trigger #ev-type, .ev-cond input, .ev-more #ev-key { padding:6px 9px; background:var(--surface); font-family:var(--mono, ui-monospace, monospace); font-size:var(--fs-12h); }
+.ev-trigger #ev-type, .ev-cond input, .ev-more #ev-key, .ev-more #ev-title { padding:6px 9px; background:var(--surface); font-family:var(--mono, ui-monospace, monospace); font-size:var(--fs-12h); }
 .ev-trigger #ev-type { max-width:320px; }
 .ev-cond { display:grid; grid-template-columns:minmax(0, 1.2fr) auto minmax(0, 1fr) auto; gap:6px; align-items:center; max-width:560px; }
 .ev-cond select, .ev-more select { padding:5px 8px; background:var(--surface); font-size:var(--fs-12h); }
 .ev-more { display:flex; flex-wrap:wrap; gap:6px; align-items:center; }
 .ev-more[hidden], .ev-more [hidden] { display:none; }
 .ev-more #ev-key { width:180px; }
+.ev-more #ev-title { flex:1 1 100%; max-width:560px; }
 .ev-more #ev-gate { flex:1 1 100%; min-height:44px; padding:6px 9px; background:var(--surface); font-size:var(--fs-12h); resize:vertical; }
 @media (max-width: 700px) {
   .triggers-block { grid-template-columns: minmax(0, 1fr); gap: 4px; }
@@ -4522,7 +4581,9 @@ a.avatar-decision-link:focus-visible { outline: 2px solid var(--accent); outline
    A desktop card shows every tool in the row, × last; a phone is a full-screen
    sheet with × first and the tools folded into ⋯ (.artifact-reader-more).
    Review documents use the same Markdown typography as conversation messages. */
-.artifact-reader { width: min(900px, calc(100vw - 32px)); max-height: calc(100dvh - 32px); padding: 0; color: var(--ink); }
+/* --reader-body: the most a shown file may take below the header. The box and what fills it share it:
+   a video 30 px taller than its clipping box lost its timeline (Chrome) or all its controls (Safari). */
+.artifact-reader { --reader-body: calc(100dvh - 120px); width: min(900px, calc(100vw - 32px)); max-height: calc(100dvh - 32px); padding: 0; color: var(--ink); }
 .artifact-reader::backdrop { background: rgba(0, 0, 0, .45); }
 .artifact-reader-header { position: relative; display: flex; align-items: center; gap: 2px; min-height: 52px; padding: 8px 10px 8px 20px; border-bottom: 1px solid var(--line); }
 .artifact-reader-header .icon-btn { flex: none; }
@@ -4557,13 +4618,17 @@ a.avatar-decision-link:focus-visible { outline: 2px solid var(--accent); outline
 .artifact-image, .artifact-video { width: fit-content; min-width: min(480px, calc(100vw - 32px)); max-width: calc(100vw - 32px); }
 .artifact-pdf, .artifact-page { width: min(1200px, calc(100vw - 32px)); }
 .artifact-image .artifact-reader-content, .artifact-video .artifact-reader-content,
-.artifact-audio .artifact-reader-content { display: grid; place-items: center; padding: 0; overflow: hidden; }
+.artifact-audio .artifact-reader-content { display: grid; place-items: center; max-height: var(--reader-body); padding: 0; overflow: hidden; }
 .artifact-video .artifact-reader-content { background: #000; }
-.artifact-reader-content > img, .artifact-reader-content > video { display: block; max-width: 100%; max-height: calc(100dvh - 120px); }
+.artifact-reader-content > img, .artifact-reader-content > video { display: block; max-width: 100%; max-height: var(--reader-body); }
+/* A video's box is the whole stage, its picture fitted inside: the native bar spans the card, and
+   shows wherever the pointer is on it. Boxed to its picture, a tall film in a wider card (a gallery's)
+   left the pointer on the black beside it, where a playing video hides its bar (#1419). */
+.artifact-reader-content > video { width: 100%; object-fit: contain; }
 .artifact-audio .artifact-reader-content { padding: 20px; }
 .artifact-reader-content > audio { width: 100%; }
-.artifact-pdf .artifact-reader-content, .artifact-page .artifact-reader-content { padding: 0; overflow: hidden; }
-.artifact-reader-content > iframe { display: block; width: 100%; height: calc(100dvh - 120px); border: 0; background: #fff; }
+.artifact-pdf .artifact-reader-content, .artifact-page .artifact-reader-content { max-height: var(--reader-body); padding: 0; overflow: hidden; }
+.artifact-reader-content > iframe { display: block; width: 100%; height: var(--reader-body); border: 0; background: #fff; }
 .artifact-reader-content > .artifact-error { margin: 0; padding: 20px; color: var(--ink); }
 /* A PDF where the browser shows none in a page: handed to the device's own viewer. */
 .artifact-reader-content > .artifact-handoff { display: grid; justify-items: center; align-content: center; gap: 14px; min-height: 260px; padding: 32px 20px; text-align: center; }
@@ -4604,7 +4669,7 @@ a.avatar-decision-link:focus-visible { outline: 2px solid var(--accent); outline
   /* The content takes the rest of the height. */
   .artifact-reader-content { position: relative; flex: 1; min-height: 0; max-height: none;
     padding: 16px max(16px, env(safe-area-inset-right, 0px)) calc(24px + env(safe-area-inset-bottom, 0px)) max(16px, env(safe-area-inset-left, 0px)); overscroll-behavior: contain; }
-  .artifact-reader:is(.artifact-image, .artifact-video, .artifact-pdf, .artifact-page) .artifact-reader-content { display: block; padding: 0 0 env(safe-area-inset-bottom, 0px); }
+  .artifact-reader:is(.artifact-image, .artifact-video, .artifact-pdf, .artifact-page) .artifact-reader-content { display: block; max-height: none; padding: 0 0 env(safe-area-inset-bottom, 0px); }
   .artifact-reader-content > :is(img, video) { position: absolute; inset: 0; margin: auto; max-width: 100%; max-height: 100%; }
   .artifact-reader-content > iframe { height: 100%; }
 }
@@ -4716,7 +4781,7 @@ html[data-theme="dark"] :is(.artifact-reader, .files-file), :root.dark :is(.arti
 html[data-theme="light"] :is(.artifact-reader, .files-file) { color-scheme: light; }
 
 /* The file viewer's card gives a PDF its height. */
-.artifact-reader-content > .pdf-host { height: calc(100dvh - 120px); }
+.artifact-reader-content > .pdf-host { height: var(--reader-body); }
 @media (max-width: 760px) { .pdf-controls .pdf-zoom { display: none; } }
 @media (max-width: 640px) {
   .pdf-view { --pdf-gutter: 8px; --pdf-gap: 8px; }
@@ -5272,6 +5337,9 @@ html[data-theme="light"] :is(.artifact-reader, .files-file) { color-scheme: ligh
 .mf-harness { display: inline-flex; align-items: center; gap: 5px; flex: none; color: var(--ink-2); font-size: var(--fs-11h); }
 .mf-harness::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--harness, var(--viz-other)); }
 .mf-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; font-weight: 550; color: var(--ink); }
+/* A model the agent runs without naming it (a default, its fork's source's): quieter. */
+.mf-name.mf-inferred { font-weight: 450; color: var(--ink-2); }
+.mf-from { flex: none; color: var(--ink-3); font-size: var(--fs-12h); }
 .mf-effort {
   flex: none; padding: 1px 7px; border-radius: 999px; background: var(--accent-weak);
   color: var(--ink-2); font-size: var(--fs-11); font-weight: 550;
@@ -5712,7 +5780,9 @@ pre.files-term-screen:focus { box-shadow: inset 0 0 0 2px var(--accent-weak); }
 .files-ln:hover { color: var(--ink); opacity: 1; }
 .files-lc { white-space: pre; padding-right: 24px; }
 .files-media { display: grid; place-items: center; padding: 20px; }
-.files-media video { max-width: 100%; max-height: 70vh; }
+.files-media video { max-width: 100%; max-height: min(70vh, max(200px, calc(100dvh - var(--files-above, 250px)))); }
+/* A video's bar shows without scrolling: what the page puts above it (header, path, file head) is left out. */
+@media (max-width: 640px) { .files-media video { --files-above: 300px; } }
 .files-media audio { width: min(520px, 100%); }
 .files-image { background-color: var(--surface-2); background-image: linear-gradient(45deg, var(--line) 25%, transparent 25%, transparent 75%, var(--line) 75%),
   linear-gradient(45deg, var(--line) 25%, transparent 25%, transparent 75%, var(--line) 75%); background-size: 16px 16px; background-position: 0 0, 8px 8px; }
@@ -6108,6 +6178,8 @@ a.att-ex:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; 
 .notes-card .notes-body { max-height: 320px; overflow: auto; font-size: var(--fs-13); padding-right: 4px; }
 .notes-card .notes-empty { font-size: var(--fs-12); color: var(--ink-3); }
 .notes-card .notes-mode-row { margin: 2px 0 6px; font-size: var(--fs-12); color: var(--ink-3); }
+.notes-card .notes-pages { margin: 0 0 6px; max-width: 100%; overflow-x: auto; }
+.notes-card .notes-pages button { padding: 2px 8px; white-space: nowrap; }
 .notes-card .notes-edit { width: 100%; font: inherit; font-size: var(--fs-13); resize: vertical; }
 .notes-card .notes-edit-actions { display: flex; justify-content: flex-end; gap: 6px; margin-top: 6px; }
 .notes-card .rail-h .tip { margin-left: 4px; color: var(--ink-3); cursor: help; }
@@ -6121,3 +6193,16 @@ a.att-ex:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; 
    (src/gateway/static-assets.ts consoleBuild); web/app.js compares it with its
    own as it starts. Last, so a stylesheet cut short lacks it too. */
 :root { --tavya-build: "__CONSOLE_BUILD__"; }
+
+/* The recipient chip (web/app.js syncRecipientChip): whom the message box
+   messages, as a mention on its first line; the text starts after it. */
+.recipient-chip {
+  position: absolute; z-index: 2; display: inline-flex; align-items: center; gap: 3px;
+  height: 22px; padding: 0 5px 0 7px; border: 0; border-radius: 6px; margin: 0;
+  font: 500 14px/1 var(--font-ui); white-space: nowrap; cursor: pointer;
+  color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+.recipient-chip:hover, .recipient-chip[aria-expanded="true"] { background: color-mix(in srgb, var(--accent) 20%, transparent); }
+.recipient-chip:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.recipient-chip:disabled { cursor: default; opacity: .55; }
+.recipient-chip .rc-caret { font-size: 10px; opacity: .7; }

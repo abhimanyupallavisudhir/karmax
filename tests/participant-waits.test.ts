@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, onTestFinished } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -71,8 +71,12 @@ describe('software-dev: called-in agents pause, wait and ask like the main agent
     const repo = await h.makeRepo('two-waits');
     const taskId = newId('task');
     // The main agent's own pause, as before: it starts a job and waits for it.
+    // Its job ends when the test releases it, not after a fixed sleep: on a
+    // slow runner Agent 1's whole turn outlasted an 8 s one (CI #4133).
+    const release = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'two-waits-')), 'release');
+    onTestFinished(() => fs.writeFileSync(release, ''));
     const handle = await start(taskId, input({ taskId, repo, title: 'TwoWaits', waitMinuteMs: 1000,
-      prompt: 'Work.\n@write a.txt :: x\n@namedjob build :: sleep 8\n@pause 60 :: last' }));
+      prompt: `Work.\n@write a.txt :: x\n@namedjob build :: until [ -e '${release}' ]; do sleep 0.2; done\n@pause 60 :: last` }));
     await expect.poll(async () => (await view(handle)).waitingFor?.kind, { timeout: 20_000 }).toBe('job');
     const mainTurns = said(await view(handle), 'do').length;
     await callAgentOne(handle);
@@ -93,6 +97,7 @@ describe('software-dev: called-in agents pause, wait and ask like the main agent
     expect(said(v, 'do')).toHaveLength(mainTurns);
     expect(v.waitingFor).toMatchObject({ kind: 'job', summary: 'build' });
     // Then the main agent's job: it is resumed with its own result, once.
+    fs.writeFileSync(release, '');
     await expect.poll(async () => (await view(handle)).stage, { timeout: 40_000 }).toBe('review');
     v = await view(handle);
     expect(said(v, 'do').length).toBeGreaterThan(mainTurns);
