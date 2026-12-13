@@ -182,7 +182,7 @@ export class FilesVersions {
       versions.push({ id: encode(token), at: entry.row.at, by: entry.row.actor, ...await labels.of(entry.row.actor).then((label) => label.actorLabel ? { byLabel: label.actorLabel } : {}),
         ...(actor && entry.row.actor === actor ? { mine: true as const } : {}), ...(entry.row.size !== undefined ? { size: entry.row.size } : {}),
         ...(entry.current ? { current: true as const } : {}), via: entry.row.via, version: entry.row.version,
-        path: this.deps.activity.filesPath(info, entry.row.path) });
+        path: this.deps.activity.filesPath(info, entry.path) });
     }
     return { versions, ...(!done ? { next: encode({ p: path, b: before, ...(holder ? { h: holder } : {}) } satisfies DataCursor) } : {}) };
   }
