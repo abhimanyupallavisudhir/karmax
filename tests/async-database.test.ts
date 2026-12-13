@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { DATABASE_MAX_PENDING } from '../src/store/async-sql.js';
 import { openSqlDatabase, type SqlDatabase } from '../src/store/sql.js';
 
 const targets = ['sqlite', ...(process.env.KARMAX_TEST_POSTGRES_URL ? ['postgres'] : [])];
@@ -68,7 +69,7 @@ for (const target of targets) describe(`async database ownership (${target})`, (
     let release!: () => void;
     const gate = new Promise<void>(resolve => { release = resolve; });
     const active = first.transaction(async () => gate);
-    const queued = Array.from({ length: 255 }, () => second.transaction(async () => {}));
+    const queued = Array.from({ length: DATABASE_MAX_PENDING - 1 }, () => second.transaction(async () => {}));
     try {
       await expect(second.transaction(async () => {})).rejects.toThrow('capacity exceeded');
     } finally { release(); }
