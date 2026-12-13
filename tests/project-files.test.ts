@@ -460,6 +460,31 @@ it('walks a folder’s history once per tree, keeps it in a bounded cache, and l
   expect(small.size).toBeLessThanOrEqual(6);
 });
 
+it('stops a walk on a scratch mirror at waitMs, answers with what it found, and keeps nothing', async () => {
+  const { GitTimes } = await import('../src/world/git-times.js');
+  // A slow git: one commit's names, then nothing for a long time.
+  const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'files-slow-git-'));
+  cleanups.push(() => fs.rmSync(bin, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(bin, 'git'), "#!/bin/sh\nprintf '\\001%s\\000\\n%s\\000' 1700000000 a.txt\nexec sleep 30\n", { mode: 0o755 });
+  const savedPath = process.env.PATH;
+  process.env.PATH = `${bin}${path.delimiter}${savedPath}`;
+  cleanups.push(() => { process.env.PATH = savedPath; });
+  const times = new GitTimes({ waitMs: 300, budgetMs: 1000 });
+  const started = Date.now();
+  const scratch = await times.of('repo', { mirror: bin }, 'HEAD', '', 'tree1', ['a.txt', 'b.txt']);
+  const waited = Date.now() - started;
+  expect(waited).toBeGreaterThanOrEqual(250);
+  expect(waited).toBeLessThan(1500);
+  // Final for this listing (the page does not ask again), partial, and not kept.
+  expect(scratch).toEqual({ times: new Map([['a.txt', 1_700_000_000_000]]), complete: true });
+  expect(times.size).toBe(0);
+  // A later listing — here on a persistent mirror — walks again, and goes on in the background.
+  const persistent = await times.of('repo', { mirror: bin, hold: async () => () => {} }, 'HEAD', '', 'tree1', ['a.txt', 'b.txt']);
+  expect(times.walks).toBe(2);
+  expect(persistent.complete).toBe(false);
+  expect(persistent.times.get('a.txt')).toBe(1_700_000_000_000);
+});
+
 it('dates data entries from their restic tree nodes, and a data mount by its version', async () => {
   const f = await fixture();
   const source = fs.mkdtempSync(path.join(os.tmpdir(), 'files-modified-data-'));
