@@ -280,8 +280,13 @@ describe('the Authorizer in the Task store', () => {
     // Switched off again, Task defaults stop naming it.
     const approving = async (on: boolean) => {
       await page.reload();
-      const box = page.locator('#tf-page:not([aria-busy]) .tf-judge-duties label', { hasText: 'Approves requests' }).locator('input');
-      await (on ? box.check() : box.uncheck());
+      const box = page.locator('#tf-page:not([aria-busy]) .tf-judge-duties label', { hasText: 'Approves requests' }).locator('input:not([aria-busy])');
+      // The form may render once more after it loads, detaching the box mid-click: set it until it holds.
+      await expect.poll(async () => {
+        await box.setChecked(on, { timeout: 2000 }).catch(() => undefined);
+        return box.isChecked({ timeout: 2000 }).catch(() => !on);
+      }, { timeout: 15_000 }).toBe(on);
+      await page.locator('#tf-page:not([aria-busy]) #tf-queue').focus();
       await page.keyboard.press('ControlOrMeta+Enter');
     };
     await approving(false);
