@@ -14,12 +14,18 @@
  * | issues, comments, labels, milestones | `github:issues:write` + read |
  * | pull requests, their reviews and comments | `github:pulls:write` + read |
  * | `PUT …/pulls/:n/merge` | `github:pulls:write`; the base branch as a push to it (never a default or target branch, except on a repository the task created) |
- * | releases (assets: `upload`) | `github:releases:write` + read |
+ * | `PUT …/pulls/:n/update-branch` | `github:pulls:write`; the head branch as a push to it (only in this repository) |
+ * | releases (assets: `upload`) | `github:releases:write` + write access; a `tag_name` as a push of `refs/tags/<tag>` |
  * | refs, contents | as a push of that ref |
+ * | git objects (blobs, trees, commits, tags) | write access or the task's own branches, as for a push |
  * | description, homepage, topics, features | `github:settings:write` (a repository the task created: its own) |
  * | default branch | a repository the task created |
  * | public, rename, archive, transfer, delete, collaborators | `github:admin`, always |
  * | `POST /orgs/:org/repos`, `/user/repos` | `repository:write` (a public one: `github:admin`) |
+ *
+ * A path must be canonical (`canonicalPath`): the path a route matched is the
+ * path GitHub routes, so no `//`, `.`/`..`, backslash or encoded `/`, `\`, `.`
+ * or `%` can make GitHub serve a route other than the one decided.
  *
  * Anything else is refused with the route named. Every refusal names the
  * capability for `request_permission`. Every call is a task event
@@ -54,18 +60,22 @@ export interface GithubRestDeps {
   emit?(event: { taskId: string; type: string; ts: number; payload: Record<string, unknown>; seq: number }): void;
 }
 
-type Kind = 'read' | 'issues' | 'pulls' | 'merge' | 'releases' | 'refs' | 'contents' | 'settings' | 'admin';
+type Kind = 'read' | 'issues' | 'pulls' | 'merge' | 'update-branch' | 'releases' | 'refs' | 'objects' | 'contents' | 'settings' | 'admin';
 
 const REPO = String.raw`\/repos\/([A-Za-z0-9-]+)\/([A-Za-z0-9._-]+)`;
 const ROUTES: Array<{ methods: string[]; path: RegExp; kind: Kind }> = [
   { methods: ['GET'], path: new RegExp(`^${REPO}(?:\\/.*)?$`), kind: 'read' },
-  { methods: ['PUT'], path: new RegExp(`^${REPO}\\/pulls\\/\\d+\\/merge$`), kind: 'merge' },
-  { methods: ['POST', 'PATCH', 'PUT', 'DELETE'], path: new RegExp(`^${REPO}\\/(?:issues|labels|milestones)(?:\\/.*)?$`), kind: 'issues' },
-  { methods: ['POST', 'PATCH', 'PUT', 'DELETE'], path: new RegExp(`^${REPO}\\/pulls(?:\\/.*)?$`), kind: 'pulls' },
-  { methods: ['POST', 'PATCH', 'DELETE'], path: new RegExp(`^${REPO}\\/releases(?:\\/.*)?$`), kind: 'releases' },
-  { methods: ['POST'], path: new RegExp(`^${REPO}\\/git\\/refs$`), kind: 'refs' },
-  { methods: ['PATCH', 'DELETE'], path: new RegExp(`^${REPO}\\/git\\/refs\\/(.+)$`), kind: 'refs' },
-  { methods: ['POST'], path: new RegExp(`^${REPO}\\/git\\/(?:blobs|trees|commits|tags)$`), kind: 'read' },
+  { methods: ['PUT'], path: new RegExp(String.raw`^${REPO}\/pulls\/\d+\/merge$`), kind: 'merge' },
+  { methods: ['PUT'], path: new RegExp(String.raw`^${REPO}\/pulls\/\d+\/update-branch$`), kind: 'update-branch' },
+  { methods: ['POST', 'PATCH', 'PUT', 'DELETE'], path: new RegExp(String.raw`^${REPO}\/(?:issues|labels|milestones)(?:\/.*)?$`), kind: 'issues' },
+  // Pull requests' own routes only: none of them moves a branch (merge and update-branch, above, do).
+  { methods: ['POST', 'PATCH', 'PUT', 'DELETE'], path: new RegExp(String.raw`^${REPO}\/pulls(?:\/\d+(?:\/(?:reviews(?:\/\d+(?:\/(?:events|dismissals))?)?`
+    + String.raw`|comments(?:\/\d+\/replies)?|requested_reviewers))?|\/comments\/\d+(?:\/reactions(?:\/\d+)?)?)?$`), kind: 'pulls' },
+  { methods: ['POST', 'PATCH', 'DELETE'], path: new RegExp(String.raw`^${REPO}\/releases(?:\/\d+(?:\/reactions(?:\/\d+)?)?|\/assets\/\d+|\/generate-notes)?$`),
+    kind: 'releases' },
+  { methods: ['POST'], path: new RegExp(String.raw`^${REPO}\/git\/refs$`), kind: 'refs' },
+  { methods: ['PATCH', 'DELETE'], path: new RegExp(String.raw`^${REPO}\/git\/refs\/(.+)$`), kind: 'refs' },
+  { methods: ['POST'], path: new RegExp(String.raw`^${REPO}\/git\/(?:blobs|trees|commits|tags)$`), kind: 'objects' },
   { methods: ['PUT', 'DELETE'], path: new RegExp(`^${REPO}\\/contents\\/(.+)$`), kind: 'contents' },
   { methods: ['PATCH'], path: new RegExp(`^${REPO}$`), kind: 'settings' },
   { methods: ['PUT'], path: new RegExp(`^${REPO}\\/topics$`), kind: 'settings' },
@@ -92,8 +102,7 @@ export class GithubRest {
     const caller = await this.deps.access.callerFor(token);
     if (!caller) throw new GithubToolError(401, 'tavya did not accept this token');
     const method = String(input.method ?? 'GET').toUpperCase();
-    const url = new URL(String(input.path ?? ''), 'https://api.github.com');
-    const path = url.pathname.replace(/\/+$/, '') || '/';
+    const { path, search } = canonicalPath(String(input.path ?? ''));
     if (!this.deps.app) throw new GithubToolError(503, 'this installation has no GitHub App');
     const created = /^\/(?:orgs\/([A-Za-z0-9-]+)|user)\/repos$/.exec(path);
     if (method === 'POST' && created) return this.createRepository(caller, created[1], input.body);
@@ -106,7 +115,7 @@ export class GithubRest {
     if (!repository) throw new GithubToolError(404, notReachable(`${owner}/${name}`));
     const reach = await this.deps.access.reach(caller, repository);
     const moved = await this.decide(caller, reach, repository, route.kind, method, path, input.body);
-    const answer = await this.deps.app.repositoryCall(repository, method, `${path}${url.search}`, input.body);
+    const answer = await this.deps.app.repositoryCall(repository, method, `${path}${search}`, input.body);
     await this.record(caller, repository, method, path, answer.status, route.kind !== 'read' || method !== 'GET' ? moved : undefined, route.kind);
     return { status: answer.status, body: trimmed(answer.body) };
   }
@@ -140,7 +149,43 @@ export class GithubRest {
         return [];
       case 'issues': readable(); await needs('github:issues:write', `Writing issues of ${slug}`); return [];
       case 'pulls': readable(); await needs('github:pulls:write', `Writing pull requests of ${slug}`); return [];
-      case 'releases': readable(); await needs('github:releases:write', `Publishing releases of ${slug}`); return [];
+      case 'releases': {
+        // A release creates or moves its tag, and replaces others' releases: a writer's, like a push.
+        if (!reach.write) throw new GithubToolError(403, askFor('Publishing releases of', slug, 'write'));
+        await needs('github:releases:write', `Publishing releases of ${slug}`);
+        const release = /\/releases(?:\/(\d+))?$/.exec(path);
+        if (!release || method === 'DELETE') return [];
+        // The tag it names, else (editing one, perhaps publishing a draft) the tag it has.
+        let tag = typeof fields.tag_name === 'string' ? fields.tag_name : undefined;
+        if (tag === undefined && release[1]) {
+          const known = await this.deps.app!.repositoryCall(repository, 'GET', `/repos/${slug}/releases/${release[1]}`);
+          const name = (known.body as { tag_name?: unknown } | undefined)?.tag_name;
+          if (known.status !== 200 || typeof name !== 'string' || !name)
+            throw new GithubToolError(known.status === 200 ? 502 : known.status, `GitHub has no release ${release[1]} in ${slug}`);
+          tag = name;
+        }
+        if (!tag) return [];
+        await ref(`refs/tags/${tag}`, 'tagging');
+        return [{ ref: `refs/tags/${tag}`, ...(typeof fields.target_commitish === 'string' ? { new: fields.target_commitish } : {}) }];
+      }
+      case 'objects':
+        // Objects land in the repository (served by SHA under its owner): only a pusher may write them, as through the gateway.
+        if (!reach.write && !reach.ownBranches) throw new GithubToolError(403, askFor('Writing objects to', slug, 'write'));
+        return [];
+      case 'update-branch': {
+        readable();
+        await needs('github:pulls:write', `Updating pull requests of ${slug}`);
+        const number = path.split('/').at(-2);
+        const pull = await this.deps.app!.repositoryCall(repository, 'GET', `/repos/${slug}/pulls/${number}`);
+        const head = (pull.body as { head?: { ref?: string; sha?: string; repo?: { full_name?: string } | null } } | undefined)?.head;
+        if (pull.status !== 200 || !head?.ref) throw new GithubToolError(pull.status === 200 ? 502 : pull.status, `GitHub has no pull request ${slug}#${number}`);
+        // It moves the head branch; one in another repository is not decided here.
+        if (head.repo?.full_name?.toLowerCase() !== slug.toLowerCase())
+          throw new GithubToolError(403, `updating ${slug}#${number}: its branch is in ${head.repo?.full_name ?? 'a deleted repository'}, `
+            + 'not this repository; update it with git there');
+        await ref(`refs/heads/${head.ref}`, 'updating');
+        return [{ ref: `refs/heads/${head.ref}`, ...(head.sha ? { old: head.sha } : {}) }];
+      }
       case 'merge': {
         readable();
         await needs('github:pulls:write', `Merging pull requests of ${slug}`);
@@ -227,7 +272,7 @@ export class GithubRest {
     const repository = await this.deps.access.repository(caller, owner, name);
     if (!repository) throw new GithubToolError(404, notReachable(`${owner}/${name}`));
     const reach = await this.deps.access.reach(caller, repository);
-    if (!reach.read) throw new GithubToolError(403, askFor('Reading', reach.slug, 'read'));
+    if (!reach.write) throw new GithubToolError(403, askFor('Publishing releases of', reach.slug, 'write'));
     if (!await this.deps.access.allows(caller, 'github:releases:write'))
       throw new GithubToolError(403, ask('github:releases:write', `Publishing releases of ${reach.slug}`));
     const answer = await this.deps.app.uploadReleaseAsset(repository, input.release, input.name, input.label, input.body, input.size,
@@ -249,6 +294,32 @@ export class GithubRest {
     const seq = await this.deps.store.appendEvent(event);
     this.deps.emit?.({ ...event, seq });
   }
+}
+
+const API_ORIGIN = 'https://api.github.com';
+
+/**
+ * The request's path as GitHub routes it, or a 400. A route is decided on this
+ * exact path and it is what reaches GitHub, so it must be its own
+ * normalization: no empty segment (`//`, which `URL` keeps but front ends may
+ * collapse), no `.`/`..`, no backslash or control character, and no encoded
+ * `/`, `\`, `.`, `%` or NUL. Percent-encoding anything else (a file name's
+ * space, a ref's UTF-8) stays allowed. One trailing `/` is dropped.
+ */
+export function canonicalPath(raw: string): { path: string; search: string } {
+  const text = (raw.startsWith(`${API_ORIGIN}/`) ? raw.slice(API_ORIGIN.length) : raw).split('#')[0]!;
+  const query = text.indexOf('?');
+  const written = query < 0 ? text : text.slice(0, query);
+  const path = written.length > 1 && written.endsWith('/') ? written.slice(0, -1) : written;
+  const refused = () => new GithubToolError(400, `${raw.slice(0, 200)} is not a canonical path: write it as GitHub routes it, `
+    + 'starting with /, with no empty, "." or ".." segment, no backslash, no percent-encoded "/", "\\", ".", "%" or NUL, and anything else outside a URL percent-encoded');
+  if (!path.startsWith('/') || /[\\\x00-\x20\x7f]/.test(path)) throw refused();
+  if (path !== '/' && path.slice(1).split('/').some((segment) => segment === '' || segment === '.' || segment === '..' || /%(?:2f|5c|2e|25|00)/i.test(segment)))
+    throw refused();
+  let url: URL;
+  try { url = new URL(text, API_ORIGIN); } catch { throw refused(); }
+  if (url.origin !== API_ORIGIN || url.pathname.replace(/(.)\/$/, '$1') !== path) throw refused();
+  return { path, search: url.search };
 }
 
 /** An answer an agent can read: long lists and bodies cut, saying so. */

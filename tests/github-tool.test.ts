@@ -39,7 +39,15 @@ async function firm(caps: string[] = ['project:read', 'task:git:publish', 'repos
   const app: GithubRestApp = {
     repositoryCall: async (_repository, method, requestPath, body) => {
       calls.push({ method, path: requestPath, ...(body !== undefined ? { body } : {}) });
-      if (/\/pulls\/\d+$/.test(requestPath)) return { status: 200, body: { number: 5, base: { ref: requestPath.includes('/own/') ? 'main' : 'main', sha: 'a'.repeat(40) } } };
+      const pull = /^\/repos\/([^/]+\/[^/]+)\/pulls\/(\d+)$/.exec(requestPath);
+      if (pull) {
+        const heads: Record<string, { ref: string; repo: { full_name: string } | null }> = {
+          8: { ref: `tavya/${task.id}`, repo: { full_name: pull[1]! } }, 9: { ref: 'tavya/task_other', repo: { full_name: pull[1]! } },
+          10: { ref: 'main', repo: { full_name: pull[1]! } }, 11: { ref: 'feature', repo: { full_name: 'stranger/app' } } };
+        return { status: 200, body: { number: Number(pull[2]), base: { ref: 'main', sha: 'a'.repeat(40) },
+          head: { sha: 'c'.repeat(40), ...(heads[pull[2]!] ?? { ref: 'feature', repo: { full_name: pull[1]! } }) } } };
+      }
+      if (requestPath.endsWith('/releases/4')) return { status: 200, body: { id: 4, tag_name: 'v4' } };
       if (requestPath.endsWith('/pulls/7')) return { status: 200, body: { base: { ref: 'feature' } } };
       if (requestPath === '/repos/acme/trunked') return { status: 200, body: { default_branch: 'trunk' } };
       return { status: method === 'POST' ? 201 : 200, body: { ok: true, items: method === 'GET' ? [1, 2] : undefined } };
@@ -68,15 +76,15 @@ async function firm(caps: string[] = ['project:read', 'task:git:publish', 'repos
 }
 
 describe('the github tool', () => {
-  it('reads, and writes issues, pull requests and releases of a repository the task can read, with the Developer capabilities', async () => {
+  it('reads, writes issues and pull requests of a repository the task can read, and releases of its own, with the Developer capabilities', async () => {
     const { rest, token, calls, store, task } = await firm();
     expect(await rest.call(token, { method: 'GET', path: '/repos/acme/app/issues?state=open' })).toMatchObject({ status: 200 });
     expect(await rest.call(token, { method: 'POST', path: '/repos/acme/app/issues', body: { title: 'Bug' } })).toMatchObject({ status: 201 });
     expect(await rest.call(token, { method: 'POST', path: '/repos/acme/app/pulls', body: { head: `tavya/${task.id}`, base: 'main', title: 'Fix' } }))
       .toMatchObject({ status: 201 });
-    expect(await rest.call(token, { method: 'POST', path: '/repos/acme/app/releases', body: { tag_name: 'v1' } })).toMatchObject({ status: 201 });
+    expect(await rest.call(token, { method: 'POST', path: '/repos/acme/own/releases', body: { tag_name: 'v1' } })).toMatchObject({ status: 201 });
     expect(calls.map((call) => `${call.method} ${call.path}`)).toEqual(['GET /repos/acme/app/issues?state=open', 'POST /repos/acme/app/issues',
-      'POST /repos/acme/app/pulls', 'POST /repos/acme/app/releases']);
+      'POST /repos/acme/app/pulls', 'POST /repos/acme/own/releases']);
     const audit = await store.auditRecentByActionPrefix('github.api', 10);
     expect(audit.map((row) => row.action)).toEqual(['github.api', 'github.api', 'github.api']);
     expect((await store.eventsSince(task.id, 0)).filter((event) => event.type === 'github.api')).toHaveLength(4);
@@ -139,6 +147,66 @@ describe('the github tool', () => {
       .toContain('could not learn acme/unrecorded\'s default branch');
   });
 
+  it('refuses a path that is not its own normalization, so the route decided is the route GitHub serves', async () => {
+    const { refused, calls } = await firm();
+    for (const path of ['/repos/acme/app/pulls/5//merge', '/repos/acme/app/pulls/5/%2E/merge', '/repos/acme/app/pulls/5/%2e%2e/5/merge',
+      '/repos/acme/app/pulls/5/./merge', '/repos/acme/app/issues/../pulls/5/merge', '/repos/acme/app/pulls/5\\merge',
+      '/repos/acme/app/pulls/5%2Fmerge', '/repos/acme/app/pulls/5/%252E/merge', '//repos/acme/app/pulls/5/merge', 'repos/acme/app/pulls/5/merge',
+      '/repos/acme/app/pulls/5/merge%00', '/repos/acme/app/contents//README.md', '/repos/acme/app/git/refs/heads%2Fmain'])
+      expect(await refused({ method: 'PUT', path, body: {} }), path).toMatch(/^400 .* is not a canonical path/);
+    // Not a pull request route at all (Rails-style suffixes and the like).
+    expect(await refused({ method: 'PUT', path: '/repos/acme/app/pulls/5/merge.json', body: {} })).toContain('is not one of the github tool\'s routes');
+    expect(calls).toEqual([]);
+    // Canonical paths with encoded characters are fine, as is GitHub's full URL and a trailing slash.
+    expect(await refused({ method: 'PUT', path: '/repos/acme/own/contents/docs/a%20b.md', body: { message: 'x', content: '' } })).toBe('allowed');
+    expect(await refused({ method: 'POST', path: 'https://api.github.com/repos/acme/app/issues/', body: { title: 'x' } })).toBe('allowed');
+    expect(calls.map((call) => `${call.method} ${call.path}`)).toEqual(['PUT /repos/acme/own/contents/docs/a%20b.md', 'POST /repos/acme/app/issues']);
+  });
+
+  it('publishes releases and writes git objects only where the task may push, deciding a release\'s tag as a push of it', async () => {
+    const { refused, calls, tokens, task, project, organization, connection, store } = await firm();
+    // Read reach (the project's repository) is not enough.
+    const ask = 'needs repository:write:acme/app: ask with request_permission(capabilities: ["repository:write:acme/app"])';
+    expect(await refused({ method: 'POST', path: '/repos/acme/app/releases', body: { tag_name: 'v1', target_commitish: 'main' } }))
+      .toBe(`403 Publishing releases of acme/app ${ask}.`);
+    expect(await refused({ method: 'PATCH', path: '/repos/acme/app/releases/4', body: { draft: false } })).toContain(ask);
+    expect(await refused({ method: 'DELETE', path: '/repos/acme/app/releases/4' })).toContain(ask);
+    expect(await refused({ method: 'DELETE', path: '/repos/acme/app/releases/assets/2' })).toContain(ask);
+    // Objects: a repository the task neither may push to nor publishes its branches in.
+    await store.upsertRepository({ organizationId: organization.id, provider: 'github', providerId: '31', owner: 'acme', name: 'public',
+      sshUrl: 'git@github.com:acme/public.git', defaultBranch: 'main', private: false, gitConnectionId: connection.id });
+    expect(await refused({ method: 'POST', path: '/repos/acme/public/git/blobs', body: { content: 'x' } }))
+      .toBe('403 Writing objects to acme/public needs repository:write:acme/public: ask with request_permission(capabilities: ["repository:write:acme/public"]).');
+    expect(await refused({ method: 'POST', path: '/repos/acme/public/git/commits', body: {} })).toContain('needs repository:write:acme/public');
+    // Its project's repository, where it pushes its own branches, and its own repository.
+    expect(await refused({ method: 'POST', path: '/repos/acme/app/git/blobs', body: { content: 'x' } })).toBe('allowed');
+    expect(await refused({ method: 'POST', path: '/repos/acme/own/git/trees', body: { tree: [] } })).toBe('allowed');
+    expect(calls.map((call) => `${call.method} ${call.path}`)).toEqual(['POST /repos/acme/app/git/blobs', 'POST /repos/acme/own/git/trees']);
+    // With repository:write: the tag named, else the release's own tag, is decided as a push.
+    const caps = ['project:read', 'github:releases:write', 'repository:write:acme/app'];
+    const writer = (await tokens.mint({ taskId: task.id, profileId: 'do', role: 'do', principal: 'user:owner', projectId: project.id, ceiling: caps, grantorCaps: caps })).token;
+    calls.length = 0;
+    expect(await refused({ method: 'POST', path: '/repos/acme/app/releases', body: { tag_name: 'v1', target_commitish: 'main' } }, writer)).toBe('allowed');
+    expect(await refused({ method: 'PATCH', path: '/repos/acme/app/releases/4', body: { draft: false } }, writer)).toBe('allowed');
+    expect(calls.map((call) => `${call.method} ${call.path}`)).toEqual(['POST /repos/acme/app/releases', 'GET /repos/acme/app/releases/4',
+      'PATCH /repos/acme/app/releases/4']);
+    const audit = await store.auditRecentByActionPrefix('github.api', 10);
+    expect(audit.map((row) => (row.detail as { refs?: unknown }).refs)).toEqual(expect.arrayContaining([[{ ref: 'refs/tags/v4' }],
+      [{ ref: 'refs/tags/v1', new: 'main' }]]));
+  });
+
+  it('updates a pull request\'s branch only as a push to it: never another task\'s, a landed one, or one in another repository', async () => {
+    const { refused, calls } = await firm();
+    expect(await refused({ method: 'PUT', path: '/repos/acme/app/pulls/8/update-branch', body: {} })).toBe('allowed');
+    expect(await refused({ method: 'PUT', path: '/repos/acme/app/pulls/9/update-branch', body: {} })).toBe('403 updating tavya/task_other: tavya/task_other is another task\'s branch');
+    expect(await refused({ method: 'PUT', path: '/repos/acme/app/pulls/10/update-branch', body: {} })).toContain('main of acme/app changes only through tavya\'s landing');
+    expect(await refused({ method: 'PUT', path: '/repos/acme/app/pulls/12/update-branch', body: {} }))
+      .toContain('needs repository:write:acme/app');
+    expect(await refused({ method: 'PUT', path: '/repos/acme/app/pulls/11/update-branch', body: {} }))
+      .toBe('403 updating acme/app#11: its branch is in stranger/app, not this repository; update it with git there');
+    expect(calls.filter((call) => call.method !== 'GET').map((call) => `${call.method} ${call.path}`)).toEqual(['PUT /repos/acme/app/pulls/8/update-branch']);
+  });
+
   it('creates a private repository through tavya, as the task\'s own; a public one needs github:admin', async () => {
     const { rest, token, made, store, task, connection, refused, tokens, project } = await firm(['project:read', 'repository:write', 'github:issues:write']);
     const created = await rest.call(token, { method: 'POST', path: '/orgs/acme/repos', body: { name: 'paper-code', description: 'Code' } });
@@ -155,12 +223,15 @@ describe('the github tool', () => {
   it('streams a release asset to GitHub, with github:releases:write', async () => {
     const { rest, token, tokens, task, project } = await firm();
     const body = Readable.from((function* () { for (let index = 0; index < 4; index++) yield Buffer.alloc(1 << 20, index); })());
-    expect(await rest.uploadReleaseAsset(token, { repository: 'acme/app', release: 3, name: 'data.tar', size: 4 << 20, body }))
+    expect(await rest.uploadReleaseAsset(token, { repository: 'acme/own', release: 3, name: 'data.tar', size: 4 << 20, body }))
       .toEqual({ status: 201, body: { release: 3, name: 'data.tar', size: 4 << 20, bytes: 4 << 20 } });
     const without = (await tokens.mint({ taskId: task.id, profileId: 'do', principal: 'user:owner', projectId: project.id, ceiling: ['project:read'], grantorCaps: ['project:read'] })).token;
-    await expect(rest.uploadReleaseAsset(without, { repository: 'acme/app', release: 3, name: 'x', size: 1, body: Readable.from([Buffer.from('x')]) }))
+    await expect(rest.uploadReleaseAsset(without, { repository: 'acme/own', release: 3, name: 'x', size: 1, body: Readable.from([Buffer.from('x')]) }))
       .rejects.toThrow('needs github:releases:write');
-    await expect(rest.uploadReleaseAsset(token, { repository: 'acme/app', release: 3, name: 'x', size: 3 * 1024 ** 3, body: Readable.from([]) }))
+    // A repository the task can only read: no asset, whatever it holds.
+    await expect(rest.uploadReleaseAsset(token, { repository: 'acme/app', release: 3, name: 'x', size: 1, body: Readable.from([Buffer.from('x')]) }))
+      .rejects.toThrow('Publishing releases of acme/app needs repository:write:acme/app: ask with request_permission(capabilities: ["repository:write:acme/app"])');
+    await expect(rest.uploadReleaseAsset(token, { repository: 'acme/own', release: 3, name: 'x', size: 3 * 1024 ** 3, body: Readable.from([]) }))
       .rejects.toThrow('at most 2 GiB');
   });
 });

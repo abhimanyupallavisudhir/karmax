@@ -13,7 +13,7 @@ import { EXPLANATIONS_ENABLED } from '../config/features.js';
 export const GITHUB_TOOL = 'GitHub\'s REST API for the organization\'s repositories, through tavya\'s GitHub App and your authorization: '
   + 'no connection, deploy key or token. Read anything (GET /repos/:owner/:name/…); issues, comments and labels (github:issues:write); '
   + 'pull requests, reviews, merge (github:pulls:write; merging into a default or target branch only on a repository this task created); '
-  + 'releases (github:releases:write; assets with upload); git refs and contents (as a push of that branch); description, homepage, topics '
+  + 'releases (github:releases:write, on a repository you may push to: one this task created or a repository:write grant; assets with upload); git refs and contents (as a push of that branch); description, homepage, topics '
   + '(github:settings:write); create a repository (POST /orgs/:org/repos or /user/repos, private by default: this task\'s own, any branch). '
   + 'Public visibility, renames, collaborators, transfer and delete always need github:admin. A refusal names the capability: ask with '
   + 'request_permission. Git itself (clone, fetch, push) works in your world directly. Actions have their own tools.';
