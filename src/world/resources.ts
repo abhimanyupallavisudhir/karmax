@@ -456,7 +456,6 @@ export class WorkspaceConflict extends Error {
 
 export { WorldNotRunningError };
 
-/** A data version too large to restore on the host to change a file of it. */
 interface PendingFileWrite {
   batch: FileEdit[];
   activity: { actor?: string; via?: FileActivityInput['via'] };
@@ -469,6 +468,7 @@ function partOfNode(node: { name: string; type: string }): string {
   return node.type === 'dir' && validPartName(node.name) && node.name !== ROOT_PART ? node.name : ROOT_PART;
 }
 
+/** A data version too large to restore on the host to change a file of it. */
 export class ResourceTooLargeError extends Error {
   constructor(name: string) { super(`${name} is too large to change here: change it in a task.`); }
 }
