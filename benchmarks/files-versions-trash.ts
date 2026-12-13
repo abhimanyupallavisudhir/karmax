@@ -103,7 +103,9 @@ async function partA(backend: string, store: Store) {
     layout: async () => ({ kind: 'branch', checkouts: [{ name: 'site', segments: ['site'], role: 'development', sshUrl: 'x', branch: 'main' }], mounts: [{ segments: [], id: attachment.id, name: 'Files', shape: 'directory' }] }),
   } as unknown as FilesActivity;
   const caller: FilesCaller = { principal: 'user:u0', access: async () => ({ read: true, data: true }), mayWrite: async () => true };
-  const service = new FilesVersions({ store, activity, files: {} as never, changes: () => ({}) as never });
+  const key = crypto.randomBytes(32);
+  const service = new FilesVersions({ store, activity, files: {} as never, changes: () => ({}) as never,
+    seal: async (purpose, message) => crypto.createHmac('sha256', key).update(`${purpose}\0${message}`).digest('base64url') });
   const first = await time(() => service.versions(caller, project.id, 'Finance/Q4 forecast.xlsx', { limit: 50 }));
   results.versionsFirstPage = { ms: first.ms, shown: first.value.versions.length };
   const all = await time(async () => {
@@ -130,7 +132,8 @@ async function partA(backend: string, store: Store) {
       actor: 'task:t1', via: 'task', changes: Array.from({ length: 100 }, (_, j) => ({ path: `old/${i}/file-${j}.md`, op: 'delete' as const, size: 1_000 })) });
   results.trashSetupSeconds = ms((performance.now() - start) / 1000);
   // As autovacuum would have by now: the planner sees the tables as they are.
-  await store.db.exec(backend === 'PostgreSQL' ? 'ANALYZE' : 'ANALYZE');
+  // As autovacuum would have by now (dead tuples of the setup's updates gone, statistics current).
+  await store.db.exec(backend === 'PostgreSQL' ? 'VACUUM ANALYZE' : 'ANALYZE');
   const places = { data: [attachment.id], git: ['site'] };
   const since = now - TRASH_MS;
   const firstTrash = await time(() => service.trash(caller, project.id, { limit: 50 }));
@@ -149,13 +152,20 @@ async function partA(backend: string, store: Store) {
   // Look up 100 items to restore; delete 1,000 forever; then the first page skips 10,000 deleted forever.
   const ids = (await trashRows(store.db, project.id, { places, since, limit: 500 })).rows.map((row) => row.id);
   results.trashCandidates100 = (await time(() => trashCandidates(store.db, project.id, ids.slice(0, 100)))).ms;
-  let batch = 0;
-  const forget = await time(async () => {
+  // Delete forever of 1,000 items, through the service (who may, the candidates, the records, the audit row), 10 rounds: 10,000 deleted forever.
+  const reads: number[] = [], forevers: number[] = [];
+  for (let round = 0; round < 10; round++) {
+    let at = performance.now();
     const page = await trashRows(store.db, project.id, { places, since, limit: 500 });
     const next = page.next ? await trashRows(store.db, project.id, { places, since, limit: 500, after: page.next }) : { rows: [] };
-    return leaveTrash(store.db, [...page.rows, ...next.rows].map((row) => ({ activityId: row.id, projectId: project.id, place: row.place, how: 'deleted' as const, at: now, actor: `user:b${batch++}` })));
-  }, 10);
-  results.deleteForever1000 = { ms: forget.ms, note: 'reads the 1,000 newest in Trash, then records them (10 rounds: 10,000 deleted forever)' };
+    reads.push(performance.now() - at);
+    at = performance.now();
+    const done = await service.deleteForever(caller, project.id, [...page.rows, ...next.rows].map((row) => row.id));
+    forevers.push(performance.now() - at);
+    if (done.deleted.length !== 1_000) throw new Error(`deleted ${done.deleted.length}`);
+  }
+  results.deleteForever1000 = { ms: ms(median(forevers)), readThem: ms(median(reads)), note: 'the service call alone; readThem: reading those 1,000 from Trash first (two pages of 500)' };
+  void leaveTrash;
   results.trashFirstPageAfter10000Forever = (await time(() => trashRows(store.db, project.id, { places, since, limit: 50 }))).ms;
   results.trashPlanAfter10000Forever = await plan(store, backend, trashSql, [project.id, since, 'site', attachment.id, 51]);
   const emptied = await time(() => emptyTrash(store.db, project.id, [attachment.id], now, 'user:u0', now), 1);

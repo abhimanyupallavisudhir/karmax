@@ -41,6 +41,7 @@ import { CHUNK_BYTES, chunkObjectKey, openCompressed, openDeterministic, openRan
   organizationKey, organizationKeyHandle, sha256 } from './chunk-store.js';
 import { REPOSITORY_ROUTE, RepositoryTokens, ResourceRepositoryServer, parseRepositoryName } from './resource-repository.js';
 import { EditRefused, nativeReads, type FileEdit } from './restic-native/index.js';
+import { trashExits } from '../store/file-trash.js';
 import { NativeWriteUnavailable } from './native-write.js';
 import { RESTIC_ENGINE, ROOT_PART, ResticResources, isParted, isPartsCapture, partsTotals, resticRef, storedRef, validPartName, type Parts, type PartsCapture,
   type ChangeSet, type Repository, type ResticCapture, type ResticPlace, type ResticProgress } from './restic-engine.js';
@@ -1201,7 +1202,42 @@ export class ProjectResourceService {
     }
   }
 
-  private async writeFileRound(attachmentId: string, round: PendingFileWrite[]): Promise<void> {
+  /**
+   * A Trash item brought back once, however often it is asked (a double-click,
+   * two tabs, an agent's retry): one already out of Trash answers where it
+   * landed (or "Not in Trash" when it was deleted forever) and is not grafted
+   * again; a second ask in the same round follows the first's answer. This
+   * queue serializes an attachment's writes on this server, so the check
+   * holds until the version is recorded.
+   */
+  private async oncePerTrashItem(round: PendingFileWrite[]): Promise<PendingFileWrite[]> {
+    const ids = round.flatMap((write) => write.restores ?? []);
+    if (!ids.length) return round;
+    const out = await trashExits(this.store.db, ids);
+    const leaders = new Map<string, PendingFileWrite>();
+    const kept: PendingFileWrite[] = [];
+    for (const write of round) {
+      const id = write.restores?.[0];
+      if (id === undefined) { kept.push(write); continue; }
+      const exit = out.get(id);
+      if (exit?.how === 'restored') { write.resolve({ revisionId: exit.version ?? '', changes: [{ path: exit.path ?? '', op: 'add' }] }); continue; }
+      if (exit) { write.reject(new EditRefused('Not in Trash.', 'missing')); continue; }
+      const leader = leaders.get(id);
+      if (leader) {
+        const [resolve, reject] = [leader.resolve, leader.reject];
+        leader.resolve = (value) => { resolve(value); write.resolve(value); };
+        leader.reject = (error) => { reject(error); write.reject(error); };
+        continue;
+      }
+      leaders.set(id, write);
+      kept.push(write);
+    }
+    return kept;
+  }
+
+  private async writeFileRound(attachmentId: string, asked: PendingFileWrite[]): Promise<void> {
+    const round = await this.oncePerTrashItem(asked);
+    if (!round.length) return;
     for (let attempt = 0; ; attempt++) {
       const attachment = await this.requiredAttachment(attachmentId);
       if (!isSnapshotDriver(attachment.driver)) throw new Error('only snapshot-backed resources hold files');
@@ -1236,7 +1272,9 @@ export class ProjectResourceService {
         : { snapshot: written.snapshot!, files: written.files, bytes: written.bytes, added: written.added };
       const fields = restic.revisionFields(capture, repository);
       const changes = written.results.flatMap((result) => result.ok ? changesOf(result.changes) : []);
-      const restores = written.results.flatMap((result, at) => result.ok ? round[at]!.restores ?? [] : []);
+      // Where each restored Trash item landed: its graft's own row comes last.
+      const restores = written.results.flatMap((result, at) => result.ok ? (round[at]!.restores ?? [])
+        .map((id) => ({ id, path: changesOf(result.changes).at(-1)?.path ?? '' })) : []);
       const activity = round[0]!.activity;
       let revision: ResourceRevision;
       try {

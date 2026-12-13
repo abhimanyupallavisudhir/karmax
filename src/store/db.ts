@@ -9098,8 +9098,8 @@ export class Store {
       ...(previousRevisionId ? { previousVersion: previousRevisionId } : {}), at: revision.createdAt, actor,
       via: activity.via ?? (actor.startsWith('task:') ? 'task' : 'files'), changes }));
     // What it restored from Trash leaves Trash with it (wiki planned/files-drive D4).
-    if (activity.restores?.length) (await leaveTrash(this.db, activity.restores.map((activityId) => ({ activityId, projectId: attachment.projectId,
-      place: attachment.id, how: 'restored' as const, version: revision.id, at: revision.createdAt, actor }))));
+    if (activity.restores?.length) (await leaveTrash(this.db, activity.restores.map((restored) => ({ activityId: restored.id, projectId: attachment.projectId,
+      place: attachment.id, how: 'restored' as const, version: revision.id, path: restored.path, at: revision.createdAt, actor }))));
   }
 
   /** Make a revision current if the current one is still `expectedRevisionId`; `activity`: what it changed, recorded with it (D2). */

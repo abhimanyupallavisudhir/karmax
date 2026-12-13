@@ -1,7 +1,8 @@
+import crypto from 'node:crypto';
 import type { Store } from '../store/db.js';
 import { fileHistoryAfter } from '../store/file-trash.js';
 import {
-  TRASH_MS, emptyTrash, existingRevisions, leaveTrash, returnToTrash, trashCandidates, trashRows, undoEmptyTrash, type TrashCursor,
+  TRASH_MS, emptyTrash, existingRevisions, leaveTrash, returnToTrash, trashCandidates, trashExits, trashRows, undoEmptyTrash, type TrashCursor,
 } from '../store/file-trash.js';
 import { activityActor, type FileActivityRow, type FileActivityVia } from '../domain/file-activity.js';
 import { FileAccessError, FileNotFoundError, splitPath, type OpenedFile, type ProjectFiles } from '../world/project-files.js';
@@ -119,6 +120,8 @@ export interface FilesVersionsDeps {
   changes: () => Pick<ProjectFileChanges, 'restoreInBranches'>;
   /** Commits a restore pushed, into the activity log (as Files' own commits). */
   recordCommits?: (projectId: string, commits: ReadonlyArray<{ repository: string; branch: string; commit: string }>, principal: string) => Promise<void>;
+  /** An HMAC of `message` under the server's own key (the vault-held key that signs artifact URLs), for `purpose`: what makes version ids unforgeable. */
+  seal: (purpose: string, message: string) => Promise<string>;
   now?: () => number;
 }
 
@@ -135,10 +138,10 @@ export class FilesVersions {
     const limit = Math.max(1, Math.min(200, Math.floor(options.limit ?? 50)));
     const { info, inside } = await this.deps.activity.readablePlace(caller, projectId, filesPath);
     if (info.kind === 'repository') return this.gitVersions(caller, projectId, info, filesPath, options.cursor, limit);
-    return this.dataVersions(caller, projectId, info, inside, options.cursor, limit);
+    return this.dataVersions(caller, projectId, info, inside, filesPath, options.cursor, limit);
   }
 
-  private async dataVersions(caller: FilesCaller, projectId: string, info: PlaceInfo, inside: string, cursor: string | undefined, limit: number)
+  private async dataVersions(caller: FilesCaller, projectId: string, info: PlaceInfo, inside: string, filesPath: string, cursor: string | undefined, limit: number)
     : Promise<{ versions: VersionView[]; next?: string }> {
     const db = this.deps.store.db;
     const at = decode<DataCursor>(cursor, (value) => value && typeof value.p === 'string' && typeof value.b === 'number');
@@ -179,7 +182,7 @@ export class FilesVersions {
       const holders = entry.holders.filter((id) => existing.has(id));
       if (!holders.length || !entry.row.contentId) continue;
       const token: VersionToken = { k: 'd', pl: info.place, r: holders.slice(0, 3), p: entry.path, c: entry.row.contentId };
-      versions.push({ id: encode(token), at: entry.row.at, by: entry.row.actor, ...await labels.of(entry.row.actor).then((label) => label.actorLabel ? { byLabel: label.actorLabel } : {}),
+      versions.push({ id: await this.mintId(projectId, info.place, filesPath, token), at: entry.row.at, by: entry.row.actor, ...await labels.of(entry.row.actor).then((label) => label.actorLabel ? { byLabel: label.actorLabel } : {}),
         ...(actor && entry.row.actor === actor ? { mine: true as const } : {}), ...(entry.row.size !== undefined ? { size: entry.row.size } : {}),
         ...(entry.current ? { current: true as const } : {}), via: entry.row.via, version: entry.row.version,
         path: this.deps.activity.filesPath(info, entry.path) });
@@ -191,12 +194,12 @@ export class FilesVersions {
     cursor: string | undefined, limit: number): Promise<{ versions: VersionView[]; next?: string }> {
     const skip = decode<{ s: number }>(cursor, (value) => value && Number.isInteger(value.s) && value.s >= 0)?.s ?? 0;
     const { commits, next } = await this.deps.files.gitHistory(projectId, filesPath, { skip, limit });
-    const versions = commits.map((commit, at): VersionView => {
+    const versions = await Promise.all(commits.map(async (commit, at): Promise<VersionView> => {
       const token: VersionToken = { k: 'g', pl: info.place, r: [commit.commit], p: commit.path, c: commit.blob! };
-      return { id: encode(token), at: commit.at, by: commit.email, byLabel: commit.author, ...(commit.size !== undefined ? { size: commit.size } : {}),
+      return { id: await this.mintId(projectId, info.place, filesPath, token), at: commit.at, by: commit.email, byLabel: commit.author, ...(commit.size !== undefined ? { size: commit.size } : {}),
         ...(skip === 0 && at === 0 ? { current: true as const } : {}), note: commit.subject, version: commit.commit,
         path: this.deps.activity.filesPath(info, commit.path) };
-    });
+    }));
     void caller;
     return { versions, ...(next !== undefined ? { next: encode({ s: next }) } : {}) };
   }
@@ -236,23 +239,45 @@ export class FilesVersions {
       const done = await this.deps.changes().restoreInBranches(projectId, [{ repository: info.place, commit: token.r[0]!, from: token.p, to: inside }], author,
         { mayCommit: async () => true });
       await this.deps.recordCommits?.(projectId, done.commits, caller.principal);
-      return { path: this.deps.activity.filesPath(info, done.landed[0]!), version: done.commits[0]?.commit ?? token.r[0]! };
+      const restored = { path: this.deps.activity.filesPath(info, done.landed[0]!), version: done.commits[0]?.commit ?? token.r[0]! };
+      await this.audit(caller, projectId, 'files.versions.restore', { place: info.place, path: restored.path, from: token.r[0], commit: restored.version });
+      return restored;
     }
     const resources = this.requireResources();
     let last: unknown;
     for (const revision of token.r) {
       const [result] = await resources.restoreFiles(info.place, [{ revisionId: revision, path: token.p, to: inside, expect: token.c }], { actor, via: 'files' });
-      if (result!.ok) return { path: this.deps.activity.filesPath(info, result!.path), version: result!.revisionId };
+      if (result!.ok) {
+        const restored = { path: this.deps.activity.filesPath(info, result!.path), version: result!.revisionId };
+        await this.audit(caller, projectId, 'files.versions.restore', { place: info.place, path: restored.path, from: revision, revisionId: restored.version });
+        return restored;
+      }
       last = result!.error;
       if (!(last instanceof EditRefused) || last.kind !== 'missing') break;
     }
     throw restoreError(last);
   }
 
+  /**
+   * A version's id: its token (where its bytes are, what they must be) and an
+   * HMAC under the server's key binding the project, the place and the Files
+   * path its list was asked for. Nothing in it can be changed (another path
+   * inside the place, another revision) or moved to another file: a path-scoped
+   * reader (a share) reads only what a list of a file they may read gave them.
+   */
+  private async mintId(projectId: string, place: string, filesPath: string, token: VersionToken): Promise<string> {
+    const body = encode(token);
+    return `${body}.${await this.deps.seal('files-version', idMessage(projectId, place, filesPath, body))}`;
+  }
+
   private async versionOf(caller: FilesCaller, projectId: string, filesPath: string, id: string) {
     const located = await this.deps.activity.readablePlace(caller, projectId, filesPath);
-    const token = decode<VersionToken>(id, validToken);
-    // A version of another place (or none) is not this file's: as if it were never kept.
+    const [body, mac, extra] = String(id).split('.');
+    // A forged, edited or another file's id: as if that version were never kept (404), whatever it names.
+    if (!body || !mac || extra !== undefined) throw gone();
+    const expected = await this.deps.seal('files-version', idMessage(projectId, located.info.place, filesPath, body));
+    if (mac.length !== expected.length || !crypto.timingSafeEqual(Buffer.from(mac), Buffer.from(expected))) throw gone();
+    const token = decode<VersionToken>(body, validToken);
     if (!token || token.pl !== located.info.place || (token.k === 'g') !== (located.info.kind === 'repository')) throw gone();
     return { ...located, token };
   }
@@ -304,7 +329,8 @@ export class FilesVersions {
   }
 
   /** The items the caller may change, still in Trash; the others' errors (an unreadable place reads as not in Trash). */
-  private async changeable(caller: FilesCaller, projectId: string, ids: readonly string[], verb: string) {
+  /** `restoring`: an item restored already goes on too (its restore answers where it landed: a retry succeeds). */
+  private async changeable(caller: FilesCaller, projectId: string, ids: readonly string[], verb: string, restoring = false) {
     if (!Array.isArray(ids) || !ids.length || ids.length > 1_000 || ids.some((id) => typeof id !== 'string')) throw new FileAccessError('ids must list 1 to 1,000 Trash items.');
     const places = await this.readablePlaces(caller, projectId);
     const candidates = new Map((await trashCandidates(this.deps.store.db, projectId, ids)).map((candidate) => [candidate.row.id, candidate]));
@@ -314,7 +340,8 @@ export class FilesVersions {
     for (const id of new Set(ids)) {
       const candidate = candidates.get(id);
       const info = candidate && places.get(candidate.row.place);
-      if (!candidate || !info || candidate.out || candidate.row.at < this.now() - TRASH_MS) { failed.push({ id, error: 'Not in Trash.' }); continue; }
+      const out = candidate?.out && !(restoring && candidate.out === 'restored');
+      if (!candidate || !info || out || candidate.row.at < this.now() - TRASH_MS) { failed.push({ id, error: 'Not in Trash.' }); continue; }
       const may = await (writable.get(info.place) ?? writable.set(info.place, caller.mayWrite(projectId, info)).get(info.place)!);
       if (!may) { failed.push({ id, error: refusal(info, verb).message }); continue; }
       ok.push({ row: candidate.row, info });
@@ -327,7 +354,7 @@ export class FilesVersions {
     : Promise<{ restored: TrashItemResult[]; failed: TrashItemResult[] }> {
     const actor = activityActor(caller.principal);
     if (!actor) throw new FileAccessError('Only people and tasks restore from Trash.');
-    const { ok, failed } = await this.changeable(caller, projectId, ids, 'Restoring');
+    const { ok, failed } = await this.changeable(caller, projectId, ids, 'Restoring', true);
     const restored: TrashItemResult[] = [];
     const byPlace = new Map<string, Array<{ row: FileActivityRow; info: PlaceInfo }>>();
     for (const item of ok) byPlace.set(item.info.place, [...byPlace.get(item.info.place) ?? [], item]);
@@ -343,21 +370,44 @@ export class FilesVersions {
         });
         continue;
       }
-      try {
-        const done = await this.deps.changes().restoreInBranches(projectId, items.map(({ row }) => ({ repository: info.place, commit: row.previousVersion ?? '',
-          from: row.path, to: row.path, free: true })), author, { mayCommit: async () => true });
-        const version = done.commits[0]?.commit;
-        // Git is outside the database: the records follow the push (as the log's own Git rows do).
-        await leaveTrash(this.deps.store.db, items.map(({ row }) => ({ activityId: row.id, projectId, place: info.place, how: 'restored' as const,
-          ...(version ? { version } : {}), at: this.now(), actor })));
-        await this.deps.recordCommits?.(projectId, done.commits, caller.principal);
-        items.forEach(({ row }, at) => restored.push({ id: row.id, path: this.deps.activity.filesPath(info, done.landed[at]!) }));
-      } catch (error) {
-        for (const { row } of items) failed.push({ id: row.id, error: restoreError(error).message });
-      }
+      // One restore of a repository at a time on this server, each checking Trash again first: an item asked twice
+      // (a double-click, two tabs, a retry) is pushed once, and the second ask answers where the first put it.
+      await this.oneAtATime(`${projectId}\n${info.place}`, async () => {
+        const exits = await trashExits(this.deps.store.db, items.map(({ row }) => row.id));
+        const pending = items.filter(({ row }) => {
+          const exit = exits.get(row.id);
+          if (!exit) return true;
+          if (exit.how === 'restored') restored.push({ id: row.id, path: this.deps.activity.filesPath(info, exit.path ?? row.path) });
+          else failed.push({ id: row.id, error: 'Not in Trash.' });
+          return false;
+        });
+        if (!pending.length) return;
+        try {
+          const done = await this.deps.changes().restoreInBranches(projectId, pending.map(({ row }) => ({ repository: info.place, commit: row.previousVersion ?? '',
+            from: row.path, to: row.path, free: true })), author, { mayCommit: async () => true });
+          const version = done.commits[0]?.commit;
+          // Git is outside the database: the records follow the push (as the log's own Git rows do).
+          await leaveTrash(this.deps.store.db, pending.map(({ row }, at) => ({ activityId: row.id, projectId, place: info.place, how: 'restored' as const,
+            ...(version ? { version } : {}), path: done.landed[at]!, at: this.now(), actor })));
+          await this.deps.recordCommits?.(projectId, done.commits, caller.principal);
+          pending.forEach(({ row }, at) => restored.push({ id: row.id, path: this.deps.activity.filesPath(info, done.landed[at]!) }));
+        } catch (error) {
+          for (const { row } of pending) failed.push({ id: row.id, error: restoreError(error).message });
+        }
+      });
     }
     if (restored.length) await this.audit(caller, projectId, 'files.trash.restore', { items: restored });
     return { restored, failed };
+  }
+
+  private readonly queues = new Map<string, Promise<void>>();
+  /** Runs `work` after every earlier one of `key` on this server. */
+  private async oneAtATime(key: string, work: () => Promise<void>): Promise<void> {
+    const earlier = this.queues.get(key) ?? Promise.resolve();
+    const mine = earlier.then(work, work);
+    const settled = mine.catch(() => {});
+    this.queues.set(key, settled);
+    try { await mine; } finally { if (this.queues.get(key) === settled) this.queues.delete(key); }
   }
 
   /** Delete forever: out of Trash now; the bytes go when their 30 days end (no older version is rewritten). Undo: `undelete`. */
@@ -415,6 +465,11 @@ export class FilesVersions {
   private async audit(caller: FilesCaller, projectId: string, action: string, detail: Record<string, unknown>): Promise<void> {
     await this.deps.store.appendAudit({ principalId: caller.principal, action, scopeKey: `project:${projectId}`, detail });
   }
+}
+
+/** What a version id's MAC covers: the project, the place, the Files path it was listed for (normalized), the token. */
+function idMessage(projectId: string, place: string, filesPath: string, body: string): string {
+  return [projectId, place, splitPath(filesPath).join('/'), body].join('\0');
 }
 
 function gone(): FileNotFoundError { return new FileNotFoundError('That version is no longer kept.'); }

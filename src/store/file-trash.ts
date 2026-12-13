@@ -26,7 +26,7 @@ import type { FileActivityRow } from '../domain/file-activity.js';
 export const FILE_TRASH_TABLES = `
   CREATE TABLE IF NOT EXISTS file_trash_exits (
     activityId TEXT PRIMARY KEY, projectId TEXT NOT NULL, place TEXT NOT NULL, how TEXT NOT NULL,
-    version TEXT, at INTEGER NOT NULL, actor TEXT NOT NULL
+    version TEXT, path TEXT, at INTEGER NOT NULL, actor TEXT NOT NULL
   );
   CREATE TABLE IF NOT EXISTS file_trash_emptied (
     projectId TEXT NOT NULL, place TEXT NOT NULL, upTo INTEGER NOT NULL, previousUpTo INTEGER,
@@ -119,19 +119,31 @@ export async function trashCandidates(db: SqlDatabase, projectId: string, ids: r
   });
 }
 
-export interface TrashExit { activityId: string; projectId: string; place: string; how: 'restored' | 'deleted'; version?: string; at: number; actor: string }
+/** `version` and `path`: a restored item's version (or commit) and where it landed inside its place. */
+export interface TrashExit { activityId: string; projectId: string; place: string; how: 'restored' | 'deleted'; version?: string; path?: string; at: number; actor: string }
 
 /** Take deletions out of Trash; one already out stays as it was. Returns how many left now. */
 export async function leaveTrash(db: SqlDatabase, exits: readonly TrashExit[]): Promise<number> {
   let written = 0;
   for (let at = 0; at < exits.length; at += 500) {
     const slice = exits.slice(at, at + 500);
-    const result = await db.prepare(`INSERT INTO file_trash_exits (activityId, projectId, place, how, version, at, actor)
-      VALUES ${slice.map(() => '(?, ?, ?, ?, ?, ?, ?)').join(', ')} ON CONFLICT (activityId) DO NOTHING`)
-      .run(...slice.flatMap((exit) => [exit.activityId, exit.projectId, exit.place, exit.how, exit.version ?? null, exit.at, exit.actor]));
+    const result = await db.prepare(`INSERT INTO file_trash_exits (activityId, projectId, place, how, version, path, at, actor)
+      VALUES ${slice.map(() => '(?, ?, ?, ?, ?, ?, ?, ?)').join(', ')} ON CONFLICT (activityId) DO NOTHING`)
+      .run(...slice.flatMap((exit) => [exit.activityId, exit.projectId, exit.place, exit.how, exit.version ?? null, exit.path ?? null, exit.at, exit.actor]));
     written += Number(result.changes ?? 0);
   }
   return written;
+}
+
+/** What took these deletions out of Trash, by id (a restore asked twice answers with the first one's landing). */
+export async function trashExits(db: SqlDatabase, activityIds: readonly string[]): Promise<Map<string, { how: 'restored' | 'deleted'; version?: string; path?: string }>> {
+  const unique = [...new Set(activityIds)].slice(0, 1_000);
+  const out = new Map<string, { how: 'restored' | 'deleted'; version?: string; path?: string }>();
+  if (!unique.length) return out;
+  for (const row of await db.prepare(`SELECT activityId, how, version, path FROM file_trash_exits WHERE activityId IN (${placeholders(unique)})`).all(...unique) as Row[])
+    out.set(String(row.activityId), { how: row.how === 'restored' ? 'restored' : 'deleted', ...(row.version ? { version: String(row.version) } : {}),
+      ...(row.path !== null && row.path !== undefined ? { path: String(row.path) } : {}) });
+  return out;
 }
 
 /** Undo Delete forever: those deletions are back in Trash (a restored one stays restored). Returns how many came back. */

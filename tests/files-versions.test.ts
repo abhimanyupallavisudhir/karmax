@@ -98,7 +98,7 @@ describe.each(databases)('Versions and Trash through Files ($name)', ({ url }) =
     // Versions tavya no longer keeps (retention deleted them) are not listed, and can't be read or restored.
     const oldest = renamed[3];
     const kept = (await f.store.listResourceRevisions(f.data.id)).map((revision) => revision.id);
-    const holders = JSON.parse(Buffer.from(oldest.id, 'base64url').toString()).r as string[];
+    const holders = JSON.parse(Buffer.from(oldest.id.split('.')[0], 'base64url').toString()).r as string[];
     for (const id of holders) await f.store.db.prepare('DELETE FROM resource_revisions WHERE id = ?').run(id);
     expect(kept.length).toBeGreaterThan(holders.length);
     const pruned = (await f.versions(f.maintainer, 'site/data/raw/renamed.txt')).body.versions;
@@ -114,6 +114,20 @@ describe.each(databases)('Versions and Trash through Files ($name)', ({ url }) =
     // A version id of another file's place, or made up: as if never kept.
     expect((await f.raw(f.maintainer, 'site/README.md', renamed[1].id)).status).toBe(404);
     expect((await f.raw(f.maintainer, 'site/data/raw/renamed.txt', 'bm90IGEgdG9rZW4')).status).toBe(404);
+    // Ids are signed: one edited to name another path of the place, or one listed for another file of it, is refused (404), read or restore.
+    const [body, mac] = renamed[1].id.split('.');
+    const token = JSON.parse(Buffer.from(body, 'base64url').toString());
+    const edited = `${Buffer.from(JSON.stringify({ ...token, p: 'pages/b.csv' })).toString('base64url')}.${mac}`;
+    expect((await f.raw(f.maintainer, 'site/data/raw/renamed.txt', edited)).status).toBe(404);
+    expect((await f.call('POST', '/files/versions/restore', f.maintainer, { path: 'site/data/raw/renamed.txt', id: edited })).status).toBe(404);
+    await f.write(f.maintainer, 'site/data/raw/pages/b.csv', 'b,c\n');
+    const other = (await f.versions(f.maintainer, 'site/data/raw/pages/b.csv')).body.versions[0];
+    expect((await f.raw(f.maintainer, 'site/data/raw/pages/b.csv', other.id)).body).toBe('b,c\n');
+    expect((await f.raw(f.maintainer, 'site/data/raw/renamed.txt', other.id)).status).toBe(404);
+    expect((await f.call('POST', '/files/versions/restore', f.maintainer, { path: 'site/data/raw/renamed.txt', id: other.id })).status).toBe(404);
+    // Restoring a version is audited.
+    expect((await f.store.auditRecentByActionPrefix('files.versions.restore')).map((entry: any) => entry.detail?.path ?? JSON.parse(entry.detail ?? '{}').path))
+      .toContain(file);
   }, 180_000);
 
   it('keeps a deleted folder as one Trash item and restores it whole; a taken name gets "(restored)"; Delete forever and Empty are undone by their records', async () => {
@@ -145,8 +159,17 @@ describe.each(databases)('Versions and Trash through Files ($name)', ({ url }) =
     expect(await f.text('site/data/raw/pages/a.txt')).toBe('alpha\n');
     expect(await f.text('site/data/raw/pages/b.csv')).toBe('x,y\n1,2\n');
     expect((await f.trash(f.maintainer)).body.items.map((item: any) => item.name)).toEqual(['big.bin']);
-    // Restoring it again: it is not in Trash any more.
-    expect((await f.call('POST', '/files/trash/restore', f.maintainer, { ids: [pages.id] })).body.failed).toEqual([{ id: pages.id, error: 'Not in Trash.' }]);
+    // Restoring it again (a retry): answered where it landed, nothing written again.
+    const versionNow = (await f.store.getResourceAttachment(f.data.id))!.currentRevisionId;
+    expect((await f.call('POST', '/files/trash/restore', f.maintainer, { ids: [pages.id] })).body).toEqual({ restored: [{ id: pages.id, path: 'site/data/raw/pages' }], failed: [] });
+    expect((await f.store.getResourceAttachment(f.data.id))!.currentRevisionId).toBe(versionNow);
+
+    // Asked twice at once (a double-click, two tabs): one item comes back; both answers say where.
+    expect((await f.change(f.maintainer, [{ op: 'delete', path: 'site/data/raw/pages/b.csv' }])).status).toBe(200);
+    const [twice] = (await f.trash(f.maintainer)).body.items.filter((item: any) => item.name === 'b.csv');
+    const both = await Promise.all([1, 2].map(() => f.call('POST', '/files/trash/restore', f.maintainer, { ids: [twice.id] })));
+    expect(both.map((answer) => answer.body)).toEqual([1, 2].map(() => ({ restored: [{ id: twice.id, path: 'site/data/raw/pages/b.csv' }], failed: [] })));
+    expect((await (await f.get('site/data/raw/pages', f.maintainer)).json()).entries.map((entry: any) => entry.name).sort()).toEqual(['a.txt', 'b.csv']);
 
     // Its name taken meanwhile: put beside it, "(restored)".
     await f.write(f.maintainer, 'site/data/raw/big.bin', 'a new file\n');
@@ -182,6 +205,51 @@ describe.each(databases)('Versions and Trash through Files ($name)', ({ url }) =
     expect((await f.call('POST', '/files/trash/restore', f.maintainer, { ids: [a.id] })).body.failed[0].error).toMatch(/no longer kept|Not in Trash/);
   }, 180_000);
 
+  it('restores versions and Trash items of a resource kept in parts (deep inside a part, a whole part); restic checks it and reads are byte for byte', async () => {
+    const f = await fixture(url);
+    await f.store.updateResourceAttachment(f.data.id, { onDemand: true });
+    const deep = 'site/data/raw/photos/2026/trip/a.txt';
+    await f.write(f.maintainer, deep, 'first\n');
+    await f.write(f.maintainer, deep, 'second, longer\n');
+    await f.write(f.maintainer, 'site/data/raw/photos/2026/trip/b.txt', 'bee\n');
+    const parts = () => f.store.getResourceAttachment(f.data.id).then(async (attachment) => Object.keys(JSON.parse((await f.store.getResourceRevision(attachment!.currentRevisionId!))!.sealedRef).parts ?? {}).sort());
+    expect(await parts()).toEqual(['.', 'pages', 'photos']);
+    // A version deep inside a part.
+    const listed = (await f.versions(f.maintainer, deep)).body.versions;
+    expect(listed.map((version: any) => version.size)).toEqual([15, 6]);
+    expect((await f.call('POST', '/files/versions/restore', f.maintainer, { path: deep, id: listed[1].id })).status).toBe(200);
+    expect(await f.text(deep)).toBe('first\n');
+    // Trash: a file deep inside a part, a whole part (top-level folder), and a file of the root part (random bytes).
+    expect((await f.change(f.maintainer, [{ op: 'delete', path: 'site/data/raw/photos/2026/trip/b.txt' }])).status).toBe(200);
+    expect((await f.change(f.maintainer, [{ op: 'delete', path: 'site/data/raw/pages' }])).status).toBe(200);
+    expect((await f.change(f.maintainer, [{ op: 'delete', path: 'site/data/raw/big.bin' }])).status).toBe(200);
+    // big.bin was the root part's one file: that part went with it.
+    expect(await parts()).toEqual(['photos']);
+    const items = (await f.trash(f.maintainer)).body.items;
+    expect(items.map((item: any) => item.name).sort()).toEqual(['b.txt', 'big.bin', 'pages']);
+    const back = await f.call('POST', '/files/trash/restore', f.maintainer, { ids: items.map((item: any) => item.id) });
+    expect(back.body.failed, JSON.stringify(back.body)).toEqual([]);
+    expect(await parts()).toEqual(['.', 'pages', 'photos']);
+    expect(await f.text('site/data/raw/photos/2026/trip/b.txt')).toBe('bee\n');
+    expect(await f.text('site/data/raw/pages/a.txt')).toBe('alpha\n');
+    expect(await f.text('site/data/raw/pages/b.csv')).toBe('x,y\n1,2\n');
+    const big = Buffer.from(await (await f.get('site/data/raw/big.bin', f.maintainer, true)).arrayBuffer());
+    expect(big.equals(f.corpus.find((entry) => entry.path === 'big.bin')!.data as Buffer)).toBe(true);
+    // One Trash item asked twice in one round of the write queue: grafted once, both asks answered with its landing.
+    expect((await f.change(f.maintainer, [{ op: 'delete', path: 'site/data/raw/pages/a.txt' }])).status).toBe(200);
+    const [a] = (await f.trash(f.maintainer)).body.items;
+    const row = await f.store.db.prepare('SELECT previousVersion FROM file_activity WHERE id = ?').get(a.id) as { previousVersion: string };
+    const item = { revisionId: row.previousVersion, path: 'pages/a.txt', to: 'pages/a.txt', free: true, restores: a.id };
+    const twice = await f.resources.restoreFiles(f.data.id, [item, item], { actor: 'user:alice', via: 'files' });
+    expect(twice.map((result) => result.ok && result.path)).toEqual(['pages/a.txt', 'pages/a.txt']);
+    expect((await (await f.get('site/data/raw/pages', f.maintainer)).json()).entries.map((entry: any) => entry.name).sort()).toEqual(['a.txt', 'b.csv']);
+    // restic itself: every pack read and verified.
+    const repository = await f.resources.restic.current((await f.store.getResourceAttachment(f.data.id))!);
+    const check = await (f.resources.restic as any).onHost(repository, 'read', false, ['check', '--read-data', '--no-lock'], { key: 'host' });
+    expect(check.code, `${check.stdout}\n${check.stderr}`).toBe(0);
+    expect(check.stdout).toMatch(/no errors were found/);
+  }, 180_000);
+
   it('lists a Git file\'s commits, reads and restores one, and restores a deleted Git folder from the commit before', async () => {
     const f = await fixture(url);
     await f.write(f.developer, 'site/docs/guide.md', '## Guide\n\nMore.\n');
@@ -198,13 +266,23 @@ describe.each(databases)('Versions and Trash through Files ($name)', ({ url }) =
     expect(sh(f.bare, 'show', 'main:docs/guide.md')).toBe('## Guide\n');
     expect(sh(f.bare, 'log', '-1', '--format=%s', 'main').trim()).toBe('Restore guide.md');
     expect((await f.call('POST', '/files/versions/restore', f.viewer, { path: 'site/docs/guide.md', id: old.id })).status).toBe(403);
+    // Signed: another file's path, or an edited path, is refused.
+    expect((await f.raw(f.developer, 'site/README.md', old.id)).status).toBe(404);
+    const [gitBody, gitMac] = old.id.split('.');
+    const gitEdited = `${Buffer.from(JSON.stringify({ ...JSON.parse(Buffer.from(gitBody, 'base64url').toString()), p: 'README.md' })).toString('base64url')}.${gitMac}`;
+    expect((await f.raw(f.developer, 'site/docs/guide.md', gitEdited)).status).toBe(404);
+    expect((await f.store.auditRecentByActionPrefix('files.versions.restore')).length).toBe(1);
 
     // A folder deleted in Files: one Trash item, restored from the commit before, every file with it.
     expect((await f.change(f.developer, [{ op: 'delete', path: 'site/src' }])).status).toBe(200);
     const items = (await f.trash(f.developer)).body.items;
     expect(items.map((item: any) => [item.name, item.kind, item.git ?? false, item.mayChange])).toEqual([['src', 'folder', true, true]]);
-    const back = await f.call('POST', '/files/trash/restore', f.developer, { ids: [items[0].id] });
-    expect(back.body, JSON.stringify(back.body)).toEqual({ restored: [{ id: items[0].id, path: 'site/src' }], failed: [] });
+    // Asked twice at once: one commit brings it back; both answers say where.
+    const tip = sh(f.bare, 'rev-parse', 'main').trim();
+    const answers = await Promise.all([1, 2].map(() => f.call('POST', '/files/trash/restore', f.developer, { ids: [items[0].id] })));
+    for (const back of answers) expect(back.body, JSON.stringify(back.body)).toEqual({ restored: [{ id: items[0].id, path: 'site/src' }], failed: [] });
+    expect(sh(f.bare, 'rev-list', '--count', `${tip}..main`).trim()).toBe('1');
+    expect(sh(f.bare, 'ls-tree', '--name-only', 'main').split('\n')).not.toContain('src (restored)');
     expect(sh(f.bare, 'show', 'main:src/weird name #1.txt')).toBe('spaces and a hash\n');
     expect(sh(f.bare, 'show', 'main:src/app.ts')).toBe('export const answer = 42;\n');
     expect((await f.trash(f.developer)).body.items).toEqual([]);

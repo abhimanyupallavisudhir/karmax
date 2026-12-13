@@ -67,10 +67,10 @@ describe.each(storeBackends)('file trash store ($name)', ({ name, open }) => {
     // Restored: out of Trash in the transaction of the version that restores it; a failed swap restores nothing.
     const trip = listed.rows.find((row) => row.path === 'trip'), a = listed.rows.find((row) => row.path === 'a.jpg');
     await expect(store.saveAndPromoteResourceRevision(revision(v1.id), v1.id,
-      { actor: 'user:owner', changes: [{ path: 'trip', op: 'add', kind: 'folder' }], restores: [trip!.id] })).rejects.toThrow(/baseline changed/);
+      { actor: 'user:owner', changes: [{ path: 'trip', op: 'add', kind: 'folder' }], restores: [{ id: trip!.id, path: 'trip' }] })).rejects.toThrow(/baseline changed/);
     expect((await trashRows(store.db, project.id, { places, since: 0, limit: 10 })).rows.length).toBe(2);
     const v3 = await store.saveAndPromoteResourceRevision(revision(v2.id), v2.id,
-      { actor: 'user:owner', changes: [{ path: 'trip', op: 'add', kind: 'folder' }], restores: [trip!.id] });
+      { actor: 'user:owner', changes: [{ path: 'trip', op: 'add', kind: 'folder' }], restores: [{ id: trip!.id, path: 'trip' }] });
     expect((await trashRows(store.db, project.id, { places, since: 0, limit: 10 })).rows.map((row) => row.path)).toEqual(['a.jpg']);
     expect((await trashCandidates(store.db, project.id, [trip!.id, a!.id])).map((one) => [one.row.path, one.out ?? 'in']).sort())
       .toEqual([['a.jpg', 'in'], ['trip', 'restored']]);

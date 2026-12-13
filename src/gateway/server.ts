@@ -13744,7 +13744,8 @@ export class Gateway {
   private filesVersions(): FilesVersions {
     return this.filesVersionsService ??= new FilesVersions({ store: this.deps.store, activity: this.filesActivity(), files: this.projectFiles(),
       ...(this.deps.resources ? { resources: this.deps.resources } : {}), changes: () => this.fileChanges(),
-      recordCommits: (projectId, commits, principal) => this.recordFilesCommits(projectId, commits, activityActor(principal), 'files') });
+      recordCommits: (projectId, commits, principal) => this.recordFilesCommits(projectId, commits, activityActor(principal), 'files'),
+      seal: (purpose, message) => this.artifactUrls.seal(purpose, message) });
   }
 
   /** What a request's caller may read and change in a project's Files, asked of the permission engine once per project. */
