@@ -138,8 +138,10 @@ describe('autonomous project', () => {
     const f = await fixture();
     const reviewer = { layers: [{ kind: 'agent', prompt: 'Check the numbers twice' }, { kind: 'agent' }] };
     await f.store.setSettings(f.project.id, '__common__', { responder: { kind: 'human', audience: ['@creator'] }, confirm: reviewer });
-    await f.api.makeAutonomous(f.owner, f.project.id);
-    expect(await f.store.getSettings(f.project.id, '__common__')).toEqual({ responder: { kind: 'agent' }, confirm: reviewer });
+    const autonomy = await f.api.makeAutonomous(f.owner, f.project.id);
+    // …and its Authorizer, approving, names itself the Authorizer of new tasks (features/task-authorizer).
+    expect(await f.store.getSettings(f.project.id, '__common__'))
+      .toEqual({ responder: { kind: 'agent' }, confirm: reviewer, authorizer: [`avatar:${autonomy.avatarTaskId}`] });
   });
 
   it('lets the judge decide for the CEO’s agents’ tasks, as the person behind the CEO, and — callable by Everyone — for a task tavya made for nobody', async () => {
