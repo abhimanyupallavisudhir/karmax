@@ -5119,11 +5119,19 @@ export class KarmaxApi {
       const audience = await this.deps.store.humanAudience(task.id).catch(() => [] as string[]);
       const asks = !audience.length || (!!userId && audience.includes(userId)) || (reader.kind === 'agent' && reader.taskId !== task.id);
       question = asks ? { mayDecide: true } : { mayDecide: false, ...(await names(audience) ? { waitingOn: await names(audience) } : {}) };
-    } else if (reader && wait?.kind === 'parent' && task.parentTaskId) {
-      const parent = await this.deps.store.getTask(task.parentTaskId).catch(() => undefined);
-      question = reader.kind === 'agent' && reader.taskId === task.parentTaskId ? { mayDecide: true }
-        : { mayDecide: false, waitingOn: `Task ${parent?.num != null ? `#${parent.num}` : task.parentTaskId}'s agent` };
+    } else if (reader && wait?.kind === 'parent' && (wait.reviewerTask || task.parentTaskId)) {
+      // A sub-task's parent, or the agent that created a top-level task (#1391): that agent's to answer, nobody's step.
+      const above = (wait.reviewerTask ?? task.parentTaskId)!;
+      const parent = await this.deps.store.getTask(above).catch(() => undefined);
+      question = reader.kind === 'agent' && reader.taskId === above ? { mayDecide: true }
+        : { mayDecide: false, waitingOn: `Task ${parent?.num != null ? `#${parent.num}` : above}'s agent` };
+    } else if (reader && wait?.kind === 'responder') {
+      // Its agent Responder is answering it: not a person's step unless it escalates to them.
+      question = { mayDecide: false, waitingOn: 'the Responder' };
     }
+    // The agent Responder is answering the main agent's question (or asking its own about it): the main agent's open questions are its.
+    const responderAnswers = wait && ((wait.kind === 'responder' && !wait.participant) || wait.participant === 'responder')
+      ? { mayDecide: false as const, waitingOn: 'the Responder' } : undefined;
     let review: TodoAskContext['review'];
     if (view?.stage === 'review') {
       const reviewers = await this.deps.store.reviewAudienceOf(task.id).catch(() => [] as string[]);
@@ -5135,7 +5143,7 @@ export class KarmaxApi {
       .filter((id): id is string => !!id && id !== task.id);
     return { path: await this.todoTaskPath(task), requests, dismissals: await this.askDismissals(task.id),
       closures: readAskClosures(closureRecord), ...(readAsksOpenFrom(closureRecord) !== undefined ? { openFrom: readAsksOpenFrom(closureRecord) } : {}),
-      answeringTasks, question, review,
+      answeringTasks, question, review, ...(responderAnswers ? { responderAnswers } : {}),
       ...(reader && reader.taskId !== task.id ? { notNowRoute } : {}) };
   }
 
@@ -5370,8 +5378,10 @@ export class KarmaxApi {
     const forever = item.wait && view?.status === 'waiting' && !view.waitingFor?.until;
     if (forever && view?.actions?.some((action) => action.name === SIG.followUp)) {
       try {
+        // To the agent whose question it was (a Responder's own, say), whose pause it ends (#1391).
+        const asker = view?.waitingFor?.participant && this.sharedConversation(task) ? view.waitingFor.participant : undefined;
         await this.deliverSignal('message_agent', token, task.id, SIG.followUp,
-          `${note} Carry on without it, or ask again later if you still need it.`, undefined, undefined, undefined, undefined, undefined,
+          `${note} Carry on without it, or ask again later if you still need it.`, asker, undefined, undefined, undefined, undefined,
           await this.speaker(await this.require(token, 'message_agent', { projectId: task.projectId, taskId: task.id })));
         return this.listTodos(token, taskId);
       } catch { /* told on its next turn instead */ }
@@ -11091,9 +11101,16 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     const caller = task ? (await this.require(token, 'message_agent', { projectId: task.projectId, taskId })) : undefined;
     const agent = task && caller && this.continues(caller, task) ? this.continuingAgent(task, [agentSelector(role ?? MAIN_AGENT)]) : undefined;
     if (agent) return { continuedIn: taskLink(await this.continueTask(token, taskId, { text, agent })) };
-    // Another task's agent or a person says it as themselves; the task's own
-    // agents address their colleagues unlabelled, as before.
-    const from = caller && !(caller.kind === 'agent' && caller.taskId === taskId) ? await this.speaker(caller) : undefined;
+    // Another task's agent or a person says it as themselves. One of the
+    // task's own agents other than the main one (its Responder, a Reviewer, an
+    // agent called in) says it as itself, to the agent it names: unsigned, a
+    // Responder's answer read as an anonymous person's, closed nothing it
+    // answered, and its asker was not told who spoke (#1391). The main agent
+    // addresses its colleagues unlabelled, as before.
+    const own = !!caller && caller.kind === 'agent' && caller.taskId === taskId;
+    const colleague = own && !!caller.participant && caller.participant !== MAIN_AGENT && !!task && this.sharedConversation(task)
+      ? { role: 'agent' as const, author: caller.participant, to: [agentSelector(role ?? MAIN_AGENT)] } : undefined;
+    const from = caller && !own ? await this.speaker(caller) : colleague;
     const message = await this.deliverSignal('message_agent', token, taskId, SIG.followUp, text, role,
       undefined, undefined, undefined, undefined, from);
     return message ? { message } : {};

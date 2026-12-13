@@ -61,7 +61,12 @@ async function fixture(opts: { stage?: string; actions?: unknown[]; confirmation
   const agentToken = (await tokens.mint({ taskId: task.id, profileId: 'do', role: 'do', principal: `task-agent:${task.id}`, projectId: project.id,
     ceiling: ['task:read', 'task:conversation:message'] as any, grantorCaps: ['task:read', 'task:conversation:message'] as any })).token;
   const followUps = () => signals.filter(([name]) => name === 'followUp').map(([, message]) => message as { text: string });
-  return { store, api, task, project, tokenFor, agentToken, save, followUps };
+  const followUpRoles = () => signals.filter(([name]) => name === 'followUp').map(([, , role]) => role);
+  // The task's own Responder (a participant of its shared conversation).
+  const responderToken = (await tokens.mint({ taskId: task.id, profileId: 'responder', role: 'responder', participant: 'responder',
+    principal: `task-agent:${task.id}`, projectId: project.id,
+    ceiling: ['task:read', 'task:conversation:message'] as any, grantorCaps: ['task:read', 'task:conversation:message'] as any })).token;
+  return { store, api, task, project, tokenFor, agentToken, responderToken, save, followUps, followUpRoles };
 }
 
 const FORM = '```form\n{"title": "Which domain?", "fields": [{"name": "domain", "label": "Domain"}]}\n```';
@@ -401,5 +406,78 @@ describe('connection requests: one "You" item per app', () => {
     expect(again).toMatchObject({ id: 'conn_gmail', why: 'To read this month\'s invoices' });
     expect(again.dismissed).toBeUndefined();
     expect((await items(f)).map((item) => [item.id, item.done])).toEqual([['connection:conn_gmail', false]]);
+  });
+});
+
+/**
+ * #1391: a question answered through its route closes everywhere, and one
+ * routed to an agent is never a person's step unless it is escalated to them.
+ */
+describe('a question routed to an agent', () => {
+  const STAGING = '```form\n{"title": "Staging server", "fields": [{"name": "choice", "label": "Which option?", "type": "choice", "options": ["A", "B", "Both"]}]}\n```';
+  const responderSays = (id: string, text: string, ts: number, to: string[] = ['agent:do']) => ({ id, role: 'agent', author: 'responder', text, ts, to });
+
+  it("the Responder's answer — its reply or its message to the agent — closes that agent's form, in words", () => {
+    const form = asked('ask-9', `Pick one.\n\n${STAGING}`, 2);
+    for (const reply of [responderSays('responder-12', 'Both: watch cx33 for 7 days, then one.com M.', 3),
+      // Its message_agent to the main agent, said as itself (KarmaxApi.messageAgent).
+      responderSays('u-msg', 'DECISION: Both.', 3)]) {
+      const asks = conversationAsks({ status: 'active', messages: [form, reply] as any });
+      expect(asks).toMatchObject([{ id: 'form:ask-9:0', done: true, doneBy: 'agent:responder', doneByLabel: 'Responder', asker: 'do' }]);
+    }
+    // Its own question to someone else answers nothing, and is not closed by itself.
+    const own = responderSays('ask-13', 'Which option, CEO?', 3, []);
+    const asks = conversationAsks({ status: 'active', messages: [form, { ...own, asks: true }] as any });
+    expect(asks.map((ask) => [ask.id, ask.done, ask.asker])).toEqual([['form:ask-9:0', false, 'do'], ['question:ask-13', false, 'responder']]);
+  });
+
+  it('the task that created it answers a form in words: its message to the agent that asked closes it', () => {
+    const form = asked('ask-9', `Pick one.\n\n${STAGING}`, 2);
+    const ceo = { id: 'u-ceo', role: 'user', author: 'task:ceo', authorLabel: 'Task #2', text: 'DECISION: Both. Watch cx33 for 7 days.', ts: 3 };
+    expect(conversationAsks({ status: 'active', messages: [form, ceo] as any }, { answeringTasks: ['ceo'] }))
+      .toMatchObject([{ id: 'form:ask-9:0', done: true, doneBy: 'task:ceo', doneByLabel: 'Task #2' }]);
+    // A task it does not report to answers nothing.
+    expect(conversationAsks({ status: 'active', messages: [form, { ...ceo, author: 'task:other' }] as any }, { answeringTasks: ['ceo'] }))
+      .toMatchObject([{ id: 'form:ask-9:0', done: false }]);
+  });
+
+  it("while its agent Responder answers it, the main agent's question waits on the Responder, not on a person", async () => {
+    const f = await fixture();
+    const owner = await f.tokenFor('user:owner');
+    const form = asked('ask-9', `Pick one.\n\n${STAGING}`, 2);
+    await f.save({ status: 'waiting', waitingFor: { kind: 'responder', detail: form.text }, messages: [form] });
+    expect((await f.api.listTodos(owner, f.task.id)).items).toMatchObject([
+      { id: 'form:ask-9:0', done: false, mayDecide: false, waitingOn: 'the Responder' }]);
+    // The Responder asks a question of its own, put to the agent that created the task:
+    // the main agent's form still waits on the Responder; the Responder's on that task's agent.
+    const ceo = await f.store.createTask({ projectId: f.project.id, title: 'CEO', workflow: 'software-dev', workflowVersion: '1.30.0',
+      createdBy: { kind: 'user', userId: 'owner' }, params: {} as any });
+    const own = { ...responderSays('ask-13', 'Which option, CEO?', 3, []), asks: true };
+    await f.save({ status: 'waiting', waitingFor: { kind: 'parent', reviewerTask: ceo.id, participant: 'responder', detail: own.text }, messages: [form, own] });
+    expect((await f.api.listTodos(owner, f.task.id)).items.map((item) => [item.id, item.mayDecide, item.waitingOn])).toEqual([
+      ['form:ask-9:0', false, 'the Responder'], ['question:ask-13', false, `Task #${ceo.num}'s agent`]]);
+    // Escalated to people, it is theirs.
+    await f.save({ status: 'waiting', waitingFor: { kind: 'human', audience: ['user:owner'], participant: 'responder', detail: own.text }, messages: [form, own] });
+    expect((await f.api.listTodos(owner, f.task.id)).items.find((item) => item.id === 'question:ask-13')).toMatchObject({ mayDecide: true });
+  });
+
+  it("Not now on the Responder's own question tells the Responder, whose pause it ends — not the main agent", async () => {
+    const f = await fixture();
+    const owner = await f.tokenFor('user:owner');
+    const own = { ...responderSays('ask-13', 'Which option?', 3, []), asks: true };
+    await f.save({ status: 'waiting', waitingFor: { kind: 'human', audience: ['user:owner'], participant: 'responder', detail: own.text },
+      messages: [asked('ask-9', 'Pick one.', 2), own] });
+    await f.api.dismissTodo(owner, f.task.id, 'question:ask-13');
+    expect(f.followUps().map((message) => message.text)).toEqual([expect.stringContaining('(Not now) without answering it.')]);
+    expect(f.followUpRoles()).toEqual(['responder']);
+  });
+
+  it("the Responder's message_agent to its own task is said as the Responder, to the agent it names — not as an anonymous person", async () => {
+    const f = await fixture();
+    await f.api.messageAgent(f.responderToken, f.task.id, 'DECISION: Both.');
+    expect(f.followUps()).toMatchObject([{ role: 'agent', author: 'responder', to: ['agent:do'], text: 'DECISION: Both.' }]);
+    // The main agent's own message_agent stays as it was.
+    await f.api.messageAgent(f.agentToken, f.task.id, 'note to self');
+    expect(f.followUps()[1]).not.toHaveProperty('author');
   });
 });

@@ -18,6 +18,10 @@
  * landing fails on GitHub three times, is held on a person, retried by
  * Confirm, held again on a draft pull request, sent back to Do by a
  * follow-up, and held there again.
+ * responder-ask: a task with an agent Responder; the main agent asks
+ * (pause needs_input), the Responder asks a question of its own and waits on a
+ * person (#1391), then a message to the main agent arrives, which (before
+ * software-dev-asker-wakes-v1) woke nothing.
  */
 import fs from 'node:fs';
 import { ApplicationFailure } from '@temporalio/common';
@@ -70,7 +74,12 @@ const landingHold: StubActivities = scenario !== 'landing-hold' ? {} : {
 };
 const counted = Object.fromEntries(Object.entries({
   ...common, ...review, ...landingHold,
-  runAgentTurn: async () => {
+  runAgentTurn: async (args: unknown) => {
+    if (scenario === 'responder-ask') {
+      const role = (args as { role?: string }).role;
+      return { output: role === 'responder' ? 'Which option, CEO?' : 'Staging server?', providerCompleted: true,
+        wait: { needsInput: { message: role === 'responder' ? 'Which option, CEO?' : 'Staging server?' } } };
+    }
     if (scenario === 'turn-failed') throw ApplicationFailure.nonRetryable('agent refused the task', 'agent-error');
     if (scenario === 'infra-retry') throw ApplicationFailure.retryable('fetch failed', 'agent-infra');
     if (scenario === 'resource-review') return { output: 'Done.', providerCompleted: true, completed: true, openPrRequested: true };
@@ -105,6 +114,8 @@ const inputs: Record<string, unknown> = {
     confirm: { layers: [{ kind: 'agent', provider: 'mock', resumeFrom: { taskId: 'creator-fixture', role: 'do' }, live: true }] },
     recovery: { resumeStage: 'merge', messages: [], prs, world,
       landing: { authorization: 'authorized', validation: 'pending', provider: 'admitting', authorizedHeads: { 'test/repo#1': 'abc' } } } },
+  'responder-ask': { taskId: workflowId, projectId: 'fixture', title: 'Responder ask fixture', prompt: 'Measure staging',
+    project: { repos: ['/fixture'] }, responder: { kind: 'agent', provider: 'mock' } },
   long: { taskId: workflowId, projectId: 'fixture', title: 'Long task', prompt: `Start. ${'p'.repeat(500)}`,
     project: { repos: ['/fixture'], remote: 'pr' } },
 };
@@ -162,6 +173,12 @@ try {
     await handle.signal('followUp', { id: 'u1', role: 'user', text: 'Mark it ready and open it again', ts: 1 });
     await wait(() => count('mergeGithubPrs') >= 5);
     await wait(held);
+  } else if (scenario === 'responder-ask') {
+    // The Responder's own question parks the task on a person; the main agent's answer then arrives.
+    await wait(async () => { const view: any = await handle.query('view');
+      return view.status === 'waiting' && view.waitingFor?.participant === 'responder'; });
+    await handle.signal('followUp', { id: 'u1', role: 'user', author: 'task:ceo-fixture', authorLabel: 'Task #2', text: 'DECISION: Both.', ts: 1 });
+    await new Promise((resolve) => setTimeout(resolve, 2_000));
   } else await wait(until[scenario]!);
   if (scenario === 'subtask-barrier') {
     // A follow-up wakes the barrier, so the parked wait is followed by events

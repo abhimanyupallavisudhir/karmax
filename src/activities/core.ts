@@ -9,7 +9,7 @@ import { LoginSandboxes, type LoginSandbox } from '../agent/login-sandbox.js';
 import { taskEnded } from '../world/task-ended.js';
 import { CheckpointRefusedError } from '../world/checkpoint-chunks.js';
 import { MAIN_AGENT, conversationAgentKeys, conversationFor, participantLabel, participantLabels, withPlatformNotices, workDigest } from '../domain/participants.js';
-import { forkCut, forkSourceRole, inheritForkAgent } from '../domain/forks.js';
+import { forkCut, forkSourceRole, forkedRoleNotice, inheritForkAgent } from '../domain/forks.js';
 import { currentSessionPoint, forkSourceRan, materializeForkAt, readTurnEnd, saveTurnEnd, turnCommits } from '../agent/fork-at.js';
 import { isMessagesSession, messagesSessionExists } from '../agent/messages-session.js';
 import { refusedFormsNotice, withRefusedForms } from '../domain/message-forms.js';
@@ -4591,6 +4591,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             // A fork reviewing in place of that agent keeps its habits (#1121):
             // say plainly whose Review it is and how it is decided.
             + (args.role === 'confirm' ? ` Here you are not that agent: you are the REVIEWER of task #${preparationTask?.num ?? args.taskId}. End by calling confirm_decision ("confirm", "revise" with what to change, or "reject"); a report without it decides nothing. Your decision is the answer; nobody else is asked unless you do not decide.` : '')
+            + (args.role === 'responder' ? ` Here you are not that agent: you are the RESPONDER of task #${preparationTask?.num ?? args.taskId}. Answer the question you are asked by your reply; it goes straight back to the agent that asked.` : '')
           : '\n\nYour earlier conversation was imported from outside this task; that work did not happen in this world. Check the files, branches and processes it mentions before relying on them.';
       const attemptGroup = (await store.attemptSummary(args.taskId));
       const attemptContext = attemptGroup && attemptGroup.attempts > 1
@@ -4817,6 +4818,19 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         const last = messages.length - 1;
         const notice = freshSessionNotice(args.freshSessionCause);
         messages = messages.map((message, index) => index === last ? { ...message, text: `${message.text}\n\n(${notice})` } : message);
+      }
+      // A Responder or Reviewer forked from another task's agent carries that
+      // agent's conversation and habits, so it is told plainly, at the start of
+      // every turn, whose agent it is now — in words a model reads first. One
+      // that took its own tool errors (another task's Notes and Status card
+      // are not its own) as proof it was someone else retracted a right answer
+      // and asked a person instead (#1391).
+      const roleNotice = forkedRoleNotice(args.role, preparationTask?.num ?? args.taskId, agentFork, agentForkSource, args.taskId);
+      if (roleNotice) forkNotice = undefined;
+      if (roleNotice && !resumedActivityAttempt && messages.length > (deliveredMessages ?? 0)) {
+        // On the message it acts on, ahead of it: read before it answers.
+        const last = messages.length - 1;
+        messages = messages.map((message, index) => index === last ? { ...message, text: `(${roleNotice})\n\n${message.text}` } : message);
       }
       if (forkNotice && !resumedActivityAttempt && messages.length > (deliveredMessages ?? 0)) {
         const last = messages.length - 1;
