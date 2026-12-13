@@ -444,6 +444,7 @@
   "tests/github-pr.test.ts": 44.6,
   "tests/github-reauthorize-ui.test.ts": 9.6,
   "tests/github-shared-installation.test.ts": 1,
+  "tests/github-tool.test.ts": 1.4,
   "tests/glossary.test.ts": 0.1,
   "tests/google-signin.test.ts": 5.5,
   "tests/handoff-transition.test.ts": 0.9,
