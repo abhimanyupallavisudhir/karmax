@@ -31,13 +31,30 @@ export function guardRequestDeadline(req: http.IncomingMessage, res: http.Server
   res.once('close', clear);
 }
 
-/** An HTTP server whose requests (but `exempt` ones) must arrive within
- * `requestTimeoutMs` (default Node's 5 minutes; `KARMAX_REQUEST_TIMEOUT_MS`). */
-export function serverWithRequestDeadline(handler: http.RequestListener, options: { exempt: (url: string) => boolean; requestTimeoutMs?: number }): http.Server {
+/**
+ * The URL the gateway routes `raw` (a request's target) on, or undefined for
+ * one it refuses. The parser resolves `..` and `%2e%2e` segments and reads
+ * `\` as `/`, so anything deciding by path (the deadline's exemption) must
+ * read this, never the raw target: `/git/github/../api/x` is `/api/x`.
+ */
+export function routedUrl(raw: string | undefined): URL | undefined {
+  const target = raw ?? '/';
+  // A parser reads `//x/api/login` (or with backslashes) as host `x` and path
+  // `/api/login`; the edge's matchers read another path, so it passed their
+  // limits. The edge refuses these too (deploy/Caddyfile).
+  if (/^[/\\]{2}/.test(target)) return undefined;
+  try { return new URL(target, 'http://localhost'); } catch { return undefined; }
+}
+
+/** An HTTP server whose requests (but those whose routed path is `exempt`)
+ * must arrive within `requestTimeoutMs` (default Node's 5 minutes;
+ * `KARMAX_REQUEST_TIMEOUT_MS`). A request the router refuses is never exempt. */
+export function serverWithRequestDeadline(handler: http.RequestListener, options: { exempt: (path: string) => boolean; requestTimeoutMs?: number }): http.Server {
   const configured = Number(process.env.KARMAX_REQUEST_TIMEOUT_MS);
   const ms = options.requestTimeoutMs ?? (Number.isFinite(configured) && configured >= 0 && process.env.KARMAX_REQUEST_TIMEOUT_MS ? configured : REQUEST_DEADLINE_MS);
   const server = http.createServer((req, res) => {
-    if (!options.exempt(req.url ?? '/')) guardRequestDeadline(req, res, ms);
+    const path = routedUrl(req.url)?.pathname;
+    if (path === undefined || !options.exempt(path)) guardRequestDeadline(req, res, ms);
     handler(req, res);
   });
   // Node's own deadline would cut the exempt routes too; headersTimeout (60 s) stays.

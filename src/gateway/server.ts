@@ -138,7 +138,7 @@ import { DEFAULT_SHARING, normalizeSharing, sharingShows, widensSharing, type Ow
 import { TOOL_CAPABILITY, CAPABILITY_GROUPS, OWN_TASK_CAPABILITIES, ORGANIZATION_WIKI_WRITE_DENIED, allows, type Capability, type KnownCapability } from '../platform/capabilities.js';
 import { engineFor, type Decision, type Principal } from '../platform/authz/index.js';
 import { GITHUB_GIT_ROUTE, GithubGitGateway } from './github-git-gateway.js';
-import { serverWithRequestDeadline } from './request-deadline.js';
+import { routedUrl, serverWithRequestDeadline } from './request-deadline.js';
 import { GithubGitAccess, recordRepositoryCreator } from '../platform/github-git-access.js';
 import { PLATFORM_API_CATALOG } from '../platform/catalog.js';
 import { EXPLANATIONS_ENABLED, RESOLVE_AGENT_ENABLED } from '../config/features.js';
@@ -1982,7 +1982,7 @@ export class Gateway {
       res.once('finish', () => finish(res.statusCode));
       res.once('close', () => finish(res.writableFinished ? res.statusCode : 499));
       void this.handle(req, res).catch((e) => this.fail(res, e, req));
-    }, { exempt: (url) => url.startsWith(GITHUB_GIT_ROUTE) });
+    }, { exempt: (path) => path.startsWith(GITHUB_GIT_ROUTE) });
     this.server = server;
 
     // Two WebSocket endpoints, routed by path on upgrade:
@@ -2378,12 +2378,10 @@ export class Gateway {
   }
 
   private async handle(req: http.IncomingMessage, res: http.ServerResponse) {
-    // A URL parser reads `//x/api/login` (or with backslashes) as host `x` and
-    // path `/api/login`; the edge's matchers read another path, so it passed
-    // their limits. The edge refuses these too (deploy/Caddyfile).
-    if (/^[/\\]{2}/.test(req.url ?? '/')) return void res.writeHead(400).end('bad request');
+    // Routed on the same URL the request deadline's exemption reads.
+    const url = routedUrl(req.url);
+    if (!url) return void res.writeHead(400).end('bad request');
     const receivedAt = req.method === 'POST' && (await this.cachedTimingEnabled()) ? { monoMs: performance.now(), wallMs: Date.now() } : undefined;
-    const url = new URL(req.url ?? '/', 'http://localhost');
     const p = url.pathname;
     // Resource repositories: restic in task worlds (and the worker), with
     // grants of their own, never a session; each grant is metered on its own
