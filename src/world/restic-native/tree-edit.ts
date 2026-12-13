@@ -24,7 +24,19 @@ export type TreeEdit =
   | { op: 'write'; path: string; content: string[]; size: number; expect?: string | null }
   | { op: 'mkdir'; path: string }
   | { op: 'delete'; path: string }
-  | { op: 'copy' | 'move'; from: string; to: string };
+  | { op: 'copy' | 'move'; from: string; to: string }
+  | GraftEdit;
+
+/**
+ * A file or folder of an earlier version put back (Versions and Trash, wiki
+ * planned/files-drive D3, D4): its node, read from `from.snapshot` (a snapshot
+ * of the same repository, read under the write's lock) at `from.path`, placed
+ * at `path` — no bytes move, its blobs and subtrees are the repository's
+ * already. `expect`: the content identity the file must have there. Something
+ * at `path` already: `free` puts it beside it as "name (restored)"; otherwise
+ * a file replaces a file (a version restored), never a folder.
+ */
+export interface GraftEdit { op: 'graft'; path: string; from: { snapshot: string; path: string }; expect?: string; free?: boolean }
 
 /** What a change did to one file or folder (the file activity log's row, D2). */
 export interface EditChange { path: string; op: 'add' | 'change' | 'delete' | 'move'; fromPath?: string; kind?: 'file' | 'folder' | 'link'; contentId?: string; size?: number }
@@ -151,7 +163,10 @@ export class TreeEditor {
       const counted = await this.count(node);
       this.remove(folder, name);
       this.add(edit.path, -counted.files, -counted.bytes);
-      changes.push({ path: edit.path, op: 'delete', ...describe(node) });
+      // A folder's row keeps what it held (Trash shows its size).
+      changes.push({ path: edit.path, op: 'delete', ...describe(node), ...(node.type === 'dir' ? { size: counted.bytes } : {}) });
+    } else if (edit.op === 'graft') {
+      await this.graft(edit, changes);
     } else {
       const from = await this.place(edit.from, false, changes);
       const node = from.folder.nodes.get(from.name);
@@ -172,6 +187,58 @@ export class TreeEditor {
         changes.push({ path: edit.to, op: 'add', ...describe(node) });
         if (node.type === 'dir') await this.walk(node, edit.to, (path, child) => { changes.push({ path, op: 'add', ...describe(child) }); });
       }
+    }
+  }
+
+  private async graft(edit: GraftEdit, changes: EditChange[]): Promise<void> {
+    const node = await this.nodeIn(edit.from.snapshot, edit.from.path);
+    if (!node || (node.type !== 'file' && node.type !== 'dir' && node.type !== 'symlink'))
+      throw new EditRefused(`${edit.from.path || 'That'} is not in that version any more.`, 'missing');
+    if (edit.expect && (node.type !== 'file' || contentIdentity(contents(node)) !== edit.expect))
+      throw new EditRefused(`${edit.from.path} is not in that version any more.`, 'missing');
+    const placed = await this.place(edit.path, true, changes);
+    let name = placed.name;
+    const existing = placed.folder.nodes.get(name);
+    if (existing && edit.free) name = await this.freeName(placed.folder, name);
+    else if (existing && (existing.type === 'dir' || node.type === 'dir')) throw new EditRefused(`${edit.path} already exists.`, 'conflict');
+    const path = [...edit.path.split('/').slice(0, -1), name].join('/');
+    const replaced = name === placed.name ? placed.folder.nodes.get(name) : undefined;
+    // A version restored over the file is a new version of it: modified now. A Trash item comes back as it was.
+    const at = timestamp(this.now());
+    const graft: Loaded = { ...node, name, ...(replaced ? { mtime: at, ctime: at } : {}) };
+    const counted = await this.count(graft);
+    const before = replaced ? await this.count(replaced) : { files: 0, bytes: 0 };
+    this.set(placed.folder, name, graft);
+    this.add(path, counted.files - before.files, counted.bytes - before.bytes);
+    if (node.type === 'dir') changes.push({ path, op: 'add', kind: 'folder', size: counted.bytes });
+    else changes.push({ path, op: replaced ? 'change' : 'add', ...describe(graft) });
+  }
+
+  /** The node at `path` of a snapshot (an earlier version), or undefined; '' is a file-shaped version's one file. */
+  private async nodeIn(snapshot: string, path: string): Promise<Node | undefined> {
+    let tree: string;
+    try { tree = (await this.repository.snapshot(snapshot)).tree; }
+    catch { throw new EditRefused('That version is no longer kept.', 'missing'); }
+    const segments = path ? path.split('/') : [];
+    if (segments.some((segment) => !segment || segment === '.' || segment === '..')) return undefined;
+    let nodes = await readTree(this.repository, tree);
+    if (!segments.length) return nodes.length === 1 ? nodes[0] : undefined;
+    for (let at = 0; at < segments.length; at++) {
+      const node = nodes.find((candidate) => candidate.name === segments[at]);
+      if (!node || at === segments.length - 1) return node;
+      if (node.type !== 'dir' || typeof node.subtree !== 'string') return undefined;
+      nodes = await readTree(this.repository, node.subtree);
+    }
+    return undefined;
+  }
+
+  /** "name (restored).ext", then "(restored 2)"…: the first a folder does not hold. */
+  private async freeName(folder: Folder, name: string): Promise<string> {
+    const dot = name.lastIndexOf('.');
+    const [stem, ext] = dot > 0 ? [name.slice(0, dot), name.slice(dot)] : [name, ''];
+    for (let n = 1; ; n++) {
+      const candidate = `${stem} (restored${n > 1 ? ` ${n}` : ''})${ext}`;
+      if (!folder.nodes.has(candidate)) return candidate;
     }
   }
 

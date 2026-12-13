@@ -116,6 +116,7 @@ import { materializeGitCredential } from '../world/git-credential.js';
 type Repository = import('../domain/types.js').Repository;
 import { projectArtifactGallery, projectBookmarkGallery, projectFileBookmarkGallery, shownFileBookmarks, type GalleryEntry } from '../platform/artifact-gallery.js';
 import { FilesActivity, type FilesCaller } from '../platform/files-activity.js';
+import { FilesVersions } from '../platform/files-versions.js';
 import { activityActor } from '../domain/file-activity.js';
 import { checkOfflinePins, OFFLINE_CHECK_MAX } from '../world/offline-files.js';
 import { filesTopLevelData } from '../world/data-disk.js';
@@ -570,6 +571,9 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   // Files' activity log, opened files, Recent and file bookmarks (wiki planned/files-drive D2, D7, D8): reading Files is
   // the route's right; data needs project:settings:read and changing a bookmark the right to change files there, decided in the service.
   if (/^\/api\/projects\/[^/]+\/files\/(?:activity|opens|recent)$/.test(p)) return 'repository:read';
+  // Versions and Trash (wiki planned/files-drive D3, D4): reading Files is the route's right; data needs project:settings:read,
+  // and restoring or deleting forever the right to change files there (merge-into:<branch>, data project:settings:write), decided in the service.
+  if (/^\/api\/projects\/[^/]+\/files\/(?:versions(?:\/raw|\/restore)?|trash(?:\/restore|\/delete|\/undelete|\/empty(?:\/undo)?)?)$/.test(p)) return 'repository:read';
   if (/^\/api\/projects\/[^/]+\/bookmarks$/.test(p)) return 'repository:read';
   if (/^\/api\/organizations\/[^/]+\/files\/recent$/.test(p) && read) return 'organization:read';
   // Public links to a snapshot of a path: anyone who reads Files sees them; making or revoking one is its own capability.
@@ -6811,6 +6815,59 @@ export class Gateway {
           const message = error instanceof Error ? error.message : String(error);
           return this.json(res, error instanceof FileNotFoundError ? 404 : error instanceof FileAccessError ? 403
             : (error as { status?: number })?.status === 409 ? 409 : /project not found/.test(message) ? 404 : 502, { error: message });
+        }
+      }
+      // Versions and Trash (wiki planned/files-drive D3, D4; features/project-files § Versions and Trash).
+      const filesTime = p.match(/^\/api\/projects\/([^/]+)\/files\/(versions|versions\/raw|versions\/restore|trash|trash\/restore|trash\/delete|trash\/undelete|trash\/empty|trash\/empty\/undo)$/);
+      if (filesTime) {
+        const [, projectId, what] = filesTime;
+        if (!(await store.getProject(projectId!))) return this.json(res, 404, { error: 'project not found' });
+        const service = this.filesVersions();
+        const caller = this.filesCaller(session, callerIdentity);
+        const read = method === 'GET' || method === 'HEAD';
+        try {
+          const limit = Number(url.searchParams.get('limit') || 0) || undefined;
+          const cursor = url.searchParams.get('cursor') ?? undefined;
+          if (what === 'versions' && read) {
+            const where = url.searchParams.get('path');
+            if (!where) return this.json(res, 400, { error: 'path must name a file in Files' });
+            res.setHeader('cache-control', 'private, no-cache');
+            return this.json(res, 200, await service.versions(caller, projectId!, where, { ...(cursor ? { cursor } : {}), ...(limit ? { limit } : {}) }));
+          }
+          if (what === 'versions/raw' && read) {
+            const where = url.searchParams.get('path'), id = url.searchParams.get('id');
+            if (!where || !id) return this.json(res, 400, { error: 'path and id (a version\'s, from files/versions) are needed' });
+            return await service.openVersion(caller, projectId!, where, id, (file) => this.sendProjectFile(req, res, file, url.searchParams.has('download')));
+          }
+          if (what === 'trash' && read) {
+            res.setHeader('cache-control', 'private, no-cache');
+            return this.json(res, 200, await service.trash(caller, projectId!, { ...(url.searchParams.get('place') ? { place: url.searchParams.get('place')! } : {}),
+              ...(cursor ? { cursor } : {}), ...(limit ? { limit } : {}) }));
+          }
+          if (method !== 'POST') return this.json(res, 405, { error: 'GET files/versions?path= | files/versions/raw?path=&id= | files/trash?place=; POST files/versions/restore {path, id} | files/trash/{restore,delete,undelete} {ids} | files/trash/empty {place?} | files/trash/empty/undo {undo}' });
+          const body = await this.body(req);
+          let answer: unknown;
+          if (what === 'versions/restore') {
+            if (typeof body.path !== 'string' || typeof body.id !== 'string') return this.json(res, 400, { error: 'path (the file in Files) and id (a version\'s, from files/versions) are needed' });
+            answer = await service.restoreVersion(caller, projectId!, body.path, body.id, await this.commitAuthor(session));
+          } else if (what === 'trash/empty') {
+            answer = await service.empty(caller, projectId!, typeof body.place === 'string' ? { place: body.place } : {});
+          } else if (what === 'trash/empty/undo') {
+            if (typeof body.undo !== 'string') return this.json(res, 400, { error: 'undo must be what Empty trash answered' });
+            answer = await service.undoEmpty(caller, projectId!, body.undo);
+          } else {
+            const ids = Array.isArray(body.ids) ? body.ids : undefined;
+            if (!ids) return this.json(res, 400, { error: 'ids must list Trash items (their id from files/trash)' });
+            answer = what === 'trash/restore' ? await service.restore(caller, projectId!, ids, await this.commitAuthor(session))
+              : what === 'trash/delete' ? await service.deleteForever(caller, projectId!, ids) : await service.undelete(caller, projectId!, ids);
+          }
+          // The `files` change notice follows (FILES_ROUTES in change-notices.ts).
+          return this.json(res, 200, answer);
+        } catch (error) {
+          if (res.headersSent) return void res.destroy();
+          const message = error instanceof Error ? error.message : String(error);
+          return this.json(res, error instanceof FileNotFoundError ? 404 : error instanceof FileAccessError ? 403 : error instanceof FileConflictError ? 409
+            : /project not found/.test(message) ? 404 : 502, { error: message });
         }
       }
       const projectWorkspace = p.match(/^\/api\/projects\/([^/]+)\/workspace$/);
@@ -13680,6 +13737,14 @@ export class Gateway {
   private filesActivity(): FilesActivity {
     return this.filesActivityService ??= new FilesActivity({ store: this.deps.store, files: this.projectFiles(),
       git: projectRepositoryCredential(this.deps.store, { hosted: this.deps.hosted, githubApp: this.deps.githubApp }) });
+  }
+
+  private filesVersionsService?: FilesVersions;
+  /** Files' Versions and Trash (wiki planned/files-drive D3, D4). */
+  private filesVersions(): FilesVersions {
+    return this.filesVersionsService ??= new FilesVersions({ store: this.deps.store, activity: this.filesActivity(), files: this.projectFiles(),
+      ...(this.deps.resources ? { resources: this.deps.resources } : {}), changes: () => this.fileChanges(),
+      recordCommits: (projectId, commits, principal) => this.recordFilesCommits(projectId, commits, activityActor(principal), 'files') });
   }
 
   /** What a request's caller may read and change in a project's Files, asked of the permission engine once per project. */

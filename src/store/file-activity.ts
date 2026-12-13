@@ -101,7 +101,8 @@ export async function insertFileActivity(db: SqlDatabase, batch: ActivityBatch):
     for (const change of slice) {
       params.push(fileActivityId(batch.projectId, batch.place, batch.version, change.path), batch.projectId, batch.place, change.path,
         pathHash(change.path), change.op, change.fromPath ?? null, change.kind ?? 'file', batch.version, batch.previousVersion ?? null,
-        change.op === 'delete' ? null : change.contentId ?? null, change.op === 'delete' ? null : change.size ?? null,
+        // A deletion keeps what was deleted's size (Trash shows it), never a content id: nothing is there now.
+        change.op === 'delete' ? null : change.contentId ?? null, change.size ?? null,
         batch.at, batch.actor, batch.via);
     }
     const values = slice.map(() => '(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').join(', ');

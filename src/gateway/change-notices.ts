@@ -103,6 +103,8 @@ export function changeNoticeFor(request: {
  */
 const FILES_ROUTES = [
   /^\/api\/projects\/[^/]+\/files\/changes$/,
+  // Versions and Trash: a restore writes files; Delete forever and Empty change what Trash shows.
+  /^\/api\/projects\/[^/]+\/files\/(?:versions\/restore|trash\/(?:restore|delete|undelete|empty(?:\/undo)?))$/,
   /^\/api\/projects\/[^/]+\/resources(?:\/[^/]+(?:\/(?:import|revisions))?)?$/,
   /^\/api\/tasks\/[^/]+\/resources\/[^/]+\/promote$/,
   /^\/api\/projects\/[^/]+\/wiki\/page$/,

@@ -154,6 +154,7 @@ import { AGENT_STEP_TABLES, AGENT_STEP_TABLE_NAMES, countSteps, countTurns, even
   sqliteStepTriggers, stepOf, turnOf } from './agent-steps.js';
 import { ATTENTION_TABLES, ATTENTION_TABLE_NAMES } from './attention.js';
 import { FILE_ACTIVITY_TABLES, FILE_ACTIVITY_TABLE_NAMES, deletePlaceFileRows, insertFileActivity } from './file-activity.js';
+import { FILE_TRASH_TABLES, FILE_TRASH_TABLE_NAMES, deletePlaceTrashRows, leaveTrash } from './file-trash.js';
 import { foldChanges, normalActivityPath, validActor } from '../domain/file-activity.js';
 import { METRIC_TABLES, METRIC_TABLE_NAMES, METRIC_TASK_TABLE_NAMES } from './metrics.js';
 import { REPOSITORY_USAGE_MARKER, REPOSITORY_USAGE_TABLES, REPOSITORY_USAGE_TABLE_NAMES, attachmentRepositoryBytes,
@@ -1620,6 +1621,8 @@ export class Store {
     await this.db.exec(ATTENTION_TABLES);
     // The file activity log, opened files and file bookmarks (wiki planned/files-drive D2; down: FILE_ACTIVITY_DOWN).
     await this.db.exec(FILE_ACTIVITY_TABLES);
+    // What took a deletion out of Trash, and Empty trash (wiki planned/files-drive D4; down: FILE_TRASH_DOWN).
+    await this.db.exec(FILE_TRASH_TABLES);
     // Operational metrics (src/store/metrics.ts): rollups derived from events and usage.
     await this.db.exec(METRIC_TABLES);
     // Stored bytes per resource repository (src/store/repository-usage.ts): a running total of resource_repository_files.
@@ -2601,7 +2604,7 @@ export class Store {
       (await deleteRows(this.db, 'task_todos', 'taskId', taskIds));
       (await deleteRows(this.db, 'task_status_seen', 'taskId', taskIds));
       (await deleteRows(this.db, 'task_bookmarks', 'taskId', taskIds));
-      for (const table of FILE_ACTIVITY_TABLE_NAMES) (await this.db.prepare(`DELETE FROM ${table} WHERE projectId=?`).run(id));
+      for (const table of [...FILE_ACTIVITY_TABLE_NAMES, ...FILE_TRASH_TABLE_NAMES]) (await this.db.prepare(`DELETE FROM ${table} WHERE projectId=?`).run(id));
       (await deleteRows(this.db, 'collaboration_requests', 'requesterTaskId', taskIds));
       (await deleteRows(this.db, 'collaboration_requests', 'targetTaskId', taskIds));
       (await deleteRows(this.db, 'events', 'taskId', taskIds));
@@ -3268,6 +3271,8 @@ export class Store {
       // Files' own history and bookmarks (wiki planned/files-drive D2, D8); opened files are a person's, not the organization's.
       file_activity: (await rowsFor(this.db, 'file_activity', 'projectId', projectIds)),
       file_bookmarks: (await rowsFor(this.db, 'file_bookmarks', 'projectId', projectIds)),
+      file_trash_exits: (await rowsFor(this.db, 'file_trash_exits', 'projectId', projectIds)),
+      file_trash_emptied: (await rowsFor(this.db, 'file_trash_emptied', 'projectId', projectIds)),
       saved_views: [...(await rowsFor(this.db, 'saved_views', 'projectId', projectIds)),
         ...(await selectRows(this.db, 'saved_views', "organizationId=? AND projectId=''", [organizationId]))],
       task_templates: (await selectRows(this.db, 'task_templates', 'organizationId=?', [organizationId])),
@@ -3587,7 +3592,7 @@ export class Store {
       (await deleteRows(this.db, 'task_todos', 'taskId', taskIds));
       (await deleteRows(this.db, 'task_status_seen', 'taskId', taskIds));
       (await deleteRows(this.db, 'task_bookmarks', 'taskId', taskIds));
-      for (const table of FILE_ACTIVITY_TABLE_NAMES) (await deleteRows(this.db, table, 'projectId', projectIds));
+      for (const table of [...FILE_ACTIVITY_TABLE_NAMES, ...FILE_TRASH_TABLE_NAMES]) (await deleteRows(this.db, table, 'projectId', projectIds));
       (await deleteRows(this.db, 'collaboration_requests', 'requesterTaskId', taskIds));
       (await deleteRows(this.db, 'collaboration_requests', 'targetTaskId', taskIds));
       (await deleteRows(this.db, 'events', 'taskId', taskIds));
@@ -8902,6 +8907,7 @@ export class Store {
       (await this.db.prepare('DELETE FROM resource_leases WHERE attachmentId=?').run(id));
       (await this.db.prepare('DELETE FROM resource_revisions WHERE attachmentId=?').run(id));
       (await deletePlaceFileRows(this.db, value.projectId, id));
+      (await deletePlaceTrashRows(this.db, value.projectId, id));
       (await this.db.prepare('DELETE FROM resource_attachments WHERE id=?').run(id));
       (await this.db.exec('COMMIT'));
       return value;
@@ -9088,10 +9094,12 @@ export class Store {
       return path === undefined || (change.fromPath !== undefined && fromPath === undefined) ? []
         : [{ ...change, path, ...(fromPath !== undefined ? { fromPath } : {}) }];
     }));
-    if (!changes.length) return;
-    (await insertFileActivity(this.db, { projectId: attachment.projectId, place: attachment.id, version: revision.id,
+    if (changes.length) (await insertFileActivity(this.db, { projectId: attachment.projectId, place: attachment.id, version: revision.id,
       ...(previousRevisionId ? { previousVersion: previousRevisionId } : {}), at: revision.createdAt, actor,
       via: activity.via ?? (actor.startsWith('task:') ? 'task' : 'files'), changes }));
+    // What it restored from Trash leaves Trash with it (wiki planned/files-drive D4).
+    if (activity.restores?.length) (await leaveTrash(this.db, activity.restores.map((activityId) => ({ activityId, projectId: attachment.projectId,
+      place: attachment.id, how: 'restored' as const, version: revision.id, at: revision.createdAt, actor }))));
   }
 
   /** Make a revision current if the current one is still `expectedRevisionId`; `activity`: what it changed, recorded with it (D2). */

@@ -39,7 +39,7 @@ export type PlaceInfo =
   | { kind: 'repository'; place: string; segments: string[]; branch: string; role: 'development' | 'project-wiki' }
   | { kind: 'data'; place: string; segments: string[]; name: string; shape: 'directory' | 'file' };
 
-type Layout = Extract<WritePlaces, { kind: 'branch' }>;
+export type Layout = Extract<WritePlaces, { kind: 'branch' }>;
 
 /** A row of the log as the API answers it: where it is in Files, and who did it in words. */
 export interface ActivityView extends Omit<FileActivityRow, 'id'> {
@@ -93,7 +93,7 @@ export class FilesActivity {
   private now(): number { return this.deps.now?.() ?? Date.now(); }
 
   /** The project's places in its default view, read at most every few seconds. */
-  private layout(projectId: string): Promise<Layout> {
+  layout(projectId: string): Promise<Layout> {
     const known = this.layouts.get(projectId);
     if (known && this.now() - known.at < LAYOUT_MS) return known.layout;
     const layout = this.deps.files.writePlaces(projectId, { kind: 'default' }) as Promise<Layout>;
@@ -117,7 +117,7 @@ export class FilesActivity {
   }
 
   /** A place's path in Files now; undefined for a place the project no longer has. */
-  private async placeInfo(projectId: string, place: string): Promise<PlaceInfo | undefined> {
+  async placeInfo(projectId: string, place: string): Promise<PlaceInfo | undefined> {
     const layout = await this.layout(projectId);
     const mount = layout.mounts.find((candidate) => candidate.id === place);
     if (mount) return dataInfo(mount);
@@ -125,19 +125,19 @@ export class FilesActivity {
     return checkout ? { kind: 'repository', place: checkout.name, segments: checkout.segments, branch: checkout.branch, role: checkout.role } : undefined;
   }
 
-  private filesPath(info: PlaceInfo, inside: string): string {
+  filesPath(info: PlaceInfo, inside: string): string {
     return [...info.segments, ...(inside ? inside.split('/') : [])].join('/');
   }
 
   /** May the caller read this place's files? Repositories: repository:read; data: project:settings:read too. */
-  private async readable(caller: FilesCaller, projectId: string, info: PlaceInfo | undefined): Promise<boolean> {
+  async readable(caller: FilesCaller, projectId: string, info: PlaceInfo | undefined): Promise<boolean> {
     if (!info) return false;
     const access = await caller.access(projectId);
     return access.read && (info.kind === 'repository' || access.data);
   }
 
   /** Where `filesPath` lives, for a caller who may read it; else "nothing at" (never "you may not"). */
-  private async readablePlace(caller: FilesCaller, projectId: string, filesPath: string): Promise<{ info: PlaceInfo; inside: string }> {
+  async readablePlace(caller: FilesCaller, projectId: string, filesPath: string): Promise<{ info: PlaceInfo; inside: string }> {
     const located = await this.locate(projectId, filesPath);
     if (!located || !(await this.readable(caller, projectId, located.info))) throw new FileNotFoundError(`Nothing at ${splitPath(filesPath).join('/')}`);
     return located;
@@ -341,7 +341,7 @@ function dataInfo(mount: DataPlace): PlaceInfo {
 }
 
 /** Who did something, in words: a person's name, or a task's number (and title). */
-class Labels {
+export class Labels {
   private readonly known = new Map<string, Promise<{ actorLabel?: string }>>();
   constructor(private readonly store: Store) {}
   of(actor: string): Promise<{ actorLabel?: string }> {

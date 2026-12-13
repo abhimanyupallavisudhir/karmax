@@ -159,9 +159,11 @@ export function changesFromDiff(diff: readonly DiffChange[]): FileActivityChange
 
 function row(change: DiffChange): FileActivityChange {
   const now = change.op === 'delete' ? undefined : change.after;
+  // A deleted file keeps the size it had (Trash shows it).
+  const sized = change.op === 'delete' ? change.before : now;
   return { path: change.path, op: change.op, kind: kindOf(change.after ?? change.before),
     ...(now?.type === 'file' && now.identity ? { contentId: now.identity } : {}),
-    ...(now?.type === 'file' && now.size !== undefined ? { size: now.size } : {}) };
+    ...(sized?.type === 'file' && sized.size !== undefined ? { size: sized.size } : {}) };
 }
 
 /**
