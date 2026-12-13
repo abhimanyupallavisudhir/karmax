@@ -1439,13 +1439,14 @@ export class Store {
       -- sub-section (\`grp\`), a blocked/dropped \`note\` and \`waitsOn\`; \`changedAt\` (what a
       -- reader sees changed: seen before, it is unseen again), \`sourceAt\` (when the agent wrote
       -- it: its message), \`seenAllAt\` (seen by everyone then: items finished before seen marks),
-      -- \`task\` (the task that does a work item: its end closes it, § Work that ends by itself).
+      -- \`task\` (the task that does a work item: its end closes it, § Work that ends by itself),
+      -- \`attachments\` (JSON: what the agent attached, files by their saved copy, § Attachments).
       CREATE TABLE IF NOT EXISTS task_todos (
         taskId TEXT NOT NULL, id TEXT NOT NULL, text TEXT NOT NULL, body TEXT, position REAL, owner TEXT NOT NULL,
         done INTEGER NOT NULL DEFAULT 0, doneBy TEXT, doneAt INTEGER,
         createdBy TEXT NOT NULL, createdAt INTEGER NOT NULL, updatedAt INTEGER NOT NULL,
         deletedAt INTEGER, notice TEXT, noticeBy TEXT,
-        section TEXT, status TEXT, grp TEXT, note TEXT, waitsOn TEXT, changedAt INTEGER, sourceAt INTEGER, seenAllAt INTEGER, task TEXT,
+        section TEXT, status TEXT, grp TEXT, note TEXT, waitsOn TEXT, changedAt INTEGER, sourceAt INTEGER, seenAllAt INTEGER, task TEXT, attachments TEXT,
         PRIMARY KEY (taskId, id)
       );
       -- Who has seen which item of a task's Status card (per person, wiki features/task-status § Seen):
@@ -1737,6 +1738,8 @@ export class Store {
     // The task that does a work item: its end closes the item (wiki features/task-status § Work that ends by itself).
     if (!todoCols.some(column => column.name === 'task')) await this.db.exec('ALTER TABLE task_todos ADD COLUMN task TEXT');
     await this.db.exec('CREATE INDEX IF NOT EXISTS idx_task_todos_task ON task_todos(task) WHERE task IS NOT NULL');
+    // What the agent attached to an item (wiki features/task-status § Attachments).
+    if (!todoCols.some(column => column.name === 'attachments')) await this.db.exec('ALTER TABLE task_todos ADD COLUMN attachments TEXT');
     await this.db.exec(`UPDATE task_todos SET
         section = CASE WHEN owner = 'you' THEN 'you' ELSE 'work' END,
         status = CASE WHEN owner = 'you' THEN NULL WHEN done = 1 THEN 'done' ELSE 'working' END,
@@ -7381,17 +7384,18 @@ export class Store {
   /** Write one row of a card whole (under its lock, in the caller's transaction). */
   private async writeTodoRow(taskId: string, next: TodoRow): Promise<void> {
     (await this.db.prepare(`INSERT INTO task_todos (taskId, id, text, body, position, owner, done, doneBy, doneAt, createdBy, createdAt, updatedAt, deletedAt, notice, noticeBy,
-        section, status, grp, note, waitsOn, changedAt, sourceAt, seenAllAt, task)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        section, status, grp, note, waitsOn, changedAt, sourceAt, seenAllAt, task, attachments)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT (taskId, id) DO UPDATE SET text=excluded.text, body=excluded.body, position=excluded.position, owner=excluded.owner,
         done=excluded.done, doneBy=excluded.doneBy,
         doneAt=excluded.doneAt, createdBy=excluded.createdBy, createdAt=excluded.createdAt, updatedAt=excluded.updatedAt,
         deletedAt=excluded.deletedAt, notice=excluded.notice, noticeBy=excluded.noticeBy,
         section=excluded.section, status=excluded.status, grp=excluded.grp, note=excluded.note, waitsOn=excluded.waitsOn,
-        changedAt=excluded.changedAt, sourceAt=excluded.sourceAt, seenAllAt=excluded.seenAllAt, task=excluded.task`)
+        changedAt=excluded.changedAt, sourceAt=excluded.sourceAt, seenAllAt=excluded.seenAllAt, task=excluded.task, attachments=excluded.attachments`)
       .run(taskId, next.id, next.title, next.body ?? null, next.position ?? null, next.section === 'you' ? 'you' : 'agent', next.done ? 1 : 0, next.doneBy ?? null, next.doneAt ?? null, next.createdBy,
         next.createdAt, next.updatedAt, next.deletedAt ?? null, next.notice ?? null, next.noticeBy ?? null,
-        next.section, next.status ?? null, next.group ?? null, next.note ?? null, next.waitsOn ?? null, next.changedAt, next.sourceAt ?? null, next.seenAllAt ?? null, next.task ?? null));
+        next.section, next.status ?? null, next.group ?? null, next.note ?? null, next.waitsOn ?? null, next.changedAt, next.sourceAt ?? null, next.seenAllAt ?? null, next.task ?? null,
+        next.attachments?.length ? JSON.stringify(next.attachments) : null));
   }
 
   /**
@@ -13670,7 +13674,12 @@ function rowToBookmark(row: BookmarkDbRow): BookmarkRow {
 }
 
 /** A task_todos row as SQLite or PostgreSQL returns it. */
-type TodoDbRow = Record<keyof TodoRow, string | number | null>;
+type TodoDbRow = Record<Exclude<keyof TodoRow, 'attachments'>, string | number | null> & { attachments?: string | null };
+/** An item's attachments as stored (JSON), when it has any. */
+function todoAttachments(raw: unknown): { attachments?: TodoRow['attachments'] } {
+  if (typeof raw !== 'string' || !raw) return {};
+  try { const list = JSON.parse(raw); return Array.isArray(list) && list.length ? { attachments: list } : {}; } catch { return {}; }
+}
 function rowToTodo(row: TodoDbRow & { text?: unknown; grp?: unknown }): TodoRow {
   const section = (['you', 'answers', 'info', 'work'] as const).find((name) => name === row.section) ?? (row.owner === 'you' ? 'you' : 'work');
   const status = (['todo', 'working', 'blocked', 'done', 'dropped'] as const).find((name) => name === row.status);
@@ -13678,7 +13687,7 @@ function rowToTodo(row: TodoDbRow & { text?: unknown; grp?: unknown }): TodoRow 
     ...(row.position != null ? { position: Number(row.position) } : {}), section, owner: section === 'you' ? 'you' : 'agent', done: !!Number(row.done),
     ...(status ? { status } : section === 'work' ? { status: Number(row.done) ? 'done' : 'working' } : {}),
     ...(row.grp ? { group: String(row.grp) } : {}), ...(row.note ? { note: String(row.note) } : {}), ...(row.waitsOn ? { waitsOn: String(row.waitsOn) } : {}),
-    ...(row.task ? { task: String(row.task) } : {}),
+    ...(row.task ? { task: String(row.task) } : {}), ...todoAttachments(row.attachments),
     changedAt: Number(row.changedAt ?? row.updatedAt), ...(row.sourceAt != null ? { sourceAt: Number(row.sourceAt) } : {}),
     ...(row.seenAllAt != null ? { seenAllAt: Number(row.seenAllAt) } : {}),
     ...(row.doneBy ? { doneBy: String(row.doneBy) } : {}), ...(row.doneAt != null ? { doneAt: Number(row.doneAt) } : {}),

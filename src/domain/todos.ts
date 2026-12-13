@@ -17,6 +17,15 @@
  */
 
 import type { DecisionKind } from './decision-kinds.js';
+import type { ReviewAction } from './types.js';
+
+/**
+ * What an agent attaches to an item (wiki features/task-status § Attachments):
+ * a Review action's shape — `open` a file of its world or a web page, `run`
+ * a command in its world. A file is saved when attached (`artifact`: its saved
+ * copy's id), so the item keeps showing what it showed when the agent wrote it.
+ */
+export type StatusAttachment = Pick<ReviewAction, 'label' | 'command' | 'server' | 'openUrls' | 'target' | 'artifact'> & { kind: 'open' | 'run' };
 
 /** `you`: whoever the task waits on (normally its creator). `agent`: its agents.
  *  Kept for callers from before sections: `you` is the Needs-you section, `agent` every other. */
@@ -74,6 +83,8 @@ export interface TodoItem {
    *  cancelled — and the card's agent hears it (wiki features/task-status §
    *  Work that ends by itself). */
   task?: string;
+  /** Evidence the agent attached: files (saved when attached), pages and commands, shown under its body. */
+  attachments?: StatusAttachment[];
   /** Its place in its group (people drag it); ties fall back to age. */
   position?: number;
   /** Needs you: ticked. Agent's work: status `done`. */
