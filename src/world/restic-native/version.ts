@@ -114,13 +114,15 @@ export async function writeVersion(repository: NativeRepository, base: VersionBa
         summary: { backup_start: at, backup_end: new Date(now()).toISOString(), files_new: 0, files_changed: 0, files_unmodified: 0,
           dirs_new: 0, dirs_changed: 0, dirs_unmodified: 0, data_blobs: writer.stats.dataBlobs, tree_blobs: writer.stats.treeBlobs,
           data_added: writer.stats.dataAdded, data_added_packed: writer.stats.dataAddedPacked,
-          total_files_processed: files, total_bytes_processed: bytes },
+          // Never below zero: restic reads these as unsigned and refuses the whole repository over a negative one
+          // (a base whose totals were unknown, then a delete; found by C1's tests).
+          total_files_processed: Math.max(0, files), total_bytes_processed: Math.max(0, bytes) },
       };
     };
     if (!partOf) {
       const delta = [...editor.deltas.values()].reduce((sum, one) => ({ files: sum.files + one.files, bytes: sum.bytes + one.bytes }), { files: 0, bytes: 0 });
       const tree = await editor.saveRoot(writer, await editor.save(writer));
-      const files = (base?.files ?? 0) + delta.files, bytes = (base?.bytes ?? 0) + delta.bytes;
+      const files = Math.max(0, (base?.files ?? 0) + delta.files), bytes = Math.max(0, (base?.bytes ?? 0) + delta.bytes);
       await writer.flush();
       const snapshot = await writer.saveUnpacked('snapshots', snapshotOf(tree, base?.snapshot, files, bytes));
       return { snapshot, files, bytes, added: writer.stats.dataAddedPacked, fresh: [snapshot], results, stats: writer.stats };
