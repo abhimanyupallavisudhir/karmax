@@ -13131,7 +13131,7 @@ export class Gateway {
       if (await store.kvGet(key)) return { status: 200, body: { routed: true, again: true } };
       await store.kvSet(key, String(Date.now()));
       const routed = await this.deps.api!.routeSpendByAuthorizer(request, card);
-      return { status: 200, body: { routed: !!routed?.audience.length, ...(routed ?? {}) } };
+      return { status: 200, body: { routed: !!routed?.audience.length, ...routed } };
     }
     if (!card.scopeId) return { status: 200, body: { routed: false } };
     if (!this.deps.paymentRegistry && !this.deps.payments) return { status: 503, body: { error: 'payments are unavailable' } };
