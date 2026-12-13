@@ -642,6 +642,12 @@ export class VaultItems {
     return (await this.personalItems(owner)).find((item) => item.id === itemId);
   }
 
+  /** Whose own item `itemId` is, if a person's: whether or not they are still a member here (an approval of it
+   * must not be judged as the organization's once they left). */
+  async personalOwner(itemId: string): Promise<string | undefined> {
+    return (await this.store.kvGet(kvPersonalOwner(itemId))) ?? undefined;
+  }
+
   /** An item a request of this organization names: the organization's, a
    * project's, or a member's own. */
   async decisionItem(itemId: string): Promise<VaultItem | undefined> {
@@ -1037,8 +1043,7 @@ export class VaultItems {
       const projectId = (await this.store.taskAttribution?.(taskId))?.projectId;
       const kept: Capability[] = [];
       for (const extension of await this.extensions(taskId))
-        if (await approvalHolds(this.store, { capability: extension.cap, by: extension.grantedBy, kind: 'credential' },
-          { taskId, organizationId: this.organizationId, ...(projectId ? { projectId } : {}) })) kept.push(extension.cap);
+        if (await this.approvalStands(extension.cap, extension.grantedBy, taskId, projectId)) kept.push(extension.cap);
       return kept;
     })();
     this.liveExtensions.set(taskId, reading);
@@ -1336,15 +1341,25 @@ export class VaultItems {
     return approvals[0] ? { lapsed: approvals[0] } : {};
   }
 
-  /** Whether the person who decided `request` may still approve `item`. An
-   * Authorizer or a task's agent is checked for its own authority as it decides. */
+  /** Whether the person who decided `request` may still approve `item` (`approvalStands`). */
   private async approverHolds(request: CredentialAccessRequest, item: VaultItem): Promise<boolean> {
-    const by = request.resolution?.by ?? '';
-    if (item.ownerUserId) return this.ownerDecided(by, item.ownerUserId);
-    if (by.startsWith('user:') && await this.store.kvGet(`account-closed:${by.slice('user:'.length)}`)) return false;
     const projectId = (await this.store.taskAttribution?.(request.taskId))?.projectId ?? request.projectId;
-    return approvalHolds(this.store, { capability: `use-credential:item:${item.id}`, by, kind: 'credential' },
-      { taskId: request.taskId, organizationId: this.organizationId, ...(projectId ? { projectId } : {}) });
+    return this.approvalStands(`use-credential:item:${item.id}`, request.resolution?.by ?? '', request.taskId, projectId, item);
+  }
+
+  /**
+   * Whether a credential approved for a task by `by` still stands: one rule for the vault's "for this task"
+   * coverage, `extensionCaps` and (through `approverHoldsNow`) a running turn's token. A person's own item: while
+   * its owner, or the Authorizer they chose, could still decide it (`ownerDecided`). Any other: while its approver
+   * could still decide it (approvals.ts, connected in production; a closed account never).
+   */
+  private async approvalStands(capability: Capability, by: string, taskId: string, projectId: string | undefined, known?: VaultItem): Promise<boolean> {
+    const itemId = capability.startsWith('use-credential:item:') ? capability.slice('use-credential:item:'.length) : undefined;
+    const owner = known?.ownerUserId ?? (itemId ? await this.personalOwner(itemId) : undefined);
+    if (owner) return this.ownerDecided(by, owner);
+    if (by.startsWith('user:') && await this.store.kvGet(`account-closed:${by.slice('user:'.length)}`)) return false;
+    return approvalHolds(this.store, { capability, by, kind: 'credential' },
+      { taskId, organizationId: this.organizationId, ...(projectId ? { projectId } : {}) });
   }
 
   /** Whether `by` may still answer for `owner`'s item here: the owner while a

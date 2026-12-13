@@ -22,6 +22,7 @@ import { KarmaxApi } from '../src/platform/api.js';
 import { TokenAuthority, connectLiveAuthority } from '../src/platform/tokens.js';
 import { VaultItems, type CredentialAccessRequest, type VaultItem } from '../src/autonomy/vault-items.js';
 import { PermissionRequests } from '../src/platform/permission-requests.js';
+import { approvalHolds } from '../src/platform/approvals.js';
 import { baseTaskAuthority, beyondPerson, personGrantNow, taskAuthorityNow, delegationReaching, turnApprovals } from '../src/platform/task-authority.js';
 import { allows, attenuate, OWN_TASK_CAPABILITIES } from '../src/platform/capabilities.js';
 import { PROJECT_OWNER_CAPABILITY } from '../src/platform/owner-authority.js';
@@ -717,6 +718,19 @@ describe.each(storeBackends)('permission engine properties ($name)', ({ name, op
           expect(decision.allow, `${decider} deciding ${kind} for ${owner} (member ${member}, chosen ${chooses}, avatarDecides ${avatarDecides}): ${JSON.stringify(decision.reasons)}`)
             .toBe(expected);
         }
+        // An approval of a person's own credential "for this task" holds exactly while they — or the Authorizer they
+        // chose — could decide it now: the one rule every approval check shares (approvals.ts → approverHoldsNow).
+        const someTask = ownersTask?.id ?? world.tasks[0]?.id;
+        if (kind === 'credential' && someTask) {
+          const item = await VaultItems.personal(s.store, undefined, owner).save({ type: 'login', label: 'GitHub', domains: ['github.com'] });
+          const stands = (by: string) => approvalHolds(s.store, { capability: `use-credential:item:${item.id}`, by, kind: 'credential' },
+            { taskId: someTask, organizationId: world.organizationId });
+          expect(await stands(`user:${owner}`), `${owner}'s own approval (member ${member})`).toBe(member);
+          if (personal) expect(await stands(`avatar:${personal.id}`), `their Authorizer's (chosen ${chooses}, member ${member})`).toBe(chooses && member);
+          if (another) expect(await stands(`avatar:${another.id}`), 'another Authorizer\'s').toBe(false);
+          for (const other of others) expect(await stands(`user:${other}`), `${other}'s, for ${owner}'s item`).toBe(false);
+          judged++;
+        }
       }), options(name, 50));
     process.stderr.write(`[authz properties ${name}] 3: ${judged} owner-only decisions\n`);
   }, 180_000);
@@ -1392,6 +1406,96 @@ describe('the eight bugs of the week (fixed examples)', () => {
    * they could still give it: lowering the approver ends it at the next check, mid-turn too. Before, an approved
    * permission stayed for the task's whole life whatever happened to its approver.
    */
+  /**
+   * The approver bound for credentials is one rule (approverHoldsNow, task #1215's review): a person's own item
+   * approved "for this task" holds while its owner — or the Authorizer they chose — could still decide it, the
+   * vault's owner rule (`VaultItems.ownerDecided`), whatever they hold; any other item while its approver could
+   * decide it in the item's own project. Found in review: a Developer's approval of their own login read as
+   * "can no longer approve it" through `extensionCaps` and the turn's token while the vault's request check
+   * said it held, because the bound judged every credential by credential:reveal.
+   */
+  it('a person\'s own credential approved for a task holds while its owner (or the Authorizer they chose) could decide it', async () => {
+    const f = await organization();
+    const personal = VaultItems.personal(f.store, undefined, 'dev');
+    const login = await personal.save({ type: 'login', label: 'Dev GitHub', domains: ['github.com'], policy: { use: 'ask', reveal: 'ask' } });
+    const viaAuthorizer = await personal.save({ type: 'login', label: 'Dev GitLab', domains: ['gitlab.com'], policy: { use: 'ask', reveal: 'ask' } });
+    // A task of someone else's (Grace's) uses Dana's logins; Dana is a Developer: no credential:reveal anywhere.
+    const task = await f.api.createTask(await f.session('admin', f.site.id), { projectId: f.site.id, workflow: 'just-do', prompt: 'push', draft: true,
+      authorization: { level: 'developer', scope: 'projects', projectIds: [f.site.id] } });
+    await f.view(task.id);
+    // A task's vault, as a gateway request or a turn of it builds one.
+    const forTask = () => new VaultItems(f.store, undefined, undefined, f.org.id, undefined, f.site.id, { taskId: task.id });
+    const vault = forTask();
+    const allow = async (itemId: string, by: string) => {
+      const asked = await vault.request({ taskId: task.id, caps: [], itemId, mode: 'use', why: 'push the fix' });
+      expect(asked.status).toBe('needs_approval');
+      await vault.resolve(asked.requestId!, { action: 'task', by });
+      // The one-shot pass the resolve left is spent by the first use.
+      expect((await vault.access([], task.id, (await vault.decisionItem(itemId))!, 'use', { consume: true })).status).toBe('granted');
+    };
+    // Dana allows her GitHub login; the Authorizer she chose allows her GitLab one.
+    await allow(login.id, 'user:dev');
+    const authorizer = await f.store.createTask({ projectId: f.site.id, title: 'Dana’s Authorizer', workflow: 'just-do', workflowVersion: '1',
+      params: { prompt: 'Decide for me', avatar: { callableBy: [], roles: ['confirm'] } }, createdBy: { kind: 'user', userId: 'dev' } });
+    await f.store.kvSet(personalAvatarKey('dev', f.org.id), authorizer.id);
+    await allow(viaAuthorizer.id, `avatar:${authorizer.id}`);
+
+    // A person's own item approved "for this task" is answered by the decided request (never a task extension:
+    // `resolve`), which the vault holds by its owner rule; the one rule every approval check shares
+    // (`approvalHolds` → `approverHoldsNow`, connected as production connects it) must say the same.
+    const holds = async (item: VaultItem, by: string) => {
+      const cap = `use-credential:item:${item.id}`;
+      const fresh = forTask();
+      expect(await fresh.extensionCaps(task.id)).not.toContain(cap);
+      return {
+        // (Once its owner has left, the organization no longer finds the item: ask with the one Dana saved.)
+        vault: (await fresh.access([], task.id, (await fresh.decisionItem(item.id)) ?? item, 'use')).status === 'granted',
+        rule: await approvalHolds(f.store, { capability: cap, by, kind: 'credential' }, { taskId: task.id, organizationId: f.org.id }),
+      };
+    };
+    const byAuthorizer = `avatar:${authorizer.id}`;
+    expect(await holds(login, 'user:dev')).toEqual({ vault: true, rule: true });
+    expect(await holds(viaAuthorizer, byAuthorizer)).toEqual({ vault: true, rule: true });
+    // Someone else (an Administrator) answers nothing for Dana's items, by either check.
+    expect((await approvalHolds(f.store, { capability: `use-credential:item:${login.id}`, by: 'user:admin', kind: 'credential' },
+      { taskId: task.id, organizationId: f.org.id }))).toBe(false);
+
+    // Dana chooses no Authorizer any more: what it allowed ends; what she allowed herself stays.
+    await f.store.kvDelete(personalAvatarKey('dev', f.org.id));
+    expect(await holds(viaAuthorizer, byAuthorizer)).toEqual({ vault: false, rule: false });
+    expect(await holds(login, 'user:dev')).toEqual({ vault: true, rule: true });
+    // Dana leaves the organization: her own approval ends too.
+    await f.store.deprovisionOrganizationUser(f.org.id, 'dev');
+    expect(await holds(login, 'user:dev')).toEqual({ vault: false, rule: false });
+  });
+
+  it('a project\'s own credential approved for its task holds while its approver maintains that project', async () => {
+    const f = await organization();
+    const world = { organizationId: f.org.id } as World;
+    await f.store.setOrganizationMembership(f.org.id, 'maint', 'member');
+    await f.authorization.grant('system:test', { principalId: 'user:maint', scopeKey: projectScope(f.site.id), profileId: 'maintainer' });
+    const vault = new VaultItems(f.store, undefined, undefined, f.org.id);
+    const key = await vault.save({ type: 'api-key', label: 'Site deploy key', domains: ['deploy.example'], ownerProjectId: f.site.id, policy: { use: 'ask', reveal: 'ask' } });
+    const cap = `use-credential:item:${key.id}`;
+    const task = await f.api.createTask(await f.session('dev', f.site.id), { projectId: f.site.id, workflow: 'just-do', prompt: 'deploy', draft: true,
+      authorization: { level: 'developer', scope: 'projects', projectIds: [f.site.id] } });
+    await f.view(task.id);
+    const asked = await vault.request({ taskId: task.id, caps: [], itemId: key.id, mode: 'use', why: 'deploy' });
+    await vault.resolve(asked.requestId!, { action: 'task', by: 'user:maint' });
+    expect((await vault.access([], task.id, (await vault.get(key.id))!, 'use', { consume: true })).status).toBe('granted');
+    const nextTurn = async () => allows((await taskAuthorityNow(f.store, f.authorization, (await f.store.getTask(task.id))!)).capabilities, cap);
+    const turn = await turnToken(f, world, task.id);
+    expect(await nextTurn()).toBe(true);
+    expect((await new VaultItems(f.store, undefined, undefined, f.org.id).access([], task.id, (await vault.get(key.id))!, 'use')).status).toBe('granted');
+    expect((await f.engine.check(turn.token, cap as never, { projectId: f.site.id })).ok).toBe(true);
+    // No longer a maintainer of the project that owns it: the approval ends.
+    await f.authorization.revoke('system:test', 'user:maint', projectScope(f.site.id));
+    await f.authorization.grant('system:test', { principalId: 'user:maint', scopeKey: projectScope(f.site.id), profileId: 'developer' });
+    expect(await nextTurn()).toBe(false);
+    expect((await new VaultItems(f.store, undefined, undefined, f.org.id).access([], task.id, (await vault.get(key.id))!, 'use')).status).toBe('needs_approval');
+    expect((await f.engine.check(turn.token, cap as never, { projectId: f.site.id })).ok).toBe(false);
+  });
+
   it('approvals hold while their approver could still give them, mid-turn too', async () => {
     const f = await organization();
     const world = { organizationId: f.org.id } as World;

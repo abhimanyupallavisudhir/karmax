@@ -9,7 +9,7 @@ import type { TokenAuthority } from './tokens.js';
 import { DELEGATED_PROFILE, delegatedFromParent, delegatingAncestors } from './delegation.js';
 import type { VaultTaskPolicyOverrides } from '../autonomy/vault-items.js';
 import { MAIN_AGENT } from '../domain/participants.js';
-import { ownerAuthority, PROJECT_OWNER_CAPABILITY } from './owner-authority.js';
+import { operatorOutside, ownerAuthority, PROJECT_OWNER_CAPABILITY } from './owner-authority.js';
 import type { Approval, ApprovalPlace } from './approvals.js';
 import { principalTaskId } from './decision-maker.js';
 import { participantAuthorization } from './agent-authority.js';
@@ -93,37 +93,52 @@ export async function credentialGrantsNow(grants: Capability[], held: Capability
 
 /**
  * Whether whoever approved `approval` for a task could still give it now (approvals.ts; wiki
- * features/permission-engine § Approvals), where the task acts: a permission while they hold it there (what
- * approving its request took, `decisionHolds`), a vault credential while they could still decide its request
- * (credential:reveal, or the item's own project's maintainers: rules/requests.ts). The approver is a person (their
- * authority now; a closed account holds nothing), an Authorizer (its authority now: disabled, nothing) or a task's agent
- * (a sub-task's parent that approved: that task's authority now).
+ * features/permission-engine § Approvals): what deciding its request takes, judged now. A permission: holding it where
+ * the task acts (what approving took, `decisionHolds`). A vault credential: a person's own item while its owner, or the
+ * Authorizer they chose, could still decide it (the vault's owner rule, `VaultItems.ownerDecided`, whatever either
+ * holds); any other item while its approver could decide it in the project that owns it, else the organization
+ * (credential:reveal, or a maintainer of the item's own project: rules/requests.ts). The approver is a person (their
+ * authority now; a closed account holds nothing), an Authorizer (its authority now: disabled, nothing) or a task's
+ * agent (a sub-task's parent that approved: that task's authority now).
  */
 export async function approverHoldsNow(store: Store, authorization: AuthorizationService, approval: Approval & { by: string },
   place: ApprovalPlace): Promise<boolean> {
   const projectId = place.projectId ?? await store.taskProjectIdAsync(place.taskId);
   if (!projectId) return false;
-  const seen = new Set([...place.seen ?? [], place.taskId]);
   const by = approval.by;
+  let where = projectId;
+  let ownerProjectId: string | undefined;
+  let organizationId = place.organizationId;
+  if (approval.kind === 'credential') {
+    organizationId ??= (await store.getProject(projectId))?.organizationId ?? 'org_personal';
+    const vault = new VaultItems(store, undefined, undefined, organizationId);
+    const itemId = approval.capability.startsWith('use-credential:item:') ? approval.capability.slice('use-credential:item:'.length) : undefined;
+    // A person's own item is theirs to decide whether or not the organization still finds it (they may have left).
+    const owner = itemId ? await vault.personalOwner(itemId) : undefined;
+    if (owner) return vault.ownerDecided(by, owner);
+    const item = itemId ? await vault.decisionItem(itemId).catch(() => undefined) : undefined;
+    ownerProjectId = item?.ownerProjectId;
+    where = ownerProjectId ?? projectId;
+    // The installation's operator outside this organization decides none of its credentials (OB-1, rules/requests.ts).
+    if (await operatorOutside(store, by.startsWith('user:') ? by : undefined, organizationId)) return false;
+  }
+  const seen = new Set([...place.seen ?? [], place.taskId]);
   let held: Capability[];
   if (by.startsWith('user:')) {
     if (await store.kvGet(`account-closed:${by.slice('user:'.length)}`)) return false;
-    held = await authorization.capabilities(by, projectId, place.organizationId);
+    held = await authorization.capabilities(by, where, organizationId);
   } else if (by.startsWith('avatar:')) {
     const id = by.slice('avatar:'.length);
     const task = seen.has(id) ? undefined : await store.getTask(id);
     const avatar = task ? await avatarOfTask(store, task) : undefined;
-    held = avatar ? await avatarAuthorizationCapabilities(store, authorization, avatar, projectId) : [];
+    held = avatar ? await avatarAuthorizationCapabilities(store, authorization, avatar, where) : [];
   } else {
     const taskId = principalTaskId(by);
     const task = taskId && !seen.has(taskId) ? await store.getTask(taskId) : undefined;
     held = task ? (await taskAuthorityNow(store, authorization, task, { seen })).capabilities : [];
   }
   if (approval.kind === 'permission') return allows(held, approval.capability);
-  const itemId = approval.capability.startsWith('use-credential:item:') ? approval.capability.slice('use-credential:item:'.length) : undefined;
-  const organizationId = place.organizationId ?? (await store.getProject(projectId))?.organizationId ?? 'org_personal';
-  const item = itemId ? await new VaultItems(store, undefined, undefined, organizationId).get(itemId).catch(() => undefined) : undefined;
-  return ownerAuthority(held, 'reveal', item?.ownerProjectId, projectId);
+  return ownerAuthority(held, 'reveal', ownerProjectId, where);
 }
 
 /**
