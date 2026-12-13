@@ -40,18 +40,21 @@ export class BlobWorkers {
     slot.sessions++;
     const session = this.nextSession++;
     let ended = false;
-    const send = async (data: Uint8Array | undefined, end: boolean) => {
+    const ask = async (data: Uint8Array | undefined, end: boolean, rest = false) => {
       // A copy of just these bytes, moved to the worker (a view's whole buffer would be cloned).
       const buffer = data ? new Uint8Array(data).buffer : undefined;
-      const reply = await this.call(slot, { op: 'chunk', id: 0, session, polynomial, ...(buffer ? { data: buffer } : {}), ...(end ? { end } : {}) },
-        buffer ? [buffer] : [], data?.length ?? 0);
+      const reply = await this.call(slot, { op: 'chunk', id: 0, session, polynomial, ...(buffer ? { data: buffer } : {}), ...(end ? { end } : {}),
+        ...(rest ? { rest } : {}) }, buffer ? [buffer] : [], data?.length ?? 0);
       if (!('chunks' in reply)) throw new Error('the chunker answered something else');
-      return reply.chunks.map((chunk) => ({ id: chunk.id, data: Buffer.from(chunk.data) }));
+      return reply;
     };
+    const send = async (data: Uint8Array | undefined, end: boolean) =>
+      (await ask(data, end)).chunks.map((chunk) => ({ id: chunk.id, data: Buffer.from(chunk.data) }));
     const finish = () => { if (!ended) { ended = true; slot.sessions--; } };
     return {
       push: (data) => send(data, false).catch((error) => { finish(); throw error; }),
       end: () => send(undefined, true).finally(finish),
+      rest: () => ask(undefined, true, true).then((reply) => Buffer.from(reply.rest ?? new ArrayBuffer(0))).finally(finish),
       drop: () => { if (ended) return; finish(); if (this.slots.includes(slot)) slot.worker.postMessage({ op: 'drop', session } satisfies BlobWorkerRequest); },
     };
   }
@@ -129,6 +132,8 @@ export class BlobWorkers {
 export interface ChunkSession {
   push(data: Uint8Array): Promise<Array<{ id: string; data: Buffer }>>;
   end(): Promise<Array<{ id: string; data: Buffer }>>;
+  /** End the session without its last chunk: the bytes after the last cut, uncut (Chunker.rest). */
+  rest(): Promise<Buffer>;
   /** Give up the file (its chunker's bytes are dropped). */
   drop(): void;
 }

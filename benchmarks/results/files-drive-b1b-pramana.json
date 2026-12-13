@@ -1,0 +1,61 @@
+{
+  "machine": {
+    "cpus": 8,
+    "cpu": "Intel(R) Xeon(R) Processor @ 2.60GHz",
+    "memoryGB": 8.3,
+    "node": "v22.16.0"
+  },
+  "at": "2026-12-13T11:16:39.866Z",
+  "dir": "/tmp/bench-pramana",
+  "results": {
+    "small10k": {
+      "oneRequestMs": {
+        "median": 217.30070299999898,
+        "p90": 224.7577029999993,
+        "min": 215.55278800000087,
+        "max": 227.602815000002
+      },
+      "resumableMs": {
+        "median": 422.2048520000026,
+        "p90": 435.17094,
+        "min": 419.47433399999863,
+        "max": 437.61217699999906
+      },
+      "runs": 20,
+      "note": "warm (2 runs dropped); one request = POST uploads + POST changes; resumable = POST (create) + PATCH + POST changes"
+    },
+    "upload2g": {
+      "bytes": 2147483648,
+      "createMs": 3.6,
+      "sendS": 23.73,
+      "writeMs": 220.8,
+      "totalS": 23.95,
+      "throughputMiBs": 85.5,
+      "parts": 4,
+      "partS": [
+        0.69,
+        2.59,
+        12.27,
+        8.18
+      ],
+      "serverRssBaseMB": 796.9,
+      "serverRssPeakMB": 991.9,
+      "tempPeakBytes": 0,
+      "storedBytes": 2149561378,
+      "readBackSha256Matches": true
+    },
+    "resume50": {
+      "bytes": 2147483648,
+      "cutAtBytes": 1073741824,
+      "keptBytes": 1073741824,
+      "lostBytes": 0,
+      "offsetSettledMs": 58.4,
+      "firstHalfS": 10.84,
+      "resumeS": 11.32,
+      "totalS": 22.46,
+      "serverRssPeakMB": 997.4,
+      "tempPeakBytes": 0,
+      "readBackSha256Matches": true
+    }
+  }
+}

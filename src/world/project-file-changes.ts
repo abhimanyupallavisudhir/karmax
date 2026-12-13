@@ -50,13 +50,26 @@ export type FileChange =
   | { op: 'write'; path: string; source: string; expect?: string | null;
     /** An upload kept out of Git: as data (in `dataFolder`, a new folder of
      * data, when given), or as a secret. Branch views only. */
-    keep?: 'data' | 'secret'; dataFolder?: string }
+    keep?: 'data' | 'secret'; dataFolder?: string;
+    /** A resumable upload's bytes, stored already in its data (then `source` is unused). */
+    stored?: StoredUpload }
   | { op: 'mkdir'; path: string }
   | { op: 'delete'; path: string }
   /** From this view, or `fromView` (a paste from another view or the default). */
   | { op: 'copy' | 'move'; from: string; to: string; fromView?: FileView };
 
 export class FileConflictError extends Error {}
+
+/** The organization's storage quota is used up (HTTP 507, as every refusal for room: uploads, the repository server). */
+export class StorageQuotaError extends FileAccessError {
+  constructor() { super('Not enough storage: the organization’s storage quota is used up.'); this.name = 'StorageQuotaError'; }
+}
+
+/** A complete resumable upload: blobs of the repository of the data it was made for (wiki features/project-files § Resumable uploads). */
+export interface StoredUpload { attachmentId: string; content: string[]; size: number }
+
+/** Why a repository refuses what a resumable upload brings (the console shows it on hover). */
+export const LARGE_FILES_IN_DATA = 'Large files belong in data: keep this file as data (a repository takes files of up to 512 MB in one request).';
 
 export interface ApplyOptions {
   /** May the caller read the project's data (a paste from it)? */
@@ -97,11 +110,15 @@ export interface FileKeeping {
   save(attachmentId: string, source: string, baseRevisionId: string | undefined): Promise<void>;
   /** A new data resource at `place`: `source` is its folder, or its one file. */
   create(projectId: string, place: KeptPlace, shape: 'directory' | 'file', source: string): Promise<string>;
+  /** A new data resource at `place`, with no version yet: a resumable upload's bytes go into it as they come. */
+  prepare?(projectId: string, place: KeptPlace, shape: 'directory' | 'file'): Promise<{ id: string; name: string }>;
   /** `source` kept as a secret at `place` (a .env: each variable). Returns the names stored. */
   secret(projectId: string, place: KeptPlace, source: string): Promise<string[]>;
   /** The project's top-level data ("Files", empty, on demand): made once, or the one already there. */
   topLevel?(projectId: string): Promise<DataPlace>;
 }
+
+const RESUMABLE_UNAVAILABLE = 'Resumable uploads aren’t available for this data here: upload the file in one request.';
 
 /** Restoring more than this to change one file takes too long here. */
 export const DATA_EDIT_MAX = 2 * 1024 ** 3;
@@ -128,7 +145,7 @@ interface GitPlace { name: string; segments: string[]; role: 'development' | 'pr
 /** One change inside a data resource's folder (paths relative to it).
  * `expect`: the content identity a write replaces (an editor's save), or null for a new file. */
 export type DataOp =
-  | { op: 'write'; path: string; source: string; expect?: string | null }
+  | { op: 'write'; path: string; source: string; expect?: string | null; stored?: { content: string[]; size: number } }
   | { op: 'delete' | 'mkdir'; path: string }
   | { op: 'copy' | 'move'; from: string; to: string };
 
@@ -330,6 +347,56 @@ export class ProjectFileChanges {
     return keep('conflict');
   }
 
+  /**
+   * The data a resumable upload to `target` stores its parts in (wiki
+   * features/project-files § Resumable uploads): data mounted there (or the
+   * project's top-level data, made on demand as a first write makes it), or,
+   * for a file kept as data in a repository's folder (`keep`), new data made
+   * now — at `dataFolder` when given — for its bytes to go into as they come.
+   * A repository itself takes no resumable upload: large files belong in
+   * data (LARGE_FILES_IN_DATA). Checked as a write is: who may change data.
+   */
+  async uploadTarget(projectId: string, view: FileView, target: string, request: { keep?: 'data'; dataFolder?: string }, options: ApplyOptions)
+    : Promise<{ attachmentId: string; name: string; made?: true }> {
+    const keeping = this.deps.keeping;
+    if (view.kind === 'task') throw new FileAccessError('In a task, an upload is a file of its world: upload it in one request.');
+    if (!keeping?.change || !nativeReads()) throw new FileAccessError(RESUMABLE_UNAVAILABLE);
+    const segments = splitPath(target);
+    if (!segments.length) throw new FileAccessError('Say where the file goes (path).');
+    let places = await this.deps.files.writePlaces(projectId, view);
+    if (places.kind !== 'branch') throw new FileAccessError(RESUMABLE_UNAVAILABLE);
+    const mayKeep = async () => {
+      if (options.mayKeep && !(await options.mayKeep())) throw new FileAccessError('Changing the project’s data needs project settings access (project:settings:write).');
+    };
+    if (keeping.topLevel && topLevelOpen(places) && outsidePlaces(segments, places)) {
+      await mayKeep();
+      const top = await keeping.topLevel(projectId);
+      places = { ...places, mounts: [...places.mounts.filter((mount) => mount.id !== top.id), top] };
+    }
+    const { mount, checkout } = placeOf(segments, places.mounts, places.checkouts);
+    if (mount) {
+      if (holdsOtherPlace(segments, [...places.mounts, ...places.checkouts], mount))
+        throw new FileAccessError(`${segments.join('/')} holds a repository or other data: change those in Settings.`);
+      const inside = segments.length - mount.segments.length;
+      if (mount.shape === 'file' ? inside !== 0 : inside === 0) throw new FileAccessError(`${mount.name} is data: remove or move it in Settings.`);
+      await mayKeep();
+      return { attachmentId: mount.id, name: mount.name };
+    }
+    if (!checkout || segments.length <= checkout.segments.length || request.keep !== 'data' || !keeping.prepare) throw new FileAccessError(LARGE_FILES_IN_DATA);
+    const inside = segments.slice(checkout.segments.length);
+    if (inside.includes('.git')) throw new FileAccessError('Git’s own files can’t be changed.');
+    let folder: string[] | undefined;
+    if (request.dataFolder) {
+      const named = splitPath(request.dataFolder);
+      if (named.length <= checkout.segments.length || !named.every((segment, at) => segments[at] === segment) || named.length >= segments.length)
+        throw new FileAccessError(`${target} is not in ${request.dataFolder}.`);
+      folder = named.slice(checkout.segments.length);
+    }
+    await mayKeep();
+    const made = await keeping.prepare(projectId, { repository: checkout.name, path: (folder ?? inside).join('/') }, folder ? 'directory' : 'file');
+    return { attachmentId: made.id, name: made.name, made: true };
+  }
+
   /** Where each upload (`path` where it lands, `size`) is best kept, in a
    * branch view: in Git, as data, or as a secret (`planUpload`). */
   async plan(projectId: string, view: FileView, items: Array<{ path: string; size: number }>): Promise<UploadPlan[]> {
@@ -394,6 +461,7 @@ export class ProjectFileChanges {
     const staging = `.karmax-injection/file-changes/${crypto.randomBytes(8).toString('hex')}`;
     for (const change of changes) {
       if (change.op === 'write') {
+        if (change.stored) throw new FileAccessError('In a task, an upload is a file of its world: upload it in one request.');
         const size = fs.statSync(change.source).size;
         if (size > CHANGE_LIMITS.file) throw new FileAccessError('Files over 512 MB can’t be uploaded here.');
         const tmp = `${staging}/${uploads.length}`;
@@ -476,6 +544,15 @@ export class ProjectFileChanges {
         continue;
       }
       const at = where((change as { path: string }).path);
+      if (change.op === 'write' && change.stored) {
+        // Its bytes are blobs of the data it was made for: written there or nowhere.
+        if (at.kind !== 'data' || at.mount.id !== change.stored.attachmentId)
+          throw new FileAccessError(at.kind === 'git' ? LARGE_FILES_IN_DATA : 'That upload was made for other data: upload the file again here.');
+        if (change.expect !== undefined) await this.checkDataVersion(projectId, view, change.path, change.expect, options);
+        addData(at.mount, { op: 'write', path: at.inside, source: '', stored: { content: change.stored.content, size: change.stored.size },
+          ...(change.expect !== undefined ? { expect: change.expect } : {}) });
+        continue;
+      }
       if (change.op === 'write' && change.keep && at.kind === 'git') {
         if (change.keep === 'secret') { secrets.push({ place: at.place, inside: at.inside, source: change.source }); continue; }
         // A new folder of data, or a file of data on its own.
@@ -546,6 +623,8 @@ export class ProjectFileChanges {
    * otherwise its current one restored, changed, saved. */
   private async changeData(mount: DataPlace, ops: DataOp[], scratch: string, via: 'files' | 'offline'): Promise<void> {
     const keeping = this.deps.keeping!;
+    const stored = ops.some((op) => op.op === 'write' && op.stored);
+    if (stored && !(keeping.change && nativeReads())) throw new FileAccessError(RESUMABLE_UNAVAILABLE);
     if (keeping.change && nativeReads()) {
       // A one-file resource is replaced whole: its one file, whatever it is named.
       const native = mount.shape === 'file' ? [{ ...(ops.at(-1) as Extract<DataOp, { op: 'write' }>), path: '' }] : ops;
@@ -555,10 +634,11 @@ export class ProjectFileChanges {
           const message = `${mount.name}: ${error.message}`;
           throw error.kind === 'conflict' ? new FileConflictError(message) : error.kind === 'missing' ? new FileNotFoundError(message) : new FileAccessError(message);
         }
-        if (error instanceof RepositoryQuotaExceeded) throw new FileAccessError('Not enough storage: the organization’s storage quota is used up.');
+        if (error instanceof RepositoryQuotaExceeded) throw new StorageQuotaError();
         if (error instanceof RepositoryLocked) throw new FileConflictError(`${mount.name} is busy (being cleaned up): try again in a few minutes.`);
         if (error instanceof RepositoryLockLost) throw new FileConflictError(`${mount.name}: nothing was saved (its storage stopped answering): try again.`);
         if (!(error instanceof NativeWriteUnavailable)) throw error;
+        if (stored) throw new FileAccessError(RESUMABLE_UNAVAILABLE);
       }
     }
     const root = path.join(scratch, 'data');
@@ -722,7 +802,7 @@ export class ProjectFileChanges {
 }
 
 type LocalChange =
-  | { op: 'write'; path: string; source: string; expect?: string | null; keep?: 'data' | 'secret'; dataFolder?: string }
+  | { op: 'write'; path: string; source: string; expect?: string | null; keep?: 'data' | 'secret'; dataFolder?: string; stored?: StoredUpload }
   | { op: 'mkdir'; path: string }
   | { op: 'delete'; path: string }
   | { op: 'copy' | 'move'; from: string; to: string };

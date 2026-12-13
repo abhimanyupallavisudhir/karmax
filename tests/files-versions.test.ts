@@ -1,6 +1,7 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { capsOf, projectFilesFixture, sh } from './helpers/project-files-fixture.js';
 import { insertFileActivity } from '../src/store/file-activity.js';
+import { RepositoryQuotaExceeded } from '../src/world/restic-native/index.js';
 
 /**
  * Versions and Trash through the API (wiki planned/files-drive D3, D4;
@@ -125,6 +126,15 @@ describe.each(databases)('Versions and Trash through Files ($name)', ({ url }) =
     expect((await f.raw(f.maintainer, 'site/data/raw/pages/b.csv', other.id)).body).toBe('b,c\n');
     expect((await f.raw(f.maintainer, 'site/data/raw/renamed.txt', other.id)).status).toBe(404);
     expect((await f.call('POST', '/files/versions/restore', f.maintainer, { path: 'site/data/raw/renamed.txt', id: other.id })).status).toBe(404);
+    // The organization's storage full (the writer refuses with RepositoryQuotaExceeded): 507, as every refusal for room; Trash's too.
+    const full = vi.spyOn(f.resources, 'restoreFiles').mockImplementation(async (_id, items) => items.map(() => ({ ok: false as const, error: new RepositoryQuotaExceeded(1000, 1000) })));
+    const refused = await f.call('POST', '/files/versions/restore', f.maintainer, { path: 'site/data/raw/renamed.txt', id: renamed[1].id });
+    expect([refused.status, refused.body.error]).toEqual([507, 'Not enough storage: the organization’s storage quota is used up.']);
+    expect((await f.change(f.maintainer, [{ op: 'delete', path: 'site/data/raw/pages/b.csv' }])).status).toBe(200);
+    const [deletedNow] = (await f.trash(f.maintainer)).body.items;
+    const trashFull = await f.call('POST', '/files/trash/restore', f.maintainer, { ids: [deletedNow.id] });
+    expect([trashFull.status, trashFull.body.failed[0].storageFull]).toEqual([507, true]);
+    full.mockRestore();
     // Restoring a version is audited.
     expect((await f.store.auditRecentByActionPrefix('files.versions.restore')).map((entry: any) => entry.detail?.path ?? JSON.parse(entry.detail ?? '{}').path))
       .toContain(file);

@@ -6,9 +6,9 @@ import {
 } from '../store/file-trash.js';
 import { activityActor, type FileActivityRow, type FileActivityVia } from '../domain/file-activity.js';
 import { FileAccessError, FileNotFoundError, splitPath, type OpenedFile, type ProjectFiles } from '../world/project-files.js';
-import { FileConflictError, type FileChangeAuthor, type ProjectFileChanges } from '../world/project-file-changes.js';
+import { FileConflictError, StorageQuotaError, type FileChangeAuthor, type ProjectFileChanges } from '../world/project-file-changes.js';
 import type { ProjectResourceService } from '../world/resources.js';
-import { EditRefused } from '../world/restic-native/index.js';
+import { EditRefused, RepositoryQuotaExceeded } from '../world/restic-native/index.js';
 import { Labels, type FilesActivity, type FilesCaller, type PlaceInfo } from './files-activity.js';
 
 /**
@@ -80,7 +80,8 @@ export interface TrashView {
   mayChange: boolean;
 }
 
-export interface TrashItemResult { id: string; path?: string; error?: string }
+/** `storageFull`: refused because the organization's storage is full (the route answers 507 when nothing came back for it). */
+export interface TrashItemResult { id: string; path?: string; error?: string; storageFull?: true }
 
 /** A version's id: where its bytes are and what they must be. */
 interface VersionToken {
@@ -366,7 +367,7 @@ export class FilesVersions {
         results.forEach((result, at) => {
           const id = items[at]!.row.id;
           if (result.ok) restored.push({ id, path: this.deps.activity.filesPath(info, result.path) });
-          else failed.push({ id, error: restoreError(result.error).message });
+          else failed.push(failure(id, result.error));
         });
         continue;
       }
@@ -392,7 +393,7 @@ export class FilesVersions {
           await this.deps.recordCommits?.(projectId, done.commits, caller.principal);
           pending.forEach(({ row }, at) => restored.push({ id: row.id, path: this.deps.activity.filesPath(info, done.landed[at]!) }));
         } catch (error) {
-          for (const { row } of pending) failed.push({ id: row.id, error: restoreError(error).message });
+          for (const { row } of pending) failed.push(failure(row.id, error));
         }
       });
     }
@@ -480,7 +481,14 @@ function refusal(info: PlaceInfo, what: string): FileAccessError {
 }
 
 /** A restore's failure in the Files API's words (404 gone, 409 conflict, 403 refused). */
+function failure(id: string, error: unknown): TrashItemResult {
+  const said = restoreError(error);
+  return { id, error: said.message, ...(said instanceof StorageQuotaError ? { storageFull: true as const } : {}) };
+}
+
 function restoreError(error: unknown): Error {
+  // No room: the same 507 as every refusal for room (uploads, files/changes, the repository server).
+  if (error instanceof RepositoryQuotaExceeded || error instanceof StorageQuotaError) return new StorageQuotaError();
   if (error instanceof EditRefused) return error.kind === 'missing' ? new FileNotFoundError(error.message.startsWith('That version') ? error.message : 'That version is no longer kept.')
     : error.kind === 'conflict' ? new FileConflictError(error.message) : new FileAccessError(error.message);
   if (error instanceof Error && error.name === 'NativeWriteUnavailable') return new FileAccessError('This data can’t be restored here: restore its whole version in Settings.');
