@@ -338,6 +338,7 @@
   "tests/failed-recovery.test.ts": 4.9,
   "tests/fanout.test.ts": 23.7,
   "tests/file-lock.test.ts": 0.9,
+  "tests/files-views.browser.test.ts": 84.2,
   "tests/fill-origin.browser.test.ts": 4.1,
   "tests/fly-world.test.ts": 82.6,
   "tests/folder-rename.test.ts": 2.4,
