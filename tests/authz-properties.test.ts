@@ -1525,7 +1525,7 @@ describe('who decides an app\'s question and a task\'s wait (fixed examples)', (
       // Any other fork carries the Avatār's principal too, and proves nothing.
       const other = await gateway.call('POST', `/api/tasks/${asking!.id}/elicitations/${card.id}`, doFork, { action: 'accept', content: { confirm: true } });
       expect(other.status).toBe(403);
-      expect(other.body.error).toMatch(/^Only Avatār .+ \(or .+\) can answer Mail's request: its account's answer policy is "Let the Avatār decide"\./);
+      expect(other.body.error).toMatch(/^Only Authorizer .+ \(or .+\) can answer Mail's request: its account's answer policy is "Let the Authorizer decide"\./);
       expect((await gateway.call('GET', `/api/authorization/explain?request=elicitation:${card.id}&verb=approve`, decide)).body)
         .toMatchObject({ allow: true, steps: [expect.objectContaining({ rule: 'elicitation.avatar', ok: true })] });
       expect((await gateway.call('POST', `/api/tasks/${asking!.id}/elicitations/${card.id}`, decide, { action: 'accept', content: { confirm: true } })).body)
@@ -1535,7 +1535,7 @@ describe('who decides an app\'s question and a task\'s wait (fixed examples)', (
       await setElicitationPolicy(s.store, { connectionId: accountId, organizationId: world.organizationId, policy: 'ask', by: 'user:test', from: 'avatar' });
       const refused = await gateway.call('POST', `/api/tasks/${asking!.id}/elicitations/${later.id}`, decide, { action: 'accept', content: { confirm: true } });
       expect(refused.status).toBe(403);
-      expect(refused.body.error).toMatch(/^Mail's account no longer lets the Avatār decide; it waits for .+\.$/);
+      expect(refused.body.error).toMatch(/^Mail's account no longer lets the Authorizer decide; it waits for .+\.$/);
     } finally { await gateway.close(); }
   }, 120_000);
 
