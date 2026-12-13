@@ -3632,8 +3632,14 @@ function setAuthorizer(box, value) {
 }
 async function saveLiveAuthorizer(box, value) {
   try {
-    await api(`/api/tasks/${encodeURIComponent(box.dataset.liveTask)}/authorizer`, { method: 'PUT', body: JSON.stringify({ authorizer: value.length ? value : null }) });
+    const taskId = box.dataset.liveTask;
+    await api(`/api/tasks/${encodeURIComponent(taskId)}/authorizer`, { method: 'PUT', body: JSON.stringify({ authorizer: value.length ? value : null }) });
+    const rec = taskRecord(taskId);
+    if (rec) rec.params = { ...rec.params, authorizer: value };
     toast('Authorizer saved');
+    // Now the task's own: its source mark goes.
+    S.paramEffectiveLoading = null;
+    loadParamEffective(taskId);
   } catch (error) {
     toast(error?.message || 'Could not change the Authorizer', true);
     loadParamEffective?.(box.dataset.liveTask);
@@ -29445,8 +29451,8 @@ async function hydrateOrganizationAutoApprove(organizationId) {
   try {
     const settings = await api(url);
     if (!box.isConnected) return;
-    box.innerHTML = `<div class="setting-row"><label class="setting-label" for="organization-auto-approve-toggle">Allow “Approve all I hold” <span class="dangerous-mark">Dangerous</span>${policyTip('Members may let requests from their own tasks be approved automatically, within what they hold. Off, every request waits for a decision, at once.')}</label>
-      <span class="setting-value"><input type="checkbox" class="toggle" id="organization-auto-approve-toggle" ${settings.allowed ? 'checked' : ''} ${settings.canManage ? '' : 'disabled'}></span></div>`;
+    box.innerHTML = `<div class="setting-row"><label class="setting-label" for="organization-auto-approve-toggle">Automatic approvals</label>
+      <span class="setting-value"><input type="checkbox" class="toggle" id="organization-auto-approve-toggle" aria-label="Allow “Approve all I hold”" ${settings.allowed ? 'checked' : ''} ${settings.canManage ? '' : 'disabled'}><span class="dangerous-mark">Dangerous</span>${policyTip('Members may turn on “Approve all I hold”: requests from their own tasks are approved automatically, within what they hold. Off stops it at once.')}</span></div>`;
     const input = box.querySelector('input');
     input.onchange = async () => {
       input.disabled = true;
@@ -32290,7 +32296,7 @@ function authorizerRouteHtml(request) {
   const name = (principal) => principal.startsWith('user:') ? principalLabel({ kind: 'user', userId: principal.slice(5) }) : authorizerLabel(principal);
   if (route.auto) {
     const revoked = request.status === 'revoked' || !!route.auto.revoked;
-    return `<span class="az-route" title="${esc(`Approved at once under ${name(`user:${route.auto.userId}`)}’s “Approve all I hold”`)}">⚡ ${revoked ? 'Revoked' : `Approved automatically for ${esc(name(`user:${route.auto.userId}`))}`}</span>${revoked ? '' : ` <button type="button" class="btn sm" data-aa-revoke="${esc(request.id)}">Revoke</button>`}`;
+    return `<span class="az-route" title="${esc(`Approved at once under ${name(`user:${route.auto.userId}`)}’s “Approve all I hold”`)}">⚡ ${revoked ? 'Revoked' : `Approved automatically for ${esc(name(`user:${route.auto.userId}`))}`}</span>${revoked ? '' : ` <button type="button" class="btn sm" data-aa-revoke="${esc(request.id)}" data-aa-task="${esc(request.taskId || request.target?.taskId || '')}">Revoke</button>`}`;
   }
   if (route.fallback) {
     const unable = (route.unable || []).map(name).join(', ');
@@ -32305,7 +32311,8 @@ globalThis.document?.addEventListener('click', async (event) => {
   const button = event.target?.closest?.('.approval-history-row [data-aa-revoke], .approval-request [data-aa-revoke], .credential-request [data-aa-revoke]');
   if (!button) return;
   button.disabled = true;
-  try { await api(`/api/auto-approvals/${encodeURIComponent(button.dataset.aaRevoke)}/revoke`, { method: 'POST', body: '{}' }); toast('Revoked'); }
+  // `?taskId=` scopes the call to the task's project, as for any task route.
+  try { await api(`/api/auto-approvals/${encodeURIComponent(button.dataset.aaRevoke)}/revoke?taskId=${encodeURIComponent(button.dataset.aaTask)}`, { method: 'POST', body: '{}' }); toast('Revoked'); }
   catch (error) { toast(plainError(error.message), true); button.disabled = false; }
 });
 
@@ -36116,7 +36123,7 @@ async function hydrateAutoApprove() {
     </div>${approvals.length ? `<details class="auto-approvals"><summary>Approved automatically (${approvals.length})</summary>${approvals.map((a) => `<div class="aa-row${a.revoked ? ' revoked' : ''}">
         <a class="aa-task" href="${esc(a.task ? taskUrl(a.task.id, a.task) : '#')}">${esc(a.task?.num != null ? `#${a.task.num}` : 'Task')}</a>
         <span class="aa-what" title="${esc(a.what)}">${esc(a.what)}</span><span class="setting-muted">${esc(new Date(a.at).toLocaleDateString())}</span>
-        ${a.revoked ? '<span class="setting-muted">Revoked</span>' : `<button type="button" class="btn sm" data-aa-revoke="${esc(a.requestId)}">Revoke</button>`}
+        ${a.revoked ? '<span class="setting-muted">Revoked</span>' : `<button type="button" class="btn sm" data-aa-revoke="${esc(a.requestId)}" data-aa-task="${esc(a.taskId)}">Revoke</button>`}
       </div>`).join('')}</details>` : ''}`;
   }).join('') : '<div class="queue-empty">No organizations yet.</div>';
   box.querySelectorAll('input[data-auto-org]').forEach((input) => input.addEventListener('change', async () => {
@@ -36132,7 +36139,7 @@ async function hydrateAutoApprove() {
   }));
   box.querySelectorAll('[data-aa-revoke]').forEach((button) => button.addEventListener('click', async () => {
     button.disabled = true;
-    try { await api(`/api/auto-approvals/${encodeURIComponent(button.dataset.aaRevoke)}/revoke`, { method: 'POST', body: '{}' }); toast('Revoked'); }
+    try { await api(`/api/auto-approvals/${encodeURIComponent(button.dataset.aaRevoke)}/revoke?taskId=${encodeURIComponent(button.dataset.aaTask)}`, { method: 'POST', body: '{}' }); toast('Revoked'); }
     catch (error) { toast(plainError(error.message), true); }
     await hydrateAutoApprove();
   }));

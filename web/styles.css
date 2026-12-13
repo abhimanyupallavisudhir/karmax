@@ -2235,7 +2235,7 @@ textarea.ask-input { resize: vertical; min-height: 4.5em; }
 .approval-request-warn.caution { color: var(--ink-2); }
 .approval-empty { padding: 24px 14px; border: 1px dashed var(--line); border-radius: var(--r); color: var(--ink-3); text-align: center; }
 .approval-history { margin-top: 14px; }
-.approval-history-row { display: flex; align-items: center; gap: 8px; padding: 6px 2px; border-bottom: 1px solid var(--line); }
+.approval-history-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 6px 2px; border-bottom: 1px solid var(--line); }
 .diff { font-family: var(--font-mono); font-size: var(--fs-12); background: var(--surface-2); border: 1px solid var(--line); border-radius: var(--r-sm); padding: 10px; overflow-x: auto; white-space: pre; }
 .diff .add { color: var(--merged); }
 .diff .del { color: var(--danger); }
@@ -6208,7 +6208,7 @@ a.att-ex:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; 
 .recipient-chip .rc-caret { font-size: 10px; opacity: .7; }
 
 /* ── Authorizer field (wiki features/task-authorizer): chips and a small + picker ── */
-.authorizer-field { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; min-height: 30px; padding: 3px 4px; border: 1px solid var(--line); border-radius: var(--radius, 8px); background: var(--bg-input, var(--bg)); }
+.authorizer-field { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; min-height: 40px; padding: 4px 6px; border: 1px solid var(--line); border-radius: var(--radius, 8px); background: var(--bg-input, var(--bg)); }
 .authorizer-field .az-chips { display: contents; }
 .az-chip { display: inline-flex; align-items: center; gap: 2px; max-width: 100%; padding: 1px 2px 1px 8px; border-radius: 999px; background: var(--accent-weak); color: var(--accent); font-size: var(--fs-12); line-height: 20px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .az-chip .az-auto { margin-left: 2px; color: var(--warn, #b26a00); cursor: help; }
