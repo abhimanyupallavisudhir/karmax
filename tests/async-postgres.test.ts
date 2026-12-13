@@ -110,6 +110,39 @@ describe.skipIf(!url)('native asynchronous PostgreSQL', () => {
     expect(db.maxConnections).toBe(8);
   });
 
+  // tavya-error 2b61171469404794 (2026-12-13 11:05:50 UTC): something in the
+  // gateway put more than 256 statements in flight at once, which 8
+  // connections serve in milliseconds; every statement meeting that instant
+  // was refused at once, the lifecycle sweep's four steps among them. No
+  // statement had waited even the pool's 5 s, so the database was never
+  // short: only the count was. A burst waits its turn; only a wait that
+  // outlasts its bound, or a backlog no wait could serve, is refused.
+  it('serves a burst of statements far beyond the pool, instead of refusing all but the first 256', async () => {
+    db = new AsyncPostgres(url!, { max: 2 });
+    const burst = await Promise.all(Array.from({ length: 1_000 }, (_, i) => db.query<{ n: number }>('SELECT ?::int AS n', [i])));
+    expect(burst.map(rows => rows[0]!.n)).toEqual(Array.from({ length: 1_000 }, (_, i) => i));
+    expect(db.stats.pending).toBe(0);
+  });
+
+  it('refuses a statement that waited out its admission bound for a connection', async () => {
+    db = new AsyncPostgres(url!, { max: 1, admissionWaitMs: 200 });
+    const slow = db.query('SELECT pg_sleep(0.6)');
+    await expect(db.query('SELECT 1')).rejects.toMatchObject({ name: 'DatabaseQueueTimeoutError', status: 503 });
+    await slow;
+    expect(await db.query('SELECT 1 AS ok')).toEqual([{ ok: 1 }]);
+  });
+
+  // When the ceiling is reached the error says what filled it, so the
+  // caller that flooded the process is found from the report alone.
+  it('names the statements that fill the ceiling when it refuses one', async () => {
+    db = new AsyncPostgres(url!, { max: 1, maxPending: 3 });
+    const flood = [db.query('SELECT pg_sleep(0.1) AS flood'), db.query('SELECT pg_sleep(0.1) AS flood'), db.query('SELECT 2 AS other')];
+    const refused = await db.query('SELECT 1').then(() => undefined, (error: unknown) => error as Error);
+    expect(refused).toMatchObject({ name: 'DatabaseCapacityError', status: 503 });
+    expect(refused!.message).toMatch(/^database request capacity exceeded: 3 requests pending, most 2× "SELECT pg_sleep\(0\.1\) AS flood"/);
+    await Promise.all(flood);
+  });
+
   it('bounds admission and releases capacity after failures', async () => {
     db = new AsyncPostgres(url!, { max: 1, maxPending: 1 });
     const slow = db.query('SELECT pg_sleep(0.1)');
