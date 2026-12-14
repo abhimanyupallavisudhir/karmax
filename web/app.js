@@ -30446,7 +30446,7 @@ async function hydrateProjectSecrets(proj) {
 }
 
 // Search inside files (wiki planned/files-drive D10): what Files search reads the words of. One compact row; the cost in its tooltip.
-const FILES_SEARCH_CONTENTS_TIP = 'Search always finds files by name. It can also find the words inside text files (code, notes, CSV, JSON), read when they are saved. Automatic does this for repositories, the wiki and data up to 10 GB; bigger data is searched by name unless you choose Everything. The index takes about 10–30% of the text’s size, and reading text uses some processing at each save.';
+const FILES_SEARCH_CONTENTS_TIP = 'Search always finds files by name. It can also find the words inside files — notes, code, PDFs, Word, Excel and PowerPoint, and the words in pictures and scans — read when they are saved. Automatic does this for repositories, the wiki and data up to 10 GB; bigger data is searched by name unless you choose Everything. The index takes about 10–30% of the text’s size; reading uses some processing at each save, most for pictures and scans.';
 function filesSearchSettingHtml() {
   return `<div class="setting-rows files-search-setting"><div class="setting-row"><span class="setting-label">Search inside files ${policyTip(FILES_SEARCH_CONTENTS_TIP)}</span>
     <span class="setting-value"><select id="files-search-contents" class="setting-input" aria-label="Search inside files" disabled>

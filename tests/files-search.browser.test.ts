@@ -4,6 +4,8 @@ import path from 'node:path';
 import type { Browser } from 'playwright';
 import { launchChromium, openConsole } from './helpers/browser.js';
 import { artifactGalleryFixture } from './helpers/artifact-gallery-fixture.js';
+import { Derivations } from '../src/platform/derivations.js';
+import { putFileText } from '../src/store/file-search.js';
 
 // Search in Files in the shipped console (wiki planned/files-drive D10;
 // features/project-files § Search): the address bar's search mode, its
@@ -29,6 +31,13 @@ it('searches from the address bar: this folder, the project, every project; open
   const token = (await f.tokens.mintPrincipal('user:alice', ['repository:read', 'project:settings:read'], f.project.id)).token;
   await fetch(`${f.server.url}/api/projects/${f.project.id}/files/search?q=x`, { headers: { authorization: `Bearer ${token}` } });
   await indexer.runUntilIdle();
+  // Texts are read on the derivation queue (C5b), by the worker a server runs beside the gateway.
+  const reach = f.gateway as any;
+  const derivations = new Derivations({ store: f.store, objects: f.objects, files: reach.projectFiles(), activity: reach.filesActivity() });
+  while (await derivations.runOnce());
+  // A picture whose words OCR read (the deriver container's work, stood in for here: its text as OCR keeps it).
+  const chart = await f.store.db.prepare("SELECT source FROM file_index_entries WHERE name = 'chart.png'").get() as { source: string };
+  await putFileText(f.store.db, { organizationId: f.project.organizationId!, source: chart.source, extractor: 'ocr', text: 'Quarterly sales chart, total 4711 units' });
   const { page, errors, step, context } = await openConsole(browser, { viewport: { width: 1280, height: 900 } });
   cleanups.push(() => context.close());
   const shoot = async (name: string, target = page) => { if (shots) { fs.mkdirSync(shots, { recursive: true }); await target.screenshot({ path: path.join(shots, `${name}.png`), fullPage: true }); } };
@@ -95,6 +104,20 @@ it('searches from the address bar: this folder, the project, every project; open
     await shoot('search-contents');
   });
 
+  await step('words read from a picture (OCR): found like any, and said only in the tooltip', async () => {
+    await input.fill('4711');
+    const recognized = page.locator('#files-search .files-search-row[data-match="content"]');
+    await recognized.first().waitFor();
+    expect(await recognized.first().locator('.files-recent-file').innerText()).toBe('chart.png');
+    expect(await recognized.first().locator('.files-search-snippet').getAttribute('title')).toBe('Found in text read from the picture');
+    expect(await recognized.first().getAttribute('title')).toMatch(/Found in text read from the picture/);
+    // Nothing in the row says so in words: the snippet is the picture's text, the match marked.
+    expect(await recognized.first().innerText()).not.toMatch(/OCR|read from/);
+    expect(await recognized.first().locator('.files-search-snippet mark').innerText()).toBe('4711');
+    await recognized.first().locator('.files-search-snippet').hover();
+    await shoot('search-recognized');
+  });
+
   await step('nothing found says so; Esc clears the field, Esc again puts the folder back with the focus in it', async () => {
     await input.fill('zzzz-nothing');
     await page.locator('#files-search .files-status', { hasText: 'No files match' }).waitFor();
@@ -142,6 +165,7 @@ it('searches from the address bar: this folder, the project, every project; open
     const tip = await page.locator('.files-search-setting .info-dot').getAttribute('title');
     expect(tip).toMatch(/10–30%/);
     expect(tip).toMatch(/10 GB/);
+    expect(tip).toMatch(/PDFs, Word, Excel and PowerPoint, and the words in pictures and scans/);
     await select.selectOption('off');
     await page.locator('.toast', { hasText: 'Saved' }).waitFor();
     const saved: any = await (await fetch(`${f.server.url}/api/projects/${f.project.id}/files/search/settings`, { headers: { authorization: `Bearer ${token}` } })).json();
