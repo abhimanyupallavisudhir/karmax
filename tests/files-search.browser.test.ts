@@ -106,9 +106,10 @@ it('searches from the address bar: this folder, the project, every project; open
 
   await step('words read from a picture (OCR): found like any, and said only in the tooltip', async () => {
     await input.fill('4711');
-    const recognized = page.locator('#files-search .files-search-row[data-match="content"]');
+    // The previous query's rows stay until this one answers: wait for the picture's.
+    const recognized = page.locator('#files-search .files-search-row[data-match="content"][data-path$="chart.png"]');
     await recognized.first().waitFor();
-    expect(await recognized.first().locator('.files-recent-file').innerText()).toBe('chart.png');
+    expect(await rows.evaluateAll((all: any[]) => all.map((row) => row.dataset.path.split('/').pop()))).toEqual(['chart.png']);
     expect(await recognized.first().locator('.files-search-snippet').getAttribute('title')).toBe('Found in text read from the picture');
     expect(await recognized.first().getAttribute('title')).toMatch(/Found in text read from the picture/);
     // Nothing in the row says so in words: the snippet is the picture's text, the match marked.
