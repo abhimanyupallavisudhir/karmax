@@ -4,7 +4,7 @@ import { storeBackends } from './helpers/store-backends.js';
 import { insertFileActivity } from '../src/store/file-activity.js';
 import {
   BACKFILL_QUEUED_MAX, DERIVE_DOWN, DERIVE_TABLES, claimDeriveJob, completeDeriveJob, deriveJobs, deriveQueueStats, derivedObjectKeys, derivedRecords,
-  enqueueDerivations, failDeriveJob, refsOfHolder, releaseDerivedRefs, renewDeriveClaim,
+  deferDeriveJob, enqueueDerivations, failDeriveJob, refsOfHolder, releaseDerivedRefs, renewDeriveClaim,
 } from '../src/store/derivatives.js';
 import {
   DERIVE_PRIORITY, MEDIA_DERIVER, derivedObjectKey, derivedSource, parseDerivedObjectKey, type DeriverSpec,
@@ -128,6 +128,31 @@ describe.each(storeBackends)('derivation queue ($name)', ({ name, open }) => {
     expect(order.slice(0, 2).sort()).toEqual(['A1', 'B10']);
     expect(order.slice(2)).toEqual(['A2', 'A3', 'A4']);
     expect(await claimDeriveJob(store.db, 2_000)).toBeUndefined();
+    await store.close();
+  });
+
+  it('claims only for derivers that can run now; a deferred job waits without an attempt counted, and an organization with nothing due goes to the back', async () => {
+    const store = await open();
+    const a = await withData(store, 'A');
+    const b = await withData(store, 'B');
+    await store.db.prepare('UPDATE projects SET organizationId = ? WHERE id = ?').run('org_b', b.project.id);
+    const text: DeriverSpec = { name: 'text', version: 1, accepts: (file) => file.name.endsWith('.txt') };
+    const registry = [MEDIA_DERIVER, text];
+    await enqueueDerivations(store.db, a.organizationId, [sighting(a.project.id, 1)], { priority: DERIVE_PRIORITY.write, now: 100, registry });
+    await enqueueDerivations(store.db, 'org_b', [sighting(b.project.id, 2, 'notes.txt')], { priority: DERIVE_PRIORITY.write, now: 200, registry });
+    // The converters are down: only text runs; A (media only) holds no place ahead of B.
+    expect(await claimDeriveJob(store.db, 1_000, undefined, [])).toBeUndefined();
+    const first = await claimDeriveJob(store.db, 1_000, undefined, ['text']);
+    expect(first).toMatchObject({ organizationId: 'org_b', deriver: 'text' });
+    expect(await claimDeriveJob(store.db, 1_001, undefined, ['text'])).toBeUndefined();
+    // Back up: A's media job runs; deferred (the host went down again mid-job), it is queued again, attempts untouched.
+    const media = await claimDeriveJob(store.db, 1_002, undefined, ['media', 'text']);
+    expect(media).toMatchObject({ organizationId: a.organizationId, deriver: 'media', attempts: 0 });
+    expect(await deferDeriveJob(store.db, media!, 5_000, 1_003)).toBe(true);
+    expect(await deferDeriveJob(store.db, media!, 5_000, 1_003)).toBe(false);
+    expect(await claimDeriveJob(store.db, 4_999, undefined, ['media'])).toBeUndefined();
+    expect(await claimDeriveJob(store.db, 5_000, undefined, ['media'])).toMatchObject({ deriver: 'media', attempts: 0 });
+    expect(await deriveQueueStats(store.db)).toMatchObject({ queued: 0, running: 2 });
     await store.close();
   });
 

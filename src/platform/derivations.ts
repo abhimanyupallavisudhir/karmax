@@ -1,11 +1,11 @@
 import type { Store } from '../store/db.js';
 import type { ObjectStore } from '../store/objects.js';
 import {
-  BACKFILL_QUEUED_MAX, DERIVE_LEASE_MS, claimDeriveJob, completeDeriveJob, deriveJobs, derivedRecords, dropDeriveJob, enqueueDerivations, failDeriveJob,
+  BACKFILL_QUEUED_MAX, DERIVE_LEASE_MS, claimDeriveJob, completeDeriveJob, deferDeriveJob, deriveJobs, derivedRecords, dropDeriveJob, enqueueDerivations, failDeriveJob,
   refsOfHolder, releaseDerivedRefs, renewDeriveClaim, type DeriveJob, type DerivedRecord,
 } from '../store/derivatives.js';
 import {
-  DERIVERS, DERIVE_PRIORITY, DeriveRefusal, MEDIA_DERIVER, MEDIA_VARIANTS, derivedObjectKey, derivedSource, type DeriverSpec, type MediaMeta,
+  DERIVERS, DERIVE_PRIORITY, DeriveRefusal, DeriveUnavailable, MEDIA_DERIVER, MEDIA_VARIANTS, derivedObjectKey, derivedSource, type DeriverSpec, type MediaMeta,
 } from '../domain/derivatives.js';
 import { entryContent, FileNotFoundError, type FileEntry, type FileNode, type FileReadOptions, type OpenedFile, type ProjectFiles } from '../world/project-files.js';
 import type { Converters } from '../world/derive/converters.js';
@@ -51,6 +51,8 @@ export interface DerivationsDeps {
 
 /** At most this many entries of one listing are looked up (a Photos view of 100,000 files says what it can). */
 export const LISTING_LOOKUP_MAX = 5_000;
+/** How long a converter host that did not answer is left alone before its jobs are tried again. */
+export const CONVERTERS_DOWN_MS = 30_000;
 /** A sample of a content's blobs: enough that a prune removing any of the content is noticed. */
 const SAMPLE_BLOBS = 8;
 
@@ -64,10 +66,26 @@ export class Derivations {
   /** Measured: what each run took, by kind (benchmarks read it). */
   readonly timings: Array<{ kind: string; ms: number; bytesRead?: number; bytes: number; ok: boolean }> = [];
 
+  /** Until when the converter host is taken as down (it did not answer). */
+  private convertersDownUntil = 0;
+
   constructor(private readonly deps: DerivationsDeps) {}
 
   private now(): number { return this.deps.now?.() ?? Date.now(); }
   private get registry(): readonly DeriverSpec[] { return this.deps.registry ?? DERIVERS; }
+  private get implementations(): Readonly<Record<string, Deriver>> { return this.deps.implementations ?? DERIVER_IMPLEMENTATIONS; }
+
+  /** Whether this server makes thumbnails at all (it has a converter host; it may be down for a while). */
+  get thumbnails(): boolean { return !!this.deps.converters && !!this.implementations[MEDIA_DERIVER.name]; }
+
+  /** The derivers whose jobs this server can run now. */
+  runnable(): string[] {
+    const now = this.now();
+    return this.registry.map((spec) => spec.name).filter((name) => {
+      const implementation = this.implementations[name];
+      return !!implementation && (!implementation.converters || (!!this.deps.converters && now >= this.convertersDownUntil));
+    });
+  }
 
   private organizationOf(projectId: string): Promise<string | undefined> {
     let known = this.organizations.get(projectId);
@@ -103,7 +121,8 @@ export class Derivations {
     for (const [source, names] of bySource) {
       const record = records.get(source);
       const job = jobs.get(source);
-      const state: DerivedState | undefined = record ? recordState(record) : job ? (job.state === 'failed' ? { failed: true } : { pending: true }) : undefined;
+      // Without converters a queued job is not "coming": the file shows its kind's icon, as one nothing was queued for.
+      const state: DerivedState | undefined = record ? recordState(record) : job?.state === 'failed' ? { failed: true } : job && this.thumbnails ? { pending: true } : undefined;
       if (state) for (const name of names) states.set(name, state);
     }
     return states;
@@ -134,7 +153,8 @@ export class Derivations {
       return { missing: 'none' };
     }
     const job = (await deriveJobs(this.deps.store.db, organizationId, [source], MEDIA_DERIVER.name)).get(source);
-    if (job) return { missing: job.state === 'failed' ? 'failed' : 'pending' };
+    if (job) return { missing: job.state === 'failed' ? 'failed' : this.thumbnails ? 'pending' : 'none' };
+    if (!this.thumbnails) return { missing: 'none' };
     // Nobody derived it yet (it predates derivations, or was folded in a big write): queue it, low priority.
     const located = await this.deps.activity.locate(projectId, filesPath).catch(() => undefined);
     const version = node.source.kind === 'data' ? node.source.revisionId : node.source.kind === 'repository' ? node.source.commit : undefined;
@@ -149,7 +169,7 @@ export class Derivations {
 
   /** Run the queue in the background, `concurrency` jobs at a time, until `stop`. */
   start(): void {
-    if (this.running || !this.deps.converters) return;
+    if (this.running || !this.registry.some((spec) => this.implementations[spec.name])) return;
     this.running = true;
     const concurrency = Math.max(1, this.deps.concurrency ?? 2);
     for (let at = 0; at < concurrency; at++) this.loops.push(this.loop());
@@ -176,17 +196,21 @@ export class Derivations {
 
   /** Claim one due job and run it; false when there was none. */
   async runOnce(): Promise<boolean> {
-    const job = await claimDeriveJob(this.deps.store.db, this.now());
+    const runnable = this.runnable();
+    if (!runnable.length) return false;
+    const job = await claimDeriveJob(this.deps.store.db, this.now(), DERIVE_LEASE_MS, runnable);
     if (!job) return false;
     const renew = setInterval(() => { void renewDeriveClaim(this.deps.store.db, job, this.now()).catch(() => undefined); }, DERIVE_LEASE_MS / 3);
     const started = performance.now();
     let outcome: { kind: string; bytesRead?: number; bytes: number; ok: boolean } = { kind: job.name.split('.').pop()?.toLowerCase() ?? '', bytes: 0, ok: false };
     try {
-      const implementation = (this.deps.implementations ?? DERIVER_IMPLEMENTATIONS)[job.deriver];
+      const implementation = this.implementations[job.deriver];
       if (!implementation) throw new Error(`no deriver ${job.deriver} on this server`);
+      const converters = this.deps.converters;
+      if (implementation.converters && !converters) throw new DeriveUnavailable('no converter host');
       const result = await this.openJob(job, async (file) => {
         const output = await implementation.derive({ organizationId: job.organizationId, source: job.source, projectId: job.projectId, place: job.place, name: job.name, file,
-          converters: this.deps.converters! });
+          converters: converters! });
         return { output, holder: file.holder };
       });
       if (!result) { await dropDeriveJob(this.deps.store.db, job); return true; }
@@ -201,6 +225,14 @@ export class Derivations {
         ...(output.meta ? { meta: output.meta } : {}), bytes }, ref, this.now());
       outcome = { ...outcome, ...(output.bytesRead !== undefined ? { bytesRead: output.bytesRead } : {}), bytes, ok: true };
     } catch (error) {
+      if (error instanceof DeriveUnavailable) {
+        // The converter host is down (restarting, or gone): the job waits for it, and so do the others needing it.
+        const until = this.now() + CONVERTERS_DOWN_MS;
+        if (this.now() >= this.convertersDownUntil) this.deps.log?.(`derivations: ${message(error)}; trying again in ${CONVERTERS_DOWN_MS / 1000} s`);
+        this.convertersDownUntil = until;
+        await deferDeriveJob(this.deps.store.db, job, until, this.now()).catch(() => undefined);
+        return true;
+      }
       const refused = error instanceof DeriveRefusal;
       const state = await failDeriveJob(this.deps.store.db, job, message(error), refused, this.now()).catch(() => 'lost');
       if (!refused || state === 'failed') this.deps.log?.(`derivations: ${job.name} (${job.source.slice(0, 14)}…): ${message(error)} → ${state}`);

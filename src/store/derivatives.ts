@@ -34,7 +34,7 @@ export const DERIVE_TABLES = `
     runAfter INTEGER NOT NULL, claimToken TEXT, claimedUntil INTEGER, error TEXT, createdAt INTEGER NOT NULL, updatedAt INTEGER NOT NULL,
     PRIMARY KEY (organizationId, source, deriver)
   );
-  CREATE INDEX IF NOT EXISTS idx_derive_jobs_next ON derive_jobs(organizationId, state, priority, runAfter);
+  CREATE INDEX IF NOT EXISTS idx_derive_jobs_next ON derive_jobs(organizationId, deriver, state, priority, runAfter);
   CREATE INDEX IF NOT EXISTS idx_derive_jobs_lease ON derive_jobs(state, claimedUntil);
   CREATE TABLE IF NOT EXISTS derive_queues (
     organizationId TEXT PRIMARY KEY, queued INTEGER NOT NULL, servedAt INTEGER NOT NULL
@@ -268,16 +268,30 @@ export function sightingsOfActivity(batch: { projectId: string; place: string; v
  * Claims are compare-and-swap on the row (no lock held), so several workers
  * and hosts can claim at once; an expired lease is taken over.
  */
-export async function claimDeriveJob(db: SqlDatabase, now = Date.now(), leaseMs = DERIVE_LEASE_MS): Promise<DeriveJob | undefined> {
+export async function claimDeriveJob(db: SqlDatabase, now = Date.now(), leaseMs = DERIVE_LEASE_MS, derivers?: readonly string[]): Promise<DeriveJob | undefined> {
   // A lease that ran out (a worker died, the host restarted): queued again, attempt counted.
   await reclaimExpired(db, now);
+  // Only derivers this server can run now (no converters, or a converter host that is down: their jobs wait, untouched),
+  // each its own index walk, so a deriver's backlog never makes another's claim read past it.
+  const names = derivers ?? DERIVERS.map((deriver) => deriver.name);
+  if (!names.length) return undefined;
   const queues = await db.prepare('SELECT organizationId FROM derive_queues WHERE queued > 0 ORDER BY servedAt, organizationId LIMIT 16').all() as Row[];
   for (const queue of queues) {
     const organizationId = String(queue.organizationId);
     for (let tries = 0; tries < 4; tries++) {
-      const row = await db.prepare(`SELECT * FROM derive_jobs WHERE organizationId = ? AND state = 'queued' AND priority IN (0, 1) AND runAfter <= ?
-        ORDER BY priority, runAfter LIMIT 1`).get(organizationId, now) as Row | undefined;
-      if (!row) break;
+      let row: Row | undefined;
+      for (const deriver of names)
+        for (const priority of [DERIVE_PRIORITY.write, DERIVE_PRIORITY.backfill]) {
+          const next = await db.prepare(`SELECT * FROM derive_jobs WHERE organizationId = ? AND deriver = ? AND state = 'queued' AND priority = ? AND runAfter <= ?
+            ORDER BY runAfter LIMIT 1`).get(organizationId, deriver, priority, now) as Row | undefined;
+          if (next && (!row || Number(next.priority) < Number(row.priority) || (Number(next.priority) === Number(row.priority) && Number(next.runAfter) < Number(row.runAfter)))) row = next;
+          if (next) break;
+        }
+      if (!row) {
+        // Nothing due here (backing off, or only for a deriver that cannot run now): to the back of the turn, so it never holds a place ahead of others.
+        if (!tries) await db.prepare('UPDATE derive_queues SET servedAt = ? WHERE organizationId = ?').run(now, organizationId);
+        break;
+      }
       const token = crypto.randomBytes(9).toString('base64url');
       const claimed = await db.transaction(async () => {
         const result = await db.prepare(`UPDATE derive_jobs SET state = 'running', claimToken = ?, claimedUntil = ?, updatedAt = ?
@@ -361,6 +375,18 @@ export async function failDeriveJob(db: SqlDatabase, job: DeriveJob, error: stri
     if (!Number(result.changes)) return 'lost';
     if (!give) await countQueued(db, job.organizationId, 1, now);
     return give ? 'failed' : 'retry';
+  });
+}
+
+/** A job this server could not run just now (its converter host is down): queued again at `runAfter`, no attempt counted. */
+export async function deferDeriveJob(db: SqlDatabase, job: DeriveJob, runAfter: number, now = Date.now()): Promise<boolean> {
+  return db.transaction(async () => {
+    const result = await db.prepare(`UPDATE derive_jobs SET state = 'queued', runAfter = ?, claimToken = NULL, claimedUntil = NULL, updatedAt = ?
+      WHERE organizationId = ? AND source = ? AND deriver = ? AND state = 'running' AND claimToken = ?`)
+      .run(runAfter, now, job.organizationId, job.source, job.deriver, job.claimToken ?? '');
+    if (!Number(result.changes)) return false;
+    await countQueued(db, job.organizationId, 1, now);
+    return true;
   });
 }
 

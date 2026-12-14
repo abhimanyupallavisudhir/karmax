@@ -38,7 +38,16 @@ export const LIMITS = {
   office: { timeoutMs: 120_000, memory: 4096 * MiB, cpu: 120 },
   ffmpeg: { timeoutMs: 60_000, memory: 2048 * MiB, cpu: 60 },
 };
+/** One file a converter may write, and everything one job may leave for the app to read. */
 const OUTPUT_MAX = 512 * MiB;
+export const JOB_OUTPUT_MAX = 256 * MiB;
+/** One job's wall clock, whatever tools it runs (each tool also has its own, shorter). */
+export const JOB_TIMEOUT_MS = Number(process.env.KARMAX_DERIVE_JOB_TIMEOUT_MS) || 180_000;
+/** Tests only: a directory of stand-in tools searched first (a converter that hangs or crashes). Unset in the deriver container. */
+const BIN = process.env.KARMAX_DERIVE_BIN ? [process.env.KARMAX_DERIVE_BIN] : [];
+const PATHS = [...BIN, '/usr/local/bin', '/usr/bin', '/bin'];
+/** Each job directory's running tools, so its deadline can end them all. */
+const active = new Map();
 const THUMB = 512;
 const PREVIEW = 4096;
 
@@ -52,10 +61,14 @@ export function run(command, args, { cwd, limits, env = {}, stdoutMax = 4 * MiB 
   return new Promise((resolve, reject) => {
     const bounded = hasPrlimit ? ['/usr/bin/prlimit', `--as=${limits.memory}`, `--cpu=${limits.cpu}`, `--fsize=${OUTPUT_MAX}`, '--nofile=512', '--core=0', '--', command, ...args]
       : [command, ...args];
+    const job = active.get(cwd);
+    if (job?.expired) { reject(new Refusal('took longer than this server allows')); return; }
     const child = spawn(bounded[0], bounded.slice(1), { cwd, detached: true, stdio: ['ignore', 'pipe', 'pipe'],
-      env: { PATH: '/usr/local/bin:/usr/bin:/bin', HOME: cwd, TMPDIR: cwd, LANG: 'C.UTF-8', ...env } });
+      env: { PATH: PATHS.join(':'), HOME: cwd, TMPDIR: cwd, LANG: 'C.UTF-8', ...env } });
     let stdout = '', stderr = '', done = false;
     const kill = () => { try { process.kill(-child.pid, 'SIGKILL'); } catch { /* gone */ } };
+    job?.kills.add(kill);
+    child.on('close', () => job?.kills.delete(kill));
     const timer = setTimeout(() => { if (!done) { kill(); finish(new Refusal(`${path.basename(command)} took longer than ${limits.timeoutMs / 1000} s`)); } }, limits.timeoutMs);
     const finish = (error, value) => {
       if (done) return;
@@ -204,26 +217,56 @@ function bridgeToSocket(socketPath) {
   });
 }
 
-/** One request: its job directory must be a direct child of the root (nothing else is reachable). */
-export async function handle(root, request) {
+/**
+ * One request: its job directory must be a direct child of the root (nothing
+ * else is reachable). It ends by `JOB_TIMEOUT_MS` whatever its tools do (every
+ * one still running is killed), and what it leaves to read is at most
+ * `JOB_OUTPUT_MAX`: past either, the file is refused.
+ */
+export async function handle(root, request, { timeoutMs = JOB_TIMEOUT_MS } = {}) {
   if (request.op === 'ping') return { outputs: {}, meta: { tools: tools() } };
   const dir = path.resolve(root, String(request.dir ?? ''));
   if (path.dirname(dir) !== path.resolve(root) || !fs.statSync(dir, { throwIfNoEntry: false })?.isDirectory()) throw new Error('no such job directory');
   const input = typeof request.input === 'string' && /^in\.[a-z0-9]{1,8}$/.test(request.input) ? request.input : undefined;
-  switch (request.op) {
-    case 'image': return image(dir, need(input), { preview: false });
-    case 'heic': return image(dir, need(input), { preview: true });
-    case 'pdf': return pdf(dir, need(input));
-    case 'office': return office(dir, need(input));
-    case 'video': return video(dir, String(request.name ?? ''));
-    default: throw new Error(`unknown op ${request.op}`);
+  const convert = () => {
+    switch (request.op) {
+      case 'image': return image(dir, need(input), { preview: false });
+      case 'heic': return image(dir, need(input), { preview: true });
+      case 'pdf': return pdf(dir, need(input));
+      case 'office': return office(dir, need(input));
+      case 'video': return video(dir, String(request.name ?? ''));
+      default: throw new Error(`unknown op ${request.op}`);
+    }
+  };
+  const job = { expired: false, kills: new Set() };
+  active.set(dir, job);
+  let timer;
+  try {
+    const result = await Promise.race([convert(), new Promise((_resolve, reject) => {
+      timer = setTimeout(() => {
+        job.expired = true;
+        for (const kill of job.kills) kill();
+        reject(new Refusal(`took longer than ${Math.round(timeoutMs / 1000)} s`));
+      }, timeoutMs);
+    })]);
+    let bytes = 0;
+    for (const file of Object.values(result.outputs)) {
+      const stat = fs.lstatSync(path.join(dir, path.basename(file)), { throwIfNoEntry: false });
+      if (!stat?.isFile()) throw new Error(`no output ${file}`);
+      bytes += stat.size;
+    }
+    if (bytes > JOB_OUTPUT_MAX) throw new Refusal('its preview would be too large');
+    return result;
+  } finally {
+    clearTimeout(timer);
+    active.delete(dir);
   }
 }
 const need = (input) => { if (!input) throw new Error('no input'); return input; };
 
 /** Which converters this host has. */
 export function tools() {
-  const has = (name) => ['/usr/local/bin', '/usr/bin', '/bin'].some((dir) => fs.existsSync(path.join(dir, name)));
+  const has = (name) => PATHS.some((dir) => fs.existsSync(path.join(dir, name)));
   return { vips: has('vipsthumbnail') && has('vipsheader'), pdf: has('pdftoppm') && has('pdfinfo'), office: has('soffice'), video: has('ffmpeg') && has('ffprobe') };
 }
 
@@ -263,6 +306,6 @@ if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(im
   const root = arg('root') ?? process.env.KARMAX_DERIVE_DIR;
   if (!socket || !root) { process.stderr.write('usage: converter-host.mjs --socket <path> --root <dir>\n'); process.exit(2); }
   serve({ socket, root, concurrency: Number(arg('concurrency') ?? process.env.KARMAX_DERIVE_CONCURRENCY ?? 2) });
-  // A host started for one app ends with it.
-  if (process.env.KARMAX_DERIVE_PARENT) setInterval(() => { try { process.kill(Number(process.env.KARMAX_DERIVE_PARENT), 0); } catch { process.exit(0); } }, 5_000).unref();
+  // A host started for one app ends with it: its stdin is the app's pipe (a pid would not do: the host may be in a process namespace of its own).
+  if (process.env.KARMAX_DERIVE_PARENT) { process.stdin.on('end', () => process.exit(0)); process.stdin.on('error', () => process.exit(0)); process.stdin.resume(); }
 }

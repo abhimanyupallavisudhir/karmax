@@ -34,14 +34,20 @@ export interface DeriveOutput {
   bytesRead?: number;
 }
 export interface Deriver extends DeriverSpec {
+  /** Whether it needs the converter host: without one (or while it is down) its jobs wait. A text extractor does not. */
+  converters?: boolean;
   derive(input: DeriveInput): Promise<DeriveOutput>;
 }
+
+/** The most a job's outputs may be, read back into the app (the host refuses past it too). */
+const OUTPUTS_MAX = 256 * 2 ** 20;
 
 const OPS: Record<NonNullable<ReturnType<typeof mediaKind>>, ConversionOp> = { image: 'image', heic: 'heic', pdf: 'pdf', video: 'video', office: 'office' };
 
 /** Thumbnails, previews and photo facts, from the converter host (C4). */
 export const mediaDeriver: Deriver = {
   ...MEDIA_DERIVER,
+  converters: true,
   async derive({ name, file, converters }): Promise<DeriveOutput> {
     const kind = mediaKind(name);
     if (!kind) throw new DeriveRefusal(`no preview for ${path.extname(name) || 'this kind of file'}`);
@@ -63,7 +69,14 @@ export const mediaDeriver: Deriver = {
         result = await converters.convert(OPS[kind], job, { input });
       }
       const objects: DeriveOutput['objects'] = [];
-      const read = (file: string) => fs.promises.readFile(path.join(job.dir, path.basename(file)));
+      let left = OUTPUTS_MAX;
+      const read = async (file: string) => {
+        const target = path.join(job.dir, path.basename(file));
+        const stat = await fs.promises.lstat(target);
+        if (!stat.isFile() || stat.size > left) throw new DeriveRefusal('its preview would be too large');
+        left -= stat.size;
+        return fs.promises.readFile(target);
+      };
       if (result.outputs.thumb) objects.push({ variant: MEDIA_VARIANTS.thumb, data: await read(result.outputs.thumb), type: 'image/webp' });
       if (result.outputs.preview)
         objects.push(kind === 'office'
