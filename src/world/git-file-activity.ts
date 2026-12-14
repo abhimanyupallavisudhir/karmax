@@ -8,7 +8,7 @@ import type { GitBrokerCredential } from './git-broker.js';
 import { WorkspaceService } from './workspace.js';
 import type { Store } from '../store/db.js';
 import { insertFileActivity } from '../store/file-activity.js';
-import { changesFromDiff, foldChanges, type DiffChange, type DiffSide, type FileActivityVia } from '../domain/file-activity.js';
+import { FILE_ACTIVITY_ROWS_MAX, changesFromDiff, foldChanges, type DiffChange, type DiffSide, type FileActivityVia } from '../domain/file-activity.js';
 import type { FileActivityChange } from '../domain/types.js';
 
 /**
@@ -109,7 +109,8 @@ export async function recordGitLandings(deps: GitActivityDeps, input: { projectI
       const { previous, changes } = await gitCommitChanges(gitDir, commit, landing.from);
       if (!changes.length) return;
       written += await deps.store.db.transaction(() => insertFileActivity(deps.store.db, { projectId: input.projectId, place: landing.repository,
-        version: commit, ...(previous ? { previousVersion: previous } : {}), at: Date.now(), actor: input.actor, via: input.via, changes: foldChanges(changes) }));
+        version: commit, ...(previous ? { previousVersion: previous } : {}), at: Date.now(), actor: input.actor, via: input.via, branch: landing.branch,
+        ...(changes.length > FILE_ACTIVITY_ROWS_MAX ? { folded: true } : {}), changes: foldChanges(changes) }));
     };
     if (local && path.isAbsolute(local) && fs.existsSync(local)) {
       const tip = await git(local, ['rev-parse', '--verify', `refs/heads/${landing.branch}^{commit}`]);

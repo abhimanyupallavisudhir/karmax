@@ -1,4 +1,5 @@
 import type { SqlDatabase } from './sql.js';
+import { indexFileChanges } from './file-search.js';
 import {
   fileActivityId, pathHash, type FileActivityKind, type FileActivityOp, type FileActivityRow, type FileActivityVia,
 } from '../domain/file-activity.js';
@@ -90,6 +91,10 @@ export interface ActivityBatch {
   at: number;
   actor: string;
   via: FileActivityVia;
+  /** A Git commit's branch (none for data): the name index follows only the branch Files shows. */
+  branch?: string;
+  /** Its changes were folded into their folders (past FILE_ACTIVITY_ROWS_MAX): the name index catches up from the tree instead. */
+  folded?: boolean;
   changes: ReadonlyArray<{ path: string; op: FileActivityOp; fromPath?: string; kind?: FileActivityKind; contentId?: string; size?: number }>;
 }
 
@@ -113,6 +118,8 @@ export async function insertFileActivity(db: SqlDatabase, batch: ActivityBatch):
     const result = await db.prepare(`INSERT INTO file_activity ${INSERT_COLUMNS} VALUES ${values} ON CONFLICT (id) DO NOTHING`).run(...params);
     written += Number(result.changes ?? 0);
   }
+  // Search's name index (and the texts it queues), in the same transaction (src/store/file-search.ts).
+  await indexFileChanges(db, batch);
   return written;
 }
 

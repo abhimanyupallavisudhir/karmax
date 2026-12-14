@@ -156,8 +156,9 @@ import { ATTENTION_TABLES, ATTENTION_TABLE_NAMES } from './attention.js';
 import { FILE_ACTIVITY_TABLES, FILE_ACTIVITY_TABLE_NAMES, deletePlaceFileRows, insertFileActivity } from './file-activity.js';
 import { FILE_SHARE_TABLE_NAMES, migrateFileShares } from './file-shares.js';
 import { FILE_TRASH_TABLES, FILE_TRASH_TABLE_NAMES, deletePlaceTrashRows, leaveTrash } from './file-trash.js';
+import { deletePlaceSearchRows, deleteProjectSearchRows, migrateFileSearch } from './file-search.js';
 import { FILE_UPLOAD_TABLES, deleteProjectFileUploads } from './file-uploads.js';
-import { foldChanges, normalActivityPath, validActor } from '../domain/file-activity.js';
+import { FILE_ACTIVITY_ROWS_MAX, foldChanges, normalActivityPath, validActor } from '../domain/file-activity.js';
 import { METRIC_TABLES, METRIC_TABLE_NAMES, METRIC_TASK_TABLE_NAMES } from './metrics.js';
 import { REPOSITORY_USAGE_MARKER, REPOSITORY_USAGE_TABLES, REPOSITORY_USAGE_TABLE_NAMES, attachmentRepositoryBytes,
   checkRepositoryUsage, computeRepositoryUsage, countRepositoryFile, dropRepositoryUsage, locationRepositoryBytes, managedRepositoryBytesByAttachment,
@@ -1630,6 +1631,8 @@ export class Store {
     await migrateFileShares(this.db, this);
     // What took a deletion out of Trash, and Empty trash (wiki planned/files-drive D4; down: FILE_TRASH_DOWN).
     await this.db.exec(FILE_TRASH_TABLES);
+    // Search in Files: the name index and file texts (wiki planned/files-drive D10; derived, down: FILE_SEARCH_DOWN).
+    await migrateFileSearch(this.db);
     // Resumable uploads in progress (wiki features/project-files § Resumable uploads; down: FILE_UPLOAD_DOWN).
     await this.db.exec(FILE_UPLOAD_TABLES);
     // Operational metrics (src/store/metrics.ts): rollups derived from events and usage.
@@ -2616,6 +2619,7 @@ export class Store {
       for (const table of FILE_ACTIVITY_TABLE_NAMES) (await this.db.prepare(`DELETE FROM ${table} WHERE projectId=?`).run(id));
       for (const table of [...FILE_SHARE_TABLE_NAMES, ...FILE_TRASH_TABLE_NAMES]) (await this.db.prepare(`DELETE FROM ${table} WHERE projectId=?`).run(id));
       await deleteProjectFileUploads(this.db, id);
+      await deleteProjectSearchRows(this.db, [id]);
       (await deleteRows(this.db, 'collaboration_requests', 'requesterTaskId', taskIds));
       (await deleteRows(this.db, 'collaboration_requests', 'targetTaskId', taskIds));
       (await deleteRows(this.db, 'events', 'taskId', taskIds));
@@ -3615,6 +3619,7 @@ export class Store {
       for (const table of FILE_ACTIVITY_TABLE_NAMES) (await deleteRows(this.db, table, 'projectId', projectIds));
       for (const table of [...FILE_SHARE_TABLE_NAMES, ...FILE_TRASH_TABLE_NAMES]) (await deleteRows(this.db, table, 'projectId', projectIds));
       for (const projectId of projectIds) await deleteProjectFileUploads(this.db, projectId);
+      await deleteProjectSearchRows(this.db, projectIds);
       (await deleteRows(this.db, 'collaboration_requests', 'requesterTaskId', taskIds));
       (await deleteRows(this.db, 'collaboration_requests', 'targetTaskId', taskIds));
       (await deleteRows(this.db, 'events', 'taskId', taskIds));
@@ -8927,6 +8932,7 @@ export class Store {
       (await this.db.prepare('DELETE FROM resource_leases WHERE attachmentId=?').run(id));
       (await this.db.prepare('DELETE FROM resource_revisions WHERE attachmentId=?').run(id));
       (await deletePlaceFileRows(this.db, value.projectId, id));
+      (await deletePlaceSearchRows(this.db, value.projectId, id));
       (await deletePlaceTrashRows(this.db, value.projectId, id));
       (await this.db.prepare('DELETE FROM resource_attachments WHERE id=?').run(id));
       (await this.db.exec('COMMIT'));
@@ -9116,7 +9122,7 @@ export class Store {
     }));
     if (changes.length) (await insertFileActivity(this.db, { projectId: attachment.projectId, place: attachment.id, version: revision.id,
       ...(previousRevisionId ? { previousVersion: previousRevisionId } : {}), at: revision.createdAt, actor,
-      via: activity.via ?? (actor.startsWith('task:') ? 'task' : 'files'), changes }));
+      via: activity.via ?? (actor.startsWith('task:') ? 'task' : 'files'), ...(activity.changes.length > FILE_ACTIVITY_ROWS_MAX ? { folded: true } : {}), changes }));
     // What it restored from Trash leaves Trash with it (wiki planned/files-drive D4).
     if (activity.restores?.length) (await leaveTrash(this.db, activity.restores.map((restored) => ({ activityId: restored.id, projectId: attachment.projectId,
       place: attachment.id, how: 'restored' as const, version: revision.id, path: restored.path, at: revision.createdAt, actor }))));
