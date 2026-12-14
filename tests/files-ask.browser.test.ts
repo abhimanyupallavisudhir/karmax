@@ -127,7 +127,7 @@ it('asks about one file or a selection, and starts a task with a folder, its ref
   expect(errors).toEqual([]);
 }, 180_000);
 
-it('lets someone holding a share, from another organization, ask about it and start a task with it in a project of hers', async () => {
+it('offers neither to someone holding a share from another organization: an agent of theirs could not read it', async () => {
   const f = await peopleFilesFixture(cleanups);
   expect((await f.change('grace', f.shared.id, [{ op: 'mkdir', path: 'Reports' }])).status).toBe(200);
   expect((await f.change('grace', f.shared.id, [{ op: 'write', path: 'Reports/q3.md', text: '# Q3\n\nRevenue up.\n', expect: null }])).status).toBe(200);
@@ -135,48 +135,27 @@ it('lets someone holding a share, from another organization, ask about it and st
   await (f.identity as any).db.prepare('UPDATE user SET emailVerified = 1 WHERE id = ?').run(priya.id);
   const hers = await f.store.createOrganization({ name: 'Priya', ownerUserId: priya.id });
   await f.authorization.bootstrapOrganizationOwner('system:test', priya.id, hers.id);
-  const notes = await f.store.createProject('Notes', {}, hers.id, { creator: priya.id });
+  await f.store.createProject('Notes', {}, hers.id, { creator: priya.id });
   expect((await f.call('grace', 'POST', `/api/projects/${f.shared.id}/file-shares/people`, { path: 'Reports', people: ['priya@example.test'], access: 'read' })).status).toBe(200);
   const { page, errors, step, context } = await openConsole(browser, { viewport: { width: 1280, height: 900 } });
   cleanups.push(() => context.close());
   expect((await page.request.post(`${f.server.url}/api/auth/sign-in/email`, { headers: { origin: f.server.url, 'x-forwarded-for': '203.0.113.77' },
     data: { email: priya.email, password: PASSWORD } })).status()).toBe(200);
-  const asked: any[] = [];
-  await page.route(/\/api\/(organizations\/[^/]+\/ask|projects\/[^/]+\/tasks)$/, async (route) => {
-    const body = route.request().postDataJSON();
-    if (route.request().method() !== 'POST' || body?.draft) return route.continue();
-    asked.push({ url: route.request().url(), body });
-    await route.fulfill({ status: 500, contentType: 'application/json', body: JSON.stringify({ error: 'Not in this test' }) });
-  });
 
-  await step('from Shared with me, a file of the share: Ask about this… attaches it', async () => {
+  await step('her share, from Shared with me: its menus have neither item, and ⇧A is the plain Ask', async () => {
     await page.goto(`${f.server.url}/${hers.slug}/files`);
     await page.getByRole('button', { name: 'Close setup guide' }).click({ timeout: 2_000 }).catch(() => {});
     await page.locator('#files-shared .files-recent-row', { hasText: 'Reports' }).click();
     await page.locator('.files-row', { hasText: 'q3.md' }).waitFor();
     await page.locator('.files-row', { hasText: 'q3.md' }).click({ button: 'right' });
-    await page.locator('.files-menu button', { hasText: 'Ask about this…' }).click();
-    const chips = page.locator('dialog.ask-dialog .file-ref-chip');
-    await chips.first().waitFor();
-    expect(await chips.allInnerTexts()).toEqual([expect.stringContaining('q3.md')]);
-    await page.locator('dialog.ask-dialog textarea').fill('What does Q3 say?');
-    await page.locator('dialog.ask-dialog button[value="submit"]').click();
-    await expect.poll(() => asked.length).toBe(1);
-    expect(asked[0].body.projectFiles).toEqual([{ projectId: f.shared.id, path: 'Reports/q3.md', kind: 'file' }]);
+    await page.locator('.files-menu button').first().waitFor();
+    const items = await page.locator('.files-menu button').allInnerTexts();
+    expect(items.some((text) => /Ask about|Start a task/.test(text))).toBe(false);
     await page.keyboard.press('Escape');
-  });
-
-  await step('Start a task with it…: the form opens in her own project, and its draft keeps the reference, checked for her', async () => {
-    await page.locator('.files-row', { hasText: 'q3.md' }).click({ button: 'right' });
-    await page.locator('.files-menu button', { hasText: 'Start a task with it…' }).click();
-    const formChips = page.locator('#tf-project-files .file-ref-chip');
-    await formChips.first().waitFor();
-    await page.locator('textarea[data-field="prompt"]').fill('Turn Q3 into a slide');
-    await expect.poll(async () => {
-      const response = await page.request.get(`${f.server.url}/api/projects/${notes.id}/tasks`, { headers: { origin: f.server.url } });
-      const tasks = response.ok() ? await response.json() : [];
-      return (Array.isArray(tasks) ? tasks : tasks.tasks ?? []).find((task: any) => task.params?.prompt === 'Turn Q3 into a slide')?.params?.projectFiles;
-    }, { timeout: 15_000 }).toEqual([{ projectId: f.shared.id, path: 'Reports/q3.md', kind: 'file' }]);
+    await page.locator('.files-row', { hasText: 'q3.md' }).locator('.files-link').focus();
+    await page.keyboard.press('Shift+A');
+    await page.locator('dialog.ask-dialog textarea').waitFor();
+    expect(await page.locator('dialog.ask-dialog .file-ref-chip').count()).toBe(0);
   });
 
   expect(errors).toEqual([]);

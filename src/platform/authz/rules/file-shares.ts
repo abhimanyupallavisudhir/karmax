@@ -63,8 +63,9 @@ const reachWrites = (reach: Capability[]) => reach.some((cap) => cap === '*' || 
  * Whether a task's agent's token reaches `projectId` for its person's shares:
  * `own` where its token names it (its own project, or a project it was given),
  * `attached` where the task's files (`params.projectFiles`: Files' Ask about
- * this… and Start a task with it…) are in it — the person handed those over,
- * even from another organization's project — else not at all.
+ * this… and Start a task with it…) are in it — the person handed those over —
+ * else not at all. Attached lifts only the token's project fence: its
+ * organization's still holds (fileShareRoots).
  */
 async function agentReaches(store: Store, token: ScopedToken, projectId: string): Promise<'own' | 'attached' | undefined> {
   if (token.projectId === projectId || token.projectIds?.includes(projectId)) return 'own';
@@ -74,12 +75,6 @@ async function agentReaches(store: Store, token: ScopedToken, projectId: string)
   if (task.projectId === projectId) return 'own';
   const attached = (task.params as { projectFiles?: unknown } | undefined)?.projectFiles;
   return Array.isArray(attached) && attached.some((ref) => (ref as { projectId?: unknown })?.projectId === projectId) ? 'attached' : undefined;
-}
-
-/** Whether a project is being moved to another organization (its writes wait: TokenAuthority's fence). */
-async function projectMoving(store: Store, projectId: string): Promise<boolean> {
-  const lock = await store.kvGet(`project-transfer-lock:${projectId}`).catch(() => undefined);
-  try { return !!lock && JSON.parse(lock).expiresAt > Date.now(); } catch { return false; }
 }
 
 /**
@@ -108,16 +103,15 @@ export async function fileShareRoots(engine: AuthorizationEngine, principal: Pri
   if (!allows(reach, 'repository:read')) return [];
   const reaches = principal.kind === 'task-agent' ? await agentReaches(store, principal.token, projectId) : 'own';
   if (!reaches) return [];
-  // Attached files are in a project the token's scope may not name (another organization's): its fences are those of its own task.
-  const fence = reaches === 'attached' ? { taskId: principal.token.taskId! } : { projectId };
-  if (await engine.tokens.scopeRefusal(principal.token, 'repository:read', fence)) return [];
+  // Attached files lift the token's project fence only (the projects it names), never its others: an
+  // organization-bound token still reaches nothing of another organization's project.
+  const fenced = reaches === 'attached' ? { ...principal.token, projectId: undefined, projectIds: undefined } : principal.token;
+  if (await engine.tokens.scopeRefusal(fenced, 'repository:read', { projectId })) return [];
   const organizationId = await store.projectOrganizationAsync(projectId);
   if (!organizationId) return [];
   if (!(await store.organizationMembership(organizationId, person)) && !(await outsideSharingAllowed(store, organizationId))) return [];
   const writes = grants.some((grant) => grant.access === 'write') && reachWrites(reach)
-    && !(await engine.tokens.scopeRefusal(principal.token, 'project:settings:write', fence))
-    // The fence of the task's own project says nothing of the shared one's move.
-    && !(reaches === 'attached' && await projectMoving(store, projectId));
+    && !(await engine.tokens.scopeRefusal(fenced, 'project:settings:write', { projectId }));
   return grants.map((grant) => ({ id: grant.id, segments: grant.path.split('/').filter(Boolean), kind: grant.kind,
     access: grant.access === 'write' && writes ? 'write' : 'read', data: grant.data,
     ...(grant.expiresAt !== undefined ? { expiresAt: grant.expiresAt } : {}) }));
