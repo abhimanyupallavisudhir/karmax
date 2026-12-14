@@ -243,6 +243,34 @@ index 760 B a file (650 B); a one-file version +1.8 ms (+0.4 ms), a 1,000-file v
 resumed half way by a new indexer from its cursor, then 8,000 changed files caught up from the tree diff in 9.8 s
 (7.7 s). Wiki `features/project-files` § Search.
 
+## Search inside PDFs, Office files and scans (files-search-extract-*)
+
+`benchmarks/files-search-extract.ts` (task #1450, C5b: text extractors on the derivation queue): files already in a real
+restic data resource (imported: nothing queued at write time, what a deploy finds), *Search inside files* turned on, the
+indexer's feed queueing them at backfill priority from the name index, the worker (2 at a time) reading them through the
+converter host with the real tools (pdftotext, the host's OOXML/ODF reader, LibreOffice for .doc/.xls/.ppt, tesseract with
+six languages), then search finding them. Corpus (seeded, generated): **1,000 PDFs** with a text layer (1–20 pages, real
+prose: passages of two Project Gutenberg novels; 16.7 MB), **200 Office files** made by LibreOffice (Word 48 %, OpenDocument
+text 12 %, Excel/ODS 20 %, PowerPoint/ODP 15 %, binary .doc/.xls/.ppt 5 %; 5.1 MB), **200 scans** (PDFs of 1–3 grayscale
+JPEG pages at 200 dpi, 422 pages, ~500 words each, no text layer; 154 MB). E2B, 8 vCPU, 8 GB; converters on this host (the
+deriver image's tools; its CPU counted from the host's process tree).
+[PostgreSQL 16](files-search-extract-pg-2026-12-14.json) · [SQLite](files-search-extract-sqlite-2026-12-14.json):
+
+| | converter CPU a file | app CPU a file | files/s (2 slots) | index a file PG / SQLite | text kept a file |
+|---|---|---|---|---|---|
+| PDF (text layer; OCR finds nothing to do) | 0.035 s | 0.024 s | 24.5 (PG) / 35.9 | 34.2 / 22.7 KB | 13.9 K chars |
+| Office | 0.18 s (p50 job 0.13 s, p95 1.2–1.3 s: the binary ones through LibreOffice) | 0.015 s | 9.8 / 10.7 | 20.7 / 16.3 KB | 9.2 K chars |
+| Scan (OCR) | **11.0 s = 5.2 s a page** | 0.12 s | 0.18 | 18.4 / 10.3 KB | 6.0 K chars |
+
+- **Index ≈ 2.5 bytes a character found on PostgreSQL** (the text, its `tsvector` and the GIN index), ≈1.6 on SQLite (FTS5);
+  in the application database, tavya's cost. All 1,400 read, none failed.
+- **Time to searchable after an upload through Files** (upload's answer included, the queue idle): a 1-page PDF 0.69 s
+  (PG) / 0.52 s, a DOCX 0.61 / 0.48 s, a 1-page scan 5.6 / 5.3 s (OCR). **A PDF uploaded while OCR holds both slots**
+  (20 scans just uploaded, 2 running): 5.7 / 5.6 s — it waits for one OCR job to end, then goes first (OCR runs behind
+  every other job).
+- The whole mix: ≈2,280 converter CPU-s, of which 97 % OCR; ≈19 min on the deriver's 2 CPUs. Wiki `features/project-files`
+  § Search, `planned/files-drive` C5b.
+
 ## Files: a folder of 100,000 files (benchmarks/files-big-folder.ts)
 
 A real gateway, a restic data folder of N dated files (photos, videos, documents over a year), opened in the
