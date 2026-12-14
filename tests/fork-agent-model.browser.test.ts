@@ -140,6 +140,7 @@ describe('a fork opens on its source agent', () => {
     await row.hover();
     const made = page.waitForResponse((response) => response.url().endsWith('/fork-agent'));
     await row.locator('.msg-fork').click();
+    await page.locator('.fork-menu').getByRole('menuitem', { name: 'New task' }).click();
     const draft = await (await made).json();
     await field().waitFor();
     return draft;

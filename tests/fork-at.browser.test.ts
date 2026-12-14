@@ -36,6 +36,10 @@ it('forks at a message into a draft that keeps its point', async () => {
     { id: 'u2', role: 'user', text: 'Review this.', ts: T + 120_000 }, { id: 'u3', role: 'user', text: 'And that.', ts: T + 130_000 },
     reply('a4', 'Second answer.', T + 180_000),
   ] } as any);
+  // Its Review route as creating it records it, shared by every attempt (a
+  // new attempt's form sends it back unchanged).
+  const manifest = (api as any).resolveStart('software-dev', '1.27.0').manifest;
+  await store.setIntentConfirmer(source.intentId!, 'confirm', await (api as any).resolveTaskField(manifest, project, {}, 'confirm'), { inFlight: true });
   await store.kvSet(`session:${source.id}:do`, 'native');
   await store.kvSet(`sessionmeta:${source.id}:do`, JSON.stringify({ provider: 'codex' }));
   // An agent's reply is drawn from its timeline item, not from its message.
@@ -67,10 +71,12 @@ it('forks at a message into a draft that keeps its point', async () => {
       await page.locator('#ck-thread .msg-text').first().waitFor();
     };
     const row = (text: string) => page.locator('#ck-thread .msg', { hasText: text });
-    const forkAt = async (text: string) => {
+    const menu = page.locator('.fork-menu');
+    const forkAt = async (text: string, choice = 'New task') => {
       await row(text).hover();
       const made = page.waitForResponse((response) => response.url().endsWith('/fork-agent'));
       await row(text).locator('.msg-fork').click();
+      await menu.getByRole('menuitem', { name: choice }).click();
       const draft = await (await made).json();
       await page.locator('#tf-body [data-field="prompt"]').waitFor();
       return draft;
@@ -78,7 +84,7 @@ it('forks at a message into a draft that keeps its point', async () => {
     const point = () => page.locator('#tf-body .fork-point-info');
 
     await open(source.num);
-    expect(await row('First answer.').locator('.msg-fork').getAttribute('title')).toMatch(/^Fork from here/);
+    expect(await row('First answer.').locator('.msg-fork').getAttribute('title')).toBe('Fork from here');
     await row('Review this.').hover();
     // Bookmark, Fork, Copy (wiki features/bookmarks).
     expect(await row('Review this.').locator('.msg-meta button').evaluateAll((buttons) => buttons.map((each) => each.className.split(' ')[0])))
@@ -118,11 +124,109 @@ it('forks at a message into a draft that keeps its point', async () => {
     expect(after.params['agent:do'].resumeFrom.at).toBe('a1');
     expect(await page.locator('#tf-body [data-field="prompt"]').inputValue()).toBe('');
 
-    // An inherited message forks the task it was said in.
+    // An inherited message forks the task it was said in, as a new task: a
+    // new attempt is of the task the page shows, which did not say it.
     await open(child.num);
     await page.locator('#ck-thread .fork-point').waitFor();
+    await row('Second answer.').hover();
+    await row('Second answer.').locator('.msg-fork').click();
+    const elsewhere = menu.getByRole('menuitem', { name: 'New attempt' });
+    expect(await elsewhere.getAttribute('aria-disabled')).toBe('true');
+    expect(await elsewhere.getAttribute('title')).toBe(`Said in #${source.num}: add an attempt there`);
+    await elsewhere.click({ force: true }); // aria-disabled: still says why when picked
+    await page.locator('.toast', { hasText: `Said in #${source.num}` }).first().waitFor();
+    expect(await menu.count()).toBe(0);
     const inherited = await forkAt('Second answer.');
     expect(inherited.params['agent:do'].resumeFrom).toMatchObject({ taskId: source.id, at: 'a4' });
+
+    // The task keeps Notes: a forked attempt reads them as they are now (one
+    // page all its attempts share), and its draft says so.
+    const wrote = await page.evaluate(async (id) => {
+      const response = await fetch(`/api/tasks/${id}/agent-notes`, { method: 'PUT', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ content: '- plan', baseRevision: '' }) });
+      return `${response.status} ${await response.text()}`;
+    }, source.id);
+    expect(wrote).toMatch(/^200 /);
+
+    // As a new attempt, by keyboard: the button opens the menu on its first
+    // item, arrows move, Esc gives focus back, Enter picks.
+    await open(source.num);
+    const button = row('First answer.').locator('.msg-fork');
+    await button.focus();
+    await page.keyboard.press('Enter');
+    await expect.poll(() => menu.getByRole('menuitem').allInnerTexts()).toEqual(['New task', 'New attempt']);
+    expect(await button.getAttribute('aria-expanded')).toBe('true');
+    expect(await page.evaluate(() => document.activeElement?.textContent)).toBe('New task');
+    await page.keyboard.press('ArrowDown');
+    expect(await page.evaluate(() => document.activeElement?.textContent)).toBe('New attempt');
+    await page.keyboard.press('Escape');
+    expect(await menu.count()).toBe(0);
+    expect(await button.getAttribute('aria-expanded')).toBe('false');
+    expect(await button.evaluate((element) => element === document.activeElement)).toBe(true);
+    if (process.env.KARMAX_SCREENSHOTS) {
+      await row('First answer.').hover();
+      await button.click();
+      await menu.waitFor();
+      await page.screenshot({ path: path.join(process.env.KARMAX_SCREENSHOTS, 'fork-menu.png') });
+      await page.keyboard.press('Escape');
+    }
+    await button.focus();
+    await page.keyboard.press('Enter');
+    await page.keyboard.press('ArrowDown');
+    const made = page.waitForResponse((response) => response.url().endsWith('/fork-agent'));
+    await page.keyboard.press('Enter');
+    const response = await made;
+    expect(JSON.parse(response.request().postData() || '{}')).toMatchObject({ at: 'a1', attempt: true, draft: true });
+    const attempt = await response.json();
+    expect(attempt).toMatchObject({ intentId: source.intentId, attemptNumber: 2 });
+    // Its page is its form, among the task's attempts, saying where it starts.
+    await page.locator('#tf-body [data-field="prompt"]').waitFor();
+    await expect.poll(() => page.url()).toContain('attempt=2');
+    expect(await page.locator('#tf-body [data-field="prompt"]').inputValue()).toBe('');
+    await expect.poll(() => point().innerText()).toContain('First answer.');
+    await expect.poll(() => point().innerText()).toContain('Notes are the task’s current ones');
+    await expect.poll(() => page.locator('#tf-page [data-attempt-select]').count()).toBe(2);
+    // It cannot wait for the attempt it forks: they are tries at the same task.
+    expect(await page.locator('#tf-body .af-resume-dependency').isHidden()).toBe(true);
+    // Its autosave keeps the point, as a forked task's does.
+    const attemptSaved = page.waitForResponse((r) => r.request().method() === 'PATCH' && r.url().includes(attempt.id));
+    await page.locator('#tf-body [data-field="prompt"]').fill('Now the other way.');
+    const attemptResponse = await attemptSaved;
+    expect(attemptResponse.ok(), await attemptResponse.text()).toBe(true);
+    const storedAttempt = (await store.getTask(attempt.id))!.params as any;
+    expect(storedAttempt.prompt).toBe('Now the other way.');
+    expect(storedAttempt['agent:do'].resumeFrom).toEqual({ taskId: source.id, role: 'do', at: 'a1' });
+    expect(storedAttempt._forkWorld).toMatchObject({ point: { at: 'a1' } });
+    if (process.env.KARMAX_SCREENSHOTS) {
+      await page.waitForTimeout(600);
+      await point().scrollIntoViewIfNeeded();
+      await page.screenshot({ path: path.join(process.env.KARMAX_SCREENSHOTS, 'fork-attempt-draft.png') });
+    }
+
+    // On a phone: a tap shows a message's tools, a tap on Fork its menu.
+    const phone = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true, deviceScaleFactor: 2 });
+    const mobile = await phone.newPage();
+    mobile.on('pageerror', (error) => errors.push(error.message));
+    await mobile.goto(`${running.url}/personal/forks/tasks/${source.num}`);
+    const mobileRow = (text: string) => mobile.locator('#ck-thread .msg', { hasText: text });
+    await mobileRow('Review this.').locator('.msg-text').tap();
+    await mobileRow('Review this.').locator('.msg-fork').tap();
+    const mobileMenu = mobile.locator('.fork-menu');
+    await mobileMenu.waitFor();
+    if (process.env.KARMAX_SCREENSHOTS) {
+      await mobile.waitForTimeout(600); // the tap's highlight fades
+      await mobile.screenshot({ path: path.join(process.env.KARMAX_SCREENSHOTS, 'fork-menu-phone.png') });
+    }
+    const tapped = mobile.waitForResponse((r) => r.url().endsWith('/fork-agent'));
+    await mobileMenu.getByRole('menuitem', { name: 'New attempt' }).tap();
+    expect(await (await tapped).json()).toMatchObject({ attemptNumber: 3, params: { prompt: 'Review this.' } });
+    await expect.poll(() => mobile.locator('#tf-body [data-field="prompt"]').inputValue()).toBe('Review this.');
+    if (process.env.KARMAX_SCREENSHOTS) {
+      await mobile.waitForTimeout(600);
+      await mobile.locator('#tf-body .fork-point-info').scrollIntoViewIfNeeded();
+      await mobile.screenshot({ path: path.join(process.env.KARMAX_SCREENSHOTS, 'fork-attempt-draft-phone.png') });
+    }
+    await phone.close();
     expect(errors).toEqual([]);
   } finally {
     await browser.close();

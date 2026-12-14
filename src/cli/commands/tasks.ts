@@ -536,19 +536,22 @@ interface Forked { id: string; num?: number; fork?: { after?: string; skipped?: 
 
 /** A new task whose agent remembers another's conversation: whole, or as it
  * was at one message. Starting it needs something to say, so a bare
- * `tavya fork` does not set an agent to work. */
-export async function fork(api: Api, taskId: string, out: Output, options: { role?: string; at?: string; prompt?: string; draft: boolean }): Promise<void> {
+ * `tavya fork` does not set an agent to work. `attempt`: a new attempt of
+ * that task instead of a new task. */
+export async function fork(api: Api, taskId: string, out: Output, options: { role?: string; at?: string; prompt?: string; draft: boolean; attempt?: boolean }): Promise<void> {
   if (!options.draft && !options.at && !options.prompt?.trim())
     throw new CliError('say what the fork should do with --prompt, or save it with --draft', EXIT.usage);
-  const made = await api.post<Forked>(`/api/tasks/${encodeURIComponent(taskId)}/fork-agent`, {
+  const made = await api.post<Forked & { attemptNumber?: number }>(`/api/tasks/${encodeURIComponent(taskId)}/fork-agent`, {
     ...(options.role ? { role: options.role } : {}), ...(options.at ? { at: options.at } : {}),
-    ...(options.prompt !== undefined ? { message: options.prompt } : {}), ...(options.draft ? { draft: true } : {}) });
+    ...(options.prompt !== undefined ? { message: options.prompt } : {}), ...(options.draft ? { draft: true } : {}),
+    ...(options.attempt ? { attempt: true } : {}) });
   const { fork: point } = made;
   const notes = [
     ...(point?.skipped?.length ? [`It starts after ${point.after ? `message ${point.after}` : 'nothing'}: ${point.skipped.join(', ')} left out, read in the same turn.`] : []),
     ...(point?.files && !point.files.exact ? [`Files are from ${point.files.at ? new Date(point.files.at).toLocaleString() : 'when it starts'}, after this message.`] : []),
   ];
-  out.result(made, [`${options.draft ? 'Saved draft' : 'Started'} ${made.num != null ? `#${made.num} ` : ''}(${made.id})`, ...notes].join('\n'));
+  const what = `${made.num != null ? `#${made.num} ` : ''}${options.attempt && made.attemptNumber ? `attempt ${made.attemptNumber} ` : ''}(${made.id})`;
+  out.result(made, [`${options.draft ? 'Saved draft' : 'Started'} ${what}`, ...notes].join('\n'));
 }
 
 interface Session { id?: string; exportId?: string; provider?: string; downloadable?: boolean; requiredCodexVersion?: string; filename?: string }

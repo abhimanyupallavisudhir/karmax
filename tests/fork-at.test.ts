@@ -188,6 +188,71 @@ describe('the files a fork at a message starts from', () => {
     (await f.store.close());
   });
 
+  it('a new attempt at a message holds exactly the cut session and the files of that point', async () => {
+    const f = (await withWorld());
+    (await f.checkpoint('cp-a3', 3_200));
+    (await f.checkpoint('cp-a5', 5_200));
+    // The source attempt's own settings: a max price nobody is recorded as
+    // choosing stays behind (pramana #231), the rest comes along.
+    (await f.store.updateTaskParams(f.source.id, { ...f.source.params, base: 'main', wikiContext: ['[[proj:design]]'],
+      computer: { cpu: 4, memoryMb: 8192, maxPriceMicrosPerHour: 357_000 } }));
+    const made = (await f.fork('a3', { attempt: true }));
+    const attempt = (await f.store.getTask(made.id))!;
+    expect(attempt).toMatchObject({ intentId: f.source.intentId, attemptNumber: 2, title: 'Source' });
+    expect(attempt.params).toMatchObject({ draft: true, prompt: '', base: 'tavya/source', target: 'main', wikiContext: ['[[proj:design]]'],
+      computer: { cpu: 4, memoryMb: 8192 }, 'agent:do': { resumeFrom: { taskId: f.source.id, role: 'do', at: 'a3' } },
+      _forkWorld: { taskId: f.source.id, point: { role: 'do', at: 'a3' }, files: { kind: 'checkpoint', checkpointId: 'cp-a3', exact: true } } });
+    expect((attempt.params.computer as any).maxPriceMicrosPerHour).toBeUndefined();
+    expect(files(attempt)).toEqual(['before.txt', 'resent.txt']);
+    expect(made.fork).toEqual({ after: 'a3', files: { kind: 'checkpoint', checkpointId: 'cp-a3', at: T + 3_200, exact: true } });
+    expect(await f.store.kvGet(`fork-checkpoint:${attempt.id}`)).toBe('cp-a3');
+    // Its conversation is its source's only up to there.
+    expect((await f.api.taskForkHistory(f.token, attempt.id)).map((segment) => segment.messages.map((message) => message.id)))
+      .toEqual([['m0', 'a1', 'u2', 'a3']]);
+    expect((await f.store.attemptGroup(f.source.id))!.attempts.map((each) => each.id)).toEqual([f.source.id, attempt.id]);
+
+    // At someone's message: that message to edit and send again, with what was attached to it.
+    const again = (await f.fork('u2', { attempt: true }));
+    expect(again).toMatchObject({ attemptNumber: 3, params: { prompt: 'Review this.', images: [IMAGE],
+      'agent:do': { resumeFrom: { taskId: f.source.id, role: 'do', at: 'u2' } }, _forkWorld: { point: { at: 'u2' } } } });
+    expect(files(again)).toEqual(['before.txt', 'resent.txt']);
+    expect(again.fork).toMatchObject({ after: 'a1', files: { kind: 'commits', exact: true } });
+
+    // It keeps the task's title and grants, and there is no attempt once one entered Merge.
+    await expect(f.fork('a3', { attempt: true, title: 'Other' })).rejects.toThrow(/keeps its task’s title/);
+    await expect(f.fork('a3', { attempt: true, reauthorize: true })).rejects.toThrow(/keeps its task’s title and grants/);
+    (await f.store.claimAttempt(f.source.id));
+    await expect(f.fork('a3', { attempt: true })).rejects.toThrow(/after an attempt enters Merge/);
+    (await f.store.close());
+  });
+
+  it('a new attempt at a message carries a max price only when someone is recorded as choosing it', async () => {
+    const f = (await withWorld());
+    const price = { cpu: 8, memoryMb: 8192, maxPriceMicrosPerHour: 357_000 };
+    // Nobody chose it (a quote saved or a resize re-priced it, pramana #231): left behind.
+    (await f.store.updateTaskParams(f.source.id, { ...f.source.params, computer: price }));
+    expect((await f.fork('a3', { attempt: true })).params.computer).toEqual({ cpu: 8, memoryMb: 8192 });
+    // A person set it: it goes with the attempt, with who set it.
+    const by = { by: 'user:owner', label: 'Ann' };
+    (await f.store.updateTaskParams(f.source.id, { ...f.source.params, computer: price, _maxPriceBy: by }));
+    expect((await f.fork('a3', { attempt: true })).params).toMatchObject({ computer: price, _maxPriceBy: by });
+    (await f.store.close());
+  });
+
+  it('a new attempt started at once needs something to say, and is queued', async () => {
+    const f = (await withWorld());
+    await expect(f.fork('a3', { attempt: true, draft: false })).rejects.toThrow(/needs a message/);
+    const queued: string[] = [];
+    const queueTask = f.api.queueTask.bind(f.api);
+    f.api.queueTask = (async (token: string, id: string) => { queued.push(id); return queueTask(token, id); }) as any;
+    const started = (await f.fork('a3', { attempt: true, draft: false, message: 'Try it the other way.' }));
+    expect(queued).toEqual([started.id]);
+    expect(started).toMatchObject({ intentId: f.source.intentId, params: { prompt: 'Try it the other way.',
+      'agent:do': { resumeFrom: { at: 'a3' } } } });
+    expect(started.params.draft).toBeFalsy();
+    (await f.store.close());
+  });
+
   it('never calls a landed branch the files of an earlier point', async () => {
     const f = (await withWorld(true));
     expect((await f.fork('a5')).fork?.files).toEqual({ kind: 'now', exact: false });

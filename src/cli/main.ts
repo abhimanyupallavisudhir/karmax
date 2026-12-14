@@ -89,7 +89,8 @@ Tasks
   preview [<task>] [--port <n>]          Open a port of the task's world in the browser
   fork [<task>] [--at <message id>]      A new task whose agent remembers this one's conversation, whole or
                                          up to a message (its ids: api GET /api/tasks/<id>/conversation);
-                                         at your own message, sends it again. --prompt <text> | --draft, --role
+                                         at your own message, sends it again. --prompt <text> | --draft, --role,
+                                         --attempt: a new attempt of that task instead of a new task
   resume [<task>] [--fork]               Continue the task's agent conversation here (Claude Code, Codex)
 
 Account
@@ -114,7 +115,7 @@ const OPTIONS = {
   overwrite: { type: 'boolean' }, name: { type: 'string' }, browser: { type: 'boolean' }, format: { type: 'string' },
   file: { type: 'string' }, value: { type: 'string' }, level: { type: 'string' }, project: { type: 'string', multiple: true },
   organization: { type: 'string' }, expires: { type: 'string' }, prompt: { type: 'string' }, 'prompt-file': { type: 'string' },
-  workflow: { type: 'string' }, draft: { type: 'boolean' }, all: { type: 'boolean' }, follow: { type: 'boolean', short: 'f' },
+  workflow: { type: 'string' }, draft: { type: 'boolean' }, attempt: { type: 'boolean' }, all: { type: 'boolean' }, follow: { type: 'boolean', short: 'f' },
   role: { type: 'string' }, ticket: { type: 'string' }, token: { type: 'string' }, fork: { type: 'boolean' }, print: { type: 'boolean' },
   data: { type: 'string', short: 'd', multiple: true }, list: { type: 'boolean' }, yes: { type: 'boolean', short: 'y' }, port: { type: 'string' },
   cwd: { type: 'string' }, 'git-via-tavya': { type: 'boolean' }, secret: { type: 'string', multiple: true },
@@ -235,7 +236,7 @@ async function dispatch(command: string, args: string[], flags: Record<string, a
     case 'fork': {
       const client = await api();
       await fork(client, (await resolveTask(client, args[0], workspace)).taskId, out, { role: flags.role, at: flags.at,
-        draft: Boolean(flags.draft), prompt: flags['prompt-file'] ? fs.readFileSync(flags['prompt-file'], 'utf8') : flags.prompt });
+        draft: Boolean(flags.draft), attempt: Boolean(flags.attempt), prompt: flags['prompt-file'] ? fs.readFileSync(flags['prompt-file'], 'utf8') : flags.prompt });
       return 0;
     }
     case 'diagnose': {
