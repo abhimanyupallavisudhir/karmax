@@ -55,7 +55,7 @@ function rssOf(pid: number): number {
 function bytesUnder(root: string): number {
   let total = 0;
   const walk = (at: string) => { for (const entry of fs.readdirSync(at, { withFileTypes: true })) {
-    if (/^tsx-/.test(entry.name)) continue;
+    if (entry.name.startsWith('tsx-')) continue;
     const full = path.join(at, entry.name);
     try { if (entry.isDirectory()) walk(full); else total += fs.statSync(full).size; } catch { /* went meanwhile */ }
   } };

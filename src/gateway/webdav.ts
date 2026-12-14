@@ -2,11 +2,11 @@ import crypto from 'node:crypto';
 import type http from 'node:http';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { DAV, DavXmlError, parseXml, serializeElement, escapeXml, type XmlElement } from '../domain/dav-xml.js';
+import { DAV, DavXmlError, parseXml, serializeElement, escapeXml } from '../domain/dav-xml.js';
 import {
   DAV_PREFIX, LOCK_TIMEOUT, MULTISTATUS_CLOSE, MULTISTATUS_OPEN, SHARED_FOLDER, XML_HEAD, contentType, davError, davHref, davSegments,
   desktopJunk, destinationSegments, projectFolder, evaluateIf, httpDate, lockRequest, parseDepth, parseIf, parseTimeout, propName, propXml, propertyUpdate,
-  propfindRequest, propstat, response, statusResponse, submittedTokens, type IfList, type PropfindRequest,
+  propfindRequest, propstat, response, submittedTokens, type IfList, type PropfindRequest,
 } from '../domain/dav.js';
 import type { SqlDatabase } from '../store/sql.js';
 import {
@@ -525,7 +525,7 @@ export class WebDav {
     }
     res.writeHead(answer.status, out);
     if (head || !answer.body) { await answer.body?.cancel().catch(() => undefined); return void res.end(); }
-    await pipeline(Readable.fromWeb(answer.body as any), res).catch(() => { if (!res.writableEnded) res.destroy(); });
+    await pipeline(Readable.fromWeb(answer.body as import('node:stream/web').ReadableStream<Uint8Array>), res).catch(() => { if (!res.writableEnded) res.destroy(); });
   }
 
   /** A folder opened in a browser: its address, nothing listed (a mount lists with PROPFIND). */
@@ -823,7 +823,7 @@ async function readSmall(req: http.IncomingMessage, max = 1024 * 1024): Promise<
 }
 
 /** Read and drop a body. */
-async function consume(req: http.IncomingMessage): Promise<void> { for await (const _ of req) { /* dropped */ } }
+async function consume(req: http.IncomingMessage): Promise<void> { req.resume(); if (!req.readableEnded) await new Promise((done) => { req.once('end', done); req.once('close', done); }); }
 
 /** Let a body we do not read go (so the connection can be reused). */
 function drain(req: http.IncomingMessage): void { if (!req.complete && !req.readableEnded) req.resume(); }

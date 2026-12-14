@@ -48,7 +48,7 @@ it('connects a drive: the address, an app password shown once, mounted, then rev
   // How each computer connects lives in the ⓘ, not on the dialog.
   expect(await dialog.locator('.files-share-head .info-dot').getAttribute('title')).toContain('Finder → Go → Connect to Server');
   await dialog.locator('[data-copy="Address"]').click();
-  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(address);
+  expect(await page.evaluate(() => (globalThis as any).navigator.clipboard.readText() as Promise<string>)).toBe(address);
   await shoot('dialog');
   await dialog.getByRole('button', { name: 'Create app password' }).click();
   const password = await dialog.locator('input[aria-label="Password"]').inputValue();
