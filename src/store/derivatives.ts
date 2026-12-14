@@ -4,6 +4,7 @@ import {
   DERIVERS, DERIVE_MAX_ATTEMPTS, DERIVE_MAX_REFUSALS, DERIVE_PRIORITY, deriveBackoffMs, derivedSource, isDerivedSource,
   type DerivePriority, type DeriverSpec,
 } from '../domain/derivatives.js';
+import { putFileText } from './file-search.js';
 
 /**
  * The derivation queue and the derived-file records (wiki planned/files-drive
@@ -164,7 +165,7 @@ export interface EnqueueOptions {
   priority: DerivePriority;
   now?: number;
   registry?: readonly DeriverSpec[];
-  /** Backfill only: at most this many of the organization's backfill jobs queued at once. */
+  /** Backfill only: at most this many of the organization's backfill jobs of each deriver queued at once. */
   queuedMax?: number;
 }
 
@@ -202,8 +203,9 @@ export async function enqueueDerivations(db: SqlDatabase, organizationId: string
     }
     let room = Number.POSITIVE_INFINITY;
     if (options.priority === DERIVE_PRIORITY.backfill && options.queuedMax !== undefined) {
-      const queued = Number(((await db.prepare(`SELECT COUNT(*) AS n FROM derive_jobs WHERE organizationId = ? AND state = 'queued' AND priority = ?`)
-        .get(organizationId, DERIVE_PRIORITY.backfill)) as Row | undefined)?.n ?? 0);
+      // Per deriver: a backfill of text extraction never takes the room a Photos view needs for its thumbnails.
+      const queued = Number(((await db.prepare(`SELECT COUNT(*) AS n FROM derive_jobs WHERE organizationId = ? AND deriver = ? AND state = 'queued' AND priority = ?`)
+        .get(organizationId, deriver.name, DERIVE_PRIORITY.backfill)) as Row | undefined)?.n ?? 0);
       room = Math.max(0, options.queuedMax - queued);
     }
     const insert = fresh.slice(0, room);
@@ -268,13 +270,15 @@ export function sightingsOfActivity(batch: { projectId: string; place: string; v
  * Claims are compare-and-swap on the row (no lock held), so several workers
  * and hosts can claim at once; an expired lease is taken over.
  */
-export async function claimDeriveJob(db: SqlDatabase, now = Date.now(), leaseMs = DERIVE_LEASE_MS, derivers?: readonly string[]): Promise<DeriveJob | undefined> {
+export async function claimDeriveJob(db: SqlDatabase, now = Date.now(), leaseMs = DERIVE_LEASE_MS, derivers?: readonly string[],
+  background: ReadonlySet<string> = BACKGROUND): Promise<DeriveJob | undefined> {
   // A lease that ran out (a worker died, the host restarted): queued again, attempt counted.
   await reclaimExpired(db, now);
   // Only derivers this server can run now (no converters, or a converter host that is down: their jobs wait, untouched),
   // each its own index walk, so a deriver's backlog never makes another's claim read past it.
   const names = derivers ?? DERIVERS.map((deriver) => deriver.name);
   if (!names.length) return undefined;
+  const rank = (row: Row) => Number(row.priority) * 2 + (background.has(String(row.deriver)) ? 1 : 0);
   const queues = await db.prepare('SELECT organizationId FROM derive_queues WHERE queued > 0 ORDER BY servedAt, organizationId LIMIT 16').all() as Row[];
   for (const queue of queues) {
     const organizationId = String(queue.organizationId);
@@ -284,7 +288,8 @@ export async function claimDeriveJob(db: SqlDatabase, now = Date.now(), leaseMs 
         for (const priority of [DERIVE_PRIORITY.write, DERIVE_PRIORITY.backfill]) {
           const next = await db.prepare(`SELECT * FROM derive_jobs WHERE organizationId = ? AND deriver = ? AND state = 'queued' AND priority = ? AND runAfter <= ?
             ORDER BY runAfter LIMIT 1`).get(organizationId, deriver, priority, now) as Row | undefined;
-          if (next && (!row || Number(next.priority) < Number(row.priority) || (Number(next.priority) === Number(row.priority) && Number(next.runAfter) < Number(row.runAfter)))) row = next;
+          // Lowest priority first; within one, a background deriver's (OCR) after every other's; then the oldest.
+          if (next && (!row || rank(next) < rank(row) || (rank(next) === rank(row) && Number(next.runAfter) < Number(row.runAfter)))) row = next;
           if (next) break;
         }
       if (!row) {
@@ -308,6 +313,33 @@ export async function claimDeriveJob(db: SqlDatabase, now = Date.now(), leaseMs 
   return undefined;
 }
 
+/** The derivers that run after the others of their priority (OCR). */
+const BACKGROUND: ReadonlySet<string> = new Set(DERIVERS.filter((deriver) => deriver.background).map((deriver) => deriver.name));
+
+/**
+ * More due jobs of the claimed job's organization and deriver, claimed with
+ * its token in one statement (a batch: plain text read through one Git
+ * process a repository), up to `limit`. Each is the claimed job's until it
+ * completes, fails or is deferred, like any claim.
+ */
+export async function claimMoreDeriveJobs(db: SqlDatabase, claimed: DeriveJob, limit: number, now = Date.now()): Promise<DeriveJob[]> {
+  if (limit <= 0 || !claimed.claimToken) return [];
+  return db.transaction(async () => {
+    const result = await db.prepare(`UPDATE derive_jobs SET state = 'running', claimToken = ?, claimedUntil = ?, updatedAt = ?
+      WHERE organizationId = ? AND deriver = ? AND state = 'queued' AND source IN (SELECT source FROM derive_jobs WHERE organizationId = ? AND deriver = ?
+        AND state = 'queued' AND priority = ? AND runAfter <= ? ORDER BY runAfter LIMIT ?)`)
+      .run(claimed.claimToken, claimed.claimedUntil ?? now + DERIVE_LEASE_MS, now, claimed.organizationId, claimed.deriver, claimed.organizationId, claimed.deriver,
+        claimed.priority, now, limit);
+    const taken = Number(result.changes ?? 0);
+    if (!taken) return [];
+    await db.prepare('UPDATE derive_queues SET queued = queued - ? WHERE organizationId = ?').run(taken, claimed.organizationId);
+    await db.prepare('DELETE FROM derive_queues WHERE organizationId = ? AND queued <= 0').run(claimed.organizationId);
+    const rows = await db.prepare(`SELECT * FROM derive_jobs WHERE organizationId = ? AND deriver = ? AND state = 'running' AND claimToken = ? AND source <> ?`)
+      .all(claimed.organizationId, claimed.deriver, claimed.claimToken, claimed.source) as Row[];
+    return rows.map(jobFromRow);
+  });
+}
+
 async function reclaimExpired(db: SqlDatabase, now: number): Promise<void> {
   const expired = await db.prepare(`SELECT organizationId, source, deriver, claimToken FROM derive_jobs WHERE state = 'running' AND claimedUntil < ? LIMIT 50`)
     .all(now) as Row[];
@@ -329,6 +361,14 @@ export async function renewDeriveClaim(db: SqlDatabase, job: Pick<DeriveJob, 'or
   return Number(result.changes) > 0;
 }
 
+/** Keep every job claimed with this job's token (a batch shares one): how many are still held. */
+export async function renewDeriveClaims(db: SqlDatabase, job: Pick<DeriveJob, 'organizationId' | 'deriver' | 'claimToken'>, now = Date.now(),
+  leaseMs = DERIVE_LEASE_MS): Promise<number> {
+  const result = await db.prepare(`UPDATE derive_jobs SET claimedUntil = ?, updatedAt = ? WHERE organizationId = ? AND deriver = ? AND state = 'running' AND claimToken = ?`)
+    .run(now + leaseMs, now, job.organizationId, job.deriver, job.claimToken ?? '');
+  return Number(result.changes ?? 0);
+}
+
 /**
  * A job done: its record (objects already stored) and the repository that
  * held its bytes, in one transaction that also deletes the job — only while
@@ -336,7 +376,7 @@ export async function renewDeriveClaim(db: SqlDatabase, job: Pick<DeriveJob, 'or
  * written; the caller deletes the objects it stored only if no record names them).
  */
 export async function completeDeriveJob(db: SqlDatabase, job: DeriveJob, record: Omit<DerivedRecord, 'organizationId' | 'source' | 'deriver' | 'deriverVersion' | 'createdAt'>,
-  ref: { holder: string; sample: readonly string[] } | undefined, now = Date.now()): Promise<boolean> {
+  ref: { holder: string; sample: readonly string[] } | undefined, now = Date.now(), text?: { text: string; truncated?: boolean }): Promise<boolean> {
   return db.transaction(async () => {
     const result = await db.prepare(`DELETE FROM derive_jobs WHERE organizationId = ? AND source = ? AND deriver = ? AND state = 'running' AND claimToken = ?`)
       .run(job.organizationId, job.source, job.deriver, job.claimToken ?? '');
@@ -347,6 +387,9 @@ export async function completeDeriveJob(db: SqlDatabase, job: DeriveJob, record:
       .run(job.organizationId, job.source, job.deriver, job.deriverVersion, JSON.stringify(record.objects), record.meta ? JSON.stringify(record.meta) : null,
         record.bytes, now);
     if (ref) await recordDerivedRef(db, job.organizationId, job.source, ref.holder, ref.sample, now);
+    // An extractor's text (C5b), under its name: with the record, so a record always means its text is there.
+    if (text?.text) await putFileText(db, { organizationId: job.organizationId, source: job.source, extractor: job.deriver, text: text.text,
+      ...(text.truncated ? { truncated: true } : {}) }, now);
     return true;
   });
 }
@@ -397,9 +440,10 @@ export async function dropDeriveJob(db: SqlDatabase, job: DeriveJob): Promise<vo
 }
 
 /** What the queue holds now, by state and priority (for measuring and the operator). */
-export async function deriveQueueStats(db: SqlDatabase, organizationId?: string): Promise<{ queued: number; running: number; failed: number; backfill: number }> {
-  const rows = await db.prepare(`SELECT state, priority, COUNT(*) AS n FROM derive_jobs ${organizationId ? 'WHERE organizationId = ?' : ''} GROUP BY state, priority`)
-    .all(...(organizationId ? [organizationId] : [])) as Row[];
+export async function deriveQueueStats(db: SqlDatabase, organizationId?: string, deriver?: string): Promise<{ queued: number; running: number; failed: number; backfill: number }> {
+  const where = [...(organizationId ? ['organizationId = ?'] : []), ...(deriver ? ['deriver = ?'] : [])];
+  const rows = await db.prepare(`SELECT state, priority, COUNT(*) AS n FROM derive_jobs ${where.length ? `WHERE ${where.join(' AND ')}` : ''} GROUP BY state, priority`)
+    .all(...(organizationId ? [organizationId] : []), ...(deriver ? [deriver] : [])) as Row[];
   const stats = { queued: 0, running: 0, failed: 0, backfill: 0 };
   for (const row of rows) {
     const n = Number(row.n);
@@ -428,7 +472,7 @@ export async function holdersWithPrefix(db: SqlDatabase, prefix: string): Promis
 /**
  * A repository no longer holds these sources: their refs go, and each source
  * no repository holds any more loses its records, whose objects the caller
- * deletes (returned). In one transaction, so a ref written meanwhile by a new
+ * deletes (returned), and their texts. In one transaction, so a ref written meanwhile by a new
  * derivation of the same source keeps its record.
  */
 export async function releaseDerivedRefs(db: SqlDatabase, organizationId: string, holder: string, sources: readonly string[])
@@ -449,6 +493,8 @@ export async function releaseDerivedRefs(db: SqlDatabase, organizationId: string
         .all(organizationId, ...orphans) as Row[];
       for (const row of records) released.push({ source: String(row.source), deriver: String(row.deriver), objects: JSON.parse(String(row.objects)) as DerivedObject[] });
       await db.prepare(`DELETE FROM derived_files WHERE organizationId = ? AND source IN (${omarks})`).run(organizationId, ...orphans);
+      // And what the extractors kept of them (search's texts: no file holds those bytes any more).
+      await db.prepare(`DELETE FROM file_texts WHERE organizationId = ? AND source IN (${omarks})`).run(organizationId, ...orphans);
     }
     return released;
   });

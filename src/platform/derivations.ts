@@ -1,8 +1,9 @@
+import { Readable } from 'node:stream';
 import type { Store } from '../store/db.js';
 import type { ObjectStore } from '../store/objects.js';
 import {
-  BACKFILL_QUEUED_MAX, DERIVE_LEASE_MS, claimDeriveJob, completeDeriveJob, deferDeriveJob, deriveJobs, derivedRecords, dropDeriveJob, enqueueDerivations, failDeriveJob,
-  holdersWithPrefix, refsOfHolder, releaseDerivedRefs, renewDeriveClaim, type DeriveJob, type DerivedRecord,
+  BACKFILL_QUEUED_MAX, DERIVE_LEASE_MS, claimDeriveJob, claimMoreDeriveJobs, completeDeriveJob, deferDeriveJob, deriveJobs, derivedRecords, dropDeriveJob, enqueueDerivations,
+  failDeriveJob, holdersWithPrefix, refsOfHolder, releaseDerivedRefs, renewDeriveClaims, type DeriveJob, type DerivedRecord,
 } from '../store/derivatives.js';
 import {
   DERIVERS, DERIVE_PRIORITY, DeriveRefusal, DeriveUnavailable, MEDIA_DERIVER, MEDIA_VARIANTS, derivedObjectKey, derivedSource, type DeriverSpec, type MediaMeta,
@@ -11,6 +12,8 @@ import { entryContent, FileNotFoundError, type FileEntry, type FileNode, type Fi
 import type { Converters } from '../world/derive/converters.js';
 import { DERIVER_IMPLEMENTATIONS, type Deriver } from '../world/derive/media.js';
 import type { FilesActivity } from './files-activity.js';
+import { contentIndexing } from './files-search.js';
+import { TEXT_FILE_MAX } from '../domain/file-search.js';
 
 /**
  * Files' derived files at the platform (wiki planned/files-drive D10;
@@ -37,7 +40,7 @@ export interface DerivationsDeps {
   store: Store;
   /** Where derived objects are kept; without one nothing is made or served. */
   objects?: ObjectStore;
-  files: Pick<ProjectFiles, 'open'>;
+  files: Pick<ProjectFiles, 'open' | 'readBlobs'>;
   activity: Pick<FilesActivity, 'placeInfo' | 'filesPath' | 'layout' | 'locate'>;
   converters?: Converters;
   implementations?: Readonly<Record<string, Deriver>>;
@@ -65,7 +68,9 @@ export class Derivations {
   /** Wake idle workers: something was just queued. */
   private wake(): void { for (const done of this.waiting) done(); }
   /** Measured: what each run took, by kind (benchmarks read it). */
-  readonly timings: Array<{ kind: string; ms: number; bytesRead?: number; bytes: number; ok: boolean }> = [];
+  readonly timings: Array<{ kind: string; deriver: string; ms: number; bytesRead?: number; bytes: number; ok: boolean }> = [];
+  /** Aborted by stop(): a conversion in flight hangs up, a batch ends between two files, and what is left stays queued. */
+  private stopping = new AbortController();
 
   /** Until when the converter host is taken as down (it did not answer). */
   private convertersDownUntil = 0;
@@ -172,12 +177,15 @@ export class Derivations {
   start(): void {
     if (this.running || !this.deps.objects || !this.registry.some((spec) => this.implementations[spec.name])) return;
     this.running = true;
+    if (this.stopping.signal.aborted) this.stopping = new AbortController();
     const concurrency = Math.max(1, this.deps.concurrency ?? 2);
     for (let at = 0; at < concurrency; at++) this.loops.push(this.loop());
   }
 
+  /** Stop: never waits for the queue, nor for a conversion in flight (it hangs up; its job runs again later, nothing counted). */
   async stop(): Promise<void> {
     this.running = false;
+    this.stopping.abort();
     this.wake();
     await Promise.all(this.loops);
     this.loops = [];
@@ -195,26 +203,52 @@ export class Derivations {
     }
   }
 
-  /** Claim one due job and run it; false when there was none. */
+  /**
+   * Claim one due job and run it — with more of its organization's jobs of
+   * the same deriver when that deriver takes batches (plain text: a
+   * repository's files read through one Git process) — false when there was
+   * none. A stop between two files of a batch leaves the rest queued.
+   */
   async runOnce(): Promise<boolean> {
     const runnable = this.runnable();
     if (!runnable.length) return false;
     const job = await claimDeriveJob(this.deps.store.db, this.now(), DERIVE_LEASE_MS, runnable);
     if (!job) return false;
-    const renew = setInterval(() => { void renewDeriveClaim(this.deps.store.db, job, this.now()).catch(() => undefined); }, DERIVE_LEASE_MS / 3);
+    const implementation = this.implementations[job.deriver];
+    const jobs = [job, ...(implementation?.batch && implementation.batch > 1 ? await claimMoreDeriveJobs(this.deps.store.db, job, implementation.batch - 1, this.now()) : [])];
+    const renew = setInterval(() => { void renewDeriveClaims(this.deps.store.db, job, this.now()).catch(() => undefined); }, DERIVE_LEASE_MS / 3);
+    try {
+      if (implementation?.batch) await this.runBatch(implementation, jobs);
+      else await this.runJob(job, implementation, (consume) => this.openJob(job, consume));
+    } finally { clearInterval(renew); }
+    return true;
+  }
+
+  /** Whether a text extractor's job may run where its bytes were seen (Search inside files), asked once a batch per place. */
+  private contentsAllowed(job: DeriveJob, known: Map<string, Promise<boolean>>): Promise<boolean> {
+    const key = `${job.projectId}\0${job.place}`;
+    let allowed = known.get(key);
+    if (!allowed) known.set(key, allowed = contentIndexing(this.deps.store, job.projectId, job.place).catch(() => false));
+    return allowed;
+  }
+
+  /** One job: its file opened by `open`, derived, its objects stored and its record (and text) written; or why not. */
+  private async runJob(job: DeriveJob, implementation: Deriver | undefined, open: <T>(consume: (file: OpenedFile) => Promise<T>) => Promise<T | undefined>,
+    contents = new Map<string, Promise<boolean>>()): Promise<void> {
     const started = performance.now();
     let outcome: { kind: string; bytesRead?: number; bytes: number; ok: boolean } = { kind: job.name.split('.').pop()?.toLowerCase() ?? '', bytes: 0, ok: false };
     try {
-      const implementation = this.implementations[job.deriver];
       if (!implementation) throw new Error(`no deriver ${job.deriver} on this server`);
+      // Names only here (Search inside files): nothing is read and nothing recorded, so a sighting where contents are on queues it again.
+      if (implementation.contents && !(await this.contentsAllowed(job, contents))) { await dropDeriveJob(this.deps.store.db, job); return; }
       const converters = this.deps.converters;
       if (implementation.converters && !converters) throw new DeriveUnavailable('no converter host');
-      const result = await this.openJob(job, async (file) => {
+      const result = await open(async (file) => {
         const output = await implementation.derive({ organizationId: job.organizationId, source: job.source, projectId: job.projectId, place: job.place, name: job.name, file,
-          converters: converters! });
+          converters: converters!, signal: this.stopping.signal });
         return { output, holder: file.holder };
       });
-      if (!result) { await dropDeriveJob(this.deps.store.db, job); return true; }
+      if (!result) { await dropDeriveJob(this.deps.store.db, job); return; }
       const { output, holder } = result;
       let bytes = 0;
       for (const object of output.objects) {
@@ -223,25 +257,82 @@ export class Derivations {
       }
       const ref = holder ? { holder: holder.repository, sample: sample(holder.content) } : job.source.startsWith('g-') ? { holder: gitHolder(job.projectId, job.place), sample: [] } : undefined;
       await completeDeriveJob(this.deps.store.db, job, { objects: output.objects.map((object) => ({ variant: object.variant, bytes: object.data.length, type: object.type })),
-        ...(output.meta ? { meta: output.meta } : {}), bytes }, ref, this.now());
-      outcome = { ...outcome, ...(output.bytesRead !== undefined ? { bytesRead: output.bytesRead } : {}), bytes, ok: true };
+        ...(output.meta ? { meta: output.meta } : {}), bytes }, ref, this.now(), output.text);
+      outcome = { ...outcome, ...(output.bytesRead !== undefined ? { bytesRead: output.bytesRead } : {}), bytes: bytes + (output.text?.text.length ?? 0), ok: true };
     } catch (error) {
+      if (this.stopping.signal.aborted) {
+        // This server is stopping: the job runs again at once wherever a worker is, nothing counted against the file.
+        await deferDeriveJob(this.deps.store.db, job, this.now(), this.now()).catch(() => undefined);
+        return;
+      }
       if (error instanceof DeriveUnavailable) {
         // The converter host is down (restarting, or gone): the job waits for it, and so do the others needing it.
         const until = this.now() + CONVERTERS_DOWN_MS;
         if (this.now() >= this.convertersDownUntil) this.deps.log?.(`derivations: ${message(error)}; trying again in ${CONVERTERS_DOWN_MS / 1000} s`);
         this.convertersDownUntil = until;
         await deferDeriveJob(this.deps.store.db, job, until, this.now()).catch(() => undefined);
-        return true;
+        return;
       }
       const refused = error instanceof DeriveRefusal;
       const state = await failDeriveJob(this.deps.store.db, job, message(error), refused, this.now()).catch(() => 'lost');
       if (!refused || state === 'failed') this.deps.log?.(`derivations: ${job.name} (${job.source.slice(0, 14)}…): ${message(error)} → ${state}`);
     } finally {
-      clearInterval(renew);
-      if (this.timings.length < 100_000) this.timings.push({ ...outcome, ms: performance.now() - started });
+      if (this.timings.length < 100_000) this.timings.push({ ...outcome, deriver: job.deriver, ms: performance.now() - started });
     }
-    return true;
+  }
+
+  /**
+   * A batch of one deriver's jobs (plain text): a repository's files read
+   * through one `git cat-file --batch` (in slices of at most BATCH_BYTES of
+   * declared size), data files opened one by one as any job. A stop between
+   * two files leaves the rest queued, no attempt counted.
+   */
+  private async runBatch(implementation: Deriver, jobs: readonly DeriveJob[]): Promise<void> {
+    const contents = new Map<string, Promise<boolean>>();
+    const git = new Map<string, DeriveJob[]>();
+    const data: DeriveJob[] = [];
+    for (const job of jobs) {
+      if (job.source.startsWith('g-')) { const key = `${job.projectId}\0${job.place}`; git.set(key, [...git.get(key) ?? [], job]); }
+      else data.push(job);
+    }
+    const left = async (rest: readonly DeriveJob[]) => { for (const job of rest) await deferDeriveJob(this.deps.store.db, job, this.now(), this.now()).catch(() => undefined); };
+    const done = new Set<DeriveJob>();
+    for (const group of git.values()) {
+      for (let at = 0; at < group.length;) {
+        if (this.stopping.signal.aborted) { await left(jobs.filter((job) => !done.has(job))); return; }
+        const slice: DeriveJob[] = [];
+        for (let bytes = 0; at < group.length && (!slice.length || bytes + (group[at]!.size ?? TEXT_FILE_MAX) <= BATCH_BYTES); at++) {
+          bytes += group[at]!.size ?? TEXT_FILE_MAX;
+          slice.push(group[at]!);
+        }
+        // Names only here: dropped before anything is read.
+        const wanted: DeriveJob[] = [];
+        for (const job of slice) {
+          if (implementation.contents && !(await this.contentsAllowed(job, contents))) { await dropDeriveJob(this.deps.store.db, job); done.add(job); }
+          else wanted.push(job);
+        }
+        let blobs: Map<string, Buffer> | undefined;
+        let failure: unknown;
+        try { blobs = wanted.length ? await this.deps.files.readBlobs(wanted[0]!.projectId, wanted[0]!.place, wanted.map((job) => job.source.slice(2))) : new Map(); }
+        catch (error) { failure = error; }
+        // A repository not readable now fails every file of it alike: one line, not one per file.
+        if (failure !== undefined) this.deps.log?.(`derivations: ${wanted.length} file${wanted.length === 1 ? '' : 's'} of ${wanted[0]!.place} not read: ${message(failure)}`);
+        for (const job of wanted) {
+          if (this.stopping.signal.aborted) { await left(jobs.filter((other) => !done.has(other))); return; }
+          done.add(job);
+          await this.runJob(job, implementation, async (consume) => {
+            if (failure !== undefined) throw failure;
+            const bytes = blobs!.get(job.source.slice(2));
+            return bytes ? consume(bufferFile(bytes)) : undefined;
+          }, contents);
+        }
+      }
+    }
+    for (const job of data) {
+      if (this.stopping.signal.aborted) { await left(jobs.filter((other) => !done.has(other))); return; }
+      done.add(job);
+      await this.runJob(job, implementation, (consume) => this.openJob(job, consume), contents);
+    }
   }
 
   /**
@@ -328,6 +419,15 @@ export class Derivations {
       }
     return deleted;
   }
+}
+
+/** Declared bytes of one `git cat-file --batch` of a text batch: what it may hold in memory at once. */
+const BATCH_BYTES = 64 * 2 ** 20;
+
+/** A file already in memory (a blob of a batch), as a deriver opens one. */
+function bufferFile(bytes: Buffer): OpenedFile {
+  const stream = Readable.from([bytes]);
+  return { node: { kind: 'file', name: '', path: '', size: bytes.length } as unknown as FileNode, size: bytes.length, stream, done: Promise.resolve(), stop: () => stream.destroy() };
 }
 
 /** A project's repository, as a holder of the Git blobs derived from it. */

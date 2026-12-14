@@ -4,17 +4,19 @@ import path from 'node:path';
 import type { Store } from '../store/db.js';
 import type { ResourceAttachment, ResourceRevision } from '../domain/types.js';
 import {
-  CONTENT_INDEXING, DATA_CONTENTS_AUTO_MAX, MATCH_TIERS, comparePaths, contentSource, normalQuery, snippetParts, textIndexable, textOf, tierRank, within,
+  CONTENT_INDEXING, DATA_CONTENTS_AUTO_MAX, MATCH_TIERS, comparePaths, contentSource, normalQuery, snippetParts, tierRank, within,
   type ContentIndexing, type MatchTier, type SnippetPart,
 } from '../domain/file-search.js';
 import { changesFromDiff } from '../domain/file-activity.js';
 import { OUTSIDE_SHARE, type ShareRoot } from '../domain/file-shares.js';
 import {
-  Folders, applyChanges, clearPlace, countPlace, deleteOrganizationTexts, dueTextJobs, finishTextJob, hasFileText, indexedPlace, indexedPlaces, lockPlace,
-  notePlace, onIndexWork, placesToIndex, putFileText, putFolderListing, queueTextJobs, searchIndex, sharedTrigrams, sweepGone, updatePlace,
-  type IndexEntry, type IndexHit, type IndexedPlace, type SearchArea, type SearchCursor, type TextJob,
+  Folders, applyChanges, clearPlace, countPlace, deleteOrganizationTexts, feedCandidates, feedsToRun, indexedPlace, indexedPlaces, lockPlace, noteFeeds,
+  notePlace, onIndexWork, placesToIndex, putFolderListing, restartFeed, searchIndex, sharedTrigrams, sweepGone, updateFeed, updatePlace,
+  type IndexEntry, type IndexHit, type IndexedPlace, type SearchArea, type SearchCursor,
 } from '../store/file-search.js';
-import { FileNotFoundError, catBlobs, splitPath } from '../world/project-files.js';
+import { enqueueDerivations, type DeriveSighting } from '../store/derivatives.js';
+import { DERIVE_PRIORITY, EXTRACTORS, extractorsSignature } from '../domain/derivatives.js';
+import { FileNotFoundError, splitPath } from '../world/project-files.js';
 import type { ProjectFiles } from '../world/project-files.js';
 import type { FilesActivity, FilesCaller, Layout } from './files-activity.js';
 import type { ResticResources, SnapshotEntry } from '../world/restic-engine.js';
@@ -258,10 +260,10 @@ export class FilesSearch {
     return { contents: await contentIndexingSetting(this.deps.store, projectId), places };
   }
 
-  /** Change what the project indexes the text of; turning it on queues its existing text files. */
+  /** Change what the project indexes the text of; turning it on feeds what its files hold to the extractors again (the index, not a walk). */
   async setContents(projectId: string, value: ContentIndexing): Promise<void> {
     await setContentIndexing(this.deps.store, projectId, value);
-    if (value !== 'off') { await this.indexer.queueExistingTexts(projectId); this.indexer.wake(); }
+    if (value !== 'off') { await restartFeed(this.deps.store.db, projectId, extractorsSignature(), this.deps.now?.() ?? Date.now()); void this.indexer.wake(); }
     else {
       // Names only: the organization's texts are dropped once none of its projects searches contents.
       const project = await this.deps.store.getProject(projectId);
@@ -269,7 +271,7 @@ export class FilesSearch {
       const siblings = await this.deps.store.listOrganizationProjects(organizationId);
       let used = false;
       for (const sibling of siblings) if ((await contentIndexingSetting(this.deps.store, sibling.id)) !== 'off') { used = true; break; }
-      if (!used) await deleteOrganizationTexts(this.deps.store.db, organizationId);
+      if (!used) await deleteOrganizationTexts(this.deps.store.db, organizationId, EXTRACTORS.map((extractor) => extractor.name));
     }
   }
 }
@@ -288,10 +290,13 @@ function areaIn(place: string, placeSegments: string[], segments: string[], file
 
 /** How long one step of a walk may run before the indexer turns to other work (ms). */
 const SLICE_MS = 5_000;
-/** Texts a step takes: a repository's are read through one Git process, data's one by one (stop() ends between them). */
-const TEXT_BATCH = 200;
-/** The most of one file's bytes read for its text. */
-const TEXT_READ_MAX = 4 * 1024 * 1024;
+/** Rows of the name index one feed step reads at most. */
+const FEED_ROWS = 2_000;
+/** One extractor's backfill jobs an organization has queued at most while a feed runs (the deriver drains them; the feed tops them up). */
+export const FEED_QUEUED_MAX = 1_000;
+/** Whether some text extractor wants a file (by its name and size). */
+const extractable = (name: string, size: number | undefined) => EXTRACTORS.some((extractor) => extractor.accepts({ name, ...(size !== undefined ? { size } : {}) }));
+const nameOfPath = (path: string) => path.slice(path.lastIndexOf('/') + 1);
 const TIP_CHECK_MS = 10 * 60_000;
 /**
  * Files and folders a walk writes per second by default (KARMAX_FILE_INDEX_RATE):
@@ -317,6 +322,8 @@ export class FilesIndexer {
   /** Set by stop(): a background run ends after the job in hand, leaving the rest queued for the next start. */
   private halted = false;
   private readonly tipChecks = new Map<string, number>();
+  /** Whether this indexer has noted every project's extraction feed (once a start). */
+  private feedsNoted = false;
   /** Folders and files written this second, for the rate (KARMAX_FILE_INDEX_RATE). */
   private bucket = { at: 0, used: 0 };
 
@@ -378,7 +385,7 @@ export class FilesIndexer {
         await updatePlace(db, place.projectId, place.place, { error: message.slice(0, 500), updatedAt: this.now() + 60_000 });
       }
     }
-    if (await this.texts()) return true;
+    if (await this.feed()) return true;
     if (this.halted) return false;
     return (await sweepGone(db)) > 0;
   }
@@ -556,7 +563,7 @@ export class FilesIndexer {
     let wrote = 0, files = place.files, folderCount = place.folders;
     const cursor = place.cursor;
     const stack: Array<{ path: string; trees: string[] }> = [{ path: '', trees: walkable.roots }];
-    const textJobs: Array<{ path: string; source: string; size?: number }> = [];
+    const textJobs: DeriveSighting[] = [];
     const contents = await contentIndexing(this.deps.store, place.projectId, place.place, place.kind);
     while (stack.length) {
       const { path: folder, trees } = stack.pop()!;
@@ -582,16 +589,18 @@ export class FilesIndexer {
         files += entries.length; folderCount += 1;
         await updatePlace(db, place.projectId, place.place, { cursor: folder, files, folders: folderCount });
       });
-      if (contents) for (const entry of entries) if (entry.source && textIndexable(entry.name, entry.size)) textJobs.push({ path: folder ? `${folder}/${entry.name}` : entry.name, source: entry.source, ...(entry.size !== undefined ? { size: entry.size } : {}) });
-      if (textJobs.length >= 500) await this.queueWalkTexts(place, walkable.version, textJobs.splice(0));
+      if (contents) for (const entry of entries) if (entry.source && extractable(entry.name, entry.size))
+        textJobs.push({ source: entry.source, projectId: place.projectId, place: place.place, path: folder ? `${folder}/${entry.name}` : entry.name, version: walkable.version,
+          name: entry.name, ...(entry.size !== undefined ? { size: entry.size } : {}) });
+      if (textJobs.length >= 500) await this.queueExtractions(place, textJobs.splice(0));
       wrote += entries.length + 1;
       await this.pace(entries.length + 1);
       if ((this.halted || Date.now() - started > SLICE_MS) && stack.length) {
-        await this.queueWalkTexts(place, walkable.version, textJobs.splice(0));
+        await this.queueExtractions(place, textJobs.splice(0));
         return { place: place.place, wrote };
       }
     }
-    await this.queueWalkTexts(place, walkable.version, textJobs.splice(0));
+    await this.queueExtractions(place, textJobs.splice(0));
     // The walk is whole at its version: catch up to the current one, then the hook takes over.
     await updatePlace(db, place.projectId, place.place, { cursor: '\u{10FFFF}' });
     const step = await this.catchUp({ ...place, files, folders: folderCount }, walkable.version, currentVersion, diff);
@@ -614,6 +623,13 @@ export class FilesIndexer {
         for (let i = 0; i < changed.changes.length; i += 2_000) {
           const slice = changed.changes.slice(i, i + 2_000);
           await db.transaction(async () => { await lockPlace(db, place.projectId, place.place); await applyChanges(db, place.projectId, place.place, slice, changed.at); });
+          // What it added or changed, for the extractors (a folded write or a skipped version queued none of it).
+          if (await contentIndexing(this.deps.store, place.projectId, place.place, place.kind))
+            await this.queueExtractions(place, slice.flatMap((change) => {
+              const source = change.op !== 'delete' && (change.kind ?? 'file') === 'file' ? contentSource(place.kind, change.contentId) : undefined;
+              return source && extractable(nameOfPath(change.path), change.size) ? [{ source, projectId: place.projectId, place: place.place, path: change.path, version: target,
+                name: nameOfPath(change.path), ...(change.size !== undefined ? { size: change.size } : {}) }] : [];
+            }));
           wrote += slice.length;
           await this.pace(slice.length);
           if (this.halted) return { place: place.place, wrote };
@@ -635,111 +651,57 @@ export class FilesIndexer {
     return { place: place.place, wrote };
   }
 
-  // ── texts (the interim runner of C4's derivation queue) ──
+  // ── extraction (C5b): what the text extractors on the derivation queue still need ──
 
-  private async queueWalkTexts(place: IndexedPlace, version: string, jobs: Array<{ path: string; source: string; size?: number }>): Promise<void> {
-    if (!jobs.length) return;
+  /** Files a walk or catch-up found, queued for the extractors at backfill priority (each skips what it made already). */
+  private async queueExtractions(place: IndexedPlace, sightings: DeriveSighting[]): Promise<void> {
+    if (!sightings.length) return;
     const organizationId = (await this.deps.store.getProject(place.projectId))?.organizationId ?? 'org_personal';
-    await queueTextJobs(this.deps.store.db, jobs.map((job) => ({ organizationId, source: job.source, projectId: place.projectId, place: place.place, path: job.path,
-      version, ...(job.size !== undefined ? { size: job.size } : {}), at: this.now() })));
-  }
-
-  /** Queue the text files a project already holds (contents just turned on), from the name index: no walk. */
-  async queueExistingTexts(projectId: string): Promise<number> {
-    const db = this.deps.store.db;
-    const organizationId = (await this.deps.store.getProject(projectId))?.organizationId ?? 'org_personal';
-    let queued = 0, after = '';
-    for (;;) {
-      const rows = await db.prepare(`SELECT e.id, e.name, e.size, e.source, f.place, f.path FROM file_index_entries e JOIN file_index_folders f ON f.id = e.folderId
-        WHERE e.projectId = ? AND e.source IS NOT NULL AND e.id > ? ORDER BY e.id LIMIT 1000`).all(projectId, after) as Array<Record<string, unknown>>;
-      if (!rows.length) return queued;
-      after = String(rows.at(-1)!.id);
-      const jobs = [];
-      for (const row of rows) {
-        const name = String(row.name), size = row.size == null ? undefined : Number(row.size);
-        if (!textIndexable(name, size)) continue;
-        if (!(await contentIndexing(this.deps.store, projectId, String(row.place)))) continue;
-        jobs.push({ organizationId, source: String(row.source), projectId, place: String(row.place), path: row.path ? `${row.path}/${name}` : name,
-          version: '', ...(size !== undefined ? { size } : {}), at: this.now() });
-      }
-      await queueTextJobs(db, jobs);
-      queued += jobs.length;
-    }
+    await enqueueDerivations(this.deps.store.db, organizationId, sightings, { priority: DERIVE_PRIORITY.backfill, registry: EXTRACTORS, now: this.now() });
   }
 
   /**
-   * A batch of text jobs: each source read once (by its content id, whatever
-   * version holds it), its text kept. A project's layout is read once a batch;
-   * a repository's blobs through one `git cat-file --batch`; data's files one by
-   * one with the native reader (in this process). stop() ends the batch between
-   * reads; what is left stays queued.
+   * One step of a project's extraction backfill (`file_text_feeds`): the files
+   * its name index holds, after the feed's cursor (by modified, id: one index
+   * range), that an extractor wants and has not made, queued at backfill
+   * priority — never more than FEED_QUEUED_MAX of one extractor's backfill
+   * queued for the organization, so the queue fills as fast as the deriver
+   * drains it and a Photos view's thumbnails keep their own room. Resumable
+   * (the cursor is written with what it queued), rate-limited with the walk.
    */
-  private async texts(): Promise<boolean> {
+  private async feed(): Promise<boolean> {
     const db = this.deps.store.db;
-    const jobs = await dueTextJobs(db, TEXT_BATCH, this.now());
-    if (!jobs.length) return false;
-    const failed: string[] = [];
-    const layouts = new Map<string, Promise<Layout>>();
-    const layoutOf = (projectId: string) => {
-      let layout = layouts.get(projectId);
-      if (!layout) layouts.set(projectId, layout = this.deps.activity.layout(projectId));
-      return layout;
-    };
-    const retry = async (job: TextJob, error: unknown) => {
-      if ((job.attempts ?? 0) >= 4) await finishTextJob(db, job);
-      else await finishTextJob(db, job, this.now() + 60_000 * 2 ** (job.attempts ?? 0));
-      failed.push(`${job.path}: ${error instanceof Error ? error.message : String(error)}`);
-    };
-    // Not text after all (binary bytes behind a text name), or no longer there: nothing to keep.
-    const keep = async (job: TextJob, text: { text: string; truncated: boolean } | undefined) => {
-      if (text) await putFileText(db, { organizationId: job.organizationId, source: job.source, extractor: 'text', text: text.text, truncated: text.truncated }, this.now());
-      await finishTextJob(db, job);
-    };
-    const repositories = new Map<string, TextJob[]>();
-    const data: TextJob[] = [];
-    for (const job of jobs) {
-      if (this.halted) break;
-      try {
-        if (await hasFileText(db, job.organizationId, job.source) || !(await contentIndexing(this.deps.store, job.projectId, job.place))) { await finishTextJob(db, job); continue; }
-        if (job.source.startsWith('g-')) {
-          const key = `${job.projectId}\0${job.place}`;
-          repositories.set(key, [...(repositories.get(key) ?? []), job]);
-        } else data.push(job);
-      } catch (error) { await retry(job, error); }
+    if (!this.feedsNoted) { await noteFeeds(db, extractorsSignature(), this.now()); this.feedsNoted = true; }
+    for (const feed of await feedsToRun(db)) {
+      if (this.halted) return false;
+      const organizationId = (await this.deps.store.getProject(feed.projectId))?.organizationId;
+      if (!organizationId) { await updateFeed(db, feed.projectId, { ...feed, done: true, updatedAt: this.now() }); return true; }
+      const counts = await db.prepare(`SELECT deriver, COUNT(*) AS n FROM derive_jobs WHERE organizationId = ? AND state = 'queued' AND priority = ?
+        AND deriver IN (${EXTRACTORS.map(() => '?').join(', ')}) GROUP BY deriver`).all(organizationId, DERIVE_PRIORITY.backfill, ...EXTRACTORS.map((e) => e.name)) as Array<{ n: unknown }>;
+      const room = FEED_QUEUED_MAX - Math.max(0, ...counts.map((row) => Number(row.n)));
+      // Its organization's extractors are busy enough: another project's turn, this one later.
+      if (room <= 0) { await updateFeed(db, feed.projectId, { ...feed, updatedAt: this.now() }); continue; }
+      const rows = await feedCandidates(db, feed.projectId, feed, FEED_ROWS);
+      const allowed = new Map<string, Promise<boolean>>();
+      const sightings: DeriveSighting[] = [];
+      let cursor = { modified: feed.modified, entry: feed.entry }, read = 0;
+      for (const row of rows) {
+        if (sightings.length >= room) break;
+        cursor = { modified: row.modified, entry: row.id };
+        read++;
+        if (!row.source || !row.place || !extractable(row.name, row.size)) continue;
+        let on = allowed.get(row.place);
+        if (!on) allowed.set(row.place, on = contentIndexing(this.deps.store, feed.projectId, row.place).catch(() => false));
+        if (!(await on)) continue;
+        sightings.push({ source: row.source, projectId: feed.projectId, place: row.place, path: row.folder ? `${row.folder}/${row.name}` : row.name, version: '',
+          name: row.name, ...(row.size !== undefined ? { size: row.size } : {}) });
+      }
+      const fed = sightings.length ? await enqueueDerivations(db, organizationId, sightings, { priority: DERIVE_PRIORITY.backfill, registry: EXTRACTORS, now: this.now() }) : 0;
+      await updateFeed(db, feed.projectId, { ...cursor, done: rows.length < FEED_ROWS && read === rows.length, fed: feed.fed + fed, read: feed.read + read, updatedAt: this.now() });
+      await this.pace(read);
+      return true;
     }
-    for (const group of repositories.values()) {
-      if (this.halted) break;
-      try {
-        const { projectId, place } = group[0]!;
-        const texts = new Map<number, { text: string; truncated: boolean }>();
-        const read = this.deps.git ? await this.withMirror({ projectId, place }, async (mirror) => {
-          await catBlobs(mirror, group.map((job) => job.source.slice(2)), (index, bytes) => {
-            const text = bytes.length <= TEXT_READ_MAX ? textOf(bytes) : undefined;
-            if (text) texts.set(index, text);
-          });
-          return true;
-        }, await layoutOf(projectId)) : undefined;
-        // The repository is no longer in the project (or not readable here): its texts are not kept.
-        for (const [index, job] of group.entries()) await keep(job, read ? texts.get(index) : undefined);
-      } catch (error) { for (const job of group) await retry(job, error); }
-    }
-    for (const job of data) {
-      if (this.halted) break;
-      try {
-        const filesPath = this.filesPathIn(await layoutOf(job.projectId), job.place, job.path);
-        const bytes = filesPath !== undefined && this.deps.files
-          ? await this.deps.files.versionBytes(job.projectId, filesPath, job.source.slice(2), { data: true, view: { kind: 'default' } }, TEXT_READ_MAX) : undefined;
-        await keep(job, bytes ? textOf(bytes) : undefined);
-      } catch (error) { await retry(job, error); }
-    }
-    // One line a batch: a source that cannot be read (a repository gone) fails every text of it alike.
-    if (failed.length) console.warn(`[file search] text of ${failed.length} file${failed.length === 1 ? '' : 's'} not read, tried again later (${failed[0]}${failed.length > 1 ? ', …' : ''})`);
-    return true;
-  }
-
-  private filesPathIn(layout: Layout, place: string, inside: string): string | undefined {
-    const segments = layout.mounts.find((mount) => mount.id === place)?.segments ?? layout.checkouts.find((checkout) => checkout.name === place)?.segments;
-    return segments ? [...segments, ...inside.split('/')].filter(Boolean).join('/') : undefined;
+    return false;
   }
 
   /** Every project's places, noted for a walk when the index has not seen them (boot, then now and then). */

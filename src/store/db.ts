@@ -157,7 +157,7 @@ import { FILE_ACTIVITY_TABLES, FILE_ACTIVITY_TABLE_NAMES, deletePlaceFileRows, i
 import { FILE_SHARE_TABLE_NAMES, migrateFileShares } from './file-shares.js';
 import { DERIVE_TABLES, deleteOrganizationDerivatives } from './derivatives.js';
 import { FILE_TRASH_TABLES, FILE_TRASH_TABLE_NAMES, deletePlaceTrashRows, leaveTrash } from './file-trash.js';
-import { deletePlaceSearchRows, deleteProjectSearchRows, migrateFileSearch } from './file-search.js';
+import { deletePlaceSearchRows, deleteProjectSearchRows, migrateFileSearch, migrateTextQueue } from './file-search.js';
 import { FILE_UPLOAD_TABLES, deleteProjectFileUploads } from './file-uploads.js';
 import { LINK_UPLOAD_TABLES, deleteProjectLinkUploads } from './link-uploads.js';
 import { FILE_ACTIVITY_ROWS_MAX, foldChanges, normalActivityPath, validActor } from '../domain/file-activity.js';
@@ -1639,6 +1639,8 @@ export class Store {
     await this.db.exec(FILE_UPLOAD_TABLES);
     // Thumbnails, previews and other files derived at write time (wiki planned/files-drive D10; down: DERIVE_DOWN).
     await this.db.exec(DERIVE_TABLES);
+    // Search's texts on that queue, one queue for every extractor (C5b; down: revertTextQueue, which recreates file_text_jobs).
+    await migrateTextQueue(this.db);
     // What upload-only links let in, a day (their rate limits; wiki features/project-files § Sharing; down: LINK_UPLOAD_DOWN).
     await this.db.exec(LINK_UPLOAD_TABLES);
     // Operational metrics (src/store/metrics.ts): rollups derived from events and usage.
