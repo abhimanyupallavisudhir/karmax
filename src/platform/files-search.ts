@@ -202,10 +202,11 @@ export class FilesSearch {
       ...layout.mounts.map((mount) => ({ place: mount.id, segments: mount.segments, kind: 'data' as const, shape: mount.shape })),
     ];
     for (const place of placesIn) { places.set(place.place, place.segments); kinds.set(place.place, place.kind); }
-    // A place Files shows that the index never saw: the indexer walks it.
+    // A place Files shows that the index never saw: the indexer walks it (a read writes only then).
+    const known = new Set((await indexedPlaces(this.deps.store.db, projectId)).map((place) => place.place));
     let noted = false;
     for (const place of placesIn) {
-      if (place.shape === 'file') continue;
+      if (place.shape === 'file' || known.has(place.place)) continue;
       if (await notePlace(this.deps.store.db, { projectId, place: place.place, kind: place.kind, ...(place.branch ? { branch: place.branch } : {}) })) noted = true;
     }
     if (noted) this.indexer.wake();
