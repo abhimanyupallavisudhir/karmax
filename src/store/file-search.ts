@@ -48,6 +48,8 @@ export const CANDIDATES_MAX = 2_000;
 const WINDOW = 20_000;
 /** Rows a walk reads at most per request (then it answers with what it found and where to go on). */
 const WALK_MAX = 400_000;
+/** SQLite: a project of at most this many files has its names read through, not FTS5's trigram index, which holds every project's. */
+export const SCAN_MAX = 20_000;
 const CHUNK = 400;
 
 type Row = Record<string, unknown>;
@@ -774,23 +776,31 @@ async function nameTier(db: SqlDatabase, input: { projectId: string; areas: read
 /** A tier's entries read by index, unordered, at most one more than are sorted. */
 async function entryCandidates(db: SqlDatabase, projectId: string, indexedText: string, tier: Exclude<MatchTier, 'content'>, condition: Clause, areas: Clause,
   cursorSql: string, cursorParams: unknown[]): Promise<Row[]> {
+  const query = await candidateQuery(db, projectId, indexedText, tier, { sql: `${condition.sql} AND ${areas.sql}${cursorSql}`, params: [...condition.params, ...areas.params, ...cursorParams] });
+  return await db.prepare(query.sql).all(...query.params) as Row[];
+}
+
+async function candidateQuery(db: SqlDatabase, projectId: string, indexedText: string, tier: Exclude<MatchTier, 'content'>, clause: Clause): Promise<Clause> {
   const base = `SELECT ${ENTRY_COLUMNS} FROM file_index_entries e JOIN file_index_folders f ON f.id = e.folderId WHERE e.projectId = ? AND f.projectId = ?`;
-  if (db.dialect === 'sqlite' && (tier === 'substring' || tier === 'path')) {
+  const limit = ` LIMIT ${CANDIDATES_MAX + 1}`;
+  if (db.dialect === 'sqlite' && (tier === 'substring' || tier === 'path') && await manyEntries(db, projectId)) {
     // FTS5's trigram index finds the rows holding the query; the condition then says which tier each is.
     const phrase = `"${indexedText.replace(/"/g, '""')}"`;
     const sql = tier === 'path'
       ? `${base} AND f.rid IN (SELECT rowid FROM file_index_folders_fts WHERE file_index_folders_fts MATCH ?)`
       : `${base} AND e.rid IN (SELECT rowid FROM file_index_entries_fts WHERE file_index_entries_fts MATCH ?)`;
-    return await db.prepare(`${sql} AND ${condition.sql} AND ${areas.sql}${cursorSql} LIMIT ${CANDIDATES_MAX + 1}`)
-      .all(projectId, projectId, phrase, ...condition.params, ...areas.params, ...cursorParams) as Row[];
+    return { sql: `${sql} AND ${clause.sql}${limit}`, params: [projectId, projectId, phrase, ...clause.params] };
   }
-  if (tier === 'path') {
+  if (tier === 'path' && db.dialect === 'postgres') {
     // The folders whose path holds the query's folder part, by their trigram index; then their files.
-    return await db.prepare(`${base} AND f.search LIKE ?${ESC} AND ${condition.sql} AND ${areas.sql}${cursorSql} LIMIT ${CANDIDATES_MAX + 1}`)
-      .all(projectId, projectId, like(indexedText), ...condition.params, ...areas.params, ...cursorParams) as Row[];
+    return { sql: `${base} AND f.search LIKE ?${ESC} AND ${clause.sql}${limit}`, params: [projectId, projectId, like(indexedText), ...clause.params] };
   }
-  return await db.prepare(`${base} AND ${condition.sql} AND ${areas.sql}${cursorSql} LIMIT ${CANDIDATES_MAX + 1}`)
-    .all(projectId, projectId, ...condition.params, ...areas.params, ...cursorParams) as Row[];
+  return { sql: `${base} AND ${clause.sql}${limit}`, params: [projectId, projectId, ...clause.params] };
+}
+
+/** Whether a project holds more files than SQLite reads through by name (an index-only count, stopped there). */
+async function manyEntries(db: SqlDatabase, projectId: string): Promise<boolean> {
+  return !!await db.prepare(`SELECT 1 FROM file_index_entries WHERE projectId = ? LIMIT 1 OFFSET ${SCAN_MAX}`).get(projectId);
 }
 
 /**
@@ -809,8 +819,7 @@ async function walkNewest(db: SqlDatabase, projectId: string, clause: Clause, wa
       .get(projectId, ...belowParams) as { modified: number; id: string } | undefined;
     const floor = bound ? ' AND (e.modified > ? OR (e.modified = ? AND e.id >= ?))' : '';
     const floorParams = bound ? [Number(bound.modified), Number(bound.modified), String(bound.id)] : [];
-    const rows = await db.prepare(`SELECT ${ENTRY_COLUMNS} FROM file_index_entries e JOIN file_index_folders f ON f.id = e.folderId
-      WHERE e.projectId = ?${below('e.')}${floor} AND ${clause.sql} ORDER BY e.modified DESC, e.id DESC LIMIT ?`)
+    const rows = await db.prepare(walkQuery(db, `${below('e.')}${floor}`, clause))
       .all(projectId, ...belowParams, ...floorParams, ...clause.params, want - out.length) as Row[];
     out.push(...rows);
     if (out.length >= want || !bound) return { rows: out, stopped: false };
@@ -818,6 +827,16 @@ async function walkNewest(db: SqlDatabase, projectId: string, clause: Clause, wa
     edge = { modified: Number(bound.modified), id: String(bound.id) };
   }
   return { rows: out, stopped: true };
+}
+
+/**
+ * One window's matching rows, newest first. SQLite is told the recency index:
+ * left to itself it reads a common prefix's names (1.5M) and sorts them.
+ */
+function walkQuery(db: SqlDatabase, window: string, clause: Clause): string {
+  const recency = db.dialect === 'sqlite' ? ' INDEXED BY idx_file_index_entries_recent' : '';
+  return `SELECT ${ENTRY_COLUMNS} FROM file_index_entries e${recency} JOIN file_index_folders f ON f.id = e.folderId
+      WHERE e.projectId = ?${window} AND ${clause.sql} ORDER BY e.modified DESC, e.id DESC LIMIT ?`;
 }
 
 /** Files whose text holds the query's words (the last one as a prefix: it may still be being typed), not already found by name or path. */
@@ -885,10 +904,11 @@ export function markWords(around: string, words: readonly string[], cutStart: bo
   return text.replace(pattern, `${SNIPPET_OPEN}$1${SNIPPET_CLOSE}`);
 }
 
-/** How the database answers a tier, for tests and the benchmark. */
-export async function explainSearch(db: SqlDatabase, projectId: string, query: string): Promise<string> {
-  const condition = tierCondition(db, query, 'substring', 'e.nameKey')!;
-  const sql = `SELECT e.id FROM file_index_entries e JOIN file_index_folders f ON f.id = e.folderId WHERE e.projectId = ? AND ${condition.sql} LIMIT ${CANDIDATES_MAX + 1}`;
-  const rows = await db.prepare(`${db.dialect === 'postgres' ? 'EXPLAIN' : 'EXPLAIN QUERY PLAN'} ${sql}`).all(projectId, ...condition.params) as Row[];
+/** How the database reads a substring tier's candidates, or a prefix tier's newest-first walk (the queries search runs), for tests and the benchmark. */
+export async function explainSearch(db: SqlDatabase, projectId: string, query: string, how: 'candidates' | 'walk'): Promise<string> {
+  const explained = how === 'walk'
+    ? (() => { const condition = tierCondition(db, query, 'prefix', 'e.nameKey')!; return { sql: walkQuery(db, '', condition), params: [projectId, ...condition.params, 30] }; })()
+    : await candidateQuery(db, projectId, query, 'substring', tierCondition(db, query, 'substring', 'e.nameKey')!);
+  const rows = await db.prepare(`${db.dialect === 'postgres' ? 'EXPLAIN' : 'EXPLAIN QUERY PLAN'} ${explained.sql}`).all(...explained.params) as Row[];
   return rows.map((row) => String(row.detail ?? Object.values(row)[0])).join('\n');
 }

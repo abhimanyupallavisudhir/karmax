@@ -3,7 +3,7 @@ import { Store } from '../src/store/db.js';
 import { storeBackends } from './helpers/store-backends.js';
 import { insertFileActivity } from '../src/store/file-activity.js';
 import {
-  CANDIDATES_MAX, FILE_SEARCH_DOWN, Folders, applyChanges, countPlace, dueTextJobs, indexedPlace, migrateFileSearch, notePlace,
+  CANDIDATES_MAX, SCAN_MAX, FILE_SEARCH_DOWN, Folders, applyChanges, explainSearch, countPlace, dueTextJobs, indexedPlace, migrateFileSearch, notePlace,
   putEntries, putFileText, putFolderListing, searchIndex, sweepGone, trigramsOn, updatePlace, type IndexHit, type SearchArea, type SearchCursor,
 } from '../src/store/file-search.js';
 import { normalQuery, snippetParts, textIndexable, textOf, tierOf, subtreeRange, prefixRange, comparePaths } from '../src/domain/file-search.js';
@@ -238,6 +238,30 @@ describe.each(storeBackends)('file search store ($name)', ({ name, open }) => {
     expect(prefix.hits[0]!.modified).toBe(1_000 + count - 1);
     // Short queries walk too (no trigram for two characters).
     expect((await find(store, projectId, 'e_', { limit: 3 })).hits).toHaveLength(3);
+    await store.close();
+  });
+
+  it('reads the walk by recency, and reads a small project\'s names itself rather than every project\'s trigrams', async () => {
+    // Measured at pramana's size (benchmarks/results/files-search-*.json): SQLite took the name index for a
+    // walk (2.3 s for a prefix 1.5M names share) and asked FTS5's index, which holds every project, from a
+    // project of 20,000 files (150 ms each, 7.5 s across an organization).
+    const store = await open();
+    const { projectId } = await project(store);
+    const small = await project(store, 'Small');
+    for (const [id, count] of [[projectId, SCAN_MAX + 10], [small.projectId, 50]] as const) {
+      const folders = new Folders(store.db, id, 'resource_data');
+      const folder = await folders.ensure('frames');
+      await putEntries(store.db, id, folder, Array.from({ length: count }, (_, i) => ({ name: `frame_${String(i).padStart(6, '0')}.png`, kind: 'file' as const, modified: 1_000 + i })));
+    }
+    if (store.db.dialect === 'sqlite') {
+      expect(await explainSearch(store.db, projectId, 'frame_', 'walk')).toContain('idx_file_index_entries_recent');
+      expect(await explainSearch(store.db, projectId, 'rame_0', 'candidates')).toContain('file_index_entries_fts');
+      expect(await explainSearch(store.db, small.projectId, 'rame_0', 'candidates')).not.toContain('file_index_entries_fts');
+    }
+    // Either way the same rows, newest first.
+    expect(paths((await find(store, small.projectId, 'rame_00004', { limit: 5 })).hits)).toEqual([...Array(5).keys()].map((i) => `frames/frame_0000${49 - i}.png`));
+    const big = await find(store, projectId, 'rame_0', { limit: 3 });
+    expect(big.hits.map((hit) => hit.modified)).toEqual([0, 1, 2].map((i) => 1_000 + SCAN_MAX + 9 - i));
     await store.close();
   });
 

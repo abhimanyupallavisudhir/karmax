@@ -47,7 +47,8 @@ async function run(name: string, store: Store, cleanup: () => Promise<void>) {
   // The resource as this database knows it: the same attachment and version.
   await store.claimPersonalOrganization('bench');
   const project = await store.createProject('pramana');
-  await store.createResourceAttachment({ ...attachment, projectId: project.id, organizationId: project.organizationId ?? attachment.organizationId });
+  const { currentRevisionId: _current, ...fresh } = attachment;
+  await store.createResourceAttachment({ ...fresh, projectId: project.id, organizationId: project.organizationId ?? attachment.organizationId });
   const a = await store.saveResourceRevision({ attachmentId: attachment.id, engine: revisionA.engine, sealedRef: revisionA.sealedRef, rootDigest: revisionA.rootDigest,
     bytes: revisionA.bytes, files: revisionA.files, ...(revisionA.storageLocationId ? { storageLocationId: revisionA.storageLocationId } : {}) } as any);
   await store.promoteResourceRevision(attachment.id, a.id, undefined);
