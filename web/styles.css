@@ -5747,6 +5747,8 @@ pre.files-term-screen:focus { box-shadow: inset 0 0 0 2px var(--accent-weak); }
 /* A bookmarked row in Files, and the bar's toggle. */
 .bookmark-mark { display: inline-flex; flex: none; color: var(--accent); line-height: 0; }
 .bookmark-mark svg { width: 12px; height: 12px; fill: currentColor; }
+.automation-mark { display: inline-flex; flex: none; color: var(--accent); line-height: 0; margin-left: 4px; }
+.automation-mark svg { width: 12px; height: 12px; }
 .files-bookmark[aria-pressed="true"] { color: var(--accent); }
 .files-bookmark[aria-pressed="true"] svg { fill: currentColor; }
 .gallery-tile-meta { display: flex; align-items: center; gap: 6px; min-height: 1em; margin-top: -3px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;

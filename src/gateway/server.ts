@@ -587,6 +587,9 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   // Files' activity log, opened files, Recent and file bookmarks (wiki planned/files-drive D2, D7, D8): reading Files is
   // the route's right; data needs project:settings:read and changing a bookmark the right to change files there, decided in the service.
   if (/^\/api\/projects\/[^/]+\/files\/(?:activity|opens|recent)$/.test(p)) return 'repository:read';
+  // Automations watching Files' folders (file.added triggers; wiki features/project-files § Automations): the tasks are what
+  // is read, so the project's tasks are the route's right; folders the caller may not read are left out in the handler.
+  if (/^\/api\/projects\/[^/]+\/files\/automations$/.test(p) && read) return 'task:read';
   // Versions and Trash (wiki planned/files-drive D3, D4): reading Files is the route's right; data needs project:settings:read,
   // and restoring or deleting forever the right to change files there (merge-into:<branch>, data project:settings:write), decided in the service.
   if (/^\/api\/projects\/[^/]+\/files\/(?:versions(?:\/raw|\/restore)?|trash(?:\/restore|\/delete|\/undelete|\/empty(?:\/undo)?)?)$/.test(p)) return 'repository:read';
@@ -7058,6 +7061,26 @@ export class Gateway {
           return this.json(res, error instanceof FileNotFoundError ? 404 : error instanceof FileAccessError ? 403
             : error instanceof ManifestTooLargeError ? 413 : /project not found/.test(message) ? 404 : 502, { error: message });
         }
+      }
+      // Automations watching folders (wiki features/project-files § Automations): Files' marks and their tooltips.
+      const filesAutomations = p.match(/^\/api\/projects\/([^/]+)\/files\/automations$/);
+      if (filesAutomations && method === 'GET') {
+        const projectId = filesAutomations[1]!;
+        if (!(await store.getProject(projectId))) return this.json(res, 404, { error: 'project not found' });
+        const service = this.filesActivity();
+        const caller = this.filesCaller(session, callerIdentity, req);
+        const access = await caller.access(projectId);
+        const automations = [];
+        for (const automation of await api.fileAutomations(session.apiToken, projectId)) {
+          const located = automation.folder ? await service.locate(projectId, automation.folder).catch(() => undefined) : undefined;
+          // A folder above every place (the project's top level) is the project's Files; one inside a place is read as Files reads it.
+          const readable = located ? await service.readable(caller, projectId, located.info, located.inside) : access.read && !access.roots;
+          if (readable) automations.push(automation);
+        }
+        res.setHeader('cache-control', 'private, no-cache');
+        // Whether Automate… is offered: an automation is a task of the project, so it takes task:create there.
+        const mayAutomate = (await this.authz.check(session.apiToken, 'task:create', { projectId })).ok;
+        return this.json(res, 200, { automations, mayAutomate });
       }
       // Files' activity, opened files, Recent and bookmarks (wiki planned/files-drive D2, D7, D8; features/project-files).
       const filesLog = p.match(/^\/api\/(projects|organizations)\/([^/]+)\/files\/(activity|opens|recent)$/);

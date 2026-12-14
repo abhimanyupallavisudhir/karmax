@@ -197,6 +197,8 @@ const ICON = {
   more: '<svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="1.7"/><circle cx="12" cy="12" r="1.7"/><circle cx="19" cy="12" r="1.7"/></svg>',
   send: '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/></svg>',
   // A bookmarked message: outline to bookmark it, filled once it is (CSS).
+  // An automation watching a folder (a file landing there starts a task).
+  bolt: '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>',
   bookmark: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 21l-7-4.5L5 21V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/></svg>',
   copy: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>',
   edit: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L8 18l-4 1 1-4Z"/></svg>',
@@ -10977,7 +10979,7 @@ function triggersSection(values, selfId, { followUp = false } = {}) {
 }
 
 // ── event trigger: type, conditions, and what a repeat does ─────────────────
-const EVENT_OPS = [['eq', 'is'], ['contains', 'contains'], ['matches', 'matches'], ['in', 'is one of']];
+const EVENT_OPS = [['eq', 'is'], ['contains', 'contains'], ['matches', 'matches'], ['glob', 'is like'], ['in', 'is one of']];
 
 function eventConditionHtml(path = '', op = 'eq', value = '') {
   return `<div class="ev-cond"><input class="ev-path" list="ev-paths" placeholder="label.name" value="${esc(path)}" aria-label="Field" autocomplete="off" spellcheck="false">
@@ -10991,6 +10993,7 @@ function eventConditionParts(expected) {
   if (expected && typeof expected === 'object') {
     if ('contains' in expected) return ['contains', expected.contains];
     if ('matches' in expected) return ['matches', expected.matches];
+    if ('glob' in expected) return ['glob', expected.glob];
     if ('in' in expected) return ['in', (expected.in || []).join(', ')];
   }
   return ['eq', expected === null ? 'null' : String(expected ?? '')];
@@ -26433,6 +26436,7 @@ function filesItemMenu(pid) {
     { label: 'Delete', keys: commandKeys('files.delete'), disabled: !writable || mounted, run: () => deleteFilesTargets(pid) },
     ...((bookmark, versions) => [...bookmark, ...(versions.length && !bookmark.length ? ['-'] : []), ...versions])(filesBookmarkItem(pid), filesVersionsItem(pid)),
     ...filesAgentItems(pid, filesShownView() ? [] : targets.filter((target) => target.kind === 'file' || target.kind === 'directory')),
+    ...filesAutomateItem(pid),
     ...offlineMenuItems(pid),
   ];
 }
@@ -26589,6 +26593,7 @@ function paintFilesRows(rows) {
   paintFilesSelection(rows);
   paintOfflineRows(rows);
   paintFilesBookmarkRows(rows);
+  paintFilesAutomationRows(rows);
 }
 // Tiles (Grid or Photos): what the listing was drawn as.
 function filesTiled() { const layout = $('#files-body')?.dataset.layout; return layout === 'grid' || layout === 'photos'; }
@@ -27806,11 +27811,63 @@ function paintFilesBookmarks() {
   const node = S.filesNode;
   if (!node || !isFilesTab()) return;
   paintFilesBookmarkRows();
+  paintFilesAutomationRows();
   const button = $('#files-bookmark');
   const html = filesBookmarkButtonHtml(node);
   if (button) { if (html) button.outerHTML = html; else button.remove(); }
   else if (html) $('#files-actions')?.insertAdjacentHTML('beforeend', html);
   $('#files-bookmark')?.addEventListener('click', () => toggleFilesBookmark(filesProjectId(), { path: node.path, kind: node.kind }, !node.bookmarked));
+}
+
+// ── Files: automations watching folders (wiki features/project-files § Automations) ──
+// A folder's ⋯ → Automate… opens the task form with a `file.added` trigger for
+// it (every file that lands anywhere inside it starts a run, which gets the
+// file); folders an armed task watches show a mark whose tooltip names them.
+// Offered only to who may start tasks in the project (never a share's guest).
+// Read again when a listing is drawn a few seconds later: an automation just saved shows when its folder is next seen.
+const FILES_AUTOMATIONS_MS = 5_000;
+function filesAutomations(pid) {
+  if (!pid || filesShownView()) return null;
+  const known = (filesState().automations ||= new Map());
+  const entry = known.get(pid);
+  if (entry && (entry.loading || Date.now() - entry.at < FILES_AUTOMATIONS_MS)) return entry.value;
+  const next = { at: Date.now(), value: entry?.value ?? null, loading: true };
+  known.set(pid, next);
+  fetchApi(`/api/projects/${encodeURIComponent(pid)}/files/automations`, { timeoutMs: 15_000 })
+    .then((answer) => { next.value = { list: answer?.automations || [], may: !!answer?.mayAutomate }; })
+    .catch(() => { next.value = { list: [], may: false }; })
+    .finally(() => { next.loading = false; next.at = Date.now(); if (filesProjectId() === pid && isFilesTab()) paintFilesAutomationRows(); });
+  return next.value;
+}
+const automationLabel = (automation) => `${automation.num != null ? `#${automation.num} ` : ''}${automation.title}${automation.pattern ? ` (${automation.pattern})` : ''}`;
+function paintFilesAutomationRows(rows = document.querySelectorAll('#files-body .files-row')) {
+  const node = S.filesNode, pid = filesProjectId();
+  if (!node || node.kind !== 'directory' || !isFilesTab()) return;
+  const watched = new Map();
+  for (const automation of filesAutomations(pid)?.list || []) {
+    if (!automation.folder || FV.parent(automation.folder) !== (node.path || '')) continue;
+    const name = FV.parts(automation.folder).pop();
+    watched.set(name, [...(watched.get(name) || []), automation]);
+  }
+  rows.forEach((row) => {
+    const on = row.classList.contains('kind-directory') ? watched.get(row.dataset.name) : undefined;
+    row.querySelector('.automation-mark')?.remove();
+    if (!on) return;
+    const tip = `When a file lands here: ${on.map(automationLabel).join(' · ')}`;
+    row.querySelector('.files-link')?.insertAdjacentHTML('beforeend', `<span class="automation-mark" title="${esc(tip)}" role="img" aria-label="${esc(tip)}">${ICON.bolt}</span>`);
+  });
+}
+function filesAutomateItem(pid) {
+  const targets = filesTargets();
+  if (targets.length !== 1 || targets[0].kind !== 'directory' || !filesAutomations(pid)?.may) return [];
+  return [{ label: 'Automate…', title: 'Run a task each time a file lands in this folder', run: () => automateFilesFolder(pid, targets[0].path) }];
+}
+// The task form, filled in: a repeatable task started by each file that lands in the folder (src/domain/file-events.ts fileAutomationTrigger).
+function automateFilesFolder(pid, folder) {
+  const where = FV.parts(folder).join('/');
+  const trigger = { kind: 'event', type: 'file.added', source: 'files', where: { path: { glob: where ? `${where}/**` : '**' } } };
+  filesState().automations?.delete(pid);
+  openTaskForm('software-dev', null, '', { repeatable: true, triggers: [trigger] }, { projectId: pid });
 }
 
 // ── Files: Keep on this device (wiki features/offline-files) ──

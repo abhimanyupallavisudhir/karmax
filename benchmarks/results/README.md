@@ -290,3 +290,20 @@ the first read in the process, warm = median of 5.
 - **A task made with 50 references** (each checked for its caller, filled in): 76 ms warm vs 13 ms without.
 Not at pramana's full size (1.6M files / 200 GB): a read's cost is the folder it lists (a stat, as Files' own listing) or the
 range it reads, not the resource's size; A1/C6 measured those at full size.
+## File automations: file.added (file-events-*)
+
+`benchmarks/file-events.ts` (task #1452, Files D2 automations): what a version that adds files pays on its hot path for its
+`file.added` outbox row, the drain that turns versions into events, and the dispatcher after it; PostgreSQL 16.16 and SQLite,
+among 200,000 other activity rows, 8-CPU E2B ([file-events-2026-12-14.json](file-events-2026-12-14.json)).
+- **Hot path** (the outbox INSERT inside the version's transaction, median of 7): 2,100-file version **0.32 ms** on PostgreSQL
+  16 (0.37 % of its 87 ms `insertFileActivity`; SQLite 0.05 ms); a 100,000-file write (folded to 1,000 folder rows) **0.31 ms**;
+  a version of changes only: no statement.
+- **The 2,100-file commit through the API** (`benchmarks/file-events-commit.ts`, tests/project-file-changes' case on PostgreSQL
+  16, the same script on the base branch and on this one, alternating, 6 runs each;
+  [file-events-commit-2026-12-14.json](file-events-commit-2026-12-14.json)): median 1.04 s before, 1.05 s with — within the
+  runs' spread (0.95–1.25 s).
+- **Drain** (off the hot path, PostgreSQL 16): 100,000 files nobody watches 1.5 ms; a trigger on another folder 14 ms; a trigger
+  on everything 56 ms (1,000 folder events); 2,100 files all watched 134 ms (2,100 events); none matching 21 ms; the worst case,
+  20,000 files logged one by one, all watched, 1.08 s.
+- **Dispatcher** (existing, per event): 2,100 events offered to one series 5.1 s on PostgreSQL 16 (0.57 s SQLite), 60 runs
+  started (60 an hour), each 15-s sweep while the rest wait 0.31 s. Wiki `features/project-files` § Automations.

@@ -64,6 +64,7 @@ import { hasActiveTriggers, cloneParamsWithoutTriggers, normalizeTriggers, valid
 import { STORE_TASKS, runsOnInstall, storeTaskIsAvatar, storeTaskNeeds, storeTaskRepeatable, takenFromStore, type StoreNeed, type StoreTask } from '../domain/task-store.js';
 import { EventRunRefused, applyTriggerContext, followUpMessage, normalizeEventInput, type KeyedRun, type ProjectEvent, type ProjectEventClaim,
   type ProjectEventInput, type ProjectEventOrigin, type TriggerContext } from '../domain/project-events.js';
+import { FILE_EVENT_SOURCE } from '../domain/file-events.js';
 import { newId } from '../util/id.js';
 import { IncomingWebhooks, WebhookConfigError, webhookDeliveryKey, type IncomingWebhook, type LinkedPerson, type WebhookPatch } from '../integrations/incoming-webhooks.js';
 import { isChatPlatform, type ChatPlatform } from '../integrations/chat-platforms.js';
@@ -273,6 +274,8 @@ export interface TriggerArmer {
   projectEventRecorded?(event: ProjectEvent): void;
   /** Listen for a started task's follow-up triggers (none: stop listening). */
   armFollowUps?(task: TaskRecord): unknown;
+  /** The armed tasks waiting on files landing in a project, with the folder each watches (src/domain/file-events.ts). */
+  fileAutomations?(projectId: string): Array<{ task: TaskRecord; folder: string; pattern?: string }>;
 }
 
 /** A permanent co-ordinator's actions: no Cancel, which its workflow still
@@ -3839,6 +3842,31 @@ export class KarmaxApi {
     return this.deps.authorization.capabilitiesAsync(`user:${userId}`, project.id, organizationId);
   }
 
+  /**
+   * May an armed task hear a `file.added` event (src/domain/file-events.ts)?
+   * Its runs act as whoever set it up, so both its stored grant and that
+   * person, now, must read the file's place as Files decides it: a repository
+   * with repository:read, data with project:settings:read too. A file added
+   * where they cannot look never reaches their run (nor names itself to it).
+   */
+  async fileEventReadable(task: TaskRecord, event: ProjectEvent): Promise<boolean> {
+    if (event.source !== FILE_EVENT_SOURCE) return true;
+    if (task.projectId !== event.projectId) return false;
+    const place = typeof event.payload.place === 'string' ? event.payload.place : undefined;
+    if (!place) return false;
+    const attachment = (await this.deps.store.getResourceAttachment(place));
+    const data = !!attachment && attachment.projectId === event.projectId;
+    const needed: Capability[] = data ? ['repository:read', 'project:settings:read'] : ['repository:read'];
+    const granted = (task.params?._authorization as { capabilities?: unknown } | undefined)?.capabilities;
+    if (Array.isArray(granted) && !needed.every((capability) => allows(granted as Capability[], capability))) return false;
+    if (task.createdBy?.kind === 'user') {
+      const project = (await this.deps.store.getProject(task.projectId));
+      const person = project ? (await this.personCapabilities(task.createdBy.userId, project)) : [];
+      if (!needed.every((capability) => allows(person, capability))) return false;
+    }
+    return true;
+  }
+
   /** The person a run the dispatcher starts for an event acts as: the stored
    * event's `actsAs`, set at ingest from a linked chat account and never from
    * a payload or the trigger context it was handed. Refused for good when they
@@ -5556,15 +5584,48 @@ export class KarmaxApi {
   async listProjectEvents(token: string, projectId: string, options: { limit?: number; before?: number; type?: string; source?: string } = {}):
     Promise<Array<ProjectEvent & { claims: ProjectEventClaim[] }>> {
     (await this.require(token, 'list_events', { projectId }));
-    const events = (await this.deps.store.listProjectEvents(projectId, options));
+    const hidden = this.fileEventsHidden(token, projectId);
+    const events = [];
+    for (const event of (await this.deps.store.listProjectEvents(projectId, options))) if (!(await hidden(event))) events.push(event);
     return Promise.all(events.map(async (event) => ({ ...event, claims: (await this.deps.store.listProjectEventClaims(event.id)) })));
   }
 
   async getProjectEvent(token: string, eventId: string): Promise<ProjectEvent & { claims: ProjectEventClaim[] }> {
     const event = (await this.deps.store.getProjectEvent(eventId));
     (await this.require(token, 'list_events', { projectId: event?.projectId ?? '__missing__' }));
-    if (!event) throw new NotFoundError(`no event ${eventId}`);
+    if (!event || (await this.fileEventsHidden(token, event.projectId)(event))) throw new NotFoundError(`no event ${eventId}`);
     return { ...event, claims: (await this.deps.store.listProjectEventClaims(eventId)) };
+  }
+
+  /**
+   * Which `file.added` events (src/domain/file-events.ts) a reader of the
+   * project's events may not see: those naming a file in data when they may
+   * not read data (project:settings:read), as Files hides it. Asked once per call.
+   */
+  private fileEventsHidden(token: string, projectId: string): (event: ProjectEvent) => Promise<boolean> {
+    let dataReadable: Promise<boolean> | undefined;
+    const places = new Map<string, Promise<boolean>>();
+    return async (event) => {
+      if (event.source !== FILE_EVENT_SOURCE) return false;
+      dataReadable ??= this.authz.check(token, 'project:settings:read', { projectId }).then((answer) => answer.ok);
+      if (await dataReadable) return false;
+      const place = String(event.payload.place ?? '');
+      if (!places.has(place)) places.set(place, this.deps.store.getResourceAttachment(place).then((attachment) => !!attachment, () => true));
+      return places.get(place)!;
+    };
+  }
+
+  /**
+   * The automations watching a project's folders (armed tasks and repeatable
+   * ones waiting on `file.added`), for Files' marks on those folders: each
+   * one's task and the folder (a Files path) and name pattern it watches.
+   * Whoever may read the project's tasks sees them; the gateway leaves out
+   * folders the caller may not read.
+   */
+  async fileAutomations(token: string, projectId: string): Promise<Array<{ taskId: string; num?: number; title: string; folder: string; pattern?: string }>> {
+    (await this.require(token, 'task:read', { projectId }));
+    return (this.armer?.fileAutomations?.(projectId) ?? []).map(({ task, folder, pattern }) => ({ taskId: task.id, ...(task.num != null ? { num: task.num } : {}),
+      title: task.title, folder, ...(pattern ? { pattern } : {}) })).sort((a, b) => a.folder.localeCompare(b.folder) || a.title.localeCompare(b.title));
   }
 
   private incomingWebhooks(): IncomingWebhooks {

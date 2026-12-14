@@ -1,0 +1,74 @@
+[
+  {
+    "benchmark": "file-events-commit",
+    "label": "before (base f97d437e)",
+    "date": "2026-12-14",
+    "server": "16.16 (Debian 16.16-1.pgdg12+1)",
+    "machine": {
+      "cpus": 8,
+      "memoryGb": 8,
+      "node": "v22.16.0"
+    },
+    "files": 2100,
+    "runsMs": [
+      1187,
+      1137,
+      1028
+    ],
+    "medianMs": 1137
+  },
+  {
+    "benchmark": "file-events-commit",
+    "label": "with file.added (this branch)",
+    "date": "2026-12-14",
+    "server": "16.16 (Debian 16.16-1.pgdg12+1)",
+    "machine": {
+      "cpus": 8,
+      "memoryGb": 8,
+      "node": "v22.16.0"
+    },
+    "files": 2100,
+    "runsMs": [
+      1148,
+      1087,
+      952
+    ],
+    "medianMs": 1087
+  },
+  {
+    "benchmark": "file-events-commit",
+    "label": "before (base f97d437e)",
+    "date": "2026-12-14",
+    "server": "16.16 (Debian 16.16-1.pgdg12+1)",
+    "machine": {
+      "cpus": 8,
+      "memoryGb": 8,
+      "node": "v22.16.0"
+    },
+    "files": 2100,
+    "runsMs": [
+      1037,
+      966,
+      1034
+    ],
+    "medianMs": 1034
+  },
+  {
+    "benchmark": "file-events-commit",
+    "label": "with file.added (this branch)",
+    "date": "2026-12-14",
+    "server": "16.16 (Debian 16.16-1.pgdg12+1)",
+    "machine": {
+      "cpus": 8,
+      "memoryGb": 8,
+      "node": "v22.16.0"
+    },
+    "files": 2100,
+    "runsMs": [
+      1007,
+      1249,
+      998
+    ],
+    "medianMs": 1007
+  }
+]
