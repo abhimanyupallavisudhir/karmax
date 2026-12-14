@@ -128,6 +128,8 @@ export interface FilesSearchDeps {
   now?: () => number;
   /** Files and folders a walk writes per second at most (KARMAX_FILE_INDEX_RATE; 0: no limit). */
   rate?: number;
+  /** One extractor's backfill jobs an organization may have queued while a feed runs (FEED_QUEUED_MAX). */
+  feedQueuedMax?: number;
   /** A place's Git tip is looked at again after this long (a push from outside Files, a wiki edit): ms. */
   tipCheckMs?: number;
 }
@@ -296,6 +298,8 @@ const SLICE_MS = 5_000;
 const FEED_ROWS = 2_000;
 /** One extractor's backfill jobs an organization has queued at most while a feed runs (the deriver drains them; the feed tops them up). */
 export const FEED_QUEUED_MAX = 1_000;
+/** How soon a feed held back by a full queue looks again. */
+const FEED_RETRY_MS = 2_000;
 /** Whether some text extractor wants a file (by its name and size). */
 const extractable = (name: string, size: number | undefined) => EXTRACTORS.some((extractor) => extractor.accepts({ name, ...(size !== undefined ? { size } : {}) }));
 const nameOfPath = (path: string) => path.slice(path.lastIndexOf('/') + 1);
@@ -326,6 +330,8 @@ export class FilesIndexer {
   private readonly tipChecks = new Map<string, number>();
   /** Whether this indexer has noted every project's extraction feed (once a start). */
   private feedsNoted = false;
+  /** A feed found its organization's queue full this run: wake again in FEED_RETRY_MS. */
+  private feedHeld = false;
   /** Folders and files written this second, for the rate (KARMAX_FILE_INDEX_RATE). */
   private bucket = { at: 0, used: 0 };
 
@@ -361,7 +367,15 @@ export class FilesIndexer {
         this.again = false;
         try { while (!this.halted && await this.step()); } catch (error) { console.warn(`[file search] indexer: ${error instanceof Error ? error.message : String(error)}`); }
       } while (this.again && !this.stopped && this.deps.store);
-    })().finally(() => { this.running = undefined; });
+    })().finally(() => {
+      this.running = undefined;
+      // A feed held back by a full queue tops it up again soon (the deriver drains it), not at the next idle tick.
+      if (this.feedHeld && !this.stopped) {
+        this.feedHeld = false;
+        const retry = setTimeout(() => { void this.wake(); }, FEED_RETRY_MS);
+        retry.unref?.();
+      }
+    });
     return this.running;
   }
 
@@ -680,9 +694,9 @@ export class FilesIndexer {
       if (!organizationId) { await updateFeed(db, feed.projectId, { ...feed, done: true, updatedAt: this.now() }); return true; }
       const counts = await db.prepare(`SELECT deriver, COUNT(*) AS n FROM derive_jobs WHERE organizationId = ? AND state = 'queued' AND priority = ?
         AND deriver IN (${EXTRACTORS.map(() => '?').join(', ')}) GROUP BY deriver`).all(organizationId, DERIVE_PRIORITY.backfill, ...EXTRACTORS.map((e) => e.name)) as Array<{ n: unknown }>;
-      const room = FEED_QUEUED_MAX - Math.max(0, ...counts.map((row) => Number(row.n)));
+      const room = (this.deps.feedQueuedMax ?? FEED_QUEUED_MAX) - Math.max(0, ...counts.map((row) => Number(row.n)));
       // Its organization's extractors are busy enough: another project's turn, this one later.
-      if (room <= 0) { await updateFeed(db, feed.projectId, { ...feed, updatedAt: this.now() }); continue; }
+      if (room <= 0) { this.feedHeld = true; await updateFeed(db, feed.projectId, { ...feed, updatedAt: this.now() }); continue; }
       const rows = await feedCandidates(db, feed.projectId, feed, FEED_ROWS);
       const allowed = new Map<string, Promise<boolean>>();
       const sightings: DeriveSighting[] = [];

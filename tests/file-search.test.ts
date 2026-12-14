@@ -229,6 +229,36 @@ describe.each(backends)('search in Files ($name)', ({ postgres }) => {
     expect(await derivations.runOnce()).toBe(false);
   }, 180_000);
 
+  it('feeds what the index already holds to the extractors when contents are turned on: a queue\'s worth at a time, from where it stopped', async () => {
+    const f = await fixture(postgres);
+    await f.call('PUT', f.projectRoute('/files/search/settings'), f.maintainer, { contents: 'off' });
+    // Files that reached the data outside Files (an import: nothing queued at write time), indexed by name only.
+    await f.resources.importFiles(f.data.id, Array.from({ length: 12 }, (_, i) => ({ path: `old/memo-${i}.md`, data: Buffer.from(`numbat${i} memo\n`) })));
+    await f.search(f.maintainer, 'x');
+    await f.settle();
+    expect(f.paths(await f.search(f.maintainer, 'numbat3'))).toEqual([]);
+    const indexer = (f.gateway as any).filesSearch().indexer;
+    indexer.deps.feedQueuedMax = 5;
+    const queued = async () => Number((await f.store.db.prepare("SELECT COUNT(*) AS n FROM derive_jobs WHERE deriver = 'text' AND state = 'queued' AND priority = 1").get() as any).n);
+    const feed = async () => await f.store.db.prepare('SELECT done, fed FROM file_text_feeds WHERE projectId = ?').get(f.project.id) as any;
+    await f.call('PUT', f.projectRoute('/files/search/settings'), f.maintainer, { contents: 'auto' });
+    await indexer.runUntilIdle();
+    // At backfill priority, no more than the queue's room for the organization; the feed waits for the deriver.
+    expect(await queued()).toBe(5);
+    expect(Number((await feed()).done)).toBe(0);
+    // A new indexer (a restart) goes on from the feed's cursor.
+    const { FilesIndexer } = await import('../src/platform/files-search.js');
+    const next = new FilesIndexer({ ...indexer.deps, feedQueuedMax: 5 });
+    for (let round = 0; round < 5 && Number((await feed()).done) !== 1; round++) { while (await f.derivations!.runOnce()); await next.runUntilIdle(); }
+    while (await f.derivations!.runOnce());
+    expect(await feed()).toMatchObject({ done: expect.anything() });
+    expect(Number((await feed()).done)).toBe(1);
+    // Every one read once (the corpus's own texts too), none twice.
+    expect(f.paths(await f.search(f.maintainer, 'numbat3'))).toEqual(['site/data/raw/old/memo-3.md']);
+    expect(f.paths(await f.search(f.maintainer, 'numbat11'))).toEqual(['site/data/raw/old/memo-11.md']);
+    expect(Number((await f.store.db.prepare("SELECT COUNT(*) AS n FROM derived_files WHERE deriver = 'text'").get() as any).n)).toBeGreaterThanOrEqual(12);
+  }, 180_000);
+
   it('finds files by their text, with the match marked, as the project chooses (names only, automatic, everything)', async () => {
     const f = await fixture(postgres);
     await f.search(f.maintainer, 'x');
