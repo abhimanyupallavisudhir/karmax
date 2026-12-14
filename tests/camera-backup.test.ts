@@ -60,7 +60,7 @@ beforeAll(() => {
     engines.push({ name: 'Android engine (Java)', run: (args) => spawn(java, ['-Xmx256m', '-cp', javaOut, 'io.tavya.app.backup.Cli', ...args]) });
   } else engines.push({ name: 'Android engine (Java)', why: 'no JDK (javac) here', run: async () => ({ code: -1 }) });
   if (swift) {
-    const pkg = path.join(ROOT, 'mobile/ios/CameraBackupCore');
+    const pkg = path.join(ROOT, 'mobile/ios/CameraBackupCore/cli');
     const built = spawnSync(swift, ['build', '-c', 'release', '--package-path', pkg, '--scratch-path', path.join(build, 'swift'), '--product', 'camera-backup-cli'], { encoding: 'utf8' });
     if (built.status !== 0) throw new Error(`swift build failed: ${built.stderr}\n${built.stdout}`);
     const binary = path.join(build, 'swift', 'release', 'camera-backup-cli');
