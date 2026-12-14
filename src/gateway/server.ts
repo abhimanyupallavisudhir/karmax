@@ -14073,11 +14073,13 @@ export class Gateway {
    * (`entry.derived`), read from what was made at write time — never the
    * files themselves. Another answer is left as it is.
    */
-  private async withDerived<T extends FileNode>(projectId: string, node: T, url: URL): Promise<T> {
+  private async withDerived<T extends FileNode>(projectId: string, node: T, url: URL): Promise<T & { thumbnails?: true }> {
     if (url.searchParams.get('derived') !== '1' || node.kind !== 'directory' || !node.entries?.length) return node;
+    // `thumbnails`: this server makes them (a converter host), so a tile may ask for one not made yet.
+    const made = this.derivations().thumbnails ? { thumbnails: true as const } : {};
     const states = await this.derivations().listing(projectId, node.entries).catch(() => undefined);
-    if (!states?.size) return node;
-    return { ...node, entries: node.entries.map((entry) => states.has(entry.name) ? { ...entry, derived: states.get(entry.name) } : entry) };
+    if (!states?.size) return { ...node, ...made };
+    return { ...node, ...made, entries: node.entries.map((entry) => states.has(entry.name) ? { ...entry, derived: states.get(entry.name) } : entry) };
   }
 
   /**

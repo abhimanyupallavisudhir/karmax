@@ -25271,7 +25271,8 @@ async function filesLoad(pid, filePath, { fresh = false, view = S.filesView } = 
   const key = `${pid}\n${view || ''}\n${filePath}`;
   const cached = state.cache.get(key);
   if (!fresh && cached && Date.now() - cached.at < 30_000) return cached.node;
-  const node = await api(filesApi(pid, filePath, false, false, view));
+  // `derived=1`: each picture's, PDF's, video's and document's thumbnail state (and a photo's EXIF date) beside its entry.
+  const node = await api(`${filesApi(pid, filePath, false, false, view)}&derived=1`);
   // A running task's files change under you: never kept.
   if (node.view?.mode === 'live') return node;
   if (state.cache.size >= 300) state.cache.delete(state.cache.keys().next().value);
@@ -25501,7 +25502,9 @@ async function openFilesPhotos(pid, node, name) {
   const load = async (i) => {
     const entry = photos[i];
     const where = FV.join(node.path, entry.name);
-    return { name: entry.name, path: filesShownPath(pid, where), url: filesApi(pid, where, true), view: /\.(?:mp4|webm|mov|m4v)$/i.test(entry.name) ? 'video' : 'image',
+    // A HEIC photo opens as the JPEG made of it at write time.
+    const url = /\.(?:heic|heif|hif)$/i.test(entry.name) ? `${filesApi(pid, where, true)}&derived=preview` : filesApi(pid, where, true);
+    return { name: entry.name, path: filesShownPath(pid, where), url, view: /\.(?:mp4|webm|mov|m4v)$/i.test(entry.name) ? 'video' : 'image',
       links: viewerLinkHtml(filesRoute(pid, where), ICON.files, 'Show in Files', filesShownPath(pid, where)) };
   };
   const first = await load(at);

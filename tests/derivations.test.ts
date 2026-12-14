@@ -126,6 +126,7 @@ describe.each(backends)('thumbnails and previews ($name)', ({ postgres }) => {
     expect(queued.map((job) => [job.deriver, job.priority, job.state])).toEqual([['media', DERIVE_PRIORITY.write, 'queued'], ['media', DERIVE_PRIORITY.write, 'queued']]);
     let shown = await f.listing('site/data/raw/photos');
     expect(shown.status).toBe(200);
+    expect(shown.body.thumbnails).toBe(true);
     const byName = (body: any) => Object.fromEntries(body.entries.map((entry: any) => [entry.name, entry.derived]));
     expect(byName(shown.body)).toEqual({ 'beach.jpg': { pending: true }, 'copy of beach.jpg': { pending: true }, 'notes.txt': undefined, 'phone.heic': { pending: true } });
     const pending = await f.derived('site/data/raw/photos/beach.jpg', 'thumb');
@@ -247,7 +248,8 @@ describe.each(backends)('thumbnails and previews ($name)', ({ postgres }) => {
     await none.write({ 'site/data/raw/photos/a.jpg': photo('a') });
     // Queued (a deriver added later makes it), but nothing says it is coming: the icon stays.
     expect((await none.jobs()).length).toBe(1);
-    expect((await none.listing('site/data/raw/photos')).body.entries[0].derived).toBeUndefined();
+    const plain = await none.listing('site/data/raw/photos');
+    expect([plain.body.thumbnails, plain.body.entries[0].derived]).toEqual([undefined, undefined]);
     expect((await none.derived('site/data/raw/photos/a.jpg', 'thumb')).body.state).toBe('none');
     expect(none.derivations.runnable()).toEqual([]);
     expect(await none.drain()).toBe(0);

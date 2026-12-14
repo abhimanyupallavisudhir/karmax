@@ -343,6 +343,7 @@
   "tests/files-recent.browser.test.ts": 21.1,
   "tests/files-resumable-upload.browser.test.ts": 60,
   "tests/files-resumable-uploads.test.ts": 75,
+  "tests/files-thumbnails.browser.test.ts": 22,
   "tests/files-versions.browser.test.ts": 19,
   "tests/files-versions.test.ts": 45,
   "tests/files-views.browser.test.ts": 84.2,

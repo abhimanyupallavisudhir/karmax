@@ -43,7 +43,7 @@
     body.innerHTML = '<div class="files-status" role="status" aria-busy="true">Loading…</div>';
     let node;
     try {
-      const response = await fetch(`/api/shared-files/${share}?path=${encodeURIComponent(where)}`);
+      const response = await fetch(`/api/shared-files/${share}?path=${encodeURIComponent(where)}&derived=1`);
       node = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(node.error || FV.statusText(response.status));
     } catch (error) {

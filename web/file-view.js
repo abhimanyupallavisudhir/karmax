@@ -29,6 +29,15 @@
   const IMAGE = /\.(?:png|jpe?g|gif|webp|avif|svg|bmp|ico)$/i;
   const VIDEO = /\.(?:mp4|webm|mov|m4v)$/i;
   const AUDIO = /\.(?:mp3|m4a|wav|ogg|oga|opus|flac)$/i;
+  // What the server makes a thumbnail of at write time (src/domain/derivatives.ts mediaKind), and what it previews.
+  const DERIVED = /\.(?:jpe?g|jpe|jfif|png|webp|gif|bmp|tiff?|avif|heic|heif|hif|pdf|mp4|m4v|mov|qt|webm|mkv|avi|3gp|ogv|mpe?g|mts|m2ts|wmv|docx?|odt|rtf|xlsx?|ods|pptx?|odp)$/i;
+  const HEIC = /\.(?:heic|heif|hif)$/i;
+  const OFFICE = /\.(?:docx?|odt|rtf|xlsx?|ods|pptx?|odp)$/i;
+  // A thumbnail not made yet is asked for again after these waits, then the tile keeps its icon (loading always ends).
+  const DERIVED_RETRIES = [3000, 8000, 20000, 45000];
+  // A preview being made: the viewer looks again after these waits, then says it is not ready.
+  const PREVIEW_WAITS = [2000, 4000, 8000, 16000];
+  const withQuery = (url, query) => `${url}${url.includes('?') ? '&' : '?'}${query}`;
 
   const parts = (value) => String(value || '').split('/').filter(Boolean);
   const join = (...values) => values.flatMap(parts).join('/');
@@ -83,7 +92,8 @@
   const fileType = (name) => (/\.([a-z0-9]{1,8})$/i.exec(name)?.[1] || '').toUpperCase();
   // What a person sees an entry called: the project wiki is "Wiki", never its storage folder's name (CEO 2026-12-11).
   const label = (entry) => (entry.mount === 'wiki' ? 'Wiki' : entry.name);
-  const isPhoto = (entry) => entry.kind === 'file' && (IMAGE.test(entry.name) || VIDEO.test(entry.name));
+  // A HEIC photo is one when the server makes JPEGs of it (its listing says how far it got).
+  const isPhoto = (entry) => entry.kind === 'file' && (IMAGE.test(entry.name) || VIDEO.test(entry.name) || (HEIC.test(entry.name) && !!entry.derived && !entry.derived.failed));
 
   function sortEntries(entries, sort) {
     const key = SORTS[sort?.key] ? sort.key : 'name';
@@ -129,10 +139,20 @@
     const icon = (entry) => entry.mount === 'data' ? ICONS.data : entry.mount ? ICONS.repository
       : entry.kind === 'file' && IMAGE.test(entry.name) ? ICONS.image : entry.kind === 'file' && VIDEO.test(entry.name) ? ICONS.video
         : ICONS[entry.kind] || ICONS.file;
-    const thumbable = (entry) => entry.kind === 'file' && IMAGE.test(entry.name) && (entry.size ?? Infinity) <= THUMB_MAX;
     // An image small enough is its own icon.
-    const thumb = (entry, where) => thumbable(entry)
-      ? `<img class="files-thumb" src="${esc(ctx.raw(where))}" alt="" loading="lazy" decoding="async">` : '';
+    const rawThumb = (entry) => entry.kind === 'file' && IMAGE.test(entry.name) && (entry.size ?? Infinity) <= THUMB_MAX;
+    // Where the server makes thumbnails (node.thumbnails), its own: shown once made, and in Grid and Photos asked
+    // for before (that queues a file nobody derived yet; wireListing asks again a few times).
+    const derivedThumb = (entry) => !!node.thumbnails && entry.kind === 'file' && DERIVED.test(entry.name) && !entry.derived?.failed
+      && (!!entry.derived?.thumb || (ctx.layout === 'grid' || ctx.layout === 'photos'));
+    const thumbable = (entry) => derivedThumb(entry) || rawThumb(entry);
+    const thumb = (entry, where) => {
+      if (derivedThumb(entry)) {
+        const src = withQuery(ctx.raw(where), `derived=thumb${entry.derived?.v ? `&v=${encodeURIComponent(entry.derived.v)}` : ''}`);
+        return `<img class="files-thumb" src="${esc(src)}" alt="" loading="lazy" decoding="async" data-derived="${entry.derived?.thumb ? 'ready' : 'wait'}"${rawThumb(entry) ? ` data-fallback="${esc(ctx.raw(where))}"` : ''}>`;
+      }
+      return rawThumb(entry) ? `<img class="files-thumb" src="${esc(ctx.raw(where))}" alt="" loading="lazy" decoding="async">` : '';
+    };
     const badge = (entry) => entry.mount === 'data' ? '<span class="files-badge" title="Data resource mounted here">data</span>'
       : '';
     // A folder's size only when known without summing: a data mount's version, or `sized` (a project's stored data at the organization's Files).
@@ -174,16 +194,19 @@
     if (!photos.length) return `<div class="files-status muted">No photos or videos in this folder.</div>`;
     const groups = [];
     for (const entry of photos) {
-      const label = dayLabel(entry.modified);
+      const label = dayLabel(photoTime(entry));
       if (groups.at(-1)?.label !== label) groups.push({ label, entries: [] });
       groups.at(-1).entries.push(entry);
     }
     return `<div class="files-photos">${groups.map((group) => `<section class="files-day" aria-label="${esc(group.label)}"><h3 class="files-day-title">${esc(group.label)}</h3>
       <ul class="files-list files-grid files-photo-grid" role="list">${group.entries.map((entry) => tile(entry, true)).join('')}</ul></section>`).join('')}</div>`;
   }
+  /** When a photo was taken, as Photos orders and groups them: its EXIF date (a video's recording time) once known, else when it last changed. */
+  const photoTime = (entry) => entry.derived?.taken ?? entry.modified;
   /** A folder's photos and videos as Photos shows them: newest first (undated last), then by name. */
   function photoEntries(entries) {
-    return sortEntries((entries || []).filter(isPhoto), { key: 'modified', dir: -1 });
+    const byTime = new Map((entries || []).filter(isPhoto).map((entry) => [{ ...entry, modified: photoTime(entry) }, entry]));
+    return sortEntries([...byTime.keys()], { key: 'modified', dir: -1 }).map((shown) => byTime.get(shown));
   }
 
   /** Where a move from link `at` lands: `next`/`prev` (in order), `up`/`down`
@@ -230,7 +253,7 @@
     const links = [...body.querySelectorAll('.files-link')];
     body.querySelectorAll('.files-thumb').forEach((img) => {
       img.addEventListener('load', () => { img.closest('.files-icon')?.classList.add('has-thumb'); img.closest('.files-tile-media')?.classList.add('has-thumb'); }, { once: true });
-      img.addEventListener('error', () => img.remove(), { once: true });
+      img.addEventListener('error', () => { if (!img.dataset.derived) img.remove(); }, { once: true });
     });
     body.querySelectorAll('[data-sort]').forEach((button) => button.addEventListener('click', () => ctx.onSort?.(button.dataset.sort)));
     const grid = !!body.querySelector('.files-grid');
@@ -238,6 +261,22 @@
     listeners.get(body)?.abort();
     const wired = new AbortController();
     listeners.set(body, wired);
+    // A thumbnail the server has not made yet answers 404: asked again a few times, later each time
+    // (the try count lives on the img: a tile drawn again starts afresh), then the image itself
+    // when it is small enough, else the file's icon. Loading always ends.
+    body.addEventListener('error', (event) => {
+      const img = event.target;
+      if (!img.classList?.contains('files-thumb') || !img.dataset.derived) return;
+      const tries = Number(img.dataset.tries || 0);
+      if (img.dataset.derived === 'wait' && tries < DERIVED_RETRIES.length) {
+        img.dataset.tries = String(tries + 1);
+        setTimeout(() => { if (img.isConnected) img.src = withQuery(img.src.replace(/&r=\d+$/, ''), `r=${tries + 1}`); }, DERIVED_RETRIES[tries]);
+        return;
+      }
+      const fallback = img.dataset.fallback;
+      delete img.dataset.derived;
+      if (fallback) img.src = fallback; else img.remove();
+    }, { capture: true, signal: wired.signal });
     if (ctx.keys !== false) body.addEventListener('keydown', (event) => {
       if (event.target.closest?.('input, textarea, select, [contenteditable]')) return;
       const at = links.indexOf(document.activeElement);
@@ -374,6 +413,50 @@
       <a class="btn sm icon" href="${esc(download)}" download="${esc(name)}" title="Download" aria-label="Download">${ICONS.download}</a></div>`;
     const size = formatBytes(node.size ?? 0);
     const status = (html, kind = 'muted') => `<div class="files-status ${kind}">${html}</div>`;
+    shownUrls.get(body)?.forEach((url) => URL.revokeObjectURL(url));
+    shownUrls.delete(body);
+    // HEIC and Office: what the server made at write time for a browser to show (a JPEG, a PDF).
+    if (HEIC.test(name) || OFFICE.test(name)) {
+      const downloadLink = `<a href="${esc(download)}" download="${esc(name)}">Download</a>`;
+      body.innerHTML = `<div class="files-file">${head(esc(size))}<div class="files-status" role="status" aria-busy="true">Loading…</div></div>`;
+      for (let attempt = 0; ; attempt++) {
+        const response = await ctx.fetch(withQuery(raw, 'derived=preview')).catch(() => null);
+        if (!ctx.shows()) return;
+        if (response?.ok) {
+          if (HEIC.test(name)) {
+            const url = URL.createObjectURL(await response.blob());
+            if (!ctx.shows()) return void URL.revokeObjectURL(url);
+            shownUrls.set(body, [url]);
+            body.innerHTML = `<div class="files-file">${head(esc(size))}<div class="files-media files-image"><img src="${esc(url)}" alt="${esc(name)}"></div></div>`;
+            const img = body.querySelector('.files-image img');
+            img.addEventListener('load', () => {
+              const meta = body.querySelector('.files-file-meta');
+              if (meta && img.naturalWidth) meta.textContent = `${img.naturalWidth} × ${img.naturalHeight} · ${size}`;
+            }, { once: true });
+            return;
+          }
+          const [data, viewer] = await Promise.all([response.arrayBuffer(), loadPdfView().catch(() => null)]);
+          if (!ctx.shows()) return;
+          if (!viewer) { body.querySelector('.files-status').outerHTML = status(`This browser can’t show the preview. ${downloadLink}`); return; }
+          body.innerHTML = `<div class="files-file">${head(esc(size), '<span class="pdf-controls"></span>')}<div class="files-pdf"></div></div>`;
+          shownPdfs.set(body, viewer.mount(body.querySelector('.files-pdf'), { data, name, controls: body.querySelector('.pdf-controls') }));
+          return;
+        }
+        const state = response ? (await response.json().catch(() => ({}))).state : undefined;
+        const shown = body.querySelector('.files-status');
+        if (state === 'pending' && attempt < PREVIEW_WAITS.length) {
+          if (shown) shown.outerHTML = `<div class="files-status muted" role="status" aria-busy="true" title="tavya makes a preview of this file once, when it is saved; it shows here when it is ready.">Preview not ready yet · ${downloadLink}</div>`;
+          await new Promise((resolve) => setTimeout(resolve, PREVIEW_WAITS[attempt]));
+          if (!ctx.shows()) return;
+          continue;
+        }
+        const now = body.querySelector('.files-status');
+        if (now) now.outerHTML = state === 'pending'
+          ? `<div class="files-status muted" title="tavya is still making a preview of this file. Open it again in a minute.">Preview not ready yet · ${downloadLink}</div>`
+          : status(`No preview of this file. ${downloadLink}`);
+        return;
+      }
+    }
     if (IMAGE.test(name)) {
       body.innerHTML = `<div class="files-file">${head(esc(size))}<div class="files-media files-image"><img src="${esc(raw)}" alt="${esc(name)}"></div></div>`;
       const img = body.querySelector('.files-image img');
@@ -386,7 +469,9 @@
     }
     if (VIDEO.test(name) || AUDIO.test(name)) {
       const tag = VIDEO.test(name) ? 'video' : 'audio';
-      body.innerHTML = `<div class="files-file">${head(esc(size))}<div class="files-media"><${tag} controls playsinline preload="metadata" src="${esc(raw)}"></${tag}></div></div>`;
+      // A video's poster: the frame made at write time (none yet: the player's own first frame).
+      const poster = tag === 'video' ? ` poster="${esc(withQuery(raw, 'derived=thumb'))}"` : '';
+      body.innerHTML = `<div class="files-file">${head(esc(size))}<div class="files-media"><${tag} controls playsinline preload="metadata"${poster} src="${esc(raw)}"></${tag}></div></div>`;
       body.querySelector(tag).addEventListener('error', (event) => {
         event.target.parentElement.outerHTML = status(`This browser can’t play this file. <a href="${esc(download)}" download="${esc(name)}">Download</a>`);
       }, { once: true });
@@ -499,6 +584,8 @@
   }
 
   const listeners = new WeakMap();
+  // Object URLs a viewer shows (a HEIC's JPEG), revoked when it draws something else.
+  const shownUrls = new WeakMap();
   /** Draw any node: a folder's rows, a link, a submodule, or a file. */
   function render(body, node, ctx) {
     listeners.get(body)?.abort();
