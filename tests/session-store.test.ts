@@ -4,6 +4,8 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import zlib from 'node:zlib';
 import { Readable } from 'node:stream';
+import v8 from 'node:v8';
+import vm from 'node:vm';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   legacySessionFile, openStoredSession, readStoredSession, saveSession, saveSessionContent, SessionExportInvalid, SessionTooLarge,
@@ -76,14 +78,19 @@ function largeExport(session: string, bytes: number): { stream: () => AsyncItera
   };
 }
 
-/** The most memory this process held above where it started, sampled while `work` ran. */
+// A full collection on demand: what is measured is memory still held, not
+// garbage a busy test process has not collected yet (CI shares one process
+// across files and let 100 MB of spent stream buffers wait).
+v8.setFlagsFromString('--expose-gc');
+const collect = vm.runInNewContext('gc') as () => void;
+
+/** The most memory this process still held, above where it started, sampled while `work` ran. */
 async function peakGrowth<T>(work: () => Promise<T>): Promise<{ value: T; growth: number }> {
-  globalThis.gc?.();
-  const start = process.memoryUsage();
-  const base = start.heapUsed + start.arrayBuffers;
+  const live = () => { collect(); const now = process.memoryUsage(); return now.heapUsed + now.arrayBuffers; };
+  const base = live();
   let peak = 0;
-  const sample = () => { const now = process.memoryUsage(); peak = Math.max(peak, now.heapUsed + now.arrayBuffers - base); };
-  const timer = setInterval(sample, 5);
+  const sample = () => { peak = Math.max(peak, live() - base); };
+  const timer = setInterval(sample, 50);
   try { const value = await work(); sample(); return { value, growth: peak }; } finally { clearInterval(timer); }
 }
 
