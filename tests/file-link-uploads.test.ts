@@ -3,7 +3,7 @@ import http from 'node:http';
 import pg from 'pg';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { capsOf, projectFilesFixture } from './helpers/project-files-fixture.js';
-import { LINK_UPLOAD_LIMITS, LinkUploads } from '../src/gateway/link-uploads.js';
+import { LINK_UPLOAD_LIMITS, LINK_UPLOAD_RESERVE_MS, LinkUploads } from '../src/gateway/link-uploads.js';
 import { ProjectFileChanges, StorageQuotaError } from '../src/world/project-file-changes.js';
 
 /**
@@ -296,5 +296,44 @@ describe.each(backends)('upload links take resumable uploads ($name)', (chosen) 
     expect((await f.create(raw, 50_000, { filename: 'huge.bin' })).status).toBe(201);
     expect((await f.create(raw, 10, { filename: 'after.bin' })).status).toBe(429);
     // What a part sends is never refused for the limits: it was let in at creation.
+  }, 180_000);
+
+  it('counts what arrived, not what was declared: a huge upload left unfinished or given up stops blocking its link', async () => {
+    const f = await fixture();
+    LINK_UPLOAD_LIMITS.link = { files: 100, bytes: 1_000_000, windowMs: 24 * 3_600_000 };
+    LINK_UPLOAD_LIMITS.client = { files: 100, bytes: 100_000_000, windowMs: 3_600_000 };
+    const raw = await f.link('site/data/raw');
+    const stall = (location: string) => f.store.db.prepare('UPDATE resumable_uploads SET updatedAt = updatedAt - ? WHERE id = ?')
+      .run(LINK_UPLOAD_RESERVE_MS + 1_000, location.split('/').pop()!);
+    // Declared far past the link's bytes, a little sent: while it goes on, it holds what it declared…
+    const huge = await f.created(raw, 50_000_000, 'huge.bin');
+    expect((await f.patch(huge, 0, crypto.randomBytes(300_000))).status).toBe(204);
+    const held = await f.create(raw, 10, { filename: 'next.bin' });
+    expect(held.status).toBe(429);
+    // …and says to try again once it could have stopped, not a day later.
+    expect(Number(held.headers.get('retry-after'))).toBeLessThanOrEqual(LINK_UPLOAD_RESERVE_MS / 1000);
+    // Left (nothing arrives for a while): only what arrived counts, and the link takes files again.
+    await stall(huge);
+    expect((await f.create(raw, 10, { filename: 'next.bin' })).status).toBe(201);
+    // Given up (DELETE): what it declared is let go at once.
+    const dropped = await f.created(raw, 50_000_000, 'dropped.bin');
+    expect((await f.create(raw, 10, { filename: 'blocked.bin' })).status).toBe(429);
+    expect((await f.terminate(dropped)).status).toBe(204);
+    expect((await f.create(raw, 10, { filename: 'after.bin' })).status).toBe(201);
+    // One request announcing a huge body and cut off counts nothing it never kept.
+    await new Promise<void>((resolve) => {
+      const target = new URL(`${f.server.url}/api/shared-files/${raw}/uploads?name=cut.bin`);
+      const request = http.request({ hostname: target.hostname, port: target.port, path: `${target.pathname}${target.search}`, method: 'POST',
+        headers: { 'content-type': 'application/octet-stream', 'content-length': String(400 * 1024 ** 2) } });
+      request.on('error', () => resolve());
+      request.write(crypto.randomBytes(1_000), () => setTimeout(() => { request.destroy(); resolve(); }, 300));
+    });
+    await vi.waitFor(async () => expect((await f.create(raw, 10, { filename: 'later.bin' })).status).toBe(201), { timeout: 10_000, interval: 200 });
+    // What did arrive counts: the unfinished upload goes on, and once it stops again its bytes keep the link at its limit.
+    expect((await f.patch(huge, 300_000, crypto.randomBytes(800_000))).status).toBe(204);
+    await stall(huge);
+    const full = await f.create(raw, 10, { filename: 'full.bin' });
+    expect(full.status).toBe(429);
+    expect(Number(full.headers.get('retry-after'))).toBeGreaterThan(LINK_UPLOAD_RESERVE_MS / 1000);
   }, 180_000);
 });
