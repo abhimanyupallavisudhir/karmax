@@ -8,7 +8,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { Converters, OUTPUTS_MAX, type ConversionOp, type ConversionSource } from '../src/world/derive/converters.js';
 import { DeriveRefusal, DeriveUnavailable } from '../src/domain/derivatives.js';
 // @ts-expect-error -- plain JavaScript, no declarations (it runs alone in the deriver container)
-import { exifTime, handle } from '../src/world/derive/converter-host.mjs';
+import { exifTime, handle, officeDocumentText, TEXT_CHARS_MAX, OCR_LANGUAGES } from '../src/world/derive/converter-host.mjs';
 
 /**
  * The converter host (wiki features/project-files § Thumbnails and previews;
@@ -22,6 +22,8 @@ import { exifTime, handle } from '../src/world/derive/converter-host.mjs';
 const has = (tool: string) => ['/usr/local/bin', '/usr/bin', '/bin'].some((dir) => fs.existsSync(path.join(dir, tool)));
 const tools = { vips: has('vipsthumbnail'), pdf: has('pdftoppm'), office: has('soffice'), video: has('ffmpeg') };
 const all = Object.values(tools).every(Boolean);
+/** The text extractors' tools too (C5b): poppler's pdftotext and tesseract with its languages. */
+const extractors = all && has('pdftotext') && has('tesseract');
 
 let dir: string;
 let converters: Converters;
@@ -56,14 +58,46 @@ function withExif(jpeg: Buffer): Buffer {
   return Buffer.concat([jpeg.subarray(0, 2), app1, app1Body, jpeg.subarray(2)]);
 }
 
-/** A stand-in for a converter: hangs on a file starting HANG, crashes on CRASH, else runs the real one. */
+/** A stand-in for a converter: hangs on a file starting HANG, crashes on CRASH, else runs the real one. pdftotext hangs in a sleep of its own (counted). */
 function standIns(bin: string): void {
   fs.mkdirSync(bin, { recursive: true });
-  for (const tool of ['vipsthumbnail', 'vipsheader'])
+  for (const [tool, hang] of [['vipsthumbnail', 600], ['vipsheader', 600], ['pdftotext', 7777]] as const)
     fs.writeFileSync(path.join(bin, tool), `#!/bin/sh
-for arg in "$@"; do case "$arg" in in.*) case "$(head -c 5 "$arg" 2>/dev/null)" in HANG*) exec sleep 600 ;; CRASH) kill -SEGV $$ ;; esac ;; esac; done
+for arg in "$@"; do case "$arg" in in.*) case "$(head -c 5 "$arg" 2>/dev/null)" in HANG*) exec sleep ${hang} ;; CRASH) kill -SEGV $$ ;; esac ;; esac; done
 exec /usr/bin/${tool} "$@"
 `, { mode: 0o755 });
+}
+
+/**
+ * A scanned page as a PDF: one grayscale JPEG and no text layer (what a
+ * scanner makes), at `dpi`.
+ */
+function scannedPdf(jpeg: Buffer, width: number, height: number, dpi = 150, pages = 1): Buffer {
+  const w = (width * 72) / dpi, h = (height * 72) / dpi;
+  const draw = Buffer.from(`q ${w.toFixed(2)} 0 0 ${h.toFixed(2)} 0 0 cm /Im0 Do Q`);
+  const kids = Array.from({ length: pages }, (_, i) => `${4 + i} 0 R`).join(' ');
+  const objects: Buffer[] = [Buffer.from('<< /Type /Catalog /Pages 2 0 R >>'), Buffer.from(`<< /Type /Pages /Kids [${kids}] /Count ${pages} >>`),
+    Buffer.concat([Buffer.from(`<< /Type /XObject /Subtype /Image /Width ${width} /Height ${height} /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /DCTDecode /Length ${jpeg.length} >>\nstream\n`), jpeg, Buffer.from('\nendstream')])];
+  for (let i = 0; i < pages; i++)
+    objects.push(Buffer.from(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${w.toFixed(2)} ${h.toFixed(2)}] /Resources << /XObject << /Im0 3 0 R >> >> /Contents ${4 + pages} 0 R >>`));
+  objects.push(Buffer.concat([Buffer.from(`<< /Length ${draw.length} >>\nstream\n`), draw, Buffer.from('\nendstream')]));
+  const parts: Buffer[] = [Buffer.from('%PDF-1.4\n')];
+  const offsets: number[] = [];
+  let at = parts[0]!.length;
+  objects.forEach((object, index) => {
+    const chunk = Buffer.concat([Buffer.from(`${index + 1} 0 obj\n`), object, Buffer.from('\nendobj\n')]);
+    offsets.push(at); parts.push(chunk); at += chunk.length;
+  });
+  const xref = `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n${offsets.map((offset) => `${String(offset).padStart(10, '0')} 00000 n \n`).join('')}`;
+  parts.push(Buffer.from(`${xref}trailer << /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${at}\n%%EOF\n`));
+  return Buffer.concat(parts);
+}
+
+/** What LibreOffice makes of `source` as `format`, at `target` (the test's fixtures; the host never runs on these paths). */
+function lo(source: string, format: string, target: string, filter: string[] = []): void {
+  const out = fs.mkdtempSync(path.join(dir, 'lo-'));
+  execFileSync('soffice', ['--headless', ...filter, '--convert-to', format, '--outdir', out, source], { env: { ...process.env, HOME: dir }, stdio: 'ignore' });
+  fs.renameSync(path.join(out, `${path.parse(source).name}.${format}`), target);
 }
 
 beforeAll(async () => {
@@ -83,7 +117,26 @@ beforeAll(async () => {
   execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc=size=640x360:rate=25', '-t', '6', '-pix_fmt', 'yuv420p', '-movflags', '+faststart',
     '-metadata', 'creation_time=2024-05-06T07:08:09Z', make('clip.mp4')]);
   Object.assign(fixtures, { jpg: make('photo.jpg'), png: make('plain.png'), heic: make('photo.heic'), docx: make('notes.docx'), pdf: make('notes.pdf'), mp4: make('clip.mp4') });
-}, 120_000);
+  if (!extractors) return;
+  // For search (C5b): each Office kind holding known words, and scans of a typed page.
+  fs.writeFileSync(make('words.txt'), 'Zebra crossing quarterly invoice\n\nThe flux capacitor needs 1.21 gigawatts of power.\n');
+  for (const format of ['docx', 'odt', 'doc', 'rtf']) lo(make('words.txt'), format, make(`words.${format}`));
+  fs.writeFileSync(make('sheet.csv'), 'Item,Amount\nZebra crossing,42\nFlux capacitor,1.21\n');
+  for (const format of ['xlsx', 'ods', 'xls']) lo(make('sheet.csv'), format, make(`sheet.${format}`));
+  fs.writeFileSync(make('deck.fodp'), `<?xml version="1.0" encoding="UTF-8"?><office:document xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:svg="urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0" office:version="1.2" office:mimetype="application/vnd.oasis.opendocument.presentation"><office:body><office:presentation><draw:page draw:name="p1"><draw:frame svg:x="1cm" svg:y="1cm" svg:width="20cm" svg:height="5cm"><draw:text-box><text:p>Zebra crossing slide</text:p><text:p>Flux &amp; capacitor</text:p></draw:text-box></draw:frame></draw:page></office:presentation></office:body></office:document>`);
+  for (const format of ['pptx', 'odp', 'ppt']) lo(make('deck.fodp'), format, make(`deck.${format}`));
+  fs.writeFileSync(make('scan.txt'), 'Scanned receipt\n\nZebra crossing invoice number 4711\n\nTotal due: forty two euros\n');
+  lo(make('scan.txt'), 'pdf', make('typed.pdf'));
+  execFileSync('pdftoppm', ['-r', '150', '-gray', '-singlefile', '-png', make('typed.pdf'), make('scan')]);
+  // A scanner's grayscale JPEG (one band: what the PDF says it is).
+  execFileSync('vips', ['colourspace', make('scan.png'), make('scan-gray.v'), 'b-w']);
+  execFileSync('vips', ['jpegsave', make('scan-gray.v'), make('scan.jpg'), '--Q', '85']);
+  const size = execFileSync('vipsheader', ['-f', 'width', make('scan.png')]).toString().trim() + 'x' + execFileSync('vipsheader', ['-f', 'height', make('scan.png')]).toString().trim();
+  const [width, height] = size.split('x').map(Number) as [number, number];
+  fs.writeFileSync(make('scanned.pdf'), scannedPdf(fs.readFileSync(make('scan.jpg')), width, height));
+  fs.writeFileSync(make('scanned-many.pdf'), scannedPdf(fs.readFileSync(make('scan.jpg')), width, height, 150, 3));
+  Object.assign(fixtures, { scanPng: make('scan.png'), scanJpg: make('scan.jpg'), scanned: make('scanned.pdf'), scannedMany: make('scanned-many.pdf'), typed: make('typed.pdf') });
+}, 240_000);
 
 afterAll(() => {
   converters?.close();
@@ -170,6 +223,127 @@ describe.skipIf(!all)('converter host', () => {
     expect((await convertFile('image', fixtures.png!, 'png')).files.thumb).toBeGreaterThan(100);
   }, 60_000);
 });
+
+/**
+ * Text for search (C5b; features/project-files § Search): every extractor on
+ * the real tools — a PDF's text layer, each Office and OpenDocument kind (the
+ * binary ones through LibreOffice), OCR of a picture and of a scanned PDF's
+ * pages (and none of a PDF that has its text) — bounded, and ended when the
+ * app hangs up.
+ */
+describe.skipIf(!extractors)('converter host: text for search', () => {
+  const text = async (op: ConversionOp, file: string, name = path.basename(file), options: { signal?: AbortSignal } = {}) => {
+    const result = await converters.convert(op, sourceOf(file, name), options);
+    return { text: result.outputs.text?.toString('utf8') ?? '', meta: result.meta, outputs: Object.keys(result.outputs) };
+  };
+
+  it('reads a PDF\'s text layer, and every Office and OpenDocument kind (the binary ones made OOXML by LibreOffice first)', async () => {
+    const layer = await text('pdf-text', fixtures.typed!);
+    expect(layer.text).toContain('Zebra crossing invoice number 4711');
+    expect(layer.meta).toMatchObject({ pages: 1 });
+    expect(layer.outputs).toEqual(['text']);
+    for (const kind of ['docx', 'odt', 'doc', 'rtf']) {
+      const read = await text('office-text', path.join(dir, `words.${kind}`));
+      expect(read.text, kind).toContain('Zebra crossing quarterly invoice');
+      expect(read.text, kind).toContain('1.21 gigawatts');
+    }
+    for (const kind of ['xlsx', 'ods', 'xls']) {
+      const read = await text('office-text', path.join(dir, `sheet.${kind}`));
+      // A row a line, its cells apart: shared strings and numbers both.
+      expect(read.text, kind).toMatch(/Zebra crossing\s+42/);
+      expect(read.text, kind).toMatch(/Flux capacitor\s+1\.21/);
+    }
+    for (const kind of ['pptx', 'odp', 'ppt']) {
+      const read = await text('office-text', path.join(dir, `deck.${kind}`));
+      expect(read.text, kind).toContain('Zebra crossing slide');
+      expect(read.text, kind).toContain('Flux & capacitor');
+    }
+    expect((await text('office-text', path.join(dir, 'words.doc'))).meta).toMatchObject({ converted: 'docx' });
+    // Not an Office file behind an Office name: refused, never retried much.
+    await expect(text('office-text', fixtures.png!, 'fake.docx')).rejects.toBeInstanceOf(DeriveRefusal);
+    expect(shared()).toEqual(['host.sock']);
+  }, 180_000);
+
+  it('OCRs a picture and the pages of a PDF that have no text layer; a PDF with its text, or a photo without words, gives none', async () => {
+    expect(OCR_LANGUAGES).toEqual(['eng', 'deu', 'fra', 'spa', 'por', 'ita']);
+    const picture = await text('ocr', fixtures.scanPng!);
+    expect(picture.text).toMatch(/Zebra crossing invoice number 4711/);
+    expect(picture.meta).toMatchObject({ ocrPages: 1 });
+    const scanned = await text('ocr', fixtures.scanned!);
+    expect(scanned.text).toMatch(/Total due: forty two euros/);
+    expect(scanned.meta).toMatchObject({ pages: 1, ocrPages: 1 });
+    // Its text layer is empty: the PDF extractor keeps nothing, OCR has it.
+    expect((await text('pdf-text', fixtures.scanned!)).outputs).toEqual([]);
+    const typed = await text('ocr', fixtures.typed!);
+    expect(typed).toMatchObject({ text: '', meta: { pages: 1, ocrPages: 0 }, outputs: [] });
+    const plain = await text('ocr', fixtures.png!);
+    expect(plain.outputs).toEqual([]);
+  }, 180_000);
+
+  it('stops OCR at its budget, keeping the pages it read (truncated)', async () => {
+    const budget = new Converters({ home: path.join(dir, 'home-budget'), hostEnv: { KARMAX_DERIVE_OCR_BUDGET_MS: '1' } });
+    try {
+      const result = await budget.convert('ocr', sourceOf(fixtures.scannedMany!, 'many.pdf'));
+      expect(result.meta).toMatchObject({ pages: 3, ocrPages: 1, truncated: true });
+      expect(result.outputs.text!.toString()).toMatch(/Zebra crossing/);
+    } finally { budget.close(); }
+  }, 120_000);
+
+  it('ends a job\'s tools when the app hangs up (it stopped): the job is unavailable, not the file\'s fault, and the next job runs', async () => {
+    const hang = path.join(dir, 'hang.pdf');
+    fs.writeFileSync(hang, 'HANG never a PDF');
+    const stop = new AbortController();
+    const pending = text('pdf-text', hang, 'hang.pdf', { signal: stop.signal });
+    const running = () => { try { return execFileSync('pgrep', ['-f', 'sleep 7777']).toString().trim().split('\n').filter(Boolean).length; } catch { return 0; } };
+    for (let waited = 0; !running() && waited < 5_000; waited += 50) await new Promise((resolve) => setTimeout(resolve, 50));
+    if (running() !== 1) console.log(execFileSync('ps', ['-eo', 'pid,ppid,args']).toString().split('\n').filter((line) => line.includes('7777')).join('\n'));
+    expect(running()).toBe(1);
+    stop.abort();
+    await expect(pending).rejects.toBeInstanceOf(DeriveUnavailable);
+    for (let waited = 0; running() && waited < 3_000; waited += 50) await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(running()).toBe(0);
+    expect((await text('pdf-text', fixtures.typed!)).text).toContain('4711');
+  }, 60_000);
+
+  it('reads an Office file\'s XML within bounds: at most TEXT_CHARS_MAX characters, and a ZIP bomb refused, not unpacked', async () => {
+    const zlib = await import('node:zlib');
+    // A DOCX whose document.xml inflates to 200 MiB from a few hundred KB.
+    const xml = Buffer.concat([Buffer.from('<w:document><w:body><w:p><w:r><w:t>'), Buffer.alloc(200 * 2 ** 20, 0x61), Buffer.from('</w:t></w:r></w:p></w:body></w:document>')]);
+    const zip = zipOf({ '[Content_Types].xml': Buffer.from('<Types/>'), 'word/document.xml': xml }, zlib);
+    expect(zip.length).toBeLessThan(2 * 2 ** 20);
+    expect(() => officeDocumentText(zip)).toThrow(/too large/);
+    // A long one is cut where the app would cut it.
+    const long = zipOf({ 'word/document.xml': Buffer.from(`<w:document><w:body>${'<w:p><w:r><w:t>words and more words</w:t></w:r></w:p>'.repeat(60_000)}</w:body></w:document>`) }, zlib);
+    const docx = path.join(dir, 'long.docx');
+    fs.writeFileSync(docx, long);
+    const read = await text('office-text', docx);
+    expect(read.text.length).toBe(TEXT_CHARS_MAX);
+    expect(read.meta).toMatchObject({ truncated: true, chars: TEXT_CHARS_MAX });
+  }, 60_000);
+});
+
+/** A ZIP of these members, deflated (what an OOXML file is). */
+function zipOf(members: Record<string, Buffer>, zlib: typeof import('node:zlib')): Buffer {
+  const locals: Buffer[] = [], central: Buffer[] = [];
+  let at = 0;
+  for (const [name, data] of Object.entries(members)) {
+    const packed = zlib.deflateRawSync(data);
+    const head = Buffer.alloc(30);
+    head.writeUInt32LE(0x04034b50, 0); head.writeUInt16LE(20, 4); head.writeUInt16LE(8, 8);
+    head.writeUInt32LE(packed.length, 18); head.writeUInt32LE(data.length, 22); head.writeUInt16LE(Buffer.byteLength(name), 26);
+    const entry = Buffer.alloc(46);
+    entry.writeUInt32LE(0x02014b50, 0); entry.writeUInt16LE(20, 4); entry.writeUInt16LE(20, 6); entry.writeUInt16LE(8, 10);
+    entry.writeUInt32LE(packed.length, 20); entry.writeUInt32LE(data.length, 24); entry.writeUInt16LE(Buffer.byteLength(name), 28); entry.writeUInt32LE(at, 42);
+    locals.push(head, Buffer.from(name), packed);
+    central.push(entry, Buffer.from(name));
+    at += head.length + Buffer.byteLength(name) + packed.length;
+  }
+  const directory = Buffer.concat(central);
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0); end.writeUInt16LE(Object.keys(members).length, 8); end.writeUInt16LE(Object.keys(members).length, 10);
+  end.writeUInt32LE(directory.length, 12); end.writeUInt32LE(at, 16);
+  return Buffer.concat([...locals, directory, end]);
+}
 
 describe('converter host bounds', () => {
   it('no host at its socket is unavailable: the job waits, nothing is held against the file', async () => {
@@ -258,9 +432,9 @@ describe('a hostile converter host', () => {
   afterAll(() => { server?.close(); fs.rmSync(base, { recursive: true, force: true }); });
 
   /** Run one hostile job, then check: it failed, kept nothing of the secret, the secret is untouched, and an honest job runs next. */
-  async function hostileJob(behaviour: Behaviour, expected: RegExp | (new (...args: any[]) => Error)) {
+  async function hostileJob(behaviour: Behaviour, expected: RegExp | (new (...args: any[]) => Error), op: ConversionOp = 'image') {
     behave = behaviour;
-    const outcome = await hostile.convert('image', picture()).then((result) => kept(result), (error: unknown) => error);
+    const outcome = await hostile.convert(op, picture()).then((result) => kept(result), (error: unknown) => error);
     behave = undefined;
     if (typeof outcome === 'string') expect.fail(`the app kept an answer it should have refused: ${outcome.slice(0, 120)}`);
     if (expected instanceof RegExp) expect(String((outcome as Error).message)).toMatch(expected);
@@ -302,6 +476,20 @@ describe('a hostile converter host', () => {
     await hostileJob((_request, connection) => answer(connection, { ok: true, meta: {}, outputs: [{ variant: 'thumb', bytes: 40 }] }, Buffer.from('WEBP')), /fewer bytes than it declared/);
     // An answer line that never ends.
     await hostileJob((_request, connection) => { connection.write(Buffer.alloc(70_000, 0x41)); connection.end(); }, /out of protocol/);
+  });
+
+  it('sends an output its op may not (text to a thumbnail, a picture to an extractor) or text past its limit: nothing is kept', async () => {
+    const text = Buffer.from('Zebra');
+    await hostileJob((_request, connection) => answer(connection, { ok: true, meta: {}, outputs: [{ variant: 'text', bytes: 5 }] }, text), /out of protocol/);
+    for (const op of ['pdf-text', 'office-text', 'ocr'] as const) {
+      await hostileJob((_request, connection) => answer(connection, { ok: true, meta: {}, outputs: [{ variant: 'thumb', bytes: 4 }] }, Buffer.from('WEBP')), /out of protocol/, op);
+      await hostileJob((_request, connection) => answer(connection, { ok: true, meta: {}, outputs: [{ variant: 'preview', bytes: 4 }] }, Buffer.from('%PDF')), /out of protocol/, op);
+      await hostileJob((_request, connection) => answer(connection, { ok: true, meta: {}, outputs: [{ variant: 'text', bytes: 5 * 2 ** 20 }] }), DeriveRefusal, op);
+    }
+    // An honest extractor's answer is kept.
+    behave = (_request, connection) => answer(connection, { ok: true, meta: { chars: 5 }, outputs: [{ variant: 'text', bytes: 5 }] }, text);
+    expect((await hostile.convert('ocr', picture())).outputs.text).toEqual(text);
+    behave = undefined;
   });
 
   it('hangs mid-frame: the job ends at the app\'s own deadline and the next one runs', async () => {

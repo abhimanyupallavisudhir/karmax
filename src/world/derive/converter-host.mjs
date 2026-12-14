@@ -280,7 +280,8 @@ async function ocr(dir, input, started = Date.now()) {
   const texts = [];
   let read = 0, truncated = false;
   for (const page of scanned) {
-    if (read >= OCR_PAGES_MAX || Date.now() - started > OCR_BUDGET_MS) { truncated = true; break; }
+    // The first page always: a budget spent copying the file still reads something.
+    if (read >= OCR_PAGES_MAX || (read > 0 && Date.now() - started > OCR_BUDGET_MS)) { truncated = true; break; }
     await run('pdftoppm', ['-f', String(page), '-l', String(page), '-r', String(OCR_DPI), '-gray', '-singlefile', '-png', input, 'page'], { cwd: dir, limits: LIMITS.pdf });
     await run('tesseract', ocrArgs('page.png', 'page'), { cwd: dir, limits: LIMITS.ocr, env: ocrEnv });
     texts.push(readHead(path.join(dir, 'page.txt'), TEXT_CHARS_MAX * 4));
