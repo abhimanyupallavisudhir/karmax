@@ -1,0 +1,63 @@
+{
+  "rows": 100000,
+  "fileBytes": 1073741824,
+  "setupSeconds": 140.2,
+  "machine": {
+    "cpus": 8,
+    "memoryGb": 8,
+    "node": "v22.16.0"
+  },
+  "folderFirstPage": {
+    "status": 200,
+    "coldMs": 1005.5,
+    "warmMs": 105.8,
+    "bytes": 14882
+  },
+  "folderLastPage": {
+    "status": 200,
+    "coldMs": 173.6,
+    "warmMs": 107.4,
+    "bytes": 15071
+  },
+  "folderWholeListing": {
+    "status": 200,
+    "coldMs": 244.3,
+    "warmMs": 226.5,
+    "bytes": 7490304
+  },
+  "recursive10k": {
+    "status": 200,
+    "coldMs": 124.3,
+    "warmMs": 13.3,
+    "bytes": 6295
+  },
+  "recursiveRefused": {
+    "status": 413,
+    "coldMs": 281.2,
+    "warmMs": 94.6,
+    "bytes": 76
+  },
+  "rangeAtEnd": {
+    "status": 200,
+    "coldMs": 23.7,
+    "warmMs": 23.3,
+    "bytes": 349754
+  },
+  "rangeAtStart": {
+    "status": 200,
+    "coldMs": 167.9,
+    "warmMs": 15,
+    "bytes": 349759
+  },
+  "extractedPage": {
+    "status": 200,
+    "coldMs": 5,
+    "warmMs": 4,
+    "bytes": 65785
+  },
+  "createWith50Refs": {
+    "firstMs": 101.5,
+    "warmMs": 76,
+    "withoutRefsMs": 13.4
+  }
+}

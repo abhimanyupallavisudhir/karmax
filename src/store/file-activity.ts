@@ -1,6 +1,7 @@
 import type { SqlDatabase } from './sql.js';
 import { indexFileChanges } from './file-search.js';
 import { enqueueActivityDerivations } from './derivatives.js';
+import { enqueueFileEvents } from './file-events.js';
 import {
   fileActivityId, pathHash, type FileActivityKind, type FileActivityOp, type FileActivityRow, type FileActivityVia,
 } from '../domain/file-activity.js';
@@ -125,6 +126,8 @@ export async function insertFileActivity(db: SqlDatabase, batch: ActivityBatch):
     await indexFileChanges(db, batch);
     // Thumbnails, previews and what else is derived from these files: queued with the change (src/store/derivatives.ts).
     await enqueueActivityDerivations(db, batch);
+    // `file.added` for automations: one outbox row for the version, told off the hot path (src/store/file-events.ts).
+    await enqueueFileEvents(db, batch);
     return written;
   });
 }

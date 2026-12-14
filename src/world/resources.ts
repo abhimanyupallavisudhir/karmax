@@ -1,3 +1,4 @@
+import { parseProjectFileRefs } from '../domain/project-file-ref.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import crypto from 'node:crypto';
 import { ProviderOutage } from '../agent/limits.js';
@@ -841,7 +842,11 @@ export class ProjectResourceService {
     const absolute = path.posix.join(world.handle.root, target);
     const made = await world.exec('mkdir', ['-p', '--', absolute], { cwd: world.handle.root });
     if (made.code !== 0) throw new Error(`could not create ${target}: ${made.stderr.trim()}`);
-    const held = (await this.heldBefore(taskId, attachment.id)).filter((name) => parts[name] && !others.names.includes(name));
+    // What it held when it last parked; a world never made yet starts with the parts holding the files attached to it
+    // (Files' Start a task with it…: wiki features/project-files § Ask and tasks on files), and nothing else.
+    const before = await this.heldBefore(taskId, attachment.id);
+    const held = (before ?? await this.attachedParts(taskId, attachment, target, Object.keys(parts)))
+      .filter((name) => parts[name] && !others.names.includes(name));
     if (held.length) {
       const startedAt = Date.now();
       const began = performance.now();
@@ -897,12 +902,23 @@ export class ProjectResourceService {
     }
   }
 
-  /** The parts a task held when it last parked (kv `resource-fetched:<task>:<attachment>`). */
-  private async heldBefore(taskId: string, attachmentId: string): Promise<string[]> {
+  /** The parts a task held when it last parked (kv `resource-fetched:<task>:<attachment>`); undefined before its world first parked. */
+  private async heldBefore(taskId: string, attachmentId: string): Promise<string[] | undefined> {
     try {
-      const value = JSON.parse((await this.store.kvGet(`resource-fetched:${taskId}:${attachmentId}`)) ?? '[]');
+      const stored = await this.store.kvGet(`resource-fetched:${taskId}:${attachmentId}`);
+      if (stored === undefined || stored === null) return undefined;
+      const value = JSON.parse(stored);
       return Array.isArray(value) ? value.filter((name): name is string => typeof name === 'string') : [];
     } catch { return []; }
+  }
+
+  /** The parts of an on-demand resource mounted at `target` that hold a task's attached files of its own project (`params.projectFiles`). */
+  private async attachedParts(taskId: string, attachment: ResourceAttachment, target: string, names: readonly string[]): Promise<string[]> {
+    const task = await this.store.getTask(taskId).catch(() => undefined);
+    let refs: ReturnType<typeof parseProjectFileRefs>;
+    try { refs = parseProjectFileRefs(task?.params?.projectFiles); } catch { return []; }
+    if (!task || !refs) return [];
+    return partsHolding(refs.filter((ref) => ref.projectId === task.projectId).map((ref) => ref.path), target, names);
   }
 
   /** Restore a version, whole or every part of it. */
@@ -3933,4 +3949,27 @@ async function ensureRoom(place: ResticPlace, bytes: number): Promise<void> {
   const free = await place.world.exec('df', ['-Pk', '--', place.file ? path.posix.dirname(place.path) : place.path], { cwd: place.world.handle.root })
     .then((result) => Number(result.stdout.trim().split('\n').pop()?.split(/\s+/)[3]) * 1024).catch(() => NaN);
   if (Number.isFinite(free) && bytes + SYNC_HEADROOM_BYTES > free) throw new SyncNoRoomError(path.posix.basename(place.path), bytes, free);
+}
+
+/**
+ * The parts of an on-demand resource mounted at `target` (world-relative) that
+ * hold `paths` (Files paths, which are world-relative too): the top-level
+ * folder each is in, `.` for a file beside them, every part for the mount or a
+ * folder above it. Parts are the unit fetched: a file deep in a folder brings
+ * that whole top-level folder.
+ */
+export function partsHolding(paths: readonly string[], target: string, names: readonly string[]): string[] {
+  const mount = target.split('/').filter((segment) => segment && segment !== '.');
+  const found = new Set<string>();
+  for (const filesPath of paths) {
+    const segments = filesPath.split('/').filter(Boolean);
+    if (segments.length <= mount.length) {
+      if (mount.slice(0, segments.length).every((segment, i) => segments[i] === segment)) for (const name of names) found.add(name);
+      continue;
+    }
+    if (!mount.every((segment, i) => segments[i] === segment)) continue;
+    const first = segments[mount.length]!;
+    found.add(names.includes(first) ? first : '.');
+  }
+  return names.filter((name) => found.has(name));
 }

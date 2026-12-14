@@ -116,6 +116,8 @@ import { materializeGitCredential } from '../world/git-credential.js';
 type Repository = import('../domain/types.js').Repository;
 import { projectArtifactGallery, projectBookmarkGallery, projectFileBookmarkGallery, shownFileBookmarks, type GalleryEntry } from '../platform/artifact-gallery.js';
 import { FilesSearch } from '../platform/files-search.js';
+import { FilesRead, FilesReadError, filesReadQuery, type FilesReadQuery } from '../platform/files-read.js';
+import { parseProjectFileRefs, ProjectFileRefsError, type ProjectFileRef } from '../domain/project-file-ref.js';
 import { CONTENT_INDEXING } from '../domain/file-search.js';
 import { FilesActivity, type FilesAccess, type FilesCaller } from '../platform/files-activity.js';
 import { Derivations, type DerivedVariant } from '../platform/derivations.js';
@@ -569,7 +571,7 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   // read, whatever the method; saving one is a settings write (or a task edit).
   if (/^\/api\/projects\/[^/]+\/workspace$/.test(p) || /^\/api\/projects\/[^/]+\/git-credential$/.test(p)) return 'repository:read';
   // The Files page: data under it also needs project:settings:read, checked there.
-  if (/^\/api\/projects\/[^/]+\/files(?:\/raw|\/views|\/manifest)?$/.test(p)) return 'repository:read';
+  if (/^\/api\/projects\/[^/]+\/files(?:\/raw|\/read|\/views|\/manifest)?$/.test(p)) return 'repository:read';
   // The apps' offline files (wiki features/offline-files): each pin's project is authorized in the handler.
   if (p === '/api/offline-files/check' && method === 'POST') return 'none';
   // Changing Files: who may write where (a task's world, a branch) is decided there.
@@ -585,6 +587,9 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   // Files' activity log, opened files, Recent and file bookmarks (wiki planned/files-drive D2, D7, D8): reading Files is
   // the route's right; data needs project:settings:read and changing a bookmark the right to change files there, decided in the service.
   if (/^\/api\/projects\/[^/]+\/files\/(?:activity|opens|recent)$/.test(p)) return 'repository:read';
+  // Automations watching Files' folders (file.added triggers; wiki features/project-files § Automations): the tasks are what
+  // is read, so the project's tasks are the route's right; folders the caller may not read are left out in the handler.
+  if (/^\/api\/projects\/[^/]+\/files\/automations$/.test(p) && read) return 'task:read';
   // Versions and Trash (wiki planned/files-drive D3, D4): reading Files is the route's right; data needs project:settings:read,
   // and restoring or deleting forever the right to change files there (merge-into:<branch>, data project:settings:write), decided in the service.
   if (/^\/api\/projects\/[^/]+\/files\/(?:versions(?:\/raw|\/restore)?|trash(?:\/restore|\/delete|\/undelete|\/empty(?:\/undo)?)?)$/.test(p)) return 'repository:read';
@@ -701,7 +706,7 @@ function linkExpiry(value: unknown): number {
 }
 
 /** Files routes someone holding only shares in a project may use (each decides per path). */
-const SHARED_FILES_ROUTE = /^\/api\/projects\/[^/]+\/(?:files(?:\/raw|\/manifest|\/changes|\/uploads(?:\/[^/]+)?|\/plan|\/activity|\/opens|\/recent|\/search)?|bookmarks)$/;
+const SHARED_FILES_ROUTE = /^\/api\/projects\/[^/]+\/(?:files(?:\/raw|\/read|\/manifest|\/changes|\/uploads(?:\/[^/]+)?|\/plan|\/activity|\/opens|\/recent|\/search)?|bookmarks)$/;
 
 function capabilityForRequest(method: string, p: string, url?: URL): string | undefined {
   const explicit = routeCapability(method, p, url);
@@ -4996,6 +5001,14 @@ export class Gateway {
         const { project } = await store.ensureOrganizationCoordinatorProject(organizationId);
         await this.wikiForTaskStart(project, callerIdentity.humanSubject?.userId);
         const images = Array.isArray(b.images) ? b.images : undefined, files = Array.isArray(b.files) ? b.files : undefined;
+        // An Ask about files (Files' Ask about this…) reads them as its person may: always a task of their own, never the CEO,
+        // whose wider authority could answer what the files' share does not let them see.
+        let projectFiles: ProjectFileRef[] | undefined;
+        try { projectFiles = await this.resolveProjectFiles(req, b.projectFiles, organizationId); }
+        catch (error) {
+          if (error instanceof ProjectFileRefsError) return this.json(res, error.message.startsWith('Nothing you can read') ? 404 : 400, { error: error.message });
+          throw error;
+        }
         // Watching starts before the question is sent, so only a reply to it counts.
         const replies = waitMs > 0 ? await this.watchReplies(organizationId) : undefined;
         // Only a quick task's reply is the answer: a CEO may be mid-turn on another
@@ -5005,13 +5018,13 @@ export class Gateway {
           return this.json(res, 200, { ...asked, ...extra, ...(reply ? { reply } : {}) });
         };
         try {
-          if (askTarget(await store.getSettings(`organization:${organizationId}`, ASK_SETTINGS)) === 'ceo') {
+          if (!projectFiles && askTarget(await store.getSettings(`organization:${organizationId}`, ASK_SETTINGS)) === 'ceo') {
             const ceo = await this.askCeo(token, callerIdentity, project.id, prompt, images, files);
             // Someone the CEO holds more than asks a quick task of their own instead.
             if (ceo) return await answer(ceo, { project, ceo: true });
           }
           const task = await api.createTask(token, { projectId: project.id, workflow: 'software-dev', prompt, ownAuthority: true,
-            ...(images ? { images } : {}), ...(files ? { files } : {}),
+            ...(images ? { images } : {}), ...(files ? { files } : {}), ...(projectFiles ? { projectFiles } : {}),
             params: { computer: { provider: NO_COMPUTER } } }, receivedAt);
           return await answer(task, { project });
         } finally { replies?.close(); }
@@ -6995,7 +7008,7 @@ export class Gateway {
         res.setHeader('cache-control', 'private, no-store');
         return this.json(res, 200, { checkedAt, results });
       }
-      const projectFiles = p.match(/^\/api\/projects\/([^/]+)\/files(\/raw|\/views|\/manifest)?$/);
+      const projectFiles = p.match(/^\/api\/projects\/([^/]+)\/files(\/raw|\/read|\/views|\/manifest)?$/);
       if (projectFiles && (method === 'GET' || method === 'HEAD')) {
         const projectId = projectFiles[1]!;
         if (projectFiles[2] === '/views') {
@@ -7010,7 +7023,7 @@ export class Gateway {
         }
         // Someone holding only shares: those files and folders, nothing else (wiki features/project-files § Sharing).
         const shared = await this.filesAccess(session.apiToken, projectId, req);
-        if (shared.roots) return this.serveFilesThroughShares(req, res, url, projectId, shared.roots, projectFiles[2] as '/raw' | '/manifest' | undefined,
+        if (shared.roots) return this.serveFilesThroughShares(req, res, url, projectId, shared.roots, projectFiles[2] as '/raw' | '/read' | '/manifest' | undefined,
           this.filesCaller(session, callerIdentity, req));
         const data = (await this.authz.check(session.apiToken, 'project:settings:read', { projectId })).ok;
         let relative = url.searchParams.get('path') ?? '';
@@ -7038,6 +7051,7 @@ export class Gateway {
             res.setHeader('cache-control', 'private, no-cache');
             return this.json(res, 200, await this.projectFiles().manifest(projectId, relative, { data, view }));
           }
+          if (projectFiles[2] === '/read') return await this.sendFilesRead(res, url, projectId, relative, { data, view });
           if (isDerivedVariant(url)) return await this.sendDerived(req, res, url, projectId, relative, { data, view });
           return await this.projectFiles().open(projectId, relative, { data, view },
             (file) => this.sendProjectFile(req, res, file, url.searchParams.has('download')));
@@ -7047,6 +7061,26 @@ export class Gateway {
           return this.json(res, error instanceof FileNotFoundError ? 404 : error instanceof FileAccessError ? 403
             : error instanceof ManifestTooLargeError ? 413 : /project not found/.test(message) ? 404 : 502, { error: message });
         }
+      }
+      // Automations watching folders (wiki features/project-files § Automations): Files' marks and their tooltips.
+      const filesAutomations = p.match(/^\/api\/projects\/([^/]+)\/files\/automations$/);
+      if (filesAutomations && method === 'GET') {
+        const projectId = filesAutomations[1]!;
+        if (!(await store.getProject(projectId))) return this.json(res, 404, { error: 'project not found' });
+        const service = this.filesActivity();
+        const caller = this.filesCaller(session, callerIdentity, req);
+        const access = await caller.access(projectId);
+        const automations = [];
+        for (const automation of await api.fileAutomations(session.apiToken, projectId)) {
+          const located = automation.folder ? await service.locate(projectId, automation.folder).catch(() => undefined) : undefined;
+          // A folder above every place (the project's top level) is the project's Files; one inside a place is read as Files reads it.
+          const readable = located ? await service.readable(caller, projectId, located.info, located.inside) : access.read && !access.roots;
+          if (readable) automations.push(automation);
+        }
+        res.setHeader('cache-control', 'private, no-cache');
+        // Whether Automate… is offered: an automation is a task of the project, so it takes task:create there.
+        const mayAutomate = (await this.authz.check(session.apiToken, 'task:create', { projectId })).ok;
+        return this.json(res, 200, { automations, mayAutomate });
       }
       // Files' activity, opened files, Recent and bookmarks (wiki planned/files-drive D2, D7, D8; features/project-files).
       const filesLog = p.match(/^\/api\/(projects|organizations)\/([^/]+)\/files\/(activity|opens|recent)$/);
@@ -7385,6 +7419,18 @@ export class Gateway {
         }
         if (method === 'POST') {
           const b = await this.body(req);
+          // Files the task is about, read as its caller may (wiki features/project-files § Ask and tasks on files).
+          const given = b.projectFiles ?? b.params?.projectFiles;
+          if (given !== undefined) {
+            try {
+              const projectFiles = await this.resolveProjectFiles(req, given, (await store.getProject(projectId))?.organizationId);
+              if (b.params && typeof b.params === 'object') delete b.params.projectFiles;
+              if (projectFiles) b.projectFiles = projectFiles; else delete b.projectFiles;
+            } catch (error) {
+              if (error instanceof ProjectFileRefsError) return this.json(res, error.message.startsWith('Nothing you can read') ? 404 : 400, { error: error.message });
+              throw error;
+            }
+          }
           const project = (await store.getProject(projectId));
           if (project) await this.wikiForTaskStart(project, callerIdentity.humanSubject?.userId);
           const task = await api.createTask(token, { projectId, ...b }, receivedAt);
@@ -14181,6 +14227,12 @@ export class Gateway {
     return answer;
   }
 
+  /** Whether a task's agent fenced away from a project reaches shares there through its task's attached files. */
+  private async attachedShares(token: string, projectId: string): Promise<boolean> {
+    const principal = await this.authz.principal(token);
+    return principal?.kind === 'task-agent' && (await fileShareRoots(this.authz, principal, projectId)).length > 0;
+  }
+
   private filesVersionsService?: FilesVersions;
   /** Files' Versions and Trash (wiki planned/files-drive D3, D4). */
   private filesVersions(): FilesVersions {
@@ -14311,7 +14363,7 @@ export class Gateway {
    * id is not given.
    */
   private async serveFilesThroughShares(req: http.IncomingMessage, res: http.ServerResponse, url: URL, projectId: string, roots: ShareRoot[],
-    kind: '/raw' | '/manifest' | undefined, caller: FilesCaller): Promise<void> {
+    kind: '/raw' | '/read' | '/manifest' | undefined, caller: FilesCaller): Promise<void> {
     const view = this.sharedFilesView(url);
     if ('error' in view) return this.json(res, view.status, { error: view.error });
     let segments: string[];
@@ -14339,6 +14391,8 @@ export class Gateway {
         res.setHeader('cache-control', 'private, no-cache');
         return this.json(res, 200, await this.projectFiles().manifest(projectId, relative, { data, view }));
       }
+      // A data resource's id is not given through shares (as GET files leaves it out).
+      if (kind === '/read') return await this.sendFilesRead(res, url, projectId, relative, { data, view }, true);
       if (isDerivedVariant(url)) return await this.sendDerived(req, res, url, projectId, relative, { data, view });
       return await this.projectFiles().open(projectId, relative, { data, view }, (file) => this.sendProjectFile(req, res, file, url.searchParams.has('download')));
     } catch (error) {
@@ -14504,7 +14558,7 @@ export class Gateway {
   private readonly fileUploads = new Map<string, { file: string; projectId: string; principal: string; size: number; timer: NodeJS.Timeout }>();
 
   /** `POST …/files/uploads`: the request body, streamed to a file on this host. */
-  private async stageFileUpload(req: http.IncomingMessage, projectId: string, token: string, as?: string): Promise<{ upload: string; size: number }> {
+  private async stageFileUpload(req: AsyncIterable<Uint8Array>, projectId: string, token: string, as?: string): Promise<{ upload: string; size: number }> {
     const principal = as ?? (await this.deps.tokens.verify(token))?.principal ?? '';
     const own = [...this.fileUploads.values()].filter((upload) => upload.principal === principal);
     if (own.length >= CHANGE_LIMITS.files || own.reduce((sum, upload) => sum + upload.size, 0) > CHANGE_LIMITS.bytes)
@@ -14757,6 +14811,58 @@ export class Gateway {
       },
       used: async (upload) => { await this.deps.resources?.usedUpload(upload); },
     });
+  }
+
+  /** `GET /api/projects/:id/files/read`: Files as JSON for agents (wiki features/project-files § Ask and tasks on files), read as `read` lets the caller. */
+  private async sendFilesRead(res: http.ServerResponse, url: URL, projectId: string, relative: string, read: FileReadOptions, shared = false): Promise<void> {
+    let query: FilesReadQuery;
+    try { query = filesReadQuery(url.searchParams); } catch (error) { return this.json(res, 400, { error: error instanceof Error ? error.message : String(error) }); }
+    res.setHeader('cache-control', 'private, no-store');
+    try {
+      return this.json(res, 200, await (this.filesReadService ??= new FilesRead({ store: this.deps.store, files: this.projectFiles() }))
+        .read(projectId, relative, read, query, { shared }));
+    }
+    catch (error) {
+      if (!(error instanceof FilesReadError)) throw error;
+      return this.json(res, 400, { error: error.message });
+    }
+  }
+  private filesReadService?: FilesRead;
+
+  /**
+   * A request's file references, checked for its caller (wiki features/project-files
+   * § Ask and tasks on files): each must be a file or folder they can read — a
+   * member's, or inside a share of theirs — else 404 naming only what they gave.
+   * Filled in: its kind, place and version (a data resource's id and version only
+   * for members, as Files shows them).
+   */
+  private async resolveProjectFiles(req: http.IncomingMessage, value: unknown, organizationId: string | undefined): Promise<ProjectFileRef[] | undefined> {
+    const refs = parseProjectFileRefs(value);
+    if (!refs) return undefined;
+    const resolved: ProjectFileRef[] = [];
+    for (const ref of refs) {
+      const missing = new ProjectFileRefsError(`Nothing you can read at “${ref.path || '/'}”`);
+      // The caller as that project's Files would see them (a person's session is minted per organization: a share elsewhere is theirs too).
+      const token = (await this.auth(req, ref.projectId).catch(() => undefined))?.apiToken;
+      if (!token) throw missing;
+      const access = await this.filesAccess(token, ref.projectId);
+      if (!access.read || (access.roots && !shareReads(access.roots, splitPath(ref.path)))) throw missing;
+      const data = access.roots ? shareReadsData(access.roots, splitPath(ref.path)) : access.data;
+      let node: FileNode;
+      try { node = await this.projectFiles().stat(ref.projectId, ref.path, { data, view: { kind: 'default' } }); }
+      catch (error) {
+        if (error instanceof FileNotFoundError || error instanceof FileAccessError || /project not found/.test(String((error as Error)?.message))) throw missing;
+        throw error;
+      }
+      // A task's agent is bound to its organization: it could not read another organization's files (fileShareRoots).
+      if ((await this.deps.store.projectOrganizationAsync(ref.projectId)) !== organizationId)
+        throw new ProjectFileRefsError(`“${ref.path || '/'}” is in another organization: an agent here can't read it. Ask or start the task there.`);
+      const source = node.source;
+      const place = source.kind === 'repository' ? { place: source.name, version: source.commit }
+        : source.kind === 'data' && !access.roots ? { place: source.id, ...(source.revisionId ? { version: source.revisionId } : {}) } : {};
+      resolved.push({ projectId: ref.projectId, path: ref.path, kind: node.kind === 'directory' ? 'folder' : 'file', ...place });
+    }
+    return resolved;
   }
 
   /** `GET /api/projects/:id/files/raw`: one file's bytes, in a single byte
@@ -15496,8 +15602,13 @@ export class Gateway {
     );
     // Someone holding only shares in this project uses the Files routes members use, each deciding per path
     // (wiki features/project-files § Sharing): the permission engine's `file-share` rule, asked only after the capability failed.
-    const sharedAllowed = !checked.ok && required === 'repository:read' && checked.missing === 'repository:read' && !!scope.projectId
-      && SHARED_FILES_ROUTE.test(p) && (await this.filesAccess(token, scope.projectId, decisionRequest)).read;
+    // A token fenced away from the project (scoped to other projects) is asked only of the shares themselves: a task's agent
+    // reaches its person's shares where its task's files are attached (`fileShareRoots`, which keeps every other fence,
+    // its organization's included) — never through the capability check, which a fence alone decides here.
+    const sharedRoute = !checked.ok && required === 'repository:read' && !!scope.projectId && SHARED_FILES_ROUTE.test(p);
+    const sharedAllowed = sharedRoute && (checked.missing === 'repository:read'
+      ? (await this.filesAccess(token, scope.projectId!, decisionRequest)).read
+      : !checked.missing && await this.attachedShares(token, scope.projectId!));
     return { required, scope, checked, allowed: checked.ok || collectionAllowed || organizationCollectionAllowed || sharedAllowed, ...(sharedAllowed ? { shared: true } : {}) };
   }
 

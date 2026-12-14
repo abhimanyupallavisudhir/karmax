@@ -156,6 +156,7 @@ import { ATTENTION_TABLES, ATTENTION_TABLE_NAMES } from './attention.js';
 import { FILE_ACTIVITY_TABLES, FILE_ACTIVITY_TABLE_NAMES, deletePlaceFileRows, insertFileActivity } from './file-activity.js';
 import { FILE_SHARE_TABLE_NAMES, migrateFileShares } from './file-shares.js';
 import { DERIVE_TABLES, deleteOrganizationDerivatives } from './derivatives.js';
+import { FILE_EVENT_TABLES, FILE_EVENT_TABLE_NAMES } from './file-events.js';
 import { FILE_TRASH_TABLES, FILE_TRASH_TABLE_NAMES, deletePlaceTrashRows, leaveTrash } from './file-trash.js';
 import { deletePlaceSearchRows, deleteProjectSearchRows, migrateFileSearch, migrateTextQueue } from './file-search.js';
 import { FILE_UPLOAD_TABLES, deleteProjectFileUploads } from './file-uploads.js';
@@ -1641,6 +1642,8 @@ export class Store {
     await this.db.exec(DERIVE_TABLES);
     // Search's texts on that queue, one queue for every extractor (C5b; down: revertTextQueue, which recreates file_text_jobs).
     await migrateTextQueue(this.db);
+    // Versions that added files, waiting to be told as file.added events (wiki planned/files-drive Automations; down: FILE_EVENT_DOWN).
+    await this.db.exec(FILE_EVENT_TABLES);
     // What upload-only links let in, a day (their rate limits; wiki features/project-files § Sharing; down: LINK_UPLOAD_DOWN).
     await this.db.exec(LINK_UPLOAD_TABLES);
     // Operational metrics (src/store/metrics.ts): rollups derived from events and usage.
@@ -2625,7 +2628,7 @@ export class Store {
       (await deleteRows(this.db, 'task_status_seen', 'taskId', taskIds));
       (await deleteRows(this.db, 'task_bookmarks', 'taskId', taskIds));
       for (const table of FILE_ACTIVITY_TABLE_NAMES) (await this.db.prepare(`DELETE FROM ${table} WHERE projectId=?`).run(id));
-      for (const table of [...FILE_SHARE_TABLE_NAMES, ...FILE_TRASH_TABLE_NAMES]) (await this.db.prepare(`DELETE FROM ${table} WHERE projectId=?`).run(id));
+      for (const table of [...FILE_SHARE_TABLE_NAMES, ...FILE_TRASH_TABLE_NAMES, ...FILE_EVENT_TABLE_NAMES]) (await this.db.prepare(`DELETE FROM ${table} WHERE projectId=?`).run(id));
       await deleteProjectFileUploads(this.db, id);
       await deleteProjectLinkUploads(this.db, id);
       await deleteProjectSearchRows(this.db, [id]);
@@ -3626,7 +3629,7 @@ export class Store {
       (await deleteRows(this.db, 'task_status_seen', 'taskId', taskIds));
       (await deleteRows(this.db, 'task_bookmarks', 'taskId', taskIds));
       for (const table of FILE_ACTIVITY_TABLE_NAMES) (await deleteRows(this.db, table, 'projectId', projectIds));
-      for (const table of [...FILE_SHARE_TABLE_NAMES, ...FILE_TRASH_TABLE_NAMES]) (await deleteRows(this.db, table, 'projectId', projectIds));
+      for (const table of [...FILE_SHARE_TABLE_NAMES, ...FILE_TRASH_TABLE_NAMES, ...FILE_EVENT_TABLE_NAMES]) (await deleteRows(this.db, table, 'projectId', projectIds));
       for (const projectId of projectIds) { await deleteProjectFileUploads(this.db, projectId); await deleteProjectLinkUploads(this.db, projectId); }
       await deleteProjectSearchRows(this.db, projectIds);
       // Its derived files' records; their objects are then unreferenced, and the reconciliation removes them.
@@ -12301,6 +12304,31 @@ export class Store {
       }
       return { event: projectEventFromRow(row), created };
     });
+  }
+
+  /**
+   * Record events whose key names one occurrence for good (a file added in a
+   * version: src/domain/file-events.ts): each new key is one event, and one
+   * recorded before is left as it is — not counted, not offered again. Many
+   * at once, in multi-row inserts. Answers the events that are new.
+   */
+  async recordProjectEventsOnce(inputs: readonly ProjectEventRecord[]): Promise<ProjectEvent[]> {
+    const created: ProjectEvent[] = [];
+    for (let start = 0; start < inputs.length; start += 400) {
+      const slice = inputs.slice(start, start + 400);
+      const params: unknown[] = [];
+      for (const input of slice) {
+        const receivedAt = input.receivedAt ?? Date.now();
+        params.push(newId('pev'), input.organizationId, input.projectId, input.source, input.type, input.key, input.subject ?? null, input.occurredAt,
+          receivedAt, JSON.stringify(input.payload), input.origin, input.hops, 1, receivedAt, input.actsAs ?? null);
+      }
+      const rows = await this.db.transaction(() => this.db.prepare(`INSERT INTO project_events
+        (id, organizationId, projectId, source, type, eventKey, subject, occurredAt, receivedAt, payload, origin, hops, count, lastSeenAt, actsAs)
+        VALUES ${slice.map(() => '(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').join(', ')}
+        ON CONFLICT (projectId, source, eventKey) DO NOTHING RETURNING *`).all(...params));
+      created.push(...rows.map(projectEventFromRow));
+    }
+    return created;
   }
 
   async getProjectEvent(id: string): Promise<ProjectEvent | undefined> {
