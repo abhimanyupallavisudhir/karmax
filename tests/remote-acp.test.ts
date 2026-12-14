@@ -7,7 +7,8 @@ import { PassThrough } from 'node:stream';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AcpAdapter } from '../src/agent/acp.js';
 import { remoteControlBridge, type ControlFrame } from '../src/agent/control-bridge.js';
-import { hostAcpSessionFile, multiplexAcpChannel, validAcpExport } from '../src/agent/remote-acp.js';
+import { multiplexAcpChannel, validAcpExport } from '../src/agent/remote-acp.js';
+import { readSessionCopy } from './helpers/session-copies.js';
 import { ANTIGRAVITY_VERSION, KIMI_CODE_PACKAGE, OPENCODE_PACKAGE, OPENCODE_VERSION } from '../src/agent/acp-packages.js';
 import { OPENCODE_REMOTE_REFRESH_SENTINEL, isControlPlaneAuth, prewarmRemoteAgentHome, remoteAgentCommand, remoteAgentEnv,
   remoteAuthProjection } from '../src/agent/remote-process.js';
@@ -127,6 +128,9 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
     if (text.includes('STUB_QUOTA')) { send({ id: msg.id, error: { code: -32603, message: 'Internal error: You have reached your specified workspace API usage limits.' } }); return; }
     const session = load(id);
     session.messages.push({ role: 'user', text: text.slice(0, 200) }, { role: 'assistant', text: 'done' });
+    // A session of that many MB, like pramana#231's (274 MB).
+    const big = /STUB_BIG:(\d+)/.exec(text);
+    if (big) session.messages.push({ info: { id: 'msg_big', role: 'assistant' }, text: 'x'.repeat(Number(big[1]) * 1024 * 1024) });
     save(session);
     record({ prompt: Buffer.byteLength(text), head: text.slice(0, 80) });
     const control = (sessions.get(id) || []).find((s) => s.name === 'karmax_control');
@@ -345,7 +349,7 @@ describe('remote OpenCode (ACP in a cloud sandbox)', () => {
     expect(reviews).toEqual([expect.objectContaining({ summary: 'Remote review summary' })]);
     expect(mcp.refused).toMatchObject({ isError: true, content: [{ text: expect.stringContaining('unauthorized') }] });
     // The session is kept on the host and the sandbox knows it holds that copy.
-    const stored = fs.readFileSync(hostAcpSessionFile('opencode', session));
+    const stored = readSessionCopy('opencode', session)!;
     expect(validAcpExport(stored, session)).toBe(true);
     expect(JSON.parse(stored.toString()).messages).toHaveLength(2);
     const digest = path.join(world.handle.root, '.karmax-injection/agent/opencode/api/karmax-sessions', `${session}.sha256`);
@@ -354,6 +358,55 @@ describe('remote OpenCode (ACP in a cloud sandbox)', () => {
     expect(fs.readdirSync(path.join(world.handle.root, '.karmax-injection/agent/opencode/api/karmax-turn'))).toEqual([]);
     expect(fs.readdirSync(path.join(world.handle.root, '.karmax-injection/work-env'))).toEqual([]);
   }, 60_000);
+
+  it('keeps a large session (pramana#231) by streaming it: saved, resumed and restored without the host ever parsing it', async () => {
+    setup();
+    const first = sandbox('large');
+    const { session } = await turn(first, { text: 'STUB_BIG:96' });
+    const stored = readSessionCopy('opencode', session)!;
+    expect(stored.length).toBeGreaterThan(96 * 1024 * 1024);
+    expect(validAcpExport(stored, session)).toBe(true);
+    // The sandbox claims the copy the host holds; its export file is gone.
+    const digest = path.join(first.handle.root, '.karmax-injection/agent/opencode/api/karmax-sessions', `${session}.sha256`);
+    expect(fs.readFileSync(digest, 'utf8')).toBe(crypto.createHash('sha256').update(stored).digest('hex'));
+    expect(fs.readdirSync(path.join(first.handle.root, '.karmax-injection/agent/opencode/api/karmax-export'))).toEqual([]);
+
+    // Turn start and end in the same sandbox, then a restore into one that
+    // lost it: nothing in this process parses anything of the session's size.
+    const parse = vi.spyOn(JSON, 'parse');
+    try {
+      await turn(first, { session, text: 'and again' });
+      expect(records(first.handle.root).filter((r) => r.imported)).toEqual([]);
+      const restored = sandbox('restored-large');
+      await turn(restored, { session, text: 'after a restore' });
+      expect(records(restored.handle.root)).toEqual(expect.arrayContaining([expect.objectContaining({ imported: session, messages: 5 })]));
+      // A fork from its latest point, into another world: imported by streaming, forked there.
+      const other = sandbox('fork-large');
+      const forked = await turn(other, { session, fork: true, text: 'a forked agent' });
+      expect(forked.session).not.toBe(session);
+      expect(records(other.handle.root).find((r) => r.forked)).toMatchObject({ from: session, messages: 7 });
+    } finally { parse.mockRestore(); }
+    expect((parse.mock.calls as unknown[][]).filter(([text]) => String(text).length > 1024 * 1024)).toEqual([]);
+    expect(JSON.parse(readSessionCopy('opencode', session)!.toString()).messages).toHaveLength(7);
+  }, 240_000);
+
+  it('over the limit, keeps the turn and the last copy, and says the memory stays on the computer', async () => {
+    setup();
+    const world = sandbox('over');
+    const { session } = await turn(world);
+    const before = readSessionCopy('opencode', session)!;
+    process.env.KARMAX_SESSION_LIMIT_BYTES = String(1024 * 1024);
+    const activities: any[] = [];
+    const { result } = await turn(world, { session, text: 'STUB_BIG:2', activities });
+    expect(result.termination).toEqual({ kind: 'success', status: 'end_turn' });
+    expect(readSessionCopy('opencode', session)).toEqual(before);
+    const notice = activities.find((a) => a.id === 'acp-session-export');
+    expect(notice).toMatchObject({ kind: 'status', phase: 'completed', compact: true, suggest: 'long-running',
+      title: 'Agent\u2019s memory not backed up: 2 MB, over 1 MB' });
+    expect(notice.detail).toMatch(/^The agent\u2019s memory \(its session\) is on the computer it works on, and its next turns continue it there\. If that computer were lost .* the agent would resume from its backup of \d{4}-\d\d-\d\d \d\d:\d\d UTC and forget what came after\. Long-running keeps it small/);
+    // Nothing of the refused export is left in the sandbox.
+    expect(fs.readdirSync(path.join(world.handle.root, '.karmax-injection/agent/opencode/api/karmax-export'))).toEqual([]);
+  }, 120_000);
 
   it('resumes the same session in a sandbox that lost it, and forks it into another world', async () => {
     setup();
@@ -372,13 +425,13 @@ describe('remote OpenCode (ACP in a cloud sandbox)', () => {
       expect.objectContaining({ imported: session, messages: 4 }),
       expect.objectContaining({ resumed: session, messages: 4 }),
     ]));
-    expect(JSON.parse(fs.readFileSync(hostAcpSessionFile('opencode', session), 'utf8')).messages).toHaveLength(6);
+    expect(JSON.parse(readSessionCopy('opencode', session)!.toString()).messages).toHaveLength(6);
 
     const other = sandbox('fork');
     const forked = await turn(other, { session, fork: true, text: 'a forked agent' });
     expect(forked.session).not.toBe(session);
     expect(records(other.handle.root).find((r) => r.forked)).toMatchObject({ from: session, messages: 6 });
-    expect(fs.existsSync(hostAcpSessionFile('opencode', forked.session))).toBe(true);
+    expect(!!readSessionCopy('opencode', forked.session)).toBe(true);
   }, 90_000);
 
   it('continues in a new session with the whole conversation when no copy of the session exists', async () => {

@@ -4,7 +4,8 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { FreehandAdapter } from '../src/agent/freehand.js';
-import { hostAcpSessionFile, validAcpExport } from '../src/agent/remote-acp.js';
+import { validAcpExport } from '../src/agent/remote-acp.js';
+import { readSessionCopy } from './helpers/session-copies.js';
 import { prepareConnections } from '../src/mcp/connections/runtime.js';
 import { E2BWorldProvider } from '../src/world/e2b.js';
 import { DaytonaWorldProvider } from '../src/world/daytona.js';
@@ -114,7 +115,7 @@ describe.each(worlds)('Freehand in a live $name world', ({ name, enabled, create
     expect(result.usage?.outputTokens).toBeGreaterThan(0);
     expect(result.context?.tokens).toBeGreaterThan(1000);
     expect(activities.some((activity) => activity.title === 'karmax_control · create_review_info')).toBe(true);
-    expect(validAcpExport(fs.readFileSync(hostAcpSessionFile('freehand', session)), session, 'freehand')).toBe(true);
+    expect(validAcpExport(readSessionCopy('freehand', session)!, session, 'freehand')).toBe(true);
   }, 900_000);
 
   it.skipIf(!live)('continues the same session after the world lost it', async () => {

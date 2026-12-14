@@ -6259,3 +6259,10 @@ a.att-ex:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; 
 .auto-approvals .aa-row .aa-what { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .auto-approvals .aa-row.revoked .aa-what { text-decoration: line-through; color: var(--ink-3); }
 .az-route { font-size: var(--fs-12); color: var(--ink-3); }
+
+/* A one-line notice (a session not backed up): its tooltip and suggested step inline. */
+.agent-activity.compact .activity-head { align-items: center; gap: 6px; }
+.agent-activity.compact .info-dot { margin: 0; }
+.agent-activity.compact .btn.sm { padding: 1px 8px; font-size: var(--fs-11); }
+.agent-activity.compact .activity-title { flex: 0 1 auto; white-space: normal; overflow: visible; text-overflow: clip; }
+.agent-activity.compact .activity-head > :is(.info-dot, .btn) { flex: none; }

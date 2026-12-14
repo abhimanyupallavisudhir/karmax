@@ -3,7 +3,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { AcpAdapter } from '../src/agent/acp.js';
-import { hostAcpSessionFile, validAcpExport } from '../src/agent/remote-acp.js';
+import { validAcpExport } from '../src/agent/remote-acp.js';
+import { readSessionCopy } from './helpers/session-copies.js';
 import { prewarmRemoteAgentHome } from '../src/agent/remote-process.js';
 import { prepareConnections } from '../src/mcp/connections/runtime.js';
 import { DaytonaWorldProvider } from '../src/world/daytona.js';
@@ -103,7 +104,7 @@ describe.each(providers)('OpenCode in a live $name world', ({ name, enabled, cre
     expect(reviews.map((review) => review.caption)).toContain(marker);
     expect(result.output).toMatch(/DONE/);
     // The session is on the host for a retry or a restored world.
-    const stored = fs.readFileSync(hostAcpSessionFile('opencode', session));
+    const stored = readSessionCopy('opencode', session)!;
     expect(validAcpExport(stored, session)).toBe(true);
     expect(activities.filter((activity) => activity.id === 'acp-session-export')).toEqual([]);
   }, 900_000);

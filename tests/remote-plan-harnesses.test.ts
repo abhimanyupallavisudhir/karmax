@@ -5,7 +5,8 @@ import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { AcpAdapter } from '../src/agent/acp.js';
-import { hostAcpSessionFile, validAcpExport } from '../src/agent/remote-acp.js';
+import { validAcpExport } from '../src/agent/remote-acp.js';
+import { readSessionCopy } from './helpers/session-copies.js';
 import { remoteAcpHomeRelative } from '../src/agent/remote-process.js';
 import { ANTIGRAVITY_VERSION } from '../src/agent/acp-packages.js';
 import { SDK_CONTROL_TOOL_NAMES } from '../src/agent/tools.js';
@@ -147,7 +148,7 @@ describe('remote Kimi Code (the Kimi Code plan’s own CLI)', () => {
     // The model ran on the renewed token.
     expect(kimi.modelCalls.at(-1).messages.length).toBeGreaterThan(0);
     // The session's files are on the host.
-    const stored = fs.readFileSync(hostAcpSessionFile('kimi', session));
+    const stored = readSessionCopy('kimi', session)!;
     expect(validAcpExport(stored, session, 'kimi')).toBe(true);
 
     // A new sandbox (a restored world, a retry elsewhere) continues the same session.
@@ -164,7 +165,7 @@ describe('remote Kimi Code (the Kimi Code plan’s own CLI)', () => {
     expect(forked.session).not.toBe(session);
     const forkedCall = kimi.modelCalls.at(-1);
     expect(userTexts(forkedCall)).toMatch(/first prompt[\s\S]*second prompt[\s\S]*forked prompt/);
-    expect(validAcpExport(fs.readFileSync(hostAcpSessionFile('kimi', forked.session)), forked.session, 'kimi')).toBe(true);
+    expect(validAcpExport(readSessionCopy('kimi', forked.session)!, forked.session, 'kimi')).toBe(true);
   }, 240_000);
 
   it('lists a Kimi Code login’s models as Kimi Code reports them, leaving no session behind', async () => {
@@ -265,7 +266,7 @@ describe('remote Antigravity (Google’s agy CLI)', () => {
     // Its own files stayed in its home: nothing in the world's user home.
     const remoteHome = path.join(first.handle.root, remoteAcpHomeRelative('antigravity'));
     expect(fs.existsSync(path.join(remoteHome, 'gemini', 'antigravity-cli', 'conversations', `${session}.db`))).toBe(true);
-    expect(validAcpExport(fs.readFileSync(hostAcpSessionFile('antigravity', session)), session, 'antigravity')).toBe(true);
+    expect(validAcpExport(readSessionCopy('antigravity', session)!, session, 'antigravity')).toBe(true);
 
     const second = preinstall(sandbox('second'));
     const resumed = await turn(second, 'antigravity', { resolvedAuth: auth, session, text: 'second prompt' });
