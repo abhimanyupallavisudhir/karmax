@@ -127,9 +127,9 @@ import { FileImports, ImportRefusal, type ImportAccounts, type ImportCaller } fr
 import { connectionProvider } from '../domain/file-imports.js';
 import { checkOfflinePins, OFFLINE_CHECK_MAX } from '../world/offline-files.js';
 import { filesTopLevelData } from '../world/data-disk.js';
-import { FileAccessError, FileNotFoundError, ManifestTooLargeError, ProjectFiles, entryContent, projectRepositoryCredential, splitPath, topLevelOpen, type FileNode, type FileReadOptions, type FileView, type OpenedFile } from '../world/project-files.js';
+import { FileAccessError, FileNotFoundError, ManifestTooLargeError, ProjectFiles, entryContent, listingPageOf, pageListing, projectRepositoryCredential, splitPath, topLevelOpen, type FileNode, type FileReadOptions, type FileView, type OpenedFile } from '../world/project-files.js';
 import { attemptKey, filesViewOpens, linkedTaskView, listTaskBranchViews, projectTaskByKey, taskBranchView, taskViewLabel } from '../platform/task-branch-views.js';
-import { CHANGE_LIMITS, FileConflictError, LARGE_FILES_IN_DATA, RESUMABLE_UNAVAILABLE, ProjectFileChanges, StorageQuotaError, type FileChange, type FileKeeping, type OfflineEditOrigin } from '../world/project-file-changes.js';
+import { CHANGE_LIMITS, FileConflictError, LARGE_FILES_IN_DATA, RESUMABLE_UNAVAILABLE, ProjectFileChanges, StorageQuotaError, type FileChange, type FileChangeVia, type FileKeeping, type OfflineEditOrigin } from '../world/project-file-changes.js';
 import { ResumableUploads, UploadError } from '../world/resumable-uploads.js';
 import { LinkUploads, linkActor } from './link-uploads.js';
 import { TUS_OPTIONS, UPLOAD_STALL_MS, parseUploadMetadata, tusAnswer, uploadLength, uploadMetadataHeader } from './tus.js';
@@ -6950,7 +6950,8 @@ export class Gateway {
           const applyOptions = shared ? { data: true, mayCommit: (branch: string) => sharedWrite(`merge-into:${branch}`), mayKeep: () => sharedWrite('project:settings:write') } : {
             data, mayCommit: async (branch: string) => (await this.authz.check(session.apiToken, `merge-into:${branch}`, { projectId })).ok,
             mayKeep: async () => (await this.authz.check(session.apiToken, 'project:settings:write', { projectId })).ok };
-          const via = origin ? 'offline' as const : 'files' as const;
+          // `via: sync`: a sync client (the desktop apps' sync engine, WebDAV); only that is taken from the body.
+          const via: FileChangeVia = origin ? 'offline' : body.via === 'sync' ? 'sync' : 'files';
           const changer = this.fileChanges(() => actorPrincipal(callerIdentity.actor), via);
           const author = await this.commitAuthor(session);
           // Shares, links and bookmarks follow a move or rename, and end at a delete (wiki features/project-files § Sharing):
@@ -6962,7 +6963,7 @@ export class Gateway {
           try {
             result = origin
               ? await changer.applyOffline(projectId, view, changes[0] as Extract<FileChange, { op: 'write' }>, origin, author, applyOptions)
-              : await changer.apply(projectId, view, changes, author, applyOptions);
+              : await changer.apply(projectId, view, changes, author, { ...applyOptions, via });
           } catch (error) {
             if (hold) await releaseFileShares(store.db, projectId, hold, 'failed', Date.now())
               .catch((release) => console.error('[file share] releasing shares held for a change failed:', release instanceof Error ? release.message : release));
@@ -7050,8 +7051,10 @@ export class Gateway {
         }
         try {
           if (!projectFiles[2]) {
+            const page = listingPageOf(url.searchParams);
+            if ('error' in page) return this.json(res, 400, { error: page.error });
             res.setHeader('cache-control', 'private, no-cache');
-            const node = await this.projectFiles().stat(projectId, relative, { data, view });
+            const node = pageListing(await this.projectFiles().stat(projectId, relative, { data, view }), page);
             // A task's view names the attempt and branch it shows, as the picker does.
             const named = view.kind === 'task' && node.view?.kind === 'task' ? await this.taskViewName(view.taskId) : undefined;
             // Bookmarks (D8): whether this file or folder is one, which of a folder's entries are, and whether the caller may change that.
@@ -14107,7 +14110,7 @@ export class Gateway {
   }
 
   /** The project's data and secrets as the Files page changes them (FileKeeping). */
-  private fileKeeping(principal: () => string, via: 'files' | 'offline' = 'files'): FileKeeping | undefined {
+  private fileKeeping(principal: () => string, via: FileChangeVia = 'files'): FileKeeping | undefined {
     const resources = this.deps.resources, store = this.deps.store;
     if (!resources || !this.deps.broker) return undefined;
     return {
@@ -14117,12 +14120,17 @@ export class Gateway {
         if (!attachment) throw new FileNotFoundError('That data is gone.');
         // The file activity log's rows come with the version, in its transaction (wiki planned/files-drive D2).
         const actor = activityActor(principal());
-        const { revisionId } = await resources.changeFiles(id, ops.map((op): FileEdit => op.op !== 'write' ? op
+        const { revisionId, changes } = await resources.changeFiles(id, ops.map((op): FileEdit => op.op !== 'write' ? op
           : op.stored ? { op: 'write', path: op.path, stored: op.stored, ...(op.expect !== undefined ? { expect: op.expect } : {}) }
             : { op: 'write', path: op.path, source: () => fs.createReadStream(op.source), ...(op.expect !== undefined ? { expect: op.expect } : {}) }),
         { ...(actor ? { actor } : {}), via });
         await store.appendAudit({ principalId: principal(), action: 'resource:revision', scopeKey: `project:${attachment.projectId}`,
           detail: { resourceId: id, revisionId, via: 'files' } });
+        // What each written file is now (its content identity), for the caller to keep as the version it holds.
+        const written = new Set(ops.flatMap((op) => op.op === 'write' ? [op.path] : []));
+        const versions: Record<string, string> = {};
+        for (const change of changes) if (written.has(change.path) && change.contentId && change.op !== 'delete') versions[change.path] = change.contentId;
+        return { versions };
       },
       restore: (id, target, maxBytes) => resources.restoreCurrentOnHost(id, target, maxBytes),
       save: async (id, source, base) => {
@@ -14580,8 +14588,10 @@ export class Gateway {
     const data = shareReadsData(roots, segments);
     try {
       if (!kind) {
+        const page = listingPageOf(url.searchParams);
+        if ('error' in page) return this.json(res, 400, { error: page.error });
         res.setHeader('cache-control', 'private, no-cache');
-        const node = await this.projectFiles().stat(projectId, relative, { data, view });
+        const node = pageListing(await this.projectFiles().stat(projectId, relative, { data, view }), page);
         const place = (await this.filesActivity().locate(projectId, relative).catch(() => undefined))?.info;
         const placeWrites = node.source.kind !== 'data' || node.source.access === 'write';
         const writable = placeWrites && (node.kind === 'directory'
@@ -14658,12 +14668,12 @@ export class Gateway {
 
   /** Commits the Files page pushed, into the activity log from each one's own diff. */
   private async recordFilesCommits(projectId: string, commits: ReadonlyArray<{ repository: string; branch: string; commit: string }>,
-    actor: string | undefined, via: 'files' | 'offline'): Promise<void> {
+    actor: string | undefined, via: FileChangeVia): Promise<void> {
     if (!actor || !commits.length) return;
     await this.filesActivity().recordCommits(projectId, commits, actor, via);
   }
 
-  private fileChanges(principal = () => 'system', via: 'files' | 'offline' = 'files'): ProjectFileChanges {
+  private fileChanges(principal = () => 'system', via: FileChangeVia = 'files'): ProjectFileChanges {
     return new ProjectFileChanges({ files: this.projectFiles(), keeping: this.fileKeeping(principal, via),
       gitCredential: projectRepositoryCredential(this.deps.store, { hosted: this.deps.hosted, githubApp: this.deps.githubApp }),
       // Writing wakes a parked world (a person is at work in it); the idle sweep parks it again.
