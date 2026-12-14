@@ -12,6 +12,8 @@ import { clientAddress } from './client-address.js';
 import { publicFileLink, type FileLink } from './file-sharing.js';
 import { TUS_OPTIONS, UPLOAD_STALL_MS, parseUploadMetadata, tusAnswer, uploadLength } from './tus.js';
 
+export { LINK_UPLOAD_RESERVE_MS } from '../store/link-uploads.js';
+
 /**
  * Upload-only links' drop box (wiki features/project-files § Sharing;
  * planned/files-drive C3b): files of any size, in resumable parts (tus 1.0, as
@@ -29,11 +31,14 @@ import { TUS_OPTIONS, UPLOAD_STALL_MS, parseUploadMetadata, tusAnswer, uploadLen
  *   it got recorded (`file_link_uploads.savedAs`), so an answer lost on the way
  *   is answered again, not saved twice.
  * - Rate-limited per link and per address (`LINK_UPLOAD_LIMITS`): each file is
- *   let in while both are under their files and bytes (declared) for the
- *   window, so one file of any size can go, and after it the link waits.
+ *   let in while both are under their files and bytes for the window, so one
+ *   file of any size can go, and after it the link waits. The bytes are what
+ *   arrived: an upload holds what it declared only while it goes on
+ *   (LINK_UPLOAD_RESERVE_MS), so declaring a huge file and leaving it, or
+ *   giving it up, never holds the link.
  */
 
-/** A window's files and declared bytes, per link and per address (IPv6: its /64). Tests change them. */
+/** A window's files and bytes, per link and per address (IPv6: its /64). Tests change them. */
 export const LINK_UPLOAD_LIMITS = {
   link: { files: 10_000, bytes: 100 * 1024 ** 3, windowMs: 24 * 3_600_000 },
   client: { files: 1_000, bytes: 25 * 1024 ** 3, windowMs: 3_600_000 },
@@ -79,7 +84,7 @@ export interface LinkUploadDeps {
   /** The content identity of the file at `path` now, if any. */
   identity(link: FileLink, path: string): Promise<string | undefined>;
   /** Stage a one-request upload's body on this host. */
-  stage(req: http.IncomingMessage, link: FileLink, actor: string): Promise<{ file: string; size: number; drop(): void }>;
+  stage(body: AsyncIterable<Uint8Array>, link: FileLink, actor: string): Promise<{ file: string; size: number; drop(): void }>;
   /** After a file landed: the audit and Files' change notice. */
   landed(link: FileLink, actor: string, name: string, size: number): Promise<void>;
   /** A complete resumable upload written: its row and anchor go. */
@@ -109,7 +114,7 @@ export class LinkUploads {
     const { db } = this.deps.store;
     for (const [key, limits, what] of [[{ link: linkActor(link) }, LINK_UPLOAD_LIMITS.link, 'This link has taken as many files as it can'],
       [{ client }, LINK_UPLOAD_LIMITS.client, 'You’ve sent as many files as you can']] as Array<[LinkUploadKey, { files: number; bytes: number; windowMs: number }, string]>) {
-      const used = await linkUploadUsage(db, key, now - limits.windowMs);
+      const used = await linkUploadUsage(db, key, now - limits.windowMs, now);
       if (used.files < limits.files && used.bytes < limits.bytes) continue;
       const free = await linkUploadsFreeAt(db, key, now, limits.windowMs, limits);
       const seconds = Math.max(1, Math.ceil((free - now) / 1000));
@@ -171,7 +176,10 @@ export class LinkUploads {
         return answer(200, { 'upload-offset': String(upload.received), 'upload-length': String(upload.size), 'upload-expires': new Date(upload.expiresAt).toUTCString() });
       }
       if (method === 'DELETE') {
+        const open = await uploads.get(uploadId, actor, link.projectId);
         if (!(await uploads.terminate(uploadId, actor, link.projectId))) throw new Refusal(NO_UPLOAD, 404);
+        // Given up: only what arrived counts against the link from now on (an expired one counts nowhere: LINK_UPLOAD_KEEP_MS).
+        if (open) await setLinkUploadSize(this.deps.store.db, uploadId, open.received);
         return answer(204, {});
       }
       if (req.headers['tus-resumable'] !== '1.0.0') return answer(412, { 'tus-version': '1.0.0' });
@@ -252,26 +260,29 @@ export class LinkUploads {
       res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', ...headers });
       res.end(JSON.stringify(body));
     };
-    let staged: { file: string; size: number; drop(): void } | undefined;
+    let staged: { file: string; size: number; drop(): void } | undefined, record: string | undefined, arrived = 0;
     try {
       const link = await this.link(id);
       const name = dropName(url.searchParams.get('name') ?? '');
       if (!name) throw new Refusal('name must be a file name', 400);
       const now = Date.now(), client = await this.client(req), actor = linkActor(link);
       await this.admit(link, client, now);
-      const record = crypto.randomBytes(18).toString('base64url');
+      const row = record = crypto.randomBytes(18).toString('base64url');
       const declared = Number(req.headers['content-length']);
-      await insertLinkUpload(this.deps.store.db, { id: record, projectId: link.projectId, link: actor, client, size: Number.isSafeInteger(declared) && declared > 0 ? declared : 0, createdAt: now });
-      staged = await this.deps.stage(req, link, actor);
-      await setLinkUploadSize(this.deps.store.db, record, staged.size);
+      await insertLinkUpload(this.deps.store.db, { id: row, projectId: link.projectId, link: actor, client, size: Number.isSafeInteger(declared) && declared > 0 ? declared : 0, createdAt: now });
+      // Every byte read counts, however staging stops (cut off, too big, the disk).
+      staged = await this.deps.stage((async function* () { for await (const chunk of req) { arrived += (chunk as Buffer).length; yield chunk as Buffer; } })(), link, actor);
+      await setLinkUploadSize(this.deps.store.db, row, staged.size);
       const source = staged;
       const saved = await this.place(link, name, async (candidate) => {
         await this.deps.write(link, [link.path, candidate].filter(Boolean).join('/'), { file: source.file, size: source.size }, actor);
-        await recordLinkUploadSaved(this.deps.store.db, record, candidate);
+        await recordLinkUploadSaved(this.deps.store.db, row, candidate);
         await this.deps.landed(link, actor, candidate, source.size);
       });
       return json(200, { name: saved, size: staged.size });
     } catch (error) {
+      // Cut off or refused before it was all here: what arrived counts, not what it announced.
+      if (record && !staged) await setLinkUploadSize(this.deps.store.db, record, arrived).catch(() => undefined);
       const { status, message, headers } = this.reason(error);
       return json(status, { error: message }, headers);
     } finally { staged?.drop(); }

@@ -219,7 +219,12 @@ and address at their limits; when a refused one may try again 9.0 ms (6.7 ms) fo
 0.69 ms (0.14 ms); every read an index range scan, none on the table. Over HTTP: 10 KB through a link 218 ms in one request,
 429 ms as tus (create + the part that saves it) against 434 ms signed in (create + part + change); HEAD through a link 1.2 ms
 (the link read anew) against 1.7 ms signed in; 1 GiB in 64 MiB parts 18.7 s through a link, 17.8 s signed in (client and
-gateway in one process here, so both below B1b's ~90 MiB/s). Wiki `features/project-files` § Sharing.
+gateway in one process here, so both below B1b's ~90 MiB/s). Counting bytes that arrived rather than declared (task #1454,
+C3c), with 50,000 open resumable uploads beside them, 1,000 the hot link's
+([link-uploads-received-2026-12-14.json](link-uploads-received-2026-12-14.json), the store part alone): letting a file in 1.4 ms
+on PostgreSQL (0.20 ms SQLite), 9.2 ms (3.1 ms) for the link and address at their limits; a refusal's Retry-After for the hot
+link 30 ms (17 ms); the link's open uploads read by `principal`, each joined by id (PostgreSQL scans the 50,000 for that
+refusal-only read, as cheaper at that size). Wiki `features/project-files` § Sharing.
 
 ## Versions and Trash (files-versions-trash-*)
 

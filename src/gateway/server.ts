@@ -14673,7 +14673,7 @@ export class Gateway {
   private readonly fileUploads = new Map<string, { file: string; projectId: string; principal: string; size: number; timer: NodeJS.Timeout }>();
 
   /** `POST …/files/uploads`: the request body, streamed to a file on this host. */
-  private async stageFileUpload(req: http.IncomingMessage, projectId: string, token: string, as?: string): Promise<{ upload: string; size: number }> {
+  private async stageFileUpload(req: AsyncIterable<Uint8Array>, projectId: string, token: string, as?: string): Promise<{ upload: string; size: number }> {
     const principal = as ?? (await this.deps.tokens.verify(token))?.principal ?? '';
     const own = [...this.fileUploads.values()].filter((upload) => upload.principal === principal);
     if (own.length >= CHANGE_LIMITS.files || own.reduce((sum, upload) => sum + upload.size, 0) > CHANGE_LIMITS.bytes)

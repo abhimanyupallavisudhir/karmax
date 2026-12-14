@@ -5,7 +5,10 @@
  *    holding 1,000,000 rows (a day of anonymous uploads on a busy
  *    installation) over 50,000 links and 200,000 addresses, one link with
  *    10,000 rows in its window and one address with 1,000 (both at their
- *    limits). Times what every new file through a link asks (two usage reads),
+ *    limits), and 50,000 open resumable uploads (1,000 of the hot link's, the
+ *    most one link may have open; the usage joins them by id to count what
+ *    arrived rather than what was declared, C3c). Times what every new file
+ *    through a link asks (two usage reads),
  *    when a refused one may try again (the hot link's whole window read), and
  *    recording one; prints each query's plan.
  * 2. End to end over HTTP (SQLite, a real restic repository, an in-process
@@ -24,12 +27,13 @@ import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import pg from 'pg';
 import { Store } from '../src/store/db.js';
-import { insertLinkUpload, linkUploadsFreeAt, linkUploadUsage } from '../src/store/link-uploads.js';
+import { LINK_UPLOAD_RESERVE_MS, insertLinkUpload, linkUploadsFreeAt, linkUploadUsage, linkUploadUsageSql, linkOpenUploadsSql } from '../src/store/link-uploads.js';
+import { RESUMABLE_LIMITS } from '../src/world/resumable-uploads.js';
 import { LINK_UPLOAD_LIMITS } from '../src/gateway/link-uploads.js';
 
 const arg = (name: string) => { const at = process.argv.indexOf(name); return at > 0 ? process.argv[at + 1] : undefined; };
 const ROWS = Number(arg('--rows') ?? 1_000_000);
-const LINKS = 50_000, CLIENTS = 200_000, RUNS = 201;
+const LINKS = 50_000, CLIENTS = 200_000, RUNS = 201, OPEN_UPLOADS = 50_000;
 const postgresUrl = arg('--postgres') ?? process.env.KARMAX_TEST_POSTGRES_URL;
 const out = arg('--out');
 const DAY = 24 * 3_600_000, HOUR = 3_600_000;
@@ -78,10 +82,22 @@ async function measureStore(name: string, store: Store) {
     if (pending.length >= 5_000) await flush();
   }
   await flush();
-  if (db.dialect === 'postgres') await db.exec('ANALYZE file_link_uploads'); else await db.exec('ANALYZE');
+  // Open resumable uploads: 50,000 across the installation, and the hot link's, as many as one link may have
+  // (half of them going on): the usage joins them by id.
+  const open = (id: string, principal: string, made: number, at: number) => db.prepare(`INSERT INTO resumable_uploads (id, organizationId, projectId, principal,
+      attachmentId, repository, path, view, metadata, size, received, cut, parts, madeAttachment, createdAt, updatedAt, expiresAt)
+    VALUES (?, 'org', 'proj_1', ?, 'att', 'repo', 'a', '{}', '{}', 5000000, 1000, 0, 0, 0, ?, ?, ?)`).run(id, principal, made, at, at + DAY);
+  await db.transaction(async () => {
+    for (let i = 0; i < OPEN_UPLOADS; i++) { const at = now - Math.floor(random() * DAY); await open(crypto.randomBytes(18).toString('base64url'), `user:${i % 5000}`, at, at); }
+  });
+  const hot = await db.prepare('SELECT id, createdAt FROM file_link_uploads WHERE link = ? ORDER BY createdAt DESC LIMIT ?').all('link:hot', RESUMABLE_LIMITS.open) as Array<Record<string, unknown>>;
+  await db.transaction(async () => {
+    for (const [i, row] of hot.entries()) await open(String(row.id), 'link:hot', Number(row.createdAt), i % 2 ? now : Number(row.createdAt));
+  });
+  if (db.dialect === 'postgres') await db.exec('ANALYZE file_link_uploads; ANALYZE resumable_uploads'); else await db.exec('ANALYZE');
   const filled = { rows, seconds: Math.round((performance.now() - started) / 100) / 10 };
   console.log(`${name}: ${rows.toLocaleString()} rows in ${filled.seconds} s`);
-  const usage = async (key: { link: string } | { client: string }, windowMs: number) => linkUploadUsage(db, key, Date.now() - windowMs);
+  const usage = async (key: { link: string } | { client: string }, windowMs: number) => linkUploadUsage(db, key, Date.now() - windowMs, Date.now());
   const timings = {
     'A new file through a link: its usage and its address\'s (a typical link)': await time(async () => {
       await usage({ link: `link:${Math.floor(random() * LINKS)}` }, DAY); await usage({ client: `c${Math.floor(random() * CLIENTS)}` }, HOUR); }),
@@ -94,9 +110,10 @@ async function measureStore(name: string, store: Store) {
       link: `link:${Math.floor(random() * LINKS)}`, client: `c${Math.floor(random() * CLIENTS)}`, size: 1000, createdAt: Date.now() })),
   };
   const plans = {
-    'Usage of a link (link, createdAt)': await plan(store, 'SELECT COUNT(*) AS files, COALESCE(SUM(size), 0) AS bytes FROM file_link_uploads WHERE link = ? AND createdAt >= ?', ['link:hot', now - DAY]),
-    'Usage of an address (client, createdAt)': await plan(store, 'SELECT COUNT(*) AS files, COALESCE(SUM(size), 0) AS bytes FROM file_link_uploads WHERE client = ? AND createdAt >= ?', ['c-hot', now - HOUR]),
-    'When free again (link, createdAt)': await plan(store, 'SELECT size, createdAt FROM file_link_uploads WHERE link = ? AND createdAt >= ? ORDER BY createdAt LIMIT 50000', ['link:hot', now - DAY]),
+    'Usage of a link (link, createdAt; its open uploads by principal)': await plan(store, linkUploadUsageSql('link'), ['link:hot', now - DAY, now, now - LINK_UPLOAD_RESERVE_MS, 'link:hot', now - DAY]),
+    'Usage of an address (client, createdAt)': await plan(store, linkUploadUsageSql('client'), ['c-hot', now - HOUR, now, now - LINK_UPLOAD_RESERVE_MS, 'c-hot', now - HOUR]),
+    'When free again (link, createdAt)': await plan(store, 'SELECT id, size, createdAt FROM file_link_uploads WHERE link = ? AND createdAt >= ? ORDER BY createdAt LIMIT 50000', ['link:hot', now - DAY]),
+    'When free again: the link\'s open uploads (principal; then by id)': await plan(store, linkOpenUploadsSql('link'), [now, now - LINK_UPLOAD_RESERVE_MS, 'link:hot', now - DAY]),
     'Trim (createdAt)': await plan(store, 'DELETE FROM file_link_uploads WHERE createdAt < ?', [now - DAY]),
   };
   for (const [label, value] of Object.entries(timings)) console.log(`  ${label}: median ${value.median} ms, p95 ${value.p95} ms`);
