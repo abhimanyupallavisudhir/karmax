@@ -149,7 +149,7 @@ export function importView(row: FileImportRow, viewer?: string): ImportView {
     id: row.id, projectId: row.projectId, provider: row.provider, connectionId: own ? row.connectionId : '', account: own ? row.account : PROVIDER_NAMES[row.provider],
     source: { id: row.sourceId, name: row.sourceName }, destination: row.destination, state: row.state,
     ...(row.reason ? { reason: row.reason } : {}), ...(row.message ? { message: row.message } : {}),
-    files: { found: row.filesFound, done: row.filesDone, skipped: row.filesSkipped, failed: row.filesFailed },
+    files: { found: row.filesFound, done: row.filesDone, skipped: row.filesSkipped, failed: row.filesFailed }, folders: { failed: row.foldersFailed },
     bytes: { found: row.bytesFound, done: row.bytesDone }, walking: row.walking,
     by: row.principal, createdAt: row.createdAt, updatedAt: row.updatedAt, ...(row.finishedAt !== undefined ? { finishedAt: row.finishedAt } : {}),
   };
@@ -495,7 +495,7 @@ export class FileImports {
       // A subfolder the account may not read (Drive's 403, Dropbox's restricted content): left out, named in the list, and the rest goes on.
       else if (folder.path && unreadable(error)) {
         const at = folder.path.split('/');
-        await recordImportPage(db, row.id, token, folder, { items: [{ folder: at.slice(0, -1).join('/'), name: at.at(-1)!, kind: 'file', sourceId: folder.sourceId,
+        await recordImportPage(db, row.id, token, folder, { items: [{ folder: at.slice(0, -1).join('/'), name: at.at(-1)!, kind: 'folder', sourceId: folder.sourceId,
           revision: '', state: 'failed', error: 'This folder can’t be read with this account.' }], folders: [], emptyFolder: false }, this.now());
         return;
       } else throw error;

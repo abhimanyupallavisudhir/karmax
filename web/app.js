@@ -26089,9 +26089,11 @@ function showFilesImport(pid, one) {
   const done = one.files.done - one.files.skipped;
   const title = one.state === 'done' ? `Imported ${done.toLocaleString()} ${done === 1 ? 'file' : 'files'} from ${provider}`
     : one.state === 'cancelled' ? 'Import stopped' : 'Import stopped: something went wrong';
+  const folders = one.folders?.failed || 0;
   const why = [one.files.skipped ? `${one.files.skipped.toLocaleString()} already here` : '', one.files.failed ? `${one.files.failed.toLocaleString()} not imported` : '',
+    folders ? `${folders.toLocaleString()} ${folders === 1 ? 'folder' : 'folders'} not readable` : '',
     one.state === 'failed' ? one.message || '' : ''].filter(Boolean).join(' · ');
-  if (!one.files.failed) return tray.end(title, { failed: one.state === 'failed', why });
+  if (!one.files.failed && !folders) return tray.end(title, { failed: one.state === 'failed', why });
   api(`/api/projects/${encodeURIComponent(pid)}/files/imports/${encodeURIComponent(one.id)}`).then((found) => {
     tray.end(title, { failed: true, why, items: (found.errors || []).map((error) => ({ name: error.path, tip: error.error })) });
   }, () => tray.end(title, { failed: true, why }));

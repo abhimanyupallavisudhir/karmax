@@ -118,6 +118,8 @@ export interface ImportView {
   message?: string;
   /** Files and bytes found so far (the walk may still be going: `walking`). */
   files: { found: number; done: number; skipped: number; failed: number };
+  /** Folders left out (the account may not read them). */
+  folders: { failed: number };
   bytes: { found: number; done: number };
   walking: boolean;
   /** Who started it: user:<id> | task:<id>. */

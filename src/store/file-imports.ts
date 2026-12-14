@@ -32,7 +32,7 @@ export const FILE_IMPORT_TABLES = `
     destination TEXT NOT NULL, attachmentId TEXT NOT NULL, inside TEXT NOT NULL,
     state TEXT NOT NULL, reason TEXT, message TEXT, walking INTEGER NOT NULL,
     filesFound INTEGER NOT NULL, bytesFound INTEGER NOT NULL, filesDone INTEGER NOT NULL, bytesDone INTEGER NOT NULL,
-    filesSkipped INTEGER NOT NULL, filesFailed INTEGER NOT NULL,
+    filesSkipped INTEGER NOT NULL, filesFailed INTEGER NOT NULL, foldersFailed INTEGER NOT NULL DEFAULT 0,
     runAfter INTEGER NOT NULL, claimToken TEXT, claimedUntil INTEGER,
     createdAt INTEGER NOT NULL, updatedAt INTEGER NOT NULL, finishedAt INTEGER
   );
@@ -103,7 +103,7 @@ export interface FileImportRow {
   reason?: ImportPause;
   message?: string;
   walking: boolean;
-  filesFound: number; bytesFound: number; filesDone: number; bytesDone: number; filesSkipped: number; filesFailed: number;
+  filesFound: number; bytesFound: number; filesDone: number; bytesDone: number; filesSkipped: number; filesFailed: number; foldersFailed: number;
   runAfter: number;
   claimToken?: string;
   claimedUntil?: number;
@@ -148,7 +148,7 @@ function importFromRow(row: Row): FileImportRow {
     ...(row.reason ? { reason: String(row.reason) as ImportPause } : {}), ...(row.message ? { message: String(row.message) } : {}),
     walking: Number(row.walking) === 1,
     filesFound: Number(row.filesFound), bytesFound: Number(row.bytesFound), filesDone: Number(row.filesDone), bytesDone: Number(row.bytesDone),
-    filesSkipped: Number(row.filesSkipped), filesFailed: Number(row.filesFailed), runAfter: Number(row.runAfter),
+    filesSkipped: Number(row.filesSkipped), filesFailed: Number(row.filesFailed), foldersFailed: Number(row.foldersFailed ?? 0), runAfter: Number(row.runAfter),
     ...(row.claimToken ? { claimToken: String(row.claimToken) } : {}), ...(opt(row.claimedUntil) !== undefined ? { claimedUntil: Number(row.claimedUntil) } : {}),
     createdAt: Number(row.createdAt), updatedAt: Number(row.updatedAt), ...(opt(row.finishedAt) !== undefined ? { finishedAt: Number(row.finishedAt) } : {}),
   };
@@ -288,7 +288,7 @@ export async function recordImportPage(db: SqlDatabase, importId: string, token:
     if (!current || Number(current.done) === 1 || (current.page ?? null) !== (folder.page ?? null)) return true;
     const last = await db.prepare('SELECT MAX(seq) AS seq FROM file_import_items WHERE importId = ?').get(importId) as Row | undefined;
     let seq = last?.seq === null || last?.seq === undefined ? 0 : Number(last.seq) + 1;
-    let files = 0, bytes = 0, failed = 0;
+    let files = 0, bytes = 0, failed = 0, foldersFailed = 0;
     const items = page.emptyFolder && !folder.found && !page.items.length && !page.folders.length && folder.path
       ? [{ folder: folder.path, name: '', kind: 'folder' as const, sourceId: folder.sourceId, revision: '' }] : page.items;
     for (const item of items) {
@@ -297,6 +297,7 @@ export async function recordImportPage(db: SqlDatabase, importId: string, token:
         importId, seq++, item.folder, item.name, item.kind, item.sourceId, item.revision, item.size ?? null, item.mtime ?? null,
         item.export?.mime ?? null, item.export?.extension ?? null, item.state ?? 'pending', item.error ?? null);
       if (item.kind === 'file') { files++; bytes += item.size ?? 0; if (item.state === 'failed') failed++; }
+      else if (item.state === 'failed') foldersFailed++;
     }
     const lastFolder = await db.prepare('SELECT MAX(seq) AS seq FROM file_import_folders WHERE importId = ?').get(importId) as Row | undefined;
     let folderSeq = Number(lastFolder?.seq ?? 0) + 1;
@@ -305,8 +306,8 @@ export async function recordImportPage(db: SqlDatabase, importId: string, token:
         .run(importId, folderSeq++, sub.sourceId, sub.path, pathHash(sub.path));
     await db.prepare('UPDATE file_import_folders SET page = ?, done = ?, found = found + ? WHERE importId = ? AND seq = ?')
       .run(page.next ?? null, page.next ? 0 : 1, page.items.length + page.folders.length, importId, folder.seq);
-    await db.prepare(`UPDATE file_imports SET filesFound = filesFound + ?, bytesFound = bytesFound + ?, filesFailed = filesFailed + ?, updatedAt = ? WHERE id = ?`)
-      .run(files, bytes, failed, now, importId);
+    await db.prepare(`UPDATE file_imports SET filesFound = filesFound + ?, bytesFound = bytesFound + ?, filesFailed = filesFailed + ?, foldersFailed = foldersFailed + ?,
+      updatedAt = ? WHERE id = ?`).run(files, bytes, failed, foldersFailed, now, importId);
     return true;
   });
 }

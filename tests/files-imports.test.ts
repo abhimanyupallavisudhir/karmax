@@ -462,6 +462,9 @@ describe('imports from Google Drive and Dropbox into Files', () => {
     expect((await f.read('site/data/raw/My Drive/Work/budget.csv')).toString()).toBe('x,y\n1,2\n');
     const fromBox = await f.until(box.id, ['done', 'failed']);
     expect(fromBox.import.state).toBe('done');
+    // Counted as a folder left out, not as a file found and failed.
+    expect(fromBox.import).toMatchObject({ files: { found: 1, done: 1, failed: 0 }, folders: { failed: 1 } });
+    expect(fromDrive.import.folders).toEqual({ failed: 1 });
     expect(fromBox.errors).toEqual([{ path: 'Dropbox/Locked', error: 'This folder can’t be read with this account.' }]);
     expect((await f.read('site/data/raw/Dropbox/out.txt')).toString()).toBe('yes');
   }, 120_000);
