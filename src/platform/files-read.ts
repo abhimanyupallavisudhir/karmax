@@ -84,18 +84,19 @@ async function collect(source: { stream: Readable; stop: () => void }, skip: num
 export class FilesRead {
   constructor(private readonly deps: { store: Store; files: ProjectFiles }) {}
 
-  async read(projectId: string, relative: string, read: FileReadOptions, query: FilesReadQuery): Promise<Record<string, unknown>> {
+  /** `shared`: read through someone's shares — a data resource's id is left out, as GET files leaves it out for them. */
+  async read(projectId: string, relative: string, read: FileReadOptions, query: FilesReadQuery, options: { shared?: boolean } = {}): Promise<Record<string, unknown>> {
     const node = await this.deps.files.stat(projectId, relative, read);
     if (node.kind === 'directory') return query.recursive ? this.walk(projectId, node, read, query) : this.list(node, query);
     if (node.kind !== 'file') return { path: node.path, kind: node.kind, ...(node.target ? { target: node.target } : {}) };
     const facts = await this.facts(projectId, node);
-    if (query.extracted) return { ...this.head(node), ...facts.media, ...await this.extracted(facts, query) };
-    return { ...this.head(node), ...facts.media, ...(facts.texts.length ? { extracted: true } : {}), ...await this.bytes(projectId, relative, read, node, query) };
+    if (query.extracted) return { ...this.head(node, options.shared), ...facts.media, ...await this.extracted(facts, query) };
+    return { ...this.head(node, options.shared), ...facts.media, ...(facts.texts.length ? { extracted: true } : {}), ...await this.bytes(projectId, relative, read, node, query) };
   }
 
-  private head(node: FileNode) {
+  private head(node: FileNode, shared = false) {
     return { path: node.path, kind: 'file', size: node.size ?? 0, ...(node.version ? { version: node.version } : {}),
-      ...(node.source.kind === 'repository' ? { place: node.source.name } : node.source.kind === 'data' ? { place: node.source.id } : {}) };
+      ...(node.source.kind === 'repository' ? { place: node.source.name } : node.source.kind === 'data' && !shared ? { place: node.source.id } : {}) };
   }
 
   /** A folder's own entries, a page at a time. */

@@ -51,6 +51,9 @@ export const CORE_COMMANDS: CommandDecl[] = [
   { id: 'nav.newTask', title: 'New task from template', keybinding: 'n' },
   { id: 'nav.newTaskDefault', title: 'New task', keybinding: 'N' },
   { id: 'nav.ask', title: 'Ask tavya', keybinding: 'A' },
+  // In Files: Ask about / a task with what is picked or open (wiki features/project-files § Ask and tasks on files).
+  { id: 'files.ask', title: 'Ask about this', keybinding: 'A' },
+  { id: 'files.newTask', title: 'Start a task with it', keybinding: 'N' },
   { id: 'nav.search', title: 'Search', keybinding: '/' },
   { id: 'compose.voice', title: 'Dictate', keybinding: 'meta+shift+S' },
   { id: 'nav.home', title: 'Go home', keybinding: 'g H' },

@@ -5003,7 +5003,7 @@ export class Gateway {
         let projectFiles: ProjectFileRef[] | undefined;
         try { projectFiles = await this.resolveProjectFiles(req, b.projectFiles); }
         catch (error) {
-          if (error instanceof ProjectFileRefsError) return this.json(res, /^Nothing you can read/.test(error.message) ? 404 : 400, { error: error.message });
+          if (error instanceof ProjectFileRefsError) return this.json(res, error.message.startsWith('Nothing you can read') ? 404 : 400, { error: error.message });
           throw error;
         }
         // Watching starts before the question is sent, so only a reply to it counts.
@@ -7404,7 +7404,7 @@ export class Gateway {
               if (b.params && typeof b.params === 'object') delete b.params.projectFiles;
               if (projectFiles) b.projectFiles = projectFiles; else delete b.projectFiles;
             } catch (error) {
-              if (error instanceof ProjectFileRefsError) return this.json(res, /^Nothing you can read/.test(error.message) ? 404 : 400, { error: error.message });
+              if (error instanceof ProjectFileRefsError) return this.json(res, error.message.startsWith('Nothing you can read') ? 404 : 400, { error: error.message });
               throw error;
             }
           }
@@ -14362,7 +14362,8 @@ export class Gateway {
         res.setHeader('cache-control', 'private, no-cache');
         return this.json(res, 200, await this.projectFiles().manifest(projectId, relative, { data, view }));
       }
-      if (kind === '/read') return await this.sendFilesRead(res, url, projectId, relative, { data, view });
+      // A data resource's id is not given through shares (as GET files leaves it out).
+      if (kind === '/read') return await this.sendFilesRead(res, url, projectId, relative, { data, view }, true);
       if (isDerivedVariant(url)) return await this.sendDerived(req, res, url, projectId, relative, { data, view });
       return await this.projectFiles().open(projectId, relative, { data, view }, (file) => this.sendProjectFile(req, res, file, url.searchParams.has('download')));
     } catch (error) {
@@ -14786,11 +14787,14 @@ export class Gateway {
   /** `GET /api/projects/:id/files/raw`: one file's bytes, in a single byte
    * range when asked (media seeking), with the content's version as ETag. */
   /** `GET /api/projects/:id/files/read`: Files as JSON for agents (wiki features/project-files § Ask and tasks on files), read as `read` lets the caller. */
-  private async sendFilesRead(res: http.ServerResponse, url: URL, projectId: string, relative: string, read: FileReadOptions): Promise<void> {
+  private async sendFilesRead(res: http.ServerResponse, url: URL, projectId: string, relative: string, read: FileReadOptions, shared = false): Promise<void> {
     let query: FilesReadQuery;
     try { query = filesReadQuery(url.searchParams); } catch (error) { return this.json(res, 400, { error: error instanceof Error ? error.message : String(error) }); }
     res.setHeader('cache-control', 'private, no-store');
-    try { return this.json(res, 200, await (this.filesReadService ??= new FilesRead({ store: this.deps.store, files: this.projectFiles() })).read(projectId, relative, read, query)); }
+    try {
+      return this.json(res, 200, await (this.filesReadService ??= new FilesRead({ store: this.deps.store, files: this.projectFiles() }))
+        .read(projectId, relative, read, query, { shared }));
+    }
     catch (error) {
       if (!(error instanceof FilesReadError)) throw error;
       return this.json(res, 400, { error: error.message });
