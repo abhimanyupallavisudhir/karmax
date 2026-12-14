@@ -25090,11 +25090,11 @@ async function loadStorageMeter(organizationId, projectId) {
 }
 
 // Going up is the address bar's crumbs (or Backspace): no separate Up button.
-function filesBarHtml({ pid, view, crumbs, tools = '' }) {
+function filesBarHtml({ pid, view, crumbs, tools = '', search = false }) {
   return `<div class="files-bar">
       ${pid ? `<button type="button" class="files-view-button" id="files-view" aria-haspopup="listbox" title="Show another branch, or a task’s files">${filesViewLabelHtml(pid, view)}</button>` : ''}
       <div class="files-address" id="files-address" title="Click a folder to go there, or here to type a path (g l). Backspace goes up.">${crumbs}</div>
-      ${tools}
+      ${search ? filesSearchButtonHtml() : ''}${tools}
     </div>`;
 }
 
@@ -25108,7 +25108,7 @@ function filesView(proj) {
   const view = S.filesView || '';
   const scope = S.tab === 'orgfiles' ? 'org' : 'project';
   return `<div class="files-page" id="files-page" data-scope="${scope}" data-project="${esc(proj.id)}" data-path="${esc(filePath)}" data-view="${esc(view)}">
-    ${scope === 'org' ? ORG_FILES_TITLE : ''}${filesBarHtml({ pid: proj.sharedEntry ? null : proj.id, view, crumbs: filesCrumbsHtml(proj, parts), tools: `<span class="files-actions" id="files-actions"></span><span class="files-source" id="files-source"></span>
+    ${scope === 'org' ? ORG_FILES_TITLE : ''}${filesBarHtml({ pid: proj.sharedEntry ? null : proj.id, view, search: !view, crumbs: filesCrumbsHtml(proj, parts), tools: `<span class="files-actions" id="files-actions"></span><span class="files-source" id="files-source"></span>
       <button type="button" class="btn sm icon files-share" id="files-share" data-tool="Share" title="Share with people or by link" aria-label="Share"${sharing?.canShare && !view && !proj.sharedEntry ? '' : ' hidden'}>${FV.ICONS.share}</button>
       ${filesFilterButtonHtml()}${filesLayoutHtml(filesLayoutFor(proj.id, filePath))}${proj.sharedEntry ? '' : storageMeterSlotHtml(proj.organizationId)}` })}
     <div class="files-body" id="files-body"><div class="files-status" role="status" aria-busy="true">Loading…</div></div>
@@ -25154,7 +25154,7 @@ const ORG_FILES_TITLE = '<h1 class="page-title files-title">Files</h1>';
 function orgFilesView() {
   const org = currentOrg();
   return `<div class="files-page" id="files-page" data-scope="org" data-project="" data-path="" data-view="">
-    ${ORG_FILES_TITLE}${filesBarHtml({ pid: null, view: '', crumbs: `<nav class="files-crumbs" aria-label="Path"><a class="files-crumb files-crumb-root" data-spa href="${esc(orgFilesRoute())}" aria-current="page">${esc(orgSlug(org))}</a></nav>`, tools: `${filesFilterButtonHtml(false)}${storageMeterSlotHtml(org?.id)}` })}
+    ${ORG_FILES_TITLE}${filesBarHtml({ pid: null, view: '', search: true, crumbs: `<nav class="files-crumbs" aria-label="Path"><a class="files-crumb files-crumb-root" data-spa href="${esc(orgFilesRoute())}" aria-current="page">${esc(orgSlug(org))}</a></nav>`, tools: `${filesFilterButtonHtml(false)}${storageMeterSlotHtml(org?.id)}` })}
     <div class="files-body" id="files-body"></div>
     ${filesRecentShellHtml()}${filesSharedShellHtml()}${artifactGalleryShellHtml()}
   </div>`;
@@ -25163,12 +25163,13 @@ function orgFilesView() {
 // `/` (or this) narrows the folder shown to the names holding what you type.
 function filesFilterButtonHtml(hidden = true) {
   return `<button type="button" class="btn sm icon" id="files-filter-open" data-shortcut="files.filter" title="${esc(commandHint('Filter this folder', 'files.filter'))}" aria-label="Filter this folder"${hidden ? ' hidden' : ''}>
-    <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg></button>`;
+    <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5h16l-6 7.5V19l-4-2v-4.5Z"/></svg></button>`;
 }
 function wireOrgFilesView() {
   const bar = $('#files-address');
-  bar?.addEventListener('click', (event) => { if (!event.target.closest('a, input')) editFilesAddress(); });
+  bar?.addEventListener('click', (event) => { if (!event.target.closest('a, input, button') && !filesSearching()) editFilesAddress(); });
   $('#files-filter-open')?.addEventListener('click', () => openFilesFilter());
+  $('#files-search-open')?.addEventListener('click', () => openFilesSearch());
   installFilesKeys();
   // A folder per project. Size is its stored data, from the storage meter's
   // write-time totals (once they answer); Modified stays empty: nothing
@@ -25297,7 +25298,8 @@ async function wireFilesView(proj) {
   const bar = $('#files-address');
   // A long path keeps its last names in view.
   if (bar) bar.scrollLeft = bar.scrollWidth;
-  bar?.addEventListener('click', (event) => { if (!event.target.closest('a, input')) editFilesAddress(); });
+  bar?.addEventListener('click', (event) => { if (!event.target.closest('a, input, button') && !filesSearching()) editFilesAddress(); });
+  $('#files-search-open')?.addEventListener('click', () => openFilesSearch());
   $('#files-share')?.addEventListener('click', () => openFilesShare(pid, filePath));
   $('#files-view')?.addEventListener('click', () => openFilesViewPicker(pid));
   $('#files-filter-open')?.addEventListener('click', () => openFilesFilter());
@@ -27344,6 +27346,188 @@ function artifactGalleryLinks(item) {
 // the label in the ⋯ menu (a task's title after its number).
 function viewerLinkHtml(href, icon, label, hint = '', detail = '') {
   return `<a class="artifact-tool" data-spa data-viewer-leave href="${esc(href)}"${hint ? ` title="${esc(hint)}"` : ''}>${icon}<span class="artifact-tool-label">${esc(label)}</span>${detail ? `<span class="artifact-tool-detail">${esc(detail)}</span>` : ''}</a>`;
+}
+
+// ── Files: Search (wiki planned/files-drive D10; features/project-files § Search) ──
+// The address bar's search mode (⇧S, or its magnifier): type to search this
+// folder, the project or every project of the organization you may read. The
+// results take the listing's place (name, folder, modified, size; a content
+// match says its words, the match marked) and open where they are; Esc puts
+// the folder back. The server reads its write-time name index (never a scan).
+const FILES_SEARCH_TIMEOUT_MS = 15_000;
+const FILES_SEARCH_PAGE = 30;
+const FILES_SEARCH_TIP = 'Finds files by name, then by the words inside text files (where the project indexes them). Exact names first, the most recently changed first.';
+const FILES_SEARCH_ICON = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>';
+const FILES_SEARCH_SCOPES = { folder: 'This folder', project: 'Project', org: 'All projects' };
+const FILES_SEARCH_SCOPE_TIPS = { folder: 'This folder and everything in it', project: 'Everything in this project', org: 'Every project of the organization you can open' };
+
+function filesSearchButtonHtml() {
+  return `<button type="button" class="btn sm icon files-search-open" id="files-search-open" data-shortcut="files.search" title="${esc(commandHint('Search files', 'files.search'))}" aria-label="Search files">${FILES_SEARCH_ICON}</button>`;
+}
+
+// Where a search can look from the page shown: its folder, its project, the organization.
+function filesSearchScopes() {
+  const page = $('#files-page');
+  if (!page) return [];
+  const pid = page.dataset.project, path = page.dataset.path || '';
+  const org = currentOrg();
+  if (!pid) return org ? ['org'] : [];
+  if (projectById(pid)?.sharedEntry || S.filesShareId) return path ? ['folder'] : [];
+  return [...(path ? ['folder'] : []), 'project', ...(org && projectById(pid)?.organizationId === org.id ? ['org'] : [])];
+}
+function filesSearching() { return !!$('#files-search'); }
+
+// The bar becomes the search field; the listing gives way to the results.
+function openFilesSearch() {
+  const bar = $('#files-address');
+  const page = $('#files-page');
+  if (!bar || !page) return;
+  if (filesSearching()) return $('#files-search-input')?.focus();
+  const scopes = filesSearchScopes();
+  if (!scopes.length) return;
+  const crumbs = bar.innerHTML;
+  const remembered = S.filesSearchScope && scopes.includes(S.filesSearchScope) ? S.filesSearchScope : scopes[0];
+  const state = { q: '', scope: remembered, seq: 0, rows: [], next: null, loading: false, error: '', answer: null, page: page.dataset.path || '', pid: page.dataset.project };
+  bar.classList.add('searching');
+  bar.innerHTML = `<span class="files-search-glass" aria-hidden="true">${FILES_SEARCH_ICON}</span>
+    <input id="files-search-input" class="files-search-input" type="search" autocomplete="off" spellcheck="false" aria-label="Search files" aria-controls="files-search">
+    ${scopes.length > 1 ? `<span class="files-search-scopes" role="radiogroup" aria-label="Where to search">${scopes.map((scope) =>
+      `<button type="button" class="files-search-scope" role="radio" data-scope="${scope}" aria-checked="${scope === state.scope}" title="${esc(FILES_SEARCH_SCOPE_TIPS[scope])}">${esc(FILES_SEARCH_SCOPES[scope])}</button>`).join('')}</span>` : ''}
+    ${policyTip(FILES_SEARCH_TIP)}`;
+  const input = bar.querySelector('input');
+  const body = $('#files-body');
+  body.hidden = true;
+  // The root's sections and the listing's tools give way while results show (styles: .files-page.searching).
+  page.classList.add('searching');
+  body.insertAdjacentHTML('beforebegin', '<div class="files-search" id="files-search" role="region" aria-label="Search results" aria-live="polite"></div>');
+  const box = $('#files-search');
+  const placeholder = () => { input.placeholder = state.scope === 'folder' ? `Search in ${FV.parts(state.page).at(-1) || 'this folder'}` : state.scope === 'org' ? `Search ${orgSlug(currentOrg())}` : `Search ${projectSlug(projectById(state.pid))}`; };
+  placeholder();
+  const close = ({ focus = true } = {}) => {
+    if (!box.isConnected) return;
+    box.remove();
+    body.hidden = false;
+    page.classList.remove('searching');
+    bar.classList.remove('searching');
+    bar.innerHTML = crumbs;
+    if (focus) (filesRowLinks()[0] ? filesFocusLink(filesRowLinks().find((link) => filesRowName(link) === filesKeyState.focus.get(filesFocusPlace())) || filesRowLinks()[0]) : bar.focus?.());
+  };
+  state.close = close;
+  S.filesSearchState = state;
+  let timer = 0;
+  const run = (more = false) => {
+    clearTimeout(timer);
+    const q = input.value.trim();
+    state.q = q;
+    const seq = ++state.seq;
+    if (!q) { state.rows = []; state.next = null; state.error = ''; state.loading = false; state.answer = null; return drawFilesSearch(box, state); }
+    state.loading = true; state.error = '';
+    if (!more) drawFilesSearch(box, state);
+    const scope = state.scope;
+    const route = scope === 'org' ? `/api/organizations/${encodeURIComponent(currentOrg().id)}/files/search`
+      : `/api/projects/${encodeURIComponent(state.pid)}/files/search`;
+    const where = scope === 'folder' ? `&path=${encodeURIComponent(state.page)}` : '';
+    fetchApi(`${route}?q=${encodeURIComponent(q)}${where}&limit=${FILES_SEARCH_PAGE}${more && state.next ? `&after=${encodeURIComponent(state.next)}` : ''}`, { timeoutMs: FILES_SEARCH_TIMEOUT_MS })
+      .then((answer) => {
+        if (seq !== state.seq || !box.isConnected) return;
+        state.rows = more ? [...state.rows, ...answer.results] : answer.results;
+        state.next = answer.next || null;
+        state.answer = answer;
+        state.loading = false;
+        drawFilesSearch(box, state, { keepFocus: more });
+      }, (error) => {
+        if (seq !== state.seq || !box.isConnected) return;
+        state.loading = false;
+        state.error = error?.name === 'TimeoutError' ? 'Search took too long.' : plainError(error?.message || 'Search failed.');
+        drawFilesSearch(box, state);
+      });
+  };
+  state.run = run;
+  input.addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(() => run(), 160); });
+  input.addEventListener('keydown', (event) => {
+    event.stopPropagation();
+    if (event.key === 'Escape') { event.preventDefault(); if (input.value) { input.value = ''; run(); } else close(); }
+    else if (event.key === 'ArrowDown') { event.preventDefault(); box.querySelector('.files-search-row')?.focus(); }
+    else if (event.key === 'Enter') { event.preventDefault(); clearTimeout(timer); const first = box.querySelector('.files-search-row'); if (first && !state.loading && state.q === input.value.trim()) first.click(); else run(); }
+  });
+  bar.querySelectorAll('.files-search-scope').forEach((button) => button.addEventListener('click', () => {
+    state.scope = button.dataset.scope;
+    S.filesSearchScope = state.scope;
+    bar.querySelectorAll('.files-search-scope').forEach((other) => other.setAttribute('aria-checked', String(other === button)));
+    placeholder();
+    run();
+    input.focus();
+  }));
+  // ↑ ↓ Home End move through the results, ↵ opens, Esc goes back to the field; a letter types there.
+  box.addEventListener('keydown', (event) => {
+    const rows = [...box.querySelectorAll('.files-search-row')];
+    const at = rows.indexOf(document.activeElement);
+    if (at < 0 && !event.target.closest?.('.files-search-more')) return;
+    const to = (i) => { event.preventDefault(); event.stopPropagation(); (i < 0 ? input : rows[Math.min(rows.length - 1, i)])?.focus(); };
+    if (event.key === 'ArrowDown') return to(at + 1);
+    if (event.key === 'ArrowUp') return to(at - 1);
+    if (event.key === 'Home') return to(0);
+    if (event.key === 'End') return to(rows.length - 1);
+    if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); return input.focus(); }
+    if (event.key === 'Enter' && at >= 0) { event.preventDefault(); event.stopPropagation(); return rows[at].click(); }
+    if (event.key.length === 1 && !event.metaKey && !event.ctrlKey && !event.altKey) { event.stopPropagation(); input.focus(); }
+  });
+  drawFilesSearch(box, state);
+  input.focus();
+}
+
+// Where a result opens: its place in Files (a folder's listing, a file's viewer), on the page it was found from.
+function filesSearchHref(row) {
+  const project = projectById(row.projectId);
+  const parts = FV.parts(row.path).map((part) => `/${encodeURIComponent(part)}`).join('');
+  if (S.filesShareId && row.projectId === filesProjectId()) return filesRoute(row.projectId, row.path, '');
+  if (S.tab === 'orgfiles' && project) return `${orgFilesRoute()}/${encodeURIComponent(projectSlug(project))}${parts}`;
+  return project ? `${projectRoute(row.projectId, 'files')}${parts}` : '#';
+}
+
+// `text` with what the query matched marked (case aside; the first place only).
+function filesSearchMarked(text, query) {
+  const q = String(query || '').trim().toLowerCase();
+  const at = q ? String(text).toLowerCase().indexOf(q) : -1;
+  if (at < 0) return esc(text);
+  return `${esc(text.slice(0, at))}<mark>${esc(text.slice(at, at + q.length))}</mark>${esc(text.slice(at + q.length))}`;
+}
+
+function filesSearchRowHtml(row, state) {
+  const across = state.scope === 'org';
+  const project = projectById(row.projectId);
+  const wiki = filesWikiAt(row.projectId);
+  const folder = row.folder === wiki ? 'Wiki' : row.folder.split('/').join(' / ');
+  const where = [across && project ? projectSlug(project) : '', folder].filter(Boolean).join(' / ');
+  const icon = row.kind === 'folder' ? FV.ICONS.directory : FV.ICONS.file;
+  const snippet = row.snippet?.length ? `<span class="files-search-snippet">${row.snippet.map((part) => part.match ? `<mark>${esc(part.text)}</mark>` : esc(part.text)).join('')}</span>` : '';
+  const hint = [row.path, row.modified ? new Date(row.modified).toLocaleString() : '', row.size != null && row.kind !== 'folder' ? FV.formatBytes(row.size) : ''].filter(Boolean).join('\n');
+  return `<a class="files-search-row${snippet ? ' has-snippet' : ''}" role="listitem" data-spa href="${esc(filesSearchHref(row))}" title="${esc(hint)}" data-path="${esc(row.path)}" data-match="${esc(row.match)}">
+    <span class="files-recent-icon" aria-hidden="true">${icon}</span>
+    <span class="files-search-main"><span class="files-recent-name"><span class="files-recent-file">${filesSearchMarked(row.name, row.match === 'path' || row.match === 'content' ? '' : state.q)}</span>${where ? `<span class="files-recent-where">${row.match === 'path' ? filesSearchMarked(where, state.q.split('/')[0]) : esc(where)}</span>` : ''}</span>${snippet}</span>
+    <span class="files-recent-when">${row.modified ? esc(FV.formatModified(row.modified)) : ''}</span>
+    <span class="files-recent-size">${row.size != null && row.kind !== 'folder' ? esc(FV.formatBytes(row.size)) : ''}</span></a>`;
+}
+
+function drawFilesSearch(box, state, { keepFocus = false } = {}) {
+  if (!box.isConnected) return;
+  const answer = state.answer;
+  const note = (text, tip) => `<div class="files-search-note muted">${esc(text)}${tip ? ` ${policyTip(tip)}` : ''}</div>`;
+  const indexing = answer?.indexing?.length ? note(`Still indexing ${answer.indexing.map((place) => place.path.split('/').at(-1) || 'files').join(', ')} — some files may be missing.`,
+    `${answer.indexing.reduce((n, place) => n + (place.files || 0), 0).toLocaleString()} files indexed so far. Files that existed before search came are read once; new ones are found as they are written.`) : '';
+  let list;
+  if (!state.q) list = `<div class="files-status muted">Type to search ${state.scope === 'folder' ? 'this folder' : state.scope === 'org' ? 'every project' : 'this project'}.</div>`;
+  else if (state.error) list = `<div class="files-status error">${esc(state.error)} <button type="button" class="btn sm ghost" id="files-search-retry">Try again</button></div>`;
+  else if (state.loading && !state.rows.length) list = '<div class="files-status muted" role="status" aria-busy="true">Searching…</div>';
+  else if (!state.rows.length) list = `<div class="files-status muted">No files match “${esc(state.q)}”.${answer && !answer.contents ? ` ${policyTip('Only names were searched: this project indexes names only (Settings → Data).')}` : ''}</div>`;
+  else list = state.rows.map((row) => filesSearchRowHtml(row, state)).join('');
+  const more = state.next && !state.error ? `<button type="button" class="btn sm ghost files-search-more" id="files-search-more"${state.loading ? ' disabled' : ''}>${state.loading ? 'Loading…' : 'Show more'}</button>` : '';
+  const partial = answer?.partial && state.rows.length ? note('Showing the newest of many matches.', 'So many files match that only the most recently changed are ranked. Type more to narrow it.') : '';
+  const focused = keepFocus && box.contains(document.activeElement) ? document.activeElement.dataset?.path : null;
+  box.innerHTML = `${indexing}<div class="files-recent-list files-search-list" role="list">${list}</div>${partial}${more}`;
+  box.querySelector('#files-search-retry')?.addEventListener('click', () => state.run());
+  box.querySelector('#files-search-more')?.addEventListener('click', () => state.run(true));
+  if (focused) [...box.querySelectorAll('.files-search-row')].find((row) => row.dataset.path === focused)?.focus();
 }
 
 // ── Files: Recent and bookmarks (wiki planned/files-drive D7, D8; features/project-files § Recent, Bookmarks) ──
@@ -30257,6 +30441,27 @@ async function hydrateProjectSecrets(proj) {
   } catch (error) { if (renderIsCurrent()) paneError(box, error, () => hydrateProjectSecrets(proj)); }
 }
 
+// Search inside files (wiki planned/files-drive D10): what Files search reads the words of. One compact row; the cost in its tooltip.
+const FILES_SEARCH_CONTENTS_TIP = 'Search always finds files by name. It can also find the words inside text files (code, notes, CSV, JSON), read when they are saved. Automatic does this for repositories, the wiki and data up to 10 GB; bigger data is searched by name unless you choose Everything. The index takes about 10–30% of the text’s size, and reading text uses some processing at each save.';
+function filesSearchSettingHtml() {
+  return `<div class="setting-rows files-search-setting"><div class="setting-row"><span class="setting-label">Search inside files ${policyTip(FILES_SEARCH_CONTENTS_TIP)}</span>
+    <span class="setting-value"><select id="files-search-contents" class="setting-input" aria-label="Search inside files" disabled>
+      <option value="auto">Automatic</option><option value="on">Everything</option><option value="off">Names only</option></select></span></div></div>`;
+}
+function wireFilesSearchSetting(box, proj) {
+  const select = box.querySelector('#files-search-contents');
+  if (!select) return;
+  const route = `/api/projects/${encodeURIComponent(proj.id)}/files/search/settings`;
+  api(route).then((state) => { if (!select.isConnected) return; select.value = state.contents || 'auto'; select.disabled = false; select.dataset.was = select.value; },
+    () => { if (select.isConnected) select.closest('.files-search-setting')?.remove(); });
+  select.addEventListener('change', async () => {
+    select.disabled = true;
+    try { await api(route, { method: 'PUT', body: JSON.stringify({ contents: select.value }) }); select.dataset.was = select.value; toast('Saved'); }
+    catch (error) { select.value = select.dataset.was || 'auto'; toast(plainError(error.message), true); }
+    finally { select.disabled = false; }
+  });
+}
+
 const ON_DEMAND_TIP = 'Tasks get a list of this folder instead of a full copy, and download only the top-level folders they need, so large data fits on their disk. Folders a task never downloads stay exactly as they are.';
 
 async function hydrateProjectData(proj) {
@@ -30272,7 +30477,7 @@ async function hydrateProjectData(proj) {
     const storageName = (id) => storageLocations.find((location) => location.id === id)?.name
       || storageLocations.find((location) => location.isDefault)?.name || 'Managed storage';
     if (!renderIsCurrent()) return;
-    box.innerHTML = `      ${resources.map((resource) => `<div class="project-resource-row" data-data-resource="${esc(resource.id)}"><div class="project-resource-main"><b>${esc(resource.name)}</b><div class="project-resource-meta"><span class="project-resource-location"><span>Inside each task</span><code>${esc(resource.target.path)}</code></span><span class="chip">${esc(storageName(resource.storageLocationId))}</span><span class="chip">${resource.access === 'write' ? 'Writable copy' : 'Read-only'}</span><span class="chip">${resource.publish === 'review' ? 'Changes go to Review' : 'Changes discarded'}</span>${resource.revision ? `<span title="Revision ${esc(resource.revision.id)}">${formatBytes(resource.revision.bytes)}</span>` : '<span>No data yet</span>'}</div></div>${resource.source?.shape === 'file' ? '' : `<label class="resource-on-demand">On demand ${policyTip(ON_DEMAND_TIP)}<input class="toggle resource-on-demand-toggle" type="checkbox" ${resource.onDemand ? 'checked' : ''} aria-label="Load ${esc(resource.name)} on demand"></label>`}<button class="btn sm resource-toggle">${resource.enabled ? 'Disable' : 'Enable'}</button><button class="btn sm danger resource-delete">Remove</button></div>`).join('')}
+    box.innerHTML = `${filesSearchSettingHtml()}      ${resources.map((resource) => `<div class="project-resource-row" data-data-resource="${esc(resource.id)}"><div class="project-resource-main"><b>${esc(resource.name)}</b><div class="project-resource-meta"><span class="project-resource-location"><span>Inside each task</span><code>${esc(resource.target.path)}</code></span><span class="chip">${esc(storageName(resource.storageLocationId))}</span><span class="chip">${resource.access === 'write' ? 'Writable copy' : 'Read-only'}</span><span class="chip">${resource.publish === 'review' ? 'Changes go to Review' : 'Changes discarded'}</span>${resource.revision ? `<span title="Revision ${esc(resource.revision.id)}">${formatBytes(resource.revision.bytes)}</span>` : '<span>No data yet</span>'}</div></div>${resource.source?.shape === 'file' ? '' : `<label class="resource-on-demand">On demand ${policyTip(ON_DEMAND_TIP)}<input class="toggle resource-on-demand-toggle" type="checkbox" ${resource.onDemand ? 'checked' : ''} aria-label="Load ${esc(resource.name)} on demand"></label>`}<button class="btn sm resource-toggle">${resource.enabled ? 'Disable' : 'Enable'}</button><button class="btn sm danger resource-delete">Remove</button></div>`).join('')}
       <details class="settings-disclosure compact" id="data-add-panel"><summary><b>Add data</b></summary>
         <div class="project-form-grid">
           <label class="form-row"><span>Name</span><input id="data-name" placeholder="Training data"></label>
@@ -30290,6 +30495,7 @@ async function hydrateProjectData(proj) {
         </div><div class="project-form-actions"><button class="btn sm primary" id="data-add">Add data</button></div>
       </details>
       ${hostLocal() ? '<button class="action-row" type="button" id="data-discover"><b>Discover from repo</b></button><div id="data-proposals"></div>' : ''}`;
+    wireFilesSearchSetting(box, proj);
     box.querySelectorAll('[data-data-resource]').forEach((row) => {
       const resource = resources.find((item) => item.id === row.dataset.dataResource);
       row.querySelector('.resource-toggle').addEventListener('click', async () => {
@@ -40010,6 +40216,8 @@ const HOST_COMMANDS = [
   { id: 'files.terminal', title: 'Terminal', key: 'ctrl+`', group: 'Files', available: () => isFilesTab() && !!$('#files-terminal'), run: () => $('#files-terminal')?.click() },
   // The Files keyboard (wiki features/project-files § Keyboard); the moves are in allCommands.
   { id: 'files.filter', title: 'Filter this folder', key: '/', group: 'Files', available: () => filesKeysHere() && !!filesListing(), run: () => openFilesFilter() },
+  // Search in Files (wiki planned/files-drive D10): the address bar's search mode, from anywhere on a Files page.
+  { id: 'files.search', title: 'Search files', key: 'S', group: 'Files', available: () => isFilesTab() && !!$('#files-search-open') && !filesSearching(), run: () => openFilesSearch() },
   { id: 'files.artifacts', title: 'Artifacts', key: 'g a', group: 'Files', available: () => isFilesTab() && !!$('#files-page'), run: () => goFilesArtifacts() },
   // Bookmark the row picked, else what is open (wiki planned/files-drive D8); ⇧B: a Shift command (with a typed name showing, a B).
   { id: 'files.bookmark', title: 'Bookmark', key: 'B', group: 'Files', available: () => isFilesTab() && !!filesBookmarkTarget(),
@@ -40681,7 +40889,7 @@ function openHelp() {
       + row(`${key('files.open')} / →`, 'Open') + row(`${key('files.up')} / ←`, 'Up a folder') + row(`${key('files.back')} ${key('files.forward')}`, 'Back / forward')
       + row(key('files.preview'), 'Preview') + row(key('files.select'), 'Select') + row(key('files.selectAll'), 'Select all')
       + row('Esc', 'Clear the name, the selection, the filter, then leave the list · from a file, back to its folder')
-      + row(key('files.filter'), 'Filter this folder') + row(key('files.address'), 'Type a path') + row(key('files.artifacts'), 'Artifacts')
+      + row(key('files.search'), 'Search files') + row(key('files.filter'), 'Filter this folder') + row(key('files.address'), 'Type a path') + row(key('files.artifacts'), 'Artifacts')
       + row(`${key('files.copy')} ${key('files.cut')} ${key('files.paste')}`, 'Copy, cut, paste') + row(key('files.delete'), 'Delete') + row(key('files.rename'), 'Rename')
       + row(`${key('files.newFile')} ${key('files.newFolder')} ${key('files.upload')}`, 'New file, new folder, upload')
       + row(key('files.bookmark'), 'Bookmark') + row(key('files.versions'), 'Versions of a file')

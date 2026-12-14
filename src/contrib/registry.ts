@@ -68,6 +68,7 @@ export const CORE_COMMANDS: CommandDecl[] = [
   { id: 'files.terminal', title: 'Terminal', keybinding: 'ctrl+`' },
   // The Files keyboard (wiki features/project-files § Keyboard); the moves (arrows, Home/End, PgUp/PgDn, with Shift) are the console's grammar.
   { id: 'files.filter', title: 'Filter this folder', keybinding: '/' },
+  { id: 'files.search', title: 'Search files', keybinding: 'S' },
   { id: 'files.artifacts', title: 'Artifacts', keybinding: 'g a' },
   { id: 'files.bookmark', title: 'Bookmark', keybinding: 'B' },
   { id: 'files.versions', title: 'Versions', keybinding: 'V' },
