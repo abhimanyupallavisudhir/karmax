@@ -5,7 +5,7 @@ import { fakeDropbox, fakeGoogleDrive, type FakeProvider } from './helpers/fake-
 import { ImportRefusal, type ImportAccounts } from '../src/platform/file-imports.js';
 import { projectActivity } from '../src/store/file-activity.js';
 import type { ImportView } from '../src/domain/file-imports.js';
-import { RateLimiter } from '../src/integrations/file-import-providers.js';
+import { RateLimiter, importHostAllowed } from '../src/integrations/file-import-providers.js';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 
@@ -45,12 +45,12 @@ function testAccounts(google: FakeProvider, dropbox: FakeProvider) {
 }
 
 async function fixture(options: { setupGoogle?: (p: FakeProvider) => void; setupDropbox?: (p: FakeProvider) => void; store?: string;
-  limits?: Record<string, number>; run?: boolean; gateway?: Record<string, unknown>; limiter?: RateLimiter } = {}) {
+  limits?: Record<string, number>; run?: boolean; gateway?: Record<string, unknown>; limiter?: RateLimiter; alsoAllowed?: string[] } = {}) {
   const google = await fakeGoogleDrive(options.setupGoogle);
   const dropbox = await fakeDropbox(options.setupDropbox);
   cleanups.push(() => google.close(), () => dropbox.close());
   const { accounts, tokens, refused } = testAccounts(google, dropbox);
-  const endpoints = { google: google.url, dropboxApi: dropbox.url, dropboxContent: dropbox.url };
+  const endpoints = { google: google.url, dropboxApi: dropbox.url, dropboxContent: dropbox.url, ...(options.alsoAllowed ? { alsoAllowed: options.alsoAllowed } : {}) };
   const limits = { pollMs: 50, leaseMs: 3_000, quotaRecheckMs: 300, reconnectRecheckMs: 300, ...options.limits };
   const f = await projectFilesFixture(cleanups, { ...(options.store ? { store: options.store } : {}),
     gateway: { ...options.gateway, fileImports: { endpoints, accounts, limits, ...(options.limiter ? { limiter: options.limiter } : {}),
@@ -435,23 +435,50 @@ describe('imports from Google Drive and Dropbox into Files', () => {
     expect((await f.read('site/data/raw/Dropbox/out.txt')).toString()).toBe('yes');
   }, 120_000);
 
-  it('never sends the account’s token to another site: a redirect is not followed, an export link elsewhere is not used', async () => {
-    const hits: string[] = [];
-    const spy = http.createServer((req, res) => { hits.push(`${req.url} ${req.headers.authorization ?? ''}`); res.end('stolen'); });
-    await new Promise<void>((resolve) => spy.listen(0, '127.0.0.1', () => resolve()));
-    cleanups.push(() => new Promise<void>((resolve) => spy.close(() => resolve())));
-    const elsewhere = `http://127.0.0.1:${(spy.address() as AddressInfo).port}`;
-    const f = await fixture({ setupGoogle: (p) => {
+  it('never sends the account’s token to another site: redirects followed only to the provider’s hosts, without it; others not followed', async () => {
+    const spy = async (answer: (url: string) => Buffer) => {
+      const hits: string[] = [];
+      const server = http.createServer((req, res) => { hits.push(`${req.url} ${req.headers.authorization ?? ''}`.trim()); res.end(answer(req.url ?? '')); });
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+      cleanups.push(() => new Promise<void>((resolve) => { server.closeAllConnections(); server.close(() => resolve()); }));
+      return { hits, url: `http://127.0.0.1:${(server.address() as AddressInfo).port}` };
+    };
+    let google!: FakeProvider;
+    // The provider's content host (as googleusercontent.com is), where its exports and downloads redirect.
+    const content = await spy((url) => {
+      const exported = /^\/export\/([^?]+)\?mime=(.+)$/.exec(url);
+      return exported ? Buffer.from(`EXPORT ${exported[1]} ${exported[2]}`) : google.files.get(url.slice(1))!.bytes!;
+    });
+    const elsewhere = await spy(() => Buffer.from('stolen'));
+    const f = await fixture({ alsoAllowed: [content.url], setupGoogle: (p) => {
+      google = p;
       smallDrive(p);
-      p.redirect.add('a'); p.redirectTo = elsewhere;
-      p.bigExports.add('d'); p.exportLinkTo = elsewhere;
+      p.redirect.add('a'); p.redirectTo = content.url;
+      p.bigExports.add('d'); p.exportRedirectTo = content.url;
     } });
     const started = await f.start({ connection: 'conn_drive', to: 'site/data/raw' });
-    const { import: done, errors } = await f.until(started.id, ['done', 'failed']);
-    expect(done.state).toBe('done');
-    expect(errors).toContainEqual({ path: 'My Drive/notes.txt', error: 'Google Drive sent the download elsewhere; it was not followed.' });
-    expect(errors).toContainEqual({ path: 'My Drive/Work/Plan.docx', error: 'Google Drive gave an export link to another site; it was not used.' });
-    expect(hits).toEqual([]);
+    const { import: done } = await f.until(started.id, ['done', 'failed']);
+    expect(done).toMatchObject({ state: 'done', files: { failed: 1 } });
+    expect((await f.read('site/data/raw/My Drive/notes.txt')).toString()).toBe('hello from drive\n');
+    expect((await f.read('site/data/raw/My Drive/Work/Plan.docx')).toString()).toBe('EXPORT d docx');
+    // Followed there without the token.
+    expect(content.hits.sort()).toEqual(['/a', '/export/d?mime=docx']);
+
+    // A redirect, or an export link, to a site that is not the provider's: not followed, not used, that file left out.
+    google.redirectTo = elsewhere.url;
+    google.files.get('b')!.revision = 'b2'; google.redirect.add('b');
+    google.exportRedirectTo = undefined; google.exportLinkTo = elsewhere.url;
+    google.files.get('d')!.revision = 'd2';
+    const again = await f.start({ connection: 'conn_drive', to: 'site/data/raw' });
+    const second = await f.until(again.id, ['done', 'failed']);
+    expect(second.errors).toContainEqual({ path: 'My Drive/Work/budget.csv', error: 'Google Drive sent the download to a site it isn’t known to use; it was not followed.' });
+    expect(second.errors).toContainEqual({ path: 'My Drive/Work/Plan.docx', error: 'Google Drive gave an export link to another site; it was not used.' });
+    expect(elsewhere.hits).toEqual([]);
+    expect(importHostAllowed('google-drive', 'https://doc-0s-1c-docs.googleusercontent.com/export/x')).toBe(true);
+    expect(importHostAllowed('google-drive', 'https://evil.com/?googleusercontent.com')).toBe(false);
+    expect(importHostAllowed('google-drive', 'http://docs.google.com/x')).toBe(false);
+    expect(importHostAllowed('dropbox', 'https://uc123.dl.dropboxusercontent.com/cd/0/get/x')).toBe(true);
+    expect(importHostAllowed('dropbox', 'https://www.googleapis.com/x')).toBe(false);
   }, 120_000);
 
   it('resuming is its starter’s; anyone who may change the data may stop it; people who only read see it, not the account', async () => {

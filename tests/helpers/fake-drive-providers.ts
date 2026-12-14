@@ -78,6 +78,8 @@ export interface FakeProvider {
   forbidden: Set<string>;
   /** Google only: export links pointing here instead (another site). */
   exportLinkTo?: string;
+  /** Google only: export links answer with a redirect here (as Google's do, to googleusercontent.com): `<exportRedirectTo>/export/<id>?mime=`. */
+  exportRedirectTo?: string;
   /** Downloads of these files answered with a redirect to `redirectTo`. */
   redirect: Set<string>;
   redirectTo?: string;
@@ -202,6 +204,7 @@ async function serve(kind: 'google' | 'dropbox', setup: (provider: FakeProvider)
       const exportLink = /^\/export-link\/([^/]+)$/.exec(url.pathname);
       if (exportLink) {
         const file = provider.files.get(decodeURIComponent(exportLink[1]!));
+        if (file && provider.exportRedirectTo) return send(307, {}, { location: `${provider.exportRedirectTo}/export/${file.id}?mime=${url.searchParams.get('mime')}` });
         return file ? stream({ ...file, bytes: Buffer.from(`EXPORT ${file.id} ${url.searchParams.get('mime')}`) }) : send(404, {});
       }
       // Revisions: this account only views (as with files shared with it), so Google refuses them.

@@ -17,6 +17,8 @@ export interface ProviderEndpoints {
   google: string;
   dropboxApi: string;
   dropboxContent: string;
+  /** Origins a download may also be redirected to (tests: a second fake host); the providers' own are always allowed. */
+  alsoAllowed?: string[];
 }
 export const PROVIDER_ENDPOINTS: ProviderEndpoints = {
   google: 'https://www.googleapis.com',
@@ -153,19 +155,15 @@ abstract class Client {
       const token = await this.options.token(fresh);
       let response: Response;
       try {
-        // Never followed: a redirect would carry the account's token to wherever it points.
-        response = await this.fetcher(url, { ...init, redirect: 'manual', headers: { ...init.headers, authorization: `Bearer ${token}` } });
+        response = await this.follow(url, init, token);
       } catch (error) {
+        if (error instanceof ProviderError) throw error;
         if (init.signal?.aborted) throw error;
         // The network, not the provider: once more after a moment, then said.
         if (attempt < 3) { await sleep(1000 * 2 ** attempt); continue; }
         throw new ProviderError(`${PROVIDER_NAMES[this.options.provider]} could not be reached: ${error instanceof Error ? error.message : String(error)}`, 502);
       }
       if (response.ok || (stream && response.status === 206)) return response;
-      if ((response.status >= 300 && response.status < 400) || response.type === 'opaqueredirect') {
-        await response.body?.cancel().catch(() => undefined);
-        throw new ProviderError(`${PROVIDER_NAMES[this.options.provider]} sent the download elsewhere; it was not followed.`, 422);
-      }
       const body = await response.text().catch(() => '');
       if (response.status === 401 || this.unauthorized(response, body)) {
         if (!fresh && response.status === 401) { fresh = true; continue; }
@@ -179,6 +177,34 @@ abstract class Client {
         continue;
       }
       throw this.failure(response, body);
+    }
+  }
+
+  /**
+   * One request, its redirects followed by hand (at most 5) and only to the
+   * provider's own hosts (`importHostAllowed`): the account's token goes to
+   * the host asked first only, never on a hop to another host (Google's
+   * export links answer with a redirect to googleusercontent.com).
+   */
+  private async follow(url: string, init: RequestInit & { headers?: Record<string, string> }, token: string): Promise<Response> {
+    const first = new URL(url).host;
+    let at = url;
+    let request: RequestInit = init;
+    for (let hop = 0; ; hop++) {
+      const headers: Record<string, string> = { ...init.headers };
+      if (new URL(at).host === first) headers.authorization = `Bearer ${token}`;
+      const response = await this.fetcher(at, { ...request, redirect: 'manual', headers });
+      // As HTTP says: 303 (and 301/302 after a POST) go on as a GET without the body; 307/308 keep both. A Range stays (a part's bytes).
+      if (response.status === 303 || ((response.status === 301 || response.status === 302) && request.method && request.method !== 'GET'))
+        request = { ...request, method: 'GET', body: null };
+      const location = response.headers.get('location');
+      if (!(response.status >= 300 && response.status < 400 && response.status !== 304) && response.type !== 'opaqueredirect') return response;
+      await response.body?.cancel().catch(() => undefined);
+      let next: URL | undefined;
+      try { next = location ? new URL(location, at) : undefined; } catch { next = undefined; }
+      if (!next || hop >= 5 || !importHostAllowed(this.options.provider, next.href, this.endpoints))
+        throw new ProviderError(`${PROVIDER_NAMES[this.options.provider]} sent the download to a site it isn’t known to use; it was not followed.`, 422);
+      at = next.href;
     }
   }
 
@@ -356,7 +382,7 @@ class GoogleDrive extends Client implements SourceProvider {
           { exportLinks?: Record<string, string> };
         const link = links.exportLinks?.[entry.export.mime];
         if (!link) throw new ProviderError('Google Drive has no export of this file in that format.', 422);
-        if (!googleHost(link, this.options.endpoints?.google)) throw new ProviderError('Google Drive gave an export link to another site; it was not used.', 422);
+        if (!importHostAllowed('google-drive', link, this.endpoints)) throw new ProviderError('Google Drive gave an export link to another site; it was not used.', 422);
         response = await this.request(link, { signal: controller.signal }, true);
       }
       const length = Number(response.headers.get('content-length'));
@@ -402,13 +428,22 @@ function binaryRevision(file: Record<string, unknown>): string {
   return head || md5 ? `${head}${md5}` : file.version !== undefined ? `v${String(file.version)}` : '';
 }
 
-/** An export link the account's token may go to: Google's own (docs.google.com, *.googleapis.com) over HTTPS, or the configured endpoint (tests). */
-export function googleHost(link: string, endpoint?: string): boolean {
+/** The hosts each provider serves files from, over HTTPS (a download or export is followed only there). */
+const PROVIDER_HOSTS: Record<ImportProvider, { exact: string[]; under: string[] }> = {
+  'google-drive': { exact: ['googleapis.com', 'docs.google.com', 'drive.google.com'], under: ['.googleapis.com', '.googleusercontent.com'] },
+  dropbox: { exact: [], under: ['.dropboxapi.com', '.dropboxusercontent.com'] },
+};
+
+/** Whether a link is one of `provider`'s own hosts over HTTPS, or one of the configured endpoints' origins (tests). */
+export function importHostAllowed(provider: ImportProvider, link: string, endpoints: Partial<ProviderEndpoints> = {}): boolean {
   let url: URL;
   try { url = new URL(link); } catch { return false; }
-  if (endpoint) { try { if (url.origin === new URL(endpoint).origin) return true; } catch { /* not a URL */ } }
+  const configured = [endpoints.google, endpoints.dropboxApi, endpoints.dropboxContent, ...(endpoints.alsoAllowed ?? [])]
+    .filter((one): one is string => !!one && !Object.values(PROVIDER_ENDPOINTS).includes(one));
+  for (const one of configured) { try { if (url.origin === new URL(one).origin) return true; } catch { /* not a URL */ } }
+  const hosts = PROVIDER_HOSTS[provider];
   return url.protocol === 'https:' && !url.username && !url.password && !url.port
-    && (url.hostname === 'docs.google.com' || url.hostname === 'googleapis.com' || url.hostname.endsWith('.googleapis.com'));
+    && (hosts.exact.includes(url.hostname) || hosts.under.some((suffix) => url.hostname.endsWith(suffix)));
 }
 
 // ── Dropbox (API v2) ──
