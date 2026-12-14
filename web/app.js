@@ -25378,6 +25378,7 @@ async function wireFilesView(proj) {
   }
   if (!shows()) return;
   S.filesNode = node;
+  watchFilesImports(pid);
   // A name typed in a folder ends when you open something (or go elsewhere).
   if (filesKeyState.jump?.place !== filesFocusPlace(node.path)) filesKeyState.jump = null;
   learnFilesWiki(pid, node);
@@ -25776,7 +25777,7 @@ const FILES_TRAY_PAUSE = '<svg viewBox="0 0 24 24" width="12" height="12" fill="
 const FILES_TRAY_RESUME = '<svg viewBox="0 0 24 24" width="12" height="12" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>';
 const FILES_TRAY_CLOSE = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>';
 const filesTrays = new Set();
-function filesTray(title, { cancel } = {}) {
+function filesTray(title, { cancel, background = false } = {}) {
   let stack = document.getElementById('files-trays');
   if (!stack) {
     stack = document.createElement('div');
@@ -25876,8 +25877,9 @@ function filesTray(title, { cancel } = {}) {
     tray.remove();
   });
   if (!cancel) $t('.files-tray-close').hidden = true;
-  filesTrays.add(tray);
-  installFilesLeaveGuard();
+  // Work the server does (an import) goes on when the page closes: no reason to ask before leaving.
+  if (!background) { filesTrays.add(tray); installFilesLeaveGuard(); }
+  tray.box = box;
   return tray.title(title);
 }
 // A tray that shows only if the work takes long enough to notice.
@@ -25895,6 +25897,247 @@ function installFilesLeaveGuard() {
     event.preventDefault();
     event.returnValue = '';
   });
+}
+
+// ── imports from Google Drive and Dropbox (wiki features/project-files § Imports) ──
+// Import from… (the New and Upload menus) picks an account and a folder there;
+// the server copies it here file by file and goes on with this page closed. Its
+// progress shows in a Files tray for as long as it runs, on any page of the
+// console, read from the server (so it comes back after a reload).
+const IMPORT_PROVIDERS = [
+  { id: 'google-drive', name: 'Google Drive', toolkit: 'googledrive', top: 'My Drive' },
+  { id: 'dropbox', name: 'Dropbox', toolkit: 'dropbox', top: 'Dropbox' },
+];
+const IMPORT_FOLDER_ICON = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>';
+const IMPORT_TIP = 'Copies the folder here, with everything in it. Google Docs, Sheets and Slides become Word, Excel and PowerPoint files. It keeps going if you close this page; importing the same folder again only brings what changed.';
+function filesImportMenuItems(pid) {
+  // Into a folder of the project's own files (a task's world takes no imports).
+  if (filesShownView().startsWith('task:') || !S.filesNode?.writable || S.filesNode.kind !== 'directory') return [];
+  return ['-', { label: 'Import from…', run: () => openFilesImport(pid, S.filesNode.path) }];
+}
+async function openFilesImport(pid, folder) {
+  const base = `/api/projects/${encodeURIComponent(pid)}/files/imports`;
+  const dialog = document.createElement('dialog');
+  dialog.className = 'mcp-dialog files-import';
+  dialog.setAttribute('aria-label', 'Import from');
+  dialog.innerHTML = `<div class="mcp-dialog-header"><h2>Import from ${policyTip(IMPORT_TIP)}</h2>
+      <button type="button" class="btn sm files-import-close" aria-label="Close">✕</button></div>
+    <div class="files-import-sources" role="radiogroup" aria-label="Where from">${IMPORT_PROVIDERS.map((provider) =>
+      `<button type="button" class="chip files-import-source" role="radio" aria-checked="false" data-provider="${provider.id}">${esc(provider.name)}</button>`).join('')}</div>
+    <div class="files-import-body" aria-live="polite"></div>
+    <p class="files-import-message" role="status"></p>
+    <div class="mcp-form-actions"><span class="files-import-into" title="${esc(folder || 'The project’s top level')}">Into ${esc(FV.parts(folder).pop() || 'the top level')}</span>
+      <button type="button" class="btn primary files-import-go" disabled>Import</button></div>`;
+  document.body.appendChild(dialog);
+  dialog.addEventListener('keydown', (event) => event.stopPropagation());
+  dialog.querySelector('.files-import-close').onclick = () => dialog.close();
+  dialog.addEventListener('close', () => dialog.remove(), { once: true });
+  dialog.showModal();
+  const body = dialog.querySelector('.files-import-body');
+  const go = dialog.querySelector('.files-import-go');
+  const message = (text) => { dialog.querySelector('.files-import-message').textContent = text || ''; };
+  // Where the picker is: the account, and the folders opened down to here.
+  const at = { provider: null, connection: null, trail: [], accounts: [] };
+  const loadAccounts = async () => {
+    try { at.accounts = (await api(`${base}/accounts`)).accounts || []; }
+    catch (error) { at.accounts = []; message(plainError(error.message)); }
+  };
+  const paintFolders = async () => {
+    const provider = IMPORT_PROVIDERS.find((one) => one.id === at.provider);
+    const here = at.trail.at(-1);
+    go.disabled = true;
+    go.textContent = `Import ${here ? `“${here.name}”` : provider.top}`;
+    body.innerHTML = `<nav class="files-import-crumbs" aria-label="Folder"><button type="button" class="link-btn" data-crumb="-1">${esc(provider.top)}</button>${
+      at.trail.map((one, i) => ` › <button type="button" class="link-btn" data-crumb="${i}">${esc(one.name)}</button>`).join('')}</nav>
+      <ul class="files-import-folders" aria-busy="true"><li class="files-import-empty">Loading…</li></ul>`;
+    body.querySelectorAll('[data-crumb]').forEach((crumb) => crumb.addEventListener('click', () => { at.trail = at.trail.slice(0, Number(crumb.dataset.crumb) + 1); void paintFolders(); }));
+    const list = body.querySelector('.files-import-folders');
+    try {
+      const query = new URLSearchParams({ connection: at.connection, ...(here ? { folder: here.id } : {}) });
+      const found = await api(`${base}/folders?${query}`);
+      if (!dialog.isConnected || at.trail.at(-1) !== here) return;
+      list.innerHTML = (found.folders || []).map((one) => `<li><button type="button" class="files-import-folder" data-id="${esc(one.id)}">${IMPORT_FOLDER_ICON}<span>${esc(one.name)}</span></button></li>`).join('')
+        || '<li class="files-import-empty">No folders in here</li>';
+      list.querySelectorAll('.files-import-folder').forEach((button) => button.addEventListener('click', () => {
+        at.trail.push({ id: button.dataset.id, name: button.textContent.trim() }); void paintFolders();
+      }));
+      go.disabled = false;
+    } catch (error) {
+      list.innerHTML = '';
+      message(plainError(error.message));
+      if (error.reconnect) offerConnect(provider, at.accounts.find((one) => one.connectionId === error.reconnect));
+    } finally { list.removeAttribute('aria-busy'); }
+  };
+  // No account (or one to sign in again): the Connect flow Settings uses.
+  const offerConnect = (provider, existing) => {
+    const button = document.createElement('button');
+    button.type = 'button'; button.className = 'btn sm'; button.textContent = existing ? 'Reconnect' : `Connect ${provider.name}`;
+    button.onclick = async () => {
+      const project = S.projects.find((one) => one.id === pid);
+      await openConnectorEditor(`?organizationId=${encodeURIComponent(project?.organizationId || S.organizationId)}&projectId=${encodeURIComponent(pid)}`,
+        async () => {}, { slug: provider.toolkit, name: provider.name }, existing?.connectionId ? { id: existing.connectionId, label: existing.label, ownerId: undefined, projectIds: [] } : undefined);
+      if (dialog.isConnected) { message(''); await loadAccounts(); await choose(provider.id); }
+    };
+    body.appendChild(button);
+  };
+  const choose = async (providerId) => {
+    at.provider = providerId; at.trail = []; message('');
+    dialog.querySelectorAll('.files-import-source').forEach((chip) => {
+      const on = chip.dataset.provider === providerId;
+      chip.classList.toggle('on', on); chip.setAttribute('aria-checked', String(on));
+    });
+    const provider = IMPORT_PROVIDERS.find((one) => one.id === providerId);
+    const mine = at.accounts.filter((one) => one.provider === providerId);
+    go.disabled = true;
+    body.innerHTML = '';
+    if (!mine.length) { body.innerHTML = `<p class="task-sub">No ${esc(provider.name)} account connected.</p>`; return offerConnect(provider); }
+    at.connection = (mine.find((one) => one.connectionId === at.connection) || mine[0]).connectionId;
+    const account = mine.find((one) => one.connectionId === at.connection);
+    if (account.status !== 'active') { body.innerHTML = `<p class="task-sub">${esc(account.label)} needs signing in again.</p>`; return offerConnect(provider, account); }
+    if (mine.length > 1) {
+      const pick = document.createElement('select');
+      pick.className = 'files-import-account'; pick.setAttribute('aria-label', 'Account');
+      pick.innerHTML = mine.map((one) => `<option value="${esc(one.connectionId)}"${one.connectionId === at.connection ? ' selected' : ''}>${esc(one.label)}${one.project ? ' (project)' : ''}</option>`).join('');
+      pick.onchange = () => { at.connection = pick.value; at.trail = []; void paintFolders(); };
+      dialog.querySelector('.files-import-sources').after(pick);
+    }
+    await paintFolders();
+  };
+  dialog.querySelectorAll('.files-import-source').forEach((chip) => chip.addEventListener('click', () => {
+    dialog.querySelector('.files-import-account')?.remove(); void choose(chip.dataset.provider);
+  }));
+  go.onclick = async () => {
+    go.disabled = true;
+    try {
+      const started = await api(base, { method: 'POST', body: JSON.stringify({ connection: at.connection,
+        ...(at.trail.length ? { source: at.trail.at(-1).id } : {}), ...(folder ? { to: folder } : {}) }) });
+      dialog.close();
+      showFilesImport(pid, started);
+      watchFilesImports(pid, true);
+    } catch (error) { message(plainError(error.message)); go.disabled = false; }
+  };
+  await loadAccounts();
+  if (!dialog.isConnected) return;
+  const first = IMPORT_PROVIDERS.find((provider) => at.accounts.some((one) => one.provider === provider.id)) || IMPORT_PROVIDERS[0];
+  await choose(first.id);
+}
+
+// The trays of imports, by id; a project's imports are read again every few seconds while one runs.
+const filesImportTrays = new Map();
+const filesImportWatch = { timers: new Map(), seen: new Map(), fails: new Map() };
+function importProgressText(one) {
+  const files = `${one.files.done.toLocaleString()} of ${one.files.found.toLocaleString()}${one.walking ? '+' : ''} files`;
+  return one.bytes.found ? `${files} · ${formatBytes(one.bytes.done)} of ${formatBytes(one.bytes.found)}` : files;
+}
+// The folder shown re-reads when an import's first files land in it (or below
+// it) and when the import ends — not at every batch, which would keep moving
+// the rows under the person.
+const filesImportLanded = new Map();
+function filesImportLandedHere(pid, one) {
+  const landed = one.files.done - one.files.skipped;
+  const before = filesImportLanded.get(one.id) || 0;
+  const over = !['queued', 'running', 'paused'].includes(one.state);
+  if (over) filesImportLanded.delete(one.id); else filesImportLanded.set(one.id, Math.max(before, landed));
+  if (!landed || (before && !over)) return;
+  const page = $('#files-page');
+  const shown = page?.dataset.path ?? '\u0000';
+  if (!page || page.dataset.project !== pid || page.dataset.view || S.filesView) return;
+  if (shown === FV.parent(one.destination) || shown === one.destination || shown.startsWith(`${one.destination}/`)) refreshFilesPage();
+}
+function showFilesImport(pid, one) {
+  filesImportLandedHere(pid, one);
+  const provider = IMPORT_PROVIDERS.find((p) => p.id === one.provider)?.name || 'the cloud';
+  let tray = filesImportTrays.get(one.id);
+  if (!tray && !['queued', 'running', 'paused'].includes(one.state)) return;
+  if (!tray) {
+    tray = filesTray(`Importing from ${provider}`, { background: true, cancel: () => {
+      // × stops it; what came over stays (a tray that is not stopped just hides).
+      if (!confirm(`Stop importing “${one.source.name}”? What’s already here stays.`)) { filesImportTrays.delete(one.id); return; }
+      api(`/api/projects/${encodeURIComponent(pid)}/files/imports/${encodeURIComponent(one.id)}/cancel`, { method: 'POST', body: '{}' })
+        .then(() => toast('Import stopped'), (error) => toast(plainError(error.message)));
+      filesImportTrays.delete(one.id);
+    } });
+    tray.box.dataset.import = one.id;
+    tray.box.querySelector('.files-tray-close').title = 'Stop or hide';
+    tray.pid = pid;
+    filesImportTrays.set(one.id, tray);
+  }
+  tray.box.querySelector('.files-tray-action')?.remove();
+  if (one.state === 'paused' || (one.state === 'running' && one.reason)) {
+    tray.title(one.reason === 'limited' ? `Importing from ${provider}` : `Import paused`).still();
+    tray.box.querySelector('.files-tray-detail').textContent = one.message || '';
+    tray.box.querySelector('.files-tray-detail').title = one.message || '';
+    // Reconnect and Resume are the starter's: the account is theirs (others see no connection).
+    if (!one.connectionId) return;
+    if (one.reason === 'reconnect') tray.action('Reconnect', () => openFilesImport(pid, FV.parent(one.destination)));
+    else if (one.reason === 'quota') tray.action('Resume', () => api(`/api/projects/${encodeURIComponent(pid)}/files/imports/${encodeURIComponent(one.id)}/resume`, { method: 'POST', body: '{}' })
+      .then(() => watchFilesImports(pid, true), (error) => toast(plainError(error.message))), 'Look again for room now');
+    return;
+  }
+  if (one.state === 'queued' || one.state === 'running') {
+    if (!tray.box.querySelector('.files-tray-bar')) tray.box.querySelector('.files-tray-head').insertAdjacentHTML('afterend',
+      '<div class="files-tray-bar" role="progressbar" aria-label="Progress"><span></span></div>');
+    tray.box.classList.add('working');
+    tray.title(`Importing from ${provider}`);
+    const known = !one.walking && one.files.found > 0;
+    const fraction = known ? (one.bytes.found ? one.bytes.done / one.bytes.found : one.files.done / one.files.found) : null;
+    tray.progress(fraction, importProgressText(one));
+    return;
+  }
+  // Over: what landed, and what was left out (and why), until dismissed.
+  filesImportTrays.delete(one.id);
+  const done = one.files.done - one.files.skipped;
+  const title = one.state === 'done' ? `Imported ${done.toLocaleString()} ${done === 1 ? 'file' : 'files'} from ${provider}`
+    : one.state === 'cancelled' ? 'Import stopped' : 'Import stopped: something went wrong';
+  const folders = one.folders?.failed || 0;
+  const why = [one.files.skipped ? `${one.files.skipped.toLocaleString()} already here` : '', one.files.failed ? `${one.files.failed.toLocaleString()} not imported` : '',
+    folders ? `${folders.toLocaleString()} ${folders === 1 ? 'folder' : 'folders'} not readable` : '',
+    one.state === 'failed' ? one.message || '' : ''].filter(Boolean).join(' · ');
+  if (!one.files.failed && !folders) return tray.end(title, { failed: one.state === 'failed', why });
+  api(`/api/projects/${encodeURIComponent(pid)}/files/imports/${encodeURIComponent(one.id)}`).then((found) => {
+    tray.end(title, { failed: true, why, items: (found.errors || []).map((error) => ({ name: error.path, tip: error.error })) });
+  }, () => tray.end(title, { failed: true, why }));
+}
+async function watchFilesImports(pid, soon = false) {
+  if (!pid || (filesImportWatch.timers.has(pid) && !soon)) return;
+  clearTimeout(filesImportWatch.timers.get(pid));
+  // Looked at most every 30 s while nothing runs; every 2 s while one does.
+  const last = filesImportWatch.seen.get(pid) || 0;
+  if (!soon && Date.now() - last < 30_000) return;
+  filesImportWatch.seen.set(pid, Date.now());
+  const base = `/api/projects/${encodeURIComponent(pid)}/files/imports`;
+  let imports = [];
+  // A refusal or a "not there" is an answer, final: what it covers leaves the tray, and nothing is asked again. Only the network or the server failing is retried.
+  const final = (error) => error?.status === 403 || error?.status === 404;
+  const drop = (id, tray) => { tray.remove(); filesImportTrays.delete(id); };
+  try {
+    // Every import still going, however old; and each one a tray shows that has ended since (to say how it ended).
+    imports = (await api(`${base}?active=1&limit=100`)).imports || [];
+    for (const [id, tray] of filesImportTrays) {
+      if (tray.pid !== pid || imports.some((one) => one.id === id)) continue;
+      const found = await api(`${base}/${encodeURIComponent(id)}`).catch((error) => (final(error) ? null : Promise.reject(error)));
+      if (found?.import) imports.push(found.import);
+      else drop(id, tray);
+    }
+    filesImportWatch.fails.delete(pid);
+  } catch (error) {
+    if (final(error)) {
+      for (const [id, tray] of filesImportTrays) if (tray.pid === pid) drop(id, tray);
+      filesImportWatch.fails.delete(pid); filesImportWatch.timers.delete(pid);
+      return;
+    }
+    // Not answered: asked again, less and less often; a tray says it can't tell rather than look as if it moves.
+    const fails = (filesImportWatch.fails.get(pid) || 0) + 1;
+    filesImportWatch.fails.set(pid, fails);
+    if (fails >= 3) for (const tray of filesImportTrays.values()) if (tray.pid === pid && tray.box.classList.contains('working')) tray.progress(null, 'Can’t reach tavya: trying again…');
+    filesImportWatch.timers.set(pid, setTimeout(() => { filesImportWatch.timers.delete(pid); watchFilesImports(pid, true); }, Math.min(60_000, 2_000 * 2 ** fails)));
+    return;
+  }
+  const ours = imports.filter((one) => ['queued', 'running', 'paused'].includes(one.state) || filesImportTrays.has(one.id));
+  for (const one of ours) showFilesImport(pid, one);
+  const running = ours.some((one) => one.state === 'queued' || one.state === 'running');
+  if (!running && !ours.some((one) => one.state === 'paused')) { filesImportWatch.timers.delete(pid); return; }
+  filesImportWatch.timers.set(pid, setTimeout(() => { filesImportWatch.timers.delete(pid); watchFilesImports(pid, true); }, running ? 2_000 : 15_000));
 }
 
 // ── uploads: files and folders, from a picker, a drop or a paste ──
@@ -26446,6 +26689,7 @@ function filesFolderMenu(pid) {
     { label: 'New folder', keys: commandKeys('files.newFolder'), run: () => newFilesItem(pid, true) },
     { label: 'Upload files', keys: commandKeys('files.upload'), run: () => pickFilesToUpload(pid, false) },
     { label: 'Upload a folder', run: () => pickFilesToUpload(pid, true) },
+    ...filesImportMenuItems(pid),
     '-',
     { label: 'Paste', keys: commandKeys('files.paste'), disabled: !filesClip(), run: () => pasteFiles(pid) },
     // The folder itself (wiki features/project-files § Ask and tasks on files).
@@ -26457,7 +26701,8 @@ function filesFolderMenu(pid) {
 function openFilesUploadMenu(pid) {
   const at = $('#files-upload');
   if (!at) return pickFilesToUpload(pid, false);
-  openFilesMenu(at, [{ label: 'Files', run: () => pickFilesToUpload(pid, false) }, { label: 'A folder', run: () => pickFilesToUpload(pid, true) }]);
+  openFilesMenu(at, [{ label: 'Files', run: () => pickFilesToUpload(pid, false) }, { label: 'A folder', run: () => pickFilesToUpload(pid, true) },
+    ...filesImportMenuItems(pid)]);
 }
 
 // ── the page's tools and rows ──

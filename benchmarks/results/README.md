@@ -340,3 +340,17 @@ among 200,000 other activity rows, 8-CPU E2B ([file-events-2026-12-14.json](file
   20,000 files logged one by one, all watched, 1.08 s.
 - **Dispatcher** (existing, per event): 2,100 events offered to one series 5.1 s on PostgreSQL 16 (0.57 s SQLite), 60 runs
   started (60 an hour), each 15-s sweep while the rest wait 0.31 s. Wiki `features/project-files` § Automations.
+
+## Imports from Google Drive and Dropbox (files-imports-*)
+
+`tests/files-imports-scale.test.ts` (task #1453, Files D3) against a fake Google Drive on loopback, into a real restic
+repository on local disk (8 vCPU / 8 GB E2B). Run with `KARMAX_IMPORT_BENCH_OUT=<dir>` to record, and
+`KARMAX_IMPORT_BIG_BYTES=5368709120` for the 5 GiB file (the suite streams 96 MiB).
+
+- **10,000 small files in 100 folders** ([files-imports-tree-2026-12-14.json](files-imports-tree-2026-12-14.json)): 41.8 s
+  with the provider's rate limit lifted (239 files/s: the engine), **51 versions**; a re-run skips all 10,000 in 2.7 s
+  without one download. 10,103 provider requests, so at Drive's cap in production (10 requests/s per account) **≈ 17 min**:
+  a tree of small files is bound by the cap, not by tavya.
+- **One 5 GiB file** ([files-imports-big-file-2026-12-14.json](files-imports-big-file-2026-12-14.json)): 59.5 s (86 MiB/s),
+  10 Range requests of 512 MiB streamed into a resumable upload; **the process's memory peaked 306 MiB above its start**
+  (96 MiB: 313 MiB, 700 MiB: 327 MiB — flat in the file's size). Read back whole, SHA-256 equal.

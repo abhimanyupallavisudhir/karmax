@@ -103,6 +103,7 @@ export const TOOL_NOTES: Readonly<Record<string, ToolNote>> = {
   import_task_branch: changes('Import another task’s branch', { idempotent: true, openWorld: true }),
   refresh_upstream: changes('Fetch the upstream branch', { idempotent: true, openWorld: true }),
   verify_resource_revision: reads('Verify a version of project data'),
+  import_files: changes('Import files from Google Drive or Dropbox', { openWorld: true }),
   propose_project_resource: changes('Propose project data'),
   list_github_actions_runs: reads('List GitHub Actions runs', { openWorld: true }),
   list_github_actions_workflows: reads('List GitHub Actions workflows', { openWorld: true }),
