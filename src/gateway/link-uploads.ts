@@ -84,7 +84,7 @@ export interface LinkUploadDeps {
   /** The content identity of the file at `path` now, if any. */
   identity(link: FileLink, path: string): Promise<string | undefined>;
   /** Stage a one-request upload's body on this host. */
-  stage(req: http.IncomingMessage, link: FileLink, actor: string): Promise<{ file: string; size: number; drop(): void }>;
+  stage(body: AsyncIterable<Uint8Array>, link: FileLink, actor: string): Promise<{ file: string; size: number; drop(): void }>;
   /** After a file landed: the audit and Files' change notice. */
   landed(link: FileLink, actor: string, name: string, size: number): Promise<void>;
   /** A complete resumable upload written: its row and anchor go. */
@@ -260,7 +260,7 @@ export class LinkUploads {
       res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', ...headers });
       res.end(JSON.stringify(body));
     };
-    let staged: { file: string; size: number; drop(): void } | undefined, record: string | undefined;
+    let staged: { file: string; size: number; drop(): void } | undefined, record: string | undefined, arrived = 0;
     try {
       const link = await this.link(id);
       const name = dropName(url.searchParams.get('name') ?? '');
@@ -270,7 +270,8 @@ export class LinkUploads {
       const row = record = crypto.randomBytes(18).toString('base64url');
       const declared = Number(req.headers['content-length']);
       await insertLinkUpload(this.deps.store.db, { id: row, projectId: link.projectId, link: actor, client, size: Number.isSafeInteger(declared) && declared > 0 ? declared : 0, createdAt: now });
-      staged = await this.deps.stage(req, link, actor);
+      // Every byte read counts, however staging stops (cut off, too big, the disk).
+      staged = await this.deps.stage((async function* () { for await (const chunk of req) { arrived += (chunk as Buffer).length; yield chunk as Buffer; } })(), link, actor);
       await setLinkUploadSize(this.deps.store.db, row, staged.size);
       const source = staged;
       const saved = await this.place(link, name, async (candidate) => {
@@ -280,8 +281,8 @@ export class LinkUploads {
       });
       return json(200, { name: saved, size: staged.size });
     } catch (error) {
-      // Cut off or refused before it was all here: nothing was kept, so nothing counts (its file still does).
-      if (record && !staged) await setLinkUploadSize(this.deps.store.db, record, 0).catch(() => undefined);
+      // Cut off or refused before it was all here: what arrived counts, not what it announced.
+      if (record && !staged) await setLinkUploadSize(this.deps.store.db, record, arrived).catch(() => undefined);
       const { status, message, headers } = this.reason(error);
       return json(status, { error: message }, headers);
     } finally { staged?.drop(); }

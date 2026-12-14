@@ -12,7 +12,7 @@ import type { SqlDatabase } from './sql.js';
  *   are what arrived: a resumable upload holds what it declared (`size`) only
  *   while it goes on (its `resumable_uploads` row, same id, read by the link's
  *   actor as principal or by the address's rows); a one-request upload's row
- *   has what it staged.
+ *   has what it received (staged, or read before it was cut off).
  * - A resumable upload saved through the link records the name it got
  *   (`savedAs`), so an answer lost on the way is given again rather than the
  *   file saved twice; `saving` is the name a save is trying, so one cut off
@@ -74,7 +74,7 @@ export async function getLinkUpload(db: SqlDatabase, id: string): Promise<LinkUp
   return row ? fromRow(row) : undefined;
 }
 
-/** What arrived, once it is all that counts: a one-request upload's once staged (0 when it failed before), a given-up one's
+/** What arrived, once it is all that counts: a one-request upload's once staged (or read before it failed), a given-up one's
  * (its row was made with what it declared). */
 export async function setLinkUploadSize(db: SqlDatabase, id: string, size: number): Promise<void> {
   await db.prepare('UPDATE file_link_uploads SET size = ? WHERE id = ?').run(size, id);
@@ -105,7 +105,7 @@ const HOLDS = '(COALESCE(u.busyUntil, 0) > ? OR u.updatedAt > ?)';
 
 /**
  * The usage read (parameters: the key, since, now, now − LINK_UPLOAD_RESERVE_MS, the key, since): each row's
- * size — what was declared, what a one-request upload staged, what a given-up one received
+ * size — what was declared, what a one-request upload received, what a given-up one received
  * — less what open uploads that stopped declared and never sent. benchmarks/link-uploads.ts prints its plan.
  */
 export const linkUploadUsageSql = (column: 'link' | 'client') => `SELECT COUNT(*) AS files,
