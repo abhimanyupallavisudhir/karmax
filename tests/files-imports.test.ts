@@ -106,7 +106,7 @@ describe('imports from Google Drive and Dropbox into Files', () => {
     const { import: done, errors } = await f.until(started.id, ['done', 'failed', 'paused']);
     expect(done.state, JSON.stringify(done)).toBe('done');
     expect(done.files).toEqual({ found: 10, done: 9, skipped: 0, failed: 1 });
-    expect(errors).toEqual([{ path: 'Work/Survey', error: 'Google Forms can’t be exported as a file.' }]);
+    expect(errors).toEqual([{ path: 'My Drive/Work/Survey', error: 'Google Forms can’t be exported as a file.' }]);
 
     const root = 'site/data/raw/My Drive';
     expect((await f.read(`${root}/notes.txt`)).toString()).toBe('hello from drive\n');

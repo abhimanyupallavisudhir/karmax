@@ -1,0 +1,203 @@
+import { afterEach, describe, expect, it } from 'vitest';
+import { capsOf, projectFilesFixture } from './helpers/project-files-fixture.js';
+import { fakeDropbox, fakeGoogleDrive, type FakeProvider } from './helpers/fake-drive-providers.js';
+import { organizationScope } from '../src/autonomy/vault-keys.js';
+import { ProviderAuthError, ProviderLimited, RateLimiter, sourceProvider } from '../src/integrations/file-import-providers.js';
+import { candidateName, connectionProvider, exportedName, googleUnimportable, safeName } from '../src/domain/file-imports.js';
+import { importFilesRequest } from '../src/platform/import-files-tool.js';
+import {
+  FILE_IMPORT_TABLES, claimFileImport, insertFileImport, nextImportFolder, nextImportItems, planImportItems, recordImportPage, renewFileImportClaim,
+  seenImport, setFileImportState, settleImportItems,
+} from '../src/store/file-imports.js';
+import { Store } from '../src/store/db.js';
+
+// Imports from Google Drive and Dropbox (wiki features/project-files §
+// Imports): the accounts they read (a person's own app connection, its token
+// from the vault, never another person's), the provider clients against fake
+// servers, the names rules, the agent tool's requests, and the tables' SQL on
+// SQLite and PostgreSQL 16.
+
+const cleanups: Array<() => Promise<void> | void> = [];
+afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
+
+const backends = [{ name: 'SQLite', url: ':memory:' },
+  ...(process.env.KARMAX_TEST_POSTGRES_URL ? [{ name: 'PostgreSQL', url: process.env.KARMAX_TEST_POSTGRES_URL }] : [])];
+
+async function until(check: () => Promise<boolean>, ms = 60_000): Promise<void> {
+  const deadline = Date.now() + ms;
+  while (!(await check())) {
+    if (Date.now() > deadline) throw new Error('timed out');
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+}
+
+describe('an import reads a person’s own connected account, through its OAuth token', () => {
+  it.each(backends)('uses the Google Drive MCP account’s token from the vault for its owner, and nobody else’s ($name)', async ({ url }) => {
+    const google = await fakeGoogleDrive((p) => {
+      p.folder({ id: 'f-1', name: 'Shared stuff', parent: 'root' });
+      p.add({ id: 'x', name: 'x.txt', parent: 'f-1', bytes: Buffer.from('from the vault token') });
+      p.sharedDrives.push({ id: 'sd1', name: 'Team drive' });
+    });
+    cleanups.push(() => google.close());
+    const f = await projectFilesFixture(cleanups, { ...(url !== ':memory:' ? { store: url } : {}),
+      gateway: { fileImports: { endpoints: { google: google.url }, limits: { pollMs: 50 } } } });
+    const org = f.project.organizationId!;
+    await f.store.setOrganizationMembership(org, 'alice', 'member');
+    await f.store.setOrganizationMembership(org, 'bob', 'member');
+    // alice's own Google Drive account (Google's Drive MCP server), signed in: its tokens are in the vault.
+    const now = Date.now();
+    await f.store.kvSet('service-connection:conn_alice', JSON.stringify({ id: 'conn_alice', organizationId: org, ownerId: 'alice', toolkit: '',
+      label: 'Google Drive', projectIds: [f.project.id], status: 'active', createdAt: now, updatedAt: now, revision: 'r1',
+      mcp: { type: 'http', url: 'https://drivemcp.googleapis.com/mcp/v1', auth: 'oauth' } }));
+    const broker = (f.gateway as any).deps.broker;
+    await broker.registerHandle('service-connection-mcp:conn_alice', JSON.stringify({ tokens: { access_token: google.token, token_type: 'Bearer' },
+      expiresAt: now + 3_600_000 }), organizationScope(org));
+    const alice = (await f.tokens.mintPrincipal('user:alice', capsOf('maintainer') as string[], f.project.id)).token;
+    const bob = (await f.tokens.mintPrincipal('user:bob', capsOf('maintainer') as string[], f.project.id)).token;
+    const call = async (token: string, method: string, path: string, body?: unknown) => {
+      const response = await fetch(`${f.server.url}/api/projects/${f.project.id}/files/imports${path}`, { method,
+        headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, ...(body ? { body: JSON.stringify(body) } : {}) });
+      return { status: response.status, body: await response.json() as any };
+    };
+    expect((await call(alice, 'GET', '/accounts')).body.accounts).toEqual([{ connectionId: 'conn_alice', provider: 'google-drive', label: 'Google Drive', status: 'active' }]);
+    // Shared with the project, it is still alice's: bob may not import from it, nor see it offered.
+    expect((await call(bob, 'GET', '/accounts')).body.accounts).toEqual([]);
+    expect((await call(bob, 'POST', '', { connection: 'conn_alice', to: 'site/data/raw' })).status).toBe(403);
+    // The picker: shared drives first at the top.
+    expect((await call(alice, 'GET', '/folders?connection=conn_alice')).body.folders).toEqual([{ id: 'drive:sd1', name: 'Team drive' }, { id: 'f-1', name: 'Shared stuff' }]);
+    const started = await call(alice, 'POST', '', { connection: 'conn_alice', source: 'f-1', to: 'site/data/raw' });
+    expect(started.status, JSON.stringify(started.body)).toBe(201);
+    await until(async () => (await call(alice, 'GET', `/${started.body.id}`)).body.import.state === 'done');
+    expect(Buffer.from(await (await f.get('site/data/raw/Shared stuff/x.txt', alice, true)).arrayBuffer()).toString()).toBe('from the vault token');
+    // Every request carried the vault's token; none was ever given to a caller.
+    expect(google.log.every((entry) => entry.status !== 401)).toBe(true);
+    expect(JSON.stringify((await call(alice, 'GET', '')).body)).not.toContain(google.token);
+  }, 120_000);
+});
+
+describe('provider clients', () => {
+  const client = (provider: FakeProvider, kind: 'google-drive' | 'dropbox', token = async () => provider.token, patienceMs?: number) =>
+    sourceProvider({ provider: kind, key: `${kind}:${Math.random()}`, token, limiter: new RateLimiter(),
+      endpoints: { google: provider.url, dropboxApi: provider.url, dropboxContent: provider.url }, ...(patienceMs ? { patienceMs } : {}) });
+
+  it('pages through a big Drive folder and exports a large Google document through its export link', async () => {
+    const google = await fakeGoogleDrive((p) => {
+      for (let i = 0; i < 2_500; i++) p.add({ id: `n${i}`, name: `n-${i}.txt`, parent: 'root', bytes: Buffer.from(String(i)) });
+      p.add({ id: 'doc', name: 'Huge report', parent: 'root', mime: 'application/vnd.google-apps.document' });
+      p.bigExports.add('doc');
+    });
+    cleanups.push(() => google.close());
+    const drive = client(google, 'google-drive');
+    let page: string | undefined, count = 0, pages = 0;
+    do { const listed = await drive.list('root', page); count += listed.entries.length; page = listed.next; pages++; } while (page);
+    expect(count).toBe(2_501);
+    expect(pages).toBe(3);
+    const { body } = await drive.download({ id: 'doc', name: 'Huge report.docx', revision: 'v7',
+      export: { mime: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', extension: 'docx' } });
+    const chunks: Buffer[] = [];
+    for await (const chunk of body) chunks.push(Buffer.from(chunk));
+    expect(Buffer.concat(chunks).toString()).toBe('EXPORT doc docx');
+  }, 60_000);
+
+  it('asks for a fresh token once after a 401, then says to sign in again; waits out 429s, then says it is limited', async () => {
+    const dropbox = await fakeDropbox((p) => { p.add({ id: 'id:a', name: 'a.txt', parent: '', bytes: Buffer.from('a') }); });
+    cleanups.push(() => dropbox.close());
+    const asked: boolean[] = [];
+    let current = 'stale';
+    const box = client(dropbox, 'dropbox', async (fresh?: boolean) => { asked.push(!!fresh); if (fresh) current = dropbox.token; return current; });
+    expect((await box.list('')).entries.map((entry) => entry.name)).toEqual(['a.txt']);
+    expect(asked).toEqual([false, true]);
+    const refused = client(dropbox, 'dropbox', async () => 'never');
+    await expect(refused.list('')).rejects.toBeInstanceOf(ProviderAuthError);
+    dropbox.ratePerSecond = 1;
+    const impatient = client(dropbox, 'dropbox', async () => dropbox.token, 1_500);
+    const results = await Promise.allSettled([impatient.list(''), impatient.list(''), impatient.list(''), impatient.list('')]);
+    expect(results.some((result) => result.status === 'rejected' && result.reason instanceof ProviderLimited)).toBe(true);
+  }, 60_000);
+
+  it('keeps each account under its rate', async () => {
+    let now = 0;
+    const limiter = new RateLimiter({ test: { perSecond: 5, burst: 2 } }, () => now);
+    const started = Date.now();
+    // Time is the limiter's own: two in the burst, then one per 200 ms (real waits, kept short).
+    await limiter.take('k', 'test'); await limiter.take('k', 'test');
+    const third = limiter.take('k', 'test');
+    now += 200;
+    await third;
+    expect(Date.now() - started).toBeLessThan(1_000);
+  });
+});
+
+describe('names and accounts', () => {
+  it('turns provider names into Files names and keeps two of one name apart', () => {
+    expect(safeName('Q1/Q2 plans')).toBe('Q1_Q2 plans');
+    expect(safeName('..')).toBe('__');
+    expect(safeName('  ')).toBe('_');
+    expect(safeName('bell\u0007.txt')).toBe('bell.txt');
+    expect(Buffer.byteLength(safeName(`${'é'.repeat(300)}.pdf`))).toBeLessThanOrEqual(240);
+    expect(safeName(`${'é'.repeat(300)}.pdf`).endsWith('.pdf')).toBe(true);
+    expect(candidateName('report.pdf', 1)).toBe('report.pdf');
+    expect(candidateName('report.pdf', 2)).toBe('report (2).pdf');
+    expect(candidateName('v1.2 final', 3, true)).toBe('v1.2 final (3)');
+    expect(exportedName('Plan', 'docx')).toBe('Plan.docx');
+    expect(exportedName('Plan.DOCX', 'docx')).toBe('Plan.DOCX');
+    expect(googleUnimportable('application/vnd.google-apps.form')).toBe('Google Forms can’t be exported as a file.');
+    expect(googleUnimportable('application/vnd.google-apps.document')).toBeUndefined();
+    expect(googleUnimportable('image/png')).toBeUndefined();
+  });
+
+  it('knows which app connections are Drive or Dropbox accounts', () => {
+    expect(connectionProvider({ toolkit: 'googledrive' })).toBe('google-drive');
+    expect(connectionProvider({ toolkit: 'dropbox' })).toBe('dropbox');
+    expect(connectionProvider({ toolkit: '', mcp: { url: 'https://drivemcp.googleapis.com/mcp/v1' } })).toBe('google-drive');
+    expect(connectionProvider({ toolkit: '', mcp: { url: 'https://mcp.dropbox.com/mcp' } })).toBe('dropbox');
+    expect(connectionProvider({ toolkit: 'gmail' })).toBeUndefined();
+    expect(connectionProvider({ toolkit: '', mcp: { url: 'https://gmailmcp.googleapis.com/mcp/v1' } })).toBeUndefined();
+  });
+
+  it('the import_files tool asks the same routes the console does', () => {
+    expect(importFilesRequest({ action: 'accounts', projectId: 'p 1' })).toEqual(['GET', '/api/projects/p%201/files/imports/accounts']);
+    expect(importFilesRequest({ action: 'folders', projectId: 'p', connection: 'c', folder: 'id:x' })).toEqual(['GET', '/api/projects/p/files/imports/folders?connection=c&folder=id%3Ax']);
+    expect(importFilesRequest({ action: 'start', projectId: 'p', connection: 'c', folder: 'f', to: 'Docs' })).toEqual(['POST', '/api/projects/p/files/imports', { connection: 'c', source: 'f', to: 'Docs' }]);
+    expect(importFilesRequest({ action: 'cancel', projectId: 'p', import: 'imp_1' })).toEqual(['POST', '/api/projects/p/files/imports/imp_1/cancel', {}]);
+    expect(() => importFilesRequest({ action: 'status', projectId: 'p' })).toThrow('status needs import');
+  });
+});
+
+describe.each(backends)('the imports’ tables ($name)', ({ url }) => {
+  it('claims with a lease, records a page once, plans, settles, and remembers what it put where', async () => {
+    const store = await Store.create(url);
+    cleanups.push(() => store.close());
+    await store.db.exec(FILE_IMPORT_TABLES);
+    const db = store.db;
+    const row = await insertFileImport(db, { id: 'imp_1', organizationId: 'o', projectId: 'p', principal: 'user:alice', actor: 'user:alice', connectionId: 'c',
+      provider: 'google-drive', account: 'Drive', sourceId: 'root', sourceName: 'My Drive', destination: 'My Drive', attachmentId: 'att', inside: 'My Drive' }, 1_000);
+    expect(row).toMatchObject({ state: 'queued', walking: true, filesFound: 0 });
+    const claimed = await claimFileImport(db, 2_000, 60_000);
+    expect(claimed?.id).toBe('imp_1');
+    // Held: nobody else claims it until the lease lapses.
+    expect(await claimFileImport(db, 3_000, 60_000)).toBeUndefined();
+    expect(await renewFileImportClaim(db, 'imp_1', claimed!.claimToken!, 90_000)).toBe(true);
+    const folder = (await nextImportFolder(db, 'imp_1'))!;
+    const page = { items: [{ folder: '', name: 'a.txt', kind: 'file' as const, sourceId: 'a', revision: 'r1', size: 10, mtime: 5 },
+      { folder: '', name: 'Form', kind: 'file' as const, sourceId: 'f', revision: 'v1', state: 'failed' as const, error: 'no' }],
+    folders: [{ sourceId: 'sub', path: 'Sub' }], next: 'page-2' };
+    expect(await recordImportPage(db, 'imp_1', claimed!.claimToken!, folder, page, 4_000)).toBe(true);
+    // The same page again (a lease lost and taken back) records nothing twice.
+    expect(await recordImportPage(db, 'imp_1', claimed!.claimToken!, folder, page, 4_000)).toBe(true);
+    expect(await recordImportPage(db, 'imp_1', 'not-mine', { ...folder, page: 'page-2' }, { items: [], folders: [] }, 4_000)).toBe(false);
+    const items = await nextImportItems(db, 'imp_1', 10);
+    expect(items.map((item) => item.name)).toEqual(['a.txt']);
+    await planImportItems(db, 'imp_1', [{ seq: items[0]!.seq, target: 'My Drive/a.txt', prior: '' }]);
+    const planned = (await nextImportItems(db, 'imp_1', 10))[0]!;
+    expect(planned).toMatchObject({ state: 'planned', target: 'My Drive/a.txt', prior: '' });
+    await settleImportItems(db, row, [{ item: planned, state: 'done', contentId: 'cid' }], 5_000);
+    expect(await seenImport(db, 'att', 'My Drive/a.txt')).toEqual({ provider: 'google-drive', sourceId: 'a', revision: 'r1', contentId: 'cid' });
+    const after = (await claimFileImport(db, 100_000, 60_000))!;
+    expect(after).toMatchObject({ filesFound: 2, filesDone: 1, filesFailed: 1, bytesFound: 10, bytesDone: 10 });
+    expect(await setFileImportState(db, 'imp_1', { state: 'done', finishedAt: 6_000 }, 6_000, after.claimToken)).toBe(true);
+    // Ended: never claimed again, never changed again.
+    expect(await claimFileImport(db, 200_000, 60_000)).toBeUndefined();
+    expect(await setFileImportState(db, 'imp_1', { state: 'running' }, 7_000)).toBe(false);
+  }, 60_000);
+});

@@ -232,7 +232,10 @@ export class FileImports {
   async get(projectId: string, id: string): Promise<{ import: ImportView; errors: ImportError[] } | undefined> {
     const row = await getFileImport(this.deps.store.db, id);
     if (!row || row.projectId !== projectId) return undefined;
-    return { import: importView(row), errors: await failedImportItems(this.deps.store.db, id) };
+    // Named from the folder the import made (where it was started), as they would have landed.
+    const top = row.destination.split('/').pop()!;
+    const errors = (await failedImportItems(this.deps.store.db, id)).map((error) => ({ ...error, path: join(top, error.path) }));
+    return { import: importView(row), errors };
   }
 
   /** The import's row, if it is the project's (the gateway decides who may act on it). */
@@ -301,7 +304,7 @@ export class FileImports {
   }
   private halted = false;
 
-  private wake(): void { for (const done of [...this.waiting]) done(); }
+  private wake(): void { for (const done of this.waiting) done(); }
 
   private async loop(): Promise<void> {
     while (this.running) {
