@@ -80,3 +80,15 @@ it('builds nothing for a checkout without a deriver (a rollback to an older comm
   const kept = host({ services: ['app', 'deriver'], command: 'prune_build_cache' });
   expect(kept.calls.map((call) => call.args.join(' '))).not.toContain('image rm karmax-deriver');
 });
+
+it('installs tesseract with every language OCR asks for, and pdftotext (text for search, C5b)', async () => {
+  // @ts-expect-error -- plain JavaScript, no declarations (it runs alone in the deriver container)
+  const { OCR_LANGUAGES } = await import('../src/world/derive/converter-host.mjs');
+  const dockerfile = fs.readFileSync(new URL('../deploy/Deriver.Dockerfile', import.meta.url), 'utf8');
+  const packages = new Set(dockerfile.split(/\s+/));
+  expect(packages.has('poppler-utils')).toBe(true);
+  expect(packages.has('tesseract-ocr')).toBe(true);
+  expect(OCR_LANGUAGES.filter((language: string) => !packages.has(`tesseract-ocr-${language}`))).toEqual([]);
+  // The image's last step converts a made-up file of each kind: the text extractors too.
+  expect(dockerfile).toContain('converter-host.mjs --self-test');
+});

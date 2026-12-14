@@ -670,6 +670,27 @@ async function selfTest() {
       execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc=size=320x240:rate=10', '-t', '3', '-pix_fmt', 'yuv420p', file]);
       await timed('video', 'video', 'clip.mp4', fs.readFileSync(file));
     }
+    // Text for search: a PDF's text layer, an Office file through LibreOffice and its XML, OCR of a picture of words.
+    const read = async (kind, op, name, bytes, word) => {
+      const source = await sourceOf(root, bytes);
+      const started = Date.now();
+      try {
+        const result = await handle({ op, source: source.name, name, size: bytes.length }, { root, scratch });
+        const text = result.outputs.find((output) => output.variant === 'text');
+        const words = text ? fs.readFileSync(text.file, 'utf8') : '';
+        result.cleanup();
+        if (!words.includes(word)) throw new Error(`${kind}: no "${word}" in ${JSON.stringify(words.slice(0, 80))}`);
+        process.stdout.write(`${kind}: ${Date.now() - started} ms ${JSON.stringify(result.meta)}\n`);
+      } finally { source.close(); }
+    };
+    if (has.text) await read('pdf text', 'pdf-text', 'in.pdf', Buffer.from('%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj 2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj 3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 300 200]/Resources<</Font<</F1 4 0 R>>>>/Contents 5 0 R>>endobj 4 0 obj<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>endobj 5 0 obj<</Length 45>>stream\nBT /F1 18 Tf 20 100 Td (Zebra crossing) Tj ET\nendstream endobj\ntrailer<</Root 1 0 R>>\n%%EOF\n'), 'Zebra');
+    if (has.office) await read('office text', 'office-text', 'in.rtf', Buffer.from('{\\rtf1\\ansi Zebra crossing.\\par}'), 'Zebra');
+    if (has.ocr) {
+      execFileSync('vips', ['text', path.join(base, 'words.png'), 'Zebra crossing', '--dpi', '300']);
+      execFileSync('vips', ['invert', path.join(base, 'words.png'), path.join(base, 'dark.png')]);
+      execFileSync('vips', ['embed', path.join(base, 'dark.png'), path.join(base, 'page.png'), '60', '60', '600', '200', '--extend', 'white']);
+      await read('ocr', 'ocr', 'page.png', fs.readFileSync(path.join(base, 'page.png')), 'Zebra');
+    }
     process.stdout.write(`converters work: ${JSON.stringify(has)}\n`);
   } finally { fs.rmSync(base, { recursive: true, force: true }); }
 }
