@@ -123,6 +123,15 @@ public class CameraBackupDeviceTest {
         return bytes;
     }
 
+    /** When MediaStore says it was taken: its scanner reads the file (EXIF, else the file's time), whatever was inserted. */
+    private long takenOf(Uri uri) {
+        try (android.database.Cursor c = resolver.query(uri, new String[] { MediaStore.Images.ImageColumns.DATE_TAKEN, MediaStore.MediaColumns.DATE_ADDED }, null, null, null)) {
+            c.moveToFirst();
+            long taken = c.getLong(0);
+            return taken > 0 ? taken : c.getLong(1) * 1000L;
+        }
+    }
+
     private Asset find(List<Asset> assets, String name) {
         for (Asset a : assets) if (name.equals(a.name)) return a;
         return null;
@@ -139,7 +148,8 @@ public class CameraBackupDeviceTest {
         Library.Changes all = library.changes(null);
         Asset first = find(all.assets, "CB_" + tag + "_1.jpg");
         assertTrue(first != null);
-        assertEquals(taken, first.created);
+        long taken1 = takenOf(made.get(0)), taken2 = takenOf(made.get(1));
+        assertEquals(taken1, first.created);
         assertEquals(300_000, first.size);
 
         Settings settings = new Settings();
@@ -147,7 +157,7 @@ public class CameraBackupDeviceTest {
         settings.projectId = "p1";
         settings.organizationId = "o1";
         settings.wifiOnly = false;
-        settings.since = taken - 1; // only this test's photos
+        settings.since = Math.min(taken1, taken2) - 1; // this test's photos (a fresh emulator has no others)
         Tokens tokens = new Tokens() { @Override public String token() { return "t"; } @Override public void forget() {} };
         File records = new File(context.getCacheDir(), "camera-backup-test-" + tag + ".log");
         try (RecordStore store = new RecordStore(records)) {
@@ -158,9 +168,9 @@ public class CameraBackupDeviceTest {
         } finally {
             records.delete();
         }
-        String folder = io.tavya.app.backup.Names.folder(taken, java.util.TimeZone.getDefault());
-        assertArrayEquals(one, files.get(folder + "/CB_" + tag + "_1.jpg"));
-        assertArrayEquals(two, files.get(folder + "/CB_" + tag + "_2.jpg"));
+        java.util.TimeZone zone = java.util.TimeZone.getDefault();
+        assertArrayEquals(one, files.get(io.tavya.app.backup.Names.folder(taken1, zone) + "/CB_" + tag + "_1.jpg"));
+        assertArrayEquals(two, files.get(io.tavya.app.backup.Names.folder(taken2, zone) + "/CB_" + tag + "_2.jpg"));
 
         if (Build.VERSION.SDK_INT >= 30) {
             // Only what changed since the cursor.
