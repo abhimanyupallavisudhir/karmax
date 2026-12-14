@@ -29227,7 +29227,7 @@ function openConnectDrive(org, project) {
   dialog.innerHTML = `<header class="files-share-head"><h2 id="files-drive-title">Connect a drive</h2>${policyTip(DRIVE_STEPS)}
       <span class="files-spacer"></span><button class="icon-btn" data-close aria-label="Close" title="Close (Esc)">${ICON.close}</button></header>
     ${copyRow('Address', address, 'Address')}
-    <div class="files-drive-password" id="files-drive-password"><span class="files-drive-label">Password ${policyTip('An app password: it opens Files only, as you. Shown once. Revoke it in Profile → Apps and tokens.')}</span>
+    <div class="files-drive-password" id="files-drive-password"><span class="files-drive-label">Password ${conceptTip('app-password')}</span>
       <button class="btn sm primary" type="button" data-create>Create app password</button></div>
     <footer class="files-share-foot"><button type="button" class="btn sm" data-close>Done</button></footer>`;
   const wireCopy = () => dialog.querySelectorAll('[data-copy]').forEach((button) => { button.onclick = async () => {
@@ -29241,7 +29241,7 @@ function openConnectDrive(org, project) {
     try {
       const made = await api('/api/user/tokens', { method: 'POST', body: JSON.stringify({ name: `Drive · ${thisDeviceName()}`, expiresInDays: 366, files: true }) });
       const box = dialog.querySelector('#files-drive-password');
-      box.outerHTML = copyRow(`Password ${policyTip('Shown only now. It opens Files only, as you, for a year. Revoke it in Profile → Apps and tokens.')}`, made.token, 'Password');
+      box.outerHTML = copyRow(`Password ${conceptTip('app-password', 'Shown only now; it lasts a year.')}`, made.token, 'Password');
       wireCopy();
       dialog.querySelector('[data-copy-source="Password"]')?.select();
     } catch (error) { button.disabled = false; toast(plainError(error.message), true); }
