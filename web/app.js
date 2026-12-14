@@ -25093,8 +25093,8 @@ async function loadStorageMeter(organizationId, projectId) {
 function filesBarHtml({ pid, view, crumbs, tools = '', search = false }) {
   return `<div class="files-bar">
       ${pid ? `<button type="button" class="files-view-button" id="files-view" aria-haspopup="listbox" title="Show another branch, or a task’s files">${filesViewLabelHtml(pid, view)}</button>` : ''}
-      <div class="files-address" id="files-address" title="Click a folder to go there, or here to type a path (g l). Backspace goes up.">${crumbs}</div>
-      ${search ? filesSearchButtonHtml() : ''}${tools}
+      <div class="files-address" id="files-address" title="Click a folder to go there, or here to type a path (g l). Backspace goes up.">${search ? filesSearchButtonHtml() : ''}${crumbs}</div>
+      ${tools}
     </div>`;
 }
 
@@ -25167,9 +25167,8 @@ function filesFilterButtonHtml(hidden = true) {
 }
 function wireOrgFilesView() {
   const bar = $('#files-address');
-  bar?.addEventListener('click', (event) => { if (!event.target.closest('a, input, button') && !filesSearching()) editFilesAddress(); });
+  bar?.addEventListener('click', filesAddressClick);
   $('#files-filter-open')?.addEventListener('click', () => openFilesFilter());
-  $('#files-search-open')?.addEventListener('click', () => openFilesSearch());
   installFilesKeys();
   // A folder per project. Size is its stored data, from the storage meter's
   // write-time totals (once they answer); Modified stays empty: nothing
@@ -25296,10 +25295,16 @@ async function wireFilesView(proj) {
   const pid = proj.id;
   const filePath = S.filesPath || '';
   const bar = $('#files-address');
-  // A long path keeps its last names in view.
-  if (bar) bar.scrollLeft = bar.scrollWidth;
-  bar?.addEventListener('click', (event) => { if (!event.target.closest('a, input, button') && !filesSearching()) editFilesAddress(); });
-  $('#files-search-open')?.addEventListener('click', () => openFilesSearch());
+  // A long path keeps its last names in view, also when the tools beside it load and narrow the bar.
+  if (bar) {
+    bar.scrollLeft = bar.scrollWidth;
+    const keepEnd = new ResizeObserver(() => {
+      if (!bar.isConnected) return keepEnd.disconnect();
+      if (!bar.classList.contains('editing') && !bar.classList.contains('searching')) bar.scrollLeft = bar.scrollWidth;
+    });
+    keepEnd.observe(bar);
+  }
+  bar?.addEventListener('click', filesAddressClick);
   $('#files-share')?.addEventListener('click', () => openFilesShare(pid, filePath));
   $('#files-view')?.addEventListener('click', () => openFilesViewPicker(pid));
   $('#files-filter-open')?.addEventListener('click', () => openFilesFilter());
@@ -27361,8 +27366,14 @@ const FILES_SEARCH_ICON = '<svg viewBox="0 0 24 24" width="15" height="15" fill=
 const FILES_SEARCH_SCOPES = { folder: 'This folder', project: 'Project', org: 'All projects' };
 const FILES_SEARCH_SCOPE_TIPS = { folder: 'This folder and everything in it', project: 'Everything in this project', org: 'Every project of the organization you can open' };
 
+// The bar's magnifier opens search; anywhere else but a folder's name types a path.
+// Delegated: the crumbs (with the magnifier) are put back as HTML after typing a path.
+function filesAddressClick(event) {
+  if (event.target.closest('#files-search-open')) return openFilesSearch();
+  if (!event.target.closest('a, input, button') && !filesSearching()) editFilesAddress();
+}
 function filesSearchButtonHtml() {
-  return `<button type="button" class="btn sm icon files-search-open" id="files-search-open" data-shortcut="files.search" title="${esc(commandHint('Search files', 'files.search'))}" aria-label="Search files">${FILES_SEARCH_ICON}</button>`;
+  return `<button type="button" class="files-search-open" id="files-search-open" data-shortcut="files.search" title="${esc(commandHint('Search files', 'files.search'))}" aria-label="Search files">${FILES_SEARCH_ICON}</button>`;
 }
 
 // Where a search can look from the page shown: its folder, its project, the organization.

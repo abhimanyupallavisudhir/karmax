@@ -103,24 +103,27 @@ const CHUNK = 500;
 
 /** Record a batch's rows; a row recorded already (same place, version and path) is left as it is. Returns how many were new. */
 export async function insertFileActivity(db: SqlDatabase, batch: ActivityBatch): Promise<number> {
-  let written = 0;
-  for (let at = 0; at < batch.changes.length; at += CHUNK) {
-    const slice = batch.changes.slice(at, at + CHUNK);
-    const params: unknown[] = [];
-    for (const change of slice) {
-      params.push(fileActivityId(batch.projectId, batch.place, batch.version, change.path), batch.projectId, batch.place, change.path,
-        pathHash(change.path), change.op, change.fromPath ?? null, change.kind ?? 'file', batch.version, batch.previousVersion ?? null,
-        // A deletion keeps what was deleted's size (Trash shows it), never a content id: nothing is there now.
-        change.op === 'delete' ? null : change.contentId ?? null, change.size ?? null,
-        batch.at, batch.actor, batch.via);
+  // One transaction with the name index (the caller's, when it has one: a version's rows commit with it).
+  return db.transaction(async () => {
+    let written = 0;
+    for (let at = 0; at < batch.changes.length; at += CHUNK) {
+      const slice = batch.changes.slice(at, at + CHUNK);
+      const params: unknown[] = [];
+      for (const change of slice) {
+        params.push(fileActivityId(batch.projectId, batch.place, batch.version, change.path), batch.projectId, batch.place, change.path,
+          pathHash(change.path), change.op, change.fromPath ?? null, change.kind ?? 'file', batch.version, batch.previousVersion ?? null,
+          // A deletion keeps what was deleted's size (Trash shows it), never a content id: nothing is there now.
+          change.op === 'delete' ? null : change.contentId ?? null, change.size ?? null,
+          batch.at, batch.actor, batch.via);
+      }
+      const values = slice.map(() => '(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').join(', ');
+      const result = await db.prepare(`INSERT INTO file_activity ${INSERT_COLUMNS} VALUES ${values} ON CONFLICT (id) DO NOTHING`).run(...params);
+      written += Number(result.changes ?? 0);
     }
-    const values = slice.map(() => '(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').join(', ');
-    const result = await db.prepare(`INSERT INTO file_activity ${INSERT_COLUMNS} VALUES ${values} ON CONFLICT (id) DO NOTHING`).run(...params);
-    written += Number(result.changes ?? 0);
-  }
-  // Search's name index (and the texts it queues), in the same transaction (src/store/file-search.ts).
-  await indexFileChanges(db, batch);
-  return written;
+    // Search's name index (and the texts it queues), in the same transaction (src/store/file-search.ts).
+    await indexFileChanges(db, batch);
+    return written;
+  });
 }
 
 /** Newest first, from `before` (exclusive; a row's `at`) down. Each walks one index. */
