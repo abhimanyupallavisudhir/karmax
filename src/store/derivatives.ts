@@ -450,8 +450,10 @@ export async function deleteOrganizationDerivatives(db: SqlDatabase, organizatio
  * added, changed or moved that a deriver wants. A batch with no such file
  * costs nothing (decided from the names, before any query).
  */
-export async function enqueueActivityDerivations(db: SqlDatabase, batch: { projectId: string; place: string; version: string;
+export async function enqueueActivityDerivations(db: SqlDatabase, batch: { projectId: string; place: string; version: string; folded?: boolean;
   changes: ReadonlyArray<{ path: string; op: string; kind?: string; contentId?: string; size?: number }> }, registry: readonly DeriverSpec[] = DERIVERS): Promise<number> {
+  // A write of more than the log keeps per file is folded into its folders: those files are derived when a view shows them.
+  if (batch.folded) return 0;
   const candidates = batch.changes.filter((change) => change.op !== 'delete' && (change.kind ?? 'file') === 'file' && change.contentId
     && registry.some((deriver) => deriver.accepts({ name: change.path.split('/').pop() ?? '', ...(change.size !== undefined ? { size: change.size } : {}) })));
   if (!candidates.length) return 0;

@@ -20,6 +20,8 @@ export interface DeriveInput {
   organizationId: string;
   source: string;
   projectId: string;
+  /** Where the bytes were seen: a data attachment id, or a repository's name (C5: whether a place's contents are indexed). */
+  place: string;
   name: string;
   /** The file, open: its stream from byte 0, and (data read natively) any byte range without reading what is before it. */
   file: OpenedFile;

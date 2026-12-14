@@ -185,7 +185,7 @@ export class Derivations {
       const implementation = (this.deps.implementations ?? DERIVER_IMPLEMENTATIONS)[job.deriver];
       if (!implementation) throw new Error(`no deriver ${job.deriver} on this server`);
       const result = await this.openJob(job, async (file) => {
-        const output = await implementation.derive({ organizationId: job.organizationId, source: job.source, projectId: job.projectId, name: job.name, file,
+        const output = await implementation.derive({ organizationId: job.organizationId, source: job.source, projectId: job.projectId, place: job.place, name: job.name, file,
           converters: this.deps.converters! });
         return { output, holder: file.holder };
       });
