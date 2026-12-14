@@ -276,7 +276,7 @@
   // Put `nodes` into `parent` in order, never moving one already there (a move would drop its focus).
   function reconcile(parent, nodes) {
     const keep = new Set(nodes);
-    for (const child of [...parent.children]) if (!keep.has(child)) child.remove();
+    for (const child of Array.from(parent.children)) if (!keep.has(child)) child.remove();
     let ref = parent.firstElementChild;
     for (const node of nodes) {
       if (node === ref) { ref = ref.nextElementSibling; continue; }

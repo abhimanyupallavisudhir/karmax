@@ -154,7 +154,7 @@ async function measureFolder(rows: number) {
       await page.reload();
       await page.locator('.files-row[data-name="big"] .files-link').waitFor();
       const parse = await page.evaluate(async (url: string) => {
-        const session = await (await fetch('/api/session')).json();
+        const session = await (await fetch('/api/session')).json() as { token?: string };
         const text = await (await fetch(url, { headers: session.token ? { authorization: `Bearer ${session.token}` } : {} })).text();
         const runs: number[] = [];
         for (let i = 0; i < 5; i++) { const t = performance.now(); JSON.parse(text); runs.push(performance.now() - t); }
@@ -216,7 +216,7 @@ async function measureFolder(rows: number) {
       const selected = await page.evaluate(() => JSON.parse(sessionStorage.getItem('tavya-files-clip') || 'null')?.paths?.length ?? 0);
       await page.keyboard.press('Escape');
       const sort = layout === 'photos' ? null : await timedFrame(page, () => page.locator('#files-body [data-sort="modified"]').click());
-      result[layout] = { parseMs: ms(parse), firstRowsMs: ms(median(firstRows)), firstRowsRunsMs: firstRows.map(ms), scroll, memory, keys,
+      result[layout] = { parseMs: ms(parse ?? 0), firstRowsMs: ms(median(firstRows)), firstRowsRunsMs: firstRows.map(ms), scroll, memory, keys,
         endsAt: last, selectAll: { ms: selectAll, selected }, ...(sort !== null ? { sortMs: sort } : {}), errors };
       process.stderr.write(`${rows} ${layout}: ${JSON.stringify(result[layout])}\n`);
       await context.close();

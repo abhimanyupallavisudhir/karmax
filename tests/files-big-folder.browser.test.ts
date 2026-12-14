@@ -13,7 +13,7 @@ import { projectFilesFixture } from './helpers/project-files-fixture.js';
 // (the server's own time for such a folder: benchmarks/files-big-folder.ts).
 // Screens land in design/files/big-*.png when SHOTS=1.
 
-declare const document: any, window: any, sessionStorage: any, localStorage: any, KarmaxFileView: any, innerHeight: number;
+declare const document: any, window: any, sessionStorage: any, getComputedStyle: any, KarmaxFileView: any, innerHeight: number;
 
 const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
@@ -261,10 +261,11 @@ it('Grid and Photos draw only the tiles near the screen; the arrows move as laid
     });
     await page.keyboard.press('ArrowRight');
     const start = await view();
-    let now = start;
-    for (let i = 0; i < 400 && now.day === start.day; i++) { await page.keyboard.press('ArrowDown'); now = await view(); }
+    let now = start, before = start;
+    for (let i = 0; i < 400 && now.day === start.day; i++) { before = now; await page.keyboard.press('ArrowDown'); now = await view(); }
     expect(now.day).not.toBe(start.day);
-    expect(now.left).toBe(start.left);
+    // The tile below as laid out: the column it came from (a day's short last row may have moved it left).
+    expect(now.left).toBe(before.left);
     await page.keyboard.press('End');
     const photos = all.filter((e) => !e.name.endsWith('.pdf')).sort((a, b) => b.modified - a.modified || a.name.localeCompare(b.name, 'en', { numeric: true }));
     expect(await focused(page)).toBe(photos.at(-1)!.name);
