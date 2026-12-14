@@ -46,7 +46,7 @@ async function thumbnailsFixture() {
     const changes = [];
     for (const [filePath, bytes] of Object.entries(files)) {
       const staged = await fetch(`${f.server.url}/api/projects/${f.project.id}/files/uploads`, { method: 'POST', headers: { authorization: `Bearer ${token}` }, body: new Uint8Array(bytes) });
-      changes.push({ op: 'write', path: filePath, upload: (await staged.json()).upload });
+      changes.push({ op: 'write', path: filePath, upload: (await staged.json() as { upload: string }).upload });
     }
     const changed = await fetch(`${f.server.url}/api/projects/${f.project.id}/files/changes`, { method: 'POST',
       headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify({ changes }) });

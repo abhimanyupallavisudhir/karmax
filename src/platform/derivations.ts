@@ -63,7 +63,7 @@ export class Derivations {
   private loops: Promise<void>[] = [];
   private readonly waiting = new Set<() => void>();
   /** Wake idle workers: something was just queued. */
-  private wake(): void { for (const done of [...this.waiting]) done(); }
+  private wake(): void { for (const done of this.waiting) done(); }
   /** Measured: what each run took, by kind (benchmarks read it). */
   readonly timings: Array<{ kind: string; ms: number; bytesRead?: number; bytes: number; ok: boolean }> = [];
 

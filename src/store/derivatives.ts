@@ -415,7 +415,7 @@ export async function deriveQueueStats(db: SqlDatabase, organizationId?: string)
 export async function refsOfHolder(db: SqlDatabase, holder: string, after: string | undefined, limit: number)
   : Promise<Array<{ organizationId: string; source: string; sample: string[] }>> {
   const rows = await db.prepare(`SELECT organizationId, source, sample FROM derived_refs WHERE holder = ? ${after !== undefined ? 'AND source > ?' : ''}
-    ORDER BY source LIMIT ?`).all(...[holder, ...(after !== undefined ? [after] : []), limit]) as Row[];
+    ORDER BY source LIMIT ?`).all(holder, ...(after !== undefined ? [after] : []), limit) as Row[];
   return rows.map((row) => ({ organizationId: String(row.organizationId), source: String(row.source), sample: JSON.parse(String(row.sample)) as string[] }));
 }
 
