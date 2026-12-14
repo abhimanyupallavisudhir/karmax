@@ -1334,6 +1334,7 @@ Usage: ./deploy/karmax COMMAND
   doctor                       Validate configuration, containers, DNS, and HTTPS
   status                       Show service health
   logs [SERVICE]               Follow logs (app by default)
+  restart SERVICE              Restart one service in place (e.g. deriver)
   backup [DIRECTORY]           Snapshot Karmax, object data and Temporal (never the vault key)
   prune-backups                Drop automatic snapshots past their retention
   prune-images                 Remove release images older than the running and rollback ones
@@ -1370,6 +1371,7 @@ case "$command" in
   doctor) cmd_doctor "$@" ;;
   status) need_docker; [ -f "$ENV_FILE" ] || die 'not configured'; dc ps ;;
   logs) need_docker; [ -f "$ENV_FILE" ] || die 'not configured'; dc logs -f --tail=200 "${1:-app}" ;;
+  restart) need_docker; [ -f "$ENV_FILE" ] || die 'not configured'; [ -n "${1:-}" ] || die 'usage: restart SERVICE'; dc restart "$1" ;;
   backup) cmd_backup "$@" ;;
   prune-backups) prune_backups ;;
   prune-images) need_docker; prune_release_images ;;

@@ -27,6 +27,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
+import pg from 'pg';
 import { projectFilesFixture, capsOf } from '../tests/helpers/project-files-fixture.js';
 import { Derivations } from '../src/platform/derivations.js';
 import type { FilesActivity } from '../src/platform/files-activity.js';
@@ -65,8 +66,19 @@ function converterCpu(): number {
 }
 const appCpu = () => { const usage = process.cpuUsage(); return (usage.user + usage.system) / 1e6; };
 
+/** A schema of its own on the PostgreSQL server, dropped after the run. */
+async function freshSchema(url: string): Promise<string> {
+  const schema = `karmax_bench_${crypto.randomBytes(5).toString('hex')}`;
+  const admin = async (sql: string) => { const client = new pg.Client({ connectionString: url }); await client.connect(); try { await client.query(sql); } finally { await client.end(); } };
+  await admin(`CREATE SCHEMA ${schema}`);
+  cleanups.push(() => admin(`DROP SCHEMA ${schema} CASCADE`));
+  const scoped = new URL(url);
+  scoped.searchParams.set('options', `-c search_path=${schema}`);
+  return scoped.toString();
+}
+
 async function main() {
-  const f = await projectFilesFixture(cleanups, postgres ? { store: postgres } : {});
+  const f = await projectFilesFixture(cleanups, postgres ? { store: await freshSchema(postgres) } : {});
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'derive-bench-'));
   cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
   const converters = socket && root ? new Converters({ socket, root }) : new Converters({ home: path.join(dir, 'home') });
@@ -143,8 +155,13 @@ async function main() {
     for (const entry of kinds) {
       if (!entry.file || !fs.existsSync(entry.file)) { heavy[entry.kind] = 'missing'; continue; }
       const size = fs.statSync(entry.file).size;
-      // Unique bytes per run: a copy with a trailer, except the video (too large to copy twice; its content is new to this database anyway).
-      await write([{ path: `site/data/raw/heavy/${entry.name}`, bytes: entry.file }]);
+      if (size <= 512 * 2 ** 20) await write([{ path: `site/data/raw/heavy/${entry.name}`, bytes: entry.file }]);
+      else {
+        // Past what one upload takes (a resumable upload's file): saved into the data as a version, then shown — which queues it.
+        await f.resources.importFiles(f.data.id, [{ path: `heavy/${entry.name}`, data: fs.createReadStream(entry.file) as AsyncIterable<Buffer>, bytes: size }]);
+        const asked = await api(`/files/raw?path=${encodeURIComponent(`site/data/raw/heavy/${entry.name}`)}&derived=thumb`);
+        if (asked.status !== 404) throw new Error(`expected the video to be queued, got ${asked.status}`);
+      }
       const cpu0 = converterCpu(), timings0 = derivations.timings.length;
       const start = performance.now();
       while (await derivations.runOnce());
