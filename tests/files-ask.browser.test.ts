@@ -13,6 +13,8 @@ import { PASSWORD, peopleFilesFixture } from './helpers/people-files-fixture.js'
 // A real gateway with real Git remotes and restic data. Screens land in
 // design/files/ when SHOTS=1.
 
+declare const document: any;
+
 const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 let browser: Browser;
@@ -99,7 +101,7 @@ it('asks about one file or a selection, and starts a task with a folder, its ref
     expect(await formChips.first().getAttribute('title')).toBe('Site Builder / site/docs');
     await page.locator('textarea[data-field="prompt"]').fill('Tidy the guide in this folder');
     // The form's entrance finished, so the picture shows it as people see it.
-    await page.evaluate(() => Promise.all(document.getAnimations().map((animation) => animation.finished)));
+    await page.evaluate(() => Promise.all(document.getAnimations().map((animation: any) => animation.finished)));
     await shoot('start-task-with-folder');
     // Saved as a draft: the reference checked and filled in by the server.
     await expect.poll(async () => {
