@@ -1,0 +1,196 @@
+import crypto from 'node:crypto';
+import pg from 'pg';
+import { afterEach, describe, expect, it } from 'vitest';
+import { capsOf, projectFilesFixture } from './helpers/project-files-fixture.js';
+import { FILE_SHARE_REACH } from '../src/platform/authz/rules/file-shares.js';
+import { contentIndexing } from '../src/platform/files-search.js';
+
+/**
+ * Search in Files through the API (wiki planned/files-drive D10;
+ * features/project-files § Search): every repository, the wiki and data,
+ * walked once and then kept current by each write in its own transaction;
+ * ranked; cut to a folder; across an organization; never answering about
+ * what the caller may not read — data without project:settings:read, and
+ * outside the folders shared with someone. Real bare "GitHub" remotes, real
+ * restic data, a real gateway; SQLite, or PostgreSQL 16 with KARMAX_TEST_POSTGRES_URL.
+ */
+
+const cleanups: Array<() => Promise<void> | void> = [];
+afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
+
+const postgresUrl = process.env.KARMAX_TEST_POSTGRES_URL;
+const backends = [{ name: 'SQLite', postgres: false }, ...(postgresUrl ? [{ name: 'PostgreSQL', postgres: true }] : [])];
+
+async function postgresStore(): Promise<string> {
+  const schema = `karmax_test_${crypto.randomBytes(6).toString('hex')}`;
+  const admin = async (sql: string) => { const client = new pg.Client({ connectionString: postgresUrl }); await client.connect(); try { await client.query(sql); } finally { await client.end(); } };
+  await admin(`CREATE SCHEMA ${schema}`);
+  cleanups.push(() => admin(`DROP SCHEMA IF EXISTS ${schema} CASCADE`));
+  const url = new URL(postgresUrl!);
+  url.searchParams.set('options', `-c search_path=${schema}`);
+  return url.toString();
+}
+
+async function fixture(postgres: boolean) {
+  const f = await projectFilesFixture(cleanups, postgres ? { store: await postgresStore() } : {});
+  const organizationId = f.project.organizationId!;
+  f.store.connectUserNames(() => [{ id: 'alice', name: 'Alice', email: 'alice@example.com', emailVerified: true },
+    { id: 'bob', name: 'Bob', email: 'bob@example.com', emailVerified: true }]);
+  await f.store.setOrganizationMembership(organizationId, 'alice', 'owner');
+  await f.store.setOrganizationMembership(organizationId, 'bob', 'member');
+  const developer = await f.tokenFor(capsOf('developer') as string[]);
+  const maintainer = await f.tokenFor(capsOf('maintainer') as string[]);
+  const repositoryOnly = await f.tokenFor(['repository:read']);
+  const organization = (await f.tokens.mintPrincipal('user:alice', capsOf('administrator') as string[], undefined, undefined, organizationId)).token;
+  const bob = (await f.tokens.mintPrincipal('user:bob', [], f.project.id, undefined, organizationId, undefined, { shares: FILE_SHARE_REACH })).token;
+  const call = async (method: string, route: string, token: string, body?: unknown) => {
+    const response = await fetch(`${f.server.url}${route}`, { method, headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
+    const text = await response.text();
+    let json: any; try { json = JSON.parse(text); } catch { json = text; }
+    return { status: response.status, body: json };
+  };
+  const projectRoute = (rest: string) => `/api/projects/${f.project.id}${rest}`;
+  const search = (token: string, q: string, extra = '') => call('GET', projectRoute(`/files/search?q=${encodeURIComponent(q)}${extra}`), token);
+  const change = (token: string, changes: unknown[]) => call('POST', projectRoute('/files/changes'), token, { changes });
+  const indexer = (f.gateway as any).filesSearch().indexer as { runUntilIdle(): Promise<number> };
+  const paths = (answer: { body: { results: Array<{ path: string }> } }) => answer.body.results.map((result) => result.path);
+  return { ...f, organizationId, developer, maintainer, repositoryOnly, organization, bob, call, projectRoute, search, change, indexer, paths };
+}
+
+describe.each(backends)('search in Files ($name)', ({ postgres }) => {
+  it('walks every repository, the wiki and data once, then follows each write, move, delete and restore without walking again', async () => {
+    const f = await fixture(postgres);
+    // The first search notes the places Files shows; the indexer walks them.
+    const first = await f.search(f.maintainer, 'guide');
+    expect(first.status).toBe(200);
+    expect(first.body.indexing?.length).toBeGreaterThan(0);
+    await f.indexer.runUntilIdle();
+    const guide = await f.search(f.maintainer, 'guide');
+    expect(guide.body.indexing).toBeUndefined();
+    expect(guide.body.results[0]).toMatchObject({ path: 'site/docs/guide.md', name: 'guide.md', folder: 'site/docs', kind: 'file', match: 'prefix', size: 9 });
+    expect(f.paths(await f.search(f.maintainer, 'SPEC'))).toEqual([expect.stringMatching(/SPEC\.md$/)]);
+    expect(f.paths(await f.search(f.maintainer, 'b.csv'))).toEqual(['site/data/raw/pages/b.csv']);
+    // Ranked: the exact name first, then names starting so, then holding it, then by path.
+    expect((await f.search(f.maintainer, 'pages')).body.results.map((r: any) => [r.match, r.path])).toEqual([
+      ['exact', 'site/data/raw/pages'], ['path', expect.stringMatching(/^site\/data\/raw\/pages\/[ab]\./)], ['path', expect.stringMatching(/^site\/data\/raw\/pages\/[ab]\./)]]);
+
+    // Writes through Files are in the index as soon as they answer: data in the version's transaction, Git after its push.
+    expect((await f.change(f.maintainer, [{ op: 'write', path: 'site/data/raw/pages/quarterly-report.md', text: '# Q3\n', expect: null }])).status).toBe(200);
+    expect((await f.change(f.developer, [{ op: 'write', path: 'site/docs/annual-report.md', text: '# 2026\n', expect: null }])).status).toBe(200);
+    const reports = await f.search(f.maintainer, 'report');
+    expect(f.paths(reports).sort()).toEqual(['site/data/raw/pages/quarterly-report.md', 'site/docs/annual-report.md']);
+    expect(reports.body.results.every((result: any) => result.modified > Date.now() - 120_000)).toBe(true);
+    // A folder moved: everything in it answers at its new path.
+    expect((await f.change(f.maintainer, [{ op: 'move', from: 'site/data/raw/pages', to: 'site/data/raw/archive' }])).status).toBe(200);
+    expect(f.paths(await f.search(f.maintainer, 'b.csv'))).toEqual(['site/data/raw/archive/b.csv']);
+    // Deleted: gone from search at once. Restored from Trash: back.
+    expect((await f.change(f.maintainer, [{ op: 'delete', path: 'site/data/raw/archive' }])).status).toBe(200);
+    expect(f.paths(await f.search(f.maintainer, 'b.csv'))).toEqual([]);
+    const trash = await f.call('GET', f.projectRoute('/files/trash'), f.maintainer);
+    const item = trash.body.items.find((entry: any) => entry.path === 'site/data/raw/archive');
+    expect((await f.call('POST', f.projectRoute('/files/trash/restore'), f.maintainer, { ids: [item.id] })).status).toBe(200);
+    // A restore grafts the folder whole (one row, no bytes read): its files are read from the tree, by the indexer, at once after.
+    await f.indexer.runUntilIdle();
+    expect(f.paths(await f.search(f.maintainer, 'b.csv'))).toEqual(['site/data/raw/archive/b.csv']);
+    // A Git rename.
+    expect((await f.change(f.developer, [{ op: 'move', from: 'site/docs/guide.md', to: 'site/docs/handbook.md' }])).status).toBe(200);
+    expect((await f.search(f.maintainer, 'guide.md')).body.results.map((r: any) => [r.match, r.path])).toEqual([['content', 'site/README.md']]);
+    expect(f.paths(await f.search(f.maintainer, 'handbook'))).toEqual(['site/docs/handbook.md']);
+    // Nothing above needed another walk: every place is still the one walk's, current.
+    await f.indexer.runUntilIdle();
+    const places = (await f.call('GET', f.projectRoute('/files/search/settings'), f.maintainer)).body.places;
+    expect(places.map((place: any) => place.state)).toEqual(places.map(() => 'ready'));
+    expect(new Set(places.map((place: any) => place.startedAt)).size).toBeGreaterThan(0);
+  }, 180_000);
+
+  it('cuts results to a folder, pages them, and searches every project of the organization the caller may read', async () => {
+    const f = await fixture(postgres);
+    await f.search(f.maintainer, 'x');
+    await f.indexer.runUntilIdle();
+    expect(f.paths(await f.search(f.maintainer, 'a', '&path=site/src'))).toEqual(expect.arrayContaining(['site/src/app.ts']));
+    expect(f.paths(await f.search(f.maintainer, 'a', '&path=site/src')).every((p) => p.startsWith('site/src/'))).toBe(true);
+    // Every result once across pages.
+    const all = f.paths(await f.search(f.maintainer, 'a', '&limit=100'));
+    const paged: string[] = [];
+    let after = '';
+    for (let i = 0; i < 20; i++) {
+      const page = await f.search(f.maintainer, 'a', `&limit=2${after ? `&after=${after}` : ''}`);
+      paged.push(...f.paths(page));
+      if (!page.body.next) break;
+      after = page.body.next;
+    }
+    expect(paged).toEqual(all);
+    const org = await f.call('GET', `/api/organizations/${f.organizationId}/files/search?q=guide`, f.organization);
+    expect(org.status).toBe(200);
+    expect(org.body.results[0]).toEqual(expect.objectContaining({ projectId: f.project.id, path: 'site/docs/guide.md', match: 'prefix' }));
+    // README.md links to the guide: a content match, after every name match.
+    expect(org.body.results.slice(1)).toEqual([expect.objectContaining({ path: 'site/README.md', match: 'content' })]);
+  }, 180_000);
+
+  it('never answers about data without project:settings:read, nor outside a share, and its refusals say nothing', async () => {
+    const f = await fixture(postgres);
+    await f.search(f.maintainer, 'x');
+    await f.indexer.runUntilIdle();
+    // Repository reading alone: the repositories, no data.
+    const repository = await f.search(f.repositoryOnly, 'a');
+    expect(f.paths(repository).some((p) => p.startsWith('site/data/'))).toBe(false);
+    expect(f.paths(repository)).toEqual(expect.arrayContaining(['site/src/app.ts']));
+    // Bob holds one share: site/docs. He finds what is in it, and nothing else, wherever he looks from.
+    expect((await f.call('POST', f.projectRoute('/file-shares/people'), f.maintainer, { path: 'site/docs', people: ['user:bob'], access: 'read' })).status).toBe(200);
+    expect(f.paths(await f.search(f.bob, 'guide'))).toEqual(['site/docs/guide.md']);
+    expect(f.paths(await f.search(f.bob, 'a'))).toEqual(f.paths(await f.search(f.bob, 'a')).filter((p) => p.startsWith('site/docs/')));
+    expect(f.paths(await f.search(f.bob, 'app'))).toEqual([]);
+    expect(f.paths(await f.search(f.bob, 'guide', '&path=site'))).toEqual(['site/docs/guide.md']);
+    // Outside the share, a folder that exists answers exactly as one that does not.
+    const outside = await f.search(f.bob, 'app', '&path=site/src');
+    const nowhere = await f.search(f.bob, 'app', '&path=site/no-such-folder');
+    expect(outside.status).toBe(404);
+    expect(outside.body).toEqual(nowhere.body);
+    expect(JSON.stringify(outside.body)).not.toMatch(/src|app/);
+    // A file shared alone: itself only.
+    expect((await f.call('POST', f.projectRoute('/file-shares/people'), f.maintainer, { path: 'site/data/raw/pages/a.txt', people: ['user:bob'], access: 'read' })).status).toBe(200);
+    expect(f.paths(await f.search(f.bob, 'txt')).filter((p) => p.startsWith('site/data/'))).toEqual(['site/data/raw/pages/a.txt']);
+    expect(f.paths(await f.search(f.bob, 'b.csv'))).toEqual([]);
+    // The organization's search needs organization:read.
+    expect((await f.call('GET', `/api/organizations/${f.organizationId}/files/search?q=guide`, f.bob)).status).toBe(403);
+  }, 180_000);
+
+  it('finds files by their text, with the match marked, as the project chooses (names only, automatic, everything)', async () => {
+    const f = await fixture(postgres);
+    await f.search(f.maintainer, 'x');
+    await f.indexer.runUntilIdle();
+    const answer = await f.search(f.maintainer, 'answer');
+    expect(answer.body.contents).toBe(true);
+    expect(answer.body.results).toEqual([expect.objectContaining({ path: 'site/src/app.ts', match: 'content' })]);
+    expect(answer.body.results[0].snippet.filter((part: any) => part.match).map((part: any) => part.text.toLowerCase())).toEqual(['answer']);
+    // Data's text too (small data: automatic includes it).
+    expect(f.paths(await f.search(f.maintainer, 'alpha'))).toEqual(['site/data/raw/pages/a.txt']);
+    // A word still being typed matches as a prefix.
+    expect(f.paths(await f.search(f.maintainer, 'alph'))).toEqual(['site/data/raw/pages/a.txt']);
+    // A text written now is searchable once its text is read.
+    await f.change(f.maintainer, [{ op: 'write', path: 'site/data/raw/notes.txt', text: 'zebra crossing\n', expect: null }]);
+    await f.indexer.runUntilIdle();
+    expect(f.paths(await f.search(f.maintainer, 'zebra'))).toEqual(['site/data/raw/notes.txt']);
+    // The setting: a project setting (project:settings:write), names only stops contents at once.
+    expect((await f.call('PUT', f.projectRoute('/files/search/settings'), f.developer, { contents: 'off' })).status).toBe(403);
+    const off = await f.call('PUT', f.projectRoute('/files/search/settings'), f.maintainer, { contents: 'off' });
+    expect(off.status).toBe(200);
+    expect(off.body.contents).toBe('off');
+    expect(f.paths(await f.search(f.maintainer, 'answer'))).toEqual([]);
+    expect((await f.search(f.maintainer, 'answer')).body.contents).toBe(false);
+    // Automatic again: a data resource past the threshold is names only; repositories still have contents.
+    await f.call('PUT', f.projectRoute('/files/search/settings'), f.maintainer, { contents: 'auto' });
+    await f.indexer.runUntilIdle();
+    const revision = (await f.store.getResourceAttachment(f.data.id))!.currentRevisionId!;
+    await f.store.db.prepare('UPDATE resource_revisions SET bytes = ? WHERE id = ?').run(11 * 1024 ** 3, revision);
+    expect(await contentIndexing(f.store, f.project.id, f.data.id)).toBe(false);
+    expect(f.paths(await f.search(f.maintainer, 'zebra'))).toEqual([]);
+    expect(f.paths(await f.search(f.maintainer, 'answer'))).toEqual(['site/src/app.ts']);
+    const status = await f.call('GET', f.projectRoute('/files/search/settings'), f.developer);
+    expect(status.body.places.find((place: any) => place.place === f.data.id)).toMatchObject({ state: 'ready', contents: false });
+    // Everything: on for big data too.
+    await f.call('PUT', f.projectRoute('/files/search/settings'), f.maintainer, { contents: 'on' });
+    expect(f.paths(await f.search(f.maintainer, 'zebra'))).toEqual(['site/data/raw/notes.txt']);
+  }, 180_000);
+});

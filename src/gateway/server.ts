@@ -115,6 +115,8 @@ import { HOSTED_GIT_ROUTE, hostedRepositoryUrl, isHostedRepository, isValidHoste
 import { materializeGitCredential } from '../world/git-credential.js';
 type Repository = import('../domain/types.js').Repository;
 import { projectArtifactGallery, projectBookmarkGallery, projectFileBookmarkGallery, shownFileBookmarks, type GalleryEntry } from '../platform/artifact-gallery.js';
+import { FilesSearch } from '../platform/files-search.js';
+import { CONTENT_INDEXING } from '../domain/file-search.js';
 import { FilesActivity, type FilesAccess, type FilesCaller } from '../platform/files-activity.js';
 import { FilesVersions } from '../platform/files-versions.js';
 import { activityActor } from '../domain/file-activity.js';
@@ -583,6 +585,11 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   if (/^\/api\/projects\/[^/]+\/files\/(?:versions(?:\/raw|\/restore)?|trash(?:\/restore|\/delete|\/undelete|\/empty(?:\/undo)?)?)$/.test(p)) return 'repository:read';
   if (/^\/api\/projects\/[^/]+\/bookmarks$/.test(p)) return 'repository:read';
   if (/^\/api\/organizations\/[^/]+\/files\/recent$/.test(p) && read) return 'organization:read';
+  // Search in Files (wiki planned/files-drive D10): reading Files is the route's right; what is searched (data with
+  // project:settings:read, shares only inside them) is decided in the service. Its setting is a project setting.
+  if (/^\/api\/projects\/[^/]+\/files\/search$/.test(p) && read) return 'repository:read';
+  if (/^\/api\/projects\/[^/]+\/files\/search\/settings$/.test(p)) return read ? 'repository:read' : 'project:settings:write';
+  if (/^\/api\/organizations\/[^/]+\/files\/search$/.test(p) && read) return 'organization:read';
   // Public links to a snapshot of a path: anyone who reads Files sees them; making or revoking one is its own capability.
   if (/^\/api\/projects\/[^/]+\/file-shares$/.test(p)) return read ? 'repository:read' : 'project:files:share';
   // Sharing with people: making, changing and ending a share is the same capability as links (wiki features/project-files § Sharing).
@@ -705,7 +712,7 @@ function linkExpiry(value: unknown): number {
 }
 
 /** Files routes someone holding only shares in a project may use (each decides per path). */
-const SHARED_FILES_ROUTE = /^\/api\/projects\/[^/]+\/(?:files(?:\/raw|\/manifest|\/changes|\/uploads(?:\/[^/]+)?|\/plan|\/activity|\/opens|\/recent)?|bookmarks)$/;
+const SHARED_FILES_ROUTE = /^\/api\/projects\/[^/]+\/(?:files(?:\/raw|\/manifest|\/changes|\/uploads(?:\/[^/]+)?|\/plan|\/activity|\/opens|\/recent|\/search)?|bookmarks)$/;
 
 function capabilityForRequest(method: string, p: string, url?: URL): string | undefined {
   const explicit = routeCapability(method, p, url);
@@ -1590,6 +1597,15 @@ export class Gateway {
   private githubWebhookSweep?: Promise<void>;
   private githubEventsIngest?: GithubEvents;
   private connectionTimer?: ReturnType<typeof setInterval>;
+  private filesSearchDiscovery?: ReturnType<typeof setTimeout>;
+  /** Every project's places noted for search's indexer (a walk each where the index has not seen it), then again every 6 hours. */
+  private async discoverFilesToIndex(): Promise<void> {
+    if (this.closing) return;
+    try { await this.filesSearch().indexer.discover(await this.deps.store.listProjects()); }
+    catch (error) { console.warn(`[file search] discovery: ${error instanceof Error ? error.message : String(error)}`); }
+    this.filesSearchDiscovery = setTimeout(() => { void this.discoverFilesToIndex(); }, 6 * 3_600_000);
+    this.filesSearchDiscovery.unref();
+  }
   private connectionSweep?: Promise<void>;
   private connections(): ServiceConnections | undefined {
     if (!this.deps.serviceConnections && this.deps.broker) {
@@ -2128,6 +2144,10 @@ export class Gateway {
     this.connectionTimer = setInterval(() => this.sweepConnections(), 5000);
     this.connectionTimer.unref();
     this.siteAnalytics.start();
+    // Search's indexer: places to walk, versions to catch up, texts; every project noted after a while (wiki planned/files-drive D10).
+    this.filesSearch().indexer.start();
+    this.filesSearchDiscovery = setTimeout(() => { void this.discoverFilesToIndex(); }, Number(process.env.KARMAX_FILE_INDEX_DISCOVER_MS ?? 5 * 60_000));
+    this.filesSearchDiscovery.unref();
     (await this.enqueueGitPassBackstop());
     this.gitPassAutoSyncTimer = new AsyncInterval(() => this.enqueueGitPassBackstop(), GIT_PASS_AUTO_SYNC_BACKSTOP_MS);
     this.gitPassAutoSyncTimer.unref();
@@ -2139,6 +2159,8 @@ export class Gateway {
           this.closing = true;
           while (this.wikiWork.size) await Promise.allSettled([...this.wikiWork]);
           await this.siteAnalytics.stop();
+          if (this.filesSearchDiscovery) clearTimeout(this.filesSearchDiscovery);
+          await this.filesSearchService?.indexer.stop();
           if (this.connectionTimer) clearInterval(this.connectionTimer);
           this.stopLoginPoolSync?.();
           this.stopLoginPoolSync = undefined;
@@ -7115,6 +7137,50 @@ export class Gateway {
           const message = error instanceof Error ? error.message : String(error);
           return this.json(res, error instanceof FileNotFoundError ? 404 : error instanceof FileAccessError ? 403
             : (error as { status?: number })?.status === 409 ? 409 : /project not found/.test(message) ? 404 : 502, { error: message });
+        }
+      }
+      // Search in Files (wiki planned/files-drive D10; features/project-files § Search).
+      const filesSearch = p.match(/^\/api\/(projects|organizations)\/([^/]+)\/files\/search(\/settings)?$/);
+      if (filesSearch) {
+        const [, scope, scopeId, settings] = filesSearch;
+        const service = this.filesSearch();
+        const caller = this.filesCaller(session, callerIdentity, req);
+        try {
+          if (scope === 'projects' && !(await store.getProject(scopeId!))) return this.json(res, 404, { error: 'project not found' });
+          if (settings) {
+            if (scope !== 'projects') return this.json(res, 404, { error: 'not found' });
+            if (method === 'PUT' || method === 'PATCH') {
+              const body = await this.body(req);
+              if (!CONTENT_INDEXING.includes(body.contents)) return this.json(res, 400, { error: 'contents must be auto, on or off' });
+              await service.setContents(scopeId!, body.contents);
+              await this.deps.store.appendAudit({ principalId: caller.principal, action: 'files.search.contents', scopeKey: `project:${scopeId}`, detail: { contents: body.contents } });
+              return this.json(res, 200, await service.status(scopeId!));
+            }
+            if (method !== 'GET') return this.json(res, 405, { error: 'GET|PUT /api/projects/:id/files/search/settings {contents: auto | on | off}' });
+            res.setHeader('cache-control', 'private, no-cache');
+            return this.json(res, 200, await service.status(scopeId!));
+          }
+          if (method !== 'GET') return this.json(res, 405, { error: 'GET /api/{projects,organizations}/:id/files/search?q=&path=&limit=&after=' });
+          const q = url.searchParams.get('q') ?? '';
+          if (q.length > 1000) return this.json(res, 400, { error: 'Search is too long' });
+          const limit = Number(url.searchParams.get('limit') || 0) || undefined;
+          const after = url.searchParams.get('after') ?? undefined;
+          let organizationId: string, projectIds: string[];
+          if (scope === 'projects') {
+            organizationId = (await store.getProject(scopeId!))?.organizationId ?? 'org_personal';
+            projectIds = [scopeId!];
+          } else {
+            if (!(await store.getOrganization(scopeId!))) return this.json(res, 404, { error: 'organization not found' });
+            organizationId = scopeId!;
+            projectIds = (await store.listOrganizationProjects(scopeId!)).map((project) => project.id);
+          }
+          const where = scope === 'projects' ? url.searchParams.get('path') : null;
+          res.setHeader('cache-control', 'private, no-cache');
+          return this.json(res, 200, await service.search(caller, projectIds, { query: q, organizationId, ...(where ? { scope: where } : {}),
+            ...(limit ? { limit } : {}), ...(after ? { after } : {}) }));
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          return this.json(res, error instanceof FileNotFoundError ? 404 : error instanceof FileAccessError ? 403 : 502, { error: message });
         }
       }
       // Versions and Trash (wiki planned/files-drive D3, D4; features/project-files § Versions and Trash).
@@ -14059,6 +14125,14 @@ export class Gateway {
   /** Files' activity log, Recent and bookmarks (wiki planned/files-drive D2, D7, D8). */
   private filesActivity(): FilesActivity {
     return this.filesActivityService ??= new FilesActivity({ store: this.deps.store, files: this.projectFiles(),
+      git: projectRepositoryCredential(this.deps.store, { hosted: this.deps.hosted, githubApp: this.deps.githubApp }) });
+  }
+
+  private filesSearchService?: FilesSearch;
+  /** Search in Files and its indexer (wiki planned/files-drive D10). */
+  private filesSearch(): FilesSearch {
+    return this.filesSearchService ??= new FilesSearch({ store: this.deps.store, activity: this.filesActivity(), files: this.projectFiles(),
+      ...(this.deps.resources ? { restic: this.deps.resources.restic } : {}),
       git: projectRepositoryCredential(this.deps.store, { hosted: this.deps.hosted, githubApp: this.deps.githubApp }) });
   }
 

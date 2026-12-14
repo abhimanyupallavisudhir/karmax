@@ -114,7 +114,8 @@ export async function migrateFileSearch(db: SqlDatabase): Promise<void> {
     await db.exec(`CREATE TABLE IF NOT EXISTS file_texts (
       organizationId TEXT NOT NULL, source TEXT NOT NULL, extractor TEXT NOT NULL, scope TEXT NOT NULL, text TEXT NOT NULL,
       chars INTEGER NOT NULL, truncated INTEGER NOT NULL DEFAULT 0, extractedAt INTEGER NOT NULL,
-      search tsvector GENERATED ALWAYS AS (to_tsvector('simple', scope) || to_tsvector('simple', text)) STORED,
+      -- Words split at every sign, as SQLite's unicode61 does (PostgreSQL's parser would keep docs/guide.md one token).
+      search tsvector GENERATED ALWAYS AS (to_tsvector('simple', scope) || to_tsvector('simple', regexp_replace(text, '[^[:alnum:]]+', ' ', 'g'))) STORED,
       PRIMARY KEY (organizationId, source, extractor))`);
     await db.exec('CREATE INDEX IF NOT EXISTS idx_file_texts_search ON file_texts USING GIN (search)');
     const support = await postgresExtensions(db);
@@ -280,7 +281,11 @@ export async function indexFileChanges(db: SqlDatabase, batch: IndexBatch): Prom
   if (place?.kind === 'git' && place.branch && batch.branch && batch.branch !== place.branch) return;
   await queueTexts(db, batch, kind);
   if (!place) {
-    if (batch.previousVersion !== undefined || batch.folded) { await notePlace(db, { projectId: batch.projectId, place: batch.place, kind, ...(batch.branch ? { branch: batch.branch } : {}) }); return; }
+    if (batch.previousVersion !== undefined || batch.folded) {
+      await notePlace(db, { projectId: batch.projectId, place: batch.place, kind, ...(batch.branch ? { branch: batch.branch } : {}) });
+      db.afterCommit(() => indexWaker?.());
+      return;
+    }
     // A new resource (or a repository's first commit): its changes are all it holds.
     await db.prepare(`INSERT INTO file_index_places (projectId, place, kind, branch, version, state, updatedAt, finishedAt) VALUES (?, ?, ?, ?, ?, 'ready', ?, ?)
       ON CONFLICT (projectId, place) DO NOTHING`).run(batch.projectId, batch.place, kind, batch.branch ?? null, batch.version, Date.now(), Date.now());
@@ -290,11 +295,27 @@ export async function indexFileChanges(db: SqlDatabase, batch: IndexBatch): Prom
   if (place.state !== 'ready') return;
   if ((place.version ?? undefined) !== batch.previousVersion || batch.folded || batch.changes.length > FILE_ACTIVITY_ROWS_MAX) {
     await updatePlace(db, batch.projectId, batch.place, { state: 'stale' });
+    db.afterCommit(() => indexWaker?.());
     return;
   }
   await applyChanges(db, batch.projectId, batch.place, batch.changes, batch.at);
+  // A folder that came whole without its files (a restore from Trash grafts it: one row): the indexer reads it from the tree,
+  // catching up from the version before this one (applying this batch again changes nothing).
+  if (bareFolders(batch.changes)) { await updatePlace(db, batch.projectId, batch.place, { state: 'stale' }); db.afterCommit(() => indexWaker?.()); return; }
   await updatePlace(db, batch.projectId, batch.place, { version: batch.version });
 }
+
+/** Whether a batch adds a folder without naming anything in it (its contents are in the tree only). */
+function bareFolders(changes: IndexBatch['changes']): boolean {
+  const added = changes.filter((change) => change.op === 'add' && change.kind === 'folder').map((change) => change.path);
+  if (!added.length) return false;
+  const paths = changes.map((change) => change.path);
+  return added.some((folder) => !paths.some((path) => path.startsWith(`${folder}/`)));
+}
+
+let indexWaker: (() => void) | undefined;
+/** Who to tell when a write left a place for the indexer (after its transaction commits). */
+export function onIndexWork(wake: (() => void) | undefined): void { indexWaker = wake; }
 
 async function queueTexts(db: SqlDatabase, batch: IndexBatch, kind: 'data' | 'git'): Promise<void> {
   const wanted = batch.changes.filter((change) => (change.op === 'add' || change.op === 'change') && (change.kind ?? 'file') === 'file'
@@ -836,26 +857,32 @@ async function contentTier(db: SqlDatabase, input: { projectId: string; organiza
   return { hits, ...(partial ? { partial: true } : {}) };
 }
 
-/** Each content hit's snippet: the database marks the matches (PostgreSQL's ts_headline, FTS5's snippet), only for the page's rows. */
+/**
+ * Each content hit's snippet: the words around the first place its rarest
+ * (longest) query word occurs, read by the database for the page's rows
+ * only, the matches marked here — the same on both databases.
+ */
 async function addSnippets(db: SqlDatabase, organizationId: string, words: readonly string[], hits: IndexHit[]): Promise<void> {
   const sources = [...new Set(hits.map((hit) => hit.source).filter((source): source is string => !!source))];
   if (!sources.length) return;
+  const anchor = [...words].sort((a, b) => b.length - a.length)[0]!;
+  const position = db.dialect === 'postgres' ? 'strpos(lower(text), ?)' : 'instr(lower(text), ?)';
+  const start = db.dialect === 'postgres' ? `greatest(1, ${position} - 60)` : `max(1, ${position} - 60)`;
+  const rows = await db.prepare(`SELECT source, substr(text, ${start}, 220) AS around, ${position} > 61 AS cut FROM file_texts
+    WHERE organizationId = ? AND source IN (${sources.map(() => '?').join(', ')})`).all(anchor, anchor, organizationId, ...sources) as Row[];
   const snippets = new Map<string, string>();
-  if (db.dialect === 'postgres') {
-    const tsquery = words.map((word, i) => `'${word.replace(/'/g, "''")}'${i === words.length - 1 ? ':*' : ''}`).join(' & ');
-    const rows = await db.prepare(`SELECT source, ts_headline('simple', text, to_tsquery('simple', ?), ?) AS snippet FROM file_texts
-      WHERE organizationId = ? AND source IN (${sources.map(() => '?').join(', ')})`)
-      .all(tsquery, `StartSel=${SNIPPET_OPEN}, StopSel=${SNIPPET_CLOSE}, MaxWords=24, MinWords=8, MaxFragments=1`, organizationId, ...sources) as Row[];
-    for (const row of rows) if (!snippets.has(String(row.source))) snippets.set(String(row.source), String(row.snippet ?? ''));
-  } else {
-    const match = `text : (${words.map((word, i) => `"${word.replace(/"/g, '""')}"${i === words.length - 1 ? '*' : ''}`).join(' AND ')})`;
-    for (const source of sources) {
-      const row = await db.prepare(`SELECT snippet(file_texts_fts, 1, ?, ?, '…', 16) AS snippet FROM file_texts_fts JOIN file_texts t ON t.rid = file_texts_fts.rowid
-        WHERE file_texts_fts MATCH ? AND t.organizationId = ? AND t.source = ? LIMIT 1`).get(SNIPPET_OPEN, SNIPPET_CLOSE, match, organizationId, source) as Row | undefined;
-      if (row) snippets.set(source, String(row.snippet ?? ''));
-    }
-  }
+  for (const row of rows) if (!snippets.has(String(row.source))) snippets.set(String(row.source), markWords(String(row.around ?? ''), words, Boolean(Number(row.cut ?? 0) || row.cut === true)));
   for (const hit of hits) if (hit.source && snippets.has(hit.source)) hit.snippet = snippets.get(hit.source)!;
+}
+
+/** A window of text with each query word marked (the last as a prefix), cut at word edges, "…" where it was cut. */
+export function markWords(around: string, words: readonly string[], cutStart: boolean): string {
+  let text = around.replace(/\s+/g, ' ');
+  if (cutStart) text = `…${text.replace(/^\S*\s/, '')}`;
+  if (around.length >= 220) text = `${text.replace(/\s\S*$/, '')}…`;
+  const escaped = words.map((word) => word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  const pattern = new RegExp(`(${escaped.join('|')})`, 'giu');
+  return text.replace(pattern, `${SNIPPET_OPEN}$1${SNIPPET_CLOSE}`);
 }
 
 /** How the database answers a tier, for tests and the benchmark. */

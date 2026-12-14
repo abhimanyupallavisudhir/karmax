@@ -189,9 +189,9 @@ function push(out: SnippetPart[], text: string, match?: true) {
   else out.push(match ? { text: clean, match } : { text: clean });
 }
 
-/** The words of a content query, for the databases' full-text search: letters and digits only, each at most 64 characters. */
+/** The words of a content query, for the databases' full-text search: runs of letters and digits (every sign splits, as in the index), each at most 64 characters. */
 export function contentWords(query: string): string[] {
-  return [...new Set((query.match(/[\p{L}\p{N}_]+/gu) ?? []).map((word) => word.slice(0, 64)))].slice(0, 12);
+  return [...new Set((query.match(/[\p{L}\p{N}]+/gu) ?? []).map((word) => word.slice(0, 64)))].slice(0, 12);
 }
 
 /** The search term naming an organization in its texts' index: its postings are intersected with the query's (task-history's scope token). */

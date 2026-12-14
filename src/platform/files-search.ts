@@ -1,0 +1,734 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import type { Store } from '../store/db.js';
+import type { ResourceAttachment, ResourceRevision } from '../domain/types.js';
+import {
+  CONTENT_INDEXING, DATA_CONTENTS_AUTO_MAX, MATCH_TIERS, comparePaths, contentSource, normalQuery, snippetParts, textIndexable, textOf, tierRank, within,
+  type ContentIndexing, type MatchTier, type SnippetPart,
+} from '../domain/file-search.js';
+import { changesFromDiff } from '../domain/file-activity.js';
+import { OUTSIDE_SHARE, type ShareRoot } from '../domain/file-shares.js';
+import {
+  Folders, applyChanges, clearPlace, countPlace, deleteOrganizationTexts, dueTextJobs, finishTextJob, hasFileText, indexedPlace, indexedPlaces, lockPlace,
+  notePlace, onIndexWork, placesToIndex, putFileText, putFolderListing, queueTextJobs, searchIndex, sweepGone, updatePlace,
+  type IndexEntry, type IndexHit, type IndexedPlace, type SearchArea, type SearchCursor,
+} from '../store/file-search.js';
+import { FileNotFoundError, splitPath } from '../world/project-files.js';
+import type { ProjectFiles } from '../world/project-files.js';
+import type { FilesActivity, FilesCaller, Layout } from './files-activity.js';
+import type { ResticResources, SnapshotEntry } from '../world/restic-engine.js';
+import { RESTIC_ENGINE, storedRef } from '../world/restic-engine.js';
+import { git, gitWithInput } from '../world/git.js';
+import { readMirrored } from '../world/git-mirror.js';
+import { materializeGitCredential } from '../world/git-credential.js';
+import type { GitBrokerCredential } from '../world/git-broker.js';
+import { parseRawDiff } from '../world/git-file-activity.js';
+import { forEachConcurrent } from '../util/async-batch.js';
+
+/**
+ * Search in Files behind the API (wiki planned/files-drive D10;
+ * features/project-files § Search): what a caller may search (their places,
+ * data only with project:settings:read, someone holding shares only inside
+ * them — told to the index as areas, so nothing else is ever read), a
+ * project's or an organization's results as Files paths, and the indexer that
+ * keeps src/store/file-search.ts current where the write-time hook could not:
+ * a place's first walk (backfill), a catch-up from a tree diff, texts, and
+ * the files of deleted folders.
+ */
+
+// ── the project's setting ────────────────────────────────────────────────────
+
+const SETTING = (projectId: string) => `file-search-contents:project:${projectId}`;
+
+/** What a project indexes the text of (Settings → Data → Search inside files). Automatic unless set. */
+export async function contentIndexingSetting(store: Store, projectId: string): Promise<ContentIndexing> {
+  const value = await store.kvGet(SETTING(projectId));
+  return (CONTENT_INDEXING as readonly string[]).includes(value ?? '') ? value as ContentIndexing : 'auto';
+}
+
+export async function setContentIndexing(store: Store, projectId: string, value: ContentIndexing): Promise<void> {
+  if (value === 'auto') await store.kvDelete(SETTING(projectId));
+  else await store.kvSet(SETTING(projectId), value);
+}
+
+/** A data resource's size now (its current version's bytes); undefined when unknown. */
+async function dataBytes(store: Store, place: string): Promise<number | undefined> {
+  const attachment = await store.getResourceAttachment(place);
+  if (!attachment?.currentRevisionId) return undefined;
+  return (await store.getResourceRevision(attachment.currentRevisionId))?.bytes;
+}
+
+/**
+ * Whether a place's files have their text indexed (C4's extractors ask this
+ * too): never with "Names only"; always with "Everything"; automatically for
+ * repositories and the wiki, and for data up to {@link DATA_CONTENTS_AUTO_MAX}.
+ */
+export async function contentIndexing(store: Store, projectId: string, place: string, kind?: 'data' | 'git'): Promise<boolean> {
+  const setting = await contentIndexingSetting(store, projectId);
+  if (setting !== 'auto') return setting === 'on';
+  const placeKind = kind ?? (await indexedPlace(store.db, projectId, place))?.kind ?? ((await store.getResourceAttachment(place)) ? 'data' : 'git');
+  if (placeKind === 'git') return true;
+  return (await dataBytes(store, place) ?? 0) <= DATA_CONTENTS_AUTO_MAX;
+}
+
+// ── results ──────────────────────────────────────────────────────────────────
+
+/** One result as the API answers it. */
+export interface SearchResultView {
+  projectId: string;
+  /** Its Files path (open it there). */
+  path: string;
+  name: string;
+  /** The folder it is in, as a Files path. */
+  folder: string;
+  kind: 'file' | 'folder' | 'link';
+  size?: number;
+  /** Epoch ms; absent when the index does not know (a repository's files indexed before their next change). */
+  modified?: number;
+  match: MatchTier;
+  /** A content match: the words around it, the matches marked. */
+  snippet?: SnippetPart[];
+}
+
+export interface SearchAnswer {
+  results: SearchResultView[];
+  next?: string;
+  /** More matched than were ranked (a very common word in a huge folder): the newest found are shown. */
+  partial?: true;
+  /** Places in reach still being indexed: their files may be missing for now. */
+  indexing?: Array<{ path: string; files: number; state: 'backfill' | 'stale' }>;
+  /** Whether file contents were searched here (some place has them on). */
+  contents: boolean;
+}
+
+export function encodeSearchCursor(cursor: SearchCursor): string {
+  return Buffer.from(JSON.stringify([cursor.tier, cursor.modified, cursor.id])).toString('base64url');
+}
+export function decodeSearchCursor(value: string | undefined): SearchCursor | undefined {
+  if (!value) return undefined;
+  try {
+    const [tier, modified, id] = JSON.parse(Buffer.from(value, 'base64url').toString('utf8'));
+    return (MATCH_TIERS as readonly string[]).includes(tier) && Number.isFinite(modified) && typeof id === 'string' ? { tier, modified, id } : undefined;
+  } catch { return undefined; }
+}
+
+const order = (a: IndexHit, b: IndexHit) => tierRank(a.tier) - tierRank(b.tier) || b.modified - a.modified || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0);
+
+export interface FilesSearchDeps {
+  store: Store;
+  activity: Pick<FilesActivity, 'layout'>;
+  files?: Pick<ProjectFiles, 'versionBytes'>;
+  restic?: ResticResources;
+  git?: (projectId: string, sshUrl: string) => Promise<GitBrokerCredential>;
+  now?: () => number;
+  /** Files and folders a walk writes per second at most (KARMAX_FILE_INDEX_RATE; 0: no limit). */
+  rate?: number;
+  /** A place's Git tip is looked at again after this long (a push from outside Files, a wiki edit): ms. */
+  tipCheckMs?: number;
+}
+
+/** Where one project's places are, and what the caller may search in it. */
+interface Reach { areas: SearchArea[]; contentAreas: SearchArea[]; layout: Layout; places: Map<string, string[]> }
+
+export class FilesSearch {
+  readonly indexer: FilesIndexer;
+  constructor(private readonly deps: FilesSearchDeps) { this.indexer = new FilesIndexer(deps); }
+
+  /**
+   * Search the projects given (one, or every one of an organization the
+   * caller may read): `scope` a Files path in the one project (its folder
+   * and everything under it), else all of it. Best first across projects:
+   * the tier, then the newest.
+   */
+  async search(caller: FilesCaller, projectIds: readonly string[], input: { query: string; scope?: string; limit?: number; after?: string; organizationId: string })
+    : Promise<SearchAnswer> {
+    const query = normalQuery(input.query);
+    const limit = Math.max(1, Math.min(100, Math.floor(input.limit ?? 30)));
+    const after = decodeSearchCursor(input.after);
+    const reaches = new Map<string, Reach>();
+    await forEachConcurrent([...projectIds], async (projectId) => {
+      const reach = await this.reach(caller, projectId, projectIds.length === 1 ? input.scope : undefined);
+      if (reach) reaches.set(projectId, reach);
+    }, 8);
+    const answer: SearchAnswer = { results: [], contents: [...reaches.values()].some((reach) => reach.contentAreas.length > 0) };
+    const indexing = await this.indexingIn(reaches);
+    if (indexing.length) answer.indexing = indexing;
+    if (!query || !reaches.size) return answer;
+    const hits: IndexHit[] = [];
+    let partial = false;
+    await forEachConcurrent([...reaches], async ([projectId, reach]) => {
+      const page = await searchIndex(this.deps.store.db, { projectId, organizationId: input.organizationId, areas: reach.areas, query, limit: limit + 1,
+        ...(after ? { after } : {}), contents: reach.contentAreas.length > 0, contentAreas: reach.contentAreas });
+      hits.push(...page.hits);
+      if (page.partial) partial = true;
+    }, 4);
+    hits.sort(order);
+    const shown = hits.slice(0, limit);
+    for (const hit of shown) {
+      const reach = reaches.get(hit.projectId)!;
+      const segments = reach.places.get(hit.place);
+      if (!segments) continue;
+      const folder = [...segments, ...(hit.folder ? hit.folder.split('/') : [])].join('/');
+      answer.results.push({ projectId: hit.projectId, path: folder ? `${folder}/${hit.name}` : hit.name, name: hit.name, folder, kind: hit.kind,
+        ...(hit.size !== undefined ? { size: hit.size } : {}), ...(hit.modified > 0 ? { modified: hit.modified } : {}), match: hit.tier,
+        ...(hit.snippet ? { snippet: snippetParts(hit.snippet) } : {}) });
+    }
+    if (hits.length > limit) { const last = shown.at(-1)!; answer.next = encodeSearchCursor({ tier: last.tier, modified: last.modified, id: last.id }); }
+    if (partial) answer.partial = true;
+    return answer;
+  }
+
+  /**
+   * What the caller may search in a project, as areas of its places: every
+   * repository (and the wiki); data with project:settings:read; with only
+   * shares, what is shared (data only when its sharer could read data); all
+   * of it cut to `scope`. A scope outside everything they may read answers
+   * as a path that is not there.
+   */
+  private async reach(caller: FilesCaller, projectId: string, scope: string | undefined): Promise<Reach | undefined> {
+    const access = await caller.access(projectId);
+    if (!access.read) return undefined;
+    let scopeSegments: string[] = [];
+    if (scope !== undefined) {
+      try { scopeSegments = splitPath(scope); }
+      catch { throw new FileNotFoundError(access.roots ? OUTSIDE_SHARE : `Nothing at ${scope}`); }
+    }
+    const layout = await this.deps.activity.layout(projectId);
+    const places = new Map<string, string[]>();
+    const kinds = new Map<string, 'data' | 'git'>();
+    const placesIn: Array<{ place: string; segments: string[]; kind: 'data' | 'git'; branch?: string; shape?: string }> = [
+      ...layout.checkouts.map((checkout) => ({ place: checkout.name, segments: checkout.segments, kind: 'git' as const, branch: checkout.branch })),
+      ...layout.mounts.map((mount) => ({ place: mount.id, segments: mount.segments, kind: 'data' as const, shape: mount.shape })),
+    ];
+    for (const place of placesIn) { places.set(place.place, place.segments); kinds.set(place.place, place.kind); }
+    // A place Files shows that the index never saw: the indexer walks it.
+    let noted = false;
+    for (const place of placesIn) {
+      if (place.shape === 'file') continue;
+      if (await notePlace(this.deps.store.db, { projectId, place: place.place, kind: place.kind, ...(place.branch ? { branch: place.branch } : {}) })) noted = true;
+    }
+    if (noted) this.indexer.wake();
+    this.indexer.checkTips(projectId, layout);
+    const areas: SearchArea[] = [];
+    for (const place of placesIn) {
+      if (place.shape === 'file') continue;
+      if (place.kind === 'data' && !access.roots && !access.data) continue;
+      const roots: Array<{ segments: string[]; file?: boolean }> = access.roots
+        ? access.roots.filter((root: ShareRoot) => place.kind !== 'data' || root.data).map((root) => ({ segments: root.segments, ...(root.kind === 'file' ? { file: true } : {}) }))
+        : [{ segments: [] }];
+      for (const root of roots) {
+        // The deeper of the share and the scope, when one holds the other; else nothing of this root here.
+        const deeper = startsWith(root.segments, scopeSegments) ? root : startsWith(scopeSegments, root.segments) && !root.file ? { segments: scopeSegments } : undefined;
+        if (!deeper) continue;
+        const area = areaIn(place.place, place.segments, deeper.segments, 'file' in deeper && deeper.file === true);
+        if (area) areas.push(area);
+      }
+    }
+    if (access.roots && scope !== undefined && !areas.length && !access.roots.some((root) => startsWith(root.segments, scopeSegments)))
+      throw new FileNotFoundError(OUTSIDE_SHARE);
+    const contentAreas: SearchArea[] = [];
+    for (const area of areas) if (await contentIndexing(this.deps.store, projectId, area.place, kinds.get(area.place))) contentAreas.push(area);
+    return { areas, contentAreas, layout, places };
+  }
+
+  private async indexingIn(reaches: Map<string, Reach>): Promise<NonNullable<SearchAnswer['indexing']>> {
+    const out: NonNullable<SearchAnswer['indexing']> = [];
+    for (const [projectId, reach] of reaches) {
+      const searched = new Set(reach.areas.map((area) => area.place));
+      for (const place of await indexedPlaces(this.deps.store.db, projectId)) {
+        if (place.state === 'ready' || !searched.has(place.place)) continue;
+        out.push({ path: (reach.places.get(place.place) ?? []).join('/'), files: place.files, state: place.state });
+      }
+    }
+    return out;
+  }
+
+  /** A project's index, place by place (Settings and agents: how far a backfill is). */
+  async status(projectId: string): Promise<{ contents: ContentIndexing; places: Array<IndexedPlace & { path?: string; contents: boolean }> }> {
+    const layout = await this.deps.activity.layout(projectId).catch(() => undefined);
+    const where = new Map<string, string[]>([...(layout?.checkouts ?? []).map((c) => [c.name, c.segments] as [string, string[]]),
+      ...(layout?.mounts ?? []).map((m) => [m.id, m.segments] as [string, string[]])]);
+    const places = [];
+    for (const place of await indexedPlaces(this.deps.store.db, projectId))
+      places.push({ ...place, ...(where.has(place.place) ? { path: where.get(place.place)!.join('/') } : {}),
+        contents: await contentIndexing(this.deps.store, projectId, place.place, place.kind) });
+    return { contents: await contentIndexingSetting(this.deps.store, projectId), places };
+  }
+
+  /** Change what the project indexes the text of; turning it on queues its existing text files. */
+  async setContents(projectId: string, value: ContentIndexing): Promise<void> {
+    await setContentIndexing(this.deps.store, projectId, value);
+    if (value !== 'off') { await this.indexer.queueExistingTexts(projectId); this.indexer.wake(); }
+    else {
+      // Names only: the organization's texts are dropped once none of its projects searches contents.
+      const project = await this.deps.store.getProject(projectId);
+      const organizationId = project?.organizationId ?? 'org_personal';
+      const siblings = await this.deps.store.listOrganizationProjects(organizationId);
+      let used = false;
+      for (const sibling of siblings) if ((await contentIndexingSetting(this.deps.store, sibling.id)) !== 'off') { used = true; break; }
+      if (!used) await deleteOrganizationTexts(this.deps.store.db, organizationId);
+    }
+  }
+}
+
+const startsWith = (path: readonly string[], prefix: readonly string[]) => prefix.length <= path.length && prefix.every((part, i) => path[i] === part);
+
+/** The area of a place a Files path (`segments`) names: all of it (the path holds the place), a folder in it, or one file. */
+function areaIn(place: string, placeSegments: string[], segments: string[], file: boolean): SearchArea | undefined {
+  if (startsWith(placeSegments, segments)) return file && segments.length === placeSegments.length ? undefined : { place, folder: '' };
+  if (!startsWith(segments, placeSegments)) return undefined;
+  const inside = segments.slice(placeSegments.length);
+  return file ? { place, folder: inside.slice(0, -1).join('/'), name: inside.at(-1)! } : { place, folder: inside.join('/') };
+}
+
+// ── the indexer ──────────────────────────────────────────────────────────────
+
+/** How long one step of a walk may run before the indexer turns to other work (ms). */
+const SLICE_MS = 5_000;
+const TEXT_BATCH = 20;
+const TIP_CHECK_MS = 10 * 60_000;
+
+/** One folder as a source lists it. */
+interface Listed { name: string; type: 'file' | 'dir' | 'link'; size?: number; modified?: number; source?: string; trees?: string[] }
+
+/** A place to walk: its root trees and how to read one. */
+interface Walkable { version: string; roots: string[]; tree(id: string): Promise<Listed[]> }
+
+export interface IndexStep { place?: string; wrote: number; done?: boolean }
+
+export class FilesIndexer {
+  private timer?: ReturnType<typeof setTimeout>;
+  private running?: Promise<void>;
+  private again = false;
+  private stopped = true;
+  private readonly tipChecks = new Map<string, number>();
+  /** Folders and files written this second, for the rate (KARMAX_FILE_INDEX_RATE). */
+  private bucket = { at: 0, used: 0 };
+
+  constructor(private readonly deps: FilesSearchDeps) {}
+
+  private now() { return this.deps.now?.() ?? Date.now(); }
+  private get rate() { return this.deps.rate ?? Number(process.env.KARMAX_FILE_INDEX_RATE ?? 25_000); }
+
+  /** Run in the background: whenever woken, and every `idleMs` (work left by a restart, a tip to look at). */
+  start(idleMs = 30_000): void {
+    if (!this.stopped) return;
+    this.stopped = false;
+    onIndexWork(() => { void this.wake(); });
+    const tick = () => { if (this.stopped) return; void this.wake(); this.timer = setTimeout(tick, idleMs); this.timer.unref?.(); };
+    this.timer = setTimeout(tick, 1_000);
+    this.timer.unref?.();
+  }
+
+  async stop(): Promise<void> {
+    this.stopped = true;
+    onIndexWork(undefined);
+    if (this.timer) clearTimeout(this.timer);
+    await this.running;
+  }
+
+  /** Work now (or once more after the run in flight). Never throws. */
+  wake(): Promise<void> {
+    if (this.running) { this.again = true; return this.running; }
+    this.running = (async () => {
+      do {
+        this.again = false;
+        try { await this.runUntilIdle(); } catch (error) { console.warn(`[file search] indexer: ${error instanceof Error ? error.message : String(error)}`); }
+      } while (this.again && !this.stopped && this.deps.store);
+    })().finally(() => { this.running = undefined; });
+    return this.running;
+  }
+
+  /** Every step until nothing is left (tests and the benchmark call it directly). */
+  async runUntilIdle(maxSteps = Number.MAX_SAFE_INTEGER): Promise<number> {
+    let steps = 0;
+    for (; steps < maxSteps; steps++) {
+      const step = await this.step();
+      if (!step) break;
+    }
+    return steps;
+  }
+
+  /** One unit of work: a place's slice, a batch of texts, or a sweep. False when there was none. */
+  async step(): Promise<boolean> {
+    const db = this.deps.store.db;
+    for (const place of await placesToIndex(db)) {
+      try { await this.indexPlace(place); return true; }
+      catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        console.warn(`[file search] ${place.projectId}/${place.place}: ${message}`);
+        // Tried again later; the error says why meanwhile.
+        await updatePlace(db, place.projectId, place.place, { error: message.slice(0, 500), updatedAt: this.now() + 60_000 });
+      }
+    }
+    if (await this.texts()) return true;
+    return (await sweepGone(db)) > 0;
+  }
+
+  /** A slice of one place's walk or catch-up. */
+  async indexPlace(place: IndexedPlace): Promise<IndexStep> {
+    if (place.kind === 'data') return this.indexData(place);
+    return this.indexGit(place);
+  }
+
+  // ── data ──
+
+  private async dataVersion(place: IndexedPlace): Promise<{ attachment: ResourceAttachment; revision: ResourceRevision } | undefined> {
+    const attachment = await this.deps.store.getResourceAttachment(place.place);
+    if (!attachment || attachment.projectId !== place.projectId || !attachment.currentRevisionId) return undefined;
+    const revision = await this.deps.store.getResourceRevision(attachment.currentRevisionId);
+    return revision && revision.engine === RESTIC_ENGINE ? { attachment, revision } : undefined;
+  }
+
+  private dataWalkable(attachment: ResourceAttachment, revision: ResourceRevision): Walkable {
+    const restic = this.deps.restic!;
+    const repository = restic.of(attachment, revision);
+    const ref = storedRef(revision);
+    let roots: Promise<string[]> | undefined;
+    const walkable: Walkable = {
+      version: revision.id,
+      roots: [],
+      tree: async (id) => (await restic.tree(repository, id)).flatMap((entry) => listedOfSnapshot(entry)),
+    };
+    roots = Promise.all((ref.snapshot ? [ref.snapshot] : Object.keys(ref.parts ?? {}).sort().map((name) => ref.parts![name]!.snapshot))
+      .map((snapshot) => restic.snapshotTree(repository, snapshot)));
+    return Object.assign(walkable, { ready: roots.then((ids) => { walkable.roots = ids; }) });
+  }
+
+  private async indexData(place: IndexedPlace): Promise<IndexStep> {
+    const db = this.deps.store.db;
+    if (!this.deps.restic) { await updatePlace(db, place.projectId, place.place, { error: 'data is not readable here', updatedAt: this.now() + 3_600_000 }); return { wrote: 0 }; }
+    const current = await this.dataVersion(place);
+    if (!current) {
+      // No version (or one another engine keeps): nothing to index; a first native version is applied by the hook.
+      await db.transaction(async () => {
+        await lockPlace(db, place.projectId, place.place);
+        await clearPlace(db, place.projectId, place.place);
+        await updatePlace(db, place.projectId, place.place, { state: 'ready', version: undefined, cursor: undefined, walkVersion: undefined, finishedAt: this.now(), error: undefined });
+      });
+      return { place: place.place, wrote: 0, done: true };
+    }
+    if (place.state === 'stale' && place.version) {
+      const from = await this.deps.store.getResourceRevision(place.version);
+      if (from && from.attachmentId === place.place && from.engine === RESTIC_ENGINE) {
+        const restic = this.deps.restic;
+        return this.catchUp(place, place.version, async () => {
+          const latest = await this.dataVersion(place);
+          return latest?.revision.id;
+        }, async (fromVersion, toVersion) => {
+          const [a, b] = await Promise.all([this.deps.store.getResourceRevision(fromVersion), this.deps.store.getResourceRevision(toVersion)]);
+          if (!a || !b) return undefined;
+          const repository = restic.of(current.attachment, b);
+          const diff = await restic.diffVersions(repository, storedRef(a), storedRef(b));
+          return { changes: changesFromDiff(diff), at: b.createdAt };
+        });
+      }
+      // The version it held is gone (expired): walked again.
+      await this.restartWalk(place);
+      return { place: place.place, wrote: 0 };
+    }
+    const walkable = this.dataWalkable(current.attachment, current.revision) as Walkable & { ready: Promise<void> };
+    await walkable.ready;
+    return this.walk(place, walkable, async () => (await this.dataVersion(place))?.revision.id, async (fromVersion, toVersion) => {
+      const [a, b] = await Promise.all([this.deps.store.getResourceRevision(fromVersion), this.deps.store.getResourceRevision(toVersion)]);
+      if (!a || !b) return undefined;
+      const diff = await this.deps.restic!.diffVersions(this.deps.restic!.of(current.attachment, b), storedRef(a), storedRef(b));
+      return { changes: changesFromDiff(diff), at: b.createdAt };
+    });
+  }
+
+  // ── Git ──
+
+  private async withMirror<T>(place: IndexedPlace, read: (mirror: string, commit: string, checkout: Layout['checkouts'][number]) => Promise<T>): Promise<T | undefined> {
+    const layout = await this.deps.activity.layout(place.projectId);
+    const checkout = layout.checkouts.find((candidate) => candidate.name === place.place);
+    if (!checkout || !this.deps.git) return undefined;
+    const credential = await this.deps.git(place.projectId, checkout.sshUrl);
+    const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-file-index-'));
+    try {
+      const { env } = materializeGitCredential(scratch, credential);
+      return await readMirrored(checkout.sshUrl, env, { branch: checkout.branch, scratch, scope: credential.mirrorScope }, (mirror, commit) => read(mirror, commit, checkout));
+    } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
+  }
+
+  private async indexGit(place: IndexedPlace): Promise<IndexStep> {
+    const db = this.deps.store.db;
+    const answer = await this.withMirror(place, async (mirror, tip, checkout) => {
+      if (place.branch !== checkout.branch) await updatePlace(db, place.projectId, place.place, { branch: checkout.branch });
+      const diff = async (from: string, to: string) => {
+        const changes = await gitTreeDiff(mirror, from, to);
+        return changes ? { changes, at: this.now() } : undefined;
+      };
+      if (place.state === 'stale' && place.version) {
+        if ((await git(mirror, ['cat-file', '-e', `${place.version}^{commit}`])).code !== 0) { await this.restartWalk(place); return { place: place.place, wrote: 0 }; }
+        return this.catchUp(place, place.version, async () => tip, diff);
+      }
+      const tree = (await git(mirror, ['rev-parse', `${place.walkVersion ?? tip}^{tree}`])).stdout.trim();
+      const walkable: Walkable = { version: place.walkVersion ?? tip, roots: [tree], tree: (id) => gitTree(mirror, id) };
+      return this.walk(place, walkable, async () => tip, diff);
+    });
+    if (answer) return answer;
+    // The repository is no longer in the project's layout: its rows go.
+    await db.transaction(async () => { await clearPlace(db, place.projectId, place.place); await db.prepare('DELETE FROM file_index_places WHERE projectId = ? AND place = ?').run(place.projectId, place.place); });
+    return { wrote: 0, done: true };
+  }
+
+  /** Look at a project's Git tips again (at most every few minutes): a branch moved outside Files is caught up. */
+  checkTips(projectId: string, layout: Layout): void {
+    const every = this.deps.tipCheckMs ?? TIP_CHECK_MS;
+    const last = this.tipChecks.get(projectId) ?? 0;
+    if (this.now() - last < every || !this.deps.git) return;
+    this.tipChecks.set(projectId, this.now());
+    if (this.tipChecks.size > 2_000) this.tipChecks.delete(this.tipChecks.keys().next().value!);
+    void (async () => {
+      for (const checkout of layout.checkouts) {
+        const place = await indexedPlace(this.deps.store.db, projectId, checkout.name);
+        if (!place || place.state !== 'ready') continue;
+        const tip = await this.withMirror(place, async (_mirror, commit) => commit).catch(() => undefined);
+        if (tip && tip !== place.version) await updatePlace(this.deps.store.db, projectId, checkout.name, { state: 'stale' }, { state: 'ready' });
+        await updatePlace(this.deps.store.db, projectId, checkout.name, { checkedAt: this.now() });
+      }
+      this.wake();
+    })().catch((error) => console.warn(`[file search] tips of ${projectId}: ${error instanceof Error ? error.message : String(error)}`));
+  }
+
+  // ── walking and catching up ──
+
+  private async restartWalk(place: IndexedPlace): Promise<void> {
+    const db = this.deps.store.db;
+    await db.transaction(async () => {
+      await lockPlace(db, place.projectId, place.place);
+      await clearPlace(db, place.projectId, place.place);
+      await updatePlace(db, place.projectId, place.place, { state: 'backfill', cursor: undefined, walkVersion: undefined, version: undefined, files: 0, folders: 0 });
+    });
+  }
+
+  private async pace(written: number): Promise<void> {
+    const rate = this.rate;
+    if (!(rate > 0)) return;
+    const now = Date.now();
+    if (now - this.bucket.at >= 1_000) this.bucket = { at: now, used: 0 };
+    this.bucket.used += written;
+    if (this.bucket.used >= rate) {
+      await new Promise((resolve) => setTimeout(resolve, Math.max(0, 1_000 - (Date.now() - this.bucket.at))));
+      this.bucket = { at: Date.now(), used: 0 };
+    }
+  }
+
+  /**
+   * One slice of a place's first walk: depth-first, folders in name order,
+   * each folder written in its own transaction with the cursor (the walk
+   * resumes after the last folder written, after a restart too: idempotent).
+   * At the end, what changed since the walk's version is applied from its
+   * tree diff, and the place is ready.
+   */
+  private async walk(place: IndexedPlace, walkable: Walkable, currentVersion: () => Promise<string | undefined>,
+    diff: (from: string, to: string) => Promise<{ changes: ReturnType<typeof changesFromDiff>; at: number } | undefined>): Promise<IndexStep> {
+    const db = this.deps.store.db;
+    // A walk begun on another version goes on with it (the cursor is in its order); a new walk takes the current one.
+    if (place.walkVersion !== walkable.version) {
+      if (place.walkVersion) throw new Error('walk version moved');
+      await updatePlace(db, place.projectId, place.place, { walkVersion: walkable.version, startedAt: place.startedAt ?? this.now(), cursor: undefined, error: undefined });
+      place = { ...place, walkVersion: walkable.version };
+      delete place.cursor;
+    }
+    const started = Date.now();
+    const folders = new Folders(db, place.projectId, place.place);
+    let wrote = 0, files = place.files, folderCount = place.folders;
+    const cursor = place.cursor;
+    const stack: Array<{ path: string; trees: string[] }> = [{ path: '', trees: walkable.roots }];
+    const textJobs: Array<{ path: string; source: string; size?: number }> = [];
+    const contents = await contentIndexing(this.deps.store, place.projectId, place.place, place.kind);
+    while (stack.length) {
+      const { path: folder, trees } = stack.pop()!;
+      const ancestor = cursor !== undefined && within(cursor, folder);
+      if (cursor !== undefined && !ancestor && comparePaths(folder, cursor) < 0) continue; // written before
+      const listed = (await Promise.all(trees.map((id) => walkable.tree(id)))).flat();
+      const subfolders = new Map<string, { trees: string[]; modified?: number }>();
+      const entries: IndexEntry[] = [];
+      for (const entry of listed) {
+        if (entry.type === 'dir') {
+          const known = subfolders.get(entry.name) ?? { trees: [], ...(entry.modified ? { modified: entry.modified } : {}) };
+          known.trees.push(...(entry.trees ?? []));
+          subfolders.set(entry.name, known);
+        } else entries.push({ name: entry.name, kind: entry.type === 'link' ? 'link' : 'file', ...(entry.size !== undefined ? { size: entry.size } : {}),
+          ...(entry.modified ? { modified: entry.modified } : {}), ...(entry.source ? { source: entry.source } : {}) });
+      }
+      const names = [...subfolders.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+      for (const name of names.reverse()) stack.push({ path: folder ? `${folder}/${name}` : name, trees: subfolders.get(name)!.trees });
+      if (ancestor) continue; // this folder itself was written before the cursor
+      await db.transaction(async () => {
+        await lockPlace(db, place.projectId, place.place);
+        await putFolderListing(db, folders, folder, { files: entries, folders: [...subfolders].map(([name, value]) => ({ name, ...(value.modified ? { modified: value.modified } : {}) })) });
+        files += entries.length; folderCount += 1;
+        await updatePlace(db, place.projectId, place.place, { cursor: folder, files, folders: folderCount });
+      });
+      if (contents) for (const entry of entries) if (entry.source && textIndexable(entry.name, entry.size)) textJobs.push({ path: folder ? `${folder}/${entry.name}` : entry.name, source: entry.source, ...(entry.size !== undefined ? { size: entry.size } : {}) });
+      if (textJobs.length >= 500) await this.queueWalkTexts(place, walkable.version, textJobs.splice(0));
+      wrote += entries.length + 1;
+      await this.pace(entries.length + 1);
+      if (Date.now() - started > SLICE_MS && stack.length) {
+        await this.queueWalkTexts(place, walkable.version, textJobs.splice(0));
+        return { place: place.place, wrote };
+      }
+    }
+    await this.queueWalkTexts(place, walkable.version, textJobs.splice(0));
+    // The walk is whole at its version: catch up to the current one, then the hook takes over.
+    await updatePlace(db, place.projectId, place.place, { cursor: '\u{10FFFF}' });
+    const step = await this.catchUp({ ...place, files, folders: folderCount }, walkable.version, currentVersion, diff);
+    return { ...step, wrote: wrote + step.wrote };
+  }
+
+  /** From `from` to the place's current version by tree diffs, then ready (under the place's lock, so a write meanwhile is never missed). */
+  private async catchUp(place: IndexedPlace, from: string, currentVersion: () => Promise<string | undefined>,
+    diff: (from: string, to: string) => Promise<{ changes: ReturnType<typeof changesFromDiff>; at: number } | undefined>): Promise<IndexStep> {
+    const db = this.deps.store.db;
+    let at = from, wrote = 0;
+    for (let round = 0; round < 20; round++) {
+      const target = await currentVersion();
+      if (!target) break;
+      if (target !== at) {
+        const changed = await diff(at, target);
+        if (!changed) { await this.restartWalk(place); return { place: place.place, wrote }; }
+        for (let i = 0; i < changed.changes.length; i += 2_000) {
+          const slice = changed.changes.slice(i, i + 2_000);
+          await db.transaction(async () => { await lockPlace(db, place.projectId, place.place); await applyChanges(db, place.projectId, place.place, slice, changed.at); });
+          wrote += slice.length;
+          await this.pace(slice.length);
+        }
+        at = target;
+        continue;
+      }
+      // Ready only if nothing moved since: the hook's own transaction holds the same lock.
+      const done = await db.transaction(async () => {
+        await lockPlace(db, place.projectId, place.place);
+        if (place.kind === 'data' && (await currentVersion()) !== at) return false;
+        const counted = await countPlace(db, place.projectId, place.place);
+        await updatePlace(db, place.projectId, place.place, { state: 'ready', version: at, cursor: undefined, walkVersion: undefined, finishedAt: this.now(), error: undefined,
+          files: counted.files, folders: counted.folders });
+        return true;
+      });
+      if (done) return { place: place.place, wrote, done: true };
+    }
+    return { place: place.place, wrote };
+  }
+
+  // ── texts (the interim runner of C4's derivation queue) ──
+
+  private async queueWalkTexts(place: IndexedPlace, version: string, jobs: Array<{ path: string; source: string; size?: number }>): Promise<void> {
+    if (!jobs.length) return;
+    const organizationId = (await this.deps.store.getProject(place.projectId))?.organizationId ?? 'org_personal';
+    await queueTextJobs(this.deps.store.db, jobs.map((job) => ({ organizationId, source: job.source, projectId: place.projectId, place: place.place, path: job.path,
+      version, ...(job.size !== undefined ? { size: job.size } : {}), at: this.now() })));
+  }
+
+  /** Queue the text files a project already holds (contents just turned on), from the name index: no walk. */
+  async queueExistingTexts(projectId: string): Promise<number> {
+    const db = this.deps.store.db;
+    const organizationId = (await this.deps.store.getProject(projectId))?.organizationId ?? 'org_personal';
+    let queued = 0, after = '';
+    for (;;) {
+      const rows = await db.prepare(`SELECT e.id, e.name, e.size, e.source, f.place, f.path FROM file_index_entries e JOIN file_index_folders f ON f.id = e.folderId
+        WHERE e.projectId = ? AND e.source IS NOT NULL AND e.id > ? ORDER BY e.id LIMIT 1000`).all(projectId, after) as Array<Record<string, unknown>>;
+      if (!rows.length) return queued;
+      after = String(rows.at(-1)!.id);
+      const jobs = [];
+      for (const row of rows) {
+        const name = String(row.name), size = row.size == null ? undefined : Number(row.size);
+        if (!textIndexable(name, size)) continue;
+        if (!(await contentIndexing(this.deps.store, projectId, String(row.place)))) continue;
+        jobs.push({ organizationId, source: String(row.source), projectId, place: String(row.place), path: row.path ? `${row.path}/${name}` : name,
+          version: '', ...(size !== undefined ? { size } : {}), at: this.now() });
+      }
+      await queueTextJobs(db, jobs);
+      queued += jobs.length;
+    }
+  }
+
+  /** A batch of text jobs: each source read once (by its content id, whatever version holds it), its text kept. */
+  private async texts(): Promise<boolean> {
+    const db = this.deps.store.db;
+    const jobs = await dueTextJobs(db, TEXT_BATCH, this.now());
+    if (!jobs.length) return false;
+    for (const job of jobs) {
+      try {
+        if (await hasFileText(db, job.organizationId, job.source) || !(await contentIndexing(this.deps.store, job.projectId, job.place))) { await finishTextJob(db, job); continue; }
+        const filesPath = await this.filesPathOf(job.projectId, job.place, job.path);
+        const id = job.source.slice(2);
+        const bytes = filesPath !== undefined && this.deps.files
+          ? await this.deps.files.versionBytes(job.projectId, filesPath, id, { data: true, view: { kind: 'default' } }, 4 * 1024 * 1024) : undefined;
+        const text = bytes ? textOf(bytes) : undefined;
+        // Not text after all (binary bytes behind a text name), or no longer there: nothing to keep.
+        if (text) await putFileText(db, { organizationId: job.organizationId, source: job.source, extractor: 'text', text: text.text, truncated: text.truncated }, this.now());
+        await finishTextJob(db, job);
+      } catch (error) {
+        if ((job.attempts ?? 0) >= 4) await finishTextJob(db, job);
+        else await finishTextJob(db, job, this.now() + 60_000 * 2 ** (job.attempts ?? 0));
+        console.warn(`[file search] text of ${job.path}: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    return true;
+  }
+
+  private async filesPathOf(projectId: string, place: string, inside: string): Promise<string | undefined> {
+    const layout = await this.deps.activity.layout(projectId);
+    const segments = layout.mounts.find((mount) => mount.id === place)?.segments ?? layout.checkouts.find((checkout) => checkout.name === place)?.segments;
+    return segments ? [...segments, ...inside.split('/')].filter(Boolean).join('/') : undefined;
+  }
+
+  /** Every project's places, noted for a walk when the index has not seen them (boot, then now and then). */
+  async discover(projects: ReadonlyArray<{ id: string }>): Promise<number> {
+    let noted = 0;
+    for (const project of projects) {
+      const layout = await this.deps.activity.layout(project.id).catch(() => undefined);
+      if (!layout) continue;
+      for (const checkout of layout.checkouts)
+        if (await notePlace(this.deps.store.db, { projectId: project.id, place: checkout.name, kind: 'git', branch: checkout.branch })) noted++;
+      for (const mount of layout.mounts)
+        if (mount.shape !== 'file' && await notePlace(this.deps.store.db, { projectId: project.id, place: mount.id, kind: 'data' })) noted++;
+    }
+    if (noted) this.wake();
+    return noted;
+  }
+}
+
+function listedOfSnapshot(entry: SnapshotEntry): Listed[] {
+  if (entry.type === 'other') return [];
+  if (entry.type === 'dir') return [{ name: entry.name, type: 'dir', ...(entry.tree ? { trees: [entry.tree] } : {}), ...(entry.modifiedAt ? { modified: entry.modifiedAt } : {}) }];
+  const source = entry.type === 'file' ? contentSource('data', entry.identity) : undefined;
+  return [{ name: entry.name, type: entry.type === 'symlink' ? 'link' : 'file', ...(entry.size !== undefined ? { size: entry.size } : {}),
+    ...(entry.modifiedAt ? { modified: entry.modifiedAt } : {}), ...(source ? { source } : {}) }];
+}
+
+/** A Git tree's entries (`git ls-tree -z -l`): files with their blob and size, folders with their tree. Submodules are not files. */
+async function gitTree(mirror: string, id: string): Promise<Listed[]> {
+  const listed = await git(mirror, ['ls-tree', '-z', '-l', id]);
+  if (listed.code !== 0) throw new Error(listed.stderr || 'git ls-tree failed');
+  const out: Listed[] = [];
+  for (const record of listed.stdout.split('\0')) {
+    if (!record) continue;
+    const tab = record.indexOf('\t');
+    const [mode, type, object, size] = record.slice(0, tab).split(/\s+/);
+    const name = record.slice(tab + 1);
+    if (type === 'tree') out.push({ name, type: 'dir', trees: [object!] });
+    else if (type === 'blob') out.push({ name, type: mode === '120000' ? 'link' : 'file', ...(size && /^\d+$/.test(size) ? { size: Number(size) } : {}),
+      ...(mode !== '120000' && contentSource('git', object) ? { source: contentSource('git', object)! } : {}) });
+  }
+  return out;
+}
+
+/** What changed between two commits' trees (any two: a force-push too), as the log tells it, with the blobs' sizes. */
+async function gitTreeDiff(mirror: string, from: string, to: string) {
+  const diffed = await git(mirror, ['diff-tree', '-r', '-t', '-z', '--raw', '--no-renames', '--no-commit-id', from, to], { timeoutMs: 5 * 60_000 });
+  if (diffed.code !== 0) return undefined;
+  const raw = parseRawDiff(diffed.stdout);
+  const blobs = [...new Set(raw.flatMap((entry) => entry.after?.type === 'file' && entry.after.identity ? [entry.after.identity] : []))];
+  if (blobs.length) {
+    const checked = await gitWithInput(mirror, ['cat-file', '--batch-check=%(objectname) %(objectsize)'], `${blobs.join('\n')}\n`, {});
+    const sizes = new Map<string, number>();
+    if (checked.code === 0) for (const line of checked.stdout.split('\n')) { const [id, size] = line.split(' '); if (id && size && /^\d+$/.test(size)) sizes.set(id, Number(size)); }
+    for (const entry of raw) if (entry.after?.type === 'file' && entry.after.identity && sizes.has(entry.after.identity)) entry.after.size = sizes.get(entry.after.identity);
+  }
+  return changesFromDiff(raw.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0)));
+}
