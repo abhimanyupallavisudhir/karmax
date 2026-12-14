@@ -276,6 +276,7 @@ export function serve({ socket, root, concurrency = 2 }) {
   const waiting = [];
   const slot = () => running < concurrency ? (running++, Promise.resolve()) : new Promise((resolve) => waiting.push(resolve));
   const release = () => { const next = waiting.shift(); if (next) next(); else running--; };
+  fs.mkdirSync(root, { recursive: true, mode: 0o700 });
   fs.rmSync(socket, { force: true });
   const server = net.createServer((connection) => {
     let line = '';
@@ -300,11 +301,73 @@ export function serve({ socket, root, concurrency = 2 }) {
   return server;
 }
 
+/** Ask a running host whether it answers (the deriver container's healthcheck). */
+function ping(socket) {
+  return new Promise((resolve) => {
+    const connection = net.connect(socket);
+    let text = '';
+    const timer = setTimeout(() => { connection.destroy(); resolve(false); }, 5_000);
+    connection.setEncoding('utf8');
+    connection.on('connect', () => connection.write(`${JSON.stringify({ op: 'ping' })}\n`));
+    connection.on('data', (chunk) => { text += chunk; });
+    connection.on('error', () => { clearTimeout(timer); resolve(false); });
+    connection.on('end', () => { clearTimeout(timer); try { resolve(JSON.parse(text).ok === true); } catch { resolve(false); } });
+  });
+}
+
+/**
+ * Convert one made-up file of each kind with the tools this host has (the
+ * deriver image runs it when it is built, so an image whose converters do not
+ * work is never started). Prints each kind's time; fails on the first error.
+ */
+async function selfTest() {
+  const { execFileSync } = await import('node:child_process');
+  const os = await import('node:os');
+  const http = await import('node:http');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'deriver-self-test-'));
+  const job = (name) => { const dir = path.join(root, name); fs.mkdirSync(dir); return dir; };
+  const has = tools();
+  const timed = async (kind, run) => { const started = Date.now(); const result = await run(); process.stdout.write(`${kind}: ${Date.now() - started} ms ${JSON.stringify(result.meta)}\n`); };
+  try {
+    if (!has.vips) throw new Error('no libvips tools');
+    const image = job('image');
+    execFileSync('vips', ['black', path.join(image, 'in.png'), '320', '240']);
+    await timed('image', () => handle(root, { op: 'image', dir: 'image', input: 'in.png' }));
+    if (has.pdf) {
+      const pdfDir = job('pdf');
+      fs.writeFileSync(path.join(pdfDir, 'in.pdf'), '%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj 2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj 3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 300 200]>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF\n');
+      await timed('pdf', () => handle(root, { op: 'pdf', dir: 'pdf', input: 'in.pdf' }));
+    }
+    if (has.office && has.pdf) {
+      const office = job('office');
+      fs.writeFileSync(path.join(office, 'in.rtf'), '{\\rtf1\\ansi A document.\\par}');
+      await timed('office', () => handle(root, { op: 'office', dir: 'office', input: 'in.rtf' }));
+    }
+    if (has.video) {
+      const video = job('video');
+      const file = path.join(root, 'clip.mp4');
+      execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc=size=320x240:rate=10', '-t', '3', '-pix_fmt', 'yuv420p', file]);
+      const bytes = fs.readFileSync(file);
+      const server = http.createServer((req, res) => {
+        const match = /bytes=(\d+)-(\d*)/.exec(String(req.headers.range ?? ''));
+        const start = match ? Number(match[1]) : 0, end = match?.[2] ? Math.min(Number(match[2]), bytes.length - 1) : bytes.length - 1;
+        res.writeHead(match ? 206 : 200, { 'content-length': end - start + 1, 'accept-ranges': 'bytes', ...(match ? { 'content-range': `bytes ${start}-${end}/${bytes.length}` } : {}) });
+        res.end(bytes.subarray(start, end + 1));
+      });
+      await new Promise((resolve) => server.listen(path.join(video, 'source.sock'), resolve));
+      try { await timed('video', () => handle(root, { op: 'video', dir: 'video', name: 'clip.mp4' })); } finally { server.close(); }
+    }
+    process.stdout.write(`converters work: ${JSON.stringify(has)}\n`);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+}
+
 if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname)) {
   const arg = (name) => { const at = process.argv.indexOf(`--${name}`); return at > 0 ? process.argv[at + 1] : undefined; };
   const socket = arg('socket') ?? process.env.KARMAX_DERIVE_SOCKET;
   const root = arg('root') ?? process.env.KARMAX_DERIVE_DIR;
-  if (!socket || !root) { process.stderr.write('usage: converter-host.mjs --socket <path> --root <dir>\n'); process.exit(2); }
+  if (process.argv.includes('--self-test')) await selfTest().then(() => process.exit(0), (error) => { process.stderr.write(`self-test failed: ${error.message}\n`); process.exit(1); });
+  if (process.argv.includes('--ping')) process.exit(socket && await ping(socket) ? 0 : 1);
+  if (!socket || !root) { process.stderr.write('usage: converter-host.mjs --socket <path> --root <dir> | --ping | --self-test\n'); process.exit(2); }
   serve({ socket, root, concurrency: Number(arg('concurrency') ?? process.env.KARMAX_DERIVE_CONCURRENCY ?? 2) });
   // A host started for one app ends with it: its stdin is the app's pipe (a pid would not do: the host may be in a process namespace of its own).
   if (process.env.KARMAX_DERIVE_PARENT) { process.stdin.on('end', () => process.exit(0)); process.stdin.on('error', () => process.exit(0)); process.stdin.resume(); }
