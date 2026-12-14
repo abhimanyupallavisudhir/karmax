@@ -49,8 +49,14 @@ const results: Record<string, unknown> = { at: new Date().toISOString(), text: '
 
 // ── the corpus ───────────────────────────────────────────────────────────────
 
+/** mulberry32: a seeded generator with a long period (an LCG in doubles loses precision and repeats within a few hundred files). */
 let seed = 42;
-const random = () => { seed = (seed * 1_103_515_245 + 12_345) % 2 ** 31; return seed / 2 ** 31; };
+const random = () => {
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4_294_967_296;
+};
 const syllables = ['ka', 'lo', 'mi', 'ra', 'ten', 'vo', 'su', 'pe', 'dar', 'nis', 'ol', 'qua', 'zen', 'ber', 'ti', 'gor', 'wel', 'an', 'cho', 'fy'];
 const vocabulary = Array.from({ length: 20_000 }, () => Array.from({ length: 2 + Math.floor(random() * 3) }, () => syllables[Math.floor(random() * syllables.length)]).join(''));
 /** A word by Zipf's law (rank r with probability ∝ 1/r), as prose has them. */
@@ -237,6 +243,8 @@ async function main() {
   await search('x');
   await indexer.runUntilIdle();
   console.log('indexed', (await db.prepare('SELECT COUNT(*) AS n FROM file_index_entries').get() as { n: unknown }).n, 'files by name');
+  results.distinctSources = await db.prepare("SELECT COUNT(*) AS files, COUNT(DISTINCT source) AS sources FROM file_index_entries WHERE name LIKE '%.pdf'").get();
+  console.log('pdf sources', results.distinctSources);
 
   // ── the backfill, one kind at a time (so each kind's CPU is its own) ──
   const backfill: Record<string, unknown> = {};
@@ -315,12 +323,13 @@ async function main() {
     }
   };
   // Fresh files with a word nobody has (letters only: OCR reads them as typed), each made before its clock starts.
-  const unique = () => `zq${Array.from({ length: 8 }, () => 'abcdefghjkmnpqrstuvwxyz'[Math.floor(Math.random() * 23)]).join('')}`;
+  // Nine digits: what OCR reads most surely in a typed page (a made-up word of letters it may misread).
+  const unique = () => String(100_000_000 + Math.floor(Math.random() * 899_999_999));
   const fresh = path.join(dir, 'fresh');
   fs.mkdirSync(fresh);
   const scanOf = (marker: string) => {
     const source = path.join(fresh, `${marker}.pdf`);
-    fs.writeFileSync(source, textPdf([[`Receipt ${marker} paid`, ...Array.from({ length: 49 }, () => line(10))]]));
+    fs.writeFileSync(source, textPdf([[`Receipt number ${marker} paid`, ...Array.from({ length: 49 }, () => line(10))]]));
     execFileSync('pdftoppm', ['-r', '200', '-gray', '-singlefile', '-png', source, path.join(fresh, marker)]);
     execFileSync('vips', ['colourspace', path.join(fresh, `${marker}.png`), path.join(fresh, `${marker}.v`), 'b-w']);
     execFileSync('vips', ['jpegsave', path.join(fresh, `${marker}.v`), path.join(fresh, `${marker}.jpg`), '--Q', '75']);
@@ -343,17 +352,26 @@ async function main() {
   }
   results.searchableIdle = idle;
   console.log('searchable (queue idle)', idle);
-  // During a backfill of scans (OCR jobs in both slots): 20 scans nobody read yet reach the data outside Files (imported), the index catches up and
-  // queues them at backfill priority; then a PDF is uploaded through Files (write priority: it goes first, once a slot is free).
+  // While OCR is busy (both slots on scans: 20 just uploaded through Files, each OCR's at its priority, behind every other job), a PDF is uploaded:
+  // its text layer's job goes first once a slot is free.
   const busy = Array.from({ length: 20 }, (_value, i) => ({ path: `busy/scan-${i}.pdf`, data: scanOf(unique()) }));
-  await f.resources.importFiles(place, [...everything, ...busy]);
-  await search('x');
-  await indexer.runUntilIdle();
+  {
+    const changes = [];
+    for (const file of busy) {
+      const staged = await api('/files/uploads', { method: 'POST', body: new Uint8Array(file.data) });
+      changes.push({ op: 'write', path: `site/data/raw/${file.path}`, upload: (await staged.json() as { upload: string }).upload });
+    }
+    const changed = await api('/files/changes', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ changes }) });
+    if (changed.status !== 200) throw new Error(`changes: ${changed.status} ${await changed.text()}`);
+  }
   for (let waited = 0; waited < 60_000; waited += 100) {
     if (Number((await db.prepare("SELECT COUNT(*) AS n FROM derive_jobs WHERE deriver = 'ocr' AND state = 'running'").get() as { n: unknown }).n) >= 2) break;
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
   const marker = unique();
+  const busyNow = await db.prepare("SELECT deriver, state, COUNT(*) AS n FROM derive_jobs GROUP BY deriver, state").all();
+  console.log('queue when the PDF is uploaded', busyNow);
+  results.queueAtBusyUpload = busyNow;
   results.searchableDuringOcrBackfill = await searchable('fresh/during-backfill.pdf', textPdf([[`${marker} ${line(8)}`]]), marker);
   console.log('searchable (during an OCR backfill)', results.searchableDuringOcrBackfill);
   await derivations.stop();
