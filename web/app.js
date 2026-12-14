@@ -26002,7 +26002,23 @@ function importProgressText(one) {
   const files = `${one.files.done.toLocaleString()} of ${one.files.found.toLocaleString()}${one.walking ? '+' : ''} files`;
   return one.bytes.found ? `${files} · ${formatBytes(one.bytes.done)} of ${formatBytes(one.bytes.found)}` : files;
 }
+// The folder shown re-reads when an import's first files land in it (or below
+// it) and when the import ends — not at every batch, which would keep moving
+// the rows under the person.
+const filesImportLanded = new Map();
+function filesImportLandedHere(pid, one) {
+  const landed = one.files.done - one.files.skipped;
+  const before = filesImportLanded.get(one.id) || 0;
+  const over = !['queued', 'running', 'paused'].includes(one.state);
+  if (over) filesImportLanded.delete(one.id); else filesImportLanded.set(one.id, Math.max(before, landed));
+  if (!landed || (before && !over)) return;
+  const page = $('#files-page');
+  const shown = page?.dataset.path ?? '\u0000';
+  if (!page || page.dataset.project !== pid || page.dataset.view || S.filesView) return;
+  if (shown === FV.parent(one.destination) || shown === one.destination || shown.startsWith(`${one.destination}/`)) refreshFilesPage();
+}
 function showFilesImport(pid, one) {
+  filesImportLandedHere(pid, one);
   const provider = IMPORT_PROVIDERS.find((p) => p.id === one.provider)?.name || 'the cloud';
   let tray = filesImportTrays.get(one.id);
   if (!tray && !['queued', 'running', 'paused'].includes(one.state)) return;

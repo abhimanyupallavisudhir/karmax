@@ -101,6 +101,9 @@ it('imports a Drive folder from the Upload menu: picks the account and folder, s
     expect(await tray.locator('.files-tray-detail').textContent()).toBe('1 not imported');
     expect(await tray.locator('.files-tray-list li').innerText()).toContain('Work/Survey');
     expect(await tray.locator('.files-tray-list .info-dot').getAttribute('title')).toBe('Google Forms can’t be exported as a file.');
+    // The folder shown re-reads: the imported folder is there without a reload.
+    await expect.poll(() => page.locator('#files-body .files-row').evaluateAll((rows) => rows.map((row) => (row as HTMLElement).dataset.name)))
+      .toContain('Work');
     await s.shoot('import-done');
   });
   await step('the files are there, Google’s documents as Office files', async () => {
