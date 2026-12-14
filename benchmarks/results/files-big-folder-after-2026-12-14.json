@@ -1,0 +1,350 @@
+{
+  "at": "2026-12-14T02:38:34.617Z",
+  "host": {
+    "cpus": 8,
+    "memoryGb": 8
+  },
+  "viewport": "1280×820, headless Chromium",
+  "folders": [
+    {
+      "rows": 20000,
+      "importMs": 1015,
+      "server": {
+        "coldMs": 294,
+        "warmMs": 39,
+        "entries": 20000,
+        "bytes": 1490306,
+        "gzipBytes": 117393
+      },
+      "list": {
+        "parseMs": 5.5,
+        "firstRowsMs": 106.8,
+        "firstRowsRunsMs": [
+          111.8,
+          106.8,
+          102.2
+        ],
+        "scroll": {
+          "frames": 120,
+          "medianMs": 16.7,
+          "p95Ms": 16.7,
+          "worstMs": 16.8,
+          "over20ms": 0
+        },
+        "memory": {
+          "jsHeapMb": 5,
+          "domNodes": 5488,
+          "rowsInPage": 41
+        },
+        "keys": {
+          "down": {
+            "script": 25.7,
+            "frame": 79.9
+          },
+          "pageDown": {
+            "script": 2,
+            "frame": 13.8
+          },
+          "end": {
+            "script": 11.6,
+            "frame": 28.5
+          },
+          "home": {
+            "script": 10.6,
+            "frame": 30.7
+          },
+          "shiftDown": {
+            "script": 3.6,
+            "frame": 36.9
+          },
+          "typeAhead": {
+            "script": 13.4,
+            "frame": 41.6,
+            "to": "VID_019907.mp4"
+          }
+        },
+        "endsAt": "VID_019987.mp4",
+        "selectAll": {
+          "ms": 25.7,
+          "selected": 20000
+        },
+        "sortMs": 202.7,
+        "errors": []
+      },
+      "grid": {
+        "parseMs": 3.3,
+        "firstRowsMs": 96.8,
+        "firstRowsRunsMs": [
+          104.3,
+          96.8,
+          85.7
+        ],
+        "scroll": {
+          "frames": 120,
+          "medianMs": 16.7,
+          "p95Ms": 16.7,
+          "worstMs": 16.8,
+          "over20ms": 0
+        },
+        "memory": {
+          "jsHeapMb": 5,
+          "domNodes": 9508,
+          "rowsInPage": 60
+        },
+        "keys": {
+          "down": {
+            "script": 6,
+            "frame": 29
+          },
+          "pageDown": {
+            "script": 2.4,
+            "frame": 14.5
+          },
+          "end": {
+            "script": 12.7,
+            "frame": 23.2
+          },
+          "home": {
+            "script": 11.6,
+            "frame": 18.1
+          },
+          "shiftDown": {
+            "script": 5.1,
+            "frame": 18.3
+          },
+          "typeAhead": {
+            "script": 17.3,
+            "frame": 39.7,
+            "to": "VID_019907.mp4"
+          }
+        },
+        "endsAt": "VID_019987.mp4",
+        "selectAll": {
+          "ms": 68.5,
+          "selected": 20000
+        },
+        "sortMs": 224.7,
+        "errors": []
+      },
+      "photos": {
+        "parseMs": 3,
+        "firstRowsMs": 129.9,
+        "firstRowsRunsMs": [
+          141.9,
+          129.9,
+          123.2
+        ],
+        "scroll": {
+          "frames": 120,
+          "medianMs": 16.7,
+          "p95Ms": 16.7,
+          "worstMs": 16.8,
+          "over20ms": 0
+        },
+        "memory": {
+          "jsHeapMb": 5,
+          "domNodes": 18340,
+          "rowsInPage": 73
+        },
+        "keys": {
+          "down": {
+            "script": 5.8,
+            "frame": 22.9
+          },
+          "pageDown": {
+            "script": 2.5,
+            "frame": 25.4
+          },
+          "end": {
+            "script": 14.1,
+            "frame": 22.8
+          },
+          "home": {
+            "script": 11.8,
+            "frame": 18.1
+          },
+          "shiftDown": {
+            "script": 4.4,
+            "frame": 37.3
+          }
+        },
+        "endsAt": "IMG_019999.jpg",
+        "selectAll": {
+          "ms": 43.9,
+          "selected": 19000
+        },
+        "errors": []
+      }
+    },
+    {
+      "rows": 100000,
+      "importMs": 3561.1,
+      "server": {
+        "coldMs": 1001.1,
+        "warmMs": 194.9,
+        "entries": 100000,
+        "bytes": 7490306,
+        "gzipBytes": 556707
+      },
+      "list": {
+        "parseMs": 17.2,
+        "firstRowsMs": 309.6,
+        "firstRowsRunsMs": [
+          309.6,
+          311.1,
+          294.4
+        ],
+        "scroll": {
+          "frames": 120,
+          "medianMs": 16.7,
+          "p95Ms": 16.7,
+          "worstMs": 16.8,
+          "over20ms": 0
+        },
+        "memory": {
+          "jsHeapMb": 11,
+          "domNodes": 1143,
+          "rowsInPage": 41
+        },
+        "keys": {
+          "down": {
+            "script": 25.2,
+            "frame": 48.8
+          },
+          "pageDown": {
+            "script": 1.5,
+            "frame": 13.7
+          },
+          "end": {
+            "script": 9.6,
+            "frame": 16.2
+          },
+          "home": {
+            "script": 9.5,
+            "frame": 14.8
+          },
+          "shiftDown": {
+            "script": 5,
+            "frame": 23.3
+          },
+          "typeAhead": {
+            "script": 20.7,
+            "frame": 65.3,
+            "to": "VID_099907.mp4"
+          }
+        },
+        "endsAt": "VID_099987.mp4",
+        "selectAll": {
+          "ms": 36.8,
+          "selected": 100000
+        },
+        "sortMs": 144.2,
+        "errors": []
+      },
+      "grid": {
+        "parseMs": 16.2,
+        "firstRowsMs": 311.5,
+        "firstRowsRunsMs": [
+          320.6,
+          311.5,
+          306.7
+        ],
+        "scroll": {
+          "frames": 120,
+          "medianMs": 16.7,
+          "p95Ms": 16.8,
+          "worstMs": 16.8,
+          "over20ms": 0
+        },
+        "memory": {
+          "jsHeapMb": 11,
+          "domNodes": 1124,
+          "rowsInPage": 60
+        },
+        "keys": {
+          "down": {
+            "script": 6.3,
+            "frame": 10.1
+          },
+          "pageDown": {
+            "script": 1.4,
+            "frame": 10.7
+          },
+          "end": {
+            "script": 11.5,
+            "frame": 28.5
+          },
+          "home": {
+            "script": 9.3,
+            "frame": 17.8
+          },
+          "shiftDown": {
+            "script": 5.5,
+            "frame": 14.3
+          },
+          "typeAhead": {
+            "script": 21.7,
+            "frame": 62.9,
+            "to": "VID_099907.mp4"
+          }
+        },
+        "endsAt": "VID_099987.mp4",
+        "selectAll": {
+          "ms": 40.9,
+          "selected": 100000
+        },
+        "sortMs": 139.6,
+        "errors": []
+      },
+      "photos": {
+        "parseMs": 15.4,
+        "firstRowsMs": 361.5,
+        "firstRowsRunsMs": [
+          371.1,
+          343.7,
+          361.5
+        ],
+        "scroll": {
+          "frames": 120,
+          "medianMs": 16.7,
+          "p95Ms": 16.8,
+          "worstMs": 16.8,
+          "over20ms": 0
+        },
+        "memory": {
+          "jsHeapMb": 11,
+          "domNodes": 20591,
+          "rowsInPage": 77
+        },
+        "keys": {
+          "down": {
+            "script": 7.2,
+            "frame": 19.4
+          },
+          "pageDown": {
+            "script": 3.1,
+            "frame": 28.2
+          },
+          "end": {
+            "script": 15.9,
+            "frame": 41.5
+          },
+          "home": {
+            "script": 13.6,
+            "frame": 21.2
+          },
+          "shiftDown": {
+            "script": 7.3,
+            "frame": 27
+          }
+        },
+        "endsAt": "IMG_099999.jpg",
+        "selectAll": {
+          "ms": 40.9,
+          "selected": 95000
+        },
+        "errors": []
+      }
+    }
+  ]
+}

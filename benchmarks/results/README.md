@@ -208,6 +208,19 @@ bookmarks and the activity log.
 grants read 0.28 ms (0.10 ms); a stranger refused 1.6 ms (0.34 ms); a Shared with me page 0.57–0.62 ms (0.22 ms), every
 read an index scan; a rename through Files in a project with ≈500 live grants 53 ms (77 ms). Wiki `features/project-files` § Sharing.
 
+## Upload links: rate limits and resumable uploads (link-uploads-*)
+
+`benchmarks/link-uploads.ts` (task #1447, Files C3b: upload-only links take resumable uploads): `file_link_uploads` holding
+1,000,000 rows (a day of anonymous uploads) over 50,000 links and 200,000 addresses, one link at its 10,000 files a day and one
+address at its 1,000 an hour, on PostgreSQL 16.16 and SQLite, then uploads through a link over HTTP beside signed-in ones
+([link-uploads-2026-12-14.json](link-uploads-2026-12-14.json), medians of 201 runs with every query's plan; 8 vCPU E2B).
+Letting a file in (the link's and the address's usage) 0.84 ms on PostgreSQL (0.15 ms SQLite), 2.5 ms (1.0 ms) for the link
+and address at their limits; when a refused one may try again 9.0 ms (6.7 ms) for the hot link's whole window; recording a file
+0.69 ms (0.14 ms); every read an index range scan, none on the table. Over HTTP: 10 KB through a link 218 ms in one request,
+429 ms as tus (create + the part that saves it) against 434 ms signed in (create + part + change); HEAD through a link 1.2 ms
+(the link read anew) against 1.7 ms signed in; 1 GiB in 64 MiB parts 18.7 s through a link, 17.8 s signed in (client and
+gateway in one process here, so both below B1b's ~90 MiB/s). Wiki `features/project-files` § Sharing.
+
 ## Versions and Trash (files-versions-trash-*)
 
 `benchmarks/files-versions-trash.ts` (task #1436, Files' Versions and Trash): among 1,000,000 other `file_activity` rows,
@@ -229,3 +242,13 @@ index 760 B a file (650 B); a one-file version +1.8 ms (+0.4 ms), a 1,000-file v
 [1.6M files in 265 s](files-search-backfill-2026-12-14.json), 6,026 files/s unthrottled (SQLite 333 s, 4,812/s),
 resumed half way by a new indexer from its cursor, then 8,000 changed files caught up from the tree diff in 9.8 s
 (7.7 s). Wiki `features/project-files` § Search.
+
+## Files: a folder of 100,000 files (benchmarks/files-big-folder.ts)
+
+A real gateway, a restic data folder of N dated files (photos, videos, documents over a year), opened in the
+shipped console in headless Chromium (1280×820): the server's listing (cold, warm, bytes raw and gzip), JSON.parse,
+click → first rows, a fast scroll's frames, memory, keys (↓, Page Down, End, Home, Shift+↓, a typed name), ⌘A and a
+sort change, in List, Grid and Photos. Wiki `features/project-files` § Big folders (task #1446, C6 of `planned/files-drive`).
+
+- [files-big-folder-before-2026-12-14.json](files-big-folder-before-2026-12-14.json) — every row drawn (the base); 100k crashed the page (out of memory), its log: [files-big-folder-before-2026-12-14-8gb.txt](files-big-folder-before-2026-12-14-8gb.txt).
+- [files-big-folder-after-2026-12-14.json](files-big-folder-after-2026-12-14.json) — only the rows near the screen drawn.

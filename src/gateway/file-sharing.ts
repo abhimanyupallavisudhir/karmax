@@ -62,7 +62,7 @@ export function publicFilesHtml(share: FileLink | undefined, options: { siteName
   <meta name="robots" content="noindex,nofollow"><title>${title} · ${name}</title>
   <link rel="icon" href="/brand/icon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/styles.css"><link rel="stylesheet" href="/shared-conversation.css">
-  <script defer src="/markdown.js"></script><script defer src="/file-view.js"></script><script defer src="/shared-files.js"></script>
+  <script defer src="/markdown.js"></script><script defer src="/file-view.js"></script><script defer src="/resumable-upload.js"></script><script defer src="/shared-files.js"></script>
 </head><body class="shared-page shared-files-page">
   <header class="topbar shared-topbar">
     <a class="brand" href="/" aria-label="${name} home"><img class="mark" src="/brand/icon-192.png" alt=""><span>${name}</span></a>

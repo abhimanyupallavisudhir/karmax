@@ -5757,7 +5757,9 @@ pre.files-term-screen:focus { box-shadow: inset 0 0 0 2px var(--accent-weak); }
 .files-status code { font-family: var(--font-mono); font-size: var(--fs-12); }
 .files-list { list-style: none; margin: 0; padding: 4px 0; }
 .files-row { display: flex; align-items: center; gap: 12px; padding: 0 16px 0 6px; }
-.files-row + .files-row { border-top: 1px solid color-mix(in srgb, var(--line) 60%, transparent); }
+.files-row + .files-row, .files-gap + .files-row { border-top: 1px solid color-mix(in srgb, var(--line) 60%, transparent); }
+/* A big folder draws only the rows near the screen: a spacer stands for the rest (web/file-view.js Listing). */
+.files-gap { display: block; grid-column: 1 / -1; padding: 0; margin: 0; list-style: none; pointer-events: none; }
 .files-link { flex: 1; min-width: 0; display: flex; align-items: center; gap: 10px; padding: 7px 10px; border-radius: 6px; color: var(--ink); text-decoration: none; }
 .files-link:hover .files-name { text-decoration: underline; text-underline-offset: 3px; }
 .files-link:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
@@ -5798,7 +5800,7 @@ button.files-col:focus-visible { outline: 2px solid var(--accent); outline-offse
 .files-grid-head .files-col-name { flex: none; padding-left: 0; }
 .files-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(132px, 1fr)); gap: 10px; padding: 10px 12px 12px; }
 .files-row.files-tile { position: relative; display: block; padding: 0; border-radius: 8px; }
-.files-row.files-tile + .files-row.files-tile { border-top: 0; }
+.files-row.files-tile + .files-row.files-tile, .files-gap + .files-row.files-tile { border-top: 0; }
 .files-row.files-tile:hover { background: var(--surface-2); }
 .files-tile .files-link { flex-direction: column; align-items: stretch; gap: 6px; padding: 6px; border-radius: 8px; }
 .files-tile-media { position: relative; display: grid; place-items: center; aspect-ratio: 4 / 3; overflow: hidden; border: 1px solid var(--line);
@@ -5816,7 +5818,11 @@ button.files-col:focus-visible { outline: 2px solid var(--accent); outline-offse
 .files-tile .files-more { position: absolute; top: 10px; right: 10px; margin: 0; background: var(--surface); box-shadow: 0 0 0 1px var(--line); }
 .files-row.files-tile.selected .files-tile-media { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent); }
 /* Photos: dense squares, a group per day. */
-.files-photos { padding: 4px 12px 12px; }
+.files-photos { position: relative; padding: 4px 12px 12px; }
+/* A big folder's size, compactly: in the column headers (Grid: the strip's start; Photos: beside the first day). */
+.files-count { flex: none; color: var(--ink-3); font-size: var(--fs-11); font-variant-numeric: tabular-nums; white-space: nowrap; cursor: default; }
+.files-grid-head .files-count { order: -1; margin-right: auto; }
+.files-photos > .files-count { position: absolute; top: 15px; right: 14px; }
 .files-day-title { margin: 10px 2px 6px; color: var(--ink-2); font-size: var(--fs-12); font-weight: 600; }
 .files-photo-grid { grid-template-columns: repeat(auto-fill, minmax(118px, 1fr)); gap: 4px; padding: 0; }
 .files-photo-grid .files-link { padding: 0; gap: 0; }

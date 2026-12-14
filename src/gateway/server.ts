@@ -124,8 +124,10 @@ import { checkOfflinePins, OFFLINE_CHECK_MAX } from '../world/offline-files.js';
 import { filesTopLevelData } from '../world/data-disk.js';
 import { FileAccessError, FileNotFoundError, ManifestTooLargeError, ProjectFiles, projectRepositoryCredential, splitPath, topLevelOpen, type FileNode, type FileView, type OpenedFile } from '../world/project-files.js';
 import { attemptKey, filesViewOpens, linkedTaskView, listTaskBranchViews, projectTaskByKey, taskBranchView, taskViewLabel } from '../platform/task-branch-views.js';
-import { CHANGE_LIMITS, FileConflictError, ProjectFileChanges, StorageQuotaError, type FileChange, type FileKeeping, type OfflineEditOrigin } from '../world/project-file-changes.js';
+import { CHANGE_LIMITS, FileConflictError, RESUMABLE_UNAVAILABLE, ProjectFileChanges, StorageQuotaError, type FileChange, type FileKeeping, type OfflineEditOrigin } from '../world/project-file-changes.js';
 import { ResumableUploads, UploadError } from '../world/resumable-uploads.js';
+import { LinkUploads, linkActor } from './link-uploads.js';
+import { TUS_OPTIONS, UPLOAD_STALL_MS, parseUploadMetadata, tusAnswer, uploadLength, uploadMetadataHeader } from './tus.js';
 import type { FileUploadRow } from '../store/file-uploads.js';
 import type { FileEdit } from '../world/restic-native/index.js';
 import { createFileLinkFor, fileLinkView, publicFileLink, publicFilesHtml } from './file-sharing.js';
@@ -687,22 +689,6 @@ function timingSafeEqualStr(a: string, b: string): boolean {
   return crypto.timingSafeEqual(ab, bb);
 }
 
-/** A dropped file's name: its last part, without control characters; nothing for `.`/`..`/empty. */
-function dropName(raw: string): string | undefined {
-  const last = raw.split(/[\\/]/).pop() ?? '';
-  // eslint-disable-next-line no-control-regex
-  const clean = last.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 200);
-  return clean && clean !== '.' && clean !== '..' ? clean : undefined;
-}
-
-/** `name`, or "name (1).ext", "name (2).ext"… the first not in `taken`. */
-function numberedName(name: string, taken: ReadonlySet<string>): string {
-  if (!taken.has(name)) return name;
-  const dot = name.lastIndexOf('.');
-  const [stem, extension] = dot > 0 ? [name.slice(0, dot), name.slice(dot)] : [name, ''];
-  for (let n = 1; ; n++) { const candidate = `${stem} (${n})${extension}`; if (!taken.has(candidate)) return candidate; }
-}
-
 /** A link's expiry as given: a future time (ms since 1970, or ISO 8601). */
 function linkExpiry(value: unknown): number {
   const at = typeof value === 'string' ? Date.parse(value) : Number(value);
@@ -996,34 +982,7 @@ const EXPLANATIONS_OFF = 'Explanations are turned off';
 
 const USER_CAPS = ['*'];
 const PREVIEW_METHODS = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']);
-/** What Files' uploads speak besides one-request uploads (wiki features/project-files § Resumable uploads). */
-const TUS_OPTIONS = { 'tus-resumable': '1.0.0', 'tus-version': '1.0.0', 'tus-extension': 'creation,termination,expiration' } as const;
-/** A part that stops arriving for this long ends there: what came is kept, and the upload resumes from it. */
-const UPLOAD_STALL_MS = 60_000;
-/** A refused part's body is read and dropped up to this size; past it the connection is closed instead. */
-const UPLOAD_DRAIN_MAX = 64 * 1024 * 1024;
-
-/** tus `Upload-Metadata` ("key base64value,…"), decoded; undefined when malformed. */
-export function parseUploadMetadata(header: string | string[] | undefined): Record<string, string> | undefined {
-  const out: Record<string, string> = {};
-  if (header === undefined || header === '') return out;
-  if (typeof header !== 'string') return undefined;
-  const pairs = header.split(',');
-  if (pairs.length > 32) return undefined;
-  for (const pair of pairs) {
-    const [key, value, extra] = pair.trim().split(' ');
-    if (!key || extra !== undefined || !/^[A-Za-z0-9_.-]{1,64}$/.test(key) || (value !== undefined && !/^[A-Za-z0-9+/]*={0,2}$/.test(value))) return undefined;
-    const decoded = Buffer.from(value ?? '', 'base64').toString('utf8');
-    if (decoded.length > 4096) return undefined;
-    out[key] = decoded;
-  }
-  return out;
-}
-
-/** The same, encoded for a HEAD's answer. */
-function uploadMetadataHeader(metadata: Record<string, string>): string {
-  return Object.entries(metadata).map(([key, value]) => `${key} ${Buffer.from(value).toString('base64')}`).join(',');
-}
+export { parseUploadMetadata } from './tus.js';
 const MAX_PREVIEW_REQUEST_BYTES = 16 * 1024 * 1024;
 const MAX_TERMINAL_TICKETS_PER_SESSION = 8;
 const PREVIEW_REQUEST_HEADERS = new Set([
@@ -2522,9 +2481,17 @@ export class Gateway {
     }
     const sharedFiles = p.match(/^\/api\/shared-files\/([A-Za-z0-9_-]+)(\/raw)?$/);
     if (sharedFiles && (req.method === 'GET' || req.method === 'HEAD')) return this.serveSharedFiles(req, res, url, sharedFiles[1]!, !!sharedFiles[2]);
-    // An upload-only link's drop box (no sign-in): one file per request, never overwriting what is there.
+    // An upload-only link's drop box (no sign-in; never overwriting what is there): a file of any size in resumable parts (tus),
+    // or a small one in one request (wiki features/project-files § Sharing; src/gateway/link-uploads.ts).
     const sharedUpload = p.match(/^\/api\/shared-files\/([A-Za-z0-9_-]+)\/uploads$/);
-    if (sharedUpload && req.method === 'POST') return this.dropSharedUpload(req, res, url, sharedUpload[1]!);
+    if (sharedUpload && req.method === 'OPTIONS') return LinkUploads.options(res);
+    if (sharedUpload && req.method === 'POST')
+      return req.headers['tus-resumable'] !== undefined ? this.linkUploads().create(req, res, sharedUpload[1]!) : this.linkUploads().drop(req, res, url, sharedUpload[1]!);
+    if (sharedUpload) { req.resume(); res.writeHead(405, { allow: 'POST, OPTIONS', 'content-type': 'application/json' }); return void res.end(JSON.stringify({ error: 'Nothing here can be read.' })); }
+    const sharedUploadPart = p.match(/^\/api\/shared-files\/([A-Za-z0-9_-]+)\/uploads\/([A-Za-z0-9_-]+)$/);
+    if (sharedUploadPart && (req.method === 'HEAD' || req.method === 'PATCH' || req.method === 'DELETE'))
+      return this.linkUploads().request(req, res, req.method, sharedUploadPart[1]!, sharedUploadPart[2]!);
+    if (sharedUploadPart) { req.resume(); return this.json(res, 404, { error: 'Nothing there' }); }
     if (p.startsWith('/scim/v2/')) return this.scim(req, res, url);
     if (p.startsWith('/brand/')) return this.brand(p, res, req);
     // The desktop apps' downloads and update feed (wiki features/desktop-apps).
@@ -14413,9 +14380,8 @@ export class Gateway {
     const refuse = (status: number, error: string) => { res.writeHead(status, { ...tus, 'content-type': 'application/json' }); res.end(JSON.stringify({ error })); };
     if (req.headers['tus-resumable'] !== '1.0.0') { res.writeHead(412, { ...tus, 'tus-version': '1.0.0' }); return void res.end(); }
     req.resume();
-    const length = req.headers['upload-length'];
-    if (typeof length !== 'string' || !/^\d{1,16}$/.test(length) || !Number.isSafeInteger(Number(length)))
-      return refuse(400, 'Upload-Length must say the file’s size in bytes.');
+    const length = uploadLength(req.headers['upload-length']);
+    if (length === undefined) return refuse(400, 'Upload-Length must say the file’s size in bytes.');
     const metadata = parseUploadMetadata(req.headers['upload-metadata']);
     if (!metadata) return refuse(400, 'Upload-Metadata must be key base64value pairs, separated by commas.');
     if (!metadata.path?.trim()) return refuse(400, 'Upload-Metadata must say where the file goes: path.');
@@ -14451,18 +14417,8 @@ export class Gateway {
   /** `HEAD` (its offset), `PATCH` (a part at that offset) or `DELETE` (given up) of one resumable upload: its uploader's alone. */
   private async resumableUploadRequest(req: http.IncomingMessage, res: http.ServerResponse, method: string, projectId: string, id: string,
     principal: string): Promise<void> {
-    const tus = { 'tus-resumable': '1.0.0', 'cache-control': 'no-store' };
     const declared = req.headers['content-length'] !== undefined ? Number(req.headers['content-length']) : undefined;
-    // A refused part's bytes: read and dropped when few, else the connection goes with the answer.
-    const drop = () => {
-      if (method !== 'PATCH' || req.readableEnded) return;
-      if (declared !== undefined && declared <= UPLOAD_DRAIN_MAX) req.resume(); else { res.setHeader('connection', 'close'); req.resume(); }
-    };
-    const answer = (status: number, headers: Record<string, string>, error?: string) => {
-      drop();
-      res.writeHead(status, { ...tus, ...headers, ...(error && method !== 'HEAD' ? { 'content-type': 'application/json' } : {}) });
-      res.end(error && method !== 'HEAD' ? JSON.stringify({ error }) : undefined);
-    };
+    const answer = tusAnswer(req, res, method);
     try {
       const uploads = this.resumableUploads();
       if (method === 'HEAD') {
@@ -14485,7 +14441,8 @@ export class Gateway {
       return answer(204, { 'upload-offset': String(upload.received), 'upload-expires': new Date(upload.expiresAt).toUTCString() });
     } catch (error) {
       if (!(error instanceof UploadError)) throw error;
-      if (res.headersSent || req.destroyed) return void res.end();
+      // A request read to its end is destroyed too (autoDestroy): only a gone response has no one to answer.
+      if (res.headersSent || res.destroyed) return void res.end();
       return answer(error.status, error.offset !== undefined ? { 'upload-offset': String(error.offset) } : {}, error.message);
     }
   }
@@ -14706,47 +14663,46 @@ export class Gateway {
     }
   }
 
-  /**
-   * `POST /api/shared-files/:link/uploads?name=`: one file into an upload-only
-   * link's folder (a data folder), streamed. The name keeps its last part only;
-   * a name already there gets " (1)", " (2)"… — the uploader cannot see what is
-   * there, so nothing is ever replaced. The activity log records it by the
-   * link (`link:<hash>`), the audit log too. Answers only the name it got.
-   */
-  private async dropSharedUpload(req: http.IncomingMessage, res: http.ServerResponse, url: URL, id: string): Promise<void> {
-    const link = await publicFileLink(this.deps.store, id);
-    if (!link || link.kind !== 'upload') { req.resume(); return this.json(res, 404, { error: 'This link expired or was revoked, or sharing was turned off.' }); }
-    const name = dropName(url.searchParams.get('name') ?? '');
-    if (!name) { req.resume(); return this.json(res, 400, { error: 'name must be a file name' }); }
-    const actor = `link:${crypto.createHash('sha256').update(link.id).digest('hex').slice(0, 16)}`;
-    let staged: { upload: string; size: number };
-    try { staged = await this.stageFileUpload(req, link.projectId, '', actor); }
-    catch (error) { return this.json(res, (error as { status?: number }).status ?? 400, { error: error instanceof Error ? error.message : String(error) }); }
-    const upload = this.fileUploads.get(staged.upload)!;
-    try {
-      const folder = await this.projectFiles().stat(link.projectId, link.path, { data: true, view: { kind: 'default' } }).catch(() => undefined);
-      if (!folder || folder.kind !== 'directory') return this.json(res, 404, { error: 'The folder this link adds to is gone.' });
-      const taken = new Set((folder.entries ?? []).map((entry) => entry.name));
-      const changer = this.fileChanges(() => actor, 'files');
-      for (let attempt = 0; attempt < 50; attempt++) {
-        const candidate = numberedName(name, taken);
-        try {
-          await changer.apply(link.projectId, { kind: 'default' }, [{ op: 'write', path: [link.path, candidate].filter(Boolean).join('/'), source: upload.file, expect: null }],
-            { name: 'Upload link', email: `upload-link@${BRAND}.invalid` }, { data: true, mayCommit: async () => false, mayKeep: async () => true });
-          await this.deps.store.appendAudit({ principalId: actor, action: 'files.share.upload', scopeKey: `project:${link.projectId}`,
-            detail: { path: link.path, name: candidate, size: staged.size } });
-          await this.filesChanged([link.projectId]);
-          return this.json(res, 200, { name: candidate, size: staged.size });
-        } catch (error) {
-          if (error instanceof FileConflictError) { taken.add(candidate); continue; }
-          const message = error instanceof Error ? error.message : String(error);
-          // No room answers 507, as on every write path (wiki features/project-files § Resumable uploads).
-          if (error instanceof StorageQuotaError) return this.json(res, 507, { error: message });
-          return this.json(res, error instanceof FileAccessError ? 403 : 502, { error: /quota/i.test(message) ? message : 'Couldn’t save this file right now.' });
+  /** Upload-only links' drop box: the link its only authority (src/gateway/link-uploads.ts). */
+  private linkUploadsService?: LinkUploads;
+  private linkUploads(): LinkUploads {
+    const view = { kind: 'default' } as const;
+    return this.linkUploadsService ??= new LinkUploads({
+      store: this.deps.store,
+      uploads: () => this.resumableUploads(),
+      target: async (link, where) => {
+        try { return await this.fileChanges(() => linkActor(link)).uploadTarget(link.projectId, view, where, {}, { data: true, mayKeep: async () => true }); }
+        catch (error) {
+          // Native writes turned off: the drop page sends files in one request instead.
+          if (error instanceof FileAccessError && error.message === RESUMABLE_UNAVAILABLE) throw new UploadError(error.message, 501);
+          throw error;
         }
-      }
-      return this.json(res, 409, { error: 'Too many files of that name: rename it and try again.' });
-    } finally { this.dropFileUpload(staged.upload); }
+      },
+      names: async (link) => {
+        const folder = await this.projectFiles().stat(link.projectId, link.path, { data: true, view }).catch(() => undefined);
+        return folder?.kind === 'directory' ? new Set((folder.entries ?? []).map((entry) => entry.name)) : undefined;
+      },
+      identity: async (link, where) => {
+        const node = await this.projectFiles().stat(link.projectId, where, { data: true, view }).catch(() => undefined);
+        return node?.kind === 'file' ? node.version : undefined;
+      },
+      write: async (link, where, source, actor) => {
+        const change: FileChange = 'file' in source ? { op: 'write', path: where, source: source.file, expect: null }
+          : { op: 'write', path: where, source: '', stored: source.stored, expect: null };
+        await this.fileChanges(() => actor, 'files').apply(link.projectId, view, [change], { name: 'Upload link', email: `upload-link@${BRAND}.invalid` },
+          { data: true, mayCommit: async () => false, mayKeep: async () => true });
+      },
+      stage: async (req, link, actor) => {
+        const staged = await this.stageFileUpload(req, link.projectId, '', actor);
+        return { file: this.fileUploads.get(staged.upload)!.file, size: staged.size, drop: () => this.dropFileUpload(staged.upload) };
+      },
+      landed: async (link, actor, name, size) => {
+        await this.deps.store.appendAudit({ principalId: actor, action: 'files.share.upload', scopeKey: `project:${link.projectId}`,
+          detail: { path: link.path, name, size } });
+        await this.filesChanged([link.projectId]);
+      },
+      used: async (upload) => { await this.deps.resources?.usedUpload(upload); },
+    });
   }
 
   /** `GET /api/projects/:id/files/raw`: one file's bytes, in a single byte

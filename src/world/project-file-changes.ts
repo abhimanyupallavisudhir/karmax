@@ -118,7 +118,7 @@ export interface FileKeeping {
   topLevel?(projectId: string): Promise<DataPlace>;
 }
 
-const RESUMABLE_UNAVAILABLE = 'Resumable uploads aren’t available for this data here: upload the file in one request.';
+export const RESUMABLE_UNAVAILABLE = 'Resumable uploads aren’t available for this data here: upload the file in one request.';
 
 /** Restoring more than this to change one file takes too long here. */
 export const DATA_EDIT_MAX = 2 * 1024 ** 3;

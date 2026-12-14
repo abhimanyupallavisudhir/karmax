@@ -1,0 +1,123 @@
+{
+  "rows": 1000000,
+  "links": 50000,
+  "clients": 200000,
+  "runs": 201,
+  "limits": {
+    "link": {
+      "files": 10000,
+      "bytes": 107374182400,
+      "windowMs": 86400000
+    },
+    "client": {
+      "files": 1000,
+      "bytes": 26843545600,
+      "windowMs": 3600000
+    }
+  },
+  "host": "8 vCPU, 8 GB",
+  "at": "2026-12-14T02:12:30.057Z",
+  "sqlite": {
+    "filled": {
+      "rows": 1000000,
+      "seconds": 54.8
+    },
+    "timings": {
+      "A new file through a link: its usage and its address's (a typical link)": {
+        "median": 0.153,
+        "p95": 0.23
+      },
+      "The same for the hot link (10,000 files today) and the hot address (1,000 this hour)": {
+        "median": 0.991,
+        "p95": 1.039
+      },
+      "Refused: when the hot link may take files again (its window read)": {
+        "median": 6.698,
+        "p95": 8.585
+      },
+      "Refused: when the hot address may again": {
+        "median": 0.739,
+        "p95": 0.882
+      },
+      "Record one file (with the day-old trim)": {
+        "median": 0.142,
+        "p95": 0.227
+      }
+    },
+    "plans": {
+      "Usage of a link (link, createdAt)": "SEARCH file_link_uploads USING INDEX idx_file_link_uploads_link (link=? AND createdAt>?)",
+      "Usage of an address (client, createdAt)": "SEARCH file_link_uploads USING INDEX idx_file_link_uploads_client (client=? AND createdAt>?)",
+      "When free again (link, createdAt)": "SEARCH file_link_uploads USING INDEX idx_file_link_uploads_link (link=? AND createdAt>?)",
+      "Trim (createdAt)": "SEARCH file_link_uploads USING INDEX idx_file_link_uploads_created (createdAt<?)"
+    }
+  },
+  "postgres": {
+    "version": "16.16",
+    "filled": {
+      "rows": 1000000,
+      "seconds": 37.2
+    },
+    "timings": {
+      "A new file through a link: its usage and its address's (a typical link)": {
+        "median": 0.835,
+        "p95": 1.002
+      },
+      "The same for the hot link (10,000 files today) and the hot address (1,000 this hour)": {
+        "median": 2.542,
+        "p95": 2.82
+      },
+      "Refused: when the hot link may take files again (its window read)": {
+        "median": 9.048,
+        "p95": 11.765
+      },
+      "Refused: when the hot address may again": {
+        "median": 1.232,
+        "p95": 1.523
+      },
+      "Record one file (with the day-old trim)": {
+        "median": 0.687,
+        "p95": 0.876
+      }
+    },
+    "plans": {
+      "Usage of a link (link, createdAt)": "Aggregate (actual time=2.547..2.547 rows=1 loops=1)\n  Buffers: shared hit=172\n  ->  Bitmap Heap Scan on file_link_uploads (actual time=0.674..1.716 rows=10000 loops=1)\n        Recheck Cond: ((link = 'link:hot'::text) AND (\"createdAt\" >= '1797128006683'::bigint))\n        Heap Blocks: exact=119\n        Buffers: shared hit=172\n        ->  Bitmap Index Scan on idx_file_link_uploads_link (actual time=0.651..0.652 rows=10000 loops=1)\n              Index Cond: ((link = 'link:hot'::text) AND (\"createdAt\" >= '1797128006683'::bigint))\n              Buffers: shared hit=53\nPlanning:\n  Buffers: shared hit=5",
+      "Usage of an address (client, createdAt)": "Aggregate (actual time=0.258..0.258 rows=1 loops=1)\n  Buffers: shared hit=19\n  ->  Bitmap Heap Scan on file_link_uploads (actual time=0.075..0.172 rows=1000 loops=1)\n        Recheck Cond: ((client = 'c-hot'::text) AND (\"createdAt\" >= '1797210806683'::bigint))\n        Heap Blocks: exact=13\n        Buffers: shared hit=19\n        ->  Bitmap Index Scan on idx_file_link_uploads_client (actual time=0.069..0.069 rows=1000 loops=1)\n              Index Cond: ((client = 'c-hot'::text) AND (\"createdAt\" >= '1797210806683'::bigint))\n              Buffers: shared hit=6",
+      "When free again (link, createdAt)": "Limit (actual time=3.148..4.361 rows=10000 loops=1)\n  Buffers: shared hit=172\n  ->  Sort (actual time=3.147..3.706 rows=10000 loops=1)\n        Sort Key: \"createdAt\"\n        Sort Method: quicksort  Memory: 775kB\n        Buffers: shared hit=172\n        ->  Bitmap Heap Scan on file_link_uploads (actual time=0.664..2.228 rows=10000 loops=1)\n              Recheck Cond: ((link = 'link:hot'::text) AND (\"createdAt\" >= '1797128006683'::bigint))\n              Heap Blocks: exact=119\n              Buffers: shared hit=172\n              ->  Bitmap Index Scan on idx_file_link_uploads_link (actual time=0.649..0.649 rows=10000 loops=1)\n                    Index Cond: ((link = 'link:hot'::text) AND (\"createdAt\" >= '1797128006683'::bigint))\n                    Buffers: shared hit=53\nPlanning:\n  Buffers: shared hit=5",
+      "Trim (createdAt)": "Delete on file_link_uploads (actual time=0.003..0.004 rows=0 loops=1)\n  Buffers: shared hit=3\n  ->  Index Scan using idx_file_link_uploads_created on file_link_uploads (actual time=0.003..0.003 rows=0 loops=1)\n        Index Cond: (\"createdAt\" < '1797128006683'::bigint)\n        Buffers: shared hit=3\nPlanning:\n  Buffers: shared hit=5"
+    }
+  },
+  "http": {
+    "timings": {
+      "10 KB through a link, one request": {
+        "median": 217.983,
+        "p95": 226.31
+      },
+      "10 KB through a link, tus (create + the part that saves it)": {
+        "median": 428.653,
+        "p95": 439.068
+      },
+      "10 KB signed in, tus (create + part + change)": {
+        "median": 434.478,
+        "p95": 453.629
+      },
+      "HEAD through a link": {
+        "median": 1.2,
+        "p95": 1.44
+      },
+      "HEAD signed in": {
+        "median": 1.725,
+        "p95": 2.347
+      }
+    },
+    "big": {
+      "1 GiB through a link (64 MiB parts)": {
+        "seconds": 18.7,
+        "mibPerSecond": 54.7
+      },
+      "1 GiB signed in (64 MiB parts)": {
+        "seconds": 17.8,
+        "mibPerSecond": 57.6
+      }
+    }
+  }
+}

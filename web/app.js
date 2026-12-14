@@ -25264,6 +25264,7 @@ function editFilesAddress() {
   suggest();
 }
 
+const FILES_READ_TIMEOUT_MS = 30_000;
 // A place's node, from this tab's cache while fresh, else from the server.
 // Folders and file facts only: bytes come from `/raw`.
 async function filesLoad(pid, filePath, { fresh = false, view = S.filesView } = {}) {
@@ -25271,7 +25272,13 @@ async function filesLoad(pid, filePath, { fresh = false, view = S.filesView } = 
   const key = `${pid}\n${view || ''}\n${filePath}`;
   const cached = state.cache.get(key);
   if (!fresh && cached && Date.now() - cached.at < 30_000) return cached.node;
-  const node = await api(filesApi(pid, filePath, false, false, view));
+  // A listing that never answers ends in its error and Try again, never a "Loading…" for ever
+  // (a cold 100,000-file folder takes ~1–4 s).
+  const late = new AbortController();
+  const timer = setTimeout(() => late.abort(), FILES_READ_TIMEOUT_MS);
+  const node = await api(filesApi(pid, filePath, false, false, view), { signal: late.signal }).catch((error) => {
+    throw late.signal.aborted ? new Error('This folder took too long to load. Try again.') : error;
+  }).finally(() => clearTimeout(timer));
   // A running task's files change under you: never kept.
   if (node.view?.mode === 'live') return node;
   if (state.cache.size >= 300) state.cache.delete(state.cache.keys().next().value);
@@ -25454,6 +25461,7 @@ function drawFilesListing(pid, node, from = null, shows = () => true) {
     href: (where) => filesRoute(pid, where), link: ' data-spa', raw: (where, download) => filesApi(pid, where, true, download),
     from: filesFocusWanted(body, node.path, from), keys: false, emptyRoot: 'This project has no repositories or data yet.', shows, layout, sort: filesSortPref(),
     onSort: (key) => { chooseFilesSort(key); redrawFilesListing(pid, node, key); },
+    onRows: (rows) => { if (S.filesNode === node) paintFilesRows(rows); },
     onPhoto: (name) => openFilesPhotos(pid, node, name).catch((error) => toast(plainError(error.message), true)),
   });
   // A filter typed here stays through a re-draw.
@@ -25470,7 +25478,7 @@ function filesRoveInto(body) {
 function redrawFilesListing(pid, node, focusSort = null) {
   const focused = document.activeElement?.closest?.('#files-body .files-row')?.dataset.name ?? null;
   drawFilesListing(pid, node, focused);
-  wireFilesRows(node);
+  wireFilesRows();
   paintFilesSelection();
   paintOfflineState();
   paintFilesBookmarks();
@@ -25559,15 +25567,23 @@ function filesTargets() {
   if (!node) return [];
   if (node.kind !== 'directory') return node.path ? [{ path: node.path, kind: node.kind }] : [];
   const sel = filesSelection();
+  // A big folder draws only the rows near the screen: what is selected comes from its entries.
+  const view = filesListingView();
+  if (view) {
+    let chosen = sel.dir === node.path && sel.names.size ? view.shown.filter((entry) => sel.names.has(entry.name)) : [];
+    const focused = filesFocusedRow();
+    if (!chosen.length && focused) chosen = [view.shown[Number(focused.dataset.i)]].filter(Boolean);
+    return chosen.map((entry) => ({ path: FV.join(node.path, entry.name), kind: entry.kind, mount: entry.mount || '' }));
+  }
   const rows = [...document.querySelectorAll('#files-body .files-row')];
   let chosen = sel.dir === node.path ? rows.filter((row) => sel.names.has(row.dataset.name)) : [];
   if (!chosen.length) { const focused = document.activeElement?.closest?.('#files-body .files-row'); if (focused) chosen = [focused]; }
   return chosen.map((row) => ({ path: FV.join(node.path, row.dataset.name), kind: row.dataset.kind, mount: row.dataset.mount || '' }));
 }
-// Draw the selection (and what is cut) on the rows.
-function paintFilesSelection() {
+// Draw the selection (and what is cut) on the rows (those drawn, or `rows` just drawn).
+function paintFilesSelection(rows = document.querySelectorAll('#files-body .files-row')) {
   const node = S.filesNode, sel = filesSelection(), clip = filesClip();
-  document.querySelectorAll('#files-body .files-row').forEach((row) => {
+  rows.forEach((row) => {
     const where = FV.join(node?.path || '', row.dataset.name);
     const selected = sel.dir === node?.path && sel.names.has(row.dataset.name);
     row.classList.toggle('selected', selected);
@@ -25584,7 +25600,7 @@ function selectFilesRow(name, { toggle = false, range = false } = {}) {
   const node = S.filesNode, sel = filesSelection();
   if (sel.dir !== node.path) { sel.dir = node.path; sel.names = new Set(); sel.anchor = null; }
   if (range && sel.anchor) {
-    const names = filesRows().map((row) => row.dataset.name);
+    const names = filesShownNames();
     const [a, b] = [names.indexOf(sel.anchor), names.indexOf(name)].sort((x, y) => x - y);
     if (a >= 0 && b >= 0) { if (!toggle) sel.names = new Set(); names.slice(a, b + 1).forEach((n) => sel.names.add(n)); }
   } else if (toggle) { if (sel.names.has(name)) sel.names.delete(name); else sel.names.add(name); sel.anchor = name; }
@@ -25676,7 +25692,7 @@ async function deleteFilesTargets(pid) {
   const node = S.filesNode;
   // The focus goes on to the next row, else the one before.
   if (node.kind === 'directory') {
-    const names = filesRowLinks().map(filesRowName), gone = new Set(targets.map((target) => FV.parts(target.path).pop()));
+    const names = filesShownNames(), gone = new Set(targets.map((target) => FV.parts(target.path).pop()));
     const at = names.map((name, i) => (gone.has(name) ? i : -1)).filter((i) => i >= 0);
     filesFocusAfter(names.slice((at.at(-1) ?? -1) + 1).find((name) => !gone.has(name))
       ?? names.slice(0, at[0] ?? 0).reverse().find((name) => !gone.has(name)), node.path);
@@ -25888,74 +25904,27 @@ function dropFileUpload(pid, upload) {
 const fileReadable = (file) => file.slice(0, 1).arrayBuffer().then(() => true, () => false);
 
 // ── resumable uploads: a big file into data, in parts (tus 1.0) ──
-// The server cuts each part into the data's own blobs as it arrives, so a
-// dropped connection, a pause or a reload loses at most the part in flight:
-// HEAD says how much it has, and the next part starts there. A page that
-// went away remembers what it started (localStorage), so choosing the same
-// file for the same place again resumes it (wiki features/project-files §
-// Resumable uploads). Small files keep the one request: faster below this.
-const RESUMABLE_MIN = 16 * 1024 * 1024;
-// Each part lasts about `seconds` at the rate the last one went, within these bounds.
-const RESUMABLE_PART = { min: 8 * 1024 * 1024, max: 1024 * 1024 * 1024, seconds: 20 };
+// web/resumable-upload.js sends the parts (the drop page of upload-only links
+// uses it too). A page that went away remembers what it started
+// (localStorage), so choosing the same file for the same place again resumes
+// it (wiki features/project-files § Resumable uploads). Small files keep the
+// one request: faster below its MIN (16 MiB).
+// Read when used, never while this file loads: a page or test that loads app.js alone still gets the rest of it.
+const resumableEngine = () => globalThis.KarmaxResumable;
 const RESUMABLE_STORE = 'tavya.resumableUploads.v1';
 function resumableWanted(item, view) {
-  if (String(view || '').startsWith('task:') || item.file.size < RESUMABLE_MIN) return false;
+  if (String(view || '').startsWith('task:') || item.file.size < resumableEngine().MIN) return false;
   return item.keep === 'data' || (!!item.plan?.fixed && item.plan.keep === 'data');
 }
-function uploadMetadataHeader(fields) {
-  return Object.entries(fields).filter(([, value]) => value !== undefined && value !== '')
-    .map(([key, value]) => `${key} ${btoa(unescape(encodeURIComponent(String(value))))}`).join(',');
-}
-function nextPartSize(bytes, ms) {
-  const rate = bytes / Math.max(ms, 50) * 1000;
-  const size = Math.round(rate * RESUMABLE_PART.seconds / (1024 * 1024)) * 1024 * 1024;
-  return Math.max(RESUMABLE_PART.min, Math.min(RESUMABLE_PART.max, size));
-}
-// A dropped connection, a restart, a busy upload or a rate limit: try again. Anything else is the server's answer.
-function resumableRetryable(status) {
-  return status === 0 || status === 408 || status === 423 || status === 429 || (status >= 500 && status !== 501 && status !== 507);
-}
-function resumableRecords() {
-  try { const list = JSON.parse(localStorage.getItem(RESUMABLE_STORE) || '[]'); return Array.isArray(list) ? list : []; } catch { return []; }
-}
-function saveResumableRecords(list) {
-  try { if (list.length) localStorage.setItem(RESUMABLE_STORE, JSON.stringify(list.slice(-200))); else localStorage.removeItem(RESUMABLE_STORE); } catch {}
-}
-function rememberResumable(record) { saveResumableRecords([...resumableRecords().filter((other) => other.key !== record.key), record]); }
-function forgetResumable(key) { saveResumableRecords(resumableRecords().filter((other) => other.key !== key)); }
+const resumableRecords = () => resumableEngine().records(RESUMABLE_STORE).all();
+const rememberResumable = (record) => resumableEngine().records(RESUMABLE_STORE).remember(record);
+const forgetResumable = (key) => resumableEngine().records(RESUMABLE_STORE).forget(key);
 // The same file (name, size, modified) for the same place.
 function resumableKey(pid, view, where, file) { return [pid, view || '', where, file.size, file.lastModified, file.name].join('\n'); }
-function waitToRetry(ms, signal) {
-  return new Promise((resolve, reject) => {
-    const done = () => { clearTimeout(timer); window.removeEventListener('online', done); signal?.removeEventListener('abort', stop); resolve(); };
-    const stop = () => { clearTimeout(timer); window.removeEventListener('online', done); reject(Object.assign(new Error('cancelled'), { cancelled: true })); };
-    const timer = setTimeout(done, ms);
-    window.addEventListener('online', done);
-    signal?.addEventListener('abort', stop, { once: true });
-  });
-}
-// One tus request, as XHR (upload progress): resolves with any answer, status 0 when none came.
-function tusRequest(method, url, { headers = {}, body, onProgress, signal } = {}) {
-  return new Promise((resolve, reject) => {
-    if (signal?.aborted) return reject(Object.assign(new Error('cancelled'), { cancelled: true }));
-    const xhr = new XMLHttpRequest();
-    signal?.addEventListener('abort', () => xhr.abort(), { once: true });
-    xhr.open(method, url);
-    if (S.token) xhr.setRequestHeader('authorization', `Bearer ${S.token}`);
-    if (S.clientId) xhr.setRequestHeader('x-tavya-client', S.clientId);
-    xhr.setRequestHeader('tus-resumable', '1.0.0');
-    for (const [name, value] of Object.entries(headers)) xhr.setRequestHeader(name, value);
-    if (onProgress) xhr.upload.onprogress = (event) => onProgress(event.loaded);
-    xhr.onload = () => {
-      let json = {};
-      try { json = JSON.parse(xhr.responseText || '{}'); } catch {}
-      resolve({ status: xhr.status, header: (name) => xhr.getResponseHeader(name), json });
-    };
-    xhr.onerror = () => resolve({ status: 0, header: () => null, json: {} });
-    xhr.ontimeout = xhr.onerror;
-    xhr.onabort = () => reject(Object.assign(new Error('cancelled'), { cancelled: true }));
-    xhr.send(body ?? null);
-  });
+// One tus request, signed in.
+function tusRequest(method, url, options = {}) {
+  return resumableEngine().request(method, url, { ...options, headers: { ...(S.token ? { authorization: `Bearer ${S.token}` } : {}),
+    ...(S.clientId ? { 'x-tavya-client': S.clientId } : {}), ...options.headers } });
 }
 // Uploads a page left unfinished (a reload, a closed tab), offered once per page
 // and project: choosing the same files again resumes them from what the server
@@ -26031,79 +26000,25 @@ async function resumeUploads(pid, pairs) {
   else tray.end(`Uploaded ${done.length === 1 ? done[0].record.name : `${done.length} files`}`);
 }
 // Send `item` to `where` (its path in Files) as a resumable upload; the upload's
-// id once the server has every byte. `control.paused` holds it between parts
-// (setting it aborts the part in flight; `control.resume()` goes on);
-// `onState` hears '', 'paused', 'retrying' or 'offline'.
-async function sendResumable(pid, view, item, where, { request = tusRequest, signal, onProgress = () => {}, onState = () => {}, control = {}, retryMs = 1000 } = {}) {
-  const file = item.file, size = file.size;
+// id once the server has every byte (resumableEngine().send: pause, retries, progress).
+async function sendResumable(pid, view, item, where, { request = tusRequest, signal, onProgress, onState, control, retryMs } = {}) {
+  const file = item.file;
   const key = resumableKey(pid, view, where, file);
-  const cancelled = () => Object.assign(new Error('cancelled'), { cancelled: true });
-  const refused = (answer) => Object.assign(new Error(answer.json?.error || `HTTP ${answer.status}`), { status: answer.status });
-  let location = resumableRecords().find((record) => record.key === key)?.location || null;
-  let part = RESUMABLE_PART.min, delay = retryMs;
-  for (;;) {
-    if (signal?.aborted) throw cancelled();
-    if (control.paused) {
-      onState('paused');
-      await new Promise((resolve, reject) => { control.resume = resolve; signal?.addEventListener('abort', () => reject(cancelled()), { once: true }); });
-      control.resume = null;
-      onState('');
-      continue;
-    }
-    const partAbort = new AbortController();
-    const stop = () => partAbort.abort();
-    signal?.addEventListener('abort', stop, { once: true });
-    control.stopPart = stop;
-    try {
-      let offset;
-      if (!location) {
-        const fields = { path: where, filename: file.name, lastModified: file.lastModified,
-          ...(item.keep === 'data' && !item.plan?.fixed ? { keep: 'data', dataFolder: item.dataFolder } : {}) };
-        const made = await request('POST', `/api/projects/${encodeURIComponent(pid)}/files/uploads${filesViewQuery(view, '?')}`,
-          { headers: { 'upload-length': String(size), 'upload-metadata': uploadMetadataHeader(fields) }, signal: partAbort.signal });
-        if (made.status !== 201) throw refused(made);
-        location = made.header('location');
-        rememberResumable({ key, location, pid, view: view || '', path: where, name: file.name, size, lastModified: file.lastModified,
-          keep: item.keep, dataFolder: item.dataFolder, fixed: !!item.plan?.fixed, at: Date.now() });
-        offset = 0;
-      } else {
-        const head = await request('HEAD', location, { signal: partAbort.signal });
-        // Gone (expired, or given up elsewhere): start it again.
-        if (head.status === 404 || head.status === 410) { forgetResumable(key); location = null; continue; }
-        if (head.status !== 200) throw refused(head);
-        offset = Number(head.header('upload-offset')) || 0;
-      }
-      // The server answered: whatever was wrong with the connection is over.
-      onState('');
-      onProgress(offset);
-      while (offset < size && !control.paused) {
-        const end = Math.min(size, offset + part), started = performance.now();
-        const sent = await request('PATCH', location, { headers: { 'content-type': 'application/offset+octet-stream', 'upload-offset': String(offset) },
-          body: file.slice(offset, end), signal: partAbort.signal, onProgress: (loaded) => onProgress(offset + loaded) });
-        if (sent.status === 409 && sent.header('upload-offset') != null) { offset = Number(sent.header('upload-offset')); onProgress(offset); continue; }
-        if (sent.status !== 204) throw refused(sent);
-        part = nextPartSize(end - offset, performance.now() - started);
-        offset = Number(sent.header('upload-offset'));
-        onProgress(offset);
-        delay = retryMs;
-        onState('');
-      }
+  return resumableEngine().send({ file, request, signal, onProgress, onState, control, retryMs, isReadable: fileReadable,
+    location: resumableRecords().find((record) => record.key === key)?.location || null,
+    gone: () => forgetResumable(key),
+    create: async (abort) => {
+      const fields = { path: where, filename: file.name, lastModified: file.lastModified,
+        ...(item.keep === 'data' && !item.plan?.fixed ? { keep: 'data', dataFolder: item.dataFolder } : {}) };
+      const made = await request('POST', `/api/projects/${encodeURIComponent(pid)}/files/uploads${filesViewQuery(view, '?')}`,
+        { headers: { 'upload-length': String(file.size), 'upload-metadata': resumableEngine().metadataHeader(fields) }, signal: abort });
+      if (made.status !== 201) throw resumableEngine().refused(made);
+      const location = made.header('location');
       // Remembered until a change writes it (the caller forgets it then): a failed write resumes as a finished upload.
-      if (offset >= size) return decodeURIComponent(location.split('/').pop());
-    } catch (error) {
-      if (signal?.aborted) throw cancelled();
-      if (error.cancelled) continue; // paused in the middle of a part: what arrived is kept
-      if (!resumableRetryable(error.status)) throw error;
-      // The file changed or went away on this device: no retry brings it back.
-      if (error.status === 0 && !(await fileReadable(file))) throw Object.assign(new Error('unreadable'), { status: 0, unreadable: true });
-      onState(navigator.onLine === false ? 'offline' : 'retrying');
-      await waitToRetry(delay, signal);
-      delay = Math.min(delay * 2, 30_000);
-    } finally {
-      signal?.removeEventListener('abort', stop);
-      control.stopPart = null;
-    }
-  }
+      rememberResumable({ key, location, pid, view: view || '', path: where, name: file.name, size: file.size, lastModified: file.lastModified,
+        keep: item.keep, dataFolder: item.dataFolder, fixed: !!item.plan?.fixed, at: Date.now() });
+      return { location, answer: made };
+    } });
 }
 
 // An upload of any size goes in rounds: each round's files are staged, then
@@ -26535,7 +26450,7 @@ function wireFileManager(pid, node) {
   installFileManagerKeys();
   const body = $('#files-body');
   if (node.kind !== 'directory' || !body) return;
-  wireFilesRows(node);
+  wireFilesRows();
   paintFilesSelection();
   // The body's own handlers, once: a re-drawn listing (another sort or view) keeps them.
   if (body.dataset.managed) return;
@@ -26581,8 +26496,8 @@ function wireFileManager(pid, node) {
 }
 
 // Each row's (or tile's) ⋯.
-function wireFilesRows() {
-  document.querySelectorAll('#files-body .files-row').forEach((row) => {
+function wireFilesRows(rows = document.querySelectorAll('#files-body .files-row')) {
+  rows.forEach((row) => {
     if (row.querySelector('.files-more')) return;
     row.insertAdjacentHTML('beforeend', `<button type="button" class="files-more" title="More" aria-label="More for ${esc(row.dataset.name)}" aria-haspopup="menu" tabindex="-1">${FM_ICON.more}</button>`);
   });
@@ -26626,6 +26541,23 @@ function filesListing() {
 // The rows that show (a filter hides the rest), as links, in order.
 function filesRows() { return [...($('#files-body')?.querySelectorAll('.files-row:not([hidden])') || [])]; }
 function filesRowLinks() { return filesRows().map((row) => row.querySelector('.files-link')); }
+// The folder's listing (web/file-view.js listingOf): every entry shown, in
+// order, though a big folder draws only the rows near the screen. null for a
+// list drawn otherwise (Trash), which the rows themselves describe.
+function filesListingView() { return FV.listingOf($('#files-body')); }
+function filesShownNames() {
+  const view = filesListingView();
+  return view ? view.shown.map((entry) => entry.name) : filesRows().map((row) => row.dataset.name);
+}
+// The first row's link (drawn for it if need be).
+function filesFirstLink() { const view = filesListingView(); return view ? view.reveal(0) : filesRowLinks()[0]; }
+// Rows a big folder just drew: the selection, a ⋯, the bookmark and offline marks.
+function paintFilesRows(rows) {
+  wireFilesRows(rows);
+  paintFilesSelection(rows);
+  paintOfflineRows(rows);
+  paintFilesBookmarkRows(rows);
+}
 // Tiles (Grid or Photos): what the listing was drawn as.
 function filesTiled() { const layout = $('#files-body')?.dataset.layout; return layout === 'grid' || layout === 'photos'; }
 function filesFocusedRow() { return document.activeElement?.closest?.('#files-body .files-row') || null; }
@@ -26641,15 +26573,21 @@ function filesFocusLink(link) {
   link.focus({ focusVisible: true });
   link.scrollIntoView?.({ block: 'nearest' });
 }
-function filesFocusName(name) { filesFocusLink(filesRowLinks().find((link) => filesRowName(link) === name)); }
+function filesFocusName(name) {
+  const view = filesListingView();
+  if (view) return filesFocusLink(view.reveal(view.indexOf(name)));
+  filesFocusLink(filesRowLinks().find((link) => filesRowName(link) === name));
+}
 function filesHasSelection() { const sel = filesSelection(); return !!S.filesNode && sel.dir === S.filesNode.path && sel.names.size > 0; }
 
 // Move the focus (`dir`: see FV.moveTarget); with Shift, the selection follows from its anchor.
 function filesMove(dir, extend = false) {
   const from = filesFocusedRow();
-  const target = filesNearMove(from, dir) || (() => {
+  const view = filesListingView(), page = Math.max(200, innerHeight * 0.85);
+  // A folder's listing knows its layout: the move is arithmetic, then that row is drawn.
+  const target = view ? view.reveal(view.move(from ? Number(from.dataset.i) : -1, dir, page)) : filesNearMove(from, dir) || (() => {
     const links = filesRowLinks();
-    return FV.moveTarget(links, links.findIndex((link) => link === document.activeElement), dir, filesTiled(), Math.max(200, innerHeight * 0.85));
+    return FV.moveTarget(links, links.findIndex((link) => link === document.activeElement), dir, filesTiled(), page);
   })();
   if (!target) return;
   if (extend && S.filesNode?.kind === 'directory') {
@@ -26732,9 +26670,15 @@ function filesTypeName(query) {
   filesKeyState.jump = query ? { place: filesFocusPlace(), name: query } : null;
   let at = 0;
   if (query) {
-    const rows = filesRows();
-    at = typeAheadPick(rows.map(filesRowLabel), query);
-    if (at >= 0) filesFocusLink(rows[at].querySelector('.files-link'));
+    const view = filesListingView();
+    if (view) {
+      at = typeAheadPick(view.names(), query);
+      if (at >= 0) filesFocusLink(view.reveal(at));
+    } else {
+      const rows = filesRows();
+      at = typeAheadPick(rows.map(filesRowLabel), query);
+      if (at >= 0) filesFocusLink(rows[at].querySelector('.files-link'));
+    }
   }
   // The chip changes after the move: changed before it, the move's scroll would lay out a huge folder again.
   showFilesJump();
@@ -26840,12 +26784,14 @@ async function filesStepFile(delta) {
 // Space or Esc closes it onto the file shown last.
 const FILES_PREVIEW_TEXT_BYTES = 2 * 1024 * 1024;
 async function openFilesPreview(pid, node, name) {
-  const rows = filesRowLinks().map((link) => link.closest('.files-row')).filter((row) => row.dataset.kind === 'file');
-  const at = rows.findIndex((row) => row.dataset.name === name);
+  const view = filesListingView();
+  const files = view ? view.shown.filter((entry) => entry.kind === 'file').map((entry) => entry.name)
+    : filesRowLinks().map((link) => link.closest('.files-row')).filter((row) => row.dataset.kind === 'file').map((row) => row.dataset.name);
+  const at = files.indexOf(name);
   if (at < 0) return;
   const sizes = new Map((node.entries || []).map((entry) => [entry.name, entry.size]));
   const load = async (i) => {
-    const entry = { name: rows[i].dataset.name, kind: 'file', size: sizes.get(rows[i].dataset.name) };
+    const entry = { name: files[i], kind: 'file', size: sizes.get(files[i]) };
     const where = FV.join(node.path, entry.name);
     const url = filesApi(pid, where, true);
     const item = { name: entry.name, path: filesShownPath(pid, where), url, links: viewerLinkHtml(filesRoute(pid, where), ICON.files, 'Show in Files', filesShownPath(pid, where)) };
@@ -26862,7 +26808,7 @@ async function openFilesPreview(pid, node, name) {
   };
   const first = await load(at);
   return showArtifactViewer({ ...first, spaceCloses: true, onClose: (shown) => filesFocusName(shown.name),
-    ...(rows.length > 1 ? { gallery: { order: rows.map((_, i) => i), at, load } } : {}) });
+    ...(files.length > 1 ? { gallery: { order: files.map((_, i) => i), at, load } } : {}) });
 }
 
 // `/`: the folder's rows narrowed to the names holding what is typed.
@@ -26883,7 +26829,7 @@ function openFilesFilter({ focus = true } = {}) {
     input.addEventListener('input', () => { filesKeyState.filter = { place: filesFocusPlace(), query: input.value }; filesFind(input.value); });
     input.addEventListener('keydown', (event) => {
       if (event.key === 'Escape') { event.preventDefault(); closeFilesFilter(); }
-      else if (event.key === 'ArrowDown' || event.key === 'Enter') { event.preventDefault(); filesFocusLink(filesRowLinks()[0]); }
+      else if (event.key === 'ArrowDown' || event.key === 'Enter') { event.preventDefault(); filesFocusLink(filesFirstLink()); }
     });
     box.querySelector('#files-filter-close').addEventListener('click', () => closeFilesFilter());
   }
@@ -26895,12 +26841,33 @@ function closeFilesFilter() {
   filesKeyState.filter = null;
   $('#files-filter')?.remove();
   filesFind('');
+  const view = filesListingView();
+  if (view) {
+    const at = [had, filesKeyState.focus.get(filesFocusPlace())].map((name) => (name == null ? -1 : view.indexOf(name))).find((i) => i >= 0);
+    return filesFocusLink(view.reveal(at ?? 0));
+  }
   const links = filesRowLinks();
   filesFocusLink(links.find((link) => filesRowName(link) === had) || links.find((link) => filesRowName(link) === filesKeyState.focus.get(filesFocusPlace())) || links[0]);
 }
 // Show the rows whose names hold `query` (case aside); a day of Photos with none goes too.
 function filesFind(query) {
   const q = String(query || '').trim().toLowerCase();
+  // A folder's listing narrows its entries and draws those near the screen.
+  const view = filesListingView();
+  if (view) {
+    const shown = view.filter(q);
+    // What a filter hides is not selected: a Delete acts only on what shows.
+    const sel = filesSelection();
+    if (q && sel.names.size) {
+      const before = sel.names.size;
+      for (const name of [...sel.names]) if (view.indexOf(name) < 0) sel.names.delete(name);
+      if (sel.names.size !== before) paintFilesSelection();
+    }
+    const count = $('#files-filter-count');
+    if (count) count.textContent = q ? `${shown} of ${view.all.length}` : '';
+    if (!filesKeyState.roving?.isConnected) filesRove(filesRows()[0]?.querySelector('.files-link'));
+    return shown;
+  }
   const rows = [...document.querySelectorAll('#files-body .files-row')];
   let shown = 0;
   for (const row of rows) {
@@ -26941,7 +26908,7 @@ function jumpToFilesArtifacts() {
 function selectAllFiles() {
   const sel = filesSelection();
   sel.dir = S.filesNode.path;
-  sel.names = new Set(filesRowLinks().map(filesRowName));
+  sel.names = new Set(filesShownNames());
   paintFilesSelection();
 }
 function openFilesRowMenu() {
@@ -27787,17 +27754,23 @@ function filesBookmarkButtonHtml(node) {
   return `<button type="button" class="btn sm icon files-bookmark${node.bookmarked ? ' active' : ''}" id="files-bookmark" data-shortcut="files.bookmark" aria-pressed="${!!node.bookmarked}"
     title="${esc(node.mayBookmark ? commandHint(`${label} (everyone in the project sees it)`, 'files.bookmark') : 'Bookmarked')}" aria-label="${esc(label)}"${node.mayBookmark ? '' : ' disabled'}>${ICON.bookmark}</button>`;
 }
-// The marks: bookmarked rows, and the bar's button for what is open.
-function paintFilesBookmarks() {
+// Bookmarked rows: those drawn (or `rows` just drawn).
+function paintFilesBookmarkRows(rows = document.querySelectorAll('#files-body .files-row')) {
   const node = S.filesNode;
   if (!node || !isFilesTab()) return;
   const marked = new Set(filesShownView() ? [] : node.bookmarkedEntries || []);
-  document.querySelectorAll('#files-body .files-row').forEach((row) => {
+  rows.forEach((row) => {
     const has = marked.has(row.dataset.name);
     const mark = row.querySelector('.bookmark-mark');
     if (has && !mark) row.querySelector('.files-link')?.insertAdjacentHTML('beforeend', `<span class="bookmark-mark" title="Bookmarked" role="img" aria-label="Bookmarked">${ICON.bookmark}</span>`);
     if (!has) mark?.remove();
   });
+}
+// The marks: bookmarked rows, and the bar's button for what is open.
+function paintFilesBookmarks() {
+  const node = S.filesNode;
+  if (!node || !isFilesTab()) return;
+  paintFilesBookmarkRows();
   const button = $('#files-bookmark');
   const html = filesBookmarkButtonHtml(node);
   if (button) { if (html) button.outerHTML = html; else button.remove(); }
@@ -27897,6 +27870,21 @@ function offlineMarkHtml(pin) {
 // Views that can be kept: the default and branches (a task's world is ephemeral).
 function offlineViewable(view = S.filesView || '') { return !view || view.startsWith('branch:'); }
 
+// Kept rows (and edits waiting) among those drawn, or `rows` just drawn.
+function paintOfflineRows(rows = document.querySelectorAll('#files-body .files-row')) {
+  const engine = offlineFiles(), page = $('#files-page');
+  if (!engine || !page || !(isFilesTab() || S.tab === 'offline') || page.dataset.view === 'offline') return;
+  const pid = page.dataset.project, view = page.dataset.view || '', here = page.dataset.path || '';
+  if (!pid || !offlineViewable(view)) return;
+  rows.forEach((row) => {
+    row.querySelectorAll('.offline-mark, .offline-edit-chip').forEach((old) => old.remove());
+    const at = FV.join(here, row.dataset.name);
+    const held = engine.covering(pid, view, at);
+    if (held?.exact) row.querySelector('.files-link')?.insertAdjacentHTML('beforeend', offlineMarkHtml(held.pin));
+    const edit = engine.editFor(pid, view, at);
+    if (edit) row.querySelector('.files-link')?.insertAdjacentHTML('beforeend', offlineEditChipHtml(edit));
+  });
+}
 // The marks on the Files page: pinned rows, and the place itself when a pin holds it.
 function paintOfflineState() {
   const engine = offlineFiles();
@@ -27906,14 +27894,7 @@ function paintOfflineState() {
   if (page.dataset.view === 'offline') return paintOfflineView();
   const pid = page.dataset.project, view = page.dataset.view || '', here = page.dataset.path || '';
   if (!pid || !offlineViewable(view)) return;
-  document.querySelectorAll('#files-body .files-row').forEach((row) => {
-    row.querySelectorAll('.offline-mark, .offline-edit-chip').forEach((old) => old.remove());
-    const at = FV.join(here, row.dataset.name);
-    const held = engine.covering(pid, view, at);
-    if (held?.exact) row.querySelector('.files-link')?.insertAdjacentHTML('beforeend', offlineMarkHtml(held.pin));
-    const edit = engine.editFor(pid, view, at);
-    if (edit) row.querySelector('.files-link')?.insertAdjacentHTML('beforeend', offlineEditChipHtml(edit));
-  });
+  paintOfflineRows();
   const source = $('#files-source');
   source?.querySelector('.offline-mark')?.remove();
   const held = engine.covering(pid, view, here);
@@ -28171,16 +28152,20 @@ async function paintOfflineView({ shell = $('#files-page')?.dataset.scope === 'o
     ? '<button type="button" class="btn sm" id="offline-show" title="Open the newer version">Show on tavya</button>' : ''}</div>`;
   if (node.kind === 'directory') {
     body.innerHTML = `${status}<div id="offline-listing"></div>`;
-    FV.render(body.querySelector('#offline-listing'), { ...node, path: at.sub }, { href: () => '#', raw: () => '', emptyRoot: 'Empty folder', shows: () => true });
-    body.querySelectorAll('#offline-listing .files-row').forEach((row) => {
+    // Rows as they are drawn (a big folder draws those near the screen) get their edit chips; one click handler opens any.
+    const chips = (rows) => rows.forEach((row) => {
       const edit = engine.editFor(pin.projectId, pin.view, FV.join(pin.path, FV.join(at.sub, row.dataset.name)));
       if (edit) row.querySelector('.files-link')?.insertAdjacentHTML('beforeend', offlineEditChipHtml(edit));
     });
-    body.querySelectorAll('.files-link').forEach((link) => link.addEventListener('click', (event) => {
+    const listing = body.querySelector('#offline-listing');
+    FV.render(listing, { ...node, path: at.sub }, { href: () => '#', raw: () => '', emptyRoot: 'Empty folder', shows: () => true, onRows: chips });
+    chips([...listing.querySelectorAll('.files-row')]);
+    listing.addEventListener('click', (event) => {
+      const link = event.target.closest('.files-link');
+      if (!link) return;
       event.preventDefault();
       offlineGo(pin.id, FV.join(at.sub, link.closest('.files-row').dataset.name));
-    }));
-    wireOfflineListKeys(body);
+    });
     return;
   }
   await showOfflineFile(body, pin, node, status, at.pin);
