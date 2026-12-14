@@ -1,4 +1,5 @@
 import type { SqlDatabase } from './sql.js';
+import { enqueueActivityDerivations } from './derivatives.js';
 import {
   fileActivityId, pathHash, type FileActivityKind, type FileActivityOp, type FileActivityRow, type FileActivityVia,
 } from '../domain/file-activity.js';
@@ -113,6 +114,8 @@ export async function insertFileActivity(db: SqlDatabase, batch: ActivityBatch):
     const result = await db.prepare(`INSERT INTO file_activity ${INSERT_COLUMNS} VALUES ${values} ON CONFLICT (id) DO NOTHING`).run(...params);
     written += Number(result.changes ?? 0);
   }
+  // Thumbnails, previews and what else is derived from these files: queued with the change (src/store/derivatives.ts).
+  await enqueueActivityDerivations(db, batch);
   return written;
 }
 

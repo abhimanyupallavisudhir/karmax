@@ -40,7 +40,7 @@ import { screenEnvironment, type SkippedEnv } from '../util/work-env.js';
 import { CHUNK_BYTES, chunkObjectKey, openCompressed, openDeterministic, openRandom,
   organizationKey, organizationKeyHandle, sha256 } from './chunk-store.js';
 import { REPOSITORY_ROUTE, RepositoryTokens, ResourceRepositoryServer, parseRepositoryName } from './resource-repository.js';
-import { EditRefused, nativeReads, type FileEdit } from './restic-native/index.js';
+import { EditRefused, nativeReads, type FileEdit, type NativeRepository } from './restic-native/index.js';
 import { trashExits } from '../store/file-trash.js';
 import { UploadError } from './resumable-uploads.js';
 import { attachmentHasUploads, deleteFileUpload, expiredFileUploads, type FileUploadRow } from '../store/file-uploads.js';
@@ -487,6 +487,9 @@ export class ProjectResourceService {
   readonly repositoryServer: ResourceRepositoryServer;
   private loopback?: Promise<string>;
   private edge?: () => string | undefined;
+  /** Derived files (thumbnails, previews; src/platform/derivations.ts): told after a prune, which may have removed the last copy of
+   * some content, and when a resource's repositories go — so derived objects go with what they were made of. */
+  derivedFiles?: { pruned(repository: string, native: () => Promise<NativeRepository>): Promise<void>; removed(repositories: readonly string[]): Promise<void> };
 
   /** `repositories.world` is where a remote sandbox reaches the repositories
    * (the public URL); this host's own restic uses a loopback port. */
@@ -1601,7 +1604,9 @@ export class ProjectResourceService {
       // upload in progress does not: its anchor snapshot keeps its blobs.
       if (await this.restic.saveInProgress(repository)) continue;
       try { await this.restic.prune(repository); pruned++; }
-      catch (error) { console.warn(`resource repository ${repository.name}: prune deferred: ${message(error)}`); }
+      catch (error) { console.warn(`resource repository ${repository.name}: prune deferred: ${message(error)}`); continue; }
+      await this.derivedFiles?.pruned(repository.name, () => this.restic.native(repository))
+        .catch((error) => console.warn(`resource repository ${repository.name}: derived files not checked: ${message(error)}`));
     }
     return pruned;
   }
@@ -1689,7 +1694,9 @@ export class ProjectResourceService {
     await this.engine.abandonProgress?.(attachment);
     for (const revision of (await this.store.listResourceRevisions(attachmentId)))
       if (revision.engine !== RESTIC_ENGINE) await this.engine.delete?.(revision);
+    const repositories = this.derivedFiles ? [...new Set((await this.store.attachmentRepositoryFiles(attachment.id)).map((file) => file.repository))] : [];
     await this.restic.removeRepositories(attachment);
+    await this.derivedFiles?.removed(repositories).catch((error) => console.warn(`resource ${attachment.id}: derived files not released: ${message(error)}`));
     // Only the resource's own secret is its to delete. A vault item it projects
     // may control a live external account or serve another project, and any
     // other handle belongs to someone else (AU-40).
