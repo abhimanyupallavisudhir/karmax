@@ -1,4 +1,5 @@
 import { reviewedBy } from '../domain/sub-task-responses.js';
+import { parseProjectFileRefs, type ProjectFileRef } from '../domain/project-file-ref.js';
 import * as __asyncCollections from '../util/async-collections.js';
 import { CEO_KEY, RETIRE_NEEDS_PERSON, RETIRE_NOT_CANCEL, RETIRE_TARGET, retireLabel } from '../domain/coordinator.js';
 import { cleanedReviewFiles } from '../domain/changed-files.js';
@@ -2238,6 +2239,8 @@ export class KarmaxApi {
       files?: FileRef[];
       /** Wiki context to inline, as `[[proj:…]]`/`[[org:…]]` references (see TaskParams.wikiContext). */
       wikiContext?: string[];
+      /** Files and folders of Files the task is about (TaskParams.projectFiles); the gateway resolves them for the caller first. */
+      projectFiles?: ProjectFileRef[];
       workflow?: string;
       base?: string;
       target?: string;
@@ -2448,6 +2451,9 @@ export class KarmaxApi {
     // Wiki context (which pages to inline) isn't a manifest param either; a
     // top-level arg (MCP/API) is folded in like the form sends it via `params`.
     if (args.wikiContext && taskOverrides.wikiContext === undefined) taskOverrides.wikiContext = args.wikiContext;
+    // Files the task is about (wiki features/project-files § Ask and tasks on files): one shape, checked here; who may read them, by the gateway.
+    if (args.projectFiles !== undefined && taskOverrides.projectFiles === undefined) taskOverrides.projectFiles = args.projectFiles as unknown as ValueMap[string];
+    checkedProjectFiles(taskOverrides);
     // A fork acting for an authorized agent spends from the authorized agent's cards and budget,
     // which its whole family of forks shares (the authorized agent is their budget
     // parent: Store.paymentBudgetFamily); by default it may use all of it.
@@ -5843,6 +5849,8 @@ export class KarmaxApi {
       if (!forkOf) (await this.require(token, 'manage_payments', { projectId: task.projectId, taskId }));
       (await validatePaymentPolicy(this.deps.store, task.projectId, (await this.deps.store.getProject(task.projectId))!.organizationId ?? 'org_personal', params.paymentPolicy));
     }
+    params = { ...params };
+    checkedProjectFiles(params);
     this.assertBranchParams(params);
     // Platform metadata is written by the platform only, exactly as at creation
     // (PL-2) — a legacy task with no stored `_authorization` would otherwise
@@ -11847,6 +11855,7 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     // arriving here was sent before the task started (#805).
     if (options.replace) throw new TaskStartedError('This task has already started');
     patch = stripPlatformMetadata({ ...patch });
+    checkedProjectFiles(patch);
     // Cards and budget are the task's, not the workflow's. A policy equal to the
     // one in force (a form sends it back whole) is no edit; a change needs
     // payment authority, checked before anything else is applied.
@@ -13645,4 +13654,13 @@ async function uncommittedFiles(world: import('../world/types.js').World): Promi
 function approvedProjectsOf(task: Pick<TaskRecord, 'params'>): string[] {
   const approved = (task.params?._authorization as { approvedProjectIds?: unknown } | undefined)?.approvedProjectIds;
   return Array.isArray(approved) ? approved.filter((id): id is string => typeof id === 'string') : [];
+}
+
+/** `projectFiles` in task params: the one shape, written the one way (src/domain/project-file-ref.ts); an empty list is none. */
+function checkedProjectFiles(params: Record<string, unknown>): void {
+  if (!Object.hasOwn(params, 'projectFiles')) return;
+  let refs: ProjectFileRef[] | undefined;
+  try { refs = parseProjectFileRefs(params.projectFiles); } catch (error) { throw new ValidationError((error as Error).message); }
+  if (refs) params.projectFiles = refs;
+  else delete params.projectFiles;
 }

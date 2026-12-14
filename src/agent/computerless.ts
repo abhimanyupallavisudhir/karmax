@@ -165,7 +165,7 @@ export const ASK_TOOL_NAMES = [
   'platform_request', 'describe_platform', 'get_task', 'search_tasks', 'find_task', 'get_conversation',
   'create_task', 'queue_task', 'signal_task', 'message_agent', 'set_task_priority',
   'add_follow_up_trigger', 'remove_follow_up_trigger', 'my_authorization', 'request_permission',
-  'read_wiki', 'search_wiki', 'list_events', 'pause', 'escalate_to_human',
+  'read_wiki', 'search_wiki', 'read_project_files', 'list_events', 'pause', 'escalate_to_human',
   'list_credentials', 'list_connections', 'search_connection_tools', 'execute_connection_tool',
 ];
 
