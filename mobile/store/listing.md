@@ -59,6 +59,7 @@ ON YOUR PHONE
 • Share links, text, photos and files from any app into a new task, or add them to one you already have.
 • Ask hands-free: make tavya your digital assistant app, or use its Quick Settings tile or home-screen widget, which also shows how many tasks wait on you.
 • Keep project files on your phone, offline: read them and edit text without a connection. Files you open stay too, until space is needed.
+• Camera backup: new photos and videos go to a project you choose, as originals, in the background, on Wi-Fi only if you like.
 • Sign in with your existing account in your phone's browser.
 
 The work keeps running in the cloud while your phone is in your pocket. You need a tavya account; you can create one when you sign in.
@@ -119,6 +120,7 @@ ON YOUR IPHONE AND IPAD
 • Share links, text, photos and files from any app into a new task, or add them to one you already have.
 • Ask hands-free: “Hey Siri, ask tavya”, “New task in tavya” and “What’s for me in tavya” work from Siri, Spotlight and the Shortcuts app.
 • Keep project files on your phone, offline: read them and edit text without a connection. Files you open stay too, until space is needed.
+• Camera backup: new photos and videos go to a project you choose, as originals, in the background, on Wi-Fi only if you like.
 • Sign in with your existing account in the system's sign-in sheet.
 
 The work keeps running in the cloud while your phone is in your pocket. You need a tavya account; you can create one when you sign in.
@@ -129,7 +131,7 @@ The work keeps running in the cloud while your phone is in your pocket. You need
 Not shown for the first version; for the next one, say what changed since. The first TestFlight build's "What to Test":
 
 ```
-Sign in, then try: dictating a reply (the mic in a task's message box); Share to tavya from Safari or Photos; “Hey Siri, ask tavya”; Keep on this device from a file's ⋯ menu in Files, then opening it in airplane mode; turning on Push to this device in Profile → Notifications.
+Sign in, then try: dictating a reply (the mic in a task's message box); Share to tavya from Safari or Photos; “Hey Siri, ask tavya”; Keep on this device from a file's ⋯ menu in Files, then opening it in airplane mode; turning on Push to this device in Profile → Notifications; Camera backup (Files → the view menu → Camera backup), then taking a photo.
 ```
 
 ### Screenshots
