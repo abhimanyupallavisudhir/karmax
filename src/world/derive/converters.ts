@@ -273,7 +273,7 @@ class AnswerReader {
     if (answer?.ok !== true) {
       const error = typeof answer?.error === 'string' ? answer.error.slice(0, 500) : 'conversion failed';
       // A host older than this app (C4's says only "unknown op …"): its jobs wait for the host to be updated.
-      if (answer?.unknown === true || /^unknown op /.test(error)) throw this.failure = new DeriveOutdated(error);
+      if (answer?.unknown === true || error.startsWith('unknown op ')) throw this.failure = new DeriveOutdated(error);
       throw this.failure = answer?.refused === true ? new DeriveRefusal(error) : new Error(error);
     }
     if (!Array.isArray(answer.outputs)) throw new OutOfProtocol('no list of outputs');
