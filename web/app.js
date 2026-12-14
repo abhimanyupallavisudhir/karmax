@@ -27391,7 +27391,10 @@ function openFilesSearch() {
     page.classList.remove('searching');
     bar.classList.remove('searching');
     bar.innerHTML = crumbs;
-    if (focus) (filesRowLinks()[0] ? filesFocusLink(filesRowLinks().find((link) => filesRowName(link) === filesKeyState.focus.get(filesFocusPlace())) || filesRowLinks()[0]) : bar.focus?.());
+    if (!focus) return;
+    const links = filesRowLinks();
+    if (links[0]) filesFocusLink(links.find((link) => filesRowName(link) === filesKeyState.focus.get(filesFocusPlace())) || links[0]);
+    else bar.focus?.();
   };
   state.close = close;
   S.filesSearchState = state;
