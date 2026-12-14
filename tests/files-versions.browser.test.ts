@@ -46,7 +46,7 @@ it('shows a file\'s versions from its menu and ⇧V, restores one with an undo, 
     expect(await rows.first().innerText()).toMatch(/· you/);
     expect(await rows.nth(1).locator('.files-version-meta').innerText()).toBe('10 B');
     expect(await rows.nth(1).locator('[data-download]').getAttribute('href')).toMatch(/\/files\/versions\/raw\?path=.*&download=1$/);
-    expect(await dialog.locator('.info-dot').getAttribute('title')).toMatch(/30 days.*Delete older versions/);
+    expect(await dialog.locator('.info-dot').getAttribute('title')).toMatch(/30 days.*Settings → Resources → Data storage → Delete older/);
     // The keyboard: ↓ goes to the next version; its buttons show while it has the focus.
     await rows.first().focus();
     await page.keyboard.press('ArrowDown');

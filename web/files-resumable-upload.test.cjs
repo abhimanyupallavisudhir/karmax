@@ -31,9 +31,12 @@ let clock = 0;
 global.filesViewQuery = (view, lead = '&') => (view ? `${lead}branch=${view.split(':')[1]}` : '');
 global.encodeURIComponent = encodeURIComponent;
 global.fileReadable = async () => true;
-for (const constant of ['RESUMABLE_MIN', 'RESUMABLE_PART', 'RESUMABLE_STORE']) eval(src.match(new RegExp(`const ${constant} = [^;]*;`))[0].replace('const ', 'global.'));
-for (const name of ['resumableWanted', 'uploadMetadataHeader', 'nextPartSize', 'resumableRetryable', 'resumableRecords', 'saveResumableRecords',
-  'rememberResumable', 'forgetResumable', 'resumableKey', 'waitToRetry', 'sendResumable']) eval(`global.${name} = ${extractFn(name)}`);
+// The engine (web/resumable-upload.js), then the console's use of it (web/app.js).
+require('vm').runInThisContext(fs.readFileSync(path.join(__dirname, 'resumable-upload.js'), 'utf8'));
+for (const constant of ['resumableEngine', 'RESUMABLE_STORE', 'resumableRecords', 'rememberResumable', 'forgetResumable'])
+  eval(src.match(new RegExp(`const ${constant} = [^;]*;`))[0].replace('const ', 'global.'));
+for (const name of ['resumableWanted', 'resumableKey', 'sendResumable']) eval(`global.${name} = ${extractFn(name)}`);
+const { MIN: RESUMABLE_MIN, PART: RESUMABLE_PART, metadataHeader: uploadMetadataHeader, nextPartSize, retryable: resumableRetryable } = globalThis.KarmaxResumable;
 
 const MiB = 1024 * 1024;
 const fileOf = (size, name = 'clip.mp4') => ({ size, name, lastModified: 7, slice: (a, b) => ({ start: a, end: b, size: b - a }) });

@@ -89,8 +89,12 @@
   addEventListener('popstate', draw);
   draw();
 
-  // Upload, progress, done: one request per file (XHR, for its upload progress), a few at a time.
+  // Upload, progress, done, a few files at a time. A big file goes in resumable
+  // parts (web/resumable-upload.js: on through a dropped connection; after a
+  // reload, choosing it again goes on from what the server has); a small one in
+  // one request (XHR, for its upload progress).
   function dropBox() {
+    const R = globalThis.KarmaxResumable;
     root.innerHTML = `<section class="shared-drop">
         <div class="shared-eyebrow">Upload files</div>
         <h1 class="shared-drop-title">${esc(rootName)}</h1>
@@ -104,6 +108,11 @@
     const zone = root.querySelector('.shared-drop-zone');
     const input = zone.querySelector('input');
     const list = root.querySelector('.shared-drop-list');
+    const uploads = `/api/shared-files/${share}/uploads`;
+    // What this browser started through this link and did not see finish: a reload resumes it.
+    const records = R.records('tavya.dropUploads.v1');
+    const keyOf = (file) => [share, file.name, file.size, file.lastModified].join('\n');
+    const unfinished = new Map(); // key → its row, waiting for the same file to be chosen again
     const queue = [];
     let running = 0;
     const pump = () => {
@@ -113,39 +122,127 @@
         send(file, row).finally(() => { running--; pump(); });
       }
     };
-    const send = (file, row) => new Promise((resolve) => {
-      const bar = row.querySelector('progress');
-      const state = row.querySelector('.shared-drop-state');
-      const xhr = new XMLHttpRequest();
-      xhr.open('POST', `/api/shared-files/${share}/uploads?name=${encodeURIComponent(file.name)}`);
-      xhr.setRequestHeader('content-type', 'application/octet-stream');
-      xhr.upload.onprogress = (event) => { if (event.lengthComputable) bar.value = event.loaded / event.total; };
-      const finish = (ok, text) => {
-        bar.hidden = true;
-        row.classList.add(ok ? 'done' : 'failed');
-        state.textContent = text;
-        resolve();
+    const rowFor = (name, size) => {
+      const row = document.createElement('li');
+      row.className = 'shared-drop-file';
+      row.innerHTML = `<span class="shared-drop-name">${esc(name)}</span><span class="shared-drop-size">${esc(FV.formatBytes(size))}</span>
+        <button type="button" class="shared-drop-cancel" title="Cancel this upload" aria-label="Cancel ${esc(name)}" hidden>✕</button>
+        <progress max="1" value="0" aria-label="Uploading ${esc(name)}"></progress><span class="shared-drop-state" role="status"></span>`;
+      list.append(row);
+      return row;
+    };
+    const finish = (row, ok, text) => {
+      row.querySelector('progress').hidden = true;
+      row.querySelector('.shared-drop-cancel').hidden = true;
+      row.classList.remove('waiting');
+      row.classList.add(ok ? 'done' : 'failed');
+      row.querySelector('.shared-drop-state').textContent = text;
+    };
+    const uploaded = (file, name) => name && name !== file.name ? `Uploaded as ${name}` : 'Uploaded';
+    const until = (ms) => new Date(Date.now() + ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    const STATES = { '': '', paused: 'Paused', retrying: 'Reconnecting…', offline: 'Offline · goes on when you’re back online' };
+    const send = (file, row) => file.size >= R.MIN ? sendResumable(file, row) : sendOnce(file, row);
+
+    function sendOnce(file, row) {
+      return new Promise((resolve) => {
+        const bar = row.querySelector('progress');
+        const xhr = new XMLHttpRequest();
+        xhr.open('POST', `${uploads}?name=${encodeURIComponent(file.name)}`);
+        xhr.setRequestHeader('content-type', 'application/octet-stream');
+        xhr.upload.onprogress = (event) => { if (event.lengthComputable) bar.value = event.loaded / event.total; };
+        xhr.onload = () => {
+          let answer = {};
+          try { answer = JSON.parse(xhr.responseText); } catch {}
+          if (xhr.status >= 200 && xhr.status < 300) finish(row, true, uploaded(file, answer.name));
+          else finish(row, false, answer.error || 'Couldn’t upload this file.');
+          resolve();
+        };
+        xhr.onerror = () => { finish(row, false, 'Couldn’t reach the server.'); resolve(); };
+        xhr.send(file);
+      });
+    }
+
+    async function sendResumable(file, row) {
+      const key = keyOf(file);
+      const bar = row.querySelector('progress'), state = row.querySelector('.shared-drop-state'), cancel = row.querySelector('.shared-drop-cancel');
+      const controller = new AbortController();
+      let location = records.all().find((record) => record.key === key)?.location || null;
+      let special = false;
+      cancel.hidden = false;
+      cancel.onclick = () => {
+        controller.abort();
+        if (location) R.request('DELETE', location).catch(() => {});
+        records.forget(key);
+        finish(row, false, 'Cancelled');
       };
-      xhr.onload = () => {
-        let answer = {};
-        try { answer = JSON.parse(xhr.responseText); } catch {}
-        if (xhr.status >= 200 && xhr.status < 300) finish(true, answer.name && answer.name !== file.name ? `Uploaded as ${answer.name}` : 'Uploaded');
-        else finish(false, answer.error || 'Couldn’t upload this file.');
-      };
-      xhr.onerror = () => finish(false, 'Couldn’t reach the server.');
-      xhr.send(file);
-    });
+      try {
+        const name = await R.send({ file, location, signal: controller.signal,
+          onProgress: (at) => { bar.value = file.size ? at / file.size : 1; if (!special) state.textContent = `${Math.floor(bar.value * 100)}%`; },
+          onState: (now, wait) => {
+            row.classList.toggle('waiting', now === 'waiting');
+            special = now !== '';
+            state.textContent = now === 'waiting' ? `Too many uploads for now · goes on at ${until(wait)}` : STATES[now] || `${Math.floor(bar.value * 100)}%`;
+          },
+          gone: () => { records.forget(key); location = null; },
+          create: async (abort) => {
+            const made = await R.request('POST', uploads, { headers: { 'upload-length': String(file.size), 'upload-metadata': R.metadataHeader({ filename: file.name }) }, signal: abort });
+            // Resumable uploads aren't offered here: one request instead.
+            if (made.status === 501) throw Object.assign(new Error('one request'), { once: true });
+            if (made.status !== 201) throw R.refused(made);
+            location = made.header('location');
+            records.remember({ key, location, name: file.name, size: file.size, lastModified: file.lastModified, at: Date.now() });
+            return { location, answer: made };
+          },
+          // Done once the server saved it, under the name it got.
+          finished: (answer) => { const saved = answer.header('upload-saved-as'); return saved == null ? undefined : decodeURIComponent(saved); } });
+        records.forget(key);
+        finish(row, true, uploaded(file, name));
+      } catch (error) {
+        if (error.cancelled) return;
+        if (error.once) return sendOnce(file, row);
+        // A refusal for room keeps the bytes sent: the same file chosen again later saves it.
+        if (error.status !== 507) records.forget(key);
+        finish(row, false, error.unreadable ? 'This file changed or can’t be read: choose it again.' : error.message || 'Couldn’t upload this file.');
+      }
+    }
+
     const add = (files) => {
       for (const file of files) {
-        const row = document.createElement('li');
-        row.className = 'shared-drop-file';
-        row.innerHTML = `<span class="shared-drop-name">${esc(file.name)}</span><span class="shared-drop-size">${esc(FV.formatBytes(file.size))}</span>
-          <progress max="1" value="0" aria-label="Uploading ${esc(file.name)}"></progress><span class="shared-drop-state" role="status"></span>`;
-        list.append(row);
+        const key = keyOf(file);
+        const waiting = unfinished.get(key);
+        unfinished.delete(key);
+        const row = waiting ?? rowFor(file.name, file.size);
+        row.classList.remove('failed');
+        row.querySelector('.shared-drop-state').textContent = '';
         queue.push({ file, row });
       }
       pump();
     };
+
+    // After a reload: what is still on the server waits for the same file to be chosen again.
+    (async () => {
+      for (const record of records.all().filter((record) => String(record.key).startsWith(`${share}\n`))) {
+        const head = await R.request('HEAD', record.location).catch(() => ({ status: 0, header: () => null }));
+        if (head.status === 404 || head.status === 410) { records.forget(record.key); continue; }
+        const row = rowFor(record.name, record.size);
+        const saved = head.status === 200 ? head.header('upload-saved-as') : null;
+        if (saved != null) { records.forget(record.key); finish(row, true, uploaded(record, decodeURIComponent(saved))); continue; }
+        const bar = row.querySelector('progress');
+        if (head.status === 200) bar.value = record.size ? Number(head.header('upload-offset')) / record.size : 0;
+        row.classList.add('waiting');
+        row.querySelector('.shared-drop-state').textContent = 'Didn’t finish · choose it again to go on';
+        const cancel = row.querySelector('.shared-drop-cancel');
+        cancel.hidden = false;
+        cancel.onclick = () => {
+          R.request('DELETE', record.location).catch(() => {});
+          records.forget(record.key);
+          unfinished.delete(record.key);
+          finish(row, false, 'Cancelled');
+        };
+        unfinished.set(record.key, row);
+      }
+    })();
+
     input.addEventListener('change', () => { add([...input.files]); input.value = ''; });
     zone.addEventListener('keydown', (event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); input.click(); } });
     zone.addEventListener('dragover', (event) => { event.preventDefault(); zone.classList.add('over'); });
