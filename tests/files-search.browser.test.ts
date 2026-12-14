@@ -163,7 +163,7 @@ it('searches from the address bar: this folder, the project, every project; open
     await page.waitForFunction(() => document.querySelector('#files-search-contents') && !document.querySelector('#files-search-contents').disabled);
     expect(await select.inputValue()).toBe('auto');
     const tip = await page.locator('.files-search-setting .info-dot').getAttribute('title');
-    expect(tip).toMatch(/10–30%/);
+    expect(tip).toMatch(/20–35 KB for a typical document/);
     expect(tip).toMatch(/10 GB/);
     expect(tip).toMatch(/PDFs, Word, Excel and PowerPoint, and the words in pictures and scans/);
     await select.selectOption('off');
