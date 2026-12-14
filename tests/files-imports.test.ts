@@ -368,6 +368,24 @@ describe('imports from Google Drive and Dropbox into Files', () => {
     expect(f.google.log.filter((entry) => entry.path.includes('alt=media'))).toEqual([]);
   }, 120_000);
 
+  it('is judged between a big file’s parts too: its data folder removed mid-file stops it there', async () => {
+    const big = 3 * 1024 * 1024;
+    const f = await fixture({ limits: { small: 1024 * 1024, part: 1024 * 1024, recheckMs: 1 }, setupGoogle: (p) => {
+      p.add({ id: 'big', name: 'big.bin', parent: 'root', size: big, seed: 'v1' });
+      p.hold = { id: 'big', after: 1024 * 1024 + 10 };
+    } });
+    const started = await f.start({ connection: 'conn_drive', to: 'site/data/raw' });
+    const deadline = Date.now() + 30_000;
+    while (f.google.sent < 1024 * 1024 + 10 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 50));
+    await f.store.deleteResourceAttachment(f.data.id);
+    f.google.hold = undefined;
+    f.google.release();
+    const { import: stopped } = await f.until(started.id, ['failed', 'done']);
+    expect(stopped).toMatchObject({ state: 'failed', message: 'Stopped: The folder it imports into was removed or moved in Settings.' });
+    // The third part was never asked for.
+    expect(f.google.log.filter((entry) => entry.range).map((entry) => entry.range)).toEqual(['bytes=0-1048575', 'bytes=1048576-2097151']);
+  }, 120_000);
+
   it('only a refused sign-in pauses; an account no longer theirs, or gone, stops it with the reason', async () => {
     const f = await fixture({ run: false, setupGoogle: smallDrive, setupDropbox: (p) => { p.add({ id: 'id:x', name: 'x.txt', parent: '', bytes: Buffer.from('x') }); } });
     const drive = await f.start({ connection: 'conn_drive', to: 'site/data/raw' });

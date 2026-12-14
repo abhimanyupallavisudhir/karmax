@@ -177,6 +177,9 @@ class Transient extends Error {}
 class Changed extends Error {}
 const CHANGED = 'It changed while being imported: import it again.';
 
+/** Its turn is over (its time slice spent): back in the queue now, resuming where it is (a big file from its upload's offset). */
+class Yield extends Error {}
+
 class Paused extends Error {
   constructor(readonly reason: ImportPause, message: string, readonly retryAfterMs: number) { super(message); }
 }
@@ -373,6 +376,7 @@ export class FileImports {
     } finally {
       clearInterval(renew);
       this.active.delete(row.id);
+      this.turns.delete(row.id);
       fs.rmSync(scratch, { recursive: true, force: true });
       // Cancelled while it streamed a big file: that upload goes now its part is done.
       if (!this.halted && (await getFileImport(db, row.id).catch(() => undefined))?.state === 'cancelled') await this.dropUploads(row);
@@ -423,8 +427,7 @@ export class FileImports {
     try { account = await this.deps.accounts.open(row.organizationId, row.projectId, row.principal, row.connectionId); }
     catch (error) { throw this.judged(error); }
     await this.recheck(row);
-    let checked = this.now();
-    const until = this.now() + this.limits.sliceMs;
+    this.turns.set(row.id, { checked: this.now(), until: this.now() + this.limits.sliceMs });
     // The account's token is judged again as it is read (every few minutes, and after a 401): one no longer the starter's stops it.
     const provider = this.provider(row, async (fresh) => {
       try { return await account.token(fresh); } catch (error) { throw this.judged(error); }
@@ -436,9 +439,7 @@ export class FileImports {
     try {
       for (;;) {
         if (signal.aborted) return;
-        if (this.now() - checked >= this.limits.recheckMs) { await this.recheck(row); checked = this.now(); }
-        // Its time is up: back in the queue now, behind imports waiting (of other organizations too).
-        if (this.now() >= until) { await setFileImportState(db, row.id, { state: 'running', runAfter: this.now() }, this.now(), token); return; }
+        await this.between(row);
         const items = await nextImportItems(db, row.id, this.limits.batchFiles);
         const folder = items.length < this.limits.batchFiles ? await nextImportFolder(db, row.id) : undefined;
         if (folder) { await this.listPage(row, token, provider, folder); continue; }
@@ -451,12 +452,16 @@ export class FileImports {
         this.retries.delete(row.id);
       }
       if (signal.aborted || await importItemsLeft(db, row.id)) return;
+      // Judged once more before it is said to be done.
+      await this.recheck(row);
       const now = this.now();
       if (await setFileImportState(db, row.id, { state: 'done', reason: null, message: null, finishedAt: now }, now, token))
         await pruneFileImport(db, row.id);
       await this.deps.changed?.(row.projectId).catch(() => undefined);
     } catch (error) {
       if (signal.aborted) return;
+      // Its time is up: back in the queue now, behind imports waiting (of other organizations first).
+      if (error instanceof Yield) { await setFileImportState(db, row.id, { state: 'running', runAfter: this.now() }, this.now(), token); return; }
       if (error instanceof Stopped || error instanceof Paused || error instanceof Transient) throw error;
       if (error instanceof ProviderAuthError) throw new Paused('reconnect', reconnectMessage(row.provider, row.account), this.limits.reconnectRecheckMs);
       if (error instanceof ProviderLimited)
@@ -464,6 +469,17 @@ export class FileImports {
       if (noRoom(error)) throw new Paused('quota', NO_ROOM, this.limits.quotaRecheckMs);
       throw error;
     }
+  }
+
+  /** This run's clock: when it was last judged, and when its turn ends. */
+  private readonly turns = new Map<string, { checked: number; until: number }>();
+
+  /** Between steps (a page, a batch, a big file's part): judged again every `recheckMs`; its turn given up once its slice is spent. */
+  private async between(row: FileImportRow): Promise<void> {
+    const turn = this.turns.get(row.id);
+    if (!turn) return;
+    if (this.now() - turn.checked >= this.limits.recheckMs) { await this.recheck(row); turn.checked = this.now(); }
+    if (this.now() >= turn.until) throw new Yield();
   }
 
   /** An account refusal as the import takes it: one to sign in again pauses it (it goes on by itself once it works); any other stops it. */
@@ -711,6 +727,8 @@ export class FileImports {
     let stalls = 0;
     while (upload.received < size) {
       if (signal.aborted) return;
+      // Between parts too: a file of many gigabytes is judged again as it streams, and gives up its turn (resumed from its offset).
+      await this.between(row);
       const offset = upload.received;
       const length = Math.min(this.limits.part, size - offset);
       let body: AsyncIterable<Uint8Array>;
