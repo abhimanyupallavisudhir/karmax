@@ -312,6 +312,13 @@ describe.skipIf(!extractors)('converter host: text for search', () => {
     const zip = zipOf({ '[Content_Types].xml': Buffer.from('<Types/>'), 'word/document.xml': xml }, zlib);
     expect(zip.length).toBeLessThan(2 * 2 ** 20);
     expect(() => officeDocumentText(zip)).toThrow(/too large/);
+    // The bound on all parts is in bytes, not characters (review of be45d230): four parts of 1 MiB of three-byte characters
+    // (350 K characters each) under a 2.5 MiB bound — counted as characters they would pass.
+    const wide = Buffer.from(`<x>${'€'.repeat(Math.floor(2 ** 20 / 3) - 3)}</x>`);
+    const parts = { 'word/document.xml': wide, 'word/header1.xml': wide, 'word/header2.xml': wide, 'word/header3.xml': wide };
+    expect(wide.length).toBeGreaterThan(2 ** 20 - 16);
+    expect(() => officeDocumentText(zipOf(parts, zlib), { part: 2 ** 20, parts: 2.5 * 2 ** 20 })).toThrow(/too large/);
+    expect(() => officeDocumentText(zipOf(parts, zlib), { part: 2 ** 20, parts: 4.1 * 2 ** 20 })).not.toThrow();
     // A long one is cut where the app would cut it.
     const long = zipOf({ 'word/document.xml': Buffer.from(`<w:document><w:body>${'<w:p><w:r><w:t>words and more words</w:t></w:r></w:p>'.repeat(60_000)}</w:body></w:document>`) }, zlib);
     const docx = path.join(dir, 'long.docx');

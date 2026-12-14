@@ -321,15 +321,15 @@ export function zipEntries(zip) {
   return entries;
 }
 
-/** One member's bytes as text, inflated to at most `max` bytes (a ZIP bomb is refused, not unpacked). */
-export function zipText(zip, entry, max) {
+/** One member's bytes, inflated to at most `max` bytes (a ZIP bomb is refused, not unpacked). */
+export function zipBytes(zip, entry, max) {
   const at = entry.local;
   if (at + 30 > zip.length || zip.readUInt32LE(at) !== 0x04034b50) throw new Refusal('a damaged ZIP member');
   const start = at + 30 + zip.readUInt16LE(at + 26) + zip.readUInt16LE(at + 28);
   const data = zip.subarray(start, start + entry.compressed);
-  if (entry.method === 0) return data.subarray(0, max).toString('utf8');
+  if (entry.method === 0) return data.subarray(0, max);
   if (entry.method !== 8) throw new Refusal('a ZIP member this cannot read');
-  try { return zlib.inflateRawSync(data, { maxOutputLength: max }).toString('utf8'); }
+  try { return zlib.inflateRawSync(data, { maxOutputLength: max }); }
   catch (error) { if (error instanceof RangeError || error?.code === 'ERR_BUFFER_TOO_LARGE') throw new Refusal('a part too large to read'); throw new Refusal('a damaged ZIP member'); }
 }
 
@@ -364,18 +364,23 @@ export function xmlText(xml, { text = null, lines = [], tabs = [], spaces = [], 
 
 const byNumber = (a, b) => Number(/(\d+)\.xml$/.exec(a)?.[1] ?? 0) - Number(/(\d+)\.xml$/.exec(b)?.[1] ?? 0) || (a < b ? -1 : 1);
 
-/** An OOXML or OpenDocument file's text, part by part, stopping once there is more than TEXT_CHARS_MAX of it. */
-export function officeDocumentText(zip) {
+/**
+ * An OOXML or OpenDocument file's text, part by part, stopping once there is
+ * more than TEXT_CHARS_MAX of it. Each part is inflated to at most `part`
+ * bytes and all of them to `parts` bytes — bytes, not characters: UTF-8 text
+ * of three bytes a character would otherwise pass three times the bound.
+ */
+export function officeDocumentText(zip, limits = { part: PART_MAX, parts: PARTS_MAX }) {
   const entries = zipEntries(zip);
   const names = [...entries.keys()];
-  let budget = PARTS_MAX, total = 0;
+  let budget = limits.parts, total = 0;
   const parts = [];
   const read = (name) => {
     const entry = entries.get(name);
     if (!entry || budget <= 0 || total > TEXT_CHARS_MAX) return undefined;
-    const xml = zipText(zip, entry, Math.min(PART_MAX, budget));
-    budget -= xml.length;
-    return xml;
+    const bytes = zipBytes(zip, entry, Math.min(limits.part, budget));
+    budget -= bytes.length;
+    return bytes.toString('utf8');
   };
   const add = (text) => { if (text?.trim()) { parts.push(text); total += text.length; } };
   if (entries.has('word/document.xml')) {
