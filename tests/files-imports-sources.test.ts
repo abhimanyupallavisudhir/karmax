@@ -199,6 +199,8 @@ describe.each(backends)('the imports’ tables ($name)', ({ url }) => {
     cleanups.push(() => store.close());
     await store.db.exec(FILE_IMPORT_TABLES);
     const db = store.db;
+    await db.prepare(`INSERT INTO resource_attachments (id, organizationId, projectId, name, driver, target, access, isolation, source, credentialHandles, publish, enabled, createdAt, updatedAt)
+      VALUES ('att', 'o', 'p', 'Data', 'restic', '"data"', 'rw', 'shared', '{}', '[]', 'manual', 1, 1, 1)`).run();
     const row = await insertFileImport(db, { id: 'imp_1', organizationId: 'o', projectId: 'p', principal: 'user:alice', actor: 'user:alice', connectionId: 'c',
       provider: 'google-drive', account: 'Drive', sourceId: 'root', sourceName: 'My Drive', destination: 'My Drive', attachmentId: 'att', inside: 'My Drive' }, 1_000);
     expect(row).toMatchObject({ state: 'queued', walking: true, filesFound: 0 });
@@ -228,6 +230,12 @@ describe.each(backends)('the imports’ tables ($name)', ({ url }) => {
     // Ended: never claimed again, never changed again.
     expect(await claimFileImport(db, 200_000, 60_000)).toBeUndefined();
     expect(await setFileImportState(db, 'imp_1', { state: 'running' }, 7_000)).toBe(false);
+    // A write still in flight when its data resource was deleted brings no rows back.
+    await db.prepare(`UPDATE file_import_items SET state = 'planned' WHERE importId = 'imp_1' AND seq = ?`).run(planned.seq);
+    await store.deleteResourceAttachment('att');
+    expect(await seenImport(db, 'att', 'My Drive/a.txt')).toBeUndefined();
+    await settleImportItems(db, row, [{ item: planned, state: 'done', contentId: 'cid2' }], 8_000);
+    expect(await seenImport(db, 'att', 'My Drive/a.txt')).toBeUndefined();
   }, 60_000);
 
   it('takes turns between organizations: one running its most is passed over until one of its runs lets go', async () => {

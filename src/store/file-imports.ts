@@ -352,6 +352,9 @@ export async function settleImportItems(db: SqlDatabase, row: Pick<FileImportRow
   settled: ReadonlyArray<{ item: FileImportItem; state: 'done' | 'skipped' | 'failed'; contentId?: string; error?: string }>, now: number): Promise<void> {
   if (!settled.length) return;
   await db.transaction(async () => {
+    // What it put where is remembered only while that data resource is there: a write still in flight when it was deleted
+    // must not bring its rows back (PostgreSQL: wait for a deletion holding the row; SQLite: one writer at a time).
+    const placeLives = !!(await db.prepare(`SELECT 1 AS one FROM resource_attachments WHERE id = ?${db.dialect === 'postgres' ? ' FOR KEY SHARE' : ''}`).get(row.attachmentId));
     let done = 0, bytes = 0, skipped = 0, failed = 0;
     for (const { item, state, contentId, error } of settled) {
       const result = await db.prepare(`UPDATE file_import_items SET state = ?, contentId = ?, error = ?, uploadId = NULL
@@ -361,7 +364,7 @@ export async function settleImportItems(db: SqlDatabase, row: Pick<FileImportRow
         if (state === 'failed') failed++;
         else { if (state === 'done') done++; else skipped++; bytes += item.size ?? 0; }
       }
-      if (state !== 'failed' && item.kind === 'file' && item.target !== undefined && contentId)
+      if (placeLives && state !== 'failed' && item.kind === 'file' && item.target !== undefined && contentId)
         await db.prepare(`INSERT INTO file_import_seen (attachmentId, pathHash, path, provider, sourceId, revision, contentId, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT (attachmentId, pathHash) DO UPDATE SET path = excluded.path, provider = excluded.provider, sourceId = excluded.sourceId,
           revision = excluded.revision, contentId = excluded.contentId, at = excluded.at`)
