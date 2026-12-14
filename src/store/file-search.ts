@@ -363,7 +363,7 @@ export class Folders {
     return made;
   }
 
-  forget(prefix: string) { for (const path of [...this.known.keys()]) if (within(path, prefix)) this.known.delete(path); }
+  forget(prefix: string) { for (const path of this.known.keys()) if (within(path, prefix)) this.known.delete(path); }
 }
 
 /** An entry (a file or a link) as the index keeps it. */

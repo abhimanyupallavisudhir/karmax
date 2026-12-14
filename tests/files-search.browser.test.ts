@@ -13,6 +13,7 @@ import { artifactGalleryFixture } from './helpers/artifact-gallery-fixture.js';
 // land in design/files/ when SHOTS=1.
 
 declare const document: any;
+declare const window: any;
 
 const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
@@ -143,7 +144,7 @@ it('searches from the address bar: this folder, the project, every project; open
     expect(tip).toMatch(/10 GB/);
     await select.selectOption('off');
     await page.locator('.toast', { hasText: 'Saved' }).waitFor();
-    const saved = await (await fetch(`${f.server.url}/api/projects/${f.project.id}/files/search/settings`, { headers: { authorization: `Bearer ${token}` } })).json();
+    const saved: any = await (await fetch(`${f.server.url}/api/projects/${f.project.id}/files/search/settings`, { headers: { authorization: `Bearer ${token}` } })).json();
     expect(saved.contents).toBe('off');
     await shoot('search-setting', page.locator('#project-data-box') as any);
   });
