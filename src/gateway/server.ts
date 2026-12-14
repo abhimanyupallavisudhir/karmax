@@ -6864,7 +6864,12 @@ export class Gateway {
         catch (error) { return this.json(res, (error as { status?: number }).status ?? 400, { error: error instanceof Error ? error.message : String(error) }); }
       }
       const fileUpload = p.match(/^\/api\/projects\/([^/]+)\/files\/uploads\/([^/]+)$/);
-      if (fileUpload && (method === 'HEAD' || method === 'PATCH' || method === 'DELETE')) {
+      // tus 1.0's X-HTTP-Method-Override: a part sent as POST by an HTTP stack that can't send PATCH
+      // (the phone apps' camera backup on HttpURLConnection, wiki features/project-files § Camera backup).
+      if (fileUpload && method === 'POST' && String(req.headers['x-http-method-override'] ?? '').toUpperCase() !== 'PATCH')
+        return this.json(res, 405, { error: 'A part is sent as PATCH (or POST with X-HTTP-Method-Override: PATCH).' });
+      const uploadMethod = fileUpload && method === 'POST' ? 'PATCH' : method;
+      if (fileUpload && (uploadMethod === 'HEAD' || uploadMethod === 'PATCH' || uploadMethod === 'DELETE')) {
         const projectId = fileUpload[1]!, id = decodeURIComponent(fileUpload[2]!);
         const principal = (await this.deps.tokens.verify(session.apiToken))?.principal ?? '';
         // An upload given up on (cancelled, or the rest of its batch failed): its bytes go now, not in an hour.
@@ -6875,8 +6880,8 @@ export class Gateway {
           return void res.end();
         }
         // A part is a data write: whoever may no longer change the project's data is answered as a stranger is.
-        const writes = method === 'PATCH' ? (await this.authz.check(session.apiToken, 'project:settings:write', { projectId })).ok : true;
-        return this.resumableUploadRequest(req, res, method, projectId, id, writes ? principal : '');
+        const writes = uploadMethod === 'PATCH' ? (await this.authz.check(session.apiToken, 'project:settings:write', { projectId })).ok : true;
+        return this.resumableUploadRequest(req, res, uploadMethod, projectId, id, writes ? principal : '');
       }
       // Where uploads are best kept: Git, data or a secret (the upload dialog's recommendation).
       const filePlan = p.match(/^\/api\/projects\/([^/]+)\/files\/plan$/);
