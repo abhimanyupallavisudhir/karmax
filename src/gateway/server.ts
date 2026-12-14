@@ -6990,6 +6990,8 @@ export class Gateway {
               .catch((release) => console.error('[file share] releasing shares held for a change failed:', release instanceof Error ? release.message : release));
             throw error;
           }
+          // A batch may have made a place (the top level's data): the places Files' log and shares locate paths in are read anew.
+          this.filesActivity().forgetLayout(projectId);
           // Each commit pushed, into the file activity log from its own diff (data versions wrote theirs with them),
           // before what was held follows: a delete's shares end naming its Trash item, for a restore to open them again.
           try { await this.recordFilesCommits(projectId, result.commits, activityActor(actorPrincipal(callerIdentity.actor)), via); }
