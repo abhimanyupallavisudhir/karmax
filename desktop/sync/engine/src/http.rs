@@ -4,7 +4,7 @@
 
 use crate::remote::*;
 use base64::Engine as _;
-use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
+use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use serde_json::{json, Value};
 use std::fs::File;
 use std::io::{Read, Write};
@@ -246,7 +246,10 @@ fn kind_of(kind: &Value) -> EntryKind {
 
 fn text(v: &Value) -> String { v.as_str().unwrap_or_default().to_string() }
 
-fn enc(text: &str) -> String { utf8_percent_encode(text, NON_ALPHANUMERIC).to_string() }
+/// Everything but RFC 3986's unreserved characters, so a path or id survives as one segment or query value.
+const COMPONENT: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'_').remove(b'.').remove(b'~');
+
+fn enc(text: &str) -> String { utf8_percent_encode(text, COMPONENT).to_string() }
 
 fn etag(response: &ureq::http::Response<ureq::Body>) -> Option<String> {
     response.headers().get("etag").and_then(|v| v.to_str().ok()).map(|v| v.trim_start_matches("W/").trim_matches('"').to_string())

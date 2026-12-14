@@ -1074,5 +1074,6 @@
   "tests/file-search-store.test.ts": 12.0,
   "tests/file-search.test.ts": 55.0,
   "tests/files-sync.test.ts": 45.0,
-  "tests/file-activity-feed.test.ts": 8.0
+  "tests/file-activity-feed.test.ts": 8.0,
+  "tests/files-sync-engine.test.ts": 25.0
 }
