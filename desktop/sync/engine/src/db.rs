@@ -1,0 +1,258 @@
+//! The engine's local state (one SQLite file per synced project): every item the OS was told
+//! about, by a stable id mapped to its Files path; tombstones; the log cursor; the places.
+//!
+//! - An item's id never changes: a rename or move found in the log rewrites its path (and its
+//!   descendants'), so the OS sees the same item in a new place and downloads nothing again.
+//! - `rev` orders what changed for the OS: every change to an item takes the next rev; the OS's
+//!   anchor is a point in that order (`epoch:rev:id`), and `epoch` is this file's own, so an anchor
+//!   from another state file is never mistaken for one of this.
+//! - Deleted items stay as tombstones (so a later "what changed" can say they went) until there
+//!   are too many; anchors from before the oldest purge are expired.
+
+use crate::model::ItemKind;
+use rusqlite::{params, Connection, OptionalExtension};
+
+pub const ROOT: i64 = 1;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Row {
+    pub id: i64,
+    pub path: String,
+    pub parent: Option<i64>,
+    pub name: String,
+    pub kind: ItemKind,
+    pub size: u64,
+    pub modified: i64,
+    pub version: String,
+    pub rev: i64,
+    pub deleted: bool,
+    /// A folder the OS enumerated: changes inside it are reported.
+    pub listed: bool,
+    pub list_gen: i64,
+    pub seen_gen: i64,
+}
+
+const SCHEMA: &str = "
+  CREATE TABLE IF NOT EXISTS items (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    path TEXT NOT NULL,
+    parent INTEGER,
+    name TEXT NOT NULL,
+    kind INTEGER NOT NULL,
+    size INTEGER NOT NULL DEFAULT 0,
+    modified INTEGER NOT NULL DEFAULT 0,
+    version TEXT NOT NULL DEFAULT '',
+    rev INTEGER NOT NULL,
+    deleted INTEGER NOT NULL DEFAULT 0,
+    listed INTEGER NOT NULL DEFAULT 0,
+    list_gen INTEGER NOT NULL DEFAULT 0,
+    seen_gen INTEGER NOT NULL DEFAULT 0
+  );
+  CREATE UNIQUE INDEX IF NOT EXISTS items_path ON items(path) WHERE deleted = 0;
+  CREATE INDEX IF NOT EXISTS items_parent ON items(parent, deleted);
+  CREATE INDEX IF NOT EXISTS items_rev ON items(rev, id);
+  CREATE TABLE IF NOT EXISTS places (
+    place TEXT PRIMARY KEY, path TEXT NOT NULL, kind TEXT NOT NULL, writable INTEGER NOT NULL,
+    version TEXT, relisted TEXT
+  );
+  CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+";
+
+pub fn open(path: &str) -> rusqlite::Result<Connection> {
+    let conn = Connection::open(path)?;
+    conn.pragma_update(None, "journal_mode", "WAL")?;
+    conn.pragma_update(None, "synchronous", "NORMAL")?;
+    conn.busy_timeout(std::time::Duration::from_secs(10))?;
+    conn.execute_batch(SCHEMA)?;
+    if conn.query_row("SELECT COUNT(*) FROM items WHERE id = ?", [ROOT], |row| row.get::<_, i64>(0))? == 0 {
+        conn.execute("INSERT INTO items (id, path, parent, name, kind, rev) VALUES (?, '', NULL, '', ?, 0)", params![ROOT, kind_code(ItemKind::Folder)])?;
+    }
+    if meta(&conn, "epoch")?.is_none() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        set_meta(&conn, "epoch", &format!("{:x}{:x}", nanos, std::process::id()))?;
+    }
+    Ok(conn)
+}
+
+fn kind_code(kind: ItemKind) -> i64 { if kind == ItemKind::Folder { 1 } else { 0 } }
+
+const COLUMNS: &str = "id, path, parent, name, kind, size, modified, version, rev, deleted, listed, list_gen, seen_gen";
+
+fn row(r: &rusqlite::Row) -> rusqlite::Result<Row> {
+    Ok(Row {
+        id: r.get(0)?, path: r.get(1)?, parent: r.get(2)?, name: r.get(3)?,
+        kind: if r.get::<_, i64>(4)? == 1 { ItemKind::Folder } else { ItemKind::File },
+        size: r.get::<_, i64>(5)? as u64, modified: r.get(6)?, version: r.get(7)?, rev: r.get(8)?,
+        deleted: r.get::<_, i64>(9)? != 0, listed: r.get::<_, i64>(10)? != 0, list_gen: r.get(11)?, seen_gen: r.get(12)?,
+    })
+}
+
+pub fn meta(conn: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
+    conn.query_row("SELECT value FROM meta WHERE key = ?", [key], |r| r.get(0)).optional()
+}
+
+pub fn set_meta(conn: &Connection, key: &str, value: &str) -> rusqlite::Result<()> {
+    conn.execute("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value", params![key, value])?;
+    Ok(())
+}
+
+pub fn meta_i64(conn: &Connection, key: &str) -> rusqlite::Result<i64> {
+    Ok(meta(conn, key)?.and_then(|v| v.parse().ok()).unwrap_or(0))
+}
+
+/// The next rev (every change an OS should hear of takes one).
+pub fn next_rev(conn: &Connection) -> rusqlite::Result<i64> { next_counter(conn, "rev") }
+
+/// The next value of a counter kept in `meta`.
+pub fn next_counter(conn: &Connection, key: &str) -> rusqlite::Result<i64> {
+    let value = meta_i64(conn, key)? + 1;
+    set_meta(conn, key, &value.to_string())?;
+    Ok(value)
+}
+
+pub fn by_id(conn: &Connection, id: i64) -> rusqlite::Result<Option<Row>> {
+    conn.query_row(&format!("SELECT {COLUMNS} FROM items WHERE id = ?"), [id], row).optional()
+}
+
+/// The live item at a path.
+pub fn by_path(conn: &Connection, path: &str) -> rusqlite::Result<Option<Row>> {
+    conn.query_row(&format!("SELECT {COLUMNS} FROM items WHERE path = ? AND deleted = 0"), [path], row).optional()
+}
+
+pub fn children(conn: &Connection, parent: i64) -> rusqlite::Result<Vec<Row>> {
+    let mut stmt = conn.prepare_cached(&format!("SELECT {COLUMNS} FROM items WHERE parent = ? AND deleted = 0"))?;
+    let rows = stmt.query_map([parent], row)?.collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// Live items inside `path` (not itself), deepest last.
+pub fn descendants(conn: &Connection, path: &str) -> rusqlite::Result<Vec<Row>> {
+    let (low, high) = subtree_bounds(path);
+    let mut stmt = conn.prepare_cached(&format!("SELECT {COLUMNS} FROM items WHERE deleted = 0 AND path > ? AND path < ? AND id != ?"))?;
+    let rows = stmt.query_map(params![low, high, ROOT], row)?.collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// Every path inside `path` sorts strictly between these ('/' is 0x2F, '0' is 0x30).
+fn subtree_bounds(path: &str) -> (String, String) {
+    if path.is_empty() { (String::new(), "\u{10FFFF}".to_string()) } else { (format!("{path}/"), format!("{path}0")) }
+}
+
+/// What a listing or the log says an item is now.
+#[derive(Clone, Debug)]
+pub struct Facts { pub kind: ItemKind, pub size: u64, pub modified: i64, pub version: String }
+
+/// Make or update the live item at `parent`/`name`; a new one gets a new id, a known one keeps
+/// its id and takes a rev only if something changed. Returns it and whether it changed.
+pub fn upsert(conn: &Connection, parent: &Row, name: &str, facts: &Facts, seen_gen: i64) -> rusqlite::Result<(Row, bool)> {
+    let path = crate::paths::join(&parent.path, name);
+    if let Some(existing) = by_path(conn, &path)? {
+        if existing.kind != facts.kind {
+            // A file became a folder (or back): a different item.
+            tombstone(conn, &existing)?;
+        } else {
+            let changed = existing.size != facts.size || existing.version != facts.version
+                || (facts.modified != 0 && existing.modified != facts.modified) || existing.parent != Some(parent.id);
+            if changed {
+                let rev = next_rev(conn)?;
+                conn.execute("UPDATE items SET size = ?, modified = ?, version = ?, rev = ?, seen_gen = ?, parent = ? WHERE id = ?",
+                    params![facts.size as i64, if facts.modified != 0 { facts.modified } else { existing.modified }, facts.version, rev, seen_gen, parent.id, existing.id])?;
+            } else if existing.seen_gen != seen_gen {
+                conn.execute("UPDATE items SET seen_gen = ? WHERE id = ?", params![seen_gen, existing.id])?;
+            }
+            return Ok((by_id(conn, existing.id)?.expect("just written"), changed));
+        }
+    }
+    let rev = next_rev(conn)?;
+    conn.execute("INSERT INTO items (path, parent, name, kind, size, modified, version, rev, seen_gen) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        params![path, parent.id, name, kind_code(facts.kind), facts.size as i64, facts.modified, facts.version, rev, seen_gen])?;
+    let id = conn.last_insert_rowid();
+    Ok((by_id(conn, id)?.expect("just written"), true))
+}
+
+/// An item and everything inside it are gone. The item takes a rev (the OS hears it went;
+/// what was inside goes with it).
+pub fn tombstone(conn: &Connection, item: &Row) -> rusqlite::Result<()> {
+    if item.id == ROOT { return Ok(()); }
+    let (low, high) = subtree_bounds(&item.path);
+    conn.execute("UPDATE items SET deleted = 1 WHERE deleted = 0 AND path > ? AND path < ?", params![low, high])?;
+    let rev = next_rev(conn)?;
+    conn.execute("UPDATE items SET deleted = 1, rev = ? WHERE id = ?", params![rev, item.id])?;
+    Ok(())
+}
+
+/// An item moved to `to` under `parent` (keeping its id); everything inside it follows.
+pub fn relocate(conn: &Connection, item: &Row, parent: &Row, to: &str) -> rusqlite::Result<()> {
+    if let Some(taken) = by_path(conn, to)? { if taken.id != item.id { tombstone(conn, &taken)?; } }
+    let (low, high) = subtree_bounds(&item.path);
+    let from_len = item.path.chars().count() as i64;
+    conn.execute("UPDATE items SET path = ? || substr(path, ?) WHERE deleted = 0 AND path > ? AND path < ?",
+        params![to, from_len + 1, low, high])?;
+    let rev = next_rev(conn)?;
+    conn.execute("UPDATE items SET path = ?, name = ?, parent = ?, rev = ? WHERE id = ?",
+        params![to, crate::paths::name(to), parent.id, rev, item.id])?;
+    Ok(())
+}
+
+/// A known item's facts changed (after a write of ours, or a log row).
+pub fn update_facts(conn: &Connection, id: i64, size: u64, modified: i64, version: &str) -> rusqlite::Result<()> {
+    let rev = next_rev(conn)?;
+    conn.execute("UPDATE items SET size = ?, modified = ?, version = ?, rev = ? WHERE id = ?", params![size as i64, modified, version, rev, id])?;
+    Ok(())
+}
+
+/// The OS should hear of these items again (their capabilities changed).
+pub fn touch(conn: &Connection, ids: &[i64]) -> rusqlite::Result<()> {
+    for id in ids {
+        let rev = next_rev(conn)?;
+        conn.execute("UPDATE items SET rev = ? WHERE id = ?", params![rev, id])?;
+    }
+    Ok(())
+}
+
+pub fn set_listed(conn: &Connection, id: i64, gen: i64) -> rusqlite::Result<()> {
+    conn.execute("UPDATE items SET listed = 1, list_gen = ? WHERE id = ?", params![gen, id])?;
+    Ok(())
+}
+
+pub fn listed_folders(conn: &Connection) -> rusqlite::Result<Vec<Row>> {
+    let mut stmt = conn.prepare(&format!("SELECT {COLUMNS} FROM items WHERE deleted = 0 AND listed = 1 ORDER BY path"))?;
+    let rows = stmt.query_map([], row)?.collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// Items changed after (`rev`, `id`), in order: live ones and tombstones.
+pub fn changed_after(conn: &Connection, rev: i64, id: i64, limit: u32) -> rusqlite::Result<Vec<Row>> {
+    let mut stmt = conn.prepare_cached(&format!("SELECT {COLUMNS} FROM items WHERE (rev, id) > (?, ?) ORDER BY rev, id LIMIT ?"))?;
+    let rows = stmt.query_map(params![rev, id, limit], row)?.collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// Forget the oldest tombstones past `keep`; anchors from before them are expired.
+pub fn purge_tombstones(conn: &Connection, keep: i64) -> rusqlite::Result<()> {
+    let count: i64 = conn.query_row("SELECT COUNT(*) FROM items WHERE deleted = 1", [], |r| r.get(0))?;
+    if count <= keep { return Ok(()); }
+    let cut: i64 = conn.query_row("SELECT rev FROM items WHERE deleted = 1 ORDER BY rev LIMIT 1 OFFSET ?", [count - keep / 2], |r| r.get(0))?;
+    conn.execute("DELETE FROM items WHERE deleted = 1 AND rev <= ?", [cut])?;
+    set_meta(conn, "purged_rev", &cut.to_string())?;
+    Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlaceRow { pub place: String, pub path: String, pub kind: String, pub writable: bool, pub version: Option<String>, pub relisted: Option<String> }
+
+pub fn places(conn: &Connection) -> rusqlite::Result<Vec<PlaceRow>> {
+    let mut stmt = conn.prepare_cached("SELECT place, path, kind, writable, version, relisted FROM places")?;
+    let rows = stmt.query_map([], |r| Ok(PlaceRow { place: r.get(0)?, path: r.get(1)?, kind: r.get(2)?, writable: r.get::<_, i64>(3)? != 0,
+        version: r.get(4)?, relisted: r.get(5)? }))?.collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+pub fn replace_places(conn: &Connection, rows: &[PlaceRow]) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM places", [])?;
+    for p in rows {
+        conn.execute("INSERT INTO places (place, path, kind, writable, version, relisted) VALUES (?, ?, ?, ?, ?, ?)",
+            params![p.place, p.path, p.kind, p.writable as i64, p.version, p.relisted])?;
+    }
+    Ok(())
+}
