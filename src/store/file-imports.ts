@@ -33,7 +33,7 @@ export const FILE_IMPORT_TABLES = `
     state TEXT NOT NULL, reason TEXT, message TEXT, walking INTEGER NOT NULL,
     filesFound INTEGER NOT NULL, bytesFound INTEGER NOT NULL, filesDone INTEGER NOT NULL, bytesDone INTEGER NOT NULL,
     filesSkipped INTEGER NOT NULL, filesFailed INTEGER NOT NULL, foldersFailed INTEGER NOT NULL DEFAULT 0,
-    runAfter INTEGER NOT NULL, claimToken TEXT, claimedUntil INTEGER,
+    runAfter INTEGER NOT NULL, claimToken TEXT, claimedUntil INTEGER, claimedAt INTEGER,
     createdAt INTEGER NOT NULL, updatedAt INTEGER NOT NULL, finishedAt INTEGER
   );
   CREATE INDEX IF NOT EXISTS idx_file_imports_due ON file_imports(state, runAfter);
@@ -208,20 +208,24 @@ export async function countActiveImports(db: SqlDatabase, principal: string): Pr
  */
 export async function claimFileImport(db: SqlDatabase, now: number, leaseMs: number, except: readonly string[] = [], perOrganization = Infinity)
   : Promise<FileImportRow | undefined> {
-  // Whichever has waited longest, of an organization running fewer than `perOrganization` (on any server): a run that
-  // used its time slice comes back due now, behind those already waiting. Two servers claiming at once may let an
-  // organization run one more for a slice: tolerated (the cap is fairness, not a limit anyone is billed by).
-  const busy = Number.isFinite(perOrganization) ? `AND organizationId NOT IN (SELECT organizationId FROM file_imports
+  // Organizations take turns: the one whose last turn is oldest (never: first), then its import waiting longest, of an
+  // organization running fewer than `perOrganization` (on any server). So 40 imports of one organization don't all run
+  // before another's one. Only imports still going are looked at (a few rows; idx_file_imports_due). Two servers
+  // claiming at once may let an organization run one more for a slice: tolerated (fairness, not a billed limit).
+  const busy = Number.isFinite(perOrganization) ? `AND i.organizationId NOT IN (SELECT organizationId FROM file_imports
       WHERE claimedUntil >= ? AND state IN ('queued', 'running', 'paused') GROUP BY organizationId HAVING COUNT(*) >= ?)` : '';
-  const rows = await db.prepare(`SELECT id, state FROM file_imports WHERE state IN ('queued', 'running', 'paused') AND runAfter <= ?
-      AND (claimedUntil IS NULL OR claimedUntil < ?) ${busy} ORDER BY runAfter LIMIT 16`)
+  const rows = await db.prepare(`SELECT i.id, i.state FROM file_imports i
+      LEFT JOIN (SELECT organizationId, MAX(claimedAt) AS lastTurn FROM file_imports WHERE state IN ('queued', 'running', 'paused') GROUP BY organizationId) t
+        ON t.organizationId = i.organizationId
+      WHERE i.state IN ('queued', 'running', 'paused') AND i.runAfter <= ? AND (i.claimedUntil IS NULL OR i.claimedUntil < ?) ${busy}
+      ORDER BY COALESCE(t.lastTurn, 0), i.runAfter, i.createdAt LIMIT 16`)
     .all(now, now, ...(busy ? [now, perOrganization] : [])) as Row[];
   for (const row of rows) {
     const id = String(row.id);
     if (except.includes(id)) continue;
     const token = crypto.randomBytes(9).toString('base64url');
-    const result = await db.prepare(`UPDATE file_imports SET claimToken = ?, claimedUntil = ? WHERE id = ? AND state = ? AND (claimedUntil IS NULL OR claimedUntil < ?)`)
-      .run(token, now + leaseMs, id, String(row.state), now);
+    const result = await db.prepare(`UPDATE file_imports SET claimToken = ?, claimedUntil = ?, claimedAt = ? WHERE id = ? AND state = ? AND (claimedUntil IS NULL OR claimedUntil < ?)`)
+      .run(token, now + leaseMs, now, id, String(row.state), now);
     if (Number(result.changes ?? 0) === 1) return getFileImport(db, id);
   }
   return undefined;

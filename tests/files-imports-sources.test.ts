@@ -9,7 +9,7 @@ import { candidateName, connectionProvider, exportedName, googleUnimportable, sa
 import { importFilesRequest } from '../src/platform/import-files-tool.js';
 import {
   FILE_IMPORT_DOWN, FILE_IMPORT_TABLES, claimFileImport, deletePlaceImportRows, releaseFileImportClaim, insertFileImport, nextImportFolder, nextImportItems, planImportItems, recordImportPage, renewFileImportClaim,
-  seenImport, setFileImportState, settleImportItems,
+  getFileImport, seenImport, setFileImportState, settleImportItems,
 } from '../src/store/file-imports.js';
 import { Store } from '../src/store/db.js';
 
@@ -255,6 +255,25 @@ describe.each(backends)('the imports’ tables ($name)', ({ url }) => {
     await setFileImportState(db, 'a1', { state: 'running', runAfter: 3_000 }, 3_000, first.claimToken);
     await releaseFileImportClaim(db, 'a1', first.claimToken!);
     expect((await claimFileImport(db, 3_000, 60_000, [], 1))!.id).toBe('a2');
+  }, 60_000);
+
+  it('picks organizations in turn, not the oldest import: A queues 3, B queues 1, B runs second', async () => {
+    const store = await Store.create(await own(url));
+    cleanups.push(() => store.close());
+    const db = store.db;
+    const add = (id: string, organizationId: string, at: number) => insertFileImport(db, { id, organizationId, projectId: 'p', principal: 'user:alice', connectionId: 'c',
+      provider: 'google-drive', account: 'Drive', sourceId: 'root', sourceName: 'My Drive', destination: 'My Drive', attachmentId: 'att', inside: 'My Drive' }, at);
+    await add('a1', 'org-a', 1_000); await add('a2', 'org-a', 1_001); await add('a3', 'org-a', 1_002); await add('b1', 'org-b', 1_003);
+    const order: string[] = [];
+    for (let i = 0; i < 4; i++) order.push((await claimFileImport(db, 2_000 + i, 60_000))!.id);
+    expect(order).toEqual(['a1', 'b1', 'a2', 'a3']);
+    // a1 lets go after its slice; org-b's last turn (2,001) is older than org-a's (2,003): b's next import goes before a1 again.
+    const a1 = (await getFileImport(db, 'a1'))!;
+    await add('b2', 'org-b', 1_500);
+    await setFileImportState(db, 'a1', { state: 'running', runAfter: 3_000 }, 3_000, a1.claimToken);
+    await releaseFileImportClaim(db, 'a1', a1.claimToken!);
+    expect((await claimFileImport(db, 3_000, 60_000))!.id).toBe('b2');
+    expect((await claimFileImport(db, 3_001, 60_000))!.id).toBe('a1');
   }, 60_000);
 
   it('goes back (FILE_IMPORT_DOWN), and forgets what it put in a data resource deleted', async () => {
