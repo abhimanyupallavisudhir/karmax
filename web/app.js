@@ -25264,6 +25264,7 @@ function editFilesAddress() {
   suggest();
 }
 
+const FILES_READ_TIMEOUT_MS = 30_000;
 // A place's node, from this tab's cache while fresh, else from the server.
 // Folders and file facts only: bytes come from `/raw`.
 async function filesLoad(pid, filePath, { fresh = false, view = S.filesView } = {}) {
@@ -25271,7 +25272,13 @@ async function filesLoad(pid, filePath, { fresh = false, view = S.filesView } = 
   const key = `${pid}\n${view || ''}\n${filePath}`;
   const cached = state.cache.get(key);
   if (!fresh && cached && Date.now() - cached.at < 30_000) return cached.node;
-  const node = await api(filesApi(pid, filePath, false, false, view));
+  // A listing that never answers ends in its error and Try again, never a "Loading…" for ever
+  // (a cold 100,000-file folder takes ~1–4 s).
+  const late = new AbortController();
+  const timer = setTimeout(() => late.abort(), FILES_READ_TIMEOUT_MS);
+  const node = await api(filesApi(pid, filePath, false, false, view), { signal: late.signal }).catch((error) => {
+    throw late.signal.aborted ? new Error('This folder took too long to load. Try again.') : error;
+  }).finally(() => clearTimeout(timer));
   // A running task's files change under you: never kept.
   if (node.view?.mode === 'live') return node;
   if (state.cache.size >= 300) state.cache.delete(state.cache.keys().next().value);
@@ -25447,6 +25454,7 @@ function drawFilesListing(pid, node, from = null, shows = () => true) {
     href: (where) => filesRoute(pid, where), link: ' data-spa', raw: (where, download) => filesApi(pid, where, true, download),
     from: filesFocusWanted(body, node.path, from), keys: false, emptyRoot: 'This project has no repositories or data yet.', shows, layout, sort: filesSortPref(),
     onSort: (key) => { chooseFilesSort(key); redrawFilesListing(pid, node, key); },
+    onRows: (rows) => { if (S.filesNode === node) paintFilesRows(rows); },
     onPhoto: (name) => openFilesPhotos(pid, node, name).catch((error) => toast(plainError(error.message), true)),
   });
   // A filter typed here stays through a re-draw.
@@ -25463,7 +25471,7 @@ function filesRoveInto(body) {
 function redrawFilesListing(pid, node, focusSort = null) {
   const focused = document.activeElement?.closest?.('#files-body .files-row')?.dataset.name ?? null;
   drawFilesListing(pid, node, focused);
-  wireFilesRows(node);
+  wireFilesRows();
   paintFilesSelection();
   paintOfflineState();
   paintFilesBookmarks();
@@ -25552,15 +25560,23 @@ function filesTargets() {
   if (!node) return [];
   if (node.kind !== 'directory') return node.path ? [{ path: node.path, kind: node.kind }] : [];
   const sel = filesSelection();
+  // A big folder draws only the rows near the screen: what is selected comes from its entries.
+  const view = filesListingView();
+  if (view) {
+    let chosen = sel.dir === node.path && sel.names.size ? view.shown.filter((entry) => sel.names.has(entry.name)) : [];
+    const focused = filesFocusedRow();
+    if (!chosen.length && focused) chosen = [view.shown[Number(focused.dataset.i)]].filter(Boolean);
+    return chosen.map((entry) => ({ path: FV.join(node.path, entry.name), kind: entry.kind, mount: entry.mount || '' }));
+  }
   const rows = [...document.querySelectorAll('#files-body .files-row')];
   let chosen = sel.dir === node.path ? rows.filter((row) => sel.names.has(row.dataset.name)) : [];
   if (!chosen.length) { const focused = document.activeElement?.closest?.('#files-body .files-row'); if (focused) chosen = [focused]; }
   return chosen.map((row) => ({ path: FV.join(node.path, row.dataset.name), kind: row.dataset.kind, mount: row.dataset.mount || '' }));
 }
-// Draw the selection (and what is cut) on the rows.
-function paintFilesSelection() {
+// Draw the selection (and what is cut) on the rows (those drawn, or `rows` just drawn).
+function paintFilesSelection(rows = document.querySelectorAll('#files-body .files-row')) {
   const node = S.filesNode, sel = filesSelection(), clip = filesClip();
-  document.querySelectorAll('#files-body .files-row').forEach((row) => {
+  rows.forEach((row) => {
     const where = FV.join(node?.path || '', row.dataset.name);
     const selected = sel.dir === node?.path && sel.names.has(row.dataset.name);
     row.classList.toggle('selected', selected);
@@ -25577,7 +25593,7 @@ function selectFilesRow(name, { toggle = false, range = false } = {}) {
   const node = S.filesNode, sel = filesSelection();
   if (sel.dir !== node.path) { sel.dir = node.path; sel.names = new Set(); sel.anchor = null; }
   if (range && sel.anchor) {
-    const names = filesRows().map((row) => row.dataset.name);
+    const names = filesShownNames();
     const [a, b] = [names.indexOf(sel.anchor), names.indexOf(name)].sort((x, y) => x - y);
     if (a >= 0 && b >= 0) { if (!toggle) sel.names = new Set(); names.slice(a, b + 1).forEach((n) => sel.names.add(n)); }
   } else if (toggle) { if (sel.names.has(name)) sel.names.delete(name); else sel.names.add(name); sel.anchor = name; }
@@ -25669,7 +25685,7 @@ async function deleteFilesTargets(pid) {
   const node = S.filesNode;
   // The focus goes on to the next row, else the one before.
   if (node.kind === 'directory') {
-    const names = filesRowLinks().map(filesRowName), gone = new Set(targets.map((target) => FV.parts(target.path).pop()));
+    const names = filesShownNames(), gone = new Set(targets.map((target) => FV.parts(target.path).pop()));
     const at = names.map((name, i) => (gone.has(name) ? i : -1)).filter((i) => i >= 0);
     filesFocusAfter(names.slice((at.at(-1) ?? -1) + 1).find((name) => !gone.has(name))
       ?? names.slice(0, at[0] ?? 0).reverse().find((name) => !gone.has(name)), node.path);
@@ -26427,7 +26443,7 @@ function wireFileManager(pid, node) {
   installFileManagerKeys();
   const body = $('#files-body');
   if (node.kind !== 'directory' || !body) return;
-  wireFilesRows(node);
+  wireFilesRows();
   paintFilesSelection();
   // The body's own handlers, once: a re-drawn listing (another sort or view) keeps them.
   if (body.dataset.managed) return;
@@ -26473,8 +26489,8 @@ function wireFileManager(pid, node) {
 }
 
 // Each row's (or tile's) ⋯.
-function wireFilesRows() {
-  document.querySelectorAll('#files-body .files-row').forEach((row) => {
+function wireFilesRows(rows = document.querySelectorAll('#files-body .files-row')) {
+  rows.forEach((row) => {
     if (row.querySelector('.files-more')) return;
     row.insertAdjacentHTML('beforeend', `<button type="button" class="files-more" title="More" aria-label="More for ${esc(row.dataset.name)}" aria-haspopup="menu" tabindex="-1">${FM_ICON.more}</button>`);
   });
@@ -26518,6 +26534,23 @@ function filesListing() {
 // The rows that show (a filter hides the rest), as links, in order.
 function filesRows() { return [...($('#files-body')?.querySelectorAll('.files-row:not([hidden])') || [])]; }
 function filesRowLinks() { return filesRows().map((row) => row.querySelector('.files-link')); }
+// The folder's listing (web/file-view.js listingOf): every entry shown, in
+// order, though a big folder draws only the rows near the screen. null for a
+// list drawn otherwise (Trash), which the rows themselves describe.
+function filesListingView() { return FV.listingOf($('#files-body')); }
+function filesShownNames() {
+  const view = filesListingView();
+  return view ? view.shown.map((entry) => entry.name) : filesRows().map((row) => row.dataset.name);
+}
+// The first row's link (drawn for it if need be).
+function filesFirstLink() { const view = filesListingView(); return view ? view.reveal(0) : filesRowLinks()[0]; }
+// Rows a big folder just drew: the selection, a ⋯, the bookmark and offline marks.
+function paintFilesRows(rows) {
+  wireFilesRows(rows);
+  paintFilesSelection(rows);
+  paintOfflineRows(rows);
+  paintFilesBookmarkRows(rows);
+}
 // Tiles (Grid or Photos): what the listing was drawn as.
 function filesTiled() { const layout = $('#files-body')?.dataset.layout; return layout === 'grid' || layout === 'photos'; }
 function filesFocusedRow() { return document.activeElement?.closest?.('#files-body .files-row') || null; }
@@ -26533,15 +26566,21 @@ function filesFocusLink(link) {
   link.focus({ focusVisible: true });
   link.scrollIntoView?.({ block: 'nearest' });
 }
-function filesFocusName(name) { filesFocusLink(filesRowLinks().find((link) => filesRowName(link) === name)); }
+function filesFocusName(name) {
+  const view = filesListingView();
+  if (view) return filesFocusLink(view.reveal(view.indexOf(name)));
+  filesFocusLink(filesRowLinks().find((link) => filesRowName(link) === name));
+}
 function filesHasSelection() { const sel = filesSelection(); return !!S.filesNode && sel.dir === S.filesNode.path && sel.names.size > 0; }
 
 // Move the focus (`dir`: see FV.moveTarget); with Shift, the selection follows from its anchor.
 function filesMove(dir, extend = false) {
   const from = filesFocusedRow();
-  const target = filesNearMove(from, dir) || (() => {
+  const view = filesListingView(), page = Math.max(200, innerHeight * 0.85);
+  // A folder's listing knows its layout: the move is arithmetic, then that row is drawn.
+  const target = view ? view.reveal(view.move(from ? Number(from.dataset.i) : -1, dir, page)) : filesNearMove(from, dir) || (() => {
     const links = filesRowLinks();
-    return FV.moveTarget(links, links.findIndex((link) => link === document.activeElement), dir, filesTiled(), Math.max(200, innerHeight * 0.85));
+    return FV.moveTarget(links, links.findIndex((link) => link === document.activeElement), dir, filesTiled(), page);
   })();
   if (!target) return;
   if (extend && S.filesNode?.kind === 'directory') {
@@ -26624,9 +26663,15 @@ function filesTypeName(query) {
   filesKeyState.jump = query ? { place: filesFocusPlace(), name: query } : null;
   let at = 0;
   if (query) {
-    const rows = filesRows();
-    at = typeAheadPick(rows.map(filesRowLabel), query);
-    if (at >= 0) filesFocusLink(rows[at].querySelector('.files-link'));
+    const view = filesListingView();
+    if (view) {
+      at = typeAheadPick(view.names(), query);
+      if (at >= 0) filesFocusLink(view.reveal(at));
+    } else {
+      const rows = filesRows();
+      at = typeAheadPick(rows.map(filesRowLabel), query);
+      if (at >= 0) filesFocusLink(rows[at].querySelector('.files-link'));
+    }
   }
   // The chip changes after the move: changed before it, the move's scroll would lay out a huge folder again.
   showFilesJump();
@@ -26732,12 +26777,14 @@ async function filesStepFile(delta) {
 // Space or Esc closes it onto the file shown last.
 const FILES_PREVIEW_TEXT_BYTES = 2 * 1024 * 1024;
 async function openFilesPreview(pid, node, name) {
-  const rows = filesRowLinks().map((link) => link.closest('.files-row')).filter((row) => row.dataset.kind === 'file');
-  const at = rows.findIndex((row) => row.dataset.name === name);
+  const view = filesListingView();
+  const files = view ? view.shown.filter((entry) => entry.kind === 'file').map((entry) => entry.name)
+    : filesRowLinks().map((link) => link.closest('.files-row')).filter((row) => row.dataset.kind === 'file').map((row) => row.dataset.name);
+  const at = files.indexOf(name);
   if (at < 0) return;
   const sizes = new Map((node.entries || []).map((entry) => [entry.name, entry.size]));
   const load = async (i) => {
-    const entry = { name: rows[i].dataset.name, kind: 'file', size: sizes.get(rows[i].dataset.name) };
+    const entry = { name: files[i], kind: 'file', size: sizes.get(files[i]) };
     const where = FV.join(node.path, entry.name);
     const url = filesApi(pid, where, true);
     const item = { name: entry.name, path: filesShownPath(pid, where), url, links: viewerLinkHtml(filesRoute(pid, where), ICON.files, 'Show in Files', filesShownPath(pid, where)) };
@@ -26754,7 +26801,7 @@ async function openFilesPreview(pid, node, name) {
   };
   const first = await load(at);
   return showArtifactViewer({ ...first, spaceCloses: true, onClose: (shown) => filesFocusName(shown.name),
-    ...(rows.length > 1 ? { gallery: { order: rows.map((_, i) => i), at, load } } : {}) });
+    ...(files.length > 1 ? { gallery: { order: files.map((_, i) => i), at, load } } : {}) });
 }
 
 // `/`: the folder's rows narrowed to the names holding what is typed.
@@ -26775,7 +26822,7 @@ function openFilesFilter({ focus = true } = {}) {
     input.addEventListener('input', () => { filesKeyState.filter = { place: filesFocusPlace(), query: input.value }; filesFind(input.value); });
     input.addEventListener('keydown', (event) => {
       if (event.key === 'Escape') { event.preventDefault(); closeFilesFilter(); }
-      else if (event.key === 'ArrowDown' || event.key === 'Enter') { event.preventDefault(); filesFocusLink(filesRowLinks()[0]); }
+      else if (event.key === 'ArrowDown' || event.key === 'Enter') { event.preventDefault(); filesFocusLink(filesFirstLink()); }
     });
     box.querySelector('#files-filter-close').addEventListener('click', () => closeFilesFilter());
   }
@@ -26787,12 +26834,33 @@ function closeFilesFilter() {
   filesKeyState.filter = null;
   $('#files-filter')?.remove();
   filesFind('');
+  const view = filesListingView();
+  if (view) {
+    const at = [had, filesKeyState.focus.get(filesFocusPlace())].map((name) => (name == null ? -1 : view.indexOf(name))).find((i) => i >= 0);
+    return filesFocusLink(view.reveal(at ?? 0));
+  }
   const links = filesRowLinks();
   filesFocusLink(links.find((link) => filesRowName(link) === had) || links.find((link) => filesRowName(link) === filesKeyState.focus.get(filesFocusPlace())) || links[0]);
 }
 // Show the rows whose names hold `query` (case aside); a day of Photos with none goes too.
 function filesFind(query) {
   const q = String(query || '').trim().toLowerCase();
+  // A folder's listing narrows its entries and draws those near the screen.
+  const view = filesListingView();
+  if (view) {
+    const shown = view.filter(q);
+    // What a filter hides is not selected: a Delete acts only on what shows.
+    const sel = filesSelection();
+    if (q && sel.names.size) {
+      const before = sel.names.size;
+      for (const name of [...sel.names]) if (view.indexOf(name) < 0) sel.names.delete(name);
+      if (sel.names.size !== before) paintFilesSelection();
+    }
+    const count = $('#files-filter-count');
+    if (count) count.textContent = q ? `${shown} of ${view.all.length}` : '';
+    if (!filesKeyState.roving?.isConnected) filesRove(filesRows()[0]?.querySelector('.files-link'));
+    return shown;
+  }
   const rows = [...document.querySelectorAll('#files-body .files-row')];
   let shown = 0;
   for (const row of rows) {
@@ -26833,7 +26901,7 @@ function jumpToFilesArtifacts() {
 function selectAllFiles() {
   const sel = filesSelection();
   sel.dir = S.filesNode.path;
-  sel.names = new Set(filesRowLinks().map(filesRowName));
+  sel.names = new Set(filesShownNames());
   paintFilesSelection();
 }
 function openFilesRowMenu() {
@@ -27491,17 +27559,23 @@ function filesBookmarkButtonHtml(node) {
   return `<button type="button" class="btn sm icon files-bookmark${node.bookmarked ? ' active' : ''}" id="files-bookmark" data-shortcut="files.bookmark" aria-pressed="${!!node.bookmarked}"
     title="${esc(node.mayBookmark ? commandHint(`${label} (everyone in the project sees it)`, 'files.bookmark') : 'Bookmarked')}" aria-label="${esc(label)}"${node.mayBookmark ? '' : ' disabled'}>${ICON.bookmark}</button>`;
 }
-// The marks: bookmarked rows, and the bar's button for what is open.
-function paintFilesBookmarks() {
+// Bookmarked rows: those drawn (or `rows` just drawn).
+function paintFilesBookmarkRows(rows = document.querySelectorAll('#files-body .files-row')) {
   const node = S.filesNode;
   if (!node || !isFilesTab()) return;
   const marked = new Set(filesShownView() ? [] : node.bookmarkedEntries || []);
-  document.querySelectorAll('#files-body .files-row').forEach((row) => {
+  rows.forEach((row) => {
     const has = marked.has(row.dataset.name);
     const mark = row.querySelector('.bookmark-mark');
     if (has && !mark) row.querySelector('.files-link')?.insertAdjacentHTML('beforeend', `<span class="bookmark-mark" title="Bookmarked" role="img" aria-label="Bookmarked">${ICON.bookmark}</span>`);
     if (!has) mark?.remove();
   });
+}
+// The marks: bookmarked rows, and the bar's button for what is open.
+function paintFilesBookmarks() {
+  const node = S.filesNode;
+  if (!node || !isFilesTab()) return;
+  paintFilesBookmarkRows();
   const button = $('#files-bookmark');
   const html = filesBookmarkButtonHtml(node);
   if (button) { if (html) button.outerHTML = html; else button.remove(); }
@@ -27601,6 +27675,21 @@ function offlineMarkHtml(pin) {
 // Views that can be kept: the default and branches (a task's world is ephemeral).
 function offlineViewable(view = S.filesView || '') { return !view || view.startsWith('branch:'); }
 
+// Kept rows (and edits waiting) among those drawn, or `rows` just drawn.
+function paintOfflineRows(rows = document.querySelectorAll('#files-body .files-row')) {
+  const engine = offlineFiles(), page = $('#files-page');
+  if (!engine || !page || !(isFilesTab() || S.tab === 'offline') || page.dataset.view === 'offline') return;
+  const pid = page.dataset.project, view = page.dataset.view || '', here = page.dataset.path || '';
+  if (!pid || !offlineViewable(view)) return;
+  rows.forEach((row) => {
+    row.querySelectorAll('.offline-mark, .offline-edit-chip').forEach((old) => old.remove());
+    const at = FV.join(here, row.dataset.name);
+    const held = engine.covering(pid, view, at);
+    if (held?.exact) row.querySelector('.files-link')?.insertAdjacentHTML('beforeend', offlineMarkHtml(held.pin));
+    const edit = engine.editFor(pid, view, at);
+    if (edit) row.querySelector('.files-link')?.insertAdjacentHTML('beforeend', offlineEditChipHtml(edit));
+  });
+}
 // The marks on the Files page: pinned rows, and the place itself when a pin holds it.
 function paintOfflineState() {
   const engine = offlineFiles();
@@ -27610,14 +27699,7 @@ function paintOfflineState() {
   if (page.dataset.view === 'offline') return paintOfflineView();
   const pid = page.dataset.project, view = page.dataset.view || '', here = page.dataset.path || '';
   if (!pid || !offlineViewable(view)) return;
-  document.querySelectorAll('#files-body .files-row').forEach((row) => {
-    row.querySelectorAll('.offline-mark, .offline-edit-chip').forEach((old) => old.remove());
-    const at = FV.join(here, row.dataset.name);
-    const held = engine.covering(pid, view, at);
-    if (held?.exact) row.querySelector('.files-link')?.insertAdjacentHTML('beforeend', offlineMarkHtml(held.pin));
-    const edit = engine.editFor(pid, view, at);
-    if (edit) row.querySelector('.files-link')?.insertAdjacentHTML('beforeend', offlineEditChipHtml(edit));
-  });
+  paintOfflineRows();
   const source = $('#files-source');
   source?.querySelector('.offline-mark')?.remove();
   const held = engine.covering(pid, view, here);
@@ -27875,16 +27957,20 @@ async function paintOfflineView({ shell = $('#files-page')?.dataset.scope === 'o
     ? '<button type="button" class="btn sm" id="offline-show" title="Open the newer version">Show on tavya</button>' : ''}</div>`;
   if (node.kind === 'directory') {
     body.innerHTML = `${status}<div id="offline-listing"></div>`;
-    FV.render(body.querySelector('#offline-listing'), { ...node, path: at.sub }, { href: () => '#', raw: () => '', emptyRoot: 'Empty folder', shows: () => true });
-    body.querySelectorAll('#offline-listing .files-row').forEach((row) => {
+    // Rows as they are drawn (a big folder draws those near the screen) get their edit chips; one click handler opens any.
+    const chips = (rows) => rows.forEach((row) => {
       const edit = engine.editFor(pin.projectId, pin.view, FV.join(pin.path, FV.join(at.sub, row.dataset.name)));
       if (edit) row.querySelector('.files-link')?.insertAdjacentHTML('beforeend', offlineEditChipHtml(edit));
     });
-    body.querySelectorAll('.files-link').forEach((link) => link.addEventListener('click', (event) => {
+    const listing = body.querySelector('#offline-listing');
+    FV.render(listing, { ...node, path: at.sub }, { href: () => '#', raw: () => '', emptyRoot: 'Empty folder', shows: () => true, onRows: chips });
+    chips([...listing.querySelectorAll('.files-row')]);
+    listing.addEventListener('click', (event) => {
+      const link = event.target.closest('.files-link');
+      if (!link) return;
       event.preventDefault();
       offlineGo(pin.id, FV.join(at.sub, link.closest('.files-row').dataset.name));
-    }));
-    wireOfflineListKeys(body);
+    });
     return;
   }
   await showOfflineFile(body, pin, node, status, at.pin);

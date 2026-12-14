@@ -229,3 +229,13 @@ deleted folder of 10,000 files restored through the real API ([files-versions-tr
 medians of 7 with every plan; the tree merged with B1b). PostgreSQL: Versions' first page 3.6 ms (every page of the file
 40 ms); Trash's first page 1.9 ms, 100 pages deep 1.4 ms, after 10,000 deleted forever 22 ms; Delete forever of 1,000 items 24 ms;
 Empty trash 1.6 ms; restoring the 10,000-file folder 0.24 s (data) and 1.5 s (Git). Wiki `features/project-files` § Versions and Trash, `planned/files-drive` § C1 measured.
+
+## Files: a folder of 100,000 files (benchmarks/files-big-folder.ts)
+
+A real gateway, a restic data folder of N dated files (photos, videos, documents over a year), opened in the
+shipped console in headless Chromium (1280×820): the server's listing (cold, warm, bytes raw and gzip), JSON.parse,
+click → first rows, a fast scroll's frames, memory, keys (↓, Page Down, End, Home, Shift+↓, a typed name), ⌘A and a
+sort change, in List, Grid and Photos. Wiki `features/project-files` § Big folders (task #1446, C6 of `planned/files-drive`).
+
+- [files-big-folder-before-2026-12-14.json](files-big-folder-before-2026-12-14.json) — every row drawn (the base); 100k crashed the page (out of memory), its log: [files-big-folder-before-2026-12-14-8gb.txt](files-big-folder-before-2026-12-14-8gb.txt).
+- [files-big-folder-after-2026-12-14.json](files-big-folder-after-2026-12-14.json) — only the rows near the screen drawn.

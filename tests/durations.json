@@ -343,6 +343,7 @@
   "tests/files-resumable-uploads.test.ts": 75,
   "tests/files-versions.browser.test.ts": 19,
   "tests/files-versions.test.ts": 45,
+  "tests/files-big-folder.browser.test.ts": 30.5,
   "tests/files-views.browser.test.ts": 84.2,
   "tests/fill-origin.browser.test.ts": 3.9,
   "tests/fly-world.test.ts": 83,
