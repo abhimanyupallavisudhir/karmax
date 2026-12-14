@@ -28,9 +28,11 @@
  * or `%` can make GitHub serve a route other than the one decided.
  *
  * Anything else is refused with the route named. Every refusal names the
- * capability for `request_permission`. Every call is a task event
- * (`github.api`); every write is also an audit row with its refs' old and new
- * commits where it moves one.
+ * capability for `request_permission`. Every call, a refused one too, is a
+ * task event (`github.api`); every write is also an audit row with its refs'
+ * old and new commits where it moves one. Answers never carry GitHub's own
+ * credentials (`withoutCredentials`: a private repository's
+ * `temp_clone_token`, a raw download URL's `token=`).
  */
 import type { Repository } from '../domain/types.js';
 import { refBytes } from '../gateway/github-git-gateway.js';
@@ -102,7 +104,21 @@ export class GithubRest {
     const caller = await this.deps.access.callerFor(token);
     if (!caller) throw new GithubToolError(401, 'tavya did not accept this token');
     const method = String(input.method ?? 'GET').toUpperCase();
-    const { path, search } = canonicalPath(String(input.path ?? ''));
+    const written = String(input.path ?? '');
+    const seen: { repository?: Repository } = {};
+    try {
+      return await this.decidedCall(caller, method, written, input.body, seen);
+    } catch (error) {
+      // A refusal (or a failure) is a call too: recorded, then answered.
+      await this.recordFailure(caller, method, written, seen.repository, error);
+      throw error;
+    }
+  }
+
+  private async decidedCall(caller: Caller, method: string, written: string, body: unknown, seen: { repository?: Repository }):
+    Promise<{ status: number; body: unknown }> {
+    const input = { body };
+    const { path, search } = canonicalPath(written);
     if (!this.deps.app) throw new GithubToolError(503, 'this installation has no GitHub App');
     const created = /^\/(?:orgs\/([A-Za-z0-9-]+)|user)\/repos$/.exec(path);
     if (method === 'POST' && created) return this.createRepository(caller, created[1], input.body);
@@ -113,11 +129,12 @@ export class GithubRest {
     const [, owner, name] = route.path.exec(path)! as unknown as [string, string, string];
     const repository = await this.deps.access.repository(caller, owner, name);
     if (!repository) throw new GithubToolError(404, notReachable(`${owner}/${name}`));
+    seen.repository = repository;
     const reach = await this.deps.access.reach(caller, repository);
     const moved = await this.decide(caller, reach, repository, route.kind, method, path, input.body);
     const answer = await this.deps.app.repositoryCall(repository, method, `${path}${search}`, input.body);
     await this.record(caller, repository, method, path, answer.status, route.kind !== 'read' || method !== 'GET' ? moved : undefined, route.kind);
-    return { status: answer.status, body: trimmed(answer.body) };
+    return { status: answer.status, body: trimmed(withoutCredentials(answer.body)) };
   }
 
   /** The default branch GitHub reports, for a repository tavya has none recorded for; undefined when it cannot say. */
@@ -262,6 +279,17 @@ export class GithubRest {
     contentType?: string; body: NodeJS.ReadableStream }): Promise<{ status: number; body: unknown }> {
     const caller = await this.deps.access.callerFor(token);
     if (!caller) throw new GithubToolError(401, 'tavya did not accept this token');
+    const seen: { repository?: Repository } = {};
+    try {
+      return await this.decidedUpload(caller, input, seen);
+    } catch (error) {
+      await this.recordFailure(caller, 'POST', `/repos/${input.repository}/releases/${input.release}/assets?name=${input.name}`, seen.repository, error);
+      throw error;
+    }
+  }
+
+  private async decidedUpload(caller: Caller, input: { repository: string; release: number; name: string; label?: string; size: number;
+    contentType?: string; body: NodeJS.ReadableStream }, seen: { repository?: Repository }): Promise<{ status: number; body: unknown }> {
     if (!this.deps.app) throw new GithubToolError(503, 'this installation has no GitHub App');
     const [owner, name] = String(input.repository ?? '').split('/');
     if (!owner || !name) throw new GithubToolError(400, 'repository is <owner>/<name>');
@@ -271,6 +299,7 @@ export class GithubRest {
     if (input.size > MAX_RELEASE_ASSET_BYTES) throw new GithubToolError(413, 'GitHub takes release assets of at most 2 GiB');
     const repository = await this.deps.access.repository(caller, owner, name);
     if (!repository) throw new GithubToolError(404, notReachable(`${owner}/${name}`));
+    seen.repository = repository;
     const reach = await this.deps.access.reach(caller, repository);
     if (!reach.write) throw new GithubToolError(403, askFor('Publishing releases of', reach.slug, 'write'));
     if (!await this.deps.access.allows(caller, 'github:releases:write'))
@@ -279,7 +308,27 @@ export class GithubRest {
       input.contentType || 'application/octet-stream');
     await this.record(caller, repository, 'POST', `/repos/${reach.slug}/releases/${input.release}/assets?name=${input.name}`, answer.status, [], 'releases',
       { bytes: input.size });
-    return { status: answer.status, body: trimmed(answer.body) };
+    return { status: answer.status, body: trimmed(withoutCredentials(answer.body)) };
+  }
+
+  /** A call tavya refused (or that failed before GitHub answered): an event, and an audit row for a write. */
+  private async recordFailure(caller: Caller, method: string, written: string, repository: Repository | undefined, error: unknown): Promise<void> {
+    const status = error instanceof GithubToolError ? error.status : 502;
+    const reason = (error instanceof Error ? error.message : String(error)).slice(0, 500);
+    const named = /^\/repos\/([^/?#]+)\/([^/?#]+)/.exec(written);
+    const payload = { repository: repository ? `${repository.owner}/${repository.name}` : named ? `${named[1]}/${named[2]}` : undefined,
+      ...(repository ? { repositoryId: repository.id } : {}), method, path: written.slice(0, 500), status,
+      [error instanceof GithubToolError ? 'refused' : 'error']: reason };
+    try {
+      if (method !== 'GET') await this.deps.store.appendAudit({ principalId: caller.taskId ? `task:${caller.taskId}` : caller.record.principal,
+        action: error instanceof GithubToolError ? 'github.api-refused' : 'github.api-failed',
+        scopeKey: repository ? `repository:${repository.id}` : `organization:${caller.organizationId}`,
+        detail: { ...payload, ...(caller.taskId ? { taskId: caller.taskId } : {}), principal: caller.record.principal } });
+      if (!caller.taskId) return;
+      const event = { taskId: caller.taskId, type: 'github.api', ts: Date.now(), payload };
+      const seq = await this.deps.store.appendEvent(event);
+      this.deps.emit?.({ ...event, seq });
+    } catch { /* the refusal is still answered */ }
   }
 
   private async record(caller: Caller, repository: Repository, method: string, path: string, status: number,
@@ -320,6 +369,30 @@ export function canonicalPath(raw: string): { path: string; search: string } {
   try { url = new URL(text, API_ORIGIN); } catch { throw refused(); }
   if (url.origin !== API_ORIGIN || url.pathname.replace(/(.)\/$/, '$1') !== path) throw refused();
   return { path, search: url.search };
+}
+
+/** Fields of GitHub's answers that are credentials: a private repository's `temp_clone_token` clones it. */
+const CREDENTIAL_FIELDS = new Set(['temp_clone_token', 'token']);
+/** GitHub's token formats, wherever they appear in a string. */
+const GITHUB_TOKEN = /\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})/g;
+/** A signed URL's credential (raw.githubusercontent.com's `?token=` on a private file's download_url). */
+const URL_TOKEN = /([?&])token=[^&#\s"]*&?/g;
+const WITHHELD = 'withheld-by-tavya';
+
+/**
+ * GitHub's answer without the credentials it carries: no GitHub token reaches
+ * a world (wiki features/github-tool). Fields named as credentials are
+ * dropped; a token-shaped string, or a URL's `token=`, is replaced.
+ */
+export function withoutCredentials(value: unknown): unknown {
+  if (typeof value === 'string') {
+    const unsigned = value.includes('token=') && /^https?:\/\//.test(value) ? value.replace(URL_TOKEN, '$1').replace(/[?&]$/, '') : value;
+    return unsigned.replace(GITHUB_TOKEN, WITHHELD);
+  }
+  if (Array.isArray(value)) return value.map(withoutCredentials);
+  if (value && typeof value === 'object')
+    return Object.fromEntries(Object.entries(value).filter(([key]) => !CREDENTIAL_FIELDS.has(key)).map(([key, each]) => [key, withoutCredentials(each)]));
+  return value;
 }
 
 /** An answer an agent can read: long lists and bodies cut, saying so. */
