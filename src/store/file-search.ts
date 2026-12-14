@@ -4,7 +4,7 @@ import { FILE_ACTIVITY_ROWS_MAX, pathHash } from '../domain/file-activity.js';
 import type { FileActivityChange } from '../domain/types.js';
 import {
   MATCH_TIERS, SNIPPET_CLOSE, SNIPPET_OPEN, contentSource, contentWords, likeEscape, nameKeyOf, nameOf, organizationToken, parentOf,
-  pathKeyOf, prefixRange, subtreeRange, TEXT_KEPT_MAX, textIndexable, within, type MatchTier,
+  pathKeyOf, prefixRange, subtreeRange, TEXT_KEPT_MAX, within, type MatchTier,
 } from '../domain/file-search.js';
 
 /**
