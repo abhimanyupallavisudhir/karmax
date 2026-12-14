@@ -4,7 +4,7 @@ import { storeBackends } from './helpers/store-backends.js';
 import { insertFileActivity } from '../src/store/file-activity.js';
 import {
   CANDIDATES_MAX, SCAN_MAX, FILE_SEARCH_DOWN, Folders, applyChanges, explainSearch, countPlace, dueTextJobs, indexedPlace, migrateFileSearch, notePlace,
-  putEntries, putFileText, putFolderListing, searchIndex, sweepGone, trigramsOn, updatePlace, type IndexHit, type SearchArea, type SearchCursor,
+  putEntries, putFileText, putFolderListing, searchIndex, sharedTrigrams, sweepGone, trigramsOn, updatePlace, type IndexHit, type SearchArea, type SearchCursor,
 } from '../src/store/file-search.js';
 import { normalQuery, snippetParts, textIndexable, textOf, tierOf, subtreeRange, prefixRange, comparePaths } from '../src/domain/file-search.js';
 import type { FileActivityChange } from '../src/domain/types.js';
@@ -265,6 +265,35 @@ describe.each(storeBackends)('file search store ($name)', ({ name, open }) => {
     await store.close();
   });
 
+  it('reads FTS5\'s index once for a search of many projects, each project then only its own rows of it', async () => {
+    // Measured: an organization of 51 projects took 3.4 s on SQLite, each small project reading its 20,000 names through.
+    const store = await open();
+    const projects = [await project(store, 'A'), await project(store, 'B'), await project(store, 'C')];
+    for (const [n, { projectId }] of projects.entries()) {
+      const folder = await new Folders(store.db, projectId, 'resource_data').ensure(`reports/${n}`);
+      await putEntries(store.db, projectId, folder, Array.from({ length: 30 }, (_, i) => ({ name: n === 2 ? `photo_${i}.jpg` : `q${i}-report.md`, kind: 'file' as const, modified: 1_000 + i })));
+    }
+    const shared = sharedTrigrams(store.db);
+    const each = async (query: string, withShared: boolean) => Promise.all(projects.map(async ({ projectId }) => paths((await searchIndex(store.db, {
+      projectId, organizationId: 'org_personal', areas: [{ place: 'resource_data', folder: '' }], query: normalQuery(query), limit: 50,
+      ...(withShared && shared ? { shared } : {}) })).hits)));
+    // The same answers either way: by name (substring) and by path.
+    for (const query of ['eport.md', 'reports/1', 'zebra']) expect(await each(query, true)).toEqual(await each(query, false));
+    expect((await each('eport.md', true)).map((found) => found.length)).toEqual([30, 30, 0]);
+    if (store.db.dialect === 'sqlite') {
+      expect(shared).toBeDefined();
+      const byProject = await shared!.rows('file_index_entries', 'eport.md');
+      expect([...byProject!.keys()].sort()).toEqual([projects[0]!.projectId, projects[1]!.projectId].sort());
+      // A project reads only the rows the one read found for it, never its names through.
+      const plan = await explainSearch(store.db, projects[2]!.projectId, 'eport.md', 'candidates', shared);
+      expect(plan).toContain('json_each');
+      expect(plan).not.toMatch(/SCAN e\b/);
+    } else {
+      expect(shared).toBeUndefined();
+    }
+    await store.close();
+  });
+
   it('keeps long and odd paths, and a folder walk replaces what was there', async () => {
     const store = await open();
     const { projectId } = await project(store);
@@ -302,5 +331,21 @@ describe.each(storeBackends)('file search store ($name)', ({ name, open }) => {
     expect((await find(store, projectId, 'guide', { contents: true, organizationId })).hits.map((hit) => hit.tier)).toEqual(['prefix', 'substring']);
     expect((await find(store, projectId, 'quantum', { organizationId })).hits).toEqual([]);
     await store.close();
+  });
+});
+
+describe('the indexer\'s walk rate', () => {
+  it('binds below what a walk reaches unthrottled, and holds a walk to it', async () => {
+    const { DEFAULT_INDEX_RATE, FilesIndexer } = await import('../src/platform/files-search.js');
+    // The default must be a limit a walk meets, else a backfill takes the database's whole share (the measured rates).
+    const fs = await import('node:fs');
+    const results = fs.readdirSync('benchmarks/results').filter((name) => /^files-search-backfill-.*\.json$/.test(name)).sort();
+    const measured = JSON.parse(fs.readFileSync(`benchmarks/results/${results.at(-1)}`, 'utf8'));
+    expect(DEFAULT_INDEX_RATE).toBeLessThan(Math.min(measured.postgres.filesPerSecond, measured.sqlite.filesPerSecond));
+    // 120 rows at 50 a second: the third 50 waits for the next second.
+    const indexer = new FilesIndexer({ rate: 50 } as any) as unknown as { pace(written: number): Promise<void> };
+    const started = Date.now();
+    for (let i = 0; i < 3; i++) await indexer.pace(40);
+    expect(Date.now() - started).toBeGreaterThanOrEqual(900);
   });
 });

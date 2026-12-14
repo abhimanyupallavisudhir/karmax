@@ -5,7 +5,7 @@
  * indexer runs it, stopped half way and resumed by a new indexer (a restart),
  * then a catch-up to snapshot `b` (8,000 files changed) from its tree diff.
  * PostgreSQL and SQLite; the walk unthrottled (its rate) and, for the record,
- * what the default throttle (KARMAX_FILE_INDEX_RATE, 25,000/s) makes of it.
+ * what the default throttle (KARMAX_FILE_INDEX_RATE, DEFAULT_INDEX_RATE) makes of it.
  *
  * The corpus is built and adopted by bench-files-drive-writer.ts --build-only:
  *   npx tsx scripts/bench-files-drive-writer.ts --dir /data/bench --bytes 0.001 --build-only
@@ -22,7 +22,7 @@ import { Vault } from '../src/autonomy/vault.js';
 import { CredentialBroker } from '../src/autonomy/broker.js';
 import { WorldRegistry } from '../src/world/registry.js';
 import { ObjectSnapshotEngine, ProjectResourceService } from '../src/world/resources.js';
-import { FilesIndexer } from '../src/platform/files-search.js';
+import { DEFAULT_INDEX_RATE, FilesIndexer } from '../src/platform/files-search.js';
 import { countPlace, indexedPlace, notePlace, updatePlace } from '../src/store/file-search.js';
 import type { Corpus } from '../scripts/files-drive-corpus.js';
 
@@ -83,7 +83,7 @@ async function run(name: string, store: Store, cleanup: () => Promise<void>) {
   await cleanup();
   return { files: counted.files, folders: counted.folders, seconds: Math.round(seconds * 10) / 10, filesPerSecond: Math.round(counted.files / seconds), slices,
     resumedAfter: resumedAt, idempotent: counted.files === corpus.files, catchUpSeconds: Math.round(catchUp * 100) / 100, readyAfterCatchUp: after?.state === 'ready',
-    throttledEstimateSeconds: Math.round((counted.files + counted.folders) / 25_000) };
+    throttledEstimateSeconds: Math.round((counted.files + counted.folders) / DEFAULT_INDEX_RATE) };
 }
 
 const results: Record<string, unknown> = { date: new Date().toISOString(), host: `${os.cpus().length} vCPU, ${Math.round(os.totalmem() / 2 ** 30)} GB`,

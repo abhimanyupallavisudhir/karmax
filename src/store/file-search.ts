@@ -708,7 +708,7 @@ const beyond = (hit: Pick<IndexHit, 'modified' | 'id'>, cursor: SearchCursor | u
  * the page — the dense case is the one where that walk is short.
  */
 export async function searchIndex(db: SqlDatabase, input: { projectId: string; organizationId: string; areas: readonly SearchArea[]; query: string;
-  limit: number; after?: SearchCursor; contents?: boolean; contentAreas?: readonly SearchArea[] }): Promise<SearchPage> {
+  limit: number; after?: SearchCursor; contents?: boolean; contentAreas?: readonly SearchArea[]; shared?: SharedTrigrams }): Promise<SearchPage> {
   const limit = Math.max(1, Math.min(200, Math.floor(input.limit)));
   const query = input.query;
   if (!query || !input.areas.length) return { hits: [] };
@@ -741,7 +741,7 @@ export async function searchIndex(db: SqlDatabase, input: { projectId: string; o
 
 interface TierPage { hits: IndexHit[]; partial?: boolean; more?: boolean }
 
-async function nameTier(db: SqlDatabase, input: { projectId: string; areas: readonly SearchArea[]; query: string }, tier: Exclude<MatchTier, 'content'>, want: number,
+async function nameTier(db: SqlDatabase, input: { projectId: string; areas: readonly SearchArea[]; query: string; shared?: SharedTrigrams }, tier: Exclude<MatchTier, 'content'>, want: number,
   after: SearchCursor | undefined): Promise<TierPage> {
   const { projectId, areas, query } = input;
   const head = query.lastIndexOf('/') > 0 ? query.slice(0, query.lastIndexOf('/')) : query;
@@ -764,7 +764,7 @@ async function nameTier(db: SqlDatabase, input: { projectId: string; areas: read
   const folders = await folderHits();
   const sorted = (rows: IndexHit[]) => rows.filter(keep).sort(newestFirst);
   if (indexed) {
-    const candidates = await entryCandidates(db, projectId, tier === 'path' ? head : query, tier, condition, entryAreas, cursorSql, cursorParams);
+    const candidates = await entryCandidates(db, projectId, tier === 'path' ? head : query, tier, condition, entryAreas, cursorSql, cursorParams, input.shared);
     if (candidates.length <= CANDIDATES_MAX) return { hits: sorted([...folders, ...candidates.map((row) => entryHit(row, projectId, tier))]).slice(0, want) };
   }
   // Too many to sort (or no index for so short a query): the project's files newest first, a window at a time.
@@ -775,14 +775,23 @@ async function nameTier(db: SqlDatabase, input: { projectId: string; areas: read
 
 /** A tier's entries read by index, unordered, at most one more than are sorted. */
 async function entryCandidates(db: SqlDatabase, projectId: string, indexedText: string, tier: Exclude<MatchTier, 'content'>, condition: Clause, areas: Clause,
-  cursorSql: string, cursorParams: unknown[]): Promise<Row[]> {
-  const query = await candidateQuery(db, projectId, indexedText, tier, { sql: `${condition.sql} AND ${areas.sql}${cursorSql}`, params: [...condition.params, ...areas.params, ...cursorParams] });
+  cursorSql: string, cursorParams: unknown[], shared?: SharedTrigrams): Promise<Row[]> {
+  const query = await candidateQuery(db, projectId, indexedText, tier, { sql: `${condition.sql} AND ${areas.sql}${cursorSql}`, params: [...condition.params, ...areas.params, ...cursorParams] }, shared);
   return await db.prepare(query.sql).all(...query.params) as Row[];
 }
 
-async function candidateQuery(db: SqlDatabase, projectId: string, indexedText: string, tier: Exclude<MatchTier, 'content'>, clause: Clause): Promise<Clause> {
+async function candidateQuery(db: SqlDatabase, projectId: string, indexedText: string, tier: Exclude<MatchTier, 'content'>, clause: Clause,
+  shared?: SharedTrigrams): Promise<Clause> {
   const base = `SELECT ${ENTRY_COLUMNS} FROM file_index_entries e JOIN file_index_folders f ON f.id = e.folderId WHERE e.projectId = ? AND f.projectId = ?`;
   const limit = ` LIMIT ${CANDIDATES_MAX + 1}`;
+  const byProject = db.dialect === 'sqlite' && (tier === 'substring' || tier === 'path') && shared
+    ? await shared.rows(tier === 'path' ? 'file_index_folders' : 'file_index_entries', indexedText) : undefined;
+  if (byProject) {
+    // The organization's one read of FTS5's index, this project's rows of it.
+    const rids = JSON.stringify(byProject.get(projectId) ?? []);
+    return { sql: `${base} AND ${tier === 'path' ? 'f' : 'e'}.rid IN (SELECT value FROM json_each(?)) AND ${clause.sql}${limit}`,
+      params: [projectId, projectId, rids, ...clause.params] };
+  }
   if (db.dialect === 'sqlite' && (tier === 'substring' || tier === 'path') && await manyEntries(db, projectId)) {
     // FTS5's trigram index finds the rows holding the query; the condition then says which tier each is.
     const phrase = `"${indexedText.replace(/"/g, '""')}"`;
@@ -796,6 +805,47 @@ async function candidateQuery(db: SqlDatabase, projectId: string, indexedText: s
     return { sql: `${base} AND f.search LIKE ?${ESC} AND ${clause.sql}${limit}`, params: [projectId, projectId, like(indexedText), ...clause.params] };
   }
   return { sql: `${base} AND ${clause.sql}${limit}`, params: [projectId, projectId, ...clause.params] };
+}
+
+/** Rows of FTS5's index one search of many projects reads once (see {@link sharedTrigrams}). */
+export const SHARED_TRIGRAM_MAX = 50_000;
+
+/** One search's memo of FTS5's trigram index, read once for every project it asks about. */
+export interface SharedTrigrams {
+  /** The rows (`rid`) holding `text`, by project; undefined past {@link SHARED_TRIGRAM_MAX} (each project then reads its own). */
+  rows(table: 'file_index_entries' | 'file_index_folders', text: string): Promise<Map<string, number[]> | undefined>;
+}
+
+/**
+ * For a search of many projects (an organization's) on SQLite: FTS5's index
+ * holds every project, so it is read once, its rows grouped by project,
+ * rather than once per project or each project's names read through (50
+ * projects of 20,000 files took 3.4 s, benchmarks/results/files-search-*.json);
+ * a project it found nothing in costs nothing more. PostgreSQL's trigram
+ * index is per project already: none there.
+ */
+export function sharedTrigrams(db: SqlDatabase): SharedTrigrams | undefined {
+  if (db.dialect !== 'sqlite') return undefined;
+  const read = new Map<string, Promise<Map<string, number[]> | undefined>>();
+  return {
+    rows(table, text) {
+      const key = `${table}\u0000${text}`;
+      if (!read.has(key)) read.set(key, (async () => {
+        if ([...text].length < 3) return undefined;
+        const rows = await db.prepare(`SELECT t.rid, t.projectId FROM ${table}_fts JOIN ${table} t ON t.rid = ${table}_fts.rowid
+          WHERE ${table}_fts MATCH ? LIMIT ${SHARED_TRIGRAM_MAX + 1}`).all(`"${text.replace(/"/g, '""')}"`) as Row[];
+        if (rows.length > SHARED_TRIGRAM_MAX) return undefined;
+        const byProject = new Map<string, number[]>();
+        for (const row of rows) {
+          const id = String(row.projectId);
+          if (!byProject.has(id)) byProject.set(id, []);
+          byProject.get(id)!.push(Number(row.rid));
+        }
+        return byProject;
+      })());
+      return read.get(key)!;
+    },
+  };
 }
 
 /** Whether a project holds more files than SQLite reads through by name (an index-only count, stopped there). */
@@ -905,10 +955,10 @@ export function markWords(around: string, words: readonly string[], cutStart: bo
 }
 
 /** How the database reads a substring tier's candidates, or a prefix tier's newest-first walk (the queries search runs), for tests and the benchmark. */
-export async function explainSearch(db: SqlDatabase, projectId: string, query: string, how: 'candidates' | 'walk'): Promise<string> {
+export async function explainSearch(db: SqlDatabase, projectId: string, query: string, how: 'candidates' | 'walk', shared?: SharedTrigrams): Promise<string> {
   const explained = how === 'walk'
     ? (() => { const condition = tierCondition(db, query, 'prefix', 'e.nameKey')!; return { sql: walkQuery(db, '', condition), params: [projectId, ...condition.params, 30] }; })()
-    : await candidateQuery(db, projectId, query, 'substring', tierCondition(db, query, 'substring', 'e.nameKey')!);
+    : await candidateQuery(db, projectId, query, 'substring', tierCondition(db, query, 'substring', 'e.nameKey')!, shared);
   const rows = await db.prepare(`${db.dialect === 'postgres' ? 'EXPLAIN' : 'EXPLAIN QUERY PLAN'} ${explained.sql}`).all(...explained.params) as Row[];
   return rows.map((row) => String(row.detail ?? Object.values(row)[0])).join('\n');
 }

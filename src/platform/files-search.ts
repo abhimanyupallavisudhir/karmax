@@ -11,7 +11,7 @@ import { changesFromDiff } from '../domain/file-activity.js';
 import { OUTSIDE_SHARE, type ShareRoot } from '../domain/file-shares.js';
 import {
   Folders, applyChanges, clearPlace, countPlace, deleteOrganizationTexts, dueTextJobs, finishTextJob, hasFileText, indexedPlace, indexedPlaces, lockPlace,
-  notePlace, onIndexWork, placesToIndex, putFileText, putFolderListing, queueTextJobs, searchIndex, sweepGone, updatePlace,
+  notePlace, onIndexWork, placesToIndex, putFileText, putFolderListing, queueTextJobs, searchIndex, sharedTrigrams, sweepGone, updatePlace,
   type IndexEntry, type IndexHit, type IndexedPlace, type SearchArea, type SearchCursor,
 } from '../store/file-search.js';
 import { FileNotFoundError, splitPath } from '../world/project-files.js';
@@ -157,9 +157,10 @@ export class FilesSearch {
     if (!query || !reaches.size) return answer;
     const hits: IndexHit[] = [];
     let partial = false;
+    const shared = reaches.size > 1 ? sharedTrigrams(this.deps.store.db) : undefined;
     await forEachConcurrent([...reaches], async ([projectId, reach]) => {
       const page = await searchIndex(this.deps.store.db, { projectId, organizationId: input.organizationId, areas: reach.areas, query, limit: limit + 1,
-        ...(after ? { after } : {}), contents: reach.contentAreas.length > 0, contentAreas: reach.contentAreas });
+        ...(after ? { after } : {}), contents: reach.contentAreas.length > 0, contentAreas: reach.contentAreas, ...(shared ? { shared } : {}) });
       hits.push(...page.hits);
       if (page.partial) partial = true;
     }, 4);
@@ -289,6 +290,13 @@ function areaIn(place: string, placeSegments: string[], segments: string[], file
 const SLICE_MS = 5_000;
 const TEXT_BATCH = 20;
 const TIP_CHECK_MS = 10 * 60_000;
+/**
+ * Files and folders a walk writes per second by default (KARMAX_FILE_INDEX_RATE):
+ * below what one walk reaches unthrottled (6,000/s on PostgreSQL 16, 4,800/s on
+ * SQLite, benchmarks/results/files-search-backfill-2026-12-14.json), so it binds:
+ * a backfill takes a known share of the database, pramana's 1.6M files ~7 min.
+ */
+export const DEFAULT_INDEX_RATE = 4_000;
 
 /** One folder as a source lists it. */
 interface Listed { name: string; type: 'file' | 'dir' | 'link'; size?: number; modified?: number; source?: string; trees?: string[] }
@@ -310,7 +318,7 @@ export class FilesIndexer {
   constructor(private readonly deps: FilesSearchDeps) {}
 
   private now() { return this.deps.now?.() ?? Date.now(); }
-  private get rate() { return this.deps.rate ?? Number(process.env.KARMAX_FILE_INDEX_RATE ?? 25_000); }
+  private get rate() { return this.deps.rate ?? Number(process.env.KARMAX_FILE_INDEX_RATE ?? DEFAULT_INDEX_RATE); }
 
   /** Run in the background: whenever woken, and every `idleMs` (work left by a restart, a tip to look at). */
   start(idleMs = 30_000): void {

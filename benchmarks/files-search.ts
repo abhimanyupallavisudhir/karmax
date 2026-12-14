@@ -17,7 +17,7 @@ import { performance } from 'node:perf_hooks';
 import pg from 'pg';
 import { Store } from '../src/store/db.js';
 import { insertFileActivity } from '../src/store/file-activity.js';
-import { Folders, notePlace, putEntries, putFileText, searchIndex, updatePlace, type SearchArea } from '../src/store/file-search.js';
+import { Folders, notePlace, putEntries, putFileText, searchIndex, sharedTrigrams, updatePlace, type SearchArea } from '../src/store/file-search.js';
 import { normalQuery, parentOf, nameOf } from '../src/domain/file-search.js';
 import { batches } from '../scripts/files-drive-corpus.js';
 import { forEachConcurrent } from '../src/util/async-batch.js';
@@ -140,8 +140,10 @@ async function run(name: 'SQLite' | 'PostgreSQL', store: Store, cleanup: () => P
     const projects = [pramana.id, ...others];
     for (let i = 0; i < 21 + 2; i++) {
       const t = performance.now();
+      const shared = sharedTrigrams(db);
       await forEachConcurrent(projects, async (projectId) => {
-        await searchIndex(db, { projectId, organizationId, areas: [{ place: projectId === pramana.id ? 'raw_data' : `data_${others.indexOf(projectId)}`, folder: '' }], query: normalQuery(query), limit: 30 });
+        await searchIndex(db, { projectId, organizationId, areas: [{ place: projectId === pramana.id ? 'raw_data' : `data_${others.indexOf(projectId)}`, folder: '' }], query: normalQuery(query), limit: 30,
+          ...(shared ? { shared } : {}) });
       }, 4);
       if (i >= 2) times.push(performance.now() - t);
     }

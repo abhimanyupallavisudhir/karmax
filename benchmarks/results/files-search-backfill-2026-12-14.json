@@ -1,0 +1,34 @@
+{
+  "date": "2026-12-14T02:58:15.478Z",
+  "host": "8 vCPU, 8 GB",
+  "corpus": {
+    "files": 1600004,
+    "bytesScale": 0.001
+  },
+  "postgres": {
+    "version": "16.16",
+    "files": 1600004,
+    "folders": 42270,
+    "seconds": 265.5,
+    "filesPerSecond": 6026,
+    "slices": 52,
+    "resumedAfter": 824484,
+    "idempotent": true,
+    "catchUpSeconds": 9.76,
+    "readyAfterCatchUp": true,
+    "throttledEstimateSeconds": 411
+  },
+  "sqlite": {
+    "files": 1600004,
+    "folders": 42270,
+    "seconds": 332.5,
+    "filesPerSecond": 4812,
+    "slices": 67,
+    "resumedAfter": 810239,
+    "idempotent": true,
+    "catchUpSeconds": 7.74,
+    "readyAfterCatchUp": true,
+    "throttledEstimateSeconds": 411
+  },
+  "defaultRate": 4000
+}

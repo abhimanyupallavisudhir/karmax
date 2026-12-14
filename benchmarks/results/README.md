@@ -216,3 +216,16 @@ deleted folder of 10,000 files restored through the real API ([files-versions-tr
 medians of 7 with every plan; the tree merged with B1b). PostgreSQL: Versions' first page 3.6 ms (every page of the file
 40 ms); Trash's first page 1.9 ms, 100 pages deep 1.4 ms, after 10,000 deleted forever 22 ms; Delete forever of 1,000 items 24 ms;
 Empty trash 1.6 ms; restoring the 10,000-file folder 0.24 s (data) and 1.5 s (Git). Wiki `features/project-files` § Versions and Trash, `planned/files-drive` § C1 measured.
+
+## Search in Files (files-search-*)
+
+`benchmarks/files-search.ts` (task #1445, C5: Files search): the name index of a pramana-shaped project (1,600,004
+files in 42,270 folders, the shape of `scripts/files-drive-corpus.ts`) beside 50 other projects with 1,000,000 more, on
+PostgreSQL 16 and SQLite (`files-search-2026-12-14.json`, 21 runs a query, 30 results, every candidate query's plan).
+[Results](files-search-2026-12-14.json): one project's queries p95 14–83 ms on PostgreSQL (17–40 ms SQLite) but a
+substring 1.2M names hold, 204 ms (381 ms); an organization of 51 projects p95 87–235 ms (407–461 ms SQLite, one shared trigram read);
+index 760 B a file (650 B); a one-file version +1.8 ms (+0.4 ms), a 1,000-file version +0.32 ms a file (+0.18 ms).
+`benchmarks/files-search-backfill.ts` walks the real restic corpus (`files-search-backfill-2026-12-14.json`):
+[1.6M files in 265 s](files-search-backfill-2026-12-14.json), 6,026 files/s unthrottled (SQLite 333 s, 4,812/s),
+resumed half way by a new indexer from its cursor, then 8,000 changed files caught up from the tree diff in 9.8 s
+(7.7 s). Wiki `features/project-files` § Search.
