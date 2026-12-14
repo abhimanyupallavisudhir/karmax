@@ -59,10 +59,27 @@ export function shareReach(token: ScopedToken): Capability[] {
 /** Whether `reach` changes anything anywhere (a branch of a repository, or data). */
 const reachWrites = (reach: Capability[]) => reach.some((cap) => cap === '*' || cap.startsWith('merge-into:')) || allows(reach, 'project:settings:write');
 
-/** Whether a task's agent's token names `projectId` (its own, or a project it was given): only there do its person's shares reach. */
-async function agentReaches(store: Store, token: ScopedToken, projectId: string): Promise<boolean> {
-  if (token.projectId === projectId || token.projectIds?.includes(projectId)) return true;
-  return !!token.taskId && token.taskId !== '*' && (await store.taskProjectIdAsync(token.taskId).catch(() => undefined)) === projectId;
+/**
+ * Whether a task's agent's token reaches `projectId` for its person's shares:
+ * `own` where its token names it (its own project, or a project it was given),
+ * `attached` where the task's files (`params.projectFiles`: Files' Ask about
+ * this… and Start a task with it…) are in it — the person handed those over,
+ * even from another organization's project — else not at all.
+ */
+async function agentReaches(store: Store, token: ScopedToken, projectId: string): Promise<'own' | 'attached' | undefined> {
+  if (token.projectId === projectId || token.projectIds?.includes(projectId)) return 'own';
+  if (!token.taskId || token.taskId === '*') return undefined;
+  const task = await store.getTask(token.taskId).catch(() => undefined);
+  if (!task) return undefined;
+  if (task.projectId === projectId) return 'own';
+  const attached = (task.params as { projectFiles?: unknown } | undefined)?.projectFiles;
+  return Array.isArray(attached) && attached.some((ref) => (ref as { projectId?: unknown })?.projectId === projectId) ? 'attached' : undefined;
+}
+
+/** Whether a project is being moved to another organization (its writes wait: TokenAuthority's fence). */
+async function projectMoving(store: Store, projectId: string): Promise<boolean> {
+  const lock = await store.kvGet(`project-transfer-lock:${projectId}`).catch(() => undefined);
+  try { return !!lock && JSON.parse(lock).expiresAt > Date.now(); } catch { return false; }
 }
 
 /**
@@ -89,13 +106,18 @@ export async function fileShareRoots(engine: AuthorizationEngine, principal: Pri
   if (!grants.length) return [];
   const reach = shareReach(principal.token);
   if (!allows(reach, 'repository:read')) return [];
-  if (principal.kind === 'task-agent' && !(await agentReaches(store, principal.token, projectId))) return [];
-  if (await engine.tokens.scopeRefusal(principal.token, 'repository:read', { projectId })) return [];
+  const reaches = principal.kind === 'task-agent' ? await agentReaches(store, principal.token, projectId) : 'own';
+  if (!reaches) return [];
+  // Attached files are in a project the token's scope may not name (another organization's): its fences are those of its own task.
+  const fence = reaches === 'attached' ? { taskId: principal.token.taskId! } : { projectId };
+  if (await engine.tokens.scopeRefusal(principal.token, 'repository:read', fence)) return [];
   const organizationId = await store.projectOrganizationAsync(projectId);
   if (!organizationId) return [];
   if (!(await store.organizationMembership(organizationId, person)) && !(await outsideSharingAllowed(store, organizationId))) return [];
   const writes = grants.some((grant) => grant.access === 'write') && reachWrites(reach)
-    && !(await engine.tokens.scopeRefusal(principal.token, 'project:settings:write', { projectId }));
+    && !(await engine.tokens.scopeRefusal(principal.token, 'project:settings:write', fence))
+    // The fence of the task's own project says nothing of the shared one's move.
+    && !(reaches === 'attached' && await projectMoving(store, projectId));
   return grants.map((grant) => ({ id: grant.id, segments: grant.path.split('/').filter(Boolean), kind: grant.kind,
     access: grant.access === 'write' && writes ? 'write' : 'read', data: grant.data,
     ...(grant.expiresAt !== undefined ? { expiresAt: grant.expiresAt } : {}) }));

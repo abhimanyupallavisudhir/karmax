@@ -1,3 +1,4 @@
+import { projectFilesPrompt, type ProjectFileRef } from '../domain/project-file-ref.js';
 import { describeMachine, isComputerless, isVmWorldProvider, sameMachine, worldMachine, type MachineShape } from '../domain/computer.js';
 import { autoReason } from '../domain/auto-size.js';
 import { computerLimits, diskGrowsAtStart, providerFeatures as computerFeatures, providerLabel, type ComputerLimits, type EffectiveComputerLimits } from '../domain/computer-limits.js';
@@ -46,6 +47,7 @@ const TOOLS_PREAMBLE = `You are running inside ${BRAND}, an agent-orchestration 
 - create_review_info(caption?, actions?, remove?): optional click-to-verify affordances for the Review stage. Use only when relevant: "run" actions for verification commands or starting an app/server (set server:true + openUrls to open it), and "open" actions for human-readable outputs such as reports, documents, images, or videos. Source code is not a human-readable output. The optional caption says WHAT to verify and is limited to 280 characters. Put summaries of changes/answers in your normal response, or in a file only when requested. The changed-files list is added automatically. Open targets are snapshotted when attached: after changing what it shows, call it again with the changed actions (same open target or run label replaces). Actions stay until named in remove.
 - save_skill(name, content): persist a reusable skill for future tasks.
 - read_wiki(scope, id, path?, task?) and search_wiki(scope, id, query, task?): navigate and grep the organization/project wikis (skills, memories, prompts). Your instructions include each wiki's table of contents and scope ids; read_wiki with a section path expands any [more…] fold. The project wiki is read as your task has it; task (a task's number or id, plus attempt for another attempt) reads that task's unmerged version, e.g. of a task you review. These run host-side, so they work from every world, including cloud sandboxes.
+- read_project_files(project_id, path, offset?, length?, recursive?, extracted?): read a project's Files without a computer — a folder's listing, a file's text or bytes by range, the text extracted from PDFs, Office documents and pictures — as far as your person may read them.
 - read_task_file(task, path, attempt?), list_task_files(task, path?, attempt?) and search_task_files(task, query, path?, attempt?): read another task's files (its number or id) from its latest state without waking it — live while it runs, else as last saved, else its published branch; the answer says which. To check another task's work, read its files with these, or import its branch to build and test it. They run host-side too.
 - find_task(project_id, number), list_agents(task_id), get_conversation(task_id, role), fork_agent(...), and message_agent(task_id, message, role?): discover work by its human #number, inspect or fork another task's agent without mutating its original session, or message any task of your project — it reads the message from your task ("Task #N") at once if working, else it wakes.
 - get_task(task_id) and platform_request(PATCH, "/api/tasks/<id>/params", {"params": {"prompt": "…"}}): read and change another task. A task that has not started (a draft, one armed for its trigger, a series) has no view, so get_task returns its stored form instead: its prompt, triggers and other params. The PATCH changes only the fields you send; an armed task or a series stays armed with its triggers (only keepArmed: false returns it to a draft). A started task's prompt no longer changes: message its agent. Make such an edit yourself; never ask a person to paste text into a task's prompt.
@@ -158,6 +160,9 @@ export interface AssembleArgs {
   projects?: Array<{ id: string; name: string }>;
   /** The task is in long-running mode (wiki features/long-running). */
   longRunning?: boolean;
+  /** Files and folders people attached to the task (params.projectFiles), and their projects' names. */
+  projectFiles?: ProjectFileRef[];
+  projectFileNames?: Record<string, string>;
   /** The console pages of this task, its project and organization (src/domain/console-links.ts),
    *  so the agent links what it mentions without looking anything up. */
   links?: PromptLinks;
@@ -192,6 +197,8 @@ Input routing for this task: its ordinary Waiting-for-input Responder is an agen
   // Long-running mode (wiki features/long-running): how it works, or when to switch.
   if (args.role === 'do') preamble += args.longRunning ? LONG_RUNNING_GUIDE : computerless ? '' : LONG_RUNNING_HINT;
   if (works && args.task.parentTaskId) preamble += describeSiblings(args.task.parentTaskId, args.siblings ?? []);
+  if (works) preamble += projectFilesPrompt(args.projectFiles, { computerless, projectId: args.task.projectId,
+    ...(args.projectFileNames ? { projectNames: args.projectFileNames } : {}) });
   if (args.links) preamble += describeLinks(args.links);
   const target = args.task.target ?? args.world.target ?? args.world.base;
   if (works && !computerless && (target !== args.world.base || args.task.agents?.do?.resumeFrom)) {

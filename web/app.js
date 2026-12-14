@@ -197,6 +197,8 @@ const ICON = {
   more: '<svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="1.7"/><circle cx="12" cy="12" r="1.7"/><circle cx="19" cy="12" r="1.7"/></svg>',
   send: '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/></svg>',
   // A bookmarked message: outline to bookmark it, filled once it is (CSS).
+  // An automation watching a folder (a file landing there starts a task).
+  bolt: '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>',
   bookmark: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 21l-7-4.5L5 21V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/></svg>',
   copy: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>',
   edit: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L8 18l-4 1 1-4Z"/></svg>',
@@ -2538,6 +2540,8 @@ function renderField(f, own, inherited, withChips, alt, agentOpts) {
       // sees (and can remove) what's inlined by default; [[ adds more.
       return `<div class="form-row" data-row="${esc(f.name)}">${label}${composerHtml({ field: ta, id: 'tf', mic: 'prompt',
         tip: 'Drop or paste files here (25 MB each, 50 MB per task). Type [[ to add a wiki page.',
+        // Files picked in Files (Start a task with it…): the task is about them.
+        inner: '<div class="img-chips attachment-chips file-ref-chips" id="tf-project-files" role="list" aria-label="Files this task is about" hidden></div>',
         after: `<div class="prompt-context-row"><span class="pc-prefix">Context</span>${policyTip('Wiki pages the agent reads before it starts.')}<input type="hidden" id="tf-context"><span class="pc-chips" id="tf-context-chips"></span><textarea id="tf-context-add" class="prompt-context" rows="1" spellcheck="false" aria-label="Add wiki context" placeholder="type [[ to attach a wiki page, label, or folder"></textarea></div>` })}</div>`;
     return `<div class="form-row" data-row="${esc(f.name)}">${label}${ta}</div>`;
   }
@@ -10407,6 +10411,7 @@ function storedDraft(key) {
   try { stored = JSON.parse(localStorage.getItem(draftStoreKey(key)) || 'null'); } catch { /* private mode */ }
   const refs = (list) => (Array.isArray(list) ? list.filter((ref) => ref && typeof ref.id === 'string') : []);
   return { text: typeof stored?.text === 'string' ? stored.text : '', images: refs(stored?.images), files: refs(stored?.files),
+    projectFiles: Array.isArray(stored?.projectFiles) ? stored.projectFiles.filter((ref) => ref && typeof ref.projectId === 'string' && typeof ref.path === 'string') : [],
     projectId: typeof stored?.projectId === 'string' ? stored.projectId : null };
 }
 /** The draft of a message box: `{ text, images, files, projectId }`, one object per key, its lists filled in place. */
@@ -10415,10 +10420,11 @@ function messageDraft(key) {
   return S.messageDrafts[key];
 }
 function saveMessageDraft(key) {
-  const { text, images, files, projectId } = messageDraft(key);
+  const { text, images, files, projectFiles, projectId } = messageDraft(key);
   try {
-    if (text || images.length || files.length) localStorage.setItem(draftStoreKey(key), JSON.stringify({ text,
-      ...(images.length ? { images } : {}), ...(files.length ? { files } : {}), ...(projectId ? { projectId } : {}), at: Date.now() }));
+    if (text || images.length || files.length || projectFiles.length) localStorage.setItem(draftStoreKey(key), JSON.stringify({ text,
+      ...(images.length ? { images } : {}), ...(files.length ? { files } : {}), ...(projectFiles.length ? { projectFiles } : {}),
+      ...(projectId ? { projectId } : {}), at: Date.now() }));
     else localStorage.removeItem(draftStoreKey(key));
   } catch { /* private mode or full: kept for this page */ }
 }
@@ -10432,6 +10438,7 @@ function clearMessageDraft(key) {
   draft.text = '';
   draft.images.length = 0;
   draft.files.length = 0;
+  draft.projectFiles.length = 0;
   saveMessageDraft(key);
 }
 /** Drafts typed in another tab are read afresh; old ones go, and a sign-out takes this person's. */
@@ -10463,6 +10470,7 @@ if (typeof window !== 'undefined') window.addEventListener('storage', (event) =>
   draft.projectId = fresh.projectId;
   draft.images.splice(0, draft.images.length, ...fresh.images);
   draft.files.splice(0, draft.files.length, ...fresh.files);
+  draft.projectFiles.splice(0, draft.projectFiles.length, ...fresh.projectFiles);
 });
 
 // "Ask tavya" (wiki features/computerless-tasks § Ask): what you write goes where
@@ -10476,12 +10484,14 @@ if (typeof window !== 'undefined') window.addEventListener('storage', (event) =>
 // uploaded to, so an Ask with attachments goes where they are.
 // `listen`: dictation starts at once (the phone's assistant gesture, the tile, the widget's mic).
 // `share`: `{ text, files }` shared to the app (Share to tavya's Ask), added to the draft.
-function askTavya({ listen = false, share = null } = {}) {
+// `projectFiles`: files and folders picked in Files (Ask about this…), attached as references.
+function askTavya({ listen = false, share = null, projectFiles = null } = {}) {
   // Opened again (a second gesture while it is open): the open one stays.
   const open = document.querySelector('dialog.ask-dialog[open]');
   if (open) {
     if (listen && S.dictation?.key !== 'ask') toggleDictation('ask');
     if (share) addToAsk(open, share);
+    if (projectFiles?.length) open._addFileRefs?.(projectFiles);
     return;
   }
   const organizationId = S.organizationId;
@@ -10501,6 +10511,7 @@ function askTavya({ listen = false, share = null } = {}) {
     field: `<textarea name="ask" rows="3" required maxlength="20000" aria-label="Ask ${esc(siteName())}"
       placeholder="Ask ${esc(siteName())} anything: change a setting, find what waits on you, start a task…"></textarea>`,
     mic: 'ask',
+    inner: `<div class="img-chips attachment-chips file-ref-chips" role="list" aria-label="Files to ask about" hidden></div>`,
     buttons: `<span class="ask-where">${policyTip(ASK_CEO_TIP)}</span><button class="btn primary" value="submit" data-keys="${SEND_KEYS}" title="Ask (${esc(fmtKeys(SEND_KEYS))})">Ask</button>`,
   })}</form>`;
   const form = dialog.querySelector('form');
@@ -10508,6 +10519,13 @@ function askTavya({ listen = false, share = null } = {}) {
   const button = dialog.querySelector('button[value="submit"]');
   input.value = draft.text;
   input.addEventListener('input', () => setMessageDraft(draftKey, input.value));
+  // Files picked in Files: chips; asking about them is always a task of your own, which reads them as you may.
+  const refChips = dialog.querySelector('.file-ref-chips');
+  const paintRefs = () => paintFileRefChips(refChips, draft.projectFiles, () => saveMessageDraft(draftKey));
+  dialog._addFileRefs = (refs) => { addFileRefs(draft.projectFiles, refs); saveMessageDraft(draftKey); paintRefs(); input.focus(); };
+  if (projectFiles?.length) addFileRefs(draft.projectFiles, projectFiles);
+  saveMessageDraft(draftKey);
+  paintRefs();
   route.then((where) => {
     if (where.target === 'task') dialog.querySelector('.ask-where').innerHTML = policyTip(NO_COMPUTER_TIP);
   }).catch(() => {});
@@ -10525,20 +10543,21 @@ function askTavya({ listen = false, share = null } = {}) {
     let asked = false;
     try {
       const { images, files } = await composedMessage(text, draft.images, draft.files);
+      const projectFiles = draft.projectFiles.length ? draft.projectFiles.map(({ projectId, path, kind }) => ({ projectId, path, kind })) : null;
       const where = await route;
       // Kept from an earlier Ask's route (the CEO project not made yet, or access changed), attachments decide.
       const home = (images || files) && draft.projectId;
       const projectId = home || where.projectId;
       const created = where.canAsk && (!home || home === where.ceoProjectId)
         ? await api(`/api/organizations/${encodeURIComponent(organizationId)}/ask`, { method: 'POST',
-          body: JSON.stringify({ prompt: text, ...(images ? { images } : {}), ...(files ? { files } : {}) }) })
+          body: JSON.stringify({ prompt: text, ...(images ? { images } : {}), ...(files ? { files } : {}), ...(projectFiles ? { projectFiles } : {}) }) })
         : await api(`/api/projects/${encodeURIComponent(projectId)}/tasks`, { method: 'POST', body: JSON.stringify({
-          workflow: NEW_TASK_WORKFLOW, ownAuthority: true,
+          workflow: NEW_TASK_WORKFLOW, ownAuthority: true, ...(projectFiles ? { projectFiles } : {}),
           params: { prompt: text, computer: { provider: NO_COMPUTER }, ...(images ? { images } : {}), ...(files ? { files } : {}) } }) });
       asked = true;
       // Asked: the draft goes (unless more was written meanwhile, which stays for next time).
       if (draft.text.trim() === text) clearMessageDraft(draftKey);
-      else { draft.images.length = 0; draft.files.length = 0; saveMessageDraft(draftKey); }
+      else { draft.images.length = 0; draft.files.length = 0; draft.projectFiles.length = 0; saveMessageDraft(draftKey); }
       // A co-ordinator project made just now joins the sidebar.
       if (!projectById(created.projectId)) { await loadProjects(); renderRail(); }
       dialog.close();
@@ -10960,7 +10979,7 @@ function triggersSection(values, selfId, { followUp = false } = {}) {
 }
 
 // ── event trigger: type, conditions, and what a repeat does ─────────────────
-const EVENT_OPS = [['eq', 'is'], ['contains', 'contains'], ['matches', 'matches'], ['in', 'is one of']];
+const EVENT_OPS = [['eq', 'is'], ['contains', 'contains'], ['matches', 'matches'], ['glob', 'is like'], ['in', 'is one of']];
 
 function eventConditionHtml(path = '', op = 'eq', value = '') {
   return `<div class="ev-cond"><input class="ev-path" list="ev-paths" placeholder="label.name" value="${esc(path)}" aria-label="Field" autocomplete="off" spellcheck="false">
@@ -10974,6 +10993,7 @@ function eventConditionParts(expected) {
   if (expected && typeof expected === 'object') {
     if ('contains' in expected) return ['contains', expected.contains];
     if ('matches' in expected) return ['matches', expected.matches];
+    if ('glob' in expected) return ['glob', expected.glob];
     if ('in' in expected) return ['in', (expected.in || []).join(', ')];
   }
   return ['eq', expected === null ? 'null' : String(expected ?? '')];
@@ -12050,6 +12070,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
   }
   // Prompt attachments are form-local handles; their bytes are already durable.
   const formImages = Array.isArray(values.images) ? [...values.images] : [];
+  const formRefs = Array.isArray(values.projectFiles) ? values.projectFiles.filter((ref) => ref?.projectId && typeof ref.path === 'string').map((ref) => ({ ...ref })) : [];
   const formFiles = Array.isArray(values.files) ? [...values.files] : [];
   // Repaint chips and (unless first paint) auto-save — attaching a file fires no
   // 'input' event, so the debounced auto-save wouldn't otherwise pick it up.
@@ -12065,6 +12086,8 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
     .querySelectorAll('textarea, input[type="text"], input:not([type])')
     .forEach((el) => !el.closest('.message-composer') && wirePromptAttachments(el, () => formImages, () => formFiles, () => paintFormChips(true), () => projectId));
   wireAttachmentPicker($('#tf-files'), () => formImages, () => formFiles, () => paintFormChips(true), () => projectId);
+  // Files picked in Files (wiki features/project-files § Ask and tasks on files): chips, ✕ takes one off.
+  paintFileRefChips($('#tf-project-files'), formRefs, () => autoSaveSoon());
   // The prompt's "wiki context" bottom row: seed with the task's tokens, or the
   // defaults so the user can see (and remove) what's inlined by default.
   const contextValue = $('#tf-context');
@@ -12189,6 +12212,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
     if (paymentPolicy) body.paymentPolicy = paymentPolicy;
     if (formImages.length) body.images = [...formImages];
     if (formFiles.length) body.files = [...formFiles];
+    if (formRefs.length) body.projectFiles = formRefs.map((ref) => ({ ...ref }));
     // Triggers + repeatable are generic (workflow-agnostic) params, not part of the
     // manifest schema, so they're collected separately and merged onto params —
     // this way they ride through auto-save, draft, and queue like the prompt does.
@@ -12228,7 +12252,8 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
   const hasContent = ({ body, notes, title }) => {
     // Wiki context alone (default or edited) isn't "content" worth a draft — it
     // rides along once there's a real prompt/command. Exclude it from the scan.
-    const { wikiContext: _wc, paymentPolicy: _paymentPolicy, ...rest } = body;
+    // Nor files picked in Files alone: Start a task with it… then closed without a word leaves nothing.
+    const { wikiContext: _wc, paymentPolicy: _paymentPolicy, projectFiles: _projectFiles, ...rest } = body;
     return notes.trim() !== '' || !!title ||
       hasPolicy() ||
       formImages.length > 0 ||
@@ -25546,6 +25571,8 @@ const FM_ICON = (() => {
     edit: svg('<path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/>'),
     more: svg('<circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/>'),
     terminal: svg('<path d="m4 17 6-6-6-6"/><path d="M12 19h8"/>'),
+    folder: svg('<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/>'),
+    file: svg('<path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9Z"/><path d="M14 3v6h6"/>'),
   };
 })();
 
@@ -26408,6 +26435,8 @@ function filesItemMenu(pid) {
     { label: 'Rename', keys: commandKeys('files.rename'), disabled: !writable || mounted || targets.length !== 1, run: () => renameFilesTarget(pid) },
     { label: 'Delete', keys: commandKeys('files.delete'), disabled: !writable || mounted, run: () => deleteFilesTargets(pid) },
     ...((bookmark, versions) => [...bookmark, ...(versions.length && !bookmark.length ? ['-'] : []), ...versions])(filesBookmarkItem(pid), filesVersionsItem(pid)),
+    ...filesAgentItems(pid, filesShownView() ? [] : targets.filter((target) => target.kind === 'file' || target.kind === 'directory')),
+    ...filesAutomateItem(pid),
     ...offlineMenuItems(pid),
   ];
 }
@@ -26419,6 +26448,8 @@ function filesFolderMenu(pid) {
     { label: 'Upload a folder', run: () => pickFilesToUpload(pid, true) },
     '-',
     { label: 'Paste', keys: commandKeys('files.paste'), disabled: !filesClip(), run: () => pasteFiles(pid) },
+    // The folder itself (wiki features/project-files § Ask and tasks on files).
+    ...(S.filesNode?.path && !filesShownView() ? filesAgentItems(pid, [{ path: S.filesNode.path, kind: 'directory' }]) : []),
   ];
 }
 
@@ -26480,7 +26511,9 @@ function wireFileManager(pid, node) {
       return openFilesMenu({ x: event.clientX, y: event.clientY }, filesItemMenu(pid));
     }
     clearFilesSelection();
-    if (node.writable) openFilesMenu({ x: event.clientX, y: event.clientY }, filesFolderMenu(pid));
+    // A folder you may only read (a share to view) still offers Ask about this… and Start a task with it….
+    const items = node.writable ? filesFolderMenu(pid) : node.path && !filesShownView() ? filesAgentItems(pid, [{ path: node.path, kind: 'directory' }]).slice(1) : [];
+    if (items.length) openFilesMenu({ x: event.clientX, y: event.clientY }, items);
   });
   if (!node.writable) return;
   // Drop files or folders here (onto a folder's row: into it).
@@ -26560,6 +26593,7 @@ function paintFilesRows(rows) {
   paintFilesSelection(rows);
   paintOfflineRows(rows);
   paintFilesBookmarkRows(rows);
+  paintFilesAutomationRows(rows);
 }
 // Tiles (Grid or Photos): what the listing was drawn as.
 function filesTiled() { const layout = $('#files-body')?.dataset.layout; return layout === 'grid' || layout === 'photos'; }
@@ -27777,11 +27811,63 @@ function paintFilesBookmarks() {
   const node = S.filesNode;
   if (!node || !isFilesTab()) return;
   paintFilesBookmarkRows();
+  paintFilesAutomationRows();
   const button = $('#files-bookmark');
   const html = filesBookmarkButtonHtml(node);
   if (button) { if (html) button.outerHTML = html; else button.remove(); }
   else if (html) $('#files-actions')?.insertAdjacentHTML('beforeend', html);
   $('#files-bookmark')?.addEventListener('click', () => toggleFilesBookmark(filesProjectId(), { path: node.path, kind: node.kind }, !node.bookmarked));
+}
+
+// ── Files: automations watching folders (wiki features/project-files § Automations) ──
+// A folder's ⋯ → Automate… opens the task form with a `file.added` trigger for
+// it (every file that lands anywhere inside it starts a run, which gets the
+// file); folders an armed task watches show a mark whose tooltip names them.
+// Offered only to who may start tasks in the project (never a share's guest).
+// Read again when a listing is drawn a few seconds later: an automation just saved shows when its folder is next seen.
+const FILES_AUTOMATIONS_MS = 5_000;
+function filesAutomations(pid) {
+  if (!pid || filesShownView()) return null;
+  const known = (filesState().automations ||= new Map());
+  const entry = known.get(pid);
+  if (entry && (entry.loading || Date.now() - entry.at < FILES_AUTOMATIONS_MS)) return entry.value;
+  const next = { at: Date.now(), value: entry?.value ?? null, loading: true };
+  known.set(pid, next);
+  fetchApi(`/api/projects/${encodeURIComponent(pid)}/files/automations`, { timeoutMs: 15_000 })
+    .then((answer) => { next.value = { list: answer?.automations || [], may: !!answer?.mayAutomate }; })
+    .catch(() => { next.value = { list: [], may: false }; })
+    .finally(() => { next.loading = false; next.at = Date.now(); if (filesProjectId() === pid && isFilesTab()) paintFilesAutomationRows(); });
+  return next.value;
+}
+const automationLabel = (automation) => `${automation.num != null ? `#${automation.num} ` : ''}${automation.title}${automation.pattern ? ` (${automation.pattern})` : ''}`;
+function paintFilesAutomationRows(rows = document.querySelectorAll('#files-body .files-row')) {
+  const node = S.filesNode, pid = filesProjectId();
+  if (!node || node.kind !== 'directory' || !isFilesTab()) return;
+  const watched = new Map();
+  for (const automation of filesAutomations(pid)?.list || []) {
+    if (!automation.folder || FV.parent(automation.folder) !== (node.path || '')) continue;
+    const name = FV.parts(automation.folder).pop();
+    watched.set(name, [...(watched.get(name) || []), automation]);
+  }
+  rows.forEach((row) => {
+    const on = row.classList.contains('kind-directory') ? watched.get(row.dataset.name) : undefined;
+    row.querySelector('.automation-mark')?.remove();
+    if (!on) return;
+    const tip = `When a file lands here: ${on.map(automationLabel).join(' · ')}`;
+    row.querySelector('.files-link')?.insertAdjacentHTML('beforeend', `<span class="automation-mark" title="${esc(tip)}" role="img" aria-label="${esc(tip)}">${ICON.bolt}</span>`);
+  });
+}
+function filesAutomateItem(pid) {
+  const targets = filesTargets();
+  if (targets.length !== 1 || targets[0].kind !== 'directory' || !filesAutomations(pid)?.may) return [];
+  return [{ label: 'Automate…', title: 'Run a task each time a file lands in this folder', run: () => automateFilesFolder(pid, targets[0].path) }];
+}
+// The task form, filled in: a repeatable task started by each file that lands in the folder (src/domain/file-events.ts fileAutomationTrigger).
+function automateFilesFolder(pid, folder) {
+  const where = FV.parts(folder).join('/');
+  const trigger = { kind: 'event', type: 'file.added', source: 'files', where: { path: { glob: where ? `${where}/**` : '**' } } };
+  filesState().automations?.delete(pid);
+  openTaskForm('software-dev', null, '', { repeatable: true, triggers: [trigger] }, { projectId: pid });
 }
 
 // ── Files: Keep on this device (wiki features/offline-files) ──
@@ -28387,6 +28473,58 @@ function filesVersionsTarget() {
 function filesVersionsItem(pid) {
   const target = filesVersionsTarget();
   return target ? [{ label: 'Versions…', keys: commandKeys('files.versions'), title: 'Earlier versions of this file', run: () => openFilesVersions(pid, target.path) }] : [];
+}
+
+// ── Files: Ask about this… and Start a task with it… ──
+// (wiki features/project-files § Ask and tasks on files.) What is picked — the
+// selection, else the focused row, else the file or folder open — goes to Ask or
+// the task form as references ({projectId, path, kind}); the agent reads them
+// as far as the person may (a share only inside it). The default view only.
+function filesAgentTargets() {
+  const node = S.filesNode;
+  if (!node || node.trash || filesShownView() || $('#files-page')?.dataset.view === 'offline') return [];
+  const picked = node.kind === 'directory' ? filesTargets() : [];
+  const targets = picked.length ? picked : node.path ? [{ path: node.path, kind: node.kind }] : [];
+  return targets.filter((target) => target.kind === 'file' || target.kind === 'directory');
+}
+function fileRefsOf(pid, targets) {
+  return targets.map((target) => ({ projectId: pid, path: target.path, kind: target.kind === 'directory' ? 'folder' : 'file' }));
+}
+function filesAgentItems(pid, targets = filesAgentTargets()) {
+  if (!targets.length) return [];
+  const many = targets.length > 1;
+  return ['-',
+    { label: many ? 'Ask about these…' : 'Ask about this…', keys: commandKeys('files.ask'), title: FILE_REFS_TIP,
+      run: () => askTavya({ projectFiles: fileRefsOf(pid, targets) }) },
+    { label: many ? 'Start a task with them…' : 'Start a task with it…', keys: commandKeys('files.newTask'), title: 'A new task about these files, with only them fetched',
+      run: () => startTaskWithFiles(pid, fileRefsOf(pid, targets)) }];
+}
+// The task form, about these files, in their project — or, for files shared with you
+// from a project you are not in, one of yours.
+function startTaskWithFiles(pid, refs) {
+  const open = (projectId) => openTaskForm(NEW_TASK_WORKFLOW, undefined, '', { projectFiles: refs }, { projectId });
+  if (projectById(pid)) return open(pid);
+  return withNewTaskProject(open);
+}
+const FILE_REFS_TIP = 'The agent reads these as you can: no more than you may see';
+// Files attached to an Ask or a task, as chips: the name, its path on hover, ✕ removes it.
+function paintFileRefChips(container, refs, onChange) {
+  if (!container) return;
+  container.innerHTML = refs.map((ref, i) => {
+    const name = FV.parts(ref.path).pop() || projectById(ref.projectId)?.name || 'Files';
+    const where = [projectById(ref.projectId)?.name, ref.path].filter(Boolean).join(' / ');
+    return `<span class="file-chip file-ref-chip" data-ref-path="${esc(ref.path)}" title="${esc(where || name)}"><span class="file-chip-icon" aria-hidden="true">${ref.kind === 'folder' ? FM_ICON.folder : FM_ICON.file}</span><span class="file-chip-name">${esc(name)}</span><button type="button" class="file-chip-x" data-ref-i="${i}" title="Remove ${esc(name)}" aria-label="Remove ${esc(name)}">✕</button></span>`;
+  }).join('');
+  container.hidden = !refs.length;
+  container.querySelectorAll('[data-ref-i]').forEach((button) => button.addEventListener('click', () => {
+    refs.splice(Number(button.dataset.refI), 1);
+    paintFileRefChips(container, refs, onChange);
+    onChange?.();
+  }));
+}
+// Add references to a list, each once.
+function addFileRefs(list, refs) {
+  for (const ref of refs || []) if (!list.some((had) => had.projectId === ref.projectId && had.path === ref.path)) list.push(ref);
 }
 
 async function openFilesVersions(pid, filePath) {
@@ -40198,6 +40336,11 @@ const HOST_COMMANDS = [
   { id: 'help.keyboard', title: 'Keyboard shortcuts', key: '?', group: 'General', run: () => openHelp() },
   // Opens the task form, in the project new tasks go to (Home's choice, else the open project).
   // `n` picks a template (0, the Task defaults, is Enter); `N` skips the picker.
+  // In Files, A and N act on what is picked (or open): Ask about it, a task with it; elsewhere, as below.
+  { id: 'files.ask', title: 'Ask about this', key: 'A', group: 'Files', available: () => isFilesTab() && filesAgentTargets().length > 0,
+    run: () => askTavya({ projectFiles: fileRefsOf(filesProjectId(), filesAgentTargets()) }) },
+  { id: 'files.newTask', title: 'Start a task with it', key: 'N', group: 'Files', available: () => isFilesTab() && filesAgentTargets().length > 0,
+    run: () => startTaskWithFiles(filesProjectId(), fileRefsOf(filesProjectId(), filesAgentTargets())) },
   { id: 'nav.newTask', title: 'New task from template', key: 'n', group: 'General', run: () => openTemplatePicker() },
   { id: 'nav.newTaskDefault', title: 'New task', key: 'N', group: 'General', run: () => openNewTaskForm() },
   { id: 'nav.ask', title: 'Ask tavya', key: 'A', group: 'General', run: () => askTavya() },
@@ -40895,6 +41038,7 @@ function openHelp() {
       + row(`${key('files.copy')} ${key('files.cut')} ${key('files.paste')}`, 'Copy, cut, paste') + row(key('files.delete'), 'Delete') + row(key('files.rename'), 'Rename')
       + row(`${key('files.newFile')} ${key('files.newFolder')} ${key('files.upload')}`, 'New file, new folder, upload')
       + row(key('files.bookmark'), 'Bookmark') + row(key('files.versions'), 'Versions of a file')
+      + row(`${key('files.ask')} · ${key('files.newTask')}`, 'Ask about it · a task with it')
       + row(`${key('files.restore')} · ${key('files.deleteForever')}`, 'In Trash: restore · delete forever')
       + row(key('files.edit'), 'Edit a file') + row(fmtKeys('meta+s'), 'Save an edit') + row(key('files.terminal'), 'Terminal')
       + row(`${key('files.nextFile')} / ${key('files.prevFile')}`, 'Next / previous file')],

@@ -350,8 +350,9 @@ async function main() {
   const { FilesActivity } = await import('./platform/files-activity.js');
   const deriveLog = (line: string) => console.warn(`[derive] ${line}`);
   const converters = Converters.fromEnv(process.env, { hosted: deployment.hosted, log: deriveLog });
+  const filesActivity = new FilesActivity({ store, files: projectFiles, git: projectRepositoryCredential(store, { hosted: deployment.hosted, githubApp }) });
   const derivations = new Derivations({ store, objects: objectStore, files: projectFiles, converters, log: deriveLog,
-    activity: new FilesActivity({ store, files: projectFiles, git: projectRepositoryCredential(store, { hosted: deployment.hosted, githubApp }) }),
+    activity: filesActivity,
     concurrency: Math.max(1, Number(process.env.KARMAX_DERIVE_CONCURRENCY) || 2) });
   resources.derivedFiles = derivations;
   derivations.start();
@@ -956,9 +957,15 @@ async function main() {
       },
     }),
     announce: (event, runId, how) => chatReplies.announce(event, runId, how),
+    // file.added reaches a run only if whoever set it up may read the file (wiki features/project-files § Automations).
+    mayReadFile: (task, event) => api.fileEventReadable(task, event),
     log: (m) => console.log('  • ' + m),
   });
   api.setTriggerArmer(triggerScheduler);
+  // Versions that added files become file.added events, off the write's hot path (src/platform/file-events.ts).
+  const { FileEvents } = await import('./platform/file-events.js');
+  const fileEvents = new FileEvents({ store, places: filesActivity, watchers: triggerScheduler, pollMs: 1_000,
+    log: (m) => console.warn('  • ' + m) });
   startupJobs.push(async () => {
     if (shuttingDown) return;
     // Error reports (wiki features/error-reports): the fixer saved before bugs
@@ -968,6 +975,7 @@ async function main() {
     await upgradeErrorFixer(store, async () => undefined).then((upgraded) => { if (upgraded) console.log('  • error reports: the fixer now keeps one task per bug'); })
       .catch((error) => console.warn('  • error reports: could not upgrade the fixer:', error instanceof Error ? error.message : String(error)));
     await triggerScheduler.start();
+    fileEvents.start();
     await recordDeploy(store).then((event) => { if (event) triggerScheduler.projectEventRecorded(event); })
       .catch((error) => console.warn('  • could not record this deploy:', error instanceof Error ? error.message : String(error)));
   });
@@ -1098,7 +1106,7 @@ async function main() {
       retentionTimer.stop(), serviceLimitsTimer.stop(), computeQueueTimer.stop(), inboxCleanup.stop(), credentialAttentionTimer.stop(), subscriptionEntitlementTimer.stop(),
       subscriptionSeatTimer.stop(),
       reconcileSweep.stop(), deploymentSweep.stop(), sharedCiRepairTimer.stop(),
-      triggerScheduler.stop(), mailPoller.stop(), worldLifecycle.stop(), delivery.stop(), githubCalls.stop(),
+      triggerScheduler.stop(), fileEvents.stop(), mailPoller.stop(), worldLifecycle.stop(), delivery.stop(), githubCalls.stop(),
       derivations.stop().finally(() => converters?.close()),
     ]);
     await step(entitlementQueues.stop());

@@ -1394,6 +1394,9 @@ export interface TaskParams {
    * wiki references written inline in the prompt/follow-ups.
    */
   wikiContext?: string[];
+  /** Files and folders of Files this task is about (src/domain/project-file-ref.ts): attached from Files' Ask about this… /
+   * Start a task with it…, the API, or a file landing (D2). The agent is told and reads them; on-demand data parts holding them are fetched. */
+  projectFiles?: import('./project-file-ref.js').ProjectFileRef[];
   base?: string;
   target?: string;
   /** role -> profile id overrides. */
