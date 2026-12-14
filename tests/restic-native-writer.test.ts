@@ -232,6 +232,47 @@ describe('a version written natively into a repository restic wrote', () => {
     expect(Object.keys(listing(f.restore(written.snapshot!))).filter((name) => name.endsWith('three.jpg'))).toEqual(['Albums/2026 summer/three.jpg']);
   }, 60_000);
 
+  it('puts back a file or folder of an earlier version without a byte of content; restic checks and restores it (Versions, Trash)', async () => {
+    const f = fixture();
+    for (let i = 0; i < 20; i++) write(f.source, `album/${i}.jpg`, seeded(`photo-${i}`, 20_000));
+    write(f.source, 'notes.txt', 'first\n');
+    const base = f.backup();
+    const before = treeIds(f, base.id);
+    const repository = await f.open();
+    // A later version: the album deleted, the notes changed, another album.jpg where the folder was.
+    // Its base names no totals: what it removes must never make the snapshot's totals negative (restic refuses those).
+    const later = await writeVersion(repository, { snapshot: base.id }, [[{ op: 'delete', path: 'album' }, { op: 'delete', path: 'notes.txt' },
+      { op: 'write', path: 'notes.txt', source: () => [Buffer.from('second\n')] }, { op: 'mkdir', path: 'album' }]], { quota: false });
+    const deleted = later.results[0]!.ok ? later.results[0]!.changes.find((change) => change.path === 'album' && change.op === 'delete') : undefined;
+    // A deleted folder's row keeps what it held.
+    expect(deleted).toEqual({ path: 'album', op: 'delete', kind: 'folder', size: 20 * 20_000 });
+    const top = await repository.tree((await repository.snapshot(base.id)).tree);
+    const old = contentIdentity(top.find((node) => node.name === 'notes.txt')!.content as string[]);
+    const restored = await writeVersion(repository, { snapshot: later.snapshot!, files: later.files, bytes: later.bytes }, [
+      // The folder back beside the one now holding its name; the file's first version back over the second.
+      [{ op: 'graft', path: 'album', from: { snapshot: base.id, path: 'album' }, free: true }],
+      [{ op: 'graft', path: 'notes.txt', from: { snapshot: base.id, path: 'notes.txt' }, expect: old }],
+      // Content that is not the version's: refused, nothing of it applied.
+      [{ op: 'graft', path: 'x.txt', from: { snapshot: base.id, path: 'notes.txt' }, expect: 'not-this-content' }],
+      [{ op: 'graft', path: 'y.txt', from: { snapshot: base.id, path: 'nothing.txt' } }],
+    ], { quota: false });
+    expect(restored.stats.dataBlobs).toBe(0);
+    expect(restored.results.map((result) => result.ok ? result.changes.map((change) => [change.op, change.path, change.kind, change.size]) : (result.error as EditRefused).kind))
+      .toEqual([[['add', 'album (restored)', 'folder', 400_000]], [['change', 'notes.txt', 'file', 6]], 'missing', 'missing']);
+    // Its totals count what came back: the 20 photos (the notes replaced a file).
+    expect(restored.files - later.files).toBe(20);
+    f.check();
+    // The grafted folder is the old tree itself; restic restores it byte for byte.
+    expect(treeIds(f, restored.snapshot!).get('album (restored)')).toBe(before.get('album'));
+    const files = listing(f.restore(restored.snapshot!));
+    const original = listing(f.restore(base.id));
+    for (let i = 0; i < 20; i++) expect(files[`album (restored)/${i}.jpg`]).toBe(original[`album/${i}.jpg`]);
+    expect(files['notes.txt']).toBe(original['notes.txt']);
+    // A snapshot no longer kept: refused as missing.
+    const gone = await writeVersion(repository, { snapshot: restored.snapshot! }, [[{ op: 'graft', path: 'z', from: { snapshot: 'f'.repeat(64), path: 'album' } }]], { quota: false });
+    expect(gone.results[0]).toEqual({ ok: false, error: expect.objectContaining({ kind: 'missing', message: 'That version is no longer kept.' }) });
+  }, 60_000);
+
   it('deduplicates against what restic stored, and restic against what it stored', async () => {
     const f = fixture();
     const shared = seeded('shared', 5 * 1024 * 1024);

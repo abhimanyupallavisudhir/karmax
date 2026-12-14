@@ -40,7 +40,8 @@ import { screenEnvironment, type SkippedEnv } from '../util/work-env.js';
 import { CHUNK_BYTES, chunkObjectKey, openCompressed, openDeterministic, openRandom,
   organizationKey, organizationKeyHandle, sha256 } from './chunk-store.js';
 import { REPOSITORY_ROUTE, RepositoryTokens, ResourceRepositoryServer, parseRepositoryName } from './resource-repository.js';
-import type { FileEdit } from './restic-native/index.js';
+import { EditRefused, nativeReads, type FileEdit } from './restic-native/index.js';
+import { trashExits } from '../store/file-trash.js';
 import { UploadError } from './resumable-uploads.js';
 import { attachmentHasUploads, deleteFileUpload, expiredFileUploads, type FileUploadRow } from '../store/file-uploads.js';
 import { NativeWriteUnavailable } from './native-write.js';
@@ -461,6 +462,8 @@ export { WorldNotRunningError };
 interface PendingFileWrite {
   batch: FileEdit[];
   activity: { actor?: string; via?: FileActivityInput['via'] };
+  /** Trash items this batch brings back: out of Trash with its version, if the batch applies. */
+  restores?: string[];
   resolve(value: { revisionId: string; changes: FileActivityChange[] }): void;
   reject(error: unknown): void;
 }
@@ -1134,14 +1137,50 @@ export class ProjectResourceService {
    * written again on the new one. A version in another storage location than
    * new ones are saved in cannot be changed this way (NativeWriteUnavailable).
    */
-  changeFiles(attachmentId: string, batch: FileEdit[], activity?: { actor?: string; via?: FileActivityInput['via'] })
+  changeFiles(attachmentId: string, batch: FileEdit[], activity?: { actor?: string; via?: FileActivityInput['via']; restores?: string[] })
     : Promise<{ revisionId: string; changes: FileActivityChange[] }> {
     return new Promise((resolve, reject) => {
       let queue = this.fileWrites.get(attachmentId);
       if (!queue) this.fileWrites.set(attachmentId, queue = { pending: [], running: false });
-      queue.pending.push({ batch, activity: activity ?? {}, resolve, reject });
+      const { restores, ...rest } = activity ?? {};
+      queue.pending.push({ batch, activity: rest, ...(restores?.length ? { restores } : {}), resolve, reject });
       if (!queue.running) void this.drainFileWrites(attachmentId, queue);
     });
+  }
+
+  /**
+   * Put back files or folders of earlier versions (Versions and Trash, wiki
+   * planned/files-drive D3, D4): each item's node, read from its version
+   * (which must still exist: its revision row, and its snapshot under the
+   * write's lock), is grafted at `to` in the next version — no bytes move,
+   * the blobs are the repository's already, so it costs what a rename does.
+   * Items arriving together go into one version (changeFiles' coalescing);
+   * each is applied or refused on its own. `restores`: the Trash item it
+   * brings back (out of Trash in the version's transaction).
+   */
+  async restoreFiles(attachmentId: string, items: ReadonlyArray<{ revisionId: string; path: string; to: string; expect?: string; free?: boolean; restores?: string }>,
+    activity: { actor: string; via?: FileActivityInput['via'] }): Promise<Array<{ ok: true; revisionId: string; path: string } | { ok: false; error: unknown }>> {
+    const attachment = await this.requiredAttachment(attachmentId);
+    // KARMAX_RESTIC_NATIVE=0 (the escape hatch): a graft needs the native writer.
+    if (!nativeReads()) throw new NativeWriteUnavailable(attachment.name);
+    const repository = await this.restic.current(attachment);
+    return Promise.all(items.map(async (item) => {
+      try {
+        const revision = await this.store.getResourceRevision(item.revisionId);
+        if (!revision || revision.attachmentId !== attachmentId) throw new EditRefused('That version is no longer kept.', 'missing');
+        if (revision.engine !== RESTIC_ENGINE) throw new EditRefused('That version is in an older storage format: restore it whole in Settings.', 'refused');
+        if (this.restic.of(attachment, revision).name !== repository.name) throw new NativeWriteUnavailable(attachment.name);
+        const ref = storedRef(revision);
+        const top = item.path.split('/')[0]!;
+        const snapshot = ref.snapshot ?? (ref.parts?.[top] && top !== ROOT_PART ? ref.parts[top]!.snapshot : ref.parts?.[ROOT_PART]?.snapshot);
+        if (!snapshot) throw new EditRefused(`${item.path} is not in that version any more.`, 'missing');
+        const { revisionId, changes } = await this.changeFiles(attachmentId, [{ op: 'graft', path: item.to, from: { snapshot, path: item.path },
+          ...(item.expect ? { expect: item.expect } : {}), ...(item.free ? { free: true } : {}) }],
+        { ...activity, ...(item.restores ? { restores: [item.restores] } : {}) });
+        // Where it landed: the graft's own row comes last (folders made on its way before it).
+        return { ok: true as const, revisionId, path: changes.at(-1)?.path ?? item.to };
+      } catch (error) { return { ok: false as const, error }; }
+    }));
   }
 
   private readonly fileWrites = new Map<string, { pending: PendingFileWrite[]; running: boolean }>();
@@ -1165,7 +1204,42 @@ export class ProjectResourceService {
     }
   }
 
-  private async writeFileRound(attachmentId: string, round: PendingFileWrite[]): Promise<void> {
+  /**
+   * A Trash item brought back once, however often it is asked (a double-click,
+   * two tabs, an agent's retry): one already out of Trash answers where it
+   * landed (or "Not in Trash" when it was deleted forever) and is not grafted
+   * again; a second ask in the same round follows the first's answer. This
+   * queue serializes an attachment's writes on this server, so the check
+   * holds until the version is recorded.
+   */
+  private async oncePerTrashItem(round: PendingFileWrite[]): Promise<PendingFileWrite[]> {
+    const ids = round.flatMap((write) => write.restores ?? []);
+    if (!ids.length) return round;
+    const out = await trashExits(this.store.db, ids);
+    const leaders = new Map<string, PendingFileWrite>();
+    const kept: PendingFileWrite[] = [];
+    for (const write of round) {
+      const id = write.restores?.[0];
+      if (id === undefined) { kept.push(write); continue; }
+      const exit = out.get(id);
+      if (exit?.how === 'restored') { write.resolve({ revisionId: exit.version ?? '', changes: [{ path: exit.path ?? '', op: 'add' }] }); continue; }
+      if (exit) { write.reject(new EditRefused('Not in Trash.', 'missing')); continue; }
+      const leader = leaders.get(id);
+      if (leader) {
+        const [resolve, reject] = [leader.resolve, leader.reject];
+        leader.resolve = (value) => { resolve(value); write.resolve(value); };
+        leader.reject = (error) => { reject(error); write.reject(error); };
+        continue;
+      }
+      leaders.set(id, write);
+      kept.push(write);
+    }
+    return kept;
+  }
+
+  private async writeFileRound(attachmentId: string, asked: PendingFileWrite[]): Promise<void> {
+    const round = await this.oncePerTrashItem(asked);
+    if (!round.length) return;
     for (let attempt = 0; ; attempt++) {
       const attachment = await this.requiredAttachment(attachmentId);
       if (!isSnapshotDriver(attachment.driver)) throw new Error('only snapshot-backed resources hold files');
@@ -1179,12 +1253,12 @@ export class ProjectResourceService {
       const parted = Boolean(ref?.parts) || onDemand(attachment);
       // A one-file resource's write (path '') replaces its one file, under the name it has.
       let only: string | undefined;
-      if (round.some((write) => write.batch.some((edit) => edit.op === 'write' && edit.path === ''))) {
+      if (round.some((write) => write.batch.some((edit) => (edit.op === 'write' || edit.op === 'graft') && edit.path === ''))) {
         const entries = ref?.snapshot ? await restic.treeAt(repository, ref.snapshot, '') : undefined;
         only = entries?.length === 1 ? entries[0]!.name : path.posix.basename(attachment.target.kind === 'path' ? attachment.target.path : '') || attachment.name;
       }
       const batches = round.map((write) => only === undefined ? write.batch
-        : write.batch.map((edit) => edit.op === 'write' && edit.path === '' ? { ...edit, path: only! } : edit));
+        : write.batch.map((edit) => (edit.op === 'write' || edit.op === 'graft') && edit.path === '' ? { ...edit, path: only! } : edit));
       const written = await restic.writeFiles(repository, ref && { ...ref, ...(current!.files != null ? { files: current!.files } : {}), bytes: current!.bytes },
         batches, { quota: true, ...(parted ? { partOf: partOfNode } : {}) });
       // A one-file resource's change is of the resource itself: path ''.
@@ -1200,11 +1274,14 @@ export class ProjectResourceService {
         : { snapshot: written.snapshot!, files: written.files, bytes: written.bytes, added: written.added };
       const fields = restic.revisionFields(capture, repository);
       const changes = written.results.flatMap((result) => result.ok ? changesOf(result.changes) : []);
+      // Where each restored Trash item landed: its graft's own row comes last.
+      const restores = written.results.flatMap((result, at) => result.ok ? (round[at]!.restores ?? [])
+        .map((id) => ({ id, path: changesOf(result.changes).at(-1)?.path ?? '' })) : []);
       const activity = round[0]!.activity;
       let revision: ResourceRevision;
       try {
         revision = await this.store.saveAndPromoteResourceRevision({ attachmentId, parentRevisionId: current?.id, ...fields,
-          metadata: { files: true } }, current?.id, activity.actor ? { changes, ...activity } : undefined);
+          metadata: { files: true } }, current?.id, activity.actor ? { changes, ...activity, ...(restores.length ? { restores } : {}) } : undefined);
       } catch (error) {
         await restic.discard(repository, written.fresh);
         // Changed meanwhile (a task's publication, another server's write): written again on the new current version.

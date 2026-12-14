@@ -526,8 +526,55 @@ describe('what a share may not do (review 1)', () => {
     expect((await f.change(f.maintainer, [{ op: 'delete', path: 'site/manual' }])).status).toBe(200);
     expect((await f.files(f.bob, 'site/manual')).status).toBe(403);
     expect((await f.shared(latest)).status).toBe(404);
-    const ended = await f.store.db.prepare("SELECT COUNT(*) AS n FROM file_grants WHERE projectId = ? AND endedWhy = 'deleted'").get(f.project.id) as { n: number };
+    const ended = await f.store.db.prepare("SELECT COUNT(*) AS n FROM file_grants WHERE projectId = ? AND endedWhy LIKE 'deleted:%'").get(f.project.id) as { n: number };
     expect(Number(ended.n)).toBe(1);
+  }, 180_000);
+});
+
+describe('Trash (C1): a restore brings back what its delete ended', () => {
+  beforeEach(() => { backend = chosen; });
+  it('opens again the shares and links a delete ended when that delete is restored, once; an older delete\'s, an expired one and Delete forever stay ended', async () => {
+    const f = await fixture();
+    await f.call('PUT', `/api/organizations/${f.organizationId}/conversation-sharing`, f.admin, { enabled: true });
+    const trash = async () => (await f.call('GET', f.projectRoute('/files/trash'), f.maintainer)).body.items as Array<{ id: string; path: string }>;
+    const restore = (id: string) => f.call('POST', f.projectRoute('/files/trash/restore'), f.maintainer, { ids: [id] });
+    // Shared with Bob and by a Latest link, then deleted (D1): neither opens.
+    expect((await f.share('site/docs', ['user:bob'])).status).toBe(200);
+    const first = linkId((await f.link('site/docs', 'latest')).body.links.find((link: any) => link.kind === 'latest').url);
+    expect((await f.change(f.maintainer, [{ op: 'delete', path: 'site/docs' }])).status).toBe(200);
+    const [d1] = await trash();
+    expect(d1!.path).toBe('site/docs');
+    // A new folder at that path, shared with Olga, Dana (whose share then expires) and a new link, deleted again (D2).
+    expect((await f.change(f.maintainer, [{ op: 'write', path: 'site/docs/new.md', text: 'new\n', expect: null }])).status).toBe(200);
+    expect((await f.share('site/docs', ['olga@elsewhere.test'])).status).toBe(200);
+    expect((await f.share('site/docs', ['dana@example.com'], 'read', { expiresAt: Date.now() + 3_600_000 })).status).toBe(200);
+    const second = linkId((await f.link('site/docs', 'latest')).body.links.find((link: any) => link.kind === 'latest').url);
+    expect((await f.files(f.olga, 'site/docs')).status).toBe(200);
+    await f.store.db.prepare("UPDATE file_grants SET expiresAt = ? WHERE grantee = 'user:dana'").run(Date.now() - 1_000);
+    expect((await f.change(f.maintainer, [{ op: 'delete', path: 'site/docs' }])).status).toBe(200);
+    expect([(await f.files(f.olga, 'site/docs')).status, (await f.shared(second)).status, (await f.files(f.bob, 'site/docs')).status, (await f.shared(first)).status])
+      .toEqual([403, 404, 403, 404]);
+    const d2 = (await trash()).find((item) => item.path === 'site/docs' && item.id !== d1!.id)!;
+    // Restoring D2 opens what D2 ended — Olga's share and the second link — not Bob's or the first link (D1 ended them), nor Dana's expired one.
+    const restored = await restore(d2.id);
+    expect(restored.body.restored, JSON.stringify(restored.body)).toEqual([{ id: d2.id, path: 'site/docs' }]);
+    expect((await f.files(f.olga, 'site/docs')).body.entries.map((entry: any) => entry.name)).toEqual(['new.md']);
+    expect((await f.shared(second)).body.entries.map((entry: any) => entry.name)).toEqual(['new.md']);
+    expect([(await f.files(f.bob, 'site/docs')).status, (await f.shared(first)).status, (await f.files(f.dana, 'site/docs')).status]).toEqual([403, 404, 403]);
+    // Restoring it again changes nothing (one live share each).
+    expect((await restore(d2.id)).body.restored).toEqual([{ id: d2.id, path: 'site/docs' }]);
+    expect((await f.dialog('site/docs')).body.people.map((person: any) => person.grantee).sort()).toEqual(['user:dana', 'user:olga']);
+    // D1 deleted forever: Bob's share and the first link stay ended for good.
+    expect((await f.call('POST', f.projectRoute('/files/trash/delete'), f.maintainer, { ids: [d1!.id] })).body.deleted).toEqual([d1!.id]);
+    expect([(await f.files(f.bob, 'site/docs')).status, (await f.shared(first)).status]).toEqual([403, 404]);
+    // Data: a shared data folder deleted and restored is shared again.
+    expect((await f.share('site/data/raw/pages', ['user:bob'])).status).toBe(200);
+    expect((await f.files(f.bob, 'site/data/raw/pages')).status).toBe(200);
+    expect((await f.change(f.maintainer, [{ op: 'delete', path: 'site/data/raw/pages' }])).status).toBe(200);
+    expect((await f.files(f.bob, 'site/data/raw/pages')).status).toBe(403);
+    const pages = (await trash()).find((item) => item.path === 'site/data/raw/pages')!;
+    expect((await restore(pages.id)).body.restored).toEqual([{ id: pages.id, path: 'site/data/raw/pages' }]);
+    expect((await f.files(f.bob, 'site/data/raw/pages')).status).toBe(200);
   }, 180_000);
 });
 

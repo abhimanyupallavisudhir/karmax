@@ -287,7 +287,8 @@ const under = (path: string, root: string) => root === '' || path === root || pa
 const moved = (path: string, from: string, to: string) => [to, path.slice(from.length).replace(/^\//, '')].filter(Boolean).join('/');
 
 /** What a batch of changes did to paths, in order (Files paths). */
-export type PathChange = { op: 'move'; from: string; to: string } | { op: 'delete'; path: string };
+/** A move or delete made through Files; a delete names its Trash item (its file_activity row) when it has one. */
+export type PathChange = { op: 'move'; from: string; to: string } | { op: 'delete'; path: string; trash?: string };
 
 /**
  * Before a batch that moves or deletes `paths` through Files: every live grant
@@ -326,16 +327,17 @@ export async function releaseFileShares(db: SqlDatabase, projectId: string, hold
     for (const table of FILE_SHARE_TABLE_NAMES) {
       const rows = await db.prepare(`SELECT * FROM ${table} WHERE projectId = ? AND endedWhy = ?`).all(projectId, `hold:${hold}`) as Row[];
       if (!rows.length) continue;
-      const states = rows.map((row) => ({ id: String(row.id), path: String(row.path), key: table === 'file_grants' ? String(row.grantee) : String(row.kind), deleted: false }));
+      const states = rows.map((row) => ({ id: String(row.id), path: String(row.path), key: table === 'file_grants' ? String(row.grantee) : String(row.kind),
+        deleted: undefined as string | undefined }));
       if (outcome !== 'failed') for (const change of outcome) for (const state of states) {
-        if (state.deleted) continue;
-        if (change.op === 'delete' && under(state.path, change.path)) state.deleted = true;
+        if (state.deleted !== undefined) continue;
+        if (change.op === 'delete' && under(state.path, change.path)) state.deleted = change.trash ? `deleted:${change.trash}` : 'deleted';
         else if (change.op === 'move' && under(state.path, change.from)) state.path = moved(state.path, change.from, change.to);
       }
       const keyColumn = table === 'file_grants' ? 'grantee' : 'kind';
       const live = new Set<string>();
       for (const state of states) {
-        if (state.deleted) { await db.prepare(`UPDATE ${table} SET endedAt = ?, endedWhy = 'deleted' WHERE id = ?`).run(at, state.id); continue; }
+        if (state.deleted !== undefined) { await db.prepare(`UPDATE ${table} SET endedAt = ?, endedWhy = ? WHERE id = ?`).run(at, state.deleted, state.id); continue; }
         const hash = pathHash(state.path);
         // One live row per path and person (or kind): the first carried there wins.
         if (live.has(`${hash}\0${state.key}`)) { await db.prepare(`UPDATE ${table} SET endedAt = ?, endedWhy = 'replaced' WHERE id = ?`).run(at, state.id); continue; }
@@ -349,27 +351,37 @@ export async function releaseFileShares(db: SqlDatabase, projectId: string, hold
 }
 
 /**
- * A deleted file or folder came back (Trash): the grants and links its delete
- * at `endedAt` ended, at or under `path`, open again — unless the path has
- * been shared with that person (or by that kind of link) again since.
+ * A deleted file or folder came back from Trash: the grants and links that
+ * delete ended (`deleted:<its Trash item>`) open again, at `to` when the
+ * restore put it elsewhere ("name (restored)") — unless that path has been
+ * shared with that person (or by that kind of link) since. Expiry stays as it
+ * was (checked when read: one that passed stays expired). Again: nothing.
  */
-export async function restoreFileShares(db: SqlDatabase, projectId: string, path: string, endedAt: number): Promise<number> {
+export async function restoreFileShares(db: SqlDatabase, projectId: string, trash: string, from: string, to: string, at: number): Promise<number> {
   return db.transaction(async () => {
     let restored = 0;
     for (const table of FILE_SHARE_TABLE_NAMES) {
       const keyColumn = table === 'file_grants' ? 'grantee' : 'kind';
-      const rows = await db.prepare(`SELECT * FROM ${table} WHERE projectId = ? AND endedAt = ? AND endedWhy = 'deleted'`).all(projectId, endedAt) as Row[];
+      const rows = await db.prepare(`SELECT * FROM ${table} WHERE projectId = ? AND endedWhy = ?`).all(projectId, `deleted:${trash}`) as Row[];
       for (const row of rows) {
-        if (!under(String(row.path), path)) continue;
+        const path = from !== to && under(String(row.path), from) ? moved(String(row.path), from, to) : String(row.path);
+        const hash = pathHash(path);
         const taken = await db.prepare(`SELECT 1 AS found FROM ${table} WHERE projectId = ? AND pathHash = ? AND ${keyColumn} = ? AND endedAt IS NULL`)
-          .get(projectId, String(row.pathHash), String(row[keyColumn])) as Row | undefined;
-        if (taken) continue;
-        await db.prepare(`UPDATE ${table} SET endedAt = NULL, endedWhy = NULL WHERE id = ?`).run(String(row.id));
+          .get(projectId, hash, String(row[keyColumn])) as Row | undefined;
+        if (taken) { await db.prepare(`UPDATE ${table} SET endedAt = ?, endedWhy = 'replaced' WHERE id = ?`).run(at, String(row.id)); continue; }
+        await db.prepare(`UPDATE ${table} SET path = ?, pathHash = ?, endedAt = NULL, endedWhy = NULL WHERE id = ?`).run(path, hash, String(row.id));
         restored++;
       }
     }
     return restored;
   });
+}
+
+/** The Trash item of a delete just made through Files: the newest deletion at that place and path (its index: idx_file_activity_file). */
+export async function latestDeletion(db: SqlDatabase, projectId: string, place: string, path: string): Promise<string | undefined> {
+  const row = await db.prepare(`SELECT id FROM file_activity WHERE projectId = ? AND place = ? AND pathHash = ? AND op = 'delete' ORDER BY at DESC, id DESC LIMIT 1`)
+    .get(projectId, place, pathHash(path)) as Row | undefined;
+  return row ? String(row.id) : undefined;
 }
 
 // ── links ────────────────────────────────────────────────────────────────────

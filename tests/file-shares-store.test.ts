@@ -143,17 +143,25 @@ describe.each(storeBackends)('file sharing store ($name)', ({ name, open }) => {
     await holdFileShares(store.db, 'p1', ['site/manual', 'site/manual/guide.md'], 'h3', 90);
     await releaseFileShares(store.db, 'p1', 'h3', [{ op: 'move', from: 'site/manual', to: 'site/book' }, { op: 'move', from: 'site/book/guide.md', to: 'site/guide.md' }], 95);
     expect((await fileGrantById(store.db, inside.id))?.path).toBe('site/guide.md');
-    // A delete: ended (not deleted), and back with a restore of that delete.
+    // A delete: ended (not deleted), naming its Trash item; back with a restore of that item, once.
     await holdFileShares(store.db, 'p1', ['site/book'], 'h4', 100);
-    await releaseFileShares(store.db, 'p1', 'h4', [{ op: 'delete', path: 'site/book' }], 110);
+    await releaseFileShares(store.db, 'p1', 'h4', [{ op: 'delete', path: 'site/book', trash: 'trash1' }], 110);
     expect(await fileGrantById(store.db, docs.id)).toBeUndefined();
     expect(await fileLinkById(store.db, latest.id)).toBeUndefined();
     expect((await projectFileGrants(store.db, 'p1')).map((row) => row.id).sort()).toEqual([inside.id, sibling.id].sort());
     const row = await store.db.prepare('SELECT endedAt, endedWhy FROM file_grants WHERE id = ?').get(docs.id) as { endedAt: number; endedWhy: string };
-    expect([Number(row.endedAt), row.endedWhy]).toEqual([110, 'deleted']);
-    expect(await restoreFileShares(store.db, 'p1', 'site/book', 110)).toBe(2);
+    expect([Number(row.endedAt), row.endedWhy]).toEqual([110, 'deleted:trash1']);
+    expect(await restoreFileShares(store.db, 'p1', 'another', 'site/book', 'site/book', 120)).toBe(0);
+    expect(await restoreFileShares(store.db, 'p1', 'trash1', 'site/book', 'site/book', 120)).toBe(2);
+    expect(await restoreFileShares(store.db, 'p1', 'trash1', 'site/book', 'site/book', 121)).toBe(0);
     expect((await fileGrantById(store.db, docs.id))?.path).toBe('site/book');
     expect((await fileLinkById(store.db, latest.id))?.path).toBe('site/book');
+    // Restored beside a new one ("name (restored)"): they open where it landed.
+    await holdFileShares(store.db, 'p1', ['site/book'], 'h5', 130);
+    await releaseFileShares(store.db, 'p1', 'h5', [{ op: 'delete', path: 'site/book', trash: 'trash2' }], 140);
+    expect(await restoreFileShares(store.db, 'p1', 'trash2', 'site/book', 'site/book (restored)', 150)).toBe(2);
+    expect((await fileGrantById(store.db, docs.id))?.path).toBe('site/book (restored)');
+    expect((await granteeProjectGrants(store.db, 'user:bob', 'p1', 0)).map((root) => root.path)).toContain('site/book (restored)');
     await store.close();
   });
 

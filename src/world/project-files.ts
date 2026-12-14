@@ -132,6 +132,35 @@ export interface OpenedFile { node: FileNode; size: number; stream: Readable; do
 /** Where a path stands in its repository's branch tasks start from (`repositoryPresence`). */
 export type RepositoryPresence = { state: 'present'; size?: number } | { state: 'deleted' | 'untracked' };
 
+/** One commit of a Git file's history (ProjectFiles.gitHistory). */
+export interface GitFileVersion { commit: string; at: number; author: string; email: string; subject: string;
+  /** The file's path inside the repository at that commit. */
+  path: string; blob?: string; size?: number }
+
+/** `git log --follow --raw -z` with gitHistory's format: one entry per commit, the file's path and blob after it (none: deleted there). */
+export function parseFileLog(stdout: string): GitFileVersion[] {
+  const out: GitFileVersion[] = [];
+  for (const record of stdout.split('\x1e')) {
+    if (!record) continue;
+    const end = record.indexOf('\0');
+    const [commit, at, author, email, ...subject] = (end < 0 ? record : record.slice(0, end)).split('\x1f');
+    if (!commit || !/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(commit)) continue;
+    const fields = end < 0 ? [] : record.slice(end + 1).replace(/^\n/, '').split('\0');
+    let path = '', blob: string | undefined;
+    for (let i = 0; i < fields.length;) {
+      const meta = fields[i++]!;
+      if (!meta.startsWith(':')) continue;
+      const [, newMode, , newId, status] = meta.slice(1).split(' ');
+      const first = fields[i++] ?? '';
+      const second = status?.startsWith('R') || status?.startsWith('C') ? fields[i++] ?? '' : undefined;
+      path = second ?? first;
+      blob = status?.startsWith('D') || !newId || /^0+$/.test(newId) || newMode === '160000' ? undefined : newId;
+    }
+    out.push({ commit, at: Number(at) * 1000, author: author ?? '', email: email ?? '', subject: subject.join('\x1f'), path, ...(blob ? { blob } : {}) });
+  }
+  return out;
+}
+
 export class FileNotFoundError extends Error {}
 export class FileAccessError extends Error {}
 /** A folder holds more files than one pin keeps offline. */
@@ -333,6 +362,37 @@ export class ProjectFiles {
       if (!(size <= maxBytes)) return undefined;
       const blob = catBlob(mirror, version);
       return readAll(blob.stream, blob.done);
+    });
+  }
+
+  /**
+   * A Git file's versions (wiki planned/files-drive D3): the commits of the
+   * branch the default view shows that touched it, newest first, following
+   * renames (`git log --follow`), read from the host's mirror. `skip` commits
+   * are passed (a page's cursor); a commit that deleted the path is not a
+   * version. Each names the file's path then, its blob and size.
+   */
+  async gitHistory(projectId: string, relative: string, options: { skip?: number; limit: number }): Promise<{ commits: GitFileVersion[]; next?: number }> {
+    const segments = splitPath(relative);
+    const layout = await this.projectLayout(projectId, {});
+    const { mount, checkout } = placeOf(segments, layout.mounts, layout.checkouts);
+    if (mount || !checkout || segments.length <= checkout.segments.length) throw new FileNotFoundError(`Nothing at ${segments.join('/')}`);
+    const rel = segments.slice(checkout.segments.length).join('/');
+    const skip = Math.max(0, Math.floor(options.skip ?? 0)), limit = Math.max(1, Math.min(200, Math.floor(options.limit)));
+    return this.withRepository(projectId, checkout, async (mirror, commit) => {
+      const log = await git(mirror, ['log', '--follow', '--format=%x1e%H%x1f%at%x1f%an%x1f%ae%x1f%s', '--raw', '--no-abbrev', '-z',
+        `--skip=${skip}`, `-n${limit + 1}`, commit, '--', rel], { timeoutMs: 60_000 });
+      if (log.code !== 0) throw new Error(firstLine(log.stderr || 'git log failed'));
+      const parsed = parseFileLog(log.stdout);
+      const more = parsed.length > limit;
+      const commits = parsed.slice(0, limit).filter((entry) => entry.blob);
+      const blobs = [...new Set(commits.map((entry) => entry.blob!))];
+      if (blobs.length) {
+        const checked = await gitWithInput(mirror, ['cat-file', '--batch-check=%(objectname) %(objectsize)'], `${blobs.join('\n')}\n`, {});
+        const sizes = new Map(checked.stdout.split('\n').map((line) => line.split(' ')).filter((parts) => /^\d+$/.test(parts[1] ?? '')).map((parts) => [parts[0]!, Number(parts[1])]));
+        for (const entry of commits) if (sizes.has(entry.blob!)) entry.size = sizes.get(entry.blob!);
+      }
+      return { commits, ...(more ? { next: skip + limit } : {}) };
     });
   }
 

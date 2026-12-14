@@ -154,7 +154,13 @@ type IndexOp =
   | { op: 'write'; path: string; source: string; expect?: string | null }
   | { op: 'delete'; path: string }
   | { op: 'copy'; from: string; to: string }
-  | { op: 'mkdir'; path: string };
+  | { op: 'mkdir'; path: string }
+  | GitGraft;
+
+/** A file or folder of an earlier commit put back at `path` (Versions and Trash):
+ * its blobs, no bytes; `free` puts it beside what is there as "name (restored)".
+ * `landed`: where it went, once committed. */
+interface GitGraft { op: 'graft'; path: string; commit: string; from: string; free?: boolean; landed?: string }
 
 /** Where an upload is best kept (the file manager's recommendation). */
 export type Keep = 'git' | 'data' | 'secret';
@@ -259,6 +265,40 @@ export class ProjectFileChanges {
       }
       return result;
     } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
+  }
+
+  /**
+   * Put back files or folders of earlier commits (Versions and Trash, wiki
+   * planned/files-drive D3, D4) on the default view's branches: one commit
+   * per repository, its blobs taken from `commit` (no bytes move), pushed as
+   * any Files change. `free`: something there already → "name (restored)";
+   * otherwise a file replaces a file (a version restored). Returns each
+   * item's path inside its repository as committed.
+   */
+  async restoreInBranches(projectId: string, items: ReadonlyArray<{ repository: string; commit: string; from: string; to: string; free?: boolean }>,
+    author: FileChangeAuthor, options: Pick<ApplyOptions, 'mayCommit'>): Promise<{ commits: FileChangeResult['commits']; landed: string[] }> {
+    const places = await this.deps.files.writePlaces(projectId, { kind: 'default' });
+    if (places.kind !== 'branch') throw new FileAccessError('Restore into the default view.');
+    const grafts = items.map((item): GitGraft => ({ op: 'graft', path: item.to, commit: item.commit, from: item.from, ...(item.free ? { free: true } : {}) }));
+    const byRepository = new Map<GitPlace, GitGraft[]>();
+    items.forEach((item, at) => {
+      const place = places.checkouts.find((checkout) => checkout.name === item.repository);
+      if (!place) throw new FileNotFoundError('That repository is no longer in this project.');
+      byRepository.set(place, [...byRepository.get(place) ?? [], grafts[at]!]);
+    });
+    for (const place of byRepository.keys())
+      if (options.mayCommit && !(await options.mayCommit(place.branch)))
+        throw new FileAccessError(`Changing ${place.branch} needs permission to land work on it (merge-into:${place.branch}).`);
+    const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-file-restore-'));
+    const commits: FileChangeResult['commits'] = [];
+    try {
+      let index = 0;
+      for (const [place, ops] of byRepository) {
+        const commit = await this.commitTo(projectId, place, ops, author, path.join(scratch, `repository-${index++}`));
+        if (commit) commits.push({ repository: place.name, branch: place.branch, commit });
+      }
+    } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
+    return { commits, landed: grafts.map((graft) => graft.landed ?? graft.path) };
   }
 
   /** An edit made offline (wiki features/offline-files § Offline edits):
@@ -685,6 +725,24 @@ export class ProjectFileChanges {
               empty ||= (await run(['hash-object', '-w', '--stdin'], '')).trim();
               tree.set({ mode: '100644', object: empty, path: keep });
             }
+          } else if (op.op === 'graft') {
+            if (!/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(op.commit)) throw new FileNotFoundError('That version is no longer in the repository.');
+            const listed = await git(clone, ['ls-tree', '-r', '-z', '--full-tree', op.commit, '--', op.from], { env: indexEnv });
+            if (listed.code !== 0) throw new FileNotFoundError('That version is no longer in the repository.');
+            const entries = listed.stdout.split('\0').flatMap((record) => {
+              const match = /^(\d{6}) blob ([0-9a-f]{40,64})\t([\s\S]+)$/.exec(record);
+              return match && (match[3] === op.from || match[3]!.startsWith(`${op.from}/`)) ? [{ mode: match[1]!, object: match[2]!, path: match[3]! }] : [];
+            });
+            if (!entries.length) throw new FileNotFoundError(`${op.from} is not in that version.`);
+            const file = entries.length === 1 && entries[0]!.path === op.from;
+            let to = op.path;
+            if (tree.under(to).length) {
+              if (op.free) to = freeIndexName(tree, to);
+              else if (!file || !tree.get(to)) throw new FileConflictError(`${to} already exists.`);
+            }
+            tree.refuseFileOnTheWay(to);
+            for (const entry of entries) tree.set({ mode: entry.mode, object: entry.object, path: `${to}${entry.path.slice(op.from.length)}` });
+            op.landed = to;
           } else if (op.op === 'delete') {
             const gone = tree.under(op.path);
             if (!gone.length) throw new FileNotFoundError(`Nothing at ${op.path}`);
@@ -795,6 +853,18 @@ function parentsOf(rel: string): string[] {
   return parts.slice(1).map((_, at) => parts.slice(0, at + 1).join('/'));
 }
 
+/** "name (restored).ext", then "(restored 2)"…: the first path nothing holds. */
+function freeIndexName(tree: IndexModel, rel: string): string {
+  const slash = rel.lastIndexOf('/');
+  const folder = rel.slice(0, slash + 1), name = rel.slice(slash + 1);
+  const dot = name.lastIndexOf('.');
+  const [stem, ext] = dot > 0 ? [name.slice(0, dot), name.slice(dot)] : [name, ''];
+  for (let n = 1; ; n++) {
+    const candidate = `${folder}${stem} (restored${n > 1 ? ` ${n}` : ''})${ext}`;
+    if (!tree.under(candidate).length) return candidate;
+  }
+}
+
 function parseIndex(output: string): IndexEntry[] {
   const entries: IndexEntry[] = [];
   for (const record of output.split('\0')) {
@@ -823,6 +893,8 @@ export function commitMessage(ops: Array<{ op: string; path?: string; from?: str
     copies = ops.filter((op) => op.op === 'copy'), folders = ops.filter((op) => op.op === 'mkdir');
   // A move is a copy and a delete of where it came from.
   const moves = copies.filter((copy) => deletes.some((op) => op.path === copy.from));
+  const grafts = ops.filter((op) => op.op === 'graft');
+  if (grafts.length && grafts.length === ops.length) return grafts.length === 1 ? `Restore ${name(grafts[0]!.path)}` : `Restore ${grafts.length} items`;
   if (ops.length === 1 && writes.length === 1) return `Update ${name(writes[0]!.path)}`;
   if (moves.length === 1 && ops.length === 2) return `Rename ${name(moves[0]!.from)} to ${name(moves[0]!.to)}`;
   if (ops.length === 1 && deletes.length === 1) return `Delete ${name(deletes[0]!.path)}`;

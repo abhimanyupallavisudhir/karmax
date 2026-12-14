@@ -116,6 +116,7 @@ import { materializeGitCredential } from '../world/git-credential.js';
 type Repository = import('../domain/types.js').Repository;
 import { projectArtifactGallery, projectBookmarkGallery, projectFileBookmarkGallery, shownFileBookmarks, type GalleryEntry } from '../platform/artifact-gallery.js';
 import { FilesActivity, type FilesAccess, type FilesCaller } from '../platform/files-activity.js';
+import { FilesVersions } from '../platform/files-versions.js';
 import { activityActor } from '../domain/file-activity.js';
 import { checkOfflinePins, OFFLINE_CHECK_MAX } from '../world/offline-files.js';
 import { filesTopLevelData } from '../world/data-disk.js';
@@ -126,7 +127,7 @@ import { ResumableUploads, UploadError } from '../world/resumable-uploads.js';
 import type { FileUploadRow } from '../store/file-uploads.js';
 import type { FileEdit } from '../world/restic-native/index.js';
 import { createFileLinkFor, fileLinkView, publicFileLink, publicFilesHtml } from './file-sharing.js';
-import { deleteFileLink, fileLinksAt, projectFileGrants, projectFileLinks, updateFileLink, FILE_LINK_KINDS, holdFileShares, releaseFileShares, type FileLink, type FileLinkKind, type PathChange } from '../store/file-shares.js';
+import { deleteFileLink, fileLinksAt, projectFileGrants, projectFileLinks, updateFileLink, FILE_LINK_KINDS, holdFileShares, latestDeletion, releaseFileShares, type FileLink, type FileLinkKind, type PathChange } from '../store/file-shares.js';
 import { moveFileBookmarks } from '../store/file-activity.js';
 import { FileShares } from '../platform/file-shares.js';
 import { FILE_SHARE_REACH, fileShareRoots, outsideSharingAllowed, setOutsideSharing, shareReach } from '../platform/authz/rules/file-shares.js';
@@ -577,6 +578,9 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   // Files' activity log, opened files, Recent and file bookmarks (wiki planned/files-drive D2, D7, D8): reading Files is
   // the route's right; data needs project:settings:read and changing a bookmark the right to change files there, decided in the service.
   if (/^\/api\/projects\/[^/]+\/files\/(?:activity|opens|recent)$/.test(p)) return 'repository:read';
+  // Versions and Trash (wiki planned/files-drive D3, D4): reading Files is the route's right; data needs project:settings:read,
+  // and restoring or deleting forever the right to change files there (merge-into:<branch>, data project:settings:write), decided in the service.
+  if (/^\/api\/projects\/[^/]+\/files\/(?:versions(?:\/raw|\/restore)?|trash(?:\/restore|\/delete|\/undelete|\/empty(?:\/undo)?)?)$/.test(p)) return 'repository:read';
   if (/^\/api\/projects\/[^/]+\/bookmarks$/.test(p)) return 'repository:read';
   if (/^\/api\/organizations\/[^/]+\/files\/recent$/.test(p) && read) return 'organization:read';
   // Public links to a snapshot of a path: anyone who reads Files sees them; making or revoking one is its own capability.
@@ -6945,11 +6949,12 @@ export class Gateway {
               .catch((release) => console.error('[file share] releasing shares held for a change failed:', release instanceof Error ? release.message : release));
             throw error;
           }
-          if (hold) await this.followSharedPaths(projectId, hold, followed);
+          // Each commit pushed, into the file activity log from its own diff (data versions wrote theirs with them),
+          // before what was held follows: a delete's shares end naming its Trash item, for a restore to open them again.
+          try { await this.recordFilesCommits(projectId, result.commits, activityActor(actorPrincipal(callerIdentity.actor)), via); }
+          finally { if (hold) await this.followSharedPaths(projectId, hold, followed); }
           // Resumable uploads written are used up (their blobs are the version's now).
           for (const upload of resumable) await this.deps.resources?.usedUpload(upload).catch(() => undefined);
-          // Each commit pushed, into the file activity log from its own diff (data versions wrote theirs with them).
-          await this.recordFilesCommits(projectId, result.commits, activityActor(actorPrincipal(callerIdentity.actor)), via);
           await this.deps.authorization?.audit(actorPrincipal(callerIdentity.actor), 'files.change', `project:${projectId}`,
             { view, changes: changes.map((change) => ({ op: change.op, ...('path' in change ? { path: change.path } : { from: change.from, to: change.to }) })), commits: result.commits,
               ...('merge' in result ? { merge: result.merge } : {}) });
@@ -7110,6 +7115,63 @@ export class Gateway {
           const message = error instanceof Error ? error.message : String(error);
           return this.json(res, error instanceof FileNotFoundError ? 404 : error instanceof FileAccessError ? 403
             : (error as { status?: number })?.status === 409 ? 409 : /project not found/.test(message) ? 404 : 502, { error: message });
+        }
+      }
+      // Versions and Trash (wiki planned/files-drive D3, D4; features/project-files § Versions and Trash).
+      const filesTime = p.match(/^\/api\/projects\/([^/]+)\/files\/(versions|versions\/raw|versions\/restore|trash|trash\/restore|trash\/delete|trash\/undelete|trash\/empty|trash\/empty\/undo)$/);
+      if (filesTime) {
+        const [, projectId, what] = filesTime;
+        if (!(await store.getProject(projectId!))) return this.json(res, 404, { error: 'project not found' });
+        const service = this.filesVersions();
+        const caller = this.filesCaller(session, callerIdentity);
+        const read = method === 'GET' || method === 'HEAD';
+        try {
+          const limit = Number(url.searchParams.get('limit') || 0) || undefined;
+          const cursor = url.searchParams.get('cursor') ?? undefined;
+          if (what === 'versions' && read) {
+            const where = url.searchParams.get('path');
+            if (!where) return this.json(res, 400, { error: 'path must name a file in Files' });
+            res.setHeader('cache-control', 'private, no-cache');
+            return this.json(res, 200, await service.versions(caller, projectId!, where, { ...(cursor ? { cursor } : {}), ...(limit ? { limit } : {}) }));
+          }
+          if (what === 'versions/raw' && read) {
+            const where = url.searchParams.get('path'), id = url.searchParams.get('id');
+            if (!where || !id) return this.json(res, 400, { error: 'path and id (a version\'s, from files/versions) are needed' });
+            return await service.openVersion(caller, projectId!, where, id, (file) => this.sendProjectFile(req, res, file, url.searchParams.has('download')));
+          }
+          if (what === 'trash' && read) {
+            res.setHeader('cache-control', 'private, no-cache');
+            return this.json(res, 200, await service.trash(caller, projectId!, { ...(url.searchParams.get('place') ? { place: url.searchParams.get('place')! } : {}),
+              ...(cursor ? { cursor } : {}), ...(limit ? { limit } : {}) }));
+          }
+          if (method !== 'POST') return this.json(res, 405, { error: 'GET files/versions?path= | files/versions/raw?path=&id= | files/trash?place=; POST files/versions/restore {path, id} | files/trash/{restore,delete,undelete} {ids} | files/trash/empty {place?} | files/trash/empty/undo {undo}' });
+          const body = await this.body(req);
+          let answer: unknown;
+          if (what === 'versions/restore') {
+            if (typeof body.path !== 'string' || typeof body.id !== 'string') return this.json(res, 400, { error: 'path (the file in Files) and id (a version\'s, from files/versions) are needed' });
+            answer = await service.restoreVersion(caller, projectId!, body.path, body.id, await this.commitAuthor(session));
+          } else if (what === 'trash/empty') {
+            answer = await service.empty(caller, projectId!, typeof body.place === 'string' ? { place: body.place } : {});
+          } else if (what === 'trash/empty/undo') {
+            if (typeof body.undo !== 'string') return this.json(res, 400, { error: 'undo must be what Empty trash answered' });
+            answer = await service.undoEmpty(caller, projectId!, body.undo);
+          } else {
+            const ids = Array.isArray(body.ids) ? body.ids : undefined;
+            if (!ids) return this.json(res, 400, { error: 'ids must list Trash items (their id from files/trash)' });
+            if (what === 'trash/restore') {
+              const restored = await service.restore(caller, projectId!, ids, await this.commitAuthor(session));
+              // Nothing came back because the organization's storage is full: 507, as every refusal for room.
+              if (!restored.restored.length && restored.failed.some((item) => item.storageFull)) return this.json(res, 507, restored);
+              answer = restored;
+            } else answer = what === 'trash/delete' ? await service.deleteForever(caller, projectId!, ids) : await service.undelete(caller, projectId!, ids);
+          }
+          // The `files` change notice follows (FILES_ROUTES in change-notices.ts).
+          return this.json(res, 200, answer);
+        } catch (error) {
+          if (res.headersSent) return void res.destroy();
+          const message = error instanceof Error ? error.message : String(error);
+          return this.json(res, error instanceof FileNotFoundError ? 404 : error instanceof StorageQuotaError ? 507 : error instanceof FileAccessError ? 403
+            : error instanceof FileConflictError ? 409 : /project not found/.test(message) ? 404 : 502, { error: message });
         }
       }
       const projectWorkspace = p.match(/^\/api\/projects\/([^/]+)\/workspace$/);
@@ -14026,6 +14088,15 @@ export class Gateway {
     return answer;
   }
 
+  private filesVersionsService?: FilesVersions;
+  /** Files' Versions and Trash (wiki planned/files-drive D3, D4). */
+  private filesVersions(): FilesVersions {
+    return this.filesVersionsService ??= new FilesVersions({ store: this.deps.store, activity: this.filesActivity(), files: this.projectFiles(),
+      ...(this.deps.resources ? { resources: this.deps.resources } : {}), changes: () => this.fileChanges(),
+      recordCommits: (projectId, commits, principal) => this.recordFilesCommits(projectId, commits, activityActor(principal), 'files'),
+      seal: (purpose, message) => this.artifactUrls.seal(purpose, message) });
+  }
+
   /** What a request's caller may read and change in a project's Files, asked of the permission engine once per project. */
   private filesCaller(session: { apiToken: string }, identity: { actor: Parameters<typeof actorPrincipal>[0] }, request?: object): FilesCaller {
     const access = new Map<string, Promise<FilesAccess>>();
@@ -14036,7 +14107,7 @@ export class Gateway {
       mayWrite: async (projectId, place, filesPath) => {
         const roots = (await accessTo(projectId)).roots;
         // Through shares, as a change there is decided (sharedChangesRefusal): inside a Can edit share made at or inside its place, never the shared item itself.
-        if (roots) return this.shareChangesPlace(roots, splitPath(filesPath), place, false);
+        if (roots) return filesPath !== undefined && this.shareChangesPlace(roots, splitPath(filesPath), place, false);
         return (await this.authz.check(session.apiToken, place.kind === 'data' ? 'project:settings:write' : `merge-into:${place.branch}`, { projectId })).ok;
       },
     };
@@ -14070,8 +14141,15 @@ export class Gateway {
   private async followSharedPaths(projectId: string, hold: string, changes: readonly PathChange[]): Promise<void> {
     const places = await Promise.all(changes.map(async (change) => change.op !== 'move' ? undefined
       : Promise.all([this.filesActivity().locate(projectId, change.from).catch(() => undefined), this.filesActivity().locate(projectId, change.to).catch(() => undefined)])));
+    // A delete names its Trash item (Files' Versions and Trash restores what it ended: FilesVersions.restore).
+    const named = await Promise.all(changes.map(async (change): Promise<PathChange> => {
+      if (change.op !== 'delete') return change;
+      const located = await this.filesActivity().locate(projectId, change.path).catch(() => undefined);
+      const trash = located && await latestDeletion(this.deps.store.db, projectId, located.info.place, located.inside);
+      return trash ? { ...change, trash } : change;
+    }));
     await this.deps.store.db.transaction(async () => {
-      await releaseFileShares(this.deps.store.db, projectId, hold, changes, Date.now());
+      await releaseFileShares(this.deps.store.db, projectId, hold, named, Date.now());
       for (const located of places) {
         const [from, to] = located ?? [];
         if (from && to) await moveFileBookmarks(this.deps.store.db, projectId, { place: from.info.place, path: from.inside }, { place: to.info.place, path: to.inside });

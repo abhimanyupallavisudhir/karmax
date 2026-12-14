@@ -207,3 +207,12 @@ bookmarks and the activity log.
 0.75 ms on PostgreSQL (0.19 ms SQLite: no share lookup); someone holding only shares 2.5 ms (0.65 ms), of which the
 grants read 0.28 ms (0.10 ms); a stranger refused 1.6 ms (0.34 ms); a Shared with me page 0.57–0.62 ms (0.22 ms), every
 read an index scan; a rename through Files in a project with ≈500 live grants 53 ms (77 ms). Wiki `features/project-files` § Sharing.
+
+## Versions and Trash (files-versions-trash-*)
+
+`benchmarks/files-versions-trash.ts` (task #1436, Files' Versions and Trash): among 1,000,000 other `file_activity` rows,
+a file with 1,000 versions (300 expired) and a project with 100,000 deletions, on PostgreSQL 16 and SQLite, then a
+deleted folder of 10,000 files restored through the real API ([files-versions-trash-2026-12-13.json](files-versions-trash-2026-12-13.json),
+medians of 7 with every plan; the tree merged with B1b). PostgreSQL: Versions' first page 3.6 ms (every page of the file
+40 ms); Trash's first page 1.9 ms, 100 pages deep 1.4 ms, after 10,000 deleted forever 22 ms; Delete forever of 1,000 items 24 ms;
+Empty trash 1.6 ms; restoring the 10,000-file folder 0.24 s (data) and 1.5 s (Git). Wiki `features/project-files` § Versions and Trash, `planned/files-drive` § C1 measured.

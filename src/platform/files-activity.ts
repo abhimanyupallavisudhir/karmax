@@ -37,8 +37,11 @@ export interface FilesCaller {
   /** Who they are (an API principal: `user:<id>`, a task's agent…). */
   principal: string;
   access(projectId: string): Promise<FilesAccess>;
-  /** May they change files at this place (merge-into its branch; data: project:settings:write; a share: Can edit on that path)? */
-  mayWrite(projectId: string, place: PlaceInfo, filesPath: string): Promise<boolean>;
+  /**
+   * May they change files at this place (merge-into its branch; data: project:settings:write)?
+   * Someone holding only shares: Can edit on `filesPath`; without one (the whole place), no.
+   */
+  mayWrite(projectId: string, place: PlaceInfo, filesPath?: string): Promise<boolean>;
 }
 
 /** A repository or data resource of a project, as Files lays it out. */
@@ -46,7 +49,7 @@ export type PlaceInfo =
   | { kind: 'repository'; place: string; segments: string[]; branch: string; role: 'development' | 'project-wiki' }
   | { kind: 'data'; place: string; segments: string[]; name: string; shape: 'directory' | 'file' };
 
-type Layout = Extract<WritePlaces, { kind: 'branch' }>;
+export type Layout = Extract<WritePlaces, { kind: 'branch' }>;
 
 /** A row of the log as the API answers it: where it is in Files, and who did it in words. */
 export interface ActivityView extends Omit<FileActivityRow, 'id'> {
@@ -100,7 +103,7 @@ export class FilesActivity {
   private now(): number { return this.deps.now?.() ?? Date.now(); }
 
   /** The project's places in its default view, read at most every few seconds. */
-  private layout(projectId: string): Promise<Layout> {
+  layout(projectId: string): Promise<Layout> {
     const known = this.layouts.get(projectId);
     if (known && this.now() - known.at < LAYOUT_MS) return known.layout;
     const layout = this.deps.files.writePlaces(projectId, { kind: 'default' }) as Promise<Layout>;
@@ -124,7 +127,7 @@ export class FilesActivity {
   }
 
   /** A place's path in Files now; undefined for a place the project no longer has. */
-  private async placeInfo(projectId: string, place: string): Promise<PlaceInfo | undefined> {
+  async placeInfo(projectId: string, place: string): Promise<PlaceInfo | undefined> {
     const layout = await this.layout(projectId);
     const mount = layout.mounts.find((candidate) => candidate.id === place);
     if (mount) return dataInfo(mount);
@@ -132,7 +135,7 @@ export class FilesActivity {
     return checkout ? { kind: 'repository', place: checkout.name, segments: checkout.segments, branch: checkout.branch, role: checkout.role } : undefined;
   }
 
-  private filesPath(info: PlaceInfo, inside: string): string {
+  filesPath(info: PlaceInfo, inside: string): string {
     return [...info.segments, ...(inside ? inside.split('/') : [])].join('/');
   }
 
@@ -142,7 +145,7 @@ export class FilesActivity {
    * holding only shares: what is shared with them (data only if its sharer
    * could read data); without `inside`, whether any of the place is.
    */
-  private async readable(caller: FilesCaller, projectId: string, info: PlaceInfo | undefined, inside?: string): Promise<boolean> {
+  async readable(caller: FilesCaller, projectId: string, info: PlaceInfo | undefined, inside?: string): Promise<boolean> {
     if (!info) return false;
     const access = await caller.access(projectId);
     if (!access.read) return false;
@@ -153,7 +156,7 @@ export class FilesActivity {
   }
 
   /** Where `filesPath` lives, for a caller who may read it; else "nothing at" (never "you may not"). */
-  private async readablePlace(caller: FilesCaller, projectId: string, filesPath: string): Promise<{ info: PlaceInfo; inside: string }> {
+  async readablePlace(caller: FilesCaller, projectId: string, filesPath: string): Promise<{ info: PlaceInfo; inside: string }> {
     const access = await caller.access(projectId);
     let located: Awaited<ReturnType<FilesActivity['locate']>>;
     try { located = await this.locate(projectId, filesPath); }
@@ -389,7 +392,7 @@ function dataInfo(mount: DataPlace): PlaceInfo {
 }
 
 /** Who did something, in words: a person's name, or a task's number (and title). */
-class Labels {
+export class Labels {
   private readonly known = new Map<string, Promise<{ actorLabel?: string }>>();
   constructor(private readonly store: Store) {}
   of(actor: string): Promise<{ actorLabel?: string }> {
