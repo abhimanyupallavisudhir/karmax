@@ -78,9 +78,12 @@ export interface ApplyOptions {
   mayCommit?: (branch: string) => Promise<boolean>;
   /** May the caller change the project's data and secrets (project:settings:write)? */
   mayKeep?: () => Promise<boolean>;
-  /** How the change came (the file activity log's `via`): an offline edit, or Files (default). */
-  via?: 'files' | 'offline';
+  /** How the change came (the file activity log's `via`): an offline edit, a sync client (the desktop apps, WebDAV), or Files (default). */
+  via?: FileChangeVia;
 }
+
+/** How a change came, as the file activity log records it. */
+export type FileChangeVia = 'files' | 'offline' | 'sync';
 
 export interface FileChangeAuthor { name: string; email: string }
 
@@ -91,6 +94,9 @@ export interface FileChangeResult {
   data?: Array<{ name: string; created?: true }>;
   /** Secrets stored (their names). */
   secrets?: string[];
+  /** Each data file written, by its Files path: the version it has now (its content identity, as Files lists it). A sync
+   * client keeps it as the version it holds, never mistaking its own write for someone else's (planned/files-drive P4-2). */
+  versions?: Record<string, string>;
 }
 
 /** Where a kept file goes, inside its repository's folder. */
@@ -103,7 +109,7 @@ export interface FileKeeping {
   /** Change a resource's files natively: one batch, applied whole (or refused
    * with restic-native's EditRefused), in its next version. NativeWriteUnavailable
    * when this version cannot be changed so (then `restore` and `save` do it). */
-  change?(attachmentId: string, ops: DataOp[], via: 'files' | 'offline'): Promise<void>;
+  change?(attachmentId: string, ops: DataOp[], via: FileChangeVia): Promise<{ versions: Record<string, string> } | void>;
   /** The resource's current version into `target` (refusing one over `maxBytes`). */
   restore(attachmentId: string, target: string, maxBytes: number): Promise<{ revisionId?: string }>;
   /** `source` (a folder, or a file-shaped resource's one file) as its new current version, if it is still `baseRevisionId`. */
@@ -618,8 +624,10 @@ export class ProjectFileChanges {
       (result.data ??= []).push({ name, created: true });
     }
     for (const [mount, ops] of byData) {
-      await this.changeData(mount, ops, path.join(scratch, `data-${index++}`), options.via ?? 'files');
+      const written = await this.changeData(mount, ops, path.join(scratch, `data-${index++}`), options.via ?? 'files');
       (result.data ??= []).push({ name: mount.name });
+      for (const [inside, version] of Object.entries(written?.versions ?? {}))
+        (result.versions ??= {})[[...mount.segments, ...(inside ? inside.split('/') : [])].join('/')] = version;
     }
     for (const [place, ops] of byRepository) {
       const commit = await this.commitTo(projectId, place, ops, author, path.join(scratch, `repository-${index++}`));
@@ -638,7 +646,7 @@ export class ProjectFileChanges {
 
   /** One new version of a data resource: natively, its changes alone;
    * otherwise its current one restored, changed, saved. */
-  private async changeData(mount: DataPlace, ops: DataOp[], scratch: string, via: 'files' | 'offline'): Promise<void> {
+  private async changeData(mount: DataPlace, ops: DataOp[], scratch: string, via: FileChangeVia): Promise<{ versions: Record<string, string> } | void> {
     const keeping = this.deps.keeping!;
     const stored = ops.some((op) => op.op === 'write' && op.stored);
     if (stored && !(keeping.change && nativeReads())) throw new FileAccessError(RESUMABLE_UNAVAILABLE);

@@ -49,11 +49,56 @@ export interface FileEntry {
   modified?: number;
   /** What mounts here: a repository's checkout, the project wiki, or a data resource. */
   mount?: 'repository' | 'wiki' | 'data';
+  /** A file's version, only when asked (`versions=1`, pageListing): as Files gives the file itself. */
+  version?: string;
 }
 
 /** Each listed file's content — a data file's content identity, a Git file's blob id — kept beside its entry and out of
  * every answer (JSON never sees it): what derived files (thumbnails, previews) are keyed by. */
 export const entryContent = new WeakMap<FileEntry, { kind: 'data' | 'git'; id: string }>();
+
+/** The most entries one listing page holds (`limit`). */
+export const LISTING_PAGE_MAX = 10_000;
+
+/** How a sync client reads a folder (wiki planned/files-drive § Phase 4 design, P4-2): `versions` adds each file's
+ * version (its content identity: a data file's content id, a Git file's blob id); `limit` pages the entries by
+ * name in code-point order (stable whatever the locale), `after` the last name of the page before. */
+export interface ListingPage { versions?: boolean; limit?: number; after?: string }
+
+/** `?versions=1&limit=&after=` as a ListingPage, or why not. */
+export function listingPageOf(params: URLSearchParams): ListingPage | { error: string } {
+  const page: ListingPage = {};
+  if (params.get('versions') === '1') page.versions = true;
+  if (params.has('limit')) {
+    const limit = Number(params.get('limit'));
+    if (!Number.isInteger(limit) || limit < 1 || limit > LISTING_PAGE_MAX) return { error: `limit must be a whole number from 1 to ${LISTING_PAGE_MAX}` };
+    page.limit = limit;
+  }
+  if (params.has('after')) page.after = params.get('after')!;
+  return page;
+}
+
+const codePoints = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+
+/** A directory's entries as `page` asks: unchanged without it; with `limit`, one page and `next` while more remain. */
+export function pageListing<T extends FileNode>(node: T, page: ListingPage): T & { next?: string } {
+  if (node.kind !== 'directory' || !node.entries || (!page.versions && page.limit === undefined && page.after === undefined)) return node;
+  let entries = node.entries;
+  let next: string | undefined;
+  if (page.limit !== undefined || page.after !== undefined) {
+    const after = page.after;
+    entries = [...entries].sort((a, b) => codePoints(a.name, b.name)).filter((entry) => after === undefined || entry.name > after);
+    if (page.limit !== undefined && entries.length > page.limit) { entries = entries.slice(0, page.limit); next = entries.at(-1)!.name; }
+  }
+  if (page.versions) entries = entries.map((entry) => {
+    const content = entryContent.get(entry);
+    if (!content || entry.kind !== 'file') return entry;
+    const versioned = { ...entry, version: content.id };
+    entryContent.set(versioned, content);
+    return versioned;
+  });
+  return { ...node, entries, ...(next !== undefined ? { next } : {}) };
+}
 
 /** Where a path's content comes from. */
 export type FileSource =
