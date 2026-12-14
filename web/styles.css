@@ -6139,6 +6139,27 @@ a.files-usage:hover, a.files-usage:focus-visible { background: var(--surface-2);
 .offline-keep-meta { margin: 0; color: var(--ink-3); }
 .offline-keep-refused { margin: 0; color: var(--danger); }
 .offline-keep-actions { display: flex; gap: 8px; margin-top: 4px; }
+/* Camera backup (web/app.js `// ── Files: Camera backup`): a switch, three rows, a status line. */
+.camera-backup-dialog { width: min(380px, calc(100vw - 32px)); display: flex; flex-direction: column; gap: 12px; }
+.camera-backup-dialog::backdrop { background: rgb(0 0 0 / .35); }
+.camera-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.camera-head h2 { margin: 0; font-size: var(--h3); }
+.camera-options { display: flex; flex-direction: column; gap: 8px; }
+.camera-options[hidden], .camera-first[hidden] { display: none; }
+.camera-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 32px; }
+.camera-row select { max-width: 60%; }
+.camera-first { border: 1px solid var(--line); border-radius: var(--r); padding: 10px 12px; }
+.camera-first p { margin: 0 0 8px; }
+.camera-first-actions { display: flex; gap: 8px; }
+.camera-status { display: flex; align-items: center; gap: 6px; margin: 0; color: var(--ink-2); font-size: var(--fs-13, 13px); min-height: 28px; }
+.camera-status .info-dot[hidden], .camera-status [data-camera-action][hidden] { display: none; }
+.camera-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ink-4, #999); flex: none; }
+.camera-status.done .camera-dot { background: var(--ok, #2e9d5b); }
+.camera-status.busy .camera-dot { background: var(--accent); animation: camera-pulse 1.2s ease-in-out infinite; }
+.camera-status.stopped .camera-dot { background: var(--warn, #d08a00); }
+@keyframes camera-pulse { 50% { opacity: .35; } }
+@media (prefers-reduced-motion: reduce) { .camera-status.busy .camera-dot { animation: none; } }
+.camera-actions { display: flex; justify-content: flex-end; }
 .offline-shell { min-height: 100vh; padding: calc(var(--inset-top, 0px) + 12px) 12px 12px; background: var(--paper); box-sizing: border-box; }
 .offline-shell .files-page { max-width: 960px; margin: 0 auto; }
 
