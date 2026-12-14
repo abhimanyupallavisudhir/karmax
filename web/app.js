@@ -3364,6 +3364,8 @@ function forkPointHtml(fork, provider) {
   const notes = [
     ...(point.skipped ? [`Starts at the end of a turn: ${point.skipped} earlier message${point.skipped === 1 ? '' : 's'} left out`] : []),
     ...(files && !files.exact ? [`Files are from ${files.at ? new Date(files.at).toLocaleString() : 'when this starts'}, after this message`] : []),
+    // An attempt's Notes are its task's, one page all its attempts share: never as they stood then.
+    ...(fork.sharedNotes ? ['Notes are the task’s current ones'] : []),
     ...(point.provider && provider && point.provider !== provider
       ? ['A different agent starts from a converted copy of the conversation, not the session itself'] : []),
   ];
@@ -3373,9 +3375,11 @@ function forkPointHtml(fork, provider) {
 }
 
 // Kept in the opened form, where the chosen source and the agent can change.
-function wireForkPoint(root, fork) {
+// `draft`: the task it forks into; another attempt of a task shares its Notes.
+function wireForkPoint(root, fork, draft) {
   const box = root?.querySelector('.agent-field[data-agent="do"], .agent-field[data-agent="unified"]');
   if (!fork?.point || !box) return;
+  fork = { ...fork };
   const line = document.createElement('div');
   line.className = 'fork-point-info';
   const paint = () => {
@@ -3386,6 +3390,11 @@ function wireForkPoint(root, fork) {
   box.querySelector('.af-resume-chosen')?.after(line);
   root.addEventListener('change', paint);
   paint();
+  if (draft?.id && draft.attemptNumber > 1) api(`/api/tasks/${encodeURIComponent(draft.id)}/agent-notes?agent=do`).then((notes) => {
+    if (!notes?.exists || !line.isConnected) return;
+    fork.sharedNotes = true;
+    paint();
+  }, () => {});
 }
 
 function readAgentSpec(box) {
@@ -5498,18 +5507,37 @@ function messageForkButton(entry, v) {
     else if (message.role === 'agent') role = message.author || 'do';
     else if (!entry.inherited) role = (message.to || []).find((to) => to.startsWith('agent:'))?.slice(6) || role;
   }
-  const tip = message?.role === 'user' ? 'Fork from here: edit this message and send it again in a new task' : 'Fork from here: continue from this point in a new task';
-  return `<button type="button" class="msg-fork" data-fork-at="${esc(id)}" data-fork-task="${esc(v.taskId)}" data-fork-role="${esc(role)}" title="${esc(tip)}" aria-label="Fork from here">${ICON.fork}</button>`;
+  const said = entry.inherited ? ` data-fork-said-in="${esc(v.inheritedBookmarks?.num != null ? `#${v.inheritedBookmarks.num}` : 'that task')}"` : '';
+  return `<button type="button" class="msg-fork" data-fork-at="${esc(id)}" data-fork-task="${esc(v.taskId)}" data-fork-role="${esc(role)}"${message?.role === 'user' ? ' data-fork-resend="1"' : ''}${said} title="Fork from here" aria-label="Fork from here" aria-haspopup="menu" aria-expanded="false">${ICON.fork}</button>`;
 }
 
-async function forkFromMessage(button) {
+// Fork from here, as a new task or as a new attempt of this one (wiki
+// features/fork-from-here § As a new attempt): one click opens the choice.
+// A new attempt is of the task the page shows, so not from an inherited
+// message (said in another task), nor once an attempt was selected to merge.
+function openForkMenu(button) {
+  if (button.disabled || Date.now() - (button.menuClosedAt || 0) < 500) return;
+  const resend = !!button.dataset.forkResend;
+  const saidIn = button.dataset.forkSaidIn;
+  const why = saidIn ? `Said in ${saidIn}: add an attempt there` : S.attemptGroup?.committedAttemptId ? 'An attempt has been selected to merge' : '';
+  button.setAttribute('aria-expanded', 'true');
+  openFilesMenu(button, [
+    { label: 'New task', title: resend ? 'Edit this message and send it again in a new task' : 'Continue from here in a new task',
+      run: () => forkFromMessage(button) },
+    { label: 'New attempt', unavailable: why,
+      title: why || (resend ? 'Edit this message and send it again in another attempt of this task' : 'Continue from here in another attempt of this task'),
+      run: () => forkFromMessage(button, true) },
+  ], { onClose: () => button.setAttribute('aria-expanded', 'false'), className: 'fork-menu' });
+}
+
+async function forkFromMessage(button, attempt = false) {
   if (button.disabled) return;
   button.disabled = true;
   const { forkAt: at, forkTask, forkRole: role } = button.dataset;
   const epoch = S.taskOpenEpoch;
   try {
     const draft = await api(`/api/tasks/${encodeURIComponent(forkTask)}/fork-agent`, {
-      method: 'POST', body: JSON.stringify({ at, role, draft: true }) });
+      method: 'POST', body: JSON.stringify({ at, role, draft: true, ...(attempt ? { attempt: true } : {}) }) });
     // It runs on the agent of that turn; one no longer offered here is
     // replaced by the closest, and the form says so.
     const agent = draft.params?.['agent:do'];
@@ -5518,6 +5546,7 @@ async function forkFromMessage(button) {
       const { model: _model, effort: _effort, ...kept } = agent;
       draft.params = { ...draft.params, 'agent:do': { ...kept, ...spec } };
     }
+    if (attempt) return void await openForkedAttempt(draft, note, epoch);
     // Its source (an inherited message's is the task it was said in), read
     // before the form draws, so its grants are there from the start.
     const sourceId = agent?.resumeFrom?.taskId;
@@ -5527,6 +5556,18 @@ async function forkFromMessage(button) {
     else toast('Fork saved as a draft');
   } catch (error) { toast(error.message, true); }
   finally { button.disabled = false; }
+}
+
+// A forked attempt is a draft attempt of this task: its page is its form,
+// opened where New attempt opens one (its grants are the task's already).
+async function openForkedAttempt(draft, note, epoch) {
+  await refreshTasks();
+  if (S.taskOpenEpoch !== epoch) { toast(`Attempt ${draft.attemptNumber || ''} saved as a draft`.replace('  ', ' ')); return; }
+  if (S.attemptGroup?.attempts && !S.attemptGroup.attempts.some((t) => t.id === draft.id))
+    S.attemptGroup = { ...S.attemptGroup, attempts: [...S.attemptGroup.attempts, draft] };
+  S.forkedAttemptForm = { id: draft.id, params: draft.params, ...(note ? { modelNote: note } : {}) };
+  await spaNavigate(taskAddress(projectBase(draft.projectId || S.projectId),
+    { id: draft.id, num: draft.attemptNumber ? draft.num ?? taskRecord(draft.intentId)?.num : undefined, attempt: draft.attemptNumber }));
 }
 
 function wireMessageCopies(root = document) {
@@ -11516,7 +11557,10 @@ function dependencyChipHtml(task) {
 
 // Wire the dependency chips: ✕ removes; "＋ Add a task…" opens the full task-picker
 // overlay (the task list's search surface). Seeded from an existing dependency trigger.
-function wireDepPicker(values, selfId) {
+// `siblings`: its other attempts. A forked attempt forks one, and is offered no
+// "Also add as dependency?" for it: it is another try at the same task.
+function wireDepPicker(values, selfId, siblings = []) {
+  const isSelf = (id) => id === selfId || siblings.includes(id);
   const box = $('#dep-chips');
   const btn = $('#dep-add');
   if (!box || !btn) return;
@@ -11538,7 +11582,7 @@ function wireDepPicker(values, selfId) {
   const forkSource = () => {
     const chosen = root?.querySelector('.agent-field[data-agent="do"] .af-resume-chosen, .agent-field[data-agent="unified"] .af-resume-chosen');
     const id = (() => { try { return JSON.parse(chosen?.dataset.resume || 'null')?.taskId; } catch { return undefined; } })();
-    if (!id || id === selfId) return null;
+    if (!id || isSelf(id)) return null;
     return chosen._sourceTask?.id === id ? chosen._sourceTask : known.get(id) || taskRecord(id) || null;
   };
   // A dependency in another project brings that project into the Authorization,
@@ -11574,14 +11618,14 @@ function wireDepPicker(values, selfId) {
     root._syncForkDependencies = () => {
       const ids = selectedDepIds();
       root.querySelectorAll('.af-resume-add-dependency').forEach((input) => {
-        input.closest('.af-resume-dependency').hidden = input.dataset.taskId === selfId
+        input.closest('.af-resume-dependency').hidden = isSelf(input.dataset.taskId)
           || !['do', 'unified'].includes(input.closest('.agent-field')?.dataset.agent ?? '');
         input.checked = ids.includes(input.dataset.taskId);
       });
     };
     root.addEventListener('change', (event) => {
       const input = event.target.closest?.('.af-resume-add-dependency');
-      if (input && input.dataset.taskId !== selfId) {
+      if (input && !isSelf(input.dataset.taskId)) {
         const id = input.dataset.taskId;
         const source = input.closest('.af-resume-chosen')?._sourceTask;
         if (source) known.set(id, source);
@@ -12432,7 +12476,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
   }
   paintFormChips();
   if ((values['agent:do'] || values['agent:unified'])?.resumeFrom?.taskId) showForkWorldHelp($('#tf-body'));
-  wireForkPoint($('#tf-body'), values._forkWorld);
+  wireForkPoint($('#tf-body'), values._forkWorld, draft);
   // Focus the consuming field (prompt/command) with the caret at the end, so
   // writing starts at once. `cf`
   // (the consuming field) is resolved once at the top of this function.
@@ -12515,7 +12559,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
       button.dispatchEvent(new Event('change', { bubbles: true }));
     }));
   })();
-  wireDepPicker(values, draft?.id);
+  wireDepPicker(values, draft?.id, (formAttemptGroup?.attempts || []).map((attempt) => attempt.id));
   wireScheduleBuilder(values);
   wireEventTrigger(projectId);
 
@@ -14070,7 +14114,11 @@ function showDraftPage(taskId) {
   const route = parseRoute(currentPath());
   if (route?.taskKey !== taskId && route?.taskKey !== String(rec.num)) return false;
   if (route.attempt && route.attempt !== (rec.attemptNumber || 1)) return false;
-  openTaskForm(rec.workflow, rec, undefined, undefined, { page: true });
+  // A forked attempt opens with what forking it chose (a model replaced, and why).
+  const forked = S.forkedAttemptForm?.id === taskId ? S.forkedAttemptForm : null;
+  S.forkedAttemptForm = null;
+  openTaskForm(rec.workflow, forked ? { ...rec, params: forked.params } : rec, undefined, undefined,
+    { page: true, ...(forked?.modelNote ? { modelNote: forked.modelNote } : {}) });
   return true;
 }
 
@@ -17363,7 +17411,7 @@ function wireEarlierMessages(thread) {
     const gap = event.target.closest('button[data-gap-way]');
     if (gap) { fillConversationGap(thread.dataset.role, Number(gap.dataset.gapAt), gap.dataset.gapWay); return; }
     const forkAt = event.target.closest('.msg-fork');
-    if (forkAt) return void forkFromMessage(forkAt);
+    if (forkAt) return void openForkMenu(forkAt);
     const longRunning = event.target.closest('[data-long-running-on]');
     if (longRunning) { longRunning.disabled = true; if (S.view?.taskId) setLongRunning(S.view, true); return; }
     const button = event.target.closest('[data-earlier-steps]') || unread;
@@ -26980,15 +27028,23 @@ async function droppedFiles(dataTransfer) {
 }
 
 // ── menus ──
-function closeFilesMenu() { document.querySelector('.files-menu')?.remove(); }
+function closeFilesMenu() {
+  const menu = document.querySelector('.files-menu');
+  if (!menu) return;
+  menu.remove();
+  document.removeEventListener('pointerdown', menu.outside, true);
+  menu.onClose?.();
+}
 // A small menu at a point (a right-click) or under a button. Items: {label, keys?, run, disabled?} or '-'.
-function openFilesMenu(at, items) {
+// `unavailable`: why it cannot be chosen now, said when it is (a tap has no tooltip).
+function openFilesMenu(at, items, { onClose, className = '' } = {}) {
   closeFilesMenu();
   const menu = document.createElement('div');
-  menu.className = 'files-menu';
+  menu.className = `files-menu${className ? ` ${className}` : ''}`;
   menu.setAttribute('role', 'menu');
+  menu.onClose = onClose;
   menu.innerHTML = items.map((item, i) => item === '-' ? '<div class="files-menu-sep" role="separator"></div>'
-    : `<button type="button" role="${item.checked === undefined ? 'menuitem' : 'menuitemcheckbox'}" data-i="${i}"${item.checked === undefined ? '' : ` aria-checked="${!!item.checked}"`}${item.title ? ` title="${esc(item.title)}"` : ''}${item.disabled ? ' disabled' : ''}><span>${esc(item.label)}</span>${item.keys ? `<kbd>${esc(item.keys)}</kbd>` : ''}${item.checked ? '<span class="files-menu-check" aria-hidden="true">✓</span>' : ''}</button>`).join('');
+    : `<button type="button" role="${item.checked === undefined ? 'menuitem' : 'menuitemcheckbox'}" data-i="${i}"${item.checked === undefined ? '' : ` aria-checked="${!!item.checked}"`}${item.title ? ` title="${esc(item.title)}"` : ''}${item.disabled ? ' disabled' : ''}${item.unavailable ? ' aria-disabled="true"' : ''}><span>${esc(item.label)}</span>${item.keys ? `<kbd>${esc(item.keys)}</kbd>` : ''}${item.checked ? '<span class="files-menu-check" aria-hidden="true">✓</span>' : ''}</button>`).join('');
   document.body.appendChild(menu);
   const box = at instanceof Element ? at.getBoundingClientRect() : { left: at.x, bottom: at.y, top: at.y };
   const width = menu.offsetWidth, height = menu.offsetHeight;
@@ -26999,7 +27055,9 @@ function openFilesMenu(at, items) {
     const button = event.target.closest('button[data-i]');
     if (!button) return;
     closeFilesMenu();
-    items[Number(button.dataset.i)].run();
+    const item = items[Number(button.dataset.i)];
+    if (item.unavailable) toast(item.unavailable);
+    else item.run();
   });
   menu.addEventListener('keydown', (event) => {
     event.stopPropagation();
@@ -27010,7 +27068,13 @@ function openFilesMenu(at, items) {
       buttons[(i + (event.key === 'ArrowDown' ? 1 : buttons.length - 1)) % buttons.length]?.focus();
     }
   });
-  setTimeout(() => document.addEventListener('pointerdown', (event) => { if (!menu.contains(event.target)) closeFilesMenu(); }, { once: true }), 0);
+  // Anywhere else closes it (also the control that opened it: that click must not open it again).
+  menu.outside = (event) => {
+    if (menu.contains(event.target)) return;
+    if (at instanceof Element && at.contains(event.target)) at.menuClosedAt = Date.now();
+    closeFilesMenu();
+  };
+  setTimeout(() => menu.isConnected && document.addEventListener('pointerdown', menu.outside, true), 0);
   buttons[0]?.focus();
 }
 const FILES_KEYS = { cut: `${modKeyLabel()}X`, copy: `${modKeyLabel()}C`, paste: `${modKeyLabel()}V`, del: 'Del', rename: 'F2' };

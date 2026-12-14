@@ -193,7 +193,7 @@
       ['sub-task', 'Sub-task', 'A task another task started. Its parent waits for it and reviews its work.', 'is:subtask, create_sub_task'],
       ['draft', 'Draft', 'A task saved but not started. Edit it, then Run it when ready.', 'is:draft, queue (API)'],
       ['attempt', 'Attempt', 'Another try at the same task, side by side on its own computer. At Review you keep one, or several.', '?attempt=N'],
-      ['fork', 'Fork', 'A new task whose agent starts out remembering another agent’s conversation: all of it, or up to one message (Fork from here).', 'fork_agent, resumeFrom, tavya fork'],
+      ['fork', 'Fork', 'A new task, or another attempt of one, whose agent starts out remembering another agent’s conversation: all of it, or up to one message (Fork from here).', 'fork_agent, resumeFrom, tavya fork'],
       ['long-running', 'Long-running', 'A task whose agent works for days from Notes it keeps (a wiki page), starting fresh from them. What isn’t in its Notes, it must look up again.', 'params.longRunning, long_running, Notes'],
       ['template', 'Template', 'A saved task form to start similar tasks from (n). Tasks made from it don’t change when it does.', 'templateId, tavya task new --template'],
       ['computer', 'Computer', 'The cloud computer a task works on, with the project’s repositories, wiki, data and secrets. Saved and stopped while idle.', 'world (API), computer provider'],
