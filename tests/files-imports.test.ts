@@ -515,7 +515,7 @@ describe('imports from Google Drive and Dropbox into Files', () => {
     expect(importHostAllowed('dropbox', 'https://www.googleapis.com/x')).toBe(false);
   }, 120_000);
 
-  it('resuming is its starter’s; anyone who may change the data may stop it; people who only read see it, not the account', async () => {
+  it('resuming is its starter’s; stopping its starter’s or a data manager’s; people who only read see it, not the account', async () => {
     const f = await fixture({ setupGoogle: smallDrive });
     f.refused.set('conn_drive', { status: 409, message: 'Reconnect Google Drive' });
     const started = await f.call('POST', '', { connection: 'conn_drive', to: 'site/data/raw' });
@@ -533,8 +533,15 @@ describe('imports from Google Drive and Dropbox into Files', () => {
     expect(seen.body.import).toMatchObject({ connectionId: '', account: 'Google Drive', by: 'user:alice' });
     expect((await f.call('GET', '', undefined, carol)).body.imports[0]).toMatchObject({ id: mine.id, connectionId: '' });
     expect((await f.call('GET', `/${mine.id}`)).body.import.connectionId).toBe('conn_drive');
-    // bob stops it.
-    expect(await f.call('POST', `/${mine.id}/cancel`, {}, bob)).toMatchObject({ status: 200, body: { state: 'cancelled' } });
+    // Stopping: neither a developer nor a viewer; its starter even after losing the right to change the data; whoever manages the data.
+    const dave = (await f.tokens.mintPrincipal('user:dave', capsOf('developer') as string[], f.project.id)).token;
+    for (const who of [dave, carol])
+      expect(await f.call('POST', `/${mine.id}/cancel`, {}, who)).toMatchObject({ status: 403, body: { error: expect.stringMatching(/^Only whoever started an import, or someone who manages/) } });
+    const aliceReading = (await f.tokens.mintPrincipal('user:alice', capsOf('viewer') as string[], f.project.id)).token;
+    expect(await f.call('POST', `/${mine.id}/cancel`, {}, aliceReading)).toMatchObject({ status: 200, body: { state: 'cancelled' } });
+    f.refused.delete('conn_drive');
+    const second = await f.start({ connection: 'conn_drive', to: 'site/data/raw', source: 'f-photos' });
+    expect(await f.call('POST', `/${second.id}/cancel`, {}, bob)).toMatchObject({ status: 200, body: { state: expect.stringMatching(/^(cancelled|done)$/) } });
   }, 120_000);
 
   it('takes turns: a run lets go of its import after its time slice, and the import still finishes once', async () => {

@@ -7224,7 +7224,16 @@ export class Gateway {
             const found = await service.get(projectId!, which, caller.principal);
             return found ? this.json(res, 200, found) : this.json(res, 404, { error: 'No such import in this project.' });
           }
-          if (!(await may('project:settings:write'))) return this.json(res, 403, { error: 'Importing into a project’s files needs project:settings:write (who may change its data).' });
+          // Stopping one: its starter (even one who since lost the right: stopping reads nothing), or whoever manages the project's data
+          // (project:settings:write), a safety valve when the starter is gone.
+          if (which && verb === 'cancel' && method === 'POST' && (await service.row(projectId!, which))?.principal === caller.principal) {
+            const view = await service.cancel(projectId!, which, caller.principal);
+            await this.deps.authorization?.audit(caller.principal, 'files.import.cancel', `project:${projectId}`, { import: which });
+            return this.json(res, 200, view);
+          }
+          if (!(await may('project:settings:write'))) return this.json(res, 403, { error: verb === 'cancel'
+            ? 'Only whoever started an import, or someone who manages this project’s data (project:settings:write), can stop it.'
+            : 'Importing into a project’s files needs project:settings:write (who may change its data).' });
           if (!which && method === 'POST') {
             const body = await this.body(req);
             if (typeof body.connection !== 'string' || !body.connection) return this.json(res, 400, { error: 'connection must name a Google Drive or Dropbox account (from files/imports/accounts)' });
@@ -7245,7 +7254,7 @@ export class Gateway {
               url.searchParams.get('folder') ?? undefined, url.searchParams.get('page') ?? undefined));
           }
           if (which && verb && method === 'POST') {
-            // Resuming reads the starter's account again: only they (or their task) may. Stopping reads nothing: anyone who may change the data may.
+            // Resuming reads the starter's account again: only they (or their task) may. Stopping: its starter (above) or whoever manages the data.
             const row = await service.row(projectId!, which);
             if (row && verb === 'resume' && row.principal !== caller.principal)
               return this.json(res, 403, { error: 'Only whoever started an import can resume it (it reads their account). Start your own instead.' });
