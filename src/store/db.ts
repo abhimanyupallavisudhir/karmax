@@ -8130,6 +8130,16 @@ export class Store {
       .map((r) => ({ ...r, detail: JSON.parse(r.detail) }));
   }
 
+  /** How many audit rows `principalId` wrote as `action` at or after `since`,
+   * and the oldest one's time: a rate limit's window (repository-creation.ts).
+   * The time bound leads so the `idx_audit_ts` range scan bounds it. */
+  async auditCountSince(principalId: string, action: string, since: number): Promise<{ count: number; oldest?: number }> {
+    const row = (await this.db.prepare('SELECT COUNT(*) AS n, MIN(ts) AS oldest FROM audit_log WHERE ts >= ? AND action = ? AND principalId = ?')
+      .get(since, action, principalId)) as { n: number | string; oldest: number | string | null } | undefined;
+    const count = Number(row?.n ?? 0);
+    return count && row?.oldest != null ? { count, oldest: Number(row.oldest) } : { count };
+  }
+
   async auditRecentByActionPrefix(prefix: string, limit = 100): Promise<any[]> {
     return ((await this.db.prepare(
       'SELECT * FROM audit_log WHERE substr(action, 1, length(?)) = ? ORDER BY seq DESC LIMIT ?',

@@ -38,7 +38,7 @@ describe('durable authorization policy', () => {
           : (await authz.profile(id))!;
         (await store.setAuthorizationProfile('global', { ...profile, builtin: true,
           capabilities: [...profile.capabilities.filter((cap) => !['organization:wiki:write', 'project:secret:use', 'project:files:share',
-            'github:issues:write', 'github:pulls:write', 'github:releases:write'].includes(cap)), 'workflow:install'] } as any));
+            'github:issues:write', 'github:pulls:write', 'github:releases:write', 'repository:create'].includes(cap)), 'workflow:install'] } as any));
       }
       const upgraded = (await AuthorizationService.create(store));
       for (const id of ['maintainer', 'administrator']) {
@@ -162,9 +162,9 @@ describe('durable authorization policy', () => {
     try {
       const current = DEFAULT_AUTHORIZATION_PROFILES.find((p) => p.id === 'maintainer')!;
       // The release before organization:wiki:write also predates project:secret:use
-      // Developers (whose list Maintainer extends) messaging any task, file sharing and the github tool.
+      // Developers (whose list Maintainer extends) messaging any task, file sharing, the github tool and repository:create.
       const previous = current.capabilities.filter((cap) => !['organization:wiki:write', 'project:secret:use', 'task:conversation:message', 'project:files:share',
-        'github:issues:write', 'github:pulls:write', 'github:releases:write'].includes(cap));
+        'github:issues:write', 'github:pulls:write', 'github:releases:write', 'repository:create'].includes(cap));
       (await store.setAuthorizationProfile('global', { ...current, capabilities: previous }));
       (await AuthorizationService.create(store));
       expect((await store.getAuthorizationProfile('global', 'maintainer')).capabilities).toContain('organization:wiki:write');

@@ -14,8 +14,9 @@ export const GITHUB_TOOL = 'GitHub\'s REST API for the organization\'s repositor
   + 'no connection, deploy key or token. Read anything (GET /repos/:owner/:name/…); issues, comments and labels (github:issues:write); '
   + 'pull requests, reviews, merge (github:pulls:write; merging into a default or target branch only on a repository this task created); '
   + 'releases (github:releases:write, on a repository you may push to: one this task created or a repository:write grant; assets with upload); git refs and contents (as a push of that branch); description, homepage, topics '
-  + '(github:settings:write); create a repository (POST /orgs/:org/repos or /user/repos, private by default: this task\'s own, any branch). '
-  + 'Public visibility, renames, collaborators, transfer and delete always need github:admin. A refusal names the capability: ask with '
+  + '(github:settings:write); create a private repository without asking (POST /orgs/:org/repos or /user/repos; repository:create, which every '
+  + 'Developer holds; up to 5 a day per task): it is this task\'s own, any branch. '
+  + 'Public or internal visibility, renames, collaborators, transfer and delete always need github:admin. A refusal names the capability: ask with '
   + 'request_permission. Git itself (clone, fetch, push) works in your world directly. Actions have their own tools.';
 export const GITHUB_TOOL_PATH = 'GitHub\'s path and query, e.g. /repos/acme/app/issues?state=open or /orgs/acme/repos.';
 export const GITHUB_TOOL_UPLOAD = 'A release asset: a file of your world streamed to GitHub (up to 2 GiB), with method POST and path '
@@ -199,7 +200,7 @@ export const PLATFORM_API_CATALOG = {
     'DELETE /api/projects/:projectId/repositories/:repositoryId',
     'GET|POST /api/organizations/:organizationId/repositories',
     'GET|PUT /api/organizations/:organizationId/cli-git-credentials (PUT organization:edit; body {enabled}; lets members\' `tavya` Git use the organization\'s GitHub App, off by default)',
-    'POST /api/organizations/:organizationId/repositories/create (body {provider: "tavya", name, defaultBranch?} for a repository tavya hosts — Git at /git/<id>/<name>.git, a person\'s token as the password, starting with one empty commit — else, with a verified human subject, {gitConnectionId, name, private?, autoInit?, defaultBranch?, description?} for GitHub, using the explicitly scoped GitHub account or the represented user’s active account)',
+    'POST /api/organizations/:organizationId/repositories/create (body {provider: "tavya", name, defaultBranch?} for a repository tavya hosts — Git at /git/<id>/<name>.git, a person\'s token as the password, starting with one empty commit — else, with a verified human subject, {gitConnectionId, name, private?, visibility?, autoInit?, defaultBranch?, description?} for GitHub, using the explicitly scoped GitHub account or the represented user’s active account. A private GitHub repository needs repository:create (a task without repository:write: up to 5 a day; it becomes the task\'s own); a public or internal one, or one tavya hosts, repository:write; 409 when GitHub already has the name)',
     'DELETE /api/organizations/:organizationId/repositories/:repositoryId (a repository tavya hosts that no project uses: deletes it and its data; 409 names the projects using it)',
     'POST /api/organizations/:organizationId/repositories/:repositoryId/move-to-github (verified human subject; body {gitConnectionId, name?, private?}; copies every branch and tag of a repository tavya hosts to a new GitHub repository, which takes its place in every project, then deletes it; 409 while a task using it is unfinished)',
     'GET /api/organizations/:organizationId/git-connections',

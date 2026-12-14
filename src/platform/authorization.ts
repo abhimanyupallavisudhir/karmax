@@ -223,7 +223,8 @@ const LEGACY_BUILTIN_CAPABILITIES: Partial<Record<AuthorizationProfileId, Capabi
   ]],
   maintainer: [PREVIOUS_BUILTIN_CAPABILITIES.maintainer!,
     // workflow:install releases predate organization:wiki:write.
-    [...maintainer.filter((capability) => capability !== 'organization:wiki:write' && capability !== 'project:secret:use' && capability !== 'project:files:share' && !GITHUB_TOOL_CAPABILITIES.includes(capability)), 'workflow:install'],
+    [...maintainer.filter((capability) => capability !== 'organization:wiki:write' && capability !== 'project:secret:use' && capability !== 'project:files:share'
+      && capability !== 'repository:create' && !GITHUB_TOOL_CAPABILITIES.includes(capability)), 'workflow:install'],
     // With workflow:install (before it became global authority), with and without `review:approve`…
     [...PREVIOUS_BUILTIN_CAPABILITIES.maintainer!, 'workflow:install'],
     [...PREVIOUS_BUILTIN_CAPABILITIES.maintainer!.filter((capability) => capability !== 'review:approve'), 'workflow:install'],

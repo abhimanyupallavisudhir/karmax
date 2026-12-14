@@ -21,7 +21,7 @@
  * | description, homepage, topics, features | `github:settings:write` (a repository the task created: its own) |
  * | default branch | a repository the task created |
  * | public, rename, archive, transfer, delete, collaborators | `github:admin`, always |
- * | `POST /orgs/:org/repos`, `/user/repos` | `repository:write` (a public one: `github:admin`) |
+ * | `POST /orgs/:org/repos`, `/user/repos` | a private one: `repository:create` (≤5 a task a day without `repository:write`); public or internal: `github:admin` (repository-creation.ts) |
  *
  * A path must be canonical (`canonicalPath`): the path a route matched is the
  * path GitHub routes, so no `//`, `.`/`..`, backslash or encoded `/`, `\`, `.`
@@ -37,7 +37,8 @@
 import type { Repository } from '../domain/types.js';
 import { refBytes } from '../gateway/github-git-gateway.js';
 import type { Store } from '../store/db.js';
-import { askFor, notReachable, recordRepositoryCreator, repositoryCapability, type Caller, type GithubGitAccess, type Reach } from './github-git-access.js';
+import { askFor, notReachable, repositoryCapability, type Caller, type GithubGitAccess, type Reach } from './github-git-access.js';
+import { createRepositoryWithinLimit, decideRepositoryCreation, RepositoryCreationError, requestedVisibility, type RepositoryVisibility } from './repository-creation.js';
 
 export class GithubToolError extends Error {
   constructor(readonly status: number, message: string) { super(message); }
@@ -48,7 +49,7 @@ export interface GithubRestApp {
   /** One call as the App's installation, for one repository; GitHub's status and body, never thrown. */
   repositoryCall(repository: Repository, method: string, path: string, body?: unknown): Promise<{ status: number; body: unknown }>;
   /** Make a repository in a connected account and enroll it (createRepository). */
-  createRepository(connectionId: string, userId: string, input: { name: string; description?: string; private?: boolean; autoInit?: boolean;
+  createRepository(connectionId: string, userId: string, input: { name: string; description?: string; visibility?: RepositoryVisibility; autoInit?: boolean;
     defaultBranch?: string }): Promise<Repository>;
   /** Stream a release asset to uploads.github.com. */
   uploadReleaseAsset(repository: Repository, releaseId: number, name: string, label: string | undefined, body: NodeJS.ReadableStream,
@@ -242,14 +243,27 @@ export class GithubRest {
     }
   }
 
-  /** `POST /orgs/:org/repos` or `/user/repos`, through tavya's own creation (recorded as the task's). */
+  /** `POST /orgs/:org/repos` or `/user/repos`, through tavya's own creation (recorded as the task's; repository-creation.ts decides). */
   private async createRepository(caller: Caller, organization: string | undefined, body: unknown): Promise<{ status: number; body: unknown }> {
     const fields = body && typeof body === 'object' ? body as Record<string, unknown> : {};
     const name = String(fields.name ?? '').trim();
     if (!name) throw new GithubToolError(400, 'name the repository');
-    const isPrivate = !(fields.private === false || fields.visibility === 'public');
-    if (!await this.deps.access.allows(caller, 'repository:write')) throw new GithubToolError(403, ask('repository:write', 'Creating a repository'));
-    if (!isPrivate && !await this.deps.access.allows(caller, 'github:admin')) throw new GithubToolError(403, ask('github:admin', 'Creating a public repository'));
+    const created = await this.decidedCreation(caller, organization, name, fields).catch((error: unknown) => {
+      if (error instanceof RepositoryCreationError) throw new GithubToolError(error.status, error.message);
+      throw error;
+    });
+    const { repository, visibility } = created;
+    await this.record(caller, repository, 'POST', organization ? `/orgs/${organization}/repos` : '/user/repos', 201, [], 'create', { visibility });
+    return { status: 201, body: { id: repository.id, full_name: `${repository.owner}/${repository.name}`, private: repository.private, visibility,
+      default_branch: repository.defaultBranch, clone_url: `https://github.com/${repository.owner}/${repository.name}.git`,
+      note: caller.taskId ? 'This task created it: push any branch to it with git (it goes through tavya).' : 'Push to it with git.' } };
+  }
+
+  private async decidedCreation(caller: Caller, organization: string | undefined, name: string, fields: Record<string, unknown>):
+    Promise<{ repository: Repository; visibility: RepositoryVisibility }> {
+    const visibility = requestedVisibility(fields);
+    const { limited } = await decideRepositoryCreation({ visibility, publicNeeds: 'github:admin',
+      allows: (capability) => this.deps.access.allows(caller, capability) });
     const userId = caller.record.humanSubject?.userId ?? (caller.record.principal.startsWith('user:') ? caller.record.principal.slice(5) : undefined);
     if (!userId) throw new GithubToolError(403, 'Creating a repository acts for a person, and this token acts for none');
     const connections = await this.deps.store.listGitConnections(caller.organizationId);
@@ -258,20 +272,18 @@ export class GithubRest {
       : connections.find((each) => each.accountType !== 'Organization') ?? (connections.length === 1 ? connections[0] : undefined);
     if (!connection) throw new GithubToolError(404, `${organization ? `${organization} is` : 'No personal GitHub account is'} not connected to this organization through tavya's GitHub App. `
       + `Connected: ${connections.map((each) => each.accountLogin).join(', ') || 'none'}.`);
-    let repository: Repository;
-    try {
-      repository = await this.deps.app!.createRepository(connection.id, userId, { name, private: isPrivate, autoInit: fields.auto_init === true,
-        ...(typeof fields.description === 'string' ? { description: fields.description } : {}),
-        ...(typeof fields.default_branch === 'string' ? { defaultBranch: fields.default_branch } : {}) });
-    } catch (error) {
-      const status = typeof (error as { status?: unknown }).status === 'number' ? (error as { status: number }).status : 422;
-      throw new GithubToolError(status, error instanceof Error ? error.message : String(error));
-    }
-    if (caller.taskId) await recordRepositoryCreator(this.deps.store, repository, caller.taskId, `task:${caller.taskId}`);
-    await this.record(caller, repository, 'POST', organization ? `/orgs/${organization}/repos` : '/user/repos', 201, [], 'create');
-    return { status: 201, body: { id: repository.id, full_name: `${repository.owner}/${repository.name}`, private: repository.private,
-      default_branch: repository.defaultBranch, clone_url: `https://github.com/${repository.owner}/${repository.name}.git`,
-      note: 'This task created it: push any branch to it with git (it goes through tavya).' } };
+    const repository = await createRepositoryWithinLimit(this.deps.store, { ...(caller.taskId ? { taskId: caller.taskId } : {}), limited }, async () => {
+      try {
+        return await this.deps.app!.createRepository(connection.id, userId, { name, visibility, autoInit: fields.auto_init === true,
+          ...(typeof fields.description === 'string' ? { description: fields.description } : {}),
+          ...(typeof fields.default_branch === 'string' ? { defaultBranch: fields.default_branch } : {}) });
+      } catch (error) {
+        // GitHub's own refusal, as tavya words it: a name it already has is a 409 ("… already exists on GitHub. Choose another name").
+        const status = typeof (error as { status?: unknown }).status === 'number' ? (error as { status: number }).status : 422;
+        throw new GithubToolError(status, error instanceof Error ? error.message : String(error));
+      }
+    }, { organizationId: caller.organizationId, visibility, userId, principal: caller.record.principal, via: 'github tool' });
+    return { repository, visibility };
   }
 
   /** A release asset, streamed from `body` to GitHub (up to 2 GiB; nothing is held). */

@@ -1460,8 +1460,6 @@ export const WORLD_TOOL_NAMES = new Set([
 /** Every tool a task without a computer has: tavya's platform tools only. */
 export const COMPUTERLESS_TOOL_SCHEMAS: ToolSchema[] = TOOL_SCHEMAS.filter((tool) => !WORLD_TOOL_NAMES.has(tool.name));
 
-/** The handlers of exactly {@link COMPUTERLESS_TOOL_SCHEMAS}: nothing that
- * runs, reads or writes in a world can be called, whatever the model names. */
 /** A file of the world to upload, relative to the agent's directory: as given, or an absolute path inside the world. */
 export function uploadPath(world: World, file: string): string {
   if (!file.startsWith('/')) return file;
@@ -1470,6 +1468,8 @@ export function uploadPath(world: World, file: string): string {
   throw new Error(`upload.path ${file} is outside your world (${base || 'its folder'}): give a path inside it, relative or absolute`);
 }
 
+/** The handlers of exactly {@link COMPUTERLESS_TOOL_SCHEMAS}: nothing that
+ * runs, reads or writes in a world can be called, whatever the model names. */
 export function computerlessToolHandlers(world: World, ctx: PlatformToolContext): Record<string, (args: any) => Promise<string>> {
   const all = platformToolHandlers(world, ctx);
   return Object.fromEntries(COMPUTERLESS_TOOL_SCHEMAS.flatMap((tool) => all[tool.name] ? [[tool.name, all[tool.name]!]] : []));

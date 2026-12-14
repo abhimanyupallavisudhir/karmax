@@ -142,7 +142,8 @@ import { TOOL_CAPABILITY, CAPABILITY_GROUPS, OWN_TASK_CAPABILITIES, ORGANIZATION
 import { engineFor, type Decision, type Principal } from '../platform/authz/index.js';
 import { GITHUB_GIT_ROUTE, GithubGitGateway } from './github-git-gateway.js';
 import { routedUrl, serverWithRequestDeadline } from './request-deadline.js';
-import { GithubGitAccess, recordRepositoryCreator } from '../platform/github-git-access.js';
+import { GithubGitAccess } from '../platform/github-git-access.js';
+import { createRepositoryWithinLimit, decideRepositoryCreation, requestedVisibility } from '../platform/repository-creation.js';
 import { GithubRest, GithubToolError } from '../platform/github-rest.js';
 import { PLATFORM_API_CATALOG } from '../platform/catalog.js';
 import { EXPLANATIONS_ENABLED, RESOLVE_AGENT_ENABLED } from '../config/features.js';
@@ -420,6 +421,8 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   if (/^\/api\/organizations\/[^/]+\/payments(?:\/|$)/.test(p)) return read ? 'payment:read' : 'payment:write';
   if (/^\/api\/tasks\/[^/]+\/payments$/.test(p)) return read ? 'task:read' : 'payment:write';
   if (/^\/api\/organizations\/[^/]+\/settings\/payments$/.test(p)) return read ? 'payment:read' : 'payment:write';
+  // Creating one: a private GitHub repository is repository:create's; the handler asks more of the rest (repository-creation.ts).
+  if (/^\/api\/organizations\/[^/]+\/repositories\/create$/.test(p) && method === 'POST') return 'repository:create';
   if (/^\/api\/organizations\/[^/]+\/repositories/.test(p)) return read ? 'repository:read' : 'repository:write';
   if (/^\/api\/organizations\/[^/]+\/github\/app-manifest$/.test(p)) return 'settings:write';
   if (/^\/api\/organizations\/[^/]+\/github\/app$/.test(p)) return read ? 'repository:read' : 'settings:write';
@@ -4862,9 +4865,11 @@ export class Gateway {
       const createOrganizationRepository = p.match(/^\/api\/organizations\/([^/]+)\/repositories\/create$/);
       const repositoryRequest = createOrganizationRepository && method === 'POST' ? await this.body(req) : undefined;
       if (createOrganizationRepository && repositoryRequest?.provider === 'tavya') {
-        // A repository tavya hosts: no GitHub account involved.
+        // A repository tavya hosts: no GitHub account involved. The route takes repository:create (a private GitHub one); this needs more.
         const b = repositoryRequest;
         const organizationId = createOrganizationRepository[1]!;
+        if (!(await this.authz.check(token, 'repository:write', { organizationId })).ok)
+          return this.json(res, 403, { error: 'Creating a repository tavya hosts needs repository:write: ask with request_permission(capabilities: ["repository:write"]).' });
         if (!this.deps.hostedGit) return this.json(res, 503, { error: 'this installation does not host repositories' });
         const name = String(b.name ?? '').trim();
         if (!isValidHostedName(name)) return this.json(res, 400, { error: 'Use letters, digits, ".", "-" and "_" for the name' });
@@ -4885,20 +4890,27 @@ export class Gateway {
         const subject = requireHumanSubject(callerIdentity);
         if (!this.deps.githubApp || !await this.deps.githubApp.configured()) return this.json(res, 503, { error: 'Set up and install the GitHub App first' });
         const b = repositoryRequest!;
+        const organizationId = createOrganizationRepository[1]!;
         const connection = (await store.getGitConnection(String(b.gitConnectionId ?? '')));
-        if (!connection || connection.organizationId !== createOrganizationRepository[1])
+        if (!connection || connection.organizationId !== organizationId)
           return this.json(res, 404, { error: 'GitHub connection not found in this organization' });
+        const githubApp = this.deps.githubApp;
+        // A task's agent makes it the task's own, to push to as it likes (wiki features/github-gateway).
+        const taskId = authRecord?.kind === 'agent' && authRecord.taskId && authRecord.taskId !== '*' ? authRecord.taskId : undefined;
         try {
+          // Private needs repository:create (the route's); public or internal, repository:write, as before (repository-creation.ts).
+          const visibility = requestedVisibility({ ...(b.private !== undefined ? { private: b.private } : {}),
+            ...(b.visibility !== undefined ? { visibility: b.visibility } : {}) });
+          const { limited } = await decideRepositoryCreation({ visibility, publicNeeds: 'repository:write',
+            allows: async (capability) => (await this.authz.check(token, capability, { organizationId })).ok });
           // Honor an explicit account scope for either actor; otherwise use
           // the represented user's active account, including after onboarding.
           const githubAccountId = subject.externalIdentities?.githubAccountId;
-          const created = await this.deps.githubApp.createRepository(connection.id, subject.userId,
+          const created = await createRepositoryWithinLimit(store, { ...(taskId ? { taskId } : {}), limited }, () => githubApp.createRepository(connection.id, subject.userId,
             { name: String(b.name ?? ''), description: b.description ? String(b.description) : undefined,
-              private: b.private !== false, autoInit: b.autoInit !== false,
-              ...(b.defaultBranch ? { defaultBranch: String(b.defaultBranch) } : {}) }, { accountId: githubAccountId });
-          // A task's agent made it: the task's own, to push to as it likes (wiki features/github-gateway).
-          if (authRecord?.kind === 'agent' && authRecord.taskId && authRecord.taskId !== '*')
-            await recordRepositoryCreator(store, created, authRecord.taskId, `task:${authRecord.taskId}`);
+              visibility, autoInit: b.autoInit !== false,
+              ...(b.defaultBranch ? { defaultBranch: String(b.defaultBranch) } : {}) }, { accountId: githubAccountId }),
+          { organizationId, visibility, userId: subject.userId, principal: authRecord?.principal ?? `user:${subject.userId}`, via: 'api' });
           return this.json(res, 200, created);
         } catch (error) {
           const status = typeof (error as { status?: unknown })?.status === 'number' ? (error as { status: number }).status : 400;

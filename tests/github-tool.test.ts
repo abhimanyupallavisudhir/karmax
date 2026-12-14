@@ -60,9 +60,9 @@ async function firm(caps: string[] = ['project:read', 'task:git:publish', 'repos
       return { status: method === 'POST' ? 201 : 200, body: { ok: true, items: method === 'GET' ? [1, 2] : undefined } };
     },
     createRepository: async (connectionId, userId, input) => {
-      made.push(`${connectionId}:${userId}:${input.name}:${input.private}`);
+      made.push(`${connectionId}:${userId}:${input.name}:${input.visibility}`);
       return store.upsertRepository({ organizationId: organization.id, provider: 'github', providerId: '99', owner: 'acme', name: input.name,
-        sshUrl: `git@github.com:acme/${input.name}.git`, defaultBranch: 'main', private: input.private !== false, gitConnectionId: connection.id });
+        sshUrl: `git@github.com:acme/${input.name}.git`, defaultBranch: 'main', private: input.visibility !== 'public', gitConnectionId: connection.id });
     },
     uploadReleaseAsset: async (_repository, release, name, _label, body, size) => {
       let bytes = 0;
@@ -252,12 +252,12 @@ describe('the github tool', () => {
     const { rest, token, made, store, task, connection, refused, tokens, project } = await firm(['project:read', 'repository:write', 'github:issues:write']);
     const created = await rest.call(token, { method: 'POST', path: '/orgs/acme/repos', body: { name: 'paper-code', description: 'Code' } });
     expect(created).toMatchObject({ status: 201, body: { full_name: 'acme/paper-code', private: true } });
-    expect(made).toEqual([`${connection.id}:owner:paper-code:true`]);
+    expect(made).toEqual([`${connection.id}:owner:paper-code:private`]);
     const repository = (await store.githubRepositoriesNamed('acme/paper-code'))[0]!;
     expect(await repositoryCreatorTask(store, repository.id)).toBe(task.id);
     expect(await refused({ method: 'POST', path: '/orgs/acme/repos', body: { name: 'open', private: false } })).toContain('needs github:admin');
     const without = (await tokens.mint({ taskId: task.id, profileId: 'do', principal: 'user:owner', projectId: project.id, ceiling: ['project:read'], grantorCaps: ['project:read'] })).token;
-    expect(await refused({ method: 'POST', path: '/orgs/acme/repos', body: { name: 'x' } }, without)).toContain('needs repository:write');
+    expect(await refused({ method: 'POST', path: '/orgs/acme/repos', body: { name: 'x' } }, without)).toContain('needs repository:create');
     expect(await refused({ method: 'POST', path: '/orgs/elsewhere/repos', body: { name: 'x' } })).toContain('elsewhere is not connected');
   });
 
