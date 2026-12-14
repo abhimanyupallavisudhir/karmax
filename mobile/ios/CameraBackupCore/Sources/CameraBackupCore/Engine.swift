@@ -248,14 +248,15 @@ public final class BackupEngine {
                 }
                 while offset < size {
                     let length = min(part, size - offset)
-                    let started = DispatchTime.now().uptimeNanoseconds
+                    let started = Date()
                     do {
                         offset = try server.patch(r.location!, offset: offset, file: source.file, length: length)
                     } catch let a as BackupServer.Answer where a.outcome == .resync && a.offset >= 0 {
                         offset = a.offset
                         continue
                     }
-                    part = BackupPolicy.nextPart(bytes: length, ms: Int64((DispatchTime.now().uptimeNanoseconds - started) / 1_000_000))
+                    // Wall time, not the uptime clock (a required-reason API in the app's privacy manifest).
+                    part = BackupPolicy.nextPart(bytes: length, ms: Int64(Date().timeIntervalSince(started) * 1000))
                     transients = 0
                 }
                 return BackupServer.uploadId(r.location!)
