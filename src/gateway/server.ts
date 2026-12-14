@@ -278,6 +278,7 @@ export interface GatewayDeps {
   /** Imports from Google Drive and Dropbox (wiki features/project-files § Imports): where the providers are and its tuning (tests). */
   fileImports?: { endpoints?: Partial<import('../integrations/file-import-providers.js').ProviderEndpoints>;
     limits?: Partial<typeof import('../platform/file-imports.js').IMPORT_LIMITS>; accounts?: import('../platform/file-imports.js').ImportAccounts;
+    limiter?: import('../integrations/file-import-providers.js').RateLimiter;
     /** Run imports in this gateway (default: yes). */
     run?: boolean };
   subscriptions?: import('../billing/subscriptions.js').SubscriptionBillingService;
@@ -14261,6 +14262,7 @@ export class Gateway {
       changed: (projectId) => this.filesChanged([projectId]),
       ...(this.deps.fileImports?.endpoints ? { endpoints: this.deps.fileImports.endpoints } : {}),
       ...(this.deps.fileImports?.limits ? { limits: this.deps.fileImports.limits } : {}),
+      ...(this.deps.fileImports?.limiter ? { limiter: this.deps.fileImports.limiter } : {}),
     });
   }
 

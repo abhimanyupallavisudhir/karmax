@@ -1,0 +1,11 @@
+{
+  "measured": "2026-12-14",
+  "files": 10000,
+  "folders": 100,
+  "seconds": 41.789,
+  "filesPerSecond": 239.2974227667568,
+  "versions": 51,
+  "rerunSeconds": 2.714,
+  "requests": 10103,
+  "minutesAtProviderCap": 16.83833333333333
+}

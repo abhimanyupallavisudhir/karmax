@@ -341,7 +341,7 @@
   "tests/file-sharing.test.ts": 190.0,
   "tests/file-trash-store.test.ts": 8,
   "tests/files-drive-mockups.browser.test.ts": 0.1,
-  "tests/files-imports-scale.test.ts": 60,
+  "tests/files-imports-scale.test.ts": 65,
   "tests/files-imports-sources.test.ts": 11,
   "tests/files-imports.browser.test.ts": 42,
   "tests/files-imports.test.ts": 45,

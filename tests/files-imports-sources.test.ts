@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
+import crypto from 'node:crypto';
+import pg from 'pg';
 import { capsOf, projectFilesFixture } from './helpers/project-files-fixture.js';
 import { fakeDropbox, fakeGoogleDrive, type FakeProvider } from './helpers/fake-drive-providers.js';
 import { organizationScope } from '../src/autonomy/vault-keys.js';
@@ -23,6 +25,22 @@ afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) awai
 const backends = [{ name: 'SQLite', url: ':memory:' },
   ...(process.env.KARMAX_TEST_POSTGRES_URL ? [{ name: 'PostgreSQL', url: process.env.KARMAX_TEST_POSTGRES_URL }] : [])];
 
+/** A database of the test's own: a fresh PostgreSQL schema, dropped after the test (runs never see each other's rows). */
+async function own(url: string): Promise<string> {
+  if (url === ':memory:') return url;
+  const schema = `karmax_test_${crypto.randomBytes(6).toString('hex')}`;
+  const admin = async (sql: string) => {
+    const client = new pg.Client({ connectionString: url });
+    await client.connect();
+    try { await client.query(sql); } finally { await client.end(); }
+  };
+  await admin(`CREATE SCHEMA ${schema}`);
+  cleanups.unshift(() => admin(`DROP SCHEMA ${schema} CASCADE`));
+  const scoped = new URL(url);
+  scoped.searchParams.set('options', `-c search_path=${schema}`);
+  return scoped.toString();
+}
+
 async function until(check: () => Promise<boolean>, ms = 60_000): Promise<void> {
   const deadline = Date.now() + ms;
   while (!(await check())) {
@@ -32,7 +50,8 @@ async function until(check: () => Promise<boolean>, ms = 60_000): Promise<void> 
 }
 
 describe('an import reads a person’s own connected account, through its OAuth token', () => {
-  it.each(backends)('uses the Google Drive MCP account’s token from the vault for its owner, and nobody else’s ($name)', async ({ url }) => {
+  it.each(backends)('uses the Google Drive MCP account’s token from the vault for its owner, and nobody else’s ($name)', async ({ url: shared }) => {
+    const url = await own(shared);
     const google = await fakeGoogleDrive((p) => {
       p.folder({ id: 'f-1', name: 'Shared stuff', parent: 'root' });
       p.add({ id: 'x', name: 'x.txt', parent: 'f-1', bytes: Buffer.from('from the vault token') });
@@ -166,7 +185,7 @@ describe('names and accounts', () => {
 
 describe.each(backends)('the imports’ tables ($name)', ({ url }) => {
   it('claims with a lease, records a page once, plans, settles, and remembers what it put where', async () => {
-    const store = await Store.create(url);
+    const store = await Store.create(await own(url));
     cleanups.push(() => store.close());
     await store.db.exec(FILE_IMPORT_TABLES);
     const db = store.db;
