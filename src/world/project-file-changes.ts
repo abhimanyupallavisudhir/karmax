@@ -355,9 +355,10 @@ export class ProjectFileChanges {
    * now — at `dataFolder` when given — for its bytes to go into as they come.
    * A repository itself takes no resumable upload: large files belong in
    * data (LARGE_FILES_IN_DATA). Checked as a write is: who may change data.
+   * `inside`: where `target` is within that data (its own path there).
    */
   async uploadTarget(projectId: string, view: FileView, target: string, request: { keep?: 'data'; dataFolder?: string }, options: ApplyOptions)
-    : Promise<{ attachmentId: string; name: string; made?: true }> {
+    : Promise<{ attachmentId: string; name: string; made?: true; inside: string }> {
     const keeping = this.deps.keeping;
     if (view.kind === 'task') throw new FileAccessError('In a task, an upload is a file of its world: upload it in one request.');
     if (!keeping?.change || !nativeReads()) throw new FileAccessError(RESUMABLE_UNAVAILABLE);
@@ -380,7 +381,7 @@ export class ProjectFileChanges {
       const inside = segments.length - mount.segments.length;
       if (mount.shape === 'file' ? inside !== 0 : inside === 0) throw new FileAccessError(`${mount.name} is data: remove or move it in Settings.`);
       await mayKeep();
-      return { attachmentId: mount.id, name: mount.name };
+      return { attachmentId: mount.id, name: mount.name, inside: segments.slice(mount.segments.length).join('/') };
     }
     if (!checkout || segments.length <= checkout.segments.length || request.keep !== 'data' || !keeping.prepare) throw new FileAccessError(LARGE_FILES_IN_DATA);
     const inside = segments.slice(checkout.segments.length);
@@ -394,7 +395,7 @@ export class ProjectFileChanges {
     }
     await mayKeep();
     const made = await keeping.prepare(projectId, { repository: checkout.name, path: (folder ?? inside).join('/') }, folder ? 'directory' : 'file');
-    return { attachmentId: made.id, name: made.name, made: true };
+    return { attachmentId: made.id, name: made.name, made: true, inside: folder ? inside.slice(folder.length).join('/') : '' };
   }
 
   /** Where each upload (`path` where it lands, `size`) is best kept, in a

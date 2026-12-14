@@ -121,11 +121,13 @@ import { FilesActivity, type FilesAccess, type FilesCaller } from '../platform/f
 import { Derivations, type DerivedVariant } from '../platform/derivations.js';
 import { FilesVersions } from '../platform/files-versions.js';
 import { activityActor } from '../domain/file-activity.js';
+import { FileImports, ImportRefusal, type ImportAccounts, type ImportCaller } from '../platform/file-imports.js';
+import { connectionProvider } from '../domain/file-imports.js';
 import { checkOfflinePins, OFFLINE_CHECK_MAX } from '../world/offline-files.js';
 import { filesTopLevelData } from '../world/data-disk.js';
-import { FileAccessError, FileNotFoundError, ManifestTooLargeError, ProjectFiles, projectRepositoryCredential, splitPath, topLevelOpen, type FileNode, type FileReadOptions, type FileView, type OpenedFile } from '../world/project-files.js';
+import { FileAccessError, FileNotFoundError, ManifestTooLargeError, ProjectFiles, entryContent, projectRepositoryCredential, splitPath, topLevelOpen, type FileNode, type FileReadOptions, type FileView, type OpenedFile } from '../world/project-files.js';
 import { attemptKey, filesViewOpens, linkedTaskView, listTaskBranchViews, projectTaskByKey, taskBranchView, taskViewLabel } from '../platform/task-branch-views.js';
-import { CHANGE_LIMITS, FileConflictError, RESUMABLE_UNAVAILABLE, ProjectFileChanges, StorageQuotaError, type FileChange, type FileKeeping, type OfflineEditOrigin } from '../world/project-file-changes.js';
+import { CHANGE_LIMITS, FileConflictError, LARGE_FILES_IN_DATA, RESUMABLE_UNAVAILABLE, ProjectFileChanges, StorageQuotaError, type FileChange, type FileKeeping, type OfflineEditOrigin } from '../world/project-file-changes.js';
 import { ResumableUploads, UploadError } from '../world/resumable-uploads.js';
 import { LinkUploads, linkActor } from './link-uploads.js';
 import { TUS_OPTIONS, UPLOAD_STALL_MS, parseUploadMetadata, tusAnswer, uploadLength, uploadMetadataHeader } from './tus.js';
@@ -273,6 +275,11 @@ export interface GatewayDeps {
   projectFiles?: ProjectFiles;
   /** Thumbnails and previews (wiki features/project-files § Thumbnails and previews); main.ts runs its worker. */
   derivations?: import('../platform/derivations.js').Derivations;
+  /** Imports from Google Drive and Dropbox (wiki features/project-files § Imports): where the providers are and its tuning (tests). */
+  fileImports?: { endpoints?: Partial<import('../integrations/file-import-providers.js').ProviderEndpoints>;
+    limits?: Partial<typeof import('../platform/file-imports.js').IMPORT_LIMITS>; accounts?: import('../platform/file-imports.js').ImportAccounts;
+    /** Run imports in this gateway (default: yes). */
+    run?: boolean };
   subscriptions?: import('../billing/subscriptions.js').SubscriptionBillingService;
   /** Auto top-up of managed compute (wiki features/managed-compute § Auto top-up). */
   computeTopUps?: import('../billing/compute-topups.js').ComputeTopUps;
@@ -585,6 +592,9 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   // Files' activity log, opened files, Recent and file bookmarks (wiki planned/files-drive D2, D7, D8): reading Files is
   // the route's right; data needs project:settings:read and changing a bookmark the right to change files there, decided in the service.
   if (/^\/api\/projects\/[^/]+\/files\/(?:activity|opens|recent)$/.test(p)) return 'repository:read';
+  // Imports from Google Drive and Dropbox (wiki features/project-files § Imports): reading Files is the route's right; seeing
+  // imports needs project:settings:read, starting or stopping one project:settings:write and an account the caller may use, decided there.
+  if (/^\/api\/projects\/[^/]+\/files\/imports(?:\/[^/]+(?:\/cancel|\/resume)?)?$/.test(p)) return 'repository:read';
   // Versions and Trash (wiki planned/files-drive D3, D4): reading Files is the route's right; data needs project:settings:read,
   // and restoring or deleting forever the right to change files there (merge-into:<branch>, data project:settings:write), decided in the service.
   if (/^\/api\/projects\/[^/]+\/files\/(?:versions(?:\/raw|\/restore)?|trash(?:\/restore|\/delete|\/undelete|\/empty(?:\/undo)?)?)$/.test(p)) return 'repository:read';
@@ -2108,6 +2118,8 @@ export class Gateway {
     this.siteAnalytics.start();
     // Search's indexer: places to walk, versions to catch up, texts; every project noted after a while (wiki planned/files-drive D10).
     this.filesSearch().indexer.start();
+    // Imports from Google Drive and Dropbox go on with nobody watching, and after a restart (wiki features/project-files § Imports).
+    if (this.deps.resources && this.deps.fileImports?.run !== false) this.fileImports().run();
     this.filesSearchDiscovery = setTimeout(() => { void this.discoverFilesToIndex(); }, Number(process.env.KARMAX_FILE_INDEX_DISCOVER_MS ?? 5 * 60_000));
     this.filesSearchDiscovery.unref();
     (await this.enqueueGitPassBackstop());
@@ -2123,6 +2135,7 @@ export class Gateway {
           await this.siteAnalytics.stop();
           if (this.filesSearchDiscovery) clearTimeout(this.filesSearchDiscovery);
           await this.filesSearchService?.indexer.stop();
+          await this.fileImportsService?.stop();
           if (this.connectionTimer) clearInterval(this.connectionTimer);
           this.stopLoginPoolSync?.();
           this.stopLoginPoolSync = undefined;
@@ -7152,6 +7165,59 @@ export class Gateway {
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error);
           return this.json(res, error instanceof FileNotFoundError ? 404 : error instanceof FileAccessError ? 403 : 502, { error: message });
+        }
+      }
+      // Imports from Google Drive and Dropbox (wiki features/project-files § Imports): started, watched and stopped by
+      // whoever may change the project's data, from an account they may use (a person's own; what a task may use).
+      const filesImports = p.match(/^\/api\/projects\/([^/]+)\/files\/imports(?:\/([^/]+)(?:\/(cancel|resume))?)?$/);
+      if (filesImports) {
+        const [, projectId, which, verb] = filesImports;
+        const project = await store.getProject(projectId!);
+        if (!project?.organizationId) return this.json(res, 404, { error: 'project not found' });
+        const may = async (capability: Capability) => (await this.authz.check(session.apiToken, capability, { projectId })).ok;
+        const caller = this.importCaller(callerIdentity);
+        res.setHeader('cache-control', 'private, no-cache');
+        try {
+          const service = this.fileImports();
+          if (!which && method === 'GET') {
+            if (!(await may('project:settings:read'))) return this.json(res, 403, { error: 'Seeing a project’s imports needs project:settings:read.' });
+            return this.json(res, 200, { imports: await service.list(projectId!, { active: url.searchParams.get('active') === '1',
+              limit: Math.min(100, Number(url.searchParams.get('limit') || 0) || 20) }) });
+          }
+          if (!(await may('project:settings:write'))) return this.json(res, 403, { error: 'Importing into a project’s files needs project:settings:write (who may change its data).' });
+          if (!which && method === 'POST') {
+            const body = await this.body(req);
+            if (typeof body.connection !== 'string' || !body.connection) return this.json(res, 400, { error: 'connection must name a Google Drive or Dropbox account (from files/imports/accounts)' });
+            if (body.source !== undefined && typeof body.source !== 'string') return this.json(res, 400, { error: 'source must be a folder id (from files/imports/folders)' });
+            if (body.to !== undefined && typeof body.to !== 'string') return this.json(res, 400, { error: 'to must be a Files folder path' });
+            const started = await service.start(project.organizationId, projectId!, caller, { connection: body.connection, ...(body.source ? { source: body.source } : {}),
+              ...(body.to ? { to: body.to } : {}) });
+            await this.deps.authorization?.audit(caller.principal, 'files.import.start', `project:${projectId}`,
+              { import: started.id, connection: started.connectionId, provider: started.provider, destination: started.destination });
+            return this.json(res, 201, started);
+          }
+          if (which === 'accounts' && !verb && method === 'GET')
+            return this.json(res, 200, { accounts: await service.accounts(project.organizationId, projectId!, caller) });
+          if (which === 'folders' && !verb && method === 'GET') {
+            const connection = url.searchParams.get('connection');
+            if (!connection) return this.json(res, 400, { error: 'connection must name an account (from files/imports/accounts)' });
+            return this.json(res, 200, await service.folders(project.organizationId, projectId!, caller, connection,
+              url.searchParams.get('folder') ?? undefined, url.searchParams.get('page') ?? undefined));
+          }
+          if (which && !verb && method === 'GET') {
+            const found = await service.get(projectId!, which);
+            return found ? this.json(res, 200, found) : this.json(res, 404, { error: 'No such import in this project.' });
+          }
+          if (which && verb && method === 'POST') {
+            const view = verb === 'cancel' ? await service.cancel(projectId!, which) : await service.resume(projectId!, which);
+            if (!view) return this.json(res, 404, { error: 'No such import in this project.' });
+            await this.deps.authorization?.audit(caller.principal, `files.import.${verb}`, `project:${projectId}`, { import: which });
+            return this.json(res, 200, view);
+          }
+          return this.json(res, 405, { error: 'GET|POST files/imports, GET files/imports/accounts | folders?connection=&folder= | :import, POST files/imports/:import/cancel | resume' });
+        } catch (error) {
+          if (error instanceof ImportRefusal) return this.json(res, error.status, { error: error.message, ...(error.reconnect ? { reconnect: error.reconnect } : {}) });
+          throw error;
         }
       }
       // Versions and Trash (wiki planned/files-drive D3, D4; features/project-files § Versions and Trash).
@@ -14145,6 +14211,107 @@ export class Gateway {
   private filesActivity(): FilesActivity {
     return this.filesActivityService ??= new FilesActivity({ store: this.deps.store, files: this.projectFiles(),
       git: projectRepositoryCredential(this.deps.store, { hosted: this.deps.hosted, githubApp: this.deps.githubApp }) });
+  }
+
+  /** Imports from Google Drive and Dropbox (wiki features/project-files § Imports). */
+  private fileImportsService?: FileImports;
+  fileImports(): FileImports {
+    const resources = this.deps.resources;
+    if (!resources) throw new ImportRefusal('Imports into data aren’t available on this server.', 501);
+    const store = this.deps.store;
+    return this.fileImportsService ??= new FileImports({
+      store,
+      accounts: this.deps.fileImports?.accounts ?? this.importAccounts(),
+      target: async (projectId, destination, caller) => {
+        try {
+          const place = await this.fileChanges(() => caller.principal).uploadTarget(projectId, { kind: 'default' }, `${destination}/.import`,
+            { keep: 'data', dataFolder: destination }, { data: true, mayKeep: async () => true });
+          return { attachmentId: place.attachmentId, inside: place.inside.split('/').slice(0, -1).join('/') };
+        } catch (error) {
+          // Only data takes an import: a place that holds no files of its own (a one-repository project's top level) says where to choose.
+          if (error instanceof FileAccessError) throw new ImportRefusal(error.message === LARGE_FILES_IN_DATA
+            ? 'Choose a folder to import into: this one can’t hold files of its own.' : error.message, 403);
+          if (error instanceof FileNotFoundError) throw new ImportRefusal(error.message, 404);
+          throw error;
+        }
+      },
+      entries: async (projectId, filesPath) => {
+        let node: FileNode;
+        try { node = await this.projectFiles().stat(projectId, filesPath, { data: true, view: { kind: 'default' } }); }
+        catch (error) { if (error instanceof FileNotFoundError) return new Map(); throw error; }
+        return new Map((node.kind === 'directory' ? node.entries ?? [] : []).map((entry) => [entry.name, {
+          kind: entry.kind === 'directory' ? 'directory' as const : entry.kind === 'file' ? 'file' as const : 'other' as const,
+          ...(entryContent.get(entry)?.kind === 'data' ? { contentId: entryContent.get(entry)!.id } : {}) }]));
+      },
+      write: async (row, edits) => {
+        // The file activity log's rows come with the version, in its transaction (wiki planned/files-drive D2), as an import's.
+        const { revisionId, changes } = await resources.changeFiles(row.attachmentId, edits, { ...(row.actor ? { actor: row.actor } : {}), via: 'import' });
+        await store.appendAudit({ principalId: row.principal, action: 'resource:revision', scopeKey: `project:${row.projectId}`,
+          detail: { resourceId: row.attachmentId, revisionId, via: 'import', import: row.id } });
+        return { changes };
+      },
+      uploads: () => this.resumableUploads(),
+      usedUpload: (upload) => resources.usedUpload(upload),
+      hasRoom: async (row) => {
+        const place = await resources.uploadPlace(row.attachmentId);
+        if (!place.storageLocationId) return true;
+        const usage = await store.storageLocationUsageForQuota(place.storageLocationId, (usage) => usage.quotaBytes != null && usage.retainedBytes >= usage.quotaBytes);
+        return usage.quotaBytes == null || usage.retainedBytes < usage.quotaBytes;
+      },
+      changed: (projectId) => this.filesChanged([projectId]),
+      ...(this.deps.fileImports?.endpoints ? { endpoints: this.deps.fileImports.endpoints } : {}),
+      ...(this.deps.fileImports?.limits ? { limits: this.deps.fileImports.limits } : {}),
+    });
+  }
+
+  /** The Drive and Dropbox accounts an import reads, through app connections: a person's own (and the project's), or what a task may use. */
+  private importAccounts(): ImportAccounts {
+    const as = (principal: string, projectId: string) => {
+      const user = /^user:(.+)$/.exec(principal)?.[1], task = /^task:(.+)$/.exec(principal)?.[1];
+      if (user) return { userId: user, projectId };
+      if (task) return { taskId: task, projectId };
+      throw new ImportRefusal('Only a person or a task’s agent imports files.', 403);
+    };
+    const refusal = (error: unknown, connectionId: string) => error instanceof ConnectionError
+      ? new ImportRefusal(error.message, error.status === 409 ? 409 : error.status === 404 ? 404 : error.status >= 500 ? 502 : 403, error.status === 409 ? connectionId : undefined)
+      : error;
+    return {
+      list: async (organizationId, projectId, principal) => {
+        const service = this.connections();
+        if (!service) return [];
+        const found = await service.builtinAccounts(organizationId, as(principal, projectId), (c) => !!connectionProvider(c)).catch(() => []);
+        return found.map((one) => ({ connectionId: one.id, provider: connectionProvider(one.account)!, label: one.label, status: one.status,
+          ...(one.project ? { project: true } : {}) }));
+      },
+      open: async (organizationId, projectId, principal, connectionId) => {
+        const service = this.connections();
+        if (!service) throw new ImportRefusal('App connections aren’t available on this server.', 503);
+        const who = as(principal, projectId);
+        let first: Awaited<ReturnType<ServiceConnections['builtinToken']>>;
+        try { first = await service.builtinToken(organizationId, connectionId, who); }
+        catch (error) { throw refusal(error, connectionId); }
+        const provider = connectionProvider(first.account);
+        if (!provider) throw new ImportRefusal(`${first.account.label} is not a Google Drive or Dropbox account.`, 400);
+        let cached = { token: first.token, at: Date.now() };
+        return {
+          provider, label: first.account.label,
+          // Judged anew (and the token read again) every few minutes, and at once after the provider refused it.
+          token: async (fresh) => {
+            if (!fresh && Date.now() - cached.at < 4 * 60_000) return cached.token;
+            const next = await service.builtinToken(organizationId, connectionId, who);
+            cached = { token: next.token, at: Date.now() };
+            return next.token;
+          },
+        };
+      },
+    };
+  }
+
+  /** Who acts on an import: a person (user:<id>) or a task's agent (task:<id>). */
+  private importCaller(identity: { actor: Parameters<typeof actorPrincipal>[0] }): ImportCaller {
+    const principal = actorPrincipal(identity.actor);
+    const actor = activityActor(principal);
+    return { principal: actor ?? principal, ...(actor ? { actor } : {}) };
   }
 
   private filesSearchService?: FilesSearch;

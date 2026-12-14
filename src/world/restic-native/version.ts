@@ -19,8 +19,8 @@ import { RepositoryWriter, type WriterStats } from './writer.js';
  * upload's parts made (wiki features/project-files § Resumable uploads),
  * checked to be there, under the lock, before the file names them. */
 export type FileEdit =
-  | { op: 'write'; path: string; source: () => AsyncIterable<Uint8Array> | Iterable<Uint8Array>; expect?: string | null }
-  | { op: 'write'; path: string; stored: { content: string[]; size: number }; expect?: string | null }
+  | { op: 'write'; path: string; source: () => AsyncIterable<Uint8Array> | Iterable<Uint8Array>; expect?: string | null; mtime?: number }
+  | { op: 'write'; path: string; stored: { content: string[]; size: number }; expect?: string | null; mtime?: number }
   | Exclude<TreeEdit, { op: 'write' }>;
 
 /** A part of a version kept in parts: its snapshot, files and bytes. */
@@ -87,7 +87,8 @@ export async function writeVersion(repository: NativeRepository, base: VersionBa
         for (const edit of batch) {
           if (edit.op !== 'write') { edits.push(edit); continue; }
           const { content, size } = 'stored' in edit ? await storedContent(repository, edit.stored) : await writer.saveFile(edit.source());
-          edits.push({ op: 'write', path: edit.path, content, size, ...(edit.expect !== undefined ? { expect: edit.expect } : {}) });
+          edits.push({ op: 'write', path: edit.path, content, size, ...(edit.expect !== undefined ? { expect: edit.expect } : {}),
+            ...(edit.mtime !== undefined ? { mtime: edit.mtime } : {}) });
         }
         results.push({ ok: true, changes: await editor.apply(edits) });
       } catch (error) {

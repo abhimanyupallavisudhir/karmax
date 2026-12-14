@@ -159,6 +159,7 @@ import { DERIVE_TABLES, deleteOrganizationDerivatives } from './derivatives.js';
 import { FILE_TRASH_TABLES, FILE_TRASH_TABLE_NAMES, deletePlaceTrashRows, leaveTrash } from './file-trash.js';
 import { deletePlaceSearchRows, deleteProjectSearchRows, migrateFileSearch } from './file-search.js';
 import { FILE_UPLOAD_TABLES, deleteProjectFileUploads } from './file-uploads.js';
+import { FILE_IMPORT_TABLES, deleteProjectFileImports } from './file-imports.js';
 import { LINK_UPLOAD_TABLES, deleteProjectLinkUploads } from './link-uploads.js';
 import { FILE_ACTIVITY_ROWS_MAX, foldChanges, normalActivityPath, validActor } from '../domain/file-activity.js';
 import { METRIC_TABLES, METRIC_TABLE_NAMES, METRIC_TASK_TABLE_NAMES } from './metrics.js';
@@ -1639,6 +1640,8 @@ export class Store {
     await this.db.exec(FILE_UPLOAD_TABLES);
     // Thumbnails, previews and other files derived at write time (wiki planned/files-drive D10; down: DERIVE_DOWN).
     await this.db.exec(DERIVE_TABLES);
+    // Imports from Google Drive and Dropbox (wiki features/project-files § Imports; down: FILE_IMPORT_DOWN).
+    await this.db.exec(FILE_IMPORT_TABLES);
     // What upload-only links let in, a day (their rate limits; wiki features/project-files § Sharing; down: LINK_UPLOAD_DOWN).
     await this.db.exec(LINK_UPLOAD_TABLES);
     // Operational metrics (src/store/metrics.ts): rollups derived from events and usage.
@@ -2626,6 +2629,7 @@ export class Store {
       for (const table of [...FILE_SHARE_TABLE_NAMES, ...FILE_TRASH_TABLE_NAMES]) (await this.db.prepare(`DELETE FROM ${table} WHERE projectId=?`).run(id));
       await deleteProjectFileUploads(this.db, id);
       await deleteProjectLinkUploads(this.db, id);
+      await deleteProjectFileImports(this.db, id);
       await deleteProjectSearchRows(this.db, [id]);
       (await deleteRows(this.db, 'collaboration_requests', 'requesterTaskId', taskIds));
       (await deleteRows(this.db, 'collaboration_requests', 'targetTaskId', taskIds));
@@ -3625,7 +3629,7 @@ export class Store {
       (await deleteRows(this.db, 'task_bookmarks', 'taskId', taskIds));
       for (const table of FILE_ACTIVITY_TABLE_NAMES) (await deleteRows(this.db, table, 'projectId', projectIds));
       for (const table of [...FILE_SHARE_TABLE_NAMES, ...FILE_TRASH_TABLE_NAMES]) (await deleteRows(this.db, table, 'projectId', projectIds));
-      for (const projectId of projectIds) { await deleteProjectFileUploads(this.db, projectId); await deleteProjectLinkUploads(this.db, projectId); }
+      for (const projectId of projectIds) { await deleteProjectFileUploads(this.db, projectId); await deleteProjectLinkUploads(this.db, projectId); await deleteProjectFileImports(this.db, projectId); }
       await deleteProjectSearchRows(this.db, projectIds);
       // Its derived files' records; their objects are then unreferenced, and the reconciliation removes them.
       await deleteOrganizationDerivatives(this.db, organizationId);

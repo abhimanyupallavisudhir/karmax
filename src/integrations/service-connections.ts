@@ -145,6 +145,8 @@ export interface ConnectionBackend {
   execute(sessionId: string, slug: string, args: Record<string, unknown>): Promise<unknown>;
   /** Deletes the account; `revoke: false` keeps its upstream grant (see `signOut`). */
   disconnect(accountId: string, options?: { revoke?: boolean }): Promise<void>;
+  /** The account's OAuth access token, for a built-in that calls the provider's own API (Files' imports). */
+  accessToken?(accountId: string, toolkit: string): Promise<string>;
   /** Composio Instant: whether any of the toolkit's tools can be paid from the installation's wallet. */
   instantSupported?(toolkit: string): Promise<boolean>;
   /** A session whose calls Composio pays and reports (instant_charge). */
@@ -184,6 +186,18 @@ export class ComposioBackend implements ConnectionBackend {
   }
   async execute(sessionId: string, slug: string, args: Record<string, unknown>) {
     return this.client.toolRouter.session.execute(sessionId, { tool_slug: slug, arguments: args });
+  }
+  /** The token Composio keeps for an OAuth account (its `state.val`), as long as the account is active.
+   *  A project that masks connected accounts' secrets answers it masked: then there is none to use. */
+  async accessToken(accountId: string, toolkit: string) {
+    const account = await this.client.connectedAccounts.retrieve(accountId);
+    if (account.id !== accountId || account.toolkit.slug !== toolkit) throw new Error('Account identity mismatch');
+    if (account.status !== 'ACTIVE' || account.is_disabled) throw new ConnectionError('The account’s access expired: sign in again', 409);
+    const state = account.state as { val?: { access_token?: unknown } } | undefined;
+    const token = state?.val?.access_token ?? (account.data as { access_token?: unknown } | undefined)?.access_token;
+    if (typeof token !== 'string' || !token || /\*{3}|\.{3}$/.test(token))
+      throw new ConnectionError('Composio does not reveal this account’s token (its project masks connected accounts’ secrets): connect the provider’s own MCP server instead', 409);
+    return token;
   }
   // Instant's fields (docs.composio.dev/docs/instant-tools) postdate the pinned
   // client's types; it sends them as given.
@@ -1020,6 +1034,61 @@ export class ServiceConnections {
     if (c.status !== 'active' || account.ownerId !== c.ownerId || account.status !== 'active' || !(account.mcp || account.sessionId))
       throw new ConnectionError(`Reconnect this account in ${c.ownerProjectId ? 'Project settings' : 'Settings'} → Connected apps before using it`, 409);
     return account;
+  }
+  /**
+   * Accounts of the apps `apps` picks that someone may use for a built-in of
+   * tavya's that reads the provider's own API with the account's token (Files'
+   * imports, wiki features/project-files § Imports): a person, their own
+   * accounts (owner-only, as every personal item) and the project's own; a
+   * task, the accounts it may use without asking (as execute judges them).
+   */
+  async builtinAccounts(org: string, as: { userId: string; projectId: string } | { taskId: string; projectId: string },
+    apps: (c: ServiceConnection) => boolean): Promise<Array<{ id: string; label: string; status: ServiceConnection['status']; account: ServiceConnection; project: boolean }>> {
+    const out: Array<{ id: string; label: string; status: ServiceConnection['status']; account: ServiceConnection; project: boolean }> = [];
+    const add = (c: ServiceConnection, account: ServiceConnection) => out.push({ id: c.id, label: account.label, status: c.status === 'active' ? account.status : c.status,
+      account, project: !!(c.ownerProjectId ?? account.ownerProjectId) });
+    for (const c of (await this.all())) {
+      if (c.organizationId !== org || c.instant || c.reconnects || !['active', 'expired'].includes(c.status)) continue;
+      const account = c.grantedConnectionId ? (await this.get(org, c.grantedConnectionId).catch(() => undefined)) : c;
+      if (!account || !apps(account)) continue;
+      if ('userId' in as) {
+        if (c.grantedConnectionId) continue;
+        if (c.ownerProjectId ? c.ownerProjectId === as.projectId : c.ownerId === as.userId && !!(await this.store.organizationMembership(org, as.userId))) add(c, account);
+      } else if (await this.usableBy(c, as.taskId, as.projectId)) add(c, account);
+    }
+    return out;
+  }
+  /**
+   * An account's OAuth access token for such a built-in, judged as
+   * `builtinAccounts` does, at every call (so an account unshared or a person
+   * gone stops it at once). Never given to an agent: it stays in the gateway.
+   * A native MCP account's is the one its server takes (refreshed when near
+   * expiry); a Composio account's is the one Composio keeps for it.
+   */
+  async builtinToken(org: string, id: string, as: { userId: string; projectId: string } | { taskId: string; projectId: string })
+    : Promise<{ token: string; account: ServiceConnection }> {
+    let account: ServiceConnection;
+    if ('userId' in as) {
+      const c = (await this.get(org, id));
+      const own = !c.ownerProjectId && c.ownerId === as.userId && !c.grantedConnectionId && !c.instant && !c.reconnects;
+      if (!(own && (await this.store.organizationMembership(org, as.userId))) && c.ownerProjectId !== as.projectId)
+        throw new ConnectionError(c.ownerId && c.ownerId !== as.userId ? await this.ownerOnly(c, 'use').then((e) => e.message) : 'This account is not yours to use here', 403);
+      if (c.status !== 'active' || !(c.mcp || c.accountId)) throw new ConnectionError(`Reconnect ${c.label} in ${c.ownerProjectId ? 'Project settings' : 'Settings'} → Connected apps`, 409);
+      account = c;
+    } else account = (await this.authorized(org, id, as.taskId, as.projectId));
+    if (account.mcp) {
+      if (account.mcp.auth !== 'oauth') throw new ConnectionError(`${account.label} signs in no way its provider’s API takes`, 409);
+      let headers: Record<string, string>;
+      try { headers = await connectionHeaders(this.vault, this.target(account), 'taskId' in as ? as.taskId : undefined); }
+      catch { throw new ConnectionError(`Account access expired; reconnect ${account.label} in ${account.ownerProjectId ? 'Project settings' : 'Settings'} → Connected apps`, 409); }
+      const token = /^Bearer (.+)$/.exec(headers.Authorization ?? '')?.[1];
+      if (!token) throw new ConnectionError(`Reconnect ${account.label}`, 409);
+      return { token, account };
+    }
+    if (!account.accountId) throw new ConnectionError(`Reconnect ${account.label}`, 409);
+    const backend = await this.backend();
+    if (!backend.accessToken) throw new ConnectionError('This installation’s connection service gives no tokens', 501);
+    return { token: await this.remote(() => backend.accessToken!(account.accountId!, account.toolkit)), account };
   }
   async tools(org: string, id: string, taskId: string, projectId: string, search: string) {
     const c = (await this.authorized(org, id, taskId, projectId));

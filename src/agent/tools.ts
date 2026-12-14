@@ -1,3 +1,4 @@
+import { IMPORT_FILES, importFilesRequest } from '../platform/import-files-tool.js';
 import { explainQuery } from '../domain/authorization-explain.js';
 import { LIST_PAYMENTS_DESCRIPTION, REQUEST_SPEND_DESCRIPTION } from '../domain/payment-tools.js';
 import { boundedExec } from '../world/bounded-exec.js';
@@ -559,6 +560,16 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
         },
       },
       required: [],
+    },
+  },
+  {
+    name: 'import_files',
+    description: IMPORT_FILES,
+    parameters: {
+      type: 'object', properties: {
+        action: { type: 'string', enum: ['accounts', 'folders', 'start', 'status', 'list', 'cancel', 'resume'] }, project_id: { type: 'string' },
+        connection: { type: 'string' }, folder: { type: 'string' }, to: { type: 'string' }, import: { type: 'string' },
+      }, required: ['action', 'project_id'],
     },
   },
   {
@@ -1826,6 +1837,12 @@ export function platformToolHandlers(
         id: args?.id, type: args?.type, label: args?.label, domains: args?.domains,
         username: args?.username, envVar: args?.env_var, secrets: args?.secrets,
       }));
+    },
+    async import_files(args) {
+      const [method, requestPath, body] = importFilesRequest({ action: args?.action, projectId: String(args?.project_id ?? ''),
+        ...(args?.connection ? { connection: String(args.connection) } : {}), ...(args?.folder ? { folder: String(args.folder) } : {}),
+        ...(args?.to ? { to: String(args.to) } : {}), ...(args?.import ? { import: String(args.import) } : {}) });
+      return JSON.stringify(await platformRequest(method, requestPath, body));
     },
     async verify_resource_revision(args) {
       const projectId = encodeURIComponent(String(args?.project_id ?? ''));

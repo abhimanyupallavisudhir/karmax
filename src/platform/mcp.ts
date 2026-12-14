@@ -4,6 +4,7 @@ import { McpServer, type CallToolResult } from '@modelcontextprotocol/server';
 import { TOOL_NOTES, TOOL_OUTPUTS, structuredResult, toolAnnotations } from './mcp-tool-notes.js';
 import { updateTodos } from './todo-tool.js';
 import { z } from 'zod';
+import { IMPORT_FILES, importFilesRequest } from './import-files-tool.js';
 import { KarmaxApi, CapabilityError } from './api.js';
 import { ACTIONS_REPOSITORY, PLATFORM_API_CATALOG } from './catalog.js';
 import { URGENCY_LEVELS, type AgentSpec, type AuthorizationSelection, type Provider, type Urgency } from '../domain/types.js';
@@ -938,6 +939,15 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
     description: 'Fetch the latest upstream base/target branch into refs/remotes/origin without placing Git credentials in this world. Returns refreshed refs plus per-repository skipped/errors diagnostics for any partial failure.',
     inputSchema: { branch: z.string().optional() },
   }, async (a) => wrap(async () => (await ops.refreshUpstream(a.branch))));
+  server.registerTool('import_files', {
+    description: IMPORT_FILES,
+    inputSchema: { action: z.enum(['accounts', 'folders', 'start', 'status', 'list', 'cancel', 'resume']), projectId: z.string(),
+      connection: z.string().optional().describe('The account (from accounts).'), folder: z.string().optional().describe('A folder id of the account (from folders); omitted: its top.'),
+      to: z.string().optional().describe('start: the Files folder it lands in; omitted: the project top level.'), import: z.string().optional().describe('The import (from start or list).') },
+  }, async (a) => wrap(async () => {
+    const [method, path, body] = importFilesRequest(a);
+    return ops.platformRequest(method, path, body);
+  }));
   server.registerTool('verify_resource_revision', {
     description: 'Read and decrypt an exact historical project resource snapshot on the server. Requires project:settings:read for projectId. Returns validated root digest/totals and bounded per-file SHA256/byte evidence; no keys, object refs or plaintext. Reads at most 1000 files and 256 MiB per page (default 100 files). Follow nextOffset on the same revision; status complete means the entire tree was byte-verified in this call, partial covers only returned files, failed means unreadable/corrupt storage or invalid offset. A byte-limit with no progress requires another verification facility for that oversized file. Does not change the resource head or leases.',
     inputSchema: { projectId: z.string(), resourceId: z.string(), revisionId: z.string(),

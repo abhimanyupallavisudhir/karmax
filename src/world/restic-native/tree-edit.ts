@@ -19,9 +19,11 @@ import type { RepositoryWriter } from './writer.js';
 
 /** One change, paths relative to the version's root. A write's bytes are
  * already saved: it names their blobs. `expect`: the content identity it
- * replaces (an editor's save), or null when nothing may be there yet. */
+ * replaces (an editor's save), or null when nothing may be there yet.
+ * `mtime`: the file's own modified time (epoch ms; an import keeps the
+ * source's), else the version's time. */
 export type TreeEdit =
-  | { op: 'write'; path: string; content: string[]; size: number; expect?: string | null }
+  | { op: 'write'; path: string; content: string[]; size: number; expect?: string | null; mtime?: number }
   | { op: 'mkdir'; path: string }
   | { op: 'delete'; path: string }
   | { op: 'copy' | 'move'; from: string; to: string }
@@ -144,8 +146,9 @@ export class TreeEditor {
         throw new EditRefused(`${leaf} changed since you opened it.`, 'conflict');
       const owner = existing?.type === 'file' ? existing : parent;
       const at = timestamp(this.now());
+      const modified = edit.mtime !== undefined && Number.isFinite(edit.mtime) && edit.mtime >= 0 ? timestamp(edit.mtime) : at;
       const node: Node = { name, type: 'file', mode: existing?.type === 'file' && typeof existing.mode === 'number' ? existing.mode : FILE_MODE,
-        mtime: at, atime: at, ctime: at, ...ownership(owner), ...(edit.size ? { size: edit.size } : {}), links: 1, content: edit.content };
+        mtime: modified, atime: at, ctime: at, ...ownership(owner), ...(edit.size ? { size: edit.size } : {}), links: 1, content: edit.content };
       this.set(folder, name, node);
       const old = existing?.type === 'file' ? numberOf(existing.size) : 0;
       this.add(edit.path, existing?.type === 'file' ? 0 : 1, edit.size - old);

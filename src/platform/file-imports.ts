@@ -1,0 +1,662 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import type { Store } from '../store/db.js';
+import {
+  ACTIVE_IMPORT_STATES, PROVIDER_NAMES, candidateName, safeName,
+  type ImportError, type ImportPause, type ImportProvider, type ImportView,
+} from '../domain/file-imports.js';
+import {
+  claimFileImport, countActiveImports, failedImportItems, getFileImport, importFolderTaken, importItemsLeft, importTargetTaken, insertFileImport,
+  listFileImports, nextImportFolder, nextImportItems, planImportItems, pruneFileImport, recordImportPage, releaseFileImportClaim, renewFileImportClaim,
+  seenImport, setFileImportState, setImportItemUpload, settleImportItems,
+  type FileImportItem, type FileImportRow, type ImportFolder, type NewImportItem,
+} from '../store/file-imports.js';
+import {
+  ProviderAuthError, ProviderError, ProviderLimited, ProviderNotFound, RateLimiter, sourceProvider,
+  type ProviderEndpoints, type SourceEntry, type SourceFolder, type SourceProvider,
+} from '../integrations/file-import-providers.js';
+import { EditRefused, RepositoryLocked, RepositoryLockLost, RepositoryQuotaExceeded } from '../world/restic-native/index.js';
+import type { FileEdit } from '../world/restic-native/version.js';
+import { UploadError, type ResumableUploads } from '../world/resumable-uploads.js';
+import { listFileUploads, type FileUploadRow } from '../store/file-uploads.js';
+
+/**
+ * Imports into Files from Google Drive and Dropbox (wiki features/project-files
+ * § Imports; planned/files-drive Phase 3): a connected account's folder,
+ * walked a page at a time and written file by file through the per-file write
+ * path — small files in batches of one version each (ProjectResourceService
+ * .changeFiles), big ones streamed into a resumable upload part by part, from
+ * where it stopped (a Range request), then written as one more change. Google's
+ * own documents are exported as .docx/.xlsx/.pptx (Drawings as .pdf).
+ *
+ * All of an import's progress is in the database (src/store/file-imports.ts):
+ * any server takes up an import whose lease lapsed (a crash, a deploy) and
+ * goes on from what was recorded — never writing a file twice, because where
+ * each file goes, and what was there, is recorded before its bytes are. A
+ * later import of the same folder skips each file already there (the same
+ * provider file and revision, its content untouched since).
+ *
+ * It never fails half-silently: a full storage quota pauses it saying so (and
+ * it goes on by itself once there is room), an account whose sign-in the
+ * provider refuses pauses it until someone signs in again, and every file left
+ * out is listed with why.
+ */
+
+/** Who starts or acts on an import: a person, or a task's agent (`task:<id>`). */
+export interface ImportCaller {
+  /** user:<id> | task:<id>: whose authority it runs with, judged anew as it runs. */
+  principal: string;
+  /** The file activity log's actor for what it writes. */
+  actor?: string;
+}
+
+/** An account an import may read, as the caller may use it. */
+export interface ImportAccount { connectionId: string; provider: ImportProvider; label: string; status: string; project?: boolean }
+
+/** The app connections an import reads through, judged as `principal` (the gateway's, over ServiceConnections). */
+export interface ImportAccounts {
+  /** The Drive and Dropbox accounts `principal` may import from into `projectId`. */
+  list(organizationId: string, projectId: string, principal: string): Promise<ImportAccount[]>;
+  /** One of them, with its token (`fresh`: fetched anew); refused (ImportRefusal) when `principal` may not use it. */
+  open(organizationId: string, projectId: string, principal: string, connectionId: string)
+    : Promise<{ provider: ImportProvider; label: string; token: (fresh?: boolean) => Promise<string> }>;
+}
+
+/** A refusal the caller can act on: `status` as HTTP; `reconnect` when the account must be signed in again. */
+export class ImportRefusal extends Error {
+  constructor(message: string, readonly status: number, readonly reconnect?: string) { super(message); this.name = 'ImportRefusal'; }
+}
+
+export interface FileImportsDeps {
+  store: Store;
+  accounts: ImportAccounts;
+  /** Where a Files folder of the project is in its data (made for it if it is a repository's folder or the open top level). */
+  target(projectId: string, destination: string, caller: ImportCaller): Promise<{ attachmentId: string; inside: string }>;
+  /** A data folder's entries (a Files path); none when it does not exist yet. `contentId`: a file's content identity. */
+  entries(projectId: string, filesPath: string): Promise<Map<string, { kind: 'file' | 'directory' | 'other'; contentId?: string }>>;
+  /** One batch of changes as the next version of the data (the per-file write path), recorded as `via: import`. */
+  write(row: FileImportRow, edits: FileEdit[]): Promise<{ changes: Array<{ path: string; op: string; contentId?: string }> }>;
+  uploads: () => ResumableUploads;
+  /** A resumable upload's blobs are a version's now. */
+  usedUpload(upload: FileUploadRow): Promise<void>;
+  /** Whether the organization's storage has room again (a paused import looks before it goes on). */
+  hasRoom(row: FileImportRow): Promise<boolean>;
+  /** Files changed in a project (open pages re-read). */
+  changed?(projectId: string): Promise<void>;
+  endpoints?: Partial<ProviderEndpoints>;
+  limiter?: RateLimiter;
+  now?: () => number;
+  /** Tuning (tests shrink them). */
+  limits?: Partial<typeof IMPORT_LIMITS>;
+  log?: (line: string) => void;
+}
+
+export const IMPORT_LIMITS = {
+  /** Files up to this size are fetched whole (to a scratch file) and written in batches; bigger ones stream into a resumable upload. */
+  small: 16 * 1024 * 1024,
+  /** A batch: at most this many files, or this many bytes, in one version. */
+  batchFiles: 200,
+  batchBytes: 64 * 1024 * 1024,
+  /** Small files fetched at once. */
+  parallel: 4,
+  /** A big file's part: one Range request into one resumable-upload part. */
+  part: 512 * 1024 * 1024,
+  /** A server's imports running at once. */
+  concurrency: 2,
+  /** One person's (or task's) imports going at once. */
+  perPrincipal: 5,
+  /** The lease of the server running an import, renewed while it runs. */
+  leaseMs: 120_000,
+  /** How often an idle server looks for imports due. */
+  pollMs: 5_000,
+  /** A paused import looks again after this long: quota; sign-in. */
+  quotaRecheckMs: 10 * 60_000,
+  reconnectRecheckMs: 5 * 60_000,
+  /** Something else went wrong (the storage, the network): tried again, backing off, this many times in a row before it fails. */
+  retries: 8,
+};
+
+const NO_ROOM = 'Paused: the organization’s storage is full. Free some space or add storage: it goes on by itself once there is room.';
+const reconnectMessage = (provider: ImportProvider, account: string) =>
+  `Paused: ${PROVIDER_NAMES[provider]} refused the sign-in of ${account}. Sign in again (Reconnect): it goes on by itself.`;
+
+function join(...parts: string[]): string { return parts.filter(Boolean).join('/'); }
+
+/** An item as its provider names it. */
+const sourceOf = (item: FileImportItem) => ({ id: item.sourceId, name: item.name, revision: item.revision, ...(item.export ? { export: item.export } : {}) });
+
+export function importView(row: FileImportRow): ImportView {
+  return {
+    id: row.id, projectId: row.projectId, provider: row.provider, connectionId: row.connectionId, account: row.account,
+    source: { id: row.sourceId, name: row.sourceName }, destination: row.destination, state: row.state,
+    ...(row.reason ? { reason: row.reason } : {}), ...(row.message ? { message: row.message } : {}),
+    files: { found: row.filesFound, done: row.filesDone, skipped: row.filesSkipped, failed: row.filesFailed },
+    bytes: { found: row.bytesFound, done: row.bytesDone }, walking: row.walking,
+    by: row.principal, createdAt: row.createdAt, updatedAt: row.updatedAt, ...(row.finishedAt !== undefined ? { finishedAt: row.finishedAt } : {}),
+  };
+}
+
+/** Why a write could not go on that pauses the import rather than failing a file. */
+function noRoom(error: unknown): boolean {
+  return error instanceof RepositoryQuotaExceeded || (error instanceof UploadError && error.status === 507)
+    || (error instanceof Error && error.name === 'StorageQuotaError');
+}
+
+class Paused extends Error {
+  constructor(readonly reason: ImportPause, message: string, readonly retryAfterMs: number) { super(message); }
+}
+
+export class FileImports {
+  private readonly limiter: RateLimiter;
+  private readonly limits: typeof IMPORT_LIMITS;
+  private running = false;
+  private loops: Promise<void>[] = [];
+  private readonly active = new Map<string, AbortController>();
+  private readonly waiting = new Set<() => void>();
+
+  constructor(private readonly deps: FileImportsDeps) {
+    this.limiter = deps.limiter ?? new RateLimiter();
+    this.limits = { ...IMPORT_LIMITS, ...deps.limits };
+  }
+
+  private now(): number { return this.deps.now?.() ?? Date.now(); }
+  private log(line: string): void { (this.deps.log ?? ((text) => console.warn(`[files import] ${text}`)))(line); }
+
+  private provider(row: Pick<FileImportRow, 'provider' | 'connectionId'>, token: (fresh?: boolean) => Promise<string>): SourceProvider {
+    return sourceProvider({ provider: row.provider, key: `${row.provider}:${row.connectionId}`, token, limiter: this.limiter,
+      ...(this.deps.endpoints ? { endpoints: this.deps.endpoints } : {}) });
+  }
+
+  // ── what people and agents do ──
+
+  async accounts(organizationId: string, projectId: string, caller: ImportCaller): Promise<ImportAccount[]> {
+    return this.deps.accounts.list(organizationId, projectId, caller.principal);
+  }
+
+  /** A source folder's subfolders, for the picker (`folder` omitted: the account's top). */
+  async folders(organizationId: string, projectId: string, caller: ImportCaller, connectionId: string, folder?: string, page?: string)
+    : Promise<{ folder: SourceFolder; folders: SourceFolder[]; next?: string }> {
+    const account = await this.deps.accounts.open(organizationId, projectId, caller.principal, connectionId);
+    const provider = this.provider({ provider: account.provider, connectionId }, account.token);
+    try {
+      const at = folder === undefined || folder === '' || folder === 'root' ? provider.root() : await provider.folder(folder);
+      const listed = await provider.folders(at.id, page);
+      return { folder: at, ...listed };
+    } catch (error) { throw this.refusal(error, account.provider, account.label, connectionId); }
+  }
+
+  private refusal(error: unknown, provider: ImportProvider, label: string, connectionId: string): unknown {
+    if (error instanceof ProviderAuthError) return new ImportRefusal(`${PROVIDER_NAMES[provider]} refused the sign-in of ${label}: sign in again.`, 409, connectionId);
+    if (error instanceof ProviderNotFound) return new ImportRefusal('That folder is not there any more.', 404);
+    if (error instanceof ProviderLimited) return new ImportRefusal(`${PROVIDER_NAMES[provider]} is limiting requests: try again in a minute.`, 429);
+    if (error instanceof ProviderError) return new ImportRefusal(error.message, error.status >= 500 ? 502 : 400);
+    return error;
+  }
+
+  /**
+   * Start importing `source` (a folder of the account; its top when omitted)
+   * into the Files folder `to` (the project's top level when omitted), as a
+   * folder named after the source. The caller has already been found to may
+   * change the project's data.
+   */
+  async start(organizationId: string, projectId: string, caller: ImportCaller, input: { connection: string; source?: string; to?: string }): Promise<ImportView> {
+    if (await countActiveImports(this.deps.store.db, caller.principal) >= this.limits.perPrincipal)
+      throw new ImportRefusal(`You have ${this.limits.perPrincipal} imports going: wait for one to finish, or cancel one.`, 429);
+    const account = await this.deps.accounts.open(organizationId, projectId, caller.principal, input.connection);
+    const provider = this.provider({ provider: account.provider, connectionId: input.connection }, account.token);
+    let source: SourceFolder;
+    try { source = input.source === undefined || input.source === '' || input.source === 'root' ? provider.root() : await provider.folder(input.source); }
+    catch (error) { throw this.refusal(error, account.provider, account.label, input.connection); }
+    // Checks the token works now: a sign-in refused is answered at once, not found later.
+    if (input.source === undefined || input.source === '' || input.source === 'root') {
+      try { await provider.folders(source.id); }
+      catch (error) { throw this.refusal(error, account.provider, account.label, input.connection); }
+    }
+    const destination = join(...String(input.to ?? '').split('/').filter(Boolean), safeName(source.name));
+    const place = await this.deps.target(projectId, destination, caller);
+    const row = await insertFileImport(this.deps.store.db, {
+      id: `imp_${crypto.randomBytes(12).toString('base64url')}`, organizationId, projectId, principal: caller.principal,
+      ...(caller.actor ? { actor: caller.actor } : {}), connectionId: input.connection, provider: account.provider, account: account.label,
+      sourceId: source.id, sourceName: source.name, destination, attachmentId: place.attachmentId, inside: place.inside,
+    }, this.now());
+    this.wake();
+    return importView(row);
+  }
+
+  async list(projectId: string, options: { active?: boolean; limit?: number } = {}): Promise<ImportView[]> {
+    return (await listFileImports(this.deps.store.db, projectId, options)).map(importView);
+  }
+
+  async get(projectId: string, id: string): Promise<{ import: ImportView; errors: ImportError[] } | undefined> {
+    const row = await getFileImport(this.deps.store.db, id);
+    if (!row || row.projectId !== projectId) return undefined;
+    return { import: importView(row), errors: await failedImportItems(this.deps.store.db, id) };
+  }
+
+  /** The import's row, if it is the project's (the gateway decides who may act on it). */
+  async row(projectId: string, id: string): Promise<FileImportRow | undefined> {
+    const row = await getFileImport(this.deps.store.db, id);
+    return row && row.projectId === projectId ? row : undefined;
+  }
+
+  /** Stop it: what it wrote stays in Files; a big file it was streaming is given up. */
+  async cancel(projectId: string, id: string): Promise<ImportView | undefined> {
+    const row = await this.row(projectId, id);
+    if (!row) return undefined;
+    const now = this.now();
+    if (ACTIVE_IMPORT_STATES.includes(row.state))
+      await setFileImportState(this.deps.store.db, id, { state: 'cancelled', reason: null, message: null, finishedAt: now }, now);
+    this.active.get(id)?.abort(new Error('cancelled'));
+    await this.dropUploads(row);
+    await pruneFileImport(this.deps.store.db, id).catch(() => undefined);
+    return importView((await getFileImport(this.deps.store.db, id))!);
+  }
+
+  /** A cancelled import's big-file uploads go (their bytes at the next upkeep); one still receiving a part goes when its runner lets go of it. */
+  private async dropUploads(row: Pick<FileImportRow, 'id' | 'projectId'>): Promise<void> {
+    const principal = this.uploadPrincipal(row.id);
+    for (const upload of await listFileUploads(this.deps.store.db, principal, row.projectId).catch(() => []))
+      await this.deps.uploads().terminate(upload.id, principal, row.projectId).catch(() => undefined);
+  }
+
+  /** Go on now: a paused one looks again at once (room, sign-in); a failed one starts again from what it recorded. */
+  async resume(projectId: string, id: string): Promise<ImportView | undefined> {
+    const row = await this.row(projectId, id);
+    if (!row) return undefined;
+    const now = this.now();
+    if (row.state === 'paused' || row.state === 'running' || row.state === 'queued')
+      await this.deps.store.db.prepare('UPDATE file_imports SET runAfter = ?, updatedAt = ? WHERE id = ?').run(now, now, id);
+    else if (row.state === 'failed')
+      await this.deps.store.db.prepare(`UPDATE file_imports SET state = 'queued', reason = NULL, message = NULL, runAfter = ?, updatedAt = ?, finishedAt = NULL
+        WHERE id = ? AND state = 'failed'`).run(now, now, id);
+    this.wake();
+    return importView((await getFileImport(this.deps.store.db, id))!);
+  }
+
+  // ── the runner ──
+
+  /** Run imports in this process: `concurrency` at once, each claimed with a lease any server takes over when it lapses. */
+  run(): void {
+    if (this.running) return;
+    this.running = true;
+    this.halted = false;
+    for (let worker = 0; worker < this.limits.concurrency; worker++) this.loops.push(this.loop());
+  }
+
+  /** Stop: the imports running let go of their leases (another server, or this one restarted, takes them up). */
+  async stop(): Promise<void> {
+    this.running = false;
+    for (const controller of this.active.values()) controller.abort(new Error('stopping'));
+    this.wake();
+    await Promise.allSettled(this.loops);
+    this.loops = [];
+  }
+
+  /** Stop as a crash would: nothing let go, so the leases lapse before another server takes the imports up (tests). */
+  async halt(): Promise<void> {
+    this.halted = true;
+    await this.stop();
+  }
+  private halted = false;
+
+  private wake(): void { for (const done of [...this.waiting]) done(); }
+
+  private async loop(): Promise<void> {
+    while (this.running) {
+      let claimed: FileImportRow | undefined;
+      try { claimed = await claimFileImport(this.deps.store.db, this.now(), this.limits.leaseMs, [...this.active.keys()]); }
+      catch (error) { this.log(`claiming failed: ${error instanceof Error ? error.message : String(error)}`); }
+      if (claimed && this.running) { await this.runOne(claimed); continue; }
+      if (!this.running) return;
+      await new Promise<void>((resolve) => {
+        const done = () => { clearTimeout(timer); this.waiting.delete(done); resolve(); };
+        const timer = setTimeout(done, this.limits.pollMs);
+        this.waiting.add(done);
+      });
+    }
+  }
+
+  /** Run one claimed import until it is done, paused or its lease is lost; then let go of it. */
+  async runOne(row: FileImportRow): Promise<void> {
+    const token = row.claimToken!;
+    const controller = new AbortController();
+    this.active.set(row.id, controller);
+    const db = this.deps.store.db;
+    const renew = setInterval(() => {
+      void renewFileImportClaim(db, row.id, token, this.now() + this.limits.leaseMs)
+        .then((held) => { if (!held) controller.abort(new Error('lease lost')); }, () => undefined);
+    }, Math.max(1_000, Math.floor(this.limits.leaseMs / 3)));
+    const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-import-'));
+    try {
+      await this.work(row, token, controller.signal, scratch);
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      await this.settleFailure(row, token, error);
+    } finally {
+      clearInterval(renew);
+      this.active.delete(row.id);
+      fs.rmSync(scratch, { recursive: true, force: true });
+      // Cancelled while it streamed a big file: that upload goes now its part is done.
+      if (!this.halted && (await getFileImport(db, row.id).catch(() => undefined))?.state === 'cancelled') await this.dropUploads(row);
+      if (!this.halted) await releaseFileImportClaim(db, row.id, token).catch(() => undefined);
+    }
+  }
+
+  private retries = new Map<string, number>();
+
+  private async settleFailure(row: FileImportRow, token: string, error: unknown): Promise<void> {
+    const db = this.deps.store.db, now = this.now();
+    if (error instanceof Paused) {
+      await setFileImportState(db, row.id, { state: error.reason === 'limited' ? 'running' : 'paused', reason: error.reason, message: error.message,
+        runAfter: now + error.retryAfterMs }, now, token);
+      return;
+    }
+    const tries = (this.retries.get(row.id) ?? 0) + 1;
+    this.retries.set(row.id, tries);
+    const message = error instanceof Error ? error.message : String(error);
+    this.log(`${row.id}: ${message}`);
+    if (tries >= this.limits.retries) {
+      this.retries.delete(row.id);
+      await setFileImportState(db, row.id, { state: 'failed', reason: null, message: `Stopped: ${message.slice(0, 400)}. Resume to try again.`, finishedAt: now }, now, token);
+      return;
+    }
+    await setFileImportState(db, row.id, { state: 'running', reason: null, message: null, runAfter: now + Math.min(10 * 60_000, 2_000 * 2 ** tries) }, now, token);
+  }
+
+  private async work(start: FileImportRow, token: string, signal: AbortSignal, scratch: string): Promise<void> {
+    const db = this.deps.store.db;
+    let row = start;
+    // A paused import first looks whether what paused it is over.
+    if (row.state === 'paused' && row.reason === 'quota' && !(await this.deps.hasRoom(row)))
+      throw new Paused('quota', NO_ROOM, this.limits.quotaRecheckMs);
+    let account: Awaited<ReturnType<ImportAccounts['open']>>;
+    try { account = await this.deps.accounts.open(row.organizationId, row.projectId, row.principal, row.connectionId); }
+    catch (error) {
+      if (error instanceof ImportRefusal) throw new Paused('reconnect', `Paused: ${error.message}`, this.limits.reconnectRecheckMs);
+      throw error;
+    }
+    const provider = this.provider(row, account.token);
+    if (row.state !== 'running' || row.reason) {
+      await setFileImportState(db, row.id, { state: 'running', reason: null, message: null }, this.now(), token);
+      row = (await getFileImport(db, row.id))!;
+    }
+    try {
+      for (;;) {
+        if (signal.aborted) return;
+        const items = await nextImportItems(db, row.id, this.limits.batchFiles);
+        const folder = items.length < this.limits.batchFiles ? await nextImportFolder(db, row.id) : undefined;
+        if (folder) { await this.listPage(row, token, provider, folder); continue; }
+        if (row.walking) {
+          await setFileImportState(db, row.id, { state: 'running', walking: false }, this.now(), token);
+          row = { ...row, walking: false };
+        }
+        if (!items.length) break;
+        await this.bringOver(row, provider, items, signal, scratch);
+        this.retries.delete(row.id);
+      }
+      if (signal.aborted || await importItemsLeft(db, row.id)) return;
+      const now = this.now();
+      if (await setFileImportState(db, row.id, { state: 'done', reason: null, message: null, finishedAt: now }, now, token))
+        await pruneFileImport(db, row.id);
+      await this.deps.changed?.(row.projectId).catch(() => undefined);
+    } catch (error) {
+      if (signal.aborted) return;
+      if (error instanceof ProviderAuthError) throw new Paused('reconnect', reconnectMessage(row.provider, row.account), this.limits.reconnectRecheckMs);
+      if (error instanceof ProviderLimited)
+        throw new Paused('limited', `Waiting: ${PROVIDER_NAMES[row.provider]} is limiting requests.`, Math.max(error.retryAfterMs, 5_000));
+      if (noRoom(error)) throw new Paused('quota', NO_ROOM, this.limits.quotaRecheckMs);
+      throw error;
+    }
+  }
+
+  /** One page of a source folder: its files recorded (to bring over), its subfolders (to list), the page reached. */
+  private async listPage(row: FileImportRow, token: string, provider: SourceProvider, folder: ImportFolder): Promise<void> {
+    const db = this.deps.store.db;
+    let page: { entries: SourceEntry[]; next?: string };
+    try { page = await provider.list(folder.sourceId, folder.page); }
+    catch (error) {
+      // A folder gone meanwhile: nothing of it.
+      if (!(error instanceof ProviderNotFound)) throw error;
+      page = { entries: [] };
+    }
+    const items: NewImportItem[] = [];
+    const folders: Array<{ sourceId: string; path: string }> = [];
+    const takenHere = new Set<string>();
+    for (const entry of page.entries) {
+      const name = safeName(entry.name);
+      if (entry.kind === 'folder') {
+        // Two folders of one name (Drive allows it) stay apart: "Photos", "Photos (2)".
+        let sub = '';
+        for (let n = 1; n < 1_000; n++) {
+          const candidate = join(folder.path, candidateName(name, n, true));
+          if (!takenHere.has(candidate) && !(await importFolderTaken(db, row.id, candidate))) { sub = candidate; break; }
+        }
+        if (!sub) continue;
+        takenHere.add(sub);
+        folders.push({ sourceId: entry.id, path: sub });
+        continue;
+      }
+      items.push({ folder: folder.path, name, kind: 'file', sourceId: entry.id, revision: entry.revision,
+        ...(entry.size !== undefined ? { size: entry.size } : {}), ...(entry.modified !== undefined ? { mtime: entry.modified } : {}),
+        ...(entry.export ? { export: entry.export } : {}), ...(entry.unimportable ? { state: 'failed' as const, error: entry.unimportable } : {}) });
+    }
+    await recordImportPage(db, row.id, token, folder, { items, folders, ...(page.next ? { next: page.next } : {}), emptyFolder: !page.next }, this.now());
+  }
+
+  /** Where each item goes, unless it is there already (`skip`), chosen against what the folder holds now. */
+  private async plan(row: FileImportRow, items: FileImportItem[]): Promise<{ write: FileImportItem[]; skip: FileImportItem[]; fail: Array<{ item: FileImportItem; error: string }>; done: Array<{ item: FileImportItem; contentId: string }> }> {
+    const db = this.deps.store.db;
+    const listings = new Map<string, Promise<Map<string, { kind: 'file' | 'directory' | 'other'; contentId?: string }>>>();
+    const listing = (folder: string) => {
+      let known = listings.get(folder);
+      if (!known) listings.set(folder, known = this.deps.entries(row.projectId, join(row.destination, folder)).catch(() => new Map()));
+      return known;
+    };
+    const out = { write: [] as FileImportItem[], skip: [] as FileImportItem[], fail: [] as Array<{ item: FileImportItem; error: string }>,
+      done: [] as Array<{ item: FileImportItem; contentId: string }> };
+    const plans: Array<{ seq: number; target: string; prior: string }> = [];
+    const chosen = new Set<string>();
+    for (const item of items) {
+      const entries = await listing(item.kind === 'folder' ? item.folder.split('/').slice(0, -1).join('/') : item.folder);
+      if (item.state === 'planned' && item.target !== undefined) {
+        // Resumed: what was there when it was planned is still there, or the write landed (then done, as it is now).
+        const name = item.target.split('/').pop()!;
+        const now = entries.get(name);
+        if (item.kind === 'folder') { if (now?.kind === 'directory') out.done.push({ item, contentId: '' }); else out.write.push(item); continue; }
+        if ((now?.contentId ?? '') !== (item.prior ?? '') && now?.kind === 'file' && now.contentId) { out.done.push({ item, contentId: now.contentId }); continue; }
+        out.write.push(now?.kind === 'file' || !item.prior ? item : { ...item, prior: '' });
+        continue;
+      }
+      if (item.kind === 'folder') {
+        const name = item.folder.split('/').pop()!;
+        const existing = entries.get(name);
+        if (existing?.kind === 'directory') { out.skip.push(item); continue; }
+        const target = join(row.inside, item.folder);
+        if (existing) { out.fail.push({ item, error: `A file named ${name} is there already.` }); continue; }
+        plans.push({ seq: item.seq, target, prior: '' });
+        out.write.push({ ...item, target, prior: '' });
+        continue;
+      }
+      let decided = false;
+      for (let n = 1; n <= 50 && !decided; n++) {
+        const name = candidateName(item.name, n);
+        const rel = join(item.folder, name);
+        const target = join(row.inside, rel);
+        if (chosen.has(target) || await importTargetTaken(db, row.id, target, item.seq) || await importFolderTaken(db, row.id, rel)) continue;
+        const existing = entries.get(name);
+        if (!existing) {
+          plans.push({ seq: item.seq, target, prior: '' }); chosen.add(target);
+          out.write.push({ ...item, target, prior: '' }); decided = true; break;
+        }
+        if (existing.kind !== 'file' || !existing.contentId) continue;
+        // Put there by an import of this very file, untouched since: there already (same revision), or replaced by its newer one.
+        const seen = await seenImport(db, row.attachmentId, target);
+        if (!seen || seen.provider !== row.provider || seen.sourceId !== item.sourceId || seen.contentId !== existing.contentId) continue;
+        chosen.add(target);
+        if (seen.revision === item.revision) { out.skip.push({ ...item, target }); decided = true; break; }
+        plans.push({ seq: item.seq, target, prior: existing.contentId });
+        out.write.push({ ...item, target, prior: existing.contentId }); decided = true;
+      }
+      if (!decided) out.fail.push({ item, error: 'Too many files of this name there already.' });
+    }
+    await planImportItems(db, row.id, plans);
+    return out;
+  }
+
+  /** A batch of items: planned, fetched, written; each settled. */
+  private async bringOver(row: FileImportRow, provider: SourceProvider, items: FileImportItem[], signal: AbortSignal, scratch: string): Promise<void> {
+    const db = this.deps.store.db;
+    const { write, skip, fail, done } = await this.plan(row, items);
+    await settleImportItems(db, row, [
+      ...skip.map((item) => ({ item, state: 'skipped' as const })),
+      ...fail.map(({ item, error }) => ({ item, state: 'failed' as const, error })),
+      ...done.map(({ item, contentId }) => ({ item, state: 'done' as const, contentId })),
+    ], this.now());
+    // Small files (and exports) a batch at a time; big ones each streamed on their own.
+    const small: FileImportItem[] = [], big: FileImportItem[] = [];
+    for (const item of write) (item.kind === 'file' && !item.export && (item.size ?? 0) > this.limits.small ? big : small).push(item);
+    let batch: FileImportItem[] = [], bytes = 0;
+    for (const item of small) {
+      if (batch.length >= this.limits.batchFiles || (batch.length && bytes + (item.size ?? 0) > this.limits.batchBytes)) {
+        await this.writeSmall(row, provider, batch, signal, scratch); batch = []; bytes = 0;
+      }
+      batch.push(item); bytes += item.size ?? 0;
+    }
+    if (batch.length) await this.writeSmall(row, provider, batch, signal, scratch);
+    for (const item of big) { if (signal.aborted) return; await this.writeBig(row, provider, item, signal); }
+  }
+
+  /** Fetch each to a scratch file (a few at once), then write them as one version; a batch refused is written one by one so one file never stops the rest. */
+  private async writeSmall(row: FileImportRow, provider: SourceProvider, items: FileImportItem[], signal: AbortSignal, scratch: string): Promise<void> {
+    const db = this.deps.store.db;
+    const fetched: Array<{ item: FileImportItem; file?: string }> = [];
+    const failed: Array<{ item: FileImportItem; error: string }> = [];
+    let next = 0;
+    const worker = async () => {
+      while (next < items.length && !signal.aborted) {
+        const item = items[next++]!;
+        if (item.kind === 'folder') { fetched.push({ item }); continue; }
+        const file = path.join(scratch, `${item.seq}`);
+        try {
+          const { body } = await provider.download(sourceOf(item), { signal });
+          const out = fs.createWriteStream(file);
+          try {
+            for await (const chunk of body) if (!out.write(chunk)) await new Promise<void>((resolve) => out.once('drain', () => resolve()));
+          } finally { await new Promise<void>((resolve, reject) => out.end((error?: Error | null) => (error ? reject(error) : resolve()))); }
+          if (signal.aborted) return;
+          if (item.size !== undefined && fs.statSync(file).size !== item.size) throw new ProviderError('The download stopped early.', 502);
+          fetched.push({ item, file });
+        } catch (error) {
+          fs.rmSync(file, { force: true });
+          if (signal.aborted) return;
+          if (error instanceof ProviderNotFound) { failed.push({ item, error: 'Not there any more (moved or deleted meanwhile).' }); continue; }
+          if (error instanceof ProviderError && !(error instanceof ProviderAuthError) && !(error instanceof ProviderLimited) && error.status < 500) {
+            failed.push({ item, error: error.message }); continue;
+          }
+          throw error;
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(this.limits.parallel, items.length) }, worker));
+    if (signal.aborted) return;
+    await settleImportItems(db, row, failed.map(({ item, error }) => ({ item, state: 'failed' as const, error })), this.now());
+    // Folders first: a file's own folder is made on its way anyway.
+    fetched.sort((a, b) => a.item.seq - b.item.seq);
+    const edit = ({ item, file }: { item: FileImportItem; file?: string }): FileEdit => item.kind === 'folder' || !file
+      ? { op: 'mkdir', path: item.target! }
+      : { op: 'write', path: item.target!, source: () => fs.createReadStream(file), expect: item.prior || null, ...(item.mtime !== undefined ? { mtime: item.mtime } : {}) };
+    const settle = async (written: typeof fetched, changes: Array<{ path: string; contentId?: string }>) => {
+      const content = new Map(changes.map((change) => [change.path, change.contentId]));
+      await settleImportItems(db, row, written.map(({ item }) => ({ item, state: 'done' as const, contentId: content.get(item.target!) ?? '' })), this.now());
+      await this.deps.changed?.(row.projectId).catch(() => undefined);
+    };
+    if (!fetched.length) return;
+    try {
+      const { changes } = await this.deps.write(row, fetched.map(edit));
+      await settle(fetched, changes);
+    } catch (error) {
+      if (!(error instanceof EditRefused)) throw this.storageError(error);
+      for (const one of fetched) {
+        try { const { changes } = await this.deps.write(row, [edit(one)]); await settle([one], changes); }
+        catch (single) {
+          if (!(single instanceof EditRefused)) throw this.storageError(single);
+          await settleImportItems(db, row, [{ item: one.item, state: 'failed', error: single.message }], this.now());
+        }
+      }
+    } finally { for (const { file } of fetched) if (file) fs.rmSync(file, { force: true }); }
+  }
+
+  private storageError(error: unknown): unknown {
+    if (error instanceof RepositoryLocked) return new Paused('limited', 'Waiting: the data is being cleaned up.', 60_000);
+    if (error instanceof RepositoryLockLost) return new Error('the storage stopped answering');
+    return error;
+  }
+
+  private uploadPrincipal(importId: string): string { return `import:${importId}`; }
+
+  /** A big file streamed into a resumable upload, a Range request per part, from what the upload has; then written as one change. */
+  private async writeBig(row: FileImportRow, provider: SourceProvider, item: FileImportItem, signal: AbortSignal): Promise<void> {
+    const db = this.deps.store.db;
+    const uploads = this.deps.uploads();
+    const principal = this.uploadPrincipal(row.id);
+    const size = item.size!;
+    let upload = item.uploadId ? await uploads.get(item.uploadId, principal, row.projectId) : undefined;
+    if (!upload) {
+      try {
+        upload = await uploads.create({ organizationId: row.organizationId, projectId: row.projectId, principal, attachmentId: row.attachmentId,
+          madeAttachment: false, path: join(row.destination, item.folder, item.target!.split('/').pop()!), view: { kind: 'default' }, size,
+          metadata: { import: row.id, source: item.sourceId } });
+      } catch (error) { throw this.storageError(error); }
+      await setImportItemUpload(db, row.id, item.seq, upload.id);
+    }
+    let stalls = 0;
+    while (upload.received < size) {
+      if (signal.aborted) return;
+      const offset = upload.received;
+      const length = Math.min(this.limits.part, size - offset);
+      let body: AsyncIterable<Uint8Array>;
+      try { ({ body } = await provider.download(sourceOf(item), { offset, length, signal })); }
+      catch (error) {
+        if (error instanceof ProviderNotFound) {
+          await uploads.terminate(upload.id, principal, row.projectId).catch(() => undefined);
+          await settleImportItems(db, row, [{ item, state: 'failed', error: 'Not there any more (moved or deleted meanwhile).' }], this.now());
+          return;
+        }
+        throw error;
+      }
+      try { upload = await uploads.receive(upload.id, principal, row.projectId, offset, body, length); }
+      catch (error) {
+        if (error instanceof UploadError && error.status === 413) {
+          // It grew while being imported: the next run imports it anew.
+          await uploads.terminate(upload.id, principal, row.projectId).catch(() => undefined);
+          await settleImportItems(db, row, [{ item, state: 'failed', error: 'It changed while being imported: import it again.' }], this.now());
+          return;
+        }
+        if (error instanceof UploadError && (error.status === 404 || error.status === 410)) {
+          await setImportItemUpload(db, row.id, item.seq, null);
+          throw new Error('its upload expired');
+        }
+        throw this.storageError(error);
+      }
+      if (signal.aborted) return;
+      if (upload.received === offset) { if (++stalls >= 3) throw new ProviderError(`${PROVIDER_NAMES[row.provider]} stopped sending this file.`, 502); }
+      else stalls = 0;
+    }
+    let done: Awaited<ReturnType<ResumableUploads['complete']>>;
+    try { done = await uploads.complete(upload.id, principal, row.projectId); }
+    catch (error) { throw this.storageError(error); }
+    try {
+      const { changes } = await this.deps.write(row, [{ op: 'write', path: item.target!, stored: { content: done.content, size: done.upload.size },
+        expect: item.prior || null, ...(item.mtime !== undefined ? { mtime: item.mtime } : {}) }]);
+      await this.deps.usedUpload(done.upload).catch(() => undefined);
+      await settleImportItems(db, row, [{ item, state: 'done', contentId: changes.find((change) => change.path === item.target)?.contentId ?? '' }], this.now());
+      await this.deps.changed?.(row.projectId).catch(() => undefined);
+    } catch (error) {
+      if (!(error instanceof EditRefused)) throw this.storageError(error);
+      await uploads.terminate(upload.id, principal, row.projectId).catch(() => undefined);
+      await settleImportItems(db, row, [{ item, state: 'failed', error: error.message }], this.now());
+    }
+  }
+}
