@@ -3,8 +3,9 @@
 # previews). libvips, poppler, ffmpeg and LibreOffice parse untrusted uploads,
 # so they run here and never in the app's container, which holds the vault key,
 # the database URL and the object store's keys. This image gets no secret and no
-# data: compose gives it no network, a read-only root and one directory shared
-# with the app, where the app writes each job's input and reads its outputs.
+# data: compose gives it no network, a read-only root, a scratch volume of its
+# own for each job's files, and one directory shared with the app that holds
+# sockets only (the bytes of a file and of its outputs travel over them).
 #
 # Built on the host by deploy/karmax (build_images), like PostgreSQL and Caddy,
 # and only when this file or the converter host changed: its image carries the
@@ -21,15 +22,15 @@ RUN apt-get update \
       fonts-dejavu-core fonts-liberation2 fonts-crosextra-carlito fonts-crosextra-caladea \
     && rm -rf /var/lib/apt/lists/* /usr/share/doc/* /usr/share/man/* \
     && useradd --uid 10001 --no-create-home --home-dir /tmp --shell /usr/sbin/nologin karmax \
-    && mkdir -p /opt/deriver /run/derive \
-    && chown karmax:karmax /run/derive && chmod 700 /run/derive
+    && mkdir -p /opt/deriver /run/derive /var/lib/deriver/scratch \
+    && chown karmax:karmax /run/derive /var/lib/deriver/scratch && chmod 700 /run/derive /var/lib/deriver/scratch
 
 COPY src/world/derive/converter-host.mjs /opt/deriver/converter-host.mjs
-# The app's user (deploy/Dockerfile): job directories are 0700 and the socket 0600, shared by uid.
+# The app's user (deploy/Dockerfile): the sockets are 0600, shared by uid.
 USER karmax
 ENV HOME=/tmp \
     KARMAX_DERIVE_SOCKET=/run/derive/host.sock \
-    KARMAX_DERIVE_DIR=/run/derive/jobs
+    KARMAX_DERIVE_SCRATCH=/var/lib/deriver/scratch
 # Every converter on a made-up file of its kind: an image whose tools do not work is never started.
 RUN node /opt/deriver/converter-host.mjs --self-test
 

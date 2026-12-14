@@ -190,9 +190,8 @@ services:
       KARMAX_HOST: 0.0.0.0
       KARMAX_PORT: 4505
       KARMAX_HOME: /var/lib/karmax
-      # The deriver's socket and job directory (above), when it runs.
+      # The deriver's socket (below), when it runs; its directory holds sockets only.
       KARMAX_DERIVE_SOCKET: ${KARMAX_DERIVER:+/run/derive/host.sock}
-      KARMAX_DERIVE_DIR: ${KARMAX_DERIVER:+/run/derive/jobs}
       # PostgreSQL-backed production cells isolate workflow work from HTTP.
       KARMAX_WORKER_MODE: ${KARMAX_WORKER_MODE:-process}
       # Empty uses the release's public prebuilt image; org/project choices win.
@@ -260,8 +259,10 @@ services:
 
   # Thumbnails and previews (wiki ops/deriver; features/project-files): the
   # converters parse untrusted uploads, so they run here — no network, no
-  # secrets, no data, a read-only root — and only the directory shared with
-  # the app, where it writes each job's input and reads the outputs. Opt in
+  # secrets, no data, a read-only root. It shares one directory with the app,
+  # holding sockets only: its own, and per job the app's socket serving that
+  # file's bytes; the outputs come back on the request's connection. Each
+  # job works in its own scratch volume, which nothing else mounts. Opt in
   # with KARMAX_DERIVER=on in .turnkey.env (tavya.io and staging do): it is
   # the `deriver` profile, which deploy/karmax turns on; without it Files
   # shows each kind's icon. deploy/karmax builds its image on the host only
@@ -285,10 +286,11 @@ services:
     logging: *bounded-logs
     environment:
       KARMAX_DERIVE_SOCKET: /run/derive/host.sock
-      KARMAX_DERIVE_DIR: /run/derive/jobs
+      KARMAX_DERIVE_SCRATCH: /var/lib/deriver/scratch
       KARMAX_DERIVE_CONCURRENCY: 2
     volumes:
       - derive:/run/derive
+      - derive_scratch:/var/lib/deriver/scratch
 
   caddy:
     build:
@@ -342,6 +344,7 @@ secrets:
 
 volumes:
   derive:
+  derive_scratch:
   karmax_data:
   karmax_database:
   temporal_postgres:

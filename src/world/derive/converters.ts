@@ -1,9 +1,13 @@
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import type { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import { PassThrough, Transform } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { DeriveRefusal, DeriveUnavailable } from '../../domain/derivatives.js';
 
@@ -12,10 +16,9 @@ import { DeriveRefusal, DeriveUnavailable } from '../../domain/derivatives.js';
  * starting it when this process runs it, and one request at a time over its
  * socket. Two shapes, one protocol:
  *
- * - **Its own container** (`KARMAX_DERIVE_SOCKET` + `KARMAX_DERIVE_DIR`; how
- *   tavya.io runs it: the `deriver` service of deploy/compose.hosted.yml): a
- *   host with no network, no secrets and no data; the app only connects,
- *   writes each job's input into the shared directory and reads its outputs.
+ * - **Its own container** (`KARMAX_DERIVE_SOCKET`; how tavya.io runs it: the
+ *   `deriver` service of deploy/compose.hosted.yml): a host with no network,
+ *   no secrets and no data.
  * - **Beside the app** (`KARMAX_DERIVE=local`, never on hosted: a laptop or a
  *   self-host with the converters installed): a child process, `nice`d,
  *   inside its own network and process namespaces (`unshare -rn --pid`:
@@ -26,22 +29,46 @@ import { DeriveRefusal, DeriveUnavailable } from '../../domain/derivatives.js';
  *
  * Neither (the default): no converters, so no thumbnails; Files shows each
  * kind's icon and the queued jobs wait for a server that has them.
+ *
+ * **Bytes travel over sockets only.** The directory holding the host's socket
+ * (`root`) is shared with it, and a host taken over by a hostile file can
+ * rename or link anything there. So this process never opens a path in it as
+ * a file or directory: per job it listens on a fresh socket there
+ * (`src-<random>.sock`: a listen never follows or replaces what is at a path,
+ * and its name is not known before the job) answering byte ranges of the one
+ * file, and reads the outputs from the host's answer on the request's own
+ * connection, framed by the lengths its first line declares — only `thumb`
+ * and `preview`, each within its own limit and all within OUTPUTS_MAX, or the
+ * file is refused. Unlinking the socket afterwards removes only that name.
  */
 
 export interface ConverterTools { vips: boolean; pdf: boolean; office: boolean; video: boolean }
-export interface ConversionResult { outputs: Record<string, string>; meta: Record<string, unknown>; bytesRead?: number }
+/** What a conversion sends back: only these, each at most its limit. */
+export const OUTPUT_VARIANTS = { thumb: 16 * 2 ** 20, preview: 256 * 2 ** 20 } as const;
+export type OutputVariant = keyof typeof OUTPUT_VARIANTS;
+/** Everything one conversion may send back (the host refuses past it too). */
+export const OUTPUTS_MAX = 256 * 2 ** 20;
+export interface ConversionResult { outputs: Partial<Record<OutputVariant, Buffer>>; meta: Record<string, unknown>; bytesRead: number }
 export type ConversionOp = 'image' | 'heic' | 'pdf' | 'office' | 'video';
+/** The file to convert, as the app reads it: from byte 0, and (when it can) any byte range alone. */
+export interface ConversionSource {
+  name: string;
+  size: number;
+  stream: Readable;
+  range?: (start: number, end: number) => Promise<{ stream: Readable; stop: () => void }>;
+}
 
 const HOST = path.join(path.dirname(fileURLToPath(import.meta.url)), 'converter-host.mjs');
 /** A request's bound on this side: the host's own timeouts end every tool sooner. */
 const REQUEST_TIMEOUT_MS = 6 * 60_000;
 
 export interface ConvertersOptions {
-  /** A host already running (its own container): its socket and the directory it shares with this process. */
+  /** A host already running (its own container): its socket, whose directory is the one shared with this process. */
   socket?: string;
-  root?: string;
-  /** Where a host started here keeps its socket and job directories (default: a directory under the system's tmp). */
+  /** Where a host started here keeps its socket (`run/`) and its own job directories (`scratch/`; default: a directory under the system's tmp). */
   home?: string;
+  /** How long a request may take, answer included (the host's own deadlines end every tool sooner). */
+  requestTimeoutMs?: number;
   concurrency?: number;
   log?: (line: string) => void;
   /** Tests only: what a host started here also gets in its environment (stand-in tools, a shorter job deadline). */
@@ -49,8 +76,10 @@ export interface ConvertersOptions {
 }
 
 export class Converters {
+  /** The directory shared with the host: sockets only. */
   readonly root: string;
   readonly socket: string;
+  private readonly scratch: string;
   private child?: ChildProcess;
   private ready?: Promise<ConverterTools>;
   /** Whether a host started here runs without network (its own namespace). */
@@ -58,20 +87,21 @@ export class Converters {
 
   constructor(private readonly options: ConvertersOptions = {}) {
     const home = options.home ?? path.join(os.tmpdir(), `karmax-derive-${process.getuid?.() ?? 'u'}`);
-    this.root = options.root ?? path.join(home, 'jobs');
-    this.socket = options.socket ?? path.join(home, 'host.sock');
+    this.socket = options.socket ?? path.join(home, 'run', 'host.sock');
+    this.root = path.dirname(this.socket);
+    this.scratch = path.join(home, 'scratch');
   }
 
   /**
    * Converters from the environment: the deriver container's when
-   * KARMAX_DERIVE_SOCKET and KARMAX_DERIVE_DIR name it, a host started here
+   * KARMAX_DERIVE_SOCKET names its socket, a host started here
    * with KARMAX_DERIVE=local (refused when `hosted`: converters never run
    * beside the app's secrets there), else none.
    */
   static fromEnv(env: NodeJS.ProcessEnv = process.env, options: Pick<ConvertersOptions, 'home' | 'log' | 'concurrency'> & { hosted?: boolean } = {}): Converters | undefined {
-    const socket = env.KARMAX_DERIVE_SOCKET?.trim(), root = env.KARMAX_DERIVE_DIR?.trim();
+    const socket = env.KARMAX_DERIVE_SOCKET?.trim();
     const { hosted, ...rest } = options;
-    if (socket && root) return new Converters({ ...rest, socket, root });
+    if (socket) return new Converters({ ...rest, socket });
     if (env.KARMAX_DERIVE?.trim() === 'local') {
       if (hosted) { options.log?.('KARMAX_DERIVE=local is ignored on a hosted installation: converters run only in the deriver container there'); return undefined; }
       return new Converters(rest);
@@ -86,7 +116,6 @@ export class Converters {
   start(): Promise<ConverterTools> {
     const ready = this.ready ??= (async () => {
       if (!this.options.socket) {
-        fs.mkdirSync(this.root, { recursive: true, mode: 0o700 });
         await this.spawnHost().catch((error: unknown) => { throw new DeriveUnavailable(`the converter host did not start: ${error instanceof Error ? error.message : String(error)}`); });
       }
       return (await this.request({ op: 'ping' })).meta.tools as ConverterTools;
@@ -97,9 +126,9 @@ export class Converters {
   }
 
   private async spawnHost(): Promise<void> {
-    fs.mkdirSync(path.dirname(this.socket), { recursive: true, mode: 0o700 });
+    fs.mkdirSync(this.root, { recursive: true, mode: 0o700 });
     fs.rmSync(this.socket, { force: true });
-    const node = [process.execPath, HOST, '--socket', this.socket, '--root', this.root, '--concurrency', String(this.options.concurrency ?? 2)];
+    const node = [process.execPath, HOST, '--socket', this.socket, '--scratch', this.scratch, '--concurrency', String(this.options.concurrency ?? 2)];
     const niced = commandExists('nice') ? ['nice', '-n', '19', ...node] : node;
     // Its own network namespace: loopback only (ffmpeg's bridge to the app's range server needs it up). "$@" keeps every argument out of the shell's parsing.
     this.isolated = canIsolateNetwork();
@@ -117,43 +146,40 @@ export class Converters {
     });
   }
 
-  /** A fresh job directory under the shared root, and how to remove it. */
-  async job(): Promise<{ name: string; dir: string; cleanup: () => void }> {
-    const name = `job-${crypto.randomBytes(9).toString('hex')}`;
-    const dir = path.join(this.root, name);
-    if (!this.options.socket) await fs.promises.mkdir(this.root, { recursive: true, mode: 0o700 });
-    await fs.promises.mkdir(dir, { mode: 0o700 });
-    return { name, dir, cleanup: () => fs.rmSync(dir, { recursive: true, force: true }) };
-  }
-
-  /** Convert what a job directory holds. A refusal (the file cannot be converted) is a DeriveRefusal. */
-  async convert(op: ConversionOp, job: { name: string }, request: { input?: string; name?: string } = {}): Promise<ConversionResult> {
+  /**
+   * Convert one file: its bytes are offered on a fresh source socket in the
+   * shared directory for the length of the request, and the outputs come back
+   * on the request's connection. A refusal (the file cannot be converted, or
+   * what it makes is too large) is a DeriveRefusal; a host that answers out of
+   * protocol fails the job like any error (retried, then given up).
+   */
+  async convert(op: ConversionOp, file: ConversionSource): Promise<ConversionResult> {
+    file = held(file);
     await this.start();
-    const answer = await this.request({ op, dir: job.name, ...request });
-    return { outputs: answer.outputs as Record<string, string>, meta: answer.meta as Record<string, unknown>,
-      ...(typeof answer.bytesRead === 'number' ? { bytesRead: answer.bytesRead } : {}) };
+    let bytesRead = 0;
+    const source = await serveSource(this.root, file, op === 'video', (bytes) => { bytesRead += bytes; });
+    try {
+      const answer = await this.request({ op, source: source.name, name: file.name, size: file.size });
+      return { outputs: answer.outputs, meta: answer.meta, bytesRead };
+    } finally { await source.close(); }
   }
 
-  private request(body: Record<string, unknown>): Promise<Record<string, unknown> & { meta: Record<string, unknown> }> {
+  private request(body: Record<string, unknown>): Promise<{ meta: Record<string, unknown>; outputs: Partial<Record<OutputVariant, Buffer>> }> {
     return new Promise((resolve, reject) => {
       const connection = net.connect(this.socket);
-      let text = '';
-      const timer = setTimeout(() => { connection.destroy(); reject(new Error('the converter host did not answer')); }, REQUEST_TIMEOUT_MS);
-      connection.setEncoding('utf8');
-      connection.on('connect', () => connection.write(`${JSON.stringify(body)}\n`));
-      connection.on('data', (chunk) => { text += chunk; });
-      let connected = false;
-      connection.on('connect', () => { connected = true; });
+      const reader = new AnswerReader();
+      let connected = false, settled = false;
+      const settle = (error: Error | undefined, value?: { meta: Record<string, unknown>; outputs: Partial<Record<OutputVariant, Buffer>> }) => {
+        if (settled) return;
+        settled = true; clearTimeout(timer); connection.destroy();
+        if (error) reject(error); else resolve(value!);
+      };
+      const timer = setTimeout(() => settle(new Error('the converter host did not answer in time')), this.options.requestTimeoutMs ?? REQUEST_TIMEOUT_MS);
+      connection.on('connect', () => { connected = true; connection.write(`${JSON.stringify(body)}\n`); });
+      connection.on('data', (chunk: Buffer) => { try { reader.push(chunk); } catch (error) { settle(error as Error); } });
       // No host at the socket (the container is down or restarting): unavailable, not this file's fault.
-      connection.on('error', (error) => { clearTimeout(timer); reject(connected ? error : new DeriveUnavailable(`the converter host is not reachable (${(error as NodeJS.ErrnoException).code ?? error.message})`)); });
-      connection.on('end', () => {
-        clearTimeout(timer);
-        try {
-          const answer = JSON.parse(text) as { ok: boolean; refused?: boolean; error?: string; meta?: Record<string, unknown> } & Record<string, unknown>;
-          if (answer.ok) resolve({ ...answer, meta: answer.meta ?? {} });
-          else reject(answer.refused ? new DeriveRefusal(answer.error ?? 'the file could not be converted') : new Error(answer.error ?? 'conversion failed'));
-        } catch { reject(new Error('the converter host gave no answer')); }
-      });
+      connection.on('error', (error) => settle(connected ? error : new DeriveUnavailable(`the converter host is not reachable (${(error as NodeJS.ErrnoException).code ?? error.message})`)));
+      connection.on('end', () => { try { settle(undefined, reader.end()); } catch (error) { settle(error as Error); } });
     });
   }
 
@@ -182,4 +208,177 @@ export function canIsolateNetwork(): boolean {
   if (process.env.KARMAX_DERIVE_NETNS === '0' || !commandExists('unshare') || !commandExists('ip')) return isolation = false;
   const probe = spawnSync('unshare', [...UNSHARE, '--', '/bin/sh', '-c', 'ip link set lo up && exec true'], { timeout: 5_000, stdio: 'ignore' });
   return isolation = probe.status === 0;
+}
+
+/** A host's answer that breaks the protocol (an unknown output, a length it does not keep): the job fails, nothing of it is kept. */
+class OutOfProtocol extends Error {
+  constructor(what: string) { super(`the converter host answered out of protocol: ${what}`); }
+}
+
+/**
+ * Reads a host's answer as it arrives: a JSON line (at most 64 KiB) and then
+ * exactly the bytes it declares for each output, in order — refusing as soon
+ * as a declared or sent length passes its limit, and anything past the last.
+ */
+class AnswerReader {
+  private head = Buffer.alloc(0);
+  private header?: { meta: Record<string, unknown>; outputs: Array<{ variant: OutputVariant; bytes: number }> };
+  private failure?: Error;
+  private readonly parts: Buffer[][] = [];
+  private index = 0;
+  private filled = 0;
+
+  push(chunk: Buffer): void {
+    if (this.failure) throw this.failure;
+    if (!this.header) {
+      this.head = Buffer.concat([this.head, chunk]);
+      const newline = this.head.indexOf(0x0a);
+      if (newline < 0) { if (this.head.length > 65_536) throw new OutOfProtocol('no answer line'); return; }
+      const line = this.head.subarray(0, newline).toString('utf8');
+      const rest = this.head.subarray(newline + 1);
+      this.head = Buffer.alloc(0);
+      this.header = this.parse(line);
+      if (rest.length) this.body(rest);
+      return;
+    }
+    this.body(chunk);
+  }
+
+  private parse(line: string): AnswerReader['header'] {
+    let answer: { ok?: unknown; refused?: unknown; error?: unknown; meta?: unknown; outputs?: unknown };
+    try { answer = JSON.parse(line); } catch { throw new OutOfProtocol('not JSON'); }
+    if (answer?.ok !== true) {
+      const error = typeof answer?.error === 'string' ? answer.error.slice(0, 500) : 'conversion failed';
+      throw this.failure = answer?.refused === true ? new DeriveRefusal(error) : new Error(error);
+    }
+    if (!Array.isArray(answer.outputs)) throw new OutOfProtocol('no list of outputs');
+    const outputs: Array<{ variant: OutputVariant; bytes: number }> = [];
+    let total = 0;
+    for (const output of answer.outputs as Array<{ variant?: unknown; bytes?: unknown }>) {
+      const variant = output?.variant, bytes = output?.bytes;
+      if (typeof variant !== 'string' || !Object.hasOwn(OUTPUT_VARIANTS, variant) || outputs.some((seen) => seen.variant === variant))
+        throw new OutOfProtocol(`an output named ${JSON.stringify(String(variant)).slice(0, 80)}`);
+      if (typeof bytes !== 'number' || !Number.isSafeInteger(bytes) || bytes < 0) throw new OutOfProtocol('an output without a length');
+      total += bytes;
+      if (bytes > OUTPUT_VARIANTS[variant as OutputVariant] || total > OUTPUTS_MAX) throw this.failure = new DeriveRefusal('its preview would be too large');
+      outputs.push({ variant: variant as OutputVariant, bytes });
+    }
+    this.parts.push(...outputs.map(() => []));
+    const meta = answer.meta && typeof answer.meta === 'object' && !Array.isArray(answer.meta) ? answer.meta as Record<string, unknown> : {};
+    return { meta, outputs };
+  }
+
+  private body(chunk: Buffer): void {
+    const outputs = this.header!.outputs;
+    let at = 0;
+    while (at < chunk.length) {
+      const output = outputs[this.index];
+      if (!output) throw this.failure = new OutOfProtocol('more bytes than it declared');
+      const take = Math.min(output.bytes - this.filled, chunk.length - at);
+      this.parts[this.index]!.push(chunk.subarray(at, at + take));
+      this.filled += take; at += take;
+      if (this.filled === output.bytes) { this.index++; this.filled = 0; }
+    }
+  }
+
+  /** The answer, once the host closed the connection: every declared byte, nothing more. */
+  end(): { meta: Record<string, unknown>; outputs: Partial<Record<OutputVariant, Buffer>> } {
+    if (this.failure) throw this.failure;
+    if (!this.header) throw new OutOfProtocol('no answer');
+    // Outputs of no bytes are complete already.
+    while (this.header.outputs[this.index]?.bytes === 0 && this.filled === 0) this.index++;
+    if (this.index < this.header.outputs.length) throw new OutOfProtocol('fewer bytes than it declared');
+    const outputs: Partial<Record<OutputVariant, Buffer>> = {};
+    this.header.outputs.forEach((output, index) => { outputs[output.variant] = Buffer.concat(this.parts[index]!); });
+    return { meta: this.header.meta, outputs };
+  }
+}
+
+/**
+ * A file whose bytes are held from now on, not from when the host asks for
+ * them: the output of a child process nobody reads is thrown away when it
+ * exits (a Git blob's `git cat-file`). Backpressure still bounds what is held.
+ * A file read by ranges is read when asked.
+ */
+export function held<T extends Pick<ConversionSource, 'stream' | 'range'>>(file: T): T {
+  if (file.range || (file.stream as { [HELD]?: true })[HELD]) return file;
+  const stream = file.stream.pipe(new PassThrough());
+  file.stream.on('error', (error) => stream.destroy(error));
+  stream.on('close', () => file.stream.destroy());
+  (stream as { [HELD]?: true })[HELD] = true;
+  return { ...file, stream };
+}
+const HELD = Symbol('held');
+
+/**
+ * The one file of a job, on a fresh socket in the shared directory: an HTTP
+ * server answering byte ranges (what ffmpeg reads a video by) and a whole
+ * GET. A file read natively serves each range from only the blobs covering
+ * it; one without ranges (a Git blob) is served whole once, or — a video,
+ * which is read by ranges — kept first in a temporary file of this
+ * process's own (never the shared directory), at most 2 GiB.
+ */
+async function serveSource(root: string, file: ConversionSource, ranges: boolean, counted: (bytes: number) => void): Promise<{ name: string; close: () => Promise<void> }> {
+  let local: string | undefined;
+  if (ranges && !file.range) {
+    local = path.join(await fs.promises.mkdtemp(path.join(os.tmpdir(), 'karmax-derive-source-')), 'bytes');
+    try { await writeBounded(file.stream, local, 2 * 2 ** 30); }
+    catch (error) { fs.rmSync(path.dirname(local), { recursive: true, force: true }); throw error; }
+  }
+  const size = file.size;
+  let streamed = false;
+  const whole = !local && !file.range ? file.stream : undefined;
+  const open = new Set<http.ServerResponse>();
+  const server = http.createServer((req, res) => {
+    open.add(res);
+    res.on('close', () => open.delete(res));
+    if (req.method !== 'GET' && req.method !== 'HEAD') { res.writeHead(405).end(); return; }
+    const match = /^bytes=(\d*)-(\d*)$/.exec(String(req.headers.range ?? ''));
+    let start = 0, end = size - 1;
+    if (match && (match[1] || match[2])) {
+      if (match[1]) { start = Number(match[1]); end = match[2] ? Math.min(Number(match[2]), size - 1) : size - 1; }
+      else { start = Math.max(0, size - Number(match[2])); }
+    }
+    if (start > end || start >= size) { res.writeHead(416, { 'content-range': `bytes */${size}` }).end(); return; }
+    // Without ranges, the stream from byte 0 serves one whole GET.
+    if (whole && (start !== 0 || end !== size - 1 || streamed)) { res.writeHead(416, { 'content-range': `bytes */${size}` }).end(); return; }
+    res.writeHead(match ? 206 : 200, { 'accept-ranges': 'bytes', 'content-length': String(end - start + 1), 'content-type': 'application/octet-stream',
+      ...(match ? { 'content-range': `bytes ${start}-${end}/${size}` } : {}) });
+    if (req.method === 'HEAD') { res.end(); return; }
+    void (async () => {
+      let part: { stream: Readable; stop: () => void };
+      if (local) part = { stream: fs.createReadStream(local, { start, end }), stop: () => {} };
+      else if (whole) { streamed = true; part = { stream: whole, stop: () => whole.destroy() }; }
+      else part = await file.range!(start, end);
+      part.stream.on('data', (chunk: Buffer) => counted(chunk.length));
+      res.on('close', () => part.stop());
+      await pipeline(part.stream, res).catch(() => part.stop());
+    })().catch(() => res.destroy());
+  });
+  const name = `src-${crypto.randomBytes(12).toString('hex')}.sock`;
+  const at = path.join(root, name);
+  // A listen makes the socket or fails (something is at that name already): it never follows or replaces a path.
+  await new Promise<void>((resolve, reject) => { server.once('error', reject); server.listen(at, () => resolve()); });
+  return { name, close: () => new Promise((resolve) => {
+    for (const res of open) res.destroy();
+    server.closeAllConnections();
+    server.close(() => {
+      // Only the name: an unlink removes a link, never what it points to.
+      try { fs.unlinkSync(at); } catch { /* gone (closing unlinks it) or not ours to remove */ }
+      if (local) fs.rmSync(path.dirname(local), { recursive: true, force: true });
+      whole?.destroy();
+      resolve();
+    });
+  }) };
+}
+
+/** Write a stream to a file, refusing past `max` bytes; returns the bytes written. */
+async function writeBounded(stream: Readable, target: string, max: number): Promise<number> {
+  let written = 0;
+  await pipeline(stream, new Transform({ transform(chunk: Buffer, _encoding, done) {
+    written += chunk.length;
+    if (written > max) done(new DeriveRefusal('too large to preview'));
+    else done(null, chunk);
+  } }), fs.createWriteStream(target, { mode: 0o600 }));
+  return written;
 }

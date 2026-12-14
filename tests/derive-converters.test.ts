@@ -1,10 +1,11 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
-import http from 'node:http';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { Converters, type ConversionOp } from '../src/world/derive/converters.js';
+import { Converters, OUTPUTS_MAX, type ConversionOp, type ConversionSource } from '../src/world/derive/converters.js';
 import { DeriveRefusal, DeriveUnavailable } from '../src/domain/derivatives.js';
 // @ts-expect-error -- plain JavaScript, no declarations (it runs alone in the deriver container)
 import { exifTime, handle } from '../src/world/derive/converter-host.mjs';
@@ -89,30 +90,29 @@ afterAll(() => {
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
+/** A file of this machine as the app offers it: from byte 0, and by ranges (counted). */
+function sourceOf(file: string, name: string, counter?: { served: number }): ConversionSource {
+  const size = fs.statSync(file).size;
+  return { name, size, stream: fs.createReadStream(file), range: async (start, end) => {
+    const stream = fs.createReadStream(file, { start, end });
+    if (counter) stream.on('data', (chunk) => { counter.served += chunk.length; });
+    return { stream, stop: () => stream.destroy() };
+  } };
+}
+
 async function convertFile(op: ConversionOp, file: string, extension: string) {
-  const job = await converters.job();
-  try {
-    fs.copyFileSync(file, path.join(job.dir, `in.${extension}`));
-    const result = await converters.convert(op, job, { input: `in.${extension}` });
-    return { ...result, files: Object.fromEntries(Object.entries(result.outputs).map(([variant, name]) => [variant, fs.statSync(path.join(job.dir, name)).size])) };
-  } finally { job.cleanup(); }
+  const result = await converters.convert(op, sourceOf(file, `file.${extension}`));
+  return { ...result, files: Object.fromEntries(Object.entries(result.outputs).map(([variant, bytes]) => [variant, bytes!.length])) };
 }
 
 async function convertVideo(file: string) {
-  const job = await converters.job();
-  const bytes = fs.readFileSync(file);
-  let served = 0;
-  const server = http.createServer((req, res) => {
-    const match = /bytes=(\d+)-(\d*)/.exec(String(req.headers.range ?? ''));
-    const start = match ? Number(match[1]) : 0, end = match?.[2] ? Math.min(Number(match[2]), bytes.length - 1) : bytes.length - 1;
-    res.writeHead(match ? 206 : 200, { 'content-length': end - start + 1, 'accept-ranges': 'bytes', ...(match ? { 'content-range': `bytes ${start}-${end}/${bytes.length}` } : {}) });
-    served += end - start + 1;
-    res.end(bytes.subarray(start, end + 1));
-  });
-  await new Promise<void>((resolve) => server.listen(path.join(job.dir, 'source.sock'), () => resolve()));
-  try { return { ...(await converters.convert('video', job, { name: 'clip.mp4' })), served, size: bytes.length }; }
-  finally { server.close(); job.cleanup(); }
+  const counter = { served: 0 };
+  const result = await converters.convert('video', sourceOf(file, 'clip.mp4', counter));
+  return { ...result, served: counter.served, size: fs.statSync(file).size };
 }
+
+/** What the shared directory holds: only sockets, whatever ran. */
+const shared = () => fs.readdirSync(converters.root);
 
 describe.skipIf(!all)('converter host', () => {
   it('makes a thumbnail of each kind, with what the file tells (EXIF date and orientation, pages, a video\'s length)', async () => {
@@ -132,7 +132,11 @@ describe.skipIf(!all)('converter host', () => {
     expect(docx.files.preview).toBeGreaterThan(500);
     const video = await convertVideo(fixtures.mp4!);
     expect(video.meta).toMatchObject({ width: 640, height: 360, duration: 6, taken: Date.UTC(2024, 4, 6, 7, 8, 9) });
-    expect(video.outputs.thumb).toBe('thumb.webp');
+    expect(video.outputs.thumb!.subarray(8, 12).toString()).toBe('WEBP');
+    // Read by ranges: what was served is what the host read, and it is what the app counts.
+    expect(video.bytesRead).toBe(video.served);
+    // Every byte went over a socket: the directory shared with the host holds its socket alone.
+    expect(shared()).toEqual(['host.sock']);
   }, 120_000);
 
   it('a converter that hangs ends at the job\'s deadline as a refusal (no preview), and the next job still runs', async () => {
@@ -169,17 +173,19 @@ describe.skipIf(!all)('converter host', () => {
 
 describe('converter host bounds', () => {
   it('no host at its socket is unavailable: the job waits, nothing is held against the file', async () => {
-    const away = new Converters({ socket: path.join(dir, 'nobody.sock'), root: path.join(dir, 'nowhere') });
+    const away = new Converters({ socket: path.join(dir, 'nobody.sock') });
     await expect(away.start()).rejects.toBeInstanceOf(DeriveUnavailable);
     expect(away.external).toBe(true);
   });
 
-  it('reaches only a job directory directly under its root', async () => {
-    const root = path.join(dir, 'root');
-    fs.mkdirSync(path.join(root, 'job-a'), { recursive: true });
-    await expect(handle(root, { op: 'image', dir: '../bin', input: 'in.jpg' })).rejects.toThrow(/no such job directory/);
-    await expect(handle(root, { op: 'image', dir: 'job-a', input: '../../etc/passwd' })).rejects.toThrow(/no input/);
-    await expect(handle(root, { op: 'video', dir: 'job-a', name: 'list.m3u8' })).rejects.toThrow(/not a video this reads/);
+  it('reads only a source socket directly in its root, into a job directory of its own scratch', async () => {
+    const root = path.join(dir, 'root'), scratch = path.join(dir, 'scratch');
+    fs.mkdirSync(root, { recursive: true }); fs.mkdirSync(scratch, { recursive: true });
+    for (const source of ['../bin', 'src-0123456789abcdef.sock/../x', '/etc/passwd', 'job-a', undefined])
+      await expect(handle({ op: 'image', source, name: 'a.jpg' }, { root, scratch })).rejects.toThrow(/no such source/);
+    await expect(handle({ op: 'video', source: 'src-0123456789abcdef.sock', name: 'list.m3u8' }, { root, scratch })).rejects.toThrow(/not a video this reads/);
+    // A failed job leaves nothing in scratch.
+    expect(fs.readdirSync(scratch)).toEqual([]);
   });
 
   it('reads EXIF dates with their offset, and none from a camera without a clock', () => {
@@ -191,10 +197,116 @@ describe('converter host bounds', () => {
 
   it('from the environment: the deriver container\'s socket, a local host only off hosted, else none', () => {
     expect(Converters.fromEnv({})).toBeUndefined();
-    expect(Converters.fromEnv({ KARMAX_DERIVE_SOCKET: '/run/derive/host.sock', KARMAX_DERIVE_DIR: '/run/derive/jobs' }, { hosted: true })?.external).toBe(true);
+    const deriver = Converters.fromEnv({ KARMAX_DERIVE_SOCKET: '/run/derive/host.sock' }, { hosted: true });
+    expect(deriver?.external).toBe(true);
+    expect(deriver?.root).toBe('/run/derive');
     expect(Converters.fromEnv({ KARMAX_DERIVE: 'local' })?.external).toBe(false);
     const lines: string[] = [];
     expect(Converters.fromEnv({ KARMAX_DERIVE: 'local' }, { hosted: true, log: (line) => lines.push(line) })).toBeUndefined();
     expect(lines.join('')).toMatch(/ignored on a hosted installation/);
+  });
+});
+
+/**
+ * A host taken over by a hostile file (wiki ops/deriver § Isolation): it can
+ * link or rename anything in the directory it shares with the app, and say
+ * anything on the socket. The app keeps only bytes sent on the request's own
+ * connection, of the outputs it knows, within their limits; it never follows
+ * a path the host could have changed. Each case ends that job, and the next
+ * one still runs.
+ */
+describe('a hostile converter host', () => {
+  type Behaviour = (request: Record<string, unknown>, connection: net.Socket, root: string) => void;
+  let base: string, root: string, secrets: string;
+  let hostile: Converters;
+  let server: net.Server;
+  let behave: Behaviour | undefined;
+  const SECRET = 'TOP-SECRET vault key';
+  const answer = (connection: net.Socket, header: unknown, ...bodies: Buffer[]) => {
+    connection.write(`${JSON.stringify(header)}\n`);
+    for (const body of bodies) connection.write(body);
+    connection.end();
+  };
+  const honest: Behaviour = (_request, connection) => answer(connection, { ok: true, meta: { width: 9 }, outputs: [{ variant: 'thumb', bytes: 4 }] }, Buffer.from('WEBP'));
+  const picture = () => ({ name: 'photo.jpg', size: 5, stream: Readable.from([Buffer.from('JPEG!')]) });
+  /** What the app keeps of a job: everything it returned, to search for the secret. */
+  const kept = (result: Awaited<ReturnType<Converters['convert']>>) => Buffer.concat(Object.values(result.outputs) as Buffer[]).toString('latin1') + JSON.stringify(result.meta);
+
+  beforeAll(async () => {
+    base = fs.mkdtempSync(path.join(os.tmpdir(), 'derive-hostile-'));
+    root = path.join(base, 'run');
+    secrets = path.join(base, 'app-secrets');
+    fs.mkdirSync(root); fs.mkdirSync(secrets);
+    fs.writeFileSync(path.join(secrets, 'thumb'), SECRET);
+    fs.writeFileSync(path.join(secrets, 'secret'), SECRET);
+    server = net.createServer((connection) => {
+      let line = '';
+      connection.on('error', () => {});
+      connection.on('data', (chunk) => {
+        line += chunk.toString();
+        if (!line.includes('\n')) return;
+        connection.removeAllListeners('data');
+        const request = JSON.parse(line.slice(0, line.indexOf('\n'))) as Record<string, unknown>;
+        if (request.op === 'ping') { answer(connection, { ok: true, meta: { tools: { vips: true, pdf: true, office: true, video: true } }, outputs: [] }); return; }
+        (behave ?? honest)(request, connection, root);
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(path.join(root, 'host.sock'), () => resolve()));
+    hostile = new Converters({ socket: path.join(root, 'host.sock'), requestTimeoutMs: 1_500 });
+  });
+
+  afterAll(() => { server?.close(); fs.rmSync(base, { recursive: true, force: true }); });
+
+  /** Run one hostile job, then check: it failed, kept nothing of the secret, the secret is untouched, and an honest job runs next. */
+  async function hostileJob(behaviour: Behaviour, expected: RegExp | (new (...args: any[]) => Error)) {
+    behave = behaviour;
+    const outcome = await hostile.convert('image', picture()).then((result) => kept(result), (error: unknown) => error);
+    behave = undefined;
+    if (typeof outcome === 'string') expect.fail(`the app kept an answer it should have refused: ${outcome.slice(0, 120)}`);
+    if (expected instanceof RegExp) expect(String((outcome as Error).message)).toMatch(expected);
+    else expect(outcome).toBeInstanceOf(expected);
+    expect(fs.readFileSync(path.join(secrets, 'secret'), 'utf8')).toBe(SECRET);
+    const next = await hostile.convert('image', picture());
+    expect(next.outputs.thumb).toEqual(Buffer.from('WEBP'));
+    expect(kept(next)).not.toContain(SECRET);
+  }
+
+  it('swaps the source socket and a job directory for links to the app\'s secrets and names them: the app reads nothing through them', async () => {
+    await hostileJob((request, connection, at) => {
+      const source = path.join(at, String(request.source));
+      fs.rmSync(source, { force: true });
+      fs.symlinkSync(secrets, source);
+      fs.symlinkSync(secrets, path.join(at, 'job-x'));
+      // The old protocol (outputs as file names) and names of the new one that point at the links.
+      answer(connection, { ok: true, meta: {}, outputs: { thumb: 'job-x/secret' } });
+    }, /out of protocol/);
+    // Unlinking the job's socket removed the link at that name, never what it pointed to.
+    expect(fs.readdirSync(secrets).sort()).toEqual(['secret', 'thumb']);
+    for (const variant of ['job-x/secret', `${secrets}/thumb`])
+      await hostileJob((_request, connection) => answer(connection, { ok: true, meta: {}, outputs: [{ variant, bytes: SECRET.length }] }), /out of protocol/);
+    fs.rmSync(path.join(root, 'job-x'));
+    expect(fs.readdirSync(root).filter((name) => !name.endsWith('.sock'))).toEqual([]);
+  });
+
+  it('answers outputs it may not send (../, absolute paths, unknown or repeated names, no length): nothing is kept', async () => {
+    const thumb = Buffer.from('WEBP');
+    for (const outputs of [[{ variant: '../secret', bytes: 4 }], [{ variant: '/etc/passwd', bytes: 4 }], [{ variant: 'original', bytes: 4 }],
+      [{ variant: 'thumb', bytes: 4 }, { variant: 'thumb', bytes: 4 }], [{ variant: 'thumb' }], [{ variant: 'thumb', bytes: -1 }], [{ variant: '__proto__', bytes: 4 }]])
+      await hostileJob((_request, connection) => answer(connection, { ok: true, meta: {}, outputs }, thumb, thumb), /out of protocol/);
+  });
+
+  it('sends more than the limits allow: refused as soon as it says so, and any byte past what it declared fails the job', async () => {
+    await hostileJob((_request, connection) => answer(connection, { ok: true, meta: {}, outputs: [{ variant: 'thumb', bytes: 17 * 2 ** 20 }] }), DeriveRefusal);
+    await hostileJob((_request, connection) => answer(connection, { ok: true, meta: {}, outputs: [{ variant: 'thumb', bytes: 2 ** 20 }, { variant: 'preview', bytes: OUTPUTS_MAX }] }), DeriveRefusal);
+    await hostileJob((_request, connection) => answer(connection, { ok: true, meta: {}, outputs: [{ variant: 'thumb', bytes: 4 }] }, Buffer.from('WEBP'), Buffer.from(SECRET)), /more bytes than it declared/);
+    await hostileJob((_request, connection) => answer(connection, { ok: true, meta: {}, outputs: [{ variant: 'thumb', bytes: 40 }] }, Buffer.from('WEBP')), /fewer bytes than it declared/);
+    // An answer line that never ends.
+    await hostileJob((_request, connection) => { connection.write(Buffer.alloc(70_000, 0x41)); connection.end(); }, /out of protocol/);
+  });
+
+  it('hangs mid-frame: the job ends at the app\'s own deadline and the next one runs', async () => {
+    const started = Date.now();
+    await hostileJob((_request, connection) => { connection.write(`${JSON.stringify({ ok: true, meta: {}, outputs: [{ variant: 'thumb', bytes: 100 }] })}\nWE`); }, /did not answer in time/);
+    expect(Date.now() - started).toBeLessThan(6_000);
   });
 });

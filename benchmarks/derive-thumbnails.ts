@@ -19,7 +19,7 @@
  * Media: scratch files from scripts in the task (photo-<n>.jpg, photo-4k.heic,
  * fifty.pdf, twenty.docx, twenty.pptx, two-gb.mp4) in --media <dir>.
  *
- * Usage: tsx benchmarks/derive-thumbnails.ts --media <dir> [--socket <sock> --root <dir> --container <name>]
+ * Usage: tsx benchmarks/derive-thumbnails.ts --media <dir> [--socket <sock> --container <name>]
  *   [--photos 200] [--folder 100000] [--skip-big] [--postgres <url>] [--out <file.json>] */
 import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
@@ -37,7 +37,7 @@ import { BACKFILL_QUEUED_MAX, deriveQueueStats } from '../src/store/derivatives.
 
 const arg = (name: string) => { const at = process.argv.indexOf(name); return at > 0 ? process.argv[at + 1] : undefined; };
 const media = arg('--media') ?? path.join(os.homedir(), 'karmax/scratch/bench-media');
-const socket = arg('--socket'), root = arg('--root'), container = arg('--container');
+const socket = arg('--socket'), container = arg('--container');
 const PHOTOS = Number(arg('--photos') ?? 200);
 const FOLDER = Number(arg('--folder') ?? 100_000);
 const postgres = arg('--postgres') ?? process.env.KARMAX_TEST_POSTGRES_URL;
@@ -81,7 +81,7 @@ async function main() {
   const f = await projectFilesFixture(cleanups, postgres ? { store: await freshSchema(postgres) } : {});
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'derive-bench-'));
   cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const converters = socket && root ? new Converters({ socket, root }) : new Converters({ home: path.join(dir, 'home') });
+  const converters = socket ? new Converters({ socket }) : new Converters({ home: path.join(dir, 'home') });
   cleanups.push(() => converters.close());
   await converters.start();
   const gateway = f.gateway as unknown as { projectFiles(): ProjectFiles; filesActivity(): FilesActivity; derivationsService?: Derivations };

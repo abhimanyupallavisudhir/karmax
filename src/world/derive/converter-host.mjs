@@ -1,20 +1,28 @@
 #!/usr/bin/env node
 /**
- * The converter host (wiki features/project-files § Thumbnails and previews):
- * the only process that runs converters on people's files. Plain Node, no
- * dependencies, so it runs beside the app (a child, in its own network
- * namespace when the kernel allows) or alone in a container with no network
- * (deploy: a `deriver` service). The app talks to it over a Unix socket in
- * a directory both can reach:
+ * The converter host (wiki features/project-files § Thumbnails and previews;
+ * ops/deriver): the only process that runs converters on people's files.
+ * Plain Node, no dependencies, so it runs beside the app (a child, in its own
+ * network namespace when the kernel allows) or alone in a container with no
+ * network (deploy: a `deriver` service).
  *
- *   request  (one JSON line per connection) {op, dir, input?, name?, size?, format?}
- *   response (one JSON line)                {ok: true, outputs: {variant: file}, meta} | {ok: false, refused?: true, error}
+ * Bytes travel over sockets only. The directory it shares with the app (its
+ * `root`, where its own socket is) holds nothing but sockets, and the app
+ * never opens a path in it except to listen on or connect to one: a host
+ * taken over by a hostile file can rename or link anything there, so nothing
+ * there may be read or written by the app as a file.
  *
- * `dir` is a job directory under the shared root, made by the app, holding
- * the input (`input`, a file the app wrote) or, for a video, `source.sock`:
- * an HTTP server of the app answering byte ranges of the file, which this
- * host bridges to a loopback port for ffmpeg — so a video is read by ranges,
- * never whole. Outputs are written into the same directory.
+ *   request  (one JSON line per connection) {op, source?, name?, size?}
+ *   response one JSON line                  {ok: true, meta, bytesRead?, outputs: [{variant, bytes}]}
+ *            then each output's bytes, in that order, and the end    | {ok: false, refused?: true, error}
+ *
+ * `source` names a socket directly in `root` (`src-<random>.sock`): the
+ * app's HTTP server answering byte ranges of the one file to convert. A video
+ * is read through it by ranges, never whole (this host bridges it to a
+ * loopback port for ffmpeg); any other file is copied through it, at most its
+ * kind's size, into a job directory of this host's own `scratch` (never
+ * shared). Outputs are only `thumb` and `preview`; the app takes their bytes
+ * from the stream, within its own limits.
  *
  * Every converter runs with an argument vector (no shell; file names are
  * this host's own: `in.<ext>`), in the job directory, with an empty
@@ -27,8 +35,10 @@
  */
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import net from 'node:net';
 import path from 'node:path';
+import { pipeline } from 'node:stream/promises';
 
 const MiB = 2 ** 20;
 /** Per tool: wall clock (ms), address space and CPU seconds. */
@@ -38,9 +48,13 @@ export const LIMITS = {
   office: { timeoutMs: 120_000, memory: 4096 * MiB, cpu: 120 },
   ffmpeg: { timeoutMs: 60_000, memory: 2048 * MiB, cpu: 60 },
 };
-/** One file a converter may write, and everything one job may leave for the app to read. */
+/** One file a converter may write, and everything one job may send the app (which holds it to the same). */
 const OUTPUT_MAX = 512 * MiB;
 export const JOB_OUTPUT_MAX = 256 * MiB;
+/** The most of a file (not a video: that is read by ranges) this host copies into its scratch. */
+const INPUT_MAX = 512 * MiB;
+/** A source socket's name: the app's, random, directly in the root. */
+const SOURCE = /^src-[a-f0-9]{16,64}\.sock$/;
 /** One job's wall clock, whatever tools it runs (each tool also has its own, shorter). */
 export const JOB_TIMEOUT_MS = Number(process.env.KARMAX_DERIVE_JOB_TIMEOUT_MS) || 180_000;
 /** Tests only: a directory of stand-in tools searched first (a converter that hangs or crashes). Unset in the deriver container. */
@@ -169,12 +183,11 @@ async function office(dir, input) {
 const DEMUXERS = { mp4: 'mov', m4v: 'mov', mov: 'mov', qt: 'mov', '3gp': 'mov', webm: 'matroska', mkv: 'matroska', avi: 'avi', ogv: 'ogg',
   mpg: 'mpeg', mpeg: 'mpeg', mts: 'mpegts', m2ts: 'mpegts', wmv: 'asf' };
 
-/** A frame of a video (about a second in), read by ranges through the app's `source.sock`; its length, size and when it was recorded. */
-async function video(dir, name) {
-  const extension = path.extname(name).slice(1).toLowerCase();
-  const format = DEMUXERS[extension];
-  if (!format) throw new Refusal(`not a video this reads: .${extension}`);
-  const bridge = await bridgeToSocket(path.join(dir, 'source.sock'));
+/** A frame of a video (about a second in), read by ranges through the app's source socket; its length, size and when it was recorded. */
+async function video(dir, name, source) {
+  const format = DEMUXERS[extensionOf(name)];
+  if (!format) throw new Refusal(`not a video this reads: .${extensionOf(name)}`);
+  const bridge = await bridgeToSocket(source);
   try {
     const url = `http://127.0.0.1:${bridge.port}/source`;
     const reading = ['-protocol_whitelist', 'http,tcp', '-seekable', '1', '-multiple_requests', '1', '-f', format];
@@ -217,31 +230,51 @@ function bridgeToSocket(socketPath) {
   });
 }
 
+/** A file name's extension, as this host names its input (`in.<ext>`): letters and digits only. */
+const extensionOf = (name) => { const extension = path.extname(String(name ?? '')).slice(1).toLowerCase(); return /^[a-z0-9]{1,8}$/.test(extension) ? extension : 'bin'; };
+
+/** Copy the whole file from the app's source socket into `target`, refusing past `max` bytes; returns the bytes read. */
+function fetchSource(source, target, max) {
+  return new Promise((resolve, reject) => {
+    const request = http.get({ socketPath: source, path: '/source', headers: { connection: 'close' } }, (response) => {
+      if (response.statusCode !== 200) { response.resume(); reject(new Error(`the app's source answered ${response.statusCode}`)); return; }
+      let bytes = 0;
+      response.on('data', (chunk) => { bytes += chunk.length; if (bytes > max) response.destroy(new Refusal('too large to preview')); });
+      pipeline(response, fs.createWriteStream(target, { mode: 0o600 })).then(() => resolve(bytes), reject);
+    });
+    request.on('error', reject);
+  });
+}
+
 /**
- * One request: its job directory must be a direct child of the root (nothing
- * else is reachable). It ends by `JOB_TIMEOUT_MS` whatever its tools do (every
- * one still running is killed), and what it leaves to read is at most
- * `JOB_OUTPUT_MAX`: past either, the file is refused.
+ * One request, in a job directory of its own under `scratch`: the input
+ * comes from the app's `source` socket directly in `root`, nothing else is
+ * reachable. It ends by `timeoutMs` whatever its tools do (every one still
+ * running is killed), and what it sends back is at most JOB_OUTPUT_MAX: past
+ * either, the file is refused. Returns the outputs as files of the job
+ * directory, for `serve` to stream, and `cleanup`, which removes it.
  */
-export async function handle(root, request, { timeoutMs = JOB_TIMEOUT_MS } = {}) {
-  if (request.op === 'ping') return { outputs: {}, meta: { tools: tools() } };
-  const dir = path.resolve(root, String(request.dir ?? ''));
-  if (path.dirname(dir) !== path.resolve(root) || !fs.statSync(dir, { throwIfNoEntry: false })?.isDirectory()) throw new Error('no such job directory');
-  const input = typeof request.input === 'string' && /^in\.[a-z0-9]{1,8}$/.test(request.input) ? request.input : undefined;
-  const convert = () => {
-    switch (request.op) {
-      case 'image': return image(dir, need(input), { preview: false });
-      case 'heic': return image(dir, need(input), { preview: true });
-      case 'pdf': return pdf(dir, need(input));
-      case 'office': return office(dir, need(input));
-      case 'video': return video(dir, String(request.name ?? ''));
-      default: throw new Error(`unknown op ${request.op}`);
-    }
-  };
+export async function handle(request, { root, scratch, timeoutMs = JOB_TIMEOUT_MS }) {
+  if (request.op === 'ping') return { meta: { tools: tools() }, outputs: [], cleanup: () => {} };
+  const name = String(request.source ?? '');
+  if (!SOURCE.test(name)) throw new Error('no such source');
+  const source = path.join(root, name);
+  const dir = fs.mkdtempSync(path.join(scratch, 'job-'));
+  const cleanup = () => fs.rmSync(dir, { recursive: true, force: true });
   const job = { expired: false, kills: new Set() };
   active.set(dir, job);
   let timer;
   try {
+    const convert = async () => {
+      if (!['image', 'heic', 'pdf', 'office', 'video'].includes(request.op)) throw new Error(`unknown op ${request.op}`);
+      if (request.op === 'video') return video(dir, String(request.name ?? ''), source);
+      const input = `in.${extensionOf(request.name)}`;
+      const bytesRead = await fetchSource(source, path.join(dir, input), Math.min(INPUT_MAX, Number(request.size) >= 0 ? Number(request.size) : INPUT_MAX));
+      if (job.expired) throw new Refusal('took longer than this server allows');
+      const result = await (request.op === 'image' ? image(dir, input, { preview: false }) : request.op === 'heic' ? image(dir, input, { preview: true })
+        : request.op === 'pdf' ? pdf(dir, input) : office(dir, input));
+      return { ...result, bytesRead };
+    };
     const result = await Promise.race([convert(), new Promise((_resolve, reject) => {
       timer = setTimeout(() => {
         job.expired = true;
@@ -249,20 +282,25 @@ export async function handle(root, request, { timeoutMs = JOB_TIMEOUT_MS } = {})
         reject(new Refusal(`took longer than ${Math.round(timeoutMs / 1000)} s`));
       }, timeoutMs);
     })]);
-    let bytes = 0;
-    for (const file of Object.values(result.outputs)) {
-      const stat = fs.lstatSync(path.join(dir, path.basename(file)), { throwIfNoEntry: false });
+    const outputs = [];
+    let total = 0;
+    for (const [variant, file] of Object.entries(result.outputs)) {
+      const at = path.join(dir, path.basename(file));
+      const stat = fs.lstatSync(at, { throwIfNoEntry: false });
       if (!stat?.isFile()) throw new Error(`no output ${file}`);
-      bytes += stat.size;
+      total += stat.size;
+      outputs.push({ variant, file: at, bytes: stat.size });
     }
-    if (bytes > JOB_OUTPUT_MAX) throw new Refusal('its preview would be too large');
-    return result;
+    if (total > JOB_OUTPUT_MAX) throw new Refusal('its preview would be too large');
+    return { meta: result.meta, outputs, ...(typeof result.bytesRead === 'number' ? { bytesRead: result.bytesRead } : {}), cleanup };
+  } catch (error) {
+    cleanup();
+    throw error;
   } finally {
     clearTimeout(timer);
     active.delete(dir);
   }
 }
-const need = (input) => { if (!input) throw new Error('no input'); return input; };
 
 /** Which converters this host has. */
 export function tools() {
@@ -270,13 +308,17 @@ export function tools() {
   return { vips: has('vipsthumbnail') && has('vipsheader'), pdf: has('pdftoppm') && has('pdfinfo'), office: has('soffice'), video: has('ffmpeg') && has('ffprobe') };
 }
 
-/** Serve requests on `socket`, `concurrency` at a time (the rest wait). */
-export function serve({ socket, root, concurrency = 2 }) {
+/** Serve requests on `socket` (its directory is the shared root), `concurrency` at a time (the rest wait), each in a job directory under `scratch`. */
+export function serve({ socket, scratch, concurrency = 2 }) {
+  const root = path.dirname(socket);
   let running = 0;
   const waiting = [];
   const slot = () => running < concurrency ? (running++, Promise.resolve()) : new Promise((resolve) => waiting.push(resolve));
   const release = () => { const next = waiting.shift(); if (next) next(); else running--; };
   fs.mkdirSync(root, { recursive: true, mode: 0o700 });
+  // Whatever a job left in scratch when this host last stopped.
+  fs.mkdirSync(scratch, { recursive: true, mode: 0o700 });
+  for (const entry of fs.readdirSync(scratch)) fs.rmSync(path.join(scratch, entry), { recursive: true, force: true });
   fs.rmSync(socket, { force: true });
   const server = net.createServer((connection) => {
     let line = '';
@@ -284,17 +326,23 @@ export function serve({ socket, root, concurrency = 2 }) {
     connection.on('error', () => {});
     connection.on('data', async (chunk) => {
       line += chunk;
-      if (!line.includes('\n') || line.length > 65_536) return;
+      if (line.length > 65_536) { connection.destroy(); return; }
+      if (!line.includes('\n')) return;
       connection.removeAllListeners('data');
-      let answer;
+      let answer, result;
       await slot();
       try {
-        const result = await handle(root, JSON.parse(line.slice(0, line.indexOf('\n'))));
-        answer = { ok: true, ...result };
+        result = await handle(JSON.parse(line.slice(0, line.indexOf('\n'))), { root, scratch });
+        answer = { ok: true, meta: result.meta, outputs: result.outputs.map(({ variant, bytes }) => ({ variant, bytes })),
+          ...(result.bytesRead !== undefined ? { bytesRead: result.bytesRead } : {}) };
       } catch (error) {
         answer = { ok: false, refused: error instanceof Refusal, error: error instanceof Error ? error.message : String(error) };
       } finally { release(); }
-      connection.end(`${JSON.stringify(answer)}\n`);
+      try {
+        connection.write(`${JSON.stringify(answer)}\n`);
+        for (const output of result?.outputs ?? []) await pipeline(fs.createReadStream(output.file), connection, { end: false });
+        connection.end();
+      } catch { connection.destroy(); } finally { result?.cleanup(); }
     });
   });
   server.listen(socket, () => { fs.chmodSync(socket, 0o600); process.stdout.write(`converter host ready ${JSON.stringify(tools())}\n`); });
@@ -315,6 +363,19 @@ function ping(socket) {
   });
 }
 
+/** Answer byte ranges (and whole GETs) of `bytes` on a source socket in `root`, as the app does; returns its name and a close. */
+async function sourceOf(root, bytes) {
+  const name = `src-${(await import('node:crypto')).randomBytes(12).toString('hex')}.sock`;
+  const server = http.createServer((req, res) => {
+    const match = /bytes=(\d+)-(\d*)/.exec(String(req.headers.range ?? ''));
+    const start = match ? Number(match[1]) : 0, end = match?.[2] ? Math.min(Number(match[2]), bytes.length - 1) : bytes.length - 1;
+    res.writeHead(match ? 206 : 200, { 'content-length': end - start + 1, 'accept-ranges': 'bytes', ...(match ? { 'content-range': `bytes ${start}-${end}/${bytes.length}` } : {}) });
+    res.end(bytes.subarray(start, end + 1));
+  });
+  await new Promise((resolve) => server.listen(path.join(root, name), resolve));
+  return { name, close: () => server.close() };
+}
+
 /**
  * Convert one made-up file of each kind with the tools this host has (the
  * deriver image runs it when it is built, so an image whose converters do not
@@ -323,52 +384,44 @@ function ping(socket) {
 async function selfTest() {
   const { execFileSync } = await import('node:child_process');
   const os = await import('node:os');
-  const http = await import('node:http');
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'deriver-self-test-'));
-  const job = (name) => { const dir = path.join(root, name); fs.mkdirSync(dir); return dir; };
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'deriver-self-test-'));
+  const root = path.join(base, 'root'), scratch = path.join(base, 'scratch');
+  fs.mkdirSync(root); fs.mkdirSync(scratch);
   const has = tools();
-  const timed = async (kind, run) => { const started = Date.now(); const result = await run(); process.stdout.write(`${kind}: ${Date.now() - started} ms ${JSON.stringify(result.meta)}\n`); };
+  const timed = async (kind, op, name, bytes) => {
+    const source = await sourceOf(root, bytes);
+    const started = Date.now();
+    try {
+      const result = await handle({ op, source: source.name, name, size: bytes.length }, { root, scratch });
+      result.cleanup();
+      if (!result.outputs.some((output) => output.variant === 'thumb' && output.bytes > 0)) throw new Error(`${kind}: no thumbnail`);
+      process.stdout.write(`${kind}: ${Date.now() - started} ms ${JSON.stringify(result.meta)}\n`);
+    } finally { source.close(); }
+  };
   try {
     if (!has.vips) throw new Error('no libvips tools');
-    const image = job('image');
-    execFileSync('vips', ['black', path.join(image, 'in.png'), '320', '240']);
-    await timed('image', () => handle(root, { op: 'image', dir: 'image', input: 'in.png' }));
-    if (has.pdf) {
-      const pdfDir = job('pdf');
-      fs.writeFileSync(path.join(pdfDir, 'in.pdf'), '%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj 2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj 3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 300 200]>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF\n');
-      await timed('pdf', () => handle(root, { op: 'pdf', dir: 'pdf', input: 'in.pdf' }));
-    }
-    if (has.office && has.pdf) {
-      const office = job('office');
-      fs.writeFileSync(path.join(office, 'in.rtf'), '{\\rtf1\\ansi A document.\\par}');
-      await timed('office', () => handle(root, { op: 'office', dir: 'office', input: 'in.rtf' }));
-    }
+    execFileSync('vips', ['black', path.join(base, 'in.png'), '320', '240']);
+    await timed('image', 'image', 'in.png', fs.readFileSync(path.join(base, 'in.png')));
+    if (has.pdf)
+      await timed('pdf', 'pdf', 'in.pdf', Buffer.from('%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj 2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj 3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 300 200]>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF\n'));
+    if (has.office && has.pdf) await timed('office', 'office', 'in.rtf', Buffer.from('{\\rtf1\\ansi A document.\\par}'));
     if (has.video) {
-      const video = job('video');
-      const file = path.join(root, 'clip.mp4');
+      const file = path.join(base, 'clip.mp4');
       execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc=size=320x240:rate=10', '-t', '3', '-pix_fmt', 'yuv420p', file]);
-      const bytes = fs.readFileSync(file);
-      const server = http.createServer((req, res) => {
-        const match = /bytes=(\d+)-(\d*)/.exec(String(req.headers.range ?? ''));
-        const start = match ? Number(match[1]) : 0, end = match?.[2] ? Math.min(Number(match[2]), bytes.length - 1) : bytes.length - 1;
-        res.writeHead(match ? 206 : 200, { 'content-length': end - start + 1, 'accept-ranges': 'bytes', ...(match ? { 'content-range': `bytes ${start}-${end}/${bytes.length}` } : {}) });
-        res.end(bytes.subarray(start, end + 1));
-      });
-      await new Promise((resolve) => server.listen(path.join(video, 'source.sock'), resolve));
-      try { await timed('video', () => handle(root, { op: 'video', dir: 'video', name: 'clip.mp4' })); } finally { server.close(); }
+      await timed('video', 'video', 'clip.mp4', fs.readFileSync(file));
     }
     process.stdout.write(`converters work: ${JSON.stringify(has)}\n`);
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  } finally { fs.rmSync(base, { recursive: true, force: true }); }
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname)) {
   const arg = (name) => { const at = process.argv.indexOf(`--${name}`); return at > 0 ? process.argv[at + 1] : undefined; };
   const socket = arg('socket') ?? process.env.KARMAX_DERIVE_SOCKET;
-  const root = arg('root') ?? process.env.KARMAX_DERIVE_DIR;
+  const scratch = arg('scratch') ?? process.env.KARMAX_DERIVE_SCRATCH;
   if (process.argv.includes('--self-test')) await selfTest().then(() => process.exit(0), (error) => { process.stderr.write(`self-test failed: ${error.message}\n`); process.exit(1); });
   if (process.argv.includes('--ping')) process.exit(socket && await ping(socket) ? 0 : 1);
-  if (!socket || !root) { process.stderr.write('usage: converter-host.mjs --socket <path> --root <dir> | --ping | --self-test\n'); process.exit(2); }
-  serve({ socket, root, concurrency: Number(arg('concurrency') ?? process.env.KARMAX_DERIVE_CONCURRENCY ?? 2) });
+  if (!socket || !scratch) { process.stderr.write('usage: converter-host.mjs --socket <path> --scratch <dir> | --ping | --self-test\n'); process.exit(2); }
+  serve({ socket, scratch, concurrency: Number(arg('concurrency') ?? process.env.KARMAX_DERIVE_CONCURRENCY ?? 2) });
   // A host started for one app ends with it: its stdin is the app's pipe (a pid would not do: the host may be in a process namespace of its own).
   if (process.env.KARMAX_DERIVE_PARENT) { process.stdin.on('end', () => process.exit(0)); process.stdin.on('error', () => process.exit(0)); process.stdin.resume(); }
 }

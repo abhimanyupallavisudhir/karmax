@@ -73,7 +73,7 @@ async function fixture(postgres: boolean, options: { converters?: 'host' | 'none
   // The worker's clock: now, moved on by `advance` (backoffs).
   let ahead = 0;
   const converters = options.converters === 'none' ? undefined
-    : options.converters === 'down' ? new Converters({ socket: path.join(dir, 'nobody.sock'), root: path.join(dir, 'nowhere') })
+    : options.converters === 'down' ? new Converters({ socket: path.join(dir, 'nobody.sock') })
       : new Converters({ home: path.join(dir, 'home'), hostEnv: { KARMAX_DERIVE_BIN: path.join(dir, 'bin'), KARMAX_DERIVE_JOB_TIMEOUT_MS: '1500' } });
   if (converters) cleanups.push(() => converters.close());
   const gateway = f.gateway as unknown as { projectFiles(): ProjectFiles; filesActivity(): FilesActivity; derivationsService?: Derivations };
@@ -157,6 +157,8 @@ describe.each(backends)('thumbnails and previews ($name)', ({ postgres }) => {
     expect((await f.derived('site/data/raw/photos/beach.jpg', 'thumb')).body.state).toBe('pending');
     expect(await f.drain()).toBe(1);
     expect((await f.derived('site/data/raw/photos/beach.jpg', 'thumb')).status).toBe(200);
+    // Bytes went to the converter host and back over sockets only: the directory shared with it holds its socket alone.
+    expect(fs.readdirSync(f.converters!.root)).toEqual(['host.sock']);
   }, 60_000);
 
   it('serves a thumbnail to whoever can read the file — a share, a public link — and to nobody else, saying nothing about what they cannot read', async () => {
