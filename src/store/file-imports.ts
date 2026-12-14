@@ -33,13 +33,14 @@ export const FILE_IMPORT_TABLES = `
     state TEXT NOT NULL, reason TEXT, message TEXT, walking INTEGER NOT NULL,
     filesFound INTEGER NOT NULL, bytesFound INTEGER NOT NULL, filesDone INTEGER NOT NULL, bytesDone INTEGER NOT NULL,
     filesSkipped INTEGER NOT NULL, filesFailed INTEGER NOT NULL, foldersFailed INTEGER NOT NULL DEFAULT 0,
-    runAfter INTEGER NOT NULL, claimToken TEXT, claimedUntil INTEGER, claimedAt INTEGER,
+    runAfter INTEGER NOT NULL, claimToken TEXT, claimedUntil INTEGER, claimedAt INTEGER, unavailableSince INTEGER,
     createdAt INTEGER NOT NULL, updatedAt INTEGER NOT NULL, finishedAt INTEGER
   );
   CREATE INDEX IF NOT EXISTS idx_file_imports_due ON file_imports(state, runAfter);
   CREATE INDEX IF NOT EXISTS idx_file_imports_project ON file_imports(projectId, createdAt);
   CREATE INDEX IF NOT EXISTS idx_file_imports_principal ON file_imports(principal, state);
   CREATE INDEX IF NOT EXISTS idx_file_imports_claimed ON file_imports(claimedUntil);
+  CREATE INDEX IF NOT EXISTS idx_file_imports_turns ON file_imports(organizationId, claimedAt);
   CREATE TABLE IF NOT EXISTS file_import_folders (
     importId TEXT NOT NULL, seq INTEGER NOT NULL, sourceId TEXT NOT NULL, path TEXT NOT NULL, pathHash TEXT NOT NULL,
     page TEXT, done INTEGER NOT NULL, found INTEGER NOT NULL,
@@ -68,6 +69,7 @@ export const FILE_IMPORT_DOWN = `
   DROP INDEX IF EXISTS idx_file_imports_project;
   DROP INDEX IF EXISTS idx_file_imports_principal;
   DROP INDEX IF EXISTS idx_file_imports_claimed;
+  DROP INDEX IF EXISTS idx_file_imports_turns;
   DROP INDEX IF EXISTS idx_file_import_folders_next;
   DROP INDEX IF EXISTS idx_file_import_folders_path;
   DROP INDEX IF EXISTS idx_file_import_items_next;
@@ -104,6 +106,8 @@ export interface FileImportRow {
   message?: string;
   walking: boolean;
   filesFound: number; bytesFound: number; filesDone: number; bytesDone: number; filesSkipped: number; filesFailed: number; foldersFailed: number;
+  /** Since when it has been paused for its connection service not answering, without a step done since (it fails after a day of it). */
+  unavailableSince?: number;
   runAfter: number;
   claimToken?: string;
   claimedUntil?: number;
@@ -149,6 +153,7 @@ function importFromRow(row: Row): FileImportRow {
     walking: Number(row.walking) === 1,
     filesFound: Number(row.filesFound), bytesFound: Number(row.bytesFound), filesDone: Number(row.filesDone), bytesDone: Number(row.bytesDone),
     filesSkipped: Number(row.filesSkipped), filesFailed: Number(row.filesFailed), foldersFailed: Number(row.foldersFailed ?? 0), runAfter: Number(row.runAfter),
+    ...(row.unavailableSince !== null && row.unavailableSince !== undefined ? { unavailableSince: Number(row.unavailableSince) } : {}),
     ...(row.claimToken ? { claimToken: String(row.claimToken) } : {}), ...(opt(row.claimedUntil) !== undefined ? { claimedUntil: Number(row.claimedUntil) } : {}),
     createdAt: Number(row.createdAt), updatedAt: Number(row.updatedAt), ...(opt(row.finishedAt) !== undefined ? { finishedAt: Number(row.finishedAt) } : {}),
   };
@@ -214,11 +219,12 @@ export async function claimFileImport(db: SqlDatabase, now: number, leaseMs: num
   // claiming at once may let an organization run one more for a slice: tolerated (fairness, not a billed limit).
   const busy = Number.isFinite(perOrganization) ? `AND i.organizationId NOT IN (SELECT organizationId FROM file_imports
       WHERE claimedUntil >= ? AND state IN ('queued', 'running', 'paused') GROUP BY organizationId HAVING COUNT(*) >= ?)` : '';
-  const rows = await db.prepare(`SELECT i.id, i.state FROM file_imports i
-      LEFT JOIN (SELECT organizationId, MAX(claimedAt) AS lastTurn FROM file_imports WHERE state IN ('queued', 'running', 'paused') GROUP BY organizationId) t
-        ON t.organizationId = i.organizationId
+  // An organization's last turn counts its imports since finished too (one that just ended does not go first again):
+  // a MAX per organization due, read from idx_file_imports_turns.
+  const rows = await db.prepare(`SELECT i.id, i.state,
+        COALESCE((SELECT MAX(t.claimedAt) FROM file_imports t WHERE t.organizationId = i.organizationId), 0) AS lastTurn FROM file_imports i
       WHERE i.state IN ('queued', 'running', 'paused') AND i.runAfter <= ? AND (i.claimedUntil IS NULL OR i.claimedUntil < ?) ${busy}
-      ORDER BY COALESCE(t.lastTurn, 0), i.runAfter, i.createdAt LIMIT 16`)
+      ORDER BY lastTurn, i.runAfter, i.createdAt LIMIT 16`)
     .all(now, now, ...(busy ? [now, perOrganization] : [])) as Row[];
   for (const row of rows) {
     const id = String(row.id);
@@ -247,12 +253,13 @@ export async function releaseFileImportClaim(db: SqlDatabase, id: string, token:
  * given) and it has not ended; `runAfter` is when it is next looked at.
  */
 export async function setFileImportState(db: SqlDatabase, id: string, change: { state: ImportState; reason?: ImportPause | null; message?: string | null;
-  runAfter?: number; walking?: boolean; finishedAt?: number }, now: number, token?: string): Promise<boolean> {
+  runAfter?: number; walking?: boolean; finishedAt?: number; unavailableSince?: number | null }, now: number, token?: string): Promise<boolean> {
   const sets = ['state = ?', 'reason = ?', 'message = ?', 'updatedAt = ?'];
   const values: unknown[] = [change.state, change.reason ?? null, change.message ?? null, now];
   if (change.runAfter !== undefined) { sets.push('runAfter = ?'); values.push(change.runAfter); }
   if (change.walking !== undefined) { sets.push('walking = ?'); values.push(change.walking ? 1 : 0); }
   if (change.finishedAt !== undefined) { sets.push('finishedAt = ?'); values.push(change.finishedAt); }
+  if (change.unavailableSince !== undefined) { sets.push('unavailableSince = ?'); values.push(change.unavailableSince); }
   const result = await db.prepare(`UPDATE file_imports SET ${sets.join(', ')} WHERE id = ? AND state IN ('queued', 'running', 'paused')${token ? ' AND claimToken = ?' : ''}`)
     .run(...values, id, ...(token ? [token] : []));
   return Number(result.changes ?? 0) === 1;

@@ -131,6 +131,10 @@ export const IMPORT_LIMITS = {
   perOrganization: 2,
   /** Something else went wrong (the storage, the network): tried again, backing off, this many times in a row before it fails. */
   retries: 8,
+  /** The account opened or its token read: given up after this long (the connection service bounds its own calls at 30 s too). */
+  accountMs: 60_000,
+  /** Its connection service unavailable this long, with no step done since: it fails, saying why (its starter may resume it). */
+  unavailableMaxMs: 24 * 60 * 60_000,
 };
 
 const NO_ROOM = 'Paused: the organization’s storage is full. Free some space or add storage: it goes on by itself once there is room.';
@@ -308,8 +312,8 @@ export class FileImports {
     if (row.state === 'paused' || row.state === 'running' || row.state === 'queued')
       await this.deps.store.db.prepare('UPDATE file_imports SET runAfter = ?, updatedAt = ? WHERE id = ?').run(now, now, id);
     else if (row.state === 'failed')
-      await this.deps.store.db.prepare(`UPDATE file_imports SET state = 'queued', reason = NULL, message = NULL, runAfter = ?, updatedAt = ?, finishedAt = NULL
-        WHERE id = ? AND state = 'failed'`).run(now, now, id);
+      await this.deps.store.db.prepare(`UPDATE file_imports SET state = 'queued', reason = NULL, message = NULL, runAfter = ?, updatedAt = ?, finishedAt = NULL,
+        unavailableSince = NULL WHERE id = ? AND state = 'failed'`).run(now, now, id);
     this.wake();
     return importView((await getFileImport(this.deps.store.db, id))!, viewer);
   }
@@ -402,11 +406,24 @@ export class FileImports {
     this.retries.set(row.id, tries);
     const message = error instanceof Error ? error.message : String(error);
     this.log(`${row.id}: ${message}`);
-    if (tries >= this.limits.retries && error instanceof Transient) {
-      // Never failed for what passes: paused, saying so, and it looks again by itself.
-      this.retries.delete(row.id);
-      await setFileImportState(db, row.id, { state: 'paused', reason: 'unavailable', message: `Paused: ${message.slice(0, 300)}. It goes on by itself.`,
-        runAfter: now + this.limits.quotaRecheckMs }, now, token);
+    if (error instanceof Transient) {
+      // What passes is never failed at once: paused, saying so, looking again by itself; but not for ever: after a day
+      // of it with no step done (an account deleted at Composio answers 5xx for good), failed with the reason.
+      const since = (await getFileImport(db, row.id).catch(() => undefined))?.unavailableSince ?? now;
+      if (now - since >= this.limits.unavailableMaxMs) {
+        this.retries.delete(row.id);
+        await setFileImportState(db, row.id, { state: 'failed', reason: null, unavailableSince: null, finishedAt: now,
+          message: `Stopped: ${message.slice(0, 300)}, for ${Math.round((now - since) / 3_600_000)} h. Resume to try again.` }, now, token);
+        return;
+      }
+      if (tries >= this.limits.retries) {
+        this.retries.delete(row.id);
+        await setFileImportState(db, row.id, { state: 'paused', reason: 'unavailable', message: `Paused: ${message.slice(0, 300)}. It goes on by itself.`,
+          runAfter: now + this.limits.quotaRecheckMs, unavailableSince: since }, now, token);
+        return;
+      }
+      await setFileImportState(db, row.id, { state: 'running', reason: null, message: null, runAfter: now + Math.min(10 * 60_000, 2_000 * 2 ** tries),
+        unavailableSince: since }, now, token);
       return;
     }
     if (tries >= this.limits.retries) {
@@ -424,13 +441,13 @@ export class FileImports {
     if (row.state === 'paused' && row.reason === 'quota' && !(await this.deps.hasRoom(row)))
       throw new Paused('quota', NO_ROOM, this.limits.quotaRecheckMs);
     let account: Awaited<ReturnType<ImportAccounts['open']>>;
-    try { account = await this.deps.accounts.open(row.organizationId, row.projectId, row.principal, row.connectionId); }
+    try { account = await this.bounded(this.deps.accounts.open(row.organizationId, row.projectId, row.principal, row.connectionId)); }
     catch (error) { throw this.judged(error); }
     await this.recheck(row);
-    this.turns.set(row.id, { checked: this.now(), until: this.now() + this.limits.sliceMs });
+    this.turns.set(row.id, { checked: this.now(), until: this.now() + this.limits.sliceMs, steps: 0 });
     // The account's token is judged again as it is read (every few minutes, and after a 401): one no longer the starter's stops it.
     const provider = this.provider(row, async (fresh) => {
-      try { return await account.token(fresh); } catch (error) { throw this.judged(error); }
+      try { return await this.bounded(account.token(fresh)); } catch (error) { throw this.judged(error); }
     });
     if (row.state !== 'running' || row.reason) {
       await setFileImportState(db, row.id, { state: 'running', reason: null, message: null }, this.now(), token);
@@ -442,7 +459,7 @@ export class FileImports {
         await this.between(row);
         const items = await nextImportItems(db, row.id, this.limits.batchFiles);
         const folder = items.length < this.limits.batchFiles ? await nextImportFolder(db, row.id) : undefined;
-        if (folder) { await this.listPage(row, token, provider, folder); continue; }
+        if (folder) { await this.listPage(row, token, provider, folder); this.stepped(row); row = await this.progressed(row, token); continue; }
         if (row.walking) {
           await setFileImportState(db, row.id, { state: 'running', walking: false }, this.now(), token);
           row = { ...row, walking: false };
@@ -450,6 +467,8 @@ export class FileImports {
         if (!items.length) break;
         await this.bringOver(row, provider, items, signal, scratch);
         this.retries.delete(row.id);
+        this.stepped(row);
+        row = await this.progressed(row, token);
       }
       if (signal.aborted || await importItemsLeft(db, row.id)) return;
       // Judged once more before it is said to be done.
@@ -471,15 +490,34 @@ export class FileImports {
     }
   }
 
-  /** This run's clock: when it was last judged, and when its turn ends. */
-  private readonly turns = new Map<string, { checked: number; until: number }>();
+  /** A step done: an import that had been unavailable is so no longer (its day starts again next time). */
+  private async progressed(row: FileImportRow, token: string): Promise<FileImportRow> {
+    if (row.unavailableSince === undefined) return row;
+    await setFileImportState(this.deps.store.db, row.id, { state: 'running', unavailableSince: null }, this.now(), token);
+    const { unavailableSince: _gone, ...rest } = row;
+    return rest;
+  }
+
+  /** This run's clock: when it was last judged, when its turn ends, and the steps done in it. */
+  private readonly turns = new Map<string, { checked: number; until: number; steps: number }>();
+  private stepped(row: FileImportRow): void { const turn = this.turns.get(row.id); if (turn) turn.steps++; }
 
   /** Between steps (a page, a batch, a big file's part): judged again every `recheckMs`; its turn given up once its slice is spent. */
   private async between(row: FileImportRow): Promise<void> {
     const turn = this.turns.get(row.id);
     if (!turn) return;
     if (this.now() - turn.checked >= this.limits.recheckMs) { await this.recheck(row); turn.checked = this.now(); }
-    if (this.now() >= turn.until) throw new Yield();
+    // A turn does at least one step (a slice shorter than opening the account must not leave it going round doing none).
+    if (turn.steps > 0 && this.now() >= turn.until) throw new Yield();
+  }
+
+  /** A call to the account that does not answer in `accountMs` is given up (tried again later), never left holding the run. */
+  private async bounded<T>(call: Promise<T>): Promise<T> {
+    let timer: NodeJS.Timeout | undefined;
+    const late = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => reject(new Transient(`The account did not answer in ${this.limits.accountMs / 1000} s`)), this.limits.accountMs);
+    });
+    try { return await Promise.race([call, late]); } finally { clearTimeout(timer); }
   }
 
   /** An account refusal as the import takes it: one to sign in again pauses it (it goes on by itself once it works); any other stops it. */
@@ -759,7 +797,7 @@ export class FileImports {
       }
       if (signal.aborted) return;
       if (upload.received === offset) { if (++stalls >= 3) throw new ProviderError(`${PROVIDER_NAMES[row.provider]} stopped sending this file.`, 502); }
-      else stalls = 0;
+      else { stalls = 0; this.stepped(row); }
     }
     let done: Awaited<ReturnType<ResumableUploads['complete']>>;
     try { done = await uploads.complete(upload.id, principal, row.projectId); }

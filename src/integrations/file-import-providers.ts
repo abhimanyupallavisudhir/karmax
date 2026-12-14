@@ -336,9 +336,10 @@ class GoogleDrive extends Client implements SourceProvider {
       const modified = parseTime(file.modifiedTime);
       if (mime === GOOGLE_FOLDER) { entries.push({ id: inDrive(id, drive ?? (file.driveId as string | undefined)), name, kind: 'folder', revision: '', ...(modified !== undefined ? { modified } : {}) }); continue; }
       const exported = GOOGLE_EXPORTS[mime];
-      const version = file.version !== undefined ? `v${String(file.version)}` : '';
       if (exported) {
-        entries.push({ id, name: exportedName(name, exported.extension), kind: 'file', revision: version || String(file.modifiedTime ?? ''),
+        // A Google document's content changes its modifiedTime; its `version` also moves on a sharing or metadata change (which needs no export again).
+        const revision = file.modifiedTime ? `mtime:${String(file.modifiedTime)}` : file.version !== undefined ? `v${String(file.version)}` : '';
+        entries.push({ id, name: exportedName(name, exported.extension), kind: 'file', revision,
           export: exported, ...(modified !== undefined ? { modified } : {}) });
         continue;
       }
@@ -413,7 +414,7 @@ class GoogleDrive extends Client implements SourceProvider {
 
   /** The file is still at the revision listed (else: it changed while being imported). */
   private async pinned(entry: Pick<SourceEntry, 'id' | 'revision'>): Promise<void> {
-    const response = await this.request(this.url(`files/${encodeURIComponent(entry.id)}`, { fields: 'headRevisionId,md5Checksum,version', supportsAllDrives: 'true' }));
+    const response = await this.request(this.url(`files/${encodeURIComponent(entry.id)}`, { fields: 'headRevisionId,md5Checksum,size,modifiedTime', supportsAllDrives: 'true' }));
     const now = binaryRevision(await response.json() as Record<string, unknown>);
     if (now !== entry.revision) throw new ProviderError(CHANGED_WHILE, 409);
   }
@@ -421,11 +422,13 @@ class GoogleDrive extends Client implements SourceProvider {
 
 const CHANGED_WHILE = 'It changed while being imported: import it again.';
 
-/** A Drive file's revision as imports record it: its head revision and MD5 (`head:<id>/md5:<hex>`), else its version. */
+/** A Drive file's revision as imports record it: its head revision and MD5 (`head:<id>/md5:<hex>`; any edit makes a new head
+ *  revision), else its size and modified time (not its `version`: that moves on a sharing or metadata change too). */
 function binaryRevision(file: Record<string, unknown>): string {
   const head = file.headRevisionId ? `head:${String(file.headRevisionId)}` : '';
   const md5 = typeof file.md5Checksum === 'string' && /^[0-9a-f]{32}$/.test(file.md5Checksum) ? `/md5:${file.md5Checksum}` : '';
-  return head || md5 ? `${head}${md5}` : file.version !== undefined ? `v${String(file.version)}` : '';
+  if (head || md5) return `${head}${md5}`;
+  return file.modifiedTime ? `size:${String(file.size ?? '')}/mtime:${String(file.modifiedTime)}` : '';
 }
 
 /** The hosts each provider serves files from, over HTTPS (a download or export is followed only there). */

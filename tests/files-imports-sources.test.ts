@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import crypto from 'node:crypto';
 import pg from 'pg';
+import { importBackends, ownDatabase } from './helpers/own-database.js';
 import { capsOf, projectFilesFixture } from './helpers/project-files-fixture.js';
 import { fakeDropbox, fakeGoogleDrive, type FakeProvider } from './helpers/fake-drive-providers.js';
 import { organizationScope } from '../src/autonomy/vault-keys.js';
@@ -12,6 +12,12 @@ import {
   getFileImport, seenImport, setFileImportState, settleImportItems,
 } from '../src/store/file-imports.js';
 import { Store } from '../src/store/db.js';
+import { ConnectionError, ServiceConnections, type ConnectionBackend } from '../src/integrations/service-connections.js';
+import { CredentialBroker } from '../src/autonomy/broker.js';
+import { Vault } from '../src/autonomy/vault.js';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
 // Imports from Google Drive and Dropbox (wiki features/project-files §
 // Imports): the accounts they read (a person's own app connection, its token
@@ -22,24 +28,8 @@ import { Store } from '../src/store/db.js';
 const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 
-const backends = [{ name: 'SQLite', url: ':memory:' },
-  ...(process.env.KARMAX_TEST_POSTGRES_URL ? [{ name: 'PostgreSQL', url: process.env.KARMAX_TEST_POSTGRES_URL }] : [])];
-
-/** A database of the test's own: a fresh PostgreSQL schema, dropped after the test (runs never see each other's rows). */
-async function own(url: string): Promise<string> {
-  if (url === ':memory:') return url;
-  const schema = `karmax_test_${crypto.randomBytes(6).toString('hex')}`;
-  const admin = async (sql: string) => {
-    const client = new pg.Client({ connectionString: url });
-    await client.connect();
-    try { await client.query(sql); } finally { await client.end(); }
-  };
-  await admin(`CREATE SCHEMA ${schema}`);
-  cleanups.unshift(() => admin(`DROP SCHEMA ${schema} CASCADE`));
-  const scoped = new URL(url);
-  scoped.searchParams.set('options', `-c search_path=${schema}`);
-  return scoped.toString();
-}
+const backends = importBackends;
+const own = (url: string) => ownDatabase(url, cleanups);
 
 async function until(check: () => Promise<boolean>, ms = 60_000): Promise<void> {
   const deadline = Date.now() + ms;
@@ -102,6 +92,33 @@ describe('an import reads a person’s own connected account, through its OAuth 
     expect((await call(bob, 'GET', '/accounts')).body.accounts).toEqual([]);
     expect((await call(bob, 'POST', '', { connection: 'conn_proj', source: 'f-1', to: 'site/data/raw' })).status).toBe(403);
   }, 120_000);
+});
+
+describe('the connection service, as an import asks it for a token', () => {
+  it('a Composio that never answers is given up after its own timeout (never holding an import’s run)', async () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'import-token-timeout-'));
+    cleanups.push(() => fs.rmSync(home, { recursive: true, force: true }));
+    const store = await Store.create(':memory:');
+    cleanups.push(() => store.close());
+    const org = (await store.createOrganization({ name: 'Team', ownerUserId: 'alice' })).id;
+    const project = (await store.createProject('Project', {}, org)).id;
+    let asked = 0;
+    const backend = { catalog: async () => [], authorize: async () => ({ id: 'ca_1', url: 'https://x' }), active: async () => true,
+      session: async () => 's', tools: async () => [], execute: async () => ({}), disconnect: async () => {},
+      accessToken: () => { asked++; return new Promise<string>(() => {}); } } as ConnectionBackend;
+    const service = new ServiceConnections(store, new CredentialBroker(new Vault(path.join(home, 'vault'))), () => backend);
+    await service.configure('project-key');
+    const now = Date.now();
+    await store.kvSet('service-connection:conn_c', JSON.stringify({ id: 'conn_c', organizationId: org, ownerId: 'alice', toolkit: 'googledrive', accountId: 'ca_1',
+      label: 'Google Drive', projectIds: [project], status: 'active', createdAt: now, updatedAt: now, revision: 'r1' }));
+    service.builtinTokenTimeoutMs = 200;
+    const started = Date.now();
+    const error = await service.builtinToken(org, 'conn_c', { userId: 'alice', projectId: project }).catch((e: unknown) => e);
+    expect(Date.now() - started).toBeLessThan(5_000);
+    expect(asked).toBe(1);
+    expect(error).toBeInstanceOf(ConnectionError);
+    expect(error).toMatchObject({ status: 504, message: 'The connection service did not answer in 0.2 s' });
+  }, 30_000);
 });
 
 describe('provider clients', () => {
@@ -274,6 +291,66 @@ describe.each(backends)('the imports’ tables ($name)', ({ url }) => {
     await releaseFileImportClaim(db, 'a1', a1.claimToken!);
     expect((await claimFileImport(db, 3_000, 60_000))!.id).toBe('b2');
     expect((await claimFileImport(db, 3_001, 60_000))!.id).toBe('a1');
+    // An organization's finished imports count as its turns too: org-c, whose import just ended, waits behind org-d, whose turn was earlier.
+    await add('d1', 'org-d', 900); await add('c1', 'org-c', 950);
+    const d1 = (await claimFileImport(db, 3_500, 60_000, ['a1', 'a2', 'a3', 'b1', 'b2', 'c1']))!;
+    expect(d1.id).toBe('d1');
+    await setFileImportState(db, 'd1', { state: 'running', runAfter: 4_000 }, 4_000, d1.claimToken);
+    await releaseFileImportClaim(db, 'd1', d1.claimToken!);
+    const c1 = (await claimFileImport(db, 4_000, 60_000, ['a1', 'a2', 'a3', 'b1', 'b2', 'd1']))!;
+    expect(c1.id).toBe('c1');
+    await setFileImportState(db, 'c1', { state: 'done', finishedAt: 4_100 }, 4_100, c1.claimToken);
+    await add('c2', 'org-c', 4_200);
+    expect((await claimFileImport(db, 5_000, 60_000, ['a1', 'a2', 'a3', 'b1', 'b2']))!.id).toBe('d1');
+  }, 60_000);
+
+  it.skipIf(!url.startsWith('postgres'))('a data resource deleted while an import settles into it: neither order leaves what it put there remembered', async () => {
+    const scoped = await own(url);
+    const store = await Store.create(scoped);
+    cleanups.push(() => store.close());
+    const db = store.db;
+    const attachment = (id: string) => db.prepare(`INSERT INTO resource_attachments (id, organizationId, projectId, name, driver, target, access, isolation, source, credentialHandles, publish, enabled, createdAt, updatedAt)
+      VALUES (?, 'o', 'p', 'Data', 'restic', '"data"', 'rw', 'shared', '{}', '[]', 'manual', 1, 1, 1)`).run(id);
+    const planned = async (id: string, attachmentId: string) => {
+      const row = await insertFileImport(db, { id, organizationId: 'o', projectId: 'p', principal: 'user:alice', actor: 'user:alice', connectionId: 'c',
+        provider: 'google-drive', account: 'Drive', sourceId: 'root', sourceName: 'My Drive', destination: 'My Drive', attachmentId, inside: 'My Drive' }, 1_000);
+      const claimed = (await claimFileImport(db, 2_000, 60_000))!;
+      await recordImportPage(db, id, claimed.claimToken!, (await nextImportFolder(db, id))!,
+        { items: [{ folder: '', name: 'a.txt', kind: 'file', sourceId: 'a', revision: 'r1', size: 1 }], folders: [] }, 3_000);
+      const item = (await nextImportItems(db, id, 1))[0]!;
+      await planImportItems(db, id, [{ seq: item.seq, target: 'My Drive/a.txt', prior: '' }]);
+      await releaseFileImportClaim(db, id, claimed.claimToken!);
+      return { row, item: (await nextImportItems(db, id, 1))[0]! };
+    };
+    const other = new pg.Client({ connectionString: scoped });
+    await other.connect();
+    cleanups.push(() => other.end());
+    const settledYet = (promise: Promise<unknown>) => Promise.race([promise.then(() => true), new Promise((resolve) => setTimeout(() => resolve(false), 400))]);
+
+    // The deletion first: the settling waits for it (FOR KEY SHARE against its row lock), then finds the place gone and remembers nothing.
+    await attachment('att-1');
+    const one = await planned('imp_1', 'att-1');
+    await other.query('BEGIN');
+    await other.query(`SELECT 1 FROM resource_attachments WHERE id = 'att-1' FOR UPDATE`);
+    await other.query(`DELETE FROM file_import_seen WHERE "attachmentId" = 'att-1'`);
+    await other.query(`DELETE FROM resource_attachments WHERE id = 'att-1'`);
+    const settling = settleImportItems(db, one.row, [{ item: one.item, state: 'done', contentId: 'cid' }], 4_000);
+    expect(await settledYet(settling)).toBe(false);
+    await other.query('COMMIT');
+    await settling;
+    expect(await seenImport(db, 'att-1', 'My Drive/a.txt')).toBeUndefined();
+    expect((await getFileImport(db, 'imp_1'))).toMatchObject({ filesDone: 1 });
+
+    // The settling first (held open as it would be): the deletion waits for it, then takes its rows too.
+    await attachment('att-2');
+    await other.query('BEGIN');
+    await other.query(`SELECT 1 FROM resource_attachments WHERE id = 'att-2' FOR KEY SHARE`);
+    await other.query(`INSERT INTO file_import_seen ("attachmentId", "pathHash", path, provider, "sourceId", revision, "contentId", at) VALUES ('att-2', 'h', 'My Drive/a.txt', 'google-drive', 'a', 'r1', 'cid', 1)`);
+    const deleting = store.deleteResourceAttachment('att-2');
+    expect(await settledYet(deleting)).toBe(false);
+    await other.query('COMMIT');
+    expect(await deleting).toMatchObject({ id: 'att-2' });
+    expect(Number((await db.prepare(`SELECT COUNT(*) AS n FROM file_import_seen WHERE attachmentId = 'att-2'`).get() as any).n)).toBe(0);
   }, 60_000);
 
   it('goes back (FILE_IMPORT_DOWN), and forgets what it put in a data resource deleted', async () => {

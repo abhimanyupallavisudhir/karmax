@@ -1068,6 +1068,19 @@ export class ServiceConnections {
    */
   async builtinToken(org: string, id: string, as: { userId: string; projectId: string } | { taskId: string; projectId: string })
     : Promise<{ token: string; account: ServiceConnection }> {
+    // Bounded on its own (a provider's token endpoint or Composio that never answers must not hold an import's run and its lease).
+    let timer: NodeJS.Timeout | undefined;
+    const late = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => reject(new ConnectionError(`The connection service did not answer in ${this.builtinTokenTimeoutMs / 1000} s`, 504)),
+        this.builtinTokenTimeoutMs);
+    });
+    try { return await Promise.race([this.builtinTokenNow(org, id, as), late]); }
+    finally { clearTimeout(timer); }
+  }
+  /** How long `builtinToken` waits for the connection service (tests shorten it). */
+  builtinTokenTimeoutMs = 30_000;
+  private async builtinTokenNow(org: string, id: string, as: { userId: string; projectId: string } | { taskId: string; projectId: string })
+    : Promise<{ token: string; account: ServiceConnection }> {
     let account: ServiceConnection;
     if ('userId' in as) {
       const c = (await this.get(org, id));

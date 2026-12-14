@@ -74,6 +74,10 @@ export interface FakeProvider {
   listedSize: Map<string, number>;
   /** Google only: an MD5 the listing says for a file, other than its bytes' (it was edited, same size, after being listed). */
   listedMd5: Map<string, string>;
+  /** Google only: files listed with no MD5 and no head revision (as Drive lists some), only their size and modified time. */
+  noChecksum: Set<string>;
+  /** Google only: a file's `version` (default 3), which Drive moves on a sharing or metadata change too, its bytes the same. */
+  versions: Map<string, string>;
   /** Folders the account may not list (Google: 403; Dropbox: restricted content). */
   forbidden: Set<string>;
   /** Google only: export links pointing here instead (another site). */
@@ -104,6 +108,13 @@ function md5Of(file: FakeFile): string {
 }
 const headOf = (file: FakeFile) => `h${revisionOf(file).slice(0, 12)}`;
 
+/** Google's modifiedTime: as given; else, for a Google document (its revision) or a file listed with no checksum (its content), one that moves when it does. */
+function modifiedOf(file: FakeFile, derived: boolean): string {
+  if (file.modified) return file.modified;
+  if (!derived) return '2024-03-01T10:00:00.000Z';
+  return new Date(Date.parse('2024-03-01T10:00:00.000Z') + parseInt(revisionOf(file).slice(0, 8), 16) % 1_000_000_000).toISOString();
+}
+
 function revisionOf(file: FakeFile): string {
   return file.revision ?? crypto.createHash('md5').update(file.bytes ?? Buffer.from(`${file.seed}:${file.size}`)).digest('hex');
 }
@@ -115,7 +126,7 @@ async function serve(kind: 'google' | 'dropbox', setup: (provider: FakeProvider)
   let cutDone = false;
   const provider = {
     url: '', token: 'token-1', folders: new Map(), files: new Map(), sharedDrives: [], log: [], sent: 0, bigExports: new Set(),
-    listedSize: new Map(), listedMd5: new Map(), forbidden: new Set(), redirect: new Set(),
+    listedSize: new Map(), listedMd5: new Map(), forbidden: new Set(), redirect: new Set(), noChecksum: new Set(), versions: new Map(),
     release() { held = false; for (const done of releases.splice(0)) done(); },
     add(file: FakeFile) { provider.files.set(file.id, file); return file; },
     folder(folder: FakeFolder) { provider.folders.set(folder.id, folder); return folder; },
@@ -195,8 +206,10 @@ async function serve(kind: 'google' | 'dropbox', setup: (provider: FakeProvider)
           ...[...provider.folders.values()].filter((f) => f.parent === parent).map((f) => ({ id: f.id, name: f.name, mimeType: 'application/vnd.google-apps.folder' })),
           ...(foldersOnly ? [] : [...provider.files.values()].filter((f) => f.parent === parent).map((f) => {
             const native = f.mime?.startsWith('application/vnd.google-apps.');
-            return { id: f.id, name: f.name, mimeType: f.mime ?? 'application/octet-stream', modifiedTime: f.modified ?? '2024-03-01T10:00:00.000Z',
-              ...(native ? { version: f.revision ?? '7' } : { size: String(provider.listedSize.get(f.id) ?? contentOf(f).size), md5Checksum: provider.listedMd5.get(f.id) ?? md5Of(f), headRevisionId: headOf(f), version: '3' }) };
+            const bare = provider.noChecksum.has(f.id);
+            return { id: f.id, name: f.name, mimeType: f.mime ?? 'application/octet-stream', modifiedTime: modifiedOf(f, !!(native && f.revision) || bare),
+              ...(native ? { version: f.revision ?? '7' } : { size: String(provider.listedSize.get(f.id) ?? contentOf(f).size), version: provider.versions.get(f.id) ?? '3',
+                ...(bare ? {} : { md5Checksum: provider.listedMd5.get(f.id) ?? md5Of(f), headRevisionId: headOf(f) }) }) };
           })),
         ];
         return send(200, page(listed, url.searchParams.get('pageToken'), Math.min(1000, Number(url.searchParams.get('pageSize') ?? 100)), 'files'));
@@ -227,7 +240,8 @@ async function serve(kind: 'google' | 'dropbox', setup: (provider: FakeProvider)
           return stream(file, req.headers.range as string | undefined);
         }
         if (/headRevisionId/.test(url.searchParams.get('fields') ?? '') && !file.mime?.startsWith('application/vnd.google-apps.'))
-          return send(200, { headRevisionId: headOf(file), md5Checksum: md5Of(file), version: '3' });
+          return send(200, { size: String(contentOf(file).size), modifiedTime: modifiedOf(file, provider.noChecksum.has(id)), version: provider.versions.get(id) ?? '3',
+            ...(provider.noChecksum.has(id) ? {} : { headRevisionId: headOf(file), md5Checksum: md5Of(file) }) });
         if (url.searchParams.get('fields') === 'exportLinks')
           return send(200, { exportLinks: { 'application/vnd.openxmlformats-officedocument.wordprocessingml.document': `${provider.exportLinkTo ?? `${provider.url}/export-link`}/${id}?mime=docx` } });
         return send(200, { id, name: file.name, mimeType: file.mime ?? 'application/octet-stream' });
