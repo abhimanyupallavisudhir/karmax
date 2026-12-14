@@ -119,7 +119,7 @@ import { FilesSearch } from '../platform/files-search.js';
 import { FilesRead, FilesReadError, filesReadQuery, type FilesReadQuery } from '../platform/files-read.js';
 import { parseProjectFileRefs, ProjectFileRefsError, type ProjectFileRef } from '../domain/project-file-ref.js';
 import { CONTENT_INDEXING } from '../domain/file-search.js';
-import { FilesActivity, type FilesAccess, type FilesCaller } from '../platform/files-activity.js';
+import { FilesActivity, SyncCursorError, type FilesAccess, type FilesCaller } from '../platform/files-activity.js';
 import { Derivations, type DerivedVariant } from '../platform/derivations.js';
 import { FilesVersions } from '../platform/files-versions.js';
 import { activityActor } from '../domain/file-activity.js';
@@ -580,6 +580,7 @@ export function routeCapability(method: string, p: string, url?: URL): KnownCapa
   if (/^\/api\/projects\/[^/]+\/workspace$/.test(p) || /^\/api\/projects\/[^/]+\/git-credential$/.test(p)) return 'repository:read';
   // The Files page: data under it also needs project:settings:read, checked there.
   if (/^\/api\/projects\/[^/]+\/files(?:\/raw|\/read|\/views|\/manifest)?$/.test(p)) return 'repository:read';
+  if (/^\/api\/projects\/[^/]+\/files\/sync$/.test(p)) return 'repository:read';
   // The apps' offline files (wiki features/offline-files): each pin's project is authorized in the handler.
   if (p === '/api/offline-files/check' && method === 'POST') return 'none';
   // Changing Files: who may write where (a task's world, a branch) is decided there.
@@ -7098,6 +7099,24 @@ export class Gateway {
         // Whether Automate… is offered: an automation is a task of the project, so it takes task:create there.
         const mayAutomate = (await this.authz.check(session.apiToken, 'task:create', { projectId })).ok;
         return this.json(res, 200, { automations, mayAutomate });
+      }
+      // The activity log read forward from a cursor, with the project's places: what sync clients apply (wiki planned/files-drive P4-2).
+      const filesSync = p.match(/^\/api\/projects\/([^/]+)\/files\/sync$/);
+      if (filesSync) {
+        if (method !== 'GET') return this.json(res, 405, { error: 'GET /api/projects/:id/files/sync?cursor=&limit=' });
+        const projectId = filesSync[1]!;
+        if (!(await store.getProject(projectId))) return this.json(res, 404, { error: 'project not found' });
+        const limit = url.searchParams.has('limit') ? Number(url.searchParams.get('limit')) : undefined;
+        if (limit !== undefined && !(Number.isInteger(limit) && limit >= 1 && limit <= 5_000)) return this.json(res, 400, { error: 'limit must be a whole number from 1 to 5000' });
+        try {
+          res.setHeader('cache-control', 'private, no-store');
+          return this.json(res, 200, await this.filesActivity().syncFeed(this.filesCaller(session, callerIdentity, req), projectId,
+            { ...(url.searchParams.has('cursor') ? { cursor: url.searchParams.get('cursor')! } : {}), ...(limit !== undefined ? { limit } : {}) }));
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          if (error instanceof SyncCursorError) return this.json(res, error.expired ? 410 : 400, { error: message, ...(error.expired ? { code: 'cursor_expired' } : {}) });
+          return this.json(res, error instanceof FileNotFoundError ? 404 : 502, { error: message });
+        }
       }
       // Files' activity, opened files, Recent and bookmarks (wiki planned/files-drive D2, D7, D8; features/project-files).
       const filesLog = p.match(/^\/api\/(projects|organizations)\/([^/]+)\/files\/(activity|opens|recent)$/);

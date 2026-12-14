@@ -1,7 +1,7 @@
 import type { Store } from '../store/db.js';
 import {
   FILE_BOOKMARKS_PER_PROJECT_MAX, addFileBookmark, fileBookmark, fileBookmarks, fileHistory, projectActivity, recentFiles, recentKey,
-  recordOpen, removeFileBookmark, type FileBookmarkRow, type RecentCursor,
+  recordOpen, removeFileBookmark, type FeedCursor, type FileBookmarkRow, type RecentCursor,
 } from '../store/file-activity.js';
 import { activityActor, type FileActivityRow, type FileActivityVia } from '../domain/file-activity.js';
 import { FileAccessError, FileNotFoundError, placeOf, splitPath, type DataPlace, type ProjectFiles, type WritePlaces } from '../world/project-files.js';
@@ -88,6 +88,52 @@ export interface FileBookmarkView {
   mine?: true;
   /** Its size, for a file still there (data and Git both say it cheaply). */
   size?: number;
+}
+
+/** A place of the project as a sync client sees it. */
+export interface SyncPlace {
+  place: string;
+  /** Its Files path ('' = the project's top level). */
+  path: string;
+  kind: 'data' | 'repository' | 'wiki';
+  /** Data: one folder of files, or one file. */
+  shape?: 'directory' | 'file';
+  /** A repository's branch Files shows. */
+  branch?: string;
+  /** Data: its current version; `logged` whether the log holds its rows. */
+  version?: string;
+  logged?: boolean;
+  /** May the caller change files there? */
+  writable: boolean;
+}
+
+/** One row of the log, by Files path. */
+export interface SyncChange {
+  place: string;
+  path: string;
+  op: FileActivityRow['op'];
+  fromPath?: string;
+  kind: FileActivityRow['kind'];
+  version: string;
+  contentId?: string;
+  size?: number;
+  at: number;
+  actor: string;
+  via: FileActivityVia;
+}
+
+export interface SyncFeed { cursor: string; more: boolean; places: SyncPlace[]; changes: SyncChange[] }
+
+/** A cursor this server did not give (400), or one past its log (`expired`: 410, list again). */
+export class SyncCursorError extends Error {
+  constructor(message: string, readonly expired = false) { super(message); }
+}
+
+/** `<seq>` or `<seq>.<row id>`: opaque to clients. */
+export function formatFeedCursor(cursor: FeedCursor): string { return cursor.id ? `${cursor.seq}.${cursor.id}` : String(cursor.seq); }
+export function parseFeedCursor(text: string): FeedCursor | undefined {
+  const match = /^(\d{1,15})(?:\.(fa_[0-9a-f]{8,64}))?$/.exec(text);
+  return match ? { seq: Number(match[1]), ...(match[2] ? { id: match[2] } : {}) } : undefined;
 }
 
 const LAYOUT_MS = 5_000;
@@ -240,6 +286,56 @@ export class FilesActivity {
     if (to) return { ...plain, place, ...(row.op === 'move' ? { op: 'add' as const } : {}), filesPath: this.filesPath(info, row.path) };
     if (from) return { ...plain, place, op: 'delete', path: row.fromPath!, filesPath: this.filesPath(info, row.fromPath!) };
     return undefined;
+  }
+
+  // ── the log read forward, for sync clients ────────────────────────────────
+
+  /**
+   * The project's places and the log after `cursor`, oldest first (wiki
+   * planned/files-drive § Phase 4 design, P4-2: a sync client applies these
+   * instead of re-listing). No cursor: where the log stands now, to start
+   * from after a listing. Rows of places the caller may not read are left out
+   * (the cursor still passes them); someone holding only shares gets nothing
+   * here (sync follows a whole project). `logged`: the data's current version
+   * has rows in the log; false means it was made without them (a save the log
+   * could not name), and a client re-lists that place.
+   */
+  async syncFeed(caller: FilesCaller, projectId: string, options: { cursor?: string; limit?: number }): Promise<SyncFeed> {
+    const access = await caller.access(projectId);
+    if (!access.read || access.roots) throw new FileNotFoundError('Nothing here');
+    let cursor: FeedCursor | undefined;
+    if (options.cursor !== undefined && options.cursor !== '') {
+      cursor = parseFeedCursor(options.cursor);
+      if (!cursor) throw new SyncCursorError('cursor is not one this server gave');
+    }
+    const head = await this.deps.store.fileActivityHead();
+    if (cursor && cursor.seq > head) throw new SyncCursorError('This server’s log does not reach that cursor (restored from a backup?): list again and start from a new cursor.', true);
+    const layout = await this.layout(projectId);
+    const places: SyncPlace[] = [];
+    for (const mount of layout.mounts) {
+      const info = dataInfo(mount);
+      if (!(await this.readable(caller, projectId, info))) continue;
+      const version = (await this.deps.store.getResourceAttachment(mount.id))?.currentRevisionId ?? undefined;
+      places.push({ place: mount.id, path: mount.segments.join('/'), kind: 'data', shape: mount.shape, writable: await caller.mayWrite(projectId, info),
+        ...(version ? { version, logged: (await this.deps.store.fileActivityLogged(projectId, mount.id, [version])).has(version) } : {}) });
+    }
+    for (const checkout of layout.checkouts) {
+      const info: PlaceInfo = { kind: 'repository', place: checkout.name, segments: checkout.segments, branch: checkout.branch, role: checkout.role };
+      if (!(await this.readable(caller, projectId, info))) continue;
+      places.push({ place: checkout.name, path: checkout.segments.join('/'), kind: checkout.role === 'project-wiki' ? 'wiki' : 'repository',
+        branch: checkout.branch, writable: await caller.mayWrite(projectId, info) });
+    }
+    if (!cursor) return { cursor: formatFeedCursor({ seq: head }), more: false, places, changes: [] };
+    const page = await this.deps.store.fileActivityFeed(projectId, cursor, Math.max(1, Math.min(5_000, Math.floor(options.limit ?? 1_000))));
+    const changes: SyncChange[] = [];
+    for (const row of page.rows) {
+      const view = await this.shownRow(caller, projectId, await this.placeInfo(projectId, row.place), row);
+      if (!view) continue;
+      changes.push({ place: row.place, path: view.filesPath, op: view.op, kind: view.kind, version: view.version, at: view.at, actor: view.actor, via: view.via,
+        ...(view.fromFilesPath !== undefined ? { fromPath: view.fromFilesPath } : {}), ...(view.contentId !== undefined ? { contentId: view.contentId } : {}),
+        ...(view.size !== undefined ? { size: view.size } : {}) });
+    }
+    return { cursor: formatFeedCursor(page.next), more: page.more, places, changes };
   }
 
   // ── opened files and Recent ────────────────────────────────────────────────

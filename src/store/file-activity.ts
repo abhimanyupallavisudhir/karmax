@@ -27,8 +27,15 @@ export const FILE_ACTIVITY_TABLES = `
   CREATE TABLE IF NOT EXISTS file_activity (
     id TEXT PRIMARY KEY, projectId TEXT NOT NULL, place TEXT NOT NULL, path TEXT NOT NULL, pathHash TEXT NOT NULL,
     op TEXT NOT NULL, fromPath TEXT, kind TEXT NOT NULL, version TEXT NOT NULL, previousVersion TEXT,
-    contentId TEXT, size INTEGER, at INTEGER NOT NULL, actor TEXT NOT NULL, via TEXT NOT NULL
+    contentId TEXT, size INTEGER, at INTEGER NOT NULL, actor TEXT NOT NULL, via TEXT NOT NULL, seq INTEGER
   );
+  -- One row per logged version (or commit): its seq orders the log as it was committed, for readers going forward from a
+  -- cursor (sync clients, planned/files-drive P4-2). Handed out as events' are (karmax_seq on PostgreSQL: Store.fileActivityFeed
+  -- reads only below the watermark, so a version still committing is never passed).
+  CREATE TABLE IF NOT EXISTS file_activity_batches (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT, projectId TEXT NOT NULL, place TEXT NOT NULL, version TEXT NOT NULL, at INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_file_activity_batches_version ON file_activity_batches(projectId, place, version);
   CREATE INDEX IF NOT EXISTS idx_file_activity_file ON file_activity(projectId, place, pathHash, at);
   CREATE INDEX IF NOT EXISTS idx_file_activity_actor ON file_activity(actor, at);
   -- Trash (C1) pages newest first by (at, id): one moment can hold thousands of deletions. Replaces (projectId, op, at),
@@ -50,6 +57,9 @@ export const FILE_ACTIVITY_TABLES = `
 
 /** The migration's way back: everything {@link FILE_ACTIVITY_TABLES} made, dropped. */
 export const FILE_ACTIVITY_DOWN = `
+  DROP INDEX IF EXISTS idx_file_activity_seq;
+  DROP INDEX IF EXISTS idx_file_activity_batches_version;
+  DROP TABLE IF EXISTS file_activity_batches;
   DROP INDEX IF EXISTS idx_file_activity_file;
   DROP INDEX IF EXISTS idx_file_activity_actor;
   DROP INDEX IF EXISTS idx_file_activity_op;
@@ -61,7 +71,50 @@ export const FILE_ACTIVITY_DOWN = `
   DROP TABLE IF EXISTS file_bookmarks;
 `;
 
-export const FILE_ACTIVITY_TABLE_NAMES = ['file_activity', 'file_opens', 'file_bookmarks'] as const;
+export const FILE_ACTIVITY_TABLE_NAMES = ['file_activity', 'file_opens', 'file_bookmarks', 'file_activity_batches'] as const;
+
+/**
+ * Up: the tables, and `seq` on a log made before it (B2's), with its index.
+ * Rows logged before have none: a sync client starts from a listing, never
+ * from them. Down: FILE_ACTIVITY_DOWN.
+ */
+export async function migrateFileActivity(db: SqlDatabase): Promise<void> {
+  await db.exec(FILE_ACTIVITY_TABLES);
+  const columns = await db.prepare('PRAGMA table_info(file_activity)').all() as Array<{ name: string }>;
+  if (!columns.some((column) => column.name.toLowerCase() === 'seq')) await db.exec('ALTER TABLE file_activity ADD COLUMN seq INTEGER');
+  await db.exec('CREATE INDEX IF NOT EXISTS idx_file_activity_seq ON file_activity(projectId, seq, id)');
+}
+
+/** Where a forward read of the log stands: after the row (`seq`, `id`); no `id` = after all of `seq`. */
+export interface FeedCursor { seq: number; id?: string }
+
+/** The log's rows after `cursor`, oldest first (a version's rows by id), at most `limit`, none past `final` (the seq
+ * watermark: every seq at or below it is committed). `next`: where the next read starts; `more`: rows may remain. */
+export async function activityFeed(db: SqlDatabase, projectId: string, cursor: FeedCursor, limit: number, final: number)
+  : Promise<{ rows: Array<FileActivityRow & { seq: number }>; next: FeedCursor; more: boolean }> {
+  const bound = Math.max(1, Math.min(5_000, Math.floor(limit)));
+  const after = cursor.id === undefined ? 'seq > ?' : '(seq, id) > (?, ?)';
+  const rows = (await db.prepare(`SELECT * FROM file_activity WHERE projectId = ? AND ${after} AND seq <= ? ORDER BY seq, id LIMIT ?`)
+    .all(projectId, cursor.seq, ...(cursor.id === undefined ? [] : [cursor.id]), final, bound) as Row[]).map((row) => ({ ...activityFromRow(row), seq: Number(row.seq) }));
+  if (rows.length === bound) return { rows, next: { seq: rows.at(-1)!.seq, id: rows.at(-1)!.id }, more: true };
+  // Caught up: every row at or below `final` is read, so the cursor moves to the newest committed batch (of any project).
+  const head = Math.max(await activityHead(db, final), rows.at(-1)?.seq ?? 0);
+  return { rows, next: head > cursor.seq || (head === cursor.seq && cursor.id !== undefined) ? { seq: head } : cursor, more: false };
+}
+
+/** The newest batch at or below `final` (0: none yet). */
+export async function activityHead(db: SqlDatabase, final: number): Promise<number> {
+  const row = await db.prepare('SELECT MAX(seq) AS seq FROM file_activity_batches WHERE seq <= ?').get(final) as { seq: number | null } | undefined;
+  return Number(row?.seq ?? 0);
+}
+
+/** Which of `versions` of a place the log holds (a version made without rows: a client re-lists that place). */
+export async function loggedVersions(db: SqlDatabase, projectId: string, place: string, versions: readonly string[]): Promise<Set<string>> {
+  if (!versions.length) return new Set();
+  const rows = await db.prepare(`SELECT DISTINCT version FROM file_activity_batches WHERE projectId = ? AND place = ? AND version IN (${versions.map(() => '?').join(', ')})`)
+    .all(projectId, place, ...versions) as Array<{ version: string }>;
+  return new Set(rows.map((row) => String(row.version)));
+}
 
 /** Each person's opened files kept for Recent. */
 export const OPENS_PER_PERSON = 500;
@@ -100,7 +153,7 @@ export interface ActivityBatch {
   changes: ReadonlyArray<{ path: string; op: FileActivityOp; fromPath?: string; kind?: FileActivityKind; contentId?: string; size?: number }>;
 }
 
-const INSERT_COLUMNS = '(id, projectId, place, path, pathHash, op, fromPath, kind, version, previousVersion, contentId, size, at, actor, via)';
+const INSERT_COLUMNS = '(id, projectId, place, path, pathHash, op, fromPath, kind, version, previousVersion, contentId, size, at, actor, via, seq)';
 const CHUNK = 500;
 
 /** Record a batch's rows; a row recorded already (same place, version and path) is left as it is. Returns how many were new. */
@@ -108,6 +161,9 @@ export async function insertFileActivity(db: SqlDatabase, batch: ActivityBatch):
   // One transaction with the name index (the caller's, when it has one: a version's rows commit with it).
   return db.transaction(async () => {
     let written = 0;
+    // The batch's place in the log's order (activityFeed).
+    const { seq } = await db.prepare('INSERT INTO file_activity_batches (projectId, place, version, at) VALUES (?, ?, ?, ?) RETURNING seq')
+      .get(batch.projectId, batch.place, batch.version, batch.at) as { seq: number };
     for (let at = 0; at < batch.changes.length; at += CHUNK) {
       const slice = batch.changes.slice(at, at + CHUNK);
       const params: unknown[] = [];
@@ -116,9 +172,9 @@ export async function insertFileActivity(db: SqlDatabase, batch: ActivityBatch):
           pathHash(change.path), change.op, change.fromPath ?? null, change.kind ?? 'file', batch.version, batch.previousVersion ?? null,
           // A deletion keeps what was deleted's size (Trash shows it), never a content id: nothing is there now.
           change.op === 'delete' ? null : change.contentId ?? null, change.size ?? null,
-          batch.at, batch.actor, batch.via);
+          batch.at, batch.actor, batch.via, Number(seq));
       }
-      const values = slice.map(() => '(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').join(', ');
+      const values = slice.map(() => '(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').join(', ');
       const result = await db.prepare(`INSERT INTO file_activity ${INSERT_COLUMNS} VALUES ${values} ON CONFLICT (id) DO NOTHING`).run(...params);
       written += Number(result.changes ?? 0);
     }

@@ -103,4 +103,73 @@ describe.each(backends)('Files for sync clients ($name)', ({ store }) => {
     const stale = await f.change({ via: 'sync', changes: [{ op: 'write', path: 'site/data/raw/pages/a.txt', text: 'late\n', expect: before }] });
     expect(stale.status).toBe(409);
   });
+
+  it('reads the log forward from a cursor: Files paths, moves, the places and whether each may be written', async () => {
+    const f = await fixture(store);
+    const sync = async (query: string, token = f.maintainer) => {
+      const response = await fetch(`${f.server.url}/api/projects/${f.project.id}/files/sync${query}`, { headers: { authorization: `Bearer ${token}` } });
+      return { status: response.status, body: await response.json() as any };
+    };
+    // No cursor: where the log stands, and the places.
+    const start = (await sync('')).body;
+    expect(start.changes).toEqual([]);
+    expect(typeof start.cursor).toBe('string');
+    const data = start.places.find((place: any) => place.kind === 'data');
+    expect(data).toMatchObject({ place: f.data.id, path: 'site/data/raw', shape: 'directory', writable: true });
+    expect(start.places).toEqual(expect.arrayContaining([expect.objectContaining({ place: 'site', path: 'site', kind: 'repository', branch: 'main' }),
+      expect.objectContaining({ kind: 'wiki' })]));
+
+    expect((await f.change({ via: 'sync', changes: [{ op: 'write', path: 'site/data/raw/pages/c.txt', text: 'c\n' }] })).status).toBe(200);
+    expect((await f.change({ changes: [{ op: 'move', from: 'site/data/raw/pages/c.txt', to: 'site/data/raw/moved/c.txt' }] })).status).toBe(200);
+    expect((await f.change({ changes: [{ op: 'delete', path: 'site/data/raw/big.bin' }] })).status).toBe(200);
+
+    // Everything since, in the order it was committed, by Files path.
+    const after = (await sync(`?cursor=${encodeURIComponent(start.cursor)}`)).body;
+    const files = after.changes.filter((row: any) => row.kind === 'file');
+    expect(files.map((row: any) => [row.op, row.path, row.fromPath])).toEqual([
+      ['add', 'site/data/raw/pages/c.txt', undefined], ['move', 'site/data/raw/moved/c.txt', 'site/data/raw/pages/c.txt'], ['delete', 'site/data/raw/big.bin', undefined]]);
+    expect(files[0]).toMatchObject({ place: f.data.id, via: 'sync', actor: 'user:alice', size: 2 });
+    expect(files[1].contentId).toBe(await f.version('site/data/raw/moved/c.txt'));
+    expect(after.more).toBe(false);
+    // The data's current version is the one the log ended on: nothing to re-list.
+    expect(after.places.find((place: any) => place.kind === 'data')).toMatchObject({ version: (await f.store.getResourceAttachment(f.data.id))!.currentRevisionId, logged: true });
+    // Nothing new: none, and the same cursor.
+    const again = (await sync(`?cursor=${encodeURIComponent(after.cursor)}`)).body;
+    expect(again.changes).toEqual([]);
+    expect(again.cursor).toBe(after.cursor);
+    // In pages of one: the same rows.
+    const paged: string[] = [];
+    let cursor = start.cursor;
+    for (let n = 0; n < 20; n++) {
+      const page = (await sync(`?cursor=${encodeURIComponent(cursor)}&limit=1`)).body;
+      paged.push(...page.changes.map((row: any) => `${row.op} ${row.path}`));
+      cursor = page.cursor;
+      if (!page.more) break;
+    }
+    expect(paged).toEqual(after.changes.map((row: any) => `${row.op} ${row.path}`));
+
+    // A viewer reads it all and may write nothing.
+    const viewer = (await sync(`?cursor=${encodeURIComponent(start.cursor)}`, f.viewer)).body;
+    expect(viewer.changes).toEqual(after.changes);
+    expect(viewer.places.every((place: any) => place.writable === false)).toBe(true);
+    // Someone who may not read the data sees neither its place nor its rows.
+    const reader = await f.tokenFor(['repository:read', 'project:read']);
+    const outside = (await sync(`?cursor=${encodeURIComponent(start.cursor)}`, reader)).body;
+    expect(outside.changes).toEqual([]);
+    expect(outside.places.some((place: any) => place.kind === 'data')).toBe(false);
+    expect(outside.places.find((place: any) => place.place === 'site')).toMatchObject({ writable: false });
+    // A cursor it never gave: 400; one past its log: 410 (list again).
+    expect((await sync('?cursor=nonsense')).status).toBe(400);
+    expect(await sync('?cursor=999999999')).toMatchObject({ status: 410, body: { code: 'cursor_expired' } });
+    expect((await sync('?limit=0')).status).toBe(400);
+  });
+
+  it('says when the data has a version the log has no rows for, so a client re-lists it', async () => {
+    const f = await fixture(store);
+    const sync = async () => (await (await fetch(`${f.server.url}/api/projects/${f.project.id}/files/sync`, { headers: { authorization: `Bearer ${f.maintainer}` } })).json() as any);
+    // The fixture's data was imported straight into storage (as a world's save the log could not name).
+    expect((await sync()).places.find((place: any) => place.kind === 'data')).toMatchObject({ logged: false });
+    expect((await f.change({ changes: [{ op: 'write', path: 'site/data/raw/x.txt', text: 'x' }] })).status).toBe(200);
+    expect((await sync()).places.find((place: any) => place.kind === 'data')).toMatchObject({ logged: true });
+  });
 });
