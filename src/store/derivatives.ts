@@ -376,8 +376,19 @@ export async function renewDeriveClaims(db: SqlDatabase, job: Pick<DeriveJob, 'o
  * written; the caller deletes the objects it stored only if no record names them).
  */
 export async function completeDeriveJob(db: SqlDatabase, job: DeriveJob, record: Omit<DerivedRecord, 'organizationId' | 'source' | 'deriver' | 'deriverVersion' | 'createdAt'>,
-  ref: { holder: string; sample: readonly string[] } | undefined, now = Date.now(), text?: { text: string; truncated?: boolean }): Promise<boolean> {
+  ref: { holder: string; sample: readonly string[] } | undefined, now = Date.now(), text?: { text: string; truncated?: boolean },
+  /** An extractor's: whether its text is still wanted, asked inside the transaction under the organization's texts lock (Search inside files may have changed while it ran). */
+  wanted?: () => Promise<boolean>): Promise<boolean> {
   return db.transaction(async () => {
+    if (wanted) {
+      await db.lock(textsLock(job.organizationId));
+      // Turned off meanwhile: nothing kept, the job gone as one whose place does not index contents.
+      if (!(await wanted())) {
+        await db.prepare(`DELETE FROM derive_jobs WHERE organizationId = ? AND source = ? AND deriver = ? AND state = 'running' AND claimToken = ?`)
+          .run(job.organizationId, job.source, job.deriver, job.claimToken ?? '');
+        return false;
+      }
+    }
     const result = await db.prepare(`DELETE FROM derive_jobs WHERE organizationId = ? AND source = ? AND deriver = ? AND state = 'running' AND claimToken = ?`)
       .run(job.organizationId, job.source, job.deriver, job.claimToken ?? '');
     if (!Number(result.changes)) return false;
@@ -393,6 +404,9 @@ export async function completeDeriveJob(db: SqlDatabase, job: DeriveJob, record:
     return true;
   });
 }
+
+/** The lock a text's save and *Search inside files* turning off both take: a text is never kept after its organization stopped wanting it. */
+export const textsLock = (organizationId: string) => `file-texts:${organizationId}`;
 
 /** A repository holds this source (its content blobs, sampled). */
 export async function recordDerivedRef(db: SqlDatabase, organizationId: string, source: string, holder: string, sample: readonly string[], now = Date.now()): Promise<void> {

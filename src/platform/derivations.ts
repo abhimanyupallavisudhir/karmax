@@ -12,7 +12,7 @@ import { entryContent, FileNotFoundError, type FileEntry, type FileNode, type Fi
 import type { Converters } from '../world/derive/converters.js';
 import { DERIVER_IMPLEMENTATIONS, type Deriver } from '../world/derive/media.js';
 import type { FilesActivity } from './files-activity.js';
-import { contentIndexing } from './files-search.js';
+import { contentIndexing, textWanted } from './files-search.js';
 import { TEXT_FILE_MAX } from '../domain/file-search.js';
 
 /**
@@ -226,12 +226,16 @@ export class Derivations {
     return true;
   }
 
-  /** Whether a text extractor's job may run where its bytes were seen (Search inside files), asked once a batch per place. */
+  /**
+   * Whether a text extractor's job may run (Search inside files): where its
+   * bytes were seen (asked once a batch per place), else anywhere else the
+   * organization holds them with contents on (`textWanted`, per source).
+   */
   private contentsAllowed(job: DeriveJob, known: Map<string, Promise<boolean>>): Promise<boolean> {
-    const key = `${job.projectId}\0${job.place}`;
-    let allowed = known.get(key);
-    if (!allowed) known.set(key, allowed = contentIndexing(this.deps.store, job.projectId, job.place).catch(() => false));
-    return allowed;
+    const place = `${job.projectId}\0${job.place}`;
+    let here = known.get(place);
+    if (!here) known.set(place, here = contentIndexing(this.deps.store, job.projectId, job.place).catch(() => false));
+    return here.then((yes) => yes || textWanted(this.deps.store, job).catch(() => false));
   }
 
   /** One job: its file opened by `open`, derived, its objects stored and its record (and text) written; or why not. */
@@ -259,7 +263,9 @@ export class Derivations {
       }
       const ref = holder ? { holder: holder.repository, sample: sample(holder.content) } : job.source.startsWith('g-') ? { holder: gitHolder(job.projectId, job.place), sample: [] } : undefined;
       await completeDeriveJob(this.deps.store.db, job, { objects: output.objects.map((object) => ({ variant: object.variant, bytes: object.data.length, type: object.type })),
-        ...(output.meta ? { meta: output.meta } : {}), bytes }, ref, this.now(), output.text);
+        ...(output.meta ? { meta: output.meta } : {}), bytes }, ref, this.now(), output.text,
+        // Asked again as it is saved: Names only chosen while it ran keeps nothing.
+        implementation.contents ? () => textWanted(this.deps.store, job) : undefined);
       outcome = { ...outcome, ...(output.bytesRead !== undefined ? { bytesRead: output.bytesRead } : {}), bytes: bytes + (output.text?.text.length ?? 0), ok: true };
     } catch (error) {
       if (this.stopping.signal.aborted) {

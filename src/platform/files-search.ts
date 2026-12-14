@@ -14,7 +14,7 @@ import {
   notePlace, onIndexWork, placesToIndex, putFolderListing, restartFeed, searchIndex, sharedTrigrams, sweepGone, updateFeed, updatePlace,
   type IndexEntry, type IndexHit, type IndexedPlace, type SearchArea, type SearchCursor,
 } from '../store/file-search.js';
-import { enqueueDerivations, type DeriveSighting } from '../store/derivatives.js';
+import { enqueueDerivations, textsLock, type DeriveSighting } from '../store/derivatives.js';
 import { DERIVE_PRIORITY, EXTRACTORS, extractorsSignature } from '../domain/derivatives.js';
 import { FileNotFoundError, splitPath } from '../world/project-files.js';
 import type { ProjectFiles } from '../world/project-files.js';
@@ -72,6 +72,25 @@ export async function contentIndexing(store: Store, projectId: string, place: st
   const placeKind = kind ?? (await indexedPlace(store.db, projectId, place))?.kind ?? ((await store.getResourceAttachment(place)) ? 'data' : 'git');
   if (placeKind === 'git') return true;
   return (await dataBytes(store, place) ?? 0) <= DATA_CONTENTS_AUTO_MAX;
+}
+
+/**
+ * Whether an organization reads these bytes' words (a text extractor's job
+ * may run, and keep what it read): where they were seen, or in any project
+ * whose name index holds them with contents on. Texts are the organization's,
+ * once per bytes — so one repository in two projects, one names only, is
+ * read for the other, whichever saw the change first. Asked when the job runs
+ * and again as its text is saved, never decided when it was queued.
+ */
+export async function textWanted(store: Store, job: { organizationId: string; source: string; projectId: string; place: string }): Promise<boolean> {
+  if (await contentIndexing(store, job.projectId, job.place)) return true;
+  const holders = await store.db.prepare(`SELECT DISTINCT e.projectId, f.place FROM file_index_entries e JOIN file_index_folders f ON f.id = e.folderId
+    WHERE e.projectId IN (SELECT id FROM projects WHERE organizationId = ?) AND e.source = ? LIMIT 50`).all(job.organizationId, job.source) as Array<{ projectId: string; place: string }>;
+  for (const holder of holders) {
+    if (holder.projectId === job.projectId && holder.place === job.place) continue;
+    if (await contentIndexing(store, holder.projectId, holder.place)) return true;
+  }
+  return false;
 }
 
 // ── results ──────────────────────────────────────────────────────────────────
@@ -266,17 +285,24 @@ export class FilesSearch {
 
   /** Change what the project indexes the text of; turning it on feeds what its files hold to the extractors again (the index, not a walk). */
   async setContents(projectId: string, value: ContentIndexing): Promise<void> {
-    await setContentIndexing(this.deps.store, projectId, value);
-    if (value !== 'off') { await restartFeed(this.deps.store.db, projectId, extractorsSignature(), this.deps.now?.() ?? Date.now()); void this.indexer.wake(); }
-    else {
-      // Names only: the organization's texts are dropped once none of its projects searches contents.
-      const project = await this.deps.store.getProject(projectId);
-      const organizationId = project?.organizationId ?? 'org_personal';
+    if (value !== 'off') {
+      await setContentIndexing(this.deps.store, projectId, value);
+      await restartFeed(this.deps.store.db, projectId, extractorsSignature(), this.deps.now?.() ?? Date.now());
+      void this.indexer.wake();
+      return;
+    }
+    // Names only, under the organization's texts lock: a text being saved meanwhile asks again inside the same lock (completeDeriveJob), so none
+    // is kept after this; the organization's texts go once none of its projects searches contents.
+    const project = await this.deps.store.getProject(projectId);
+    const organizationId = project?.organizationId ?? 'org_personal';
+    await this.deps.store.db.transaction(async () => {
+      await this.deps.store.db.lock(textsLock(organizationId));
+      await setContentIndexing(this.deps.store, projectId, value);
       const siblings = await this.deps.store.listOrganizationProjects(organizationId);
       let used = false;
       for (const sibling of siblings) if ((await contentIndexingSetting(this.deps.store, sibling.id)) !== 'off') { used = true; break; }
       if (!used) await deleteOrganizationTexts(this.deps.store.db, organizationId, EXTRACTORS.map((extractor) => extractor.name));
-    }
+    });
   }
 }
 

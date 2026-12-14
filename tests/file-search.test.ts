@@ -229,6 +229,65 @@ describe.each(backends)('search in Files ($name)', ({ postgres }) => {
     expect(await derivations.runOnce()).toBe(false);
   }, 180_000);
 
+  it('reads a file\'s text when any project holding its repository searches contents, whichever project saw the push first (review of be45d230)', async () => {
+    const f = await fixture(postgres);
+    // One repository in two projects of the organization: P names only, Q automatic.
+    const q = await f.store.createProject('Field Notes', {}, f.organizationId);
+    const site = (await f.store.listProjectRepositories(f.project.id)).find((entry) => entry.repository.name === 'site')!;
+    await f.store.attachProjectRepository({ projectId: q.id, repositoryId: site.repositoryId });
+    const qToken = (await f.tokens.mintPrincipal('user:alice', capsOf('maintainer') as string[], q.id)).token;
+    const searchQ = (text: string) => f.call('GET', `/api/projects/${q.id}/files/search?q=${encodeURIComponent(text)}`, qToken);
+    expect((await f.call('PUT', f.projectRoute('/files/search/settings'), f.maintainer, { contents: 'off' })).status).toBe(200);
+    (f.gateway as any).filesSearch().indexer.deps.tipCheckMs = 0;
+    await f.search(f.maintainer, 'x');
+    await searchQ('x');
+    await f.settle();
+    // Pushed through P's Files: P records it (and queues its text, as every write does); Q sees the new tip when it is next searched.
+    expect((await f.change(f.developer, [{ op: 'write', path: 'site/docs/animals.md', text: 'The okapi lives in the forest.\n', expect: null }])).status).toBe(200);
+    // Q's search looks at its tip (in the background) and catches up from the tree diff — before the text job P's write queued has run:
+    // Q's catch-up finds that job already queued (one a content), so the job that runs is P's.
+    await searchQ('x');
+    const indexer = (f.gateway as any).filesSearch().indexer;
+    const version = async (projectId: string) => (await f.store.db.prepare("SELECT version FROM file_index_places WHERE projectId = ? AND place = 'site'").get(projectId) as any)?.version;
+    for (let waited = 0; (await version(q.id)) !== (await version(f.project.id)) && waited < 10_000; waited += 100) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      await indexer.runUntilIdle();
+    }
+    expect(await version(q.id)).toBe(await version(f.project.id));
+    await f.settle();
+    const found = await searchQ('okapi');
+    expect(found.body.results.map((result: any) => [result.path, result.match])).toEqual([['site/docs/animals.md', 'content']]);
+    // P still searches names only.
+    expect(f.paths(await f.search(f.maintainer, 'okapi'))).toEqual([]);
+  }, 180_000);
+
+  it('keeps no text read while Names only was chosen: the save asks again, under the lock Names only takes (review of be45d230)', async () => {
+    const f = await fixture(postgres);
+    await f.search(f.maintainer, 'x');
+    await f.settle();
+    expect((await f.change(f.developer, [{ op: 'write', path: 'site/docs/tapir.md', text: 'A tapir crossed the river.\n', expect: null }])).status).toBe(200);
+    // The text job is running (its blobs being read) when the project picks Names only.
+    const derivations = f.derivations as any;
+    const original = derivations.deps.files;
+    let release!: () => void;
+    const reading = new Promise<void>((resolve) => { derivations.deps.files = { ...original, readBlobs: async (...args: unknown[]) => { resolve(); await new Promise<void>((go) => { release = go; }); return original.readBlobs(...args); } }; });
+    const running = derivations.runOnce();
+    await reading;
+    expect((await f.call('PUT', f.projectRoute('/files/search/settings'), f.maintainer, { contents: 'off' })).status).toBe(200);
+    release();
+    await running;
+    derivations.deps.files = original;
+    const texts = async () => Number((await f.store.db.prepare("SELECT COUNT(*) AS n FROM file_texts WHERE text LIKE '%tapir%'").get() as any).n);
+    expect(await texts()).toBe(0);
+    expect(Number((await f.store.db.prepare("SELECT COUNT(*) AS n FROM derived_files WHERE deriver = 'text'").get() as any).n)).toBe(0);
+    expect(Number((await f.store.db.prepare("SELECT COUNT(*) AS n FROM derive_jobs WHERE deriver = 'text'").get() as any).n)).toBe(0);
+    // On again: read then.
+    await f.call('PUT', f.projectRoute('/files/search/settings'), f.maintainer, { contents: 'auto' });
+    await f.settle();
+    expect(await texts()).toBe(1);
+    expect(f.paths(await f.search(f.maintainer, 'tapir'))).toEqual(['site/docs/tapir.md']);
+  }, 180_000);
+
   it('feeds what the index already holds to the extractors when contents are turned on: a queue\'s worth at a time, from where it stopped', async () => {
     const f = await fixture(postgres);
     await f.call('PUT', f.projectRoute('/files/search/settings'), f.maintainer, { contents: 'off' });
