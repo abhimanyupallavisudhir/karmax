@@ -26107,17 +26107,25 @@ async function watchFilesImports(pid, soon = false) {
   filesImportWatch.seen.set(pid, Date.now());
   const base = `/api/projects/${encodeURIComponent(pid)}/files/imports`;
   let imports = [];
+  // A refusal or a "not there" is an answer, final: what it covers leaves the tray, and nothing is asked again. Only the network or the server failing is retried.
+  const final = (error) => error?.status === 403 || error?.status === 404;
+  const drop = (id, tray) => { tray.remove(); filesImportTrays.delete(id); };
   try {
     // Every import still going, however old; and each one a tray shows that has ended since (to say how it ended).
     imports = (await api(`${base}?active=1&limit=100`)).imports || [];
     for (const [id, tray] of filesImportTrays) {
       if (tray.pid !== pid || imports.some((one) => one.id === id)) continue;
-      const found = await api(`${base}/${encodeURIComponent(id)}`).catch((error) => (error.status === 404 ? null : Promise.reject(error)));
+      const found = await api(`${base}/${encodeURIComponent(id)}`).catch((error) => (final(error) ? null : Promise.reject(error)));
       if (found?.import) imports.push(found.import);
-      else { tray.remove(); filesImportTrays.delete(id); }
+      else drop(id, tray);
     }
     filesImportWatch.fails.delete(pid);
-  } catch {
+  } catch (error) {
+    if (final(error)) {
+      for (const [id, tray] of filesImportTrays) if (tray.pid === pid) drop(id, tray);
+      filesImportWatch.fails.delete(pid); filesImportWatch.timers.delete(pid);
+      return;
+    }
     // Not answered: asked again, less and less often; a tray says it can't tell rather than look as if it moves.
     const fails = (filesImportWatch.fails.get(pid) || 0) + 1;
     filesImportWatch.fails.set(pid, fails);

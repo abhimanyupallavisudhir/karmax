@@ -137,6 +137,20 @@ it('a paused import says why in its tray and offers Reconnect; after a reload it
     await page.locator('#files-body .files-row').first().waitFor();
     await expect.poll(() => page.locator('.files-tray[data-import] .files-tray-title').textContent()).toBe('Import paused');
   });
+  await step('a refused look is an answer: the tray goes, and it is not asked again until the page is opened anew', async () => {
+    let asked = 0;
+    const refuse = /\/files\/imports\?active=1/;
+    await page.route(refuse, (route) => { asked++; return route.fulfill({ status: 403, contentType: 'application/json', body: JSON.stringify({ error: 'Seeing a project’s imports needs project:settings:read.' }) }); });
+    await expect.poll(() => page.locator('.files-tray[data-import]').count(), { timeout: 30_000 }).toBe(0);
+    const after = asked;
+    await page.waitForTimeout(5_000); // a retry would come after 4 s
+    expect(asked).toBe(after);
+    expect(await page.locator('.files-tray').filter({ hasText: 'Can’t reach tavya' }).count()).toBe(0);
+    await page.unroute(refuse);
+    await page.reload();
+    await page.locator('#files-body .files-row').first().waitFor();
+    await expect.poll(() => page.locator('.files-tray[data-import] .files-tray-title').textContent()).toBe('Import paused');
+  });
   await step('signed in again, it goes on by itself to the end, though the page’s first looks get no answer', async () => {
     // The tray asks again, less and less often, rather than stop looking (it never stays as it was for good).
     let refused = 0;
