@@ -184,6 +184,35 @@ export class ResumableUploads {
     return true;
   }
 
+  /**
+   * Run `work` on a complete upload while holding its lease, so no part,
+   * cancel or other completion runs meanwhile (an upload-only link saves it
+   * this way: two last PATCHes at once save one file). 404 when it isn't
+   * `principal`'s in the project, 409 while bytes are missing, 423 while
+   * another holds it.
+   */
+  async whileHeld<T>(id: string, principal: string, projectId: string, work: (upload: FileUploadRow) => Promise<T>): Promise<T> {
+    const { store } = this.deps;
+    const upload = await this.get(id, principal, projectId);
+    if (!upload) throw new UploadError('No such upload.', 404);
+    const by = crypto.randomBytes(9).toString('base64url');
+    const now = this.now();
+    const claim = await claimFileUpload(store.db, id, principal, upload.size, by, now + LEASE_MS, now, now + UPLOAD_TTL_MS);
+    if (!claim.ok) {
+      if (claim.why === 'busy') throw new UploadError('This upload is being saved: ask its offset again shortly.', 423);
+      if (claim.why === 'offset') throw new UploadError(`This upload has ${claim.offset} bytes: send the part that starts there.`, 409, claim.offset);
+      throw new UploadError('No such upload.', 404);
+    }
+    let renewing = Promise.resolve();
+    const renew = setInterval(() => { renewing = renewing.then(() => renewFileUploadClaim(store.db, id, by, this.now() + LEASE_MS)).then(() => undefined, () => undefined); }, RENEW_MS);
+    try { return await work(claim.upload); }
+    finally {
+      clearInterval(renew);
+      await renewing;
+      await releaseFileUploadClaim(store.db, id, by).catch(() => undefined);
+    }
+  }
+
   /** A complete upload's blobs, for the change that writes it; refused when
    * bytes are missing, or when the organization is over its quota now. */
   async complete(id: string, principal: string, projectId: string): Promise<{ upload: FileUploadRow; content: string[] }> {
