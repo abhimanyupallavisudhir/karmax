@@ -188,6 +188,12 @@ describe('a task\'s Notes', () => {
       actions: [], state: {}, updatedAt: 3 } as any);
     const early = await f.api.forkTaskAgent(owner, { taskId: f.task.id, at: 'a1', message: 'instead, C' });
     expect((await f.api.taskNotes(owner, early.id)).content).toBe('# Plan\n- ship it');
+    // A new attempt forked there (Fork from here → New attempt) is the same
+    // task: its Notes are the one page every attempt shares, untouched.
+    const attempt = await f.api.forkTaskAgent(owner, { taskId: f.task.id, at: 'a1', attempt: true, draft: true });
+    expect(attempt.intentId).toBe(f.task.intentId);
+    expect(await f.api.taskNotes(owner, attempt.id)).toMatchObject({ path: `tasks/${f.num}/notes`,
+      content: '# Plan\n- ship it\n- and the secret plan B' });
     const late = await f.api.forkTaskAgent(owner, { taskId: f.task.id, at: 'a3', message: 'go on' });
     expect((await f.api.taskNotes(owner, late.id)).content).toContain('plan B');
     // A source without Notes gives its fork none.

@@ -6766,16 +6766,24 @@ export class KarmaxApi {
     return this.deps.store.taskSummaryPage(projectId, options);
   }
 
-  /** Create an editable, unqueued alternate by cloning an existing attempt. */
-  async addAttempt(token: string, sourceTaskId: string): Promise<TaskRecord> {
+  /** Create an editable, unqueued alternate by cloning an existing attempt.
+   *
+   * `fork`: its main agent starts from a point of a conversation instead (Fork
+   * from here → New attempt, `forkTaskAgent` with `attempt`): that agent, the
+   * message to send and its attachments, and the files of that point — through
+   * the same code as a forked task (`prepareForkWorld`, `pinForkFiles`).
+   * Everything else is the source attempt's, as for any new attempt, and its
+   * Notes are the task's (wiki features/fork-from-here § As a new task or a new attempt). */
+  async addAttempt(token: string, sourceTaskId: string, fork?: { agent: Partial<AgentSpec>; prompt: string;
+    images?: ImageRef[]; files?: FileRef[]; base?: string; target?: string }): Promise<TaskRecord> {
     await this.require(token, 'task:edit', { taskId: sourceTaskId });
     const source = (await this.deps.store.getTask(sourceTaskId));
     const caller = (await this.require(token, 'create_task', { projectId: source?.projectId, taskId: sourceTaskId }));
     if (!source) throw new NotFoundError(`no task ${sourceTaskId}`);
     (await this.assertStoredGrantQueueable(token, caller, source));
     const group = (await this.deps.store.attemptGroup(sourceTaskId));
-    if (!group) throw new Error('task has no attempt group');
-    if (group.committedAttemptId) throw new Error('no more attempts can be added after an attempt enters Merge');
+    if (!group) throw new ConflictError('task has no attempt group');
+    if (group.committedAttemptId) throw new ConflictError('no more attempts can be added after an attempt enters Merge');
     const { archived: _archived, draft: _draft, triggers: _triggers, triggerState: _triggerState,
       repeatable: _repeatable, runOf: _runOf, ...workflowParams } = source.params;
     // A max price goes with it only when someone is recorded as setting it
@@ -6787,6 +6795,7 @@ export class KarmaxApi {
       if (computer) workflowParams.computer = computer;
       else delete workflowParams.computer;
     }
+    if (fork) (await this.forkAttemptParams(token, source.projectId, workflowParams, fork));
     const start = this.resolveStart(source.workflow, source.workflowVersion,
       (await this.deps.store.getProject(source.projectId))?.organizationId);
     const confirmerField = start?.manifest.params.find((f) => f.type === 'confirmer');
@@ -6811,9 +6820,41 @@ export class KarmaxApi {
     (await this.persistTaskCredentialPolicies(attempt));
     if (source.notes) (await this.deps.store.setTaskNotes(attempt.id, source.notes));
     if (source.tags?.length) (await this.deps.store.setTaskTags(attempt.id, source.tags));
+    // Its Notes are its task's, one page every attempt shares (`tasks/<num>/notes`):
+    // nothing is copied, which would write over its siblings' memory.
+    if (fork) (await this.pinForkFiles(attempt.id, workflowParams));
     // If the former principal is cancelled/failed, the new draft naturally takes over.
     (await this.deps.store.electPrincipal(group.intentId));
     return (await this.deps.store.getTask(attempt.id))!;
+  }
+
+  /** A new attempt's params (copied from its source attempt) made to start
+   *  from a fork point: its main agent, what it is sent, and where its files
+   *  come from, as `createTask` prepares a forked task's. */
+  private async forkAttemptParams(token: string, projectId: string, params: ValueMap,
+    fork: NonNullable<Parameters<KarmaxApi['addAttempt']>[2]>): Promise<void> {
+    const key = params['agent:unified'] && !params['agent:do'] ? 'agent:unified' : 'agent:do';
+    // The source attempt's own settings of its agent stay (its tools, its
+    // authority); which agent runs and what it resumes are the fork's.
+    const { resumeFrom: _from, provider: _provider, model: _model, effort: _effort, ...settings } = (params[key] ?? {}) as Partial<AgentSpec>;
+    params[key] = { ...settings, ...fork.agent } as unknown as ValueMap[string];
+    params.prompt = fork.prompt;
+    delete params.images;
+    delete params.files;
+    if (fork.images?.length) params.images = fork.images as unknown as ValueMap[string];
+    if (fork.files?.length) params.files = fork.files as unknown as ValueMap[string];
+    // It starts from the files of its point (`prepareForkWorld` picks its base),
+    // not where its source attempt started.
+    if (fork.agent.resumeFrom?.taskId) {
+      delete params.base;
+      delete params.repoBranches;
+    }
+    if (fork.base) params.base = fork.base;
+    if (fork.target) params.target = fork.target;
+    (await this.validateAndAuthorizeResumeSources(token, params, projectId));
+    (await this.prepareForkWorld(projectId, params));
+    const promptFiles = (await this.taskPromptFiles(projectId, params));
+    if (promptFiles.length) params.files = promptFiles as unknown as ValueMap[string];
   }
 
   async setPrincipalAttempt(token: string, taskId: string) {
@@ -10339,6 +10380,9 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     at?: string;
     /** Save it as a draft to edit and queue, rather than starting it. */
     draft?: boolean;
+    /** A new attempt of the source task (`addAttempt`) rather than a new task:
+     * it keeps the task's title, settings and grants (wiki features/fork-from-here § As a new attempt). */
+    attempt?: boolean;
     base?: string; target?: string; authorizationProfile?: string; reauthorize?: boolean; provider?: Provider; model?: string;
     effort?: AgentSpec['effort'] }): Promise<TaskRecord & { fork?: ForkNote }> {
     const source = (await this.deps.store.getTask(args.taskId));
@@ -10352,6 +10396,8 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     const prompt = args.message ?? resend?.text ?? '';
     if (!args.draft && !prompt.trim() && !resend?.images?.length && !resend?.files?.length)
       throw new ValidationError('a fork needs a message, unless it is a draft');
+    if (args.attempt && (args.title !== undefined || args.authorizationProfile || args.reauthorize))
+      throw new ValidationError('a new attempt keeps its task’s title and grants: leave out title, authorizationProfile and reauthorize');
     const resumeFrom = cut && !cut.last ? await this.beforeFirstMessage(source, role)
       : { taskId: args.taskId, role, ...(cut ? { at: String(args.at) } : {}) };
     const previous = args.reauthorize ? (await endedTaskGrants(this.deps.store, this.deps.authorization, source)) : undefined;
@@ -10366,7 +10412,10 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
       ...(args.effort ? { effort: args.effort } : {}),
       ...(resumeFrom ? { resumeFrom } : {}),
     };
-    const created = await this.createTask(token, {
+    const created = args.attempt ? await this.forkedAttempt(token, args.taskId, { agent, prompt,
+      ...(resend?.images?.length ? { images: resend.images } : {}), ...(resend?.files?.length ? { files: resend.files } : {}),
+      ...(args.base || args.target ? { base: args.base ?? args.target } : {}), ...(args.target ? { target: args.target } : {}) }, !args.draft)
+      : await this.createTask(token, {
       projectId: source.projectId,
       // Unnamed, it is "Fork of #3: Its title" (derivedTaskTitle), as its form shows.
       ...(args.title !== undefined ? { title: args.title } : {}),
@@ -10396,6 +10445,16 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
       ...(cut.skipped.length ? { skipped: cut.skipped.map((message) => message.id) } : {}),
       ...(start?.files && start.base === created.params.base ? { files: start.files } : {}),
     } };
+  }
+
+  /** A new attempt of `taskId` starting from a fork point; queued at once
+   *  unless it is to be a draft, as a forked task is. */
+  private async forkedAttempt(token: string, taskId: string, fork: NonNullable<Parameters<KarmaxApi['addAttempt']>[2]>,
+    queue: boolean): Promise<TaskRecord> {
+    const attempt = await this.addAttempt(token, taskId, fork);
+    if (!queue) return attempt;
+    (await this.queueTask(token, attempt.id));
+    return (await this.deps.store.getTask(attempt.id))!;
   }
 
   /** The Notes of the agent the main agent of `fork` resumes from — the
