@@ -1,5 +1,5 @@
 {
-  "at": "2026-12-14T02:41:42.348Z",
+  "at": "2026-12-14T03:53:29.487Z",
   "host": {
     "cpus": 8,
     "model": "Intel(R) Xeon(R) Processor @ 2.60GHz",
@@ -10,17 +10,17 @@
   "photos": {
     "count": 200,
     "sourceMb": 1121,
-    "writeSeconds": 18.2,
+    "writeSeconds": 17.2,
     "queuedAtWrite": 200,
-    "drainSeconds": 30.7,
-    "photosPerSecond": 6.5,
-    "converterCpuSecondsPer1000": 235.4,
-    "appCpuSecondsPer1000": 170.6,
+    "drainSeconds": 31.7,
+    "photosPerSecond": 6.3,
+    "converterCpuSecondsPer1000": 255.5,
+    "appCpuSecondsPer1000": 169.6,
     "wallMinutesPer1000AtConcurrency2": 2.6,
     "jobMs": {
-      "p50": 298.8,
-      "p95": 349.3,
-      "max": 392.2
+      "p50": 306.3,
+      "p95": 345.7,
+      "max": 508.5
     },
     "failed": 0,
     "derivedBytes": 471700,
@@ -32,7 +32,7 @@
       "mb": 5.5,
       "seconds": 0.3,
       "ok": true,
-      "converterCpuSeconds": 0.2,
+      "converterCpuSeconds": 0.3,
       "mbRead": 5.5,
       "derivedKb": 2
     },
@@ -46,17 +46,17 @@
     },
     "50-page PDF": {
       "mb": 0.2,
-      "seconds": 0.2,
+      "seconds": 0.3,
       "ok": true,
-      "converterCpuSeconds": 0.2,
+      "converterCpuSeconds": 0.3,
       "mbRead": 0.2,
       "derivedKb": 17
     },
     "20 MB DOCX": {
       "mb": 19.2,
-      "seconds": 4,
+      "seconds": 4.1,
       "ok": true,
-      "converterCpuSeconds": 3.8,
+      "converterCpuSeconds": 3.9,
       "mbRead": 19.2,
       "derivedKb": 2683
     },
@@ -70,30 +70,30 @@
     },
     "2 GB video": {
       "mb": 1942.7,
-      "seconds": 0.9,
+      "seconds": 1.3,
       "ok": true,
-      "converterCpuSeconds": 0.5,
-      "mbRead": 27.9,
+      "converterCpuSeconds": 0.6,
+      "mbRead": 28,
       "derivedKb": 6
     }
   },
   "folder": {
     "files": 100000,
-    "importSeconds": 183.3,
+    "importSeconds": 190.4,
     "listing": {
       "entries": 100000,
       "withState": 0,
       "kb": 7325,
-      "msDerived": 301,
-      "msPlain": 256.4
+      "msDerived": 325.2,
+      "msPlain": 279.6
     },
     "tiles": {
       "asked": 100000,
-      "seconds": 818.1,
+      "seconds": 812.3,
       "ms": {
-        "p50": 121.1,
-        "p95": 196,
-        "max": 1207.6
+        "p50": 124.7,
+        "p95": 183.4,
+        "max": 279
       },
       "states": {
         "pending": 2000,
