@@ -1,0 +1,107 @@
+{
+  "at": "2026-12-14T02:41:42.348Z",
+  "host": {
+    "cpus": 8,
+    "model": "Intel(R) Xeon(R) Processor @ 2.60GHz",
+    "memoryGb": 8
+  },
+  "converters": "deriver container (deriver-test)",
+  "database": "PostgreSQL",
+  "photos": {
+    "count": 200,
+    "sourceMb": 1121,
+    "writeSeconds": 18.2,
+    "queuedAtWrite": 200,
+    "drainSeconds": 30.7,
+    "photosPerSecond": 6.5,
+    "converterCpuSecondsPer1000": 235.4,
+    "appCpuSecondsPer1000": 170.6,
+    "wallMinutesPer1000AtConcurrency2": 2.6,
+    "jobMs": {
+      "p50": 298.8,
+      "p95": 349.3,
+      "max": 392.2
+    },
+    "failed": 0,
+    "derivedBytes": 471700,
+    "derivedMbPerGbOfPhotos": 0.4,
+    "thumbnailBytesAverage": 2359
+  },
+  "heavy": {
+    "12 MP JPEG": {
+      "mb": 5.5,
+      "seconds": 0.3,
+      "ok": true,
+      "converterCpuSeconds": 0.2,
+      "mbRead": 5.5,
+      "derivedKb": 2
+    },
+    "4K HEIC": {
+      "mb": 2.8,
+      "seconds": 1.5,
+      "ok": true,
+      "converterCpuSeconds": 1.5,
+      "mbRead": 2.8,
+      "derivedKb": 2918
+    },
+    "50-page PDF": {
+      "mb": 0.2,
+      "seconds": 0.2,
+      "ok": true,
+      "converterCpuSeconds": 0.2,
+      "mbRead": 0.2,
+      "derivedKb": 17
+    },
+    "20 MB DOCX": {
+      "mb": 19.2,
+      "seconds": 4,
+      "ok": true,
+      "converterCpuSeconds": 3.8,
+      "mbRead": 19.2,
+      "derivedKb": 2683
+    },
+    "20 MB PPTX": {
+      "mb": 19,
+      "seconds": 4.1,
+      "ok": true,
+      "converterCpuSeconds": 3.9,
+      "mbRead": 19,
+      "derivedKb": 16679
+    },
+    "2 GB video": {
+      "mb": 1942.7,
+      "seconds": 0.9,
+      "ok": true,
+      "converterCpuSeconds": 0.5,
+      "mbRead": 27.9,
+      "derivedKb": 6
+    }
+  },
+  "folder": {
+    "files": 100000,
+    "importSeconds": 183.3,
+    "listing": {
+      "entries": 100000,
+      "withState": 0,
+      "kb": 7325,
+      "msDerived": 301,
+      "msPlain": 256.4
+    },
+    "tiles": {
+      "asked": 100000,
+      "seconds": 818.1,
+      "ms": {
+        "p50": 121.1,
+        "p95": 196,
+        "max": 1207.6
+      },
+      "states": {
+        "pending": 2000,
+        "none": 98000
+      }
+    },
+    "backfillQueued": 2000,
+    "backfillCap": 2000,
+    "queueRows": 2000
+  }
+}

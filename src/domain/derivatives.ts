@@ -5,7 +5,7 @@
  * planned/files-drive D10; features/project-files § Thumbnails and previews).
  *
  * The contract, in one place, so a new kind of derivation is one entry here
- * and one implementation in src/world/derivers/, and no other code changes:
+ * and one implementation beside src/world/derive/media.ts (DERIVER_IMPLEMENTATIONS), and no other code changes:
  *
  * - A **source** is a file's content, named by the identity its place already
  *   gives it: `d-<restic content identity>` for data, `g-<Git blob id>` for a

@@ -216,3 +216,25 @@ deleted folder of 10,000 files restored through the real API ([files-versions-tr
 medians of 7 with every plan; the tree merged with B1b). PostgreSQL: Versions' first page 3.6 ms (every page of the file
 40 ms); Trash's first page 1.9 ms, 100 pages deep 1.4 ms, after 10,000 deleted forever 22 ms; Delete forever of 1,000 items 24 ms;
 Empty trash 1.6 ms; restoring the 10,000-file folder 0.24 s (data) and 1.5 s (Git). Wiki `features/project-files` § Versions and Trash, `planned/files-drive` § C1 measured.
+
+## Thumbnails and previews (derive-thumbnails-*)
+
+`benchmarks/derive-thumbnails.ts` (task #1444, Files C4): files written through Files into a real restic data resource,
+derived by the worker through the real `deriver` container (deploy/Deriver.Dockerfile: 2 CPUs, 2 GB, no network) over its
+Unix socket, PostgreSQL 16, on an 8-CPU E2B host ([derive-thumbnails-2026-12-14.json](derive-thumbnails-2026-12-14.json)).
+- **Photos** (200 × 12 MP JPEG, 5.5 MB each): 200 queued at write; drained in 30.7 s at concurrency 2 (6.5 photos/s, 2.6 min
+  per 1,000); a job p50 299 ms / p95 349 ms; **per 1,000 photos 235 CPU-s in the deriver and 171 CPU-s in the app** (reading
+  the source from restic, handing it over, storing the result). 0 failed.
+- **Heavy kinds** (wall time, one job): 12 MP JPEG 0.3 s, 4K HEIC 1.5 s (thumbnail + 4K JPEG preview), 50-page PDF 0.2 s
+  (page 1 only), 20 MB DOCX 4.0 s and 20 MB PPTX 4.1 s (LibreOffice → PDF preview → thumbnail), **2 GB video 0.9 s reading
+  27.9 MB of its 1,943 MB** (ffmpeg seeks by byte ranges).
+- **Bytes**: the synthetic photos above thumbnail to 2.3 KB (smooth gradients); real camera photos
+  ([derive-thumbnails-real-photos-2026-12-14.json](derive-thumbnails-real-photos-2026-12-14.json), six Wikimedia Commons
+  pictures through the same `vipsthumbnail` step) to **≈40 KB, ≈15 MB per GB of 2–5 MB photos** (8.4 MB/GB with a 14 MB panorama).
+- **A 100,000-photo folder nobody derived, opened in Photos** (every one of the 100,000 tiles asks for its thumbnail, 16 at
+  a time, no worker running): the listing with thumbnail states 301 ms (256 ms without); tile answers p50 121 ms / p95 196 ms
+  under 16 concurrent; **the queue stops at 2,000 backfill rows** (`BACKFILL_QUEUED_MAX`, per organization): 2,000 tiles
+  answered "pending", 98,000 "none" (their icon; asked again on a later look once the queue drained).
+- **Listing lookups** (same file, `listingLookups`; 100k `derived_files` rows, after ANALYZE): states for 5,000 entries 50 ms
+  on PostgreSQL 16 (37 ms SQLite), 20,000 242 ms, 100,000 1.06 s — why a listing looks up at most 5,000
+  (`LISTING_LOOKUP_MAX`). Wiki `features/project-files` § Thumbnails and previews, `planned/files-drive` § C4 measured.
