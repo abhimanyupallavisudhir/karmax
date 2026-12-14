@@ -333,12 +333,15 @@ describe.skipIf(!postgres)('a restored karmax database starts as the app role', 
         .map((row) => row.action);
       expect(actions.slice(-2)).toEqual(['before.backup', 'after.restore']);
     } finally { await after.close(); }
-    // Nothing in the app's database is left to the superuser.
+    // Nothing in the app's database is left to the superuser, except what an
+    // extension owns (Files search's pg_trgm/btree_gin): the role job leaves
+    // those to their extension, and the app never replaces them.
     const client = new pg.Client({ connectionString: url(restored) });
     await client.connect();
     try {
       const { rows } = await client.query(`SELECT p.proname FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
-        WHERE n.nspname = 'public' AND p.proowner <> $1::regrole`, [role]);
+        WHERE n.nspname = 'public' AND p.proowner <> $1::regrole
+          AND NOT EXISTS (SELECT FROM pg_depend d WHERE d.classid = 'pg_proc'::regclass AND d.objid = p.oid AND d.deptype = 'e')`, [role]);
       expect(rows).toEqual([]);
     } finally { await client.end(); }
   });

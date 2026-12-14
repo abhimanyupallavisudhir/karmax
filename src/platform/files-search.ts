@@ -311,6 +311,8 @@ export class FilesIndexer {
   private running?: Promise<void>;
   private again = false;
   private stopped = true;
+  /** Set by stop(): a background run ends after the job in hand, leaving the rest queued for the next start. */
+  private halted = false;
   private readonly tipChecks = new Map<string, number>();
   /** Folders and files written this second, for the rate (KARMAX_FILE_INDEX_RATE). */
   private bucket = { at: 0, used: 0 };
@@ -324,6 +326,7 @@ export class FilesIndexer {
   start(idleMs = 30_000): void {
     if (!this.stopped) return;
     this.stopped = false;
+    this.halted = false;
     onIndexWork(() => { void this.wake(); });
     const tick = () => { if (this.stopped) return; void this.wake(); this.timer = setTimeout(tick, idleMs); this.timer.unref?.(); };
     this.timer = setTimeout(tick, 1_000);
@@ -332,6 +335,7 @@ export class FilesIndexer {
 
   async stop(): Promise<void> {
     this.stopped = true;
+    this.halted = true;
     onIndexWork(undefined);
     if (this.timer) clearTimeout(this.timer);
     await this.running;
@@ -343,7 +347,7 @@ export class FilesIndexer {
     this.running = (async () => {
       do {
         this.again = false;
-        try { await this.runUntilIdle(); } catch (error) { console.warn(`[file search] indexer: ${error instanceof Error ? error.message : String(error)}`); }
+        try { while (!this.halted && await this.step()); } catch (error) { console.warn(`[file search] indexer: ${error instanceof Error ? error.message : String(error)}`); }
       } while (this.again && !this.stopped && this.deps.store);
     })().finally(() => { this.running = undefined; });
     return this.running;
@@ -372,6 +376,7 @@ export class FilesIndexer {
       }
     }
     if (await this.texts()) return true;
+    if (this.halted) return false;
     return (await sweepGone(db)) > 0;
   }
 
@@ -660,7 +665,9 @@ export class FilesIndexer {
     const db = this.deps.store.db;
     const jobs = await dueTextJobs(db, TEXT_BATCH, this.now());
     if (!jobs.length) return false;
+    const failed: string[] = [];
     for (const job of jobs) {
+      if (this.halted) break;
       try {
         if (await hasFileText(db, job.organizationId, job.source) || !(await contentIndexing(this.deps.store, job.projectId, job.place))) { await finishTextJob(db, job); continue; }
         const filesPath = await this.filesPathOf(job.projectId, job.place, job.path);
@@ -674,9 +681,11 @@ export class FilesIndexer {
       } catch (error) {
         if ((job.attempts ?? 0) >= 4) await finishTextJob(db, job);
         else await finishTextJob(db, job, this.now() + 60_000 * 2 ** (job.attempts ?? 0));
-        console.warn(`[file search] text of ${job.path}: ${error instanceof Error ? error.message : String(error)}`);
+        failed.push(`${job.path}: ${error instanceof Error ? error.message : String(error)}`);
       }
     }
+    // One line a batch: a source that cannot be read (a repository gone) fails every text of it alike.
+    if (failed.length) console.warn(`[file search] text of ${failed.length} file${failed.length === 1 ? '' : 's'} not read, tried again later (${failed[0]}${failed.length > 1 ? ', …' : ''})`);
     return true;
   }
 

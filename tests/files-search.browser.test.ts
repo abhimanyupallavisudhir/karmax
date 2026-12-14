@@ -134,7 +134,7 @@ it('searches from the address bar: this folder, the project, every project; open
     await page.waitForURL(/\/files\/site-builder\/site\/docs\/report\.md$/);
   });
 
-  await step('the project’s setting: Search inside files, in Settings → Data, its cost in the tooltip', async () => {
+  await step('the project’s setting: Search inside files, in project settings → Data, its cost in the tooltip', async () => {
     await page.goto(`${f.server.url}/projects/site-builder/settings#project-data`);
     const select = page.locator('#files-search-contents');
     await page.waitForFunction(() => document.querySelector('#files-search-contents') && !document.querySelector('#files-search-contents').disabled);

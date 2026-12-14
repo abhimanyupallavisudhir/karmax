@@ -156,6 +156,32 @@ describe.each(backends)('search in Files ($name)', ({ postgres }) => {
     expect((await f.call('GET', `/api/organizations/${f.organizationId}/files/search?q=guide`, f.bob)).status).toBe(403);
   }, 180_000);
 
+  it('stops at once with texts still queued, and says once per batch what it could not read', async () => {
+    // CI #4298: a fixture uploaded thousands of text files, then removed its
+    // repositories; the indexer read (and logged) every queued text before the
+    // gateway could close, past the test's 180 s hook.
+    const f = await fixture(postgres);
+    await f.indexer.runUntilIdle();
+    const indexer = (f.gateway as any).filesSearch().indexer;
+    const writes = Array.from({ length: 60 }, (_, i) => ({ op: 'write', path: `site/data/raw/notes/n-${i}.txt`, text: `note ${i}\n`, expect: null }));
+    expect((await f.change(f.maintainer, writes)).status).toBe(200);
+    let reads = 0;
+    indexer.deps.files = { versionBytes: async () => { reads++; await new Promise((resolve) => setTimeout(resolve, 100)); throw new Error('Couldn’t read site'); } };
+    const warnings: string[] = [];
+    const warn = console.warn;
+    console.warn = (...args: unknown[]) => { warnings.push(args.map(String).join(' ')); };
+    try {
+      const running = indexer.wake();
+      while (reads < 3) await new Promise((resolve) => setTimeout(resolve, 20));
+      const started = Date.now();
+      await indexer.stop();
+      expect(Date.now() - started).toBeLessThan(1_000);
+      await running;
+      expect(reads).toBeLessThan(20);
+      expect(warnings.filter((line) => line.includes('[file search] text')).length).toBeLessThanOrEqual(1);
+    } finally { console.warn = warn; }
+  }, 180_000);
+
   it('finds files by their text, with the match marked, as the project chooses (names only, automatic, everything)', async () => {
     const f = await fixture(postgres);
     await f.search(f.maintainer, 'x');

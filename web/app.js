@@ -27503,7 +27503,7 @@ function drawFilesSearch(box, state, { keepFocus = false } = {}) {
   if (!state.q) list = `<div class="files-status muted">Type to search ${state.scope === 'folder' ? 'this folder' : state.scope === 'org' ? 'every project' : 'this project'}.</div>`;
   else if (state.error) list = `<div class="files-status error">${esc(state.error)} <button type="button" class="btn sm ghost" id="files-search-retry">Try again</button></div>`;
   else if (state.loading && !state.rows.length) list = '<div class="files-status muted" role="status" aria-busy="true">Searching…</div>';
-  else if (!state.rows.length) list = `<div class="files-status muted">No files match “${esc(state.q)}”.${answer && !answer.contents ? ` ${policyTip('Only names were searched: this project indexes names only (Settings → Data).')}` : ''}</div>`;
+  else if (!state.rows.length) list = `<div class="files-status muted">No files match “${esc(state.q)}”.${answer && !answer.contents ? ` ${policyTip('Only names were searched: this project indexes names only (project settings → Data → Search inside files).')}` : ''}</div>`;
   else list = state.rows.map((row) => filesSearchRowHtml(row, state)).join('');
   const more = state.next && !state.error ? `<button type="button" class="btn sm ghost files-search-more" id="files-search-more"${state.loading ? ' disabled' : ''}>${state.loading ? 'Loading…' : 'Show more'}</button>` : '';
   const partial = answer?.partial && state.rows.length ? note('Showing the newest of many matches.', 'So many files match that only the most recently changed are ranked. Type more to narrow it.') : '';
