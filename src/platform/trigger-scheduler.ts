@@ -21,9 +21,10 @@ import {
   type ScheduleTrigger,
 } from '../domain/triggers.js';
 import {
-  DEFAULT_MAX_RUNS_PER_HOUR, EventRunRefused, MAX_EVENT_HOPS, countCrossedThreshold, lastHappenedAt, recurrenceMessage, renderTemplate, templateData, triggerContext, triggerMessage,
+  DEFAULT_MAX_RUNS_PER_HOUR, EventRunRefused, MAX_EVENT_HOPS, countCrossedThreshold, eventSourceMatches, eventTypeMatches, lastHappenedAt, recurrenceMessage, renderTemplate, templateData, triggerContext, triggerMessage,
   type KeyedRun, type ProjectEvent, type ProjectEventClaim, type ProjectEventClaimState, type TriggerContext,
 } from '../domain/project-events.js';
+import { FILE_ADDED, FILE_EVENT_SOURCE, fileWatchOf } from '../domain/file-events.js';
 
 /**
  * The trigger dispatcher (SPEC §3.3). Triggers gate *when* a task's workflow
@@ -108,6 +109,12 @@ export interface TriggerSchedulerDeps {
   tell?: (runId: string, trigger: TriggerContext, text?: string) => Promise<unknown>;
   /** An event started a run or was told to one (a chat bot answers in its thread). */
   announce?: (event: ProjectEvent, runId: string, how: 'started' | 'told') => Promise<unknown>;
+  /**
+   * May the task (whoever set it up, by its authority) read the file a
+   * `file.added` event names? One that may not is never offered it: a file
+   * added where its owner cannot look never reaches their run.
+   */
+  mayReadFile?: (task: TaskRecord, event: ProjectEvent) => Promise<boolean>;
   /** Injectable clock/timers (tests drive them; prod uses wall-clock). */
   now?: () => number;
   setTimer?: (fn: () => void, ms: number) => unknown;
@@ -614,6 +621,37 @@ export class TriggerScheduler {
     return decided;
   }
 
+  /**
+   * The armed triggers of a project that `file.added` events may match (start
+   * and follow-up triggers alike): what the file-event drainer records events
+   * for (src/platform/file-events.ts). Undefined until every armed task is
+   * registered, so nothing is decided before they can hear it.
+   */
+  fileTriggers(projectId: string): EventTrigger[] | undefined {
+    if (!this.started) return undefined;
+    const out: EventTrigger[] = [];
+    for (const entry of this.armed.values()) {
+      if (entry.fired || entry.task.projectId !== projectId) continue;
+      for (const trigger of entry.triggers)
+        if (trigger.kind === 'event' && eventTypeMatches(trigger.type, FILE_ADDED) && eventSourceMatches(trigger.source, FILE_EVENT_SOURCE)) out.push(trigger);
+    }
+    return out;
+  }
+
+  /** The tasks waiting to start (or repeatable) on files landing in a project, with the folder each watches: Files' marks. */
+  fileAutomations(projectId: string): Array<{ task: TaskRecord; folder: string; pattern?: string }> {
+    const out: Array<{ task: TaskRecord; folder: string; pattern?: string }> = [];
+    for (const entry of this.armed.values()) {
+      if (entry.followUp || entry.fired || entry.task.projectId !== projectId) continue;
+      for (const trigger of entry.triggers) {
+        if (trigger.kind !== 'event' || !eventSourceMatches(trigger.source, FILE_EVENT_SOURCE)) continue;
+        const watch = fileWatchOf(trigger);
+        if (watch) out.push({ task: entry.task, ...watch });
+      }
+    }
+    return out;
+  }
+
   /** Resolves once queued event work has run (tests, shutdown). */
   async drain(): Promise<void> {
     let tail: Promise<void>;
@@ -649,6 +687,7 @@ export class TriggerScheduler {
     for (const entry of Array.from(this.armed.values())) {
       if (entry.fired || entry.task.projectId !== event.projectId || this.armed.get(entry.task.id) !== entry) continue;
       const trigger = this.projectEventTrigger(entry, event);
+      if (trigger && event.source === FILE_EVENT_SOURCE && this.deps.mayReadFile && !(await this.deps.mayReadFile(entry.task, event).catch(() => false))) continue;
       if (trigger && !(entry.followUp && await this.deps.store.projectEventReached(event.id, entry.task.id))) await this.offerProjectEvent(entry, trigger, event);
     }
     await this.deps.store.markProjectEventDispatched(event.id, this.now(), event.count);
