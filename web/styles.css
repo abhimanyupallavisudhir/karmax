@@ -5781,7 +5781,11 @@ button.files-col:focus-visible { outline: 2px solid var(--accent); outline-offse
 .files-tile .files-more { position: absolute; top: 10px; right: 10px; margin: 0; background: var(--surface); box-shadow: 0 0 0 1px var(--line); }
 .files-row.files-tile.selected .files-tile-media { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent); }
 /* Photos: dense squares, a group per day. */
-.files-photos { padding: 4px 12px 12px; }
+.files-photos { position: relative; padding: 4px 12px 12px; }
+/* A big folder's size, compactly: in the column headers (Grid: the strip's start; Photos: beside the first day). */
+.files-count { flex: none; color: var(--ink-3); font-size: var(--fs-11); font-variant-numeric: tabular-nums; white-space: nowrap; cursor: default; }
+.files-grid-head .files-count { order: -1; margin-right: auto; }
+.files-photos > .files-count { position: absolute; top: 15px; right: 14px; }
 .files-day-title { margin: 10px 2px 6px; color: var(--ink-2); font-size: var(--fs-12); font-weight: 600; }
 .files-photo-grid { grid-template-columns: repeat(auto-fill, minmax(118px, 1fr)); gap: 4px; padding: 0; }
 .files-photo-grid .files-link { padding: 0; gap: 0; }

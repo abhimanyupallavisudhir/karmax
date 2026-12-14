@@ -25264,6 +25264,7 @@ function editFilesAddress() {
   suggest();
 }
 
+const FILES_READ_TIMEOUT_MS = 30_000;
 // A place's node, from this tab's cache while fresh, else from the server.
 // Folders and file facts only: bytes come from `/raw`.
 async function filesLoad(pid, filePath, { fresh = false, view = S.filesView } = {}) {
@@ -25271,7 +25272,13 @@ async function filesLoad(pid, filePath, { fresh = false, view = S.filesView } = 
   const key = `${pid}\n${view || ''}\n${filePath}`;
   const cached = state.cache.get(key);
   if (!fresh && cached && Date.now() - cached.at < 30_000) return cached.node;
-  const node = await api(filesApi(pid, filePath, false, false, view));
+  // A listing that never answers ends in its error and Try again, never a "Loading…" for ever
+  // (a cold 100,000-file folder takes ~1–4 s).
+  const late = new AbortController();
+  const timer = setTimeout(() => late.abort(), FILES_READ_TIMEOUT_MS);
+  const node = await api(filesApi(pid, filePath, false, false, view), { signal: late.signal }).catch((error) => {
+    throw late.signal.aborted ? new Error('This folder took too long to load. Try again.') : error;
+  }).finally(() => clearTimeout(timer));
   // A running task's files change under you: never kept.
   if (node.view?.mode === 'live') return node;
   if (state.cache.size >= 300) state.cache.delete(state.cache.keys().next().value);
@@ -25464,7 +25471,7 @@ function filesRoveInto(body) {
 function redrawFilesListing(pid, node, focusSort = null) {
   const focused = document.activeElement?.closest?.('#files-body .files-row')?.dataset.name ?? null;
   drawFilesListing(pid, node, focused);
-  wireFilesRows(node);
+  wireFilesRows();
   paintFilesSelection();
   paintOfflineState();
   paintFilesBookmarks();
@@ -26537,7 +26544,7 @@ function wireFileManager(pid, node) {
   installFileManagerKeys();
   const body = $('#files-body');
   if (node.kind !== 'directory' || !body) return;
-  wireFilesRows(node);
+  wireFilesRows();
   paintFilesSelection();
   // The body's own handlers, once: a re-drawn listing (another sort or view) keeps them.
   if (body.dataset.managed) return;
@@ -26672,7 +26679,7 @@ function filesMove(dir, extend = false) {
   const from = filesFocusedRow();
   const view = filesListingView(), page = Math.max(200, innerHeight * 0.85);
   // A folder's listing knows its layout: the move is arithmetic, then that row is drawn.
-  const target = view ? view.reveal(view.lay.move(from ? Number(from.dataset.i) : -1, dir, page)) : filesNearMove(from, dir) || (() => {
+  const target = view ? view.reveal(view.move(from ? Number(from.dataset.i) : -1, dir, page)) : filesNearMove(from, dir) || (() => {
     const links = filesRowLinks();
     return FV.moveTarget(links, links.findIndex((link) => link === document.activeElement), dir, filesTiled(), page);
   })();
@@ -28051,16 +28058,20 @@ async function paintOfflineView({ shell = $('#files-page')?.dataset.scope === 'o
     ? '<button type="button" class="btn sm" id="offline-show" title="Open the newer version">Show on tavya</button>' : ''}</div>`;
   if (node.kind === 'directory') {
     body.innerHTML = `${status}<div id="offline-listing"></div>`;
-    FV.render(body.querySelector('#offline-listing'), { ...node, path: at.sub }, { href: () => '#', raw: () => '', emptyRoot: 'Empty folder', shows: () => true });
-    body.querySelectorAll('#offline-listing .files-row').forEach((row) => {
+    // Rows as they are drawn (a big folder draws those near the screen) get their edit chips; one click handler opens any.
+    const chips = (rows) => rows.forEach((row) => {
       const edit = engine.editFor(pin.projectId, pin.view, FV.join(pin.path, FV.join(at.sub, row.dataset.name)));
       if (edit) row.querySelector('.files-link')?.insertAdjacentHTML('beforeend', offlineEditChipHtml(edit));
     });
-    body.querySelectorAll('.files-link').forEach((link) => link.addEventListener('click', (event) => {
+    const listing = body.querySelector('#offline-listing');
+    FV.render(listing, { ...node, path: at.sub }, { href: () => '#', raw: () => '', emptyRoot: 'Empty folder', shows: () => true, onRows: chips });
+    chips([...listing.querySelectorAll('.files-row')]);
+    listing.addEventListener('click', (event) => {
+      const link = event.target.closest('.files-link');
+      if (!link) return;
       event.preventDefault();
       offlineGo(pin.id, FV.join(at.sub, link.closest('.files-row').dataset.name));
-    }));
-    wireOfflineListKeys(body);
+    });
     return;
   }
   await showOfflineFile(body, pin, node, status, at.pin);

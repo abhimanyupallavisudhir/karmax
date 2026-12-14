@@ -100,18 +100,25 @@
     });
   }
 
+  // Date formats, made once: toLocale*String builds one per call, which a big folder's drawing felt.
+  const formats = new Map();
+  const format = (options) => {
+    const key = JSON.stringify(options);
+    if (!formats.has(key)) formats.set(key, typeof Intl !== 'undefined' ? new Intl.DateTimeFormat(undefined, options) : { format: (d) => d.toLocaleString(undefined, options) });
+    return formats.get(key);
+  };
   // When it changed, short: today's time, Yesterday, a date this year, else with the year.
   function formatModified(ms, now = Date.now()) {
     if (!Number.isFinite(ms) || ms <= 0) return '';
     const when = new Date(ms), today = new Date(now);
     const day = (d) => new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
     const days = Math.round((day(today) - day(when)) / 86_400_000);
-    if (days === 0) return `Today ${when.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })}`;
+    if (days === 0) return `Today ${format({ hour: '2-digit', minute: '2-digit' }).format(when)}`;
     if (days === 1) return 'Yesterday';
-    return when.toLocaleDateString(undefined, when.getFullYear() === today.getFullYear()
-      ? { day: 'numeric', month: 'short' } : { day: 'numeric', month: 'short', year: 'numeric' });
+    return format(when.getFullYear() === today.getFullYear()
+      ? { day: 'numeric', month: 'short' } : { day: 'numeric', month: 'short', year: 'numeric' }).format(when);
   }
-  const fullTime = (ms) => (Number.isFinite(ms) && ms > 0 ? new Date(ms).toLocaleString(undefined, { dateStyle: 'full', timeStyle: 'short' }) : '');
+  const fullTime = (ms) => (Number.isFinite(ms) && ms > 0 ? format({ dateStyle: 'full', timeStyle: 'short' }).format(new Date(ms)) : '');
   // A Photos group: Today, Yesterday, then the day.
   function dayLabel(ms, now = Date.now()) {
     if (!Number.isFinite(ms) || ms <= 0) return 'Undated';
@@ -156,7 +163,7 @@
   }
 
   // The column headers sort (when the caller can re-draw); in a grid, the same three as a compact strip.
-  function headerHtml(cls, sort, ctx) {
+  function headerHtml(cls, sort, ctx, count = '') {
     return `<div class="${cls}" role="group" aria-label="Sort by">${Object.entries(SORTS).map(([key, label]) => {
       const on = sort.key === key;
       const arrow = on ? `<span class="files-sort-arrow" aria-hidden="true">${sort.dir === 1 ? '↑' : '↓'}</span>` : '';
@@ -164,14 +171,16 @@
         : `Sort by ${label.toLowerCase()} (folders stay first)`;
       return ctx.onSort ? `<button type="button" class="files-col files-col-${key}${on ? ' sorted' : ''}" data-sort="${key}" aria-pressed="${on}" title="${esc(hint)}">${label}${arrow}</button>`
         : `<span class="files-col files-col-${key}">${label}</span>`;
-    }).join('')}</div>`;
+    }).map((html, i) => (i === 1 ? count + html : html)).join('')}</div>`;
   }
 
   /** When a photo was taken, as Photos orders and groups them (today: when it last changed). */
   const photoTime = (entry) => entry.modified;
   /** A folder's photos and videos as Photos shows them: newest first (undated last), then by name. */
   function photoEntries(entries) {
-    return sortEntries((entries || []).filter(isPhoto), { key: 'modified', dir: -1 });
+    const byName = (a, b) => { const x = label(a), y = label(b); return (collator ? collator.compare(x, y) : 0) || (x < y ? -1 : x > y ? 1 : 0); };
+    const when = (entry) => { const t = photoTime(entry); return Number.isFinite(t) && t > 0 ? t : -Infinity; };
+    return (entries || []).filter(isPhoto).map((entry) => [when(entry), entry]).sort((a, b) => (b[0] - a[0]) || byName(a[1], b[1])).map(([, entry]) => entry);
   }
   // The local day a time falls on (Photos' groups), cheaply: one Date, no formatting.
   const dayKey = (ms) => { if (!Number.isFinite(ms) || ms <= 0) return 'undated'; const d = new Date(ms); return `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`; };
@@ -245,7 +254,7 @@
       let here = i;
       for (;;) {
         const j = step(here, down);
-        if (j < 0 || Math.abs(top(j) - from) > page - pitch) break;
+        if (j < 0 || Math.abs(top(j) - from) > page - (pitch - gap)) break;
         here = j;
       }
       return here !== i ? here : down ? Math.min(n - 1, i + 1) : Math.max(0, i - 1);
@@ -327,9 +336,12 @@
     }
     shellHtml(sort) {
       const ctx = this.ctx;
-      if (this.layout === 'list') return `${headerHtml('files-head', sort, ctx)}<ul class="files-list" role="list"></ul>`;
-      if (this.layout === 'grid') return `${ctx.onSort ? headerHtml('files-head files-grid-head', sort, ctx) : ''}<ul class="files-list files-grid" role="list"></ul>`;
-      return '<div class="files-photos"></div>';
+      // A big folder says how big, compactly (the rows below are only those near the screen).
+      const n = this.all.length;
+      const count = n > DRAW_ALL ? `<span class="files-count" title="${this.layout === 'photos' ? 'Photos and videos in this folder' : 'Items in this folder'}">${esc(n.toLocaleString())}${this.layout === 'photos' ? '' : ' items'}</span>` : '';
+      if (this.layout === 'list') return `${headerHtml('files-head', sort, ctx, count)}<ul class="files-list" role="list"></ul>`;
+      if (this.layout === 'grid') return `${ctx.onSort || count ? headerHtml('files-head files-grid-head', sort, ctx, count) : ''}<ul class="files-list files-grid" role="list"></ul>`;
+      return `<div class="files-photos">${count}</div>`;
     }
     entryHtml(i) {
       const entry = this.shown[i], n = this.shown.length;
@@ -444,12 +456,18 @@
           out.push(section);
         });
         if (skipped) out.push(gapNode(skipped, 'div'));
-        reconcile(this.root, out);
+        const count = this.root.querySelector(':scope > .files-count');
+        reconcile(this.root, count ? [count, ...out] : out);
       }
       this.drawn = { a, b };
       this.root.dataset.drawn = `${a}-${b}`;
       // The caller's marks (selection, bookmarks, a row's ⋯) on the rows just drawn.
       if (made.length) this.ctx.onRows?.(made);
+    }
+    /** Where a move from entry `i` lands (layoutOf's move), measured as drawn now. */
+    move(i, dir, page) {
+      if (!this.geo) this.measure();
+      return this.lay.move(i, dir, page);
     }
     /** Draw entry `i` near the screen (scrolling to it if it is not) and answer its link. */
     reveal(i) {
@@ -543,14 +561,14 @@
     if (!view) return;
     const grid = view.layout !== 'list';
     if (ctx.keys !== false) body.addEventListener('keydown', (event) => {
-      if (event.target.closest?.('input, textarea, select, [contenteditable]')) return;
+      if (event.defaultPrevented || event.target.closest?.('input, textarea, select, [contenteditable]')) return;
       if (!['ArrowDown', 'ArrowUp', 'ArrowLeft', 'ArrowRight'].includes(event.key) || event.altKey || event.metaKey || event.ctrlKey) return;
       const row = document.activeElement?.closest?.('li.files-row[data-i]');
       if (!row && document.activeElement !== body && !body.contains(document.activeElement)) return;
       if (!grid && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')) return;
       event.preventDefault();
       const dir = { ArrowDown: 'down', ArrowUp: 'up', ArrowLeft: 'prev', ArrowRight: 'next' }[event.key];
-      view.reveal(view.lay.move(row ? Number(row.dataset.i) : -1, dir))?.focus();
+      view.reveal(view.move(row ? Number(row.dataset.i) : -1, dir))?.focus();
     }, { signal });
     if (ctx.onPhoto && view.layout === 'photos') body.addEventListener('click', (event) => {
       const link = event.target.closest?.('.files-photos .files-link');

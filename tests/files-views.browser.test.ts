@@ -621,8 +621,8 @@ it('moves, jumps, selects, previews, filters and opens with the keyboard in List
 
 // A large folder answers every key at once (#1342's review): a camera folder
 // of 20k photos is ordinary. What the keys' own script costs is held under
-// 100 ms; the frame after it is the browser drawing a folder whose every row is
-// in the page, measured beside a bare focus change for comparison.
+// 100 ms; the frame after it is measured beside a bare focus change for
+// comparison (only the rows near the screen are drawn: § Big folders).
 it('keeps ↓, a typed letter and a / filter keystroke cheap in a 20k-row folder', async () => {
   const f = await viewsFixture();
   const { page, errors, step, context } = await openConsole(browser, { viewport: { width: 1280, height: 820 } });
@@ -661,7 +661,9 @@ it('keeps ↓, a typed letter and a / filter keystroke cheap in a 20k-row folder
 
   await step(`${ROWS} rows`, async () => {
     await page.goto(`${f.server.url}/personal/site-builder/files/site`);
-    await page.locator(`.files-row[data-name="img_${ROWS - 1}.jpg"]`).waitFor({ state: 'attached', timeout: 60_000 });
+    await page.locator('.files-row[data-name="img_00000.jpg"]').waitFor({ timeout: 60_000 });
+    // Only the rows near the screen are in the page (§ Big folders; tests/files-big-folder.browser.test.ts goes to 100k).
+    expect(await page.locator('#files-body .files-row').count()).toBeLessThan(200);
     await page.keyboard.press('ArrowDown');
     await page.waitForTimeout(1100);
   });

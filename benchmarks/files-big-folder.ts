@@ -169,7 +169,7 @@ async function measureFolder(rows: number) {
           const w = window as any;
           w.rowsAt = null;
           const watch = new MutationObserver(() => {
-            if (w.rowsAt || !document.querySelector('#files-body .files-row[data-name^="IMG_"], #files-body .files-row[data-name^="VID_"]')) return;
+            if (w.rowsAt || !document.querySelector('#files-body .files-row[data-name^="IMG_"], #files-body .files-row[data-name^="VID_"], #files-body .files-row[data-name^="DOC_"]')) return;
             watch.disconnect();
             requestAnimationFrame(() => setTimeout(() => { w.rowsAt = performance.now() - w.clickAt; }));
           });
@@ -177,7 +177,9 @@ async function measureFolder(rows: number) {
           w.clickAt = performance.now();
           document.querySelector('.files-row[data-name="big"] .files-link').click();
         });
-        await page.waitForFunction(() => (window as any).rowsAt !== null, null, { timeout: 180_000 });
+        await page.waitForFunction(() => (window as any).rowsAt !== null, null, { timeout: 180_000 }).catch(async (error) => {
+          throw new Error(`first rows, run ${run}: ${error.message}; at ${page.url()}: ${await page.locator('#files-body').innerText().catch(() => '?')}`.slice(0, 2000));
+        });
         firstRows.push(await page.evaluate(() => (window as any).rowsAt));
       }
       await page.waitForTimeout(500);
