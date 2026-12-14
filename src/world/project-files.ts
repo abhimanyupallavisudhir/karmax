@@ -1582,7 +1582,7 @@ async function readChunks(chunks: AsyncIterable<Buffer>): Promise<Buffer> {
 
 /** Many blobs of a mirror through one `git cat-file --batch`, each handed to
  * `visit` by its index as it arrives (one blob held at a time). */
-async function catBlobs(mirror: string, ids: string[], visit: (index: number, data: Buffer) => void): Promise<void> {
+export async function catBlobs(mirror: string, ids: string[], visit: (index: number, data: Buffer) => void): Promise<void> {
   if (!ids.length) return;
   await new Promise<void>((resolve, reject) => {
     const child = spawn('git', ['-c', 'core.hooksPath=/dev/null', 'cat-file', '--batch'], { cwd: mirror, stdio: ['pipe', 'pipe', 'pipe'] });

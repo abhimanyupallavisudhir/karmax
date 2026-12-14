@@ -12,9 +12,9 @@ import { OUTSIDE_SHARE, type ShareRoot } from '../domain/file-shares.js';
 import {
   Folders, applyChanges, clearPlace, countPlace, deleteOrganizationTexts, dueTextJobs, finishTextJob, hasFileText, indexedPlace, indexedPlaces, lockPlace,
   notePlace, onIndexWork, placesToIndex, putFileText, putFolderListing, queueTextJobs, searchIndex, sharedTrigrams, sweepGone, updatePlace,
-  type IndexEntry, type IndexHit, type IndexedPlace, type SearchArea, type SearchCursor,
+  type IndexEntry, type IndexHit, type IndexedPlace, type SearchArea, type SearchCursor, type TextJob,
 } from '../store/file-search.js';
-import { FileNotFoundError, splitPath } from '../world/project-files.js';
+import { FileNotFoundError, catBlobs, splitPath } from '../world/project-files.js';
 import type { ProjectFiles } from '../world/project-files.js';
 import type { FilesActivity, FilesCaller, Layout } from './files-activity.js';
 import type { ResticResources, SnapshotEntry } from '../world/restic-engine.js';
@@ -288,7 +288,10 @@ function areaIn(place: string, placeSegments: string[], segments: string[], file
 
 /** How long one step of a walk may run before the indexer turns to other work (ms). */
 const SLICE_MS = 5_000;
-const TEXT_BATCH = 20;
+/** Texts a step takes: a repository's are read through one Git process, data's one by one (stop() ends between them). */
+const TEXT_BATCH = 200;
+/** The most of one file's bytes read for its text. */
+const TEXT_READ_MAX = 4 * 1024 * 1024;
 const TIP_CHECK_MS = 10 * 60_000;
 /**
  * Files and folders a walk writes per second by default (KARMAX_FILE_INDEX_RATE):
@@ -356,7 +359,7 @@ export class FilesIndexer {
   /** Every step until nothing is left (tests and the benchmark call it directly). */
   async runUntilIdle(maxSteps = Number.MAX_SAFE_INTEGER): Promise<number> {
     let steps = 0;
-    for (; steps < maxSteps; steps++) {
+    for (; steps < maxSteps && !this.halted; steps++) {
       const step = await this.step();
       if (!step) break;
     }
@@ -454,8 +457,9 @@ export class FilesIndexer {
 
   // ── Git ──
 
-  private async withMirror<T>(place: IndexedPlace, read: (mirror: string, commit: string, checkout: Layout['checkouts'][number]) => Promise<T>): Promise<T | undefined> {
-    const layout = await this.deps.activity.layout(place.projectId);
+  private async withMirror<T>(place: Pick<IndexedPlace, 'projectId' | 'place'>, read: (mirror: string, commit: string, checkout: Layout['checkouts'][number]) => Promise<T>,
+    known?: Layout): Promise<T | undefined> {
+    const layout = known ?? await this.deps.activity.layout(place.projectId);
     const checkout = layout.checkouts.find((candidate) => candidate.name === place.place);
     if (!checkout || !this.deps.git) return undefined;
     const credential = await this.deps.git(place.projectId, checkout.sshUrl);
@@ -582,7 +586,7 @@ export class FilesIndexer {
       if (textJobs.length >= 500) await this.queueWalkTexts(place, walkable.version, textJobs.splice(0));
       wrote += entries.length + 1;
       await this.pace(entries.length + 1);
-      if (Date.now() - started > SLICE_MS && stack.length) {
+      if ((this.halted || Date.now() - started > SLICE_MS) && stack.length) {
         await this.queueWalkTexts(place, walkable.version, textJobs.splice(0));
         return { place: place.place, wrote };
       }
@@ -600,6 +604,8 @@ export class FilesIndexer {
     const db = this.deps.store.db;
     let at = from, wrote = 0;
     for (let round = 0; round < 20; round++) {
+      // Stopped: the place stays stale and a later run applies again from its version (applying is idempotent, as after a crash).
+      if (this.halted) return { place: place.place, wrote };
       const target = await currentVersion();
       if (!target) break;
       if (target !== at) {
@@ -610,6 +616,7 @@ export class FilesIndexer {
           await db.transaction(async () => { await lockPlace(db, place.projectId, place.place); await applyChanges(db, place.projectId, place.place, slice, changed.at); });
           wrote += slice.length;
           await this.pace(slice.length);
+          if (this.halted) return { place: place.place, wrote };
         }
         at = target;
         continue;
@@ -660,37 +667,77 @@ export class FilesIndexer {
     }
   }
 
-  /** A batch of text jobs: each source read once (by its content id, whatever version holds it), its text kept. */
+  /**
+   * A batch of text jobs: each source read once (by its content id, whatever
+   * version holds it), its text kept. A project's layout is read once a batch;
+   * a repository's blobs through one `git cat-file --batch`; data's files one by
+   * one with the native reader (in this process). stop() ends the batch between
+   * reads; what is left stays queued.
+   */
   private async texts(): Promise<boolean> {
     const db = this.deps.store.db;
     const jobs = await dueTextJobs(db, TEXT_BATCH, this.now());
     if (!jobs.length) return false;
     const failed: string[] = [];
+    const layouts = new Map<string, Promise<Layout>>();
+    const layoutOf = (projectId: string) => {
+      let layout = layouts.get(projectId);
+      if (!layout) layouts.set(projectId, layout = this.deps.activity.layout(projectId));
+      return layout;
+    };
+    const retry = async (job: TextJob, error: unknown) => {
+      if ((job.attempts ?? 0) >= 4) await finishTextJob(db, job);
+      else await finishTextJob(db, job, this.now() + 60_000 * 2 ** (job.attempts ?? 0));
+      failed.push(`${job.path}: ${error instanceof Error ? error.message : String(error)}`);
+    };
+    // Not text after all (binary bytes behind a text name), or no longer there: nothing to keep.
+    const keep = async (job: TextJob, text: { text: string; truncated: boolean } | undefined) => {
+      if (text) await putFileText(db, { organizationId: job.organizationId, source: job.source, extractor: 'text', text: text.text, truncated: text.truncated }, this.now());
+      await finishTextJob(db, job);
+    };
+    const repositories = new Map<string, TextJob[]>();
+    const data: TextJob[] = [];
     for (const job of jobs) {
       if (this.halted) break;
       try {
         if (await hasFileText(db, job.organizationId, job.source) || !(await contentIndexing(this.deps.store, job.projectId, job.place))) { await finishTextJob(db, job); continue; }
-        const filesPath = await this.filesPathOf(job.projectId, job.place, job.path);
-        const id = job.source.slice(2);
+        if (job.source.startsWith('g-')) {
+          const key = `${job.projectId}\0${job.place}`;
+          repositories.set(key, [...(repositories.get(key) ?? []), job]);
+        } else data.push(job);
+      } catch (error) { await retry(job, error); }
+    }
+    for (const group of repositories.values()) {
+      if (this.halted) break;
+      try {
+        const { projectId, place } = group[0]!;
+        const texts = new Map<number, { text: string; truncated: boolean }>();
+        const read = this.deps.git ? await this.withMirror({ projectId, place }, async (mirror) => {
+          await catBlobs(mirror, group.map((job) => job.source.slice(2)), (index, bytes) => {
+            const text = bytes.length <= TEXT_READ_MAX ? textOf(bytes) : undefined;
+            if (text) texts.set(index, text);
+          });
+          return true;
+        }, await layoutOf(projectId)) : undefined;
+        // The repository is no longer in the project (or not readable here): its texts are not kept.
+        for (const [index, job] of group.entries()) await keep(job, read ? texts.get(index) : undefined);
+      } catch (error) { for (const job of group) await retry(job, error); }
+    }
+    for (const job of data) {
+      if (this.halted) break;
+      try {
+        const filesPath = this.filesPathIn(await layoutOf(job.projectId), job.place, job.path);
         const bytes = filesPath !== undefined && this.deps.files
-          ? await this.deps.files.versionBytes(job.projectId, filesPath, id, { data: true, view: { kind: 'default' } }, 4 * 1024 * 1024) : undefined;
-        const text = bytes ? textOf(bytes) : undefined;
-        // Not text after all (binary bytes behind a text name), or no longer there: nothing to keep.
-        if (text) await putFileText(db, { organizationId: job.organizationId, source: job.source, extractor: 'text', text: text.text, truncated: text.truncated }, this.now());
-        await finishTextJob(db, job);
-      } catch (error) {
-        if ((job.attempts ?? 0) >= 4) await finishTextJob(db, job);
-        else await finishTextJob(db, job, this.now() + 60_000 * 2 ** (job.attempts ?? 0));
-        failed.push(`${job.path}: ${error instanceof Error ? error.message : String(error)}`);
-      }
+          ? await this.deps.files.versionBytes(job.projectId, filesPath, job.source.slice(2), { data: true, view: { kind: 'default' } }, TEXT_READ_MAX) : undefined;
+        await keep(job, bytes ? textOf(bytes) : undefined);
+      } catch (error) { await retry(job, error); }
     }
     // One line a batch: a source that cannot be read (a repository gone) fails every text of it alike.
     if (failed.length) console.warn(`[file search] text of ${failed.length} file${failed.length === 1 ? '' : 's'} not read, tried again later (${failed[0]}${failed.length > 1 ? ', …' : ''})`);
     return true;
   }
 
-  private async filesPathOf(projectId: string, place: string, inside: string): Promise<string | undefined> {
-    const layout = await this.deps.activity.layout(projectId);
+  private filesPathIn(layout: Layout, place: string, inside: string): string | undefined {
     const segments = layout.mounts.find((mount) => mount.id === place)?.segments ?? layout.checkouts.find((checkout) => checkout.name === place)?.segments;
     return segments ? [...segments, ...inside.split('/')].filter(Boolean).join('/') : undefined;
   }

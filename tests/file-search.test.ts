@@ -182,6 +182,49 @@ describe.each(backends)('search in Files ($name)', ({ postgres }) => {
     } finally { console.warn = warn; }
   }, 180_000);
 
+  it('reads a batch of a repository\'s texts through one Git process, not one read per file, and a direct run stops between steps too', async () => {
+    // Lead's review of f3ab0abb: 2,100 files committed at once cost ~35 ms each
+    // (a layout, a mirror and three Git processes per file), and a run awaited by
+    // close() went on through the whole queue.
+    const f = await fixture(postgres);
+    await f.search(f.maintainer, 'x');
+    await f.indexer.runUntilIdle();
+    const indexer = (f.gateway as any).filesSearch().indexer;
+    const original = indexer.deps.files;
+    let perFile = 0;
+    indexer.deps.files = { versionBytes: (...args: unknown[]) => { perFile++; return original.versionBytes(...args); } };
+    const notes = Array.from({ length: 45 }, (_, i) => ({ op: 'write', path: `site/docs/notes/note-${i}.md`, text: `quokka${i} lives here\n`, expect: null }));
+    expect((await f.change(f.developer, notes)).status).toBe(200);
+    const started = Date.now();
+    await f.indexer.runUntilIdle();
+    const elapsed = Date.now() - started;
+    expect(perFile).toBe(0);
+    expect(f.paths(await f.search(f.maintainer, 'quokka7'))).toEqual(['site/docs/notes/note-7.md']);
+    expect(f.paths(await f.search(f.maintainer, 'quokka44'))).toEqual(['site/docs/notes/note-44.md']);
+    console.log(`[file search] ${notes.length} Git texts read in ${elapsed} ms (${(elapsed / notes.length).toFixed(1)} ms a file)`);
+    // Data's texts are read one by one with the native reader, in this process (no Git, no child process): measured, not batched.
+    const texts = Array.from({ length: 45 }, (_, i) => ({ op: 'write', path: `site/data/raw/texts/t-${i}.txt`, text: `wombat${i}\n`, expect: null }));
+    expect((await f.change(f.maintainer, texts)).status).toBe(200);
+    const dataStarted = Date.now();
+    await f.indexer.runUntilIdle();
+    const dataElapsed = Date.now() - dataStarted;
+    expect(f.paths(await f.search(f.maintainer, 'wombat9'))).toEqual(['site/data/raw/texts/t-9.txt']);
+    console.log(`[file search] ${texts.length} data texts read in ${dataElapsed} ms (${(dataElapsed / texts.length).toFixed(1)} ms a file)`);
+
+    // A direct run (tests, the benchmark) ends after the step in hand once stopped.
+    const writes = Array.from({ length: 60 }, (_, i) => ({ op: 'write', path: `site/data/raw/notes/n-${i}.txt`, text: `note ${i}\n`, expect: null }));
+    expect((await f.change(f.maintainer, writes)).status).toBe(200);
+    let reads = 0;
+    indexer.deps.files = { versionBytes: async () => { reads++; await new Promise((resolve) => setTimeout(resolve, 100)); return undefined; } };
+    const running = indexer.runUntilIdle();
+    while (reads < 2) await new Promise((resolve) => setTimeout(resolve, 20));
+    const stopping = Date.now();
+    await indexer.stop();
+    await running;
+    expect(Date.now() - stopping).toBeLessThan(1_000);
+    expect(reads).toBeLessThan(20);
+  }, 180_000);
+
   it('finds files by their text, with the match marked, as the project chooses (names only, automatic, everything)', async () => {
     const f = await fixture(postgres);
     await f.search(f.maintainer, 'x');
