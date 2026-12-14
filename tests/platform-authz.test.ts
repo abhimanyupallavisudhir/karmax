@@ -427,8 +427,9 @@ describe('KarmaxApi cross-project / cross-tenant scope', () => {
       ceiling: ['repository:write'], grantorCaps: elevatedAuthorization.capabilities,
       delegationId: elevatedAuthorization.delegationId,
     }));
+    // repository:write covers repository:create, so the attenuated token holds both.
+    expect([...resumed.record.caps].sort()).toEqual(['repository:create', 'repository:write']);
     expect(resumed.record).toMatchObject({
-      caps: ['repository:write'],
       humanSubject: { kind: 'user', userId: 'a', presence: 'delegated',
         externalIdentities: { githubAccountId: '42' } },
       externalIdentities: { githubAccountId: '42' },
@@ -451,7 +452,7 @@ describe('KarmaxApi cross-project / cross-tenant scope', () => {
       projectId: mine, organizationId,
       ceiling: ['repository:write'], grantorCaps: autonomousAuthorization.capabilities,
     }));
-    expect(autonomousRetry.record.caps).toEqual(['repository:write']);
+    expect([...autonomousRetry.record.caps].sort()).toEqual(['repository:create', 'repository:write']);
     expect(autonomousRetry.record.humanSubject).toBeUndefined();
   });
 
