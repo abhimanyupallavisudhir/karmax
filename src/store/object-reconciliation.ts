@@ -23,6 +23,7 @@
  * Nothing a record names is ever deleted: every deletion re-checks
  * `Store.objectKeyReferenced` first, and the purge checks it again.
  */
+import { derivedObjectKey } from '../domain/derivatives.js';
 import { checkRepositoryUsage } from './repository-usage.js';
 import type { Store } from './db.js';
 import type { ListedObject, ObjectStore } from './objects.js';
@@ -58,6 +59,8 @@ export interface ObjectReferences {
   conversationExports: Set<string>;
   /** Parts of agent conversation records moved to the store (`agent_history_archives`). */
   agentHistories: Set<string>;
+  /** Thumbnails and previews a derived record names (`derived_files`; tavya's cost, attributed to no organization). */
+  derived: Set<string>;
   /** Object keys of resource repository files (restic) in the managed store. */
   repositoryFiles: Set<string>;
   /** Deleted objects awaiting their purge (`object_tombstones`), and when. */
@@ -73,7 +76,7 @@ export interface ObjectReferences {
 export async function loadObjectReferences(db: { query(sql: string): Promise<Array<Record<string, unknown>>> }): Promise<ObjectReferences> {
   const json = (value: unknown): any => { try { return JSON.parse(String(value)); } catch { return undefined; } };
   const references: ObjectReferences = { chunks: new Set(), manifests: new Set(), attachments: new Map(), checkpoints: new Set(),
-    pendingCheckpointGc: new Set(), artifacts: new Set(), uploadParts: new Set(), conversationExports: new Set(), agentHistories: new Set(), repositoryFiles: new Set(),
+    pendingCheckpointGc: new Set(), artifacts: new Set(), uploadParts: new Set(), conversationExports: new Set(), agentHistories: new Set(), repositoryFiles: new Set(), derived: new Set(),
     tombstones: new Map(), pendingWrites: new Map(), taskOrganizations: new Map(), projectOrganizations: new Map(), gitPacks: new Set() };
   for (const row of await db.query('SELECT organizationId, chunkId, storageLocationId FROM resource_snapshot_chunks WHERE refs > 0')) {
     const location = row.storageLocationId == null ? '' : String(row.storageLocationId);
@@ -104,6 +107,12 @@ export async function loadObjectReferences(db: { query(sql: string): Promise<Arr
     if (typeof key === 'string') references.pendingCheckpointGc.add(key);
   }
   for (const row of await db.query('SELECT objectKey FROM promoted_artifacts')) references.artifacts.add(String(row.objectKey));
+  // Absent from a database older than this release, which the read-only dry run may be given.
+  for (const row of await db.query('SELECT organizationId, source, objects FROM derived_files').catch(() => []))
+    for (const object of (json(row.objects) ?? []) as Array<{ variant?: unknown }>)
+      if (typeof object?.variant === 'string') {
+        try { references.derived.add(derivedObjectKey(String(row.organizationId), String(row.source), object.variant)); } catch { /* not a valid key: nothing to keep */ }
+      }
   for (const row of await db.query('SELECT objectKey FROM conversation_exports')) references.conversationExports.add(String(row.objectKey));
   // Absent from a database older than this release, which the read-only dry run may be given.
   for (const row of await db.query('SELECT files FROM agent_history_archives').catch(() => []))
@@ -141,6 +150,7 @@ export function objectFamily(key: string): { family: string; owned: boolean } {
   if (parts[0] === 'checkpoints') return { family: 'checkpoint', owned: true };
   if (parts[0] === 'git') return { family: 'repository pack', owned: true };
   if (parts[0] === 'artifacts') return { family: 'artifact', owned: true };
+  if (parts[0] === 'derived') return { family: 'derived file', owned: true };
   if (parts[0] === 'resource-uploads') return { family: 'resource upload part', owned: true };
   if (parts[0] === 'conversation-exports') return { family: 'conversation export', owned: true };
   if (parts[0] === 'agent-histories') return { family: 'agent conversation record', owned: true };
@@ -174,6 +184,7 @@ function referenceState(key: string, references: ObjectReferences): string {
   if (parts[0] === 'checkpoints') return references.checkpoints.has(key) ? 'referenced' : 'no checkpoint row';
   if (parts[0] === 'git') return references.gitPacks.has(parts.slice(1, 4).join('/')) ? 'referenced' : 'no repository pack';
   if (parts[0] === 'artifacts') return references.artifacts.has(key) ? 'referenced' : 'no artifact row';
+  if (parts[0] === 'derived') return references.derived.has(key) ? 'referenced' : 'no derived record';
   if (parts[0] === 'resource-uploads') return references.uploadParts.has(key) ? 'referenced' : 'no upload session';
   if (parts[0] === 'conversation-exports') return references.conversationExports.has(key) ? 'referenced' : 'no export row';
   if (parts[0] === 'agent-histories') return references.agentHistories.has(key) ? 'referenced' : 'no archive row';

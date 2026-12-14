@@ -116,11 +116,12 @@ import { materializeGitCredential } from '../world/git-credential.js';
 type Repository = import('../domain/types.js').Repository;
 import { projectArtifactGallery, projectBookmarkGallery, projectFileBookmarkGallery, shownFileBookmarks, type GalleryEntry } from '../platform/artifact-gallery.js';
 import { FilesActivity, type FilesAccess, type FilesCaller } from '../platform/files-activity.js';
+import { Derivations, type DerivedVariant } from '../platform/derivations.js';
 import { FilesVersions } from '../platform/files-versions.js';
 import { activityActor } from '../domain/file-activity.js';
 import { checkOfflinePins, OFFLINE_CHECK_MAX } from '../world/offline-files.js';
 import { filesTopLevelData } from '../world/data-disk.js';
-import { FileAccessError, FileNotFoundError, ManifestTooLargeError, ProjectFiles, projectRepositoryCredential, splitPath, topLevelOpen, type FileNode, type FileView, type OpenedFile } from '../world/project-files.js';
+import { FileAccessError, FileNotFoundError, ManifestTooLargeError, ProjectFiles, projectRepositoryCredential, splitPath, topLevelOpen, type FileNode, type FileReadOptions, type FileView, type OpenedFile } from '../world/project-files.js';
 import { attemptKey, filesViewOpens, linkedTaskView, listTaskBranchViews, projectTaskByKey, taskBranchView, taskViewLabel } from '../platform/task-branch-views.js';
 import { CHANGE_LIMITS, FileConflictError, ProjectFileChanges, StorageQuotaError, type FileChange, type FileKeeping, type OfflineEditOrigin } from '../world/project-file-changes.js';
 import { ResumableUploads, UploadError } from '../world/resumable-uploads.js';
@@ -266,6 +267,8 @@ export interface GatewayDeps {
   checkpoints?: import('../world/checkpoint.js').WorldCheckpointService;
   /** The project Files reader (wiki features/project-files); built lazily when absent (tests). */
   projectFiles?: ProjectFiles;
+  /** Thumbnails and previews (wiki features/project-files § Thumbnails and previews); main.ts runs its worker. */
+  derivations?: import('../platform/derivations.js').Derivations;
   subscriptions?: import('../billing/subscriptions.js').SubscriptionBillingService;
   /** Auto top-up of managed compute (wiki features/managed-compute § Auto top-up). */
   computeTopUps?: import('../billing/compute-topups.js').ComputeTopUps;
@@ -7038,7 +7041,7 @@ export class Gateway {
             // Bookmarks (D8): whether this file or folder is one, which of a folder's entries are, and whether the caller may change that.
             const marks = view.kind === 'default' ? await this.filesActivity().bookmarkState(this.filesCaller(session, callerIdentity), projectId, relative,
               node.kind === 'directory' ? (node.entries ?? []).map((entry) => entry.name) : undefined).catch(() => undefined) : undefined;
-            return this.json(res, 200, { ...node, ...(named ? { view: { ...node.view, ...named } } : {}),
+            return this.json(res, 200, { ...await this.withDerived(projectId, node, url), ...(named ? { view: { ...node.view, ...named } } : {}),
               writable: await this.filesWritable(session, projectId, view, node),
               ...(marks ? { bookmarked: marks.bookmarked, mayBookmark: marks.mayBookmark, ...(marks.inside?.length ? { bookmarkedEntries: marks.inside } : {}) } : {}) });
           }
@@ -7046,6 +7049,7 @@ export class Gateway {
             res.setHeader('cache-control', 'private, no-cache');
             return this.json(res, 200, await this.projectFiles().manifest(projectId, relative, { data, view }));
           }
+          if (isDerivedVariant(url)) return await this.sendDerived(req, res, url, projectId, relative, { data, view });
           return await this.projectFiles().open(projectId, relative, { data, view },
             (file) => this.sendProjectFile(req, res, file, url.searchParams.has('download')));
         } catch (error) {
@@ -14057,6 +14061,52 @@ export class Gateway {
   }
 
   /** Files' activity log, Recent and bookmarks (wiki planned/files-drive D2, D7, D8). */
+  private derivationsService?: Derivations;
+  /** Thumbnails and previews: main.ts's (it runs the worker), else one that only reads what was made. */
+  private derivations(): Derivations {
+    return this.derivationsService ??= this.deps.derivations ?? new Derivations({ store: this.deps.store, ...(this.deps.objects ? { objects: this.deps.objects } : {}),
+      files: this.projectFiles(), activity: this.filesActivity() });
+  }
+
+  /**
+   * `?derived=1` on a folder: each file's thumbnail state beside its entry
+   * (`entry.derived`), read from what was made at write time — never the
+   * files themselves. Another answer is left as it is.
+   */
+  private async withDerived<T extends FileNode>(projectId: string, node: T, url: URL): Promise<T> {
+    if (url.searchParams.get('derived') !== '1' || node.kind !== 'directory' || !node.entries?.length) return node;
+    const states = await this.derivations().listing(projectId, node.entries).catch(() => undefined);
+    if (!states?.size) return node;
+    return { ...node, entries: node.entries.map((entry) => states.has(entry.name) ? { ...entry, derived: states.get(entry.name) } : entry) };
+  }
+
+  /**
+   * `…/raw?path=&derived=thumb|preview`: a file's thumbnail or preview, for a
+   * caller who can read the file there (`read`, decided by the route as for
+   * its bytes). None yet → 404 with `state` (`pending`, `none`, `failed`), and
+   * a file nobody derived is queued, so a later look finds it.
+   */
+  private async sendDerived(req: http.IncomingMessage, res: http.ServerResponse, url: URL, projectId: string, filePath: string, read: FileReadOptions): Promise<void> {
+    const variant = url.searchParams.get('derived') as DerivedVariant;
+    const node = await this.projectFiles().stat(projectId, filePath, read);
+    if (node.kind !== 'file') throw new FileNotFoundError(filePath);
+    const result = await this.derivations().object(projectId, filePath, node, variant);
+    if ('missing' in result) {
+      res.setHeader('cache-control', 'private, no-store');
+      return this.json(res, 404, { error: result.missing === 'pending' ? 'Preview not ready yet' : 'No preview', state: result.missing });
+    }
+    const { key, type, bytes } = result.found;
+    const etag = `"${key.split('/').slice(-2).join('/')}"`;
+    // Immutable for its content: the console's URL names the content (`v`), and a changed file gets a new one.
+    const headers = { ...artifactHeaders(type, `${path.posix.basename(filePath)}.${type === 'application/pdf' ? 'pdf' : type === 'image/jpeg' ? 'jpg' : 'webp'}`),
+      'cache-control': url.searchParams.has('v') ? 'private, max-age=604800, immutable' : 'private, no-cache', etag };
+    if (req.headers['if-none-match'] === etag) { res.writeHead(304, headers).end(); return; }
+    if (!this.deps.objects) throw new FileNotFoundError(filePath);
+    const data = await this.deps.objects.get(key);
+    res.writeHead(200, { ...headers, 'content-length': String(data.length || bytes) });
+    res.end(req.method === 'HEAD' ? undefined : data);
+  }
+
   private filesActivity(): FilesActivity {
     return this.filesActivityService ??= new FilesActivity({ store: this.deps.store, files: this.projectFiles(),
       git: projectRepositoryCredential(this.deps.store, { hosted: this.deps.hosted, githubApp: this.deps.githubApp }) });
@@ -14237,7 +14287,7 @@ export class Gateway {
           : this.shareChangesPlace(roots, segments, place, true));
         const marks = await this.filesActivity().bookmarkState(caller, projectId, relative,
           node.kind === 'directory' ? (node.entries ?? []).map((entry) => entry.name) : undefined).catch(() => undefined);
-        const { view: _view, source, ...rest } = node;
+        const { view: _view, source, ...rest } = await this.withDerived(projectId, node, url);
         return this.json(res, 200, { ...rest,
           source: source.kind === 'data' ? { kind: 'data', id: '', name: '', access: source.access } : source.kind === 'repository' ? source : { kind: 'project' },
           writable, ...(marks ? { bookmarked: marks.bookmarked, mayBookmark: marks.mayBookmark, ...(marks.inside?.length ? { bookmarkedEntries: marks.inside } : {}) } : {}) });
@@ -14246,6 +14296,7 @@ export class Gateway {
         res.setHeader('cache-control', 'private, no-cache');
         return this.json(res, 200, await this.projectFiles().manifest(projectId, relative, { data, view }));
       }
+      if (isDerivedVariant(url)) return await this.sendDerived(req, res, url, projectId, relative, { data, view });
       return await this.projectFiles().open(projectId, relative, { data, view }, (file) => this.sendProjectFile(req, res, file, url.searchParams.has('download')));
     } catch (error) {
       if (res.headersSent) return void res.destroy();
@@ -14617,10 +14668,11 @@ export class Gateway {
     };
     try {
       if (!raw) {
-        const node = relative(await this.projectFiles().stat(share.projectId, full, read));
+        const node = relative(await this.withDerived(share.projectId, await this.projectFiles().stat(share.projectId, full, read), url));
         return this.json(res, 200, { ...node, shared: { kind: share.nodeKind, link: share.kind, createdAt: share.createdAt,
           ...(share.expiresAt !== undefined ? { expiresAt: share.expiresAt } : {}) } });
       }
+      if (isDerivedVariant(url)) return await this.sendDerived(req, res, url, share.projectId, full, read);
       return await this.projectFiles().open(share.projectId, full, read,
         (file) => this.sendProjectFile(req, res, { ...file, node: relative(file.node) }, url.searchParams.has('download')));
     } catch (error) {
@@ -15737,6 +15789,12 @@ export function untrustedContentHeaders(mediaType: string, filename: string): Re
 
 /** {@link untrustedContentHeaders}, saved to disk instead of shown when `download`
  *  (a cross-origin `<a download>` is ignored by browsers, so the server must say it). */
+/** `derived=thumb|preview` on a file's raw route: its thumbnail or preview instead of its bytes. */
+function isDerivedVariant(url: URL): boolean {
+  const variant = url.searchParams.get('derived');
+  return variant === 'thumb' || variant === 'preview';
+}
+
 export function artifactHeaders(mediaType: string, filename: string, download = false): Record<string, string> {
   const headers = untrustedContentHeaders(mediaType, filename);
   return download ? { ...headers, 'content-disposition': headers['content-disposition']!.replace(/^inline/, 'attachment') } : headers;

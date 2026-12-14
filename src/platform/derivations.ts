@@ -2,7 +2,7 @@ import type { Store } from '../store/db.js';
 import type { ObjectStore } from '../store/objects.js';
 import {
   BACKFILL_QUEUED_MAX, DERIVE_LEASE_MS, claimDeriveJob, completeDeriveJob, deferDeriveJob, deriveJobs, derivedRecords, dropDeriveJob, enqueueDerivations, failDeriveJob,
-  refsOfHolder, releaseDerivedRefs, renewDeriveClaim, type DeriveJob, type DerivedRecord,
+  holdersWithPrefix, refsOfHolder, releaseDerivedRefs, renewDeriveClaim, type DeriveJob, type DerivedRecord,
 } from '../store/derivatives.js';
 import {
   DERIVERS, DERIVE_PRIORITY, DeriveRefusal, DeriveUnavailable, MEDIA_DERIVER, MEDIA_VARIANTS, derivedObjectKey, derivedSource, type DeriverSpec, type MediaMeta,
@@ -27,7 +27,7 @@ import type { FilesActivity } from './files-activity.js';
 
 /** What a listing tells of one file (with `?derived=1`). */
 export type DerivedState =
-  | ({ thumb: true } & Partial<Omit<MediaMeta, 'kind'>> & { kind?: MediaMeta['kind'] })
+  | ({ thumb: true; v: string } & Partial<Omit<MediaMeta, 'kind'>> & { kind?: MediaMeta['kind'] })
   | { pending: true }
   | { failed: true };
 
@@ -35,7 +35,8 @@ export type DerivedVariant = 'thumb' | 'preview';
 
 export interface DerivationsDeps {
   store: Store;
-  objects: ObjectStore;
+  /** Where derived objects are kept; without one nothing is made or served. */
+  objects?: ObjectStore;
   files: Pick<ProjectFiles, 'open'>;
   activity: Pick<FilesActivity, 'placeInfo' | 'filesPath' | 'layout' | 'locate'>;
   converters?: Converters;
@@ -76,7 +77,7 @@ export class Derivations {
   private get implementations(): Readonly<Record<string, Deriver>> { return this.deps.implementations ?? DERIVER_IMPLEMENTATIONS; }
 
   /** Whether this server makes thumbnails at all (it has a converter host; it may be down for a while). */
-  get thumbnails(): boolean { return !!this.deps.converters && !!this.implementations[MEDIA_DERIVER.name]; }
+  get thumbnails(): boolean { return !!this.deps.converters && !!this.deps.objects && !!this.implementations[MEDIA_DERIVER.name]; }
 
   /** The derivers whose jobs this server can run now. */
   runnable(): string[] {
@@ -169,7 +170,7 @@ export class Derivations {
 
   /** Run the queue in the background, `concurrency` jobs at a time, until `stop`. */
   start(): void {
-    if (this.running || !this.registry.some((spec) => this.implementations[spec.name])) return;
+    if (this.running || !this.deps.objects || !this.registry.some((spec) => this.implementations[spec.name])) return;
     this.running = true;
     const concurrency = Math.max(1, this.deps.concurrency ?? 2);
     for (let at = 0; at < concurrency; at++) this.loops.push(this.loop());
@@ -217,10 +218,10 @@ export class Derivations {
       const { output, holder } = result;
       let bytes = 0;
       for (const object of output.objects) {
-        await this.deps.objects.put(derivedObjectKey(job.organizationId, job.source, object.variant), object.data, object.type);
+        await this.deps.objects!.put(derivedObjectKey(job.organizationId, job.source, object.variant), object.data, object.type);
         bytes += object.data.length;
       }
-      const ref = holder ? { holder: holder.repository, sample: sample(holder.content) } : job.source.startsWith('g-') ? { holder: `git:${job.projectId}/${job.place}`, sample: [] } : undefined;
+      const ref = holder ? { holder: holder.repository, sample: sample(holder.content) } : job.source.startsWith('g-') ? { holder: gitHolder(job.projectId, job.place), sample: [] } : undefined;
       await completeDeriveJob(this.deps.store.db, job, { objects: output.objects.map((object) => ({ variant: object.variant, bytes: object.data.length, type: object.type })),
         ...(output.meta ? { meta: output.meta } : {}), bytes }, ref, this.now());
       outcome = { ...outcome, ...(output.bytesRead !== undefined ? { bytesRead: output.bytesRead } : {}), bytes, ok: true };
@@ -313,22 +314,31 @@ export class Derivations {
     }
   }
 
+  /** A project is deleted: what only its Git repositories held goes (its data went with its resources). */
+  async projectRemoved(projectId: string): Promise<void> {
+    await this.removed(await holdersWithPrefix(this.deps.store.db, `${gitHolder(projectId, '')}`));
+  }
+
   private async release(organizationId: string, holder: string, sources: string[]): Promise<number> {
     let deleted = 0;
     for (const record of await releaseDerivedRefs(this.deps.store.db, organizationId, holder, sources))
       for (const object of record.objects) {
-        await this.deps.objects.delete(derivedObjectKey(organizationId, record.source, object.variant))
+        await this.deps.objects!.delete(derivedObjectKey(organizationId, record.source, object.variant))
           .then(() => { deleted++; }, (error) => this.deps.log?.(`derivations: could not delete ${record.source}/${object.variant}: ${message(error)}`));
       }
     return deleted;
   }
 }
 
+/** A project's repository, as a holder of the Git blobs derived from it. */
+function gitHolder(projectId: string, repository: string): string { return `git:${projectId}/${repository}`; }
+
 function recordState(record: DerivedRecord): DerivedState {
   const meta = (record.meta ?? {}) as Partial<MediaMeta>;
   const thumb = record.objects.some((object) => object.variant === MEDIA_VARIANTS.thumb);
   if (!thumb) return { failed: true };
-  return { thumb: true, ...(meta.kind ? { kind: meta.kind } : {}), ...(meta.width ? { width: meta.width, height: meta.height } : {}),
+  // `v` names the content (and the deriver's version) for the URL a browser caches it under; the reader can read the file anyway.
+  return { thumb: true, v: `${record.source.slice(2, 14)}${record.deriverVersion}`, ...(meta.kind ? { kind: meta.kind } : {}), ...(meta.width ? { width: meta.width, height: meta.height } : {}),
     ...(meta.taken ? { taken: meta.taken } : {}), ...(meta.duration ? { duration: meta.duration } : {}), ...(meta.pages ? { pages: meta.pages } : {}),
     ...(meta.preview ? { preview: meta.preview } : {}) };
 }

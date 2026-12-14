@@ -489,7 +489,8 @@ export class ProjectResourceService {
   private edge?: () => string | undefined;
   /** Derived files (thumbnails, previews; src/platform/derivations.ts): told after a prune, which may have removed the last copy of
    * some content, and when a resource's repositories go — so derived objects go with what they were made of. */
-  derivedFiles?: { pruned(repository: string, native: () => Promise<NativeRepository>): Promise<void>; removed(repositories: readonly string[]): Promise<void> };
+  derivedFiles?: { pruned(repository: string, native: () => Promise<NativeRepository>): Promise<unknown>; removed(repositories: readonly string[]): Promise<unknown>;
+    projectRemoved(projectId: string): Promise<unknown> };
 
   /** `repositories.world` is where a remote sandbox reaches the repositories
    * (the public URL); this host's own restic uses a loopback port. */
@@ -1707,6 +1708,7 @@ export class ProjectResourceService {
 
   async deleteProject(projectId: string): Promise<void> {
     for (const attachment of (await this.store.listResourceAttachments(projectId, true))) await this.deleteAttachment(attachment.id);
+    await this.derivedFiles?.projectRemoved(projectId).catch((error) => console.warn(`project ${projectId}: derived files not released: ${message(error)}`));
     (await this.store.kvDelete(`project-environment:${projectId}`));
     (await this.store.kvDelete(`project-environment-builds:${projectId}`));
     (await this.store.kvDelete(`project-services:${projectId}`));

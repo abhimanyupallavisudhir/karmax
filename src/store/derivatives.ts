@@ -419,6 +419,12 @@ export async function refsOfHolder(db: SqlDatabase, holder: string, after: strin
   return rows.map((row) => ({ organizationId: String(row.organizationId), source: String(row.source), sample: JSON.parse(String(row.sample)) as string[] }));
 }
 
+/** The holders whose names start with `prefix` (a project's Git repositories: `git:<project>/`), by an index range. */
+export async function holdersWithPrefix(db: SqlDatabase, prefix: string): Promise<string[]> {
+  const end = prefix.slice(0, -1) + String.fromCharCode(prefix.charCodeAt(prefix.length - 1) + 1);
+  return (await db.prepare('SELECT DISTINCT holder FROM derived_refs WHERE holder >= ? AND holder < ?').all(prefix, end) as Row[]).map((row) => String(row.holder));
+}
+
 /**
  * A repository no longer holds these sources: their refs go, and each source
  * no repository holds any more loses its records, whose objects the caller
