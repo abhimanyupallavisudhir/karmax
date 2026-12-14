@@ -97,7 +97,7 @@ export function candidateName(name: string, n: number, folder = false): string {
 
 export type ImportState = 'queued' | 'running' | 'paused' | 'done' | 'cancelled' | 'failed';
 /** Why an import waits: the organization's storage is full; the account must be signed in again; the provider is limiting requests. */
-export type ImportPause = 'quota' | 'reconnect' | 'limited';
+export type ImportPause = 'quota' | 'reconnect' | 'limited' | 'unavailable';
 
 export const ACTIVE_IMPORT_STATES: readonly ImportState[] = ['queued', 'running', 'paused'];
 

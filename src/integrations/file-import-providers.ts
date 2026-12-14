@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { GOOGLE_EXPORTS, GOOGLE_FOLDER, PROVIDER_NAMES, exportedName, googleUnimportable, type ImportProvider } from '../domain/file-imports.js';
 
 /**
@@ -148,9 +149,8 @@ abstract class Client {
     let fresh = false;
     for (let attempt = 0; ; attempt++) {
       await this.options.limiter.take(this.options.key, this.options.provider);
-      let token: string;
-      try { token = await this.options.token(fresh); }
-      catch (error) { throw new ProviderAuthError(error instanceof Error ? error.message : String(error)); }
+      // The token's own refusal goes up as it is (the caller judges it: sign in again, not theirs any more, or a service briefly down).
+      const token = await this.options.token(fresh);
       let response: Response;
       try {
         // Never followed: a redirect would carry the account's token to wherever it points.
@@ -318,8 +318,7 @@ class GoogleDrive extends Client implements SourceProvider {
       }
       const unimportable = googleUnimportable(mime);
       const size = file.size !== undefined ? Number(file.size) : undefined;
-      // Its head revision, which a download is pinned to (a part never comes from another revision); else its checksum.
-      entries.push({ id, name, kind: 'file', revision: file.headRevisionId ? `head:${String(file.headRevisionId)}` : String(file.md5Checksum ?? version),
+      entries.push({ id, name, kind: 'file', revision: binaryRevision(file),
         ...(size !== undefined && Number.isSafeInteger(size) ? { size } : {}), ...(modified !== undefined ? { modified } : {}),
         ...(unimportable ? { unimportable } : {}) });
     }
@@ -363,22 +362,44 @@ class GoogleDrive extends Client implements SourceProvider {
       const length = Number(response.headers.get('content-length'));
       return { body: this.stream(response, controller), ...(Number.isSafeInteger(length) && length >= 0 && response.headers.get('content-length') ? { size: length } : {}) };
     }
-    const head = /^head:(.+)$/.exec(entry.revision ?? '')?.[1];
-    let response: Response;
-    try {
-      response = await this.request(this.url(head ? `files/${encodeURIComponent(entry.id)}/revisions/${encodeURIComponent(head)}` : `files/${encodeURIComponent(entry.id)}`,
-        { alt: 'media', supportsAllDrives: 'true', acknowledgeAbuse: 'false' }), { signal: controller.signal, headers: rangeHeader(options.offset, options.length) }, true);
-    } catch (error) {
-      // The revision listed is gone: the file changed since (Google keeps a file's old revisions a while, not for ever).
-      if (head && error instanceof ProviderNotFound) throw new ProviderError('It changed while being imported: import it again.', 409);
-      throw error;
-    }
+    // Pinned to the revision listed without Google's revisions endpoint (viewers may not read it): a whole file's bytes are checked
+    // against its listed MD5 as they stream; a part (or a file with no MD5) is fetched only while the file's revision is still the
+    // one listed, asked before and after. Either way a file that changed meanwhile is never kept as a mix of two revisions.
+    const md5 = /\/md5:([0-9a-f]{32})$/.exec(entry.revision ?? '')?.[1];
+    const whole = !options.offset && options.length === undefined;
+    if (!(whole && md5)) await this.pinned(entry);
+    const response = await this.request(this.url(`files/${encodeURIComponent(entry.id)}`, { alt: 'media', supportsAllDrives: 'true', acknowledgeAbuse: 'false' }),
+      { signal: controller.signal, headers: rangeHeader(options.offset, options.length) }, true);
     if (options.offset && response.status !== 206) {
       await response.body?.cancel().catch(() => undefined);
       throw new ProviderError('Google Drive did not resume the download where it stopped.', 502);
     }
-    return { body: this.stream(response, controller) };
+    const body = this.stream(response, controller);
+    const pinned = () => this.pinned(entry);
+    return {
+      body: (async function* () {
+        const hash = whole && md5 ? createHash('md5') : undefined;
+        for await (const chunk of body) { hash?.update(chunk); yield chunk; }
+        if (hash ? hash.digest('hex') !== md5 : true) { if (hash) throw new ProviderError(CHANGED_WHILE, 409); await pinned(); }
+      })(),
+    };
   }
+
+  /** The file is still at the revision listed (else: it changed while being imported). */
+  private async pinned(entry: Pick<SourceEntry, 'id' | 'revision'>): Promise<void> {
+    const response = await this.request(this.url(`files/${encodeURIComponent(entry.id)}`, { fields: 'headRevisionId,md5Checksum,version', supportsAllDrives: 'true' }));
+    const now = binaryRevision(await response.json() as Record<string, unknown>);
+    if (now !== entry.revision) throw new ProviderError(CHANGED_WHILE, 409);
+  }
+}
+
+const CHANGED_WHILE = 'It changed while being imported: import it again.';
+
+/** A Drive file's revision as imports record it: its head revision and MD5 (`head:<id>/md5:<hex>`), else its version. */
+function binaryRevision(file: Record<string, unknown>): string {
+  const head = file.headRevisionId ? `head:${String(file.headRevisionId)}` : '';
+  const md5 = typeof file.md5Checksum === 'string' && /^[0-9a-f]{32}$/.test(file.md5Checksum) ? `/md5:${file.md5Checksum}` : '';
+  return head || md5 ? `${head}${md5}` : file.version !== undefined ? `v${String(file.version)}` : '';
 }
 
 /** An export link the account's token may go to: Google's own (docs.google.com, *.googleapis.com) over HTTPS, or the configured endpoint (tests). */

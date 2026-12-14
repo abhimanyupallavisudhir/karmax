@@ -72,6 +72,8 @@ export interface FakeProvider {
   bigExports: Set<string>;
   /** A size the listing says for a file, other than what it holds (it changed after being listed). */
   listedSize: Map<string, number>;
+  /** Google only: an MD5 the listing says for a file, other than its bytes' (it was edited, same size, after being listed). */
+  listedMd5: Map<string, string>;
   /** Folders the account may not list (Google: 403; Dropbox: restricted content). */
   forbidden: Set<string>;
   /** Google only: export links pointing here instead (another site). */
@@ -90,6 +92,16 @@ function contentOf(file: FakeFile): { size: number; read: (start: number, end: n
   return { size, read: (start, end) => generated(seed, size, start, end) };
 }
 
+/** What Drive lists as a file's MD5: its bytes' (for files up to 64 MiB; bigger generated ones get a stand-in, never checked whole). */
+function md5Of(file: FakeFile): string {
+  const content = contentOf(file);
+  if (file.revision || content.size > 64 * 1024 * 1024) return revisionOf(file);
+  const hash = crypto.createHash('md5');
+  for (const piece of content.read(0, content.size)) hash.update(piece);
+  return hash.digest('hex');
+}
+const headOf = (file: FakeFile) => `h${revisionOf(file).slice(0, 12)}`;
+
 function revisionOf(file: FakeFile): string {
   return file.revision ?? crypto.createHash('md5').update(file.bytes ?? Buffer.from(`${file.seed}:${file.size}`)).digest('hex');
 }
@@ -101,7 +113,7 @@ async function serve(kind: 'google' | 'dropbox', setup: (provider: FakeProvider)
   let cutDone = false;
   const provider = {
     url: '', token: 'token-1', folders: new Map(), files: new Map(), sharedDrives: [], log: [], sent: 0, bigExports: new Set(),
-    listedSize: new Map(), forbidden: new Set(), redirect: new Set(),
+    listedSize: new Map(), listedMd5: new Map(), forbidden: new Set(), redirect: new Set(),
     release() { held = false; for (const done of releases.splice(0)) done(); },
     add(file: FakeFile) { provider.files.set(file.id, file); return file; },
     folder(folder: FakeFolder) { provider.folders.set(folder.id, folder); return folder; },
@@ -182,7 +194,7 @@ async function serve(kind: 'google' | 'dropbox', setup: (provider: FakeProvider)
           ...(foldersOnly ? [] : [...provider.files.values()].filter((f) => f.parent === parent).map((f) => {
             const native = f.mime?.startsWith('application/vnd.google-apps.');
             return { id: f.id, name: f.name, mimeType: f.mime ?? 'application/octet-stream', modifiedTime: f.modified ?? '2024-03-01T10:00:00.000Z',
-              ...(native ? { version: f.revision ?? '7' } : { size: String(provider.listedSize.get(f.id) ?? contentOf(f).size), md5Checksum: revisionOf(f), headRevisionId: `h${revisionOf(f).slice(0, 12)}`, version: '3' }) };
+              ...(native ? { version: f.revision ?? '7' } : { size: String(provider.listedSize.get(f.id) ?? contentOf(f).size), md5Checksum: provider.listedMd5.get(f.id) ?? md5Of(f), headRevisionId: headOf(f), version: '3' }) };
           })),
         ];
         return send(200, page(listed, url.searchParams.get('pageToken'), Math.min(1000, Number(url.searchParams.get('pageSize') ?? 100)), 'files'));
@@ -192,14 +204,9 @@ async function serve(kind: 'google' | 'dropbox', setup: (provider: FakeProvider)
         const file = provider.files.get(decodeURIComponent(exportLink[1]!));
         return file ? stream({ ...file, bytes: Buffer.from(`EXPORT ${file.id} ${url.searchParams.get('mime')}`) }) : send(404, {});
       }
-      // A revision's bytes: only the file's head revision is kept here.
-      const revision = /^\/drive\/v3\/files\/([^/]+)\/revisions\/([^/]+)$/.exec(url.pathname);
-      if (revision && url.searchParams.get('alt') === 'media') {
-        const file = provider.files.get(decodeURIComponent(revision[1]!));
-        if (!file || `h${revisionOf(file).slice(0, 12)}` !== decodeURIComponent(revision[2]!)) return send(404, { error: { code: 404, message: 'Revision not found' } });
-        if (provider.redirect.has(file.id)) return send(302, {}, { location: `${provider.redirectTo}/${file.id}` });
-        return stream(file, req.headers.range as string | undefined);
-      }
+      // Revisions: this account only views (as with files shared with it), so Google refuses them.
+      if (/^\/drive\/v3\/files\/[^/]+\/revisions(\/|$)/.test(url.pathname))
+        return send(403, { error: { code: 403, message: 'The user does not have sufficient permissions for this file.', errors: [{ reason: 'insufficientFilePermissions' }] } });
       const one = /^\/drive\/v3\/files\/([^/]+)(\/export)?$/.exec(url.pathname);
       if (one) {
         const id = decodeURIComponent(one[1]!);
@@ -216,6 +223,8 @@ async function serve(kind: 'google' | 'dropbox', setup: (provider: FakeProvider)
           if (file.mime?.startsWith('application/vnd.google-apps.')) return send(403, { error: { code: 403, message: 'Only files with binary content can be downloaded.' } });
           return stream(file, req.headers.range as string | undefined);
         }
+        if (/headRevisionId/.test(url.searchParams.get('fields') ?? '') && !file.mime?.startsWith('application/vnd.google-apps.'))
+          return send(200, { headRevisionId: headOf(file), md5Checksum: md5Of(file), version: '3' });
         if (url.searchParams.get('fields') === 'exportLinks')
           return send(200, { exportLinks: { 'application/vnd.openxmlformats-officedocument.wordprocessingml.document': `${provider.exportLinkTo ?? `${provider.url}/export-link`}/${id}?mime=docx` } });
         return send(200, { id, name: file.name, mimeType: file.mime ?? 'application/octet-stream' });

@@ -170,6 +170,9 @@ function noRoom(error: unknown): boolean {
 /** It cannot go on, for a reason a retry does not change (its starter may no longer write there, the account is not theirs): failed at once, saying why. */
 class Stopped extends Error {}
 
+/** Something that passes (the connection service down a while, a database hiccup): tried again, backing off, then paused, never failed. */
+class Transient extends Error {}
+
 /** This file changed at the provider while it was fetched: it alone is left out (the next import brings it). */
 class Changed extends Error {}
 const CHANGED = 'It changed while being imported: import it again.';
@@ -395,6 +398,13 @@ export class FileImports {
     this.retries.set(row.id, tries);
     const message = error instanceof Error ? error.message : String(error);
     this.log(`${row.id}: ${message}`);
+    if (tries >= this.limits.retries && error instanceof Transient) {
+      // Never failed for what passes: paused, saying so, and it looks again by itself.
+      this.retries.delete(row.id);
+      await setFileImportState(db, row.id, { state: 'paused', reason: 'unavailable', message: `Paused: ${message.slice(0, 300)}. It goes on by itself.`,
+        runAfter: now + this.limits.quotaRecheckMs }, now, token);
+      return;
+    }
     if (tries >= this.limits.retries) {
       this.retries.delete(row.id);
       await setFileImportState(db, row.id, { state: 'failed', reason: null, message: `Stopped: ${message.slice(0, 400)}. Resume to try again.`, finishedAt: now }, now, token);
@@ -447,7 +457,7 @@ export class FileImports {
       await this.deps.changed?.(row.projectId).catch(() => undefined);
     } catch (error) {
       if (signal.aborted) return;
-      if (error instanceof Stopped || error instanceof Paused) throw error;
+      if (error instanceof Stopped || error instanceof Paused || error instanceof Transient) throw error;
       if (error instanceof ProviderAuthError) throw new Paused('reconnect', reconnectMessage(row.provider, row.account), this.limits.reconnectRecheckMs);
       if (error instanceof ProviderLimited)
         throw new Paused('limited', `Waiting: ${PROVIDER_NAMES[row.provider]} is limiting requests.`, Math.max(error.retryAfterMs, 5_000));
@@ -458,14 +468,20 @@ export class FileImports {
 
   /** An account refusal as the import takes it: one to sign in again pauses it (it goes on by itself once it works); any other stops it. */
   private judged(error: unknown): unknown {
-    if (!(error instanceof ImportRefusal)) return error;
+    if (error instanceof Paused || error instanceof Stopped || error instanceof Transient) return error;
+    if (!(error instanceof ImportRefusal)) return new Transient(`The account could not be read: ${error instanceof Error ? error.message : String(error)}`);
     if (error.status === 409) return new Paused('reconnect', `Paused: ${error.message}`, this.limits.reconnectRecheckMs);
+    if (error.status >= 500) return new Transient(error.message);
     return new Stopped(error.message);
   }
 
+  /** The starter's right and the destination, judged again: a refusal stops it; an error in judging is tried again later. */
   private async recheck(row: FileImportRow): Promise<void> {
     try { await this.deps.recheck?.(row); }
-    catch (error) { throw error instanceof ImportRefusal ? new Stopped(error.message) : error; }
+    catch (error) {
+      if (error instanceof ImportRefusal && error.status < 500) throw new Stopped(error.message);
+      throw new Transient(`Its access could not be checked: ${error instanceof Error ? error.message : String(error)}`);
+    }
   }
 
   /** One page of a source folder: its files recorded (to bring over), its subfolders (to list), the page reached. */

@@ -14327,7 +14327,8 @@ export class Gateway {
         }
         const top = (await store.listResourceAttachments(row.projectId, true)).find(topLevelResource);
         const at = await this.fileChanges(() => row.principal).locate(row.projectId, `${row.destination}/.import`,
-          top ? { segments: [], id: top.id, name: top.name, shape: 'directory' } : undefined).catch(() => undefined);
+          top ? { segments: [], id: top.id, name: top.name, shape: 'directory' } : undefined);
+        // Only a definite answer stops it: a storage or database error is thrown, and the check runs again next time.
         if (!at || at.attachmentId !== row.attachmentId || at.inside.split('/').slice(0, -1).join('/') !== row.inside)
           throw new ImportRefusal('The folder it imports into was removed or moved in Settings.', 404);
       },
@@ -14372,7 +14373,9 @@ export class Gateway {
           // Judged anew (and the token read again) every few minutes, and at once after the provider refused it.
           token: async (fresh) => {
             if (!fresh && Date.now() - cached.at < 4 * 60_000) return cached.token;
-            const next = await service.builtinToken(organizationId, connectionId, who);
+            let next: Awaited<ReturnType<ServiceConnections['builtinToken']>>;
+            try { next = await service.builtinToken(organizationId, connectionId, who); }
+            catch (error) { throw refusal(error, connectionId); }
             cached = { token: next.token, at: Date.now() };
             return next.token;
           },

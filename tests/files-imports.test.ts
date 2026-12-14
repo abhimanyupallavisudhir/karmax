@@ -389,6 +389,8 @@ describe('imports from Google Drive and Dropbox into Files', () => {
       p.listedSize.set('shrank', 50);
       p.add({ id: 'grew', name: 'grew.txt', parent: 'root', bytes: Buffer.alloc(5_000, 1) });
       p.listedSize.set('grew', 10);
+      p.add({ id: 'edited', name: 'edited.txt', parent: 'root', bytes: Buffer.from('new!') });
+      p.listedMd5.set('edited', crypto.createHash('md5').update('old!').digest('hex'));
       p.add({ id: 'doc', name: 'Long', parent: 'root', mime: DOC });
       p.add({ id: 'big', name: 'big.bin', parent: 'root', size: big, seed: 'v1' });
       p.hold = { id: 'big', after: 1024 * 1024 + 10 };
@@ -400,17 +402,18 @@ describe('imports from Google Drive and Dropbox into Files', () => {
     f.google.files.get('big')!.seed = 'v2';
     f.google.release();
     const { import: done, errors } = await f.until(started.id, ['done', 'failed']);
-    expect(done).toMatchObject({ state: 'done', files: { found: 5, failed: 4 } });
+    expect(done).toMatchObject({ state: 'done', files: { found: 6, failed: 5 } });
     expect(Object.fromEntries(errors.map((error) => [error.path, error.error]))).toEqual({
       'My Drive/shrank.txt': 'It changed while being imported: import it again.',
       'My Drive/grew.txt': 'It changed while being imported: import it again.',
+      'My Drive/edited.txt': 'It changed while being imported: import it again.',
       'My Drive/Long.docx': 'Bigger than 0 MiB as a file.',
       'My Drive/big.bin': 'It changed while being imported: import it again.',
     });
     expect((await f.read('site/data/raw/My Drive/ok.txt')).toString()).toBe('fine');
     expect((await f.stat('site/data/raw/My Drive')).entries.map((entry: any) => entry.name)).toEqual(['ok.txt']);
-    // Every part was asked of the one revision listed.
-    expect(f.google.log.filter((entry) => entry.range).every((entry) => entry.path.includes('/revisions/'))).toBe(true);
+    // Never through the revisions endpoint (refused to viewers): every part was asked while the file was at the revision listed.
+    expect(f.google.log.some((entry) => entry.path.includes('/revisions'))).toBe(false);
   }, 120_000);
 
   it('a folder the account may not read is left out and named; the rest comes (Drive and Dropbox)', async () => {
