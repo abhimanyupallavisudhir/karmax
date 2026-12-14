@@ -327,6 +327,8 @@ export class Derivations {
         catch (error) { failure = error; }
         // A repository not readable now fails every file of it alike: one line, not one per file.
         for (const job of wanted) {
+          // A turn of the event loop between two files: requests this process serves meanwhile never wait for a whole batch (SQLite answers synchronously).
+          await new Promise((resolve) => setImmediate(resolve));
           if (this.stopping.signal.aborted) { await left(jobs.filter((other) => !done.has(other))); return; }
           done.add(job);
           await this.runJob(job, implementation, async (consume) => {
@@ -338,6 +340,7 @@ export class Derivations {
       }
     }
     for (const job of data) {
+      await new Promise((resolve) => setImmediate(resolve));
       if (this.stopping.signal.aborted) { await left(jobs.filter((other) => !done.has(other))); return; }
       done.add(job);
       await this.runJob(job, implementation, (consume) => this.openJob(job, consume), contents, failures);
