@@ -25881,74 +25881,27 @@ function dropFileUpload(pid, upload) {
 const fileReadable = (file) => file.slice(0, 1).arrayBuffer().then(() => true, () => false);
 
 // ── resumable uploads: a big file into data, in parts (tus 1.0) ──
-// The server cuts each part into the data's own blobs as it arrives, so a
-// dropped connection, a pause or a reload loses at most the part in flight:
-// HEAD says how much it has, and the next part starts there. A page that
-// went away remembers what it started (localStorage), so choosing the same
-// file for the same place again resumes it (wiki features/project-files §
-// Resumable uploads). Small files keep the one request: faster below this.
-const RESUMABLE_MIN = 16 * 1024 * 1024;
-// Each part lasts about `seconds` at the rate the last one went, within these bounds.
-const RESUMABLE_PART = { min: 8 * 1024 * 1024, max: 1024 * 1024 * 1024, seconds: 20 };
+// web/resumable-upload.js sends the parts (the drop page of upload-only links
+// uses it too). A page that went away remembers what it started
+// (localStorage), so choosing the same file for the same place again resumes
+// it (wiki features/project-files § Resumable uploads). Small files keep the
+// one request: faster below RESUMABLE_MIN.
+const RESUMABLE = globalThis.KarmaxResumable;
+const RESUMABLE_MIN = RESUMABLE.MIN;
 const RESUMABLE_STORE = 'tavya.resumableUploads.v1';
 function resumableWanted(item, view) {
   if (String(view || '').startsWith('task:') || item.file.size < RESUMABLE_MIN) return false;
   return item.keep === 'data' || (!!item.plan?.fixed && item.plan.keep === 'data');
 }
-function uploadMetadataHeader(fields) {
-  return Object.entries(fields).filter(([, value]) => value !== undefined && value !== '')
-    .map(([key, value]) => `${key} ${btoa(unescape(encodeURIComponent(String(value))))}`).join(',');
-}
-function nextPartSize(bytes, ms) {
-  const rate = bytes / Math.max(ms, 50) * 1000;
-  const size = Math.round(rate * RESUMABLE_PART.seconds / (1024 * 1024)) * 1024 * 1024;
-  return Math.max(RESUMABLE_PART.min, Math.min(RESUMABLE_PART.max, size));
-}
-// A dropped connection, a restart, a busy upload or a rate limit: try again. Anything else is the server's answer.
-function resumableRetryable(status) {
-  return status === 0 || status === 408 || status === 423 || status === 429 || (status >= 500 && status !== 501 && status !== 507);
-}
-function resumableRecords() {
-  try { const list = JSON.parse(localStorage.getItem(RESUMABLE_STORE) || '[]'); return Array.isArray(list) ? list : []; } catch { return []; }
-}
-function saveResumableRecords(list) {
-  try { if (list.length) localStorage.setItem(RESUMABLE_STORE, JSON.stringify(list.slice(-200))); else localStorage.removeItem(RESUMABLE_STORE); } catch {}
-}
-function rememberResumable(record) { saveResumableRecords([...resumableRecords().filter((other) => other.key !== record.key), record]); }
-function forgetResumable(key) { saveResumableRecords(resumableRecords().filter((other) => other.key !== key)); }
+const resumableRecords = () => RESUMABLE.records(RESUMABLE_STORE).all();
+const rememberResumable = (record) => RESUMABLE.records(RESUMABLE_STORE).remember(record);
+const forgetResumable = (key) => RESUMABLE.records(RESUMABLE_STORE).forget(key);
 // The same file (name, size, modified) for the same place.
 function resumableKey(pid, view, where, file) { return [pid, view || '', where, file.size, file.lastModified, file.name].join('\n'); }
-function waitToRetry(ms, signal) {
-  return new Promise((resolve, reject) => {
-    const done = () => { clearTimeout(timer); window.removeEventListener('online', done); signal?.removeEventListener('abort', stop); resolve(); };
-    const stop = () => { clearTimeout(timer); window.removeEventListener('online', done); reject(Object.assign(new Error('cancelled'), { cancelled: true })); };
-    const timer = setTimeout(done, ms);
-    window.addEventListener('online', done);
-    signal?.addEventListener('abort', stop, { once: true });
-  });
-}
-// One tus request, as XHR (upload progress): resolves with any answer, status 0 when none came.
-function tusRequest(method, url, { headers = {}, body, onProgress, signal } = {}) {
-  return new Promise((resolve, reject) => {
-    if (signal?.aborted) return reject(Object.assign(new Error('cancelled'), { cancelled: true }));
-    const xhr = new XMLHttpRequest();
-    signal?.addEventListener('abort', () => xhr.abort(), { once: true });
-    xhr.open(method, url);
-    if (S.token) xhr.setRequestHeader('authorization', `Bearer ${S.token}`);
-    if (S.clientId) xhr.setRequestHeader('x-tavya-client', S.clientId);
-    xhr.setRequestHeader('tus-resumable', '1.0.0');
-    for (const [name, value] of Object.entries(headers)) xhr.setRequestHeader(name, value);
-    if (onProgress) xhr.upload.onprogress = (event) => onProgress(event.loaded);
-    xhr.onload = () => {
-      let json = {};
-      try { json = JSON.parse(xhr.responseText || '{}'); } catch {}
-      resolve({ status: xhr.status, header: (name) => xhr.getResponseHeader(name), json });
-    };
-    xhr.onerror = () => resolve({ status: 0, header: () => null, json: {} });
-    xhr.ontimeout = xhr.onerror;
-    xhr.onabort = () => reject(Object.assign(new Error('cancelled'), { cancelled: true }));
-    xhr.send(body ?? null);
-  });
+// One tus request, signed in.
+function tusRequest(method, url, options = {}) {
+  return RESUMABLE.request(method, url, { ...options, headers: { ...(S.token ? { authorization: `Bearer ${S.token}` } : {}),
+    ...(S.clientId ? { 'x-tavya-client': S.clientId } : {}), ...options.headers } });
 }
 // Uploads a page left unfinished (a reload, a closed tab), offered once per page
 // and project: choosing the same files again resumes them from what the server
@@ -26024,79 +25977,25 @@ async function resumeUploads(pid, pairs) {
   else tray.end(`Uploaded ${done.length === 1 ? done[0].record.name : `${done.length} files`}`);
 }
 // Send `item` to `where` (its path in Files) as a resumable upload; the upload's
-// id once the server has every byte. `control.paused` holds it between parts
-// (setting it aborts the part in flight; `control.resume()` goes on);
-// `onState` hears '', 'paused', 'retrying' or 'offline'.
-async function sendResumable(pid, view, item, where, { request = tusRequest, signal, onProgress = () => {}, onState = () => {}, control = {}, retryMs = 1000 } = {}) {
-  const file = item.file, size = file.size;
+// id once the server has every byte (RESUMABLE.send: pause, retries, progress).
+async function sendResumable(pid, view, item, where, { request = tusRequest, signal, onProgress, onState, control, retryMs } = {}) {
+  const file = item.file;
   const key = resumableKey(pid, view, where, file);
-  const cancelled = () => Object.assign(new Error('cancelled'), { cancelled: true });
-  const refused = (answer) => Object.assign(new Error(answer.json?.error || `HTTP ${answer.status}`), { status: answer.status });
-  let location = resumableRecords().find((record) => record.key === key)?.location || null;
-  let part = RESUMABLE_PART.min, delay = retryMs;
-  for (;;) {
-    if (signal?.aborted) throw cancelled();
-    if (control.paused) {
-      onState('paused');
-      await new Promise((resolve, reject) => { control.resume = resolve; signal?.addEventListener('abort', () => reject(cancelled()), { once: true }); });
-      control.resume = null;
-      onState('');
-      continue;
-    }
-    const partAbort = new AbortController();
-    const stop = () => partAbort.abort();
-    signal?.addEventListener('abort', stop, { once: true });
-    control.stopPart = stop;
-    try {
-      let offset;
-      if (!location) {
-        const fields = { path: where, filename: file.name, lastModified: file.lastModified,
-          ...(item.keep === 'data' && !item.plan?.fixed ? { keep: 'data', dataFolder: item.dataFolder } : {}) };
-        const made = await request('POST', `/api/projects/${encodeURIComponent(pid)}/files/uploads${filesViewQuery(view, '?')}`,
-          { headers: { 'upload-length': String(size), 'upload-metadata': uploadMetadataHeader(fields) }, signal: partAbort.signal });
-        if (made.status !== 201) throw refused(made);
-        location = made.header('location');
-        rememberResumable({ key, location, pid, view: view || '', path: where, name: file.name, size, lastModified: file.lastModified,
-          keep: item.keep, dataFolder: item.dataFolder, fixed: !!item.plan?.fixed, at: Date.now() });
-        offset = 0;
-      } else {
-        const head = await request('HEAD', location, { signal: partAbort.signal });
-        // Gone (expired, or given up elsewhere): start it again.
-        if (head.status === 404 || head.status === 410) { forgetResumable(key); location = null; continue; }
-        if (head.status !== 200) throw refused(head);
-        offset = Number(head.header('upload-offset')) || 0;
-      }
-      // The server answered: whatever was wrong with the connection is over.
-      onState('');
-      onProgress(offset);
-      while (offset < size && !control.paused) {
-        const end = Math.min(size, offset + part), started = performance.now();
-        const sent = await request('PATCH', location, { headers: { 'content-type': 'application/offset+octet-stream', 'upload-offset': String(offset) },
-          body: file.slice(offset, end), signal: partAbort.signal, onProgress: (loaded) => onProgress(offset + loaded) });
-        if (sent.status === 409 && sent.header('upload-offset') != null) { offset = Number(sent.header('upload-offset')); onProgress(offset); continue; }
-        if (sent.status !== 204) throw refused(sent);
-        part = nextPartSize(end - offset, performance.now() - started);
-        offset = Number(sent.header('upload-offset'));
-        onProgress(offset);
-        delay = retryMs;
-        onState('');
-      }
+  return RESUMABLE.send({ file, request, signal, onProgress, onState, control, retryMs, isReadable: fileReadable,
+    location: resumableRecords().find((record) => record.key === key)?.location || null,
+    gone: () => forgetResumable(key),
+    create: async (abort) => {
+      const fields = { path: where, filename: file.name, lastModified: file.lastModified,
+        ...(item.keep === 'data' && !item.plan?.fixed ? { keep: 'data', dataFolder: item.dataFolder } : {}) };
+      const made = await request('POST', `/api/projects/${encodeURIComponent(pid)}/files/uploads${filesViewQuery(view, '?')}`,
+        { headers: { 'upload-length': String(file.size), 'upload-metadata': RESUMABLE.metadataHeader(fields) }, signal: abort });
+      if (made.status !== 201) throw RESUMABLE.refused(made);
+      const location = made.header('location');
       // Remembered until a change writes it (the caller forgets it then): a failed write resumes as a finished upload.
-      if (offset >= size) return decodeURIComponent(location.split('/').pop());
-    } catch (error) {
-      if (signal?.aborted) throw cancelled();
-      if (error.cancelled) continue; // paused in the middle of a part: what arrived is kept
-      if (!resumableRetryable(error.status)) throw error;
-      // The file changed or went away on this device: no retry brings it back.
-      if (error.status === 0 && !(await fileReadable(file))) throw Object.assign(new Error('unreadable'), { status: 0, unreadable: true });
-      onState(navigator.onLine === false ? 'offline' : 'retrying');
-      await waitToRetry(delay, signal);
-      delay = Math.min(delay * 2, 30_000);
-    } finally {
-      signal?.removeEventListener('abort', stop);
-      control.stopPart = null;
-    }
-  }
+      rememberResumable({ key, location, pid, view: view || '', path: where, name: file.name, size: file.size, lastModified: file.lastModified,
+        keep: item.keep, dataFolder: item.dataFolder, fixed: !!item.plan?.fixed, at: Date.now() });
+      return { location, answer: made };
+    } });
 }
 
 // An upload of any size goes in rounds: each round's files are staged, then
