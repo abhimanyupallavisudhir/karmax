@@ -381,6 +381,37 @@ describe('imports from Google Drive and Dropbox into Files', () => {
     expect((await f.until(box.id, ['done', 'failed'])).import.state).toBe('done');
   }, 120_000);
 
+  it('an account refused mid-run stops it with the reason (not “sign in again”); a connection service down pauses it, never fails it', async () => {
+    const big = 3 * 1024 * 1024;
+    const f = await fixture({ limits: { small: 1024 * 1024, part: 1024 * 1024, retries: 2 }, setupGoogle: (p) => {
+      p.add({ id: 'big', name: 'big.bin', parent: 'root', size: big, seed: 'v1' });
+      p.hold = { id: 'big', after: 1024 * 1024 + 10 };
+    }, setupDropbox: (p) => {
+      p.add({ id: 'id:big', name: 'big.bin', parent: '', size: big, seed: 'd1' });
+      p.hold = { id: 'id:big', after: 1024 * 1024 + 10 };
+    } });
+    const drive = await f.start({ connection: 'conn_drive', to: 'site/data/raw' });
+    const deadline = Date.now() + 30_000;
+    while (f.google.sent < 1024 * 1024 + 10 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 50));
+    // Its owner left the organization while the second part streamed: the next token read is refused for good.
+    f.refused.set('conn_drive', { status: 403, message: 'This account is not yours to use here' });
+    f.google.release();
+    const stopped = (await f.until(drive.id, ['failed', 'paused', 'done'])).import;
+    expect(stopped).toMatchObject({ state: 'failed', message: 'Stopped: This account is not yours to use here' });
+    expect(stopped.reason).toBeUndefined();
+
+    // The connection service answering 5xx: tried again, then paused saying so; it goes on by itself once it answers.
+    const queued = await f.start({ connection: 'conn_dropbox', to: 'site/data/raw' });
+    while (f.dropbox.sent < 1024 * 1024 + 10 && Date.now() < deadline + 30_000) await new Promise((resolve) => setTimeout(resolve, 50));
+    f.refused.set('conn_dropbox', { status: 502, message: 'The connection service did not answer' });
+    f.dropbox.hold = undefined;
+    f.dropbox.release();
+    const paused = (await f.until(queued.id, ['failed', 'paused', 'done'])).import;
+    expect(paused).toMatchObject({ state: 'paused', reason: 'unavailable', message: expect.stringMatching(/^Paused: The connection service did not answer\. It goes on by itself\.$/) });
+    f.refused.delete('conn_dropbox');
+    expect((await f.until(queued.id, ['done', 'failed'])).import.state).toBe('done');
+  }, 120_000);
+
   it('a file that changes while it is imported is left out alone (small or big; never a file of two revisions), and the rest lands', async () => {
     const big = 3 * 1024 * 1024;
     const f = await fixture({ limits: { small: 1024 * 1024, part: 1024 * 1024, exportMax: 8 }, setupGoogle: (p) => {
