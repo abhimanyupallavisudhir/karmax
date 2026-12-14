@@ -28079,9 +28079,9 @@ function filesShownView(view = S.filesView || '') {
 // Versions: a file's earlier versions (data: what tavya still keeps; Git: its
 // commits), each downloadable and restorable as the newest. Trash: what was
 // deleted in this project in the last 30 days, restorable where it was.
-const TRASH_TIP = 'Restore puts an item back where it was. Deleted items stay here 30 days. Settings → Data storage → Delete older versions, or a year over the storage limit, empties it sooner.';
+const TRASH_TIP = 'Restore puts an item back where it was. Deleted items stay here 30 days. Settings → Resources → Data storage → Delete older, or a year over the storage limit, empties it sooner.';
 const DELETE_FOREVER_TIP = 'Gone from Trash now; from storage within 30 days';
-const VERSIONS_TIP = { data: 'Earlier versions stay 30 days after they were replaced. Restore makes one the newest again; nothing is lost. Settings → Data storage → Delete older versions removes them sooner.',
+const VERSIONS_TIP = { data: 'Earlier versions stay 30 days after they were replaced. Restore makes one the newest again; nothing is lost. Settings → Resources → Data storage → Delete older removes them sooner.',
   repository: 'Every commit that changed this file. Restore commits that version as the newest.' };
 
 // Who did it, as a row says it: you, a person's name, a task's number.
@@ -28122,7 +28122,7 @@ async function openFilesVersions(pid, filePath) {
             <a class="btn sm" data-download href="${esc(raw(version, true))}" download>Download</a></span>`}</li>`).join('')}</ul>
       ${loading ? '<div class="files-status" role="status" aria-busy="true">Loading…</div>' : ''}
       ${error ? `<div class="files-status err" role="alert">${esc(error)} <button type="button" class="btn sm" data-retry>Try again</button></div>` : ''}
-      ${!loading && !error && !versions.length ? `<div class="files-status muted">No earlier versions yet. ${policyTip('Versions start with changes made after this feature arrived. Older data versions can be restored whole in Settings → Data.')}</div>` : ''}
+      ${!loading && !error && !versions.length ? `<div class="files-status muted">No earlier versions yet. ${policyTip('Versions start with changes made after this feature arrived. Earlier whole versions of this data are kept: see Settings → Resources → Data storage.')}</div>` : ''}
       <footer class="files-versions-foot">${next && !loading ? '<button type="button" class="btn sm" data-more>Show more</button>' : ''}<span class="files-spacer"></span>
         <button type="button" class="btn" data-close>Close</button></footer>`;
     dialog.querySelector('[data-close]').onclick = () => dialog.close();
