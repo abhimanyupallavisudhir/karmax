@@ -719,6 +719,8 @@ export interface IndexHit {
   tier: MatchTier;
   /** A content match's snippet, its matches marked ({@link SNIPPET_OPEN} … {@link SNIPPET_CLOSE}). */
   snippet?: string;
+  /** Which extractor's text the snippet is from (`text`, `pdf`, `office`, `ocr`). */
+  extractor?: string;
 }
 
 /** Where a page of results ended: the tier it was in, and the last row's (modified, id) there. */
@@ -1031,11 +1033,18 @@ async function addSnippets(db: SqlDatabase, organizationId: string, words: reado
   const anchor = [...words].sort((a, b) => b.length - a.length)[0]!;
   const position = db.dialect === 'postgres' ? 'strpos(lower(text), ?)' : 'instr(lower(text), ?)';
   const start = db.dialect === 'postgres' ? `greatest(1, ${position} - 60)` : `max(1, ${position} - 60)`;
-  const rows = await db.prepare(`SELECT source, substr(text, ${start}, 220) AS around, ${position} > 61 AS cut FROM file_texts
-    WHERE organizationId = ? AND source IN (${sources.map(() => '?').join(', ')})`).all(anchor, anchor, organizationId, ...sources) as Row[];
-  const snippets = new Map<string, string>();
-  for (const row of rows) if (!snippets.has(String(row.source))) snippets.set(String(row.source), markWords(String(row.around ?? ''), words, Boolean(Number(row.cut ?? 0) || row.cut === true)));
-  for (const hit of hits) if (hit.source && snippets.has(hit.source)) hit.snippet = snippets.get(hit.source)!;
+  const rows = await db.prepare(`SELECT source, extractor, substr(text, ${start}, 220) AS around, ${position} > 61 AS cut, ${position} > 0 AS holds FROM file_texts
+    WHERE organizationId = ? AND source IN (${sources.map(() => '?').join(', ')})`).all(anchor, anchor, anchor, organizationId, ...sources) as Row[];
+  // A source may have texts of several extractors (a PDF's text layer and OCR of its scanned pages): the one holding the word.
+  const truthy = (value: unknown) => Boolean(Number(value ?? 0) || value === true);
+  rows.sort((a, b) => Number(truthy(b.holds)) - Number(truthy(a.holds)));
+  const snippets = new Map<string, { snippet: string; extractor: string }>();
+  for (const row of rows) if (!snippets.has(String(row.source)))
+    snippets.set(String(row.source), { snippet: markWords(String(row.around ?? ''), words, truthy(row.cut)), extractor: String(row.extractor) });
+  for (const hit of hits) {
+    const found = hit.source ? snippets.get(hit.source) : undefined;
+    if (found) { hit.snippet = found.snippet; hit.extractor = found.extractor; }
+  }
 }
 
 /** A window of text with each query word marked (the last as a prefix), cut at word edges, "…" where it was cut. */

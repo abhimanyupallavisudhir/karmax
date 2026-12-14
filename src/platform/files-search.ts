@@ -91,6 +91,8 @@ export interface SearchResultView {
   match: MatchTier;
   /** A content match: the words around it, the matches marked. */
   snippet?: SnippetPart[];
+  /** The snippet's words were read from a picture or a scan (OCR): they may hold its misreadings. */
+  recognized?: true;
 }
 
 export interface SearchAnswer {
@@ -175,7 +177,7 @@ export class FilesSearch {
       const folder = [...segments, ...(hit.folder ? hit.folder.split('/') : [])].join('/');
       answer.results.push({ projectId: hit.projectId, path: folder ? `${folder}/${hit.name}` : hit.name, name: hit.name, folder, kind: hit.kind,
         ...(hit.size !== undefined ? { size: hit.size } : {}), ...(hit.modified > 0 ? { modified: hit.modified } : {}), match: hit.tier,
-        ...(hit.snippet ? { snippet: snippetParts(hit.snippet) } : {}) });
+        ...(hit.snippet ? { snippet: snippetParts(hit.snippet) } : {}), ...(hit.extractor === 'ocr' ? { recognized: true as const } : {}) });
     }
     if (hits.length > limit) { const last = shown.at(-1)!; answer.next = encodeSearchCursor({ tier: last.tier, modified: last.modified, id: last.id }); }
     if (partial) answer.partial = true;
