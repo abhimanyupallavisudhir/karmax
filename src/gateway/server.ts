@@ -139,6 +139,7 @@ import { createFileLinkFor, fileLinkView, publicFileLink, publicFilesHtml } from
 import { deleteFileLink, fileLinksAt, projectFileGrants, projectFileLinks, updateFileLink, FILE_LINK_KINDS, holdFileShares, latestDeletion, releaseFileShares, type FileLink, type FileLinkKind, type PathChange } from '../store/file-shares.js';
 import { moveFileBookmarks } from '../store/file-activity.js';
 import { FileShares } from '../platform/file-shares.js';
+import { filesOnlyRoute } from '../platform/files-only.js';
 import { FILE_SHARE_REACH, fileShareRoots, outsideSharingAllowed, setOutsideSharing, shareReach } from '../platform/authz/rules/file-shares.js';
 import { OUTSIDE_SHARE, coveringRoots, shareReads, shareReadsData, shareWrites, shareWritesInside, type ShareRoot } from '../domain/file-shares.js';
 import { cliVersionOf, olderVersion } from '../domain/cli-version.js';
@@ -1194,7 +1195,8 @@ export class Gateway {
     this.oauthRoutes = new OAuthRoutes({ store: deps.store, grants: this.appGrants, authorization: deps.authorization,
       oauth: new OAuthServer(deps.store, this.appGrants, { fetchMetadata: deps.oauthMetadataFetch }),
       hostLocal: () => this.hostLocal,
-      bearerValid: async (token) => isAppBearer(token) ? !!(await this.appGrantAuth(token)) : !!(await deps.tokens.verify(token)),
+      bearerValid: async (token) => isAppBearer(token) ? await this.appGrantAuth(token).then((session) => !!session && !session.appGrant?.ceiling?.files)
+        : !!(await deps.tokens.verify(token)),
       loopback: () => this.loopbackUrl ? { baseUrl: this.loopbackUrl, headers: { 'x-karmax-loopback': this.loopbackSecret } } : undefined,
       userName: async (userId) => deps.identity?.userById(userId),
       startAppSession: identity ? (userId, headers) => identity.startAppSession(userId, headers) : undefined });
@@ -15382,7 +15384,12 @@ export class Gateway {
     const sid = h?.startsWith('Bearer ') ? h.slice(7)
       : req.headers.cookie?.split(';').map(value => value.trim()).find(value => value.startsWith('krmax_session='))?.slice('krmax_session='.length);
     // An app grant's bearer (CLI login, MCP client, personal token) acts as its person.
-    if (h?.startsWith('Bearer ') && isAppBearer(sid)) return this.appGrantAuth(sid, projectId, organizationId);
+    if (h?.startsWith('Bearer ') && isAppBearer(sid)) {
+      const granted = await this.appGrantAuth(sid, projectId, organizationId);
+      // A Files-only token (an app password, a desktop app's) opens Files and WebDAV, and is no credential anywhere else.
+      if (granted?.appGrant?.ceiling?.files && !filesOnlyRoute(req.method ?? 'GET', new URL(req.url ?? '/', 'http://gateway.invalid').pathname)) return undefined;
+      return granted;
+    }
     if (sid) {
       const legacy = this.sessions.get(sid);
       if (legacy) {

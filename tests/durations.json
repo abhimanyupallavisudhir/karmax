@@ -353,6 +353,7 @@
   "tests/files-imports-postgres.test.ts": 150,
   "tests/files-imports.test.ts": 145,
   "tests/files-native-writes.test.ts": 46.4,
+  "tests/files-only-token.test.ts": 9,
   "tests/files-recent.browser.test.ts": 21.1,
   "tests/files-resumable-upload.browser.test.ts": 60,
   "tests/files-resumable-uploads.test.ts": 75,

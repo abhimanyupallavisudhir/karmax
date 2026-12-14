@@ -396,6 +396,8 @@ export class OAuthRoutes {
       ceiling.organizationId = parent.organizationId;
     }
     if (parent?.caps) ceiling.caps = parent.caps;
+    // A Files-only grant only ever makes Files-only grants (it cannot reach this route today: src/platform/files-only.ts).
+    if (parent?.files) ceiling.files = true;
     // The scope must be the person's own.
     for (const projectId of ceiling.projectIds ?? []) {
       const project = await this.deps.store.getProject(projectId);
@@ -461,8 +463,9 @@ function parseCeiling(body: Record<string, unknown>): AppGrantCeiling | string {
     || projectIds.some((value) => typeof value !== 'string' || !id.test(value)))) return 'projectIds must be a list of project ids';
   const organizationId = body.organizationId === null || body.organizationId === '' ? undefined : body.organizationId;
   if (organizationId !== undefined && (typeof organizationId !== 'string' || !id.test(organizationId))) return 'organizationId must be an organization id';
+  if (body.files !== undefined && body.files !== null && typeof body.files !== 'boolean') return 'files must be true or false';
   return { ...(level ? { level } : {}), ...(projectIds?.length ? { projectIds: [...new Set(projectIds as string[])] } : {}),
-    ...(organizationId ? { organizationId } : {}) };
+    ...(organizationId ? { organizationId } : {}), ...(body.files === true ? { files: true as const } : {}) };
 }
 
 const NO_STORE = { 'cache-control': 'no-store', pragma: 'no-cache' };
