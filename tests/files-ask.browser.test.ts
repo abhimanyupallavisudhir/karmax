@@ -88,6 +88,9 @@ it('asks about one file or a selection, and starts a task with a folder, its ref
     await ask.locator('button[value="submit"]').click();
     await expect.poll(() => asked.length).toBe(2);
     expect(asked[1].projectFiles).toEqual([{ projectId: f.project.id, path: 'site/data/raw/pages/b.csv', kind: 'file' }]);
+    // Gone through (its answer came back): the draft is empty — only then does the box close. Leaving before the answer
+    // would keep it (nothing may say the question went through), so the next step waits for this.
+    await ask.waitFor({ state: 'detached' });
   });
 
   await step('Start a task with it…: the task form with the folder attached, kept with the draft it saves', async () => {
@@ -121,6 +124,7 @@ it('asks about one file or a selection, and starts a task with a folder, its ref
     await page.locator('.files-menu button', { hasText: 'Ask about this…' }).waitFor();
     await page.locator('.files-menu button', { hasText: 'Ask about this…' }).click();
     await chips.first().waitFor();
+    // Only the folder: what earlier Asks sent left nothing behind.
     expect(await chips.allInnerTexts()).toEqual([expect.stringContaining('docs')]);
   });
 
